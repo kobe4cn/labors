@@ -5,3 +5,6 @@
 # React Router
 /.react-router/
 /build/
+
+# 本地草稿（spec 已发布到 GitHub issue）
+/.scratch/
