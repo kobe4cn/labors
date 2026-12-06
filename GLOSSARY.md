@@ -1,0 +1,151 @@
+# Labors
+
+一个面向新西兰市场的劳务撮合平台：Requester 发布带有一口价的 Job，具备相应技能的 Worker 抢单并完成工作，平台托管资金并分阶段结算。
+
+## Language
+
+### 参与方
+
+**Requester**:
+发布 Job 并为其付款的一方，可以是 Organization，也可以是个人业主。
+_Avoid_: 需求方、客户、Client、Customer、Buyer
+
+**Organization**:
+以企业身份使用平台的 Requester（如建材商、物业公司），下设多个 Member，共享付款方式和账单。
+_Avoid_: Company、Account、Tenant
+
+**Member**:
+代表某个 Organization 发布和管理 Job 的个人用户。
+_Avoid_: Staff、Employee、Sub-account
+
+**Worker**:
+在平台上抢单并亲自完成 Job 的个人。
+_Avoid_: Labor、工人、师傅、Provider、Contractor
+
+**Operator**:
+平台运营人员，负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide，分普通运营与财务两类权限。
+_Avoid_: Admin、客服、Staff
+
+**Credential**:
+Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、Police Vetting。
+_Avoid_: Certificate、License（作为统称时）、Badge
+
+**Tier**:
+Worker 的能力与经验等级，由完成单数、评分和 Credential 决定，决定能否进入 Priority Window。
+_Avoid_: 等级分、Level、Rank
+
+**Reliability**:
+Worker 的履约可靠度，由放弃、违约和 Dispute 败诉记录决定，过低时限制 Grab，与 Tier 相互独立。
+_Avoid_: 信用分、Credit score、Trust score
+
+**Favorite**:
+Requester 收藏的 Worker；该 Requester 新发布的 Job 会先对其 Favorite 开放一段专属时间，再进入 Priority Window 和公开 Grab。
+_Avoid_: 熟人、指定师傅、Preferred worker、Direct assignment
+
+**Block**:
+Requester 拉黑某个 Worker，被拉黑的 Worker 看不到该 Requester 的任何 Job。
+_Avoid_: 黑名单、Ban（Ban 指平台对 Worker 的处罚）
+
+**Rating**:
+Assignment 结束后 Requester 与 Worker 互相给出的评分，双向可见。
+_Avoid_: Review、评价分
+
+**Equipment**:
+Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。
+_Avoid_: Vehicle（作为统称时）、Asset、Tool
+
+**Service Area**:
+Worker 的常驻地点加接单半径，决定其能看到哪些 Job。
+_Avoid_: 区域、Zone、Territory
+
+### 工作
+
+**Job**:
+Requester 发布的一项工作，写明工作内容、地址和一口价。
+_Avoid_: 订单、Order、需求、Task、单子
+
+**Time Window**:
+Job 要求完成的开始与截止时间；到开始时间仍无人 Grab 则 Job 过期并全额退款。
+_Avoid_: 预约时间、Schedule、Slot
+
+**Pickup Reference**:
+送货类 Job 中 Worker 在取货地出示的提货单号，用于门店核对放货。
+_Avoid_: 提货码、Order number、PO
+
+**Category**:
+平台统一维护的 Job 工作类别，如送货、搬运、清洗、水、电、一般维修；决定 Retention 比例、质保期和凭证要求。
+_Avoid_: 工种、Skill、Tag、Service type
+
+**Price Guide**:
+平台根据历史成交价和指导价，对某类 Job 给出的参考价格区间，用于提示 Requester 出价是否偏低。
+_Avoid_: 报价、Quote、Estimate
+
+**Grab**:
+Worker 以 Job 上的一口价认领这个 Job 的动作，先到先得，不议价。
+_Avoid_: 接单、抢单、Bid、Apply
+
+**Priority Window**:
+Job 发布后只对高等级 Worker 可见、可抢的一段时间。
+_Avoid_: Early access、VIP 时段
+
+**Assignment**:
+某个 Job 被某个 Worker 抢到之后形成的履约关系，从抢到那一刻开始，到结算完毕为止。
+_Avoid_: 派单、Order
+
+**Check-in**:
+Worker 到达 Job 地址后在平台上的到场确认，附带定位和 Before Photo。
+_Avoid_: 签到、打卡、Arrival
+
+**Completion Evidence**:
+Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位水印；施工类为 Before Photo 与 After Photo 的对比，送货类为取货照片与送达照片。
+_Avoid_: 凭据、Proof、Attachment
+
+**Variation**:
+Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付。
+_Avoid_: 加价、Change order、Extra
+
+**Acceptance**:
+Requester 对 Worker 提交的完工凭证的确认；超时未回应视为自动通过。
+_Avoid_: 验收通过、Approval、Sign-off
+
+**Rework**:
+Acceptance 未通过或 Dispute 裁决后，Worker 对同一 Assignment 的一次重新施工，之后再次提交 Completion Evidence。
+_Avoid_: 返修（返修指 Warranty Claim）、Redo
+
+**Warranty Claim**:
+质保期内 Requester 就已完成的工作提出的返修请求，由原 Worker 优先免费返修。
+_Avoid_: Complaint、售后
+
+**Dispute**:
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。
+_Avoid_: 投诉、Complaint、Claim
+
+**Cancellation**:
+Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Call-out Fee。
+_Avoid_: 撤单、Refund request
+
+**Abandonment**:
+Worker 抢单后放弃 Assignment，Job 重新回到可抢状态，并扣减该 Worker 的 Reliability。
+_Avoid_: 弃单、Worker cancellation、No-show（仅指未到场时）
+
+### 资金
+
+**Secured Amount**:
+Requester 已付、由平台托管并锁定给某个 Assignment 的 Worker 应得金额，Worker 抢单后即可看到，但尚未打款。
+_Avoid_: Deposit、定金、预付款
+
+**Retention**:
+Acceptance 时从 Worker 应得金额中扣下、质保期满后才放给 Worker 的部分，比例和质保期按 Category 设定。
+_Avoid_: 尾款、质保金、Warranty fee、Holdback
+
+**Payout**:
+平台按周把 Worker 已到期的应得金额汇总打到其银行账户的一次转账。
+_Avoid_: 提现、Withdrawal、Settlement、结算
+
+**Call-out Fee**:
+Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而由 Requester 支付给 Worker 的固定上门费，金额按 Category 设定。
+_Avoid_: 上门费、Visit fee、Cancellation fee
+
+**Service Fee**:
+平台在 Requester 付款时单独收取的费用，用于覆盖支付成本和平台抽成，不影响 Worker 的到手价格。
+_Avoid_: 佣金、Commission、手续费、Platform fee
