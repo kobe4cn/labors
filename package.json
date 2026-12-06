@@ -6,7 +6,8 @@
     "build": "react-router build",
     "dev": "react-router dev",
     "start": "react-router-serve ./build/server/index.js",
-    "typecheck": "react-router typegen && tsc"
+    "typecheck": "react-router typegen && tsc",
+    "prototype:worker-jobs": "react-router dev --port 5199 --open \"/prototype/worker-jobs?variant=A\""
   },
   "dependencies": {
     "@react-router/node": "^8.5.3",
