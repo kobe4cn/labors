@@ -1,11 +1,128 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Labors 原型</title>
-<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;color:#222}.warn{background:#fff4d6;border:1px solid #e6c35c;padding:12px 16px;border-radius:8px}li{margin:14px 0}code{background:#f2f2f2;padding:1px 4px;border-radius:4px}</style></head><body>
-<h1>Labors 原型</h1>
-<p class="warn"><b>一次性原型，仅供讨论。</b>三个原型都基于 2026-12 grill 之前的规则：其中的 Retention 已被 <a href="https://github.com/kobe4cn/labors/blob/main/docs/adr/0004-no-retention-platform-funded-guarantee-and-bonus.md">ADR 0004</a> 取消，改为平台出资的 Guarantee 与 Additional Bonus。最新规则以 <a href="https://github.com/kobe4cn/labors/issues/1">spec #1</a> 为准。所有数据都是假的，刷新页面就会重置。</p>
-<ul>
-<li><b><a href="ledger/">A：Assignment 状态机与资金账本</a></b><br>要回答的问题：分阶段结算的状态和资金规则能否自洽？页面上可以自由点击操作，也可以看 13 个引导演练。（<a href="https://github.com/kobe4cn/labors/issues/5#issuecomment-7464443249">结论</a>）</li>
-<li><b><a href="worker-jobs/prototype/worker-jobs/?variant=A">B：Worker 手机端 Job 列表与 Grab</a></b><br>要回答的问题：Worker 怎样最快看懂"这单能不能抢、为什么不能抢"？用底部切换条切换变体 A/B/C，建议用手机或窄窗口打开。（<a href="https://github.com/kobe4cn/labors/issues/10#issuecomment-7464443729">结论</a>）</li>
-<li><b><a href="post-job/prototype/post-job/?variant=B&amp;as=aroha">C：Requester 发布 Job 与 Price Guide</a></b><br>要回答的问题：Requester 怎样顺利发布 Job，并理解价格提示？可以切换变体 A/B/C；把 URL 里的 <code>as=aroha</code>（个人业主）改成 <code>as=wei</code>，就是 Organization 的 Member 视角。（<a href="https://github.com/kobe4cn/labors/issues/11#issuecomment-7464444631">结论</a>）</li>
-</ul>
-<p>源码分支：<code>prototype/assignment-ledger</code>、<code>prototype/worker-job-grab</code>、<code>prototype/requester-post-job</code></p>
-</body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Labors 原型 · Prototypes</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{--primary:#1E40AF;--primary-hover:#1E3A8A;--bg:#F8FAFC;--card:#FFFFFF;--fg:#0F172A;--muted:#F1F5F9;--muted-fg:#475569;--border:#E2E8F0;--warn:#B45309;--warn-bg:#FFFBEB}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 Inter,"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:960px;margin:0 auto;padding:32px 20px 64px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:32px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:-.01em}
+.logo{width:32px;height:32px;border-radius:8px;background:var(--primary);display:grid;place-items:center;color:#fff}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;background:var(--card);padding:3px}
+.seg button{min-height:38px;min-width:56px;border:0;background:transparent;border-radius:6px;font:inherit;font-size:14px;font-weight:600;color:var(--muted-fg);cursor:pointer;transition:background .18s,color .18s}
+.seg button[aria-pressed=true]{background:var(--primary);color:#fff}
+.seg button:focus-visible,a:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+h1{font-size:32px;line-height:1.2;letter-spacing:-.02em;margin:0 0 8px}
+.lead{color:var(--muted-fg);margin:0 0 24px;max-width:640px}
+.notice{display:flex;gap:12px;background:var(--card);border:1px solid var(--border);border-left:4px solid var(--warn);border-radius:8px;padding:14px 16px;margin-bottom:32px;font-size:14px}
+.notice svg{flex:none;color:var(--warn);margin-top:2px}
+a{color:var(--primary);text-underline-offset:2px}
+.grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px;transition:border-color .18s,box-shadow .18s}
+.card:hover{border-color:#CBD5E1;box-shadow:0 1px 3px rgba(15,23,42,.06)}
+.tag{align-self:flex-start;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--primary);background:#EFF6FF;border-radius:999px;padding:2px 10px}
+.tag.old{color:var(--warn);background:var(--warn-bg)}
+.card h2{font-size:18px;margin:0;line-height:1.35}
+.q{font-size:14px;color:var(--muted-fg);margin:0}
+.q b{color:var(--fg);font-weight:600}
+.actions{margin-top:auto;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:6px;min-height:44px;padding:0 16px;border-radius:8px;background:var(--primary);color:#fff;font-weight:600;font-size:15px;text-decoration:none;transition:background .18s}
+.btn:hover{background:var(--primary-hover)}
+.link{font-size:14px}
+footer{margin-top:40px;font-size:13px;color:var(--muted-fg)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;background:var(--muted);padding:1px 5px;border-radius:4px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (max-width:480px){h1{font-size:26px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><span class="logo" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></span>Labors</div>
+    <div class="seg" role="group" aria-label="Language">
+      <button type="button" data-lang="zh">中文</button>
+      <button type="button" data-lang="en">EN</button>
+    </div>
+  </header>
+
+  <h1 data-i18n="title"></h1>
+  <p class="lead" data-i18n="lead"></p>
+
+  <div class="notice" role="note">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+    <div data-i18n="notice"></div>
+  </div>
+
+  <div class="grid">
+    <article class="card">
+      <span class="tag old" data-i18n="tagOld"></span>
+      <h2 data-i18n="aTitle"></h2>
+      <p class="q" data-i18n="aQ"></p>
+      <div class="actions">
+        <a class="btn" data-href="ledger/"><span data-i18n="open"></span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+        <a class="link" href="https://github.com/kobe4cn/labors/issues/5#issuecomment-7464443249" target="_blank" rel="noopener" data-i18n="verdict"></a>
+      </div>
+    </article>
+    <article class="card">
+      <span class="tag" data-i18n="tagNew"></span>
+      <h2 data-i18n="bTitle"></h2>
+      <p class="q" data-i18n="bQ"></p>
+      <div class="actions">
+        <a class="btn" data-href="worker-jobs/prototype/worker-jobs/?variant=A"><span data-i18n="open"></span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+        <a class="link" href="https://github.com/kobe4cn/labors/issues/10#issuecomment-7464443729" target="_blank" rel="noopener" data-i18n="verdict"></a>
+      </div>
+    </article>
+    <article class="card">
+      <span class="tag" data-i18n="tagNew"></span>
+      <h2 data-i18n="cTitle"></h2>
+      <p class="q" data-i18n="cQ"></p>
+      <div class="actions">
+        <a class="btn" data-href="post-job/prototype/post-job/?variant=B&as=aroha"><span data-i18n="open"></span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+        <a class="link" href="https://github.com/kobe4cn/labors/issues/11#issuecomment-7464444631" target="_blank" rel="noopener" data-i18n="verdict"></a>
+      </div>
+    </article>
+  </div>
+
+  <footer data-i18n="footer"></footer>
+</div>
+<script>
+var SPEC='https://github.com/kobe4cn/labors/issues/1', ADR='https://github.com/kobe4cn/labors/blob/main/docs/adr/0004-no-retention-platform-funded-guarantee-and-bonus.md';
+var I18N={
+ zh:{title:'Labors 一次性原型',lead:'面向新西兰市场的劳务撮合平台。以下原型用于讨论设计问题，不是产品。所有数据均为虚构，刷新即重置。',
+  notice:'工人端与发布端原型已按最新规则更新：不扣 Retention，工作价格即工人到手金额，服务费 5% + $0.30 含平台保障。账本原型保留旧规则，作为 <a href="'+ADR+'" target="_blank" rel="noopener">ADR 0004</a> 的决策依据。最新规则以 <a href="'+SPEC+'" target="_blank" rel="noopener">spec #1</a> 为准。',
+  tagOld:'旧规则 · 决策依据',tagNew:'已按新规则更新',
+  aTitle:'A · 派工状态机与资金账本',aQ:'<b>要回答：</b>分阶段结算的状态与资金规则是否自洽？可自由操作，或跑 13 个引导演练。',
+  bTitle:'B · 工人手机端：工作列表与抢单',bQ:'<b>要回答：</b>工人如何最快看懂「这单能不能抢、为什么不能抢」？底部可切换方案 A / B / C，建议用手机或窄窗口。',
+  cTitle:'C · 需求方：发布工作与参考价',cQ:'<b>要回答：</b>需求方如何顺畅发布工作并理解价格提示？可切换方案 A / B / C，以及个人业主 / 企业成员两种身份。',
+  open:'打开原型',verdict:'查看结论',
+  footer:'源码分支：<code>prototype/assignment-ledger</code> · <code>prototype/worker-job-grab</code> · <code>prototype/requester-post-job</code>'},
+ en:{title:'Labors throwaway prototypes',lead:'A labour marketplace for New Zealand. These prototypes exist to settle design questions; they are not the product. All data is fictional and resets on reload.',
+  notice:'The Worker and Requester prototypes follow the current rules: no Retention, the Job price is what the Worker receives, and the 5% + $0.30 Service Fee includes the platform Guarantee. The ledger prototype keeps the old rules as evidence for <a href="'+ADR+'" target="_blank" rel="noopener">ADR 0004</a>. <a href="'+SPEC+'" target="_blank" rel="noopener">Spec #1</a> is the source of truth.',
+  tagOld:'Old rules · Evidence',tagNew:'Current rules',
+  aTitle:'A · Assignment state machine & ledger',aQ:'<b>Question:</b> do the staged-settlement states and money rules hold together? Play freely or run 13 guided walkthroughs.',
+  bTitle:'B · Worker mobile: Job list & Grab',bQ:'<b>Question:</b> how fast can a Worker tell whether a Job can be grabbed, and why not? Switch variants A / B / C at the bottom; best on a phone or narrow window.',
+  cTitle:'C · Requester: post a Job & Price Guide',cQ:'<b>Question:</b> how does a Requester post a Job smoothly and understand the price hint? Switch variants A / B / C and between homeowner / Organization Member.',
+  open:'Open prototype',verdict:'Read verdict',
+  footer:'Source branches: <code>prototype/assignment-ledger</code> · <code>prototype/worker-job-grab</code> · <code>prototype/requester-post-job</code>'}
+};
+function apply(lang){
+  var d=I18N[lang]; document.documentElement.lang=lang==='zh'?'zh-CN':'en';
+  document.title=lang==='zh'?'Labors 原型':'Labors prototypes';
+  document.querySelectorAll('[data-i18n]').forEach(function(el){el.innerHTML=d[el.getAttribute('data-i18n')];});
+  document.querySelectorAll('[data-href]').forEach(function(a){var h=a.getAttribute('data-href');a.href=h+(h.indexOf('?')<0?'?':'&')+'lang='+lang;});
+  document.querySelectorAll('.seg button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.lang===lang);});
+  var u=new URL(location.href);u.searchParams.set('lang',lang);history.replaceState(null,'',u);
+}
+document.querySelectorAll('.seg button').forEach(function(b){b.addEventListener('click',function(){apply(b.dataset.lang);});});
+var p=new URLSearchParams(location.search).get('lang');apply(p==='en'?'en':'zh');
+</script>
+</body>
+</html>
