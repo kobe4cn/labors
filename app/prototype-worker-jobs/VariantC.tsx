@@ -1,124 +1,152 @@
-// PROTOTYPE — 方案 C：紧凑表格 + 大按钮。按「能不能抢」分组，每行右侧一个大 Grab 按钮；按住确认。
+// PROTOTYPE — 方案 C：紧凑列表 + 大按钮。按「能不能抢」分组，每行右侧一个大抢单按钮；按住确认。
 import { useEffect, useRef, useState } from "react";
+import { CATEGORIES, PHASES, SERVICE_AREA_BASE, TIERS, isOpeningSoon, minutesUntil, mmss, money, reliabilityLevel, type CategoryKey, type EvaluatedJob } from "./data";
+import { useI18n } from "./i18n";
+import { Icon } from "./icons";
 import {
-  CATEGORIES,
-  PHASES,
-  TIERS,
-  mmss,
-  money,
-  reliabilityLevel,
-  type CategoryKey,
-  type EvaluatedJob,
-} from "./data";
-import {
+  AccountNotice,
+  BTN_GRAB,
+  CategoryIcon,
+  ICON_BTN,
+  ReasonNotices,
+  RequesterLine,
   RevealedDetails,
   SecuredFacts,
   TranslatedJobText,
   catName,
   equipmentText,
-  retentionLine,
+  locationText,
+  phaseName,
+  shortStatus,
+  warrantyLine,
   type VariantProps,
 } from "./shared";
 
-export const name = "紧凑表格 + 大按钮";
-
 export function VariantC(p: VariantProps) {
+  const { t, lang } = useI18n();
   const [expanded, setExpanded] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<EvaluatedJob | null>(null);
   const [banner, setBanner] = useState<null | { ok: boolean; e: EvaluatedJob }>(null);
   const [showFilter, setShowFilter] = useState(false);
-  const lang = p.worker.lang;
   const rl = reliabilityLevel(p.worker.reliability);
   const mineCount = Object.values(p.statuses).filter((s) => s === "mine").length;
   const tier = TIERS[p.worker.tier];
 
   const groups = [
-    { key: "mine", title: "我的 Assignment", items: p.data.filter((e) => e.status === "mine") },
-    { key: "grab", title: "现在可以 Grab", items: p.data.filter((e) => e.status === "open" && e.canGrab) },
-    { key: "soon", title: "即将对你开放", items: p.data.filter((e) => e.status === "open" && !e.canGrab && !e.inMyPhase) },
-    { key: "no", title: "暂时不能 Grab", items: p.data.filter((e) => e.status === "open" && !e.canGrab && e.inMyPhase) },
+    { key: "mine", title: t("c.groupMine"), items: p.data.filter((e) => e.status === "mine") },
+    { key: "grab", title: t("c.groupGrab"), items: p.data.filter((e) => e.status === "open" && e.canGrab) },
+    { key: "soon", title: t("c.groupSoon"), items: p.data.filter((e) => isOpeningSoon(e)) },
+    { key: "no", title: t("c.groupNo"), items: p.data.filter((e) => e.status === "open" && !e.canGrab && !isOpeningSoon(e)) },
   ].filter((g) => g.items.length);
 
   return (
-    <div className="relative h-full overflow-hidden bg-white text-[13px]">
+    <div className="relative h-full overflow-hidden bg-card">
       <div className="h-full overflow-y-auto">
-        <div className="sticky top-0 z-10 border-b bg-white">
-          <div className="flex items-center justify-between bg-gray-900 px-3 py-2 text-xs text-white">
-            <span>
-              Tier <b>{tier.label}</b>
+        <div className="sticky top-0 z-10 border-b bg-card">
+          <dl className="grid grid-cols-3 bg-foreground px-3 py-2 text-sm text-on-primary">
+            <div>
+              <dt className="text-on-primary/70">{t("c.tier")}</dt>
+              <dd className="font-semibold">{t(`tier.${p.worker.tier}` as const)}</dd>
+            </div>
+            <div>
+              <dt className="text-on-primary/70">{t("c.reliability")}</dt>
+              <dd className="flex items-center gap-1 font-semibold tabular-nums">
+                {p.worker.reliability}
+                {rl !== "ok" && <Icon name="alert" size={14} />}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-on-primary/70">{t("c.active")}</dt>
+              <dd className="font-semibold tabular-nums">
+                {p.worker.activeAssignments + mineCount}/{tier.maxAssignments}
+              </dd>
+            </div>
+          </dl>
+          <button
+            className="flex min-h-12 w-full items-center justify-between gap-2 px-3 text-left"
+            onClick={() => setShowFilter((v) => !v)}
+            aria-expanded={showFilter}
+            aria-controls="c-filter"
+          >
+            <span className="flex min-w-0 items-center gap-1.5 text-base">
+              <Icon name="mapPin" size={18} className="text-muted-foreground" />
+              <span className="truncate">
+                <span className="tabular-nums">
+                  {SERVICE_AREA_BASE} {p.worker.radiusKm} km
+                </span>{" "}
+                ·{" "}
+                {p.worker.categoryFilter.length
+                  ? p.worker.categoryFilter.map((c) => catName(c, lang)).join(t("list.sep"))
+                  : t("common.allCategories")}
+              </span>
             </span>
-            <span className={rl === "ok" ? "" : rl === "warn" ? "text-amber-300" : "text-red-300"}>
-              Reliability <b>{p.worker.reliability}</b>
+            <span className="inline-flex shrink-0 items-center gap-1 font-medium text-primary">
+              <Icon name="sliders" size={16} />
+              {t("c.filter")}
+              <Icon name={showFilter ? "chevronUp" : "chevronDown"} size={16} />
             </span>
-            <span>
-              进行中 <b>{p.worker.activeAssignments + mineCount}/{tier.maxAssignments}</b>
-            </span>
-          </div>
-          <button className="flex w-full items-center justify-between px-3 py-2" onClick={() => setShowFilter((v) => !v)}>
-            <span>
-              📍 Albany {p.worker.radiusKm}km ·{" "}
-              {p.worker.categoryFilter.length ? p.worker.categoryFilter.map((c) => CATEGORIES[c].name[lang]).join("、") : "全部 Category"}
-            </span>
-            <span className="text-blue-600">筛选 {showFilter ? "▴" : "▾"}</span>
           </button>
           {showFilter && (
-            <div className="space-y-2 border-t bg-gray-50 px-3 py-2">
-              <div className="flex gap-1">
+            <div id="c-filter" className="space-y-2 border-t bg-muted px-3 py-3">
+              <div className="flex gap-1.5" role="group" aria-label={t("common.serviceArea")}>
                 {[10, 20, 40].map((r) => (
-                  <button
-                    key={r}
-                    onClick={() => p.setWorker((w) => ({ ...w, radiusKm: r }))}
-                    className={`flex-1 rounded border py-1.5 ${p.worker.radiusKm === r ? "bg-gray-900 text-white" : "bg-white"}`}
-                  >
-                    {r}km
-                  </button>
+                  <Toggle key={r} on={p.worker.radiusKm === r} onClick={() => p.setWorker((w) => ({ ...w, radiusKm: r }))}>
+                    <span className="tabular-nums">{r} km</span>
+                  </Toggle>
                 ))}
               </div>
-              <div className="grid grid-cols-3 gap-1">
+              <div className="grid grid-cols-2 gap-1.5 min-[400px]:grid-cols-3" role="group" aria-label={t("common.category")}>
                 {(Object.keys(CATEGORIES) as CategoryKey[]).map((c) => {
                   const on = p.worker.categoryFilter.includes(c);
                   return (
-                    <button
+                    <Toggle
                       key={c}
+                      on={on}
                       onClick={() =>
                         p.setWorker((w) => ({
                           ...w,
                           categoryFilter: on ? w.categoryFilter.filter((x) => x !== c) : [...w.categoryFilter, c],
                         }))
                       }
-                      className={`rounded border py-1.5 ${on ? "bg-gray-900 text-white" : "bg-white"}`}
                     >
-                      {CATEGORIES[c].icon} {CATEGORIES[c].name[lang]}
-                    </button>
+                      <CategoryIcon category={c} size={16} />
+                      {catName(c, lang)}
+                    </Toggle>
                   );
                 })}
               </div>
             </div>
           )}
-          <div className="flex items-center gap-1 border-t px-3 py-1.5 text-[11px] text-gray-500">
-            开放顺序：<span className="rounded bg-pink-100 px-1 text-pink-800">Favorite 30′</span>→
-            <span className="rounded bg-violet-100 px-1 text-violet-800">Priority 10′</span>→
-            <span className="rounded bg-gray-100 px-1">公开</span>
+          <div className="flex flex-wrap items-center gap-1.5 border-t px-3 py-2 text-sm text-muted-foreground">
+            <span>{t("phase.order")}</span>
+            <span className="rounded bg-primary/10 px-1.5 font-medium text-primary">
+              {phaseName("favorite", t)} <span className="tabular-nums">{PHASES.favorite.minutes}′</span>
+            </span>
+            <Icon name="arrowRight" size={14} />
+            <span className="rounded bg-foreground px-1.5 font-medium text-on-primary">
+              {phaseName("priority", t)} <span className="tabular-nums">{PHASES.priority.minutes}′</span>
+            </span>
+            <Icon name="arrowRight" size={14} />
+            <span className="rounded bg-muted px-1.5 font-medium">{phaseName("public", t)}</span>
           </div>
         </div>
 
-        {rl === "restricted" && (
-          <div className="bg-red-600 px-3 py-2 text-white">
-            Grab 已暂停：Reliability {p.worker.reliability} 低于 60。按时完成手上的 Assignment、30 天内不再 Abandonment 即可恢复。
-          </div>
-        )}
-        {rl === "warn" && <div className="bg-amber-100 px-3 py-2 text-amber-900">Reliability {p.worker.reliability}，再 Abandonment 一次可能暂停 Grab。</div>}
+        <div className="px-3 pt-3 empty:hidden">
+          <AccountNotice worker={p.worker} compact />
+        </div>
 
         {groups.map((g) => (
-          <section key={g.key}>
-            <h2 className="bg-gray-100 px-3 py-1 text-[11px] font-semibold uppercase tracking-wide text-gray-600">
-              {g.title}（{g.items.length}）
+          <section key={g.key} aria-labelledby={`c-group-${g.key}`} className="mt-3">
+            <h2
+              id={`c-group-${g.key}`}
+              className="border-y bg-muted px-3 py-1.5 text-sm font-semibold tracking-wide text-muted-foreground uppercase"
+            >
+              {g.title} <span className="tabular-nums">({g.items.length})</span>
             </h2>
             {g.items.map((e) => (
               <Row
                 key={e.job.id}
                 e={e}
-                lang={lang}
                 expanded={expanded === e.job.id}
                 onToggle={() => setExpanded((x) => (x === e.job.id ? null : e.job.id))}
                 onGrab={() => setConfirm(e)}
@@ -126,33 +154,37 @@ export function VariantC(p: VariantProps) {
             ))}
           </section>
         ))}
-        {groups.length === 0 && <p className="py-10 text-center text-gray-500">没有符合条件的 Job</p>}
+        {groups.length === 0 && <p className="py-12 text-center text-muted-foreground">{t("common.noJobs")}</p>}
         <div className="h-8" />
       </div>
 
-      {banner && (
-        <div
-          className={`absolute inset-x-2 top-2 z-30 rounded-xl p-3 shadow-lg ${banner.ok ? "bg-emerald-600 text-white" : "bg-red-600 text-white"}`}
-          onClick={() => setBanner(null)}
-        >
-          {banner.ok ? (
-            <>
-              <b>✓ Grab 成功</b>：Secured Amount {money(banner.e.job.priceCents)} 已托管，尚未打款。
-              <div className="text-xs opacity-90">{retentionLine(banner.e.job)} · 已移到「我的 Assignment」，点开查看地址和电话</div>
-            </>
-          ) : (
-            <>
-              <b>✗ 已被其他 Worker Grab</b>：「{banner.e.job.title[lang]}」
-              <div className="text-xs opacity-90">先到先得，你没有任何损失。点击关闭。</div>
-            </>
-          )}
-        </div>
-      )}
+      <div className="absolute inset-x-2 top-2 z-30" aria-live="polite">
+        {banner && (
+          <button
+            className={`w-full rounded-xl p-3 text-left shadow-lg ${banner.ok ? "bg-success text-on-primary" : "bg-destructive text-on-primary"}`}
+            onClick={() => setBanner(null)}
+            aria-label={t("common.close")}
+          >
+            <div className="flex gap-2">
+              <Icon name={banner.ok ? "circleCheck" : "circleX"} size={22} className="mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-semibold">
+                  {banner.ok
+                    ? t("c.bannerOk", { price: money(banner.e.job.priceCents) })
+                    : t("c.bannerTaken", { title: banner.e.job.title[lang] })}
+                </div>
+                <div className="mt-0.5 text-sm opacity-95">
+                  {banner.ok ? `${warrantyLine(banner.e.job, t)} · ${t("c.bannerOkSub")}` : t("c.bannerTakenSub")}
+                </div>
+              </div>
+            </div>
+          </button>
+        )}
+      </div>
 
       {confirm && (
         <ConfirmScreen
           e={confirm}
-          lang={lang}
           onCancel={() => setConfirm(null)}
           onConfirm={() => {
             const r = p.grab(confirm.job.id);
@@ -166,79 +198,91 @@ export function VariantC(p: VariantProps) {
   );
 }
 
-function Row({
-  e,
-  lang,
-  expanded,
-  onToggle,
-  onGrab,
-}: {
-  e: EvaluatedJob;
-  lang: VariantProps["worker"]["lang"];
-  expanded: boolean;
-  onToggle: () => void;
-  onGrab: () => void;
-}) {
+function Toggle({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button
+      onClick={onClick}
+      aria-pressed={on}
+      className={`inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 text-sm font-medium transition-colors duration-150 ${
+        on ? "border-foreground bg-foreground text-on-primary" : "bg-card text-foreground hover:bg-background"
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function Row({ e, expanded, onToggle, onGrab }: { e: EvaluatedJob; expanded: boolean; onToggle: () => void; onGrab: () => void }) {
+  const { t, lang } = useI18n();
   const j = e.job;
-  const soon = !e.inMyPhase && e.opensForMeInSec != null && e.blockers.length === 1;
+  const soon = isOpeningSoon(e);
   return (
     <div className="border-b">
       <div className="flex items-stretch">
-        <div role="button" tabIndex={0} onClick={onToggle} className="min-w-0 flex-1 cursor-pointer px-3 py-2 text-left">
+        <button onClick={onToggle} aria-expanded={expanded} className="min-w-0 flex-1 px-3 py-3 text-left transition-colors duration-150 hover:bg-background">
           <div className="flex items-baseline gap-2">
-            <span className="text-base font-bold">{money(j.priceCents)}</span>
-            <span className="truncate">
-              {CATEGORIES[j.category].icon} {j.title[lang]}
+            <span className="text-lg font-bold tabular-nums">{money(j.priceCents)}</span>
+            <span className="flex min-w-0 items-center gap-1.5 text-base">
+              <CategoryIcon category={j.category} size={16} className="self-center text-muted-foreground" />
+              <span className="truncate">{j.title[lang]}</span>
             </span>
           </div>
-          <div className="truncate text-[11px] text-gray-500">
-            {j.delivery ? `${j.delivery.pickupSuburb}→${j.delivery.dropoffSuburb}` : j.suburb} {j.distanceKm}km · {j.timeWindow}
-            {j.equipment.length > 0 && ` · 🛻${equipmentText(j)}`}
+          <div className="truncate text-sm text-muted-foreground">
+            {locationText(j)} {t("common.km", { km: j.distanceKm })} · {j.timeWindow[lang]}
+            {j.equipment.length > 0 && ` · ${equipmentText(j, lang)}`}
           </div>
-          <div className="text-[11px]">
+          <div className="mt-0.5 truncate text-sm">
             {e.status === "mine" ? (
-              <span className="text-emerald-700">Secured · 已托管未打款</span>
+              <span className="font-medium text-success">{t("c.mineLine")}</span>
             ) : (
               <>
-                <span className={e.phase.phase === "favorite" ? "text-pink-700" : e.phase.phase === "priority" ? "text-violet-700" : "text-gray-500"}>
-                  {PHASES[e.phase.phase].short}
-                  {e.phase.endsInSec != null && ` 剩${mmss(e.phase.endsInSec)}`}
+                <span className={e.phase.phase === "public" ? "text-muted-foreground" : "font-medium text-primary"}>
+                  {phaseName(e.phase.phase, t)}
+                  {e.phase.endsInSec != null && <span className="tabular-nums"> {t("common.left", { time: mmss(e.phase.endsInSec) })}</span>}
                 </span>
-                {e.blockers.length > 0 && !soon && <span className="text-red-600"> · {e.blockers[0].title}</span>}
-                {e.warnings.some((w) => w.code === "risk") && <span className="text-amber-600"> · ⚠ Requester 风险</span>}
+                {e.blocker && !soon && <span className="text-destructive"> · {shortStatus(e, t, lang)}</span>}
+                {e.warnings.some((w) => w.code === "risk") && <span className="text-warning"> · {t("c.risk")}</span>}
               </>
             )}
           </div>
-        </div>
-        {e.status === "open" && (
-          <button
-            onClick={e.canGrab ? onGrab : onToggle}
-            className={`w-20 shrink-0 text-sm font-bold ${
-              e.canGrab ? "bg-emerald-600 text-white active:bg-emerald-700" : soon ? "bg-violet-50 text-violet-700" : "bg-gray-100 text-gray-400"
-            }`}
-          >
-            {e.canGrab ? "GRAB" : soon ? mmss(e.opensForMeInSec!) : "原因"}
-          </button>
-        )}
+        </button>
+        {e.status === "open" &&
+          (e.canGrab ? (
+            <button onClick={onGrab} className={`${BTN_GRAB} w-24 shrink-0 rounded-none px-2`}>
+              {t("grab.cta")}
+            </button>
+          ) : (
+            <button
+              onClick={onToggle}
+              aria-expanded={expanded}
+              className={`flex w-24 shrink-0 flex-col items-center justify-center gap-0.5 px-2 text-sm font-semibold transition-colors duration-150 ${
+                soon ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"
+              }`}
+            >
+              <Icon name={soon ? "hourglass" : "info"} size={18} />
+              {soon ? t("common.opensInMin", { min: minutesUntil(e.opensForMeInSec!) }) : t("c.why")}
+            </button>
+          ))}
       </div>
       {expanded && (
-        <div className="space-y-2 bg-gray-50 px-3 py-3">
-          <TranslatedJobText job={j} lang={lang} titleClass="font-semibold" />
-          <div className="grid grid-cols-2 gap-1 text-[12px] text-gray-600">
-            <span>{catName(j, lang)}</span>
-            <span>{retentionLine(j)}</span>
-            <span>
-              {e.requester.name} ★{e.requester.rating}
-            </span>
-            {j.delivery && <span>{j.delivery.load}</span>}
-          </div>
-          {[...e.blockers, ...e.warnings].map((b) => (
-            <div key={b.code} className={`text-[12px] ${e.blockers.includes(b) ? "text-red-700" : "text-amber-700"}`}>
-              • <b>{b.title}</b> {b.detail}
-            </div>
-          ))}
+        <div className="space-y-3 bg-background px-3 py-3">
+          <TranslatedJobText job={j} />
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+            <dt className="text-muted-foreground">{t("common.category")}</dt>
+            <dd>{catName(j.category, lang)}</dd>
+            <dt className="text-muted-foreground">{t("common.warranty")}</dt>
+            <dd>{warrantyLine(j, t)}</dd>
+            {j.delivery && (
+              <>
+                <dt className="text-muted-foreground">{t("common.load")}</dt>
+                <dd>{j.delivery.load[lang]}</dd>
+              </>
+            )}
+          </dl>
+          <RequesterLine e={e} hint />
+          <ReasonNotices e={e} compact />
           {e.status === "mine" && (
-            <div className="space-y-2 rounded border border-emerald-300 bg-white p-2">
+            <div className="space-y-3 rounded-lg border border-l-4 border-l-success bg-card p-3">
               <SecuredFacts job={j} compact />
               <RevealedDetails e={e} />
             </div>
@@ -249,17 +293,8 @@ function Row({
   );
 }
 
-function ConfirmScreen({
-  e,
-  lang,
-  onCancel,
-  onConfirm,
-}: {
-  e: EvaluatedJob;
-  lang: VariantProps["worker"]["lang"];
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
+function ConfirmScreen({ e, onCancel, onConfirm }: { e: EvaluatedJob; onCancel: () => void; onConfirm: () => void }) {
+  const { t, lang } = useI18n();
   const [holding, setHolding] = useState(false);
   const [progress, setProgress] = useState(0);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -278,58 +313,66 @@ function ConfirmScreen({
   }, [progress]);
 
   const j = e.job;
+  const rows: [string, React.ReactNode][] = [
+    [t("common.category"), catName(j.category, lang)],
+    [t("common.timeWindow"), <span className="tabular-nums">{j.timeWindow[lang]}</span>],
+    [t("common.location"), `${j.suburb} · ${t("common.km", { km: j.distanceKm })}`],
+    ...(j.equipment.length > 0 ? ([[t("common.equipment"), equipmentText(j, lang)]] as [string, React.ReactNode][]) : []),
+    [t("common.payment"), t("price.fullOnAcceptance")],
+    [t("common.warranty"), warrantyLine(j, t)],
+  ];
+  const holdKey = (down: boolean) => (ev: React.KeyboardEvent) => {
+    if (ev.key === " " || ev.key === "Enter") {
+      ev.preventDefault();
+      setHolding(down);
+    }
+  };
+
   return (
-    <div className="absolute inset-0 z-20 flex flex-col bg-white">
-      <div className="flex-1 space-y-3 overflow-y-auto p-4">
-        <button onClick={onCancel} className="text-blue-600">
-          ✕ 取消
+    <div className="absolute inset-0 z-20 flex flex-col bg-card" role="dialog" aria-modal="true" aria-labelledby="c-confirm-title">
+      <div className="flex items-center justify-between border-b px-2 py-1">
+        <span id="c-confirm-title" className="px-2 text-base font-semibold">
+          {t("c.confirmEyebrow")}
+        </span>
+        <button onClick={onCancel} className={ICON_BTN} aria-label={t("common.cancel")}>
+          <Icon name="x" size={22} />
         </button>
-        <div className="text-sm text-gray-500">确认 Grab</div>
-        <div className="text-4xl font-bold">{money(j.priceCents)}</div>
-        <div className="text-gray-700">{j.title[lang]}</div>
-        <table className="w-full text-sm">
-          <tbody className="[&_td]:border-b [&_td]:py-2">
-            <tr>
-              <td className="text-gray-500">Category</td>
-              <td>{catName(j, lang)}</td>
-            </tr>
-            <tr>
-              <td className="text-gray-500">Time Window</td>
-              <td>{j.timeWindow}</td>
-            </tr>
-            <tr>
-              <td className="text-gray-500">地点</td>
-              <td>
-                {j.suburb} · {j.distanceKm}km
-              </td>
-            </tr>
-            {j.equipment.length > 0 && (
-              <tr>
-                <td className="text-gray-500">Equipment</td>
-                <td>{equipmentText(j)}</td>
+      </div>
+      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        <div>
+          <div className="text-4xl font-bold tracking-tight tabular-nums">{money(j.priceCents)}</div>
+          <div className="mt-1 text-lg">{j.title[lang]}</div>
+        </div>
+        <table className="w-full text-base">
+          <tbody>
+            {rows.map(([k, v]) => (
+              <tr key={k} className="border-b">
+                <th scope="row" className="w-28 py-2.5 pr-3 text-left align-top font-normal text-muted-foreground">
+                  {k}
+                </th>
+                <td className="py-2.5">{v}</td>
               </tr>
-            )}
-            <tr>
-              <td className="text-gray-500">付款</td>
-              <td>{retentionLine(j)}</td>
-            </tr>
+            ))}
           </tbody>
         </table>
-        <ul className="list-disc space-y-1 pl-5 text-xs text-gray-600">
-          <li>一口价，先到先得，不能议价。</li>
-          <li>Grab 后放弃（Abandonment）会扣减 Reliability；开工前 24 小时内放弃扣得更多。</li>
-          <li>Grab 成功后才显示详细地址{j.delivery && "、Pickup Reference"}和 Requester 电话。</li>
+        <RequesterLine e={e} hint />
+        <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
+          <li>{t("grab.bulletFixed")}</li>
+          <li>{t("grab.bulletAbandon")}</li>
+          <li>{t(j.delivery ? "grab.bulletRevealPickup" : "grab.bulletReveal")}</li>
         </ul>
       </div>
-      <div className="p-4">
+      <div className="border-t p-4">
         <button
           onPointerDown={() => setHolding(true)}
           onPointerUp={() => setHolding(false)}
           onPointerLeave={() => setHolding(false)}
-          className="relative h-20 w-full overflow-hidden rounded-2xl bg-emerald-700 text-xl font-bold text-white select-none"
+          onKeyDown={holdKey(true)}
+          onKeyUp={holdKey(false)}
+          className={`${BTN_GRAB} relative h-20 w-full overflow-hidden rounded-2xl select-none`}
         >
-          <span className="absolute inset-y-0 left-0 bg-emerald-400/60" style={{ width: `${progress}%` }} />
-          <span className="relative">{holding ? "继续按住…" : "按住 1 秒确认 Grab"}</span>
+          <span className="absolute inset-y-0 left-0 bg-foreground/25" style={{ width: `${progress}%` }} aria-hidden="true" />
+          <span className="relative">{holding ? t("grab.holding") : t("grab.hold")}</span>
         </button>
       </div>
     </div>

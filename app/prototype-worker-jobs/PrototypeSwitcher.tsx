@@ -1,6 +1,9 @@
-// PROTOTYPE — 底部浮动切换条：左右箭头 / ← → 键切换 ?variant=，可展开假数据状态面板。
+// PROTOTYPE — 底部切换条：左右箭头 / ← → 键切换 ?variant=，中文 / EN 切换 ?lang=，可展开假数据状态面板。
+// 原型会发布成静态站点供评审，所以生产构建里也显示（不再只在 dev 显示）。
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router";
+import { LANG_OPTIONS, useI18n, type Lang } from "./i18n";
+import { Icon } from "./icons";
 
 export function PrototypeSwitcher({
   variants,
@@ -13,25 +16,27 @@ export function PrototypeSwitcher({
   summary: React.ReactNode;
   children?: React.ReactNode; // 展开的状态面板
 }) {
+  const { t, lang } = useI18n();
   const [, setSearchParams] = useSearchParams();
   const [panelOpen, setPanelOpen] = useState(false);
   const idx = Math.max(0, variants.findIndex((v) => v.key === current));
 
-  const go = (delta: number) => {
-    const next = variants[(idx + delta + variants.length) % variants.length].key;
+  const setParam = (k: string, v: string) =>
     setSearchParams(
       (sp) => {
-        sp.set("variant", next);
+        sp.set(k, v);
         return sp;
       },
       { replace: true, preventScrollReset: true },
     );
-  };
+
+  const go = (delta: number) => setParam("variant", variants[(idx + delta + variants.length) % variants.length].key);
+  const setLang = (l: Lang) => setParam("lang", l);
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
-      const t = ev.target as HTMLElement | null;
-      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      const el = ev.target as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
       if (ev.key === "ArrowLeft") go(-1);
       if (ev.key === "ArrowRight") go(1);
     };
@@ -39,35 +44,69 @@ export function PrototypeSwitcher({
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  if (!import.meta.env.DEV) return null;
-
   return (
-    <div className="fixed inset-x-0 bottom-2 z-50 flex flex-col items-center gap-2 px-2 font-sans">
+    <div
+      className="relative z-50 shrink-0 border-t border-foreground/20 bg-foreground text-on-primary [&_:focus-visible]:outline-on-primary"
+      style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+    >
       {panelOpen && children && (
-        <div className="max-h-[60vh] w-full max-w-[420px] overflow-y-auto rounded-2xl border-2 border-yellow-400 bg-zinc-900 p-3 text-xs text-zinc-100 shadow-2xl">
-          {children}
+        <div className="absolute inset-x-0 bottom-full flex justify-center px-2 pb-2">
+          <div
+            id="proto-state-panel"
+            className="max-h-[60dvh] w-full max-w-[440px] overflow-y-auto rounded-2xl bg-foreground p-4 text-sm text-on-primary shadow-2xl ring-1 ring-on-primary/15"
+          >
+            {children}
+          </div>
         </div>
       )}
-      <div className="flex w-full max-w-[420px] flex-col rounded-2xl border-2 border-yellow-400 bg-zinc-900 text-white shadow-2xl">
-        <div className="flex items-center">
-          <button className="px-4 py-2 text-lg" onClick={() => go(-1)} aria-label="上一个方案">
-            ◀
+      <div className="mx-auto flex w-full max-w-[440px] flex-col">
+        <div className="flex items-center gap-1 px-1 pt-1">
+          <button className={SW_ICON_BTN} onClick={() => go(-1)} aria-label={t("proto.prev")}>
+            <Icon name="chevronLeft" size={22} />
           </button>
-          <div className="flex-1 text-center text-sm">
-            <span className="mr-1 rounded bg-yellow-400 px-1.5 font-bold text-black">{variants[idx].key}</span>
+          <div className="min-w-0 flex-1 truncate text-center text-base">
+            <span className="mr-1.5 rounded bg-on-primary px-1.5 font-bold text-foreground">{variants[idx].key}</span>
             {variants[idx].name}
-            <span className="ml-1 text-zinc-400">
+            <span className="ml-1.5 text-sm tabular-nums text-on-primary/70">
               {idx + 1}/{variants.length}
             </span>
           </div>
-          <button className="px-4 py-2 text-lg" onClick={() => go(1)} aria-label="下一个方案">
-            ▶
+          <button className={SW_ICON_BTN} onClick={() => go(1)} aria-label={t("proto.next")}>
+            <Icon name="chevronRight" size={22} />
           </button>
+          <div role="group" aria-label={t("proto.langGroup")} className="ml-1 flex rounded-lg bg-on-primary/10 p-0.5">
+            {LANG_OPTIONS.map((o) => (
+              <button
+                key={o.key}
+                onClick={() => setLang(o.key)}
+                aria-pressed={lang === o.key}
+                lang={o.key === "zh" ? "zh-Hans" : "en"}
+                className={`min-h-11 min-w-11 rounded-md px-2 text-sm font-semibold transition-colors duration-150 ${
+                  lang === o.key ? "bg-on-primary text-foreground" : "text-on-primary/80 hover:text-on-primary"
+                }`}
+              >
+                {o.label}
+              </button>
+            ))}
+          </div>
         </div>
-        <button className="border-t border-zinc-700 px-3 py-1 text-left text-[11px] text-zinc-300" onClick={() => setPanelOpen((v) => !v)}>
-          {summary} <span className="float-right text-yellow-300">{panelOpen ? "收起 ▾" : "改状态 ▴"}</span>
+        <button
+          className="flex min-h-11 items-center gap-2 px-3 text-left text-sm text-on-primary/80"
+          onClick={() => setPanelOpen((v) => !v)}
+          aria-expanded={panelOpen}
+          aria-controls="proto-state-panel"
+        >
+          <span className="min-w-0 flex-1 truncate tabular-nums">{summary}</span>
+          <span className="inline-flex shrink-0 items-center gap-1 font-medium text-on-primary">
+            <Icon name="sliders" size={16} />
+            {panelOpen ? t("proto.closeState") : t("proto.editState")}
+            <Icon name={panelOpen ? "chevronDown" : "chevronUp"} size={16} />
+          </span>
         </button>
       </div>
     </div>
   );
 }
+
+const SW_ICON_BTN =
+  "inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-on-primary transition-colors duration-150 hover:bg-on-primary/10";

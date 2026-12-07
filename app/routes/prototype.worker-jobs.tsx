@@ -1,6 +1,6 @@
 // PROTOTYPE — 「Worker 在手机上浏览 Job 列表、查看 Job 详情并 Grab 时界面应该是什么样？」
-// 三个方案挂在 /prototype/worker-jobs，通过 ?variant=A|B|C 切换；全部内存假数据，不接后端。
-// 界面文案固定为简体中文；语言设置只影响 Job 内容（机器翻译）和 Category 名称。
+// 三个方案挂在 /prototype/worker-jobs，通过 ?variant=A|B|C 切换，?lang=zh|en 切换界面语言；全部内存假数据，不接后端。
+// 会以 ssr:false + prerender 发布成静态站点：URL 参数只在客户端读取（首帧用默认值，hydrate 之后再读），不用 loader/action。
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import type { Route } from "./+types/prototype.worker-jobs";
@@ -9,7 +9,6 @@ import {
   DEFAULT_WORKER,
   EQUIPMENT,
   JOBS,
-  LANGS,
   REQUESTERS,
   TIERS,
   attemptGrab,
@@ -18,29 +17,43 @@ import {
   reliabilityLevel,
   type CredentialKey,
   type EquipmentKey,
+  type HiddenReason,
   type JobStatus,
   type TierKey,
   type WorkerState,
 } from "../prototype-worker-jobs/data";
+import { I18nContext, makeT, parseLang, type T } from "../prototype-worker-jobs/i18n";
+import { Icon } from "../prototype-worker-jobs/icons";
 import { PrototypeSwitcher } from "../prototype-worker-jobs/PrototypeSwitcher";
-import { VariantA, name as nameA } from "../prototype-worker-jobs/VariantA";
-import { VariantB, name as nameB } from "../prototype-worker-jobs/VariantB";
-import { VariantC, name as nameC } from "../prototype-worker-jobs/VariantC";
+import { joinList } from "../prototype-worker-jobs/shared";
+import { VariantA } from "../prototype-worker-jobs/VariantA";
+import { VariantB } from "../prototype-worker-jobs/VariantB";
+import { VariantC } from "../prototype-worker-jobs/VariantC";
 
 export function meta({}: Route.MetaArgs) {
-  return [{ title: "PROTOTYPE · Worker Job 列表与 Grab" }];
+  return [{ title: "PROTOTYPE · Worker Jobs / 工人端工作列表" }];
 }
 
 const VARIANTS = [
-  { key: "A", name: nameA, C: VariantA },
-  { key: "B", name: nameB, C: VariantB },
-  { key: "C", name: nameC, C: VariantC },
-];
+  { key: "A", nameKey: "a.name", C: VariantA },
+  { key: "B", nameKey: "b.name", C: VariantB },
+  { key: "C", nameKey: "c.name", C: VariantC },
+] as const;
 
 export default function PrototypeWorkerJobs() {
   const [searchParams] = useSearchParams();
-  const variantKey = searchParams.get("variant") ?? "A";
+  // 静态预渲染的 HTML 没有查询参数；首帧统一用默认值，hydrate 后再读 URL，避免 hydration 不一致
+  const [hydrated, setHydrated] = useState(false);
+  useEffect(() => setHydrated(true), []);
+  const variantKey = hydrated ? (searchParams.get("variant") ?? "A") : "A";
+  const lang = parseLang(hydrated ? searchParams.get("lang") : null);
   const variant = VARIANTS.find((v) => v.key === variantKey) ?? VARIANTS[0];
+  const i18n = useMemo(() => ({ lang, t: makeT(lang) }), [lang]);
+  const { t } = i18n;
+
+  useEffect(() => {
+    document.documentElement.lang = lang === "zh" ? "zh-Hans" : "en";
+  }, [lang]);
 
   const [worker, setWorkerState] = useState<WorkerState>(DEFAULT_WORKER);
   const [statuses, setStatuses] = useState<Record<string, JobStatus>>({});
@@ -49,8 +62,8 @@ export default function PrototypeWorkerJobs() {
 
   useEffect(() => {
     if (paused) return;
-    const t = setInterval(() => setSimSec((s) => s + 1), 1000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setSimSec((s) => s + 1), 1000);
+    return () => clearInterval(timer);
   }, [paused]);
 
   const { list, hidden } = useMemo(() => evaluate(worker, statuses, simSec), [worker, statuses, simSec]);
@@ -64,152 +77,168 @@ export default function PrototypeWorkerJobs() {
   };
 
   const V = variant.C;
-  const toggle = <T,>(arr: T[], v: T) => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v]);
+  const toggle = <X,>(arr: X[], v: X) => (arr.includes(v) ? arr.filter((x) => x !== v) : [...arr, v]);
   const rl = reliabilityLevel(worker.reliability);
 
   return (
-    <div className="min-h-dvh bg-zinc-300 text-gray-900">
-      {/* Tailwind 4 默认边框色是 currentColor，原型里统一成浅灰 */}
-      <style>{"@layer base { *, ::before, ::after { border-color: #e5e7eb; } }"}</style>
-      <div className="mx-auto h-[calc(100dvh-84px)] w-full max-w-[400px] overflow-hidden bg-white sm:mt-2 sm:rounded-2xl sm:border sm:border-zinc-400">
-        <V
-          key={variant.key}
-          data={list}
-          worker={worker}
-          setWorker={setWorker}
-          simSec={simSec}
-          grab={grab}
-          statuses={statuses}
-        />
-      </div>
-
-      <PrototypeSwitcher
-        variants={VARIANTS.map(({ key, name }) => ({ key, name }))}
-        current={variant.key}
-        summary={
-          <>
-            Tier {TIERS[worker.tier].label} · Reliability {worker.reliability}
-            {rl !== "ok" && (rl === "warn" ? "⚠" : "⛔")} · {LANGS.find((l) => l.key === worker.lang)!.label} · 时钟 +
-            {mmss(simSec)}
-            {paused && "⏸"}
-          </>
-        }
-      >
-        <div className="space-y-3">
-          <div className="text-[11px] text-yellow-300">PROTOTYPE 状态面板：修改假 Worker，看不同 Worker 看到的效果</div>
-          <Field label="Tier">
-            {(Object.keys(TIERS) as TierKey[]).map((t) => (
-              <Pill key={t} on={worker.tier === t} onClick={() => setWorker((w) => ({ ...w, tier: t }))}>
-                {TIERS[t].label}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="Reliability">
-            {[92, 72, 50].map((r) => (
-              <Pill key={r} on={worker.reliability === r} onClick={() => setWorker((w) => ({ ...w, reliability: r }))}>
-                {r} {r === 92 ? "正常" : r === 72 ? "预警" : "受限"}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="语言">
-            {LANGS.map((l) => (
-              <Pill key={l.key} on={worker.lang === l.key} onClick={() => setWorker((w) => ({ ...w, lang: l.key }))}>
-                {l.label}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="Favorite">
-            {["r1", "r2"].map((id) => (
-              <Pill key={id} on={worker.favoriteOf.includes(id)} onClick={() => setWorker((w) => ({ ...w, favoriteOf: toggle(w.favoriteOf, id) }))}>
-                {REQUESTERS[id].name}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="被 Block">
-            {["r5", "r4"].map((id) => (
-              <Pill key={id} on={worker.blockedBy.includes(id)} onClick={() => setWorker((w) => ({ ...w, blockedBy: toggle(w.blockedBy, id) }))}>
-                {REQUESTERS[id].name}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="Equipment">
-            {(Object.keys(EQUIPMENT) as EquipmentKey[]).map((e) => (
-              <Pill key={e} on={worker.equipment.includes(e)} onClick={() => setWorker((w) => ({ ...w, equipment: toggle(w.equipment, e) }))}>
-                {EQUIPMENT[e]}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="Credential">
-            {(Object.keys(CREDENTIALS) as CredentialKey[]).map((c) => (
-              <Pill key={c} on={worker.credentials.includes(c)} onClick={() => setWorker((w) => ({ ...w, credentials: toggle(w.credentials, c) }))}>
-                {CREDENTIALS[c]}
-              </Pill>
-            ))}
-          </Field>
-          <Field label="其他">
-            <Pill on={worker.showUpcoming} onClick={() => setWorker((w) => ({ ...w, showUpcoming: !w.showUpcoming }))}>
-              预告未轮到我的 Job
-            </Pill>
-            <Pill on={worker.forceFail} onClick={() => setWorker((w) => ({ ...w, forceFail: !w.forceFail }))}>
-              下次 Grab 必失败
-            </Pill>
-          </Field>
-          <Field label="时钟">
-            <Pill on={paused} onClick={() => setPaused((v) => !v)}>
-              {paused ? "▶ 继续" : "⏸ 暂停"}
-            </Pill>
-            <Pill on={false} onClick={() => setSimSec((s) => s + 300)}>
-              快进 5 分钟
-            </Pill>
-            <Pill on={false} onClick={() => setSimSec(0)}>
-              时钟归零
-            </Pill>
-          </Field>
-          <Field label="重置">
-            <Pill on={false} onClick={() => setStatuses({})}>
-              清空 Grab 结果
-            </Pill>
-            <Pill
-              on={false}
-              onClick={() => {
-                setWorkerState(DEFAULT_WORKER);
-                setStatuses({});
-                setSimSec(0);
-              }}
-            >
-              全部重置
-            </Pill>
-          </Field>
-          <div className="border-t border-zinc-700 pt-2">
-            <div className="mb-1 text-zinc-400">
-              可见 {list.length} 个 · 隐藏 {hidden.length} 个（Worker 看不到隐藏原因，这里仅供评审）
-            </div>
-            <ul className="space-y-0.5 text-zinc-400">
-              {hidden.map((h) => (
-                <li key={h.job.id}>
-                  {h.job.id} {h.job.title["zh-Hans"]}：{h.reason}
-                </li>
-              ))}
-            </ul>
+    <I18nContext.Provider value={i18n}>
+      <div className="flex h-dvh flex-col bg-background font-sans text-foreground [color-scheme:light]">
+        <main className="flex min-h-0 flex-1 justify-center sm:px-4 sm:py-4">
+          <div className="relative h-full w-full max-w-[440px] overflow-hidden bg-card sm:rounded-2xl sm:border sm:shadow-sm">
+            <V key={variant.key} data={list} worker={worker} setWorker={setWorker} simSec={simSec} grab={grab} statuses={statuses} />
           </div>
-        </div>
-      </PrototypeSwitcher>
-    </div>
+        </main>
+
+        <PrototypeSwitcher
+          variants={VARIANTS.map(({ key, nameKey }) => ({ key, name: t(nameKey) }))}
+          current={variant.key}
+          summary={
+            <>
+              {t("proto.summary", { tier: t(`tier.${worker.tier}` as const), score: worker.reliability, time: mmss(simSec) })}
+              {rl !== "ok" && <Icon name="alert" size={14} className="ml-1 inline align-[-2px]" />}
+              {paused && t("proto.paused")}
+            </>
+          }
+        >
+          <div className="space-y-3">
+            <p className="text-on-primary/80">{t("proto.panelIntro")}</p>
+            <Field label={t("proto.fieldTier")}>
+              {(Object.keys(TIERS) as TierKey[]).map((k) => (
+                <Pill key={k} on={worker.tier === k} onClick={() => setWorker((w) => ({ ...w, tier: k }))}>
+                  {t(`tier.${k}` as const)}
+                </Pill>
+              ))}
+            </Field>
+            <Field label={t("proto.fieldReliability")}>
+              {([
+                [92, "proto.relOk"],
+                [72, "proto.relWarn"],
+                [50, "proto.relRestricted"],
+              ] as const).map(([r, k]) => (
+                <Pill key={r} on={worker.reliability === r} onClick={() => setWorker((w) => ({ ...w, reliability: r }))}>
+                  <span className="tabular-nums">{r}</span> {t(k)}
+                </Pill>
+              ))}
+            </Field>
+            <Field label={t("proto.fieldBan")}>
+              <Pill on={worker.banned} onClick={() => setWorker((w) => ({ ...w, banned: !w.banned }))}>
+                {t("proto.banPill")}
+              </Pill>
+            </Field>
+            <Field label={t("proto.fieldFavorite")}>
+              {["r1", "r2"].map((id) => (
+                <Pill key={id} on={worker.favoriteOf.includes(id)} onClick={() => setWorker((w) => ({ ...w, favoriteOf: toggle(w.favoriteOf, id) }))}>
+                  {REQUESTERS[id].name}
+                </Pill>
+              ))}
+            </Field>
+            <Field label={t("proto.fieldBlock")}>
+              {["r5", "r4"].map((id) => (
+                <Pill key={id} on={worker.blockedBy.includes(id)} onClick={() => setWorker((w) => ({ ...w, blockedBy: toggle(w.blockedBy, id) }))}>
+                  {REQUESTERS[id].name}
+                </Pill>
+              ))}
+            </Field>
+            <Field label={t("proto.fieldEquipment")}>
+              {(Object.keys(EQUIPMENT) as EquipmentKey[]).map((e) => (
+                <Pill key={e} on={worker.equipment.includes(e)} onClick={() => setWorker((w) => ({ ...w, equipment: toggle(w.equipment, e) }))}>
+                  {EQUIPMENT[e][lang]}
+                </Pill>
+              ))}
+            </Field>
+            <Field label={t("proto.fieldCredential")}>
+              {(Object.keys(CREDENTIALS) as CredentialKey[]).map((c) => (
+                <Pill key={c} on={worker.credentials.includes(c)} onClick={() => setWorker((w) => ({ ...w, credentials: toggle(w.credentials, c) }))}>
+                  {CREDENTIALS[c][lang]}
+                </Pill>
+              ))}
+            </Field>
+            <Field label={t("proto.fieldOther")}>
+              <Pill on={worker.forceFail} onClick={() => setWorker((w) => ({ ...w, forceFail: !w.forceFail }))}>
+                {t("proto.forceFail")}
+              </Pill>
+            </Field>
+            <Field label={t("proto.fieldClock")}>
+              <Pill on={paused} onClick={() => setPaused((v) => !v)}>
+                <Icon name={paused ? "play" : "pause"} size={14} />
+                {paused ? t("proto.resume") : t("proto.pause")}
+              </Pill>
+              <Pill on={false} onClick={() => setSimSec((s) => s + 300)}>
+                <Icon name="fastForward" size={14} />
+                {t("proto.ff")}
+              </Pill>
+              <Pill on={false} onClick={() => setSimSec(0)}>
+                {t("proto.clockReset")}
+              </Pill>
+            </Field>
+            <Field label={t("proto.fieldReset")}>
+              <Pill on={false} onClick={() => setStatuses({})}>
+                {t("proto.clearGrabs")}
+              </Pill>
+              <Pill
+                on={false}
+                onClick={() => {
+                  setWorkerState(DEFAULT_WORKER);
+                  setStatuses({});
+                  setSimSec(0);
+                }}
+              >
+                <Icon name="rotateCcw" size={14} />
+                {t("proto.resetAll")}
+              </Pill>
+            </Field>
+            <div className="border-t border-on-primary/20 pt-3">
+              <div className="mb-1 text-on-primary/80">{t("proto.visibility", { v: list.length, h: hidden.length })}</div>
+              <ul className="space-y-0.5 text-on-primary/80">
+                {hidden.map((h) => (
+                  <li key={h.job.id}>
+                    {h.job.id} {h.job.title[lang]}：{hiddenText(h.reason, t, lang)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </PrototypeSwitcher>
+      </div>
+    </I18nContext.Provider>
   );
+}
+
+function hiddenText(r: HiddenReason, t: T, lang: "zh" | "en") {
+  switch (r.code) {
+    case "blocked":
+      return t("hidden.blocked", { name: r.requester });
+    case "taken":
+      return t("hidden.taken");
+    case "area":
+      return t("hidden.area", { km: r.km, radius: r.radius });
+    case "equipment":
+      return t("hidden.equipment", { list: joinList(r.missing.map((e) => EQUIPMENT[e][lang]), t) });
+    case "filter":
+      return t("hidden.filter");
+    case "favoriteOnly":
+      return t("hidden.favoriteOnly");
+  }
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-start gap-2">
-      <div className="w-16 shrink-0 pt-1 text-zinc-400">{label}</div>
-      <div className="flex flex-wrap gap-1">{children}</div>
+    <div className="flex flex-col gap-1.5 sm:flex-row sm:items-start sm:gap-3">
+      <div className="shrink-0 text-on-primary/70 sm:w-28 sm:pt-2.5">{label}</div>
+      <div className="flex flex-wrap gap-1.5">{children}</div>
     </div>
   );
 }
 
 function Pill({ on, onClick, children }: { on: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button onClick={onClick} className={`rounded-full border px-2 py-0.5 ${on ? "border-yellow-400 bg-yellow-400 text-black" : "border-zinc-600"}`}>
+    <button
+      onClick={onClick}
+      aria-pressed={on}
+      className={`inline-flex min-h-11 items-center gap-1.5 rounded-full border px-3 text-sm transition-colors duration-150 ${
+        on ? "border-on-primary bg-on-primary font-medium text-foreground" : "border-on-primary/30 text-on-primary hover:bg-on-primary/10"
+      }`}
+    >
       {children}
     </button>
   );
