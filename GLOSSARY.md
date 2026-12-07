@@ -4,6 +4,8 @@
 
 ## Language
 
+下列英文术语用于代码与文档；界面按用户语言显示统一译名，_Avoid_ 不约束界面文案。
+
 ### 参与方
 
 **Requester**:
@@ -31,7 +33,7 @@ Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管�
 _Avoid_: Certificate、License（作为统称时）、Badge
 
 **Tier**:
-Worker 的能力与经验等级，由完成单数、评分和 Credential 决定，决定能否进入 Priority Window。
+Worker 的能力与经验等级，由完成单数、评分和 Credential 决定，决定能否进入 Priority Window 以及可同时持有的 Assignment 上限。
 _Avoid_: 等级分、Level、Rank
 
 **Reliability**:
@@ -73,7 +75,7 @@ _Avoid_: 预约时间、Schedule、Slot
 _Avoid_: 提货码、Order number、PO
 
 **Category**:
-平台统一维护的 Job 工作类别，如送货、搬运、清洗、水、电、一般维修；决定 Retention 比例、质保期和凭证要求。
+平台统一维护的 Job 工作类别，如送货、搬运、清洗、水、电、一般维修；决定质保期、Call-out Fee 和凭证要求。
 _Avoid_: 工种、Skill、Tag、Service type
 
 **Price Guide**:
@@ -109,7 +111,7 @@ Requester 对 Worker 提交的完工凭证的确认；超时未回应视为自�
 _Avoid_: 验收通过、Approval、Sign-off
 
 **Rework**:
-Acceptance 未通过或 Dispute 裁决后，Worker 对同一 Assignment 的一次重新施工，之后再次提交 Completion Evidence。
+Acceptance 首次未通过或 Dispute 裁决要求时，Worker 对同一 Assignment 的一次重新施工，之后再次提交 Completion Evidence；每个 Assignment 至多因打回和裁决各一次。
 _Avoid_: 返修（返修指 Warranty Claim）、Redo
 
 **Warranty Claim**:
@@ -117,7 +119,7 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。
 _Avoid_: 投诉、Complaint、Claim
 
 **Cancellation**:
@@ -125,27 +127,39 @@ Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Cal
 _Avoid_: 撤单、Refund request
 
 **Abandonment**:
-Worker 抢单后放弃 Assignment，Job 重新回到可抢状态，并扣减该 Worker 的 Reliability。
+Worker 抢单后放弃 Assignment，扣减该 Worker 的 Reliability；发生在 Time Window 开始前则 Job 重新回到可抢状态，开始后则 Job 过期并全额退款。
 _Avoid_: 弃单、Worker cancellation、No-show（仅指未到场时）
 
 ### 资金
 
 **Secured Amount**:
-Requester 已付、由平台托管并锁定给某个 Assignment 的 Worker 应得金额，Worker 抢单后即可看到，但尚未打款。
+Requester 已付、由平台托管并锁定给某个 Assignment 的 Job 价格，Worker 抢单后即可看到，Acceptance 时全额打款。
 _Avoid_: Deposit、定金、预付款
 
 **Retention**:
-Acceptance 时从 Worker 应得金额中扣下、质保期满后才放给 Worker 的部分，比例和质保期按 Category 设定。
+（不启用，见 ADR 0004）从 Worker 应得金额中扣下、质保期满后才放给 Worker 的部分。平台目前不扣 Retention，任何把 Job 价格延后支付以担保履约的做法都属于 Retention。
 _Avoid_: 尾款、质保金、Warranty fee、Holdback
 
+**Guarantee**:
+质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。
+_Avoid_: 保险、Insurance、Warranty、赔付金
+
+**Additional Bonus**:
+平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，不属于任何 Job 价格的一部分。
+_Avoid_: 尾款、返还、Tip、Incentive（作为统称时）
+
 **Payout**:
-平台按周把 Worker 已到期的应得金额汇总打到其银行账户的一次转账。
+平台按周把 Worker 已到期的 Job 价格和 Additional Bonus 汇总、扣除 Recovery 后打到其银行账户的一次转账。
 _Avoid_: 提现、Withdrawal、Settlement、结算
 
+**Recovery**:
+Guarantee 赔付后，平台从该 Worker 以后的 Payout 中分次扣回赔付金额的过程。
+_Avoid_: 罚款、Penalty、Chargeback、扣款
+
 **Call-out Fee**:
-Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而由 Requester 支付给 Worker 的固定上门费，金额按 Category 设定。
+Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费，金额按 Category 设定且不超过 Job 价格，余额退回 Requester。
 _Avoid_: 上门费、Visit fee、Cancellation fee
 
 **Service Fee**:
-平台在 Requester 付款时单独收取的费用，用于覆盖支付成本和平台抽成，不影响 Worker 的到手价格。
+平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。
 _Avoid_: 佣金、Commission、手续费、Platform fee
