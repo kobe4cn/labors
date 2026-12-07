@@ -1,15 +1,88 @@
 @import "tailwindcss";
 
+/* 语义 token（Minimalism / Swiss）。组件里只用这些 token，不写裸 hex。 */
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif,
-    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --font-sans: Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+
+  --color-primary: #1e40af;
+  --color-on-primary: #ffffff;
+  --color-secondary: #3b82f6;
+  /* accent 只用于"付款并发布"。白字在 #EA580C 上对比度只有 3.6:1，按钮文字用 foreground（5.0:1）。 */
+  --color-accent: #ea580c;
+  --color-on-accent: #0f172a;
+  --color-background: #f8fafc;
+  --color-card: #ffffff;
+  --color-foreground: #0f172a;
+  --color-muted: #f1f5f9;
+  --color-muted-foreground: #475569;
+  --color-border: #e2e8f0;
+  --color-success: #15803d;
+  --color-warning: #b45309;
+  --color-destructive: #dc2626;
+}
+
+/* 正文：移动端 16px，桌面 14px */
+@utility text-body {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  @media (width >= 64rem) {
+    font-size: 0.875rem;
+    line-height: 1.375rem;
+  }
 }
 
 html,
 body {
-  @apply bg-white dark:bg-gray-950;
+  @apply bg-background text-foreground font-sans antialiased;
+  -webkit-text-size-adjust: 100%;
+}
 
-  @media (prefers-color-scheme: dark) {
-    color-scheme: dark;
+:focus-visible {
+  outline: 2px solid var(--color-secondary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
   }
+}
+
+/* 方案 C 的价格滑杆：轨道用 --range-bg 着色（区间外 warning / 区间内 primary / 高于区间 secondary） */
+.range-guide {
+  appearance: none;
+  background: transparent;
+}
+.range-guide::-webkit-slider-runnable-track {
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--range-bg);
+}
+.range-guide::-moz-range-track {
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--range-bg);
+}
+.range-guide::-webkit-slider-thumb {
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  margin-top: -8px;
+  border-radius: 9999px;
+  background: var(--color-primary);
+  border: 3px solid var(--color-card);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.35);
+}
+.range-guide::-moz-range-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  background: var(--color-primary);
+  border: 3px solid var(--color-card);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.35);
 }

@@ -1,115 +1,62 @@
 // PROTOTYPE 方案 A：单页长表单 + 侧边实时汇总。
-// Price Guide 提示：价格输入框下方内联，失焦后才出现（不在打字时跳动），语气中性，给一个"一键调到区间下限"的按钮。
+// Price Guide 提示：价格输入框下方内联、随输入实时更新，写出偏低百分比并给"一键调到区间下限"；
+// 点"付款并发布"后弹出确认页，出价偏低时在那里二选一（提高价格 / 按原价发布）。
 import { useState } from "react";
-import { CONFIG, fakeTranslate, fmtTime, money } from "./model";
+import { useI18n } from "./i18n";
+import { IconBuilding, IconUsers } from "./icons";
+import { CONFIG, fakeTranslate } from "./model";
 import {
+  AcceptanceNote,
+  btn,
+  cardCls,
   CategorySelect,
+  ConfirmPaymentDialog,
   EquipmentPicker,
-  guideBasisText,
+  Field,
   inputCls,
-  labelCls,
+  MissingList,
+  OpeningTimeline,
+  PaymentBreakdown,
   PriceGuideBar,
+  PriceHint,
+  PriceInput,
+  TimeWindowFields,
+  TranslationNote,
+  useGuideBasis,
+  WarrantyNote,
   type VariantProps,
 } from "./shared";
 
-export const name = "单页表单 + 侧边汇总";
-
 function Section({ n, title, children }: { n: number; title: string; children: React.ReactNode }) {
   return (
-    <section className="border-b border-slate-200 py-6 last:border-0">
-      <h2 className="mb-4 flex items-center gap-2 text-base font-semibold text-slate-900">
-        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-900 text-xs text-white">{n}</span>
+    <section className="grid gap-4 border-b border-border py-6 last:border-0 sm:py-8 md:grid-cols-[10rem_minmax(0,1fr)] md:gap-8">
+      <h2 className="flex items-baseline gap-3 text-base font-semibold text-foreground md:flex-col md:gap-1">
+        <span className="text-sm font-medium text-muted-foreground tabular-nums">{String(n).padStart(2, "0")}</span>
         {title}
       </h2>
-      <div className="space-y-4">{children}</div>
+      <div className="min-w-0 space-y-5">{children}</div>
     </section>
   );
 }
 
-function PriceHint({ c, form, set, touched }: VariantProps & { touched: boolean }) {
-  const p = c.position;
-  if (!c.guide || !touched) return null;
-  if (p.kind === "below" || p.kind === "far-below") {
-    const low = c.guide.lowCents;
-    return (
-      <div className={`rounded-md border p-3 text-sm ${p.kind === "far-below" ? "border-amber-300 bg-amber-50" : "border-amber-200 bg-amber-50/60"}`}>
-        <p className="text-slate-800">
-          这个价格比参考区间下限低 {p.pctBelowLow}%。价格偏低时 Worker 可能不愿意 Grab；
-          到 {fmtTime(form.timeStart)} 仍无人 Grab，Job 会过期并全额退款。
-        </p>
-        <div className="mt-2 flex flex-wrap items-center gap-3">
-          <button type="button" onClick={() => set("priceDollars", String(low / 100))} className="rounded border border-amber-400 bg-white px-2 py-1 text-xs font-medium text-amber-900">
-            调到 {money(low)}
-          </button>
-          <span className="text-xs text-slate-500">也可以按现在的价格发布。</span>
-        </div>
-      </div>
-    );
-  }
-  if (p.kind === "above") {
-    return <p className="text-xs text-slate-500">高于参考区间，通常会更快被 Grab。</p>;
-  }
-  return null;
-}
-
-function Summary({ c, onPublish, compact = false }: VariantProps & { compact?: boolean }) {
-  const cat = c.category;
+function Summary({ c, onOpenConfirm }: { c: VariantProps["c"]; onOpenConfirm: () => void }) {
+  const { t } = useI18n();
   return (
     <div className="space-y-4">
-      <div className="rounded-lg border border-slate-200 bg-white p-4">
-        <h3 className="text-sm font-semibold text-slate-900">付款汇总</h3>
-        <dl className="mt-3 space-y-1.5 text-sm">
-          <div className="flex justify-between">
-            <dt className="text-slate-600">一口价（Worker 拿到的价格）</dt>
-            <dd className="tabular-nums">{money(c.priceCents)}</dd>
-          </div>
-          <div className="flex justify-between">
-            <dt className="text-slate-600">Service Fee（{CONFIG.serviceFeePct}% + 30c）</dt>
-            <dd className="tabular-nums">{money(c.feeCents)}</dd>
-          </div>
-          <div className="flex justify-between border-t border-slate-200 pt-2 font-semibold">
-            <dt>发布时一次付清</dt>
-            <dd className="tabular-nums">{money(c.totalCents)} NZD</dd>
-          </div>
-        </dl>
-        <p className="mt-3 text-xs text-slate-500">
-          付款方式：{c.identity.paymentMethod}
-          {c.identity.kind === "member" && <span className="ml-1 rounded bg-indigo-100 px-1 text-indigo-800">{c.identity.organizationName}</span>}
-        </p>
-      </div>
-
-      {cat && (
-        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
-          <h3 className="font-semibold text-slate-900">完工后</h3>
-          <ul className="mt-2 list-disc space-y-1 pl-4">
-            <li>Worker 提交完工后，你有 {CONFIG.autoAcceptanceHours} 小时确认；超时没有回应会自动 Acceptance。</li>
-            {cat.retentionPct > 0 ? (
-              <li>
-                {cat.name}类有 {cat.warrantyDays} 天质保期。平台会从 Worker 应得的金额中扣下 {cat.retentionPct}% 作为 Retention
-                {c.retentionCents != null && `（${money(c.retentionCents)}）`}，质保期满再付给 Worker。这部分不会另外向你收取。
-              </li>
-            ) : (
-              <li>{cat.name}类没有质保期，也不扣 Retention。</li>
-            )}
-          </ul>
-        </div>
-      )}
-
-      {!compact && (
-        <>
-          {c.missing.length > 0 && <p className="text-xs text-slate-500">还差：{c.missing.join("、")}</p>}
-          {(c.position.kind === "below" || c.position.kind === "far-below") && (
-            <p className="text-xs text-amber-700">出价低于 Price Guide 参考区间</p>
-          )}
-          <button
-            type="button"
-            disabled={!c.canPublish}
-            onClick={onPublish}
-            className="w-full rounded-md bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white disabled:bg-slate-300"
-          >
-            付款 {money(c.totalCents)} 并发布
+      <div className={`${cardCls} p-5`}>
+        <PaymentBreakdown c={c} title={t("a.summaryTitle")} />
+        <div className="mt-5 space-y-3">
+          <MissingList c={c} />
+          <button type="button" disabled={!c.canPublish} onClick={onOpenConfirm} className={`${btn.primary} w-full`}>
+            {t("a.reviewAndPay")}
           </button>
-        </>
+        </div>
+      </div>
+      {c.category && (
+        <div className={`${cardCls} space-y-4 p-5`}>
+          <WarrantyNote cat={c.category} />
+          <AcceptanceNote />
+        </div>
       )}
     </div>
   );
@@ -117,163 +64,185 @@ function Summary({ c, onPublish, compact = false }: VariantProps & { compact?: b
 
 export function VariantA(props: VariantProps) {
   const { form, set, c, onPublish } = props;
-  const [priceTouched, setPriceTouched] = useState(false);
+  const { t, money } = useI18n();
+  const [confirming, setConfirming] = useState(false);
   const cat = c.category;
   const tr = fakeTranslate(form.description);
+  const basis = useGuideBasis(c);
+  const isDelivery = !!cat?.isDelivery;
+  const raise = (cents: number) => set("priceDollars", String(cents / 100));
 
   return (
-    <div className="mx-auto max-w-6xl px-4 pb-40 lg:pb-24">
-      <header className="py-6">
-        <h1 className="text-2xl font-bold text-slate-900">发布 Job</h1>
-        <p className="mt-1 text-sm text-slate-600">
-          以 <strong>{c.identity.kind === "member" ? c.identity.organizationName : c.identity.label}</strong> 的名义发布
-          {c.identity.kind === "member" && <span className="text-slate-500">（你是 Member：{c.identity.label.split("（")[0]}）</span>}
+    <div className="mx-auto max-w-6xl px-4 pb-48 sm:px-6 lg:px-8 lg:pb-24">
+      <header className="py-8 sm:py-10">
+        <p className="text-sm font-medium tracking-wide text-primary uppercase">{t("common.postJobEyebrow")}</p>
+        <h1 className="mt-1 text-3xl font-semibold tracking-tight text-foreground sm:text-4xl">{t("a.title")}</h1>
+        <p className="mt-2 flex flex-wrap items-center gap-x-2 text-body text-muted-foreground">
+          {c.identity.kind === "member" ? (
+            <span className="inline-flex items-start gap-2">
+              <IconBuilding size={16} className="mt-[3px] shrink-0 text-primary" />
+              {t("common.postingAsOrg", { org: c.identity.organizationName ?? "", person: c.identity.personName })}
+            </span>
+          ) : (
+            t("common.postingAs", { person: c.identity.personName })
+          )}
         </p>
       </header>
 
-      <div className="grid gap-8 lg:grid-cols-[1fr_360px]">
-        <div className="rounded-xl border border-slate-200 bg-white px-5">
-          <Section n={1} title="Category">
-            <CategorySelect
-              value={form.categoryId}
-              onChange={(v) => {
-                set("categoryId", v);
-              }}
-            />
+      <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_340px] xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="min-w-0 space-y-8">
+        <div className={`${cardCls} px-5 sm:px-8`}>
+          <Section n={1} title={t("field.category")}>
+            <Field id="category" label={t("a.categoryLabel")} error={c.errors.category && t(c.errors.category)}>
+              {(a) => <CategorySelect a={a} value={form.categoryId} onChange={(v) => set("categoryId", v)} />}
+            </Field>
+            {cat && <WarrantyNote cat={cat} />}
           </Section>
 
-          <Section n={2} title="工作描述">
-            <textarea
-              rows={5}
-              className={inputCls}
-              placeholder="用你习惯的语言写，中文、英文都可以"
-              value={form.description}
-              onChange={(e) => set("description", e.target.value)}
-            />
-            {tr.sourceLang && (
-              <p className="text-xs text-slate-500">
-                识别为{tr.sourceLang}。Worker 会看到机器翻译，并可随时查看原文。
-                <span className="mt-1 block text-slate-400">{tr.target}</span>
-              </p>
-            )}
+          <Section n={2} title={t("field.description")}>
+            <Field
+              id="description"
+              label={t("a.descriptionLabel")}
+              help={t("help.description")}
+              error={c.errors.description && t(c.errors.description)}
+            >
+              {(a) => (
+                <textarea
+                  {...a}
+                  rows={5}
+                  className={inputCls}
+                  placeholder={cat ? t(`cat.${cat.id}.template`) : t("ph.description")}
+                  value={form.description}
+                  onChange={(e) => set("description", e.target.value)}
+                />
+              )}
+            </Field>
+            <TranslationNote tr={tr} />
           </Section>
 
-          <Section n={3} title={cat?.isDelivery ? "取货与送达" : "地址"}>
-            {cat?.isDelivery && (
+          <Section n={3} title={isDelivery ? t("a.sectionDelivery") : t("field.address")}>
+            {isDelivery && (
               <>
-                <div>
-                  <label className={labelCls}>取货地址</label>
-                  <input className={inputCls} placeholder="如 PlaceMakers Mt Wellington" value={form.pickupAddress} onChange={(e) => set("pickupAddress", e.target.value)} />
+                <div className="grid gap-5 sm:grid-cols-2">
+                  <Field id="pickup" label={t("field.pickupAddress")} error={c.errors.pickupAddress && t(c.errors.pickupAddress)}>
+                    {(a) => <input {...a} className={inputCls} placeholder={t("ph.pickup")} value={form.pickupAddress} onChange={(e) => set("pickupAddress", e.target.value)} />}
+                  </Field>
+                  <Field
+                    id="pickup-ref"
+                    label={t("field.pickupReference")}
+                    help={t("help.pickupReference")}
+                    error={c.errors.pickupReference && t(c.errors.pickupReference)}
+                  >
+                    {(a) => <input {...a} className={inputCls} placeholder="PM-448120" value={form.pickupReference} onChange={(e) => set("pickupReference", e.target.value)} />}
+                  </Field>
                 </div>
-                <div>
-                  <label className={labelCls}>Pickup Reference</label>
-                  <input className={inputCls} placeholder="门店提货单号" value={form.pickupReference} onChange={(e) => set("pickupReference", e.target.value)} />
-                  <p className="mt-1 text-xs text-slate-500">Worker Grab 之后才能看到。</p>
-                </div>
-                <div>
-                  <label className={labelCls}>所需 Equipment</label>
-                  <EquipmentPicker value={form.equipment} onChange={(v) => set("equipment", v)} />
-                </div>
+                <Field id="equipment" group label={t("field.equipment")} help={t("help.equipment")} error={c.errors.equipment && t(c.errors.equipment)}>
+                  {() => <EquipmentPicker value={form.equipment} onChange={(v) => set("equipment", v)} />}
+                </Field>
               </>
             )}
-            <div>
-              <label className={labelCls}>{cat?.isDelivery ? "送达地址" : "地址"}</label>
-              <input className={inputCls} placeholder="街道地址" value={form.address} onChange={(e) => set("address", e.target.value)} />
-              <p className="mt-1 text-xs text-slate-500">Grab 之前 Worker 只能看到 suburb。</p>
-            </div>
+            <Field
+              id="address"
+              label={isDelivery ? t("field.dropoff") : t("field.address")}
+              help={t("help.address")}
+              error={c.errors.address && t(c.errors.address)}
+            >
+              {(a) => <input {...a} className={inputCls} autoComplete="street-address" placeholder={t("ph.address")} value={form.address} onChange={(e) => set("address", e.target.value)} />}
+            </Field>
           </Section>
 
-          <Section n={4} title="Time Window">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className={labelCls}>开始</label>
-                <input type="datetime-local" className={inputCls} value={form.timeStart} onChange={(e) => set("timeStart", e.target.value)} />
-              </div>
-              <div>
-                <label className={labelCls}>截止</label>
-                <input type="datetime-local" className={inputCls} value={form.timeEnd} onChange={(e) => set("timeEnd", e.target.value)} />
-              </div>
-            </div>
-            <p className="text-xs text-slate-500">到开始时间仍无人 Grab，Job 自动过期并全额退款。</p>
+          <Section n={4} title={t("field.timeWindow")}>
+            <TimeWindowFields form={form} set={set} c={c} />
+            <p className="text-sm text-muted-foreground">{t("help.expire")}</p>
           </Section>
 
-          <Section n={5} title="一口价">
-            <div className="relative max-w-xs">
-              <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-500">$</span>
-              <input
-                inputMode="decimal"
-                className={`${inputCls} pl-7 text-lg`}
-                placeholder="0"
-                value={form.priceDollars}
-                onChange={(e) => set("priceDollars", e.target.value)}
-                onBlur={() => setPriceTouched(true)}
-              />
-            </div>
+          <Section n={5} title={t("field.price")}>
+            <Field id="price" label={t("a.priceLabel")} help={t("help.price")} error={c.errors.price && t(c.errors.price)}>
+              {(a) => (
+                <div className="max-w-xs">
+                  <PriceInput a={a} value={form.priceDollars} onChange={(v) => set("priceDollars", v)} large />
+                </div>
+              )}
+            </Field>
             {c.guide ? (
-              <div className="space-y-2">
-                <p className="text-sm text-slate-700">
-                  Price Guide：同类 Job 通常 {money(c.guide.lowCents)} – {money(c.guide.highCents)}
-                  <span className="ml-1 text-xs text-slate-500">（{guideBasisText(c)}）</span>
-                </p>
+              <div className="space-y-4">
+                <div>
+                  <p className="text-body text-foreground">
+                    <span className="font-medium">{t("guide.name")}</span> · {t("guide.range", { low: money(c.guide.lowCents), high: money(c.guide.highCents) })}
+                  </p>
+                  <p className="text-sm text-muted-foreground">{basis}</p>
+                </div>
                 <PriceGuideBar c={c} />
-                <PriceHint {...props} touched={priceTouched} />
+                <PriceHint c={c} onRaise={raise} />
               </div>
             ) : (
-              <p className="text-xs text-slate-500">选择 Category 后显示 Price Guide。</p>
+              <p className="text-sm text-muted-foreground">{t("guide.chooseCategory")}</p>
             )}
           </Section>
 
-          <Section n={6} title="谁先看到这个 Job">
+          <Section n={6} title={t("a.sectionWho")}>
             {c.identity.favoriteWorkers.length > 0 ? (
-              <label className="flex items-start gap-2 text-sm text-slate-800">
-                <input type="checkbox" className="mt-1" checked={form.favoritesFirst} onChange={(e) => set("favoritesFirst", e.target.checked)} />
-                <span>
-                  先开放给我的 {c.identity.favoriteWorkers.length} 位 Favorite {CONFIG.favoriteExclusiveMinutes} 分钟
-                  <span className="block text-xs text-slate-500">{c.identity.favoriteWorkers.map((w) => w.name).join("、")}</span>
+              <label className="flex cursor-pointer items-start gap-3 rounded-md border border-border p-4 hover:bg-muted">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-5 w-5 shrink-0 accent-primary"
+                  checked={form.favoritesFirst}
+                  onChange={(e) => set("favoritesFirst", e.target.checked)}
+                />
+                <span className="text-body">
+                  <span className="block font-medium text-foreground">
+                    {t("fav.toggle", { n: c.identity.favoriteWorkers.length, min: CONFIG.favoriteExclusiveMinutes })}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1.5 text-muted-foreground">
+                    <IconUsers size={16} />
+                    {c.identity.favoriteWorkers.map((w) => w.name).join(" · ")}
+                  </span>
                 </span>
               </label>
             ) : (
-              <p className="text-sm text-slate-500">你还没有 Favorite。完成 Job 后可以收藏 Worker，以后的 Job 会先开放给他们。</p>
+              <p className="text-body text-muted-foreground">{t("fav.none")}</p>
             )}
-            <ol className="text-sm text-slate-700">
-              {c.schedule.map((s) => (
-                <li key={s.key} className={`flex gap-2 ${s.skipped ? "text-slate-400" : ""}`}>
-                  <span className="w-28 shrink-0 tabular-nums text-xs leading-5">{s.skipped ? "跳过" : `${fmtTime(s.from).split(" ")[1]} 起`}</span>
-                  <span>{s.name}</span>
-                </li>
-              ))}
-            </ol>
-            {c.timeWindowTooSoon && (
-              <p className="text-xs text-amber-700">Time Window 开始得很早，公开 Grab 后留给 Worker 的时间不多。</p>
-            )}
+            <OpeningTimeline c={c} />
           </Section>
-
-          <div className="py-6 lg:hidden">
-            <Summary {...props} compact />
+        </div>
+          <div className="lg:hidden">
+            <Summary c={c} onOpenConfirm={() => setConfirming(true)} />
           </div>
         </div>
 
         <aside className="hidden lg:block">
-          <div className="sticky top-4">
-            <Summary {...props} />
+          <div className="sticky top-6">
+            <Summary c={c} onOpenConfirm={() => setConfirming(true)} />
           </div>
         </aside>
       </div>
 
-      {/* 手机：底部固定汇总条 */}
-      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white px-4 pt-3 pb-14 lg:hidden">
-        <div className="flex items-center gap-3">
-          <div className="min-w-0 flex-1 text-sm">
-            <div className="font-semibold tabular-nums">{money(c.totalCents)}</div>
-            <div className="truncate text-xs text-slate-500">
-              一口价 {money(c.priceCents)} + Service Fee {money(c.feeCents)}
+      {/* 手机 / 平板：固定在底部切换条之上的汇总条 */}
+      <div className="fixed inset-x-0 bottom-14 z-30 border-t border-border bg-card/95 backdrop-blur lg:hidden">
+        <div className="mx-auto flex max-w-6xl items-center gap-3 px-4 py-3 sm:px-6">
+          <div className="min-w-0 flex-1">
+            <div className="text-lg font-semibold tabular-nums">{money(c.totalCents)}</div>
+            <div className="truncate text-sm text-muted-foreground tabular-nums">
+              {t("pay.short", { price: money(c.priceCents), fee: money(c.feeCents) })}
             </div>
           </div>
-          <button type="button" disabled={!c.canPublish} onClick={onPublish} className="rounded-md bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:bg-slate-300">
-            付款并发布
+          <button type="button" disabled={!c.canPublish} onClick={() => setConfirming(true)} className={btn.primary}>
+            {t("a.reviewAndPayShort")}
           </button>
         </div>
       </div>
+
+      {confirming && (
+        <ConfirmPaymentDialog
+          c={c}
+          set={set}
+          onClose={() => setConfirming(false)}
+          onConfirm={() => {
+            setConfirming(false);
+            onPublish();
+          }}
+        />
+      )}
     </div>
   );
 }
