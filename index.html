@@ -1,0 +1,11 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Labors 原型</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.6;color:#222}.warn{background:#fff4d6;border:1px solid #e6c35c;padding:12px 16px;border-radius:8px}li{margin:14px 0}code{background:#f2f2f2;padding:1px 4px;border-radius:4px}</style></head><body>
+<h1>Labors 原型</h1>
+<p class="warn"><b>一次性原型，仅供讨论。</b>三个原型都基于 2026-12 grill 之前的规则：其中的 Retention 已被 <a href="https://github.com/kobe4cn/labors/blob/main/docs/adr/0004-no-retention-platform-funded-guarantee-and-bonus.md">ADR 0004</a> 取消，改为平台出资的 Guarantee 与 Additional Bonus。最新规则以 <a href="https://github.com/kobe4cn/labors/issues/1">spec #1</a> 为准。所有数据都是假的，刷新页面就会重置。</p>
+<ul>
+<li><b><a href="ledger/">A：Assignment 状态机与资金账本</a></b><br>要回答的问题：分阶段结算的状态和资金规则能否自洽？页面上可以自由点击操作，也可以看 13 个引导演练。（<a href="https://github.com/kobe4cn/labors/issues/5#issuecomment-7464443249">结论</a>）</li>
+<li><b><a href="worker-jobs/prototype/worker-jobs?variant=A">B：Worker 手机端 Job 列表与 Grab</a></b><br>要回答的问题：Worker 怎样最快看懂"这单能不能抢、为什么不能抢"？用底部切换条切换变体 A/B/C，建议用手机或窄窗口打开。（<a href="https://github.com/kobe4cn/labors/issues/10#issuecomment-7464443729">结论</a>）</li>
+<li><b><a href="post-job/prototype/post-job?variant=B&amp;as=aroha">C：Requester 发布 Job 与 Price Guide</a></b><br>要回答的问题：Requester 怎样顺利发布 Job，并理解价格提示？可以切换变体 A/B/C；把 URL 里的 <code>as=aroha</code>（个人业主）改成 <code>as=wei</code>，就是 Organization 的 Member 视角。（<a href="https://github.com/kobe4cn/labors/issues/11#issuecomment-7464444631">结论</a>）</li>
+</ul>
+<p>源码分支：<code>prototype/assignment-ledger</code>、<code>prototype/worker-job-grab</code>、<code>prototype/requester-post-job</code></p>
+</body></html>

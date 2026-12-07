@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原型：Assignment 状态机与资金账本（PROTOTYPE，用完即弃）</title>
+<style>
+  :root { --accent:#0f766e; --accent-soft:#e6f4f1; --ink:#1f2933; --muted:#6b7785; --line:#e3e7eb; --bad:#b42318; --bad-soft:#fdecea; --warn:#9a6700; --warn-soft:#fff6dc; --ok:#146c2e; --ok-soft:#e8f5ec; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif; color:var(--ink); background:#f7f8f9; }
+  header { padding:20px 28px 8px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 10px; }
+  h3 { font-size:13px; margin:14px 0 6px; color:var(--muted); font-weight:600; text-transform:none; }
+  .tag { display:inline-block; font-size:11px; padding:1px 6px; border-radius:4px; background:var(--bad-soft); color:var(--bad); font-weight:600; margin-left:6px; vertical-align:middle; }
+  .lead { color:var(--muted); max-width:1100px; margin:4px 0 10px; }
+  details.box { background:#fff; border:1px solid var(--line); border-radius:8px; padding:8px 14px; margin:8px 0; max-width:1300px; }
+  details.box summary { cursor:pointer; font-weight:600; }
+  details.box ol { margin:8px 0; padding-left:22px; }
+  details.box li { margin:3px 0; }
+  main { display:grid; grid-template-columns: 440px 1fr; gap:20px; padding:8px 28px 40px; align-items:start; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:16px; }
+  .controls { position:sticky; top:12px; max-height:calc(100vh - 24px); overflow:auto; }
+  button { font:inherit; border:1px solid var(--accent); background:#fff; color:var(--accent); border-radius:6px; padding:5px 10px; margin:3px 4px 3px 0; cursor:pointer; }
+  button:hover { background:var(--accent-soft); }
+  button.primary { background:var(--accent); color:#fff; }
+  button.illegal { border-color:#c9ced4; color:#9aa3ad; background:#fafbfc; }
+  button:disabled { border-color:#d8dde2; color:#b5bcc4; background:#f4f5f6; cursor:not-allowed; }
+  input, select { font:inherit; padding:4px 6px; border:1px solid #cdd3d9; border-radius:5px; width:96px; }
+  select { width:auto; }
+  .row { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin:4px 0; }
+  .row label { color:var(--muted); font-size:12px; margin-right:2px; }
+  .tabs { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:10px; }
+  .tabs button { font-size:12px; padding:3px 8px; border-color:var(--line); color:var(--ink); }
+  .tabs button.on { border-color:var(--accent); background:var(--accent); color:#fff; }
+  .steps { list-style:none; padding:0; margin:8px 0 0; }
+  .steps li { padding:6px 0; border-top:1px dashed var(--line); }
+  .steps .n { display:inline-block; width:22px; color:var(--muted); }
+  .steps .note { color:var(--muted); font-size:12px; margin:2px 0 0 22px; }
+  .steps li.done button { border-color:var(--line); color:var(--muted); }
+  .steps li.cur { background:var(--accent-soft); margin:0 -8px; padding:6px 8px; border-radius:6px; }
+  .flash { padding:8px 10px; border-radius:6px; margin-bottom:12px; }
+  .flash.err { background:var(--bad-soft); color:var(--bad); }
+  .flash.ok { background:var(--ok-soft); color:var(--ok); }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .kv { display:grid; grid-template-columns: 150px 1fr; gap:2px 10px; }
+  .kv div:nth-child(odd) { color:var(--muted); }
+  .accounts { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px,1fr)); gap:8px; }
+  .acc { border:1px solid var(--line); border-radius:6px; padding:8px 10px; }
+  .acc .name { font-size:12px; color:var(--muted); }
+  .acc .val { font-size:17px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .acc .sub { font-size:11px; color:var(--muted); }
+  .acc.changed { border-color:var(--accent); background:var(--accent-soft); }
+  .acc.neg { border-color:var(--bad); background:var(--bad-soft); }
+  .acc.neg .val { color:var(--bad); }
+  .delta { font-size:12px; font-weight:600; margin-left:6px; }
+  .delta.up { color:var(--ok); } .delta.down { color:var(--bad); }
+  .check { padding:10px 12px; border-radius:6px; margin-top:10px; }
+  .check.ok { background:var(--ok-soft); color:var(--ok); }
+  .check.bad { background:var(--bad-soft); color:var(--bad); }
+  .warn { background:var(--warn-soft); color:var(--warn); padding:6px 10px; border-radius:6px; margin:6px 0 0; }
+  .warn.bad { background:var(--bad-soft); color:var(--bad); }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; font-size:12.5px; }
+  th { color:var(--muted); font-weight:600; }
+  td.amt { text-align:right; white-space:nowrap; }
+  tr.new td { background:var(--accent-soft); }
+  .status { display:inline-block; padding:1px 8px; border-radius:10px; background:var(--accent-soft); color:var(--accent); font-weight:600; }
+  .status.end { background:#eef0f2; color:var(--muted); }
+  .muted { color:var(--muted); }
+  .log { max-height:220px; overflow:auto; font-size:12.5px; }
+  .log div { padding:2px 0; border-bottom:1px dotted var(--line); }
+  .log .t { color:var(--muted); margin-right:6px; }
+  .log .warnline { color:var(--warn); }
+  .log .badline { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Assignment 状态机与资金账本 <span class="tag">PROTOTYPE · 用完即弃</span></h1>
+  <p class="lead"><b>这个原型要回答的问题：</b>按 spec 设计的 Assignment 状态机（Grab → Check-in → Completion Evidence → Acceptance → 质保 → 结清，外加 Variation、Rework、Cancellation、Abandonment、Warranty Claim、Dispute）和只追加的资金账本是否合理？在各种组合场景下，Requester 付的每一分钱能否都找到去向（Worker、Requester 退款、Service Fee），有没有钱"凭空不够"、"被卡住"或"已经打出去又要追回"的情况？金额一律以 NZD 分（整数）计算。左侧可以自由操作，也可以按标签页一步步走引导式演练；右侧在每次操作后显示完整状态。</p>
+  <details class="box">
+    <summary>本原型自行做出的假设（spec 未写明之处，共 18 条）</summary>
+    <ol id="assumptions"></ol>
+  </details>
+  <details class="box">
+    <summary>原型暴露出的设计问题（点开查看，可对照演练标签页）</summary>
+    <ol id="findings"></ol>
+  </details>
+</header>
+
+<main>
+  <section class="controls">
+    <div id="flash"></div>
+    <div class="card">
+      <h2>引导式演练</h2>
+      <div class="tabs" id="tabs"></div>
+      <div id="scenario"></div>
+    </div>
+    <div class="card">
+      <h2>自由操作</h2>
+      <div id="free"></div>
+    </div>
+  </section>
+  <section id="state"></section>
+</main>
+
+<!-- ===================================================================
+     可移植的纯逻辑模块：不访问 DOM，只有 (state, action) => {state, error}
+     以及若干只读查询。页面只调用它，它不知道页面的存在。
+     =================================================================== -->
+<script>
+const LaborsLedger = (() => {
+  'use strict';
+  const HOUR = 3600000, DAY = 24 * HOUR;
+  const START = Date.UTC(2026, 11, 7, 9, 0); // 2026-12-07 周一 09:00（以 UTC 存放新西兰当地时间）
+
+  const CATEGORIES = {
+    delivery:   { name: '送货',         retentionPct: 0,  warrantyDays: 0,  callOutFee: 3000 },
+    cleaning:   { name: '清洗',         retentionPct: 10, warrantyDays: 30, callOutFee: 5000 },
+    repair:     { name: '一般维修',     retentionPct: 10, warrantyDays: 30, callOutFee: 6000 },
+    electrical: { name: '电（持牌类）', retentionPct: 10, warrantyDays: 90, callOutFee: 9000 },
+  };
+  const CONFIG = {
+    autoAcceptHours: 72, maxRework: 1, claimWorkingDays: 5,
+    serviceFeePct: 3, serviceFeeFixed: 30,
+    payoutWeekday: 3, payoutHour: 10,           // 每周三 10:00
+    abandonLight: 5, abandonHeavy: 15, disputeLoss: 10,
+    timeWindowLeadHours: 48,
+  };
+  const WORKERS = { A: 'Worker Aroha', B: 'Worker Ben', C: 'Worker Chen（另派返修）' };
+
+  // 账户
+  const REQ = 'REQ', SUB = 'SUB', ESCROW = 'ESCROW', SECURED = 'SECURED', RETENTION = 'RETENTION', REFUNDED = 'REFUNDED', FEE = 'FEE';
+  const PAYABLE = w => 'PAYABLE:' + w;
+  const PAIDOUT = w => 'PAIDOUT:' + w;
+  const SOURCES = [REQ, SUB];
+
+  function accountName(acc) {
+    const [k, w] = acc.split(':');
+    return ({ REQ: 'Requester（付款方）', SUB: '平台垫付', ESCROW: '平台托管（未锁定）', SECURED: 'Worker 待放（Secured Amount）',
+      RETENTION: 'Retention', REFUNDED: '已退款给 Requester', FEE: 'Service Fee',
+      PAYABLE: 'Worker 可打款', PAIDOUT: '已 Payout' })[k] + (w ? ' · ' + WORKERS[w] : '');
+  }
+
+  function firstPayoutAfter(t) {
+    let d = new Date(t); d.setUTCHours(CONFIG.payoutHour, 0, 0, 0);
+    let x = d.getTime();
+    while (new Date(x).getUTCDay() !== CONFIG.payoutWeekday || x <= t) x += DAY;
+    return x;
+  }
+  function addWorkingDays(t, n) {
+    let x = t, c = 0;
+    while (c < n) { x += DAY; const wd = new Date(x).getUTCDay(); if (wd !== 0 && wd !== 6) c++; }
+    return x;
+  }
+  function serviceFee(amount) { return Math.round(amount * CONFIG.serviceFeePct / 100) + CONFIG.serviceFeeFixed; }
+  function cents(n) { const a = Math.abs(n); return (n < 0 ? '-' : '') + '$' + Math.floor(a / 100).toLocaleString('en-NZ') + '.' + String(a % 100).padStart(2, '0'); }
+
+  function init() {
+    return { now: START, job: null, assignments: [], ledger: [], log: [], nextPayoutAt: firstPayoutAfter(START),
+      workers: { A: { reliability: 100 }, B: { reliability: 100 }, C: { reliability: 100 } } };
+  }
+
+  // ---------- 查询 ----------
+  function balances(s) {
+    const b = {};
+    for (const e of s.ledger) { b[e.from] = (b[e.from] || 0) - e.amount; b[e.to] = (b[e.to] || 0) + e.amount; }
+    return b;
+  }
+  const bal = (s, acc) => balances(s)[acc] || 0;
+  const current = s => s.assignments[s.assignments.length - 1] || null;
+  const cat = s => CATEGORIES[s.job.category];
+
+  // ---------- 记账与日志 ----------
+  function post(s, kind, from, to, amount, memo, aid) {
+    if (!(amount > 0)) return;
+    if (!Number.isInteger(amount)) throw new Error('金额必须是整数分：' + amount);
+    s.ledger.push({ no: s.ledger.length + 1, at: s.now, kind, from, to, amount, memo: memo || '', aid: aid || '' });
+  }
+  function say(s, text, tone) { s.log.push({ at: s.now, text, tone: tone || '' }); }
+
+  // ---------- 资金动作（多处复用） ----------
+  function payCallOut(s, a, reason) {
+    const fee = cat(s).callOutFee, sec = bal(s, SECURED);
+    const fromSecured = Math.min(fee, sec);
+    post(s, 'Call-out Fee', SECURED, PAYABLE(a.worker), fromSecured, reason + '；' + cat(s).name + ' 的 Call-out Fee 为 ' + cents(fee) + '，从 Secured Amount 支出', a.id);
+    if (fee > sec) {
+      post(s, 'Call-out Fee（不足部分）', SUB, PAYABLE(a.worker), fee - sec, '⚠ Secured Amount 只有 ' + cents(sec) + '，不足以支付 Call-out Fee，差额由平台垫付', a.id);
+      say(s, 'Secured Amount 不够付 Call-out Fee，平台垫付了 ' + cents(fee - sec) + '。', 'bad');
+    }
+  }
+  function doAccept(s, a, how) {
+    const total = bal(s, SECURED), pct = cat(s).retentionPct;
+    const raw = total * pct / 100, retention = Math.floor(raw);
+    a.total = total; a.retentionAmount = retention; a.acceptedAt = s.now; a.autoAcceptAt = null;
+    post(s, 'Acceptance：计入可打款', SECURED, PAYABLE(a.worker), total - retention, how + '；应付总额 ' + cents(total) + ' − Retention ' + cents(retention), a.id);
+    post(s, 'Acceptance：扣留 Retention', SECURED, RETENTION, retention, total + ' 分 × ' + pct + '% = ' + raw + ' 分 → 向下取整为 ' + retention + ' 分', a.id);
+    s.job.status = '已完成';
+    if (retention === 0 || cat(s).warrantyDays === 0) {
+      a.status = 'settled'; say(s, how + '。' + cat(s).name + ' 没有 Retention，Assignment 直接结清，等每周 Payout 打款。', 'ok');
+    } else {
+      a.status = 'warranty'; a.warrantyEndsAt = s.now + cat(s).warrantyDays * DAY;
+      say(s, how + '。' + cents(total - retention) + ' 计入可打款，' + cents(retention) + ' 作为 Retention 扣留至 ' + fmtTime(a.warrantyEndsAt) + '。', 'ok');
+    }
+  }
+  function releaseRetention(s, a, why) {
+    const r = bal(s, RETENTION);
+    post(s, 'Retention 放出', RETENTION, PAYABLE(a.worker), r, why, a.id);
+    a.status = 'settled';
+    say(s, 'Retention ' + cents(r) + ' 已放出，计入下一次 Payout，Assignment 结清。', 'ok');
+  }
+  function afterClaimClosed(s, a) {
+    if (s.now >= a.warrantyEndsAt) releaseRetention(s, a, '质保期已过，Warranty Claim 关闭后放出暂扣的 Retention');
+  }
+  function expireJob(s) {
+    post(s, '退款（Job 过期）', ESCROW, REFUNDED, bal(s, ESCROW), '到 Time Window 开始仍无人 Grab，全额退款', '');
+    post(s, '退款（Service Fee）', FEE, REFUNDED, s.job.fee, 'Job 过期，Service Fee 一并退还（平台自担支付成本）', '');
+    s.job.status = '已过期';
+    say(s, 'Job 已到 Time Window 开始时间仍无人 Grab，已过期并全额退款（含 Service Fee）。', 'warn');
+  }
+  // 质保阶段裁决：让 Worker 对本 Assignment 的最终所得 = target
+  function applyWarrantyTarget(s, a, target, why) {
+    const total = a.total, R = bal(s, RETENTION), allocated = total - R;
+    if (target >= allocated) {
+      post(s, '裁决：Retention 给 Worker', RETENTION, PAYABLE(a.worker), target - allocated, why, a.id);
+      post(s, '裁决：Retention 退 Requester', RETENTION, REFUNDED, R - (target - allocated), why, a.id);
+    } else {
+      post(s, '裁决：Retention 退 Requester', RETENTION, REFUNDED, R, why, a.id);
+      const claw = allocated - target, avail = bal(s, PAYABLE(a.worker));
+      post(s, '裁决：向 Worker 追回', PAYABLE(a.worker), REFUNDED, claw,
+        why + '；Worker 已分得 ' + cents(allocated) + '，应得 ' + cents(target) + '，需追回 ' + cents(claw) + '（可打款余额仅 ' + cents(avail) + '，负数即 Worker 欠平台）', a.id);
+      if (claw > avail) say(s, '⚠ 钱已在 Payout 中打给 Worker，退给 Requester 的 ' + cents(claw - Math.max(avail, 0)) + ' 实际由平台先行垫出，需要向 Worker 追回。', 'bad');
+    }
+    a.claim.status = 'closed'; a.claim.result = '按裁决结清';
+    a.status = 'closed_by_ruling';
+  }
+
+  // ---------- 命令 ----------
+  const H = {};
+  H.publish = (s, { category, price }) => {
+    if (s.job) return '沙盒里已经有一个 Job，请先重置';
+    if (!CATEGORIES[category]) return '未知 Category';
+    if (!Number.isInteger(price) || price <= 0) return '一口价必须是正的整数分';
+    const fee = serviceFee(price);
+    s.job = { category, price, fee, status: '已发布', publishedAt: s.now, timeWindowStart: s.now + CONFIG.timeWindowLeadHours * HOUR };
+    post(s, 'Requester 付款：一口价', REQ, ESCROW, price, '发布时付清一口价，由平台托管', '');
+    post(s, 'Requester 付款：Service Fee', REQ, FEE, fee, price + ' 分 × ' + CONFIG.serviceFeePct + '% = ' + (price * CONFIG.serviceFeePct / 100) + ' 分 → 四舍五入 + 30 分 = ' + fee + ' 分', '');
+    say(s, 'Requester 发布 ' + CATEGORIES[category].name + ' Job，一口价 ' + cents(price) + '，另付 Service Fee ' + cents(fee) + '。');
+  };
+  H.grab = (s, { worker }) => {
+    if (!s.job || s.job.status !== '已发布') return '只有"已发布"的 Job 才能 Grab';
+    if (s.assignments.some(a => a.worker === worker && a.status === 'abandoned')) return WORKERS[worker] + ' 已经放弃过这个 Job，不能再抢';
+    const a = { id: 'Assignment #' + (s.assignments.length + 1), worker, status: 'grabbed', grabbedAt: s.now, variations: [],
+      reworkLeft: CONFIG.maxRework, awaitingWorkerDecision: false, claim: null, dispute: null, pastDisputes: [] };
+    s.assignments.push(a);
+    post(s, '锁定 Secured Amount', ESCROW, SECURED, bal(s, ESCROW), 'Grab 后锁定给 ' + WORKERS[worker], a.id);
+    s.job.status = '已被 Grab';
+    say(s, WORKERS[worker] + ' Grab 了 Job，形成 ' + a.id + '，可看到 Secured Amount ' + cents(bal(s, SECURED)) + '。');
+  };
+  H.checkIn = s => {
+    const a = current(s);
+    if (!a || a.status !== 'grabbed') return '只有"已 Grab"状态才能 Check-in';
+    a.status = 'checked_in'; say(s, WORKERS[a.worker] + ' 到场 Check-in（定位 + Before Photo）。');
+  };
+  H.proposeVariation = (s, { amount }) => {
+    const a = current(s);
+    if (!a || a.status !== 'checked_in') return 'Variation 只能在 Check-in 之后、提交完工之前提出';
+    if (a.variations.some(v => v.status === '待批准')) return '已有一个 Variation 待批准';
+    if (a.awaitingWorkerDecision) return 'Worker 还没决定 Variation 被拒后是否继续';
+    if (!Number.isInteger(amount) || amount <= 0) return 'Variation 金额必须是正的整数分';
+    a.variations.push({ no: a.variations.length + 1, amount, status: '待批准', at: s.now });
+    say(s, WORKERS[a.worker] + ' 提出 Variation，追加 ' + cents(amount) + '，等待 Requester 同意。');
+  };
+  H.approveVariation = s => {
+    const a = current(s), v = a && a.variations.find(v => v.status === '待批准');
+    if (!v || a.status !== 'checked_in') return '没有待批准的 Variation';
+    v.status = '已同意'; v.fee = serviceFee(v.amount);
+    post(s, 'Variation 补付', REQ, SECURED, v.amount, 'Variation #' + v.no + ' 补付，直接计入 Secured Amount', a.id);
+    post(s, 'Variation 的 Service Fee', REQ, FEE, v.fee, v.amount + ' 分 × 3% 四舍五入 + 30 分（假设：补付也收 Service Fee）', a.id);
+    say(s, 'Requester 同意 Variation #' + v.no + '，补付 ' + cents(v.amount) + ' + Service Fee ' + cents(v.fee) + '。', 'ok');
+  };
+  H.rejectVariation = s => {
+    const a = current(s), v = a && a.variations.find(v => v.status === '待批准');
+    if (!v || a.status !== 'checked_in') return '没有待批准的 Variation';
+    v.status = '已拒绝'; a.awaitingWorkerDecision = true;
+    say(s, 'Requester 拒绝 Variation #' + v.no + '。Worker 可以按原价继续，或免责退出并获得 Call-out Fee。', 'warn');
+  };
+  H.workerContinue = s => {
+    const a = current(s);
+    if (!a || !a.awaitingWorkerDecision) return '只有 Variation 被拒后 Worker 才需要做这个决定';
+    a.awaitingWorkerDecision = false; say(s, WORKERS[a.worker] + ' 决定按原价继续施工。');
+  };
+  H.workerWithdraw = s => {
+    const a = current(s);
+    if (!a || !a.awaitingWorkerDecision) return '只有 Variation 被拒后 Worker 才能免责退出';
+    payCallOut(s, a, 'Variation 被拒，Worker 免责退出');
+    post(s, '退款', SECURED, REFUNDED, bal(s, SECURED), 'Secured Amount 扣除 Call-out Fee 后的余额退还 Requester（Service Fee 不退）', a.id);
+    a.awaitingWorkerDecision = false; a.status = 'withdrawn'; s.job.status = '已取消';
+    say(s, WORKERS[a.worker] + ' 免责退出（不扣 Reliability），获得 Call-out Fee，余款退给 Requester。Job 关闭。', 'warn');
+  };
+  H.submit = s => {
+    const a = current(s);
+    if (!a || !['checked_in', 'rework'].includes(a.status)) return '只有 Check-in 之后（或 Rework 中）才能提交 Completion Evidence';
+    if (a.variations.some(v => v.status === '待批准')) return 'Variation 待批准期间不能提交完工';
+    if (a.awaitingWorkerDecision) return 'Variation 被拒后，Worker 需先决定继续还是退出';
+    const wasRework = a.status === 'rework';
+    a.status = 'awaiting_acceptance'; a.autoAcceptAt = s.now + CONFIG.autoAcceptHours * HOUR;
+    say(s, WORKERS[a.worker] + (wasRework ? ' 完成 Rework，重新' : ' ') + '提交 Completion Evidence。若 Requester 不回应，将于 ' + fmtTime(a.autoAcceptAt) + ' 自动 Acceptance。');
+  };
+  H.accept = s => {
+    const a = current(s);
+    if (!a || a.status !== 'awaiting_acceptance') return '只有"待 Acceptance"状态才能 Acceptance';
+    doAccept(s, a, 'Requester 做出 Acceptance');
+  };
+  H.rejectWork = s => {
+    const a = current(s);
+    if (!a || a.status !== 'awaiting_acceptance') return '只有"待 Acceptance"状态才能拒绝完工';
+    a.autoAcceptAt = null;
+    if (a.reworkLeft > 0) { a.reworkLeft--; a.status = 'rework'; say(s, 'Requester 拒绝完工（附理由和照片），Worker 进入 Rework。', 'warn'); }
+    else { a.status = 'rejected_final'; say(s, 'Requester 再次拒绝。Rework 次数已用完，双方可以发起 Dispute。注意：没有任何超时规则，钱会一直托管。', 'bad'); }
+  };
+  H.cancel = s => {
+    const a = current(s);
+    if (s.job && s.job.status === '已发布') {
+      post(s, '退款（Cancellation）', ESCROW, REFUNDED, bal(s, ESCROW), '未被 Grab 时取消，全额退款', '');
+      post(s, '退款（Service Fee）', FEE, REFUNDED, s.job.fee, '全额退款包含 Service Fee（假设）', '');
+      s.job.status = '已取消'; say(s, 'Requester 取消尚未被 Grab 的 Job，全额退款。'); return;
+    }
+    if (!a) return '没有可取消的 Job';
+    if (a.status === 'grabbed') {
+      post(s, '退款（Cancellation）', SECURED, REFUNDED, bal(s, SECURED), 'Check-in 前取消，全额退款', a.id);
+      post(s, '退款（Service Fee）', FEE, REFUNDED, s.job.fee, 'Check-in 前取消，Service Fee 一并退还（假设）', a.id);
+      a.status = 'cancelled'; s.job.status = '已取消'; say(s, 'Requester 在 Check-in 前取消，全额退款（含 Service Fee）。'); return;
+    }
+    if (a.status === 'checked_in') {
+      a.variations.filter(v => v.status === '待批准').forEach(v => v.status = '作废');
+      a.awaitingWorkerDecision = false;
+      payCallOut(s, a, 'Worker 已 Check-in 后 Requester 取消');
+      post(s, '退款（Cancellation）', SECURED, REFUNDED, bal(s, SECURED), '扣除 Call-out Fee 后的余额退还（Service Fee 不退）', a.id);
+      a.status = 'cancelled'; s.job.status = '已取消'; say(s, 'Requester 在 Check-in 后取消，Worker 获得 Call-out Fee，余款退还。', 'warn'); return;
+    }
+    return '已经提交 Completion Evidence（或已进入后续阶段），不能 Cancellation，只能拒绝完工或发起 Dispute';
+  };
+  H.abandon = s => {
+    const a = current(s);
+    if (!a || !['grabbed', 'checked_in'].includes(a.status)) return '只有在提交完工之前才能 Abandonment';
+    const hoursLeft = (s.job.timeWindowStart - s.now) / HOUR;
+    const pen = hoursLeft > 24 ? CONFIG.abandonLight : CONFIG.abandonHeavy;
+    s.workers[a.worker].reliability -= pen;
+    a.variations.filter(v => v.status === '待批准').forEach(v => v.status = '作废');
+    for (const v of a.variations.filter(v => v.status === '已同意')) {
+      post(s, '退款（Variation 补付）', SECURED, REFUNDED, v.amount, 'Worker 放弃，Variation #' + v.no + ' 的补付退还 Requester（假设）', a.id);
+      post(s, '退款（Variation 的 Service Fee）', FEE, REFUNDED, v.fee, '同上', a.id);
+      v.status = '随放弃退回';
+    }
+    post(s, '释放回托管（Abandonment）', SECURED, ESCROW, bal(s, SECURED), 'Secured Amount 不再锁定给 ' + WORKERS[a.worker], a.id);
+    a.status = 'abandoned'; a.awaitingWorkerDecision = false; s.job.status = '已发布';
+    say(s, WORKERS[a.worker] + ' 放弃 Assignment（距 Time Window 开始 ' + hoursLeft.toFixed(0) + ' 小时，Reliability −' + pen + '）。Job 回到可抢状态。', 'warn');
+    if (s.now >= s.job.timeWindowStart) expireJob(s);
+  };
+  H.raiseDispute = s => {
+    const a = current(s);
+    if (!a) return '没有 Assignment';
+    if (a.dispute) return '已有进行中的 Dispute';
+    if (a.status === 'rejected_final') {
+      a.dispute = { phase: '验收', status: '待裁决', raisedAt: s.now }; a.status = 'dispute';
+      say(s, '发起 Dispute（验收分歧），等待 Operator 裁决。'); return;
+    }
+    if (a.status === 'warranty' && a.claim && ['open', 'reassign'].includes(a.claim.status)) {
+      a.dispute = { phase: '质保', status: '待裁决', raisedAt: s.now }; a.claim.status = 'dispute';
+      say(s, '发起 Dispute（Warranty Claim 分歧），等待 Operator 裁决。'); return;
+    }
+    return '只有 Rework 用完后再次被拒、或 Warranty Claim 未结时才能发起 Dispute（按 #22）';
+  };
+  H.rule = (s, { ruling, pct }) => {
+    const a = current(s);
+    if (!a || !a.dispute || a.dispute.status !== '待裁决') return '没有等待裁决的 Dispute';
+    if (ruling === 'split' && !(Number.isInteger(pct) && pct > 0 && pct < 100)) return '拆分比例必须是 1–99 的整数';
+    a.dispute.ruling = ruling; a.dispute.pct = pct; a.dispute.status = '待财务确认';
+    say(s, 'Operator 裁决：' + rulingName(ruling, pct) + '。财务确认前资金不动。');
+  };
+  H.financeConfirm = s => {
+    const a = current(s), d = a && a.dispute;
+    if (!d || d.status !== '待财务确认') return '没有等待财务确认的裁决';
+    d.status = '已执行'; d.executedAt = s.now; a.pastDisputes.push(d); a.dispute = null;
+    const name = rulingName(d.ruling, d.pct);
+    if (d.phase === '验收') {
+      if (d.ruling === 'worker') { doAccept(s, a, '裁决全付 Worker（视同 Acceptance）'); }
+      else if (d.ruling === 'requester') {
+        post(s, '裁决：全退 Requester', SECURED, REFUNDED, bal(s, SECURED), name + '（Service Fee 不退）', a.id);
+        s.workers[a.worker].reliability -= CONFIG.disputeLoss; a.status = 'closed_by_ruling'; s.job.status = '已取消';
+      } else if (d.ruling === 'split') {
+        const base = bal(s, SECURED), raw = base * d.pct / 100, w = Math.floor(raw);
+        post(s, '裁决：Worker 份额', SECURED, PAYABLE(a.worker), w, base + ' 分 × ' + d.pct + '% = ' + raw + ' 分 → 向下取整 ' + w + ' 分；不扣 Retention（假设）', a.id);
+        post(s, '裁决：Requester 份额', SECURED, REFUNDED, base - w, '剩余 ' + (base - w) + ' 分（含取整零头）退 Requester', a.id);
+        a.status = 'closed_by_ruling'; s.job.status = '已完成';
+      } else { a.status = 'rework'; }
+    } else {
+      if (d.ruling === 'worker') { a.claim.status = 'closed'; a.claim.result = '裁决驳回 Warranty Claim'; afterClaimClosed(s, a); }
+      else if (d.ruling === 'requester') { applyWarrantyTarget(s, a, 0, name); s.workers[a.worker].reliability -= CONFIG.disputeLoss; }
+      else if (d.ruling === 'split') { const raw = a.total * d.pct / 100; applyWarrantyTarget(s, a, Math.floor(raw), name + '：应付总额 ' + a.total + ' 分 × ' + d.pct + '% = ' + raw + ' 分 → 向下取整'); }
+      else { a.claim.status = 'open'; a.claim.byRuling = true; a.claim.deadline = addWorkingDays(s.now, CONFIG.claimWorkingDays); }
+    }
+    say(s, '财务确认，裁决"' + name + '"已执行。', 'ok');
+  };
+  H.raiseClaim = s => {
+    const a = current(s);
+    if (!a || a.status !== 'warranty') return '只有"质保期中"的 Assignment 才能发起 Warranty Claim';
+    if (s.now >= a.warrantyEndsAt) return '质保期已过';
+    if (a.claim && a.claim.status !== 'closed') return '已有未结的 Warranty Claim';
+    a.claim = { status: 'open', raisedAt: s.now, deadline: addWorkingDays(s.now, CONFIG.claimWorkingDays) };
+    say(s, 'Requester 发起 Warranty Claim。原 Worker 须在 ' + fmtTime(a.claim.deadline) + '（5 个工作日）前返修。', 'warn');
+  };
+  H.workerFixClaim = s => {
+    const a = current(s);
+    if (!a || !a.claim || a.claim.status !== 'open') return '没有等待原 Worker 返修的 Warranty Claim';
+    a.claim.status = 'closed'; a.claim.result = '原 Worker 返修完成';
+    say(s, WORKERS[a.worker] + ' 免费返修完成，Warranty Claim 关闭。', 'ok');
+    afterClaimClosed(s, a);
+  };
+  H.workerRefuseClaim = s => {
+    const a = current(s);
+    if (!a || !a.claim || a.claim.status !== 'open') return '没有等待原 Worker 返修的 Warranty Claim';
+    a.claim.status = 'reassign'; say(s, WORKERS[a.worker] + ' 拒绝返修，转由平台另派 Worker。', 'warn');
+  };
+  H.reassign = (s, { cost }) => {
+    const a = current(s);
+    if (!a || !a.claim || a.claim.status !== 'reassign') return '只有原 Worker 拒绝或超时后，平台才能另派';
+    if (!Number.isInteger(cost) || cost <= 0) return '返修费用必须是正的整数分';
+    const R = bal(s, RETENTION), use = Math.min(cost, R);
+    post(s, '另派返修：用 Retention 支付', RETENTION, PAYABLE('C'), use, '另派 ' + WORKERS.C + ' 返修，费用 ' + cents(cost), a.id);
+    if (cost > R) {
+      post(s, '另派返修：Retention 不足', SUB, PAYABLE('C'), cost - R, '⚠ Retention 只有 ' + cents(R) + '，差额由平台垫付', a.id);
+      say(s, 'Retention 只有 ' + cents(R) + '，不够付返修费 ' + cents(cost) + '，平台垫付 ' + cents(cost - R) + '。', 'bad');
+    }
+    post(s, '另派返修：剩余 Retention 退款', RETENTION, REFUNDED, R - use, '剩余 Retention 退还 Requester；原 Worker 失去全部 Retention', a.id);
+    a.claim.status = 'closed'; a.claim.result = '平台另派返修'; a.status = 'closed_by_claim';
+    say(s, '平台另派返修完成，Assignment 结清。');
+  };
+  H.advance = (s, { hours }) => {
+    if (!(hours > 0)) return '推进的小时数必须大于 0';
+    advanceTo(s, s.now + hours * HOUR);
+  };
+  H.advanceToPayout = s => advanceTo(s, s.nextPayoutAt);
+
+  // ---------- 推进时间：按时间先后处理所有到期事件 ----------
+  function dueEvents(s) {
+    const ev = [], a = current(s);
+    if (s.job && s.job.status === '已发布') ev.push({ at: s.job.timeWindowStart, p: 1, run: () => expireJob(s) });
+    if (a && a.status === 'awaiting_acceptance') ev.push({ at: a.autoAcceptAt, p: 2, run: () => doAccept(s, a, '72 小时无回应，自动 Acceptance') });
+    if (a && a.status === 'warranty' && !a.warrantyEndProcessed) ev.push({ at: a.warrantyEndsAt, p: 3, run: () => {
+      a.warrantyEndProcessed = true;
+      if (a.claim && a.claim.status !== 'closed') say(s, '质保期到期，但有未结的 Warranty Claim，Retention 暂扣。', 'warn');
+      else releaseRetention(s, a, '质保期满且无未结 Warranty Claim');
+    } });
+    if (a && a.claim && a.claim.status === 'open') ev.push({ at: a.claim.deadline, p: 4, run: () => {
+      a.claim.status = 'reassign'; say(s, '原 Worker 5 个工作日内未返修，Warranty Claim 转由平台另派。', 'warn');
+    } });
+    ev.push({ at: s.nextPayoutAt, p: 9, run: () => runPayout(s) });
+    return ev;
+  }
+  function runPayout(s) {
+    const b = balances(s); let any = false;
+    for (const w of Object.keys(WORKERS)) {
+      const amt = b[PAYABLE(w)] || 0;
+      if (amt > 0) { post(s, 'Payout', PAYABLE(w), PAIDOUT(w), amt, '每周 Payout 批次 ' + fmtTime(s.now), ''); any = true; say(s, '每周 Payout：向 ' + WORKERS[w] + ' 打款 ' + cents(amt) + '。', 'ok'); }
+      if (amt < 0) say(s, '每周 Payout：' + WORKERS[w] + ' 可打款为 ' + cents(amt) + '（欠平台），本周不打款，追回方式未定义。', 'bad');
+    }
+    if (!any) say(s, '每周 Payout：没有到期金额。');
+    s.nextPayoutAt += 7 * DAY;
+  }
+  function advanceTo(s, target) {
+    for (let guard = 0; guard < 1000; guard++) {
+      const due = dueEvents(s).filter(e => e.at <= target).sort((x, y) => x.at - y.at || x.p - y.p);
+      if (!due.length) break;
+      s.now = Math.max(s.now, due[0].at);
+      due[0].run();
+    }
+    s.now = target;
+  }
+
+  function dispatch(state, action) {
+    const h = H[action.type];
+    if (!h) return { state, error: '未知操作 ' + action.type };
+    const s = structuredClone(state);
+    const err = h(s, action);
+    if (err) return { state, error: err };
+    return { state: s };
+  }
+
+  // ---------- 守恒检查与健康检查 ----------
+  function checks(s) {
+    const b = balances(s);
+    const requesterPaid = -(b[REQ] || 0), subsidy = -(b[SUB] || 0);
+    const inflow = requesterPaid + subsidy;
+    let outflow = 0;
+    for (const [k, v] of Object.entries(b)) if (!SOURCES.includes(k)) outflow += v;
+    const warnings = [];
+    for (const [k, v] of Object.entries(b)) if (!SOURCES.includes(k) && v < 0) warnings.push({ bad: true, text: accountName(k) + ' 为负数 ' + cents(v) + '：钱已经打出去了，账上要倒扣（需向 Worker 追回或平台承担）。' });
+    if (subsidy > 0) warnings.push({ bad: true, text: '平台垫付了 ' + cents(subsidy) + '：Requester 托管的钱不足以覆盖规则要求的支出。' });
+    const a = current(s);
+    if (a && a.status === 'rejected_final') warnings.push({ text: 'Rework 用完后再次被拒：如果双方都不发起 Dispute，' + cents(b[SECURED] || 0) + ' 会永久卡在托管里（没有超时规则）。' });
+    if (a && a.variations.some(v => v.status === '待批准')) warnings.push({ text: 'Variation 待批准没有超时规则：Requester 不回应时 Worker 只能在现场干等。' });
+    if (a && a.status === 'warranty' && a.warrantyEndProcessed) warnings.push({ text: '质保期已过，但 Retention 因未结 Warranty Claim 仍被暂扣。' });
+    const feeRefunded = s.ledger.filter(e => e.from === FEE && e.to === REFUNDED).reduce((x, e) => x + e.amount, 0);
+    if (feeRefunded > 0) warnings.push({ text: '退还了 Service Fee ' + cents(feeRefunded) + '：Service Fee 原本只覆盖支付成本，退还后支付网关手续费由平台自担（账本外亏损）。' });
+    const closed = s.job && ['已完成', '已取消', '已过期'].includes(s.job.status) && (!a || !['warranty', 'dispute', 'rejected_final', 'awaiting_acceptance', 'rework'].includes(a.status));
+    const held = (b[ESCROW] || 0) + (b[SECURED] || 0) + (b[RETENTION] || 0);
+    if (closed && held !== 0) warnings.push({ bad: true, text: 'Job 已结束但仍有 ' + cents(held) + ' 留在托管 / 待放 / Retention 中。' });
+    return { inflow, outflow, balanced: inflow === outflow, requesterPaid, subsidy, closed, held, warnings };
+  }
+
+  function rulingName(r, pct) { return ({ worker: '全额付给 Worker', requester: '全额退给 Requester', split: '按比例拆分（Worker ' + pct + '% / Requester ' + (100 - pct) + '%）', rework: '要求 Rework' })[r]; }
+  function fmtTime(t) {
+    const d = new Date(t), day = Math.floor((t - START) / DAY);
+    return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2, '0') + '-' + String(d.getUTCDate()).padStart(2, '0') +
+      ' 周' + '日一二三四五六'[d.getUTCDay()] + ' ' + String(d.getUTCHours()).padStart(2, '0') + ':00（第 ' + day + ' 天）';
+  }
+  function upcoming(s) {
+    return dueEvents(s).sort((x, y) => x.at - y.at).map(e => ({ at: e.at, what: ({ 1: 'Job 过期（无人 Grab）', 2: '72 小时自动 Acceptance', 3: '质保期到期', 4: 'Warranty Claim 返修期限', 9: '每周 Payout' })[e.p] }));
+  }
+
+  return { init, dispatch, balances, checks, current, upcoming, accountName, cents, fmtTime, rulingName,
+    CATEGORIES, CONFIG, WORKERS, ACC: { REQ, SUB, ESCROW, SECURED, RETENTION, REFUNDED, FEE, PAYABLE, PAIDOUT } };
+})();
+</script>
+
+<!-- =================== 以下是一次性页面外壳 =================== -->
+<script>
+const L = LaborsLedger, $ = id => document.getElementById(id), c = L.cents;
+let S = L.init(), PREV = S, FLASH = null;
+let tab = 0, stepIdx = -1;
+
+const ASSUMPTIONS = [
+  'Service Fee = 一口价 × 3%（四舍五入到分）+ $0.30。Variation 补付也按同一公式另收 Service Fee。',
+  'Job 未被 Grab 时取消、过期，以及已被 Grab 但未 Check-in 时取消，都是"全额退款"，包括 Service Fee。Check-in 之后的 Cancellation、Variation 被拒后退出、Dispute 裁决，Service Fee 一律不退。',
+  'Call-out Fee 从 Secured Amount 中支出（不向 Requester 另行扣款），不扣 Retention，直接计入 Worker 可打款。Secured Amount 不够时，差额由"平台垫付"。各 Category 的 Call-out Fee：送货 $30、清洗 $50、一般维修 $60、电 $90。',
+  '取整：Retention = 应付总额 × 比例，向下取整到分（零头归 Worker）；按比例拆分时 Worker 份额向下取整，零头归 Requester；Service Fee 四舍五入。每一笔取整都写进分录说明。',
+  'Variation 被拒后，Worker 可以选择"按原价继续"或"免责退出"。免责退出后，Assignment 终止，Job 直接关闭，不重新开放。',
+  'Cancellation 只能在提交 Completion Evidence 之前发起；提交之后只能拒绝完工或发起 Dispute。',
+  'Abandonment 只能在提交完工之前发生。已同意的 Variation 补付及其 Service Fee 退还 Requester，一口价部分回到托管，Job 按原价重新开放；放弃者不能再抢同一个 Job。',
+  'Reliability 从 100 起算：距 Time Window 开始超过 24 小时放弃扣 5，24 小时以内扣 15；Dispute 被裁"全额退给 Requester"扣 10。',
+  'Time Window 开始时间 = 发布后 48 小时。Job 处于"已发布"状态并到达该时间时自动过期，全额退款（包括 Abandonment 后重新开放的 Job）。',
+  '发起 Dispute 的入口按 #22：Rework 用完后再次被拒，或 Warranty Claim 未结时（没有采用 spec 状态一节"任意阶段都可以进入 Dispute"的说法）。',
+  '验收阶段的裁决：全额付给 Worker 视同 Acceptance，照扣 Retention，质保从财务确认时起算；全额退给 Requester 退还全部 Secured Amount；按比例拆分以 Secured Amount（含 Variation）为基数，不扣 Retention，没有质保；要求 Rework 则再给一次 Rework，之后 Requester 仍可以再次拒绝并再发起 Dispute。',
+  '质保阶段的裁决：以应付总额为基数算出 Worker 的最终应得，先动用 Retention，不足部分从 Worker 可打款中追回，可打款可能变成负数（表示 Worker 欠平台）；全额付给 Worker 等于驳回 Warranty Claim。',
+  '裁决必须经财务确认才执行，确认前资金不动。验收阶段 Dispute 期间没有自动 Acceptance 计时。',
+  'Warranty Claim 的 5 个工作日只跳过周六、周日，不考虑新西兰公共假日。原 Worker 返修完成即关闭 Claim（简化为 Requester 认可）。质保期不因 Claim 延长；到期时如有未结 Claim，Retention 暂扣，Claim 关闭后立即放出。',
+  '平台另派返修时，费用先用 Retention 支付，不足部分由平台垫付，剩余的 Retention 退还 Requester；原 Worker 失去全部 Retention。',
+  'Payout 在每周三 10:00 自动执行，把所有大于 0 的可打款余额打出；负余额不打款，也不和其他款项抵扣。',
+  '假时钟从 2026-12-07 周一 09:00（新西兰时间）开始；72 小时自动 Acceptance 在每次重新提交完工时重新计时。',
+  '不模拟 GST、发票、支付网关手续费、Tier、Credential 和开放阶段。沙盒中只有一个 Job，Abandonment 后会产生第二个 Assignment。',
+];
+const FINDINGS = [
+  '<b>质保阶段 Dispute 判"全额退给 Requester"或按比例拆分时，账对不平。</b>Acceptance 后的第一个周三，90% 已经 Payout 给 Worker，平台手里只剩 10% 的 Retention。要"全额退"，只能把 Worker 的可打款扣成负数，或者由平台垫付。spec 没有定义追回机制（是否从以后的 Payout 里抵扣？抵扣会破坏"每个 Assignment 自平衡"的可追溯性），也没有规定质保阶段的裁决只能在 Retention 范围内进行。（演练 8）',
+  '<b>Retention 不够另派返修。</b>10% 的 Retention（例如 $345.67 的单子只有 $34.56）通常根本请不到另一个 Worker 上门。#21 说"用 Retention 另找 Worker"，但没说差额由谁出。（演练 10）',
+  '<b>Call-out Fee 的资金来源没有写明。</b>如果从 Secured Amount 中扣，一口价低于 Call-out Fee 时就不够（例如 $25 的送货单对应 $30 的 Call-out Fee）；如果向 Requester 另外收，就要做一次未经授权的二次扣款。另外，Variation 被拒就能拿到 Call-out Fee 并免责退出，Worker 有动机在价格偏低的单子上提出离谱的 Variation 来"体面退出"。（演练 4、9）',
+  '<b>钱会卡住：</b>(a) Rework 用完后再次被拒，双方都不发起 Dispute 时，Secured Amount 永远停在托管里，没有类似 72 小时的兜底超时；(b) Variation 待批准没有超时，Requester 不回应时 Worker 只能在现场等。（演练 11）',
+  '<b>Abandonment 与 Time Window 冲突。</b>Worker 在 Time Window 开始后放弃时，Job"回到可抢状态"，但按"到开始时间仍无人 Grab 则过期"的规则会立刻过期并全额退款，Requester 最需要人的时候反而被关单。另外，已同意的 Variation 补付在放弃后怎么处理（退还？留给下一位 Worker？），spec 也没有写。（演练 13）',
+  '<b>Dispute 规则互相矛盾：</b>spec 的状态一节写"任意阶段都可以进入 Dispute"，#22 只允许在两次被拒后或 Warranty Claim 有分歧时发起；"要求 Rework"与"Rework 只有 1 次""裁决为终局"冲突，裁决 Rework 后再被拒怎么办，可能无限循环。',
+  '<b>裁决的金额基数没有定义：</b>"全额付给 Worker"是否扣 Retention、是否开始计算质保？按比例拆分的基数是否包含 Variation？质保阶段是按全款还是只按 Retention 拆分？不同选法下 Worker 的所得差距很大。',
+  '<b>Service Fee 是否退还没有写明：</b>"全额退款"如果包含 Service Fee，而 Service Fee 初始只覆盖支付成本，平台就要自己承担网关手续费；Variation 补付是否收 Service Fee 也没有定义。',
+  '<b>质保到期时 Warranty Claim 未结：</b>spec 只说"有未结 Claim 时暂不放款"，没说 Claim 关闭时质保期已过的情况下何时放款，也没说 Claim 是否延长质保期。（演练 12）',
+  '<b>取整规则需要在 spec 中写死：</b>例如 34567 分 × 10% = 3456.7 分，向上取整还是向下取整、零头归谁，都会影响 Requester 和 Worker 各差 1 分。原型采用"零头归 Worker（Retention 向下取整）、拆分零头归 Requester"。',
+  '<b>负数可打款跨 Assignment 抵扣问题：</b>Worker 欠平台的钱是否从他其他 Assignment 的 Payout 中扣？spec 与 #24 都没有涉及。',
+];
+
+const usd = v => Math.round(parseFloat(v) * 100);
+const SCEN = [
+  { title: '1 送货正常流程', desc: '送货单 $85.00，Retention 0%。走完 Grab → Check-in → 完工 → Acceptance → 每周 Payout。', watch: '观察：Acceptance 时全款直接进入"可打款"，没有 Retention；周三 Payout 后，Requester 已付 = Worker 已 Payout + Service Fee。',
+    steps: [
+      ['发布送货 Job（$85.00）', { type: 'publish', category: 'delivery', price: 8500 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }, 'Secured Amount 从"托管"移到"Worker 待放"'],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence（取货 + 送达照片）', { type: 'submit' }],
+      ['Requester Acceptance', { type: 'accept' }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }, '所有托管账户归零'],
+    ] },
+  { title: '2 持牌类 90 天质保', desc: '电工 Job $1,234.55，Retention 10%，质保 90 天。Requester 不回应，72 小时后自动 Acceptance。', watch: '观察：123455 分 × 10% = 12345.5 分，向下取整为 12345 分；质保到期后 Retention 放出，再经一次 Payout 打款。',
+    steps: [
+      ['发布电工 Job（$1,234.55）', { type: 'publish', category: 'electrical', price: 123455 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['推进 72 小时（Requester 不回应）', { type: 'advance', hours: 72 }, '自动 Acceptance，随后经过周三 Payout'],
+      ['推进 90 天', { type: 'advance', hours: 90 * 24 }, '期间每周 Payout；质保到期后 Retention 放出'],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }, 'Retention 打出，Assignment 结清'],
+    ] },
+  { title: '3 Variation 被同意', desc: '一般维修 $345.67。到场后发现工作量更大，Worker 提出追加 $120 的 Variation，Requester 同意并补付。', watch: '观察：补付进入 Secured Amount，应付总额变为 $465.67，Retention 按新总额计算；补付另收 Service Fee（假设）。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提出 Variation +$120.00', { type: 'proposeVariation', amount: 12000 }],
+      ['尝试在 Variation 待批准时提交完工（应被拒绝）', { type: 'submit' }, '预期被拒绝', true],
+      ['Requester 同意 Variation 并补付', { type: 'approveVariation' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester Acceptance', { type: 'accept' }],
+      ['推进 31 天', { type: 'advance', hours: 31 * 24 }, 'Retention 放出'],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '4 Variation 被拒 + Call-out Fee', desc: '一般维修 $345.67。Worker 提出 +$250 的 Variation，Requester 拒绝，Worker 免责退出。', watch: '观察：Worker 拿到 Call-out Fee $60（来自 Secured Amount），剩余 $285.67 退给 Requester，Service Fee 不退，Reliability 不变。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提出 Variation +$250.00', { type: 'proposeVariation', amount: 25000 }],
+      ['Requester 拒绝 Variation', { type: 'rejectVariation' }],
+      ['Worker 免责退出', { type: 'workerWithdraw' }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '5 Check-in 后 Cancellation', desc: '清洗 $180.00。Worker 已经到场 Check-in，Requester 取消。', watch: '观察：Call-out Fee $50 给 Worker，$130 退给 Requester，Service Fee 不退。可以对比：Check-in 前取消则连 Service Fee 一起全额退。',
+    steps: [
+      ['发布清洗 Job（$180.00）', { type: 'publish', category: 'cleaning', price: 18000 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['Requester 取消（Cancellation）', { type: 'cancel' }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '6 Abandonment 后重新被抢', desc: '一般维修 $345.67。Aroha 抢单 30 小时后（距开工不到 24 小时）放弃，Ben 重新抢单并完成。', watch: '观察：Secured Amount 回到"托管"，Job 重新开放；Aroha 的 Reliability 重度扣减 15；出现第二个 Assignment；放弃者无法再抢同一个 Job。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['推进 30 小时', { type: 'advance', hours: 30 }, '离 Time Window 开始只剩 18 小时'],
+      ['Aroha 放弃（Abandonment）', { type: 'abandon' }],
+      ['Aroha 想再抢（应被拒绝）', { type: 'grab', worker: 'A' }, '预期被拒绝', true],
+      ['Ben Grab', { type: 'grab', worker: 'B' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester Acceptance', { type: 'accept' }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '7 Dispute 按 60/40 拆分', desc: '一般维修 $345.67。完工被拒 → Rework → 再次被拒 → Dispute → Operator 判 Worker 60% / Requester 40% → 财务确认。', watch: '观察：财务确认前推进一天，资金不动；34567 × 60% = 20740.2 分，向下取整为 20740 分，Requester 得 13827 分；拆分后不扣 Retention（假设）。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester 拒绝完工 → Rework', { type: 'rejectWork' }],
+      ['完成 Rework，重新提交', { type: 'submit' }],
+      ['Requester 再次拒绝', { type: 'rejectWork' }],
+      ['发起 Dispute', { type: 'raiseDispute' }],
+      ['Operator 裁决 60/40', { type: 'rule', ruling: 'split', pct: 60 }],
+      ['推进 24 小时（财务尚未确认）', { type: 'advance', hours: 24 }, '资金不应变化'],
+      ['财务确认', { type: 'financeConfirm' }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '8 质保期 Warranty Claim → Dispute', desc: '一般维修 $345.67。Acceptance 后 90% 已在 Payout 中打给 Worker；第 10 天 Requester 发起 Warranty Claim，转成 Dispute，Operator 判"全额退给 Requester"。', watch: '观察：平台只剩 $34.56 Retention，却要退 $345.67。Worker 可打款变成 -$311.11（红色），平台实际先垫出这笔钱；下一次 Payout 也处理不了负数。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester Acceptance', { type: 'accept' }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }, '90% 已打给 Worker'],
+      ['推进 10 天', { type: 'advance', hours: 240 }],
+      ['Requester 发起 Warranty Claim', { type: 'raiseClaim' }],
+      ['发起 Dispute（质保分歧）', { type: 'raiseDispute' }],
+      ['Operator 裁决：全额退给 Requester', { type: 'rule', ruling: 'requester' }],
+      ['财务确认', { type: 'financeConfirm' }, '注意红色负余额'],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '9 边界：Call-out Fee 大于一口价', desc: '送货单只出 $25.00，送货的 Call-out Fee 是 $30。Worker Check-in 后 Requester 取消。', watch: '观察：Secured Amount 不够付 Call-out Fee，出现"平台垫付" $5。',
+    steps: [
+      ['发布送货 Job（$25.00）', { type: 'publish', category: 'delivery', price: 2500 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['Requester 取消（Cancellation）', { type: 'cancel' }],
+    ] },
+  { title: '10 边界：另派返修但 Retention 不够', desc: '一般维修 $345.67，Retention 只有 $34.56。Warranty Claim 发起后原 Worker 5 个工作日没有响应，平台另派 Chen 返修，费用 $150。', watch: '观察：5 个工作日跨过周末；Retention 全部用掉后还差 $115.44，由平台垫付；原 Worker 拿不到任何 Retention。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester Acceptance', { type: 'accept' }],
+      ['推进 5 天', { type: 'advance', hours: 120 }],
+      ['Requester 发起 Warranty Claim', { type: 'raiseClaim' }],
+      ['推进 8 天（原 Worker 不响应）', { type: 'advance', hours: 192 }, '超过 5 个工作日，转平台另派'],
+      ['平台另派 Chen 返修，费用 $150.00', { type: 'reassign', cost: 15000 }],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '11 边界：再次被拒后无人发起 Dispute', desc: '一般维修 $345.67。Rework 后 Requester 再次拒绝，但双方都没有发起 Dispute。', watch: '观察：推进 60 天后，Secured Amount 仍然卡在"Worker 待放"中，没有任何规则推动结案。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester 拒绝 → Rework', { type: 'rejectWork' }],
+      ['重新提交', { type: 'submit' }],
+      ['Requester 再次拒绝', { type: 'rejectWork' }],
+      ['推进 60 天', { type: 'advance', hours: 60 * 24 }, '钱仍然卡住'],
+    ] },
+  { title: '12 边界：质保到期时 Claim 未结', desc: '一般维修，第 28 天发起 Warranty Claim，第 30 天质保到期时原 Worker 还没返修完。', watch: '观察：质保到期时 Retention 暂扣；原 Worker 返修完成后立即放出（假设）。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['Check-in', { type: 'checkIn' }],
+      ['提交 Completion Evidence', { type: 'submit' }],
+      ['Requester Acceptance', { type: 'accept' }],
+      ['推进 28 天', { type: 'advance', hours: 28 * 24 }],
+      ['Requester 发起 Warranty Claim', { type: 'raiseClaim' }],
+      ['推进 3 天', { type: 'advance', hours: 72 }, '质保已到期，但 Retention 暂扣'],
+      ['原 Worker 完成返修', { type: 'workerFixClaim' }, 'Retention 立即放出'],
+      ['推进到下一次 Payout', { type: 'advanceToPayout' }],
+    ] },
+  { title: '13 边界：开工后才放弃', desc: '一般维修 $345.67。Aroha 抢单后一直没来，Time Window 开始 2 小时后才放弃。', watch: '观察：Job"回到可抢状态"的同时已经过了 Time Window 开始时间，于是立刻过期并全额退款，Ben 也抢不到了。',
+    steps: [
+      ['发布一般维修 Job（$345.67）', { type: 'publish', category: 'repair', price: 34567 }],
+      ['Aroha Grab', { type: 'grab', worker: 'A' }],
+      ['推进 50 小时', { type: 'advance', hours: 50 }],
+      ['Aroha 放弃（Abandonment）', { type: 'abandon' }],
+      ['Ben 想接手（应被拒绝）', { type: 'grab', worker: 'B' }, '预期被拒绝', true],
+    ] },
+];
+
+function act(action) {
+  const r = L.dispatch(S, action);
+  if (r.error) { FLASH = { err: true, text: '不允许：' + r.error }; render(); return false; }
+  PREV = S; S = r.state; FLASH = { err: false, text: '已执行。' + (S.log.slice(PREV.log.length).map(x => x.text).join(' ') || '') };
+  render(); return true;
+}
+function resetSandbox() { S = L.init(); PREV = S; }
+function legal(action) { return !L.dispatch(S, action).error; }
+
+function startScenario(i) { tab = i; resetSandbox(); stepIdx = 0; FLASH = { err: false, text: '已重置沙盒，开始演练"' + SCEN[i].title + '"。' }; render(); }
+function runStep(i) {
+  const st = SCEN[tab].steps[i];
+  const ok = act(st[1]);
+  if (ok || st[3]) { stepIdx = i + 1; if (!ok) FLASH.text += '（这正是本步要演示的。）'; render(); }
+}
+
+function renderTabs() {
+  $('tabs').innerHTML = SCEN.map((sc, i) => `<button class="${i === tab ? 'on' : ''}" onclick="tab=${i};stepIdx=-1;render()">${sc.title}</button>`).join('');
+  const sc = SCEN[tab];
+  $('scenario').innerHTML = `<p style="margin:0 0 6px">${sc.desc}</p><p class="muted" style="margin:0 0 8px">${sc.watch}</p>
+    <button class="primary" onclick="startScenario(${tab})">${stepIdx < 0 ? '开始本演练（重置沙盒）' : '重新开始本演练'}</button>
+    <ol class="steps">${sc.steps.map((st, i) => {
+      const cls = stepIdx < 0 ? '' : i < stepIdx ? 'done' : i === stepIdx ? 'cur' : '';
+      const dis = stepIdx < 0 || i !== stepIdx ? 'disabled' : '';
+      return `<li class="${cls}"><span class="n">${i + 1}.</span><button ${dis} onclick="runStep(${i})">${i < stepIdx && stepIdx >= 0 ? '✓ ' : ''}${st[0]}</button>${st[2] ? `<div class="note">${st[2]}</div>` : ''}</li>`;
+    }).join('')}</ol>${stepIdx >= sc.steps.length ? '<p class="muted">演练完成。可以继续用下方的自由操作试试别的走法。</p>' : ''}`;
+}
+
+const FP = { category: 'repair', price: '345.67', variation: '120.00', pct: '60', cost: '150.00', hours: '24' };
+function fbtn(label, action) {
+  const ok = legal(action);
+  return `<button class="${ok ? '' : 'illegal'}" title="${ok ? '' : '当前状态下不允许，点击查看原因'}" onclick='act(${JSON.stringify(action)})'>${label}</button>`;
+}
+function renderFree() {
+  const v = k => `oninput="FP.${k}=this.value"`;
+  $('free').innerHTML = `
+    <h3>开局</h3>
+    <div class="row"><select onchange="FP.category=this.value">${Object.entries(L.CATEGORIES).map(([k, c]) => `<option value="${k}" ${FP.category === k ? 'selected' : ''}>${c.name}</option>`).join('')}</select>
+      <label>一口价 $</label><input value="${FP.price}" ${v('price')}>
+      <button class="primary" onclick="resetSandbox();stepIdx=-1;act({type:'publish',category:FP.category,price:usd(FP.price)})">发布新 Job（重置沙盒）</button></div>
+    <h3>Worker</h3>
+    <div class="row">${fbtn('Aroha Grab', { type: 'grab', worker: 'A' })}${fbtn('Ben Grab', { type: 'grab', worker: 'B' })}${fbtn('Check-in', { type: 'checkIn' })}</div>
+    <div class="row"><label>Variation $</label><input value="${FP.variation}" ${v('variation')}>${fbtnDyn('提出 Variation', "({type:'proposeVariation',amount:usd(FP.variation)})")}</div>
+    <div class="row">${fbtn('Variation 被拒后按原价继续', { type: 'workerContinue' })}${fbtn('免责退出（收 Call-out Fee）', { type: 'workerWithdraw' })}</div>
+    <div class="row">${fbtn('提交 Completion Evidence', { type: 'submit' })}${fbtn('Abandonment', { type: 'abandon' })}</div>
+    <div class="row">${fbtn('原 Worker 完成返修', { type: 'workerFixClaim' })}${fbtn('原 Worker 拒绝返修', { type: 'workerRefuseClaim' })}</div>
+    <h3>Requester</h3>
+    <div class="row">${fbtn('同意 Variation 并补付', { type: 'approveVariation' })}${fbtn('拒绝 Variation', { type: 'rejectVariation' })}</div>
+    <div class="row">${fbtn('Acceptance', { type: 'accept' })}${fbtn('拒绝完工（附理由和照片）', { type: 'rejectWork' })}${fbtn('Cancellation', { type: 'cancel' })}</div>
+    <div class="row">${fbtn('发起 Warranty Claim', { type: 'raiseClaim' })}${fbtn('发起 Dispute（任一方）', { type: 'raiseDispute' })}</div>
+    <h3>Operator</h3>
+    <div class="row">${fbtn('裁决：全额付给 Worker', { type: 'rule', ruling: 'worker' })}${fbtn('裁决：全额退给 Requester', { type: 'rule', ruling: 'requester' })}${fbtn('裁决：要求 Rework', { type: 'rule', ruling: 'rework' })}</div>
+    <div class="row"><label>Worker 占 %</label><input value="${FP.pct}" ${v('pct')} style="width:56px">${fbtnDyn('裁决：按比例拆分', "({type:'rule',ruling:'split',pct:parseInt(FP.pct,10)})")}${fbtn('财务确认', { type: 'financeConfirm' })}</div>
+    <div class="row"><label>返修费 $</label><input value="${FP.cost}" ${v('cost')}>${fbtnDyn('平台另派 Chen 返修', "({type:'reassign',cost:usd(FP.cost)})")}</div>
+    <h3>假时钟</h3>
+    <div class="row">${[1, 24, 72].map(h => fbtn('+' + h + ' 小时', { type: 'advance', hours: h })).join('')}${[7, 30, 90].map(d => fbtn('+' + d + ' 天', { type: 'advance', hours: d * 24 })).join('')}</div>
+    <div class="row"><label>推进</label><input value="${FP.hours}" ${v('hours')} style="width:56px"><label>小时</label>${fbtnDyn('推进', "({type:'advance',hours:parseFloat(FP.hours)})")}${fbtn('推进到下一次 Payout', { type: 'advanceToPayout' })}</div>`;
+}
+function fbtnDyn(label, expr) { const a = eval(expr); const ok = legal(a); return `<button class="${ok ? '' : 'illegal'}" onclick="act(${expr.replace(/"/g, '&quot;')})">${label}</button>`; }
+
+const STATUS = { grabbed: '已 Grab', checked_in: '已 Check-in', awaiting_acceptance: '待 Acceptance', rework: 'Rework 中', rejected_final: '完工再次被拒（Rework 已用完）', dispute: 'Dispute 中', warranty: '质保期中', settled: '已结清', closed_by_ruling: '已结清（按裁决）', closed_by_claim: '已结清（Retention 用于另派返修）', cancelled: '已取消（Cancellation）', abandoned: '已放弃（Abandonment）', withdrawn: '已终止（Variation 被拒，Worker 免责退出）' };
+const ENDED = ['settled', 'closed_by_ruling', 'closed_by_claim', 'cancelled', 'abandoned', 'withdrawn'];
+const CLAIM = { open: '等待原 Worker 返修', reassign: '待平台另派', dispute: '已转 Dispute', closed: '已关闭' };
+
+function renderState() {
+  const b = L.balances(S), pb = L.balances(PREV), ck = L.checks(S), A = L.ACC, W = Object.keys(L.WORKERS);
+  const sumW = (f, bb) => W.reduce((x, w) => x + (bb[f(w)] || 0), 0);
+  const tiles = [
+    ['Requester 已付', x => -(x[A.REQ] || 0)],
+    ['平台托管（未锁定）', x => x[A.ESCROW] || 0],
+    ['Worker 待放（Secured Amount）', x => x[A.SECURED] || 0],
+    ['Worker 可打款', x => sumW(A.PAYABLE, x), x => W.filter(w => x[A.PAYABLE(w)]).map(w => L.WORKERS[w] + ' ' + c(x[A.PAYABLE(w)])).join('；')],
+    ['Retention', x => x[A.RETENTION] || 0],
+    ['已 Payout', x => sumW(A.PAIDOUT, x), x => W.filter(w => x[A.PAIDOUT(w)]).map(w => L.WORKERS[w] + ' ' + c(x[A.PAIDOUT(w)])).join('；')],
+    ['已退款', x => x[A.REFUNDED] || 0],
+    ['Service Fee', x => x[A.FEE] || 0],
+    ['平台垫付', x => -(x[A.SUB] || 0)],
+  ];
+  const tileHtml = tiles.map(([n, f, sub]) => {
+    const v = f(b), d = v - f(pb);
+    const neg = n === '平台垫付' ? v > 0 : v < 0 || (sub && W.some(w => (b[(n === 'Worker 可打款' ? A.PAYABLE : A.PAIDOUT)(w)] || 0) < 0));
+    return `<div class="acc ${neg ? 'neg' : d ? 'changed' : ''}"><div class="name">${n}</div><div class="val">${c(v)}${d ? `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : ''}${c(d)}</span>` : ''}</div>${sub && sub(b) ? `<div class="sub">${sub(b)}</div>` : ''}</div>`;
+  }).join('');
+
+  const job = S.job, cat = job && L.CATEGORIES[job.category];
+  const jobHtml = job ? `<div class="kv">
+      <div>Category</div><div>${cat.name}（Retention ${cat.retentionPct}% · 质保 ${cat.warrantyDays} 天 · Call-out Fee ${c(cat.callOutFee)}）</div>
+      <div>一口价</div><div>${c(job.price)}　Service Fee ${c(job.fee)}</div>
+      <div>Time Window 开始</div><div>${L.fmtTime(job.timeWindowStart)}</div>
+      <div>Job 状态</div><div><span class="status ${['已完成', '已取消', '已过期'].includes(job.status) ? 'end' : ''}">${job.status}</span></div></div>` : '<p class="muted">还没有 Job。请在左侧开始一个演练，或用"发布新 Job"。</p>';
+
+  const asgHtml = S.assignments.length ? `<table><tr><th>Assignment</th><th>Worker</th><th>状态</th><th>Variation</th><th>Rework 剩余</th><th>应付总额 / Retention</th><th>质保到期</th><th>Warranty Claim</th><th>Dispute</th></tr>${S.assignments.map(a => {
+      const subs = [];
+      if (a.variations.some(v => v.status === '待批准')) subs.push('Variation 待批准');
+      if (a.awaitingWorkerDecision) subs.push('Variation 被拒，待 Worker 决定');
+      if (a.status === 'awaiting_acceptance') subs.push('自动 Acceptance：' + L.fmtTime(a.autoAcceptAt));
+      const d = a.dispute || a.pastDisputes[a.pastDisputes.length - 1];
+      return `<tr><td>${a.id}</td><td>${L.WORKERS[a.worker]}</td><td><span class="status ${ENDED.includes(a.status) ? 'end' : ''}">${STATUS[a.status]}</span>${subs.map(x => `<div class="muted">${x}</div>`).join('')}</td>
+        <td>${a.variations.map(v => `#${v.no} ${c(v.amount)} ${v.status}`).join('<br>') || '—'}</td>
+        <td>${a.reworkLeft}</td>
+        <td>${a.total != null ? c(a.total) + ' / ' + c(a.retentionAmount) : '—'}</td>
+        <td>${a.warrantyEndsAt ? L.fmtTime(a.warrantyEndsAt) : '—'}</td>
+        <td>${a.claim ? CLAIM[a.claim.status] + (a.claim.status === 'open' ? '<div class="muted">期限 ' + L.fmtTime(a.claim.deadline) + '</div>' : '') + (a.claim.result ? '<div class="muted">' + a.claim.result + '</div>' : '') : '—'}</td>
+        <td>${d ? d.phase + '阶段 · ' + d.status + (d.ruling ? '<div class="muted">' + L.rulingName(d.ruling, d.pct) + '</div>' : '') : '—'}</td></tr>`;
+    }).join('')}</table>` : '<p class="muted">还没有 Assignment。</p>';
+
+  const workers = W.map(w => `<tr><td>${L.WORKERS[w]}</td><td>${S.workers[w].reliability}${S.workers[w].reliability !== PREV.workers[w].reliability ? ` <span class="delta down">${S.workers[w].reliability - PREV.workers[w].reliability}</span>` : ''}</td><td class="amt">${c(b[A.PAYABLE(w)] || 0)}</td><td class="amt">${c(b[A.PAIDOUT(w)] || 0)}</td></tr>`).join('');
+
+  const settle = ck.closed && ck.held === 0 ? `<div class="check ok">本 Job 已了结：Requester 净支出 ${c(ck.requesterPaid - (b[A.REFUNDED] || 0))} = Worker 实得 ${c(sumW(A.PAYABLE, b) + sumW(A.PAIDOUT, b) - ck.subsidy)} + Service Fee ${c(b[A.FEE] || 0)}${ck.subsidy ? `　（另有平台垫付 ${c(ck.subsidy)} 也付给了 Worker）` : ''}</div>` : '';
+
+  const newFrom = PREV.ledger.length;
+  const ledger = S.ledger.slice().reverse().map(e => `<tr class="${e.no > newFrom ? 'new' : ''}"><td>${e.no}</td><td>${L.fmtTime(e.at)}</td><td>${e.kind}${e.aid ? `<div class="muted">${e.aid}</div>` : ''}</td><td>${L.accountName(e.from)} → ${L.accountName(e.to)}</td><td class="amt">${c(e.amount)}</td><td class="muted">${e.memo}</td></tr>`).join('');
+
+  $('state').innerHTML = `
+    <div class="card"><div class="grid2">
+      <div><h2>假时钟</h2><div style="font-size:16px;font-weight:600">${L.fmtTime(S.now)}</div>
+        <h3>即将发生的定时事件</h3>${L.upcoming(S).map(u => `<div>${L.fmtTime(u.at)}　${u.what}</div>`).join('')}</div>
+      <div><h2>Job</h2>${jobHtml}</div></div></div>
+    <div class="card"><h2>Assignment</h2>${asgHtml}
+      <h3>Worker</h3><table><tr><th>Worker</th><th>Reliability</th><th class="amt">可打款</th><th class="amt">已 Payout</th></tr>${workers}</table></div>
+    <div class="card"><h2>各账户余额 <span class="muted" style="font-weight:normal;font-size:12px">（高亮 = 本次操作有变化，红色 = 异常）</span></h2>
+      <div class="accounts">${tileHtml}</div>
+      <div class="check ${ck.balanced ? 'ok' : 'bad'}"><b>守恒检查 ${ck.balanced ? '✓ 对平' : '✗ 不平'}</b>：资金流入（Requester 已付 ${c(ck.requesterPaid)}${ck.subsidy ? ' + 平台垫付 ' + c(ck.subsidy) : ''}）= ${c(ck.inflow)}；各去向之和（托管 + 待放 + 可打款 + Retention + 已 Payout + 已退款 + Service Fee）= ${c(ck.outflow)}</div>
+      ${settle}
+      ${ck.warnings.map(w => `<div class="warn ${w.bad ? 'bad' : ''}">${w.bad ? '✗ ' : '⚠ '}${w.text}</div>`).join('')}</div>
+    <div class="card"><h2>事件记录</h2><div class="log">${S.log.slice().reverse().map(x => `<div class="${x.tone === 'bad' ? 'badline' : x.tone === 'warn' ? 'warnline' : ''}"><span class="t">${L.fmtTime(x.at)}</span>${x.text}</div>`).join('') || '<span class="muted">暂无</span>'}</div></div>
+    <div class="card"><h2>账本分录（只追加；最新在上，高亮为本次新增）</h2>
+      <table><tr><th>#</th><th>时间</th><th>类型</th><th>从 → 到</th><th class="amt">金额</th><th>说明 / 取整</th></tr>${ledger || '<tr><td colspan="6" class="muted">暂无分录</td></tr>'}</table></div>`;
+}
+
+function render() {
+  $('flash').innerHTML = FLASH ? `<div class="flash ${FLASH.err ? 'err' : 'ok'}">${FLASH.text}</div>` : '';
+  renderTabs(); renderFree(); renderState();
+}
+$('assumptions').innerHTML = ASSUMPTIONS.map(x => `<li>${x}</li>`).join('');
+$('findings').innerHTML = FINDINGS.map(x => `<li>${x}</li>`).join('');
+render();
+</script>
+</body>
+</html>
