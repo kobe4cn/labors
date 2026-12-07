@@ -43,11 +43,11 @@ const zh = {
   // 价格与资金
   "price.fixed": "一口价，不议价",
   "price.fullOnAcceptance": "一口价 · 验收后全额到手",
-  "warranty.days": "免费返工责任期 {days} 天",
+  "warranty.days": "质保期 {days} 天（免费返修）",
   "warranty.none": "无质保期",
   "secured.label": "已托管金额",
   "secured.body": "需求方已付清，由平台托管并锁定给你。验收后全额计入下一次每周结算打款，不扣任何款项。",
-  "secured.warrantyDays": "验收后 {days} 天内是你的免费返工责任期：这期间如需返工，由你免费处理。",
+  "secured.warrantyDays": "验收后 {days} 天为质保期：期间需求方提出保修请求时，由你优先免费返修。",
   "secured.warrantyNone": "送货类没有质保期，验收后即结束。",
 
   // Requester
@@ -246,12 +246,12 @@ const en: Record<MessageKey, string> = {
 
   "price.fixed": "Fixed price, no negotiation",
   "price.fullOnAcceptance": "Fixed price · paid in full on Acceptance",
-  "warranty.days": "Free rework period: {days} days",
+  "warranty.days": "Warranty: {days} days (free repairs)",
   "warranty.none": "No warranty period",
   "secured.label": "Secured Amount",
   "secured.body":
     "The Requester has paid in full and the platform holds it for you. On Acceptance the full amount goes into your next weekly Payout. Nothing is held back.",
-  "secured.warrantyDays": "For {days} days after Acceptance you are responsible for any rework, free of charge.",
+  "secured.warrantyDays": "For {days} days after Acceptance, you repair any Warranty Claim free of charge first.",
   "secured.warrantyNone": "Delivery has no warranty period. Your responsibility ends at Acceptance.",
 
   "requester.organization": "Organization",
