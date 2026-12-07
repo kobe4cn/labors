@@ -310,9 +310,9 @@ function Card({ e, onOpen }: { e: EvaluatedJob; onOpen: () => void }) {
             {t("status.mineLong")}
           </span>
         ) : e.canGrab ? (
-          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-            <span className="h-2.5 w-2.5 rounded-full bg-accent" aria-hidden="true" />
-            {t("status.canGrab")}
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 font-medium text-foreground">
+            <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-accent" aria-hidden="true" />
+            <span className="whitespace-nowrap">{t("status.canGrab")}</span>
             {e.phase.phase === "favorite" && <span className="font-normal text-muted-foreground">{t("status.asFavorite")}</span>}
           </span>
         ) : soon ? (
