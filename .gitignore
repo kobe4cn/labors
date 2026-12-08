@@ -8,3 +8,7 @@
 
 # 本地草稿（spec 已发布到 GitHub issue）
 /.scratch/
+
+# Claude Code 本机设置与临时 worktree
+/.claude/settings.local.json
+/.claude/worktrees/
