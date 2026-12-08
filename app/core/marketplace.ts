@@ -69,6 +69,9 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
       const now = clock.now();
       const { start, end } = input.timeWindow;
+      if (start.getTime() < now.getTime()) {
+        throw new Error(`time window start must not be in the past`);
+      }
       if (start.getTime() > now.getTime() + MAX_PUBLISH_LEAD_MS) {
         throw new Error(
           `time window start must not be later than 60 days after publish`,

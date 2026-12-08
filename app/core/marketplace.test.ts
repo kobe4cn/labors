@@ -150,6 +150,42 @@ describe("publishJob", () => {
     expect(await repo.listJobs()).toEqual([]);
   });
 
+  it("开始时间早于发布时刻时被拒，不扣款、不写账本、不保存 Job", async () => {
+    const { repo, payments, marketplace } = setup();
+    const start = new Date(NOW.getTime() - 60 * 60 * 1000);
+
+    await expect(
+      marketplace.publishJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
+      }),
+    ).rejects.toThrow(/in the past/);
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("开始时间等于发布时刻时可发布（边界）", async () => {
+    const { marketplace } = setup();
+
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: NOW,
+        end: new Date(NOW.getTime() + 4 * 60 * 60 * 1000),
+      },
+    });
+
+    expect(job.status).toBe("open");
+  });
+
   it("开始时间不晚于发布时刻 60 天时可发布（边界）", async () => {
     const { marketplace } = setup();
     const day = 24 * 60 * 60 * 1000;
