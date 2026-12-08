@@ -2,18 +2,13 @@
 // 凭证 → 已验收 → 已打款），done / current / upcoming 三种节点，当前步高亮并带
 // aria-current="step"。时间文字由调用方传字符串——组件内不做 Date 格式化，
 // SSR 与客户端时区 / 语言不同会水合不一致。
-import { CheckCircle, Circle, CircleDot } from "./icons";
+import { CheckCircle, Circle, CircleDot, type IconComponent } from "./icons";
 
 export type TimelineItem = {
   label: string;
   time?: string;
   state: "done" | "current" | "upcoming";
 };
-
-type IconComponent = (props: {
-  size?: number;
-  className?: string;
-}) => React.ReactElement;
 
 // Tailwind 按字面量生成类，节点状态色不能拼接，整串写在映射里。
 const STATE_META: Record<

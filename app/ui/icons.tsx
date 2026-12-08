@@ -9,6 +9,9 @@ type IconProps = {
   className?: string;
 };
 
+/** 图标组件的类型：StatusBadge / Alert / Timeline 的「状态 → 图标」映射共用。 */
+export type IconComponent = (props: IconProps) => React.ReactElement;
+
 function IconSvg({
   size = 20,
   className,

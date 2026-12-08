@@ -2,14 +2,15 @@
 // 色调，图标 + 标题 + 正文；warning / destructive 是打断性提示用 role="alert"，
 // info / success 用 role="status"。错误不只靠 Toast（MASTER.md 第 7 节）也走这里。
 // 组件不 import 字典，文案由调用方传入。
-import { AlertTriangle, CheckCircle, Info, XCircle } from "./icons";
+import {
+  AlertTriangle,
+  CheckCircle,
+  Info,
+  XCircle,
+  type IconComponent,
+} from "./icons";
 
 export type AlertTone = "info" | "success" | "warning" | "destructive";
-
-type IconComponent = (props: {
-  size?: number;
-  className?: string;
-}) => React.ReactElement;
 
 // Tailwind 按字面量生成类，色调不能拼接，只能整串写在映射里（同 StatusBadge）。
 const TONE_CLASS: Record<AlertTone, string> = {
