@@ -33,6 +33,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 金额相关的命名区分清楚：Job 价格（Worker 到手）与 Service Fee（平台收）分开存、分开展示，不要合并成一个总价字段（ADR 0004 价格透明）。
 - 新页面在 `app/routes.ts` 登记，路由模块导出 `meta` / `loader` / `default`，类型用生成的 `Route.*`。
 - 样式用 Tailwind 工具类，不另加 CSS 框架。
+- 界面规范以 `design-system/labors/MASTER.md` 为准，做某个角色的页面还要读 `design-system/labors/pages/<worker|requester|operator>.md`（冲突时以 pages 为准）。页面放进对应角色的应用外壳，只用 `app/ui/` 的基础组件和 `app/app.css` 的语义 token，不写裸 hex、不用 Tailwind 原色类（`bg-blue-600` 等），不在页面里另起一套按钮、卡片样式。改了页面的票按 MASTER.md 第 10 节的交付检查截图（中英文各一张，Worker / Requester 另加手机 390）。
 - 界面多语言：首期支持英文、简体中文、繁体中文，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按统一译名表翻译（如 Grab →「抢单」），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文，繁体中文后补。
 - 数据库：PostgreSQL，ORM 用 Drizzle（见 ADR 0005）。业务代码只依赖 Repository 接口，Drizzle 只出现在 PostgreSQL 适配器和迁移里。
 - 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
