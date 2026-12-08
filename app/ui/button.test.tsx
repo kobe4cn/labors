@@ -103,3 +103,21 @@ describe("Button as=link", () => {
     expect(html).not.toContain("<button");
   });
 });
+
+describe("Button className", () => {
+  it("button 形态把调用方的 className 拼进类名", () => {
+    const html = renderButton(<Button className="w-full">Save</Button>);
+    expect(html).toContain("w-full");
+    expect(html).toContain("bg-primary");
+  });
+
+  it("link 形态把调用方的 className 拼进类名", () => {
+    const html = renderLinkButton(
+      <Button as="link" to="/dev" className="w-full">
+        Dev
+      </Button>,
+    );
+    expect(html).toContain("w-full");
+    expect(html).toContain("bg-primary");
+  });
+});

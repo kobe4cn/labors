@@ -78,7 +78,7 @@ function ButtonContent({
 
 export function Button(props: ButtonProps) {
   if (props.as === "link") {
-    // <a> 没有.disabled：用 aria-disabled 表达语义，pointer-events-none 挡鼠标，
+    // <a> 没有 disabled：用 aria-disabled 表达语义，pointer-events-none 挡鼠标，
     // 键盘 Enter 仍会导航，所以再拦截默认行为。
     const {
       variant = "primary",
@@ -93,6 +93,7 @@ export function Button(props: ButtonProps) {
     const classes = [
       buttonClasses(variant, size, loading),
       loading ? "pointer-events-none" : "",
+      className,
     ]
       .filter(Boolean)
       .join(" ");
@@ -120,7 +121,12 @@ export function Button(props: ButtonProps) {
     disabled,
     ...rest
   } = props;
-  const classes = buttonClasses(variant, size, loading || (disabled ?? false));
+  const classes = [
+    buttonClasses(variant, size, loading || (disabled ?? false)),
+    className,
+  ]
+    .filter(Boolean)
+    .join(" ");
   return (
     <button
       {...rest}
