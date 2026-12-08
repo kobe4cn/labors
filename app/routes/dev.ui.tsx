@@ -18,6 +18,9 @@ import { Field, Input, Select, Textarea } from "../ui/field";
 import * as icons from "../ui/icons";
 import { Money } from "../ui/money";
 import { MoneyInput } from "../ui/money-input";
+import { OperatorShell } from "../ui/shell-operator";
+import { RequesterShell } from "../ui/shell-requester";
+import { WorkerShell } from "../ui/shell-worker";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
@@ -36,6 +39,10 @@ const BADGE_STATUSES: BadgeStatus[] = [
 ];
 
 const ROLE_OPTIONS = ["requester", "worker", "operator"] as const;
+
+// 外壳预览里图标按钮（语言 / 通知）的样式：44px、语义 token。
+const ICON_BUTTON_CLASS =
+  "flex h-11 w-11 cursor-pointer items-center justify-center rounded-control text-muted-foreground hover:bg-muted";
 
 // 展示的图标按固定顺序列出：不能用 Object.entries(icons) —— SSR 与浏览器两侧
 // 模块命名空间键的迭代顺序不一致，会造成 hydration mismatch。
@@ -162,6 +169,114 @@ export default function DevUi({ loaderData }: Route.ComponentProps) {
       state: "upcoming" as const,
     },
   ];
+  // 三套外壳的导航：目标页面尚未实现，统一不给 to（渲染为禁用项，#57 决定）。
+  const workerNav = [
+    {
+      key: "jobs",
+      label: t(lang, "common.nav.worker.jobs"),
+      icon: icons.Briefcase,
+    },
+    {
+      key: "assignments",
+      label: t(lang, "common.nav.worker.assignments"),
+      icon: icons.ClipboardList,
+    },
+    {
+      key: "earnings",
+      label: t(lang, "common.nav.worker.earnings"),
+      icon: icons.Wallet,
+    },
+    { key: "me", label: t(lang, "common.nav.worker.me"), icon: icons.User },
+  ];
+  const requesterNav = [
+    {
+      key: "myJobs",
+      label: t(lang, "common.nav.requester.myJobs"),
+      icon: icons.ClipboardList,
+    },
+    {
+      key: "postJob",
+      label: t(lang, "common.nav.requester.postJob"),
+      icon: icons.Plus,
+    },
+    {
+      key: "favorites",
+      label: t(lang, "common.nav.requester.favorites"),
+      icon: icons.Star,
+    },
+    {
+      key: "billing",
+      label: t(lang, "common.nav.requester.billing"),
+      icon: icons.Receipt,
+    },
+  ];
+  // 手机底栏与 PC 导航是同一屏幕的两套入口，用相同 key 让 activeKey 同时高亮。
+  const requesterMobileNav = [
+    {
+      key: "myJobs",
+      label: t(lang, "common.nav.requesterMobile.jobs"),
+      icon: icons.ClipboardList,
+    },
+    {
+      key: "post",
+      label: t(lang, "common.nav.requesterMobile.post"),
+      icon: icons.Plus,
+    },
+    {
+      key: "favorites",
+      label: t(lang, "common.nav.requesterMobile.favorites"),
+      icon: icons.Star,
+    },
+    {
+      key: "me",
+      label: t(lang, "common.nav.requesterMobile.me"),
+      icon: icons.User,
+    },
+  ];
+  // Operator 的 8 项按 MASTER.md 第 6 节（preview.html 多出的「账本 Ledger」不加）。
+  const operatorNav = [
+    {
+      key: "overview",
+      label: t(lang, "common.nav.operator.overview"),
+      icon: icons.LayoutDashboard,
+    },
+    {
+      key: "jobs",
+      label: t(lang, "common.nav.operator.jobs"),
+      icon: icons.Briefcase,
+    },
+    {
+      key: "assignments",
+      label: t(lang, "common.nav.operator.assignments"),
+      icon: icons.ClipboardList,
+    },
+    {
+      key: "disputes",
+      label: t(lang, "common.nav.operator.disputes"),
+      icon: icons.Scale,
+    },
+    {
+      key: "credentials",
+      label: t(lang, "common.nav.operator.credentials"),
+      icon: icons.ShieldCheck,
+    },
+    {
+      key: "payouts",
+      label: t(lang, "common.nav.operator.payouts"),
+      icon: icons.Banknote,
+    },
+    {
+      key: "config",
+      label: t(lang, "common.nav.operator.config"),
+      icon: icons.Settings,
+    },
+    {
+      key: "users",
+      label: t(lang, "common.nav.operator.users"),
+      icon: icons.Users,
+    },
+  ];
+  const shellsSample = t(lang, "common.devUi.shells.sampleContent");
 
   return (
     <main className="mx-auto max-w-[1200px] p-4">
@@ -440,6 +555,131 @@ export default function DevUi({ loaderData }: Route.ComponentProps) {
             <Money cents={12000} lang={lang} />
           </p>
         </ConfirmDialog>
+      </Section>
+
+      <Section title={t(lang, "common.devUi.section.shells")}>
+        {/* Worker 与 Requester 窄预览都是手机比例，放一行；预览框固定高度 + overflow
+            隐藏，外壳的底部标签栏贴预览框底，不会 fixed 到整页。 */}
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <p className="mb-2 text-sm font-medium">
+              {t(lang, "common.role.worker")}
+            </p>
+            <div className="relative h-[640px] max-w-[390px] overflow-hidden rounded-card border border-border bg-background">
+              <WorkerShell
+                title={t(lang, "common.devUi.shells.workerTitle")}
+                nav={workerNav}
+                activeKey="jobs"
+                navLabel={t(lang, "common.devUi.shells.workerNavLabel")}
+                headerActions={
+                  <>
+                    <button
+                      type="button"
+                      aria-label={t(lang, "common.ui.language")}
+                      className={ICON_BUTTON_CLASS}
+                    >
+                      <icons.Globe size={20} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t(lang, "common.ui.notifications")}
+                      className={ICON_BUTTON_CLASS}
+                    >
+                      <icons.Bell size={20} />
+                    </button>
+                  </>
+                }
+              >
+                <Card>
+                  <CardHeader>
+                    <CardTitle>
+                      {t(lang, "common.devUi.table.sample.job1")}
+                    </CardTitle>
+                    <span className="text-base font-semibold tabular-nums">
+                      <Money cents={85000} lang={lang} />
+                    </span>
+                  </CardHeader>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    {shellsSample}
+                  </p>
+                </Card>
+              </WorkerShell>
+            </div>
+          </div>
+          <div>
+            <p className="mb-2 text-sm font-medium">
+              {t(lang, "common.devUi.shells.narrowCaption")}
+            </p>
+            <div className="relative h-[640px] max-w-[390px] overflow-hidden rounded-card border border-border bg-background">
+              <RequesterShell
+                nav={requesterNav}
+                mobileNav={requesterMobileNav}
+                activeKey="myJobs"
+                postJobLabel={t(lang, "common.nav.requester.postJob")}
+                userMenuLabel={t(lang, "common.ui.userMenu")}
+                navLabel={t(lang, "common.devUi.shells.requesterNavLabel")}
+                mobileNavLabel={t(
+                  lang,
+                  "common.devUi.shells.requesterMobileNavLabel",
+                )}
+                layout="mobile"
+              >
+                <p className="text-sm text-muted-foreground">{shellsSample}</p>
+              </RequesterShell>
+            </div>
+          </div>
+        </div>
+        <div>
+          <p className="mb-2 text-sm font-medium">
+            {t(lang, "common.role.requester")}
+          </p>
+          <div className="relative h-[640px] overflow-hidden rounded-card border border-border bg-background">
+            <RequesterShell
+              nav={requesterNav}
+              mobileNav={requesterMobileNav}
+              activeKey="myJobs"
+              postJobLabel={t(lang, "common.nav.requester.postJob")}
+              userMenuLabel={t(lang, "common.ui.userMenu")}
+              navLabel={t(lang, "common.devUi.shells.requesterNavLabel")}
+              mobileNavLabel={t(
+                lang,
+                "common.devUi.shells.requesterMobileNavLabel",
+              )}
+            >
+              <PageHeader
+                title={t(lang, "common.devUi.pageHeader.title")}
+                description={t(lang, "common.devUi.pageHeader.description")}
+                actions={
+                  <Button>
+                    {t(lang, "common.devUi.pageHeader.action")}
+                  </Button>
+                }
+              />
+              <p className="mt-4 text-sm text-muted-foreground">{shellsSample}</p>
+            </RequesterShell>
+          </div>
+        </div>
+        <div>
+          <p className="mb-2 text-sm font-medium">
+            {t(lang, "common.role.operator")}
+          </p>
+          <div className="relative h-[640px] overflow-hidden rounded-card border border-border bg-background">
+            <OperatorShell
+              nav={operatorNav}
+              activeKey="payouts"
+              operatorName={t(lang, "common.devUi.shells.operatorName")}
+              permissionLabel={t(lang, "common.operator.permission.finance")}
+              collapseLabel={t(lang, "common.ui.collapseSidebar")}
+              expandLabel={t(lang, "common.ui.expandSidebar")}
+              navLabel={t(lang, "common.devUi.shells.operatorNavLabel")}
+            >
+              <PageHeader
+                title={t(lang, "common.nav.operator.payouts")}
+                description={shellsSample}
+              />
+            </OperatorShell>
+          </div>
+        </div>
       </Section>
     </main>
   );

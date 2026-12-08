@@ -1,0 +1,99 @@
+// RequesterShell 渲染测试：PC 顶栏导航与手机底部标签栏的响应式切换（MASTER.md 第 6 节）。
+// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+
+import { Briefcase, ClipboardList, Plus, Star, User } from "./icons";
+import type { NavItem } from "./nav";
+import { RequesterShell } from "./shell-requester";
+
+const NAV: NavItem[] = [
+  { key: "myJobs", label: "My jobs", icon: ClipboardList },
+  { key: "postJob", label: "Post a job", icon: Plus },
+  { key: "favorites", label: "Saved workers", icon: Star },
+  { key: "billing", label: "Billing", icon: Briefcase },
+];
+
+const MOBILE_NAV: NavItem[] = [
+  { key: "myJobs", label: "Jobs", icon: ClipboardList },
+  { key: "post", label: "Post", icon: Plus },
+  { key: "favorites", label: "Saved", icon: Star },
+  { key: "me", label: "Me", icon: User },
+];
+
+const SHELL_PROPS = {
+  nav: NAV,
+  mobileNav: MOBILE_NAV,
+  activeKey: "myJobs",
+  postJobLabel: "Post a job",
+  userMenuLabel: "Account menu",
+  navLabel: "Requester main navigation",
+  mobileNavLabel: "Requester mobile navigation",
+} as const;
+
+function renderShell(layout?: "responsive" | "mobile") {
+  return renderToStaticMarkup(
+    <RequesterShell {...SHELL_PROPS} layout={layout}>
+      <p>Sample content</p>
+    </RequesterShell>,
+  );
+}
+
+describe("RequesterShell responsive", () => {
+  it("顶栏是 md: 以上的 h-16，桌面导航与手机标签栏都输出，用 md: 断点切换显隐", () => {
+    const html = renderShell();
+
+    expect(html).toContain("md:h-16");
+    expect(html).toContain('aria-label="Requester main navigation"');
+    expect(html).toContain('aria-label="Requester mobile navigation"');
+    // 桌面导航 md 以下隐藏、手机标签栏 md 及以上隐藏。
+    expect(html).toContain("md:flex");
+    expect(html).toContain("md:hidden");
+  });
+
+  it("桌面与手机导航的文字都来自传入的 nav / mobileNav", () => {
+    const html = renderShell();
+
+    expect(html).toContain("My jobs");
+    expect(html).toContain("Saved workers");
+    expect(html).toContain("Billing");
+    expect(html).toContain("Post");
+    expect(html).toContain("Saved");
+  });
+
+  it("桌面与手机导航各有一个当前项（aria-current）", () => {
+    const html = renderShell();
+
+    expect(html.match(/aria-current="page"/g)).toHaveLength(2);
+    // 手机标签项满足 ≥44px：只有四个标签项用 min-h-11。
+    expect(html.match(/min-h-11/g)).toHaveLength(4);
+  });
+
+  it("常驻「发布工单」是 primary 按钮，用户菜单按钮有 aria-label", () => {
+    const html = renderShell();
+
+    expect(html).toContain("bg-primary");
+    expect(html).toContain('aria-label="Account menu"');
+    expect(html).toContain("Post a job");
+  });
+
+  it("内容区最大宽度 1200px 居中", () => {
+    expect(renderShell()).toContain("max-w-[1200px]");
+  });
+});
+
+describe("RequesterShell layout=mobile", () => {
+  it("强制手机布局：只输出底部标签栏，没有桌面导航", () => {
+    const html = renderShell("mobile");
+
+    expect(html).not.toContain(
+      'aria-label="Requester main navigation"',
+    );
+    expect(html).toContain('aria-label="Requester mobile navigation"');
+    expect(html.match(/<nav /g)).toHaveLength(1);
+    expect(html.match(/aria-current="page"/g)).toHaveLength(1);
+    // 强制手机布局不带 md: 响应式类（预览框宽度触发不了断点）。
+    expect(html).not.toContain("md:flex");
+    expect(html).not.toContain("md:hidden");
+  });
+});
