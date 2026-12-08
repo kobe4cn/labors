@@ -30,8 +30,12 @@ export default function DevHome({ loaderData }: Route.ComponentProps) {
     <main className="pt-16 p-4 container mx-auto">
       <h1 className="text-2xl font-bold">{t(lang, "common.dev.title")}</h1>
       <p className="mt-2">
-        {t(lang, "common.dev.currentUser")}：{t(lang, userNameKey(user.id))}（
-        {t(lang, `common.role.${user.role}`)}）
+        {t(lang, "common.dev.currentUser")}
+        {t(lang, "common.punct.colon")}
+        {t(lang, userNameKey(user.id))}
+        {t(lang, "common.punct.openParen")}
+        {t(lang, `common.role.${user.role}`)}
+        {t(lang, "common.punct.closeParen")}
       </p>
       <p className="mt-4">
         <Link

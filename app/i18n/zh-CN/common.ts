@@ -9,6 +9,10 @@ const zhCN: Record<MessageKey, string> = {
   "common.switcher.submit": "切换",
   "common.lang.en": "English",
   "common.lang.zh-CN": "简体中文",
+  // Punctuation（标点也走字典，避免英文界面出现全角符号）
+  "common.punct.colon": "：",
+  "common.punct.openParen": "（",
+  "common.punct.closeParen": "）",
   // 预置用户
   "common.user.requester-1": "发单方 1",
   "common.user.worker-1": "工人 1",

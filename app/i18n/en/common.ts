@@ -7,6 +7,10 @@ export default {
   "common.switcher.submit": "Switch",
   "common.lang.en": "English",
   "common.lang.zh-CN": "简体中文",
+  // Punctuation（标点也走字典，避免英文界面出现全角符号）
+  "common.punct.colon": ": ",
+  "common.punct.openParen": " (",
+  "common.punct.closeParen": ")",
   // Dev users
   "common.user.requester-1": "Requester 1",
   "common.user.worker-1": "Worker 1",

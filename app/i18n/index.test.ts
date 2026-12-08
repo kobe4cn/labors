@@ -34,4 +34,17 @@ describe("i18n 字典", () => {
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
+
+  it("en 的标点键不含全角字符，zh-CN 用全角", () => {
+    const fullWidth = /[\uFF00-\uFFEF\u3000-\u303F]/;
+    for (const key of [
+      "common.punct.colon",
+      "common.punct.openParen",
+      "common.punct.closeParen",
+    ] as const) {
+      expect(t("en", key)).not.toMatch(fullWidth);
+      expect(t("zh-CN", key)).toMatch(fullWidth);
+    }
+    expect(t("en", "common.punct.colon")).toBe(": ");
+  });
 });
