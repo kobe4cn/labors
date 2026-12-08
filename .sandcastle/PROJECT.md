@@ -72,7 +72,6 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
 3. 打开页面：`playwright-cli open http://127.0.0.1:5173/<路由>`；目前没有登录页，等将来加了登录再补这一步。
 4. 查错：`grep -n -i error /tmp/dev.log`。
-- 已知控制台噪声：`app/root.tsx` 从 `fonts.googleapis.com` 加载 Inter 字体，沙箱内网下会请求失败，忽略这类报错。
 - 项目还没有 Playwright 测试的目录和依赖：不要为了沉淀 Browser check 自行加 `@playwright/test`；把验收步骤和结果写进 PR 说明。已决定在 #5 合并后单独开票引入 `@playwright/test`：测试放 `e2e/`，用 `npm run e2e` 单跑，再接进门槛。
 - 加入登录后的验收账号：在做登录的那张票里定，届时用种子脚本建 Requester 和 Worker 的测试账号，并在这一节补上登录步骤。
 

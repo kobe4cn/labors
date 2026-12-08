@@ -12,20 +12,9 @@ import {
 import type { Route } from "./+types/root";
 import { DEV_USERS, getDevSession } from "./dev-session.server";
 import { SUPPORTED_LANGS, t, userNameKey, type Lang } from "./i18n";
+// Inter 自托管（沙箱和国内网络都连不上 Google Fonts），字体族名为 "Inter Variable"。
+import "@fontsource-variable/inter";
 import "./app.css";
-
-export const links: Route.LinksFunction = () => [
-  { rel: "preconnect", href: "https://fonts.googleapis.com" },
-  {
-    rel: "preconnect",
-    href: "https://fonts.gstatic.com",
-    crossOrigin: "anonymous",
-  },
-  {
-    rel: "stylesheet",
-    href: "https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,100..900;1,14..32,100..900&display=swap",
-  },
-];
 
 export async function loader({ request }: Route.LoaderArgs) {
   const { user, lang } = await getDevSession(request);
@@ -37,8 +26,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
-// 开发切换器条：用户 + 语言，POST 到 /dev/session 后由 cookie 记住。
-// 仅是开发工具，不是登录（#5 决定 4）。
+// 开发切换器条：页面最上方 36px 深色细条（preview.html 的 .devbar）。
+// 用户 + 语言，POST 到 /dev/session 后由 cookie 记住。
+// 仅是开发工具，不是登录，也不受「可点元素 ≥ 44px」约束（#5 决定 4、#52 决定）。
 function DevSwitcher({
   lang,
   devUser,
@@ -52,10 +42,18 @@ function DevSwitcher({
     <Form
       method="post"
       action="/dev/session"
-      className="flex items-center gap-3 border-b border-slate-200 bg-slate-100 px-4 py-2 text-sm"
+      className="flex h-9 items-center gap-3 bg-foreground px-4 text-sm text-white"
     >
+      <span className="rounded-sm bg-warning px-1.5 py-px text-[11px] font-bold tracking-wide">
+        DEV
+      </span>
       <label htmlFor="dev-user">{t(lang, "common.switcher.user")}</label>
-      <select id="dev-user" name="userId" defaultValue={devUser.id}>
+      <select
+        id="dev-user"
+        name="userId"
+        defaultValue={devUser.id}
+        className="rounded-md border border-white/20 bg-white/10 px-2 py-1"
+      >
         {devUsers.map((user) => (
           <option key={user.id} value={user.id}>
             {t(lang, userNameKey(user.id))}
@@ -63,7 +61,12 @@ function DevSwitcher({
         ))}
       </select>
       <label htmlFor="dev-lang">{t(lang, "common.switcher.lang")}</label>
-      <select id="dev-lang" name="lang" defaultValue={lang}>
+      <select
+        id="dev-lang"
+        name="lang"
+        defaultValue={lang}
+        className="rounded-md border border-white/20 bg-white/10 px-2 py-1"
+      >
         {SUPPORTED_LANGS.map((supported) => (
           <option key={supported} value={supported}>
             {t(lang, `common.lang.${supported}`)}
@@ -72,7 +75,7 @@ function DevSwitcher({
       </select>
       <button
         type="submit"
-        className="rounded-md bg-slate-700 px-3 py-1 text-white hover:bg-slate-900"
+        className="rounded-md border border-white/20 bg-white/10 px-3 py-1 hover:bg-white/20"
       >
         {t(lang, "common.switcher.submit")}
       </button>
