@@ -1,13 +1,17 @@
 import {
+  Form,
   isRouteErrorResponse,
   Links,
   Meta,
   Outlet,
   Scripts,
   ScrollRestoration,
+  useRouteLoaderData,
 } from "react-router";
 
 import type { Route } from "./+types/root";
+import { DEV_USERS, getDevSession } from "./dev-session.server";
+import { SUPPORTED_LANGS, t, userNameKey, type Lang } from "./i18n";
 import "./app.css";
 
 export const links: Route.LinksFunction = () => [
@@ -23,9 +27,66 @@ export const links: Route.LinksFunction = () => [
   },
 ];
 
-export function Layout({ children }: { children: React.ReactNode }) {
+export async function loader({ request }: Route.LoaderArgs) {
+  const { user, lang } = await getDevSession(request);
+  // 切换器只在开发环境出现；生产构建下不带开发用户（#5 决定 4）。
+  return {
+    lang,
+    devUser: import.meta.env.PROD ? null : user,
+    devUsers: import.meta.env.PROD ? [] : DEV_USERS,
+  };
+}
+
+// 开发切换器条：用户 + 语言，POST 到 /dev/session 后由 cookie 记住。
+// 仅是开发工具，不是登录（#5 决定 4）。
+function DevSwitcher({
+  lang,
+  devUser,
+  devUsers,
+}: {
+  lang: Lang;
+  devUser: { id: string };
+  devUsers: { id: string }[];
+}) {
   return (
-    <html lang="en">
+    <Form
+      method="post"
+      action="/dev/session"
+      className="flex items-center gap-3 border-b border-slate-200 bg-slate-100 px-4 py-2 text-sm"
+    >
+      <label htmlFor="dev-user">{t(lang, "common.switcher.user")}</label>
+      <select id="dev-user" name="userId" defaultValue={devUser.id}>
+        {devUsers.map((user) => (
+          <option key={user.id} value={user.id}>
+            {t(lang, userNameKey(user.id))}
+          </option>
+        ))}
+      </select>
+      <label htmlFor="dev-lang">{t(lang, "common.switcher.lang")}</label>
+      <select id="dev-lang" name="lang" defaultValue={lang}>
+        {SUPPORTED_LANGS.map((supported) => (
+          <option key={supported} value={supported}>
+            {t(lang, `common.lang.${supported}`)}
+          </option>
+        ))}
+      </select>
+      <button
+        type="submit"
+        className="rounded-md bg-slate-700 px-3 py-1 text-white hover:bg-slate-900"
+      >
+        {t(lang, "common.switcher.submit")}
+      </button>
+    </Form>
+  );
+}
+
+export function Layout({ children }: { children: React.ReactNode }) {
+  // 出错页拿不到 root loader 数据时默认英文。
+  const root = useRouteLoaderData<typeof loader>("root");
+  const lang = root?.lang ?? "en";
+
+  return (
+    <html lang={lang}>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -33,6 +94,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <Links />
       </head>
       <body>
+        {import.meta.env.DEV && root?.devUser && (
+          <DevSwitcher
+            lang={lang}
+            devUser={root.devUser}
+            devUsers={root.devUsers}
+          />
+        )}
         {children}
         <ScrollRestoration />
         <Scripts />
