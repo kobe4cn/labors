@@ -1,0 +1,36 @@
+import type { Cents } from "./money";
+
+/**
+ * 复式账本条目：每条描述一笔从一个账户到另一个账户的转账，
+ * 因此所有账户余额之和恒为 0（见 balances）。
+ *
+ * 账户名约定（沿用 prototype/assignment-ledger 的思路）：
+ * - `REQUESTER:<userId>`：Requester 已付出的钱
+ * - `SECURED:<jobId>`：平台托管、锁定给某个 Job 的 Secured Amount
+ * - `FEE`：平台收取的 Service Fee
+ * - `PAYABLE:<workerId>` / `PAIDOUT:<workerId>`：后续票引入
+ *
+ * 账本只追加：Repository 不提供 update / delete。
+ */
+export interface LedgerEntry {
+  id: string;
+  at: Date;
+  from: string;
+  to: string;
+  amount: Cents;
+  jobId?: string;
+  memo: string;
+}
+
+/** 待持久化的账本条目，id 由 Repository 分配。 */
+export type NewLedgerEntry = Omit<LedgerEntry, "id">;
+
+/** 按账户累计每条账目的转出（-）与转入（+），返回各账户余额。 */
+export function balances(entries: readonly LedgerEntry[]): Map<string, Cents> {
+  const result = new Map<string, Cents>();
+  for (const entry of entries) {
+    result.set(entry.from, (result.get(entry.from) ?? 0) - entry.amount);
+    result.set(entry.to, (result.get(entry.to) ?? 0) + entry.amount);
+  }
+  return result;
+}
