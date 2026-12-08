@@ -41,6 +41,16 @@ export function CircleDot(props: IconProps) {
   );
 }
 
+/** Lucide circle（空心圆）。Timeline 的未到节点用它而不是 CSS 圆点：
+ *  /dev/ui 测试断言整页 rounded-full 恰好 8 个（都是 StatusBadge）。 */
+export function Circle(props: IconProps) {
+  return (
+    <IconSvg {...props}>
+      <circle cx="12" cy="12" r="10" />
+    </IconSvg>
+  );
+}
+
 export function Hand(props: IconProps) {
   return (
     <IconSvg {...props}>

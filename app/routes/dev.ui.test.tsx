@@ -118,6 +118,47 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("NZ$");
   });
 
+  it("英文：Layout 区有 PageHeader、EmptyState 与四种 Alert", async () => {
+    const html = await renderPage();
+
+    expect(html).toContain("Layout");
+    expect(html).toContain("My jobs");
+    expect(html).toContain("Post a job");
+    expect(html).toContain("No jobs yet");
+    expect(html).toContain("First come, first served");
+    expect(html).toContain("Payout sent");
+    expect(html).toContain("Evidence due soon");
+    expect(html).toContain("Payout failed");
+    // warning / destructive 用 role="alert"，info / success 用 role="status"。
+    expect(html.match(/role="alert"/g)).toHaveLength(2);
+    expect(html.match(/role="status"/g)).toHaveLength(2);
+  });
+
+  it("英文：Timeline 当前节点带 aria-current，DataTable 金额列右对齐、空表有空态", async () => {
+    const html = await renderPage();
+
+    expect(html).toContain("Timeline");
+    expect(html).toContain('aria-current="step"');
+    expect(html).toContain("Data table");
+    expect(html).toMatch(/<th[^>]*text-right tabular-nums/);
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Fence painting");
+    expect(html).toContain("No jobs to show yet.");
+  });
+
+  it("英文：两个确认弹窗的触发、标题、金额与按钮文案，<dialog> 不带 open", async () => {
+    const html = await renderPage();
+
+    expect(html).toContain("Discard draft");
+    expect(html).toContain("Discard this draft?");
+    expect(html).toContain("Your changes will be lost.");
+    expect(html).toContain("Cancel this job");
+    expect(html).toContain("The Job price will be refunded in full to:");
+    expect(html).toContain("$120.00");
+    expect(html).toContain("Yes, refund in full");
+    expect(html).not.toContain("<dialog open");
+  });
+
   it("中文：状态、价格、表单文案都来自中文字典", async () => {
     const cookie = await serializeDevSession({
       userId: "worker-1",
@@ -136,5 +177,27 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("请从列表选择所在城区。");
     // Service Fee 的中文只在 Requester 版出现一次。
     expect(html.match(/平台服务费/g)).toHaveLength(1);
+  });
+
+  it("中文：新区块（布局 / 时间线 / 数据表 / 对话框）文案都来自中文字典", async () => {
+    const cookie = await serializeDevSession({
+      userId: "worker-1",
+      lang: "zh-CN",
+    });
+    const html = await renderPage(cookie);
+
+    expect(html).toContain("布局");
+    expect(html).toContain("我的工单");
+    expect(html).toContain("还没有工单");
+    expect(html).toContain("先到先得");
+    expect(html).toContain("打款失败");
+    expect(html).toContain("时间线");
+    expect(html).toContain("数据表");
+    expect(html).toContain("金额");
+    expect(html).toContain("还没有可展示的工单。");
+    expect(html).toContain("对话框");
+    expect(html).toContain("放弃这份草稿？");
+    expect(html).toContain("工单价格将全额退还给：");
+    expect(html).toContain("NZ$120.00");
   });
 });

@@ -74,4 +74,45 @@ export default {
   "common.devUi.field.phone": "Contact phone",
   "common.devUi.field.details": "Job details",
   "common.devUi.field.category": "Category",
+  // UI 基础第四片（#56）：Layout / Timeline / DataTable / Dialog 示例
+  "common.ui.cancel": "Cancel",
+  "common.ui.close": "Close",
+  "common.devUi.section.layout": "Layout",
+  "common.devUi.section.timeline": "Timeline",
+  "common.devUi.section.table": "Data table",
+  "common.devUi.section.dialog": "Dialog",
+  "common.devUi.pageHeader.title": "My jobs",
+  "common.devUi.pageHeader.description":
+    "Everything you have posted, newest first.",
+  "common.devUi.pageHeader.action": "Post a job",
+  "common.devUi.empty.title": "No jobs yet",
+  "common.devUi.empty.description":
+    "Post your first job and workers can grab it.",
+  "common.devUi.empty.action": "Post a job",
+  "common.devUi.alert.info.title": "First come, first served",
+  "common.devUi.alert.info.body": "A job goes to the worker who grabs it first.",
+  "common.devUi.alert.success.title": "Payout sent",
+  "common.devUi.alert.success.body":
+    "The Job price has been paid out to the worker.",
+  "common.devUi.alert.warning.title": "Evidence due soon",
+  "common.devUi.alert.warning.body":
+    "Submit the completion evidence before the time window ends.",
+  "common.devUi.alert.destructive.title": "Payout failed",
+  "common.devUi.alert.destructive.body":
+    "The payout could not be sent. Check the worker's bank account details.",
+  "common.devUi.timeline.time.grabbed": "Today 08:12",
+  "common.devUi.timeline.time.checkedIn": "Today 09:00",
+  "common.devUi.table.amount": "Amount",
+  "common.devUi.table.empty": "No jobs to show yet.",
+  "common.devUi.table.sample.job1": "Garden tidy-up",
+  "common.devUi.table.sample.job2": "Fence painting",
+  "common.devUi.dialog.normal.trigger": "Discard draft",
+  "common.devUi.dialog.normal.title": "Discard this draft?",
+  "common.devUi.dialog.normal.body": "Your changes will be lost.",
+  "common.devUi.dialog.normal.confirm": "Discard",
+  "common.devUi.dialog.money.trigger": "Cancel this job",
+  "common.devUi.dialog.money.title": "Cancel this job?",
+  "common.devUi.dialog.money.body":
+    "The Job price will be refunded in full to:",
+  "common.devUi.dialog.money.confirm": "Yes, refund in full",
 } as const;

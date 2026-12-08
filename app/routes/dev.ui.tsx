@@ -1,19 +1,27 @@
-// /dev/ui：组件展示页，列出 app/ui 基础组件的 variant / 状态（含上一片的
-// Button、Card、图标），供开发时对照 MASTER.md 与 preview.html 检查视觉。
+// /dev/ui：组件展示页，列出 app/ui 基础组件的 variant / 状态（含 Button、Card、
+// 图标、表单、金额与这一片的 Timeline、PageHeader、EmptyState、Alert、DataTable、
+// 确认 Dialog），供开发时对照 MASTER.md 与 preview.html 检查视觉。
 // 只在开发环境可见：loader 第一行 requireDev()，生产构建下 404（#5 决定 4）。
 // 文案全部走字典；示例金额是任意展示值（Service Fee 费率未定，ADR 0004）。
+import { useState } from "react";
 import type { Route } from "./+types/dev.ui";
 
 import { getDevSession, requireDev } from "../dev-session.server";
 import { t } from "../i18n";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
+import { DataTable } from "../ui/data-table";
+import { EmptyState } from "../ui/empty-state";
 import { Field, Input, Select, Textarea } from "../ui/field";
 import * as icons from "../ui/icons";
 import { Money } from "../ui/money";
 import { MoneyInput } from "../ui/money-input";
+import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
+import { Timeline } from "../ui/timeline";
 
 // 8 个状态全摆出来，顺序按 Assignment 流转（MASTER.md 第 8 节）。
 const BADGE_STATUSES: BadgeStatus[] = [
@@ -93,12 +101,67 @@ function Section({
 
 export default function DevUi({ loaderData }: Route.ComponentProps) {
   const { lang } = loaderData;
+  // 弹窗开关：SSR 初始 false，<dialog> 由 effect 里的 showModal() 打开。
+  const [discardOpen, setDiscardOpen] = useState(false);
+  const [cancelJobOpen, setCancelJobOpen] = useState(false);
   // 价格拆分的三个标签在两版里复用；Job 价格 / Service Fee 用术语键（ADR 0004）。
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
     serviceFee: t(lang, "common.term.serviceFee"),
     total: t(lang, "common.price.total"),
   };
+  // 表格示例：金额列右对齐，行内容全部来自字典（页面文案不写死）。
+  const tableRows = [
+    {
+      id: "job-1",
+      title: t(lang, "common.devUi.table.sample.job1"),
+      worker: t(lang, "common.user.worker-1"),
+      amountCents: 85000,
+    },
+    {
+      id: "job-2",
+      title: t(lang, "common.devUi.table.sample.job2"),
+      worker: t(lang, "common.user.worker-2"),
+      amountCents: 12050,
+    },
+  ];
+  const tableColumns = [
+    {
+      key: "job",
+      header: t(lang, "common.term.job"),
+      render: (row: (typeof tableRows)[number]) => row.title,
+    },
+    {
+      key: "worker",
+      header: t(lang, "common.role.worker"),
+      render: (row: (typeof tableRows)[number]) => row.worker,
+    },
+    {
+      key: "amount",
+      header: t(lang, "common.devUi.table.amount"),
+      align: "right" as const,
+      render: (row: (typeof tableRows)[number]) => (
+        <Money cents={row.amountCents} lang={lang} />
+      ),
+    },
+  ];
+  // 时间线示例：Assignment 进行中——已抢单、已签到，还没提交完工凭证。
+  const timelineItems = [
+    {
+      label: t(lang, "common.status.grabbed"),
+      time: t(lang, "common.devUi.timeline.time.grabbed"),
+      state: "done" as const,
+    },
+    {
+      label: t(lang, "common.status.checkedIn"),
+      time: t(lang, "common.devUi.timeline.time.checkedIn"),
+      state: "current" as const,
+    },
+    {
+      label: t(lang, "common.status.evidenceSubmitted"),
+      state: "upcoming" as const,
+    },
+  ];
 
   return (
     <main className="mx-auto max-w-[1200px] p-4">
@@ -270,6 +333,113 @@ export default function DevUi({ loaderData }: Route.ComponentProps) {
             <Money cents={85000} lang={lang} />
           </span>
         </div>
+      </Section>
+
+      <Section title={t(lang, "common.devUi.section.layout")}>
+        <PageHeader
+          title={t(lang, "common.devUi.pageHeader.title")}
+          description={t(lang, "common.devUi.pageHeader.description")}
+          actions={
+            <Button>{t(lang, "common.devUi.pageHeader.action")}</Button>
+          }
+        />
+        <div className="rounded-control border border-dashed border-border">
+          <EmptyState
+            icon={<icons.Briefcase size={24} />}
+            title={t(lang, "common.devUi.empty.title")}
+            description={t(lang, "common.devUi.empty.description")}
+            action={
+              <Button variant="secondary">
+                {t(lang, "common.devUi.empty.action")}
+              </Button>
+            }
+          />
+        </div>
+        <div className="flex flex-col gap-2">
+          <Alert
+            tone="info"
+            title={t(lang, "common.devUi.alert.info.title")}
+          >
+            {t(lang, "common.devUi.alert.info.body")}
+          </Alert>
+          <Alert
+            tone="success"
+            title={t(lang, "common.devUi.alert.success.title")}
+          >
+            {t(lang, "common.devUi.alert.success.body")}
+          </Alert>
+          <Alert
+            tone="warning"
+            title={t(lang, "common.devUi.alert.warning.title")}
+          >
+            {t(lang, "common.devUi.alert.warning.body")}
+          </Alert>
+          <Alert
+            tone="destructive"
+            title={t(lang, "common.devUi.alert.destructive.title")}
+          >
+            {t(lang, "common.devUi.alert.destructive.body")}
+          </Alert>
+        </div>
+      </Section>
+
+      <Section title={t(lang, "common.devUi.section.timeline")}>
+        <div className="max-w-64">
+          <Timeline items={timelineItems} />
+        </div>
+      </Section>
+
+      <Section title={t(lang, "common.devUi.section.table")}>
+        <DataTable
+          columns={tableColumns}
+          rows={tableRows}
+          getRowKey={(row) => row.id}
+          empty={t(lang, "common.devUi.table.empty")}
+        />
+        <DataTable
+          columns={tableColumns}
+          rows={[]}
+          getRowKey={(row) => row.id}
+          empty={t(lang, "common.devUi.table.empty")}
+        />
+      </Section>
+
+      <Section title={t(lang, "common.devUi.section.dialog")}>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="secondary" onClick={() => setDiscardOpen(true)}>
+            {t(lang, "common.devUi.dialog.normal.trigger")}
+          </Button>
+          <Button variant="destructive" onClick={() => setCancelJobOpen(true)}>
+            {t(lang, "common.devUi.dialog.money.trigger")}
+          </Button>
+        </div>
+        <ConfirmDialog
+          open={discardOpen}
+          onOpenChange={setDiscardOpen}
+          title={t(lang, "common.devUi.dialog.normal.title")}
+          confirmLabel={t(lang, "common.devUi.dialog.normal.confirm")}
+          cancelLabel={t(lang, "common.ui.cancel")}
+          onConfirm={() => {}}
+        >
+          {t(lang, "common.devUi.dialog.normal.body")}
+        </ConfirmDialog>
+        {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额与对象，金额用 Money。 */}
+        <ConfirmDialog
+          open={cancelJobOpen}
+          onOpenChange={setCancelJobOpen}
+          tone="destructive"
+          title={t(lang, "common.devUi.dialog.money.title")}
+          confirmLabel={t(lang, "common.devUi.dialog.money.confirm")}
+          cancelLabel={t(lang, "common.ui.cancel")}
+          onConfirm={() => {}}
+        >
+          <p>{t(lang, "common.devUi.dialog.money.body")}</p>
+          <p className="mt-2 font-semibold text-foreground">
+            {t(lang, "common.user.requester-1")}
+            {t(lang, "common.punct.colon")}
+            <Money cents={12000} lang={lang} />
+          </p>
+        </ConfirmDialog>
       </Section>
     </main>
   );
