@@ -1,0 +1,118 @@
+// 表单基础件（MASTER.md 第 7 节）：Field 包可见 label、帮助文字、就近错误；
+// Input / Textarea / Select 是具体控件。label 不用 placeholder 代替；
+// 错误通过 aria-invalid 表达，控件用 aria 变体类换 destructive 描边，
+// 这样「有没有错」只有一个事实来源（Field 的 error）。
+// 约束：样式只用 app.css @theme 的语义类名；组件不 import 字典。
+import { useId } from "react";
+
+import { ChevronDown } from "./icons";
+
+// 表单控件共用的底子：44px 触控高度、8px 圆角、input 描边、card 底。
+// MoneyInput（./money-input）也复用这一串，避免两处各写一份。
+export const CONTROL_CLASS =
+  "w-full min-h-11 rounded-control border border-input bg-card px-3 text-sm text-foreground";
+
+/** Field 经 render prop 交给调用方铺到控件上的关联属性。 */
+export type FieldControlProps = {
+  id: string;
+  "aria-describedby": string | undefined;
+  "aria-invalid": "true" | undefined;
+  /** Field 的 disabled 透传给控件，控件据此换 bg-muted 底。 */
+  disabled: boolean;
+};
+
+export function Field({
+  label,
+  help,
+  error,
+  disabled = false,
+  children,
+}: {
+  label: string;
+  help?: string;
+  error?: string;
+  disabled?: boolean;
+  children: (control: FieldControlProps) => React.ReactElement;
+}) {
+  const id = useId();
+  const helpId = help ? `${id}-help` : undefined;
+  const errorId = error ? `${id}-error` : undefined;
+  const describedBy =
+    [helpId, errorId].filter(Boolean).join(" ") || undefined;
+
+  return (
+    <div>
+      <label
+        htmlFor={id}
+        className={`mb-1.5 block text-sm font-medium ${disabled ? "text-muted-foreground" : ""}`}
+      >
+        {label}
+      </label>
+      {children({
+        id,
+        "aria-describedby": describedBy,
+        "aria-invalid": error ? "true" : undefined,
+        disabled,
+      })}
+      {help && (
+        <p
+          id={helpId}
+          className="mt-1.5 text-[13px] text-muted-foreground"
+        >
+          {help}
+        </p>
+      )}
+      {error && (
+        <p id={errorId} className="mt-1.5 text-[13px] text-destructive">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function Input({
+  className = "",
+  ...rest
+}: React.ComponentPropsWithoutRef<"input">) {
+  return (
+    <input
+      className={`${CONTROL_CLASS} aria-[invalid=true]:border-destructive disabled:bg-muted ${className}`}
+      {...rest}
+    />
+  );
+}
+
+export function Textarea({
+  className = "",
+  ...rest
+}: React.ComponentPropsWithoutRef<"textarea">) {
+  return (
+    <textarea
+      className={`${CONTROL_CLASS} min-h-[88px] py-2.5 aria-[invalid=true]:border-destructive disabled:bg-muted ${className}`}
+      {...rest}
+    />
+  );
+}
+
+export function Select({
+  className = "",
+  children,
+  ...rest
+}: React.ComponentPropsWithoutRef<"select">) {
+  return (
+    <div className="relative">
+      <select
+        className={`${CONTROL_CLASS} appearance-none pr-10 aria-[invalid=true]:border-destructive disabled:bg-muted ${className}`}
+        {...rest}
+      >
+        {children}
+      </select>
+      {/* 纯装饰箭头盖掉原生样式；图标自带 aria-hidden。 */}
+      <ChevronDown
+        size={16}
+        className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+      />
+    </div>
+  );
+}
