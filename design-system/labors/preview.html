@@ -1,0 +1,737 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Labors 界面预览（静态稿，按 MASTER.md）</title>
+<style>
+:root{
+  --primary:#1E40AF;--on-primary:#fff;--accent:#C2410C;--on-accent:#fff;
+  --background:#F8FAFC;--card:#fff;--foreground:#0F172A;--muted:#F1F5F9;--muted-foreground:#475569;
+  --border:#E2E8F0;--input:#CBD5E1;
+  --success:#15803D;--success-soft:#DCFCE7;--warning:#B45309;--warning-soft:#FEF3C7;
+  --destructive:#B91C1C;--destructive-soft:#FEE2E2;--info:#1D4ED8;--info-soft:#DBEAFE;
+  --shadow:0 10px 30px -10px rgba(15,23,42,.25),0 2px 6px rgba(15,23,42,.06);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Inter Variable",Inter,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+  color:var(--foreground);background:#E5E7EB;line-height:1.5;font-size:16px;-webkit-font-smoothing:antialiased}
+.num{font-variant-numeric:tabular-nums}
+svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+svg.i.sm{width:16px;height:16px}svg.i.lg{width:24px;height:24px}
+button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
+
+/* ---------- 预览页自身的框架（不是产品的一部分） ---------- */
+.pv-bar{position:sticky;top:0;z-index:50;background:#111827;color:#fff;display:flex;align-items:center;gap:16px;padding:10px 24px;flex-wrap:wrap}
+.pv-bar h1{font-size:15px;font-weight:600;margin-right:auto}
+.pv-bar small{color:#9CA3AF;font-weight:400;margin-left:8px}
+.pv-tabs,.pv-lang{display:flex;background:#1F2937;border-radius:8px;padding:3px}
+.pv-tabs button,.pv-lang button{padding:6px 14px;border-radius:6px;font-size:14px;color:#D1D5DB}
+.pv-tabs button[aria-pressed=true],.pv-lang button[aria-pressed=true]{background:#fff;color:#111827}
+.pv-section{display:none;padding:32px 24px 64px}
+.pv-section.on{display:block}
+.pv-row{display:flex;gap:32px;flex-wrap:wrap;align-items:flex-start;margin-bottom:48px}
+.pv-cap{font-size:13px;color:#374151;margin:0 0 10px;font-weight:600}
+.pv-cap span{font-weight:400;color:#6B7280;margin-left:6px}
+.pv-note{max-width:1280px;font-size:14px;color:#374151;background:#fff;border-radius:8px;padding:12px 16px;margin-bottom:24px;border-left:3px solid var(--primary)}
+
+/* ---------- 设备外框 ---------- */
+.phone{width:390px;height:844px;background:var(--background);border-radius:36px;border:10px solid #0B0F19;position:relative;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 20px 40px -20px rgba(0,0,0,.4)}
+.statusbar{height:40px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 24px;font-size:13px;font-weight:600;background:var(--card)}
+.desk{width:1280px;height:800px;background:var(--background);border-radius:10px;overflow:hidden;display:flex;flex-direction:column;position:relative;border:1px solid #CBD5E1;box-shadow:0 20px 40px -20px rgba(0,0,0,.35)}
+.desk-wrap{zoom:.82}
+.chrome{height:34px;flex:none;background:#E2E8F0;display:flex;align-items:center;gap:6px;padding:0 12px}
+.chrome i{width:11px;height:11px;border-radius:50%;background:#CBD5E1;display:block}
+.chrome .url{margin-left:16px;background:#fff;border-radius:6px;font-size:12px;color:#64748B;padding:3px 12px;width:420px}
+
+/* ---------- 产品组件（对应 app/ui/） ---------- */
+.devbar{height:36px;flex:none;background:var(--foreground);color:#fff;display:flex;align-items:center;gap:10px;padding:0 16px;font-size:13px}
+.devbar b{background:var(--warning);color:#fff;font-size:11px;padding:1px 6px;border-radius:4px;letter-spacing:.04em}
+.devbar .sel{margin-left:auto;display:flex;gap:8px}
+.devbar .sel span{border:1px solid #334155;border-radius:6px;padding:2px 8px;display:flex;align-items:center;gap:4px;color:#E2E8F0}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:44px;padding:0 16px;border-radius:8px;font-weight:600;font-size:15px;white-space:nowrap;transition:background .15s}
+.btn.lg{height:48px;font-size:16px;width:100%}
+.btn.primary{background:var(--primary);color:var(--on-primary)}
+.btn.accent{background:var(--accent);color:var(--on-accent)}
+.btn.secondary{background:var(--card);border:1px solid var(--input);color:var(--foreground)}
+.btn.ghost{color:var(--primary)}
+.btn.sm{height:36px;font-size:14px;padding:0 12px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px}
+.badge{display:inline-flex;align-items:center;gap:4px;border-radius:999px;font-size:13px;font-weight:600;padding:2px 10px 2px 8px;white-space:nowrap}
+.badge svg.i{width:14px;height:14px}
+.b-info{background:var(--info-soft);color:var(--info)}.b-success{background:var(--success-soft);color:var(--success)}
+.b-warning{background:var(--warning-soft);color:var(--warning)}.b-destructive{background:var(--destructive-soft);color:var(--destructive)}
+.chip{display:inline-flex;align-items:center;gap:4px;font-size:13px;padding:2px 8px;border-radius:999px;background:var(--muted);color:var(--muted-foreground)}
+.muted{color:var(--muted-foreground)}
+.small{font-size:14px}.xs{font-size:12px}
+.h1{font-size:24px;font-weight:600;line-height:1.25}.h2{font-size:20px;font-weight:600;line-height:1.25}.h3{font-size:16px;font-weight:600}
+.row{display:flex;align-items:center;gap:8px}
+.between{justify-content:space-between}
+.stack>*+*{margin-top:12px}
+.field label{display:block;font-size:14px;font-weight:600;margin-bottom:6px}
+.input{height:44px;border:1px solid var(--input);border-radius:8px;background:var(--card);display:flex;align-items:center;padding:0 12px;font-size:16px;gap:8px}
+.input.ta{height:88px;align-items:flex-start;padding-top:10px;color:var(--muted-foreground)}
+.input .pre{color:var(--muted-foreground);font-size:14px;border-right:1px solid var(--border);padding-right:8px}
+.help{font-size:13px;color:var(--muted-foreground);margin-top:6px}
+.help.warn{color:var(--warning);display:flex;gap:6px;align-items:flex-start}
+.focus{outline:2px solid var(--primary);outline-offset:2px}
+.translated{background:var(--muted);border-radius:8px;padding:12px;font-size:15px}
+.translated .tt{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted-foreground);margin-bottom:6px}
+.translated .tt a{color:var(--primary);font-weight:600;text-decoration:none;margin-left:auto}
+.photo{aspect-ratio:1;border-radius:8px;background:#CBD5E1;display:flex;align-items:flex-end;padding:6px;color:#fff;font-size:11px;font-weight:600;position:relative;overflow:hidden}
+.photo::before{content:"";position:absolute;inset:0;background:linear-gradient(160deg,#94A3B8,#64748B)}
+.photo span{position:relative}
+.photo.add{background:var(--card);border:1.5px dashed var(--input);color:var(--primary);align-items:center;justify-content:center;flex-direction:column;gap:4px}
+.photo.add::before{display:none}
+
+/* Worker 外壳 */
+.w-top{height:56px;flex:none;background:var(--card);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 8px 0 16px;gap:4px}
+.w-top .t{font-size:18px;font-weight:600;margin-right:auto}
+.iconbtn{width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;color:var(--muted-foreground)}
+.w-body{flex:1;overflow:hidden;padding:12px 16px}
+.w-tabs{height:64px;flex:none;background:var(--card);border-top:1px solid var(--border);display:grid;grid-template-columns:repeat(4,1fr);padding-bottom:4px}
+.w-tabs a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;color:var(--muted-foreground);font-weight:500}
+.w-tabs a.on{color:var(--primary);font-weight:600}
+.w-action{flex:none;background:var(--card);border-top:1px solid var(--border);padding:12px 16px 20px}
+.filters{display:flex;gap:8px;margin-bottom:12px;overflow:hidden}
+.filters>span{height:36px;display:inline-flex;align-items:center;gap:4px;padding:0 12px;border:1px solid var(--input);border-radius:999px;background:var(--card);font-size:14px;white-space:nowrap}
+.filters>span.on{background:var(--primary);border-color:var(--primary);color:#fff}
+.jobcard{padding:14px;margin-bottom:10px}
+.jobcard .top{display:flex;gap:10px;align-items:flex-start}
+.cat{width:40px;height:40px;border-radius:10px;background:var(--info-soft);color:var(--primary);display:flex;align-items:center;justify-content:center;flex:none}
+.jobcard .title{font-weight:600;font-size:16px;line-height:1.35;flex:1}
+.jobcard .amt{font-size:20px;font-weight:700;white-space:nowrap}
+.jobcard .meta{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:14px;color:var(--muted-foreground);margin:8px 0 0 50px}
+.jobcard .meta span{display:inline-flex;align-items:center;gap:4px}
+.jobcard .tags{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 0 50px}
+.jobcard.locked{background:#FBFCFD}
+.lockline{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted-foreground);margin:8px 0 0 50px}
+.kv{display:flex;gap:12px;padding:10px 0;border-bottom:1px solid var(--border);font-size:15px}
+.kv:last-child{border-bottom:0}
+.kv svg{color:var(--muted-foreground);margin-top:2px}
+.kv a{color:var(--primary);font-weight:600;text-decoration:none;margin-left:auto;font-size:14px}
+
+.steps{display:flex;justify-content:space-between;position:relative;padding:4px 4px 0}
+.steps::before{content:"";position:absolute;left:22px;right:22px;top:17px;height:2px;background:var(--border)}
+.steps .bar{position:absolute;left:22px;top:17px;height:2px;background:var(--primary)}
+.step{position:relative;display:flex;flex-direction:column;align-items:center;gap:4px;width:64px;text-align:center;font-size:11px;color:var(--muted-foreground);line-height:1.3}
+.step .dot{width:28px;height:28px;border-radius:50%;background:var(--card);border:2px solid var(--input);display:flex;align-items:center;justify-content:center}
+.step.done .dot{background:var(--primary);border-color:var(--primary);color:#fff}
+.step.cur .dot{border-color:var(--primary);color:var(--primary);box-shadow:0 0 0 4px var(--info-soft)}
+.step.cur{color:var(--foreground);font-weight:600}
+.step .dot svg{width:14px;height:14px}
+.stat{padding:14px}
+.stat .v{font-size:24px;font-weight:700;margin-top:4px}
+
+/* Requester 外壳 */
+.r-top{height:64px;flex:none;background:var(--card);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 32px;gap:32px}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;font-size:18px}
+.logo i{width:28px;height:28px;border-radius:7px;background:var(--primary);color:#fff;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:15px}
+.r-nav{display:flex;gap:4px;height:100%}
+.r-nav a{display:flex;align-items:center;padding:0 12px;font-size:15px;color:var(--muted-foreground);font-weight:500;border-bottom:2px solid transparent}
+.r-nav a.on{color:var(--foreground);border-bottom-color:var(--primary);font-weight:600}
+.r-top .right{margin-left:auto;display:flex;align-items:center;gap:12px}
+.avatar{width:32px;height:32px;border-radius:50%;background:var(--muted);color:var(--foreground);display:flex;align-items:center;justify-content:center;font-weight:600;font-size:13px;flex:none}
+.usermenu{display:flex;align-items:center;gap:8px;font-size:14px;padding:4px 8px;border-radius:8px}
+.r-main{flex:1;overflow:hidden;padding:32px;max-width:1264px;width:100%;margin:0 auto}
+.pagehead{display:flex;align-items:flex-end;justify-content:space-between;margin-bottom:24px}
+.seg{display:inline-flex;gap:4px;border-bottom:1px solid var(--border);margin-bottom:16px;width:100%}
+.seg a{padding:10px 14px;font-size:15px;color:var(--muted-foreground);font-weight:500;display:flex;gap:6px;align-items:center;border-bottom:2px solid transparent;margin-bottom:-1px}
+.seg a.on{color:var(--foreground);border-bottom-color:var(--primary);font-weight:600}
+.count{background:var(--muted);color:var(--muted-foreground);border-radius:999px;font-size:12px;padding:0 7px;font-weight:600}
+.count.hot{background:var(--warning);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th{background:var(--muted);text-align:left;font-size:13px;font-weight:600;color:var(--muted-foreground);padding:10px 16px;white-space:nowrap}
+td{padding:14px 16px;border-top:1px solid var(--border);vertical-align:middle}
+th.r,td.r{text-align:right}
+tr.hl td{background:#FFFBEB}
+.tcard{overflow:hidden}
+.form-grid{display:grid;grid-template-columns:640px 360px;gap:32px;align-items:start}
+.section{padding:24px}
+.section h3{font-size:16px;font-weight:600;margin-bottom:16px;display:flex;align-items:center;gap:8px}
+.section h3 em{font-style:normal;width:22px;height:22px;border-radius:50%;background:var(--primary);color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center}
+.grid3{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.price{padding:24px;position:sticky;top:0}
+.price .ln{display:flex;justify-content:space-between;padding:10px 0;font-size:15px}
+.price .ln+.ln{border-top:1px solid var(--border)}
+.price .total{font-size:18px;font-weight:700;border-top:2px solid var(--foreground)!important;padding-top:14px}
+.r-mtabs{height:64px;flex:none;background:var(--card);border-top:1px solid var(--border);display:grid;grid-template-columns:repeat(4,1fr)}
+.r-mtabs a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;color:var(--muted-foreground)}
+.r-mtabs a.on{color:var(--primary);font-weight:600}
+
+/* 浮层 */
+.scrim{position:absolute;inset:0;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;z-index:5}
+.dialog{background:var(--card);border-radius:12px;box-shadow:var(--shadow);width:440px;padding:24px}
+.dialog .ic{width:44px;height:44px;border-radius:50%;display:flex;align-items:center;justify-content:center;margin-bottom:12px}
+.sheet{position:absolute;left:0;right:0;bottom:0;background:var(--card);border-radius:16px 16px 0 0;padding:12px 20px 28px;box-shadow:var(--shadow)}
+.sheet .grab{width:40px;height:4px;border-radius:2px;background:var(--input);margin:0 auto 16px}
+
+/* Operator 外壳 */
+.o-shell{flex:1;display:flex;overflow:hidden}
+.o-side{width:240px;flex:none;background:var(--card);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:16px 12px}
+.o-side .logo{padding:4px 8px 20px}
+.o-side .logo small{font-size:12px;font-weight:600;color:var(--muted-foreground);background:var(--muted);border-radius:4px;padding:1px 6px}
+.o-side a{display:flex;align-items:center;gap:10px;height:40px;padding:0 10px;border-radius:8px;font-size:14px;color:var(--muted-foreground);font-weight:500;margin-bottom:2px}
+.o-side a.on{background:var(--info-soft);color:var(--primary);font-weight:600}
+.o-side a .count{margin-left:auto}
+.o-side .grp{font-size:12px;font-weight:600;color:var(--muted-foreground);padding:14px 10px 6px;letter-spacing:.02em}
+.o-main{flex:1;display:flex;flex-direction:column;overflow:hidden;position:relative}
+.o-top{height:56px;flex:none;background:var(--card);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 24px;gap:12px}
+.o-top .crumb{font-size:14px;color:var(--muted-foreground)}
+.o-top .right{margin-left:auto;display:flex;align-items:center;gap:12px;font-size:14px}
+.role{font-size:12px;font-weight:600;background:var(--success-soft);color:var(--success);border-radius:4px;padding:1px 6px}
+.o-body{flex:1;overflow:hidden;padding:24px}
+.o-body table{font-size:14px}.o-body td{padding:11px 16px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:24px}
+.stats .card{padding:16px 20px}
+.stats .v{font-size:28px;font-weight:700;margin-top:4px}
+.filterbar{display:flex;gap:8px;padding:12px 16px;border-bottom:1px solid var(--border);align-items:center}
+.filterbar .input{height:36px;font-size:14px}
+.drawer{position:absolute;top:0;right:0;bottom:0;width:480px;background:var(--card);border-left:1px solid var(--border);box-shadow:var(--shadow);display:flex;flex-direction:column;z-index:4}
+.drawer .dh{padding:20px 24px;border-bottom:1px solid var(--border);display:flex;align-items:flex-start;gap:8px}
+.drawer .db{padding:20px 24px;overflow:hidden;flex:1}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;color:var(--muted-foreground)}
+.toast{position:absolute;top:16px;left:50%;transform:translateX(-50%);background:var(--foreground);color:#fff;border-radius:8px;padding:10px 16px;font-size:14px;display:flex;gap:8px;align-items:center;box-shadow:var(--shadow);z-index:6}
+.toast svg{color:#4ADE80}
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+<symbol id="briefcase" viewBox="0 0 24 24"><path d="M16 20V4a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/><rect width="20" height="14" x="2" y="6" rx="2"/></symbol>
+<symbol id="clipboard" viewBox="0 0 24 24"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4M12 16h4M8 11h.01M8 16h.01"/></symbol>
+<symbol id="wallet" viewBox="0 0 24 24"><path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/></symbol>
+<symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
+<symbol id="pin" viewBox="0 0 24 24"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></symbol>
+<symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+<symbol id="star" viewBox="0 0 24 24"><path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/></symbol>
+<symbol id="lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+<symbol id="left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+<symbol id="right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol id="bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+<symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20M2 12h20"/></symbol>
+<symbol id="camera" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></symbol>
+<symbol id="check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+<symbol id="hand" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-4 0M14 10V4a2 2 0 0 0-4 0v2M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-6-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></symbol>
+<symbol id="circle-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="1"/></symbol>
+<symbol id="banknote" viewBox="0 0 24 24"><rect width="20" height="12" x="2" y="6" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M6 12h.01M18 12h.01"/></symbol>
+<symbol id="dashboard" viewBox="0 0 24 24"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></symbol>
+<symbol id="users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+<symbol id="shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+<symbol id="scale" viewBox="0 0 24 24"><path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1ZM2 16l3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1ZM7 21h10M12 3v18M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/></symbol>
+<symbol id="sliders" viewBox="0 0 24 24"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+<symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+<symbol id="truck" viewBox="0 0 24 24"><path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2M15 18H9M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.62l-3.48-4.35A1 1 0 0 0 17.52 8H14"/><circle cx="17" cy="18" r="2"/><circle cx="7" cy="18" r="2"/></symbol>
+<symbol id="wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></symbol>
+<symbol id="droplet" viewBox="0 0 24 24"><path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 11.1 5 13 5 15a7 7 0 0 0 7 7z"/></symbol>
+<symbol id="receipt" viewBox="0 0 24 24"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M16 8h-6a2 2 0 1 0 0 4h4a2 2 0 1 1 0 4H8M12 17.5v-11"/></symbol>
+<symbol id="heart" viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></symbol>
+<symbol id="alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01"/></symbol>
+<symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+<symbol id="calendar" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></symbol>
+<symbol id="map-check" viewBox="0 0 24 24"><path d="M19.43 12.94c-.9 2.68-3.2 5.3-7.43 9.06-5-4.5-8-7.6-8-12a8 8 0 0 1 15.71-2.1"/><path d="m16 18 2 2 4-4"/><circle cx="12" cy="10" r="3"/></symbol>
+<symbol id="message" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></symbol>
+</defs>
+</svg>
+
+<div class="pv-bar">
+  <h1>Labors 界面预览 <small>静态稿 · 按 design-system/labors/MASTER.md · 数据为示例</small></h1>
+  <div class="pv-tabs" role="group" aria-label="角色">
+    <button aria-pressed="true" data-sec="worker">Worker 手机</button>
+    <button aria-pressed="false" data-sec="requester">Requester PC + 手机</button>
+    <button aria-pressed="false" data-sec="operator">Operator 后台</button>
+  </div>
+  <div class="pv-lang" role="group" aria-label="语言">
+    <button aria-pressed="true" data-lang="zh">中文</button>
+    <button aria-pressed="false" data-lang="en">English</button>
+  </div>
+</div>
+
+<!-- ======================= WORKER ======================= -->
+<section class="pv-section on" id="worker">
+  <p class="pv-note">Worker 手机优先（390px）。底部 4 个标签；卡片上不放抢单按钮，进详情后在底部固定栏抢单；橙色只出现在「抢单」这一个按钮上。</p>
+  <div class="pv-row">
+
+    <!-- 1 抢单列表 -->
+    <div>
+      <p class="pv-cap">① 抢单列表<span>Jobs</span></p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">9:41</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="t" data-en="Jobs">抢单</span>
+          <span class="iconbtn" aria-label="语言"><svg class="i"><use href="#globe"/></svg></span>
+          <span class="iconbtn" aria-label="通知"><svg class="i"><use href="#bell"/></svg></span></div>
+        <div class="w-body">
+          <div class="filters">
+            <span class="on" data-en="All categories">全部类目</span>
+            <span><svg class="i sm"><use href="#pin"/></svg><span data-en="Within 10 km">10 km 内</span></span>
+            <span><svg class="i sm"><use href="#calendar"/></svg><span data-en="This week">本周</span></span>
+          </div>
+          <p class="small muted" style="margin-bottom:8px" data-en="12 jobs · sorted by start time">12 个工单 · 按开始时间</p>
+
+          <div class="card jobcard">
+            <div class="top"><div class="cat"><svg class="i"><use href="#truck"/></svg></div>
+              <div class="title" data-en="Pick up timber from PlaceMakers and deliver to site">从 PlaceMakers 取木材送到工地</div>
+              <div class="amt num">$180.00</div></div>
+            <div class="meta"><span><svg class="i sm"><use href="#pin"/></svg>Mt Wellington · 4.2 km</span>
+              <span><svg class="i sm"><use href="#clock"/></svg><span data-en="Tomorrow 09:00–11:00">明天 09:00–11:00</span></span></div>
+            <div class="tags"><span class="chip"><svg class="i sm"><use href="#star"/></svg>4.8</span><span class="chip" data-en="Ute">皮卡</span></div>
+          </div>
+
+          <div class="card jobcard">
+            <div class="top"><div class="cat"><svg class="i"><use href="#droplet"/></svg></div>
+              <div class="title" data-en="Fix leaking kitchen tap">厨房水龙头漏水维修</div>
+              <div class="amt num">$95.00</div></div>
+            <div class="meta"><span><svg class="i sm"><use href="#pin"/></svg>Ponsonby · 6.8 km</span>
+              <span><svg class="i sm"><use href="#clock"/></svg><span data-en="Thu 13:00–15:00">周四 13:00–15:00</span></span></div>
+            <div class="tags"><span class="chip"><svg class="i sm"><use href="#star"/></svg>4.6</span><span class="chip" data-en="Plumbing">水路</span></div>
+          </div>
+
+          <div class="card jobcard locked">
+            <div class="top"><div class="cat" style="background:var(--muted);color:var(--muted-foreground)"><svg class="i"><use href="#truck"/></svg></div>
+              <div class="title" data-en="Move garden waste to transfer station">园艺垃圾运到回收站</div>
+              <div class="amt num">$140.00</div></div>
+            <div class="meta"><span><svg class="i sm"><use href="#pin"/></svg>Remuera · 3.1 km</span>
+              <span><svg class="i sm"><use href="#clock"/></svg><span data-en="Fri 08:00–10:00">周五 08:00–10:00</span></span></div>
+            <div class="lockline"><svg class="i sm"><use href="#lock"/></svg><span data-en="Requires a trailer — add it in Me › Equipment">需要拖车（Trailer），可在「我的 › 设备」添加</span></div>
+          </div>
+        </div>
+        <div class="w-tabs">
+          <a class="on"><svg class="i"><use href="#briefcase"/></svg><span data-en="Jobs">抢单</span></a>
+          <a><svg class="i"><use href="#clipboard"/></svg><span data-en="My jobs">我的工单</span></a>
+          <a><svg class="i"><use href="#wallet"/></svg><span data-en="Earnings">收入</span></a>
+          <a><svg class="i"><use href="#user"/></svg><span data-en="Me">我的</span></a>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2 工单详情 -->
+    <div>
+      <p class="pv-cap">② 工单详情<span>Job detail · 底部固定抢单</span></p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">9:41</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="iconbtn" aria-label="返回" style="margin-left:-12px"><svg class="i"><use href="#left"/></svg></span><span class="t" data-en="Job detail">工单详情</span></div>
+        <div class="w-body" style="padding-top:16px">
+          <div class="row between" style="align-items:flex-start">
+            <div><p class="small muted" data-en="You receive">到手金额</p><p class="num" style="font-size:32px;font-weight:700;line-height:1.1">NZ$180.00</p></div>
+            <span class="badge b-info"><svg class="i"><use href="#circle-dot"/></svg><span data-en="Open">可抢</span></span>
+          </div>
+          <p class="h2" style="margin:14px 0 6px" data-en="Pick up timber from PlaceMakers and deliver to site">从 PlaceMakers 取木材送到工地</p>
+          <div class="card" style="padding:0 14px;margin-top:12px">
+            <div class="kv"><svg class="i"><use href="#clock"/></svg><span data-en="Tomorrow, Wed 10 Dec · 09:00–11:00">明天 12月10日 周三 · 09:00–11:00</span></div>
+            <div class="kv"><svg class="i"><use href="#pin"/></svg><span>Mt Wellington, Auckland<br><span class="small muted" data-en="4.2 km · full address shown after grabbing">4.2 km · 抢单后显示门牌</span></span><a data-en="Map">地图</a></div>
+            <div class="kv"><svg class="i"><use href="#star"/></svg><span data-en="Requester rating 4.8 (36 jobs)">发单方评分 4.8（36 单）</span></div>
+          </div>
+          <p class="h3" style="margin:16px 0 8px" data-en="Description">工作内容</p>
+          <div class="translated">
+            <div class="tt"><svg class="i sm"><use href="#globe"/></svg><span data-en="Translated from English">由英文翻译</span><a data-en="View original">查看原文</a></div>
+            <span data-en="Pick up 24 lengths of 90×45 framing timber at PlaceMakers Mt Wellington (order #A1029, already paid) and deliver to the site. Unload at the garage.">到 PlaceMakers Mt Wellington 提取 24 根 90×45 框架木材（订单号 A1029，已付款），送到工地并卸在车库。</span>
+          </div>
+          <p class="h3" style="margin:16px 0 8px" data-en="Requirements">所需条件</p>
+          <div class="row" style="flex-wrap:wrap;gap:6px">
+            <span class="badge b-success"><svg class="i"><use href="#check"/></svg><span data-en="Ute">皮卡</span></span>
+            <span class="badge b-success"><svg class="i"><use href="#check"/></svg><span data-en="Tier 1 or above">Tier 1 及以上</span></span>
+          </div>
+        </div>
+        <div class="w-action"><button class="btn accent lg"><svg class="i"><use href="#hand"/></svg><span data-en="Grab this job">抢单</span></button></div>
+      </div>
+    </div>
+
+    <!-- 3 Assignment 履约 -->
+    <div>
+      <p class="pv-cap">③ 我的工单 · 履约<span>Assignment · 已签到，提交完工凭证</span></p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">11:02</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="iconbtn" aria-label="返回" style="margin-left:-12px"><svg class="i"><use href="#left"/></svg></span><span class="t" data-en="Kitchen tap repair">厨房水龙头漏水维修</span></div>
+        <div class="w-body" style="padding-top:16px">
+          <div class="card" style="padding:16px 8px 12px">
+            <div class="steps"><div class="bar" style="width:22%"></div>
+              <div class="step done"><div class="dot"><svg class="i"><use href="#check"/></svg></div><span data-en="Grabbed">已抢单</span></div>
+              <div class="step done"><div class="dot"><svg class="i"><use href="#check"/></svg></div><span data-en="Checked in">已签到</span></div>
+              <div class="step cur"><div class="dot"><svg class="i"><use href="#camera"/></svg></div><span data-en="Evidence">完工凭证</span></div>
+              <div class="step"><div class="dot"></div><span data-en="Accepted">已验收</span></div>
+              <div class="step"><div class="dot"></div><span data-en="Paid">已打款</span></div>
+            </div>
+          </div>
+          <div class="row between" style="margin:16px 0 8px"><p class="h3" data-en="Before (at check-in)">开工前（签到时）</p><span class="xs muted num">09:58</span></div>
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
+            <div class="photo"><span>1</span></div><div class="photo"><span>2</span></div>
+          </div>
+          <div class="row between" style="margin:16px 0 8px"><p class="h3" data-en="After (completion)">完工后</p><span class="xs muted" data-en="At least 1 photo">至少 1 张</span></div>
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px">
+            <div class="photo"><span>1</span></div>
+            <div class="photo add"><svg class="i"><use href="#camera"/></svg><span style="font-size:12px" data-en="Take">拍照</span></div>
+          </div>
+          <div class="field" style="margin-top:16px"><label data-en="Completion note (optional)">完工说明（可选）</label>
+            <div class="input ta" data-en="Replaced the cartridge and washer; no more leaks.">更换了阀芯和垫圈，已不漏水。</div></div>
+        </div>
+        <div class="w-action">
+          <p class="small muted" style="margin-bottom:8px;display:flex;gap:6px;align-items:center"><svg class="i sm"><use href="#info"/></svg><span data-en="Before / after comparison is shown before you submit">提交前会显示开工前 / 完工后对比</span></p>
+          <button class="btn primary lg"><svg class="i"><use href="#check-circle"/></svg><span data-en="Submit completion evidence">提交完工凭证</span></button></div>
+      </div>
+    </div>
+
+    <!-- 4 收入 -->
+    <div>
+      <p class="pv-cap">④ 收入<span>Earnings</span></p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">9:41</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="t" data-en="Earnings">收入</span><span class="iconbtn"><svg class="i"><use href="#globe"/></svg></span></div>
+        <div class="w-body" style="padding-top:16px">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div class="card stat"><p class="small muted" data-en="Awaiting payout">待打款</p><p class="v num">$275.00</p><p class="xs muted" data-en="2 accepted jobs">2 个已验收工单</p></div>
+            <div class="card stat"><p class="small muted" data-en="Paid this month">本月已打款</p><p class="v num">$1,460.00</p><p class="xs muted" data-en="11 jobs">11 个工单</p></div>
+          </div>
+          <div class="row between" style="margin:20px 0 8px"><p class="h3" data-en="Payout history">打款记录</p></div>
+          <div class="card">
+            <div style="padding:14px;border-bottom:1px solid var(--border)">
+              <div class="row between"><span class="h3 num" data-en="Mon 8 Dec">12月8日 周一</span><span class="h3 num">$640.00</span></div>
+              <div class="row between small muted" style="margin-top:2px"><span data-en="5 jobs">5 个工单</span><span class="badge b-success"><svg class="i"><use href="#banknote"/></svg><span data-en="Paid">已打款</span></span></div>
+              <div style="margin-top:10px;border-top:1px dashed var(--border);padding-top:8px" class="small">
+                <div class="row between" style="padding:3px 0"><span data-en="Timber delivery · Mt Wellington">木材配送 · Mt Wellington</span><span class="num">$180.00</span></div>
+                <div class="row between" style="padding:3px 0"><span data-en="Fence repair · Epsom">围栏修补 · Epsom</span><span class="num">$220.00</span></div>
+                <div class="row between muted" style="padding:3px 0"><span data-en="+ 3 more">另外 3 单</span><span class="num">$240.00</span></div>
+              </div>
+            </div>
+            <div style="padding:14px;border-bottom:1px solid var(--border)">
+              <div class="row between"><span class="h3 num" data-en="Mon 1 Dec">12月1日 周一</span><span class="h3 num">$820.00</span></div>
+              <div class="row between small muted" style="margin-top:2px"><span data-en="6 jobs">6 个工单</span><svg class="i"><use href="#down"/></svg></div>
+            </div>
+            <div style="padding:14px">
+              <div class="row between"><span class="h3 num" data-en="Mon 24 Nov">11月24日 周一</span><span class="h3 num">$510.00</span></div>
+              <div class="row between small muted" style="margin-top:2px"><span data-en="4 jobs">4 个工单</span><svg class="i"><use href="#down"/></svg></div>
+            </div>
+          </div>
+        </div>
+        <div class="w-tabs">
+          <a><svg class="i"><use href="#briefcase"/></svg><span data-en="Jobs">抢单</span></a>
+          <a><svg class="i"><use href="#clipboard"/></svg><span data-en="My jobs">我的工单</span></a>
+          <a class="on"><svg class="i"><use href="#wallet"/></svg><span data-en="Earnings">收入</span></a>
+          <a><svg class="i"><use href="#user"/></svg><span data-en="Me">我的</span></a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= REQUESTER ======================= -->
+<section class="pv-section" id="requester">
+  <p class="pv-note">Requester PC 顶栏导航 +「发布工单」常驻按钮；手机换成底部标签。Job 价格与平台服务费始终分行显示（ADR 0004）；确认验收要二次确认并写明金额。最上面深色细条是开发环境的身份切换条。</p>
+
+  <p class="pv-cap">① 我的工单（PC 1280）<span>含开发切换条</span></p>
+  <div class="pv-row desk-wrap"><div class="desk">
+    <div class="chrome"><i></i><i></i><i></i><span class="url">labors.local/requester/jobs</span></div>
+    <div class="devbar"><b>DEV</b><span data-en="Development session — not part of the product">开发会话（不是产品界面）</span>
+      <div class="sel"><span>requester-1 · Kiwi Property <svg class="i sm"><use href="#down"/></svg></span><span>中文 <svg class="i sm"><use href="#down"/></svg></span></div></div>
+    <div class="r-top">
+      <div class="logo"><i>L</i>Labors</div>
+      <nav class="r-nav"><a class="on" data-en="My jobs">我的工单</a><a data-en="Saved workers">收藏的工人</a><a data-en="Billing">账单</a></nav>
+      <div class="right"><button class="btn primary"><svg class="i"><use href="#plus"/></svg><span data-en="Post a job">发布工单</span></button>
+        <span class="usermenu"><span class="avatar">KP</span><span>Kiwi Property</span><svg class="i sm"><use href="#down"/></svg></span></div>
+    </div>
+    <div class="r-main">
+      <div class="pagehead"><div><p class="h1" data-en="My jobs">我的工单</p><p class="muted small" style="margin-top:4px" data-en="Prices include GST. The Service Fee is charged separately from the Job price.">金额含 GST，平台服务费与 Job 价格分开计算。</p></div>
+        <div class="input" style="width:280px"><svg class="i sm muted"><use href="#search"/></svg><span class="muted small" data-en="Search title or address">搜索标题或地址</span></div></div>
+      <div class="seg">
+        <a data-en="Open">待抢 <span class="count">3</span></a>
+        <a data-en="In progress">进行中 <span class="count">2</span></a>
+        <a class="on" data-en="To accept">待验收 <span class="count hot">1</span></a>
+        <a data-en="Completed">已完成</a>
+        <a data-en="All">全部</a>
+      </div>
+      <div class="card tcard">
+        <table>
+          <thead><tr><th data-en="Job">工单</th><th data-en="Status">状态</th><th data-en="Time window">时间窗口</th><th data-en="Worker">Worker</th><th class="r" data-en="Job price">Job 价格</th><th class="r" data-en="Service Fee">平台服务费</th><th></th></tr></thead>
+          <tbody>
+            <tr class="hl"><td><b data-en="Fix leaking kitchen tap">厨房水龙头漏水维修</b><div class="small muted">12 Ponsonby Rd</div></td>
+              <td><span class="badge b-warning"><svg class="i"><use href="#camera"/></svg><span data-en="Awaiting acceptance">待验收</span></span><div class="xs muted" style="margin-top:4px" data-en="Auto-accepts in 68 h">68 小时后自动验收</div></td>
+              <td class="num small" data-en="Tue 9 Dec 13:00–15:00">12月9日 周二 13:00–15:00</td>
+              <td><div class="row"><span class="avatar">WL</span><span class="small">Wei L. · <span class="muted">Tier 2</span></span></div></td>
+              <td class="r num">$95.00</td><td class="r num muted">$9.50</td>
+              <td class="r"><button class="btn primary sm" data-en="Review">去验收</button></td></tr>
+            <tr><td><b data-en="Pick up timber from PlaceMakers">从 PlaceMakers 取木材送到工地</b><div class="small muted">Mt Wellington</div></td>
+              <td><span class="badge b-info"><svg class="i"><use href="#map-check"/></svg><span data-en="Checked in">已签到</span></span></td>
+              <td class="num small" data-en="Wed 10 Dec 09:00–11:00">12月10日 周三 09:00–11:00</td>
+              <td><div class="row"><span class="avatar">SM</span><span class="small">Sam M. · <span class="muted">Tier 1</span></span></div></td>
+              <td class="r num">$180.00</td><td class="r num muted">$18.00</td>
+              <td class="r"><button class="btn secondary sm" data-en="Details">详情</button></td></tr>
+            <tr><td><b data-en="Paint garage door">车库门刷漆</b><div class="small muted">Epsom</div></td>
+              <td><span class="badge b-info"><svg class="i"><use href="#circle-dot"/></svg><span data-en="Open">待抢</span></span></td>
+              <td class="num small" data-en="Fri 12 Dec 08:00–12:00">12月12日 周五 08:00–12:00</td>
+              <td class="muted small">—</td>
+              <td class="r num">$260.00</td><td class="r num muted">$26.00</td>
+              <td class="r"><button class="btn secondary sm" data-en="Details">详情</button></td></tr>
+            <tr><td><b data-en="Fence repair">围栏修补</b><div class="small muted">Remuera</div></td>
+              <td><span class="badge b-success"><svg class="i"><use href="#check-circle"/></svg><span data-en="Accepted">已验收</span></span></td>
+              <td class="num small" data-en="Mon 8 Dec 10:00–12:00">12月8日 周一 10:00–12:00</td>
+              <td><div class="row"><span class="avatar">JT</span><span class="small">Jo T. · <span class="muted">Tier 3</span></span></div></td>
+              <td class="r num">$220.00</td><td class="r num muted">$22.00</td>
+              <td class="r"><button class="btn secondary sm" data-en="Details">详情</button></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div></div>
+
+  <p class="pv-cap">② 发布工单（PC 1280）<span>左侧表单 · 右侧价格汇总随输入更新</span></p>
+  <div class="pv-row desk-wrap"><div class="desk" style="height:960px">
+    <div class="chrome"><i></i><i></i><i></i><span class="url">labors.local/requester/jobs/new</span></div>
+    <div class="r-top">
+      <div class="logo"><i>L</i>Labors</div>
+      <nav class="r-nav"><a data-en="My jobs">我的工单</a><a data-en="Saved workers">收藏的工人</a><a data-en="Billing">账单</a></nav>
+      <div class="right"><button class="btn primary"><svg class="i"><use href="#plus"/></svg><span data-en="Post a job">发布工单</span></button>
+        <span class="usermenu"><span class="avatar">KP</span><span>Kiwi Property</span><svg class="i sm"><use href="#down"/></svg></span></div>
+    </div>
+    <div class="r-main" style="padding-top:24px">
+      <p class="small muted" style="margin-bottom:4px" data-en="My jobs › Post a job">我的工单 › 发布工单</p>
+      <p class="h1" style="margin-bottom:20px" data-en="Post a job">发布工单</p>
+      <div class="form-grid">
+        <div class="stack">
+          <div class="card section"><h3><em>1</em><span data-en="What needs doing">工单内容</span></h3>
+            <div class="grid2" style="margin-bottom:12px">
+              <div class="field"><label data-en="Category">类目</label><div class="input"><svg class="i sm muted"><use href="#wrench"/></svg><span data-en="Plumbing">水路维修</span><svg class="i sm muted" style="margin-left:auto"><use href="#down"/></svg></div></div>
+              <div class="field"><label data-en="Title">标题</label><div class="input focus"><span data-en="Fix leaking kitchen tap">厨房水龙头漏水维修</span></div></div>
+            </div>
+            <div class="field"><label data-en="Description">描述</label><div class="input ta" style="height:72px" data-en="Kitchen mixer tap drips constantly. Parts are under the sink.">厨房混水龙头一直滴水，配件放在水槽下面。</div>
+              <p class="help" data-en="Workers see this in their own language; they can always view the original.">Worker 会看到自己语言的译文，并可随时查看原文。</p></div>
+          </div>
+          <div class="card section"><h3><em>2</em><span data-en="When and where">时间与地点</span></h3>
+            <div class="grid3" style="margin-bottom:12px">
+              <div class="field"><label data-en="Date">日期</label><div class="input num"><svg class="i sm muted"><use href="#calendar"/></svg>2026-12-10</div></div>
+              <div class="field"><label data-en="Start">开始</label><div class="input num">09:00</div></div>
+              <div class="field"><label data-en="End">结束</label><div class="input num">11:00</div></div>
+            </div>
+            <div class="field"><label data-en="Address">地址</label><div class="input"><svg class="i sm muted"><use href="#pin"/></svg>12 Ponsonby Rd, Auckland 1011</div></div>
+          </div>
+          <div class="card section"><h3><em>3</em><span data-en="Price">价格</span></h3>
+            <div class="field" style="max-width:280px"><label data-en="Job price (paid to the Worker)">Job 价格（Worker 到手）</label><div class="input num"><span class="pre">NZ$</span>95.00</div>
+              <p class="help warn"><svg class="i sm"><use href="#alert"/></svg><span data-en="Below the Price Guide ($110–$150) for this category. You can still post, but it may take longer to be grabbed.">低于该类目参考价（$110–$150）。仍可发布，但被抢的速度可能较慢。</span></p></div>
+          </div>
+        </div>
+        <div class="card price">
+          <p class="h3" style="margin-bottom:8px" data-en="Price summary">价格汇总</p>
+          <div class="ln"><span data-en="Job price">Job 价格</span><span class="num">$95.00</span></div>
+          <div class="ln"><span><span data-en="Service Fee">平台服务费</span> <span class="muted small">10%</span></span><span class="num">$9.50</span></div>
+          <div class="ln total"><span data-en="Total due">合计应付</span><span class="num">NZ$104.50</span></div>
+          <p class="help" style="margin:8px 0 20px" data-en="Charged now and held until you accept the work.">现在付款，平台托管到你验收后再结算给 Worker。</p>
+          <button class="btn primary lg" data-en="Confirm and pay">确认并付款</button>
+        </div>
+      </div>
+    </div>
+  </div></div>
+
+  <div class="pv-row">
+    <div>
+      <p class="pv-cap">③ 工单详情 · 待验收（手机 390）</p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">14:20</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="iconbtn" style="margin-left:-12px"><svg class="i"><use href="#left"/></svg></span><span class="t" data-en="Kitchen tap repair">厨房水龙头漏水维修</span></div>
+        <div class="w-body" style="padding-top:14px">
+          <div class="row between"><span class="badge b-warning"><svg class="i"><use href="#camera"/></svg><span data-en="Awaiting acceptance">待验收</span></span><span class="small muted" data-en="Auto-accepts in 68 h">68 小时后自动验收</span></div>
+          <div class="card" style="padding:12px;margin-top:12px">
+            <div class="row"><span class="avatar">WL</span><div><p class="h3">Wei L.</p><p class="xs muted">Tier 2 · ★ 4.9 · <span data-en="42 jobs">42 单</span></p></div></div>
+          </div>
+          <p class="h3" style="margin:14px 0 8px" data-en="Completion evidence">完工凭证</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div><p class="xs muted" style="margin-bottom:4px" data-en="Before">开工前</p><div class="photo"><span>09:58</span></div></div>
+            <div><p class="xs muted" style="margin-bottom:4px" data-en="After">完工后</p><div class="photo"><span>10:46</span></div></div>
+          </div>
+          <div class="translated" style="margin-top:12px">
+            <div class="tt"><svg class="i sm"><use href="#globe"/></svg><span data-en="Translated from Chinese">由中文翻译</span><a data-en="View original">查看原文</a></div>
+            <span data-en="Replaced the cartridge and washer; no more leaks.">更换了阀芯和垫圈，已不漏水。</span>
+          </div>
+          <div class="card" style="padding:4px 14px;margin-top:12px">
+            <div class="kv" style="justify-content:space-between"><span data-en="Job price">Job 价格</span><span class="num">$95.00</span></div>
+            <div class="kv" style="justify-content:space-between"><span data-en="Service Fee">平台服务费</span><span class="num">$9.50</span></div>
+            <div class="kv" style="justify-content:space-between;font-weight:700"><span data-en="Total paid">已付合计</span><span class="num">NZ$104.50</span></div>
+          </div>
+        </div>
+        <div class="w-action" style="display:grid;grid-template-columns:1fr 1.4fr;gap:8px">
+          <button class="btn secondary lg" data-en="Raise an issue">提出问题</button>
+          <button class="btn primary lg" data-en="Accept work">确认验收</button>
+        </div>
+        <div class="r-mtabs" style="display:none"></div>
+      </div>
+    </div>
+
+    <div>
+      <p class="pv-cap">④ 确认验收 · 二次确认（手机 390）</p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">14:20</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="t" data-en="Kitchen tap repair">厨房水龙头漏水维修</span></div>
+        <div class="w-body"></div>
+        <div class="scrim" style="align-items:flex-end">
+          <div class="sheet">
+            <div class="grab"></div>
+            <div class="dialog" style="box-shadow:none;width:auto;padding:0">
+              <div class="ic" style="background:var(--info-soft);color:var(--primary)"><svg class="i lg"><use href="#check-circle"/></svg></div>
+              <p class="h2" data-en="Accept this work?">确认验收这项工作？</p>
+              <p class="muted" style="margin:8px 0 16px"><span data-en="Wei L. will be paid">将向 Wei L. 支付</span> <b class="num" style="color:var(--foreground)">NZ$95.00</b><span data-en=". This can't be undone.">。确认后不能撤回。</span></p>
+              <div class="stack"><button class="btn primary lg"><span data-en="Accept and pay NZ$95.00">确认验收并支付 NZ$95.00</span></button>
+                <button class="btn secondary lg" data-en="Cancel">取消</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <p class="pv-cap">⑤ 我的工单（手机 390）<span>表格转卡片 · 底部标签</span></p>
+      <div class="phone">
+        <div class="statusbar"><span class="num">9:41</span><span>●●● ▮</span></div>
+        <div class="w-top"><span class="t" data-en="My jobs">我的工单</span><span class="iconbtn"><svg class="i"><use href="#search"/></svg></span></div>
+        <div class="w-body" style="padding-top:0">
+          <div class="seg" style="overflow:hidden"><a data-en="Open">待抢 <span class="count">3</span></a><a class="on" data-en="To accept">待验收 <span class="count hot">1</span></a><a data-en="In progress">进行中</a></div>
+          <div class="card jobcard">
+            <div class="row between"><span class="badge b-warning"><svg class="i"><use href="#camera"/></svg><span data-en="Awaiting acceptance">待验收</span></span><span class="num h3">$104.50</span></div>
+            <p class="h3" style="margin-top:8px" data-en="Fix leaking kitchen tap">厨房水龙头漏水维修</p>
+            <p class="small muted">12 Ponsonby Rd · <span data-en="Tue 13:00–15:00">周二 13:00–15:00</span></p>
+            <div class="row between" style="margin-top:10px"><div class="row"><span class="avatar">WL</span><span class="small">Wei L.</span></div><span class="small" style="color:var(--primary);font-weight:600;display:flex;align-items:center"><span data-en="Review">去验收</span><svg class="i sm"><use href="#right"/></svg></span></div>
+          </div>
+          <div class="card jobcard">
+            <div class="row between"><span class="badge b-info"><svg class="i"><use href="#map-check"/></svg><span data-en="Checked in">已签到</span></span><span class="num h3">$198.00</span></div>
+            <p class="h3" style="margin-top:8px" data-en="Pick up timber from PlaceMakers">从 PlaceMakers 取木材送到工地</p>
+            <p class="small muted">Mt Wellington · <span data-en="Wed 09:00–11:00">周三 09:00–11:00</span></p>
+          </div>
+        </div>
+        <div class="r-mtabs">
+          <a class="on"><svg class="i"><use href="#clipboard"/></svg><span data-en="Jobs">工单</span></a>
+          <a><svg class="i"><use href="#plus"/></svg><span data-en="Post">发布</span></a>
+          <a><svg class="i"><use href="#heart"/></svg><span data-en="Saved">收藏</span></a>
+          <a><svg class="i"><use href="#user"/></svg><span data-en="Me">我的</span></a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= OPERATOR ======================= -->
+<section class="pv-section" id="operator">
+  <p class="pv-note">Operator 后台：左侧固定侧栏、顶部显示权限；页面 = 标题 + 统计卡 + 筛选条 + 表格，点行从右侧抽屉看详情，不跳页。所有动钱的操作都二次确认，确认按钮上写明金额。</p>
+
+  <p class="pv-cap">① Payout 与对账 · 打开历史批次抽屉（PC 1280）</p>
+  <div class="pv-row desk-wrap"><div class="desk">
+    <div class="chrome"><i></i><i></i><i></i><span class="url">labors.local/operator/payouts</span></div>
+    <div class="o-shell">
+      <aside class="o-side">
+        <div class="logo"><i>L</i>Labors <small>Ops</small></div>
+        <a><svg class="i"><use href="#dashboard"/></svg><span data-en="Overview">概览</span></a>
+        <a><svg class="i"><use href="#briefcase"/></svg><span data-en="Jobs">工单</span></a>
+        <a><svg class="i"><use href="#clipboard"/></svg><span>Assignment</span></a>
+        <a><svg class="i"><use href="#scale"/></svg><span>Dispute</span><span class="count hot">2</span></a>
+        <a><svg class="i"><use href="#shield"/></svg><span data-en="Credential review">Credential 审核</span><span class="count">5</span></a>
+        <p class="grp" data-en="FINANCE">财务</p>
+        <a class="on"><svg class="i"><use href="#banknote"/></svg><span data-en="Payouts & reconciliation">Payout 与对账</span></a>
+        <a><svg class="i"><use href="#receipt"/></svg><span data-en="Ledger">账本</span></a>
+        <p class="grp" data-en="SYSTEM">系统</p>
+        <a><svg class="i"><use href="#users"/></svg><span data-en="Users">用户</span></a>
+        <a><svg class="i"><use href="#sliders"/></svg><span data-en="Settings">配置</span></a>
+      </aside>
+      <div class="o-main">
+        <div class="o-top"><span class="crumb" data-en="Finance › Payouts & reconciliation">财务 › Payout 与对账</span>
+          <div class="right"><span class="iconbtn"><svg class="i"><use href="#globe"/></svg></span><span class="avatar">AO</span><span>Ana O.</span><span class="role" data-en="Finance">财务</span></div></div>
+        <div class="o-body">
+          <div class="pagehead" style="margin-bottom:20px"><div><p class="h1">Payout</p><p class="small muted" style="margin-top:4px" data-en="Pays every accepted, unpaid Job price to its Worker in one batch.">把所有已验收、未打款的 Job 价格一次打给对应 Worker。</p></div>
+            <button class="btn primary"><svg class="i"><use href="#banknote"/></svg><span data-en="Run payout">执行 Payout</span></button></div>
+          <div class="stats" style="max-width:720px">
+            <div class="card"><p class="small muted" data-en="Payable now">待打款总额</p><p class="v num">$4,385.00</p></div>
+            <div class="card"><p class="small muted" data-en="Workers">待打款 Worker</p><p class="v num">17</p></div>
+            <div class="card"><p class="small muted" data-en="Last payout">上次 Payout</p><p class="v num" style="font-size:20px;margin-top:10px" data-en="Mon 8 Dec 17:02">12月8日 17:02</p></div>
+          </div>
+          <div class="card tcard" style="max-width:720px">
+            <div class="filterbar"><p class="h3" style="margin-right:auto" data-en="Payout history">Payout 历史</p>
+              <div class="input"><svg class="i sm muted"><use href="#calendar"/></svg><span data-en="Last 30 days">最近 30 天</span><svg class="i sm muted"><use href="#down"/></svg></div></div>
+            <table>
+              <thead><tr><th data-en="Time">时间</th><th data-en="Run by">执行人</th><th class="r" data-en="Workers">Worker 数</th><th class="r" data-en="Total">总金额</th><th data-en="Status">状态</th></tr></thead>
+              <tbody>
+                <tr style="background:var(--info-soft)"><td class="num" data-en="8 Dec 17:02">12月8日 17:02</td><td>Ana O.</td><td class="r num">21</td><td class="r num"><b>$6,240.00</b></td><td><span class="badge b-success"><svg class="i"><use href="#check-circle"/></svg><span data-en="Paid">已打款</span></span></td></tr>
+                <tr><td class="num" data-en="1 Dec 17:00">12月1日 17:00</td><td>Ana O.</td><td class="r num">18</td><td class="r num">$5,115.50</td><td><span class="badge b-success"><svg class="i"><use href="#check-circle"/></svg><span data-en="Paid">已打款</span></span></td></tr>
+                <tr><td class="num" data-en="24 Nov 17:04">11月24日 17:04</td><td>Ben K.</td><td class="r num">15</td><td class="r num">$3,980.00</td><td><span class="badge b-success"><svg class="i"><use href="#check-circle"/></svg><span data-en="Paid">已打款</span></span></td></tr>
+                <tr><td class="num" data-en="17 Nov 17:01">11月17日 17:01</td><td>Ana O.</td><td class="r num">12</td><td class="r num">$2,760.00</td><td><span class="badge b-success"><svg class="i"><use href="#check-circle"/></svg><span data-en="Paid">已打款</span></span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="drawer">
+          <div class="dh"><div style="flex:1"><p class="small muted" data-en="Payout batch">Payout 批次</p><p class="h2 num" data-en="8 Dec 2026 · 17:02">2026年12月8日 · 17:02</p>
+            <p class="small muted" style="margin-top:4px"><span data-en="Run by Ana O. · 21 Workers ·">执行人 Ana O. · 21 位 Worker ·</span> <b class="num" style="color:var(--foreground)">$6,240.00</b></p></div>
+            <span class="iconbtn" aria-label="关闭"><svg class="i"><use href="#x"/></svg></span></div>
+          <div class="db" style="padding:0">
+            <table>
+              <thead><tr><th>Worker</th><th class="r" data-en="Amount">金额</th><th data-en="Gateway ref">网关引用号</th></tr></thead>
+              <tbody>
+                <tr><td><div class="row"><span class="avatar">WL</span>Wei L.</div></td><td class="r num">$640.00</td><td class="mono">po_8KfQ2x</td></tr>
+                <tr><td><div class="row"><span class="avatar">SM</span>Sam M.</div></td><td class="r num">$515.00</td><td class="mono">po_8KfQ2y</td></tr>
+                <tr><td><div class="row"><span class="avatar">JT</span>Jo T.</div></td><td class="r num">$480.00</td><td class="mono">po_8KfQ2z</td></tr>
+                <tr><td><div class="row"><span class="avatar">RP</span>Rangi P.</div></td><td class="r num">$455.00</td><td class="mono">po_8KfQ30</td></tr>
+                <tr><td><div class="row"><span class="avatar">MH</span>Mia H.</div></td><td class="r num">$390.00</td><td class="mono">po_8KfQ31</td></tr>
+                <tr><td colspan="3" class="small muted" data-en="+ 16 more Workers">另外 16 位 Worker</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div></div>
+
+  <p class="pv-cap">② 执行 Payout · 二次确认弹窗</p>
+  <div class="pv-row desk-wrap"><div class="desk" style="height:620px">
+    <div class="chrome"><i></i><i></i><i></i><span class="url">labors.local/operator/payouts</span></div>
+    <div class="o-shell">
+      <aside class="o-side"><div class="logo"><i>L</i>Labors <small>Ops</small></div>
+        <a><svg class="i"><use href="#dashboard"/></svg><span data-en="Overview">概览</span></a>
+        <a class="on"><svg class="i"><use href="#banknote"/></svg><span data-en="Payouts & reconciliation">Payout 与对账</span></a></aside>
+      <div class="o-main">
+        <div class="o-top"><span class="crumb" data-en="Finance › Payouts & reconciliation">财务 › Payout 与对账</span></div>
+        <div class="o-body"><div class="stats" style="max-width:720px">
+          <div class="card"><p class="small muted" data-en="Payable now">待打款总额</p><p class="v num">$4,385.00</p></div>
+          <div class="card"><p class="small muted" data-en="Workers">待打款 Worker</p><p class="v num">17</p></div>
+          <div class="card"><p class="small muted" data-en="Last payout">上次 Payout</p><p class="v num" style="font-size:20px;margin-top:10px" data-en="Mon 8 Dec 17:02">12月8日 17:02</p></div></div></div>
+      </div>
+    </div>
+    <div class="scrim">
+      <div class="dialog" role="dialog">
+        <div class="ic" style="background:var(--warning-soft);color:var(--warning)"><svg class="i lg"><use href="#banknote"/></svg></div>
+        <p class="h2" data-en="Run payout now?">现在执行 Payout？</p>
+        <p class="muted" style="margin:8px 0 16px" data-en="Money will be sent to Workers' bank accounts through the payment gateway. This can't be undone.">资金会通过支付网关打到 Worker 的银行账户，执行后不能撤回。</p>
+        <div class="card" style="padding:4px 16px;margin-bottom:20px">
+          <div class="kv" style="justify-content:space-between"><span data-en="Workers">Worker 数</span><span class="num">17</span></div>
+          <div class="kv" style="justify-content:space-between"><span data-en="Accepted Assignments">已验收 Assignment</span><span class="num">43</span></div>
+          <div class="kv" style="justify-content:space-between;font-weight:700"><span data-en="Total">总金额</span><span class="num">NZ$4,385.00</span></div>
+        </div>
+        <div class="row" style="justify-content:flex-end;gap:8px"><button class="btn secondary" data-en="Cancel">取消</button><button class="btn primary"><span data-en="Pay NZ$4,385.00">确认打款 NZ$4,385.00</span></button></div>
+      </div>
+    </div>
+  </div></div>
+</section>
+
+<script>
+document.querySelectorAll('.pv-tabs button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.pv-tabs button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  document.querySelectorAll('.pv-section').forEach(s=>s.classList.toggle('on',s.id===b.dataset.sec));
+});
+document.querySelectorAll('[data-en]').forEach(el=>el.dataset.zh=el.innerHTML);
+document.querySelectorAll('.pv-lang button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('.pv-lang button').forEach(x=>x.setAttribute('aria-pressed',x===b));
+  const en=b.dataset.lang==='en';
+  document.querySelectorAll('[data-en]').forEach(el=>{
+    // 带子元素的（如「待抢 <span class=count>」）只替换第一段文字
+    if(el.children.length&&el.firstChild.nodeType===3){el.firstChild.textContent=en?el.dataset.en+' ':el.dataset.zh.split('<')[0];}
+    else el.innerHTML=en?el.dataset.en:el.dataset.zh;
+  });
+  document.documentElement.lang=en?'en':'zh-CN';
+});
+// 支持 preview.html#operator 或 #requester-en 直接打开
+const [sec,lng]=location.hash.slice(1).split('-');
+if(sec)document.querySelector(`.pv-tabs [data-sec="${sec}"]`)?.click();
+if(lng==='en')document.querySelector('.pv-lang [data-lang="en"]').click();
+scrollTo(0,0);
+</script>
+</body>
+</html>
