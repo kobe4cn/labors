@@ -9,6 +9,9 @@ type IconProps = {
   className?: string;
 };
 
+/** 图标组件的类型：StatusBadge / Alert / Timeline 的「状态 → 图标」映射共用。 */
+export type IconComponent = (props: IconProps) => React.ReactElement;
+
 function IconSvg({
   size = 20,
   className,
@@ -37,6 +40,16 @@ export function CircleDot(props: IconProps) {
     <IconSvg {...props}>
       <circle cx="12" cy="12" r="10" />
       <circle cx="12" cy="12" r="1" />
+    </IconSvg>
+  );
+}
+
+/** Lucide circle（空心圆）。Timeline 的未到节点用它而不是 CSS 圆点：
+ *  /dev/ui 测试断言整页 rounded-full 恰好 8 个（都是 StatusBadge）。 */
+export function Circle(props: IconProps) {
+  return (
+    <IconSvg {...props}>
+      <circle cx="12" cy="12" r="10" />
     </IconSvg>
   );
 }

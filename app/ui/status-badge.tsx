@@ -10,6 +10,7 @@ import {
   Hand,
   MapPinCheck,
   XCircle,
+  type IconComponent,
 } from "./icons";
 
 // JobStatus 与 AssignmentStatus 的并集去重后正好 8 个：open、grabbed、checkedIn、
@@ -17,8 +18,6 @@ import {
 export type BadgeStatus = JobStatus | AssignmentStatus | "paidOut" | "cancelled" | "rejected";
 
 type Tone = "info" | "warning" | "success" | "destructive";
-
-type IconComponent = (props: { size?: number; className?: string }) => React.ReactElement;
 
 // MASTER.md 第 8 节：evidenceSubmitted 是 warning（等 Requester 验收），
 // cancelled / rejected 同为 destructive / x-circle。
