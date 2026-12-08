@@ -1,0 +1,153 @@
+// Field / Input / Textarea / Select 渲染测试（MASTER.md 第 7 节）：
+// 可见 label、帮助文字、就近错误（aria-describedby）、错误与禁用态样式。
+// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+
+import { Field, Input, Select, Textarea } from "./field";
+
+function renderField(node: React.ReactElement) {
+  return renderToStaticMarkup(node);
+}
+
+// renderToStaticMarkup 下 useId 也会生成稳定 id，用正则取回实际值再断言关联。
+function attr(html: string, name: string): string {
+  const match = html.match(new RegExp(`${name}="([^"]+)"`));
+  if (!match) throw new Error(`${name} not found in ${html}`);
+  return match[1];
+}
+
+describe("Field label 关联", () => {
+  it("label 的 for 等于 input 的 id", () => {
+    const html = renderField(
+      <Field label="Job title">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    const inputId = attr(html, "id");
+    expect(html).toContain(`for="${inputId}"`);
+    expect(html).toContain(">Job title</label>");
+  });
+
+  it("Textarea、Select 同样拿到同一个 id", () => {
+    const textareaHtml = renderField(
+      <Field label="Details">
+        {(control) => <Textarea {...control} />}
+      </Field>,
+    );
+    expect(attr(textareaHtml, "id")).toBeTruthy();
+    expect(textareaHtml).toContain("<textarea");
+
+    const selectHtml = renderField(
+      <Field label="Category">
+        {(control) => (
+          <Select {...control}>
+            <option value="a">A</option>
+          </Select>
+        )}
+      </Field>,
+    );
+    expect(selectHtml).toContain("<select");
+  });
+});
+
+describe("Field 帮助文字与错误", () => {
+  it("帮助文字挂 text-[13px] text-muted-foreground，并纳入 aria-describedby", () => {
+    const html = renderField(
+      <Field label="Job title" help="Workers see this first.">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    expect(html).toContain("Workers see this first.");
+    expect(html).toContain("text-[13px]");
+    expect(html).toContain("text-muted-foreground");
+
+    const helpId = html.match(/id="([^"]*help[^"]*)"/)?.[1];
+    expect(helpId).toBeTruthy();
+    expect(attr(html, "aria-describedby").split(" ")).toContain(helpId);
+  });
+
+  it("有 error 时 aria-describedby 指向错误文字的 id，且 aria-invalid=true", () => {
+    const html = renderField(
+      <Field label="Suburb" error="Choose a suburb.">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    const errorId = html.match(/id="([^"]*error[^"]*)"/)?.[1];
+    expect(errorId).toBeTruthy();
+    expect(attr(html, "aria-describedby").split(" ")).toContain(errorId);
+    expect(html).toContain('aria-invalid="true"');
+    expect(html).toContain("Choose a suburb.");
+    expect(html).toContain("text-destructive");
+  });
+
+  it("无 error 时没有 aria-invalid", () => {
+    const html = renderField(
+      <Field label="Job title">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    expect(html).not.toContain("aria-invalid");
+  });
+});
+
+describe("Field 禁用态", () => {
+  it("disabled 经 render prop 传给控件，输入框带 bg-muted 且不可用", () => {
+    const html = renderField(
+      <Field label="Contact phone" disabled>
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    expect(html).toContain("disabled");
+    expect(html).toContain("bg-muted");
+  });
+
+  it("禁用态的 label 变 muted 色", () => {
+    const html = renderField(
+      <Field label="Contact phone" disabled>
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    expect(html).toMatch(/<label[^>]*text-muted-foreground/);
+  });
+});
+
+describe("控件基础样式", () => {
+  it("Input 是 44px 高、control 圆角、input 描边、card 底", () => {
+    const html = renderToStaticMarkup(<Input />);
+    expect(html).toContain("min-h-11");
+    expect(html).toContain("rounded-control");
+    expect(html).toContain("border-input");
+    expect(html).toContain("bg-card");
+  });
+
+  it("Textarea 高约 88px", () => {
+    const html = renderToStaticMarkup(<Textarea />);
+    expect(html).toContain("min-h-[88px]");
+  });
+
+  it("Select 隐藏原生箭头，右侧用 ChevronDown 图标", () => {
+    const html = renderToStaticMarkup(
+      <Select>
+        <option value="a">A</option>
+      </Select>,
+    );
+    expect(html).toContain("appearance-none");
+    expect(html).toContain("<svg");
+  });
+
+  it("错误态输入框描边变 destructive（aria-invalid 变体类）", () => {
+    const html = renderField(
+      <Field label="Suburb" error="Choose a suburb.">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+    expect(html).toContain("aria-[invalid=true]:border-destructive");
+  });
+});

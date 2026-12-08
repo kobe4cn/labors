@@ -50,6 +50,31 @@ const zhCN: Record<MessageKey, string> = {
   "common.status.checkedIn": "已签到",
   "common.status.evidenceSubmitted": "已提交完工凭证",
   "common.status.accepted": "已验收",
+  "common.status.paidOut": "已打款",
+  "common.status.cancelled": "已取消",
+  "common.status.rejected": "已拒绝",
+  // 价格
+  "common.price.total": "合计应付",
+  // UI 组件展示页（/dev/ui）
+  "common.devUi.title": "UI 组件",
+  "common.devUi.section.buttons": "按钮",
+  "common.devUi.section.cards": "卡片",
+  "common.devUi.section.icons": "图标",
+  "common.devUi.section.form": "表单",
+  "common.devUi.section.status": "状态",
+  "common.devUi.section.money": "金额",
+  "common.devUi.sample.save": "保存",
+  "common.devUi.sample.cancel": "取消",
+  "common.devUi.sample.skip": "跳过",
+  "common.devUi.sample.delete": "删除",
+  "common.devUi.card.note": "一张卡片一个主题：白底、1px 描边、12px 圆角。",
+  "common.devUi.field.jobTitle": "工单标题",
+  "common.devUi.field.jobTitle.help": "工人最先看到这一行。",
+  "common.devUi.field.suburb": "所在城区",
+  "common.devUi.field.suburb.error": "请从列表选择所在城区。",
+  "common.devUi.field.phone": "联系电话",
+  "common.devUi.field.details": "工单详情",
+  "common.devUi.field.category": "类别",
 };
 
 export default zhCN;
