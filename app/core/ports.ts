@@ -63,14 +63,16 @@ export interface Job {
 export type NewJob = Omit<Job, "id">;
 
 /**
- * 持久化仓库。只追加、不修改：账本没有 update / delete，
- * Job 状态流转由后续票以追加事件或新版本行的形式实现。
+ * 持久化仓库。账本只追加：没有 update / delete；
+ * Job 状态用 updateJob 普通更新覆盖。
  * 方法一律 async：#6 会写 PostgreSQL 适配器。
  */
 export interface Repository {
   saveJob(job: NewJob): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
   listJobs(): Promise<Job[]>;
+  /** 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。 */
+  updateJob(job: Job): Promise<Job>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
 }

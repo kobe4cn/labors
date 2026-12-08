@@ -57,6 +57,15 @@ export class InMemoryRepository implements Repository {
     return [...this.jobs.values()];
   }
 
+  async updateJob(job: Job): Promise<Job> {
+    if (!this.jobs.has(job.id)) {
+      throw new Error(`job ${job.id} not found`);
+    }
+    const stored: Job = { ...job };
+    this.jobs.set(job.id, stored);
+    return { ...stored };
+  }
+
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
     const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
     this.ledger.push(saved);
