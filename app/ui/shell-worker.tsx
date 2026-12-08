@@ -1,0 +1,34 @@
+// Worker 应用外壳（MASTER.md 第 6 节，手机优先）：56px 顶栏 + 底部 4 项标签栏，
+// 内容区在壳内滚动，标签栏始终贴底。只是布局组件：不含权限判断、不 import 字典，
+// 标题、导航文案与 aria-label 都由页面传入；语言 / 通知等图标按钮走 headerActions。
+import { TabBar, type NavItem } from "./nav";
+
+export function WorkerShell({
+  title,
+  nav,
+  activeKey,
+  navLabel,
+  headerActions,
+  children,
+}: {
+  /** 顶栏标题（当前屏幕名）。 */
+  title: string;
+  nav: NavItem[];
+  activeKey: string;
+  navLabel: string;
+  headerActions?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex h-full flex-col bg-background text-foreground">
+      <header className="flex h-14 flex-none items-center gap-2 border-b border-border bg-card pl-4 pr-2">
+        <h1 className="mr-auto truncate text-lg font-semibold">{title}</h1>
+        {headerActions && (
+          <div className="flex items-center gap-2">{headerActions}</div>
+        )}
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">{children}</div>
+      <TabBar items={nav} activeKey={activeKey} label={navLabel} />
+    </div>
+  );
+}

@@ -200,4 +200,54 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("工单价格将全额退还给：");
     expect(html).toContain("NZ$120.00");
   });
+
+  it("英文：Shells 区展示三套外壳，导航文字来自字典、每个导航一个当前项", async () => {
+    const html = await renderPage();
+
+    expect(html).toContain("App shells");
+    // Worker 1 + Requester responsive（桌面 + 手机）2 + Requester 窄预览 1 + Operator 1。
+    expect(html.match(/<nav /g)).toHaveLength(5);
+    expect(html.match(/aria-current="page"/g)).toHaveLength(5);
+    // 每个 nav 的 aria-label 可区分。
+    expect(html).toContain('aria-label="Worker main navigation"');
+    expect(html).toContain('aria-label="Requester main navigation"');
+    expect(html).toContain('aria-label="Requester mobile navigation"');
+    expect(html).toContain('aria-label="Operator main navigation"');
+    // Worker 底部 4 项、Requester 导航与手机底栏、Operator 8 项。
+    expect(html).toContain("Assignments");
+    expect(html).toContain("Earnings");
+    expect(html).toContain("Saved workers");
+    expect(html).toContain("Billing");
+    expect(html).toContain("Post");
+    expect(html).toContain("Overview");
+    expect(html).toContain("Credential review");
+    expect(html).toContain("Payouts &amp; reconciliation");
+    // Operator 名字、权限标签与窄预览说明来自字典。
+    expect(html).toContain("Ana O.");
+    expect(html).toContain("Finance");
+    expect(html).toContain("Phone 390");
+  });
+
+  it("中文：三套外壳的导航、权限与示例文案都来自中文字典", async () => {
+    const cookie = await serializeDevSession({
+      userId: "worker-1",
+      lang: "zh-CN",
+    });
+    const html = await renderPage(cookie);
+
+    expect(html).toContain("应用外壳");
+    expect(html.match(/<nav /g)).toHaveLength(5);
+    expect(html.match(/aria-current="page"/g)).toHaveLength(5);
+    expect(html).toContain("抢单");
+    expect(html).toContain("收入");
+    expect(html).toContain("收藏的工人");
+    expect(html).toContain("账单");
+    expect(html).toContain("概览");
+    expect(html).toContain("Credential 审核");
+    expect(html).toContain("Payout 与对账");
+    expect(html).toContain("安娜");
+    expect(html).toContain("财务");
+    expect(html).toContain('aria-label="工人主导航"');
+    expect(html).toContain("手机 390");
+  });
 });

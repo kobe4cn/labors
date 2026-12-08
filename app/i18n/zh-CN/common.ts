@@ -78,6 +78,13 @@ const zhCN: Record<MessageKey, string> = {
   // UI 基础第四片（#56）：Layout / Timeline / DataTable / Dialog 示例
   "common.ui.cancel": "取消",
   "common.ui.close": "关闭",
+  // UI 基础第五片（#57）：应用外壳的图标按钮 / 折叠与用户菜单文案
+  "common.ui.collapseSidebar": "收起侧栏",
+  "common.ui.expandSidebar": "展开侧栏",
+  "common.ui.notifications": "通知",
+  "common.ui.language": "语言",
+  "common.ui.userMenu": "账户菜单",
+  "common.ui.signOut": "退出登录",
   "common.devUi.section.layout": "布局",
   "common.devUi.section.timeline": "时间线",
   "common.devUi.section.table": "数据表",
@@ -110,6 +117,41 @@ const zhCN: Record<MessageKey, string> = {
   "common.devUi.dialog.money.title": "取消这张工单？",
   "common.devUi.dialog.money.body": "工单价格将全额退还给：",
   "common.devUi.dialog.money.confirm": "确认，全额退款",
+  // UI 基础第五片（#57）：三套应用外壳的导航与 Shells 区示例
+  // （英文术语 Assignment / Dispute / Payout 等按统一译名表保留原词）
+  "common.devUi.section.shells": "应用外壳",
+  "common.nav.worker.jobs": "抢单",
+  "common.nav.worker.assignments": "我的工单",
+  "common.nav.worker.earnings": "收入",
+  "common.nav.worker.me": "我的",
+  "common.nav.requester.myJobs": "我的工单",
+  "common.nav.requester.postJob": "发布工单",
+  "common.nav.requester.favorites": "收藏的工人",
+  "common.nav.requester.billing": "账单",
+  "common.nav.requesterMobile.jobs": "工单",
+  "common.nav.requesterMobile.post": "发布",
+  "common.nav.requesterMobile.favorites": "收藏",
+  "common.nav.requesterMobile.me": "我的",
+  "common.nav.operator.overview": "概览",
+  "common.nav.operator.jobs": "工单",
+  "common.nav.operator.assignments": "Assignment",
+  "common.nav.operator.disputes": "Dispute",
+  "common.nav.operator.credentials": "Credential 审核",
+  "common.nav.operator.payouts": "Payout 与对账",
+  "common.nav.operator.config": "配置",
+  "common.nav.operator.users": "用户",
+  "common.operator.permission.general": "普通",
+  "common.operator.permission.finance": "财务",
+  "common.devUi.shells.workerTitle": "抢单",
+  "common.devUi.shells.sampleContent":
+    "示例页面内容——外壳负责顶栏、内容区和导航。",
+  "common.devUi.shells.operatorName": "安娜",
+  "common.devUi.shells.narrowCaption":
+    "手机 390——顶栏导航隐藏，改用底部标签栏。",
+  "common.devUi.shells.workerNavLabel": "工人主导航",
+  "common.devUi.shells.requesterNavLabel": "发单方主导航",
+  "common.devUi.shells.requesterMobileNavLabel": "发单方手机导航",
+  "common.devUi.shells.operatorNavLabel": "运营主导航",
 };
 
 export default zhCN;
