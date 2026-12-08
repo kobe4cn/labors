@@ -1,0 +1,56 @@
+// Sandcastle 项目配置：编排脚本里随项目变的部分（由 sandpipe onboard 生成，按需修改）。
+// 字段说明见 sandpipe 的 docs/config.zh-CN.md。
+import { defineProject } from "sandpipe";
+
+export default defineProject({
+  // forge: githubForge(),  默认 GitHub（宿主机的 gh）
+  // agent 用的 GitHub 机器人账号（.sandcastle/.env 的 GH_TOKEN 属于它），用来区分 agent 和人的评论、标签
+  agentLogin: "kyanglei0309-gif",
+  // issue、PR、评论和终端输出用什么语言（"zh" / "en"）
+  language: "zh",
+  // 试跑期：只开 PR 不合并、一次一张。按 docs/onboarding-checklist.zh-CN.md 走完前几张票再打开自动合并、调高并行数。
+  autoMerge: false,
+  // 同时实现几张票：受测试依赖的服务（连接数）与机器负载限制
+  maxParallel: 1,
+  runPolicy: {
+    // 限制模式：配了的运行策略落实不了就拒绝启动；删掉这行即兼容模式
+    mode: "enforce",
+    // 挂载收窄：宿主 .git 只读（只放开提交要写的部分），prep 看不到 .env；删掉这行回到现在的挂载
+    mounts: { mode: "minimal" },
+    // 内网隔离：只经出口代理访问白名单域名（模型 API、forge、常见包仓库），宿主机上的服务连不上；删掉这行回到现在的网络
+    network: { mode: "internal" },
+    // 阶段凭据允许清单：写了的阶段只拿列出的键，没写的阶段照旧拿全集。这里只写 gate（门槛、rebase 后的 typecheck 和 main 兜底检查都算）：它只跑 shell 命令，拿不到 GH_TOKEN，也拿不到 .sandcastle/.env 里的其他键，测试要用的键得自己加进清单；install 只拿所有阶段都允许的键，这时拿不到 .env 的键（比如私有包源的 token）。自定义 sandbox 下这一项是「未验证」，enforce 会拒绝启动。
+    // 阶段凭据拒绝清单：deny 里写了的阶段从本该拿到的键里再去掉列出的键。review / re-review 用不到 GH_TOKEN——票正文、评论和 PR 意见由编排器在宿主机读好注入，代拍板评论由编排器代发，push 由宿主机做；删掉 deny 即回滚。
+    credentials: { allow: { gate: [] }, deny: { review: ["GH_TOKEN"], "re-review": ["GH_TOKEN"] } },
+  },
+
+  install: {
+    // 沙箱建好后装依赖（容器是 linux，宿主机拷进来的原生包可能用不了）
+    onSandboxReady: "npm ci",
+    copyToWorktree: ["node_modules"],
+  },
+
+  isolation: {
+    env: (runId) => ({
+      // 测试依赖外部服务（数据库、缓存、对象存储）时，在这里给每张票独立的库名 / 前缀（加 runId）。
+      SANDCASTLE_RUN_ID: runId,
+    }),
+    // cleanup: async (runId) => { /* 关沙箱后删掉这张票的测试库 */ },
+  },
+
+  gate: {
+    // 合并门槛：退出码 0 算通过。输出约定（GATE_TIER / GATE_FLAKY，可以不用）见 docs/config.zh-CN.md。
+    script: () => "npm run typecheck && npm run test && npm run build",
+    testFile: /\S+\.(test|spec)\.[cm]?[jt]sx?/,
+    typecheck: "npm run typecheck",
+  },
+
+  // 页面文件的路径（按探测到的前端框架给的默认值，按项目实际目录改）：票改到这些文件就算「改了页面」，要做浏览器验收。
+  browser: { pagePaths: [/^app\/(routes|components)\//] },
+
+  // 受保护路径（按探测结果给的默认值：快照、CI workflow、迁移目录……）：票改到命中的文件就不自动合并，留 PR 给人看。lockfile 等需要的自己加，见 sandpipe 的 docs/config.zh-CN.md。
+  protectedPaths: [/-snapshots\//],
+
+  // 几张票会同时往末尾追加的索引文件（CHANGELOG、测试目录……），列在这里的不算「改同一个文件」，可以并行。
+  appendOnlyFiles: [],
+});

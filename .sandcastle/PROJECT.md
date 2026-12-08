@@ -1,0 +1,84 @@
+# PROJECT.md（labors）
+
+## 概况
+
+Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口价的 Job，Worker 按价 Grab 并完成，平台托管资金、按阶段打款。领域术语以根目录 `GLOSSARY.md` 为准。
+
+项目处于起步阶段：代码仍是 create-react-router 模板（只有首页 `app/routes/home.tsx` + `app/welcome/welcome.tsx`），还没有数据库、登录、测试文件；业务决定目前只沉淀在 `GLOSSARY.md` 和 `docs/adr/`。
+
+- 技术栈：TypeScript（strict）、React 19、React Router 8 框架模式（SSR，`react-router.config.ts` 里 `ssr: true`）、Vite 8、Tailwind CSS 4（`@tailwindcss/vite`）、Vitest。包管理用 npm（提交 `package-lock.json`，安装用 `npm ci`）。
+- `app/root.tsx`：根布局、全局 ErrorBoundary；`app/routes.ts`：路由表，新页面必须在这里登记；`app/routes/`：路由模块；`app/app.css`：Tailwind 入口。
+- 路径别名 `~/*` 指向 `app/*`（`tsconfig.json`）。
+- 路由类型由 `react-router typegen` 生成到 `.react-router/types/`（已忽略，不提交），路由模块用 `import type { Route } from "./+types/<名字>"`。
+- `public/`：静态资源。`docs/adr/`：架构决定。`docs/research/`：调研报告（支付托管、CCA Retention、微信小程序）。`docs/agents/`：agent skills 的约定（issue tracker、triage 标签、领域文档）。
+- `Dockerfile`：生产镜像（`npm ci` → `npm run build` → `npm run start`）。
+
+## 开发命令
+
+- 类型检查：`npm run typecheck`（先 `react-router typegen` 再 `tsc`；新增或改名路由后必须跑，否则 `./+types/*` 找不到）。
+- 跑全部测试：`npm run test`；跑单个测试文件：`npx vitest run <file>`。
+- 构建：`npm run build`（提交前跑一次，确认 SSR 构建通过）。
+- 不使用 lint / formatter（已决定，暂不引入 ESLint、Prettier），以 typecheck 和测试为准；不要自行引入，也不要引入票里没要求的新依赖。
+
+## 测试
+
+- 框架是 Vitest，没有单独的 `vitest.config.*`，沿用 `vite.config.ts`。目前仓库里还没有任何测试文件，也没有夹具和 helper。
+- 测试文件与被测模块放在同一目录，命名 `<模块>.test.ts(x)`（门槛按 `*.test.*` / `*.spec.*` 识别测试文件）。
+- 业务规则（金额拆分、状态流转等）先抽成 `app/` 下的纯函数再测，不要只靠页面测试覆盖。
+- 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
+
+## 编码规范
+
+- 标识符、类型名、路由名用 `GLOSSARY.md` 里的英文术语（`Job`、`Worker`、`Grab`、`Assignment`、`Secured Amount`……），不要用 _Avoid_ 列出的同义词（如 `Order`、`Task`、`Bid`、`Deposit`、`Commission`）。
+- 金额相关的命名区分清楚：Job 价格（Worker 到手）与 Service Fee（平台收）分开存、分开展示，不要合并成一个总价字段（ADR 0004 价格透明）。
+- 新页面在 `app/routes.ts` 登记，路由模块导出 `meta` / `loader` / `default`，类型用生成的 `Route.*`。
+- 样式用 Tailwind 工具类，不另加 CSS 框架。
+- 界面多语言：首期支持英文、简体中文、繁体中文，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按统一译名表翻译（如 Grab →「抢单」），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文，繁体中文后补。
+- 数据库：PostgreSQL，ORM 用 Drizzle（见 ADR 0005）。业务代码只依赖 Repository 接口，Drizzle 只出现在 PostgreSQL 适配器和迁移里。
+
+## 领域与文档
+
+- 动手前读 `GLOSSARY.md`，再读和改动相关的 ADR（`docs/adr/0001`–`0005`，没有索引文件，按文件名挑）。注意 ADR 0002 的 Retention 部分已被 ADR 0004 取代。
+- 改动与某条 ADR 冲突时，在 PR 里明确写出冲突的 ADR 编号，不要悄悄绕过（约定见 `docs/agents/domain.md`）。
+- 引入新的领域概念时先查 `GLOSSARY.md`；术语表里没有的，在 PR 里说明，不要自造近义词。
+- 涉及资金、合规的背景见 `docs/research/`。
+- Issue 用 `gh` 操作，约定见 `docs/agents/issue-tracker.md`；标签见 `docs/agents/triage-labels.md`。
+
+## 必须停下
+
+- 改动会让平台扣留、延后支付 Worker 的 Job 价格（无论叫什么名字都算 Retention，见 ADR 0004 与 `GLOSSARY.md`「Retention」）。
+- 改动触碰 ADR 0004「必须守住的边界」任一条：Service Fee 按单留存或退还、Additional Bonus 与单个 Job 金额挂钩、Guarantee 从 Worker 未结金额预扣、Job 价格与 Service Fee 不分开展示。
+- 涉及真实支付（Stripe 等）、Payout、税务发票（buyer-created tax invoice、GST）的实现。
+- 改动登录、身份认证与权限判断（包括 Operator 的普通运营 / 财务权限划分）。
+- 改动 Credential 核验结果的写入或判定（谁能把 Worker 标为持牌、Police Vetting 通过）。
+- 新增或改变个人隐私数据（地址、电话、证件照片、银行账号）的存储、日志输出或对外接口。
+- 会删除或不可逆改写已有数据的数据库迁移。
+- 改动与任一 ADR 冲突，或需要新增 ADR。
+
+## 合并冲突
+
+- `package-lock.json`：不要手工合并。先解决 `package.json` 的冲突，再跑 `npm install --package-lock-only` 重新生成锁文件，提交信息写「重新生成 package-lock.json」。
+- `app/routes.ts`：两边都新增路由时，两边的条目都保留。
+- `GLOSSARY.md`：两边都新增术语时都保留，放回各自所属的小节。
+
+## 浏览器验收
+
+项目还没有数据库和登录，验收不需要准备数据、不需要登录。
+
+1. 准备：无（没有种子脚本）。
+2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
+3. 打开页面：`playwright-cli open http://127.0.0.1:5173/<路由>`；目前没有登录页，等将来加了登录再补这一步。
+4. 查错：`grep -n -i error /tmp/dev.log`。
+- 已知控制台噪声：`app/root.tsx` 从 `fonts.googleapis.com` 加载 Inter 字体，沙箱内网下会请求失败，忽略这类报错。
+- 项目还没有 Playwright 测试的目录和依赖：不要为了沉淀 Browser check 自行加 `@playwright/test`；把验收步骤和结果写进 PR 说明。已决定在 #5 合并后单独开票引入 `@playwright/test`：测试放 `e2e/`，用 `npm run e2e` 单跑，再接进门槛。
+- 加入登录后的验收账号：在做登录的那张票里定，届时用种子脚本建 Requester 和 Worker 的测试账号，并在这一节补上登录步骤。
+
+## 人工验收
+
+宿主机上 `npm install && npm run dev`，打开 `http://localhost:5173`。
+
+## 提交
+
+- 中文提交信息，格式 `<类型>: <做了什么>`，类型只用 `feat` / `fix` / `docs` / `chore` / `test` / `refactor`。分支名由 sandpipe 自动生成，不另做约定。
+- 正文用 `- ` 列要点：关键决定、改动的文件、验证结果（typecheck、跑过的测试文件、build）。
+- 新增 ADR 时文件名沿用 `docs/adr/NNNN-<英文短语>.md` 递增编号；被取代的 ADR 在开头加「部分被取代」引用块（参照 ADR 0002）。
