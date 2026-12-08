@@ -10,11 +10,18 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import type { Marketplace } from "./marketplace";
 import { createMarketplace } from "./marketplace";
+import type { PaymentGateway } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
-function setup(options?: { serviceFeePolicy?: (price: Cents) => Cents }) {
+function setup(options?: {
+  serviceFeePolicy?: (price: Cents) => Cents;
+  dueRules?: Array<(now: Date) => Promise<void>>;
+  /** 覆盖支付网关（如让某一次 payout 失败）；断言用调用方自建的实例。 */
+  payments?: PaymentGateway;
+}) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
@@ -23,11 +30,12 @@ function setup(options?: { serviceFeePolicy?: (price: Cents) => Cents }) {
   const marketplace = createMarketplace({
     clock,
     repo,
-    payments,
+    payments: options?.payments ?? payments,
     notifier,
     translator: new FakeTranslator(),
     photos,
     serviceFeePolicy: options?.serviceFeePolicy ?? (() => 0),
+    dueRules: options?.dueRules ?? [],
   });
   return { clock, repo, payments, notifier, photos, marketplace };
 }
@@ -526,5 +534,228 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     );
     const entries = await marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+  });
+});
+
+describe("advanceToNow / runPayout", () => {
+  it("advanceToNow 按注册顺序执行到期规则，拿到的是假时钟的当前时间", async () => {
+    const order: string[] = [];
+    const received: Date[] = [];
+    const { marketplace } = setup({
+      dueRules: [
+        async (now) => {
+          order.push("rule-1");
+          received.push(now);
+        },
+        async (now) => {
+          order.push("rule-2");
+          received.push(now);
+        },
+      ],
+    });
+
+    await marketplace.advanceToNow();
+
+    expect(order).toEqual(["rule-1", "rule-2"]);
+    expect(received).toEqual([NOW, NOW]);
+  });
+
+  it("注册表为空时 advanceToNow 记录推进时间：时钟回拨后抛错", async () => {
+    const { marketplace, clock } = setup();
+
+    await marketplace.advanceToNow();
+    clock.advance(-1);
+
+    await expect(marketplace.advanceToNow()).rejects.toThrow(
+      /clock moved backwards/,
+    );
+  });
+
+  it("时钟不动时重复调用 advanceToNow 幂等：规则不再执行", async () => {
+    let calls = 0;
+    const { marketplace } = setup({
+      dueRules: [
+        async () => {
+          calls += 1;
+        },
+      ],
+    });
+
+    await marketplace.advanceToNow();
+    await marketplace.advanceToNow();
+
+    expect(calls).toBe(1);
+  });
+
+  it("时钟前进后再次 advanceToNow：规则按新时间再次执行", async () => {
+    const received: Date[] = [];
+    const minute = 60 * 1000;
+    const { marketplace, clock } = setup({
+      dueRules: [
+        async (now) => {
+          received.push(now);
+        },
+      ],
+    });
+
+    await marketplace.advanceToNow();
+    clock.advance(minute);
+    await marketplace.advanceToNow();
+
+    expect(received.map((d) => d.getTime())).toEqual([
+      NOW.getTime(),
+      NOW.getTime() + minute,
+    ]);
+  });
+
+  /** 在传入的 marketplace 上把一个 Job 从发布推进到 Acceptance。 */
+  async function acceptedJob(
+    marketplace: Marketplace,
+    requesterId: string,
+    workerId: string,
+  ) {
+    const job = await marketplace.publishJob(publishInput(requesterId));
+    const assignment = await marketplace.grab(workerId, job.id);
+    await marketplace.checkIn(workerId, assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence(workerId, assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.accept(requesterId, assignment.id);
+    return job;
+  }
+
+  it("runPayout 汇总这次之前的 Acceptance 应付，之后的计入下一次；listPayouts 可查时间与金额", async () => {
+    const hour = 60 * 60 * 1000;
+    const { marketplace, payments, clock } = setup();
+    // w1 接两个 Job，都 Acceptance：按 Worker 汇总成一笔
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w1");
+
+    const first = await marketplace.runPayout("op-1");
+
+    expect(first.operatorId).toBe("op-1");
+    expect(first.at).toEqual(NOW);
+    // 两次发布产生 charge-1、charge-2，所以第一笔 payout 引用是 payout-3
+    expect(first.lines).toEqual([
+      { workerId: "w1", amount: 20_000, reference: "payout-3" },
+    ]);
+
+    clock.advance(hour);
+    await acceptedJob(marketplace, "r3", "w2");
+
+    const second = await marketplace.runPayout("op-2");
+
+    expect(second.operatorId).toBe("op-2");
+    expect(second.at.getTime()).toBe(NOW.getTime() + hour);
+    expect(second.lines).toEqual([
+      { workerId: "w2", amount: 10_000, reference: "payout-5" },
+    ]);
+
+    const payouts = await marketplace.listPayouts();
+    expect(payouts.map((p) => p.at)).toEqual([NOW, new Date(NOW.getTime() + hour)]);
+    expect(payouts.map((p) => p.operatorId)).toEqual(["op-1", "op-2"]);
+
+    // 网关按 Worker 各转一笔，金额是汇总后的
+    expect(payments.payouts).toEqual([
+      { workerId: "w1", amount: 20_000 },
+      { workerId: "w2", amount: 10_000 },
+    ]);
+  });
+
+  it("完整路径（发布 → Grab → Check-in → Completion Evidence → Acceptance → Payout）后账本收支平衡", async () => {
+    const { marketplace } = setup({
+      serviceFeePolicy: (price) => price / 10,
+    });
+    const job = await acceptedJob(marketplace, "r1", "w1");
+
+    await marketplace.runPayout("op-1");
+
+    const accountBalances = balances(await marketplace.getLedger());
+    // 复式账本：所有账户余额之和恒为 0
+    let sum = 0;
+    for (const amount of accountBalances.values()) {
+      sum += amount;
+    }
+    expect(sum).toBe(0);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("PAYABLE:w1")).toBe(0);
+    expect(accountBalances.get("PAIDOUT:w1")).toBe(10_000);
+    expect(accountBalances.get("FEE")).toBe(1_000);
+    expect(accountBalances.get("REQUESTER:r1")).toBe(-11_000);
+  });
+
+  it("没有应付时 runPayout 也记一条空 Payout，不调网关", async () => {
+    const { marketplace, payments } = setup();
+
+    const payout = await marketplace.runPayout("op-1");
+
+    expect(payout.lines).toEqual([]);
+    expect(payout.operatorId).toBe("op-1");
+    expect(payments.payouts).toEqual([]);
+    expect(await marketplace.listPayouts()).toHaveLength(1);
+  });
+
+  it("operatorId 为空时抛错，不保存 Payout", async () => {
+    const { marketplace } = setup();
+
+    await expect(marketplace.runPayout("")).rejects.toThrow(/operator id/);
+
+    expect(await marketplace.listPayouts()).toEqual([]);
+  });
+
+  it("网关中途失败：已转账的 Worker 已记账，Payout 记录不保存", async () => {
+    const underlying = new FakePaymentGateway();
+    let payoutCalls = 0;
+    const { marketplace } = setup({
+      payments: {
+        charge: (requesterId, amount) => underlying.charge(requesterId, amount),
+        payout: (workerId, amount) => {
+          payoutCalls += 1;
+          if (payoutCalls === 2) {
+            // 第二位 Worker（按 workerId 排序在后）转账失败
+            return Promise.reject(new Error("payment gateway payout failed"));
+          }
+          return underlying.payout(workerId, amount);
+        },
+      },
+    });
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+
+    await expect(marketplace.runPayout("op-1")).rejects.toThrow(
+      /payment gateway payout failed/,
+    );
+
+    // w1 已转账也已记账；w2 没转账也没记账，应付留给下一次
+    expect(underlying.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
+    const accountBalances = balances(await marketplace.getLedger());
+    expect(accountBalances.get("PAYABLE:w1")).toBe(0);
+    expect(accountBalances.get("PAIDOUT:w1")).toBe(10_000);
+    expect(accountBalances.get("PAYABLE:w2")).toBe(10_000);
+    expect(accountBalances.get("PAIDOUT:w2")).toBeUndefined();
+    expect(await marketplace.listPayouts()).toEqual([]);
+  });
+
+  it("并发 runPayout（Promise.all）串行执行：只转一次账，另一次是空 Payout", async () => {
+    const { marketplace, payments } = setup();
+    await acceptedJob(marketplace, "r1", "w1");
+
+    await Promise.all([
+      marketplace.runPayout("op-1"),
+      marketplace.runPayout("op-2"),
+    ]);
+
+    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
+    const payouts = await marketplace.listPayouts();
+    expect(payouts).toHaveLength(2);
+    // 一次拿到全部应付，另一次为空；不依赖哪次先返回
+    expect(payouts.map((p) => p.lines.map((l) => l.amount)).sort()).toEqual([
+      [],
+      [10_000],
+    ]);
+    expect(balances(await marketplace.getLedger()).get("PAYABLE:w1")).toBe(0);
   });
 });
