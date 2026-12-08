@@ -35,6 +35,11 @@ export default defineProject({
       // 测试依赖外部服务（数据库、缓存、对象存储）时，在这里给每张票独立的库名 / 前缀（加 runId）。
       SANDCASTLE_RUN_ID: runId,
     }),
+    // 测试用 PostgreSQL（#6）：sandpipe 在 Podman 里起一个共享容器，每张票建独立的库和账号，
+    // 连接串注入为 DATABASE_URL。镜像与本地开发（Apple container）一致。沙箱网络仍是 internal。
+    services: {
+      postgres: { image: "docker.io/pgvector/pgvector:pg17-trixie", mode: "shared" },
+    },
     // cleanup: async (runId) => { /* 关沙箱后删掉这张票的测试库 */ },
   },
 
