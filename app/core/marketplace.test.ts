@@ -17,16 +17,17 @@ function setup(options?: { serviceFeePolicy?: (price: Cents) => Cents }) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
+  const notifier = new FakeNotifier();
   const marketplace = createMarketplace({
     clock,
     repo,
     payments,
-    notifier: new FakeNotifier(),
+    notifier,
     translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     serviceFeePolicy: options?.serviceFeePolicy ?? (() => 0),
   });
-  return { clock, repo, payments, marketplace };
+  return { clock, repo, payments, notifier, marketplace };
 }
 
 function validTimeWindow() {
@@ -184,5 +185,85 @@ describe("publishJob", () => {
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
+  });
+});
+
+/** 把 Promise 的成功 / 失败都变成值，供 Promise.all 里同时观察两次 Grab 的结果。 */
+function capture<T>(
+  p: Promise<T>,
+): Promise<
+  { ok: true; value: T } | { ok: false; error: unknown }
+> {
+  return p.then(
+    (value) => ({ ok: true as const, value }),
+    (error) => ({ ok: false as const, error }),
+  );
+}
+
+describe("listOpenJobs / grab", () => {
+  function publishInput(requesterId: string) {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+    };
+  }
+
+  it("listOpenJobs 列出已发布的 open Job", async () => {
+    const { marketplace } = setup();
+    const a = await marketplace.publishJob(publishInput("r1"));
+    const b = await marketplace.publishJob(publishInput("r2"));
+
+    const open = await marketplace.listOpenJobs();
+    expect(open).toHaveLength(2);
+    expect(open.map((j) => j.id).sort()).toEqual([a.id, b.id].sort());
+  });
+
+  it("两个 Worker 并发 Grab 同一 Job（Promise.all）只有一人成功", async () => {
+    const { marketplace } = setup();
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+    });
+
+    const [first, second] = await Promise.all([
+      capture(marketplace.grab("w1", job.id)),
+      capture(marketplace.grab("w2", job.id)),
+    ]);
+
+    if (!first.ok || second.ok) {
+      throw new Error("expected exactly one grab to succeed");
+    }
+    expect(first.value.workerId).toBe("w1");
+    expect(second.error).toBeInstanceOf(Error);
+    expect((second.error as Error).message).toMatch(/no longer open/);
+  });
+
+  it("Grab 成功后 Job 不再出现在 listOpenJobs，getAssignment 查到成功者的 Assignment", async () => {
+    const { marketplace, notifier } = setup();
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+    });
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    const found = await marketplace.getAssignment(assignment.id);
+    expect(found?.status).toBe("grabbed");
+    expect(found?.workerId).toBe("w1");
+    expect(found?.jobId).toBe(job.id);
+    expect(notifier.notifications).toEqual([
+      { userId: "r1", message: expect.stringContaining(job.id) },
+    ]);
   });
 });

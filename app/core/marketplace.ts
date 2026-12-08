@@ -2,6 +2,7 @@ import type { LedgerEntry } from "./ledger";
 import { assertCents } from "./money";
 import type { Cents } from "./money";
 import type {
+  Assignment,
   Clock,
   Job,
   LocalizedText,
@@ -50,11 +51,16 @@ export interface Marketplace {
   /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
   publishJob(input: PublishJobInput): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
+  /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
+  listOpenJobs(): Promise<Job[]>;
+  /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
+  grab(workerId: string, jobId: string): Promise<Assignment>;
+  getAssignment(id: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
-  const { clock, repo, payments, serviceFeePolicy } = deps;
+  const { clock, repo, payments, notifier, serviceFeePolicy } = deps;
 
   return {
     async publishJob(input) {
@@ -106,6 +112,27 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     getJob(id) {
       return repo.getJob(id);
+    },
+
+    async listOpenJobs() {
+      const jobs = await repo.listJobs();
+      return jobs.filter((job) => job.status === "open");
+    },
+
+    async grab(workerId, jobId) {
+      const assignment = await repo.claimJob(jobId, workerId, clock.now());
+      if (assignment === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      notifier.notify(
+        assignment.requesterId,
+        `worker ${workerId} grabbed job ${jobId}`,
+      );
+      return assignment;
+    },
+
+    getAssignment(id) {
+      return repo.getAssignment(id);
     },
 
     getLedger() {
