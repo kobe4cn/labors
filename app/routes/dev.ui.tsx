@@ -29,6 +29,38 @@ const BADGE_STATUSES: BadgeStatus[] = [
 
 const ROLE_OPTIONS = ["requester", "worker", "operator"] as const;
 
+// 展示的图标按固定顺序列出：不能用 Object.entries(icons) —— SSR 与浏览器两侧
+// 模块命名空间键的迭代顺序不一致，会造成 hydration mismatch。
+const SHOW_ICONS = [
+  "CircleDot",
+  "Hand",
+  "MapPinCheck",
+  "Camera",
+  "CheckCircle",
+  "Banknote",
+  "XCircle",
+  "Loader",
+  "ChevronDown",
+  "X",
+  "Info",
+  "AlertTriangle",
+  "Briefcase",
+  "ClipboardList",
+  "Wallet",
+  "User",
+  "Plus",
+  "Star",
+  "Receipt",
+  "LayoutDashboard",
+  "Scale",
+  "ShieldCheck",
+  "Settings",
+  "Users",
+  "Bell",
+  "Globe",
+  "Menu",
+] as const satisfies ReadonlyArray<keyof typeof icons>;
+
 export async function loader({ request }: Route.LoaderArgs) {
   requireDev();
 
@@ -129,17 +161,20 @@ export default function DevUi({ loaderData }: Route.ComponentProps) {
       <Section title={t(lang, "common.devUi.section.icons")}>
         <div className="flex flex-wrap gap-x-6 gap-y-3">
           {/* 名字是代码标识符，不属于界面文案，不进字典。 */}
-          {Object.entries(icons).map(([name, Icon]) => (
-            <div
-              key={name}
-              className="flex w-20 flex-col items-center gap-1.5"
-            >
-              <Icon size={20} />
-              <span className="font-mono text-xs text-muted-foreground">
-                {name}
-              </span>
-            </div>
-          ))}
+          {SHOW_ICONS.map((name) => {
+            const Icon = icons[name];
+            return (
+              <div
+                key={name}
+                className="flex w-20 flex-col items-center gap-1.5"
+              >
+                <Icon size={20} />
+                <span className="font-mono text-xs text-muted-foreground">
+                  {name}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </Section>
 
