@@ -35,6 +35,8 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 样式用 Tailwind 工具类，不另加 CSS 框架。
 - 界面多语言：首期支持英文、简体中文、繁体中文，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按统一译名表翻译（如 Grab →「抢单」），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文，繁体中文后补。
 - 数据库：PostgreSQL，ORM 用 Drizzle（见 ADR 0005）。业务代码只依赖 Repository 接口，Drizzle 只出现在 PostgreSQL 适配器和迁移里。
+- 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
+- 沙箱网络是 internal，连不到宿主机上的 Apple container。门槛（typecheck / test / build）不能依赖任何外部中间件：业务测试用内存 fake。需要真实 PostgreSQL 的集成测试另外处理，方案在 #6 定。
 
 ## 领域与文档
 
