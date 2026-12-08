@@ -35,7 +35,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     devUser: import.meta.env.PROD ? null : user,
     devUsers: import.meta.env.PROD ? [] : DEV_USERS,
   };
-};
+}
 
 // 开发切换器条：用户 + 语言，POST 到 /dev/session 后由 cookie 记住。
 // 仅是开发工具，不是登录（#5 决定 4）。
