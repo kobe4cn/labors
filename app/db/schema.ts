@@ -1,0 +1,97 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  bigserial,
+  check,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+} from "drizzle-orm/pg-core";
+
+import type {
+  AssignmentStatus,
+  CompletionEvidence,
+  JobStatus,
+  LocalizedText,
+  PayoutLine,
+  Variation,
+} from "../core/ports";
+
+/**
+ * Marketplace Core 实体的 PostgreSQL 表结构（ADR 0005：Drizzle 只出现在
+ * app/db/ 与迁移里）。列与 app/core/ports.ts、app/core/ledger.ts 的类型一一对应：
+ * - `id` 一律 text 主键：Repository 的 id 是任意字符串（测试会用 "missing"
+ *   这类非 uuid 的值查询），用 uuid 列会直接报语法错。
+ * - 每张表带 `seq` bigserial 唯一列：内存 fake 按插入顺序返回，
+ *   适配器用 `ORDER BY seq` 对齐行为。
+ * - 金额用 bigint（mode: "number"，即 Cents 的分）。
+ * - 时间用带时区的 timestamp（mode: "date"，映射为 Date）。
+ * - 账本只追加的强制不在表结构里，见迁移 0001 的触发器。
+ */
+
+const cents = (name: string) => bigint(name, { mode: "number" }).notNull();
+const at = (name: string) =>
+  timestamp(name, { withTimezone: true, mode: "date" }).notNull();
+
+export const jobs = pgTable("jobs", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  requesterId: text("requester_id").notNull(),
+  title: text("title").notNull(),
+  description: jsonb("description").$type<LocalizedText>().notNull(),
+  /** Job 价格（Worker 到手），不含 Service Fee（ADR 0004 价格透明）。 */
+  price: cents("price"),
+  timeWindowStart: at("time_window_start"),
+  timeWindowEnd: at("time_window_end"),
+  status: text("status").$type<JobStatus>().notNull(),
+  publishedAt: at("published_at"),
+});
+
+export const assignments = pgTable("assignments", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  /** 一个 Job 只有一个 Assignment（Grab 后 Job 即被占用）。 */
+  jobId: text("job_id").notNull().unique(),
+  workerId: text("worker_id").notNull(),
+  requesterId: text("requester_id").notNull(),
+  status: text("status").$type<AssignmentStatus>().notNull(),
+  grabbedAt: at("grabbed_at"),
+  checkedInAt: timestamp("checked_in_at", { withTimezone: true, mode: "date" }),
+  beforePhotoRef: text("before_photo_ref"),
+  evidence: jsonb("evidence").$type<CompletionEvidence>(),
+  /** 本期恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
+  variations: jsonb("variations").$type<Variation[]>().notNull().default([]),
+  acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
+});
+
+export const ledgerEntries = pgTable("ledger_entries", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  at: at("at"),
+  /** 账户名（`REQUESTER:<id>`、`SECURED:<jobId>`、`FEE`、`PAYABLE:<id>`、`PAIDOUT:<id>`），见 app/core/ledger.ts。 */
+  fromAccount: text("from_account").notNull(),
+  toAccount: text("to_account").notNull(),
+  amount: cents("amount"),
+  jobId: text("job_id"),
+  memo: text("memo").notNull(),
+});
+
+export const payouts = pgTable("payouts", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  at: at("at"),
+  operatorId: text("operator_id").notNull(),
+  lines: jsonb("lines").$type<PayoutLine[]>().notNull(),
+});
+
+export const systemState = pgTable(
+  "system_state",
+  {
+    id: integer("id").primaryKey(),
+    lastAdvancedAt: at("last_advanced_at"),
+  },
+  // 全表只有一行：id 固定为 1。
+  (table) => [check("system_state_singleton", sql`${table.id} = 1`)],
+);

@@ -1,0 +1,30 @@
+import type { Pool } from "pg";
+import { describe } from "vitest";
+
+/**
+ * PostgreSQL 测试的共用 helper（后续子票的适配器测试也用）。
+ * 连接串只从 DATABASE_URL 读：沙箱由 sandpipe 注入，本地从 .env 读，
+ * 不写死地址（ADR 0005、#6 的决定）。
+ */
+
+export function pgTestUrl(): string | undefined {
+  return process.env.DATABASE_URL;
+}
+
+if (!pgTestUrl()) {
+  // 每个测试文件只加载一次本模块，提示只会打一行。
+  console.warn("DATABASE_URL 未设置，跳过 PostgreSQL 测试");
+}
+
+/** 有 PostgreSQL 时才跑的 describe；没设 DATABASE_URL 时整组跳过。 */
+export const describePg = describe.skipIf(!pgTestUrl());
+
+/**
+ * 清空所有表（迁移先跑过）。对账本用全表清空：它不走按行移除的路径，
+ * 不会触发 0001 迁移加的只插入触发器。
+ */
+export async function truncateAll(pool: Pool): Promise<void> {
+  await pool.query(
+    "TRUNCATE jobs, assignments, ledger_entries, payouts, system_state RESTART IDENTITY",
+  );
+}
