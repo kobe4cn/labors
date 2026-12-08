@@ -51,16 +51,35 @@ describe("balances", () => {
   });
 });
 
-describe("Repository 账本只追加", () => {
-  it("Repository 接口不提供 update / delete 方法", () => {
+describe("Repository", () => {
+  it("账本只追加（不提供 update / delete），Job 状态用 updateJob 普通更新", async () => {
     const repo: Repository = new InMemoryRepository();
 
     // @ts-expect-error 账本只追加：Repository 不提供 updateLedgerEntry
     repo.updateLedgerEntry;
     // @ts-expect-error 账本只追加：Repository 不提供 deleteLedgerEntry
     repo.deleteLedgerEntry;
-    // @ts-expect-error Repository 不提供 updateJob（状态流转走追加）
-    repo.updateJob;
+
+    const job = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-12-08T08:00:00.000Z"),
+    });
+
+    const updated = await repo.updateJob({ ...job, title: "Move two fridges" });
+    expect(updated.title).toBe("Move two fridges");
+    expect((await repo.getJob(job.id))?.title).toBe("Move two fridges");
+
+    await expect(repo.updateJob({ ...job, id: "missing" })).rejects.toThrow(
+      /not found/,
+    );
 
     expect(repo).toBeTruthy();
   });

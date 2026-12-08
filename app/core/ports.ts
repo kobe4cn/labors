@@ -45,7 +45,27 @@ export interface TimeWindow {
   end: Date;
 }
 
-export type JobStatus = "open";
+export type JobStatus = "open" | "grabbed";
+
+/**
+ * Assignment 的状态流转（GLOSSARY：Assignment）。
+ * Check-in、Completion Evidence、Acceptance 由后续票实现。
+ */
+export type AssignmentStatus =
+  | "grabbed"
+  | "checkedIn"
+  | "evidenceSubmitted"
+  | "accepted";
+
+/** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */
+export interface Assignment {
+  id: string;
+  jobId: string;
+  workerId: string;
+  requesterId: string;
+  status: AssignmentStatus;
+  grabbedAt: Date;
+}
 
 export interface Job {
   id: string;
@@ -63,14 +83,28 @@ export interface Job {
 export type NewJob = Omit<Job, "id">;
 
 /**
- * 持久化仓库。只追加、不修改：账本没有 update / delete，
- * Job 状态流转由后续票以追加事件或新版本行的形式实现。
+ * 持久化仓库。账本只追加：没有 update / delete；
+ * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证。
  * 方法一律 async：#6 会写 PostgreSQL 适配器。
  */
 export interface Repository {
   saveJob(job: NewJob): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
   listJobs(): Promise<Job[]>;
+  /** 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。 */
+  updateJob(job: Job): Promise<Job>;
+  /**
+   * 原子 Grab（ADR 0005）：只有 Job 仍为 open 时才置为 grabbed
+   * 并建出 Assignment 返回；否则返回 undefined。
+   * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
+   */
+  claimJob(
+    jobId: string,
+    workerId: string,
+    at: Date,
+  ): Promise<Assignment | undefined>;
+  getAssignment(id: string): Promise<Assignment | undefined>;
+  listAssignments(): Promise<Assignment[]>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
 }

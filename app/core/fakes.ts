@@ -1,6 +1,7 @@
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import type {
+  Assignment,
   Clock,
   Job,
   NewJob,
@@ -38,23 +39,84 @@ export class FakeClock implements Clock {
   }
 }
 
+/** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
+function copyJob(job: Job): Job {
+  return {
+    ...job,
+    description: { ...job.description },
+    timeWindow: {
+      start: new Date(job.timeWindow.start),
+      end: new Date(job.timeWindow.end),
+    },
+    publishedAt: new Date(job.publishedAt),
+  };
+}
+
+function copyAssignment(assignment: Assignment): Assignment {
+  return { ...assignment, grabbedAt: new Date(assignment.grabbedAt) };
+}
+
 /** 全内存 Repository：保存顺序即列表顺序。 */
 export class InMemoryRepository implements Repository {
   private readonly jobs = new Map<string, Job>();
+  private readonly assignments: Assignment[] = [];
   private readonly ledger: LedgerEntry[] = [];
 
   async saveJob(job: NewJob): Promise<Job> {
     const saved: Job = { ...job, id: crypto.randomUUID() };
-    this.jobs.set(saved.id, saved);
-    return saved;
+    this.jobs.set(saved.id, copyJob(saved));
+    return copyJob(saved);
   }
 
   async getJob(id: string): Promise<Job | undefined> {
-    return this.jobs.get(id);
+    const job = this.jobs.get(id);
+    return job === undefined ? undefined : copyJob(job);
   }
 
   async listJobs(): Promise<Job[]> {
-    return [...this.jobs.values()];
+    return [...this.jobs.values()].map(copyJob);
+  }
+
+  async updateJob(job: Job): Promise<Job> {
+    if (!this.jobs.has(job.id)) {
+      throw new Error(`job ${job.id} not found`);
+    }
+    const stored = copyJob(job);
+    this.jobs.set(job.id, stored);
+    return copyJob(stored);
+  }
+
+  async claimJob(
+    jobId: string,
+    workerId: string,
+    at: Date,
+  ): Promise<Assignment | undefined> {
+    const job = this.jobs.get(jobId);
+    if (job === undefined || job.status !== "open") {
+      return undefined;
+    }
+    // 检查与置位之间不能 await（Grab 必须原子，ADR 0005）：
+    // 同步段内完成，并发的第二次 claim 会看到 grabbed 而失败。
+    this.jobs.set(jobId, { ...copyJob(job), status: "grabbed" });
+    const assignment: Assignment = {
+      id: crypto.randomUUID(),
+      jobId,
+      workerId,
+      requesterId: job.requesterId,
+      status: "grabbed",
+      grabbedAt: new Date(at),
+    };
+    this.assignments.push(assignment);
+    return copyAssignment(assignment);
+  }
+
+  async getAssignment(id: string): Promise<Assignment | undefined> {
+    const assignment = this.assignments.find((a) => a.id === id);
+    return assignment === undefined ? undefined : copyAssignment(assignment);
+  }
+
+  async listAssignments(): Promise<Assignment[]> {
+    return this.assignments.map(copyAssignment);
   }
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
