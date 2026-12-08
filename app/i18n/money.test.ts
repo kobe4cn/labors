@@ -11,8 +11,14 @@ describe("formatNzd", () => {
     expect(formatNzd(12050, "zh-CN")).toContain("120.50");
   });
 
-  it("带货币符号（en-NZ 本地符号是 $）", () => {
-    expect(formatNzd(9900, "en")).toBe("$99.00");
+  it("所有语言统一用 NZ$ 前缀", () => {
+    expect(formatNzd(9900, "en")).toBe("NZ$99.00");
+    expect(formatNzd(9900, "zh-CN")).toBe("NZ$99.00");
+  });
+
+  it("千分位与负数", () => {
+    expect(formatNzd(123400, "en")).toBe("NZ$1,234.00");
+    expect(formatNzd(-500, "en")).toBe("-NZ$5.00");
   });
 });
 
