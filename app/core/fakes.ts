@@ -104,7 +104,7 @@ export class InMemoryRepository implements Repository {
       workerId,
       requesterId: job.requesterId,
       status: "grabbed",
-      grabbedAt: at,
+      grabbedAt: new Date(at),
     };
     this.assignments.push(assignment);
     return copyAssignment(assignment);

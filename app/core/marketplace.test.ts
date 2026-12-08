@@ -259,13 +259,7 @@ describe("listOpenJobs / grab", () => {
 
   it("两个 Worker 并发 Grab 同一 Job（Promise.all）只有一人成功", async () => {
     const { marketplace } = setup();
-    const job = await marketplace.publishJob({
-      requesterId: "r1",
-      title: "Move a fridge",
-      description: { text: "Fridge move", lang: "en" },
-      price: 10_000,
-      timeWindow: validTimeWindow(),
-    });
+    const job = await marketplace.publishJob(publishInput("r1"));
 
     const [first, second] = await Promise.all([
       capture(marketplace.grab("w1", job.id)),
@@ -277,18 +271,12 @@ describe("listOpenJobs / grab", () => {
     }
     expect(first.value.workerId).toBe("w1");
     expect(second.error).toBeInstanceOf(Error);
-    expect((second.error as Error).message).toMatch(/no longer open/);
+    expect(second.error).toMatchObject({ message: expect.stringMatching(/no longer open/) });
   });
 
   it("Grab 成功后 Job 不再出现在 listOpenJobs，getAssignment 查到成功者的 Assignment", async () => {
     const { marketplace, notifier } = setup();
-    const job = await marketplace.publishJob({
-      requesterId: "r1",
-      title: "Move a fridge",
-      description: { text: "Fridge move", lang: "en" },
-      price: 10_000,
-      timeWindow: validTimeWindow(),
-    });
+    const job = await marketplace.publishJob(publishInput("r1"));
 
     const assignment = await marketplace.grab("w1", job.id);
 
