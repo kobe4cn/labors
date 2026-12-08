@@ -75,6 +75,9 @@ describe("RequesterShell responsive", () => {
     expect(html).toContain("bg-primary");
     expect(html).toContain('aria-label="Account menu"');
     expect(html).toContain("Post a job");
+    // 手机宽度（md 以下）顶栏不显示发布按钮：max-md:hidden 是 variant 类，
+    // 能压过 Button 基础 display 类；直接传 hidden 会被 inline-flex 盖住不生效。
+    expect(html).toContain("max-md:hidden");
   });
 
   it("内容区最大宽度 1200px 居中", () => {
@@ -95,5 +98,9 @@ describe("RequesterShell layout=mobile", () => {
     // 强制手机布局不带 md: 响应式类（预览框宽度触发不了断点）。
     expect(html).not.toContain("md:flex");
     expect(html).not.toContain("md:hidden");
+  });
+
+  it("强制手机布局：顶栏不输出「发布工单」按钮（发布行动由底栏「发布」承担）", () => {
+    expect(renderShell("mobile")).not.toContain("Post a job");
   });
 });

@@ -74,11 +74,15 @@ export function RequesterShell({
           </nav>
         )}
         <div className="ml-auto flex items-center gap-2">
-          {/* 「发布工单」是 Requester 的主要行动，PC 顶栏常驻（手机由底栏「发布」承担）。 */}
-          <Button className={forceMobile ? "hidden" : "hidden md:inline-flex"}>
-            <Plus size={20} />
-            {postJobLabel}
-          </Button>
+          {/* 「发布工单」是 Requester 的主要行动，PC 顶栏常驻（手机由底栏「发布」承担）。
+              隐藏只能用 max-md:hidden 这类 variant 类：直接传 hidden 会输在同一层级，
+              被 Button 基础类里的 inline-flex 按样式表顺序盖住，实际不会隐藏。 */}
+          {!forceMobile && (
+            <Button className="max-md:hidden">
+              <Plus size={20} />
+              {postJobLabel}
+            </Button>
+          )}
           <button
             type="button"
             aria-label={userMenuLabel}
