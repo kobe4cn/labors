@@ -4,10 +4,12 @@ import type { Cents } from "./money";
 import type {
   Clock,
   Job,
+  LocalizedText,
   Notifier,
   PaymentGateway,
   PhotoStore,
   Repository,
+  TimeWindow,
   Translator,
 } from "./ports";
 
@@ -21,10 +23,10 @@ export interface PublishJobInput {
   requesterId: string;
   title: string;
   /** 用户内容：保存原文和原文语言。 */
-  description: { text: string; lang: string };
+  description: LocalizedText;
   /** Job 价格（Worker 到手），不含 Service Fee。 */
   price: Cents;
-  timeWindow: { start: Date; end: Date };
+  timeWindow: TimeWindow;
 }
 
 export interface MarketplaceDeps {

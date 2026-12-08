@@ -38,7 +38,7 @@ function validTimeWindow() {
 
 describe("publishJob", () => {
   it("账本分开记下 Secured Amount（= Job 价格）与 Service Fee 两笔", async () => {
-    const { repo, payments, marketplace } = setup({
+    const { payments, marketplace } = setup({
       serviceFeePolicy: (price) => Math.floor(price * 0.1),
     });
 
