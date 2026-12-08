@@ -8,7 +8,8 @@ import type { Cents } from "./money";
  * - `REQUESTER:<userId>`：Requester 已付出的钱
  * - `SECURED:<jobId>`：平台托管、锁定给某个 Job 的 Secured Amount
  * - `FEE`：平台收取的 Service Fee
- * - `PAYABLE:<workerId>` / `PAIDOUT:<workerId>`：后续票引入
+ * - `PAYABLE:<workerId>`：Worker 应付，Acceptance 时由 `SECURED:<jobId>` 全额转入（不扣 Retention，ADR 0004）
+ * - `PAIDOUT:<workerId>`：Payout（按周汇总转账）时引入，见 #38
  *
  * 账本只追加：Repository 不提供 update / delete。
  */

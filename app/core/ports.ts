@@ -48,14 +48,28 @@ export interface TimeWindow {
 export type JobStatus = "open" | "grabbed";
 
 /**
- * Assignment 的状态流转（GLOSSARY：Assignment）。
- * Check-in、Completion Evidence、Acceptance 由后续票实现。
+ * Assignment 的状态流转（GLOSSARY：Assignment）：
+ * grabbed → checkedIn（Check-in）→ evidenceSubmitted（Completion Evidence）
+ * → accepted（Acceptance），只进不退。
  */
 export type AssignmentStatus =
   | "grabbed"
   | "checkedIn"
   | "evidenceSubmitted"
   | "accepted";
+
+/** 发布后追加金额的申请（GLOSSARY：Variation）；提出与审批在 #18。 */
+export interface Variation {
+  amount: Cents;
+  status: "pending" | "approved" | "rejected";
+}
+
+/** Worker 提交的完工证据（GLOSSARY：Completion Evidence）。 */
+export interface CompletionEvidence {
+  photoRefs: string[];
+  note: LocalizedText;
+  submittedAt: Date;
+}
 
 /** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */
 export interface Assignment {
@@ -65,6 +79,13 @@ export interface Assignment {
   requesterId: string;
   status: AssignmentStatus;
   grabbedAt: Date;
+  /** Check-in 时刻与 Before Photo 引用；Check-in 定位是隐私数据，归 #40。 */
+  checkedInAt?: Date;
+  beforePhotoRef?: string;
+  evidence?: CompletionEvidence;
+  /** 本票恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
+  variations: Variation[];
+  acceptedAt?: Date;
 }
 
 export interface Job {
@@ -84,7 +105,8 @@ export type NewJob = Omit<Job, "id">;
 
 /**
  * 持久化仓库。账本只追加：没有 update / delete；
- * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证。
+ * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证，
+ * Assignment 推进的原子性由 transitionAssignment 的条件更新保证。
  * 方法一律 async：#6 会写 PostgreSQL 适配器。
  */
 export interface Repository {
@@ -104,6 +126,16 @@ export interface Repository {
     at: Date,
   ): Promise<Assignment | undefined>;
   getAssignment(id: string): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Assignment（ADR 0005）：只有存储里该 id 的 Assignment 当前
+   * status === expectedStatus 时才用 next 整体覆盖并返回新值；
+   * 状态已被并发推进或 id 不存在时返回 undefined。
+   * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
+   */
+  transitionAssignment(
+    next: Assignment,
+    expectedStatus: AssignmentStatus,
+  ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { balances } from "./ledger";
 import type { Cents } from "./money";
 import {
   FakeClock,
@@ -18,22 +19,33 @@ function setup(options?: { serviceFeePolicy?: (price: Cents) => Cents }) {
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
   const notifier = new FakeNotifier();
+  const photos = new InMemoryPhotoStore();
   const marketplace = createMarketplace({
     clock,
     repo,
     payments,
     notifier,
     translator: new FakeTranslator(),
-    photos: new InMemoryPhotoStore(),
+    photos,
     serviceFeePolicy: options?.serviceFeePolicy ?? (() => 0),
   });
-  return { clock, repo, payments, notifier, marketplace };
+  return { clock, repo, payments, notifier, photos, marketplace };
 }
 
 function validTimeWindow() {
   return {
     start: new Date("2026-12-09T08:00:00.000Z"),
     end: new Date("2026-12-09T12:00:00.000Z"),
+  };
+}
+
+function publishInput(requesterId: string) {
+  return {
+    requesterId,
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price: 10_000,
+    timeWindow: validTimeWindow(),
   };
 }
 
@@ -237,16 +249,6 @@ function capture<T>(
 }
 
 describe("listOpenJobs / grab", () => {
-  function publishInput(requesterId: string) {
-    return {
-      requesterId,
-      title: "Move a fridge",
-      description: { text: "Fridge move", lang: "en" },
-      price: 10_000,
-      timeWindow: validTimeWindow(),
-    };
-  }
-
   it("listOpenJobs 列出已发布的 open Job", async () => {
     const { marketplace } = setup();
     const a = await marketplace.publishJob(publishInput("r1"));
@@ -289,5 +291,240 @@ describe("listOpenJobs / grab", () => {
     expect(notifier.notifications).toEqual([
       { userId: "r1", message: expect.stringContaining(job.id) },
     ]);
+  });
+});
+
+describe("checkIn / submitCompletionEvidence / accept", () => {
+  /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
+  async function grabbedAssignment() {
+    const ctx = setup();
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    return { ...ctx, job, assignment };
+  }
+
+  /** 发布 → Grab → Check-in → 提交 Completion Evidence（status = evidenceSubmitted）。 */
+  async function submittedAssignment() {
+    const ctx = await grabbedAssignment();
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    return ctx;
+  }
+
+  /** 发布后的账本条数（Secured Amount + Service Fee 两笔）。 */
+  const LEDGER_AFTER_PUBLISH = 2;
+
+  it("正常路径：grabbed → checkedIn → evidenceSubmitted → accepted 逐步推进", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    expect(assignment.status).toBe("grabbed");
+
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.beforePhotoRef).toBe("photo-1");
+    expect(checkedIn.workerId).toBe("w1");
+
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved downstairs.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence).toEqual({
+      photoRefs: ["photo-2", "photo-3"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+      submittedAt: NOW,
+    });
+    expect(submitted.beforePhotoRef).toBe("photo-1");
+
+    const accepted = await marketplace.accept("r1", assignment.id);
+    expect(accepted.status).toBe("accepted");
+    // 之前的字段不被覆盖
+    expect(accepted.beforePhotoRef).toBe("photo-1");
+    expect(accepted.evidence?.note).toEqual({
+      text: "Fridge moved downstairs.",
+      lang: "en",
+    });
+  });
+
+  it("每步的时间戳来自时钟：checkedInAt / submittedAt / acceptedAt 递增", async () => {
+    const { marketplace, clock, assignment } = await grabbedAssignment();
+    const minute = 60 * 1000;
+
+    clock.advance(minute);
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    expect(checkedIn.checkedInAt?.getTime()).toBe(NOW.getTime() + minute);
+
+    clock.advance(minute);
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes"],
+        note: { text: "Done", lang: "en" },
+      },
+    );
+    expect(submitted.evidence?.submittedAt.getTime()).toBe(
+      NOW.getTime() + 2 * minute,
+    );
+
+    clock.advance(minute);
+    const accepted = await marketplace.accept("r1", assignment.id);
+    expect(accepted.acceptedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+  });
+
+  it("跳步被拒：grabbed 时直接 accept，状态不变、不上传照片、不记账", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await expect(marketplace.accept("r1", assignment.id)).rejects.toThrow(
+      /cannot be accepted/,
+    );
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(photos.puts).toEqual([]);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("跳步被拒：grabbed 时提交 Completion Evidence，状态不变、不上传照片", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes"],
+        note: { text: "Done", lang: "en" },
+      }),
+    ).rejects.toThrow(/completion evidence/);
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(photos.puts).toEqual([]);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("跳步被拒：checkedIn 时再 check-in 一次，状态不变", async () => {
+    const ctx = await grabbedAssignment();
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+
+    await expect(
+      ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+        beforePhoto: "another-before-photo",
+      }),
+    ).rejects.toThrow(/cannot be checked in/);
+
+    const stored = await ctx.marketplace.getAssignment(ctx.assignment.id);
+    expect(stored?.status).toBe("checkedIn");
+    // 第二张照片没被上传
+    expect(ctx.photos.puts).toHaveLength(1);
+    expect(await ctx.marketplace.getLedger()).toHaveLength(
+      LEDGER_AFTER_PUBLISH,
+    );
+  });
+
+  it("不是该 Assignment 的 Worker 来 check-in 被拒，状态不变", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await expect(
+      marketplace.checkIn("w2", assignment.id, {
+        beforePhoto: "before-photo-bytes",
+      }),
+    ).rejects.toThrow(/cannot be checked in/);
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(photos.puts).toEqual([]);
+  });
+
+  it("不是该 Job 的 Requester 来 accept 被拒，状态不变、不记账", async () => {
+    const { marketplace, assignment } = await submittedAssignment();
+
+    await expect(marketplace.accept("r2", assignment.id)).rejects.toThrow(
+      /cannot be accepted/,
+    );
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("找不到 Assignment 时抛错", async () => {
+    const { marketplace } = setup();
+    await expect(
+      marketplace.checkIn("w1", "missing", { beforePhoto: "x" }),
+    ).rejects.toThrow(/not found/);
+  });
+
+  it("Acceptance 后 Secured Amount 全额记入 PAYABLE，不扣 Retention、不触发 Payout", async () => {
+    const { marketplace, payments, notifier, job, assignment } =
+      await submittedAssignment();
+
+    const accepted = await marketplace.accept("r1", assignment.id);
+    expect(accepted.status).toBe("accepted");
+
+    const entries = await marketplace.getLedger();
+    const acceptance = entries.filter((e) => e.memo === "Acceptance");
+    expect(acceptance).toHaveLength(1);
+    expect(acceptance[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:w1",
+      amount: 10_000,
+      jobId: job.id,
+      at: accepted.acceptedAt,
+    });
+
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("PAYABLE:w1")).toBe(10_000);
+
+    // Payout 是按周汇总的转账（#38），Acceptance 不触发
+    expect(payments.payouts).toEqual([]);
+    // 通知发给 Worker，账号可查
+    expect(notifier.notifications).toContainEqual({
+      userId: "w1",
+      message: expect.stringContaining(job.id),
+    });
+  });
+
+  it("Job 状态仍是 grabbed：Acceptance 不改 Job", async () => {
+    const { marketplace, job, assignment } = await submittedAssignment();
+
+    await marketplace.accept("r1", assignment.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("并发 accept 两次（Promise.all）只有一次成功，账本只有一条 Acceptance", async () => {
+    const { marketplace, assignment } = await submittedAssignment();
+
+    const [first, second] = await Promise.all([
+      capture(marketplace.accept("r1", assignment.id)),
+      capture(marketplace.accept("r1", assignment.id)),
+    ]);
+
+    if (first.ok === second.ok) {
+      throw new Error("expected exactly one accept to succeed");
+    }
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 });

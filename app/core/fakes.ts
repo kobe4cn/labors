@@ -2,6 +2,7 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import type {
   Assignment,
+  AssignmentStatus,
   Clock,
   Job,
   NewJob,
@@ -53,7 +54,27 @@ function copyJob(job: Job): Job {
 }
 
 function copyAssignment(assignment: Assignment): Assignment {
-  return { ...assignment, grabbedAt: new Date(assignment.grabbedAt) };
+  return {
+    ...assignment,
+    grabbedAt: new Date(assignment.grabbedAt),
+    checkedInAt:
+      assignment.checkedInAt === undefined
+        ? undefined
+        : new Date(assignment.checkedInAt),
+    evidence:
+      assignment.evidence === undefined
+        ? undefined
+        : {
+            photoRefs: [...assignment.evidence.photoRefs],
+            note: { ...assignment.evidence.note },
+            submittedAt: new Date(assignment.evidence.submittedAt),
+          },
+    variations: assignment.variations.map((v) => ({ ...v })),
+    acceptedAt:
+      assignment.acceptedAt === undefined
+        ? undefined
+        : new Date(assignment.acceptedAt),
+  };
 }
 
 /** 全内存 Repository：保存顺序即列表顺序。 */
@@ -105,6 +126,7 @@ export class InMemoryRepository implements Repository {
       requesterId: job.requesterId,
       status: "grabbed",
       grabbedAt: new Date(at),
+      variations: [],
     };
     this.assignments.push(assignment);
     return copyAssignment(assignment);
@@ -113,6 +135,21 @@ export class InMemoryRepository implements Repository {
   async getAssignment(id: string): Promise<Assignment | undefined> {
     const assignment = this.assignments.find((a) => a.id === id);
     return assignment === undefined ? undefined : copyAssignment(assignment);
+  }
+
+  async transitionAssignment(
+    next: Assignment,
+    expectedStatus: AssignmentStatus,
+  ): Promise<Assignment | undefined> {
+    const index = this.assignments.findIndex((a) => a.id === next.id);
+    // 检查与替换之间不能 await（同 claimJob）：并发的第二次
+    // transition 会看到已推进的状态而失败，不会重复记账。
+    if (index === -1 || this.assignments[index].status !== expectedStatus) {
+      return undefined;
+    }
+    const stored = copyAssignment(next);
+    this.assignments[index] = stored;
+    return copyAssignment(stored);
   }
 
   async listAssignments(): Promise<Assignment[]> {
