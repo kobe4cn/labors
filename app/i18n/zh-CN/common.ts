@@ -29,6 +29,8 @@ const zhCN: Record<MessageKey, string> = {
   "common.dev.entry.requester": "发单方页面",
   "common.dev.entry.worker": "工人页面",
   "common.dev.entry.operator": "运营页面",
+  // 界面共用
+  "common.ui.loading": "加载中",
   // 领域术语
   "common.term.job": "工单",
   "common.term.grab": "抢单",

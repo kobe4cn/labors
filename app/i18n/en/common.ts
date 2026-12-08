@@ -27,6 +27,8 @@ export default {
   "common.dev.entry.requester": "Requester page",
   "common.dev.entry.worker": "Worker page",
   "common.dev.entry.operator": "Operator page",
+  // Shared UI
+  "common.ui.loading": "Loading",
   // Domain terms（译名表见 #39 sandcastle:decided）
   "common.term.job": "Job",
   "common.term.grab": "Grab",
