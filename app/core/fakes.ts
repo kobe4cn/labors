@@ -8,8 +8,10 @@ import type {
   NewJob,
   Notifier,
   PaymentGateway,
+  Payout,
   PhotoStore,
   Repository,
+  SystemState,
   Translator,
 } from "./ports";
 
@@ -77,11 +79,21 @@ function copyAssignment(assignment: Assignment): Assignment {
   };
 }
 
+function copyPayout(payout: Payout): Payout {
+  return {
+    ...payout,
+    at: new Date(payout.at),
+    lines: payout.lines.map((line) => ({ ...line })),
+  };
+}
+
 /** 全内存 Repository：保存顺序即列表顺序。 */
 export class InMemoryRepository implements Repository {
   private readonly jobs = new Map<string, Job>();
   private readonly assignments: Assignment[] = [];
   private readonly ledger: LedgerEntry[] = [];
+  private readonly payouts: Payout[] = [];
+  private systemState: SystemState | undefined;
 
   async saveJob(job: NewJob): Promise<Job> {
     const saved: Job = { ...job, id: crypto.randomUUID() };
@@ -164,6 +176,26 @@ export class InMemoryRepository implements Repository {
 
   async listLedgerEntries(): Promise<LedgerEntry[]> {
     return [...this.ledger];
+  }
+
+  async savePayout(payout: Omit<Payout, "id">): Promise<Payout> {
+    const saved = copyPayout({ ...payout, id: crypto.randomUUID() });
+    this.payouts.push(saved);
+    return copyPayout(saved);
+  }
+
+  async listPayouts(): Promise<Payout[]> {
+    return this.payouts.map(copyPayout);
+  }
+
+  async getSystemState(): Promise<SystemState | undefined> {
+    return this.systemState === undefined
+      ? undefined
+      : { lastAdvancedAt: new Date(this.systemState.lastAdvancedAt) };
+  }
+
+  async saveSystemState(state: SystemState): Promise<void> {
+    this.systemState = { lastAdvancedAt: new Date(state.lastAdvancedAt) };
   }
 }
 

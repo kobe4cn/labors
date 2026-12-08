@@ -1,4 +1,5 @@
 import type { LedgerEntry } from "./ledger";
+import { balances } from "./ledger";
 import { assertCents } from "./money";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -9,6 +10,8 @@ import type {
   LocalizedText,
   Notifier,
   PaymentGateway,
+  Payout,
+  PayoutLine,
   PhotoStore,
   Repository,
   TimeWindow,
@@ -43,6 +46,11 @@ export interface MarketplaceDeps {
    * （见 #5 的 sandcastle:decided 评论）。
    */
   serviceFeePolicy: (jobPrice: Cents) => Cents;
+  /**
+   * 到期规则（72 小时自动 Acceptance、Time Window 过期退款等），
+   * advanceToNow 按注册顺序执行；规则由后续票加入。
+   */
+  dueRules?: Array<(now: Date) => Promise<void>>;
 }
 
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
@@ -72,10 +80,61 @@ export interface Marketplace {
   accept(requesterId: string, assignmentId: string): Promise<Assignment>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
+  /**
+   * 推进到当前时间：读取 Clock，按注册顺序执行到期规则，
+   * 全部成功后记录上次推进时间。时钟不动时重复调用幂等，回拨时抛错。
+   */
+  advanceToNow(): Promise<void>;
+  /**
+   * Operator 触发 Payout：触发时刻之前 Acceptance 的应付（PAYABLE 余额）
+   * 按 Worker 汇总转出，之后的计入下一次；没有应付时也记一条空 Payout。
+   */
+  runPayout(operatorId: string): Promise<Payout>;
+  /** 已发生的 Payout 记录（时间、Operator、每位 Worker 的金额）。 */
+  listPayouts(): Promise<Payout[]>;
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   const { clock, repo, payments, notifier, photos, serviceFeePolicy } = deps;
+  const dueRules = deps.dueRules ?? [];
+
+  // runPayout 用 promise 链互斥：并发的下一次等上一次记账完成后
+  // 才读余额快照，读到 0 就只记空 Payout，不会重复转账。
+  let payoutTurn: Promise<unknown> = Promise.resolve();
+
+  /**
+   * 「之前 / 之后 Acceptance」以这次调用读到的余额快照为界，
+   * 不比较账本条目的 at：时钟不动时 Acceptance 与 Payout 的时间戳相同。
+   */
+  async function executePayout(operatorId: string): Promise<Payout> {
+    const at = clock.now();
+    const snapshot = balances(await repo.listLedgerEntries());
+    const workers = [...snapshot.entries()]
+      .filter(
+        ([account, amount]) =>
+          account.startsWith("PAYABLE:") && amount > 0,
+      )
+      .map(([account, amount]) => ({
+        workerId: account.slice("PAYABLE:".length),
+        amount,
+      }))
+      .sort((a, b) => a.workerId.localeCompare(b.workerId));
+
+    const lines: PayoutLine[] = [];
+    for (const { workerId, amount } of workers) {
+      // 先转账后记账：网关中途失败时，已经付过的 Worker 必须已经记账
+      const { reference } = await payments.payout(workerId, amount);
+      await repo.appendLedgerEntry({
+        at: clock.now(),
+        from: `PAYABLE:${workerId}`,
+        to: `PAIDOUT:${workerId}`,
+        amount,
+        memo: "Payout",
+      });
+      lines.push({ workerId, amount, reference });
+    }
+    return repo.savePayout({ at, operatorId, lines });
+  }
 
   return {
     async publishJob(input) {
@@ -234,7 +293,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
       // 状态推进成功后才记账：并发下只有一次 accept 走到这里（ADR 0005）。
       // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
-      // 不调 payments.payout：Payout 是按周汇总的转账（#38）。
+      // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
       const job = await repo.getJob(current.jobId);
       if (job === undefined) {
         throw new Error(`job ${current.jobId} not found`);
@@ -260,6 +319,44 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     getLedger() {
       return repo.listLedgerEntries();
+    },
+
+    async advanceToNow() {
+      const now = clock.now();
+      const state = await repo.getSystemState();
+      if (state !== undefined) {
+        if (now.getTime() < state.lastAdvancedAt.getTime()) {
+          throw new Error(
+            `clock moved backwards: now ${now.toISOString()} is before last advance ${state.lastAdvancedAt.toISOString()}`,
+          );
+        }
+        // 时钟不动：上次已按同一时间跑过规则，直接返回保持幂等
+        if (now.getTime() === state.lastAdvancedAt.getTime()) {
+          return;
+        }
+      }
+      for (const rule of dueRules) {
+        await rule(now);
+      }
+      // 规则全部成功后才记录：中途失败时下次从旧时间重跑
+      await repo.saveSystemState({ lastAdvancedAt: now });
+    },
+
+    runPayout(operatorId) {
+      if (operatorId === "") {
+        return Promise.reject(new Error("operator id must not be empty"));
+      }
+      const run = payoutTurn.then(() => executePayout(operatorId));
+      // 无论成败都放行下一次排队；调用方拿到的是原始结果
+      payoutTurn = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+
+    listPayouts() {
+      return repo.listPayouts();
     },
   };
 }

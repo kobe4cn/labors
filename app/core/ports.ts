@@ -104,6 +104,33 @@ export interface Job {
 export type NewJob = Omit<Job, "id">;
 
 /**
+ * 系统状态：目前只有上次 advanceToNow 的推进时间，
+ * 用于幂等（时钟不动时不重跑规则）与检测时钟回拨。
+ */
+export interface SystemState {
+  lastAdvancedAt: Date;
+}
+
+/** Operator 触发的一次 Payout（GLOSSARY：Payout）里的单笔转账。 */
+export interface PayoutLine {
+  workerId: string;
+  amount: Cents;
+  /** 支付网关返回的转账引用。 */
+  reference: string;
+}
+
+/**
+ * Operator 触发的一次 Payout（GLOSSARY：Payout）：把触发时刻之前的
+ * Acceptance 应付（PAYABLE 余额）按 Worker 汇总转出。
+ */
+export interface Payout {
+  id: string;
+  at: Date;
+  operatorId: string;
+  lines: PayoutLine[];
+}
+
+/**
  * 持久化仓库。账本只追加：没有 update / delete；
  * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证，
  * Assignment 推进的原子性由 transitionAssignment 的条件更新保证。
@@ -139,4 +166,10 @@ export interface Repository {
   listAssignments(): Promise<Assignment[]>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
+  /** 保存一次 Payout，id 由 Repository 分配。 */
+  savePayout(payout: Omit<Payout, "id">): Promise<Payout>;
+  listPayouts(): Promise<Payout[]>;
+  /** 系统状态；从未 advanceToNow 过时为 undefined。 */
+  getSystemState(): Promise<SystemState | undefined>;
+  saveSystemState(state: SystemState): Promise<void>;
 }
