@@ -1,6 +1,7 @@
 import type { LedgerEntry } from "./ledger";
 import { assertCents } from "./money";
 import type { Cents } from "./money";
+import { workerPayableOnAcceptance } from "./payable";
 import type {
   Assignment,
   Clock,
@@ -55,12 +56,26 @@ export interface Marketplace {
   listOpenJobs(): Promise<Job[]>;
   /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
   grab(workerId: string, jobId: string): Promise<Assignment>;
+  /** 该 Assignment 的 Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
+  checkIn(
+    workerId: string,
+    assignmentId: string,
+    input: { beforePhoto: Uint8Array | string },
+  ): Promise<Assignment>;
+  /** Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。 */
+  submitCompletionEvidence(
+    workerId: string,
+    assignmentId: string,
+    input: { photos: (Uint8Array | string)[]; note: LocalizedText },
+  ): Promise<Assignment>;
+  /** 该 Job 的 Requester 验收：evidenceSubmitted → accepted。 */
+  accept(requesterId: string, assignmentId: string): Promise<Assignment>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
-  const { clock, repo, payments, notifier, serviceFeePolicy } = deps;
+  const { clock, repo, payments, notifier, photos, serviceFeePolicy } = deps;
 
   return {
     async publishJob(input) {
@@ -132,6 +147,111 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         `worker ${workerId} grabbed job ${jobId}`,
       );
       return assignment;
+    },
+
+    async checkIn(workerId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (current.status !== "grabbed" || current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be checked in by worker ${workerId}`,
+        );
+      }
+      // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
+      const beforePhotoRef = await photos.put(input.beforePhoto);
+      const next = await repo.transitionAssignment(
+        {
+          ...current,
+          status: "checkedIn",
+          checkedInAt: clock.now(),
+          beforePhotoRef,
+        },
+        "grabbed",
+      );
+      if (next === undefined) {
+        throw new Error(`assignment ${assignmentId} is no longer grabbed`);
+      }
+      return next;
+    },
+
+    async submitCompletionEvidence(workerId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (current.status !== "checkedIn" || current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
+        );
+      }
+      const photoRefs: string[] = [];
+      for (const photo of input.photos) {
+        photoRefs.push(await photos.put(photo));
+      }
+      const next = await repo.transitionAssignment(
+        {
+          ...current,
+          status: "evidenceSubmitted",
+          evidence: {
+            photoRefs,
+            note: input.note,
+            submittedAt: clock.now(),
+          },
+        },
+        "checkedIn",
+      );
+      if (next === undefined) {
+        throw new Error(`assignment ${assignmentId} is no longer checkedIn`);
+      }
+      return next;
+    },
+
+    async accept(requesterId, assignmentId) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (
+        current.status !== "evidenceSubmitted" ||
+        current.requesterId !== requesterId
+      ) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be accepted by requester ${requesterId}`,
+        );
+      }
+      const now = clock.now();
+      const next = await repo.transitionAssignment(
+        { ...current, status: "accepted", acceptedAt: now },
+        "evidenceSubmitted",
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer evidenceSubmitted`,
+        );
+      }
+
+      // 状态推进成功后才记账：并发下只有一次 accept 走到这里（ADR 0005）。
+      // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
+      // 不调 payments.payout：Payout 是按周汇总的转账（#38）。
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `SECURED:${current.jobId}`,
+        to: `PAYABLE:${current.workerId}`,
+        amount: workerPayableOnAcceptance(job.price, current.variations),
+        jobId: current.jobId,
+        memo: "Acceptance",
+      });
+      notifier.notify(
+        current.workerId,
+        `requester ${requesterId} accepted job ${current.jobId}`,
+      );
+      return next;
     },
 
     getAssignment(id) {
