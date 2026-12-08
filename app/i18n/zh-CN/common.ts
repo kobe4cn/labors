@@ -118,7 +118,6 @@ const zhCN: Record<MessageKey, string> = {
   "common.devUi.dialog.money.body": "工单价格将全额退还给：",
   "common.devUi.dialog.money.confirm": "确认，全额退款",
   // UI 基础第五片（#57）：三套应用外壳的导航与 Shells 区示例
-  // （英文术语 Assignment / Dispute / Payout 等按统一译名表保留原词）
   "common.devUi.section.shells": "应用外壳",
   "common.nav.worker.jobs": "抢单",
   "common.nav.worker.assignments": "我的工单",
@@ -134,10 +133,10 @@ const zhCN: Record<MessageKey, string> = {
   "common.nav.requesterMobile.me": "我的",
   "common.nav.operator.overview": "概览",
   "common.nav.operator.jobs": "工单",
-  "common.nav.operator.assignments": "Assignment",
-  "common.nav.operator.disputes": "Dispute",
-  "common.nav.operator.credentials": "Credential 审核",
-  "common.nav.operator.payouts": "Payout 与对账",
+  "common.nav.operator.assignments": "履约",
+  "common.nav.operator.disputes": "争议",
+  "common.nav.operator.credentials": "资质审核",
+  "common.nav.operator.payouts": "打款与对账",
   "common.nav.operator.config": "配置",
   "common.nav.operator.users": "用户",
   "common.operator.permission.general": "普通",

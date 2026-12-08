@@ -154,7 +154,7 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("Your changes will be lost.");
     expect(html).toContain("Cancel this job");
     expect(html).toContain("The Job price will be refunded in full to:");
-    expect(html).toContain("$120.00");
+    expect(html).toContain("NZ$120.00");
     expect(html).toContain("Yes, refund in full");
     expect(html).not.toContain("<dialog open");
   });
@@ -243,8 +243,11 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("收藏的工人");
     expect(html).toContain("账单");
     expect(html).toContain("概览");
-    expect(html).toContain("Credential 审核");
-    expect(html).toContain("Payout 与对账");
+    expect(html).toContain("履约");
+    expect(html).toContain("争议");
+    expect(html).toContain("资质审核");
+    expect(html).toContain("打款与对账");
+    expect(html).not.toContain("Payout 与对账");
     expect(html).toContain("安娜");
     expect(html).toContain("财务");
     expect(html).toContain('aria-label="工人主导航"');

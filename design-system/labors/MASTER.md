@@ -70,7 +70,7 @@
 - 「发布工单」是 Requester 的主要行动，PC 顶栏常驻一个 primary 按钮。
 
 ### Operator（PC）
-- 左侧固定侧栏 240px（可折叠到 64px 只显示图标）：概览 / 工单 / Assignment / Dispute / Credential 审核 / Payout 与对账 / 配置 / 用户。顶栏显示当前 Operator 与权限（普通 / 财务）。
+- 左侧固定侧栏 240px（可折叠到 64px 只显示图标）：概览 / 工单 / 履约 / 争议 / 资质审核 / 打款与对账 / 配置 / 用户（英文界面：Overview / Jobs / Assignments / Disputes / Credential review / Payouts & reconciliation / Settings / Users）。顶栏显示当前 Operator 与权限（普通 / 财务）。
 - 内容区全宽，以表格 + 筛选条 + 右侧详情抽屉为主。
 
 ### 开发切换条（只在开发环境）
