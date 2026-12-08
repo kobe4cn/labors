@@ -1,15 +1,61 @@
 @import "tailwindcss";
 
+/*
+ * 设计 token 的唯一来源（design-system/labors/MASTER.md 第 3、4 节）。
+ * 色值只出现在这里，组件一律用语义类名（bg-primary、text-muted-foreground……）。
+ * 只做浅色模式。
+ */
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif,
-    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --color-primary: #1e40af;
+  --color-on-primary: #ffffff;
+  --color-accent: #c2410c;
+  --color-on-accent: #ffffff;
+  --color-background: #f8fafc;
+  --color-card: #ffffff;
+  --color-foreground: #0f172a;
+  --color-muted: #f1f5f9;
+  --color-muted-foreground: #475569;
+  --color-border: #e2e8f0;
+  --color-input: #cbd5e1;
+  --color-success: #15803d;
+  --color-warning: #b45309;
+  --color-destructive: #b91c1c;
+  --color-info: #1d4ed8;
+  --color-success-soft: #dcfce7;
+  --color-warning-soft: #fef3c7;
+  --color-destructive-soft: #fee2e2;
+  --color-info-soft: #dbeafe;
+
+  --radius-control: 8px;
+  --radius-card: 12px;
+
+  --font-sans: "Inter Variable", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
 }
 
-html,
-body {
-  @apply bg-white dark:bg-gray-950;
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
 
-  @media (prefers-color-scheme: dark) {
-    color-scheme: dark;
+  html,
+  body {
+    @apply bg-background text-foreground font-sans;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }
