@@ -1,6 +1,7 @@
 import {
   ACCEPTANCE_WINDOW_MS,
   isAcceptanceDue,
+  isReworkExpired,
   nextAfterRejection,
   validateRejection,
 } from "./acceptance";
@@ -54,8 +55,9 @@ export interface MarketplaceDeps {
   serviceFeePolicy: (jobPrice: Cents) => Cents;
   /**
    * 注入的到期规则（Time Window 过期退款等），advanceToNow 按注册顺序
-   * 执行；规则由后续票加入。72 小时自动 Acceptance 是内置规则
-   * （autoAcceptDue），不在这里注入（#99）。
+   * 执行；规则由后续票加入。72 小时自动 Acceptance（autoAcceptDue）与
+   * 48 小时自动 Dispute（autoDisputeDue）是内置规则，不在这里注入
+   * （#99、#103）。
    */
   dueRules?: Array<(now: Date) => Promise<void>>;
 }
@@ -94,6 +96,11 @@ export interface Marketplace {
     assignmentId: string,
     input: { reason: LocalizedText; photos: (Uint8Array | string)[] },
   ): Promise<Assignment>;
+  /**
+   * 该 Assignment 的 Worker 在首次打回后发起 Dispute（#103）：
+   * rejected → disputed（记 disputedAt）。不碰账本、不发通知。
+   */
+  raiseDispute(workerId: string, assignmentId: string): Promise<Assignment>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
   /**
@@ -225,6 +232,25 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         current,
         now,
         `job ${current.jobId} automatically accepted ${ACCEPTANCE_WINDOW_MS / 3600_000}h after completion evidence was submitted`,
+      );
+    }
+  }
+
+  /**
+   * 48 小时自动 Dispute（#103）：advanceToNow 内置规则，在 autoAcceptDue
+   * 之后、注入的 dueRules 之前执行，两条内置规则互不依赖。
+   * transitionAssignment 返回 undefined 说明并发下已被别人推进（Worker
+   * 发起 Dispute、Rework 重交等），跳过而不是抛错中断整个推进。
+   * 与 autoAcceptDue 不同：不记账（资金留在 SECURED，ADR 0004）、不通知。
+   */
+  async function autoDisputeDue(now: Date): Promise<void> {
+    for (const current of await repo.listAssignments()) {
+      if (!isReworkExpired(current, now)) {
+        continue;
+      }
+      await repo.transitionAssignment(
+        { ...current, status: "disputed", disputedAt: now },
+        { status: "rejected", rejections: current.rejections.length },
       );
     }
   }
@@ -425,6 +451,29 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       return next;
     },
 
+    async raiseDispute(workerId, assignmentId) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (current.status !== "rejected" || current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be disputed by worker ${workerId}`,
+        );
+      }
+      const now = clock.now();
+      const next = await repo.transitionAssignment(
+        { ...current, status: "disputed", disputedAt: now },
+        // rejections 条数一起比：读到的快照若已被重交等推进，旧快照推不动
+        { status: "rejected", rejections: current.rejections.length },
+      );
+      if (next === undefined) {
+        throw new Error(`assignment ${assignmentId} is no longer rejected`);
+      }
+      // Dispute 期间资金留在 SECURED（ADR 0004），不写账本、不发通知（#103）
+      return next;
+    },
+
     getAssignment(id) {
       return repo.getAssignment(id);
     },
@@ -451,8 +500,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             return;
           }
         }
-        // 内置规则（72 小时自动 Acceptance）在注入的 dueRules 之前执行
+        // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute）在注入的
+        // dueRules 之前执行
         await autoAcceptDue(now);
+        await autoDisputeDue(now);
         for (const rule of dueRules) {
           await rule(now);
         }

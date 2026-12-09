@@ -24,6 +24,26 @@ export function isAcceptanceDue(assignment: Assignment, now: Date): boolean {
 export const MAX_REJECTION_REASON_LENGTH = 500;
 
 /**
+ * 首次打回后 Worker 的 Rework 时限（GLOSSARY：Rework）：从最后一次
+ * rejectedAt 起算，满 48 小时未重交则由 advanceToNow 自动进入 Dispute。
+ */
+export const REWORK_WINDOW_MS = 48 * 3600_000;
+
+/** 到期判定：rejected 且距最后一次打回满 48 小时（>=，与 72 小时规则一致）。 */
+export function isReworkExpired(assignment: Assignment, now: Date): boolean {
+  if (assignment.status !== "rejected") {
+    return false;
+  }
+  // 多条时取最后一条；rejected 的 Assignment 必有打回记录，
+  // 再判一次是防御非法状态。
+  const lastRejectedAt = assignment.rejections.at(-1)?.rejectedAt;
+  if (lastRejectedAt === undefined) {
+    return false;
+  }
+  return now.getTime() - lastRejectedAt.getTime() >= REWORK_WINDOW_MS;
+}
+
+/**
  * 校验 Requester 的打回输入（外部输入，#102）：理由必须是非空、不超过
  * 500 字符的文本，照片至少一张。失败抛 Error，调用方在抛错前不得产生
  * 任何副作用（不上传照片、不写 rejections）。

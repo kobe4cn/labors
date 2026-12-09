@@ -3,9 +3,9 @@
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId 也会被覆盖），不信任表单。
 // - 角色映射：requester → publishJob / accept / reject；worker → grab /
-//   checkIn / submitCompletionEvidence；operator → runPayout / advanceToNow /
-//   listPayouts / getLedger；getJob / listOpenJobs / getAssignment 所有
-//   登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
+//   checkIn / submitCompletionEvidence / raiseDispute；operator → runPayout /
+//   advanceToNow / listPayouts / getLedger；getJob / listOpenJobs /
+//   getAssignment 所有登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
 import { data } from "react-router";
@@ -39,6 +39,10 @@ export interface Commands {
     assignmentId: string,
     input: EvidenceInput,
   ): Promise<Assignment>;
+  /**
+   * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
+   */
+  raiseDispute(assignmentId: string): Promise<Assignment>;
   /** Operator 触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
@@ -86,6 +90,10 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
     async submitCompletionEvidence(assignmentId, input) {
       denyIfNot("worker");
       return marketplace.submitCompletionEvidence(user.id, assignmentId, input);
+    },
+    async raiseDispute(assignmentId) {
+      denyIfNot("worker");
+      return marketplace.raiseDispute(user.id, assignmentId);
     },
     async runPayout() {
       denyIfNot("operator");

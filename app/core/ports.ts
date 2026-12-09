@@ -114,7 +114,10 @@ export interface Assignment {
   variations: Variation[];
   /** 打回记录（GLOSSARY：Rework）；从未打回过时为空数组。 */
   rejections: Rejection[];
-  /** Requester 发起 Dispute（GLOSSARY：Dispute）的时刻；未发起过则无。 */
+  /**
+   * 进入 Dispute（GLOSSARY：Dispute）的时刻；未进入过则无。进入路径：
+   * 第二次打回（#102）、Worker 发起或打回后 48 小时自动（#103）。
+   */
   disputedAt?: Date;
   /** 平台向 Requester 发出验收提醒（Acceptance Reminder）的时刻。 */
   reminderSentAt?: Date;
