@@ -57,6 +57,15 @@ function newJob(n: number): NewJob {
     },
     status: "open",
     publishedAt: new Date(PUBLISHED_AT.getTime() + n * 60_000),
+    // 一部分 Job 带地址（#163）：契约同时覆盖有地址和无地址两种形态。
+    ...(n % 2 === 1
+      ? {
+          addressStreet: `2/${n} Queen St`,
+          addressSuburb: "Ōtāhuhu",
+          addressCity: "Auckland",
+          addressPostcode: "1062",
+        }
+      : {}),
   };
 }
 
@@ -86,12 +95,31 @@ export function repositoryContract(
       await handle.reset();
     });
 
-    it("saveJob 分配 id，getJob 把整条 Job（含时间与描述）原样读回", async () => {
+    it("saveJob 分配 id，getJob 把整条 Job（含时间、描述与地址）原样读回", async () => {
       const input = newJob(1);
       const saved = await repo.saveJob(input);
       expect(typeof saved.id).toBe("string");
       expect(saved).toEqual({ ...input, id: saved.id });
       expect(await repo.getJob(saved.id)).toEqual(saved);
+    });
+
+    it("不带地址的 Job 读回后没有四个地址键（值不是 undefined 的键）", async () => {
+      const saved = await repo.saveJob(newJob(2));
+      const read = await repo.getJob(saved.id);
+      for (const key of [
+        "addressStreet",
+        "addressSuburb",
+        "addressCity",
+        "addressPostcode",
+      ] as const) {
+        expect(saved).not.toHaveProperty(key);
+        expect(read).not.toHaveProperty(key);
+      }
+      const updated = await repo.updateJob({ ...saved, status: "grabbed" });
+      expect(updated).not.toHaveProperty("addressStreet");
+      expect(updated).not.toHaveProperty("addressSuburb");
+      expect(updated).not.toHaveProperty("addressCity");
+      expect(updated).not.toHaveProperty("addressPostcode");
     });
 
     it("查不存在的 id：getJob 与 getAssignment 都返回 undefined", async () => {

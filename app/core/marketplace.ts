@@ -8,6 +8,7 @@ import {
 } from "./acceptance";
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
+import { normalizeJobAddress } from "./job-address";
 import { assertCents } from "./money";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -41,6 +42,17 @@ export interface PublishJobInput {
   /** Job 价格（Worker 到手），不含 Service Fee。 */
   price: Cents;
   timeWindow: TimeWindow;
+  /**
+   * 地址（#163）：可选，四个字段要么都给、要么都不给。字段是
+   * 未校验的外部输入（HTTP 表单直通），由 normalizeJobAddress
+   * 在扣款前校验，非法即拒绝、不产生副作用。
+   */
+  address?: {
+    street: unknown;
+    suburb: unknown;
+    city: unknown;
+    postcode: unknown;
+  };
 }
 
 export interface MarketplaceDeps {
@@ -328,6 +340,12 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         throw new Error(`time window start must be before end`);
       }
 
+      // 地址在扣款前校验（#163）：非法时上面这些检查一样，不产生副作用。
+      const address =
+        input.address === undefined
+          ? undefined
+          : normalizeJobAddress(input.address);
+
       await payments.charge(input.requesterId, price + fee);
 
       const job = await repo.saveJob({
@@ -338,6 +356,14 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         timeWindow: input.timeWindow,
         status: "open",
         publishedAt: now,
+        ...(address === undefined
+          ? {}
+          : {
+              addressStreet: address.street,
+              addressSuburb: address.suburb,
+              addressCity: address.city,
+              addressPostcode: address.postcode,
+            }),
       });
 
       await repo.appendLedgerEntry({

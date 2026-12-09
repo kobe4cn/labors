@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   ACCEPTANCE_WINDOW_MS,
@@ -255,6 +255,125 @@ describe("publishJob", () => {
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("带地址发布后，getJob / listOpenJobs 读回四个地址字段；不带地址照旧", async () => {
+    const { marketplace } = setup();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+
+    expect(job.addressStreet).toBe("2/15 Queen St");
+    expect(job.addressSuburb).toBe("Ōtāhuhu");
+    expect(job.addressCity).toBe("Auckland");
+    expect(job.addressPostcode).toBe("1062");
+
+    const read = await marketplace.getJob(job.id);
+    expect(read).toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+    });
+    const open = await marketplace.listOpenJobs();
+    expect(
+      open.find((candidate) => candidate.id === job.id),
+    ).toMatchObject({ addressPostcode: "1062" });
+
+    // 不带地址的发布照旧可用，读回没有地址字段。
+    const bare = await marketplace.publishJob(publishInput("r2"));
+    expect(bare.status).toBe("open");
+    expect(await marketplace.getJob(bare.id)).not.toHaveProperty("addressStreet");
+  });
+
+  it("地址非法被拒，不扣款、不写账本、不保存 Job", async () => {
+    const { repo, payments, marketplace } = setup();
+
+    const invalidAddresses = [
+      // suburb 没给：四个字段要么都给、要么都不给
+      {
+        street: "2/15 Queen St",
+        suburb: undefined,
+        city: "Auckland",
+        postcode: "1062",
+      },
+      // suburb 只有空白
+      { street: "2/15 Queen St", suburb: "   ", city: "Auckland", postcode: "1062" },
+      // 邮编是全角数字（非 ASCII 近形字符）
+      {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "１０６２",
+      },
+      // 街道含控制字符
+      {
+        street: "2/15 Queen\tSt",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    ];
+    for (const address of invalidAddresses) {
+      await expect(
+        marketplace.publishJob({ ...publishInput("r1"), address }),
+      ).rejects.toThrow(/address\./);
+    }
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("发布成功与失败都不向 console 输出地址（隐私数据，#40）", async () => {
+    const { marketplace } = setup();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const job = await marketplace.publishJob({
+        ...publishInput("r1"),
+        address: {
+          street: "2/15 Secret Queen St",
+          suburb: "Secret-Ōtāhuhu",
+          city: "Auckland",
+          postcode: "1062",
+        },
+      });
+      expect(job.addressStreet).toBe("2/15 Secret Queen St");
+
+      await expect(
+        marketplace.publishJob({
+          ...publishInput("r2"),
+          address: {
+            street: "2/15 Secret Queen St",
+            suburb: "Secret-Ōtāhuhu",
+            city: "Auckland",
+            postcode: "Secret-1062",
+          },
+        }),
+      ).rejects.toThrow(/address\./);
+
+      for (const spy of [log, error, warn]) {
+        for (const args of spy.mock.calls) {
+          const text = args.map(String).join(" ");
+          expect(text).not.toContain("Secret");
+          expect(text).not.toContain("Queen");
+          expect(text).not.toContain("Ōtāhuhu");
+          expect(text).not.toContain("1062");
+        }
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
 
