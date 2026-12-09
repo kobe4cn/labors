@@ -127,7 +127,9 @@ export async function destroySession(request: Request): Promise<string> {
  * - 其余 C0 控制字符、U+007F 和非 ASCII（全角斜杠一类）原样写进
  *   Location 头会让 Headers 抛 Invalid character（500）。
  * 解析结果还要再查一遍：点段规范化可能把 `"/..//evil.com"` 变成
- * `//evil.com`，结果不是单个 `/` 开头或含 `\` 时同样回落。
+ * `//evil.com`，结果不是单个 `/` 开头或含 `\` 时同样回落；路径里带
+ * `@` 的（`/@evil`、`/user@host` 一眼像 userinfo）也回落（#119：
+ * WHATWG 里路径中的 `@` 虽不参与 host 解析，按 fail-closed 拒掉）。
  * 其余情况（绝对 URL、协议相对、空值、非字符串、解析抛错）一律回落 `/`，
  * 防止登录后跳去外站。查询参数和表单里的 redirectTo 都要过这一道再用。
  */
@@ -156,7 +158,8 @@ export function safeRedirectTo(value: unknown): string {
   if (
     !result.startsWith("/") ||
     result.startsWith("//") ||
-    result.includes("\\")
+    result.includes("\\") ||
+    parsed.pathname.includes("@")
   ) {
     return "/";
   }

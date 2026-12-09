@@ -207,6 +207,10 @@ describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
     expect(safeRedirectTo("\\evil.com")).toBe("/");
     expect(safeRedirectTo("/x\\y")).toBe("/");
     expect(safeRedirectTo("https://evil.com")).toBe("/");
+    // 路径里的 @ 一律拒（#119）：WHATWG 里它虽不参与 host/userinfo 解析，
+    // 但按票面「一律回落 /」fail-closed，也堵住 /@ 用户名一类写法的歧义。
+    expect(safeRedirectTo("/@evil")).toBe("/");
+    expect(safeRedirectTo("/x/@evil")).toBe("/");
     expect(safeRedirectTo("")).toBe("/");
     expect(safeRedirectTo(null)).toBe("/");
     expect(safeRedirectTo(undefined)).toBe("/");

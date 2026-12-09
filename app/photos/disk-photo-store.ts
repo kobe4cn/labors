@@ -12,8 +12,10 @@ import type { PhotoStore } from "../core/ports";
 const PHOTO_REF_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export function isValidPhotoRef(ref: string): boolean {
-  return PHOTO_REF_PATTERN.test(ref);
+export function isValidPhotoRef(ref: unknown): boolean {
+  // 先判类型再跑正则：RegExp.test 会把 [uuid] 这样的数组强转成字符串
+  // 放行，对 Symbol 直接抛 TypeError。
+  return typeof ref === "string" && PHOTO_REF_PATTERN.test(ref);
 }
 
 /**

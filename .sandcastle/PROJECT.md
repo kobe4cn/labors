@@ -25,7 +25,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 框架是 Vitest，没有单独的 `vitest.config.*`，沿用 `vite.config.ts`。测试文件分布在 `app/` 各模块旁；PostgreSQL 用例的共用夹具（`describePg`、`pgTestUrl`、`truncateAll`）在 `app/db/test-db.ts`。
 - 测试文件与被测模块放在同一目录，命名 `<模块>.test.ts(x)`（门槛按 `*.test.*` / `*.spec.*` 识别测试文件）。
 - 业务规则（金额拆分、状态流转等）先抽成 `app/` 下的纯函数再测，不要只靠页面测试覆盖。
-- 处理不可信输入的票（跳转地址、手机号、语言、照片 ref、文件名、金额……），准备阶段就在验收标准里逐条列出要挡的输入类别和预期结果，至少包括：控制字符（TAB/LF/CR/NUL 等 C0 和 DEL）、反斜杠、`//` 开头、全角或其他非 ASCII 的近形字符（全角斜杠等）、空串、超长串、非字符串。实现时对这些类别逐条写测试；共用的恶意输入用例集建好后（见「安全与部署约定」）直接复用它。
+- 处理不可信输入的票（跳转地址、手机号、语言、照片 ref、文件名、金额……），准备阶段就在验收标准里逐条列出要挡的输入类别和预期结果，至少包括：控制字符（TAB/LF/CR/NUL 等 C0 和 DEL）、反斜杠、`//` 开头、全角或其他非 ASCII 的近形字符（全角斜杠等）、空串、超长串、非字符串。实现时直接复用共用的恶意输入用例集 `app/test/malicious-inputs.ts`：按类别导出带 `label` 的只读用例数组——`controlChars`（C0 控制字符和 DEL）、`slashBackslash`（反斜杠和斜杠组合）、`protocolAndAt`（协议和 `@` 形式）、`nonAsciiLookalikes`（非 ASCII 近形字符）、`emptyAndLong`（空串、只有空白、超长串）、`nonStrings`（非字符串，含只有一个合法值的数组），另有合并的 `allMaliciousStrings`。新校验函数的测试照 `app/test/malicious-inputs.test.ts` 接：每个函数一个 `describe`、每个类别一个 `it.each`，断言回落到安全值或校验失败；不要在别的模块测试里再抄一套用例。
 - 安全检查的测试要「去掉检查就变红」：只测正常输入、或只测框架本身会挡的输入，不算覆盖。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
 
