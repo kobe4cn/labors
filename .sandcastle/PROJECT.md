@@ -42,9 +42,9 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 本地开发把 `S3_*` 指向宿主机 Apple container 里的 S3 兼容服务（`S3_ENDPOINT=http://localhost:<端口>`，客户端固定 path-style，bucket 要先在服务里建好）；不配 `S3_*` 时走磁盘适配器（`PHOTO_DIR`，默认 `.data/photos`），沙箱和门槛里都不配。
 - 沙箱网络是 internal，连不到宿主机上的 Apple container。门槛里需要 PostgreSQL 的测试连 sandpipe `isolation.services` 提供的库（Podman 里的共享容器，每张票独立的库，连接串在 `DATABASE_URL`）；其他外部服务（对象存储、短信、支付）在门槛里用 fake 或本地磁盘，不能依赖宿主机上的中间件。业务规则测试照旧用内存 fake。
 
-## 安全与部署约定
+### 安全与部署约定（属于编码规范）
 
-这一节的规则票面上不一定写，但每张票都要遵守；审核时把违反这一节的问题当阻断，不当「以后再说」。
+这一小节的规则票面上不一定写，但每张票都要遵守；审核时把违反这一节的问题当阻断，不当「以后再说」。
 
 - **部署方式**：生产环境跑 `react-router-serve`（只监听 HTTP），HTTPS 在前面的反向代理终止。因此服务端看到的 `request.url` 永远是 `http://...`，不能拿它当本站来源；也不要读 `X-Forwarded-*` 头或开 trust proxy（可被伪造）。本站的规范来源用环境变量 `APP_ORIGIN`（形如 `https://host`，不带路径）：生产环境必须设置且格式合法，否则抛错；开发和测试里没设时回退到 `new URL(request.url).origin`。公网 host 同时要加进 `react-router.config.ts` 的 `allowedActionOrigins`，否则框架自己的 CSRF 检查会先返回 400。
 - **改状态的 POST 要校验同源**：登录、登出以及之后所有会写数据、发短信、动钱的 action，开头用共用的同源检查（比 Origin，没有 Origin 时比 Referer，与 `APP_ORIGIN` 对照），跨站返回 403，且不能产生副作用（不发短信、不写或清 cookie、不写库）。不要以为 SameSite=Lax 能挡住跨站 POST 的副作用。
