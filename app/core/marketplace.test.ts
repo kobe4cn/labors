@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { ACCEPTANCE_WINDOW_MS } from "./acceptance";
 import { balances } from "./ledger";
 import type { Cents } from "./money";
 import {
@@ -302,30 +303,31 @@ describe("listOpenJobs / grab", () => {
   });
 });
 
+/** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
+async function grabbedAssignment() {
+  const ctx = setup();
+  const job = await ctx.marketplace.publishJob(publishInput("r1"));
+  const assignment = await ctx.marketplace.grab("w1", job.id);
+  return { ...ctx, job, assignment };
+}
+
+/** 发布 → Grab → Check-in → 提交 Completion Evidence（status = evidenceSubmitted）。 */
+async function submittedAssignment() {
+  const ctx = await grabbedAssignment();
+  await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+    beforePhoto: "before-photo-bytes",
+  });
+  await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
+    photos: ["after-photo-bytes"],
+    note: { text: "Fridge moved.", lang: "en" },
+  });
+  return ctx;
+}
+
+/** 发布后的账本条数（Secured Amount + Service Fee 两笔）。 */
+const LEDGER_AFTER_PUBLISH = 2;
+
 describe("checkIn / submitCompletionEvidence / accept", () => {
-  /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
-  async function grabbedAssignment() {
-    const ctx = setup();
-    const job = await ctx.marketplace.publishJob(publishInput("r1"));
-    const assignment = await ctx.marketplace.grab("w1", job.id);
-    return { ...ctx, job, assignment };
-  }
-
-  /** 发布 → Grab → Check-in → 提交 Completion Evidence（status = evidenceSubmitted）。 */
-  async function submittedAssignment() {
-    const ctx = await grabbedAssignment();
-    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhoto: "before-photo-bytes",
-    });
-    await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-      photos: ["after-photo-bytes"],
-      note: { text: "Fridge moved.", lang: "en" },
-    });
-    return ctx;
-  }
-
-  /** 发布后的账本条数（Secured Amount + Service Fee 两笔）。 */
-  const LEDGER_AFTER_PUBLISH = 2;
 
   it("正常路径：grabbed → checkedIn → evidenceSubmitted → accepted 逐步推进", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
@@ -533,6 +535,118 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "accepted",
     );
     const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+  });
+});
+
+describe("72 小时自动 Acceptance（advanceToNow）", () => {
+  it("差 1ms 不到 72 小时：advanceToNow 后仍是 evidenceSubmitted、不记账", async () => {
+    const { marketplace, clock, assignment } = await submittedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - 1);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("满 72 小时：advanceToNow 后变为 accepted，资金结果与手动 Acceptance 一致", async () => {
+    const { marketplace, clock, payments, notifier, job, assignment } =
+      await submittedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    const current = await marketplace.getAssignment(assignment.id);
+    expect(current?.status).toBe("accepted");
+    expect(current?.acceptedAt).toEqual(clock.now());
+
+    const entries = await marketplace.getLedger();
+    const acceptance = entries.filter((e) => e.memo === "Acceptance");
+    expect(acceptance).toHaveLength(1);
+    expect(acceptance[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:w1",
+      amount: 10_000,
+      jobId: job.id,
+      at: clock.now(),
+    });
+
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("PAYABLE:w1")).toBe(10_000);
+
+    // Acceptance 不触发 Payout（#38），通知发给 Worker
+    expect(payments.payouts).toEqual([]);
+    expect(notifier.notifications).toContainEqual({
+      userId: "w1",
+      message: expect.stringContaining(job.id),
+    });
+  });
+
+  it("时钟再前进后重复 advanceToNow：不重复记账、不重复通知", async () => {
+    const { marketplace, clock, notifier, job, assignment } =
+      await submittedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS);
+    await marketplace.advanceToNow();
+    clock.advance(60 * 60 * 1000);
+    await marketplace.advanceToNow();
+
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+    expect(
+      notifier.notifications.filter(
+        (n) => n.userId === "w1" && n.message.includes(job.id),
+      ),
+    ).toHaveLength(1);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+  });
+
+  it("手动验收后超过 72 小时再 advanceToNow：不重复记账、不抛错", async () => {
+    const { marketplace, clock, assignment } = await submittedAssignment();
+
+    await marketplace.accept("r1", assignment.id);
+    clock.advance(ACCEPTANCE_WINDOW_MS + 24 * 3600_000);
+    await marketplace.advanceToNow();
+
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+  });
+
+  it("多个 Assignment 同时到期：逐个自动 Acceptance，未到期的保持原状", async () => {
+    const ctx = await submittedAssignment();
+    // 第二个 Assignment 在 1 小时后提交；再推进 71.5 小时时，第一个距提交
+    // 72.5 小时（到期），第二个只过了 71.5 小时（未到期）
+    const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
+    const assignment2 = await ctx.marketplace.grab("w2", job2.id);
+    await ctx.marketplace.checkIn("w2", assignment2.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    ctx.clock.advance(60 * 60 * 1000);
+    await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Garden tidy.", lang: "en" },
+    });
+
+    ctx.clock.advance(71.5 * 60 * 60 * 1000);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getAssignment(ctx.assignment.id))?.status).toBe(
+      "accepted",
+    );
+    expect(
+      (await ctx.marketplace.getAssignment(assignment2.id))?.status,
+    ).toBe("evidenceSubmitted");
+
+    const entries = await ctx.marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 });
