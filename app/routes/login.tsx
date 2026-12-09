@@ -190,6 +190,7 @@ function RoleStep({
 }) {
   return (
     <div className="flex flex-col gap-4">
+      <h2 className="text-lg font-semibold">{t(lang, "auth.role.title")}</h2>
       <p className="text-sm text-muted-foreground">
         {t(lang, "auth.role.description")}
       </p>
