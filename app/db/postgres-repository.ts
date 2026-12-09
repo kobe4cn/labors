@@ -12,6 +12,7 @@ import type {
   NewJob,
   OtpChallenge,
   Payout,
+  Rejection,
   Repository,
   SystemState,
   User,
@@ -69,11 +70,14 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
     status: row.status,
     grabbedAt: row.grabbedAt,
     variations: row.variations,
+    rejections: rejectionsFromJson(row.rejections),
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
   if (row.checkedInAt !== null) assignment.checkedInAt = row.checkedInAt;
   if (row.beforePhotoRef !== null) assignment.beforePhotoRef = row.beforePhotoRef;
   if (row.evidence !== null) assignment.evidence = evidenceFromJson(row.evidence);
+  if (row.disputedAt !== null) assignment.disputedAt = row.disputedAt;
+  if (row.reminderSentAt !== null) assignment.reminderSentAt = row.reminderSentAt;
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
   return assignment;
 }
@@ -81,6 +85,14 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
 /** jsonb 里没有 Date：evidence.submittedAt 读回来是字符串，要转回 Date。 */
 function evidenceFromJson(value: CompletionEvidence): CompletionEvidence {
   return { ...value, submittedAt: new Date(value.submittedAt) };
+}
+
+/** 同上：rejections 里每条的 rejectedAt 读回来是字符串，要转回 Date。 */
+function rejectionsFromJson(value: Rejection[]): Rejection[] {
+  return value.map((rejection) => ({
+    ...rejection,
+    rejectedAt: new Date(rejection.rejectedAt),
+  }));
 }
 
 function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
@@ -241,6 +253,7 @@ export class PostgresRepository implements Repository {
           status: "grabbed",
           grabbedAt: at,
           variations: [],
+          rejections: [],
         })
         .returning();
       return assignmentFromRow(rows[0]);
@@ -271,6 +284,9 @@ export class PostgresRepository implements Repository {
         beforePhotoRef: next.beforePhotoRef ?? null,
         evidence: next.evidence ?? null,
         variations: next.variations,
+        rejections: next.rejections,
+        disputedAt: next.disputedAt ?? null,
+        reminderSentAt: next.reminderSentAt ?? null,
         acceptedAt: next.acceptedAt ?? null,
       })
       .where(

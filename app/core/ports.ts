@@ -63,12 +63,14 @@ export type JobStatus = "open" | "grabbed";
 /**
  * Assignment 的状态流转（GLOSSARY：Assignment）：
  * grabbed → checkedIn（Check-in）→ evidenceSubmitted（Completion Evidence）
- * → accepted（Acceptance），只进不退。
+ * ⇄ rejected（Rework：打回后重交再回 evidenceSubmitted）
+ * → accepted（Acceptance）。
  */
 export type AssignmentStatus =
   | "grabbed"
   | "checkedIn"
   | "evidenceSubmitted"
+  | "rejected"
   | "accepted";
 
 /** 发布后追加金额的申请（GLOSSARY：Variation）；提出与审批在 #18。 */
@@ -82,6 +84,16 @@ export interface CompletionEvidence {
   photoRefs: string[];
   note: LocalizedText;
   submittedAt: Date;
+}
+
+/**
+ * Requester 的一次打回记录（GLOSSARY：Rework）：理由是用户内容，
+ * 照 CompletionEvidence.note 用 LocalizedText 保存原文和语言。
+ */
+export interface Rejection {
+  reason: LocalizedText;
+  photoRefs: string[];
+  rejectedAt: Date;
 }
 
 /** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */
@@ -98,6 +110,12 @@ export interface Assignment {
   evidence?: CompletionEvidence;
   /** 本票恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
   variations: Variation[];
+  /** 打回记录（GLOSSARY：Rework）；从未打回过时为空数组。 */
+  rejections: Rejection[];
+  /** Requester 发起 Dispute（GLOSSARY：Dispute）的时刻；未发起过则无。 */
+  disputedAt?: Date;
+  /** 平台向 Requester 发出验收提醒（Acceptance Reminder）的时刻。 */
+  reminderSentAt?: Date;
   acceptedAt?: Date;
 }
 
