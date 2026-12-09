@@ -320,6 +320,13 @@ describe("publishJob", () => {
         city: "Auckland",
         postcode: "1062",
       },
+      // 邮编 5 位（#191：位数边界）
+      {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "12345",
+      },
     ];
     for (const address of invalidAddresses) {
       await expect(
