@@ -29,6 +29,13 @@
       "when": 1796807069270,
       "tag": "0003_chat_messages",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796811431048,
+      "tag": "0004_lame_korath",
+      "breakpoints": true
     }
   ]
 }

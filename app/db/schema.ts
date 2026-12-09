@@ -18,6 +18,7 @@ import type {
   JobStatus,
   LocalizedText,
   PayoutLine,
+  Rejection,
   UserRole,
   Variation,
 } from "../core/ports";
@@ -66,6 +67,13 @@ export const assignments = pgTable("assignments", {
   evidence: jsonb("evidence").$type<CompletionEvidence>(),
   /** 本期恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
   variations: jsonb("variations").$type<Variation[]>().notNull().default([]),
+  /** 打回记录（#100）：时间存 jsonb 里是字符串，读回在适配器转 Date。 */
+  rejections: jsonb("rejections").$type<Rejection[]>().notNull().default([]),
+  disputedAt: timestamp("disputed_at", { withTimezone: true, mode: "date" }),
+  reminderSentAt: timestamp("reminder_sent_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
   acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
 });
 

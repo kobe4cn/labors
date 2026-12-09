@@ -140,6 +140,7 @@ export function repositoryContract(
         status: "grabbed",
         grabbedAt: GRABBED_AT,
         variations: [],
+        rejections: [],
       });
       expect(await repo.getJob(job.id)).toEqual({ ...job, status: "grabbed" });
       expect(await repo.getAssignment(assignment.id)).toEqual(assignment);
@@ -214,6 +215,77 @@ export function repositoryContract(
         await repo.transitionAssignment(accepted, "evidenceSubmitted"),
       ).toEqual(accepted);
       expect(await repo.getAssignment(claimed.id)).toEqual(accepted);
+    });
+
+    it("transitionAssignment 推进到 rejected 后，打回记录与打回相关时间完整读回（日期是 Date）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(submitted, "grabbed"),
+      ).toEqual(submitted);
+
+      const rejected: Assignment = {
+        ...submitted,
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: ["photo-r1", "photo-r2"],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+          },
+          {
+            reason: { text: "抽屉还卡着", lang: "zh" },
+            photoRefs: [],
+            rejectedAt: new Date("2026-01-06T09:00:00.000Z"),
+          },
+        ],
+        disputedAt: new Date("2026-01-06T10:00:00.000Z"),
+        reminderSentAt: new Date("2026-01-07T08:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(rejected, "evidenceSubmitted"),
+      ).toEqual(rejected);
+
+      const read = await repo.getAssignment(claimed.id);
+      expect(read).toEqual(rejected);
+      // jsonb / 内存副本里的时间读回必须是 Date，不能是序列化后的字符串
+      expect(read?.rejections[0]?.rejectedAt).toBeInstanceOf(Date);
+      expect(read?.rejections[1]?.rejectedAt).toBeInstanceOf(Date);
+      expect(read?.disputedAt).toBeInstanceOf(Date);
+      expect(read?.reminderSentAt).toBeInstanceOf(Date);
+
+      // 读回的是副本：改它不能污染存储里的打回记录
+      //（期望值用独立字面量，不能复用 rejected——它可能与读回值共享引用）
+      if (read === undefined) {
+        throw new Error("getAssignment 意外返回 undefined");
+      }
+      read.rejections[0].photoRefs.push("photo-mutated");
+      read.rejections[1].reason.text = "被改掉的打回理由";
+      expect(await repo.getAssignment(claimed.id)).toEqual({
+        ...rejected,
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: ["photo-r1", "photo-r2"],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+          },
+          {
+            reason: { text: "抽屉还卡着", lang: "zh" },
+            photoRefs: [],
+            rejectedAt: new Date("2026-01-06T09:00:00.000Z"),
+          },
+        ],
+      });
     });
 
     it("listAssignments 按插入顺序返回", async () => {

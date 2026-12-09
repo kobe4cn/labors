@@ -291,6 +291,76 @@ describePg("PostgresChatStore", () => {
   });
 });
 
+// #100 打回存储：迁移只新增列，迁移前的存量 Assignment 读回不受影响。
+describePg("PostgresRepository 打回存储（迁移兼容）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移前的存量 Assignment（不写新列）读回时 rejections 是空数组，无 disputedAt / reminderSentAt", async () => {
+    // 模拟迁移前的存量行：INSERT 不带三个新列，rejections 靠列默认值回填
+    // （ADD COLUMN ... NOT NULL DEFAULT '[]' 对存量行就是这个效果）。
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, variations)
+       VALUES ('legacy-1', 'job-legacy', 'worker-1', 'requester-1', 'grabbed', $1, '[]'::jsonb)`,
+      [GRAB_AT],
+    );
+    const assignment = await repo.getAssignment("legacy-1");
+    expect(assignment).toEqual({
+      id: "legacy-1",
+      jobId: "job-legacy",
+      workerId: "worker-1",
+      requesterId: "requester-1",
+      status: "grabbed",
+      grabbedAt: GRAB_AT,
+      variations: [],
+      rejections: [],
+    });
+  });
+
+  it("新列形状：rejections 为 jsonb、非空、默认 []；disputed_at / reminder_sent_at 可空", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+       FROM information_schema.columns
+       WHERE table_name = 'assignments'
+         AND column_name IN ('rejections', 'disputed_at', 'reminder_sent_at')`,
+    );
+    const byName = new Map(result.rows.map((row) => [row.column_name, row]));
+    expect(result.rows).toHaveLength(3);
+    expect(byName.get("rejections")).toMatchObject({
+      data_type: "jsonb",
+      is_nullable: "NO",
+    });
+    expect(byName.get("rejections")?.column_default).toContain("[]");
+    expect(byName.get("disputed_at")).toMatchObject({
+      data_type: "timestamp with time zone",
+      is_nullable: "YES",
+    });
+    expect(byName.get("reminder_sent_at")).toMatchObject({
+      data_type: "timestamp with time zone",
+      is_nullable: "YES",
+    });
+  });
+});
+
 // 两个独立连接池模拟两个进程：marketplace 各自的互斥（进程内
 // promise 链）帮不上对方，只能靠数据库层的 advisory lock 串行。
 describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥", () => {

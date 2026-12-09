@@ -77,6 +77,19 @@ function copyAssignment(assignment: Assignment): Assignment {
             submittedAt: new Date(assignment.evidence.submittedAt),
           },
     variations: assignment.variations.map((v) => ({ ...v })),
+    rejections: assignment.rejections.map((r) => ({
+      reason: { ...r.reason },
+      photoRefs: [...r.photoRefs],
+      rejectedAt: new Date(r.rejectedAt),
+    })),
+    disputedAt:
+      assignment.disputedAt === undefined
+        ? undefined
+        : new Date(assignment.disputedAt),
+    reminderSentAt:
+      assignment.reminderSentAt === undefined
+        ? undefined
+        : new Date(assignment.reminderSentAt),
     acceptedAt:
       assignment.acceptedAt === undefined
         ? undefined
@@ -167,6 +180,7 @@ export class InMemoryRepository implements Repository {
       status: "grabbed",
       grabbedAt: new Date(at),
       variations: [],
+      rejections: [],
     };
     this.assignments.push(assignment);
     return copyAssignment(assignment);
