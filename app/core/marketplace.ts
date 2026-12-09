@@ -176,7 +176,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
   /**
    * 72 小时自动 Acceptance（#99）：advanceToNow 内置规则，在注入的
-   * dueRules 之前执行。transitionAssignment 返回 undefined 说明并发下
+   * dueRules 之前执行。completeAcceptance 返回 undefined 说明并发下
    * 已被别人验收（手动或另一次推进），跳过而不是抛错中断整个推进。
    */
   async function autoAcceptDue(now: Date): Promise<void> {
