@@ -21,3 +21,7 @@
 
 # 本地磁盘照片存储（PHOTO_DIR 默认目录），不提交
 /.data/
+
+# Stryker 变异测试的沙箱副本与报告，不提交
+/.stryker-tmp/
+/reports/
