@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { FakeClock, FakeSmsSender, InMemoryRepository } from "../core/fakes";
+import { PhoneAlreadyRegisteredError } from "../core/ports";
 import type { OtpChallenge, User } from "../core/ports";
 import { CODE_TTL_MS, MAX_ATTEMPTS, RESEND_INTERVAL_MS, hashCode } from "./otp";
 import { createOtpService } from "./otp-service";
@@ -29,16 +30,22 @@ function wrongCode(sms: FakeSmsSender): string {
   return lastCode(sms) === "000000" ? "000001" : "000000";
 }
 
-/** 第一次 getUserByPhone 装作还没注册，模拟并发首次验证的窗口。 */
+/**
+ * 模拟并发首次验证的窗口：本请求查手机号时还没注册；走到 createUser 时
+ * 另一个请求刚好抢先注册了（winner），于是抛 createUserError。
+ */
 class RaceWindowRepository extends InMemoryRepository {
-  private hideUserOnce = false;
+  winner: User | undefined;
 
-  override async getUserByPhone(phone: string): Promise<User | undefined> {
-    if (this.hideUserOnce) {
-      this.hideUserOnce = false;
-      return undefined;
-    }
-    return super.getUserByPhone(phone);
+  constructor(private readonly createUserError: () => Error) {
+    super();
+  }
+
+  override async createUser(
+    input: Parameters<InMemoryRepository["createUser"]>[0],
+  ): Promise<User> {
+    this.winner = await super.createUser({ ...input, role: "worker" });
+    throw this.createUserError();
   }
 }
 
@@ -341,23 +348,33 @@ describe("verifyCode 的注册与登录", () => {
   it("并发首验的兜底：查手机号时还没注册、createUser 撞上唯一约束时回落为登录", async () => {
     const clock = new FakeClock(NOW);
     const sms = new FakeSmsSender();
-    const repo = new RaceWindowRepository();
+    const repo = new RaceWindowRepository(
+      () => new PhoneAlreadyRegisteredError(),
+    );
     const otp = createOtpService({ clock, repo, sms });
     await otp.requestCode("+64211234567");
-
-    // 另一个并发请求先注册了这个手机号；本请求第一次查手机号时
-    // （窗口内）还没查到，走到 createUser 时撞上已注册。
-    const existing = await repo.createUser({
-      phone: "+64211234567",
-      role: "worker",
-    });
 
     const result = await otp.verifyCode(
       "+64211234567",
       lastCode(sms),
       "requester",
     );
-    expect(result).toEqual({ ok: true, user: existing });
+    expect(repo.winner).toBeDefined();
+    expect(result).toEqual({ ok: true, user: repo.winner });
     expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+  });
+
+  it("createUser 抛的不是 PhoneAlreadyRegisteredError 时照常抛出（不按错误文案判断）", async () => {
+    const clock = new FakeClock(NOW);
+    const sms = new FakeSmsSender();
+    const repo = new RaceWindowRepository(
+      () => new Error("createUser: phone already registered"),
+    );
+    const otp = createOtpService({ clock, repo, sms });
+    await otp.requestCode("+64211234567");
+
+    await expect(
+      otp.verifyCode("+64211234567", lastCode(sms), "requester"),
+    ).rejects.toThrow("createUser: phone already registered");
   });
 });

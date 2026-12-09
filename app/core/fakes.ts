@@ -1,6 +1,7 @@
 import type { Lang } from "../i18n";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
+import { PhoneAlreadyRegisteredError } from "./ports";
 import type {
   Assignment,
   AssignmentStatus,
@@ -234,7 +235,7 @@ export class InMemoryRepository implements Repository {
     // 错误信息里不带手机号（日志只露后 3 位的约定）。
     for (const existing of this.users.values()) {
       if (existing.phone === input.phone) {
-        throw new Error("createUser: phone already registered");
+        throw new PhoneAlreadyRegisteredError();
       }
     }
     const id = input.id ?? crypto.randomUUID();

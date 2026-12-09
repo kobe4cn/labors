@@ -142,6 +142,17 @@ export interface Payout {
  */
 export type UserRole = "requester" | "worker" | "operator";
 
+/**
+ * createUser 时手机号已注册（含并发下撞唯一约束）。调用方用 instanceof
+ * 判断，不要匹配错误文案。信息里不带手机号（日志只露后 3 位的约定）。
+ */
+export class PhoneAlreadyRegisteredError extends Error {
+  constructor() {
+    super("createUser: phone already registered");
+    this.name = "PhoneAlreadyRegisteredError";
+  }
+}
+
 /** 注册用户：手机号按 E.164 保存（app/auth/otp.ts 的 normalizePhone）。 */
 export interface User {
   id: string;
@@ -210,8 +221,8 @@ export interface Repository {
   getSystemState(): Promise<SystemState | undefined>;
   saveSystemState(state: SystemState): Promise<void>;
   /**
-   * 注册新用户：不传 id 时生成；手机号已注册时抛错
-   * （并发下同样抛错，不冒成 500）。createdAt 由仓库记录创建时刻。
+   * 注册新用户：不传 id 时生成；手机号已注册时抛
+   * PhoneAlreadyRegisteredError（并发下同样抛它，不冒成 500）。createdAt 由仓库记录创建时刻。
    */
   createUser(input: {
     id?: string;

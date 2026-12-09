@@ -17,6 +17,7 @@ import type {
   User,
   UserRole,
 } from "../core/ports";
+import { PhoneAlreadyRegisteredError } from "../core/ports";
 import * as schema from "./schema";
 
 /**
@@ -378,7 +379,7 @@ export class PostgresRepository implements Repository {
       // 并发下先查后插会漏：唯一约束兜底，转成业务错误不冒成 500。
       // 错误信息里不带手机号（日志只露后 3 位的约定）。
       if (isUniqueViolationOn(error, "users_phone_unique")) {
-        throw new Error("createUser: phone already registered");
+        throw new PhoneAlreadyRegisteredError();
       }
       throw error;
     }

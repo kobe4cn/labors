@@ -1,3 +1,4 @@
+import { PhoneAlreadyRegisteredError } from "../core/ports";
 import type { Clock, Repository, SmsSender, User, UserRole } from "../core/ports";
 import {
   CODE_TTL_MS,
@@ -131,11 +132,10 @@ export function createOtpService(deps: {
     } catch (error) {
       // 并发下另一个请求刚用同一个码注册了这个手机号：
       // 落到登录路径，不把业务冲突冒成异常。
-      const registered =
-        error instanceof Error && /already registered/.test(error.message);
-      const existing = registered
-        ? await repo.getUserByPhone(phone)
-        : undefined;
+      const existing =
+        error instanceof PhoneAlreadyRegisteredError
+          ? await repo.getUserByPhone(phone)
+          : undefined;
       if (existing === undefined) {
         throw error;
       }

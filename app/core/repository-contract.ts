@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
 import type { NewLedgerEntry } from "./ledger";
+import { PhoneAlreadyRegisteredError } from "./ports";
 import type { Assignment, NewJob, OtpChallenge, Repository } from "./ports";
 
 /**
@@ -313,7 +314,7 @@ export function repositoryContract(
       await repo.createUser({ phone: "+64211234567", role: "worker" });
       await expect(
         repo.createUser({ phone: "+64211234567", role: "requester" }),
-      ).rejects.toThrow(/already registered/);
+      ).rejects.toBeInstanceOf(PhoneAlreadyRegisteredError);
     });
 
     it("getUser / getUserByPhone 查不存在的返回 undefined", async () => {
