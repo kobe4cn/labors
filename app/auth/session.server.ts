@@ -6,9 +6,9 @@
 // 客户端不理会时服务端照样拒绝。顶层不读环境变量：路由模块在
 // `npm run build` 时会被静态执行（collect exports），惰性创建到调用时才读。
 import { existsSync } from "node:fs";
-import { createCookieSessionStorage } from "react-router";
+import { createCookieSessionStorage, data, redirect } from "react-router";
 
-import type { User } from "../core/ports";
+import type { User, UserRole } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
 
@@ -103,4 +103,50 @@ export async function destroySession(request: Request): Promise<string> {
   const storage = getSessionStorage();
   const session = await storage.getSession(request.headers.get("Cookie"));
   return storage.destroySession(session);
+}
+
+/**
+ * 只放行站内跳转目标（#75）：以单个 `/` 开头且不含反斜杠的字符串。
+ * `//host`（协议相对，浏览器会当外站）、`/\host`（部分浏览器把 `\`
+ * 当 `/`）、绝对 URL、空值、非字符串一律回落 `/`，防止登录后跳去外站。
+ * 查询参数和表单里的 redirectTo 都要过这一道再用。
+ */
+export function safeRedirectTo(value: unknown): string {
+  if (typeof value !== "string" || value === "") {
+    return "/";
+  }
+  if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    return "/";
+  }
+  return value;
+}
+
+/**
+ * 受保护路由的入口（#75）：未登录时 302 到
+ * `/login?redirectTo=<原路径含查询串>`，登录后回到原页面。
+ */
+export async function requireUser(request: Request): Promise<User> {
+  const user = await getCurrentUser(request);
+  if (!user) {
+    const url = new URL(request.url);
+    throw redirect(
+      `/login?redirectTo=${encodeURIComponent(url.pathname + url.search)}`,
+    );
+  }
+  return user;
+}
+
+/**
+ * 指定角色之一才放行（#75）：先走 requireUser（未登录跳登录页），
+ * 已登录但角色不符时抛 403（写法同 app/dev-session.server.ts 的 requireDev）。
+ */
+export async function requireRole(
+  request: Request,
+  ...roles: UserRole[]
+): Promise<User> {
+  const user = await requireUser(request);
+  if (!roles.includes(user.role)) {
+    throw data(null, { status: 403 });
+  }
+  return user;
 }

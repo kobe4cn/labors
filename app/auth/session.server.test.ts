@@ -121,6 +121,88 @@ describe("登录会话 cookie", () => {
   });
 });
 
+describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
+  it("requireUser 未登录时 302 到 /login?redirectTo=<原路径含查询串>", async () => {
+    const { requireUser } = await loadSessionServer();
+
+    let caught: unknown;
+    try {
+      await requireUser(new Request("http://x/a?b=1"));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Fa%3Fb%3D1",
+    );
+  });
+
+  it("requireUser 已登录时返回当前用户", async () => {
+    const { commitLogin, requireUser } = await loadSessionServer();
+    const saved = await state.repo!.createUser({ ...WORKER });
+    const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    await expect(
+      requireUser(new Request("http://x/a", { headers: { Cookie: setCookie } })),
+    ).resolves.toEqual(saved);
+  });
+
+  it("requireRole 角色不符时抛出 403，角色相符时返回用户", async () => {
+    const { commitLogin, requireRole } = await loadSessionServer();
+    const saved = await state.repo!.createUser({ ...WORKER });
+    const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+    const request = new Request("http://x/a", { headers: { Cookie: setCookie } });
+
+    let caught: unknown;
+    try {
+      await requireRole(request, "requester");
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+
+    await expect(requireRole(request, "worker", "operator")).resolves.toEqual(
+      saved,
+    );
+  });
+
+  it("requireRole 未登录时同样跳登录页", async () => {
+    const { requireRole } = await loadSessionServer();
+
+    let caught: unknown;
+    try {
+      await requireRole(new Request("http://x/a"), "worker");
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).headers.get("Location")).toBe(
+      "/login?redirectTo=%2Fa",
+    );
+  });
+
+  it("safeRedirectTo 只放行站内路径，其余回落 /", async () => {
+    const { safeRedirectTo } = await loadSessionServer();
+
+    expect(safeRedirectTo("/x")).toBe("/x");
+    expect(safeRedirectTo("/a?b=1")).toBe("/a?b=1");
+    // 协议相对、反斜杠开路、绝对 URL、含反斜杠、空值、非字符串一律 /。
+    expect(safeRedirectTo("//evil.com")).toBe("/");
+    expect(safeRedirectTo("/\\evil.com")).toBe("/");
+    expect(safeRedirectTo("\\evil.com")).toBe("/");
+    expect(safeRedirectTo("/x\\y")).toBe("/");
+    expect(safeRedirectTo("https://evil.com")).toBe("/");
+    expect(safeRedirectTo("")).toBe("/");
+    expect(safeRedirectTo(null)).toBe("/");
+    expect(safeRedirectTo(undefined)).toBe("/");
+    expect(safeRedirectTo(42)).toBe("/");
+  });
+});
+
 describe("会话过期（服务端检查 exp）", () => {
   it("签发后 29 天内仍能解析出用户，30 天后同一个 cookie 解析为 undefined", async () => {
     vi.setSystemTime(new Date("2026-12-09T08:00:00.000Z"));

@@ -1,0 +1,100 @@
+// 按角色收口的命令门面（#75，#7 决定「授权」）：loader / action 先用
+// requireUser / requireRole 拿到会话用户，再从这里取命令。约定：
+// - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
+//   输入里即使夹带 requesterId 也会被覆盖），不信任表单。
+// - 角色映射：requester → publishJob / accept；worker → grab / checkIn /
+//   submitCompletionEvidence；operator → runPayout / advanceToNow /
+//   listPayouts / getLedger；getJob / listOpenJobs / getAssignment 所有
+//   登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
+// - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
+//   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
+import { data } from "react-router";
+
+import type { LedgerEntry } from "../core/ledger";
+import type { Marketplace, PublishJobInput } from "../core/marketplace";
+import type { Assignment, Job, Payout, User, UserRole } from "../core/ports";
+
+/** 发布命令不含 requesterId：操作者取自会话，调用方不能指定。 */
+export type PublishJobCommand = Omit<PublishJobInput, "requesterId">;
+type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
+type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
+
+export interface Commands {
+  /** Requester 发布一口价 Job 并付款。 */
+  publishJob(input: PublishJobCommand): Promise<Job>;
+  /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
+  accept(assignmentId: string): Promise<Assignment>;
+  /** Worker 按一口价 Grab。 */
+  grab(jobId: string): Promise<Assignment>;
+  /** Worker 到场 Check-in（附 Before Photo）。 */
+  checkIn(assignmentId: string, input: CheckInInput): Promise<Assignment>;
+  /** Worker 提交 Completion Evidence。 */
+  submitCompletionEvidence(
+    assignmentId: string,
+    input: EvidenceInput,
+  ): Promise<Assignment>;
+  /** Operator 触发 Payout，操作者记录为会话用户。 */
+  runPayout(): Promise<Payout>;
+  /** Operator 推进到期规则。 */
+  advanceToNow(): Promise<void>;
+  /** Operator 查已发生的 Payout。 */
+  listPayouts(): Promise<Payout[]>;
+  /** Operator 查账本。 */
+  getLedger(): Promise<LedgerEntry[]>;
+  /** 以下查询所有登录用户都可调。 */
+  getJob(id: string): Promise<Job | undefined>;
+  listOpenJobs(): Promise<Job[]>;
+  getAssignment(id: string): Promise<Assignment | undefined>;
+}
+
+/** 返回按 user.role 收口的 Marketplace 门面。 */
+export function commandsFor(user: User, marketplace: Marketplace): Commands {
+  function denyIfNot(...roles: UserRole[]): void {
+    if (!roles.includes(user.role)) {
+      throw data(null, { status: 403 });
+    }
+  }
+
+  return {
+    async publishJob(input) {
+      denyIfNot("requester");
+      // requesterId 以会话为准，输入里夹带的值一律覆盖。
+      return marketplace.publishJob({ ...input, requesterId: user.id });
+    },
+    async accept(assignmentId) {
+      denyIfNot("requester");
+      return marketplace.accept(user.id, assignmentId);
+    },
+    async grab(jobId) {
+      denyIfNot("worker");
+      return marketplace.grab(user.id, jobId);
+    },
+    async checkIn(assignmentId, input) {
+      denyIfNot("worker");
+      return marketplace.checkIn(user.id, assignmentId, input);
+    },
+    async submitCompletionEvidence(assignmentId, input) {
+      denyIfNot("worker");
+      return marketplace.submitCompletionEvidence(user.id, assignmentId, input);
+    },
+    async runPayout() {
+      denyIfNot("operator");
+      return marketplace.runPayout(user.id);
+    },
+    async advanceToNow() {
+      denyIfNot("operator");
+      return marketplace.advanceToNow();
+    },
+    async listPayouts() {
+      denyIfNot("operator");
+      return marketplace.listPayouts();
+    },
+    async getLedger() {
+      denyIfNot("operator");
+      return marketplace.getLedger();
+    },
+    getJob: (id) => marketplace.getJob(id),
+    listOpenJobs: () => marketplace.listOpenJobs(),
+    getAssignment: (id) => marketplace.getAssignment(id),
+  };
+}

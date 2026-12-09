@@ -1,13 +1,19 @@
 // /login：手机号 + 验证码登录（#7 的决定，#74）。一个页面三种状态：
 // 填手机号 → 填验证码 → 新号码选角色；action 按 intent 分派，成功后写
-// 30 天 cookie 会话（app/auth/session.server）并跳首页。语言暂时用
-// resolveLang(undefined)（默认英文），语言偏好在 #76 接入。
+// 30 天 cookie 会话（app/auth/session.server）并跳 redirectTo 指向的
+// 站内页面（#75：目标全程随查询参数 / 表单隐藏域携带，过 safeRedirectTo，
+// 外站一律回落 /）。语言暂时用 resolveLang(undefined)（默认英文），
+// 语言偏好在 #76 接入。
 import { Form, Link, data, redirect, useActionData, useLoaderData } from "react-router";
 import type { Route } from "./+types/login";
 
 import type { OtpService } from "../auth/otp-service";
 import { getOtpService } from "../auth/otp.server";
-import { commitLogin, getCurrentUser } from "../auth/session.server";
+import {
+  commitLogin,
+  getCurrentUser,
+  safeRedirectTo,
+} from "../auth/session.server";
 import { rejectCrossSitePost } from "../http.server";
 import { resolveLang, t, type MessageKey } from "../i18n";
 import { Alert } from "../ui/alert";
@@ -32,6 +38,8 @@ interface ActionData {
   step: Step;
   phone?: string;
   code?: string;
+  /** 已过 safeRedirectTo 的站内跳转目标，随每步表单隐藏域带回。 */
+  redirectTo: string;
   error?: RequestFailReason | VerifyFailReason;
 }
 
@@ -54,11 +62,13 @@ function formString(form: FormData, key: string): string {
 }
 
 export async function loader({ request }: Route.LoaderArgs) {
-  // 已登录就不再看登录页。
+  const url = new URL(request.url);
+  const redirectTo = safeRedirectTo(url.searchParams.get("redirectTo"));
+  // 已登录就不再看登录页，直接回目标页。
   if (await getCurrentUser(request)) {
-    throw redirect("/");
+    throw redirect(redirectTo);
   }
-  return { lang: resolveLang(undefined) };
+  return { lang: resolveLang(undefined), redirectTo };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -69,15 +79,20 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const form = await request.formData();
   const intent = form.get("intent");
+  // 目标来自查询参数 / 表单隐藏域，进任何返回值前先收口成站内路径。
+  const redirectTo = safeRedirectTo(formString(form, "redirectTo"));
   const otp = getOtpService();
 
   if (intent === "request") {
     const phone = formString(form, "phone");
     const result = await otp.requestCode(phone);
     if (result.ok) {
-      return data<ActionData>({ step: "code", phone });
+      return data<ActionData>({ step: "code", phone, redirectTo });
     }
-    return data<ActionData>({ step: "phone", error: result.reason }, { status: 400 });
+    return data<ActionData>(
+      { step: "phone", redirectTo, error: result.reason },
+      { status: 400 },
+    );
   }
 
   if (intent === "verify") {
@@ -87,32 +102,44 @@ export async function action({ request }: Route.ActionArgs) {
     const role = SELF_SIGNUP_ROLES.find((option) => option === submitted);
     const result = await otp.verifyCode(phone, code, role);
     if (result.ok) {
-      return redirect("/", {
+      return redirect(redirectTo, {
         headers: { "Set-Cookie": await commitLogin(request, result.user.id) },
       });
     }
     if (result.reason === "role_required") {
       // 新号码：带上同一个码切到选角色状态再提交（会多计一次尝试）。
-      return data<ActionData>({ step: "role", phone, code }, { status: 400 });
+      return data<ActionData>(
+        { step: "role", phone, code, redirectTo },
+        { status: 400 },
+      );
     }
     return data<ActionData>(
-      { step: "code", phone, error: result.reason },
+      { step: "code", phone, redirectTo, error: result.reason },
       { status: 400 },
     );
   }
 
   // 未知 intent（含篡改）：回到第一步，不报服务器错误。
-  return data<ActionData>({ step: "phone" }, { status: 400 });
+  return data<ActionData>({ step: "phone", redirectTo }, { status: 400 });
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "auth.login.metaTitle") }];
 }
 
-function PhoneStep({ lang, error }: { lang: ReturnType<typeof resolveLang>; error?: ActionData["error"] }) {
+function PhoneStep({
+  lang,
+  redirectTo,
+  error,
+}: {
+  lang: ReturnType<typeof resolveLang>;
+  redirectTo: string;
+  error?: ActionData["error"];
+}) {
   return (
     <Form method="post" className="flex flex-col gap-4">
       <input type="hidden" name="intent" value="request" />
+      <input type="hidden" name="redirectTo" value={redirectTo} />
       <Field
         label={t(lang, "auth.phone.label")}
         help={t(lang, "auth.phone.help")}
@@ -140,10 +167,12 @@ function PhoneStep({ lang, error }: { lang: ReturnType<typeof resolveLang>; erro
 function CodeStep({
   lang,
   phone,
+  redirectTo,
   error,
 }: {
   lang: ReturnType<typeof resolveLang>;
   phone: string;
+  redirectTo: string;
   error?: ActionData["error"];
 }) {
   return (
@@ -158,6 +187,7 @@ function CodeStep({
       <Form method="post" className="flex flex-col gap-4">
         <input type="hidden" name="intent" value="verify" />
         <input type="hidden" name="phone" value={phone} />
+        <input type="hidden" name="redirectTo" value={redirectTo} />
         <Field label={t(lang, "auth.code.title")}>
           {(control) => (
             <Input
@@ -178,7 +208,11 @@ function CodeStep({
         ) : null}
         <Button type="submit">{t(lang, "auth.code.submit")}</Button>
       </Form>
-      <Link to="/login" className="text-center text-sm text-primary underline">
+      {/* 换号码回到第一步时目标不能丢：带回查询参数。 */}
+      <Link
+        to={`/login?redirectTo=${encodeURIComponent(redirectTo)}`}
+        className="text-center text-sm text-primary underline"
+      >
         {t(lang, "auth.code.changePhone")}
       </Link>
     </div>
@@ -189,10 +223,12 @@ function RoleStep({
   lang,
   phone,
   code,
+  redirectTo,
 }: {
   lang: ReturnType<typeof resolveLang>;
   phone: string;
   code: string;
+  redirectTo: string;
 }) {
   return (
     <div className="flex flex-col gap-4">
@@ -205,6 +241,7 @@ function RoleStep({
         <input type="hidden" name="intent" value="verify" />
         <input type="hidden" name="phone" value={phone} />
         <input type="hidden" name="code" value={code} />
+        <input type="hidden" name="redirectTo" value={redirectTo} />
         {SELF_SIGNUP_ROLES.map((role) => (
           <Button key={role} type="submit" name="role" value={role} variant="secondary">
             {t(lang, `auth.role.${role}`)}
@@ -216,33 +253,50 @@ function RoleStep({
 }
 
 // 按 step 选出要渲染的那一步；phone 缺失时（不该发生）回到填手机号。
+// redirectTo 优先取 action 返回值（POST 后），否则用 loader 的查询参数。
 function renderStep(
   step: Step,
   actionData: ActionData | undefined,
   lang: ReturnType<typeof resolveLang>,
+  redirectTo: string,
 ) {
   const phone = actionData?.phone;
   switch (step) {
     case "code":
       if (phone !== undefined) {
-        return <CodeStep lang={lang} phone={phone} error={actionData?.error} />;
+        return (
+          <CodeStep
+            lang={lang}
+            phone={phone}
+            redirectTo={redirectTo}
+            error={actionData?.error}
+          />
+        );
       }
       break;
     case "role":
       if (phone !== undefined) {
-        return <RoleStep lang={lang} phone={phone} code={actionData?.code ?? ""} />;
+        return (
+          <RoleStep
+            lang={lang}
+            phone={phone}
+            code={actionData?.code ?? ""}
+            redirectTo={redirectTo}
+          />
+        );
       }
       break;
     case "phone":
       break;
   }
-  return <PhoneStep lang={lang} error={actionData?.error} />;
+  return <PhoneStep lang={lang} redirectTo={redirectTo} error={actionData?.error} />;
 }
 
 export default function Login() {
-  const { lang } = useLoaderData<typeof loader>();
+  const { lang, redirectTo: loaderRedirectTo } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const step: Step = actionData?.step ?? "phone";
+  const redirectTo = actionData?.redirectTo ?? loaderRedirectTo;
 
   return (
     <main className="container mx-auto px-4 py-16">
@@ -253,7 +307,7 @@ export default function Login() {
             {t(lang, "auth.login.description")}
           </p>
         </div>
-        {renderStep(step, actionData, lang)}
+        {renderStep(step, actionData, lang, redirectTo)}
       </Card>
     </main>
   );
