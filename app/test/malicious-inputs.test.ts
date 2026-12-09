@@ -86,21 +86,9 @@ describe("normalizePhone × 恶意输入用例集", () => {
     },
   );
 
-  // 控制字符类：TAB/LF/CR/VT/FF 属于 \s，会被规范化先剥掉（"021\t1234567"
-  // 是合法输入），所以断言写成「返回 undefined，或返回值只含数字和 +、
-  // 不含任何控制字符」；NUL、DEL 不是 \s，规范化剥不掉，必须 undefined。
-  it.each(controlChars)(
-    "$label：undefined，或只含数字和 + 且不含任何控制字符",
-    ({ label, value }) => {
-      const result = normalizePhone(value);
-      if (label.startsWith("NUL") || label.startsWith("DEL")) {
-        expect(result).toBeUndefined();
-        return;
-      }
-      if (result !== undefined) {
-        expect(result).toMatch(/^[0-9+]+$/);
-        expect(/[\u0000-\u001f\u007f]/.test(result)).toBe(false);
-      }
-    },
-  );
+  // 控制字符类：#114 起规范化只去掉 U+0020 普通空格，TAB/LF/CR/VT/FF
+  // 和 NUL、DEL 一样留在串里过不了号码正则，一律拒绝。
+  it.each(controlChars)("$label：返回 undefined", ({ value }) => {
+    expect(normalizePhone(value)).toBeUndefined();
+  });
 });

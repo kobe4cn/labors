@@ -11,7 +11,12 @@ export interface MaliciousCase<T> {
   value: T;
 }
 
-/** C0 控制字符和 DEL：单独出现，以及夹在 `/` 和 `/evil.com` 之间（路径场景）。 */
+/**
+ * C0 控制字符和 DEL：单独出现、夹在 `/` 和 `/evil.com` 之间（路径场景），
+ * 以及夹在合法手机号中间（#114：手机号只去 U+0020 普通空格，其他空白
+ * 一律拒绝——这五种 `\s` 字符的手机号形态防的是 `\s+` 式剥空白的回归；
+ * NUL、DEL 不是 `\s`，单独和路径形态已够）。
+ */
 export const controlChars: readonly MaliciousCase<string>[] = [
   { label: "TAB（单独）", value: "\t" },
   { label: "LF（单独）", value: "\n" },
@@ -27,6 +32,11 @@ export const controlChars: readonly MaliciousCase<string>[] = [
   { label: "VT 夹在路径里 /<VT>/evil.com", value: "/\u000B/evil.com" },
   { label: "FF 夹在路径里 /<FF>/evil.com", value: "/\u000C/evil.com" },
   { label: "DEL 夹在路径里 /<DEL>/evil.com", value: "/\u007F/evil.com" },
+  { label: "TAB 夹在手机号里 021<TAB>0000001", value: "021\t0000001" },
+  { label: "LF 夹在手机号里 021<LF>0000001", value: "021\n0000001" },
+  { label: "CR 夹在手机号里 021<CR>0000001", value: "021\r0000001" },
+  { label: "VT 夹在手机号里 021<VT>0000001", value: "021\u000B0000001" },
+  { label: "FF 夹在手机号里 021<FF>0000001", value: "021\u000C0000001" },
 ];
 
 /** 反斜杠和斜杠组合：反斜杠会被 WHATWG URL 当斜杠，`//` 开头是协议相对外站。 */
