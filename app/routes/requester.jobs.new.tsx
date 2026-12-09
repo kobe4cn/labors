@@ -1,9 +1,10 @@
 // 发布工单页主路径（issue 168，design-system/labors/pages/requester.md 第 2 节）：
 // 单页表单（工单内容 → 时间与地点 → 价格）+ 右侧价格汇总卡（随输入实时
 // 更新，占位费率算 Service Fee，ADR 0004：Job 价格与 Service Fee 分开展示
-// 不合成总价）+ 付款区块（fake 支付网关，标明测试支付）。地址输入不在本票
-// （等 issue 163 合并后另开票）。Core 拒绝映射到字段、完整不可信输入校验分别归
-// issue 144 拆出的后两张子票。
+// 不合成总价）+ 付款区块（fake 支付网关，标明测试支付；真实网关接入前生产
+// 环境隐藏支付入口，显示「在线支付尚未开放」）。地址输入不在本票（等 issue
+// 163 合并后另开票）。Core 拒绝映射到字段、完整不可信输入校验分别归 issue
+// 144 拆出的后两张子票。
 import { useState } from "react";
 import {
   Form,
@@ -17,7 +18,10 @@ import type { Route } from "./+types/requester.jobs.new";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerMarketplace,
+  isPaymentGatewayAvailable,
+} from "../core/marketplace.server";
 import { PLACEHOLDER_SERVICE_FEE_POLICY } from "../core/service-fee";
 import { t } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
@@ -41,7 +45,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   await requireRole(request, "requester");
   const lang = await getLang(request);
-  return { lang, defaults: { date: nzTomorrow(new Date()), start: "09:00", end: "11:00" } };
+  return {
+    lang,
+    paymentsAvailable: isPaymentGatewayAvailable(),
+    defaults: { date: nzTomorrow(new Date()), start: "09:00", end: "11:00" },
+  };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -51,6 +59,11 @@ export async function action({ request }: Route.ActionArgs) {
     return forbidden;
   }
   const user = await requireRole(request, "requester");
+  // 真实网关接入前生产环境没有支付入口：明确的 503，不碰库也不扣款
+  //（否则 getServerMarketplace 会因 fake 网关抛错变无提示的 500）。
+  if (!isPaymentGatewayAvailable()) {
+    return data({ paymentsUnavailable: true }, { status: 503 });
+  }
   const form = await request.formData();
   const parsed = parsePublishForm(form);
   if (!parsed.ok) {
@@ -78,20 +91,24 @@ function nzTomorrow(now: Date): string {
 }
 
 export default function RequesterNewJobPage() {
-  const { lang, defaults } = useLoaderData<typeof loader>();
+  const { lang, defaults, paymentsAvailable } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
-  // defaultValue 优先取 action 回填的用户原样输入，让失败重试不重填。
-  const values = actionData?.values;
+  // actionData 是 400（errors + values）与 503（paymentsUnavailable）的并集，
+  // 取回填 / 错误前先用 in 收窄到 400 那一支。
+  const values = actionData !== undefined && "values" in actionData ? actionData.values : undefined;
   const fieldValue = (field: PublishField, fallback = ""): string =>
     values?.[field] ?? fallback;
   const errorText = (
     field: PublishField,
   ): string | undefined => {
-    const code: PublishErrorCode | undefined = actionData?.errors?.[field];
+    const code: PublishErrorCode | undefined =
+      actionData !== undefined && "errors" in actionData
+        ? actionData.errors[field]
+        : undefined;
     return code === undefined ? undefined : t(lang, `requester.postJob.error.${code}`);
   };
 
@@ -228,19 +245,32 @@ export default function RequesterNewJobPage() {
               lang={lang}
             />
           </Card>
-          <Alert
-            tone="warning"
-            title={t(lang, "requester.postJob.testPayment.title")}
-          >
-            {t(lang, "requester.postJob.testPayment.body")}
-          </Alert>
-          <Button
-            type="submit"
-            loading={submitting}
-            loadingLabel={t(lang, "common.ui.loading")}
-          >
-            {t(lang, "requester.postJob.submit")}
-          </Button>
+          {paymentsAvailable ? (
+            <>
+              <Alert
+                tone="warning"
+                title={t(lang, "requester.postJob.testPayment.title")}
+              >
+                {t(lang, "requester.postJob.testPayment.body")}
+              </Alert>
+              <Button
+                type="submit"
+                loading={submitting}
+                loadingLabel={t(lang, "common.ui.loading")}
+              >
+                {t(lang, "requester.postJob.submit")}
+              </Button>
+            </>
+          ) : (
+            // 真实网关接入前生产环境没有支付入口（打回 3）：不渲染测试支付
+            // 提示与付款按钮，说明在线支付尚未开放。
+            <Alert
+              tone="info"
+              title={t(lang, "requester.postJob.paymentsUnavailable.title")}
+            >
+              {t(lang, "requester.postJob.paymentsUnavailable.body")}
+            </Alert>
+          )}
         </div>
       </Form>
     </div>

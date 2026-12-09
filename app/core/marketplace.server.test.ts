@@ -70,3 +70,12 @@ describe("getServerMarketplace", () => {
     expect(() => getServerMarketplace()).toThrow(/支付/);
   });
 });
+
+describe("isPaymentGatewayAvailable（打回 3：支付入口的开关）", () => {
+  it("非生产环境 true；生产环境 false（真实网关接入后改按配置判断）", async () => {
+    const { isPaymentGatewayAvailable } = await import("./marketplace.server");
+    expect(isPaymentGatewayAvailable()).toBe(true);
+    state.production = true;
+    expect(isPaymentGatewayAvailable()).toBe(false);
+  });
+});

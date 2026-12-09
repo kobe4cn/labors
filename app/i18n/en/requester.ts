@@ -32,6 +32,11 @@ export default {
   "requester.postJob.testPayment.title": "Test payment",
   "requester.postJob.testPayment.body":
     "This is a test payment — no real money will be charged.",
+  // 真实支付网关接入前（#5）生产环境隐藏支付入口（打回 3）
+  "requester.postJob.paymentsUnavailable.title":
+    "Online payments are not available yet",
+  "requester.postJob.paymentsUnavailable.body":
+    "Online payment hasn't launched yet — you'll be able to post jobs with payment once it goes live.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
   "requester.postJob.error.priceTooHigh":

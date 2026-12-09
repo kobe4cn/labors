@@ -43,3 +43,13 @@ export function getServerMarketplace(): Marketplace {
   });
   return singleton;
 }
+
+/**
+ * 在线支付是否已接入：真实网关接入前（#5）生产环境没有可用网关（上面
+ * serverPaymentGateway 会抛错），路由据此隐藏支付入口而不是让 POST 500。
+ * 判断留在网关工厂这一层，路由不读环境（conventions：NODE_ENV 只在
+ * env.server.ts）；接入真实网关后改成按配置判断。
+ */
+export function isPaymentGatewayAvailable(): boolean {
+  return !isProduction();
+}
