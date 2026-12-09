@@ -98,10 +98,6 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   const { clock, repo, payments, notifier, photos, serviceFeePolicy } = deps;
   const dueRules = deps.dueRules ?? [];
 
-  // runPayout 用 promise 链互斥：并发的下一次等上一次记账完成后
-  // 才读余额快照，读到 0 就只记空 Payout，不会重复转账。
-  let payoutTurn: Promise<unknown> = Promise.resolve();
-
   /**
    * 「之前 / 之后 Acceptance」以这次调用读到的余额快照为界，
    * 不比较账本条目的 at：时钟不动时 Acceptance 与 Payout 的时间戳相同。
@@ -322,37 +318,39 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     },
 
     async advanceToNow() {
-      const now = clock.now();
-      const state = await repo.getSystemState();
-      if (state !== undefined) {
-        if (now.getTime() < state.lastAdvancedAt.getTime()) {
-          throw new Error(
-            `clock moved backwards: now ${now.toISOString()} is before last advance ${state.lastAdvancedAt.toISOString()}`,
-          );
+      // 时钟与 SystemState 都在锁内读：后拿到锁的进程必须看到先到者
+      // 保存的推进时间，才能靠「时钟不动」分支不重复执行规则；
+      // 在锁外读会拿到更早的快照而误判（甚至误抛 clock moved backwards）。
+      return repo.exclusive("advance", async () => {
+        const now = clock.now();
+        const state = await repo.getSystemState();
+        if (state !== undefined) {
+          if (now.getTime() < state.lastAdvancedAt.getTime()) {
+            throw new Error(
+              `clock moved backwards: now ${now.toISOString()} is before last advance ${state.lastAdvancedAt.toISOString()}`,
+            );
+          }
+          // 时钟不动：上次已按同一时间跑过规则，直接返回保持幂等
+          if (now.getTime() === state.lastAdvancedAt.getTime()) {
+            return;
+          }
         }
-        // 时钟不动：上次已按同一时间跑过规则，直接返回保持幂等
-        if (now.getTime() === state.lastAdvancedAt.getTime()) {
-          return;
+        for (const rule of dueRules) {
+          await rule(now);
         }
-      }
-      for (const rule of dueRules) {
-        await rule(now);
-      }
-      // 规则全部成功后才记录：中途失败时下次从旧时间重跑
-      await repo.saveSystemState({ lastAdvancedAt: now });
+        // 规则全部成功后才记录：中途失败时下次从旧时间重跑
+        await repo.saveSystemState({ lastAdvancedAt: now });
+      });
     },
 
     runPayout(operatorId) {
       if (operatorId === "") {
         return Promise.reject(new Error("operator id must not be empty"));
       }
-      const run = payoutTurn.then(() => executePayout(operatorId));
-      // 无论成败都放行下一次排队；调用方拿到的是原始结果
-      payoutTurn = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      return run;
+      // 互斥由 Repository 的 exclusive 提供（fake 是进程内 promise 链，
+      // PostgreSQL 是 advisory lock）：并发 / 跨进程的下一次等这一次
+      // 记账完成后才读余额快照，读到 0 就只记空 Payout。
+      return repo.exclusive("payout", () => executePayout(operatorId));
     },
 
     listPayouts() {

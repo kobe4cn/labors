@@ -172,4 +172,14 @@ export interface Repository {
   /** 系统状态；从未 advanceToNow 过时为 undefined。 */
   getSystemState(): Promise<SystemState | undefined>;
   saveSystemState(state: SystemState): Promise<void>;
+  /**
+   * 互斥段：同一 key 的调用串行执行（上一次结束——无论成败——后
+   * 才开始下一次），跨进程有效（PostgreSQL 用 advisory lock）；
+   * 不同 key 互不阻塞。不要在 fn 内再调另一个 key 的 exclusive，
+   * 避免两把锁交叉等待。
+   */
+  exclusive<T>(
+    key: "payout" | "advance",
+    fn: () => Promise<T>,
+  ): Promise<T>;
 }
