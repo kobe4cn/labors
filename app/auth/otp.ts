@@ -1,10 +1,13 @@
-import { createHash, randomInt } from "node:crypto";
+import { createHmac, randomInt } from "node:crypto";
+
+import { otpKey } from "./secret.server";
 
 /**
- * 验证码（OTP）的纯规则（#7 的决定）：6 位数字码、5 分钟有效、
+ * 验证码（OTP）的规则（#7 的决定）：6 位数字码、5 分钟有效、
  * 最多尝试 5 次、同一手机号 60 秒内只能发一次；存储里只留哈希，
  * 明文只出现在发给 SmsSender 的消息里。日志里输出手机号时用
- * maskPhone 只露后 3 位。
+ * maskPhone 只露后 3 位。哈希用服务器密钥做 HMAC（#82），所以
+ * 本模块不再是完全不读环境变量的纯规则。
  */
 
 /** 验证码有效期（5 分钟）。 */
@@ -45,10 +48,15 @@ export function generateCode(): string {
 }
 
 /**
- * 验证码哈希：sha256(`${phone}:${code}`)。把手机号混进去，
- * 让拿不到手机号的泄露（比如只偷到 otp_challenges 表）无法直接
- * 离线枚举 6 位验证码。
+ * 验证码哈希：HMAC-SHA256，密钥 otpKey() 从 SESSION_SECRET 派生、
+ * 只在服务器上（#82）。手机号就存在 otp_challenges 同一行里，
+ * 光换 sha256(phone:code) 防不住离线枚举：验证码只有 10^6 种，
+ * 拿到表的人可以把每种组合都算一遍哈希来反推。改成 HMAC 后，
+ * 只拿到 otp_challenges 表算不出这些码对应的哈希，离线枚举无效；
+ * 要枚举得连服务器的密钥一起偷走。
  */
 export function hashCode(phone: string, code: string): string {
-  return createHash("sha256").update(`${phone}:${code}`).digest("hex");
+  return createHmac("sha256", otpKey())
+    .update(`${phone}:${code}`)
+    .digest("hex");
 }

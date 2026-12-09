@@ -100,7 +100,7 @@ describe("requestCode", () => {
     expect(challenge).toBeDefined();
   });
 
-  it("存储里只有验证码哈希：codeHash 等于 sha256(phone:code)，不是明文", async () => {
+  it("存储里只有验证码哈希：codeHash 等于 hashCode 的 HMAC，不是明文", async () => {
     const { repo, sms, otp } = setup();
     await otp.requestCode("+64211234567");
     const code = lastCode(sms);
