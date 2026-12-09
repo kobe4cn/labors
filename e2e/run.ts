@@ -198,14 +198,22 @@ function isPgErrorCode(error: unknown, code: string): boolean {
 
 /**
  * 复用库模式（E2E_REUSE_DB=1，角色没有 CREATEDB 时）：清空 public 下全部
- * 表。不能 import app/db/test-db.ts——它在顶层 import 了 vitest。
+ * 业务表。不能 import app/db/test-db.ts——它在顶层 import 了 vitest。
  * 表名来自服务端 catalog（都是我们自己的迁移建的 ASCII 标识符），拼进
  * TRUNCATE 前仍加引号。
+ *
+ * 迁移写入的参考数据表（categories，#173 的 15 行预置）不清：迁移日志在
+ * drizzle schema 里不会被清，runMigrations 不会重放 INSERT，清掉就永久
+ * 丢了（复用库同时也是 Vitest 的测试库）。jobs 对它的外键只是单向引用，
+ * TRUNCATE ... CASCADE 不会波及 categories。
  */
+const PRESERVED_TABLES = new Set(["categories"]);
+
 async function truncateAllTables(pool: Pool): Promise<void> {
-  const { rows } = await pool.query<{ tablename: string }>(
+  const { rows: allRows } = await pool.query<{ tablename: string }>(
     "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
   );
+  const rows = allRows.filter((row) => !PRESERVED_TABLES.has(row.tablename));
   if (rows.length === 0) {
     return;
   }
