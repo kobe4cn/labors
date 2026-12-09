@@ -208,6 +208,30 @@ function RoleStep({
   );
 }
 
+// 按 step 选出要渲染的那一步；phone 缺失时（不该发生）回到填手机号。
+function renderStep(
+  step: Step,
+  actionData: ActionData | undefined,
+  lang: ReturnType<typeof resolveLang>,
+) {
+  const phone = actionData?.phone;
+  switch (step) {
+    case "code":
+      if (phone !== undefined) {
+        return <CodeStep lang={lang} phone={phone} error={actionData?.error} />;
+      }
+      break;
+    case "role":
+      if (phone !== undefined) {
+        return <RoleStep lang={lang} phone={phone} code={actionData?.code ?? ""} />;
+      }
+      break;
+    case "phone":
+      break;
+  }
+  return <PhoneStep lang={lang} error={actionData?.error} />;
+}
+
 export default function Login() {
   const { lang } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
@@ -222,17 +246,7 @@ export default function Login() {
             {t(lang, "auth.login.description")}
           </p>
         </div>
-        {step === "code" && actionData?.phone !== undefined ? (
-          <CodeStep lang={lang} phone={actionData.phone} error={actionData.error} />
-        ) : step === "role" && actionData?.phone !== undefined ? (
-          <RoleStep
-            lang={lang}
-            phone={actionData.phone}
-            code={actionData.code ?? ""}
-          />
-        ) : (
-          <PhoneStep lang={lang} error={actionData?.error} />
-        )}
+        {renderStep(step, actionData, lang)}
       </Card>
     </main>
   );
