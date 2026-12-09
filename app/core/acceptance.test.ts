@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   ACCEPTANCE_WINDOW_MS,
   MAX_REJECTION_REASON_LENGTH,
+  REWORK_WINDOW_MS,
   isAcceptanceDue,
+  isReworkExpired,
   nextAfterRejection,
   validateRejection,
 } from "./acceptance";
@@ -28,6 +30,15 @@ function evidenceSubmittedAt(submittedAt: Date): Assignment {
     },
     variations: [],
     rejections: [],
+  };
+}
+
+/** 一条打回记录，只指定时刻（isReworkExpired / nextAfterRejection 共用）。 */
+function rejectionAt(rejectedAt: Date): Rejection {
+  return {
+    reason: { text: "Not clean enough.", lang: "en" },
+    photoRefs: ["photo-9"],
+    rejectedAt,
   };
 }
 
@@ -69,6 +80,73 @@ describe("isAcceptanceDue", () => {
       evidence: undefined,
     };
     expect(isAcceptanceDue(assignment, DUE_AT)).toBe(false);
+  });
+});
+
+const LAST_REJECTED_AT = new Date("2026-12-08T10:00:00.000Z");
+const REWORK_DUE_AT = new Date(LAST_REJECTED_AT.getTime() + REWORK_WINDOW_MS);
+
+/** status = rejected、带指定打回记录的 Assignment。 */
+function rejectedAssignmentWith(rejections: Rejection[]): Assignment {
+  return {
+    ...evidenceSubmittedAt(SUBMITTED_AT),
+    status: "rejected",
+    rejections,
+  };
+}
+
+describe("isReworkExpired", () => {
+  it("时限常量是 48 小时", () => {
+    expect(REWORK_WINDOW_MS).toBe(48 * 3600_000);
+  });
+
+  it("距最后一次打回差 1ms 不到 48 小时：未到期", () => {
+    const now = new Date(REWORK_DUE_AT.getTime() - 1);
+    expect(
+      isReworkExpired(rejectedAssignmentWith([rejectionAt(LAST_REJECTED_AT)]), now),
+    ).toBe(false);
+  });
+
+  it("距最后一次打回正好 48 小时：到期（>= 与 72 小时规则一致）", () => {
+    expect(
+      isReworkExpired(rejectedAssignmentWith([rejectionAt(LAST_REJECTED_AT)]), REWORK_DUE_AT),
+    ).toBe(true);
+  });
+
+  it("距最后一次打回超过 48 小时：到期", () => {
+    const now = new Date(REWORK_DUE_AT.getTime() + 24 * 3600_000);
+    expect(
+      isReworkExpired(rejectedAssignmentWith([rejectionAt(LAST_REJECTED_AT)]), now),
+    ).toBe(true);
+  });
+
+  it("不是 rejected（如 evidenceSubmitted，Rework 重交后）时：无论距打回多久都不到期", () => {
+    const assignment: Assignment = {
+      ...rejectedAssignmentWith([rejectionAt(LAST_REJECTED_AT)]),
+      status: "evidenceSubmitted",
+    };
+    expect(isReworkExpired(assignment, REWORK_DUE_AT)).toBe(false);
+  });
+
+  it("rejected 但缺少 rejections（防御非法状态）：不到期", () => {
+    expect(isReworkExpired(rejectedAssignmentWith([]), REWORK_DUE_AT)).toBe(
+      false,
+    );
+  });
+
+  it("多条 rejections 时取最后一条：早一次打回已过 48 小时、最后一次未满，仍不到期", () => {
+    const earlier = rejectionAt(
+      new Date(LAST_REJECTED_AT.getTime() - 72 * 3600_000),
+    );
+    const assignment = rejectedAssignmentWith([
+      earlier,
+      rejectionAt(LAST_REJECTED_AT),
+    ]);
+    // 取最后一条：未到期；若错误地取第一条会误判为到期
+    expect(
+      isReworkExpired(assignment, new Date(REWORK_DUE_AT.getTime() - 1)),
+    ).toBe(false);
+    expect(isReworkExpired(assignment, REWORK_DUE_AT)).toBe(true);
   });
 });
 
@@ -271,14 +349,6 @@ describe("validateRejection（验收标准逐行）", () => {
 
 describe("nextAfterRejection", () => {
   const REJECTED_AT = new Date("2026-12-08T10:00:00.000Z");
-
-  function rejectionAt(rejectedAt: Date): Rejection {
-    return {
-      reason: { text: "Not clean enough.", lang: "en" },
-      photoRefs: ["photo-9"],
-      rejectedAt,
-    };
-  }
 
   it("第一次打回：status → rejected，rejections 追加一条，没有 disputedAt", () => {
     const assignment = evidenceSubmittedAt(SUBMITTED_AT);

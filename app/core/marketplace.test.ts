@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ACCEPTANCE_WINDOW_MS } from "./acceptance";
+import { ACCEPTANCE_WINDOW_MS, REWORK_WINDOW_MS } from "./acceptance";
 import { balances } from "./ledger";
 import type { Cents } from "./money";
 import {
@@ -326,6 +326,16 @@ async function submittedAssignment(options?: SetupOptions) {
     note: { text: "Fridge moved.", lang: "en" },
   });
   return ctx;
+}
+
+/** 发布 → Grab → Check-in → 提交 → 第一次打回（status = rejected，#103）。 */
+async function rejectedAssignment(options?: SetupOptions) {
+  const ctx = await submittedAssignment(options);
+  const rejected = await ctx.marketplace.reject("r1", ctx.assignment.id, {
+    reason: { text: "Fridge door is scratched.", lang: "en" },
+    photos: ["rejection-photo-bytes"],
+  });
+  return { ...ctx, rejected };
 }
 
 /** 发布后的账本条数（Secured Amount + Service Fee 两笔）。 */
@@ -863,6 +873,92 @@ describe("reject：Requester 打回完工（#102）", () => {
   });
 });
 
+describe("raiseDispute：Worker 发起 Dispute（#103）", () => {
+  it("首次打回后 Worker 直接发起 Dispute：rejected → disputed、disputedAt 为 clock 当时时间、rejections 保留、不记账", async () => {
+    const { marketplace, clock, rejected } = await rejectedAssignment();
+    const minute = 60 * 1000;
+
+    clock.advance(minute);
+    const disputed = await marketplace.raiseDispute("w1", rejected.id);
+
+    expect(disputed.status).toBe("disputed");
+    expect(disputed.disputedAt?.getTime()).toBe(NOW.getTime() + minute);
+    // 打回记录与已提交的证据都保留
+    expect(disputed.rejections).toHaveLength(1);
+    expect(disputed.evidence?.note.text).toBe("Fridge moved.");
+
+    const stored = await marketplace.getAssignment(rejected.id);
+    expect(stored?.status).toBe("disputed");
+    expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + minute);
+    // Dispute 期间资金留在 SECURED（ADR 0004），不写账本
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("不是该 Assignment 的 Worker 来 raiseDispute 被拒，状态不变、不写 disputedAt、不记账", async () => {
+    const { marketplace, rejected } = await rejectedAssignment();
+
+    await expect(marketplace.raiseDispute("w2", rejected.id)).rejects.toThrow(
+      /cannot be disputed/,
+    );
+
+    const stored = await marketplace.getAssignment(rejected.id);
+    expect(stored?.status).toBe("rejected");
+    expect(stored?.disputedAt).toBeUndefined();
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Requester、Operator 来 raiseDispute 被拒，状态不变", async () => {
+    const { marketplace, rejected } = await rejectedAssignment();
+
+    for (const caller of ["r1", "operator-1"]) {
+      await expect(
+        marketplace.raiseDispute(caller, rejected.id),
+        caller,
+      ).rejects.toThrow(/cannot be disputed/);
+    }
+
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "rejected",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("跳步被拒：evidenceSubmitted（含 Rework 重交后）与 disputed 时调用被拒，状态不变", async () => {
+    const { marketplace, rejected } = await rejectedAssignment();
+
+    // Rework 重交后（evidenceSubmitted）：不能再发起 Dispute
+    await marketplace.submitCompletionEvidence("w1", rejected.id, {
+      photos: ["rework-photo-bytes"],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    await expect(
+      marketplace.raiseDispute("w1", rejected.id),
+    ).rejects.toThrow(/cannot be disputed/);
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+
+    // 第二次打回进入 disputed 后：再次发起被拒
+    await marketplace.reject("r1", rejected.id, {
+      reason: { text: "Still scratched.", lang: "en" },
+      photos: ["second-rejection-photo-bytes"],
+    });
+    await expect(
+      marketplace.raiseDispute("w1", rejected.id),
+    ).rejects.toThrow(/cannot be disputed/);
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "disputed",
+    );
+  });
+
+  it("找不到 Assignment 时抛错", async () => {
+    const { marketplace } = setup();
+    await expect(marketplace.raiseDispute("w1", "missing")).rejects.toThrow(
+      /not found/,
+    );
+  });
+});
+
 describe("72 小时自动 Acceptance（advanceToNow）", () => {
   it("差 1ms 不到 72 小时：advanceToNow 后仍是 evidenceSubmitted、不记账", async () => {
     const { marketplace, clock, assignment } = await submittedAssignment();
@@ -972,6 +1068,167 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
 
     const entries = await ctx.marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+  });
+});
+
+describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
+  it("差 1ms 不满 48 小时：advanceToNow 后仍是 rejected、不记账", async () => {
+    const { marketplace, clock, rejected } = await rejectedAssignment();
+
+    clock.advance(REWORK_WINDOW_MS - 1);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "rejected",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("满 48 小时：advanceToNow 后变为 disputed，disputedAt 等于推进时的时间、账本不变", async () => {
+    const { marketplace, clock, job, rejected } = await rejectedAssignment();
+    // 多推进 5 分钟：disputedAt 是推进时的 now，不是 rejectedAt + 48h
+    clock.advance(REWORK_WINDOW_MS + 5 * 60 * 1000);
+    await marketplace.advanceToNow();
+
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("disputed");
+    expect(current?.disputedAt).toEqual(clock.now());
+    expect(current?.disputedAt?.getTime()).toBe(
+      NOW.getTime() + REWORK_WINDOW_MS + 5 * 60 * 1000,
+    );
+    // 打回记录与证据保留
+    expect(current?.rejections).toHaveLength(1);
+    expect(current?.evidence?.note.text).toBe("Fridge moved.");
+
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
+    // Dispute 期间资金留在 SECURED（ADR 0004），不记入任何 retention 类账户
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(10_000);
+  });
+
+  it("时钟再前进后重复 advanceToNow：仍是 disputed、不抛错、不记账", async () => {
+    const { marketplace, clock, rejected } = await rejectedAssignment();
+
+    clock.advance(REWORK_WINDOW_MS);
+    await marketplace.advanceToNow();
+    clock.advance(60 * 60 * 1000);
+    await marketplace.advanceToNow();
+
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("disputed");
+    // 不因重复推进改写 disputedAt
+    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + REWORK_WINDOW_MS);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Worker 已手动发起 Dispute 后超过 48 小时再 advanceToNow：仍是 disputed、不记账、不抛错", async () => {
+    const { marketplace, clock, rejected } = await rejectedAssignment();
+
+    await marketplace.raiseDispute("w1", rejected.id);
+    clock.advance(REWORK_WINDOW_MS + 24 * 3600_000);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "disputed",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Worker Rework 重交后超过 48 小时再 advanceToNow：不自动进 Dispute（距重交不满 72 小时）", async () => {
+    const { marketplace, clock, rejected } = await rejectedAssignment();
+
+    clock.advance(60 * 1000);
+    await marketplace.submitCompletionEvidence("w1", rejected.id, {
+      photos: ["rework-photo-bytes"],
+      note: { text: "Fixed.", lang: "en" },
+    });
+    // 距打回 49 小时（满 48 小时）、距重交 48 小时 59 分（不满 72 小时）
+    clock.advance(49 * 60 * 60 * 1000 - 60 * 1000);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("多个 Assignment 同时到期：到期的自动进 Dispute，未到期的保持 rejected", async () => {
+    const ctx = await rejectedAssignment();
+    // 第二个 Assignment 在 30 分钟后才被打回；再推进 47.5 小时时，第一个距
+    // 打回满 48 小时（到期），第二个只过了 47.5 小时（未到期）
+    const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
+    const assignment2 = await ctx.marketplace.grab("w2", job2.id);
+    await ctx.marketplace.checkIn("w2", assignment2.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Garden tidy.", lang: "en" },
+    });
+    ctx.clock.advance(30 * 60 * 1000);
+    await ctx.marketplace.reject("r2", assignment2.id, {
+      reason: { text: "Border not straight.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    ctx.clock.advance(REWORK_WINDOW_MS - 30 * 60 * 1000);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getAssignment(ctx.rejected.id))?.status).toBe(
+      "disputed",
+    );
+    expect(
+      (await ctx.marketplace.getAssignment(assignment2.id))?.status,
+    ).toBe("rejected");
+    expect(await ctx.marketplace.getLedger()).toHaveLength(
+      LEDGER_AFTER_PUBLISH * 2,
+    );
+  });
+
+  it("一次推进里 72 小时自动 Acceptance 与 48 小时自动 Dispute 同时到期：各转各的，注入的 dueRules 在两条内置规则之后执行", async () => {
+    // 规则执行时读到的状态：内置规则应已把两个 Assignment 都转完
+    let repo: InMemoryRepository;
+    const statusesAtRule: string[] = [];
+    let ruleCalls = 0;
+    const ctx = await rejectedAssignment({
+      dueRules: [
+        async () => {
+          ruleCalls += 1;
+          const list = await repo.listAssignments();
+          statusesAtRule.push(...list.map((a) => a.status).sort());
+        },
+      ],
+    });
+    repo = ctx.repo;
+
+    // 第二个 Assignment：提交后保持 evidenceSubmitted，与第一个的打回同时到期
+    const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
+    const assignment2 = await ctx.marketplace.grab("w2", job2.id);
+    await ctx.marketplace.checkIn("w2", assignment2.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Garden tidy.", lang: "en" },
+    });
+
+    // 打回与提交都发生在 NOW；推进到满 72 小时（也满 48 小时）
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS);
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.marketplace.getAssignment(ctx.rejected.id))?.status).toBe(
+      "disputed",
+    );
+    expect(
+      (await ctx.marketplace.getAssignment(assignment2.id))?.status,
+    ).toBe("accepted");
+    // 注入规则只跑一次，且跑在内置规则之后（读到的是已转完的状态）
+    expect(ruleCalls).toBe(1);
+    expect(statusesAtRule).toEqual(["accepted", "disputed"]);
+    // 两个 Job 各两笔，加上自动 Acceptance 的一笔
+    expect(await ctx.marketplace.getLedger()).toHaveLength(
+      LEDGER_AFTER_PUBLISH * 2 + 1,
+    );
   });
 });
 
