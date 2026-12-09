@@ -73,6 +73,35 @@ describe("seed", () => {
     await seed(repo);
     await expectAccountsSeeded(repo);
   });
+
+  it("号码经过 normalizePhone 后再写库：本地写法写成 E.164（#114）", async () => {
+    const repo = new InMemoryRepository();
+
+    await seed(repo, [{ id: "extra-1", phone: "021 000 0009", role: "worker" }]);
+
+    // 与发码 / 验码同一套规范化：同一个号码的写法不同也只有一个账号。
+    const user = await repo.getUser("extra-1");
+    expect(user?.phone).toBe("+64210000009");
+    // 只建传入的账号，不夹带默认账号。
+    expect(await repo.getUser("requester-1")).toBeUndefined();
+  });
+
+  it("不合法的手机号抛错退出，且在任何写入之前失败（#114）", async () => {
+    const repo = new InMemoryRepository();
+    const createUser = vi.spyOn(repo, "createUser");
+
+    await expect(
+      seed(repo, [
+        { id: "worker-1", phone: "+64210000002", role: "worker" },
+        { id: "bad-1", phone: "021\t0000001", role: "worker" },
+      ]),
+    ).rejects.toThrow(/手机号不合法/);
+
+    // 排在坏号码前面的合法账号也没写入：不留半截种子数据。
+    expect(createUser).not.toHaveBeenCalled();
+    expect(await repo.getUser("worker-1")).toBeUndefined();
+    expect(await repo.getUser("bad-1")).toBeUndefined();
+  });
 });
 
 describePg("seed（PostgreSQL）", () => {

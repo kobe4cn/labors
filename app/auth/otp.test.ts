@@ -27,6 +27,12 @@ describe("normalizePhone", () => {
     expect(normalizePhone("09 345 6789")).toBe("+6493456789");
   });
 
+  it("同一个号码的三种写法规范化成同一个 E.164（#114）", () => {
+    expect(normalizePhone("021 000 0001")).toBe("+64210000001");
+    expect(normalizePhone("0210000001")).toBe("+64210000001");
+    expect(normalizePhone("+64210000001")).toBe("+64210000001");
+  });
+
   it("不合法的输入返回 undefined", () => {
     expect(normalizePhone("")).toBeUndefined();
     expect(normalizePhone("abc")).toBeUndefined();
@@ -34,6 +40,50 @@ describe("normalizePhone", () => {
     // 不带国家码也不以 0 开头：既不是本地格式也不是 E.164
     expect(normalizePhone("211234567")).toBeUndefined();
     expect(normalizePhone("+64")).toBeUndefined();
+  });
+
+  it("只有 U+0020 普通空格会被去掉；其他空白与控制字符一律拒绝（#114）", () => {
+    // 控制字符夹在号码中间：C0（TAB/LF/CR/NUL/SOH/US）与 DEL。
+    expect(normalizePhone("021\t0000001")).toBeUndefined();
+    expect(normalizePhone("021\n0000001")).toBeUndefined();
+    expect(normalizePhone("021\r0000001")).toBeUndefined();
+    expect(normalizePhone("021\x0000001")).toBeUndefined();
+    expect(normalizePhone("021\x010000001")).toBeUndefined();
+    expect(normalizePhone("021\x1f0000001")).toBeUndefined();
+    expect(normalizePhone("021\x7f0000001")).toBeUndefined();
+    // 普通空格仍然允许（唯一被去掉的字符）。
+    expect(normalizePhone("021 000 0001")).toBe("+64210000001");
+  });
+
+  it("反斜杠与 // 开头等路径样式的输入拒绝（#114）", () => {
+    expect(normalizePhone("021\\0000001")).toBeUndefined();
+    expect(normalizePhone("\\+64210000001")).toBeUndefined();
+    expect(normalizePhone("//64210000001")).toBeUndefined();
+  });
+
+  it("全角数字 / 全角加号 / 全角空格等非 ASCII 近形字符拒绝（#114）", () => {
+    expect(normalizePhone("０２１００００００１")).toBeUndefined();
+    expect(normalizePhone("＋64210000001")).toBeUndefined();
+    expect(normalizePhone("021\u30000000001")).toBeUndefined();
+    expect(normalizePhone("021\u00a00000001")).toBeUndefined();
+    expect(normalizePhone("021\ufeff0000001")).toBeUndefined();
+  });
+
+  it("空串与超长串拒绝（#114）", () => {
+    expect(normalizePhone("")).toBeUndefined();
+    expect(normalizePhone(" ".repeat(20))).toBeUndefined();
+    // 一万位数字：先被长度上限挡下，不至于整套规则白跑。
+    expect(normalizePhone("1".repeat(10_000))).toBeUndefined();
+    // 原串超过长度上限（64 字符）直接拒，哪怕去掉空格后是合法号码。
+    expect(normalizePhone(`0210000001${" ".repeat(60)}`)).toBeUndefined();
+  });
+
+  it("非字符串返回 undefined 而不是抛错（#114）", () => {
+    expect(normalizePhone(64210000001)).toBeUndefined();
+    expect(normalizePhone(undefined)).toBeUndefined();
+    expect(normalizePhone(null)).toBeUndefined();
+    expect(normalizePhone({ phone: "0210000001" })).toBeUndefined();
+    expect(normalizePhone(["0210000001"])).toBeUndefined();
   });
 });
 

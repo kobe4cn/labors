@@ -21,13 +21,21 @@ export const RESEND_INTERVAL_MS = 60_000;
 // 总共 8~15 位（上限是 E.164 的 15 位）。
 const LOCAL_PHONE = /^0\d{7,12}$/;
 const E164_PHONE = /^\+[1-9]\d{7,14}$/;
+// 手机号来自表单等不可信输入：原串超过这个长度直接拒（合法号码
+// 连空格算上远短于它），超长输入（如上万位）不用跑后面的规则。
+const MAX_PHONE_INPUT_LENGTH = 64;
 
 /**
- * 归一化手机号：去空格；`0` 开头的本地号码换成默认国家码 `+64`；
- * 其余必须是完整的 E.164 格式。不合法返回 undefined。
+ * 归一化手机号：只去掉 U+0020 普通空格；`0` 开头的本地号码换成默认
+ * 国家码 `+64`；其余必须是完整的 E.164 格式。不合法返回 undefined。
+ * 输入按不可信处理：非字符串、超长，或夹着控制字符、反斜杠、全角
+ * 数字等非 ASCII 近形字符（其他空白同此）的一律拒绝，不抛错。
  */
-export function normalizePhone(input: string): string | undefined {
-  const trimmed = input.replace(/\s+/g, "");
+export function normalizePhone(input: unknown): string | undefined {
+  if (typeof input !== "string" || input.length > MAX_PHONE_INPUT_LENGTH) {
+    return undefined;
+  }
+  const trimmed = input.replace(/ /g, "");
   if (LOCAL_PHONE.test(trimmed)) {
     return `+64${trimmed.slice(1)}`;
   }
