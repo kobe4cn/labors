@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { FakeClock, FakeSmsSender, InMemoryRepository } from "../core/fakes";
+import type { User } from "../core/ports";
 import { CODE_TTL_MS, MAX_ATTEMPTS, RESEND_INTERVAL_MS, hashCode } from "./otp";
 import { createOtpService } from "./otp-service";
 
@@ -26,6 +27,19 @@ function lastCode(sms: FakeSmsSender): string {
 /** 一个保证与真码不同的错误码（避免随机撞码让用例偶发失败）。 */
 function wrongCode(sms: FakeSmsSender): string {
   return lastCode(sms) === "000000" ? "000001" : "000000";
+}
+
+/** 第一次 getUserByPhone 装作还没注册，模拟并发首次验证的窗口。 */
+class RaceWindowRepository extends InMemoryRepository {
+  private hideUserOnce = false;
+
+  override async getUserByPhone(phone: string): Promise<User | undefined> {
+    if (this.hideUserOnce) {
+      this.hideUserOnce = false;
+      return undefined;
+    }
+    return super.getUserByPhone(phone);
+  }
 }
 
 describe("requestCode", () => {
@@ -238,5 +252,28 @@ describe("verifyCode 的注册与登录", () => {
     expect(await otp.verifyCode("+64211234567", "123456", "requester")).toEqual(
       { ok: false, reason: "no_challenge" },
     );
+  });
+
+  it("并发首验的兜底：查手机号时还没注册、createUser 撞上唯一约束时回落为登录", async () => {
+    const clock = new FakeClock(NOW);
+    const sms = new FakeSmsSender();
+    const repo = new RaceWindowRepository();
+    const otp = createOtpService({ clock, repo, sms });
+    await otp.requestCode("+64211234567");
+
+    // 另一个并发请求先注册了这个手机号；本请求第一次查手机号时
+    // （窗口内）还没查到，走到 createUser 时撞上已注册。
+    const existing = await repo.createUser({
+      phone: "+64211234567",
+      role: "worker",
+    });
+
+    const result = await otp.verifyCode(
+      "+64211234567",
+      lastCode(sms),
+      "requester",
+    );
+    expect(result).toEqual({ ok: true, user: existing });
+    expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
   });
 });

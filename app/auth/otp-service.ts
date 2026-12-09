@@ -120,7 +120,22 @@ export function createOtpService(deps: {
       // 新手机号必须选角色：挑战保留，选完角色拿同一个码再来。
       return { ok: false, reason: "role_required" };
     }
-    const user = await repo.createUser({ phone, role });
+    let user: User;
+    try {
+      user = await repo.createUser({ phone, role });
+    } catch (error) {
+      // 并发下另一个请求刚用同一个码注册了这个手机号：
+      // 落到登录路径，不把业务冲突冒成异常。
+      const registered =
+        error instanceof Error && /already registered/.test(error.message);
+      const existing = registered
+        ? await repo.getUserByPhone(phone)
+        : undefined;
+      if (existing === undefined) {
+        throw error;
+      }
+      user = existing;
+    }
     await repo.deleteOtpChallenge(phone);
     return { ok: true, user };
   }
