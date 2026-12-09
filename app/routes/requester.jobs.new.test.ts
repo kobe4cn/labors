@@ -157,6 +157,58 @@ describe("/requester/jobs/new action：主路径", () => {
   });
 });
 
+describe("/requester/jobs/new action：金额精度、上限与控制字符在扣款前拒绝（#168 PR #193 打回 1、2）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it.each([
+    { label: "价格 90071992547409.93（换算丢精度）", field: "price", value: "90071992547409.93", code: "invalidPrice" },
+    { label: "价格 12345678901234567（超出安全整数）", field: "price", value: "12345678901234567", code: "invalidPrice" },
+    { label: "价格 92233720368547758.07（超出 bigint）", field: "price", value: "92233720368547758.07", code: "invalidPrice" },
+    { label: "价格 400 位数字", field: "price", value: "9".repeat(400), code: "invalidPrice" },
+    { label: "价格 1000000.01（超上限 1 分）", field: "price", value: "1000000.01", code: "priceTooHigh" },
+    { label: "标题含 NUL", field: "title", value: "Garden\u0000tidy-up", code: "invalidCharacters" },
+    { label: "描述含 NUL", field: "description", value: "Mow\u0000the lawn.", code: "invalidCharacters" },
+  ] as const)("$label → 400 errors.$field = $code，不扣款、不发单、不记账", async ({ field, value, code }) => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set(field, value);
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { data: { errors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors[field]).toBe(code);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 110_000_000 分", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("price", "1000000");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(state.gateway!.charges).toEqual([
+      expect.objectContaining({ requesterId: "requester-1", amount: 110_000_000 }),
+    ]);
+  });
+});
+
 describe("/requester/jobs/new action：门禁", () => {
   it("未登录：302 到 /login", async () => {
     const { route } = await loadRoutes();
