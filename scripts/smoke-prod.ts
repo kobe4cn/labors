@@ -7,6 +7,10 @@
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
 //
+// 带 DATABASE_URL 时另做地址泄露检查（#203）：发布一单带特征街道 / 邮编的
+// Job，用另一个 Worker 的会话请求全部已注册路由的 HTML 与 .data，Grab
+// 前后各查一次，断言响应里不含特征串。
+//
 // 不需要数据库也能跑：没有 DATABASE_URL 时跳过 /login 的短信日志断言
 // （那次的 500 来自「未设置 DATABASE_URL」），仍断言不是 400/403。
 //
@@ -20,6 +24,20 @@ import { readFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Pool } from "pg";
+
+import { commandsFor } from "../app/auth/commands";
+import { createOtpService } from "../app/auth/otp-service";
+import {
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  FakeTranslator,
+} from "../app/core/fakes";
+import { createMarketplace } from "../app/core/marketplace";
+import { PostgresRepository } from "../app/db/postgres-repository";
+import { runMigrations } from "../app/db/migrate";
+import { DiskPhotoStore } from "../app/photos/disk-photo-store";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -255,17 +273,233 @@ async function checkRejected(label: string, port: number, headers: Record<string
   );
 }
 
+interface GetResult {
+  status: number;
+  location: string | null;
+  body: string;
+}
+
+/** 模拟反向代理转发来的 GET（泄露检查用）：带会话 cookie 请求页面或 .data。 */
+function getUrl(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<GetResult> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method: "GET",
+        headers: {
+          Host: HOST_HEADER,
+          "X-Forwarded-Proto": "https",
+          ...headers,
+        },
+        timeout: 15_000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const location = res.headers.location;
+          resolve({
+            status: res.statusCode ?? 0,
+            location: typeof location === "string" ? location : null,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error(`GET ${path} 15 秒超时`)));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+/** 泄露检查用的特征地址（#203）：只比对、不打印这两个串以外的地址内容。 */
+const LEAK_STREET = "Smokeleak Street 4242";
+const LEAK_POSTCODE = "9876";
+
+/**
+ * 地址泄露检查（#203）：发布一单带特征街道 / 邮编的 Job，以另一个 Worker
+ * 的会话请求全部已注册路由（HTML 与 .data 两种形式），断言响应里不含
+ * 特征串；Grab 前后各查一遍。没有 DATABASE_URL 时跳过。
+ */
+async function checkAddressLeak(port: number): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    console.log("  （没有 DATABASE_URL：跳过地址泄露检查）");
+    return;
+  }
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    // CI 里 npm test 可能已清空表：先补迁移再建号。不用 seed()——它在生产
+    // 环境抛错，固定 id / 手机号也会撞上库里已有数据。
+    await runMigrations(pool);
+    const repo = new PostgresRepository(pool);
+    const workerPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+    const requester = await repo.createUser({ phone: workerPhone(), role: "requester" });
+    const workerA = await repo.createUser({ phone: workerPhone(), role: "worker" });
+    const workerB = await repo.createUser({ phone: workerPhone(), role: "worker" });
+
+    // 生产构建下页面发码会 500（ConsoleSmsSender），发布页 action 也 503，
+    // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）。
+    const marketplace = createMarketplace({
+      clock: { now: () => new Date() },
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new DiskPhotoStore(".data/photos"),
+      sms: new FakeSmsSender(),
+      serviceFeePolicy: (price) => Math.floor(price / 10),
+    });
+    const now = Date.now();
+    const job = await marketplace.publishJob({
+      requesterId: requester.id,
+      title: "Smoke leak check",
+      description: { text: "Address leak check job", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date(now + 60 * 60 * 1000),
+        end: new Date(now + 2 * 60 * 60 * 1000),
+      },
+      address: {
+        street: LEAK_STREET,
+        suburb: "Sandcastle",
+        city: "Auckland",
+        postcode: LEAK_POSTCODE,
+      },
+    });
+
+    // 路由清单与 app/routes.ts 对齐（下面另有断言）：漏了新路由会失败。
+    const leakPaths = [
+      "/",
+      "/login",
+      "/lang",
+      "/logout",
+      "/dev/ui",
+      "/photos/x",
+      "/requester",
+      "/requester/jobs",
+      "/requester/jobs/new",
+      `/requester/jobs/${job.id}`,
+      "/no-such-page",
+    ];
+    const routeConfig = await readFile(join(ROOT, "app", "routes.ts"), "utf8");
+    const registered = [
+      ...routeConfig.matchAll(/\broute\(\s*"([^"]+)"/g),
+    ].map((match) => match[1]);
+    if (/\bindex\(/.test(routeConfig)) {
+      registered.push("/");
+    }
+    const concrete = [
+      ...new Set(
+        registered.map((pattern) =>
+          pattern
+            .replace(":jobId", job.id)
+            .replace(/:[A-Za-z]+/g, "x")
+            .replace(/^\*$/, "no-such-page"),
+        ),
+      ),
+    ].map((path) => (path.startsWith("/") ? path : `/${path}`));
+    const missing = concrete.filter((path) => !leakPaths.includes(path));
+    check(
+      "泄露检查的路由清单覆盖 app/routes.ts 的全部路由",
+      missing.length === 0,
+      `缺 ${missing.join("、")}：新路由要一并加进 checkAddressLeak 的清单`,
+    );
+
+    /** Worker 视角的 Job 查询门面不走 HTTP：直接断言它的返回不含特征串。 */
+    async function checkWorkerCommandsRedacted(label: string): Promise<void> {
+      const commands = commandsFor(workerB, marketplace);
+      const [viewed, openJobs] = await Promise.all([
+        commands.getJob(job.id),
+        commands.listOpenJobs(),
+      ]);
+      const text = JSON.stringify([viewed, openJobs]);
+      check(
+        label,
+        !text.includes(LEAK_STREET) && !text.includes(LEAK_POSTCODE),
+        "commandsFor 返回的 Job 里出现特征串：jobViewFor 的裁剪被绕过或失效（app/core/job-view.ts）",
+      );
+    }
+
+    /** 带 Worker B 的会话请求全部路由的 HTML 与 .data，断言响应不含特征串。 */
+    async function checkRoutesDoNotLeak(label: string, session: string): Promise<void> {
+      let leakedAt: string | undefined;
+      outer: for (const path of leakPaths) {
+        const targets = path === "/" ? [path, "/_root.data"] : [path, `${path}.data`];
+        for (const target of targets) {
+          const res = await getUrl(port, target, { Cookie: session });
+          if (res.body.includes(LEAK_STREET) || res.body.includes(LEAK_POSTCODE)) {
+            leakedAt = target;
+            break outer;
+          }
+        }
+      }
+      // 不打印手机号与完整地址，只报「泄露于哪个路径」。
+      check(label, leakedAt === undefined, leakedAt === undefined ? "未泄露" : `泄露于 ${leakedAt}`);
+    }
+
+    // 发码只能用 fake 短信取（生产 ConsoleSmsSender 抛错）；验证码哈希的
+    // HMAC 密钥从 SESSION_SECRET 派生，先对齐服务端的 SMOKE_SESSION_SECRET。
+    process.env.SESSION_SECRET = SMOKE_SESSION_SECRET;
+    const sms = new FakeSmsSender();
+    const otp = createOtpService({ repo, clock: { now: () => new Date() }, sms });
+    const requested = await otp.requestCode(workerB.phone);
+    if (!requested.ok) {
+      failures.push(`泄露检查：给 Worker B 发码失败（${requested.reason}），没往下查路由`);
+      return;
+    }
+    const code = sms.sent.at(-1)?.message.match(/(\d{6})/)?.[1];
+    if (code === undefined) {
+      failures.push("泄露检查：fake 短信里取不出 6 位验证码，没往下查路由");
+      return;
+    }
+    const login = await postForm(
+      port,
+      "/login",
+      { Origin: APP_ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+      `intent=verify&phone=${encodeURIComponent(workerB.phone)}&code=${code}&redirectTo=${encodeURIComponent("/")}`,
+    );
+    const session = login.setCookies
+      .find((cookie) => /^labors_session=[^;]/.test(cookie))
+      ?.split(";")[0];
+    check(
+      "Worker B 以验证码登录 → 302 且签发 labors_session",
+      login.status === 302 && session !== undefined,
+      `期望 302 与会话 cookie，实际 ${login.status}，Location ${login.location ?? "(无)"}`,
+    );
+    if (session === undefined) {
+      return;
+    }
+
+    await checkWorkerCommandsRedacted("Grab 前：commandsFor 给 Worker B 的 Job 不含街道 / 邮编");
+    await checkRoutesDoNotLeak("Grab 前：全部路由的 HTML 与 .data 都不含特征串", session);
+
+    // Worker A Grab（页面还没有 Grab 入口，直调 marketplace），Worker B 再查一遍。
+    await marketplace.grab(workerA.id, job.id);
+    await checkWorkerCommandsRedacted("Grab 后：commandsFor 给 Worker B 的 Job 不含街道 / 邮编");
+    await checkRoutesDoNotLeak("Grab 后：全部路由的 HTML 与 .data 都不含特征串", session);
+  } finally {
+    await pool.end();
+  }
+}
+
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/4] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/5] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/4] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/5] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -274,7 +508,7 @@ async function main(): Promise<void> {
       + "这种产物配上运行时设置的 APP_ORIGIN 会让同站 POST /login 被框架 CSRF 检查以 400 拒绝",
   );
 
-  console.log(`[3/4] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(`[3/5] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -340,7 +574,7 @@ async function main(): Promise<void> {
     console.log("  （本环境没有 DATABASE_URL：跳过 500 与短信日志两条细化断言，本次 500 来自「未设置 DATABASE_URL」）");
   }
 
-  console.log('[4/4] APP_ORIGIN 为空串的服务');
+  console.log('[4/5] APP_ORIGIN 为空串的服务');
   const emptyPort = await freePort();
   const empty = await ProdServer.start('server(APP_ORIGIN="")', emptyPort, "");
   const logoutNoAppOrigin = await postForm(emptyPort, "/logout", { Origin: APP_ORIGIN });
@@ -354,6 +588,9 @@ async function main(): Promise<void> {
     empty.hasLogged("未设置 APP_ORIGIN"),
     empty.log(),
   );
+
+  console.log("[5/5] 地址泄露检查（#203，Grab 前后各一遍）");
+  await checkAddressLeak(port);
 }
 
 try {
