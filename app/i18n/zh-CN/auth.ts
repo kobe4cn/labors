@@ -5,7 +5,7 @@ import enAuth from "../en/auth";
 const zhCN: Record<keyof typeof enAuth, string> = {
   "auth.login.metaTitle": "登录 · Labors",
   "auth.login.title": "登录",
-  "auth.login.description": "用手机号登录 Labors，发布或抢单工单。",
+  "auth.login.description": "用手机号登录 Labors，发布工单或抢单。",
   "auth.phone.label": "手机号",
   "auth.phone.help": "新西兰手机号，如 021 000 0002",
   "auth.requestCode.submit": "获取验证码",
