@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
+import { PRESET_CATEGORIES } from "./category";
 import type { NewLedgerEntry } from "./ledger";
 import { PhoneAlreadyRegisteredError } from "./ports";
 import type {
   Assignment,
+  Category,
+  CategorySnapshot,
   NewJob,
   OtpChallenge,
   Rejection,
@@ -125,6 +128,90 @@ export function repositoryContract(
     it("查不存在的 id：getJob 与 getAssignment 都返回 undefined", async () => {
       expect(await repo.getJob("missing")).toBeUndefined();
       expect(await repo.getAssignment("missing")).toBeUndefined();
+    });
+
+    it("saveJob 带 category 快照（含 Price Guide）原样读回；updateJob 覆盖后快照仍在", async () => {
+      const snapshot: CategorySnapshot = {
+        categoryId: "plumbing",
+        callOutFee: 8_000,
+        minPhotos: 2,
+        priceGuide: { min: 15_000, max: 60_000 },
+        warrantyDays: 90,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+      };
+      const input = { ...newJob(1), category: snapshot };
+      const saved = await repo.saveJob(input);
+      expect(saved).toEqual({ ...input, id: saved.id });
+      expect(await repo.getJob(saved.id)).toEqual(saved);
+
+      const updated = await repo.updateJob({ ...saved, status: "grabbed" });
+      expect(updated.category).toEqual(snapshot);
+      expect(await repo.getJob(saved.id)).toEqual(updated);
+    });
+
+    it("不带 category 快照的 Job 读回没有 category 键（旧 Job 形态）", async () => {
+      const saved = await repo.saveJob(newJob(2));
+      const read = await repo.getJob(saved.id);
+      expect(saved).not.toHaveProperty("category");
+      expect(read).not.toHaveProperty("category");
+    });
+
+    it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
+      const list = await repo.listCategories();
+      const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
+      for (const preset of PRESET_CATEGORIES) {
+        expect(
+          list.find((c) => c.id === preset.id),
+          preset.id,
+        ).toEqual(preset);
+      }
+      // 只看预置行的顺序：自建的 test- 行不该插进去打断 1–15。
+      expect(list.filter((c) => presetIds.has(c.id)).map((c) => c.id)).toEqual(
+        PRESET_CATEGORIES.map((c) => c.id),
+      );
+      // 整表按 sortOrder 升序（含自建行）。
+      const sortOrders = list.map((c) => c.sortOrder);
+      expect(sortOrders).toEqual([...sortOrders].sort((a, b) => a - b));
+    });
+
+    it("getCategory 查不存在的返回 undefined", async () => {
+      expect(await repo.getCategory("missing")).toBeUndefined();
+    });
+
+    it("saveCategory 按 id 新增 / 覆盖：getCategory 原样读回，覆盖时 Price Guide 可清空", async () => {
+      // 契约自建的行用 test- 前缀 + 随机 id：不覆盖预置，且 categories
+      // 不进 reset（迁移预置不能被清），残留行不能影响其他用例。
+      const id = `test-${crypto.randomUUID()}`;
+      const category: Category = {
+        id,
+        sortOrder: 900,
+        callOutFee: 4_000,
+        minPhotos: 3,
+        priceGuide: { min: 8_000, max: 20_000 },
+        warrantyDays: 14,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+        evidenceType: "before-after",
+        active: true,
+      };
+      expect(await repo.saveCategory(category)).toEqual(category);
+      expect(await repo.getCategory(id)).toEqual(category);
+
+      // 覆盖：改参数、停用、Price Guide 清空（读回没有该键）。
+      const updated: Category = {
+        id,
+        sortOrder: 900,
+        callOutFee: 8_000,
+        minPhotos: 3,
+        warrantyDays: 14,
+        serviceFeeRate: { bps: 300, fixed: 0 },
+        evidenceType: "before-after",
+        active: false,
+      };
+      expect(await repo.saveCategory(updated)).toEqual(updated);
+      const read = await repo.getCategory(id);
+      expect(read).toEqual(updated);
+      expect(read).not.toHaveProperty("priceGuide");
     });
 
     it("listJobs 按插入顺序返回；updateJob 覆盖后内容更新、顺序不变", async () => {

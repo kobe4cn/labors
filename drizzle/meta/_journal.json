@@ -50,6 +50,13 @@
       "when": 1796852184643,
       "tag": "0006_flowery_reptil",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796853540620,
+      "tag": "0007_regular_ricochet",
+      "breakpoints": true
     }
   ]
 }

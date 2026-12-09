@@ -1,0 +1,88 @@
+import type { Cents } from "./money";
+import { assertCents } from "./money";
+import type { Category, CategorySnapshot, ServiceFeeRate } from "./ports";
+
+/**
+ * Category 预置与费率（#173）：15 个预置类目的参数占位（#8 的决定），
+ * 迁移把它们写进 categories 表（生产环境 seed() 抛错，预置只能放迁移）。
+ * 纯 TS，不 import 数据库（ADR 0005）；名称用字典 key，
+ * 中英文案在 i18n 字典的另一张子票里做。没有 Retention 比例（ADR 0004）。
+ */
+
+/** 初始 Service Fee 费率：5% + $0.30。 */
+export const DEFAULT_SERVICE_FEE_RATE: ServiceFeeRate = { bps: 500, fixed: 30 };
+
+/**
+ * 按费率算 Service Fee：价格的百分比部分四舍五入到分，再加固定额。
+ * 价格先过 assertCents，拒绝负数与小数（脏金额不进计算）。
+ */
+export function serviceFeeFor(price: Cents, rate: ServiceFeeRate): Cents {
+  return (
+    Math.round((assertCents(price) * rate.bps) / 10_000) +
+    assertCents(rate.fixed)
+  );
+}
+
+/** Category 的参数快照（#173 只做存储）：去掉 id / sortOrder / active，带上 categoryId。 */
+export function snapshotOf(category: Category): CategorySnapshot {
+  const snapshot: CategorySnapshot = {
+    categoryId: category.id,
+    callOutFee: category.callOutFee,
+    minPhotos: category.minPhotos,
+    warrantyDays: category.warrantyDays,
+    serviceFeeRate: { ...category.serviceFeeRate },
+    evidenceType: category.evidenceType,
+  };
+  if (category.priceGuide !== undefined) {
+    snapshot.priceGuide = { ...category.priceGuide };
+  }
+  return snapshot;
+}
+
+function preset(
+  id: string,
+  sortOrder: number,
+  params: {
+    callOutFee: Cents;
+    warrantyDays: number;
+    evidenceType: Category["evidenceType"];
+  },
+): Category {
+  return {
+    id,
+    sortOrder,
+    callOutFee: params.callOutFee,
+    minPhotos: 2,
+    warrantyDays: params.warrantyDays,
+    serviceFeeRate: { ...DEFAULT_SERVICE_FEE_RATE },
+    evidenceType: params.evidenceType,
+    active: true,
+  };
+}
+
+/**
+ * 15 个预置 Category（#8 的决定，占位数值）：质保期送货 / 垃圾清运 0、
+ * 搬运与清洗、园艺 7、维修组装油漆开锁 30、水电燃气 90 天；
+ * delivery / moving 交割前后各一张，其余 before / after；
+ * Call-out Fee 持牌类（plumbing / electrical / gasfitting）$80、其余 $40；
+ * 最少照片 2 张；Price Guide 区间占位为空。中文名称（示意）：
+ * 送货、搬运、垃圾清运、房屋清洁、退租清洁、地毯清洗、外墙清洗、
+ * 园艺、一般维修、组装安装、油漆、开锁、水工、电工、燃气工。
+ */
+export const PRESET_CATEGORIES: readonly Category[] = [
+  preset("delivery", 1, { callOutFee: 4_000, warrantyDays: 0, evidenceType: "pickup-delivery" }),
+  preset("moving", 2, { callOutFee: 4_000, warrantyDays: 7, evidenceType: "pickup-delivery" }),
+  preset("rubbish-removal", 3, { callOutFee: 4_000, warrantyDays: 0, evidenceType: "before-after" }),
+  preset("house-cleaning", 4, { callOutFee: 4_000, warrantyDays: 7, evidenceType: "before-after" }),
+  preset("end-of-tenancy-cleaning", 5, { callOutFee: 4_000, warrantyDays: 7, evidenceType: "before-after" }),
+  preset("carpet-cleaning", 6, { callOutFee: 4_000, warrantyDays: 7, evidenceType: "before-after" }),
+  preset("exterior-washing", 7, { callOutFee: 4_000, warrantyDays: 7, evidenceType: "before-after" }),
+  preset("gardening", 8, { callOutFee: 4_000, warrantyDays: 7, evidenceType: "before-after" }),
+  preset("general-repair", 9, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
+  preset("assembly-install", 10, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
+  preset("painting", 11, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
+  preset("locksmith", 12, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
+  preset("plumbing", 13, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after" }),
+  preset("electrical", 14, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after" }),
+  preset("gasfitting", 15, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after" }),
+];

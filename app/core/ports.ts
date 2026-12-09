@@ -138,6 +138,52 @@ export interface AssignmentPrecondition {
   rejections: number;
 }
 
+/**
+ * 完工证据的类型（#8 的决定，按 Category 定）：配送 / 搬运类交割
+ * 前后各拍一张（pickup-delivery），其余服务做 before / after 对比。
+ */
+export type CategoryEvidenceType = "pickup-delivery" | "before-after";
+
+/**
+ * Service Fee 费率（#173）：百分比按基点存（bps，500 = 5%），
+ * 外加一笔固定额（分）。没有 Retention 比例（ADR 0004）。
+ */
+export interface ServiceFeeRate {
+  bps: number;
+  fixed: Cents;
+}
+
+/** Category 的参数（#8、#173）：Job 发布时按它生成快照。 */
+export interface CategoryParams {
+  callOutFee: Cents;
+  minPhotos: number;
+  /** Price Guide 建议区间；占位阶段为空（不写键）。 */
+  priceGuide?: { min: Cents; max: Cents };
+  /** 质保期（天）。 */
+  warrantyDays: number;
+  serviceFeeRate: ServiceFeeRate;
+  evidenceType: CategoryEvidenceType;
+}
+
+/**
+ * 预置的服务类目（GLOSSARY：Category）。名称用字典 key
+ * （就是 id，如 `plumbing`），中英文案在字典里（#8 的决定）。
+ */
+export interface Category extends CategoryParams {
+  id: string;
+  sortOrder: number;
+  /** 是否启用：停用的类目不再出现在发布流程里。 */
+  active: boolean;
+}
+
+/**
+ * Job 发布时保存的 Category 参数快照（#173 只做存储，写入在 #8 的
+ * 后续子票）：之后 Category 参数怎么改，这张 Job 仍按发布时的算。
+ */
+export interface CategorySnapshot extends CategoryParams {
+  categoryId: string;
+}
+
 export interface Job {
   id: string;
   requesterId: string;
@@ -158,6 +204,8 @@ export interface Job {
   addressSuburb?: string;
   addressCity?: string;
   addressPostcode?: string;
+  /** 发布时的 Category 参数快照（#173）：迁移前的旧 Job 没有该键。 */
+  category?: CategorySnapshot;
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */
@@ -244,6 +292,11 @@ export interface Repository {
   saveJob(job: NewJob): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
   listJobs(): Promise<Job[]>;
+  /** 列出全部 Category（含停用），按 sortOrder 升序。 */
+  listCategories(): Promise<Category[]>;
+  getCategory(id: string): Promise<Category | undefined>;
+  /** 按 id 新增或覆盖一个 Category（预置行也可覆盖）。 */
+  saveCategory(category: Category): Promise<Category>;
   /** 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。 */
   updateJob(job: Job): Promise<Job>;
   /**

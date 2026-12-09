@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   bigint,
   bigserial,
+  boolean,
   check,
   index,
   integer,
@@ -14,6 +15,8 @@ import {
 import type { Lang } from "../i18n";
 import type {
   AssignmentStatus,
+  CategoryEvidenceType,
+  CategorySnapshot,
   CompletionEvidence,
   JobStatus,
   LocalizedText,
@@ -39,6 +42,28 @@ const cents = (name: string) => bigint(name, { mode: "number" }).notNull();
 const at = (name: string) =>
   timestamp(name, { withTimezone: true, mode: "date" }).notNull();
 
+/**
+ * 预置服务类目（#173）：15 行由迁移写入（生产环境 seed() 抛错，
+ * 预置只能放迁移），saveCategory 可按 id 覆盖。名称用字典 key（就是 id）。
+ * 金额用 integer（费用与区间远小于 bigint 上限）；没有 Retention 字段（ADR 0004）。
+ */
+export const categories = pgTable("categories", {
+  id: text("id").primaryKey(),
+  sortOrder: integer("sort_order").notNull(),
+  callOutFee: integer("call_out_fee").notNull(),
+  minPhotos: integer("min_photos").notNull(),
+  /** Price Guide 建议区间；占位为空（两列同 NULL 或同有值）。 */
+  priceGuideMin: integer("price_guide_min"),
+  priceGuideMax: integer("price_guide_max"),
+  /** 质保期（天）。 */
+  warrantyDays: integer("warranty_days").notNull(),
+  /** Service Fee 费率：基点（500 = 5%）+ 固定额（分）。 */
+  feeBps: integer("fee_bps").notNull(),
+  feeFixed: integer("fee_fixed").notNull(),
+  evidenceType: text("evidence_type").$type<CategoryEvidenceType>().notNull(),
+  active: boolean("active").notNull().default(true),
+});
+
 export const jobs = pgTable("jobs", {
   id: text("id").primaryKey(),
   seq: bigserial("seq", { mode: "number" }).notNull().unique(),
@@ -56,6 +81,13 @@ export const jobs = pgTable("jobs", {
   addressSuburb: text("address_suburb"),
   addressCity: text("address_city"),
   addressPostcode: text("address_postcode"),
+  /**
+   * 发布时的 Category 参数快照（#173）：categoryId 引用 categories.id，
+   * snapshot 是参数的 jsonb 副本——之后 Category 参数怎么改，这张 Job
+   * 仍按发布时的算。迁移前的旧 Job 两列都是 NULL。
+   */
+  categoryId: text("category_id").references(() => categories.id),
+  categorySnapshot: jsonb("category_snapshot").$type<CategorySnapshot>(),
 });
 
 export const assignments = pgTable("assignments", {
