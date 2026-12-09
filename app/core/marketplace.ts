@@ -1,4 +1,9 @@
-import { ACCEPTANCE_WINDOW_MS, isAcceptanceDue } from "./acceptance";
+import {
+  ACCEPTANCE_WINDOW_MS,
+  isAcceptanceDue,
+  nextAfterRejection,
+  validateRejection,
+} from "./acceptance";
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { assertCents } from "./money";
@@ -80,6 +85,15 @@ export interface Marketplace {
   ): Promise<Assignment>;
   /** 该 Job 的 Requester 验收：evidenceSubmitted → accepted。 */
   accept(requesterId: string, assignmentId: string): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 打回完工（#102）：evidenceSubmitted → rejected，
+   * 第二次打回 → disputed。理由必填、照片至少一张；不碰账本。
+   */
+  reject(
+    requesterId: string,
+    assignmentId: string,
+    input: { reason: LocalizedText; photos: (Uint8Array | string)[] },
+  ): Promise<Assignment>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
   /**
@@ -296,7 +310,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       if (current === undefined) {
         throw new Error(`assignment ${assignmentId} not found`);
       }
-      if (current.status !== "checkedIn" || current.workerId !== workerId) {
+      // checkedIn 首次提交，或 rejected 后 Rework 重交（#102）
+      if (
+        (current.status !== "checkedIn" && current.status !== "rejected") ||
+        current.workerId !== workerId
+      ) {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
         );
@@ -315,10 +333,12 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             submittedAt: clock.now(),
           },
         },
-        "checkedIn",
+        current.status,
       );
       if (next === undefined) {
-        throw new Error(`assignment ${assignmentId} is no longer checkedIn`);
+        throw new Error(
+          `assignment ${assignmentId} is no longer ${current.status}`,
+        );
       }
       return next;
     },
@@ -346,6 +366,43 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `assignment ${assignmentId} is no longer evidenceSubmitted`,
         );
       }
+      return next;
+    },
+
+    async reject(requesterId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (
+        current.status !== "evidenceSubmitted" ||
+        current.requesterId !== requesterId
+      ) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be rejected by requester ${requesterId}`,
+        );
+      }
+      // 先校验完输入（纯函数）再上传照片：被挡下时不留任何写入
+      validateRejection(input);
+      const photoRefs: string[] = [];
+      for (const photo of input.photos) {
+        photoRefs.push(await photos.put(photo));
+      }
+      const now = clock.now();
+      const next = await repo.transitionAssignment(
+        nextAfterRejection(
+          current,
+          { reason: input.reason, photoRefs, rejectedAt: now },
+          now,
+        ),
+        "evidenceSubmitted",
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer evidenceSubmitted`,
+        );
+      }
+      // 打回不碰账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE（ADR 0004）
       return next;
     },
 
