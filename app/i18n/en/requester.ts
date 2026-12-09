@@ -34,6 +34,10 @@ export default {
     "This is a test payment — no real money will be charged.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
+  "requester.postJob.error.priceTooHigh":
+    "Enter a job price of NZ$1,000,000 or less.",
+  "requester.postJob.error.invalidCharacters":
+    "This field cannot contain control characters.",
   "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
   "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
   "requester.jobDetail.metaTitle": "Job details · Labors",

@@ -9,7 +9,7 @@ import {
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { normalizeJobAddress } from "./job-address";
-import { assertCents } from "./money";
+import { assertCents, MAX_JOB_PRICE_CENTS } from "./money";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import type {
@@ -324,6 +324,13 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   return {
     async publishJob(input) {
       const price = assertCents(input.price);
+      // 单张 Job 价格上限（#168 打回 1）：在扣款前拒绝——超限的金额不是
+      // 这笔业务能合法承载的，跑完支付网关才在入库时失败就晚了。
+      if (price > MAX_JOB_PRICE_CENTS) {
+        throw new Error(
+          `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
+        );
+      }
       const fee = assertCents(serviceFeePolicy(price));
 
       const now = clock.now();

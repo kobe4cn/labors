@@ -34,6 +34,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.testPayment.body": "测试支付，不会真实扣款。",
   "requester.postJob.error.required": "请填写这一项。",
   "requester.postJob.error.invalidPrice": "请输入有效金额，如 150 或 150.50。",
+  "requester.postJob.error.priceTooHigh": "工单价格不能超过 NZ$1,000,000。",
+  "requester.postJob.error.invalidCharacters": "这一项不能包含控制字符。",
   "requester.postJob.error.invalidDate": "请输入有效日期（YYYY-MM-DD）。",
   "requester.postJob.error.invalidTime": "请输入有效时间（HH:MM）。",
   "requester.jobDetail.metaTitle": "工单详情 · Labors",

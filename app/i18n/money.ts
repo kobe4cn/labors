@@ -18,5 +18,9 @@ export function parseNzdToCents(input: string): number | null {
   if (!NZD_AMOUNT.test(input)) return null;
   const [whole, frac = ""] = input.split(".");
   const fracCents = frac === "" ? 0 : Number(frac.padEnd(2, "0"));
-  return Number(whole) * 100 + fracCents;
+  const cents = Number(whole) * 100 + fracCents;
+  // 超出安全整数范围的换算结果在双精度浮点里已经丢过精度（#168 打回 1：
+  // 90071992547409.93 元会算成 9007199254740992 分），返回 null 让调用方
+  // 按解析失败处理，不放行不精确的金额。
+  return Number.isSafeInteger(cents) ? cents : null;
 }

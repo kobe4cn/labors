@@ -48,4 +48,21 @@ describe("parseNzdToCents", () => {
     expect(parseNzdToCents("abc")).toBeNull();
     expect(parseNzdToCents("12,00")).toBeNull();
   });
+
+  // 换算结果超出安全整数范围时，数值在双精度浮点里已经不精确
+  //（9007199254740992 + 1 === 9007199254740992）：不能把丢过精度的
+  // 金额返回给调用方入库（#168 打回 1），宁可解析失败。
+  it.each([
+    { label: "2^53 分那档（90071992547409.93 元，.93 会静默变 .92）", input: "90071992547409.93" },
+    { label: "超长整数元（12345678901234567 元）", input: "12345678901234567" },
+    { label: "超出 bigint 范围（92233720368547758.07 元）", input: "92233720368547758.07" },
+    { label: "400 位数字", input: "9".repeat(400) },
+  ])("不精确的巨额输入 $label：返回 null", ({ input }) => {
+    expect(parseNzdToCents(input)).toBeNull();
+  });
+
+  it("上限 NZ$1,000,000 以内的金额仍精确解析", () => {
+    expect(parseNzdToCents("1000000")).toBe(100_000_000);
+    expect(parseNzdToCents("1000000.01")).toBe(100_000_001);
+  });
 });
