@@ -1,37 +1,43 @@
 # Phone OTP
 
-A person cannot enter a phone number anywhere in the running app. `createOtpService` can still issue a code, reject a fast resend, and register a worker in the local verify database. The plaintext code exists only in the in-memory SMS sender.
+`/login` asks for a mobile number, then the 6-digit code printed in the dev-server log. A number that is not registered yet stays on the same page and asks for Requester or Worker. The session cookie is `labors_session`.
 
 ## Sub-features
 
-- `otp-no-page` — `/login` is 404.
-- `otp-invalid-phone` — `not-a-phone` does not send an SMS.
-- `otp-resend` — a second request for the same number within 60 seconds is `too_soon` and does not send a second SMS.
-- `otp-register` — the code from the one SMS plus role `worker` inserts a `users` row and deletes the challenge.
-- `otp-operator` — role `operator` is `role_not_allowed` and inserts no user.
+- `otp-page` — `GET /login` is 200 and the heading is `Log in`.
+- `otp-existing-or-new` — submitting a number shows the code step. The dev log line is `[sms]`, the phone is masked to the last 3 digits, and the message contains the 6-digit code.
+- `otp-wrong-code` — `000000` shows `That code is incorrect` and does not log in.
+- `otp-register` — a new number shows `Choose your role`. Choosing Worker inserts that user and opens `/`.
+- `otp-invalid-phone` — `123` returns 400 and does not send an SMS.
+- `otp-resend` — a second request for the same number within 60 seconds is refused and does not send a second SMS.
+- `otp-operator` — a crafted `role=operator` post does not insert a user and does not set `labors_session`.
+- `otp-logout` — posting `/logout` returns the browser to `/login` and clears the cookie from the browser.
 
 ## How to get to it (user POV)
 
-- There is no login link. `GET /login` is the 404 page (`The requested page could not be found.`).
+- Open `/login`. There is no link to it from the home page.
+- Enter a New Zealand mobile such as `021 000 0091` and press `Send code`.
+- Read the code from the dev-server log (`state/dev.log` for this instance). The line looks like `[sms] *********091 Your Labors verification code is <6 digits>`.
+- Enter the code and press `Log in`. A new number shows `Choose your role`. Press `Worker — grab and complete jobs`.
+- The browser lands on `/`. Post a form to `/logout` to return to `/login`.
 - The dev bar is a different feature. It does not ask for a phone or a code.
-- The service entry used by this drive is `createOtpService` in `app/auth/otp-service.ts`, with `FakeSmsSender` because the repo has no SMS provider.
 
 ## Driving it with verify-labors
 
 Preconditions:
 
 - `doctor.sh` printed `doctor ok`.
-- `users` has no row for `+64210000001` or `+64210000002`. A database created by `launch.sh` is empty. Do not point this at any other database.
+- `users` has no row for `+64210000091` or `+64210000092`. A database created by `launch.sh` is empty. `npm run db:seed` creates `+64210000001` through `+64210000004` only, so this drive does not need it. Do not point this at any other database.
 
-- **Absent page.** Run `bash .cursor/skills/verify-labors/scripts/drive-otp.sh` once. It curls `$BASE/login` and records status `404`. That is the user path, and it fails closed. Do not describe the rest of the script as that page working.
-- **Invalid phone, send, resend, verify.** The script runs `node_modules/.bin/tsx .cursor/skills/verify-labors/scripts/drive-otp.ts --out "$OUT/result.json"`. The module calls `requestCode("not-a-phone")` (`invalid_phone`, no SMS), `requestCode("021 000 0001")` (SMS to `+64210000001` whose text matches `Your Labors verification code is` and six digits), `requestCode("021 000 0001")` again (`too_soon`, still one SMS), then `verifyCode("021 000 0001", code, "worker")`.
-- **Operator.** The same process requests a code for `021 000 0002` and calls `verifyCode` with role `operator`. The result is `role_not_allowed`.
-- **Second view.** The script runs `psql` `SELECT phone, role FROM users WHERE phone IN ('+64210000001', '+64210000002')` and the same filter on `otp_challenges`. `users.txt` contains `+64210000001` and `worker` and does not contain `+64210000002`. The worker challenge row is gone. `result.json` does not include the six-digit code.
+- **Page.** Run `bash .cursor/skills/verify-labors/scripts/drive-otp.sh` once. It curls `$BASE/login` and records status `200`. It then runs `scripts/drive-login-page.mjs`, which opens `/login` in the Chrome process launch started, submits `021 000 0091`, reads the new `[sms]` line from `$STATE/dev.log`, submits `000000`, submits the real code, clicks Worker, and posts `/logout`.
+- **Second view.** The script checks `result.json` (`h2` is `Choose your role`, the cookie is HttpOnly, SameSite Lax, and not Secure), `sms.txt` (masked, last 3 digits `091`, no full number), and `psql` `SELECT phone, role FROM users WHERE phone IN ('+64210000091', '+64210000092')`. The worker row is present. The operator phone is absent.
+- **Invalid phone, resend, operator.** The same script curls `phone=123` (400), requests `021 000 0092` twice (the second is 400 and the log has one line for `092`), then posts `role=operator` with that code (400, no `labors_session` cookie).
 
 ## Gotchas
 
-- A passing `drive-otp.sh` does not mean a person can log in. The screen does not exist.
-- `021 000 0001` is a shape the normalizer accepts (leading `0` becomes `+64`). It is not a live handset. Nothing is sent to a network.
-- The database stores `hashCode(phone, code)`, not the code. Logging the SMS capture is the only way the drive learns the code, which matches the service: plaintext is only passed to `SmsSender`.
-- Operator rejection happens before the challenge is consumed. The challenge for `+64210000002` can remain. The drive does not treat that row as a registered user.
-- Do not import `app/db/repository.server.ts` for this. That module reads `.env` when `DATABASE_URL` is unset. `drive-otp.ts` uses the URL launch wrote and exits if it is not local `labors_verify`.
+- `drive-otp.ts` still calls `createOtpService` in-process. It is not this recipe. A passing page drive is the proof that a person can log in.
+- `021 000 0091` is a shape the normalizer accepts (leading `0` becomes `+64`). It is not a live handset. Nothing is sent to a network.
+- The database stores `hashCode(phone, code)`, not the code. The dev log is how the drive learns the code. `result.json` does not include the six digits.
+- The login action only forwards roles `requester` and `worker`. A crafted `operator` value is dropped, so the response is the role step again (`Choose your role`) rather than the `role_not_allowed` copy. The drive treats "no user row and no session cookie" as the refusal.
+- Logout removes the cookie from the browser. The value that was issued is a signed `userId` with no server-side id, so presenting that same value again still passes the signature check until it expires (30 days). The drive checks that the browser cookie is gone. It does not claim the old value is revoked.
+- Do not import `app/db/repository.server.ts` from this drive. That module reads `.env` when `DATABASE_URL` is unset. This script uses the URL launch wrote.

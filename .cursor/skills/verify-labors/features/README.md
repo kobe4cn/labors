@@ -7,8 +7,8 @@ This directory is the maintained source for verifying Labors. Read this index, t
 - From the repo root, `npm ci` has been run and `bash .cursor/skills/verify-labors/scripts/launch.sh` has printed `launch ready`.
 - `bash .cursor/skills/verify-labors/scripts/doctor.sh` has printed `doctor ok`.
 - The instance is the one in `${LABORS_VERIFY_ROOT:-/tmp/labors-verify}`. Do not drive any other dev server.
-- There is no seed script. A fresh database has the seven public tables and no users, jobs, or photos.
-- Dev switcher users are the four ids in `app/dev-session.server.ts`, not database rows.
+- `launch.sh` does not seed. A fresh database has the seven public tables and no users, jobs, or photos. `npm run db:seed` inserts the four test accounts and is safe to run twice; the phone-login drive does not require it.
+- Dev switcher users are the four ids in `app/dev-session.server.ts`. Those ids match the seed rows only after `db:seed`. The dev bar does not read the `users` table.
 
 ## Driving conventions
 
@@ -24,7 +24,7 @@ This directory is the maintained source for verifying Labors. Read this index, t
 - Page proof includes the Chrome JSON snapshot and a PNG, plus the curl body where the feature saves one.
 - Domain proof includes the script JSON and a second view: `psql` output, or the photo file and its sha256.
 - Record which feature script ran.
-- `GET /login` and `GET /dev/requester` are 404. Do not report those screens as verified through `drive-otp.sh` or `drive-marketplace.sh`.
+- `GET /dev/requester` is 404. Do not report that screen as verified through `drive-marketplace.sh`. `drive-otp.sh` opens the real `/login` page.
 
 ## Feature entry contract
 
@@ -34,7 +34,7 @@ Each feature file has an H1, one paragraph, then the four H2 sections `Sub-featu
 
 - [Home](./home.md) — `GET /` renders the Labors welcome page and the dev switcher.
 - [Dev session](./dev-session.md) — the dev bar switches user and language and stores `labors_dev`.
-- [Phone OTP](./phone-otp.md) — no login page; the service can register a worker on the local verify database.
+- [Phone OTP](./phone-otp.md) — `/login` sends a code, registers a new worker, and stores `labors_session`.
 - [Marketplace publish and grab](./marketplace.md) — no post-job page; `createMarketplace` can publish and grab on the local verify database.
 - [Photo store](./photo-store.md) — no upload page; `DiskPhotoStore` writes a local file. S3 is not driven.
 

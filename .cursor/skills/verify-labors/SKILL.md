@@ -1,11 +1,11 @@
 ---
 name: verify-labors
-description: Drive the Labors dev server in headless Chrome and curl (home, dev session, dev UI) and the local Postgres domain flows that have no page yet (phone OTP, marketplace publish and grab, disk photo store). Use when proving Labors behavior or accepting a PR against a disposable local instance.
+description: Drive the Labors dev server in headless Chrome and curl (home, dev session, dev UI, phone login) and the local Postgres domain flows that have no page yet (marketplace publish and grab, disk photo store). Use when proving Labors behavior or accepting a PR against a disposable local instance.
 ---
 
 # Verify Labors
 
-Labors is a React Router 8 SSR app (Vite dev server, Tailwind). The routes registered in `app/routes.ts` are `/`, `/dev`, `/dev/session`, and `/dev/ui`. Phone OTP (`app/auth/otp-service.ts`), marketplace publish/grab (`app/core/marketplace.ts`), and `DiskPhotoStore` (`app/photos/disk-photo-store.ts`) have no HTTP route. There is no CLI. There is no seed script: the dev switcher users live in `app/dev-session.server.ts` (`requester-1`, `worker-1`, `worker-2`, `operator-1`).
+Labors is a React Router 8 SSR app (Vite dev server, Tailwind). The routes registered in `app/routes.ts` include `/`, `/login`, `/logout`, `/dev`, `/dev/session`, and `/dev/ui`. Marketplace publish/grab (`app/core/marketplace.ts`) and `DiskPhotoStore` (`app/photos/disk-photo-store.ts`) have no HTTP route. There is no CLI. `npm run db:seed` inserts `requester-1`, `worker-1`, `worker-2`, and `operator-1`. `launch.sh` does not run it. The dev switcher users still live in `app/dev-session.server.ts` and are not those rows.
 
 Run every command from the repo root. Do not point `DATABASE_URL` at a database you did not start with `scripts/launch.sh`. The domain scripts refuse any host other than `127.0.0.1` / `localhost` and any database name that does not start with `labors_verify`. They do not read `.env`.
 
@@ -33,7 +33,7 @@ The script:
 2. `initdb -D "$STATE/pgdata" --username=labors --auth=trust --encoding=UTF8 --locale=C` and listens only on `127.0.0.1` on a free port. Socket directory is the state dir.
 3. `createdb -h 127.0.0.1 -p "$PG_PORT" -U labors labors_verify`.
 4. `DATABASE_URL=postgres://labors@127.0.0.1:$PG_PORT/labors_verify npm run db:migrate` (`drizzle-kit migrate`, migrations in `drizzle/`, same path as `app/db/migrate.ts` for tests). No seed step exists.
-5. `npm run dev -- --host 127.0.0.1 --port "$APP_PORT" --strictPort`.
+5. `npm run dev -- --host 127.0.0.1 --port "$APP_PORT" --strictPort`. It does not run `npm run db:seed`.
 6. Ready when `curl` of `/` returns 200, the body contains `<title>Labors</title>`, and the dev log contains `http://127.0.0.1:$APP_PORT/`.
 7. Starts `google-chrome --headless=new --disable-gpu --no-sandbox --disable-dev-shm-usage --remote-debugging-port="$CDP_PORT" --user-data-dir="$STATE/chrome" about:blank`. Ready when `curl` of `/json/version` succeeds.
 
@@ -57,7 +57,7 @@ It exits 0 and prints `doctor ok` only when all of these hold:
 - `GET /dev` is 200 and contains `Dev home` (this is the development server; a production build returns 404 for `/dev`).
 - `GET /dev/ui` is 200 and contains `UI components`.
 - `GET /dev/session` is 302 to `/dev`.
-- `GET /login` and `GET /dev/requester` are 404.
+- `GET /login` is 200 and contains `Log in`. `GET /dev/requester` is 404.
 - `psql` `current_database()` is `labors_verify` on `127.0.0.1`, and the public tables include `assignments`, `jobs`, `ledger_entries`, `otp_challenges`, `payouts`, `system_state`, `users`.
 
 ## Drive
@@ -75,7 +75,7 @@ bash .cursor/skills/verify-labors/scripts/drive-photo.sh
 
 `drive-dev-session.sh` is the user-facing session. It is not phone login. The dev cookie is `labors_dev` (HttpOnly, SameSite=Lax, Path=/, unsigned JSON). A missing cookie is `requester-1` and `en`.
 
-`drive-otp.sh`, `drive-marketplace.sh`, and `drive-photo.sh` also record that the page a person would open is 404 (`/login`, `/dev/requester`). The service half uses `node_modules/.bin/tsx` to call the public module against the verify database or a scratch directory under `state/`. SMS is `FakeSmsSender` and payment is `FakePaymentGateway` because the repo has no SMS provider and no live payment gateway. S3 is not called. The Service Fee rate is not defined by the app (ADR 0004); the marketplace drive injects `Math.floor(price * 0.1)` and checks the two ledger lines that `publishJob` writes for that function.
+`drive-otp.sh` opens `/login` in that Chrome and submits a phone number. The code is the `[sms]` line in the dev log. `drive-marketplace.sh` and `drive-photo.sh` still record that `/dev/requester` is 404. Their service half uses `node_modules/.bin/tsx` to call the public module against the verify database or a scratch directory under `state/`. Payment is `FakePaymentGateway` because the repo has no live payment gateway. S3 is not called. The Service Fee rate is not defined by the app (ADR 0004); the marketplace drive injects `Math.floor(price * 0.1)` and checks the two ledger lines that `publishJob` writes for that function.
 
 Recipes and gotchas: `features/README.md`.
 
@@ -83,7 +83,7 @@ Recipes and gotchas: `features/README.md`.
 
 Each drive writes under `$LABORS_VERIFY_ROOT/evidence/$RUN_ID/<feature>/`. Launch writes `launch.log`, `versions.txt`, and `launch-home.html` at the evidence root. Doctor writes `doctor.log` and the response bodies it fetched.
 
-A passing dev-session proof includes `dev-session/before.png`, `dev-session/after.png`, `dev-session/after.json` (`h1` is `开发首页`), and `dev-session/dev-zh.html`. Marketplace proof includes `marketplace/ledger.txt` (Secured Amount and Service Fee). Photo proof includes `photo-store/photo.bin` and `photo-store/sha256.txt`. OTP proof includes `phone-otp/users.txt` with `+64210000001` and role `worker`. The SMS plaintext is not copied into the evidence JSON; the script checks the in-memory sender and then proves the user row.
+A passing dev-session proof includes `dev-session/before.png`, `dev-session/after.png`, `dev-session/after.json` (`h1` is `开发首页`), and `dev-session/dev-zh.html`. Marketplace proof includes `marketplace/ledger.txt` (Secured Amount and Service Fee). Photo proof includes `photo-store/photo.bin` and `photo-store/sha256.txt`. OTP proof includes `phone-otp/04-role-choice.png` (`Choose your role`), `phone-otp/sms.txt` (masked `[sms]` line), and `phone-otp/users.txt` with `+64210000091` and role `worker`. `result.json` does not include the six-digit code.
 
 ```bash
 bash .cursor/skills/verify-labors/scripts/evidence.sh
@@ -91,7 +91,7 @@ bash .cursor/skills/verify-labors/scripts/evidence.sh
 
 That lists the files and writes `manifest.txt` inside the evidence directory.
 
-Standards: drive the page a person uses when one exists. For OTP, marketplace, and photos, a 200 from a service script does not verify a screen. Capture the action and a second view (Chrome plus curl, or the module result plus `psql` / a new `DiskPhotoStore` instance). Do not treat `npm test` as this drive.
+Standards: drive the page a person uses when one exists. `/login` is that page for phone OTP. For marketplace and photos, a 200 from a service script does not verify a screen. Capture the action and a second view (Chrome plus curl, or the module result plus `psql` / a new `DiskPhotoStore` instance). Do not treat `npm test` as this drive.
 
 ## Cleanup
 
@@ -113,7 +113,7 @@ Confirm with `find "$LABORS_VERIFY_ROOT/evidence" -type f` after cleanup. `dev-s
 | `scripts/drive-home.sh` | Home page |
 | `scripts/drive-dev-session.sh` | Dev user and language switch |
 | `scripts/drive-dev-ui.sh` | Component gallery and discard dialog |
-| `scripts/drive-otp.sh` / `drive-otp.ts` | Phone OTP service plus `psql` |
+| `scripts/drive-otp.sh` / `drive-login-page.mjs` | `/login` in Chrome, then curl for invalid phone, resend, and operator |
 | `scripts/drive-marketplace.sh` / `drive-marketplace.ts` | Publish and grab plus `psql` |
 | `scripts/drive-photo.sh` / `drive-photo.ts` | Disk photo store |
 | `scripts/evidence.sh` | List proof files |

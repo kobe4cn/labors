@@ -56,8 +56,9 @@ node --input-type=module -e '
   }
 ' "$EVIDENCE/doctor-session.hdr" || fail "GET /dev/session did not redirect to /dev"
 
-code="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/login")"
-[[ "$code" == "404" ]] || fail "GET /login returned $code, expected 404"
+code="$(curl -sS -o "$EVIDENCE/doctor-login.html" -w '%{http_code}' "$BASE/login")"
+[[ "$code" == "200" ]] || fail "GET /login returned $code, expected 200"
+assert_file_contains "$EVIDENCE/doctor-login.html" "Log in"
 
 code="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/dev/requester")"
 [[ "$code" == "404" ]] || fail "GET /dev/requester returned $code, expected 404"
