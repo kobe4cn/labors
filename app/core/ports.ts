@@ -121,6 +121,20 @@ export interface Assignment {
   acceptedAt?: Date;
 }
 
+/**
+ * 条件更新 Assignment 的前置条件（transitionAssignment /
+ * transitionAssignmentWithEntry）：存储里该 id 的 Assignment 必须
+ * status 与 rejections 条数都同调用方读到的快照一致才算「没被并发
+ * 推进」。只比 status 不够：Rework 让状态能转一圈回到原值
+ * （evidenceSubmitted → rejected → evidenceSubmitted），要把 rejections
+ * 条数一起比，条件更新才认得出这种并发覆盖（#102 review：ABA）。
+ */
+export interface AssignmentPrecondition {
+  status: AssignmentStatus;
+  /** 调用方读到的快照里 rejections 的条数。 */
+  rejections: number;
+}
+
 export interface Job {
   id: string;
   requesterId: string;
@@ -230,26 +244,26 @@ export interface Repository {
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**
    * 条件更新 Assignment（ADR 0005）：只有存储里该 id 的 Assignment 当前
-   * status === expectedStatus 时才用 next 整体覆盖并返回新值；
-   * 状态已被并发推进或 id 不存在时返回 undefined。
+   * 满足 expected（status 与 rejections 条数都一致）时才用 next 整体
+   * 覆盖并返回新值；已被并发推进或 id 不存在时返回 undefined。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   transitionAssignment(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ): Promise<Assignment | undefined>;
   /**
    * 条件更新 Assignment，并在同一事务里追加一条账本条目：只有该 id 的
-   * Assignment 当前 status === expectedStatus 时才用 next 整体覆盖并追加
-   * entry，两步要么都落库、要么都不落库（账本写入失败时状态更新一起
-   * 回滚，重试可从原状态重做，不会留下「已验收但没记账」）。
-   * 状态已被并发推进或 id 不存在时什么都不写、返回 undefined。
+   * Assignment 当前满足 expected（同 transitionAssignment）时才用 next
+   * 整体覆盖并追加 entry，两步要么都落库、要么都不落库（账本写入失败
+   * 时状态更新一起回滚，重试可从原状态重做，不会留下「已验收但没
+   * 记账」）。已被并发推进或 id 不存在时什么都不写、返回 undefined。
    * Acceptance 的「evidenceSubmitted → accepted + 记 Acceptance 账」
    * 必须走它（#99）；PostgreSQL 适配器用一个事务（同一连接）实现。
    */
   transitionAssignmentWithEntry(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;

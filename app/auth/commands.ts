@@ -2,8 +2,8 @@
 // requireUser / requireRole 拿到会话用户，再从这里取命令。约定：
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId 也会被覆盖），不信任表单。
-// - 角色映射：requester → publishJob / accept；worker → grab / checkIn /
-//   submitCompletionEvidence；operator → runPayout / advanceToNow /
+// - 角色映射：requester → publishJob / accept / reject；worker → grab /
+//   checkIn / submitCompletionEvidence；operator → runPayout / advanceToNow /
 //   listPayouts / getLedger；getJob / listOpenJobs / getAssignment 所有
 //   登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
@@ -18,12 +18,18 @@ import type { Assignment, Job, Payout, User, UserRole } from "../core/ports";
 export type PublishJobCommand = Omit<PublishJobInput, "requesterId">;
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
+type RejectInput = Parameters<Marketplace["reject"]>[2];
 
 export interface Commands {
   /** Requester 发布一口价 Job 并付款。 */
   publishJob(input: PublishJobCommand): Promise<Job>;
   /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
   accept(assignmentId: string): Promise<Assignment>;
+  /**
+   * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
+   * 第二次打回 → disputed。理由必填、照片至少一张。
+   */
+  reject(assignmentId: string, input: RejectInput): Promise<Assignment>;
   /** Worker 按一口价 Grab。 */
   grab(jobId: string): Promise<Assignment>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
@@ -64,6 +70,10 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
     async accept(assignmentId) {
       denyIfNot("requester");
       return marketplace.accept(user.id, assignmentId);
+    },
+    async reject(assignmentId, input) {
+      denyIfNot("requester");
+      return marketplace.reject(user.id, assignmentId, input);
     },
     async grab(jobId) {
       denyIfNot("worker");

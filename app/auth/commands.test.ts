@@ -98,6 +98,15 @@ const FORBIDDEN_CELLS: Array<{
 }> = [
   { command: "publishJob", roles: ["worker", "operator"], call: (c) => c.publishJob(publishInput()) },
   { command: "accept", roles: ["worker", "operator"], call: (c) => c.accept("assignment-1") },
+  {
+    command: "reject",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.reject("assignment-1", {
+        reason: { text: "Not clean.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      }),
+  },
   { command: "grab", roles: ["requester", "operator"], call: (c) => c.grab("job-1") },
   {
     command: "checkIn",
@@ -152,6 +161,57 @@ describe("命令门面的角色收口", () => {
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
     expect(otherJob.status).toBe("open");
+  });
+
+  it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const assignment = await marketplace.grab("worker-1", ownJob.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    const rejected = await requester.reject(assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejections).toHaveLength(1);
+  });
+
+  it("reject：别的 Requester 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const otherRequester: User = {
+      ...USERS.requester,
+      id: "requester-2",
+    };
+    const other = commandsFor(otherRequester, marketplace);
+    const job = await requester.publishJob(publishInput());
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    // requester-2 角色对、但不是该 Assignment 的 Requester：Core 层抛错
+    await expect(
+      other.reject(assignment.id, {
+        reason: { text: "Not mine.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      }),
+    ).rejects.toThrow(/cannot be rejected/);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.status,
+    ).toBe("evidenceSubmitted");
   });
 
   it("grab、checkIn、submitCompletionEvidence：Worker 自己能走到底", async () => {

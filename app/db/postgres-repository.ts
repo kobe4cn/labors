@@ -6,7 +6,7 @@ import type { Lang } from "../i18n";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type {
   Assignment,
-  AssignmentStatus,
+  AssignmentPrecondition,
   CompletionEvidence,
   Job,
   NewJob,
@@ -283,25 +283,21 @@ export class PostgresRepository implements Repository {
 
   async transitionAssignment(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ): Promise<Assignment | undefined> {
-    const rows = await this.updateAssignmentWhere(
-      this.db,
-      next,
-      expectedStatus,
-    );
+    const rows = await this.updateAssignmentWhere(this.db, next, expected);
     return rows.length === 0 ? undefined : assignmentFromRow(rows[0]);
   }
 
   async transitionAssignmentWithEntry(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined> {
     // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
     // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#99）。
     return this.db.transaction(async (tx) => {
-      const rows = await this.updateAssignmentWhere(tx, next, expectedStatus);
+      const rows = await this.updateAssignmentWhere(tx, next, expected);
       if (rows.length === 0) {
         return undefined;
       }
@@ -310,11 +306,15 @@ export class PostgresRepository implements Repository {
     });
   }
 
-  /** transitionAssignment 与带账本的原子版共用的条件更新。 */
+  /**
+   * transitionAssignment 与带账本的原子版共用的条件更新。
+   * 条件比 status 多一项 rejections 条数：Rework 让状态能转一圈回到
+   * 原值，只比 status 认不出这种并发覆盖（#102 review：ABA）。
+   */
   private async updateAssignmentWhere(
     db: Pick<Db, "update">,
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ) {
     return db
       .update(schema.assignments)
@@ -336,7 +336,11 @@ export class PostgresRepository implements Repository {
       .where(
         and(
           eq(schema.assignments.id, next.id),
-          eq(schema.assignments.status, expectedStatus),
+          eq(schema.assignments.status, expected.status),
+          eq(
+            sql`jsonb_array_length(${schema.assignments.rejections})`,
+            expected.rejections,
+          ),
         ),
       )
       .returning();
