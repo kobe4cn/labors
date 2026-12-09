@@ -1,13 +1,15 @@
 // 界面文案的字典入口。字典按语言、按页面分文件；后续子票各自新增
 // `en/<页面>.ts` / `zh-CN/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
+import enAuth from "./en/auth";
 import enCommon from "./en/common";
+import zhCnAuth from "./zh-CN/auth";
 import zhCnCommon from "./zh-CN/common";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
 
-const en = { ...enCommon };
-const zhCN: Record<keyof typeof en, string> = { ...zhCnCommon };
+const en = { ...enCommon, ...enAuth };
+const zhCN: Record<keyof typeof en, string> = { ...zhCnCommon, ...zhCnAuth };
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
   en,

@@ -77,14 +77,13 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 浏览器验收
 
-项目还没有登录，验收不需要登录。
-
-1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`）。
+1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行）：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004）。
 2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
-3. 打开页面：`playwright-cli open http://127.0.0.1:5173/<路由>`；目前没有登录页，等将来加了登录再补这一步。
+3. 登录：打开 `http://127.0.0.1:5173/login`，输入测试账号的手机号（如 `021 000 0002`）提交 → 开发环境验证码打印在服务器日志里，`grep '\[sms\]' /tmp/dev.log` 取 6 位数字（日志只露手机号后 3 位）→ 填入登录。退出用表单 POST `/logout`。
 4. 查错：`grep -n -i error /tmp/dev.log`。
 - 项目还没有 Playwright 测试的目录和依赖：不要为了沉淀 Browser check 自行加 `@playwright/test`；把验收步骤和结果写进 PR 说明。已决定在 #5 合并后单独开票引入 `@playwright/test`：测试放 `e2e/`，用 `npm run e2e` 单跑，再接进门槛。
-- 加入登录后的验收账号：在做登录的那张票里定，届时用种子脚本建 Requester 和 Worker 的测试账号，并在这一节补上登录步骤。
+- 生产环境必须设置 `SESSION_SECRET`（登录会话的签名密钥，见 `.env.example`），否则启动登录流程时会直接报错；开发环境没有它时回退到开发密钥。
+- 生产环境还必须设置 `APP_ORIGIN`（站点公网来源，形如 `https://host`，不带路径、查询或 userinfo，见 `.env.example`）：运行时 `/login`、`/logout` 的跨站校验以它为本站来源（服务跑在反向代理后面，`request.url` 是 http），没设或格式不对直接报错；构建时它的 host 写进 `react-router.config.ts` 的 `allowedActionOrigins`，所以 `npm run build` 时也要设同一个值（镜像用 `docker build --build-arg APP_ORIGIN=https://host`）。开发环境没设时回退到 `request.url` 的来源。
 
 ## 人工验收
 

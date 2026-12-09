@@ -9,7 +9,8 @@
     "typecheck": "react-router typegen && tsc",
     "test": "vitest run --passWithNoTests",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "db:seed": "tsx app/db/seed.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1187.0",
@@ -33,6 +34,7 @@
     "drizzle-kit": "^0.31.11",
     "sandpipe": "^1.2.2",
     "tailwindcss": "^4.2.2",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vite": "^8.0.3",
     "vitest": "^5.1.2"

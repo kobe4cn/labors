@@ -1,7 +1,39 @@
+import { existsSync } from "node:fs";
+
 import type { Config } from "@react-router/dev/config";
 
+// 生产在反向代理后面跑 react-router-serve（只监听 HTTP、不信任代理头），
+// request.url 是 http://<Host>，浏览器发来的 Origin 是 https://<Host>。
+// React Router 对 UI 路由 action 的 CSRF 检查（先于 action 执行，只比 host）
+// 会因此以 400 拒绝 POST /login，所以要把公网 host 列进 allowedActionOrigins。
+// 这个值在构建时写进 server bundle，取构建时的 APP_ORIGIN（与运行时
+// app/http.server.ts 读的是同一个变量）；镜像构建用
+// `docker build --build-arg APP_ORIGIN=https://host`（见 Dockerfile）。
+// 没设时不加任何额外来源（开发 / 测试 / 门槛构建）。
+function buildTimeAllowedActionOrigins(): string[] | undefined {
+  if (process.env.APP_ORIGIN === undefined && existsSync(".env")) {
+    process.loadEnvFile(".env");
+  }
+  const value = process.env.APP_ORIGIN;
+  if (!value) {
+    return undefined;
+  }
+  let url: URL | undefined;
+  try {
+    url = new URL(value);
+  } catch {
+    // 落到下面统一报错。
+  }
+  if (!url || url.origin !== value) {
+    throw new Error(
+      `APP_ORIGIN 必须是不带路径、查询或 userinfo 的 origin（形如 https://host），当前值：${value}`,
+    );
+  }
+  return [url.host];
+}
+
 export default {
-  // Config options...
   // Server-side render by default, to enable SPA mode set this to `false`
   ssr: true,
+  allowedActionOrigins: buildTimeAllowedActionOrigins(),
 } satisfies Config;
