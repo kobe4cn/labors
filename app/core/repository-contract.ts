@@ -315,6 +315,20 @@ export function repositoryContract(
       await expect(
         repo.createUser({ phone: "+64211234567", role: "requester" }),
       ).rejects.toBeInstanceOf(PhoneAlreadyRegisteredError);
+
+      // 并发：两个同号用户同时建，恰好一个成功，另一个是 PhoneAlreadyRegisteredError
+      const results = await Promise.allSettled([
+        repo.createUser({ phone: "+6493456789", role: "worker" }),
+        repo.createUser({ phone: "+6493456789", role: "requester" }),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0].reason).toBeInstanceOf(PhoneAlreadyRegisteredError);
+      expect(await repo.getUserByPhone("+6493456789")).toEqual(
+        fulfilled[0].value,
+      );
     });
 
     it("getUser / getUserByPhone 查不存在的返回 undefined", async () => {
