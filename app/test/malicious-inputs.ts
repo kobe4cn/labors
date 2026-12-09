@@ -43,6 +43,7 @@ export const protocolAndAt: readonly MaliciousCase<string>[] = [
   { label: "路径里的 @ /@evil", value: "/@evil" },
   { label: "协议相对 + @ //@evil", value: "//@evil" },
   { label: "userinfo @ //user@evil.com", value: "//user@evil.com" },
+  { label: "绝对 URL + userinfo https://user@evil.com", value: "https://user@evil.com" },
 ];
 
 /** 非 ASCII 近形字符：肉眼像斜杠 / 反斜杠，但不是 ASCII 的那个字符。 */
