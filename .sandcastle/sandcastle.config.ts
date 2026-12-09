@@ -45,7 +45,7 @@ export default defineProject({
 
   gate: {
     // 合并门槛：退出码 0 算通过。输出约定（GATE_TIER / GATE_FLAKY，可以不用）见 docs/config.zh-CN.md。
-    script: () => "npm run typecheck && npm run test && npm run build",
+    script: () => "npm run typecheck && npm run test && npm run build && npm run smoke:prod",
     testFile: /\S+\.(test|spec)\.[cm]?[jt]sx?/,
     typecheck: "npm run typecheck",
   },
