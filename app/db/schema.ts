@@ -10,6 +10,7 @@ import {
   pgTable,
   text,
   timestamp,
+  unique,
 } from "drizzle-orm/pg-core";
 
 import type { Lang } from "../i18n";
@@ -21,6 +22,7 @@ import type {
   JobStatus,
   LocalizedText,
   OperatorPermission,
+  OrganizationMemberRole,
   PayoutLine,
   Rejection,
   UserRole,
@@ -89,6 +91,11 @@ export const jobs = pgTable("jobs", {
    */
   categoryId: text("category_id").references(() => categories.id),
   categorySnapshot: jsonb("category_snapshot").$type<CategorySnapshot>(),
+  /**
+   * 以 Organization 名义发布时的发布 Member 的用户 id（ADR 0007，
+   * #184）：个人发布的 Job 为 NULL。只打通存取，写入在 #9 的后续子票。
+   */
+  publishedBy: text("published_by"),
 });
 
 export const assignments = pgTable("assignments", {
@@ -180,6 +187,41 @@ export const chatMessages = pgTable(
     sentAt: at("sent_at"),
   },
   (table) => [index("chat_messages_assignment_id_idx").on(table.assignmentId)],
+);
+
+/**
+ * 以企业身份使用平台的 Requester（#184，GLOSSARY：Organization）。
+ * name / nzbn / gstNumber 由 core 层校验（app/core/organization.ts）。
+ */
+export const organizations = pgTable("organizations", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  name: text("name").notNull(),
+  /** 新西兰企业编号：13 位数字。 */
+  nzbn: text("nzbn").notNull(),
+  /** GST 号：可空，8–9 位数字。 */
+  gstNumber: text("gst_number"),
+  createdAt: at("created_at"),
+});
+
+/**
+ * Organization 的成员（#184，GLOSSARY：Member），只能是 requester。
+ * (org_id, user_id) 唯一；不加外键（id 列一律 text，同上注释）。
+ */
+export const organizationMembers = pgTable(
+  "organization_members",
+  {
+    orgId: text("org_id").notNull(),
+    userId: text("user_id").notNull(),
+    role: text("role").$type<OrganizationMemberRole>().notNull(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  },
+  (table) => [
+    unique("organization_members_org_user_unique").on(
+      table.orgId,
+      table.userId,
+    ),
+  ],
 );
 
 /**

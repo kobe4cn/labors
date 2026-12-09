@@ -5,6 +5,7 @@ import { PRESET_CATEGORIES } from "./category";
 import type { NewLedgerEntry } from "./ledger";
 import {
   OperatorPermissionNotAllowedError,
+  OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
 } from "./ports";
 import type {
@@ -893,6 +894,189 @@ export function repositoryContract(
         repo.bumpSessionVersion("missing", 0),
       ).resolves.toBeUndefined();
       expect((await repo.getUser(saved.id))!.sessionVersion).toBe(3);
+    });
+
+    it("saveJob 带 publishedBy 原样读回；没给（个人发布）时读回没有该键；updateJob 加上、去掉都生效", async () => {
+      // 没给 publishedBy：读回没有该键（#184 只打通存取）。
+      const plain = await repo.saveJob(newJob(1));
+      expect("publishedBy" in plain).toBe(false);
+
+      const orgJob = await repo.saveJob({ ...newJob(2), publishedBy: "user-1" });
+      expect(orgJob.publishedBy).toBe("user-1");
+      expect(await repo.getJob(orgJob.id)).toEqual(orgJob);
+
+      // 更新换发布 Member、再改回个人发布（键整个消失，与 NULL 对齐）。
+      const switched = await repo.updateJob({ ...orgJob, publishedBy: "user-2" });
+      expect(switched.publishedBy).toBe("user-2");
+      expect(await repo.getJob(orgJob.id)).toEqual(switched);
+      const { publishedBy: _publishedBy, ...personal } = switched;
+      expect(await repo.updateJob(personal)).toEqual(personal);
+      expect(await repo.getJob(orgJob.id)).toEqual(personal);
+    });
+
+    it("createOrganization 分配 id，getOrganization 原样读回（gstNumber 没给时读回没有该键）", async () => {
+      const saved = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        gstNumber: "123456789",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      expect(typeof saved.id).toBe("string");
+      expect(saved).toEqual({
+        id: saved.id,
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        gstNumber: "123456789",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      expect(await repo.getOrganization(saved.id)).toEqual(saved);
+
+      // gstNumber 可空：没给时读回没有这个键。
+      const noGst = await repo.createOrganization({
+        name: "Auckland Electrical Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:01:00.000Z"),
+      });
+      expect("gstNumber" in noGst).toBe(false);
+      expect(await repo.getOrganization(noGst.id)).toEqual(noGst);
+
+      expect(await repo.getOrganization("missing")).toBeUndefined();
+    });
+
+    it("addOrganizationMember 写入读回；listOrganizationMembers 按加入顺序；跨 org 互不可见", async () => {
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const admin = await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "user-1",
+        role: "admin",
+      });
+      expect(admin).toEqual({ orgId: org.id, userId: "user-1", role: "admin" });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "user-2",
+        role: "member",
+      });
+
+      expect(await repo.getOrganizationMember(org.id, "user-2")).toEqual({
+        orgId: org.id,
+        userId: "user-2",
+        role: "member",
+      });
+      expect(await repo.getOrganizationMember(org.id, "missing")).toBeUndefined();
+      expect(await repo.listOrganizationMembers(org.id)).toEqual([
+        admin,
+        { orgId: org.id, userId: "user-2", role: "member" },
+      ]);
+
+      // 同一个用户在别的 org 里不是成员；别的 org 的成员列表也看不到。
+      const other = await repo.createOrganization({
+        name: "Auckland Electrical Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:01:00.000Z"),
+      });
+      expect(await repo.getOrganizationMember(other.id, "user-1")).toBeUndefined();
+      expect(await repo.listOrganizationMembers(other.id)).toEqual([]);
+    });
+
+    it("addOrganizationMember 同一 (orgId, userId) 重复加抛 OrganizationMemberExistsError（含并发）", async () => {
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "user-1",
+        role: "admin",
+      });
+      // 角色不同也算同一成员：(org_id, user_id) 唯一。
+      await expect(
+        repo.addOrganizationMember({
+          orgId: org.id,
+          userId: "user-1",
+          role: "member",
+        }),
+      ).rejects.toBeInstanceOf(OrganizationMemberExistsError);
+
+      // 并发：两个请求同时把同一用户加进来，恰好一个成功。
+      const results = await Promise.allSettled([
+        repo.addOrganizationMember({
+          orgId: org.id,
+          userId: "user-2",
+          role: "member",
+        }),
+        repo.addOrganizationMember({
+          orgId: org.id,
+          userId: "user-2",
+          role: "member",
+        }),
+      ]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+      expect(
+        (results.find((r) => r.status === "rejected") as PromiseRejectedResult)
+          .reason,
+      ).toBeInstanceOf(OrganizationMemberExistsError);
+      expect(await repo.listOrganizationMembers(org.id)).toHaveLength(2);
+    });
+
+    it("removeOrganizationMember 三种结果：removed（含移除另一个管理员）/ notMember / lastAdmin", async () => {
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "admin-1",
+        role: "admin",
+      });
+
+      // 唯一的管理员：拒绝。
+      expect(await repo.removeOrganizationMember(org.id, "admin-1")).toBe(
+        "lastAdmin",
+      );
+      expect(await repo.getOrganizationMember(org.id, "admin-1")).toBeDefined();
+
+      // 普通成员：删到；删后实时查立即返回不是成员。
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "user-2",
+        role: "member",
+      });
+      expect(await repo.removeOrganizationMember(org.id, "user-2")).toBe(
+        "removed",
+      );
+      expect(await repo.getOrganizationMember(org.id, "user-2")).toBeUndefined();
+
+      // 不是成员：notMember。
+      expect(await repo.removeOrganizationMember(org.id, "user-2")).toBe(
+        "notMember",
+      );
+      expect(await repo.removeOrganizationMember("missing", "user-2")).toBe(
+        "notMember",
+      );
+
+      // 有第二个管理员后，可以移除管理员（含另一个管理员）。
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "admin-2",
+        role: "admin",
+      });
+      expect(await repo.removeOrganizationMember(org.id, "admin-1")).toBe(
+        "removed",
+      );
+      expect(await repo.listOrganizationMembers(org.id)).toEqual([
+        { orgId: org.id, userId: "admin-2", role: "admin" },
+      ]);
+      // 剩下的又是唯一管理员：拒绝。
+      expect(await repo.removeOrganizationMember(org.id, "admin-2")).toBe(
+        "lastAdmin",
+      );
     });
 
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
