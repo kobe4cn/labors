@@ -74,6 +74,23 @@ function publishInput(): PublishJobCommand {
   };
 }
 
+/** 地址样例（#164）：字段形状与取值照 app/core/marketplace.test.ts。 */
+const ADDRESS = {
+  street: "2/15 Queen St",
+  suburb: "Ōtāhuhu",
+  city: "Auckland",
+  postcode: "1062",
+};
+
+/** 「别的 Worker」「别的 Requester」：与种子账号同角色、不同 id。 */
+function commandsAs(
+  marketplace: Marketplace,
+  base: UserRole,
+  id: string,
+): Commands {
+  return commandsFor({ ...USERS[base], id }, marketplace);
+}
+
 /** 角色不符时应抛 data(null, {status:403})。 */
 async function expectForbidden(label: string, call: () => Promise<unknown>) {
   let caught: unknown;
@@ -299,23 +316,89 @@ describe("命令门面的角色收口", () => {
     await expect(operator.getLedger()).resolves.toHaveLength(0);
   });
 
-  it("getJob、listOpenJobs、getAssignment 所有登录用户都可调", async () => {
+  it("getJob、listOpenJobs、getAssignment 所有登录用户都可调；地址按查看者裁剪：open 单 Worker 只见 Suburb 和城市（AC1），Grab 后本单 Worker 完整、别人只见 Suburb 和城市（AC2）", async () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     const operator = commandsFor(USERS.operator, marketplace);
-    const grabbed = await openJob(marketplace);
-    const assignment = await marketplace.grab("worker-1", grabbed.id);
-    const stillOpen = await openJob(marketplace);
+    const otherWorker = commandsAs(marketplace, "worker", "worker-2");
+    const otherRequester = commandsAs(marketplace, "requester", "requester-2");
 
-    for (const commands of [requester, worker, operator]) {
-      await expect(commands.getJob(grabbed.id)).resolves.toMatchObject({
-        id: grabbed.id,
-        status: "grabbed",
-      });
-      await expect(commands.listOpenJobs()).resolves.toMatchObject([
-        { id: stillOpen.id, status: "open" },
-      ]);
+    const grabbed = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    // publishJob 只有本单 Requester 能调，返回完整地址。
+    expect(grabbed.addressStreet).toBe("2/15 Queen St");
+    const assignment = await marketplace.grab("worker-1", grabbed.id);
+    const stillOpen = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+
+    // AC1：open 单对 Worker 只给 Suburb 和城市，没有街道和邮编。
+    const workerOpenView = await worker.getJob(stillOpen.id);
+    expect(workerOpenView).not.toHaveProperty("addressStreet");
+    expect(workerOpenView).not.toHaveProperty("addressPostcode");
+    expect(workerOpenView).toMatchObject({
+      id: stillOpen.id,
+      status: "open",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+    const workerOpenList = await worker.listOpenJobs();
+    expect(workerOpenList).toMatchObject([
+      { id: stillOpen.id, addressSuburb: "Ōtāhuhu", addressCity: "Auckland" },
+    ]);
+    expect(workerOpenList[0]).not.toHaveProperty("addressStreet");
+    expect(workerOpenList[0]).not.toHaveProperty("addressPostcode");
+    // 发布这单的 Requester 和 Operator 查同一单拿到完整地址。
+    await expect(requester.getJob(stillOpen.id)).resolves.toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+    await expect(operator.getJob(stillOpen.id)).resolves.toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+    await expect(requester.listOpenJobs()).resolves.toMatchObject([
+      {
+        id: stillOpen.id,
+        addressStreet: "2/15 Queen St",
+        addressPostcode: "1062",
+      },
+    ]);
+
+    // AC2：Grab 之后本单 Worker 拿到完整地址（要去干活）。
+    await expect(worker.getJob(grabbed.id)).resolves.toMatchObject({
+      id: grabbed.id,
+      status: "grabbed",
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+    // 安全检查：别的 Worker 拿不到街道（拿掉检查这条就红）。
+    const otherWorkerView = await otherWorker.getJob(grabbed.id);
+    expect(otherWorkerView).not.toHaveProperty("addressStreet");
+    expect(otherWorkerView).not.toHaveProperty("addressPostcode");
+    expect(otherWorkerView).toMatchObject({
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+    // 别的 Requester 也只见 Suburb 和城市；本单 Requester、Operator 完整。
+    const otherRequesterView = await otherRequester.getJob(grabbed.id);
+    expect(otherRequesterView).not.toHaveProperty("addressStreet");
+    expect(otherRequesterView).not.toHaveProperty("addressPostcode");
+    await expect(requester.getJob(grabbed.id)).resolves.toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+    await expect(operator.getJob(grabbed.id)).resolves.toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+
+    // getAssignment 不裁剪（Assignment 上没有地址），仍对所有登录用户开放。
+    for (const commands of [requester, worker, operator, otherWorker]) {
       await expect(commands.getAssignment(assignment.id)).resolves.toMatchObject(
         { id: assignment.id, workerId: "worker-1" },
       );
@@ -361,5 +444,42 @@ describe("命令门面的角色收口", () => {
     expect(payout.lines).toMatchObject([
       { workerId: "worker-1", amount: 10_000 },
     ]);
+  });
+
+  it("Acceptance 后本单 Worker 的 getJob 只剩 Suburb 和城市，本单 Requester 和 Operator 仍是完整地址（AC3）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+
+    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    const accepted = await requester.accept(assignment.id);
+    expect(accepted.status).toBe("accepted");
+
+    const workerView = await worker.getJob(job.id);
+    expect(workerView).not.toHaveProperty("addressStreet");
+    expect(workerView).not.toHaveProperty("addressPostcode");
+    expect(workerView).toMatchObject({
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+    await expect(requester.getJob(job.id)).resolves.toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+    });
+    await expect(operator.getJob(job.id)).resolves.toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+    });
   });
 });
