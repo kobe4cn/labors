@@ -13,7 +13,7 @@ import {
 } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import { createMarketplace } from "./marketplace";
-import type { PaymentGateway } from "./ports";
+import type { PaymentGateway, PhotoStore } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -22,6 +22,8 @@ interface SetupOptions {
   dueRules?: Array<(now: Date) => Promise<void>>;
   /** 覆盖支付网关（如让某一次 payout 失败）；断言用调用方自建的实例。 */
   payments?: PaymentGateway;
+  /** 覆盖照片存储（如让某一次 put 卡住）；断言用调用方自建的实例。 */
+  photos?: PhotoStore;
 }
 
 function setup(options?: SetupOptions) {
@@ -36,7 +38,7 @@ function setup(options?: SetupOptions) {
     payments: options?.payments ?? payments,
     notifier,
     translator: new FakeTranslator(),
-    photos,
+    photos: options?.photos ?? photos,
     serviceFeePolicy: options?.serviceFeePolicy ?? (() => 0),
     dueRules: options?.dueRules ?? [],
   });
@@ -329,6 +331,41 @@ async function submittedAssignment(options?: SetupOptions) {
 /** 发布后的账本条数（Secured Amount + Service Fee 两笔）。 */
 const LEDGER_AFTER_PUBLISH = 2;
 
+/**
+ * 可控的照片存储：arm() 之后的第一次 put 停在闸门上等 release()，
+ * 其余 put 直通。blockedPutStarted 在那次 put 进入时兑现，用来确定
+ * 「慢请求已经读到 current、正在上传」之后再放其他并发操作。复现
+ * PR review 指出的 ABA：照片上传慢的打回请求会与之后的打回、Worker
+ * 重交并发。
+ */
+function gatedPhotoStore() {
+  const inner = new InMemoryPhotoStore();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let markBlockedPut!: () => void;
+  const blockedPutStarted = new Promise<void>((resolve) => {
+    markBlockedPut = resolve;
+  });
+  let armed = false;
+  let blocked = false;
+  const store: PhotoStore = {
+    put(data, contentType) {
+      if (armed && !blocked) {
+        blocked = true;
+        markBlockedPut();
+        return gate.then(() => inner.put(data, contentType));
+      }
+      return inner.put(data, contentType);
+    },
+    get(ref) {
+      return inner.get(ref);
+    },
+  };
+  return { store, arm: () => (armed = true), release, blockedPutStarted };
+}
+
 describe("checkIn / submitCompletionEvidence / accept", () => {
 
   it("正常路径：grabbed → checkedIn → evidenceSubmitted → accepted 逐步推进", async () => {
@@ -498,7 +535,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
           { amount: 999, status: "pending" },
         ],
       },
-      "evidenceSubmitted",
+      { status: "evidenceSubmitted", rejections: current.rejections.length },
     );
 
     await marketplace.accept("r1", assignment.id);
@@ -768,6 +805,61 @@ describe("reject：Requester 打回完工（#102）", () => {
     await expect(
       marketplace.reject("r1", "missing", rejectInput()),
     ).rejects.toThrow(/not found/);
+  });
+
+  it("并发（ABA）：照片上传慢的打回基于最新数据落地，不覆盖期间发生的打回与重交", async () => {
+    const gate = gatedPhotoStore();
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      photos: gate.store,
+    });
+    const minute = 60 * 1000;
+
+    // 请求 A：读到的还是重交前的 current，武装后的第一次 put 卡在闸门上
+    gate.arm();
+    const slowReject = marketplace.reject("r1", assignment.id, {
+      reason: { text: "慢请求的打回", lang: "zh-Hans" },
+      photos: ["slow-rejection-photo"],
+    });
+    await gate.blockedPutStarted;
+
+    // A 等照片期间：B 打回成功（第一次，→ rejected）
+    clock.advance(minute);
+    const b = await marketplace.reject(
+      "r1",
+      assignment.id,
+      rejectInput("先落地的打回"),
+    );
+    expect(b.status).toBe("rejected");
+
+    // Worker 重交（→ evidenceSubmitted）：状态转了一圈回到 A 读到的值
+    clock.advance(minute);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["rework-photo-bytes"],
+      note: { text: "Fixed after rework.", lang: "en" },
+    });
+
+    // 放行 A：它必须基于最新数据落地为第二次打回（→ disputed），
+    // 而不是用旧 current 整体覆盖，抹掉 B 的打回记录与 Worker 的新证据
+    clock.advance(minute);
+    gate.release();
+    const a = await slowReject;
+
+    expect(a.status).toBe("disputed");
+    expect(a.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(a.rejections.map((r) => r.reason.text)).toEqual([
+      "先落地的打回",
+      "慢请求的打回",
+    ]);
+
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored?.status).toBe("disputed");
+    expect(stored?.rejections.map((r) => r.reason.text)).toEqual([
+      "先落地的打回",
+      "慢请求的打回",
+    ]);
+    expect(stored?.evidence?.note.text).toBe("Fixed after rework.");
+    expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 });
 

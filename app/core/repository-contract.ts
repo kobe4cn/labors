@@ -3,7 +3,13 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Lang } from "../i18n";
 import type { NewLedgerEntry } from "./ledger";
 import { PhoneAlreadyRegisteredError } from "./ports";
-import type { Assignment, NewJob, OtpChallenge, Repository } from "./ports";
+import type {
+  Assignment,
+  NewJob,
+  OtpChallenge,
+  Rejection,
+  Repository,
+} from "./ports";
 
 /**
  * Repository 契约用例：同一套用例分别跑 InMemoryRepository
@@ -169,22 +175,25 @@ export function repositoryContract(
       };
       // 存储里还是 grabbed，用 checkedIn 当期望状态推不动。
       expect(
-        await repo.transitionAssignment(checkedIn, "checkedIn"),
+        await repo.transitionAssignment(checkedIn, { status: "checkedIn", rejections: 0 }),
       ).toBeUndefined();
       expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
 
-      expect(await repo.transitionAssignment(checkedIn, "grabbed")).toEqual(
+      expect(await repo.transitionAssignment(checkedIn, { status: "grabbed", rejections: 0 })).toEqual(
         checkedIn,
       );
       expect(await repo.getAssignment(claimed.id)).toEqual(checkedIn);
 
       // 状态已推进，再拿旧期望状态来一次推不动。
       expect(
-        await repo.transitionAssignment(checkedIn, "grabbed"),
+        await repo.transitionAssignment(checkedIn, { status: "grabbed", rejections: 0 }),
       ).toBeUndefined();
 
       expect(
-        await repo.transitionAssignment({ ...checkedIn, id: "missing" }, "grabbed"),
+        await repo.transitionAssignment(
+          { ...checkedIn, id: "missing" },
+          { status: "grabbed", rejections: 0 },
+        ),
       ).toBeUndefined();
     });
 
@@ -202,7 +211,7 @@ export function repositoryContract(
         },
       };
       expect(
-        await repo.transitionAssignment(submitted, "grabbed"),
+        await repo.transitionAssignment(submitted, { status: "grabbed", rejections: 0 }),
       ).toEqual(submitted);
       expect(await repo.getAssignment(claimed.id)).toEqual(submitted);
 
@@ -212,7 +221,7 @@ export function repositoryContract(
         acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
       };
       expect(
-        await repo.transitionAssignment(accepted, "evidenceSubmitted"),
+        await repo.transitionAssignment(accepted, { status: "evidenceSubmitted", rejections: 0 }),
       ).toEqual(accepted);
       expect(await repo.getAssignment(claimed.id)).toEqual(accepted);
     });
@@ -231,7 +240,7 @@ export function repositoryContract(
         },
       };
       expect(
-        await repo.transitionAssignment(submitted, "grabbed"),
+        await repo.transitionAssignment(submitted, { status: "grabbed", rejections: 0 }),
       ).toEqual(submitted);
 
       const rejected: Assignment = {
@@ -253,7 +262,7 @@ export function repositoryContract(
         reminderSentAt: new Date("2026-01-07T08:00:00.000Z"),
       };
       expect(
-        await repo.transitionAssignment(rejected, "evidenceSubmitted"),
+        await repo.transitionAssignment(rejected, { status: "evidenceSubmitted", rejections: 0 }),
       ).toEqual(rejected);
 
       const read = await repo.getAssignment(claimed.id);
@@ -288,6 +297,92 @@ export function repositoryContract(
       });
     });
 
+    it("transitionAssignment 还要满足 rejections 条数：状态转回原值（Rework ABA）时旧快照推不动", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(submitted, {
+          status: "grabbed",
+          rejections: 0,
+        }),
+      ).toEqual(submitted);
+
+      const first: Rejection = {
+        reason: { text: "Not clean enough", lang: "en" },
+        photoRefs: ["photo-r1"],
+        rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+      };
+      const rejected: Assignment = {
+        ...submitted,
+        status: "rejected",
+        rejections: [first],
+      };
+      expect(
+        await repo.transitionAssignment(rejected, {
+          status: "evidenceSubmitted",
+          rejections: 0,
+        }),
+      ).toEqual(rejected);
+
+      // Worker 重交：状态转回 evidenceSubmitted，rejections 已有一条
+      const resubmitted: Assignment = {
+        ...submitted,
+        evidence: {
+          photoRefs: ["photo-2"],
+          note: { text: "fixed and cleaned", lang: "en" },
+          submittedAt: new Date("2026-01-05T15:00:00.000Z"),
+        },
+        rejections: [first],
+      };
+      expect(
+        await repo.transitionAssignment(resubmitted, {
+          status: "rejected",
+          rejections: 1,
+        }),
+      ).toEqual(resubmitted);
+
+      // 第一次打回前读到的旧快照来推：status 相同但 rejections 条数不同，
+      // 必须推不动（否则会用旧数据整体覆盖，抹掉打回与重交）
+      expect(
+        await repo.transitionAssignment(rejected, {
+          status: "evidenceSubmitted",
+          rejections: 0,
+        }),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(claimed.id)).toEqual(resubmitted);
+
+      // 基于最新数据（rejections 条数一致）的第二次打回照常推得动
+      const disputed: Assignment = {
+        ...resubmitted,
+        status: "disputed",
+        disputedAt: new Date("2026-01-05T16:00:00.000Z"),
+        rejections: [
+          first,
+          {
+            reason: { text: "Drawer still stuck", lang: "en" },
+            photoRefs: ["photo-r2"],
+            rejectedAt: new Date("2026-01-05T16:00:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(disputed, {
+          status: "evidenceSubmitted",
+          rejections: 1,
+        }),
+      ).toEqual(disputed);
+    });
+
     it("listAssignments 按插入顺序返回", async () => {
       const job1 = await repo.saveJob(newJob(1));
       const job2 = await repo.saveJob(newJob(2));
@@ -314,7 +409,7 @@ export function repositoryContract(
           submittedAt: new Date("2026-01-05T11:40:00.000Z"),
         },
       };
-      expect(await repo.transitionAssignment(submitted, "grabbed")).toEqual(
+      expect(await repo.transitionAssignment(submitted, { status: "grabbed", rejections: 0 })).toEqual(
         submitted,
       );
       const entry: NewLedgerEntry = {
@@ -338,13 +433,17 @@ export function repositoryContract(
 
       // 期望状态不符：什么都不写
       expect(
-        await repo.transitionAssignmentWithEntry(accepted, "checkedIn", entry),
+        await repo.transitionAssignmentWithEntry(
+          accepted,
+          { status: "checkedIn", rejections: 0 },
+          entry,
+        ),
       ).toBeUndefined();
       // id 不存在：同样什么都不写
       expect(
         await repo.transitionAssignmentWithEntry(
           { ...accepted, id: "missing" },
-          "evidenceSubmitted",
+          { status: "evidenceSubmitted", rejections: 0 },
           entry,
         ),
       ).toBeUndefined();
@@ -355,7 +454,7 @@ export function repositoryContract(
       expect(
         await repo.transitionAssignmentWithEntry(
           accepted,
-          "evidenceSubmitted",
+          { status: "evidenceSubmitted", rejections: 0 },
           entry,
         ),
       ).toEqual(accepted);
@@ -368,7 +467,7 @@ export function repositoryContract(
       expect(
         await repo.transitionAssignmentWithEntry(
           accepted,
-          "evidenceSubmitted",
+          { status: "evidenceSubmitted", rejections: 0 },
           entry,
         ),
       ).toBeUndefined();
@@ -380,7 +479,7 @@ export function repositoryContract(
       const results = await Promise.all([
         repo.transitionAssignmentWithEntry(
           { ...submitted, status: "accepted", acceptedAt: entry.at },
-          "evidenceSubmitted",
+          { status: "evidenceSubmitted", rejections: 0 },
           entry,
         ),
         repo.transitionAssignmentWithEntry(
@@ -389,7 +488,7 @@ export function repositoryContract(
             status: "accepted",
             acceptedAt: new Date(entry.at.getTime() + 60_000),
           },
-          "evidenceSubmitted",
+          { status: "evidenceSubmitted", rejections: 0 },
           entry,
         ),
       ]);
@@ -404,6 +503,72 @@ export function repositoryContract(
       const entries = await repo.listLedgerEntries();
       expect(entries).toHaveLength(1);
       expect(entries[0]).toMatchObject({ memo: "Acceptance" });
+    });
+
+    it("transitionAssignmentWithEntry 也比 rejections 条数：Rework 后旧快照的 Acceptance 推不动、不记账，新快照照常", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      // 重交后的 evidenceSubmitted：已有一条打回记录
+      const resubmitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-2"],
+          note: { text: "fixed and cleaned", lang: "en" },
+          submittedAt: new Date("2026-01-05T15:00:00.000Z"),
+        },
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: ["photo-r1"],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(resubmitted, {
+          status: "grabbed",
+          rejections: 0,
+        }),
+      ).toEqual(resubmitted);
+
+      const entry: NewLedgerEntry = {
+        at: new Date("2026-01-05T16:10:00.000Z"),
+        from: `SECURED:${job.id}`,
+        to: "PAYABLE:worker-1",
+        amount: job.price,
+        jobId: job.id,
+        memo: "Acceptance",
+      };
+      const accepted: Assignment = {
+        ...resubmitted,
+        status: "accepted",
+        acceptedAt: entry.at,
+      };
+
+      // 打回发生前读到的旧快照（rejections 还是 0）来验收：状态相同但
+      // 条数不同，必须整体失败——否则会丢掉打回记录后照样动账
+      expect(
+        await repo.transitionAssignmentWithEntry(
+          accepted,
+          { status: "evidenceSubmitted", rejections: 0 },
+          entry,
+        ),
+      ).toBeUndefined();
+      expect((await repo.getAssignment(claimed.id))?.status).toBe(
+        "evidenceSubmitted",
+      );
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 基于最新数据的验收照常推进并记账
+      expect(
+        await repo.transitionAssignmentWithEntry(
+          accepted,
+          { status: "evidenceSubmitted", rejections: 1 },
+          entry,
+        ),
+      ).toEqual(accepted);
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
     });
 
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {

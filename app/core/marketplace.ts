@@ -110,6 +110,29 @@ export interface Marketplace {
   listPayouts(): Promise<Payout[]>;
 }
 
+/**
+ * reject 的前置检查：Assignment 必须存在、仍为 evidenceSubmitted、
+ * 且属于该 Requester。reject 读到快照后要上传照片，落地前会再读一次
+ * 并重查，所以抽成一个函数供两处共用。
+ */
+function ensureRejectable(
+  assignment: Assignment | undefined,
+  assignmentId: string,
+  requesterId: string,
+): asserts assignment is Assignment {
+  if (assignment === undefined) {
+    throw new Error(`assignment ${assignmentId} not found`);
+  }
+  if (
+    assignment.status !== "evidenceSubmitted" ||
+    assignment.requesterId !== requesterId
+  ) {
+    throw new Error(
+      `assignment ${assignmentId} in status ${assignment.status} cannot be rejected by requester ${requesterId}`,
+    );
+  }
+}
+
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   const { clock, repo, payments, notifier, photos, serviceFeePolicy } = deps;
   const dueRules = deps.dueRules ?? [];
@@ -171,7 +194,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
     const next = await repo.transitionAssignmentWithEntry(
       { ...current, status: "accepted", acceptedAt: now },
-      "evidenceSubmitted",
+      { status: "evidenceSubmitted", rejections: current.rejections.length },
       {
         at: now,
         from: `SECURED:${current.jobId}`,
@@ -297,7 +320,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           checkedInAt: clock.now(),
           beforePhotoRef,
         },
-        "grabbed",
+        { status: "grabbed", rejections: current.rejections.length },
       );
       if (next === undefined) {
         throw new Error(`assignment ${assignmentId} is no longer grabbed`);
@@ -333,7 +356,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             submittedAt: clock.now(),
           },
         },
-        current.status,
+        { status: current.status, rejections: current.rejections.length },
       );
       if (next === undefined) {
         throw new Error(
@@ -371,31 +394,27 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     async reject(requesterId, assignmentId, input) {
       const current = await repo.getAssignment(assignmentId);
-      if (current === undefined) {
-        throw new Error(`assignment ${assignmentId} not found`);
-      }
-      if (
-        current.status !== "evidenceSubmitted" ||
-        current.requesterId !== requesterId
-      ) {
-        throw new Error(
-          `assignment ${assignmentId} in status ${current.status} cannot be rejected by requester ${requesterId}`,
-        );
-      }
+      ensureRejectable(current, assignmentId, requesterId);
       // 先校验完输入（纯函数）再上传照片：被挡下时不留任何写入
       validateRejection(input);
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
         photoRefs.push(await photos.put(photo));
       }
+      // 上传可能耗时：期间 Assignment 可能被打回又重交（Rework 让状态能
+      // 转一圈回到 evidenceSubmitted），重读最新数据计算下一状态；
+      // 条件更新还比 rejections 条数，兜住重读到落库之间的剩余窗口，
+      // 旧快照推不动（#102 review：ABA）。
+      const latest = await repo.getAssignment(assignmentId);
+      ensureRejectable(latest, assignmentId, requesterId);
       const now = clock.now();
       const next = await repo.transitionAssignment(
         nextAfterRejection(
-          current,
+          latest,
           { reason: input.reason, photoRefs, rejectedAt: now },
           now,
         ),
-        "evidenceSubmitted",
+        { status: "evidenceSubmitted", rejections: latest.rejections.length },
       );
       if (next === undefined) {
         throw new Error(

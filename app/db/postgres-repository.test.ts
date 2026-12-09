@@ -168,8 +168,14 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
       beforePhotoRef: `photo-${n}`,
     });
     const results = await Promise.all([
-      repo.transitionAssignment(advance(1), "grabbed"),
-      repo.transitionAssignment(advance(2), "grabbed"),
+      repo.transitionAssignment(advance(1), {
+        status: "grabbed",
+        rejections: 0,
+      }),
+      repo.transitionAssignment(advance(2), {
+        status: "grabbed",
+        rejections: 0,
+      }),
     ]);
     const winner = results.find((r) => r !== undefined);
     expect(winner).toBeDefined();
@@ -521,7 +527,10 @@ describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
         submittedAt: new Date(GRAB_AT.getTime() + 3 * 60 * 60_000),
       },
     };
-    await repo.transitionAssignment(submitted, "grabbed");
+    await repo.transitionAssignment(submitted, {
+      status: "grabbed",
+      rejections: 0,
+    });
 
     const accepted: Assignment = {
       ...submitted,
@@ -531,10 +540,14 @@ describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
     // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
     // 注入；此时上面的状态 UPDATE 已在事务里执行过，必须一起回滚）
     await expect(
-      repo.transitionAssignmentWithEntry(accepted, "evidenceSubmitted", {
-        ...acceptanceEntry(job.id),
-        amount: 10_000_000_000_000_000_000,
-      }),
+      repo.transitionAssignmentWithEntry(
+        accepted,
+        { status: "evidenceSubmitted", rejections: 0 },
+        {
+          ...acceptanceEntry(job.id),
+          amount: 10_000_000_000_000_000_000,
+        },
+      ),
     ).rejects.toThrow(/ledger_entries/);
 
     // 状态更新跟着回滚：仍是 evidenceSubmitted、账本一条都没有
@@ -546,7 +559,7 @@ describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
     // 重试（金额合法）：两步一起落库
     const done = await repo.transitionAssignmentWithEntry(
       accepted,
-      "evidenceSubmitted",
+      { status: "evidenceSubmitted", rejections: 0 },
       acceptanceEntry(job.id),
     );
     expect(done?.status).toBe("accepted");

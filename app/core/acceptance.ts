@@ -57,6 +57,16 @@ export function validateRejection(input: unknown): void {
   if (!Array.isArray(photos) || photos.length < 1) {
     throw new Error("rejection photos must be a non-empty array");
   }
+  // 元素必须是照片载荷（Uint8Array | string）：夹着别的类型会让 photos.put
+  // 中途失败，前几张已经上传、留下没有 Assignment 引用的孤儿照片。张数
+  // 上限等接路由 / 页面的票再定（PR review 的非阻断建议）。
+  if (
+    photos.some(
+      (photo) => !(photo instanceof Uint8Array || typeof photo === "string"),
+    )
+  ) {
+    throw new Error("rejection photos must contain only photo payloads");
+  }
 }
 
 /**

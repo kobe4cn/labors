@@ -222,6 +222,25 @@ describe("validateRejection（验收标准逐行）", () => {
     }
   });
 
+  it("photos 里夹着非照片载荷（会让 put 中途失败、留下孤儿照片）被拒", () => {
+    for (const bad of [123, null, undefined, {}, ["nested"], true]) {
+      expect(() =>
+        validateRejection({
+          ...validRejectionInput(),
+          photos: ["ok-photo", bad],
+        }),
+        `${JSON.stringify(bad)}`,
+      ).toThrow(/photos/);
+    }
+    // 载荷的两种合法形态都通过
+    expect(() =>
+      validateRejection({
+        ...validRejectionInput(),
+        photos: [new Uint8Array([1, 2, 3]), "base64-or-ref"],
+      }),
+    ).not.toThrow();
+  });
+
   it("合法理由照原文通过：反斜杠、// 开头、全角斜杠、中文；lang 不校验", () => {
     expect(() =>
       validateRejection({
