@@ -33,4 +33,15 @@ describe("/login 渲染", () => {
 
     expect(html).not.toContain("Choose your role");
   });
+
+  it("action 返回 role_not_allowed 时显示对应提示文案", () => {
+    const html = renderWithActionData({
+      step: "code",
+      phone: "+64210000009",
+      redirectTo: "/",
+      error: "role_not_allowed",
+    });
+
+    expect(html).toContain("This role cannot be self-registered.");
+  });
 });
