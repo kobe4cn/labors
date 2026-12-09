@@ -1,3 +1,4 @@
+// Direct createOtpService call. Not the user path. drive-otp.sh drives /login.
 import { writeFileSync } from "node:fs";
 import { Pool } from "pg";
 
