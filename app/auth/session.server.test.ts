@@ -201,6 +201,26 @@ describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
     expect(safeRedirectTo(undefined)).toBe("/");
     expect(safeRedirectTo(42)).toBe("/");
   });
+
+  it("safeRedirectTo 拒绝夹控制字符与非 ASCII 的值，一律回落 /", async () => {
+    const { safeRedirectTo } = await loadSessionServer();
+
+    // WHATWG URL 解析会先剥掉 TAB/LF/CR："/\t/evil.com" 实际等于
+    // "//evil.com"（协议相对外站），不能当站内路径放行。
+    expect(safeRedirectTo("/\t/evil.com")).toBe("/");
+    expect(safeRedirectTo("/\n/evil.com")).toBe("/");
+    expect(safeRedirectTo("/\r/evil.com")).toBe("/");
+    expect(safeRedirectTo("/\t/@evil.com")).toBe("/");
+    // 其余控制字符与全角斜杠：原样写进 Location 头会让 Headers 抛
+    // Invalid character（500），也要回落。
+    expect(safeRedirectTo("/\u0000/x")).toBe("/");
+    expect(safeRedirectTo("/\u000B/x")).toBe("/");
+    expect(safeRedirectTo("/\u007F/x")).toBe("/");
+    expect(safeRedirectTo("/／evil.com")).toBe("/");
+
+    // 站内路径带查询串和 hash 时原样保留。
+    expect(safeRedirectTo("/dev/ui?x=1#h")).toBe("/dev/ui?x=1#h");
+  });
 });
 
 describe("会话过期（服务端检查 exp）", () => {

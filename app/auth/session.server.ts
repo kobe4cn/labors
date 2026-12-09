@@ -106,19 +106,35 @@ export async function destroySession(request: Request): Promise<string> {
 }
 
 /**
- * 只放行站内跳转目标（#75）：以单个 `/` 开头且不含反斜杠的字符串。
- * `//host`（协议相对，浏览器会当外站）、`/\host`（部分浏览器把 `\`
- * 当 `/`）、绝对 URL、空值、非字符串一律回落 `/`，防止登录后跳去外站。
- * 查询参数和表单里的 redirectTo 都要过这一道再用。
+ * 只放行站内跳转目标（#75）：以单个 `/` 开头、可打印 ASCII 且不含反斜杠的
+ * 字符串，还要经固定 origin 的 URL 解析确认落点仍是本站，返回解析后的
+ * `pathname + search + hash`。两类输入必须先拒掉：
+ * - TAB/LF/CR 会被 WHATWG URL 解析剥掉，`"/\t/evil.com"` 实际等于
+ *   `//evil.com`（协议相对外站）；`\` 在特殊 scheme 里被当 `/`，同理。
+ * - 其余 C0 控制字符、U+007F 和非 ASCII（全角斜杠一类）原样写进
+ *   Location 头会让 Headers 抛 Invalid character（500）。
+ * 其余情况（绝对 URL、协议相对、空值、非字符串、解析抛错）一律回落 `/`，
+ * 防止登录后跳去外站。查询参数和表单里的 redirectTo 都要过这一道再用。
  */
 export function safeRedirectTo(value: unknown): string {
   if (typeof value !== "string" || value === "") {
     return "/";
   }
-  if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+  if (!value.startsWith("/") || /[^\x20-\x7e]|\\/.test(value)) {
     return "/";
   }
-  return value;
+  // 用固定 origin 解析兜底：只有落点仍是这个 origin（即站内路径）才接受，
+  // 拦住 "//host"、绝对 URL 等以 `/` 开头却指向外站的写法。
+  let parsed: URL;
+  try {
+    parsed = new URL(value, "https://dummy.invalid");
+  } catch {
+    return "/";
+  }
+  if (parsed.origin !== "https://dummy.invalid") {
+    return "/";
+  }
+  return parsed.pathname + parsed.search + parsed.hash;
 }
 
 /**

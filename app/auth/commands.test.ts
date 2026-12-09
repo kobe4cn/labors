@@ -13,7 +13,7 @@ import {
 } from "../core/fakes";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { User, UserRole } from "../core/ports";
-import { commandsFor, type PublishJobCommand } from "./commands";
+import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -70,15 +70,15 @@ function publishInput(): PublishJobCommand {
 }
 
 /** 角色不符时应抛 data(null, {status:403})（断言写法同 dev-session.server.test）。 */
-async function expectForbidden(call: () => Promise<unknown>) {
+async function expectForbidden(label: string, call: () => Promise<unknown>) {
   let caught: unknown;
   try {
     await call();
   } catch (error) {
     caught = error;
   }
-  expect(caught).not.toBeUndefined();
-  expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  expect(caught, label).not.toBeUndefined();
+  expect((caught as { init?: ResponseInit }).init?.status, label).toBe(403);
 }
 
 /** 用底层 Marketplace 直接发布一个 Job，供 403 用例当靶子。 */
@@ -89,20 +89,56 @@ async function openJob(marketplace: Marketplace) {
   });
 }
 
+// 角色 × 命令矩阵：每个命令列出不得调用的角色，逐格断言 403。
+// deny 在进 Marketplace 之前发生，参数随便给也到不了底层。
+const FORBIDDEN_CELLS: Array<{
+  command: keyof Commands;
+  roles: UserRole[];
+  call: (commands: Commands) => Promise<unknown>;
+}> = [
+  { command: "publishJob", roles: ["worker", "operator"], call: (c) => c.publishJob(publishInput()) },
+  { command: "accept", roles: ["worker", "operator"], call: (c) => c.accept("assignment-1") },
+  { command: "grab", roles: ["requester", "operator"], call: (c) => c.grab("job-1") },
+  {
+    command: "checkIn",
+    roles: ["requester", "operator"],
+    call: (c) => c.checkIn("assignment-1", { beforePhoto: "x" }),
+  },
+  {
+    command: "submitCompletionEvidence",
+    roles: ["requester", "operator"],
+    call: (c) =>
+      c.submitCompletionEvidence("assignment-1", {
+        photos: ["x"],
+        note: { text: "done", lang: "en" },
+      }),
+  },
+  { command: "runPayout", roles: ["requester", "worker"], call: (c) => c.runPayout() },
+  { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
+  { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
+  { command: "getLedger", roles: ["requester", "worker"], call: (c) => c.getLedger() },
+];
+
 describe("命令门面的角色收口", () => {
-  it("publishJob、accept 只有 Requester 能调", async () => {
+  it("角色 × 命令逐格断言：不属该角色的命令一律 403", async () => {
+    const { marketplace } = setup();
+
+    for (const { command, roles, call } of FORBIDDEN_CELLS) {
+      for (const role of roles) {
+        const commands = commandsFor(USERS[role], marketplace);
+        await expectForbidden(
+          `${role} 调 ${command} 应被拒`,
+          () => call(commands),
+        );
+      }
+    }
+  });
+
+  it("publishJob、accept：Requester 自己能走到底（发布 → 验收）", async () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
-    const worker = commandsFor(USERS.worker, marketplace);
-    const operator = commandsFor(USERS.operator, marketplace);
-    const job = await openJob(marketplace);
+    const otherJob = await openJob(marketplace);
 
-    await expectForbidden(() => worker.publishJob(publishInput()));
-    await expectForbidden(() => operator.publishJob(publishInput()));
-    await expectForbidden(() => worker.accept("assignment-1"));
-    await expectForbidden(() => operator.accept("assignment-1"));
-
-    // Requester 自己走得到底：发布 → （Worker 完成前半程）→ 验收。
     const ownJob = await requester.publishJob(publishInput());
     expect(ownJob.status).toBe("open");
     const assignment = await marketplace.grab("worker-1", ownJob.id);
@@ -115,29 +151,14 @@ describe("命令门面的角色收口", () => {
     });
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
-    expect(job.status).toBe("open");
+    expect(otherJob.status).toBe("open");
   });
 
-  it("grab、checkIn、submitCompletionEvidence 只有 Worker 能调", async () => {
+  it("grab、checkIn、submitCompletionEvidence：Worker 自己能走到底", async () => {
     const { marketplace } = setup();
-    const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const operator = commandsFor(USERS.operator, marketplace);
     const job = await openJob(marketplace);
 
-    await expectForbidden(() => requester.grab(job.id));
-    await expectForbidden(() => operator.grab(job.id));
-    await expectForbidden(() =>
-      requester.checkIn("assignment-1", { beforePhoto: "x" }),
-    );
-    await expectForbidden(() =>
-      operator.submitCompletionEvidence("assignment-1", {
-        photos: ["x"],
-        note: { text: "done", lang: "en" },
-      }),
-    );
-
-    // Worker 自己走得到底：grab → check-in → 交证。
     const assignment = await worker.grab(job.id);
     expect(assignment.status).toBe("grabbed");
     expect(assignment.workerId).toBe("worker-1");
@@ -152,20 +173,10 @@ describe("命令门面的角色收口", () => {
     expect(submitted.status).toBe("evidenceSubmitted");
   });
 
-  it("runPayout、advanceToNow、listPayouts、getLedger 只有 Operator 能调", async () => {
+  it("runPayout、advanceToNow、listPayouts、getLedger：Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
     const { marketplace } = setup();
-    const requester = commandsFor(USERS.requester, marketplace);
-    const worker = commandsFor(USERS.worker, marketplace);
     const operator = commandsFor(USERS.operator, marketplace);
 
-    await expectForbidden(() => requester.runPayout());
-    await expectForbidden(() => worker.runPayout());
-    await expectForbidden(() => requester.advanceToNow());
-    await expectForbidden(() => worker.advanceToNow());
-    await expectForbidden(() => requester.listPayouts());
-    await expectForbidden(() => worker.getLedger());
-
-    // Operator 自己能调，Payout 记录的操作者是会话里的 operator-1。
     await expect(operator.advanceToNow()).resolves.toBeUndefined();
     const payout = await operator.runPayout();
     expect(payout.operatorId).toBe("operator-1");

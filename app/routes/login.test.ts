@@ -295,6 +295,44 @@ describe("/login action：登录后回原页面（redirectTo）", () => {
     expect(verified.status).toBe(302);
     expect(verified.headers.get("Location")).toBe("/");
   });
+
+  it("redirectTo 斜杠间夹 TAB 时 302 落在 /，会话 cookie 照常写入", async () => {
+    const { login, getCurrentUser } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    // URL 解析剥掉 TAB 后 "/\t/evil.com" 等于 "//evil.com"（外站）。
+    const redirectTo = "/\t/evil.com";
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE, redirectTo }),
+      ),
+    );
+
+    const verified = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+          redirectTo,
+        }),
+      ),
+    )) as Response;
+
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("Location")).toBe("/");
+    const setCookie = verified.headers.get("Set-Cookie")!;
+    expect(setCookie).toContain("labors_session=");
+    const user = await getCurrentUser(
+      new Request("http://x/", { headers: { Cookie: setCookie } }),
+    );
+    expect(user?.id).toBe("worker-1");
+  });
 });
 
 describe("/login loader", () => {
@@ -381,6 +419,36 @@ describe("/login loader", () => {
 
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).headers.get("Location")).toBe("/");
+  });
+
+  it("已登录访问 /login?redirectTo=<斜杠间夹 TAB> 302 落在 /，不是 500", async () => {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    let caught: unknown;
+    try {
+      await login.loader({
+        // %2F%09%2F 解码是 "/\t/evil.com"：URL 解析剥掉 TAB 后是外站。
+        request: new Request("http://x/login?redirectTo=%2F%09%2Fevil.com", {
+          headers: { Cookie: setCookie },
+        }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
   });
 
   it("未登录访问返回 200，redirectTo 缺省回落 /", async () => {
