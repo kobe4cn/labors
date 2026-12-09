@@ -40,25 +40,8 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
 });
 
-// safeRedirectTo 对结果的安全不变量：只可能是站内路径（单个 / 开头、
-// 不含反斜杠、不含控制字符和非 ASCII）。
-function isInternalPath(value: string): boolean {
-  return (
-    value.startsWith("/") &&
-    !value.startsWith("//") &&
-    !value.includes("\\") &&
-    !/[^\x20-\x7e]/.test(value)
-  );
-}
-
 describe("safeRedirectTo × 恶意输入用例集", () => {
-  // 唯一的例外是 "/@evil"：WHATWG URL 里路径中的 @ 不参与 host/userinfo
-  // 解析，它就是本站的普通路径（#75 定下的行为，放行站内目标是函数的
-  // 用途）。它的外站同伙 "//@evil"、"//user@evil.com" 都由固定 origin
-  // 的 URL 解析挡住，见下面单独的用例。
-  it.each(
-    allMaliciousStrings.filter(({ value }) => value !== "/@evil"),
-  )("$label：一律回落 /", async ({ value }) => {
+  it.each(allMaliciousStrings)("$label：一律回落 /", async ({ value }) => {
     const { safeRedirectTo } = await loadSessionServer();
     expect(safeRedirectTo(value)).toBe("/");
   });
@@ -66,16 +49,6 @@ describe("safeRedirectTo × 恶意输入用例集", () => {
   it.each(nonStrings)("$label：一律回落 /", async ({ value }) => {
     const { safeRedirectTo } = await loadSessionServer();
     expect(safeRedirectTo(value)).toBe("/");
-  });
-
-  it("/@evil 是站内路径被原样放行（安全不变量仍成立）；外站 @ 形式一律回落 /", async () => {
-    const { safeRedirectTo } = await loadSessionServer();
-    // "/@evil" 解析后仍在本站：不是开放重定向，只当普通站内路径。
-    expect(isInternalPath(safeRedirectTo("/@evil"))).toBe(true);
-    // 真正危险的 @ 形式：// 开头才触发 host/userinfo 解析，一律回落。
-    expect(safeRedirectTo("//@evil")).toBe("/");
-    expect(safeRedirectTo("//user@evil.com")).toBe("/");
-    expect(safeRedirectTo("https://user@evil.com")).toBe("/");
   });
 });
 
@@ -115,11 +88,15 @@ describe("normalizePhone × 恶意输入用例集", () => {
 
   // 控制字符类：TAB/LF/CR/VT/FF 属于 \s，会被规范化先剥掉（"021\t1234567"
   // 是合法输入），所以断言写成「返回 undefined，或返回值只含数字和 +、
-  // 不含任何控制字符」；NUL、DEL 不是 \s，必须 undefined。
+  // 不含任何控制字符」；NUL、DEL 不是 \s，规范化剥不掉，必须 undefined。
   it.each(controlChars)(
     "$label：undefined，或只含数字和 + 且不含任何控制字符",
-    ({ value }) => {
+    ({ label, value }) => {
       const result = normalizePhone(value);
+      if (label.startsWith("NUL") || label.startsWith("DEL")) {
+        expect(result).toBeUndefined();
+        return;
+      }
       if (result !== undefined) {
         expect(result).toMatch(/^[0-9+]+$/);
         expect(/[\u0000-\u001f\u007f]/.test(result)).toBe(false);
