@@ -147,4 +147,14 @@ describe("jobViewFor", () => {
     expect(Object.keys(view).sort()).toEqual(Object.keys(job).sort());
     expect(view).toEqual(job);
   });
+
+  it("未分级的键一律按受限处理：运行时多出的键对无权限查看者裁掉", () => {
+    // 适配器展开整行带出的列、或类型加了字段但表里漏分级，都不能原样透出。
+    const job = Object.assign(jobWithAddress(), { contactPhone: "021 555 0199" }) as unknown as Job;
+
+    const view = jobViewFor(OTHER_WORKER, job, undefined);
+
+    expect(view).not.toHaveProperty("contactPhone");
+    expect(view).toMatchObject({ addressSuburb: "Ōtāhuhu", addressCity: "Auckland" });
+  });
 });
