@@ -20,6 +20,7 @@ import type {
   CompletionEvidence,
   JobStatus,
   LocalizedText,
+  OperatorPermission,
   PayoutLine,
   Rejection,
   UserRole,
@@ -151,6 +152,12 @@ export const users = pgTable("users", {
   phone: text("phone").notNull().unique(),
   role: text("role").$type<UserRole>().notNull(),
   lang: text("lang").$type<Lang>(),
+  /**
+   * Operator 的运营权限（ADR 0006）：general=普通运营，finance=财务。
+   * 只对 role=operator 的行有意义，由 Repository 写库前校验；只能由
+   * 种子 / 内部脚本设置，没有界面授予入口。NULL 时按普通运营对待。
+   */
+  operatorPermission: text("operator_permission").$type<OperatorPermission>(),
   // 会话版本号（#113）：登录时写进 cookie，退出时原子加 1，
   // 与 cookie 里的版本不一致就当未登录，退出前的旧 cookie 不复能用。
   sessionVersion: integer("session_version").notNull().default(0),

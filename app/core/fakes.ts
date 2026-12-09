@@ -2,7 +2,10 @@ import type { Lang } from "../i18n";
 import { PRESET_CATEGORIES } from "./category";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
-import { PhoneAlreadyRegisteredError } from "./ports";
+import {
+  assertOperatorPermissionAllowed,
+  PhoneAlreadyRegisteredError,
+} from "./ports";
 import type {
   Assignment,
   AssignmentPrecondition,
@@ -360,7 +363,11 @@ export class InMemoryRepository implements Repository {
     phone: string;
     role: User["role"];
     lang?: Lang;
+    operatorPermission?: User["operatorPermission"];
   }): Promise<User> {
+    // 与 PostgreSQL 适配器同一份校验（ports.ts）：非 operator 带权限
+    // 直接抛业务错误，不写入任何行（ADR 0006）。
+    assertOperatorPermissionAllowed(input.role, input.operatorPermission);
     // 错误信息里不带手机号（日志只露后 3 位的约定）。
     for (const existing of this.users.values()) {
       if (existing.phone === input.phone) {
@@ -376,6 +383,9 @@ export class InMemoryRepository implements Repository {
       phone: input.phone,
       role: input.role,
       ...(input.lang === undefined ? {} : { lang: input.lang }),
+      ...(input.operatorPermission === undefined
+        ? {}
+        : { operatorPermission: input.operatorPermission }),
       sessionVersion: 0,
       createdAt: new Date(),
     };

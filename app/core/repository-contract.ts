@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Lang } from "../i18n";
 import { PRESET_CATEGORIES } from "./category";
 import type { NewLedgerEntry } from "./ledger";
-import { PhoneAlreadyRegisteredError } from "./ports";
+import {
+  OperatorPermissionNotAllowedError,
+  PhoneAlreadyRegisteredError,
+} from "./ports";
 import type {
   Assignment,
   Category,
@@ -768,6 +771,54 @@ export function repositoryContract(
       });
       expect("lang" in noLang).toBe(false);
       expect(await repo.getUserByPhone("+6493456789")).toEqual(noLang);
+    });
+
+    it("createUser 给 Operator 写 operatorPermission（finance），getUser / getUserByPhone 原样读回", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      expect(saved).toEqual({
+        id: saved.id,
+        phone: "+64211234567",
+        role: "operator",
+        operatorPermission: "finance",
+        sessionVersion: 0,
+        createdAt: saved.createdAt,
+      });
+      expect(await repo.getUser(saved.id)).toEqual(saved);
+      expect(await repo.getUserByPhone("+64211234567")).toEqual(saved);
+    });
+
+    it("createUser 不传 operatorPermission：读回没有该键（Operator 按普通运营对待）", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "operator",
+      });
+      expect("operatorPermission" in saved).toBe(false);
+      expect(await repo.getUser(saved.id)).toEqual(saved);
+      expect(await repo.getUserByPhone("+64211234567")).toEqual(saved);
+    });
+
+    it("createUser 给非 Operator（requester / worker）传 operatorPermission 抛错，不写入任何行", async () => {
+      for (const [n, role] of [
+        ["requester", "requester"],
+        ["worker", "worker"],
+      ] as const) {
+        const id = `rejected-${n}`;
+        await expect(
+          repo.createUser({
+            id,
+            phone: "+64211234567",
+            role,
+            operatorPermission: "general",
+          }),
+        ).rejects.toBeInstanceOf(OperatorPermissionNotAllowedError);
+        // 抛错发生在写库前：手机号和 id 都查不到任何行。
+        expect(await repo.getUserByPhone("+64211234567")).toBeUndefined();
+        expect(await repo.getUser(id)).toBeUndefined();
+      }
     });
 
     it("createUser 手机号重复抛错（含并发下的唯一约束冲突）", async () => {

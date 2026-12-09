@@ -245,6 +245,13 @@ export interface Payout {
 export type UserRole = "requester" | "worker" | "operator";
 
 /**
+ * Operator 的运营权限（ADR 0006）：general=普通运营，finance=财务。
+ * 只对 role=operator 的用户有意义；只能由种子 / 内部脚本设置，
+ * 没有界面授予入口，也不出现在任何表单或 action 里。
+ */
+export type OperatorPermission = "general" | "finance";
+
+/**
  * createUser 时手机号已注册（含并发下撞唯一约束）。调用方用 instanceof
  * 判断，不要匹配错误文案。信息里不带手机号（日志只露后 3 位的约定）。
  */
@@ -252,6 +259,31 @@ export class PhoneAlreadyRegisteredError extends Error {
   constructor() {
     super("createUser: phone already registered");
     this.name = "PhoneAlreadyRegisteredError";
+  }
+}
+
+/**
+ * createUser 给非 Operator（requester / worker）传 operatorPermission：
+ * 权限字段只对 operator 有效（ADR 0006）。调用方用 instanceof 判断。
+ */
+export class OperatorPermissionNotAllowedError extends Error {
+  constructor() {
+    super("createUser: operatorPermission is only allowed for operators");
+    this.name = "OperatorPermissionNotAllowedError";
+  }
+}
+
+/**
+ * createUser 的 operatorPermission 入参校验（ADR 0006）：内存版与
+ * PostgreSQL 版共用，保证两个实现行为一致。写库前调用，抛
+ * OperatorPermissionNotAllowedError 时不产生任何副作用。
+ */
+export function assertOperatorPermissionAllowed(
+  role: UserRole,
+  operatorPermission: OperatorPermission | undefined,
+): void {
+  if (operatorPermission !== undefined && role !== "operator") {
+    throw new OperatorPermissionNotAllowedError();
   }
 }
 
@@ -265,6 +297,12 @@ export interface User {
   lang?: Lang;
   /** 会话版本号（#113）：登录时写进会话，退出时加 1 作废该用户所有会话。 */
   sessionVersion: number;
+  /**
+   * Operator 的运营权限（ADR 0006）：只对 role=operator 有效。
+   * 没设权限的 Operator 按普通运营（general）对待（最小权限），
+   * 按权限挡命令的判断在 #8 的下一张子票实现。
+   */
+  operatorPermission?: OperatorPermission;
   createdAt: Date;
 }
 
@@ -352,6 +390,8 @@ export interface Repository {
     phone: string;
     role: UserRole;
     lang?: Lang;
+    /** 只对 operator 有效；非 operator 传了抛 OperatorPermissionNotAllowedError。 */
+    operatorPermission?: OperatorPermission;
   }): Promise<User>;
   getUser(id: string): Promise<User | undefined>;
   getUserByPhone(phone: string): Promise<User | undefined>;
