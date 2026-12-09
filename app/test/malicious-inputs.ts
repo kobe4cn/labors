@@ -66,6 +66,17 @@ export const nonAsciiLookalikes: readonly MaliciousCase<string>[] = [
   { label: "路径里的全角反斜杠 /＼evil.com", value: "/＼evil.com" },
 ];
 
+/**
+ * 全角数字等数字近形字符（#184）：肉眼像号码，但不是 ASCII 数字——
+ * 只认 ASCII 数字的校验（NZBN、GST 号）必须挡下。不并入
+ * allMaliciousStrings：地址等自由文本字段合法放行非 ASCII 字符。
+ */
+export const fullWidthDigits: readonly MaliciousCase<string>[] = [
+  { label: "全角数字 13 位 １２３４５６７８９０１２３", value: "１２３４５６７８９０１２３" },
+  { label: "开头夹全角数字 0１２３４５６７８９０１２", value: "0１２３４５６７８９０１２" },
+  { label: "全角数字 9 位 １２３４５６７８９", value: "１２３４５６７８９" },
+];
+
 /** 空串、只有空白的串、超长串（10k 字符）。 */
 export const emptyAndLong: readonly MaliciousCase<string>[] = [
   { label: "空串", value: "" },

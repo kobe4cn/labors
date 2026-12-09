@@ -1,0 +1,308 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { FakeClock, InMemoryRepository } from "./fakes";
+import {
+  createOrganizations,
+  isValidGstNumber,
+  isValidNzbn,
+  LastOrganizationAdminError,
+  OrganizationAdminRequiredError,
+  OrganizationMemberNotFoundError,
+  OrganizationValidationError,
+  PhoneNotRegisteredError,
+  RequesterRoleRequiredError,
+} from "./organization";
+import { OrganizationMemberExistsError } from "./ports";
+import type { Repository, User } from "./ports";
+
+/**
+ * Organization 领域服务（#184，ADR 0007）的规则测试：注册、加 / 移
+ * Member 只用内存 fake，存储行为（含并发）由 repository-contract 与
+ * PostgreSQL 适配器测试覆盖。
+ */
+
+const NOW = new Date("2026-12-01T09:00:00.000Z");
+const NZBN = "1234567890123";
+
+let repo: Repository;
+let orgs: ReturnType<typeof createOrganizations>;
+
+beforeEach(() => {
+  repo = new InMemoryRepository();
+  orgs = createOrganizations({ repo, clock: new FakeClock(NOW) });
+});
+
+/** 建一个 requester（手机号每次唯一，fake 每条用例都是新仓库）。 */
+function requester(n: number): Promise<User> {
+  return repo.createUser({
+    phone: `+6421${String(n).padStart(7, "0")}`,
+    role: "requester",
+  });
+}
+
+/** 注册一个 Organization，返回 { 创建者, 组织 }。 */
+async function registerOrg(owner: User, name = "Test Property Ltd") {
+  const organization = await orgs.register(owner, {
+    name,
+    nzbn: NZBN,
+  });
+  return { owner, organization };
+}
+
+/** requester(1) 注册 Organization 的共用前置。 */
+async function ownerWithOrg() {
+  return registerOrg(await requester(1));
+}
+
+describe("isValidNzbn / isValidGstNumber（格式边界）", () => {
+  it("NZBN：13 位数字合法；12 / 14 位、夹字母、前后空白都不合法", () => {
+    expect(isValidNzbn("1234567890123")).toBe(true);
+    expect(isValidNzbn("123456789012")).toBe(false);
+    expect(isValidNzbn("12345678901234")).toBe(false);
+    expect(isValidNzbn("123456789012a")).toBe(false);
+    expect(isValidNzbn(" 1234567890123 ")).toBe(false);
+  });
+
+  it("GST 号：8 / 9 位数字合法；7 / 10 位、夹字母、前后空白都不合法", () => {
+    expect(isValidGstNumber("12345678")).toBe(true);
+    expect(isValidGstNumber("123456789")).toBe(true);
+    expect(isValidGstNumber("1234567")).toBe(false);
+    expect(isValidGstNumber("1234567890")).toBe(false);
+    expect(isValidGstNumber("1234567a")).toBe(false);
+    expect(isValidGstNumber(" 12345678 ")).toBe(false);
+  });
+});
+
+describe("register", () => {
+  it("注册成功：创建者自动成为该 Organization 的管理员，字段原样读回", async () => {
+    const owner = await requester(1);
+    const organization = await orgs.register(owner, {
+      name: "Test Property Ltd",
+      nzbn: NZBN,
+    });
+    expect(organization.name).toBe("Test Property Ltd");
+    expect(organization.nzbn).toBe(NZBN);
+    expect("gstNumber" in organization).toBe(false);
+    expect(organization.createdAt).toEqual(NOW);
+    expect(await repo.getOrganization(organization.id)).toEqual(organization);
+
+    expect(await orgs.isMember(organization.id, owner.id)).toBe(true);
+    expect(await repo.getOrganizationMember(organization.id, owner.id)).toEqual({
+      orgId: organization.id,
+      userId: owner.id,
+      role: "admin",
+    });
+  });
+
+  it("带 GST 号注册：读回带 gstNumber", async () => {
+    const owner = await requester(1);
+    const organization = await orgs.register(owner, {
+      name: "Test Property Ltd",
+      nzbn: NZBN,
+      gstNumber: "123456789",
+    });
+    expect(organization.gstNumber).toBe("123456789");
+    expect(await repo.getOrganization(organization.id)).toEqual(organization);
+  });
+
+  it("非 requester（worker / operator）不能注册", async () => {
+    const worker = await repo.createUser({ phone: "+64210000001", role: "worker" });
+    const operator = await repo.createUser({ phone: "+64210000002", role: "operator" });
+    for (const actor of [worker, operator]) {
+      await expect(
+        orgs.register(actor, { name: "X Ltd", nzbn: NZBN }),
+      ).rejects.toBeInstanceOf(RequesterRoleRequiredError);
+    }
+  });
+
+  it("NZBN 不是 13 位数字时拒绝：校验发生在写库前，随后的合法注册照常成功", async () => {
+    const owner = await requester(1);
+    for (const nzbn of ["123456789012", "12345678901234", "123456789012a", ""]) {
+      await expect(
+        orgs.register(owner, { name: "X Ltd", nzbn }),
+      ).rejects.toBeInstanceOf(OrganizationValidationError);
+    }
+    // 校验失败不产生副作用：同一创建者随后能正常注册。
+    const organization = await orgs.register(owner, { name: "X Ltd", nzbn: NZBN });
+    expect(await repo.getOrganizationMember(organization.id, owner.id)).toEqual({
+      orgId: organization.id,
+      userId: owner.id,
+      role: "admin",
+    });
+  });
+
+  it("GST 号给了但不是 8–9 位数字时拒绝（含空串）", async () => {
+    const owner = await requester(1);
+    for (const gstNumber of ["1234567", "1234567890", "1234567a", ""]) {
+      await expect(
+        orgs.register(owner, { name: "X Ltd", nzbn: NZBN, gstNumber }),
+      ).rejects.toBeInstanceOf(OrganizationValidationError);
+    }
+    expect(await orgs.isMember((await registerOrg(owner)).organization.id, owner.id)).toBe(true);
+  });
+
+  it("name 非法（非字符串、空串、超长、控制字符）时拒绝", async () => {
+    const owner = await requester(1);
+    const bad: unknown[] = [
+      null,
+      42,
+      "",
+      "   ",
+      "a".repeat(201),
+      "Bad\u0000Name",
+      "Bad\tName",
+    ];
+    for (const name of bad) {
+      await expect(
+        orgs.register(owner, { name, nzbn: NZBN }),
+      ).rejects.toBeInstanceOf(OrganizationValidationError);
+    }
+    // 合法长度边界：200 字符可以。
+    await expect(
+      orgs.register(owner, { name: "a".repeat(200), nzbn: NZBN }),
+    ).resolves.toBeDefined();
+  });
+});
+
+describe("addMember", () => {
+  it("管理员按手机号把已注册的 requester 加为 Member：直接加入，isMember 立即为 true", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const colleague = await requester(2);
+    const member = await orgs.addMember(owner, organization.id, "+64210000002");
+    expect(member).toEqual({
+      orgId: organization.id,
+      userId: colleague.id,
+      role: "member",
+    });
+    expect(await orgs.isMember(organization.id, colleague.id)).toBe(true);
+  });
+
+  it("手机号未注册或归一化失败时拒绝；错误信息不含手机号", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const unregistered = "+64219999999";
+    const error = await orgs
+      .addMember(owner, organization.id, unregistered)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(PhoneNotRegisteredError);
+    expect((error as Error).message).not.toContain(unregistered);
+    expect((error as Error).message).not.toContain("999");
+
+    // 本地格式归一化后能查到已注册用户：requester(2) 已建，直接加入。
+    const colleague = await requester(2);
+    await expect(
+      orgs.addMember(owner, organization.id, "021 000 0002"),
+    ).resolves.toBeDefined();
+    expect(await orgs.isMember(organization.id, colleague.id)).toBe(true);
+
+    // 归一化失败的输入与查不到用户同一个错误（不区分原因，避免侧信道）。
+    for (const raw of ["not-a-phone", "\u0000", "", "tel:+64", 42, null]) {
+      const rejected = await orgs
+        .addMember(owner, organization.id, raw)
+        .catch((e: unknown) => e);
+      expect(rejected).toBeInstanceOf(PhoneNotRegisteredError);
+      expect((rejected as Error).message).not.toContain("021");
+    }
+  });
+
+  it("对应用户不是 requester（worker / operator）时拒绝，错误信息不含手机号", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const worker = await repo.createUser({ phone: "+64210000003", role: "worker" });
+    const operator = await repo.createUser({ phone: "+64210000004", role: "operator" });
+    for (const phone of ["+64210000003", "+64210000004"]) {
+      const error = await orgs
+        .addMember(owner, organization.id, phone)
+        .catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(RequesterRoleRequiredError);
+      expect((error as Error).message).not.toContain(phone);
+    }
+    expect(await repo.getOrganizationMember(organization.id, worker.id)).toBeUndefined();
+  });
+
+  it("操作者不是该 Organization 的管理员时拒绝（普通 Member、无关用户、别的 org 的管理员）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+
+    const outsider = await requester(3);
+    const otherAdmin = await requester(4);
+    const otherOrg = await registerOrg(otherAdmin, "Other Ltd");
+
+    const target = await requester(5);
+    for (const actor of [member, outsider, otherAdmin]) {
+      await expect(
+        orgs.addMember(actor, organization.id, "+64210000005"),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    }
+    expect(await orgs.isMember(organization.id, target.id)).toBe(false);
+    expect(otherOrg.organization.id).not.toBe(organization.id);
+  });
+
+  it("重复加同一用户抛 OrganizationMemberExistsError", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    await expect(
+      orgs.addMember(owner, organization.id, "+64210000002"),
+    ).rejects.toBeInstanceOf(OrganizationMemberExistsError);
+  });
+});
+
+describe("removeMember", () => {
+  it("管理员移除 Member（含其他管理员）后，实时查询立即返回「不是 Member」", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    const otherAdmin = await requester(3);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: otherAdmin.id,
+      role: "admin",
+    });
+
+    // 管理员可以移除其他管理员，也可以移除普通 Member。
+    await orgs.removeMember(owner, organization.id, otherAdmin.id);
+    expect(await orgs.isMember(organization.id, otherAdmin.id)).toBe(false);
+    expect(
+      await repo.getOrganizationMember(organization.id, otherAdmin.id),
+    ).toBeUndefined();
+
+    await orgs.removeMember(owner, organization.id, member.id);
+    expect(await orgs.isMember(organization.id, member.id)).toBe(false);
+
+    // 创建者自己是最后一个管理员：移不掉。
+    await expect(
+      orgs.removeMember(owner, organization.id, owner.id),
+    ).rejects.toBeInstanceOf(LastOrganizationAdminError);
+  });
+
+  it("不能移除最后一个管理员：被拒后成员关系原样保留", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await expect(
+      orgs.removeMember(owner, organization.id, owner.id),
+    ).rejects.toBeInstanceOf(LastOrganizationAdminError);
+    expect(await repo.getOrganizationMember(organization.id, owner.id)).toEqual({
+      orgId: organization.id,
+      userId: owner.id,
+      role: "admin",
+    });
+  });
+
+  it("操作者不是管理员时拒绝", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    await expect(
+      orgs.removeMember(member, organization.id, owner.id),
+    ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    expect(await orgs.isMember(organization.id, owner.id)).toBe(true);
+  });
+
+  it("移除不是 Member 的用户抛错", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const outsider = await requester(2);
+    await expect(
+      orgs.removeMember(owner, organization.id, outsider.id),
+    ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
+  });
+});
+

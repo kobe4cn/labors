@@ -4,6 +4,7 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import {
   assertOperatorPermissionAllowed,
+  OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
 } from "./ports";
 import type {
@@ -17,6 +18,9 @@ import type {
   NewJob,
   Notifier,
   OtpChallenge,
+  Organization,
+  OrganizationMember,
+  OrganizationMemberRemoval,
   PaymentGateway,
   Payout,
   PhotoStore,
@@ -181,6 +185,25 @@ function copyOtpChallenge(challenge: OtpChallenge): OtpChallenge {
   };
 }
 
+function copyOrganization(organization: Organization): Organization {
+  return {
+    ...organization,
+    ...(organization.gstNumber === undefined
+      ? {}
+      : { gstNumber: organization.gstNumber }),
+    createdAt: new Date(organization.createdAt),
+  };
+}
+
+function copyOrganizationMember(member: OrganizationMember): OrganizationMember {
+  return { ...member };
+}
+
+/** organizationMembers 的复合键（JSON 无分隔符歧义）。 */
+function memberKey(orgId: string, userId: string): string {
+  return JSON.stringify([orgId, userId]);
+}
+
 /** 全内存 Repository：保存顺序即列表顺序。 */
 export class InMemoryRepository implements Repository {
   private readonly jobs = new Map<string, Job>();
@@ -195,6 +218,9 @@ export class InMemoryRepository implements Repository {
   private readonly ledger: LedgerEntry[] = [];
   private readonly payouts: Payout[] = [];
   private readonly users = new Map<string, User>();
+  private readonly organizations = new Map<string, Organization>();
+  /** 键是 memberKey(orgId, userId)；Map 按插入序遍历（对齐 PG 的 ORDER BY seq）。 */
+  private readonly organizationMembers = new Map<string, OrganizationMember>();
   private readonly otpChallenges = new Map<string, OtpChallenge>();
   private systemState: SystemState | undefined;
   /** 每个 key 一条 promise 链：同一 key 串行，不同 key 互不影响。 */
@@ -414,6 +440,70 @@ export class InMemoryRepository implements Repository {
   async getUserByPhone(phone: string): Promise<User | undefined> {
     const user = [...this.users.values()].find((u) => u.phone === phone);
     return user === undefined ? undefined : copyUser(user);
+  }
+
+  async createOrganization(
+    org: Omit<Organization, "id">,
+  ): Promise<Organization> {
+    const saved: Organization = { ...org, id: crypto.randomUUID() };
+    this.organizations.set(saved.id, copyOrganization(saved));
+    return copyOrganization(saved);
+  }
+
+  async getOrganization(id: string): Promise<Organization | undefined> {
+    const organization = this.organizations.get(id);
+    return organization === undefined
+      ? undefined
+      : copyOrganization(organization);
+  }
+
+  async addOrganizationMember(
+    member: OrganizationMember,
+  ): Promise<OrganizationMember> {
+    const key = memberKey(member.orgId, member.userId);
+    if (this.organizationMembers.has(key)) {
+      throw new OrganizationMemberExistsError();
+    }
+    this.organizationMembers.set(key, copyOrganizationMember(member));
+    return copyOrganizationMember(member);
+  }
+
+  async removeOrganizationMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMemberRemoval> {
+    // 判断与删除之间没有 await：单线程下就是原子的——并发移除两个
+    // 管理员时，第二次判断看到的是第一次删完后的状态（至少留一个）。
+    const target = this.organizationMembers.get(memberKey(orgId, userId));
+    if (target === undefined) {
+      return "notMember";
+    }
+    if (
+      target.role === "admin" &&
+      [...this.organizationMembers.values()].filter(
+        (m) => m.orgId === orgId && m.role === "admin",
+      ).length <= 1
+    ) {
+      return "lastAdmin";
+    }
+    this.organizationMembers.delete(memberKey(orgId, userId));
+    return "removed";
+  }
+
+  async getOrganizationMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMember | undefined> {
+    const member = this.organizationMembers.get(memberKey(orgId, userId));
+    return member === undefined ? undefined : copyOrganizationMember(member);
+  }
+
+  async listOrganizationMembers(
+    orgId: string,
+  ): Promise<OrganizationMember[]> {
+    return [...this.organizationMembers.values()]
+      .filter((m) => m.orgId === orgId)
+      .map(copyOrganizationMember);
   }
 
   async updateUserLang(id: string, lang: Lang): Promise<void> {

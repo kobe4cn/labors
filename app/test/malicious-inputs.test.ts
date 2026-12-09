@@ -7,12 +7,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalizePhone } from "../auth/otp";
 import { InMemoryRepository } from "../core/fakes";
+import { isValidGstNumber, isValidNzbn } from "../core/organization";
 import { resolveLang } from "../i18n";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -71,6 +73,27 @@ describe("isValidPhotoRef × 恶意输入用例集", () => {
   // 必须先过 typeof 关卡再跑正则。
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidPhotoRef(value)).toBe(false);
+  });
+});
+
+describe("isValidNzbn × 恶意输入用例集", () => {
+  // 全角数字是数字近形字符：正则只认 ASCII 数字，必须先挡非 ASCII。
+  it.each([...allMaliciousStrings, ...fullWidthDigits])("$label：一律返回 false", ({ value }) => {
+    expect(isValidNzbn(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isValidNzbn(value)).toBe(false);
+  });
+});
+
+describe("isValidGstNumber × 恶意输入用例集", () => {
+  it.each([...allMaliciousStrings, ...fullWidthDigits])("$label：一律返回 false", ({ value }) => {
+    expect(isValidGstNumber(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isValidGstNumber(value)).toBe(false);
   });
 });
 
