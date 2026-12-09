@@ -23,6 +23,10 @@ FROM node:24-alpine
 # 把构建时的同一个 APP_ORIGIN 带进运行环境，保证与 bundle 里的值一致。
 ARG APP_ORIGIN
 ENV APP_ORIGIN=$APP_ORIGIN
+# 容器里任何入口（不只有 npm run start）都按生产环境跑，isProduction()
+# 为真，必填项检查生效。只设在运行阶段：前面的阶段跑 npm ci，设了会
+# 跳过 devDependencies，构建失败。
+ENV NODE_ENV=production
 COPY ./package.json package-lock.json /app/
 COPY --from=production-dependencies-env /app/node_modules /app/node_modules
 COPY --from=build-env /app/build /app/build
