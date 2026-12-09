@@ -145,6 +145,7 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.devUi.shells.requesterNavLabel": "发单方主导航",
   "common.devUi.shells.requesterMobileNavLabel": "发单方手机导航",
   "common.devUi.shells.operatorNavLabel": "运营主导航",
+  "common.watermark.noLocation": "未提供定位",
 };
 
 export default zhCN;

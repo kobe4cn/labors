@@ -150,4 +150,5 @@ export default {
   "common.devUi.shells.requesterNavLabel": "Requester main navigation",
   "common.devUi.shells.requesterMobileNavLabel": "Requester mobile navigation",
   "common.devUi.shells.operatorNavLabel": "Operator main navigation",
+  "common.watermark.noLocation": "Location not provided",
 } as const;

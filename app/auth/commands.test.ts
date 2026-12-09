@@ -397,11 +397,82 @@ describe("命令门面的角色收口", () => {
       addressPostcode: "1062",
     });
 
-    // getAssignment 不裁剪（Assignment 上没有地址），仍对所有登录用户开放。
+    // getAssignment 仍对所有登录用户开放；定位按查看者裁剪见下一条用例。
     for (const commands of [requester, worker, operator, otherWorker]) {
       await expect(commands.getAssignment(assignment.id)).resolves.toMatchObject(
         { id: assignment.id, workerId: "worker-1" },
       );
+    }
+  });
+
+  it("getAssignment 按查看者裁剪定位：本单 Requester、本单 Worker、Operator 原样拿到，别的 Worker / 别的 Requester 没有定位键（#167 AC1）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    const otherWorker = commandsAs(marketplace, "worker", "worker-2");
+    const otherRequester = commandsAs(marketplace, "requester", "requester-2");
+
+    const job = await requester.publishJob(publishInput());
+    const assignment = await worker.grab(job.id);
+    // 定位样例照 app/core/marketplace.test.ts：存库时坐标 4 位小数、精度取整。
+    const checkInFix = {
+      lat: -36.848461,
+      lng: 174.763331,
+      accuracyM: 12.6,
+      capturedAt: new Date(NOW.getTime() + 30_000),
+    };
+    const evidenceFix = {
+      lat: -41.28646,
+      lng: 174.77623,
+      accuracyM: 0,
+      capturedAt: new Date(NOW.getTime() + 90_000),
+    };
+    await worker.checkIn(assignment.id, {
+      beforePhoto: "before-photo-bytes",
+      location: checkInFix,
+    });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+      location: evidenceFix,
+    });
+
+    // 本单 Requester、本单 Worker、Operator 原样拿到定位。
+    for (const commands of [requester, worker, operator]) {
+      const view = await commands.getAssignment(assignment.id);
+      expect(view?.checkInLocation).toEqual({
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 13,
+        capturedAt: checkInFix.capturedAt,
+      });
+      expect(view?.evidence?.location).toEqual({
+        lat: -41.2865,
+        lng: 174.7762,
+        accuracyM: 0,
+        capturedAt: evidenceFix.capturedAt,
+      });
+    }
+
+    // 安全检查：别的 Worker / 别的 Requester 拿不到定位（拿掉裁剪这条就红），
+    // 但 Assignment 本身仍可见（getAssignment 对所有登录用户开放）。
+    for (const commands of [otherWorker, otherRequester]) {
+      const view = await commands.getAssignment(assignment.id);
+      expect(view).not.toHaveProperty("checkInLocation");
+      expect(view?.evidence).not.toHaveProperty("location");
+      expect(view).toMatchObject({
+        id: assignment.id,
+        workerId: "worker-1",
+        requesterId: "requester-1",
+        status: "evidenceSubmitted",
+        checkedInAt: NOW,
+        beforePhotoRef: expect.any(String),
+      });
+      expect(view?.evidence).toMatchObject({
+        photoRefs: [expect.any(String)],
+        submittedAt: NOW,
+      });
     }
   });
 
