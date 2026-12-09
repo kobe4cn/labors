@@ -234,8 +234,17 @@ export interface Repository {
   getUserByPhone(phone: string): Promise<User | undefined>;
   /** 更新界面语言；用户不存在时抛错。 */
   updateUserLang(id: string, lang: Lang): Promise<void>;
-  /** 按手机号 upsert 一条验证码挑战（同手机号只有最新一条）。 */
-  saveOtpChallenge(challenge: OtpChallenge): Promise<void>;
+  /**
+   * 按手机号 upsert 一条验证码挑战（同手机号只有最新一条），返回是否写入。
+   * 传 minResendIntervalMs 时是原子的有条件 upsert（限频）：已有挑战且
+   * 其 lastSentAt 晚于 challenge.lastSentAt - minResendIntervalMs 时
+   * 不写入、返回 false；并发写同一手机号至多一个写入。不传时总是覆盖。
+   * PostgreSQL 用 INSERT … ON CONFLICT DO UPDATE … WHERE … RETURNING。
+   */
+  saveOtpChallenge(
+    challenge: OtpChallenge,
+    minResendIntervalMs?: number,
+  ): Promise<boolean>;
   getOtpChallenge(phone: string): Promise<OtpChallenge | undefined>;
   /**
    * 删除该手机号的挑战：验证成功或作废后调用；不存在时静默。

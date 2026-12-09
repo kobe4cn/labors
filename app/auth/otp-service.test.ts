@@ -119,6 +119,17 @@ describe("requestCode", () => {
     expect(sms.sent).toHaveLength(1);
   });
 
+  it("并发发码绕不过 60 秒限频：同时调两次，恰好一个 ok、一个 too_soon，只发 1 条短信", async () => {
+    const { sms, otp } = setup();
+    const results = await Promise.all([
+      otp.requestCode("+64211234567"),
+      otp.requestCode("+64211234567"),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok && r.reason === "too_soon")).toHaveLength(1);
+    expect(sms.sent.length).toBe(1);
+  });
+
   it("满 60 秒后可以重发，新码覆盖旧码", async () => {
     const { clock, repo, sms, otp } = setup();
     await otp.requestCode("+64211234567");

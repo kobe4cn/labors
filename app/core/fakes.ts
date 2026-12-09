@@ -271,8 +271,22 @@ export class InMemoryRepository implements Repository {
     this.users.set(id, copyUser({ ...user, lang }));
   }
 
-  async saveOtpChallenge(challenge: OtpChallenge): Promise<void> {
+  async saveOtpChallenge(
+    challenge: OtpChallenge,
+    minResendIntervalMs?: number,
+  ): Promise<boolean> {
+    // 判断与写入之间没有 await：单线程下就是原子的。
+    const existing = this.otpChallenges.get(challenge.phone);
+    if (
+      minResendIntervalMs !== undefined &&
+      existing !== undefined &&
+      existing.lastSentAt.getTime() >
+        challenge.lastSentAt.getTime() - minResendIntervalMs
+    ) {
+      return false;
+    }
     this.otpChallenges.set(challenge.phone, copyOtpChallenge(challenge));
+    return true;
   }
 
   async getOtpChallenge(phone: string): Promise<OtpChallenge | undefined> {

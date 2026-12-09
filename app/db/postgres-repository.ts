@@ -1,4 +1,4 @@
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, lt, lte, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -412,9 +412,14 @@ export class PostgresRepository implements Repository {
     }
   }
 
-  async saveOtpChallenge(challenge: OtpChallenge): Promise<void> {
-    // 每个手机号只有最新一条挑战：upsert 覆盖。
-    await this.db
+  async saveOtpChallenge(
+    challenge: OtpChallenge,
+    minResendIntervalMs?: number,
+  ): Promise<boolean> {
+    // 每个手机号只有最新一条挑战：upsert 覆盖。带重发间隔时冲突行要
+    // 满足 last_sent_at <= 本次发送时刻 - 间隔才更新（同一条语句里判断，
+    // 并发插入会在唯一索引上排队，后到的看到先到的那行，更新 0 行）。
+    const rows = await this.db
       .insert(schema.otpChallenges)
       .values(challenge)
       .onConflictDoUpdate({
@@ -425,7 +430,16 @@ export class PostgresRepository implements Repository {
           attempts: challenge.attempts,
           lastSentAt: challenge.lastSentAt,
         },
-      });
+        setWhere:
+          minResendIntervalMs === undefined
+            ? undefined
+            : lte(
+                schema.otpChallenges.lastSentAt,
+                new Date(challenge.lastSentAt.getTime() - minResendIntervalMs),
+              ),
+      })
+      .returning({ phone: schema.otpChallenges.phone });
+    return rows.length > 0;
   }
 
   async getOtpChallenge(phone: string): Promise<OtpChallenge | undefined> {

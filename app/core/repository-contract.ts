@@ -374,6 +374,55 @@ export function repositoryContract(
       expect(await repo.getOtpChallenge("+6493456789")).toBeUndefined();
     });
 
+    it("saveOtpChallenge 带最小重发间隔时是有条件的 upsert：间隔内不写入返回 false，满间隔才覆盖", async () => {
+      const first: OtpChallenge = {
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 2,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      };
+      // 没有旧挑战：直接写入
+      expect(await repo.saveOtpChallenge(first, 60_000)).toBe(true);
+
+      const tooSoon: OtpChallenge = {
+        phone: "+64211234567",
+        codeHash: "hash-2",
+        expiresAt: new Date("2026-01-05T08:05:59.999Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:59.999Z"),
+      };
+      expect(await repo.saveOtpChallenge(tooSoon, 60_000)).toBe(false);
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(first);
+
+      const later: OtpChallenge = {
+        ...tooSoon,
+        expiresAt: new Date("2026-01-05T08:06:00.000Z"),
+        lastSentAt: new Date("2026-01-05T08:01:00.000Z"),
+      };
+      expect(await repo.saveOtpChallenge(later, 60_000)).toBe(true);
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(later);
+    });
+
+    it("saveOtpChallenge 有条件 upsert 并发：同一手机号同时写两次，恰好一次写入", async () => {
+      const make = (codeHash: string): OtpChallenge => ({
+        phone: "+64211234567",
+        codeHash,
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const results = await Promise.all([
+        repo.saveOtpChallenge(make("hash-a"), 60_000),
+        repo.saveOtpChallenge(make("hash-b"), 60_000),
+      ]);
+      expect([...results].sort()).toEqual([false, true]);
+      const winner = results[0] ? "hash-a" : "hash-b";
+      expect((await repo.getOtpChallenge("+64211234567"))?.codeHash).toBe(
+        winner,
+      );
+    });
+
     it("deleteOtpChallenge 删除后查不到；删不存在的手机号不抛错", async () => {
       await repo.saveOtpChallenge({
         phone: "+64211234567",

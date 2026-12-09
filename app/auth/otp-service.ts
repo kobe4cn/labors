@@ -58,23 +58,23 @@ export function createOtpService(deps: {
       return { ok: false, reason: "invalid_phone" };
     }
     const now = clock.now();
-    const existing = await repo.getOtpChallenge(phone);
-    if (
-      existing !== undefined &&
-      now.getTime() - existing.lastSentAt.getTime() < RESEND_INTERVAL_MS
-    ) {
+    const code = generateCode();
+    // 限频检查与写入是同一个原子的有条件 upsert（不是先读后写）：
+    // 并发发码至多一个写入成功，其余 too_soon、不发短信，防刷短信费。
+    // 先落库再发短信：短信发出后挑战一定已经存在，验证不会落空。
+    const saved = await repo.saveOtpChallenge(
+      {
+        phone,
+        codeHash: hashCode(phone, code),
+        expiresAt: new Date(now.getTime() + CODE_TTL_MS),
+        attempts: 0,
+        lastSentAt: now,
+      },
+      RESEND_INTERVAL_MS,
+    );
+    if (!saved) {
       return { ok: false, reason: "too_soon" };
     }
-
-    const code = generateCode();
-    // 先落库再发短信：短信发出后挑战一定已经存在，验证不会落空。
-    await repo.saveOtpChallenge({
-      phone,
-      codeHash: hashCode(phone, code),
-      expiresAt: new Date(now.getTime() + CODE_TTL_MS),
-      attempts: 0,
-      lastSentAt: now,
-    });
     await sms.sendSms(phone, `Your Labors verification code is ${code}`);
     return { ok: true };
   }
