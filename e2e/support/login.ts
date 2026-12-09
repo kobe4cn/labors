@@ -1,0 +1,63 @@
+// e2e 登录辅助（#194，方式见 #190 的 sandcastle:decided 评论）：生产构建下
+// isProduction() 构建时固定为 true，点 UI 的「Send code」会走
+// ConsoleSmsSender 直接抛错，日志里也不会有验证码。所以发码由测试进程
+// 直调 createOtpService（fake 短信、同一个库、同一个 SESSION_SECRET 派生
+// 的 HMAC 密钥，哈希与服务端一致），浏览器只提交 intent=verify 的原生
+// 表单——走的仍是真实的 /login action、真实 verifyCode 和会话 cookie。
+import { expect, type Page } from "@playwright/test";
+
+import { createOtpService } from "../../app/auth/otp-service";
+import { FakeSmsSender } from "../../app/core/fakes";
+import { repo } from "./db";
+
+/**
+ * 让 page 以 phone 登录并落到 redirectTo。发码有 60 秒限频
+ * （RESEND_INTERVAL_MS），每个账号整场 e2e 只登录一次，后续步骤复用
+ * 同一个 page 或 storageState。
+ */
+export async function login(
+  page: Page,
+  phone: string,
+  redirectTo: string,
+): Promise<void> {
+  const sms = new FakeSmsSender();
+  // 真实墙钟：挑战有效期从现在起算（写法同 drive-otp.ts）。
+  const otp = createOtpService({ repo, clock: { now: () => new Date() }, sms });
+  const requested = await otp.requestCode(phone);
+  if (!requested.ok) {
+    throw new Error(`requestCode 失败：${JSON.stringify(requested)}`);
+  }
+  const message = sms.sent.at(-1)?.message ?? "";
+  const code = message.match(/(\d{6})/)?.[1];
+  if (!code) {
+    throw new Error(`短信里取不出 6 位验证码：${message}`);
+  }
+
+  await page.goto("/login");
+  const origin = new URL(page.url()).origin;
+  // 现建原生表单提交：不点 UI（生产构建下发码一步必然 500），只让浏览器
+  // 走真实的 verify action 与同源校验（表单 POST 自带本站 Origin）。
+  await page.evaluate(
+    ({ phone, code, redirectTo }) => {
+      const form = document.createElement("form");
+      form.method = "post";
+      form.action = "/login";
+      for (const [name, value] of Object.entries({
+        intent: "verify",
+        phone,
+        code,
+        redirectTo,
+      })) {
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = name;
+        input.value = value;
+        form.appendChild(input);
+      }
+      document.body.appendChild(form);
+      form.submit();
+    },
+    { phone, code, redirectTo },
+  );
+  await expect(page).toHaveURL(`${origin}${redirectTo}`);
+}

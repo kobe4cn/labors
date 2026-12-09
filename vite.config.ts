@@ -14,7 +14,7 @@ export default defineConfig({
     // Stryker 中断时残留在 .stryker-tmp/ 的沙箱副本不能被 npm test 收进去。
     // 只写 .stryker-tmp/**（不写 **/.stryker-tmp/**）：后者会把沙箱内
     // （.stryker-tmp/sandbox-*）自己的测试也排掉，Stryker dry run 找不到测试。
-    exclude: [...configDefaults.exclude, ".stryker-tmp/**"],
+    exclude: [...configDefaults.exclude, ".stryker-tmp/**", "e2e/**"],
     deps: {
       optimizer: {
         ssr: {
