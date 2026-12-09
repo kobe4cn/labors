@@ -2,7 +2,11 @@
 // 1) app/routes/ 下导出 action 的路由必须调用同源检查 rejectCrossSitePost(
 //    （PROJECT.md「安全与部署约定」：改状态的 POST 要校验同源）；
 // 2) process.env.NODE_ENV 只能出现在 app/env.server.ts，别处一律用 isProduction()
-//    （PROJECT.md「安全与部署约定」：判断生产环境只用 isProduction()）。
+//    （PROJECT.md「安全与部署约定」：判断生产环境只用 isProduction()）；
+// 3) app/routes/ 里除 requester 自己的页面外不许直接读 Job（#203：地址裁剪
+//    在 commandsFor 里做，绕过它就读到未裁剪的地址）；
+// 4) app/routes/ 的 loader 返回值不许整体展开 Job（#203：白名单外的字段
+//    一旦加进去就会原样下发）。
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
@@ -14,11 +18,29 @@ const appDir = fileURLToPath(new URL("./", import.meta.url));
 // 新增豁免必须在这里写明理由。
 const SAME_ORIGIN_EXEMPT = new Map<string, string>([]);
 
+// 允许直接读 Job 的路由（#203）：只有 requester 自己的页面——本人发布的单
+// 本来就看得到全部字段，不经过 jobViewFor 裁剪。按相对路径精确匹配。
+const JOB_READ_EXEMPT = new Map<string, string>([
+  ["routes/requester.jobs.tsx", "requester 自己的页面：列表 loader 直接 repo.listJobs()"],
+  ["routes/requester.jobs.$jobId.tsx", "requester 自己的页面：详情 loader 直接 repo.getJob()"],
+]);
+
 const ACTION_EXPORT =
   /^\s*export\s+(?:async\s+)?function\s+action\b|^\s*export\s+const\s+action\b/;
 // 只认带 process.env. 前缀或方括号取值的写法；注释里光写 NODE_ENV= 不算。
 const NODE_ENV_ACCESS =
   /process\.env\.NODE_ENV\b|process\.env\[\s*["']NODE_ENV["']\s*\]/;
+// 直接在 repository / marketplace 上读 Job 的调用（#203）。必须按调用对象
+// 区分：commandsFor(...).getJob( 走了裁剪，不算违规，所以不能只匹配方法名。
+const DIRECT_JOB_READ =
+  /(?:\b(?:repo|marketplace)\b|getServerRepository\(\)|getServerMarketplace\(\))\s*\.\s*(?:getJob|listJobs|listOpenJobs)\s*\(/;
+// loader 返回值整体展开 Job 的写法（#203）：...job / ...jobs 展开，或对象
+// 字面量里以简写键（{ job }、{ lang, job }）与显式 job: 键塞进整个 Job。
+// 简写只在花括号块里认：函数实参 requestorRows(id, jobs, ledger) 里的
+// jobs 不是下发整个 Job；块内 job.id / jobs.map 这类逐字段访问也放行。
+const JOB_WHOLE_SPREAD = /\.\.\.jobs?\b/;
+const BRACE_BLOCK = /\{[^{}]*\}/g;
+const JOB_IN_BRACES = /[{,]\s*jobs?\s*(?:[,}:])/;
 
 function listSourceFiles(subdir: string): string[] {
   const dir = new URL(subdir ? `./${subdir}/` : "./", import.meta.url);
@@ -64,6 +86,55 @@ describe("代码约定：PROJECT.md「安全与部署约定」", () => {
           );
         }
       });
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("app/routes/ 不直接读 Job，必须走 commandsFor（地址按查看者裁剪）", () => {
+    const violations: string[] = [];
+    for (const file of listSourceFiles("routes")) {
+      const rel = relative(appDir, file);
+      if (JOB_READ_EXEMPT.has(rel)) continue;
+      readLines(file).forEach((line, index) => {
+        if (DIRECT_JOB_READ.test(line)) {
+          violations.push(
+            `${rel}:${index + 1} — ${line.trim()}` +
+              `。路由不许直接通过 repository / marketplace 读 Job（getJob / listJobs / listOpenJobs），` +
+              `要走 commandsFor(...)：返回的地址才会按查看者裁剪（app/core/job-view.ts）。` +
+              `确实是 requester 自己的页面等豁免场景，加进本测试的 JOB_READ_EXEMPT 并注明理由。`,
+          );
+        }
+      });
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("app/routes/ 不整体展开 Job，loader 只能逐个列字段", () => {
+    const violations: string[] = [];
+    for (const file of listSourceFiles("routes")) {
+      const rel = relative(appDir, file);
+      // 注释行除外：去掉后把行拼回整段再匹配，跨行的简写（return {\n job,\n}）才抓得到。
+      const code = readLines(file)
+        .filter((line) => !/^\s*(?:\/\/|\/\*|\*)/.test(line))
+        .join("\n");
+      const whole = code.match(JOB_WHOLE_SPREAD);
+      if (whole) {
+        violations.push(
+          `${rel} — 出现「${whole[0]}」` +
+            `。loader 返回值不能展开整个 Job（...job / ...jobs），` +
+            `要下发哪些字段就逐个列（新字段未经 JOB_FIELD_ACCESS 分级时会原样下发）。`,
+        );
+      }
+      const shorthand = [...code.matchAll(BRACE_BLOCK)]
+        .map((block) => block[0].match(JOB_IN_BRACES)?.[0])
+        .find((found) => found !== undefined);
+      if (shorthand !== undefined) {
+        violations.push(
+          `${rel} — 对象字面量里出现「${shorthand}」` +
+            `。loader 返回值不能以 job / jobs 为键整体塞进 Job，要下发哪些字段就逐个列` +
+            `（新字段未经 JOB_FIELD_ACCESS 分级时会原样下发）。`,
+        );
+      }
     }
     expect(violations).toEqual([]);
   });
