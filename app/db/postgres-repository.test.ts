@@ -5,7 +5,7 @@ import type { Assignment, NewJob } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { PostgresRepository } from "./postgres-repository";
 import { runMigrations } from "./migrate";
-import { describePg, truncateAll } from "./test-db";
+import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
 
@@ -28,7 +28,7 @@ describePg("迁移", () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    pool = new Pool({ connectionString: pgTestUrl() });
     await runMigrations(pool);
   });
 
@@ -91,7 +91,7 @@ describePg("PostgresRepository 契约", () => {
   let pool: Pool;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    pool = new Pool({ connectionString: pgTestUrl() });
     await runMigrations(pool);
   });
 
@@ -110,7 +110,7 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
   let repo: PostgresRepository;
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: process.env.DATABASE_URL });
+    pool = new Pool({ connectionString: pgTestUrl() });
     await runMigrations(pool);
     repo = new PostgresRepository(pool);
   });
