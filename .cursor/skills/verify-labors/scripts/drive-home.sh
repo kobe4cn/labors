@@ -15,6 +15,6 @@ node "$REPO/.cursor/skills/verify-labors/scripts/browser.mjs" --state "$STATE" s
 assert_file_contains "$OUT/home.status" "200"
 assert_file_contains "$OUT/home.html" "<title>Labors</title>"
 assert_file_contains "$OUT/home.html" "What&#x27;s next?"
-assert_json "$OUT/open.json" "data.title === \"Labors\" && data.h1 === \"\" && data.text.includes(\"What's next?\") && data.text.includes(\"React Router Docs\") && data.user === \"requester-1\""
+assert_json "$OUT/open.json" "data.title === \"Labors\" && data.h1 === \"\" && data.text.includes(\"What's next?\") && data.text.includes(\"React Router Docs\")"
 test -s "$OUT/home.png"
 echo "drive home ok"

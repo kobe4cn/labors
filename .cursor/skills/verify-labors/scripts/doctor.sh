@@ -36,25 +36,9 @@ code="$(curl -sS -o "$EVIDENCE/doctor-home.html" -w '%{http_code}' "$BASE/")"
 [[ "$code" == "200" ]] || fail "GET / returned $code"
 assert_file_contains "$EVIDENCE/doctor-home.html" "<title>Labors</title>"
 
-code="$(curl -sS -o "$EVIDENCE/doctor-dev.html" -w '%{http_code}' "$BASE/dev")"
-[[ "$code" == "200" ]] || fail "GET /dev returned $code"
-assert_file_contains "$EVIDENCE/doctor-dev.html" "Dev home"
-
 code="$(curl -sS -o "$EVIDENCE/doctor-ui.html" -w '%{http_code}' "$BASE/dev/ui")"
 [[ "$code" == "200" ]] || fail "GET /dev/ui returned $code"
 assert_file_contains "$EVIDENCE/doctor-ui.html" "UI components"
-
-curl -sS -D "$EVIDENCE/doctor-session.hdr" -o /dev/null "$BASE/dev/session"
-assert_file_contains "$EVIDENCE/doctor-session.hdr" "302"
-# loader throws redirect("/dev"). curl stores the header with CR LF, so match the line after stripping CR.
-node --input-type=module -e '
-  import { readFileSync } from "node:fs";
-  const lines = readFileSync(process.argv[1], "utf8").replaceAll("\r", "").split("\n");
-  if (!lines.includes("location: /dev")) {
-    console.error(lines);
-    process.exit(1);
-  }
-' "$EVIDENCE/doctor-session.hdr" || fail "GET /dev/session did not redirect to /dev"
 
 code="$(curl -sS -o "$EVIDENCE/doctor-login.html" -w '%{http_code}' "$BASE/login")"
 [[ "$code" == "200" ]] || fail "GET /login returned $code, expected 200"

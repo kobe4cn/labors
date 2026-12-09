@@ -4,14 +4,14 @@ A requester cannot post a job from the app, and a worker cannot grab one from a 
 
 ## Sub-features
 
-- `market-no-page` — `/dev/requester` is 404, including the target of the dev home role link.
+- `market-no-page` — `/dev/requester` is 404.
 - `market-publish` — `publishJob` stores an open job and a Secured Amount plus a Service Fee.
 - `market-grab` — the first `grab` sets the job to `grabbed` and creates an assignment.
 - `market-second-grab` — the same job throws `no longer open`.
 
 ## How to get to it (user POV)
 
-- `/dev` links to `/dev/requester`, `/dev/worker`, or `/dev/operator` based on the dev session. None of those routes are registered.
+- `/dev/requester` is 404. `/dev/worker` and `/dev/operator` are not registered either.
 - There is no form for a title, a price, or a Grab button that creates a job. The Grab button on `/dev/ui` is a styled sample and does not call `createMarketplace`.
 - The service entry for this drive is `createMarketplace` in `app/core/marketplace.ts`.
 
@@ -30,7 +30,7 @@ Preconditions:
 
 ## Gotchas
 
-- A passing script does not mean `/dev/requester` works. The role button on `/dev` still 404s.
+- A passing script does not mean `/dev/requester` works. That route still 404s.
 - `publishJob` rejects a time window that starts in the past or more than 60 days out, and it rejects a fee that is not integer cents. Do not freeze the clock in the past.
 - The recorded charge has amount `11000` and no reference field. That amount is the job price plus the injected 10% fee. No payout call is part of publish or grab. The fake does not open a socket.
 - Check-in, completion evidence, acceptance, and payout are not this drive. The photo directory is only there because `createMarketplace` requires a `PhotoStore`. Publish and grab do not write a photo.
