@@ -1,10 +1,12 @@
 // 界面文案的字典入口。字典按语言、按页面分文件；后续子票各自新增
 // `en/<页面>.ts` / `zh-CN/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
 import enAuth from "./en/auth";
+import enCategory from "./en/category";
 import enCommon from "./en/common";
 import enError from "./en/error";
 import enRequester from "./en/requester";
 import zhCnAuth from "./zh-CN/auth";
+import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
 import zhCnRequester from "./zh-CN/requester";
@@ -12,10 +14,17 @@ import zhCnRequester from "./zh-CN/requester";
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
 
-const en = { ...enCommon, ...enAuth, ...enRequester, ...enError };
+const en = {
+  ...enCommon,
+  ...enAuth,
+  ...enCategory,
+  ...enRequester,
+  ...enError,
+};
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
   ...zhCnAuth,
+  ...zhCnCategory,
   ...zhCnRequester,
   ...zhCnError,
 };
@@ -37,6 +46,16 @@ const USER_NAME_KEYS: Record<string, MessageKey> = {
 /** 预置用户的显示文案键；未知 id 回落到 unknown，供组件安全调用。 */
 export function userNameKey(id: string): MessageKey {
   return USER_NAME_KEYS[id] ?? "common.user.unknown";
+}
+
+/**
+ * Category 名称的文案键（`category.name.<id>`）；未知 id 回落到
+ * `category.unknown`，供组件安全调用。用 Object.hasOwn 判断存在，
+ * 避免 `"constructor"` 一类键命中原型。
+ */
+export function categoryNameKey(id: string): MessageKey {
+  const key = `category.name.${id}`;
+  return Object.hasOwn(en, key) ? (key as MessageKey) : "category.unknown";
 }
 
 /** 未知语言值（cookie、表单）回落到默认英文。 */

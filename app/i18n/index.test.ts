@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { SUPPORTED_LANGS, dictionaries, resolveLang, t } from "./index";
+import { PRESET_CATEGORIES } from "~/core/category";
+
+import { SUPPORTED_LANGS, categoryNameKey, dictionaries, resolveLang, t } from "./index";
 
 describe("i18n 字典", () => {
   it("en 和 zh-CN 的键集合一致", () => {
@@ -46,5 +48,35 @@ describe("i18n 字典", () => {
       expect(t("zh-CN", key)).toMatch(fullWidth);
     }
     expect(t("en", "common.punct.colon")).toBe(": ");
+  });
+
+  it.each(PRESET_CATEGORIES.map((category) => category.id))(
+    "预置 Category %s 的名称在每种语言下都有非空文案",
+    (id) => {
+      for (const lang of SUPPORTED_LANGS) {
+        const message = t(lang, categoryNameKey(id));
+        expect(message, `${lang} 缺少 category.name.${id}`).toMatch(/\S/);
+        expect(message).not.toBe(t(lang, "category.unknown"));
+      }
+    },
+  );
+
+  it("指定 Category 的中英文名（#8 的决定译名）", () => {
+    expect(t("en", categoryNameKey("plumbing"))).toBe("Plumbing");
+    expect(t("zh-CN", categoryNameKey("plumbing"))).toBe("水");
+    expect(t("en", categoryNameKey("end-of-tenancy-cleaning"))).toBe(
+      "End-of-tenancy cleaning",
+    );
+    expect(t("zh-CN", categoryNameKey("end-of-tenancy-cleaning"))).toBe(
+      "退租深度清洁",
+    );
+  });
+
+  it.each([
+    ["未知 id", "no-such-category"],
+    ["空串", ""],
+    ["原型上的键", "constructor"],
+  ])("未知或非法 id（%s）回落到 category.unknown", (_label, id) => {
+    expect(categoryNameKey(id)).toBe("category.unknown");
   });
 });
