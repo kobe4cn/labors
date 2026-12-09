@@ -11,6 +11,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx app/db/seed-cli.ts",
+    "db:seed-demo": "tsx app/db/seed-demo-cli.ts",
     "smoke:prod": "tsx scripts/smoke-prod.ts",
     "test:mutation": "stryker run"
   },

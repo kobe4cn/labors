@@ -1,0 +1,297 @@
+// 本地演示数据：给 requester-1 造几张处在不同状态的 Job，让列表页、详情页
+// 在本地有东西可看。和 seed 一样只在开发环境跑，生产环境直接拒绝。
+// 全程走 Marketplace 的真实命令（publishJob → grab → checkIn →
+// submitCompletionEvidence → reject / accept），状态与账本都与真实流程一致，
+// 不直接写表。付款、通知、短信、翻译用 fake，不会产生真实扣款或外发。
+// 依赖 seed 建好的账号（requester-1、worker-1、worker-2），先跑 npm run db:seed。
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  FakeTranslator,
+} from "../core/fakes";
+import { createMarketplace, type Marketplace } from "../core/marketplace";
+import type { Cents } from "../core/money";
+import type { LocalizedText, PhotoStore, Repository } from "../core/ports";
+import { isProduction } from "../env.server";
+
+const REQUESTER = "requester-1";
+const WORKER_1 = "worker-1";
+const WORKER_2 = "worker-2";
+
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+
+/** 演示用 Service Fee：费率还没定，这里按 Job 价格的 10% 取整，只为让价格明细有数。 */
+export const DEMO_SERVICE_FEE = (price: Cents): Cents => Math.floor(price / 10);
+
+/** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片。 */
+const PLACEHOLDER_PNG = Uint8Array.from(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+);
+
+type DemoStage =
+  | "open"
+  | "grabbed"
+  | "checkedIn"
+  | "evidenceSubmitted"
+  | "rejected"
+  | "accepted"
+  | "disputed";
+
+interface DemoJob {
+  title: string;
+  description: LocalizedText;
+  price: Cents;
+  stage: DemoStage;
+  worker?: string;
+  /** 发布时刻距现在（负数为过去）。 */
+  publishedOffset: number;
+  /** Time Window 开始距发布时刻，以及持续时长。 */
+  startAfterPublish: number;
+  duration: number;
+}
+
+const en = (text: string): LocalizedText => ({ text, lang: "en" });
+
+export const DEMO_JOBS: DemoJob[] = [
+  {
+    title: "Pick up timber from PlaceMakers and deliver to Ponsonby",
+    description: en(
+      "12 lengths of 90x45 framing timber, about 4.8 m each. Ute or trailer needed. Drop off at the side gate.",
+    ),
+    price: 8500,
+    stage: "open",
+    publishedOffset: -2 * HOUR,
+    startAfterPublish: 1 * DAY,
+    duration: 4 * HOUR,
+  },
+  {
+    title: "End-of-tenancy clean, 2-bedroom unit",
+    description: en(
+      "Full clean before handover: kitchen, bathroom, windows inside, vacuum and mop. Supplies provided on site.",
+    ),
+    price: 32000,
+    stage: "open",
+    publishedOffset: -30 * 60 * 1000,
+    startAfterPublish: 3 * DAY,
+    duration: 6 * HOUR,
+  },
+  {
+    title: "花园修剪与绿植垃圾清运",
+    description: {
+      text: "前院树篱修剪到 1.5 米高，后院草坪修剪，枝叶装袋运走。",
+      lang: "zh",
+    },
+    price: 18000,
+    stage: "grabbed",
+    worker: WORKER_1,
+    publishedOffset: -1 * DAY,
+    startAfterPublish: 2 * DAY,
+    duration: 5 * HOUR,
+  },
+  {
+    title: "Assemble two flat-pack wardrobes",
+    description: en(
+      "Two 3-door wardrobes, boxes are in the garage. Please anchor both to the wall.",
+    ),
+    price: 15000,
+    stage: "checkedIn",
+    worker: WORKER_2,
+    publishedOffset: -2 * DAY,
+    startAfterPublish: 2 * DAY - 2 * HOUR,
+    duration: 6 * HOUR,
+  },
+  {
+    title: "Fix leaking bathroom tap",
+    description: en(
+      "Hot tap on the basin drips constantly. Replace washer or cartridge as needed.",
+    ),
+    price: 12000,
+    stage: "evidenceSubmitted",
+    worker: WORKER_1,
+    publishedOffset: -3 * DAY,
+    startAfterPublish: 1 * DAY,
+    duration: 3 * HOUR,
+  },
+  {
+    title: "Water-blast exterior walls",
+    description: en(
+      "Single-storey weatherboard house, all four sides. Avoid the garden beds on the north side.",
+    ),
+    price: 45000,
+    stage: "rejected",
+    worker: WORKER_2,
+    publishedOffset: -5 * DAY,
+    startAfterPublish: 1 * DAY,
+    duration: 8 * HOUR,
+  },
+  {
+    title: "Move a three-seater sofa to the upstairs lounge",
+    description: en("Two people needed. Narrow staircase, please bring straps."),
+    price: 9000,
+    stage: "accepted",
+    worker: WORKER_1,
+    publishedOffset: -10 * DAY,
+    startAfterPublish: 2 * DAY,
+    duration: 2 * HOUR,
+  },
+  {
+    title: "Steam-clean lounge carpet",
+    description: en("Lounge carpet about 25 m². Wine stain near the fireplace."),
+    price: 22000,
+    stage: "disputed",
+    worker: WORKER_2,
+    publishedOffset: -8 * DAY,
+    startAfterPublish: 1 * DAY,
+    duration: 4 * HOUR,
+  },
+];
+
+const STAGE_ORDER: DemoStage[] = [
+  "open",
+  "grabbed",
+  "checkedIn",
+  "evidenceSubmitted",
+  "rejected",
+  "disputed",
+];
+
+/** 该 stage 是否需要先走到 target 这一步。 */
+function reaches(stage: DemoStage, target: DemoStage): boolean {
+  if (stage === "accepted") {
+    return ["grabbed", "checkedIn", "evidenceSubmitted"].includes(target);
+  }
+  return STAGE_ORDER.indexOf(stage) >= STAGE_ORDER.indexOf(target);
+}
+
+export interface SeedDemoResult {
+  created: number;
+  skipped: boolean;
+}
+
+export async function seedDemo(
+  repo: Repository,
+  photos: PhotoStore,
+  now: Date = new Date(),
+): Promise<SeedDemoResult> {
+  if (isProduction()) {
+    throw new Error("生产环境禁止运行演示数据脚本：会写入虚构的 Job 和账本");
+  }
+  for (const id of [REQUESTER, WORKER_1, WORKER_2]) {
+    if ((await repo.getUser(id)) === undefined) {
+      throw new Error(`缺少种子账号 ${id}：请先运行 npm run db:seed`);
+    }
+  }
+  // 幂等：requester-1 名下已有任何一张演示标题的 Job 就整批跳过。
+  const titles = new Set(DEMO_JOBS.map((job) => job.title));
+  const existing = await repo.listJobs();
+  if (
+    existing.some(
+      (job) => job.requesterId === REQUESTER && titles.has(job.title),
+    )
+  ) {
+    return { created: 0, skipped: true };
+  }
+
+  const clock = new FakeClock(now);
+  const marketplace = createMarketplace({
+    clock,
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier: new FakeNotifier(),
+    translator: new FakeTranslator(),
+    photos,
+    sms: new FakeSmsSender(),
+    serviceFeePolicy: DEMO_SERVICE_FEE,
+  });
+
+  for (const demo of DEMO_JOBS) {
+    await runDemoJob(marketplace, clock, now, demo);
+  }
+  return { created: DEMO_JOBS.length, skipped: false };
+}
+
+async function runDemoJob(
+  marketplace: Marketplace,
+  clock: FakeClock,
+  now: Date,
+  demo: DemoJob,
+): Promise<void> {
+  const publishedAt = new Date(now.getTime() + demo.publishedOffset);
+  const start = new Date(publishedAt.getTime() + demo.startAfterPublish);
+  const end = new Date(start.getTime() + demo.duration);
+
+  clock.set(publishedAt);
+  const job = await marketplace.publishJob({
+    requesterId: REQUESTER,
+    title: demo.title,
+    description: demo.description,
+    price: demo.price,
+    timeWindow: { start, end },
+  });
+  if (demo.stage === "open" || demo.worker === undefined) {
+    return;
+  }
+  const worker = demo.worker;
+
+  // 后续每一步按 Time Window 依次往后排，但不超过现在：
+  // 证据提交放在 1 天前以内，避免本地 advanceToNow 一跑就触发 72 小时自动验收。
+  const step = (hoursAfterPublish: number) =>
+    clock.set(
+      new Date(
+        Math.min(
+          publishedAt.getTime() + hoursAfterPublish * HOUR,
+          now.getTime() - 60 * 1000,
+        ),
+      ),
+    );
+
+  step(1);
+  const assignment = await marketplace.grab(worker, job.id);
+  if (!reaches(demo.stage, "checkedIn")) return;
+
+  clock.set(new Date(Math.min(start.getTime(), now.getTime() - 50 * 60 * 1000)));
+  await marketplace.checkIn(worker, assignment.id, {
+    beforePhoto: PLACEHOLDER_PNG,
+  });
+  if (!reaches(demo.stage, "evidenceSubmitted")) return;
+
+  const evidenceAt = (minutesAgo: number) =>
+    clock.set(new Date(now.getTime() - minutesAgo * 60 * 1000));
+
+  evidenceAt(demo.stage === "accepted" ? 40 : 30);
+  await marketplace.submitCompletionEvidence(worker, assignment.id, {
+    photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
+    note: en("All done, photos attached."),
+  });
+
+  if (demo.stage === "accepted") {
+    evidenceAt(20);
+    await marketplace.accept(REQUESTER, assignment.id);
+    return;
+  }
+  if (!reaches(demo.stage, "rejected")) return;
+
+  evidenceAt(25);
+  await marketplace.reject(REQUESTER, assignment.id, {
+    reason: en("Part of the job is not finished as described, please redo it."),
+    photos: [PLACEHOLDER_PNG],
+  });
+  if (!reaches(demo.stage, "disputed")) return;
+
+  evidenceAt(15);
+  await marketplace.submitCompletionEvidence(worker, assignment.id, {
+    photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
+    note: en("Redone as requested."),
+  });
+  evidenceAt(10);
+  await marketplace.reject(REQUESTER, assignment.id, {
+    reason: en("Still not right after the redo."),
+    photos: [PLACEHOLDER_PNG],
+  });
+}
