@@ -26,4 +26,4 @@ Preconditions:
 
 - The welcome markup has no `h1`. The document title is the stable heading.
 - The HTML entity in the curl body is `What&#x27;s next?`. Chrome's inner text is `What's next?`.
-- `open` clears cookies. A snapshot that already says `开发首页` means this was not a fresh target.
+- `open` clears cookies, so the home snapshot never inherits a session or language from an earlier drive.
