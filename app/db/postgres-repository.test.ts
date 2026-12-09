@@ -11,6 +11,7 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
+import { PRESET_CATEGORIES } from "../core/category";
 import { createOtpService } from "../auth/otp-service";
 import type { NewLedgerEntry } from "../core/ledger";
 import {
@@ -74,7 +75,7 @@ describePg("迁移", () => {
     await runMigrations(pool);
   });
 
-  it("建出 Marketplace Core 与账号的七张表", async () => {
+  it("建出 Marketplace Core 与账号的八张表", async () => {
     const result = await pool.query<{ table_name: string }>(
       "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
     );
@@ -82,6 +83,7 @@ describePg("迁移", () => {
     expect(names).toEqual(
       expect.arrayContaining([
         "jobs",
+        "categories",
         "assignments",
         "ledger_entries",
         "payouts",
@@ -140,6 +142,31 @@ describePg("PostgresRepository 契约", () => {
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
+});
+
+// 预置 Category 由迁移写入（#173）：只跑迁移后 15 行就在库里，
+// 参数与代码常量 PRESET_CATEGORIES 完全一致。categories 不进
+// truncateAll，契约用例残留的 test- 行用 id 过滤掉。
+describePg("categories 预置（迁移写入）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移后 listCategories 的预置 15 行等于 PRESET_CATEGORIES（按 sortOrder 升序）", async () => {
+    const repo = new PostgresRepository(pool);
+    const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
+    const presets = (await repo.listCategories()).filter((c) =>
+      presetIds.has(c.id),
+    );
+    expect(presets).toEqual([...PRESET_CATEGORIES]);
+  });
 });
 
 describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {

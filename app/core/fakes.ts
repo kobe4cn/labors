@@ -1,10 +1,13 @@
 import type { Lang } from "../i18n";
+import { PRESET_CATEGORIES } from "./category";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { PhoneAlreadyRegisteredError } from "./ports";
 import type {
   Assignment,
   AssignmentPrecondition,
+  Category,
+  CategorySnapshot,
   Clock,
   Job,
   NewJob,
@@ -58,6 +61,17 @@ export class FakeClock implements Clock {
   }
 }
 
+/** Category 的嵌套结构（费率、Price Guide）也要复制，防止外部改到存储。 */
+function copyCategory(category: Category): Category {
+  return {
+    ...category,
+    serviceFeeRate: { ...category.serviceFeeRate },
+    ...(category.priceGuide === undefined
+      ? {}
+      : { priceGuide: { ...category.priceGuide } }),
+  };
+}
+
 /** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
 function copyJob(job: Job): Job {
   return {
@@ -68,7 +82,26 @@ function copyJob(job: Job): Job {
       end: new Date(job.timeWindow.end),
     },
     publishedAt: new Date(job.publishedAt),
+    ...(job.category === undefined
+      ? {}
+      : { category: copyCategorySnapshot(job.category) }),
   };
+}
+
+/** 同上：Job 里的 Category 参数快照深拷贝。 */
+function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
+  const copy: CategorySnapshot = {
+    categoryId: snapshot.categoryId,
+    callOutFee: snapshot.callOutFee,
+    minPhotos: snapshot.minPhotos,
+    warrantyDays: snapshot.warrantyDays,
+    serviceFeeRate: { ...snapshot.serviceFeeRate },
+    evidenceType: snapshot.evidenceType,
+  };
+  if (snapshot.priceGuide !== undefined) {
+    copy.priceGuide = { ...snapshot.priceGuide };
+  }
+  return copy;
 }
 
 function copyAssignment(assignment: Assignment): Assignment {
@@ -135,6 +168,13 @@ function copyOtpChallenge(challenge: OtpChallenge): OtpChallenge {
 /** 全内存 Repository：保存顺序即列表顺序。 */
 export class InMemoryRepository implements Repository {
   private readonly jobs = new Map<string, Job>();
+  /**
+   * 构造时装入预置 Category 的副本：与迁移后的 PostgreSQL 状态一致，
+   * 业务测试不用先 seed 就能读预置（reset 也不清，预置是长期数据）。
+   */
+  private readonly categories = new Map<string, Category>(
+    PRESET_CATEGORIES.map((category) => [category.id, copyCategory(category)]),
+  );
   private readonly assignments: Assignment[] = [];
   private readonly ledger: LedgerEntry[] = [];
   private readonly payouts: Payout[] = [];
@@ -160,6 +200,25 @@ export class InMemoryRepository implements Repository {
 
   async listJobs(): Promise<Job[]> {
     return [...this.jobs.values()].map(copyJob);
+  }
+
+  async listCategories(): Promise<Category[]> {
+    // 按 sortOrder 升序（对齐 PG 的 ORDER BY sort_order）；
+    // 并发 / 乱序写入也不影响列表顺序。
+    return [...this.categories.values()]
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map(copyCategory);
+  }
+
+  async getCategory(id: string): Promise<Category | undefined> {
+    const category = this.categories.get(id);
+    return category === undefined ? undefined : copyCategory(category);
+  }
+
+  async saveCategory(category: Category): Promise<Category> {
+    const stored = copyCategory(category);
+    this.categories.set(category.id, stored);
+    return copyCategory(stored);
   }
 
   async updateJob(job: Job): Promise<Job> {

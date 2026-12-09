@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+
+import type { Category } from "./ports";
+import {
+  DEFAULT_SERVICE_FEE_RATE,
+  PRESET_CATEGORIES,
+  serviceFeeFor,
+  snapshotOf,
+} from "./category";
+
+/**
+ * Category 预置与 Service Fee 费率的纯函数（#173）：
+ * 参数表与票面一致——质保期 / 证据类型 / Call-out Fee 分档，
+ * 没有 Retention 比例（ADR 0004）。
+ */
+
+/** 票面的 15 个预置：id 顺序与分档参数（质保期、证据类型、Call-out Fee）。 */
+const EXPECTED_PRESETS: ReadonlyArray<{
+  id: string;
+  warrantyDays: number;
+  evidenceType: Category["evidenceType"];
+  callOutFee: number;
+}> = [
+  { id: "delivery", warrantyDays: 0, evidenceType: "pickup-delivery", callOutFee: 4_000 },
+  { id: "moving", warrantyDays: 7, evidenceType: "pickup-delivery", callOutFee: 4_000 },
+  { id: "rubbish-removal", warrantyDays: 0, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "house-cleaning", warrantyDays: 7, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "end-of-tenancy-cleaning", warrantyDays: 7, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "carpet-cleaning", warrantyDays: 7, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "exterior-washing", warrantyDays: 7, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "gardening", warrantyDays: 7, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "general-repair", warrantyDays: 30, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "assembly-install", warrantyDays: 30, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "painting", warrantyDays: 30, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "locksmith", warrantyDays: 30, evidenceType: "before-after", callOutFee: 4_000 },
+  { id: "plumbing", warrantyDays: 90, evidenceType: "before-after", callOutFee: 8_000 },
+  { id: "electrical", warrantyDays: 90, evidenceType: "before-after", callOutFee: 8_000 },
+  { id: "gasfitting", warrantyDays: 90, evidenceType: "before-after", callOutFee: 8_000 },
+];
+
+describe("serviceFeeFor", () => {
+  it("$100（10000 分）按 5% + $0.30 算出 530 分", () => {
+    expect(serviceFeeFor(10_000, { bps: 500, fixed: 30 })).toBe(530);
+  });
+
+  it("四舍五入边界：10 分 × 5% = 0.5 分进位成 1 分，再加固定额", () => {
+    expect(serviceFeeFor(10, { bps: 500, fixed: 30 })).toBe(31);
+  });
+
+  it("不足半分舍去：6 分 × 5% = 0.3 分舍成 0，只剩固定额", () => {
+    expect(serviceFeeFor(6, { bps: 500, fixed: 30 })).toBe(30);
+  });
+
+  it("价格为 0 时只收固定额", () => {
+    expect(serviceFeeFor(0, { bps: 500, fixed: 30 })).toBe(30);
+  });
+
+  it("拒绝非整数与负数价格（assertCents）", () => {
+    expect(() => serviceFeeFor(10.5, { bps: 500, fixed: 30 })).toThrow(
+      /integer/,
+    );
+    expect(() => serviceFeeFor(-1, { bps: 500, fixed: 30 })).toThrow(/>= 0/);
+  });
+});
+
+describe("PRESET_CATEGORIES", () => {
+  it("共 15 个、id 唯一、顺序与 sortOrder 与票面一致", () => {
+    expect(PRESET_CATEGORIES).toHaveLength(15);
+    const ids = PRESET_CATEGORIES.map((c) => c.id);
+    expect(new Set(ids).size).toBe(15);
+    expect(ids).toEqual(EXPECTED_PRESETS.map((p) => p.id));
+    expect(PRESET_CATEGORIES.map((c) => c.sortOrder)).toEqual(
+      Array.from({ length: 15 }, (_, i) => i + 1),
+    );
+  });
+
+  it("每个预置的参数与票面分档一致：质保期、证据类型、Call-out Fee；最少照片 2；全部启用", () => {
+    for (const [index, preset] of PRESET_CATEGORIES.entries()) {
+      const expected = EXPECTED_PRESETS[index];
+      if (expected === undefined) {
+        throw new Error("预置数量超出预期");
+      }
+      expect(preset.warrantyDays, preset.id).toBe(expected.warrantyDays);
+      expect(preset.evidenceType, preset.id).toBe(expected.evidenceType);
+      expect(preset.callOutFee, preset.id).toBe(expected.callOutFee);
+      expect(preset.minPhotos, preset.id).toBe(2);
+      expect(preset.active, preset.id).toBe(true);
+    }
+  });
+
+  it("Service Fee 费率统一为初始 5% + $0.30；Price Guide 区间为空（没有该键）", () => {
+    for (const preset of PRESET_CATEGORIES) {
+      expect(preset.serviceFeeRate, preset.id).toEqual(DEFAULT_SERVICE_FEE_RATE);
+      expect(preset).not.toHaveProperty("priceGuide");
+    }
+  });
+
+  it("没有 Retention 比例（ADR 0004）：字段只有 Category 的九个键", () => {
+    const allowedKeys = new Set([
+      "id",
+      "sortOrder",
+      "callOutFee",
+      "minPhotos",
+      "priceGuide",
+      "warrantyDays",
+      "serviceFeeRate",
+      "evidenceType",
+      "active",
+    ]);
+    for (const preset of PRESET_CATEGORIES) {
+      for (const key of Object.keys(preset)) {
+        expect(allowedKeys.has(key), `${preset.id} 多了字段 ${key}`).toBe(true);
+      }
+    }
+  });
+});
+
+describe("snapshotOf", () => {
+  const category: Category = {
+    id: "test-plumbing",
+    sortOrder: 99,
+    callOutFee: 8_000,
+    minPhotos: 2,
+    priceGuide: { min: 15_000, max: 60_000 },
+    warrantyDays: 90,
+    serviceFeeRate: { bps: 500, fixed: 30 },
+    evidenceType: "before-after",
+    active: true,
+  };
+
+  it("带 categoryId 的参数快照：不含 id / sortOrder / active", () => {
+    expect(snapshotOf(category)).toEqual({
+      categoryId: "test-plumbing",
+      callOutFee: 8_000,
+      minPhotos: 2,
+      priceGuide: { min: 15_000, max: 60_000 },
+      warrantyDays: 90,
+      serviceFeeRate: { bps: 500, fixed: 30 },
+      evidenceType: "before-after",
+    });
+  });
+
+  it("没有 Price Guide 的 Category 快照里也没有该键", () => {
+    const { priceGuide: _ignored, ...withoutGuide } = category;
+    expect(snapshotOf(withoutGuide)).not.toHaveProperty("priceGuide");
+  });
+
+  it("返回深拷贝：改快照不影响原 Category", () => {
+    const snapshot = snapshotOf(category);
+    snapshot.serviceFeeRate.bps = 9_999;
+    if (snapshot.priceGuide !== undefined) {
+      snapshot.priceGuide.min = 1;
+    }
+    expect(category.serviceFeeRate.bps).toBe(500);
+    expect(category.priceGuide?.min).toBe(15_000);
+  });
+});

@@ -7,6 +7,7 @@ import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type {
   Assignment,
   AssignmentPrecondition,
+  Category,
   CompletionEvidence,
   Job,
   NewJob,
@@ -42,6 +43,7 @@ type Db = NodePgDatabase<typeof schema>;
 const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
 
 type JobRow = typeof schema.jobs.$inferSelect;
+type CategoryRow = typeof schema.categories.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
 type PayoutRow = typeof schema.payouts.$inferSelect;
@@ -64,7 +66,30 @@ function jobFromRow(row: JobRow): Job {
   if (row.addressSuburb !== null) job.addressSuburb = row.addressSuburb;
   if (row.addressCity !== null) job.addressCity = row.addressCity;
   if (row.addressPostcode !== null) job.addressPostcode = row.addressPostcode;
+  // Category 参数快照（#173）没有 Date 字段，jsonb 读回不用做类型转换。
+  if (row.categorySnapshot !== null) job.category = row.categorySnapshot;
   return job;
+}
+
+/**
+ * categories 行到 Category 的映射：费率从 fee_bps / fee_fixed 两列拼回
+ * 结构；Price Guide 两列同 NULL 时不放键（同 jobFromRow 的约定）。
+ */
+function categoryFromRow(row: CategoryRow): Category {
+  const category: Category = {
+    id: row.id,
+    sortOrder: row.sortOrder,
+    callOutFee: row.callOutFee,
+    minPhotos: row.minPhotos,
+    warrantyDays: row.warrantyDays,
+    serviceFeeRate: { bps: row.feeBps, fixed: row.feeFixed },
+    evidenceType: row.evidenceType,
+    active: row.active,
+  };
+  if (row.priceGuideMin !== null && row.priceGuideMax !== null) {
+    category.priceGuide = { min: row.priceGuideMin, max: row.priceGuideMax };
+  }
+  return category;
 }
 
 function assignmentFromRow(row: AssignmentRow): Assignment {
@@ -211,6 +236,8 @@ export class PostgresRepository implements Repository {
         addressSuburb: job.addressSuburb ?? null,
         addressCity: job.addressCity ?? null,
         addressPostcode: job.addressPostcode ?? null,
+        categoryId: job.category?.categoryId ?? null,
+        categorySnapshot: job.category ?? null,
       })
       .returning();
     return jobFromRow(rows[0]);
@@ -230,6 +257,45 @@ export class PostgresRepository implements Repository {
     return rows.map(jobFromRow);
   }
 
+  async listCategories(): Promise<Category[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.categories)
+      .orderBy(schema.categories.sortOrder);
+    return rows.map(categoryFromRow);
+  }
+
+  async getCategory(id: string): Promise<Category | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.categories)
+      .where(eq(schema.categories.id, id));
+    return rows.length === 0 ? undefined : categoryFromRow(rows[0]);
+  }
+
+  async saveCategory(category: Category): Promise<Category> {
+    // 按 id upsert（同 saveOtpChallenge 的写法）：新增或整体覆盖。
+    const values = {
+      id: category.id,
+      sortOrder: category.sortOrder,
+      callOutFee: category.callOutFee,
+      minPhotos: category.minPhotos,
+      priceGuideMin: category.priceGuide?.min ?? null,
+      priceGuideMax: category.priceGuide?.max ?? null,
+      warrantyDays: category.warrantyDays,
+      feeBps: category.serviceFeeRate.bps,
+      feeFixed: category.serviceFeeRate.fixed,
+      evidenceType: category.evidenceType,
+      active: category.active,
+    };
+    const rows = await this.db
+      .insert(schema.categories)
+      .values(values)
+      .onConflictDoUpdate({ target: schema.categories.id, set: values })
+      .returning();
+    return categoryFromRow(rows[0]);
+  }
+
   async updateJob(job: Job): Promise<Job> {
     const rows = await this.db
       .update(schema.jobs)
@@ -246,6 +312,8 @@ export class PostgresRepository implements Repository {
         addressSuburb: job.addressSuburb ?? null,
         addressCity: job.addressCity ?? null,
         addressPostcode: job.addressPostcode ?? null,
+        categoryId: job.category?.categoryId ?? null,
+        categorySnapshot: job.category ?? null,
       })
       .where(eq(schema.jobs.id, job.id))
       .returning();
