@@ -372,6 +372,69 @@ describe("跨站防护（Origin / Referer 校验）", () => {
   });
 });
 
+describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
+  // 生产用 react-router-serve 只监听 HTTP，request.url 是 http://<Host>，
+  // 浏览器发来的 Origin 却是 https://<Host>；站点来源以 APP_ORIGIN 为准。
+  function postHttp<T>(path: string, body: URLSearchParams, headers: Record<string, string>): T {
+    return {
+      request: new Request(`http://app.example.com${path}`, { method: "POST", body, headers }),
+      params: {},
+      context: {},
+    } as T;
+  }
+
+  it("Origin 与 APP_ORIGIN 一致：login 照常发短信、verify 写 cookie，logout 清 cookie", async () => {
+    vi.stubEnv("APP_ORIGIN", "https://app.example.com");
+    const { login, logout } = await loadRoutes();
+    await state.repo!.createUser({ id: "worker-1", phone: "+64210000002", role: "worker" });
+    const origin = { Origin: "https://app.example.com" };
+
+    const requested = dataOf(
+      await login.action(
+        postHttp<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE }), origin),
+      ),
+    );
+    expect(requested.data).toEqual({ step: "code", phone: WORKER_PHONE });
+    expect(state.sms!.sent).toHaveLength(1);
+
+    const verified = (await login.action(
+      postHttp<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "verify", phone: WORKER_PHONE, code: lastCode(state.sms!) }),
+        origin,
+      ),
+    )) as Response;
+    expect(verified.status).toBe(302);
+    const setCookie = verified.headers.get("Set-Cookie")!;
+    expect(setCookie).toContain("labors_session=");
+
+    const loggedOut = (await logout.action(
+      postHttp<LogoutRoute.ActionArgs>("/logout", new URLSearchParams(), { ...origin, Cookie: setCookie }),
+    )) as Response;
+    expect(loggedOut.status).toBe(302);
+    expect(loggedOut.headers.get("Set-Cookie")).toContain("labors_session=;");
+  });
+
+  it("同样设置下跨站 Origin 仍 403：不发短信、没有 Set-Cookie", async () => {
+    vi.stubEnv("APP_ORIGIN", "https://app.example.com");
+    const { login, logout } = await loadRoutes();
+    const evil = { Origin: "https://evil.example" };
+
+    const result = (await login.action(
+      postHttp<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE }), evil),
+    )) as Response;
+    expect(result.status).toBe(403);
+    expect(result.headers.get("Set-Cookie")).toBeNull();
+    expect(state.sms!.sent).toEqual([]);
+
+    const rejected = (await logout.action(
+      postHttp<LogoutRoute.ActionArgs>("/logout", new URLSearchParams(), evil),
+    )) as Response;
+    expect(rejected.status).toBe(403);
+    expect(rejected.headers.get("Set-Cookie")).toBeNull();
+  });
+});
+
 describe("/logout action", () => {
   it("清掉会话并 302 跳 /login", async () => {
     const { login, logout, getCurrentUser } = await loadRoutes();

@@ -72,6 +72,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 4. 查错：`grep -n -i error /tmp/dev.log`。
 - 项目还没有 Playwright 测试的目录和依赖：不要为了沉淀 Browser check 自行加 `@playwright/test`；把验收步骤和结果写进 PR 说明。已决定在 #5 合并后单独开票引入 `@playwright/test`：测试放 `e2e/`，用 `npm run e2e` 单跑，再接进门槛。
 - 生产环境必须设置 `SESSION_SECRET`（登录会话的签名密钥，见 `.env.example`），否则启动登录流程时会直接报错；开发环境没有它时回退到开发密钥。
+- 生产环境还必须设置 `APP_ORIGIN`（站点公网来源，形如 `https://host`，不带路径、查询或 userinfo，见 `.env.example`）：运行时 `/login`、`/logout` 的跨站校验以它为本站来源（服务跑在反向代理后面，`request.url` 是 http），没设或格式不对直接报错；构建时它的 host 写进 `react-router.config.ts` 的 `allowedActionOrigins`，所以 `npm run build` 时也要设同一个值（镜像用 `docker build --build-arg APP_ORIGIN=https://host`）。开发环境没设时回退到 `request.url` 的来源。
 
 ## 人工验收
 
