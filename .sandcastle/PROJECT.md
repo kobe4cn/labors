@@ -39,6 +39,17 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
 - 沙箱网络是 internal，连不到宿主机上的 Apple container。门槛里需要 PostgreSQL 的测试连 sandpipe `isolation.services` 提供的库（Podman 里的共享容器，每张票独立的库，连接串在 `DATABASE_URL`）；其他外部服务（对象存储、短信、支付）在门槛里用 fake 或本地磁盘，不能依赖宿主机上的中间件。业务规则测试照旧用内存 fake。
 
+## 安全与部署约定
+
+这一节的规则票面上不一定写，但每张票都要遵守；审核时把违反这一节的问题当阻断，不当「以后再说」。
+
+- **部署方式**：生产环境跑 `react-router-serve`（只监听 HTTP），HTTPS 在前面的反向代理终止。因此服务端看到的 `request.url` 永远是 `http://...`，不能拿它当本站来源；也不要读 `X-Forwarded-*` 头或开 trust proxy（可被伪造）。本站的规范来源用环境变量 `APP_ORIGIN`（形如 `https://host`，不带路径）：生产环境必须设置且格式合法，否则抛错；开发和测试里没设时回退到 `new URL(request.url).origin`。公网 host 同时要加进 `react-router.config.ts` 的 `allowedActionOrigins`，否则框架自己的 CSRF 检查会先返回 400。
+- **改状态的 POST 要校验同源**：登录、登出以及之后所有会写数据、发短信、动钱的 action，开头用共用的同源检查（比 Origin，没有 Origin 时比 Referer，与 `APP_ORIGIN` 对照），跨站返回 403，且不能产生副作用（不发短信、不写或清 cookie、不写库）。不要以为 SameSite=Lax 能挡住跨站 POST 的副作用。
+- **判断生产环境只用 `isProduction()`**（`import.meta.env.PROD` 或 `NODE_ENV=production`，调用时再读，不在模块加载时读）。不要各处自己写 `process.env.NODE_ENV === ...`。
+- **生产环境缺配置就失败**：密钥（如 `SESSION_SECRET`）、`APP_ORIGIN`、外部服务凭据在生产环境缺失或等于开发回退值时直接抛错，不能静默回退。开发用的替身（打印短信的 ConsoleSmsSender、fake 存储等）在生产环境调用时要抛错，不能把验证码、个人信息打进日志。
+- **新增环境变量**写进 `.env.example`，并注明生产环境是否必填。
+- **验证要覆盖生产模式**：动了认证、会话、CSRF、环境判断的票，除了单元测试，还要用 `npm run build` 后 `NODE_ENV=production npx react-router-serve ./build/server/index.js` 起服务，带 `Host`、`X-Forwarded-Proto: https`、`Origin: https://<host>` 等反向代理场景下的请求头，用 curl 验证正常请求能通过、跨站请求被拒，并把命令和结果写进 PR。
+
 ## 领域与文档
 
 - 动手前读 `GLOSSARY.md`，再读和改动相关的 ADR（`docs/adr/0001`–`0005`，没有索引文件，按文件名挑）。注意 ADR 0002 的 Retention 部分已被 ADR 0004 取代。
