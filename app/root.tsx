@@ -98,22 +98,25 @@ export default function App() {
   return <Outlet />;
 }
 
-// 全局错误页（错误页本地化 1/2，issue 154）：按状态码分三类——403 没有权限、404 页面不存在、其余
-// （含 500 和抛出的未知错误）统一「出错了请稍后再试」。文案只走字典，不透传
+// 全局错误页（错误页本地化 1/2，issue 154）：按状态码分四类——403 没有权限、
+// 404 页面不存在、其余 4xx（405 等，GET /logout 就是 405）「无法处理这个请求」、
+// 5xx 与抛出的未知错误统一「出错了请稍后再试」。文案只走字典，不透传
 // statusText / error.message（requireRole 抛的 data(null, { status }) 本就没有
 // statusText）；堆栈只在 DEV 且是 Error 实例时显示。「回到首页」本票先链 /，
 // 指向各角色首页在后续子票。
-type ErrorKind = "403" | "404" | "500";
+type ErrorKind = "403" | "404" | "4xx" | "500";
 
 const ERROR_COPY: Record<ErrorKind, { title: MessageKey; body: MessageKey }> = {
   "403": { title: "error.403.title", body: "error.403.body" },
   "404": { title: "error.404.title", body: "error.404.body" },
+  "4xx": { title: "error.4xx.title", body: "error.4xx.body" },
   "500": { title: "error.500.title", body: "error.500.body" },
 };
 
 const ERROR_ICON: Record<ErrorKind, IconComponent> = {
   "403": XCircle,
   "404": Globe,
+  "4xx": AlertTriangle,
   "500": AlertTriangle,
 };
 
@@ -124,6 +127,9 @@ function errorKind(status: number): ErrorKind {
   if (status === 404) {
     return "404";
   }
+  if (status >= 400 && status < 500) {
+    return "4xx";
+  }
   return "500";
 }
 
@@ -131,8 +137,8 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   // root loader 自己失败时（数据库不可用等）拿不到语言，回落英文，不能抛。
   const lang = useRouteLoaderData<typeof loader>("root")?.lang ?? "en";
 
-  // 非错误响应的未知错误没有状态码，按 500；其他状态码（401、502……）数字
-  // 照实显示，文案归入 500 一类。
+  // 非错误响应的未知错误没有状态码，按 500；其他状态码（405、502……）数字
+  // 照实显示，文案按上面的四类归类。
   const status = isRouteErrorResponse(error) ? error.status : 500;
   const kind = errorKind(status);
   const { title, body } = ERROR_COPY[kind];

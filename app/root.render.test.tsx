@@ -1,5 +1,6 @@
-// 全局 ErrorBoundary 渲染测试（#154）：403 / 404 / 500 三类正式错误页，
-// 文案来自字典（en / zh-CN），root loader 数据取不到时回落英文；开发模式
+// 全局 ErrorBoundary 渲染测试（#154）：403 / 404 / 其余 4xx（405 等）/
+// 500 四类正式错误页，文案来自字典（en / zh-CN），root loader 数据取不到时
+// 回落英文；开发模式
 // 显示堆栈、生产模式不泄露 error.message 与 stack。写法照
 // app/routes/requester.jobs.render.test.tsx（createRoutesStub + hydrationData）。
 // root.tsx import 了 lang.server 等 server 模块，直接加载即可（参照 dev.ui.test.tsx）。
@@ -73,6 +74,41 @@ describe("ErrorBoundary：403 / 404 / 500 三类文案（en）", () => {
 
     expect(html).toContain("Something went wrong");
     expect(html).toContain("500");
+  });
+});
+
+describe("ErrorBoundary：404 以外的 4xx（405 等）通用文案", () => {
+  it("405：英文通用文案与状态码，不透传 statusText", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(405, "Method Not Allowed", null),
+      "en",
+    );
+
+    expect(html).toContain("Can&#x27;t process this request");
+    expect(html).toContain("405");
+    expect(html).toContain('href="/"');
+    expect(html).not.toContain("Method Not Allowed");
+  });
+
+  it("405：中文通用文案与状态码", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(405, "", null),
+      "zh-CN",
+    );
+
+    expect(html).toContain("无法处理这个请求");
+    expect(html).toContain("405");
+    expect(html).toContain("回到首页");
+  });
+
+  it("502 仍归 500 一类（服务端问题）", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(502, "", null),
+      "en",
+    );
+
+    expect(html).toContain("Something went wrong");
+    expect(html).toContain("502");
   });
 });
 
