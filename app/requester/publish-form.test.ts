@@ -82,6 +82,7 @@ describe("parsePublishForm：字段错误", () => {
     const form = validForm();
     form.set("price", "-5");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.price).toBe("invalidPrice");
     }
@@ -91,6 +92,7 @@ describe("parsePublishForm：字段错误", () => {
     const form = validForm();
     form.set("date", "2027/01/15");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.date).toBe("invalidDate");
     }
@@ -100,6 +102,7 @@ describe("parsePublishForm：字段错误", () => {
     const form = validForm();
     form.set("date", "2027-02-30");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.date).toBe("invalidDate");
     }
@@ -111,6 +114,7 @@ describe("parsePublishForm：字段错误", () => {
     form.set("start", "02:30");
     form.set("end", "04:30");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.start).toBe("invalidTime");
       expect(result.errors.end).toBeUndefined();
@@ -121,6 +125,7 @@ describe("parsePublishForm：字段错误", () => {
     const form = validForm();
     form.set("end", "9am");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.end).toBe("invalidTime");
     }
@@ -131,6 +136,7 @@ describe("parsePublishForm：字段错误", () => {
     form.set("title", "");
     form.set("price", "x");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.title).toBe("required");
       expect(result.errors.price).toBe("invalidPrice");
@@ -174,6 +180,7 @@ describe("parsePublishForm：失败时 values 回填", () => {
     form.set("title", "");
     form.set("price", "abc");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.values).toEqual({
         title: "",
@@ -213,6 +220,7 @@ describe("parsePublishForm：控制字符（#168 打回 2，扣款前拒绝）",
       const form = validForm();
       form.set("title", value);
       const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.errors.title).toBe("required");
       }
@@ -256,6 +264,7 @@ describe("parsePublishForm：控制字符（#168 打回 2，扣款前拒绝）",
     const form = validForm();
     form.set("description", "\t\n");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.description).toBe("required");
     }
@@ -265,6 +274,7 @@ describe("parsePublishForm：控制字符（#168 打回 2，扣款前拒绝）",
     const form = validForm();
     form.set("description", "Mow the lawn.\n  Trim the edges.\r\nDone.");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
     if (result.ok) {
       // 内部换行与缩进原样入库（trim 只去首尾；浏览器 textarea 本身会把
       // CRLF 归一成 LF，这里不做二次加工）。
@@ -285,6 +295,7 @@ describe("parsePublishForm：金额精度与上限（#168 打回 1）", () => {
     const form = validForm();
     form.set("price", price);
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.price).toBe("invalidPrice");
       expect(result.values.price).toBe(price);
@@ -295,6 +306,7 @@ describe("parsePublishForm：金额精度与上限（#168 打回 1）", () => {
     const form = validForm();
     form.set("price", "1000000");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.input.price).toBe(MAX_JOB_PRICE_CENTS);
     }
@@ -304,6 +316,7 @@ describe("parsePublishForm：金额精度与上限（#168 打回 1）", () => {
     const form = validForm();
     form.set("price", "1000000.01");
     const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.errors.price).toBe("priceTooHigh");
       expect(result.values.price).toBe("1000000.01");
