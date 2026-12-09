@@ -332,10 +332,10 @@ async function checkAddressLeak(port: number): Promise<void> {
     // 环境抛错，固定 id / 手机号也会撞上库里已有数据。
     await runMigrations(pool);
     const repo = new PostgresRepository(pool);
-    const workerPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
-    const requester = await repo.createUser({ phone: workerPhone(), role: "requester" });
-    const workerA = await repo.createUser({ phone: workerPhone(), role: "worker" });
-    const workerB = await repo.createUser({ phone: workerPhone(), role: "worker" });
+    const randomPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+    const requester = await repo.createUser({ phone: randomPhone(), role: "requester" });
+    const workerA = await repo.createUser({ phone: randomPhone(), role: "worker" });
+    const workerB = await repo.createUser({ phone: randomPhone(), role: "worker" });
 
     // 生产构建下页面发码会 500（ConsoleSmsSender），发布页 action 也 503，
     // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）。
