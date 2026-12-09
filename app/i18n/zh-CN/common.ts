@@ -1,8 +1,8 @@
-// 简体中文字典，与 en/common.ts 的键集合一致（类型 Record<MessageKey, string> 强制齐全）。
-// 译名按 #39 上 sandcastle:decided 评论的统一译名表。
-import type { MessageKey } from "../index";
+// 简体中文字典，与 en/common.ts 的键集合一致（Record<keyof typeof enCommon, string> 强制齐全）。
+// 译名按 #39 上 sandcastle:decided 评论的统一译名表；en 全量键在 index.ts 合并处校验。
+import enCommon from "../en/common";
 
-const zhCN: Record<MessageKey, string> = {
+const zhCN: Record<keyof typeof enCommon, string> = {
   // Dev 切换器
   "common.switcher.user": "用户",
   "common.switcher.lang": "语言",
