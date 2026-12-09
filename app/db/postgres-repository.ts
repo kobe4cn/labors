@@ -118,6 +118,16 @@ function evidenceFromJson(value: CompletionEvidence): CompletionEvidence {
   return { ...value, submittedAt: new Date(value.submittedAt) };
 }
 
+/**
+ * 写入 jsonb 前剥掉 evidence.location：定位按 #40 决定 2-A 存独立可
+ * 空列（由 #166 落库），塞进 jsonb 的话 capturedAt 还会被序列化成
+ * 字符串。
+ */
+function evidenceToJson(value: CompletionEvidence) {
+  const { location: _location, ...rest } = value;
+  return rest;
+}
+
 /** 同上：rejections 里每条的 rejectedAt 读回来是字符串，要转回 Date。 */
 function rejectionsFromJson(value: Rejection[]): Rejection[] {
   return value.map((rejection) => ({
@@ -409,7 +419,9 @@ export class PostgresRepository implements Repository {
         grabbedAt: next.grabbedAt,
         checkedInAt: next.checkedInAt ?? null,
         beforePhotoRef: next.beforePhotoRef ?? null,
-        evidence: next.evidence ?? null,
+        // 定位按 #40 决定 2-A 存独立可空列（#166 落库），不进 evidence jsonb
+        evidence:
+          next.evidence === undefined ? null : evidenceToJson(next.evidence),
         variations: next.variations,
         rejections: next.rejections,
         disputedAt: next.disputedAt ?? null,

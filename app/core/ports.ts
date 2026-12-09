@@ -81,11 +81,25 @@ export interface Variation {
   status: "pending" | "approved" | "rejected";
 }
 
+/**
+ * 浏览器定位（#165）：Check-in 与 Completion Evidence 可选携带的
+ * 设备定位，存纬度、经度（4 位小数）、精度（米）与采集时间
+ * （#40 人的决定 2-A）。定位是隐私数据：不进日志与报错文案。
+ */
+export interface GeoFix {
+  lat: number;
+  lng: number;
+  accuracyM: number;
+  capturedAt: Date;
+}
+
 /** Worker 提交的完工证据（GLOSSARY：Completion Evidence）。 */
 export interface CompletionEvidence {
   photoRefs: string[];
   note: LocalizedText;
   submittedAt: Date;
+  /** 提交时的浏览器定位（#165）：未提供时无此键。 */
+  location?: GeoFix;
 }
 
 /**
@@ -106,9 +120,11 @@ export interface Assignment {
   requesterId: string;
   status: AssignmentStatus;
   grabbedAt: Date;
-  /** Check-in 时刻与 Before Photo 引用；Check-in 定位是隐私数据，归 #40。 */
+  /** Check-in 时刻与 Before Photo 引用。 */
   checkedInAt?: Date;
   beforePhotoRef?: string;
+  /** Check-in 时的浏览器定位（#165）：隐私数据，未提供时无此键。 */
+  checkInLocation?: GeoFix;
   evidence?: CompletionEvidence;
   /** 本票恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
   variations: Variation[];
