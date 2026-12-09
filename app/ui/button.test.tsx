@@ -102,6 +102,16 @@ describe("Button as=link", () => {
     expect(html).toContain("h-12");
     expect(html).not.toContain("<button");
   });
+
+  it("判别用的 as 不泄漏成 DOM 属性", () => {
+    const html = renderLinkButton(
+      <Button as="link" to="/dev/worker">
+        Worker page
+      </Button>,
+    );
+    expect(html).not.toContain('as="link"');
+    expect(html).not.toContain("as=");
+  });
 });
 
 describe("Button className", () => {

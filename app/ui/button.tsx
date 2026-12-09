@@ -81,6 +81,8 @@ export function Button(props: ButtonProps) {
     // <a> 没有 disabled：用 aria-disabled 表达语义，pointer-events-none 挡鼠标，
     // 键盘 Enter 仍会导航，所以再拦截默认行为。
     const {
+      // as 是判别用的 prop，不透传到 <Link>（否则渲染出非法的 <a as="link">）。
+      as,
       variant = "primary",
       size = "md",
       loading = false,
@@ -112,6 +114,8 @@ export function Button(props: ButtonProps) {
   }
 
   const {
+    // as 是判别用的 prop，同样不透传到 <button>。
+    as,
     variant = "primary",
     size = "md",
     loading = false,
