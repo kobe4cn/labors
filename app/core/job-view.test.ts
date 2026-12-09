@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Assignment, Job, User, UserRole } from "./ports";
-import { jobViewFor } from "./job-view";
+import { JOB_FIELD_ACCESS, jobViewFor } from "./job-view";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -21,6 +21,7 @@ const OTHER_REQUESTER = viewer("requester-2", "requester");
 const WORKER = viewer("worker-1", "worker");
 const OTHER_WORKER = viewer("worker-2", "worker");
 
+/** 覆盖 Job 全部 13 个键的 fixture：地址四字段与 category 快照都在。 */
 function jobWithAddress(): Job {
   return {
     id: "job-1",
@@ -35,6 +36,15 @@ function jobWithAddress(): Job {
     addressSuburb: "Ōtāhuhu",
     addressCity: "Auckland",
     addressPostcode: "1062",
+    category: {
+      categoryId: "plumbing",
+      callOutFee: 8_000,
+      minPhotos: 2,
+      priceGuide: { min: 15_000, max: 60_000 },
+      warrantyDays: 90,
+      serviceFeeRate: { bps: 500, fixed: 30 },
+      evidenceType: "before-after",
+    },
   };
 }
 
@@ -81,6 +91,14 @@ const CASES: Array<{
 ];
 
 describe("jobViewFor", () => {
+  it("fixture 覆盖 Job 的全部键，且每个键都在 JOB_FIELD_ACCESS 里分级", () => {
+    // fixture 与分级表两边对齐：给 Job 加新字段（经纬度、联系电话……）时，
+    // 不在 JOB_FIELD_ACCESS 里分级就过不了这条。
+    expect(Object.keys(jobWithAddress()).sort()).toEqual(
+      Object.keys(JOB_FIELD_ACCESS).sort(),
+    );
+  });
+
   it.each(CASES)(
     "$state／$viewerLabel：$full ? 完整地址 : 只剩 Suburb 和城市",
     ({ assignment, viewer, viewerLabel, full }) => {
