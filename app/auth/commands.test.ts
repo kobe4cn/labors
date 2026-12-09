@@ -69,7 +69,7 @@ function publishInput(): PublishJobCommand {
   };
 }
 
-/** 角色不符时应抛 data(null, {status:403})（断言写法同 dev-session.server.test）。 */
+/** 角色不符时应抛 data(null, {status:403})。 */
 async function expectForbidden(label: string, call: () => Promise<unknown>) {
   let caught: unknown;
   try {

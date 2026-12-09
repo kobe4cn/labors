@@ -12,10 +12,7 @@ const appDir = fileURLToPath(new URL("./", import.meta.url));
 
 // 确实不需要同源检查的路由：按相对路径精确匹配（不做前缀匹配，免得新路由被顺带放过）。
 // 新增豁免必须在这里写明理由。
-const SAME_ORIGIN_EXEMPT = new Map<string, string>([
-  // requireDev() 在生产环境返回 404，仅开发用，没有可被跨站触发的副作用。
-  ["routes/dev.session.tsx", "requireDev() 生产 404，仅开发用"],
-]);
+const SAME_ORIGIN_EXEMPT = new Map<string, string>([]);
 
 const ACTION_EXPORT =
   /^\s*export\s+(?:async\s+)?function\s+action\b|^\s*export\s+const\s+action\b/;
