@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # 与沙箱同一镜像；PostgreSQL 测试自己跑迁移（app/db/migrate.ts），
+    # 有 DATABASE_URL 就不会跳过。
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17-trixie
+        env:
+          POSTGRES_USER: labors
+          POSTGRES_PASSWORD: labors
+          POSTGRES_DB: labors_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U labors -d labors_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://labors:labors@localhost:5432/labors_ci
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
