@@ -8,6 +8,7 @@ import type { Route } from "./+types/login";
 import type { OtpService } from "../auth/otp-service";
 import { getOtpService } from "../auth/otp.server";
 import { commitLogin, getCurrentUser } from "../auth/session.server";
+import { rejectCrossSitePost } from "../http.server";
 import { resolveLang, t, type MessageKey } from "../i18n";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -61,6 +62,11 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 export async function action({ request }: Route.ActionArgs) {
+  // 跨站 POST 不能建立会话（login CSRF）：先挡来源，再动 OTP 和 cookie。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    return forbidden;
+  }
   const form = await request.formData();
   const intent = form.get("intent");
   const otp = getOtpService();

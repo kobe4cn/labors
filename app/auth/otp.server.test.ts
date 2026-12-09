@@ -42,4 +42,18 @@ describe("ConsoleSmsSender", () => {
     ).rejects.toThrow("短信服务商尚未接入");
     expect(log).not.toHaveBeenCalled();
   });
+
+  it("NODE_ENV=production（不看构建模式）时同样抛错，不输出验证码", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const code = "654321";
+
+    await expect(
+      new ConsoleSmsSender().sendSms(
+        "+64211234567",
+        `Your Labors verification code is ${code}`,
+      ),
+    ).rejects.toThrow("短信服务商尚未接入");
+    expect(log).not.toHaveBeenCalled();
+  });
 });

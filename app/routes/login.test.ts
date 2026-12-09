@@ -250,6 +250,128 @@ describe("/login loader", () => {
   });
 });
 
+describe("跨站防护（Origin / Referer 校验）", () => {
+  it("跨站 Origin 的 request：403，没有 Set-Cookie，也没有发出短信", async () => {
+    const { login } = await loadRoutes();
+
+    const result = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        { Origin: "https://evil.example" },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(403);
+    expect(result.headers.get("Set-Cookie")).toBeNull();
+    expect(state.sms!.sent).toEqual([]);
+  });
+
+  it("跨站 Origin 的 verify：403，不建立会话", async () => {
+    const { login } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await login.action(
+      postForm<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE })),
+    );
+
+    const result = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+        }),
+        { Origin: "https://evil.example" },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(403);
+    expect(result.headers.get("Set-Cookie")).toBeNull();
+  });
+
+  it("同站 Origin 照常：request 发短信、verify 302 写入会话", async () => {
+    const { login } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+
+    const requested = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE }), {
+          Origin: "http://x",
+        }),
+      ),
+    );
+    expect(requested.data).toEqual({ step: "code", phone: WORKER_PHONE });
+    expect(state.sms!.sent).toHaveLength(1);
+
+    const verified = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+        }),
+        { Origin: "http://x" },
+      ),
+    )) as Response;
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("Set-Cookie")).toContain("labors_session=");
+  });
+
+  it("没有 Origin 时用 Referer 判断：跨站 Referer 的 request 403 且不发短信", async () => {
+    const { login } = await loadRoutes();
+
+    const result = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        { Referer: "https://evil.example/page" },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(403);
+    expect(state.sms!.sent).toEqual([]);
+  });
+
+  it("logout：跨站 Origin 403 且不清 cookie；同站 Origin 照常 302 清掉", async () => {
+    const { logout } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    const rejected = (await logout.action(
+      postForm<LogoutRoute.ActionArgs>("/logout", new URLSearchParams(), {
+        Cookie: setCookie,
+        Origin: "https://evil.example",
+      }),
+    )) as Response;
+    expect(rejected.status).toBe(403);
+    expect(rejected.headers.get("Set-Cookie")).toBeNull();
+
+    const allowed = (await logout.action(
+      postForm<LogoutRoute.ActionArgs>("/logout", new URLSearchParams(), {
+        Cookie: setCookie,
+        Origin: "http://x",
+      }),
+    )) as Response;
+    expect(allowed.status).toBe(302);
+    expect(allowed.headers.get("Set-Cookie")).toContain("labors_session=");
+  });
+});
+
 describe("/logout action", () => {
   it("清掉会话并 302 跳 /login", async () => {
     const { login, logout, getCurrentUser } = await loadRoutes();

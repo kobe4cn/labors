@@ -3,6 +3,7 @@
 // repository.server 用内存 fake 替身（getCurrentUser 要查用户）；
 // 用例各自 vi.resetModules + 动态 import，避免惰性单例跨用例串味。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createCookieSessionStorage } from "react-router";
 
 import { InMemoryRepository } from "../core/fakes";
 import type { User } from "../core/ports";
@@ -37,6 +38,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.useRealTimers();
 });
 
 describe("登录会话 cookie", () => {
@@ -96,5 +98,71 @@ describe("登录会话 cookie", () => {
     const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
 
     expect(setCookie).toContain("Secure");
+  });
+
+  it("NODE_ENV=production（不看构建模式）且未设 SESSION_SECRET 时抛错", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("SESSION_SECRET", undefined);
+    const { commitLogin } = await loadSessionServer();
+
+    await expect(
+      commitLogin(new Request("http://x/login"), "worker-1"),
+    ).rejects.toThrow("SESSION_SECRET");
+  });
+
+  it("生产环境 SESSION_SECRET 等于开发回退值时抛错", async () => {
+    vi.stubEnv("PROD", true);
+    vi.stubEnv("SESSION_SECRET", "labors-dev-session-secret");
+    const { commitLogin } = await loadSessionServer();
+
+    await expect(
+      commitLogin(new Request("http://x/login"), "worker-1"),
+    ).rejects.toThrow("SESSION_SECRET");
+  });
+});
+
+describe("会话过期（服务端检查 exp）", () => {
+  it("签发后 29 天内仍能解析出用户，30 天后同一个 cookie 解析为 undefined", async () => {
+    vi.setSystemTime(new Date("2026-12-09T08:00:00.000Z"));
+    const { commitLogin, getCurrentUser } = await loadSessionServer();
+    const saved = await state.repo!.createUser({ ...WORKER });
+    const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    // 第 29 天：还有效。
+    vi.setSystemTime(new Date("2027-01-07T08:00:00.000Z"));
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toEqual(saved);
+
+    // 30 天 + 2 秒：同一个 cookie 值被服务端拒绝。
+    vi.setSystemTime(new Date("2027-01-08T08:00:02.000Z"));
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toBeUndefined();
+  });
+
+  it("没有 exp 的旧格式 cookie 解析为 undefined", async () => {
+    const { getCurrentUser } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+
+    // 用与 session.server 相同的 cookie 配置（开发回退密钥）手工造一个
+    // 只写 userId 的旧格式会话，签名能通过校验。
+    const storage = createCookieSessionStorage({
+      cookie: {
+        name: "labors_session",
+        httpOnly: true,
+        sameSite: "lax",
+        path: "/",
+        maxAge: 30 * 24 * 60 * 60,
+        secrets: ["labors-dev-session-secret"],
+      },
+    });
+    const session = await storage.getSession();
+    session.set("userId", "worker-1");
+    const setCookie = await storage.commitSession(session);
+
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toBeUndefined();
   });
 });

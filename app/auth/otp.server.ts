@@ -4,16 +4,16 @@
 // 生产环境抛错，绝不把验证码写进日志。
 import type { SmsSender } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
+import { isProduction } from "../env.server";
 import { createOtpService, type OtpService } from "./otp-service";
 import { maskPhone } from "./otp";
 
 export class ConsoleSmsSender implements SmsSender {
   async sendSms(phone: string, message: string): Promise<void> {
-    if (!import.meta.env.PROD) {
-      console.log(`[sms] ${maskPhone(phone)} ${message}`);
-      return;
+    if (isProduction()) {
+      throw new Error("短信服务商尚未接入");
     }
-    throw new Error("短信服务商尚未接入");
+    console.log(`[sms] ${maskPhone(phone)} ${message}`);
   }
 }
 
