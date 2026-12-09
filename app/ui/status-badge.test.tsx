@@ -16,13 +16,14 @@ const TONE_BY_STATUS: Record<BadgeStatus, string> = {
   paidOut: "success",
   cancelled: "destructive",
   rejected: "destructive",
+  disputed: "destructive",
 };
 
 const ALL_STATUSES = Object.keys(TONE_BY_STATUS) as BadgeStatus[];
 
 describe("StatusBadge", () => {
-  it("覆盖全部 8 个状态", () => {
-    expect(ALL_STATUSES).toHaveLength(8);
+  it("覆盖全部 9 个状态", () => {
+    expect(ALL_STATUSES).toHaveLength(9);
   });
 
   for (const status of ALL_STATUSES) {
