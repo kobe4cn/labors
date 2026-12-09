@@ -12,6 +12,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobs.column.status": "状态",
   "requester.jobs.empty.title": "还没有工单",
   "requester.jobs.empty.description": "发布第一单，工人就可以抢单。",
+  "requester.jobDetail.metaTitle": "工单详情 · Labors",
+  "requester.jobDetail.descriptionTitle": "工单描述",
+  "requester.jobDetail.backToList": "返回我的工单",
 };
 
 export default zhCN;
