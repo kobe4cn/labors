@@ -6,7 +6,7 @@ import {
   REWORK_WINDOW_MS,
 } from "./acceptance";
 import { balances } from "./ledger";
-import type { Cents } from "./money";
+import { MAX_JOB_PRICE_CENTS, type Cents } from "./money";
 import {
   FakeClock,
   FakeNotifier,
@@ -128,6 +128,49 @@ describe("publishJob", () => {
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
+  });
+
+  // 单张 Job 价格上限（#168 打回 1）：扣款前拒绝，防止巨额订单跑完
+  // fake 网关才在入库时 500。超限走 Core 抛错，路由层在表单解析时
+  // 先一步映射成 400 字段错误。
+  it("单张 Job 价格超过上限：扣款前拒绝，不写库不记账", async () => {
+    const { repo, payments, marketplace } = setup({
+      serviceFeePolicy: (price) => Math.floor(price * 0.1),
+    });
+
+    await expect(
+      marketplace.publishJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: MAX_JOB_PRICE_CENTS + 1,
+        timeWindow: validTimeWindow(),
+      }),
+    ).rejects.toThrow(/job price/);
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("Job 价格恰好等于上限：照常发布（含边界值本身）", async () => {
+    const { payments, marketplace } = setup({
+      serviceFeePolicy: (price) => Math.floor(price * 0.1),
+    });
+
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: MAX_JOB_PRICE_CENTS,
+      timeWindow: validTimeWindow(),
+    });
+
+    expect(job.status).toBe("open");
+    // 上限 NZ$1,000,000 + 10% Service Fee：一笔收全。
+    expect(payments.charges).toEqual([
+      { requesterId: "r1", amount: 110_000_000 },
+    ]);
   });
 
   it("负数金额被拒", async () => {

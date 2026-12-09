@@ -1,0 +1,347 @@
+// /requester/jobs/new 的 loader / action 契约（#168）：走公开的表单接口，
+// repository.server 与 marketplace.server 都换成内存 fake 组装的替身（两个
+// mock 通过共享的 state 用同一个 Repository + FakeClock 组 Marketplace，
+// 与生产里 commandsFor(user, getServerMarketplace()) 一致）。写法照
+// app/routes/requester.jobs.$jobId.test.ts 与 app/routes/login.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/requester.jobs.new";
+import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+  clock: undefined as FakeClock | undefined,
+  // 网关提到共享 state：断言「生产配置下不扣款」要读 charges（打回 3）。
+  gateway: undefined as FakePaymentGateway | undefined,
+  production: false,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+vi.mock("../core/marketplace.server", async () => {
+  const { createMarketplace } = await import("../core/marketplace");
+  const {
+    FakeClock,
+    FakeNotifier,
+    FakePaymentGateway,
+    FakeSmsSender,
+    FakeTranslator,
+    InMemoryPhotoStore,
+    InMemoryRepository,
+  } = await import("../core/fakes");
+  const { PLACEHOLDER_SERVICE_FEE_POLICY } = await import("../core/service-fee");
+  return {
+    getServerMarketplace: () =>
+      createMarketplace({
+        clock: (state.clock ??= new FakeClock(new Date("2027-01-10T08:00:00.000Z"))),
+        repo: (state.repo ??= new InMemoryRepository()),
+        payments: (state.gateway ??= new FakePaymentGateway()),
+        notifier: new FakeNotifier(),
+        translator: new FakeTranslator(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+        serviceFeePolicy: PLACEHOLDER_SERVICE_FEE_POLICY,
+      }),
+    // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
+    isPaymentGatewayAvailable: () => !state.production,
+  };
+});
+
+async function loadRoutes() {
+  vi.resetModules();
+  const route = await import("./requester.jobs.new");
+  const { commitLogin } = await import("../auth/session.server");
+  return { route, commitLogin };
+}
+
+function actionArgs(
+  body: FormData,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request("http://x/requester/jobs/new", {
+      method: "post",
+      body,
+      headers: { Origin: "http://x", ...headers },
+    }),
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 一份能发布的表单：2027-01-15 09:00–11:00 NZDT。 */
+function validForm(): FormData {
+  const form = new FormData();
+  form.set("title", "Garden tidy-up");
+  form.set("description", "Mow the lawn.");
+  form.set("price", "150");
+  form.set("date", "2027-01-15");
+  form.set("start", "09:00");
+  form.set("end", "11:00");
+  return form;
+}
+
+/** loader 抛出的重定向 / 403 捕下来，返回抛出的值。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+  state.clock = new FakeClock(new Date("2027-01-10T08:00:00.000Z"));
+  state.gateway = new FakePaymentGateway();
+  state.production = false;
+});
+
+describe("/requester/jobs/new action：主路径", () => {
+  it("requester-1 提交合法表单：302 到 /requester/jobs/<id>，账本有 to: FEE 条目", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const response = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const location = response.headers.get("Location") ?? "";
+    const jobId = location.split("/").pop();
+    expect(location).toBe(`/requester/jobs/${jobId}`);
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.title).toBe("Garden tidy-up");
+    expect(job?.price).toBe(15000);
+    // 发布即收 Service Fee（占位费率 10%）：15000 → 1500（ADR 0004）。
+    const fee = (await state.repo!.listLedgerEntries()).find(
+      (entry) => entry.to === "FEE",
+    );
+    expect(fee?.amount).toBe(1500);
+    expect(fee?.jobId).toBe(jobId);
+  });
+
+  it("表单解析失败：400，返回 errors 与 values（重填用），不写库", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const form = validForm();
+    form.set("price", "abc");
+
+    // data() 的返回是 DataWithResponseInit（data + init），不是 Response
+    //（写法同 app/routes/login.test.ts）。
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { data: { errors: { price: string }; values: { price: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.price).toBe("invalidPrice");
+    expect(result.data.values.price).toBe("abc");
+    expect(await state.repo!.listJobs()).toEqual([]);
+  });
+});
+
+describe("/requester/jobs/new action：金额精度、上限与控制字符在扣款前拒绝（#168 PR #193 打回 1、2）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it.each([
+    { label: "价格 90071992547409.93（换算丢精度）", field: "price", value: "90071992547409.93", code: "invalidPrice" },
+    { label: "价格 12345678901234567（超出安全整数）", field: "price", value: "12345678901234567", code: "invalidPrice" },
+    { label: "价格 92233720368547758.07（超出 bigint）", field: "price", value: "92233720368547758.07", code: "invalidPrice" },
+    { label: "价格 400 位数字", field: "price", value: "9".repeat(400), code: "invalidPrice" },
+    { label: "价格 1000000.01（超上限 1 分）", field: "price", value: "1000000.01", code: "priceTooHigh" },
+    { label: "标题含 NUL", field: "title", value: "Garden\u0000tidy-up", code: "invalidCharacters" },
+    { label: "描述含 NUL", field: "description", value: "Mow\u0000the lawn.", code: "invalidCharacters" },
+  ] as const)("$label → 400 errors.$field = $code，不扣款、不发单、不记账", async ({ field, value, code }) => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set(field, value);
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { data: { errors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors[field]).toBe(code);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 110_000_000 分", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("price", "1000000");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(state.gateway!.charges).toEqual([
+      expect.objectContaining({ requesterId: "requester-1", amount: 110_000_000 }),
+    ]);
+  });
+});
+
+describe("/requester/jobs/new action：门禁", () => {
+  it("未登录：302 到 /login", async () => {
+    const { route } = await loadRoutes();
+
+    const caught = await catchThrown(() => route.action(actionArgs(validForm())));
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+  });
+
+  it("Worker 登录：403", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(validForm(), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("跨站 POST：403，且不产生任何副作用（不发单、不记账）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const response = (await route.action(
+      actionArgs(validForm(), {
+        Cookie: cookie,
+        Origin: "https://evil.example",
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(403);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("支付网关不可用（生产配置）POST：503，不写库、不扣款、不记账", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    state.production = true;
+
+    const result = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as { data: { paymentsUnavailable: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(503);
+    expect(result.data.paymentsUnavailable).toBe(true);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+  });
+});
+
+describe("/requester/jobs/new loader", () => {
+  function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+    return {
+      request: new Request("http://x/requester/jobs/new", { headers }),
+      context: {},
+    } as Route.LoaderArgs;
+  }
+
+  it("默认值是新西兰的明天 09:00–11:00（UTC 日期和 NZ 日期不同的时候）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    // 2027-06-15T15:00:00Z 是新西兰 2027-06-16 03:00（NZST +12）：
+    // 「明天」按 NZ 墙钟算是 06-17，不是 UTC 的 06-16。假时钟要在
+    // commitLogin 之前开：会话 exp 按 Date.now() 判，登录后再拨会过期。
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-06-15T15:00:00.000Z"));
+    try {
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const data = await route.loader(loaderArgs({ Cookie: cookie }));
+      expect(data.defaults).toEqual({
+        date: "2027-06-17",
+        start: "09:00",
+        end: "11:00",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Worker 登录：403", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs({ Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("loader 下发 paymentsAvailable：dev 配置 true，生产配置 false", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const dev = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(dev.paymentsAvailable).toBe(true);
+
+    state.production = true;
+    const prod = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(prod.paymentsAvailable).toBe(false);
+  });
+});

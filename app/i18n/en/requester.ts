@@ -11,6 +11,40 @@ export default {
   "requester.jobs.empty.title": "No jobs yet",
   "requester.jobs.empty.description":
     "Post your first job and workers can grab it.",
+  // 发布工单页（#168）
+  "requester.postJob.metaTitle": "Post a job · Labors",
+  "requester.postJob.title": "Post a job",
+  "requester.postJob.description":
+    "Set a fixed price and time window — first worker to grab it gets the job.",
+  "requester.postJob.section.content": "About the job",
+  "requester.postJob.section.schedule": "Time & place",
+  "requester.postJob.section.price": "Price",
+  "requester.postJob.field.title": "Job title",
+  "requester.postJob.field.description": "Description",
+  "requester.postJob.field.price": "Job price",
+  "requester.postJob.field.price.help":
+    "The worker receives this amount. The Service Fee is charged on top.",
+  "requester.postJob.field.date": "Date",
+  "requester.postJob.field.date.help": "Times are in New Zealand local time.",
+  "requester.postJob.field.start": "Start time",
+  "requester.postJob.field.end": "End time",
+  "requester.postJob.submit": "Confirm and pay",
+  "requester.postJob.testPayment.title": "Test payment",
+  "requester.postJob.testPayment.body":
+    "This is a test payment — no real money will be charged.",
+  // 真实支付网关接入前（#5）生产环境隐藏支付入口（打回 3）
+  "requester.postJob.paymentsUnavailable.title":
+    "Online payments are not available yet",
+  "requester.postJob.paymentsUnavailable.body":
+    "Online payment hasn't launched yet — you'll be able to post jobs with payment once it goes live.",
+  "requester.postJob.error.required": "This field is required.",
+  "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
+  "requester.postJob.error.priceTooHigh":
+    "Enter a job price of NZ$1,000,000 or less.",
+  "requester.postJob.error.invalidCharacters":
+    "This field cannot contain control characters.",
+  "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
+  "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",
