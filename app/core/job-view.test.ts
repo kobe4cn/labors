@@ -1,0 +1,132 @@
+// 按查看者裁剪 Job 地址（#164，#40 决定 1-A）：纯函数表驱动，
+// 覆盖 open / grabbed / accepted 三种状态 × 五种查看者。
+// 被裁剪 = 剔除 addressStreet / addressPostcode 两个键（不是赋
+// undefined），Suburb 和城市保留。
+import { describe, expect, it } from "vitest";
+
+import type { Assignment, Job, User, UserRole } from "./ports";
+import { jobViewFor } from "./job-view";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+function viewer(id: string, role: UserRole): User {
+  return { id, phone: `+6421000${id.length}${id}`, role, sessionVersion: 0, createdAt: NOW };
+}
+
+const OPERATOR = viewer("operator-1", "operator");
+/** 发布这单的 Requester（job.requesterId）。 */
+const REQUESTER = viewer("requester-1", "requester");
+const OTHER_REQUESTER = viewer("requester-2", "requester");
+/** Grab 了这单的 Worker（assignment.workerId）。 */
+const WORKER = viewer("worker-1", "worker");
+const OTHER_WORKER = viewer("worker-2", "worker");
+
+function jobWithAddress(): Job {
+  return {
+    id: "job-1",
+    requesterId: "requester-1",
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price: 10_000,
+    timeWindow: { start: NOW, end: new Date("2026-12-09T12:00:00.000Z") },
+    status: "open",
+    publishedAt: NOW,
+    addressStreet: "2/15 Queen St",
+    addressSuburb: "Ōtāhuhu",
+    addressCity: "Auckland",
+    addressPostcode: "1062",
+  };
+}
+
+function assignmentFor(workerId: string, acceptedAt?: Date): Assignment {
+  return {
+    id: "assignment-1",
+    jobId: "job-1",
+    requesterId: "requester-1",
+    workerId,
+    status: acceptedAt === undefined ? "grabbed" : "accepted",
+    grabbedAt: NOW,
+    variations: [],
+    rejections: [],
+    ...(acceptedAt === undefined ? {} : { acceptedAt }),
+  };
+}
+
+/** state × viewer 的期望：true = 完整地址，false = 只剩 Suburb 和城市。 */
+const CASES: Array<{
+  state: string;
+  assignment: Assignment | undefined;
+  viewer: User;
+  viewerLabel: string;
+  full: boolean;
+}> = [
+  // open：还没有 Assignment。
+  { state: "open", assignment: undefined, viewer: OPERATOR, viewerLabel: "Operator", full: true },
+  { state: "open", assignment: undefined, viewer: REQUESTER, viewerLabel: "本单 Requester", full: true },
+  { state: "open", assignment: undefined, viewer: OTHER_REQUESTER, viewerLabel: "别的 Requester", full: false },
+  { state: "open", assignment: undefined, viewer: WORKER, viewerLabel: "本单 Worker（还没 Grab）", full: false },
+  { state: "open", assignment: undefined, viewer: OTHER_WORKER, viewerLabel: "别的 Worker", full: false },
+  // grabbed：本单 Worker 在 Acceptance 前能看完整地址去干活。
+  { state: "grabbed", assignment: assignmentFor("worker-1"), viewer: OPERATOR, viewerLabel: "Operator", full: true },
+  { state: "grabbed", assignment: assignmentFor("worker-1"), viewer: REQUESTER, viewerLabel: "本单 Requester", full: true },
+  { state: "grabbed", assignment: assignmentFor("worker-1"), viewer: OTHER_REQUESTER, viewerLabel: "别的 Requester", full: false },
+  { state: "grabbed", assignment: assignmentFor("worker-1"), viewer: WORKER, viewerLabel: "本单 Worker", full: true },
+  { state: "grabbed", assignment: assignmentFor("worker-1"), viewer: OTHER_WORKER, viewerLabel: "别的 Worker", full: false },
+  // accepted（#40 决定 1-A）：本单 Worker 也只剩 Suburb 和城市。
+  { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: OPERATOR, viewerLabel: "Operator", full: true },
+  { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: REQUESTER, viewerLabel: "本单 Requester", full: true },
+  { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: OTHER_REQUESTER, viewerLabel: "别的 Requester", full: false },
+  { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: WORKER, viewerLabel: "本单 Worker", full: false },
+  { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: OTHER_WORKER, viewerLabel: "别的 Worker", full: false },
+];
+
+describe("jobViewFor", () => {
+  it.each(CASES)(
+    "$state／$viewerLabel：$full ? 完整地址 : 只剩 Suburb 和城市",
+    ({ assignment, viewer, viewerLabel, full }) => {
+      const job = jobWithAddress();
+      const view = jobViewFor(viewer, job, assignment);
+
+      if (full) {
+        expect(view, viewerLabel).toMatchObject({
+          addressStreet: "2/15 Queen St",
+          addressSuburb: "Ōtāhuhu",
+          addressCity: "Auckland",
+          addressPostcode: "1062",
+        });
+      } else {
+        expect(view, viewerLabel).not.toHaveProperty("addressStreet");
+        expect(view, viewerLabel).not.toHaveProperty("addressPostcode");
+        expect(view, viewerLabel).toMatchObject({
+          addressSuburb: "Ōtāhuhu",
+          addressCity: "Auckland",
+        });
+      }
+    },
+  );
+
+  it("不改入参：裁剪后原 Job 的四个地址字段都还在", () => {
+    const job = jobWithAddress();
+    jobViewFor(OTHER_WORKER, job, undefined);
+
+    expect(job).toMatchObject({
+      addressStreet: "2/15 Queen St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+    });
+  });
+
+  it("没有地址的 Job 裁剪后不多出任何键", () => {
+    const job = jobWithAddress();
+    delete job.addressStreet;
+    delete job.addressSuburb;
+    delete job.addressCity;
+    delete job.addressPostcode;
+
+    const view = jobViewFor(OTHER_WORKER, job, undefined);
+
+    expect(Object.keys(view).sort()).toEqual(Object.keys(job).sort());
+    expect(view).toEqual(job);
+  });
+});

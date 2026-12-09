@@ -120,6 +120,12 @@ export interface Marketplace {
    */
   raiseDispute(workerId: string, assignmentId: string): Promise<Assignment>;
   getAssignment(id: string): Promise<Assignment | undefined>;
+  /**
+   * 该 Job 的 Assignment（#164）：assignments.job_id 唯一，最多一条，
+   * 没有则 undefined。给查询门面裁剪地址用，Repository 端口上没有
+   * 按 jobId 取的方法，不为此加。
+   */
+  getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
   /**
    * 推进到当前时间：读取 Clock，按注册顺序执行到期规则，
@@ -561,6 +567,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     getAssignment(id) {
       return repo.getAssignment(id);
+    },
+
+    async getAssignmentForJob(jobId) {
+      return (await repo.listAssignments()).find((a) => a.jobId === jobId);
     },
 
     getLedger() {

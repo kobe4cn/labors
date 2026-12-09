@@ -5,12 +5,15 @@
 // - 角色映射：requester → publishJob / accept / reject；worker → grab /
 //   checkIn / submitCompletionEvidence / raiseDispute；operator → runPayout /
 //   advanceToNow / listPayouts / getLedger；getJob / listOpenJobs /
-//   getAssignment 所有登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
+//   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
+//   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
+//   app/core/job-view.ts）。Operator 的运营 / 财务权限划分留给 #8。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
 import { data } from "react-router";
 
 import type { LedgerEntry } from "../core/ledger";
+import { jobViewFor } from "../core/job-view";
 import type { Marketplace, PublishJobInput } from "../core/marketplace";
 import type { Assignment, Job, Payout, User, UserRole } from "../core/ports";
 
@@ -51,7 +54,7 @@ export interface Commands {
   listPayouts(): Promise<Payout[]>;
   /** Operator 查账本。 */
   getLedger(): Promise<LedgerEntry[]>;
-  /** 以下查询所有登录用户都可调。 */
+  /** 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址。 */
   getJob(id: string): Promise<Job | undefined>;
   listOpenJobs(): Promise<Job[]>;
   getAssignment(id: string): Promise<Assignment | undefined>;
@@ -111,8 +114,19 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
       denyIfNot("operator");
       return marketplace.getLedger();
     },
-    getJob: (id) => marketplace.getJob(id),
-    listOpenJobs: () => marketplace.listOpenJobs(),
+    async getJob(id) {
+      const job = await marketplace.getJob(id);
+      if (job === undefined) {
+        return undefined;
+      }
+      const assignment = await marketplace.getAssignmentForJob(id);
+      return jobViewFor(user, job, assignment);
+    },
+    async listOpenJobs() {
+      // open 单没有 Assignment（Grab 即转 grabbed），不用逐条查。
+      const jobs = await marketplace.listOpenJobs();
+      return jobs.map((job) => jobViewFor(user, job, undefined));
+    },
     getAssignment: (id) => marketplace.getAssignment(id),
   };
 }
