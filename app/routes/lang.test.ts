@@ -132,6 +132,49 @@ describe("/lang action：redirectTo 只放行站内路径", () => {
 
     expect(response.headers.get("Location")).toBe("/login?step=code");
   });
+
+  // PROJECT.md 恶意输入要求：TAB/LF/CR 会被浏览器从 Location 里剥掉，等于
+  // 协议相对外站；全角斜杠、点段规范化后成 //host 的写法同理。这些变体都要
+  // 回落 /，而且语言偏好照常保存（不能因为跳转目标非法就不写 cookie）。
+  it.each([
+    ["/\t/evil.com"],
+    ["/\n/evil.com"],
+    ["/\r/evil.com"],
+    ["/..//evil.com"],
+    ["/／evil.com"],
+    ["//evil.com"],
+  ])("redirectTo=%j：302 回落 /，照常写 lang cookie", async (submitted) => {
+    const { lang } = await loadRoute();
+
+    const response = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: submitted })),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+    expect(response.headers.get("Set-Cookie")).toContain("lang=");
+  });
+
+  it("已登录 POST 非法 redirectTo：仍写 users.lang 并 302 回落 /", async () => {
+    const { lang, commitLogin } = await loadRoute();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(new Request("http://x/"), saved.id);
+
+    const response = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: "/\t/evil.com" }), {
+        Cookie: session,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+    expect((await state.repo!.getUser(saved.id))?.lang).toBe("zh-CN");
+    expect(response.headers.get("Set-Cookie")).toContain("lang=");
+  });
 });
 
 describe("/lang action：跨站防护", () => {
