@@ -131,7 +131,8 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     ]);
     const winner = results.find((r) => r !== undefined);
     expect(winner).toBeDefined();
-    expect(results.find((r) => r === undefined)).toBeUndefined();
+    expect(results.filter((r) => r === undefined)).toHaveLength(1);
+    expect(results.filter((r) => r !== undefined)).toHaveLength(1);
 
     const assignments = await repo.listAssignments();
     expect(assignments).toHaveLength(1);
@@ -157,7 +158,8 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     ]);
     const winner = results.find((r) => r !== undefined);
     expect(winner).toBeDefined();
-    expect(results.find((r) => r === undefined)).toBeUndefined();
+    expect(results.filter((r) => r === undefined)).toHaveLength(1);
+    expect(results.filter((r) => r !== undefined)).toHaveLength(1);
 
     // 存储里正是成功那一次写入的值，失败的一次没有覆盖它。
     const stored = await repo.getAssignment(claimed.id);
