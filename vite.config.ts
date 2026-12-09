@@ -11,5 +11,16 @@ export default defineConfig({
     // 整组跳过的测试文件（test-db.ts 的 describePg）不回放被拦截的 console
     // 输出，关掉拦截才能把「跳过 PostgreSQL 测试」的提示送到终端。
     disableConsoleIntercept: true,
+    deps: {
+      optimizer: {
+        ssr: {
+          // @aws-sdk v3 的 dist-es 入口用无扩展名的相对导入，被 vitest
+          // externalize 后 Node ESM 直跑解析不了；交给 esbuild 预打包成
+          // 单个 ESM 文件就没这个问题。只影响测试。
+          enabled: true,
+          include: ["@aws-sdk/client-s3"],
+        },
+      },
+    },
   },
 });
