@@ -1,0 +1,197 @@
+import type { Clock, LocalizedText, Notifier, Repository, User } from "./ports";
+
+/**
+ * Assignment 下 Requester 与 Worker 的平台内聊天（#27）：Grab 之后开聊，
+ * Assignment 到 accepted 后只读。纯 TypeScript，不 import react-router
+ * 和 drizzle（ADR 0005）；存储走独立的 ChatStore 端口（见 #27 的
+ * sandcastle:decided 评论第 4 条）。页面接入在 #105，Organization
+ * Member 参与在 #106。
+ */
+
+/** 正文长度上限（UTF-16 码元数）。 */
+export const MAX_CHAT_BODY_LENGTH = 2000;
+
+export interface ChatMessage {
+  id: string;
+  assignmentId: string;
+  senderId: string;
+  /** 用户内容：保存原文和原文语言（lang 取发送者的界面语言）。 */
+  body: LocalizedText;
+  sentAt: Date;
+}
+
+/** 聊天存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
+export interface ChatStore {
+  append(message: Omit<ChatMessage, "id">): Promise<ChatMessage>;
+  /** 该 Assignment 下的全部消息，按插入顺序返回。 */
+  listByAssignment(assignmentId: string): Promise<ChatMessage[]>;
+}
+
+/** 内存 ChatStore：存取都返回副本，保存顺序即列表顺序。 */
+export class InMemoryChatStore implements ChatStore {
+  private readonly messages: ChatMessage[] = [];
+
+  async append(message: Omit<ChatMessage, "id">): Promise<ChatMessage> {
+    const saved: ChatMessage = {
+      ...message,
+      id: crypto.randomUUID(),
+      body: { ...message.body },
+      sentAt: new Date(message.sentAt),
+    };
+    this.messages.push(saved);
+    return copyChatMessage(saved);
+  }
+
+  async listByAssignment(assignmentId: string): Promise<ChatMessage[]> {
+    return this.messages
+      .filter((m) => m.assignmentId === assignmentId)
+      .map(copyChatMessage);
+  }
+}
+
+function copyChatMessage(message: ChatMessage): ChatMessage {
+  return {
+    ...message,
+    body: { ...message.body },
+    sentAt: new Date(message.sentAt),
+  };
+}
+
+/**
+ * Assignment 不存在或该用户无权访问。两种情况故意用同一个错误：
+ * 不向调用方暴露 Assignment id 是否存在。
+ */
+export class ChatAccessError extends Error {
+  constructor() {
+    super("chat: assignment not available for this user");
+    this.name = "ChatAccessError";
+  }
+}
+
+/** Assignment 已 accepted：聊天只读（见 #27 的 decided 评论第 3 条）。 */
+export class ChatReadOnlyError extends Error {
+  constructor(assignmentId: string) {
+    super(`chat: assignment ${assignmentId} is accepted and read-only`);
+    this.name = "ChatReadOnlyError";
+  }
+}
+
+/**
+ * 校验聊天正文（外部输入），返回规范化后的文本（CRLF → LF）。
+ * 校验失败抛 Error，不会碰存储或通知。
+ */
+export function validateChatBody(input: unknown): string {
+  if (typeof input !== "string") {
+    throw new Error("chat body must be a string");
+  }
+  // CRLF 先规范成 LF 再校验（Windows 客户端常见换行）。
+  const text = input.replace(/\r\n/g, "\n");
+  if (text.length === 0 || text.trim().length === 0) {
+    throw new Error("chat body must not be empty or blank");
+  }
+  if (text.length > MAX_CHAT_BODY_LENGTH) {
+    throw new Error(
+      `chat body must not exceed ${MAX_CHAT_BODY_LENGTH} characters`,
+    );
+  }
+  // C0 控制字符（NUL、TAB、单独的 CR 等）与 DEL。LF（\u000a）已放行。
+  // NUL 必须在这里挡掉：PostgreSQL 的 text 和 jsonb 都不接受 NUL，
+  // 漏挡会直接 500（#27 的 Watch out）。
+  if (/[\u0000-\u0009\u000b-\u001f\u007f]/.test(text)) {
+    throw new Error("chat body must not contain control characters");
+  }
+  // 孤立代理项不是合法字符：JSON 序列化会产出非法 UTF-8，pg 会拒。
+  // for...of 按码点迭代，配对的代理项得到完整码点，不会误伤 emoji。
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && code >= 0xd800 && code <= 0xdfff) {
+      throw new Error("chat body must not contain lone surrogates");
+    }
+  }
+  return text;
+}
+
+/**
+ * 可见性：该 Assignment 的双方和 Operator。不要用 commands.getAssignment
+ * 判断（它对所有登录用户开放，#27 的 Watch out）：权限只在这里按
+ * requesterId / workerId / role 判断。
+ */
+function canView(user: User, assignment: { requesterId: string; workerId: string }): boolean {
+  return (
+    user.role === "operator" ||
+    user.id === assignment.requesterId ||
+    user.id === assignment.workerId
+  );
+}
+
+/** 发送只限双方：Operator 能看，不能发。 */
+function canSend(
+  user: User,
+  assignment: { requesterId: string; workerId: string },
+): boolean {
+  return (
+    user.id === assignment.requesterId || user.id === assignment.workerId
+  );
+}
+
+export interface ChatDeps {
+  clock: Clock;
+  /** 只需要查 Assignment；可见性判断在 core（不依赖命令层）。 */
+  repo: Pick<Repository, "getAssignment">;
+  store: ChatStore;
+  notifier: Notifier;
+}
+
+export interface Chat {
+  /** 发送一条消息；校验与权限判断都在写库之前完成。 */
+  send(
+    sender: User,
+    assignmentId: string,
+    body: unknown,
+  ): Promise<ChatMessage>;
+  /** 查看该 Assignment 的全部消息；accepted 后仍可查看。 */
+  list(viewer: User, assignmentId: string): Promise<ChatMessage[]>;
+}
+
+export function createChat(deps: ChatDeps): Chat {
+  const { clock, repo, store, notifier } = deps;
+
+  return {
+    async send(sender, assignmentId, body) {
+      // 先做完所有校验（纯函数，不产生副作用），再碰存储和通知
+      const text = validateChatBody(body);
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined || !canSend(sender, assignment)) {
+        throw new ChatAccessError();
+      }
+      if (assignment.status === "accepted") {
+        throw new ChatReadOnlyError(assignmentId);
+      }
+      const message = await store.append({
+        assignmentId,
+        senderId: sender.id,
+        body: { text, lang: sender.lang ?? "en" },
+        sentAt: clock.now(),
+      });
+      // 写库成功后才提醒；只提醒对方，不提醒发送者。
+      // 文案只带 Assignment 编号：正文可能含电话和地址，不进通知（#27）。
+      const recipientId =
+        sender.id === assignment.requesterId
+          ? assignment.workerId
+          : assignment.requesterId;
+      notifier.notify(
+        recipientId,
+        `new chat message on assignment ${assignmentId}`,
+      );
+      return message;
+    },
+
+    async list(viewer, assignmentId) {
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined || !canView(viewer, assignment)) {
+        throw new ChatAccessError();
+      }
+      return store.listByAssignment(assignmentId);
+    },
+  };
+}

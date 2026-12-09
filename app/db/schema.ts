@@ -3,6 +3,7 @@ import {
   bigint,
   bigserial,
   check,
+  index,
   integer,
   jsonb,
   pgTable,
@@ -107,6 +108,24 @@ export const users = pgTable("users", {
   lang: text("lang").$type<Lang>(),
   createdAt: at("created_at"),
 });
+
+/**
+ * Assignment 下的平台内聊天（#27）：Grab 之后双方可聊，accepted 后只读。
+ * 正文存原文和原文语言（LocalizedText）；NUL 等非法字符在 core 层
+ * （app/core/chat.ts 的 validateChatBody）挡掉，不依赖数据库报错。
+ */
+export const chatMessages = pgTable(
+  "chat_messages",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    assignmentId: text("assignment_id").notNull(),
+    senderId: text("sender_id").notNull(),
+    body: jsonb("body").$type<LocalizedText>().notNull(),
+    sentAt: at("sent_at"),
+  },
+  (table) => [index("chat_messages_assignment_id_idx").on(table.assignmentId)],
+);
 
 /**
  * 验证码挑战（#7）：每个手机号一条，重发覆盖。只存哈希

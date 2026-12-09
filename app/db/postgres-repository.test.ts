@@ -10,9 +10,11 @@ import {
   FakeTranslator,
   InMemoryPhotoStore,
 } from "../core/fakes";
-import type { Assignment, NewJob, Repository } from "../core/ports";
+import type { Assignment, NewJob, Repository, User } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
+import { createChat } from "../core/chat";
 import { PostgresRepository } from "./postgres-repository";
+import { PostgresChatStore } from "./postgres-chat-store";
 import { runMigrations } from "./migrate";
 import { closeServerRepository, getServerRepository } from "./repository.server";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
@@ -177,6 +179,115 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     const stored = await repo.getAssignment(claimed.id);
     expect(stored).toEqual(winner);
     expect(stored?.status).toBe("checkedIn");
+  });
+});
+
+// ChatStore 的 PostgreSQL 适配器：行为对齐 InMemoryChatStore
+// （app/core/chat.test.ts 已按契约覆盖 core 层，这里验证真实库的
+// 存取与 createChat 的端到端走通）。
+describePg("PostgresChatStore", () => {
+  const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+  let pool: Pool;
+  let store: PostgresChatStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresChatStore(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("append 分配 id；listByAssignment 按插入顺序返回，且只含该 Assignment 的消息", async () => {
+    const first = await store.append({
+      assignmentId: "assignment-1",
+      senderId: "requester-1",
+      body: { text: "你好", lang: "zh-CN" },
+      sentAt: SENT_AT,
+    });
+    await store.append({
+      assignmentId: "assignment-2",
+      senderId: "requester-1",
+      body: { text: "另一个 Assignment 的消息", lang: "zh-CN" },
+      sentAt: SENT_AT,
+    });
+    const second = await store.append({
+      assignmentId: "assignment-1",
+      senderId: "worker-1",
+      body: { text: "多行\n正文", lang: "zh-CN" },
+      sentAt: new Date(SENT_AT.getTime() + 1_000),
+    });
+
+    expect(typeof first.id).toBe("string");
+    expect((await store.listByAssignment("assignment-1")).map((m) => m.id)).toEqual(
+      [first.id, second.id],
+    );
+    expect(await store.listByAssignment("no-such-assignment")).toEqual([]);
+  });
+
+  it("中文、换行、反斜杠、全角字符按原样存取（NUL 之外的合法正文）", async () => {
+    const text = "搬一台冰箱下楼\n地址在／奥克兰\\市中心\n// 备注";
+    const saved = await store.append({
+      assignmentId: "assignment-1",
+      senderId: "worker-1",
+      body: { text, lang: "zh-CN" },
+      sentAt: SENT_AT,
+    });
+
+    expect(saved.body).toEqual({ text, lang: "zh-CN" });
+    expect(await store.listByAssignment("assignment-1")).toEqual([saved]);
+  });
+
+  it("createChat 在 PostgreSQL 上端到端走通：发送、顺序、通知、NUL 在 core 挡掉", async () => {
+    const repo = new PostgresRepository(pool);
+    const job = await repo.saveJob(openJob("平台内聊天"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+
+    const requester: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      createdAt: SENT_AT,
+    };
+    const worker: User = {
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      createdAt: SENT_AT,
+    };
+    const notifier = new FakeNotifier();
+    const chat = createChat({
+      clock: new FakeClock(SENT_AT),
+      repo,
+      store,
+      notifier,
+    });
+
+    const first = await chat.send(worker, claimed.id, "你好\n冰箱已搬好");
+    const second = await chat.send(requester, claimed.id, "收到，谢谢");
+
+    expect(
+      (await chat.list(requester, claimed.id)).map((m) => m.id),
+    ).toEqual([first.id, second.id]);
+    expect(notifier.notifications.map((n) => n.userId)).toEqual([
+      "requester-1",
+      "worker-1",
+    ]);
+
+    // NUL 在 core 层挡掉，不会以 500 的形式撞上 PostgreSQL
+    await expect(chat.send(worker, claimed.id, "a\0b")).rejects.toThrow(
+      /control/,
+    );
   });
 });
 
