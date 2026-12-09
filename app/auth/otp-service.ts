@@ -13,7 +13,8 @@ import {
  * 验证码服务（#7 的决定）：发码 → 校验 → 首次验证成功即注册。
  * 规则：6 位码、5 分钟有效、每条挑战最多比对 5 次（猜对、猜错、
  * role_required 都算一次）、同一手机号 60 秒内
- * 只能发一次；存储里只留哈希，明文只出现在发给 SmsSender 的消息里。
+ * 只能发一次、每条挑战只能验证成功一次（#115 原子消费）；
+ * 存储里只留哈希，明文只出现在发给 SmsSender 的消息里。
  * Operator 不能自助注册：verifyCode 传 operator 一律拒绝。
  */
 
@@ -128,13 +129,26 @@ export function createOtpService(deps: {
     // 码对了：老用户直接登录（角色不变），新用户按所选角色注册。
     const existing = await repo.getUserByPhone(phone);
     if (existing !== undefined) {
-      await repo.deleteOtpChallenge(phone, codeHash);
+      // 原子消费（#115）：并发下同一验证码只有一个请求删到，
+      // 没抢到的按验证码失效处理，不能两个都登录。
+      const consumed = await repo.consumeOtpChallenge(phone, codeHash);
+      if (!consumed) {
+        return { ok: false, reason: "no_challenge" };
+      }
       return { ok: true, user: existing };
     }
     if (role === undefined) {
       // 新手机号必须选角色：挑战保留，选完角色拿同一个码再来
       // （这次已经占了一次尝试机会，补交时再算一次）。
       return { ok: false, reason: "role_required" };
+    }
+    // 先原子消费再注册（#115）：没抢到验证码的请求不再往下走，
+    // 不会两个都建用户。代价是 createUser 因别的原因失败时验证码
+    // 已经作废、用户要重新发码——可接受，不会留下半个用户，
+    // 不为此引入跨仓储的事务。
+    const consumed = await repo.consumeOtpChallenge(phone, codeHash);
+    if (!consumed) {
+      return { ok: false, reason: "no_challenge" };
     }
     let user: User;
     try {
@@ -151,7 +165,6 @@ export function createOtpService(deps: {
       }
       user = existing;
     }
-    await repo.deleteOtpChallenge(phone, codeHash);
     return { ok: true, user };
   }
 

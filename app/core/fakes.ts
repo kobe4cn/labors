@@ -382,6 +382,19 @@ export class InMemoryRepository implements Repository {
     }
   }
 
+  async consumeOtpChallenge(
+    phone: string,
+    codeHash: string,
+  ): Promise<boolean> {
+    // 判断与删除之间没有 await：单线程下就是原子的。
+    const challenge = this.otpChallenges.get(phone);
+    if (challenge === undefined || challenge.codeHash !== codeHash) {
+      return false;
+    }
+    this.otpChallenges.delete(phone);
+    return true;
+  }
+
   async recordOtpAttempt(
     phone: string,
     codeHash: string,
