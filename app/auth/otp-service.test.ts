@@ -309,6 +309,73 @@ describe("verifyCode 的并发", () => {
       reason: "no_challenge",
     });
   });
+
+  it("并发用同一个正确码注册新用户（带角色）：恰好一次 ok、一次 no_challenge，只建一个用户（#115）", async () => {
+    const { repo, sms, otp } = setup();
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    const results = await Promise.all([
+      otp.verifyCode("+64211234567", code, "worker"),
+      otp.verifyCode("+64211234567", code, "worker"),
+    ]);
+    const okResults = results.filter((r) => r.ok);
+    expect(okResults).toHaveLength(1);
+    expect(
+      results.filter((r) => !r.ok && r.reason === "no_challenge"),
+    ).toHaveLength(1);
+    if (!okResults[0]?.ok) {
+      throw new Error("应当恰好有一个成功结果");
+    }
+    // 手机号只落一个用户，就是成功那次建的那个。
+    expect(await repo.getUserByPhone("+64211234567")).toEqual(
+      okResults[0].user,
+    );
+    expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+  });
+
+  it("并发用同一个正确码登录已注册用户：恰好一次 ok、一次 no_challenge（#115）", async () => {
+    const { repo, sms, otp } = setup();
+    const existing = await repo.createUser({
+      phone: "+64211234567",
+      role: "requester",
+    });
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    const results = await Promise.all([
+      otp.verifyCode("+64211234567", code),
+      otp.verifyCode("+64211234567", code),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(
+      results.filter((r) => !r.ok && r.reason === "no_challenge"),
+    ).toHaveLength(1);
+    const [winner] = results.filter((r) => r.ok);
+    expect(winner && winner.ok && winner.user).toEqual(existing);
+  });
+
+  it("role_required 不消费验证码：补传角色的同一个码并发提交两次，仍恰好成功一次（#115）", async () => {
+    const { repo, sms, otp } = setup();
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    expect(await otp.verifyCode("+64211234567", code)).toEqual({
+      ok: false,
+      reason: "role_required",
+    });
+    // 没传角色只是回到选角色步骤：挑战还在，码没被消费。
+    expect(await repo.getOtpChallenge("+64211234567")).toBeDefined();
+
+    const results = await Promise.all([
+      otp.verifyCode("+64211234567", code, "worker"),
+      otp.verifyCode("+64211234567", code, "worker"),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(
+      results.filter((r) => !r.ok && r.reason === "no_challenge"),
+    ).toHaveLength(1);
+  });
 });
 
 describe("verifyCode 的注册与登录", () => {

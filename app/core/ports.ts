@@ -323,6 +323,15 @@ export interface Repository {
    */
   deleteOtpChallenge(phone: string, codeHash?: string): Promise<void>;
   /**
+   * 原子消费该手机号的验证码挑战（#115）：单条带条件的
+   * DELETE … RETURNING（ADR 0005），条件只有 phone + codeHash
+   * （不带 attempts：recordOtpAttempt 已占过次数）。恰好删到一条
+   * （挑战仍在且哈希相符）返回 true；挑战已不存在、已被别的请求
+   * 消费或被重发覆盖（哈希不符）返回 false。两个并发请求消费
+   * 同一个验证码时至多一个 true——验证成功与否以这次删到了没有为准。
+   */
+  consumeOtpChallenge(phone: string, codeHash: string): Promise<boolean>;
+  /**
    * 原子地占用一次尝试机会（比对哈希之前调用，猜对猜错都算）：只有该
    * 手机号的挑战仍在、codeHash 相符且 attempts < maxAttempts 时
    * attempts + 1 并返回新值；否则（挑战已删、已被重发覆盖、次数已满）

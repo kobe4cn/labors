@@ -872,6 +872,51 @@ export function repositoryContract(
       expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
     });
 
+    it("consumeOtpChallenge：哈希相符返回 true 并删掉；不符或不存在返回 false 且不动存储（#115）", async () => {
+      const challenge: OtpChallenge = {
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      };
+      await repo.saveOtpChallenge(challenge);
+      // 哈希不符（如已被重发覆盖）：不删、返回 false。
+      expect(await repo.consumeOtpChallenge("+64211234567", "hash-old")).toBe(
+        false,
+      );
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(challenge);
+      // 哈希相符：删掉、返回 true；再消费（已不存在）返回 false。
+      expect(await repo.consumeOtpChallenge("+64211234567", "hash-1")).toBe(
+        true,
+      );
+      expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+      expect(await repo.consumeOtpChallenge("+64211234567", "hash-1")).toBe(
+        false,
+      );
+      // 手机号不存在同样 false。
+      expect(await repo.consumeOtpChallenge("+64219999999", "hash-1")).toBe(
+        false,
+      );
+    });
+
+    it("consumeOtpChallenge 并发两次：恰好一次 true（#115）", async () => {
+      await repo.saveOtpChallenge({
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const results = await Promise.all([
+        repo.consumeOtpChallenge("+64211234567", "hash-1"),
+        repo.consumeOtpChallenge("+64211234567", "hash-1"),
+      ]);
+      expect(results.filter((r) => r)).toHaveLength(1);
+      expect(results.filter((r) => !r)).toHaveLength(1);
+      expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+    });
+
     describe("exclusive", () => {
       it("同一 key 的两次并发调用串行执行：第二个 fn 等第一个结束后才开始", async () => {
         let openGate: () => void = () => {};

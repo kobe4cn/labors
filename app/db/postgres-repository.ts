@@ -536,6 +536,24 @@ export class PostgresRepository implements Repository {
       );
   }
 
+  async consumeOtpChallenge(
+    phone: string,
+    codeHash: string,
+  ): Promise<boolean> {
+    // 单条带条件的 DELETE … RETURNING（ADR 0005）：并发消费同一验证码
+    // 时只有一个请求删到行，另一个 0 行，以「这次删到了没有」为准。
+    const rows = await this.db
+      .delete(schema.otpChallenges)
+      .where(
+        and(
+          eq(schema.otpChallenges.phone, phone),
+          eq(schema.otpChallenges.codeHash, codeHash),
+        ),
+      )
+      .returning({ phone: schema.otpChallenges.phone });
+    return rows.length > 0;
+  }
+
   async recordOtpAttempt(
     phone: string,
     codeHash: string,

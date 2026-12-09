@@ -11,6 +11,7 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
+import { createOtpService } from "../auth/otp-service";
 import type { NewLedgerEntry } from "../core/ledger";
 import {
   FakeClock,
@@ -31,6 +32,16 @@ import { ACCOUNTS, seed } from "./seed";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
+const OTP_NOW = new Date("2026-01-05T08:00:00.000Z");
+
+/** 从最后一条发出的短信里取出 6 位验证码明文（只有 SmsSender 能见到明文）。 */
+function lastCode(sms: FakeSmsSender): string {
+  const match = sms.sent.at(-1)?.message.match(/(\d{6})/);
+  if (!match) {
+    throw new Error("短信里找不到 6 位验证码");
+  }
+  return match[1];
+}
 
 function openJob(title: string): NewJob {
   return {
@@ -197,6 +208,74 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     const stored = await repo.getAssignment(claimed.id);
     expect(stored).toEqual(winner);
     expect(stored?.status).toBe("checkedIn");
+  });
+
+  it("verifyCode 并发（新用户带角色）：同一个码恰好一次 ok、一次 no_challenge，只建一个用户（#115）", async () => {
+    const sms = new FakeSmsSender();
+    const otp = createOtpService({
+      repo,
+      clock: new FakeClock(OTP_NOW),
+      sms,
+    });
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    const results = await Promise.all([
+      otp.verifyCode("+64211234567", code, "worker"),
+      otp.verifyCode("+64211234567", code, "worker"),
+    ]);
+    const okResults = results.filter((r) => r.ok);
+    expect(okResults).toHaveLength(1);
+    expect(
+      results.filter((r) => !r.ok && r.reason === "no_challenge"),
+    ).toHaveLength(1);
+    if (!okResults[0]?.ok) {
+      throw new Error("应当恰好有一个成功结果");
+    }
+    expect(await repo.getUserByPhone("+64211234567")).toEqual(
+      okResults[0].user,
+    );
+    const { rows } = await pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM users WHERE phone = '+64211234567'",
+    );
+    expect(rows[0].count).toBe("1");
+    const challenge = await pool.query(
+      "SELECT count(*)::int AS count FROM otp_challenges WHERE phone = '+64211234567'",
+    );
+    expect(challenge.rows[0].count).toBe(0);
+  });
+
+  it("verifyCode 并发（已注册用户）：同一个码恰好一次 ok、一次 no_challenge（#115）", async () => {
+    const existing = await repo.createUser({
+      phone: "+64211234567",
+      role: "requester",
+    });
+    const sms = new FakeSmsSender();
+    const otp = createOtpService({
+      repo,
+      clock: new FakeClock(OTP_NOW),
+      sms,
+    });
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    const results = await Promise.all([
+      otp.verifyCode("+64211234567", code),
+      otp.verifyCode("+64211234567", code),
+    ]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(
+      results.filter((r) => !r.ok && r.reason === "no_challenge"),
+    ).toHaveLength(1);
+    const okResults = results.filter((r) => r.ok);
+    if (!okResults[0]?.ok) {
+      throw new Error("应当恰好有一个成功结果");
+    }
+    expect(okResults[0].user).toEqual(existing);
+    const { rows } = await pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM users WHERE phone = '+64211234567'",
+    );
+    expect(rows[0].count).toBe("1");
   });
 });
 
