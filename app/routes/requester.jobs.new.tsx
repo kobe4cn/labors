@@ -1,9 +1,9 @@
-// 发布工单页主路径（#168，design-system/labors/pages/requester.md 第 2 节）：
+// 发布工单页主路径（issue 168，design-system/labors/pages/requester.md 第 2 节）：
 // 单页表单（工单内容 → 时间与地点 → 价格）+ 右侧价格汇总卡（随输入实时
 // 更新，占位费率算 Service Fee，ADR 0004：Job 价格与 Service Fee 分开展示
 // 不合成总价）+ 付款区块（fake 支付网关，标明测试支付）。地址输入不在本票
-// （等 #163 合并后另开票）。Core 拒绝映射到字段、完整不可信输入校验分别归
-// #144 拆出的后两张子票。
+// （等 issue 163 合并后另开票）。Core 拒绝映射到字段、完整不可信输入校验分别归
+// issue 144 拆出的后两张子票。
 import { useState } from "react";
 import {
   Form,
