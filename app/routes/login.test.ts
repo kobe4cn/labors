@@ -737,3 +737,22 @@ describe("/logout action", () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe("/logout loader", () => {
+  it("GET 返回 405 并声明只允许 POST", async () => {
+    const { logout } = await loadRoutes();
+
+    const thrown = await logout
+      .loader({
+        request: new Request("http://x/logout"),
+        params: {},
+        context: {},
+      } as LogoutRoute.LoaderArgs)
+      .catch((error: unknown) => error);
+    expect(thrown).toBeInstanceOf(Response);
+
+    const response = thrown as Response;
+    expect(response.status).toBe(405);
+    expect(response.headers.get("Allow")).toBe("POST");
+  });
+});
