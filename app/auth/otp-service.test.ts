@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { FakeClock, FakeSmsSender, InMemoryRepository } from "../core/fakes";
 import { PhoneAlreadyRegisteredError } from "../core/ports";
@@ -88,6 +88,37 @@ describe("requestCode", () => {
       reason: "invalid_phone",
     });
     expect(sms.sent).toEqual([]);
+  });
+
+  it("恶意输入拒绝发码：invalid_phone、不发短信、不写挑战（#114）", async () => {
+    const { repo, sms, otp } = setup();
+    const saveOtpChallenge = vi.spyOn(repo, "saveOtpChallenge");
+    const malicious: string[] = [
+      "021\t0000001", // TAB
+      "021\n0000001", // LF
+      "021\r0000001", // CR
+      "021\x0000001", // NUL
+      "021\x7f0000001", // DEL
+      "021\\0000001", // 反斜杠
+      "//64210000001", // // 开头
+      "\uff10\uff12\uff11\uff10\uff10\uff10\uff10\uff10\uff10\uff11", // 全角数字
+      "\uff0b64210000001", // 全角加号
+      "021\u30000000001", // 全角空格
+      "", // 空串
+      "1".repeat(10_000), // 超长串
+    ];
+    for (const raw of malicious) {
+      expect(await otp.requestCode(raw)).toEqual({
+        ok: false,
+        reason: "invalid_phone",
+      });
+    }
+    // 非字符串同样只得到 invalid_phone，不抛 5xx。
+    expect(
+      await otp.requestCode(undefined as unknown as string),
+    ).toEqual({ ok: false, reason: "invalid_phone" });
+    expect(sms.sent).toEqual([]);
+    expect(saveOtpChallenge).not.toHaveBeenCalled();
   });
 
   it("发码成功：短信发给归一化后的手机号，消息里有 6 位验证码", async () => {
@@ -373,6 +404,48 @@ describe("verifyCode 的注册与登录", () => {
     });
     expect(await repo.getUserByPhone("+64211234567")).toBeUndefined();
     expect(await repo.getOtpChallenge("+64211234567")).toBeDefined();
+  });
+
+  it("同一号码的不同写法发码 / 验码：同一条挑战、同一个用户（#114）", async () => {
+    const { repo, sms, otp } = setup();
+    // 用带空格的本地写法发码：挑战落在规范化后的 +64210000001 上。
+    await otp.requestCode("021 000 0001");
+    expect(await repo.getOtpChallenge("+64210000001")).toBeDefined();
+
+    // 换无空格写法注册：比对的是同一条挑战（键不同会 no_challenge）。
+    const first = await otp.verifyCode("0210000001", lastCode(sms), "worker");
+    expect(first.ok).toBe(true);
+    if (!first.ok) {
+      return;
+    }
+    expect(first.ok && first.user.phone).toBe("+64210000001");
+    expect(await repo.getOtpChallenge("+64210000001")).toBeUndefined();
+
+    // 再换 E.164 写法发码、第三种写法验码：直接登录，还是同一个用户。
+    await otp.requestCode("+64210000001");
+    const second = await otp.verifyCode("021 000 0001", lastCode(sms));
+    expect(second).toEqual({ ok: true, user: first.user });
+  });
+
+  it("seed 账号 requester-1 换写法登录：同一条挑战、同一个用户、角色不变（#114）", async () => {
+    const { repo, sms, otp } = setup();
+    // 与 app/db/seed.ts 的 requester-1 一致。
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+
+    await otp.requestCode("0210000001");
+    expect(await repo.getOtpChallenge("+64210000001")).toBeDefined();
+    const result = await otp.verifyCode("+64 21 000 0001", lastCode(sms));
+    expect(result.ok && result.user.id).toBe("requester-1");
+    expect(result.ok && result.user.role).toBe("requester");
+
+    // 是登录不是注册：users 里没有新账号，手机号没被改写。
+    expect(await repo.getUserByPhone("+64210000001")).toMatchObject({
+      id: "requester-1",
+    });
   });
 
   it("已注册的手机号直接登录：返回同一个用户、角色不变，传别的角色也不改", async () => {
