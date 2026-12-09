@@ -9,6 +9,7 @@ import type {
   Category,
   CategorySnapshot,
   Clock,
+  GeoFix,
   Job,
   NewJob,
   Notifier,
@@ -104,6 +105,11 @@ function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
   return copy;
 }
 
+/** 定位深拷贝：capturedAt 要新的 Date，其余是原始值（#165）。 */
+function copyGeoFix(location: GeoFix): GeoFix {
+  return { ...location, capturedAt: new Date(location.capturedAt) };
+}
+
 function copyAssignment(assignment: Assignment): Assignment {
   return {
     ...assignment,
@@ -112,6 +118,10 @@ function copyAssignment(assignment: Assignment): Assignment {
       assignment.checkedInAt === undefined
         ? undefined
         : new Date(assignment.checkedInAt),
+    // 未提供定位时不放键（#165「字段不存在」），下同
+    ...(assignment.checkInLocation === undefined
+      ? {}
+      : { checkInLocation: copyGeoFix(assignment.checkInLocation) }),
     evidence:
       assignment.evidence === undefined
         ? undefined
@@ -119,6 +129,9 @@ function copyAssignment(assignment: Assignment): Assignment {
             photoRefs: [...assignment.evidence.photoRefs],
             note: { ...assignment.evidence.note },
             submittedAt: new Date(assignment.evidence.submittedAt),
+            ...(assignment.evidence.location === undefined
+              ? {}
+              : { location: copyGeoFix(assignment.evidence.location) }),
           },
     variations: assignment.variations.map((v) => ({ ...v })),
     rejections: assignment.rejections.map((r) => ({

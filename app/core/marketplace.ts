@@ -8,6 +8,7 @@ import {
 } from "./acceptance";
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
+import { normalizeGeoFix } from "./geo-fix";
 import { normalizeJobAddress } from "./job-address";
 import { assertCents } from "./money";
 import type { Cents } from "./money";
@@ -95,13 +96,27 @@ export interface Marketplace {
   checkIn(
     workerId: string,
     assignmentId: string,
-    input: { beforePhoto: Uint8Array | string },
+    input: {
+      beforePhoto: Uint8Array | string;
+      /**
+       * 浏览器定位（#165）：可选，拒绝授权或拿不到时不传（「未提供
+       * 定位」）。字段是未校验的外部输入（浏览器 API 直通），由
+       * normalizeGeoFix 在上传照片、推进状态前校验，非法即整单拒绝、
+       * 不产生副作用。
+       */
+      location?: unknown;
+    },
   ): Promise<Assignment>;
   /** Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。 */
   submitCompletionEvidence(
     workerId: string,
     assignmentId: string,
-    input: { photos: (Uint8Array | string)[]; note: LocalizedText },
+    input: {
+      photos: (Uint8Array | string)[];
+      note: LocalizedText;
+      /** 同 checkIn 的 location（#165）：可选，非法整单拒绝。 */
+      location?: unknown;
+    },
   ): Promise<Assignment>;
   /** 该 Job 的 Requester 验收：evidenceSubmitted → accepted。 */
   accept(requesterId: string, assignmentId: string): Promise<Assignment>;
@@ -423,6 +438,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `assignment ${assignmentId} in status ${current.status} cannot be checked in by worker ${workerId}`,
         );
       }
+      // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
+      const location =
+        input.location === undefined
+          ? undefined
+          : normalizeGeoFix(input.location);
       // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
       const beforePhotoRef = await photos.put(input.beforePhoto);
       const next = await repo.transitionAssignment(
@@ -431,6 +451,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           status: "checkedIn",
           checkedInAt: clock.now(),
           beforePhotoRef,
+          ...(location === undefined ? {} : { checkInLocation: location }),
         },
         { status: "grabbed", rejections: current.rejections.length },
       );
@@ -454,6 +475,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
         );
       }
+      // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
+      const location =
+        input.location === undefined
+          ? undefined
+          : normalizeGeoFix(input.location);
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
         photoRefs.push(await photos.put(photo));
@@ -466,6 +492,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             photoRefs,
             note: input.note,
             submittedAt: clock.now(),
+            ...(location === undefined ? {} : { location }),
           },
         },
         { status: current.status, rejections: current.rejections.length },

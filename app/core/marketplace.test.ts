@@ -615,6 +615,199 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(accepted.acceptedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
   });
 
+  it("带定位的 Check-in 与提交：坐标 4 位小数、精度取整、采集时间保存，仓库读回字段在", async () => {
+    const { marketplace, clock, assignment } = await grabbedAssignment();
+    const minute = 60 * 1000;
+    const checkInFix = {
+      lat: -36.848461,
+      lng: 174.763331,
+      accuracyM: 12.6,
+      capturedAt: new Date(NOW.getTime() + 30_000),
+    };
+    const evidenceFix = {
+      lat: -41.28646,
+      lng: 174.77623,
+      accuracyM: 0,
+      capturedAt: new Date(NOW.getTime() + 90_000),
+    };
+
+    clock.advance(minute);
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+      location: checkInFix,
+    });
+    expect(checkedIn.checkInLocation).toEqual({
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 13,
+      capturedAt: checkInFix.capturedAt,
+    });
+
+    clock.advance(minute);
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes"],
+        note: { text: "Fridge moved.", lang: "en" },
+        location: evidenceFix,
+      },
+    );
+    expect(submitted.evidence?.location).toEqual({
+      lat: -41.2865,
+      lng: 174.7762,
+      accuracyM: 0,
+      capturedAt: evidenceFix.capturedAt,
+    });
+
+    // fake 仓库读回的是深拷贝，定位字段原样在
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored?.checkInLocation).toEqual({
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 13,
+      capturedAt: checkInFix.capturedAt,
+    });
+    expect(stored?.evidence?.location).toEqual({
+      lat: -41.2865,
+      lng: 174.7762,
+      accuracyM: 0,
+      capturedAt: evidenceFix.capturedAt,
+    });
+  });
+
+  it("不带定位照常 Check-in / 提交：checkInLocation 与 evidence.location 字段不存在（未提供定位）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn).not.toHaveProperty("checkInLocation");
+
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes"],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence).not.toHaveProperty("location");
+
+    // 仓库里的形状一致：「未提供定位」就是没有这个键
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored).not.toHaveProperty("checkInLocation");
+    expect(stored?.evidence).not.toHaveProperty("location");
+  });
+
+  it("定位非法被拒：不上传照片、不推进状态、不记账（#165：传了但不合法整单拒绝）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    const baseFix = () => ({
+      lat: -36.848461,
+      lng: 174.763331,
+      accuracyM: 12.6,
+      capturedAt: new Date(NOW.getTime() + 30_000),
+    });
+    const invalidLocations = [
+      { label: "纬度超上界", ...baseFix(), lat: 90.00001 },
+      { label: "纬度超下界", ...baseFix(), lat: -90.00001 },
+      { label: "经度超上界", ...baseFix(), lng: 180.00001 },
+      { label: "经度超下界", ...baseFix(), lng: -180.00001 },
+      { label: "精度为负", ...baseFix(), accuracyM: -1 },
+      { label: "纬度 NaN", ...baseFix(), lat: Number.NaN },
+      { label: "经度 Infinity", ...baseFix(), lng: Number.POSITIVE_INFINITY },
+      { label: "纬度是字符串数字", ...baseFix(), lat: "-36.848" },
+      { label: "经度是数组", ...baseFix(), lng: [174.76] },
+      { label: "采集时间是 Invalid Date", ...baseFix(), capturedAt: new Date("x") },
+      { label: "采集时间是 ISO 字符串", ...baseFix(), capturedAt: "2026-12-08T08:00:00.000Z" },
+    ];
+    for (const { label: _label, ...location } of invalidLocations) {
+      await expect(
+        marketplace.checkIn("w1", assignment.id, {
+          beforePhoto: "before-photo-bytes",
+          location,
+        }),
+      ).rejects.toThrow(/location\./);
+      expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+        "grabbed",
+      );
+    }
+    expect(photos.puts).toEqual([]);
+
+    // Check-in 成功后，非法定位同样挡住 Completion Evidence（含 Rework 重交前的状态）
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    for (const { label: _label, ...location } of invalidLocations) {
+      await expect(
+        marketplace.submitCompletionEvidence("w1", assignment.id, {
+          photos: ["after-photo-bytes"],
+          note: { text: "Fridge moved.", lang: "en" },
+          location,
+        }),
+      ).rejects.toThrow(/location\./);
+      expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+        "checkedIn",
+      );
+    }
+    // 只有 Check-in 那一张照片上传了
+    expect(photos.puts).toHaveLength(1);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Check-in 与提交成功失败都不向 console 输出坐标（隐私数据，#40）", async () => {
+    const { marketplace } = setup();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const job = await marketplace.publishJob(publishInput("r1"));
+      const assignment = await marketplace.grab("w1", job.id);
+
+      const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+        beforePhoto: "before-photo-bytes",
+        location: {
+          lat: -36.848461,
+          lng: 174.763331,
+          accuracyM: 12.6,
+          capturedAt: new Date(NOW.getTime() + 30_000),
+        },
+      });
+      expect(checkedIn.checkInLocation?.lat).toBe(-36.8485);
+
+      // 提交带非法定位：被拒（报错文案见 geo-fix.test.ts，不含坐标值）
+      await expect(
+        marketplace.submitCompletionEvidence("w1", assignment.id, {
+          photos: ["after-photo-bytes"],
+          note: { text: "Fridge moved.", lang: "en" },
+          location: {
+            lat: 91,
+            lng: 0,
+            accuracyM: 5,
+            capturedAt: new Date(NOW.getTime() + 60_000),
+          },
+        }),
+      ).rejects.toThrow(/location\.lat/);
+
+      for (const spy of [log, error, warn]) {
+        for (const args of spy.mock.calls) {
+          const text = args.map(String).join(" ");
+          expect(text).not.toContain("-36.848");
+          expect(text).not.toContain("174.763");
+          expect(text).not.toContain("12.6");
+        }
+      }
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("跳步被拒：grabbed 时直接 accept，状态不变、不上传照片、不记账", async () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
@@ -849,6 +1042,90 @@ describe("reject：Requester 打回完工（#102）", () => {
     // 打回记录不被重交抹掉
     expect(resubmitted.rejections).toHaveLength(1);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Rework 重交带新定位：evidence 整体重建，新定位覆盖旧定位", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: new Date(NOW.getTime() + 30_000),
+      },
+    });
+    await marketplace.reject("r1", assignment.id, rejectInput());
+
+    const resubmitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["rework-photo-bytes"],
+        note: { text: "Fixed and cleaned.", lang: "en" },
+        location: {
+          lat: -41.28646,
+          lng: 174.77623,
+          accuracyM: 40.4,
+          capturedAt: new Date(NOW.getTime() + 60_000),
+        },
+      },
+    );
+
+    // 定位跟 evidence 一起整体替换：旧坐标、旧采集时间都不在
+    expect(resubmitted.evidence?.location).toEqual({
+      lat: -41.2865,
+      lng: 174.7762,
+      accuracyM: 40,
+      capturedAt: new Date(NOW.getTime() + 60_000),
+    });
+  });
+
+  it("Rework 重交不带定位：旧定位也清掉；Check-in 定位保留", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: new Date(NOW.getTime() + 30_000),
+      },
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: new Date(NOW.getTime() + 45_000),
+      },
+    });
+    await marketplace.reject("r1", assignment.id, rejectInput());
+
+    const resubmitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["rework-photo-bytes"],
+        note: { text: "Fixed and cleaned.", lang: "en" },
+      },
+    );
+
+    // 新提交没带定位：evidence 整体重建，旧定位也清掉
+    expect(resubmitted.evidence).not.toHaveProperty("location");
+    // Check-in 定位属于 Check-in，不随重交清掉
+    expect(resubmitted.checkInLocation).toEqual({
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 13,
+      capturedAt: new Date(NOW.getTime() + 30_000),
+    });
   });
 
   it("Rework 重交后同样通知 Requester（#104 验收标准①）", async () => {
