@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
+import type { Lang } from "../i18n";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type {
   Assignment,
@@ -9,9 +10,12 @@ import type {
   CompletionEvidence,
   Job,
   NewJob,
+  OtpChallenge,
   Payout,
   Repository,
   SystemState,
+  User,
+  UserRole,
 } from "../core/ports";
 import * as schema from "./schema";
 
@@ -39,6 +43,8 @@ type JobRow = typeof schema.jobs.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
 type PayoutRow = typeof schema.payouts.$inferSelect;
+type UserRow = typeof schema.users.$inferSelect;
+type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   return {
@@ -96,6 +102,49 @@ function payoutFromRow(row: PayoutRow): Payout {
     operatorId: row.operatorId,
     lines: row.lines,
   };
+}
+
+function userFromRow(row: UserRow): User {
+  const user: User = {
+    id: row.id,
+    phone: row.phone,
+    role: row.role,
+    createdAt: row.createdAt,
+  };
+  // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
+  if (row.lang !== null) user.lang = row.lang;
+  return user;
+}
+
+function otpChallengeFromRow(row: OtpChallengeRow): OtpChallenge {
+  return {
+    phone: row.phone,
+    codeHash: row.codeHash,
+    expiresAt: row.expiresAt,
+    attempts: row.attempts,
+    lastSentAt: row.lastSentAt,
+  };
+}
+
+/**
+ * 判断是否为指定约束上的唯一约束冲突（pg 的 23505）。
+ * Drizzle 会把 pg 错误包进 DrizzleQueryError，原始错误挂在 cause 上，
+ * 两层都要看。
+ */
+function isUniqueViolationOn(error: unknown, constraint: string): boolean {
+  let candidate: unknown = error;
+  for (let depth = 0; depth < 2 && typeof candidate === "object" && candidate !== null; depth++) {
+    const { code, constraint: violated, cause } = candidate as {
+      code?: unknown;
+      constraint?: unknown;
+      cause?: unknown;
+    };
+    if (code === "23505" && violated === constraint) {
+      return true;
+    }
+    candidate = cause;
+  }
+  return false;
 }
 
 export class PostgresRepository implements Repository {
@@ -305,6 +354,91 @@ export class PostgresRepository implements Repository {
         target: schema.systemState.id,
         set: { lastAdvancedAt: state.lastAdvancedAt },
       });
+  }
+
+  async createUser(input: {
+    id?: string;
+    phone: string;
+    role: UserRole;
+    lang?: Lang;
+  }): Promise<User> {
+    try {
+      const rows = await this.db
+        .insert(schema.users)
+        .values({
+          id: input.id ?? crypto.randomUUID(),
+          phone: input.phone,
+          role: input.role,
+          lang: input.lang ?? null,
+          createdAt: new Date(),
+        })
+        .returning();
+      return userFromRow(rows[0]);
+    } catch (error) {
+      // 并发下先查后插会漏：唯一约束兜底，转成业务错误不冒成 500。
+      // 错误信息里不带手机号（日志只露后 3 位的约定）。
+      if (isUniqueViolationOn(error, "users_phone_unique")) {
+        throw new Error("createUser: phone already registered");
+      }
+      throw error;
+    }
+  }
+
+  async getUser(id: string): Promise<User | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.id, id));
+    return rows.length === 0 ? undefined : userFromRow(rows[0]);
+  }
+
+  async getUserByPhone(phone: string): Promise<User | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.phone, phone));
+    return rows.length === 0 ? undefined : userFromRow(rows[0]);
+  }
+
+  async updateUserLang(id: string, lang: Lang): Promise<void> {
+    const rows = await this.db
+      .update(schema.users)
+      .set({ lang })
+      .where(eq(schema.users.id, id))
+      .returning({ id: schema.users.id });
+    if (rows.length === 0) {
+      throw new Error(`updateUserLang: user ${id} not found`);
+    }
+  }
+
+  async saveOtpChallenge(challenge: OtpChallenge): Promise<void> {
+    // 每个手机号只有最新一条挑战：upsert 覆盖。
+    await this.db
+      .insert(schema.otpChallenges)
+      .values(challenge)
+      .onConflictDoUpdate({
+        target: schema.otpChallenges.phone,
+        set: {
+          codeHash: challenge.codeHash,
+          expiresAt: challenge.expiresAt,
+          attempts: challenge.attempts,
+          lastSentAt: challenge.lastSentAt,
+        },
+      });
+  }
+
+  async getOtpChallenge(phone: string): Promise<OtpChallenge | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.otpChallenges)
+      .where(eq(schema.otpChallenges.phone, phone));
+    return rows.length === 0 ? undefined : otpChallengeFromRow(rows[0]);
+  }
+
+  async deleteOtpChallenge(phone: string): Promise<void> {
+    await this.db
+      .delete(schema.otpChallenges)
+      .where(eq(schema.otpChallenges.phone, phone));
   }
 
   exclusive<T>(

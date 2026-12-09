@@ -25,6 +25,6 @@ export const describePg = describe.skipIf(!pgTestUrl());
  */
 export async function truncateAll(pool: Pool): Promise<void> {
   await pool.query(
-    "TRUNCATE jobs, assignments, ledger_entries, payouts, system_state RESTART IDENTITY",
+    "TRUNCATE jobs, assignments, ledger_entries, payouts, system_state, users, otp_challenges RESTART IDENTITY",
   );
 }

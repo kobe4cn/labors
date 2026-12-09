@@ -1,0 +1,75 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  CODE_TTL_MS,
+  MAX_ATTEMPTS,
+  RESEND_INTERVAL_MS,
+  generateCode,
+  hashCode,
+  maskPhone,
+  normalizePhone,
+} from "./otp";
+
+describe("normalizePhone", () => {
+  it("去掉空格后返回原样合法的 E.164 号码", () => {
+    expect(normalizePhone("+64 21 123 4567")).toBe("+64211234567");
+    expect(normalizePhone("+64211234567")).toBe("+64211234567");
+  });
+
+  it("0 开头的本地号码转成 +64（默认国家码）", () => {
+    expect(normalizePhone("0211234567")).toBe("+64211234567");
+    expect(normalizePhone("021 123 4567")).toBe("+64211234567");
+    expect(normalizePhone("09 345 6789")).toBe("+6493456789");
+  });
+
+  it("不合法的输入返回 undefined", () => {
+    expect(normalizePhone("")).toBeUndefined();
+    expect(normalizePhone("abc")).toBeUndefined();
+    expect(normalizePhone("12345")).toBeUndefined();
+    // 不带国家码也不以 0 开头：既不是本地格式也不是 E.164
+    expect(normalizePhone("211234567")).toBeUndefined();
+    expect(normalizePhone("+64")).toBeUndefined();
+  });
+});
+
+describe("maskPhone", () => {
+  it("只显示后 3 位，其余用 * 遮住", () => {
+    expect(maskPhone("+64211234567")).toBe("*********567");
+    expect(maskPhone("+6493456789")).toBe("********789");
+  });
+
+  it("不足 3 位时全遮", () => {
+    expect(maskPhone("12")).toBe("**");
+  });
+});
+
+describe("generateCode", () => {
+  it("返回 6 位数字字符串（不足位补 0）", () => {
+    for (let i = 0; i < 50; i++) {
+      expect(generateCode()).toMatch(/^\d{6}$/);
+    }
+  });
+});
+
+describe("hashCode", () => {
+  it("同一手机号 + 验证码得到同一哈希；明文不出现在哈希里", () => {
+    expect(hashCode("+64211234567", "123456")).toBe(
+      hashCode("+64211234567", "123456"),
+    );
+    expect(hashCode("+64211234567", "123456")).not.toBe(
+      hashCode("+64211234567", "654321"),
+    );
+    expect(hashCode("+64211234567", "123456")).not.toBe(
+      hashCode("+6493456789", "123456"),
+    );
+    expect(hashCode("+64211234567", "123456")).not.toContain("123456");
+  });
+});
+
+describe("规则常量", () => {
+  it("验证码 5 分钟有效、最多 5 次尝试、60 秒内不能重发", () => {
+    expect(CODE_TTL_MS).toBe(5 * 60_000);
+    expect(MAX_ATTEMPTS).toBe(5);
+    expect(RESEND_INTERVAL_MS).toBe(60_000);
+  });
+});

@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import type { Lang } from "../i18n";
 import type { NewLedgerEntry } from "./ledger";
-import type { Assignment, NewJob, Repository } from "./ports";
+import type { Assignment, NewJob, OtpChallenge, Repository } from "./ports";
 
 /**
  * Repository 契约用例：同一套用例分别跑 InMemoryRepository
@@ -279,6 +280,98 @@ export function repositoryContract(
       const second = { lastAdvancedAt: new Date("2026-01-05T13:00:00.000Z") };
       await repo.saveSystemState(second);
       expect(await repo.getSystemState()).toEqual(second);
+    });
+
+    it("createUser 分配 id 与 createdAt，getUser / getUserByPhone 把整条 User（含 lang）原样读回", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "worker",
+        lang: "zh-CN",
+      });
+      expect(typeof saved.id).toBe("string");
+      expect(saved.createdAt).toEqual(expect.any(Date));
+      expect(saved).toEqual({
+        id: saved.id,
+        phone: "+64211234567",
+        role: "worker",
+        lang: "zh-CN",
+        createdAt: saved.createdAt,
+      });
+      expect(await repo.getUser(saved.id)).toEqual(saved);
+      expect(await repo.getUserByPhone("+64211234567")).toEqual(saved);
+
+      // lang 可空：不传时返回里没有这个键
+      const noLang = await repo.createUser({
+        phone: "+6493456789",
+        role: "requester",
+      });
+      expect("lang" in noLang).toBe(false);
+      expect(await repo.getUserByPhone("+6493456789")).toEqual(noLang);
+    });
+
+    it("createUser 手机号重复抛错（含并发下的唯一约束冲突）", async () => {
+      await repo.createUser({ phone: "+64211234567", role: "worker" });
+      await expect(
+        repo.createUser({ phone: "+64211234567", role: "requester" }),
+      ).rejects.toThrow(/already registered/);
+    });
+
+    it("getUser / getUserByPhone 查不存在的返回 undefined", async () => {
+      expect(await repo.getUser("missing")).toBeUndefined();
+      expect(await repo.getUserByPhone("+64211234567")).toBeUndefined();
+    });
+
+    it("updateUserLang 更新界面语言；用户不存在抛 not found", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "worker",
+        lang: "en",
+      });
+      const lang: Lang = "zh-CN";
+      await repo.updateUserLang(saved.id, lang);
+      expect(await repo.getUser(saved.id)).toEqual({ ...saved, lang });
+
+      await expect(
+        repo.updateUserLang("missing", lang),
+      ).rejects.toThrow(/not found/);
+    });
+
+    it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
+      const first: OtpChallenge = {
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      };
+      await repo.saveOtpChallenge(first);
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(first);
+
+      const second: OtpChallenge = {
+        ...first,
+        codeHash: "hash-2",
+        expiresAt: new Date("2026-01-05T08:06:00.000Z"),
+        attempts: 3,
+      };
+      await repo.saveOtpChallenge(second);
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(second);
+      // 每个手机号只有一条挑战
+      expect(await repo.getOtpChallenge("+6493456789")).toBeUndefined();
+    });
+
+    it("deleteOtpChallenge 删除后查不到；删不存在的手机号不抛错", async () => {
+      await repo.saveOtpChallenge({
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.deleteOtpChallenge("+64211234567");
+      expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+      await expect(
+        repo.deleteOtpChallenge("+6493456789"),
+      ).resolves.toBeUndefined();
     });
 
     describe("exclusive", () => {

@@ -1,3 +1,4 @@
+import type { Lang } from "../i18n";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import type {
@@ -7,12 +8,15 @@ import type {
   Job,
   NewJob,
   Notifier,
+  OtpChallenge,
   PaymentGateway,
   Payout,
   PhotoStore,
   Repository,
+  SmsSender,
   SystemState,
   Translator,
+  User,
 } from "./ports";
 
 /**
@@ -87,12 +91,30 @@ function copyPayout(payout: Payout): Payout {
   };
 }
 
+function copyUser(user: User): User {
+  return {
+    ...user,
+    ...(user.lang === undefined ? {} : { lang: user.lang }),
+    createdAt: new Date(user.createdAt),
+  };
+}
+
+function copyOtpChallenge(challenge: OtpChallenge): OtpChallenge {
+  return {
+    ...challenge,
+    expiresAt: new Date(challenge.expiresAt),
+    lastSentAt: new Date(challenge.lastSentAt),
+  };
+}
+
 /** 全内存 Repository：保存顺序即列表顺序。 */
 export class InMemoryRepository implements Repository {
   private readonly jobs = new Map<string, Job>();
   private readonly assignments: Assignment[] = [];
   private readonly ledger: LedgerEntry[] = [];
   private readonly payouts: Payout[] = [];
+  private readonly users = new Map<string, User>();
+  private readonly otpChallenges = new Map<string, OtpChallenge>();
   private systemState: SystemState | undefined;
   /** 每个 key 一条 promise 链：同一 key 串行，不同 key 互不影响。 */
   private readonly exclusiveTurns = new Map<
@@ -203,6 +225,64 @@ export class InMemoryRepository implements Repository {
     this.systemState = { lastAdvancedAt: new Date(state.lastAdvancedAt) };
   }
 
+  async createUser(input: {
+    id?: string;
+    phone: string;
+    role: User["role"];
+    lang?: Lang;
+  }): Promise<User> {
+    // 错误信息里不带手机号（日志只露后 3 位的约定）。
+    for (const existing of this.users.values()) {
+      if (existing.phone === input.phone) {
+        throw new Error("createUser: phone already registered");
+      }
+    }
+    const id = input.id ?? crypto.randomUUID();
+    if (this.users.has(id)) {
+      throw new Error(`createUser: user ${id} already exists`);
+    }
+    const saved: User = {
+      id,
+      phone: input.phone,
+      role: input.role,
+      ...(input.lang === undefined ? {} : { lang: input.lang }),
+      createdAt: new Date(),
+    };
+    this.users.set(id, copyUser(saved));
+    return copyUser(saved);
+  }
+
+  async getUser(id: string): Promise<User | undefined> {
+    const user = this.users.get(id);
+    return user === undefined ? undefined : copyUser(user);
+  }
+
+  async getUserByPhone(phone: string): Promise<User | undefined> {
+    const user = [...this.users.values()].find((u) => u.phone === phone);
+    return user === undefined ? undefined : copyUser(user);
+  }
+
+  async updateUserLang(id: string, lang: Lang): Promise<void> {
+    const user = this.users.get(id);
+    if (user === undefined) {
+      throw new Error(`updateUserLang: user ${id} not found`);
+    }
+    this.users.set(id, copyUser({ ...user, lang }));
+  }
+
+  async saveOtpChallenge(challenge: OtpChallenge): Promise<void> {
+    this.otpChallenges.set(challenge.phone, copyOtpChallenge(challenge));
+  }
+
+  async getOtpChallenge(phone: string): Promise<OtpChallenge | undefined> {
+    const challenge = this.otpChallenges.get(phone);
+    return challenge === undefined ? undefined : copyOtpChallenge(challenge);
+  }
+
+  async deleteOtpChallenge(phone: string): Promise<void> {
+    this.otpChallenges.delete(phone);
+  }
+
   exclusive<T>(
     key: "payout" | "advance",
     fn: () => Promise<T>,
@@ -274,6 +354,20 @@ export class FakeNotifier implements Notifier {
 
   notify(userId: string, message: string): void {
     this.notifications.push({ userId, message });
+  }
+}
+
+export interface SentSms {
+  phone: string;
+  message: string;
+}
+
+/** 记录发出的短信的假短信渠道；测试从这里取验证码明文。 */
+export class FakeSmsSender implements SmsSender {
+  readonly sent: SentSms[] = [];
+
+  async sendSms(phone: string, message: string): Promise<void> {
+    this.sent.push({ phone, message });
   }
 }
 
