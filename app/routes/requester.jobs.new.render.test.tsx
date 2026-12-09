@@ -1,4 +1,4 @@
-// 发布工单页渲染测试（#168 打回 3）：支付网关不可用（生产配置）时不渲染
+// 发布工单页渲染测试（issue 168 打回 3）：支付网关不可用（生产配置）时不渲染
 // 「测试支付」提示和「确认并付款」按钮，改显示「在线支付尚未开放」说明；
 // dev 配置照常显示两者。写法照 app/routes/requester.jobs.render.test.tsx
 // （createRoutesStub + hydrationData，renderToStaticMarkup）。
