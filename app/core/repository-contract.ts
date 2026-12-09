@@ -640,6 +640,7 @@ export function repositoryContract(
         phone: "+64211234567",
         role: "worker",
         lang: "zh-CN",
+        sessionVersion: 0,
         createdAt: saved.createdAt,
       });
       expect(await repo.getUser(saved.id)).toEqual(saved);
@@ -693,6 +694,39 @@ export function repositoryContract(
       await expect(
         repo.updateUserLang("missing", lang),
       ).rejects.toThrow(/not found/);
+    });
+
+    it("bumpSessionVersion 带期望版本的条件自增：匹配才加 1，不匹配或用户不存在时静默不变", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "worker",
+      });
+      expect(saved.sessionVersion).toBe(0);
+
+      // 期望版本匹配时加 1；退出 → 重登录 → 再退出，每步用新版本各加 1。
+      await repo.bumpSessionVersion(saved.id, 0);
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(1);
+      await repo.bumpSessionVersion(saved.id, 1);
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(2);
+
+      // 期望版本不匹配（旧 cookie 里的 sv）时不能加：否则已作废的 cookie
+      // 还能在用户每次重登录后再把新会话踢下线（PR #137 review 打回）。
+      await repo.bumpSessionVersion(saved.id, 0);
+      await repo.bumpSessionVersion(saved.id, 99);
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(2);
+
+      // 并发两次同期望（两台设备同时退出）：单条条件更新下恰一次生效。
+      await Promise.all([
+        repo.bumpSessionVersion(saved.id, 2),
+        repo.bumpSessionVersion(saved.id, 2),
+      ]);
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(3);
+
+      // 不存在的用户：静默无操作，也不影响别人。
+      await expect(
+        repo.bumpSessionVersion("missing", 0),
+      ).resolves.toBeUndefined();
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(3);
     });
 
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {

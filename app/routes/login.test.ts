@@ -602,8 +602,8 @@ describe("跨站防护（Origin / Referer 校验）", () => {
     expect(state.sms!.sent).toEqual([]);
   });
 
-  it("logout：跨站 Origin 403 且不清 cookie；同站 Origin 照常 302 清掉", async () => {
-    const { logout } = await loadRoutes();
+  it("logout：跨站 Origin 403 且不清 cookie 也不作废会话；同站 Origin 照常 302 清掉并作废", async () => {
+    const { logout, getCurrentUser } = await loadRoutes();
     const saved = await state.repo!.createUser({
       id: "worker-1",
       phone: "+64210000002",
@@ -620,6 +620,10 @@ describe("跨站防护（Origin / Referer 校验）", () => {
     )) as Response;
     expect(rejected.status).toBe(403);
     expect(rejected.headers.get("Set-Cookie")).toBeNull();
+    // 跨站被拒时版本号不能加：退出前的 cookie 仍然有效。
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toEqual(saved);
 
     const allowed = (await logout.action(
       postForm<LogoutRoute.ActionArgs>("/logout", new URLSearchParams(), {
@@ -629,6 +633,10 @@ describe("跨站防护（Origin / Referer 校验）", () => {
     )) as Response;
     expect(allowed.status).toBe(302);
     expect(allowed.headers.get("Set-Cookie")).toContain("labors_session=");
+    // 同站退出作废会话：旧 cookie（未到期）解析为未登录。
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toBeUndefined();
   });
 });
 

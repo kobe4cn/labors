@@ -135,6 +135,7 @@ function userFromRow(row: UserRow): User {
     id: row.id,
     phone: row.phone,
     role: row.role,
+    sessionVersion: row.sessionVersion,
     createdAt: row.createdAt,
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
@@ -465,6 +466,23 @@ export class PostgresRepository implements Repository {
     if (rows.length === 0) {
       throw new Error(`updateUserLang: user ${id} not found`);
     }
+  }
+
+  async bumpSessionVersion(id: string, expectedVersion: number): Promise<void> {
+    // 单条条件更新（ADR 0005）：只有当前版本仍是期望值才加 1。旧 cookie
+    // 的 sv 不匹配（已退出过 / 号被顶）或用户不存在时影响 0 行，按契约
+    // 静默无操作——已作废的 cookie 不能再递增版本把新会话踢下线
+    // （PR #137 review 打回）。并发同期望的两次恰一次生效：后到的
+    // UPDATE 在行锁上等待，拿到锁后重判条件已不满足。
+    await this.db
+      .update(schema.users)
+      .set({ sessionVersion: sql`${schema.users.sessionVersion} + 1` })
+      .where(
+        and(
+          eq(schema.users.id, id),
+          eq(schema.users.sessionVersion, expectedVersion),
+        ),
+      );
   }
 
   async saveOtpChallenge(

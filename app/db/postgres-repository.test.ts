@@ -274,12 +274,14 @@ describePg("PostgresChatStore", () => {
       id: "requester-1",
       phone: "+64210000001",
       role: "requester",
+      sessionVersion: 0,
       createdAt: SENT_AT,
     };
     const worker: User = {
       id: "worker-1",
       phone: "+64210000002",
       role: "worker",
+      sessionVersion: 0,
       createdAt: SENT_AT,
     };
     const notifier = new FakeNotifier();
