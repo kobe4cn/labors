@@ -135,8 +135,8 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   // 照实显示，文案归入 500 一类。
   const status = isRouteErrorResponse(error) ? error.status : 500;
   const kind = errorKind(status);
-  const { title, body } = ERROR_COPY[kind]!;
-  const Icon = ERROR_ICON[kind]!;
+  const { title, body } = ERROR_COPY[kind];
+  const Icon = ERROR_ICON[kind];
   const stack =
     import.meta.env.DEV && error instanceof Error ? error.stack : undefined;
 
