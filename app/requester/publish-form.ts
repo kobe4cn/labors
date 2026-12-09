@@ -62,14 +62,14 @@ function fieldString(form: FormData, name: PublishField): string | null {
 }
 
 export function parsePublishForm(form: FormData): PublishFormResult {
-  const values = {
+  const values: Record<PublishField, string> = {
     title: "",
     description: "",
     price: "",
     date: "",
     start: "",
     end: "",
-  } as Record<PublishField, string>;
+  };
   const errors: Partial<Record<PublishField, PublishErrorCode>> = {};
 
   for (const name of Object.keys(values) as PublishField[]) {
