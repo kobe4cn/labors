@@ -58,7 +58,7 @@ describe("app.css 设计 token", () => {
   });
 });
 
-describe("自托管 Inter 与开发切换条", () => {
+describe("自托管 Inter", () => {
   it("root.tsx 不再引用 Google Fonts 外链", () => {
     expect(rootTsx).not.toContain("fonts.googleapis.com");
     expect(rootTsx).not.toContain("fonts.gstatic.com");
@@ -69,10 +69,10 @@ describe("自托管 Inter 与开发切换条", () => {
     expect(pkg.dependencies["@fontsource-variable/inter"]).toBeDefined();
   });
 
-  it("开发切换条是 36px 深色条，带 DEV 标记", () => {
-    expect(rootTsx).toContain("h-9");
-    expect(rootTsx).toContain("bg-foreground");
-    expect(rootTsx).toContain("DEV");
+  it("root.tsx 不再引用开发用户切换条（#108）", () => {
+    expect(rootTsx).not.toContain("dev-session.server");
+    expect(rootTsx).not.toContain("DevSwitcher");
+    expect(rootTsx).not.toContain("devUser");
   });
 
   it("root.tsx 里没有 Tailwind 原色类和裸 hex", () => {

@@ -1,8 +1,7 @@
 // English dictionary, page-shared keys under `common.*`.
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  // Dev switcher
-  "common.switcher.user": "User",
+  // Language switcher
   "common.switcher.lang": "Language",
   "common.switcher.submit": "Switch",
   "common.lang.en": "English",

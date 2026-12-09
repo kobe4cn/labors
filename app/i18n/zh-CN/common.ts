@@ -3,8 +3,7 @@
 import enCommon from "../en/common";
 
 const zhCN: Record<keyof typeof enCommon, string> = {
-  // Dev 切换器
-  "common.switcher.user": "用户",
+  // 语言切换器
   "common.switcher.lang": "语言",
   "common.switcher.submit": "切换",
   "common.lang.en": "English",
