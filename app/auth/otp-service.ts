@@ -99,21 +99,26 @@ export function createOtpService(deps: {
       return { ok: false, reason: "expired" };
     }
 
-    if (hashCode(phone, code) !== challenge.codeHash) {
-      const attempts = challenge.attempts + 1;
+    const { codeHash } = challenge;
+    if (hashCode(phone, code) !== codeHash) {
+      // 原子计次（不是读后写）：并发错码不会绕过上限；挑战已被
+      // 验证成功删掉或被重发覆盖时不会写回旧码。
+      const attempts = await repo.recordOtpFailure(phone, codeHash);
+      if (attempts === undefined) {
+        return { ok: false, reason: "no_challenge" };
+      }
       if (attempts >= MAX_ATTEMPTS) {
         // 错满次数：作废这条挑战，得重新发码。
-        await repo.deleteOtpChallenge(phone);
+        await repo.deleteOtpChallenge(phone, codeHash);
         return { ok: false, reason: "too_many_attempts" };
       }
-      await repo.saveOtpChallenge({ ...challenge, attempts });
       return { ok: false, reason: "wrong_code" };
     }
 
     // 码对了：老用户直接登录（角色不变），新用户按所选角色注册。
     const existing = await repo.getUserByPhone(phone);
     if (existing !== undefined) {
-      await repo.deleteOtpChallenge(phone);
+      await repo.deleteOtpChallenge(phone, codeHash);
       return { ok: true, user: existing };
     }
     if (role === undefined) {
@@ -136,7 +141,7 @@ export function createOtpService(deps: {
       }
       user = existing;
     }
-    await repo.deleteOtpChallenge(phone);
+    await repo.deleteOtpChallenge(phone, codeHash);
     return { ok: true, user };
   }
 

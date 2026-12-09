@@ -226,8 +226,17 @@ export interface Repository {
   /** 按手机号 upsert 一条验证码挑战（同手机号只有最新一条）。 */
   saveOtpChallenge(challenge: OtpChallenge): Promise<void>;
   getOtpChallenge(phone: string): Promise<OtpChallenge | undefined>;
-  /** 删除该手机号的挑战：验证成功或作废后调用；不存在时静默。 */
-  deleteOtpChallenge(phone: string): Promise<void>;
+  /**
+   * 删除该手机号的挑战：验证成功或作废后调用；不存在时静默。
+   * 传 codeHash 时只删哈希相符的那条，免得误删并发重发的新码。
+   */
+  deleteOtpChallenge(phone: string, codeHash?: string): Promise<void>;
+  /**
+   * 原子地给一次错误尝试计次：只有该手机号的挑战仍在且 codeHash 相符时
+   * attempts + 1 并返回新值；挑战已删或已被重发覆盖时返回 undefined，
+   * 不会把挑战写回（不是 upsert）。PostgreSQL 用带条件的 UPDATE。
+   */
+  recordOtpFailure(phone: string, codeHash: string): Promise<number | undefined>;
   /**
    * 互斥段：同一 key 的调用串行执行（上一次结束——无论成败——后
    * 才开始下一次），跨进程有效（PostgreSQL 用 advisory lock）；

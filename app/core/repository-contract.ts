@@ -374,6 +374,61 @@ export function repositoryContract(
       ).resolves.toBeUndefined();
     });
 
+    it("recordOtpFailure 原子加一：并发 10 次后 attempts 为 10，各次返回值互不相同", async () => {
+      await repo.saveOtpChallenge({
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () =>
+          repo.recordOtpFailure("+64211234567", "hash-1"),
+        ),
+      );
+      expect([...results].sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+      ]);
+      expect((await repo.getOtpChallenge("+64211234567"))?.attempts).toBe(10);
+    });
+
+    it("recordOtpFailure 不 upsert：挑战不存在或 codeHash 不符（已被重发覆盖）时返回 undefined、不改存储", async () => {
+      const challenge: OtpChallenge = {
+        phone: "+64211234567",
+        codeHash: "hash-1",
+        expiresAt: new Date("2026-01-05T08:05:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:00:00.000Z"),
+      };
+      await repo.saveOtpChallenge(challenge);
+      expect(
+        await repo.recordOtpFailure("+64211234567", "hash-old"),
+      ).toBeUndefined();
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(challenge);
+
+      await repo.deleteOtpChallenge("+64211234567");
+      expect(
+        await repo.recordOtpFailure("+64211234567", "hash-1"),
+      ).toBeUndefined();
+      expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+    });
+
+    it("deleteOtpChallenge 带 codeHash 时只删哈希相符的那条（不误删刚重发的新码）", async () => {
+      const fresh: OtpChallenge = {
+        phone: "+64211234567",
+        codeHash: "hash-new",
+        expiresAt: new Date("2026-01-05T08:06:00.000Z"),
+        attempts: 0,
+        lastSentAt: new Date("2026-01-05T08:01:00.000Z"),
+      };
+      await repo.saveOtpChallenge(fresh);
+      await repo.deleteOtpChallenge("+64211234567", "hash-old");
+      expect(await repo.getOtpChallenge("+64211234567")).toEqual(fresh);
+      await repo.deleteOtpChallenge("+64211234567", "hash-new");
+      expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+    });
+
     describe("exclusive", () => {
       it("同一 key 的两次并发调用串行执行：第二个 fn 等第一个结束后才开始", async () => {
         let openGate: () => void = () => {};

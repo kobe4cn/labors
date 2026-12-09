@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { FakeClock, FakeSmsSender, InMemoryRepository } from "../core/fakes";
-import type { User } from "../core/ports";
+import type { OtpChallenge, User } from "../core/ports";
 import { CODE_TTL_MS, MAX_ATTEMPTS, RESEND_INTERVAL_MS, hashCode } from "./otp";
 import { createOtpService } from "./otp-service";
 
@@ -39,6 +39,37 @@ class RaceWindowRepository extends InMemoryRepository {
       return undefined;
     }
     return super.getUserByPhone(phone);
+  }
+}
+
+/** 让下一次 getOtpChallenge 读完后停住，直到测试放行（模拟读后写的窗口）。 */
+class PausingOtpReadRepository extends InMemoryRepository {
+  private gate: Promise<void> | undefined;
+  private onPaused: () => void = () => {};
+  readPaused: Promise<void> = Promise.resolve();
+
+  pauseNextRead(): () => void {
+    let release: () => void = () => {};
+    this.gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    this.readPaused = new Promise((resolve) => {
+      this.onPaused = resolve;
+    });
+    return release;
+  }
+
+  override async getOtpChallenge(
+    phone: string,
+  ): Promise<OtpChallenge | undefined> {
+    const challenge = await super.getOtpChallenge(phone);
+    const gate = this.gate;
+    if (gate !== undefined) {
+      this.gate = undefined;
+      this.onPaused();
+      await gate;
+    }
+    return challenge;
   }
 }
 
@@ -151,6 +182,59 @@ describe("verifyCode 的过期与限次", () => {
     expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
 
     // 挑战已删：拿到真码再试也只能重新发码
+    expect(await otp.verifyCode("+64211234567", code)).toEqual({
+      ok: false,
+      reason: "no_challenge",
+    });
+  });
+});
+
+describe("verifyCode 的并发", () => {
+  it("并发发 10 个错码：至多 4 个 wrong_code，其余 too_many_attempts / no_challenge，之后正确码也是 no_challenge", async () => {
+    const { repo, sms, otp } = setup();
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    const results = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        otp.verifyCode("+64211234567", wrongCode(sms)),
+      ),
+    );
+    const reasons = results.map((r) => (r.ok ? "ok" : r.reason));
+    expect(
+      reasons.filter((r) => r === "wrong_code").length,
+    ).toBeLessThanOrEqual(MAX_ATTEMPTS - 1);
+    for (const reason of reasons) {
+      expect(["wrong_code", "too_many_attempts", "no_challenge"]).toContain(
+        reason,
+      );
+    }
+
+    expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+    expect(await otp.verifyCode("+64211234567", code)).toEqual({
+      ok: false,
+      reason: "no_challenge",
+    });
+  });
+
+  it("已用掉的码不会复活：错码请求读到挑战后、正确码先验证成功删掉挑战，错码计次不把挑战写回", async () => {
+    const clock = new FakeClock(NOW);
+    const sms = new FakeSmsSender();
+    const repo = new PausingOtpReadRepository();
+    const otp = createOtpService({ clock, repo, sms });
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    // 错码请求读出挑战后停住；正确码请求趁这时验证成功、删掉挑战。
+    const release = repo.pauseNextRead();
+    const wrong = otp.verifyCode("+64211234567", wrongCode(sms), "worker");
+    await repo.readPaused;
+    const right = await otp.verifyCode("+64211234567", code, "worker");
+    expect(right.ok).toBe(true);
+    release();
+
+    expect(await wrong).toEqual({ ok: false, reason: "no_challenge" });
+    expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
     expect(await otp.verifyCode("+64211234567", code)).toEqual({
       ok: false,
       reason: "no_challenge",

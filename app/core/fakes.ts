@@ -279,8 +279,27 @@ export class InMemoryRepository implements Repository {
     return challenge === undefined ? undefined : copyOtpChallenge(challenge);
   }
 
-  async deleteOtpChallenge(phone: string): Promise<void> {
-    this.otpChallenges.delete(phone);
+  async deleteOtpChallenge(phone: string, codeHash?: string): Promise<void> {
+    const challenge = this.otpChallenges.get(phone);
+    if (
+      challenge !== undefined &&
+      (codeHash === undefined || challenge.codeHash === codeHash)
+    ) {
+      this.otpChallenges.delete(phone);
+    }
+  }
+
+  async recordOtpFailure(
+    phone: string,
+    codeHash: string,
+  ): Promise<number | undefined> {
+    // 读与改之间没有 await：单线程下就是原子的。
+    const challenge = this.otpChallenges.get(phone);
+    if (challenge === undefined || challenge.codeHash !== codeHash) {
+      return undefined;
+    }
+    challenge.attempts += 1;
+    return challenge.attempts;
   }
 
   exclusive<T>(
