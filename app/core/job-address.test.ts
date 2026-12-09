@@ -40,6 +40,30 @@ describe("normalizeJobAddress × 恶意输入用例集：邮编", () => {
   it.each(nonStrings)("$label：拒绝，不抛 TypeError", ({ value }) => {
     expect(() => normalizeJobAddress(validAddress({ postcode: value }))).toThrow();
   });
+
+  // 位数边界（#191，#163 验收发现）：必须恰好 4 位——5 位、6 位、3 位、
+  // 夹字母、夹空格都拒绝；先 trim 再校验，所以前后空白不算位数。
+  it.each([
+    { label: "5 位数字", value: "12345" },
+    { label: "6 位数字", value: "123456" },
+    { label: "3 位数字", value: "123" },
+    { label: "4 位中夹字母", value: "12a4" },
+    { label: "4 位中夹空格", value: "10 62" },
+  ])("位数边界 $label：拒绝", ({ value }) => {
+    expect(() => normalizeJobAddress(validAddress({ postcode: value }))).toThrow(
+      /address\.postcode/,
+    );
+  });
+
+  it.each([
+    { label: "恰好 4 位", value: "1062" },
+    { label: "前后空白", value: " 1062 " },
+    { label: "前后 tab 和换行", value: "\t1062\n" },
+  ])("位数边界 $label：接受，trim 后是 1062", ({ value }) => {
+    expect(normalizeJobAddress(validAddress({ postcode: value })).postcode).toBe(
+      "1062",
+    );
+  });
 });
 
 describe.each(["street", "suburb", "city"] as const)(
