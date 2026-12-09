@@ -1,4 +1,4 @@
-// 工单详情页的渲染测试（#143）：标题、描述、状态徽章文字、时间窗口都在，
+// 工单详情页的渲染测试（143）：标题、描述、状态徽章文字、时间窗口都在，
 // PriceBreakdown 里 Job 价格、Service Fee、合计三个金额分开出现（ADR 0004
 // 价格透明：分两行、合计单独一行）。写法照 app/routes/requester.jobs.render.
 // test.tsx（createRoutesStub + 两层 hydrationData + renderToStaticMarkup 查串）。

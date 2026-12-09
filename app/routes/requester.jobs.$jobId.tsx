@@ -1,4 +1,4 @@
-// Requester 的工单详情页（#143，design-system/labors/pages/requester.md
+// Requester 的工单详情页（143，design-system/labors/pages/requester.md
 // 「工单详情 / 验收」——Worker 卡片、Timeline、验收操作在后续票）：显示
 // 工单标题、描述、状态徽章、新西兰本地时间的时间窗口，以及
 // PriceBreakdown（Job 价格与 Service Fee 分两行、合计单独一行，ADR 0004）。
