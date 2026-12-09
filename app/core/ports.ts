@@ -1,3 +1,4 @@
+import type { Lang } from "../i18n";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 
@@ -21,6 +22,11 @@ export interface PaymentGateway {
 /** 通知渠道（站内信 / 邮件 / 推送的具体实现在外围）。 */
 export interface Notifier {
   notify(userId: string, message: string): void;
+}
+
+/** 短信渠道：验证码的发送口（#7 的决定：验证码走短信）。 */
+export interface SmsSender {
+  sendSms(phone: string, message: string): Promise<void>;
 }
 
 /** 翻译服务：用户内容保存原文，展示时可按语言翻译。 */
@@ -131,6 +137,48 @@ export interface Payout {
 }
 
 /**
+ * 账号角色（#7 的决定）：一个手机号只对应一个角色；
+ * Operator 不能自助注册（由运营在内部创建）。
+ */
+export type UserRole = "requester" | "worker" | "operator";
+
+/**
+ * createUser 时手机号已注册（含并发下撞唯一约束）。调用方用 instanceof
+ * 判断，不要匹配错误文案。信息里不带手机号（日志只露后 3 位的约定）。
+ */
+export class PhoneAlreadyRegisteredError extends Error {
+  constructor() {
+    super("createUser: phone already registered");
+    this.name = "PhoneAlreadyRegisteredError";
+  }
+}
+
+/** 注册用户：手机号按 E.164 保存（app/auth/otp.ts 的 normalizePhone）。 */
+export interface User {
+  id: string;
+  /** E.164 格式（如 +64211234567），全库唯一。 */
+  phone: string;
+  role: UserRole;
+  /** 界面语言；注册时未选则为空，用默认英文。 */
+  lang?: Lang;
+  createdAt: Date;
+}
+
+/**
+ * 一次验证码挑战（按手机号存一条）：codeHash 只存哈希
+ * （app/auth/otp.ts 的 hashCode），expiresAt / attempts /
+ * lastSentAt 的规则见 otp-service。
+ */
+export interface OtpChallenge {
+  phone: string;
+  codeHash: string;
+  expiresAt: Date;
+  /** 已比对的次数（猜对、猜错、role_required 都算），到 MAX_ATTEMPTS 次作废。 */
+  attempts: number;
+  lastSentAt: Date;
+}
+
+/**
  * 持久化仓库。账本只追加：没有 update / delete；
  * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证，
  * Assignment 推进的原子性由 transitionAssignment 的条件更新保证。
@@ -172,6 +220,49 @@ export interface Repository {
   /** 系统状态；从未 advanceToNow 过时为 undefined。 */
   getSystemState(): Promise<SystemState | undefined>;
   saveSystemState(state: SystemState): Promise<void>;
+  /**
+   * 注册新用户：不传 id 时生成；手机号已注册时抛
+   * PhoneAlreadyRegisteredError（并发下同样抛它，不冒成 500）。createdAt 由仓库记录创建时刻。
+   */
+  createUser(input: {
+    id?: string;
+    phone: string;
+    role: UserRole;
+    lang?: Lang;
+  }): Promise<User>;
+  getUser(id: string): Promise<User | undefined>;
+  getUserByPhone(phone: string): Promise<User | undefined>;
+  /** 更新界面语言；用户不存在时抛错。 */
+  updateUserLang(id: string, lang: Lang): Promise<void>;
+  /**
+   * 按手机号 upsert 一条验证码挑战（同手机号只有最新一条），返回是否写入。
+   * 传 minResendIntervalMs 时是原子的有条件 upsert（限频）：已有挑战且
+   * 其 lastSentAt 晚于 challenge.lastSentAt - minResendIntervalMs 时
+   * 不写入、返回 false；并发写同一手机号至多一个写入。不传时总是覆盖。
+   * PostgreSQL 用 INSERT … ON CONFLICT DO UPDATE … WHERE … RETURNING。
+   */
+  saveOtpChallenge(
+    challenge: OtpChallenge,
+    minResendIntervalMs?: number,
+  ): Promise<boolean>;
+  getOtpChallenge(phone: string): Promise<OtpChallenge | undefined>;
+  /**
+   * 删除该手机号的挑战：验证成功或作废后调用；不存在时静默。
+   * 传 codeHash 时只删哈希相符的那条，免得误删并发重发的新码。
+   */
+  deleteOtpChallenge(phone: string, codeHash?: string): Promise<void>;
+  /**
+   * 原子地占用一次尝试机会（比对哈希之前调用，猜对猜错都算）：只有该
+   * 手机号的挑战仍在、codeHash 相符且 attempts < maxAttempts 时
+   * attempts + 1 并返回新值；否则（挑战已删、已被重发覆盖、次数已满）
+   * 返回 undefined，不改存储，也不会把挑战写回（不是 upsert）。
+   * PostgreSQL 用带条件的 UPDATE … RETURNING。
+   */
+  recordOtpAttempt(
+    phone: string,
+    codeHash: string,
+    maxAttempts: number,
+  ): Promise<number | undefined>;
   /**
    * 互斥段：同一 key 的调用串行执行（上一次结束——无论成败——后
    * 才开始下一次），跨进程有效（PostgreSQL 用 advisory lock）；

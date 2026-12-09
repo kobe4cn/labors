@@ -50,7 +50,7 @@ describePg("迁移", () => {
     await runMigrations(pool);
   });
 
-  it("建出 Marketplace Core 的五张表", async () => {
+  it("建出 Marketplace Core 与账号的七张表", async () => {
     const result = await pool.query<{ table_name: string }>(
       "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
     );
@@ -62,6 +62,8 @@ describePg("迁移", () => {
         "ledger_entries",
         "payouts",
         "system_state",
+        "users",
+        "otp_challenges",
       ]),
     );
   });

@@ -1,0 +1,54 @@
+import { createHash, randomInt } from "node:crypto";
+
+/**
+ * 验证码（OTP）的纯规则（#7 的决定）：6 位数字码、5 分钟有效、
+ * 最多尝试 5 次、同一手机号 60 秒内只能发一次；存储里只留哈希，
+ * 明文只出现在发给 SmsSender 的消息里。日志里输出手机号时用
+ * maskPhone 只露后 3 位。
+ */
+
+/** 验证码有效期（5 分钟）。 */
+export const CODE_TTL_MS = 5 * 60_000;
+/** 同一条挑战最多比对的次数（猜对、猜错、role_required 都算一次）。 */
+export const MAX_ATTEMPTS = 5;
+/** 同一手机号两次发码的最小间隔（60 秒）。 */
+export const RESEND_INTERVAL_MS = 60_000;
+
+// 本地格式 0 开头 + 7~12 位号码；E.164 为 + 开头、国家码不以 0 开头、
+// 总共 8~15 位（上限是 E.164 的 15 位）。
+const LOCAL_PHONE = /^0\d{7,12}$/;
+const E164_PHONE = /^\+[1-9]\d{7,14}$/;
+
+/**
+ * 归一化手机号：去空格；`0` 开头的本地号码换成默认国家码 `+64`；
+ * 其余必须是完整的 E.164 格式。不合法返回 undefined。
+ */
+export function normalizePhone(input: string): string | undefined {
+  const trimmed = input.replace(/\s+/g, "");
+  if (LOCAL_PHONE.test(trimmed)) {
+    return `+64${trimmed.slice(1)}`;
+  }
+  return E164_PHONE.test(trimmed) ? trimmed : undefined;
+}
+
+/** 日志用的遮罩手机号：只露后 3 位。 */
+export function maskPhone(phone: string): string {
+  if (phone.length <= 3) {
+    return "*".repeat(phone.length);
+  }
+  return `${"*".repeat(phone.length - 3)}${phone.slice(-3)}`;
+}
+
+/** 生成 6 位数字验证码（均匀随机，不足 6 位左边补 0）。 */
+export function generateCode(): string {
+  return String(randomInt(0, 1_000_000)).padStart(6, "0");
+}
+
+/**
+ * 验证码哈希：sha256(`${phone}:${code}`)。把手机号混进去，
+ * 让拿不到手机号的泄露（比如只偷到 otp_challenges 表）无法直接
+ * 离线枚举 6 位验证码。
+ */
+export function hashCode(phone: string, code: string): string {
+  return createHash("sha256").update(`${phone}:${code}`).digest("hex");
+}

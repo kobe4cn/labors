@@ -10,12 +10,14 @@ import {
   timestamp,
 } from "drizzle-orm/pg-core";
 
+import type { Lang } from "../i18n";
 import type {
   AssignmentStatus,
   CompletionEvidence,
   JobStatus,
   LocalizedText,
   PayoutLine,
+  UserRole,
   Variation,
 } from "../core/ports";
 
@@ -95,3 +97,25 @@ export const systemState = pgTable(
   // 全表只有一行：id 固定为 1。
   (table) => [check("system_state_singleton", sql`${table.id} = 1`)],
 );
+
+/** 注册用户（#7）：手机号 E.164 全库唯一，一个手机号只对应一个角色。 */
+export const users = pgTable("users", {
+  id: text("id").primaryKey(),
+  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  phone: text("phone").notNull().unique(),
+  role: text("role").$type<UserRole>().notNull(),
+  lang: text("lang").$type<Lang>(),
+  createdAt: at("created_at"),
+});
+
+/**
+ * 验证码挑战（#7）：每个手机号一条，重发覆盖。只存哈希
+ * （app/auth/otp.ts 的 hashCode），明文只出现在短信里。
+ */
+export const otpChallenges = pgTable("otp_challenges", {
+  phone: text("phone").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: at("expires_at"),
+  attempts: integer("attempts").notNull().default(0),
+  lastSentAt: at("last_sent_at"),
+});
