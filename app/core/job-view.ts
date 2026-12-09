@@ -9,9 +9,11 @@ import type { Assignment, Job, User } from "./ports";
 
 /**
  * Job 字段分级（#203）：restricted 字段只给有权限的查看者（权限判断见
- * jobViewFor），public 字段所有人可见。白名单方式——以后加字段（经纬度、
- * 联系电话……）必须在这里分级，漏掉的键会让 job-view.test.ts 的键覆盖
- * 用例失败（vitest 不做类型检查，编译失败挡不住 npm test）。
+ * jobViewFor），public 字段所有人可见。白名单方式——只有标成 public 的键
+ * 对无权限查看者可见，未分级的键（运行时多出的属性、类型加了字段但表里
+ * 漏分级）一律按受限处理。以后加字段（经纬度、联系电话……）必须在这里
+ * 分级，漏掉的键会让 job-view.test.ts 的键覆盖用例失败（vitest 不做类型
+ * 检查，编译失败挡不住 npm test）。
  */
 export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   id: "public",
@@ -30,8 +32,8 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，
- * 不可见时返回只含 public 字段的副本（遍历 job 自己的键，不是表的键：
- * 旧单可能没有 category，裁剪后也不该多出键）。
+ * 不可见时返回只含 public 字段的副本：未分级的键一律按受限处理（遍历
+ * job 自己的键，不是表的键：旧单可能没有 category，裁剪后也不该多出键）。
  * 判断用 job.requesterId（open 单没有 Assignment）。
  */
 export function jobViewFor(
@@ -48,13 +50,18 @@ export function jobViewFor(
   if (assignment?.workerId === viewer.id && assignment.acceptedAt === undefined) {
     return job;
   }
-  // 从 job 的键里只保留 public 的：先浅拷再删，不改入参。断言安全：副本
-  // 来自 Job，且只删了键、没加没改，形状仍是（少了 restricted 字段的）Job。
-  const view: Partial<Job> = { ...job };
-  for (const key of Object.keys(job) as Array<keyof Job>) {
-    if (JOB_FIELD_ACCESS[key] === "restricted") {
-      delete view[key];
-    }
-  }
+  // 从 job 自己的键里只保留表中标成 public 的：键按 string 查表（运行时
+  // 可能有表外的键），查不到或不是 public 的都不进副本，不改入参。断言
+  // 安全：副本的键值都取自 Job，只少了键、没加没改，形状仍是（少了受限
+  // 字段的）Job。
+  const view = Object.fromEntries(
+    Object.entries(job).filter(([key]) => isPublicJobField(key)),
+  );
   return view as Job;
+}
+
+/** 键在 JOB_FIELD_ACCESS 里自有且标成 public；表外的键（含原型链上的）一律 false。 */
+function isPublicJobField(key: string): boolean {
+  const access: Readonly<Record<string, string>> = JOB_FIELD_ACCESS;
+  return Object.hasOwn(access, key) && access[key] === "public";
 }
