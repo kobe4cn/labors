@@ -274,8 +274,6 @@ async function checkRejected(label: string, port: number, headers: Record<string
 }
 
 interface GetResult {
-  status: number;
-  location: string | null;
   body: string;
 }
 
@@ -303,12 +301,7 @@ function getUrl(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
-          const location = res.headers.location;
-          resolve({
-            status: res.statusCode ?? 0,
-            location: typeof location === "string" ? location : null,
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
+          resolve({ body: Buffer.concat(chunks).toString("utf8") });
         });
       },
     );
@@ -318,7 +311,7 @@ function getUrl(
   });
 }
 
-/** 泄露检查用的特征地址（#203）：只比对、不打印这两个串以外的地址内容。 */
+/** 泄露检查用的特征地址（#203）：结果里只比对、不打印（手机号与完整地址不进日志）。 */
 const LEAK_STREET = "Smokeleak Street 4242";
 const LEAK_POSTCODE = "9876";
 
