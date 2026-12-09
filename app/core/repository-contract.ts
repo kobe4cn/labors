@@ -1,0 +1,267 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import type { NewLedgerEntry } from "./ledger";
+import type { Assignment, NewJob, Repository } from "./ports";
+
+/**
+ * Repository 契约用例：同一套用例分别跑 InMemoryRepository
+ * （app/core/fakes.test.ts）和 PostgresRepository
+ * （app/db/postgres-repository.test.ts），证明两个实现行为一致（#6、ADR 0005）。
+ * 本文件不是测试文件（名字不带 .test.），由各实现的测试文件调用；
+ * 只依赖 core 的类型，不 import Drizzle 或 pg（ADR 0005：Drizzle 只在 app/db/）。
+ */
+
+/** 每个用例拿一个干净的仓库：make 建实例，reset 清掉上一条用例留下的数据。 */
+export interface RepositoryHandle {
+  repo: Repository;
+  reset: () => Promise<void>;
+}
+
+const PUBLISHED_AT = new Date("2026-01-01T08:00:00.000Z");
+const GRABBED_AT = new Date("2026-01-05T08:30:00.000Z");
+
+function newJob(n: number): NewJob {
+  return {
+    requesterId: `requester-${n}`,
+    title: `Job ${n}`,
+    description: { text: `description ${n}`, lang: "en" },
+    price: 10_000 + n,
+    timeWindow: {
+      start: new Date("2026-01-05T09:00:00.000Z"),
+      end: new Date("2026-01-05T12:00:00.000Z"),
+    },
+    status: "open",
+    publishedAt: new Date(PUBLISHED_AT.getTime() + n * 60_000),
+  };
+}
+
+/** 契约用例的前置步骤：claim 失败说明实现有 bug，直接抛错终止用例。 */
+async function claimOrFail(
+  repo: Repository,
+  jobId: string,
+  workerId: string,
+): Promise<Assignment> {
+  const assignment = await repo.claimJob(jobId, workerId, GRABBED_AT);
+  if (assignment === undefined) {
+    throw new Error(`claimJob(${jobId}, ${workerId}) 意外返回 undefined`);
+  }
+  return assignment;
+}
+
+export function repositoryContract(
+  name: string,
+  make: () => Promise<RepositoryHandle>,
+): void {
+  describe(name, () => {
+    let repo: Repository;
+
+    beforeEach(async () => {
+      const handle = await make();
+      repo = handle.repo;
+      await handle.reset();
+    });
+
+    it("saveJob 分配 id，getJob 把整条 Job（含时间与描述）原样读回", async () => {
+      const input = newJob(1);
+      const saved = await repo.saveJob(input);
+      expect(typeof saved.id).toBe("string");
+      expect(saved).toEqual({ ...input, id: saved.id });
+      expect(await repo.getJob(saved.id)).toEqual(saved);
+    });
+
+    it("查不存在的 id：getJob 与 getAssignment 都返回 undefined", async () => {
+      expect(await repo.getJob("missing")).toBeUndefined();
+      expect(await repo.getAssignment("missing")).toBeUndefined();
+    });
+
+    it("listJobs 按插入顺序返回；updateJob 覆盖后内容更新、顺序不变", async () => {
+      const first = await repo.saveJob(newJob(1));
+      const second = await repo.saveJob(newJob(2));
+      const third = await repo.saveJob(newJob(3));
+      expect((await repo.listJobs()).map((j) => j.id)).toEqual([
+        first.id,
+        second.id,
+        third.id,
+      ]);
+
+      const updated = await repo.updateJob({
+        ...second,
+        status: "grabbed",
+        title: "Job 2 (grabbed)",
+      });
+      expect(updated.status).toBe("grabbed");
+      // 顺序不变：fake 的 Map 覆盖保留插入位置，PG 的 UPDATE 不动 seq。
+      const jobs = await repo.listJobs();
+      expect(jobs.map((j) => j.id)).toEqual([first.id, second.id, third.id]);
+      expect(jobs.map((j) => j.title)).toEqual([
+        "Job 1",
+        "Job 2 (grabbed)",
+        "Job 3",
+      ]);
+    });
+
+    it("updateJob 更新不存在的 Job 抛 not found", async () => {
+      const job = await repo.saveJob(newJob(1));
+      await expect(
+        repo.updateJob({ ...job, id: "missing" }),
+      ).rejects.toThrow(/not found/);
+    });
+
+    it("claimJob 建出 Assignment 并把 Job 置为 grabbed；同一 Job 第二次 claim 返回 undefined", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const assignment = await repo.claimJob(job.id, "worker-1", GRABBED_AT);
+      if (assignment === undefined) {
+        throw new Error("claimJob 意外返回 undefined");
+      }
+      expect(assignment).toEqual({
+        id: expect.any(String),
+        jobId: job.id,
+        workerId: "worker-1",
+        requesterId: job.requesterId,
+        status: "grabbed",
+        grabbedAt: GRABBED_AT,
+        variations: [],
+      });
+      expect(await repo.getJob(job.id)).toEqual({ ...job, status: "grabbed" });
+      expect(await repo.getAssignment(assignment.id)).toEqual(assignment);
+      expect(await repo.listAssignments()).toEqual([assignment]);
+
+      // Job 已不是 open：第二个 Worker 拿不到。
+      expect(
+        await repo.claimJob(job.id, "worker-2", GRABBED_AT),
+      ).toBeUndefined();
+      // Job 不存在同样返回 undefined。
+      expect(
+        await repo.claimJob("missing", "worker-1", GRABBED_AT),
+      ).toBeUndefined();
+      expect(await repo.listAssignments()).toEqual([assignment]);
+    });
+
+    it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const checkedIn: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRef: "photo-before-1",
+      };
+      // 存储里还是 grabbed，用 checkedIn 当期望状态推不动。
+      expect(
+        await repo.transitionAssignment(checkedIn, "checkedIn"),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+
+      expect(await repo.transitionAssignment(checkedIn, "grabbed")).toEqual(
+        checkedIn,
+      );
+      expect(await repo.getAssignment(claimed.id)).toEqual(checkedIn);
+
+      // 状态已推进，再拿旧期望状态来一次推不动。
+      expect(
+        await repo.transitionAssignment(checkedIn, "grabbed"),
+      ).toBeUndefined();
+
+      expect(
+        await repo.transitionAssignment({ ...checkedIn, id: "missing" }, "grabbed"),
+      ).toBeUndefined();
+    });
+
+    it("transitionAssignment 推进到 evidenceSubmitted / accepted 后，证据与时间完整读回", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1", "photo-2"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(submitted, "grabbed"),
+      ).toEqual(submitted);
+      expect(await repo.getAssignment(claimed.id)).toEqual(submitted);
+
+      const accepted: Assignment = {
+        ...submitted,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(accepted, "evidenceSubmitted"),
+      ).toEqual(accepted);
+      expect(await repo.getAssignment(claimed.id)).toEqual(accepted);
+    });
+
+    it("listAssignments 按插入顺序返回", async () => {
+      const job1 = await repo.saveJob(newJob(1));
+      const job2 = await repo.saveJob(newJob(2));
+      const first = await claimOrFail(repo, job1.id, "worker-1");
+      const second = await claimOrFail(repo, job2.id, "worker-2");
+      expect((await repo.listAssignments()).map((a) => a.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
+    });
+
+    it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
+      const withJob = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "REQUESTER:requester-1",
+        to: "SECURED:job-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "charge for job-1",
+      } satisfies NewLedgerEntry);
+      expect(typeof withJob.id).toBe("string");
+
+      const withoutJob = await repo.appendLedgerEntry({
+        at: new Date(PUBLISHED_AT.getTime() + 1_000),
+        from: "SECURED:job-1",
+        to: "PAYABLE:worker-1",
+        amount: 12_345,
+        memo: "acceptance transfer for job-1",
+      } satisfies NewLedgerEntry);
+
+      expect(await repo.listLedgerEntries()).toEqual([withJob, withoutJob]);
+    });
+
+    it("savePayout 分配 id；listPayouts 按插入顺序返回", async () => {
+      const first = await repo.savePayout({
+        at: PUBLISHED_AT,
+        operatorId: "operator-1",
+        lines: [
+          { workerId: "worker-1", amount: 12_345, reference: "payout-1" },
+        ],
+      });
+      expect(typeof first.id).toBe("string");
+
+      const second = await repo.savePayout({
+        at: new Date(PUBLISHED_AT.getTime() + 60_000),
+        operatorId: "operator-1",
+        lines: [
+          { workerId: "worker-1", amount: 1, reference: "payout-2" },
+          { workerId: "worker-2", amount: 2, reference: "payout-3" },
+        ],
+      });
+
+      expect(await repo.listPayouts()).toEqual([first, second]);
+    });
+
+    it("getSystemState 未保存时为 undefined；saveSystemState 后读回最后保存的值", async () => {
+      expect(await repo.getSystemState()).toBeUndefined();
+
+      const first = { lastAdvancedAt: new Date("2026-01-05T12:00:00.000Z") };
+      await repo.saveSystemState(first);
+      expect(await repo.getSystemState()).toEqual(first);
+
+      const second = { lastAdvancedAt: new Date("2026-01-05T13:00:00.000Z") };
+      await repo.saveSystemState(second);
+      expect(await repo.getSystemState()).toEqual(second);
+    });
+  });
+}
