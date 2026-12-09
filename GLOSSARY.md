@@ -13,11 +13,15 @@
 _Avoid_: 需求方、客户、Client、Customer、Buyer
 
 **Organization**:
-以企业身份使用平台的 Requester（如建材商、物业公司），下设多个 Member，共享付款方式和账单。
+以企业身份使用平台的 Requester（如建材商、物业公司），下设多个 Member，共享付款方式和账单。以 Organization 名义发布的 Job 归属 Organization，付款方也是 Organization。
 _Avoid_: Company、Account、Tenant
 
+**NZBN**:
+新西兰企业编号（New Zealand Business Number，13 位数字），注册 Organization 时必填，平台只校验格式，不向外部核验。
+_Avoid_: 公司号、Company number、Business ID
+
 **Member**:
-代表某个 Organization 发布和管理 Job 的个人用户。
+代表某个 Organization 发布和管理 Job 的个人用户，只能由 Requester 担任。Member 中的管理员可以加入和移除 Member。
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
@@ -25,11 +29,11 @@ _Avoid_: Staff、Employee、Sub-account
 _Avoid_: Labor、工人、师傅、Provider、Contractor
 
 **Operator**:
-平台运营人员，负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide，分普通运营与财务两类权限。
+平台运营人员，负责审核 Credential、裁决 Dispute、维护 Category 与 Price Guide，分普通运营与财务两类权限；Payout、账本、Additional Bonus 与 Recovery 只有财务权限可以操作。
 _Avoid_: Admin、客服、Staff
 
 **Credential**:
-Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、Police Vetting。
+Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、持牌燃气工、Police Vetting。
 _Avoid_: Certificate、License（作为统称时）、Badge
 
 **Tier**:
@@ -75,7 +79,7 @@ _Avoid_: 预约时间、Schedule、Slot
 _Avoid_: 提货码、Order number、PO
 
 **Category**:
-平台统一维护的 Job 工作类别，如送货、搬运、清洗、水、电、一般维修；决定质保期、Call-out Fee 和凭证要求。
+平台统一维护的 Job 工作类别，如送货、搬运、家政清洁、园艺、一般维修、开锁，以及水、电、燃气等持牌类；决定质保期、Call-out Fee、凭证要求和接单所需的 Credential。
 _Avoid_: 工种、Skill、Tag、Service type
 
 **Price Guide**:
