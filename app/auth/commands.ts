@@ -2,10 +2,10 @@
 // requireUser / requireRole 拿到会话用户，再从这里取命令。约定：
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId 也会被覆盖），不信任表单。
-// - 角色映射：requester → publishJob / accept；worker → grab / checkIn /
-//   submitCompletionEvidence；operator → runPayout / advanceToNow /
-//   listPayouts / getLedger；getJob / listOpenJobs / getAssignment 所有
-//   登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
+// - 角色映射：requester → publishJob / accept / reject；worker → grab /
+//   checkIn / submitCompletionEvidence / raiseDispute；operator → runPayout /
+//   advanceToNow / listPayouts / getLedger；getJob / listOpenJobs /
+//   getAssignment 所有登录用户都可调。Operator 的运营 / 财务权限划分留给 #8。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
 import { data } from "react-router";
@@ -18,12 +18,18 @@ import type { Assignment, Job, Payout, User, UserRole } from "../core/ports";
 export type PublishJobCommand = Omit<PublishJobInput, "requesterId">;
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
+type RejectInput = Parameters<Marketplace["reject"]>[2];
 
 export interface Commands {
   /** Requester 发布一口价 Job 并付款。 */
   publishJob(input: PublishJobCommand): Promise<Job>;
   /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
   accept(assignmentId: string): Promise<Assignment>;
+  /**
+   * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
+   * 第二次打回 → disputed。理由必填、照片至少一张。
+   */
+  reject(assignmentId: string, input: RejectInput): Promise<Assignment>;
   /** Worker 按一口价 Grab。 */
   grab(jobId: string): Promise<Assignment>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
@@ -33,6 +39,10 @@ export interface Commands {
     assignmentId: string,
     input: EvidenceInput,
   ): Promise<Assignment>;
+  /**
+   * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
+   */
+  raiseDispute(assignmentId: string): Promise<Assignment>;
   /** Operator 触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
@@ -65,6 +75,10 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
       denyIfNot("requester");
       return marketplace.accept(user.id, assignmentId);
     },
+    async reject(assignmentId, input) {
+      denyIfNot("requester");
+      return marketplace.reject(user.id, assignmentId, input);
+    },
     async grab(jobId) {
       denyIfNot("worker");
       return marketplace.grab(user.id, jobId);
@@ -76,6 +90,10 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
     async submitCompletionEvidence(assignmentId, input) {
       denyIfNot("worker");
       return marketplace.submitCompletionEvidence(user.id, assignmentId, input);
+    },
+    async raiseDispute(assignmentId) {
+      denyIfNot("worker");
+      return marketplace.raiseDispute(user.id, assignmentId);
     },
     async runPayout() {
       denyIfNot("operator");

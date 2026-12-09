@@ -4,7 +4,7 @@
 import { data } from "react-router";
 import type { Route } from "./+types/photos";
 
-import { requireDev } from "../dev-session.server";
+import { requireDev } from "../dev-guard.server";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 

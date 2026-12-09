@@ -4,7 +4,7 @@ import type { Cents } from "./money";
 import { PhoneAlreadyRegisteredError } from "./ports";
 import type {
   Assignment,
-  AssignmentStatus,
+  AssignmentPrecondition,
   Clock,
   Job,
   NewJob,
@@ -24,6 +24,17 @@ import type {
  * 外部接口的内存 fake，只给测试用。id 由 Repository 类 fake 分配
  * （与 #6 的 PostgreSQL 适配器一致：id 是持久层的职责）。
  */
+
+/** 存储里的 Assignment 是否仍满足条件更新的前置条件（见 ports.ts）。 */
+function matchesPrecondition(
+  stored: Assignment,
+  expected: AssignmentPrecondition,
+): boolean {
+  return (
+    stored.status === expected.status &&
+    stored.rejections.length === expected.rejections
+  );
+}
 
 /** 可设定、可拨动的假时钟。 */
 export class FakeClock implements Clock {
@@ -193,12 +204,12 @@ export class InMemoryRepository implements Repository {
 
   async transitionAssignment(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ): Promise<Assignment | undefined> {
     const index = this.assignments.findIndex((a) => a.id === next.id);
     // 检查与替换之间不能 await（同 claimJob）：并发的第二次
     // transition 会看到已推进的状态而失败，不会重复记账。
-    if (index === -1 || this.assignments[index].status !== expectedStatus) {
+    if (index === -1 || !matchesPrecondition(this.assignments[index], expected)) {
       return undefined;
     }
     const stored = copyAssignment(next);
@@ -208,11 +219,11 @@ export class InMemoryRepository implements Repository {
 
   async transitionAssignmentWithEntry(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined> {
     const index = this.assignments.findIndex((a) => a.id === next.id);
-    if (index === -1 || this.assignments[index].status !== expectedStatus) {
+    if (index === -1 || !matchesPrecondition(this.assignments[index], expected)) {
       return undefined;
     }
     // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
@@ -306,6 +317,7 @@ export class InMemoryRepository implements Repository {
       phone: input.phone,
       role: input.role,
       ...(input.lang === undefined ? {} : { lang: input.lang }),
+      sessionVersion: 0,
       createdAt: new Date(),
     };
     this.users.set(id, copyUser(saved));
@@ -328,6 +340,13 @@ export class InMemoryRepository implements Repository {
       throw new Error(`updateUserLang: user ${id} not found`);
     }
     this.users.set(id, copyUser({ ...user, lang }));
+  }
+
+  async bumpSessionVersion(id: string, expectedVersion: number): Promise<void> {
+    // 与 PG 的单条条件 UPDATE 同语义：版本不匹配时不动，全程同步。
+    const user = this.users.get(id);
+    if (user === undefined || user.sessionVersion !== expectedVersion) return;
+    this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
   }
 
   async saveOtpChallenge(

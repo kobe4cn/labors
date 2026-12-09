@@ -1,4 +1,4 @@
-// requireDev 的生产保护契约（#76 从 dev-session.server 搬来）：生产构建
+// requireDev 的生产保护契约（#76）：生产构建
 // 或生产模式下 /dev/* 一律 404。判断用 isProduction()（app/env.server），
 // 构建不是 production 模式时运行时 NODE_ENV 也生效。
 import { afterEach, describe, expect, it, vi } from "vitest";

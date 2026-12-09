@@ -8,8 +8,9 @@ export default defineProject({
   agentLogin: "kyanglei0309-gif",
   // issue、PR、评论和终端输出用什么语言（"zh" / "en"）
   language: "zh",
-  // 试跑期：只开 PR 不合并、一次一张。按 docs/onboarding-checklist.zh-CN.md 走完前几张票再打开自动合并、调高并行数。
-  autoMerge: false,
+  // 自动合并：#89（smoke:prod 进 gate 与 CI）、#98（恶意输入用例集与 app/auth 变异测试）完成后打开。
+  // 登录、权限、钱、CI、迁移、依赖、页面的改动由下面的 protectedPaths 确定地拦下留 PR，不靠 reviewer 判断。
+  autoMerge: true,
   // 同时实现几张票：受测试依赖的服务（连接数）与机器负载限制
   maxParallel: 3,
   runPolicy: {
@@ -45,7 +46,7 @@ export default defineProject({
 
   gate: {
     // 合并门槛：退出码 0 算通过。输出约定（GATE_TIER / GATE_FLAKY，可以不用）见 docs/config.zh-CN.md。
-    script: () => "npm run typecheck && npm run test && npm run build",
+    script: () => "npm run typecheck && npm run test && npm run build && npm run smoke:prod",
     testFile: /\S+\.(test|spec)\.[cm]?[jt]sx?/,
     typecheck: "npm run typecheck",
   },
@@ -54,7 +55,29 @@ export default defineProject({
   browser: { pagePaths: [/^app\/(routes|components)\//] },
 
   // 受保护路径（按探测结果给的默认值：快照、CI workflow、迁移目录……）：票改到命中的文件就不自动合并，留 PR 给人看。lockfile 等需要的自己加，见 sandpipe 的 docs/config.zh-CN.md。
-  protectedPaths: [/-snapshots\//],
+  protectedPaths: [
+    /-snapshots\//,
+    // CI、流水线配置与项目约定、构建配置
+    /^\.github\//,
+    /^\.sandcastle\//,
+    /^(react-router\.config|vite\.config)\.ts$/,
+    // 生产镜像
+    /^(Dockerfile|\.dockerignore)$/,
+    /^stryker\.config\.mjs$/,
+    // 新依赖（供应链）
+    /^package(-lock)?\.json$/,
+    // 迁移
+    /^drizzle\//,
+    // 登录、会话、权限、同源检查、环境判断
+    /^app\/auth\//,
+    /^app\/(http|env)\.server\.ts$/,
+    // 钱：账本、金额、状态机（Acceptance / 打回 / Dispute）、应付
+    /^app\/core\/(ledger|money|marketplace|acceptance|payable)\.ts$/,
+    // 页面：截图要给人看过再合并
+    /^app\/(routes|ui)\//,
+    /^app\/root\.tsx$/,
+    /^app\/app\.css$/,
+  ],
 
   // 几张票会同时往末尾追加的索引文件（CHANGELOG、测试目录……），列在这里的不算「改同一个文件」，可以并行。
   appendOnlyFiles: [],

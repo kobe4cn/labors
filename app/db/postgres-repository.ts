@@ -6,7 +6,7 @@ import type { Lang } from "../i18n";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type {
   Assignment,
-  AssignmentStatus,
+  AssignmentPrecondition,
   CompletionEvidence,
   Job,
   NewJob,
@@ -135,6 +135,7 @@ function userFromRow(row: UserRow): User {
     id: row.id,
     phone: row.phone,
     role: row.role,
+    sessionVersion: row.sessionVersion,
     createdAt: row.createdAt,
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
@@ -283,25 +284,21 @@ export class PostgresRepository implements Repository {
 
   async transitionAssignment(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ): Promise<Assignment | undefined> {
-    const rows = await this.updateAssignmentWhere(
-      this.db,
-      next,
-      expectedStatus,
-    );
+    const rows = await this.updateAssignmentWhere(this.db, next, expected);
     return rows.length === 0 ? undefined : assignmentFromRow(rows[0]);
   }
 
   async transitionAssignmentWithEntry(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined> {
     // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
     // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#99）。
     return this.db.transaction(async (tx) => {
-      const rows = await this.updateAssignmentWhere(tx, next, expectedStatus);
+      const rows = await this.updateAssignmentWhere(tx, next, expected);
       if (rows.length === 0) {
         return undefined;
       }
@@ -310,11 +307,15 @@ export class PostgresRepository implements Repository {
     });
   }
 
-  /** transitionAssignment 与带账本的原子版共用的条件更新。 */
+  /**
+   * transitionAssignment 与带账本的原子版共用的条件更新。
+   * 条件比 status 多一项 rejections 条数：Rework 让状态能转一圈回到
+   * 原值，只比 status 认不出这种并发覆盖（#102 review：ABA）。
+   */
   private async updateAssignmentWhere(
     db: Pick<Db, "update">,
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ) {
     return db
       .update(schema.assignments)
@@ -336,7 +337,11 @@ export class PostgresRepository implements Repository {
       .where(
         and(
           eq(schema.assignments.id, next.id),
-          eq(schema.assignments.status, expectedStatus),
+          eq(schema.assignments.status, expected.status),
+          eq(
+            sql`jsonb_array_length(${schema.assignments.rejections})`,
+            expected.rejections,
+          ),
         ),
       )
       .returning();
@@ -461,6 +466,23 @@ export class PostgresRepository implements Repository {
     if (rows.length === 0) {
       throw new Error(`updateUserLang: user ${id} not found`);
     }
+  }
+
+  async bumpSessionVersion(id: string, expectedVersion: number): Promise<void> {
+    // 单条条件更新（ADR 0005）：只有当前版本仍是期望值才加 1。旧 cookie
+    // 的 sv 不匹配（已退出过 / 号被顶）或用户不存在时影响 0 行，按契约
+    // 静默无操作——已作废的 cookie 不能再递增版本把新会话踢下线
+    // （PR #137 review 打回）。并发同期望的两次恰一次生效：后到的
+    // UPDATE 在行锁上等待，拿到锁后重判条件已不满足。
+    await this.db
+      .update(schema.users)
+      .set({ sessionVersion: sql`${schema.users.sessionVersion} + 1` })
+      .where(
+        and(
+          eq(schema.users.id, id),
+          eq(schema.users.sessionVersion, expectedVersion),
+        ),
+      );
   }
 
   async saveOtpChallenge(

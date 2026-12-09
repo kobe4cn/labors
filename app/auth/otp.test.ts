@@ -85,6 +85,15 @@ describe("normalizePhone", () => {
     expect(normalizePhone({ phone: "0210000001" })).toBeUndefined();
     expect(normalizePhone(["0210000001"])).toBeUndefined();
   });
+
+  it("超过 64 字符直接 undefined（去空白后合法也不例外），64 字符以内放行", () => {
+    // 65 字符：去空白后是合法 E.164，锁住长度上限本身——
+    // 去掉上限检查这条会放行，测试变红。
+    const digits = "+123456789012345";
+    expect(normalizePhone(digits + " ".repeat(65 - digits.length))).toBeUndefined();
+    // 恰好 64 字符：不超上限，去空白后照常规范化。
+    expect(normalizePhone(digits + " ".repeat(64 - digits.length))).toBe(digits);
+  });
 });
 
 describe("maskPhone", () => {

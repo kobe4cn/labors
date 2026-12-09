@@ -1,8 +1,7 @@
 // English dictionary, page-shared keys under `common.*`.
 // Key sets across languages are kept identical via Record<MessageKey, string>.
 export default {
-  // Dev switcher
-  "common.switcher.user": "User",
+  // Language switcher
   "common.switcher.lang": "Language",
   "common.switcher.submit": "Switch",
   "common.lang.en": "English",
@@ -21,12 +20,6 @@ export default {
   "common.role.requester": "Requester",
   "common.role.worker": "Worker",
   "common.role.operator": "Operator",
-  // Dev home
-  "common.dev.title": "Dev home",
-  "common.dev.currentUser": "Current user",
-  "common.dev.entry.requester": "Requester page",
-  "common.dev.entry.worker": "Worker page",
-  "common.dev.entry.operator": "Operator page",
   // Shared UI
   "common.ui.loading": "Loading",
   // Domain terms（译名表见 #39 sandcastle:decided）

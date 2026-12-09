@@ -114,11 +114,28 @@ export interface Assignment {
   variations: Variation[];
   /** 打回记录（GLOSSARY：Rework）；从未打回过时为空数组。 */
   rejections: Rejection[];
-  /** Requester 发起 Dispute（GLOSSARY：Dispute）的时刻；未发起过则无。 */
+  /**
+   * 进入 Dispute（GLOSSARY：Dispute）的时刻；未进入过则无。进入路径：
+   * 第二次打回（#102）、Worker 发起或打回后 48 小时自动（#103）。
+   */
   disputedAt?: Date;
   /** 平台向 Requester 发出验收提醒（Acceptance Reminder）的时刻。 */
   reminderSentAt?: Date;
   acceptedAt?: Date;
+}
+
+/**
+ * 条件更新 Assignment 的前置条件（transitionAssignment /
+ * transitionAssignmentWithEntry）：存储里该 id 的 Assignment 必须
+ * status 与 rejections 条数都同调用方读到的快照一致才算「没被并发
+ * 推进」。只比 status 不够：Rework 让状态能转一圈回到原值
+ * （evidenceSubmitted → rejected → evidenceSubmitted），要把 rejections
+ * 条数一起比，条件更新才认得出这种并发覆盖（#102 review：ABA）。
+ */
+export interface AssignmentPrecondition {
+  status: AssignmentStatus;
+  /** 调用方读到的快照里 rejections 的条数。 */
+  rejections: number;
 }
 
 export interface Job {
@@ -188,6 +205,8 @@ export interface User {
   role: UserRole;
   /** 界面语言；注册时未选则为空，用默认英文。 */
   lang?: Lang;
+  /** 会话版本号（#113）：登录时写进会话，退出时加 1 作废该用户所有会话。 */
+  sessionVersion: number;
   createdAt: Date;
 }
 
@@ -230,26 +249,26 @@ export interface Repository {
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**
    * 条件更新 Assignment（ADR 0005）：只有存储里该 id 的 Assignment 当前
-   * status === expectedStatus 时才用 next 整体覆盖并返回新值；
-   * 状态已被并发推进或 id 不存在时返回 undefined。
+   * 满足 expected（status 与 rejections 条数都一致）时才用 next 整体
+   * 覆盖并返回新值；已被并发推进或 id 不存在时返回 undefined。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   transitionAssignment(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
   ): Promise<Assignment | undefined>;
   /**
    * 条件更新 Assignment，并在同一事务里追加一条账本条目：只有该 id 的
-   * Assignment 当前 status === expectedStatus 时才用 next 整体覆盖并追加
-   * entry，两步要么都落库、要么都不落库（账本写入失败时状态更新一起
-   * 回滚，重试可从原状态重做，不会留下「已验收但没记账」）。
-   * 状态已被并发推进或 id 不存在时什么都不写、返回 undefined。
+   * Assignment 当前满足 expected（同 transitionAssignment）时才用 next
+   * 整体覆盖并追加 entry，两步要么都落库、要么都不落库（账本写入失败
+   * 时状态更新一起回滚，重试可从原状态重做，不会留下「已验收但没
+   * 记账」）。已被并发推进或 id 不存在时什么都不写、返回 undefined。
    * Acceptance 的「evidenceSubmitted → accepted + 记 Acceptance 账」
    * 必须走它（#99）；PostgreSQL 适配器用一个事务（同一连接）实现。
    */
   transitionAssignmentWithEntry(
     next: Assignment,
-    expectedStatus: AssignmentStatus,
+    expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
@@ -275,6 +294,17 @@ export interface Repository {
   getUserByPhone(phone: string): Promise<User | undefined>;
   /** 更新界面语言；用户不存在时抛错。 */
   updateUserLang(id: string, lang: Lang): Promise<void>;
+  /**
+   * 会话版本号加 1（#113）：作废该用户已签出的所有会话 cookie。
+   * 带期望版本的条件更新（必须是单条原子 UPDATE，不能先读后写，
+   * ADR 0005）：只有该用户当前 session_version 与 expectedVersion
+   * 相等时才加 1；不匹配（cookie 已因退出 / 号被顶而作废）或用户
+   * 不存在时影响 0 行、静默无操作（不抛错，与 updateUserLang 不同：
+   * 退出时用户可能已被删，旧 cookie 本就解析不出用户，无需报错）。
+   * 不带条件的话，已作废的旧 cookie 还能反复递增版本号，把用户每次
+   * 重新登录拿到的新会话踢下线（PR #137 review 打回）。
+   */
+  bumpSessionVersion(id: string, expectedVersion: number): Promise<void>;
   /**
    * 按手机号 upsert 一条验证码挑战（同手机号只有最新一条），返回是否写入。
    * 传 minResendIntervalMs 时是原子的有条件 upsert（限频）：已有挑战且

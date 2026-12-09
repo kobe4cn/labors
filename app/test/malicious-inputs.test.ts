@@ -1,0 +1,94 @@
+// 共用恶意输入用例集（#119）对 4 个不可信输入校验函数的接线验证：
+// 每个函数一个 describe、每个类别一个 it.each，断言「回落到安全值或
+// 校验失败」，不抛未处理异常、不原样放行。session.server 会连带 import
+// repository.server，这里照 app/auth/session.server.test.ts 的写法先
+// mock 再动态 import，避免真去连 PostgreSQL。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { normalizePhone } from "../auth/otp";
+import { InMemoryRepository } from "../core/fakes";
+import { resolveLang } from "../i18n";
+import { isValidPhotoRef } from "../photos/disk-photo-store";
+import {
+  allMaliciousStrings,
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "./malicious-inputs";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+async function loadSessionServer() {
+  vi.resetModules();
+  return await import("../auth/session.server");
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+});
+
+describe("safeRedirectTo × 恶意输入用例集", () => {
+  it.each(allMaliciousStrings)("$label：一律回落 /", async ({ value }) => {
+    const { safeRedirectTo } = await loadSessionServer();
+    expect(safeRedirectTo(value)).toBe("/");
+  });
+
+  it.each(nonStrings)("$label：一律回落 /", async ({ value }) => {
+    const { safeRedirectTo } = await loadSessionServer();
+    expect(safeRedirectTo(value)).toBe("/");
+  });
+});
+
+describe("resolveLang × 恶意输入用例集", () => {
+  it.each(allMaliciousStrings)("$label：一律回落 en", ({ value }) => {
+    expect(resolveLang(value)).toBe("en");
+  });
+
+  it.each(nonStrings)("$label：一律回落 en", ({ value }) => {
+    expect(resolveLang(value)).toBe("en");
+  });
+});
+
+describe("isValidPhotoRef × 恶意输入用例集", () => {
+  it.each(allMaliciousStrings)("$label：一律返回 false", ({ value }) => {
+    expect(isValidPhotoRef(value)).toBe(false);
+  });
+
+  // RegExp.test 会把 [uuid] 强转成字符串、对 Symbol 抛 TypeError，
+  // 必须先过 typeof 关卡再跑正则。
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isValidPhotoRef(value)).toBe(false);
+  });
+});
+
+describe("normalizePhone × 恶意输入用例集", () => {
+  it.each(nonStrings)("$label：返回 undefined，不抛 TypeError", ({ value }) => {
+    expect(normalizePhone(value)).toBeUndefined();
+  });
+
+  it.each([...emptyAndLong, ...protocolAndAt, ...slashBackslash, ...nonAsciiLookalikes])(
+    "$label：返回 undefined",
+    ({ value }) => {
+      expect(normalizePhone(value)).toBeUndefined();
+    },
+  );
+
+  // 控制字符类：#114 起规范化只去掉 U+0020 普通空格，TAB/LF/CR/VT/FF
+  // 和 NUL、DEL 一样留在串里过不了号码正则，一律拒绝。
+  it.each(controlChars)("$label：返回 undefined", ({ value }) => {
+    expect(normalizePhone(value)).toBeUndefined();
+  });
+});

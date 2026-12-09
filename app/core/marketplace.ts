@@ -1,4 +1,10 @@
-import { ACCEPTANCE_WINDOW_MS, isAcceptanceDue } from "./acceptance";
+import {
+  ACCEPTANCE_WINDOW_MS,
+  isAcceptanceDue,
+  isReworkExpired,
+  nextAfterRejection,
+  validateRejection,
+} from "./acceptance";
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { assertCents } from "./money";
@@ -49,8 +55,9 @@ export interface MarketplaceDeps {
   serviceFeePolicy: (jobPrice: Cents) => Cents;
   /**
    * 注入的到期规则（Time Window 过期退款等），advanceToNow 按注册顺序
-   * 执行；规则由后续票加入。72 小时自动 Acceptance 是内置规则
-   * （autoAcceptDue），不在这里注入（#99）。
+   * 执行；规则由后续票加入。72 小时自动 Acceptance（autoAcceptDue）与
+   * 48 小时自动 Dispute（autoDisputeDue）是内置规则，不在这里注入
+   * （#99、#103）。
    */
   dueRules?: Array<(now: Date) => Promise<void>>;
 }
@@ -80,6 +87,20 @@ export interface Marketplace {
   ): Promise<Assignment>;
   /** 该 Job 的 Requester 验收：evidenceSubmitted → accepted。 */
   accept(requesterId: string, assignmentId: string): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 打回完工（#102）：evidenceSubmitted → rejected，
+   * 第二次打回 → disputed。理由必填、照片至少一张；不碰账本。
+   */
+  reject(
+    requesterId: string,
+    assignmentId: string,
+    input: { reason: LocalizedText; photos: (Uint8Array | string)[] },
+  ): Promise<Assignment>;
+  /**
+   * 该 Assignment 的 Worker 在首次打回后发起 Dispute（#103）：
+   * rejected → disputed（记 disputedAt）。不碰账本、不发通知。
+   */
+  raiseDispute(workerId: string, assignmentId: string): Promise<Assignment>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   getLedger(): Promise<LedgerEntry[]>;
   /**
@@ -94,6 +115,29 @@ export interface Marketplace {
   runPayout(operatorId: string): Promise<Payout>;
   /** 已发生的 Payout 记录（时间、Operator、每位 Worker 的金额）。 */
   listPayouts(): Promise<Payout[]>;
+}
+
+/**
+ * reject 的前置检查：Assignment 必须存在、仍为 evidenceSubmitted、
+ * 且属于该 Requester。reject 读到快照后要上传照片，落地前会再读一次
+ * 并重查，所以抽成一个函数供两处共用。
+ */
+function ensureRejectable(
+  assignment: Assignment | undefined,
+  assignmentId: string,
+  requesterId: string,
+): asserts assignment is Assignment {
+  if (assignment === undefined) {
+    throw new Error(`assignment ${assignmentId} not found`);
+  }
+  if (
+    assignment.status !== "evidenceSubmitted" ||
+    assignment.requesterId !== requesterId
+  ) {
+    throw new Error(
+      `assignment ${assignmentId} in status ${assignment.status} cannot be rejected by requester ${requesterId}`,
+    );
+  }
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
@@ -157,7 +201,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
     const next = await repo.transitionAssignmentWithEntry(
       { ...current, status: "accepted", acceptedAt: now },
-      "evidenceSubmitted",
+      { status: "evidenceSubmitted", rejections: current.rejections.length },
       {
         at: now,
         from: `SECURED:${current.jobId}`,
@@ -188,6 +232,25 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         current,
         now,
         `job ${current.jobId} automatically accepted ${ACCEPTANCE_WINDOW_MS / 3600_000}h after completion evidence was submitted`,
+      );
+    }
+  }
+
+  /**
+   * 48 小时自动 Dispute（#103）：advanceToNow 内置规则，在 autoAcceptDue
+   * 之后、注入的 dueRules 之前执行，两条内置规则互不依赖。
+   * transitionAssignment 返回 undefined 说明并发下已被别人推进（Worker
+   * 发起 Dispute、Rework 重交等），跳过而不是抛错中断整个推进。
+   * 与 autoAcceptDue 不同：不记账（资金留在 SECURED，ADR 0004）、不通知。
+   */
+  async function autoDisputeDue(now: Date): Promise<void> {
+    for (const current of await repo.listAssignments()) {
+      if (!isReworkExpired(current, now)) {
+        continue;
+      }
+      await repo.transitionAssignment(
+        { ...current, status: "disputed", disputedAt: now },
+        { status: "rejected", rejections: current.rejections.length },
       );
     }
   }
@@ -283,7 +346,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           checkedInAt: clock.now(),
           beforePhotoRef,
         },
-        "grabbed",
+        { status: "grabbed", rejections: current.rejections.length },
       );
       if (next === undefined) {
         throw new Error(`assignment ${assignmentId} is no longer grabbed`);
@@ -296,7 +359,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       if (current === undefined) {
         throw new Error(`assignment ${assignmentId} not found`);
       }
-      if (current.status !== "checkedIn" || current.workerId !== workerId) {
+      // checkedIn 首次提交，或 rejected 后 Rework 重交（#102）
+      if (
+        (current.status !== "checkedIn" && current.status !== "rejected") ||
+        current.workerId !== workerId
+      ) {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
         );
@@ -315,10 +382,12 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             submittedAt: clock.now(),
           },
         },
-        "checkedIn",
+        { status: current.status, rejections: current.rejections.length },
       );
       if (next === undefined) {
-        throw new Error(`assignment ${assignmentId} is no longer checkedIn`);
+        throw new Error(
+          `assignment ${assignmentId} is no longer ${current.status}`,
+        );
       }
       return next;
     },
@@ -349,6 +418,62 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       return next;
     },
 
+    async reject(requesterId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      ensureRejectable(current, assignmentId, requesterId);
+      // 先校验完输入（纯函数）再上传照片：被挡下时不留任何写入
+      validateRejection(input);
+      const photoRefs: string[] = [];
+      for (const photo of input.photos) {
+        photoRefs.push(await photos.put(photo));
+      }
+      // 上传可能耗时：期间 Assignment 可能被打回又重交（Rework 让状态能
+      // 转一圈回到 evidenceSubmitted），重读最新数据计算下一状态；
+      // 条件更新还比 rejections 条数，兜住重读到落库之间的剩余窗口，
+      // 旧快照推不动（#102 review：ABA）。
+      const latest = await repo.getAssignment(assignmentId);
+      ensureRejectable(latest, assignmentId, requesterId);
+      const now = clock.now();
+      const next = await repo.transitionAssignment(
+        nextAfterRejection(
+          latest,
+          { reason: input.reason, photoRefs, rejectedAt: now },
+          now,
+        ),
+        { status: "evidenceSubmitted", rejections: latest.rejections.length },
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer evidenceSubmitted`,
+        );
+      }
+      // 打回不碰账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE（ADR 0004）
+      return next;
+    },
+
+    async raiseDispute(workerId, assignmentId) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (current.status !== "rejected" || current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be disputed by worker ${workerId}`,
+        );
+      }
+      const now = clock.now();
+      const next = await repo.transitionAssignment(
+        { ...current, status: "disputed", disputedAt: now },
+        // rejections 条数一起比：读到的快照若已被重交等推进，旧快照推不动
+        { status: "rejected", rejections: current.rejections.length },
+      );
+      if (next === undefined) {
+        throw new Error(`assignment ${assignmentId} is no longer rejected`);
+      }
+      // Dispute 期间资金留在 SECURED（ADR 0004），不写账本、不发通知（#103）
+      return next;
+    },
+
     getAssignment(id) {
       return repo.getAssignment(id);
     },
@@ -375,8 +500,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             return;
           }
         }
-        // 内置规则（72 小时自动 Acceptance）在注入的 dueRules 之前执行
+        // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute）在注入的
+        // dueRules 之前执行
         await autoAcceptDue(now);
+        await autoDisputeDue(now);
         for (const rule of dueRules) {
           await rule(now);
         }

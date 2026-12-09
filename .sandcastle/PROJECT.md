@@ -25,7 +25,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 框架是 Vitest，没有单独的 `vitest.config.*`，沿用 `vite.config.ts`。测试文件分布在 `app/` 各模块旁；PostgreSQL 用例的共用夹具（`describePg`、`pgTestUrl`、`truncateAll`）在 `app/db/test-db.ts`。
 - 测试文件与被测模块放在同一目录，命名 `<模块>.test.ts(x)`（门槛按 `*.test.*` / `*.spec.*` 识别测试文件）。
 - 业务规则（金额拆分、状态流转等）先抽成 `app/` 下的纯函数再测，不要只靠页面测试覆盖。
-- 处理不可信输入的票（跳转地址、手机号、语言、照片 ref、文件名、金额……），准备阶段就在验收标准里逐条列出要挡的输入类别和预期结果，至少包括：控制字符（TAB/LF/CR/NUL 等 C0 和 DEL）、反斜杠、`//` 开头、全角或其他非 ASCII 的近形字符（全角斜杠等）、空串、超长串、非字符串。实现时对这些类别逐条写测试；共用的恶意输入用例集建好后（见「安全与部署约定」）直接复用它。
+- 处理不可信输入的票（跳转地址、手机号、语言、照片 ref、文件名、金额……），准备阶段就在验收标准里逐条列出要挡的输入类别和预期结果，至少包括：控制字符（TAB/LF/CR/NUL 等 C0 和 DEL）、反斜杠、`//` 开头、全角或其他非 ASCII 的近形字符（全角斜杠等）、空串、超长串、非字符串。实现时直接复用共用的恶意输入用例集 `app/test/malicious-inputs.ts`：按类别导出带 `label` 的只读用例数组——`controlChars`（C0 控制字符和 DEL）、`slashBackslash`（反斜杠和斜杠组合）、`protocolAndAt`（协议和 `@` 形式）、`nonAsciiLookalikes`（非 ASCII 近形字符）、`emptyAndLong`（空串、只有空白、超长串）、`nonStrings`（非字符串，含只有一个合法值的数组），另有合并的 `allMaliciousStrings`。新校验函数的测试照 `app/test/malicious-inputs.test.ts` 接：每个函数一个 `describe`、每个类别一个 `it.each`，断言回落到安全值或校验失败；不要在别的模块测试里再抄一套用例。
 - 安全检查的测试要「去掉检查就变红」：只测正常输入、或只测框架本身会挡的输入，不算覆盖。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
 
@@ -55,6 +55,12 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **同一种校验全仓只有一份**：跳转地址统一用 `app/auth/session.server.ts` 的 `safeRedirectTo`，不要在路由里另写；其他不可信输入的校验同理，放在共用模块里。
 - **新增环境变量**写进 `.env.example`，并注明生产环境是否必填。
 - **验证要覆盖生产模式**：动了认证、会话、CSRF、环境判断的票，除了单元测试，还要用 `npm run build` 后 `NODE_ENV=production npx react-router-serve ./build/server/index.js` 起服务，带 `Host`、`X-Forwarded-Proto: https`、`Origin: https://<host>` 等反向代理场景下的请求头，用 curl 验证正常请求能通过、跨站请求被拒，并把命令和结果写进 PR。
+
+- **资金操作的状态和记账在同一个事务里**：改 Assignment / Job 状态和写 ledger_entries、payouts 必须在同一个数据库事务里完成，不能出现状态变了账没记（或反过来）。
+- **到期推进里单条失败不拖垮其他规则**：`advanceToNow` 一类的到期处理，每条规则、每个对象单独兜住异常（记日志），一条失败（如短信发不出去）不能让其他到期规则不执行或整轮回滚。
+- **条件更新要防 ABA**：按「读出来的状态」做条件更新时，条件里要带上能区分同一状态两次出现的字段（如 Assignment 的打回次数、会话版本号），不能只比状态值。
+
+这一节里能机器检查的条目由 `npm run smoke:prod`（gate 与 CI 的最后一步）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；有数据库时 ConsoleSmsSender 生产抛错），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
 
 ## 领域与文档
 

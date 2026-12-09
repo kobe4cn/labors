@@ -37,18 +37,21 @@ const USERS: Record<UserRole, User> = {
     id: "requester-1",
     phone: "+64210000001",
     role: "requester",
+    sessionVersion: 0,
     createdAt: NOW,
   },
   worker: {
     id: "worker-1",
     phone: "+64210000002",
     role: "worker",
+    sessionVersion: 0,
     createdAt: NOW,
   },
   operator: {
     id: "operator-1",
     phone: "+64210000003",
     role: "operator",
+    sessionVersion: 0,
     createdAt: NOW,
   },
 };
@@ -69,7 +72,7 @@ function publishInput(): PublishJobCommand {
   };
 }
 
-/** 角色不符时应抛 data(null, {status:403})（断言写法同 dev-session.server.test）。 */
+/** 角色不符时应抛 data(null, {status:403})。 */
 async function expectForbidden(label: string, call: () => Promise<unknown>) {
   let caught: unknown;
   try {
@@ -98,6 +101,15 @@ const FORBIDDEN_CELLS: Array<{
 }> = [
   { command: "publishJob", roles: ["worker", "operator"], call: (c) => c.publishJob(publishInput()) },
   { command: "accept", roles: ["worker", "operator"], call: (c) => c.accept("assignment-1") },
+  {
+    command: "reject",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.reject("assignment-1", {
+        reason: { text: "Not clean.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      }),
+  },
   { command: "grab", roles: ["requester", "operator"], call: (c) => c.grab("job-1") },
   {
     command: "checkIn",
@@ -113,6 +125,7 @@ const FORBIDDEN_CELLS: Array<{
         note: { text: "done", lang: "en" },
       }),
   },
+  { command: "raiseDispute", roles: ["requester", "operator"], call: (c) => c.raiseDispute("assignment-1") },
   { command: "runPayout", roles: ["requester", "worker"], call: (c) => c.runPayout() },
   { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
   { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
@@ -154,6 +167,57 @@ describe("命令门面的角色收口", () => {
     expect(otherJob.status).toBe("open");
   });
 
+  it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+    const assignment = await marketplace.grab("worker-1", ownJob.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    const rejected = await requester.reject(assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejections).toHaveLength(1);
+  });
+
+  it("reject：别的 Requester 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const otherRequester: User = {
+      ...USERS.requester,
+      id: "requester-2",
+    };
+    const other = commandsFor(otherRequester, marketplace);
+    const job = await requester.publishJob(publishInput());
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    // requester-2 角色对、但不是该 Assignment 的 Requester：Core 层抛错
+    await expect(
+      other.reject(assignment.id, {
+        reason: { text: "Not mine.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      }),
+    ).rejects.toThrow(/cannot be rejected/);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.status,
+    ).toBe("evidenceSubmitted");
+  });
+
   it("grab、checkIn、submitCompletionEvidence：Worker 自己能走到底", async () => {
     const { marketplace } = setup();
     const worker = commandsFor(USERS.worker, marketplace);
@@ -171,6 +235,55 @@ describe("命令门面的角色收口", () => {
       note: { text: "Fridge moved downstairs.", lang: "en" },
     });
     expect(submitted.status).toBe("evidenceSubmitted");
+  });
+
+  it("raiseDispute：Worker 在首次打回后自己能发起 Dispute", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob(publishInput());
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await requester.reject(assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    const disputed = await worker.raiseDispute(assignment.id);
+
+    expect(disputed.status).toBe("disputed");
+    expect(disputed.workerId).toBe("worker-1");
+    expect(disputed.disputedAt).toEqual(NOW);
+  });
+
+  it("raiseDispute：别的 Worker 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob(publishInput());
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await requester.reject(assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(otherWorker, marketplace);
+    await expect(other.raiseDispute(assignment.id)).rejects.toThrow(
+      /cannot be disputed/,
+    );
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "rejected",
+    );
   });
 
   it("runPayout、advanceToNow、listPayouts、getLedger：Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
