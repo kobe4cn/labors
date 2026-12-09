@@ -26,9 +26,6 @@ const flagsWithValues = new Set([
   "--url",
   "--path",
   "--out",
-  "--user",
-  "--lang",
-  "--expect-h1",
   "--text",
   "--wait",
 ]);
@@ -45,7 +42,7 @@ for (let index = 0; index < args.length; index += 1) {
 }
 if (command === undefined) {
   throw new Error(
-    "usage: browser.mjs --state DIR open|read|screenshot|submit-dev-session|click-text",
+    "usage: browser.mjs --state DIR open|read|screenshot|click-text",
   );
 }
 
@@ -129,8 +126,7 @@ const READ_EXPRESSION = `({
   h1: document.querySelector("h1")?.textContent ?? "",
   h2: document.querySelector("h2")?.textContent ?? "",
   text: document.body?.innerText ?? "",
-  user: document.querySelector("#dev-user")?.value ?? "",
-  langSelect: document.querySelector("#dev-lang")?.value ?? "",
+  langSelect: document.querySelector("#lang")?.value ?? "",
   links: [...document.querySelectorAll("a")].map((a) => a.textContent.trim()).filter(Boolean)
 })`;
 
@@ -218,82 +214,6 @@ try {
     } else {
       await screenshot(call, sessionId, option("--path"));
     }
-    await detach(call, sessionId);
-  } else if (command === "submit-dev-session") {
-    const name = option("--name");
-    const userId = option("--user");
-    const lang = option("--lang");
-    const expectH1 = option("--expect-h1");
-    const pages = await loadPages();
-    const targetId = pages[name]?.targetId;
-    if (!targetId) throw new Error(`no Chrome target named ${name}`);
-    const sessionId = await attach(call, targetId);
-    const loaded = waitEvent("Page.loadEventFired", sessionId);
-    const clicked = await call(
-      "Runtime.evaluate",
-      {
-        expression: `(() => {
-          const user = document.querySelector("#dev-user");
-          const lang = document.querySelector("#dev-lang");
-          if (!user || !lang) throw new Error("dev switcher is missing");
-          user.value = ${JSON.stringify(userId)};
-          lang.value = ${JSON.stringify(lang)};
-          const button = document.querySelector('form[action="/dev/session"] button[type="submit"]');
-          if (!button) throw new Error("Switch button is missing");
-          button.click();
-          return "clicked";
-        })()`,
-        returnByValue: true,
-      },
-      sessionId,
-    );
-    if (clicked.exceptionDetails) {
-      throw new Error(JSON.stringify(clicked.exceptionDetails));
-    }
-    const expectLiteral = JSON.stringify(expectH1);
-    let snapshot;
-    try {
-      // Client-side navigation stays on this target. A native form POST
-      // (before hydration) navigates the document and rejects this evaluate.
-      const polled = await call(
-        "Runtime.evaluate",
-        {
-          expression: `new Promise((resolve, reject) => {
-            const start = Date.now();
-            const tick = () => {
-              const h1 = document.querySelector("h1")?.textContent ?? "";
-              if (h1 === ${expectLiteral}) resolve(true);
-              else if (Date.now() - start > 8000) reject(new Error("h1 stayed " + h1));
-              else setTimeout(tick, 50);
-            };
-            tick();
-          })`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        sessionId,
-      );
-      if (polled.exceptionDetails) {
-        throw new Error(JSON.stringify(polled.exceptionDetails));
-      }
-      snapshot = await readPage(call, sessionId);
-    } catch (error) {
-      await Promise.race([
-        loaded,
-        new Promise((_, reject) => {
-          setTimeout(() => reject(error), 8000);
-        }),
-      ]);
-      snapshot = await readPage(call, sessionId);
-    }
-    if (snapshot.h1 !== expectH1) {
-      throw new Error(
-        `expected h1 ${expectH1} after submit, got ${JSON.stringify(snapshot.h1)}`,
-      );
-    }
-    const out = optional("--out");
-    if (out) await writeFile(out, JSON.stringify(snapshot, null, 2));
-    process.stdout.write(`${JSON.stringify(snapshot)}\n`);
     await detach(call, sessionId);
   } else if (command === "click-text") {
     const name = option("--name");

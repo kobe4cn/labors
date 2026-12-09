@@ -8,7 +8,6 @@ This directory is the maintained source for verifying Labors. Read this index, t
 - `bash .cursor/skills/verify-labors/scripts/doctor.sh` has printed `doctor ok`.
 - The instance is the one in `${LABORS_VERIFY_ROOT:-/tmp/labors-verify}`. Do not drive any other dev server.
 - `launch.sh` does not seed. A fresh database has the seven public tables and no users, jobs, or photos. `npm run db:seed` inserts the four test accounts and is safe to run twice; the phone-login drive does not require it.
-- Dev switcher users are the four ids in `app/dev-session.server.ts`. Those ids match the seed rows only after `db:seed`. The dev bar does not read the `users` table.
 
 ## Driving conventions
 
@@ -32,10 +31,9 @@ Each feature file has an H1, one paragraph, then the four H2 sections `Sub-featu
 
 ## Features
 
-- [Home](./home.md) — `GET /` renders the Labors welcome page and the dev switcher.
-- [Dev session](./dev-session.md) — the dev bar switches user and language and stores `labors_dev`.
+- [Home](./home.md) — `GET /` renders the Labors welcome page.
 - [Phone OTP](./phone-otp.md) — `/login` sends a code, registers a new worker, and stores `labors_session`.
 - [Marketplace publish and grab](./marketplace.md) — no post-job page; `createMarketplace` can publish and grab on the local verify database.
 - [Photo store](./photo-store.md) — no upload page; `DiskPhotoStore` writes a local file. S3 is not driven.
 
-`scripts/drive-dev-ui.sh` opens `/dev/ui` and the discard-draft dialog. It is a component gallery, not one of the five product flows above.
+`scripts/drive-dev-ui.sh` opens `/dev/ui` and the discard-draft dialog. It is a component gallery, not one of the four product flows above.

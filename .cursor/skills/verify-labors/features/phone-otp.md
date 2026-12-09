@@ -20,7 +20,6 @@
 - Read the code from the dev-server log (`state/dev.log` for this instance). The line looks like `[sms] *********091 Your Labors verification code is <6 digits>`.
 - Enter the code and press `Log in`. A new number shows `Choose your role`. Press `Worker — grab and complete jobs`.
 - The browser lands on `/`. Post a form to `/logout` to return to `/login`.
-- The dev bar is a different feature. It does not ask for a phone or a code.
 
 ## Driving it with verify-labors
 
