@@ -57,6 +57,13 @@
       "when": 1796853540620,
       "tag": "0007_regular_ricochet",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796856463662,
+      "tag": "0008_greedy_azazel",
+      "breakpoints": true
     }
   ]
 }

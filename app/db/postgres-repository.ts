@@ -12,6 +12,7 @@ import type {
   Job,
   NewJob,
   OtpChallenge,
+  OperatorPermission,
   Payout,
   Rejection,
   Repository,
@@ -19,7 +20,10 @@ import type {
   User,
   UserRole,
 } from "../core/ports";
-import { PhoneAlreadyRegisteredError } from "../core/ports";
+import {
+  assertOperatorPermissionAllowed,
+  PhoneAlreadyRegisteredError,
+} from "../core/ports";
 import * as schema from "./schema";
 
 /**
@@ -181,6 +185,9 @@ function userFromRow(row: UserRow): User {
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
   if (row.lang !== null) user.lang = row.lang;
+  if (row.operatorPermission !== null) {
+    user.operatorPermission = row.operatorPermission;
+  }
   return user;
 }
 
@@ -512,7 +519,10 @@ export class PostgresRepository implements Repository {
     phone: string;
     role: UserRole;
     lang?: Lang;
+    operatorPermission?: OperatorPermission;
   }): Promise<User> {
+    // 写库前先校验：非 operator 带权限直接抛业务错误，不留半行（ADR 0006）。
+    assertOperatorPermissionAllowed(input.role, input.operatorPermission);
     try {
       const rows = await this.db
         .insert(schema.users)
@@ -521,6 +531,7 @@ export class PostgresRepository implements Repository {
           phone: input.phone,
           role: input.role,
           lang: input.lang ?? null,
+          operatorPermission: input.operatorPermission ?? null,
           createdAt: new Date(),
         })
         .returning();
