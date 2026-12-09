@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
+import type { NewLedgerEntry } from "../core/ledger";
 import {
   FakeClock,
   FakeNotifier,
@@ -473,6 +474,90 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     await Promise.all([marketA.advanceToNow(), marketB.advanceToNow()]);
 
     expect(calls).toBe(1);
+  });
+});
+
+describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function acceptanceEntry(jobId: string): NewLedgerEntry {
+    return {
+      at: new Date(GRAB_AT.getTime() + 4 * 60 * 60_000),
+      from: `SECURED:${jobId}`,
+      to: "PAYABLE:worker-1",
+      amount: 10_000,
+      jobId,
+      memo: "Acceptance",
+    };
+  }
+
+  it("账本写入在事务内失败：状态更新一起回滚，重试从原状态重做、只记一条", async () => {
+    const job = await repo.saveJob(openJob("原子 Acceptance"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+    const submitted: Assignment = {
+      ...claimed,
+      status: "evidenceSubmitted",
+      evidence: {
+        photoRefs: ["photo-1"],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date(GRAB_AT.getTime() + 3 * 60 * 60_000),
+      },
+    };
+    await repo.transitionAssignment(submitted, "grabbed");
+
+    const accepted: Assignment = {
+      ...submitted,
+      status: "accepted",
+      acceptedAt: acceptanceEntry(job.id).at,
+    };
+    // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
+    // 注入；此时上面的状态 UPDATE 已在事务里执行过，必须一起回滚）
+    await expect(
+      repo.transitionAssignmentWithEntry(accepted, "evidenceSubmitted", {
+        ...acceptanceEntry(job.id),
+        amount: 10_000_000_000_000_000_000,
+      }),
+    ).rejects.toThrow(/ledger_entries/);
+
+    // 状态更新跟着回滚：仍是 evidenceSubmitted、账本一条都没有
+    expect((await repo.getAssignment(claimed.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（金额合法）：两步一起落库
+    const done = await repo.transitionAssignmentWithEntry(
+      accepted,
+      "evidenceSubmitted",
+      acceptanceEntry(job.id),
+    );
+    expect(done?.status).toBe("accepted");
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      memo: "Acceptance",
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:worker-1",
+      amount: job.price,
+    });
   });
 });
 

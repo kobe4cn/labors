@@ -299,6 +299,113 @@ export function repositoryContract(
       ]);
     });
 
+    /** 契约用例共用的前置：推进到 evidenceSubmitted，返回与 Acceptance 账。 */
+    async function submittedForAcceptance(
+      repo: Repository,
+    ): Promise<{ submitted: Assignment; entry: NewLedgerEntry }> {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(await repo.transitionAssignment(submitted, "grabbed")).toEqual(
+        submitted,
+      );
+      const entry: NewLedgerEntry = {
+        at: new Date("2026-01-05T12:10:00.000Z"),
+        from: `SECURED:${job.id}`,
+        to: "PAYABLE:worker-1",
+        amount: job.price,
+        jobId: job.id,
+        memo: "Acceptance",
+      };
+      return { submitted, entry };
+    }
+
+    it("transitionAssignmentWithEntry 条件不符或 id 不存在返回 undefined：状态与账本都不动；成功时两步一起落", async () => {
+      const { submitted, entry } = await submittedForAcceptance(repo);
+      const accepted: Assignment = {
+        ...submitted,
+        status: "accepted",
+        acceptedAt: entry.at,
+      };
+
+      // 期望状态不符：什么都不写
+      expect(
+        await repo.transitionAssignmentWithEntry(accepted, "checkedIn", entry),
+      ).toBeUndefined();
+      // id 不存在：同样什么都不写
+      expect(
+        await repo.transitionAssignmentWithEntry(
+          { ...accepted, id: "missing" },
+          "evidenceSubmitted",
+          entry,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(submitted.id)).toEqual(submitted);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 成功：Assignment 推进、账本多出这一条（id 由仓库分配）
+      expect(
+        await repo.transitionAssignmentWithEntry(
+          accepted,
+          "evidenceSubmitted",
+          entry,
+        ),
+      ).toEqual(accepted);
+      expect(await repo.getAssignment(submitted.id)).toEqual(accepted);
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entry, id: expect.any(String) },
+      ]);
+
+      // 状态已推进，再推一次返回 undefined，也不再多记账
+      expect(
+        await repo.transitionAssignmentWithEntry(
+          accepted,
+          "evidenceSubmitted",
+          entry,
+        ),
+      ).toBeUndefined();
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
+    it("transitionAssignmentWithEntry 并发两次（Promise.all）只有一次成功，账本只有一条", async () => {
+      const { submitted, entry } = await submittedForAcceptance(repo);
+      const results = await Promise.all([
+        repo.transitionAssignmentWithEntry(
+          { ...submitted, status: "accepted", acceptedAt: entry.at },
+          "evidenceSubmitted",
+          entry,
+        ),
+        repo.transitionAssignmentWithEntry(
+          {
+            ...submitted,
+            status: "accepted",
+            acceptedAt: new Date(entry.at.getTime() + 60_000),
+          },
+          "evidenceSubmitted",
+          entry,
+        ),
+      ]);
+      const winner = results.find((r) => r !== undefined);
+      expect(winner).toBeDefined();
+      expect(results.filter((r) => r === undefined)).toHaveLength(1);
+
+      expect((await repo.getAssignment(submitted.id))?.status).toBe("accepted");
+      expect(
+        (await repo.getAssignment(submitted.id))?.acceptedAt?.getTime(),
+      ).toBe(winner?.acceptedAt?.getTime());
+      const entries = await repo.listLedgerEntries();
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({ memo: "Acceptance" });
+    });
+
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
       const withJob = await repo.appendLedgerEntry({
         at: PUBLISHED_AT,
