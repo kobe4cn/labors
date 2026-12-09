@@ -1444,7 +1444,7 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     ).toBeUndefined();
   });
 
-  it("短信发送失败：advanceToNow 抛错、不记 reminderSentAt，下次推进重试成功", async () => {
+  it("短信发送失败：advanceToNow 不抛错、注入的 dueRules 照常执行、不记 reminderSentAt；渠道恢复后再推进（仍在窗口内）补发且只一条", async () => {
     const inner = new FakeSmsSender();
     let failNext = false;
     const flaky: SmsSender = {
@@ -1456,24 +1456,85 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
         return inner.sendSms(phone, message);
       },
     };
-    const ctx = await submittedAssignment({ sms: flaky });
+    let ruleCalls = 0;
+    const ctx = await submittedAssignment({
+      sms: flaky,
+      dueRules: [
+        async () => {
+          ruleCalls += 1;
+        },
+      ],
+    });
 
     ctx.clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
     failNext = true;
-    await expect(ctx.marketplace.advanceToNow()).rejects.toThrow(
-      /sms gateway down/,
-    );
+    // 提醒是尽力送达：一条发送失败不能卡住整次推进
+    await expect(ctx.marketplace.advanceToNow()).resolves.toBeUndefined();
+    // 注入的到期规则（Time Window 过期退款等）照常执行
+    expect(ruleCalls).toBe(1);
     // 失败时不记 reminderSentAt（否则下次不会重试）
     expect(
       (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
     ).toBeUndefined();
     expect(inner.sent).toEqual([]);
 
-    // 同一时刻再推进：重试成功
+    // 渠道恢复，仍在 [60h, 72h) 窗口内：再推进补发
+    ctx.clock.advance(3600_000);
     await ctx.marketplace.advanceToNow();
     expect(inner.sent).toHaveLength(1);
     expect(
       (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
+    ).toEqual(ctx.clock.now());
+
+    // 已记 reminderSentAt：再推进不重复发
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+  });
+
+  it("两条 Assignment 同时到期：第一条的短信发送失败不挡第二条的提醒", async () => {
+    const inner = new FakeSmsSender();
+    let firstSendFailed = false;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        // 只让第一条（r1 的）失败，第二条走真实渠道
+        if (!firstSendFailed) {
+          firstSendFailed = true;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const ctx = await submittedAssignment({ sms: flaky });
+
+    // 第二条 Assignment（另一个 Requester / Worker / Job），与第一条同时到期
+    await ctx.repo.createUser({
+      id: "r2",
+      phone: "+64210000005",
+      role: "requester",
+    });
+    const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
+    const assignment2 = await ctx.marketplace.grab("w2", job2.id);
+    await ctx.marketplace.checkIn("w2", assignment2.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Garden tidy.", lang: "en" },
+    });
+
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await ctx.marketplace.advanceToNow();
+
+    // 第一条失败：不记 reminderSentAt（下次推进重试）
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+    // 第二条照常提醒
+    expect(inner.sent).toHaveLength(1);
+    expect(inner.sent[0].phone).toBe("+64210000005");
+    expect(
+      (await ctx.marketplace.getAssignment(assignment2.id))?.reminderSentAt,
     ).toEqual(ctx.clock.now());
   });
 });

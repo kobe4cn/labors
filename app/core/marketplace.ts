@@ -267,9 +267,13 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
    * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
    * 的 Assignment 的 Requester 发一条短信，每次提交各发一次。
    * 先发短信后记 reminderSentAt：transitionAssignment 返回 undefined
-   * 说明并发下已被别人推进（打回、重交等），跳过不抛错；短信渠道
-   * 不可靠，发送失败（抛错）不 catch——让整次 advanceToNow 抛错、
-   * 不记 reminderSentAt，下次推进重试。
+   * 说明并发下已被别人推进（打回、重交等），跳过不抛错。先发后记意味
+   * 着短信已发出而条件更新失败（存储故障）时，下次推进会重发——提醒
+   * 按「至少一次」送达，可接受。
+   * 提醒是尽力送达：某一条 sendSms 抛错（渠道故障、拒收、限流）只跳过
+   * 这一条——不记 reminderSentAt，下次推进仍在窗口内就重试；绝不能让
+   * 整次 advanceToNow 抛错，否则会卡住其他提醒、注入的 dueRules
+   * （Time Window 过期退款等动钱的规则）和推进时间的保存。
    */
   async function remindDue(now: Date): Promise<void> {
     for (const current of await repo.listAssignments()) {
@@ -284,10 +288,19 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       }
       // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
       const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
-      await sms.sendSms(
-        requester.phone,
-        `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
-      );
+      try {
+        await sms.sendSms(
+          requester.phone,
+          `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+        );
+      } catch (error) {
+        // 日志只写 job / assignment id，不写手机号（隐私红线）
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(
+          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${message}`,
+        );
+        continue;
+      }
       await repo.transitionAssignment(
         { ...current, reminderSentAt: now },
         { status: "evidenceSubmitted", rejections: current.rejections.length },
