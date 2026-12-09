@@ -4,14 +4,25 @@
 
 Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口价的 Job，Worker 按价 Grab 并完成，平台托管资金、按阶段打款。领域术语以根目录 `GLOSSARY.md` 为准。
 
-项目处于起步阶段：代码仍是 create-react-router 模板（只有首页 `app/routes/home.tsx` + `app/welcome/welcome.tsx`），还没有登录；数据库已有 PostgreSQL（Drizzle，迁移在 `drizzle/`，`npm run db:migrate`）；业务决定目前只沉淀在 `GLOSSARY.md` 和 `docs/adr/`。
+代码已走出 create-react-router 模板阶段，现有能力：
+
+- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。短信服务商还没接：开发环境把验证码打到日志，生产环境调用 `ConsoleSmsSender` 会抛错。
+- cookie 会话（`app/auth/session.server.ts`）：cookie 名 `labors_session`，用 `SESSION_SECRET` 签名，跳转地址走 `safeRedirectTo`；改状态 POST 的同源校验在 `app/http.server.ts`。
+- 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
+- 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
+- 界面语言偏好（`app/i18n/`）：目前有 en 和 zh-CN（繁体中文后补），已登录写 `users.lang`，未登录写 cookie。
+- 领域核心在 `app/core/`（marketplace、ledger、payable、money、chat、acceptance，以及 ports 和 fakes），业务代码只依赖 ports。
+- 数据库 PostgreSQL + Drizzle（迁移 `drizzle/0000`–`0005`，`npm run db:migrate`）：适配器 `app/db/postgres-repository.ts`，表有 jobs、assignments、ledger_entries、payouts、system_state、users、chat_messages、otp_challenges。
+- UI 在 `app/ui/`：三个角色（Worker / Requester / Operator）的应用外壳和基础组件。
+- CI（`.github/workflows/ci.yml`）：push 到 main 和开 PR 时触发，带 PostgreSQL 服务，依次跑 `npm ci`、typecheck、`npm test`、build、`smoke:prod`；另有并行 job 对 `app/auth` 跑 Stryker 变异测试（`npm run test:mutation`）；不跑 docker build。
 
 - 技术栈：TypeScript（strict）、React 19、React Router 8 框架模式（SSR，`react-router.config.ts` 里 `ssr: true`）、Vite 8、Tailwind CSS 4（`@tailwindcss/vite`）、Vitest。包管理用 npm（提交 `package-lock.json`，安装用 `npm ci`）。
 - `app/root.tsx`：根布局、全局 ErrorBoundary；`app/routes.ts`：路由表，新页面必须在这里登记；`app/routes/`：路由模块；`app/app.css`：Tailwind 入口。
+- 其余模块目录：`app/auth/`（登录与会话）、`app/db/`（数据库）、`app/photos/`（照片）、`app/i18n/`（语言）、`app/core/`（领域核心）、`app/ui/`（组件与外壳），详见上面概况。
 - 路径别名 `~/*` 指向 `app/*`（`tsconfig.json`）。
 - 路由类型由 `react-router typegen` 生成到 `.react-router/types/`（已忽略，不提交），路由模块用 `import type { Route } from "./+types/<名字>"`。
 - `public/`：静态资源。`docs/adr/`：架构决定。`docs/research/`：调研报告（支付托管、CCA Retention、微信小程序）。`docs/agents/`：agent skills 的约定（issue tracker、triage 标签、领域文档）。
-- `Dockerfile`：生产镜像（`npm ci` → `npm run build` → `npm run start`）。
+- `Dockerfile`：生产镜像（`npm ci` → `npm run build` → `npm run start`）。构建时必须传 `--build-arg APP_ORIGIN=https://host`（不传构建直接失败）；运行阶段带 `NODE_ENV=production`。
 
 ## 开发命令
 
