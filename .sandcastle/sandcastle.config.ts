@@ -61,6 +61,8 @@ export default defineProject({
     /^\.github\//,
     /^\.sandcastle\//,
     /^(react-router\.config|vite\.config)\.ts$/,
+    // 生产镜像
+    /^(Dockerfile|\.dockerignore)$/,
     /^stryker\.config\.mjs$/,
     // 新依赖（供应链）
     /^package(-lock)?\.json$/,
