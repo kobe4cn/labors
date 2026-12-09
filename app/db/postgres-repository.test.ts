@@ -237,6 +237,35 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(stored?.status).toBe("checkedIn");
   });
 
+  it("并发移除两个管理员（Promise.all 两个 remove）：一 removed 一 lastAdmin，剩余成员里还有一个 admin（#184）", async () => {
+    const org = await repo.createOrganization({
+      name: "并发移除管理员",
+      nzbn: "9429035681278",
+      createdAt: OTP_NOW,
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "admin-1",
+      role: "admin",
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "admin-2",
+      role: "admin",
+    });
+
+    const results = await Promise.all([
+      repo.removeOrganizationMember(org.id, "admin-1"),
+      repo.removeOrganizationMember(org.id, "admin-2"),
+    ]);
+    // 两个事务被 organizations 行锁串行化：后到的看到只剩一个 admin，拒绝。
+    expect([...results].sort()).toEqual(["lastAdmin", "removed"]);
+
+    const members = await repo.listOrganizationMembers(org.id);
+    expect(members).toHaveLength(1);
+    expect(members[0].role).toBe("admin");
+  });
+
   it("verifyCode 并发（新用户带角色）：同一个码恰好一次 ok、一次 no_challenge，只建一个用户（#115）", async () => {
     const sms = new FakeSmsSender();
     const otp = createOtpService({

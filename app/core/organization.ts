@@ -25,14 +25,15 @@ const GST_NUMBER = /^\d{8,9}$/;
 /**
  * NZBN 是否合法：先过 typeof 关卡再跑正则（RegExp.test 会把数组强转成
  * 字符串、对 Symbol 抛 TypeError）；正则不带 u 标志时 \d 只认 ASCII
- * 数字，全角数字等近形字符一律不合法。
+ * 数字，全角数字等近形字符一律不合法。类型谓词让调用方校验后直接
+ * 收窄成 string，不用再断言。
  */
-export function isValidNzbn(v: unknown): boolean {
+export function isValidNzbn(v: unknown): v is string {
   return typeof v === "string" && NZBN.test(v);
 }
 
 /** 同 isValidNzbn：GST 号可空，给了就必须是 8–9 位 ASCII 数字。 */
-export function isValidGstNumber(v: unknown): boolean {
+export function isValidGstNumber(v: unknown): v is string {
   return typeof v === "string" && GST_NUMBER.test(v);
 }
 

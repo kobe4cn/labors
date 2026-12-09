@@ -11,6 +11,9 @@ import type {
   CompletionEvidence,
   Job,
   NewJob,
+  Organization,
+  OrganizationMember,
+  OrganizationMemberRemoval,
   OtpChallenge,
   OperatorPermission,
   Payout,
@@ -22,6 +25,7 @@ import type {
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
+  OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
 } from "../core/ports";
 import * as schema from "./schema";
@@ -52,6 +56,8 @@ type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
 type PayoutRow = typeof schema.payouts.$inferSelect;
 type UserRow = typeof schema.users.$inferSelect;
+type OrganizationRow = typeof schema.organizations.$inferSelect;
+type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
@@ -72,6 +78,8 @@ function jobFromRow(row: JobRow): Job {
   if (row.addressPostcode !== null) job.addressPostcode = row.addressPostcode;
   // Category 参数快照（#173）没有 Date 字段，jsonb 读回不用做类型转换。
   if (row.categorySnapshot !== null) job.category = row.categorySnapshot;
+  // 以 Organization 名义发布的发布 Member（#184）；个人发布不放键。
+  if (row.publishedBy !== null) job.publishedBy = row.publishedBy;
   return job;
 }
 
@@ -201,6 +209,24 @@ function otpChallengeFromRow(row: OtpChallengeRow): OtpChallenge {
   };
 }
 
+function organizationFromRow(row: OrganizationRow): Organization {
+  const organization: Organization = {
+    id: row.id,
+    name: row.name,
+    nzbn: row.nzbn,
+    createdAt: row.createdAt,
+  };
+  // gstNumber 可空：NULL 不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
+  if (row.gstNumber !== null) organization.gstNumber = row.gstNumber;
+  return organization;
+}
+
+function organizationMemberFromRow(
+  row: OrganizationMemberRow,
+): OrganizationMember {
+  return { orgId: row.orgId, userId: row.userId, role: row.role };
+}
+
 /**
  * 判断是否为指定约束上的唯一约束冲突（pg 的 23505）。
  * Drizzle 会把 pg 错误包进 DrizzleQueryError，原始错误挂在 cause 上，
@@ -255,6 +281,7 @@ export class PostgresRepository implements Repository {
         addressPostcode: job.addressPostcode ?? null,
         categoryId: job.category?.categoryId ?? null,
         categorySnapshot: job.category ?? null,
+        publishedBy: job.publishedBy ?? null,
       })
       .returning();
     return jobFromRow(rows[0]);
@@ -331,6 +358,7 @@ export class PostgresRepository implements Repository {
         addressPostcode: job.addressPostcode ?? null,
         categoryId: job.category?.categoryId ?? null,
         categorySnapshot: job.category ?? null,
+        publishedBy: job.publishedBy ?? null,
       })
       .where(eq(schema.jobs.id, job.id))
       .returning();
@@ -560,6 +588,121 @@ export class PostgresRepository implements Repository {
       .from(schema.users)
       .where(eq(schema.users.phone, phone));
     return rows.length === 0 ? undefined : userFromRow(rows[0]);
+  }
+
+  async createOrganization(
+    org: Omit<Organization, "id">,
+  ): Promise<Organization> {
+    // name / nzbn / gstNumber 已由 core 层校验（app/core/organization.ts）。
+    const rows = await this.db
+      .insert(schema.organizations)
+      .values({
+        id: crypto.randomUUID(),
+        name: org.name,
+        nzbn: org.nzbn,
+        gstNumber: org.gstNumber ?? null,
+        createdAt: org.createdAt,
+      })
+      .returning();
+    return organizationFromRow(rows[0]);
+  }
+
+  async getOrganization(id: string): Promise<Organization | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.organizations)
+      .where(eq(schema.organizations.id, id));
+    return rows.length === 0 ? undefined : organizationFromRow(rows[0]);
+  }
+
+  async addOrganizationMember(
+    member: OrganizationMember,
+  ): Promise<OrganizationMember> {
+    try {
+      await this.db.insert(schema.organizationMembers).values({
+        orgId: member.orgId,
+        userId: member.userId,
+        role: member.role,
+      });
+      return { orgId: member.orgId, userId: member.userId, role: member.role };
+    } catch (error) {
+      // 并发下先查后插会漏：(org_id, user_id) 唯一约束兜底，转成业务
+      // 错误不冒成 500（同 createUser 的 users_phone_unique 写法）。
+      if (isUniqueViolationOn(error, "organization_members_org_user_unique")) {
+        throw new OrganizationMemberExistsError();
+      }
+      throw error;
+    }
+  }
+
+  async removeOrganizationMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMemberRemoval> {
+    return this.db.transaction(async (tx) => {
+      // 先锁 organizations 行，把同一 org 的并发成员变更串行化：单条
+      // 条件 DELETE 的子查询在 READ COMMITTED 下挡不住并发移除两个
+      // 管理员（两个事务的快照都还看得到两个 admin，双双删成 0 个）。
+      // 行锁等到先提交的事务释放后，下面的重读看到的就是删完后的
+      // 最新状态（ADR 0005：不能先读后写）。
+      await tx
+        .select({ id: schema.organizations.id })
+        .from(schema.organizations)
+        .where(eq(schema.organizations.id, orgId))
+        .for("update");
+      // org 不存在时锁不到行、也不可能有成员，走 notMember。
+      const members = await tx
+        .select()
+        .from(schema.organizationMembers)
+        .where(eq(schema.organizationMembers.orgId, orgId));
+      const target = members.find((member) => member.userId === userId);
+      if (target === undefined) {
+        return "notMember";
+      }
+      if (
+        target.role === "admin" &&
+        members.filter((member) => member.role === "admin").length <= 1
+      ) {
+        return "lastAdmin";
+      }
+      await tx
+        .delete(schema.organizationMembers)
+        .where(
+          and(
+            eq(schema.organizationMembers.orgId, orgId),
+            eq(schema.organizationMembers.userId, userId),
+          ),
+        );
+      return "removed";
+    });
+  }
+
+  async getOrganizationMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMember | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.organizationMembers)
+      .where(
+        and(
+          eq(schema.organizationMembers.orgId, orgId),
+          eq(schema.organizationMembers.userId, userId),
+        ),
+      );
+    return rows.length === 0 ? undefined : organizationMemberFromRow(rows[0]);
+  }
+
+  async listOrganizationMembers(
+    orgId: string,
+  ): Promise<OrganizationMember[]> {
+    // seq 是插入序号，对齐 fake 的「按加入顺序返回」。
+    const rows = await this.db
+      .select()
+      .from(schema.organizationMembers)
+      .where(eq(schema.organizationMembers.orgId, orgId))
+      .orderBy(schema.organizationMembers.seq);
+    return rows.map(organizationMemberFromRow);
   }
 
   async updateUserLang(id: string, lang: Lang): Promise<void> {
