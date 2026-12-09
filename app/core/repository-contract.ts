@@ -531,7 +531,7 @@ export function repositoryContract(
       ).rejects.toThrow(/not found/);
     });
 
-    it("bumpSessionVersion 原子自增会话版本号：新用户为 0，两次（含并发）后为 2；用户不存在时静默无操作", async () => {
+    it("bumpSessionVersion 原子自增会话版本号：新用户为 0，加一次为 1、再并发加两次为 3；用户不存在时静默无操作", async () => {
       const saved = await repo.createUser({
         phone: "+64211234567",
         role: "worker",
