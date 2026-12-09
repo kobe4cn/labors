@@ -14,6 +14,7 @@ import type { Assignment, NewJob, Repository } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { PostgresRepository } from "./postgres-repository";
 import { runMigrations } from "./migrate";
+import { closeServerRepository, getServerRepository } from "./repository.server";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -289,5 +290,31 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     await Promise.all([marketA.advanceToNow(), marketB.advanceToNow()]);
 
     expect(calls).toBe(1);
+  });
+});
+
+describePg("服务端 Repository 单例重启", () => {
+  beforeAll(async () => {
+    // 只为建表，跑完就关：单例会自己另建池，不共用这里的连接。
+    const pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    await pool.end();
+  });
+
+  afterAll(async () => {
+    await closeServerRepository();
+  });
+
+  it("closeServerRepository 关池后再取是新实例，仍能按 id 读到已保存的 Job", async () => {
+    const first = getServerRepository();
+    // 单例：关掉之前重复取，拿到的是同一个实例。
+    expect(getServerRepository()).toBe(first);
+    const job = await first.saveJob(openJob("重启"));
+
+    await closeServerRepository();
+    const second = getServerRepository();
+
+    expect(second).not.toBe(first);
+    expect(await second.getJob(job.id)).toEqual(job);
   });
 });
