@@ -1,7 +1,16 @@
 import { Pool } from "pg";
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
-import type { Assignment, NewJob } from "../core/ports";
+import type { Marketplace } from "../core/marketplace";
+import { createMarketplace } from "../core/marketplace";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeTranslator,
+  InMemoryPhotoStore,
+} from "../core/fakes";
+import type { Assignment, NewJob, Repository } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { PostgresRepository } from "./postgres-repository";
 import { runMigrations } from "./migrate";
@@ -165,5 +174,120 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     const stored = await repo.getAssignment(claimed.id);
     expect(stored).toEqual(winner);
     expect(stored?.status).toBe("checkedIn");
+  });
+});
+
+// 两个独立连接池模拟两个进程：marketplace 各自的互斥（进程内
+// promise 链）帮不上对方，只能靠数据库层的 advisory lock 串行。
+describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥", () => {
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+  let poolA: Pool;
+  let poolB: Pool;
+  let clock: FakeClock;
+  let payments: FakePaymentGateway;
+
+  beforeAll(async () => {
+    poolA = new Pool({ connectionString: pgTestUrl() });
+    poolB = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(poolA);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(poolA);
+    // 预热两个池的连接：不预热的话 poolB 的第一条查询要先建连接，
+    // 落在另一方的写入之后，竞态会被连接延迟掩盖而不是被互斥挡住。
+    await Promise.all([poolA.query("SELECT 1"), poolB.query("SELECT 1")]);
+    clock = new FakeClock(NOW);
+    payments = new FakePaymentGateway();
+  });
+
+  afterAll(async () => {
+    await Promise.all([poolA.end(), poolB.end()]);
+  });
+
+  /** 用指定 Repository 建 Marketplace；时钟与支付网关两个进程共用。 */
+  function marketplace(
+    repo: Repository,
+    dueRules?: Array<(now: Date) => Promise<void>>,
+  ): Marketplace {
+    return createMarketplace({
+      clock,
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new InMemoryPhotoStore(),
+      serviceFeePolicy: () => 0,
+      dueRules,
+    });
+  }
+
+  function publishInput(requesterId: string) {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    };
+  }
+
+  /** 在传入的 marketplace 上把一个 Job 从发布推进到 Acceptance。 */
+  async function acceptedJob(
+    market: Marketplace,
+    requesterId: string,
+    workerId: string,
+  ) {
+    const job = await market.publishJob(publishInput(requesterId));
+    const assignment = await market.grab(workerId, job.id);
+    await market.checkIn(workerId, assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await market.submitCompletionEvidence(workerId, assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await market.accept(requesterId, assignment.id);
+    return job;
+  }
+
+  it("两池并发 runPayout（Promise.all）只转一次账，另一次是空 Payout", async () => {
+    const marketA = marketplace(new PostgresRepository(poolA));
+    const marketB = marketplace(new PostgresRepository(poolB));
+    await acceptedJob(marketA, "r1", "w1");
+
+    const payouts = await Promise.all([
+      marketA.runPayout("op-1"),
+      marketB.runPayout("op-2"),
+    ]);
+
+    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
+    // 一次拿到全部应付，另一次为空；不依赖哪次先拿到锁
+    expect(payouts.map((p) => p.lines.map((l) => l.amount)).sort()).toEqual([
+      [],
+      [10_000],
+    ]);
+  });
+
+  it("两池并发 advanceToNow（Promise.all）：到期规则对同一时间点只执行一次", async () => {
+    let calls = 0;
+    const rule = async (_now: Date) => {
+      calls += 1;
+      // 短暂等待放大竞争窗口：后到者必须等规则跑完、拿到锁之后
+      // 才能读 SystemState，从而走「时钟不动」分支不重复执行。
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+    const marketA = marketplace(new PostgresRepository(poolA), [rule]);
+    const marketB = marketplace(new PostgresRepository(poolB), [rule]);
+    clock.advance(60_000);
+
+    // Promise.all 会在任一次抛错时整体 reject：两次都不抛错是前提。
+    await Promise.all([marketA.advanceToNow(), marketB.advanceToNow()]);
+
+    expect(calls).toBe(1);
   });
 });

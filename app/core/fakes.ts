@@ -94,6 +94,11 @@ export class InMemoryRepository implements Repository {
   private readonly ledger: LedgerEntry[] = [];
   private readonly payouts: Payout[] = [];
   private systemState: SystemState | undefined;
+  /** 每个 key 一条 promise 链：同一 key 串行，不同 key 互不影响。 */
+  private readonly exclusiveTurns = new Map<
+    "payout" | "advance",
+    Promise<unknown>
+  >();
 
   async saveJob(job: NewJob): Promise<Job> {
     const saved: Job = { ...job, id: crypto.randomUUID() };
@@ -196,6 +201,22 @@ export class InMemoryRepository implements Repository {
 
   async saveSystemState(state: SystemState): Promise<void> {
     this.systemState = { lastAdvancedAt: new Date(state.lastAdvancedAt) };
+  }
+
+  exclusive<T>(
+    key: "payout" | "advance",
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const run = (this.exclusiveTurns.get(key) ?? Promise.resolve()).then(fn);
+    // 无论成败都放行下一次排队；调用方拿到的是原始结果 / 原始异常
+    this.exclusiveTurns.set(
+      key,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
   }
 }
 

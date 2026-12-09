@@ -20,6 +20,23 @@ export interface RepositoryHandle {
 const PUBLISHED_AT = new Date("2026-01-01T08:00:00.000Z");
 const GRABBED_AT = new Date("2026-01-05T08:30:00.000Z");
 
+/**
+ * 轮询等条件成立（超时抛错），代替固定 sleep：PG 侧开始执行前
+ * 要先走一次拿连接、拿锁的网络往返，时长不定。
+ */
+async function until(
+  cond: () => boolean,
+  timeoutMs = 2_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() >= deadline) {
+      throw new Error("等待条件超时");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 function newJob(n: number): NewJob {
   return {
     requesterId: `requester-${n}`,
@@ -262,6 +279,54 @@ export function repositoryContract(
       const second = { lastAdvancedAt: new Date("2026-01-05T13:00:00.000Z") };
       await repo.saveSystemState(second);
       expect(await repo.getSystemState()).toEqual(second);
+    });
+
+    describe("exclusive", () => {
+      it("同一 key 的两次并发调用串行执行：第二个 fn 等第一个结束后才开始", async () => {
+        let openGate: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          openGate = resolve;
+        });
+        const started: number[] = [];
+        const first = repo.exclusive("payout", async () => {
+          started.push(1);
+          await gate;
+        });
+        const second = repo.exclusive("payout", async () => {
+          started.push(2);
+        });
+
+        await until(() => started.length === 1);
+        // gate 还没放开，第一个没结束：第二个必须还没开始
+        expect(started).toEqual([1]);
+
+        openGate();
+        await Promise.all([first, second]);
+        expect(started).toEqual([1, 2]);
+      });
+
+      it("不同 key 互不阻塞：一个 key 被挡住不放，另一个 key 照常执行", async () => {
+        let openGate: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          openGate = resolve;
+        });
+        const blocked = repo.exclusive("payout", () => gate);
+
+        expect(await repo.exclusive("advance", async () => 42)).toBe(42);
+
+        openGate();
+        await blocked;
+      });
+
+      it("fn 抛错后锁被释放：同一 key 的下一次调用照常执行", async () => {
+        await expect(
+          repo.exclusive("advance", async () => {
+            throw new Error("exclusive 的 fn 失败");
+          }),
+        ).rejects.toThrow(/exclusive 的 fn 失败/);
+
+        expect(await repo.exclusive("advance", async () => "ok")).toBe("ok");
+      });
     });
   });
 }

@@ -28,6 +28,13 @@ import * as schema from "./schema";
 
 type Db = NodePgDatabase<typeof schema>;
 
+/**
+ * exclusive 用的双 int 形式 advisory lock 的命名空间。与 migrate.ts 的
+ * 单 bigint 锁本来就处在不同键空间，这里再取不同值加以区分
+ * （"EXCL" 四个字母的 ASCII 字节拼成，须在 int4 范围内）。
+ */
+const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
+
 type JobRow = typeof schema.jobs.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
@@ -93,8 +100,15 @@ function payoutFromRow(row: PayoutRow): Payout {
 
 export class PostgresRepository implements Repository {
   private readonly db: Db;
+  private readonly pool: Pool;
+  /** 进程内每 key 一条 promise 链（同 fake 写法），先串行再去抢数据库锁。 */
+  private readonly exclusiveTurns = new Map<
+    "payout" | "advance",
+    Promise<unknown>
+  >();
 
   constructor(pool: Pool) {
+    this.pool = pool;
     this.db = drizzle(pool, { schema });
   }
 
@@ -291,5 +305,68 @@ export class PostgresRepository implements Repository {
         target: schema.systemState.id,
         set: { lastAdvancedAt: state.lastAdvancedAt },
       });
+  }
+
+  exclusive<T>(
+    key: "payout" | "advance",
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    // 必须先过这层进程内串行再拿锁：锁要占一条连接，fn 里的业务写入
+    // 还要再向同一个池借连接，若同池的多个调用都挂着等锁，池会被
+    // 借空而死锁。
+    const run = (this.exclusiveTurns.get(key) ?? Promise.resolve()).then(() =>
+      this.withExclusiveLock(key, fn),
+    );
+    // 无论成败都放行下一次排队；调用方拿到的是原始结果 / 原始异常
+    this.exclusiveTurns.set(
+      key,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+
+  /**
+   * 拿 advisory xact lock 后执行 fn：同一 key 的锁全库同时只有一把，
+   * 多个进程（各自独立的连接池）也因此串行。锁事务本身不写数据：
+   * fn 里的业务写入照常走 this.db（连接池、各自自动提交），不放进这个
+   * 事务——Payout 中途失败时已转账的账目必须留下，不能被一起回滚。
+   */
+  private async withExclusiveLock<T>(
+    key: "payout" | "advance",
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const client = await this.pool.connect();
+    // BEGIN / ROLLBACK 能正常收尾才算连接可用；否则带错误释放，
+    // 让池报废这条连接，不把坏连接还给下一个借用人。
+    let connectionUsable = false;
+    try {
+      await client.query("BEGIN");
+      try {
+        await client.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [
+          EXCLUSIVE_LOCK_NAMESPACE,
+          `labors:${key}`,
+        ]);
+        const result = await fn();
+        await client.query("COMMIT");
+        connectionUsable = true;
+        return result;
+      } catch (error) {
+        // 失败回滚后重新抛出；xact lock 随事务结束释放。
+        try {
+          await client.query("ROLLBACK");
+          connectionUsable = true;
+        } catch {
+          // 回滚也失败：连接已不可用，保持 connectionUsable = false
+        }
+        throw error;
+      }
+    } finally {
+      client.release(
+        connectionUsable ? undefined : new Error("exclusive 的锁连接已失效"),
+      );
+    }
   }
 }
