@@ -1,5 +1,13 @@
 import { Pool } from "pg";
-import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
@@ -18,6 +26,7 @@ import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { runMigrations } from "./migrate";
 import { closeServerRepository, getServerRepository } from "./repository.server";
+import { ACCOUNTS, seed } from "./seed";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -100,8 +109,9 @@ describePg("迁移", () => {
   });
 });
 
-// 契约与并发用例都连同一个库，只能放在这一个文件里：
-// Vitest 多文件并行，拆开的话会互相 TRUNCATE 掉对方的数据。
+// 所有连测试库的用例都只能放在这一个文件里（有守卫测试
+// app/db/pg-test-isolation.test.ts）：Vitest 多文件并行，拆开的话
+// 会互相 TRUNCATE 掉对方的数据。
 describePg("PostgresRepository 契约", () => {
   let pool: Pool;
 
@@ -359,6 +369,64 @@ describePg("PostgresRepository 打回存储（迁移兼容）", () => {
       data_type: "timestamp with time zone",
       is_nullable: "YES",
     });
+  });
+});
+
+// seed 的 PostgreSQL 契约（#91 建，#129 从 seed.test.ts 挪进来）。
+// afterEach 解掉 NODE_ENV stub，否则后面的块会在 production 下跑。
+describePg("seed（PostgreSQL）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 断言 4 个种子账号都在，角色与手机号正确。 */
+  async function expectAccountsSeeded(repo: PostgresRepository) {
+    for (const account of ACCOUNTS) {
+      const user = await repo.getUser(account.id);
+      expect(user, account.id).toBeDefined();
+      expect(user?.phone).toBe(account.phone);
+      expect(user?.role).toBe(account.role);
+    }
+  }
+
+  it("生产模式下抛错，users 表没有任何写入", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const repo = new PostgresRepository(pool);
+
+    await expect(seed(repo)).rejects.toThrow(/生产环境禁止运行 seed/);
+
+    const result = await pool.query<{ count: string }>(
+      "SELECT count(*) FROM users",
+    );
+    expect(result.rows[0].count).toBe("0");
+  });
+
+  it("开发 / 测试环境下建出 4 个账号，重复执行幂等", async () => {
+    const repo = new PostgresRepository(pool);
+
+    await seed(repo);
+    await seed(repo);
+
+    await expectAccountsSeeded(repo);
+    const result = await pool.query<{ count: string }>(
+      "SELECT count(*) FROM users",
+    );
+    expect(result.rows[0].count).toBe("4");
   });
 });
 
