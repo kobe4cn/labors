@@ -451,6 +451,36 @@ describe("/login loader", () => {
     expect(response.headers.get("Location")).toBe("/");
   });
 
+  it("已登录访问 /login?redirectTo=<点段规范化后成 //host> 302 落在 /", async () => {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    let caught: unknown;
+    try {
+      await login.loader({
+        // 解码是 "/..//evil.com"：URL 解析规范化点段后是 "//evil.com"（外站）。
+        request: new Request("http://x/login?redirectTo=%2F..%2F%2Fevil.com", {
+          headers: { Cookie: setCookie },
+        }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+  });
+
   it("未登录访问返回 200，redirectTo 缺省回落 /", async () => {
     const { login } = await loadRoutes();
 

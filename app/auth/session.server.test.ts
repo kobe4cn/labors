@@ -221,6 +221,17 @@ describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
     // 站内路径带查询串和 hash 时原样保留。
     expect(safeRedirectTo("/dev/ui?x=1#h")).toBe("/dev/ui?x=1#h");
   });
+
+  it("safeRedirectTo 点段规范化后成了 //host 的值一律回落 /", async () => {
+    const { safeRedirectTo } = await loadSessionServer();
+
+    // URL 解析会先规范化点段："/..//evil.com" 解析后 pathname 是
+    // "//evil.com"，写进 Location 就是协议相对外站，必须拒掉。
+    expect(safeRedirectTo("/..//evil.com")).toBe("/");
+    expect(safeRedirectTo("/.//evil.com")).toBe("/");
+    expect(safeRedirectTo("/%2e%2e//evil.com")).toBe("/");
+    expect(safeRedirectTo("/x/..//evil.com")).toBe("/");
+  });
 });
 
 describe("会话过期（服务端检查 exp）", () => {

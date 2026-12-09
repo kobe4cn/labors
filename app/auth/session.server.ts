@@ -113,6 +113,8 @@ export async function destroySession(request: Request): Promise<string> {
  *   `//evil.com`（协议相对外站）；`\` 在特殊 scheme 里被当 `/`，同理。
  * - 其余 C0 控制字符、U+007F 和非 ASCII（全角斜杠一类）原样写进
  *   Location 头会让 Headers 抛 Invalid character（500）。
+ * 解析结果还要再查一遍：点段规范化可能把 `"/..//evil.com"` 变成
+ * `//evil.com`，结果不是单个 `/` 开头或含 `\` 时同样回落。
  * 其余情况（绝对 URL、协议相对、空值、非字符串、解析抛错）一律回落 `/`，
  * 防止登录后跳去外站。查询参数和表单里的 redirectTo 都要过这一道再用。
  */
@@ -134,7 +136,18 @@ export function safeRedirectTo(value: unknown): string {
   if (parsed.origin !== "https://dummy.invalid") {
     return "/";
   }
-  return parsed.pathname + parsed.search + parsed.hash;
+  // 解析会规范化点段："/..//evil.com"、"/%2e%2e//evil.com" 解析后 pathname
+  // 成了 "//evil.com"（协议相对外站）。对结果再查一遍，fail-closed：
+  // 不是确定的单个 `/` 开头的站内路径就回落。
+  const result = parsed.pathname + parsed.search + parsed.hash;
+  if (
+    !result.startsWith("/") ||
+    result.startsWith("//") ||
+    result.includes("\\")
+  ) {
+    return "/";
+  }
+  return result;
 }
 
 /**
