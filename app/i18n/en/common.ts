@@ -51,6 +51,7 @@ export default {
   "common.status.paidOut": "Paid out",
   "common.status.cancelled": "Cancelled",
   "common.status.rejected": "Rejected",
+  "common.status.disputed": "In dispute",
   // Price
   "common.price.total": "Total due",
   // Dev UI showcase page (/dev/ui)

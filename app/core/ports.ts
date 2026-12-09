@@ -64,14 +64,16 @@ export type JobStatus = "open" | "grabbed";
  * Assignment 的状态流转（GLOSSARY：Assignment）：
  * grabbed → checkedIn（Check-in）→ evidenceSubmitted（Completion Evidence）
  * ⇄ rejected（Rework：打回后重交再回 evidenceSubmitted）
- * → accepted（Acceptance）。
+ * → accepted（Acceptance）；
+ * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）。
  */
 export type AssignmentStatus =
   | "grabbed"
   | "checkedIn"
   | "evidenceSubmitted"
   | "rejected"
-  | "accepted";
+  | "accepted"
+  | "disputed";
 
 /** 发布后追加金额的申请（GLOSSARY：Variation）；提出与审批在 #18。 */
 export interface Variation {
