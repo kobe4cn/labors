@@ -192,14 +192,59 @@ export class InMemoryRepository implements Repository {
     return copyAssignment(stored);
   }
 
+  async transitionAssignmentWithEntry(
+    next: Assignment,
+    expectedStatus: AssignmentStatus,
+    entry: NewLedgerEntry,
+  ): Promise<Assignment | undefined> {
+    const index = this.assignments.findIndex((a) => a.id === next.id);
+    if (index === -1 || this.assignments[index].status !== expectedStatus) {
+      return undefined;
+    }
+    // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态一起回滚，
+    // 两步要么都落、要么都不落。全程同步，没有 await。
+    const previous = this.assignments[index];
+    const stored = copyAssignment(next);
+    const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+    this.assignments[index] = stored;
+    try {
+      this.appendLedger(saved);
+    } catch (error) {
+      this.assignments[index] = previous;
+      throw error;
+    }
+    return copyAssignment(stored);
+  }
+
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
   }
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
     const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
-    this.ledger.push(saved);
+    this.appendLedger(saved);
     return saved;
+  }
+
+  /** 置为 true 后，下一次真正要写账本时抛错（见 appendLedger）。 */
+  private shouldFailNextLedgerAppend = false;
+
+  /**
+   * 测试钩子：让下一次账本写入抛错（模拟存储故障），用于失败路径测试
+   * （写法同 FakePaymentGateway.failNextCharge）。触发一次后自动复位。
+   */
+  failNextLedgerAppend(): void {
+    this.shouldFailNextLedgerAppend = true;
+  }
+
+  /** 真正落一条账（appendLedgerEntry 与原子版共用），被钩住时抛错。 */
+  private appendLedger(saved: LedgerEntry): void {
+    if (this.shouldFailNextLedgerAppend) {
+      this.shouldFailNextLedgerAppend = false;
+      throw new Error("ledger append failed");
+    }
+    this.ledger.push(saved);
   }
 
   async listLedgerEntries(): Promise<LedgerEntry[]> {

@@ -48,8 +48,9 @@ export interface MarketplaceDeps {
    */
   serviceFeePolicy: (jobPrice: Cents) => Cents;
   /**
-   * 到期规则（72 小时自动 Acceptance、Time Window 过期退款等），
-   * advanceToNow 按注册顺序执行；规则由后续票加入。
+   * 注入的到期规则（Time Window 过期退款等），advanceToNow 按注册顺序
+   * 执行；规则由后续票加入。72 小时自动 Acceptance 是内置规则
+   * （autoAcceptDue），不在这里注入（#99）。
    */
   dueRules?: Array<(now: Date) => Promise<void>>;
 }
@@ -137,35 +138,38 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
    * 手动与自动 Acceptance 共用的完成逻辑：状态转移、SECURED→PAYABLE
    * 记账、通知 Worker。转移失败（并发下别人先验收完）返回 undefined，
    * 由调用方决定抛错（手动）还是跳过（自动，见 advanceToNow）。
+   * 「状态改为 accepted + 记 Acceptance 账」由 Repository 的
+   * transitionAssignmentWithEntry 在同一事务里完成：账本写入失败时
+   * 状态一起回滚，重试从原状态重做，不会留下「已验收但没记账」。
    */
   async function completeAcceptance(
     current: Assignment,
     now: Date,
     notification: string,
   ): Promise<Assignment | undefined> {
-    const next = await repo.transitionAssignment(
-      { ...current, status: "accepted", acceptedAt: now },
-      "evidenceSubmitted",
-    );
-    if (next === undefined) {
-      return undefined;
-    }
-
-    // 状态推进成功后才记账：并发下只有一次 accept 走到这里（ADR 0005）。
-    // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
-    // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
+    // 先读 Job 算金额（纯读，无副作用）：Job 价格发布后没有修改路径
+    // （updateJob 无调用方），事务外读是安全的。
     const job = await repo.getJob(current.jobId);
     if (job === undefined) {
       throw new Error(`job ${current.jobId} not found`);
     }
-    await repo.appendLedgerEntry({
-      at: now,
-      from: `SECURED:${current.jobId}`,
-      to: `PAYABLE:${current.workerId}`,
-      amount: workerPayableOnAcceptance(job.price, current.variations),
-      jobId: current.jobId,
-      memo: "Acceptance",
-    });
+    // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
+    // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
+    const next = await repo.transitionAssignmentWithEntry(
+      { ...current, status: "accepted", acceptedAt: now },
+      "evidenceSubmitted",
+      {
+        at: now,
+        from: `SECURED:${current.jobId}`,
+        to: `PAYABLE:${current.workerId}`,
+        amount: workerPayableOnAcceptance(job.price, current.variations),
+        jobId: current.jobId,
+        memo: "Acceptance",
+      },
+    );
+    if (next === undefined) {
+      return undefined;
+    }
     notifier.notify(current.workerId, notification);
     return next;
   }

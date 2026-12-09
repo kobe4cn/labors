@@ -218,6 +218,20 @@ export interface Repository {
     next: Assignment,
     expectedStatus: AssignmentStatus,
   ): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Assignment，并在同一事务里追加一条账本条目：只有该 id 的
+   * Assignment 当前 status === expectedStatus 时才用 next 整体覆盖并追加
+   * entry，两步要么都落库、要么都不落库（账本写入失败时状态更新一起
+   * 回滚，重试可从原状态重做，不会留下「已验收但没记账」）。
+   * 状态已被并发推进或 id 不存在时什么都不写、返回 undefined。
+   * Acceptance 的「evidenceSubmitted → accepted + 记 Acceptance 账」
+   * 必须走它（#99）；PostgreSQL 适配器用一个事务（同一连接）实现。
+   */
+  transitionAssignmentWithEntry(
+    next: Assignment,
+    expectedStatus: AssignmentStatus,
+    entry: NewLedgerEntry,
+  ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;

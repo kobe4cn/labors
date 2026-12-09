@@ -17,12 +17,14 @@ import type { PaymentGateway } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
-function setup(options?: {
+interface SetupOptions {
   serviceFeePolicy?: (price: Cents) => Cents;
   dueRules?: Array<(now: Date) => Promise<void>>;
   /** 覆盖支付网关（如让某一次 payout 失败）；断言用调用方自建的实例。 */
   payments?: PaymentGateway;
-}) {
+}
+
+function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
@@ -304,16 +306,16 @@ describe("listOpenJobs / grab", () => {
 });
 
 /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
-async function grabbedAssignment() {
-  const ctx = setup();
+async function grabbedAssignment(options?: SetupOptions) {
+  const ctx = setup(options);
   const job = await ctx.marketplace.publishJob(publishInput("r1"));
   const assignment = await ctx.marketplace.grab("w1", job.id);
   return { ...ctx, job, assignment };
 }
 
 /** 发布 → Grab → Check-in → 提交 Completion Evidence（status = evidenceSubmitted）。 */
-async function submittedAssignment() {
-  const ctx = await grabbedAssignment();
+async function submittedAssignment(options?: SetupOptions) {
+  const ctx = await grabbedAssignment(options);
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
     beforePhoto: "before-photo-bytes",
   });
@@ -479,6 +481,37 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     await expect(
       marketplace.checkIn("w1", "missing", { beforePhoto: "x" }),
     ).rejects.toThrow(/not found/);
+  });
+
+  it("带已批准 Variation 时 Acceptance 按 Job 价格 + 已批准金额记账", async () => {
+    const { marketplace, repo, job, assignment } = await submittedAssignment();
+    // 本阶段还没有提出 / 审批 Variation 的流程（#18），直接写进仓库模拟已批准
+    const current = await marketplace.getAssignment(assignment.id);
+    if (current === undefined) {
+      throw new Error("前置 assignment 不存在");
+    }
+    await repo.transitionAssignment(
+      {
+        ...current,
+        variations: [
+          { amount: 2_500, status: "approved" },
+          { amount: 999, status: "pending" },
+        ],
+      },
+      "evidenceSubmitted",
+    );
+
+    await marketplace.accept("r1", assignment.id);
+
+    const acceptance = (await marketplace.getLedger()).filter(
+      (e) => e.memo === "Acceptance",
+    );
+    expect(acceptance).toHaveLength(1);
+    expect(acceptance[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:w1",
+      amount: 12_500,
+    });
   });
 
   it("Acceptance 后 Secured Amount 全额记入 PAYABLE，不扣 Retention、不触发 Payout", async () => {
@@ -648,6 +681,143 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
 
     const entries = await ctx.marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+  });
+});
+
+describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
+  it("手动 accept 遇账本写入失败：状态不变、不记账、不通知；重试成功且只有一条 Acceptance", async () => {
+    const { marketplace, repo, notifier, job, assignment } =
+      await submittedAssignment();
+
+    repo.failNextLedgerAppend();
+    await expect(marketplace.accept("r1", assignment.id)).rejects.toThrow(
+      /ledger append failed/,
+    );
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    // Worker 没收到验收通知（通知只在两步都落库后发）
+    expect(notifier.notifications.filter((n) => n.userId === "w1")).toEqual([]);
+
+    // 重试从原状态重做：钱补记上，且只有一条
+    const accepted = await marketplace.accept("r1", assignment.id);
+    expect(accepted.status).toBe("accepted");
+    const acceptance = (await marketplace.getLedger()).filter(
+      (e) => e.memo === "Acceptance",
+    );
+    expect(acceptance).toHaveLength(1);
+    expect(acceptance[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:w1",
+      amount: 10_000,
+    });
+    expect(
+      notifier.notifications.filter((n) => n.userId === "w1"),
+    ).toHaveLength(1);
+  });
+
+  it("自动 Acceptance 遇账本写入失败：advanceToNow 抛错、状态不变、注入规则不执行、推进时间不保存；重试后补记且只有一条", async () => {
+    let ruleCalls = 0;
+    const { marketplace, repo, clock, job, assignment } =
+      await submittedAssignment({
+        dueRules: [
+          async () => {
+            ruleCalls += 1;
+          },
+        ],
+      });
+
+    clock.advance(ACCEPTANCE_WINDOW_MS);
+    repo.failNextLedgerAppend();
+    await expect(marketplace.advanceToNow()).rejects.toThrow(
+      /ledger append failed/,
+    );
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    expect(ruleCalls).toBe(0);
+
+    // 推进时间没保存：同一时刻重试会重新执行规则，把漏掉的账补上
+    await marketplace.advanceToNow();
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    const acceptance = (await marketplace.getLedger()).filter(
+      (e) => e.memo === "Acceptance",
+    );
+    expect(acceptance).toHaveLength(1);
+    expect(acceptance[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:w1",
+      amount: 10_000,
+    });
+    expect(ruleCalls).toBe(1);
+  });
+
+  it("多个到期 Assignment 第一个写账失败：推进中止、其余不动、注入规则不执行；重试后逐个补记、各只有一条", async () => {
+    let ruleCalls = 0;
+    const ctx = setup({
+      dueRules: [
+        async () => {
+          ruleCalls += 1;
+        },
+      ],
+    });
+    const job1 = await ctx.marketplace.publishJob(publishInput("r1"));
+    const assignment1 = await ctx.marketplace.grab("w1", job1.id);
+    await ctx.marketplace.checkIn("w1", assignment1.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w1", assignment1.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
+    const assignment2 = await ctx.marketplace.grab("w2", job2.id);
+    await ctx.marketplace.checkIn("w2", assignment2.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    ctx.clock.advance(60 * 60 * 1000);
+    await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Garden tidy.", lang: "en" },
+    });
+
+    // 第一个距提交 73h、第二个正好 72h：两个都到期，先处理第一个
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS);
+    ctx.repo.failNextLedgerAppend();
+    await expect(ctx.marketplace.advanceToNow()).rejects.toThrow(
+      /ledger append failed/,
+    );
+
+    expect(
+      (await ctx.marketplace.getAssignment(assignment1.id))?.status,
+    ).toBe("evidenceSubmitted");
+    expect(
+      (await ctx.marketplace.getAssignment(assignment2.id))?.status,
+    ).toBe("evidenceSubmitted");
+    // 两个 Job 各两笔（Secured Amount + Service Fee=0），失败路径没多记
+    expect(await ctx.marketplace.getLedger()).toHaveLength(
+      2 * LEDGER_AFTER_PUBLISH,
+    );
+    expect(ruleCalls).toBe(0);
+
+    await ctx.marketplace.advanceToNow();
+    expect(
+      (await ctx.marketplace.getAssignment(assignment1.id))?.status,
+    ).toBe("accepted");
+    expect(
+      (await ctx.marketplace.getAssignment(assignment2.id))?.status,
+    ).toBe("accepted");
+    const acceptance = (await ctx.marketplace.getLedger()).filter(
+      (e) => e.memo === "Acceptance",
+    );
+    expect(acceptance).toHaveLength(2);
+    expect(ruleCalls).toBe(1);
   });
 });
 

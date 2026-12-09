@@ -96,6 +96,19 @@ function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
   return entry;
 }
 
+/** appendLedgerEntry 与 transitionAssignmentWithEntry 共用的列映射。 */
+function ledgerValues(entry: NewLedgerEntry) {
+  return {
+    id: crypto.randomUUID(),
+    at: entry.at,
+    fromAccount: entry.from,
+    toAccount: entry.to,
+    amount: entry.amount,
+    jobId: entry.jobId ?? null,
+    memo: entry.memo,
+  };
+}
+
 function payoutFromRow(row: PayoutRow): Payout {
   return {
     id: row.id,
@@ -259,7 +272,38 @@ export class PostgresRepository implements Repository {
     next: Assignment,
     expectedStatus: AssignmentStatus,
   ): Promise<Assignment | undefined> {
-    const rows = await this.db
+    const rows = await this.updateAssignmentWhere(
+      this.db,
+      next,
+      expectedStatus,
+    );
+    return rows.length === 0 ? undefined : assignmentFromRow(rows[0]);
+  }
+
+  async transitionAssignmentWithEntry(
+    next: Assignment,
+    expectedStatus: AssignmentStatus,
+    entry: NewLedgerEntry,
+  ): Promise<Assignment | undefined> {
+    // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
+    // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#99）。
+    return this.db.transaction(async (tx) => {
+      const rows = await this.updateAssignmentWhere(tx, next, expectedStatus);
+      if (rows.length === 0) {
+        return undefined;
+      }
+      await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      return assignmentFromRow(rows[0]);
+    });
+  }
+
+  /** transitionAssignment 与带账本的原子版共用的条件更新。 */
+  private async updateAssignmentWhere(
+    db: Pick<Db, "update">,
+    next: Assignment,
+    expectedStatus: AssignmentStatus,
+  ) {
+    return db
       .update(schema.assignments)
       .set({
         jobId: next.jobId,
@@ -280,7 +324,6 @@ export class PostgresRepository implements Repository {
         ),
       )
       .returning();
-    return rows.length === 0 ? undefined : assignmentFromRow(rows[0]);
   }
 
   async listAssignments(): Promise<Assignment[]> {
@@ -294,15 +337,7 @@ export class PostgresRepository implements Repository {
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
     const rows = await this.db
       .insert(schema.ledgerEntries)
-      .values({
-        id: crypto.randomUUID(),
-        at: entry.at,
-        fromAccount: entry.from,
-        toAccount: entry.to,
-        amount: entry.amount,
-        jobId: entry.jobId ?? null,
-        memo: entry.memo,
-      })
+      .values(ledgerValues(entry))
       .returning();
     return ledgerEntryFromRow(rows[0]);
   }
