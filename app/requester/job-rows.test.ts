@@ -1,0 +1,167 @@
+// requesterJobRows 的业务规则（#142）：别人的 Job 被过滤；有 Assignment 时
+// 用其状态；Service Fee 取账本的 FEE 条目，不按任何费率算出来的值时也照
+// 账本显示；最新的排在最前面。
+import { describe, expect, it } from "vitest";
+
+import type { Assignment, Job } from "../core/ports";
+import { requesterJobRows } from "./job-rows";
+
+function job(overrides: Partial<Job> & { id: string }): Job {
+  return {
+    requesterId: "requester-1",
+    title: `Job ${overrides.id}`,
+    description: { text: "desc", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2027-01-01T00:00:00Z"),
+    ...overrides,
+  };
+}
+
+function assignment(overrides: Partial<Assignment> & { jobId: string }): Assignment {
+  return {
+    id: `assignment-${overrides.jobId}`,
+    workerId: "worker-1",
+    requesterId: "requester-1",
+    status: "grabbed",
+    grabbedAt: new Date("2027-01-02T00:00:00Z"),
+    variations: [],
+    rejections: [],
+    ...overrides,
+  };
+}
+
+describe("requesterJobRows", () => {
+  it("只保留当前 Requester 的 Job，别人的不出现", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1" }), job({ id: "job-2", requesterId: "requester-2" })],
+      [],
+      [],
+    );
+
+    expect(rows.map((row) => row.id)).toEqual(["job-1"]);
+  });
+
+  it("有 Assignment 时状态取 Assignment 的，否则取 Job 的", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [
+        job({ id: "job-1", status: "grabbed" }),
+        job({ id: "job-2", status: "open" }),
+      ],
+      [
+        assignment({ jobId: "job-1", status: "evidenceSubmitted" }),
+        assignment({ jobId: "别人的", status: "accepted" }),
+      ],
+      [],
+    );
+
+    expect(rows.find((row) => row.id === "job-1")?.status).toBe(
+      "evidenceSubmitted",
+    );
+    expect(rows.find((row) => row.id === "job-2")?.status).toBe("open");
+  });
+
+  it("Service Fee 取账本里该 Job 的 FEE 条目金额", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", price: 12000 })],
+      [],
+      [
+        {
+          id: "entry-1",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "SECURED:job-1",
+          amount: 12000,
+          jobId: "job-1",
+          memo: "Secured Amount",
+        },
+        {
+          id: "entry-2",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: 900,
+          jobId: "job-1",
+          memo: "Service Fee",
+        },
+      ],
+    );
+
+    expect(rows[0]!.jobPriceCents).toBe(12000);
+    expect(rows[0]!.serviceFeeCents).toBe(900);
+  });
+
+  it("Service Fee 不等于按任何费率算出的值时，照账本显示，不重算", () => {
+    // 777 / 15000 ≈ 5.18%，不是任何整费率；以账本为准。
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", price: 15000 })],
+      [],
+      [
+        {
+          id: "entry-1",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: 777,
+          jobId: "job-1",
+          memo: "Service Fee",
+        },
+      ],
+    );
+
+    expect(rows[0]!.serviceFeeCents).toBe(777);
+  });
+
+  it("别的 Job / 别的账户的账本条目不计入 Service Fee；没有 FEE 条目时为 0", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1" }), job({ id: "job-2" })],
+      [],
+      [
+        {
+          id: "entry-1",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-2",
+          to: "FEE",
+          amount: 500,
+          jobId: "job-9",
+          memo: "Service Fee",
+        },
+        {
+          id: "entry-2",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "SECURED:job-1",
+          amount: 12000,
+          jobId: "job-1",
+          memo: "Secured Amount",
+        },
+      ],
+    );
+
+    expect(rows.find((row) => row.id === "job-1")?.serviceFeeCents).toBe(0);
+    expect(rows.find((row) => row.id === "job-2")?.serviceFeeCents).toBe(0);
+  });
+
+  it("按发布时间倒序，最新的在最前面", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [
+        job({ id: "job-old", publishedAt: new Date("2027-01-01T00:00:00Z") }),
+        job({ id: "job-new", publishedAt: new Date("2027-02-01T00:00:00Z") }),
+      ],
+      [],
+      [],
+    );
+
+    expect(rows.map((row) => row.id)).toEqual(["job-new", "job-old"]);
+  });
+});

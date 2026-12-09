@@ -2,14 +2,20 @@
 // `en/<页面>.ts` / `zh-CN/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
 import enAuth from "./en/auth";
 import enCommon from "./en/common";
+import enRequester from "./en/requester";
 import zhCnAuth from "./zh-CN/auth";
 import zhCnCommon from "./zh-CN/common";
+import zhCnRequester from "./zh-CN/requester";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
 
-const en = { ...enCommon, ...enAuth };
-const zhCN: Record<keyof typeof en, string> = { ...zhCnCommon, ...zhCnAuth };
+const en = { ...enCommon, ...enAuth, ...enRequester };
+const zhCN: Record<keyof typeof en, string> = {
+  ...zhCnCommon,
+  ...zhCnAuth,
+  ...zhCnRequester,
+};
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
   en,

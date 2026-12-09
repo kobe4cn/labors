@@ -1,6 +1,7 @@
 // RequesterShell 渲染测试：PC 顶栏导航与手机底部标签栏的响应式切换（MASTER.md 第 6 节）。
 // 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { Briefcase, ClipboardList, Plus, Star, User } from "./icons";
@@ -82,6 +83,26 @@ describe("RequesterShell responsive", () => {
 
   it("内容区最大宽度 1200px 居中", () => {
     expect(renderShell()).toContain("max-w-[1200px]");
+  });
+
+  it("postJobTo 有值时顶栏「发布工单」渲染为链接（仍是 primary、手机隐藏）", () => {
+    // 链接变体走 react-router 的 Link，需要 router 上下文（createRoutesStub 提供）。
+    const Stub = createRoutesStub([
+      {
+        path: "/",
+        Component: () => (
+          <RequesterShell {...SHELL_PROPS} postJobTo="/requester/jobs/new">
+            <p>Sample content</p>
+          </RequesterShell>
+        ),
+      },
+    ]);
+    const html = renderToStaticMarkup(<Stub initialEntries={["/"]} />);
+
+    expect(html).toContain('href="/requester/jobs/new"');
+    // 链接变体沿用按钮样式：primary、md 以下隐藏由底栏「发布」承担。
+    expect(html).toContain("bg-primary");
+    expect(html).toContain("max-md:hidden");
   });
 });
 

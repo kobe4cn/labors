@@ -7,11 +7,38 @@ import { Button } from "./button";
 import { ChevronDown, Plus, User } from "./icons";
 import { NavItemControl, TabBar, type NavItem } from "./nav";
 
+/** 顶栏「发布工单」：有 postJobTo 时是链接，否则是不带导航的按钮。
+ *  手机宽度要隐藏只能用 max-md:hidden 这类 variant 类：直接传 hidden 会输在
+ *  同一层级，被 Button 基础类里的 inline-flex 按样式表顺序盖住，实际不会隐藏。 */
+function PostJobButton({
+  to,
+  label,
+}: {
+  to: string | undefined;
+  label: string;
+}) {
+  const content = (
+    <>
+      <Plus size={20} />
+      {label}
+    </>
+  );
+  if (to) {
+    return (
+      <Button as="link" to={to} className="max-md:hidden">
+        {content}
+      </Button>
+    );
+  }
+  return <Button className="max-md:hidden">{content}</Button>;
+}
+
 export function RequesterShell({
   nav,
   mobileNav,
   activeKey,
   postJobLabel,
+  postJobTo,
   userMenuLabel,
   navLabel,
   mobileNavLabel,
@@ -25,6 +52,8 @@ export function RequesterShell({
   /** 两套导航共用一个 activeKey，页面给对应项配相同的 key。 */
   activeKey: string;
   postJobLabel: string;
+  /** 发布页路由；有值时顶栏「发布工单」渲染为链接（142）。 */
+  postJobTo?: string;
   userMenuLabel: string;
   navLabel: string;
   mobileNavLabel: string;
@@ -74,14 +103,9 @@ export function RequesterShell({
           </nav>
         )}
         <div className="ml-auto flex items-center gap-2">
-          {/* 「发布工单」是 Requester 的主要行动，PC 顶栏常驻（手机由底栏「发布」承担）。
-              隐藏只能用 max-md:hidden 这类 variant 类：直接传 hidden 会输在同一层级，
-              被 Button 基础类里的 inline-flex 按样式表顺序盖住，实际不会隐藏。 */}
+          {/* 「发布工单」是 Requester 的主要行动，PC 顶栏常驻（手机由底栏「发布」承担）。 */}
           {!forceMobile && (
-            <Button className="max-md:hidden">
-              <Plus size={20} />
-              {postJobLabel}
-            </Button>
+            <PostJobButton to={postJobTo} label={postJobLabel} />
           )}
           <button
             type="button"

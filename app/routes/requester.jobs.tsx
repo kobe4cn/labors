@@ -1,0 +1,186 @@
+// 「我的工单」列表（142，design-system/labors/pages/requester.md 第 1 节）：
+// PC 用表格、手机用卡片，只列当前 Requester 自己的 Job；Job 价格与 Service Fee
+// 分两列 / 两行展示、不合成总价（ADR 0004）。行数据由纯函数
+// app/requester/job-rows.ts 从 Repository 的列表数据汇总，Service Fee 取账本
+// 里实际收的金额（不按当前费率重算）。标题列链接到详情页（下一张子票，
+// 暂时 404 可接受）。范围收窄（#48 的 decided 评论）：顶部分段、待验收徽标
+// 与 Worker 列本票不做。
+import { Link, useLoaderData } from "react-router";
+import type { Route } from "./+types/requester.jobs";
+
+import { requireRole } from "../auth/session.server";
+import { getServerRepository } from "../db/repository.server";
+import { t, type Lang } from "../i18n";
+import { formatTimeWindow } from "../i18n/datetime";
+import { getLang } from "../i18n/lang.server";
+import { Card } from "../ui/card";
+import { Button } from "../ui/button";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { EmptyState } from "../ui/empty-state";
+import { Money } from "../ui/money";
+import { PageHeader } from "../ui/page-header";
+import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
+import { ClipboardList } from "../ui/icons";
+import { requesterJobRows } from "../requester/job-rows";
+
+/** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
+type JobRow = {
+  id: string;
+  title: string;
+  status: BadgeStatus;
+  timeWindow: string;
+  jobPriceCents: number;
+  serviceFeeCents: number;
+};
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const user = await requireRole(request, "requester");
+  const lang = await getLang(request);
+  const repo = getServerRepository();
+  const [jobs, assignments, ledger] = await Promise.all([
+    repo.listJobs(),
+    repo.listAssignments(),
+    repo.listLedgerEntries(),
+  ]);
+  const rows = requesterJobRows(user.id, jobs, assignments, ledger);
+  // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
+  const serialized: JobRow[] = rows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    timeWindow: formatTimeWindow(row.timeWindow, lang),
+    jobPriceCents: row.jobPriceCents,
+    serviceFeeCents: row.serviceFeeCents,
+  }));
+  return { lang, rows: serialized };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  return [{ title: t(loaderData.lang, "requester.jobs.metaTitle") }];
+}
+
+/** 标题列 / 卡片标题：链接到详情页。 */
+function TitleLink({ row }: { row: JobRow }) {
+  return (
+    <Link
+      to={`/requester/jobs/${row.id}`}
+      className="font-semibold text-primary hover:underline"
+    >
+      {row.title}
+    </Link>
+  );
+}
+
+function StatusBadgeFor({ row, lang }: { row: JobRow; lang: Lang }) {
+  return (
+    <StatusBadge status={row.status} label={t(lang, `common.status.${row.status}`)} />
+  );
+}
+
+export default function RequesterJobsPage() {
+  const { lang, rows } = useLoaderData<typeof loader>();
+
+  // Job 价格与 Service Fee 的「标签 + 金额」行：卡片里竖排两行，与表格的
+  // 两列同源（ADR 0004：分开展示，不合成总价）。
+  const amountRows = (row: JobRow) => [
+    {
+      key: "jobPrice",
+      label: t(lang, "common.term.jobPrice"),
+      cents: row.jobPriceCents,
+    },
+    {
+      key: "serviceFee",
+      label: t(lang, "common.term.serviceFee"),
+      cents: row.serviceFeeCents,
+    },
+  ];
+
+  const columns: DataTableColumn<JobRow>[] = [
+    {
+      key: "title",
+      header: t(lang, "requester.jobs.column.title"),
+      render: (row) => <TitleLink row={row} />,
+    },
+    {
+      key: "status",
+      header: t(lang, "requester.jobs.column.status"),
+      render: (row) => <StatusBadgeFor row={row} lang={lang} />,
+    },
+    {
+      key: "timeWindow",
+      header: t(lang, "common.term.timeWindow"),
+      render: (row) => <span className="tabular-nums">{row.timeWindow}</span>,
+    },
+    {
+      key: "jobPrice",
+      header: t(lang, "common.term.jobPrice"),
+      align: "right",
+      render: (row) => <Money cents={row.jobPriceCents} lang={lang} />,
+    },
+    {
+      key: "serviceFee",
+      header: t(lang, "common.term.serviceFee"),
+      align: "right",
+      render: (row) => <Money cents={row.serviceFeeCents} lang={lang} />,
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title={t(lang, "requester.jobs.title")}
+        description={t(lang, "requester.jobs.description")}
+      />
+      {rows.length > 0 ? (
+        <>
+          {/* PC 表格（md: 以上）；手机不渲染表格，转成下面的卡片列表。 */}
+          <div className="hidden md:block">
+            <DataTable
+              columns={columns}
+              rows={rows}
+              getRowKey={(row) => row.id}
+              empty={null}
+            />
+          </div>
+          <ul className="flex flex-col gap-3 md:hidden">
+            {rows.map((row) => (
+              <li key={row.id}>
+                <Card>
+                  <div className="flex items-start justify-between gap-3">
+                    <TitleLink row={row} />
+                    <StatusBadgeFor row={row} lang={lang} />
+                  </div>
+                  <p className="mt-1 text-sm tabular-nums text-muted-foreground">
+                    {row.timeWindow}
+                  </p>
+                  <div className="mt-2 text-sm">
+                    {amountRows(row).map(({ key, label, cents }) => (
+                      <div
+                        key={key}
+                        className="flex items-baseline justify-between gap-4 py-1"
+                      >
+                        <span className="text-muted-foreground">{label}</span>
+                        <Money cents={cents} lang={lang} />
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <EmptyState
+          icon={<ClipboardList size={24} />}
+          title={t(lang, "requester.jobs.empty.title")}
+          description={t(lang, "requester.jobs.empty.description")}
+          action={
+            <Button as="link" to="/requester/jobs/new">
+              {t(lang, "common.nav.requester.postJob")}
+            </Button>
+          }
+        />
+      )}
+    </div>
+  );
+}
