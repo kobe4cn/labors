@@ -4,7 +4,7 @@
 
 Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口价的 Job，Worker 按价 Grab 并完成，平台托管资金、按阶段打款。领域术语以根目录 `GLOSSARY.md` 为准。
 
-项目处于起步阶段：代码仍是 create-react-router 模板（只有首页 `app/routes/home.tsx` + `app/welcome/welcome.tsx`），还没有数据库、登录、测试文件；业务决定目前只沉淀在 `GLOSSARY.md` 和 `docs/adr/`。
+项目处于起步阶段：代码仍是 create-react-router 模板（只有首页 `app/routes/home.tsx` + `app/welcome/welcome.tsx`），还没有登录；数据库已有 PostgreSQL（Drizzle，迁移在 `drizzle/`，`npm run db:migrate`）；业务决定目前只沉淀在 `GLOSSARY.md` 和 `docs/adr/`。
 
 - 技术栈：TypeScript（strict）、React 19、React Router 8 框架模式（SSR，`react-router.config.ts` 里 `ssr: true`）、Vite 8、Tailwind CSS 4（`@tailwindcss/vite`）、Vitest。包管理用 npm（提交 `package-lock.json`，安装用 `npm ci`）。
 - `app/root.tsx`：根布局、全局 ErrorBoundary；`app/routes.ts`：路由表，新页面必须在这里登记；`app/routes/`：路由模块；`app/app.css`：Tailwind 入口。
@@ -22,7 +22,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 测试
 
-- 框架是 Vitest，没有单独的 `vitest.config.*`，沿用 `vite.config.ts`。目前仓库里还没有任何测试文件，也没有夹具和 helper。
+- 框架是 Vitest，没有单独的 `vitest.config.*`，沿用 `vite.config.ts`。测试文件分布在 `app/` 各模块旁；PostgreSQL 用例的共用夹具（`describePg`、`pgTestUrl`、`truncateAll`）在 `app/db/test-db.ts`。
 - 测试文件与被测模块放在同一目录，命名 `<模块>.test.ts(x)`（门槛按 `*.test.*` / `*.spec.*` 识别测试文件）。
 - 业务规则（金额拆分、状态流转等）先抽成 `app/` 下的纯函数再测，不要只靠页面测试覆盖。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
@@ -66,9 +66,9 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 浏览器验收
 
-项目还没有数据库和登录，验收不需要准备数据、不需要登录。
+项目还没有登录，验收不需要登录。
 
-1. 准备：无（没有种子脚本）。
+1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`）。
 2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
 3. 打开页面：`playwright-cli open http://127.0.0.1:5173/<路由>`；目前没有登录页，等将来加了登录再补这一步。
 4. 查错：`grep -n -i error /tmp/dev.log`。
