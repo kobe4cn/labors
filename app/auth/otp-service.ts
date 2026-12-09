@@ -11,7 +11,8 @@ import {
 
 /**
  * 验证码服务（#7 的决定）：发码 → 校验 → 首次验证成功即注册。
- * 规则：6 位码、5 分钟有效、最多 5 次错误尝试、同一手机号 60 秒内
+ * 规则：6 位码、5 分钟有效、每条挑战最多比对 5 次（猜对、猜错、
+ * role_required 都算一次）、同一手机号 60 秒内
  * 只能发一次；存储里只留哈希，明文只出现在发给 SmsSender 的消息里。
  * Operator 不能自助注册：verifyCode 传 operator 一律拒绝。
  */
@@ -101,13 +102,21 @@ export function createOtpService(deps: {
     }
 
     const { codeHash } = challenge;
-    if (hashCode(phone, code) !== codeHash) {
-      // 原子计次（不是读后写）：并发错码不会绕过上限；挑战已被
-      // 验证成功删掉或被重发覆盖时不会写回旧码。
-      const attempts = await repo.recordOtpFailure(phone, codeHash);
-      if (attempts === undefined) {
-        return { ok: false, reason: "no_challenge" };
+    // 先原子地占用一次尝试机会，再比对哈希：猜对、猜错、role_required
+    // （以及之后补传角色重交同一个码）都各算一次，一条挑战最多被比对
+    // MAX_ATTEMPTS 次，并发猜码绕不过上限。挑战已被验证成功删掉或被
+    // 重发覆盖时不会写回旧码。
+    const attempts = await repo.recordOtpAttempt(phone, codeHash, MAX_ATTEMPTS);
+    if (attempts === undefined) {
+      // 0 行：要么次数已满（挑战还在、哈希没变），要么挑战没了 / 换了。
+      const current = await repo.getOtpChallenge(phone);
+      if (current !== undefined && current.codeHash === codeHash) {
+        await repo.deleteOtpChallenge(phone, codeHash);
+        return { ok: false, reason: "too_many_attempts" };
       }
+      return { ok: false, reason: "no_challenge" };
+    }
+    if (hashCode(phone, code) !== codeHash) {
       if (attempts >= MAX_ATTEMPTS) {
         // 错满次数：作废这条挑战，得重新发码。
         await repo.deleteOtpChallenge(phone, codeHash);
@@ -123,7 +132,8 @@ export function createOtpService(deps: {
       return { ok: true, user: existing };
     }
     if (role === undefined) {
-      // 新手机号必须选角色：挑战保留，选完角色拿同一个码再来。
+      // 新手机号必须选角色：挑战保留，选完角色拿同一个码再来
+      // （这次已经占了一次尝试机会，补交时再算一次）。
       return { ok: false, reason: "role_required" };
     }
     let user: User;

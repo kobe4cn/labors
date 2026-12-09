@@ -224,6 +224,26 @@ describe("verifyCode 的并发", () => {
     });
   });
 
+  it("并发猜码绕不过 5 次上限：大量不同的码（正确码放最后）同时提交，没有一个成功", async () => {
+    const { repo, sms, otp } = setup();
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    const guesses = Array.from({ length: 2_000 }, (_, i) =>
+      String(i).padStart(6, "0"),
+    ).filter((guess) => guess !== code);
+    guesses.push(code);
+    const results = await Promise.all(
+      guesses.map((guess) => otp.verifyCode("+64211234567", guess, "worker")),
+    );
+
+    expect(results.filter((r) => r.ok)).toEqual([]);
+    expect(
+      results.filter((r) => !r.ok && r.reason === "wrong_code").length,
+    ).toBeLessThanOrEqual(MAX_ATTEMPTS - 1);
+    expect(await repo.getUserByPhone("+64211234567")).toBeUndefined();
+  });
+
   it("已用掉的码不会复活：错码请求读到挑战后、正确码先验证成功删掉挑战，错码计次不把挑战写回", async () => {
     const clock = new FakeClock(NOW);
     const sms = new FakeSmsSender();
@@ -294,6 +314,41 @@ describe("verifyCode 的注册与登录", () => {
 
     const result = await otp.verifyCode("+64211234567", code, "worker");
     expect(result.ok && result.user.role).toBe("worker");
+  });
+
+  it("role_required 也算一次尝试：错 4 次后拿到 role_required（第 5 次），再交错码得到 too_many_attempts", async () => {
+    const { repo, sms, otp } = setup();
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    for (let i = 1; i < MAX_ATTEMPTS; i++) {
+      await otp.verifyCode("+64211234567", wrongCode(sms));
+    }
+    expect(await otp.verifyCode("+64211234567", code)).toEqual({
+      ok: false,
+      reason: "role_required",
+    });
+    expect(await otp.verifyCode("+64211234567", wrongCode(sms))).toEqual({
+      ok: false,
+      reason: "too_many_attempts",
+    });
+    expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+  });
+
+  it("次数用满后正确码 + 角色也被拒：错 4 次、role_required 后补传角色重交同一个码得到 too_many_attempts", async () => {
+    const { repo, sms, otp } = setup();
+    await otp.requestCode("+64211234567");
+    const code = lastCode(sms);
+
+    for (let i = 1; i < MAX_ATTEMPTS; i++) {
+      await otp.verifyCode("+64211234567", wrongCode(sms));
+    }
+    await otp.verifyCode("+64211234567", code);
+    expect(await otp.verifyCode("+64211234567", code, "worker")).toEqual({
+      ok: false,
+      reason: "too_many_attempts",
+    });
+    expect(await repo.getUserByPhone("+64211234567")).toBeUndefined();
   });
 
   it("传 operator 被拒（role_not_allowed），不建用户、challenge 保留", async () => {

@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -449,12 +449,13 @@ export class PostgresRepository implements Repository {
       );
   }
 
-  async recordOtpFailure(
+  async recordOtpAttempt(
     phone: string,
     codeHash: string,
+    maxAttempts: number,
   ): Promise<number | undefined> {
-    // 带条件的原子 UPDATE（不是读后写）：并发计次不丢，
-    // 挑战已删或已被重发覆盖时更新 0 行，不会把挑战插回去。
+    // 带条件的原子 UPDATE（不是读后写）：并发计次不丢、不会超过上限，
+    // 挑战已删、已被重发覆盖或次数已满时更新 0 行，不会把挑战插回去。
     const rows = await this.db
       .update(schema.otpChallenges)
       .set({ attempts: sql`${schema.otpChallenges.attempts} + 1` })
@@ -462,6 +463,7 @@ export class PostgresRepository implements Repository {
         and(
           eq(schema.otpChallenges.phone, phone),
           eq(schema.otpChallenges.codeHash, codeHash),
+          lt(schema.otpChallenges.attempts, maxAttempts),
         ),
       )
       .returning({ attempts: schema.otpChallenges.attempts });

@@ -290,13 +290,18 @@ export class InMemoryRepository implements Repository {
     }
   }
 
-  async recordOtpFailure(
+  async recordOtpAttempt(
     phone: string,
     codeHash: string,
+    maxAttempts: number,
   ): Promise<number | undefined> {
     // 读与改之间没有 await：单线程下就是原子的。
     const challenge = this.otpChallenges.get(phone);
-    if (challenge === undefined || challenge.codeHash !== codeHash) {
+    if (
+      challenge === undefined ||
+      challenge.codeHash !== codeHash ||
+      challenge.attempts >= maxAttempts
+    ) {
       return undefined;
     }
     challenge.attempts += 1;

@@ -389,7 +389,7 @@ export function repositoryContract(
       ).resolves.toBeUndefined();
     });
 
-    it("recordOtpFailure 原子加一：并发 10 次后 attempts 为 10，各次返回值互不相同", async () => {
+    it("recordOtpAttempt 原子加一且不超过上限：并发 10 次、上限 5，恰好 5 次返回 1..5，其余 undefined，attempts 停在 5", async () => {
       await repo.saveOtpChallenge({
         phone: "+64211234567",
         codeHash: "hash-1",
@@ -399,16 +399,17 @@ export function repositoryContract(
       });
       const results = await Promise.all(
         Array.from({ length: 10 }, () =>
-          repo.recordOtpFailure("+64211234567", "hash-1"),
+          repo.recordOtpAttempt("+64211234567", "hash-1", 5),
         ),
       );
-      expect([...results].sort((a, b) => (a ?? 0) - (b ?? 0))).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-      ]);
-      expect((await repo.getOtpChallenge("+64211234567"))?.attempts).toBe(10);
+      expect(
+        results.filter((r) => r !== undefined).sort((a, b) => a! - b!),
+      ).toEqual([1, 2, 3, 4, 5]);
+      expect(results.filter((r) => r === undefined)).toHaveLength(5);
+      expect((await repo.getOtpChallenge("+64211234567"))?.attempts).toBe(5);
     });
 
-    it("recordOtpFailure 不 upsert：挑战不存在或 codeHash 不符（已被重发覆盖）时返回 undefined、不改存储", async () => {
+    it("recordOtpAttempt 不 upsert：挑战不存在或 codeHash 不符（已被重发覆盖）时返回 undefined、不改存储", async () => {
       const challenge: OtpChallenge = {
         phone: "+64211234567",
         codeHash: "hash-1",
@@ -418,13 +419,13 @@ export function repositoryContract(
       };
       await repo.saveOtpChallenge(challenge);
       expect(
-        await repo.recordOtpFailure("+64211234567", "hash-old"),
+        await repo.recordOtpAttempt("+64211234567", "hash-old", 5),
       ).toBeUndefined();
       expect(await repo.getOtpChallenge("+64211234567")).toEqual(challenge);
 
       await repo.deleteOtpChallenge("+64211234567");
       expect(
-        await repo.recordOtpFailure("+64211234567", "hash-1"),
+        await repo.recordOtpAttempt("+64211234567", "hash-1", 5),
       ).toBeUndefined();
       expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
     });
