@@ -11,6 +11,7 @@ import {
 } from "react-router";
 
 import type { Route } from "./+types/root";
+import { getCurrentUser } from "./auth/session.server";
 import { SUPPORTED_LANGS, t, type Lang, type MessageKey } from "./i18n";
 import { getLang } from "./i18n/lang.server";
 import { Button } from "./ui/button";
@@ -22,7 +23,13 @@ import "./app.css";
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 界面语言来自用户偏好 / lang cookie（#76），不再依赖开发会话。
-  return { lang: await getLang(request) };
+  // homePath（issue 155）：错误页「回到首页」指向本角色首页——Requester 有
+  // /requester/jobs，Worker、Operator 还没有首页，和未登录一样回 /。
+  // getLang 内部会再读一次用户，本票接受多读一次库，不改它的签名。
+  // 只返回这两个字段，手机号、id 等用户信息不进 hydration 数据。
+  const user = await getCurrentUser(request);
+  const homePath = user?.role === "requester" ? "/requester/jobs" : "/";
+  return { lang: await getLang(request), homePath };
 }
 
 // 语言切换器条（#76）：POST 到 /lang 保存偏好（已登录写 users.lang，未登录
@@ -102,8 +109,8 @@ export default function App() {
 // 404 页面不存在、其余 4xx（405 等，GET /logout 就是 405）「无法处理这个请求」、
 // 5xx 与抛出的未知错误统一「出错了请稍后再试」。文案只走字典，不透传
 // statusText / error.message（requireRole 抛的 data(null, { status }) 本就没有
-// statusText）；堆栈只在 DEV 且是 Error 实例时显示。「回到首页」本票先链 /，
-// 指向各角色首页在后续子票。
+// statusText）；堆栈只在 DEV 且是 Error 实例时显示。「回到首页」按角色指向
+// 本角色首页（错误页本地化 2/2，issue 155）。
 type ErrorKind = "403" | "404" | "4xx" | "500";
 
 const ERROR_COPY: Record<ErrorKind, { title: MessageKey; body: MessageKey }> = {
@@ -134,8 +141,11 @@ function errorKind(status: number): ErrorKind {
 }
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
-  // root loader 自己失败时（数据库不可用等）拿不到语言，回落英文，不能抛。
-  const lang = useRouteLoaderData<typeof loader>("root")?.lang ?? "en";
+  // root loader 自己失败时（数据库不可用等）拿不到语言与本角色首页，
+  // 回落英文和 /，不能抛。
+  const root = useRouteLoaderData<typeof loader>("root");
+  const lang = root?.lang ?? "en";
+  const homePath = root?.homePath ?? "/";
 
   // 非错误响应的未知错误没有状态码，按 500；其他状态码（405、502……）数字
   // 照实显示，文案按上面的四类归类。
@@ -156,7 +166,7 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
         title={t(lang, title)}
         description={t(lang, body)}
         action={
-          <Button as="link" to="/" variant="primary">
+          <Button as="link" to={homePath} variant="primary">
             {t(lang, "error.backHome")}
           </Button>
         }

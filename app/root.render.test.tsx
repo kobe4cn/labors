@@ -12,7 +12,7 @@ import App, { ErrorBoundary } from "./root";
 import type { Lang } from "./i18n";
 
 /** 渲染 root 的 ErrorBoundary；lang 省略时模拟 root loader 自己失败（拿不到语言）。 */
-function renderBoundary(error: unknown, lang?: Lang): string {
+function renderBoundary(error: unknown, lang?: Lang, homePath?: string): string {
   const Stub = createRoutesStub([
     { id: "root", path: "/", Component: App, ErrorBoundary },
   ]);
@@ -20,7 +20,13 @@ function renderBoundary(error: unknown, lang?: Lang): string {
     <Stub
       initialEntries={["/"]}
       hydrationData={{
-        ...(lang ? { loaderData: { root: { lang } } } : {}),
+        ...(lang
+          ? {
+              loaderData: {
+                root: { lang, ...(homePath ? { homePath } : {}) },
+              },
+            }
+          : {}),
         errors: { root: error },
       }}
     />,
@@ -41,9 +47,21 @@ describe("ErrorBoundary：403 / 404 / 500 三类文案（en）", () => {
     // renderToStaticMarkup 会把撇号转义成 &#x27;。
     expect(html).toContain("You don&#x27;t have access to this page");
     expect(html).toContain("403");
-    // 回首页入口本票先链 /。
+    // 回首页入口按角色指向本角色首页（#155）；不传 homePath 时（旧
+    // loaderData、测试缺省）仍链 /。
     expect(html).toContain('href="/"');
     expect(html).toContain("Back to home");
+  });
+
+  it("403：homePath 用 root loader 给的本角色首页（如 requester）", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(403, "", null),
+      "en",
+      "/requester/jobs",
+    );
+
+    expect(html).toContain('href="/requester/jobs"');
+    expect(html).not.toContain('href="/"');
   });
 
   it("404：页面不存在文案与状态码", () => {
@@ -149,6 +167,13 @@ describe("ErrorBoundary：root loader 数据取不到时回落英文", () => {
 
     expect(html).toContain("Page not found");
     expect(html).not.toContain("页面不存在");
+  });
+
+  it("root loader 失败时 403 的回首页链接回落 /", () => {
+    const html = renderBoundary(new UNSAFE_ErrorResponseImpl(403, "", null));
+
+    expect(html).toContain("403");
+    expect(html).toContain('href="/"');
   });
 });
 
