@@ -3,14 +3,15 @@
 // 标点随语言走（中文全角、英文半角），与字典的约定一致。
 import type { Lang } from "./index";
 
-const TIME_ZONE = "Pacific/Auckland";
+// 导出供 nz-time.ts（本地时间 → UTC 换算）复用：时区名全仓只写这一处。
+export const TIME_ZONE = "Pacific/Auckland";
 
 function localeOf(lang: Lang): string {
   return lang === "en" ? "en-NZ" : "zh-CN";
 }
 
 /** 奥克兰本地的年月日（YYYY-MM-DD），用于判断窗口是否同一天。 */
-function localDayKey(date: Date): string {
+export function localDayKey(date: Date): string {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: TIME_ZONE,
     year: "numeric",

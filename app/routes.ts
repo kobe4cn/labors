@@ -18,6 +18,7 @@ export default [
   route("requester", "routes/requester.index.tsx"),
   layout("routes/requester.tsx", [
     route("requester/jobs", "routes/requester.jobs.tsx"),
+    route("requester/jobs/new", "routes/requester.jobs.new.tsx"),
     route("requester/jobs/:jobId", "routes/requester.jobs.$jobId.tsx"),
   ]),
 ] satisfies RouteConfig;
