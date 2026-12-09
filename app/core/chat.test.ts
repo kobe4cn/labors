@@ -4,6 +4,7 @@ import {
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
+  FakeSmsSender,
   FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
@@ -64,6 +65,7 @@ function setup() {
     notifier,
     translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
+    sms: new FakeSmsSender(),
     serviceFeePolicy: () => 0,
   });
   const chat = createChat({ clock, repo, store, notifier });

@@ -16,6 +16,7 @@ import {
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
+  FakeSmsSender,
   FakeTranslator,
   InMemoryPhotoStore,
 } from "../core/fakes";
@@ -479,6 +480,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       notifier: new FakeNotifier(),
       translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
       serviceFeePolicy: () => 0,
       dueRules,
     });

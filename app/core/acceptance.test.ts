@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   ACCEPTANCE_WINDOW_MS,
   MAX_REJECTION_REASON_LENGTH,
+  REMINDER_BEFORE_MS,
   REWORK_WINDOW_MS,
   isAcceptanceDue,
+  isReminderDue,
   isReworkExpired,
   nextAfterRejection,
   validateRejection,
@@ -80,6 +82,86 @@ describe("isAcceptanceDue", () => {
       evidence: undefined,
     };
     expect(isAcceptanceDue(assignment, DUE_AT)).toBe(false);
+  });
+});
+
+/** 提醒窗口起点：距提交满 60 小时（72 小时窗口剩 12 小时）。 */
+const REMINDER_FROM_AT = new Date(
+  SUBMITTED_AT.getTime() + ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS,
+);
+
+describe("isReminderDue", () => {
+  it("提前量常量是 12 小时", () => {
+    expect(REMINDER_BEFORE_MS).toBe(12 * 3600_000);
+  });
+
+  it("距提交差 1ms 不满 60 小时：不提醒", () => {
+    const now = new Date(REMINDER_FROM_AT.getTime() - 1);
+    expect(isReminderDue(evidenceSubmittedAt(SUBMITTED_AT), now)).toBe(false);
+  });
+
+  it("距提交正好满 60 小时（剩 12 小时）：该提醒", () => {
+    expect(isReminderDue(evidenceSubmittedAt(SUBMITTED_AT), REMINDER_FROM_AT)).toBe(
+      true,
+    );
+  });
+
+  it("窗口内（距提交 71 小时 59 分）：该提醒", () => {
+    const now = new Date(DUE_AT.getTime() - 60_000);
+    expect(isReminderDue(evidenceSubmittedAt(SUBMITTED_AT), now)).toBe(true);
+  });
+
+  it("距提交正好满 72 小时：不提醒（自动 Acceptance 接管，不补发）", () => {
+    expect(isReminderDue(evidenceSubmittedAt(SUBMITTED_AT), DUE_AT)).toBe(
+      false,
+    );
+  });
+
+  it("距提交超过 72 小时：不提醒", () => {
+    const now = new Date(DUE_AT.getTime() + 24 * 3600_000);
+    expect(isReminderDue(evidenceSubmittedAt(SUBMITTED_AT), now)).toBe(false);
+  });
+
+  it("本次提交已提醒过（reminderSentAt 晚于 submittedAt）：不再提醒", () => {
+    const assignment: Assignment = {
+      ...evidenceSubmittedAt(SUBMITTED_AT),
+      reminderSentAt: new Date(REMINDER_FROM_AT.getTime() + 3600_000),
+    };
+    const now = new Date(REMINDER_FROM_AT.getTime() + 2 * 3600_000);
+    expect(isReminderDue(assignment, now)).toBe(false);
+  });
+
+  it("Rework 重交带回旧 reminderSentAt（早于新 submittedAt）：对新提交再提醒一次", () => {
+    // 第一次提交在 T0，T0+61h 提醒过；T0+70h 重交（submittedAt 重新起算），
+    // 旧 reminderSentAt 早于新 submittedAt，新提交的 60–72h 窗口照常提醒
+    const resubmittedAt = new Date(SUBMITTED_AT.getTime() + 70 * 3600_000);
+    const assignment: Assignment = {
+      ...evidenceSubmittedAt(resubmittedAt),
+      reminderSentAt: new Date(SUBMITTED_AT.getTime() + 61 * 3600_000),
+    };
+    expect(
+      isReminderDue(
+        assignment,
+        new Date(resubmittedAt.getTime() + 61 * 3600_000),
+      ),
+    ).toBe(true);
+  });
+
+  it("不是 evidenceSubmitted（如 rejected）时：不提醒", () => {
+    const assignment: Assignment = {
+      ...evidenceSubmittedAt(SUBMITTED_AT),
+      status: "rejected",
+      rejections: [rejectionAt(REMINDER_FROM_AT)],
+    };
+    expect(isReminderDue(assignment, REMINDER_FROM_AT)).toBe(false);
+  });
+
+  it("evidenceSubmitted 但缺少 evidence（防御非法状态）：不提醒", () => {
+    const assignment: Assignment = {
+      ...evidenceSubmittedAt(SUBMITTED_AT),
+      evidence: undefined,
+    };
+    expect(isReminderDue(assignment, REMINDER_FROM_AT)).toBe(false);
   });
 });
 

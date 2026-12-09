@@ -1,19 +1,24 @@
 import { describe, expect, it } from "vitest";
 
-import { ACCEPTANCE_WINDOW_MS, REWORK_WINDOW_MS } from "./acceptance";
+import {
+  ACCEPTANCE_WINDOW_MS,
+  REMINDER_BEFORE_MS,
+  REWORK_WINDOW_MS,
+} from "./acceptance";
 import { balances } from "./ledger";
 import type { Cents } from "./money";
 import {
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
+  FakeSmsSender,
   FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import { createMarketplace } from "./marketplace";
-import type { PaymentGateway, PhotoStore } from "./ports";
+import type { PaymentGateway, PhotoStore, SmsSender } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -24,6 +29,8 @@ interface SetupOptions {
   payments?: PaymentGateway;
   /** 覆盖照片存储（如让某一次 put 卡住）；断言用调用方自建的实例。 */
   photos?: PhotoStore;
+  /** 覆盖短信渠道（如让提醒短信发送失败）；断言用调用方自建的实例。 */
+  sms?: SmsSender;
 }
 
 function setup(options?: SetupOptions) {
@@ -32,6 +39,7 @@ function setup(options?: SetupOptions) {
   const payments = new FakePaymentGateway();
   const notifier = new FakeNotifier();
   const photos = new InMemoryPhotoStore();
+  const sms = new FakeSmsSender();
   const marketplace = createMarketplace({
     clock,
     repo,
@@ -39,10 +47,11 @@ function setup(options?: SetupOptions) {
     notifier,
     translator: new FakeTranslator(),
     photos: options?.photos ?? photos,
+    sms: options?.sms ?? sms,
     serviceFeePolicy: options?.serviceFeePolicy ?? (() => 0),
     dueRules: options?.dueRules ?? [],
   });
-  return { clock, repo, payments, notifier, photos, marketplace };
+  return { clock, repo, payments, notifier, photos, sms, marketplace };
 }
 
 function validTimeWindow() {
@@ -318,6 +327,13 @@ async function grabbedAssignment(options?: SetupOptions) {
 /** 发布 → Grab → Check-in → 提交 Completion Evidence（status = evidenceSubmitted）。 */
 async function submittedAssignment(options?: SetupOptions) {
   const ctx = await grabbedAssignment(options);
+  // advanceToNow 的剩 12 小时提醒要查 Requester 的手机号（#104），
+  // r1 得是真实用户
+  await ctx.repo.createUser({
+    id: "r1",
+    phone: "+64210000001",
+    role: "requester",
+  });
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
     beforePhoto: "before-photo-bytes",
   });
@@ -413,6 +429,36 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       text: "Fridge moved downstairs.",
       lang: "en",
     });
+  });
+
+  it("提交 Completion Evidence 后通知 Requester（#104 验收标准①）", async () => {
+    const { marketplace, repo, notifier, clock, job, assignment } =
+      await grabbedAssignment();
+    await repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+
+    clock.advance(60 * 1000);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    // Grab 已通知过 r1 一次；提交完工要再通知一次，消息提到本次提交
+    const toRequester = notifier.notifications.filter(
+      (n) => n.userId === "r1",
+    );
+    expect(toRequester).toHaveLength(2);
+    expect(toRequester[1]).toEqual({
+      userId: "r1",
+      message: expect.stringContaining(job.id),
+    });
+    expect(toRequester[1].message).toContain("submitted completion evidence");
   });
 
   it("每步的时间戳来自时钟：checkedInAt / submittedAt / acceptedAt 递增", async () => {
@@ -677,6 +723,25 @@ describe("reject：Requester 打回完工（#102）", () => {
     // 打回记录不被重交抹掉
     expect(resubmitted.rejections).toHaveLength(1);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Rework 重交后同样通知 Requester（#104 验收标准①）", async () => {
+    const { marketplace, notifier, clock, assignment } =
+      await submittedAssignment();
+    await marketplace.reject("r1", assignment.id, rejectInput());
+    const before = notifier.notifications.filter((n) => n.userId === "r1").length;
+
+    clock.advance(60 * 1000);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["rework-photo-bytes"],
+      note: { text: "Fixed and cleaned.", lang: "en" },
+    });
+
+    expect(
+      notifier.notifications.filter(
+        (n) => n.userId === "r1" && n.message.includes(assignment.jobId),
+      ).length,
+    ).toBe(before + 1);
   });
 
   it("完整流程：打回 → 重交 → 再打回 → disputed、disputedAt 为 clock 当时时间、rejections 两条、账本不动", async () => {
@@ -1229,6 +1294,187 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     expect(await ctx.marketplace.getLedger()).toHaveLength(
       LEDGER_AFTER_PUBLISH * 2 + 1,
     );
+  });
+});
+
+describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
+  it("距提交差 1ms 不满 60 小时：不发短信、不记 reminderSentAt（验收标准②）", async () => {
+    const { marketplace, clock, sms, assignment } = await submittedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS - 1);
+    await marketplace.advanceToNow();
+
+    expect(sms.sent).toEqual([]);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("距提交满 60 小时：给 Requester 手机号发一条提醒并记 reminderSentAt，再推进不重复发（验收标准②）", async () => {
+    const { marketplace, clock, sms, repo, job, assignment } =
+      await submittedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+
+    const requester = await repo.getUser("r1");
+    const sentAt = clock.now();
+    expect(sms.sent).toHaveLength(1);
+    expect(sms.sent[0].phone).toBe(requester?.phone);
+    // 正文只写 job id 与截止时间，不带手机号等个人数据（隐私红线）
+    expect(sms.sent[0].message).toContain(job.id);
+    expect(sms.sent[0].message).not.toContain(`${requester?.phone}`);
+    expect(sms.sent[0].message).not.toContain("r1");
+
+    const current = await marketplace.getAssignment(assignment.id);
+    expect(current?.reminderSentAt).toEqual(sentAt);
+    expect(current?.status).toBe("evidenceSubmitted");
+    // 提醒不动账本
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    clock.advance(6 * 3600_000);
+    await marketplace.advanceToNow();
+    expect(sms.sent).toHaveLength(1);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(sentAt);
+  });
+
+  it("一次推进直接越过 72 小时：只自动 Acceptance、不发提醒（验收标准③）", async () => {
+    const { marketplace, clock, sms, assignment } = await submittedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS + 3600_000);
+    await marketplace.advanceToNow();
+
+    expect(sms.sent).toEqual([]);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("Requester 已验收后推进到提醒窗口：不发（验收标准③）", async () => {
+    const { marketplace, clock, sms, assignment } = await submittedAssignment();
+
+    await marketplace.accept("r1", assignment.id);
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+
+    expect(sms.sent).toEqual([]);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("Requester 打回后推进到原提交的提醒窗口：不发（验收标准③）", async () => {
+    const { marketplace, clock, sms, rejected } = await rejectedAssignment();
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+
+    expect(sms.sent).toEqual([]);
+    // 打回满 48 小时后已由内置规则进入 Dispute（#103），不是提醒对象
+    expect((await marketplace.getAssignment(rejected.id))?.status).toBe(
+      "disputed",
+    );
+    expect(
+      (await marketplace.getAssignment(rejected.id))?.reminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("Rework 重交后从重交时刻重新起算：重交满 60 小时再提醒一次（每次提交各一次）", async () => {
+    const { marketplace, clock, sms, repo, assignment } =
+      await submittedAssignment();
+
+    // 第一次提交的提醒窗口（NOW+60h）：发出第一条
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    expect(sms.sent).toHaveLength(1);
+
+    // NOW+61h 打回，NOW+62h 重交：submittedAt 重新起算
+    clock.advance(3600_000);
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    clock.advance(3600_000);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["rework-photo-bytes"],
+      note: { text: "Fixed.", lang: "en" },
+    });
+
+    // 距重交差 1ms 不满 60 小时：不重复发
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS - 1);
+    await marketplace.advanceToNow();
+    expect(sms.sent).toHaveLength(1);
+
+    // 距重交满 60 小时：发第二条给同一手机号
+    clock.advance(1);
+    await marketplace.advanceToNow();
+    expect(sms.sent).toHaveLength(2);
+    const requester = await repo.getUser("r1");
+    expect(sms.sent[1].phone).toBe(requester?.phone);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt?.getTime(),
+    ).toBe(clock.now().getTime());
+  });
+
+  it("Requester 用户不存在：跳过不抛错、不记 reminderSentAt", async () => {
+    // 不建 r1 用户，直接走 发布 → Grab → Check-in → 提交
+    const ctx = await grabbedAssignment();
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await ctx.marketplace.advanceToNow();
+
+    expect(ctx.sms.sent).toEqual([]);
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.status,
+    ).toBe("evidenceSubmitted");
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("短信发送失败：advanceToNow 抛错、不记 reminderSentAt，下次推进重试成功", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = false;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const ctx = await submittedAssignment({ sms: flaky });
+
+    ctx.clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    failNext = true;
+    await expect(ctx.marketplace.advanceToNow()).rejects.toThrow(
+      /sms gateway down/,
+    );
+    // 失败时不记 reminderSentAt（否则下次不会重试）
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
+    ).toBeUndefined();
+    expect(inner.sent).toEqual([]);
+
+    // 同一时刻再推进：重试成功
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      (await ctx.marketplace.getAssignment(ctx.assignment.id))?.reminderSentAt,
+    ).toEqual(ctx.clock.now());
   });
 });
 
