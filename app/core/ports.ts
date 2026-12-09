@@ -173,7 +173,7 @@ export interface OtpChallenge {
   phone: string;
   codeHash: string;
   expiresAt: Date;
-  /** 已错误的尝试次数，到 MAX_ATTEMPTS 次作废。 */
+  /** 已比对的次数（猜对、猜错、role_required 都算），到 MAX_ATTEMPTS 次作废。 */
   attempts: number;
   lastSentAt: Date;
 }

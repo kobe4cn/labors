@@ -9,7 +9,7 @@ import { createHash, randomInt } from "node:crypto";
 
 /** 验证码有效期（5 分钟）。 */
 export const CODE_TTL_MS = 5 * 60_000;
-/** 同一验证码最多允许的错误尝试次数。 */
+/** 同一条挑战最多比对的次数（猜对、猜错、role_required 都算一次）。 */
 export const MAX_ATTEMPTS = 5;
 /** 同一手机号两次发码的最小间隔（60 秒）。 */
 export const RESEND_INTERVAL_MS = 60_000;
