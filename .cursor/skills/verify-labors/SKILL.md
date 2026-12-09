@@ -32,7 +32,7 @@ The script:
 1. Refuses to start if `state/dev.pid` is already alive. Set `LABORS_VERIFY_ROOT` to another directory for a second instance.
 2. `initdb -D "$STATE/pgdata" --username=labors --auth=trust --encoding=UTF8 --locale=C` and listens only on `127.0.0.1` on a free port. Socket directory is the state dir.
 3. `createdb -h 127.0.0.1 -p "$PG_PORT" -U labors labors_verify`.
-4. `DATABASE_URL=postgres://labors@127.0.0.1:$PG_PORT/labors_verify npm run db:migrate` (`drizzle-kit migrate`, migrations in `drizzle/`, same path as `app/db/migrate.ts` for tests). No seed step exists.
+4. `DATABASE_URL=postgres://labors@127.0.0.1:$PG_PORT/labors_verify npm run db:migrate` (`drizzle-kit migrate`, migrations in `drizzle/`, same path as `app/db/migrate.ts` for tests). It does not run `npm run db:seed`.
 5. `npm run dev -- --host 127.0.0.1 --port "$APP_PORT" --strictPort`. It does not run `npm run db:seed`.
 6. Ready when `curl` of `/` returns 200, the body contains `<title>Labors</title>`, and the dev log contains `http://127.0.0.1:$APP_PORT/`.
 7. Starts `google-chrome --headless=new --disable-gpu --no-sandbox --disable-dev-shm-usage --remote-debugging-port="$CDP_PORT" --user-data-dir="$STATE/chrome" about:blank`. Ready when `curl` of `/json/version` succeeds.
