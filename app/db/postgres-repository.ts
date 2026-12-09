@@ -49,7 +49,7 @@ type UserRow = typeof schema.users.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
-  return {
+  const job: Job = {
     id: row.id,
     requesterId: row.requesterId,
     title: row.title,
@@ -59,6 +59,12 @@ function jobFromRow(row: JobRow): Job {
     status: row.status,
     publishedAt: row.publishedAt,
   };
+  // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
+  if (row.addressStreet !== null) job.addressStreet = row.addressStreet;
+  if (row.addressSuburb !== null) job.addressSuburb = row.addressSuburb;
+  if (row.addressCity !== null) job.addressCity = row.addressCity;
+  if (row.addressPostcode !== null) job.addressPostcode = row.addressPostcode;
+  return job;
 }
 
 function assignmentFromRow(row: AssignmentRow): Assignment {
@@ -201,6 +207,10 @@ export class PostgresRepository implements Repository {
         timeWindowEnd: job.timeWindow.end,
         status: job.status,
         publishedAt: job.publishedAt,
+        addressStreet: job.addressStreet ?? null,
+        addressSuburb: job.addressSuburb ?? null,
+        addressCity: job.addressCity ?? null,
+        addressPostcode: job.addressPostcode ?? null,
       })
       .returning();
     return jobFromRow(rows[0]);
@@ -232,6 +242,10 @@ export class PostgresRepository implements Repository {
         timeWindowEnd: job.timeWindow.end,
         status: job.status,
         publishedAt: job.publishedAt,
+        addressStreet: job.addressStreet ?? null,
+        addressSuburb: job.addressSuburb ?? null,
+        addressCity: job.addressCity ?? null,
+        addressPostcode: job.addressPostcode ?? null,
       })
       .where(eq(schema.jobs.id, job.id))
       .returning();

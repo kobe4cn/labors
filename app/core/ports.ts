@@ -148,6 +148,16 @@ export interface Job {
   timeWindow: TimeWindow;
   status: JobStatus;
   publishedAt: Date;
+  /**
+   * 地址（#163）：分字段保存，四个字段要么都有、要么都没有。
+   * 扁平字段（不是嵌套对象）让 fake 的 copyJob 用展开就能复制。
+   * 隐私数据（#40 人的决定）：不进日志和错误信息；可见范围裁剪
+   * 在 #40 的后续子票做，本层保存后就原样读回。
+   */
+  addressStreet?: string;
+  addressSuburb?: string;
+  addressCity?: string;
+  addressPostcode?: string;
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */

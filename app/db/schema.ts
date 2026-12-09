@@ -51,6 +51,11 @@ export const jobs = pgTable("jobs", {
   timeWindowEnd: at("time_window_end"),
   status: text("status").$type<JobStatus>().notNull(),
   publishedAt: at("published_at"),
+  /** 地址（#163）：分字段、可空——不带地址的 Job 照旧。隐私数据，不进日志。 */
+  addressStreet: text("address_street"),
+  addressSuburb: text("address_suburb"),
+  addressCity: text("address_city"),
+  addressPostcode: text("address_postcode"),
 });
 
 export const assignments = pgTable("assignments", {
