@@ -331,10 +331,10 @@ export class InMemoryRepository implements Repository {
     this.users.set(id, copyUser({ ...user, lang }));
   }
 
-  async bumpSessionVersion(id: string): Promise<void> {
-    // 全程同步：连续两次调用各加 1，与 PG 的原子自增语义一致。
+  async bumpSessionVersion(id: string, expectedVersion: number): Promise<void> {
+    // 与 PG 的单条条件 UPDATE 同语义：版本不匹配时不动，全程同步。
     const user = this.users.get(id);
-    if (user === undefined) return;
+    if (user === undefined || user.sessionVersion !== expectedVersion) return;
     this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
   }
 

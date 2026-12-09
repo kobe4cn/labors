@@ -278,12 +278,16 @@ export interface Repository {
   /** 更新界面语言；用户不存在时抛错。 */
   updateUserLang(id: string, lang: Lang): Promise<void>;
   /**
-   * 会话版本号原子加 1（#113）：作废该用户已签发的所有会话 cookie。
-   * 必须是原子自增（不能先读后写，ADR 0005），并发调用每次都各加 1。
-   * 用户不存在时静默无操作（不抛错，与 updateUserLang 不同：退出时
-   * 用户可能已被删，旧 cookie 本就解析不出用户，无需报错）。
+   * 会话版本号加 1（#113）：作废该用户已签出的所有会话 cookie。
+   * 带期望版本的条件更新（必须是单条原子 UPDATE，不能先读后写，
+   * ADR 0005）：只有该用户当前 session_version 与 expectedVersion
+   * 相等时才加 1；不匹配（cookie 已因退出 / 号被顶而作废）或用户
+   * 不存在时影响 0 行、静默无操作（不抛错，与 updateUserLang 不同：
+   * 退出时用户可能已被删，旧 cookie 本就解析不出用户，无需报错）。
+   * 不带条件的话，已作废的旧 cookie 还能反复递增版本号，把用户每次
+   * 重新登录拿到的新会话踢下线（PR #137 review 打回）。
    */
-  bumpSessionVersion(id: string): Promise<void>;
+  bumpSessionVersion(id: string, expectedVersion: number): Promise<void>;
   /**
    * 按手机号 upsert 一条验证码挑战（同手机号只有最新一条），返回是否写入。
    * 传 minResendIntervalMs 时是原子的有条件 upsert（限频）：已有挑战且

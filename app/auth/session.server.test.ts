@@ -122,6 +122,14 @@ describe("登录会话 cookie", () => {
       commitLogin(new Request("http://x/login"), "worker-1"),
     ).rejects.toThrow("SESSION_SECRET");
   });
+
+  it("commitLogin 用户不存在时抛错，不签发 cookie", async () => {
+    const { commitLogin } = await loadSessionServer();
+
+    await expect(
+      commitLogin(new Request("http://x/login"), "missing"),
+    ).rejects.toThrow(/not found/);
+  });
 });
 
 describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
@@ -361,5 +369,75 @@ describe("会话版本号（退出后服务端作废会话，#113）", () => {
     await expect(
       getCurrentUser(new Request("http://x/", { headers: { Cookie: otherCookie } })),
     ).resolves.toEqual(other);
+  });
+
+  it("用已作废的旧 cookie 再 destroySession 不递增版本号：重登录的新 cookie 不被踢掉", async () => {
+    const { commitLogin, destroySession, getCurrentUser } = await loadSessionServer();
+    const saved = await state.repo!.createUser({ ...WORKER });
+    const oldCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    await destroySession(
+      new Request("http://x/logout", { headers: { Cookie: oldCookie } }),
+    );
+    expect((await state.repo!.getUser("worker-1"))!.sessionVersion).toBe(1);
+
+    const newCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    // 拿退出前的旧 cookie（sv=0）再退出：版本号停在 1，不能把新会话踢掉，
+    // 否则被盗的旧 cookie 可以在用户每次重登录后反复让他下线（PR #137 review）。
+    const cleared = await destroySession(
+      new Request("http://x/logout", { headers: { Cookie: oldCookie } }),
+    );
+    expect((await state.repo!.getUser("worker-1"))!.sessionVersion).toBe(1);
+    // 不论是否递增，调用方自己的 cookie 照常清掉。
+    expect(cleared).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: newCookie } })),
+    ).resolves.toEqual({ ...saved, sessionVersion: 1 });
+  });
+
+  it("exp 已过期的 cookie 调 destroySession 不递增版本号，仍返回清掉的 Set-Cookie", async () => {
+    vi.setSystemTime(new Date("2026-12-09T08:00:00.000Z"));
+    const { commitLogin, destroySession } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+    const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    // 30 天 + 2 秒：getCurrentUser 已当未登录，destroySession 同样不能递增。
+    vi.setSystemTime(new Date("2027-01-08T08:00:02.000Z"));
+    const cleared = await destroySession(
+      new Request("http://x/logout", { headers: { Cookie: setCookie } }),
+    );
+    expect((await state.repo!.getUser("worker-1"))!.sessionVersion).toBe(0);
+    expect(cleared).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
+  });
+
+  it("没有 sv 的旧格式 cookie 调 destroySession 不递增版本号", async () => {
+    const { destroySession } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+
+    // 用与 session.server 相同的 cookie 配置（开发回退密钥）手工造旧格式
+    // 会话：只写 userId、以及写 userId + exp 但没有 sv，签名都能通过。
+    const storage = createCookieSessionStorage({
+      cookie: {
+        name: "labors_session",
+        httpOnly: true,
+        sameSite: "lax",
+        path: "/",
+        maxAge: 30 * 24 * 60 * 60,
+        secrets: ["labors-dev-session-secret"],
+      },
+    });
+    const sessions = [await storage.getSession(), await storage.getSession()];
+    sessions[0].set("userId", "worker-1");
+    sessions[1].set("userId", "worker-1");
+    sessions[1].set("exp", Math.floor(Date.now() / 1000) + 60);
+    for (const session of sessions) {
+      const setCookie = await storage.commitSession(session);
+      const cleared = await destroySession(
+        new Request("http://x/logout", { headers: { Cookie: setCookie } }),
+      );
+      expect(cleared).toMatch(/Max-Age=0|Expires=Thu, 01 Jan 1970/);
+    }
+    expect((await state.repo!.getUser("worker-1"))!.sessionVersion).toBe(0);
   });
 });

@@ -90,17 +90,30 @@ export async function commitLogin(
 }
 
 /**
- * 退出登录（#113）：先把该用户的会话版本号加 1（服务端作废该用户所有
- * 设备上的会话，旧 cookie 没到 exp 也不能再用），再返回清掉 cookie 的
- * Set-Cookie 头。跨站请求在路由层已被同源检查 403 挡下，走不到这里，
- * 不会误加版本号。
+ * 退出登录（#113）：先作废服务端会话，再返回清掉 cookie 的 Set-Cookie 头。
+ * 只有当前仍能通过认证的 cookie（userId / exp / sv 齐全、未过期，且 sv
+ * 仍是用户表里的当前版本——由仓库的条件更新把关）才递增版本号：已作废、
+ * 已过期或旧格式的 cookie 只清调用方自己的 cookie，不再加版本，否则被盗
+ * 的旧 cookie 可以在用户每次重新登录后再把新会话踢下线（PR #137 review）。
+ * 跨站请求在路由层已被同源检查 403 挡下，走不到这里，不会误加版本号。
  */
 export async function destroySession(request: Request): Promise<string> {
   const storage = getSessionStorage();
   const session = await storage.getSession(request.headers.get("Cookie"));
   const userId = session.get("userId");
-  if (typeof userId === "string") {
-    await getServerRepository().bumpSessionVersion(userId);
+  const expiresAt = session.get("exp");
+  const sessionVersion = session.get("sv");
+  // 校验与 getCurrentUser 对齐：缺 exp / sv 的旧格式、已过期的 cookie
+  // 都不递增版本号。
+  if (
+    typeof userId === "string" &&
+    typeof expiresAt === "number" &&
+    typeof sessionVersion === "number" &&
+    Math.floor(Date.now() / 1000) < expiresAt
+  ) {
+    // 条件自增：sv 与用户表当前版本不一致（已退出过 / 号被顶）时
+    // 影响 0 行，旧 cookie 作废不了新会话。
+    await getServerRepository().bumpSessionVersion(userId, sessionVersion);
   }
   return storage.destroySession(session);
 }
