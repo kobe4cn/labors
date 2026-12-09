@@ -135,6 +135,7 @@ function userFromRow(row: UserRow): User {
     id: row.id,
     phone: row.phone,
     role: row.role,
+    sessionVersion: row.sessionVersion,
     createdAt: row.createdAt,
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
@@ -461,6 +462,15 @@ export class PostgresRepository implements Repository {
     if (rows.length === 0) {
       throw new Error(`updateUserLang: user ${id} not found`);
     }
+  }
+
+  async bumpSessionVersion(id: string): Promise<void> {
+    // 原子自增（ADR 0005）：不先读后写，并发调用各加 1。
+    // 用户不存在时 UPDATE 影响 0 行，按契约静默无操作。
+    await this.db
+      .update(schema.users)
+      .set({ sessionVersion: sql`${schema.users.sessionVersion} + 1` })
+      .where(eq(schema.users.id, id));
   }
 
   async saveOtpChallenge(

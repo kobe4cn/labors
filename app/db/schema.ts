@@ -114,6 +114,9 @@ export const users = pgTable("users", {
   phone: text("phone").notNull().unique(),
   role: text("role").$type<UserRole>().notNull(),
   lang: text("lang").$type<Lang>(),
+  // 会话版本号（#113）：登录时写进 cookie，退出时原子加 1，
+  // 与 cookie 里的版本不一致就当未登录，退出前的旧 cookie 不复能用。
+  sessionVersion: integer("session_version").notNull().default(0),
   createdAt: at("created_at"),
 });
 

@@ -36,6 +36,13 @@
       "when": 1796811431048,
       "tag": "0004_lame_korath",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796818039413,
+      "tag": "0005_aberrant_smasher",
+      "breakpoints": true
     }
   ]
 }

@@ -37,18 +37,21 @@ const USERS: Record<UserRole, User> = {
     id: "requester-1",
     phone: "+64210000001",
     role: "requester",
+    sessionVersion: 0,
     createdAt: NOW,
   },
   worker: {
     id: "worker-1",
     phone: "+64210000002",
     role: "worker",
+    sessionVersion: 0,
     createdAt: NOW,
   },
   operator: {
     id: "operator-1",
     phone: "+64210000003",
     role: "operator",
+    sessionVersion: 0,
     createdAt: NOW,
   },
 };

@@ -4,8 +4,10 @@
 // 不静默回退；读取在 ./secret.server.ts，与验证码的 HMAC 密钥共用）；
 // 开发 / 测试回退到固定开发密钥。服务端也检查过期：
 // 签名内容里写 exp（签发 + 30 天，unix 秒），Max-Age 只约束浏览器，
-// 客户端不理会时服务端照样拒绝。顶层不读环境变量：路由模块在
-// `npm run build` 时会被静态执行（collect exports），惰性创建到调用时才读。
+// 客户端不理会时服务端照样拒绝。退出还要服务端作废（#113）：签名内容里
+// 写签发时刻的会话版本号 sv，退出时用户表的版本号加 1，不一致即未登录。
+// 顶层不读环境变量：路由模块在 `npm run build` 时会被静态执行
+// （collect exports），惰性创建到调用时才读。
 import { createCookieSessionStorage, data, redirect } from "react-router";
 
 import type { User, UserRole } from "../core/ports";
@@ -39,7 +41,7 @@ function getSessionStorage() {
   return sessionStorage;
 }
 
-/** 从请求的会话 cookie 找当前登录用户；未登录、会话已过期或用户已不存在时返回 undefined。 */
+/** 从请求的会话 cookie 找当前登录用户；未登录、会话已过期、用户已不存在或版本号不符时返回 undefined。 */
 export async function getCurrentUser(
   request: Request,
 ): Promise<User | undefined> {
@@ -48,14 +50,24 @@ export async function getCurrentUser(
   );
   const userId = session.get("userId");
   const expiresAt = session.get("exp");
-  // 缺 exp 的是旧格式 cookie，一律按未登录处理。
-  if (typeof userId !== "string" || typeof expiresAt !== "number") {
+  const sessionVersion = session.get("sv");
+  // 缺 exp / sv 的是旧格式 cookie，一律按未登录处理。
+  if (
+    typeof userId !== "string" ||
+    typeof expiresAt !== "number" ||
+    typeof sessionVersion !== "number"
+  ) {
     return undefined;
   }
   if (Math.floor(Date.now() / 1000) >= expiresAt) {
     return undefined;
   }
-  return getServerRepository().getUser(userId);
+  const user = await getServerRepository().getUser(userId);
+  // 版本号不一致 = 用户退出过（或号被顶）：旧 cookie 没到 exp 也作废（#113）。
+  if (!user || user.sessionVersion !== sessionVersion) {
+    return undefined;
+  }
+  return user;
 }
 
 /** 登录成功后写会话，返回 Set-Cookie 头。签名与其余会话函数对齐，预留从请求取上下文。 */
@@ -63,17 +75,33 @@ export async function commitLogin(
   request: Request,
   userId: string,
 ): Promise<string> {
+  // 先过配置校验（生产缺 SESSION_SECRET 时在这里抛错），再查用户。
   const storage = getSessionStorage();
+  // 会话里带上签发时刻的会话版本号（#113），之后与用户表比对。
+  const user = await getServerRepository().getUser(userId);
+  if (!user) {
+    throw new Error(`commitLogin: user ${userId} not found`);
+  }
   const session = await storage.getSession();
   session.set("userId", userId);
+  session.set("sv", user.sessionVersion);
   session.set("exp", Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_S);
   return storage.commitSession(session);
 }
 
-/** 退出登录：作废会话，返回清掉 cookie 的 Set-Cookie 头。 */
+/**
+ * 退出登录（#113）：先把该用户的会话版本号加 1（服务端作废该用户所有
+ * 设备上的会话，旧 cookie 没到 exp 也不能再用），再返回清掉 cookie 的
+ * Set-Cookie 头。跨站请求在路由层已被同源检查 403 挡下，走不到这里，
+ * 不会误加版本号。
+ */
 export async function destroySession(request: Request): Promise<string> {
   const storage = getSessionStorage();
   const session = await storage.getSession(request.headers.get("Cookie"));
+  const userId = session.get("userId");
+  if (typeof userId === "string") {
+    await getServerRepository().bumpSessionVersion(userId);
+  }
   return storage.destroySession(session);
 }
 

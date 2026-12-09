@@ -475,6 +475,7 @@ export function repositoryContract(
         phone: "+64211234567",
         role: "worker",
         lang: "zh-CN",
+        sessionVersion: 0,
         createdAt: saved.createdAt,
       });
       expect(await repo.getUser(saved.id)).toEqual(saved);
@@ -528,6 +529,28 @@ export function repositoryContract(
       await expect(
         repo.updateUserLang("missing", lang),
       ).rejects.toThrow(/not found/);
+    });
+
+    it("bumpSessionVersion 原子自增会话版本号：新用户为 0，两次（含并发）后为 2；用户不存在时静默无操作", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "worker",
+      });
+      expect(saved.sessionVersion).toBe(0);
+
+      await repo.bumpSessionVersion(saved.id);
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(1);
+
+      // 并发两次自增都要落：不许先读后写丢一次（ADR 0005）。
+      await Promise.all([
+        repo.bumpSessionVersion(saved.id),
+        repo.bumpSessionVersion(saved.id),
+      ]);
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(3);
+
+      // 不存在的用户：静默无操作，也不影响别人。
+      await expect(repo.bumpSessionVersion("missing")).resolves.toBeUndefined();
+      expect((await repo.getUser(saved.id))!.sessionVersion).toBe(3);
     });
 
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {

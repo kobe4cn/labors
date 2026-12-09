@@ -21,6 +21,7 @@ function evidenceSubmittedAt(submittedAt: Date): Assignment {
       submittedAt,
     },
     variations: [],
+    rejections: [],
   };
 }
 

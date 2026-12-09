@@ -25,8 +25,9 @@ async function loadSessionServer() {
   return await import("./session.server");
 }
 
-// createdAt 由仓库记录创建时刻，断言以 createUser 的返回值为准。
-const WORKER: Omit<User, "createdAt"> = {
+// createdAt 由仓库记录创建时刻，sessionVersion 从 0 起由仓库递增，
+// 断言以 createUser 的返回值为准。
+const WORKER: Omit<User, "createdAt" | "sessionVersion"> = {
   id: "worker-1",
   phone: "+64210000002",
   role: "worker",
@@ -44,6 +45,7 @@ afterEach(() => {
 describe("登录会话 cookie", () => {
   it("commitLogin 写出 labors_session：HttpOnly、SameSite=Lax、30 天 maxAge，开发环境不带 Secure", async () => {
     const { commitLogin } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
 
     const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
 
@@ -94,6 +96,7 @@ describe("登录会话 cookie", () => {
     vi.stubEnv("PROD", true);
     vi.stubEnv("SESSION_SECRET", "test-secret");
     const { commitLogin } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
 
     const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
 
@@ -277,5 +280,86 @@ describe("会话过期（服务端检查 exp）", () => {
     await expect(
       getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
     ).resolves.toBeUndefined();
+  });
+
+  it("有 exp 但没有 sv（版本号之前的旧格式）的 cookie 同样解析为 undefined", async () => {
+    const { getCurrentUser } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+
+    // 造一个写了 userId 和 exp、但没写 sv 的旧格式会话。
+    const storage = createCookieSessionStorage({
+      cookie: {
+        name: "labors_session",
+        httpOnly: true,
+        sameSite: "lax",
+        path: "/",
+        maxAge: 30 * 24 * 60 * 60,
+        secrets: ["labors-dev-session-secret"],
+      },
+    });
+    const session = await storage.getSession();
+    session.set("userId", "worker-1");
+    session.set("exp", Math.floor(Date.now() / 1000) + 60);
+    const setCookie = await storage.commitSession(session);
+
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toBeUndefined();
+  });
+});
+
+describe("会话版本号（退出后服务端作废会话，#113）", () => {
+  it("destroySession 后带退出前 cookie 的 getCurrentUser 解析为 undefined（cookie 未到期也作废）", async () => {
+    const { commitLogin, destroySession, getCurrentUser } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+    const setCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    await destroySession(
+      new Request("http://x/logout", { headers: { Cookie: setCookie } }),
+    );
+
+    // cookie 本身没到 exp、签名也有效，但版本号已被退出加 1，当未登录。
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
+    ).resolves.toBeUndefined();
+  });
+
+  it("退出后重新登录拿到新 cookie，又能解析出用户", async () => {
+    const { commitLogin, destroySession, getCurrentUser } = await loadSessionServer();
+    const saved = await state.repo!.createUser({ ...WORKER });
+    const oldCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    await destroySession(
+      new Request("http://x/logout", { headers: { Cookie: oldCookie } }),
+    );
+    const newCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+
+    // 重登录的 cookie 带加 1 后的版本号，与用户表一致，重新有效。
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: newCookie } })),
+    ).resolves.toEqual({ ...saved, sessionVersion: 1 });
+  });
+
+  it("destroySession 只作废该用户的会话，另一个用户不受影响", async () => {
+    const { commitLogin, destroySession, getCurrentUser } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+    const other = await state.repo!.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
+    const workerCookie = await commitLogin(new Request("http://x/login"), "worker-1");
+    const otherCookie = await commitLogin(new Request("http://x/login"), "worker-2");
+
+    await destroySession(
+      new Request("http://x/logout", { headers: { Cookie: workerCookie } }),
+    );
+
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: workerCookie } })),
+    ).resolves.toBeUndefined();
+    await expect(
+      getCurrentUser(new Request("http://x/", { headers: { Cookie: otherCookie } })),
+    ).resolves.toEqual(other);
   });
 });

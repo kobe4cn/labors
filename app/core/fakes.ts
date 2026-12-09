@@ -306,6 +306,7 @@ export class InMemoryRepository implements Repository {
       phone: input.phone,
       role: input.role,
       ...(input.lang === undefined ? {} : { lang: input.lang }),
+      sessionVersion: 0,
       createdAt: new Date(),
     };
     this.users.set(id, copyUser(saved));
@@ -328,6 +329,13 @@ export class InMemoryRepository implements Repository {
       throw new Error(`updateUserLang: user ${id} not found`);
     }
     this.users.set(id, copyUser({ ...user, lang }));
+  }
+
+  async bumpSessionVersion(id: string): Promise<void> {
+    // 全程同步：连续两次调用各加 1，与 PG 的原子自增语义一致。
+    const user = this.users.get(id);
+    if (user === undefined) return;
+    this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
   }
 
   async saveOtpChallenge(

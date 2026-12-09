@@ -20,30 +20,35 @@ const requester: User = {
   id: "r1",
   phone: "+64210000001",
   role: "requester",
+  sessionVersion: 0,
   createdAt: NOW,
 };
 const worker: User = {
   id: "w1",
   phone: "+64210000002",
   role: "worker",
+  sessionVersion: 0,
   createdAt: NOW,
 };
 const otherRequester: User = {
   id: "r2",
   phone: "+64210000003",
   role: "requester",
+  sessionVersion: 0,
   createdAt: NOW,
 };
 const otherWorker: User = {
   id: "w2",
   phone: "+64210000004",
   role: "worker",
+  sessionVersion: 0,
   createdAt: NOW,
 };
 const operator: User = {
   id: "op1",
   phone: "+64210000005",
   role: "operator",
+  sessionVersion: 0,
   createdAt: NOW,
 };
 
