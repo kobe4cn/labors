@@ -6,29 +6,71 @@ import {
   Outlet,
   Scripts,
   ScrollRestoration,
+  useLocation,
   useRouteLoaderData,
 } from "react-router";
 
 import type { Route } from "./+types/root";
 import { DEV_USERS, getDevSession } from "./dev-session.server";
 import { SUPPORTED_LANGS, t, userNameKey, type Lang } from "./i18n";
+import { getLang } from "./i18n/lang.server";
+import { Button } from "./ui/button";
 // Inter 自托管（沙箱和国内网络都连不上 Google Fonts），字体族名为 "Inter Variable"。
 import "@fontsource-variable/inter";
 import "./app.css";
 
 export async function loader({ request }: Route.LoaderArgs) {
-  const { user, lang } = await getDevSession(request);
-  // 切换器只在开发环境出现；生产构建下不带开发用户（#5 决定 4）。
+  const { user } = await getDevSession(request);
   return {
-    lang,
+    // 界面语言来自用户偏好 / lang cookie（#76），不再依赖开发会话。
+    lang: await getLang(request),
+    // 用户切换器只在开发环境出现；生产构建下不带开发用户（#5 决定 4）。
     devUser: import.meta.env.PROD ? null : user,
     devUsers: import.meta.env.PROD ? [] : DEV_USERS,
   };
 }
 
+// 语言切换器条（#76）：POST 到 /lang 保存偏好（已登录写 users.lang，未登录
+// 写 lang cookie），跳回当前页。生产环境也显示，不依赖开发会话；角色页面
+// 做出顶栏入口（MASTER.md 第 4 节）前的全局过渡方案。可点元素 ≥ 44px（#52）。
+function LanguageSwitcher({ lang }: { lang: Lang }) {
+  const { pathname, search } = useLocation();
+  return (
+    <Form
+      method="post"
+      action="/lang"
+      className="flex items-center justify-end gap-3 bg-muted px-4 py-1.5"
+    >
+      <input type="hidden" name="redirectTo" value={`${pathname}${search}`} />
+      <label
+        htmlFor="lang"
+        className="text-sm text-muted-foreground"
+      >
+        {t(lang, "common.switcher.lang")}
+      </label>
+      <select
+        id="lang"
+        name="lang"
+        defaultValue={lang}
+        className="min-h-11 cursor-pointer rounded-control border border-input bg-card px-3 text-sm text-foreground"
+      >
+        {SUPPORTED_LANGS.map((supported) => (
+          <option key={supported} value={supported}>
+            {t(lang, `common.lang.${supported}`)}
+          </option>
+        ))}
+      </select>
+      <Button type="submit" variant="secondary">
+        {t(lang, "common.switcher.submit")}
+      </Button>
+    </Form>
+  );
+}
+
 // 开发切换器条：页面最上方 36px 深色细条（preview.html 的 .devbar）。
-// 用户 + 语言，POST 到 /dev/session 后由 cookie 记住。
-// 仅是开发工具，不是登录，也不受「可点元素 ≥ 44px」约束（#5 决定 4、#52 决定）。
+// 只剩用户切换（语言已拆到 LanguageSwitcher，#76），POST 到 /dev/session
+// 后由 cookie 记住。仅是开发工具，不是登录，也不受「可点元素 ≥ 44px」
+// 约束（#5 决定 4、#52 决定）。
 function DevSwitcher({
   lang,
   devUser,
@@ -60,19 +102,6 @@ function DevSwitcher({
           </option>
         ))}
       </select>
-      <label htmlFor="dev-lang">{t(lang, "common.switcher.lang")}</label>
-      <select
-        id="dev-lang"
-        name="lang"
-        defaultValue={lang}
-        className="rounded-md border border-white/20 bg-white/10 px-2 py-1"
-      >
-        {SUPPORTED_LANGS.map((supported) => (
-          <option key={supported} value={supported}>
-            {t(lang, `common.lang.${supported}`)}
-          </option>
-        ))}
-      </select>
       <button
         type="submit"
         className="rounded-md border border-white/20 bg-white/10 px-3 py-1 hover:bg-white/20"
@@ -97,6 +126,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <Links />
       </head>
       <body>
+        {/* 语言切换不依赖开发会话，生产环境也显示（#76）。 */}
+        <LanguageSwitcher lang={lang} />
         {import.meta.env.DEV && root?.devUser && (
           <DevSwitcher
             lang={lang}

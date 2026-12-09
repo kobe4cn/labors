@@ -2,12 +2,14 @@
 // 图标、表单、金额与这一片的 Timeline、PageHeader、EmptyState、Alert、DataTable、
 // 确认 Dialog），供开发时对照 MASTER.md 与 preview.html 检查视觉。
 // 只在开发环境可见：loader 第一行 requireDev()，生产构建下 404（#5 决定 4）。
+// 语言取自 getLang（用户偏好 / lang cookie，#76），不再读开发会话。
 // 文案全部走字典；示例金额是任意展示值（Service Fee 费率未定，ADR 0004）。
 import { useState } from "react";
 import type { Route } from "./+types/dev.ui";
 
-import { getDevSession, requireDev } from "../dev-session.server";
+import { requireDev } from "../dev-guard.server";
 import { t } from "../i18n";
+import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
@@ -79,8 +81,7 @@ const SHOW_ICONS = [
 export async function loader({ request }: Route.LoaderArgs) {
   requireDev();
 
-  const { lang } = await getDevSession(request);
-  return { lang };
+  return { lang: await getLang(request) };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {

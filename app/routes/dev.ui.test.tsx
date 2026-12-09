@@ -1,5 +1,6 @@
-// /dev/ui 展示页测试：loader 随会话返回语言、生产构建 404（#5 决定 4）、
-// 中英文渲染都来自字典（含 8 个状态徽章、Requester/Worker 两版价格拆分）。
+// /dev/ui 展示页测试：loader 的语言改从 getLang（用户偏好 / lang cookie，
+// #76）取、生产构建 404（#5 决定 4）、中英文渲染都来自字典（含 8 个状态
+// 徽章、Requester/Worker 两版价格拆分）。
 // 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -7,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/dev.ui";
 
 import DevUi, { loader, meta } from "./dev.ui";
-import { serializeDevSession } from "../dev-session.server";
+import { serializeLangCookie } from "../i18n/lang.server";
 
 function requestWithCookie(cookie?: string): Route.LoaderArgs {
   return {
@@ -24,11 +25,8 @@ afterEach(() => {
 });
 
 describe("dev/ui loader", () => {
-  it("语言随会话返回", async () => {
-    const cookie = await serializeDevSession({
-      userId: "requester-1",
-      lang: "zh-CN",
-    });
+  it("语言随 lang cookie 返回", async () => {
+    const cookie = await serializeLangCookie("zh-CN");
     const data = await loader(requestWithCookie(cookie));
 
     expect(data.lang).toBe("zh-CN");
@@ -160,10 +158,7 @@ describe("dev/ui 渲染", () => {
   });
 
   it("中文：状态、价格、表单文案都来自中文字典", async () => {
-    const cookie = await serializeDevSession({
-      userId: "worker-1",
-      lang: "zh-CN",
-    });
+    const cookie = await serializeLangCookie("zh-CN");
     const html = await renderPage(cookie);
 
     expect(html).toContain("UI 组件");
@@ -180,10 +175,7 @@ describe("dev/ui 渲染", () => {
   });
 
   it("中文：新区块（布局 / 时间线 / 数据表 / 对话框）文案都来自中文字典", async () => {
-    const cookie = await serializeDevSession({
-      userId: "worker-1",
-      lang: "zh-CN",
-    });
+    const cookie = await serializeLangCookie("zh-CN");
     const html = await renderPage(cookie);
 
     expect(html).toContain("布局");
@@ -229,10 +221,7 @@ describe("dev/ui 渲染", () => {
   });
 
   it("中文：三套外壳的导航、权限与示例文案都来自中文字典", async () => {
-    const cookie = await serializeDevSession({
-      userId: "worker-1",
-      lang: "zh-CN",
-    });
+    const cookie = await serializeLangCookie("zh-CN");
     const html = await renderPage(cookie);
 
     expect(html).toContain("应用外壳");

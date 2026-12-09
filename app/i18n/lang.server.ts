@@ -1,0 +1,44 @@
+// 界面语言的服务端来源与写入口（#76 的决定）：已登录读用户偏好 users.lang
+// （换浏览器登录仍生效），未登录读 lang cookie；都没有回落默认英文。
+// 写入在 /lang 的 action（app/routes/lang.tsx）。
+// cookie 对象不在模块顶层定 secure：路由模块在 npm run build 时会被静态
+// 执行，顶层定死会把构建时的环境固定下来，改为 serialize 时传（同
+// app/auth/session.server.ts 的惰性原则）。
+import { createCookie } from "react-router";
+
+import { getCurrentUser } from "../auth/session.server";
+import { isProduction } from "../env.server";
+import { resolveLang, type Lang } from "./index";
+
+/** 语言偏好的有效期：一年（跟会话无关，未登录期间也要记住）。 */
+const LANG_MAX_AGE_S = 365 * 24 * 60 * 60;
+
+const langCookie = createCookie("lang", {
+  httpOnly: true,
+  sameSite: "lax",
+  path: "/",
+  maxAge: LANG_MAX_AGE_S,
+});
+
+/** 读请求里的 lang cookie；没有 cookie 时 undefined，非法值经 resolveLang 回落。 */
+async function readLangCookie(request: Request): Promise<Lang | undefined> {
+  const value: unknown = await langCookie.parse(request.headers.get("Cookie"));
+  return typeof value === "string" ? resolveLang(value) : undefined;
+}
+
+/**
+ * 当前请求的界面语言：已登录用户的偏好优先于 cookie，都没有时默认英文。
+ * 注意：会读会话 cookie 与用户记录，生产缺 SESSION_SECRET 时会抛错（预期行为）。
+ */
+export async function getLang(request: Request): Promise<Lang> {
+  const user = await getCurrentUser(request);
+  if (user?.lang !== undefined) {
+    return user.lang;
+  }
+  return (await readLangCookie(request)) ?? "en";
+}
+
+/** 写 lang cookie（/lang 的 action 用），返回 Set-Cookie 头的值。 */
+export async function serializeLangCookie(lang: Lang): Promise<string> {
+  return langCookie.serialize(lang, { secure: isProduction() });
+}
