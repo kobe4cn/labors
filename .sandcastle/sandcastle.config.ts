@@ -73,10 +73,8 @@ export default defineProject({
     /^app\/(http|env)\.server\.ts$/,
     // 钱：账本、金额、状态机（Acceptance / 打回 / Dispute）、应付
     /^app\/core\/(ledger|money|marketplace|acceptance|payable)\.ts$/,
-    // 页面：截图要给人看过再合并
-    /^app\/(routes|ui)\//,
-    /^app\/root\.tsx$/,
-    /^app\/app\.css$/,
+    // 页面不在这里：浏览器验收全部通过（无 ❌/⚠、截图未过期、review browser-check 为 done）就自动合并，
+    // 不通过时流水线照样留 PR。合并后截图补给人过目。碰到上面登录、钱、迁移、依赖的仍留 PR。
   ],
 
   // 几张票会同时往末尾追加的索引文件（CHANGELOG、测试目录……），列在这里的不算「改同一个文件」，可以并行。
