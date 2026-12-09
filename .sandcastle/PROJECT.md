@@ -56,6 +56,8 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **新增环境变量**写进 `.env.example`，并注明生产环境是否必填。
 - **验证要覆盖生产模式**：动了认证、会话、CSRF、环境判断的票，除了单元测试，还要用 `npm run build` 后 `NODE_ENV=production npx react-router-serve ./build/server/index.js` 起服务，带 `Host`、`X-Forwarded-Proto: https`、`Origin: https://<host>` 等反向代理场景下的请求头，用 curl 验证正常请求能通过、跨站请求被拒，并把命令和结果写进 PR。
 
+这一节里能机器检查的条目由 `npm run smoke:prod`（gate 与 CI 的最后一步）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；有数据库时 ConsoleSmsSender 生产抛错），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
+
 ## 领域与文档
 
 - 动手前读 `GLOSSARY.md`，再读和改动相关的 ADR（`docs/adr/0001`–`0005`，没有索引文件，按文件名挑）。注意 ADR 0002 的 Retention 部分已被 ADR 0004 取代。
