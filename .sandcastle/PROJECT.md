@@ -25,6 +25,8 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 框架是 Vitest，没有单独的 `vitest.config.*`，沿用 `vite.config.ts`。测试文件分布在 `app/` 各模块旁；PostgreSQL 用例的共用夹具（`describePg`、`pgTestUrl`、`truncateAll`）在 `app/db/test-db.ts`。
 - 测试文件与被测模块放在同一目录，命名 `<模块>.test.ts(x)`（门槛按 `*.test.*` / `*.spec.*` 识别测试文件）。
 - 业务规则（金额拆分、状态流转等）先抽成 `app/` 下的纯函数再测，不要只靠页面测试覆盖。
+- 处理不可信输入的票（跳转地址、手机号、语言、照片 ref、文件名、金额……），准备阶段就在验收标准里逐条列出要挡的输入类别和预期结果，至少包括：控制字符（TAB/LF/CR/NUL 等 C0 和 DEL）、反斜杠、`//` 开头、全角或其他非 ASCII 的近形字符（全角斜杠等）、空串、超长串、非字符串。实现时对这些类别逐条写测试；共用的恶意输入用例集建好后（见「安全与部署约定」）直接复用它。
+- 安全检查的测试要「去掉检查就变红」：只测正常输入、或只测框架本身会挡的输入，不算覆盖。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
 
 ## 编码规范
@@ -48,6 +50,9 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **改状态的 POST 要校验同源**：登录、登出以及之后所有会写数据、发短信、动钱的 action，开头用共用的同源检查（比 Origin，没有 Origin 时比 Referer，与 `APP_ORIGIN` 对照），跨站返回 403，且不能产生副作用（不发短信、不写或清 cookie、不写库）。不要以为 SameSite=Lax 能挡住跨站 POST 的副作用。
 - **判断生产环境只用 `isProduction()`**（`import.meta.env.PROD` 或 `NODE_ENV=production`，调用时再读，不在模块加载时读）。不要各处自己写 `process.env.NODE_ENV === ...`。
 - **生产环境缺配置就失败**：密钥（如 `SESSION_SECRET`）、`APP_ORIGIN`、外部服务凭据在生产环境缺失或等于开发回退值时直接抛错，不能静默回退。开发用的替身（打印短信的 ConsoleSmsSender、fake 存储等）在生产环境调用时要抛错，不能把验证码、个人信息打进日志。
+- **安全检查自己负责，不靠框架兜底**：我们自己的校验放行、只是被框架或运行时碰巧挡下（例如 React Router 的 redirect 拒绝外站、Headers.set 拒绝非法字符），算没挡住，按阻断处理。
+- **恶意输入不能造成 5xx 加副作用**：先校验完所有输入，再做有副作用的操作（用掉验证码、写库、发短信、动钱）。恶意输入导致 5xx，并且已经产生了副作用，按阻断处理。审核时对每个发现都写清：失败时用户那边会看到什么、留下了什么副作用。
+- **同一种校验全仓只有一份**：跳转地址统一用 `app/auth/session.server.ts` 的 `safeRedirectTo`，不要在路由里另写；其他不可信输入的校验同理，放在共用模块里。
 - **新增环境变量**写进 `.env.example`，并注明生产环境是否必填。
 - **验证要覆盖生产模式**：动了认证、会话、CSRF、环境判断的票，除了单元测试，还要用 `npm run build` 后 `NODE_ENV=production npx react-router-serve ./build/server/index.js` 起服务，带 `Host`、`X-Forwarded-Proto: https`、`Origin: https://<host>` 等反向代理场景下的请求头，用 curl 验证正常请求能通过、跨站请求被拒，并把命令和结果写进 PR。
 
