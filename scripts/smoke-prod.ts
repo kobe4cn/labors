@@ -322,7 +322,21 @@ async function main(): Promise<void> {
       normal.hasLogged("短信服务商尚未接入"),
       normal.log(),
     );
+    check(
+      "生产 500 响应体渲染错误页文案，不含内部报错文案与堆栈（#154）",
+      login.body.includes("Something went wrong") &&
+        !login.body.includes("短信服务商尚未接入") &&
+        !login.body.includes("    at "),
+      `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
+    );
   } else {
+    check(
+      "生产 500 响应体渲染错误页文案，不含内部报错文案与堆栈（#154）",
+      login.body.includes("Something went wrong") &&
+        !login.body.includes("DATABASE_URL") &&
+        !login.body.includes("    at "),
+      `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
+    );
     console.log("  （本环境没有 DATABASE_URL：跳过 500 与短信日志两条细化断言，本次 500 来自「未设置 DATABASE_URL」）");
   }
 

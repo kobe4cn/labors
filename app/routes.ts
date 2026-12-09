@@ -20,4 +20,8 @@ export default [
     route("requester/jobs", "routes/requester.jobs.tsx"),
     route("requester/jobs/:jobId", "routes/requester.jobs.$jobId.tsx"),
   ]),
+  // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
+  // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root
+  // ErrorBoundary 出正式错误页（app/routes/not-found.tsx）。
+  route("*", "routes/not-found.tsx"),
 ] satisfies RouteConfig;

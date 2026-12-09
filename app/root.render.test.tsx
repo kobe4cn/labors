@@ -1,0 +1,173 @@
+// 全局 ErrorBoundary 渲染测试（#154）：403 / 404 / 其余 4xx（405 等）/
+// 500 四类正式错误页，文案来自字典（en / zh-CN），root loader 数据取不到时
+// 回落英文；开发模式
+// 显示堆栈、生产模式不泄露 error.message 与 stack。写法照
+// app/routes/requester.jobs.render.test.tsx（createRoutesStub + hydrationData）。
+// root.tsx import 了 lang.server 等 server 模块，直接加载即可（参照 dev.ui.test.tsx）。
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub, UNSAFE_ErrorResponseImpl } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import App, { ErrorBoundary } from "./root";
+import type { Lang } from "./i18n";
+
+/** 渲染 root 的 ErrorBoundary；lang 省略时模拟 root loader 自己失败（拿不到语言）。 */
+function renderBoundary(error: unknown, lang?: Lang): string {
+  const Stub = createRoutesStub([
+    { id: "root", path: "/", Component: App, ErrorBoundary },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/"]}
+      hydrationData={{
+        ...(lang ? { loaderData: { root: { lang } } } : {}),
+        errors: { root: error },
+      }}
+    />,
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("ErrorBoundary：403 / 404 / 500 三类文案（en）", () => {
+  it("403：没有权限文案、状态码与回首页链接", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(403, "", null),
+      "en",
+    );
+
+    // renderToStaticMarkup 会把撇号转义成 &#x27;。
+    expect(html).toContain("You don&#x27;t have access to this page");
+    expect(html).toContain("403");
+    // 回首页入口本票先链 /。
+    expect(html).toContain('href="/"');
+    expect(html).toContain("Back to home");
+  });
+
+  it("404：页面不存在文案与状态码", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(404, "", null),
+      "en",
+    );
+
+    expect(html).toContain("Page not found");
+    expect(html).toContain("404");
+    expect(html).toContain('href="/"');
+  });
+
+  it("500：出错文案与状态码（ErrorResponse 没有文字也不取 statusText）", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(500, "Internal Server Error", null),
+      "en",
+    );
+
+    expect(html).toContain("Something went wrong");
+    expect(html).toContain("500");
+    // 文案只用字典，不透传 statusText。
+    expect(html).not.toContain("Internal Server Error");
+  });
+
+  it("未知错误（非 ErrorResponse）按 500 显示", () => {
+    const html = renderBoundary(new Error("boom"), "en");
+
+    expect(html).toContain("Something went wrong");
+    expect(html).toContain("500");
+  });
+});
+
+describe("ErrorBoundary：404 以外的 4xx（405 等）通用文案", () => {
+  it("405：英文通用文案与状态码，不透传 statusText", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(405, "Method Not Allowed", null),
+      "en",
+    );
+
+    expect(html).toContain("Can&#x27;t process this request");
+    expect(html).toContain("405");
+    expect(html).toContain('href="/"');
+    expect(html).not.toContain("Method Not Allowed");
+  });
+
+  it("405：中文通用文案与状态码", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(405, "", null),
+      "zh-CN",
+    );
+
+    expect(html).toContain("无法处理这个请求");
+    expect(html).toContain("405");
+    expect(html).toContain("回到首页");
+  });
+
+  it("502 仍归 500 一类（服务端问题）", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(502, "", null),
+      "en",
+    );
+
+    expect(html).toContain("Something went wrong");
+    expect(html).toContain("502");
+  });
+});
+
+describe("ErrorBoundary：zh-CN 文案", () => {
+  it("403：没有权限文案与回到首页", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(403, "", null),
+      "zh-CN",
+    );
+
+    expect(html).toContain("没有权限访问这个页面");
+    expect(html).toContain("403");
+    expect(html).toContain("回到首页");
+  });
+
+  it("404：页面不存在文案", () => {
+    const html = renderBoundary(
+      new UNSAFE_ErrorResponseImpl(404, "", null),
+      "zh-CN",
+    );
+
+    expect(html).toContain("页面不存在");
+    expect(html).toContain("404");
+  });
+
+  it("500：出错文案", () => {
+    const html = renderBoundary(new Error("boom"), "zh-CN");
+
+    expect(html).toContain("出错了");
+    expect(html).toContain("请稍后再试");
+    expect(html).toContain("500");
+  });
+});
+
+describe("ErrorBoundary：root loader 数据取不到时回落英文", () => {
+  it("没有 root loaderData 的 404 显示英文文案", () => {
+    const html = renderBoundary(new UNSAFE_ErrorResponseImpl(404, "", null));
+
+    expect(html).toContain("Page not found");
+    expect(html).not.toContain("页面不存在");
+  });
+});
+
+describe("ErrorBoundary：生产模式不泄露错误详情", () => {
+  const secret = new Error("secret-detail");
+
+  it("开发模式显示堆栈（import.meta.env.DEV）", () => {
+    const html = renderBoundary(secret, "en");
+
+    expect(html).toContain("secret-detail");
+    expect(html).toContain("    at ");
+  });
+
+  it("生产模式（DEV=false）不显示 error.message 与堆栈", () => {
+    vi.stubEnv("DEV", false);
+    const html = renderBoundary(secret, "en");
+
+    expect(html).toContain("Something went wrong");
+    expect(html).not.toContain("secret-detail");
+    expect(html).not.toContain("    at ");
+  });
+});
