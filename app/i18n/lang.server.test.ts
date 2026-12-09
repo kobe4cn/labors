@@ -1,0 +1,112 @@
+// getLang 的语言来源契约（#76）：已登录用用户偏好（users.lang，换浏览器
+// 登录仍生效），未登录用 lang cookie，都没有回落默认英文。走公开的
+// getLang / serializeLangCookie 接口，不连 PostgreSQL——repository.server
+// 换成内存 fake（写法同 app/routes/login.test.ts）。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { InMemoryRepository } from "../core/fakes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+async function loadModules() {
+  vi.resetModules();
+  const { getLang, serializeLangCookie } = await import("./lang.server");
+  const { commitLogin } = await import("../auth/session.server");
+  return { getLang, serializeLangCookie, commitLogin };
+}
+
+// 框架的 cookie 值是 base64(JSON) 编码（react-router createCookie 的默认
+// 行为），cookie 头统一用 serializeLangCookie 构造，不手写字面量。
+async function langCookieHeader(lang: "en" | "zh-CN"): Promise<string> {
+  const { serializeLangCookie } = await loadModules();
+  return serializeLangCookie(lang);
+}
+
+function requestWithCookie(cookie?: string): Request {
+  return new Request("http://x/", {
+    headers: cookie === undefined ? {} : { Cookie: cookie },
+  });
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+});
+
+describe("getLang：语言来源优先级", () => {
+  it("已登录且用户偏好 zh-CN：优先于 lang=en 的 cookie", async () => {
+    const { getLang, commitLogin } = await loadModules();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      lang: "zh-CN",
+    });
+    const session = await commitLogin(requestWithCookie(), saved.id);
+
+    const lang = await getLang(
+      requestWithCookie(`${await langCookieHeader("en")}; ${session}`),
+    );
+
+    expect(lang).toBe("zh-CN");
+  });
+
+  it("已登录但用户没存偏好：用 lang cookie", async () => {
+    const { getLang, commitLogin } = await loadModules();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(requestWithCookie(), saved.id);
+
+    const lang = await getLang(
+      requestWithCookie(`${await langCookieHeader("zh-CN")}; ${session}`),
+    );
+
+    expect(lang).toBe("zh-CN");
+  });
+
+  it("未登录：用 lang cookie", async () => {
+    const { getLang } = await loadModules();
+
+    expect(
+      await getLang(requestWithCookie(await langCookieHeader("zh-CN"))),
+    ).toBe("zh-CN");
+  });
+
+  it("未登录且没有 cookie：默认 en", async () => {
+    const { getLang } = await loadModules();
+
+    expect(await getLang(requestWithCookie())).toBe("en");
+  });
+
+  it("cookie 值不受支持：回落 en", async () => {
+    const { getLang } = await loadModules();
+
+    expect(await getLang(requestWithCookie("lang=oops"))).toBe("en");
+  });
+});
+
+describe("serializeLangCookie", () => {
+  it("写入 HttpOnly / SameSite=Lax / 一年 Max-Age，getLang 能读回", async () => {
+    const { getLang, serializeLangCookie } = await loadModules();
+    const setCookie = await serializeLangCookie("zh-CN");
+
+    expect(setCookie).toContain("lang=");
+    expect(setCookie).toContain("HttpOnly");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(setCookie).toContain("Max-Age=31536000");
+
+    expect(await getLang(requestWithCookie(setCookie))).toBe("zh-CN");
+  });
+});

@@ -4,7 +4,6 @@ import {
   DEV_USERS,
   devSessionCookie,
   getDevSession,
-  requireDev,
   serializeDevSession,
 } from "./dev-session.server";
 
@@ -65,25 +64,5 @@ describe("dev session cookie", () => {
 
     expect(session.user.id).toBe("requester-1");
     expect(session.lang).toBe("en");
-  });
-});
-
-describe("requireDev", () => {
-  it("生产构建下抛出 status 404", () => {
-    vi.stubEnv("PROD", true);
-
-    let caught: unknown;
-    try {
-      requireDev();
-    } catch (error) {
-      caught = error;
-    }
-
-    expect(caught).not.toBeUndefined();
-    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
-  });
-
-  it("开发构建下不抛出", () => {
-    expect(() => requireDev()).not.toThrow();
   });
 });

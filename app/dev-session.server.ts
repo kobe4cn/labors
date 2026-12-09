@@ -1,7 +1,9 @@
 // 开发环境的会话工具：预置用户 + 界面语言，存一个 cookie。
 // 只是开发工具，不是登录，也不做任何权限判断（依据 #5 决定 4；
 // 生产构建下 /dev/* 由 requireDev 返回 404）。
-import { createCookie, data } from "react-router";
+// 界面语言已改存用户偏好 / lang cookie（#76），这个模块留给 /dev 的
+// 用户切换用，#77 计划删除。
+import { createCookie } from "react-router";
 
 import { resolveLang, type Lang } from "./i18n";
 
@@ -56,9 +58,7 @@ export async function serializeDevSession(value: {
   return devSessionCookie.serialize({ userId: value.userId, lang: value.lang });
 }
 
-// 生产构建下 /dev/* 一律 404（#5 决定 4）。抛出的 data 会被框架渲染成 404。
-export function requireDev(): void {
-  if (import.meta.env.PROD) {
-    throw data(null, { status: 404 });
-  }
-}
+// 生产保护已拆到独立模块（#76），这里 re-export 保持 dev.tsx /
+// dev.session.tsx / photos.tsx 的 import 不变；#77 删本模块时改从
+// dev-guard.server 直接引入。
+export { requireDev } from "./dev-guard.server";

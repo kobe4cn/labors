@@ -1,0 +1,179 @@
+// /lang 的 action 契约（#76）：切换界面语言——已登录写 users.lang（换浏览器
+// 登录仍生效），未登录只写 lang cookie；跳回 redirectTo 只放行站内路径；
+// 跨站 POST 403、不写库不写 cookie。走公开的表单接口，不连 PostgreSQL——
+// repository.server 换成内存 fake（写法同 app/routes/login.test.ts）。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/lang";
+import { InMemoryRepository } from "../core/fakes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+async function loadRoute() {
+  vi.resetModules();
+  const lang = await import("./lang");
+  const { commitLogin } = await import("../auth/session.server");
+  return { lang, commitLogin };
+}
+
+function postForm(
+  body: URLSearchParams,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request("http://x/lang", { method: "POST", body, headers }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+});
+
+describe("/lang action：保存语言偏好", () => {
+  it("未登录 POST：302 跳回 redirectTo，写 lang cookie，不动库", async () => {
+    const { lang } = await loadRoute();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+
+    const response = (await lang.action(
+      postForm(
+        new URLSearchParams({ lang: "zh-CN", redirectTo: "/login" }),
+      ),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/login");
+    const setCookie = response.headers.get("Set-Cookie")!;
+    expect(setCookie).toContain("lang=");
+    expect(setCookie).toContain("HttpOnly");
+    // 未登录不碰用户记录。
+    expect((await state.repo!.getUser(saved.id))?.lang).toBeUndefined();
+  });
+
+  it("已登录 POST：写 users.lang，也写 lang cookie", async () => {
+    const { lang, commitLogin } = await loadRoute();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(new Request("http://x/"), saved.id);
+
+    const response = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: "/" }), {
+        Cookie: session,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getUser(saved.id))?.lang).toBe("zh-CN");
+    expect(response.headers.get("Set-Cookie")).toContain("lang=");
+  });
+
+  it("不受支持的 lang 值：回落 en", async () => {
+    const { lang } = await loadRoute();
+
+    const response = (await lang.action(
+      postForm(new URLSearchParams({ lang: "fr", redirectTo: "/" })),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(
+      (await state.repo!.getUser("worker-1"))?.lang,
+    ).toBeUndefined();
+    // 回落的 en 也会写进 cookie。
+    const setCookie = response.headers.get("Set-Cookie")!;
+    const { getLang } = await import("../i18n/lang.server");
+    expect(await getLang(new Request("http://x/", {
+      headers: { Cookie: setCookie },
+    }))).toBe("en");
+  });
+});
+
+describe("/lang action：redirectTo 只放行站内路径", () => {
+  it.each([
+    ["//evil.com", "/"],
+    ["/\\evil.com", "/"],
+    ["https://evil.com", "/"],
+    ["", "/"],
+  ])("redirectTo=%j 回落 /", async (submitted, expected) => {
+    const { lang } = await loadRoute();
+
+    const response = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: submitted })),
+    )) as Response;
+
+    expect(response.headers.get("Location")).toBe(expected);
+  });
+
+  it("站内路径带 search 原样保留", async () => {
+    const { lang } = await loadRoute();
+
+    const response = (await lang.action(
+      postForm(
+        new URLSearchParams({ lang: "zh-CN", redirectTo: "/login?step=code" }),
+      ),
+    )) as Response;
+
+    expect(response.headers.get("Location")).toBe("/login?step=code");
+  });
+});
+
+describe("/lang action：跨站防护", () => {
+  it("跨站 Origin：403，没有 Set-Cookie，也不写库", async () => {
+    const { lang, commitLogin } = await loadRoute();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(new Request("http://x/"), saved.id);
+
+    const rejected = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: "/" }), {
+        Cookie: session,
+        Origin: "https://evil.example",
+      }),
+    )) as Response;
+
+    expect(rejected.status).toBe(403);
+    expect(rejected.headers.get("Set-Cookie")).toBeNull();
+    expect((await state.repo!.getUser(saved.id))?.lang).toBeUndefined();
+  });
+
+  it("同站 Origin 照常：302 写 cookie 写库", async () => {
+    const { lang, commitLogin } = await loadRoute();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(new Request("http://x/"), saved.id);
+
+    const allowed = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-CN", redirectTo: "/" }), {
+        Cookie: session,
+        Origin: "http://x",
+      }),
+    )) as Response;
+
+    expect(allowed.status).toBe(302);
+    expect((await state.repo!.getUser(saved.id))?.lang).toBe("zh-CN");
+    expect(allowed.headers.get("Set-Cookie")).toContain("lang=");
+  });
+});
