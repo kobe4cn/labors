@@ -11,7 +11,7 @@ export default defineProject({
   // 试跑期：只开 PR 不合并、一次一张。按 docs/onboarding-checklist.zh-CN.md 走完前几张票再打开自动合并、调高并行数。
   autoMerge: false,
   // 同时实现几张票：受测试依赖的服务（连接数）与机器负载限制
-  maxParallel: 1,
+  maxParallel: 3,
   runPolicy: {
     // 限制模式：配了的运行策略落实不了就拒绝启动；删掉这行即兼容模式
     mode: "enforce",
