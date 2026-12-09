@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   CODE_TTL_MS,
@@ -9,6 +10,10 @@ import {
   maskPhone,
   normalizePhone,
 } from "./otp";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 describe("normalizePhone", () => {
   it("去掉空格后返回原样合法的 E.164 号码", () => {
@@ -63,6 +68,27 @@ describe("hashCode", () => {
       hashCode("+6493456789", "123456"),
     );
     expect(hashCode("+64211234567", "123456")).not.toContain("123456");
+  });
+
+  it("密钥不同时同一手机号和验证码的哈希不同（HMAC 从 SESSION_SECRET 派生）", () => {
+    vi.stubEnv("SESSION_SECRET", "secret-a");
+    const withA = hashCode("+64211234567", "123456");
+    vi.stubEnv("SESSION_SECRET", "secret-b");
+    const withB = hashCode("+64211234567", "123456");
+    expect(withA).not.toBe(withB);
+  });
+
+  it("哈希不等于 sha256(phone:code)：没有服务器密钥算不出来", () => {
+    vi.stubEnv("SESSION_SECRET", "secret-a");
+    expect(hashCode("+64211234567", "123456")).not.toBe(
+      createHash("sha256").update("+64211234567:123456").digest("hex"),
+    );
+  });
+
+  it("生产环境缺 SESSION_SECRET 时抛错", () => {
+    vi.stubEnv("PROD", true);
+    vi.stubEnv("SESSION_SECRET", undefined);
+    expect(() => hashCode("+64211234567", "123456")).toThrow("SESSION_SECRET");
   });
 });
 
