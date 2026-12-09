@@ -1,0 +1,26 @@
+import { defineConfig, devices } from "@playwright/test";
+
+// e2e 的 Playwright 配套（#194）。服务不在这里起：临时库、生产构建、
+// react-router-serve 都由 e2e/run.ts 编排，本配置只描述「对着一个已就绪
+// 的服务跑 e2e/ 下的场景」。baseURL 由 run.ts 通过 E2E_BASE_URL 注入
+// （http://localhost:<port>：session cookie 带 Secure，Chromium 只对
+// localhost 放宽，不能用 127.0.0.1）。workers 固定 1：场景共享同一个
+// 临时库，主链路按步骤串行（describe.serial），并发跑会互相踩数据。
+export default defineConfig({
+  testDir: "e2e",
+  outputDir: "test-results",
+  fullyParallel: false,
+  workers: 1,
+  reporter: [["list"]],
+  use: {
+    baseURL: process.env.E2E_BASE_URL,
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
+  },
+  projects: [
+    {
+      name: "Desktop Chrome",
+      use: { ...devices["Desktop Chrome"] },
+    },
+  ],
+});

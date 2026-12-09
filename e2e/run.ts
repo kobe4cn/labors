@@ -1,0 +1,342 @@
+// e2e 编排（#194）：npm run e2e 一条命令完成——建临时 PostgreSQL 库 → 迁移
+// → seed → 生产构建 → 起 react-router-serve → 跑 e2e/ 下的 Playwright 场景
+// → 清理（停服务、DROP 临时库、删临时照片目录），失败也要清理且退出码
+// 不为 0。
+//
+// 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
+// loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
+// 显式给值（S3 给空串，即本地磁盘照片存储）——下游模块只在变量为
+// undefined 时才回落读 .env，显式给值后一条都不会触发。
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client, Pool } from "pg";
+
+import { runMigrations } from "../app/db/migrate";
+import { seed } from "../app/db/seed";
+import { PostgresRepository } from "../app/db/postgres-repository";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 拿一个当前空闲的 TCP 端口（listen(0) 后关掉再复用；竞态窗口极小）。 */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.on("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const address = probe.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+/** 跑一个子命令并收集输出，退出码 0 算成功。 */
+function run(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ ok: boolean; code: number; output: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: ROOT,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    if (child.stdout) {
+      child.stdout.on("data", (chunk: Buffer) => {
+        output += chunk;
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk: Buffer) => {
+        output += chunk;
+      });
+    }
+    child.on("error", (error) =>
+      resolve({ ok: false, code: 1, output: `${output}${String(error)}` }),
+    );
+    child.on("exit", (code) =>
+      resolve({ ok: code === 0, code: code ?? 1, output }),
+    );
+  });
+}
+
+/** 跑一个子命令并实时透传输出（Playwright 要在终端上看到进度）。 */
+function runInherit(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      cwd: ROOT,
+      env,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    child.on("error", (error) => {
+      console.error(String(error));
+      resolve(1);
+    });
+    child.on("exit", (code) => resolve(code ?? 1));
+  });
+}
+
+/** GET / 有任何响应（含 500）就算服务起来了；连接失败返回 false 继续轮询。 */
+function ping(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const req = httpRequest(
+      { host: "127.0.0.1", port, path: "/", method: "GET", timeout: 2000 },
+      (res) => {
+        res.resume();
+        res.on("close", () => resolve(true));
+      },
+    );
+    // destroy 必须带 Error，否则不触发 error 事件，这次轮询会永远挂住。
+    req.on("timeout", () => req.destroy(new Error(`GET / ${port} 2 秒没响应`)));
+    req.on("error", () => resolve(false));
+    req.end();
+  });
+}
+
+/** 一个 react-router-serve 生产服务：捕获日志、等就绪、保证能关掉。 */
+class ProdServer {
+  private readonly child: ChildProcess;
+  private output = "";
+  private exited = false;
+
+  private constructor(child: ChildProcess) {
+    this.child = child;
+    if (child.stdout) {
+      child.stdout.on("data", (chunk: Buffer) => {
+        this.output += chunk;
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk: Buffer) => {
+        this.output += chunk;
+      });
+    }
+    child.on("exit", () => {
+      this.exited = true;
+    });
+  }
+
+  static async start(
+    name: string,
+    port: number,
+    env: NodeJS.ProcessEnv,
+  ): Promise<ProdServer> {
+    const child = spawn(
+      process.execPath,
+      [
+        join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs"),
+        "./build/server/index.js",
+      ],
+      { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const server = new ProdServer(child);
+    for (let i = 0; i < 120; i++) {
+      if (server.exited) {
+        throw new Error(`${name} 启动后立即退出，服务端日志：\n${server.output}`);
+      }
+      if (await ping(port)) {
+        return server;
+      }
+      await sleep(250);
+    }
+    throw new Error(`${name} 30 秒内未就绪，服务端日志：\n${server.output}`);
+  }
+
+  log(): string {
+    return this.output.trim() || "(没有输出)";
+  }
+
+  async stop(): Promise<void> {
+    if (this.exited) {
+      return;
+    }
+    const exited = new Promise<void>((resolve) => {
+      this.child.once("exit", () => resolve());
+    });
+    this.child.kill("SIGTERM");
+    const graceful = await Promise.race([
+      exited.then(() => true),
+      sleep(5000).then(() => false),
+    ]);
+    if (!graceful) {
+      this.child.kill("SIGKILL");
+      await exited;
+    }
+  }
+}
+
+/** 换掉连接串里的库名，其余（凭据、host、参数）原样保留。 */
+function withDatabase(url: string, database: string): string {
+  const parsed = new URL(url);
+  parsed.pathname = `/${database}`;
+  return parsed.toString();
+}
+
+/** 判断是否为指定错误码的 pg 错误（写法同 postgres-repository.ts）。 */
+function isPgErrorCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
+/**
+ * 复用库模式（E2E_REUSE_DB=1，角色没有 CREATEDB 时）：清空 public 下全部
+ * 表。不能 import app/db/test-db.ts——它在顶层 import 了 vitest。
+ * 表名来自服务端 catalog（都是我们自己的迁移建的 ASCII 标识符），拼进
+ * TRUNCATE 前仍加引号。
+ */
+async function truncateAllTables(pool: Pool): Promise<void> {
+  const { rows } = await pool.query<{ tablename: string }>(
+    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
+  );
+  if (rows.length === 0) {
+    return;
+  }
+  const tables = rows.map((row) => `"${row.tablename}"`).join(", ");
+  await pool.query(`TRUNCATE TABLE ${tables} RESTART IDENTITY CASCADE`);
+}
+
+async function main(): Promise<number> {
+  // 连接串只从环境变量来：本地 .env 一律不读。
+  const adminUrl = process.env.E2E_DATABASE_URL ?? process.env.DATABASE_URL;
+  if (!adminUrl) {
+    console.error("缺少数据库连接串：设置 E2E_DATABASE_URL 或 DATABASE_URL");
+    return 1;
+  }
+
+  // 尝试建临时库；沙箱角色没有 CREATEDB（42501）时，仅在 E2E_REUSE_DB=1
+  // 下退回直接用当前库并清空（#190 的决定：门槛环境每票独立库，清空安全）。
+  const dbName = `labors_e2e_${randomBytes(4).toString("hex")}`;
+  const admin = new Client({ connectionString: adminUrl });
+  await admin.connect();
+  let databaseUrl: string;
+  let createdDb: string | undefined;
+  try {
+    await admin.query(`CREATE DATABASE ${dbName}`);
+    databaseUrl = withDatabase(adminUrl, dbName);
+    createdDb = dbName;
+    console.log(`已建临时库：${dbName}`);
+  } catch (error) {
+    if (isPgErrorCode(error, "42501") && process.env.E2E_REUSE_DB === "1") {
+      databaseUrl = adminUrl;
+      console.log("没有 CREATEDB 权限且 E2E_REUSE_DB=1：复用当前库，先清空全部表");
+    } else {
+      throw error;
+    }
+  } finally {
+    await admin.end();
+  }
+
+  const pool = new Pool({ connectionString: databaseUrl });
+  const photoDir = await mkdtemp(join(tmpdir(), "labors-e2e-photos-"));
+  const port = await freePort();
+  // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
+  // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。
+  const appOrigin = `http://localhost:${port}`;
+  // 随机密钥：不能等于 secret.server.ts 的开发回退值（生产会拒绝）。
+  const sessionSecret = randomBytes(24).toString("hex");
+  let server: ProdServer | undefined;
+  let exitCode = 1;
+
+  try {
+    if (!createdDb) {
+      await truncateAllTables(pool);
+      console.log("已清空复用库的全部表");
+    }
+    await runMigrations(pool);
+    await seed(new PostgresRepository(pool));
+    console.log("迁移与 seed 完成");
+    // 编排进程的连接到此为止：后续查询都走服务进程与测试进程自己的池，
+    // 也让 finally 里的 DROP 不被本进程的连接挡住。
+    await pool.end();
+
+    const build = await run("npm", ["run", "build"], {
+      ...process.env,
+      APP_ORIGIN: appOrigin,
+      S3_ENDPOINT: "",
+      S3_BUCKET: "",
+      S3_ACCESS_KEY_ID: "",
+      S3_SECRET_ACCESS_KEY: "",
+      S3_REGION: "",
+    });
+    if (!build.ok) {
+      console.error(build.output);
+      throw new Error("npm run build 失败");
+    }
+    console.log(`生产构建完成（APP_ORIGIN=${appOrigin}）`);
+
+    server = await ProdServer.start("labors-e2e", port, {
+      ...process.env,
+      NODE_ENV: "production",
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      APP_ORIGIN: appOrigin,
+      SESSION_SECRET: sessionSecret,
+      DATABASE_URL: databaseUrl,
+      PHOTO_DIR: photoDir,
+      S3_ENDPOINT: "",
+      S3_BUCKET: "",
+      S3_ACCESS_KEY_ID: "",
+      S3_SECRET_ACCESS_KEY: "",
+      S3_REGION: "",
+    });
+    console.log(`生产服务就绪：${appOrigin}`);
+
+    // 测试进程要拿同一套 SESSION_SECRET / DATABASE_URL / PHOTO_DIR：
+    // SESSION_SECRET 在 import app/auth/* 之前就必须就位，验证码哈希才与
+    // 服务端一致。
+    exitCode = await runInherit(
+      "npx",
+      ["playwright", "test", ...process.argv.slice(2)],
+      {
+        ...process.env,
+        E2E_BASE_URL: appOrigin,
+        SESSION_SECRET: sessionSecret,
+        DATABASE_URL: databaseUrl,
+        PHOTO_DIR: photoDir,
+      },
+    );
+    return exitCode;
+  } finally {
+    await server?.stop();
+    await pool.end().catch(() => {});
+    if (createdDb) {
+      const drop = new Client({ connectionString: adminUrl });
+      try {
+        await drop.connect();
+        // WITH (FORCE)：万一还有残留连接（比如服务进程刚退出没释放）也能删。
+        await drop.query(`DROP DATABASE ${createdDb} WITH (FORCE)`);
+        console.log(`已删除临时库：${createdDb}`);
+      } catch (error) {
+        console.error(`清理临时库失败：${String(error)}`);
+      } finally {
+        await drop.end().catch(() => {});
+      }
+    }
+    await rm(photoDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+main()
+  .then((code) => process.exit(code))
+  .catch((error: unknown) => {
+    console.error(error);
+    process.exit(1);
+  });

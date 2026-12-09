@@ -13,7 +13,8 @@
     "db:seed": "tsx app/db/seed-cli.ts",
     "db:seed-demo": "tsx app/db/seed-demo-cli.ts",
     "smoke:prod": "tsx scripts/smoke-prod.ts",
-    "test:mutation": "stryker run"
+    "test:mutation": "stryker run",
+    "e2e": "tsx e2e/run.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1187.0",
@@ -28,6 +29,7 @@
     "react-router": "^8.5.3"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.0-alpha-2026-10-30",
     "@react-router/dev": "^8.5.3",
     "@stryker-mutator/core": "^10.1.1",
     "@stryker-mutator/vitest-runner": "^10.1.1",

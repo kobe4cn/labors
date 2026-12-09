@@ -25,3 +25,7 @@
 # Stryker 变异测试的沙箱副本与报告，不提交
 /.stryker-tmp/
 /reports/
+
+# Playwright e2e 的产物（trace、失败截图、HTML 报告），不提交
+/test-results/
+/playwright-report/
