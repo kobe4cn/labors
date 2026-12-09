@@ -80,3 +80,32 @@ describe("自托管 Inter", () => {
     expect(rootTsx).not.toMatch(/#[0-9a-fA-F]{6}\b/);
   });
 });
+
+describe("根布局占满视口（#150）", () => {
+  it("viewport meta 含 viewport-fit=cover（TabBar 的 iOS 安全区内边距才能生效）", () => {
+    expect(rootTsx).toMatch(
+      /<meta\s+name="viewport"\s+content="[^"]*viewport-fit=cover/,
+    );
+  });
+
+  it("body 占满动态视口高度并纵向 flex", () => {
+    const bodyTag = rootTsx.match(/<body[^>]*>/)?.[0] ?? "";
+    const classes =
+      bodyTag.match(/className="([^"]*)"/)?.[1].split(/\s+/) ?? [];
+    expect(classes).toContain("flex");
+    expect(classes).toContain("h-dvh");
+    expect(classes).toContain("flex-col");
+  });
+
+  it("页面内容在占满剩余高度、可单独滚动的包裹层里", () => {
+    // 包裹 {children} 的 div：外壳的 h-full 落在「视口减语言条」的高度上。
+    const wrapper =
+      rootTsx.match(/<div className="([^"]*)">\s*\{children\}/)?.[1] ?? "";
+    const classes = wrapper.split(/\s+/);
+    expect(classes).toContain("flex");
+    expect(classes).toContain("min-h-0");
+    expect(classes).toContain("flex-1");
+    expect(classes).toContain("flex-col");
+    expect(classes).toContain("overflow-y-auto");
+  });
+});

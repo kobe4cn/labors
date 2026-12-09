@@ -85,6 +85,23 @@ describe("RequesterShell responsive", () => {
     expect(renderShell()).toContain("max-w-[1200px]");
   });
 
+  it("外壳占满剩余视口：外层 h-full flex-col、main 单独滚动、TabBar 在 main 之后贴底（150）", () => {
+    const html = renderShell();
+    // 外层高度来自根布局的内容包裹层（视口减语言条），不能自己写死 dvh。
+    const outer = html.match(/^<div class="([^"]*)"/)?.[1] ?? "";
+    expect(outer.split(/\s+/)).toEqual(
+      expect.arrayContaining(["flex", "h-full", "flex-col"]),
+    );
+    const main = html.match(/<main class="([^"]*)"/)?.[1] ?? "";
+    expect(main.split(/\s+/)).toEqual(
+      expect.arrayContaining(["min-h-0", "flex-1", "overflow-y-auto"]),
+    );
+    // 底部标签栏排在内容区之后，才会贴在视口最底部。
+    expect(html.indexOf('aria-label="Requester mobile navigation"')).toBeGreaterThan(
+      html.indexOf("</main>"),
+    );
+  });
+
   it("postJobTo 有值时顶栏「发布工单」渲染为链接（仍是 primary、手机隐藏）", () => {
     // 链接变体走 react-router 的 Link，需要 router 上下文（createRoutesStub 提供）。
     const Stub = createRoutesStub([
