@@ -1,0 +1,250 @@
+// 按角色收口的命令门面（#75）：操作者 id 一律取自会话用户（调用方传不
+// 进来），角色不符抛 data(null, {status:403})（与 requireRole 一致）。
+// Marketplace 用内存 fake 组装，夹具写法同 app/core/marketplace.test.ts。
+import { describe, expect, it } from "vitest";
+
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeTranslator,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../core/fakes";
+import { createMarketplace, type Marketplace } from "../core/marketplace";
+import type { User, UserRole } from "../core/ports";
+import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+function setup() {
+  const repo = new InMemoryRepository();
+  const marketplace = createMarketplace({
+    clock: new FakeClock(NOW),
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier: new FakeNotifier(),
+    translator: new FakeTranslator(),
+    photos: new InMemoryPhotoStore(),
+    serviceFeePolicy: () => 0,
+  });
+  return { repo, marketplace };
+}
+
+// 会话里的三个用户；id 与 npm run db:seed 的种子账号一致。
+const USERS: Record<UserRole, User> = {
+  requester: {
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+    createdAt: NOW,
+  },
+  worker: {
+    id: "worker-1",
+    phone: "+64210000002",
+    role: "worker",
+    createdAt: NOW,
+  },
+  operator: {
+    id: "operator-1",
+    phone: "+64210000003",
+    role: "operator",
+    createdAt: NOW,
+  },
+};
+
+function validTimeWindow() {
+  return {
+    start: new Date("2026-12-09T08:00:00.000Z"),
+    end: new Date("2026-12-09T12:00:00.000Z"),
+  };
+}
+
+function publishInput(): PublishJobCommand {
+  return {
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price: 10_000,
+    timeWindow: validTimeWindow(),
+  };
+}
+
+/** 角色不符时应抛 data(null, {status:403})（断言写法同 dev-session.server.test）。 */
+async function expectForbidden(label: string, call: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await call();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught, label).not.toBeUndefined();
+  expect((caught as { init?: ResponseInit }).init?.status, label).toBe(403);
+}
+
+/** 用底层 Marketplace 直接发布一个 Job，供 403 用例当靶子。 */
+async function openJob(marketplace: Marketplace) {
+  return marketplace.publishJob({
+    requesterId: "requester-1",
+    ...publishInput(),
+  });
+}
+
+// 角色 × 命令矩阵：每个命令列出不得调用的角色，逐格断言 403。
+// deny 在进 Marketplace 之前发生，参数随便给也到不了底层。
+const FORBIDDEN_CELLS: Array<{
+  command: keyof Commands;
+  roles: UserRole[];
+  call: (commands: Commands) => Promise<unknown>;
+}> = [
+  { command: "publishJob", roles: ["worker", "operator"], call: (c) => c.publishJob(publishInput()) },
+  { command: "accept", roles: ["worker", "operator"], call: (c) => c.accept("assignment-1") },
+  { command: "grab", roles: ["requester", "operator"], call: (c) => c.grab("job-1") },
+  {
+    command: "checkIn",
+    roles: ["requester", "operator"],
+    call: (c) => c.checkIn("assignment-1", { beforePhoto: "x" }),
+  },
+  {
+    command: "submitCompletionEvidence",
+    roles: ["requester", "operator"],
+    call: (c) =>
+      c.submitCompletionEvidence("assignment-1", {
+        photos: ["x"],
+        note: { text: "done", lang: "en" },
+      }),
+  },
+  { command: "runPayout", roles: ["requester", "worker"], call: (c) => c.runPayout() },
+  { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
+  { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
+  { command: "getLedger", roles: ["requester", "worker"], call: (c) => c.getLedger() },
+];
+
+describe("命令门面的角色收口", () => {
+  it("角色 × 命令逐格断言：不属该角色的命令一律 403", async () => {
+    const { marketplace } = setup();
+
+    for (const { command, roles, call } of FORBIDDEN_CELLS) {
+      for (const role of roles) {
+        const commands = commandsFor(USERS[role], marketplace);
+        await expectForbidden(
+          `${role} 调 ${command} 应被拒`,
+          () => call(commands),
+        );
+      }
+    }
+  });
+
+  it("publishJob、accept：Requester 自己能走到底（发布 → 验收）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const otherJob = await openJob(marketplace);
+
+    const ownJob = await requester.publishJob(publishInput());
+    expect(ownJob.status).toBe("open");
+    const assignment = await marketplace.grab("worker-1", ownJob.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    const accepted = await requester.accept(assignment.id);
+    expect(accepted.status).toBe("accepted");
+    expect(otherJob.status).toBe("open");
+  });
+
+  it("grab、checkIn、submitCompletionEvidence：Worker 自己能走到底", async () => {
+    const { marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace);
+
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.workerId).toBe("worker-1");
+    const checkedIn = await worker.checkIn(assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    const submitted = await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    expect(submitted.status).toBe("evidenceSubmitted");
+  });
+
+  it("runPayout、advanceToNow、listPayouts、getLedger：Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
+    const { marketplace } = setup();
+    const operator = commandsFor(USERS.operator, marketplace);
+
+    await expect(operator.advanceToNow()).resolves.toBeUndefined();
+    const payout = await operator.runPayout();
+    expect(payout.operatorId).toBe("operator-1");
+    await expect(operator.listPayouts()).resolves.toHaveLength(1);
+    await expect(operator.getLedger()).resolves.toHaveLength(0);
+  });
+
+  it("getJob、listOpenJobs、getAssignment 所有登录用户都可调", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    const grabbed = await openJob(marketplace);
+    const assignment = await marketplace.grab("worker-1", grabbed.id);
+    const stillOpen = await openJob(marketplace);
+
+    for (const commands of [requester, worker, operator]) {
+      await expect(commands.getJob(grabbed.id)).resolves.toMatchObject({
+        id: grabbed.id,
+        status: "grabbed",
+      });
+      await expect(commands.listOpenJobs()).resolves.toMatchObject([
+        { id: stillOpen.id, status: "open" },
+      ]);
+      await expect(commands.getAssignment(assignment.id)).resolves.toMatchObject(
+        { id: assignment.id, workerId: "worker-1" },
+      );
+    }
+  });
+
+  it("publishJob 落库的 requesterId 是会话用户，忽略输入里夹带的值", async () => {
+    const { repo, marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    // 类型上 requesterId 不可传；运行时可能来自表单展开，模拟夹带别人的 id。
+    const smuggled = {
+      ...publishInput(),
+      requesterId: "requester-999",
+    } as unknown as PublishJobCommand;
+
+    const job = await requester.publishJob(smuggled);
+
+    expect(job.requesterId).toBe("requester-1");
+    await expect(repo.getJob(job.id)).resolves.toMatchObject({
+      requesterId: "requester-1",
+    });
+  });
+
+  it("正常路径全程走门面：发布 → Grab → Check-in → 交证 → 验收 → Payout", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+
+    const job = await requester.publishJob(publishInput());
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    const accepted = await requester.accept(assignment.id);
+    expect(accepted.status).toBe("accepted");
+
+    const payout = await operator.runPayout();
+    expect(payout.operatorId).toBe("operator-1");
+    expect(payout.lines).toMatchObject([
+      { workerId: "worker-1", amount: 10_000 },
+    ]);
+  });
+});

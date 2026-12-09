@@ -105,7 +105,11 @@ describe("/login action：老号码登录", () => {
         postForm<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE })),
       ),
     );
-    expect(requested.data).toEqual({ step: "code", phone: WORKER_PHONE });
+    expect(requested.data).toEqual({
+      step: "code",
+      phone: WORKER_PHONE,
+      redirectTo: "/",
+    });
 
     const verified = (await login.action(
       postForm<LoginRoute.ActionArgs>(
@@ -147,6 +151,7 @@ describe("/login action：老号码登录", () => {
     expect(verified.data).toEqual({
       step: "code",
       phone: WORKER_PHONE,
+      redirectTo: "/",
       error: "wrong_code",
     });
   });
@@ -160,7 +165,11 @@ describe("/login action：老号码登录", () => {
       ),
     );
     expect(invalid.init!.status).toBe(400);
-    expect(invalid.data).toEqual({ step: "phone", error: "invalid_phone" });
+    expect(invalid.data).toEqual({
+      step: "phone",
+      redirectTo: "/",
+      error: "invalid_phone",
+    });
 
     await login.action(
       postForm<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE })),
@@ -171,7 +180,11 @@ describe("/login action：老号码登录", () => {
       ),
     );
     expect(resend.init!.status).toBe(400);
-    expect(resend.data).toEqual({ step: "phone", error: "too_soon" });
+    expect(resend.data).toEqual({
+      step: "phone",
+      redirectTo: "/",
+      error: "too_soon",
+    });
   });
 });
 
@@ -190,7 +203,7 @@ describe("/login action：新号码注册", () => {
       ),
     );
     expect(noRole.init!.status).toBe(400);
-    expect(noRole.data).toEqual({ step: "role", phone, code });
+    expect(noRole.data).toEqual({ step: "role", phone, code, redirectTo: "/" });
 
     const withRole = (await login.action(
       postForm<LoginRoute.ActionArgs>(
@@ -205,6 +218,120 @@ describe("/login action：新号码注册", () => {
     const user = await getCurrentUser(request);
     expect(user?.role).toBe("requester");
     expect(user?.phone).toBe("+64210000099");
+  });
+});
+
+describe("/login action：登录后回原页面（redirectTo）", () => {
+  it("验证码通过后 302 到表单携带的 redirectTo，并写会话 cookie", async () => {
+    const { login, getCurrentUser } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login?redirectTo=%2Fdev%2Fui",
+        new URLSearchParams({
+          intent: "request",
+          phone: WORKER_PHONE,
+          redirectTo: "/dev/ui",
+        }),
+      ),
+    );
+
+    const verified = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login?redirectTo=%2Fdev%2Fui",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+          redirectTo: "/dev/ui",
+        }),
+      ),
+    )) as Response;
+
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("Location")).toBe("/dev/ui");
+    const setCookie = verified.headers.get("Set-Cookie")!;
+    expect(setCookie).toContain("labors_session=");
+    const user = await getCurrentUser(
+      new Request("http://x/", { headers: { Cookie: setCookie } }),
+    );
+    expect(user?.id).toBe("worker-1");
+  });
+
+  it("redirectTo 是外站 URL 时 302 落在 /", async () => {
+    const { login } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "request",
+          phone: WORKER_PHONE,
+          redirectTo: "https://example.com",
+        }),
+      ),
+    );
+
+    const verified = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+          redirectTo: "https://example.com",
+        }),
+      ),
+    )) as Response;
+
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("Location")).toBe("/");
+  });
+
+  it("redirectTo 斜杠间夹 TAB 时 302 落在 /，会话 cookie 照常写入", async () => {
+    const { login, getCurrentUser } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    // URL 解析剥掉 TAB 后 "/\t/evil.com" 等于 "//evil.com"（外站）。
+    const redirectTo = "/\t/evil.com";
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE, redirectTo }),
+      ),
+    );
+
+    const verified = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({
+          intent: "verify",
+          phone: WORKER_PHONE,
+          code: lastCode(state.sms!),
+          redirectTo,
+        }),
+      ),
+    )) as Response;
+
+    expect(verified.status).toBe(302);
+    expect(verified.headers.get("Location")).toBe("/");
+    const setCookie = verified.headers.get("Set-Cookie")!;
+    expect(setCookie).toContain("labors_session=");
+    const user = await getCurrentUser(
+      new Request("http://x/", { headers: { Cookie: setCookie } }),
+    );
+    expect(user?.id).toBe("worker-1");
   });
 });
 
@@ -237,7 +364,124 @@ describe("/login loader", () => {
     expect(response.headers.get("Location")).toBe("/");
   });
 
-  it("未登录访问返回 200", async () => {
+  it("已登录访问 /login?redirectTo= 跳回站内目标页", async () => {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    let caught: unknown;
+    try {
+      await login.loader({
+        request: new Request("http://x/login?redirectTo=%2Fdev%2Fui", {
+          headers: { Cookie: setCookie },
+        }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/dev/ui");
+  });
+
+  it("已登录访问 /login?redirectTo=<外站> 回落到 /", async () => {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    let caught: unknown;
+    try {
+      await login.loader({
+        request: new Request(
+          "http://x/login?redirectTo=" + encodeURIComponent("https://example.com"),
+          { headers: { Cookie: setCookie } },
+        ),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).headers.get("Location")).toBe("/");
+  });
+
+  it("已登录访问 /login?redirectTo=<斜杠间夹 TAB> 302 落在 /，不是 500", async () => {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    let caught: unknown;
+    try {
+      await login.loader({
+        // %2F%09%2F 解码是 "/\t/evil.com"：URL 解析剥掉 TAB 后是外站。
+        request: new Request("http://x/login?redirectTo=%2F%09%2Fevil.com", {
+          headers: { Cookie: setCookie },
+        }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+  });
+
+  it("已登录访问 /login?redirectTo=<点段规范化后成 //host> 302 落在 /", async () => {
+    const { login } = await loadRoutes();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const setCookie = await commitLogin(new Request("http://x/login"), saved.id);
+
+    let caught: unknown;
+    try {
+      await login.loader({
+        // 解码是 "/..//evil.com"：URL 解析规范化点段后是 "//evil.com"（外站）。
+        request: new Request("http://x/login?redirectTo=%2F..%2F%2Fevil.com", {
+          headers: { Cookie: setCookie },
+        }),
+        params: {},
+        context: {},
+      } as LoginRoute.LoaderArgs);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+  });
+
+  it("未登录访问返回 200，redirectTo 缺省回落 /", async () => {
     const { login } = await loadRoutes();
 
     const data = await login.loader({
@@ -246,7 +490,19 @@ describe("/login loader", () => {
       context: {},
     } as LoginRoute.LoaderArgs);
 
-    expect(data).toEqual({ lang: "en" });
+    expect(data).toEqual({ lang: "en", redirectTo: "/" });
+  });
+
+  it("未登录访问 /login?redirectTo= 时返回值带上站内目标", async () => {
+    const { login } = await loadRoutes();
+
+    const data = await login.loader({
+      request: new Request("http://x/login?redirectTo=%2Fdev%2Fui"),
+      params: {},
+      context: {},
+    } as LoginRoute.LoaderArgs);
+
+    expect(data).toEqual({ lang: "en", redirectTo: "/dev/ui" });
   });
 });
 
@@ -309,7 +565,11 @@ describe("跨站防护（Origin / Referer 校验）", () => {
         }),
       ),
     );
-    expect(requested.data).toEqual({ step: "code", phone: WORKER_PHONE });
+    expect(requested.data).toEqual({
+      step: "code",
+      phone: WORKER_PHONE,
+      redirectTo: "/",
+    });
     expect(state.sms!.sent).toHaveLength(1);
 
     const verified = (await login.action(
@@ -394,7 +654,11 @@ describe("反向代理后的 HTTPS 来源（APP_ORIGIN）", () => {
         postHttp<LoginRoute.ActionArgs>("/login", new URLSearchParams({ intent: "request", phone: WORKER_PHONE }), origin),
       ),
     );
-    expect(requested.data).toEqual({ step: "code", phone: WORKER_PHONE });
+    expect(requested.data).toEqual({
+      step: "code",
+      phone: WORKER_PHONE,
+      redirectTo: "/",
+    });
     expect(state.sms!.sent).toHaveLength(1);
 
     const verified = (await login.action(
