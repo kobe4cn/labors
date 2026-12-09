@@ -1,6 +1,7 @@
 import {
   ACCEPTANCE_WINDOW_MS,
   isAcceptanceDue,
+  isReminderDue,
   isReworkExpired,
   nextAfterRejection,
   validateRejection,
@@ -21,6 +22,7 @@ import type {
   PayoutLine,
   PhotoStore,
   Repository,
+  SmsSender,
   TimeWindow,
   Translator,
 } from "./ports";
@@ -49,15 +51,19 @@ export interface MarketplaceDeps {
   translator: Translator;
   photos: PhotoStore;
   /**
+   * 短信渠道：72 小时窗口剩 12 小时的验收提醒发给 Requester（#104）。
+   */
+  sms: SmsSender;
+  /**
    * Service Fee 费率文档未定义，Core 不写死：由调用方注入
    * （见 #5 的 sandcastle:decided 评论）。
    */
   serviceFeePolicy: (jobPrice: Cents) => Cents;
   /**
    * 注入的到期规则（Time Window 过期退款等），advanceToNow 按注册顺序
-   * 执行；规则由后续票加入。72 小时自动 Acceptance（autoAcceptDue）与
-   * 48 小时自动 Dispute（autoDisputeDue）是内置规则，不在这里注入
-   * （#99、#103）。
+   * 执行；规则由后续票加入。72 小时自动 Acceptance（autoAcceptDue）、
+   * 48 小时自动 Dispute（autoDisputeDue）与剩 12 小时验收提醒
+   * （remindDue）是内置规则，不在这里注入（#99、#103、#104）。
    */
   dueRules?: Array<(now: Date) => Promise<void>>;
 }
@@ -141,7 +147,8 @@ function ensureRejectable(
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
-  const { clock, repo, payments, notifier, photos, serviceFeePolicy } = deps;
+  const { clock, repo, payments, notifier, sms, photos, serviceFeePolicy } =
+    deps;
   const dueRules = deps.dueRules ?? [];
 
   /**
@@ -251,6 +258,53 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       await repo.transitionAssignment(
         { ...current, status: "disputed", disputedAt: now },
         { status: "rejected", rejections: current.rejections.length },
+      );
+    }
+  }
+
+  /**
+   * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
+   * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
+   * 的 Assignment 的 Requester 发一条短信，每次提交各发一次。
+   * 先发短信后记 reminderSentAt：transitionAssignment 返回 undefined
+   * 说明并发下已被别人推进（打回、重交等），跳过不抛错。先发后记意味
+   * 着短信已发出而条件更新失败（存储故障）时，下次推进会重发——提醒
+   * 按「至少一次」送达，可接受。
+   * 提醒是尽力送达：某一条 sendSms 抛错（渠道故障、拒收、限流）只跳过
+   * 这一条——不记 reminderSentAt，下次推进仍在窗口内就重试；绝不能让
+   * 整次 advanceToNow 抛错，否则会卡住其他提醒、注入的 dueRules
+   * （Time Window 过期退款等动钱的规则）和推进时间的保存。
+   */
+  async function remindDue(now: Date): Promise<void> {
+    for (const current of await repo.listAssignments()) {
+      const submittedAt = current.evidence?.submittedAt;
+      if (submittedAt === undefined || !isReminderDue(current, now)) {
+        continue;
+      }
+      const requester = await repo.getUser(current.requesterId);
+      // Requester 用户或手机号不存在：跳过，不抛错（不中断其他规则）
+      if (requester === undefined || requester.phone === "") {
+        continue;
+      }
+      // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
+      const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
+      try {
+        await sms.sendSms(
+          requester.phone,
+          `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+        );
+      } catch (error) {
+        // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
+        // 不打印 error.message：短信服务商的错误文本常带收件号码。
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
+        );
+        continue;
+      }
+      await repo.transitionAssignment(
+        { ...current, reminderSentAt: now },
+        { status: "evidenceSubmitted", rejections: current.rejections.length },
       );
     }
   }
@@ -389,6 +443,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `assignment ${assignmentId} is no longer ${current.status}`,
         );
       }
+      // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）
+      notifier.notify(
+        current.requesterId,
+        `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
+      );
       return next;
     },
 
@@ -500,10 +559,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             return;
           }
         }
-        // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute）在注入的
-        // dueRules 之前执行
+        // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute、剩 12
+        // 小时验收提醒）在注入的 dueRules 之前执行
         await autoAcceptDue(now);
         await autoDisputeDue(now);
+        await remindDue(now);
         for (const rule of dueRules) {
           await rule(now);
         }

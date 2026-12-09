@@ -7,6 +7,7 @@ import {
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
+  FakeSmsSender,
   FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
@@ -26,6 +27,7 @@ function setup() {
     notifier: new FakeNotifier(),
     translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
+    sms: new FakeSmsSender(),
     serviceFeePolicy: () => 0,
   });
   return { repo, marketplace };

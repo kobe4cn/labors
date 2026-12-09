@@ -20,6 +20,38 @@ export function isAcceptanceDue(assignment: Assignment, now: Date): boolean {
   return now.getTime() - submittedAt.getTime() >= ACCEPTANCE_WINDOW_MS;
 }
 
+/**
+ * 72 小时窗口剩 12 小时（距提交满 60 小时）时给 Requester 发验收提醒
+ * （#104，父票 #17 上 sandcastle:decided 第 2 条选 A）：每次提交各提醒
+ * 一次，一次推进直接越过 72 小时不补发。
+ */
+export const REMINDER_BEFORE_MS = 12 * 3600_000;
+
+/**
+ * 提醒判定：evidenceSubmitted、有 evidence、本次提交还没提醒过
+ * （reminderSentAt 为空或早于 submittedAt——Rework 重交用 {...current}
+ * 会把旧值带过来，必须和 submittedAt 比），且 now 落在
+ * [submittedAt + 60h, submittedAt + 72h) 内。保留 < 72h 上限后，
+ * 一次推进越过 72 小时时即使规则顺序变化也不会补发。
+ */
+export function isReminderDue(assignment: Assignment, now: Date): boolean {
+  if (assignment.status !== "evidenceSubmitted") {
+    return false;
+  }
+  const submittedAt = assignment.evidence?.submittedAt;
+  if (submittedAt === undefined) {
+    return false;
+  }
+  const remindedForThisSubmission =
+    assignment.reminderSentAt !== undefined &&
+    assignment.reminderSentAt.getTime() >= submittedAt.getTime();
+  if (remindedForThisSubmission) {
+    return false;
+  }
+  const dueAt = submittedAt.getTime() + ACCEPTANCE_WINDOW_MS;
+  return now.getTime() >= dueAt - REMINDER_BEFORE_MS && now.getTime() < dueAt;
+}
+
 /** 打回理由长度上限（UTF-16 码元数）；父票 #17 上 sandcastle:decided 的局部取舍。 */
 export const MAX_REJECTION_REASON_LENGTH = 500;
 
