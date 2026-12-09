@@ -32,7 +32,7 @@ function LanguageSwitcher({ lang }: { lang: Lang }) {
     <Form
       method="post"
       action="/lang"
-      className="flex items-center justify-end gap-3 bg-muted px-4 py-1.5"
+      className="flex flex-none items-center justify-end gap-3 bg-muted px-4 py-1.5"
     >
       <input type="hidden" name="redirectTo" value={`${pathname}${search}`} />
       <label
@@ -69,14 +69,22 @@ export function Layout({ children }: { children: React.ReactNode }) {
     <html lang={lang}>
       <head>
         <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1, viewport-fit=cover"
+        />
         <Meta />
         <Links />
       </head>
-      <body>
+      <body className="flex h-dvh flex-col">
         {/* 语言切换不依赖开发会话，生产环境也显示（#76）。 */}
         <LanguageSwitcher lang={lang} />
-        {children}
+        {/* 高度链（150）：body 占满动态视口、语言条 flex-none 固定高，
+            页面内容放进占满剩余高度的包裹层里单独滚动，外壳的 h-full 因此
+            落在「视口减语言条」上，底部 TabBar 贴视口底部。 */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          {children}
+        </div>
         <ScrollRestoration />
         <Scripts />
       </body>
