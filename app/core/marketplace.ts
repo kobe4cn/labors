@@ -294,10 +294,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
         );
       } catch (error) {
-        // 日志只写 job / assignment id，不写手机号（隐私红线）
-        const message = error instanceof Error ? error.message : String(error);
+        // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
+        // 不打印 error.message：短信服务商的错误文本常带收件号码。
+        const errorName = error instanceof Error ? error.name : typeof error;
         console.error(
-          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${message}`,
+          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
         );
         continue;
       }
