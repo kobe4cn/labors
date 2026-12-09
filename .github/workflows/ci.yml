@@ -47,3 +47,21 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm run smoke:prod
+
+  # Stryker 变异测试（只对 app/auth，见 stryker.config.mjs）。app/auth 的
+  # 测试都不用 PostgreSQL（PG 用例在 app/db，被 describePg 跳过也不影响
+  # 分数），所以不需要 PG service，也不设 DATABASE_URL。与 check 并行。
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: npm
+
+      - run: npm ci
+      - run: npm run test:mutation
