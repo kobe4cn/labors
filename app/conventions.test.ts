@@ -38,8 +38,10 @@ const DIRECT_JOB_READ =
 // 字面量里以简写键（{ job }、{ lang, job }）与显式 job: 键塞进整个 Job。
 // 简写只在花括号块里认：函数实参 requestorRows(id, jobs, ledger) 里的
 // jobs 不是下发整个 Job；块内 job.id / jobs.map 这类逐字段访问也放行。
+// 嵌套对象按层剥离后再检测，见 findJobShorthand。
 const JOB_WHOLE_SPREAD = /\.\.\.jobs?\b/;
 const BRACE_BLOCK = /\{[^{}]*\}/g;
+const PAREN_GROUP = /\([^(){}]*\)/g;
 const JOB_IN_BRACES = /[{,]\s*jobs?\s*(?:[,}:])/;
 
 function listSourceFiles(subdir: string): string[] {
@@ -51,6 +53,37 @@ function listSourceFiles(subdir: string): string[] {
 
 function readLines(file: string): string[] {
   return readFileSync(file, "utf8").split("\n");
+}
+
+// 在代码里找对象字面量中以 job / jobs 为键整体塞进 Job 的写法，返回命中片段。
+// 按层剥花括号：每轮先检测当前所有最内层块，再把它们收成不含花括号的占位符，
+// 直到没有花括号为止。这样外层对象检测时内层已收起，
+// { lang, job, labels: { a: 1 } } 这类套了一层对象的返回值也抓得到。
+// 每轮检测前还要把不含括号的实参表收成 __ARGS__：剥到外层时函数体本身
+// 也会成为最内层块，否则 f(id, jobs, ledger) 的实参会被误判成简写键。
+// 含花括号的实参表（json({ job })）要等里面的块先检测、收起后才剥。
+function collapseArgs(code: string): string {
+  let prev: string;
+  let next = code;
+  do {
+    prev = next;
+    next = prev.replace(PAREN_GROUP, "__ARGS__");
+  } while (next !== prev);
+  return next;
+}
+
+function findJobShorthand(code: string): string | undefined {
+  let rest = code;
+  for (;;) {
+    rest = collapseArgs(rest);
+    const blocks = [...rest.matchAll(BRACE_BLOCK)];
+    if (blocks.length === 0) return undefined;
+    for (const block of blocks) {
+      const found = block[0].match(JOB_IN_BRACES)?.[0];
+      if (found !== undefined) return found;
+    }
+    rest = rest.replace(BRACE_BLOCK, "__BLOCK__");
+  }
 }
 
 describe("代码约定：PROJECT.md「安全与部署约定」", () => {
@@ -125,9 +158,7 @@ describe("代码约定：PROJECT.md「安全与部署约定」", () => {
             `要下发哪些字段就逐个列（新字段未经 JOB_FIELD_ACCESS 分级时会原样下发）。`,
         );
       }
-      const shorthand = [...code.matchAll(BRACE_BLOCK)]
-        .map((block) => block[0].match(JOB_IN_BRACES)?.[0])
-        .find((found) => found !== undefined);
+      const shorthand = findJobShorthand(code);
       if (shorthand !== undefined) {
         violations.push(
           `${rel} — 对象字面量里出现「${shorthand}」` +
@@ -137,5 +168,18 @@ describe("代码约定：PROJECT.md「安全与部署约定」", () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it.each([
+    ["return { lang, job, labels: { a: 1 } }", true],
+    ["return {\n  job,\n  x: { y },\n}", true],
+    ["{ job: job }", true],
+    ["requestorRows(id, jobs, ledger)", false],
+    ["{ id: job.id, n: jobs.length }", false],
+    ["function loader() {\n  const rows = f(id, jobs, ledger);\n  return { rows };\n}", false],
+    ["return json({ job })", true],
+    ["function loader() {\n  return { rows: f(g(id), jobs) };\n}", false],
+  ])("整体展开 Job 的简写检测：%j → 违规 %s", (code, violates) => {
+    expect(findJobShorthand(code) !== undefined).toBe(violates);
   });
 });
