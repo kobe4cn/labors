@@ -1,4 +1,4 @@
-// 共用恶意输入用例集（#119）对 4 个不可信输入校验函数的接线验证：
+// 共用恶意输入用例集（#119）对 5 个不可信输入校验函数的接线验证：
 // 每个函数一个 describe、每个类别一个 it.each，断言「回落到安全值或
 // 校验失败」，不抛未处理异常、不原样放行。session.server 会连带 import
 // repository.server，这里照 app/auth/session.server.test.ts 的写法先
@@ -7,7 +7,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalizePhone } from "../auth/otp";
 import { InMemoryRepository } from "../core/fakes";
-import { isValidGstNumber, isValidNzbn } from "../core/organization";
+import {
+  isValidGstNumber,
+  isValidNzbn,
+  isValidOrganizationName,
+} from "../core/organization";
 import { resolveLang } from "../i18n";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import {
@@ -15,6 +19,7 @@ import {
   controlChars,
   emptyAndLong,
   fullWidthDigits,
+  invisibleAndBidi,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -94,6 +99,26 @@ describe("isValidGstNumber × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidGstNumber(value)).toBe(false);
+  });
+});
+
+describe("isValidOrganizationName × 恶意输入用例集", () => {
+  it.each(controlChars)("$label：一律返回 false", ({ value }) => {
+    expect(isValidOrganizationName(value)).toBe(false);
+  });
+
+  it.each(emptyAndLong)("$label：一律返回 false", ({ value }) => {
+    expect(isValidOrganizationName(value)).toBe(false);
+  });
+
+  // #249：名称必须拒 C0 / DEL 之外肉眼审查会漏的字符；U+FEFF 会被
+  // trim 当空白去掉，所以用例集里有一条放在名称开头（"\uFEFFAcme"）。
+  it.each(invisibleAndBidi)("$label：一律返回 false", ({ value }) => {
+    expect(isValidOrganizationName(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isValidOrganizationName(value)).toBe(false);
   });
 });
 

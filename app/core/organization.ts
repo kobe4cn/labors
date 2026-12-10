@@ -91,30 +91,80 @@ export class LastOrganizationAdminError extends Error {
   }
 }
 
+/** C0 控制字符与 DEL：trim 之后仍留在串里捣乱的字符（NUL 会被 PG 拒绝）。 */
+const C0_AND_DEL = /[\u0000-\u001f\u007f]/;
+/** C1 控制字符 U+0080–U+009F（#249）：trim 不认它，会原样存进单行文本。 */
+const C1_CONTROL = /[\u0080-\u009f]/;
+/** 双向控制符（#249）：覆盖 / isolate 方向，渲染顺序会骗过肉眼审查。 */
+const BIDI_CONTROL = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
+/** 零宽字符（#249）：不可见但参与匹配，能拼出肉眼分不出的同名。 */
+const ZERO_WIDTH = /[\u200b-\u200d\u2060\ufeff]/;
+
 /**
- * 校验 Organization 名称（外部输入）：非空、不超过上限、不含 C0 控制
- * 字符与 DEL——NUL 会被 PostgreSQL 拒绝、其余控制字符在单行文本里
- * 只会捣乱。名称是自由文本，非 ASCII（如毛利语长音）原样放行。
+ * Organization 名称的拒绝规则：命中第一条就返回错误信息，全部通过
+ * 返回 undefined。validateOrganizationName（register 用，抛错版）与
+ * isValidOrganizationName（布尔版）共用这一份——同一种校验全仓只有
+ * 一份。名称是自由文本：非 ASCII（毛利语长音、中文、成对代理的
+ * emoji）、斜杠、@、全角近形字符都合法放行，不做「只许 ASCII」一
+ * 类的限制。不可见字符（C1、双向、零宽）与单独代理字符在 trim 之
+ * 前的原串上查：trim 会把首尾的 U+FEFF 当空白去掉，trim 之后再查
+ * 就漏了开头的 BOM。每一类单独一条检查，去掉任一类，用例集里对
+ * 应的用例会变红（#249）。C0 与 DEL 维持在 trim 之后查（首尾的
+ * TAB 一类 trim 掉即算合法）；长度上限按 trim 之后的 UTF-16 码元
+ * 数算。
+ */
+function organizationNameRejection(v: unknown): string | undefined {
+  if (typeof v !== "string") {
+    return "organization name must be a string";
+  }
+  if (C1_CONTROL.test(v)) {
+    return "organization name must not contain C1 control characters";
+  }
+  if (BIDI_CONTROL.test(v)) {
+    return "organization name must not contain bidi control characters";
+  }
+  if (ZERO_WIDTH.test(v)) {
+    return "organization name must not contain zero-width characters";
+  }
+  // 单独的高 / 低代理字符（PG 会静默存成 U+FFFD）；成对的（emoji）合法。
+  if (!v.isWellFormed()) {
+    return "organization name must not contain lone surrogates";
+  }
+  const trimmed = v.trim();
+  if (trimmed.length === 0) {
+    return "organization name must not be empty";
+  }
+  if (trimmed.length > MAX_ORGANIZATION_NAME_LENGTH) {
+    return `organization name must not exceed ${MAX_ORGANIZATION_NAME_LENGTH} characters`;
+  }
+  if (C0_AND_DEL.test(trimmed)) {
+    return "organization name must not contain control characters";
+  }
+  return undefined;
+}
+
+/**
+ * Organization 名称是否合法（布尔版，#249）：与抛错版同一套规则，
+ * 类型谓词让调用方校验后直接收窄成 string，不用再断言。
+ */
+export function isValidOrganizationName(v: unknown): v is string {
+  return organizationNameRejection(v) === undefined;
+}
+
+/**
+ * 校验 Organization 名称（register 用）：非法时抛
+ * OrganizationValidationError（信息由共用规则给出，这里不做第二份
+ * 判断），合法时返回 trim 之后的名称。
  */
 function validateOrganizationName(v: unknown): string {
   if (typeof v !== "string") {
     throw new OrganizationValidationError("organization name must be a string");
   }
-  const trimmed = v.trim();
-  if (trimmed.length === 0) {
-    throw new OrganizationValidationError("organization name must not be empty");
+  const rejection = organizationNameRejection(v);
+  if (rejection !== undefined) {
+    throw new OrganizationValidationError(rejection);
   }
-  if (trimmed.length > MAX_ORGANIZATION_NAME_LENGTH) {
-    throw new OrganizationValidationError(
-      `organization name must not exceed ${MAX_ORGANIZATION_NAME_LENGTH} characters`,
-    );
-  }
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
-    throw new OrganizationValidationError(
-      "organization name must not contain control characters",
-    );
-  }
-  return trimmed;
+  return v.trim();
 }
 
 export interface OrganizationsDeps {
