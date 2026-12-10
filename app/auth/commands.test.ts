@@ -1,7 +1,10 @@
 // 按角色收口的命令门面（#75）：操作者 id 一律取自会话用户（调用方传不
 // 进来），角色不符抛 data(null, {status:403})（与 requireRole 一致）。
 // Marketplace 用内存 fake 组装，夹具写法同 app/core/marketplace.test.ts。
-import { describe, expect, it } from "vitest";
+// #250 的 PostgreSQL 用例也在本文件（指引指定）：非法 id 不冒成 PG
+// 原始错误。
+import { Pool } from "pg";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import {
   FakeClock,
@@ -12,7 +15,11 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
+import { runMigrations } from "../db/migrate";
+import { PostgresRepository } from "../db/postgres-repository";
+import { describePg, pgTestUrl, truncateAll } from "../db/test-db";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
+import { createOrganizations } from "../core/organization";
 import type { User, UserRole } from "../core/ports";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
@@ -20,17 +27,21 @@ const NOW = new Date("2026-12-08T08:00:00.000Z");
 
 function setup() {
   const repo = new InMemoryRepository();
+  const clock = new FakeClock(NOW);
+  const payments = new FakePaymentGateway();
   const marketplace = createMarketplace({
-    clock: new FakeClock(NOW),
+    clock,
     repo,
-    payments: new FakePaymentGateway(),
+    payments,
     notifier: new FakeNotifier(),
     translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     serviceFeePolicy: () => 0,
   });
-  return { repo, marketplace };
+  // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
+  const organizations = createOrganizations({ repo, clock });
+  return { repo, marketplace, payments, organizations };
 }
 
 // 会话里的三个用户；id 与 npm run db:seed 的种子账号一致。
@@ -91,8 +102,12 @@ function commandsAs(
   return commandsFor({ ...USERS[base], id }, marketplace);
 }
 
-/** 角色不符时应抛 data(null, {status:403})。 */
-async function expectForbidden(label: string, call: () => Promise<unknown>) {
+/** 命令层抛 data(null, {status}) 时断言具体状态码。 */
+async function expectStatus(
+  label: string,
+  status: number,
+  call: () => Promise<unknown>,
+) {
   let caught: unknown;
   try {
     await call();
@@ -100,7 +115,12 @@ async function expectForbidden(label: string, call: () => Promise<unknown>) {
     caught = error;
   }
   expect(caught, label).not.toBeUndefined();
-  expect((caught as { init?: ResponseInit }).init?.status, label).toBe(403);
+  expect((caught as { init?: ResponseInit }).init?.status, label).toBe(status);
+}
+
+/** 角色不符时应抛 data(null, {status:403})。 */
+async function expectForbidden(label: string, call: () => Promise<unknown>) {
+  await expectStatus(label, 403, call);
 }
 
 /** 用底层 Marketplace 直接发布一个 Job，供 403 用例当靶子。 */
@@ -149,6 +169,22 @@ const FORBIDDEN_CELLS: Array<{
   { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
   { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
   { command: "getLedger", roles: ["requester", "worker"], call: (c) => c.getLedger() },
+  {
+    command: "registerOrganization",
+    roles: ["worker", "operator"],
+    call: (c) => c.registerOrganization({ name: "Acme", nzbn: "1234567890123" }),
+  },
+  {
+    command: "addOrganizationMember",
+    roles: ["worker", "operator"],
+    call: (c) => c.addOrganizationMember("00000000-0000-0000-0000-000000000000", "021 000 0001"),
+  },
+  {
+    command: "removeOrganizationMember",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.removeOrganizationMember("00000000-0000-0000-0000-000000000000", "requester-1"),
+  },
 ];
 
 describe("命令门面的角色收口", () => {
@@ -519,6 +555,29 @@ describe("命令门面的角色收口", () => {
     });
   });
 
+  it("不带 onBehalfOf 发布时 requesterId 是本人、没有 publishedBy 键，夹带的 publishedBy 被去掉（#250 AC2）", async () => {
+    const { repo, marketplace, payments } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    // 运行时夹带 publishedBy（类型上不可传）：个人发布绝不能落这个键。
+    const smuggled = {
+      ...publishInput(),
+      requesterId: "requester-999",
+      publishedBy: "requester-999",
+    } as unknown as PublishJobCommand;
+
+    const job = await requester.publishJob(smuggled);
+
+    expect(job.requesterId).toBe("requester-1");
+    // 用 hasOwn 而不是 toMatchObject：键存在但值是 undefined 也算没去掉。
+    expect(Object.hasOwn(job, "publishedBy")).toBe(false);
+    const stored = await repo.getJob(job.id);
+    expect(Object.hasOwn(stored!, "publishedBy")).toBe(false);
+    expect(payments.charges).toEqual([
+      { requesterId: "requester-1", amount: 10_000 },
+    ]);
+  });
+
   it("正常路径全程走门面：发布 → Grab → Check-in → 交证 → 验收 → Payout", async () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
@@ -580,6 +639,371 @@ describe("命令门面的角色收口", () => {
       addressSuburb: "Ōtāhuhu",
       addressCity: "Auckland",
       addressPostcode: "1062",
+    });
+  });
+});
+
+describe("以 Organization 名义发布、验收与打回（#250）", () => {
+  /** Worker 从 Grab 走到交证，返回 evidenceSubmitted 的 Assignment。 */
+  async function submitEvidence(marketplace: Marketplace, jobId: string) {
+    const assignment = await marketplace.grab("worker-1", jobId);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    return marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+  }
+
+  /** 注册一个组织（A = requester-1 是管理员），把 B 建为用户并加为 Member。 */
+  async function orgWithMemberB() {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await a.addOrganizationMember(org.id, userB.phone);
+    const b = commandsFor(userB, marketplace, organizations);
+    return { repo, marketplace, payments, organizations, a, b, userB, org };
+  }
+
+  it("B 以 Organization 名义发布：requesterId 是 orgId、publishedBy 是 B，扣款和账本账户都在 Organization 上；夹带的 requesterId / publishedBy 被覆盖；管理员 A 能验收、也能打回 B 发布的单（AC1、AC2）", async () => {
+    const { marketplace, payments, organizations, a, b, org } =
+      await orgWithMemberB();
+
+    // 类型上 requesterId / publishedBy 不可传；运行时模拟表单展开夹带。
+    const job = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      requesterId: "requester-999",
+      publishedBy: "requester-999",
+    } as unknown as PublishJobCommand);
+
+    expect(job.requesterId).toBe(org.id);
+    expect(job.publishedBy).toBe("requester-2");
+    // 「共享付款方」做到这一步：扣款方和 REQUESTER:<orgId> 账户都是
+    // Organization（ADR 0007），真实付款绑定归 #23。
+    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_000 }]);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    expect((await financeOperator.getLedger()).map((e) => e.from)).toEqual([
+      `REQUESTER:${org.id}`,
+      `REQUESTER:${org.id}`,
+    ]);
+
+    // 同一个 B 不带 onBehalfOf 发布：requesterId 是本人、没有 publishedBy
+    // 键（个人 Requester 与 Org Member 两个身份并存，AC2）。
+    const personal = await b.publishJob(publishInput());
+    expect(personal.requesterId).toBe("requester-2");
+    expect(Object.hasOwn(personal, "publishedBy")).toBe(false);
+    expect(payments.charges.at(-1)).toEqual({
+      requesterId: "requester-2",
+      amount: 10_000,
+    });
+
+    // 不是发布者的管理员 A 验收 B 发布的 Organization Job。
+    const assignment = await submitEvidence(marketplace, job.id);
+    const accepted = await a.accept(assignment.id, { onBehalfOf: org.id });
+    expect(accepted.status).toBe("accepted");
+
+    // 第二单走打回：同样是别的 Member 打回 B 发布的单。
+    const job2 = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment2 = await submitEvidence(marketplace, job2.id);
+    const rejected = await a.reject(
+      assignment2.id,
+      {
+        reason: { text: "Fridge door is scratched.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      },
+      { onBehalfOf: org.id },
+    );
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejections).toHaveLength(1);
+  });
+
+  it("A 移除 B 后，B 再以 Organization 名义发布 / 验收 / 打回一律 403，不落库、不扣款（AC1）", async () => {
+    const { repo, marketplace, payments, a, b, userB, org } =
+      await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+
+    // 「立即」靠每次实时查成员关系（ADR 0007），会话和闭包里都不缓存。
+    await a.removeOrganizationMember(org.id, userB.id);
+
+    const jobsBefore = (await repo.listJobs()).length;
+    await expectForbidden("被移除的 B 再以 org 名义发布", () =>
+      b.publishJob({ ...publishInput(), onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 B 以 org 名义验收", () =>
+      b.accept(assignment.id, { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 B 以 org 名义打回", () =>
+      b.reject(
+        assignment.id,
+        {
+          reason: { text: "Not clean.", lang: "en" },
+          photos: ["rejection-photo-bytes"],
+        },
+        { onBehalfOf: org.id },
+      ),
+    );
+    // 拒绝时不产生任何副作用：Job 数、扣款次数不变，Assignment 原样。
+    expect((await repo.listJobs()).length).toBe(jobsBefore);
+    expect(payments.charges).toHaveLength(1);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.status,
+    ).toBe("evidenceSubmitted");
+  });
+
+  it("不是 Member 的 requester 带 onBehalfOf 一律 403；未接 Organizations 的两参 commandsFor，以 Organization 名义的操作和组织管理一律 403（AC2、#9）", async () => {
+    const { repo, marketplace, organizations, userB, org } =
+      await orgWithMemberB();
+    // userB 已是 Member；另建一个从没入组织的 requester-3。
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace, organizations);
+    await expectForbidden("非 Member 以 org 名义发布", () =>
+      c.publishJob({ ...publishInput(), onBehalfOf: org.id }),
+    );
+    await expectForbidden("非 Member 以 org 名义验收", () =>
+      c.accept("assignment-1", { onBehalfOf: org.id }),
+    );
+
+    // 现有路由都是两参调用（#9 的决定）：Organization 能力整体关闭。
+    const plain = commandsFor(USERS.requester, marketplace);
+    await expectForbidden("两参调用以 org 名义发布", () =>
+      plain.publishJob({ ...publishInput(), onBehalfOf: org.id }),
+    );
+    await expectForbidden("两参调用以 org 名义验收", () =>
+      plain.accept("assignment-1", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("两参调用以 org 名义打回", () =>
+      plain.reject(
+        "assignment-1",
+        {
+          reason: { text: "Not clean.", lang: "en" },
+          photos: ["rejection-photo-bytes"],
+        },
+        { onBehalfOf: org.id },
+      ),
+    );
+    await expectForbidden("两参调用注册组织", () =>
+      plain.registerOrganization({ name: "X Ltd", nzbn: "1234567890123" }),
+    );
+    await expectForbidden("两参调用加成员", () =>
+      plain.addOrganizationMember(org.id, userB.phone),
+    );
+    await expectForbidden("两参调用移除成员", () =>
+      plain.removeOrganizationMember(org.id, userB.id),
+    );
+  });
+
+  it("组织管理命令的 core 错误映射：校验 400、角色 / 管理员 403、查无 404、冲突 409（#185 选 A）", async () => {
+    const { repo, marketplace, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+
+    // 注册输入非法 → 400。
+    await expectStatus("名称为空串", 400, () =>
+      a.registerOrganization({ name: "", nzbn: "1234567890123" }),
+    );
+    // 组织不存在（形状合法的未知 orgId）→ 与「不是管理员」同为 403，
+    // 非法 id 也统一走这里（AC3：按不存在处理）。
+    await expectStatus("组织不存在", 403, () =>
+      a.addOrganizationMember(
+        "00000000-0000-0000-0000-000000000000",
+        "+64210000011",
+      ),
+    );
+
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const workerUser = await repo.createUser({
+      id: "worker-9",
+      phone: "+64210000012",
+      role: "worker",
+    });
+
+    // 手机号未注册 → 404。
+    await expectStatus("手机号未注册", 404, () =>
+      a.addOrganizationMember(org.id, "+6499999999"),
+    );
+    // 被加的用户不是 requester → 403。
+    await expectStatus("worker 不能成为 Member", 403, () =>
+      a.addOrganizationMember(org.id, workerUser.phone),
+    );
+    // 正常加入后重复加入 → 409。
+    await a.addOrganizationMember(org.id, userB.phone);
+    await expectStatus("重复加 Member", 409, () =>
+      a.addOrganizationMember(org.id, userB.phone),
+    );
+
+    // 普通 Member（非管理员）加成员 → 403。
+    const b = commandsFor(userB, marketplace, organizations);
+    await expectStatus("非管理员加 Member", 403, () =>
+      b.addOrganizationMember(org.id, "+64210000001"),
+    );
+    // 移除不是 Member 的用户 → 404；移除最后一个管理员 → 409。
+    await expectStatus("移除非 Member", 404, () =>
+      a.removeOrganizationMember(org.id, "requester-999"),
+    );
+    await expectStatus("移除最后一个管理员", 409, () =>
+      a.removeOrganizationMember(org.id, "requester-1"),
+    );
+  });
+
+  it("命令层的 id 校验：NUL 和非字符串各一条走完整路径，一律 403、不落库、不扣款（AC3）", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const rejectInput = {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    };
+
+    // onBehalfOf / orgId / userId：非字符串或含 NUL 都按「不存在」处理。
+    await expectForbidden("onBehalfOf 含 NUL 发布", () =>
+      a.publishJob({ ...publishInput(), onBehalfOf: "a\u0000b" }),
+    );
+    await expectForbidden("onBehalfOf 非字符串（数字）发布", () =>
+      a.publishJob({
+        ...publishInput(),
+        onBehalfOf: 42,
+      } as unknown as PublishJobCommand),
+    );
+    await expectForbidden("onBehalfOf 含 NUL 验收", () =>
+      a.accept("assignment-1", { onBehalfOf: "a\u0000b" }),
+    );
+    await expectForbidden("onBehalfOf 非字符串（对象）打回", () =>
+      a.reject("assignment-1", rejectInput, {
+        onBehalfOf: {} as unknown as string,
+      }),
+    );
+    await expectForbidden("orgId 含 NUL 加成员", () =>
+      a.addOrganizationMember("a\u0000b", "+64210000001"),
+    );
+    await expectForbidden("orgId 非字符串（null）加成员", () =>
+      a.addOrganizationMember(null as unknown as string, "+64210000001"),
+    );
+    await expectForbidden("userId 含 NUL 移成员", () =>
+      a.removeOrganizationMember(org.id, "a\u0000b"),
+    );
+    await expectForbidden("userId 非字符串（数组）移成员", () =>
+      a.removeOrganizationMember(
+        org.id,
+        ["requester-1"] as unknown as string,
+      ),
+    );
+    // 被挡下的调用没有副作用：没发布 Job、没扣款。
+    expect((await repo.listJobs())).toHaveLength(0);
+    expect(payments.charges).toHaveLength(0);
+  });
+});
+
+// #250 AC3：PG 的 text 拒绝含 NUL 的串，命令层不先挡就会冒出 PG 原始
+// 错误（postgres-repository.test.ts 的 createOrganizationWithAdmin 原子性
+// 用例已证明）。迁移 0013 的外键要求 actor 和成员都是真实用户，先建。
+describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 AC3）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function setupPg() {
+    const clock = new FakeClock(NOW);
+    const payments = new FakePaymentGateway();
+    const marketplace = createMarketplace({
+      clock,
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+      serviceFeePolicy: () => 0,
+    });
+    const organizations = createOrganizations({ repo, clock });
+    return { marketplace, payments, organizations };
+  }
+
+  it("orgId 含 NUL：addOrganizationMember 与以 Org 名义发布都是 403，不是 PG 原始错误，不扣款", async () => {
+    const { marketplace, payments, organizations } = setupPg();
+    const requesterUser = await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(requesterUser, marketplace, organizations);
+
+    await expectForbidden("addOrganizationMember 的 orgId 含 NUL", () =>
+      requester.addOrganizationMember("a\u0000b", "+64210000011"),
+    );
+    await expectForbidden("以 Org 名义发布的 orgId 含 NUL", () =>
+      requester.publishJob({ ...publishInput(), onBehalfOf: "a\u0000b" }),
+    );
+    expect(payments.charges).toHaveLength(0);
+  });
+
+  it("以 Org 名义发布（PG 仓库）：requesterId 是 orgId、publishedBy 落库，扣款方是 orgId（AC2）", async () => {
+    const { marketplace, payments, organizations } = setupPg();
+    const userA = await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const a = commandsFor(userA, marketplace, organizations);
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await a.addOrganizationMember(org.id, userB.phone);
+    const b = commandsFor(userB, marketplace, organizations);
+
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    expect(job.requesterId).toBe(org.id);
+    expect(job.publishedBy).toBe("requester-2");
+    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_000 }]);
+    await expect(repo.getJob(job.id)).resolves.toMatchObject({
+      requesterId: org.id,
+      publishedBy: "requester-2",
     });
   });
 });
