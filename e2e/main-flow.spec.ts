@@ -928,7 +928,7 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
 
     // operator-1（finance）：只读视图。h1 的可访问名含「Test payout」
-    // 徽章，用正则匹配标题部分。
+    // 徽章，在 h1 里按文本取标题部分。
     await login(page, "+64210000004", "/operator/payouts");
     await expect(
       page
