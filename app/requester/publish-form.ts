@@ -1,4 +1,5 @@
-// 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入）：字段是
+// 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
+// 价格纯函数给发布页客户端共用）：字段是
 // 字符串、非空、长度在上限内、无控制字符、价格能解析且大于 0、日期时间
 // 能按新西兰本地墙钟换算成 UTC。Core 的拒绝（开始时间在过去、领先超
 // 60 天、开始晚于结束）由路由映射到字段（#225）。纯函数，路由 action
@@ -97,6 +98,35 @@ export function readPublishFormValues(
   return values;
 }
 
+/**
+ * 价格字段的完整判定（从 parsePublishForm 原样抽出，#228）：长度与控制
+ * 字符检查用未 trim 的原值（一长串空白或首尾控制字符 "\t150" 不能因
+ * trim 绕过，#170），之后再 trim 并换成整数 cents。发布页的客户端提示
+ * 与服务端共用它，提交前后提示的错误码一致；本模块没有 `.server` 依赖，
+ * 客户端可以直接导入。
+ */
+export function parsePrice(
+  raw: string,
+): { cents: Cents } | { error: PublishErrorCode } {
+  if (raw.length > MAX_PRICE_INPUT_LENGTH || CONTROL_CHARS.test(raw)) {
+    return { error: "invalidPrice" };
+  }
+  const cents = parseNzdToCents(raw.trim());
+  if (cents === null) {
+    return { error: "invalidPrice" };
+  }
+  if (cents === 0) {
+    // 价格 0 只在表单层拦（Core 的 assertCents 允许 0，见 #170 决定）。
+    return { error: "priceNotPositive" };
+  }
+  if (cents > MAX_JOB_PRICE_CENTS) {
+    // 单张 Job 价格上限（#168 打回 1）：超限在解析层拒绝成字段错误，
+    // Core 的 publishJob 用同一常量再挡一道（非表单调用方）。
+    return { error: "priceTooHigh" };
+  }
+  return { cents };
+}
+
 export function parsePublishForm(form: FormData): PublishFormResult {
   const values = readPublishFormValues(form);
   const errors: Partial<Record<PublishField, PublishErrorCode>> = {};
@@ -133,28 +163,11 @@ export function parsePublishForm(form: FormData): PublishFormResult {
 
   let price: number | null = null;
   if (errors.price === undefined) {
-    // 长度与控制字符检查用未 trim 的原值：一长串空白或首尾控制字符
-    //（"\t150"）不能因 trim 绕过（#170）。
-    const rawPrice = values.price;
-    if (
-      rawPrice.length > MAX_PRICE_INPUT_LENGTH ||
-      CONTROL_CHARS.test(rawPrice)
-    ) {
-      errors.price = "invalidPrice";
-    }
-  }
-  if (errors.price === undefined) {
-    price = parseNzdToCents(values.price.trim());
-    if (price === null) {
-      errors.price = "invalidPrice";
-    } else if (price === 0) {
-      // 价格 0 只在表单层拦（Core 的 assertCents 允许 0，见 #170 决定）。
-      errors.price = "priceNotPositive";
-      price = null;
-    } else if (price > MAX_JOB_PRICE_CENTS) {
-      // 单张 Job 价格上限（#168 打回 1）：超限在解析层拒绝成字段错误，
-      // Core 的 publishJob 用同一常量再挡一道（非表单调用方）。
-      errors.price = "priceTooHigh";
+    const parsed = parsePrice(values.price);
+    if ("error" in parsed) {
+      errors.price = parsed.error;
+    } else {
+      price = parsed.cents;
     }
   }
 

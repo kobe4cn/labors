@@ -95,6 +95,33 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #228：价格边界的客户端提示（不依赖支付入口，生产构建也能测）。
+  test("发布页：价格超上限与价格 0 的提交前提示（#228）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    const price = page.getByLabel("Job price");
+
+    // 超上限：字段旁提示，汇总卡按无效输入处理、不显示超限金额。
+    await price.fill("1000000.01");
+    await expect(
+      page.getByText("Enter a job price of NZ$1,000,000 or less."),
+    ).toBeVisible();
+    expect(await page.getByText("NZ$1,000,000.01").count()).toBe(0);
+
+    // 改成恰好等于上限：提示消失，汇总卡照常显示。
+    await price.fill("1000000");
+    await expect(
+      page.getByText("Enter a job price of NZ$1,000,000 or less."),
+    ).toHaveCount(0);
+    await expect(page.getByText("NZ$1,000,000.00")).toBeVisible();
+
+    // 价格 0：提交前就提示（不再出 0 元单，服务端另有一道）。
+    await price.fill("0");
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toBeVisible();
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
