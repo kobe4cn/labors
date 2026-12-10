@@ -578,7 +578,7 @@ describePg("PostgresRepository 定位列存储（迁移兼容）", () => {
 
   it("迁移前的存量 Assignment（不写定位列，evidence jsonb 里也没有定位）读回没有 checkInLocation，evidence 上没有 location", async () => {
     // 模拟迁移前的存量行：INSERT 不带 8 个新列（全 NULL），evidence 是
-    // 打迁出 evidenceToJson 的形状（location 已剥掉）。
+    // 经 evidenceToJson 写出的形状（location 已剥掉）。
     await pool.query(
       `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, checked_in_at, before_photo_ref, evidence, variations, rejections)
        VALUES ('legacy-geo', 'job-legacy', 'worker-1', 'requester-1', 'evidenceSubmitted', $1, $1, 'photo-before-1',
