@@ -2,6 +2,7 @@
 // Job，重复执行幂等；缺种子账号时报错。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
 import { InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
 import { requesterJobRows } from "../requester/job-rows";
 import { seed } from "./seed";
@@ -61,7 +62,9 @@ describe("seedDemo", () => {
       ]),
     );
     for (const row of rows) {
-      expect(row.serviceFeeCents).toBe(Math.floor(row.jobPriceCents / 10));
+      expect(row.serviceFeeCents).toBe(
+        serviceFeeFor(row.jobPriceCents, DEFAULT_SERVICE_FEE_RATE),
+      );
     }
   });
 

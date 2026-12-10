@@ -5,6 +5,8 @@ import {
   REMINDER_BEFORE_MS,
   REWORK_WINDOW_MS,
 } from "./acceptance";
+import type { PublishJobInput } from "./marketplace";
+import { PRESET_CATEGORIES } from "./category";
 import { balances } from "./ledger";
 import { MAX_JOB_PRICE_CENTS, type Cents } from "./money";
 import {
@@ -33,6 +35,14 @@ import {
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
+/**
+ * 零费率测试 Category（#316）：publishInput 默认带它，大量 fee = 0 的
+ * 余额与扣款断言不用逐个按预置费率重算；id 符合 Core 的 CATEGORY_ID
+ * 格式（小写 kebab-case）。需要非零费率的用例传预置 plumbing
+ * （5% + $0.30）。
+ */
+const ZERO_FEE_CATEGORY_ID = "test-zero-fee";
+
 interface SetupOptions {
   serviceFeePolicy?: (price: Cents) => Cents;
   dueRules?: Array<(now: Date) => Promise<void>>;
@@ -44,13 +54,23 @@ interface SetupOptions {
   sms?: SmsSender;
 }
 
-function setup(options?: SetupOptions) {
+async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
   const notifier = new FakeNotifier();
   const photos = new InMemoryPhotoStore();
   const sms = new FakeSmsSender();
+  // 零费率测试 Category（#316）：展开 general-repair 预置改 id 与费率。
+  const generalRepair = PRESET_CATEGORIES.find(
+    (category) => category.id === "general-repair",
+  );
+  assert(generalRepair !== undefined);
+  await repo.saveCategory({
+    ...generalRepair,
+    id: ZERO_FEE_CATEGORY_ID,
+    serviceFeeRate: { bps: 0, fixed: 0 },
+  });
   const marketplace = createMarketplace({
     clock,
     repo,
@@ -72,19 +92,43 @@ function validTimeWindow() {
   };
 }
 
-function publishInput(requesterId: string) {
+function publishInput(requesterId: string): PublishJobInput {
   return {
     requesterId,
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
     price: 10_000,
+    categoryId: ZERO_FEE_CATEGORY_ID,
     timeWindow: validTimeWindow(),
   };
 }
 
+/**
+ * 喂「没传 categoryId」的输入（#316 Core 必填的运行时兜底）：类型上
+ * categoryId 必填 string，测试经 Partial 超类型视图删键（安全的视图
+ * 转换，不改运行时语义），验证缺键时 Core 的拒绝顺序与错误码。
+ */
+function withoutCategoryId(input: PublishJobInput): PublishJobInput {
+  delete (input as Partial<PublishJobInput>).categoryId;
+  return input;
+}
+
+/**
+ * 喂未校验的 categoryId（#265 恶意输入用例集）：经 { categoryId?: unknown }
+ * 超类型视图原样写入（PublishJobInput 可赋给它，安全的视图转换），
+ * 值在类型上不再受限，测 Core 的运行时校验本身。
+ */
+function withUntrustedCategoryId(
+  input: PublishJobInput,
+  categoryId: unknown,
+): PublishJobInput {
+  (input as { categoryId?: unknown }).categoryId = categoryId;
+  return input;
+}
+
 describe("publishJob", () => {
   it("账本分开记下 Secured Amount（= Job 价格）与 Service Fee 两笔", async () => {
-    const { payments, marketplace } = setup({
+    const { payments, marketplace } = await setup({
       serviceFeePolicy: (price) => Math.floor(price * 0.1),
     });
 
@@ -93,6 +137,7 @@ describe("publishJob", () => {
       title: "Move a fridge",
       description: { text: "搬一台冰箱下楼", lang: "zh-Hans" },
       price: 10_000,
+      categoryId: "plumbing",
       timeWindow: validTimeWindow(),
     });
 
@@ -106,15 +151,16 @@ describe("publishJob", () => {
       amount: 10_000,
       jobId: job.id,
     });
+    // Service Fee 按所选 Category（plumbing 预置 5% + $0.30）：10000 × 5% + 30
     expect(entries[1]).toMatchObject({
       from: "REQUESTER:r1",
       to: "FEE",
-      amount: 1_000,
+      amount: 530,
     });
 
     // 付款一笔收 Job 价格 + Service Fee
     expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 11_000 },
+      { requesterId: "r1", amount: 10_530 },
     ]);
     // 两笔条目都在发布时刻记账
     expect(entries.map((e) => e.at.getTime())).toEqual([
@@ -124,16 +170,13 @@ describe("publishJob", () => {
   });
 
   it("非整数金额被拒，不扣款、不写账本", async () => {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
 
+    // 不传 categoryId：价格校验在 Category 之前，仍先抛价格错误。
     await expect(
-      marketplace.publishJob({
-        requesterId: "r1",
-        title: "Move a fridge",
-        description: { text: "Fridge move", lang: "en" },
-        price: 100.5,
-        timeWindow: validTimeWindow(),
-      }),
+      marketplace.publishJob(
+        withoutCategoryId({ ...publishInput("r1"), price: 100.5 }),
+      ),
     ).rejects.toThrow(/integer cents/);
 
     expect(payments.charges).toEqual([]);
@@ -145,7 +188,7 @@ describe("publishJob", () => {
   // fake 网关才在入库时 500。超限走 Core 抛错，路由层在表单解析时
   // 先一步映射成 400 字段错误。
   it("单张 Job 价格超过上限：扣款前拒绝，不写库不记账", async () => {
-    const { repo, payments, marketplace } = setup({
+    const { repo, payments, marketplace } = await setup({
       serviceFeePolicy: (price) => Math.floor(price * 0.1),
     });
 
@@ -155,6 +198,7 @@ describe("publishJob", () => {
         title: "Move a fridge",
         description: { text: "Fridge move", lang: "en" },
         price: MAX_JOB_PRICE_CENTS + 1,
+        categoryId: "plumbing",
         timeWindow: validTimeWindow(),
       }),
     ).rejects.toThrow(/job price/);
@@ -165,7 +209,7 @@ describe("publishJob", () => {
   });
 
   it("Job 价格恰好等于上限：照常发布（含边界值本身）", async () => {
-    const { payments, marketplace } = setup({
+    const { payments, marketplace } = await setup({
       serviceFeePolicy: (price) => Math.floor(price * 0.1),
     });
 
@@ -174,52 +218,32 @@ describe("publishJob", () => {
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: MAX_JOB_PRICE_CENTS,
+      categoryId: "plumbing",
       timeWindow: validTimeWindow(),
     });
 
     expect(job.status).toBe("open");
-    // 上限 NZ$1,000,000 + 10% Service Fee：一笔收全。
+    // 上限 NZ$1,000,000 + plumbing 预置 Service Fee（5% + $0.30）：一笔收全。
     expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 110_000_000 },
+      { requesterId: "r1", amount: 105_000_030 },
     ]);
   });
 
   it("负数金额被拒", async () => {
-    const { payments, marketplace } = setup();
+    const { payments, marketplace } = await setup();
 
+    // 不传 categoryId：价格校验在 Category 之前，仍先抛价格错误。
     await expect(
-      marketplace.publishJob({
-        requesterId: "r1",
-        title: "Move a fridge",
-        description: { text: "Fridge move", lang: "en" },
-        price: -100,
-        timeWindow: validTimeWindow(),
-      }),
+      marketplace.publishJob(
+        withoutCategoryId({ ...publishInput("r1"), price: -100 }),
+      ),
     ).rejects.toThrow(/>= 0/);
 
     expect(payments.charges).toEqual([]);
   });
 
-  it("Service Fee 策略返回非法金额时被拒", async () => {
-    const { payments, marketplace } = setup({
-      serviceFeePolicy: () => 0.5,
-    });
-
-    await expect(
-      marketplace.publishJob({
-        requesterId: "r1",
-        title: "Move a fridge",
-        description: { text: "Fridge move", lang: "en" },
-        price: 10_000,
-        timeWindow: validTimeWindow(),
-      }),
-    ).rejects.toThrow(/integer cents/);
-
-    expect(payments.charges).toEqual([]);
-  });
-
   it("开始时间晚于发布时刻 60 天时被拒，不扣款、不写账本", async () => {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
     const day = 24 * 60 * 60 * 1000;
     const start = new Date(NOW.getTime() + 61 * day);
 
@@ -228,6 +252,7 @@ describe("publishJob", () => {
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
+      categoryId: ZERO_FEE_CATEGORY_ID,
       timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
     });
     await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
@@ -243,7 +268,7 @@ describe("publishJob", () => {
   });
 
   it("开始时间早于发布时刻时被拒，不扣款、不写账本、不保存 Job", async () => {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
     const start = new Date(NOW.getTime() - 60 * 60 * 1000);
 
     const rejected = marketplace.publishJob({
@@ -251,6 +276,7 @@ describe("publishJob", () => {
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
+      categoryId: ZERO_FEE_CATEGORY_ID,
       timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
     });
     await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
@@ -266,13 +292,14 @@ describe("publishJob", () => {
   });
 
   it("开始时间等于发布时刻时可发布（边界）", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
 
     const job = await marketplace.publishJob({
       requesterId: "r1",
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
+      categoryId: ZERO_FEE_CATEGORY_ID,
       timeWindow: {
         start: NOW,
         end: new Date(NOW.getTime() + 4 * 60 * 60 * 1000),
@@ -283,7 +310,7 @@ describe("publishJob", () => {
   });
 
   it("开始时间不晚于发布时刻 60 天时可发布（边界）", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     const day = 24 * 60 * 60 * 1000;
     const start = new Date(NOW.getTime() + 60 * day);
 
@@ -292,6 +319,7 @@ describe("publishJob", () => {
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
+      categoryId: ZERO_FEE_CATEGORY_ID,
       timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
     });
 
@@ -299,7 +327,7 @@ describe("publishJob", () => {
   });
 
   it("开始不早于结束时被拒，不扣款、不写账本", async () => {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
     const start = validTimeWindow().start;
 
     for (const end of [start, new Date(start.getTime() - 1)]) {
@@ -308,6 +336,7 @@ describe("publishJob", () => {
         title: "Move a fridge",
         description: { text: "Fridge move", lang: "en" },
         price: 10_000,
+        categoryId: ZERO_FEE_CATEGORY_ID,
         timeWindow: { start, end },
       });
       await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
@@ -324,7 +353,7 @@ describe("publishJob", () => {
   });
 
   it("带地址发布后，getJob / listOpenJobs 读回四个地址字段；不带地址照旧", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
 
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
@@ -360,7 +389,7 @@ describe("publishJob", () => {
   });
 
   it("地址非法被拒，不扣款、不写账本、不保存 Job", async () => {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
 
     const invalidAddresses = [
       // suburb 没给：四个字段要么都给、要么都不给
@@ -406,7 +435,7 @@ describe("publishJob", () => {
   });
 
   it("发布成功与失败都不向 console 输出地址（隐私数据，#40）", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -450,7 +479,7 @@ describe("publishJob", () => {
   });
 
   it("带有效 categoryId 发布：Job 存该 Category 的参数快照，Service Fee 按快照费率算", async () => {
-    const { payments, repo, marketplace } = setup();
+    const { payments, repo, marketplace } = await setup();
 
     const job = await marketplace.publishJob({
       ...publishInput("r1"),
@@ -488,22 +517,26 @@ describe("publishJob", () => {
     expect(reread?.category).toEqual(job.category);
   });
 
-  it("未传 categoryId 时沿用注入的 serviceFeePolicy，Job 不带 category 快照", async () => {
-    const { marketplace } = setup({
-      serviceFeePolicy: (price) => Math.floor(price * 0.1),
-    });
+  it("未传 categoryId 被拒：抛 categoryRequired，不扣款、不写账本、不保存 Job", async () => {
+    const { repo, payments, marketplace } = await setup();
 
-    const job = await marketplace.publishJob(publishInput("r1"));
-
-    expect(job).not.toHaveProperty("category");
-    const entries = await marketplace.getLedger();
-    expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
-      amount: 1_000,
+    const rejected = marketplace.publishJob(
+      withoutCategoryId(publishInput("r1")),
+    );
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "categoryId",
+      code: "categoryRequired",
     });
+    await expect(rejected).rejects.toThrow(/categoryId is required/);
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
   });
 
   it("categoryId 不存在、已停用或空串时被拒：抛 categoryUnavailable，不扣款、不写账本、不保存 Job", async () => {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
 
     const gasfitting = await repo.getCategory("gasfitting");
     assert(gasfitting !== undefined);
@@ -528,22 +561,22 @@ describe("publishJob", () => {
 });
 
 describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
-  // nonStrings 里的 undefined 在本票表示「没传 categoryId」、走原
-  // serviceFeePolicy，不是恶意输入，先过滤掉；其余值原样传进 Core
-  // （categoryId 本身是 unknown），不做 String() 强转。
+  // nonStrings 里的 undefined 表示「没传 categoryId」：#316 起抛
+  // categoryRequired（下面单独断言），不在 categoryUnavailable 的
+  // it.each 里；其余值原样传进 Core（经超类型视图直通，不做 String()
+  // 强转）。
   const nonStringCases = nonStrings.filter(
     (testCase) => testCase.value !== undefined,
   );
 
   async function expectRejectedWithoutSideEffects(categoryId: unknown) {
-    const { repo, payments, marketplace } = setup();
+    const { repo, payments, marketplace } = await setup();
     // 格式不合格的 id 在 Core 里就挡掉，不进库：PostgreSQL 的 text 不收
     // NUL，交给 getCategory 会冒成 5xx 而不是 categoryUnavailable。
     const getCategory = vi.spyOn(repo, "getCategory");
-    const rejected = marketplace.publishJob({
-      ...publishInput("r1"),
-      categoryId,
-    });
+    const rejected = marketplace.publishJob(
+      withUntrustedCategoryId({ ...publishInput("r1") }, categoryId),
+    );
     await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
     await expect(rejected).rejects.toMatchObject({
       field: "categoryId",
@@ -583,6 +616,26 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
   it.each(nonStringCases)("$label：拒绝且无副作用，不抛 TypeError", ({ value }) =>
     expectRejectedWithoutSideEffects(value),
   );
+
+  // undefined（没传 categoryId，#316 必填）：单独断言 categoryRequired
+  // ——与格式非法的 categoryUnavailable 区分开。
+  it("undefined（没传 categoryId）：抛 categoryRequired，无副作用", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const getCategory = vi.spyOn(repo, "getCategory");
+    const rejected = marketplace.publishJob(
+      withUntrustedCategoryId({ ...publishInput("r1") }, undefined),
+    );
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "categoryId",
+      code: "categoryRequired",
+    });
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+    expect(getCategory).not.toHaveBeenCalled();
+  });
 });
 
 function assert(condition: boolean): asserts condition {
@@ -605,7 +658,7 @@ function capture<T>(
 
 describe("listOpenJobs / grab", () => {
   it("listOpenJobs 列出已发布的 open Job", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     const a = await marketplace.publishJob(publishInput("r1"));
     const b = await marketplace.publishJob(publishInput("r2"));
 
@@ -615,7 +668,7 @@ describe("listOpenJobs / grab", () => {
   });
 
   it("两个 Worker 并发 Grab 同一 Job（Promise.all）只有一人成功", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
 
     const [first, second] = await Promise.all([
@@ -632,7 +685,7 @@ describe("listOpenJobs / grab", () => {
   });
 
   it("Grab 成功后 Job 不再出现在 listOpenJobs，getAssignment 查到成功者的 Assignment", async () => {
-    const { marketplace, notifier } = setup();
+    const { marketplace, notifier } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
 
     const assignment = await marketplace.grab("w1", job.id);
@@ -651,7 +704,7 @@ describe("listOpenJobs / grab", () => {
 
 /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 async function grabbedAssignment(options?: SetupOptions) {
-  const ctx = setup(options);
+  const ctx = await setup(options);
   const job = await ctx.marketplace.publishJob(publishInput("r1"));
   const assignment = await ctx.marketplace.grab("w1", job.id);
   return { ...ctx, job, assignment };
@@ -1062,7 +1115,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 
   it("Check-in 与提交成功失败都不向 console 输出坐标（隐私数据，#40）", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1192,7 +1245,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   });
 
   it("找不到 Assignment 时抛错", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     await expect(
       marketplace.checkIn("w1", "missing", { beforePhoto: "x" }),
     ).rejects.toThrow(/not found/);
@@ -1582,7 +1635,7 @@ describe("reject：Requester 打回完工（#102）", () => {
   });
 
   it("找不到 Assignment 时抛错", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     await expect(
       marketplace.reject("r1", "missing", rejectInput()),
     ).rejects.toThrow(/not found/);
@@ -1723,7 +1776,7 @@ describe("raiseDispute：Worker 发起 Dispute（#103）", () => {
   });
 
   it("找不到 Assignment 时抛错", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
     await expect(marketplace.raiseDispute("w1", "missing")).rejects.toThrow(
       /not found/,
     );
@@ -2321,7 +2374,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
 
   it("多个到期 Assignment 第一个写账失败：推进中止、其余不动、注入规则不执行；重试后逐个补记、各只有一条", async () => {
     let ruleCalls = 0;
-    const ctx = setup({
+    const ctx = await setup({
       dueRules: [
         async () => {
           ruleCalls += 1;
@@ -2386,7 +2439,7 @@ describe("advanceToNow / runPayout", () => {
   it("advanceToNow 按注册顺序执行到期规则，拿到的是假时钟的当前时间", async () => {
     const order: string[] = [];
     const received: Date[] = [];
-    const { marketplace } = setup({
+    const { marketplace } = await setup({
       dueRules: [
         async (now) => {
           order.push("rule-1");
@@ -2406,7 +2459,7 @@ describe("advanceToNow / runPayout", () => {
   });
 
   it("注册表为空时 advanceToNow 记录推进时间：时钟回拨后抛错", async () => {
-    const { marketplace, clock } = setup();
+    const { marketplace, clock } = await setup();
 
     await marketplace.advanceToNow();
     clock.advance(-1);
@@ -2418,7 +2471,7 @@ describe("advanceToNow / runPayout", () => {
 
   it("时钟不动时重复调用 advanceToNow 幂等：规则不再执行", async () => {
     let calls = 0;
-    const { marketplace } = setup({
+    const { marketplace } = await setup({
       dueRules: [
         async () => {
           calls += 1;
@@ -2435,7 +2488,7 @@ describe("advanceToNow / runPayout", () => {
   it("时钟前进后再次 advanceToNow：规则按新时间再次执行", async () => {
     const received: Date[] = [];
     const minute = 60 * 1000;
-    const { marketplace, clock } = setup({
+    const { marketplace, clock } = await setup({
       dueRules: [
         async (now) => {
           received.push(now);
@@ -2458,8 +2511,12 @@ describe("advanceToNow / runPayout", () => {
     marketplace: Marketplace,
     requesterId: string,
     workerId: string,
+    overrides?: Partial<PublishJobInput>,
   ) {
-    const job = await marketplace.publishJob(publishInput(requesterId));
+    const job = await marketplace.publishJob({
+      ...publishInput(requesterId),
+      ...overrides,
+    });
     const assignment = await marketplace.grab(workerId, job.id);
     await marketplace.checkIn(workerId, assignment.id, {
       beforePhoto: "before-photo-bytes",
@@ -2474,7 +2531,7 @@ describe("advanceToNow / runPayout", () => {
 
   it("runPayout 汇总这次之前的 Acceptance 应付，之后的计入下一次；listPayouts 可查时间与金额", async () => {
     const hour = 60 * 60 * 1000;
-    const { marketplace, payments, clock } = setup();
+    const { marketplace, payments, clock } = await setup();
     // w1 接两个 Job，都 Acceptance：按 Worker 汇总成一笔
     await acceptedJob(marketplace, "r1", "w1");
     await acceptedJob(marketplace, "r2", "w1");
@@ -2511,10 +2568,14 @@ describe("advanceToNow / runPayout", () => {
   });
 
   it("完整路径（发布 → Grab → Check-in → Completion Evidence → Acceptance → Payout）后账本收支平衡", async () => {
-    const { marketplace } = setup({
+    const { marketplace } = await setup({
       serviceFeePolicy: (price) => price / 10,
     });
-    const job = await acceptedJob(marketplace, "r1", "w1");
+    // plumbing 预置费率（5% + $0.30）：Service Fee = 500 + 30 = 530，
+    // 让 FEE 账户有非零余额可对账。
+    const job = await acceptedJob(marketplace, "r1", "w1", {
+      categoryId: "plumbing",
+    });
 
     await marketplace.runPayout("op-1");
 
@@ -2528,12 +2589,12 @@ describe("advanceToNow / runPayout", () => {
     expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
     expect(accountBalances.get("PAYABLE:w1")).toBe(0);
     expect(accountBalances.get("PAIDOUT:w1")).toBe(10_000);
-    expect(accountBalances.get("FEE")).toBe(1_000);
-    expect(accountBalances.get("REQUESTER:r1")).toBe(-11_000);
+    expect(accountBalances.get("FEE")).toBe(530);
+    expect(accountBalances.get("REQUESTER:r1")).toBe(-10_530);
   });
 
   it("没有应付时 runPayout 也记一条空 Payout，不调网关", async () => {
-    const { marketplace, payments } = setup();
+    const { marketplace, payments } = await setup();
 
     const payout = await marketplace.runPayout("op-1");
 
@@ -2544,7 +2605,7 @@ describe("advanceToNow / runPayout", () => {
   });
 
   it("operatorId 为空时抛错，不保存 Payout", async () => {
-    const { marketplace } = setup();
+    const { marketplace } = await setup();
 
     await expect(marketplace.runPayout("")).rejects.toThrow(/operator id/);
 
@@ -2554,7 +2615,7 @@ describe("advanceToNow / runPayout", () => {
   it("网关中途失败：已转账的 Worker 已记账，Payout 记录不保存", async () => {
     const underlying = new FakePaymentGateway();
     let payoutCalls = 0;
-    const { marketplace } = setup({
+    const { marketplace } = await setup({
       payments: {
         charge: (requesterId, amount) => underlying.charge(requesterId, amount),
         payout: (workerId, amount) => {
@@ -2585,7 +2646,7 @@ describe("advanceToNow / runPayout", () => {
   });
 
   it("并发 runPayout（Promise.all）串行执行：只转一次账，另一次是空 Payout", async () => {
-    const { marketplace, payments } = setup();
+    const { marketplace, payments } = await setup();
     await acceptedJob(marketplace, "r1", "w1");
 
     await Promise.all([

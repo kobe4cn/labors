@@ -151,13 +151,20 @@ export default function RequesterNewJobPage() {
   ): string | undefined => {
     // 400 的两个来源：表单解析失败的 PublishErrorCode、Core 拒绝发布的
     // PublishJobRejectedCode（#225），都走同一组 requester.postJob.error.* 文案；
-    // categoryId 的 required 用 category 字段自己的文案（#305）。
+    // categoryId 的 required / categoryRequired（#316 Core 必填兜底）用
+    // category 字段自己的文案（#305）。
     const code: PublishErrorCode | PublishJobRejectedCode | undefined =
       isObjectActionData && "errors" in actionData
         ? actionData.errors[field]
         : undefined;
     if (code === undefined) {
       return undefined;
+    }
+    // Core 必填兜底（#316）：categoryRequired 与表单层的 required 一样，
+    // 用 category 字段自己的文案。先单独判掉，剩余 code 才都是
+    // requester.postJob.error.* 的合法 key。
+    if (code === "categoryRequired") {
+      return t(lang, "category.error.required");
     }
     if (field === "categoryId" && code === "required") {
       return t(lang, "category.error.required");

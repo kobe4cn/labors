@@ -80,6 +80,7 @@ async function grabbedAssignment() {
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
     price: 10_000,
+    categoryId: "general-repair",
     timeWindow: {
       start: new Date("2026-12-09T08:00:00.000Z"),
       end: new Date("2026-12-09T12:00:00.000Z"),
@@ -124,6 +125,7 @@ describe("chat.send 的前提", () => {
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
+      categoryId: "general-repair",
       timeWindow: {
         start: new Date("2026-12-09T08:00:00.000Z"),
         end: new Date("2026-12-09T12:00:00.000Z"),

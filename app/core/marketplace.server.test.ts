@@ -49,6 +49,7 @@ describe("getServerMarketplace", () => {
       title: "Garden tidy-up",
       description: { text: "Mow the lawn", lang: "en" },
       price: 15000,
+      categoryId: "general-repair",
       timeWindow: {
         start: new Date(Date.now() + 24 * 3600 * 1000),
         end: new Date(Date.now() + 26 * 3600 * 1000),
@@ -58,7 +59,7 @@ describe("getServerMarketplace", () => {
     const fee = (await marketplace.getLedger()).find(
       (entry) => entry.to === "FEE",
     );
-    expect(fee?.amount).toBe(1500);
+    expect(fee?.amount).toBe(780);
   });
 
   it("同一次进程内复用单例", async () => {
@@ -115,6 +116,7 @@ describe("getServerMarketplace", () => {
         title: "Garden tidy-up",
         description: { text: "Mow the lawn", lang: "en" },
         price: 15000,
+        categoryId: "general-repair",
         timeWindow: {
           start: new Date(Date.now() + 24 * 3600 * 1000),
           end: new Date(Date.now() + 26 * 3600 * 1000),

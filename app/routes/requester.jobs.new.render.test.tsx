@@ -199,6 +199,15 @@ describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）"
     expect(html).toContain("Choose a category.");
   });
 
+  it("errors.categoryId = categoryRequired（Core 必填兜底，#316）：显示同样的 category.error.required 文案", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { categoryId: "categoryRequired" },
+      values: { categoryId: "" },
+    });
+
+    expect(html).toContain("Choose a category.");
+  });
+
   it("errors.categoryId = categoryUnavailable：显示 requester.postJob.error.categoryUnavailable 文案", () => {
     const html = renderNewJob(true, "en", {
       errors: { categoryId: "categoryUnavailable" },

@@ -366,6 +366,7 @@ async function checkAddressLeak(port: number): Promise<void> {
       title: "Smoke leak check",
       description: { text: "Address leak check job", lang: "en" },
       price: 10_000,
+      categoryId: "general-repair",
       timeWindow: {
         start: new Date(now + 60 * 60 * 1000),
         end: new Date(now + 2 * 60 * 60 * 1000),

@@ -42,6 +42,7 @@ export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
   | "endNotAfterStart"
+  | "categoryRequired"
   | "categoryUnavailable";
 
 /**
@@ -52,6 +53,7 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   startInPast: "time window start must not be in the past",
   startTooFar: "time window start must not be later than 60 days after publish",
   endNotAfterStart: "time window start must be before end",
+  categoryRequired: "categoryId is required",
   categoryUnavailable: "category must be an existing active category",
 };
 
@@ -117,12 +119,12 @@ export interface PublishJobInput {
     postcode: unknown;
   };
   /**
-   * Category id（#265）：可选。传了必须是已存在且启用的 Category，
-   * 发布时把参数快照存进 Job、Service Fee 按快照费率算；未传时沿用
-   * 注入的 serviceFeePolicy（发布页加选择器、改必填是 #178）。字段是
-   * 未校验的外部输入（HTTP 表单直通），在扣款前校验。
+   * Category id（#265 起必填，#316）：必须是已存在且启用的 Category，
+   * 发布时把参数快照存进 Job、Service Fee 按快照费率算。字段是
+   * 未校验的外部输入（HTTP 表单直通），在扣款前校验；缺了抛
+   * categoryRequired（表单层先挡成 required，这里兜底）。
    */
-  categoryId?: unknown;
+  categoryId: string;
 }
 
 export interface MarketplaceDeps {
@@ -137,8 +139,8 @@ export interface MarketplaceDeps {
    */
   sms: SmsSender;
   /**
-   * Service Fee 费率文档未定义，Core 不写死：由调用方注入
-   * （见 #5 的 sandcastle:decided 评论）。
+   * 已不再使用（#316 起 Service Fee 一律按 Category 快照费率算）：
+   * 字段与各处注入保留到下一张子票统一删除。
    */
   serviceFeePolicy: (jobPrice: Cents) => Cents;
   /**
@@ -276,8 +278,7 @@ async function loadCategorySnapshot(
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
-  const { clock, repo, payments, notifier, sms, photos, serviceFeePolicy } =
-    deps;
+  const { clock, repo, payments, notifier, sms, photos } = deps;
   const dueRules = deps.dueRules ?? [];
 
   /**
@@ -448,17 +449,14 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
         );
       }
-      // Category（#265）：传了 id 就保存该 Category 的参数快照，Service Fee
-      // 按快照费率算，之后 Category 怎么改都不影响这张 Job；未传时沿用注入
-      // 的 serviceFeePolicy。校验在扣款前，非法时不产生副作用。
-      const category =
-        input.categoryId === undefined
-          ? undefined
-          : await loadCategorySnapshot(repo, input.categoryId);
-      const fee =
-        category === undefined
-          ? assertCents(serviceFeePolicy(price))
-          : serviceFeeFor(price, category.serviceFeeRate);
+      // Category（#265 起必填，#316）：保存该 Category 的参数快照，Service Fee
+      // 按快照费率算，之后 Category 怎么改都不影响这张 Job。校验在扣款前，
+      // 非法时不产生副作用。
+      if (input.categoryId === undefined) {
+        throw new PublishJobRejectedError("categoryId", "categoryRequired");
+      }
+      const category = await loadCategorySnapshot(repo, input.categoryId);
+      const fee = serviceFeeFor(price, category.serviceFeeRate);
 
       const now = clock.now();
       const { start, end } = input.timeWindow;
