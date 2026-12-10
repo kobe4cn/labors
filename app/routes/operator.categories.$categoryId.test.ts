@@ -26,6 +26,8 @@ import {
 import {
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
   nonAsciiLookalikes,
   protocolAndAt,
   slashBackslash,
@@ -479,17 +481,24 @@ describe("/operator/categories/:categoryId action：非法 intent", () => {
     await expectRejected(value);
   });
 
-  // 表单里能出现的非字符串值是 File（null / 数字等 set 进 FormData 会先
-  // 被转成字符串，构不成非字符串输入）。
-  it("File 值：400，不写库", async () => {
-    await expectRejected(new File(["evil"], "intent.txt"));
+  it.each(fullWidthDigits)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
   });
 
-  // 重复键：form.get 只取第一个值，合法值打头也必须整体拒绝。
-  it.each([
+  it.each(invisibleAndBidi)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  // nonStrings 类别在表单里的对应物：File 值，以及用重复键表示的数组
+  // （form.get 只取第一个值，合法值打头也必须整体拒绝）。null / undefined /
+  // 数字 / 对象 / Symbol 进 FormData 前会被转成字符串（"null"、"42"、
+  // "[object Object]" 等），已被上面的字符串类与未知值用例覆盖。
+  it.each<{ label: string; value: string | File | (string | File)[] }>([
+    { label: "File 值", value: new File(["evil"], "intent.txt") },
     { label: "重复键 deactivate + deactivate", value: ["deactivate", "deactivate"] },
     { label: "重复键 deactivate + delete", value: ["deactivate", "delete"] },
     { label: "重复键 activate + x", value: ["activate", "x"] },
+    { label: '数组 ["/"]（单值，非法）', value: ["/"] },
   ])("$label：400，不写库", async ({ value }) => {
     await expectRejected(value);
   });
