@@ -70,7 +70,7 @@ export class FakeClock implements Clock {
   }
 }
 
-/** Category 的嵌套结构（费率、Price Guide）也要复制，防止外部改到存储。 */
+/** Category 的嵌套结构（费率、Price Guide、names）也要复制，防止外部改到存储。 */
 function copyCategory(category: Category): Category {
   return {
     ...category,
@@ -78,6 +78,8 @@ function copyCategory(category: Category): Category {
     ...(category.priceGuide === undefined
       ? {}
       : { priceGuide: { ...category.priceGuide } }),
+    // names 浅拷贝成新对象：调用方改副本不动存储（ADR 0008）。
+    ...(category.names === undefined ? {} : { names: { ...category.names } }),
   };
 }
 

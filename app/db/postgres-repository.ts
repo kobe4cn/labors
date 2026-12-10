@@ -88,7 +88,8 @@ function jobFromRow(row: JobRow): Job {
 
 /**
  * categories 行到 Category 的映射：费率从 fee_bps / fee_fixed 两列拼回
- * 结构；Price Guide 两列同 NULL 时不放键（同 jobFromRow 的约定）。
+ * 结构；Price Guide 两列同 NULL 时不放键（同 jobFromRow 的约定）；
+ * names 为 NULL 时不放键（预置类目继续用 i18n 字典，ADR 0008）。
  */
 function categoryFromRow(row: CategoryRow): Category {
   const category: Category = {
@@ -103,6 +104,9 @@ function categoryFromRow(row: CategoryRow): Category {
   };
   if (row.priceGuideMin !== null && row.priceGuideMax !== null) {
     category.priceGuide = { min: row.priceGuideMin, max: row.priceGuideMax };
+  }
+  if (row.names !== null) {
+    category.names = row.names;
   }
   return category;
 }
@@ -396,6 +400,8 @@ export class PostgresRepository implements Repository {
       feeFixed: category.serviceFeeRate.fixed,
       evidenceType: category.evidenceType,
       active: category.active,
+      // null 时也写进 set：覆盖保存可以把名称清空（回到 i18n 字典取名）。
+      names: category.names ?? null,
     };
     const rows = await this.db
       .insert(schema.categories)
