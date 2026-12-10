@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalizePhone } from "../auth/otp";
 import { InMemoryRepository } from "../core/fakes";
-import { isPlausibleUserId, isValidOrgId } from "../core/ids";
+import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import {
   isValidGstNumber,
   isValidNzbn,
@@ -145,6 +145,19 @@ describe("isPlausibleUserId × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isPlausibleUserId(value)).toBe(false);
+  });
+});
+
+describe("isPlausibleId × 恶意输入用例集", () => {
+  // 仓库读路径的通用 id 形状检查（#325）：job / assignment 的 id 是
+  // randomUUID()，category 是 kebab 形式，都在 [A-Za-z0-9_-]{1,128} 里；
+  // PostgresRepository 的 get* 靠它把含 NUL 的路由 id 挡在数据库之外。
+  it.each(allMaliciousStrings)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleId(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isPlausibleId(value)).toBe(false);
   });
 });
 
