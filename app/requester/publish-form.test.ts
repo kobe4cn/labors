@@ -1,11 +1,20 @@
-// 发布表单的最小解析（#168）：字段是字符串、非空、价格能解析、日期时间能
-// 换算成 UTC。Core 的拒绝（开始时间在过去等）映射到字段归下一张子票，
-// 完整的不可信输入校验归第三张子票——这里的用例只锁本票的最小行为。
+// 发布表单解析（#168 最小解析，#170 完整不可信输入校验）：字段是字符串、
+// 非空、长度在上限内、无控制字符、价格能解析且大于 0、日期时间能换算成
+// UTC。Core 的拒绝（开始时间在过去等）映射到字段归 #225。
 import { describe, expect, it } from "vitest";
 
 import { MAX_JOB_PRICE_CENTS } from "../core/money";
-import { controlChars } from "../test/malicious-inputs";
-import { parsePublishForm } from "./publish-form";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+} from "../test/malicious-inputs";
+import {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_TITLE_LENGTH,
+  parsePublishForm,
+  type PublishField,
+} from "./publish-form";
 
 function validForm(): FormData {
   const form = new FormData();
@@ -320,6 +329,206 @@ describe("parsePublishForm：金额精度与上限（#168 打回 1）", () => {
     if (!result.ok) {
       expect(result.errors.price).toBe("priceTooHigh");
       expect(result.values.price).toBe("1000000.01");
+    }
+  });
+});
+
+describe("parsePublishForm × 恶意输入用例集（#170）", () => {
+  // 写法照 app/test/malicious-inputs.test.ts：每个类别一个 it.each，恶意值
+  // 放进一个字段、其余字段保持 validForm() 的合法值。同一类别里不同值的
+  // 预期码不同时（空 / 空白 → required，其余按字段），先把预期码算进用例，
+  // 让 it.each 输出的用例名带上预期。
+
+  it.each(
+    emptyAndLong.map(({ label, value }) => ({
+      label,
+      value,
+      code: value.trim() === "" ? "required" : "tooLong",
+    })),
+  )("标题（$label）→ $code", ({ value, code }) => {
+    const form = validForm();
+    form.set("title", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.title).toBe(code);
+    }
+  });
+
+  it.each(
+    emptyAndLong.map(({ label, value }) => ({
+      label,
+      value,
+      code: value.trim() === "" ? "required" : "tooLong",
+    })),
+  )("描述（$label）→ $code", ({ value, code }) => {
+    const form = validForm();
+    form.set("description", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.description).toBe(code);
+    }
+  });
+
+  // 价格的长度检查用未 trim 的原值：10k 字符串远超 MAX_PRICE_INPUT_LENGTH
+  // → invalidPrice；空 / 只有空白先在 required 一关拦下。
+  it.each(
+    emptyAndLong.map(({ label, value }) => ({
+      label,
+      value,
+      code: value.trim() === "" ? "required" : "invalidPrice",
+    })),
+  )("价格（$label）→ $code", ({ value, code }) => {
+    const form = validForm();
+    form.set("price", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.price).toBe(code);
+    }
+  });
+
+  it.each(
+    emptyAndLong.map(({ label, value }) => ({
+      label,
+      value,
+      code: value.trim() === "" ? "required" : "invalidDate",
+    })),
+  )("日期（$label）→ $code", ({ value, code }) => {
+    const form = validForm();
+    form.set("date", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.date).toBe(code);
+    }
+  });
+
+  // 全角数字是数字近形字符：价格只认 ASCII 数字的金额正则、日期只认
+  // ASCII 的 YYYY-MM-DD，都必须挡下。
+  it.each(fullWidthDigits)("价格（$label）→ invalidPrice", ({ value }) => {
+    const form = validForm();
+    form.set("price", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.price).toBe("invalidPrice");
+    }
+  });
+
+  it.each(fullWidthDigits)("日期（$label）→ invalidDate", ({ value }) => {
+    const form = validForm();
+    form.set("date", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.date).toBe("invalidDate");
+    }
+  });
+
+  // 价格的控制字符检查用未 trim 的原值：单独的 TAB/LF/CR/VT/FF trim 后
+  // 为空走 required；夹在数字里（含首尾位置，如 "\t150\n"）trim 掉也还在
+  // → invalidPrice。
+  it.each(
+    controlChars.map(({ label, value }) => ({
+      label,
+      value,
+      code: value.trim() === "" ? "required" : "invalidPrice",
+    })),
+  )("价格（$label）→ $code", ({ value, code }) => {
+    const form = validForm();
+    form.set("price", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.price).toBe(code);
+    }
+  });
+
+  // 非字符串：FormData 里能原样传到服务端的只有 File / Blob（数字、对象
+  // 会被转成字符串），六个字段各传一次 File。
+  it.each(
+    ["title", "description", "price", "date", "start", "end"] satisfies
+      PublishField[],
+  )("$field 传 File → required，values 里是空串", (field) => {
+    const form = validForm();
+    form.set(field, new File(["x"], "oops.txt"));
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors[field]).toBe("required");
+      expect(result.values[field]).toBe("");
+    }
+  });
+});
+
+describe("parsePublishForm：长度与价格 0 的边界（#170）", () => {
+  it(`标题恰好 ${MAX_TITLE_LENGTH} 字符：通过`, () => {
+    const form = validForm();
+    form.set("title", "a".repeat(MAX_TITLE_LENGTH));
+    expect(parsePublishForm(form).ok).toBe(true);
+  });
+
+  it(`标题 ${MAX_TITLE_LENGTH + 1} 字符 → tooLong`, () => {
+    const form = validForm();
+    form.set("title", "a".repeat(MAX_TITLE_LENGTH + 1));
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.title).toBe("tooLong");
+    }
+  });
+
+  it(`描述恰好 ${MAX_DESCRIPTION_LENGTH} 字符：通过`, () => {
+    const form = validForm();
+    form.set("description", "a".repeat(MAX_DESCRIPTION_LENGTH));
+    expect(parsePublishForm(form).ok).toBe(true);
+  });
+
+  it(`描述 ${MAX_DESCRIPTION_LENGTH + 1} 字符 → tooLong`, () => {
+    const form = validForm();
+    form.set("description", "a".repeat(MAX_DESCRIPTION_LENGTH + 1));
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.description).toBe("tooLong");
+    }
+  });
+
+  it.each(["0", "0.00", "000"])("价格 %s → priceNotPositive", (price) => {
+    const form = validForm();
+    form.set("price", price);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.price).toBe("priceNotPositive");
+    }
+  });
+
+  // 数值很小的超长串："0"×30+"1" 数字上等于 1，金额正则放行——只有长度
+  // 检查（未 trim 原值 > 20 字符）能拦下。
+  it('价格 "0".repeat(30)+"1" → invalidPrice（长度检查）', () => {
+    const form = validForm();
+    form.set("price", "0".repeat(30) + "1");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.price).toBe("invalidPrice");
+    }
+  });
+
+  // 首尾的控制字符不能因 trim 绕过："\t150" trim 后是合法金额。
+  it.each([
+    { label: "首部 TAB \\t150", price: "\t150" },
+    { label: "尾部 LF 150\\n", price: "150\n" },
+  ])("价格 $label → invalidPrice（控制字符检查用未 trim 原值）", ({ price }) => {
+    const form = validForm();
+    form.set("price", price);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.price).toBe("invalidPrice");
     }
   });
 });
