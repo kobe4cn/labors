@@ -266,7 +266,13 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "E2E main flow job" }),
     ).toBeVisible();
-    await expect(page.getByText("Grabbed")).toBeVisible();
+    // 状态徽章在 h1 里；#301 起详情页顶部 Timeline 也有「已抢单」节点，
+    // 按 heading 限定到徽章，避免 getByText 命中两个元素。
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .locator("span", { hasText: /^Grabbed$/ }),
+    ).toBeVisible();
   });
 
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
