@@ -112,12 +112,6 @@ export function validateChatBody(input: unknown): string {
   return text;
 }
 
-/**
- * 可见性：该 Assignment 的双方和 Operator，判断复用共用的
- * canViewAssignment（#236）。不要用 commands.getAssignment 判断（它对
- * 所有登录用户开放，#27 的 Watch out）。
- */
-
 /** 发送只限双方：Operator 能看，不能发。 */
 function canSend(
   user: User,
