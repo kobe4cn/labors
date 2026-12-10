@@ -12,7 +12,9 @@ import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
 // 与 requester.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
-const DETAIL = {
+// acceptance 是 #239 的验收数据（GeoFix 已串行化；这里不带定位，
+// 「未提供定位」要显示）。
+const DETAIL_BASE = {
   title: "Garden tidy-up",
   description: { text: "Mow the lawn", lang: "en" },
   status: "open" as BadgeStatus,
@@ -21,9 +23,24 @@ const DETAIL = {
   serviceFeeCents: 900,
 };
 
+/** 待验收（evidenceSubmitted）的验收数据：照片不带定位。 */
+const ACCEPTANCE = {
+  beforePhotoSrc: "/photos/before-1",
+  checkInLocation: undefined,
+  evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
+  noteText: "All done.",
+  evidenceLocation: undefined,
+  payableCents: 12000,
+};
+
+type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
+
+const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
+
 function renderDetail(
-  loaderData: typeof DETAIL,
+  loaderData: DetailData,
   lang: Lang = "en",
+  actionData?: { conflict: true },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -47,6 +64,9 @@ function renderDetail(
           "routes/requester": { lang },
           "routes/requester.jobs.$jobId": { lang, ...loaderData },
         },
+        ...(actionData
+          ? { actionData: { "routes/requester.jobs.$jobId": actionData } }
+          : {}),
       }}
     />,
   );
@@ -106,5 +126,71 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
+  const PENDING: DetailData = {
+    ...DETAIL,
+    status: "evidenceSubmitted",
+    acceptance: ACCEPTANCE,
+  };
+
+  it("待验收：开工前 / 完工后照片、说明与确认按钮都在，照片显示「未提供定位」", () => {
+    const html = renderDetail(PENDING);
+
+    expect(html).toContain("Review and accept");
+    expect(html).toContain("Before start");
+    expect(html).toContain("After completion");
+    expect(html).toContain("Completion note");
+    expect(html).toContain("All done.");
+    expect(html).toContain("Confirm acceptance");
+    // 照片 src 用的 /photos/<ref>；两张完工照片各出现一次。
+    expect(html.match(/src="\/photos\/before-1"/g)).toHaveLength(1);
+    expect(html.match(/src="\/photos\/evidence-[12]"/g)).toHaveLength(2);
+    // 没有定位的照片对 Requester 显示「未提供定位」（#49 决定 4），
+    // 三张照片各一条水印。
+    expect(html.match(/Location not provided/g)).toHaveLength(3);
+  });
+
+  it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
+    const html = renderDetail({ ...DETAIL, status: "accepted" });
+
+    expect(html).not.toContain("Confirm acceptance");
+    expect(html).not.toContain("Before start");
+    expect(html).not.toContain("/photos/");
+    // 状态徽章换成「已验收」（common.status.accepted）。
+    expect(html).toContain("Accepted");
+  });
+
+  it("409（actionData.conflict）：显示字典错误文案，不显示 Core 的英文 message", () => {
+    const html = renderDetail(PENDING, "en", { conflict: true });
+
+    expect(html).toContain(
+      "This job can no longer be accepted here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("cannot be accepted by requester");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
+  it("待验收：中文文案、「未提供定位」与确认按钮都在", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "evidenceSubmitted",
+        acceptance: ACCEPTANCE,
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("对比照片并验收");
+    expect(html).toContain("开工前");
+    expect(html).toContain("完工后");
+    expect(html).toContain("完工说明");
+    expect(html).toContain("确认验收");
+    expect(html).toContain("All done.");
+    // common.watermark.noLocation 的中文。
+    expect(html.match(/未提供定位/g)).toHaveLength(3);
   });
 });

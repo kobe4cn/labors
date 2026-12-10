@@ -61,4 +61,17 @@ export default {
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",
+  // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
+  "requester.jobDetail.acceptance.title": "Review and accept",
+  "requester.jobDetail.acceptance.before": "Before start",
+  "requester.jobDetail.acceptance.after": "After completion",
+  "requester.jobDetail.acceptance.note": "Completion note",
+  "requester.jobDetail.acceptance.submit": "Confirm acceptance",
+  "requester.jobDetail.acceptance.confirmTitle": "Confirm acceptance",
+  // t 不支持插值：金额在代码里拼在前半句后面。
+  "requester.jobDetail.acceptance.payPrefix": "The worker will receive ",
+  "requester.jobDetail.acceptance.confirm": "Confirm",
+  // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
+  "requester.jobDetail.acceptance.conflict":
+    "This job can no longer be accepted here. Refresh to see the latest status.",
 } as const;

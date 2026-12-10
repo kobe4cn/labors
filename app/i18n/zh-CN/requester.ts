@@ -54,6 +54,19 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.backToList": "返回我的工单",
+  // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
+  "requester.jobDetail.acceptance.title": "对比照片并验收",
+  "requester.jobDetail.acceptance.before": "开工前",
+  "requester.jobDetail.acceptance.after": "完工后",
+  "requester.jobDetail.acceptance.note": "完工说明",
+  "requester.jobDetail.acceptance.submit": "确认验收",
+  "requester.jobDetail.acceptance.confirmTitle": "确认验收",
+  // t 不支持插值：金额在代码里拼在前半句后面。
+  "requester.jobDetail.acceptance.payPrefix": "将向 Worker 支付 ",
+  "requester.jobDetail.acceptance.confirm": "确认",
+  // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
+  "requester.jobDetail.acceptance.conflict":
+    "这一单当前无法在这里验收，刷新后查看最新状态。",
 };
 
 export default zhCN;
