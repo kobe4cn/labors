@@ -58,9 +58,11 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能发支付：先挡来源再动库（同 app/routes/login.tsx）。
+  // 403 要 throw 交给 root ErrorBoundary：return 裸 Response 会变成
+  // actionData，组件里 in 收窄对非对象抛 TypeError，页面就成 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
-    return forbidden;
+    throw forbidden;
   }
   const user = await requireRole(request, "requester");
   // 真实网关接入前生产环境没有支付入口：明确的 503，不碰库也不扣款
@@ -141,8 +143,11 @@ export default function RequesterNewJobPage() {
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
   // actionData 是 400（errors + values）与 503（paymentsUnavailable）的并集，
-  // 取回填 / 错误前先用 in 收窄到 400 那一支。
-  const values = actionData !== undefined && "values" in actionData ? actionData.values : undefined;
+  // 先确认是对象再 in 收窄到 400 那一支：历史上 action 返回过裸 Response /
+  // 非对象值，in 对它们抛 TypeError 会把页面变成 500（#226）。
+  const isObjectActionData =
+    typeof actionData === "object" && actionData !== null;
+  const values = isObjectActionData && "values" in actionData ? actionData.values : undefined;
   const fieldValue = (field: PublishField, fallback = ""): string =>
     values?.[field] ?? fallback;
   const errorText = (
@@ -151,7 +156,7 @@ export default function RequesterNewJobPage() {
     // 400 的两个来源：表单解析失败的 PublishErrorCode、Core 拒绝发布的
     // PublishJobRejectedCode（#225），都走同一组 requester.postJob.error.* 文案。
     const code: PublishErrorCode | PublishJobRejectedCode | undefined =
-      actionData !== undefined && "errors" in actionData
+      isObjectActionData && "errors" in actionData
         ? actionData.errors[field]
         : undefined;
     return code === undefined ? undefined : t(lang, `requester.postJob.error.${code}`);

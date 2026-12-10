@@ -63,12 +63,16 @@ async function loadRoutes() {
 function actionArgs(
   body: FormData,
   headers: Record<string, string> = {},
+  options: { noOrigin?: boolean } = {},
 ): Route.ActionArgs {
+  // Origin 默认带上（同站）；noOrigin 供「只带外站 Referer」的用例去掉它
+  //（headers 传参只能覆盖不能去掉）。
+  const base: Record<string, string> = options.noOrigin ? {} : { Origin: "http://x" };
   return {
     request: new Request("http://x/requester/jobs/new", {
       method: "post",
       body,
-      headers: { Origin: "http://x", ...headers },
+      headers: { ...base, ...headers },
     }),
     context: {},
   } as Route.ActionArgs;
@@ -86,7 +90,7 @@ function validForm(): FormData {
   return form;
 }
 
-/** loader 抛出的重定向 / 403 捕下来，返回抛出的值。 */
+/** loader / action 抛出的重定向与 403 捕下来，返回抛出的值。 */
 async function catchThrown(fn: () => Promise<unknown>) {
   let caught: unknown;
   try {
@@ -328,7 +332,7 @@ describe("/requester/jobs/new action：门禁", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
   });
 
-  it("跨站 POST：403，且不产生任何副作用（不发单、不记账）", async () => {
+  it("跨站 POST（外站 Origin）：抛出 403，且不产生任何副作用（不发单、不扣款、不记账）", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -337,16 +341,50 @@ describe("/requester/jobs/new action：门禁", () => {
     });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
-    const response = (await route.action(
-      actionArgs(validForm(), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+    // 403 是 throw 给 ErrorBoundary 的（组件渲染 403 页），不是 return。
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(validForm(), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
 
-    expect(response.status).toBe(403);
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+  });
+
+  it("只带外站 Referer（无 Origin）的 POST：抛出 403，不发单、不扣款、不记账（#226）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 写法照 login.test.ts「没有 Origin 时用 Referer 判断」；403 同样是
+    // throw（之前 return 裸 Response 会变成 actionData，组件里 in 收窄
+    // 抛 TypeError 渲染成 500）。
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          validForm(),
+          { Cookie: cookie, Referer: "https://evil.example/x" },
+          { noOrigin: true },
+        ),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
   });
 
   it("支付网关不可用（生产配置）POST：503，不写库、不扣款、不记账", async () => {
