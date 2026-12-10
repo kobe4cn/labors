@@ -1,0 +1,1 @@
+ALTER TABLE "categories" ADD CONSTRAINT "categories_evidence_type_check" CHECK ("categories"."evidence_type" in ('pickup-delivery', 'before-after'));
