@@ -1,10 +1,9 @@
 // 按角色收口的命令门面（#75）：操作者 id 一律取自会话用户（调用方传不
 // 进来），角色不符抛 data(null, {status:403})（与 requireRole 一致）。
 // Marketplace 用内存 fake 组装，夹具写法同 app/core/marketplace.test.ts。
-// #250 的 PostgreSQL 用例也在本文件（指引指定）：非法 id 不冒成 PG
-// 原始错误。
-import { Pool } from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+// #250 的 PostgreSQL 用例（非法 id 不冒成 PG 原始错误）按 #129 守卫放在
+// app/db/postgres-repository.test.ts。
+import { describe, expect, it } from "vitest";
 
 import {
   FakeClock,
@@ -15,9 +14,6 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
-import { runMigrations } from "../db/migrate";
-import { PostgresRepository } from "../db/postgres-repository";
-import { describePg, pgTestUrl, truncateAll } from "../db/test-db";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import { createOrganizations } from "../core/organization";
 import type { User, UserRole } from "../core/ports";
@@ -918,92 +914,5 @@ describe("以 Organization 名义发布、验收与打回（#250）", () => {
     // 被挡下的调用没有副作用：没发布 Job、没扣款。
     expect((await repo.listJobs())).toHaveLength(0);
     expect(payments.charges).toHaveLength(0);
-  });
-});
-
-// #250 AC3：PG 的 text 拒绝含 NUL 的串，命令层不先挡就会冒出 PG 原始
-// 错误（postgres-repository.test.ts 的 createOrganizationWithAdmin 原子性
-// 用例已证明）。迁移 0013 的外键要求 actor 和成员都是真实用户，先建。
-describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 AC3）", () => {
-  let pool: Pool;
-  let repo: PostgresRepository;
-
-  beforeAll(async () => {
-    pool = new Pool({ connectionString: pgTestUrl() });
-    await runMigrations(pool);
-    repo = new PostgresRepository(pool);
-  });
-
-  beforeEach(async () => {
-    await truncateAll(pool);
-  });
-
-  afterAll(async () => {
-    await pool.end();
-  });
-
-  function setupPg() {
-    const clock = new FakeClock(NOW);
-    const payments = new FakePaymentGateway();
-    const marketplace = createMarketplace({
-      clock,
-      repo,
-      payments,
-      notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
-      photos: new InMemoryPhotoStore(),
-      sms: new FakeSmsSender(),
-      serviceFeePolicy: () => 0,
-    });
-    const organizations = createOrganizations({ repo, clock });
-    return { marketplace, payments, organizations };
-  }
-
-  it("orgId 含 NUL：addOrganizationMember 与以 Org 名义发布都是 403，不是 PG 原始错误，不扣款", async () => {
-    const { marketplace, payments, organizations } = setupPg();
-    const requesterUser = await repo.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
-    const requester = commandsFor(requesterUser, marketplace, organizations);
-
-    await expectForbidden("addOrganizationMember 的 orgId 含 NUL", () =>
-      requester.addOrganizationMember("a\u0000b", "+64210000011"),
-    );
-    await expectForbidden("以 Org 名义发布的 orgId 含 NUL", () =>
-      requester.publishJob({ ...publishInput(), onBehalfOf: "a\u0000b" }),
-    );
-    expect(payments.charges).toHaveLength(0);
-  });
-
-  it("以 Org 名义发布（PG 仓库）：requesterId 是 orgId、publishedBy 落库，扣款方是 orgId（AC2）", async () => {
-    const { marketplace, payments, organizations } = setupPg();
-    const userA = await repo.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
-    const userB = await repo.createUser({
-      id: "requester-2",
-      phone: "+64210000011",
-      role: "requester",
-    });
-    const a = commandsFor(userA, marketplace, organizations);
-    const org = await a.registerOrganization({
-      name: "Acme Ltd",
-      nzbn: "1234567890123",
-    });
-    await a.addOrganizationMember(org.id, userB.phone);
-    const b = commandsFor(userB, marketplace, organizations);
-
-    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
-    expect(job.requesterId).toBe(org.id);
-    expect(job.publishedBy).toBe("requester-2");
-    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_000 }]);
-    await expect(repo.getJob(job.id)).resolves.toMatchObject({
-      requesterId: org.id,
-      publishedBy: "requester-2",
-    });
   });
 });
