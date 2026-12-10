@@ -12,6 +12,7 @@ import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
 import { normalizeJobAddress } from "./job-address";
 import { safePhotoContentType } from "./photo-content-type";
+import { recoveryDeduction } from "./recovery";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "./money";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -321,16 +322,31 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     const lines: PayoutLine[] = [];
     for (const { workerId, amount } of workers) {
+      // Recovery 扣回（#333）：同一份快照里 RECOVERY:<w> 的负余额即未结
+      // 欠款，每次最多扣本次应付的 50%（recoveryDeduction，向下取整到
+      // 分）。只在这里扣，不在 Guarantee / Acceptance 时动 PAYABLE:
+      //（ADR 0004 边界 3），也不延后支付 Job 价格。
+      const outstanding = -(snapshot.get(`RECOVERY:${workerId}`) ?? 0);
+      const recovered = recoveryDeduction(amount, outstanding);
       // 先转账后记账：网关中途失败时，已经付过的 Worker 必须已经记账
-      const { reference } = await payments.payout(workerId, amount);
+      const { reference } = await payments.payout(workerId, amount - recovered);
+      if (recovered > 0) {
+        await repo.appendLedgerEntry({
+          at: clock.now(),
+          from: `PAYABLE:${workerId}`,
+          to: `RECOVERY:${workerId}`,
+          amount: recovered,
+          memo: "Recovery",
+        });
+      }
       await repo.appendLedgerEntry({
         at: clock.now(),
         from: `PAYABLE:${workerId}`,
         to: `PAIDOUT:${workerId}`,
-        amount,
+        amount: amount - recovered,
         memo: "Payout",
       });
-      lines.push({ workerId, amount, reference });
+      lines.push({ workerId, amount: amount - recovered, reference, recovered });
     }
     return repo.savePayout({ at, operatorId, lines });
   }

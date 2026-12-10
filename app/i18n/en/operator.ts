@@ -74,4 +74,23 @@ export default {
   // Completion evidence types per category (#8 decision)
   "operator.evidence.pickup-delivery": "Pickup + delivery photos",
   "operator.evidence.before-after": "Before / after photos",
+  // Payout page 1/3 (#374): stat cards, history table and the finance gate;
+  // the run button, nav entry and per-batch drawer come in later tickets.
+  "operator.payouts.metaTitle": "Payouts · Labors",
+  "operator.payouts.title": "Payouts & reconciliation",
+  "operator.payouts.description":
+    "Pays every accepted, unpaid Job price to its Worker in one batch.",
+  "operator.payouts.testMode": "Test payout",
+  "operator.payouts.stat.payableTotal": "Payable now",
+  "operator.payouts.stat.workerCount": "Workers",
+  "operator.payouts.stat.lastPayoutAt": "Last payout",
+  "operator.payouts.placeholder": "—",
+  "operator.payouts.history.title": "Payout history",
+  "operator.payouts.column.time": "Time",
+  "operator.payouts.column.runBy": "Run by",
+  "operator.payouts.column.workers": "Workers",
+  "operator.payouts.column.total": "Total",
+  "operator.payouts.empty": "No payouts yet.",
+  "operator.payouts.emptyDescription":
+    "Each payout will be listed here with its time and total.",
 } as const;
