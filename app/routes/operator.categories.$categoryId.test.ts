@@ -438,12 +438,18 @@ describe("/operator/categories/:categoryId action：门禁", () => {
  * 保存」的回归。恶意输入类别照 app/test/malicious-inputs.ts。
  */
 describe("/operator/categories/:categoryId action：非法 intent", () => {
-  async function expectRejected(intentValue: string | File) {
+  // 传数组时每个元素 append 一次，构造重复键表单（nonStrings 的「数组」类）。
+  async function expectRejected(
+    intentValue: string | File | readonly (string | File)[],
+  ) {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
     const before = await state.repo!.getCategory("plumbing");
     const form = editForm();
-    form.set("intent", intentValue);
+    form.delete("intent");
+    for (const v of Array.isArray(intentValue) ? intentValue : [intentValue]) {
+      form.append("intent", v);
+    }
 
     const result = (await route.action(
       actionArgs("plumbing", form, { Cookie: cookie }),
@@ -477,6 +483,15 @@ describe("/operator/categories/:categoryId action：非法 intent", () => {
   // 被转成字符串，构不成非字符串输入）。
   it("File 值：400，不写库", async () => {
     await expectRejected(new File(["evil"], "intent.txt"));
+  });
+
+  // 重复键：form.get 只取第一个值，合法值打头也必须整体拒绝。
+  it.each([
+    { label: "重复键 deactivate + deactivate", value: ["deactivate", "deactivate"] },
+    { label: "重复键 deactivate + delete", value: ["deactivate", "delete"] },
+    { label: "重复键 activate + x", value: ["activate", "x"] },
+  ])("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
   });
 
   it.each([

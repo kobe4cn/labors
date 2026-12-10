@@ -88,8 +88,11 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 相等——空串、大小写变体、File 等一律 400 落回编辑分支之外，不能把
   // 这类表单当参数编辑保存（否则合法编辑字段 + 伪造 intent 会被静默改成
   // 改参数）。停用只改 active：已有 Job 的快照在发布时写入，不回写。
+  // 用 getAll：重复键（intent=deactivate&intent=delete）时 get 只取第一个
+  // 值，会被当成合法停用写库；必须恰好一个值。
   if (form.has("intent")) {
-    const intent = form.get("intent");
+    const intents = form.getAll("intent");
+    const intent = intents.length === 1 ? intents[0] : undefined;
     if (intent !== "deactivate" && intent !== "activate") {
       return data(null, { status: 400 });
     }
