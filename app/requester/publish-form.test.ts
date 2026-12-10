@@ -12,6 +12,7 @@ import {
 import {
   MAX_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
+  parsePrice,
   parsePublishForm,
   type PublishField,
 } from "./publish-form";
@@ -62,6 +63,32 @@ describe("parsePublishForm：合法输入", () => {
     form.set("price", "150.50");
     const result = parsePublishForm(form);
     expect(result.ok && result.input.price).toBe(15050);
+  });
+});
+
+// #228：价格分支抽成纯函数，发布页客户端提示与服务端走同一个判定，
+// 提交前后提示的错误码一致。边界（0、上限、上限 +1 分）在这里直接测。
+describe("parsePrice：价格纯函数", () => {
+  it.each([
+    ["150", { cents: 15000 }],
+    ["150.50", { cents: 15050 }],
+    // 恰好等于上限：放行（含边界）。
+    ["1000000", { cents: MAX_JOB_PRICE_CENTS }],
+  ])("parsePrice(%j) → cents", (raw, expected) => {
+    expect(parsePrice(raw)).toEqual(expected);
+  });
+
+  it.each([
+    ["0", "priceNotPositive"],
+    ["0.00", "priceNotPositive"],
+    ["1000000.01", "priceTooHigh"],
+    ["-5", "invalidPrice"],
+    // 首部控制字符：长度与控制字符检查用未 trim 原值（#170），不能因
+    // trim 变合法金额。
+    ["\t150", "invalidPrice"],
+    ["abc", "invalidPrice"],
+  ])("parsePrice(%j) → %s", (raw, code) => {
+    expect(parsePrice(raw)).toEqual({ error: code });
   });
 });
 

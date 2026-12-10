@@ -180,6 +180,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     { label: "价格 400 位数字", field: "price", value: "9".repeat(400), code: "invalidPrice" },
     { label: "价格 1000000.01（超上限 1 分）", field: "price", value: "1000000.01", code: "priceTooHigh" },
     { label: "价格 0", field: "price", value: "0", code: "priceNotPositive" },
+    { label: "价格 0.00", field: "price", value: "0.00", code: "priceNotPositive" },
     { label: "标题 121 字符（超上限 1 字符）", field: "title", value: "a".repeat(121), code: "tooLong" },
     { label: "描述为 File（非字符串字段值）", field: "description", value: new File(["x"], "oops.txt"), code: "required" },
     { label: "标题含 NUL", field: "title", value: "Garden\u0000tidy-up", code: "invalidCharacters" },
@@ -195,6 +196,24 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors[field]).toBe(code);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  // #228 验收标准 1：价格 0 的回填与副作用单独断言（it.each 只查错误码）。
+  it("价格 0：400 落在价格字段，输入原样回填，不建单、不扣款、账本没有 0 元条目", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("price", "0");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as { data: { errors: { price: string }; values: { price: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.price).toBe("priceNotPositive");
+    expect(result.data.values.price).toBe("0");
     expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);

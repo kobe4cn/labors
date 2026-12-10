@@ -83,3 +83,54 @@ describe("/requester/jobs/new 渲染：actionData 防御", () => {
     expect(html).toContain("Confirm and pay");
   });
 });
+
+// #228：价格越界的客户端提示。useState 初值取自 values.price，静态渲染
+// 就能看到提交前的提示（输入改动后的优先级变化由浏览器验收覆盖）。
+describe("/requester/jobs/new 渲染：客户端价格边界提示", () => {
+  it.each([
+    {
+      label: "超上限 1000000.01",
+      price: "1000000.01",
+      message: "Enter a job price of NZ$1,000,000 or less.",
+      // 汇总卡按无效输入处理：不显示超限金额（错误文案里是不带分的
+      // NZ$1,000,000，用带分的金额断言，避免误判）。
+      notShown: "NZ$1,000,000.01",
+    },
+    {
+      label: "价格 0",
+      price: "0",
+      message: "The job price must be more than NZ$0.",
+      notShown: null,
+    },
+  ])("$label：提交前价格字段旁出现提示", ({ price, message, notShown }) => {
+    const html = renderNewJob(true, "en", { errors: {}, values: { price } });
+
+    expect(html).toContain(message);
+    // 汇总卡按无效输入处理（与解析失败时一致）：金额回落 NZ$0.00。
+    expect(html).toContain("NZ$0.00");
+    if (notShown !== null) {
+      expect(html).not.toContain(notShown);
+    }
+  });
+
+  it.each([
+    { label: "恰好等于上限 1000000", price: "1000000" },
+    { label: "空串（还没输入）", price: "" },
+  ])("$label：没有价格错误", ({ price }) => {
+    const html = renderNewJob(true, "en", { errors: {}, values: { price } });
+
+    expect(html).not.toContain(
+      "Enter a job price of NZ$1,000,000 or less.",
+    );
+    expect(html).not.toContain("must be more than NZ$0");
+  });
+
+  it("恰好等于上限 1000000：汇总卡照常显示 NZ$1,000,000.00", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { price: "1000000" },
+    });
+
+    expect(html).toContain("NZ$1,000,000.00");
+  });
+});

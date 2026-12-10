@@ -30,8 +30,8 @@ import { PLACEHOLDER_SERVICE_FEE_POLICY } from "../core/service-fee";
 import { t } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
-import { parseNzdToCents } from "../i18n/money";
 import {
+  parsePrice,
   parsePublishForm,
   readPublishFormValues,
   type PublishErrorCode,
@@ -145,10 +145,31 @@ export default function RequesterNewJobPage() {
   // 汇总卡只是预览：客户端用同一个占位费率策略实时算（不从表单收 fee），
   // 服务端发布时重新按策略计费。
   const [price, setPrice] = useState(fieldValue("price"));
-  const priceCents = parseNzdToCents(price.trim());
+  // 客户端价格边界提示（#228）：与服务端共用 parsePrice（同一判定、同一
+  // 上限常量），提交前后提示的错误码一致；输入 trim 后为空时不判定、
+  // 不提示。得到错误码时金额按解析失败处理：汇总卡不照常显示超限金额。
+  const parsedPrice =
+    price.trim() === "" ? undefined : parsePrice(price);
+  const clientPriceError =
+    parsedPrice !== undefined && "error" in parsedPrice
+      ? parsedPrice.error
+      : undefined;
+  const priceCents =
+    parsedPrice !== undefined && "cents" in parsedPrice
+      ? parsedPrice.cents
+      : null;
   const jobPriceCents = priceCents ?? 0;
   const serviceFeeCents =
     priceCents === null ? 0 : PLACEHOLDER_SERVICE_FEE_POLICY(priceCents);
+  // 显示优先级：客户端错误码优先；客户端没有错误时，只在输入和 400 回填
+  // 值相同（还没改过）时才显示服务端的价格错误——改对价格后旧错误不再
+  // 挂着。Field.error 只放一条字符串。
+  let priceErrorText: string | undefined;
+  if (clientPriceError !== undefined) {
+    priceErrorText = t(lang, `requester.postJob.error.${clientPriceError}`);
+  } else if (price === fieldValue("price")) {
+    priceErrorText = errorText("price");
+  }
 
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
@@ -251,7 +272,7 @@ export default function RequesterNewJobPage() {
               <Field
                 label={t(lang, "requester.postJob.field.price")}
                 help={t(lang, "requester.postJob.field.price.help")}
-                error={errorText("price")}
+                error={priceErrorText}
               >
                 {(control) => (
                   <MoneyInput
