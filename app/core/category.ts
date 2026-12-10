@@ -14,13 +14,24 @@ export const DEFAULT_SERVICE_FEE_RATE: ServiceFeeRate = { bps: 500, fixed: 30 };
 
 /**
  * 按费率算 Service Fee：价格的百分比部分四舍五入到分，再加固定额。
- * 价格先过 assertCents，拒绝负数与小数（脏金额不进计算）。
+ * 价格先过 assertCents，拒绝负数与小数（脏金额不进计算）；
+ * 费率 bps 必须是非负整数——负 bps 会把手续费算到低于固定额（#197 验收实测）；
+ * 中间乘积 price × bps 超出安全整数时同样抛错（price 接近 MAX_SAFE_INTEGER
+ * 时乘以 500 会丢精度，照常算会静默算错金额）；最后加上固定额的和
+ * 也要过 assertCents，fixed 接近 MAX_SAFE_INTEGER 时同样会溢出丢精度。
  */
 export function serviceFeeFor(price: Cents, rate: ServiceFeeRate): Cents {
-  return (
-    Math.round((assertCents(price) * rate.bps) / 10_000) +
-    assertCents(rate.fixed)
-  );
+  if (!Number.isInteger(rate.bps) || rate.bps < 0) {
+    throw new Error(`rate bps must be a non-negative integer, got ${rate.bps}`);
+  }
+  const safePrice = assertCents(price);
+  const product = safePrice * rate.bps;
+  if (!Number.isSafeInteger(product)) {
+    throw new Error(
+      `price * bps must be a safe integer, got ${safePrice} * ${rate.bps}`,
+    );
+  }
+  return assertCents(Math.round(product / 10_000) + assertCents(rate.fixed));
 }
 
 /** Category 的参数快照（#173 只做存储）：去掉 id / sortOrder / active，带上 categoryId。 */

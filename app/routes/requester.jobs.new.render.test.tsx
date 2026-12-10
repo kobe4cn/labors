@@ -69,8 +69,7 @@ describe("/requester/jobs/new 渲染：支付入口（打回 3）", () => {
   });
 });
 
-// #226
-describe("/requester/jobs/new 渲染：actionData 防御", () => {
+describe("/requester/jobs/new 渲染：actionData 防御（#226）", () => {
   // action 返回过裸 Response 一类的非对象值时页面不该崩（现在 action 的 403
   // 已改为 throw，这里是组件层的回归防线：去掉 typeof 判断就会变红）。
   it.each([
