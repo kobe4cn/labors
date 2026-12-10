@@ -120,6 +120,35 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.checkedInAt !== null) assignment.checkedInAt = row.checkedInAt;
   if (row.beforePhotoRef !== null) assignment.beforePhotoRef = row.beforePhotoRef;
   if (row.evidence !== null) assignment.evidence = evidenceFromJson(row.evidence);
+  // 定位四列全非 NULL 才算「已提供」（#165）：判断用 !== null，不能用
+  // 真值判断——accuracyM 合法值有 0（米）。
+  if (
+    row.checkInLat !== null &&
+    row.checkInLng !== null &&
+    row.checkInAccuracyM !== null &&
+    row.checkInLocatedAt !== null
+  ) {
+    assignment.checkInLocation = {
+      lat: row.checkInLat,
+      lng: row.checkInLng,
+      accuracyM: row.checkInAccuracyM,
+      capturedAt: row.checkInLocatedAt,
+    };
+  }
+  if (
+    assignment.evidence !== undefined &&
+    row.evidenceLat !== null &&
+    row.evidenceLng !== null &&
+    row.evidenceAccuracyM !== null &&
+    row.evidenceLocatedAt !== null
+  ) {
+    assignment.evidence.location = {
+      lat: row.evidenceLat,
+      lng: row.evidenceLng,
+      accuracyM: row.evidenceAccuracyM,
+      capturedAt: row.evidenceLocatedAt,
+    };
+  }
   if (row.disputedAt !== null) assignment.disputedAt = row.disputedAt;
   if (row.reminderSentAt !== null) assignment.reminderSentAt = row.reminderSentAt;
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
@@ -458,7 +487,16 @@ export class PostgresRepository implements Repository {
         grabbedAt: next.grabbedAt,
         checkedInAt: next.checkedInAt ?? null,
         beforePhotoRef: next.beforePhotoRef ?? null,
-        // 定位按 #40 决定 2-A 存独立可空列（#166 落库），不进 evidence jsonb
+        // 定位按 #40 决定 2-A 存独立可空列（#166 落库），不进 evidence
+        // jsonb。Rework 重交不带定位时写 NULL，抹掉上一份的定位。
+        checkInLat: next.checkInLocation?.lat ?? null,
+        checkInLng: next.checkInLocation?.lng ?? null,
+        checkInAccuracyM: next.checkInLocation?.accuracyM ?? null,
+        checkInLocatedAt: next.checkInLocation?.capturedAt ?? null,
+        evidenceLat: next.evidence?.location?.lat ?? null,
+        evidenceLng: next.evidence?.location?.lng ?? null,
+        evidenceAccuracyM: next.evidence?.location?.accuracyM ?? null,
+        evidenceLocatedAt: next.evidence?.location?.capturedAt ?? null,
         evidence:
           next.evidence === undefined ? null : evidenceToJson(next.evidence),
         variations: next.variations,

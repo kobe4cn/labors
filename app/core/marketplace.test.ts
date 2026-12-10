@@ -779,6 +779,46 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     });
   });
 
+  it("采集时间容差按注入的时钟判断，不看真实时间（#241 评审）", async () => {
+    const { marketplace, clock, assignment } = await grabbedAssignment();
+    // 把 FakeClock 拨到远未来再提交：capturedAt 按真实时间（2026 年）算
+    // 超出 +24h 容差、该被拒；按注入的时钟算合法。实现里把 clock.now()
+    // 换成 new Date() 的话这条会红（整单拒绝），从而锁住「必须用注入的
+    // 时钟」。
+    clock.set(new Date("2999-06-01T08:00:00.000Z"));
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: new Date(clock.now().getTime() + 30_000),
+      },
+    });
+    expect(checkedIn.checkInLocation?.capturedAt.getTime()).toBe(
+      clock.now().getTime() + 30_000,
+    );
+
+    clock.advance(60 * 1000);
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes"],
+        note: { text: "Fridge moved.", lang: "en" },
+        location: {
+          lat: -41.28646,
+          lng: 174.77623,
+          accuracyM: 0,
+          capturedAt: new Date(clock.now().getTime() + 90_000),
+        },
+      },
+    );
+    expect(submitted.evidence?.location?.capturedAt.getTime()).toBe(
+      clock.now().getTime() + 90_000,
+    );
+  });
+
   it("不带定位照常 Check-in / 提交：checkInLocation 与 evidence.location 字段不存在（未提供定位）", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
 
@@ -831,6 +871,11 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
         label: "采集时间公元 275760 年（超容差，#240）",
         ...baseFix(),
         capturedAt: new Date(8.64e15),
+      },
+      {
+        label: "采集时间早于 1970-01-01（超出 timestamptz 落库范围，#241 评审）",
+        ...baseFix(),
+        capturedAt: new Date(-8.64e15),
       },
     ];
     for (const { label: _label, ...location } of invalidLocations) {

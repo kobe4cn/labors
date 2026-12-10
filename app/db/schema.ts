@@ -4,6 +4,7 @@ import {
   bigserial,
   boolean,
   check,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -126,6 +127,26 @@ export const assignments = pgTable("assignments", {
   rejections: jsonb("rejections").$type<Rejection[]>().notNull().default([]),
   disputedAt: timestamp("disputed_at", { withTimezone: true, mode: "date" }),
   reminderSentAt: timestamp("reminder_sent_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
+  /**
+   * Check-in 定位（#165，#40 决定 2-A）：隐私数据，未提供时四列全 NULL。
+   * 经纬度 4 位小数用 float8（numeric 读回是字符串，不用），精度是米
+   * （入口 normalizeGeoFix 已限 0–100000，integer 不会溢出）。
+   */
+  checkInLat: doublePrecision("check_in_lat"),
+  checkInLng: doublePrecision("check_in_lng"),
+  checkInAccuracyM: integer("check_in_accuracy_m"),
+  checkInLocatedAt: timestamp("check_in_located_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
+  /** Completion Evidence 定位（#165）：同上，不进 evidence jsonb。 */
+  evidenceLat: doublePrecision("evidence_lat"),
+  evidenceLng: doublePrecision("evidence_lng"),
+  evidenceAccuracyM: integer("evidence_accuracy_m"),
+  evidenceLocatedAt: timestamp("evidence_located_at", {
     withTimezone: true,
     mode: "date",
   }),

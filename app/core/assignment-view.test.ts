@@ -163,4 +163,58 @@ describe("assignmentViewFor", () => {
     expect(view).not.toHaveProperty("evidence");
     expect(view.status).toBe("checkedIn");
   });
+
+  // 守卫（#241 评审追加）：不逐字段枚举，对无权查看者拿到的裁剪结果做
+  // 深度扫描——以后 Assignment 新增定位类字段（或嵌进别的字段）忘了裁剪，
+  // 这条会红，不用记得回来改这里的字段清单。
+  it.each(CASES.filter((c) => !c.visible))(
+    "$viewerLabel：裁剪结果深度扫描不出 GeoFix 形状的对象",
+    ({ viewer, viewerLabel }) => {
+      const view = assignmentViewFor(viewer, assignmentWithLocations());
+      expect(findGeoFixLike(view), viewerLabel).toBeUndefined();
+    },
+  );
+
+  it("深度扫描本身认得定位：未裁剪的 Assignment 里扫得出 GeoFix（守卫不空转）", () => {
+    // findGeoFixLike 若坏了（什么都扫不出），上面的守卫会空转成恒绿，
+    // 这里先证明它在未裁剪的对象上确实能找到定位。
+    expect(findGeoFixLike(assignmentWithLocations())).toEqual(CHECK_IN_FIX);
+    const { checkInLocation: _checkInLocation, ...onlyEvidence } =
+      assignmentWithLocations();
+    expect(findGeoFixLike(onlyEvidence)).toEqual(EVIDENCE_FIX);
+  });
 });
+
+/**
+ * 深度扫描值里的所有对象（含数组元素与嵌套对象），返回第一个
+ * 「GeoFix 形状」的对象——同时有 lat 和 lng 键；没有则 undefined。
+ * Date 跳过（它没有定位键，也不该遍历其内部属性）。
+ */
+function findGeoFixLike(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findGeoFixLike(item);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (value instanceof Date) {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null) {
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  if ("lat" in record && "lng" in record) {
+    return value;
+  }
+  for (const key of Object.keys(record)) {
+    const found = findGeoFixLike(record[key]);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return undefined;
+}
