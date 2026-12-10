@@ -1153,3 +1153,120 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
     });
   }
 });
+
+// #248：organizations / organization_members 的数据库兜底约束。core 层
+// （app/core/organization.ts）先挡非法输入，这里的 CHECK 与外键是第二道
+// 防线（ADR 0005），直接用 SQL 绕过 core 插入验证数据库会拒绝。
+describePg("organizations / organization_members 的 CHECK 与外键", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 先放一行合法组织，让后续插入不被 nzbn 约束先挡。 */
+  async function insertValidOrg(id: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO organizations (id, name, nzbn, created_at)
+       VALUES ($1, 'Kiwi Plumbing Ltd', '9429035681278', now())`,
+      [id],
+    );
+  }
+
+  it("CHECK：nzbn 非 13 位 ASCII 数字、gst_number 非 8–9 位 ASCII 数字都被拒绝", async () => {
+    const badNzbn = pool.query(
+      `INSERT INTO organizations (id, name, nzbn, created_at)
+       VALUES ('org-bad-nzbn', 'Kiwi Plumbing Ltd', 'abc', now())`,
+    );
+    await expect(badNzbn).rejects.toMatchObject({ code: "23514" });
+    await expect(badNzbn).rejects.toThrow(/organizations_nzbn_format/);
+
+    // 全角数字不是 ASCII 数字：PG 正则用 [0-9]，与 core 的 ASCII-only 等价。
+    const wideNzbn = pool.query(
+      `INSERT INTO organizations (id, name, nzbn, created_at)
+       VALUES ('org-wide-nzbn', 'Kiwi Plumbing Ltd', '１２３４５６７８９０１２３', now())`,
+    );
+    await expect(wideNzbn).rejects.toThrow(/organizations_nzbn_format/);
+
+    const badGst = pool.query(
+      `INSERT INTO organizations (id, name, nzbn, gst_number, created_at)
+       VALUES ('org-bad-gst', 'Kiwi Plumbing Ltd', '9429035681278', '12', now())`,
+    );
+    await expect(badGst).rejects.toMatchObject({ code: "23514" });
+    await expect(badGst).rejects.toThrow(/organizations_gst_number_format/);
+  });
+
+  it("CHECK：organization_members.role 只能是 admin / member", async () => {
+    await insertValidOrg("org-ok");
+    const badRole = pool.query(
+      `INSERT INTO organization_members (org_id, user_id, role)
+       VALUES ('org-ok', 'user-x', 'superuser')`,
+    );
+    await expect(badRole).rejects.toMatchObject({ code: "23514" });
+    await expect(badRole).rejects.toThrow(/organization_members_role_check/);
+  });
+
+  it("外键：org_id / user_id 指向不存在的行都被拒绝", async () => {
+    const user = await repo.createUser({
+      phone: "+64211234501",
+      role: "requester",
+    });
+    await insertValidOrg("org-ok");
+
+    const missingOrg = pool.query(
+      `INSERT INTO organization_members (org_id, user_id, role)
+       VALUES ('missing-org', $1, 'member')`,
+      [user.id],
+    );
+    await expect(missingOrg).rejects.toMatchObject({ code: "23503" });
+    await expect(missingOrg).rejects.toThrow(
+      /organization_members_org_id_organizations_id_fk/,
+    );
+
+    const missingUser = pool.query(
+      `INSERT INTO organization_members (org_id, user_id, role)
+       VALUES ('org-ok', 'missing-user', 'member')`,
+    );
+    await expect(missingUser).rejects.toMatchObject({ code: "23503" });
+    await expect(missingUser).rejects.toThrow(
+      /organization_members_user_id_users_id_fk/,
+    );
+  });
+
+  it("合法行放行：nzbn 13 位、gst_number 空或 8–9 位、成员指向真实行", async () => {
+    const user = await repo.createUser({
+      phone: "+64211234502",
+      role: "requester",
+    });
+    await expect(
+      pool.query(
+        `INSERT INTO organizations (id, name, nzbn, gst_number, created_at)
+         VALUES ('org-a', 'A Ltd', '9429035681278', '12345678', now())`,
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      pool.query(
+        `INSERT INTO organizations (id, name, nzbn, created_at)
+         VALUES ('org-b', 'B Ltd', '9429035681279', now())`,
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      pool.query(
+        `INSERT INTO organization_members (org_id, user_id, role)
+         VALUES ('org-a', $1, 'admin')`,
+        [user.id],
+      ),
+    ).resolves.toBeDefined();
+  });
+});
