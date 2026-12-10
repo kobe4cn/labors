@@ -5,6 +5,7 @@
 // users.lang，不直接改库。
 import { expect, test } from "@playwright/test";
 
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 
 test.describe.serial("错误页", () => {
@@ -13,23 +14,7 @@ test.describe.serial("错误页", () => {
 
     // 切到简体中文：与登录同款的原生表单提交（POST 自带本站 Origin），
     // /lang 的 action 写 users.lang，跳回 /。
-    await page.evaluate(() => {
-      const form = document.createElement("form");
-      form.method = "post";
-      form.action = "/lang";
-      for (const [name, value] of Object.entries({
-        lang: "zh-CN",
-        redirectTo: "/",
-      })) {
-        const input = document.createElement("input");
-        input.type = "hidden";
-        input.name = name;
-        input.value = value;
-        form.appendChild(input);
-      }
-      document.body.appendChild(form);
-      form.submit();
-    });
+    await switchLang(page, "zh-CN");
     // 跳回 / 后语言条随 root loader 的 lang 一起变中文。
     await expect(page.getByText("语言", { exact: true })).toBeVisible();
 
