@@ -1,5 +1,4 @@
 // RequesterShell 渲染测试：PC 顶栏导航与手机底部标签栏的响应式切换（MASTER.md 第 6 节）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
