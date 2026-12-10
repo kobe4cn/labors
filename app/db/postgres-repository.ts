@@ -3,6 +3,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Lang } from "../i18n";
+import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type {
   Assignment,
@@ -346,6 +347,9 @@ export class PostgresRepository implements Repository {
   }
 
   async getJob(id: string): Promise<Job | undefined> {
+    // 路由 id 直接进来（#325）：非法形状（含 NUL 会让 PG 抛 invalid byte
+    // sequence 的 500）按「不存在」处理，不碰数据库。
+    if (!isPlausibleId(id)) return undefined;
     const rows = await this.db
       .select()
       .from(schema.jobs)
@@ -369,6 +373,8 @@ export class PostgresRepository implements Repository {
   }
 
   async getCategory(id: string): Promise<Category | undefined> {
+    // 同 getJob（#325）：kebab 形式的 category id 过不了形状检查就是不存在。
+    if (!isPlausibleId(id)) return undefined;
     const rows = await this.db
       .select()
       .from(schema.categories)
@@ -461,6 +467,8 @@ export class PostgresRepository implements Repository {
   }
 
   async getAssignment(id: string): Promise<Assignment | undefined> {
+    // 同 getJob（#325）。
+    if (!isPlausibleId(id)) return undefined;
     const rows = await this.db
       .select()
       .from(schema.assignments)
@@ -643,6 +651,8 @@ export class PostgresRepository implements Repository {
   }
 
   async getUser(id: string): Promise<User | undefined> {
+    // 同 getJob（#325）：顺手把读路径也挡在形状检查后面。
+    if (!isPlausibleUserId(id)) return undefined;
     const rows = await this.db
       .select()
       .from(schema.users)
@@ -704,6 +714,8 @@ export class PostgresRepository implements Repository {
   }
 
   async getOrganization(id: string): Promise<Organization | undefined> {
+    // 同 getJob（#325）：org id 形状固定是小写 UUID，用更严的 isValidOrgId。
+    if (!isValidOrgId(id)) return undefined;
     const rows = await this.db
       .select()
       .from(schema.organizations)

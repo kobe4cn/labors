@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
+import { controlChars } from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -146,6 +147,25 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // 含 NUL 等控制字符的 id 在 PG 侧是 invalid byte sequence 的 500（#325），
+  // repository 层按「不存在」挡下后应与上面走同一个 404；页面请求与
+  // .data 请求走的是同一个 loader。
+  it.each(controlChars)(
+    "控制字符的 jobId（$label）：同样 404",
+    async ({ value }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const caught = await catchThrown(() =>
+        detail.loader(detailLoaderArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    },
+  );
 
   it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {
     const { detail, commitLogin } = await loadRoutes();
@@ -347,6 +367,24 @@ describe("/worker/jobs/:jobId action：抢单", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // 同 loader 侧（#325）：POST 到控制字符的 jobId 也是 404，不产生 Assignment。
+  it.each(controlChars)(
+    "控制字符的 jobId POST（$label）：同样 404，不产生 Assignment",
+    async ({ value }) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const caught = await catchThrown(() =>
+        detail.action(actionArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+    },
+  );
 });
 describe("/worker/jobs/:jobId shouldRevalidate：抢单输了要重读 loader", () => {
   // React Router 默认在 action 返回 4xx 后不重跑 loader；不覆盖的话，抢单

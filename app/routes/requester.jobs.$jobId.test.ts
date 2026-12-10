@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/requester.jobs.$jobId";
 import { InMemoryRepository } from "../core/fakes";
+import { controlChars } from "../test/malicious-inputs";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -214,4 +215,24 @@ describe("/requester/jobs/:jobId loader：404", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // 含 NUL 等控制字符的 id 在 PG 侧是 invalid byte sequence 的 500（#325），
+  // repository 层按「不存在」挡下后应与上面走同一个 404；页面请求与
+  // .data 请求走的是同一个 loader。
+  it.each(controlChars)(
+    "控制字符的 jobId（$label）：同样 404",
+    async ({ value }) => {
+      const { requesterJobDetail, commitLogin } = await loadRoutes();
+      await seedMyJob(state.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const caught = await catchThrown(() =>
+        requesterJobDetail.loader(
+          getDetailLoaderArgs(value, { Cookie: cookie }),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    },
+  );
 });

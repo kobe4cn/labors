@@ -10,6 +10,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments.$assignmentId";
+import { controlChars } from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -215,6 +216,24 @@ describe("/worker/assignments/:assignmentId loader：404", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // 含 NUL 等控制字符的 id 在 PG 侧是 invalid byte sequence 的 500（#325），
+  // repository 层按「不存在」挡下后应与上面走同一个 404；页面请求与
+  // .data 请求走的是同一个 loader。
+  it.each(controlChars)(
+    "控制字符的 assignmentId（$label）：同样 404",
+    async ({ value }) => {
+      const { loader, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const caught = await catchThrown(() =>
+        loader(assignmentLoaderArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    },
+  );
 
   it("别的 Worker 的 Assignment：同样 404，响应不带该单内容", async () => {
     const { loader, commitLogin } = await loadAssignment();
