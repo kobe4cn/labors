@@ -1,6 +1,5 @@
 // Field / Input / Textarea / Select 渲染测试（MASTER.md 第 7 节）：
 // 可见 label、帮助文字、就近错误（aria-describedby）、错误与禁用态样式。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 

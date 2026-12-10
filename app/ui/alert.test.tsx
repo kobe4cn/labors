@@ -1,6 +1,5 @@
 // Alert 渲染测试：四种色调的 soft 底 + 同系文字色、图标、role 与文案齐全
 // （MASTER.md 第 7 节：warning / destructive 是打断性提示用 role="alert"）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
