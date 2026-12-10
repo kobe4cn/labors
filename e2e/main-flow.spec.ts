@@ -482,14 +482,14 @@ test.describe.serial("主链路", () => {
         paintingRow.getByText("Inactive", { exact: true }),
       ).toBeVisible();
 
-      // requester-1 的发布页下拉：没有 Painting（15 项 + placeholder）。
+      // requester-1 的发布页下拉：没有 Painting（14 项 + placeholder 共 15 个 option）。
       const category = requester.getByLabel("Category");
       const options = category.locator("option");
       await requester.goto("/requester/jobs/new");
       await expect(options).toHaveCount(15);
       await expect(options.filter({ hasText: "Painting" })).toHaveCount(0);
 
-      // 回编辑页启用：列表状态回 Active，下拉恢复 16 项。
+      // 回编辑页启用：列表状态回 Active，下拉恢复 16 个 option。
       await page.goto("/operator/categories/painting");
       await page.getByRole("button", { name: "Activate" }).click();
       await expect(page).toHaveURL(/\/operator\/categories$/);
