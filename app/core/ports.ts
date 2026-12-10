@@ -205,6 +205,14 @@ export interface Category extends CategoryParams {
 }
 
 /**
+ * createCategory 的结果：id 不存在时插入并读回；id 已存在时不改动
+ * 已有行（区别于 saveCategory 的覆盖式 upsert），返回 duplicate-id。
+ */
+export type CreateCategoryResult =
+  | { ok: true; category: Category }
+  | { ok: false; reason: "duplicate-id" };
+
+/**
  * Job 发布时保存的 Category 参数快照（#173 只做存储，写入在 #8 的
  * 后续子票）：之后 Category 参数怎么改，这张 Job 仍按发布时的算。
  */
@@ -441,6 +449,11 @@ export interface Repository {
   getCategory(id: string): Promise<Category | undefined>;
   /** 按 id 新增或覆盖一个 Category（预置行也可覆盖）。 */
   saveCategory(category: Category): Promise<Category>;
+  /**
+   * 只插入一个 Category（#363）：id 已存在时不改动已有行，返回
+   * duplicate-id——运营后台新增页用它，避免 upsert 悄悄覆盖预置类目。
+   */
+  createCategory(category: Category): Promise<CreateCategoryResult>;
   /** 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。 */
   updateJob(job: Job): Promise<Job>;
   /**
