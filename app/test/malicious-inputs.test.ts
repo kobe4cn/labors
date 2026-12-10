@@ -16,6 +16,10 @@ import {
 import { resolveLang } from "../i18n";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import {
+  GuaranteeAmountError,
+  parseGuaranteeAmount,
+} from "../core/warranty-claim";
+import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
@@ -158,6 +162,30 @@ describe("isPlausibleId × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isPlausibleId(value)).toBe(false);
+  });
+});
+
+describe("parseGuaranteeAmount × 恶意输入用例集", () => {
+  // Guarantee 退款金额（#331）：Operator 填写的「元」十进制字符串，先过
+  // typeof / 长度 / 控制字符关卡再解析，非法一律 GuaranteeAmountError。
+  const CAP = 10_000;
+
+  it.each(controlChars)("$label：一律抛 GuaranteeAmountError", ({ value }) => {
+    expect(() => parseGuaranteeAmount(value, CAP)).toThrow(GuaranteeAmountError);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律抛 GuaranteeAmountError", ({ value }) => {
+    expect(() => parseGuaranteeAmount(value, CAP)).toThrow(GuaranteeAmountError);
+  });
+
+  it.each(emptyAndLong)("$label：一律抛 GuaranteeAmountError", ({ value }) => {
+    expect(() => parseGuaranteeAmount(value, CAP)).toThrow(GuaranteeAmountError);
+  });
+
+  it.each(nonStrings)("$label：一律抛 GuaranteeAmountError，不抛 TypeError", ({
+    value,
+  }) => {
+    expect(() => parseGuaranteeAmount(value, CAP)).toThrow(GuaranteeAmountError);
   });
 });
 

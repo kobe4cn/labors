@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
   NewWarrantyClaim,
   WarrantyClaimStore,
@@ -14,9 +15,14 @@ import { WarrantyClaimAlreadyOpenError } from "./warranty-claim";
  * 本文件不是测试文件（名字不带 .test.），由各实现的测试文件调用。
  */
 
-/** 每个用例拿一个干净的存储：make 建实例，reset 清掉上一条用例留下的数据。 */
+/**
+ * 每个用例拿一个干净的存储：make 建实例，reset 清掉上一条用例留下的
+ * 数据。ledger 读同一份账本（transitionWithEntries，#331）：内存实现传
+ * InMemoryRepository，PG 适配器传共享同一 pool 的 PostgresRepository。
+ */
 export interface WarrantyClaimStoreHandle {
   store: WarrantyClaimStore;
+  ledger: () => Promise<LedgerEntry[]>;
   reset: () => Promise<void>;
 }
 
@@ -40,9 +46,10 @@ export function warrantyClaimStoreContract(
 ): void {
   describe(name, () => {
     let store: WarrantyClaimStore;
+    let handle: WarrantyClaimStoreHandle;
 
     beforeEach(async () => {
-      const handle = await make();
+      handle = await make();
       store = handle.store;
       await handle.reset();
     });
@@ -114,6 +121,73 @@ export function warrantyClaimStoreContract(
           respondedAt: RAISED_AT,
         }),
       ).toBeUndefined();
+    });
+
+    it("transitionWithEntries：前置状态满足时改状态并原子追加账本条目", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const before = await handle.ledger();
+
+      const entries: NewLedgerEntry[] = [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount: 5_000,
+          jobId: "job-assignment-1",
+          memo: `Guarantee ${saved.id}`,
+        },
+        {
+          at: RAISED_AT,
+          from: "RECOVERY:worker-1",
+          to: "GUARANTEE",
+          amount: 5_000,
+          jobId: "job-assignment-1",
+          memo: `Recovery ${saved.id}`,
+        },
+      ];
+      const next = await store.transitionWithEntries(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        entries,
+      );
+
+      expect(next?.status).toBe("guaranteed");
+      expect(await store.get(saved.id)).toEqual(next);
+      const after = await handle.ledger();
+      expect(after.slice(before.length)).toEqual([
+        expect.objectContaining(entries[0]!),
+        expect.objectContaining(entries[1]!),
+      ]);
+    });
+
+    it("transitionWithEntries：前置状态不满足时返回 undefined，状态与账本都不动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      const before = await handle.ledger();
+
+      expect(
+        await store.transitionWithEntries(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [
+            {
+              at: RAISED_AT,
+              from: "GUARANTEE",
+              to: "REQUESTER:requester-1",
+              amount: 5_000,
+              memo: `Guarantee ${saved.id}`,
+            },
+          ],
+        ),
+      ).toBeUndefined();
+
+      expect((await store.get(saved.id))?.status).toBe("open");
+      expect(await handle.ledger()).toEqual(before);
     });
 
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {

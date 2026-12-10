@@ -10,6 +10,12 @@ import type { Cents } from "./money";
  * - `FEE`：平台收取的 Service Fee
  * - `PAYABLE:<workerId>`：Worker 应付，Acceptance 时由 `SECURED:<jobId>` 全额转入（不扣 Retention，ADR 0004）
  * - `PAIDOUT:<workerId>`：Payout（按周汇总转账）时引入，见 #38
+ * - `GUARANTEE`：平台 Guarantee 资金（#331）。Guarantee 退款从这里出资
+ *   赔给 Requester、由 Recovery 记回，净额恒 0（ADR 0004 边界 3：平台
+ *   自有资金赔付，不从 Worker 未结的 `PAYABLE:` 预扣）
+ * - `RECOVERY:<workerId>`：Worker 欠平台的 Recovery（#331），负余额为
+ *   未结；余额 = -balances(...).get(`RECOVERY:<workerId>`)，不从
+ *   `PAYABLE:` 预扣，扣回（#333）时另记 `PAYABLE:<w>` → `RECOVERY:<w>`
  *
  * 账本只追加：Repository 不提供 update / delete。
  */

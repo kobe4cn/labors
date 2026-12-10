@@ -11,6 +11,7 @@ import {
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
 } from "../core/warranty-claim";
+import type { NewLedgerEntry } from "../core/ledger";
 import { isPlausibleId } from "../core/ids";
 import * as schema from "./schema";
 import { isUniqueViolationOn } from "./postgres-repository";
@@ -64,6 +65,22 @@ function columnsOf(update: WarrantyClaimUpdate) {
     columns.closedAt = update.closedAt;
   }
   return columns;
+}
+
+/**
+ * ledger_entries 的列映射：私有复制自 postgres-repository.ts 的
+ * ledgerValues（那边不是导出的，也不为本票扩大它的可见性）。
+ */
+function ledgerValues(entry: NewLedgerEntry) {
+  return {
+    id: crypto.randomUUID(),
+    at: entry.at,
+    fromAccount: entry.from,
+    toAccount: entry.to,
+    amount: entry.amount,
+    jobId: entry.jobId ?? null,
+    memo: entry.memo,
+  };
 }
 
 export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
@@ -128,6 +145,35 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       )
       .returning();
     return rows[0] === undefined ? undefined : claimFromRow(rows[0]);
+  }
+
+  async transitionWithEntries(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+    entries: readonly NewLedgerEntry[],
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(id) || expected.length === 0) return undefined;
+    // Claim 状态与账本条目在同一个数据库事务里落库（安全与部署约定：
+    // 不能状态变了账没记）。并发下第二个事务的 UPDATE 被行锁挡住，放行
+    // 后重新判前置条件得 0 行，直接返回 undefined，不会重复记账。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(schema.warrantyClaims)
+        .set(columnsOf(update))
+        .where(
+          and(
+            eq(schema.warrantyClaims.id, id),
+            inArray(schema.warrantyClaims.status, [...expected]),
+          ),
+        )
+        .returning();
+      if (rows[0] === undefined) return undefined;
+      for (const entry of entries) {
+        await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      }
+      return claimFromRow(rows[0]);
+    });
   }
 
   async findOpenByAssignment(

@@ -722,6 +722,93 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #365（票面验收 2）：整条路径——Operator 从列表页页头的「New category」
+  // 入口进新增页建类目，Requester 在发布页下拉里看到并选中，夹具以这个
+  // 类目发布 Job（生产构建没有支付网关，发布页 POST 503，UI 发布在 #414）。
+  //
+  // 数据隔离（同上一步）：categories 表跨轮次保留，key / 名称 / Job 标题都
+  // 带 Date.now 的唯一后缀；收场（finally）把新类目停用——#305 断言下拉
+  // 16 个 option、#337 断言 15/16 个，新类目不能留在下拉里（没有删除接口）。
+  test("Operator 新增 Category：列表页入口进新增页建类目，Requester 发布页选中，夹具发布 Job（#365）", async () => {
+    const suffix = Date.now().toString(36);
+    const categoryId = `test-${suffix}`;
+    const nameEn = `E2E Category ${suffix}`;
+    const jobTitle = `E2E category job ${suffix}`;
+    const operator = operatorPage!;
+    const requester = requesterPage!;
+
+    try {
+      // 1. 列表页页头入口：链接指向 /operator/categories/new，点击进新增页。
+      await operator.goto("/operator/categories");
+      const newLink = operator.getByRole("link", { name: "New category" });
+      await expect(newLink).toHaveAttribute("href", "/operator/categories/new");
+      await newLink.click();
+      await expect(operator).toHaveURL(/\/operator\/categories\/new$/);
+      await expect(operator.getByLabel("Key (id)")).toBeVisible();
+
+      // 2. 填 key（唯一后缀）、双语言名称和五个必填参数（evidenceType 有
+      // 默认值、Price Guide 可留空）。两个 "Service Fee" 开头的 label 会
+      // 互相命中，getByLabel 用 exact。
+      await operator.getByLabel("Key (id)").fill(categoryId);
+      await operator.getByLabel("Name (English)").fill(nameEn);
+      await operator.getByLabel("Name (简体中文)").fill(`端到端类目 ${suffix}`);
+      await operator.getByLabel("Call-out Fee").fill("40");
+      await operator
+        .getByLabel("Service Fee (%)", { exact: true })
+        .fill("5");
+      await operator
+        .getByLabel("Service Fee (fixed)", { exact: true })
+        .fill("0.30");
+      await operator.getByLabel("Min. photos").fill("2");
+      await operator.getByLabel("Warranty (days)").fill("30");
+
+      // 3. 提交：跳回列表，新行显示 en 名称（operator 界面语言是 en）。
+      await operator.getByRole("button", { name: "Create category" }).click();
+      await expect(operator).toHaveURL(/\/operator\/categories$/);
+      await expect(
+        operator.getByRole("row", { name: new RegExp(nameEn) }),
+      ).toBeVisible();
+
+      // 4. Requester 发布页下拉出现新类目（en 名称）并选中。
+      const category = requester.getByLabel("Category");
+      const option = category.locator(`option[value="${categoryId}"]`);
+      await requester.goto("/requester/jobs/new");
+      await expect(option).toHaveText(nameEn);
+      await category.selectOption(categoryId);
+      await expect(category).toHaveValue(categoryId);
+
+      // 发布走夹具（生产构建发布 POST 503），断言快照类目是新建的、
+      // 列表页出现这条 Job（写法同 201-215 行）。
+      const job = await publishE2eJob("requester-1", jobTitle, categoryId);
+      expect(job.category?.categoryId).toBe(categoryId);
+      await requester.goto("/requester/jobs");
+      const row = requester
+        .getByRole("table")
+        .getByRole("row")
+        .filter({ hasText: jobTitle });
+      await expect(row).toBeVisible();
+      await expect(row.getByRole("cell").nth(3)).toContainText("NZ$120.00");
+    } finally {
+      // 5. 停用新类目，不留给下一轮的下拉：优先走 UI（编辑页 Deactivate），
+      // 页面流程走不通时（本用例中途失败）用 repo 直接停用兜底。
+      try {
+        await operator.goto(`/operator/categories/${categoryId}`);
+        await operator.getByRole("button", { name: "Deactivate" }).click();
+        await expect(operator).toHaveURL(/\/operator\/categories$/);
+        await expect(
+          operator
+            .getByRole("row", { name: new RegExp(nameEn) })
+            .getByText("Inactive", { exact: true }),
+        ).toBeVisible();
+      } catch {
+        const saved = await repo.getCategory(categoryId);
+        if (saved) {
+          await repo.saveCategory({ ...saved, active: false });
+        }
+      }
+    }
+  });
+
   // #338：zh-CN 下 Plumbing 的中文名是「水暖」（#181 评审定的译名）。走真实
   // /lang action 切语言（support/lang），断言完切回英文，不把语言偏好漏给
   // 后面的步骤。
