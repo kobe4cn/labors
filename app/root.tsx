@@ -87,7 +87,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   // 出错页拿不到 root loader 数据时，从错误数据里读语言（正常渲染时
   // useRouteError() 为 undefined，也回落英文）。
   const root = useRouteLoaderData<typeof loader>("root");
-  const lang = root?.lang ?? errorLang(useRouteError());
+  const routeError = useRouteError();
+  const lang = root?.lang ?? errorLang(routeError);
 
   return (
     <html lang={lang}>
@@ -120,6 +121,7 @@ export default function App() {
   return <Outlet />;
 }
 
+// 全局错误页（错误页本地化 1/2，issue 154）：按状态码分四类——403 没有权限、
 // 404 页面不存在、其余 4xx（405 等，写请求到不存在地址就是 405）「无法处理这个请求」、
 // 5xx 与抛出的未知错误统一「出错了请稍后再试」。文案只走字典，不透传
 // statusText / error.message（requireRole 抛的 data(null, { status }) 本就没有
