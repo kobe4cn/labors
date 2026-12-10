@@ -25,6 +25,7 @@ import type {
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
+  isOperatorPermission,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
 } from "../core/ports";
@@ -193,7 +194,10 @@ function userFromRow(row: UserRow): User {
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
   if (row.lang !== null) user.lang = row.lang;
-  if (row.operatorPermission !== null) {
+  // fail-closed（#216）：$type 只是类型断言，库里可能存着白名单外的
+  // 脏值（约束缺失期间写入的存量行）；只认白名单内的值，其余不放键、
+  // 不抛错——抛错会让这个用户的每个页面都 500，不放键按普通运营对待。
+  if (isOperatorPermission(row.operatorPermission)) {
     user.operatorPermission = row.operatorPermission;
   }
   return user;
