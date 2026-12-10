@@ -134,6 +134,10 @@ export default function OperatorCategoryEditPage() {
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
+  // 两个表单各自的 loading：带 intent 键的是停用 / 启用表单，否则是参数表单。
+  const submittingStatus =
+    submitting && navigation.formData?.has("intent") === true;
+  const submittingParams = submitting && !submittingStatus;
 
   // 400（errors + values）时回填用户输入；首次进入回填 loader 的当前参数。
   const filled = actionData?.values ?? values;
@@ -264,7 +268,7 @@ export default function OperatorCategoryEditPage() {
           <div className="mt-6">
             <Button
               type="submit"
-              loading={submitting}
+              loading={submittingParams}
               loadingLabel={t(lang, "operator.categoryEdit.saving")}
             >
               {t(lang, "operator.categoryEdit.save")}
@@ -286,7 +290,7 @@ export default function OperatorCategoryEditPage() {
               name="intent"
               value={active ? "deactivate" : "activate"}
               variant={active ? "destructive" : "secondary"}
-              loading={submitting}
+              loading={submittingStatus}
               loadingLabel={t(lang, "operator.categoryEdit.saving")}
             >
               {active
