@@ -1,6 +1,7 @@
 // 发布表单解析（#168 最小解析，#170 完整不可信输入校验）：字段是字符串、
-// 非空、长度在上限内、无控制字符、价格能解析且大于 0、日期时间能换算成
-// UTC。Core 的拒绝（开始时间在过去等）映射到字段归 #225。
+// 非空（标题 / 描述按剥掉不可见字符后的值判定，#289）、长度在上限内、无
+// 控制字符、价格能解析且大于 0、日期时间能换算成 UTC。Core 的拒绝（开始
+// 时间在过去等）映射到字段归 #225。
 import { describe, expect, it } from "vitest";
 
 import { MAX_JOB_PRICE_CENTS } from "../core/money";
@@ -9,6 +10,7 @@ import {
   emptyAndLong,
   fullWidthDigits,
   invisibleAndBidi,
+  nonAsciiLookalikes,
 } from "../test/malicious-inputs";
 import {
   MAX_DESCRIPTION_LENGTH,
@@ -399,6 +401,35 @@ describe("parsePublishForm × 恶意输入用例集（#170）", () => {
     }
   });
 
+  // 近形字符（全角斜杠等）在自由文本里放行并逐字保留（#227 上
+  // sandcastle:decided 的决定）：标题、描述不是 URL，不做非 ASCII 过滤。
+  // 这两组用例防止以后误加一刀切的非 ASCII 拦截。
+  it.each(nonAsciiLookalikes)(
+    "标题（$label）→ ok: true，入库值逐字等于输入",
+    ({ value }) => {
+      const form = validForm();
+      form.set("title", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.input.title).toBe(value);
+      }
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "描述（$label）→ ok: true，入库值逐字等于输入",
+    ({ value }) => {
+      const form = validForm();
+      form.set("description", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.input.description).toBe(value);
+      }
+    },
+  );
+
   // 价格的长度检查用未 trim 的原值：10k 字符串远超 MAX_PRICE_INPUT_LENGTH
   // → invalidPrice；空 / 只有空白先在 required 一关拦下。
   it.each(
@@ -475,17 +506,44 @@ describe("parsePublishForm × 恶意输入用例集（#170）", () => {
   });
 
   // #288：不可见与双向控制字符、单独代理字符、U+FFFD（非法 UTF-8 解码
-  // 后的落点）——标题、描述都拒绝，错误码沿用 invalidCharacters。用例集里
-  // 有几条本票放行或不在范围，按 label 过滤：单独的 ZWJ（U+200D）放行
-  //（#227 决定：ZWJ / ZWNJ 夹在文本中间放行）；开头的 BOM 被 JS trim 当
-  // 空白去掉（判定在 trim 后的值上）；LRM / RLM / ALM 不在本票范围。
+  // 后的落点）。#289 起用例集按结果分两组：只剩不可见字符（label 以
+  //「（单独）」结尾的单字符用例，含 LRM / RLM / ALM / ZWJ——只剩它们同样
+  // 显示成空标题）判空剥离后为空，按 required 断言；夹在文字中间的单独高
+  // 代理、经 FormData 变成 U+FFFD 的单独低代理仍报 invalidCharacters。
+  // 开头的 BOM 被 JS trim 当空白去掉（ok: true），不在任何一组。
+  const invisibleOnlyRequired = invisibleAndBidi.filter(({ label }) =>
+    label.endsWith("（单独）"),
+  );
   const invisibleRejected = invisibleAndBidi.filter(
-    ({ label }) =>
-      !label.includes("U+200D") &&
-      !label.includes("BOM") &&
-      !label.includes("U+200E") &&
-      !label.includes("U+200F") &&
-      !label.includes("U+061C"),
+    ({ label }) => !label.endsWith("（单独）") && !label.includes("BOM"),
+  );
+
+  it.each(invisibleOnlyRequired)(
+    "标题只剩不可见字符（$label）→ required，values 原样保留",
+    ({ value }) => {
+      const form = validForm();
+      form.set("title", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.title).toBe("required");
+        expect(result.values.title).toBe(value);
+      }
+    },
+  );
+
+  it.each(invisibleOnlyRequired)(
+    "描述只剩不可见字符（$label）→ required，values 原样保留",
+    ({ value }) => {
+      const form = validForm();
+      form.set("description", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.description).toBe("required");
+        expect(result.values.description).toBe(value);
+      }
+    },
   );
 
   it.each(invisibleRejected)(
@@ -635,5 +693,44 @@ describe("parsePublishForm：不可见字符夹在文本中间与放行用例（
     const form = validForm();
     form.set("description", value);
     expect(parsePublishForm(form).ok).toBe(true);
+  });
+});
+
+describe("parsePublishForm：只剩不可见字符的标题 / 描述（#289）", () => {
+  // 组合形态（多个零宽、零宽夹空白）也按 required：先剥再 trim 才能判出
+  // 空。单独的 ZWNJ（U+200C）不在共用用例集里，这里补上。这些值剥掉不可
+  // 见字符前都过不了「非空」这关，values 原样回填，不建单。
+  it.each([
+    { label: "单独 ZWNJ \\u200C", value: "\u200C" },
+    { label: "单独 BOM \\uFEFF", value: "\uFEFF" },
+    { label: "零宽组合 \\u200B\\u200D", value: "\u200B\u200D" },
+    { label: "空白夹词连接符 \" \\u2060 \"", value: " \u2060 " },
+    { label: "零宽空格夹空白 \\u200B \\u200B", value: "\u200B \u200B" },
+  ])("标题只剩不可见字符（$label）→ required，values 原样保留", ({ value }) => {
+    const form = validForm();
+    form.set("title", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.title).toBe("required");
+      expect(result.values.title).toBe(value);
+    }
+  });
+
+  it.each([
+    { label: "单独 ZWNJ \\u200C", value: "\u200C" },
+    { label: "单独 BOM \\uFEFF", value: "\uFEFF" },
+    { label: "零宽组合 \\u200B\\u200D", value: "\u200B\u200D" },
+    { label: "空白夹词连接符 \" \\u2060 \"", value: " \u2060 " },
+    { label: "零宽空格夹空白 \\u200B \\u200B", value: "\u200B \u200B" },
+  ])("描述只剩不可见字符（$label）→ required，values 原样保留", ({ value }) => {
+    const form = validForm();
+    form.set("description", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.description).toBe("required");
+      expect(result.values.description).toBe(value);
+    }
   });
 });

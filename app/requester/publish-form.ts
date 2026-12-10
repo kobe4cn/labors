@@ -1,9 +1,10 @@
 // 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
-// 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符）：字段是
-// 字符串、非空、长度在上限内、无控制字符与不可见 / 非法字符、价格能
-// 解析且大于 0、日期时间能按新西兰本地墙钟换算成 UTC。Core 的拒绝
-//（开始时间在过去、领先超 60 天、开始晚于结束）由路由映射到字段
-//（#225）。纯函数，路由 action 与测试都直接调。
+// 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符，#289 只剩
+// 不可见字符的标题 / 描述按 required）：字段是字符串、非空（标题 / 描述
+// 按剥掉不可见字符后的值判定）、长度在上限内、无控制字符与不可见 / 非
+// 法字符、价格能解析且大于 0、日期时间能按新西兰本地墙钟换算成 UTC。
+// Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束）由路由映射
+// 到字段（#225）。纯函数，路由 action 与测试都直接调。
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
@@ -65,6 +66,19 @@ const CONTROL_CHARS_KEEP_TAB_NEWLINE =
  */
 const INVISIBLE_OR_INVALID =
   /[\u0080-\u009f\u202a-\u202e\u2066-\u2069\u200b\u2060\ufeff\ufffd]/;
+
+/**
+ * 判空专用（#289）的不可见字符剥离集：C1、双向覆盖 / isolate / 标记
+ *（含 LRM / RLM / ALM）、零宽（U+200B–U+200D）与 U+FEFF。与上面
+ * INVISIBLE_OR_INVALID 差两处：多含 U+200C / U+200D / LRM / RLM / ALM
+ *——它们夹在文本中间放行（#227 决定），但只剩它们时同样显示成空标题，
+ * 按 required 处理；不含 U+FFFD（非法 UTF-8 的替换字符，继续报
+ * invalidCharacters）。带 g 标志整体剥掉，只用 .replace()、不做 .test()
+ *（g 标志的 lastIndex 会串状态），所以与 INVISIBLE_OR_INVALID 分开成
+ * 两个正则。
+ */
+const INVISIBLE_FOR_EMPTY =
+  /[\u0080-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060\ufeff]/g;
 
 // 长度按 JS 字符串长度（UTF-16 码元）计：emoji 等增补平面字符算 2。
 // 前端加 maxLength 只是体验提示，边界在服务端这里。
@@ -143,7 +157,16 @@ export function parsePublishForm(form: FormData): PublishFormResult {
   const errors: Partial<Record<PublishField, PublishErrorCode>> = {};
 
   for (const name of Object.keys(values) as PublishField[]) {
-    if (values[name].trim() === "") {
+    // #289：标题、描述先剥掉不可见字符再 trim 判空——只剩零宽 / C1 /
+    // bidi 一类不可见字符时按 required 处理，不再出现「列表里显示成空
+    // 标题」的 Job。先剥再 trim 才能判出「U+200B + 空格 + U+200B」这类
+    // 组合（trim() 不去 U+0085，C1 只能靠剥离）。剥离只用于判空：values
+    // 与入库值保持原样。价格、日期、开始 / 结束时间照旧只 trim。
+    const forEmpty =
+      name === "title" || name === "description"
+        ? values[name].replace(INVISIBLE_FOR_EMPTY, "")
+        : values[name];
+    if (forEmpty.trim() === "") {
       errors[name] = "required";
     }
   }
