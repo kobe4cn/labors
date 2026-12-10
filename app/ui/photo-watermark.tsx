@@ -1,7 +1,9 @@
 // PhotoWatermark（issue 167，#40 决定 2-A）：在照片上叠加采集时间与定位的
-// 水印——原图不改，文字是叠在图片上的独立元素；没有定位时显示
-// 「未提供定位」（Requester 和 Operator 可见）。组件只负责展示，
-// 挂到具体页面归 #49。定位是隐私数据：水印与坐标不写 console、不进日志。
+// 水印——原图不改，文字是叠在图片上的独立元素。没有定位时由必填参数
+// showNoLocation 区分两种情况（#49 决定 4）：true 显示「未提供定位」
+//（Requester 和 Operator 可见），false 完全不渲染文字层（Worker 自己的
+// 照片，不向 Worker 提示「这单没带定位」）。组件只负责展示，挂到具体
+// 页面归 #49。定位是隐私数据：水印与坐标不写 console、不进日志。
 // 时间按界面语言在新西兰时区（Pacific/Auckland）格式化，格式照
 // app/i18n/datetime.ts 的约定（那边常量未导出，这里自带一份）。
 import type { GeoFix } from "../core/ports";
@@ -56,18 +58,25 @@ export function PhotoWatermark({
   alt,
   location,
   lang,
+  showNoLocation,
 }: {
   src: string;
   alt: string;
   location: GeoFix | undefined;
   lang: Lang;
+  /** 没有定位时是否显示「未提供定位」（#49 决定 4）：Requester / Operator
+   * 页面传 true；Worker 页面传 false——「未提供定位」只给对查看方，
+   * Worker 自己的照片干脆不渲染文字层（#40 决定 2-A）。 */
+  showNoLocation: boolean;
 }) {
   return (
     <div className="relative">
       <img src={src} alt={alt} className="h-auto w-full" />
-      <p className="absolute inset-x-0 bottom-0 bg-foreground/70 px-3 py-1.5 text-xs text-background">
-        {watermarkText(location, lang)}
-      </p>
+      {(location !== undefined || showNoLocation) && (
+        <p className="absolute inset-x-0 bottom-0 bg-foreground/70 px-3 py-1.5 text-xs text-background">
+          {watermarkText(location, lang)}
+        </p>
+      )}
     </div>
   );
 }

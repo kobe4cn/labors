@@ -8,9 +8,10 @@
 // Worker 侧（#235）：可抢列表 → 详情抢单 → Assignment 详情 → 列表消失 →
 // worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
-// Check-in / Evidence 与 Acceptance / 打回 / Payout 页面还没做），在 Requester
-// 详情页断言状态推进：第一张 Job（worker-1 在 UI 上抢的那张）走到 Accepted，
-// 第二张跑打回 → Dispute；对应 UI 步骤是 test.fixme（标各自归属的子票）。
+// Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；Acceptance /
+// 打回 / Payout 页面还没做），在 Requester 详情页断言状态推进：第一张 Job
+// （worker-1 在 UI 上抢的那张）走到 Accepted，第二张跑打回 → Dispute；对应
+// UI 步骤仍是 test.fixme（标各自归属的子票）。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -22,6 +23,8 @@ import {
   checkIn,
   grab,
   grabAndCheckIn,
+  PLACEHOLDER_JPEG_PHOTO,
+  PLACEHOLDER_PHOTO,
   publishE2eJob,
   rejectOnce,
   submitEvidence,
@@ -482,6 +485,181 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // Worker 的 UI Check-in 与 Completion Evidence（#320，原 #238 的 fixme）：
+  // 独立新工单（不动上面 UI 抢的 assignmentId，#301 的 Timeline 用例还要
+  // 用它）。浏览器不给定位权限——getCurrentPosition 失败，正好验证
+  // 「拿不到定位时不带定位照常提交」（#40 人工确认）。提交按钮会先采集
+  // 定位再 requestSubmit，断言全用 web-first 等待，不等固定延时。
+  test("Worker 在 UI 上 Check-in 并提交 Completion Evidence（#320）", async () => {
+    const page = workerPage!;
+    const formsJob = await publishE2eJob("requester-1", "E2E worker forms job");
+    const formsAssignment = await grab("worker-1", formsJob.id);
+    await page.goto(`/worker/assignments/${formsAssignment.id}`);
+
+    const items = page.locator("ol li");
+    // 1. 到场签到：上传一张 jpg 开工前照片（表单卡片消失、Timeline 已签到
+    //    变 done）。
+    await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
+    await page
+      .locator('input[name="photo"]')
+      .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page.getByRole("button", { name: "Check in", exact: true }).click();
+    await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
+    await expect(items.nth(1).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+    // 签到照片显示出来；Worker 自己的照片不渲染「未提供定位」(#40 2-A)。
+    await expect(
+      page.getByAltText("Photo before starting"),
+    ).toBeVisible();
+    await expect(page.getByText("Location not provided")).toHaveCount(0);
+    // 签到表单已被完工表单替换。
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toBeVisible();
+
+    // 2. 提交完工凭证：照片 + 说明（Timeline 已提交完工凭证变 done）。
+    await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+    await page
+      .locator('textarea[name="note"]')
+      .fill("Mowed and edged the lawn.");
+    await page.getByRole("button", { name: "Submit evidence" }).click();
+    await expect(items.nth(2)).not.toHaveAttribute("aria-current", "step");
+    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(3)).toHaveAttribute("aria-current", "step");
+    // 说明按原文显示，已提交的照片不带「未提供定位」。
+    await expect(page.getByText("Mowed and edged the lawn.")).toBeVisible();
+    await expect(
+      page.getByAltText("Submitted evidence", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Location not provided")).toHaveCount(0);
+    // 完工表单消失：evidenceSubmitted 后没有可做的表单。
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toHaveCount(0);
+
+    // 3. 状态推进后再次提交（直接 POST，与 UI 提交同形）：409，渲染出的
+    //    页面带字典里的冲突文案（不回显 Core 的英文 message）。
+    const origin = new URL(page.url()).origin;
+    const again = await page.request.post(
+      `/worker/assignments/${formsAssignment.id}`,
+      {
+        headers: { Origin: origin },
+        multipart: {
+          intent: "evidence",
+          photos: PLACEHOLDER_PHOTO,
+          note: "Trying again",
+        },
+      },
+    );
+    expect(again.status()).toBe(409);
+    expect(await again.text()).toContain(
+      "This assignment can no longer accept this. Please refresh the page.",
+    );
+
+    // 4. 直接打开签到照片的 /photos/<ref>：200，Content-Type 与上传的
+    //    jpg 一致（照片已落到持久化存储，不只在内存里）。
+    const beforePhotoSrc = await page
+      .getByAltText("Photo before starting")
+      .getAttribute("src");
+    expect(beforePhotoSrc).toMatch(/^\/photos\/[^/]+$/);
+    const photo = await page.request.get(beforePhotoSrc!);
+    expect(photo.status()).toBe(200);
+    expect(photo.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
+    );
+  });
+
+  // 400 后重交不带旧定位（#320 验收 2，review 意见 1）：同一个完工表单
+  // 第一次采集成功、因说明只有空白被打回 400；第二次采集失败时，隐藏的
+  // location.* 必须是空串，不能沿用上一次的坐标。新开一个同 context 的
+  // 页面（共享 worker-1 登录态），用 init script 替换 geolocation：第 1 次
+  // 成功、之后都失败。
+  test("Worker 完工表单 400 后重交、定位失败时不带上次的旧坐标（#320）", async () => {
+    const page = await workerPage!.context().newPage();
+    try {
+      await page.addInitScript(() => {
+        // Playwright 拿不到带文件的 multipart 请求体（postDataBuffer 为
+        // null），所以在页面里包一层 fetch，记下每次提交的 location.lat。
+        const seen: (string | null)[] = [];
+        (window as unknown as { __locationLats: typeof seen }).__locationLats =
+          seen;
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          // React Router 提交时传的是带 FormData 请求体的 Request。
+          if (input instanceof Request && input.method === "POST") {
+            const lat = (await input.clone().formData()).get("location.lat");
+            seen.push(typeof lat === "string" ? lat : null);
+          }
+          return originalFetch(input, init);
+        };
+        let calls = 0;
+        const stub = {
+          getCurrentPosition(
+            success: PositionCallback,
+            error?: PositionErrorCallback | null,
+          ) {
+            calls += 1;
+            const call = calls;
+            // 真实 API 总是异步回调；同步回调里 requestSubmit 会被忽略。
+            setTimeout(() => {
+              if (call === 1) {
+                success({
+                  coords: { latitude: -36.85, longitude: 174.76, accuracy: 12 },
+                  timestamp: Date.now(),
+                } as GeolocationPosition);
+              } else {
+                error?.({ code: 1, message: "denied" } as GeolocationPositionError);
+              }
+            }, 0);
+          },
+        };
+        Object.defineProperty(Navigator.prototype, "geolocation", {
+          configurable: true,
+          get: () => stub,
+        });
+      });
+
+      const staleJob = await publishE2eJob("requester-1", "E2E stale location job");
+      const staleAssignment = await grabAndCheckIn("worker-1", staleJob.id);
+      await page.goto(`/worker/assignments/${staleAssignment.id}`);
+
+      const submittedLats = () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __locationLats: (string | null)[] })
+              .__locationLats,
+        );
+
+      // 1. 定位成功 + 说明只有空白 → 400 字段错误；这次提交带了 lat。
+      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page.locator('textarea[name="note"]').fill("   ");
+      await page.getByRole("button", { name: "Submit evidence" }).click();
+      await expect(page.getByText("Please describe the work done.")).toBeVisible();
+      await expect.poll(submittedLats).toEqual(["-36.85"]);
+
+      // 2. 改好说明重交，这次定位失败 → location.lat 是空串，照常提交成功。
+      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page
+        .locator('textarea[name="note"]')
+        .fill("Fixed the tap after the first try.");
+      await page.getByRole("button", { name: "Submit evidence" }).click();
+      await expect.poll(submittedLats).toHaveLength(2);
+      expect(await submittedLats()).toEqual(["-36.85", ""]);
+      await expect(
+        page.getByRole("button", { name: "Submit evidence" }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByText("Fixed the tap after the first try."),
+      ).toBeVisible();
+    } finally {
+      await page.close();
+    }
+  });
+
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
   // operator-2 在 Painting 编辑页点「停用」→ 列表状态变 Inactive；requester-1
   // 的发布页下拉不再出现 Painting；回来点「启用」→ 状态回 Active、下拉恢复。
@@ -543,11 +721,6 @@ test.describe.serial("主链路", () => {
       page.getByRole("row", { name: /Plumbing/ }).getByRole("link", { name: "Edit" }),
     ).toBeVisible();
   });
-
-  // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在
-  // 下一个用例里代做（support/flow 直调 Marketplace 命令）。抢单已由上面
-  // worker-1 的 UI 用例完成（#235）。
-  test.fixme("Worker 的 Check-in 与提交 Completion Evidence（#238）", async () => {});
 
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
