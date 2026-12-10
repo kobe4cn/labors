@@ -57,11 +57,11 @@ Assignment 结束后 Requester 与 Worker 互相给出的评分，双向可见�
 _Avoid_: Review、评价分
 
 **Equipment**:
-Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。
+Worker 拥有、可用于完成 Job 的交通工具或器材，如轿车、Ute、厢式货车、Trailer。Job 可以要求其中零到多项，Worker 拥有全部要求的 Equipment 才能看到该 Job。
 _Avoid_: Vehicle（作为统称时）、Asset、Tool
 
 **Service Area**:
-Worker 的常驻地点加接单半径，决定其能看到哪些 Job。
+Worker 的常驻 suburb 加接单半径（km），决定其能看到哪些 Job。距离按 suburb 中心点计算（平台内置的 NZ suburb 中心点表），Job 的 suburb 查不到时对所有 Worker 都不可见，只在 Operator 端显示。
 _Avoid_: 区域、Zone、Territory
 
 ### 工作
@@ -71,7 +71,7 @@ Requester 发布的一项工作，写明工作内容、地址和一口价。
 _Avoid_: 订单、Order、需求、Task、单子
 
 **Time Window**:
-Job 要求完成的开始与截止时间；到开始时间仍无人 Grab 则 Job 过期并全额退款。
+Job 要求完成的开始与截止时间；到开始时间仍无人 Grab 则 Job 过期并全额退款（含 Service Fee）。
 _Avoid_: 预约时间、Schedule、Slot
 
 **Pickup Reference**:
@@ -79,7 +79,7 @@ _Avoid_: 预约时间、Schedule、Slot
 _Avoid_: 提货码、Order number、PO
 
 **Category**:
-平台统一维护的 Job 工作类别，如送货、搬运、家政清洁、园艺、一般维修、开锁，以及水、电、燃气等持牌类；决定质保期、Call-out Fee、凭证要求和接单所需的 Credential。名称来源：预置类目的文案在 i18n 字典，运营后台新增的类目名称存在 `categories.names`（ADR 0008）。
+平台统一维护的 Job 工作类别，如送货、搬运、家政清洁、园艺、一般维修、开锁，以及水、电、燃气等持牌类；决定质保期、Call-out Fee、凭证要求（含完工照片的最少张数，默认 2 张）和接单所需的 Credential。名称来源：预置类目的文案在 i18n 字典，运营后台新增的类目名称存在 `categories.names`（ADR 0008）。
 _Avoid_: 工种、Skill、Tag、Service type
 
 **Price Guide**:
@@ -99,15 +99,15 @@ _Avoid_: Early access、VIP 时段
 _Avoid_: 派单、Order
 
 **Check-in**:
-Worker 到达 Job 地址后在平台上的到场确认，附带定位和 Before Photo。
+Worker 到达 Job 地址后在平台上的到场确认，附带定位（可选）和至少 1 张 Before Photo；送货类在取货点 Check-in，Before Photo 即取货照片。
 _Avoid_: 签到、打卡、Arrival
 
 **Completion Evidence**:
-Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位水印；施工类为 Before Photo 与 After Photo 的对比，送货类为取货照片与送达照片。
+Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位水印；施工类为 Before Photo 与 After Photo 的对比，送货类为取货照片与送达照片。照片张数不少于 Category 的最少张数；拍摄时间须在 Grab 到提交之间（前后各容差 10 分钟）。
 _Avoid_: 凭据、Proof、Attachment
 
 **Variation**:
-Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付。
+Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付；补付的金额按发布时的同一费率另收 Service Fee 的比例部分（不再收固定部分）。
 _Avoid_: 加价、Change order、Extra
 
 **Acceptance**:
@@ -131,7 +131,7 @@ Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Cal
 _Avoid_: 撤单、Refund request
 
 **Abandonment**:
-Worker 抢单后放弃 Assignment，扣减该 Worker 的 Reliability；发生在 Time Window 开始前则 Job 重新回到可抢状态，开始后则 Job 过期并全额退款。
+Worker 抢单后放弃 Assignment，扣减该 Worker 的 Reliability；发生在 Time Window 开始前则 Job 重新回到可抢状态，开始后则 Job 过期并退还全部 Job 价格（Service Fee 不退）。
 _Avoid_: 弃单、Worker cancellation、No-show（仅指未到场时）
 
 ### 资金
@@ -165,5 +165,5 @@ Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured
 _Avoid_: 上门费、Visit fee、Cancellation fee
 
 **Service Fee**:
-平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。
+平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退（ADR 0004）。
 _Avoid_: 佣金、Commission、手续费、Platform fee
