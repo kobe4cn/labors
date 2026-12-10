@@ -16,7 +16,11 @@ const LOADER_DATA = {
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
 };
 
-function renderNewJob(paymentsAvailable: boolean, lang: Lang = "en"): string {
+function renderNewJob(
+  paymentsAvailable: boolean,
+  lang: Lang = "en",
+  actionData?: unknown,
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/requester.jobs.new",
@@ -31,6 +35,10 @@ function renderNewJob(paymentsAvailable: boolean, lang: Lang = "en"): string {
         loaderData: {
           "routes/requester.jobs.new": { ...LOADER_DATA, lang, paymentsAvailable },
         },
+        actionData:
+          actionData === undefined
+            ? undefined
+            : { "routes/requester.jobs.new": actionData },
       }}
     />,
   );
@@ -58,5 +66,20 @@ describe("/requester/jobs/new 渲染：支付入口（打回 3）", () => {
     expect(html).not.toContain("测试支付");
     expect(html).not.toContain("确认并付款");
     expect(html).toContain("在线支付尚未开放");
+  });
+});
+
+// #226
+describe("/requester/jobs/new 渲染：actionData 防御", () => {
+  // action 返回过裸 Response 一类的非对象值时页面不该崩（现在 action 的 403
+  // 已改为 throw，这里是组件层的回归防线：去掉 typeof 判断就会变红）。
+  it.each([
+    { label: "字符串", actionData: "boom" },
+    { label: "null", actionData: null },
+  ])("actionData 为非对象（$label）：渲染不抛错、仍出现表单", ({ actionData }) => {
+    const html = renderNewJob(true, "en", actionData);
+
+    expect(html).toContain('name="title"');
+    expect(html).toContain("Confirm and pay");
   });
 });
