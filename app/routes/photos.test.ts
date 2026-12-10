@@ -201,6 +201,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe("image/png");
     expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
@@ -355,6 +356,43 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(response.headers.get("Content-Type")).toBe(
       "application/octet-stream",
     );
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  });
+
+  it("存储里的 contentType 不在白名单（text/html）：读回回退 application/octet-stream（#319，挡旧数据或存储脏值）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([7, 8]), "text/html");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.headers.get("Content-Type")).toBe(
+      "application/octet-stream",
+    );
+  });
+
+  it("别的 Worker 用已知合法 ref：404 且存储的 get 没被调用（#319：判权先于读存储）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-2",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
   });
 
   it("生产构建下当事人能读：不再整体 404（去掉 requireDev）", async () => {
@@ -434,8 +472,11 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
 });
 
 describe("/photos/:ref 路由级响应头（决定 B1，.data 变体也要带）", () => {
-  it("headers() 声明 Cache-Control: private, no-store", async () => {
+  it("headers() 声明 Cache-Control: private, no-store 与 X-Content-Type-Options: nosniff（#319）", async () => {
     const photos = await import("./photos");
-    expect(photos.headers()).toEqual({ "Cache-Control": "private, no-store" });
+    expect(photos.headers()).toEqual({
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
   });
 });

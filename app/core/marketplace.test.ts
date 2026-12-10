@@ -1039,6 +1039,50 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(stored?.evidence).not.toHaveProperty("location");
   });
 
+  it("对象形式照片、contentType 在白名单内：put 收到该类型（#319）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: {
+        data: new Uint8Array([1, 2, 3]),
+        contentType: "image/png",
+      },
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        { data: new Uint8Array([4, 5]), contentType: "image/png" },
+        "after-photo-bytes",
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    expect(photos.puts.map((put) => put.contentType)).toEqual([
+      "image/png",
+      "image/png",
+      undefined,
+    ]);
+  });
+
+  it("对象形式照片、contentType 不在白名单：put 收到 undefined（#319）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: {
+        data: new Uint8Array([1, 2, 3]),
+        contentType: "text/html",
+      },
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [{ data: new Uint8Array([4, 5]), contentType: "text/html" }],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    expect(photos.puts.map((put) => put.contentType)).toEqual([
+      undefined,
+      undefined,
+    ]);
+  });
+
   it("定位非法被拒：不上传照片、不推进状态、不记账（#165：传了但不合法整单拒绝）", async () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
