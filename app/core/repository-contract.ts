@@ -18,6 +18,7 @@ import type {
   OtpChallenge,
   Rejection,
   Repository,
+  WorkerProfile,
 } from "./ports";
 
 /**
@@ -1598,6 +1599,95 @@ export function repositoryContract(
       expect(results.filter((r) => r)).toHaveLength(1);
       expect(results.filter((r) => !r)).toHaveLength(1);
       expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+    });
+
+    describe("Worker profile（getWorkerProfile / saveWorkerProfile）", () => {
+      it("saveWorkerProfile 原样读回；没存过时返回 undefined", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        expect(await repo.getWorkerProfile(worker.id)).toBeUndefined();
+
+        const profile: WorkerProfile = {
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving", "garden-rubbish"],
+          equipment: ["car", "trailer"],
+        };
+        const saved = await repo.saveWorkerProfile(profile);
+        expect(saved).toEqual(profile);
+        expect(await repo.getWorkerProfile(worker.id)).toEqual(saved);
+
+        // 别的 Worker 仍是 undefined。
+        const other = await repo.createUser({
+          phone: "+64211234568",
+          role: "worker",
+        });
+        expect(await repo.getWorkerProfile(other.id)).toBeUndefined();
+      });
+
+      it("覆盖保存生效：radius、categoryIds、equipment 都换成新值", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Mount Eden",
+          homeCity: "Auckland",
+          radiusKm: 10,
+          categoryIds: ["moving"],
+          equipment: ["ute"],
+        });
+        const overwritten = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Mount Wellington",
+          homeCity: "Auckland",
+          radiusKm: 25,
+          categoryIds: ["moving", "cleaning"],
+          equipment: ["van", "trailer"],
+        });
+        expect(await repo.getWorkerProfile(worker.id)).toEqual(overwritten);
+        expect(overwritten.homeSuburb).toBe("Mount Wellington");
+        expect(overwritten.radiusKm).toBe(25);
+        expect(overwritten.categoryIds).toEqual(["moving", "cleaning"]);
+        expect(overwritten.equipment).toEqual(["van", "trailer"]);
+      });
+
+      it("读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const saved = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+        });
+        // 改 saveWorkerProfile 的返回值。
+        saved.categoryIds.push("hacked");
+        saved.equipment.push("ute");
+        // 再改 getWorkerProfile 的返回值。
+        const read = (await repo.getWorkerProfile(worker.id))!;
+        read.categoryIds.length = 0;
+        read.equipment.length = 0;
+
+        const again = await repo.getWorkerProfile(worker.id);
+        expect(again).toEqual({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+        });
+      });
     });
 
     describe("exclusive", () => {

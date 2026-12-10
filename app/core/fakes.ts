@@ -31,6 +31,7 @@ import type {
   SystemState,
   Translator,
   User,
+  WorkerProfile,
 } from "./ports";
 
 /**
@@ -207,6 +208,15 @@ function copyOrganizationMember(member: OrganizationMember): OrganizationMember 
   return { ...member };
 }
 
+/** Worker 资料的两个数组存取都复制（#378），调用方改副本不动存储。 */
+function copyWorkerProfile(profile: WorkerProfile): WorkerProfile {
+  return {
+    ...profile,
+    categoryIds: [...profile.categoryIds],
+    equipment: [...profile.equipment],
+  };
+}
+
 /** organizationMembers 的复合键（JSON 无分隔符歧义）。 */
 function memberKey(orgId: string, userId: string): string {
   return JSON.stringify([orgId, userId]);
@@ -226,6 +236,8 @@ export class InMemoryRepository implements Repository {
   private readonly ledger: LedgerEntry[] = [];
   private readonly payouts: Payout[] = [];
   private readonly users = new Map<string, User>();
+  /** Worker 资料（#378）：键是 userId，每个 Worker 至多一条。 */
+  private readonly workerProfiles = new Map<string, WorkerProfile>();
   private readonly organizations = new Map<string, Organization>();
   /** 键是 memberKey(orgId, userId)；Map 按插入序遍历（对齐 PG 的 ORDER BY seq）。 */
   private readonly organizationMembers = new Map<string, OrganizationMember>();
@@ -572,6 +584,17 @@ export class InMemoryRepository implements Repository {
     const user = this.users.get(id);
     if (user === undefined || user.sessionVersion !== expectedVersion) return;
     this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
+  }
+
+  async getWorkerProfile(userId: string): Promise<WorkerProfile | undefined> {
+    const stored = this.workerProfiles.get(userId);
+    return stored === undefined ? undefined : copyWorkerProfile(stored);
+  }
+
+  async saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile> {
+    // 按 userId 覆盖（与 PG 的 upsert 同语义）。
+    this.workerProfiles.set(profile.userId, copyWorkerProfile(profile));
+    return copyWorkerProfile(profile);
   }
 
   async saveOtpChallenge(

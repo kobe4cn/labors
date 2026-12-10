@@ -16,6 +16,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 import type { Lang } from "../i18n";
+import type { EquipmentId } from "../core/equipment";
 import type {
   AssignmentStatus,
   CategoryEvidenceType,
@@ -112,6 +113,12 @@ export const jobs = pgTable("jobs", {
    * #184）：个人发布的 Job 为 NULL。只打通存取，写入在 #9 的后续子票。
    */
   publishedBy: text("published_by"),
+  /**
+   * Job 要求的 Equipment（#378，GLOSSARY「Equipment」）：取值在
+   * EQUIPMENT_IDS 白名单里，空数组 = 不要求。本片只加列，
+   * 读写在下一张票。
+   */
+  requiredEquipment: jsonb("required_equipment").$type<EquipmentId[]>(),
 });
 
 export const assignments = pgTable("assignments", {
@@ -344,3 +351,27 @@ export const otpChallenges = pgTable("otp_challenges", {
   attempts: integer("attempts").notNull().default(0),
   lastSentAt: at("last_sent_at"),
 });
+
+/**
+ * Worker 资料（#378，GLOSSARY「Service Area」）：每个 Worker 至多一条，
+ * 按 user_id 覆盖保存（upsert）。常驻 suburb / city 是位置隐私数据，
+ * 不写进日志。categoryIds 存 categories.id 的 jsonb 数组，不加外键
+ * （Category 的存在性由设置页校验）；equipment 存 EQUIPMENT_IDS 白名单
+ * 里的值。列表化展示按 user_id 直查，没有 seq。
+ */
+export const workerProfiles = pgTable(
+  "worker_profiles",
+  {
+    userId: text("user_id")
+      .primaryKey()
+      .references(() => users.id),
+    homeSuburb: text("home_suburb").notNull(),
+    homeCity: text("home_city").notNull(),
+    // 存储层兜底：接单半径必须是正整数公里（设置页表单校验在后续票）。
+    radiusKm: integer("radius_km").notNull(),
+    categoryIds: jsonb("category_ids").$type<string[]>().notNull().default([]),
+    equipment: jsonb("equipment").$type<EquipmentId[]>().notNull().default([]),
+    updatedAt: at("updated_at"),
+  },
+  (table) => [check("worker_profiles_radius_check", sql`${table.radiusKm} > 0`)],
+);

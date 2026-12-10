@@ -1,4 +1,5 @@
 import type { Lang } from "../i18n";
+import type { EquipmentId } from "./equipment";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 
@@ -437,6 +438,24 @@ export interface OtpChallenge {
 }
 
 /**
+ * Worker 资料（#378，GLOSSARY「Service Area」）：常驻 suburb + city、
+ * 接单半径（km）决定能看到哪些 Job（ADR 0009）；categoryIds / equipment
+ * 是可见性过滤的另两个条件。每个 Worker 至多一条，按 userId 覆盖保存。
+ * 常驻 suburb 属于位置隐私数据，不写进日志。
+ */
+export interface WorkerProfile {
+  userId: string;
+  homeSuburb: string;
+  homeCity: string;
+  /** 接单半径，正整数（km）。 */
+  radiusKm: number;
+  /** 感兴趣的 Category（categories.id）；是否存在由设置页校验，仓库不查。 */
+  categoryIds: string[];
+  /** 拥有的 Equipment，取值在 EQUIPMENT_IDS 白名单里。 */
+  equipment: EquipmentId[];
+}
+
+/**
  * 持久化仓库。账本只追加：没有 update / delete；
  * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证，
  * Assignment 推进的原子性由 transitionAssignment 的条件更新保证。
@@ -570,6 +589,12 @@ export interface Repository {
    * 重新登录拿到的新会话踢下线（PR #137 review 打回）。
    */
   bumpSessionVersion(id: string, expectedVersion: number): Promise<void>;
+  /**
+   * Worker 资料（#378）：每个 Worker 至多一条，按 userId 覆盖保存；
+   * 没存过时返回 undefined。本片只做存取，页面与可见性过滤在后续票。
+   */
+  getWorkerProfile(userId: string): Promise<WorkerProfile | undefined>;
+  saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile>;
   /**
    * 按手机号 upsert 一条验证码挑战（同手机号只有最新一条），返回是否写入。
    * 传 minResendIntervalMs 时是原子的有条件 upsert（限频）：已有挑战且
