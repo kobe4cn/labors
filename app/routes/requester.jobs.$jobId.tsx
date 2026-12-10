@@ -254,6 +254,13 @@ export default function RequesterJobDetailPage() {
           lang={lang}
         />
       </Card>
+      {/* 409 的冲突文案放在验收区外：409 时会强制重读 loader，状态已被别处
+          推进，验收区随之消失，文案放在里面就看不到了（PR #370 review）。 */}
+      {actionData !== undefined && "conflict" in actionData && (
+        <p role="alert" className="text-sm text-destructive">
+          {t(lang, "requester.jobDetail.acceptance.conflict")}
+        </p>
+      )}
       {/* 验收区（#239）只在待验收时渲染；已验收后（含 accept 成功重定向
           回来）整块消失，状态徽章换成「已验收」。 */}
       {acceptance !== null && (
@@ -305,11 +312,6 @@ export default function RequesterJobDetailPage() {
                 {acceptance.noteText}
               </p>
             </section>
-            {actionData !== undefined && "conflict" in actionData && (
-              <p className="text-sm text-destructive">
-                {t(lang, "requester.jobDetail.acceptance.conflict")}
-              </p>
-            )}
             {/* primary 不用 accent：accent 只给 Worker 抢单（MASTER.md 第 4 节）。 */}
             <div>
               <Button

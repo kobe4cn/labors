@@ -171,6 +171,19 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     );
     expect(html).not.toContain("cannot be accepted by requester");
   });
+
+  it("409 后 loader 重读成已验收（acceptance: null）：冲突文案仍然显示（PR #370 review）", () => {
+    // 真实流程：409 时 shouldRevalidate 强制重读，状态已不是待验收，
+    // 验收区消失；冲突文案不能跟着验收区一起消失。
+    const html = renderDetail({ ...DETAIL, status: "accepted" }, "en", {
+      conflict: true,
+    });
+
+    expect(html).toContain(
+      "This job can no longer be accepted here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("Confirm acceptance");
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
