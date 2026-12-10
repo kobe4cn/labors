@@ -1,10 +1,8 @@
 // Worker 路由测试（#235）共用的夹具：mock 的共享状态与工厂、种子账号 /
 // Job、loader 抛出值捕获。vi.mock 只在各测试文件里声明（vitest 只提升
 // 测试文件自己的 vi.mock），但工厂体、beforeEach 重置与种子数据都从
-// 这里来——worker.jobs / worker.jobs.$jobId / worker.assignments.$jobId
+// 这里来——worker.jobs / worker.jobs.$jobId / worker.assignments.$assignmentId
 // 三个测试文件不各抄一份（写法源自 app/routes/requester.jobs.new.test.ts）。
-import { vi } from "vitest";
-
 import {
   FakeClock,
   FakePaymentGateway,
@@ -127,10 +125,4 @@ export async function catchThrown(fn: () => Promise<unknown>): Promise<unknown> 
     caught = error;
   }
   return caught;
-}
-
-/** 动态导入某个路由模块（先 vi.resetModules，让 mock 每次重建单例）。 */
-export async function importRoute(modulePath: string): Promise<unknown> {
-  vi.resetModules();
-  return import(modulePath);
 }
