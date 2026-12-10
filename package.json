@@ -9,6 +9,7 @@
     "typecheck": "react-router typegen && tsc",
     "test": "vitest run --passWithNoTests",
     "db:generate": "drizzle-kit generate",
+    "db:check-drift": "tsx scripts/check-drift.ts",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx app/db/seed-cli.ts",
     "db:seed-demo": "tsx app/db/seed-demo-cli.ts",
