@@ -28,7 +28,11 @@ import { createChat } from "../core/chat";
 import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { runMigrations } from "./migrate";
-import { closeServerRepository, getServerRepository } from "./repository.server";
+import {
+  closeServerRepository,
+  createServerPool,
+  getServerRepository,
+} from "./repository.server";
 import { ACCOUNTS, seed } from "./seed";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
@@ -166,6 +170,42 @@ describePg("categories 预置（迁移写入）", () => {
       presetIds.has(c.id),
     );
     expect(presets).toEqual([...PRESET_CATEGORIES]);
+  });
+
+  // 上一条只按预置 id 过滤，查不出迁移多插的行；这条要求除契约测试
+  // 自建的 test- 行外一个不多、一个不少（#198），少插 / 多插 / 顺序错都会红。
+  it("categories 除 test- 行外恰好 15 行且等于 PRESET_CATEGORIES", async () => {
+    const repo = new PostgresRepository(pool);
+    const rows = (await repo.listCategories()).filter(
+      (c) => !c.id.startsWith("test-"),
+    );
+    expect(rows).toHaveLength(15);
+    expect(rows).toEqual([...PRESET_CATEGORIES]);
+  });
+
+  it("evidence_type 只允许 pickup-delivery / before-after：原生 SQL 与 saveCategory 都被拒绝", async () => {
+    // 契约自建的行用 test- 前缀（categories 不进 truncateAll，见本文件头注释）。
+    const id = `test-${crypto.randomUUID()}`;
+    // NOT NULL 列全给：CHECK 在非空校验之后，任何列缺失都会先报别的错。
+    const rejection = pool.query(
+      `INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type)
+       VALUES ($1, 99, 0, 1, 0, 0, 0, 'photo')`,
+      [id],
+    );
+    await expect(rejection).rejects.toMatchObject({ code: "23514" });
+    await expect(rejection).rejects.toThrow(/categories_evidence_type_check/);
+
+    const repo = new PostgresRepository(pool);
+    // saveCategory 的错误被 Drizzle 包成 Failed query，约束在 cause 里。
+    await expect(
+      repo.saveCategory({
+        ...PRESET_CATEGORIES[0],
+        id: `test-${crypto.randomUUID()}`,
+        evidenceType: "x" as never,
+      }),
+    ).rejects.toMatchObject({
+      cause: { code: "23514", constraint: "categories_evidence_type_check" },
+    });
   });
 });
 
@@ -804,5 +844,65 @@ describePg("服务端 Repository 单例重启", () => {
 
     expect(second).not.toBe(first);
     expect(await second.getJob(job.id)).toEqual(job);
+  });
+});
+
+describePg("连接池的空闲连接被服务端断开（#210）", () => {
+  let pool: Pool;
+  let admin: Pool;
+
+  beforeAll(() => {
+    const url = pgTestUrl();
+    if (!url) {
+      // describePg 已保证有 DATABASE_URL 才跑，这里只是收窄类型。
+      throw new Error("DATABASE_URL 未设置");
+    }
+    pool = createServerPool(url);
+    // 管理池只用来执行 pg_terminate_backend：只按 pid 终止那一条连接，
+    // 不按 datname 批量终止，否则会误伤同文件其他用例的连接。
+    admin = new Pool({ connectionString: url });
+  });
+
+  afterAll(async () => {
+    await pool.end();
+    await admin.end();
+  });
+
+  it("进程不退出：池只记一行不含连接串的日志，后续查询照常成功", async () => {
+    // vite.config.ts 设了 disableConsoleIntercept: true，spy 要换成空实现
+    // 并在结束时恢复，否则错误输出混进 Vitest 自己的报告。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 借出一条连接拿到 backend pid 后释放，让它回到池里空闲。
+      const client = await pool.connect();
+      const pid = (
+        await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      client.release();
+
+      await admin.query("SELECT pg_terminate_backend($1)", [pid]);
+
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      const logged = errorSpy.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .join("\n");
+      const url = pgTestUrl();
+      if (url) {
+        // 连接串含密码，日志里不能出现整串，也不能单独漏出密码。
+        expect(logged).not.toContain(url);
+        const password = new URL(url).password;
+        if (password) {
+          expect(logged).not.toContain(password);
+        }
+      }
+
+      // 数据库仍可用：被杀的是那条空闲连接，进程没崩，下一个查询重新建连。
+      const again = await pool.query<{ ok: number }>("SELECT 1 AS ok");
+      expect(again.rows[0].ok).toBe(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

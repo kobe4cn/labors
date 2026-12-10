@@ -16,6 +16,26 @@ import { PostgresRepository } from "./postgres-repository";
 let singleton: PostgresRepository | undefined;
 let singletonPool: Pool | undefined;
 
+/**
+ * 服务端用的连接池（#210）：空闲连接被服务端断开（数据库重启、主从切换、
+ * 空闲回收）时 pg 会向池发 error 事件，没有监听就是未处理异常，整个
+ * react-router-serve 进程直接退出。监听里只记一行日志：连接串含密码，
+ * 不能打印整个错误对象、pool.options 或 url。
+ */
+export function createServerPool(url: string): Pool {
+  const pool = new Pool({
+    connectionString: url,
+    // 网络黑洞（防火墙丢包等）时取连接 5 秒内失败，请求拿到 500 而不是挂起。
+    connectionTimeoutMillis: 5000,
+  });
+  pool.on("error", (err: Error & { code?: string }) => {
+    console.error(
+      `[db] 连接池的空闲连接被服务端断开：${err.message}（code: ${err.code ?? "unknown"}）`,
+    );
+  });
+  return pool;
+}
+
 export function getServerRepository(): PostgresRepository {
   if (singleton) {
     return singleton;
@@ -33,7 +53,7 @@ export function getServerRepository(): PostgresRepository {
       "未设置 DATABASE_URL：请配置 PostgreSQL 连接串（本地写在 .env），并先跑 npm run db:migrate 建表",
     );
   }
-  singletonPool = new Pool({ connectionString: url });
+  singletonPool = createServerPool(url);
   singleton = new PostgresRepository(singletonPool);
   return singleton;
 }

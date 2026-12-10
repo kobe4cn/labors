@@ -739,7 +739,7 @@ describe("/logout action", () => {
 });
 
 describe("/logout loader", () => {
-  it("GET 返回 405 并声明只允许 POST", async () => {
+  it("GET 不登出，302 重定向到首页", async () => {
     const { logout } = await loadRoutes();
 
     const thrown = await logout
@@ -752,7 +752,8 @@ describe("/logout loader", () => {
     expect(thrown).toBeInstanceOf(Response);
 
     const response = thrown as Response;
-    expect(response.status).toBe(405);
-    expect(response.headers.get("Allow")).toBe("POST");
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/");
+    expect(response.headers.get("Set-Cookie")).toBeNull();
   });
 });
