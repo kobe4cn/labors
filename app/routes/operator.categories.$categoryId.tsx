@@ -13,7 +13,7 @@ import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { categoryNameKey, t } from "../i18n";
+import { categoryDisplayName, t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import {
@@ -51,6 +51,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   return {
     lang,
     id: category.id,
+    // 标题的显示名称走集中回退（#362 / ADR 0008），meta 仍只用固定文案键。
+    name: categoryDisplayName(lang, category),
     active: category.active,
     values: {
       callOutFee: centsToInput(category.callOutFee),
@@ -109,11 +111,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   // 不用 { ...existing, ...parsed.params }：Price Guide 清空时 params 不带
   // priceGuide 键，展开会把旧区间留下。id / sortOrder / active 不从表单读。
+  // names 不在表单里：带上已有的值，否则保存会把库里的名称写成空（#362）。
   await repo.saveCategory({
     ...parsed.params,
     id: existing.id,
     sortOrder: existing.sortOrder,
     active: existing.active,
+    ...(existing.names === undefined ? {} : { names: existing.names }),
   });
   return redirect("/operator/categories");
 }
@@ -130,7 +134,7 @@ function errorText(lang: Lang, code: CategoryErrorCode): string {
 }
 
 export default function OperatorCategoryEditPage() {
-  const { lang, id, active, values } = useLoaderData<typeof loader>();
+  const { lang, name, active, values } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -151,7 +155,7 @@ export default function OperatorCategoryEditPage() {
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        title={t(lang, categoryNameKey(id))}
+        title={name}
         description={t(lang, "operator.categoryEdit.description")}
       />
       <Form method="post">

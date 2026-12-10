@@ -24,6 +24,7 @@ import {
   createMarketplace,
   PublishJobRejectedError,
 } from "../core/marketplace";
+import { serializeLangCookie } from "../i18n/lang.server";
 import {
   controlChars,
   emptyAndLong,
@@ -290,6 +291,24 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
       });
     },
   );
+
+  it("保存参数保留已有的 names：不被写成空（#361 遗留、#362）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    const names = { en: "HVAC", "zh-CN": "暖通空调" };
+    await state.repo!.saveCategory({ ...plumbing, id: "test-hvac", names });
+
+    const response = (await route.action(
+      actionArgs("test-hvac", editForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    // 参数更新为表单值，names 原样保留（表单里没有 names 字段）。
+    const saved = await state.repo!.getCategory("test-hvac");
+    expect(saved!.callOutFee).toBe(9000);
+    expect(saved!.names).toEqual(names);
+  });
 
   it("保存前已存在的 Job：category 快照不变（saveCategory 不回写旧 Job）", async () => {
     const { route, commitLogin } = await loadRoute();
@@ -634,6 +653,39 @@ describe("/operator/categories/:categoryId loader", () => {
 
     expect(data.values.priceGuideMin).toBe("50.00");
     expect(data.values.priceGuideMax).toBe("100.00");
+  });
+
+  it("后台新增的 test- 类目：name 按语言取 names，缺的语言回落另一种（#362）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-hvac",
+      names: { en: "HVAC", "zh-CN": "暖通空调" },
+    });
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-painting",
+      names: { "zh-CN": "油漆粉刷" },
+    });
+
+    const en = (await route.loader(
+      loaderArgs("test-hvac", { Cookie: cookie }),
+    )) as { name: string };
+    expect(en.name).toBe("HVAC");
+    const painting = (await route.loader(
+      loaderArgs("test-painting", { Cookie: cookie }),
+    )) as { name: string };
+    // 当前语言没有名称时回落到另一种语言，不显示裸 key。
+    expect(painting.name).toBe("油漆粉刷");
+
+    const zh = (await route.loader(
+      loaderArgs("test-hvac", {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { name: string };
+    expect(zh.name).toBe("暖通空调");
   });
 
   it("不存在的 categoryId：404", async () => {

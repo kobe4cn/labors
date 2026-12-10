@@ -67,6 +67,63 @@ export function categoryNameKey(id: string): MessageKey {
   return Object.hasOwn(en, key) ? (key as MessageKey) : "category.unknown";
 }
 
+/** names 里一个可用的名称：自有键、字符串、trim 后非空，否则 undefined。 */
+function ownName(names: Record<string, string>, lang: string): string | undefined {
+  // 只认自有键：`constructor` 一类原型键上的继承值不算库里的名称。
+  if (!Object.hasOwn(names, lang)) {
+    return undefined;
+  }
+  const value = names[lang];
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+/**
+ * Category 的显示名称（ADR 0008，取名回退集中在这一个函数）：
+ * 1. 预置 id 走 i18n 文案（`category.name.<id>`）；
+ * 2. `names` 里当前语言的名称；
+ * 3. 其他语言的名称（先按 SUPPORTED_LANGS 固定顺序，再按 names 的其余
+ *    自有键——PG jsonb 会重排键，不依赖 Object.keys 顺序）；
+ * 4. 最后回退到 key（id），不显示「未知 Category」。
+ * 参数用结构类型，不 import core 的 Category。
+ */
+export function categoryDisplayName(
+  lang: Lang,
+  category: { id: string; names?: Record<string, string> },
+): string {
+  const key = categoryNameKey(category.id);
+  if (key !== "category.unknown") {
+    return t(lang, key);
+  }
+  const names = category.names;
+  if (names === undefined) {
+    return category.id;
+  }
+  const current = ownName(names, lang);
+  if (current !== undefined) {
+    return current;
+  }
+  for (const other of SUPPORTED_LANGS) {
+    if (other === lang) {
+      continue;
+    }
+    const value = ownName(names, other);
+    if (value !== undefined) {
+      return value;
+    }
+  }
+  for (const other of Object.keys(names)) {
+    // 已试过的当前语言和 SUPPORTED_LANGS 里的键跳过，只看其余语言代码。
+    if (other === lang || SUPPORTED_LANGS.includes(other as Lang)) {
+      continue;
+    }
+    const value = ownName(names, other);
+    if (value !== undefined) {
+      return value;
+    }
+  }
+  return category.id;
+}
+
 /** 未知语言值（cookie、表单）回落到默认英文。 */
 export function resolveLang(value: unknown): Lang {
   return SUPPORTED_LANGS.find((lang) => lang === value) ?? "en";
