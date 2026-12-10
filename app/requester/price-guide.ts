@@ -13,8 +13,11 @@ export type PriceGuideRange = { min: Cents; max: Cents };
  *   （(min - price) / min，四舍五入到整数——低 1 分会算出 0，仍属偏低）。
  *   min 为 0 时价格（恒为正）不可能低于它，不会除零。
  */
+// belowByPercent?: undefined 是类型层的标记：没有它，两个成员互为子类型，
+// 经三元表达式 / 映射类型合并时 TS 会做 subtype 归约把带百分比的成员吸收
+// 掉，"belowByPercent" in hint 收窄就失效（变 unknown）。运行时形状不变。
 export type PriceGuideHint =
-  | { range: PriceGuideRange }
+  | { range: PriceGuideRange; belowByPercent?: undefined }
   | { range: PriceGuideRange; belowByPercent: number };
 
 export function priceGuideHint(

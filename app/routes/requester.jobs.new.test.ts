@@ -677,18 +677,18 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
-  it("intent=edit（返回修改价格）：返回 { values }（200）带回原值，不扣款、不建单", async () => {
+  it("intent=edit（返回修改价格）：返回 { edit }（200）带回原值，不扣款、不建单", async () => {
     const { route, cookie } = await loginRequester();
 
     const result = (await route.action(
       actionArgs(reviewForm("edit"), { Cookie: cookie }),
     )) as unknown as {
-      data: { values: Record<string, string> };
+      data: { edit: Record<string, string> };
       init: ResponseInit;
     };
 
     expect(result.init.status).toBe(200);
-    expect(result.data.values).toEqual({
+    expect(result.data.edit).toEqual({
       title: "Garden tidy-up",
       description: "Mow the lawn.",
       price: "150",

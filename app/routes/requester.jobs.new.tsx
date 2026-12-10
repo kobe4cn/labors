@@ -107,12 +107,14 @@ export async function action({ request }: Route.ActionArgs) {
   }
   if (!wantsPublish) {
     // 确认步骤（review）/ 返回修改（edit）：只校验、不扣款、不写库，
-    // 带回原值渲染对应视图（edit 复用 400 的 values 回填通道，但状态 200）。
+    // 带回原值渲染对应视图。edit 用自己的键（不与 400 的 values 混用）：
+    // {errors, values} 是 {values} 的子类型，联合起来会被 TS 归约吸收，
+    // 组件里 "errors" in actionData 的收窄就失效（#395 踩过）。
     // init 显式传 200：不带 init 的 data() 会掉进 unknown 重载，类型收窄
     // 全变 unknown。
     const values = readPublishFormValues(form);
     return form.get("intent") === "edit"
-      ? data({ values }, { status: 200 })
+      ? data({ edit: values }, { status: 200 })
       : data({ review: values }, { status: 200 });
   }
   const lang = await getLang(request);
@@ -170,7 +172,14 @@ export default function RequesterNewJobPage() {
   // 页面变成 500（#226）。
   const isObjectActionData =
     typeof actionData === "object" && actionData !== null;
-  const values = isObjectActionData && "values" in actionData ? actionData.values : undefined;
+  // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
+  const values = isObjectActionData
+    ? "values" in actionData
+      ? actionData.values
+      : "edit" in actionData
+        ? actionData.edit
+        : undefined
+    : undefined;
   // 确认步骤（#395）：review 存在时渲染确认视图替代表单。
   const review = isObjectActionData && "review" in actionData ? actionData.review : undefined;
   const fieldValue = (field: PublishField, fallback = ""): string =>
