@@ -23,6 +23,7 @@ import {
   checkIn,
   grab,
   grabAndCheckIn,
+  PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
   rejectOnce,
@@ -461,11 +462,12 @@ test.describe.serial("主链路", () => {
     await page.goto(`/worker/assignments/${formsAssignment.id}`);
 
     const items = page.locator("ol li");
-    // 1. 到场签到：上传开工前照片（表单卡片消失、Timeline 已签到变 done）。
+    // 1. 到场签到：上传一张 jpg 开工前照片（表单卡片消失、Timeline 已签到
+    //    变 done）。
     await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
     await page
       .locator('input[name="photo"]')
-      .setInputFiles(PLACEHOLDER_PHOTO);
+      .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
     await page.getByRole("button", { name: "Check in", exact: true }).click();
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(items.nth(1).locator("p").nth(1)).toHaveText(
@@ -521,6 +523,18 @@ test.describe.serial("主链路", () => {
     expect(again.status()).toBe(409);
     expect(await again.text()).toContain(
       "This assignment can no longer accept this. Please refresh the page.",
+    );
+
+    // 4. 直接打开签到照片的 /photos/<ref>：200，Content-Type 与上传的
+    //    jpg 一致（照片已落到持久化存储，不只在内存里）。
+    const beforePhotoSrc = await page
+      .getByAltText("Photo before starting")
+      .getAttribute("src");
+    expect(beforePhotoSrc).toMatch(/^\/photos\/[^/]+$/);
+    const photo = await page.request.get(beforePhotoSrc!);
+    expect(photo.status()).toBe(200);
+    expect(photo.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
     );
   });
 

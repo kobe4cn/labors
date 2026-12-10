@@ -28,6 +28,19 @@ export const PLACEHOLDER_PHOTO = {
   buffer: Buffer.from(PLACEHOLDER_PNG),
 };
 
+/**
+ * 1×1 灰色 JPEG（#320 Browser check：签到上传 jpg，/photos/:ref 回
+ * image/jpeg）。由 ImageMagick `convert -size 1x1 xc:gray -strip` 生成。
+ */
+export const PLACEHOLDER_JPEG_PHOTO = {
+  name: "placeholder.jpg",
+  mimeType: "image/jpeg",
+  buffer: Buffer.from(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AH//Z",
+    "base64",
+  ),
+};
+
 /** 夹具里的完工说明 / 打回理由都存英文原文（用户内容保存原文，GLOSSARY）。 */
 const en = (text: string): LocalizedText => ({ text, lang: "en" });
 
