@@ -19,6 +19,32 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
   "worker.assignment.backToJobs": "返回抢单",
+  // 到场签到 / 完工凭证（#320）
+  "worker.assignment.checkIn.title": "到场签到",
+  "worker.assignment.checkIn.photoLabel": "开工前照片",
+  "worker.assignment.checkIn.submit": "提交签到",
+  "worker.assignment.evidence.title": "提交完工凭证",
+  "worker.assignment.evidence.photoLabel": "完工照片",
+  "worker.assignment.evidence.noteLabel": "完工说明",
+  "worker.assignment.evidence.submit": "提交完工凭证",
+  // 已提交内容的展示区
+  "worker.assignment.beforePhoto.title": "开工前照片",
+  "worker.assignment.submittedEvidence.title": "已提交的完工凭证",
+  // 定位（#40）：只在采集成功时提交；拿不到时照常提交
+  "worker.assignment.location.hint":
+    "提交时会尝试获取你的定位；拒绝或获取失败时将不带定位提交。",
+  "worker.assignment.location.locating": "正在获取定位…",
+  // 字段错误与 409：文案不带任何提交值（定位是隐私数据）
+  "worker.assignment.error.location.invalid": "定位读取失败，请重新提交。",
+  "worker.assignment.error.note.required": "请填写完工说明。",
+  "worker.assignment.error.note.invalidCharacters": "说明里有无法保存的字符。",
+  "worker.assignment.error.note.tooLong": "说明最多 2000 字。",
+  "worker.assignment.error.photo.required": "请至少选择一张照片。",
+  "worker.assignment.error.photo.invalid": "照片字段无效。",
+  "worker.assignment.error.photo.tooMany": "最多 10 张照片。",
+  "worker.assignment.error.photo.tooLarge": "每张照片不超过 10 MB。",
+  "worker.assignment.error.conflict": "当前状态不能再进行这个操作，请刷新页面。",
+  "worker.assignment.error.intent": "未知的表单提交。",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",

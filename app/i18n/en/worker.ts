@@ -18,6 +18,35 @@ export default {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
   "worker.assignment.backToJobs": "Back to jobs",
+  // 到场签到 / 完工凭证（#320）
+  "worker.assignment.checkIn.title": "Check in",
+  "worker.assignment.checkIn.photoLabel": "Photo before starting",
+  "worker.assignment.checkIn.submit": "Check in",
+  "worker.assignment.evidence.title": "Completion evidence",
+  "worker.assignment.evidence.photoLabel": "Completion photos",
+  "worker.assignment.evidence.noteLabel": "Note",
+  "worker.assignment.evidence.submit": "Submit evidence",
+  // 已提交内容的展示区
+  "worker.assignment.beforePhoto.title": "Photo before starting",
+  "worker.assignment.submittedEvidence.title": "Submitted evidence",
+  // 定位（#40）：只在采集成功时提交；拿不到时照常提交
+  "worker.assignment.location.hint":
+    "We'll try to capture your location when you submit. If it's unavailable, the submission still goes through.",
+  "worker.assignment.location.locating": "Getting location…",
+  // 字段错误与 409：文案不带任何提交值（定位是隐私数据）
+  "worker.assignment.error.location.invalid":
+    "We couldn't read the location. Please submit again.",
+  "worker.assignment.error.note.required": "Please describe the work done.",
+  "worker.assignment.error.note.invalidCharacters":
+    "The note contains characters that can't be saved.",
+  "worker.assignment.error.note.tooLong": "The note must be 2000 characters or fewer.",
+  "worker.assignment.error.photo.required": "Please choose at least one photo.",
+  "worker.assignment.error.photo.invalid": "The photo field is invalid.",
+  "worker.assignment.error.photo.tooMany": "At most 10 photos.",
+  "worker.assignment.error.photo.tooLarge": "Each photo must be 10 MB or smaller.",
+  "worker.assignment.error.conflict":
+    "This assignment can no longer accept this. Please refresh the page.",
+  "worker.assignment.error.intent": "Unknown form submission.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",
