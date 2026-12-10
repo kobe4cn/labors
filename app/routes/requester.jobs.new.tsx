@@ -1,10 +1,11 @@
 // 发布工单页主路径（issue 168，design-system/labors/pages/requester.md 第 2 节）：
 // 单页表单（工单内容 → 时间与地点 → 价格）+ 右侧价格汇总卡（随输入实时
-// 更新，占位费率算 Service Fee，ADR 0004：Job 价格与 Service Fee 分开展示
-// 不合成总价）+ 付款区块（fake 支付网关，标明测试支付；真实网关接入前生产
-// 环境隐藏支付入口，显示「在线支付尚未开放」）。地址输入不在本票（等 issue
-// 163 合并后另开票）。Core 拒绝已映射到对应时间字段（#225）；完整不可信
-// 输入校验归 issue 144 拆出的后一张子票。
+// 更新，按所选 Category 的费率算 Service Fee（#305），ADR 0004：Job 价格
+// 与 Service Fee 分开展示不合成总价）+ 付款区块（fake 支付网关，标明测试
+// 支付；真实网关接入前生产环境隐藏支付入口，显示「在线支付尚未开放」）。
+// 地址输入不在本票（等 issue 163 合并后另开票）。Core 拒绝已映射到对应
+// 字段（#225 时间窗口、#305 Category 不可用）；完整不可信输入校验归
+// issue 144 拆出的后一张子票。
 import { useState } from "react";
 import {
   Form,
@@ -18,6 +19,7 @@ import type { Route } from "./+types/requester.jobs.new";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import { serviceFeeFor } from "../core/category";
 import {
   isPublishJobRejectedError,
   type PublishJobRejectedCode,
@@ -26,8 +28,8 @@ import {
   getServerMarketplace,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
-import { PLACEHOLDER_SERVICE_FEE_POLICY } from "../core/service-fee";
-import { t } from "../i18n";
+import { getServerRepository } from "../db/repository.server";
+import { categoryNameKey, t } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import {
@@ -41,7 +43,7 @@ import { rejectCrossSitePost } from "../http.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
-import { Field, Input, Textarea } from "../ui/field";
+import { Field, Input, Select, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
@@ -50,10 +52,21 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   await requireRole(request, "requester");
   const lang = await getLang(request);
+  // 下拉只列启用的 Category（#305）：listCategories 已按 sortOrder（同序
+  // 按 id）升序返回；名称按界面语言从字典取。格式与可用性由服务端 Core
+  // 把关，下拉只是界面。
+  const categories = (await getServerRepository().listCategories())
+    .filter((category) => category.active)
+    .map((category) => ({
+      id: category.id,
+      name: t(lang, categoryNameKey(category.id)),
+      serviceFeeRate: category.serviceFeeRate,
+    }));
   return {
     lang,
     paymentsAvailable: isPaymentGatewayAvailable(),
     defaults: { date: nzTomorrow(new Date()), start: "09:00", end: "11:00" },
+    categories,
   };
 }
 
@@ -82,17 +95,17 @@ export async function action({ request }: Route.ActionArgs) {
       title: parsed.input.title,
       description: { text: parsed.input.description, lang },
       price: parsed.input.price,
+      categoryId: parsed.input.categoryId,
       timeWindow: parsed.input.timeWindow,
     });
     return redirect(`/requester/jobs/${job.id}`);
   } catch (error) {
-    // Core 因时间窗口不合规拒绝发布（#225）：错误落到对应字段、输入原样
-    // 保留。规则只在 Core 一处（都在扣款前），这里只做映射；其他错误照常抛。
+    // Core 因时间窗口不合规（#225）或 Category 不可用（#305：不存在 /
+    // 已停用 / 格式非法）拒绝发布：错误落到对应字段、输入原样保留。
+    // 规则只在 Core 一处（都在扣款前），这里只做映射；其他错误照常抛。
     // 判定用 isPublishJobRejectedError（见该函数注释：测试的模块重置会让
     // instanceof 失效，按 name 兜底）。
-    // categoryId 拒绝（#265）没有对应的表单字段（选择器是 #178），本路由
-    // 也不传 categoryId，走到这里按未预期错误抛出。
-    if (!isPublishJobRejectedError(error) || error.field === "categoryId") {
+    if (!isPublishJobRejectedError(error)) {
       throw error;
     }
     const errors: Partial<Record<PublishField, PublishJobRejectedCode>> = {
@@ -118,7 +131,8 @@ function nzTomorrow(now: Date): string {
 }
 
 export default function RequesterNewJobPage() {
-  const { lang, defaults, paymentsAvailable } = useLoaderData<typeof loader>();
+  const { lang, defaults, paymentsAvailable, categories } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -136,17 +150,26 @@ export default function RequesterNewJobPage() {
     field: PublishField,
   ): string | undefined => {
     // 400 的两个来源：表单解析失败的 PublishErrorCode、Core 拒绝发布的
-    // PublishJobRejectedCode（#225），都走同一组 requester.postJob.error.* 文案。
+    // PublishJobRejectedCode（#225），都走同一组 requester.postJob.error.* 文案；
+    // categoryId 的 required 用 category 字段自己的文案（#305）。
     const code: PublishErrorCode | PublishJobRejectedCode | undefined =
       isObjectActionData && "errors" in actionData
         ? actionData.errors[field]
         : undefined;
-    return code === undefined ? undefined : t(lang, `requester.postJob.error.${code}`);
+    if (code === undefined) {
+      return undefined;
+    }
+    if (field === "categoryId" && code === "required") {
+      return t(lang, "category.error.required");
+    }
+    return t(lang, `requester.postJob.error.${code}`);
   };
 
-  // 汇总卡只是预览：客户端用同一个占位费率策略实时算（不从表单收 fee），
-  // 服务端发布时重新按策略计费。
+  // 汇总卡只是预览：客户端按所选 Category 的费率实时算（不从表单收 fee，
+  // #305），服务端发布时按同一快照费率计费。Category 选中值也存 state：
+  // 400 回填后保持用户选的那项。
   const [price, setPrice] = useState(fieldValue("price"));
+  const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
   // 客户端价格边界提示（#228）：与服务端共用 parsePrice（同一判定、同一
   // 上限常量），提交前后提示的错误码一致；输入 trim 后为空时不判定、
   // 不提示。得到错误码时金额按解析失败处理：汇总卡不照常显示超限金额。
@@ -161,8 +184,14 @@ export default function RequesterNewJobPage() {
       ? parsedPrice.cents
       : null;
   const jobPriceCents = priceCents ?? 0;
+  // 所选 Category 的费率算 Service Fee（#305）：没选（或 400 回填的是
+  // 下拉外的值）时 fee 为 0；价格无效（null）时不算——serviceFeeFor 对
+  // 非法金额会抛错。
+  const selected = categories.find((category) => category.id === categoryId);
   const serviceFeeCents =
-    priceCents === null ? 0 : PLACEHOLDER_SERVICE_FEE_POLICY(priceCents);
+    priceCents !== null && selected !== undefined
+      ? serviceFeeFor(priceCents, selected.serviceFeeRate)
+      : 0;
   // 显示优先级：客户端错误码优先；客户端没有错误时，只在输入和 400 回填
   // 值相同（还没改过）时才显示服务端的价格错误——改对价格后旧错误不再
   // 挂着。Field.error 只放一条字符串。
@@ -195,6 +224,30 @@ export default function RequesterNewJobPage() {
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.content")}</CardTitle>
             <div className="mt-4 flex flex-col gap-4">
+              {/* Category（#305）：只列启用的项，格式与可用性由服务端 Core
+                  把关；没选（空值）时提交在表单层按 required 拒绝。 */}
+              <Field
+                label={t(lang, "category.field.label")}
+                error={errorText("categoryId")}
+              >
+                {(control) => (
+                  <Select
+                    {...control}
+                    name="categoryId"
+                    value={categoryId}
+                    onChange={(event) => setCategoryId(event.target.value)}
+                  >
+                    <option value="">
+                      {t(lang, "category.field.placeholder")}
+                    </option>
+                    {categories.map((category) => (
+                      <option key={category.id} value={category.id}>
+                        {category.name}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
               <Field
                 label={t(lang, "requester.postJob.field.title")}
                 error={errorText("title")}

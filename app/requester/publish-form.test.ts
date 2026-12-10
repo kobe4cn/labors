@@ -29,6 +29,7 @@ function validForm(): FormData {
   form.set("date", "2027-01-15");
   form.set("start", "09:00");
   form.set("end", "11:00");
+  form.set("categoryId", "plumbing");
   return form;
 }
 
@@ -41,6 +42,7 @@ describe("parsePublishForm：合法输入", () => {
         title: "Garden tidy-up",
         description: "Mow the lawn and trim the edges.",
         price: 15000,
+        categoryId: "plumbing",
         timeWindow: {
           start: new Date("2027-01-14T20:00:00.000Z"),
           end: new Date("2027-01-14T22:00:00.000Z"),
@@ -208,6 +210,7 @@ describe("parsePublishForm：非字符串值（File 等）", () => {
         date: "required",
         start: "required",
         end: "required",
+        categoryId: "required",
       });
     }
   });
@@ -228,7 +231,52 @@ describe("parsePublishForm：失败时 values 回填", () => {
         date: "2027-01-15",
         start: "09:00",
         end: "11:00",
+        categoryId: "plumbing",
       });
+    }
+  });
+});
+
+describe("parsePublishForm：categoryId（#305）", () => {
+  // 表单层只管非空（trim 后）；格式与可用性交给 Core 判断
+  //（app/core/marketplace.ts 的 CATEGORY_ID 与 loadCategorySnapshot），
+  // 表单层不重复校验、不查库。传给 Core 的是未 trim 的原值。
+  it.each([
+    { label: "空串（未选 Category）", value: "" },
+    { label: "只有空白", value: "   " },
+    { label: "只有 TAB", value: "\t" },
+  ])("categoryId（$label）→ required，values 保留", ({ value }) => {
+    const form = validForm();
+    form.set("categoryId", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.categoryId).toBe("required");
+      expect(result.values.categoryId).toBe(value);
+    }
+  });
+
+  it("categoryId 是 File → required，values 里记成空串", () => {
+    const form = validForm();
+    form.set("categoryId", new File(["x"], "oops.txt"));
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.categoryId).toBe("required");
+      expect(result.values.categoryId).toBe("");
+    }
+  });
+
+  it.each([
+    { label: "前导空格 \" plumbing\"", value: " plumbing" },
+    { label: "前导 TAB \"\\tplumbing\"", value: "\tplumbing" },
+  ])("categoryId（$label）：原样进 input，不 trim（篡改值原样交给 Core 拒绝）", ({ value }) => {
+    const form = validForm();
+    form.set("categoryId", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.categoryId).toBe(value);
     }
   });
 });

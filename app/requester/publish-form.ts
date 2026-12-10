@@ -1,10 +1,12 @@
 // 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
 // 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符，#289 只剩
-// 不可见字符的标题 / 描述按 required）：字段是字符串、非空（标题 / 描述
-// 按剥掉不可见字符后的值判定）、长度在上限内、无控制字符与不可见 / 非
-// 法字符、价格能解析且大于 0、日期时间能按新西兰本地墙钟换算成 UTC。
-// Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束）由路由映射
-// 到字段（#225）。纯函数，路由 action 与测试都直接调。
+// 不可见字符的标题 / 描述按 required，#305 加 categoryId）：字段是字符串、
+// 非空（标题 / 描述按剥掉不可见字符后的值判定）、长度在上限内、无控制
+// 字符与不可见 / 非法字符、价格能解析且大于 0、日期时间能按新西兰本地
+// 墙钟换算成 UTC；categoryId 只判非空，格式与可用性交给 Core（#305）。
+// Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束、Category
+// 不可用）由路由映射到字段（#225、#305）。纯函数，路由 action 与测试
+// 都直接调。
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
@@ -15,7 +17,8 @@ export type PublishField =
   | "price"
   | "date"
   | "start"
-  | "end";
+  | "end"
+  | "categoryId";
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
@@ -39,6 +42,8 @@ export type PublishFormResult =
         title: string;
         description: string;
         price: Cents;
+        /** 未 trim 的原值：格式与可用性交给 Core 判断，篡改值原样传过去拒绝。 */
+        categoryId: string;
         timeWindow: { start: Date; end: Date };
       };
     }
@@ -113,6 +118,7 @@ export function readPublishFormValues(
     date: "",
     start: "",
     end: "",
+    categoryId: "",
   };
   for (const name of Object.keys(values) as PublishField[]) {
     const raw = form.get(name);
@@ -242,6 +248,12 @@ export function parsePublishForm(form: FormData): PublishFormResult {
   }
   return {
     ok: true,
-    input: { title, description, price, timeWindow: { start, end } },
+    input: {
+      title,
+      description,
+      price,
+      categoryId: values.categoryId,
+      timeWindow: { start, end },
+    },
   };
 }

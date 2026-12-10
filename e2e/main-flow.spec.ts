@@ -120,18 +120,46 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("NZ$1,000,000.01")).toHaveCount(0);
 
-    // 改成恰好等于上限：提示消失，汇总卡照常显示。
+    // 改成恰好等于上限：提示消失，汇总卡照常显示。没选 Category 时
+    // Service Fee 是 0（#305），Job 价格行与合计行金额相同，用 .first()
+    // 避免 strict mode 歧义。
     await price.fill("1000000");
     await expect(
       page.getByText("Enter a job price of NZ$1,000,000 or less."),
     ).toHaveCount(0);
-    await expect(page.getByText("NZ$1,000,000.00")).toBeVisible();
+    await expect(page.getByText("NZ$1,000,000.00").first()).toBeVisible();
 
     // 价格 0：提交前就提示（不再出 0 元单，服务端另有一道）。
     await price.fill("0");
     await expect(
       page.getByText("The job price must be more than NZ$0."),
     ).toBeVisible();
+  });
+
+  // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建
+  // 也能测）。提交走不到 Core（生产没有支付网关，发布 POST 直接 503），
+  // 表单提交路径的断言由路由测试与浏览器验收覆盖。
+  test("发布页：Category 下拉与按所选费率的合计卡预览（#305）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    // 下拉：空值 placeholder + 15 个预置项，第一项 Delivery / pickup。
+    const category = page.getByLabel("Category");
+    const options = category.locator("option");
+    await expect(options).toHaveCount(16);
+    await expect(options.nth(0)).toHaveValue("");
+    await expect(options.nth(1)).toHaveText("Delivery / pickup");
+
+    // 选 Plumbing、价格 150：合计卡按预置费率 5% + $0.30 实时算
+    //（15000 → 750 + 30 = 780）。
+    await category.selectOption("plumbing");
+    await page.getByLabel("Job price").fill("150");
+    await expect(page.getByText("NZ$7.80")).toBeVisible();
+    await expect(page.getByText("NZ$157.80")).toBeVisible();
+
+    // 切回 placeholder：没选 Category 时 fee 回落 0。
+    await category.selectOption("");
+    await expect(page.getByText("NZ$7.80")).toHaveCount(0);
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
