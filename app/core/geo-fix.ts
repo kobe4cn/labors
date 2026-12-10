@@ -12,6 +12,15 @@ import type { GeoFix } from "./ports";
 /** 坐标保留的小数位数（#40 决定 2-A）。 */
 const COORDINATE_DECIMALS = 4;
 
+/**
+ * 精度上限（米，#240）：浏览器正常给不出更大的值；更大的 accuracyM
+ * 之后落库到 integer 列会溢出，所以入口整单拒绝。
+ */
+const MAX_ACCURACY_M = 100_000;
+
+/** 采集时间允许超前服务端时钟的容差（#240）：设备时钟略快照收。 */
+const CAPTURED_AT_FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
+
 /** 定位字段的取值范围：纬度 ±90、经度 ±180（精度非负单独判）。 */
 const RANGES = {
   lat: [-90, 90],
@@ -32,9 +41,10 @@ function roundCoordinate(value: number): number {
 
 /**
  * 校验并规范化未受信任的定位输入：非法抛 Error（文案不含坐标值）。
- * 坐标四舍五入到 4 位小数，精度取整（米）。
+ * 坐标四舍五入到 4 位小数，精度取整（米），上限 100000 米；采集时间
+ * 不得晚于 `now` + 24h（设备误差容差），偏旧不拒（#240）。
  */
-export function normalizeGeoFix(input: unknown): GeoFix {
+export function normalizeGeoFix(input: unknown, now: Date): GeoFix {
   if (
     typeof input !== "object" ||
     input === null ||
@@ -53,6 +63,11 @@ export function normalizeGeoFix(input: unknown): GeoFix {
   if (!finiteNumber(rawAccuracyM) || rawAccuracyM < 0) {
     throw new Error("location.accuracyM must be a non-negative finite number");
   }
+  if (rawAccuracyM > MAX_ACCURACY_M) {
+    throw new Error(
+      `location.accuracyM must be at most ${MAX_ACCURACY_M} meters`,
+    );
+  }
 
   const rawCapturedAt = record.capturedAt;
   if (
@@ -60,6 +75,14 @@ export function normalizeGeoFix(input: unknown): GeoFix {
     Number.isNaN(rawCapturedAt.getTime())
   ) {
     throw new Error("location.capturedAt must be a valid Date");
+  }
+  if (
+    rawCapturedAt.getTime() >
+    now.getTime() + CAPTURED_AT_FUTURE_TOLERANCE_MS
+  ) {
+    throw new Error(
+      "location.capturedAt must not be more than 24h in the future",
+    );
   }
 
   return {
