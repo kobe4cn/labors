@@ -85,6 +85,13 @@
       "when": 1796863676328,
       "tag": "0011_users_operator_permission_check",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796871187160,
+      "tag": "0012_assignments_geo_fix",
+      "breakpoints": true
     }
   ]
 }

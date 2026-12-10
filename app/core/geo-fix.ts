@@ -21,6 +21,14 @@ const MAX_ACCURACY_M = 100_000;
 /** 采集时间允许超前服务端时钟的容差（#240）：设备时钟略快照收。 */
 const CAPTURED_AT_FUTURE_TOLERANCE_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * 采集时间的下限（#241 评审）：不早于 1970-01-01 UTC。浏览器定位给不出
+ * 更早的值，而超范围的 Date（如 new Date(-8.64e15)，公元前 27 万年）在
+ * 本票落库后会超出 PostgreSQL timestamptz 下界——照片已经上传、状态
+ * 已要推进时才写库失败，变成带副作用的 500，所以在入口整单拒绝。
+ */
+const MIN_CAPTURED_AT_MS = 0;
+
 /** 定位字段的取值范围：纬度 ±90、经度 ±180（精度非负单独判）。 */
 const RANGES = {
   lat: [-90, 90],
@@ -42,7 +50,8 @@ function roundCoordinate(value: number): number {
 /**
  * 校验并规范化未受信任的定位输入：非法抛 Error（文案不含坐标值）。
  * 坐标四舍五入到 4 位小数，精度取整（米），上限 100000 米；采集时间
- * 不得晚于 `now` + 24h（设备误差容差），偏旧不拒（#240）。
+ * 不得晚于 `now` + 24h（设备误差容差），也不得早于 1970-01-01（超出
+ * timestamptz 落库范围，#241 评审）；两者之间偏旧照收（#240）。
  */
 export function normalizeGeoFix(input: unknown, now: Date): GeoFix {
   if (
@@ -75,6 +84,9 @@ export function normalizeGeoFix(input: unknown, now: Date): GeoFix {
     Number.isNaN(rawCapturedAt.getTime())
   ) {
     throw new Error("location.capturedAt must be a valid Date");
+  }
+  if (rawCapturedAt.getTime() < MIN_CAPTURED_AT_MS) {
+    throw new Error("location.capturedAt must not be before 1970-01-01");
   }
   if (
     rawCapturedAt.getTime() >
