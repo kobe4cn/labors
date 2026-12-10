@@ -52,7 +52,7 @@ export default defineProject({
   },
 
   // 页面文件的路径（按探测到的前端框架给的默认值，按项目实际目录改）：票改到这些文件就算「改了页面」，要做浏览器验收。
-  browser: { pagePaths: [/^app\/(routes|components)\//] },
+  browser: { pagePaths: [/^app\/(routes|ui)\//, /^app\/root\.tsx$/] },
 
   // 受保护路径（按探测结果给的默认值：快照、CI workflow、迁移目录……）：票改到命中的文件就不自动合并，留 PR 给人看。lockfile 等需要的自己加，见 sandpipe 的 docs/config.zh-CN.md。
   protectedPaths: [
