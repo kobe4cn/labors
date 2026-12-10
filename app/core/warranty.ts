@@ -13,7 +13,7 @@ import { nzLocalToUtc } from "../i18n/nz-time";
  * 构造 Date 时被运行环境时区进位。输入来自 localDayKey 或本函数自身
  * 的输出，格式必然是合法的 YYYY-MM-DD。
  */
-function addDays(dayKey: string, days: number): string {
+export function addDays(dayKey: string, days: number): string {
   const [year, month, day] = dayKey.split("-").map(Number);
   return new Date(Date.UTC(year, month - 1, day + days))
     .toISOString()

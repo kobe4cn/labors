@@ -1,0 +1,521 @@
+// Warranty Claim 的领域核心（#355，口径见 #21 / #330 的决定评论）：
+// 质保期内 Requester 对自己 Job 的 accepted Assignment 提出返修请求
+//（GLOSSARY：Warranty Claim），由原 Worker 优先免费返修——不涉资金、
+// 不扣 Retention（ADR 0004）。本票只做核心流程、存储端口与超时规则；
+// 命令接入（commandsFor）与生产组装在 #356，Operator 处理 refused /
+// timedOut 在 #331 / #332。照 ChatStore 先例（#27）：独立端口加独立
+// 模块，不改 marketplace.ts 和 ports.ts。命名用 repair 不用 rework
+//（GLOSSARY：「返修」专指 Warranty Claim，Rework 是打回或裁决后的重做）。
+import { localDayKey } from "../i18n/datetime";
+import { nzLocalToUtc } from "../i18n/nz-time";
+import type { Clock, LocalizedText, Repository } from "./ports";
+import { addDays, isWithinWarranty } from "./warranty";
+
+/** Claim 提出后满多少个工作日未提交返修即超时（#330 决定：NZ 周一到周五）。 */
+export const WARRANTY_CLAIM_WORKING_DAYS = 5;
+
+/** 说明长度上限（UTF-16 码元数）；与打回理由一致（acceptance.ts）。 */
+export const MAX_CLAIM_DESCRIPTION_LENGTH = 500;
+
+export type WarrantyClaimStatus =
+  | "open"
+  | "accepted"
+  | "repairSubmitted"
+  | "closed"
+  | "refused"
+  | "timedOut";
+
+/** 未结束（Worker 仍可能完成返修）的状态：同一 Assignment 至多一张。 */
+export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
+  "open",
+  "accepted",
+  "repairSubmitted",
+];
+
+export interface WarrantyClaim {
+  id: string;
+  assignmentId: string;
+  jobId: string;
+  requesterId: string;
+  /** 原 Worker（提出时从 Assignment 复制，返修只找本人）。 */
+  workerId: string;
+  /** 用户内容：保存原文和原文语言（LocalizedText）。 */
+  description: LocalizedText;
+  status: WarrantyClaimStatus;
+  raisedAt: Date;
+  /** Worker 接受（accepted）或拒绝（refused）的时刻。 */
+  respondedAt?: Date;
+  repairSubmittedAt?: Date;
+  /**
+   * Claim 结束的时刻：Requester 确认关闭（closed）或超时（timedOut）。
+   * refused 的结束时刻就是 respondedAt，不重复记。
+   */
+  closedAt?: Date;
+}
+
+/** 待持久化的 Claim，id 由存储分配。 */
+export type NewWarrantyClaim = Omit<WarrantyClaim, "id">;
+
+/**
+ * 条件更新要写入的字段：状态加本次流转的时间戳，其余列不可变。
+ * 状态流单向不回环（open → accepted → repairSubmitted → closed；
+ * open → refused；open / accepted → timedOut），前置条件只比状态值
+ * 就足以防并发覆盖，不需要像 Assignment 那样再比辅助计数（#102）。
+ */
+export interface WarrantyClaimUpdate {
+  status: WarrantyClaimStatus;
+  respondedAt?: Date;
+  repairSubmittedAt?: Date;
+  closedAt?: Date;
+}
+
+/** Warranty Claim 存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。 */
+export interface WarrantyClaimStore {
+  /**
+   * 新建 Claim。同一 Assignment 已有未结 Claim（open / accepted /
+   * repairSubmitted）时抛 WarrantyClaimAlreadyOpenError——PostgreSQL 侧
+   * 由 partial unique index 保证，是并发下的最终防线。
+   */
+  insert(claim: NewWarrantyClaim): Promise<WarrantyClaim>;
+  get(id: string): Promise<WarrantyClaim | undefined>;
+  /**
+   * 条件更新：只有该 id 的 Claim 当前 status 在 expected 里才写入
+   * update 并返回新值；已被并发推进或 id 不存在时返回 undefined。
+   */
+  transition(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+  ): Promise<WarrantyClaim | undefined>;
+  /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
+  findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
+  /** 按状态列出 Claim，按插入顺序返回。 */
+  listByStatuses(
+    statuses: readonly WarrantyClaimStatus[],
+  ): Promise<WarrantyClaim[]>;
+}
+
+/** 内存 WarrantyClaimStore：存取都返回副本，保存顺序即列表顺序。 */
+export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
+  private readonly claims: WarrantyClaim[] = [];
+
+  /** 同步查未结 Claim：insert 里的前置检查不经过 await，检查与写入之间没有交错点。 */
+  private openClaimOf(assignmentId: string): WarrantyClaim | undefined {
+    return this.claims.find(
+      (claim) =>
+        claim.assignmentId === assignmentId &&
+        OPEN_WARRANTY_CLAIM_STATUSES.includes(claim.status),
+    );
+  }
+
+  async insert(claim: NewWarrantyClaim): Promise<WarrantyClaim> {
+    if (this.openClaimOf(claim.assignmentId) !== undefined) {
+      throw new WarrantyClaimAlreadyOpenError(claim.assignmentId);
+    }
+    const saved: WarrantyClaim = {
+      ...claim,
+      id: crypto.randomUUID(),
+      description: { ...claim.description },
+      raisedAt: new Date(claim.raisedAt),
+    };
+    this.claims.push(saved);
+    return copyClaim(saved);
+  }
+
+  async get(id: string): Promise<WarrantyClaim | undefined> {
+    const found = this.claims.find((claim) => claim.id === id);
+    return found === undefined ? undefined : copyClaim(found);
+  }
+
+  async transition(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+  ): Promise<WarrantyClaim | undefined> {
+    const found = this.claims.find((claim) => claim.id === id);
+    if (found === undefined || !expected.includes(found.status)) {
+      return undefined;
+    }
+    found.status = update.status;
+    if (update.respondedAt !== undefined) {
+      found.respondedAt = new Date(update.respondedAt);
+    }
+    if (update.repairSubmittedAt !== undefined) {
+      found.repairSubmittedAt = new Date(update.repairSubmittedAt);
+    }
+    if (update.closedAt !== undefined) {
+      found.closedAt = new Date(update.closedAt);
+    }
+    return copyClaim(found);
+  }
+
+  async findOpenByAssignment(
+    assignmentId: string,
+  ): Promise<WarrantyClaim | undefined> {
+    const found = this.openClaimOf(assignmentId);
+    return found === undefined ? undefined : copyClaim(found);
+  }
+
+  async listByStatuses(
+    statuses: readonly WarrantyClaimStatus[],
+  ): Promise<WarrantyClaim[]> {
+    return this.claims
+      .filter((claim) => statuses.includes(claim.status))
+      .map(copyClaim);
+  }
+}
+
+function copyClaim(claim: WarrantyClaim): WarrantyClaim {
+  return {
+    ...claim,
+    description: { ...claim.description },
+    raisedAt: new Date(claim.raisedAt),
+    ...(claim.respondedAt === undefined
+      ? {}
+      : { respondedAt: new Date(claim.respondedAt) }),
+    ...(claim.repairSubmittedAt === undefined
+      ? {}
+      : { repairSubmittedAt: new Date(claim.repairSubmittedAt) }),
+    ...(claim.closedAt === undefined ? {} : { closedAt: new Date(claim.closedAt) }),
+  };
+}
+
+/**
+ * Assignment / Claim 不存在或该用户无权操作。两种情况故意用同一个
+ * 错误：不向调用方暴露 id 是否存在（写法同 ChatAccessError）。
+ */
+export class WarrantyClaimAccessError extends Error {
+  constructor(subject: "assignment" | "claim", id: string) {
+    super(`warranty claim: ${subject} ${id} not available for this user`);
+    this.name = "WarrantyClaimAccessError";
+  }
+}
+
+/** raise 的前置不满足：Assignment 未 accepted（状态机还没走到质保阶段）。 */
+export class AssignmentNotAcceptedError extends Error {
+  constructor(assignmentId: string, status: string) {
+    super(
+      `assignment ${assignmentId} in status ${status} cannot raise a warranty claim`,
+    );
+    this.name = "AssignmentNotAcceptedError";
+  }
+}
+
+/**
+ * 不在质保期内：质保期已满、0 天 Category、没有 Category 快照的旧 Job、
+ * status 是 accepted 但缺 acceptedAt（防御非法状态）都算。
+ */
+export class WarrantyPeriodEndedError extends Error {
+  constructor(assignmentId: string) {
+    super(`assignment ${assignmentId} is not within warranty`);
+    this.name = "WarrantyPeriodEndedError";
+  }
+}
+
+/** 同一 Assignment 已有未结的 Claim（open / accepted / repairSubmitted）。 */
+export class WarrantyClaimAlreadyOpenError extends Error {
+  constructor(assignmentId: string) {
+    super(`assignment ${assignmentId} already has an open warranty claim`);
+    this.name = "WarrantyClaimAlreadyOpenError";
+  }
+}
+
+/** Claim 当前状态不允许这次操作（含 refused / timedOut 后不能再操作）。 */
+export class WarrantyClaimStateError extends Error {
+  constructor(claimId: string, reason: string) {
+    super(`warranty claim ${claimId} does not allow this operation: ${reason}`);
+    this.name = "WarrantyClaimStateError";
+  }
+}
+
+/**
+ * 校验 Claim 说明（外部输入，#355）：必须是 text 非空、不超过 500 字符、
+ * 无控制字符与孤立代理项的 LocalizedText。失败抛 Error，调用方在抛错前
+ * 不得产生任何副作用（不写库）。写法对齐 validateRejection
+ *（acceptance.ts）与 validateChatBody（chat.ts）。
+ */
+export function validateClaimDescription(input: unknown): LocalizedText {
+  if (typeof input !== "object" || input === null) {
+    throw new Error("claim description must be an object");
+  }
+  const { text, lang } = input as { text?: unknown; lang?: unknown };
+  if (typeof text !== "string") {
+    throw new Error("claim description text must be a string");
+  }
+  if (text.length === 0 || text.trim().length === 0) {
+    throw new Error("claim description must not be empty or blank");
+  }
+  if (text.length > MAX_CLAIM_DESCRIPTION_LENGTH) {
+    throw new Error(
+      `claim description must not exceed ${MAX_CLAIM_DESCRIPTION_LENGTH} characters`,
+    );
+  }
+  // 单行文本：C0 控制字符（含 TAB、LF、CR、NUL）与 DEL 全部挡下，不做
+  // CRLF 规范化，保证照原文保存（同 validateRejection）。NUL 必须挡掉：
+  // PostgreSQL 的 text 和 jsonb 都不接受 NUL。
+  if (/[\u0000-\u001f\u007f]/.test(text)) {
+    throw new Error("claim description must not contain control characters");
+  }
+  // 孤立代理项不是合法字符：JSON 序列化会产出非法 UTF-8，pg 会拒
+  //（写法同 validateChatBody）。
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code !== undefined && code >= 0xd800 && code <= 0xdfff) {
+      throw new Error("claim description must not contain lone surrogates");
+    }
+  }
+  if (
+    typeof lang !== "string" ||
+    lang.length === 0 ||
+    /[\u0000-\u001f\u007f]/.test(lang)
+  ) {
+    throw new Error(
+      "claim description lang must be a non-empty string without control characters",
+    );
+  }
+  return { text, lang };
+}
+
+export interface WarrantyClaimsDeps {
+  clock: Clock;
+  /** 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category 快照）。 */
+  repo: Pick<Repository, "getAssignment" | "getJob">;
+  store: WarrantyClaimStore;
+}
+
+export interface WarrantyClaims {
+  /**
+   * Requester 在质保期内对自己 Job 的 accepted Assignment 提出 Claim。
+   * 校验与权限判断都在写库之前完成；「质保期内」只在 raise 时检查，
+   * 之后的步骤都不再看到期日（#355 验收 2）。
+   */
+  raise(
+    requesterId: string,
+    assignmentId: string,
+    description: LocalizedText,
+  ): Promise<WarrantyClaim>;
+  /** 原 Worker 接受 Claim：open → accepted。 */
+  accept(workerId: string, claimId: string): Promise<WarrantyClaim>;
+  /** 原 Worker 拒绝 Claim：open → refused（之后由 Operator 处理，#331）。 */
+  refuse(workerId: string, claimId: string): Promise<WarrantyClaim>;
+  /** 原 Worker 提交返修：accepted → repairSubmitted。 */
+  submitRepair(workerId: string, claimId: string): Promise<WarrantyClaim>;
+  /** Requester 确认返修完成：repairSubmitted → closed。 */
+  confirm(requesterId: string, claimId: string): Promise<WarrantyClaim>;
+  /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
+  listPending(): Promise<WarrantyClaim[]>;
+}
+
+export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
+  const { clock, repo, store } = deps;
+
+  /** 读出 Claim 并校验操作者身份；不存在或不是本人按同一个错误拒绝。 */
+  async function requireClaim(
+    claimId: string,
+    userId: string,
+    role: "requester" | "worker",
+  ): Promise<WarrantyClaim> {
+    const claim = await store.get(claimId);
+    const owner = role === "requester" ? claim?.requesterId : claim?.workerId;
+    if (claim === undefined || owner !== userId) {
+      throw new WarrantyClaimAccessError("claim", claimId);
+    }
+    return claim;
+  }
+
+  /** 条件更新 + 并发兜底：前置状态不满足（含已被并发推进）按状态错误拒绝。 */
+  async function move(
+    claim: WarrantyClaim,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+  ): Promise<WarrantyClaim> {
+    const next = await store.transition(claim.id, expected, update);
+    if (next === undefined) {
+      throw new WarrantyClaimStateError(
+        claim.id,
+        `no longer in ${expected.join(" / ")} (concurrently advanced)`,
+      );
+    }
+    return next;
+  }
+
+  return {
+    async raise(requesterId, assignmentId, description) {
+      // 先做完所有校验（纯函数），再碰存储：被挡下时不留任何写入
+      const normalized = validateClaimDescription(description);
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined || assignment.requesterId !== requesterId) {
+        throw new WarrantyClaimAccessError("assignment", assignmentId);
+      }
+      if (assignment.status !== "accepted") {
+        throw new AssignmentNotAcceptedError(assignmentId, assignment.status);
+      }
+      // acceptedAt 是可选列：合法流转下 accepted 必有，防御非法状态也按
+      // 不在质保期内拒绝（#355 Watch out）。组织单的 requesterId 是
+      // organizationId（ADR 0007）：core 只比较传入值，onBehalfOf 的解析
+      // 在 commands 层（#356）。
+      const job = await repo.getJob(assignment.jobId);
+      if (
+        assignment.acceptedAt === undefined ||
+        !isWithinWarranty(
+          assignment.acceptedAt,
+          job?.category?.warrantyDays,
+          clock.now(),
+        )
+      ) {
+        throw new WarrantyPeriodEndedError(assignmentId);
+      }
+      const existing = await store.findOpenByAssignment(assignmentId);
+      if (existing !== undefined) {
+        throw new WarrantyClaimAlreadyOpenError(assignmentId);
+      }
+      // 并发下两张 Claim 可能同时通过上面的检查，insert 撞 partial
+      // unique index（内存实现里是同步检查）时转成同一个错误
+      return store.insert({
+        assignmentId,
+        jobId: assignment.jobId,
+        requesterId,
+        workerId: assignment.workerId,
+        description: normalized,
+        status: "open",
+        raisedAt: clock.now(),
+      });
+    },
+
+    async accept(workerId, claimId) {
+      const claim = await requireClaim(claimId, workerId, "worker");
+      if (claim.status !== "open") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      return move(claim, ["open"], {
+        status: "accepted",
+        respondedAt: clock.now(),
+      });
+    },
+
+    async refuse(workerId, claimId) {
+      const claim = await requireClaim(claimId, workerId, "worker");
+      if (claim.status !== "open") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      return move(claim, ["open"], {
+        status: "refused",
+        respondedAt: clock.now(),
+      });
+    },
+
+    async submitRepair(workerId, claimId) {
+      const claim = await requireClaim(claimId, workerId, "worker");
+      if (claim.status !== "accepted") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      return move(claim, ["accepted"], {
+        status: "repairSubmitted",
+        repairSubmittedAt: clock.now(),
+      });
+    },
+
+    async confirm(requesterId, claimId) {
+      const claim = await requireClaim(claimId, requesterId, "requester");
+      if (claim.status !== "repairSubmitted") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      return move(claim, ["repairSubmitted"], {
+        status: "closed",
+        closedAt: clock.now(),
+      });
+    },
+
+    listPending() {
+      return store.listByStatuses(["refused", "timedOut"]);
+    },
+  };
+}
+
+const HOUR_MS = 3600_000;
+
+/**
+ * NZ 本地日期（YYYY-MM-DD）是否工作日：周一到周五，不扣公共假日
+ *（#330 决定，公共假日在 #336 加进来——所以单独成一个函数）。
+ */
+function isWorkDay(dayKey: string): boolean {
+  const [year, month, day] = dayKey.split("-").map(Number);
+  const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return weekday >= 1 && weekday <= 5;
+}
+
+/** NZ 本地某天 00:00 对应的 UTC 时刻。NZ 的夏令时切换都在凌晨 2–3 点，00:00 必然存在。 */
+function nzMidnight(dayKey: string): Date {
+  const utc = nzLocalToUtc(dayKey, "00:00");
+  if (utc === null) {
+    // 时区数据异常才可能走到：宁可失败也不给出错误的截止时刻。
+    throw new Error(`cannot resolve NZ midnight of ${dayKey}`);
+  }
+  return utc;
+}
+
+/**
+ * 工作日截止时刻（#330 决定 A）：从 from 起，只累计落在 NZ 周一到周五
+ * 的时长，累计满 days×24 小时的那一刻。周末提出时从下周一 00:00（NZ）
+ * 开始计。例：周五 15:00 提出 → 下周五 15:00；周六提出 → 下周五 24:00
+ *（即周六 00:00）。NZ 的夏令时切换都在周日凌晨，工作日内不换偏移，
+ * 逐日累计的差值就是墙钟差。
+ */
+export function addWorkingDays(from: Date, days: number): Date {
+  let remainingMs = days * 24 * HOUR_MS;
+  let dayKey = localDayKey(from);
+  let cursor = from;
+  // 周末提出：跳到下周一 00:00（NZ）才开始计
+  while (!isWorkDay(dayKey)) {
+    dayKey = addDays(dayKey, 1);
+    cursor = nzMidnight(dayKey);
+  }
+  // 逐日累计：每天可用时长是「当天已计起点到次日 00:00」的差值
+  for (;;) {
+    const dayStart = nzMidnight(dayKey);
+    const startMs = Math.max(cursor.getTime(), dayStart.getTime());
+    const dayEnd = nzMidnight(addDays(dayKey, 1));
+    if (isWorkDay(dayKey)) {
+      const availableMs = dayEnd.getTime() - startMs;
+      if (remainingMs <= availableMs) {
+        return new Date(startMs + remainingMs);
+      }
+      remainingMs -= availableMs;
+    }
+    dayKey = addDays(dayKey, 1);
+    cursor = dayEnd;
+  }
+}
+
+/**
+ * 5 个工作日超时规则（#355 验收 3）：Claim 提出满 5 个工作日仍没有
+ * 提交返修（status 还是 open 或 accepted）时标为 timedOut。注入
+ * createMarketplace 的 dueRules，在 advanceToNow 的 exclusive("advance")
+ * 锁里执行——规则内部不能再调 repo.exclusive，否则死锁。每条 Claim
+ * 单独 try/catch：一条失败不拖垮其他 Claim（安全与部署约定）；日志只
+ * 写 claim id 与错误类型，不打 description（可能含隐私）与 error.message。
+ */
+export function warrantyClaimTimeoutRule(deps: {
+  store: WarrantyClaimStore;
+}): (now: Date) => Promise<void> {
+  return async (now: Date) => {
+    const claims = await deps.store.listByStatuses(["open", "accepted"]);
+    for (const claim of claims) {
+      try {
+        const dueAt = addWorkingDays(claim.raisedAt, WARRANTY_CLAIM_WORKING_DAYS);
+        if (now.getTime() >= dueAt.getTime()) {
+          // 前置状态条件（仍是 open / accepted 才改）防并发推进
+          await deps.store.transition(claim.id, ["open", "accepted"], {
+            status: "timedOut",
+            closedAt: now,
+          });
+        }
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `warranty claim timeout failed for claim ${claim.id}: ${errorName}`,
+        );
+      }
+    }
+  };
+}
