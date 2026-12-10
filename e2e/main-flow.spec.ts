@@ -143,11 +143,12 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
 
-    // 下拉：空值 placeholder + 15 个预置项，第一项 Delivery / pickup。
+    // 下拉：空值 placeholder + 15 个预置项，第一项 Delivery / pickup
+    //（option 不是 input，首项空值改看 select 自身的值）。
     const category = page.getByLabel("Category");
     const options = category.locator("option");
     await expect(options).toHaveCount(16);
-    await expect(options.nth(0)).toHaveValue("");
+    await expect(category).toHaveValue("");
     await expect(options.nth(1)).toHaveText("Delivery / pickup");
 
     // 选 Plumbing、价格 150：合计卡按预置费率 5% + $0.30 实时算
