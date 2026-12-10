@@ -388,9 +388,44 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   }
 
   /**
+   * Requester 侧通知的收件人（#187，ADR 0007）：个人 Requester 只发本人；
+   * Organization 名下 Job 发给发布 Member（publishedBy），发布人已不是
+   * 当前 Member（每次发送实时查成员关系，不缓存）或没记录发布人时，
+   * 改发全部管理员——提醒和通知不因发布人离开而丢，被移除的人也不再
+   * 收到 Organization 的 Job 信息。是否 Organization 只看 getOrganization，
+   * 不看 publishedBy 有没有值：没记发布人的 Organization Job 也发管理员。
+   */
+  async function recipientsFor(
+    requesterId: string,
+    jobId: string,
+  ): Promise<string[]> {
+    const org = await repo.getOrganization(requesterId);
+    if (org === undefined) {
+      return [requesterId];
+    }
+    const job = await repo.getJob(jobId);
+    if (job?.publishedBy !== undefined) {
+      const publisher = await repo.getOrganizationMember(
+        org.id,
+        job.publishedBy,
+      );
+      if (publisher !== undefined) {
+        return [job.publishedBy];
+      }
+    }
+    const members = await repo.listOrganizationMembers(org.id);
+    return [
+      ...new Set(
+        members.filter((member) => member.role === "admin").map((m) => m.userId),
+      ),
+    ];
+  }
+
+  /**
    * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
    * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
-   * 的 Assignment 的 Requester 发一条短信，每次提交各发一次。
+   * 的 Assignment 的 Requester 发一条短信，每次提交各发一次；收件人按
+   * recipientsFor 解析（Organization 名下 Job 发 Member，#187）。
    * 先发短信后记 reminderSentAt：transitionAssignment 返回 undefined
    * 说明并发下已被别人推进（打回、重交等），跳过不抛错。先发后记意味
    * 着短信已发出而条件更新失败（存储故障）时，下次推进会重发——提醒
@@ -406,25 +441,40 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       if (submittedAt === undefined || !isReminderDue(current, now)) {
         continue;
       }
-      const requester = await repo.getUser(current.requesterId);
-      // Requester 用户或手机号不存在：跳过，不抛错（不中断其他规则）
-      if (requester === undefined || requester.phone === "") {
-        continue;
-      }
       // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
       const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
-      try {
-        await sms.sendSms(
-          requester.phone,
-          `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
-        );
-      } catch (error) {
-        // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
-        // 不打印 error.message：短信服务商的错误文本常带收件号码。
-        const errorName = error instanceof Error ? error.name : typeof error;
-        console.error(
-          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
-        );
+      const recipients = await recipientsFor(
+        current.requesterId,
+        current.jobId,
+      );
+      let sentAny = false;
+      for (const userId of recipients) {
+        const requester = await repo.getUser(userId);
+        // 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：
+        // 与个人 Requester 行为一致）、不抛错（不中断其他规则）
+        if (requester === undefined || requester.phone === "") {
+          continue;
+        }
+        try {
+          await sms.sendSms(
+            requester.phone,
+            `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+          );
+        } catch (error) {
+          // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
+          // 不打印 error.message：短信服务商的错误文本常带收件号码。
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
+          );
+          continue;
+        }
+        sentAny = true;
+      }
+      // 至少一条送达才记 reminderSentAt（#187 决定）：一条都没发出去
+      // （收件人都查不到手机号或全部失败）时不记，下次推进仍在窗口内
+      // 就重试。
+      if (!sentAny) {
         continue;
       }
       await repo.transitionAssignment(
@@ -530,10 +580,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
-      notifier.notify(
-        assignment.requesterId,
-        `worker ${workerId} grabbed job ${jobId}`,
-      );
+      // Organization 名下 Job 通知 Member 而不是 orgId（#187）
+      for (const userId of await recipientsFor(assignment.requesterId, jobId)) {
+        notifier.notify(userId, `worker ${workerId} grabbed job ${jobId}`);
+      }
       return assignment;
     },
 
@@ -611,11 +661,17 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `assignment ${assignmentId} is no longer ${current.status}`,
         );
       }
-      // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）
-      notifier.notify(
+      // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）；
+      // Organization 名下 Job 发给 Member 而不是 orgId（#187）
+      for (const userId of await recipientsFor(
         current.requesterId,
-        `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
-      );
+        current.jobId,
+      )) {
+        notifier.notify(
+          userId,
+          `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
+        );
+      }
       return next;
     },
 
