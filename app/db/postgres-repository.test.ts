@@ -1283,6 +1283,7 @@ function orgPublishInput(): PublishJobCommand {
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
     price: 10_000,
+    categoryId: "general-repair",
     timeWindow: {
       start: new Date("2026-12-09T08:00:00.000Z"),
       end: new Date("2026-12-09T12:00:00.000Z"),
@@ -1380,7 +1381,8 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
-    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_000 }]);
+    // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）。
+    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_530 }]);
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,
       publishedBy: "requester-2",

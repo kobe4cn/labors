@@ -552,6 +552,7 @@ describe("命令门面的角色收口", () => {
     });
   });
 
+  // 扣款 = 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）。
   it("不带 onBehalfOf 发布时 requesterId 是本人、没有 publishedBy 键，夹带的 publishedBy 被去掉（#250 AC2）", async () => {
     const { repo, marketplace, payments } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
@@ -571,7 +572,7 @@ describe("命令门面的角色收口", () => {
     const stored = await repo.getJob(job.id);
     expect(Object.hasOwn(stored!, "publishedBy")).toBe(false);
     expect(payments.charges).toEqual([
-      { requesterId: "requester-1", amount: 10_000 },
+      { requesterId: "requester-1", amount: 10_530 },
     ]);
   });
 
@@ -687,7 +688,7 @@ describe("以 Organization 名义发布、验收与打回（#250）", () => {
     expect(job.publishedBy).toBe("requester-2");
     // 「共享付款方」做到这一步：扣款方和 REQUESTER:<orgId> 账户都是
     // Organization（ADR 0007），真实付款绑定归 #23。
-    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_000 }]);
+    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_530 }]);
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
       marketplace,
@@ -704,7 +705,7 @@ describe("以 Organization 名义发布、验收与打回（#250）", () => {
     expect(Object.hasOwn(personal, "publishedBy")).toBe(false);
     expect(payments.charges.at(-1)).toEqual({
       requesterId: "requester-2",
-      amount: 10_000,
+      amount: 10_530,
     });
 
     // 不是发布者的管理员 A 验收 B 发布的 Organization Job。
