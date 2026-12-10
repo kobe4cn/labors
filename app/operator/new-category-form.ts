@@ -69,7 +69,6 @@ export type NewCategoryFormResult =
       values: NewCategoryValues;
     };
 
-/** 空表单的回填值：所有字段空串。 */
 /** 空表单的回填值（全部空串）：页面首次进入与 400 回填共用。 */
 export const EMPTY_NEW_CATEGORY_VALUES: NewCategoryValues = {
   id: "",
