@@ -246,17 +246,31 @@ export const organizations = pgTable("organizations", {
   /** GST 号：可空，8–9 位数字。 */
   gstNumber: text("gst_number"),
   createdAt: at("created_at"),
-});
+},
+// 存储层兜底（#248）：格式与 core 的 isValidNzbn / isValidGstNumber 一致。
+// PG 正则用 [0-9] 不用 \d（PG 的 \d 可能按 locale 匹配非 ASCII 数字）。
+(table) => [
+  check("organizations_nzbn_format", sql`${table.nzbn} ~ '^[0-9]{13}$'`),
+  check(
+    "organizations_gst_number_format",
+    sql`${table.gstNumber} IS NULL OR ${table.gstNumber} ~ '^[0-9]{8,9}$'`,
+  ),
+]);
 
 /**
  * Organization 的成员（#184，GLOSSARY：Member），只能是 requester。
- * (org_id, user_id) 唯一；不加外键（id 列一律 text，同上注释）。
+ * (org_id, user_id) 唯一；外键（#248）用默认 ON DELETE no action：
+ * 应用代码里没有删除 organizations / users 的路径。
  */
 export const organizationMembers = pgTable(
   "organization_members",
   {
-    orgId: text("org_id").notNull(),
-    userId: text("user_id").notNull(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => organizations.id),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
     role: text("role").$type<OrganizationMemberRole>().notNull(),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
   },
@@ -264,6 +278,12 @@ export const organizationMembers = pgTable(
     unique("organization_members_org_user_unique").on(
       table.orgId,
       table.userId,
+    ),
+    // 存储层兜底（#248）：role 只在白名单里，与 core 的
+    // OrganizationMemberRole 取值一致（app/core/ports.ts）。
+    check(
+      "organization_members_role_check",
+      sql`${table.role} in ('admin', 'member')`,
     ),
   ],
 );

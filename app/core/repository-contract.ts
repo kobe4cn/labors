@@ -1124,6 +1124,15 @@ export function repositoryContract(
     });
 
     it("addOrganizationMember 写入读回；listOrganizationMembers 按加入顺序；跨 org 互不可见", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const u1 = await repo.createUser({
+        phone: "+64211234571",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234572",
+        role: "requester",
+      });
       const org = await repo.createOrganization({
         name: "Kiwi Plumbing Ltd",
         nzbn: "9429035681278",
@@ -1131,25 +1140,25 @@ export function repositoryContract(
       });
       const admin = await repo.addOrganizationMember({
         orgId: org.id,
-        userId: "user-1",
+        userId: u1.id,
         role: "admin",
       });
-      expect(admin).toEqual({ orgId: org.id, userId: "user-1", role: "admin" });
+      expect(admin).toEqual({ orgId: org.id, userId: u1.id, role: "admin" });
       await repo.addOrganizationMember({
         orgId: org.id,
-        userId: "user-2",
+        userId: u2.id,
         role: "member",
       });
 
-      expect(await repo.getOrganizationMember(org.id, "user-2")).toEqual({
+      expect(await repo.getOrganizationMember(org.id, u2.id)).toEqual({
         orgId: org.id,
-        userId: "user-2",
+        userId: u2.id,
         role: "member",
       });
       expect(await repo.getOrganizationMember(org.id, "missing")).toBeUndefined();
       expect(await repo.listOrganizationMembers(org.id)).toEqual([
         admin,
-        { orgId: org.id, userId: "user-2", role: "member" },
+        { orgId: org.id, userId: u2.id, role: "member" },
       ]);
 
       // 同一个用户在别的 org 里不是成员；别的 org 的成员列表也看不到。
@@ -1158,11 +1167,20 @@ export function repositoryContract(
         nzbn: "9429035681279",
         createdAt: new Date("2026-01-05T08:01:00.000Z"),
       });
-      expect(await repo.getOrganizationMember(other.id, "user-1")).toBeUndefined();
+      expect(await repo.getOrganizationMember(other.id, u1.id)).toBeUndefined();
       expect(await repo.listOrganizationMembers(other.id)).toEqual([]);
     });
 
     it("addOrganizationMember 同一 (orgId, userId) 重复加抛 OrganizationMemberExistsError（含并发）", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const u1 = await repo.createUser({
+        phone: "+64211234573",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234574",
+        role: "requester",
+      });
       const org = await repo.createOrganization({
         name: "Kiwi Plumbing Ltd",
         nzbn: "9429035681278",
@@ -1170,14 +1188,14 @@ export function repositoryContract(
       });
       await repo.addOrganizationMember({
         orgId: org.id,
-        userId: "user-1",
+        userId: u1.id,
         role: "admin",
       });
       // 角色不同也算同一成员：(org_id, user_id) 唯一。
       await expect(
         repo.addOrganizationMember({
           orgId: org.id,
-          userId: "user-1",
+          userId: u1.id,
           role: "member",
         }),
       ).rejects.toBeInstanceOf(OrganizationMemberExistsError);
@@ -1186,12 +1204,12 @@ export function repositoryContract(
       const results = await Promise.allSettled([
         repo.addOrganizationMember({
           orgId: org.id,
-          userId: "user-2",
+          userId: u2.id,
           role: "member",
         }),
         repo.addOrganizationMember({
           orgId: org.id,
-          userId: "user-2",
+          userId: u2.id,
           role: "member",
         }),
       ]);
@@ -1205,6 +1223,19 @@ export function repositoryContract(
     });
 
     it("removeOrganizationMember 三种结果：removed（含移除另一个管理员）/ notMember / lastAdmin", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const admin1 = await repo.createUser({
+        phone: "+64211234575",
+        role: "requester",
+      });
+      const member = await repo.createUser({
+        phone: "+64211234576",
+        role: "requester",
+      });
+      const admin2 = await repo.createUser({
+        phone: "+64211234577",
+        role: "requester",
+      });
       const org = await repo.createOrganization({
         name: "Kiwi Plumbing Ltd",
         nzbn: "9429035681278",
@@ -1212,49 +1243,49 @@ export function repositoryContract(
       });
       await repo.addOrganizationMember({
         orgId: org.id,
-        userId: "admin-1",
+        userId: admin1.id,
         role: "admin",
       });
 
       // 唯一的管理员：拒绝。
-      expect(await repo.removeOrganizationMember(org.id, "admin-1")).toBe(
+      expect(await repo.removeOrganizationMember(org.id, admin1.id)).toBe(
         "lastAdmin",
       );
-      expect(await repo.getOrganizationMember(org.id, "admin-1")).toBeDefined();
+      expect(await repo.getOrganizationMember(org.id, admin1.id)).toBeDefined();
 
       // 普通成员：删到；删后实时查立即返回不是成员。
       await repo.addOrganizationMember({
         orgId: org.id,
-        userId: "user-2",
+        userId: member.id,
         role: "member",
       });
-      expect(await repo.removeOrganizationMember(org.id, "user-2")).toBe(
+      expect(await repo.removeOrganizationMember(org.id, member.id)).toBe(
         "removed",
       );
-      expect(await repo.getOrganizationMember(org.id, "user-2")).toBeUndefined();
+      expect(await repo.getOrganizationMember(org.id, member.id)).toBeUndefined();
 
       // 不是成员：notMember。
-      expect(await repo.removeOrganizationMember(org.id, "user-2")).toBe(
+      expect(await repo.removeOrganizationMember(org.id, member.id)).toBe(
         "notMember",
       );
-      expect(await repo.removeOrganizationMember("missing", "user-2")).toBe(
+      expect(await repo.removeOrganizationMember("missing", member.id)).toBe(
         "notMember",
       );
 
       // 有第二个管理员后，可以移除管理员（含另一个管理员）。
       await repo.addOrganizationMember({
         orgId: org.id,
-        userId: "admin-2",
+        userId: admin2.id,
         role: "admin",
       });
-      expect(await repo.removeOrganizationMember(org.id, "admin-1")).toBe(
+      expect(await repo.removeOrganizationMember(org.id, admin1.id)).toBe(
         "removed",
       );
       expect(await repo.listOrganizationMembers(org.id)).toEqual([
-        { orgId: org.id, userId: "admin-2", role: "admin" },
+        { orgId: org.id, userId: admin2.id, role: "admin" },
       ]);
       // 剩下的又是唯一管理员：拒绝。
-      expect(await repo.removeOrganizationMember(org.id, "admin-2")).toBe(
+      expect(await repo.removeOrganizationMember(org.id, admin2.id)).toBe(
         "lastAdmin",
       );
     });
