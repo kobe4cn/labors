@@ -86,7 +86,7 @@ describe("/requester/jobs/new 渲染：actionData 防御", () => {
 
 // #228：价格越界的客户端提示。useState 初值取自 values.price，静态渲染
 // 就能看到提交前的提示（输入改动后的优先级变化由浏览器验收覆盖）。
-describe("/requester/jobs/new 渲染：客户端价格边界提示（#228）", () => {
+describe("/requester/jobs/new 渲染：客户端价格边界提示", () => {
   it.each([
     {
       label: "超上限 1000000.01",
