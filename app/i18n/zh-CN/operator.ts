@@ -70,6 +70,24 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
+  // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；执行按钮、导航入口
+  // 与批次抽屉在后续子票。
+  "operator.payouts.metaTitle": "打款与对账 · Labors",
+  "operator.payouts.title": "打款与对账",
+  "operator.payouts.description":
+    "把所有已验收、未打款的 Job 价格一次打给对应 Worker。",
+  "operator.payouts.testMode": "测试打款",
+  "operator.payouts.stat.payableTotal": "待打款总额",
+  "operator.payouts.stat.workerCount": "待打款 Worker",
+  "operator.payouts.stat.lastPayoutAt": "上次打款",
+  "operator.payouts.placeholder": "—",
+  "operator.payouts.history.title": "打款历史",
+  "operator.payouts.column.time": "时间",
+  "operator.payouts.column.runBy": "执行人",
+  "operator.payouts.column.workers": "Worker 数",
+  "operator.payouts.column.total": "总金额",
+  "operator.payouts.empty": "还没有打款记录",
+  "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
 };
 
 export default zhCN;
