@@ -8,7 +8,7 @@ import {
 import type { PublishJobInput } from "./marketplace";
 import { PRESET_CATEGORIES } from "./category";
 import { balances } from "./ledger";
-import { MAX_JOB_PRICE_CENTS, type Cents } from "./money";
+import { MAX_JOB_PRICE_CENTS } from "./money";
 import {
   FakeClock,
   FakeNotifier,
@@ -44,7 +44,6 @@ const NOW = new Date("2026-12-08T08:00:00.000Z");
 const ZERO_FEE_CATEGORY_ID = "test-zero-fee";
 
 interface SetupOptions {
-  serviceFeePolicy?: (price: Cents) => Cents;
   dueRules?: Array<(now: Date) => Promise<void>>;
   /** 覆盖支付网关（如让某一次 payout 失败）；断言用调用方自建的实例。 */
   payments?: PaymentGateway;
@@ -79,7 +78,6 @@ async function setup(options?: SetupOptions) {
     translator: new FakeTranslator(),
     photos: options?.photos ?? photos,
     sms: options?.sms ?? sms,
-    serviceFeePolicy: options?.serviceFeePolicy ?? (() => 0),
     dueRules: options?.dueRules ?? [],
   });
   return { clock, repo, payments, notifier, photos, sms, marketplace };
@@ -128,9 +126,7 @@ function withUntrustedCategoryId(
 
 describe("publishJob", () => {
   it("账本分开记下 Secured Amount（= Job 价格）与 Service Fee 两笔", async () => {
-    const { payments, marketplace } = await setup({
-      serviceFeePolicy: (price) => Math.floor(price * 0.1),
-    });
+    const { payments, marketplace } = await setup();
 
     const job = await marketplace.publishJob({
       requesterId: "r1",
@@ -188,9 +184,7 @@ describe("publishJob", () => {
   // fake 网关才在入库时 500。超限走 Core 抛错，路由层在表单解析时
   // 先一步映射成 400 字段错误。
   it("单张 Job 价格超过上限：扣款前拒绝，不写库不记账", async () => {
-    const { repo, payments, marketplace } = await setup({
-      serviceFeePolicy: (price) => Math.floor(price * 0.1),
-    });
+    const { repo, payments, marketplace } = await setup();
 
     await expect(
       marketplace.publishJob({
@@ -209,9 +203,7 @@ describe("publishJob", () => {
   });
 
   it("Job 价格恰好等于上限：照常发布（含边界值本身）", async () => {
-    const { payments, marketplace } = await setup({
-      serviceFeePolicy: (price) => Math.floor(price * 0.1),
-    });
+    const { payments, marketplace } = await setup();
 
     const job = await marketplace.publishJob({
       requesterId: "r1",
@@ -2768,9 +2760,7 @@ describe("advanceToNow / runPayout", () => {
   });
 
   it("完整路径（发布 → Grab → Check-in → Completion Evidence → Acceptance → Payout）后账本收支平衡", async () => {
-    const { marketplace } = await setup({
-      serviceFeePolicy: (price) => price / 10,
-    });
+    const { marketplace } = await setup();
     // plumbing 预置费率（5% + $0.30）：Service Fee = 500 + 30 = 530，
     // 让 FEE 账户有非零余额可对账。
     const job = await acceptedJob(marketplace, "r1", "w1", {

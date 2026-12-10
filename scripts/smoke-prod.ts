@@ -358,7 +358,6 @@ async function checkAddressLeak(port: number): Promise<void> {
       translator: new FakeTranslator(),
       photos: new DiskPhotoStore(".data/photos"),
       sms: new FakeSmsSender(),
-      serviceFeePolicy: (price) => Math.floor(price / 10),
     });
     const now = Date.now();
     const job = await marketplace.publishJob({
