@@ -46,7 +46,7 @@ export default {
   "requester.postJob.error.priceTooHigh":
     "Enter a job price of NZ$1,000,000 or less.",
   "requester.postJob.error.invalidCharacters":
-    "This field cannot contain control characters.",
+    "This field contains invisible or unrecognised characters.",
   "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
   "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
@@ -55,6 +55,9 @@ export default {
     "The start time must be within 60 days of posting.",
   "requester.postJob.error.endNotAfterStart":
     "The end time must be after the start time.",
+  // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
+  "requester.postJob.error.categoryUnavailable":
+    "Please choose an available category.",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",

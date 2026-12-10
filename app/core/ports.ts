@@ -348,6 +348,18 @@ export class OrganizationMemberExistsError extends Error {
 }
 
 /**
+ * saveJob 的 job.category.categoryId 在 categories 表里不存在
+ * （内存版与 PG 版共用，PG 侧对应外键 jobs_category_id_categories_id_fk，
+ * #266）。调用方用 instanceof 判断。
+ */
+export class CategoryNotFoundError extends Error {
+  constructor(readonly categoryId: string) {
+    super(`saveJob: category not found: ${categoryId}`);
+    this.name = "CategoryNotFoundError";
+  }
+}
+
+/**
  * createUser 的 operatorPermission 入参校验（ADR 0006）：内存版与
  * PostgreSQL 版共用，保证两个实现行为一致。写库前调用，抛
  * OperatorPermissionNotAllowedError 时不产生任何副作用。只放行
@@ -408,10 +420,11 @@ export interface OtpChallenge {
  * 方法一律 async：#6 会写 PostgreSQL 适配器。
  */
 export interface Repository {
+  /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
   saveJob(job: NewJob): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
   listJobs(): Promise<Job[]>;
-  /** 列出全部 Category（含停用），按 sortOrder 升序。 */
+  /** 列出全部 Category（含停用），按 sortOrder 升序、同序按 id 升序。 */
   listCategories(): Promise<Category[]>;
   getCategory(id: string): Promise<Category | undefined>;
   /** 按 id 新增或覆盖一个 Category（预置行也可覆盖）。 */

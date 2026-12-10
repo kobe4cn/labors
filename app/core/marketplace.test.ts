@@ -22,6 +22,14 @@ import {
   PublishJobRejectedError,
 } from "./marketplace";
 import type { PaymentGateway, PhotoStore, SmsSender } from "./ports";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -440,7 +448,148 @@ describe("publishJob", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it("带有效 categoryId 发布：Job 存该 Category 的参数快照，Service Fee 按快照费率算", async () => {
+    const { payments, repo, marketplace } = setup();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    // PRESET_CATEGORIES 里 plumbing：费率 5% + $0.30、Call-out $80、
+    // 质保 90 天；priceGuide 占位为空不写键。
+    expect(job.category).toEqual({
+      categoryId: "plumbing",
+      callOutFee: 8_000,
+      minPhotos: 2,
+      warrantyDays: 90,
+      serviceFeeRate: { bps: 500, fixed: 30 },
+      evidenceType: "before-after",
+    });
+    // Service Fee = 10000 × 5% 四舍五入 + 30 = 530
+    const entries = await marketplace.getLedger();
+    expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
+      amount: 530,
+    });
+    // 付款一笔收 Job 价格 + Service Fee
+    expect(payments.charges).toEqual([
+      { requesterId: "r1", amount: 10_530 },
+    ]);
+
+    // 之后修改 Category 参数，已发布 Job 读回的快照不变
+    const plumbing = await repo.getCategory("plumbing");
+    assert(plumbing !== undefined);
+    await repo.saveCategory({
+      ...plumbing,
+      serviceFeeRate: { bps: 1_000, fixed: 0 },
+    });
+    const reread = await marketplace.getJob(job.id);
+    expect(reread?.category).toEqual(job.category);
+  });
+
+  it("未传 categoryId 时沿用注入的 serviceFeePolicy，Job 不带 category 快照", async () => {
+    const { marketplace } = setup({
+      serviceFeePolicy: (price) => Math.floor(price * 0.1),
+    });
+
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    expect(job).not.toHaveProperty("category");
+    const entries = await marketplace.getLedger();
+    expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
+      amount: 1_000,
+    });
+  });
+
+  it("categoryId 不存在、已停用或空串时被拒：抛 categoryUnavailable，不扣款、不写账本、不保存 Job", async () => {
+    const { repo, payments, marketplace } = setup();
+
+    const gasfitting = await repo.getCategory("gasfitting");
+    assert(gasfitting !== undefined);
+    await repo.saveCategory({ ...gasfitting, active: false });
+
+    for (const categoryId of ["no-such-category", "gasfitting", ""]) {
+      const rejected = marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId,
+      });
+      await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+      await expect(rejected).rejects.toMatchObject({
+        field: "categoryId",
+        code: "categoryUnavailable",
+      });
+    }
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
 });
+
+describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
+  // nonStrings 里的 undefined 在本票表示「没传 categoryId」、走原
+  // serviceFeePolicy，不是恶意输入，先过滤掉；其余值原样传进 Core
+  // （categoryId 本身是 unknown），不做 String() 强转。
+  const nonStringCases = nonStrings.filter(
+    (testCase) => testCase.value !== undefined,
+  );
+
+  async function expectRejectedWithoutSideEffects(categoryId: unknown) {
+    const { repo, payments, marketplace } = setup();
+    // 格式不合格的 id 在 Core 里就挡掉，不进库：PostgreSQL 的 text 不收
+    // NUL，交给 getCategory 会冒成 5xx 而不是 categoryUnavailable。
+    const getCategory = vi.spyOn(repo, "getCategory");
+    const rejected = marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId,
+    });
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "categoryId",
+      code: "categoryUnavailable",
+    });
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+    expect(getCategory).not.toHaveBeenCalled();
+  }
+
+  // id 必须是小写 kebab-case（1–64 位）：控制字符、斜杠 / 协议 / 近形
+  // 字符、空串与超长串都过不了格式检查，不查库，一律同一错误拒绝且无副作用。
+  it.each(controlChars)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(slashBackslash)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(protocolAndAt)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(nonAsciiLookalikes)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(emptyAndLong)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 非字符串（含只有一个合法值的数组）不能靠强转成字符串查库放行；
+  // Symbol 走 typeof 关卡拒绝，不进字符串模板。
+  it.each(nonStringCases)("$label：拒绝且无副作用，不抛 TypeError", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+});
+
+function assert(condition: boolean): asserts condition {
+  if (!condition) {
+    throw new Error("assertion failed");
+  }
+}
 
 /** 把 Promise 的成功 / 失败都变成值，供 Promise.all 里同时观察两次 Grab 的结果。 */
 function capture<T>(

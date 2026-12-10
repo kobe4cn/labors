@@ -8,6 +8,7 @@ import {
   controlChars,
   emptyAndLong,
   fullWidthDigits,
+  invisibleAndBidi,
 } from "../test/malicious-inputs";
 import {
   MAX_DESCRIPTION_LENGTH,
@@ -473,6 +474,50 @@ describe("parsePublishForm × 恶意输入用例集（#170）", () => {
     }
   });
 
+  // #288：不可见与双向控制字符、单独代理字符、U+FFFD（非法 UTF-8 解码
+  // 后的落点）——标题、描述都拒绝，错误码沿用 invalidCharacters。用例集里
+  // 有几条本票放行或不在范围，按 label 过滤：单独的 ZWJ（U+200D）放行
+  //（#227 决定：ZWJ / ZWNJ 夹在文本中间放行）；开头的 BOM 被 JS trim 当
+  // 空白去掉（判定在 trim 后的值上）；LRM / RLM / ALM 不在本票范围。
+  const invisibleRejected = invisibleAndBidi.filter(
+    ({ label }) =>
+      !label.includes("U+200D") &&
+      !label.includes("BOM") &&
+      !label.includes("U+200E") &&
+      !label.includes("U+200F") &&
+      !label.includes("U+061C"),
+  );
+
+  it.each(invisibleRejected)(
+    "标题（$label）→ invalidCharacters，values 原样保留",
+    ({ value }) => {
+      const form = validForm();
+      form.set("title", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.title).toBe("invalidCharacters");
+        // 单独代理字符经 undici FormData 存取会变成 U+FFFD，回填值按
+        // toWellFormed() 对齐（其余用例它等于原值）。
+        expect(result.values.title).toBe(value.toWellFormed());
+      }
+    },
+  );
+
+  it.each(invisibleRejected)(
+    "描述（$label）→ invalidCharacters，values 原样保留",
+    ({ value }) => {
+      const form = validForm();
+      form.set("description", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.description).toBe("invalidCharacters");
+        expect(result.values.description).toBe(value.toWellFormed());
+      }
+    },
+  );
+
   // 非字符串：FormData 里能原样传到服务端的只有 File / Blob（数字、对象
   // 会被转成字符串），六个字段各传一次 File。
   it.each(
@@ -557,5 +602,38 @@ describe("parsePublishForm：长度与价格 0 的边界（#170）", () => {
     if (!result.ok) {
       expect(result.errors.price).toBe("invalidPrice");
     }
+  });
+});
+
+describe("parsePublishForm：不可见字符夹在文本中间与放行用例（#288）", () => {
+  // 夹在文本中间的不可见 / 非法字符不会被 trim 去掉：中间的 U+FEFF 与
+  // 开头的 BOM 不同，trim 救不了。
+  it.each([
+    { label: "中间 BOM Garden\\uFEFFtidy", value: "Garden\uFEFFtidy" },
+    { label: "中间 RLO a\\u202Eb", value: "a\u202Eb" },
+    { label: "中间 NEL a\\u0085b", value: "a\u0085b" },
+    { label: "中间零宽空格 Garden\\u200Btidy", value: "Garden\u200Btidy" },
+    { label: "中间 U+FFFD a\\uFFFDb（非法 UTF-8 解码后）", value: "a\uFFFDb" },
+  ])("标题 $label → invalidCharacters，values 原样保留", ({ value }) => {
+    const form = validForm();
+    form.set("title", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.title).toBe("invalidCharacters");
+      expect(result.values.title).toBe(value);
+    }
+  });
+
+  // 防误伤：正常的中文、emoji、ZWJ 序列（👨‍👩‍👧）与夹在文本中间的
+  // ZWNJ / ZWJ 放行（#227 上 sandcastle:decided 的决定）。
+  it.each([
+    { label: "中文与 emoji、ZWJ 序列", value: "花园修剪 \u{1F333} \u{1F468}\u200D\u{1F469}\u200D\u{1F467} 家庭" },
+    { label: "中间 ZWNJ a\\u200Cb", value: "a\u200Cb" },
+    { label: "中间 ZWJ a\\u200Db", value: "a\u200Db" },
+  ])("描述 $label → ok: true", ({ value }) => {
+    const form = validForm();
+    form.set("description", value);
+    expect(parsePublishForm(form).ok).toBe(true);
   });
 });
