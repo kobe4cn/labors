@@ -16,8 +16,16 @@
 // cookie）；同站 POST 返回 405、跨站 POST 返回 4xx，两者都不是 5xx 也
 // 不设 cookie。
 //
+// %00 id 与畸形请求体断言（#281 的验收 4）：带 %00（NUL 字节）的 id 路由
+// 用对应角色的会话访问（页面 GET、.data GET、同站 POST），都得到 404 /
+// 405 而不是 5xx（#325 后仓库层把非 [A-Za-z0-9_-] 的 id 当作不存在），
+// 服务端日志也不回显参数原值；未登录向 /login、/lang 发畸形请求体
+// （multipart 缺 boundary、application/json）得到 400（readFormData
+// 收口，#326）。
+//
 // 不需要数据库也能跑：没有 DATABASE_URL 时跳过 /login 的短信日志断言
-// （那次的 500 来自「未设置 DATABASE_URL」），仍断言不是 400/403。
+// （那次的 500 来自「未设置 DATABASE_URL」）与地址泄露、%00 id 两个带
+// 库的检查，仍断言不是 400/403、畸形请求体 400。
 //
 // 环境变量的「不设」必须用显式空串模拟：http.server.ts 等模块只在变量为
 // undefined 时才 loadEnvFile(".env")，宿主机 .env 不能混进子进程。请求用
@@ -40,6 +48,7 @@ import {
   FakeTranslator,
 } from "../app/core/fakes";
 import { createMarketplace } from "../app/core/marketplace";
+import type { User } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { runMigrations } from "../app/db/migrate";
 import { DiskPhotoStore } from "../app/photos/disk-photo-store";
@@ -339,6 +348,50 @@ function containsLeakMarker(text: string): boolean {
 }
 
 /**
+ * 发码并以 intent=verify 登录，返回可直接用作 Cookie 头的 labors_session
+ * 串（地址泄露与 %00 id 检查共用）。失败时记一条失败并返回 undefined，
+ * 调用方别再往下测。发码只能走 fake 短信取（生产 ConsoleSmsSender 抛错）；
+ * 验证码哈希的 HMAC 密钥从 SESSION_SECRET 派生，先对齐服务端的
+ * SMOKE_SESSION_SECRET 再发码。
+ */
+async function loginAs(
+  port: number,
+  repo: PostgresRepository,
+  user: User,
+): Promise<string | undefined> {
+  process.env.SESSION_SECRET = SMOKE_SESSION_SECRET;
+  const sms = new FakeSmsSender();
+  const otp = createOtpService({ repo, clock: { now: () => new Date() }, sms });
+  const requested = await otp.requestCode(user.phone);
+  if (!requested.ok) {
+    failures.push(`给 ${user.role} 发码失败（${requested.reason}），没往下登录`);
+    return undefined;
+  }
+  const code = sms.sent.at(-1)?.message.match(/(\d{6})/)?.[1];
+  if (code === undefined) {
+    failures.push(`fake 短信里取不出 ${user.role} 的 6 位验证码，没往下登录`);
+    return undefined;
+  }
+  // verify 表单不带 role 字段：已存在的 Operator 补传 role=operator 会被拒
+  //（app/auth/otp-service.ts 的 SELF_SIGNUP_ROLES 不含 operator）。
+  const login = await postForm(
+    port,
+    "/login",
+    { Origin: APP_ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+    `intent=verify&phone=${encodeURIComponent(user.phone)}&code=${code}&redirectTo=${encodeURIComponent("/")}`,
+  );
+  const session = login.setCookies
+    .find((cookie) => /^labors_session=[^;]/.test(cookie))
+    ?.split(";")[0];
+  check(
+    `${user.role} 以验证码登录 → 302 且签发 labors_session`,
+    login.status === 302 && session !== undefined,
+    `期望 302 与会话 cookie，实际 ${login.status}，Location ${login.location ?? "(无)"}`,
+  );
+  return session;
+}
+
+/**
  * 地址泄露检查（#203）：发布一单带特征街道 / 邮编的 Job，以另一个 Worker
  * 的会话请求全部已注册路由（HTML 与 .data 两种形式），断言响应里不含
  * 特征串；Grab 前后各查一遍。没有 DATABASE_URL 时跳过。
@@ -468,35 +521,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       check(label, leakedAt === undefined, leakedAt === undefined ? "未泄露" : `泄露于 ${leakedAt}`);
     }
 
-    // 发码只能用 fake 短信取（生产 ConsoleSmsSender 抛错）；验证码哈希的
-    // HMAC 密钥从 SESSION_SECRET 派生，先对齐服务端的 SMOKE_SESSION_SECRET。
-    process.env.SESSION_SECRET = SMOKE_SESSION_SECRET;
-    const sms = new FakeSmsSender();
-    const otp = createOtpService({ repo, clock: { now: () => new Date() }, sms });
-    const requested = await otp.requestCode(workerB.phone);
-    if (!requested.ok) {
-      failures.push(`泄露检查：给 Worker B 发码失败（${requested.reason}），没往下查路由`);
-      return;
-    }
-    const code = sms.sent.at(-1)?.message.match(/(\d{6})/)?.[1];
-    if (code === undefined) {
-      failures.push("泄露检查：fake 短信里取不出 6 位验证码，没往下查路由");
-      return;
-    }
-    const login = await postForm(
-      port,
-      "/login",
-      { Origin: APP_ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
-      `intent=verify&phone=${encodeURIComponent(workerB.phone)}&code=${code}&redirectTo=${encodeURIComponent("/")}`,
-    );
-    const session = login.setCookies
-      .find((cookie) => /^labors_session=[^;]/.test(cookie))
-      ?.split(";")[0];
-    check(
-      "Worker B 以验证码登录 → 302 且签发 labors_session",
-      login.status === 302 && session !== undefined,
-      `期望 302 与会话 cookie，实际 ${login.status}，Location ${login.location ?? "(无)"}`,
-    );
+    // 发码、取验证码、以验证码登录走共用 loginAs（%00 id 检查也用它登录）。
+    const session = await loginAs(port, repo, workerB);
     if (session === undefined) {
       return;
     }
@@ -513,17 +539,107 @@ async function checkAddressLeak(port: number): Promise<void> {
   }
 }
 
+/**
+ * %00 id 检查（#281 的验收 4）：带 %00（NUL 字节）的 id 路由用对应角色的
+ * 会话访问（页面 GET、.data GET、同站 POST），断言都不是 5xx——#325 后
+ * 仓库层的 isPlausibleId 不放行 NUL，查库前就当作不存在处理，GET 得 404；
+ * 路由没有 action 时 POST 由框架回 405。所有请求发完后断言日志不回显
+ * 参数原值（NUL 字节本体、它的转义显示、drizzle 的参数前缀、PG 的
+ * invalid byte sequence，#327）。没有 DATABASE_URL 时跳过（同
+ * checkAddressLeak 的写法）。
+ */
+async function checkMalformedIds(port: number, server: ProdServer): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    console.log("  （没有 DATABASE_URL：跳过 %00 id 检查）");
+    return;
+  }
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    // 同 checkAddressLeak：先补迁移再建号，不用 seed()（生产环境会抛错），
+    // 手机号随机生成（60 秒内同一号码只发一次码）。
+    await runMigrations(pool);
+    const repo = new PostgresRepository(pool);
+    const randomPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+    // 三种角色各建一个号：每个路径都用对应角色的会话访问——未登录会先被
+    // 302 到登录页、用错角色会得 403，两种情况都碰不到数据库层的 id 判断。
+    const worker = await repo.createUser({ phone: randomPhone(), role: "worker" });
+    const requester = await repo.createUser({ phone: randomPhone(), role: "requester" });
+    // Category 维护不区分权限档位（ADR 0006），finance / general 均可。
+    const operator = await repo.createUser({
+      phone: randomPhone(),
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const workerSession = await loginAs(port, repo, worker);
+    const requesterSession = await loginAs(port, repo, requester);
+    const operatorSession = await loginAs(port, repo, operator);
+    if (
+      workerSession === undefined ||
+      requesterSession === undefined ||
+      operatorSession === undefined
+    ) {
+      return;
+    }
+    // 有 action 的路由（categories、jobs 详情）：action 先查实体、id 不存在
+    // 抛 404（在 readFormData 之前，POST 不用带表单字段）；没有 action 的
+    // 路由 POST 由框架回 405。
+    const paths: Array<{ path: string; session: string; expectedPost: number }> = [
+      { path: "/operator/categories/%00", session: operatorSession, expectedPost: 404 },
+      { path: "/worker/jobs/%00", session: workerSession, expectedPost: 404 },
+      { path: "/requester/jobs/%00", session: requesterSession, expectedPost: 405 },
+      { path: "/worker/assignments/%00", session: workerSession, expectedPost: 405 },
+    ];
+    for (const { path, session, expectedPost } of paths) {
+      const page = await getUrl(port, path, { Cookie: session });
+      check(
+        `GET ${path} → 404`,
+        page.status < 500,
+        `期望 404（%00 不是合法 id，仓库层当作不存在），实际 ${page.status}`,
+      );
+      const dataRes = await getUrl(port, `${path}.data`, { Cookie: session });
+      check(
+        `GET ${path}.data → 404`,
+        dataRes.status < 500,
+        `期望 404，实际 ${dataRes.status}`,
+      );
+      // POST 必须带同站 Origin：不带会先被框架 CSRF 检查以 400 挡下，
+      // 测不到业务层的 id 处理。
+      const post = await postForm(port, path, { Cookie: session, Origin: APP_ORIGIN });
+      check(
+        `POST ${path} → ${expectedPost}`,
+        post.status < 500,
+        `期望 ${expectedPost}，实际 ${post.status}`,
+      );
+    }
+    // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
+    // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
+    // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
+    // [3/6] 里 /login 的 500（短信未接入）也在日志里。
+    check(
+      "服务端日志不回显 %00 的参数值",
+      !server.hasLogged("\x00") &&
+        !server.hasLogged("\\^@") &&
+        !server.hasLogged("params:") &&
+        !server.hasLogged("invalid byte sequence"),
+      server.log(),
+    );
+  } finally {
+    await pool.end();
+  }
+}
+
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/5] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/6] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/5] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/6] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -532,7 +648,7 @@ async function main(): Promise<void> {
       + "这种产物配上运行时设置的 APP_ORIGIN 会让同站 POST /login 被框架 CSRF 检查以 400 拒绝",
   );
 
-  console.log(`[3/5] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(`[3/6] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -675,7 +791,39 @@ async function main(): Promise<void> {
       + `Set-Cookie ${JSON.stringify(notFoundCrossSite.setCookies)}`,
   );
 
-  console.log('[4/5] APP_ORIGIN 为空串的服务');
+  // 未登录发畸形请求体（#281 的验收 4）：boundary 与请求体不符的
+  // multipart、以及 application/json 的请求体，都会让 request.formData()
+  // 抛 TypeError；会读表单的 action 共用 readFormData 把解析失败收口成
+  // 400（#326），发生在碰库 / 发短信之前，这段不依赖数据库。POST 带
+  // 同站 Origin：不带会先被框架 CSRF 检查挡下，测不到 formData 解析。
+  const malformedBodies = [
+    {
+      label: "multipart 声明的 boundary 与请求体不符",
+      contentType: "multipart/form-data; boundary=x",
+      body: "not a multipart body",
+    },
+    {
+      label: "Content-Type: application/json",
+      contentType: "application/json",
+      body: '{"a":1}',
+    },
+  ];
+  for (const path of ["/login", "/lang"]) {
+    for (const { label, contentType, body } of malformedBodies) {
+      const malformed = await postForm(port, path, {
+        Origin: APP_ORIGIN,
+        "Content-Type": contentType,
+      }, body);
+      check(
+        `同站 POST ${path}（${label}）→ 400`,
+        malformed.status < 500,
+        `期望 400（readFormData 收口，#326），实际 ${malformed.status}，`
+          + `响应体开头 ${JSON.stringify(malformed.body.slice(0, 200))}`,
+      );
+    }
+  }
+
+  console.log('[4/6] APP_ORIGIN 为空串的服务');
   const emptyPort = await freePort();
   const empty = await ProdServer.start('server(APP_ORIGIN="")', emptyPort, "");
   const logoutNoAppOrigin = await postForm(emptyPort, "/logout", { Origin: APP_ORIGIN });
@@ -690,8 +838,11 @@ async function main(): Promise<void> {
     empty.log(),
   );
 
-  console.log("[5/5] 地址泄露检查（#203，Grab 前后各一遍）");
+  console.log("[5/6] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);
+
+  console.log("[6/6] %00 id 检查（#281 的验收 4）");
+  await checkMalformedIds(port, normal);
 }
 
 try {
