@@ -204,7 +204,7 @@ export function repositoryContract(
       },
     );
 
-    it("saveCategory 按 id 新增 / 覆盖：getCategory 原样读回，覆盖时 Price Guide 可清空", async () => {
+    it("saveCategory 按 id 新增 / 覆盖：getCategory 原样读回，覆盖时 Price Guide 与 names 可清空", async () => {
       // 契约自建的行用 test- 前缀 + 随机 id：不覆盖预置，且 categories
       // 不进 reset（迁移预置不能被清），残留行不能影响其他用例。
       const id = `test-${crypto.randomUUID()}`;
@@ -214,6 +214,7 @@ export function repositoryContract(
         callOutFee: 4_000,
         minPhotos: 3,
         priceGuide: { min: 8_000, max: 20_000 },
+        names: { en: "Test trade", "zh-CN": "测试类目" },
         warrantyDays: 14,
         serviceFeeRate: { bps: 300, fixed: 0 },
         evidenceType: "before-after",
@@ -221,8 +222,12 @@ export function repositoryContract(
       };
       expect(await repo.saveCategory(category)).toEqual(category);
       expect(await repo.getCategory(id)).toEqual(category);
+      // listCategories 同样原样带回 names（#361）。
+      expect((await repo.listCategories()).find((c) => c.id === id)).toEqual(
+        category,
+      );
 
-      // 覆盖：改参数、停用、Price Guide 清空（读回没有该键）。
+      // 覆盖：改参数、停用、Price Guide 与 names 清空（读回没有这两个键）。
       const updated: Category = {
         id,
         sortOrder: 900,
@@ -237,6 +242,7 @@ export function repositoryContract(
       const read = await repo.getCategory(id);
       expect(read).toEqual(updated);
       expect(read).not.toHaveProperty("priceGuide");
+      expect(read).not.toHaveProperty("names");
     });
 
     it("saveJob 带不存在的 categoryId 抛 CategoryNotFoundError，且不落库", async () => {
