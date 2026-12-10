@@ -149,9 +149,10 @@ export default function OperatorCategoryEditPage() {
               error={errorFor("feePercent")}
             >
               {(control) => (
-                <MoneyInput
+                <Input
                   {...control}
                   name="feePercent"
+                  inputMode="decimal"
                   defaultValue={filled.feePercent}
                 />
               )}
