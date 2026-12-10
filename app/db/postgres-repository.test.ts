@@ -33,6 +33,7 @@ import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import {
   createWarrantyClaims,
   WarrantyClaimAlreadyOpenError,
+  WarrantyClaimStateError,
 } from "../core/warranty-claim";
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { runMigrations } from "./migrate";
@@ -1453,6 +1454,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
 
   warrantyClaimStoreContract("PostgresWarrantyClaimStore", async () => ({
     store,
+    // transitionWithEntries（#331）写下的账：用共享同一 pool 的仓库读。
+    ledger: () => new PostgresRepository(pool).listLedgerEntries(),
     reset: seedContractAssignments,
   }));
 
@@ -1563,6 +1566,119 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       );
     } finally {
       await poolB.end();
+    }
+  });
+
+  it("端到端 + 并发（#331）：refused 的 Claim 两个连接同时 guarantee，恰好一个成功，账本只多两条", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const claimsB = createWarrantyClaims({
+        clock,
+        repo: new PostgresRepository(poolB),
+        store: storeB,
+      });
+      const results = await Promise.allSettled([
+        claims.guarantee("op-finance", raised.id, "80.00"),
+        claimsB.guarantee("op-finance", raised.id, "80.00"),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const failure = rejected[0];
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(WarrantyClaimStateError);
+    } finally {
+      await poolB.end();
+    }
+
+    const guaranteed = await store.get(raised.id);
+    expect(guaranteed?.status).toBe("guaranteed");
+    // 只有一次赔付的账：两条（Guarantee 赔付 + Recovery），没有第三次写入。
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const [payout, recovery] = entries.slice(-2);
+    expect(payout).toMatchObject({
+      from: "GUARANTEE",
+      to: "REQUESTER:r1",
+      amount: 8_000,
+      jobId: raised.jobId,
+    });
+    expect(payout.memo).toContain("op-finance");
+    expect(recovery).toMatchObject({
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: raised.jobId,
+    });
+  });
+
+  it("权限列空值 / 脏值的 Operator：guaranteeWarrantyClaim 按最小权限（general）403（#331 AC3）", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const market = marketplace(clock);
+    const repo = new PostgresRepository(pool);
+    // 门面带全第四个参数：403 只能来自命令层的财务检查（denyIfNotFinance），
+    // 不是「未接 WarrantyClaims」的 403。
+    const warrantyClaims = createWarrantyClaims({ clock, repo, store });
+
+    /** 读回用户后走门面调 guaranteeWarrantyClaim，断言 403。 */
+    async function expectGuaranteeForbidden(id: string) {
+      const user = await repo.getUser(id);
+      assert(user !== undefined);
+      const commands = commandsFor(user, market, undefined, warrantyClaims);
+      let caught: unknown;
+      try {
+        await commands.guaranteeWarrantyClaim("00000000-0000-4000-8000-000000000000", "1.00");
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).not.toBeUndefined();
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      // 没有权限键 = 按普通运营对待，财务命令不放行
+      expect(user).not.toHaveProperty("operatorPermission");
+    }
+
+    // NULL（未设权限）走 createUser，不用去约束。
+    await repo.createUser({
+      id: "op-guarantee-null",
+      phone: "+64219941001",
+      role: "operator",
+    });
+    await expectGuaranteeForbidden("op-guarantee-null");
+
+    // 脏值：CHECK 约束挡不住的存量行（约束被 DROP 后塞进去的）。
+    const dirty = ["Finance", " finance", "admin"] as const;
+    await pool.query(
+      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+    );
+    try {
+      for (const [index, permission] of dirty.entries()) {
+        await pool.query(
+          `INSERT INTO users (id, phone, role, operator_permission, created_at)
+           VALUES ($1, $2, 'operator', $3, now())`,
+          [`op-guarantee-dirty-${index}`, `+6421994101${index + 1}`, permission],
+        );
+        await expectGuaranteeForbidden(`op-guarantee-dirty-${index}`);
+      }
+    } finally {
+      // 脏行清掉、约束加回去（ADD 校验全表，脏行在场加不回）。
+      await truncateAll(pool);
+      await pool.query(
+        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
+         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
+      );
     }
   });
 });

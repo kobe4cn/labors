@@ -2,13 +2,20 @@
 // 质保期内 Requester 对自己 Job 的 accepted Assignment 提出返修请求
 //（GLOSSARY：Warranty Claim），由原 Worker 优先免费返修——不涉资金、
 // 不扣 Retention（ADR 0004）。本票只做核心流程、存储端口与超时规则；
-// 命令接入（commandsFor）与生产组装在 #356，Operator 处理 refused /
-// timedOut 在 #331 / #332。照 ChatStore 先例（#27）：独立端口加独立
-// 模块，不改 marketplace.ts 和 ports.ts。命名用 repair 不用 rework
-//（GLOSSARY：「返修」专指 Warranty Claim，Rework 是打回或裁决后的重做）。
+// 命令接入（commandsFor）与生产组装在 #356。Operator 处理 refused /
+// timedOut：Guarantee 退款 + Recovery 记账在 #331（GUARANTEE →
+// REQUESTER:<id> 与 RECOVERY:<workerId> → GUARANTEE 两条账，只记账不
+// 发起真实退款），其余处理在 #332。照 ChatStore 先例（#27）：独立端口
+// 加独立模块，不改 marketplace.ts 和 ports.ts。命名用 repair 不用
+// rework（GLOSSARY：「返修」专指 Warranty Claim，Rework 是打回或裁决
+// 后的重做）。
 import { localDayKey } from "../i18n/datetime";
+import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
+import type { NewLedgerEntry } from "./ledger";
+import type { Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
+import { workerPayableOnAcceptance } from "./payable";
 import type { Clock, LocalizedText, Repository } from "./ports";
 import { addDays, isWithinWarranty } from "./warranty";
 
@@ -24,7 +31,8 @@ export type WarrantyClaimStatus =
   | "repairSubmitted"
   | "closed"
   | "refused"
-  | "timedOut";
+  | "timedOut"
+  | "guaranteed";
 
 /** 未结束（Worker 仍可能完成返修）的状态：同一 Assignment 至多一张。 */
 export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
@@ -60,7 +68,8 @@ export type NewWarrantyClaim = Omit<WarrantyClaim, "id">;
 /**
  * 条件更新要写入的字段：状态加本次流转的时间戳，其余列不可变。
  * 状态流单向不回环（open → accepted → repairSubmitted → closed；
- * open → refused；open / accepted → timedOut），前置条件只比状态值
+ * open → refused；open / accepted → timedOut；refused / timedOut →
+ * guaranteed（#331，Operator 赔付，不改时间戳）），前置条件只比状态值
  * 就足以防并发覆盖，不需要像 Assignment 那样再比辅助计数（#102）。
  */
 export interface WarrantyClaimUpdate {
@@ -88,6 +97,19 @@ export interface WarrantyClaimStore {
     expected: readonly WarrantyClaimStatus[],
     update: WarrantyClaimUpdate,
   ): Promise<WarrantyClaim | undefined>;
+  /**
+   * 条件更新 + 追加账本条目是一个原子操作（#331）：只有该 id 的 Claim
+   * 当前 status 在 expected 里才写入 update 并逐条插入 entries、返回
+   * 新值；前置不满足或 id 不存在时返回 undefined，什么都不写。Guarantee
+   * 退款的状态流转与两条账必须在同一次写入里完成（安全与部署约定），
+   * PostgreSQL 侧由同一个数据库事务保证。
+   */
+  transitionWithEntries(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+    entries: readonly NewLedgerEntry[],
+  ): Promise<WarrantyClaim | undefined>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /** 按状态列出 Claim，按插入顺序返回。 */
@@ -96,9 +118,18 @@ export interface WarrantyClaimStore {
   ): Promise<WarrantyClaim[]>;
 }
 
-/** 内存 WarrantyClaimStore：存取都返回副本，保存顺序即列表顺序。 */
+/**
+ * 内存 WarrantyClaimStore：存取都返回副本，保存顺序即列表顺序。
+ * transitionWithEntries（#331）需要记账能力：构造时传仓库才可用，
+ * 不传时调用直接抛错（现有只测状态流转的调用点不用改）。
+ */
 export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   private readonly claims: WarrantyClaim[] = [];
+  private readonly ledger?: Pick<Repository, "appendLedgerEntry">;
+
+  constructor(ledger?: Pick<Repository, "appendLedgerEntry">) {
+    this.ledger = ledger;
+  }
 
   /** 同步查未结 Claim：insert 里的前置检查不经过 await，检查与写入之间没有交错点。 */
   private openClaimOf(assignmentId: string): WarrantyClaim | undefined {
@@ -128,15 +159,8 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     return found === undefined ? undefined : copyClaim(found);
   }
 
-  async transition(
-    id: string,
-    expected: readonly WarrantyClaimStatus[],
-    update: WarrantyClaimUpdate,
-  ): Promise<WarrantyClaim | undefined> {
-    const found = this.claims.find((claim) => claim.id === id);
-    if (found === undefined || !expected.includes(found.status)) {
-      return undefined;
-    }
+  /** 就地写入本次流转的列（transition 与 transitionWithEntries 共用）。 */
+  private applyUpdate(found: WarrantyClaim, update: WarrantyClaimUpdate): void {
     found.status = update.status;
     if (update.respondedAt !== undefined) {
       found.respondedAt = new Date(update.respondedAt);
@@ -146,6 +170,56 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     }
     if (update.closedAt !== undefined) {
       found.closedAt = new Date(update.closedAt);
+    }
+  }
+
+  async transition(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+  ): Promise<WarrantyClaim | undefined> {
+    const found = this.claims.find((claim) => claim.id === id);
+    if (found === undefined || !expected.includes(found.status)) {
+      return undefined;
+    }
+    this.applyUpdate(found, update);
+    return copyClaim(found);
+  }
+
+  async transitionWithEntries(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+    entries: readonly NewLedgerEntry[],
+  ): Promise<WarrantyClaim | undefined> {
+    if (this.ledger === undefined) {
+      throw new Error(
+        "transitionWithEntries requires a ledger repository in the constructor",
+      );
+    }
+    const found = this.claims.find((claim) => claim.id === id);
+    if (found === undefined || !expected.includes(found.status)) {
+      return undefined;
+    }
+    // 对应 PG 适配器的同一事务：写账失败时把四个可写列完整改回原值再抛
+    //（applyUpdate 只覆盖 update 提供的键，还原不能复用它）。
+    const previous = {
+      status: found.status,
+      respondedAt: found.respondedAt,
+      repairSubmittedAt: found.repairSubmittedAt,
+      closedAt: found.closedAt,
+    };
+    this.applyUpdate(found, update);
+    try {
+      for (const entry of entries) {
+        await this.ledger.appendLedgerEntry(entry);
+      }
+    } catch (error) {
+      found.status = previous.status;
+      found.respondedAt = previous.respondedAt;
+      found.repairSubmittedAt = previous.repairSubmittedAt;
+      found.closedAt = previous.closedAt;
+      throw error;
     }
     return copyClaim(found);
   }
@@ -230,6 +304,52 @@ export class WarrantyClaimStateError extends Error {
 }
 
 /**
+ * Guarantee 退款金额不合法（#331）：不是「元」的十进制字符串、解析失败
+ *（负数、三位小数、1e3、全角数字……parseNzdToCents 只认两位小数的
+ * ASCII 数字）、≤ 0 或超过上限。
+ */
+export class GuaranteeAmountError extends Error {
+  constructor(reason: string) {
+    super(`invalid guarantee amount: ${reason}`);
+    this.name = "GuaranteeAmountError";
+  }
+}
+
+/** 金额输入长度上限（UTF-16 码元数）：超长串直接按非法拒绝，不进正则。 */
+const MAX_GUARANTEE_INPUT_LENGTH = 32;
+
+/**
+ * 解析 Operator 填写的 Guarantee 退款金额（外部输入，#331）：输入是
+ * 「元」的十进制字符串（如 "120.50"，与发布表单一致），返回整数分。
+ * 0 < 结果 ≤ cap 才放行；其余一律抛 GuaranteeAmountError，调用方在
+ * 抛错前不得产生任何副作用（不写库、不记账）。
+ */
+export function parseGuaranteeAmount(input: unknown, cap: Cents): Cents {
+  if (typeof input !== "string") {
+    throw new GuaranteeAmountError("must be a decimal string in NZD");
+  }
+  if (
+    input.length > MAX_GUARANTEE_INPUT_LENGTH ||
+    /[\u0000-\u001f\u007f]/.test(input)
+  ) {
+    throw new GuaranteeAmountError("must be a plain decimal string");
+  }
+  // trim 后解析：parseNzdToCents 只认 ^\d+(\.\d{1,2})?$，负数、科学计数、
+  // 三位小数和全角数字都会被拒（返回 null）。
+  const cents = parseNzdToCents(input.trim());
+  if (cents === null) {
+    throw new GuaranteeAmountError("not a valid NZD amount");
+  }
+  if (cents <= 0) {
+    throw new GuaranteeAmountError("must be greater than zero");
+  }
+  if (cents > cap) {
+    throw new GuaranteeAmountError(`must not exceed ${cap} cents`);
+  }
+  return cents;
+}
+
+/**
  * 校验 Claim 说明（外部输入，#355）：必须是 text 非空、不超过 500 字符、
  * 无控制字符与孤立代理项的 LocalizedText。失败抛 Error，调用方在抛错前
  * 不得产生任何副作用（不写库）。写法对齐 validateRejection
@@ -303,6 +423,18 @@ export interface WarrantyClaims {
   submitRepair(workerId: string, claimId: string): Promise<WarrantyClaim>;
   /** Requester 确认返修完成：repairSubmitted → closed。 */
   confirm(requesterId: string, claimId: string): Promise<WarrantyClaim>;
+  /**
+   * Operator（财务，ADR 0006）对 refused / timedOut 的 Claim 用 Guarantee
+   * 退款（#331）：平台资金赔付 Requester、原 Worker 产生等额 Recovery，
+   * 只记账不发起真实退款（决定 2A，#24 接支付网关后再做）。金额由
+   * Operator 填写（「元」的十进制字符串），上限
+   * workerPayableOnAcceptance(job.price, assignment.variations)。
+   */
+  guarantee(
+    operatorId: string,
+    claimId: string,
+    amount: unknown,
+  ): Promise<WarrantyClaim>;
   /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
   listPending(): Promise<WarrantyClaim[]>;
 }
@@ -425,6 +557,68 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         status: "closed",
         closedAt: clock.now(),
       });
+    },
+
+    async guarantee(operatorId, claimId, amount) {
+      // Operator 不是 Claim 当事人：只按 id 读，不存在时与当事人操作一样
+      // 用 AccessError 拒（不向调用方暴露 id 是否存在）。
+      const claim = await store.get(claimId);
+      if (claim === undefined) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      if (claim.status !== "refused" && claim.status !== "timedOut") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      // 校验全部完成后才写库（金额非法 / 超上限不留任何写入）。上限 =
+      // Job 价格 + 已批准 Variation（workerPayableOnAcceptance，ADR 0004：
+      // Worker 到手价）；读不到 Job / Assignment（外键下不该发生）按
+      // 上限 0 拒绝，fail-closed。
+      const job = await repo.getJob(claim.jobId);
+      const assignment = await repo.getAssignment(claim.assignmentId);
+      const cap =
+        job === undefined || assignment === undefined
+          ? 0
+          : workerPayableOnAcceptance(job.price, assignment.variations);
+      const cents = parseGuaranteeAmount(amount, cap);
+      const at = clock.now();
+      // 两条账（决定 3）：平台 Guarantee 资金赔给 Requester；原 Worker 产生
+      // 等额 Recovery（RECOVERY:<workerId> 的负余额即未结，不从 PAYABLE:
+      // 预扣，ADR 0004 边界 3）。GUARANTEE 一出一进净 0，平台实际垫付 =
+      // GUARANTEE + RECOVERY:* 的余额。真实退款等 #24 接支付网关。
+      const entries: NewLedgerEntry[] = [
+        {
+          at,
+          from: "GUARANTEE",
+          to: `REQUESTER:${claim.requesterId}`,
+          amount: cents,
+          jobId: claim.jobId,
+          memo: `Guarantee payout for warranty claim ${claim.id} by operator ${operatorId}`,
+        },
+        {
+          at,
+          from: `RECOVERY:${claim.workerId}`,
+          to: "GUARANTEE",
+          amount: cents,
+          jobId: claim.jobId,
+          memo: `Recovery for warranty claim ${claim.id}`,
+        },
+      ];
+      // 状态流转 + 记账一次原子完成；不更新 respondedAt / closedAt
+      //（timedOut 已有的 closedAt 是超时时刻，覆盖会丢）。并发下第二次
+      // 走到这里拿回 undefined，按状态错误拒绝。
+      const next = await store.transitionWithEntries(
+        claim.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        entries,
+      );
+      if (next === undefined) {
+        throw new WarrantyClaimStateError(
+          claim.id,
+          "no longer in refused / timedOut (concurrently guaranteed)",
+        );
+      }
+      return next;
     },
 
     listPending() {
