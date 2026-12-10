@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/operator.categories.$categoryId";
 import { snapshotOf } from "../core/category";
 import { InMemoryRepository } from "../core/fakes";
+import { controlChars } from "../test/malicious-inputs";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -225,6 +226,23 @@ describe("/operator/categories/:categoryId action：门禁", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(await state.repo!.getCategory("no-such-id")).toBeUndefined();
   });
+
+  // 含 NUL 等控制字符的 id 在 PG 侧是 invalid byte sequence 的 500（#325），
+  // repository 层按「不存在」挡下后这里应与上面走同一个 404。
+  it.each(controlChars)(
+    "控制字符的 categoryId POST（$label）：同样 404，不写库",
+    async ({ value }) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(value, editForm(), { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      expect(await state.repo!.getCategory("no-such-id")).toBeUndefined();
+    },
+  );
 });
 
 describe("/operator/categories/:categoryId action：非法参数", () => {
@@ -338,6 +356,21 @@ describe("/operator/categories/:categoryId loader", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // 同 action 侧（#325）：页面请求与 .data 请求走同一个 loader。
+  it.each(controlChars)(
+    "控制字符的 categoryId（$label）：同样 404",
+    async ({ value }) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, "general");
+
+      const caught = await catchThrown(() =>
+        route.loader(loaderArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    },
+  );
 
   it("Worker 登录：403", async () => {
     const { route, commitLogin } = await loadRoute();

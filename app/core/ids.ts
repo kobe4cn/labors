@@ -27,3 +27,15 @@ const USER_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 export function isPlausibleUserId(v: unknown): v is string {
   return typeof v === "string" && USER_ID_PATTERN.test(v);
 }
+
+/**
+ * 仓库读路径用的通用 id 形状检查（#325）：job / assignment 的 id 是
+ * randomUUID()，category 是 kebab 形式（如 delivery、test-zero-fee），
+ * 都落在 [A-Za-z0-9_-]{1,128} 里，与 USER_ID_PATTERN 同一字符集。
+ * PostgresRepository 的 get* 在查库前先过这一关，非法形状（含 NUL 的
+ * 路由参数会让 PG 抛 invalid byte sequence 的 500）按「不存在」返回
+ * undefined，带 id 的路由于是统一 404。
+ */
+export function isPlausibleId(v: unknown): v is string {
+  return typeof v === "string" && USER_ID_PATTERN.test(v);
+}
