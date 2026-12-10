@@ -19,13 +19,20 @@ async function expectSeededNothing(repo: InMemoryRepository) {
   }
 }
 
-/** 断言 4 个种子账号都在，角色与手机号正确。 */
+/** 断言 5 个种子账号都在，角色、手机号与 Operator 权限正确。 */
 async function expectAccountsSeeded(repo: InMemoryRepository) {
   for (const account of ACCOUNTS) {
     const user = await repo.getUser(account.id);
     expect(user, account.id).toBeDefined();
     expect(user?.phone).toBe(account.phone);
     expect(user?.role).toBe(account.role);
+  }
+  // Operator 权限（#179）：operator-1 财务、operator-2 普通运营，
+  // 其余账号不带 operatorPermission。
+  expect((await repo.getUser("operator-1"))?.operatorPermission).toBe("finance");
+  expect((await repo.getUser("operator-2"))?.operatorPermission).toBe("general");
+  for (const id of ["requester-1", "worker-1", "worker-2"]) {
+    expect((await repo.getUser(id))?.operatorPermission, id).toBeUndefined();
   }
 }
 
@@ -52,7 +59,7 @@ describe("seed", () => {
     expect(createUser).not.toHaveBeenCalled();
   });
 
-  it("开发 / 测试环境下建出 4 个账号，重复执行幂等", async () => {
+  it("开发 / 测试环境下建出 5 个账号，重复执行幂等", async () => {
     const repo = new InMemoryRepository();
 
     await seed(repo);
