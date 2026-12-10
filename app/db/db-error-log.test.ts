@@ -110,7 +110,7 @@ describe("formatErrorForLog", () => {
   });
 
   it("非 Error 的值：只输出类型，不整只打印", () => {
-    expect(formatErrorForLog(undefined)).not.toBe("");
+    expect(formatErrorForLog(42)).toContain("number");
     expect(formatErrorForLog({ secret: PHONE })).not.toContain(PHONE);
   });
 });

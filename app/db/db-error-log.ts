@@ -18,7 +18,11 @@ export function formatErrorForLog(error: unknown): string {
   if (error instanceof DrizzleQueryError) {
     return `[db] 查询失败：${error.query}（${formatCause(error.cause)}）`;
   }
-  return cutParams(`${nameAndMessage(error)}\n${stackOf(error)}`);
+  if (!(error instanceof Error)) {
+    // 整只 String() 不可控（对象可能带自定义 toString），只报类型。
+    return `非 Error 值（${typeof error}）`;
+  }
+  return cutParams(`${error.name}: ${error.message}\n${error.stack ?? ""}`);
 }
 
 /** cause 只取 code 和 message；AggregateError（pg 多地址失败）取内层各条。 */
@@ -39,18 +43,6 @@ function formatCause(cause: unknown): string {
       return typeof code === "string" ? `${code}: ${inner.message}` : inner.message;
     })
     .join("; ");
-}
-
-function nameAndMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return `${error.name}: ${error.message}`;
-  }
-  // 整只 String() 不可控（对象可能带自定义 toString），只报类型。
-  return `非 Error 值（${typeof error}）`;
-}
-
-function stackOf(error: unknown): string {
-  return error instanceof Error ? (error.stack ?? "") : "";
 }
 
 /** 截掉 `\nparams:` 及之后的内容；drizzle 之外的对象拼进 message 时兜底。 */
