@@ -11,9 +11,10 @@
 //   raiseDispute / acceptWarrantyClaim / refuseWarrantyClaim /
 //   submitWarrantyRepair；operator → advanceToNow；财务 Operator
 //   （operatorPermission = "finance"）→ runPayout / listPayouts /
-//   getLedger——这三个资金命令只有财务权限能调，普通运营（含未设权限）
-//   和其他角色一律 403，advanceToNow 两种 Operator 权限都能调
-//   （ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
+//   getLedger / guaranteeWarrantyClaim（#331，Guarantee 退款，同走
+//   warrantyClaims 参数）——这四个资金命令只有财务权限能调，普通运营
+//   （含未设权限）和其他角色一律 403，advanceToNow 两种 Operator 权限
+//   都能调（ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
 //   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
 //   app/core/job-view.ts），getAssignment 按查看者裁剪定位、照片与备注
@@ -24,10 +25,11 @@
 //   publishedBy 是会话用户。commandsFor 的第三个参数 organizations 不传
 //   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
 //   命令同样 403。
-// - Warranty Claim 的五个命令（#356）同样走第四个参数 warrantyClaims
-//   （服务端从 getServerWarrantyClaims() 拿）：不传时一律 403；core 抛的
-//   错（WarrantyClaimAccessError、描述校验错）照 raiseDispute 的先例
-//   原样抛出，不在这层转 403——Assignment / Claim 级的当事人判断在 core。
+// - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim）走
+//   第四个参数 warrantyClaims（服务端从 getServerWarrantyClaims() 拿）：
+//   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
+//   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
+//   级的当事人判断在 core。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
@@ -131,6 +133,17 @@ export interface Commands {
   refuseWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
   /** Worker 提交返修：accepted → repairSubmitted（#356）。 */
   submitWarrantyRepair(claimId: string): Promise<WarrantyClaim>;
+  /**
+   * 财务 Operator（ADR 0006，#331 决定 1A）对 refused / timedOut 的
+   * Claim 执行 Guarantee 退款：金额是「元」的十进制字符串，上限为
+   * workerPayableOnAcceptance(Job 价格 + 已批准 Variation)；只记账
+   *（GUARANTEE → REQUESTER:<id>，RECOVERY:<workerId> → GUARANTEE），
+   * 不发起真实退款（决定 2A）。普通运营（含未设权限）和其他角色 403。
+   */
+  guaranteeWarrantyClaim(
+    claimId: string,
+    amount: unknown,
+  ): Promise<WarrantyClaim>;
   /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
   registerOrganization(input: OrganizationRegisterInput): Promise<Organization>;
   /** 管理员按手机号把已注册的 requester 直接加为 Member。 */
@@ -328,6 +341,12 @@ export function commandsFor(
     async submitWarrantyRepair(claimId) {
       denyIfNot("worker");
       return denyIfNoWarrantyClaims().submitRepair(user.id, claimId);
+    },
+    async guaranteeWarrantyClaim(claimId, amount) {
+      // 财务专属（#331 决定 1A）：Guarantee 写账本、产生 Recovery，按
+      // ADR 0006 只归财务；先挡角色 / 权限，再进 core。
+      denyIfNotFinance();
+      return denyIfNoWarrantyClaims().guarantee(user.id, claimId, amount);
     },
     async runPayout() {
       denyIfNotFinance();

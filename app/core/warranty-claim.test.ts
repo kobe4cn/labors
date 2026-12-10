@@ -9,12 +9,14 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { balances } from "./ledger";
 import type { Marketplace, PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
 import {
   AssignmentNotAcceptedError,
   addWorkingDays,
   createWarrantyClaims,
+  GuaranteeAmountError,
   InMemoryWarrantyClaimStore,
   validateClaimDescription,
   WarrantyClaimAccessError,
@@ -84,7 +86,9 @@ function publishInput(requesterId: string): PublishJobInput {
 async function setup() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
-  const store = new InMemoryWarrantyClaimStore();
+  // transitionWithEntries（#331）要原子地改状态 + 记账，内存实现靠这个
+  // repo 模拟：写账失败时把状态改回去。
+  const store = new InMemoryWarrantyClaimStore(repo);
   const marketplace = createMarketplace({
     clock,
     repo,
@@ -463,6 +467,186 @@ describe("5 个工作日超时（advanceToNow 注入 dueRules）", () => {
   });
 });
 
+describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () => {
+  /** publishInput 的价格是 10_000 分（NZ$100）：上限即 workerPayableOnAcceptance。 */
+  const CAP = 10_000;
+  const AMOUNT = "80.00"; // 8_000 分
+  const AMOUNT_CENTS = 8_000;
+
+  /** 已 accepted 的 ctx 再提出并拒绝一张 Claim（#331 的公共起点）。 */
+  async function refusedClaim() {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await ctx.claims.refuse("w1", raised.id);
+    return { ...ctx, raised };
+  }
+
+  /** 记账前后余额差：只看 guarantee 引起的变动，不锁发布 / 验收的账。 */
+  async function balancesOf(ctx: { repo: InMemoryRepository }) {
+    return balances(await ctx.repo.listLedgerEntries());
+  }
+
+  it("refused 的 Claim：赔付后状态 guaranteed，两条账（Requester 收款、Worker 产生 Recovery），不再出现在 listPending", async () => {
+    const ctx = await refusedClaim();
+    const before = await balancesOf(ctx);
+    const ledgerBefore = (await ctx.repo.listLedgerEntries()).length;
+
+    ctx.clock.advance(120_000);
+    const guaranteed = await ctx.claims.guarantee("operator-1", ctx.raised.id, AMOUNT);
+
+    expect(guaranteed.status).toBe("guaranteed");
+    // 不更新 respondedAt / closedAt（timedOut 的超时时刻、refused 的回应
+    // 时刻都不能被覆盖）；赔付时刻由账本条目的 at 记录。
+    expect(guaranteed.respondedAt).toEqual(NOW);
+    expect(guaranteed.closedAt).toBeUndefined();
+
+    const after = await balancesOf(ctx);
+    expect(after.get("REQUESTER:r1")).toBe(
+      (before.get("REQUESTER:r1") ?? 0) + AMOUNT_CENTS,
+    );
+    expect(after.get("RECOVERY:w1")).toBe(
+      (before.get("RECOVERY:w1") ?? 0) - AMOUNT_CENTS,
+    );
+    expect(after.get("GUARANTEE")).toBe(before.get("GUARANTEE") ?? 0);
+    // ADR 0004 边界 3：Guarantee 平台出资，不碰 Worker 未结的 PAYABLE。
+    expect(after.get("PAYABLE:w1")).toBe(before.get("PAYABLE:w1"));
+
+    const entries = await ctx.repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const [payout, recovery] = entries.slice(-2);
+    expect(payout).toMatchObject({
+      at: ctx.clock.now(),
+      from: "GUARANTEE",
+      to: "REQUESTER:r1",
+      amount: AMOUNT_CENTS,
+      jobId: ctx.raised.jobId,
+    });
+    expect(payout.memo).toContain(ctx.raised.id);
+    expect(payout.memo).toContain("operator-1");
+    expect(recovery).toMatchObject({
+      at: ctx.clock.now(),
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: AMOUNT_CENTS,
+      jobId: ctx.raised.jobId,
+    });
+    expect(recovery.memo).toContain(ctx.raised.id);
+
+    expect(await ctx.claims.listPending()).toEqual([]);
+  });
+
+  it("timedOut 的 Claim 同样能赔付，closedAt 保留超时时刻", async () => {
+    const { clock, marketplace, claims, assignmentId } = await acceptedCtx();
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    clock.set(TIMEOUT_DUE);
+    await marketplace.advanceToNow();
+
+    const guaranteed = await claims.guarantee("operator-1", raised.id, AMOUNT);
+    expect(guaranteed.status).toBe("guaranteed");
+    expect(guaranteed.closedAt).toEqual(TIMEOUT_DUE);
+  });
+
+  it("金额恰好等于上限（Job 价格，variations 恒为空）时放行", async () => {
+    const ctx = await refusedClaim();
+    const guaranteed = await ctx.claims.guarantee("operator-1", ctx.raised.id, "100.00");
+    expect(guaranteed.status).toBe("guaranteed");
+  });
+
+  it("金额非法：超上限 1 分、0、负数、三位小数、非数字一律 GuaranteeAmountError，且状态与账本不变", async () => {
+    const ctx = await refusedClaim();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    for (const bad of [
+      "100.01", // 超上限 1 分
+      "0",
+      "-1",
+      "1.005",
+      "abc",
+      "",
+      "1e3",
+      "１００",
+    ]) {
+      await expect(
+        ctx.claims.guarantee("operator-1", ctx.raised.id, bad),
+      ).rejects.toThrow(GuaranteeAmountError);
+    }
+    // 数字 42 也不是合法输入（只认字符串）
+    await expect(
+      ctx.claims.guarantee("operator-1", ctx.raised.id, 42),
+    ).rejects.toThrow(GuaranteeAmountError);
+
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("状态不允许：open / accepted / repairSubmitted / closed / guaranteed 抛 WarrantyClaimStateError，不记账", async () => {
+    const ctx = await acceptedCtx();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+
+    // open
+    await expect(
+      ctx.claims.guarantee("operator-1", raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // accepted
+    await ctx.claims.accept("w1", raised.id);
+    await expect(
+      ctx.claims.guarantee("operator-1", raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // repairSubmitted
+    await ctx.claims.submitRepair("w1", raised.id);
+    await expect(
+      ctx.claims.guarantee("operator-1", raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // closed
+    await ctx.claims.confirm("r1", raised.id);
+    await expect(
+      ctx.claims.guarantee("operator-1", raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // guaranteed（先造一张：refused → guaranteed）
+    const ctx2 = await refusedClaim();
+    await ctx2.claims.guarantee("operator-1", ctx2.raised.id, AMOUNT);
+    await expect(
+      ctx2.claims.guarantee("operator-1", ctx2.raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("同一张 Claim 赔两次：第二次抛错，账本仍只有这两条", async () => {
+    const ctx = await refusedClaim();
+    await ctx.claims.guarantee("operator-1", ctx.raised.id, AMOUNT);
+    const ledgerAfterFirst = await ctx.repo.listLedgerEntries();
+
+    await expect(
+      ctx.claims.guarantee("operator-1", ctx.raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterFirst);
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("guaranteed");
+  });
+
+  it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
+    const ctx = await acceptedCtx();
+    await expect(
+      ctx.claims.guarantee("operator-1", "no-such-claim", AMOUNT),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+  });
+
+  it("写账失败（failNextLedgerAppend）：状态回滚为 refused，账本没多", async () => {
+    const ctx = await refusedClaim();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    ctx.repo.failNextLedgerAppend();
+
+    await expect(
+      ctx.claims.guarantee("operator-1", ctx.raised.id, AMOUNT),
+    ).rejects.toThrow(/ledger append failed/);
+
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+});
+
 describe("addWorkingDays（NZ 工作日截止时刻）", () => {
   // 各用例的 NZ 墙钟时刻与偏移都用 node Intl 核对过（见文件头注释）。
   it("周二 21:00 NZDT 提出：跨一个周末，截止下周二 21:00 NZDT", () => {
@@ -600,7 +784,11 @@ describe("validateClaimDescription（外部输入）", () => {
 
 // ADR 0005：内存 fake 也跑同一套契约（warranty-claim-contract.ts），
 // 保证它与 PostgreSQL 适配器行为一致；业务规则测试继续用 fake。
-warrantyClaimStoreContract("InMemoryWarrantyClaimStore", async () => ({
-  store: new InMemoryWarrantyClaimStore(),
-  reset: async () => {},
-}));
+warrantyClaimStoreContract("InMemoryWarrantyClaimStore", async () => {
+  const repo = new InMemoryRepository();
+  return {
+    store: new InMemoryWarrantyClaimStore(repo),
+    ledger: () => repo.listLedgerEntries(),
+    reset: async () => {},
+  };
+});
