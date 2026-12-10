@@ -7,12 +7,19 @@ import {
   Scripts,
   ScrollRestoration,
   useLocation,
+  useRouteError,
   useRouteLoaderData,
 } from "react-router";
 
 import type { Route } from "./+types/root";
 import { getCurrentUser } from "./auth/session.server";
-import { SUPPORTED_LANGS, t, type Lang, type MessageKey } from "./i18n";
+import {
+  SUPPORTED_LANGS,
+  resolveLang,
+  t,
+  type Lang,
+  type MessageKey,
+} from "./i18n";
 import { getLang } from "./i18n/lang.server";
 import { Button } from "./ui/button";
 import { EmptyState } from "./ui/empty-state";
@@ -69,10 +76,18 @@ function LanguageSwitcher({ lang }: { lang: Lang }) {
   );
 }
 
+// root loader 没执行时（action 抛错不跑 loader、loader 自己失败）错误页的
+// 语言兜底（issue 220）：错误响应的数据里带 lang（not-found 的 action 抛
+// 405 时带上），其余错误（loader 抛的原始错误）一律回落英文。
+function errorLang(error: unknown): Lang {
+  return isRouteErrorResponse(error) ? resolveLang(error.data?.lang) : "en";
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
-  // 出错页拿不到 root loader 数据时默认英文。
+  // 出错页拿不到 root loader 数据时，从错误数据里读语言（正常渲染时
+  // useRouteError() 为 undefined，也回落英文）。
   const root = useRouteLoaderData<typeof loader>("root");
-  const lang = root?.lang ?? "en";
+  const lang = root?.lang ?? errorLang(useRouteError());
 
   return (
     <html lang={lang}>
@@ -105,8 +120,7 @@ export default function App() {
   return <Outlet />;
 }
 
-// 全局错误页（错误页本地化 1/2，issue 154）：按状态码分四类——403 没有权限、
-// 404 页面不存在、其余 4xx（405 等，GET /logout 就是 405）「无法处理这个请求」、
+// 404 页面不存在、其余 4xx（405 等，写请求到不存在地址就是 405）「无法处理这个请求」、
 // 5xx 与抛出的未知错误统一「出错了请稍后再试」。文案只走字典，不透传
 // statusText / error.message（requireRole 抛的 data(null, { status }) 本就没有
 // statusText）；堆栈只在 DEV 且是 Error 实例时显示。「回到首页」按角色指向
@@ -142,9 +156,9 @@ function errorKind(status: number): ErrorKind {
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   // root loader 自己失败时（数据库不可用等）拿不到语言与本角色首页，
-  // 回落英文和 /，不能抛。
+  // 从错误数据里读语言（issue 220），回落英文和 /，不能抛。
   const root = useRouteLoaderData<typeof loader>("root");
-  const lang = root?.lang ?? "en";
+  const lang = root?.lang ?? errorLang(error);
   const homePath = root?.homePath ?? "/";
 
   // 非错误响应的未知错误没有状态码，按 500；其他状态码（405、502……）数字
