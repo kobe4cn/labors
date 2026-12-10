@@ -27,6 +27,10 @@ export default [
   route("operator", "routes/operator.index.tsx"),
   layout("routes/operator.tsx", [
     route("operator/categories", "routes/operator.categories.tsx"),
+    route(
+      "operator/categories/:categoryId",
+      "routes/operator.categories.$categoryId.tsx",
+    ),
   ]),
   // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
   // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root

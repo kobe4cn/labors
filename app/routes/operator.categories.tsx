@@ -1,8 +1,9 @@
-// Category 列表页（#179，只读）：按 sortOrder 列出全部 Category（含停用），
-// 名称随界面语言、金额走 formatNzd、费率拼接走 formatServiceFeeRate。
-// 编辑与停用是后续子票，这里不导出 action。权限门禁走 requireOperator
-//（两种权限都放行）；布局 loader 挡一次，这里自己再挡一次（loader 并行执行）。
-import { useLoaderData } from "react-router";
+// Category 列表页（#179，只读列表；#180 起每行链接到编辑页）：按
+// sortOrder 列出全部 Category（含停用），名称随界面语言、金额走
+// formatNzd、费率拼接走 formatServiceFeeRate。本页不导出 action，修改
+// 在 /operator/categories/:categoryId。权限门禁走 requireOperator（两种
+// 权限都放行）；布局 loader 挡一次，这里自己再挡一次（loader 并行执行）。
+import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.categories";
 
 import { requireOperator } from "../auth/session.server";
@@ -105,6 +106,18 @@ export default function OperatorCategoriesPage() {
       key: "status",
       header: t(lang, "operator.categories.column.status"),
       render: (row) => row.status,
+    },
+    {
+      key: "edit",
+      header: t(lang, "operator.categories.column.edit"),
+      render: (row) => (
+        <Link
+          to={`/operator/categories/${row.id}`}
+          className="font-medium text-primary hover:underline"
+        >
+          {t(lang, "operator.categories.edit")}
+        </Link>
+      ),
     },
   ];
 

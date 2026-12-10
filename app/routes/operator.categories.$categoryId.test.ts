@@ -1,0 +1,337 @@
+// /operator/categories/:categoryId 的 loader / action 契约（#180）：编辑
+// Category 参数。general / finance Operator 都能保存，302 回列表且
+// getCategory 读回新值；保存前已有 Job 的 category 快照不变（快照由发布
+// 时写入，之后参数怎么改都不影响）；Worker / Requester 403、跨站 POST
+// 403、不存在的 id 404 且不写库；非法参数 400、错误落在对应字段、库里
+// 不变（含非法 evidenceType——应用层先挡，不落到 CHECK 约束的 23514，
+// #180 评论）。恶意输入矩阵在 app/operator/category-form.test.ts，这里
+// 只测路由接线。mock 写法照 app/routes/operator.categories.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/operator.categories.$categoryId";
+import { snapshotOf } from "../core/category";
+import { InMemoryRepository } from "../core/fakes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+async function loadRoute() {
+  vi.resetModules();
+  const route = await import("./operator.categories.$categoryId");
+  const { commitLogin } = await import("../auth/session.server");
+  return { route, commitLogin };
+}
+
+function loaderArgs(
+  categoryId: string,
+  headers: Record<string, string> = {},
+): Route.LoaderArgs {
+  return {
+    request: new Request(`http://x/operator/categories/${categoryId}`, {
+      headers,
+    }),
+    params: { categoryId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+function actionArgs(
+  categoryId: string,
+  body: FormData,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request(`http://x/operator/categories/${categoryId}`, {
+      method: "post",
+      body,
+      headers: { Origin: "http://x", ...headers },
+    }),
+    params: { categoryId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 一份合法的编辑表单：改 plumbing 的全套参数，并清空 Price Guide。 */
+function editForm(overrides: Record<string, string> = {}): FormData {
+  const form = new FormData();
+  form.set("callOutFee", "90");
+  form.set("minPhotos", "3");
+  form.set("priceGuideMin", "");
+  form.set("priceGuideMax", "");
+  form.set("warrantyDays", "30");
+  form.set("feePercent", "5.25");
+  form.set("feeFixed", "0.50");
+  form.set("evidenceType", "before-after");
+  for (const [name, value] of Object.entries(overrides)) {
+    form.set(name, value);
+  }
+  return form;
+}
+
+/** 建 Operator 并登录，返回会话 cookie。 */
+async function loginOperator(
+  commitLogin: (request: Request, userId: string) => Promise<string>,
+  operatorPermission?: "general" | "finance",
+): Promise<string> {
+  await state.repo!.createUser({
+    id: "operator-test",
+    phone: "+64210000005",
+    role: "operator",
+    ...(operatorPermission === undefined ? {} : { operatorPermission }),
+  });
+  return commitLogin(new Request("http://x/"), "operator-test");
+}
+
+/** loader / action 抛出的重定向 / 403 / 404 捕下来，返回抛出的值。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+});
+
+describe("/operator/categories/:categoryId action：合法保存", () => {
+  it.each(["general", "finance"] as const)(
+    "%s Operator 提交合法参数：302 回列表，getCategory 读回新值（Price Guide 清空不留旧值）",
+    async (operatorPermission) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, operatorPermission);
+
+      const response = (await route.action(
+        actionArgs("plumbing", editForm(), { Cookie: cookie }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe("/operator/categories");
+      const saved = await state.repo!.getCategory("plumbing");
+      expect(saved).toEqual({
+        id: "plumbing",
+        sortOrder: 13,
+        active: true,
+        callOutFee: 9000,
+        minPhotos: 3,
+        warrantyDays: 30,
+        serviceFeeRate: { bps: 525, fixed: 50 },
+        evidenceType: "before-after",
+      });
+    },
+  );
+
+  it("保存前已存在的 Job：category 快照不变（saveCategory 不回写旧 Job）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const before = await state.repo!.getCategory("plumbing");
+    const job = await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Leaky tap",
+      description: { text: "Fix the tap", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      category: snapshotOf(before!),
+    });
+
+    await route.action(actionArgs("plumbing", editForm(), { Cookie: cookie }));
+
+    const after = await state.repo!.getJob(job.id);
+    expect(after!.category).toEqual(snapshotOf(before!));
+    expect(after!.category!.callOutFee).toBe(8000);
+  });
+});
+
+describe("/operator/categories/:categoryId action：门禁", () => {
+  it("Worker 登录：403，不写库", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs("plumbing", editForm(), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
+  });
+
+  it("Requester 登录：同样 403", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs("plumbing", editForm(), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("跨站 POST：403，且不产生任何副作用（Category 不变）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm(), {
+        Cookie: cookie,
+        Origin: "https://evil.example",
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(403);
+    expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
+  });
+
+  it("不存在的 categoryId：404，不写库（saveCategory 是 upsert，不能落到它）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs("no-such-id", editForm(), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await state.repo!.getCategory("no-such-id")).toBeUndefined();
+  });
+});
+
+describe("/operator/categories/:categoryId action：非法参数", () => {
+  it("非法 evidenceType：400，错误落在 evidenceType，库里不变（不落 CHECK 约束 23514）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs("plumbing", editForm({ evidenceType: "sinister-photo" }), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { errors: { evidenceType?: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.evidenceType).toBe("invalid");
+    expect((await state.repo!.getCategory("plumbing"))!.evidenceType).toBe(
+      "before-after",
+    );
+  });
+
+  it("负数金额：400，错误落在 callOutFee，输入原样回填，库里不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const result = (await route.action(
+      actionArgs("plumbing", editForm({ callOutFee: "-5" }), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: {
+        errors: { callOutFee?: string };
+        values: { callOutFee?: string };
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.callOutFee).toBe("invalid");
+    expect(result.data.values.callOutFee).toBe("-5");
+    expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
+  });
+});
+
+describe("/operator/categories/:categoryId loader", () => {
+  it("Operator：返回当前参数的表单串（金额两位小数、bps 转百分比）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(loaderArgs("plumbing", { Cookie: cookie }))) as {
+      values: Record<string, string>;
+    };
+
+    expect(data.values).toEqual({
+      callOutFee: "80.00",
+      minPhotos: "2",
+      priceGuideMin: "",
+      priceGuideMax: "",
+      warrantyDays: "90",
+      feePercent: "5",
+      feeFixed: "0.30",
+      evidenceType: "before-after",
+    });
+  });
+
+  it("带 Price Guide 的 Category：两端转成表单串", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      priceGuide: { min: 5000, max: 10000 },
+    });
+
+    const data = (await route.loader(loaderArgs("plumbing", { Cookie: cookie }))) as {
+      values: Record<string, string>;
+    };
+
+    expect(data.values.priceGuideMin).toBe("50.00");
+    expect(data.values.priceGuideMax).toBe("100.00");
+  });
+
+  it("不存在的 categoryId：404", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("no-such-id", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  it("Worker 登录：403", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("plumbing", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+});

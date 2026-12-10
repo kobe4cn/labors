@@ -8,6 +8,7 @@
 // Grab 等后续步骤由子票补。
 import { expect, test, type Page } from "@playwright/test";
 
+import { PRESET_CATEGORIES } from "../app/core/category";
 import { repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -18,6 +19,12 @@ const WORKER_PHONE = "+64210000002";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
+
+const presetPlumbing = PRESET_CATEGORIES.find((c) => c.id === "plumbing");
+if (!presetPlumbing) {
+  throw new Error("PRESET_CATEGORIES 里没有 plumbing");
+}
+const plumbing = presetPlumbing;
 
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
@@ -100,7 +107,9 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
     expect(missing?.status()).toBe(404);
-    await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
 
     // 别人的单：现建第二个 Requester 并用夹具给他发一张 Job；对
     // requester-1 必须和不存在的 jobId 一样 404，不带单子内容。
@@ -111,7 +120,9 @@ test.describe.serial("主链路", () => {
     const otherJob = await publishE2eJob(other.id);
     const foreign = await page.goto(`/requester/jobs/${otherJob.id}`);
     expect(foreign?.status()).toBe(404);
-    await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
     await expect(page.getByText("E2E main flow job")).toHaveCount(0);
   });
 
@@ -129,5 +140,63 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
+  });
+
+  // 运营后台编辑 Category 参数（#180，票面 Browser check）：普通运营
+  // operator-2 打开 Category 列表 → 进 Plumbing 编辑页 → 改 Call-out Fee
+  // 保存 → 列表显示新值；再提交负数 → 留在编辑页、字段下报错、值回填、
+  // 不写库。
+  //
+  // 数据隔离：本步会把 Plumbing 的 Call-out Fee 改成 NZ$90.00，而 Plumbing
+  // 是主链路其他步骤（发布 Job 等）可能依赖的预置 Category；复用库模式
+  // （E2E_REUSE_DB=1）下 categories 表还不会被清空。所以开场把 Plumbing
+  // 重置成迁移预置值（保证初始值是 80.00），收场（finally）再恢复，不把
+  // 改动漏给后面的步骤或下一次运行。
+  test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async ({
+    page,
+  }) => {
+    await repo.saveCategory(plumbing);
+    try {
+      await login(page, "+64210000005", "/operator/categories");
+
+      const plumbingRow = page.getByRole("row", { name: /Plumbing/ });
+      const editLink = plumbingRow.getByRole("link", { name: "Edit" });
+      await expect(editLink).toHaveAttribute(
+        "href",
+        "/operator/categories/plumbing",
+      );
+
+      // 进编辑页：初始值是预置的 NZ$80.00。
+      await editLink.click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      const callOutFee = page.getByLabel("Call-out Fee");
+      await expect(callOutFee).toHaveValue("80.00");
+
+      // 改成 90 保存：跳回列表，Plumbing 行显示 NZ$90.00。
+      await callOutFee.fill("90");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(
+        plumbingRow.getByRole("cell", { name: "NZ$90.00", exact: true }),
+      ).toBeVisible();
+
+      // 再进编辑页填负数：留在编辑页，字段下报错，输入框回填 -5。
+      await plumbingRow.getByRole("link", { name: "Edit" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(callOutFee).toHaveValue("90.00");
+      await callOutFee.fill("-5");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(callOutFee).toHaveValue("-5");
+
+      // 回列表：没有写库，Plumbing 仍是 NZ$90.00。
+      await page.goto("/operator/categories");
+      await expect(
+        plumbingRow.getByRole("cell", { name: "NZ$90.00", exact: true }),
+      ).toBeVisible();
+    } finally {
+      await repo.saveCategory(plumbing);
+    }
   });
 });
