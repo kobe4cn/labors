@@ -1,0 +1,5 @@
+ALTER TABLE "organization_members" ADD CONSTRAINT "organization_members_org_id_organizations_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."organizations"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "organization_members" ADD CONSTRAINT "organization_members_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "organization_members" ADD CONSTRAINT "organization_members_role_check" CHECK ("organization_members"."role" in ('admin', 'member'));--> statement-breakpoint
+ALTER TABLE "organizations" ADD CONSTRAINT "organizations_nzbn_format" CHECK ("organizations"."nzbn" ~ '^[0-9]{13}$');--> statement-breakpoint
+ALTER TABLE "organizations" ADD CONSTRAINT "organizations_gst_number_format" CHECK ("organizations"."gst_number" IS NULL OR "organizations"."gst_number" ~ '^[0-9]{8,9}$');
