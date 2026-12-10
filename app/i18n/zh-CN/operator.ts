@@ -46,6 +46,28 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.error.outOfRange": "超出允许的范围。",
   "operator.categoryEdit.error.priceGuideIncomplete": "区间要两端都填，或两端都留空。",
   "operator.categoryEdit.error.priceGuideOrder": "下限不能高于上限。",
+  // Category 新增页（#364）。参数字段的标签和错误码复用
+  // operator.categoryEdit.*；Category 按术语表保留英文。
+  "operator.categoryNew.metaTitle": "新增 Category · Labors",
+  "operator.categoryNew.title": "新增 Category",
+  "operator.categoryNew.description":
+    "新建的 Category 立即启用并排在现有 Category 最后，发布 Job 时马上可以选中。",
+  "operator.categoryNew.section.identity": "标识",
+  "operator.categoryNew.field.id": "Key（id）",
+  "operator.categoryNew.field.idHelp":
+    "小写字母、数字和连字符，最多 64 个字符；用作页面地址的一部分，创建后不能改。",
+  "operator.categoryNew.field.nameEn": "名称（英文）",
+  "operator.categoryNew.field.nameZhCn": "名称（简体中文）",
+  "operator.categoryNew.field.nameHelp": "至少填一种语言。",
+  "operator.categoryNew.create": "创建 Category",
+  "operator.categoryNew.creating": "创建中…",
+  "operator.categoryNew.error.invalid":
+    "只能用小写字母、数字和连字符（最多 64 个字符）。",
+  "operator.categoryNew.error.reserved": "这个 key 是保留字。",
+  "operator.categoryNew.error.duplicate": "这个 id 已经存在。",
+  "operator.categoryNew.error.nameRequired": "至少填一种语言的名称。",
+  "operator.categoryNew.error.nameInvalid": "名称含有不被支持的字符。",
+  "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
 };

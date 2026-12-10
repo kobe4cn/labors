@@ -45,8 +45,10 @@ import { ACCOUNTS, seed } from "./seed";
 import { commitLogin } from "../auth/session.server";
 import type { Route as CategoriesRoute } from "../routes/+types/operator.categories";
 import type { Route as CategoryRoute } from "../routes/+types/operator.categories.$categoryId";
+import type { Route as CategoryNewRoute } from "../routes/+types/operator.categories.new";
 import { loader as categoriesLoader } from "../routes/operator.categories";
 import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
+import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -1580,6 +1582,7 @@ describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行",
     { label: "NULL（未设权限）", permission: null },
     { label: "Finance（大小写不同）", permission: "Finance" },
     { label: "空格开头（' finance'）", permission: " finance" },
+    { label: "两端空格（' finance '）", permission: " finance " },
     { label: "admin（白名单外）", permission: "admin" },
   ] as const;
 
@@ -1627,6 +1630,16 @@ describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行",
     // 本票测门禁，参数值只锁形状（cents 转两位小数的表单串）不锁具体值。
     expect(detail.id).toBe("plumbing");
     expect(detail.values.callOutFee).toMatch(/^\d+\.\d{2}$/);
+
+    // 新增页（#364）：loader 只返回界面语言，锁形状不锁具体值。
+    const newPage = (await categoryNewLoader({
+      request: new Request("http://x/operator/categories/new", {
+        headers: { Cookie: cookie },
+      }),
+      context: {},
+    } as CategoryNewRoute.LoaderArgs)) as { lang: string };
+
+    expect(newPage.lang).toMatch(/^(en|zh-CN)$/);
   }
 
   it.each(permissionCases)(

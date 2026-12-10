@@ -27,6 +27,9 @@ export default [
   route("operator", "routes/operator.index.tsx"),
   layout("routes/operator.tsx", [
     route("operator/categories", "routes/operator.categories.tsx"),
+    // 静态段 new 必须排在 :categoryId 之前，否则会被当作动态段；
+    // 因此 id 为 "new" 的类目没有编辑页（parseNewCategoryForm 也把它列为保留字）。
+    route("operator/categories/new", "routes/operator.categories.new.tsx"),
     route(
       "operator/categories/:categoryId",
       "routes/operator.categories.$categoryId.tsx",

@@ -49,6 +49,28 @@ export default {
     "Fill in both ends of the range, or leave both blank.",
   "operator.categoryEdit.error.priceGuideOrder":
     "The minimum must not be higher than the maximum.",
+  // Category 新增页（#364）。参数字段的标签和错误码复用
+  // operator.categoryEdit.*，这里只有标识部分（id / 名称）的键。
+  "operator.categoryNew.metaTitle": "New category · Labors",
+  "operator.categoryNew.title": "New category",
+  "operator.categoryNew.description":
+    "Creates an enabled category listed after the existing ones; it can be selected right away when publishing Jobs.",
+  "operator.categoryNew.section.identity": "Identity",
+  "operator.categoryNew.field.id": "Key (id)",
+  "operator.categoryNew.field.idHelp":
+    "Lowercase letters, digits and hyphens, up to 64 characters. Used in the page URL and cannot be changed later.",
+  "operator.categoryNew.field.nameEn": "Name (English)",
+  "operator.categoryNew.field.nameZhCn": "Name (简体中文)",
+  "operator.categoryNew.field.nameHelp": "Fill in at least one language.",
+  "operator.categoryNew.create": "Create category",
+  "operator.categoryNew.creating": "Creating…",
+  "operator.categoryNew.error.invalid":
+    "Use lowercase letters, digits and hyphens only (max. 64 characters).",
+  "operator.categoryNew.error.reserved": "This key is reserved.",
+  "operator.categoryNew.error.duplicate": "This id already exists.",
+  "operator.categoryNew.error.nameRequired": "Fill in the name in at least one language.",
+  "operator.categoryNew.error.nameInvalid": "Enter a valid name.",
+  "operator.categoryNew.error.nameTooLong": "Keep the name within 80 characters.",
   // Completion evidence types per category (#8 decision)
   "operator.evidence.pickup-delivery": "Pickup + delivery photos",
   "operator.evidence.before-after": "Before / after photos",
