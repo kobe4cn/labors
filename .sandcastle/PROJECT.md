@@ -14,7 +14,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 领域核心在 `app/core/`（marketplace、ledger、payable、money、chat、acceptance，以及 ports 和 fakes），业务代码只依赖 ports。
 - 数据库 PostgreSQL + Drizzle（迁移 `drizzle/0000`–`0005`，`npm run db:migrate`）：适配器 `app/db/postgres-repository.ts`，表有 jobs、assignments、ledger_entries、payouts、system_state、users、chat_messages、otp_challenges。
 - UI 在 `app/ui/`：三个角色（Worker / Requester / Operator）的应用外壳和基础组件。
-- CI（`.github/workflows/ci.yml`）：push 到 main 和开 PR 时触发，带 PostgreSQL 服务，依次跑 `npm ci`、typecheck、`npm test`、build、`smoke:prod`；另有并行 job 对 `app/auth` 跑 Stryker 变异测试（`npm run test:mutation`）；不跑 docker build。
+- CI（`.github/workflows/ci.yml`）：push 到 main 和开 PR 时触发，带 PostgreSQL 服务，依次跑 `npm ci`、typecheck、`npm test`、build、`smoke:prod`、e2e（`npm run e2e`，失败时上传 `test-results/`、`playwright-report/` 到 Actions artifact）；另有并行 job 对 `app/auth` 跑 Stryker 变异测试（`npm run test:mutation`）；不跑 docker build。
 
 - 技术栈：TypeScript（strict）、React 19、React Router 8 框架模式（SSR，`react-router.config.ts` 里 `ssr: true`）、Vite 8、Tailwind CSS 4（`@tailwindcss/vite`）、Vitest。包管理用 npm（提交 `package-lock.json`，安装用 `npm ci`）。
 - `app/root.tsx`：根布局、全局 ErrorBoundary；`app/routes.ts`：路由表，新页面必须在这里登记；`app/routes/`：路由模块；`app/app.css`：Tailwind 入口。
@@ -71,7 +71,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **到期推进里单条失败不拖垮其他规则**：`advanceToNow` 一类的到期处理，每条规则、每个对象单独兜住异常（记日志），一条失败（如短信发不出去）不能让其他到期规则不执行或整轮回滚。
 - **条件更新要防 ABA**：按「读出来的状态」做条件更新时，条件里要带上能区分同一状态两次出现的字段（如 Assignment 的打回次数、会话版本号），不能只比状态值。
 
-这一节里能机器检查的条目由 `npm run smoke:prod`（gate 与 CI 的最后一步）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；有数据库时 ConsoleSmsSender 生产抛错），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
+这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；有数据库时 ConsoleSmsSender 生产抛错），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
 
 ## 领域与文档
 
@@ -104,7 +104,8 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
 3. 登录：打开 `http://127.0.0.1:5173/login`，输入测试账号的手机号（如 `021 000 0002`）提交 → 开发环境验证码打印在服务器日志里，`grep '\[sms\]' /tmp/dev.log` 取 6 位数字（日志只露手机号后 3 位）→ 填入登录。退出用表单 POST `/logout`。
 4. 查错：`grep -n -i error /tmp/dev.log`。
-- 项目还没有 Playwright 测试的目录和依赖：不要为了沉淀 Browser check 自行加 `@playwright/test`；把验收步骤和结果写进 PR 说明。已决定在 #5 合并后单独开票引入 `@playwright/test`：测试放 `e2e/`，用 `npm run e2e` 单跑，再接进门槛。
+- e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱角色没有 CREATEDB 时加 `E2E_REUSE_DB=1 npm run e2e`（复用当前库并先清空）。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
+- 改页面的票把验收步骤沉淀进主链路：把 `e2e/main-flow.spec.ts` 里对应的 `test.fixme` 改成真实步骤，或在主链路上补新的步骤，不另起孤立的单页测试。
 - 生产环境必须设置 `SESSION_SECRET`（登录会话的签名密钥，见 `.env.example`），否则启动登录流程时会直接报错；开发环境没有它时回退到开发密钥。
 - 生产环境还必须设置 `APP_ORIGIN`（站点公网来源，形如 `https://host`，不带路径、查询或 userinfo，见 `.env.example`）：运行时 `/login`、`/logout` 的跨站校验以它为本站来源（服务跑在反向代理后面，`request.url` 是 http），没设或格式不对直接报错；构建时它的 host 写进 `react-router.config.ts` 的 `allowedActionOrigins`，所以 `npm run build` 时也要设同一个值（镜像用 `docker build --build-arg APP_ORIGIN=https://host`）。开发环境没设时回退到 `request.url` 的来源。
 

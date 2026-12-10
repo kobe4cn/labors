@@ -11,7 +11,11 @@ export default defineConfig({
   outputDir: "test-results",
   fullyParallel: false,
   workers: 1,
-  reporter: [["list"]],
+  // CI 里带 test.only 提交会让整套检查假绿，直接失败（本地不受影响）。
+  forbidOnly: !!process.env.CI,
+  // list 给终端看进度；html 生成 playwright-report/ 供失败后从 Actions
+  // artifact 下载排查（CI 没有可开的浏览器，open: never）。
+  reporter: [["list"], ["html", { open: "never" }]],
   use: {
     baseURL: process.env.E2E_BASE_URL,
     trace: "retain-on-failure",

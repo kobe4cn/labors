@@ -12,7 +12,8 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # e2e 会在 smoke:prod 之后再 build 一次（e2e/run.ts 自己编排），放宽到 25。
+    timeout-minutes: 25
 
     # 与沙箱同一镜像；PostgreSQL 测试自己跑迁移（app/db/migrate.ts），
     # 有 DATABASE_URL 就不会跳过。
@@ -47,6 +48,29 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm run smoke:prod
+
+      # e2e（#196）：用 node_modules 里的 playwright 装浏览器，版本自动和
+      # @playwright/test 对齐。配置没设 channel，无头跑的是
+      # chromium-headless-shell，--only-shell 就够；--with-deps 补 ubuntu
+      # 缺的系统库。不设 E2E_REUSE_DB：job 里的 labors 是 POSTGRES_USER
+      # 超级用户，能 CREATE DATABASE，e2e/run.ts 自己建临时库并清理。
+      - run: npx playwright install --with-deps --only-shell chromium
+      # run.ts 依次完成：建临时库 → 迁移 → seed → npm run build → 起
+      # react-router-serve（随机端口），不用另设 SESSION_SECRET /
+      # APP_ORIGIN / 端口；退出码取 playwright 的。
+      - run: npm run e2e
+
+      # e2e 失败时（成功也传）能下载 trace、截图和 HTML 报告排查；
+      # 前面步骤失败时目录不存在，ignore 掉。
+      - name: 上传 e2e trace 与报告
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-artifacts
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
 
   # Stryker 变异测试（只对 app/auth，见 stryker.config.mjs）。app/auth 的
   # 测试都不用 PostgreSQL（PG 用例在 app/db，被 describePg 跳过也不影响
