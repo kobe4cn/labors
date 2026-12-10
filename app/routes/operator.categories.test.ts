@@ -228,7 +228,7 @@ describe("zh-CN 字典：Category 按术语表当专有词保留英文", () => {
     expect(t("zh-CN", "operator.categories.column.name")).toBe("Category");
     expect(t("zh-CN", "operator.categories.empty")).toBe("还没有 Category。");
     expect(t("zh-CN", "operator.categories.description")).toBe(
-      "平台维护的 Job Category，按列表顺序展示；编辑功能后续提供。",
+      "平台维护的 Job Category，按列表顺序展示。",
     );
   });
 });
