@@ -77,6 +77,35 @@ export const fullWidthDigits: readonly MaliciousCase<string>[] = [
   { label: "全角数字 9 位 １２３４５６７８９", value: "１２３４５６７８９" },
 ];
 
+/**
+ * 不可见与双向控制字符、单独代理字符（#249）：C0 / DEL 之外肉眼审查
+ * 会漏的字符——C1 与双向控制在渲染时不可见或改变方向（能冒充、混淆
+ * 展示出来的名称），零宽字符不可见但参与匹配，单独代理会被
+ * PostgreSQL 静默存成 U+FFFD。名称一类展示型字段必须拒。不并入
+ * allMaliciousStrings：跟 fullWidthDigits 一样，这是特定字段的校验
+ * 才用的类别——跳转地址、语言、照片 ref 对它们回落安全值即可，别的
+ * 自由文本字段是否拒留给各自的票。U+FEFF 那条放在名称开头：trim
+ * 会把首尾的 U+FEFF 当空白去掉，所以校验必须查 trim 之前的原串。
+ */
+export const invisibleAndBidi: readonly MaliciousCase<string>[] = [
+  { label: "C1 控制字符 U+0080（单独）", value: "\u0080" },
+  { label: "C1 控制字符 U+0085 NEL（单独）", value: "\u0085" },
+  { label: "C1 控制字符 U+009F（单独）", value: "\u009F" },
+  { label: "双向控制符 U+202A（单独）", value: "\u202A" },
+  { label: "双向控制符 U+202E RLO（单独）", value: "\u202E" },
+  { label: "双向 isolate U+2066（单独）", value: "\u2066" },
+  { label: "双向 isolate U+2069（单独）", value: "\u2069" },
+  { label: "双向标记 U+200E LRM（单独）", value: "\u200E" },
+  { label: "双向标记 U+200F RLM（单独）", value: "\u200F" },
+  { label: "双向标记 U+061C ALM（单独）", value: "\u061C" },
+  { label: "零宽空格 U+200B（单独）", value: "\u200B" },
+  { label: "零宽连接符 U+200D（单独）", value: "\u200D" },
+  { label: "词连接符 U+2060（单独）", value: "\u2060" },
+  { label: "开头 BOM \\uFEFFAcme", value: "\uFEFFAcme" },
+  { label: "单独高代理字符 a\\uD800b", value: "a\uD800b" },
+  { label: "单独低代理字符 \\uDC00", value: "\uDC00" },
+];
+
 /** 空串、只有空白的串、超长串（10k 字符）。 */
 export const emptyAndLong: readonly MaliciousCase<string>[] = [
   { label: "空串", value: "" },
@@ -95,7 +124,11 @@ export const nonStrings: readonly MaliciousCase<unknown>[] = [
   { label: "Symbol（隐式转字符串会抛 TypeError）", value: Symbol("evil") },
 ];
 
-/** 全部字符串类恶意输入（五个字符串类别的合并；非字符串走 nonStrings）。 */
+/**
+ * 全部「所有校验都必须拒」的字符串类恶意输入（五个类别的合并；非字
+ * 符串走 nonStrings）。fullWidthDigits 与 invisibleAndBidi 是特定字段
+ * 的校验才用的类别，不并入——要用的测试自己 import，见各自注释。
+ */
 export const allMaliciousStrings: readonly MaliciousCase<string>[] = [
   ...controlChars,
   ...slashBackslash,

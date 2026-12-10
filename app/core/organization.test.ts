@@ -162,6 +162,42 @@ describe("register", () => {
       orgs.register(owner, { name: "a".repeat(200), nzbn: NZBN }),
     ).resolves.toBeDefined();
   });
+  it("name 含 C1 / 双向 / 零宽 / 单独代理字符时拒绝：不落库，随后的合法注册照常成功", async () => {
+    const owner = await requester(1);
+    const bad = [
+      "\u0085A", // C1 控制字符（NEL）
+      "A\u009F", // C1 区间上端
+      "A\u202EB", // 双向覆盖（RLO）
+      "\u2066A\u2069", // 双向 isolate（LRI / PDI）
+      "A\u200EB", // 双向标记（LRM）
+      "A\u200BB", // 零宽空格
+      "\uFEFFAcme", // 开头 BOM：trim 会去掉，必须查 trim 之前的原串
+      "a\uD800b", // 单独高代理
+      "\uDC00", // 单独低代理
+    ];
+    for (const name of bad) {
+      await expect(
+        orgs.register(owner, { name, nzbn: NZBN }),
+      ).rejects.toBeInstanceOf(OrganizationValidationError);
+    }
+    // 校验失败不落库、无副作用：同一创建者随后的合法注册照常成功。
+    const organization = await orgs.register(owner, { name: "Acme Ltd", nzbn: NZBN });
+    expect(await repo.getOrganizationMember(organization.id, owner.id)).toEqual({
+      orgId: organization.id,
+      userId: owner.id,
+      role: "admin",
+    });
+  });
+
+  it("name 是正常非 ASCII（毛利语长音、中文、成对代理的 emoji）时注册成功并原样读回", async () => {
+    const owner = await requester(1);
+    const names = ["Māori Builders Ltd", "新西兰建筑有限公司", "Kiwi 🥝 Builders"];
+    for (const name of names) {
+      const organization = await orgs.register(owner, { name, nzbn: NZBN });
+      expect(organization.name).toBe(name);
+      expect(await repo.getOrganization(organization.id)).toEqual(organization);
+    }
+  });
 });
 
 describe("addMember", () => {
