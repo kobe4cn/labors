@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
-import { PRESET_CATEGORIES } from "./category";
+import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import type { NewLedgerEntry } from "./ledger";
 import {
+  CategoryNotFoundError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
@@ -216,6 +217,48 @@ export function repositoryContract(
       const read = await repo.getCategory(id);
       expect(read).toEqual(updated);
       expect(read).not.toHaveProperty("priceGuide");
+    });
+
+    it("saveJob 带不存在的 categoryId 抛 CategoryNotFoundError，且不落库", async () => {
+      const input = {
+        ...newJob(1),
+        category: {
+          ...snapshotOf(PRESET_CATEGORIES[0]),
+          categoryId: "no-such-category",
+        },
+      };
+      await expect(repo.saveJob(input)).rejects.toBeInstanceOf(
+        CategoryNotFoundError,
+      );
+      expect(await repo.listJobs()).toEqual([]);
+    });
+
+    it("listCategories 同 sortOrder 时按 id 升序（第二排序键）", async () => {
+      // PG 的 text 排序受 collation 影响（"-" 等标点可能被忽略），
+      // 两个 id 用同一前缀、随机段去掉横线、只在最后一个小写字母上不同，
+      // 保证可比。前缀必须是 test-：categories 预置守卫
+      // （app/db/postgres-repository.test.ts）只排除 test- 开头的自建行。
+      // sortOrder 用 901：避开上一条用例的 900，插入顺序故意与期望相反。
+      const base = `test-${crypto.randomUUID().replaceAll("-", "")}`;
+      const later: Category = {
+        id: `${base}b`,
+        sortOrder: 901,
+        callOutFee: 4_000,
+        minPhotos: 2,
+        warrantyDays: 7,
+        serviceFeeRate: { bps: 500, fixed: 30 },
+        evidenceType: "before-after",
+        active: true,
+      };
+      const earlier: Category = { ...later, id: `${base}a` };
+      await repo.saveCategory(later);
+      await repo.saveCategory(earlier);
+      const listed = await repo.listCategories();
+      expect(
+        listed
+          .filter((c) => c.id.startsWith(base))
+          .map((c) => c.id),
+      ).toEqual([`${base}a`, `${base}b`]);
     });
 
     it("listJobs 按插入顺序返回；updateJob 覆盖后内容更新、顺序不变", async () => {

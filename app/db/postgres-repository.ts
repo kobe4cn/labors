@@ -25,6 +25,7 @@ import type {
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
+  CategoryNotFoundError,
   isOperatorPermission,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
@@ -261,24 +262,36 @@ function organizationMemberFromRow(
 }
 
 /**
- * 判断是否为指定约束上的唯一约束冲突（pg 的 23505）。
- * Drizzle 会把 pg 错误包进 DrizzleQueryError，原始错误挂在 cause 上，
- * 两层都要看。
+ * 判断是否为指定约束上、指定错误码的 pg 约束冲突
+ * （23505 唯一约束 / 23503 外键）。Drizzle 会把 pg 错误包进
+ * DrizzleQueryError，原始错误挂在 cause 上，两层都要看。
  */
-function isUniqueViolationOn(error: unknown, constraint: string): boolean {
+function isPgViolationOn(
+  error: unknown,
+  code: string,
+  constraint: string,
+): boolean {
   let candidate: unknown = error;
   for (let depth = 0; depth < 2 && typeof candidate === "object" && candidate !== null; depth++) {
-    const { code, constraint: violated, cause } = candidate as {
+    const { code: pgCode, constraint: violated, cause } = candidate as {
       code?: unknown;
       constraint?: unknown;
       cause?: unknown;
     };
-    if (code === "23505" && violated === constraint) {
+    if (pgCode === code && violated === constraint) {
       return true;
     }
     candidate = cause;
   }
   return false;
+}
+
+function isUniqueViolationOn(error: unknown, constraint: string): boolean {
+  return isPgViolationOn(error, "23505", constraint);
+}
+
+function isForeignKeyViolationOn(error: unknown, constraint: string): boolean {
+  return isPgViolationOn(error, "23503", constraint);
 }
 
 export class PostgresRepository implements Repository {
@@ -296,28 +309,40 @@ export class PostgresRepository implements Repository {
   }
 
   async saveJob(job: NewJob): Promise<Job> {
-    const rows = await this.db
-      .insert(schema.jobs)
-      .values({
-        id: crypto.randomUUID(),
-        requesterId: job.requesterId,
-        title: job.title,
-        description: job.description,
-        price: job.price,
-        timeWindowStart: job.timeWindow.start,
-        timeWindowEnd: job.timeWindow.end,
-        status: job.status,
-        publishedAt: job.publishedAt,
-        addressStreet: job.addressStreet ?? null,
-        addressSuburb: job.addressSuburb ?? null,
-        addressCity: job.addressCity ?? null,
-        addressPostcode: job.addressPostcode ?? null,
-        categoryId: job.category?.categoryId ?? null,
-        categorySnapshot: job.category ?? null,
-        publishedBy: job.publishedBy ?? null,
-      })
-      .returning();
-    return jobFromRow(rows[0]);
+    // categoryId 不存在时外键 jobs_category_id_categories_id_fk 拦下，
+    // 转成与内存版同一个领域错误（#266），其余错误原样重抛。
+    try {
+      const rows = await this.db
+        .insert(schema.jobs)
+        .values({
+          id: crypto.randomUUID(),
+          requesterId: job.requesterId,
+          title: job.title,
+          description: job.description,
+          price: job.price,
+          timeWindowStart: job.timeWindow.start,
+          timeWindowEnd: job.timeWindow.end,
+          status: job.status,
+          publishedAt: job.publishedAt,
+          addressStreet: job.addressStreet ?? null,
+          addressSuburb: job.addressSuburb ?? null,
+          addressCity: job.addressCity ?? null,
+          addressPostcode: job.addressPostcode ?? null,
+          categoryId: job.category?.categoryId ?? null,
+          categorySnapshot: job.category ?? null,
+          publishedBy: job.publishedBy ?? null,
+        })
+        .returning();
+      return jobFromRow(rows[0]);
+    } catch (error) {
+      if (
+        job.category !== undefined &&
+        isForeignKeyViolationOn(error, "jobs_category_id_categories_id_fk")
+      ) {
+        throw new CategoryNotFoundError(job.category.categoryId);
+      }
+      throw error;
+    }
   }
 
   async getJob(id: string): Promise<Job | undefined> {
@@ -335,10 +360,11 @@ export class PostgresRepository implements Repository {
   }
 
   async listCategories(): Promise<Category[]> {
+    // sortOrder 为主，同序按 id 升序兜底（对齐 fake 的第二排序键，#266）。
     const rows = await this.db
       .select()
       .from(schema.categories)
-      .orderBy(schema.categories.sortOrder);
+      .orderBy(schema.categories.sortOrder, schema.categories.id);
     return rows.map(categoryFromRow);
   }
 
