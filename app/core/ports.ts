@@ -263,7 +263,10 @@ export interface SystemState {
 /** Operator 触发的一次 Payout（GLOSSARY：Payout）里的单笔转账。 */
 export interface PayoutLine {
   workerId: string;
+  /** 实付金额：应付减去本次扣回的 Recovery（#333）。 */
   amount: Cents;
+  /** 本次扣回的未结 Recovery 扣减额（#333）；历史 Payout 没有该字段。 */
+  recovered?: Cents;
   /** 支付网关返回的转账引用。 */
   reference: string;
 }
