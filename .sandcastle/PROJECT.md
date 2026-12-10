@@ -99,7 +99,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 会删除或不可逆改写已有数据的数据库迁移。
 - 改动与任一 ADR 冲突，或需要新增 ADR。
 
-## 需要人合并的票
+## 安全与部署
 
 - prep 判断票是否涉及登录、会话、权限门禁、跨站防护（CSRF、XSS、响应头加固）、凭证、支付、打款、账本或费用计算；涉及就给票打 `sandcastle:human-merge` 标签（`gh issue edit <n> --add-label sandcastle:human-merge`），拆票时每张子票分别判断。这类改动常写在普通页面路由里，`protectedPaths` 拦不住；带这个标签的票全部通过后也只留 PR，等人合并。
 
