@@ -10,7 +10,8 @@ import RequesterNewJobPage from "./requester.jobs.new";
 import type { Lang } from "../i18n";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
-// id / 界面语言名称 / Service Fee 费率；这里只放断言用到的两项）。
+// id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
+// 配了 50–100，plumbing 故意不配，覆盖「没配就不显示」）。
 const LOADER_DATA = {
   lang: "en" as Lang,
   paymentsAvailable: true,
@@ -20,6 +21,7 @@ const LOADER_DATA = {
       id: "delivery",
       name: "Delivery / pickup",
       serviceFeeRate: { bps: 500, fixed: 30 },
+      priceGuide: { min: 5000, max: 10000 },
     },
     {
       id: "plumbing",
@@ -215,5 +217,153 @@ describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）"
     });
 
     expect(html).toContain("Please choose an available category.");
+  });
+});
+
+// #395 验收标准 1：价格输入框下方实时显示所选 Category 的 Price Guide
+// 区间，低于下限时同处显示偏低提示（含百分比）。静态渲染经 actionData 的
+// values 预选（useState 初值取 values），输入改动后的实时联动由浏览器
+// 验收与 e2e 覆盖。
+describe("/requester/jobs/new 渲染：Price Guide 区间与偏低提示（#395）", () => {
+  it("选了配区间的 Category（delivery）+ 价格 30：显示区间和偏低 40% 提示", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery", price: "30" },
+    });
+
+    expect(html).toContain("Suggested price range: NZ$50.00–NZ$100.00");
+    expect(html).toContain("This price is 40% below the suggested minimum");
+  });
+
+  it("价格等于下限 50：只显示区间，没有偏低提示", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery", price: "50" },
+    });
+
+    expect(html).toContain("Suggested price range: NZ$50.00–NZ$100.00");
+    expect(html).not.toContain("below the suggested minimum");
+  });
+
+  it("价格高于上限（150 对 50–100）：显示区间，不提示偏高也不提示偏低", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery", price: "150" },
+    });
+
+    expect(html).toContain("Suggested price range: NZ$50.00–NZ$100.00");
+    expect(html).not.toContain("below the suggested minimum");
+  });
+
+  it("Category 没配 Price Guide（plumbing）：不显示区间也不提示", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "plumbing", price: "30" },
+    });
+
+    expect(html).not.toContain("Suggested price range:");
+    expect(html).not.toContain("below the suggested minimum");
+  });
+
+  it("没选 Category：不显示区间也不提示", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { price: "30" },
+    });
+
+    expect(html).not.toContain("Suggested price range:");
+    expect(html).not.toContain("below the suggested minimum");
+  });
+
+  it("zh-CN：区间「建议价格区间：」、偏低提示含「40%」", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: {},
+      values: { categoryId: "delivery", price: "30" },
+    });
+
+    expect(html).toContain("建议价格区间：NZ$50.00–NZ$100.00");
+    expect(html).toContain("比建议区间下限低 40%");
+  });
+});
+
+// #395 验收标准 2：actionData.review 存在时渲染确认视图——汇总 Job 价格、
+// Service Fee 与合计，价格偏低时显示偏低提示和二选一按钮；表单值放进
+// hidden 字段（「返回修改价格」带回原值、「仍按此价发布」重新提交）。
+describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
+  const review = {
+    title: "Garden tidy-up",
+    description: "Mow the lawn.",
+    price: "30",
+    date: "2027-01-15",
+    start: "09:00",
+    end: "11:00",
+    categoryId: "delivery",
+  };
+
+  it("汇总三项金额 + 偏低提示 + 二选一按钮；不再渲染表单", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    // 汇总：Job 价格 30、Service Fee 5% + $0.30 = 1.80、合计 31.80。
+    expect(html).toContain("NZ$30.00");
+    expect(html).toContain("NZ$1.80");
+    expect(html).toContain("NZ$31.80");
+    // 偏低提示（40%）与二选一按钮。
+    expect(html).toContain("This price is 40% below the suggested minimum");
+    expect(html).toContain("Post at this price");
+    expect(html).toContain("Change price");
+    // 确认视图替换表单：表单的提交按钮与字段 label 不再出现（表单值
+    // 只以 hidden 字段保留，见下一个用例）。
+    expect(html).not.toContain("Confirm and pay");
+    expect(html).not.toContain(">Job title<");
+  });
+
+  it("表单值原样放进 hidden 字段", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    for (const [name, value] of Object.entries(review)) {
+      expect(html).toContain(
+        `<input type="hidden" name="${name}" value="${value}"`,
+      );
+    }
+  });
+
+  it("「仍按此价发布」带 intent=publish、「返回修改价格」带 intent=edit", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    // 属性输出顺序由 React 决定（name 排在 class 之后），不写死顺序。
+    const buttons = html.match(/<button[^>]*name="intent"[^>]*>/g) ?? [];
+    expect(buttons).toHaveLength(2);
+    expect(buttons.some((tag) => tag.includes('type="submit"'))).toBe(true);
+    expect(buttons.some((tag) => tag.includes('value="publish"'))).toBe(true);
+    expect(buttons.some((tag) => tag.includes('value="edit"'))).toBe(true);
+  });
+
+  it("价格不低于下限：确认步骤没有偏低提示，按钮照常", () => {
+    const html = renderNewJob(true, "en", {
+      review: { ...review, price: "80" },
+    });
+
+    expect(html).not.toContain("below the suggested minimum");
+    expect(html).toContain("Post at this price");
+    expect(html).toContain("Change price");
+  });
+
+  it("zh-CN：标题「确认发布」、按钮「仍按此价发布」「返回修改价格」", () => {
+    const html = renderNewJob(true, "zh-CN", { review });
+
+    expect(html).toContain("确认发布");
+    expect(html).toContain("仍按此价发布");
+    expect(html).toContain("返回修改价格");
+    expect(html).toContain("比建议区间下限低 40%");
+  });
+
+  it("支付不可用（生产配置）：确认步骤不出现付款按钮，显示说明（watch-out）", () => {
+    const html = renderNewJob(false, "en", { review });
+
+    expect(html).not.toContain("Post at this price");
+    expect(html).not.toContain("Test payment");
+    expect(html).toContain("Online payments are not available yet");
+    // 「返回修改价格」不受支付开关影响。
+    expect(html).toContain("Change price");
   });
 });

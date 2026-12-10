@@ -58,6 +58,17 @@ export default {
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
   "requester.postJob.error.categoryUnavailable":
     "Please choose an available category.",
+  // Price Guide 区间与偏低提示（#395）：t 不支持插值，金额与百分比在代码里
+  // 拼在前后半句之间（写法同 acceptance.payPrefix）。
+  "requester.postJob.priceGuide.rangePrefix": "Suggested price range: ",
+  "requester.postJob.priceGuide.belowPrefix": "This price is ",
+  "requester.postJob.priceGuide.belowSuffix":
+    "% below the suggested minimum — you can still post at this price.",
+  // 发布确认步骤（#395）：汇总金额，价格偏低时二选一。
+  "requester.postJob.review.title": "Review your job",
+  "requester.postJob.review.belowTitle": "Price below the suggested range",
+  "requester.postJob.review.publish": "Post at this price",
+  "requester.postJob.review.edit": "Change price",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",
