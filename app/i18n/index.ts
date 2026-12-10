@@ -4,11 +4,13 @@ import enAuth from "./en/auth";
 import enCategory from "./en/category";
 import enCommon from "./en/common";
 import enError from "./en/error";
+import enOperator from "./en/operator";
 import enRequester from "./en/requester";
 import zhCnAuth from "./zh-CN/auth";
 import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
+import zhCnOperator from "./zh-CN/operator";
 import zhCnRequester from "./zh-CN/requester";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
@@ -20,6 +22,7 @@ const en = {
   ...enCategory,
   ...enRequester,
   ...enError,
+  ...enOperator,
 };
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
@@ -27,6 +30,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCategory,
   ...zhCnRequester,
   ...zhCnError,
+  ...zhCnOperator,
 };
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
@@ -41,6 +45,7 @@ const USER_NAME_KEYS: Record<string, MessageKey> = {
   "worker-1": "common.user.worker-1",
   "worker-2": "common.user.worker-2",
   "operator-1": "common.user.operator-1",
+  "operator-2": "operator.user.operator-2",
 };
 
 /** 预置用户的显示文案键；未知 id 回落到 unknown，供组件安全调用。 */

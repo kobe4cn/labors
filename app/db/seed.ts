@@ -4,18 +4,36 @@
 // （#7 的决定）。只依赖 Repository 接口（ADR 0005），连库与收尾由 CLI
 // （seed-cli.ts）负责，本模块不在顶层连库——测试一 import 就会写库。
 import { normalizePhone } from "../auth/otp";
-import type { Repository, UserRole } from "../core/ports";
+import type { OperatorPermission, Repository, UserRole } from "../core/ports";
 
 import { isProduction } from "../env.server";
 
-export type SeedAccount = { id: string; phone: string; role: UserRole };
+export type SeedAccount = {
+  id: string;
+  phone: string;
+  role: UserRole;
+  /** Operator 的运营权限（ADR 0006）：只有 role=operator 的账号有意义。 */
+  operatorPermission?: OperatorPermission;
+};
 
-// 固定 id 与 app/i18n/index.ts 的预置用户文案键对应。
+// 固定 id 与 app/i18n/index.ts 的预置用户文案键对应。operator-1 财务、
+// operator-2 普通运营（#179）：权限只能在这里设，没有界面授予入口。
 export const ACCOUNTS: SeedAccount[] = [
   { id: "requester-1", phone: "+64210000001", role: "requester" },
   { id: "worker-1", phone: "+64210000002", role: "worker" },
   { id: "worker-2", phone: "+64210000003", role: "worker" },
-  { id: "operator-1", phone: "+64210000004", role: "operator" },
+  {
+    id: "operator-1",
+    phone: "+64210000004",
+    role: "operator",
+    operatorPermission: "finance",
+  },
+  {
+    id: "operator-2",
+    phone: "+64210000005",
+    role: "operator",
+    operatorPermission: "general",
+  },
 ];
 
 export async function seed(
@@ -49,6 +67,9 @@ export async function seed(
       id: account.id,
       phone: account.phone,
       role: account.role,
+      ...(account.operatorPermission === undefined
+        ? {}
+        : { operatorPermission: account.operatorPermission }),
     });
     console.log(`已创建：${account.id}`);
   }
