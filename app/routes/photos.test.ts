@@ -1,10 +1,12 @@
 // /photos/:ref 的 loader 契约（#79 权限，#236 决定 B1）：照片按当事人
-// 授权——要求登录，且只有引用该 ref 的 Assignment（beforePhotoRef 或
-// evidence.photoRefs）的本单 Worker、本单 Requester、Operator 能读。
+// 授权——要求登录，且只有引用该 ref 的 Assignment（beforePhotoRef、
+// evidence.photoRefs，或打回记录的 photoRefs / evidencePhotoRefs）的
+// 本单 Worker、本单 Requester、Operator 能读；打回照片与历史完工照片
+// 的放行是 #238 的产品决定（推翻 #49 决定 B1 中「打回照片不放行」），
+// 历史完工照片靠打回时快照的 evidencePhotoRefs 保留引用（#321）。
 // 未登录 302 到 /login；别的用户、未被任何 Assignment 引用的 ref、非法
-// ref 都是同一个 404（不区分「无权」和「不存在」）；打回记录里的
-// photoRefs 不在放行范围。repository.server 换成内存 fake + commitLogin
-// 的写法同 app/routes/requester.jobs.$jobId.test.ts。
+// ref 都是同一个 404（不区分「无权」和「不存在」）。repository.server
+// 换成内存 fake + commitLogin 的写法同 app/routes/requester.jobs.$jobId.test.ts。
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -102,19 +104,32 @@ const TEST_USERS = [
   { id: "worker-2", phone: "+64219990003", role: "worker" },
   { id: "operator-1", phone: "+64219990004", role: "operator" },
   { id: "requester-2", phone: "+64219990005", role: "requester" },
+  // 两个权限档位各一个（#321）：canViewAssignment 对 operator 不分档
+  {
+    id: "operator-general",
+    phone: "+64219990006",
+    role: "operator",
+    operatorPermission: "general",
+  },
+  {
+    id: "operator-finance",
+    phone: "+64219990007",
+    role: "operator",
+    operatorPermission: "finance",
+  },
 ] as const;
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
 /**
  * requester-1 × worker-1 的 Assignment，按参数引用照片：before 进
- * beforePhotoRef、evidence 进 evidence.photoRefs、rejections 只进打回
- * 记录（按 #49 决定 B1 不放行）。
+ * beforePhotoRef、evidence 进 evidence.photoRefs、rejections 进打回记录
+ * 的 photoRefs / evidencePhotoRefs（打回时快照的完工照片 ref，#321）。
  */
 async function seedAssignment(photoRefs: {
   before?: string;
   evidence?: string[];
-  rejections?: string[];
+  rejections?: Array<{ photoRefs?: string[]; evidencePhotoRefs?: string[] }>;
 }): Promise<void> {
   const repo = state.repo!;
   const job = await repo.saveJob({
@@ -152,9 +167,12 @@ async function seedAssignment(photoRefs: {
       ...(photoRefs.rejections === undefined
         ? {}
         : {
-            rejections: photoRefs.rejections.map((ref) => ({
+            rejections: photoRefs.rejections.map((rejection) => ({
               reason: { text: "Photo is blurry.", lang: "en" },
-              photoRefs: [ref],
+              photoRefs: rejection.photoRefs ?? [],
+              ...(rejection.evidencePhotoRefs === undefined
+                ? {}
+                : { evidencePhotoRefs: rejection.evidencePhotoRefs }),
               rejectedAt: NOW,
             })),
           }),
@@ -293,20 +311,95 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(await catchStatus(routes, ref, cookie)).toBe(404);
   });
 
-  it("ref 只出现在打回记录（rejections[].photoRefs）：不在放行范围，404", async () => {
-    await stubDiskEnv();
-    routes = await loadRoutes();
-    const rejectionRef = await routes
+  // 当事人 × 打回照片 / 历史完工照片的读取矩阵（#321）
+  const PARTY_VIEWERS = [
+    { viewerLabel: "本单 Worker", userId: "worker-1" },
+    { viewerLabel: "本单 Requester", userId: "requester-1" },
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /**
+   * 打回过一次、已重交的单：打回照片 ref 只在 rejections[].photoRefs，
+   * 历史完工照片 ref 只在 rejections[].evidencePhotoRefs（重交后的
+   * evidence 只引用新照片，旧 ref 不再出现在别处）。
+   */
+  async function seedRejectedAndResubmitted(): Promise<{
+    rejectionRef: string;
+    historicalRef: string;
+  }> {
+    const rejectionRef = await routes!
       .getServerPhotoStore()
       .put(new Uint8Array([1]), "image/png");
-    await seedAssignment({ rejections: [rejectionRef] });
-    const cookie = await routes.commitLogin(
-      new Request("http://x/"),
-      "requester-1",
-    );
+    const historicalRef = await routes!
+      .getServerPhotoStore()
+      .put(new Uint8Array([2]), "image/png");
+    const currentRef = await routes!
+      .getServerPhotoStore()
+      .put(new Uint8Array([3]), "image/png");
+    await seedAssignment({
+      evidence: [currentRef],
+      rejections: [
+        { photoRefs: [rejectionRef], evidencePhotoRefs: [historicalRef] },
+      ],
+    });
+    return { rejectionRef, historicalRef };
+  }
 
-    expect(await catchStatus(routes, rejectionRef, cookie)).toBe(404);
-  });
+  it.each(PARTY_VIEWERS)(
+    "$viewerLabel 读打回照片（rejections[].photoRefs）：200（#238 推翻 #49 决定 B1）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { rejectionRef } = await seedRejectedAndResubmitted();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(rejectionRef, cookie));
+
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it.each(PARTY_VIEWERS)(
+    "$viewerLabel 读历史完工照片（rejections[].evidencePhotoRefs，重交已覆盖 evidence）：200",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { historicalRef } = await seedRejectedAndResubmitted();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(historicalRef, cookie));
+
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it.each([
+    { viewerLabel: "无关 Worker", userId: "worker-2" },
+    { viewerLabel: "无关 Requester", userId: "requester-2" },
+  ])(
+    "$viewerLabel 读打回照片与历史完工照片：404 且存储的 get 没被调用（判权先于读存储）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { rejectionRef, historicalRef } = await seedRejectedAndResubmitted();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, rejectionRef, cookie)).toBe(404);
+      expect(await catchStatus(routes, historicalRef, cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
 
   it("未知但格式合法的 ref（当事人登录）：404", async () => {
     await stubDiskEnv();
