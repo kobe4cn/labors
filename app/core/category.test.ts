@@ -61,6 +61,52 @@ describe("serviceFeeFor", () => {
     );
     expect(() => serviceFeeFor(-1, { bps: 500, fixed: 30 })).toThrow(/>= 0/);
   });
+
+  it("拒绝负 bps：手续费会被算到低于固定额（#197 验收实测）", () => {
+    expect(() => serviceFeeFor(10_000, { bps: -500, fixed: 30 })).toThrow(
+      /non-negative/,
+    );
+  });
+
+  it("拒绝非整数 bps：小数、NaN、Infinity", () => {
+    expect(() => serviceFeeFor(10_000, { bps: 0.5, fixed: 30 })).toThrow(
+      /integer/,
+    );
+    expect(() => serviceFeeFor(10_000, { bps: NaN, fixed: 30 })).toThrow(
+      /integer/,
+    );
+    expect(() => serviceFeeFor(10_000, { bps: Infinity, fixed: 30 })).toThrow(
+      /integer/,
+    );
+  });
+
+  it("拒绝中间乘积超出安全整数的价格：MAX_SAFE_INTEGER 配 500 bps 溢出丢精度", () => {
+    expect(() =>
+      serviceFeeFor(Number.MAX_SAFE_INTEGER, { bps: 500, fixed: 30 }),
+    ).toThrow(/safe integer/);
+  });
+
+  it("百分比部分加固定额的和超出安全整数时抛错，不静默丢精度", () => {
+    expect(() =>
+      serviceFeeFor(10_000, { bps: 500, fixed: Number.MAX_SAFE_INTEGER }),
+    ).toThrow();
+  });
+
+  it("拒绝非法固定额：负数与小数", () => {
+    expect(() => serviceFeeFor(10_000, { bps: 500, fixed: -1 })).toThrow();
+    expect(() => serviceFeeFor(10_000, { bps: 500, fixed: 0.5 })).toThrow();
+  });
+
+  it("乘积刚好不溢出时照常计算", () => {
+    const price = Math.floor(Number.MAX_SAFE_INTEGER / 500);
+    expect(serviceFeeFor(price, { bps: 500, fixed: 0 })).toBe(
+      Math.round((price * 500) / 10_000),
+    );
+  });
+
+  it("bps 为 0 时只收固定额，不抛错", () => {
+    expect(serviceFeeFor(10_000, { bps: 0, fixed: 30 })).toBe(30);
+  });
 });
 
 describe("PRESET_CATEGORIES", () => {
