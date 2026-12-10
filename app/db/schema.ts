@@ -50,22 +50,32 @@ const at = (name: string) =>
  * 预置只能放迁移），saveCategory 可按 id 覆盖。名称用字典 key（就是 id）。
  * 金额用 integer（费用与区间远小于 bigint 上限）；没有 Retention 字段（ADR 0004）。
  */
-export const categories = pgTable("categories", {
-  id: text("id").primaryKey(),
-  sortOrder: integer("sort_order").notNull(),
-  callOutFee: integer("call_out_fee").notNull(),
-  minPhotos: integer("min_photos").notNull(),
-  /** Price Guide 建议区间；占位为空（两列同 NULL 或同有值）。 */
-  priceGuideMin: integer("price_guide_min"),
-  priceGuideMax: integer("price_guide_max"),
-  /** 质保期（天）。 */
-  warrantyDays: integer("warranty_days").notNull(),
-  /** Service Fee 费率：基点（500 = 5%）+ 固定额（分）。 */
-  feeBps: integer("fee_bps").notNull(),
-  feeFixed: integer("fee_fixed").notNull(),
-  evidenceType: text("evidence_type").$type<CategoryEvidenceType>().notNull(),
-  active: boolean("active").notNull().default(true),
-});
+export const categories = pgTable(
+  "categories",
+  {
+    id: text("id").primaryKey(),
+    sortOrder: integer("sort_order").notNull(),
+    callOutFee: integer("call_out_fee").notNull(),
+    minPhotos: integer("min_photos").notNull(),
+    /** Price Guide 建议区间；占位为空（两列同 NULL 或同有值）。 */
+    priceGuideMin: integer("price_guide_min"),
+    priceGuideMax: integer("price_guide_max"),
+    /** 质保期（天）。 */
+    warrantyDays: integer("warranty_days").notNull(),
+    /** Service Fee 费率：基点（500 = 5%）+ 固定额（分）。 */
+    feeBps: integer("fee_bps").notNull(),
+    feeFixed: integer("fee_fixed").notNull(),
+    evidenceType: text("evidence_type").$type<CategoryEvidenceType>().notNull(),
+    active: boolean("active").notNull().default(true),
+  },
+  // 存储层兜底（#198）：evidence_type 只允许两种取值，写法照 system_state。
+  (table) => [
+    check(
+      "categories_evidence_type_check",
+      sql`${table.evidenceType} in ('pickup-delivery', 'before-after')`,
+    ),
+  ],
+);
 
 export const jobs = pgTable("jobs", {
   id: text("id").primaryKey(),

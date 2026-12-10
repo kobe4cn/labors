@@ -171,6 +171,42 @@ describePg("categories 预置（迁移写入）", () => {
     );
     expect(presets).toEqual([...PRESET_CATEGORIES]);
   });
+
+  // 上一条只按预置 id 过滤，查不出迁移多插的行；这条要求除契约测试
+  // 自建的 test- 行外一个不多、一个不少（#198），少插 / 多插 / 顺序错都会红。
+  it("categories 除 test- 行外恰好 15 行且等于 PRESET_CATEGORIES", async () => {
+    const repo = new PostgresRepository(pool);
+    const rows = (await repo.listCategories()).filter(
+      (c) => !c.id.startsWith("test-"),
+    );
+    expect(rows).toHaveLength(15);
+    expect(rows).toEqual([...PRESET_CATEGORIES]);
+  });
+
+  it("evidence_type 只允许 pickup-delivery / before-after：原生 SQL 与 saveCategory 都被拒绝", async () => {
+    // 契约自建的行用 test- 前缀（categories 不进 truncateAll，见本文件头注释）。
+    const id = `test-${crypto.randomUUID()}`;
+    // NOT NULL 列全给：CHECK 在非空校验之后，任何列缺失都会先报别的错。
+    const rejection = pool.query(
+      `INSERT INTO categories (id, sort_order, call_out_fee, min_photos, warranty_days, fee_bps, fee_fixed, evidence_type)
+       VALUES ($1, 99, 0, 1, 0, 0, 0, 'photo')`,
+      [id],
+    );
+    await expect(rejection).rejects.toMatchObject({ code: "23514" });
+    await expect(rejection).rejects.toThrow(/categories_evidence_type_check/);
+
+    const repo = new PostgresRepository(pool);
+    // saveCategory 的错误被 Drizzle 包成 Failed query，约束在 cause 里。
+    await expect(
+      repo.saveCategory({
+        ...PRESET_CATEGORIES[0],
+        id: `test-${crypto.randomUUID()}`,
+        evidenceType: "x" as never,
+      }),
+    ).rejects.toMatchObject({
+      cause: { code: "23514", constraint: "categories_evidence_type_check" },
+    });
+  });
 });
 
 describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
