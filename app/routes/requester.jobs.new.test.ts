@@ -179,6 +179,9 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     { label: "价格 92233720368547758.07（超出 bigint）", field: "price", value: "92233720368547758.07", code: "invalidPrice" },
     { label: "价格 400 位数字", field: "price", value: "9".repeat(400), code: "invalidPrice" },
     { label: "价格 1000000.01（超上限 1 分）", field: "price", value: "1000000.01", code: "priceTooHigh" },
+    { label: "价格 0", field: "price", value: "0", code: "priceNotPositive" },
+    { label: "标题 121 字符（超上限 1 字符）", field: "title", value: "a".repeat(121), code: "tooLong" },
+    { label: "描述为 File（非字符串字段值）", field: "description", value: new File(["x"], "oops.txt"), code: "required" },
     { label: "标题含 NUL", field: "title", value: "Garden\u0000tidy-up", code: "invalidCharacters" },
     { label: "描述含 NUL", field: "description", value: "Mow\u0000the lawn.", code: "invalidCharacters" },
   ] as const)("$label → 400 errors.$field = $code，不扣款、不发单、不记账", async ({ field, value, code }) => {

@@ -1,8 +1,8 @@
-// 发布表单的最小解析（#168）：只做「字段是字符串、非空、价格能解析、
-// 日期时间能按新西兰本地墙钟换算成 UTC」。Core 的拒绝（开始时间在
-// 过去、领先超 60 天、开始晚于结束）映射到字段归 #144 拆出的下一张
-// 子票；完整的不可信输入校验归第三张子票。纯函数，路由 action 与测试
-// 都直接调。
+// 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入）：字段是
+// 字符串、非空、长度在上限内、无控制字符、价格能解析且大于 0、日期时间
+// 能按新西兰本地墙钟换算成 UTC。Core 的拒绝（开始时间在过去、领先超
+// 60 天、开始晚于结束）由路由映射到字段（#225）。纯函数，路由 action
+// 与测试都直接调。
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
@@ -16,14 +16,16 @@ export type PublishField =
   | "end";
 
 /**
- * 可扩展的错误码：本票的最小解析四种，打回补充控制字符与价格上限两种，
- * 后续子票往里加（Core 拒绝映射、完整不可信输入校验）。
+ * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
+ * #170 补长度上限与价格 0。
  */
 export type PublishErrorCode =
   | "required"
   | "invalidPrice"
+  | "priceNotPositive"
   | "priceTooHigh"
   | "invalidCharacters"
+  | "tooLong"
   | "invalidDate"
   | "invalidTime";
 
@@ -52,6 +54,13 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const CONTROL_CHARS_KEEP_TAB_NEWLINE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
+// 长度按 JS 字符串长度（UTF-16 码元）计：emoji 等增补平面字符算 2。
+// 前端加 maxLength 只是体验提示，边界在服务端这里。
+export const MAX_TITLE_LENGTH = 120;
+export const MAX_DESCRIPTION_LENGTH = 2000;
+/** 价格原值（未 trim）的长度上限：金额正则只看形状，超长串（"0"×30+"1"）只能靠长度拦。 */
+export const MAX_PRICE_INPUT_LENGTH = 20;
+
 /** 日历上存在的日期（2027-02-30 这类进位日期不算）：与时区无关。 */
 function isRealDate(date: string): boolean {
   const [year, month, day] = date.split("-").map(Number);
@@ -63,13 +72,14 @@ function isRealDate(date: string): boolean {
   );
 }
 
-/** 取一个字段：字符串原样返回，File / null 记成空串（统一按 required 处理）。 */
-function fieldString(form: FormData, name: PublishField): string | null {
-  const value = form.get(name);
-  return typeof value === "string" ? value : null;
-}
-
-export function parsePublishForm(form: FormData): PublishFormResult {
+/**
+ * 取全部字段的回填值：字符串原样返回，File / null 记成空串（统一按
+ * required 处理）。parsePublishForm 与路由的 Core 拒绝回填共用这一份
+ * 取值逻辑（PR #262 评审后续项），不要再各抄一套。
+ */
+export function readPublishFormValues(
+  form: FormData,
+): Record<PublishField, string> {
   const values: Record<PublishField, string> = {
     title: "",
     description: "",
@@ -78,14 +88,22 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     start: "",
     end: "",
   };
+  for (const name of Object.keys(values) as PublishField[]) {
+    const raw = form.get(name);
+    if (typeof raw === "string") {
+      values[name] = raw;
+    }
+  }
+  return values;
+}
+
+export function parsePublishForm(form: FormData): PublishFormResult {
+  const values = readPublishFormValues(form);
   const errors: Partial<Record<PublishField, PublishErrorCode>> = {};
 
   for (const name of Object.keys(values) as PublishField[]) {
-    const raw = fieldString(form, name);
-    if (raw === null || raw.trim() === "") {
+    if (values[name].trim() === "") {
       errors[name] = "required";
-    } else {
-      values[name] = raw;
     }
   }
 
@@ -94,22 +112,45 @@ export function parsePublishForm(form: FormData): PublishFormResult {
 
   // 控制字符在扣款前拒绝（#168 打回 2）：NUL 等进 Postgres 会 invalid
   // byte sequence 500——那时已经扣过款。判定用 trim 后的值（标题、描述
-  // 都按 trim 后入库，trim 掉的边缘空白不会进库）。
+  // 都按 trim 后入库，trim 掉的边缘空白不会进库）。长度同样按 trim 后
+  // 判定，与入库值一致；每个字段只报一个错误。
   if (errors.title === undefined && CONTROL_CHARS.test(title)) {
     errors.title = "invalidCharacters";
+  } else if (errors.title === undefined && title.length > MAX_TITLE_LENGTH) {
+    errors.title = "tooLong";
   }
   if (
     errors.description === undefined &&
     CONTROL_CHARS_KEEP_TAB_NEWLINE.test(description)
   ) {
     errors.description = "invalidCharacters";
+  } else if (
+    errors.description === undefined &&
+    description.length > MAX_DESCRIPTION_LENGTH
+  ) {
+    errors.description = "tooLong";
   }
 
   let price: number | null = null;
   if (errors.price === undefined) {
+    // 长度与控制字符检查用未 trim 的原值：一长串空白或首尾控制字符
+    //（"\t150"）不能因 trim 绕过（#170）。
+    const rawPrice = values.price;
+    if (
+      rawPrice.length > MAX_PRICE_INPUT_LENGTH ||
+      CONTROL_CHARS.test(rawPrice)
+    ) {
+      errors.price = "invalidPrice";
+    }
+  }
+  if (errors.price === undefined) {
     price = parseNzdToCents(values.price.trim());
     if (price === null) {
       errors.price = "invalidPrice";
+    } else if (price === 0) {
+      // 价格 0 只在表单层拦（Core 的 assertCents 允许 0，见 #170 决定）。
+      errors.price = "priceNotPositive";
+      price = null;
     } else if (price > MAX_JOB_PRICE_CENTS) {
       // 单张 Job 价格上限（#168 打回 1）：超限在解析层拒绝成字段错误，
       // Core 的 publishJob 用同一常量再挡一道（非表单调用方）。

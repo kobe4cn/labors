@@ -39,6 +39,10 @@ export default {
     "Online payment hasn't launched yet — you'll be able to post jobs with payment once it goes live.",
   "requester.postJob.error.required": "This field is required.",
   "requester.postJob.error.invalidPrice": "Enter a valid amount, e.g. 150 or 150.50.",
+  // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
+  "requester.postJob.error.tooLong": "This is too long.",
+  "requester.postJob.error.priceNotPositive":
+    "The job price must be more than NZ$0.",
   "requester.postJob.error.priceTooHigh":
     "Enter a job price of NZ$1,000,000 or less.",
   "requester.postJob.error.invalidCharacters":

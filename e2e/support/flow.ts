@@ -3,27 +3,106 @@
 // 账本 SECURED + FEE 两条），不直接写 jobs 表——列表页 / 详情页的
 // Service Fee 取账本里的 FEE 条目，绕过 publishJob 的单查不到费。发布页
 // 的 UI 发布要等在线支付网关（spec 里是 test.fixme），主链路的 Job 都从
-// 这里来。下一张子票在本文件里继续加推进函数。
-import type { Job } from "../../app/core/ports";
+// 这里来。#232 起本文件还代 Worker / Requester 推进 Assignment（Grab、
+// Check-in、提交 / 重交 Completion Evidence、验收、打回）：这些页面的
+// UI 由 #235 / #238 / #239 补，落地后这里的推进函数逐步退役。
+import type { Assignment, Job, LocalizedText } from "../../app/core/ports";
 
 import { marketplace } from "./db";
+
+/** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片（写法同 seed-demo）。 */
+const PLACEHOLDER_PNG = Uint8Array.from(
+  Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNoAAAAggCBd81ytgAAAABJRU5ErkJggg==",
+    "base64",
+  ),
+);
+
+/** 夹具里的完工说明 / 打回理由都存英文原文（用户内容保存原文，GLOSSARY）。 */
+const en = (text: string): LocalizedText => ({ text, lang: "en" });
 
 /**
  * 以 requesterId 发布主链路用的 Job：价格 NZ$120.00，Service Fee 按
  * e2eServiceFee（价格 10% 向下取整）是 NZ$12.00。时间窗 start 取明天、
  * end 再过 2 小时——publishJob 要求 start 不早于现在、不晚于 60 天后
- * （app/core/marketplace.ts 的 MAX_PUBLISH_LEAD_MS）。
+ * （app/core/marketplace.ts 的 MAX_PUBLISH_LEAD_MS）。title 默认第一张
+ * Job 的标题；Dispute 支线的第二张 Job 要换标题，否则列表页按标题断言
+ * 会命中两行。
  */
-export async function publishE2eJob(requesterId: string): Promise<Job> {
+export async function publishE2eJob(
+  requesterId: string,
+  title = "E2E main flow job",
+): Promise<Job> {
   const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
   return marketplace().publishJob({
     requesterId,
-    title: "E2E main flow job",
+    title,
     description: {
       text: "Job published by the e2e main-flow fixture.",
       lang: "en",
     },
     price: 12000,
     timeWindow: { start, end: new Date(start.getTime() + 2 * 60 * 60 * 1000) },
+  });
+}
+
+/** Worker 按一口价 Grab（先到先得）：Job open → Assignment grabbed。 */
+export function grab(workerId: string, jobId: string): Promise<Assignment> {
+  return marketplace().grab(workerId, jobId);
+}
+
+/** Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
+export function checkIn(
+  workerId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().checkIn(workerId, assignmentId, {
+    beforePhoto: PLACEHOLDER_PNG,
+  });
+}
+
+/** Grab 后紧接着 Check-in：不需要中间断言「Grabbed」的支线一步到位。 */
+export async function grabAndCheckIn(
+  workerId: string,
+  jobId: string,
+): Promise<Assignment> {
+  const assignment = await grab(workerId, jobId);
+  return checkIn(workerId, assignment.id);
+}
+
+/**
+ * Worker 提交（或 Rework 后重交）Completion Evidence：
+ * checkedIn / rejected → evidenceSubmitted。
+ */
+export function submitEvidence(
+  workerId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().submitCompletionEvidence(workerId, assignmentId, {
+    photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
+    note: en("All done, photos attached."),
+  });
+}
+
+/** Requester 确认验收：evidenceSubmitted → accepted。 */
+export function acceptAssignment(
+  requesterId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().accept(requesterId, assignmentId);
+}
+
+/**
+ * Requester 打回一次：evidenceSubmitted → rejected；已有一次打回时再打回
+ * 直接 → disputed（nextAfterRejection）。理由与照片走真实校验路径
+ * （validateRejection：理由非空且无控制字符、照片至少一张）。
+ */
+export function rejectOnce(
+  requesterId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().reject(requesterId, assignmentId, {
+    reason: en("Part of the job is not finished as described, please redo it."),
+    photos: [PLACEHOLDER_PNG],
   });
 }
