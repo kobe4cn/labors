@@ -29,3 +29,5 @@ blocker 都做完、轮到它时才拆票、写指引。提前写的指引指向
 - **Protected**（只在票必须改受保护路径时）：`path`, `dir/`（为什么必须改）。列出项目配置 `protectedPaths` 命中、本票确实要改的文件（相对仓库根，`/` 结尾表示该目录下所有文件，否则与 diff 里的文件完全相同，不能写正则）。这只是声明：票还要有写权限的人打 `sandcastle:allow-protected` 标签，列出的文件才不挡自动合并（在 PR 正文的 Protected paths 一节标出）；没标签时照旧留 PR，评论提示怎么确认。
 - **Watch out**: 不显眼的约束（隐私、权限、迁移）。
 ```
+
+票涉及登录、会话、权限门禁、跨站防护、凭证、支付、打款、账本或费用计算时，prep 给票打上 `sandcastle:human-merge` 标签（`gh issue edit <n> --add-label sandcastle:human-merge`；拆票时每张子票分别判断）。这类改动常写在普通页面路由里，`protectedPaths` 拦不住；带这个标签的票全部通过后也只留 PR，等人合并。
