@@ -6,6 +6,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalizePhone } from "../auth/otp";
+import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
 import { InMemoryRepository } from "../core/fakes";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import {
@@ -186,6 +187,27 @@ describe("parseGuaranteeAmount × 恶意输入用例集", () => {
     value,
   }) => {
     expect(() => parseGuaranteeAmount(value, CAP)).toThrow(GuaranteeAmountError);
+  });
+});
+
+describe("isEquipmentId × 恶意输入用例集", () => {
+  // Equipment 白名单（#378，GLOSSARY「Equipment」）：Worker 资料里的
+  // equipment 列表来自表单提交，只有四个预置 id 合法，其余一律 false。
+  it.each(allMaliciousStrings)("$label：一律返回 false", ({ value }) => {
+    expect(isEquipmentId(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isEquipmentId(value)).toBe(false);
+  });
+
+  it("白名单内的四个 id 返回 true；大小写不同、加了空白都不放行", () => {
+    for (const id of EQUIPMENT_IDS) {
+      expect(isEquipmentId(id)).toBe(true);
+    }
+    expect(isEquipmentId("CAR")).toBe(false);
+    expect(isEquipmentId(" car ")).toBe(false);
+    expect(isEquipmentId("car,van")).toBe(false);
   });
 });
 
