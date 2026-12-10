@@ -734,6 +734,51 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     });
   });
 
+  it("定位在精度上限与采集时间容差内的设备误差照收：原样规范化、不加标记（#240）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    const checkInFix = {
+      lat: -36.848461,
+      lng: 174.763331,
+      accuracyM: 99999.6,
+      // 设备时钟略快：超前但在 24h 容差内
+      capturedAt: new Date(NOW.getTime() + 23 * 60 * 60 * 1000),
+    };
+    const evidenceFix = {
+      lat: -41.28646,
+      lng: 174.77623,
+      accuracyM: 0,
+      // 定位偏旧（缓存的定位）：照收不拒
+      capturedAt: new Date("2000-01-01T00:00:00.000Z"),
+    };
+
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+      location: checkInFix,
+    });
+    expect(checkedIn.checkInLocation).toEqual({
+      lat: -36.8485,
+      lng: 174.7633,
+      accuracyM: 100000,
+      capturedAt: checkInFix.capturedAt,
+    });
+
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes"],
+        note: { text: "Fridge moved.", lang: "en" },
+        location: evidenceFix,
+      },
+    );
+    expect(submitted.evidence?.location).toEqual({
+      lat: -41.2865,
+      lng: 174.7762,
+      accuracyM: 0,
+      capturedAt: evidenceFix.capturedAt,
+    });
+  });
+
   it("不带定位照常 Check-in / 提交：checkInLocation 与 evidence.location 字段不存在（未提供定位）", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
 
@@ -781,6 +826,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       { label: "经度是数组", ...baseFix(), lng: [174.76] },
       { label: "采集时间是 Invalid Date", ...baseFix(), capturedAt: new Date("x") },
       { label: "采集时间是 ISO 字符串", ...baseFix(), capturedAt: "2026-12-08T08:00:00.000Z" },
+      { label: "精度 1e300 米（超上限，#240）", ...baseFix(), accuracyM: 1e300 },
+      {
+        label: "采集时间公元 275760 年（超容差，#240）",
+        ...baseFix(),
+        capturedAt: new Date(8.64e15),
+      },
     ];
     for (const { label: _label, ...location } of invalidLocations) {
       await expect(

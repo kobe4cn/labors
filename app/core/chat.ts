@@ -1,3 +1,4 @@
+import { canViewAssignment } from "./assignment-view";
 import type { Clock, LocalizedText, Notifier, Repository, User } from "./ports";
 
 /**
@@ -111,19 +112,6 @@ export function validateChatBody(input: unknown): string {
   return text;
 }
 
-/**
- * 可见性：该 Assignment 的双方和 Operator。不要用 commands.getAssignment
- * 判断（它对所有登录用户开放，#27 的 Watch out）：权限只在这里按
- * requesterId / workerId / role 判断。
- */
-function canView(user: User, assignment: { requesterId: string; workerId: string }): boolean {
-  return (
-    user.role === "operator" ||
-    user.id === assignment.requesterId ||
-    user.id === assignment.workerId
-  );
-}
-
 /** 发送只限双方：Operator 能看，不能发。 */
 function canSend(
   user: User,
@@ -188,7 +176,7 @@ export function createChat(deps: ChatDeps): Chat {
 
     async list(viewer, assignmentId) {
       const assignment = await repo.getAssignment(assignmentId);
-      if (assignment === undefined || !canView(viewer, assignment)) {
+      if (assignment === undefined || !canViewAssignment(viewer, assignment)) {
         throw new ChatAccessError();
       }
       return store.listByAssignment(assignmentId);

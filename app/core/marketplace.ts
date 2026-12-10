@@ -148,7 +148,8 @@ export interface Marketplace {
        * 浏览器定位（#165）：可选，拒绝授权或拿不到时不传（「未提供
        * 定位」）。字段是未校验的外部输入（浏览器 API 直通），由
        * normalizeGeoFix 在上传照片、推进状态前校验，非法即整单拒绝、
-       * 不产生副作用。
+       * 不产生副作用。精度上限 100000 米、采集时间不得晚于服务端
+       * 时间 24h 以上（#240）。
        */
       location?: unknown;
     },
@@ -493,7 +494,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const location =
         input.location === undefined
           ? undefined
-          : normalizeGeoFix(input.location);
+          : normalizeGeoFix(input.location, clock.now());
       // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
       const beforePhotoRef = await photos.put(input.beforePhoto);
       const next = await repo.transitionAssignment(
@@ -530,7 +531,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const location =
         input.location === undefined
           ? undefined
-          : normalizeGeoFix(input.location);
+          : normalizeGeoFix(input.location, clock.now());
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
         photoRefs.push(await photos.put(photo));

@@ -1,10 +1,11 @@
-// 按查看者裁剪 Assignment 定位（#167，#40 决定 2-A）：纯函数表驱动，
-// 覆盖五种查看者。被裁剪 = 剔除 checkInLocation 与 evidence.location
-// 两个键（不是赋 undefined），其余字段不变；可见时原样返回同一个对象。
+// 按查看者裁剪 Assignment 隐私数据（#167、#236；#40 决定 2-A、#49 决定
+// B1）：纯函数表驱动，覆盖五种查看者。被裁剪 = 剔除 beforePhotoRef、
+// checkInLocation、evidence 三个键（不是赋 undefined），rejections 置空，
+// 其余字段不变；可见时原样返回同一个对象。
 import { describe, expect, it } from "vitest";
 
 import type { Assignment, User, UserRole } from "./ports";
-import { assignmentViewFor } from "./assignment-view";
+import { assignmentViewFor, canViewAssignment } from "./assignment-view";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -62,7 +63,21 @@ function assignmentWithLocations(): Assignment {
   };
 }
 
-/** viewer × 期望：true = 原样拿到定位，false = 剔除两个定位键。 */
+/** 打回过一次、Worker 已重新交证的单：rejections 非空，验证置空。 */
+function assignmentWithRejection(): Assignment {
+  return {
+    ...assignmentWithLocations(),
+    rejections: [
+      {
+        reason: { text: "Photo is blurry.", lang: "en" },
+        photoRefs: ["rejection-photo-ref"],
+        rejectedAt: new Date(NOW.getTime() + 120_000),
+      },
+    ],
+  };
+}
+
+/** viewer × 期望：true = 原样拿到隐私字段，false = 剔除照片、定位、备注。 */
 const CASES: Array<{ viewerLabel: string; viewer: User; visible: boolean }> = [
   { viewerLabel: "Operator", viewer: OPERATOR, visible: true },
   { viewerLabel: "本单 Requester", viewer: REQUESTER, visible: true },
@@ -71,9 +86,22 @@ const CASES: Array<{ viewerLabel: string; viewer: User; visible: boolean }> = [
   { viewerLabel: "别的 Requester", viewer: OTHER_REQUESTER, visible: false },
 ];
 
+describe("canViewAssignment", () => {
+  // 「谁能看」只有这一份判断（#236）：assignmentViewFor 与 chat 都用它。
+  it.each(CASES)("$viewerLabel：$visible", ({ viewer, viewerLabel, visible }) => {
+    expect(
+      canViewAssignment(viewer, {
+        requesterId: "requester-1",
+        workerId: "worker-1",
+      }),
+      viewerLabel,
+    ).toBe(visible);
+  });
+});
+
 describe("assignmentViewFor", () => {
   it.each(CASES)(
-    "$viewerLabel：$visible ? 原样返回 : 剔除定位键",
+    "$viewerLabel：$visible ? 原样返回 : 剔除照片、定位、备注",
     ({ viewer, viewerLabel, visible }) => {
       const assignment = assignmentWithLocations();
       const view = assignmentViewFor(viewer, assignment);
@@ -81,13 +109,15 @@ describe("assignmentViewFor", () => {
       if (visible) {
         // 可见时原样返回同一个对象。
         expect(view, viewerLabel).toBe(assignment);
+        expect(view.beforePhotoRef, viewerLabel).toBe("before-photo-ref");
         expect(view.checkInLocation, viewerLabel).toEqual(CHECK_IN_FIX);
         expect(view.evidence?.location, viewerLabel).toEqual(EVIDENCE_FIX);
       } else {
-        // 安全检查：拿掉裁剪这两条就红（删键，不是赋 undefined）。
+        // 安全检查：拿掉裁剪这几条就红（删键，不是赋 undefined）。
+        expect(view, viewerLabel).not.toHaveProperty("beforePhotoRef");
         expect(view, viewerLabel).not.toHaveProperty("checkInLocation");
-        expect(view.evidence, viewerLabel).not.toHaveProperty("location");
-        // 其余字段不变。
+        expect(view, viewerLabel).not.toHaveProperty("evidence");
+        // 其余字段不变；打回记录对非当事人置空。
         expect(view, viewerLabel).toEqual({
           id: "assignment-1",
           jobId: "job-1",
@@ -96,12 +126,6 @@ describe("assignmentViewFor", () => {
           status: "evidenceSubmitted",
           grabbedAt: NOW,
           checkedInAt: NOW,
-          beforePhotoRef: "before-photo-ref",
-          evidence: {
-            photoRefs: ["after-photo-ref"],
-            note: { text: "Fridge moved.", lang: "en" },
-            submittedAt: NOW,
-          },
           variations: [],
           rejections: [],
         });
@@ -109,12 +133,24 @@ describe("assignmentViewFor", () => {
     },
   );
 
-  it("不改入参：裁剪后原 Assignment 的定位字段都还在", () => {
-    const assignment = assignmentWithLocations();
+  it("不改入参：裁剪后原 Assignment 的隐私字段都还在", () => {
+    const assignment = assignmentWithRejection();
     assignmentViewFor(OTHER_WORKER, assignment);
 
+    expect(assignment.beforePhotoRef).toBe("before-photo-ref");
     expect(assignment.checkInLocation).toEqual(CHECK_IN_FIX);
     expect(assignment.evidence?.location).toEqual(EVIDENCE_FIX);
+    expect(assignment.rejections).toHaveLength(1);
+  });
+
+  it("打过回的单：非当事人拿到空 rejections，evidence 与照片也一并裁掉", () => {
+    const view = assignmentViewFor(OTHER_WORKER, assignmentWithRejection());
+
+    // 安全检查：拿掉「rejections 置空 + evidence 删除」就红。
+    expect(view.rejections).toEqual([]);
+    expect(view).not.toHaveProperty("evidence");
+    expect(view).not.toHaveProperty("beforePhotoRef");
+    expect(view.status).toBe("evidenceSubmitted");
   });
 
   it("只 Check-in 还没交证（无 evidence）也能裁剪：没有 checkInLocation，也不多出 evidence 键", () => {

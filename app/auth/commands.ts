@@ -10,8 +10,8 @@
 //   权限都能调（ADR 0006，operator_permission 列见 #216）；getJob /
 //   listOpenJobs / getAssignment 所有登录用户都可调，其中 getJob /
 //   listOpenJobs 返回的地址按查看者裁剪（#164：Grab 前只给 Suburb 和
-//   城市，见 app/core/job-view.ts），getAssignment 按查看者裁剪定位
-//   （#167，见 app/core/assignment-view.ts）。
+//   城市，见 app/core/job-view.ts），getAssignment 按查看者裁剪定位、
+//   照片与备注（#167、#236，见 app/core/assignment-view.ts）。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
 import { data } from "react-router";
@@ -61,8 +61,8 @@ export interface Commands {
   getLedger(): Promise<LedgerEntry[]>;
   /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
-   * （#164），getAssignment 按查看者裁剪定位（#167，见
-   * app/core/assignment-view.ts）。
+   * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
+   * 见 app/core/assignment-view.ts）。
    */
   getJob(id: string): Promise<Job | undefined>;
   listOpenJobs(): Promise<Job[]>;
