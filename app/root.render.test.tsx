@@ -161,12 +161,87 @@ describe("ErrorBoundary：zh-CN 文案", () => {
   });
 });
 
+describe("ErrorBoundary：错误页标题用 h1 并设置页面标题（#221）", () => {
+  // 四类 × 中英文：标题文字在 <h1> 里（类名 font-semibold 不变），页面标题
+  // 「<错误标题> · Labors」。renderToStaticMarkup 不做提升，<title> 原地
+  // 序列化（真机 SSR 由 React 19 提升到 <head>）；撇号转义成 &#x27;。
+  it.each([
+    {
+      kind: "403（en）",
+      error: new UNSAFE_ErrorResponseImpl(403, "", null),
+      lang: "en" as Lang,
+      heading: "You don&#x27;t have access to this page",
+      status: "403",
+    },
+    {
+      kind: "403（zh-CN）",
+      error: new UNSAFE_ErrorResponseImpl(403, "", null),
+      lang: "zh-CN" as Lang,
+      heading: "没有权限访问这个页面",
+      status: "403",
+    },
+    {
+      kind: "404（en）",
+      error: new UNSAFE_ErrorResponseImpl(404, "", null),
+      lang: "en" as Lang,
+      heading: "Page not found",
+      status: "404",
+    },
+    {
+      kind: "404（zh-CN）",
+      error: new UNSAFE_ErrorResponseImpl(404, "", null),
+      lang: "zh-CN" as Lang,
+      heading: "页面不存在",
+      status: "404",
+    },
+    {
+      kind: "405 归 4xx（en）",
+      error: new UNSAFE_ErrorResponseImpl(405, "", null),
+      lang: "en" as Lang,
+      heading: "Can&#x27;t process this request",
+      status: "405",
+    },
+    {
+      kind: "405 归 4xx（zh-CN）",
+      error: new UNSAFE_ErrorResponseImpl(405, "", null),
+      lang: "zh-CN" as Lang,
+      heading: "无法处理这个请求",
+      status: "405",
+    },
+    {
+      kind: "500（en）",
+      error: new UNSAFE_ErrorResponseImpl(500, "", null),
+      lang: "en" as Lang,
+      heading: "Something went wrong",
+      status: "500",
+    },
+    {
+      kind: "500（zh-CN）",
+      error: new Error("boom"),
+      lang: "zh-CN" as Lang,
+      heading: "出错了",
+      status: "500",
+    },
+  ])(
+    "$kind：标题在 h1 里、页面标题「<错误标题> · Labors」",
+    ({ error, lang, heading, status }) => {
+      const html = renderBoundary(error, lang);
+
+      expect(html).toMatch(new RegExp(`<h1[^>]*>${heading}</h1>`));
+      expect(html).toContain(`<title>${heading} · Labors</title>`);
+      // 状态码那行保持 <p>，不变成第二个标题。
+      expect(html).toMatch(new RegExp(`<p[^>]*>${status}</p>`));
+    },
+  );
+});
+
 describe("ErrorBoundary：root loader 数据取不到时回落英文", () => {
-  it("没有 root loaderData 的 404 显示英文文案", () => {
+  it("没有 root loaderData 的 404 显示英文文案与英文页面标题", () => {
     const html = renderBoundary(new UNSAFE_ErrorResponseImpl(404, "", null));
 
     expect(html).toContain("Page not found");
     expect(html).not.toContain("页面不存在");
+    expect(html).toContain("<title>Page not found · Labors</title>");
   });
 
   it("root loader 失败时 403 的回首页链接回落 /", () => {

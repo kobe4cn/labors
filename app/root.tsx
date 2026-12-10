@@ -174,11 +174,15 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
 
   return (
     <main className="flex flex-1 flex-col items-center justify-center gap-2 px-4 py-8">
+      {/* 页面标题（#221）：React 19 会把 <title> 提升到 <head>。root 不导出
+          meta——action 抛错时拿不到 loaderData，直接渲染 <title> 更可靠。 */}
+      <title>{`${t(lang, title)} · Labors`}</title>
       <p className="text-sm font-semibold tracking-wide text-muted-foreground tabular-nums">
         {status}
       </p>
       <EmptyState
         icon={<Icon size={24} />}
+        titleAs="h1"
         title={t(lang, title)}
         description={t(lang, body)}
         action={
