@@ -1,6 +1,7 @@
 // /operator/categories 与 /operator 的 loader 契约（#179）：未登录 302 到
-// /login?redirectTo=<原路径>，Requester / Worker 403，Operator 放行且返回
-// 全部 15 个预置 Category（含停用，按 sortOrder 升序），展示串在服务端拼好。
+// /login?redirectTo=<原路径>，Requester / Worker 403（页面与 .data 请求都
+// 挡，#339），Operator 放行且返回全部 15 个预置 Category（含停用，按
+// sortOrder 升序），展示串在服务端拼好。
 // repository.server 换成内存 fake（写法同 app/routes/requester.jobs.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -30,9 +31,10 @@ async function loadRoutes() {
 
 function getCategoriesLoaderArgs(
   headers: Record<string, string> = {},
+  url = "http://x/operator/categories",
 ): Route.LoaderArgs {
   return {
-    request: new Request("http://x/operator/categories", { headers }),
+    request: new Request(url, { headers }),
     params: {},
     context: {},
   } as Route.LoaderArgs;
@@ -109,6 +111,35 @@ describe("/operator/categories loader：权限门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
+  it("Worker / Requester 用 .data 请求：同样 403", async () => {
+    const { operatorCategories, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const caught = await catchThrown(() =>
+        operatorCategories.loader(
+          getCategoriesLoaderArgs(
+            { Cookie: cookie },
+            "http://x/operator/categories.data",
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
   });
 });
 
