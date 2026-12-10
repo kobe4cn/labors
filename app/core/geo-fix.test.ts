@@ -77,6 +77,10 @@ describe("normalizeGeoFix 的取值范围与规范化", () => {
       label: "采集时间 2000 年（偏旧照收，#240）",
       overrides: { capturedAt: new Date("2000-01-01T00:00:00.000Z") },
     },
+    {
+      label: "采集时间 1970-01-01（下界，#241 评审）",
+      overrides: { capturedAt: new Date(0) },
+    },
   ])("$label：接受", ({ overrides }) => {
     expect(() => normalizeGeoFix(validFix(overrides), NOW)).not.toThrow();
   });
@@ -87,6 +91,7 @@ describe("normalizeGeoFix 的取值范围与规范化", () => {
     { label: "经度 180.00001（超上界）", pattern: /^location\.lng/, overrides: { lng: 180.00001 } },
     { label: "经度 -180.00001（超下界）", pattern: /^location\.lng/, overrides: { lng: -180.00001 } },
     { label: "精度 -0.1 米（负数）", pattern: /^location\.accuracyM/, overrides: { accuracyM: -0.1 } },
+    { label: "精度 100000.4 米（超上限，四舍五入会回到上限内也拒，#241 评审）", pattern: /^location\.accuracyM/, overrides: { accuracyM: 100000.4 } },
     { label: "精度 100000.5 米（超上限，#240）", pattern: /^location\.accuracyM/, overrides: { accuracyM: 100000.5 } },
     {
       label: "精度 1e300 米（超上限，integer 落库会溢出，#240）",
@@ -102,6 +107,11 @@ describe("normalizeGeoFix 的取值范围与规范化", () => {
       label: "采集时间公元 275760 年（超容差，#240）",
       pattern: /^location\.capturedAt/,
       overrides: { capturedAt: new Date(8.64e15) },
+    },
+    {
+      label: "采集时间公元前 271821 年（早于 1970，超出 timestamptz 下界，#241 评审）",
+      pattern: /^location\.capturedAt/,
+      overrides: { capturedAt: new Date(-8.64e15) },
     },
   ])("$label：拒绝", ({ overrides, pattern }) => {
     expect(() => normalizeGeoFix(validFix(overrides), NOW)).toThrow(pattern);

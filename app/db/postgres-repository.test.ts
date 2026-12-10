@@ -557,6 +557,104 @@ describePg("PostgresRepository 打回存储（迁移兼容）", () => {
   });
 });
 
+// #241 定位列：迁移只新增 8 个可空列，迁移前的存量 Assignment 读回不受影响。
+describePg("PostgresRepository 定位列存储（迁移兼容）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移前的存量 Assignment（不写定位列，evidence jsonb 里也没有定位）读回没有 checkInLocation，evidence 上没有 location", async () => {
+    // 模拟迁移前的存量行：INSERT 不带 8 个新列（全 NULL），evidence 是
+    // 打迁出 evidenceToJson 的形状（location 已剥掉）。
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, checked_in_at, before_photo_ref, evidence, variations, rejections)
+       VALUES ('legacy-geo', 'job-legacy', 'worker-1', 'requester-1', 'evidenceSubmitted', $1, $1, 'photo-before-1',
+               $2::jsonb, '[]'::jsonb, '[]'::jsonb)`,
+      [
+        GRAB_AT,
+        JSON.stringify({
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: GRAB_AT.toISOString(),
+        }),
+      ],
+    );
+    const assignment = await repo.getAssignment("legacy-geo");
+    expect(assignment).toEqual({
+      id: "legacy-geo",
+      jobId: "job-legacy",
+      workerId: "worker-1",
+      requesterId: "requester-1",
+      status: "evidenceSubmitted",
+      grabbedAt: GRAB_AT,
+      checkedInAt: GRAB_AT,
+      beforePhotoRef: "photo-before-1",
+      evidence: {
+        photoRefs: ["photo-1"],
+        note: { text: "all done", lang: "en" },
+        submittedAt: GRAB_AT,
+      },
+      variations: [],
+      rejections: [],
+    });
+    // 「未提供定位」就是没有键：不是值为 undefined 的键
+    expect(assignment).not.toHaveProperty("checkInLocation");
+    expect(assignment?.evidence).not.toHaveProperty("location");
+  });
+
+  it("新列形状：8 个定位列都可空，经纬度 double precision、精度 integer、采集时间 timestamptz", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, data_type, is_nullable
+       FROM information_schema.columns
+       WHERE table_name = 'assignments'
+         AND column_name IN ('check_in_lat', 'check_in_lng', 'check_in_accuracy_m', 'check_in_located_at',
+                             'evidence_lat', 'evidence_lng', 'evidence_accuracy_m', 'evidence_located_at')`,
+    );
+    const byName = new Map(result.rows.map((row) => [row.column_name, row]));
+    expect(result.rows).toHaveLength(8);
+    for (const column of [
+      "check_in_lat",
+      "check_in_lng",
+      "evidence_lat",
+      "evidence_lng",
+    ]) {
+      expect(byName.get(column)).toMatchObject({
+        data_type: "double precision",
+        is_nullable: "YES",
+      });
+    }
+    for (const column of ["check_in_accuracy_m", "evidence_accuracy_m"]) {
+      expect(byName.get(column)).toMatchObject({
+        data_type: "integer",
+        is_nullable: "YES",
+      });
+    }
+    for (const column of ["check_in_located_at", "evidence_located_at"]) {
+      expect(byName.get(column)).toMatchObject({
+        data_type: "timestamp with time zone",
+        is_nullable: "YES",
+      });
+    }
+  });
+});
+
 // seed 的 PostgreSQL 契约（#91 建，#129 从 seed.test.ts 挪进来）。
 // afterEach 解掉 NODE_ENV stub，否则后面的块会在 production 下跑。
 describePg("seed（PostgreSQL）", () => {
