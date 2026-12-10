@@ -3,24 +3,31 @@
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId / publishedBy 也会被覆盖），不信任表单。
 // - 角色映射：requester → publishJob（可选以 Organization 名义）/ accept /
-//   reject（可选以 Organization 名义）/ registerOrganization /
-//   addOrganizationMember / removeOrganizationMember /
-//   listOrganizationJobs（Organization 名下的全部 Job）；worker → grab /
-//   checkIn / submitCompletionEvidence / raiseDispute；operator →
-//   advanceToNow；财务 Operator（operatorPermission = "finance"）→
-//   runPayout / listPayouts / getLedger——这三个资金命令只有财务权限能调，
-//   普通运营（含未设权限）和其他角色一律 403，advanceToNow 两种 Operator
-//   权限都能调（ADR 0006，operator_permission 列见 #216）；getJob /
-//   listOpenJobs / getAssignment 所有登录用户都可调，其中 getJob /
-//   listOpenJobs 返回的地址按查看者裁剪（#164：Grab 前只给 Suburb 和
-//   城市，见 app/core/job-view.ts），getAssignment 按查看者裁剪定位、
-//   照片与备注（#167、#236，见 app/core/assignment-view.ts）。
+//   reject（可选以 Organization 名义）/ raiseWarrantyClaim（可选以
+//   Organization 名义）/ confirmWarrantyRepair（可选以 Organization 名义）/
+//   registerOrganization / addOrganizationMember /
+//   removeOrganizationMember / listOrganizationJobs（Organization 名下的
+//   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
+//   raiseDispute / acceptWarrantyClaim / refuseWarrantyClaim /
+//   submitWarrantyRepair；operator → advanceToNow；财务 Operator
+//   （operatorPermission = "finance"）→ runPayout / listPayouts /
+//   getLedger——这三个资金命令只有财务权限能调，普通运营（含未设权限）
+//   和其他角色一律 403，advanceToNow 两种 Operator 权限都能调
+//   （ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
+//   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
+//   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
+//   app/core/job-view.ts），getAssignment 按查看者裁剪定位、照片与备注
+//   （#167、#236，见 app/core/assignment-view.ts）。
 // - 以 Organization 名义发布 / 验收 / 打回（#250，ADR 0007）：调用方传
 //   onBehalfOf: orgId，命令层校验 id 形状并实时查成员关系（每次查库，
 //   不缓存——被移除的 Member 立即被拒），实际 requesterId 是 orgId、
 //   publishedBy 是会话用户。commandsFor 的第三个参数 organizations 不传
 //   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
 //   命令同样 403。
+// - Warranty Claim 的五个命令（#356）同样走第四个参数 warrantyClaims
+//   （服务端从 getServerWarrantyClaims() 拿）：不传时一律 403；core 抛的
+//   错（WarrantyClaimAccessError、描述校验错）照 raiseDispute 的先例
+//   原样抛出，不在这层转 403——Assignment / Claim 级的当事人判断在 core。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
@@ -43,6 +50,7 @@ import {
 import type {
   Assignment,
   Job,
+  LocalizedText,
   Organization,
   OrganizationMember,
   Payout,
@@ -50,6 +58,10 @@ import type {
   UserRole,
 } from "../core/ports";
 import { OrganizationMemberExistsError } from "../core/ports";
+import type {
+  WarrantyClaim,
+  WarrantyClaims,
+} from "../core/warranty-claim";
 import type { RequesterJobRow } from "../requester/job-rows";
 
 /**
@@ -98,6 +110,27 @@ export interface Commands {
    * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
    */
   raiseDispute(assignmentId: string): Promise<Assignment>;
+  /**
+   * Requester 在质保期内对自己 Job 的 accepted Assignment 提出 Warranty
+   * Claim（#356）；onBehalfOf 时以 Organization 名义（Claim 存的
+   * requesterId 是 orgId，ADR 0007）。
+   */
+  raiseWarrantyClaim(
+    assignmentId: string,
+    description: LocalizedText,
+    opts?: OnBehalfOfOpts,
+  ): Promise<WarrantyClaim>;
+  /** Requester 确认返修完成：repairSubmitted → closed（#356）。 */
+  confirmWarrantyRepair(
+    claimId: string,
+    opts?: OnBehalfOfOpts,
+  ): Promise<WarrantyClaim>;
+  /** Worker 接受 Warranty Claim：open → accepted（#356）。 */
+  acceptWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
+  /** Worker 拒绝 Warranty Claim：open → refused（#356）。 */
+  refuseWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
+  /** Worker 提交返修：accepted → repairSubmitted（#356）。 */
+  submitWarrantyRepair(claimId: string): Promise<WarrantyClaim>;
   /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
   registerOrganization(input: OrganizationRegisterInput): Promise<Organization>;
   /** 管理员按手机号把已注册的 requester 直接加为 Member。 */
@@ -163,11 +196,13 @@ function organizationErrorResponse(error: unknown): unknown {
 }
 
 /** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
- * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）。 */
+ * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）；
+ * warrantyClaims 未接时（#356）Claim 的五个命令同样一律 403。 */
 export function commandsFor(
   user: User,
   marketplace: Marketplace,
   organizations?: Organizations,
+  warrantyClaims?: WarrantyClaims,
 ): Commands {
   function denyIfNot(...roles: UserRole[]): void {
     if (!roles.includes(user.role)) {
@@ -190,6 +225,14 @@ export function commandsFor(
       throw data(null, { status: 403 });
     }
     return organizations;
+  }
+
+  /** WarrantyClaims 没接进门面时，Claim 的五个命令一律 403（#356）。 */
+  function denyIfNoWarrantyClaims(): WarrantyClaims {
+    if (warrantyClaims === undefined) {
+      throw data(null, { status: 403 });
+    }
+    return warrantyClaims;
   }
 
   /**
@@ -258,6 +301,33 @@ export function commandsFor(
     async raiseDispute(assignmentId) {
       denyIfNot("worker");
       return marketplace.raiseDispute(user.id, assignmentId);
+    },
+    async raiseWarrantyClaim(assignmentId, description, opts) {
+      denyIfNot("requester");
+      return denyIfNoWarrantyClaims().raise(
+        await requesterIdFor(opts),
+        assignmentId,
+        description,
+      );
+    },
+    async confirmWarrantyRepair(claimId, opts) {
+      denyIfNot("requester");
+      return denyIfNoWarrantyClaims().confirm(
+        await requesterIdFor(opts),
+        claimId,
+      );
+    },
+    async acceptWarrantyClaim(claimId) {
+      denyIfNot("worker");
+      return denyIfNoWarrantyClaims().accept(user.id, claimId);
+    },
+    async refuseWarrantyClaim(claimId) {
+      denyIfNot("worker");
+      return denyIfNoWarrantyClaims().refuse(user.id, claimId);
+    },
+    async submitWarrantyRepair(claimId) {
+      denyIfNot("worker");
+      return denyIfNoWarrantyClaims().submitRepair(user.id, claimId);
     },
     async runPayout() {
       denyIfNotFinance();

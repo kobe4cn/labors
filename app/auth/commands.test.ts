@@ -17,6 +17,10 @@ import {
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import { createOrganizations } from "../core/organization";
 import type { User, UserRole } from "../core/ports";
+import {
+  createWarrantyClaims,
+  InMemoryWarrantyClaimStore,
+} from "../core/warranty-claim";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -36,7 +40,13 @@ function setup() {
   });
   // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
   const organizations = createOrganizations({ repo, clock });
-  return { repo, marketplace, payments, organizations };
+  // #356：第四个参数（WarrantyClaims）同样按用例决定传不传。
+  const warrantyClaims = createWarrantyClaims({
+    clock,
+    repo,
+    store: new InMemoryWarrantyClaimStore(),
+  });
+  return { repo, clock, marketplace, payments, organizations, warrantyClaims };
 }
 
 // 会话里的三个用户；id 与 npm run db:seed 的种子账号一致。
@@ -88,6 +98,9 @@ const ADDRESS = {
   city: "Auckland",
   postcode: "1062",
 };
+
+/** Claim 说明样例：形状照 app/core/warranty-claim.test.ts 的 DESCRIPTION。 */
+const CLAIM_DESCRIPTION = { text: "Tap is leaking again.", lang: "en" };
 
 /** 「别的 Worker」「别的 Requester」：与种子账号同角色、不同 id。 */
 function commandsAs(
@@ -187,15 +200,48 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) =>
       c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
   },
+  {
+    command: "raiseWarrantyClaim",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.raiseWarrantyClaim("assignment-1", { text: "Leaking again.", lang: "en" }),
+  },
+  {
+    command: "confirmWarrantyRepair",
+    roles: ["worker", "operator"],
+    call: (c) => c.confirmWarrantyRepair("claim-1"),
+  },
+  {
+    command: "acceptWarrantyClaim",
+    roles: ["requester", "operator"],
+    call: (c) => c.acceptWarrantyClaim("claim-1"),
+  },
+  {
+    command: "refuseWarrantyClaim",
+    roles: ["requester", "operator"],
+    call: (c) => c.refuseWarrantyClaim("claim-1"),
+  },
+  {
+    command: "submitWarrantyRepair",
+    roles: ["requester", "operator"],
+    call: (c) => c.submitWarrantyRepair("claim-1"),
+  },
 ];
 
 describe("命令门面的角色收口", () => {
   it("角色 × 命令逐格断言：不属该角色的命令一律 403", async () => {
-    const { marketplace } = setup();
+    const { marketplace, warrantyClaims } = setup();
 
     for (const { command, roles, call } of FORBIDDEN_CELLS) {
       for (const role of roles) {
-        const commands = commandsFor(USERS[role], marketplace);
+        // 门面带全四个参数：让 403 只能来自角色检查（denyIfNot 在最前，
+        // 拿掉它调用会进 core / 下层抛非 403，这条测试才守得住）。
+        const commands = commandsFor(
+          USERS[role],
+          marketplace,
+          undefined,
+          warrantyClaims,
+        );
         await expectForbidden(
           `${role} 调 ${command} 应被拒`,
           () => call(commands),
@@ -646,6 +692,153 @@ describe("命令门面的角色收口", () => {
   });
 });
 
+describe("Warranty Claim 命令（#356）", () => {
+  /**
+   * 把一个 Job 从发布推进到 Acceptance（质保阶段的起点），返回 accepted
+   * Assignment。写法照 app/core/warranty-claim.test.ts 的 acceptOne：
+   * categoryId 用 general-repair（30 天质保），时钟不推进（NOW 在期内）。
+   */
+  async function acceptOne(marketplace: Marketplace) {
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+    });
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    return marketplace.accept("requester-1", assignment.id);
+  }
+
+  it("当事人全程走门面：Requester 提出 Claim、确认返修，Worker 接受、提交返修", async () => {
+    const { marketplace, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    expect(raised.status).toBe("open");
+    expect(raised.assignmentId).toBe(assignment.id);
+    expect(raised.requesterId).toBe("requester-1");
+    // workerId 从 Assignment 复制：返修只找原 Worker。
+    expect(raised.workerId).toBe("worker-1");
+    expect(raised.raisedAt).toEqual(NOW);
+
+    const accepted = await worker.acceptWarrantyClaim(raised.id);
+    expect(accepted.status).toBe("accepted");
+    const submitted = await worker.submitWarrantyRepair(raised.id);
+    expect(submitted.status).toBe("repairSubmitted");
+    const closed = await requester.confirmWarrantyRepair(raised.id);
+    expect(closed.status).toBe("closed");
+    expect(closed.closedAt).toEqual(NOW);
+  });
+
+  it("Worker 拒绝 Claim：open → refused，回应时间落在 refused 上", async () => {
+    const { marketplace, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+
+    const refused = await worker.refuseWarrantyClaim(raised.id);
+
+    expect(refused.status).toBe("refused");
+    expect(refused.respondedAt).toEqual(NOW);
+  });
+
+  it("非当事人的同角色用户走 Core 抛错（Assignment / Claim 级权限），不是 403", async () => {
+    const { marketplace, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const otherRequester = commandsFor(
+      { ...USERS.requester, id: "requester-2" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const otherWorker = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+
+    // Assignment 级：角色对、但不是该 Assignment 的 Requester。
+    await expect(
+      otherRequester.raiseWarrantyClaim(assignment.id, CLAIM_DESCRIPTION),
+    ).rejects.toThrow(/not available for this user/);
+
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    // Claim 级：不是这张 Claim 的当事人（别的 Worker / 别的 Requester）。
+    await expect(otherWorker.acceptWarrantyClaim(raised.id)).rejects.toThrow(
+      /not available for this user/,
+    );
+    await expect(
+      otherRequester.confirmWarrantyRepair(raised.id),
+    ).rejects.toThrow(/not available for this user/);
+  });
+
+  it("未接 WarrantyClaims 的三参 commandsFor，五个 Claim 命令一律 403（对应两参调用的先例）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+
+    await expectForbidden("三参调用发起 Claim", () =>
+      requester.raiseWarrantyClaim("assignment-1", CLAIM_DESCRIPTION),
+    );
+    await expectForbidden("三参调用确认返修", () =>
+      requester.confirmWarrantyRepair("claim-1"),
+    );
+    await expectForbidden("三参调用接受 Claim", () =>
+      worker.acceptWarrantyClaim("claim-1"),
+    );
+    await expectForbidden("三参调用拒绝 Claim", () =>
+      worker.refuseWarrantyClaim("claim-1"),
+    );
+    await expectForbidden("三参调用提交返修", () =>
+      worker.submitWarrantyRepair("claim-1"),
+    );
+  });
+});
+
 describe("Organization：以组织名义发布、验收、打回与 Job 列表（#250、#186）", () => {
   /** Worker 从 Grab 走到交证，返回 evidenceSubmitted 的 Assignment。 */
   async function submitEvidence(marketplace: Marketplace, jobId: string) {
@@ -661,8 +854,14 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
 
   /** 注册一个组织（A = requester-1 是管理员），把 B 建为用户并加为 Member。 */
   async function orgWithMemberB() {
-    const { repo, marketplace, payments, organizations } = setup();
-    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const { repo, marketplace, payments, organizations, warrantyClaims } =
+      setup();
+    const a = commandsFor(
+      USERS.requester,
+      marketplace,
+      organizations,
+      warrantyClaims,
+    );
     const userB = await repo.createUser({
       id: "requester-2",
       phone: "+64210000011",
@@ -673,8 +872,18 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       nzbn: "1234567890123",
     });
     await a.addOrganizationMember(org.id, userB.phone);
-    const b = commandsFor(userB, marketplace, organizations);
-    return { repo, marketplace, payments, organizations, a, b, userB, org };
+    const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
+    return {
+      repo,
+      marketplace,
+      payments,
+      organizations,
+      warrantyClaims,
+      a,
+      b,
+      userB,
+      org,
+    };
   }
 
   it("B 以 Organization 名义发布：requesterId 是 orgId、publishedBy 是 B，扣款和账本账户都在 Organization 上；夹带的 requesterId / publishedBy 被覆盖；管理员 A 能验收、也能打回 B 发布的单（AC1、AC2）", async () => {
@@ -978,5 +1187,79 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("非法 orgId 列组织的 Job 列表", () =>
       a.listOrganizationJobs("a\u0000b"),
     );
+  });
+
+  it("以 Organization 名义发起和确认 Claim（#356）：requesterId 是 orgId；被移除的 Member、非 Member 一律 403 且不落库；不带 onBehalfOf 确认走 Core 抛错", async () => {
+    const { repo, marketplace, warrantyClaims, a, b, userB, org } =
+      await orgWithMemberB();
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    await a.accept(assignment.id, { onBehalfOf: org.id });
+
+    // Member B 以组织名义发起：Claim 存的 requesterId 是 orgId（ADR 0007）。
+    const raised = await b.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+      { onBehalfOf: org.id },
+    );
+    expect(raised.requesterId).toBe(org.id);
+    expect(raised.workerId).toBe("worker-1");
+    expect(raised.status).toBe("open");
+
+    await worker.acceptWarrantyClaim(raised.id);
+    await worker.submitWarrantyRepair(raised.id);
+    // 别的 Member（管理员 A，不是发起者）以组织名义确认：成员关系实时查。
+    const closed = await a.confirmWarrantyRepair(raised.id, {
+      onBehalfOf: org.id,
+    });
+    expect(closed.status).toBe("closed");
+
+    // 第二单：B 被移除后再以组织名义发起 → 403。
+    const job2 = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment2 = await submitEvidence(marketplace, job2.id);
+    await a.accept(assignment2.id, { onBehalfOf: org.id });
+    await a.removeOrganizationMember(org.id, userB.id);
+    await expectForbidden("被移除的 B 以 org 名义发起 Claim", () =>
+      b.raiseWarrantyClaim(assignment2.id, CLAIM_DESCRIPTION, {
+        onBehalfOf: org.id,
+      }),
+    );
+
+    // 不是 Member 的 requester 带 onBehalfOf → 403。
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace, undefined, warrantyClaims);
+    await expectForbidden("非 Member 以 org 名义发起 Claim", () =>
+      c.raiseWarrantyClaim(assignment2.id, CLAIM_DESCRIPTION, {
+        onBehalfOf: org.id,
+      }),
+    );
+    // 被拒的调用没有留 Claim：组织单还能由 A 再发起。
+    const raised2 = await a.raiseWarrantyClaim(
+      assignment2.id,
+      CLAIM_DESCRIPTION,
+      { onBehalfOf: org.id },
+    );
+
+    // 组织单的 Claim 存的 requesterId 是 orgId：A 不带 onBehalfOf 确认时
+    // 拿本人 id 去 core 比较，走 WarrantyClaimAccessError（不是 403），
+    // 这是预期行为（Watch out）。
+    await worker.acceptWarrantyClaim(raised2.id);
+    await worker.submitWarrantyRepair(raised2.id);
+    await expect(a.confirmWarrantyRepair(raised2.id)).rejects.toThrow(
+      /not available for this user/,
+    );
+    await expect(
+      a.confirmWarrantyRepair(raised2.id, { onBehalfOf: org.id }),
+    ).resolves.toMatchObject({ status: "closed" });
   });
 });

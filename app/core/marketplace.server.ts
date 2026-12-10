@@ -1,17 +1,25 @@
 // 服务端 Marketplace 组装（#168）：页面 action 统一从这里拿 Marketplace。
 // 依赖全部来自注入的 ports（ADR 0005）：时钟读系统时间、Repository 与照片
 // 存储用各自的服务端单例、通知 / 翻译 / 短信用 fake（真实渠道未接），
-// Service Fee 按 Job 的 Category 快照费率算。
+// Service Fee 按 Job 的 Category 快照费率算。#356：Warranty Claim 的
+// Postgres store 与 5 个工作日超时规则也在这里接线。
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
-// app/db/repository.server.ts）。
+// app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
 import { ConsoleSmsSender } from "../auth/otp.server";
-import { getServerRepository } from "../db/repository.server";
+import { PostgresWarrantyClaimStore } from "../db/postgres-warranty-claim-store";
+import { getServerPool, getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { PaymentGateway } from "./ports";
 import { FakeNotifier, FakePaymentGateway, FakeTranslator } from "./fakes";
 import { createMarketplace, type Marketplace } from "./marketplace";
+import {
+  createWarrantyClaims,
+  warrantyClaimTimeoutRule,
+  type WarrantyClaims,
+  type WarrantyClaimStore,
+} from "./warranty-claim";
 
 /**
  * 生产环境的支付网关是惰性的（#235，#49 人的决定 A1）：组装 Marketplace
@@ -31,6 +39,23 @@ function serverPaymentGateway(): PaymentGateway {
   return new FakePaymentGateway();
 }
 
+/** marketplace 与 warrantyClaims 共用同一份时钟（读系统时间）。 */
+const serverClock = { now: () => new Date() };
+
+let claimStoreSingleton: WarrantyClaimStore | undefined;
+
+/**
+ * WarrantyClaimStore 的服务端单例（#356）：Postgres 适配器，与
+ * Repository 共享 getServerPool 的同一个连接池。懒加载——getServerPool
+ * 会读 env、建池，不能在模块加载时执行。
+ */
+function getServerWarrantyClaimStore(): WarrantyClaimStore {
+  if (claimStoreSingleton === undefined) {
+    claimStoreSingleton = new PostgresWarrantyClaimStore(getServerPool());
+  }
+  return claimStoreSingleton;
+}
+
 let singleton: Marketplace | undefined;
 
 export function getServerMarketplace(): Marketplace {
@@ -38,15 +63,39 @@ export function getServerMarketplace(): Marketplace {
     return singleton;
   }
   singleton = createMarketplace({
-    clock: { now: () => new Date() },
+    clock: serverClock,
     repo: getServerRepository(),
     payments: serverPaymentGateway(),
     notifier: new FakeNotifier(),
     translator: new FakeTranslator(),
     sms: new ConsoleSmsSender(),
     photos: getServerPhotoStore(),
+    // #355 的 5 个工作日超时规则注入生产（#356）：在 advanceToNow 的
+    // exclusive("advance") 锁里执行，规则内部不能再包 repo.exclusive。
+    // store 与 getServerWarrantyClaims 用同一个单例。
+    dueRules: [
+      warrantyClaimTimeoutRule({ store: getServerWarrantyClaimStore() }),
+    ],
   });
   return singleton;
+}
+
+let warrantyClaimsSingleton: WarrantyClaims | undefined;
+
+/**
+ * 服务端的 WarrantyClaims 单例（#356）：命令门面（commandsFor 的第 4
+ * 个参数）从这里拿。与 getServerMarketplace 共享时钟、Repository 和
+ * store，同样懒加载。
+ */
+export function getServerWarrantyClaims(): WarrantyClaims {
+  if (warrantyClaimsSingleton === undefined) {
+    warrantyClaimsSingleton = createWarrantyClaims({
+      clock: serverClock,
+      repo: getServerRepository(),
+      store: getServerWarrantyClaimStore(),
+    });
+  }
+  return warrantyClaimsSingleton;
 }
 
 /**
