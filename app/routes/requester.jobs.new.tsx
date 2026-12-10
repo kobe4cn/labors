@@ -90,7 +90,9 @@ export async function action({ request }: Route.ActionArgs) {
     // 保留。规则只在 Core 一处（都在扣款前），这里只做映射；其他错误照常抛。
     // 判定用 isPublishJobRejectedError（见该函数注释：测试的模块重置会让
     // instanceof 失效，按 name 兜底）。
-    if (!isPublishJobRejectedError(error)) {
+    // categoryId 拒绝（#265）没有对应的表单字段（选择器是 #178），本路由
+    // 也不传 categoryId，走到这里按未预期错误抛出。
+    if (!isPublishJobRejectedError(error) || error.field === "categoryId") {
       throw error;
     }
     const errors: Partial<Record<PublishField, PublishJobRejectedCode>> = {
