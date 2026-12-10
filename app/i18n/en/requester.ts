@@ -55,6 +55,9 @@ export default {
     "The start time must be within 60 days of posting.",
   "requester.postJob.error.endNotAfterStart":
     "The end time must be after the start time.",
+  // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
+  "requester.postJob.error.categoryUnavailable":
+    "Please choose an available category.",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",

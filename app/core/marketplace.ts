@@ -8,6 +8,7 @@ import {
 } from "./acceptance";
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
+import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
 import { normalizeJobAddress } from "./job-address";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "./money";
@@ -15,6 +16,7 @@ import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import type {
   Assignment,
+  CategorySnapshot,
   Clock,
   Job,
   LocalizedText,
@@ -35,30 +37,38 @@ import type {
  * 外部能力全部来自注入的 ports（ADR 0005）。
  */
 
-/** publishJob 拒绝发布的时间窗口错误码（#225），HTTP 层映射到字段旁展示。 */
+/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
-  | "endNotAfterStart";
+  | "endNotAfterStart"
+  | "categoryUnavailable";
 
-/** 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息）。 */
+/**
+ * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
+ * #265 的 categoryUnavailable 不带用户输入原文）。
+ */
 const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   startInPast: "time window start must not be in the past",
   startTooFar: "time window start must not be later than 60 days after publish",
   endNotAfterStart: "time window start must be before end",
+  categoryUnavailable: "category must be an existing active category",
 };
 
 /**
- * publishJob 因 Time Window 不合规拒绝发布（#225）：抛给调用方带字段与
- * 错误码，HTTP 层据此返回 400 并回填表单。调用方用 instanceof 判断，
- * 不要匹配错误文案。规则与检查顺序不变（都在 payments.charge 之前，
- * 不扣款、不建单）。
+ * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category）：抛给
+ * 调用方带字段与错误码，HTTP 层据此返回 400 并回填表单。调用方用
+ * instanceof 判断，不要匹配错误文案。规则与检查顺序不变（都在
+ * payments.charge 之前，不扣款、不建单）。
  */
 export class PublishJobRejectedError extends Error {
-  readonly field: "start" | "end";
+  readonly field: "start" | "end" | "categoryId";
   readonly code: PublishJobRejectedCode;
 
-  constructor(field: "start" | "end", code: PublishJobRejectedCode) {
+  constructor(
+    field: "start" | "end" | "categoryId",
+    code: PublishJobRejectedCode,
+  ) {
     super(PUBLISH_REJECT_MESSAGES[code]);
     this.name = "PublishJobRejectedError";
     this.field = field;
@@ -100,6 +110,13 @@ export interface PublishJobInput {
     city: unknown;
     postcode: unknown;
   };
+  /**
+   * Category id（#265）：可选。传了必须是已存在且启用的 Category，
+   * 发布时把参数快照存进 Job、Service Fee 按快照费率算；未传时沿用
+   * 注入的 serviceFeePolicy（发布页加选择器、改必填是 #178）。字段是
+   * 未校验的外部输入（HTTP 表单直通），在扣款前校验。
+   */
+  categoryId?: unknown;
 }
 
 export interface MarketplaceDeps {
@@ -224,6 +241,32 @@ function ensureRejectable(
       `assignment ${assignmentId} in status ${assignment.status} cannot be rejected by requester ${requesterId}`,
     );
   }
+}
+
+/**
+ * Category id 的格式白名单：预置 Category 的 id 都是小写 kebab-case。
+ * 不合格的 id（控制字符、斜杠、协议、近形字符、空串、超长串）在 Core
+ * 挡掉、不进库——PostgreSQL 的 text 不收 NUL，交给数据库会冒成 5xx。
+ */
+const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
+
+/**
+ * 按 id 取启用的 Category 并生成发布时的参数快照（#265）：id 不是字符串、
+ * 格式不合格、Category 不存在或已停用，一律按同一个错误拒绝——不区分
+ * 「查无此类别」与「格式不对」，错误 message 不带用户输入原文。
+ */
+async function loadCategorySnapshot(
+  repo: Repository,
+  categoryId: unknown,
+): Promise<CategorySnapshot> {
+  if (typeof categoryId !== "string" || !CATEGORY_ID.test(categoryId)) {
+    throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
+  }
+  const category = await repo.getCategory(categoryId);
+  if (category === undefined || category.active === false) {
+    throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
+  }
+  return snapshotOf(category);
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
@@ -399,7 +442,17 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
         );
       }
-      const fee = assertCents(serviceFeePolicy(price));
+      // Category（#265）：传了 id 就保存该 Category 的参数快照，Service Fee
+      // 按快照费率算，之后 Category 怎么改都不影响这张 Job；未传时沿用注入
+      // 的 serviceFeePolicy。校验在扣款前，非法时不产生副作用。
+      const category =
+        input.categoryId === undefined
+          ? undefined
+          : await loadCategorySnapshot(repo, input.categoryId);
+      const fee =
+        category === undefined
+          ? assertCents(serviceFeePolicy(price))
+          : serviceFeeFor(price, category.serviceFeeRate);
 
       const now = clock.now();
       const { start, end } = input.timeWindow;
@@ -429,6 +482,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         timeWindow: input.timeWindow,
         status: "open",
         publishedAt: now,
+        ...(category === undefined ? {} : { category }),
         ...(address === undefined
           ? {}
           : {
