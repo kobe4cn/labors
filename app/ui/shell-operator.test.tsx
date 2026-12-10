@@ -1,5 +1,4 @@
 // OperatorShell 渲染测试：240px 侧栏可折叠到 64px 只显示图标（MASTER.md 第 6 节）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 

@@ -1,6 +1,5 @@
 // EmptyState 渲染测试：标题标签默认 <p>（其他页面不变，#221），错误页传
 // titleAs="h1"（可访问性：错误页标题是页面的 h1），两种标签类名一致、视觉不变。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 

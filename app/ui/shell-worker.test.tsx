@@ -1,6 +1,5 @@
 // WorkerShell 渲染测试：node 环境用 renderToStaticMarkup 断言 HTML（#52 决定，不引入 jsdom）。
 // 外壳不用 react-router 的 Link，直接裸渲染（不包 MemoryRouter）本身就是「不需要 router 上下文」的回归。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 

@@ -1,6 +1,5 @@
 // PriceBreakdown 渲染测试（ADR 0004 价格透明）：Job 价格与 Service Fee 分行展示，
 // Requester 有加粗合计行、Worker 只看到 Job 价格（他的到手金额）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
