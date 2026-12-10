@@ -8,12 +8,21 @@
 // action（#320）：到场签到 / 提交完工凭证——签到成功 → checkedIn；完工
 // 首提与返工重交 → evidenceSubmitted；状态不对 → 409 不抛（不回显 Core
 // 的英文 message）；定位非法 → 400、响应不含提交的 lat 且不进日志（定位
-// 是隐私数据）；跨站 POST → 403 且不动状态（#226）。
+// 是隐私数据）；跨站 POST → 403 且不动状态（#226）。照片证据被拒
+// （#404）：Core 抛 EvidenceRejectedError → 400 照片字段错误（命令层
+// 还不会抛，用 spyOn 注入）。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
+import {
+  EvidenceRejectedError,
+  type EvidenceRejectedCode,
+} from "../core/evidence-rejected";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
 import { controlChars } from "../test/malicious-inputs";
 import {
@@ -43,7 +52,13 @@ async function loadAssignment() {
   const { commitLogin } = await import("../auth/session.server");
   const { getServerMarketplace } = await import("../core/marketplace.server");
   // checkedIn 的推进走 marketplace 命令（grab → checkIn），与列表页测试同构。
-  return { loader: route.loader, action: route.action, commitLogin, marketplace: getServerMarketplace() };
+  return {
+    loader: route.loader,
+    action: route.action,
+    Page: route.default,
+    commitLogin,
+    marketplace: getServerMarketplace(),
+  };
 }
 
 function assignmentLoaderArgs(
@@ -370,6 +385,32 @@ async function assignmentStatus(assignmentId: string): Promise<string> {
   return found!.status;
 }
 
+/**
+ * 让 action 里组装的 marketplace 命令抛 EvidenceRejectedError（#404）：
+ * getServerMarketplace 每次调用都新建 marketplace 实例，所以在 mock 模块
+ * 的导出上包一层，每个新实例的指定命令换成 mockRejectedValue。必须在
+ * loadAssignment() 之后调用（resetModules 后与路由共享同一个模块对象）。
+ * 返回还原函数。测试文件顶部静态 import 的错误类与 resetModules 后路由
+ * 模块拿到的不是同一个 class，正好覆盖守卫按 name 兜底的分支。
+ */
+async function rejectMarketplaceCommand(
+  command: "checkIn" | "submitCompletionEvidence",
+  code: EvidenceRejectedCode,
+): Promise<() => void> {
+  const marketplaceServer = await import("../core/marketplace.server");
+  const original = marketplaceServer.getServerMarketplace;
+  const spy = vi
+    .spyOn(marketplaceServer, "getServerMarketplace")
+    .mockImplementation(() => {
+      const marketplace = original();
+      vi.spyOn(marketplace, command).mockRejectedValue(
+        new EvidenceRejectedError(code),
+      );
+      return marketplace;
+    });
+  return () => spy.mockRestore();
+}
+
 describe("/worker/assignments/:assignmentId action：到场签到", () => {
   it("grabbed 上传照片：302 回详情，Assignment 推进到 checkedIn", async () => {
     const { action, commitLogin } = await loadAssignment();
@@ -442,6 +483,43 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
     }
     // 失败路径无副作用：状态没推进。
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("Core 拒绝照片证据（tooFewPhotos）：400 照片字段错误，不回显 message、不进日志、不推进（#404）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const restore = await rejectMarketplaceCommand("checkIn", "tooFewPhotos");
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    // mock 模块对象跨 resetModules 复用：断言失败也要还原，不能漏给后面的
+    // 测试用例。
+    try {
+      const result = (await action(
+        assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+      )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+
+      // EvidenceRejectedError → 400 + fieldErrors.photo（tooFewPhotos 在表单
+      // 字段错误码里叫 tooFew），不是 409 也不是 500。
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.photo).toBe("tooFew");
+      // 错误码固定、不拼提交值：响应不带 Core 的英文 message。
+      expect(JSON.stringify(result)).not.toContain("category minimum");
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：状态没推进。
+      expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+      restore();
+    }
   });
 
   it("已签到后重复签到：409（conflict），不匹配、不冒 500", async () => {
@@ -572,6 +650,39 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
   });
 
+  it.each(["capturedOutOfWindow", "capturedAtMissing"] as const)(
+    "Core 拒绝完工证据（%s）：400 照片字段错误、不推进（#404）",
+    async (code) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const open = await seedOpenJob(workerRouteState.repo!);
+      const grabbed = await marketplace.grab("worker-1", open.id);
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhoto: new Uint8Array([1, 2, 3]),
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const restore = await rejectMarketplaceCommand(
+        "submitCompletionEvidence",
+        code,
+      );
+      // mock 模块对象跨 resetModules 复用：断言失败也要还原。
+      try {
+        const result = (await action(
+          assignmentActionArgs(grabbed.id, evidenceForm(), { Cookie: cookie }),
+        )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+
+        // 拍摄时间类错误码与表单字段错误码同名直传。
+        expect(result.init.status).toBe(400);
+        expect(result.data.fieldErrors.photo).toBe(code);
+        expect(JSON.stringify(result)).not.toContain("capture time");
+        // 失败路径无副作用：状态停在 checkedIn。
+        expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+      } finally {
+        restore();
+      }
+    },
+  );
+
   it("未知 intent：400，不动状态", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -604,4 +715,86 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
   });
+});
+
+/**
+ * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：命令层
+ * 还不会抛 EvidenceRejectedError，运行中的服务造不出这个状态，用
+ * createRoutesStub 的 hydrationData 直接注入 actionData 锁住渲染路径
+ * （写法源自 app/root.render.test.tsx）。
+ */
+describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段错误文案", () => {
+  /** 渲染页面组件：loaderData 用最小形状（页面组件只读这几个字段）。 */
+  function renderPage(
+    Page: ComponentType,
+    status: string,
+    lang: "en" | "zh-CN",
+    photoCode: string,
+  ): string {
+    const Stub = createRoutesStub([
+      {
+        id: "page",
+        path: "/worker/assignments/:assignmentId",
+        Component: Page,
+      },
+    ]);
+    return renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: ["/worker/assignments/a-1"],
+        hydrationData: {
+          loaderData: {
+            page: {
+              lang,
+              title: "Garden tidy-up",
+              status,
+              timeline: [],
+              timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
+              warrantyEndDate: null,
+              beforePhoto: null,
+              evidence: null,
+            },
+          },
+          actionData: { page: { fieldErrors: { photo: photoCode } } },
+        },
+      }),
+    );
+  }
+
+  it.each([
+    // tooFew 出现在签到表单（Core 还没判张数，张数下限规则后面的票加）。
+    ["grabbed", "zh-CN", "tooFew", "照片张数不够，请按本类目要求补拍。"],
+    // 拍摄时间两类出现在完工表单。
+    [
+      "checkedIn",
+      "zh-CN",
+      "capturedOutOfWindow",
+      "照片的拍摄时间不在允许范围内，请重拍。",
+    ],
+    ["checkedIn", "zh-CN", "capturedAtMissing", "照片缺少拍摄时间，请重拍。"],
+    // 英文文案各抽一条（字典键一致由 app/i18n/index.test.ts 保证）。
+    [
+      "grabbed",
+      "en",
+      "tooFew",
+      "Not enough photos. Please retake them following this category",
+    ],
+    [
+      "checkedIn",
+      "en",
+      "capturedOutOfWindow",
+      "The photos were taken outside the allowed time",
+    ],
+  ] as const)(
+    "状态 %s、语言 %s、错误码 %s：照片字段下显示对应文案",
+    async (status, lang, photoCode, message) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, status, lang, photoCode);
+
+      // 文案出现在照片字段的就近错误里（Field 的 error <p>），控件带
+      // aria-invalid。
+      expect(html).toContain(message);
+      expect(html).toContain("text-destructive");
+      expect(html).toContain('aria-invalid="true"');
+    },
+  );
 });

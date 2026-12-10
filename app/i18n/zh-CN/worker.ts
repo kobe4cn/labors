@@ -47,6 +47,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.photo.invalid": "照片字段无效。",
   "worker.assignment.error.photo.tooMany": "最多 10 张照片。",
   "worker.assignment.error.photo.tooLarge": "每张照片不超过 10 MB。",
+  // Core 拒绝照片证据（#404）：文案不写死张数、不拼提交值
+  "worker.assignment.error.photo.tooFew": "照片张数不够，请按本类目要求补拍。",
+  "worker.assignment.error.photo.capturedOutOfWindow":
+    "照片的拍摄时间不在允许范围内，请重拍。",
+  "worker.assignment.error.photo.capturedAtMissing": "照片缺少拍摄时间，请重拍。",
   "worker.assignment.error.conflict": "当前状态不能再进行这个操作，请刷新页面。",
   "worker.assignment.error.intent": "未知的表单提交。",
   // Acceptance 之后显示质保到期日（#329）

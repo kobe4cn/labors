@@ -16,11 +16,22 @@ export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 /** 完工照片的张数上限（#49 decided 第 3 条）。 */
 export const MAX_PHOTOS = 10;
 
-/** 字段错误码固定，不拼任何提交值（定位隐私；文案在字典里）。 */
+/**
+ * 字段错误码固定，不拼任何提交值（定位隐私；文案在字典里）。photo 的
+ * tooFew / capturedOutOfWindow / capturedAtMissing 来自 Core 的
+ * EvidenceRejectedError（#404，tooFewPhotos 在表单层叫 tooFew，其余同名）。
+ */
 export interface EvidenceFieldErrors {
   location?: "invalid";
   note?: "required" | "invalidCharacters" | "tooLong";
-  photo?: "required" | "invalid" | "tooMany" | "tooLarge";
+  photo?:
+    | "required"
+    | "invalid"
+    | "tooMany"
+    | "tooLarge"
+    | "tooFew"
+    | "capturedOutOfWindow"
+    | "capturedAtMissing";
 }
 
 export type CheckInFormInput = {
