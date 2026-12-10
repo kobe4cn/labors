@@ -41,6 +41,12 @@ if (!presetPlumbing) {
   throw new Error("PRESET_CATEGORIES 里没有 plumbing");
 }
 const plumbing = presetPlumbing;
+// #337 停用 / 重新启用用 Painting：不动 Plumbing（主链路其他步骤依赖）。
+const presetPainting = PRESET_CATEGORIES.find((c) => c.id === "painting");
+if (!presetPainting) {
+  throw new Error("PRESET_CATEGORIES 里没有 painting");
+}
+const painting = presetPainting;
 
 /**
  * 断言 Requester 详情页 h1 里的状态徽章：徽章没有 role / testid，限定在
@@ -59,6 +65,9 @@ test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
   let worker2Page: Page | undefined;
+  // Operator 整场共用一个 context（#337）：运营后台的两步共用 operator-2
+  // 的登录，发码 60 秒限频下每个账号只登录一次。
+  let operatorPage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
   /** worker-1 在 UI 上抢第一张 Job 得到的 Assignment id（#235）。 */
@@ -77,12 +86,16 @@ test.describe.serial("主链路", () => {
     worker2Page = await (
       await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
     ).newPage();
+    operatorPage = await (
+      await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
+    ).newPage();
   });
 
   test.afterAll(async () => {
     await requesterPage?.context().close();
     await workerPage?.context().close();
     await worker2Page?.context().close();
+    await operatorPage?.context().close();
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
@@ -399,9 +412,8 @@ test.describe.serial("主链路", () => {
   // （E2E_REUSE_DB=1）下 categories 表还不会被清空。所以开场把 Plumbing
   // 重置成迁移预置值（保证初始值是 80.00），收场（finally）再恢复，不把
   // 改动漏给后面的步骤或下一次运行。
-  test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async ({
-    page,
-  }) => {
+  test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async () => {
+    const page = operatorPage!;
     await repo.saveCategory(plumbing);
     try {
       await login(page, "+64210000005", "/operator/categories");
@@ -444,6 +456,51 @@ test.describe.serial("主链路", () => {
       ).toBeVisible();
     } finally {
       await repo.saveCategory(plumbing);
+    }
+  });
+
+  // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
+  // operator-2 在 Painting 编辑页点「停用」→ 列表状态变 Inactive；requester-1
+  // 的发布页下拉不再出现 Painting；回来点「启用」→ 状态回 Active、下拉恢复。
+  //
+  // 数据隔离（同上一步）：复用库模式不清 categories 表，开场把 Painting
+  // 重置成预置（启用），收场（finally）恢复启用——本场景前面的 #305 用例
+  // 断言下拉有 16 个 option，serial 顺序下步骤跑完时 Painting 必须是启用。
+  test("Operator 停用 / 重新启用 Category：停用后发布页下拉不再出现 Painting，启用后恢复", async () => {
+    const page = operatorPage!;
+    const requester = requesterPage!;
+    await repo.saveCategory(painting);
+    try {
+      await page.goto("/operator/categories/painting");
+      const paintingRow = page.getByRole("row", { name: /Painting/ });
+
+      // 停用：跳回列表，Painting 行状态变 Inactive（exact：Active 是
+      // Inactive 的子串）。
+      await page.getByRole("button", { name: "Deactivate" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(
+        paintingRow.getByText("Inactive", { exact: true }),
+      ).toBeVisible();
+
+      // requester-1 的发布页下拉：没有 Painting（15 项 + placeholder）。
+      const category = requester.getByLabel("Category");
+      const options = category.locator("option");
+      await requester.goto("/requester/jobs/new");
+      await expect(options).toHaveCount(15);
+      await expect(options.filter({ hasText: "Painting" })).toHaveCount(0);
+
+      // 回编辑页启用：列表状态回 Active，下拉恢复 16 项。
+      await page.goto("/operator/categories/painting");
+      await page.getByRole("button", { name: "Activate" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(
+        paintingRow.getByText("Active", { exact: true }),
+      ).toBeVisible();
+      await requester.goto("/requester/jobs/new");
+      await expect(options).toHaveCount(16);
+      await expect(options.filter({ hasText: "Painting" })).toHaveCount(1);
+    } finally {
+      await repo.saveCategory(painting);
     }
   });
 
