@@ -29,6 +29,8 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   addressCity: "public",
   addressPostcode: "restricted",
   category: "public",
+  // Organization 名义发布时的经办 Member（#184）。先按受限处理，是否公开由 #185 决定。
+  publishedBy: "restricted",
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，
