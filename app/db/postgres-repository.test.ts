@@ -42,6 +42,11 @@ import {
   getServerRepository,
 } from "./repository.server";
 import { ACCOUNTS, seed } from "./seed";
+import { commitLogin } from "../auth/session.server";
+import type { Route as CategoriesRoute } from "../routes/+types/operator.categories";
+import type { Route as CategoryRoute } from "../routes/+types/operator.categories.$categoryId";
+import { loader as categoriesLoader } from "../routes/operator.categories";
+import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -1553,4 +1558,104 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       await poolB.end();
     }
   });
+});
+
+// #339：users.operator_permission 为空值 / 脏值的 Operator 按 general 对待
+// （读回 fail-closed，见 postgres-repository.ts 的 userFromRow），Category
+// 两个路由（requireOperator 不传 permission）都放行且正常返回数据。用真
+// PostgreSQL 造脏值：CHECK 约束只是兜底，先 DROP 再直插，loader 断言完
+// 在 finally 里删掉脏行、把约束加回去（ADD 校验全表，脏行在场加不回）；
+// NULL 走 createUser，不用去约束。放在本文件而不是路由目录：连测试库的
+// 用例只能放这里（#129 守卫），loader 走真的 getServerRepository 单例。
+describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行", () => {
+  let pool: Pool;
+
+  /** 脏权限值：CHECK 约束挡不住的存量行（约束被 DROP 后塞进去的）。 */
+  const permissionCases = [
+    { label: "NULL（未设权限）", permission: null },
+    { label: "Finance（大小写不同）", permission: "Finance" },
+    { label: "空格开头（' finance'）", permission: " finance" },
+    { label: "admin（白名单外）", permission: "admin" },
+  ] as const;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    // truncateAll 不清 categories：迁移预置的 Category 留着给 loader 读。
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await closeServerRepository();
+    await pool.end();
+  });
+
+  /** 登录后调两个 loader，断言都放行且返回了数据。 */
+  async function assertBothLoadersAllow(cookie: string): Promise<void> {
+    const list = (await categoriesLoader({
+      request: new Request("http://x/operator/categories", {
+        headers: { Cookie: cookie },
+      }),
+      params: {},
+      context: {},
+    } as CategoriesRoute.LoaderArgs)) as { rows: { id: string }[] };
+
+    // categories 不清库，可能比迁移预置的 15 条多，只锁「有 plumbing、
+    // 至少 15 条」。
+    expect(list.rows.map((row) => row.id)).toContain("plumbing");
+    expect(list.rows.length).toBeGreaterThanOrEqual(15);
+
+    const detail = (await categoryLoader({
+      request: new Request("http://x/operator/categories/plumbing", {
+        headers: { Cookie: cookie },
+      }),
+      params: { categoryId: "plumbing" },
+      context: {},
+    } as CategoryRoute.LoaderArgs)) as {
+      id: string;
+      values: Record<string, string>;
+    };
+
+    // 本票测门禁，参数值只锁形状（cents 转两位小数的表单串）不锁具体值。
+    expect(detail.id).toBe("plumbing");
+    expect(detail.values.callOutFee).toMatch(/^\d+\.\d{2}$/);
+  }
+
+  it.each(permissionCases)(
+    "权限值 $label：列表页与详情页都放行并返回数据",
+    async ({ permission }) => {
+      const id = "op-cat-pg";
+      const phone = "+64219933801";
+      if (permission === null) {
+        await getServerRepository().createUser({ id, phone, role: "operator" });
+        const cookie = await commitLogin(new Request("http://x/"), id);
+        await assertBothLoadersAllow(cookie);
+        return;
+      }
+      // 断言要在窗口里跑：ADD CONSTRAINT 会校验全表，脏行必须在场测完
+      // loader、在加回约束前删掉（写法同上面的「读回 fail-closed」）。
+      await pool.query(
+        `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+      );
+      try {
+        await pool.query(
+          `INSERT INTO users (id, phone, role, operator_permission, created_at)
+           VALUES ($1, $2, 'operator', $3, now())`,
+          [id, phone, permission],
+        );
+        const cookie = await commitLogin(new Request("http://x/"), id);
+        await assertBothLoadersAllow(cookie);
+      } finally {
+        // 删掉本用例的脏行再把约束加回去：ADD 会校验全表，脏行在场加不回。
+        await pool.query(`DELETE FROM users WHERE id = $1`, [id]);
+        await pool.query(
+          `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
+           CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
+        );
+      }
+    },
+  );
 });
