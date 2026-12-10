@@ -42,7 +42,6 @@ vi.mock("../core/marketplace.server", async () => {
     InMemoryPhotoStore,
     InMemoryRepository,
   } = await import("../core/fakes");
-  const { PLACEHOLDER_SERVICE_FEE_POLICY } = await import("../core/service-fee");
   return {
     getServerMarketplace: () =>
       createMarketplace({
@@ -53,7 +52,6 @@ vi.mock("../core/marketplace.server", async () => {
         translator: new FakeTranslator(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-        serviceFeePolicy: PLACEHOLDER_SERVICE_FEE_POLICY,
       }),
     // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
     isPaymentGatewayAvailable: () => !state.production,

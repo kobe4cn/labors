@@ -139,11 +139,6 @@ export interface MarketplaceDeps {
    */
   sms: SmsSender;
   /**
-   * 已不再使用（#316 起 Service Fee 一律按 Category 快照费率算）：
-   * 字段与各处注入保留到下一张子票统一删除。
-   */
-  serviceFeePolicy: (jobPrice: Cents) => Cents;
-  /**
    * 注入的到期规则（Time Window 过期退款等），advanceToNow 按注册顺序
    * 执行；规则由后续票加入。72 小时自动 Acceptance（autoAcceptDue）、
    * 48 小时自动 Dispute（autoDisputeDue）与剩 12 小时验收提醒

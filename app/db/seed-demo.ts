@@ -23,10 +23,6 @@ const WORKER_2 = "worker-2";
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
-/** 演示用 Service Fee 注入：#316 起发布一律按 Category 费率算，不再被调用，
- * 与 MarketplaceDeps.serviceFeePolicy 一起留到下一张子票删除。 */
-export const DEMO_SERVICE_FEE = (price: Cents): Cents => Math.floor(price / 10);
-
 /** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片。 */
 const PLACEHOLDER_PNG = Uint8Array.from(
   Buffer.from(
@@ -218,7 +214,6 @@ export async function seedDemo(
     translator: new FakeTranslator(),
     photos,
     sms: new FakeSmsSender(),
-    serviceFeePolicy: DEMO_SERVICE_FEE,
   });
 
   for (const demo of DEMO_JOBS) {

@@ -14,7 +14,6 @@ import {
   FakeTranslator,
 } from "../../app/core/fakes";
 import { createMarketplace } from "../../app/core/marketplace";
-import type { Cents } from "../../app/core/money";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
 
@@ -28,9 +27,6 @@ export const pool = new Pool({ connectionString: databaseUrl });
 
 /** 走真实 PostgreSQL 适配器的 Repository（ADR 0005：服务端不回退 fake）。 */
 export const repo = new PostgresRepository(pool);
-
-/** e2e 用的 Service Fee：与 seed-demo 一致，按 Job 价格 10% 向下取整。 */
-export const e2eServiceFee = (price: Cents): Cents => Math.floor(price / 10);
 
 /**
  * 组装走真实命令的 Marketplace（后续主链路步骤用，#194 只做登录）：
@@ -47,6 +43,5 @@ export function marketplace() {
     translator: new FakeTranslator(),
     photos: new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos"),
     sms: new FakeSmsSender(),
-    serviceFeePolicy: e2eServiceFee,
   });
 }

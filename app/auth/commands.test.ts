@@ -33,7 +33,6 @@ function setup() {
     translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
-    serviceFeePolicy: () => 0,
   });
   // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
   const organizations = createOrganizations({ repo, clock });

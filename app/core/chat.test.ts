@@ -66,7 +66,6 @@ function setup() {
     translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
-    serviceFeePolicy: () => 0,
   });
   const chat = createChat({ clock, repo, store, notifier });
   return { clock, repo, notifier, store, marketplace, chat };
