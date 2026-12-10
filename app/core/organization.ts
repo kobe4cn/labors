@@ -1,4 +1,6 @@
 import { normalizePhone } from "../auth/otp";
+import { requesterJobRows } from "../requester/job-rows";
+import type { RequesterJobRow } from "../requester/job-rows";
 import { OrganizationMemberExistsError } from "./ports";
 import type {
   Clock,
@@ -10,11 +12,11 @@ import type {
 
 /**
  * Organization 的领域服务（#184，ADR 0007）：注册、成员管理、实时查
- * 成员关系。规则（#9 上人的决定）：只有 role = requester 的用户能注册
- * Organization 或被加为 Member；创建者自动成为管理员；可以有多个管理
- * 员；只有管理员能加入、移除 Member；不能移除最后一个管理员；加
- * Member 时直接加入，不发通知、不需对方确认。本票只做 core，命令层
- * 与页面在 #9 的后续子票。
+ * 成员关系、Organization 名下的 Job 列表（#186）。规则（#9 上人的决
+ * 定）：只有 role = requester 的用户能注册 Organization 或被加为
+ * Member；创建者自动成为管理员；可以有多个管理员；只有管理员能加
+ * 入、移除 Member；不能移除最后一个管理员；加 Member 时直接加入，
+ * 不发通知、不需对方确认。命令层与页面在 #9 的后续子票。
  */
 
 /** NZBN：13 位 ASCII 数字（GLOSSARY：只校验格式，不向外部核验）。 */
@@ -195,6 +197,12 @@ export interface Organizations {
   removeMember(actor: User, orgId: string, userId: string): Promise<void>;
   /** 实时查成员关系（ADR 0007：每次查库，不缓存）。 */
   isMember(orgId: string, userId: string): Promise<boolean>;
+  /**
+   * Organization 名下的全部 Job（#186，ADR 0007）：所有 Member 发布的
+   * （requesterId = orgId），不含 Member 以个人名义发布的。成员校验不
+   * 在 core（放命令层），这里不做权限判断。
+   */
+  listJobRows(orgId: string): Promise<RequesterJobRow[]>;
 }
 
 export function createOrganizations(deps: OrganizationsDeps): Organizations {
@@ -276,6 +284,18 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
 
     async isMember(orgId, userId) {
       return (await repo.getOrganizationMember(orgId, userId)) !== undefined;
+    },
+
+    async listJobRows(orgId) {
+      // #48 的决定：不在 Repository 加按 Requester 查询的方法，三份列表
+      // 取回后在内存里过滤（requesterJobRows 按 requesterId = orgId 挑出
+      // Organization 名下的 Job，与 Member 个人发布的区分开）。
+      const [jobs, assignments, ledger] = await Promise.all([
+        repo.listJobs(),
+        repo.listAssignments(),
+        repo.listLedgerEntries(),
+      ]);
+      return requesterJobRows(orgId, jobs, assignments, ledger);
     },
   };
 }
