@@ -173,13 +173,12 @@ export default function RequesterNewJobPage() {
   const isObjectActionData =
     typeof actionData === "object" && actionData !== null;
   // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
-  const values = isObjectActionData
-    ? "values" in actionData
-      ? actionData.values
-      : "edit" in actionData
-        ? actionData.edit
-        : undefined
-    : undefined;
+  let values: Record<PublishField, string> | undefined;
+  if (isObjectActionData && "values" in actionData) {
+    values = actionData.values;
+  } else if (isObjectActionData && "edit" in actionData) {
+    values = actionData.edit;
+  }
   // 确认步骤（#395）：review 存在时渲染确认视图替代表单。
   const review = isObjectActionData && "review" in actionData ? actionData.review : undefined;
   const fieldValue = (field: PublishField, fallback = ""): string =>

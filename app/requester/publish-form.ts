@@ -91,7 +91,15 @@ function isRealDate(date: string): boolean {
 export function readPublishFormValues(
   form: FormData,
 ): Record<PublishField, string> {
-  const values = {} as Record<PublishField, string>;
+  const values: Record<PublishField, string> = {
+    title: "",
+    description: "",
+    price: "",
+    date: "",
+    start: "",
+    end: "",
+    categoryId: "",
+  };
   for (const name of PUBLISH_FIELDS) {
     const raw = form.get(name);
     values[name] = typeof raw === "string" ? raw : "";
