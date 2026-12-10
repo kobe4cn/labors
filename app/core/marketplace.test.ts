@@ -537,6 +537,9 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
 
   async function expectRejectedWithoutSideEffects(categoryId: unknown) {
     const { repo, payments, marketplace } = setup();
+    // 格式不合格的 id 在 Core 里就挡掉，不进库：PostgreSQL 的 text 不收
+    // NUL，交给 getCategory 会冒成 5xx 而不是 categoryUnavailable。
+    const getCategory = vi.spyOn(repo, "getCategory");
     const rejected = marketplace.publishJob({
       ...publishInput("r1"),
       categoryId,
@@ -550,10 +553,11 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
+    expect(getCategory).not.toHaveBeenCalled();
   }
 
-  // id 必须命中已存在的预置 Category：控制字符、斜杠 / 协议 / 近形
-  // 字符、空串与超长串查库都查不到，一律同一错误拒绝且无副作用。
+  // id 必须是小写 kebab-case（1–64 位）：控制字符、斜杠 / 协议 / 近形
+  // 字符、空串与超长串都过不了格式检查，不查库，一律同一错误拒绝且无副作用。
   it.each(controlChars)("$label：拒绝且无副作用", ({ value }) =>
     expectRejectedWithoutSideEffects(value),
   );

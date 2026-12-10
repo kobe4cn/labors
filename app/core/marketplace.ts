@@ -244,15 +244,22 @@ function ensureRejectable(
 }
 
 /**
+ * Category id 的格式白名单：预置 Category 的 id 都是小写 kebab-case。
+ * 不合格的 id（控制字符、斜杠、协议、近形字符、空串、超长串）在 Core
+ * 挡掉、不进库——PostgreSQL 的 text 不收 NUL，交给数据库会冒成 5xx。
+ */
+const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
+
+/**
  * 按 id 取启用的 Category 并生成发布时的参数快照（#265）：id 不是字符串、
- * Category 不存在或已停用，一律按同一个错误拒绝——不区分「查无此类别」
- * 与「格式不对」，错误 message 不带用户输入原文。
+ * 格式不合格、Category 不存在或已停用，一律按同一个错误拒绝——不区分
+ * 「查无此类别」与「格式不对」，错误 message 不带用户输入原文。
  */
 async function loadCategorySnapshot(
   repo: Repository,
   categoryId: unknown,
 ): Promise<CategorySnapshot> {
-  if (typeof categoryId !== "string") {
+  if (typeof categoryId !== "string" || !CATEGORY_ID.test(categoryId)) {
     throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
   }
   const category = await repo.getCategory(categoryId);
