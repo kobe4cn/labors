@@ -47,6 +47,8 @@ import { commitLogin } from "../auth/session.server";
 import type { Route as CategoriesRoute } from "../routes/+types/operator.categories";
 import type { Route as CategoryRoute } from "../routes/+types/operator.categories.$categoryId";
 import type { Route as CategoryNewRoute } from "../routes/+types/operator.categories.new";
+import type { Route as PayoutsRoute } from "../routes/+types/operator.payouts";
+import { loader as payoutsLoader } from "../routes/operator.payouts";
 import { loader as categoriesLoader } from "../routes/operator.categories";
 import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
 import { loader as categoryNewLoader } from "../routes/operator.categories.new";
@@ -2009,6 +2011,92 @@ describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行",
         process.env.DATABASE_URL = originalUrl;
         await closeServerRepository();
         await pool.query(`DROP SCHEMA ${schema} CASCADE`);
+      }
+    },
+  );
+});
+
+// #374：/operator/payouts 的财务门禁——权限列空值 / 脏值（CHECK 约束挡不住
+// 的存量行）按最小权限（general）处理，页面与 .data 请求都 403。路由测试
+// 的 mock 用户类型只收 "general" | "finance"，脏值只能在真库上造（写法照
+// 上面的「Category 路由门禁」describePg）。
+describePg("Payout 路由门禁：权限列空值 / 脏值按最小权限 403", () => {
+  let pool: Pool;
+
+  /** 脏权限值：CHECK 约束挡不住的存量行（约束被 DROP 后塞进去的）。 */
+  const permissionCases = [
+    { label: "NULL（未设权限）", permission: null },
+    { label: "Finance（大小写不同）", permission: "Finance" },
+    { label: "空格开头（' finance'）", permission: " finance" },
+    { label: "两端空格（' finance '）", permission: " finance " },
+    { label: "admin（白名单外）", permission: "admin" },
+  ] as const;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await closeServerRepository();
+    await pool.end();
+  });
+
+  /** 登录后分别用页面与 .data 请求调 /operator/payouts 的 loader，断言 403。 */
+  async function expectPayoutsForbidden(id: string): Promise<void> {
+    const cookie = await commitLogin(new Request("http://x/"), id);
+    for (const url of [
+      "http://x/operator/payouts",
+      "http://x/operator/payouts.data",
+    ]) {
+      let caught: unknown;
+      try {
+        await payoutsLoader({
+          request: new Request(url, { headers: { Cookie: cookie } }),
+          params: {},
+          context: {},
+        } as PayoutsRoute.LoaderArgs);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).not.toBeUndefined();
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  }
+
+  it.each(permissionCases)(
+    "权限值 $label：页面与 .data 都 403",
+    async ({ permission }) => {
+      const id = "op-payouts-pg";
+      const phone = "+64219941801";
+      if (permission === null) {
+        await getServerRepository().createUser({ id, phone, role: "operator" });
+        await expectPayoutsForbidden(id);
+        return;
+      }
+      // 断言要在窗口里跑：ADD CONSTRAINT 会校验全表，脏行必须在场测完
+      // loader、在加回约束前删掉（写法同「读回 fail-closed」）。
+      await pool.query(
+        `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+      );
+      try {
+        await pool.query(
+          `INSERT INTO users (id, phone, role, operator_permission, created_at)
+           VALUES ($1, $2, 'operator', $3, now())`,
+          [id, phone, permission],
+        );
+        await expectPayoutsForbidden(id);
+      } finally {
+        // 删掉本用例的脏行再把约束加回去：ADD 会校验全表，脏行在场加不回。
+        await pool.query(`DELETE FROM users WHERE id = $1`, [id]);
+        await pool.query(
+          `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
+           CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
+        );
       }
     },
   );
