@@ -59,4 +59,17 @@ describe("findRawColors", () => {
     const source = '/*\n * #143\n */\nconst c = "#fff";';
     expect(findRawColors(source)).toEqual([{ line: 4, text: 'const c = "#fff";' }]);
   });
+
+  it.each([
+    { label: "className 任意值里的裸 hex", source: '<div className="bg-[#1a2b3c]" />' },
+    { label: "style 对象字符串里的裸 hex", source: '<p style={{ color: "#fff" }} />' },
+    { label: "同行「代码 + 尾注释」，代码部分仍命中", source: 'const c = "#123456"; // #168' },
+    { label: "模板字符串里的裸 hex", source: "const c = `bg-[#1a2b3c]`;" },
+  ])("$label，text 为整行原文", ({ source }) => {
+    expect(findRawColors(source)).toEqual([{ line: 1, text: source }]);
+  });
+
+  it("单独一行的尾注释 // #168 不算违规，证明剔除注释生效", () => {
+    expect(findRawColors("// #168")).toEqual([]);
+  });
 });

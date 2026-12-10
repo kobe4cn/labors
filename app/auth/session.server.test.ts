@@ -132,7 +132,7 @@ describe("登录会话 cookie", () => {
   });
 });
 
-describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
+describe("requireUser / requireRole / requireOperator / safeRedirectTo（#75）", () => {
   it("requireUser 未登录时 302 到 /login?redirectTo=<原路径含查询串>", async () => {
     const { requireUser } = await loadSessionServer();
 
@@ -194,6 +194,133 @@ describe("requireUser / requireRole / safeRedirectTo（#75）", () => {
     expect((caught as Response).headers.get("Location")).toBe(
       "/login?redirectTo=%2Fa",
     );
+  });
+
+  it("requireOperator 未登录时同样跳登录页", async () => {
+    const { requireOperator } = await loadSessionServer();
+
+    let caught: unknown;
+    try {
+      await requireOperator(new Request("http://x/a"));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).headers.get("Location")).toBe(
+      "/login?redirectTo=%2Fa",
+    );
+  });
+
+  it("requireOperator 非 Operator 抛 403，任何 Operator 无参放行（含未设权限与 general）", async () => {
+    const { commitLogin, requireOperator } = await loadSessionServer();
+    await state.repo!.createUser({ ...WORKER });
+    const savedGeneral = await state.repo!.createUser({
+      id: "operator-general",
+      phone: "+64210000004",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    // 不传 operatorPermission：没设权限的 Operator（按普通运营对待，#174）。
+    const savedUnset = await state.repo!.createUser({
+      id: "operator-unset",
+      phone: "+64210000005",
+      role: "operator",
+    });
+
+    let caught: unknown;
+    try {
+      await requireOperator(
+        new Request("http://x/a", {
+          headers: {
+            Cookie: await commitLogin(new Request("http://x/login"), "worker-1"),
+          },
+        }),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+
+    await expect(
+      requireOperator(
+        new Request("http://x/a", {
+          headers: {
+            Cookie: await commitLogin(
+              new Request("http://x/login"),
+              "operator-general",
+            ),
+          },
+        }),
+      ),
+    ).resolves.toEqual(savedGeneral);
+    await expect(
+      requireOperator(
+        new Request("http://x/a", {
+          headers: {
+            Cookie: await commitLogin(
+              new Request("http://x/login"),
+              "operator-unset",
+            ),
+          },
+        }),
+      ),
+    ).resolves.toEqual(savedUnset);
+  });
+
+  it("requireOperator 带 \"finance\"：未设权限与 general 的 Operator 抛 403，finance 放行", async () => {
+    const { commitLogin, requireOperator } = await loadSessionServer();
+    // 三个 Operator 只差 operatorPermission：安全检查逐档断言，
+    // 拿掉权限判断这条就红（ADR 0006）。
+    const savedGeneral = await state.repo!.createUser({
+      id: "operator-general",
+      phone: "+64210000004",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const savedUnset = await state.repo!.createUser({
+      id: "operator-unset",
+      phone: "+64210000005",
+      role: "operator",
+    });
+    const savedFinance = await state.repo!.createUser({
+      id: "operator-finance",
+      phone: "+64210000006",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const generalCookie = await commitLogin(
+      new Request("http://x/login"),
+      "operator-general",
+    );
+    const unsetCookie = await commitLogin(
+      new Request("http://x/login"),
+      "operator-unset",
+    );
+    const financeCookie = await commitLogin(
+      new Request("http://x/login"),
+      "operator-finance",
+    );
+
+    for (const cookie of [generalCookie, unsetCookie]) {
+      let caught: unknown;
+      try {
+        await requireOperator(
+          new Request("http://x/a", { headers: { Cookie: cookie } }),
+          "finance",
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    await expect(
+      requireOperator(
+        new Request("http://x/a", { headers: { Cookie: financeCookie } }),
+        "finance",
+      ),
+    ).resolves.toEqual(savedFinance);
   });
 
   it("safeRedirectTo 只放行站内路径，其余回落 /", async () => {
