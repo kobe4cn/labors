@@ -92,4 +92,33 @@ describe("root loader：homePath 按角色指向本角色首页", () => {
     expect(data.homePath).toBe("/");
     expect(data.lang).toBe("en");
   });
+
+  it("已登录请求只读一次用户：lang 与 homePath 基于同一个 user（#252）", async () => {
+    const { root, commitLogin } = await loadRoot();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      lang: "zh-CN",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // commitLogin 自己会调一次 getUser（session.server.ts），spy 要在这之后装，
+    // 否则登录那一次也被数进去。
+    const getUser = vi.spyOn(state.repo!, "getUser");
+
+    const data = await root.loader(getLoaderArgs({ Cookie: cookie }));
+
+    expect(getUser).toHaveBeenCalledTimes(1);
+    expect(data.lang).toBe("zh-CN");
+    expect(data.homePath).toBe("/requester/jobs");
+  });
+
+  it("未登录请求不读用户（#252）", async () => {
+    const { root } = await loadRoot();
+    const getUser = vi.spyOn(state.repo!, "getUser");
+
+    await root.loader(getLoaderArgs());
+
+    expect(getUser).not.toHaveBeenCalled();
+  });
 });
