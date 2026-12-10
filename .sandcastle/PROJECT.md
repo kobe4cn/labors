@@ -106,7 +106,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
 3. 登录：打开 `http://127.0.0.1:5173/login`，输入测试账号的手机号（如 `021 000 0002`）提交 → 开发环境验证码打印在服务器日志里，`grep '\[sms\]' /tmp/dev.log` 取 6 位数字（日志只露手机号后 3 位）→ 填入登录。退出用表单 POST `/logout`。
 4. 查错：`grep -n -i error /tmp/dev.log`。
-- e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱角色没有 CREATEDB 时加 `E2E_REUSE_DB=1 npm run e2e`（复用当前库并先清空）。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
+- e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱角色没有 CREATEDB 时加 `E2E_REUSE_DB=1 npm run e2e`（复用当前库，会清空目标库全部数据，categories 除外；库名须匹配 `/(test|e2e|sandbox)/i`，或 `E2E_REUSE_DB` 的值等于库名，详见 `e2e/README.md`）。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
 - 改页面的票把验收步骤沉淀进主链路：把 `e2e/main-flow.spec.ts` 里对应的 `test.fixme` 改成真实步骤，或在主链路上补新的步骤，不另起孤立的单页测试。
 - 生产环境必须设置 `SESSION_SECRET`（登录会话的签名密钥，见 `.env.example`），否则启动登录流程时会直接报错；开发环境没有它时回退到开发密钥。
 - 生产环境还必须设置 `APP_ORIGIN`（站点公网来源，形如 `https://host`，不带路径、查询或 userinfo，见 `.env.example`）：运行时 `/login`、`/logout` 的跨站校验以它为本站来源（服务跑在反向代理后面，`request.url` 是 http），没设或格式不对直接报错；构建时它的 host 写进 `react-router.config.ts` 的 `allowedActionOrigins`，所以 `npm run build` 时也要设同一个值（镜像用 `docker build --build-arg APP_ORIGIN=https://host`）。开发环境没设时回退到 `request.url` 的来源。

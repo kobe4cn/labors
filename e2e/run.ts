@@ -1,7 +1,13 @@
 // e2e 编排（#194）：npm run e2e 一条命令完成——建临时 PostgreSQL 库 → 迁移
 // → seed → 生产构建 → 起 react-router-serve → 跑 e2e/ 下的 Playwright 场景
 // → 清理（停服务、DROP 临时库、删临时照片目录），失败也要清理且退出码
-// 不为 0。
+// 不为 0。用法详见 e2e/README.md；本地第一次跑之前先执行
+// npx playwright install --only-shell chromium。
+//
+// 复用库模式（角色没有 CREATEDB 时设 E2E_REUSE_DB）：会清空目标库的全部
+// 数据（categories 除外），不是「不会 DROP 当前库」就没风险；库名必须
+// 匹配 /(test|e2e|sandbox)/i，或 E2E_REUSE_DB 的值等于库名（护栏在
+// scripts/e2e-guard.ts），否则拒绝运行、不 TRUNCATE 任何表。
 //
 // 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
 // loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
@@ -19,6 +25,7 @@ import { Client, Pool } from "pg";
 import { runMigrations } from "../app/db/migrate";
 import { seed } from "../app/db/seed";
 import { PostgresRepository } from "../app/db/postgres-repository";
+import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -197,10 +204,29 @@ function isPgErrorCode(error: unknown, code: string): boolean {
 }
 
 /**
- * 复用库模式（E2E_REUSE_DB=1，角色没有 CREATEDB 时）：清空 public 下全部
- * 业务表。不能 import app/db/test-db.ts——它在顶层 import 了 vitest。
+ * 从连接串取库名（pathname 去掉开头的 /，解码百分号编码）。解码失败
+ * （编码不合法）时按原样参与护栏判定：匹配不上就被拒，不在这里崩出
+ * 一个和库名无关的 URIError。
+ */
+function databaseNameFromUrl(url: string): string {
+  const raw = new URL(url).pathname.slice(1);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * 复用库模式（角色没有 CREATEDB 且 E2E_REUSE_DB 有值、库名过护栏时）：
+ * 清空 public 下全部业务表。不能 import app/db/test-db.ts——它在顶层
+ * import 了 vitest。
  * 表名来自服务端 catalog（都是我们自己的迁移建的 ASCII 标识符），拼进
  * TRUNCATE 前仍加引号。
+ *
+ * 护栏在 main 的建库段（scripts/e2e-guard.ts）：库名匹配
+ * /(test|e2e|sandbox)/i，或 E2E_REUSE_DB 的值等于库名，任一满足才会走到
+ * 这里；否则拒绝运行，不会 TRUNCATE 任何表。
  *
  * 迁移写入的参考数据表（categories，#173 的 15 行预置）不清：迁移日志在
  * drizzle schema 里不会被清，runMigrations 不会重放 INSERT，清掉就永久
@@ -229,8 +255,11 @@ async function main(): Promise<number> {
     return 1;
   }
 
-  // 尝试建临时库；沙箱角色没有 CREATEDB（42501）时，仅在 E2E_REUSE_DB=1
-  // 下退回直接用当前库并清空（#190 的决定：门槛环境每票独立库，清空安全）。
+  // 尝试建临时库；沙箱角色没有 CREATEDB（42501）且 E2E_REUSE_DB 有值时，
+  // 退回直接用当前库并清空（#190 的决定：门槛环境每票独立库，清空安全）。
+  // 清空不可逆，先过库名护栏（scripts/e2e-guard.ts，#229）：库名不匹配
+  // /(test|e2e|sandbox)/i 且 E2E_REUSE_DB 的值不等于库名时拒绝运行，
+  // 绝不 TRUNCATE 一个没被明确点名的库。
   const dbName = `labors_e2e_${randomBytes(4).toString("hex")}`;
   const admin = new Client({ connectionString: adminUrl });
   await admin.connect();
@@ -242,12 +271,17 @@ async function main(): Promise<number> {
     createdDb = dbName;
     console.log(`已建临时库：${dbName}`);
   } catch (error) {
-    if (isPgErrorCode(error, "42501") && process.env.E2E_REUSE_DB === "1") {
-      databaseUrl = adminUrl;
-      console.log("没有 CREATEDB 权限且 E2E_REUSE_DB=1：复用当前库，先清空全部表");
-    } else {
+    const reuseValue = process.env.E2E_REUSE_DB;
+    if (!isPgErrorCode(error, "42501") || !reuseValue) {
       throw error;
     }
+    const currentDb = databaseNameFromUrl(adminUrl);
+    if (!reuseDbAllowed(currentDb, reuseValue)) {
+      console.error(reuseDbDeniedReason(currentDb));
+      return 1;
+    }
+    databaseUrl = adminUrl;
+    console.log(`没有 CREATEDB 权限：复用当前库 ${currentDb}，先清空全部表`);
   } finally {
     await admin.end();
   }
