@@ -10,6 +10,7 @@ import type { Route } from "./+types/photos";
 
 import { requireUser } from "../auth/session.server";
 import { canViewAssignment } from "../core/assignment-view";
+import { safePhotoContentType } from "../core/photo-content-type";
 import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { getServerPhotoStore } from "../photos/photo-store.server";
@@ -17,8 +18,12 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 // 路由级响应头：loader 自己的 Response 已带这些头，但 `/photos/<ref>.data`
 // 由框架把 loader 结果包成 turbo-stream 另发，不会带上 loader 的头。这里
 // 再声明一次，保证两种请求都不被共享缓存存下（#236 决定 B1）。
+// nosniff（#319）：Content-Type 之外浏览器不得自行嗅探内容类型。
 export function headers() {
-  return { "Cache-Control": "private, no-store" };
+  return {
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+  };
 }
 
 export async function loader({ params, request }: Route.LoaderArgs) {
@@ -44,11 +49,15 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   // 存储层可能给出 ArrayBuffer 视图（如 Buffer），BodyInit 要 ArrayBuffer
-  // 背书的 Uint8Array，复制一份装进新 buffer。
+  // 背书的 Uint8Array，复制一份装进新 buffer。contentType 再过一遍白名单
+  // （#319）：写入侧已挡，这里兜住旧数据或存储被写入的脏值（text/html
+  // 一类直接当附件下载，不给浏览器当页面渲染的机会），并加 nosniff。
   return new Response(new Uint8Array(photo.data), {
     headers: {
-      "Content-Type": photo.contentType ?? "application/octet-stream",
+      "Content-Type":
+        safePhotoContentType(photo.contentType) ?? "application/octet-stream",
       "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
