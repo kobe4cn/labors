@@ -32,11 +32,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 界面语言来自用户偏好 / lang cookie（#76），不再依赖开发会话。
   // homePath（issue 155）：错误页「回到首页」指向本角色首页——Requester 有
   // /requester/jobs，Worker、Operator 还没有首页，和未登录一样回 /。
-  // getLang 内部会再读一次用户，本票接受多读一次库，不改它的签名。
+  // lang 与 homePath 基于同一个 user，只读一次库（#252）。
   // 只返回这两个字段，手机号、id 等用户信息不进 hydration 数据。
   const user = await getCurrentUser(request);
   const homePath = user?.role === "requester" ? "/requester/jobs" : "/";
-  return { lang: await getLang(request), homePath };
+  return { lang: await getLang(request, { user }), homePath };
 }
 
 // 语言切换器条（#76）：POST 到 /lang 保存偏好（已登录写 users.lang，未登录
