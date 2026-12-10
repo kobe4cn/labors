@@ -39,6 +39,11 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 业务规则（金额拆分、状态流转等）先抽成 `app/` 下的纯函数再测，不要只靠页面测试覆盖。
 - 处理不可信输入的票（跳转地址、手机号、语言、照片 ref、文件名、金额……），准备阶段就在验收标准里逐条列出要挡的输入类别和预期结果，至少包括：控制字符（TAB/LF/CR/NUL 等 C0 和 DEL）、反斜杠、`//` 开头、全角或其他非 ASCII 的近形字符（全角斜杠等）、空串、超长串、非字符串。实现时直接复用共用的恶意输入用例集 `app/test/malicious-inputs.ts`：按类别导出带 `label` 的只读用例数组——`controlChars`（C0 控制字符和 DEL）、`slashBackslash`（反斜杠和斜杠组合）、`protocolAndAt`（协议和 `@` 形式）、`nonAsciiLookalikes`（非 ASCII 近形字符）、`emptyAndLong`（空串、只有空白、超长串）、`nonStrings`（非字符串，含只有一个合法值的数组），另有合并的 `allMaliciousStrings`。新校验函数的测试照 `app/test/malicious-inputs.test.ts` 接：每个函数一个 `describe`、每个类别一个 `it.each`，断言回落到安全值或校验失败；不要在别的模块测试里再抄一套用例。
 - 安全检查的测试要「去掉检查就变红」：只测正常输入、或只测框架本身会挡的输入，不算覆盖。
+- 新增路由时，同一张票里把它加进 `scripts/smoke-prod.ts` 的地址泄露检查清单 `leakPaths`（`smoke:prod` 会比对 `app/routes.ts`，漏加直接失败，#179）。
+- 权限门禁的测试至少覆盖：每个不该进的角色得 403，页面请求和对应的 `.data` 请求都要测；同一角色的每个权限档位（Operator 目前是 general / finance）各测一次放行或 403；权限列为空值和脏值（大小写不同、带空格、未知值）时按最小权限处理（造脏值需临时去约束，见下一条）。`requireOperator` 不要传 `"general"`——它等于不传，区分不出权限。
+- 迁移里给已有数据加 CHECK / NOT NULL / UNIQUE 约束时，PR 说明里附一条预检 SQL（找出会让迁移失败的行）：`drizzle-kit migrate` 撞上约束只返回 exit 1、不打印原因（#216）。
+- 测试里要临时改共享测试库的结构（DROP / ADD 约束等）时，放进事务或 `finally` 里恢复，进程中途被杀也不能让测试库一直缺约束。
+- 生产里走不到的路径（例如支付网关未接入时发布直接 503），在 PR 的 Browser check 里写明「生产走不到、截图来自开发服务」，并在对应 issue 记一条接入后补 `smoke:prod` 的后续项（如 #169）。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
 
 ## 编码规范
@@ -102,7 +107,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 浏览器验收
 
-1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行）：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004）。
+1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行）：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004，财务权限 finance）、`operator-2`（+64210000005，普通运营 general）。
 2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
 3. 登录：打开 `http://127.0.0.1:5173/login`，输入测试账号的手机号（如 `021 000 0002`）提交 → 开发环境验证码打印在服务器日志里，`grep '\[sms\]' /tmp/dev.log` 取 6 位数字（日志只露手机号后 3 位）→ 填入登录。退出用表单 POST `/logout`。
 4. 查错：`grep -n -i error /tmp/dev.log`。
