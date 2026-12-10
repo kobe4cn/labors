@@ -3,12 +3,15 @@
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId 也会被覆盖），不信任表单。
 // - 角色映射：requester → publishJob / accept / reject；worker → grab /
-//   checkIn / submitCompletionEvidence / raiseDispute；operator → runPayout /
-//   advanceToNow / listPayouts / getLedger；getJob / listOpenJobs /
-//   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
-//   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
-//   app/core/job-view.ts），getAssignment 按查看者裁剪定位（#167，见
-//   app/core/assignment-view.ts）。Operator 的运营 / 财务权限划分留给 #8。
+//   checkIn / submitCompletionEvidence / raiseDispute；operator →
+//   advanceToNow；财务 Operator（operatorPermission = "finance"）→
+//   runPayout / listPayouts / getLedger——这三个资金命令只有财务权限能调，
+//   普通运营（含未设权限）和其他角色一律 403，advanceToNow 两种 Operator
+//   权限都能调（ADR 0006，operator_permission 列见 #216）；getJob /
+//   listOpenJobs / getAssignment 所有登录用户都可调，其中 getJob /
+//   listOpenJobs 返回的地址按查看者裁剪（#164：Grab 前只给 Suburb 和
+//   城市，见 app/core/job-view.ts），getAssignment 按查看者裁剪定位
+//   （#167，见 app/core/assignment-view.ts）。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
 import { data } from "react-router";
@@ -48,13 +51,13 @@ export interface Commands {
    * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
    */
   raiseDispute(assignmentId: string): Promise<Assignment>;
-  /** Operator 触发 Payout，操作者记录为会话用户。 */
+  /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
   advanceToNow(): Promise<void>;
-  /** Operator 查已发生的 Payout。 */
+  /** 财务 Operator（ADR 0006）查已发生的 Payout。 */
   listPayouts(): Promise<Payout[]>;
-  /** Operator 查账本。 */
+  /** 财务 Operator（ADR 0006）查账本。 */
   getLedger(): Promise<LedgerEntry[]>;
   /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
@@ -70,6 +73,15 @@ export interface Commands {
 export function commandsFor(user: User, marketplace: Marketplace): Commands {
   function denyIfNot(...roles: UserRole[]): void {
     if (!roles.includes(user.role)) {
+      throw data(null, { status: 403 });
+    }
+  }
+
+  // 财务专属命令（ADR 0006）：先挡角色，再挡权限——operatorPermission
+  // 不是 finance（含未设置，按普通运营对待）的 Operator 同样 403。
+  function denyIfNotFinance(): void {
+    denyIfNot("operator");
+    if (user.operatorPermission !== "finance") {
       throw data(null, { status: 403 });
     }
   }
@@ -105,7 +117,7 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
       return marketplace.raiseDispute(user.id, assignmentId);
     },
     async runPayout() {
-      denyIfNot("operator");
+      denyIfNotFinance();
       return marketplace.runPayout(user.id);
     },
     async advanceToNow() {
@@ -113,11 +125,11 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
       return marketplace.advanceToNow();
     },
     async listPayouts() {
-      denyIfNot("operator");
+      denyIfNotFinance();
       return marketplace.listPayouts();
     },
     async getLedger() {
-      denyIfNot("operator");
+      denyIfNotFinance();
       return marketplace.getLedger();
     },
     async getJob(id) {

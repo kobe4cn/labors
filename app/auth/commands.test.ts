@@ -305,15 +305,42 @@ describe("命令门面的角色收口", () => {
     );
   });
 
-  it("runPayout、advanceToNow、listPayouts、getLedger：Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
+  it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
     const { marketplace } = setup();
-    const operator = commandsFor(USERS.operator, marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
 
-    await expect(operator.advanceToNow()).resolves.toBeUndefined();
-    const payout = await operator.runPayout();
+    await expect(financeOperator.advanceToNow()).resolves.toBeUndefined();
+    const payout = await financeOperator.runPayout();
     expect(payout.operatorId).toBe("operator-1");
-    await expect(operator.listPayouts()).resolves.toHaveLength(1);
-    await expect(operator.getLedger()).resolves.toHaveLength(0);
+    await expect(financeOperator.listPayouts()).resolves.toHaveLength(1);
+    await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
+  });
+
+  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / getLedger 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
+    const { marketplace } = setup();
+    // USERS.operator 没设 operatorPermission：两种普通运营只差有没有键。
+    const generalOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+    );
+    const unsetOperator = commandsFor(USERS.operator, marketplace);
+
+    for (const commands of [generalOperator, unsetOperator]) {
+      await expectForbidden("general Operator 调 runPayout", () =>
+        commands.runPayout(),
+      );
+      await expectForbidden("未设权限 Operator 调 listPayouts", () =>
+        commands.listPayouts(),
+      );
+      await expectForbidden("Operator 调 getLedger", () =>
+        commands.getLedger(),
+      );
+      // advanceToNow 不分权限：去掉财务判断时这行不能跟着变 403。
+      await expect(commands.advanceToNow()).resolves.toBeUndefined();
+    }
   });
 
   it("getJob、listOpenJobs、getAssignment 所有登录用户都可调；地址按查看者裁剪：open 单 Worker 只见 Suburb 和城市（AC1），Grab 后本单 Worker 完整、别人只见 Suburb 和城市（AC2）", async () => {
@@ -498,7 +525,11 @@ describe("命令门面的角色收口", () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const operator = commandsFor(USERS.operator, marketplace);
+    // Payout 只有财务 Operator 能调（ADR 0006）。
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
 
     const job = await requester.publishJob(publishInput());
     const assignment = await worker.grab(job.id);
@@ -510,7 +541,7 @@ describe("命令门面的角色收口", () => {
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
 
-    const payout = await operator.runPayout();
+    const payout = await financeOperator.runPayout();
     expect(payout.operatorId).toBe("operator-1");
     expect(payout.lines).toMatchObject([
       { workerId: "worker-1", amount: 10_000 },
