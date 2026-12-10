@@ -1,0 +1,204 @@
+// /worker/jobs 与 /worker 入口的 loader 契约（#235）：未登录 302 到
+// /login?redirectTo=…，Requester / Operator 403（布局 loader 与页面 loader
+// 并行跑，本页必须自己挡，app/routes.ts 注释）；可抢列表只含 open 单，
+// 字段逐个下发，时间窗在服务端格式化成展示串，地址按查看者裁剪（Grab
+// 前只有区 / 城市，#164，不下发 street / postcode），按开始时间升序。
+// /worker 本身 302 到 /worker/jobs。mock 夹具见 app/test/worker-routes.ts
+//（写法源自 app/routes/requester.jobs.test.ts / requester.jobs.$jobId.test.ts）。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/worker.jobs";
+import type { Route as IndexRoute } from "./+types/worker.index";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedOpenJob,
+  seedWorkerRouteUsers,
+  workerRouteRepositoryModule,
+  workerRouteMarketplaceModule,
+  workerRouteState,
+} from "../test/worker-routes";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+/** 可抢列表页 + 登录（worker.jobs 与 session.server 在同一轮 registry）。 */
+async function loadJobs() {
+  vi.resetModules();
+  const { loader } = await import("./worker.jobs");
+  const { commitLogin } = await import("../auth/session.server");
+  return { loader, commitLogin };
+}
+
+/** /worker 入口页 + 登录（worker.index 与 session.server 同一轮）。 */
+async function loadIndex() {
+  vi.resetModules();
+  const { loader } = await import("./worker.index");
+  const { commitLogin } = await import("../auth/session.server");
+  return { loader, commitLogin };
+}
+
+function jobsLoaderArgs(
+  headers: Record<string, string> = {},
+): Route.LoaderArgs {
+  return {
+    request: new Request("http://x/worker/jobs", { headers }),
+    params: {},
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+function indexLoaderArgs(
+  headers: Record<string, string> = {},
+): IndexRoute.LoaderArgs {
+  return {
+    request: new Request("http://x/worker", { headers }),
+    params: {},
+    context: {},
+  } as IndexRoute.LoaderArgs;
+}
+
+describe("/worker/jobs loader：角色门禁", () => {
+  it("未登录：302 到 /login，Location 带回跳地址", async () => {
+    const { loader } = await loadJobs();
+
+    const caught = await catchThrown(() => loader(jobsLoaderArgs()));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent("/worker/jobs"),
+    );
+  });
+
+  it("Requester 登录：403", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      loader(jobsLoaderArgs({ Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Operator 登录：同样 403", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const caught = await catchThrown(() =>
+      loader(jobsLoaderArgs({ Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+});
+
+describe("/worker/jobs loader：可抢列表", () => {
+  it("Worker 登录：返回 open 单的行——标题、金额、格式化时间窗、区 / 城市；不下发 street / postcode（#164）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    expect(result.rows).toHaveLength(1);
+    const row = result.rows[0];
+    expect(row.id).toBe(job.id);
+    expect(row.title).toBe("Garden tidy-up");
+    expect(row.status).toBe("open");
+    expect(row.priceCents).toBe(12000);
+    // 新西兰本地时间（Pacific/Auckland，NZDT +13）：12 Jan 2027 9:00–11:00。
+    expect(row.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
+    expect(row.addressSuburb).toBe("Mt Wellington");
+    expect(row.addressCity).toBe("Auckland");
+    // Grab 前的地址裁剪（#164）：street / postcode 不在行里。
+    expect("addressStreet" in row).toBe(false);
+    expect("addressPostcode" in row).toBe(false);
+  });
+
+  it("按开始时间升序排列（早开始的排前面）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const later = await seedOpenJob(workerRouteState.repo!);
+    // 再建一张早 2 小时开始的单（改标题，好按标题断言顺序）。
+    await workerRouteState.repo!.updateJob({
+      ...(await seedOpenJob(workerRouteState.repo!)),
+      title: "House cleaning",
+      timeWindow: {
+        start: new Date("2027-01-11T18:00:00Z"),
+        end: new Date("2027-01-11T20:00:00Z"),
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ title: string }>;
+    };
+
+    expect(result.rows.map((row) => row.title)).toEqual([
+      "House cleaning",
+      later.title,
+    ]);
+  });
+
+  it("没有可抢单：返回空列表", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+    };
+
+    expect(result.rows).toEqual([]);
+  });
+});
+
+describe("/worker 入口（worker.index）", () => {
+  it("未登录：302 到 /login", async () => {
+    const { loader } = await loadIndex();
+
+    const caught = await catchThrown(() => loader(indexLoaderArgs()));
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+  });
+
+  it("Worker 登录：302 到 /worker/jobs", async () => {
+    const { loader, commitLogin } = await loadIndex();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // redirect 是 return（不是 throw）：loader 正常返回 Response。
+    const result = await loader(indexLoaderArgs({ Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe("/worker/jobs");
+  });
+
+  it("Requester 登录：403", async () => {
+    const { loader, commitLogin } = await loadIndex();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      loader(indexLoaderArgs({ Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+});

@@ -1,0 +1,375 @@
+// /worker/jobs/:jobId 的 loader / action 契约（#235）：loader 角色门禁
+//（未登录 302、Requester 403，布局与页面 loader 并行跑，本页自己挡）、字段
+// 逐个下发（taken 由 Job status 推出，被抢后 true）；action 抢单——先挡
+// 跨站 POST 再 requireRole，不存在的 404；抢走成功 return redirect 到
+// /worker/assignments/<id>；别人先抢（或并发后到）时 Core 抛的是普通
+// Error（app/core/marketplace.ts 的 grab），catch 后重读 Job 判 status：
+// 非 open 返回 409 + taken，不按消息字符串匹配、不冒 500。
+// mock 夹具见 app/test/worker-routes.ts（写法源自
+// app/routes/requester.jobs.new.test.ts / requester.jobs.$jobId.test.ts）。
+import type { ShouldRevalidateFunctionArgs } from "react-router";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/worker.jobs.$jobId";
+import type { Route as JobsRoute } from "./+types/worker.jobs";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedOpenJob,
+  seedWorkerRouteUsers,
+  workerRouteRepositoryModule,
+  workerRouteMarketplaceModule,
+  workerRouteState,
+} from "../test/worker-routes";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+/** 详情路由 + 列表路由（验「抢单后列表不再有」）+ 登录，同一轮 registry。 */
+async function loadRoutes() {
+  vi.resetModules();
+  const detail = await import("./worker.jobs.$jobId");
+  const list = await import("./worker.jobs");
+  const { commitLogin } = await import("../auth/session.server");
+  return { detail, list, commitLogin };
+}
+
+function detailLoaderArgs(
+  jobId: string,
+  headers: Record<string, string> = {},
+): Route.LoaderArgs {
+  return {
+    request: new Request(`http://x/worker/jobs/${jobId}`, { headers }),
+    params: { jobId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+function jobsLoaderArgs(
+  headers: Record<string, string> = {},
+): JobsRoute.LoaderArgs {
+  return {
+    request: new Request("http://x/worker/jobs", { headers }),
+    params: {},
+    context: {},
+  } as JobsRoute.LoaderArgs;
+}
+
+/** 抢单 action 的 args：POST 到详情页自身；Origin 默认同站，noOrigin 供
+ * 「只带外站 Referer」的用例去掉它（headers 只能覆盖不能删）。 */
+function actionArgs(
+  jobId: string,
+  headers: Record<string, string> = {},
+  options: { noOrigin?: boolean } = {},
+): Route.ActionArgs {
+  const base: Record<string, string> = options.noOrigin
+    ? {}
+    : { Origin: "http://x" };
+  return {
+    request: new Request(`http://x/worker/jobs/${jobId}`, {
+      method: "post",
+      headers: { ...base, ...headers },
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+describe("/worker/jobs/:jobId loader：角色门禁", () => {
+  it("未登录：302 到 /login，Location 带回跳地址", async () => {
+    const { detail } = await loadRoutes();
+
+    const caught = await catchThrown(() =>
+      detail.loader(detailLoaderArgs("job-1")),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent("/worker/jobs/job-1"),
+    );
+  });
+
+  it("Requester 登录：403", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      detail.loader(detailLoaderArgs("job-1", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+});
+
+describe("/worker/jobs/:jobId loader：详情字段", () => {
+  it("Worker 登录：逐个下发标题、描述、金额、时间窗、状态、taken false、区 / 城市；不带 street / postcode（#164）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    expect(result.title).toBe("Garden tidy-up");
+    expect(result.description).toEqual({ text: "Mow the lawn", lang: "en" });
+    expect(result.priceCents).toBe(12000);
+    // 新西兰本地时间（Pacific/Auckland，NZDT +13）：12 Jan 2027 9:00–11:00。
+    expect(result.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
+    expect(result.status).toBe("open");
+    expect(result.taken).toBe(false);
+    expect(result.addressSuburb).toBe("Mt Wellington");
+    expect(result.addressCity).toBe("Auckland");
+    // Grab 前的地址裁剪（#164）：street / postcode 不在 loader 数据里。
+    expect("addressStreet" in result).toBe(false);
+    expect("addressPostcode" in result).toBe(false);
+  });
+
+  it("不存在的 jobId：404（jobs.id 是 text，任意字符串只是查不到）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      detail.loader(detailLoaderArgs("nonexistent", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; taken: boolean };
+
+    expect(result.status).toBe("grabbed");
+    expect(result.taken).toBe(true);
+  });
+});
+
+describe("/worker/jobs/:jobId action：抢单", () => {
+  it("Worker 抢单成功：302 到 /worker/assignments/<assignment.id>，Assignment 已建立（Job 价格即 Worker 到手，不走网关）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await detail.action(actionArgs(job.id, { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    // 跳到 Assignment 详情，不是回到列表。
+    expect(response.headers.get("Location")).toMatch(
+      /^\/worker\/assignments\//,
+    );
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].workerId).toBe("worker-1");
+    expect(assignments[0].jobId).toBe(job.id);
+    expect(assignments[0].status).toBe("grabbed");
+    expect(response.headers.get("Location")).toBe(
+      `/worker/assignments/${assignments[0].id}`,
+    );
+    // Grab 不动钱（#49 决定 A1：抢单不调网关）。
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(await workerRouteState.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("抢单成功后，可抢列表里不再有这张单（别的 Worker 也看不到）", async () => {
+    const { detail, list, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie1 = await commitLogin(new Request("http://x/"), "worker-1");
+    const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
+
+    await detail.action(actionArgs(job.id, { Cookie: cookie1 }));
+
+    const rows = ((await list.loader(jobsLoaderArgs({ Cookie: cookie2 }))) as {
+      rows: Array<{ id: string }>;
+    }).rows;
+    expect(rows.map((row) => row.id)).not.toContain(job.id);
+    expect(rows).toHaveLength(0);
+  });
+
+  it("第二个 Worker 抢同一单：返回 409 和 taken: true，不是 500", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const result = (await detail.action(
+      actionArgs(job.id, { Cookie: cookie }),
+    )) as {
+      data: { taken: boolean };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.taken).toBe(true);
+  });
+
+  it("并发抢单（Promise.all 两个 action）：一个 302、一个 409，都不是 500，只产生一个 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie1 = await commitLogin(new Request("http://x/"), "worker-1");
+    const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
+
+    // claimJob 的检查与置位在同一同步段（ADR 0005），先到的赢；后到的
+    // grab 抛普通 Error，action 重读 Job 后按「已被抢走」返回 409。
+    const results = await Promise.all([
+      detail.action(actionArgs(job.id, { Cookie: cookie1 })),
+      detail.action(actionArgs(job.id, { Cookie: cookie2 })),
+    ]);
+    const statuses = results.map((result) =>
+      result instanceof Response
+        ? result.status
+        : (result as { init: ResponseInit }).init.status,
+    );
+    expect(statuses).toHaveLength(2);
+    expect(statuses).toContain(302);
+    expect(statuses).toContain(409);
+    expect(statuses).not.toContain(500);
+
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    // 赢的是两个 Worker 之一（先到的那个），不能是别的值。
+    expect(["worker-1", "worker-2"]).toContain(assignments[0].workerId);
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，且不产生 Assignment、不扣款、Job 仍是 open（#226）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      detail.action(
+        actionArgs(job.id, {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+  });
+
+  it("只带外站 Referer（无 Origin）的 POST：同样 403，不产生 Assignment（#226）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      detail.action(
+        actionArgs(
+          job.id,
+          { Cookie: cookie, Referer: "https://evil.example/x" },
+          { noOrigin: true },
+        ),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
+  it("未登录 POST：302 到 /login，不产生 Assignment", async () => {
+    const { detail } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+
+    const caught = await catchThrown(() => detail.action(actionArgs(job.id)));
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
+  it("Requester 登录 POST：403，不产生 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      detail.action(actionArgs(job.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
+  it("不存在的 jobId POST：404", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      detail.action(actionArgs("nonexistent", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+describe("/worker/jobs/:jobId shouldRevalidate：抢单输了要重读 loader", () => {
+  // React Router 默认在 action 返回 4xx 后不重跑 loader；不覆盖的话，抢单
+  // 输给别人（409）后页面仍停在 open（PR #292 评审阻断项）。
+  function args(
+    actionStatus: number | undefined,
+    defaultShouldRevalidate: boolean,
+  ): ShouldRevalidateFunctionArgs {
+    return {
+      actionStatus,
+      defaultShouldRevalidate,
+    } as ShouldRevalidateFunctionArgs;
+  }
+
+  it("action 409（已被抢走）：即使框架默认不重读，也返回 true", async () => {
+    const { detail } = await loadRoutes();
+    expect(detail.shouldRevalidate(args(409, false))).toBe(true);
+  });
+
+  it("其他情况沿用框架默认", async () => {
+    const { detail } = await loadRoutes();
+    expect(detail.shouldRevalidate(args(400, false))).toBe(false);
+    expect(detail.shouldRevalidate(args(undefined, true))).toBe(true);
+    expect(detail.shouldRevalidate(args(undefined, false))).toBe(false);
+  });
+});

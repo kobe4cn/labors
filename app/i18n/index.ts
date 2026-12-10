@@ -6,12 +6,14 @@ import enCommon from "./en/common";
 import enError from "./en/error";
 import enOperator from "./en/operator";
 import enRequester from "./en/requester";
+import enWorker from "./en/worker";
 import zhCnAuth from "./zh-CN/auth";
 import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
 import zhCnOperator from "./zh-CN/operator";
 import zhCnRequester from "./zh-CN/requester";
+import zhCnWorker from "./zh-CN/worker";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
@@ -23,6 +25,7 @@ const en = {
   ...enRequester,
   ...enError,
   ...enOperator,
+  ...enWorker,
 };
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
@@ -31,6 +34,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnRequester,
   ...zhCnError,
   ...zhCnOperator,
+  ...zhCnWorker,
 };
 
 export const dictionaries: Record<Lang, Record<string, string>> = {

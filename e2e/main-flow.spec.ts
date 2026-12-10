@@ -5,10 +5,12 @@
 // 一次（发码 60 秒限频）。本票做 Requester 侧已有页面的真实断言：发布页
 // 无支付入口、列表 / 详情的价格拆分、404 与 403；发布页的 UI 发布是
 // test.fixme（需要在线支付网关，尚未开票），Job 由 support/flow 夹具发布。
-// #232 起 Worker / Requester 的动作也由 support/flow 夹具代做（Worker 端
-// 与 Acceptance / 打回 / Payout 页面还没做），在 Requester 详情页断言状态
-// 推进：第一张 Job 走到 Accepted，第二张跑打回 → Dispute；对应 UI 步骤是
-// test.fixme（标各自归属的子票）。
+// Worker 侧（#235）：可抢列表 → 详情抢单 → Assignment 详情 → 列表消失 →
+// worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
+// #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
+// Check-in / Evidence 与 Acceptance / 打回 / Payout 页面还没做），在 Requester
+// 详情页断言状态推进：第一张 Job（worker-1 在 UI 上抢的那张）走到 Accepted，
+// 第二张跑打回 → Dispute；对应 UI 步骤是 test.fixme（标各自归属的子票）。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -27,6 +29,9 @@ import {
 
 const REQUESTER_PHONE = "+64210000001";
 const WORKER_PHONE = "+64210000002";
+// worker-2（#235）：看「已被抢走」的第二个 Worker，自己占一个 context，
+// 整场只登录一次（发码 60 秒限频）。
+const WORKER2_PHONE = "+64210000003";
 // seed 只建 requester-1（app/db/seed.ts）：现建第二个 Requester，用来断言
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
@@ -53,8 +58,11 @@ async function expectJobStatus(page: Page, jobId: string, status: string) {
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
+  let worker2Page: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
+  /** worker-1 在 UI 上抢第一张 Job 得到的 Assignment id（#235）。 */
+  let assignmentId = "";
   /** Dispute 支线的第二张 Job id（与第一张分开，accept 与 dispute 互斥）。 */
   let disputeJobId = "";
 
@@ -66,11 +74,15 @@ test.describe.serial("主链路", () => {
     workerPage = await (
       await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
     ).newPage();
+    worker2Page = await (
+      await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
+    ).newPage();
   });
 
   test.afterAll(async () => {
     await requesterPage?.context().close();
     await workerPage?.context().close();
+    await worker2Page?.context().close();
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
@@ -195,6 +207,90 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // Worker 侧（#235，票面 Browser check）：可抢列表 → 详情抢单 → Assignment
+  // 详情 → 列表消失 → worker-2 看「已被抢走」→ requester 打开 worker 区 403。
+  // 夹具发过两张同名单（本单与「别的 Requester」那张，标题都是
+  // E2E main flow job），列表断言用卡片链接的 href 区分。
+  test("worker-1 可抢列表：有夹具发布的 Job，卡片上没有抢单按钮", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    const card = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("E2E main flow job");
+    await expect(card).toContainText("NZ$120.00");
+    // 卡片是整卡链接，不带抢单按钮（抢单只在详情页底部操作栏）。
+    await expect(card.getByRole("button")).toHaveCount(0);
+  });
+
+  test("worker-1 抢单：详情点 Grab this job，跳到 Assignment 详情", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/jobs/${jobId}`);
+
+    const grab = page.getByRole("button", { name: "Grab this job" });
+    await expect(grab).toBeVisible();
+    await grab.click();
+
+    // 抢单成功 302 到 Assignment 详情：URL、工单标题、「已抢单」状态。
+    await expect(page).toHaveURL(/\/worker\/assignments\/[0-9a-f-]+$/);
+    assignmentId = new URL(page.url()).pathname.split("/").pop()!;
+    await expect(
+      page.getByRole("heading", { name: "E2E main flow job" }),
+    ).toBeVisible();
+    await expect(page.getByText("Grabbed")).toBeVisible();
+  });
+
+  test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
+    // 「别的 Requester」那张仍是 open，标题相同，还在列表里。
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+  });
+
+  test("worker-2：列表里没有这张单，详情按钮是禁用的 Already grabbed", async () => {
+    const page = worker2Page!;
+    await login(page, WORKER2_PHONE, "/worker/jobs");
+
+    await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+
+    // 直接打开已被抢走的工单详情：按钮原位变禁用的「已被抢走」。
+    await page.goto(`/worker/jobs/${jobId}`);
+    const taken = page.getByRole("button", { name: "Already grabbed" });
+    await expect(taken).toBeVisible();
+    await expect(taken).toBeDisabled();
+  });
+
+  test("worker-2 抢单输给别人：页面开着时单被抢走，点按钮后原位变禁用的 Already grabbed", async () => {
+    // PR #292 评审阻断项：action 409 后框架默认不重读 loader，按钮曾停在
+    // 可点的 Grab this job、没有任何提示。先打开详情，再由夹具代 worker-1
+    // 抢走，worker-2 才点按钮。
+    const page = worker2Page!;
+    const raceJob = await publishE2eJob("requester-1", "E2E race job");
+    await page.goto(`/worker/jobs/${raceJob.id}`);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeVisible();
+
+    await grab("worker-1", raceJob.id);
+    await grabButton.click();
+
+    const taken = page.getByRole("button", { name: "Already grabbed" });
+    await expect(taken).toBeVisible();
+    await expect(taken).toBeDisabled();
+    await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
+  });
+
+  test("requester-1 打开 /worker/jobs：403 错误页", async () => {
+    const page = requesterPage!;
+    const response = await page.goto("/worker/jobs");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+  });
+
   // 运营后台编辑 Category 参数（#180，票面 Browser check）：普通运营
   // operator-2 打开 Category 列表 → 进 Plumbing 编辑页 → 改 Call-out Fee
   // 保存 → 列表显示新值；再提交负数 → 留在编辑页、字段下报错、值回填、
@@ -254,23 +350,23 @@ test.describe.serial("主链路", () => {
   });
 
   // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在
-  // 下一个用例里代做（support/flow 直调 Marketplace 命令）。
-  test.fixme("Worker 在 Grab 列表里抢单（#235）", async () => {});
+  // 下一个用例里代做（support/flow 直调 Marketplace 命令）。抢单已由上面
+  // worker-1 的 UI 用例完成（#235）。
   test.fixme("Worker 视图：我的工单与 Timeline（#237）", async () => {});
   test.fixme("Worker 的 Check-in 与提交 Completion Evidence（#238）", async () => {});
 
   test("第一张 Job：夹具代 worker-1 推进，详情页状态逐步到 Accepted", async () => {
     const page = requesterPage!;
-    const assignment = await grab("worker-1", jobId);
+    // 抢单已在 worker-1 的 UI 用例里做过（#235），这里接着那张 Assignment。
     await expectJobStatus(page, jobId, "Grabbed");
 
-    await checkIn("worker-1", assignment.id);
+    await checkIn("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Checked in");
 
-    await submitEvidence("worker-1", assignment.id);
+    await submitEvidence("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Evidence submitted");
 
-    await acceptAssignment("requester-1", assignment.id);
+    await acceptAssignment("requester-1", assignmentId);
     await expectJobStatus(page, jobId, "Accepted");
   });
 

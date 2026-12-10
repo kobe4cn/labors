@@ -1,0 +1,119 @@
+// Worker 可抢列表的渲染测试（#235）：卡片显示标题、到手金额、区 / 城市
+// 与时间窗口，整张卡链接到详情页；卡片上不放抢单按钮（票面：抢单只在
+// 详情页底部操作栏）。写法照 app/routes/requester.jobs.render.test.tsx
+//（createRoutesStub + 两层 hydrationData + renderToStaticMarkup 查串），
+// 布局与页面两层一起挂进 stub，顺带验证外壳的导航接线。
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+import { describe, expect, it } from "vitest";
+
+import WorkerLayout from "./worker";
+import WorkerJobsPage from "./worker.jobs";
+import type { Lang } from "../i18n";
+
+// 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
+const ROWS: Array<{
+  id: string;
+  title: string;
+  status: "open";
+  priceCents: number;
+  timeWindowText: string;
+  addressSuburb: string | null;
+  addressCity: string | null;
+}> = [
+  {
+    id: "job-1",
+    title: "Garden tidy-up",
+    status: "open",
+    priceCents: 12000,
+    timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
+    addressSuburb: "Mount Eden",
+    addressCity: "Auckland",
+  },
+];
+
+function renderJobs(
+  rows: typeof ROWS,
+  lang: Lang = "en",
+): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/worker",
+      path: "/worker",
+      Component: WorkerLayout,
+      children: [
+        {
+          id: "routes/worker.jobs",
+          path: "jobs",
+          Component: WorkerJobsPage,
+        },
+      ],
+    },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/worker/jobs"]}
+      hydrationData={{
+        loaderData: {
+          "routes/worker": { lang },
+          "routes/worker.jobs": { lang, rows },
+        },
+      }}
+    />,
+  );
+}
+
+describe("/worker/jobs 渲染（en）", () => {
+  it("卡片有标题、到手金额、区 / 城市与时间窗口，整卡链接到详情", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Mount Eden, Auckland");
+    expect(html).toContain("12 Jan 2027, 9:00 am – 11:00 am");
+    // Job 价格即 Worker 到手金额（ADR 0004），卡片上只出现这一笔钱。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+    expect(html).toContain('href="/worker/jobs/job-1"');
+  });
+
+  it("卡片上不放抢单按钮（抢单只在详情页）", () => {
+    const html = renderJobs(ROWS);
+
+    // 布局导航与外壳都没有 form / button，页面里出现 <form 即抢单入口。
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("Grab this job");
+    expect(html).not.toContain("<button");
+  });
+});
+
+describe("/worker/jobs 渲染（zh-CN）", () => {
+  it("中文文案与到手金额显示，卡片无抢单按钮", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Mount Eden, Auckland");
+    expect(html).toContain("12 Jan 2027, 9:00 am – 11:00 am");
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+    // 导航里的「抢单」与按钮文案同字，不能用它断言按钮不存在；
+    // 用结构判别：没有 form / button 就没有抢单入口。
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("<button");
+  });
+});
+
+describe("/worker/jobs 空状态", () => {
+  it("没有可抢工单时显示空状态文案，不出卡片", () => {
+    const html = renderJobs([], "en");
+
+    expect(html).toContain("No open jobs right now");
+    expect(html).toContain("New jobs will appear here — check back soon.");
+    expect(html).not.toContain("Garden tidy-up");
+    expect(html).not.toContain('href="/worker/jobs/job-1"');
+  });
+
+  it("中文空状态文案", () => {
+    const html = renderJobs([], "zh-CN");
+
+    expect(html).toContain("现在没有可抢的工单");
+    expect(html).toContain("新工单会出现在这里，记得常回来看看。");
+  });
+});

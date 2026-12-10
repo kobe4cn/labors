@@ -1,0 +1,183 @@
+// Worker 的工单详情（#235，design-system/labors/pages/worker.md「工单
+// 详情」）：到手金额 + 状态徽章、标题、时间窗口、地点（Grab 前按查看者
+// 裁剪，只有区 / 城市，#164）、描述；底部固定操作栏里唯一的 accent 按钮
+// 「抢单」（MASTER.md：accent 只给抢单，整宽 48px）。被抢走后（别人先抢
+// 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
+// 读后的 taken 都渲染同一个禁用态。
+import {
+  Form,
+  data,
+  redirect,
+  type ShouldRevalidateFunctionArgs,
+  useActionData,
+  useLoaderData,
+} from "react-router";
+import type { Route } from "./+types/worker.jobs.$jobId";
+
+import { commandsFor } from "../auth/commands";
+import { requireRole } from "../auth/session.server";
+import { rejectCrossSitePost } from "../http.server";
+import { getServerMarketplace } from "../core/marketplace.server";
+import { t } from "../i18n";
+import { formatTimeWindow } from "../i18n/datetime";
+import { getLang } from "../i18n/lang.server";
+import { Button } from "../ui/button";
+import { Card } from "../ui/card";
+import { Money } from "../ui/money";
+import { StatusBadge } from "../ui/status-badge";
+
+export async function loader({ request, params }: Route.LoaderArgs) {
+  // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
+  const user = await requireRole(request, "worker");
+  const lang = await getLang(request);
+  const marketplace = getServerMarketplace();
+  const job = await commandsFor(user, marketplace).getJob(params.jobId);
+  if (job === undefined) {
+    throw data(null, { status: 404 });
+  }
+  // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
+  return {
+    lang,
+    title: job.title,
+    description: job.description,
+    priceCents: job.price,
+    timeWindowText: formatTimeWindow(job.timeWindow, lang),
+    status: job.status,
+    taken: job.status !== "open",
+    addressSuburb: job.addressSuburb ?? null,
+    addressCity: job.addressCity ?? null,
+  };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  // 404 时框架不走本模块的 meta（root ErrorBoundary 渲染），loaderData 是
+  // undefined：回退默认语言 en（写法同 requester.jobs.$jobId.tsx）。
+  return [
+    { title: t(loaderData?.lang ?? "en", "worker.jobDetail.metaTitle") },
+  ];
+}
+
+export async function action({ request, params }: Route.ActionArgs) {
+  // 跨站 POST 不能抢单：先挡来源再动库。403 要 throw 交给 root
+  // ErrorBoundary：return 裸 Response 会变成 actionData（#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireRole(request, "worker");
+  const marketplace = getServerMarketplace();
+  const commands = commandsFor(user, marketplace);
+  if ((await commands.getJob(params.jobId)) === undefined) {
+    throw data(null, { status: 404 });
+  }
+  try {
+    const assignment = await commands.grab(params.jobId);
+    return redirect(`/worker/assignments/${assignment.id}`);
+  } catch (error) {
+    // Core 对「已被人抢走」抛普通 Error（app/core/marketplace.ts 的 grab），
+    // 没有错误类可以判断：catch 后重读 Job，status 已不是 open 就按已被
+    // 抢走返回 409 + taken；其余错误原样抛出。不按消息字符串匹配。
+    const latest = await commands.getJob(params.jobId);
+    if (latest !== undefined && latest.status !== "open") {
+      return data({ taken: true }, { status: 409 });
+    }
+    throw error;
+  }
+}
+
+// action 返回 4xx 时 React Router 默认不重跑 loader：抢单输给别人（409）
+// 后页面还停在打开时的 open 状态，按钮仍可点、没有任何提示（PR #292 评审
+// 阻断项）。409 时强制重读 loader，状态徽章与按钮都换成最新的 Job。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
+}
+
+export default function WorkerJobDetailPage() {
+  const {
+    lang,
+    title,
+    description,
+    priceCents,
+    timeWindowText,
+    status,
+    taken: loaderTaken,
+    addressSuburb,
+    addressCity,
+  } = useLoaderData<typeof loader>();
+  // 409 的 actionData 也算已被抢走：loader 重读完成前按钮就不能再点。
+  const actionData = useActionData<typeof action>();
+  const taken = loaderTaken || actionData?.taken === true;
+
+  const location = [addressSuburb, addressCity]
+    .filter((part) => part !== null && part !== "")
+    .join(", ");
+
+  return (
+    // min-h-full：内容不足一屏时也撑满外壳的滚动容器，mt-auto 才能把
+    // 底部操作栏推到贴底（MASTER.md 第 5 节「底部固定操作栏」）。
+    <div className="flex min-h-full flex-col gap-4">
+      {/* 顶部：到手金额 + 状态（Job 价格即 Worker 到手金额，ADR 0004）。 */}
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.jobDetail.youReceive")}
+          </p>
+          <p className="text-3xl font-bold tabular-nums">
+            <Money cents={priceCents} lang={lang} />
+          </p>
+        </div>
+        <StatusBadge
+          status={status}
+          label={t(lang, `common.status.${status}`)}
+        />
+      </div>
+      <h2 className="text-lg font-semibold">{title}</h2>
+      <Card>
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "common.term.timeWindow")}
+          <span className="ml-2 text-foreground tabular-nums">
+            {timeWindowText}
+          </span>
+        </p>
+        {location && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            <span className="text-foreground">{location}</span>
+          </p>
+        )}
+      </Card>
+      <section>
+        <h3 className="text-base font-semibold">
+          {t(lang, "worker.jobDetail.descriptionTitle")}
+        </h3>
+        {/* 描述按原文显示（用户内容保存原文与原文语言，#5 的 TranslatedText 后补）。 */}
+        <p className="mt-1 whitespace-pre-line text-sm">{description.text}</p>
+      </section>
+      {/* 底部固定操作栏（MASTER.md 第 5 节）：sticky 在外壳内容区的滚动
+          容器底部贴住，整宽 ≥48px 的 accent 按钮——全站唯一的 accent。 */}
+      <div className="sticky bottom-0 -mx-4 -mb-4 mt-auto border-t border-border bg-background px-4 py-3">
+        {taken ? (
+          <Button variant="accent" size="lg" disabled className="w-full">
+            {t(lang, "worker.jobDetail.taken")}
+          </Button>
+        ) : (
+          <Form method="post">
+            <Button
+              type="submit"
+              variant="accent"
+              size="lg"
+              className="w-full"
+            >
+              {t(lang, "worker.jobDetail.grab")}
+            </Button>
+          </Form>
+        )}
+      </div>
+    </div>
+  );
+}

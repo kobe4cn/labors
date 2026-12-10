@@ -1,0 +1,24 @@
+// 简体中文字典，Worker 页面的键（worker.*），与 en/worker.ts 的键集合一致
+//（Record<keyof typeof enWorker, string> 强制齐全；全量键在 index.ts 合并处校验）。
+import enWorker from "../en/worker";
+
+const zhCN: Record<keyof typeof enWorker, string> = {
+  "worker.shell.title": "可抢工单",
+  "worker.shell.navLabel": "Worker 主导航",
+  // 可抢列表（#235）
+  "worker.jobs.metaTitle": "抢单 · Labors",
+  "worker.jobs.empty.title": "现在没有可抢的工单",
+  "worker.jobs.empty.description": "新工单会出现在这里，记得常回来看看。",
+  // 工单详情（#235）：「抢单」是全站唯一的 accent 按钮
+  "worker.jobDetail.metaTitle": "工单详情 · Labors",
+  "worker.jobDetail.youReceive": "到手金额",
+  "worker.jobDetail.descriptionTitle": "工作内容",
+  "worker.jobDetail.grab": "抢单",
+  "worker.jobDetail.taken": "已被抢走",
+  "worker.jobDetail.backToList": "返回抢单",
+  // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
+  "worker.assignment.metaTitle": "我的工单 · Labors",
+  "worker.assignment.backToJobs": "返回抢单",
+};
+
+export default zhCN;
