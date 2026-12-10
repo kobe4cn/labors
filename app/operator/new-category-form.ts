@@ -60,6 +60,8 @@ export type NewCategoryFormResult =
       /** 只含填了的语言（trim 后的值），空语言不放键。 */
       names: Record<string, string>;
       params: CategoryParams;
+      /** 表单合法但 createCategory 撞 duplicate-id 时，400 回填仍要用。 */
+      values: NewCategoryValues;
     }
   | {
       ok: false;
@@ -154,7 +156,7 @@ export function parseNewCategoryForm(form: FormData): NewCategoryFormResult {
   }
 
   if (params.ok && Object.keys(errors).length === 0) {
-    return { ok: true, id: values.id, names, params: params.params };
+    return { ok: true, id: values.id, names, params: params.params, values };
   }
   return { ok: false, errors, values };
 }

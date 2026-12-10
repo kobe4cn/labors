@@ -366,6 +366,20 @@ describe("parseNewCategoryForm：合法提交", () => {
         serviceFeeRate: { bps: 525, fixed: 50 },
         evidenceType: "before-after",
       },
+      // 合法时同样带回填值：duplicate-id 的 400 回填要用（#364 路由）。
+      values: {
+        id: "test-hvac",
+        "name.en": "Garden care",
+        "name.zh-CN": "园艺",
+        callOutFee: "90",
+        minPhotos: "3",
+        priceGuideMin: "50",
+        priceGuideMax: "100",
+        warrantyDays: "30",
+        feePercent: "5.25",
+        feeFixed: "0.50",
+        evidenceType: "before-after",
+      },
     });
   });
 });

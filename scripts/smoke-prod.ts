@@ -458,6 +458,7 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator",
       "/operator/categories",
       "/operator/categories/x",
+      "/operator/categories/new",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,
