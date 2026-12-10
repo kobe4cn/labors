@@ -21,7 +21,7 @@ const OTHER_REQUESTER = viewer("requester-2", "requester");
 const WORKER = viewer("worker-1", "worker");
 const OTHER_WORKER = viewer("worker-2", "worker");
 
-/** 覆盖 Job 全部 13 个键的 fixture：地址四字段与 category 快照都在。 */
+/** 覆盖 Job 全部 14 个键的 fixture：地址四字段与 category 快照都在。 */
 function jobWithAddress(): Job {
   return {
     id: "job-1",
@@ -45,6 +45,7 @@ function jobWithAddress(): Job {
       serviceFeeRate: { bps: 500, fixed: 30 },
       evidenceType: "before-after",
     },
+    publishedBy: "member-1",
   };
 }
 
@@ -141,6 +142,7 @@ describe("jobViewFor", () => {
     delete job.addressSuburb;
     delete job.addressCity;
     delete job.addressPostcode;
+    delete job.publishedBy; // restricted（#184 新增），本用例只看地址缺失的情况
 
     const view = jobViewFor(OTHER_WORKER, job, undefined);
 
