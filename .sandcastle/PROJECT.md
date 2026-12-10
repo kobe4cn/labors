@@ -45,7 +45,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 标识符、类型名、路由名用 `GLOSSARY.md` 里的英文术语（`Job`、`Worker`、`Grab`、`Assignment`、`Secured Amount`……），不要用 _Avoid_ 列出的同义词（如 `Order`、`Task`、`Bid`、`Deposit`、`Commission`）。
 - 金额相关的命名区分清楚：Job 价格（Worker 到手）与 Service Fee（平台收）分开存、分开展示，不要合并成一个总价字段（ADR 0004 价格透明）。
 - 新页面在 `app/routes.ts` 登记，路由模块导出 `meta` / `loader` / `default`，类型用生成的 `Route.*`。
-- 资源路由（既没有 `default` 也没有 `ErrorBoundary` 导出）的 loader / action 抛出的 4xx 原样返回，不经过 root 的 `ErrorBoundary`（响应体为空时浏览器只显示自带的错误页）；需要本项目错误页的路由要导出 `default`（参考 `app/routes/not-found.tsx`）。`Allow` 这类响应头要通过 root 的 `headers` 导出才能带出去（root 目前没有 `headers` 导出，需要时再加）。
+- 资源路由（既没有 `default` 也没有 `ErrorBoundary` 导出）的 loader / action 抛出的 4xx 原样返回，不经过 root 的 `ErrorBoundary`（响应体为空时浏览器只显示自带的错误页）；需要本项目错误页的路由要导出 `default`（参考 `app/routes/not-found.tsx`）。资源路由抛出的响应头（如 `Allow`）原样带出，不需要额外处理；改成导出 `default` 后，错误由 root 的 `ErrorBoundary` 渲染，抛出的响应上除 `Set-Cookie` 以外的头都会丢掉，路由自己的 `headers` 导出也不起作用，要带出去得在 root 加 `headers` 导出并返回 `errorHeaders`（root 目前没有，需要时再加）。
 - 样式用 Tailwind 工具类，不另加 CSS 框架。
 - 界面规范以 `design-system/labors/MASTER.md` 为准，做某个角色的页面还要读 `design-system/labors/pages/<worker|requester|operator>.md`（冲突时以 pages 为准）。视觉效果以 `design-system/labors/preview.html` 为准（用户已确认的静态稿，浏览器打开，`#worker` / `#requester` / `#operator` 切换角色，加 `-en` 看英文），做页面时对照它的布局、间距和组件样子。页面放进对应角色的应用外壳，只用 `app/ui/` 的基础组件和 `app/app.css` 的语义 token，不写裸 hex、不用 Tailwind 原色类（`bg-blue-600` 等），不在页面里另起一套按钮、卡片样式。改了页面的票按 MASTER.md 第 10 节的交付检查截图（中英文各一张，Worker / Requester 另加手机 390）。
 - 界面多语言：首期支持英文、简体中文、繁体中文，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按统一译名表翻译（如 Grab →「抢单」），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文，繁体中文后补。
