@@ -432,7 +432,7 @@ describe("命令门面的角色收口", () => {
     }
   });
 
-  it("getAssignment 按查看者裁剪定位：本单 Requester、本单 Worker、Operator 原样拿到，别的 Worker / 别的 Requester 没有定位键（#167 AC1）", async () => {
+  it("getAssignment 按查看者裁剪定位、照片与备注：当事人和 Operator 原样拿到，别的 Worker / 别的 Requester 没有这些键（#167 AC1、#236）", async () => {
     const { marketplace } = setup();
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
@@ -482,23 +482,21 @@ describe("命令门面的角色收口", () => {
       });
     }
 
-    // 安全检查：别的 Worker / 别的 Requester 拿不到定位（拿掉裁剪这条就红），
-    // 但 Assignment 本身仍可见（getAssignment 对所有登录用户开放）。
+    // 安全检查：别的 Worker / 别的 Requester 拿不到定位、照片与备注
+    // （拿掉裁剪这条就红），但 Assignment 本身仍可见（getAssignment 对
+    // 所有登录用户开放）。
     for (const commands of [otherWorker, otherRequester]) {
       const view = await commands.getAssignment(assignment.id);
       expect(view).not.toHaveProperty("checkInLocation");
-      expect(view?.evidence).not.toHaveProperty("location");
+      expect(view).not.toHaveProperty("beforePhotoRef");
+      expect(view).not.toHaveProperty("evidence");
+      expect(view?.rejections).toEqual([]);
       expect(view).toMatchObject({
         id: assignment.id,
         workerId: "worker-1",
         requesterId: "requester-1",
         status: "evidenceSubmitted",
         checkedInAt: NOW,
-        beforePhotoRef: expect.any(String),
-      });
-      expect(view?.evidence).toMatchObject({
-        photoRefs: [expect.any(String)],
-        submittedAt: NOW,
       });
     }
   });
