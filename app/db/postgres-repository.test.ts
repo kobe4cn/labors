@@ -194,6 +194,11 @@ describePg("categories 预置（迁移写入）", () => {
     );
     expect(rows).toHaveLength(15);
     expect(rows).toEqual([...PRESET_CATEGORIES]);
+    // 迁移 0015 只加列不回填：预置 15 行的名称继续走 i18n 字典，
+    // 读回不该有 names 键（#361）。toEqual 分不清 undefined，得逐行查键。
+    for (const row of rows) {
+      expect(row).not.toHaveProperty("names");
+    }
   });
 
   it("evidence_type 只允许 pickup-delivery / before-after：原生 SQL 与 saveCategory 都被拒绝", async () => {

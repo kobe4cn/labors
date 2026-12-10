@@ -188,14 +188,20 @@ export interface CategoryParams {
 }
 
 /**
- * 预置的服务类目（GLOSSARY：Category）。名称用字典 key
- * （就是 id，如 `plumbing`），中英文案在字典里（#8 的决定）。
+ * 预置的服务类目（GLOSSARY：Category）。预置类目名称用字典 key
+ * （就是 id，如 `plumbing`），中英文案在字典里（#8 的决定）；
+ * 运营后台新增的类目名称存 names（ADR 0008 部分修改了 #8）。
  */
 export interface Category extends CategoryParams {
   id: string;
   sortOrder: number;
   /** 是否启用：停用的类目不再出现在发布流程里。 */
   active: boolean;
+  /**
+   * 按语言存的名称，键是语言代码字符串（如 `en`、`zh-CN`）。
+   * core 不 import app/i18n，所以不用 Lang 类型；预置类目没有该键。
+   */
+  names?: Record<string, string>;
 }
 
 /**
