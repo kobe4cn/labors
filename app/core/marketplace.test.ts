@@ -2838,7 +2838,7 @@ describe("advanceToNow / runPayout", () => {
     expect(first.at).toEqual(NOW);
     // 两次发布产生 charge-1、charge-2，所以第一笔 payout 引用是 payout-3
     expect(first.lines).toEqual([
-      { workerId: "w1", amount: 20_000, reference: "payout-3" },
+      { workerId: "w1", amount: 20_000, reference: "payout-3", recovered: 0 },
     ]);
 
     clock.advance(hour);
@@ -2849,7 +2849,7 @@ describe("advanceToNow / runPayout", () => {
     expect(second.operatorId).toBe("op-2");
     expect(second.at.getTime()).toBe(NOW.getTime() + hour);
     expect(second.lines).toEqual([
-      { workerId: "w2", amount: 10_000, reference: "payout-5" },
+      { workerId: "w2", amount: 10_000, reference: "payout-5", recovered: 0 },
     ]);
 
     const payouts = await marketplace.listPayouts();
@@ -2885,6 +2885,91 @@ describe("advanceToNow / runPayout", () => {
     expect(accountBalances.get("PAIDOUT:w1")).toBe(10_000);
     expect(accountBalances.get("FEE")).toBe(530);
     expect(accountBalances.get("REQUESTER:r1")).toBe(-10_530);
+  });
+
+  /**
+   * 构造 workerId 的未结 Recovery（#333 集成测试夹具）：直接记一条
+   * guaranteed 流程会写的 RECOVERY:<w> → GUARANTEE 账，不走完整 Claim
+   * 流程。at 可指定（滞留规则按科目最近一条账计时）。
+   */
+  async function oweRecovery(
+    repo: InMemoryRepository,
+    workerId: string,
+    amount: number,
+    at: Date = NOW,
+  ) {
+    await repo.appendLedgerEntry({
+      at,
+      from: `RECOVERY:${workerId}`,
+      to: "GUARANTEE",
+      amount,
+      memo: "Recovery for warranty claim (test fixture)",
+    });
+  }
+
+  it("runPayout 扣回未结 Recovery：扣减额 = min(余额, floor(应付 × 50%))，实付 = 应付 − 扣减额；无 Recovery 的 Worker 全额支付（验收 1）", async () => {
+    const { marketplace, repo, payments } = await setup();
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+    // w1 欠 8_000：min(8_000, floor(10_000 / 2)) = 5_000，实付 5_000
+    await oweRecovery(repo, "w1", 8_000);
+
+    const payout = await marketplace.runPayout("op-1");
+
+    // 两次发布产生 charge-1、charge-2，payout 引用从 payout-3 起
+    expect(payout.lines).toEqual([
+      { workerId: "w1", amount: 5_000, reference: "payout-3", recovered: 5_000 },
+      { workerId: "w2", amount: 10_000, reference: "payout-4", recovered: 0 },
+    ]);
+    expect(payments.payouts).toEqual([
+      { workerId: "w1", amount: 5_000 },
+      { workerId: "w2", amount: 10_000 },
+    ]);
+
+    // 扣减额和实付都记入账本，收支平衡；RECOVERY 余额从 -8_000 回到 -3_000
+    const accountBalances = balances(await marketplace.getLedger());
+    let sum = 0;
+    for (const amount of accountBalances.values()) {
+      sum += amount;
+    }
+    expect(sum).toBe(0);
+    expect(accountBalances.get("RECOVERY:w1")).toBe(-3_000);
+    expect(accountBalances.get("PAYABLE:w1")).toBe(0);
+    expect(accountBalances.get("PAIDOUT:w1")).toBe(5_000);
+    expect(accountBalances.get("PAYABLE:w2")).toBe(0);
+    expect(accountBalances.get("PAIDOUT:w2")).toBe(10_000);
+  });
+
+  it("多次 Payout 把 Recovery 余额扣清：余额小于 50% 时只扣到余额为止，扣清后恢复全额（验收 2）", async () => {
+    const hour = 60 * 60 * 1000;
+    const { marketplace, repo, clock } = await setup();
+    await oweRecovery(repo, "w1", 8_000);
+
+    await acceptedJob(marketplace, "r1", "w1");
+    const first = await marketplace.runPayout("op-1");
+    expect(first.lines).toEqual([
+      { workerId: "w1", amount: 5_000, reference: "payout-2", recovered: 5_000 },
+    ]);
+
+    clock.advance(hour);
+    await acceptedJob(marketplace, "r2", "w1");
+    const second = await marketplace.runPayout("op-2");
+    // 只剩 3_000：min(3_000, 5_000) = 3_000，实付 7_000
+    expect(second.lines).toEqual([
+      { workerId: "w1", amount: 7_000, reference: "payout-4", recovered: 3_000 },
+    ]);
+
+    clock.advance(hour);
+    await acceptedJob(marketplace, "r3", "w1");
+    const third = await marketplace.runPayout("op-3");
+    expect(third.lines).toEqual([
+      { workerId: "w1", amount: 10_000, reference: "payout-6", recovered: 0 },
+    ]);
+
+    const accountBalances = balances(await marketplace.getLedger());
+    expect(accountBalances.get("RECOVERY:w1")).toBe(0);
+    expect(accountBalances.get("PAYABLE:w1")).toBe(0);
+    expect(accountBalances.get("PAIDOUT:w1")).toBe(22_000);
   });
 
   it("没有应付时 runPayout 也记一条空 Payout，不调网关", async () => {
