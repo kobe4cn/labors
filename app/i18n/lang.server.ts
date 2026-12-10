@@ -7,6 +7,7 @@
 import { createCookie } from "react-router";
 
 import { getCurrentUser } from "../auth/session.server";
+import type { User } from "../core/ports";
 import { isProduction } from "../env.server";
 import { resolveLang, type Lang } from "./index";
 
@@ -28,10 +29,15 @@ async function readLangCookie(request: Request): Promise<Lang | undefined> {
 
 /**
  * 当前请求的界面语言：已登录用户的偏好优先于 cookie，都没有时默认英文。
- * 注意：会读会话 cookie 与用户记录，生产缺 SESSION_SECRET 时会抛错（预期行为）。
+ * 调用方已取到 user 时经 opts 传入（含已查过、未登录的 undefined），getLang
+ * 直接采用、不重复读库；不传 opts 时自己读会话 cookie 与用户记录，生产缺
+ * SESSION_SECRET 时会抛错（预期行为）。
  */
-export async function getLang(request: Request): Promise<Lang> {
-  const user = await getCurrentUser(request);
+export async function getLang(
+  request: Request,
+  opts?: { user: User | undefined },
+): Promise<Lang> {
+  const user = opts !== undefined ? opts.user : await getCurrentUser(request);
   if (user?.lang !== undefined) {
     return user.lang;
   }

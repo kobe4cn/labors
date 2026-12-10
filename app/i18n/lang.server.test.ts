@@ -95,6 +95,66 @@ describe("getLang：语言来源优先级", () => {
 
     expect(await getLang(requestWithCookie("lang=oops"))).toBe("en");
   });
+
+  it("传入已取到的 user（偏好 zh-CN）：优先于 lang=en 的 cookie，且不再读库", async () => {
+    const { getLang, commitLogin } = await loadModules();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      lang: "zh-CN",
+    });
+    const session = await commitLogin(requestWithCookie(), saved.id);
+    const getUser = vi.spyOn(state.repo!, "getUser");
+
+    const lang = await getLang(
+      requestWithCookie(`${await langCookieHeader("en")}; ${session}`),
+      { user: saved },
+    );
+
+    expect(lang).toBe("zh-CN");
+    expect(getUser).not.toHaveBeenCalled();
+  });
+
+  it("传入已取到的 user（无偏好）：用 lang cookie，且不再读库", async () => {
+    const { getLang, commitLogin } = await loadModules();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(requestWithCookie(), saved.id);
+    const getUser = vi.spyOn(state.repo!, "getUser");
+
+    const lang = await getLang(
+      requestWithCookie(`${await langCookieHeader("zh-CN")}; ${session}`),
+      { user: saved },
+    );
+
+    expect(lang).toBe("zh-CN");
+    expect(getUser).not.toHaveBeenCalled();
+  });
+
+  it("传入 { user: undefined }（已查过、未登录）：不重读库，无 lang cookie 默认 en", async () => {
+    const { getLang, commitLogin } = await loadModules();
+    // 请求带着有效会话，但调用方已查明未登录（如会话版本已作废）：
+    // getLang 信任传入的结果，不重读库，也不用该用户的语言偏好。
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      lang: "zh-CN",
+    });
+    const session = await commitLogin(requestWithCookie(), saved.id);
+    const getUser = vi.spyOn(state.repo!, "getUser");
+
+    const lang = await getLang(requestWithCookie(session), {
+      user: undefined,
+    });
+
+    expect(lang).toBe("en");
+    expect(getUser).not.toHaveBeenCalled();
+  });
 });
 
 describe("serializeLangCookie", () => {
