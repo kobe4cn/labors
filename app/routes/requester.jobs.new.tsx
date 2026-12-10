@@ -3,8 +3,8 @@
 // 更新，占位费率算 Service Fee，ADR 0004：Job 价格与 Service Fee 分开展示
 // 不合成总价）+ 付款区块（fake 支付网关，标明测试支付；真实网关接入前生产
 // 环境隐藏支付入口，显示「在线支付尚未开放」）。地址输入不在本票（等 issue
-// 163 合并后另开票）。Core 拒绝映射到字段、完整不可信输入校验分别归 issue
-// 144 拆出的后两张子票。
+// 163 合并后另开票）。Core 拒绝已映射到对应时间字段（#225）；完整不可信
+// 输入校验归 issue 144 拆出的后一张子票。
 import { useState } from "react";
 import {
   Form,
@@ -18,6 +18,10 @@ import type { Route } from "./+types/requester.jobs.new";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import {
+  isPublishJobRejectedError,
+  type PublishJobRejectedCode,
+} from "../core/marketplace";
 import {
   getServerMarketplace,
   isPaymentGatewayAvailable,
@@ -70,13 +74,52 @@ export async function action({ request }: Route.ActionArgs) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
   }
   const lang = await getLang(request);
-  const job = await commandsFor(user, getServerMarketplace()).publishJob({
-    title: parsed.input.title,
-    description: { text: parsed.input.description, lang },
-    price: parsed.input.price,
-    timeWindow: parsed.input.timeWindow,
-  });
-  return redirect(`/requester/jobs/${job.id}`);
+  try {
+    const job = await commandsFor(user, getServerMarketplace()).publishJob({
+      title: parsed.input.title,
+      description: { text: parsed.input.description, lang },
+      price: parsed.input.price,
+      timeWindow: parsed.input.timeWindow,
+    });
+    return redirect(`/requester/jobs/${job.id}`);
+  } catch (error) {
+    // Core 因时间窗口不合规拒绝发布（#225）：错误落到对应字段、输入原样
+    // 保留。规则只在 Core 一处（都在扣款前），这里只做映射；其他错误照常抛。
+    // 判定用 isPublishJobRejectedError（见该函数注释：测试的模块重置会让
+    // instanceof 失效，按 name 兜底）。
+    if (!isPublishJobRejectedError(error)) {
+      throw error;
+    }
+    const errors: Partial<Record<PublishField, PublishJobRejectedCode>> = {
+      [error.field]: error.code,
+    };
+    return data(
+      { errors, values: rawFormValues(form) },
+      { status: 400 },
+    );
+  }
+}
+
+/**
+ * 解析成功但 Core 拒绝时，从同一份表单取回填值：字符串原样返回、非字符串
+ * 记空串（与 parsePublishForm 的 values 同一做法，#225）。
+ */
+function rawFormValues(form: FormData): Record<PublishField, string> {
+  const values: Record<PublishField, string> = {
+    title: "",
+    description: "",
+    price: "",
+    date: "",
+    start: "",
+    end: "",
+  };
+  for (const name of Object.keys(values) as PublishField[]) {
+    const raw = form.get(name);
+    if (typeof raw === "string") {
+      values[name] = raw;
+    }
+  }
+  return values;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -105,7 +148,9 @@ export default function RequesterNewJobPage() {
   const errorText = (
     field: PublishField,
   ): string | undefined => {
-    const code: PublishErrorCode | undefined =
+    // 400 的两个来源：表单解析失败的 PublishErrorCode、Core 拒绝发布的
+    // PublishJobRejectedCode（#225），都走同一组 requester.postJob.error.* 文案。
+    const code: PublishErrorCode | PublishJobRejectedCode | undefined =
       actionData !== undefined && "errors" in actionData
         ? actionData.errors[field]
         : undefined;

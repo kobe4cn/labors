@@ -42,6 +42,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.error.invalidCharacters": "这一项不能包含控制字符。",
   "requester.postJob.error.invalidDate": "请输入有效日期（YYYY-MM-DD）。",
   "requester.postJob.error.invalidTime": "请输入有效时间（HH:MM）。",
+  // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
+  "requester.postJob.error.startInPast": "开始时间不能早于现在。",
+  "requester.postJob.error.startTooFar": "开始时间不能晚于发布后 60 天。",
+  "requester.postJob.error.endNotAfterStart": "结束时间必须晚于开始时间。",
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.backToList": "返回我的工单",

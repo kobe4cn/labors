@@ -17,7 +17,10 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import type { Marketplace } from "./marketplace";
-import { createMarketplace } from "./marketplace";
+import {
+  createMarketplace,
+  PublishJobRejectedError,
+} from "./marketplace";
 import type { PaymentGateway, PhotoStore, SmsSender } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -212,15 +215,19 @@ describe("publishJob", () => {
     const day = 24 * 60 * 60 * 1000;
     const start = new Date(NOW.getTime() + 61 * day);
 
-    await expect(
-      marketplace.publishJob({
-        requesterId: "r1",
-        title: "Move a fridge",
-        description: { text: "Fridge move", lang: "en" },
-        price: 10_000,
-        timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
-      }),
-    ).rejects.toThrow(/60 days/);
+    const rejected = marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
+    });
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "start",
+      code: "startTooFar",
+    });
+    await expect(rejected).rejects.toThrow(/60 days/);
 
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
@@ -231,15 +238,19 @@ describe("publishJob", () => {
     const { repo, payments, marketplace } = setup();
     const start = new Date(NOW.getTime() - 60 * 60 * 1000);
 
-    await expect(
-      marketplace.publishJob({
-        requesterId: "r1",
-        title: "Move a fridge",
-        description: { text: "Fridge move", lang: "en" },
-        price: 10_000,
-        timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
-      }),
-    ).rejects.toThrow(/in the past/);
+    const rejected = marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 60 * 60 * 1000) },
+    });
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "start",
+      code: "startInPast",
+    });
+    await expect(rejected).rejects.toThrow(/in the past/);
 
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
@@ -284,15 +295,19 @@ describe("publishJob", () => {
     const start = validTimeWindow().start;
 
     for (const end of [start, new Date(start.getTime() - 1)]) {
-      await expect(
-        marketplace.publishJob({
-          requesterId: "r1",
-          title: "Move a fridge",
-          description: { text: "Fridge move", lang: "en" },
-          price: 10_000,
-          timeWindow: { start, end },
-        }),
-      ).rejects.toThrow(/start.*before.*end/);
+      const rejected = marketplace.publishJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        timeWindow: { start, end },
+      });
+      await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+      await expect(rejected).rejects.toMatchObject({
+        field: "end",
+        code: "endNotAfterStart",
+      });
+      await expect(rejected).rejects.toThrow(/start.*before.*end/);
     }
 
     expect(payments.charges).toEqual([]);
