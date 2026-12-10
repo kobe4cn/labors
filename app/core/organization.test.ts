@@ -13,7 +13,7 @@ import {
   RequesterRoleRequiredError,
 } from "./organization";
 import { OrganizationMemberExistsError } from "./ports";
-import type { Repository, User } from "./ports";
+import type { NewJob, Repository, User } from "./ports";
 
 /**
  * Organization 领域服务（#184，ADR 0007）的规则测试：注册、加 / 移
@@ -342,3 +342,39 @@ describe("removeMember", () => {
   });
 });
 
+describe("listJobRows（#186）", () => {
+  /** 直接入库的一个新 Job（不走 marketplace：这里只测过滤规则）。 */
+  function newJob(requesterId: string, publishedBy?: string): NewJob {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: { start: NOW, end: NOW },
+      status: "open",
+      publishedAt: NOW,
+      ...(publishedBy === undefined ? {} : { publishedBy }),
+    };
+  }
+
+  it("Organization 名下的 Job 列表：所有 Member 发布的（requesterId = orgId）都在，Member 以个人名义发布的不在", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    // 两个 Member（管理员 + 普通 Member）各以组织名义、各以个人名义发一单。
+    const byOwner = await repo.saveJob(newJob(organization.id, owner.id));
+    const byMember = await repo.saveJob(newJob(organization.id, member.id));
+    await repo.saveJob(newJob(owner.id));
+    await repo.saveJob(newJob(member.id));
+
+    const rows = await orgs.listJobRows(organization.id);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.id)).toEqual(
+      expect.arrayContaining([byOwner.id, byMember.id]),
+    );
+  });
+});

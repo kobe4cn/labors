@@ -182,6 +182,12 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) =>
       c.removeOrganizationMember("00000000-0000-0000-0000-000000000000", "requester-1"),
   },
+  {
+    command: "listOrganizationJobs",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
+  },
 ];
 
 describe("命令门面的角色收口", () => {
@@ -641,7 +647,7 @@ describe("命令门面的角色收口", () => {
   });
 });
 
-describe("以 Organization 名义发布、验收与打回（#250）", () => {
+describe("Organization：以组织名义发布、验收、打回与 Job 列表（#250、#186）", () => {
   /** Worker 从 Grab 走到交证，返回 evidenceSubmitted 的 Assignment。 */
   async function submitEvidence(marketplace: Marketplace, jobId: string) {
     const assignment = await marketplace.grab("worker-1", jobId);
@@ -916,5 +922,62 @@ describe("以 Organization 名义发布、验收与打回（#250）", () => {
     // 被挡下的调用没有副作用：没发布 Job、没扣款。
     expect((await repo.listJobs())).toHaveLength(0);
     expect(payments.charges).toHaveLength(0);
+  });
+
+  it("Organization 的 Job 列表：两个 Member 各以组织名义发一单、各再发一单个人 Job，任一 Member 和管理员都恰好列出那两单组织 Job（AC1）", async () => {
+    const { a, b, org } = await orgWithMemberB();
+    const byA = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const byB = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    // 同两个人以个人名义各发一单：requesterId 是本人，不属于组织。
+    await a.publishJob(publishInput());
+    await b.publishJob(publishInput());
+
+    // 列表对全体 Member 可见（管理员也是 Member，#9 的决定）；长度 +
+    // arrayContaining 恰好锁定两单组织 Job，顺序不固定也没关系。
+    for (const [label, who] of [
+      ["管理员 A", a],
+      ["Member B", b],
+    ] as const) {
+      const rows = await who.listOrganizationJobs(org.id);
+      expect(rows, label).toHaveLength(2);
+      expect(
+        rows.map((row) => row.id),
+        label,
+      ).toEqual(expect.arrayContaining([byA.id, byB.id]));
+    }
+  });
+
+  it("非 Member、被移除的 Member、未接 Organizations 的两参调用、非法 orgId 列组织的 Job 一律 403（AC1）", async () => {
+    const { repo, marketplace, organizations, a, b, userB, org } =
+      await orgWithMemberB();
+    await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+
+    // 从没入组织的第三个 requester。
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace, organizations);
+    await expectForbidden("非 Member 列组织的 Job 列表", () =>
+      c.listOrganizationJobs(org.id),
+    );
+
+    // 被移除的 Member：成员关系每次实时查库，立即被拒（ADR 0007）。
+    await a.removeOrganizationMember(org.id, userB.id);
+    await expectForbidden("被移除的 Member 列组织的 Job 列表", () =>
+      b.listOrganizationJobs(org.id),
+    );
+
+    // 未接 Organizations 的两参 commandsFor（#9 的决定，现有路由都这样调）。
+    const plain = commandsFor(USERS.requester, marketplace);
+    await expectForbidden("两参调用列组织的 Job 列表", () =>
+      plain.listOrganizationJobs(org.id),
+    );
+
+    // 非法 orgId（含 NUL）：形状不合法按不存在处理，不进仓库。
+    await expectForbidden("非法 orgId 列组织的 Job 列表", () =>
+      a.listOrganizationJobs("a\u0000b"),
+    );
   });
 });
