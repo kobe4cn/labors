@@ -10,7 +10,7 @@
 // （collect exports），惰性创建到调用时才读。
 import { createCookieSessionStorage, data, redirect } from "react-router";
 
-import type { OperatorPermission, User, UserRole } from "../core/ports";
+import type { User, UserRole } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
 import { readSessionSecret } from "./secret.server";
@@ -202,10 +202,12 @@ export async function requireRole(
  * 带 permission 时，operatorPermission 不是它的 Operator 也抛 403。
  * 目前只有 "finance" 一档：财务专属入口（Payout、账本）传它，普通运营
  * 含未设权限的 Operator 一律 403；其余运营功能不传，两种权限都能用。
+ * 参数类型只收 "finance"（#373）："general" 等于不传，区分不出权限，
+ * 不留这个假档位；以后加档位再放宽类型。
  */
 export async function requireOperator(
   request: Request,
-  permission?: OperatorPermission,
+  permission?: "finance",
 ): Promise<User> {
   const user = await requireRole(request, "operator");
   if (permission === "finance" && user.operatorPermission !== "finance") {

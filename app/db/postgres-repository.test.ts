@@ -1063,6 +1063,196 @@ describePg("连接池的空闲连接被服务端断开（#210）", () => {
   });
 });
 
+// #373：Payout 执行期间（exclusive 借出的锁连接）数据库断连不能让
+// 进程退出。pg-pool 把连接借出时会摘掉自己的 idle error 监听
+//（_acquireClient 里 removeListener），借出期间这条连接被服务端断开
+//（数据库重启、网络闪断）而借出方没挂 error 监听时，就是未处理的
+// 'error' 事件，整个 react-router-serve 进程直接退出。withExclusiveLock
+// 在借出期间挂了监听：这里对两个窗口各造一次断连——等 advisory lock
+// 时（正卡在 pg_advisory_xact_lock 上）、fn 执行中（锁连接 idle in
+// transaction）——断言进程不退出、调用方拿到 reject、坏连接不回池。
+describePg("exclusive 锁连接被服务端断开（#373）", () => {
+  let url: string;
+  let admin: Pool;
+
+  beforeAll(() => {
+    const testUrl = pgTestUrl();
+    if (!testUrl) {
+      throw new Error("DATABASE_URL 未设置");
+    }
+    url = testUrl;
+    // 管理池只用来查 pg_stat_activity、执行 pg_terminate_backend（#210）。
+    admin = new Pool({ connectionString: url });
+  });
+
+  afterAll(async () => {
+    await admin.end();
+  });
+
+  /** 给一条连接串加 application_name：用 pg_stat_activity 按名字圈出
+      要杀的连接——同库里可能还有别的用例（含并行 worker）的连接在等锁，
+      不能只按「在等 advisory lock」挑，按名字只命中被测的那条。 */
+  function withApplicationName(app: string): string {
+    return (
+      url +
+      (url.includes("?") ? "&" : "?") +
+      "application_name=" +
+      encodeURIComponent(app)
+    );
+  }
+
+  /** 借出期间没挂 error 监听时，'error' 事件会变成 uncaughtException /
+      unhandledRejection 让进程退出：用例里临时挂监听兜住、数下来，结束时
+      断言一个都没收到（监听挂着时这两项都收不到）。 */
+  function captureProcessCrashes(): {
+    crashed: unknown[];
+    restore: () => void;
+  } {
+    const crashed: unknown[] = [];
+    const onUncaught = (error: Error) => {
+      crashed.push(error);
+    };
+    const onRejection = (reason: unknown) => {
+      crashed.push(reason);
+    };
+    process.on("uncaughtException", onUncaught);
+    process.on("unhandledRejection", onRejection);
+    return {
+      crashed,
+      restore: () => {
+        process.off("uncaughtException", onUncaught);
+        process.off("unhandledRejection", onRejection);
+      },
+    };
+  }
+
+  it("等 advisory lock 时连接被杀：进程不退出，调用方拿到 reject", async () => {
+    // vite.config.ts 设了 disableConsoleIntercept: true，spy 要换成空实现
+    // 并在结束时恢复，否则错误输出混进 Vitest 自己的报告（写法同 #210）。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const capture = captureProcessCrashes();
+    // holder 先用真实键占住同名锁（走 exclusive 的生产路径，不在测试里
+    // 抄键值），fn 挂起不结束，被测仓库的锁连接就一直等在锁上。
+    const holderPool = createServerPool(
+      withApplicationName(`exclusive-holder-${process.pid}`),
+    );
+    let releaseHolder!: () => void;
+    const holderGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    const holderRun = new PostgresRepository(holderPool).exclusive("payout", () =>
+      holderGate.then(() => "holder done"),
+    );
+    const victimPool = createServerPool(
+      withApplicationName(`exclusive-victim-lock-${process.pid}`),
+    );
+    try {
+      // 等 holder 真拿到锁（其连接 idle in transaction）再起被测调用，
+      // 否则两条连接谁先抢到锁不保证，被测那条可能不处在等锁窗口。
+      await vi.waitFor(async () => {
+        const holding = await admin.query(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1
+             AND state = 'idle in transaction'`,
+          [`exclusive-holder-${process.pid}`],
+        );
+        expect(holding.rows).toHaveLength(1);
+      });
+
+      const victimRun = new PostgresRepository(victimPool).exclusive(
+        "payout",
+        () => Promise.resolve("victim done"),
+      );
+      const pid = await vi.waitFor(async () => {
+        const { rows } = await admin.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1 AND wait_event = 'advisory'`,
+          [`exclusive-victim-lock-${process.pid}`],
+        );
+        expect(rows).toHaveLength(1);
+        return rows[0].pid;
+      });
+      await admin.query("SELECT pg_terminate_backend($1)", [pid]);
+
+      // 调用方拿到 reject：正等锁的查询随连接一起失败。
+      await expect(victimRun).rejects.toThrow();
+      // 锁连接的 error 事件被监听接住（记日志），进程没有退出。
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      expect(capture.crashed).toHaveLength(0);
+      // 日志里不能出现整串连接串，也不能单独漏出密码（同 #210）。
+      const victimUrl = withApplicationName(
+        `exclusive-victim-lock-${process.pid}`,
+      );
+      const logged = errorSpy.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .join("\n");
+      expect(logged).not.toContain(victimUrl);
+      const password = new URL(victimUrl).password;
+      if (password) {
+        expect(logged).not.toContain(password);
+      }
+      // 池没被坏连接毒到：下一个查询重新建连。
+      const again = await victimPool.query<{ ok: number }>("SELECT 1 AS ok");
+      expect(again.rows[0].ok).toBe(1);
+    } finally {
+      capture.restore();
+      errorSpy.mockRestore();
+      // 先结束 holder 的事务（锁释放、连接回池），池才关得掉。
+      releaseHolder();
+      await holderRun.catch(() => {});
+      await holderPool.end();
+      await victimPool.end();
+    }
+  });
+
+  it("fn 执行中锁连接被杀：进程不退出，COMMIT 失败、调用方拿到 reject", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const capture = captureProcessCrashes();
+    const app = `exclusive-victim-fn-${process.pid}`;
+    const victimPool = createServerPool(withApplicationName(app));
+    try {
+      let releaseVictim!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseVictim = resolve;
+      });
+      const run = new PostgresRepository(victimPool).exclusive("payout", () =>
+        gate.then(() => "done"),
+      );
+      // 锁连接此时 idle in transaction（BEGIN、锁都过了，fn 还没结束）。
+      const pid = await vi.waitFor(async () => {
+        const { rows } = await admin.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1
+             AND state = 'idle in transaction'
+             AND query LIKE '%pg_advisory_xact_lock%'`,
+          [app],
+        );
+        expect(rows).toHaveLength(1);
+        return rows[0].pid;
+      });
+      await admin.query("SELECT pg_terminate_backend($1)", [pid]);
+      // 连接被杀：error 事件进了监听（记日志），进程没有退出。
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      expect(capture.crashed).toHaveLength(0);
+
+      // fn 结束后的 COMMIT 落在死连接上，失败上抛，调用方拿到 reject。
+      releaseVictim();
+      await expect(run).rejects.toThrow();
+      // 坏连接已报废（release 带 error），池的下一个查询重新建连。
+      const again = await victimPool.query<{ ok: number }>("SELECT 1 AS ok");
+      expect(again.rows[0].ok).toBe(1);
+    } finally {
+      capture.restore();
+      errorSpy.mockRestore();
+      await victimPool.end();
+    }
+  });
+});
+
 // #216：operator_permission 的两条 CHECK 约束与读回 fail-closed。
 // 约束挡不住的脏值（约束被 DROP 后的存量行）不能让用户页面 500，
 // 读回时对白名单外的值不放 operatorPermission 键（按普通运营对待）。
@@ -1120,25 +1310,33 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
   });
 
   it("读回 fail-closed：脏值不抛错、不放 operatorPermission 键，财务命令 403", async () => {
-    // 模拟约束缺失时的脏数据：DROP 后塞一行 'admin' 的 operator。
-    await pool.query(
-      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
-    );
+    // 模拟约束缺失时的脏数据（#373 隔离改造）：不再在共享测试库的
+    // public 上裸 DROP / ADD 约束——进程中途被杀会一直缺约束。改在
+    // max:1 的独立池上开事务做：pg 归还连接时不结束事务，同池的后续
+    // 查询（含 drizzle 仓库）复用同一条在事务里的连接，看得到未提交的
+    // 脏行；结束 ROLLBACK 恢复约束、脏行消失。进程被杀时连接断开，
+    // 服务端自动回滚，public 的 CHECK 从没真被 DROP 过。
+    const txPool = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    const txRepo = new PostgresRepository(txPool);
+    await txPool.query("BEGIN");
     let user: User | undefined;
     try {
-      await pool.query(
+      await txPool.query(
+        `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+      );
+      await txPool.query(
         `INSERT INTO users (id, phone, role, operator_permission, created_at)
          VALUES ('op-dirty', '+64211234505', 'operator', 'admin', now())`,
       );
       // 脏值不能让用户加载抛错（否则每个页面都 500），只是没有这个键。
-      user = await repo.getUser("op-dirty");
+      user = await txRepo.getUser("op-dirty");
       expect(user).not.toHaveProperty("operatorPermission");
-      expect(await repo.getUserByPhone("+64211234505")).not.toHaveProperty(
+      expect(await txRepo.getUserByPhone("+64211234505")).not.toHaveProperty(
         "operatorPermission",
       );
 
       // 没有权限键 = 普通运营：财务命令照常 403（denyIfNotFinance）。
-      const commands = commandsFor(user!, marketplace(repo));
+      const commands = commandsFor(user!, marketplace(txRepo));
       for (const call of [
         () => commands.runPayout(),
         () => commands.getLedger(),
@@ -1153,13 +1351,16 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
         expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
       }
     } finally {
-      // 脏行清掉、约束加回去：不影响后面的用例。
-      await truncateAll(pool);
-      await pool.query(
-        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
-         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
-      );
+      await txPool.query("ROLLBACK");
+      await txPool.end();
     }
+
+    // ROLLBACK 后 public 的约束在、脏行不在（隔离改造没破坏结构）。
+    const constraint = await pool.query(
+      `SELECT 1 FROM pg_constraint WHERE conname = 'users_operator_permission_check'`,
+    );
+    expect(constraint.rowCount).toBe(1);
+    expect(await repo.getUser("op-dirty")).toBeUndefined();
   });
 
   /** 用本 describePg 的仓库建 Marketplace（照「两阶段提交」describePg 的 helper）。 */
@@ -1688,10 +1889,13 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
 // #339：users.operator_permission 为空值 / 脏值的 Operator 按 general 对待
 // （读回 fail-closed，见 postgres-repository.ts 的 userFromRow），Category
 // 两个路由（requireOperator 不传 permission）都放行且正常返回数据。用真
-// PostgreSQL 造脏值：CHECK 约束只是兜底，先 DROP 再直插，loader 断言完
-// 在 finally 里删掉脏行、把约束加回去（ADD 校验全表，脏行在场加不回）；
-// NULL 走 createUser，不用去约束。放在本文件而不是路由目录：连测试库的
-// 用例只能放这里（#129 守卫），loader 走真的 getServerRepository 单例。
+// PostgreSQL 造脏值：CHECK 约束只是兜底，脏值行插在独立 schema 里的
+// shadow users（LIKE 建表不带 CHECK），单例池临时用 search_path 命中它
+// （#373 隔离改造：不再在共享测试库的 public 上裸 DROP / ADD 约束——
+// loader 走单例池，看不到别的连接未提交的行，事务里 ALTER 还会锁表，
+// 只能换 schema），finally 里 DROP SCHEMA；NULL 走 createUser，不用造
+// 脏值。放在本文件而不是路由目录：连测试库的用例只能放这里（#129
+// 守卫），loader 走真的 getServerRepository 单例。
 describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行", () => {
   let pool: Pool;
 
@@ -1771,26 +1975,42 @@ describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行",
         await assertBothLoadersAllow(cookie);
         return;
       }
-      // 断言要在窗口里跑：ADD CONSTRAINT 会校验全表，脏行必须在场测完
-      // loader、在加回约束前删掉（写法同上面的「读回 fail-closed」）。
+      // 独立 schema 造脏值（#373 隔离改造）：不再在共享测试库的 public
+      // 上裸 DROP / ADD 约束。loader 走 getServerRepository 单例池，
+      // 看不到别的连接未提交的行、事务里 ALTER 还会锁表卡死，所以用
+      // 不了「读回 fail-closed」的事务写法，只能在 shadow schema 里放
+      // 一张不带 CHECK 的 users（LIKE 建表不复制 CHECK），把单例池的
+      // DATABASE_URL 临时指到 search_path 命中它的连接串：loader 读
+      // users 先命中 shadow 表，categories 等落回 public。finally 里
+      // 恢复 env、关单例池、DROP SCHEMA；进程中途被杀时 public 的
+      // CHECK 约束从没被动过。schema 名带进程号和随机后缀防并行互撞。
+      const schema = `cat_gate_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+      await pool.query(`CREATE SCHEMA ${schema}`);
       await pool.query(
-        `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+        `CREATE TABLE ${schema}.users (LIKE public.users INCLUDING DEFAULTS)`,
       );
+      const base = pgTestUrl() as string;
+      const shadowUrl =
+        base +
+        (base.includes("?") ? "&" : "?") +
+        "options=" +
+        encodeURIComponent(`-c search_path=${schema},public`);
+      const originalUrl = process.env.DATABASE_URL;
+      process.env.DATABASE_URL = shadowUrl;
+      await closeServerRepository();
       try {
         await pool.query(
-          `INSERT INTO users (id, phone, role, operator_permission, created_at)
+          `INSERT INTO ${schema}.users (id, phone, role, operator_permission, created_at)
            VALUES ($1, $2, 'operator', $3, now())`,
           [id, phone, permission],
         );
+        // commitLogin 也走单例池读 users（取 sv），必须在 env 切换之后调。
         const cookie = await commitLogin(new Request("http://x/"), id);
         await assertBothLoadersAllow(cookie);
       } finally {
-        // 删掉本用例的脏行再把约束加回去：ADD 会校验全表，脏行在场加不回。
-        await pool.query(`DELETE FROM users WHERE id = $1`, [id]);
-        await pool.query(
-          `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
-           CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
-        );
+        process.env.DATABASE_URL = originalUrl;
+        await closeServerRepository();
+        await pool.query(`DROP SCHEMA ${schema} CASCADE`);
       }
     },
   );
