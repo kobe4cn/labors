@@ -4,6 +4,7 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import {
   assertOperatorPermissionAllowed,
+  CategoryNotFoundError,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
 } from "./ports";
@@ -230,6 +231,11 @@ export class InMemoryRepository implements Repository {
   >();
 
   async saveJob(job: NewJob): Promise<Job> {
+    // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
+    // 不存在时抛领域错误，检查在写入前（抛错时不留半条 Job）。
+    if (job.category !== undefined && !this.categories.has(job.category.categoryId)) {
+      throw new CategoryNotFoundError(job.category.categoryId);
+    }
     const saved: Job = { ...job, id: crypto.randomUUID() };
     this.jobs.set(saved.id, copyJob(saved));
     return copyJob(saved);
@@ -245,10 +251,17 @@ export class InMemoryRepository implements Repository {
   }
 
   async listCategories(): Promise<Category[]> {
-    // 按 sortOrder 升序（对齐 PG 的 ORDER BY sort_order）；
-    // 并发 / 乱序写入也不影响列表顺序。
+    // 按 sortOrder 升序、同序按 id 升序（码点比较，对齐 PG 的
+    // ORDER BY sort_order, id）；并发 / 乱序写入也不影响列表顺序。
     return [...this.categories.values()]
-      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .sort((a, b) => {
+        if (a.sortOrder !== b.sortOrder) {
+          return a.sortOrder - b.sortOrder;
+        }
+        if (a.id < b.id) return -1;
+        if (a.id > b.id) return 1;
+        return 0;
+      })
       .map(copyCategory);
   }
 
