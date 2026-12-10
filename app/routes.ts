@@ -34,6 +34,7 @@ export default [
       "operator/categories/:categoryId",
       "routes/operator.categories.$categoryId.tsx",
     ),
+    route("operator/payouts", "routes/operator.payouts.tsx"),
   ]),
   // /worker 本身 302 到 /worker/jobs：与 /requester 同理登记在布局之外，
   // 避免布局 loader（角色门禁）与页面 loader 的 redirect / 403 竞争完成

@@ -1050,6 +1050,43 @@ test.describe.serial("主链路", () => {
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
-  test.fixme("Payout 视图：Operator 侧（#50）", async () => {});
+
+  // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
+  // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
+  //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），统计卡
+  // 数值由此断言；执行打款按钮与批次抽屉在后续子票。
+  test("Payout 页：general Operator 403，finance 看到统计卡与空历史（#374）", async () => {
+    const page = operatorPage!;
+    // operator-2（general，前面 Category 用例已登录）：403 错误页。
+    const response = await page.goto("/operator/payouts");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+
+    // operator-1（finance）：只读视图。h1 的可访问名含「Test payout」
+    // 徽章，在 h1 里按文本取标题部分。
+    await login(page, "+64210000004", "/operator/payouts");
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Payouts & reconciliation"),
+    ).toBeVisible();
+    await expect(page.getByText("Test payout")).toBeVisible();
+
+    // 三张统计卡：待打款总额 NZ$120.00、待打款 Worker 1、上次打款占位。
+    const cards = page.locator("div.grid > div");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(0)).toContainText("NZ$120.00");
+    await expect(cards.nth(1)).toContainText("1");
+    await expect(cards.nth(2)).toContainText("—");
+
+    // 历史表格空状态（生产网关未接，也跑不了真的 Payout）。
+    await expect(
+      page.getByRole("heading", { name: "Payout history" }),
+    ).toBeVisible();
+    await expect(page.getByText("No payouts yet.")).toBeVisible();
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });

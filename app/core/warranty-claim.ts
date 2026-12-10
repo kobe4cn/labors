@@ -32,7 +32,8 @@ export type WarrantyClaimStatus =
   | "closed"
   | "refused"
   | "timedOut"
-  | "guaranteed";
+  | "guaranteed"
+  | "recoveryEscalated";
 
 /** 未结束（Worker 仍可能完成返修）的状态：同一 Assignment 至多一张。 */
 export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
@@ -69,7 +70,9 @@ export type NewWarrantyClaim = Omit<WarrantyClaim, "id">;
  * 条件更新要写入的字段：状态加本次流转的时间戳，其余列不可变。
  * 状态流单向不回环（open → accepted → repairSubmitted → closed；
  * open → refused；open / accepted → timedOut；refused / timedOut →
- * guaranteed（#331，Operator 赔付，不改时间戳）），前置条件只比状态值
+ * guaranteed（#331，Operator 赔付，不改时间戳）；guaranteed →
+ * recoveryEscalated（#333，Recovery 满 90 天未扣回交 Operator 处理，
+ * 不改时间戳，核销 / 催收在 #162）），前置条件只比状态值
  * 就足以防并发覆盖，不需要像 Assignment 那样再比辅助计数（#102）。
  */
 export interface WarrantyClaimUpdate {

@@ -14,6 +14,7 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { PaymentGateway } from "./ports";
 import { FakeNotifier, FakePaymentGateway, FakeTranslator } from "./fakes";
 import { createMarketplace, type Marketplace } from "./marketplace";
+import { recoveryStaleRule } from "./recovery";
 import {
   createWarrantyClaims,
   warrantyClaimTimeoutRule,
@@ -70,11 +71,13 @@ export function getServerMarketplace(): Marketplace {
     translator: new FakeTranslator(),
     sms: new ConsoleSmsSender(),
     photos: getServerPhotoStore(),
-    // #355 的 5 个工作日超时规则注入生产（#356）：在 advanceToNow 的
-    // exclusive("advance") 锁里执行，规则内部不能再包 repo.exclusive。
-    // store 与 getServerWarrantyClaims 用同一个单例。
+    // #355 的 5 个工作日超时规则注入生产（#356）、#333 的 Recovery 90 天
+    // 滞留规则：都在 advanceToNow 的 exclusive("advance") 锁里执行，规则
+    // 内部不能再包 repo.exclusive。store 与 getServerWarrantyClaims 用
+    // 同一个单例，repo 与 getServerRepository 共享账本。
     dueRules: [
       warrantyClaimTimeoutRule({ store: getServerWarrantyClaimStore() }),
+      recoveryStaleRule({ repo: getServerRepository(), store: getServerWarrantyClaimStore() }),
     ],
   });
   return singleton;

@@ -220,4 +220,38 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     // claims 的待处理列表（留给 #331 / #332 的 Operator 处理）。
     expect(await claims.listPending()).toHaveLength(1);
   });
+
+  it("生产的 dueRules 注入了 Recovery 滞留规则（#333）：advanceToNow 把满 90 天未扣回的 guaranteed Claim 标成 recoveryEscalated", async () => {
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+
+    // 直接往 store 放一张 guaranteed 的 Claim，往共享的 Repository 记一条
+    // 91 天前的 Recovery 产生账：只验证 dueRules 接线，不走 guarantee 命令。
+    const store = state.stores.at(-1);
+    if (store === undefined) {
+      throw new Error("组装后应已创建 WarrantyClaimStore 单例");
+    }
+    const claim = await store.insert({
+      assignmentId: "assignment-1",
+      jobId: "job-1",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Tap is leaking.", lang: "en" },
+      status: "guaranteed",
+      raisedAt: new Date(Date.now() - 92 * 24 * 3600_000),
+    });
+    await state.repo!.appendLedgerEntry({
+      at: new Date(Date.now() - 91 * 24 * 3600_000),
+      from: "RECOVERY:worker-1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      memo: "Recovery for warranty claim (test fixture)",
+    });
+
+    await marketplace.advanceToNow();
+
+    expect((await store.get(claim.id))?.status).toBe("recoveryEscalated");
+    // 滞留不是待处理口径（listPending 只列 refused / timedOut），留给 #162。
+    expect((await store.listByStatuses(["recoveryEscalated"]))).toHaveLength(1);
+  });
 });

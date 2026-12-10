@@ -48,6 +48,13 @@ export default {
   "worker.assignment.error.photo.invalid": "The photo field is invalid.",
   "worker.assignment.error.photo.tooMany": "At most 10 photos.",
   "worker.assignment.error.photo.tooLarge": "Each photo must be 10 MB or smaller.",
+  // Core 拒绝照片证据（#404）：文案不写死张数、不拼提交值
+  "worker.assignment.error.photo.tooFew":
+    "Not enough photos. Please retake them following this category's requirements.",
+  "worker.assignment.error.photo.capturedOutOfWindow":
+    "The photos were taken outside the allowed time. Please retake them.",
+  "worker.assignment.error.photo.capturedAtMissing":
+    "The photos are missing their capture time. Please retake them.",
   "worker.assignment.error.conflict":
     "This assignment can no longer accept this. Please refresh the page.",
   "worker.assignment.error.intent": "Unknown form submission.",
