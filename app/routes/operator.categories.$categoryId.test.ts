@@ -10,8 +10,28 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.categories.$categoryId";
 import { snapshotOf } from "../core/category";
-import { InMemoryRepository } from "../core/fakes";
-import { controlChars } from "../test/malicious-inputs";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  FakeTranslator,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../core/fakes";
+import {
+  createMarketplace,
+  PublishJobRejectedError,
+} from "../core/marketplace";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -106,6 +126,139 @@ async function catchThrown(fn: () => Promise<unknown>) {
 
 beforeEach(() => {
   state.repo = new InMemoryRepository();
+});
+
+/** 停用 / 启用表单：只有一个 intent 键（#337），不带参数编辑字段。 */
+function intentForm(value: string | File): FormData {
+  const form = new FormData();
+  form.set("intent", value);
+  return form;
+}
+
+/**
+ * 用路由同一个 InMemory repo 建 marketplace（#337 端到端）：停用走真实
+ * action 写库，publishJob 走真实 Core 读库，断言「停用后 Core 拒绝发布」。
+ */
+function marketplaceFor(repo: InMemoryRepository) {
+  return createMarketplace({
+    clock: new FakeClock(new Date("2026-12-08T08:00:00.000Z")),
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier: new FakeNotifier(),
+    translator: new FakeTranslator(),
+    photos: new InMemoryPhotoStore(),
+    sms: new FakeSmsSender(),
+    dueRules: [],
+  });
+}
+
+describe("/operator/categories/:categoryId action：停用 / 启用（intent）", () => {
+  it.each(["general", "finance"] as const)(
+    "%s Operator 点「停用」：302 回列表，getCategory 读回 active: false（其余参数不变）",
+    async (operatorPermission) => {
+      const { route, commitLogin } = await loadRoute();
+      const cookie = await loginOperator(commitLogin, operatorPermission);
+      const before = await state.repo!.getCategory("plumbing");
+
+      const response = (await route.action(
+        actionArgs("plumbing", intentForm("deactivate"), { Cookie: cookie }),
+      )) as Response;
+
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe("/operator/categories");
+      expect(await state.repo!.getCategory("plumbing")).toEqual({
+        ...before,
+        active: false,
+      });
+    },
+  );
+
+  it("已停用的 Category 点「启用」：302 回列表，getCategory 读回 active: true", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+    await state.repo!.saveCategory({ ...before!, active: false });
+
+    const response = (await route.action(
+      actionArgs("plumbing", intentForm("activate"), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/operator/categories");
+    expect(await state.repo!.getCategory("plumbing")).toEqual({
+      ...before,
+      active: true,
+    });
+  });
+
+  it("停用后用该 Category 调 publishJob：抛 categoryUnavailable，不保存 Job", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const marketplace = marketplaceFor(state.repo!);
+
+    await route.action(
+      actionArgs("plumbing", intentForm("deactivate"), { Cookie: cookie }),
+    );
+
+    await expect(
+      marketplace.publishJob({
+        requesterId: "requester-1",
+        title: "Leaky tap",
+        description: { text: "Fix the tap", lang: "en" },
+        price: 12000,
+        categoryId: "plumbing",
+        timeWindow: {
+          start: new Date("2026-12-09T08:00:00Z"),
+          end: new Date("2026-12-09T12:00:00Z"),
+        },
+      }),
+    ).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(
+      marketplace.publishJob({
+        requesterId: "requester-1",
+        title: "Leaky tap",
+        description: { text: "Fix the tap", lang: "en" },
+        price: 12000,
+        categoryId: "plumbing",
+        timeWindow: {
+          start: new Date("2026-12-09T08:00:00Z"),
+          end: new Date("2026-12-09T12:00:00Z"),
+        },
+      }),
+    ).rejects.toMatchObject({ field: "categoryId", code: "categoryUnavailable" });
+    expect(await state.repo!.listJobs()).toEqual([]);
+  });
+
+  it("停用前已发布的 Job：category 快照不变（停用只改 active，不回写旧 Job）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const before = await state.repo!.getCategory("plumbing");
+    const job = await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Leaky tap",
+      description: { text: "Fix the tap", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      category: snapshotOf(before!),
+    });
+
+    await route.action(
+      actionArgs("plumbing", intentForm("deactivate"), { Cookie: cookie }),
+    );
+
+    const after = await state.repo!.getJob(job.id);
+    expect(after!.category).toEqual(snapshotOf(before!));
+  });
 });
 
 describe("/operator/categories/:categoryId action：合法保存", () => {
@@ -243,6 +396,138 @@ describe("/operator/categories/:categoryId action：门禁", () => {
       expect(await state.repo!.getCategory("no-such-id")).toBeUndefined();
     },
   );
+
+  // 停用 / 启用走同一个 action，同样的门禁对 intent 表单也成立（#337）。
+  it("Worker 用 intent 表单：403，active 不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("plumbing", intentForm("deactivate"), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await state.repo!.getCategory("plumbing"))!.active).toBe(true);
+  });
+
+  it("Requester 用 intent 表单：同样 403", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("plumbing", intentForm("deactivate"), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("跨站 POST 用 intent 表单：403，且不产生任何副作用（active 不变）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs("plumbing", intentForm("deactivate"), {
+        Cookie: cookie,
+        Origin: "https://evil.example",
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(403);
+    expect((await state.repo!.getCategory("plumbing"))!.active).toBe(true);
+  });
+});
+
+/**
+ * 非法 intent（#337）：值必须严格等于 deactivate / activate。每条都带一份
+ * 完整合法的编辑表单——如果 intent 校验缺失、表单落回参数编辑分支，这些
+ * 用例会 302 写库变红，挡住「合法编辑字段 + 伪造 intent 被静默当改参数
+ * 保存」的回归。恶意输入类别照 app/test/malicious-inputs.ts。
+ */
+describe("/operator/categories/:categoryId action：非法 intent", () => {
+  // 传数组时每个元素 append 一次，构造重复键表单（nonStrings 的「数组」类）。
+  async function expectRejected(
+    intentValue: string | File | readonly (string | File)[],
+  ) {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+    const form = editForm();
+    form.delete("intent");
+    for (const v of Array.isArray(intentValue) ? intentValue : [intentValue]) {
+      form.append("intent", v);
+    }
+
+    const result = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  }
+
+  it.each(controlChars)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each(slashBackslash)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each(protocolAndAt)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each(emptyAndLong)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each(fullWidthDigits)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each(invisibleAndBidi)("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  // nonStrings 类别在表单里的对应物：File 值，以及用重复键表示的数组
+  // （form.get 只取第一个值，合法值打头也必须整体拒绝）。null / undefined /
+  // 数字 / 对象 / Symbol 进 FormData 前会被转成字符串（"null"、"42"、
+  // "[object Object]" 等），已被上面的字符串类与未知值用例覆盖。
+  it.each<{ label: string; value: string | File | (string | File)[] }>([
+    { label: "File 值", value: new File(["evil"], "intent.txt") },
+    { label: "重复键 deactivate + deactivate", value: ["deactivate", "deactivate"] },
+    { label: "重复键 deactivate + delete", value: ["deactivate", "delete"] },
+    { label: "重复键 activate + x", value: ["activate", "x"] },
+    { label: '数组 ["/"]（单值，非法）', value: ["/"] },
+  ])("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
+
+  it.each([
+    { label: "大小写变体 Deactivate", value: "Deactivate" },
+    { label: "带前导空格「 activate」", value: " activate" },
+    { label: "未知值 delete", value: "delete" },
+  ])("$label：400，不写库", async ({ value }) => {
+    await expectRejected(value);
+  });
 });
 
 describe("/operator/categories/:categoryId action：非法参数", () => {
@@ -314,9 +599,11 @@ describe("/operator/categories/:categoryId loader", () => {
     const cookie = await loginOperator(commitLogin, "general");
 
     const data = (await route.loader(loaderArgs("plumbing", { Cookie: cookie }))) as {
+      active: boolean;
       values: Record<string, string>;
     };
 
+    expect(data.active).toBe(true);
     expect(data.values).toEqual({
       callOutFee: "80.00",
       minPhotos: "2",

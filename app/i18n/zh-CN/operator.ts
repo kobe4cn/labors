@@ -36,6 +36,12 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.field.evidenceType": "完工凭证",
   "operator.categoryEdit.save": "保存修改",
   "operator.categoryEdit.saving": "保存中…",
+  // 停用 / 重新启用（#337）：停用后不能用于发布新 Job，已有 Job 不受影响。
+  "operator.categoryEdit.section.status": "状态",
+  "operator.categoryEdit.statusHelp":
+    "停用后不能再选该 Category 发布新 Job；已发布的 Job 不受影响。",
+  "operator.categoryEdit.deactivate": "停用",
+  "operator.categoryEdit.activate": "启用",
   "operator.categoryEdit.error.invalid": "输入不合法。",
   "operator.categoryEdit.error.outOfRange": "超出允许的范围。",
   "operator.categoryEdit.error.priceGuideIncomplete": "区间要两端都填，或两端都留空。",
