@@ -21,6 +21,13 @@ export default [
     route("requester/jobs/new", "routes/requester.jobs.new.tsx"),
     route("requester/jobs/:jobId", "routes/requester.jobs.$jobId.tsx"),
   ]),
+  // /operator 本身 302 到 /operator/categories：与 /requester 同理登记在
+  // 布局之外，避免布局 loader（权限门禁）与页面 loader 的 redirect / 403
+  // 竞争完成顺序（见上）。
+  route("operator", "routes/operator.index.tsx"),
+  layout("routes/operator.tsx", [
+    route("operator/categories", "routes/operator.categories.tsx"),
+  ]),
   // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
   // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root
   // ErrorBoundary 出正式错误页（app/routes/not-found.tsx）。

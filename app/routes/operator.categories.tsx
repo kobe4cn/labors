@@ -1,0 +1,125 @@
+// Category 列表页（#179，只读）：按 sortOrder 列出全部 Category（含停用），
+// 名称随界面语言、金额走 formatNzd、费率拼接走 formatServiceFeeRate。
+// 编辑与停用是后续子票，这里不导出 action。权限门禁走 requireOperator
+//（两种权限都放行）；布局 loader 挡一次，这里自己再挡一次（loader 并行执行）。
+import { useLoaderData } from "react-router";
+import type { Route } from "./+types/operator.categories";
+
+import { requireOperator } from "../auth/session.server";
+import { getServerRepository } from "../db/repository.server";
+import { categoryNameKey, t } from "../i18n";
+import { getLang } from "../i18n/lang.server";
+import { formatNzd } from "../i18n/money";
+import { formatServiceFeeRate } from "../i18n/service-fee-format";
+import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { PageHeader } from "../ui/page-header";
+
+/** loader 下发给组件的行：展示串（名称、金额、费率、状态）已在服务端拼好。 */
+type CategoryRow = {
+  id: string;
+  sortOrder: number;
+  name: string;
+  callOutFee: string;
+  minPhotos: number;
+  warrantyDays: number;
+  serviceFee: string;
+  evidenceType: string;
+  priceGuide: string;
+  status: string;
+};
+
+export async function loader({ request }: Route.LoaderArgs) {
+  await requireOperator(request);
+  const lang = await getLang(request);
+  const categories = await getServerRepository().listCategories();
+  const rows: CategoryRow[] = categories.map((category) => ({
+    id: category.id,
+    sortOrder: category.sortOrder,
+    name: t(lang, categoryNameKey(category.id)),
+    callOutFee: formatNzd(category.callOutFee, lang),
+    minPhotos: category.minPhotos,
+    warrantyDays: category.warrantyDays,
+    serviceFee: formatServiceFeeRate(category.serviceFeeRate, lang),
+    evidenceType: t(lang, `operator.evidence.${category.evidenceType}`),
+    priceGuide:
+      category.priceGuide === undefined
+        ? "—"
+        : `${formatNzd(category.priceGuide.min, lang)} – ${formatNzd(category.priceGuide.max, lang)}`,
+    status: t(
+      lang,
+      category.active ? "category.status.active" : "category.status.inactive",
+    ),
+  }));
+  return { lang, rows };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  return [{ title: t(loaderData.lang, "operator.categories.metaTitle") }];
+}
+
+export default function OperatorCategoriesPage() {
+  const { lang, rows } = useLoaderData<typeof loader>();
+
+  const columns: DataTableColumn<CategoryRow>[] = [
+    {
+      key: "name",
+      header: t(lang, "operator.categories.column.name"),
+      render: (row) => <span className="font-medium">{row.name}</span>,
+    },
+    {
+      key: "callOutFee",
+      header: t(lang, "operator.categories.column.callOutFee"),
+      align: "right",
+      render: (row) => <span className="whitespace-nowrap">{row.callOutFee}</span>,
+    },
+    {
+      key: "minPhotos",
+      header: t(lang, "operator.categories.column.minPhotos"),
+      align: "right",
+      render: (row) => row.minPhotos,
+    },
+    {
+      key: "warrantyDays",
+      header: t(lang, "operator.categories.column.warrantyDays"),
+      align: "right",
+      render: (row) => row.warrantyDays,
+    },
+    {
+      key: "serviceFee",
+      header: t(lang, "operator.categories.column.serviceFee"),
+      align: "right",
+      render: (row) => <span className="whitespace-nowrap">{row.serviceFee}</span>,
+    },
+    {
+      key: "evidenceType",
+      header: t(lang, "operator.categories.column.evidenceType"),
+      render: (row) => row.evidenceType,
+    },
+    {
+      key: "priceGuide",
+      header: t(lang, "operator.categories.column.priceGuide"),
+      align: "right",
+      render: (row) => <span className="whitespace-nowrap">{row.priceGuide}</span>,
+    },
+    {
+      key: "status",
+      header: t(lang, "operator.categories.column.status"),
+      render: (row) => row.status,
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader
+        title={t(lang, "operator.categories.title")}
+        description={t(lang, "operator.categories.description")}
+      />
+      <DataTable
+        columns={columns}
+        rows={rows}
+        getRowKey={(row) => row.id}
+        empty={t(lang, "operator.categories.empty")}
+      />
+    </div>
+  );
+}
