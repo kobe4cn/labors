@@ -67,14 +67,33 @@ const EMPTY_VALUES: Record<CategoryField, string> = {
 /**
  * 取一个字段：必须恰好一个值且是字符串。File 上传、同名字段重复提交
  * （getAll 长度不是 1）都算 invalid——只留一个合法值会放行数组形态的
- * 篡改（nonStrings 里的「只有一个合法值的数组」）。
+ * 篡改（nonStrings 里的「只有一个合法值的数组」）。#364 起新增页的
+ * id 与名称字段复用同一套「单值且字符串」规则，不另抄一份。
  */
-function singleString(form: FormData, name: CategoryField): string | null {
+export function singleString(form: FormData, name: string): string | null {
   const all = form.getAll(name);
   if (all.length !== 1 || typeof all[0] !== "string") {
     return null;
   }
   return all[0];
+}
+
+/**
+ * 参数字段的回填值（#364）：单值字符串原样、非字符串 / 重复键记空串
+ * ——与 parseCategoryForm 第一遍同一语义。参数合法而 id / 名称非法时，
+ * 新增页的 400 也要回填参数字段，所以成功结果之外也能取回填值。
+ */
+export function categoryFormValues(
+  form: FormData,
+): Record<CategoryField, string> {
+  const values = { ...EMPTY_VALUES };
+  for (const name of Object.keys(EMPTY_VALUES) as CategoryField[]) {
+    const raw = singleString(form, name);
+    if (raw !== null) {
+      values[name] = raw;
+    }
+  }
+  return values;
 }
 
 /**
