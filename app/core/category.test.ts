@@ -86,6 +86,24 @@ describe("serviceFeeFor", () => {
     ).toThrow(/safe integer/);
   });
 
+  it("百分比部分加固定额的和超出安全整数时抛错，不静默丢精度", () => {
+    expect(() =>
+      serviceFeeFor(10_000, { bps: 500, fixed: Number.MAX_SAFE_INTEGER }),
+    ).toThrow();
+  });
+
+  it("拒绝非法固定额：负数与小数", () => {
+    expect(() => serviceFeeFor(10_000, { bps: 500, fixed: -1 })).toThrow();
+    expect(() => serviceFeeFor(10_000, { bps: 500, fixed: 0.5 })).toThrow();
+  });
+
+  it("乘积刚好不溢出时照常计算", () => {
+    const price = Math.floor(Number.MAX_SAFE_INTEGER / 500);
+    expect(serviceFeeFor(price, { bps: 500, fixed: 0 })).toBe(
+      Math.round((price * 500) / 10_000),
+    );
+  });
+
   it("bps 为 0 时只收固定额，不抛错", () => {
     expect(serviceFeeFor(10_000, { bps: 0, fixed: 30 })).toBe(30);
   });
