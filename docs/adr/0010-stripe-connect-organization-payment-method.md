@@ -1,6 +1,6 @@
 # 收款与打款用 Stripe Connect，Organization 共享一个已保存的付款方式
 
-真实收款和打款都走 Stripe Connect 的 separate charges and transfers，平台是收款方（settlement merchant），不使用 `on_behalf_of`。Worker 用 Express 类型的 connected account 收款，身份核验和银行账号由 Stripe 托管的页面收集，平台不保存银行账号。
+真实收款和打款都走 Stripe Connect 的 separate charges and transfers，平台是收款方（settlement merchant），不使用 `on_behalf_of`。Worker 的收款账户用 Accounts v2 创建（`/v2/core/accounts`），只开 `recipient` 配置（接收平台转账），`dashboard` 设为 `express`，`losses_collector` 和 `fees_collector` 都是平台（`application`）。身份核验和银行账号由 Stripe 托管的 onboarding 页面（v2 account link）收集，平台不保存银行账号。Stripe 已不允许新平台用 Accounts v1 的 `type=express` 建账户，2026-12 在 sandbox 实测确认。
 
 个人 Requester 在发布 Job 时当场付款，支持卡、Apple Pay 和 Google Pay。
 
@@ -20,6 +20,7 @@ BECS 是延迟到账的付款方式，结算大约需要 T+2 个工作日。用 
 - **Windcave 等本地网关**：有测试环境，但没有平台分账和给 Worker 打款的能力，打款要另外接银行批量转账，还要自己收集和保存 Worker 的银行账号。
 - **Airwallex Platform APIs**：调研时没能确认平台主体能否设在新西兰。
 - **每个 Member 各自绑卡**：做起来更简单，但公司付款就落到个人卡上，和 ADR 0007「付款方是 Organization」矛盾，Member 离职后的扣款和对账也难处理。
+- **Worker 账户由 Stripe 承担损失（`losses_collector: stripe`）**：Stripe 对只开 `recipient` 配置的账户不允许这样设（sandbox 实测）。而且平台本来就是收款方，拒付风险在平台这边，所以这一项不影响 Worker。
 - **Worker 用 Custom 类型的 connected account**：界面完全由平台控制，但身份核验和银行账号的收集、合规责任都落到平台身上，初期不值得。
 
 ## 代价
