@@ -14,6 +14,7 @@ import type {
   Category,
   CategorySnapshot,
   Clock,
+  CreateCategoryResult,
   GeoFix,
   Job,
   NewJob,
@@ -280,6 +281,16 @@ export class InMemoryRepository implements Repository {
     const stored = copyCategory(category);
     this.categories.set(category.id, stored);
     return copyCategory(stored);
+  }
+
+  async createCategory(category: Category): Promise<CreateCategoryResult> {
+    // 只插入（#363）：id 已存在时不动已有行。
+    if (this.categories.has(category.id)) {
+      return { ok: false, reason: "duplicate-id" };
+    }
+    const stored = copyCategory(category);
+    this.categories.set(category.id, stored);
+    return { ok: true, category: copyCategory(stored) };
   }
 
   async updateJob(job: Job): Promise<Job> {

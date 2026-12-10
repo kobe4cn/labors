@@ -262,8 +262,10 @@ function ensureRejectable(
  * Category id 的格式白名单：预置 Category 的 id 都是小写 kebab-case。
  * 不合格的 id（控制字符、斜杠、协议、近形字符、空串、超长串）在 Core
  * 挡掉、不进库——PostgreSQL 的 text 不收 NUL，交给数据库会冒成 5xx。
+ * 导出给运营后台新增页（#364）用同一条规则校验，保证新建的 id 一定能
+ * 用来发布。
  */
-const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
+export const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
 
 /**
  * 按 id 取启用的 Category 并生成发布时的参数快照（#265）：id 不是字符串、
