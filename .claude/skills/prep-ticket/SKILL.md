@@ -9,7 +9,7 @@ argument-hint: "[issue number; omit to pick the next ready ticket]"
 The rules (size limit, vertical slices, guide template) are in `ticket-sizing.md` next to this file. Read it first. Write ticket bodies in the language of the existing issues.
 
 Project facts (commands, test layout, docs, red lines):
-- If `.sandcastle/PROJECT.md` exists, read its 测试 and 领域与文档 sections. That file is the **project notes** below.
+- If `.sandcastle/PROJECT.md` exists, read its 测试, 领域与文档, and 安全与部署 (Security & deployment, if present) sections. That file is the **project notes** below.
 - Otherwise the project notes are whichever of `CLAUDE.md`, `AGENTS.md`, `README.md` and `CONTRIBUTING.md` exist; skim them for test commands, test layout and where design docs / ADRs live. If they say nothing about tests, the Explore subagent finds the layout from the existing test files.
 
 The ready label is `ready-for-agent`, unless `.sandcastle/sandcastle.config.ts` sets `labels.readyForAgent`; then use that name everywhere below. Check with `gh label list` that it exists; if it doesn't, ask the user which label marks agent-ready issues.
@@ -72,6 +72,7 @@ Write bodies to temp files and pass them with `--body-file`.
 - Parent: append `## Split into` with a checklist of children, and remove the ready label.
 - Dependents: find open issues whose `## Blocked by` lists the parent (`gh issue list --state open --search "#<n>" --json number,body`). Repoint them to the right child, or comment if it's only a mention.
 - Guide only (no split): append the section with `gh issue edit <n> --body-file`.
+- Whatever the outcome: if the ticket touches login, sessions, permissions, cross-site protections, payments, payouts or ledgers, add the human-merge label (on the children that touch those areas when splitting). It is `sandcastle:human-merge`, unless `.sandcastle/sandcastle.config.ts` sets `labels.humanMerge`; then use that name. That label only tightens the rules — gates, review and browser checks still run, and once they all pass the PR is left for a human to merge instead of auto-merging. Anyone may set it, including this prep session.
 
 ## 7. Report
 

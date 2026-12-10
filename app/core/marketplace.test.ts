@@ -1039,6 +1039,50 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(stored?.evidence).not.toHaveProperty("location");
   });
 
+  it("对象形式照片、contentType 在白名单内：put 收到该类型（#319）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: {
+        data: new Uint8Array([1, 2, 3]),
+        contentType: "image/png",
+      },
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        { data: new Uint8Array([4, 5]), contentType: "image/png" },
+        "after-photo-bytes",
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    expect(photos.puts.map((put) => put.contentType)).toEqual([
+      "image/png",
+      "image/png",
+      undefined,
+    ]);
+  });
+
+  it("对象形式照片、contentType 不在白名单：put 收到 undefined（#319）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: {
+        data: new Uint8Array([1, 2, 3]),
+        contentType: "text/html",
+      },
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [{ data: new Uint8Array([4, 5]), contentType: "text/html" }],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    expect(photos.puts.map((put) => put.contentType)).toEqual([
+      undefined,
+      undefined,
+    ]);
+  });
+
   it("定位非法被拒：不上传照片、不推进状态、不记账（#165：传了但不合法整单拒绝）", async () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
@@ -1390,6 +1434,29 @@ describe("reject：Requester 打回完工（#102）", () => {
     // 打回记录不被重交抹掉
     expect(resubmitted.rejections).toHaveLength(1);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("打回时快照当时 evidence 的 photoRefs（#321）：重交覆盖 evidence 后历史完工照片 ref 仍在打回记录里", async () => {
+    const { marketplace, assignment } = await submittedAssignment();
+    await marketplace.reject("r1", assignment.id, rejectInput());
+
+    const resubmitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["rework-photo-bytes"],
+        note: { text: "Fixed and cleaned.", lang: "en" },
+      },
+    );
+
+    // submittedAssignment 的 ref 按序编号：before=photo-1、evidence=photo-2、
+    // 打回=photo-3、重交=photo-4；快照是打回那一刻的 evidence.photoRefs
+    expect(resubmitted.rejections[0].evidencePhotoRefs).toEqual(["photo-2"]);
+    // 快照和重交后的 evidence 不共用数组，内容也不同
+    expect(resubmitted.evidence?.photoRefs).toEqual(["photo-4"]);
+    expect(resubmitted.rejections[0].evidencePhotoRefs).not.toBe(
+      resubmitted.evidence?.photoRefs,
+    );
   });
 
   it("Rework 重交带新定位：evidence 整体重建，新定位覆盖旧定位", async () => {

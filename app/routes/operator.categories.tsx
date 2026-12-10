@@ -113,7 +113,7 @@ export default function OperatorCategoriesPage() {
       render: (row) => (
         <Link
           to={`/operator/categories/${row.id}`}
-          className="font-medium text-primary hover:underline"
+          className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
         >
           {t(lang, "operator.categories.edit")}
         </Link>

@@ -110,6 +110,12 @@ export interface Rejection {
   reason: LocalizedText;
   photoRefs: string[];
   rejectedAt: Date;
+  /**
+   * 打回时那一版 evidence 的照片 ref 快照（#321）：返工重交会整个
+   * 覆盖 evidence，历史完工照片靠这里保留引用。旧数据没有这个键，
+   * 读路径要容忍 undefined。
+   */
+  evidencePhotoRefs?: string[];
 }
 
 /** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */

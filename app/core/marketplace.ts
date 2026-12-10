@@ -11,6 +11,7 @@ import { balances } from "./ledger";
 import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
 import { normalizeJobAddress } from "./job-address";
+import { safePhotoContentType } from "./photo-content-type";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "./money";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -150,6 +151,17 @@ export interface MarketplaceDeps {
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
 const MAX_PUBLISH_LEAD_MS = 60 * 24 * 60 * 60 * 1000;
 
+/**
+ * Worker 上传的照片（#319）：字节 / 字符串是旧形式，contentType 缺省；
+ * 对象形式带客户端 File.type 直通的 contentType——未校验的外部输入，
+ * put 前过 safePhotoContentType 白名单，白名单外一律不存（读回回退
+ * octet-stream）。打回照片（reject）不经 Worker 客户端上传，维持旧形式。
+ */
+export type PhotoUpload =
+  | Uint8Array
+  | string
+  | { data: Uint8Array; contentType?: unknown };
+
 export interface Marketplace {
   /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
   publishJob(input: PublishJobInput): Promise<Job>;
@@ -163,7 +175,7 @@ export interface Marketplace {
     workerId: string,
     assignmentId: string,
     input: {
-      beforePhoto: Uint8Array | string;
+      beforePhoto: PhotoUpload;
       /**
        * 浏览器定位（#165）：可选，拒绝授权或拿不到时不传（「未提供
        * 定位」）。字段是未校验的外部输入（浏览器 API 直通），由
@@ -179,7 +191,7 @@ export interface Marketplace {
     workerId: string,
     assignmentId: string,
     input: {
-      photos: (Uint8Array | string)[];
+      photos: PhotoUpload[];
       note: LocalizedText;
       /** 同 checkIn 的 location（#165）：可选，非法整单拒绝。 */
       location?: unknown;
@@ -270,6 +282,17 @@ async function loadCategorySnapshot(
     throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
   }
   return snapshotOf(category);
+}
+
+/** put 单张照片（#319）：对象形式先过 contentType 白名单再交给存储。 */
+async function putPhoto(
+  photos: PhotoStore,
+  photo: PhotoUpload,
+): Promise<string> {
+  if (typeof photo === "string" || photo instanceof Uint8Array) {
+    return photos.put(photo);
+  }
+  return photos.put(photo.data, safePhotoContentType(photo.contentType));
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
@@ -603,7 +626,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           ? undefined
           : normalizeGeoFix(input.location, clock.now());
       // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
-      const beforePhotoRef = await photos.put(input.beforePhoto);
+      const beforePhotoRef = await putPhoto(photos, input.beforePhoto);
       const next = await repo.transitionAssignment(
         {
           ...current,
@@ -641,7 +664,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           : normalizeGeoFix(input.location, clock.now());
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
-        photoRefs.push(await photos.put(photo));
+        photoRefs.push(await putPhoto(photos, photo));
       }
       const next = await repo.transitionAssignment(
         {
@@ -720,7 +743,14 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const next = await repo.transitionAssignment(
         nextAfterRejection(
           latest,
-          { reason: input.reason, photoRefs, rejectedAt: now },
+          {
+            reason: input.reason,
+            photoRefs,
+            rejectedAt: now,
+            // 打回时快照当时的完工照片（#321）：重交会整个覆盖 evidence，
+            // 拷贝一份 ref，不和 evidence 共用数组
+            evidencePhotoRefs: [...(latest.evidence?.photoRefs ?? [])],
+          },
           now,
         ),
         { status: "evidenceSubmitted", rejections: latest.rejections.length },

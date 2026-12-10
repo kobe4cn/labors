@@ -8,6 +8,7 @@ import type { Route } from "./+types/lang";
 
 import { getCurrentUser, safeRedirectTo } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { resolveLang } from "../i18n";
 import { serializeLangCookie } from "../i18n/lang.server";
@@ -19,7 +20,7 @@ export async function action({ request }: Route.ActionArgs) {
     return forbidden;
   }
 
-  const form = await request.formData();
+  const form = await readFormData(request);
   const lang = resolveLang(form.get("lang"));
   const user = await getCurrentUser(request);
   if (user) {

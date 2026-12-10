@@ -11,6 +11,7 @@ import type { Route } from "./+types/operator.categories.$categoryId";
 
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { categoryNameKey, t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -83,7 +84,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (existing === undefined) {
     throw data(null, { status: 404 });
   }
-  const form = await request.formData();
+  const form = await readFormData(request);
   // 停用 / 启用（#337）：表单带 intent 键就走本分支。用 has 判断、值严格
   // 相等——空串、大小写变体、File 等一律 400 落回编辑分支之外，不能把
   // 这类表单当参数编辑保存（否则合法编辑字段 + 伪造 intent 会被静默改成

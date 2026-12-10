@@ -1,15 +1,19 @@
 // 照片读取路由（#79，#236 决定 B1）：按 ref 从服务端 PhotoStore 读回
 // 字节。照片可能拍到人，算隐私数据：要求登录，且只有引用该 ref 的
-// Assignment（beforePhotoRef 或 evidence.photoRefs）的本单 Worker、本单
-// Requester、Operator 能读（判断复用 app/core/assignment-view.ts 的
-// canViewAssignment，与 getAssignment、chat 同一份约定）。打回记录里的
-// photoRefs 不在放行范围（#49 决定 B1）；「无权」和「不存在」都返回同
+// Assignment（beforePhotoRef、evidence.photoRefs，或打回记录的
+// photoRefs / evidencePhotoRefs）的本单 Worker、本单 Requester、
+// Operator 能读（判断复用 app/core/assignment-view.ts 的
+// canViewAssignment，与 getAssignment、chat 同一份约定）。打回照片与
+// 返工前的历史完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中
+// 「打回照片不放行」那一句，历史完工照片靠打回时快照的
+// evidencePhotoRefs 保留引用（#321）；「无权」和「不存在」都返回同
 // 一个 404，不泄露 ref 是否存在。
 import { data } from "react-router";
 import type { Route } from "./+types/photos";
 
 import { requireUser } from "../auth/session.server";
 import { canViewAssignment } from "../core/assignment-view";
+import { safePhotoContentType } from "../core/photo-content-type";
 import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { getServerPhotoStore } from "../photos/photo-store.server";
@@ -17,8 +21,12 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 // 路由级响应头：loader 自己的 Response 已带这些头，但 `/photos/<ref>.data`
 // 由框架把 loader 结果包成 turbo-stream 另发，不会带上 loader 的头。这里
 // 再声明一次，保证两种请求都不被共享缓存存下（#236 决定 B1）。
+// nosniff（#319）：Content-Type 之外浏览器不得自行嗅探内容类型。
 export function headers() {
-  return { "Cache-Control": "private, no-store" };
+  return {
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+  };
 }
 
 export async function loader({ params, request }: Route.LoaderArgs) {
@@ -31,10 +39,18 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
   const ref = params.ref;
   // Repository 没有按照片 ref 查询的方法，全表扫描就够（#236 代拍板），
-  // 不为此加端口方法；引用关系只认 beforePhotoRef 与 evidence.photoRefs。
+  // 不为此加端口方法；引用关系认 beforePhotoRef、evidence.photoRefs，
+  // 以及打回记录的 photoRefs / evidencePhotoRefs（#238 推翻 #49 B1 中
+  // 打回照片不放行的规定；旧数据的 evidencePhotoRefs 可能没有，用 ?.）。
   const referencing = (await getServerRepository().listAssignments()).find(
     (a) =>
-      a.beforePhotoRef === ref || a.evidence?.photoRefs.includes(ref) === true,
+      a.beforePhotoRef === ref ||
+      a.evidence?.photoRefs.includes(ref) === true ||
+      a.rejections.some(
+        (r) =>
+          r.photoRefs.includes(ref) ||
+          r.evidencePhotoRefs?.includes(ref) === true,
+      ),
   );
   if (referencing === undefined || !canViewAssignment(user, referencing)) {
     throw data(null, { status: 404 });
@@ -44,11 +60,15 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   // 存储层可能给出 ArrayBuffer 视图（如 Buffer），BodyInit 要 ArrayBuffer
-  // 背书的 Uint8Array，复制一份装进新 buffer。
+  // 背书的 Uint8Array，复制一份装进新 buffer。contentType 再过一遍白名单
+  // （#319）：写入侧已挡，这里兜住旧数据或存储被写入的脏值（text/html
+  // 一类直接当附件下载，不给浏览器当页面渲染的机会），并加 nosniff。
   return new Response(new Uint8Array(photo.data), {
     headers: {
-      "Content-Type": photo.contentType ?? "application/octet-stream",
+      "Content-Type":
+        safePhotoContentType(photo.contentType) ?? "application/octet-stream",
       "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
