@@ -59,8 +59,9 @@ export function assignmentTimeline(
   const { done, current } = STATUS_STEPS[assignment.status];
   const times = stepTimes(assignment);
   return STEP_LABEL_KEYS.map((key, index) => {
-    const state: TimelineItem["state"] =
-      index < done ? "done" : index === current ? "current" : "upcoming";
+    let state: TimelineItem["state"] = "upcoming";
+    if (index < done) state = "done";
+    else if (index === current) state = "current";
     const time = index < done ? times[index] : undefined;
     return {
       label: t(lang, key),

@@ -20,6 +20,16 @@ export function localDayKey(date: Date): string {
   }).format(date);
 }
 
+/** 时刻的本地时间部分（时间窗口同一天的终点只写这一段）。 */
+function timeFormatOf(lang: Lang): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat(localeOf(lang), {
+    timeZone: TIME_ZONE,
+    // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
+    hour: lang === "zh-CN" ? "2-digit" : "numeric",
+    minute: "2-digit",
+  });
+}
+
 /**
  * 时间窗口的本地展示串：同一天只写一次日期（「9 Jan 2027, 9:00 am –
  * 11:00 am」），跨日两边都带日期。夏令时（NZDT / NZST）由 Intl
@@ -29,48 +39,27 @@ export function formatTimeWindow(
   timeWindow: { start: Date; end: Date },
   lang: Lang,
 ): string {
-  const locale = localeOf(lang);
-  const dateFormat = new Intl.DateTimeFormat(locale, {
-    timeZone: TIME_ZONE,
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-  const timeFormat = new Intl.DateTimeFormat(locale, {
-    timeZone: TIME_ZONE,
-    // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
-    hour: lang === "zh-CN" ? "2-digit" : "numeric",
-    minute: "2-digit",
-  });
-  const listSeparator = lang === "zh-CN" ? " " : ", ";
   const rangeSeparator = lang === "zh-CN" ? "–" : " – ";
-  const start = `${dateFormat.format(timeWindow.start)}${listSeparator}${timeFormat.format(timeWindow.start)}`;
-  const endSameDay = timeFormat.format(timeWindow.end);
-  const endCrossDay = `${dateFormat.format(timeWindow.end)}${listSeparator}${endSameDay}`;
+  const start = formatDateTime(timeWindow.start, lang);
   const sameDay =
     localDayKey(timeWindow.start) === localDayKey(timeWindow.end);
-  return `${start}${rangeSeparator}${sameDay ? endSameDay : endCrossDay}`;
+  const end = sameDay
+    ? timeFormatOf(lang).format(timeWindow.end)
+    : formatDateTime(timeWindow.end, lang);
+  return `${start}${rangeSeparator}${end}`;
 }
 
 /**
- * 单个时刻的本地展示串（Assignment Timeline 的时间戳等）：「日期 + 时间」
- * 与 formatTimeWindow 起点的写法一致（同样的日期与时间选项、同样的
- * 标点），夏令时由 Intl 按各时刻自动换算。
+ * 单个时刻的本地展示串（Assignment Timeline 的时间戳、时间窗口的起点
+ * 等）：「日期 + 时间」，夏令时由 Intl 按各时刻自动换算。
  */
 export function formatDateTime(date: Date, lang: Lang): string {
-  const locale = localeOf(lang);
-  const dateFormat = new Intl.DateTimeFormat(locale, {
+  const dateFormat = new Intl.DateTimeFormat(localeOf(lang), {
     timeZone: TIME_ZONE,
     year: "numeric",
     month: "short",
     day: "numeric",
   });
-  const timeFormat = new Intl.DateTimeFormat(locale, {
-    timeZone: TIME_ZONE,
-    // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
-    hour: lang === "zh-CN" ? "2-digit" : "numeric",
-    minute: "2-digit",
-  });
   const listSeparator = lang === "zh-CN" ? " " : ", ";
-  return `${dateFormat.format(date)}${listSeparator}${timeFormat.format(date)}`;
+  return `${dateFormat.format(date)}${listSeparator}${timeFormatOf(lang).format(date)}`;
 }
