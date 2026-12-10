@@ -45,6 +45,12 @@ export default {
     "This field cannot contain control characters.",
   "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
   "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
+  // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
+  "requester.postJob.error.startInPast": "The start time must not be in the past.",
+  "requester.postJob.error.startTooFar":
+    "The start time must be within 60 days of posting.",
+  "requester.postJob.error.endNotAfterStart":
+    "The end time must be after the start time.",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",

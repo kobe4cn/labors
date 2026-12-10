@@ -35,6 +35,52 @@ import type {
  * 外部能力全部来自注入的 ports（ADR 0005）。
  */
 
+/** publishJob 拒绝发布的时间窗口错误码（#225），HTTP 层映射到字段旁展示。 */
+export type PublishJobRejectedCode =
+  | "startInPast"
+  | "startTooFar"
+  | "endNotAfterStart";
+
+/** 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息）。 */
+const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
+  startInPast: "time window start must not be in the past",
+  startTooFar: "time window start must not be later than 60 days after publish",
+  endNotAfterStart: "time window start must be before end",
+};
+
+/**
+ * publishJob 因 Time Window 不合规拒绝发布（#225）：抛给调用方带字段与
+ * 错误码，HTTP 层据此返回 400 并回填表单。调用方用 instanceof 判断，
+ * 不要匹配错误文案。规则与检查顺序不变（都在 payments.charge 之前，
+ * 不扣款、不建单）。
+ */
+export class PublishJobRejectedError extends Error {
+  readonly field: "start" | "end";
+  readonly code: PublishJobRejectedCode;
+
+  constructor(field: "start" | "end", code: PublishJobRejectedCode) {
+    super(PUBLISH_REJECT_MESSAGES[code]);
+    this.name = "PublishJobRejectedError";
+    this.field = field;
+    this.code = code;
+  }
+}
+
+/**
+ * 判断是否 publishJob 的拒绝错误：优先 instanceof；路由测试的
+ * vi.resetModules() 会让 mock 里的 Core 与路由模块各持一份
+ * marketplace.ts 实例（class 不是同一个），instanceof 失效时按
+ * name 兜底——构造函数保证带 field / code，且 name 全仓唯一。
+ */
+export function isPublishJobRejectedError(
+  error: unknown,
+): error is PublishJobRejectedError {
+  if (error instanceof PublishJobRejectedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PublishJobRejectedError";
+}
+
 export interface PublishJobInput {
   requesterId: string;
   title: string;
@@ -357,15 +403,13 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const now = clock.now();
       const { start, end } = input.timeWindow;
       if (start.getTime() < now.getTime()) {
-        throw new Error(`time window start must not be in the past`);
+        throw new PublishJobRejectedError("start", "startInPast");
       }
       if (start.getTime() > now.getTime() + MAX_PUBLISH_LEAD_MS) {
-        throw new Error(
-          `time window start must not be later than 60 days after publish`,
-        );
+        throw new PublishJobRejectedError("start", "startTooFar");
       }
       if (!(start.getTime() < end.getTime())) {
-        throw new Error(`time window start must be before end`);
+        throw new PublishJobRejectedError("end", "endNotAfterStart");
       }
 
       // 地址在扣款前校验（#163）：非法时上面这些检查一样，不产生副作用。
