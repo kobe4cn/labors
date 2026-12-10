@@ -51,3 +51,26 @@ export function formatTimeWindow(
     localDayKey(timeWindow.start) === localDayKey(timeWindow.end);
   return `${start}${rangeSeparator}${sameDay ? endSameDay : endCrossDay}`;
 }
+
+/**
+ * 单个时刻的本地展示串（Assignment Timeline 的时间戳等）：「日期 + 时间」
+ * 与 formatTimeWindow 起点的写法一致（同样的日期与时间选项、同样的
+ * 标点），夏令时由 Intl 按各时刻自动换算。
+ */
+export function formatDateTime(date: Date, lang: Lang): string {
+  const locale = localeOf(lang);
+  const dateFormat = new Intl.DateTimeFormat(locale, {
+    timeZone: TIME_ZONE,
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+  const timeFormat = new Intl.DateTimeFormat(locale, {
+    timeZone: TIME_ZONE,
+    // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
+    hour: lang === "zh-CN" ? "2-digit" : "numeric",
+    minute: "2-digit",
+  });
+  const listSeparator = lang === "zh-CN" ? " " : ", ";
+  return `${dateFormat.format(date)}${listSeparator}${timeFormat.format(date)}`;
+}

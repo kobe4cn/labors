@@ -1,6 +1,7 @@
-// Worker 的 Assignment 详情（#235 最小版）：抢单成功后 302 跳到这里，先
-// 只显示工单标题、状态徽章与时间窗口；Timeline、签到、完工凭证由后续
-// 子票补。getAssignment 对所有登录用户开放（只按查看者裁剪隐私数据，
+// Worker 的 Assignment 详情（#235 最小版）：抢单成功后 302 跳到这里，
+// 显示工单标题、状态徽章、5 节点 Timeline（#301，设计稿「Assignment
+// 详情」的「顶部 Timeline」）与时间窗口；签到、完工凭证的操作由 #238
+// 补。getAssignment 对所有登录用户开放（只按查看者裁剪隐私数据，
 // #236），不校验本人——「不是本人的 Assignment」由本路由挡成 404，与
 // 不存在的 id 走同一个 404（响应不带该单内容）。Assignment 上没有标题，
 // 要用 jobId 经查询门面取 Job（地址同样按查看者裁剪）。
@@ -17,6 +18,8 @@ import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
+import { Timeline } from "../ui/timeline";
+import { assignmentTimeline } from "../worker/assignment-timeline";
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -33,10 +36,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
+  // Timeline 同样：纯函数在服务端算好 5 个节点并把时间格式化成串——
+  // loader 只下发 { label, time?, state }，不下发 assignment / evidence /
+  // 定位（组件里也不格式化 Date，app/ui/timeline.tsx 头注释）。
   return {
     lang,
     title: job.title,
     status: assignment.status,
+    timeline: assignmentTimeline(assignment, lang),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
   };
 }
@@ -50,7 +57,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeWindowText } =
+  const { lang, title, status, timeline, timeWindowText } =
     useLoaderData<typeof loader>();
 
   return (
@@ -71,6 +78,11 @@ export default function WorkerAssignmentPage() {
           </Button>
         }
       />
+      {/* 设计稿「Assignment 详情」：顶部 Timeline（PageHeader 之后、
+          时间窗口 Card 之前）。 */}
+      <Card>
+        <Timeline items={timeline} />
+      </Card>
       <Card>
         <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}

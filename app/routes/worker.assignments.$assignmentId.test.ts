@@ -1,9 +1,12 @@
-// /worker/assignments/:assignmentId 的 loader 契约（#235 最小详情）：未登录
-// 302 到 /login、Requester 403；getAssignment 对所有登录用户开放、不校验
-// 本人（#236），「不是本人的 Assignment」由本路由挡成 404，与不存在的 id
-// 走同一个响应（不带该单内容）；本人打开显示工单标题（Assignment 上没有
-// 标题，取 jobId 的 Job）、「已抢单」状态徽章与时间窗。mock 夹具见
-// app/test/worker-routes.ts（写法源自 requester.jobs.$jobId.test.ts）。
+// /worker/assignments/:assignmentId 的 loader 契约（#235 最小详情 + #301
+// Timeline）：未登录 302 到 /login、Requester / Operator 403（页面与
+// .data 请求都测）；getAssignment 对所有登录用户开放、不校验本人
+// （#236），「不是本人的 Assignment」由本路由挡成 404，与不存在的 id
+// 走同一个响应（不带该单内容）；本人打开显示工单标题（Assignment 上
+// 没有标题，取 jobId 的 Job）、状态徽章、时间窗与 5 节点 Timeline
+//（app/worker/assignment-timeline.ts 的纯函数，服务端格式化时间）。
+// mock 夹具见 app/test/worker-routes.ts（写法源自
+// requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments.$assignmentId";
@@ -24,11 +27,16 @@ beforeEach(() => {
   resetWorkerRouteState();
 });
 
+/** loader 返回值里 Timeline 的形状（state 用宽串，断言写起来短）。 */
+type TimelineData = Array<{ label: string; state: string; time?: string }>;
+
 async function loadAssignment() {
   vi.resetModules();
   const { loader } = await import("./worker.assignments.$assignmentId");
   const { commitLogin } = await import("../auth/session.server");
-  return { loader, commitLogin };
+  const { getServerMarketplace } = await import("../core/marketplace.server");
+  // checkedIn 的推进走 marketplace 命令（grab → checkIn），与列表页测试同构。
+  return { loader, commitLogin, marketplace: getServerMarketplace() };
 }
 
 function assignmentLoaderArgs(
@@ -84,6 +92,38 @@ describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
   });
+
+  it("Operator 登录：同样 403", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const caught = await catchThrown(() =>
+      loader(assignmentLoaderArgs("a-1", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Requester / Operator 用 .data 请求：同样 403", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+
+    for (const userId of ["requester-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const args = {
+        request: new Request("http://x/worker/assignments/a-1.data", {
+          headers: { Cookie: cookie },
+        }),
+        params: { assignmentId: "a-1" },
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
 });
 
 describe("/worker/assignments/:assignmentId loader：本人的单", () => {
@@ -102,6 +142,64 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     expect(result.status).toBe("grabbed");
     // 新西兰本地时间（Pacific/Auckland，NZDT +13）：12 Jan 2027 9:00–11:00。
     expect(result.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
+  });
+
+  it("grabbed：Timeline 已抢单 done 带时间、已签到 current，其余 upcoming", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "current",
+      "upcoming",
+      "upcoming",
+      "upcoming",
+    ]);
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+    ]);
+    // claimJob 指定的抢单时刻 2027-01-10T09:00Z：奥克兰本地（NZDT +13）
+    // 是同一天 22:00；current 节点不带时间。
+    expect(result.timeline[0].time).toBe("10 Jan 2027, 10:00 pm");
+    expect(result.timeline[1].time).toBeUndefined();
+  });
+
+  it("checkedIn：前两步 done 带时间、已提交完工凭证 current", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1, 2, 3]),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "done",
+      "current",
+      "upcoming",
+      "upcoming",
+    ]);
+    // FakeClock 固定在 2027-01-10T08:00Z：grab / checkIn 同一时刻，
+    // 奥克兰本地（NZDT +13）是同一天 21:00。
+    expect(result.timeline[0].time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline[1].time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline[2].time).toBeUndefined();
   });
 });
 

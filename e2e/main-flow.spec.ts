@@ -444,8 +444,74 @@ test.describe.serial("主链路", () => {
   // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在
   // 下一个用例里代做（support/flow 直调 Marketplace 命令）。抢单已由上面
   // worker-1 的 UI 用例完成（#235）。
-  test.fixme("Worker 视图：我的工单与 Timeline（#237）", async () => {});
   test.fixme("Worker 的 Check-in 与提交 Completion Evidence（#238）", async () => {});
+
+  // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
+  // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
+  // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
+  // 那张单还是 grabbed，正好是第 1 步要的「已签到是当前步」。
+  test("Worker 视图：Assignment 详情 Timeline 与「我的工单」导航（#301）", async () => {
+    const page = workerPage!;
+
+    // 1. 刚抢的单（grabbed）：Timeline 在页面顶部（Time Window 卡片之前）。
+    await page.goto(`/worker/assignments/${assignmentId}`);
+
+    const items = page.locator("ol li");
+    await expect(items).toHaveCount(5);
+    await expect(items.nth(0)).toContainText("Grabbed");
+    // done 节点带服务端格式化好的时间（奥克兰时区，en 串）。
+    await expect(items.nth(0).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(1)).toContainText("Checked in");
+    await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
+    // 当前步不带时间：只有一个 label 段落。
+    await expect(items.nth(1).locator("p")).toHaveCount(1);
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(2)).not.toHaveAttribute("aria-current");
+    await expect(items.nth(3)).toContainText("Accepted");
+    await expect(items.nth(3)).not.toHaveAttribute("aria-current");
+    await expect(items.nth(4)).toContainText("Paid out");
+    await expect(items.nth(4)).not.toHaveAttribute("aria-current");
+    // 顶部位置：Timeline 在 Time Window 卡片上方。
+    const timelineBox = await page.locator("ol").boundingBox();
+    const windowBox = await page.getByText("Time Window").boundingBox();
+    expect(timelineBox!.y).toBeLessThan(windowBox!.y);
+
+    // 2. grabAndCheckIn 另造一张单（checkedIn）：已签到 done 带时间，
+    //    已提交完工凭证是当前步。
+    const timelineJob = await publishE2eJob("requester-1", "E2E timeline job");
+    const checkedInAssignment = await grabAndCheckIn("worker-1", timelineJob.id);
+    await page.goto(`/worker/assignments/${checkedInAssignment.id}`);
+
+    await expect(items.nth(0)).toContainText("Grabbed");
+    await expect(items.nth(0).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(1)).toContainText("Checked in");
+    await expect(items.nth(1).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+
+    // 3. 底部导航的「我的工单」是当前项；点进去到列表页仍高亮。
+    const myAssignments = page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true });
+    await expect(myAssignments).toHaveAttribute("aria-current", "page");
+    await myAssignments.click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+    await expect(myAssignments).toHaveAttribute("aria-current", "page");
+
+    // 4. worker-2 打开第 1 步的 URL：别人的单，404 错误页。
+    const worker2 = worker2Page!;
+    const response = await worker2.goto(`/worker/assignments/${assignmentId}`);
+    expect(response?.status()).toBe(404);
+    await expect(
+      worker2.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
+  });
 
   test("第一张 Job：夹具代 worker-1 推进，详情页状态逐步到 Accepted", async () => {
     const page = requesterPage!;
@@ -463,7 +529,8 @@ test.describe.serial("主链路", () => {
   });
 
   // 我的工单列表（#300）：验收后这张单挪到「已完成」，「进行中」不再有
-  // 它（此时 worker-1 名下只有 race job 那张还在进行中）。
+  // 它（此时 worker-1 名下还在进行中的有 race job 与 #301 步造的
+  // E2E timeline job 两张，都不影响「这张单不在进行中」的断言）。
   test("worker-1 我的工单：验收后单挪到已完成（#300）", async () => {
     const page = workerPage!;
     await page.goto("/worker/assignments");
