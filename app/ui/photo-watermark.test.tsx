@@ -1,6 +1,8 @@
 // PhotoWatermark 渲染测试（issue 167，#40 决定 2-A）：有定位时叠加采集时间与
-// 4 位小数坐标（补零），无定位显示「未提供定位」；照片 src 原样不变，
-// 文字是叠在图片上的独立元素；定位与水印文字都不进 console。
+// 4 位小数坐标（补零），无定位时由 showNoLocation 决定显示「未提供定位」
+//（#49 决定 4：只给 Requester / Operator 看）还是完全不渲染文字层；
+// 照片 src 原样不变，文字是叠在图片上的独立元素；定位与水印文字都不进
+// console。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
@@ -42,7 +44,13 @@ describe("watermarkText", () => {
 describe("PhotoWatermark", () => {
   it("照片 src 原样不变；水印文字在 img 之外的独立元素里叠加（relative 容器 + absolute 文字层）", () => {
     const html = renderToStaticMarkup(
-      <PhotoWatermark src={SRC} alt="After photo" location={FIX} lang="en" />,
+      <PhotoWatermark
+        src={SRC}
+        alt="After photo"
+        location={FIX}
+        lang="en"
+        showNoLocation
+      />,
     );
 
     expect(html).toContain(`src="${SRC}"`);
@@ -56,13 +64,14 @@ describe("PhotoWatermark", () => {
     expect(html).toContain("absolute");
   });
 
-  it("没有定位：显示「未提供定位」，不出现坐标", () => {
+  it("没有定位且 showNoLocation=true：显示「未提供定位」，不出现坐标", () => {
     const html = renderToStaticMarkup(
       <PhotoWatermark
         src={SRC}
         alt="After photo"
         location={undefined}
         lang="zh-CN"
+        showNoLocation
       />,
     );
 
@@ -70,6 +79,38 @@ describe("PhotoWatermark", () => {
     expect(html).toContain("未提供定位");
     expect(html).not.toContain("-36.8500");
     expect(html).not.toContain("174.7633");
+  });
+
+  it("没有定位且 showNoLocation=false：完全不渲染水印文字层（Worker 页面，#40 决定 2-A）", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="Before photo"
+        location={undefined}
+        lang="zh-CN"
+        showNoLocation={false}
+      />,
+    );
+
+    expect(html).toContain(`src="${SRC}"`);
+    // 文字层整个不渲染：img 之后没有任何元素，也不出现「未提供定位」。
+    expect(html).not.toContain("<p");
+    expect(html).not.toContain("未提供定位");
+    expect(html).not.toContain("absolute");
+  });
+
+  it("有定位时 showNoLocation=false 也照常显示时间与坐标", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="After photo"
+        location={FIX}
+        lang="en"
+        showNoLocation={false}
+      />,
+    );
+
+    expect(html).toContain(`9 Dec 2026, 9:30 pm · ${COORDS}`);
   });
 });
 
@@ -81,7 +122,13 @@ describe("水印不写进 console", () => {
 
     try {
       renderToStaticMarkup(
-        <PhotoWatermark src={SRC} alt="After photo" location={FIX} lang="en" />,
+        <PhotoWatermark
+          src={SRC}
+          alt="After photo"
+          location={FIX}
+          lang="en"
+          showNoLocation
+        />,
       );
       renderToStaticMarkup(
         <PhotoWatermark
@@ -89,6 +136,7 @@ describe("水印不写进 console", () => {
           alt="After photo"
           location={undefined}
           lang="zh-CN"
+          showNoLocation={false}
         />,
       );
 
