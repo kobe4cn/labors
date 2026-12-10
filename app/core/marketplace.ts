@@ -95,6 +95,12 @@ export function isPublishJobRejectedError(
 
 export interface PublishJobInput {
   requesterId: string;
+  /**
+   * 以 Organization 名义发布时的发布 Member 的用户 id（ADR 0007）：
+   * 命令层实时校验成员关系后填入，requesterId 此时是 Organization id。
+   * 个人发布不带这个键。
+   */
+  publishedBy?: string;
   title: string;
   /** 用户内容：保存原文和原文语言。 */
   description: LocalizedText;
@@ -474,6 +480,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
       const job = await repo.saveJob({
         requesterId: input.requesterId,
+        // publishedBy 只在有值时写（ADR 0007）：个人发布的 Job 没有这个键。
+        ...(input.publishedBy === undefined
+          ? {}
+          : { publishedBy: input.publishedBy }),
         title: input.title,
         description: input.description,
         price,

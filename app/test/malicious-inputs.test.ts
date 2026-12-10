@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalizePhone } from "../auth/otp";
 import { InMemoryRepository } from "../core/fakes";
+import { isPlausibleUserId, isValidOrgId } from "../core/ids";
 import {
   isValidGstNumber,
   isValidNzbn,
@@ -119,6 +120,31 @@ describe("isValidOrganizationName × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidOrganizationName(value)).toBe(false);
+  });
+});
+
+describe("isValidOrgId × 恶意输入用例集", () => {
+  // org id 是仓库 crypto.randomUUID() 生成的小写 UUID：形状不对一律按
+  // 「不存在」处理（#250），含 NUL 的串绝不能进 PostgreSQL。
+  it.each(allMaliciousStrings)("$label：一律返回 false", ({ value }) => {
+    expect(isValidOrgId(value)).toBe(false);
+  });
+
+  // 先过 typeof 关卡再跑正则（同 isValidPhotoRef）。
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isValidOrgId(value)).toBe(false);
+  });
+});
+
+describe("isPlausibleUserId × 恶意输入用例集", () => {
+  // 种子用户 id 形如 requester-1（不是 UUID），只放行 [A-Za-z0-9_-]；
+  // 命令层用它把非法 userId 挡在仓库之外（#250）。
+  it.each(allMaliciousStrings)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleUserId(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isPlausibleUserId(value)).toBe(false);
   });
 });
 

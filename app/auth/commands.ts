@@ -1,8 +1,10 @@
 // 按角色收口的命令门面（#75，#7 决定「授权」）：loader / action 先用
 // requireUser / requireRole 拿到会话用户，再从这里取命令。约定：
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
-//   输入里即使夹带 requesterId 也会被覆盖），不信任表单。
-// - 角色映射：requester → publishJob / accept / reject；worker → grab /
+//   输入里即使夹带 requesterId / publishedBy 也会被覆盖），不信任表单。
+// - 角色映射：requester → publishJob（可选以 Organization 名义）/ accept /
+//   reject（可选以 Organization 名义）/ registerOrganization /
+//   addOrganizationMember / removeOrganizationMember；worker → grab /
 //   checkIn / submitCompletionEvidence / raiseDispute；operator →
 //   advanceToNow；财务 Operator（operatorPermission = "finance"）→
 //   runPayout / listPayouts / getLedger——这三个资金命令只有财务权限能调，
@@ -12,32 +14,75 @@
 //   listOpenJobs 返回的地址按查看者裁剪（#164：Grab 前只给 Suburb 和
 //   城市，见 app/core/job-view.ts），getAssignment 按查看者裁剪定位、
 //   照片与备注（#167、#236，见 app/core/assignment-view.ts）。
+// - 以 Organization 名义发布 / 验收 / 打回（#250，ADR 0007）：调用方传
+//   onBehalfOf: orgId，命令层校验 id 形状并实时查成员关系（每次查库，
+//   不缓存——被移除的 Member 立即被拒），实际 requesterId 是 orgId、
+//   publishedBy 是会话用户。commandsFor 的第三个参数 organizations 不传
+//   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
+//   命令同样 403。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
-//   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）。
+//   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
+//   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
 import { data } from "react-router";
 
 import { assignmentViewFor } from "../core/assignment-view";
+import { isValidOrgId, isPlausibleUserId } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
 import { jobViewFor } from "../core/job-view";
 import type { Marketplace, PublishJobInput } from "../core/marketplace";
-import type { Assignment, Job, Payout, User, UserRole } from "../core/ports";
+import type { Organizations } from "../core/organization";
+import {
+  LastOrganizationAdminError,
+  OrganizationAdminRequiredError,
+  OrganizationMemberNotFoundError,
+  OrganizationValidationError,
+  PhoneNotRegisteredError,
+  RequesterRoleRequiredError,
+} from "../core/organization";
+import type {
+  Assignment,
+  Job,
+  Organization,
+  OrganizationMember,
+  Payout,
+  User,
+  UserRole,
+} from "../core/ports";
+import { OrganizationMemberExistsError } from "../core/ports";
 
-/** 发布命令不含 requesterId：操作者取自会话，调用方不能指定。 */
-export type PublishJobCommand = Omit<PublishJobInput, "requesterId">;
+/**
+ * 发布命令不含 requesterId / publishedBy：操作者取自会话、发布者由
+ * 成员关系决定，调用方不能指定。onBehalfOf 是要以其名义发布的
+ * Organization id，缺省 = 个人名义。
+ */
+export type PublishJobCommand = Omit<
+  PublishJobInput,
+  "requesterId" | "publishedBy"
+> & { onBehalfOf?: string };
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
 type RejectInput = Parameters<Marketplace["reject"]>[2];
+type OrganizationRegisterInput = Parameters<Organizations["register"]>[1];
+
+/** 以 Organization 名义验收 / 打回时的可选参数（#250）。 */
+export interface OnBehalfOfOpts {
+  onBehalfOf?: string;
+}
 
 export interface Commands {
-  /** Requester 发布一口价 Job 并付款。 */
+  /** Requester 发布一口价 Job 并付款；onBehalfOf 时以 Organization 名义。 */
   publishJob(input: PublishJobCommand): Promise<Job>;
   /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
-  accept(assignmentId: string): Promise<Assignment>;
+  accept(assignmentId: string, opts?: OnBehalfOfOpts): Promise<Assignment>;
   /**
    * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
    * 第二次打回 → disputed。理由必填、照片至少一张。
    */
-  reject(assignmentId: string, input: RejectInput): Promise<Assignment>;
+  reject(
+    assignmentId: string,
+    input: RejectInput,
+    opts?: OnBehalfOfOpts,
+  ): Promise<Assignment>;
   /** Worker 按一口价 Grab。 */
   grab(jobId: string): Promise<Assignment>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
@@ -51,6 +96,15 @@ export interface Commands {
    * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
    */
   raiseDispute(assignmentId: string): Promise<Assignment>;
+  /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
+  registerOrganization(input: OrganizationRegisterInput): Promise<Organization>;
+  /** 管理员按手机号把已注册的 requester 直接加为 Member。 */
+  addOrganizationMember(
+    orgId: string,
+    phone: unknown,
+  ): Promise<OrganizationMember>;
+  /** 管理员移除 Member（不能移除最后一个管理员）。 */
+  removeOrganizationMember(orgId: string, userId: string): Promise<void>;
   /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
@@ -69,8 +123,44 @@ export interface Commands {
   getAssignment(id: string): Promise<Assignment | undefined>;
 }
 
-/** 返回按 user.role 收口的 Marketplace 门面。 */
-export function commandsFor(user: User, marketplace: Marketplace): Commands {
+/**
+ * core 的 Organization 错误映射成 HTTP 状态（#185 上选 A）：校验错
+ * 400；角色 / 管理员错 403；查无此手机号 / 此 Member 404；重复成员 /
+ * 最后一个管理员 409。其余错误原样抛出（含外键冲突 23503 一类数据库
+ * 错误，不在这一层转成业务错误）。
+ */
+function organizationErrorResponse(error: unknown): unknown {
+  if (error instanceof OrganizationValidationError) {
+    return data(null, { status: 400 });
+  }
+  if (
+    error instanceof RequesterRoleRequiredError ||
+    error instanceof OrganizationAdminRequiredError
+  ) {
+    return data(null, { status: 403 });
+  }
+  if (
+    error instanceof PhoneNotRegisteredError ||
+    error instanceof OrganizationMemberNotFoundError
+  ) {
+    return data(null, { status: 404 });
+  }
+  if (
+    error instanceof OrganizationMemberExistsError ||
+    error instanceof LastOrganizationAdminError
+  ) {
+    return data(null, { status: 409 });
+  }
+  throw error;
+}
+
+/** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
+ * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）。 */
+export function commandsFor(
+  user: User,
+  marketplace: Marketplace,
+  organizations?: Organizations,
+): Commands {
   function denyIfNot(...roles: UserRole[]): void {
     if (!roles.includes(user.role)) {
       throw data(null, { status: 403 });
@@ -86,19 +176,64 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
     }
   }
 
+  /** Organizations 没接进门面时，Organization 专属命令一律 403。 */
+  function denyIfNoOrganizations(): Organizations {
+    if (organizations === undefined) {
+      throw data(null, { status: 403 });
+    }
+    return organizations;
+  }
+
+  /**
+   * 以 Organization 名义操作时的实际 requesterId（ADR 0007）：id 形状
+   * 先校验（非法按不存在处理，含 NUL 的串绝不能进 PostgreSQL），成员
+   * 关系每次实时查库——被移除的 Member 立即被拒。校验都在调 marketplace
+   * （扣款）和仓库之前。
+   */
+  async function orgIdIfMember(onBehalfOf: string): Promise<string> {
+    const orgs = denyIfNoOrganizations();
+    if (
+      !isValidOrgId(onBehalfOf) ||
+      !(await orgs.isMember(onBehalfOf, user.id))
+    ) {
+      throw data(null, { status: 403 });
+    }
+    return onBehalfOf;
+  }
+
+  /** 命令的可选 onBehalfOf 参数 → 实际 requesterId：缺省是会话用户。 */
+  async function requesterIdFor(
+    opts: OnBehalfOfOpts | undefined,
+  ): Promise<string> {
+    return opts?.onBehalfOf === undefined
+      ? user.id
+      : await orgIdIfMember(opts.onBehalfOf);
+  }
+
   return {
     async publishJob(input) {
       denyIfNot("requester");
-      // requesterId 以会话为准，输入里夹带的值一律覆盖。
-      return marketplace.publishJob({ ...input, requesterId: user.id });
+      const requesterId = await requesterIdFor(input);
+      // requesterId / publishedBy 以会话与成员关系为准：放在展开之后，
+      // 输入里夹带的值（含个人发布时夹带的 publishedBy）一律被覆盖
+      // （publishedBy: undefined 时 marketplace 不写这个键）。
+      return marketplace.publishJob({
+        ...input,
+        requesterId,
+        publishedBy: input.onBehalfOf === undefined ? undefined : user.id,
+      });
     },
-    async accept(assignmentId) {
+    async accept(assignmentId, opts) {
       denyIfNot("requester");
-      return marketplace.accept(user.id, assignmentId);
+      return marketplace.accept(await requesterIdFor(opts), assignmentId);
     },
-    async reject(assignmentId, input) {
+    async reject(assignmentId, input, opts) {
       denyIfNot("requester");
-      return marketplace.reject(user.id, assignmentId, input);
+      return marketplace.reject(
+        await requesterIdFor(opts),
+        assignmentId,
+        input,
+      );
     },
     async grab(jobId) {
       denyIfNot("worker");
@@ -151,6 +286,41 @@ export function commandsFor(user: User, marketplace: Marketplace): Commands {
         return undefined;
       }
       return assignmentViewFor(user, assignment);
+    },
+    async registerOrganization(input) {
+      denyIfNot("requester");
+      const orgs = denyIfNoOrganizations();
+      try {
+        return await orgs.register(user, input);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    async addOrganizationMember(orgId, phone) {
+      denyIfNot("requester");
+      // id 形状先校验再进仓库：非法按「组织不存在」处理（同为 403），
+      // 不把 PG 会抛原始错误的输入（如含 NUL 的串）放进去。
+      if (!isValidOrgId(orgId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        return await orgs.addMember(user, orgId, phone);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    async removeOrganizationMember(orgId, userId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId) || !isPlausibleUserId(userId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        await orgs.removeMember(user, orgId, userId);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
     },
   };
 }

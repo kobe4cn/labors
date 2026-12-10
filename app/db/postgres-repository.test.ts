@@ -25,7 +25,8 @@ import {
 import type { Assignment, NewJob, Repository, User } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
-import { commandsFor } from "../auth/commands";
+import { commandsFor, type PublishJobCommand } from "../auth/commands";
+import { createOrganizations } from "../core/organization";
 import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { runMigrations } from "./migrate";
@@ -1270,5 +1271,119 @@ describePg("organizations / organization_members 的 CHECK 与外键", () => {
         [user.id],
       ),
     ).resolves.toBeDefined();
+  });
+});
+
+// #250 AC3 用例的夹具：照 app/auth/commands.test.ts 的 publishInput /
+// expectForbidden。
+const ORG_NOW = new Date("2026-12-08T08:00:00.000Z");
+
+function orgPublishInput(): PublishJobCommand {
+  return {
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price: 10_000,
+    timeWindow: {
+      start: new Date("2026-12-09T08:00:00.000Z"),
+      end: new Date("2026-12-09T12:00:00.000Z"),
+    },
+  };
+}
+
+/** 命令层抛 data(null, {status:403})，不是 PG 原始错误。 */
+async function expectForbidden(label: string, call: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await call();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught, label).not.toBeUndefined();
+  expect((caught as { init?: ResponseInit }).init?.status, label).toBe(403);
+}
+
+// #250 AC3：PG 的 text 拒绝含 NUL 的串，命令层不先挡就会冒出 PG 原始
+// 错误（本文件 createOrganizationWithAdmin 原子性用例已证明）。迁移 0013 的外键要求 actor 和成员都是真实用户，先建。
+describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 AC3）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function setupPg() {
+    const clock = new FakeClock(ORG_NOW);
+    const payments = new FakePaymentGateway();
+    const marketplace = createMarketplace({
+      clock,
+      repo,
+      payments,
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+      serviceFeePolicy: () => 0,
+    });
+    const organizations = createOrganizations({ repo, clock });
+    return { marketplace, payments, organizations };
+  }
+
+  it("orgId 含 NUL：addOrganizationMember 与以 Org 名义发布都是 403，不是 PG 原始错误，不扣款", async () => {
+    const { marketplace, payments, organizations } = setupPg();
+    const requesterUser = await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(requesterUser, marketplace, organizations);
+
+    await expectForbidden("addOrganizationMember 的 orgId 含 NUL", () =>
+      requester.addOrganizationMember("a\u0000b", "+64210000011"),
+    );
+    await expectForbidden("以 Org 名义发布的 orgId 含 NUL", () =>
+      requester.publishJob({ ...orgPublishInput(), onBehalfOf: "a\u0000b" }),
+    );
+    expect(payments.charges).toHaveLength(0);
+  });
+
+  it("以 Org 名义发布（PG 仓库）：requesterId 是 orgId、publishedBy 落库，扣款方是 orgId（AC2）", async () => {
+    const { marketplace, payments, organizations } = setupPg();
+    const userA = await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const userB = await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000011",
+      role: "requester",
+    });
+    const a = commandsFor(userA, marketplace, organizations);
+    const org = await a.registerOrganization({
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await a.addOrganizationMember(org.id, userB.phone);
+    const b = commandsFor(userB, marketplace, organizations);
+
+    const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
+    expect(job.requesterId).toBe(org.id);
+    expect(job.publishedBy).toBe("requester-2");
+    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_000 }]);
+    await expect(repo.getJob(job.id)).resolves.toMatchObject({
+      requesterId: org.id,
+      publishedBy: "requester-2",
+    });
   });
 });
