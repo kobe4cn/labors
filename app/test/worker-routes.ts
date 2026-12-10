@@ -8,7 +8,8 @@ import {
   FakePaymentGateway,
   InMemoryRepository,
 } from "../core/fakes";
-import type { Job } from "../core/ports";
+import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import type { CategorySnapshot, Job } from "../core/ports";
 
 /** repository.server / marketplace.server 两个 mock 共享的状态。 */
 export const workerRouteState = {
@@ -93,9 +94,14 @@ export async function seedWorkerRouteUsers(
 /**
  * 一张可抢的 Job（requester-1 发布）：时间窗 2027-01-11T20:00–22:00Z
  * （新西兰本地 12 Jan 2027, 9:00 am – 11:00 am，NZDT +13）。地址四字段
- * 齐全——Street / Postcode 是受限字段，Worker 视角不该见到。
+ * 齐全——Street / Postcode 是受限字段，Worker 视角不该见到。category
+ * 可选：传入时作为发布时的 Category 快照（#329 质保天数等取自这里），
+ * 不传时模拟 #173 之前的旧 Job（没有该键）。
  */
-export async function seedOpenJob(repo: InMemoryRepository): Promise<Job> {
+export async function seedOpenJob(
+  repo: InMemoryRepository,
+  category?: CategorySnapshot,
+): Promise<Job> {
   return repo.saveJob({
     requesterId: "requester-1",
     title: "Garden tidy-up",
@@ -111,6 +117,7 @@ export async function seedOpenJob(repo: InMemoryRepository): Promise<Job> {
     addressSuburb: "Mt Wellington",
     addressCity: "Auckland",
     addressPostcode: "1060",
+    ...(category === undefined ? {} : { category }),
   });
 }
 
@@ -123,4 +130,16 @@ export async function catchThrown(fn: () => Promise<unknown>): Promise<unknown> 
     caught = error;
   }
   return caught;
+}
+
+/**
+ * 预置 Category 的快照（#329）：saveJob 会校验 categoryId 存在
+ * （InMemoryRepository 构造时已装入全部预置），所以快照要用真预置生成。
+ */
+export function snapshotOfPreset(id: string): CategorySnapshot {
+  const preset = PRESET_CATEGORIES.find((category) => category.id === id);
+  if (preset === undefined) {
+    throw new Error(`missing preset category ${id}`);
+  }
+  return snapshotOf(preset);
 }

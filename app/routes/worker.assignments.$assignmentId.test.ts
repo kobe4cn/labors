@@ -9,12 +9,14 @@
 // requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Marketplace } from "../core/marketplace";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
 import {
   catchThrown,
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  snapshotOfPreset,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
@@ -62,6 +64,24 @@ async function seedGrabbedAssignment() {
   );
   expect(assignment).toBeDefined();
   return { job, assignment: assignment! };
+}
+
+/**
+ * 走真实命令推进到 accepted（#329 质保到期日取自 Acceptance 时刻）：
+ * Job 带 moving 快照（7 天质保），每一步都发生在 FakeClock 的
+ * 2027-01-10T08:00:00Z（NZ 本地 10 Jan 21:00，NZDT +13）。
+ */
+async function seedAcceptedAssignment(marketplace: Marketplace) {
+  const job = await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("moving"));
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhoto: new Uint8Array([1]),
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [new Uint8Array([1]), new Uint8Array([2])],
+    note: { text: "All done.", lang: "en" },
+  });
+  return marketplace.accept("requester-1", grabbed.id);
 }
 
 describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
@@ -200,6 +220,38 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     expect(result.timeline[0].time).toBe("10 Jan 2027, 9:00 pm");
     expect(result.timeline[1].time).toBe("10 Jan 2027, 9:00 pm");
     expect(result.timeline[2].time).toBeUndefined();
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：质保到期日（#329）", () => {
+  it("accepted：下发质保到期日 = Acceptance 的 NZ 本地日期 + 快照天数（moving 7 天）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { status: string; warrantyEndDate: string | null };
+
+    expect(result.status).toBe("accepted");
+    // accept 发生在 FakeClock 的 2027-01-10T08:00Z（NZ 10 Jan 21:00，
+    // NZDT +13）：NZ 本地日期 2027-01-10 + 7 天 = 2027-01-17。
+    expect(result.warrantyEndDate).toBe("2027-01-17");
+  });
+
+  it("未 accepted（grabbed）：不下发质保到期日（null，页面不显示）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { status: string; warrantyEndDate: string | null };
+
+    expect(result.status).toBe("grabbed");
+    expect(result.warrantyEndDate).toBe(null);
   });
 });
 
