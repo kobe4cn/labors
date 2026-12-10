@@ -1,0 +1,60 @@
+# e2e
+
+主链路端到端测试。场景在 `e2e/*.spec.ts`（Playwright），编排在 `e2e/run.ts`：服务不由
+playwright.config.ts 起，而是 run.ts 一条命令完成全部编排。
+
+## 怎么跑
+
+本地第一次跑之前，先装无头 Chromium（配置没设 channel，无头跑的就是 headless shell，
+`--only-shell` 足够）：
+
+```bash
+npx playwright install --only-shell chromium
+```
+
+然后单跑：
+
+```bash
+npm run e2e
+```
+
+run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run build` → 起
+`react-router-serve`（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、
+DROP 临时库、删临时照片目录）。失败也要清理，且退出码非 0。
+
+- 连接串只从环境变量读（`E2E_DATABASE_URL` 或 `DATABASE_URL`），全程不读本地 `.env`；
+  需要的 `APP_ORIGIN`、`SESSION_SECRET` 等由 run.ts 自己生成。
+- 传给 `npm run e2e` 的额外参数原样透传给 playwright test，例如只跑名字匹配的场景：
+
+  ```bash
+  npm run e2e -- --grep "主链路"
+  ```
+
+- CI 里 e2e 是必过步骤（CI 角色能 CREATE DATABASE，走临时库路径，不设
+  `E2E_REUSE_DB`）；失败时从 Actions artifact 下载 `test-results/`（trace、截图）
+  和 `playwright-report/` 排查。
+
+## 复用库模式（E2E_REUSE_DB）
+
+数据库角色没有 `CREATEDB` 权限（建临时库报 42501）时，可以设置 `E2E_REUSE_DB` 退回
+复用连接串指向的当前库：
+
+```bash
+E2E_REUSE_DB=1 npm run e2e
+```
+
+**复用模式会清空目标库的全部数据（categories 参考数据表除外）**：进入场景前会对
+public 下的全部业务表执行 `TRUNCATE ... RESTART IDENTITY CASCADE`。这个操作不可逆，
+连接串指错库就会清空真实数据——它不是「不会 DROP 当前库」就安全，清空和 DROP 一样
+不可逆。
+
+因此有库名护栏（判定在 `scripts/e2e-guard.ts`，纯函数，有单测）。满足**任一条**才进入
+复用模式：
+
+1. 库名匹配 `/(test|e2e|sandbox)/i`（不区分大小写），或
+2. `E2E_REUSE_DB` 的值精确等于库名——明确点名要清空的库，例如目标库叫 `labors` 时写
+   `E2E_REUSE_DB=labors npm run e2e`。
+
+否则拒绝运行：打印原因、退出码非 0，不 TRUNCATE 任何表。
+
+注意：角色有 `CREATEDB` 时一律建临时库（用完即 DROP），`E2E_REUSE_DB` 不会被用到。
