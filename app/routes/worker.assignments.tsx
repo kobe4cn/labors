@@ -1,0 +1,109 @@
+// Worker 的「我的工单」列表（#300，design-system/labors/pages/worker.md
+// 「我的工单」：进行中 / 已完成两个分段）：只列本人（workerId === user.id，
+// 不用 canViewAssignment——那会把 Operator 也放进来）的 Assignment，每项
+// 链接到详情页。行由纯函数 app/worker/assignment-list.ts 汇总，字段逐个
+// 下发（id / title / status）——Assignment 的 evidence（照片 ref、备注、
+// 定位）等隐私字段不下发。数据走 Repository 而非查询门面：门面按查看者
+// 裁剪地址，这里只需要标题，且要含全部状态（不只 open）。
+import { Link, useLoaderData } from "react-router";
+import type { Route } from "./+types/worker.assignments";
+
+import { requireRole } from "../auth/session.server";
+import { getServerRepository } from "../db/repository.server";
+import { t, type Lang } from "../i18n";
+import { getLang } from "../i18n/lang.server";
+import { Card } from "../ui/card";
+import { EmptyState } from "../ui/empty-state";
+import { PageHeader } from "../ui/page-header";
+import { StatusBadge } from "../ui/status-badge";
+import {
+  workerAssignmentRows,
+  type WorkerAssignmentRow,
+} from "../worker/assignment-list";
+
+export async function loader({ request }: Route.LoaderArgs) {
+  // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
+  const user = await requireRole(request, "worker");
+  const lang = await getLang(request, { user });
+  const repo = getServerRepository();
+  const [jobs, assignments] = await Promise.all([
+    repo.listJobs(),
+    repo.listAssignments(),
+  ]);
+  const rows = workerAssignmentRows(user.id, jobs, assignments);
+  return { lang, ...rows };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  return [
+    { title: t(loaderData?.lang ?? "en", "worker.assignments.metaTitle") },
+  ];
+}
+
+/** 一个分段：小节标题 + 卡片列表，没有记录时显示这组的空状态。 */
+function Section({
+  lang,
+  title,
+  rows,
+  emptyText,
+}: {
+  lang: Lang;
+  title: string;
+  rows: WorkerAssignmentRow[];
+  emptyText: string;
+}) {
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-lg font-semibold">{title}</h2>
+      {rows.length === 0 ? (
+        <EmptyState title={emptyText} />
+      ) : (
+        <ul className="flex flex-col gap-3">
+          {rows.map((row) => (
+            <li key={row.id}>
+              {/* 整张卡是一个链接，进 Assignment 详情。 */}
+              <Link to={`/worker/assignments/${row.id}`} className="block">
+                <Card className="transition-colors hover:border-primary">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="line-clamp-2 min-w-0 font-semibold">
+                      {row.title}
+                    </span>
+                    {/* shrink-0：窄屏下标题换行、徽章保持单行（390 验收）。 */}
+                    <span className="shrink-0">
+                      <StatusBadge
+                        status={row.status}
+                        label={t(lang, `common.status.${row.status}`)}
+                      />
+                    </span>
+                  </div>
+                </Card>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+export default function WorkerAssignmentsPage() {
+  const { lang, inProgress, completed } = useLoaderData<typeof loader>();
+
+  return (
+    <div className="flex flex-col gap-6">
+      <PageHeader title={t(lang, "worker.assignments.title")} />
+      <Section
+        lang={lang}
+        title={t(lang, "worker.assignments.inProgress")}
+        rows={inProgress}
+        emptyText={t(lang, "worker.assignments.empty.inProgress")}
+      />
+      <Section
+        lang={lang}
+        title={t(lang, "worker.assignments.completed")}
+        rows={completed}
+        emptyText={t(lang, "worker.assignments.empty.completed")}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,124 @@
+// Worker「我的工单」列表的渲染测试（#300）：进行中 / 已完成两组各有
+// 小节标题，卡片显示工单标题与状态徽章、整卡链接到 Assignment 详情；
+// 两组各自的空状态文案 en / zh-CN 都测。写法照 app/routes/
+// worker.jobs.render.test.tsx（createRoutesStub + 两层 hydrationData +
+// renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+import { describe, expect, it } from "vitest";
+
+import WorkerLayout from "./worker";
+import WorkerAssignmentsPage from "./worker.assignments";
+import type { Lang } from "../i18n";
+
+// 与 worker.assignments.tsx loader 下发的行结构一致（WorkerAssignmentRow）。
+type Row = { id: string; title: string; status: string };
+
+const IN_PROGRESS: Row[] = [
+  { id: "a-1", title: "Garden tidy-up", status: "grabbed" },
+];
+const COMPLETED: Row[] = [
+  { id: "a-2", title: "House cleaning", status: "accepted" },
+];
+
+function renderAssignments(
+  inProgress: Row[],
+  completed: Row[],
+  lang: Lang = "en",
+): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/worker",
+      path: "/worker",
+      Component: WorkerLayout,
+      children: [
+        {
+          id: "routes/worker.assignments",
+          path: "assignments",
+          Component: WorkerAssignmentsPage,
+        },
+      ],
+    },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/worker/assignments"]}
+      hydrationData={{
+        loaderData: {
+          "routes/worker": { lang },
+          "routes/worker.assignments": { lang, inProgress, completed },
+        },
+      }}
+    />,
+  );
+}
+
+describe("/worker/assignments 渲染（en）", () => {
+  it("两组各有小节标题，卡片有工单标题、状态徽章并链接到详情", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED);
+
+    expect(html).toContain("My assignments");
+    expect(html).toContain("In progress");
+    expect(html).toContain("Completed");
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Grabbed");
+    expect(html).toContain('href="/worker/assignments/a-1"');
+    expect(html).toContain("House cleaning");
+    expect(html).toContain("Accepted");
+    expect(html).toContain('href="/worker/assignments/a-2"');
+  });
+
+  it("进行中的单出现在 In progress 组、已完成的单出现在 Completed 组", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED);
+
+    // 分组顺序：In progress 小节在前，第一张卡属于它；Completed 在后。
+    const inProgressAt = html.indexOf("In progress");
+    const grabbedCardAt = html.indexOf("Garden tidy-up");
+    const completedAt = html.indexOf("Completed");
+    const acceptedCardAt = html.indexOf("House cleaning");
+    expect(inProgressAt).toBeGreaterThan(-1);
+    expect(grabbedCardAt).toBeGreaterThan(inProgressAt);
+    expect(completedAt).toBeGreaterThan(grabbedCardAt);
+    expect(acceptedCardAt).toBeGreaterThan(completedAt);
+  });
+});
+
+describe("/worker/assignments 渲染（zh-CN）", () => {
+  it("中文分组标题与状态文案", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "zh-CN");
+
+    expect(html).toContain("我的工单");
+    expect(html).toContain("进行中");
+    expect(html).toContain("已完成");
+    expect(html).toContain("Garden tidy-up");
+    // 状态徽章的 key：common.status.grabbed / accepted。
+    expect(html).toContain("已抢单");
+    expect(html).toContain("已验收");
+    expect(html).toContain("House cleaning");
+  });
+});
+
+describe("/worker/assignments 空状态", () => {
+  it("两组都没有记录时各显示本组空状态，不出卡片链接", () => {
+    const html = renderAssignments([], [], "en");
+
+    expect(html).toContain("No assignments in progress yet");
+    expect(html).toContain("No completed assignments yet");
+    expect(html).not.toContain('href="/worker/assignments/a-1"');
+  });
+
+  it("中文空状态文案", () => {
+    const html = renderAssignments([], [], "zh-CN");
+
+    expect(html).toContain("还没有进行中的工单");
+    expect(html).toContain("还没有已完成的工单");
+  });
+
+  it("一组有记录另一组为空：只空的那组出空状态文案", () => {
+    const html = renderAssignments(IN_PROGRESS, [], "en");
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("No completed assignments yet");
+    expect(html).not.toContain("No assignments in progress yet");
+  });
+});

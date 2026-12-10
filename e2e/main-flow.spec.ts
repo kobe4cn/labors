@@ -249,6 +249,22 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("E2E main flow job")).toBeVisible();
   });
 
+  // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
+  // 卡片链接到 Assignment 详情；此时还没验收，「已完成」是空状态。
+  // 同名单按卡片链接的 href 区分（同上）。
+  test("worker-1 我的工单：进行中出现刚抢的单（#300）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/assignments");
+
+    const card = page.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("E2E main flow job");
+    await expect(card.getByText("Grabbed", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("No completed assignments yet"),
+    ).toBeVisible();
+  });
+
   // #153（手机布局 2/2，票面 Browser check 的长内容情况）：390×844 下可抢
   // 列表超过一屏，TabBar 仍贴视口底部、页面本身不滚（只有中间内容区滚）。
   // 复用本组已登录的 worker-1 页面（同号 60 秒限频，不重新登录）。
@@ -415,6 +431,24 @@ test.describe.serial("主链路", () => {
 
     await acceptAssignment("requester-1", assignmentId);
     await expectJobStatus(page, jobId, "Accepted");
+  });
+
+  // 我的工单列表（#300）：验收后这张单挪到「已完成」，「进行中」不再有
+  // 它（此时 worker-1 名下只有 race job 那张还在进行中）。
+  test("worker-1 我的工单：验收后单挪到已完成（#300）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/assignments");
+
+    const card = page.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+    await expect(card).toBeVisible();
+    await expect(card.getByText("Accepted", { exact: true })).toBeVisible();
+    // 分组按小节标题区分：这张单不在「进行中」小节里。
+    const inProgress = page.locator("section", {
+      has: page.getByRole("heading", { name: "In progress" }),
+    });
+    await expect(
+      inProgress.locator(`a[href="/worker/assignments/${assignmentId}"]`),
+    ).toHaveCount(0);
   });
 
   test.fixme("Requester 在详情页确认验收（#239）", async () => {});

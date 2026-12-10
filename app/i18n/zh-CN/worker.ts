@@ -19,6 +19,13 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
   "worker.assignment.backToJobs": "返回抢单",
+  // 我的工单列表（#300）：进行中 / 已完成两个分段
+  "worker.assignments.metaTitle": "我的工单 · Labors",
+  "worker.assignments.title": "我的工单",
+  "worker.assignments.inProgress": "进行中",
+  "worker.assignments.completed": "已完成",
+  "worker.assignments.empty.inProgress": "还没有进行中的工单",
+  "worker.assignments.empty.completed": "还没有已完成的工单",
 };
 
 export default zhCN;
