@@ -61,7 +61,7 @@ async function loadRoutes() {
 }
 
 function actionArgs(
-  body: FormData,
+  body: BodyInit,
   headers: Record<string, string> = {},
   options: { noOrigin?: boolean } = {},
 ): Route.ActionArgs {
@@ -214,6 +214,30 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(result.init.status).toBe(400);
     expect(result.data.errors.price).toBe("priceNotPositive");
     expect(result.data.values.price).toBe("0");
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  // #288 验收标准 3：原始 urlencoded body 里混进非法 UTF-8 字节
+  //（title=%FF），request.formData() 解码后标题变成 U+FFFD，落在标题
+  // 字段拒绝——不建单、不扣款、不记账。
+  it("非法 UTF-8 字节（title=%FF）：400 errors.title = invalidCharacters，不扣款、不发单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const result = (await route.action(
+      actionArgs(
+        "title=%FF&description=Mow&price=150&date=2027-01-15&start=09:00&end=11:00",
+        {
+          Cookie: cookie,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+      ),
+    )) as { data: { errors: { title: string }; values: { title: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.title).toBe("invalidCharacters");
+    expect(result.data.values.title).toBe("\uFFFD");
     expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);

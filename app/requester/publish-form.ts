@@ -1,9 +1,9 @@
 // 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
-// 价格纯函数给发布页客户端共用）：字段是
-// 字符串、非空、长度在上限内、无控制字符、价格能解析且大于 0、日期时间
-// 能按新西兰本地墙钟换算成 UTC。Core 的拒绝（开始时间在过去、领先超
-// 60 天、开始晚于结束）由路由映射到字段（#225）。纯函数，路由 action
-// 与测试都直接调。
+// 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符）：字段是
+// 字符串、非空、长度在上限内、无控制字符与不可见 / 非法字符、价格能
+// 解析且大于 0、日期时间能按新西兰本地墙钟换算成 UTC。Core 的拒绝
+//（开始时间在过去、领先超 60 天、开始晚于结束）由路由映射到字段
+//（#225）。纯函数，路由 action 与测试都直接调。
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
@@ -18,7 +18,8 @@ export type PublishField =
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
- * #170 补长度上限与价格 0。
+ * #170 补长度上限与价格 0，#288 把不可见 / 非法字符也归进
+ * invalidCharacters。
  */
 export type PublishErrorCode =
   | "required"
@@ -54,6 +55,16 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 /** 描述是自由文本：TAB/LF/CR（缩进与换行）保留，其余控制字符拒绝。 */
 const CONTROL_CHARS_KEEP_TAB_NEWLINE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+/**
+ * 不可见或非法字符（#288）：C1 控制字符、双向覆盖 / isolate、零宽字符、
+ * U+FEFF 与 U+FFFD（非法 UTF-8 字节经表单解码后的落点）。零宽字符逐个
+ * 列出，不写成区间——U+200C / U+200D（ZWNJ / ZWJ）夹在文本中间放行
+ *（#227 的决定：emoji ZWJ 序列合法）。判定在 trim 后的值上：开头的
+ * U+FEFF 被 JS trim 当空白去掉，不在这里拦。单独的代理字符另用
+ * isWellFormed 挡（走 HTTP 表单时已变成 U+FFFD，直调时靠它兜住）。
+ */
+const INVISIBLE_OR_INVALID =
+  /[\u0080-\u009f\u202a-\u202e\u2066-\u2069\u200b\u2060\ufeff\ufffd]/;
 
 // 长度按 JS 字符串长度（UTF-16 码元）计：emoji 等增补平面字符算 2。
 // 前端加 maxLength 只是体验提示，边界在服务端这里。
@@ -143,15 +154,24 @@ export function parsePublishForm(form: FormData): PublishFormResult {
   // 控制字符在扣款前拒绝（#168 打回 2）：NUL 等进 Postgres 会 invalid
   // byte sequence 500——那时已经扣过款。判定用 trim 后的值（标题、描述
   // 都按 trim 后入库，trim 掉的边缘空白不会进库）。长度同样按 trim 后
-  // 判定，与入库值一致；每个字段只报一个错误。
-  if (errors.title === undefined && CONTROL_CHARS.test(title)) {
+  // 判定，与入库值一致；每个字段只报一个错误。#288 在同一处追拦不可见
+  // 与非法字符（C1、双向、零宽、U+FFFD、单独代理），错误码沿用
+  // invalidCharacters。
+  if (
+    errors.title === undefined &&
+    (CONTROL_CHARS.test(title) ||
+      INVISIBLE_OR_INVALID.test(title) ||
+      !title.isWellFormed())
+  ) {
     errors.title = "invalidCharacters";
   } else if (errors.title === undefined && title.length > MAX_TITLE_LENGTH) {
     errors.title = "tooLong";
   }
   if (
     errors.description === undefined &&
-    CONTROL_CHARS_KEEP_TAB_NEWLINE.test(description)
+    (CONTROL_CHARS_KEEP_TAB_NEWLINE.test(description) ||
+      INVISIBLE_OR_INVALID.test(description) ||
+      !description.isWellFormed())
   ) {
     errors.description = "invalidCharacters";
   } else if (

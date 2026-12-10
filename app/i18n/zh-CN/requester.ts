@@ -42,7 +42,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.error.tooLong": "内容太长了。",
   "requester.postJob.error.priceNotPositive": "工单价格必须大于 NZ$0。",
   "requester.postJob.error.priceTooHigh": "工单价格不能超过 NZ$1,000,000。",
-  "requester.postJob.error.invalidCharacters": "这一项不能包含控制字符。",
+  "requester.postJob.error.invalidCharacters": "这一项包含不可见或无法识别的字符。",
   "requester.postJob.error.invalidDate": "请输入有效日期（YYYY-MM-DD）。",
   "requester.postJob.error.invalidTime": "请输入有效时间（HH:MM）。",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。

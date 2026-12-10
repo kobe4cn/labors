@@ -46,7 +46,7 @@ export default {
   "requester.postJob.error.priceTooHigh":
     "Enter a job price of NZ$1,000,000 or less.",
   "requester.postJob.error.invalidCharacters":
-    "This field cannot contain control characters.",
+    "This field contains invisible or unrecognised characters.",
   "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
   "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
