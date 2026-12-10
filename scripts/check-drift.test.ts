@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { detectDrift, diffDirs } from "./check-drift";
+import { detectDrift, diffDirs, tailLines } from "./check-drift";
 
 /** 本文件建过的临时目录，afterEach 统一清掉。 */
 const scratch: string[] = [];
@@ -71,6 +71,37 @@ describe("detectDrift", () => {
     expect(detectDrift("", [], null).ok).toBe(false);
   });
 
+  it("拿不到 TTY 抛交互确认（退出码 0、无文件改动）→ 失败，原因不是「未生成迁移」（去掉交互判定这条就变红）", () => {
+    const result = detectDrift("Error: Interactive prompts require a TTY\n", [], 0);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain("交互");
+    expect(result.reason).not.toContain("未生成迁移");
+  });
+
+  it("输出含列/表改名的提问（created or renamed from）→ 同样按交互确认报", () => {
+    const result = detectDrift(
+      "is tenant_id column created or renamed from tenantId in jobs table?\n",
+      [],
+      0,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain("交互");
+    expect(result.reason).not.toContain("未生成迁移");
+  });
+
+  it("输出有异常栈（Unhandled / Error:）、无文件改动 → 报内部异常而不是「未生成迁移」", () => {
+    const result = detectDrift("Something broke\nUnhandled Error: boom\n", [], 0);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain("内部异常");
+    expect(result.reason).not.toContain("未生成迁移");
+  });
+
+  it("成功输出（含 No schema changes）里混进 Error: 字样、无文件改动 → 仍 ok", () => {
+    expect(
+      detectDrift("No schema changes, nothing to migrate 😴\nError: unrelated\n", [], 0),
+    ).toEqual({ ok: true });
+  });
+
   it("失败时 reason 说明原因（非空）", () => {
     expect(detectDrift("...", [], 1).reason ?? "").not.toBe("");
     expect(detectDrift("No schema changes", ["drizzle/0010_bold_lion.sql"], 0).reason ?? "").not.toBe("");
@@ -112,5 +143,21 @@ describe("diffDirs", () => {
     makeTree(b);
     rmSync(join(b, "meta", "0000_snapshot.json"));
     expect(diffDirs(a, b)).toEqual(["meta/0000_snapshot.json"]);
+  });
+});
+
+describe("tailLines", () => {
+  it("先去掉 ANSI 颜色码再取行", () => {
+    expect(tailLines("\u001b[31mhello\u001b[39m\n\u001b[32mworld\u001b[39m", 5)).toBe(
+      "hello\nworld",
+    );
+  });
+
+  it("行数不足 n 时原样返回（去色后）", () => {
+    expect(tailLines("one\ntwo", 30)).toBe("one\ntwo");
+  });
+
+  it("超过 n 行时只保留最后 n 行", () => {
+    expect(tailLines("1\n2\n3\n4\n5", 3)).toBe("3\n4\n5");
   });
 });

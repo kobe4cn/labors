@@ -29,6 +29,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 类型检查：`npm run typecheck`（先 `react-router typegen` 再 `tsc`；新增或改名路由后必须跑，否则 `./+types/*` 找不到）。
 - 跑全部测试：`npm run test`；跑单个测试文件：`npx vitest run <file>`。
 - 构建：`npm run build`（提交前跑一次，确认 SSR 构建通过）。
+- schema 与迁移快照一致性：`npm run db:check-drift`（CI 的 check job 在 typecheck 之前也跑这一步）。在临时目录副本上跑一次 `drizzle-kit generate`，schema 改了没跑 `db:generate` 时以非零码退出。局限：查不出手改的**旧**快照（例如只改 `drizzle/meta/0005_snapshot.json` 且结构仍合法——快照 id 是随机 UUID 不是内容哈希，改完照样报一致），`drizzle-kit check` 也查不出来，只能靠 review（为什么选「写明局限」而不是补跑 `drizzle-kit check`，见 #218 的 `sandcastle:decided` 评论）。
 - 不使用 lint / formatter（已决定，暂不引入 ESLint、Prettier），以 typecheck 和测试为准；不要自行引入，也不要引入票里没要求的新依赖。
 
 ## 测试

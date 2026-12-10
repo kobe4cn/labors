@@ -44,6 +44,10 @@ jobs:
           cache: npm
 
       - run: npm ci
+      # 放在 typecheck 之前早失败。脚本不连库（DATABASE_URL 被盖成占位值），
+      # 只在临时目录副本上跑 drizzle-kit generate（#199 2/2）。
+      - name: schema 与迁移快照一致性
+        run: npm run db:check-drift
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
