@@ -1,0 +1,123 @@
+// Worker 工单详情的渲染测试（#235）：标题、描述、状态徽章、时间窗口、
+// 到手金额都在；未被抓走时底部是唯一的 accent 按钮「抢单」（一个 form），
+// taken 时按钮原位变禁用的「已被抢走」（无 form）。写法照
+// app/routes/requester.jobs.$jobId.render.test.tsx（createRoutesStub +
+// 两层 hydrationData + renderToStaticMarkup 查串）。布局导航里没有
+// form / button，可以用 <form 的有无判别 taken；zh 导航「抢单」与按钮
+// 文案同字，zh 的 taken 断言不能用 not.toContain("抢单")。
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+import { describe, expect, it } from "vitest";
+
+import WorkerLayout from "./worker";
+import WorkerJobDetailPage from "./worker.jobs.$jobId";
+import type { Lang } from "../i18n";
+import type { BadgeStatus } from "../ui/status-badge";
+
+// 与 worker.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
+const DETAIL = {
+  title: "Garden tidy-up",
+  description: { text: "Mow the lawn", lang: "en" },
+  priceCents: 12000,
+  timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
+  status: "open" as BadgeStatus,
+  taken: false,
+  addressSuburb: "Mount Eden",
+  addressCity: "Auckland",
+};
+
+function renderDetail(
+  loaderData: typeof DETAIL,
+  lang: Lang = "en",
+): string {
+  const Stub = createRoutesStub([
+    {
+      id: "routes/worker",
+      path: "/worker",
+      Component: WorkerLayout,
+      children: [
+        {
+          id: "routes/worker.jobs.$jobId",
+          path: "jobs/:jobId",
+          Component: WorkerJobDetailPage,
+        },
+      ],
+    },
+  ]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/worker/jobs/job-1"]}
+      hydrationData={{
+        loaderData: {
+          "routes/worker": { lang },
+          "routes/worker.jobs.$jobId": { lang, ...loaderData },
+        },
+      }}
+    />,
+  );
+}
+
+describe("/worker/jobs/:jobId 渲染（en）", () => {
+  it("标题、描述、状态徽章、时间窗口、地点与到手金额都显示", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Mow the lawn");
+    // StatusBadge 的文字（common.status.open）。
+    expect(html).toContain("Open");
+    expect(html).toContain("12 Jan 2027, 9:00 am – 11:00 am");
+    expect(html).toContain("Time Window");
+    expect(html).toContain("Mount Eden, Auckland");
+    // 到手金额（Job 价格即 Worker 到手金额，ADR 0004）。
+    expect(html).toContain("You receive");
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+  });
+
+  it("未被抓走：底部是唯一的抢单按钮（一个 form，POST 提交）", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(html).toContain("Grab this job");
+    // 抢单走 form POST；布局导航没有 form，全页恰好一个。
+    expect(html.match(/<form/g)).toHaveLength(1);
+    expect(html.match(/<form[^>]*method="post"/)).toBeTruthy();
+  });
+
+  it("已被抢走（taken）：按钮原位变禁用的「已被抢走」，无 form", () => {
+    const html = renderDetail({ ...DETAIL, taken: true, status: "grabbed" });
+
+    expect(html).toContain("Already grabbed");
+    expect(html).not.toContain("Grab this job");
+    // 禁用按钮不走 form；布局导航没有 form / button，全页无 form。
+    expect(html).not.toContain("<form");
+    expect(html).toContain("<button");
+    expect(html).toContain("disabled");
+  });
+});
+
+describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
+  it("中文文案与到手金额显示", () => {
+    const html = renderDetail(DETAIL, "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Mow the lawn");
+    expect(html).toContain("可抢");
+    expect(html).toContain("时间窗口");
+    expect(html).toContain("到手金额");
+    expect(html).toContain("工作内容");
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+    // 抢单按钮存在（一个 form POST）。
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+  });
+
+  it("已被抢走（taken）：显示禁用的「已被抢走」，无 form", () => {
+    const html = renderDetail(
+      { ...DETAIL, taken: true, status: "grabbed" },
+      "zh-CN",
+    );
+
+    expect(html).toContain("已被抢走");
+    // 导航里的「抢单」与按钮同字，用结构判别：无 form 即没有抢单入口。
+    expect(html).not.toContain("<form");
+    expect(html).toContain("disabled");
+  });
+});
