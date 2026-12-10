@@ -6,7 +6,7 @@ import {
   REWORK_WINDOW_MS,
 } from "./acceptance";
 import type { PublishJobInput } from "./marketplace";
-import { PRESET_CATEGORIES } from "./category";
+import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { balances } from "./ledger";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import {
@@ -20,10 +20,16 @@ import {
 } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import {
+  CATEGORY_ID,
   createMarketplace,
   PublishJobRejectedError,
 } from "./marketplace";
-import type { PaymentGateway, PhotoStore, SmsSender } from "./ports";
+import type {
+  Category,
+  PaymentGateway,
+  PhotoStore,
+  SmsSender,
+} from "./ports";
 import {
   controlChars,
   emptyAndLong,
@@ -549,6 +555,37 @@ describe("publishJob", () => {
     expect(payments.charges).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("用 createCategory 新建的类目可直接发布：Job 快照存新建类目的参数（#363）", async () => {
+    const { repo, marketplace } = await setup();
+
+    // createCategory 能建出来的 id 一定过 CATEGORY_ID 白名单（#364 的
+    // 新增页按同一条规则校验）。
+    const id = `test-${crypto.randomUUID()}`;
+    expect(CATEGORY_ID.test(id)).toBe(true);
+    const category: Category = {
+      id,
+      sortOrder: 902,
+      callOutFee: 6_000,
+      minPhotos: 4,
+      priceGuide: { min: 9_000, max: 30_000 },
+      names: { en: "Fridge hauling", "zh-CN": "冰箱搬运" },
+      warrantyDays: 21,
+      serviceFeeRate: { bps: 400, fixed: 50 },
+      evidenceType: "before-after",
+      active: true,
+    };
+    expect(await repo.createCategory(category)).toEqual({
+      ok: true,
+      category,
+    });
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: id,
+    });
+    expect(job.category).toEqual(snapshotOf(category));
   });
 });
 

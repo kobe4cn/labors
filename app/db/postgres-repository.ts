@@ -10,6 +10,7 @@ import type {
   AssignmentPrecondition,
   Category,
   CompletionEvidence,
+  CreateCategoryResult,
   Job,
   NewJob,
   Organization,
@@ -88,7 +89,8 @@ function jobFromRow(row: JobRow): Job {
 
 /**
  * categories 行到 Category 的映射：费率从 fee_bps / fee_fixed 两列拼回
- * 结构；Price Guide 两列同 NULL 时不放键（同 jobFromRow 的约定）。
+ * 结构；Price Guide 两列同 NULL 时不放键（同 jobFromRow 的约定）；
+ * names 为 NULL 时不放键（预置类目继续用 i18n 字典，ADR 0008）。
  */
 function categoryFromRow(row: CategoryRow): Category {
   const category: Category = {
@@ -104,7 +106,32 @@ function categoryFromRow(row: CategoryRow): Category {
   if (row.priceGuideMin !== null && row.priceGuideMax !== null) {
     category.priceGuide = { min: row.priceGuideMin, max: row.priceGuideMax };
   }
+  if (row.names !== null) {
+    category.names = row.names;
+  }
   return category;
+}
+
+/**
+ * Category 到 categories 行的映射（categoryFromRow 的反向）：
+ * Price Guide / names 不写键时两列存 NULL；null 也写进 values——
+ * saveCategory 覆盖保存可以把名称清空（回到 i18n 字典取名）。
+ */
+function categoryValues(category: Category) {
+  return {
+    id: category.id,
+    sortOrder: category.sortOrder,
+    callOutFee: category.callOutFee,
+    minPhotos: category.minPhotos,
+    priceGuideMin: category.priceGuide?.min ?? null,
+    priceGuideMax: category.priceGuide?.max ?? null,
+    warrantyDays: category.warrantyDays,
+    feeBps: category.serviceFeeRate.bps,
+    feeFixed: category.serviceFeeRate.fixed,
+    evidenceType: category.evidenceType,
+    active: category.active,
+    names: category.names ?? null,
+  };
 }
 
 function assignmentFromRow(row: AssignmentRow): Assignment {
@@ -384,25 +411,28 @@ export class PostgresRepository implements Repository {
 
   async saveCategory(category: Category): Promise<Category> {
     // 按 id upsert（同 saveOtpChallenge 的写法）：新增或整体覆盖。
-    const values = {
-      id: category.id,
-      sortOrder: category.sortOrder,
-      callOutFee: category.callOutFee,
-      minPhotos: category.minPhotos,
-      priceGuideMin: category.priceGuide?.min ?? null,
-      priceGuideMax: category.priceGuide?.max ?? null,
-      warrantyDays: category.warrantyDays,
-      feeBps: category.serviceFeeRate.bps,
-      feeFixed: category.serviceFeeRate.fixed,
-      evidenceType: category.evidenceType,
-      active: category.active,
-    };
+    const values = categoryValues(category);
     const rows = await this.db
       .insert(schema.categories)
       .values(values)
       .onConflictDoUpdate({ target: schema.categories.id, set: values })
       .returning();
     return categoryFromRow(rows[0]);
+  }
+
+  async createCategory(category: Category): Promise<CreateCategoryResult> {
+    // 只插入（#363）：onConflictDoNothing 撞 id 时只返回空数组、不抛错，
+    // 也不用先 select 再 insert（有竞态）。违反 CHECK 约束仍抛原始错误，
+    // 与 saveCategory 一致。
+    const rows = await this.db
+      .insert(schema.categories)
+      .values(categoryValues(category))
+      .onConflictDoNothing({ target: schema.categories.id })
+      .returning();
+    if (rows.length === 0) {
+      return { ok: false, reason: "duplicate-id" };
+    }
+    return { ok: true, category: categoryFromRow(rows[0]) };
   }
 
   async updateJob(job: Job): Promise<Job> {

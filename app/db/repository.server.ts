@@ -38,9 +38,15 @@ export function createServerPool(url: string): Pool {
   return pool;
 }
 
-export function getServerRepository(): PostgresRepository {
-  if (singleton) {
-    return singleton;
+/**
+ * 服务端的 PostgreSQL 连接池单例（#356 抽出）：Repository 和
+ * WarrantyClaim store 等入口都从这里拿池——全进程共享一个连接池，
+ * 不要各自 createServerPool 再建第二个。同样懒加载：不读 env、
+ * 不建池，直到第一次调用。
+ */
+export function getServerPool(): Pool {
+  if (singletonPool) {
+    return singletonPool;
   }
   // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
   //（写法同 drizzle.config.ts）。只在 undefined 时读：测试把值 stub 成
@@ -56,7 +62,14 @@ export function getServerRepository(): PostgresRepository {
     );
   }
   singletonPool = createServerPool(url);
-  singleton = new PostgresRepository(singletonPool);
+  return singletonPool;
+}
+
+export function getServerRepository(): PostgresRepository {
+  if (singleton) {
+    return singleton;
+  }
+  singleton = new PostgresRepository(getServerPool());
   return singleton;
 }
 

@@ -14,6 +14,7 @@ import type {
   Category,
   CategorySnapshot,
   Clock,
+  CreateCategoryResult,
   GeoFix,
   Job,
   NewJob,
@@ -70,7 +71,7 @@ export class FakeClock implements Clock {
   }
 }
 
-/** Category 的嵌套结构（费率、Price Guide）也要复制，防止外部改到存储。 */
+/** Category 的嵌套结构（费率、Price Guide、names）也要复制，防止外部改到存储。 */
 function copyCategory(category: Category): Category {
   return {
     ...category,
@@ -78,6 +79,8 @@ function copyCategory(category: Category): Category {
     ...(category.priceGuide === undefined
       ? {}
       : { priceGuide: { ...category.priceGuide } }),
+    // names 浅拷贝成新对象：调用方改副本不动存储（ADR 0008）。
+    ...(category.names === undefined ? {} : { names: { ...category.names } }),
   };
 }
 
@@ -278,6 +281,16 @@ export class InMemoryRepository implements Repository {
     const stored = copyCategory(category);
     this.categories.set(category.id, stored);
     return copyCategory(stored);
+  }
+
+  async createCategory(category: Category): Promise<CreateCategoryResult> {
+    // 只插入（#363）：id 已存在时不动已有行。
+    if (this.categories.has(category.id)) {
+      return { ok: false, reason: "duplicate-id" };
+    }
+    const stored = copyCategory(category);
+    this.categories.set(category.id, stored);
+    return { ok: true, category: copyCategory(stored) };
   }
 
   async updateJob(job: Job): Promise<Job> {

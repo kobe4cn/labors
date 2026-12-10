@@ -50,7 +50,8 @@ const at = (name: string) =>
 
 /**
  * 预置服务类目（#173）：15 行由迁移写入（生产环境 seed() 抛错，
- * 预置只能放迁移），saveCategory 可按 id 覆盖。名称用字典 key（就是 id）。
+ * 预置只能放迁移），saveCategory 可按 id 覆盖。预置类目名称用字典
+ * key（就是 id）；运营后台新增的类目名称存 names（ADR 0008）。
  * 金额用 integer（费用与区间远小于 bigint 上限）；没有 Retention 字段（ADR 0004）。
  */
 export const categories = pgTable(
@@ -70,6 +71,8 @@ export const categories = pgTable(
     feeFixed: integer("fee_fixed").notNull(),
     evidenceType: text("evidence_type").$type<CategoryEvidenceType>().notNull(),
     active: boolean("active").notNull().default(true),
+    /** 按语言存的名称（ADR 0008，#182 方案 B）：预置 15 行为 NULL，继续用 i18n 字典。 */
+    names: jsonb("names").$type<Record<string, string>>(),
   },
   // 存储层兜底（#198）：evidence_type 只允许两种取值，写法照 system_state。
   (table) => [

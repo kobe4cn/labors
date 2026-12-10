@@ -8,10 +8,11 @@
 //（GLOSSARY：「返修」专指 Warranty Claim，Rework 是打回或裁决后的重做）。
 import { localDayKey } from "../i18n/datetime";
 import { nzLocalToUtc } from "../i18n/nz-time";
+import { isNzPublicHoliday } from "./nz-public-holidays";
 import type { Clock, LocalizedText, Repository } from "./ports";
 import { addDays, isWithinWarranty } from "./warranty";
 
-/** Claim 提出后满多少个工作日未提交返修即超时（#330 决定：NZ 周一到周五）。 */
+/** Claim 提出后满多少个工作日未提交返修即超时（#330 决定 A：NZ 周一到周五；#336 再扣除全国性公共假日）。 */
 export const WARRANTY_CLAIM_WORKING_DAYS = 5;
 
 /** 说明长度上限（UTF-16 码元数）；与打回理由一致（acceptance.ts）。 */
@@ -435,13 +436,14 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
 const HOUR_MS = 3600_000;
 
 /**
- * NZ 本地日期（YYYY-MM-DD）是否工作日：周一到周五，不扣公共假日
- *（#330 决定，公共假日在 #336 加进来——所以单独成一个函数）。
+ * NZ 本地日期（YYYY-MM-DD）是否工作日：周一到周五，且非 NZ 全国性
+ * 公共假日（#330 决定周一到周五，#336 加上假日扣除；假日判定见
+ * nz-public-holidays.ts）。
  */
 function isWorkDay(dayKey: string): boolean {
   const [year, month, day] = dayKey.split("-").map(Number);
   const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-  return weekday >= 1 && weekday <= 5;
+  return weekday >= 1 && weekday <= 5 && !isNzPublicHoliday(dayKey);
 }
 
 /** NZ 本地某天 00:00 对应的 UTC 时刻。NZ 的夏令时切换都在凌晨 2–3 点，00:00 必然存在。 */
@@ -455,11 +457,12 @@ function nzMidnight(dayKey: string): Date {
 }
 
 /**
- * 工作日截止时刻（#330 决定 A）：从 from 起，只累计落在 NZ 周一到周五
- * 的时长，累计满 days×24 小时的那一刻。周末提出时从下周一 00:00（NZ）
- * 开始计。例：周五 15:00 提出 → 下周五 15:00；周六提出 → 下周五 24:00
- *（即周六 00:00）。NZ 的夏令时切换都在周日凌晨，工作日内不换偏移，
- * 逐日累计的差值就是墙钟差。
+ * 工作日截止时刻（#330 决定 A，#336 扣假日）：从 from 起，只累计落在
+ * NZ 周一到周五且非全国性公共假日（nz-public-holidays.ts）的时长，
+ * 累计满 days×24 小时的那一刻。周末或假日提出时从下一个工作日 00:00
+ *（NZ）开始计。例：周五 15:00 提出 → 下周五 15:00（中间无假日时）；
+ * 周六提出 → 下周五 24:00（即周六 00:00）。NZ 的夏令时切换都在周日
+ * 凌晨，工作日内不换偏移，逐日累计的差值就是墙钟差。
  */
 export function addWorkingDays(from: Date, days: number): Date {
   let remainingMs = days * 24 * HOUR_MS;
