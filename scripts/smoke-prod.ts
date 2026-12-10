@@ -11,6 +11,11 @@
 // Job，用另一个 Worker 的会话请求全部已注册路由的 HTML 与 .data，Grab
 // 前后各查一次，断言响应里不含特征串。
 //
+// 兜底路由断言（#222）：静态资源（/assets/*.js、/favicon.ico）不被 splat
+// 兜底路由吞掉；未匹配地址 GET 返回 404 且错误页跟随界面语言（zh-CN
+// cookie）；同站 POST 返回 405、跨站 POST 返回 4xx，两者都不是 5xx 也
+// 不设 cookie。
+//
 // 不需要数据库也能跑：没有 DATABASE_URL 时跳过 /login 的短信日志断言
 // （那次的 500 来自「未设置 DATABASE_URL」），仍断言不是 400/403。
 //
@@ -20,8 +25,8 @@
 // 结束时无论成败都关掉服务；失败时打印每条断言和服务端日志。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomInt } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { createServer, request as httpRequest } from "node:http";
+import { readdir, readFile } from "node:fs/promises";
+import { createServer, request as httpRequest, type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Pool } from "pg";
@@ -274,10 +279,12 @@ async function checkRejected(label: string, port: number, headers: Record<string
 }
 
 interface GetResult {
+  status: number;
+  headers: IncomingHttpHeaders;
   body: string;
 }
 
-/** 模拟反向代理转发来的 GET（泄露检查用）：带会话 cookie 请求页面或 .data。 */
+/** 模拟反向代理转发来的 GET：带会话 cookie / lang cookie 请求页面或 .data。 */
 function getUrl(
   port: number,
   path: string,
@@ -301,7 +308,11 @@ function getUrl(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
-          resolve({ body: Buffer.concat(chunks).toString("utf8") });
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
         });
       },
     );
@@ -566,6 +577,83 @@ async function main(): Promise<void> {
     );
     console.log("  （本环境没有 DATABASE_URL：跳过 500 与短信日志两条细化断言，本次 500 来自「未设置 DATABASE_URL」）");
   }
+
+  // 兜底路由（#222）：静态资源不被 splat 吞掉、未匹配地址 404 跟随语言、
+  // 写请求不 5xx。assets 文件名带哈希，从刚构建的产物里现挑一个 .js。
+  const assetNames = await readdir(join(ROOT, "build", "client", "assets"));
+  const jsAsset = assetNames.find((name) => name.endsWith(".js"));
+  if (jsAsset === undefined) {
+    check(
+      "build/client/assets 里有 .js 产物",
+      false,
+      `实际只有：${assetNames.join("、")}`,
+    );
+  } else {
+    const asset = await getUrl(port, `/assets/${jsAsset}`);
+    check(
+      `GET /assets/${jsAsset} → 200 且 content-type 是 JavaScript（不被兜底路由吞掉）`,
+      asset.status === 200 && /javascript/.test(String(asset.headers["content-type"] ?? "")),
+      `期望 200 与 text/javascript 或 application/javascript，实际 ${asset.status}，`
+        + `content-type ${JSON.stringify(asset.headers["content-type"] ?? null)}`,
+    );
+  }
+  const favicon = await getUrl(port, "/favicon.ico");
+  check(
+    "GET /favicon.ico → 200（不被兜底路由吞掉）",
+    favicon.status === 200,
+    `期望 200，实际 ${favicon.status}，`
+      + `content-type ${JSON.stringify(favicon.headers["content-type"] ?? null)}`,
+  );
+
+  // lang cookie 的值是 encodeURIComponent(base64(JSON.stringify("zh-CN")))：
+  // lang cookie 没有签名（app/i18n/lang.server.ts），直接手写这个头；脚本
+  // 不 import app/ 下的模块。
+  const notFound = await getUrl(port, "/no-such-page");
+  check(
+    "GET /no-such-page → 404、HTML、正文含 Page not found",
+    notFound.status === 404 &&
+      /html/.test(String(notFound.headers["content-type"] ?? "")) &&
+      notFound.body.includes("Page not found"),
+    `期望 404 与 HTML 且正文含「Page not found」，实际 ${notFound.status}，`
+      + `content-type ${JSON.stringify(notFound.headers["content-type"] ?? null)}，`
+      + `正文开头 ${JSON.stringify(notFound.body.slice(0, 200))}`,
+  );
+  const notFoundZh = await getUrl(port, "/no-such-page", {
+    Cookie: "lang=InpoLUNOIg%3D%3D",
+  });
+  check(
+    '带 zh-CN lang cookie 的 GET /no-such-page → 正文 lang="zh-CN"',
+    notFoundZh.body.includes('lang="zh-CN"'),
+    `正文开头 ${JSON.stringify(notFoundZh.body.slice(0, 200))}`,
+  );
+  // .data 走 single-fetch，content-type 是 text/x-script，只断言状态码。
+  const notFoundData = await getUrl(port, "/no-such-page.data");
+  check(
+    "GET /no-such-page.data → 404",
+    notFoundData.status === 404,
+    `期望 404，实际 ${notFoundData.status}`,
+  );
+
+  // 同站 POST 过框架 CSRF 后由 not-found 的 action 抛 405；跨站 POST 被
+  // 框架 CSRF 检查挡下（400，text/plain），只断言 4xx，不写死状态码。
+  const notFoundPost = await postForm(port, "/no-such-page", { Origin: APP_ORIGIN });
+  check(
+    "同站 POST /no-such-page → 405、无 Set-Cookie",
+    notFoundPost.status === 405 && notFoundPost.setCookies.length === 0,
+    `期望 405 且没有 Set-Cookie，实际 ${notFoundPost.status}，`
+      + `Set-Cookie ${JSON.stringify(notFoundPost.setCookies)}`,
+  );
+  const notFoundCrossSite = await postForm(port, "/no-such-page", {
+    Origin: "https://evil.example",
+  });
+  check(
+    "跨站 POST /no-such-page → 4xx 且无 Set-Cookie（不是 5xx）",
+    notFoundCrossSite.status >= 400 &&
+      notFoundCrossSite.status < 500 &&
+      notFoundCrossSite.setCookies.length === 0,
+    `期望 4xx 且没有 Set-Cookie，实际 ${notFoundCrossSite.status}，`
+      + `Set-Cookie ${JSON.stringify(notFoundCrossSite.setCookies)}`,
+  );
 
   console.log('[4/5] APP_ORIGIN 为空串的服务');
   const emptyPort = await freePort();
