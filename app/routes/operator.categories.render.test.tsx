@@ -67,8 +67,13 @@ describe("Category 列表页：编辑链接（#180）", () => {
   it("每行的「编辑」链接带 44px 触控高度（#338）", () => {
     const html = renderCategories(ROWS);
 
+    // 只数表格行的编辑链接：页头的「新增」链接也匹配
+    // /operator/categories/<xxx>，用 (?!new") 排除（id 不可能等于
+    // "new"，是保留字）。
     const links = [
-      ...html.matchAll(/<a [^>]*href="\/operator\/categories\/[^"]*"[^>]*>/g),
+      ...html.matchAll(
+        /<a [^>]*href="\/operator\/categories\/(?!new")[^"]*"[^>]*>/g,
+      ),
     ].map((match) => match[0]);
     expect(links).toHaveLength(ROWS.length);
     for (const link of links) {
@@ -76,6 +81,19 @@ describe("Category 列表页：编辑链接（#180）", () => {
       expect(link).toContain("min-h-11");
       expect(link).toContain("items-center");
     }
+  });
+
+  it("页头有「新增 Category」链接，指向 /operator/categories/new 且带 44px 触控高度（#365）", () => {
+    const html = renderCategories(ROWS);
+
+    const link = html.match(
+      /<a [^>]*href="\/operator\/categories\/new"[^>]*>/,
+    )?.[0];
+    expect(link).toBeDefined();
+    expect(link).toContain("inline-flex");
+    expect(link).toContain("min-h-11");
+    expect(link).toContain("items-center");
+    expect(html).toContain(">New category</a>");
   });
 
   it("zh-CN：链接文案随界面语言", () => {
