@@ -179,7 +179,7 @@ test.describe.serial("主链路", () => {
       .filter({ hasText: "E2E main flow job" });
     // 列顺序：标题、状态、Time Window、Job price、Service Fee。
     await expect(row.getByRole("cell").nth(3)).toContainText("NZ$120.00");
-    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$12.00");
+    await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
   });
 
   test("详情页：Job price、Service Fee、Total due 三行分开", async () => {
@@ -190,10 +190,10 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     // 这三个金额在详情页各只出现一次，strict 模式直接断言。
     await expect(page.getByText("NZ$120.00")).toBeVisible();
-    await expect(page.getByText("NZ$12.00")).toBeVisible();
+    await expect(page.getByText("NZ$6.30")).toBeVisible();
     // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额。
     await expect(page.getByText("Total due").locator("..")).toContainText(
-      "NZ$132.00",
+      "NZ$126.30",
     );
   });
 

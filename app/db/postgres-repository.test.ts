@@ -800,6 +800,8 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       title: "Move a fridge",
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
+      // 预置 id：PG 夹具不清空 categories（迁移 0007 写入预置）。
+      categoryId: "general-repair",
       timeWindow: {
         start: new Date("2026-12-09T08:00:00.000Z"),
         end: new Date("2026-12-09T12:00:00.000Z"),

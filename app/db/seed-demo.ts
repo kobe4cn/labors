@@ -23,7 +23,8 @@ const WORKER_2 = "worker-2";
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
-/** 演示用 Service Fee：费率还没定，这里按 Job 价格的 10% 取整，只为让价格明细有数。 */
+/** 演示用 Service Fee 注入：#316 起发布一律按 Category 费率算，不再被调用，
+ * 与 MarketplaceDeps.serviceFeePolicy 一起留到下一张子票删除。 */
 export const DEMO_SERVICE_FEE = (price: Cents): Cents => Math.floor(price / 10);
 
 /** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片。 */
@@ -47,6 +48,8 @@ interface DemoJob {
   title: string;
   description: LocalizedText;
   price: Cents;
+  /** 预置 Category id：Service Fee 按它的快照费率算（#316 Core 必填）。 */
+  categoryId: string;
   stage: DemoStage;
   worker?: string;
   /** 发布时刻距现在（负数为过去）。 */
@@ -65,6 +68,7 @@ export const DEMO_JOBS: DemoJob[] = [
       "12 lengths of 90x45 framing timber, about 4.8 m each. Ute or trailer needed. Drop off at the side gate.",
     ),
     price: 8500,
+    categoryId: "delivery",
     stage: "open",
     publishedOffset: -2 * HOUR,
     startAfterPublish: 1 * DAY,
@@ -76,6 +80,7 @@ export const DEMO_JOBS: DemoJob[] = [
       "Full clean before handover: kitchen, bathroom, windows inside, vacuum and mop. Supplies provided on site.",
     ),
     price: 32000,
+    categoryId: "end-of-tenancy-cleaning",
     stage: "open",
     publishedOffset: -30 * 60 * 1000,
     startAfterPublish: 3 * DAY,
@@ -88,6 +93,7 @@ export const DEMO_JOBS: DemoJob[] = [
       lang: "zh",
     },
     price: 18000,
+    categoryId: "gardening",
     stage: "grabbed",
     worker: WORKER_1,
     publishedOffset: -1 * DAY,
@@ -100,6 +106,7 @@ export const DEMO_JOBS: DemoJob[] = [
       "Two 3-door wardrobes, boxes are in the garage. Please anchor both to the wall.",
     ),
     price: 15000,
+    categoryId: "assembly-install",
     stage: "checkedIn",
     worker: WORKER_2,
     publishedOffset: -2 * DAY,
@@ -112,6 +119,7 @@ export const DEMO_JOBS: DemoJob[] = [
       "Hot tap on the basin drips constantly. Replace washer or cartridge as needed.",
     ),
     price: 12000,
+    categoryId: "plumbing",
     stage: "evidenceSubmitted",
     worker: WORKER_1,
     publishedOffset: -3 * DAY,
@@ -124,6 +132,7 @@ export const DEMO_JOBS: DemoJob[] = [
       "Single-storey weatherboard house, all four sides. Avoid the garden beds on the north side.",
     ),
     price: 45000,
+    categoryId: "exterior-washing",
     stage: "rejected",
     worker: WORKER_2,
     publishedOffset: -5 * DAY,
@@ -134,6 +143,7 @@ export const DEMO_JOBS: DemoJob[] = [
     title: "Move a three-seater sofa to the upstairs lounge",
     description: en("Two people needed. Narrow staircase, please bring straps."),
     price: 9000,
+    categoryId: "moving",
     stage: "accepted",
     worker: WORKER_1,
     publishedOffset: -10 * DAY,
@@ -144,6 +154,7 @@ export const DEMO_JOBS: DemoJob[] = [
     title: "Steam-clean lounge carpet",
     description: en("Lounge carpet about 25 m². Wine stain near the fireplace."),
     price: 22000,
+    categoryId: "carpet-cleaning",
     stage: "disputed",
     worker: WORKER_2,
     publishedOffset: -8 * DAY,
@@ -232,6 +243,7 @@ async function runDemoJob(
     title: demo.title,
     description: demo.description,
     price: demo.price,
+    categoryId: demo.categoryId,
     timeWindow: { start, end },
   });
   if (demo.stage === "open" || demo.worker === undefined) {

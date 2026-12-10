@@ -23,11 +23,12 @@ const en = (text: string): LocalizedText => ({ text, lang: "en" });
 
 /**
  * 以 requesterId 发布主链路用的 Job：价格 NZ$120.00，Service Fee 按
- * e2eServiceFee（价格 10% 向下取整）是 NZ$12.00。时间窗 start 取明天、
- * end 再过 2 小时——publishJob 要求 start 不早于现在、不晚于 60 天后
- * （app/core/marketplace.ts 的 MAX_PUBLISH_LEAD_MS）。title 默认第一张
- * Job 的标题；Dispute 支线的第二张 Job 要换标题，否则列表页按标题断言
- * 会命中两行。
+ * general-repair 预置 Category 的 5% + $0.30 是 NZ$6.30。时间窗 start
+ * 取明天、end 再过 2 小时——publishJob 要求 start 不早于现在、不晚于
+ * 60 天后（app/core/marketplace.ts 的 MAX_PUBLISH_LEAD_MS）。title 默认
+ * 第一张 Job 的标题；Dispute 支线的第二张 Job 要换标题，否则列表页按
+ * 标题断言会命中两行。Category 用 general-repair，不要换 plumbing：
+ * Operator 用例（main-flow.spec.ts）会改它的参数。
  */
 export async function publishE2eJob(
   requesterId: string,
@@ -42,6 +43,7 @@ export async function publishE2eJob(
       lang: "en",
     },
     price: 12000,
+    categoryId: "general-repair",
     timeWindow: { start, end: new Date(start.getTime() + 2 * 60 * 60 * 1000) },
   });
 }

@@ -70,6 +70,7 @@ function publishInput(): PublishJobCommand {
     title: "Move a fridge",
     description: { text: "Fridge move", lang: "en" },
     price: 10_000,
+    categoryId: "general-repair",
     timeWindow: validTimeWindow(),
   };
 }
