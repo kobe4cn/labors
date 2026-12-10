@@ -87,6 +87,28 @@ describe("WorkerShell", () => {
     expect(html).toContain("Sample content");
   });
 
+  it("手机布局高度链：外层 h-full flex-col，中间 min-h-0 flex-1 overflow-y-auto，TabBar 在其后（#153）", () => {
+    const html = renderShell();
+
+    // 外层容器是渲染结果的第一个标签（外壳根 div）。逐个类名断言，
+    // 去掉任一个（h-full / flex-col / min-h-0 / flex-1 / overflow-y-auto）
+    // 都会让下面的断言变红；不整串比较，类名顺序调整不应误报。
+    const outer = html.slice(0, html.indexOf(">"));
+    expect(outer).toContain("h-full");
+    expect(outer).toContain("flex-col");
+
+    // 中间滚动区：包着 children 的那层 div，位于 TabBar 之前。
+    const middleStart = html.indexOf('<div class="min-h-0');
+    expect(middleStart).toBeGreaterThan(0);
+    const middleClass = html.slice(middleStart, html.indexOf(">", middleStart));
+    expect(middleClass).toContain("flex-1");
+    expect(middleClass).toContain("overflow-y-auto");
+    expect(html.indexOf("Sample content")).toBeGreaterThan(middleStart);
+
+    // TabBar 在中间区域之后：中间区先占满剩余高度，导航才能贴底。
+    expect(html.indexOf("<nav")).toBeGreaterThan(middleStart);
+  });
+
   it("导航带可区分的 aria-label", () => {
     expect(renderShell()).toContain(
       'aria-label="Worker main navigation"',

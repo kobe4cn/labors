@@ -249,6 +249,53 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("E2E main flow job")).toBeVisible();
   });
 
+  // #153（手机布局 2/2，票面 Browser check 的长内容情况）：390×844 下可抢
+  // 列表超过一屏，TabBar 仍贴视口底部、页面本身不滚（只有中间内容区滚）。
+  // 复用本组已登录的 worker-1 页面（同号 60 秒限频，不重新登录）。
+  test("worker-1 手机 390：列表超一屏时 TabBar 贴视口底、只有中间区域滚动（#153）", async () => {
+    const page = workerPage!;
+    // 夹具再发 8 张不同标题的 open Job（标题互不相同，避免按标题断言的
+    // 用例命中多行）：加上已有那张共 9 张卡片，390 宽下超过一屏。
+    for (let i = 1; i <= 8; i++) {
+      await publishE2eJob("requester-1", `E2E tall list job ${i}`);
+    }
+
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.goto("/worker/jobs");
+      const tabbar = page.locator("nav[aria-label]");
+      await expect(tabbar).toBeVisible();
+
+      // TabBar 底边贴视口底部（844），页面级滚动条始终不动。
+      const expectPinned = async () => {
+        const box = await tabbar.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.y + box!.height).toBeCloseTo(844, 0);
+        expect(
+          await page.evaluate(() => document.scrollingElement!.scrollTop),
+        ).toBe(0);
+      };
+      await expectPinned();
+
+      // 中间滚动区（TabBar 的前一个兄弟节点）滚到底再断言一次。
+      const scrolled = await page.evaluate(() => {
+        const scroller = document.querySelector("nav[aria-label]")!
+          .previousElementSibling as HTMLElement;
+        scroller.scrollTop = scroller.scrollHeight;
+        return scroller.scrollTop;
+      });
+      expect(scrolled).toBeGreaterThan(0);
+      await expectPinned();
+    } finally {
+      // playwright.config.ts 只配了 Desktop Chrome：用完改回原视口，
+      // 免得影响后面的用例。
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
   test("worker-2：列表里没有这张单，详情按钮是禁用的 Already grabbed", async () => {
     const page = worker2Page!;
     await login(page, WORKER2_PHONE, "/worker/jobs");
