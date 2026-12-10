@@ -287,7 +287,7 @@ function isPgViolationOn(
   return false;
 }
 
-function isUniqueViolationOn(error: unknown, constraint: string): boolean {
+export function isUniqueViolationOn(error: unknown, constraint: string): boolean {
   return isPgViolationOn(error, "23505", constraint);
 }
 

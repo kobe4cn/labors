@@ -1,0 +1,153 @@
+import { beforeEach, describe, expect, it } from "vitest";
+
+import type {
+  NewWarrantyClaim,
+  WarrantyClaimStore,
+} from "./warranty-claim";
+import { WarrantyClaimAlreadyOpenError } from "./warranty-claim";
+
+/**
+ * WarrantyClaimStore 契约用例：同一套用例分别跑 InMemoryWarrantyClaimStore
+ * （app/core/warranty-claim.test.ts）和 PostgresWarrantyClaimStore
+ * （app/db/postgres-repository.test.ts，PG 用例只能放这个文件，见 #129），证明两个实现行为一致
+ * （#355，照 repositoryContract / photoStoreContract 的先例）。
+ * 本文件不是测试文件（名字不带 .test.），由各实现的测试文件调用。
+ */
+
+/** 每个用例拿一个干净的存储：make 建实例，reset 清掉上一条用例留下的数据。 */
+export interface WarrantyClaimStoreHandle {
+  store: WarrantyClaimStore;
+  reset: () => Promise<void>;
+}
+
+const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
+
+function newClaim(assignmentId: string): NewWarrantyClaim {
+  return {
+    assignmentId,
+    jobId: `job-${assignmentId}`,
+    requesterId: "requester-1",
+    workerId: "worker-1",
+    description: { text: "Leaking again", lang: "en" },
+    status: "open",
+    raisedAt: RAISED_AT,
+  };
+}
+
+export function warrantyClaimStoreContract(
+  name: string,
+  make: () => Promise<WarrantyClaimStoreHandle>,
+): void {
+  describe(name, () => {
+    let store: WarrantyClaimStore;
+
+    beforeEach(async () => {
+      const handle = await make();
+      store = handle.store;
+      await handle.reset();
+    });
+
+    it("insert 分配 id，get 把整条 Claim（含 description 与各时间）原样读回", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      expect(typeof saved.id).toBe("string");
+      expect(saved).toEqual({ ...newClaim("assignment-1"), id: saved.id });
+      expect(await store.get(saved.id)).toEqual(saved);
+    });
+
+    it("未知 id 返回 undefined", async () => {
+      expect(await store.get("00000000-0000-4000-8000-000000000000")).toBeUndefined();
+    });
+
+    it("非法形状的 id（含 NUL、斜杠、超长串）返回 undefined，不抛错", async () => {
+      expect(await store.get("a\0b")).toBeUndefined();
+      expect(await store.get("../x")).toBeUndefined();
+      expect(await store.get("x".repeat(500))).toBeUndefined();
+    });
+
+    it("insert 撞「同一 Assignment 至多一张未结 Claim」时抛错；结了之后可以再建", async () => {
+      const first = await store.insert(newClaim("assignment-1"));
+      await expect(store.insert(newClaim("assignment-1"))).rejects.toThrow(
+        WarrantyClaimAlreadyOpenError,
+      );
+      // 另一个 Assignment 不受影响
+      await expect(store.insert(newClaim("assignment-2"))).resolves.toBeDefined();
+      // 结束（closed）后同一 Assignment 可以再建新的
+      await store.transition(first.id, ["open"], {
+        status: "closed",
+        closedAt: RAISED_AT,
+      });
+      const again = await store.insert(newClaim("assignment-1"));
+      expect(again.id).not.toBe(first.id);
+    });
+
+    it("transition：前置状态满足时更新状态与时间戳，其余字段不变", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      const respondedAt = new Date(RAISED_AT.getTime() + 3_600_000);
+      const next = await store.transition(saved.id, ["open"], {
+        status: "accepted",
+        respondedAt,
+      });
+      expect(next?.status).toBe("accepted");
+      expect(next?.respondedAt).toEqual(respondedAt);
+      expect(next?.repairSubmittedAt).toBeUndefined();
+      expect(next?.raisedAt).toEqual(RAISED_AT);
+      expect(await store.get(saved.id)).toEqual(next);
+    });
+
+    it("transition：当前状态不在前置条件里时返回 undefined 且不改动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      // open 不在 ["accepted"] 里
+      expect(
+        await store.transition(saved.id, ["accepted"], {
+          status: "repairSubmitted",
+          repairSubmittedAt: RAISED_AT,
+        }),
+      ).toBeUndefined();
+      // 未被改动
+      expect((await store.get(saved.id))?.status).toBe("open");
+    });
+
+    it("transition：id 不存在返回 undefined", async () => {
+      expect(
+        await store.transition("00000000-0000-4000-8000-000000000000", ["open"], {
+          status: "refused",
+          respondedAt: RAISED_AT,
+        }),
+      ).toBeUndefined();
+    });
+
+    it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      const open = await store.findOpenByAssignment("assignment-1");
+      expect(open?.id).toBe(saved.id);
+      expect(
+        await store.findOpenByAssignment("assignment-2"),
+      ).toBeUndefined();
+
+      // 结束后不再返回
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      expect(
+        await store.findOpenByAssignment("assignment-1"),
+      ).toBeUndefined();
+    });
+
+    it("listByStatuses：只列所给状态，按插入顺序返回", async () => {
+      const first = await store.insert(newClaim("assignment-1"));
+      const second = await store.insert(newClaim("assignment-2"));
+      await store.transition(first.id, ["open"], {
+        status: "timedOut",
+        closedAt: RAISED_AT,
+      });
+      expect(
+        (await store.listByStatuses(["open"])).map((c) => c.id),
+      ).toEqual([second.id]);
+      expect(
+        (await store.listByStatuses(["timedOut", "open"])).map((c) => c.id),
+      ).toEqual([first.id, second.id]);
+      expect(await store.listByStatuses(["closed", "refused"])).toEqual([]);
+    });
+  });
+}

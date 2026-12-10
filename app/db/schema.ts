@@ -12,6 +12,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 import type { Lang } from "../i18n";
@@ -29,6 +30,7 @@ import type {
   UserRole,
   Variation,
 } from "../core/ports";
+import type { WarrantyClaimStatus } from "../core/warranty-claim";
 
 /**
  * Marketplace Core 实体的 PostgreSQL 表结构（ADR 0005：Drizzle 只出现在
@@ -152,6 +154,46 @@ export const assignments = pgTable("assignments", {
   }),
   acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
 });
+
+/**
+ * 质保期内 Requester 对 accepted Assignment 提出的返修请求（#355，
+ * GLOSSARY：Warranty Claim；状态机见 app/core/warranty-claim.ts）。
+ * 正文存原文和原文语言（LocalizedText）；NUL 等非法字符在 core 层
+ * （validateClaimDescription）挡掉，不依赖数据库报错。「同一 Assignment
+ * 至多一张未结 Claim」由 partial unique index 兜底——应用层先查一遍，
+ * 并发下同时插入时靠它保证只有一张（插入撞 23505 转业务错误）。
+ */
+export const warrantyClaims = pgTable(
+  "warranty_claims",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    assignmentId: text("assignment_id")
+      .notNull()
+      .references(() => assignments.id),
+    jobId: text("job_id").notNull(),
+    requesterId: text("requester_id").notNull(),
+    /** 原 Worker（提出时从 Assignment 复制，返修只找本人）。 */
+    workerId: text("worker_id").notNull(),
+    description: jsonb("description").$type<LocalizedText>().notNull(),
+    status: text("status").$type<WarrantyClaimStatus>().notNull(),
+    raisedAt: at("raised_at"),
+    /** Worker 接受（accepted）或拒绝（refused）的时刻。 */
+    respondedAt: timestamp("responded_at", { withTimezone: true, mode: "date" }),
+    repairSubmittedAt: timestamp("repair_submitted_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /** Requester 确认关闭或超时的时刻；refused 时为 NULL（结束即 respondedAt）。 */
+    closedAt: timestamp("closed_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    index("warranty_claims_assignment_id_idx").on(table.assignmentId),
+    uniqueIndex("warranty_claims_one_open_per_assignment")
+      .on(table.assignmentId)
+      .where(sql`status in ('open', 'accepted', 'repairSubmitted')`),
+  ],
+);
 
 export const ledgerEntries = pgTable("ledger_entries", {
   id: text("id").primaryKey(),
