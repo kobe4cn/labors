@@ -1060,6 +1060,196 @@ describePg("连接池的空闲连接被服务端断开（#210）", () => {
   });
 });
 
+// #373：Payout 执行期间（exclusive 借出的锁连接）数据库断连不能让
+// 进程退出。pg-pool 把连接借出时会摘掉自己的 idle error 监听
+//（_acquireClient 里 removeListener），借出期间这条连接被服务端断开
+//（数据库重启、网络闪断）而借出方没挂 error 监听时，就是未处理的
+// 'error' 事件，整个 react-router-serve 进程直接退出。withExclusiveLock
+// 在借出期间挂了监听：这里对两个窗口各造一次断连——等 advisory lock
+// 时（正卡在 pg_advisory_xact_lock 上）、fn 执行中（锁连接 idle in
+// transaction）——断言进程不退出、调用方拿到 reject、坏连接不回池。
+describePg("exclusive 锁连接被服务端断开（#373）", () => {
+  let url: string;
+  let admin: Pool;
+
+  beforeAll(() => {
+    const testUrl = pgTestUrl();
+    if (!testUrl) {
+      throw new Error("DATABASE_URL 未设置");
+    }
+    url = testUrl;
+    // 管理池只用来查 pg_stat_activity、执行 pg_terminate_backend（#210）。
+    admin = new Pool({ connectionString: url });
+  });
+
+  afterAll(async () => {
+    await admin.end();
+  });
+
+  /** 给一条连接串加 application_name：用 pg_stat_activity 按名字圈出
+      要杀的连接——同库里可能还有别的用例（含并行 worker）的连接在等锁，
+      不能只按「在等 advisory lock」挑，按名字只命中被测的那条。 */
+  function withApplicationName(app: string): string {
+    return (
+      url +
+      (url.includes("?") ? "&" : "?") +
+      "application_name=" +
+      encodeURIComponent(app)
+    );
+  }
+
+  /** 借出期间没挂 error 监听时，'error' 事件会变成 uncaughtException /
+      unhandledRejection 让进程退出：用例里临时挂监听兜住、数下来，结束时
+      断言一个都没收到（监听挂着时这两项都收不到）。 */
+  function captureProcessCrashes(): {
+    crashed: unknown[];
+    restore: () => void;
+  } {
+    const crashed: unknown[] = [];
+    const onUncaught = (error: Error) => {
+      crashed.push(error);
+    };
+    const onRejection = (reason: unknown) => {
+      crashed.push(reason);
+    };
+    process.on("uncaughtException", onUncaught);
+    process.on("unhandledRejection", onRejection);
+    return {
+      crashed,
+      restore: () => {
+        process.off("uncaughtException", onUncaught);
+        process.off("unhandledRejection", onRejection);
+      },
+    };
+  }
+
+  it("等 advisory lock 时连接被杀：进程不退出，调用方拿到 reject", async () => {
+    // vite.config.ts 设了 disableConsoleIntercept: true，spy 要换成空实现
+    // 并在结束时恢复，否则错误输出混进 Vitest 自己的报告（写法同 #210）。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const capture = captureProcessCrashes();
+    // holder 先用真实键占住同名锁（走 exclusive 的生产路径，不在测试里
+    // 抄键值），fn 挂起不结束，被测仓库的锁连接就一直等在锁上。
+    const holderPool = createServerPool(
+      withApplicationName(`exclusive-holder-${process.pid}`),
+    );
+    let releaseHolder!: () => void;
+    const holderGate = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    const holderRun = new PostgresRepository(holderPool).exclusive("payout", () =>
+      holderGate.then(() => "holder done"),
+    );
+    const victimPool = createServerPool(
+      withApplicationName(`exclusive-victim-lock-${process.pid}`),
+    );
+    try {
+      // 等 holder 真拿到锁（其连接 idle in transaction）再起被测调用，
+      // 否则两条连接谁先抢到锁不保证，被测那条可能不处在等锁窗口。
+      await vi.waitFor(async () => {
+        const holding = await admin.query(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1
+             AND state = 'idle in transaction'`,
+          [`exclusive-holder-${process.pid}`],
+        );
+        expect(holding.rows).toHaveLength(1);
+      });
+
+      const victimRun = new PostgresRepository(victimPool).exclusive(
+        "payout",
+        () => Promise.resolve("victim done"),
+      );
+      const pid = await vi.waitFor(async () => {
+        const { rows } = await admin.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1 AND wait_event = 'advisory'`,
+          [`exclusive-victim-lock-${process.pid}`],
+        );
+        expect(rows).toHaveLength(1);
+        return rows[0].pid;
+      });
+      await admin.query("SELECT pg_terminate_backend($1)", [pid]);
+
+      // 调用方拿到 reject：正等锁的查询随连接一起失败。
+      await expect(victimRun).rejects.toThrow();
+      // 锁连接的 error 事件被监听接住（记日志），进程没有退出。
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      expect(capture.crashed).toHaveLength(0);
+      // 日志里不能出现整串连接串，也不能单独漏出密码（同 #210）。
+      const victimUrl = withApplicationName(
+        `exclusive-victim-lock-${process.pid}`,
+      );
+      const logged = errorSpy.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .join("\n");
+      expect(logged).not.toContain(victimUrl);
+      const password = new URL(victimUrl).password;
+      if (password) {
+        expect(logged).not.toContain(password);
+      }
+      // 池没被坏连接毒到：下一个查询重新建连。
+      const again = await victimPool.query<{ ok: number }>("SELECT 1 AS ok");
+      expect(again.rows[0].ok).toBe(1);
+    } finally {
+      capture.restore();
+      errorSpy.mockRestore();
+      // 先结束 holder 的事务（锁释放、连接回池），池才关得掉。
+      releaseHolder();
+      await holderRun.catch(() => {});
+      await holderPool.end();
+      await victimPool.end();
+    }
+  });
+
+  it("fn 执行中锁连接被杀：进程不退出，COMMIT 失败、调用方拿到 reject", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const capture = captureProcessCrashes();
+    const app = `exclusive-victim-fn-${process.pid}`;
+    const victimPool = createServerPool(withApplicationName(app));
+    try {
+      let releaseVictim!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseVictim = resolve;
+      });
+      const run = new PostgresRepository(victimPool).exclusive("payout", () =>
+        gate.then(() => "done"),
+      );
+      // 锁连接此时 idle in transaction（BEGIN、锁都过了，fn 还没结束）。
+      const pid = await vi.waitFor(async () => {
+        const { rows } = await admin.query<{ pid: number }>(
+          `SELECT pid FROM pg_stat_activity
+           WHERE application_name = $1
+             AND state = 'idle in transaction'
+             AND query LIKE '%pg_advisory_xact_lock%'`,
+          [app],
+        );
+        expect(rows).toHaveLength(1);
+        return rows[0].pid;
+      });
+      await admin.query("SELECT pg_terminate_backend($1)", [pid]);
+      // 连接被杀：error 事件进了监听（记日志），进程没有退出。
+      await vi.waitFor(() => {
+        expect(errorSpy).toHaveBeenCalled();
+      });
+      expect(capture.crashed).toHaveLength(0);
+
+      // fn 结束后的 COMMIT 落在死连接上，失败上抛，调用方拿到 reject。
+      releaseVictim();
+      await expect(run).rejects.toThrow();
+      // 坏连接已报废（release 带 error），池的下一个查询重新建连。
+      const again = await victimPool.query<{ ok: number }>("SELECT 1 AS ok");
+      expect(again.rows[0].ok).toBe(1);
+    } finally {
+      capture.restore();
+      errorSpy.mockRestore();
+      await victimPool.end();
+    }
+  });
+});
+
 // #216：operator_permission 的两条 CHECK 约束与读回 fail-closed。
 // 约束挡不住的脏值（约束被 DROP 后的存量行）不能让用户页面 500，
 // 读回时对白名单外的值不放 operatorPermission 键（按普通运营对待）。
