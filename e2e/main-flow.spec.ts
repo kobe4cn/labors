@@ -5,14 +5,25 @@
 // 一次（发码 60 秒限频）。本票做 Requester 侧已有页面的真实断言：发布页
 // 无支付入口、列表 / 详情的价格拆分、404 与 403；发布页的 UI 发布是
 // test.fixme（需要在线支付网关，尚未开票），Job 由 support/flow 夹具发布。
-// Grab 等后续步骤由子票补。
+// #232 起 Worker / Requester 的动作也由 support/flow 夹具代做（Worker 端
+// 与 Acceptance / 打回 / Payout 页面还没做），在 Requester 详情页断言状态
+// 推进：第一张 Job 走到 Accepted，第二张跑打回 → Dispute；对应 UI 步骤是
+// test.fixme（标各自归属的子票）。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
-import { publishE2eJob } from "./support/flow";
+import {
+  acceptAssignment,
+  checkIn,
+  grab,
+  grabAndCheckIn,
+  publishE2eJob,
+  rejectOnce,
+  submitEvidence,
+} from "./support/flow";
 
 const REQUESTER_PHONE = "+64210000001";
 const WORKER_PHONE = "+64210000002";
@@ -26,11 +37,26 @@ if (!presetPlumbing) {
 }
 const plumbing = presetPlumbing;
 
+/**
+ * 断言 Requester 详情页 h1 里的状态徽章：徽章没有 role / testid，限定在
+ * h1（可访问名是「标题 + 状态」）内并用 exact 避免和标题子串互相命中、
+ * 也避免 strict 违规。服务端无缓存，夹具每次推进后 goto 拿到的都是
+ * 新渲染，不需要 reload 等待。
+ */
+async function expectJobStatus(page: Page, jobId: string, status: string) {
+  await page.goto(`/requester/jobs/${jobId}`);
+  await expect(
+    page.getByRole("heading", { level: 1 }).getByText(status, { exact: true }),
+  ).toBeVisible();
+}
+
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
+  /** Dispute 支线的第二张 Job id（与第一张分开，accept 与 dispute 互斥）。 */
+  let disputeJobId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -199,4 +225,49 @@ test.describe.serial("主链路", () => {
       await repo.saveCategory(plumbing);
     }
   });
+
+  // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在
+  // 下一个用例里代做（support/flow 直调 Marketplace 命令）。
+  test.fixme("Worker 在 Grab 列表里抢单（#235）", async () => {});
+  test.fixme("Worker 视图：我的工单与 Timeline（#237）", async () => {});
+  test.fixme("Worker 的 Check-in 与提交 Completion Evidence（#238）", async () => {});
+
+  test("第一张 Job：夹具代 worker-1 推进，详情页状态逐步到 Accepted", async () => {
+    const page = requesterPage!;
+    const assignment = await grab("worker-1", jobId);
+    await expectJobStatus(page, jobId, "Grabbed");
+
+    await checkIn("worker-1", assignment.id);
+    await expectJobStatus(page, jobId, "Checked in");
+
+    await submitEvidence("worker-1", assignment.id);
+    await expectJobStatus(page, jobId, "Evidence submitted");
+
+    await acceptAssignment("requester-1", assignment.id);
+    await expectJobStatus(page, jobId, "Accepted");
+  });
+
+  test.fixme("Requester 在详情页确认验收（#239）", async () => {});
+
+  test("第二张 Job：打回 → 重交 → 第二次打回进入 Dispute", async () => {
+    const page = requesterPage!;
+    // accept 和 dispute 互斥：Dispute 支线用第二张 Job，不与第一张共用
+    // Assignment。标题不同，列表页按标题断言才不会命中两行。
+    const job = await publishE2eJob("requester-1", "E2E dispute job");
+    disputeJobId = job.id;
+    const assignment = await grabAndCheckIn("worker-1", disputeJobId);
+    await submitEvidence("worker-1", assignment.id);
+
+    await rejectOnce("requester-1", assignment.id);
+    await expectJobStatus(page, disputeJobId, "Rejected");
+
+    // Rework：重交 Evidence 回到 evidenceSubmitted，第二次打回 → disputed。
+    await submitEvidence("worker-1", assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await expectJobStatus(page, disputeJobId, "In dispute");
+  });
+
+  test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
+  test.fixme("Payout 视图：Operator 侧（#50）", async () => {});
+  test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });
