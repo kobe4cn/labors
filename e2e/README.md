@@ -22,6 +22,12 @@ run.ts 依次完成：建临时 PostgreSQL 库 → 迁移 → seed → `npm run 
 `react-router-serve`（随机端口）→ 跑 `e2e/` 下的 Playwright 场景 → 清理（停服务、
 DROP 临时库、删临时照片目录）。失败也要清理，且退出码非 0。
 
+- Ctrl-C / SIGTERM 中断后同样清理（停服务、DROP 临时库、删临时照片目录），清理
+  完成才退出：SIGINT 退出码 130，SIGTERM 143。清理期间再收到一次信号会直接强退，
+  可能留下没清干净的临时库或目录，需要手工处理。
+- 测试失败（playwright 退出码非 0，或编排中途出错）时，run.ts 会把服务端日志
+  （`react-router-serve` 的输出）打印到 stderr，方便定位服务端的问题。
+
 - 连接串只从环境变量读（`E2E_DATABASE_URL` 或 `DATABASE_URL`），全程不读本地 `.env`；
   需要的 `APP_ORIGIN`、`SESSION_SECRET` 等由 run.ts 自己生成。
 - 传给 `npm run e2e` 的额外参数原样透传给 playwright test，例如只跑名字匹配的场景：

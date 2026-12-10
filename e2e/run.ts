@@ -1,7 +1,9 @@
 // e2e 编排（#194）：npm run e2e 一条命令完成——建临时 PostgreSQL 库 → 迁移
 // → seed → 生产构建 → 起 react-router-serve → 跑 e2e/ 下的 Playwright 场景
 // → 清理（停服务、DROP 临时库、删临时照片目录），失败也要清理且退出码
-// 不为 0。用法详见 e2e/README.md；本地第一次跑之前先执行
+// 不为 0。Ctrl-C / SIGTERM 中断后同样清理（第二次中断直接强退，可能留下
+// 残留）；测试失败时把服务端日志打印到 stderr 方便定位。用法详见
+// e2e/README.md；本地第一次跑之前先执行
 // npx playwright install --only-shell chromium。
 //
 // 复用库模式（角色没有 CREATEDB 时设 E2E_REUSE_DB）：会清空目标库的全部
@@ -25,6 +27,7 @@ import { Client, Pool } from "pg";
 import { runMigrations } from "../app/db/migrate";
 import { seed } from "../app/db/seed";
 import { PostgresRepository } from "../app/db/postgres-repository";
+import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -286,18 +289,52 @@ async function main(): Promise<number> {
     await admin.end();
   }
 
-  const pool = new Pool({ connectionString: databaseUrl });
-  const photoDir = await mkdtemp(join(tmpdir(), "labors-e2e-photos-"));
-  const port = await freePort();
-  // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
-  // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。
-  const appOrigin = `http://localhost:${port}`;
-  // 随机密钥：不能等于 secret.server.ts 的开发回退值（生产会拒绝）。
-  const sessionSecret = randomBytes(24).toString("hex");
+  // 这三步也可能失败（连不上库、临时目录写不进、端口探测出错），失败时
+  // 同样要清理：DROP 刚建的临时库、删已经建好的照片目录。所以都放进
+  // try/finally，用 let + undefined 让 cleanup 判空。
+  let pool: Pool | undefined;
+  let photoDir: string | undefined;
+  let port: number | undefined;
   let server: ProdServer | undefined;
   let exitCode = 1;
 
+  // 清理只跑一次（once）：Ctrl-C 时 serve / playwright 子进程和本进程同
+  // 一个进程组，runInherit 会返回非 0，main 的 finally 和信号处理器会同时
+  // 开始清理。顺序：停服务 → 断开连接池 → 只在本次新建库时 DROP（复用库
+  // 不删）→ 删照片目录。信号处理器通过模块级 runCleanup 拿到它。
+  const cleanup = once(async () => {
+    await server?.stop();
+    // try 中段（迁移 seed 完成后）可能已经 end 过一次，再调会 reject，
+    // 必须带 catch。
+    await pool?.end().catch(() => {});
+    if (createdDb) {
+      const drop = new Client({ connectionString: adminUrl });
+      try {
+        await drop.connect();
+        // WITH (FORCE)：万一还有残留连接（比如服务进程刚退出没释放）也能删。
+        await drop.query(`DROP DATABASE ${createdDb} WITH (FORCE)`);
+        console.log(`已删除临时库：${createdDb}`);
+      } catch (error) {
+        console.error(`清理临时库失败：${String(error)}`);
+      } finally {
+        await drop.end().catch(() => {});
+      }
+    }
+    if (photoDir) {
+      await rm(photoDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+  runCleanup = cleanup;
+
   try {
+    pool = new Pool({ connectionString: databaseUrl });
+    photoDir = await mkdtemp(join(tmpdir(), "labors-e2e-photos-"));
+    port = await freePort();
+    // baseURL 必须是 localhost（Chromium 只对 localhost 放宽 Secure cookie），
+    // APP_ORIGIN 构建时写进 allowedActionOrigins，所以先定端口再构建。
+    const appOrigin = `http://localhost:${port}`;
+    // 随机密钥：不能等于 secret.server.ts 的开发回退值（生产会拒绝）。
+    const sessionSecret = randomBytes(24).toString("hex");
     if (!createdDb) {
       await truncateAllTables(pool);
       console.log("已清空复用库的全部表");
@@ -355,26 +392,36 @@ async function main(): Promise<number> {
         PHOTO_DIR: photoDir,
       },
     );
-    return exitCode;
-  } finally {
-    await server?.stop();
-    await pool.end().catch(() => {});
-    if (createdDb) {
-      const drop = new Client({ connectionString: adminUrl });
-      try {
-        await drop.connect();
-        // WITH (FORCE)：万一还有残留连接（比如服务进程刚退出没释放）也能删。
-        await drop.query(`DROP DATABASE ${createdDb} WITH (FORCE)`);
-        console.log(`已删除临时库：${createdDb}`);
-      } catch (error) {
-        console.error(`清理临时库失败：${String(error)}`);
-      } finally {
-        await drop.end().catch(() => {});
-      }
+    if (exitCode !== 0 && server) {
+      process.stderr.write(
+        `\n服务端日志（playwright 退出码 ${exitCode}）：\n${server.log()}\n`,
+      );
     }
-    await rm(photoDir, { recursive: true, force: true }).catch(() => {});
+    return exitCode;
+  } catch (error) {
+    // ProdServer.start 抛错时 server 还没赋值，跳过打印（start 的错误信息
+    // 里已经带了服务端日志）。
+    if (server) {
+      process.stderr.write(`\n服务端日志（编排出错）：\n${server.log()}\n`);
+    }
+    throw error;
+  } finally {
+    await cleanup();
   }
 }
+
+// 信号处理器要用的清理入口：main 里把真正的 cleanup 登记到这里。信号可能
+// 在 main 开始前或建库段就到，那时还没有资源要清理，初始值是空清理。
+let runCleanup: () => Promise<void> = () => Promise.resolve();
+
+// 注册信号处理器后，Node 默认的「收到信号就退出」不再生效，必须自己
+// exit，且不能在 cleanup 完成前 exit（否则 DROP 临时库不会执行）。
+const onSignal = createSignalHandler(
+  () => runCleanup(),
+  (code) => process.exit(code),
+);
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
 
 main()
   .then((code) => process.exit(code))
