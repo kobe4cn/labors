@@ -4,7 +4,14 @@
 // 「抢单」（MASTER.md：accent 只给抢单，整宽 48px）。被抢走后（别人先抢
 // 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
 // 读后的 taken 都渲染同一个禁用态。
-import { Form, data, redirect, useLoaderData } from "react-router";
+import {
+  Form,
+  data,
+  redirect,
+  type ShouldRevalidateFunctionArgs,
+  useActionData,
+  useLoaderData,
+} from "react-router";
 import type { Route } from "./+types/worker.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
@@ -78,6 +85,19 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
 }
 
+// action 返回 4xx 时 React Router 默认不重跑 loader：抢单输给别人（409）
+// 后页面还停在打开时的 open 状态，按钮仍可点、没有任何提示（PR #292 评审
+// 阻断项）。409 时强制重读 loader，状态徽章与按钮都换成最新的 Job。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
+}
+
 export default function WorkerJobDetailPage() {
   const {
     lang,
@@ -86,10 +106,13 @@ export default function WorkerJobDetailPage() {
     priceCents,
     timeWindowText,
     status,
-    taken,
+    taken: loaderTaken,
     addressSuburb,
     addressCity,
   } = useLoaderData<typeof loader>();
+  // 409 的 actionData 也算已被抢走：loader 重读完成前按钮就不能再点。
+  const actionData = useActionData<typeof action>();
+  const taken = loaderTaken || actionData?.taken === true;
 
   const location = [addressSuburb, addressCity]
     .filter((part) => part !== null && part !== "")

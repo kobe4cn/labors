@@ -29,6 +29,7 @@ const DETAIL = {
 function renderDetail(
   loaderData: typeof DETAIL,
   lang: Lang = "en",
+  actionData?: { taken: true },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -52,6 +53,9 @@ function renderDetail(
           "routes/worker": { lang },
           "routes/worker.jobs.$jobId": { lang, ...loaderData },
         },
+        ...(actionData
+          ? { actionData: { "routes/worker.jobs.$jobId": actionData } }
+          : {}),
       }}
     />,
   );
@@ -100,6 +104,19 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     // 禁用按钮不走 form；布局导航没有 form / button，全页无 form。
     expect(html).not.toContain("<form");
     expect(html).toContain("<button");
+    expect(html).toContain("disabled");
+  });
+});
+
+describe("/worker/jobs/:jobId 渲染：抢单输给别人（action 409）", () => {
+  it("loader 仍是 open、action 返回 taken：按钮立即变禁用的「已被抢走」，无 form", () => {
+    // 页面打开时还能抢，别人先抢走后再点：action 409 { taken: true }。
+    // loader 重读完成前也不能再显示可点的抢单按钮（PR #292 评审阻断项）。
+    const html = renderDetail(DETAIL, "en", { taken: true });
+
+    expect(html).toContain("Already grabbed");
+    expect(html).not.toContain("Grab this job");
+    expect(html).not.toContain("<form");
     expect(html).toContain("disabled");
   });
 });

@@ -7,6 +7,7 @@
 // 非 open 返回 409 + taken，不按消息字符串匹配、不冒 500。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // app/routes/requester.jobs.new.test.ts / requester.jobs.$jobId.test.ts）。
+import type { ShouldRevalidateFunctionArgs } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.jobs.$jobId";
@@ -345,5 +346,30 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+describe("/worker/jobs/:jobId shouldRevalidate：抢单输了要重读 loader", () => {
+  // React Router 默认在 action 返回 4xx 后不重跑 loader；不覆盖的话，抢单
+  // 输给别人（409）后页面仍停在 open（PR #292 评审阻断项）。
+  function args(
+    actionStatus: number | undefined,
+    defaultShouldRevalidate: boolean,
+  ): ShouldRevalidateFunctionArgs {
+    return {
+      actionStatus,
+      defaultShouldRevalidate,
+    } as ShouldRevalidateFunctionArgs;
+  }
+
+  it("action 409（已被抢走）：即使框架默认不重读，也返回 true", async () => {
+    const { detail } = await loadRoutes();
+    expect(detail.shouldRevalidate(args(409, false))).toBe(true);
+  });
+
+  it("其他情况沿用框架默认", async () => {
+    const { detail } = await loadRoutes();
+    expect(detail.shouldRevalidate(args(400, false))).toBe(false);
+    expect(detail.shouldRevalidate(args(undefined, true))).toBe(true);
+    expect(detail.shouldRevalidate(args(undefined, false))).toBe(false);
   });
 });

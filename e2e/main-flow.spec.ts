@@ -20,6 +20,7 @@ import { login } from "./support/login";
 import {
   acceptAssignment,
   checkIn,
+  grab,
   grabAndCheckIn,
   publishE2eJob,
   rejectOnce,
@@ -233,6 +234,25 @@ test.describe.serial("主链路", () => {
     const taken = page.getByRole("button", { name: "Already grabbed" });
     await expect(taken).toBeVisible();
     await expect(taken).toBeDisabled();
+  });
+
+  test("worker-2 抢单输给别人：页面开着时单被抢走，点按钮后原位变禁用的 Already grabbed", async () => {
+    // PR #292 评审阻断项：action 409 后框架默认不重读 loader，按钮曾停在
+    // 可点的 Grab this job、没有任何提示。先打开详情，再由夹具代 worker-1
+    // 抢走，worker-2 才点按钮。
+    const page = worker2Page!;
+    const raceJob = await publishE2eJob("requester-1", "E2E race job");
+    await page.goto(`/worker/jobs/${raceJob.id}`);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeVisible();
+
+    await grab("worker-1", raceJob.id);
+    await grabButton.click();
+
+    const taken = page.getByRole("button", { name: "Already grabbed" });
+    await expect(taken).toBeVisible();
+    await expect(taken).toBeDisabled();
+    await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
   });
 
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
