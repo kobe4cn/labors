@@ -1096,6 +1096,33 @@ export function repositoryContract(
       expect(await repo.getOrganization("missing")).toBeUndefined();
     });
 
+    it("createOrganizationWithAdmin 建组织并把 adminUserId 加为唯一的管理员成员（#247）", async () => {
+      // userId 先建好用户：#248 会给 organization_members 补外键，别造悬挂引用。
+      const admin = await repo.createUser({
+        phone: "+64211234567",
+        role: "requester",
+      });
+      const saved = await repo.createOrganizationWithAdmin(
+        {
+          name: "Kiwi Plumbing Ltd",
+          nzbn: "9429035681278",
+          createdAt: new Date("2026-01-05T08:00:00.000Z"),
+        },
+        admin.id,
+      );
+      expect(typeof saved.id).toBe("string");
+      expect(saved).toEqual({
+        id: saved.id,
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      expect(await repo.getOrganization(saved.id)).toEqual(saved);
+      expect(await repo.listOrganizationMembers(saved.id)).toEqual([
+        { orgId: saved.id, userId: admin.id, role: "admin" },
+      ]);
+    });
+
     it("addOrganizationMember 写入读回；listOrganizationMembers 按加入顺序；跨 org 互不可见", async () => {
       const org = await repo.createOrganization({
         name: "Kiwi Plumbing Ltd",

@@ -450,6 +450,29 @@ export class InMemoryRepository implements Repository {
     return copyOrganization(saved);
   }
 
+  async createOrganizationWithAdmin(
+    org: Omit<Organization, "id">,
+    adminUserId: string,
+  ): Promise<Organization> {
+    // 单事务语义（#247）：组织和成员都准备好、检查通过后一起写，
+    // 不能先写组织再在写成员时失败、留下孤儿组织。
+    const saved: Organization = { ...org, id: crypto.randomUUID() };
+    const member: OrganizationMember = {
+      orgId: saved.id,
+      userId: adminUserId,
+      role: "admin",
+    };
+    if (this.organizationMembers.has(memberKey(member.orgId, member.userId))) {
+      throw new OrganizationMemberExistsError();
+    }
+    this.organizations.set(saved.id, copyOrganization(saved));
+    this.organizationMembers.set(
+      memberKey(member.orgId, member.userId),
+      copyOrganizationMember(member),
+    );
+    return copyOrganization(saved);
+  }
+
   async getOrganization(id: string): Promise<Organization | undefined> {
     const organization = this.organizations.get(id);
     return organization === undefined
