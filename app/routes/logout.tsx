@@ -1,5 +1,5 @@
 // /logout：作废会话的 resource route。会话有状态、只能由表单 POST 作废：
-// GET 不登出，重定向到首页（#219：之前返回空响应体的 405，浏览器只会
+// GET 不登出，重定向到首页（issue 219：之前返回空响应体的 405，浏览器只会
 // 显示自带的错误页）。跨站 POST 不能点掉用户的会话，先校验来源再清
 // cookie（app/http.server）。
 import { redirect } from "react-router";
