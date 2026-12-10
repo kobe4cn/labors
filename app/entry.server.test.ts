@@ -37,6 +37,34 @@ describe("handleError", () => {
     }
   });
 
+  it("数据库错误 cause 回显参数原值（22P02）：日志不含原值，含 SQLSTATE", () => {
+    // #327：PG 的部分错误 message 会回显参数原值（如 22P02 invalid
+    // input syntax for type uuid: "<原值>"），handleError 也不能打出来。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      handleError(
+        new DrizzleQueryError(
+          "select ... from \"jobs\" where id = $1",
+          ["secret-value"],
+          Object.assign(new Error('invalid input syntax for type uuid: "secret-value"'), {
+            code: "22P02",
+          }),
+        ),
+        { request: new Request("http://x/jobs") },
+      );
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const logged = errorSpy.mock.calls
+        .map((call) => call.map(String).join(" "))
+        .join("\n");
+      expect(logged).not.toContain("secret-value");
+      expect(logged).toContain("$1");
+      expect(logged).toContain("22P02");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("request.signal 已 abort 时不打日志", () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {

@@ -63,7 +63,8 @@ function assignmentWithLocations(): Assignment {
   };
 }
 
-/** 打回过一次、Worker 已重新交证的单：rejections 非空，验证置空。 */
+/** 打回过一次、Worker 已重新交证的单：rejections 非空（含打回时快照的
+ *  完工照片 ref，#321），验证置空。 */
 function assignmentWithRejection(): Assignment {
   return {
     ...assignmentWithLocations(),
@@ -72,6 +73,7 @@ function assignmentWithRejection(): Assignment {
         reason: { text: "Photo is blurry.", lang: "en" },
         photoRefs: ["rejection-photo-ref"],
         rejectedAt: new Date(NOW.getTime() + 120_000),
+        evidencePhotoRefs: ["historical-evidence-photo-ref"],
       },
     ],
   };

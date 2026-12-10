@@ -433,6 +433,8 @@ test.describe.serial("主链路", () => {
         "href",
         "/operator/categories/plumbing",
       );
+      // #338：Edit 链接可点区域至少 44px（min-h-11）。
+      await expect(editLink).toHaveCSS("min-height", "44px");
 
       // 进编辑页：初始值是预置的 NZ$80.00。
       await editLink.click();
@@ -466,6 +468,23 @@ test.describe.serial("主链路", () => {
     } finally {
       await repo.saveCategory(plumbing);
     }
+  });
+
+  // #338：zh-CN 下 Plumbing 的中文名是「水暖」（#181 评审定的译名）。走真实
+  // /lang action 切语言（support/lang），断言完切回英文，不把语言偏好漏给
+  // 后面的步骤。
+  test("Operator Category 列表：zh-CN 下 Plumbing 显示「水暖」", async ({
+    page,
+  }) => {
+    await login(page, "+64210000005", "/operator/categories");
+    await switchLang(page, "zh-CN", "/operator/categories");
+    await expect(
+      page.getByRole("row", { name: "水暖" }).getByRole("link", { name: "编辑" }),
+    ).toBeVisible();
+    await switchLang(page, "en", "/operator/categories");
+    await expect(
+      page.getByRole("row", { name: /Plumbing/ }).getByRole("link", { name: "Edit" }),
+    ).toBeVisible();
   });
 
   // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在

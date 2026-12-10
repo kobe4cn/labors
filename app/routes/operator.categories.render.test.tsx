@@ -64,6 +64,20 @@ describe("Category 列表页：编辑链接（#180）", () => {
     expect(html).toContain(">Edit</a>");
   });
 
+  it("每行的「编辑」链接带 44px 触控高度（#338）", () => {
+    const html = renderCategories(ROWS);
+
+    const links = [
+      ...html.matchAll(/<a [^>]*href="\/operator\/categories\/[^"]*"[^>]*>/g),
+    ].map((match) => match[0]);
+    expect(links).toHaveLength(ROWS.length);
+    for (const link of links) {
+      expect(link).toContain("inline-flex");
+      expect(link).toContain("min-h-11");
+      expect(link).toContain("items-center");
+    }
+  });
+
   it("zh-CN：链接文案随界面语言", () => {
     const html = renderCategories(ROWS, "zh-CN");
 
