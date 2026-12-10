@@ -37,6 +37,12 @@ export default {
   "operator.categoryEdit.field.evidenceType": "Completion evidence",
   "operator.categoryEdit.save": "Save changes",
   "operator.categoryEdit.saving": "Saving…",
+  // 停用 / 重新启用（#337）：停用后不能用于发布新 Job，已有 Job 不受影响。
+  "operator.categoryEdit.section.status": "Status",
+  "operator.categoryEdit.statusHelp":
+    "A deactivated category can no longer be selected when publishing new Jobs; existing Jobs are not affected.",
+  "operator.categoryEdit.deactivate": "Deactivate",
+  "operator.categoryEdit.activate": "Activate",
   "operator.categoryEdit.error.invalid": "Enter a valid value.",
   "operator.categoryEdit.error.outOfRange": "This value is outside the allowed range.",
   "operator.categoryEdit.error.priceGuideIncomplete":

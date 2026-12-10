@@ -1,9 +1,12 @@
 // 照片读取路由（#79，#236 决定 B1）：按 ref 从服务端 PhotoStore 读回
 // 字节。照片可能拍到人，算隐私数据：要求登录，且只有引用该 ref 的
-// Assignment（beforePhotoRef 或 evidence.photoRefs）的本单 Worker、本单
-// Requester、Operator 能读（判断复用 app/core/assignment-view.ts 的
-// canViewAssignment，与 getAssignment、chat 同一份约定）。打回记录里的
-// photoRefs 不在放行范围（#49 决定 B1）；「无权」和「不存在」都返回同
+// Assignment（beforePhotoRef、evidence.photoRefs，或打回记录的
+// photoRefs / evidencePhotoRefs）的本单 Worker、本单 Requester、
+// Operator 能读（判断复用 app/core/assignment-view.ts 的
+// canViewAssignment，与 getAssignment、chat 同一份约定）。打回照片与
+// 返工前的历史完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中
+// 「打回照片不放行」那一句，历史完工照片靠打回时快照的
+// evidencePhotoRefs 保留引用（#321）；「无权」和「不存在」都返回同
 // 一个 404，不泄露 ref 是否存在。
 import { data } from "react-router";
 import type { Route } from "./+types/photos";
@@ -36,10 +39,18 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
   const ref = params.ref;
   // Repository 没有按照片 ref 查询的方法，全表扫描就够（#236 代拍板），
-  // 不为此加端口方法；引用关系只认 beforePhotoRef 与 evidence.photoRefs。
+  // 不为此加端口方法；引用关系认 beforePhotoRef、evidence.photoRefs，
+  // 以及打回记录的 photoRefs / evidencePhotoRefs（#238 推翻 #49 B1 中
+  // 打回照片不放行的规定；旧数据的 evidencePhotoRefs 可能没有，用 ?.）。
   const referencing = (await getServerRepository().listAssignments()).find(
     (a) =>
-      a.beforePhotoRef === ref || a.evidence?.photoRefs.includes(ref) === true,
+      a.beforePhotoRef === ref ||
+      a.evidence?.photoRefs.includes(ref) === true ||
+      a.rejections.some(
+        (r) =>
+          r.photoRefs.includes(ref) ||
+          r.evidencePhotoRefs?.includes(ref) === true,
+      ),
   );
   if (referencing === undefined || !canViewAssignment(user, referencing)) {
     throw data(null, { status: 404 });

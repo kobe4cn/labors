@@ -44,6 +44,12 @@ if (!presetPlumbing) {
   throw new Error("PRESET_CATEGORIES 里没有 plumbing");
 }
 const plumbing = presetPlumbing;
+// #337 停用 / 重新启用用 Painting：不动 Plumbing（主链路其他步骤依赖）。
+const presetPainting = PRESET_CATEGORIES.find((c) => c.id === "painting");
+if (!presetPainting) {
+  throw new Error("PRESET_CATEGORIES 里没有 painting");
+}
+const painting = presetPainting;
 
 /**
  * 断言 Requester 详情页 h1 里的状态徽章：徽章没有 role / testid，限定在
@@ -62,6 +68,9 @@ test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
   let worker2Page: Page | undefined;
+  // Operator 整场共用一个 context（#337）：运营后台的两步共用 operator-2
+  // 的登录，发码 60 秒限频下每个账号只登录一次。
+  let operatorPage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
   /** worker-1 在 UI 上抢第一张 Job 得到的 Assignment id（#235）。 */
@@ -80,12 +89,16 @@ test.describe.serial("主链路", () => {
     worker2Page = await (
       await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
     ).newPage();
+    operatorPage = await (
+      await browser.newContext({ baseURL: process.env.E2E_BASE_URL })
+    ).newPage();
   });
 
   test.afterAll(async () => {
     await requesterPage?.context().close();
     await workerPage?.context().close();
     await worker2Page?.context().close();
+    await operatorPage?.context().close();
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
@@ -259,6 +272,12 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto(`/worker/jobs/${jobId}`);
 
+    // 质保期（#329，票面 Browser check）：抢单前就能看到 Category 快照的
+    // 天数（夹具发布用 general-repair，30 天）。标签与数值是同一段落里
+    // 的两个节点，段落文本连着（「Warranty30 days」），断言分开写。
+    await expect(page.getByText("Warranty")).toBeVisible();
+    await expect(page.getByText("30 days", { exact: true })).toBeVisible();
+
     const grab = page.getByRole("button", { name: "Grab this job" });
     await expect(grab).toBeVisible();
     await grab.click();
@@ -285,6 +304,21 @@ test.describe.serial("主链路", () => {
     await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
     // 「别的 Requester」那张仍是 open，标题相同，还在列表里。
     await expect(page.getByText("E2E main flow job")).toBeVisible();
+  });
+
+  // 质保期 N = 0（#329，票面 Browser check）：delivery 类目的 Job 详情
+  // 显示「No warranty」，不出现天数。
+  test("worker-1 打开 delivery 类目的可抢 Job 详情：No warranty（#329）", async () => {
+    const page = workerPage!;
+    const noWarrantyJob = await publishE2eJob(
+      "requester-1",
+      "E2E no-warranty job",
+      "delivery",
+    );
+    await page.goto(`/worker/jobs/${noWarrantyJob.id}`);
+
+    await expect(page.getByText("No warranty", { exact: true })).toBeVisible();
+    await expect(page.getByText("days", { exact: true })).toHaveCount(0);
   });
 
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
@@ -402,9 +436,8 @@ test.describe.serial("主链路", () => {
   // （E2E_REUSE_DB=1）下 categories 表还不会被清空。所以开场把 Plumbing
   // 重置成迁移预置值（保证初始值是 80.00），收场（finally）再恢复，不把
   // 改动漏给后面的步骤或下一次运行。
-  test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async ({
-    page,
-  }) => {
+  test("Operator 编辑 Category：改 Plumbing 的 Call-out Fee，合法值保存、负数被挡", async () => {
+    const page = operatorPage!;
     await repo.saveCategory(plumbing);
     try {
       await login(page, "+64210000005", "/operator/categories");
@@ -415,6 +448,8 @@ test.describe.serial("主链路", () => {
         "href",
         "/operator/categories/plumbing",
       );
+      // #338：Edit 链接可点区域至少 44px（min-h-11）。
+      await expect(editLink).toHaveCSS("min-height", "44px");
 
       // 进编辑页：初始值是预置的 NZ$80.00。
       await editLink.click();
@@ -625,6 +660,68 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
+  // operator-2 在 Painting 编辑页点「停用」→ 列表状态变 Inactive；requester-1
+  // 的发布页下拉不再出现 Painting；回来点「启用」→ 状态回 Active、下拉恢复。
+  //
+  // 数据隔离（同上一步）：复用库模式不清 categories 表，开场把 Painting
+  // 重置成预置（启用），收场（finally）恢复启用——本场景前面的 #305 用例
+  // 断言下拉有 16 个 option，serial 顺序下步骤跑完时 Painting 必须是启用。
+  test("Operator 停用 / 重新启用 Category：停用后发布页下拉不再出现 Painting，启用后恢复", async () => {
+    const page = operatorPage!;
+    const requester = requesterPage!;
+    await repo.saveCategory(painting);
+    try {
+      await page.goto("/operator/categories/painting");
+      const paintingRow = page.getByRole("row", { name: /Painting/ });
+
+      // 停用：跳回列表，Painting 行状态变 Inactive（exact：Active 是
+      // Inactive 的子串）。
+      await page.getByRole("button", { name: "Deactivate" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(
+        paintingRow.getByText("Inactive", { exact: true }),
+      ).toBeVisible();
+
+      // requester-1 的发布页下拉：没有 Painting（14 项 + placeholder 共 15 个 option）。
+      const category = requester.getByLabel("Category");
+      const options = category.locator("option");
+      await requester.goto("/requester/jobs/new");
+      await expect(options).toHaveCount(15);
+      await expect(options.filter({ hasText: "Painting" })).toHaveCount(0);
+
+      // 回编辑页启用：列表状态回 Active，下拉恢复 16 个 option。
+      await page.goto("/operator/categories/painting");
+      await page.getByRole("button", { name: "Activate" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(
+        paintingRow.getByText("Active", { exact: true }),
+      ).toBeVisible();
+      await requester.goto("/requester/jobs/new");
+      await expect(options).toHaveCount(16);
+      await expect(options.filter({ hasText: "Painting" })).toHaveCount(1);
+    } finally {
+      await repo.saveCategory(painting);
+    }
+  });
+
+  // #338：zh-CN 下 Plumbing 的中文名是「水暖」（#181 评审定的译名）。走真实
+  // /lang action 切语言（support/lang），断言完切回英文，不把语言偏好漏给
+  // 后面的步骤。
+  test("Operator Category 列表：zh-CN 下 Plumbing 显示「水暖」", async ({
+    page,
+  }) => {
+    await login(page, "+64210000005", "/operator/categories");
+    await switchLang(page, "zh-CN", "/operator/categories");
+    await expect(
+      page.getByRole("row", { name: "水暖" }).getByRole("link", { name: "编辑" }),
+    ).toBeVisible();
+    await switchLang(page, "en", "/operator/categories");
+    await expect(
+      page.getByRole("row", { name: /Plumbing/ }).getByRole("link", { name: "Edit" }),
+    ).toBeVisible();
+  });
+
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
   // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
@@ -724,6 +821,20 @@ test.describe.serial("主链路", () => {
     await expect(
       inProgress.locator(`a[href="/worker/assignments/${assignmentId}"]`),
     ).toHaveCount(0);
+  });
+
+  // 质保到期日（#329，票面 Browser check）：验收后的 Assignment 详情显示
+  // 到期日（NZ 本地日期，general-repair 快照 30 天）。具体数值由
+  // app/core/warranty.test.ts 的纯函数用例与路由 loader 用例覆盖，
+  // 这里断言标签与日期格式。
+  test("worker-1 验收后的工单详情：显示质保到期日（#329）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/assignments/${assignmentId}`);
+
+    // 标签与日期是同一段落里的两个节点（段落文本「Warranty ends2027-xx-xx」），
+    // 断言分开写。
+    await expect(page.getByText("Warranty ends")).toBeVisible();
+    await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
   });
 
   test.fixme("Requester 在详情页确认验收（#239）", async () => {});

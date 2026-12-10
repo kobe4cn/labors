@@ -15,6 +15,10 @@ export default {
   "worker.jobDetail.grab": "Grab this job",
   "worker.jobDetail.taken": "Already grabbed",
   "worker.jobDetail.backToList": "Back to jobs",
+  // 质保期（#329）：抢单前显示 Category 快照的天数
+  "worker.jobDetail.warranty": "Warranty",
+  "worker.jobDetail.warrantyDaysUnit": "days",
+  "worker.jobDetail.noWarranty": "No warranty",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
   "worker.assignment.backToJobs": "Back to jobs",
@@ -47,6 +51,8 @@ export default {
   "worker.assignment.error.conflict":
     "This assignment can no longer accept this. Please refresh the page.",
   "worker.assignment.error.intent": "Unknown form submission.",
+  // Acceptance 之后显示质保到期日（#329）
+  "worker.assignment.warrantyEndsAt": "Warranty ends",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",

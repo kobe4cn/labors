@@ -2,6 +2,8 @@
 // 修改 Call-out Fee、最少照片、Price Guide、质保期、Service Fee 费率与
 // 证据类型。修改只影响之后发布的 Job——已发布 Job 的快照在发布时写入，
 // 这里只 saveCategory，不回写旧 Job（快照端到端由 #265 验收）。
+// #337 起同页停用 / 重新启用：停用后不能再选来发布新 Job（Core 拒绝、
+// 发布页下拉过滤），已有 Job 不受影响。
 // 不可信输入由 parseCategoryForm 在应用层逐类拦截（400 落字段），非法
 // evidenceType 不会落到 categories 表 CHECK 约束的 23514 变 5xx。
 import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
@@ -49,6 +51,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   return {
     lang,
     id: category.id,
+    active: category.active,
     values: {
       callOutFee: centsToInput(category.callOutFee),
       minPhotos: String(category.minPhotos),
@@ -82,6 +85,24 @@ export async function action({ request, params }: Route.ActionArgs) {
     throw data(null, { status: 404 });
   }
   const form = await readFormData(request);
+  // 停用 / 启用（#337）：表单带 intent 键就走本分支。用 has 判断、值严格
+  // 相等——空串、大小写变体、File 等一律 400 落回编辑分支之外，不能把
+  // 这类表单当参数编辑保存（否则合法编辑字段 + 伪造 intent 会被静默改成
+  // 改参数）。停用只改 active：已有 Job 的快照在发布时写入，不回写。
+  // 用 getAll：重复键（intent=deactivate&intent=delete）时 get 只取第一个
+  // 值，会被当成合法停用写库；必须恰好一个值。
+  if (form.has("intent")) {
+    const intents = form.getAll("intent");
+    const intent = intents.length === 1 ? intents[0] : undefined;
+    if (intent !== "deactivate" && intent !== "activate") {
+      return data(null, { status: 400 });
+    }
+    await repo.saveCategory({
+      ...existing,
+      active: intent === "activate",
+    });
+    return redirect("/operator/categories");
+  }
   const parsed = parseCategoryForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
@@ -109,11 +130,15 @@ function errorText(lang: Lang, code: CategoryErrorCode): string {
 }
 
 export default function OperatorCategoryEditPage() {
-  const { lang, id, values } = useLoaderData<typeof loader>();
+  const { lang, id, active, values } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
+  // 两个表单各自的 loading：带 intent 键的是停用 / 启用表单，否则是参数表单。
+  const submittingStatus =
+    submitting && navigation.formData?.has("intent") === true;
+  const submittingParams = submitting && !submittingStatus;
 
   // 400（errors + values）时回填用户输入；首次进入回填 loader 的当前参数。
   const filled = actionData?.values ?? values;
@@ -244,10 +269,34 @@ export default function OperatorCategoryEditPage() {
           <div className="mt-6">
             <Button
               type="submit"
-              loading={submitting}
+              loading={submittingParams}
               loadingLabel={t(lang, "operator.categoryEdit.saving")}
             >
               {t(lang, "operator.categoryEdit.save")}
+            </Button>
+          </div>
+        </Card>
+      </Form>
+      {/* 停用 / 启用单独一个表单：不混进参数表单（参数表单的 400 回填
+          依赖 errors / values 的形状，#337）。 */}
+      <Form method="post">
+        <Card>
+          <CardTitle>{t(lang, "operator.categoryEdit.section.status")}</CardTitle>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "operator.categoryEdit.statusHelp")}
+          </p>
+          <div className="mt-4">
+            <Button
+              type="submit"
+              name="intent"
+              value={active ? "deactivate" : "activate"}
+              variant={active ? "destructive" : "secondary"}
+              loading={submittingStatus}
+              loadingLabel={t(lang, "operator.categoryEdit.saving")}
+            >
+              {active
+                ? t(lang, "operator.categoryEdit.deactivate")
+                : t(lang, "operator.categoryEdit.activate")}
             </Button>
           </div>
         </Card>

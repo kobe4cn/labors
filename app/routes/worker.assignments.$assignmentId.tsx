@@ -28,6 +28,7 @@ import type { GeoFix } from "../core/ports";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
+import { warrantyEndsAt } from "../core/warranty";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -93,6 +94,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // loader 只下发 { label, time?, state }，不下发 assignment / evidence /
   // 定位（组件里也不格式化 Date，app/ui/timeline.tsx 头注释）。已上传的
   // 照片只下发 /photos/<ref> 的 src；定位（如有）经 geoFixData 串行化。
+  // 质保到期日（#329）同样在服务端算好：只在已验收（accepted）时下发，
+  // 天数取自 Job 发布时的 Category 快照，无质保时为 null（页面不显示）。
+  const warrantyEndDate =
+    assignment.status === "accepted" && assignment.acceptedAt !== undefined
+      ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
+      : null;
   return {
     lang,
     title: job.title,
@@ -116,6 +123,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             note: assignment.evidence.note.text,
             location: geoFixData(assignment.evidence.location),
           },
+    warrantyEndDate,
   };
 }
 
@@ -338,7 +346,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, beforePhoto, evidence } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhoto, evidence } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const fieldErrors =
@@ -393,6 +401,18 @@ export default function WorkerAssignmentPage() {
           </span>
         </p>
       </Card>
+      {/* 质保到期日（#329）：Acceptance 之后才有；没有质保（快照 N = 0 /
+          旧 Job 没有快照）时 loader 下发 null，整块不渲染。 */}
+      {warrantyEndDate !== null && (
+        <Card>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.warrantyEndsAt")}
+            <span className="ml-2 text-foreground tabular-nums">
+              {warrantyEndDate}
+            </span>
+          </p>
+        </Card>
+      )}
       {/* 409 / 未知 intent：表单外的整单级提示。 */}
       {actionData !== undefined && "conflict" in actionData && (
         <p className="text-sm text-destructive">

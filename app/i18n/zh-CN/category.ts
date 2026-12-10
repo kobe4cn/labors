@@ -16,7 +16,7 @@ const zhCN: Record<keyof typeof enCategory, string> = {
   "category.name.assembly-install": "家具组装 / 家电安装",
   "category.name.painting": "油漆 / 补墙",
   "category.name.locksmith": "开锁 / 换锁",
-  "category.name.plumbing": "水",
+  "category.name.plumbing": "水暖",
   "category.name.electrical": "电",
   "category.name.gasfitting": "燃气",
   "category.unknown": "未知 Category",

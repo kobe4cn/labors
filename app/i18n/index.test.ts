@@ -63,7 +63,7 @@ describe("i18n 字典", () => {
 
   it("指定 Category 的中英文名（#8 的决定译名）", () => {
     expect(t("en", categoryNameKey("plumbing"))).toBe("Plumbing");
-    expect(t("zh-CN", categoryNameKey("plumbing"))).toBe("水");
+    expect(t("zh-CN", categoryNameKey("plumbing"))).toBe("水暖");
     expect(t("en", categoryNameKey("end-of-tenancy-cleaning"))).toBe(
       "End-of-tenancy cleaning",
     );

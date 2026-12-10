@@ -13,12 +13,15 @@
 // requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Marketplace } from "../core/marketplace";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
+import { controlChars } from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  snapshotOfPreset,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
@@ -66,6 +69,24 @@ async function seedGrabbedAssignment() {
   );
   expect(assignment).toBeDefined();
   return { job, assignment: assignment! };
+}
+
+/**
+ * 走真实命令推进到 accepted（#329 质保到期日取自 Acceptance 时刻）：
+ * Job 带 moving 快照（7 天质保），每一步都发生在 FakeClock 的
+ * 2027-01-10T08:00:00Z（NZ 本地 10 Jan 21:00，NZDT +13）。
+ */
+async function seedAcceptedAssignment(marketplace: Marketplace) {
+  const job = await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("moving"));
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhoto: new Uint8Array([1]),
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [new Uint8Array([1]), new Uint8Array([2])],
+    note: { text: "All done.", lang: "en" },
+  });
+  return marketplace.accept("requester-1", grabbed.id);
 }
 
 describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
@@ -207,6 +228,38 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：质保到期日（#329）", () => {
+  it("accepted：下发质保到期日 = Acceptance 的 NZ 本地日期 + 快照天数（moving 7 天）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { status: string; warrantyEndDate: string | null };
+
+    expect(result.status).toBe("accepted");
+    // accept 发生在 FakeClock 的 2027-01-10T08:00Z（NZ 10 Jan 21:00，
+    // NZDT +13）：NZ 本地日期 2027-01-10 + 7 天 = 2027-01-17。
+    expect(result.warrantyEndDate).toBe("2027-01-17");
+  });
+
+  it("未 accepted（grabbed）：不下发质保到期日（null，页面不显示）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { status: string; warrantyEndDate: string | null };
+
+    expect(result.status).toBe("grabbed");
+    expect(result.warrantyEndDate).toBe(null);
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：404", () => {
   it("不存在的 assignmentId：404", async () => {
     const { loader, commitLogin } = await loadAssignment();
@@ -219,6 +272,24 @@ describe("/worker/assignments/:assignmentId loader：404", () => {
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // 含 NUL 等控制字符的 id 在 PG 侧是 invalid byte sequence 的 500（#325），
+  // repository 层按「不存在」挡下后应与上面走同一个 404；页面请求与
+  // .data 请求走的是同一个 loader。
+  it.each(controlChars)(
+    "控制字符的 assignmentId（$label）：同样 404",
+    async ({ value }) => {
+      const { loader, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const caught = await catchThrown(() =>
+        loader(assignmentLoaderArgs(value, { Cookie: cookie })),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    },
+  );
 
   it("别的 Worker 的 Assignment：同样 404，响应不带该单内容", async () => {
     const { loader, commitLogin } = await loadAssignment();

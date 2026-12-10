@@ -743,7 +743,14 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const next = await repo.transitionAssignment(
         nextAfterRejection(
           latest,
-          { reason: input.reason, photoRefs, rejectedAt: now },
+          {
+            reason: input.reason,
+            photoRefs,
+            rejectedAt: now,
+            // 打回时快照当时的完工照片（#321）：重交会整个覆盖 evidence，
+            // 拷贝一份 ref，不和 evidence 共用数组
+            evidencePhotoRefs: [...(latest.evidence?.photoRefs ?? [])],
+          },
           now,
         ),
         { status: "evidenceSubmitted", rejections: latest.rejections.length },

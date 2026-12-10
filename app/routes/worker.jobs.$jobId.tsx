@@ -36,6 +36,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
+  // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
+  // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
   return {
     lang,
     title: job.title,
@@ -46,6 +48,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     taken: job.status !== "open",
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
+    warrantyDays: job.category?.warrantyDays ?? null,
   };
 }
 
@@ -109,6 +112,7 @@ export default function WorkerJobDetailPage() {
     taken: loaderTaken,
     addressSuburb,
     addressCity,
+    warrantyDays,
   } = useLoaderData<typeof loader>();
   // 409 的 actionData 也算已被抢走：loader 重读完成前按钮就不能再点。
   const actionData = useActionData<typeof action>();
@@ -150,6 +154,20 @@ export default function WorkerJobDetailPage() {
             <span className="text-foreground">{location}</span>
           </p>
         )}
+        {/* 质保期（#329）：抢单前就能看到该 Category 的质保天数；
+            N = 0 / 没有快照都按「无质保」整句显示（不拆标签 + 数值）。 */}
+        <p className="mt-1 text-sm text-muted-foreground">
+          {warrantyDays ? (
+            <>
+              {t(lang, "worker.jobDetail.warranty")}
+              <span className="ml-2 text-foreground tabular-nums">
+                {warrantyDays} {t(lang, "worker.jobDetail.warrantyDaysUnit")}
+              </span>
+            </>
+          ) : (
+            t(lang, "worker.jobDetail.noWarranty")
+          )}
+        </p>
       </Card>
       <section>
         <h3 className="text-base font-semibold">

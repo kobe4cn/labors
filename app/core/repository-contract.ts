@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
+import { controlChars } from "../test/malicious-inputs";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import type { NewLedgerEntry } from "./ledger";
 import {
@@ -135,6 +136,17 @@ export function repositoryContract(
       expect(await repo.getAssignment("missing")).toBeUndefined();
     });
 
+    // 路由 id 直接进仓库（#325）：含 NUL 等控制字符的 id 在 PG 那侧是
+    // invalid byte sequence 的 500，契约要求两个实现都按「不存在」返回
+    // undefined、不抛错——修复前 PG 侧这组会红。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getJob 与 getAssignment 都返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(repo.getJob(value)).resolves.toBeUndefined();
+        await expect(repo.getAssignment(value)).resolves.toBeUndefined();
+      },
+    );
+
     it("saveJob 带 category 快照（含 Price Guide）原样读回；updateJob 覆盖后快照仍在", async () => {
       const snapshot: CategorySnapshot = {
         categoryId: "plumbing",
@@ -183,6 +195,14 @@ export function repositoryContract(
     it("getCategory 查不存在的返回 undefined", async () => {
       expect(await repo.getCategory("missing")).toBeUndefined();
     });
+
+    // 同上（#325）：控制字符的 categoryId 不进数据库，直接当「不存在」。
+    it.each(controlChars)(
+      "非法形状的 categoryId（$label）：getCategory 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(repo.getCategory(value)).resolves.toBeUndefined();
+      },
+    );
 
     it("saveCategory 按 id 新增 / 覆盖：getCategory 原样读回，覆盖时 Price Guide 可清空", async () => {
       // 契约自建的行用 test- 前缀 + 随机 id：不覆盖预置，且 categories
@@ -468,6 +488,8 @@ export function repositoryContract(
             reason: { text: "Not clean enough", lang: "en" },
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+            // 打回时快照的完工照片 ref（#321）
+            evidencePhotoRefs: ["photo-1"],
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },
@@ -497,6 +519,9 @@ export function repositoryContract(
       }
       read.rejections[0].photoRefs.push("photo-mutated");
       read.rejections[1].reason.text = "被改掉的打回理由";
+      if (read.rejections[0].evidencePhotoRefs !== undefined) {
+        read.rejections[0].evidencePhotoRefs.push("photo-mutated");
+      }
       expect(await repo.getAssignment(claimed.id)).toEqual({
         ...rejected,
         rejections: [
@@ -504,6 +529,7 @@ export function repositoryContract(
             reason: { text: "Not clean enough", lang: "en" },
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+            evidencePhotoRefs: ["photo-1"],
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },

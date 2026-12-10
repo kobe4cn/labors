@@ -146,6 +146,10 @@ function copyAssignment(assignment: Assignment): Assignment {
       reason: { ...r.reason },
       photoRefs: [...r.photoRefs],
       rejectedAt: new Date(r.rejectedAt),
+      // 旧数据没有 evidencePhotoRefs 时也不多出这个键（#321）
+      ...(r.evidencePhotoRefs === undefined
+        ? {}
+        : { evidencePhotoRefs: [...r.evidencePhotoRefs] }),
     })),
     disputedAt:
       assignment.disputedAt === undefined

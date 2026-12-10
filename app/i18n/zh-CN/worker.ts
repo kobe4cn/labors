@@ -16,6 +16,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.grab": "抢单",
   "worker.jobDetail.taken": "已被抢走",
   "worker.jobDetail.backToList": "返回抢单",
+  // 质保期（#329）：抢单前显示 Category 快照的天数
+  "worker.jobDetail.warranty": "质保",
+  "worker.jobDetail.warrantyDaysUnit": "天",
+  "worker.jobDetail.noWarranty": "无质保",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
   "worker.assignment.backToJobs": "返回抢单",
@@ -45,6 +49,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.photo.tooLarge": "每张照片不超过 10 MB。",
   "worker.assignment.error.conflict": "当前状态不能再进行这个操作，请刷新页面。",
   "worker.assignment.error.intent": "未知的表单提交。",
+  // Acceptance 之后显示质保到期日（#329）
+  "worker.assignment.warrantyEndsAt": "质保到期日",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",
