@@ -327,6 +327,18 @@ const LEAK_STREET = "Smokeleak Street 4242";
 const LEAK_POSTCODE = "9876";
 
 /**
+ * 响应 / 返回值里是否出现特征地址。邮编只有 4 位数字，会偶然出现在 UUID
+ * （十六进制）、资源哈希或时间戳里，误报成泄露（#307 的门槛曾因此偶发失败）：
+ * 邮编只在前后都不是十六进制字符和连字符时才算命中。街道串足够独特，照旧子串比对。
+ */
+function containsLeakMarker(text: string): boolean {
+  return (
+    text.includes(LEAK_STREET)
+    || new RegExp(`(?<![0-9A-Fa-f-])${LEAK_POSTCODE}(?![0-9A-Fa-f-])`).test(text)
+  );
+}
+
+/**
  * 地址泄露检查（#203）：发布一单带特征街道 / 邮编的 Job，以另一个 Worker
  * 的会话请求全部已注册路由（HTML 与 .data 两种形式），断言响应里不含
  * 特征串；Grab 前后各查一遍。没有 DATABASE_URL 时跳过。
@@ -434,7 +446,7 @@ async function checkAddressLeak(port: number): Promise<void> {
       const text = JSON.stringify([viewed, openJobs]);
       check(
         label,
-        !text.includes(LEAK_STREET) && !text.includes(LEAK_POSTCODE),
+        !containsLeakMarker(text),
         "commandsFor 返回的 Job 里出现特征串：jobViewFor 的裁剪被绕过或失效（app/core/job-view.ts）",
       );
     }
@@ -446,7 +458,7 @@ async function checkAddressLeak(port: number): Promise<void> {
         const targets = path === "/" ? [path, "/_root.data"] : [path, `${path}.data`];
         for (const target of targets) {
           const res = await getUrl(port, target, { Cookie: session });
-          if (res.body.includes(LEAK_STREET) || res.body.includes(LEAK_POSTCODE)) {
+          if (containsLeakMarker(res.body)) {
             leakedAt = target;
             break outer;
           }
