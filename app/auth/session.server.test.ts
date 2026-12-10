@@ -323,6 +323,18 @@ describe("requireUser / requireRole / requireOperator / safeRedirectTo（#75）"
     ).resolves.toEqual(savedFinance);
   });
 
+  it("requireOperator 的权限参数类型只接受 \"finance\"：传 \"general\" 编译失败（#373）", async () => {
+    const { requireOperator } = await loadSessionServer();
+    // 纯类型用例：调用包在不会执行的函数里（未登录会产生未处理的
+    // rejection），靠 @ts-expect-error 保证 "general" 这一假档位不再被
+    // 接受——它等于不传，区分不出权限；拿掉类型收窄这条就红。
+    const typeOnly = (request: Request) => {
+      // @ts-expect-error "general" 等于不传，收窄后不再接受
+      requireOperator(request, "general");
+    };
+    expect(typeof typeOnly).toBe("function");
+  });
+
   it("safeRedirectTo 只放行站内路径，其余回落 /", async () => {
     const { safeRedirectTo } = await loadSessionServer();
 
