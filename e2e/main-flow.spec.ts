@@ -809,6 +809,56 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #395（票面验收 1）：Painting 配上 Price Guide 50–100 后，requester-1 的
+  // 发布页选中 Painting、价格输入 30 → 输入框下方实时显示建议区间与偏低
+  // 40% 提示；价格改回下限 50 → 偏低提示消失；换到没配区间的 Plumbing →
+  // 区间也不显示。确认步骤（验收 2）需要支付网关才能走到「仍按此价发布」，
+  // 生产构建没有网关、表单没有提交按钮，那条路径由组件渲染测试与浏览器
+  // 验收覆盖。
+  //
+  // 数据隔离（同 #337）：复用库模式不清 categories 表，开场把 Painting 重置
+  // 成预置（Price Guide NULL）再配上区间，收场（finally）恢复预置，不把
+  // 区间漏给下一轮运行。
+  test("发布页：Painting 配 Price Guide 后显示区间与偏低 40% 提示（#395）", async () => {
+    const requester = requesterPage!;
+    await repo.saveCategory({
+      ...painting,
+      priceGuide: { min: 5000, max: 10000 },
+    });
+    try {
+      await requester.goto("/requester/jobs/new");
+      const category = requester.getByLabel("Category");
+      await category.selectOption("painting");
+      const price = requester.getByLabel("Job price");
+
+      // 价格 30 对下限 50：区间 + 偏低 40%（(50-30)/50 四舍五入）。
+      await price.fill("30");
+      await expect(
+        requester.getByText("Suggested price range: NZ$50.00–NZ$100.00"),
+      ).toBeVisible();
+      await expect(
+        requester.getByText(/40% below the suggested minimum/),
+      ).toBeVisible();
+
+      // 价格改到下限 50：区间仍在、偏低提示消失。
+      await price.fill("50");
+      await expect(
+        requester.getByText("Suggested price range: NZ$50.00–NZ$100.00"),
+      ).toBeVisible();
+      await expect(
+        requester.getByText(/below the suggested minimum/),
+      ).toHaveCount(0);
+
+      // 换到没配区间的 Plumbing（预置 NULL）：区间也不显示。
+      await category.selectOption("plumbing");
+      await expect(
+        requester.getByText(/Suggested price range:/),
+      ).toHaveCount(0);
+    } finally {
+      await repo.saveCategory(painting);
+    }
+  });
+
   // #338：zh-CN 下 Plumbing 的中文名是「水暖」（#181 评审定的译名）。走真实
   // /lang action 切语言（support/lang），断言完切回英文，不把语言偏好漏给
   // 后面的步骤。
