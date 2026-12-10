@@ -578,7 +578,7 @@ describePg("seed（PostgreSQL）", () => {
     await pool.end();
   });
 
-  /** 断言 4 个种子账号都在，角色与手机号正确。 */
+  /** 断言全部种子账号都在，角色与手机号正确。 */
   async function expectAccountsSeeded(repo: PostgresRepository) {
     for (const account of ACCOUNTS) {
       const user = await repo.getUser(account.id);
@@ -600,7 +600,7 @@ describePg("seed（PostgreSQL）", () => {
     expect(result.rows[0].count).toBe("0");
   });
 
-  it("开发 / 测试环境下建出 4 个账号，重复执行幂等", async () => {
+  it("开发 / 测试环境下建出 5 个账号，重复执行幂等", async () => {
     const repo = new PostgresRepository(pool);
 
     await seed(repo);
@@ -610,7 +610,7 @@ describePg("seed（PostgreSQL）", () => {
     const result = await pool.query<{ count: string }>(
       "SELECT count(*) FROM users",
     );
-    expect(result.rows[0].count).toBe("4");
+    expect(result.rows[0].count).toBe(String(ACCOUNTS.length));
   });
 });
 
