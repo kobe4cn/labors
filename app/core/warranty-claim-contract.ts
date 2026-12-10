@@ -9,7 +9,7 @@ import { WarrantyClaimAlreadyOpenError } from "./warranty-claim";
 /**
  * WarrantyClaimStore 契约用例：同一套用例分别跑 InMemoryWarrantyClaimStore
  * （app/core/warranty-claim.test.ts）和 PostgresWarrantyClaimStore
- * （app/db/postgres-warranty-claim-store.test.ts），证明两个实现行为一致
+ * （app/db/postgres-repository.test.ts，PG 用例只能放这个文件，见 #129），证明两个实现行为一致
  * （#355，照 repositoryContract / photoStoreContract 的先例）。
  * 本文件不是测试文件（名字不带 .test.），由各实现的测试文件调用。
  */
