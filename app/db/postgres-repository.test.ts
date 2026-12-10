@@ -29,6 +29,12 @@ import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
+import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
+import {
+  createWarrantyClaims,
+  WarrantyClaimAlreadyOpenError,
+} from "../core/warranty-claim";
+import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { runMigrations } from "./migrate";
 import {
   closeServerRepository,
@@ -1384,5 +1390,167 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       requesterId: org.id,
       publishedBy: "requester-2",
     });
+  });
+});
+
+// WarrantyClaimStore 的 PostgreSQL 适配器（#355）：契约用例与
+// InMemoryWarrantyClaimStore（app/core/warranty-claim.test.ts）同一组，
+// 加真实库上的端到端与并发插入——partial unique index（迁移 0014）是
+// 「同一 Assignment 至多一张未结 Claim」并发下的最终防线。生产组装
+//（commandsFor 接入）在 #356，这里跑通 core + 适配器。
+const CLAIM_NOW = new Date("2026-12-08T08:00:00.000Z");
+
+function assert(condition: boolean): asserts condition {
+  if (!condition) {
+    throw new Error("assertion failed");
+  }
+}
+
+describePg("PostgresWarrantyClaimStore（#355）", () => {
+  let pool: Pool;
+  let store: PostgresWarrantyClaimStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresWarrantyClaimStore(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * 契约用例用固定的 assignment id 直接插 Claim
+   *（warranty-claim-contract.ts 的 newClaim），先把对应的 Assignment 行
+   * 备好满足外键；真实流程里 Assignment 一定先于 Claim 存在。
+   */
+  async function seedContractAssignments() {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       VALUES
+         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'accepted', $1),
+         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'accepted', $1)`,
+      [CLAIM_NOW],
+    );
+  }
+
+  warrantyClaimStoreContract("PostgresWarrantyClaimStore", async () => ({
+    store,
+    reset: seedContractAssignments,
+  }));
+
+  /** 用本节的池建 Marketplace；PG 预置 categories 由迁移 0007 写入。 */
+  function marketplace(clock: FakeClock): Marketplace {
+    return createMarketplace({
+      clock,
+      repo: new PostgresRepository(pool),
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+  }
+
+  async function acceptedAssignment(clock: FakeClock) {
+    const market = marketplace(clock);
+    const job = await market.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    });
+    const assignment = await market.grab("w1", job.id);
+    await market.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await market.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await market.accept("r1", assignment.id);
+    return { job, assignment };
+  }
+
+  it("端到端：accepted Assignment 上 raise → accept → submitRepair → confirm，状态、时间戳与中文正文原样落库", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const claims = createWarrantyClaims({
+      clock,
+      repo: new PostgresRepository(pool),
+      store,
+    });
+
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "水龙头又漏了／麻烦再看一下",
+      lang: "zh-CN",
+    });
+    clock.advance(60_000);
+    await claims.accept("w1", raised.id);
+    clock.advance(60_000);
+    await claims.submitRepair("w1", raised.id);
+    clock.advance(60_000);
+    await claims.confirm("r1", raised.id);
+
+    const closed = await store.get(raised.id);
+    expect(closed?.status).toBe("closed");
+    expect(closed?.description).toEqual({
+      text: "水龙头又漏了／麻烦再看一下",
+      lang: "zh-CN",
+    });
+    expect(closed?.raisedAt).toEqual(CLAIM_NOW);
+    expect(closed?.respondedAt).toEqual(new Date(CLAIM_NOW.getTime() + 60_000));
+    expect(closed?.repairSubmittedAt).toEqual(
+      new Date(CLAIM_NOW.getTime() + 120_000),
+    );
+    expect(closed?.closedAt).toEqual(new Date(CLAIM_NOW.getTime() + 180_000));
+    expect(await claims.listPending()).toEqual([]);
+  });
+
+  it("并发两次 raise（两个连接）：partial unique index 只放一张过，另一张转成业务错误，库里只有一张未结 Claim", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { job, assignment } = await acceptedAssignment(clock);
+
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const newClaim = {
+        assignmentId: assignment.id,
+        jobId: job.id,
+        requesterId: "r1",
+        workerId: "w1",
+        description: { text: "Leaking again", lang: "en" },
+        status: "open" as const,
+        raisedAt: CLAIM_NOW,
+      };
+      const results = await Promise.allSettled([
+        store.insert(newClaim),
+        storeB.insert(newClaim),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const failure = rejected[0];
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(WarrantyClaimAlreadyOpenError);
+      const saved = fulfilled[0];
+      assert(saved?.status === "fulfilled");
+      expect((await store.findOpenByAssignment(assignment.id))?.id).toBe(
+        saved.value.id,
+      );
+    } finally {
+      await poolB.end();
+    }
   });
 });

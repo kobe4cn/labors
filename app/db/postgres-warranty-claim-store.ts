@@ -1,0 +1,164 @@
+import { and, eq, inArray } from "drizzle-orm";
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import type { Pool } from "pg";
+
+import {
+  OPEN_WARRANTY_CLAIM_STATUSES,
+  WarrantyClaimAlreadyOpenError,
+  type NewWarrantyClaim,
+  type WarrantyClaim,
+  type WarrantyClaimStatus,
+  type WarrantyClaimStore,
+  type WarrantyClaimUpdate,
+} from "../core/warranty-claim";
+import { isPlausibleId } from "../core/ids";
+import * as schema from "./schema";
+import { isUniqueViolationOn } from "./postgres-repository";
+
+/**
+ * WarrantyClaimStore 的 PostgreSQL 适配器（ADR 0005：Drizzle 只出现在
+ * app/db/）。行为对齐 InMemoryWarrantyClaimStore：listByStatuses 按 seq
+ * （插入顺序）返回；条件更新按返回行数判断成败（#325 先例：形状不对的
+ * id 不碰数据库，含 NUL 的 id 会让 PG 抛 500）。「同一 Assignment 至多
+ * 一张未结 Claim」的并发最终防线是迁移 0014 的 partial unique index，
+ * 插入撞 23505 转成与内存实现相同的业务错误。
+ */
+
+type Db = NodePgDatabase<typeof schema>;
+type WarrantyClaimRow = typeof schema.warrantyClaims.$inferSelect;
+
+function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
+  // 可空时间列 NULL 表示没有该时间戳，读回时不带该键（对齐内存实现，
+  // 写法同 postgres-repository.ts 的 checkedInAt）。
+  const claim: WarrantyClaim = {
+    id: row.id,
+    assignmentId: row.assignmentId,
+    jobId: row.jobId,
+    requesterId: row.requesterId,
+    workerId: row.workerId,
+    // description 是 jsonb（LocalizedText），里面没有 Date，不需要转回。
+    description: row.description,
+    status: row.status,
+    raisedAt: row.raisedAt,
+  };
+  if (row.respondedAt !== null) claim.respondedAt = row.respondedAt;
+  if (row.repairSubmittedAt !== null) {
+    claim.repairSubmittedAt = row.repairSubmittedAt;
+  }
+  if (row.closedAt !== null) claim.closedAt = row.closedAt;
+  return claim;
+}
+
+/** 只写本次流转提供的列；其余列不可变（见 WarrantyClaimUpdate）。 */
+function columnsOf(update: WarrantyClaimUpdate) {
+  const columns: Partial<typeof schema.warrantyClaims.$inferInsert> = {
+    status: update.status,
+  };
+  if (update.respondedAt !== undefined) {
+    columns.respondedAt = update.respondedAt;
+  }
+  if (update.repairSubmittedAt !== undefined) {
+    columns.repairSubmittedAt = update.repairSubmittedAt;
+  }
+  if (update.closedAt !== undefined) {
+    columns.closedAt = update.closedAt;
+  }
+  return columns;
+}
+
+export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
+  private readonly db: Db;
+
+  constructor(pool: Pool) {
+    this.db = drizzle(pool, { schema });
+  }
+
+  async insert(claim: NewWarrantyClaim): Promise<WarrantyClaim> {
+    try {
+      const rows = await this.db
+        .insert(schema.warrantyClaims)
+        .values({
+          id: crypto.randomUUID(),
+          assignmentId: claim.assignmentId,
+          jobId: claim.jobId,
+          requesterId: claim.requesterId,
+          workerId: claim.workerId,
+          description: claim.description,
+          status: claim.status,
+          raisedAt: claim.raisedAt,
+          respondedAt: claim.respondedAt,
+          repairSubmittedAt: claim.repairSubmittedAt,
+          closedAt: claim.closedAt,
+        })
+        .returning();
+      return claimFromRow(rows[0]);
+    } catch (error) {
+      // 并发下两张未结 Claim 同时插入：partial unique index 只放一张过
+      if (isUniqueViolationOn(error, "warranty_claims_one_open_per_assignment")) {
+        throw new WarrantyClaimAlreadyOpenError(claim.assignmentId);
+      }
+      throw error;
+    }
+  }
+
+  async get(id: string): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(id)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyClaims)
+      .where(eq(schema.warrantyClaims.id, id));
+    return rows[0] === undefined ? undefined : claimFromRow(rows[0]);
+  }
+
+  async transition(
+    id: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(id) || expected.length === 0) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyClaims)
+      .set(columnsOf(update))
+      .where(
+        and(
+          eq(schema.warrantyClaims.id, id),
+          // 前置状态条件防并发覆盖（ABA 见端口注释）
+          inArray(schema.warrantyClaims.status, [...expected]),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : claimFromRow(rows[0]);
+  }
+
+  async findOpenByAssignment(
+    assignmentId: string,
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyClaims)
+      .where(
+        and(
+          eq(schema.warrantyClaims.assignmentId, assignmentId),
+          inArray(
+            schema.warrantyClaims.status,
+            [...OPEN_WARRANTY_CLAIM_STATUSES],
+          ),
+        ),
+      )
+      .orderBy(schema.warrantyClaims.seq);
+    return rows[0] === undefined ? undefined : claimFromRow(rows[0]);
+  }
+
+  async listByStatuses(
+    statuses: readonly WarrantyClaimStatus[],
+  ): Promise<WarrantyClaim[]> {
+    if (statuses.length === 0) return [];
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyClaims)
+      .where(inArray(schema.warrantyClaims.status, [...statuses]))
+      .orderBy(schema.warrantyClaims.seq);
+    return rows.map(claimFromRow);
+  }
+}
