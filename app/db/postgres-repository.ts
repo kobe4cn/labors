@@ -993,6 +993,20 @@ export class PostgresRepository implements Repository {
     fn: () => Promise<T>,
   ): Promise<T> {
     const client = await this.pool.connect();
+    // 借出的连接没有池的 idle error 监听（pg-pool 借出时会把挂在自己
+    // 身上的摘掉）：借出期间被服务端断开（数据库重启、网络闪断）而
+    // 这里不挂监听，就是未处理的 'error' 事件，整个 react-router-serve
+    // 进程直接退出（#373）。挂上监听只记一行日志：正在 await 的查询
+    // 照常 reject、走下面的回滚路径；文案中性、不打印错误对象或
+    // 连接串（连接串含密码，同 #210）。
+    const onClientError = (err: Error & { code?: string }) => {
+      const suffix =
+        typeof err.code === "string" && err.code !== ""
+          ? `（code: ${err.code}）`
+          : "";
+      console.error(`[db] exclusive 锁连接出错：${err.message}${suffix}`);
+    };
+    client.on("error", onClientError);
     // BEGIN / ROLLBACK 能正常收尾才算连接可用；否则带错误释放，
     // 让池报废这条连接，不把坏连接还给下一个借用人。
     let connectionUsable = false;
@@ -1018,6 +1032,8 @@ export class PostgresRepository implements Repository {
         throw error;
       }
     } finally {
+      // 归还前摘掉监听：回池后再出错归池级的 error 处理（#210），不重复记。
+      client.off("error", onClientError);
       client.release(
         connectionUsable ? undefined : new Error("exclusive 的锁连接已失效"),
       );
