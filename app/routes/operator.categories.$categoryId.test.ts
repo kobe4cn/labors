@@ -1,7 +1,8 @@
 // /operator/categories/:categoryId 的 loader / action 契约（#180）：编辑
 // Category 参数。general / finance Operator 都能保存，302 回列表且
 // getCategory 读回新值；保存前已有 Job 的 category 快照不变（快照由发布
-// 时写入，之后参数怎么改都不影响）；Worker / Requester 403、跨站 POST
+// 时写入，之后参数怎么改都不影响）；未登录 302 到登录页、Worker /
+// Requester 403（页面与 .data 请求都挡，#339）、跨站 POST
 // 403、不存在的 id 404 且不写库；非法参数 400、错误落在对应字段、库里
 // 不变（含非法 evidenceType——应用层先挡，不落到 CHECK 约束的 23514，
 // #180 评论）。恶意输入矩阵在 app/operator/category-form.test.ts，这里
@@ -55,9 +56,11 @@ async function loadRoute() {
 function loaderArgs(
   categoryId: string,
   headers: Record<string, string> = {},
+  // .data 请求的 URL 是 <pathname>.data（#339），params 不变。
+  url = `http://x/operator/categories/${categoryId}`,
 ): Route.LoaderArgs {
   return {
-    request: new Request(`http://x/operator/categories/${categoryId}`, {
+    request: new Request(url, {
       headers,
     }),
     params: { categoryId },
@@ -673,5 +676,72 @@ describe("/operator/categories/:categoryId loader", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("未登录：302 到 /login?redirectTo=%2Foperator%2Fcategories%2Fplumbing", async () => {
+    const { route } = await loadRoute();
+
+    const caught = await catchThrown(() => route.loader(loaderArgs("plumbing")));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fcategories%2Fplumbing",
+    );
+  });
+
+  it("Requester 登录：403", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("plumbing", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("finance Operator：同样放行（Category 配置不区分权限）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "finance");
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", { Cookie: cookie }),
+    )) as { id: string; values: Record<string, string> };
+
+    expect(data.id).toBe("plumbing");
+    expect(data.values.callOutFee).toBe("80.00");
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
+  it("Worker / Requester 用 .data 请求：同样 403", async () => {
+    const { route, commitLogin } = await loadRoute();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const caught = await catchThrown(() =>
+        route.loader(
+          loaderArgs("plumbing", { Cookie: cookie }, "http://x/operator/categories/plumbing.data"),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
   });
 });
