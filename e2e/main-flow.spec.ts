@@ -106,7 +106,7 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Enter a job price of NZ$1,000,000 or less."),
     ).toBeVisible();
-    expect(await page.getByText("NZ$1,000,000.01").count()).toBe(0);
+    await expect(page.getByText("NZ$1,000,000.01")).toHaveCount(0);
 
     // 改成恰好等于上限：提示消失，汇总卡照常显示。
     await price.fill("1000000");
