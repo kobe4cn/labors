@@ -9,6 +9,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { repo } from "./support/db";
+import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import { publishE2eJob } from "./support/flow";
 
@@ -119,24 +120,8 @@ test.describe.serial("主链路", () => {
     await login(page, WORKER_PHONE, "/");
     // error-pages.spec.ts 按字母序先跑，把 worker-1 的 users.lang 设成了
     // zh-CN；本票断言的是英文 403 文案，先走真实的 /lang action 切回英文
-    //（原生表单提交，写法同 error-pages.spec.ts）。
-    await page.evaluate(() => {
-      const form = document.createElement("form");
-      form.method = "post";
-      form.action = "/lang";
-      for (const [name, value] of Object.entries({
-        lang: "en",
-        redirectTo: "/",
-      })) {
-        const input = document.createElement("input");
-        input.type = "hidden";
-        input.name = name;
-        input.value = value;
-        form.appendChild(input);
-      }
-      document.body.appendChild(form);
-      form.submit();
-    });
+    //（support/lang 的原生表单提交）。
+    await switchLang(page, "en");
     await expect(page.getByText("Language", { exact: true })).toBeVisible();
 
     const response = await page.goto("/requester/jobs");
