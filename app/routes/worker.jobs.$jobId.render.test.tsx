@@ -82,6 +82,16 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(html.match(/<form[^>]*method="post"/)).toBeTruthy();
   });
 
+  it("主操作在底部固定操作栏（MASTER.md 第 5 节）：页面撑满内容区，操作栏贴底", () => {
+    const html = renderDetail(DETAIL);
+
+    // 短内容时也要贴底：根容器 min-h-full 撑满外壳滚动容器，mt-auto 把
+    // sticky bottom-0 的操作栏推到内容区底部（写法同 requester 渲染测试
+    // 断言 hidden md:block 一类布局契约）。
+    expect(html).toContain("min-h-full");
+    expect(html).toContain("sticky bottom-0");
+  });
+
   it("已被抢走（taken）：按钮原位变禁用的「已被抢走」，无 form", () => {
     const html = renderDetail({ ...DETAIL, taken: true, status: "grabbed" });
 

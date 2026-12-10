@@ -96,7 +96,9 @@ export default function WorkerJobDetailPage() {
     .join(", ");
 
   return (
-    <div className="flex flex-col gap-4">
+    // min-h-full：内容不足一屏时也撑满外壳的滚动容器，mt-auto 才能把
+    // 底部操作栏推到贴底（MASTER.md 第 5 节「底部固定操作栏」）。
+    <div className="flex min-h-full flex-col gap-4">
       {/* 顶部：到手金额 + 状态（Job 价格即 Worker 到手金额，ADR 0004）。 */}
       <div className="flex items-start justify-between gap-3">
         <div>
