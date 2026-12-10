@@ -33,6 +33,7 @@ import { getLang } from "../i18n/lang.server";
 import { parseNzdToCents } from "../i18n/money";
 import {
   parsePublishForm,
+  readPublishFormValues,
   type PublishErrorCode,
   type PublishField,
 } from "../requester/publish-form";
@@ -95,33 +96,12 @@ export async function action({ request }: Route.ActionArgs) {
     const errors: Partial<Record<PublishField, PublishJobRejectedCode>> = {
       [error.field]: error.code,
     };
+    // 回填值与 parsePublishForm 共用同一份取值逻辑（PR #262 评审后续项）。
     return data(
-      { errors, values: rawFormValues(form) },
+      { errors, values: readPublishFormValues(form) },
       { status: 400 },
     );
   }
-}
-
-/**
- * 解析成功但 Core 拒绝时，从同一份表单取回填值：字符串原样返回、非字符串
- * 记空串（与 parsePublishForm 的 values 同一做法，#225）。
- */
-function rawFormValues(form: FormData): Record<PublishField, string> {
-  const values: Record<PublishField, string> = {
-    title: "",
-    description: "",
-    price: "",
-    date: "",
-    start: "",
-    end: "",
-  };
-  for (const name of Object.keys(values) as PublishField[]) {
-    const raw = form.get(name);
-    if (typeof raw === "string") {
-      values[name] = raw;
-    }
-  }
-  return values;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {

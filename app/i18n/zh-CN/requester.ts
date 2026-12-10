@@ -38,6 +38,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "在线支付功能尚未上线，上线后即可在这里发布带付款的工单。",
   "requester.postJob.error.required": "请填写这一项。",
   "requester.postJob.error.invalidPrice": "请输入有效金额，如 150 或 150.50。",
+  // 表单长度上限与价格 0 的字段错误（#170）；不回显用户输入。
+  "requester.postJob.error.tooLong": "内容太长了。",
+  "requester.postJob.error.priceNotPositive": "工单价格必须大于 NZ$0。",
   "requester.postJob.error.priceTooHigh": "工单价格不能超过 NZ$1,000,000。",
   "requester.postJob.error.invalidCharacters": "这一项不能包含控制字符。",
   "requester.postJob.error.invalidDate": "请输入有效日期（YYYY-MM-DD）。",
