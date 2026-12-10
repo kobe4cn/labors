@@ -221,11 +221,29 @@ export function shouldRevalidate({
   return defaultShouldRevalidate;
 }
 
+const LOCATION_FIELDS = [
+  "location.lat",
+  "location.lng",
+  "location.accuracyM",
+  "location.capturedAt",
+] as const;
+
+/** 把四个隐藏定位字段清成空串（解析模块视同未提供）。 */
+function clearLocationFields(form: HTMLFormElement) {
+  for (const name of LOCATION_FIELDS) {
+    const field = form.elements.namedItem(name);
+    if (field instanceof HTMLInputElement) {
+      field.value = "";
+    }
+  }
+}
+
 /**
  * 提交前在浏览器采集定位（#320 验收 2）：只有 getCurrentPosition 成功
  * 回调里才把 location.* 写进隐藏字段再提交；拿不到（拒绝、失败、浏览器
  * 不支持）时不写、照常提交（#40 人工确认：视为「未提供定位」）。隐藏
- * 字段不预填默认值。采集期间禁用提交按钮，防双击。
+ * 字段不预填默认值，每次采集前先清空（防 400 重交带上次的旧坐标）。
+ * 采集期间禁用提交按钮，防双击。
  *
  * 采集完用 requestSubmit 重发：它同样会走本组件的 onSubmit——没有标记的
  * 话会再次 preventDefault、再次采集，死循环卡在「采集中」。resubmitRef
@@ -254,6 +272,9 @@ function GeoLocatingForm({
     event.preventDefault();
     // currentTarget 在异步回调里会失效，先同步取住表单元素。
     const form = event.currentTarget;
+    // 每次采集前清空上一次写入的定位：400 打回后重交时如果这次拿不到
+    // 定位，不能把上次的旧坐标一起提交。
+    clearLocationFields(form);
     const geolocation = navigator.geolocation;
     if (geolocation === undefined) {
       resubmitRef.current = true;

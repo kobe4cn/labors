@@ -524,6 +524,93 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // 400 后重交不带旧定位（#320 验收 2，review 意见 1）：同一个完工表单
+  // 第一次采集成功、因说明只有空白被打回 400；第二次采集失败时，隐藏的
+  // location.* 必须是空串，不能沿用上一次的坐标。新开一个同 context 的
+  // 页面（共享 worker-1 登录态），用 init script 替换 geolocation：第 1 次
+  // 成功、之后都失败。
+  test("Worker 完工表单 400 后重交、定位失败时不带上次的旧坐标（#320）", async () => {
+    const page = await workerPage!.context().newPage();
+    try {
+      await page.addInitScript(() => {
+        // Playwright 拿不到带文件的 multipart 请求体（postDataBuffer 为
+        // null），所以在页面里包一层 fetch，记下每次提交的 location.lat。
+        const seen: (string | null)[] = [];
+        (window as unknown as { __locationLats: typeof seen }).__locationLats =
+          seen;
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          // React Router 提交时传的是带 FormData 请求体的 Request。
+          if (input instanceof Request && input.method === "POST") {
+            const lat = (await input.clone().formData()).get("location.lat");
+            seen.push(typeof lat === "string" ? lat : null);
+          }
+          return originalFetch(input, init);
+        };
+        let calls = 0;
+        const stub = {
+          getCurrentPosition(
+            success: PositionCallback,
+            error?: PositionErrorCallback | null,
+          ) {
+            calls += 1;
+            const call = calls;
+            // 真实 API 总是异步回调；同步回调里 requestSubmit 会被忽略。
+            setTimeout(() => {
+              if (call === 1) {
+                success({
+                  coords: { latitude: -36.85, longitude: 174.76, accuracy: 12 },
+                  timestamp: Date.now(),
+                } as GeolocationPosition);
+              } else {
+                error?.({ code: 1, message: "denied" } as GeolocationPositionError);
+              }
+            }, 0);
+          },
+        };
+        Object.defineProperty(Navigator.prototype, "geolocation", {
+          configurable: true,
+          get: () => stub,
+        });
+      });
+
+      const staleJob = await publishE2eJob("requester-1", "E2E stale location job");
+      const staleAssignment = await grabAndCheckIn("worker-1", staleJob.id);
+      await page.goto(`/worker/assignments/${staleAssignment.id}`);
+
+      const submittedLats = () =>
+        page.evaluate(
+          () =>
+            (window as unknown as { __locationLats: (string | null)[] })
+              .__locationLats,
+        );
+
+      // 1. 定位成功 + 说明只有空白 → 400 字段错误；这次提交带了 lat。
+      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page.locator('textarea[name="note"]').fill("   ");
+      await page.getByRole("button", { name: "Submit evidence" }).click();
+      await expect(page.getByText("Please describe the work done.")).toBeVisible();
+      await expect.poll(submittedLats).toEqual(["-36.85"]);
+
+      // 2. 改好说明重交，这次定位失败 → location.lat 是空串，照常提交成功。
+      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page
+        .locator('textarea[name="note"]')
+        .fill("Fixed the tap after the first try.");
+      await page.getByRole("button", { name: "Submit evidence" }).click();
+      await expect.poll(submittedLats).toHaveLength(2);
+      expect(await submittedLats()).toEqual(["-36.85", ""]);
+      await expect(
+        page.getByRole("button", { name: "Submit evidence" }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByText("Fixed the tap after the first try."),
+      ).toBeVisible();
+    } finally {
+      await page.close();
+    }
+  });
+
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
   // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
