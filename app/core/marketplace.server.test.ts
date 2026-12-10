@@ -2,21 +2,44 @@
 // 以及红线行为——生产环境的支付网关是惰性的（#235，#49 人的决定 A1）：
 // 组装成功（grab 等不动钱的命令在生产可用），但 charge / payout 一旦被
 // 调用就抛「支付网关尚未接入」（真实支付未接，静默回退到 fake 会把
-// 动钱的路径跑在假网关上）。
+// 动钱的路径跑在假网关上）。#356：Warranty Claim 的服务端组装（store
+// 单例、超时规则注入 dueRules、getServerWarrantyClaims）也在这层测。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InMemoryRepository } from "./fakes";
+import type { WarrantyClaimStore } from "./warranty-claim";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   production: false,
+  poolCalls: 0,
+  stores: [] as WarrantyClaimStore[],
 }));
 
 vi.mock("../db/repository.server", async () => {
   const { InMemoryRepository } = await import("./fakes");
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    // 计数用于断言懒加载：import 模块不能建池（构建期静态执行的约束）。
+    getServerPool: () => {
+      state.poolCalls += 1;
+      return { end: async () => {} } as unknown as import("pg").Pool;
+    },
     closeServerRepository: async () => {},
+  };
+});
+
+// Postgres 版 store 换成内存实现：不用连库就能断言组装与超时接线；
+// 构造时登记实例，测试里好拿到门面内部共享的那个单例。
+vi.mock("../db/postgres-warranty-claim-store", async () => {
+  const { InMemoryWarrantyClaimStore } = await import("./warranty-claim");
+  return {
+    PostgresWarrantyClaimStore: class extends InMemoryWarrantyClaimStore {
+      constructor() {
+        super();
+        state.stores.push(this);
+      }
+    },
   };
 });
 
@@ -32,6 +55,8 @@ vi.mock("../env.server", async () => ({
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.production = false;
+  state.poolCalls = 0;
+  state.stores = [];
   vi.resetModules();
 });
 
@@ -147,5 +172,52 @@ describe("isPaymentGatewayAvailable（打回 3：支付入口的开关）", () =
     expect(isPaymentGatewayAvailable()).toBe(true);
     state.production = true;
     expect(isPaymentGatewayAvailable()).toBe(false);
+  });
+});
+
+describe("Warranty Claim 的服务端组装（#356）", () => {
+  it("懒加载：import 模块不建池；getServerWarrantyClaims() 同一进程复用单例", async () => {
+    const mod = await import("./marketplace.server");
+
+    // 路由模块在 npm run build 时会被静态执行：顶层组装不能建池。
+    expect(state.poolCalls).toBe(0);
+
+    const claims = mod.getServerWarrantyClaims();
+    expect(state.poolCalls).toBe(1);
+    expect(mod.getServerWarrantyClaims()).toBe(claims);
+    // 同理 getServerMarketplace 也复用单例（且与 claims 共享同一个池）。
+    expect(mod.getServerMarketplace()).toBe(mod.getServerMarketplace());
+    expect(state.poolCalls).toBe(1);
+  });
+
+  it("生产的 dueRules 注入了超时规则：advanceToNow 把满 5 个工作日的 open Claim 标成 timedOut", async () => {
+    const { getServerMarketplace, getServerWarrantyClaims } = await import(
+      "./marketplace.server"
+    );
+    const marketplace = getServerMarketplace();
+    const claims = getServerWarrantyClaims();
+
+    // 直接往 store 放一张 14 天前（≥ 5 个工作日）提出的 open Claim，
+    // 只验证 dueRules 接线，不经过 raise 的质保校验。
+    const store = state.stores.at(-1);
+    if (store === undefined) {
+      throw new Error("组装后应已创建 WarrantyClaimStore 单例");
+    }
+    const aged = await store.insert({
+      assignmentId: "assignment-1",
+      jobId: "job-1",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Tap is leaking.", lang: "en" },
+      status: "open",
+      raisedAt: new Date(Date.now() - 14 * 24 * 3600_000),
+    });
+
+    await marketplace.advanceToNow();
+
+    expect((await store.get(aged.id))?.status).toBe("timedOut");
+    // 门面与 dueRule 共享同一个 store 单例：timedOut 的 Claim 进了
+    // claims 的待处理列表（留给 #331 / #332 的 Operator 处理）。
+    expect(await claims.listPending()).toHaveLength(1);
   });
 });
