@@ -9,11 +9,24 @@ import { describe, expect, it } from "vitest";
 import RequesterNewJobPage from "./requester.jobs.new";
 import type { Lang } from "../i18n";
 
-// 与 requester.jobs.new.tsx loader 下发的结构一致。
+// 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
+// id / 界面语言名称 / Service Fee 费率；这里只放断言用到的两项）。
 const LOADER_DATA = {
   lang: "en" as Lang,
   paymentsAvailable: true,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
+  categories: [
+    {
+      id: "delivery",
+      name: "Delivery / pickup",
+      serviceFeeRate: { bps: 500, fixed: 30 },
+    },
+    {
+      id: "plumbing",
+      name: "Plumbing",
+      serviceFeeRate: { bps: 500, fixed: 30 },
+    },
+  ],
 };
 
 function renderNewJob(
@@ -131,5 +144,67 @@ describe("/requester/jobs/new 渲染：客户端价格边界提示", () => {
     });
 
     expect(html).toContain("NZ$1,000,000.00");
+  });
+});
+
+// #305：Category 选择器（loader 下发的启用项 + 空 placeholder）与按所选
+// 费率算的合计卡。静态渲染经 actionData 的 values 预选（useState 初值取
+// values.categoryId），选项改动后的联动由浏览器验收覆盖。
+describe("/requester/jobs/new 渲染：Category 选择器与合计卡（#305）", () => {
+  it("下拉首项是空值 placeholder，选项按 loader 下发顺序渲染", () => {
+    const html = renderNewJob(true);
+    // 只看 select 这一段，避免别处的文案干扰。
+    const select = html.slice(
+      html.indexOf("<select"),
+      html.indexOf("</select>"),
+    );
+
+    // 首项是空值 placeholder（静态渲染时它选中，React 会带 selected 属性，
+    // 用正则吸收）。
+    expect(select).toMatch(
+      /^<select[^>]*name="categoryId"[^>]*><option value=""[^>]*>Select a category<\/option>/,
+    );
+    expect(select).toContain(
+      '<option value="delivery">Delivery / pickup</option>',
+    );
+    expect(select).toContain('<option value="plumbing">Plumbing</option>');
+  });
+
+  it("经 400 回填预选 plumbing + 价格 150：合计卡 Service Fee NZ$7.80、合计 NZ$157.80", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "plumbing", price: "150" },
+    });
+
+    // 预置费率 5% + $0.30：15000 → 750 + 30 = 780（#8 的决定）。
+    expect(html).toContain("NZ$7.80");
+    expect(html).toContain("NZ$157.80");
+  });
+
+  it("没选 Category 时价格 150：Service Fee 与合计都回落 NZ$0.00 / 按原价", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { price: "150" },
+    });
+
+    expect(html).toContain("NZ$0.00");
+  });
+
+  it("errors.categoryId = required：Category 字段下显示 category.error.required 文案", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { categoryId: "required" },
+      values: { categoryId: "" },
+    });
+
+    expect(html).toContain("Choose a category.");
+  });
+
+  it("errors.categoryId = categoryUnavailable：显示 requester.postJob.error.categoryUnavailable 文案", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { categoryId: "categoryUnavailable" },
+      values: { categoryId: "plumbing" },
+    });
+
+    expect(html).toContain("Please choose an available category.");
   });
 });
