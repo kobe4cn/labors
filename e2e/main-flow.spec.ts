@@ -8,10 +8,9 @@
 // Worker 侧（#235）：可抢列表 → 详情抢单 → Assignment 详情 → 列表消失 →
 // worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
-// Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；Acceptance /
-// 打回 / Payout 页面还没做），在 Requester 详情页断言状态推进：第一张 Job
-// （worker-1 在 UI 上抢的那张）走到 Accepted，第二张跑打回 → Dispute；对应
-// UI 步骤仍是 test.fixme（标各自归属的子票）。
+// Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
+// Requester 端的确认验收也走 UI）。仍在夹具推进、UI 步骤留 test.fixme 的：
+// 打回与 Payout（标各自归属的子票）。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -19,7 +18,6 @@ import { repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import {
-  acceptAssignment,
   checkIn,
   grab,
   grabAndCheckIn,
@@ -808,7 +806,8 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  test("第一张 Job：夹具代 worker-1 推进，详情页状态逐步到 Accepted", async () => {
+  // #239：Requester 在详情页点 UI 确认验收（原夹具 accept 的位置）。
+  test("第一张 Job：worker-1 夹具推进到待验收，Requester 点 UI 确认验收（#239）", async () => {
     const page = requesterPage!;
     // 抢单已在 worker-1 的 UI 用例里做过（#235），这里接着那张 Assignment。
     await expectJobStatus(page, jobId, "Grabbed");
@@ -819,8 +818,47 @@ test.describe.serial("主链路", () => {
     await submitEvidence("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Evidence submitted");
 
-    await acceptAssignment("requester-1", assignmentId);
-    await expectJobStatus(page, jobId, "Accepted");
+    // 待验收：详情页出现验收区——开工前 / 完工后照片（夹具不带定位，
+    // 水印按 #49 决定 4 对 Requester 显示「Location not provided」）与
+    // 完工说明原文。
+    await expect(
+      page.getByRole("heading", { name: "Before start" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "After completion" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("All done, photos attached."),
+    ).toBeVisible();
+    await expect(page.getByText("Location not provided").first()).toBeVisible();
+
+    // 二次确认弹窗写明将向 Worker 支付的金额：第一张 Job 价格
+    // NZ$120.00、无 Variation（ADR 0004：不扣 Retention、不与 Service Fee
+    // 合并展示）。
+    await page
+      .getByRole("button", { name: "Confirm acceptance" })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByText("The worker will receive NZ$120.00"),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: "Confirm", exact: true }).click();
+
+    // 确认后状态到 Accepted，验收区与「确认验收」按钮整块消失。断言留在
+    // 本页用 web-first 等待（POST + 重验证由路由自己完成）：这里 goto 会
+    // 抢在提交 fetch 发出前打断路由导航，POST 被浏览器取消、状态不推进。
+    await expect(
+      page.getByRole("heading", { level: 1 }).getByText("Accepted", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "After completion" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toHaveCount(0);
   });
 
   // 我的工单列表（#300）：验收后这张单挪到「已完成」，「进行中」不再有
@@ -855,8 +893,6 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Warranty ends")).toBeVisible();
     await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
   });
-
-  test.fixme("Requester 在详情页确认验收（#239）", async () => {});
 
   test("第二张 Job：打回 → 重交 → 第二次打回进入 Dispute", async () => {
     const page = requesterPage!;
