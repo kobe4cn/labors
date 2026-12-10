@@ -649,6 +649,34 @@ export class PostgresRepository implements Repository {
     return organizationFromRow(rows[0]);
   }
 
+  async createOrganizationWithAdmin(
+    org: Omit<Organization, "id">,
+    adminUserId: string,
+  ): Promise<Organization> {
+    // 单事务（#247，ADR 0005）：组织和 admin 成员要么都写入、要么都
+    // 不写；成员插入失败（如 PG 拒绝 text 里的 NUL）时回滚组织行，
+    // 不留下没有管理员的孤儿组织。写法照 removeOrganizationMember。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .insert(schema.organizations)
+        .values({
+          id: crypto.randomUUID(),
+          name: org.name,
+          nzbn: org.nzbn,
+          gstNumber: org.gstNumber ?? null,
+          createdAt: org.createdAt,
+        })
+        .returning();
+      const saved = organizationFromRow(rows[0]);
+      await tx.insert(schema.organizationMembers).values({
+        orgId: saved.id,
+        userId: adminUserId,
+        role: "admin",
+      });
+      return saved;
+    });
+  }
+
   async getOrganization(id: string): Promise<Organization | undefined> {
     const rows = await this.db
       .select()

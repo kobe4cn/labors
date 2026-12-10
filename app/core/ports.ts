@@ -487,6 +487,15 @@ export interface Repository {
   createOrganization(org: Omit<Organization, "id">): Promise<Organization>;
   getOrganization(id: string): Promise<Organization | undefined>;
   /**
+   * 单事务建组织并把 adminUserId 加为 admin 成员（#247，ADR 0005）：
+   * 组织和成员要么都写入、要么都不写，第二步失败不会留下没有管理员
+   * 的孤儿组织。注册（register）只走这一条路。
+   */
+  createOrganizationWithAdmin(
+    org: Omit<Organization, "id">,
+    adminUserId: string,
+  ): Promise<Organization>;
+  /**
    * 加入 Member：该用户已是成员（含并发撞 (org_id, user_id) 唯一
    * 约束）时抛 OrganizationMemberExistsError。
    */
