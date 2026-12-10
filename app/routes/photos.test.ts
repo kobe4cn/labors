@@ -1,12 +1,37 @@
+// /photos/:ref 的 loader 契约（#79 权限，#236 决定 B1）：照片按当事人
+// 授权——要求登录，且只有引用该 ref 的 Assignment（beforePhotoRef 或
+// evidence.photoRefs）的本单 Worker、本单 Requester、Operator 能读。
+// 未登录 302 到 /login；别的用户、未被任何 Assignment 引用的 ref、非法
+// ref 都是同一个 404（不区分「无权」和「不存在」）；打回记录里的
+// photoRefs 不在放行范围。repository.server 换成内存 fake + commitLogin
+// 的写法同 app/routes/requester.jobs.$jobId.test.ts。
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/photos";
 
-import { loader } from "./photos";
-import { closeServerPhotoStore, getServerPhotoStore } from "../photos/photo-store.server";
+import { InMemoryRepository } from "../core/fakes";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
 
 // env 设置同 photo-store.server.test.ts：5 个变量都 stub 成非 undefined，
 // S3_* 设成 ""（空字符串按「没配」算），PHOTO_DIR 指向临时目录。
@@ -23,77 +48,387 @@ async function stubDiskEnv(): Promise<string> {
   return photoDir;
 }
 
-function loadPhoto(ref: string): Route.LoaderArgs {
+/**
+ * resetModules 后重取路由与依赖：会话存储、照片存储的单例都随之换新，
+ * 测试之间互不串（写法同 app/routes/requester.jobs.$jobId.test.ts）。
+ */
+async function loadRoutes() {
+  vi.resetModules();
+  const photos = await import("./photos");
+  const { commitLogin } = await import("../auth/session.server");
+  const photoStore = await import("../photos/photo-store.server");
   return {
-    request: new Request(`http://x/photos/${ref}`),
+    loader: photos.loader,
+    commitLogin,
+    getServerPhotoStore: photoStore.getServerPhotoStore,
+    closeServerPhotoStore: photoStore.closeServerPhotoStore,
+  };
+}
+
+type Routes = Awaited<ReturnType<typeof loadRoutes>>;
+
+let routes: Routes | undefined;
+
+function loadPhoto(ref: string, cookie?: string): Route.LoaderArgs {
+  return {
+    request: new Request(`http://x/photos/${encodeURIComponent(ref)}`, {
+      headers: cookie === undefined ? {} : { Cookie: cookie },
+    }),
     params: { ref },
     context: {},
   } as Route.LoaderArgs;
 }
 
 /** loader 对 404 的表达是 throw data(null, { status: 404 })，捕获后看 init.status。 */
-async function catchStatus(ref: string): Promise<number | undefined> {
+async function catchStatus(
+  used: Routes,
+  ref: string,
+  cookie?: string,
+): Promise<number | undefined> {
   let caught: unknown;
   try {
-    await loader(loadPhoto(ref));
+    await used.loader(loadPhoto(ref, cookie));
   } catch (error) {
     caught = error;
   }
   return (caught as { init?: ResponseInit } | undefined)?.init?.status;
 }
 
+// 测试账号（手机号与 seed.ts 的编号错开）：requester-1 × worker-1 是
+// 引用照片那张 Assignment 的双方，worker-2 / requester-2 是「别的用户」。
+const TEST_USERS = [
+  { id: "requester-1", phone: "+64219990001", role: "requester" },
+  { id: "worker-1", phone: "+64219990002", role: "worker" },
+  { id: "worker-2", phone: "+64219990003", role: "worker" },
+  { id: "operator-1", phone: "+64219990004", role: "operator" },
+  { id: "requester-2", phone: "+64219990005", role: "requester" },
+] as const;
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+/**
+ * requester-1 × worker-1 的 Assignment，按参数引用照片：before 进
+ * beforePhotoRef、evidence 进 evidence.photoRefs、rejections 只进打回
+ * 记录（按 #49 决定 B1 不放行）。
+ */
+async function seedAssignment(photoRefs: {
+  before?: string;
+  evidence?: string[];
+  rejections?: string[];
+}): Promise<void> {
+  const repo = state.repo!;
+  const job = await repo.saveJob({
+    requesterId: "requester-1",
+    title: "Fridge move",
+    description: { text: "Move the fridge downstairs", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: NOW,
+  });
+  const claimed = await repo.claimJob(job.id, "worker-1", NOW);
+  if (claimed === undefined) {
+    throw new Error("seedAssignment: claimJob failed");
+  }
+  const saved = await repo.transitionAssignment(
+    {
+      ...claimed,
+      status: "evidenceSubmitted",
+      ...(photoRefs.before === undefined
+        ? {}
+        : { beforePhotoRef: photoRefs.before }),
+      ...(photoRefs.evidence === undefined
+        ? {}
+        : {
+            evidence: {
+              photoRefs: photoRefs.evidence,
+              note: { text: "Fridge moved.", lang: "en" },
+              submittedAt: NOW,
+            },
+          }),
+      ...(photoRefs.rejections === undefined
+        ? {}
+        : {
+            rejections: photoRefs.rejections.map((ref) => ({
+              reason: { text: "Photo is blurry.", lang: "en" },
+              photoRefs: [ref],
+              rejectedAt: NOW,
+            })),
+          }),
+    },
+    { status: "grabbed", rejections: 0 },
+  );
+  if (saved === undefined) {
+    throw new Error("seedAssignment: transitionAssignment failed");
+  }
+}
+
+beforeEach(async () => {
+  state.repo = new InMemoryRepository();
+  for (const user of TEST_USERS) {
+    await state.repo.createUser(user);
+  }
+});
+
 afterEach(async () => {
   vi.unstubAllEnvs();
-  await closeServerPhotoStore();
+  await routes?.closeServerPhotoStore();
+  routes = undefined;
   await Promise.all(
     tempDirs.map((dir) => rm(dir, { recursive: true, force: true })),
   );
   tempDirs = [];
 });
 
-describe("photos loader", () => {
-  it("已存的照片返回 200、原字节和 contentType，Cache-Control 私有不缓存", async () => {
+describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
+  it("本单 Worker（beforePhotoRef 引用）：200、原字节和 contentType，Cache-Control 私有不缓存", async () => {
     await stubDiskEnv();
+    routes = await loadRoutes();
     const bytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
-    const ref = await getServerPhotoStore().put(bytes, "image/png");
+    const ref = await routes.getServerPhotoStore().put(bytes, "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
-    const response = await loader(loadPhoto(ref));
+    const response = await routes.loader(loadPhoto(ref, cookie));
 
     expect(response).toBeInstanceOf(Response);
-    expect(response!.status).toBe(200);
-    expect(response!.headers.get("Content-Type")).toBe("image/png");
-    expect(response!.headers.get("Cache-Control")).toBe("private, no-store");
-    expect(new Uint8Array(await response!.arrayBuffer())).toEqual(bytes);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("image/png");
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("本单 Requester（evidence.photoRefs 引用）：200", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const bytes = new Uint8Array([9, 9, 9]);
+    const ref = await routes.getServerPhotoStore().put(bytes, "image/jpeg");
+    await seedAssignment({ evidence: [ref] });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
+  it("Operator：200", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "operator-1",
+    );
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+  });
+
+  it("未登录：302 到 /login，Location 带回跳地址", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+
+    let caught: unknown;
+    try {
+      await routes.loader(loadPhoto(ref));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent(`/photos/${ref}`),
+    );
+  });
+
+  it("别的 Worker 用已知 ref：404，与「不存在」不可区分", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-2",
+    );
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+  });
+
+  it("别的 Requester 用已知 ref：404", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-2",
+    );
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+  });
+
+  it("ref 只出现在打回记录（rejections[].photoRefs）：不在放行范围，404", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const rejectionRef = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ rejections: [rejectionRef] });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    expect(await catchStatus(routes, rejectionRef, cookie)).toBe(404);
+  });
+
+  it("未知但格式合法的 ref（当事人登录）：404", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+
+    expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+  });
+
+  it("非法 ref（路径穿越、非 UUID）：404", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+
+    expect(await catchStatus(routes, "../x", cookie)).toBe(404);
+    expect(await catchStatus(routes, "not-a-ref", cookie)).toBe(404);
   });
 
   it("没传 contentType 的照片回落到 application/octet-stream", async () => {
     await stubDiskEnv();
-    const ref = await getServerPhotoStore().put(new Uint8Array([5, 6]));
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([5, 6]));
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
-    const response = await loader(loadPhoto(ref));
+    const response = await routes.loader(loadPhoto(ref, cookie));
 
-    expect(response!.headers.get("Content-Type")).toBe(
+    expect(response.headers.get("Content-Type")).toBe(
       "application/octet-stream",
     );
   });
 
-  it("未知但格式合法的 ref 返回 404", async () => {
+  it("生产构建下当事人能读：不再整体 404（去掉 requireDev）", async () => {
     await stubDiskEnv();
-
-    expect(await catchStatus(randomUUID())).toBe(404);
-  });
-
-  it("非法 ref（路径穿越、非 UUID）返回 404", async () => {
-    await stubDiskEnv();
-
-    expect(await catchStatus("../x")).toBe(404);
-    expect(await catchStatus("not-a-ref")).toBe(404);
-  });
-
-  it("生产构建下返回 404（requireDev）", async () => {
-    await stubDiskEnv();
+    // PROD=true 会让会话按生产读取 SESSION_SECRET，stub 一个非开发回退值。
     vi.stubEnv("PROD", true);
+    vi.stubEnv("SESSION_SECRET", "photos-route-prod-check-secret");
+    routes = await loadRoutes();
+    const bytes = new Uint8Array([3, 1, 4]);
+    const ref = await routes.getServerPhotoStore().put(bytes, "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
-    expect(await catchStatus(randomUUID())).toBe(404);
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+});
+
+describe("/photos/:ref loader × 恶意 ref 用例集", () => {
+  /**
+   * 当事人已登录、Assignment 已引用照片：挡在 ref 校验和授权之间，
+   * 校验一旦放行就会去读存储（spy 兜住）。
+   */
+  async function setupPartySession() {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([1, 2]), "image/png");
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+    return { cookie, getSpy };
+  }
+
+  async function expectRejected(
+    cookie: string,
+    getSpy: ReturnType<typeof vi.spyOn>,
+    value: string,
+  ) {
+    expect(await catchStatus(routes!, value, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  }
+
+  it.each(controlChars)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    await expectRejected(cookie, getSpy, value);
+  });
+
+  it.each(slashBackslash)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    await expectRejected(cookie, getSpy, value);
+  });
+
+  it.each(protocolAndAt)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    await expectRejected(cookie, getSpy, value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    await expectRejected(cookie, getSpy, value);
+  });
+
+  it.each(emptyAndLong)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    await expectRejected(cookie, getSpy, value);
   });
 });

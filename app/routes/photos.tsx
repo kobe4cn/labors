@@ -1,21 +1,38 @@
-// 照片读取路由（#79）：按 ref 从服务端 PhotoStore 读回字节。
-// 权限检查（谁能看哪张照片）等 #7 登录做完后接上；照片可能拍到人，算
-// 隐私数据，目前只在开发环境开放，生产构建下 requireDev 直接 404。
+// 照片读取路由（#79，#236 决定 B1）：按 ref 从服务端 PhotoStore 读回
+// 字节。照片可能拍到人，算隐私数据：要求登录，且只有引用该 ref 的
+// Assignment（beforePhotoRef 或 evidence.photoRefs）的本单 Worker、本单
+// Requester、Operator 能读（判断复用 app/core/assignment-view.ts 的
+// canViewAssignment，与 getAssignment、chat 同一份约定）。打回记录里的
+// photoRefs 不在放行范围（#49 决定 B1）；「无权」和「不存在」都返回同
+// 一个 404，不泄露 ref 是否存在。
 import { data } from "react-router";
 import type { Route } from "./+types/photos";
 
-import { requireDev } from "../dev-guard.server";
+import { requireUser } from "../auth/session.server";
+import { canViewAssignment } from "../core/assignment-view";
+import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 
-export async function loader({ params }: Route.LoaderArgs) {
-  requireDev();
+export async function loader({ params, request }: Route.LoaderArgs) {
+  // 先登录、再校验不可信的 ref、再查授权：全部通过后才碰存储。
+  const user = await requireUser(request);
 
   // 非法或未知的 ref 一律 404，不区分「格式错」和「不存在」。
-  const photo =
-    params.ref !== undefined && isValidPhotoRef(params.ref)
-      ? await getServerPhotoStore().get(params.ref)
-      : undefined;
+  if (params.ref === undefined || !isValidPhotoRef(params.ref)) {
+    throw data(null, { status: 404 });
+  }
+  const ref = params.ref;
+  // Repository 没有按照片 ref 查询的方法，全表扫描就够（#236 代拍板），
+  // 不为此加端口方法；引用关系只认 beforePhotoRef 与 evidence.photoRefs。
+  const referencing = (await getServerRepository().listAssignments()).find(
+    (a) =>
+      a.beforePhotoRef === ref || a.evidence?.photoRefs.includes(ref) === true,
+  );
+  if (referencing === undefined || !canViewAssignment(user, referencing)) {
+    throw data(null, { status: 404 });
+  }
+  const photo = await getServerPhotoStore().get(ref);
   if (photo === undefined) {
     throw data(null, { status: 404 });
   }
