@@ -9,6 +9,7 @@ import type { Route } from "./+types/operator.categories.$categoryId";
 
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { categoryNameKey, t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -80,7 +81,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (existing === undefined) {
     throw data(null, { status: 404 });
   }
-  const form = await request.formData();
+  const form = await readFormData(request);
   const parsed = parseCategoryForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });

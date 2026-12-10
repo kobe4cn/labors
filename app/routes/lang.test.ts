@@ -26,8 +26,9 @@ async function loadRoute() {
   return { lang, commitLogin };
 }
 
+// body 收宽到 BodyInit：除了表单，还要能发畸形请求体的原始字节（#326）。
 function postForm(
-  body: URLSearchParams,
+  body: BodyInit,
   headers: Record<string, string> = {},
 ): Route.ActionArgs {
   return {
@@ -218,5 +219,32 @@ describe("/lang action：跨站防护", () => {
     expect(allowed.status).toBe(302);
     expect((await state.repo!.getUser(saved.id))?.lang).toBe("zh-CN");
     expect(allowed.headers.get("Set-Cookie")).toContain("lang=");
+  });
+});
+
+describe("/lang action：畸形请求体（#326）", () => {
+  /** action 抛出的 400 捕下来，返回抛出的值。 */
+  async function catchThrown(fn: () => Promise<unknown>): Promise<unknown> {
+    let caught: unknown;
+    try {
+      await fn();
+    } catch (error) {
+      caught = error;
+    }
+    return caught;
+  }
+
+  it("Content-Type: application/json：400，不写库也不写 cookie", async () => {
+    const { lang } = await loadRoute();
+
+    const caught = await catchThrown(() =>
+      lang.action(
+        postForm('{"lang":"zh-CN"}', { "Content-Type": "application/json" }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    // /lang 是 resource route：抛出的 4xx 原样返回，不走 root ErrorBoundary。
+    expect((await state.repo!.getUser("worker-1"))?.lang).toBeUndefined();
   });
 });
