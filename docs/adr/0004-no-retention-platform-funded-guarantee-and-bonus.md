@@ -24,6 +24,7 @@ Requester 看到的价格由两部分组成：Job 价格，即 Worker 到手的�
 
 以下任何一条被打破，Guarantee 或 Bonus 都可能被重新认定为 Retention：
 1. Service Fee 付款后即为平台收入，不按单留存，不会因为某个 Worker 的履约情况退给 Requester 或补给 Worker。
+   - 补充（2026-12，#11 / #19）：Grab 之前 Job 还没有成交，不存在「Worker 的履约情况」。Job 过期或在 Grab 前取消时，Service Fee 随 Job 价格一起退还；Grab 前改价时按新价格重算、多退少补。Grab 之后（含 Requester 取消、Worker Abandonment、拒绝 Variation）Service Fee 一律不退。
 2. Additional Bonus 不和单个 Job 的金额挂钩，不能是"每单 X% 在质保期满后返还"。Bonus 按周期或按 Tier 计算，平台有权调整规则。
 3. Guarantee 由平台的自有资金支付，不从 Worker 的未结金额中预扣。
 4. 价格透明：Requester 能看到 Job 价格和 Service Fee 分别是多少；以 Worker 名义开具的 buyer-created tax invoice 金额等于 Job 价格。
