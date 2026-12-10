@@ -24,6 +24,10 @@ import type { Route } from "./+types/worker.assignments.$assignmentId";
 
 import { commandsFor, type Commands } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import {
+  isEvidenceRejectedError,
+  type EvidenceRejectedCode,
+} from "../core/evidence-rejected";
 import type { GeoFix } from "../core/ports";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
@@ -157,6 +161,35 @@ async function conflictOrRethrow(
   throw error;
 }
 
+/**
+ * Core 的照片证据被拒错误码 → 表单字段错误码（#404）：tooFewPhotos 在
+ * 表单层叫 tooFew（与张数上限 tooMany 相对），拍摄时间两类同名直传。
+ * 后续错误码加进 EvidenceRejectedCode 时，类型会在这里兜住漏改。
+ */
+function photoFieldError(code: EvidenceRejectedCode): EvidenceFieldErrors["photo"] {
+  if (code === "tooFewPhotos") {
+    return "tooFew";
+  }
+  return code;
+}
+
+/**
+ * Core 拒绝照片证据（张数下限、拍摄时间核对，#372 规则）：400 照片字段
+ * 错误，形状与表单校验错误一致（组件按同一 key 渲染字典文案）。要在
+ * conflictOrRethrow 之前判断，否则会被当成 500 抛出。
+ */
+function evidenceRejected(error: unknown) {
+  if (!isEvidenceRejectedError(error)) {
+    return undefined;
+  }
+  // 显式标 EvidenceFieldErrors：让 actionData 的联合成员形状与表单校验
+  // 错误一致（note / location 是可选键，内联字面量会把它们收窄掉）。
+  const fieldErrors: EvidenceFieldErrors = {
+    photo: photoFieldError(error.code),
+  };
+  return data({ fieldErrors }, { status: 400 });
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 跨站 POST 不能动状态：先挡来源再读请求体。403 要 throw 交给 root
   // ErrorBoundary：return 裸 Response 会变成 actionData（#226）。
@@ -187,7 +220,11 @@ export async function action({ request, params }: Route.ActionArgs) {
       await commands.checkIn(params.assignmentId, parsed.input);
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      return conflictOrRethrow(commands, params.assignmentId, "checkIn", error);
+      // 照片证据被拒先收口成 400，其余照旧按状态判 409 或重抛。
+      return (
+        evidenceRejected(error) ??
+        conflictOrRethrow(commands, params.assignmentId, "checkIn", error)
+      );
     }
   }
 
@@ -203,11 +240,15 @@ export async function action({ request, params }: Route.ActionArgs) {
       );
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      return conflictOrRethrow(
-        commands,
-        params.assignmentId,
-        "evidence",
-        error,
+      // 照片证据被拒先收口成 400，其余照旧按状态判 409 或重抛。
+      return (
+        evidenceRejected(error) ??
+        conflictOrRethrow(
+          commands,
+          params.assignmentId,
+          "evidence",
+          error,
+        )
       );
     }
   }
