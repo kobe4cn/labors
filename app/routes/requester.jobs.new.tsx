@@ -30,7 +30,7 @@ import {
 } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
-import { categoryNameKey, t } from "../i18n";
+import { categoryDisplayName, t } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import {
@@ -60,7 +60,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     .filter((category) => category.active)
     .map((category) => ({
       id: category.id,
-      name: t(lang, categoryNameKey(category.id)),
+      name: categoryDisplayName(lang, category),
       serviceFeeRate: category.serviceFeeRate,
     }));
   return {

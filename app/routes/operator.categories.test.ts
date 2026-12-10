@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/operator.categories";
 import type { Route as IndexRoute } from "./+types/operator.index";
 import { InMemoryRepository } from "../core/fakes";
+import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -160,17 +161,25 @@ describe("/operator/categories loader：列表内容", () => {
 
   async function loadAsOperator(
     operatorPermission?: "general" | "finance",
+    lang?: "zh-CN",
   ): Promise<Row[]> {
     const { operatorCategories, commitLogin } = await loadRoutes();
-    await state.repo!.createUser({
-      id: "operator-test",
-      phone: "+64210000005",
-      role: "operator",
-      ...(operatorPermission === undefined ? {} : { operatorPermission }),
-    });
+    // 幂等：同一测试里换语言再调一次时，用户已建过（手机号唯一）。
+    if ((await state.repo!.getUser("operator-test")) === undefined) {
+      await state.repo!.createUser({
+        id: "operator-test",
+        phone: "+64210000005",
+        role: "operator",
+        ...(operatorPermission === undefined ? {} : { operatorPermission }),
+      });
+    }
     const cookie = await commitLogin(new Request("http://x/"), "operator-test");
+    const cookieHeader =
+      lang === undefined
+        ? cookie
+        : `${cookie}; ${await serializeLangCookie(lang)}`;
     const data = (await operatorCategories.loader(
-      getCategoriesLoaderArgs({ Cookie: cookie }),
+      getCategoriesLoaderArgs({ Cookie: cookieHeader }),
     )) as { rows: Row[] };
     return data.rows;
   }
@@ -212,6 +221,30 @@ describe("/operator/categories loader：列表内容", () => {
     const delivery = rows.find((row) => row.id === "delivery");
 
     expect(delivery!.evidenceType).toBe("Pickup + delivery photos");
+  });
+
+  it("后台新增的 test- 类目：名称按语言取 names，缺的语言回落另一种（#362）", async () => {
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-hvac",
+      names: { en: "HVAC", "zh-CN": "暖通空调" },
+    });
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-painting",
+      names: { "zh-CN": "油漆粉刷" },
+    });
+
+    // en：两种语言都有时用 en，只有 zh-CN 时用 zh-CN（不显示裸 key）。
+    const en = await loadAsOperator("general");
+    expect(en.find((row) => row.id === "test-hvac")!.name).toBe("HVAC");
+    expect(en.find((row) => row.id === "test-painting")!.name).toBe("油漆粉刷");
+
+    // zh-CN 界面：按 names 里的中文名。
+    const zh = await loadAsOperator("general", "zh-CN");
+    expect(zh.find((row) => row.id === "test-hvac")!.name).toBe("暖通空调");
+    expect(zh.find((row) => row.id === "test-painting")!.name).toBe("油漆粉刷");
   });
 });
 

@@ -696,4 +696,42 @@ describe("/requester/jobs/new loader", () => {
       data.categories.map((category) => category.id),
     );
   });
+
+  it("loader 下发后台新增的 Category：名称按语言取 names，缺的语言回落另一种（#362）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 两条 test- 类目：一条两种语言都有名称，一条只有 zh-CN（#361 的约定）。
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-hvac",
+      names: { en: "HVAC", "zh-CN": "暖通空调" },
+    });
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-painting",
+      names: { "zh-CN": "油漆粉刷" },
+    });
+
+    const find = (categories: { id: string; name: string }[], id: string) =>
+      categories.find((category) => category.id === id);
+
+    const en = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(find(en.categories, "test-hvac")!.name).toBe("HVAC");
+    // 当前语言没有名称时回落到 names 里另一种语言，不显示裸 key。
+    expect(find(en.categories, "test-painting")!.name).toBe("油漆粉刷");
+
+    const zh = await route.loader(
+      loaderArgs({
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    );
+    expect(find(zh.categories, "test-hvac")!.name).toBe("暖通空调");
+    expect(find(zh.categories, "test-painting")!.name).toBe("油漆粉刷");
+  });
 });

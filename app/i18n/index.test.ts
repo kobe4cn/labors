@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import { PRESET_CATEGORIES } from "~/core/category";
 
-import { SUPPORTED_LANGS, categoryNameKey, dictionaries, resolveLang, t } from "./index";
+import {
+  SUPPORTED_LANGS,
+  categoryDisplayName,
+  categoryNameKey,
+  dictionaries,
+  resolveLang,
+  t,
+} from "./index";
 
 describe("i18n 字典", () => {
   it("en 和 zh-CN 的键集合一致", () => {
@@ -78,5 +85,99 @@ describe("i18n 字典", () => {
     ["原型上的键", "constructor"],
   ])("未知或非法 id（%s）回落到 category.unknown", (_label, id) => {
     expect(categoryNameKey(id)).toBe("category.unknown");
+  });
+});
+
+describe("categoryDisplayName：取名回退 i18n → names → key（#362 / ADR 0008）", () => {
+  it("预置 id 走 i18n 文案，即使 names 里另有值", () => {
+    expect(
+      categoryDisplayName("en", {
+        id: "plumbing",
+        names: { en: "Custom plumbing", "zh-CN": "自定义水暖" },
+      }),
+    ).toBe("Plumbing");
+    expect(
+      categoryDisplayName("zh-CN", {
+        id: "plumbing",
+        names: { en: "Custom plumbing", "zh-CN": "自定义水暖" },
+      }),
+    ).toBe("水暖");
+  });
+
+  it("names 只有当前语言的名称：用该名称", () => {
+    expect(
+      categoryDisplayName("en", { id: "test-hvac", names: { en: "HVAC" } }),
+    ).toBe("HVAC");
+  });
+
+  it("names 只有其他语言的名称：回落到那种语言", () => {
+    expect(
+      categoryDisplayName("en", { id: "test-hvac", names: { "zh-CN": "暖通空调" } }),
+    ).toBe("暖通空调");
+    expect(
+      categoryDisplayName("zh-CN", { id: "test-hvac", names: { en: "HVAC" } }),
+    ).toBe("HVAC");
+  });
+
+  it("names 两种语言都有：用当前语言的名称", () => {
+    expect(
+      categoryDisplayName("en", {
+        id: "test-hvac",
+        names: { en: "HVAC", "zh-CN": "暖通空调" },
+      }),
+    ).toBe("HVAC");
+    expect(
+      categoryDisplayName("zh-CN", {
+        id: "test-hvac",
+        names: { en: "HVAC", "zh-CN": "暖通空调" },
+      }),
+    ).toBe("暖通空调");
+  });
+
+  it("当前语言的名称是空串时回落到其他语言", () => {
+    expect(
+      categoryDisplayName("en", {
+        id: "test-hvac",
+        names: { en: "  ", "zh-CN": "暖通空调" },
+      }),
+    ).toBe("暖通空调");
+  });
+
+  it.each([
+    ["names 缺失", { id: "test-hvac" }],
+    ["names 为空对象", { id: "test-hvac", names: {} }],
+    ["所有语言的值都是空串", { id: "test-hvac", names: { en: "", "zh-CN": " " } }],
+  ])("%s：回退到 key（id）", (_label, category) => {
+    expect(categoryDisplayName("en", category)).toBe("test-hvac");
+  });
+
+  it("names 的值不是字符串：跳过该键，回退到 key", () => {
+    expect(
+      categoryDisplayName("en", {
+        id: "test-hvac",
+        names: { en: 42 as unknown as string },
+      }),
+    ).toBe("test-hvac");
+  });
+
+  it("id 是原型键（constructor / __proto__）：不命中原型，回退到 names / key", () => {
+    // i18n 字典里没有这些键，不能把 Object.prototype.constructor 之类当文案。
+    expect(categoryDisplayName("en", { id: "constructor" })).toBe("constructor");
+    expect(categoryDisplayName("en", { id: "__proto__" })).toBe("__proto__");
+    expect(
+      categoryDisplayName("en", { id: "constructor", names: { en: "Custom" } }),
+    ).toBe("Custom");
+  });
+
+  it("names 里继承来的原型键不算自有名称（Object.hasOwn）", () => {
+    // Object.create 返回 any：显式标成 Record<string, string> 再传入，
+    // 模拟「键在原型上、不在自有键里」的畸形输入。
+    const inherited: Record<string, string> = Object.create({
+      en: "Inherited EN",
+      "zh-CN": "继承来的中文",
+    });
+    expect(categoryDisplayName("en", { id: "test-hvac", names: inherited })).toBe(
+      "test-hvac",
+    );
   });
 });

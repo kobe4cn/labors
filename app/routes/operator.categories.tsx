@@ -8,7 +8,7 @@ import type { Route } from "./+types/operator.categories";
 
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
-import { categoryNameKey, t } from "../i18n";
+import { categoryDisplayName, t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { formatServiceFeeRate } from "../i18n/service-fee-format";
@@ -36,7 +36,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   const rows: CategoryRow[] = categories.map((category) => ({
     id: category.id,
     sortOrder: category.sortOrder,
-    name: t(lang, categoryNameKey(category.id)),
+    name: categoryDisplayName(lang, category),
     callOutFee: formatNzd(category.callOutFee, lang),
     minPhotos: category.minPhotos,
     warrantyDays: category.warrantyDays,

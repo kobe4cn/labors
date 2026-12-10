@@ -179,6 +179,25 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("NZ$7.80")).toHaveCount(0);
   });
 
+  // #362（票面 Browser check）：Category 取名换成集中回退
+  //（i18n → names → key）后，预置类目在发布页下拉的显示不变：en 仍走
+  // 字典英文名、zh-CN 走字典中文名。断言完切回英文，不把语言偏好漏给
+  // 后面的步骤（同 #338 的写法）。
+  test("发布页：Category 下拉 en 显示 Plumbing、zh-CN 显示「水暖」（#362）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    const plumbingOption = page
+      .getByLabel("Category")
+      .locator('option[value="plumbing"]');
+    await expect(plumbingOption).toHaveText("Plumbing");
+
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await expect(plumbingOption).toHaveText("水暖");
+
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(plumbingOption).toHaveText("Plumbing");
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
