@@ -488,6 +488,8 @@ export function repositoryContract(
             reason: { text: "Not clean enough", lang: "en" },
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+            // 打回时快照的完工照片 ref（#321）
+            evidencePhotoRefs: ["photo-1"],
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },
@@ -517,6 +519,9 @@ export function repositoryContract(
       }
       read.rejections[0].photoRefs.push("photo-mutated");
       read.rejections[1].reason.text = "被改掉的打回理由";
+      if (read.rejections[0].evidencePhotoRefs !== undefined) {
+        read.rejections[0].evidencePhotoRefs.push("photo-mutated");
+      }
       expect(await repo.getAssignment(claimed.id)).toEqual({
         ...rejected,
         rejections: [
@@ -524,6 +529,7 @@ export function repositoryContract(
             reason: { text: "Not clean enough", lang: "en" },
             photoRefs: ["photo-r1", "photo-r2"],
             rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+            evidencePhotoRefs: ["photo-1"],
           },
           {
             reason: { text: "抽屉还卡着", lang: "zh" },

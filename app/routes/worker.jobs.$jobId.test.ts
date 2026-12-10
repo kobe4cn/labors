@@ -18,6 +18,7 @@ import {
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  snapshotOfPreset,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
@@ -166,6 +167,38 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
       expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     },
   );
+
+  it("质保天数取自发布时的 Category 快照并逐个下发；没有快照的旧 Job 下发 null（#329）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const moving = snapshotOfPreset("moving");
+    const job = await seedOpenJob(workerRouteState.repo!, moving);
+    await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("delivery"));
+    await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const withSnapshot = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { warrantyDays: number | null };
+    expect(withSnapshot.warrantyDays).toBe(7);
+
+    // N = 0（delivery）原样下发 0：「无质保」由页面按 0 显示。
+    const jobs = await workerRouteState.repo!.listJobs();
+    const delivery = jobs.find((row) => row.category?.categoryId === "delivery");
+    expect(delivery).toBeDefined();
+    const zeroDays = (await detail.loader(
+      detailLoaderArgs(delivery!.id, { Cookie: cookie }),
+    )) as { warrantyDays: number | null };
+    expect(zeroDays.warrantyDays).toBe(0);
+
+    // 没有 category 键的旧 Job：null，页面同样显示「无质保」。
+    const noSnapshot = jobs.find((row) => row.category === undefined);
+    expect(noSnapshot).toBeDefined();
+    const legacy = (await detail.loader(
+      detailLoaderArgs(noSnapshot!.id, { Cookie: cookie }),
+    )) as { warrantyDays: number | null };
+    expect(legacy.warrantyDays).toBe(null);
+  });
 
   it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {
     const { detail, commitLogin } = await loadRoutes();

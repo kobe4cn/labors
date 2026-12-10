@@ -99,6 +99,10 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 会删除或不可逆改写已有数据的数据库迁移。
 - 改动与任一 ADR 冲突，或需要新增 ADR。
 
+## 安全与部署
+
+- prep 判断票是否涉及登录、会话、权限门禁、跨站防护（CSRF、XSS、响应头加固）、凭证、支付、打款、账本或费用计算；涉及就给票打 `sandcastle:human-merge` 标签（`gh issue edit <n> --add-label sandcastle:human-merge`），拆票时每张子票分别判断。这类改动常写在普通页面路由里，`protectedPaths` 拦不住；带这个标签的票全部通过后也只留 PR，等人合并。
+
 ## 合并冲突
 
 - `package-lock.json`：不要手工合并。先解决 `package.json` 的冲突，再跑 `npm install --package-lock-only` 重新生成锁文件，提交信息写「重新生成 package-lock.json」。
@@ -112,6 +116,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 3. 登录：打开 `http://127.0.0.1:5173/login`，输入测试账号的手机号（如 `021 000 0002`）提交 → 开发环境验证码打印在服务器日志里，`grep '\[sms\]' /tmp/dev.log` 取 6 位数字（日志只露手机号后 3 位）→ 填入登录。退出用表单 POST `/logout`。
 4. 查错：`grep -n -i error /tmp/dev.log`。
 - e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱角色没有 CREATEDB 时加 `E2E_REUSE_DB=1 npm run e2e`（复用当前库，会清空目标库全部数据，categories 除外；库名须匹配 `/(test|e2e|sandbox)/i`，或 `E2E_REUSE_DB` 的值等于库名，详见 `e2e/README.md`）。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
+- prep 写实现指引时，**改页面的票必须加 `- **Browser check**` 一项**：以什么角色打开哪个页面、做什么、应该看到什么，每一步写成可断言的结果（出现什么内容、变成什么状态），不写「看起来正常」。「改页面」按流水线的判定：会改到 `app/routes/`、`app/ui/` 下任何文件（含 `.ts` 和测试文件）或 `app/root.tsx` 的票都算，包括只改 action / loader、只改响应头、状态码或错误页、只改路由测试的。没有可见页面的路由（如 `/photos/:ref` 只回图片字节）也要写：用浏览器请求它，断言状态码、响应头或下载行为。缺这一项的票改了页面就不能自动合并。
 - 改页面的票把验收步骤沉淀进主链路：把 `e2e/main-flow.spec.ts` 里对应的 `test.fixme` 改成真实步骤，或在主链路上补新的步骤，不另起孤立的单页测试。
 - 生产环境必须设置 `SESSION_SECRET`（登录会话的签名密钥，见 `.env.example`），否则启动登录流程时会直接报错；开发环境没有它时回退到开发密钥。
 - 生产环境还必须设置 `APP_ORIGIN`（站点公网来源，形如 `https://host`，不带路径、查询或 userinfo，见 `.env.example`）：运行时 `/login`、`/logout` 的跨站校验以它为本站来源（服务跑在反向代理后面，`request.url` 是 http），没设或格式不对直接报错；构建时它的 host 写进 `react-router.config.ts` 的 `allowedActionOrigins`，所以 `npm run build` 时也要设同一个值（镜像用 `docker build --build-arg APP_ORIGIN=https://host`）。开发环境没设时回退到 `request.url` 的来源。

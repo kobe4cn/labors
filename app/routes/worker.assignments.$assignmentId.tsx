@@ -11,6 +11,7 @@ import type { Route } from "./+types/worker.assignments.$assignmentId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { getServerMarketplace } from "../core/marketplace.server";
+import { warrantyEndsAt } from "../core/warranty";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -39,12 +40,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Timeline 同样：纯函数在服务端算好 5 个节点并把时间格式化成串——
   // loader 只下发 { label, time?, state }，不下发 assignment / evidence /
   // 定位（组件里也不格式化 Date，app/ui/timeline.tsx 头注释）。
+  // 质保到期日（#329）同样在服务端算好：只在已验收（accepted）时下发，
+  // 天数取自 Job 发布时的 Category 快照，无质保时为 null（页面不显示）。
+  const warrantyEndDate =
+    assignment.status === "accepted" && assignment.acceptedAt !== undefined
+      ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
+      : null;
   return {
     lang,
     title: job.title,
     status: assignment.status,
     timeline: assignmentTimeline(assignment, lang),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
+    warrantyEndDate,
   };
 }
 
@@ -57,7 +65,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate } =
     useLoaderData<typeof loader>();
 
   return (
@@ -91,6 +99,18 @@ export default function WorkerAssignmentPage() {
           </span>
         </p>
       </Card>
+      {/* 质保到期日（#329）：Acceptance 之后才有；没有质保（快照 N = 0 /
+          旧 Job 没有快照）时 loader 下发 null，整块不渲染。 */}
+      {warrantyEndDate !== null && (
+        <Card>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.warrantyEndsAt")}
+            <span className="ml-2 text-foreground tabular-nums">
+              {warrantyEndDate}
+            </span>
+          </p>
+        </Card>
+      )}
     </div>
   );
 }

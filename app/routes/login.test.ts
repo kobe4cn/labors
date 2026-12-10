@@ -54,9 +54,10 @@ function lastCode(sms: FakeSmsSender): string {
   return match[1];
 }
 
+// body 收宽到 BodyInit：除了表单，还要能发畸形请求体的原始字节（#326）。
 function postForm<T>(
   path: string,
-  body: URLSearchParams,
+  body: BodyInit,
   headers: Record<string, string> = {},
 ): T {
   return {
@@ -637,6 +638,34 @@ describe("跨站防护（Origin / Referer 校验）", () => {
     await expect(
       getCurrentUser(new Request("http://x/", { headers: { Cookie: setCookie } })),
     ).resolves.toBeUndefined();
+  });
+});
+
+describe("/login action：畸形请求体（#326）", () => {
+  /** action 抛出的 400 捕下来，返回抛出的值。 */
+  async function catchThrown(fn: () => Promise<unknown>): Promise<unknown> {
+    let caught: unknown;
+    try {
+      await fn();
+    } catch (error) {
+      caught = error;
+    }
+    return caught;
+  }
+
+  it("Content-Type: application/json：400，不消耗 OTP 也不发短信", async () => {
+    const { login } = await loadRoutes();
+
+    const caught = await catchThrown(() =>
+      login.action(
+        postForm<LoginRoute.ActionArgs>("/login", '{"intent":"request"}', {
+          "Content-Type": "application/json",
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(state.sms!.sent).toEqual([]);
   });
 });
 

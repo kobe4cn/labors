@@ -11,6 +11,7 @@ import { balances } from "./ledger";
 import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
 import { normalizeJobAddress } from "./job-address";
+import { safePhotoContentType } from "./photo-content-type";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "./money";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -150,6 +151,17 @@ export interface MarketplaceDeps {
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
 const MAX_PUBLISH_LEAD_MS = 60 * 24 * 60 * 60 * 1000;
 
+/**
+ * Worker 上传的照片（#319）：字节 / 字符串是旧形式，contentType 缺省；
+ * 对象形式带客户端 File.type 直通的 contentType——未校验的外部输入，
+ * put 前过 safePhotoContentType 白名单，白名单外一律不存（读回回退
+ * octet-stream）。打回照片（reject）不经 Worker 客户端上传，维持旧形式。
+ */
+export type PhotoUpload =
+  | Uint8Array
+  | string
+  | { data: Uint8Array; contentType?: unknown };
+
 export interface Marketplace {
   /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
   publishJob(input: PublishJobInput): Promise<Job>;
@@ -163,7 +175,7 @@ export interface Marketplace {
     workerId: string,
     assignmentId: string,
     input: {
-      beforePhoto: Uint8Array | string;
+      beforePhoto: PhotoUpload;
       /**
        * 浏览器定位（#165）：可选，拒绝授权或拿不到时不传（「未提供
        * 定位」）。字段是未校验的外部输入（浏览器 API 直通），由
@@ -179,7 +191,7 @@ export interface Marketplace {
     workerId: string,
     assignmentId: string,
     input: {
-      photos: (Uint8Array | string)[];
+      photos: PhotoUpload[];
       note: LocalizedText;
       /** 同 checkIn 的 location（#165）：可选，非法整单拒绝。 */
       location?: unknown;
@@ -270,6 +282,17 @@ async function loadCategorySnapshot(
     throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
   }
   return snapshotOf(category);
+}
+
+/** put 单张照片（#319）：对象形式先过 contentType 白名单再交给存储。 */
+async function putPhoto(
+  photos: PhotoStore,
+  photo: PhotoUpload,
+): Promise<string> {
+  if (typeof photo === "string" || photo instanceof Uint8Array) {
+    return photos.put(photo);
+  }
+  return photos.put(photo.data, safePhotoContentType(photo.contentType));
 }
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
@@ -388,9 +411,44 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   }
 
   /**
+   * Requester 侧通知的收件人（#187，ADR 0007）：个人 Requester 只发本人；
+   * Organization 名下 Job 发给发布 Member（publishedBy），发布人已不是
+   * 当前 Member（每次发送实时查成员关系，不缓存）或没记录发布人时，
+   * 改发全部管理员——提醒和通知不因发布人离开而丢，被移除的人也不再
+   * 收到 Organization 的 Job 信息。是否 Organization 只看 getOrganization，
+   * 不看 publishedBy 有没有值：没记发布人的 Organization Job 也发管理员。
+   */
+  async function recipientsFor(
+    requesterId: string,
+    jobId: string,
+  ): Promise<string[]> {
+    const org = await repo.getOrganization(requesterId);
+    if (org === undefined) {
+      return [requesterId];
+    }
+    const job = await repo.getJob(jobId);
+    if (job?.publishedBy !== undefined) {
+      const publisher = await repo.getOrganizationMember(
+        org.id,
+        job.publishedBy,
+      );
+      if (publisher !== undefined) {
+        return [job.publishedBy];
+      }
+    }
+    const members = await repo.listOrganizationMembers(org.id);
+    return [
+      ...new Set(
+        members.filter((member) => member.role === "admin").map((m) => m.userId),
+      ),
+    ];
+  }
+
+  /**
    * 剩 12 小时验收提醒（#104）：advanceToNow 内置规则，在 autoDisputeDue
    * 之后、注入的 dueRules 之前执行。给 72 小时窗口只剩 12 小时仍未处理
-   * 的 Assignment 的 Requester 发一条短信，每次提交各发一次。
+   * 的 Assignment 的 Requester 发一条短信，每次提交各发一次；收件人按
+   * recipientsFor 解析（Organization 名下 Job 发 Member，#187）。
    * 先发短信后记 reminderSentAt：transitionAssignment 返回 undefined
    * 说明并发下已被别人推进（打回、重交等），跳过不抛错。先发后记意味
    * 着短信已发出而条件更新失败（存储故障）时，下次推进会重发——提醒
@@ -406,25 +464,40 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       if (submittedAt === undefined || !isReminderDue(current, now)) {
         continue;
       }
-      const requester = await repo.getUser(current.requesterId);
-      // Requester 用户或手机号不存在：跳过，不抛错（不中断其他规则）
-      if (requester === undefined || requester.phone === "") {
-        continue;
-      }
       // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
       const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
-      try {
-        await sms.sendSms(
-          requester.phone,
-          `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
-        );
-      } catch (error) {
-        // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
-        // 不打印 error.message：短信服务商的错误文本常带收件号码。
-        const errorName = error instanceof Error ? error.name : typeof error;
-        console.error(
-          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
-        );
+      const recipients = await recipientsFor(
+        current.requesterId,
+        current.jobId,
+      );
+      let sentAny = false;
+      for (const userId of recipients) {
+        const requester = await repo.getUser(userId);
+        // 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：
+        // 与个人 Requester 行为一致）、不抛错（不中断其他规则）
+        if (requester === undefined || requester.phone === "") {
+          continue;
+        }
+        try {
+          await sms.sendSms(
+            requester.phone,
+            `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+          );
+        } catch (error) {
+          // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
+          // 不打印 error.message：短信服务商的错误文本常带收件号码。
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
+          );
+          continue;
+        }
+        sentAny = true;
+      }
+      // 至少一条送达才记 reminderSentAt（#187 决定）：一条都没发出去
+      // （收件人都查不到手机号或全部失败）时不记，下次推进仍在窗口内
+      // 就重试。
+      if (!sentAny) {
         continue;
       }
       await repo.transitionAssignment(
@@ -530,10 +603,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
-      notifier.notify(
-        assignment.requesterId,
-        `worker ${workerId} grabbed job ${jobId}`,
-      );
+      // Organization 名下 Job 通知 Member 而不是 orgId（#187）
+      for (const userId of await recipientsFor(assignment.requesterId, jobId)) {
+        notifier.notify(userId, `worker ${workerId} grabbed job ${jobId}`);
+      }
       return assignment;
     },
 
@@ -553,7 +626,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           ? undefined
           : normalizeGeoFix(input.location, clock.now());
       // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
-      const beforePhotoRef = await photos.put(input.beforePhoto);
+      const beforePhotoRef = await putPhoto(photos, input.beforePhoto);
       const next = await repo.transitionAssignment(
         {
           ...current,
@@ -591,7 +664,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           : normalizeGeoFix(input.location, clock.now());
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
-        photoRefs.push(await photos.put(photo));
+        photoRefs.push(await putPhoto(photos, photo));
       }
       const next = await repo.transitionAssignment(
         {
@@ -611,11 +684,17 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           `assignment ${assignmentId} is no longer ${current.status}`,
         );
       }
-      // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）
-      notifier.notify(
+      // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）；
+      // Organization 名下 Job 发给 Member 而不是 orgId（#187）
+      for (const userId of await recipientsFor(
         current.requesterId,
-        `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
-      );
+        current.jobId,
+      )) {
+        notifier.notify(
+          userId,
+          `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
+        );
+      }
       return next;
     },
 
@@ -664,7 +743,14 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const next = await repo.transitionAssignment(
         nextAfterRejection(
           latest,
-          { reason: input.reason, photoRefs, rejectedAt: now },
+          {
+            reason: input.reason,
+            photoRefs,
+            rejectedAt: now,
+            // 打回时快照当时的完工照片（#321）：重交会整个覆盖 evidence，
+            // 拷贝一份 ref，不和 evidence 共用数组
+            evidencePhotoRefs: [...(latest.evidence?.photoRefs ?? [])],
+          },
           now,
         ),
         { status: "evidenceSubmitted", rejections: latest.rejections.length },

@@ -14,6 +14,7 @@ import {
   getCurrentUser,
   safeRedirectTo,
 } from "../auth/session.server";
+import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { resolveLang, t, type MessageKey } from "../i18n";
 import { Alert } from "../ui/alert";
@@ -77,7 +78,7 @@ export async function action({ request }: Route.ActionArgs) {
   if (forbidden) {
     return forbidden;
   }
-  const form = await request.formData();
+  const form = await readFormData(request);
   const intent = form.get("intent");
   // 目标来自查询参数 / 表单隐藏域，进任何返回值前先收口成站内路径。
   const redirectTo = safeRedirectTo(formString(form, "redirectTo"));

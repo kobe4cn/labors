@@ -78,7 +78,7 @@ function preset(
  * Call-out Fee 持牌类（plumbing / electrical / gasfitting）$80、其余 $40；
  * 最少照片 2 张；Price Guide 区间占位为空。中文名称（示意）：
  * 送货、搬运、垃圾清运、房屋清洁、退租清洁、地毯清洗、外墙清洗、
- * 园艺、一般维修、组装安装、油漆、开锁、水工、电工、燃气工。
+ * 园艺、一般维修、组装安装、油漆、开锁、水暖、电工、燃气工。
  */
 export const PRESET_CATEGORIES: readonly Category[] = [
   preset("delivery", 1, { callOutFee: 4_000, warrantyDays: 0, evidenceType: "pickup-delivery" }),
