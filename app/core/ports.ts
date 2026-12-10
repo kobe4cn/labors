@@ -266,11 +266,23 @@ export interface Payout {
 export type UserRole = "requester" | "worker" | "operator";
 
 /**
- * Operator 的运营权限（ADR 0006）：general=普通运营，finance=财务。
- * 只对 role=operator 的用户有意义；只能由种子 / 内部脚本设置，
+ * Operator 的运营权限白名单（ADR 0006）：general=普通运营，finance=财务。
+ * 白名单只在这一处定义，将来加第三种权限（ADR 0006）只改这里。
+ * 权限只对 role=operator 的用户有意义；只能由种子 / 内部脚本设置，
  * 没有界面授予入口，也不出现在任何表单或 action 里。
  */
-export type OperatorPermission = "general" | "finance";
+export const OPERATOR_PERMISSIONS = ["general", "finance"] as const;
+
+/** Operator 的运营权限（ADR 0006），取值见 OPERATOR_PERMISSIONS。 */
+export type OperatorPermission = (typeof OPERATOR_PERMISSIONS)[number];
+
+/** v 是否在 OPERATOR_PERMISSIONS 白名单里：读回 fail-closed 与写入校验共用。 */
+export function isOperatorPermission(v: unknown): v is OperatorPermission {
+  return (
+    typeof v === "string" &&
+    (OPERATOR_PERMISSIONS as readonly string[]).includes(v)
+  );
+}
 
 /** Organization 成员的角色（#184，ADR 0007）：创建者是 admin，可以有多个。 */
 export type OrganizationMemberRole = "admin" | "member";
@@ -312,12 +324,13 @@ export class PhoneAlreadyRegisteredError extends Error {
 }
 
 /**
- * createUser 给非 Operator（requester / worker）传 operatorPermission：
- * 权限字段只对 operator 有效（ADR 0006）。调用方用 instanceof 判断。
+ * createUser 的 operatorPermission 不被允许：非 Operator（requester /
+ * worker）带了权限，或取值不在 OPERATOR_PERMISSIONS 白名单里（ADR 0006）。
+ * 调用方用 instanceof 判断。
  */
 export class OperatorPermissionNotAllowedError extends Error {
-  constructor() {
-    super("createUser: operatorPermission is only allowed for operators");
+  constructor(message = "createUser: operatorPermission is only allowed for operators") {
+    super(message);
     this.name = "OperatorPermissionNotAllowedError";
   }
 }
@@ -337,7 +350,8 @@ export class OrganizationMemberExistsError extends Error {
 /**
  * createUser 的 operatorPermission 入参校验（ADR 0006）：内存版与
  * PostgreSQL 版共用，保证两个实现行为一致。写库前调用，抛
- * OperatorPermissionNotAllowedError 时不产生任何副作用。
+ * OperatorPermissionNotAllowedError 时不产生任何副作用。只放行
+ * undefined（=没传）和白名单里的两个值，其余（含 null）一律拒绝。
  */
 export function assertOperatorPermissionAllowed(
   role: UserRole,
@@ -345,6 +359,11 @@ export function assertOperatorPermissionAllowed(
 ): void {
   if (operatorPermission !== undefined && role !== "operator") {
     throw new OperatorPermissionNotAllowedError();
+  }
+  if (operatorPermission !== undefined && !isOperatorPermission(operatorPermission)) {
+    throw new OperatorPermissionNotAllowedError(
+      "createUser: operatorPermission must be one of OPERATOR_PERMISSIONS",
+    );
   }
 }
 
@@ -359,9 +378,10 @@ export interface User {
   /** 会话版本号（#113）：登录时写进会话，退出时加 1 作废该用户所有会话。 */
   sessionVersion: number;
   /**
-   * Operator 的运营权限（ADR 0006）：只对 role=operator 有效。
-   * 没设权限的 Operator 按普通运营（general）对待（最小权限），
-   * 按权限挡命令的判断在 #8 的下一张子票实现。
+   * Operator 的运营权限（ADR 0006）：只对 role=operator 有效，取值
+   * 必须在 OPERATOR_PERMISSIONS 白名单里。没设权限的 Operator 按
+   * 普通运营（general）对待（最小权限）；读回白名单外的脏值时
+   * 同样不放这个键（fail-closed，#216）。
    */
   operatorPermission?: OperatorPermission;
   createdAt: Date;
@@ -451,7 +471,10 @@ export interface Repository {
     phone: string;
     role: UserRole;
     lang?: Lang;
-    /** 只对 operator 有效；非 operator 传了抛 OperatorPermissionNotAllowedError。 */
+    /**
+     * 只对 operator 有效，取值必须在 OPERATOR_PERMISSIONS 白名单里；
+     * 违反任一条抛 OperatorPermissionNotAllowedError（写库前，#216）。
+     */
     operatorPermission?: OperatorPermission;
   }): Promise<User>;
   getUser(id: string): Promise<User | undefined>;

@@ -25,6 +25,7 @@ import {
 import type { Assignment, NewJob, Repository, User } from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
+import { commandsFor } from "../auth/commands";
 import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { runMigrations } from "./migrate";
@@ -905,4 +906,118 @@ describePg("连接池的空闲连接被服务端断开（#210）", () => {
       errorSpy.mockRestore();
     }
   });
+});
+
+// #216：operator_permission 的两条 CHECK 约束与读回 fail-closed。
+// 约束挡不住的脏值（约束被 DROP 后的存量行）不能让用户页面 500，
+// 读回时对白名单外的值不放 operatorPermission 键（按普通运营对待）。
+describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("CHECK 约束：operator 带白名单外权限、非 operator 带权限都被拒绝", async () => {
+    // operator + 'admin'：违反 operator_permission 取值白名单。
+    const badPermission = pool.query(
+      `INSERT INTO users (id, phone, role, operator_permission, created_at)
+       VALUES ('op-admin', '+64211234501', 'operator', 'admin', now())`,
+    );
+    await expect(badPermission).rejects.toMatchObject({ code: "23514" });
+    await expect(badPermission).rejects.toThrow(
+      /users_operator_permission_check/,
+    );
+
+    // worker + 'general'：权限只对 operator 有效（ADR 0006）。
+    const wrongRole = pool.query(
+      `INSERT INTO users (id, phone, role, operator_permission, created_at)
+       VALUES ('worker-perm', '+64211234502', 'worker', 'general', now())`,
+    );
+    await expect(wrongRole).rejects.toMatchObject({ code: "23514" });
+    await expect(wrongRole).rejects.toThrow(
+      /users_operator_permission_role_check/,
+    );
+
+    // 约束不挡合法行：operator + 白名单内权限、普通用户不设权限。
+    await expect(
+      pool.query(
+        `INSERT INTO users (id, phone, role, operator_permission, created_at)
+         VALUES ('op-finance', '+64211234503', 'operator', 'finance', now())`,
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      pool.query(
+        `INSERT INTO users (id, phone, role, created_at) VALUES ('worker-plain', '+64211234504', 'worker', now())`,
+      ),
+    ).resolves.toBeDefined();
+  });
+
+  it("读回 fail-closed：脏值不抛错、不放 operatorPermission 键，财务命令 403", async () => {
+    // 模拟约束缺失时的脏数据：DROP 后塞一行 'admin' 的 operator。
+    await pool.query(
+      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+    );
+    let user: User | undefined;
+    try {
+      await pool.query(
+        `INSERT INTO users (id, phone, role, operator_permission, created_at)
+         VALUES ('op-dirty', '+64211234505', 'operator', 'admin', now())`,
+      );
+      // 脏值不能让用户加载抛错（否则每个页面都 500），只是没有这个键。
+      user = await repo.getUser("op-dirty");
+      expect(user).not.toHaveProperty("operatorPermission");
+      expect(await repo.getUserByPhone("+64211234505")).not.toHaveProperty(
+        "operatorPermission",
+      );
+
+      // 没有权限键 = 普通运营：财务命令照常 403（denyIfNotFinance）。
+      const commands = commandsFor(user!, marketplace(repo));
+      for (const call of [
+        () => commands.runPayout(),
+        () => commands.getLedger(),
+      ]) {
+        let caught: unknown;
+        try {
+          await call();
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).not.toBeUndefined();
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    } finally {
+      // 脏行清掉、约束加回去：不影响后面的用例。
+      await truncateAll(pool);
+      await pool.query(
+        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
+         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
+      );
+    }
+  });
+
+  /** 用本 describePg 的仓库建 Marketplace（照「两阶段提交」describePg 的 helper）。 */
+  function marketplace(repo: Repository): Marketplace {
+    return createMarketplace({
+      clock: new FakeClock(OTP_NOW),
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+      serviceFeePolicy: () => 0,
+    });
+  }
 });

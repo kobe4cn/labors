@@ -78,6 +78,13 @@
       "when": 1796860679863,
       "tag": "0010_categories_evidence_type_check",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796863676328,
+      "tag": "0011_users_operator_permission_check",
+      "breakpoints": true
     }
   ]
 }

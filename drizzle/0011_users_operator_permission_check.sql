@@ -1,0 +1,2 @@
+ALTER TABLE "users" ADD CONSTRAINT "users_operator_permission_check" CHECK ("users"."operator_permission" is null or "users"."operator_permission" in ('general', 'finance'));--> statement-breakpoint
+ALTER TABLE "users" ADD CONSTRAINT "users_operator_permission_role_check" CHECK ("users"."operator_permission" is null or "users"."role" = 'operator');

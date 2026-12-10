@@ -179,7 +179,20 @@ export const users = pgTable("users", {
   // 与 cookie 里的版本不一致就当未登录，退出前的旧 cookie 不复能用。
   sessionVersion: integer("session_version").notNull().default(0),
   createdAt: at("created_at"),
-});
+},
+// 存储层兜底（#216）：取值只在白名单里；权限只挂在 operator 行上。
+// 白名单定义在 app/core/ports.ts 的 OPERATOR_PERMISSIONS，改取值时
+// 两边一起改（读回 fail-closed 见 postgres-repository.ts 的 userFromRow）。
+(table) => [
+  check(
+    "users_operator_permission_check",
+    sql`${table.operatorPermission} is null or ${table.operatorPermission} in ('general', 'finance')`,
+  ),
+  check(
+    "users_operator_permission_role_check",
+    sql`${table.operatorPermission} is null or ${table.role} = 'operator'`,
+  ),
+]);
 
 /**
  * Assignment 下的平台内聊天（#27）：Grab 之后双方可聊，accepted 后只读。
