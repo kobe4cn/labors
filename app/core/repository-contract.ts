@@ -822,6 +822,27 @@ export function repositoryContract(
       }
     });
 
+    it("createUser 给 Operator 传白名单外的 operatorPermission（'admin' / '' / null）抛错，不写入任何行", async () => {
+      for (const [n, permission] of [
+        ["admin", "admin"],
+        ["empty", ""],
+        ["null", null],
+      ] as const) {
+        const id = `rejected-permission-${n}`;
+        await expect(
+          repo.createUser({
+            id,
+            phone: "+64211234567",
+            role: "operator",
+            operatorPermission: permission as never,
+          }),
+        ).rejects.toBeInstanceOf(OperatorPermissionNotAllowedError);
+        // 抛错发生在写库前：手机号和 id 都查不到任何行。
+        expect(await repo.getUserByPhone("+64211234567")).toBeUndefined();
+        expect(await repo.getUser(id)).toBeUndefined();
+      }
+    });
+
     it("createUser 手机号重复抛错（含并发下的唯一约束冲突）", async () => {
       await repo.createUser({ phone: "+64211234567", role: "worker" });
       await expect(
