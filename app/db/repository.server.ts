@@ -18,9 +18,11 @@ let singletonPool: Pool | undefined;
 
 /**
  * 服务端用的连接池（#210）：空闲连接被服务端断开（数据库重启、主从切换、
- * 空闲回收）时 pg 会向池发 error 事件，没有监听就是未处理异常，整个
- * react-router-serve 进程直接退出。监听里只记一行日志：连接串含密码，
- * 不能打印整个错误对象、pool.options 或 url。
+ * 空闲回收）等情况下 pg 会向池发 error 事件，没有监听就是未处理异常，
+ * 整个 react-router-serve 进程直接退出。监听里只记一行日志：连接串含
+ * 密码，不能打印整个错误对象、pool.options 或 url。文案用中性表述
+ * （#257）：error 事件不保证有 code，也不一定真是空闲连接断开，缺省时
+ * 不拼「unknown」、不断言原因，避免误导排查。
  */
 export function createServerPool(url: string): Pool {
   const pool = new Pool({
@@ -29,9 +31,9 @@ export function createServerPool(url: string): Pool {
     connectionTimeoutMillis: 5000,
   });
   pool.on("error", (err: Error & { code?: string }) => {
-    console.error(
-      `[db] 连接池的空闲连接被服务端断开：${err.message}（code: ${err.code ?? "unknown"}）`,
-    );
+    const suffix =
+      typeof err.code === "string" && err.code !== "" ? `（code: ${err.code}）` : "";
+    console.error(`[db] 连接池出错：${err.message}${suffix}`);
   });
   return pool;
 }

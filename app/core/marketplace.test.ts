@@ -2334,6 +2334,206 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
   });
 });
 
+/**
+ * Organization 夹具（#187，ADR 0007）：creator 建组织并任 admin，另加
+ * admin2 当第二个管理员，m1 是普通 Member、作为 publishedBy 发布 Job。
+ * 种子数据里没有 Organization，测试自己建。
+ */
+async function orgWithMembers(options?: SetupOptions) {
+  const ctx = await setup(options);
+  await ctx.repo.createUser({
+    id: "creator",
+    phone: "+64210000010",
+    role: "requester",
+  });
+  await ctx.repo.createUser({
+    id: "admin2",
+    phone: "+64210000011",
+    role: "requester",
+  });
+  await ctx.repo.createUser({
+    id: "m1",
+    phone: "+64210000012",
+    role: "requester",
+  });
+  const org = await ctx.repo.createOrganizationWithAdmin(
+    { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+    "creator",
+  );
+  await ctx.repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "admin2",
+    role: "admin",
+  });
+  await ctx.repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "m1",
+    role: "member",
+  });
+  return { ...ctx, org };
+}
+
+describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
+  it("发布人仍是 Member：grab、交证通知和验收提醒只发给发布人，不发给 orgId 或管理员", async () => {
+    const { marketplace, repo, notifier, sms, clock, org } =
+      await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+
+    const assignment = await marketplace.grab("w1", job.id);
+    expect(
+      notifier.notifications.filter((n) => n.userId === "m1"),
+    ).toEqual([{ userId: "m1", message: expect.stringContaining(job.id) }]);
+    // 通知不再发给 orgId（原来的行为），也不打扰其他 Member
+    expect(
+      notifier.notifications.filter(
+        (n) => n.userId === org.id || n.userId === "creator" || n.userId === "admin2",
+      ),
+    ).toEqual([]);
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    const evidenceNotice = notifier.notifications.filter(
+      (n) => n.userId === "m1" && n.message.includes("submitted completion evidence"),
+    );
+    expect(evidenceNotice).toHaveLength(1);
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    const m1 = await repo.getUser("m1");
+    expect(sms.sent).toHaveLength(1);
+    expect(sms.sent[0].phone).toBe(m1?.phone);
+    expect(sms.sent[0].message).toContain(job.id);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(clock.now());
+  });
+
+  it("发布人已被移除：通知与提醒改发全部管理员（两个都收到），不再发给 orgId 或被移除的人", async () => {
+    const { marketplace, repo, notifier, sms, clock, org } =
+      await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    expect(
+      await repo.removeOrganizationMember(org.id, "m1"),
+    ).toBe("removed");
+
+    const assignment = await marketplace.grab("w1", job.id);
+    expect(notifier.notifications.map((n) => n.userId).sort()).toEqual([
+      "admin2",
+      "creator",
+    ]);
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    expect(
+      notifier.notifications.filter(
+        (n) => n.message.includes("submitted completion evidence"),
+      ).map((n) => n.userId).sort(),
+    ).toEqual(["admin2", "creator"]);
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    const creator = await repo.getUser("creator");
+    const admin2 = await repo.getUser("admin2");
+    expect(sms.sent.map((s) => s.phone).sort()).toEqual(
+      [creator?.phone, admin2?.phone].sort(),
+    );
+    expect(sms.sent.every((s) => s.message.includes(job.id))).toBe(true);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(clock.now());
+  });
+
+  it("publishedBy 为空（Organization 发布但没记发布人）：通知与提醒发给全部管理员", async () => {
+    const { marketplace, repo, notifier, sms, clock, org } =
+      await orgWithMembers();
+    // publishedBy 只在有值时写入（ADR 0007）：不带这个键发布
+    const job = await marketplace.publishJob(publishInput(org.id));
+
+    const assignment = await marketplace.grab("w1", job.id);
+    expect(notifier.notifications.map((n) => n.userId).sort()).toEqual([
+      "admin2",
+      "creator",
+    ]);
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await marketplace.advanceToNow();
+    expect(sms.sent).toHaveLength(2);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(clock.now());
+  });
+
+  it("发多个管理员时一条 sendSms 抛错：其余照发，advanceToNow 不抛错，仍记 reminderSentAt", async () => {
+    const inner = new FakeSmsSender();
+    let failFirst = true;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        // 第一个收件人（按成员顺序是 creator）发送失败，其余照发
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    const { marketplace, repo, clock, org } = await orgWithMembers({
+      sms: flaky,
+    });
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+    await repo.removeOrganizationMember(org.id, "m1");
+
+    const assignment = await marketplace.grab("w1", job.id);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+
+    clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
+    await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+    const admin2 = await repo.getUser("admin2");
+    expect(inner.sent).toHaveLength(1);
+    expect(inner.sent[0].phone).toBe(admin2?.phone);
+    // 至少一条送达就记（#187 决定），下次推进不重发
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.reminderSentAt,
+    ).toEqual(clock.now());
+    clock.advance(3600_000);
+    await marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+  });
+});
+
 describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
   it("手动 accept 遇账本写入失败：状态不变、不记账、不通知；重试成功且只有一条 Acceptance", async () => {
     const { marketplace, repo, notifier, job, assignment } =
