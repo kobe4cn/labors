@@ -55,8 +55,7 @@ function renderCategories(rows: typeof ROWS, lang: Lang = "en"): string {
   );
 }
 
-// #180
-describe("Category 列表页：编辑链接", () => {
+describe("Category 列表页：编辑链接（#180）", () => {
   it("每行有「编辑」链接，href 指向 /operator/categories/<id>", () => {
     const html = renderCategories(ROWS);
 
