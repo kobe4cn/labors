@@ -39,7 +39,7 @@ function formatCause(cause: unknown): string {
   }
   return errors
     .map((inner) => {
-      const code = (inner as { code?: unknown }).code;
+      const code = "code" in inner ? inner.code : undefined;
       return typeof code === "string" ? `${code}: ${inner.message}` : inner.message;
     })
     .join("; ");
