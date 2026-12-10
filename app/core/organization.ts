@@ -225,21 +225,19 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
           "organization gstNumber must be 8 or 9 ASCII digits when provided",
         );
       }
-      const organization = await repo.createOrganization({
-        name,
-        nzbn: input.nzbn,
-        ...(input.gstNumber === undefined
-          ? {}
-          : { gstNumber: input.gstNumber }),
-        createdAt: clock.now(),
-      });
-      // 创建者自动成为管理员（#9 的决定）。
-      await repo.addOrganizationMember({
-        orgId: organization.id,
-        userId: actor.id,
-        role: "admin",
-      });
-      return organization;
+      // 创建者自动成为管理员（#9 的决定）：组织和 admin 成员单事务写入，
+      // 第二步失败不会留下没有管理员的孤儿组织（#247）。
+      return repo.createOrganizationWithAdmin(
+        {
+          name,
+          nzbn: input.nzbn,
+          ...(input.gstNumber === undefined
+            ? {}
+            : { gstNumber: input.gstNumber }),
+          createdAt: clock.now(),
+        },
+        actor.id,
+      );
     },
 
     async addMember(actor, orgId, rawPhone) {

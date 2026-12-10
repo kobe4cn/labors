@@ -278,33 +278,67 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(stored?.status).toBe("checkedIn");
   });
 
-  it("并发移除两个管理员（Promise.all 两个 remove）：一 removed 一 lastAdmin，剩余成员里还有一个 admin（#184）", async () => {
-    const org = await repo.createOrganization({
-      name: "并发移除管理员",
-      nzbn: "9429035681278",
-      createdAt: OTP_NOW,
-    });
-    await repo.addOrganizationMember({
-      orgId: org.id,
-      userId: "admin-1",
-      role: "admin",
-    });
-    await repo.addOrganizationMember({
-      orgId: org.id,
-      userId: "admin-2",
-      role: "admin",
-    });
+  it("createOrganizationWithAdmin 原子性：成员插入被 PG 拒绝时组织行一起回滚（#247）", async () => {
+    // PG 的 text 拒绝 \0：让第二步（成员插入）失败，第一步（组织行）
+    // 必须随事务一起回滚，不能留下没有管理员的孤儿组织。
+    await expect(
+      repo.createOrganizationWithAdmin(
+        { name: "孤儿组织", nzbn: "9429035681278", createdAt: OTP_NOW },
+        "a\0b",
+      ),
+    ).rejects.toThrow();
+    const { rows } = await pool.query<{ n: number }>(
+      "select count(*)::int as n from organizations",
+    );
+    expect(rows[0].n).toBe(0);
+  });
 
-    const results = await Promise.all([
-      repo.removeOrganizationMember(org.id, "admin-1"),
-      repo.removeOrganizationMember(org.id, "admin-2"),
-    ]);
-    // 两个事务被 organizations 行锁串行化：后到的看到只剩一个 admin，拒绝。
-    expect([...results].sort()).toEqual(["lastAdmin", "removed"]);
+  it("并发移除管理员（预热连接池，5 个 admin、10 轮 Promise.all）：每轮恰好 4 个 removed、1 个 lastAdmin，剩一个 admin（#184、#247）", async () => {
+    // 预热连接池：5 个并发删除各占一条连接，冷启动时建连接的耗时会把
+    // 并发错开成串行，测不出 organizations 行锁（#247 加固）。
+    await Promise.all(
+      Array.from({ length: 6 }, () => pool.query("select 1")),
+    );
 
-    const members = await repo.listOrganizationMembers(org.id);
-    expect(members).toHaveLength(1);
-    expect(members[0].role).toBe("admin");
+    for (let round = 0; round < 10; round++) {
+      const org = await repo.createOrganization({
+        name: `并发移除管理员 ${round}`,
+        nzbn: "9429035681278",
+        createdAt: OTP_NOW,
+      });
+      // userId 先建好真实用户：#248 会给 organization_members 补外键。
+      const admins: User[] = [];
+      for (let i = 0; i < 5; i++) {
+        admins.push(
+          await repo.createUser({
+            phone: `+6421${String(3000000 + round * 10 + i)}`,
+            role: "requester",
+          }),
+        );
+      }
+      for (const admin of admins) {
+        await repo.addOrganizationMember({
+          orgId: org.id,
+          userId: admin.id,
+          role: "admin",
+        });
+      }
+
+      const results = await Promise.all(
+        admins.map((admin) =>
+          repo.removeOrganizationMember(org.id, admin.id),
+        ),
+      );
+      // 5 个事务被 organizations 行锁串行化：后到的重读看到前面的删除
+      // 已提交，最后剩下的那个被拒成 lastAdmin，不会删成 0 个 admin。
+      expect(results.filter((r) => r === "removed")).toHaveLength(4);
+      expect(results.filter((r) => r === "lastAdmin")).toHaveLength(1);
+
+      const members = await repo.listOrganizationMembers(org.id);
+      expect(members).toHaveLength(1);
+      expect(members[0].role).toBe("admin");
+      expect(admins.some((a) => a.id === members[0].userId)).toBe(true);
+    }
   });
 
   it("verifyCode 并发（新用户带角色）：同一个码恰好一次 ok、一次 no_challenge，只建一个用户（#115）", async () => {
