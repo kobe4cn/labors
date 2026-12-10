@@ -219,3 +219,16 @@ describe("/operator loader：入口 302 到 /operator/categories", () => {
     expect(response.headers.get("Location")).toBe("/operator/categories");
   });
 });
+
+describe("zh-CN 字典：Category 按术语表当专有词保留英文", () => {
+  it("operator.categories.* 不把 Category 译成「类目」", async () => {
+    const { t } = await import("../i18n");
+    expect(t("zh-CN", "operator.categories.metaTitle")).toBe("Category · Labors");
+    expect(t("zh-CN", "operator.categories.title")).toBe("Category");
+    expect(t("zh-CN", "operator.categories.column.name")).toBe("Category");
+    expect(t("zh-CN", "operator.categories.empty")).toBe("还没有 Category。");
+    expect(t("zh-CN", "operator.categories.description")).toBe(
+      "平台维护的 Job Category，按列表顺序展示；编辑功能后续提供。",
+    );
+  });
+});
