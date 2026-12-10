@@ -18,4 +18,11 @@ export default {
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
   "worker.assignment.backToJobs": "Back to jobs",
+  // 我的工单列表（#300）：进行中 / 已完成两个分段
+  "worker.assignments.metaTitle": "My assignments · Labors",
+  "worker.assignments.title": "My assignments",
+  "worker.assignments.inProgress": "In progress",
+  "worker.assignments.completed": "Completed",
+  "worker.assignments.empty.inProgress": "No assignments in progress yet",
+  "worker.assignments.empty.completed": "No completed assignments yet",
 } as const;

@@ -39,6 +39,7 @@ export default [
   layout("routes/worker.tsx", [
     route("worker/jobs", "routes/worker.jobs.tsx"),
     route("worker/jobs/:jobId", "routes/worker.jobs.$jobId.tsx"),
+    route("worker/assignments", "routes/worker.assignments.tsx"),
     route(
       "worker/assignments/:assignmentId",
       "routes/worker.assignments.$assignmentId.tsx",
