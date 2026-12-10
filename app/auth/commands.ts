@@ -4,7 +4,8 @@
 //   输入里即使夹带 requesterId / publishedBy 也会被覆盖），不信任表单。
 // - 角色映射：requester → publishJob（可选以 Organization 名义）/ accept /
 //   reject（可选以 Organization 名义）/ registerOrganization /
-//   addOrganizationMember / removeOrganizationMember；worker → grab /
+//   addOrganizationMember / removeOrganizationMember /
+//   listOrganizationJobs（Organization 名下的全部 Job）；worker → grab /
 //   checkIn / submitCompletionEvidence / raiseDispute；operator →
 //   advanceToNow；财务 Operator（operatorPermission = "finance"）→
 //   runPayout / listPayouts / getLedger——这三个资金命令只有财务权限能调，
@@ -49,6 +50,7 @@ import type {
   UserRole,
 } from "../core/ports";
 import { OrganizationMemberExistsError } from "../core/ports";
+import type { RequesterJobRow } from "../requester/job-rows";
 
 /**
  * 发布命令不含 requesterId / publishedBy：操作者取自会话、发布者由
@@ -105,6 +107,12 @@ export interface Commands {
   ): Promise<OrganizationMember>;
   /** 管理员移除 Member（不能移除最后一个管理员）。 */
   removeOrganizationMember(orgId: string, userId: string): Promise<void>;
+  /**
+   * Member（含管理员）列出 Organization 名下的全部 Job——所有 Member
+   * 发布的，不含个人名义发布的（#186，ADR 0007：列表对全体 Member 可
+   * 见，成员关系每次实时查）。
+   */
+  listOrganizationJobs(orgId: string): Promise<RequesterJobRow[]>;
   /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
@@ -321,6 +329,13 @@ export function commandsFor(
       } catch (error) {
         throw organizationErrorResponse(error);
       }
+    },
+    async listOrganizationJobs(orgId) {
+      // 顺序同其他组织命令：先角色、再成员关系（orgIdIfMember 实时查库，
+      // 非法 orgId 含 NUL 也在这层挡下）、最后才碰仓库列表。
+      denyIfNot("requester");
+      const id = await orgIdIfMember(orgId);
+      return denyIfNoOrganizations().listJobRows(id);
     },
   };
 }
