@@ -126,6 +126,16 @@ export default function OperatorCategoriesPage() {
       <PageHeader
         title={t(lang, "operator.categories.title")}
         description={t(lang, "operator.categories.description")}
+        actions={
+          // 入口链接（#365）：写法同行内 Edit 链接（#338），文案复用
+          // 新增页标题键（en "New category"，不另加 i18n 键）。
+          <Link
+            to="/operator/categories/new"
+            className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+          >
+            {t(lang, "operator.categoryNew.title")}
+          </Link>
+        }
       />
       <DataTable
         columns={columns}
