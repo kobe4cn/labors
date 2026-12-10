@@ -1307,25 +1307,33 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
   });
 
   it("读回 fail-closed：脏值不抛错、不放 operatorPermission 键，财务命令 403", async () => {
-    // 模拟约束缺失时的脏数据：DROP 后塞一行 'admin' 的 operator。
-    await pool.query(
-      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
-    );
+    // 模拟约束缺失时的脏数据（#373 隔离改造）：不再在共享测试库的
+    // public 上裸 DROP / ADD 约束——进程中途被杀会一直缺约束。改在
+    // max:1 的独立池上开事务做：pg 归还连接时不结束事务，同池的后续
+    // 查询（含 drizzle 仓库）复用同一条在事务里的连接，看得到未提交的
+    // 脏行；结束 ROLLBACK 恢复约束、脏行消失。进程被杀时连接断开，
+    // 服务端自动回滚，public 的 CHECK 从没真被 DROP 过。
+    const txPool = new Pool({ connectionString: pgTestUrl(), max: 1 });
+    const txRepo = new PostgresRepository(txPool);
+    await txPool.query("BEGIN");
     let user: User | undefined;
     try {
-      await pool.query(
+      await txPool.query(
+        `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+      );
+      await txPool.query(
         `INSERT INTO users (id, phone, role, operator_permission, created_at)
          VALUES ('op-dirty', '+64211234505', 'operator', 'admin', now())`,
       );
       // 脏值不能让用户加载抛错（否则每个页面都 500），只是没有这个键。
-      user = await repo.getUser("op-dirty");
+      user = await txRepo.getUser("op-dirty");
       expect(user).not.toHaveProperty("operatorPermission");
-      expect(await repo.getUserByPhone("+64211234505")).not.toHaveProperty(
+      expect(await txRepo.getUserByPhone("+64211234505")).not.toHaveProperty(
         "operatorPermission",
       );
 
       // 没有权限键 = 普通运营：财务命令照常 403（denyIfNotFinance）。
-      const commands = commandsFor(user!, marketplace(repo));
+      const commands = commandsFor(user!, marketplace(txRepo));
       for (const call of [
         () => commands.runPayout(),
         () => commands.getLedger(),
@@ -1340,13 +1348,16 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
         expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
       }
     } finally {
-      // 脏行清掉、约束加回去：不影响后面的用例。
-      await truncateAll(pool);
-      await pool.query(
-        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
-         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
-      );
+      await txPool.query("ROLLBACK");
+      await txPool.end();
     }
+
+    // ROLLBACK 后 public 的约束在、脏行不在（隔离改造没破坏结构）。
+    const constraint = await pool.query(
+      `SELECT 1 FROM pg_constraint WHERE conname = 'users_operator_permission_check'`,
+    );
+    expect(constraint.rowCount).toBe(1);
+    expect(await repo.getUser("op-dirty")).toBeUndefined();
   });
 
   /** 用本 describePg 的仓库建 Marketplace（照「两阶段提交」describePg 的 helper）。 */
@@ -1760,10 +1771,13 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
 // #339：users.operator_permission 为空值 / 脏值的 Operator 按 general 对待
 // （读回 fail-closed，见 postgres-repository.ts 的 userFromRow），Category
 // 两个路由（requireOperator 不传 permission）都放行且正常返回数据。用真
-// PostgreSQL 造脏值：CHECK 约束只是兜底，先 DROP 再直插，loader 断言完
-// 在 finally 里删掉脏行、把约束加回去（ADD 校验全表，脏行在场加不回）；
-// NULL 走 createUser，不用去约束。放在本文件而不是路由目录：连测试库的
-// 用例只能放这里（#129 守卫），loader 走真的 getServerRepository 单例。
+// PostgreSQL 造脏值：CHECK 约束只是兜底，脏值行插在独立 schema 里的
+// shadow users（LIKE 建表不带 CHECK），单例池临时用 search_path 命中它
+// （#373 隔离改造：不再在共享测试库的 public 上裸 DROP / ADD 约束——
+// loader 走单例池，看不到别的连接未提交的行，事务里 ALTER 还会锁表，
+// 只能换 schema），finally 里 DROP SCHEMA；NULL 走 createUser，不用造
+// 脏值。放在本文件而不是路由目录：连测试库的用例只能放这里（#129
+// 守卫），loader 走真的 getServerRepository 单例。
 describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行", () => {
   let pool: Pool;
 
@@ -1843,26 +1857,42 @@ describePg("Category 路由门禁：权限列空值 / 脏值按 general 放行",
         await assertBothLoadersAllow(cookie);
         return;
       }
-      // 断言要在窗口里跑：ADD CONSTRAINT 会校验全表，脏行必须在场测完
-      // loader、在加回约束前删掉（写法同上面的「读回 fail-closed」）。
+      // 独立 schema 造脏值（#373 隔离改造）：不再在共享测试库的 public
+      // 上裸 DROP / ADD 约束。loader 走 getServerRepository 单例池，
+      // 看不到别的连接未提交的行、事务里 ALTER 还会锁表卡死，所以用
+      // 不了「读回 fail-closed」的事务写法，只能在 shadow schema 里放
+      // 一张不带 CHECK 的 users（LIKE 建表不复制 CHECK），把单例池的
+      // DATABASE_URL 临时指到 search_path 命中它的连接串：loader 读
+      // users 先命中 shadow 表，categories 等落回 public。finally 里
+      // 恢复 env、关单例池、DROP SCHEMA；进程中途被杀时 public 的
+      // CHECK 约束从没被动过。schema 名带进程号和随机后缀防并行互撞。
+      const schema = `cat_gate_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+      await pool.query(`CREATE SCHEMA ${schema}`);
       await pool.query(
-        `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+        `CREATE TABLE ${schema}.users (LIKE public.users INCLUDING DEFAULTS)`,
       );
+      const base = pgTestUrl() as string;
+      const shadowUrl =
+        base +
+        (base.includes("?") ? "&" : "?") +
+        "options=" +
+        encodeURIComponent(`-c search_path=${schema},public`);
+      const originalUrl = process.env.DATABASE_URL;
+      process.env.DATABASE_URL = shadowUrl;
+      await closeServerRepository();
       try {
         await pool.query(
-          `INSERT INTO users (id, phone, role, operator_permission, created_at)
+          `INSERT INTO ${schema}.users (id, phone, role, operator_permission, created_at)
            VALUES ($1, $2, 'operator', $3, now())`,
           [id, phone, permission],
         );
+        // commitLogin 也走单例池读 users（取 sv），必须在 env 切换之后调。
         const cookie = await commitLogin(new Request("http://x/"), id);
         await assertBothLoadersAllow(cookie);
       } finally {
-        // 删掉本用例的脏行再把约束加回去：ADD 会校验全表，脏行在场加不回。
-        await pool.query(`DELETE FROM users WHERE id = $1`, [id]);
-        await pool.query(
-          `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
-           CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
-        );
+        process.env.DATABASE_URL = originalUrl;
+        await closeServerRepository();
+        await pool.query(`DROP SCHEMA ${schema} CASCADE`);
       }
     },
   );
