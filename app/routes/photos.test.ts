@@ -432,3 +432,10 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     await expectRejected(cookie, getSpy, value);
   });
 });
+
+describe("/photos/:ref 路由级响应头（决定 B1，.data 变体也要带）", () => {
+  it("headers() 声明 Cache-Control: private, no-store", async () => {
+    const photos = await import("./photos");
+    expect(photos.headers()).toEqual({ "Cache-Control": "private, no-store" });
+  });
+});

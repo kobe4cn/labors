@@ -14,6 +14,13 @@ import { getServerRepository } from "../db/repository.server";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 
+// 路由级响应头：loader 自己的 Response 已带这些头，但 `/photos/<ref>.data`
+// 由框架把 loader 结果包成 turbo-stream 另发，不会带上 loader 的头。这里
+// 再声明一次，保证两种请求都不被共享缓存存下（#236 决定 B1）。
+export function headers() {
+  return { "Cache-Control": "private, no-store" };
+}
+
 export async function loader({ params, request }: Route.LoaderArgs) {
   // 先登录、再校验不可信的 ref、再查授权：全部通过后才碰存储。
   const user = await requireUser(request);
