@@ -209,6 +209,98 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
   });
 });
 
+describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 基于 validForm 覆盖若干字段（其余不动），返回整份提交的表单。 */
+  function formWith(overrides: Partial<Record<string, string>>): FormData {
+    const form = validForm();
+    for (const [name, value] of Object.entries(overrides)) {
+      if (value !== undefined) {
+        form.set(name, value);
+      }
+    }
+    return form;
+  }
+
+  it.each([
+    {
+      label: "开始时间在过去（date 2027-01-09）→ errors.start = startInPast",
+      form: formWith({ title: "  Garden tidy-up  ", date: "2027-01-09" }),
+      field: "start",
+      code: "startInPast",
+      // 标题带边缘空白：values 保留原始字符串，不按 trim 后的入库值回填。
+      values: {
+        title: "  Garden tidy-up  ",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-01-09",
+        start: "09:00",
+        end: "11:00",
+      },
+    },
+    {
+      label: "开始时间晚于发布后 60 天（date 2027-03-15）→ errors.start = startTooFar",
+      form: formWith({ date: "2027-03-15" }),
+      field: "start",
+      code: "startTooFar",
+      values: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-03-15",
+        start: "09:00",
+        end: "11:00",
+      },
+    },
+    {
+      label: "结束时间不晚于开始（11:00–09:00）→ errors.end = endNotAfterStart",
+      form: formWith({ start: "11:00", end: "09:00" }),
+      field: "end",
+      code: "endNotAfterStart",
+      values: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-01-15",
+        start: "11:00",
+        end: "09:00",
+      },
+    },
+  ])(
+    "$label：400、values 逐字保留、不扣款不建单不记账",
+    async ({ form, field, code, values }) => {
+      const { route, cookie } = await loginRequester();
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as {
+        data: {
+          errors: Record<string, string>;
+          values: Record<string, string>;
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({ [field]: code });
+      expect(result.data.values).toEqual(values);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+});
+
 describe("/requester/jobs/new action：门禁", () => {
   it("未登录：302 到 /login", async () => {
     const { route } = await loadRoutes();
