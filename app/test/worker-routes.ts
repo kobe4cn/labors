@@ -47,7 +47,6 @@ export async function workerRouteMarketplaceModule() {
     InMemoryPhotoStore,
     InMemoryRepository,
   } = await import("../core/fakes");
-  const { PLACEHOLDER_SERVICE_FEE_POLICY } = await import("../core/service-fee");
   return {
     getServerMarketplace: () =>
       createMarketplace({
@@ -58,7 +57,6 @@ export async function workerRouteMarketplaceModule() {
         translator: new FakeTranslator(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-        serviceFeePolicy: PLACEHOLDER_SERVICE_FEE_POLICY,
       }),
     // worker 路由不读这个开关；给个与实现同形的占位。
     isPaymentGatewayAvailable: () => true,

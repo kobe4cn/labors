@@ -1,7 +1,7 @@
 // 服务端 Marketplace 组装（#168）：页面 action 统一从这里拿 Marketplace。
 // 依赖全部来自注入的 ports（ADR 0005）：时钟读系统时间、Repository 与照片
 // 存储用各自的服务端单例、通知 / 翻译 / 短信用 fake（真实渠道未接），
-// Service Fee 用占位费率（./service-fee）。
+// Service Fee 按 Job 的 Category 快照费率算。
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
 // app/db/repository.server.ts）。
@@ -12,7 +12,6 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { PaymentGateway } from "./ports";
 import { FakeNotifier, FakePaymentGateway, FakeTranslator } from "./fakes";
 import { createMarketplace, type Marketplace } from "./marketplace";
-import { PLACEHOLDER_SERVICE_FEE_POLICY } from "./service-fee";
 
 /**
  * 生产环境的支付网关是惰性的（#235，#49 人的决定 A1）：组装 Marketplace
@@ -46,7 +45,6 @@ export function getServerMarketplace(): Marketplace {
     translator: new FakeTranslator(),
     sms: new ConsoleSmsSender(),
     photos: getServerPhotoStore(),
-    serviceFeePolicy: PLACEHOLDER_SERVICE_FEE_POLICY,
   });
   return singleton;
 }

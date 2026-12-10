@@ -790,7 +790,6 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-      serviceFeePolicy: () => 0,
       dueRules,
     });
   }
@@ -1152,7 +1151,6 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
       translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-      serviceFeePolicy: () => 0,
     });
   }
 });
@@ -1334,7 +1332,6 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-      serviceFeePolicy: () => 0,
     });
     const organizations = createOrganizations({ repo, clock });
     return { marketplace, payments, organizations };
