@@ -41,7 +41,7 @@ Worker 的能力与经验等级，由完成单数、评分和 Credential 决定�
 _Avoid_: 等级分、Level、Rank
 
 **Reliability**:
-Worker 的履约可靠度，由放弃、违约和 Dispute 败诉记录决定，过低时限制 Grab，与 Tier 相互独立。
+Worker 的履约可靠度，由放弃、违约和 Dispute 败诉记录决定，过低时限制 Grab，与 Tier 相互独立。只有裁决为全退 Requester 才算 Dispute 败诉，按比例拆分不算。
 _Avoid_: 信用分、Credit score、Trust score
 
 **Favorite**:
@@ -123,8 +123,12 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。资金类裁决（全付、全退、拆分）结案后该单不进入质保期；Rework 返工后重新验收的照常进入质保期。
 _Avoid_: 投诉、Complaint、Claim
+
+**Bad-faith Flag**:
+Operator 裁决 Dispute 时对恶意发起该 Dispute 的 Requester 打的标记，须填写理由，可由 Operator 附理由撤销；被标记的 Requester 发布的 Job，Worker 在 Grab 前会看到不含细节的中性风险提示。
+_Avoid_: 黑名单、Blacklist、恶意用户
 
 **Cancellation**:
 Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Call-out Fee。
@@ -145,7 +149,7 @@ _Avoid_: Deposit、定金、预付款
 _Avoid_: 尾款、质保金、Warranty fee、Holdback
 
 **Guarantee**:
-质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。
+质保期内 Dispute 裁决退款时，平台用自有资金赔付 Requester 的兜底，之后再向 Worker 追偿。经资金类 Dispute 裁决结案的单子不进入质保期，因此不会再由 Guarantee 赔付。
 _Avoid_: 保险、Insurance、Warranty、赔付金
 
 **Additional Bonus**:
