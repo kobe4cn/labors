@@ -44,9 +44,10 @@ function loaderArgs(
   } as Route.LoaderArgs;
 }
 
+// body 收宽到 BodyInit：除了表单，还要能发畸形请求体的原始字节（#326）。
 function actionArgs(
   categoryId: string,
-  body: FormData,
+  body: BodyInit,
   headers: Record<string, string> = {},
 ): Route.ActionArgs {
   return {
@@ -266,6 +267,25 @@ describe("/operator/categories/:categoryId action：非法参数", () => {
     expect(result.init.status).toBe(400);
     expect(result.data.errors.callOutFee).toBe("invalid");
     expect(result.data.values.callOutFee).toBe("-5");
+    expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
+  });
+});
+
+describe("/operator/categories/:categoryId action：畸形请求体（#326）", () => {
+  it("Content-Type: application/json：400（不是 500），库里不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("plumbing", '{"callOutFee":"90"}', {
+          Cookie: cookie,
+          "Content-Type": "application/json",
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
     expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
   });
 });

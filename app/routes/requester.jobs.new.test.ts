@@ -565,6 +565,37 @@ describe("/requester/jobs/new action：门禁", () => {
   });
 });
 
+describe("/requester/jobs/new action：畸形请求体（#326）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("Content-Type: application/json：400（不是 500），不建单、不扣款、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs('{"title":"Garden tidy-up"}', {
+          Cookie: cookie,
+          "Content-Type": "application/json",
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+  });
+});
+
 describe("/requester/jobs/new loader", () => {
   function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
     return {

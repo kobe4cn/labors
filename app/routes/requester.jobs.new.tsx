@@ -29,6 +29,7 @@ import {
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
 import { categoryNameKey, t } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -84,7 +85,7 @@ export async function action({ request }: Route.ActionArgs) {
   if (!isPaymentGatewayAvailable()) {
     return data({ paymentsUnavailable: true }, { status: 503 });
   }
-  const form = await request.formData();
+  const form = await readFormData(request);
   const parsed = parsePublishForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
