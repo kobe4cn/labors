@@ -1,5 +1,4 @@
 // Button 渲染测试：node 环境用 renderToStaticMarkup 断言 HTML（#52 决定，不引入 jsdom）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";

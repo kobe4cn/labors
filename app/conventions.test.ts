@@ -18,11 +18,18 @@ const appDir = fileURLToPath(new URL("./", import.meta.url));
 // 新增豁免必须在这里写明理由。
 const SAME_ORIGIN_EXEMPT = new Map<string, string>([]);
 
-// 允许直接读 Job 的路由（#203）：只有 requester 自己的页面——本人发布的单
-// 本来就看得到全部字段，不经过 jobViewFor 裁剪。按相对路径精确匹配。
+// 允许直接读 Job 的路由（#203）：requester 自己的页面——本人发布的单
+// 本来就看得到全部字段，不经过 jobViewFor 裁剪；Worker 的 Assignment 列表
+// （#300）——查询门面只有 listOpenJobs（Grab 后的单不在内），本页从 Job
+// 只取标题，行字段逐个下发（id / title / status），地址等其余字段不下发。
+// 按相对路径精确匹配。
 const JOB_READ_EXEMPT = new Map<string, string>([
   ["routes/requester.jobs.tsx", "requester 自己的页面：列表 loader 直接 repo.listJobs()"],
   ["routes/requester.jobs.$jobId.tsx", "requester 自己的页面：详情 loader 直接 repo.getJob()"],
+  [
+    "routes/worker.assignments.tsx",
+    "Worker 自己的 Assignment 列表（#300）：门面没有「全部状态 Job」的查询，只取标题且逐字段下发",
+  ],
 ]);
 
 const ACTION_EXPORT =

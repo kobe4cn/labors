@@ -1,6 +1,5 @@
 // StatusBadge 渲染测试：颜色（*-soft 底 + 同系文字色）、图标、文字三者齐全
 // （MASTER.md 第 8 节，状态不只靠颜色区分）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 

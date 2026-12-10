@@ -1,7 +1,6 @@
 // PhotoWatermark 渲染测试（issue 167，#40 决定 2-A）：有定位时叠加采集时间与
 // 4 位小数坐标（补零），无定位显示「未提供定位」；照片 src 原样不变，
 // 文字是叠在图片上的独立元素；定位与水印文字都不进 console。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 

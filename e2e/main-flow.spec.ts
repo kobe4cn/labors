@@ -120,18 +120,47 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
     await expect(page.getByText("NZ$1,000,000.01")).toHaveCount(0);
 
-    // 改成恰好等于上限：提示消失，汇总卡照常显示。
+    // 改成恰好等于上限：提示消失，汇总卡照常显示。没选 Category 时
+    // Service Fee 是 0（#305），Job 价格行与合计行金额相同，用 .first()
+    // 避免 strict mode 歧义。
     await price.fill("1000000");
     await expect(
       page.getByText("Enter a job price of NZ$1,000,000 or less."),
     ).toHaveCount(0);
-    await expect(page.getByText("NZ$1,000,000.00")).toBeVisible();
+    await expect(page.getByText("NZ$1,000,000.00").first()).toBeVisible();
 
     // 价格 0：提交前就提示（不再出 0 元单，服务端另有一道）。
     await price.fill("0");
     await expect(
       page.getByText("The job price must be more than NZ$0."),
     ).toBeVisible();
+  });
+
+  // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建
+  // 也能测）。提交走不到 Core（生产没有支付网关，发布 POST 直接 503），
+  // 表单提交路径的断言由路由测试与浏览器验收覆盖。
+  test("发布页：Category 下拉与按所选费率的合计卡预览（#305）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    // 下拉：空值 placeholder + 15 个预置项，第一项 Delivery / pickup
+    //（option 不是 input，首项空值改看 select 自身的值）。
+    const category = page.getByLabel("Category");
+    const options = category.locator("option");
+    await expect(options).toHaveCount(16);
+    await expect(category).toHaveValue("");
+    await expect(options.nth(1)).toHaveText("Delivery / pickup");
+
+    // 选 Plumbing、价格 150：合计卡按预置费率 5% + $0.30 实时算
+    //（15000 → 750 + 30 = 780）。
+    await category.selectOption("plumbing");
+    await page.getByLabel("Job price").fill("150");
+    await expect(page.getByText("NZ$7.80")).toBeVisible();
+    await expect(page.getByText("NZ$157.80")).toBeVisible();
+
+    // 切回 placeholder：没选 Category 时 fee 回落 0。
+    await category.selectOption("");
+    await expect(page.getByText("NZ$7.80")).toHaveCount(0);
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
@@ -237,7 +266,13 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "E2E main flow job" }),
     ).toBeVisible();
-    await expect(page.getByText("Grabbed")).toBeVisible();
+    // 状态徽章在 h1 里；#301 起详情页顶部 Timeline 也有「已抢单」节点，
+    // 按 heading 限定到徽章，避免 getByText 命中两个元素。
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .locator("span", { hasText: /^Grabbed$/ }),
+    ).toBeVisible();
   });
 
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
@@ -247,6 +282,22 @@ test.describe.serial("主链路", () => {
     await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
     // 「别的 Requester」那张仍是 open，标题相同，还在列表里。
     await expect(page.getByText("E2E main flow job")).toBeVisible();
+  });
+
+  // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
+  // 卡片链接到 Assignment 详情；此时还没验收，「已完成」是空状态。
+  // 同名单按卡片链接的 href 区分（同上）。
+  test("worker-1 我的工单：进行中出现刚抢的单（#300）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/assignments");
+
+    const card = page.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("E2E main flow job");
+    await expect(card.getByText("Grabbed", { exact: true })).toBeVisible();
+    await expect(
+      page.getByText("No completed assignments yet"),
+    ).toBeVisible();
   });
 
   // #153（手机布局 2/2，票面 Browser check 的长内容情况）：390×844 下可抢
@@ -399,8 +450,74 @@ test.describe.serial("主链路", () => {
   // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在
   // 下一个用例里代做（support/flow 直调 Marketplace 命令）。抢单已由上面
   // worker-1 的 UI 用例完成（#235）。
-  test.fixme("Worker 视图：我的工单与 Timeline（#237）", async () => {});
   test.fixme("Worker 的 Check-in 与提交 Completion Evidence（#238）", async () => {});
+
+  // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
+  // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
+  // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
+  // 那张单还是 grabbed，正好是第 1 步要的「已签到是当前步」。
+  test("Worker 视图：Assignment 详情 Timeline 与「我的工单」导航（#301）", async () => {
+    const page = workerPage!;
+
+    // 1. 刚抢的单（grabbed）：Timeline 在页面顶部（Time Window 卡片之前）。
+    await page.goto(`/worker/assignments/${assignmentId}`);
+
+    const items = page.locator("ol li");
+    await expect(items).toHaveCount(5);
+    await expect(items.nth(0)).toContainText("Grabbed");
+    // done 节点带服务端格式化好的时间（奥克兰时区，en 串）。
+    await expect(items.nth(0).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(1)).toContainText("Checked in");
+    await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
+    // 当前步不带时间：只有一个 label 段落。
+    await expect(items.nth(1).locator("p")).toHaveCount(1);
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(2)).not.toHaveAttribute("aria-current");
+    await expect(items.nth(3)).toContainText("Accepted");
+    await expect(items.nth(3)).not.toHaveAttribute("aria-current");
+    await expect(items.nth(4)).toContainText("Paid out");
+    await expect(items.nth(4)).not.toHaveAttribute("aria-current");
+    // 顶部位置：Timeline 在 Time Window 卡片上方。
+    const timelineBox = await page.locator("ol").boundingBox();
+    const windowBox = await page.getByText("Time Window").boundingBox();
+    expect(timelineBox!.y).toBeLessThan(windowBox!.y);
+
+    // 2. grabAndCheckIn 另造一张单（checkedIn）：已签到 done 带时间，
+    //    已提交完工凭证是当前步。
+    const timelineJob = await publishE2eJob("requester-1", "E2E timeline job");
+    const checkedInAssignment = await grabAndCheckIn("worker-1", timelineJob.id);
+    await page.goto(`/worker/assignments/${checkedInAssignment.id}`);
+
+    await expect(items.nth(0)).toContainText("Grabbed");
+    await expect(items.nth(0).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(1)).toContainText("Checked in");
+    await expect(items.nth(1).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(2)).toContainText("Evidence submitted");
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+
+    // 3. 底部导航的「我的工单」是当前项；点进去到列表页仍高亮。
+    const myAssignments = page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Assignments", exact: true });
+    await expect(myAssignments).toHaveAttribute("aria-current", "page");
+    await myAssignments.click();
+    await expect(page).toHaveURL(/\/worker\/assignments$/);
+    await expect(myAssignments).toHaveAttribute("aria-current", "page");
+
+    // 4. worker-2 打开第 1 步的 URL：别人的单，404 错误页。
+    const worker2 = worker2Page!;
+    const response = await worker2.goto(`/worker/assignments/${assignmentId}`);
+    expect(response?.status()).toBe(404);
+    await expect(
+      worker2.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
+  });
 
   test("第一张 Job：夹具代 worker-1 推进，详情页状态逐步到 Accepted", async () => {
     const page = requesterPage!;
@@ -415,6 +532,25 @@ test.describe.serial("主链路", () => {
 
     await acceptAssignment("requester-1", assignmentId);
     await expectJobStatus(page, jobId, "Accepted");
+  });
+
+  // 我的工单列表（#300）：验收后这张单挪到「已完成」，「进行中」不再有
+  // 它（此时 worker-1 名下还在进行中的有 race job 与 #301 步造的
+  // E2E timeline job 两张，都不影响「这张单不在进行中」的断言）。
+  test("worker-1 我的工单：验收后单挪到已完成（#300）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/assignments");
+
+    const card = page.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+    await expect(card).toBeVisible();
+    await expect(card.getByText("Accepted", { exact: true })).toBeVisible();
+    // 分组按小节标题区分：这张单不在「进行中」小节里。
+    const inProgress = page.locator("section", {
+      has: page.getByRole("heading", { name: "In progress" }),
+    });
+    await expect(
+      inProgress.locator(`a[href="/worker/assignments/${assignmentId}"]`),
+    ).toHaveCount(0);
   });
 
   test.fixme("Requester 在详情页确认验收（#239）", async () => {});

@@ -1,7 +1,6 @@
 // /dev/ui 展示页测试：loader 的语言改从 getLang（用户偏好 / lang cookie，
 // #76）取、生产构建 404（#5 决定 4）、中英文渲染都来自字典（含 8 个状态
 // 徽章、Requester/Worker 两版价格拆分）。
-// 注意：本文件在 no-raw-colors 守卫的扫描范围内，不能出现裸 hex / Tailwind 原色类字面量。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";

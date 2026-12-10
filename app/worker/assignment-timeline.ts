@@ -1,0 +1,72 @@
+// Worker 的 Assignment 详情 Timeline（#301，design-system/labors/pages/
+// worker.md「Assignment 详情」）：5 个节点按已抢单 → 已签到 → 已提交完工
+// 凭证 → 已验收 → 已打款，从 Assignment 的状态与各步发生时刻推出来。
+// 放 app/worker/ 的理由同 assignment-list.ts（ADR 0005：core 保持领域
+// 核心，页面展示逻辑是展示层关注点）。
+// done 节点带发生时刻，在服务端就格式化成串——组件里不格式化 Date
+//（SSR 与客户端的时区 / 语言不同会水合不一致，app/ui/timeline.tsx 头注释）。
+// rejected / disputed 的节点判法见 #237 上的 sandcastle:decided 评论
+//（选项 A）：打回后凭证步回到 current、不带时间（旧凭证不作数，轮到
+// Worker 重交）；争议中前三个 done，「已验收」是 current（在等结论）。
+// 「已打款」一律 upcoming、不带时间：Payout 按 Worker 汇总（账本记到
+// Worker 名下），单张工单拿不到打款时刻，不读账本去推断。
+import type { Assignment, AssignmentStatus } from "../core/ports";
+import { t, type Lang } from "../i18n";
+import { formatDateTime } from "../i18n/datetime";
+import type { TimelineItem } from "../ui/timeline";
+
+const STEP_LABEL_KEYS = [
+  "common.status.grabbed",
+  "common.status.checkedIn",
+  "common.status.evidenceSubmitted",
+  "common.status.accepted",
+  "common.status.paidOut",
+] as const;
+
+/**
+ * 各状态推到第几步：done 是已完成的前几步（1 = 只有已抢单），current
+ * 是当前步（accepted 没有——验收之后没有「下一步」，只剩等打款）。
+ * checkedIn 与 rejected 都是前两步 done、第三步 current，差别只在
+ * rejected 的凭证步不该带时间（见上）；evidenceSubmitted 与 disputed
+ * 的差别也只在 disputed 的凭证可能根本没交过。
+ */
+const STATUS_STEPS: Record<
+  AssignmentStatus,
+  { done: number; current?: number }
+> = {
+  grabbed: { done: 1, current: 1 },
+  checkedIn: { done: 2, current: 2 },
+  evidenceSubmitted: { done: 3, current: 3 },
+  rejected: { done: 2, current: 2 },
+  disputed: { done: 3, current: 3 },
+  accepted: { done: 4 },
+};
+
+/** done 节点各步的发生时刻（缺字段时该步 done 但不带时间）。 */
+function stepTimes(assignment: Assignment): Array<Date | undefined> {
+  return [
+    assignment.grabbedAt,
+    assignment.checkedInAt,
+    assignment.evidence?.submittedAt,
+    assignment.acceptedAt,
+  ];
+}
+
+export function assignmentTimeline(
+  assignment: Assignment,
+  lang: Lang,
+): TimelineItem[] {
+  const { done, current } = STATUS_STEPS[assignment.status];
+  const times = stepTimes(assignment);
+  return STEP_LABEL_KEYS.map((key, index) => {
+    let state: TimelineItem["state"] = "upcoming";
+    if (index < done) state = "done";
+    else if (index === current) state = "current";
+    const time = index < done ? times[index] : undefined;
+    return {
+      label: t(lang, key),
+      state,
+      time: time ? formatDateTime(time, lang) : undefined,
+    };
+  });
+}

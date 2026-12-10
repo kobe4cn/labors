@@ -6,7 +6,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/requester.jobs.new";
+import { PRESET_CATEGORIES } from "../core/category";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
+import { serializeLangCookie } from "../i18n/lang.server";
+import {
+  controlChars,
+  invisibleAndBidi,
+  slashBackslash,
+} from "../test/malicious-inputs";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -78,7 +85,7 @@ function actionArgs(
   } as Route.ActionArgs;
 }
 
-/** 一份能发布的表单：2027-01-15 09:00–11:00 NZDT。 */
+/** 一份能发布的表单：2027-01-15 09:00–11:00 NZDT，Category 选 plumbing。 */
 function validForm(): FormData {
   const form = new FormData();
   form.set("title", "Garden tidy-up");
@@ -87,6 +94,7 @@ function validForm(): FormData {
   form.set("date", "2027-01-15");
   form.set("start", "09:00");
   form.set("end", "11:00");
+  form.set("categoryId", "plumbing");
   return form;
 }
 
@@ -129,11 +137,12 @@ describe("/requester/jobs/new action：主路径", () => {
     const job = await state.repo!.getJob(jobId!);
     expect(job?.title).toBe("Garden tidy-up");
     expect(job?.price).toBe(15000);
-    // 发布即收 Service Fee（占位费率 10%）：15000 → 1500（ADR 0004）。
+    // 发布即收 Service Fee：按所选 Category（plumbing）的费率 5% + $0.30
+    // 算：15000 → 780（#305；ADR 0004 价格透明）。
     const fee = (await state.repo!.listLedgerEntries()).find(
       (entry) => entry.to === "FEE",
     );
-    expect(fee?.amount).toBe(1500);
+    expect(fee?.amount).toBe(780);
     expect(fee?.jobId).toBe(jobId);
   });
 
@@ -243,7 +252,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 
-  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 110_000_000 分", async () => {
+  it("价格恰好等于上限 1000000：302，按 Job 价格 + Service Fee 扣款 105_000_030 分", async () => {
     const { route, cookie } = await loginRequester();
     const form = validForm();
     form.set("price", "1000000");
@@ -253,8 +262,9 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     )) as Response;
 
     expect(response.status).toBe(302);
+    // Service Fee 按预置费率 5% + $0.30：100_000_000 → 5_000_030。
     expect(state.gateway!.charges).toEqual([
-      expect.objectContaining({ requesterId: "requester-1", amount: 110_000_000 }),
+      expect.objectContaining({ requesterId: "requester-1", amount: 105_000_030 }),
     ]);
   });
 });
@@ -296,6 +306,7 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         date: "2027-01-09",
         start: "09:00",
         end: "11:00",
+        categoryId: "plumbing",
       },
     },
     {
@@ -310,6 +321,7 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         date: "2027-03-15",
         start: "09:00",
         end: "11:00",
+        categoryId: "plumbing",
       },
     },
     {
@@ -324,6 +336,7 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         date: "2027-01-15",
         start: "11:00",
         end: "09:00",
+        categoryId: "plumbing",
       },
     },
   ])(
@@ -349,6 +362,105 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
   );
+});
+
+describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 恶意 / 越权 id 的预期码：表单层先拦 trim 后为空的 → required，其余交给 Core 统一按 categoryUnavailable 拒绝。 */
+  function expectedCode(value: string): string {
+    return value.trim() === "" ? "required" : "categoryUnavailable";
+  }
+
+  it("未选 Category（空串）：400 errors.categoryId = required，不扣款、不建单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("categoryId", "");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as {
+      data: { errors: Record<string, string>; values: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({ categoryId: "required" });
+    // 其他输入原样保留（400 回填）。
+    expect(result.data.values.title).toBe("Garden tidy-up");
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  // 恶意输入（#305）：篡改的 categoryId 不在表单层校验格式，原样传给 Core，
+  // 由 CATEGORY_ID 白名单与 loadCategorySnapshot 拒绝——不建单、不扣款、
+  // 不记账、不抛 5xx。用共用恶意输入用例集，不另抄一套。
+  it.each([
+    { label: "不存在的 id nonexistent", value: "nonexistent", code: "categoryUnavailable" },
+    ...controlChars.map(({ label, value }) => ({
+      label,
+      value,
+      code: expectedCode(value),
+    })),
+    ...slashBackslash.map(({ label, value }) => ({
+      label,
+      value,
+      code: expectedCode(value),
+    })),
+    ...invisibleAndBidi.map(({ label, value }) => ({
+      label,
+      value,
+      code: expectedCode(value),
+    })),
+  ])("categoryId（$label）：400 errors.categoryId = $code，不扣款、不建单、不记账", async ({ value, code }) => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("categoryId", value);
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({ categoryId: code });
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("已停用的 Category：400 errors.categoryId = categoryUnavailable，不扣款、不建单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+    const preset = PRESET_CATEGORIES.find((c) => c.id === "painting");
+    await state.repo!.saveCategory({ ...preset!, id: "retired-cat", active: false });
+    const form = validForm();
+    form.set("categoryId", "retired-cat");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as {
+      data: { errors: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({ categoryId: "categoryUnavailable" });
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
 });
 
 describe("/requester/jobs/new action：门禁", () => {
@@ -519,5 +631,40 @@ describe("/requester/jobs/new loader", () => {
     state.production = true;
     const prod = await route.loader(loaderArgs({ Cookie: cookie }));
     expect(prod.paymentsAvailable).toBe(false);
+  });
+
+  it("loader 下发 categories：只含启用的、按 sortOrder 排、第一项 delivery；zh-CN 时名称是中文（#305）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 停用一个预置项（InMemoryRepository 构造时已装入 15 个预置）：
+    // 下发列表不应含它，其余顺序不变。
+    const locksmith = PRESET_CATEGORIES.find((c) => c.id === "locksmith");
+    await state.repo!.saveCategory({ ...locksmith!, active: false });
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.categories.map((category) => category.id)).toEqual(
+      PRESET_CATEGORIES.filter((c) => c.id !== "locksmith").map((c) => c.id),
+    );
+    expect(data.categories[0]).toEqual({
+      id: "delivery",
+      name: "Delivery / pickup",
+      serviceFeeRate: { bps: 500, fixed: 30 },
+    });
+
+    // 界面语言是 zh-CN 时名称按字典取中文（getLang：用户无偏好时读 lang cookie）。
+    const zh = await route.loader(
+      loaderArgs({
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    );
+    expect(zh.categories[0].name).toBe("送货 / 取货");
+    expect(zh.categories.map((category) => category.id)).toEqual(
+      data.categories.map((category) => category.id),
+    );
   });
 });
