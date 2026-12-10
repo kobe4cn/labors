@@ -27,12 +27,14 @@ const en = (text: string): LocalizedText => ({ text, lang: "en" });
  * 取明天、end 再过 2 小时——publishJob 要求 start 不早于现在、不晚于
  * 60 天后（app/core/marketplace.ts 的 MAX_PUBLISH_LEAD_MS）。title 默认
  * 第一张 Job 的标题；Dispute 支线的第二张 Job 要换标题，否则列表页按
- * 标题断言会命中两行。Category 用 general-repair，不要换 plumbing：
- * Operator 用例（main-flow.spec.ts）会改它的参数。
+ * 标题断言会命中两行。Category 用 general-repair（不要换 plumbing：
+ * Operator 用例（main-flow.spec.ts）会改它的参数）；categoryId 参数只给
+ * 需要别的快照的用例传（#329 质保用 delivery 覆盖 N = 0）。
  */
 export async function publishE2eJob(
   requesterId: string,
   title = "E2E main flow job",
+  categoryId = "general-repair",
 ): Promise<Job> {
   const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
   return marketplace().publishJob({
@@ -43,7 +45,7 @@ export async function publishE2eJob(
       lang: "en",
     },
     price: 12000,
-    categoryId: "general-repair",
+    categoryId,
     timeWindow: { start, end: new Date(start.getTime() + 2 * 60 * 60 * 1000) },
   });
 }

@@ -256,6 +256,12 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto(`/worker/jobs/${jobId}`);
 
+    // 质保期（#329，票面 Browser check）：抢单前就能看到 Category 快照的
+    // 天数（夹具发布用 general-repair，30 天）。标签与数值是同一段落里
+    // 的两个节点，段落文本连着（「Warranty30 days」），断言分开写。
+    await expect(page.getByText("Warranty")).toBeVisible();
+    await expect(page.getByText("30 days", { exact: true })).toBeVisible();
+
     const grab = page.getByRole("button", { name: "Grab this job" });
     await expect(grab).toBeVisible();
     await grab.click();
@@ -282,6 +288,21 @@ test.describe.serial("主链路", () => {
     await expect(page.locator(`a[href="/worker/jobs/${jobId}"]`)).toHaveCount(0);
     // 「别的 Requester」那张仍是 open，标题相同，还在列表里。
     await expect(page.getByText("E2E main flow job")).toBeVisible();
+  });
+
+  // 质保期 N = 0（#329，票面 Browser check）：delivery 类目的 Job 详情
+  // 显示「No warranty」，不出现天数。
+  test("worker-1 打开 delivery 类目的可抢 Job 详情：No warranty（#329）", async () => {
+    const page = workerPage!;
+    const noWarrantyJob = await publishE2eJob(
+      "requester-1",
+      "E2E no-warranty job",
+      "delivery",
+    );
+    await page.goto(`/worker/jobs/${noWarrantyJob.id}`);
+
+    await expect(page.getByText("No warranty", { exact: true })).toBeVisible();
+    await expect(page.getByText("days", { exact: true })).toHaveCount(0);
   });
 
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
@@ -570,6 +591,20 @@ test.describe.serial("主链路", () => {
     await expect(
       inProgress.locator(`a[href="/worker/assignments/${assignmentId}"]`),
     ).toHaveCount(0);
+  });
+
+  // 质保到期日（#329，票面 Browser check）：验收后的 Assignment 详情显示
+  // 到期日（NZ 本地日期，general-repair 快照 30 天）。具体数值由
+  // app/core/warranty.test.ts 的纯函数用例与路由 loader 用例覆盖，
+  // 这里断言标签与日期格式。
+  test("worker-1 验收后的工单详情：显示质保到期日（#329）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/assignments/${assignmentId}`);
+
+    // 标签与日期是同一段落里的两个节点（段落文本「Warranty ends2027-xx-xx」），
+    // 断言分开写。
+    await expect(page.getByText("Warranty ends")).toBeVisible();
+    await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
   });
 
   test.fixme("Requester 在详情页确认验收（#239）", async () => {});

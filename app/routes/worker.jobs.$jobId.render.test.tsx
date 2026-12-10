@@ -14,7 +14,8 @@ import WorkerJobDetailPage from "./worker.jobs.$jobId";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
-// 与 worker.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化）。
+// 与 worker.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化；
+// 质保天数来自发布时的 Category 快照，#329）。
 const DETAIL = {
   title: "Garden tidy-up",
   description: { text: "Mow the lawn", lang: "en" },
@@ -24,6 +25,7 @@ const DETAIL = {
   taken: false,
   addressSuburb: "Mount Eden",
   addressCity: "Auckland",
+  warrantyDays: 7 as number | null,
 };
 
 function renderDetail(
@@ -75,6 +77,17 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     // 到手金额（Job 价格即 Worker 到手金额，ADR 0004）。
     expect(html).toContain("You receive");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+  });
+
+  it("质保期（Category 快照 N 天）显示在时间窗 / 地点卡片里；N = 0 显示 No warranty", () => {
+    // 标签与数值分两个节点渲染（时间窗一行的写法），分别断言。
+    const html = renderDetail(DETAIL);
+    expect(html).toContain("Warranty");
+    expect(html).toContain("7 days");
+
+    const none = renderDetail({ ...DETAIL, warrantyDays: 0 });
+    expect(none).toContain("No warranty");
+    expect(none).not.toContain("7 days");
   });
 
   it("未被抓走：底部是唯一的抢单按钮（一个 form，POST 提交）", () => {
@@ -132,8 +145,18 @@ describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).toContain("到手金额");
     expect(html).toContain("工作内容");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+    // 质保 N 天（#329）；标签与数值分节点，分别断言。
+    expect(html).toContain("质保");
+    expect(html).toContain("7 天");
     // 抢单按钮存在（一个 form POST）。
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+  });
+
+  it("没有快照（warrantyDays null）显示「无质保」", () => {
+    const html = renderDetail({ ...DETAIL, warrantyDays: null }, "zh-CN");
+
+    expect(html).toContain("无质保");
+    expect(html).not.toContain("7 天");
   });
 
   it("已被抢走（taken）：显示禁用的「已被抢走」，无 form", () => {
