@@ -1,10 +1,14 @@
-// /worker/assignments/:assignmentId 的 loader 契约（#235 最小详情 + #301
-// Timeline）：未登录 302 到 /login、Requester / Operator 403（页面与
-// .data 请求都测）；getAssignment 对所有登录用户开放、不校验本人
-// （#236），「不是本人的 Assignment」由本路由挡成 404，与不存在的 id
-// 走同一个响应（不带该单内容）；本人打开显示工单标题（Assignment 上
-// 没有标题，取 jobId 的 Job）、状态徽章、时间窗与 5 节点 Timeline
-//（app/worker/assignment-timeline.ts 的纯函数，服务端格式化时间）。
+// /worker/assignments/:assignmentId 的 loader / action 契约（#235 最小
+// 详情 + #301 Timeline + #320 操作表单）：loader 未登录 302 到 /login、
+// Requester / Operator 403（页面与 .data 请求都测）；getAssignment 对所有
+// 登录用户开放、不校验本人（#236），「不是本人的 Assignment」由本路由挡成
+// 404，与不存在的 id 走同一个响应（不带该单内容）；本人打开显示工单标题
+// （Assignment 上没有标题，取 jobId 的 Job）、状态徽章、时间窗与 5 节点
+// Timeline（app/worker/assignment-timeline.ts 的纯函数，服务端格式化时间）。
+// action（#320）：到场签到 / 提交完工凭证——签到成功 → checkedIn；完工
+// 首提与返工重交 → evidenceSubmitted；状态不对 → 409 不抛（不回显 Core
+// 的英文 message）；定位非法 → 400、响应不含提交的 lat 且不进日志（定位
+// 是隐私数据）；跨站 POST → 403 且不动状态（#226）。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,11 +36,11 @@ type TimelineData = Array<{ label: string; state: string; time?: string }>;
 
 async function loadAssignment() {
   vi.resetModules();
-  const { loader } = await import("./worker.assignments.$assignmentId");
+  const route = await import("./worker.assignments.$assignmentId");
   const { commitLogin } = await import("../auth/session.server");
   const { getServerMarketplace } = await import("../core/marketplace.server");
   // checkedIn 的推进走 marketplace 命令（grab → checkIn），与列表页测试同构。
-  return { loader, commitLogin, marketplace: getServerMarketplace() };
+  return { loader: route.loader, action: route.action, commitLogin, marketplace: getServerMarketplace() };
 }
 
 function assignmentLoaderArgs(
@@ -230,5 +234,303 @@ describe("/worker/assignments/:assignmentId loader：404", () => {
     // 404 是 data(null, ...)：整个抛出值序列化后都不该出现该单的内容。
     expect(JSON.stringify(caught)).not.toContain("Garden tidy-up");
     expect(JSON.stringify(caught)).not.toContain("Mow the lawn");
+  });
+});
+
+/**
+ * action 的 args：multipart POST 到详情页自身，Origin 默认同站（跨站用例
+ * 另传外站 Origin，写法同 worker.jobs.$jobId.test.ts 的 actionArgs）。
+ */
+function assignmentActionArgs(
+  assignmentId: string,
+  fd: FormData,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request(`http://x/worker/assignments/${assignmentId}`, {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: fd,
+    }),
+    params: { assignmentId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 一张合法 jpg 的 FormData 签到请求（intent=checkIn + photo）。 */
+function checkInForm(): FormData {
+  const fd = new FormData();
+  fd.append("intent", "checkIn");
+  fd.append(
+    "photo",
+    new File([new Uint8Array([1, 2, 3])], "a.jpg", { type: "image/jpeg" }),
+  );
+  return fd;
+}
+
+/** 一张合法 jpg + 说明的 FormData 完工请求（intent=evidence + photos + note）。 */
+function evidenceForm(note = "All done"): FormData {
+  const fd = new FormData();
+  fd.append("intent", "evidence");
+  fd.append(
+    "photos",
+    new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+  );
+  fd.append("note", note);
+  return fd;
+}
+
+/** 采集时刻用真实当前时间附近的值：action 的 new Date() 不走 FakeClock
+ * （固定在 2027-01-10），比它早会被判「早于 1970」之外还正常，但比真实
+ * 时间晚 24h 以上会 400（#240）。 */
+const CAPTURED_AT = new Date(Date.now() - 60_000).toISOString();
+
+/** 四个定位字段齐全的合法浏览器定位（getCurrentPosition 成功时才会全发）。 */
+function appendValidLocation(fd: FormData): void {
+  fd.append("location.lat", "-36.8485");
+  fd.append("location.lng", "174.7633");
+  fd.append("location.accuracyM", "25");
+  fd.append("location.capturedAt", CAPTURED_AT);
+}
+
+async function assignmentStatus(assignmentId: string): Promise<string> {
+  const found = await workerRouteState.repo!.getAssignment(assignmentId);
+  expect(found).toBeDefined();
+  return found!.status;
+}
+
+describe("/worker/assignments/:assignmentId action：到场签到", () => {
+  it("grabbed 上传照片：302 回详情，Assignment 推进到 checkedIn", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/worker/assignments/${assignment.id}`,
+    );
+    expect(await assignmentStatus(assignment.id)).toBe("checkedIn");
+  });
+
+  it("带合法定位签到：定位随签到落库（getCurrentPosition 成功的路径）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = checkInForm();
+    appendValidLocation(fd);
+    const result = await action(
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const found = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(found!.checkInLocation).toBeDefined();
+    expect(found!.checkInLocation!.lat).toBe(-36.8485);
+    expect(found!.checkInLocation!.capturedAt).toEqual(new Date(CAPTURED_AT));
+  });
+
+  it("定位非法（lat 越界）：400，响应不含提交的 lat 值，也不进日志", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    // lat=999 越界：解析模块要收口成 400 字段错误，不能让 normalizeGeoFix
+    // 的错误混成 409 或 500。
+    const fd = checkInForm();
+    fd.append("location.lat", "999");
+    fd.append("location.lng", "174.7633");
+    fd.append("location.accuracyM", "25");
+    fd.append("location.capturedAt", CAPTURED_AT);
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    )) as { data: { fieldErrors: { location: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.location).toBe("invalid");
+    // 定位是隐私数据（#40 决定 2-A）：400 响应不回填提交值。
+    expect(JSON.stringify(result)).not.toContain("999");
+    expect(JSON.stringify(result)).not.toContain(CAPTURED_AT);
+    for (const spy of spies) {
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+    }
+    // 失败路径无副作用：状态没推进。
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("已签到后重复签到：409（conflict），不匹配、不冒 500", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+    );
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    // 409 响应不回显 Core 的英文 message（conflictOrRethrow 只给固定形状）。
+    expect(JSON.stringify(result)).not.toContain("cannot");
+    expect(await assignmentStatus(assignment.id)).toBe("checkedIn");
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，状态不推进（#226）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(assignment.id, checkInForm(), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+});
+
+describe("/worker/assignments/:assignmentId action：提交完工凭证", () => {
+  it("checkedIn 首次提交：302 回详情，推进到 evidenceSubmitted", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1, 2, 3]),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(grabbed.id, evidenceForm(), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
+  });
+
+  it("rejected 返工重交：同样推进到 evidenceSubmitted", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1, 2, 3]),
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: [new Uint8Array([9, 9])],
+      note: { text: "First attempt", lang: "en" },
+    });
+    await marketplace.reject("requester-1", grabbed.id, {
+      reason: { text: "Corner missed", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(grabbed.id, evidenceForm("Rework done"), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
+  });
+
+  it("对 grabbed（还没签到）的单发 evidence：409，不推进", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, evidenceForm(), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("说明为空：400 note 字段错误，不回填照片和说明", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1, 2, 3]),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(grabbed.id, evidenceForm("   "), { Cookie: cookie }),
+    )) as {
+      data: { fieldErrors: { note: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.note).toBe("required");
+    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+  });
+
+  it("未知 intent：400，不动状态", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = new FormData();
+    fd.append("intent", "somethingElse");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+    )) as { data: { intentError: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.intentError).toBe(true);
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("别的 Worker 的 Assignment：与不存在的 id 同样 404", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
   });
 });

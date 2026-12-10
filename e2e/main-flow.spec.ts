@@ -8,9 +8,10 @@
 // Worker 侧（#235）：可抢列表 → 详情抢单 → Assignment 详情 → 列表消失 →
 // worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
-// Check-in / Evidence 与 Acceptance / 打回 / Payout 页面还没做），在 Requester
-// 详情页断言状态推进：第一张 Job（worker-1 在 UI 上抢的那张）走到 Accepted，
-// 第二张跑打回 → Dispute；对应 UI 步骤是 test.fixme（标各自归属的子票）。
+// Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；Acceptance /
+// 打回 / Payout 页面还没做），在 Requester 详情页断言状态推进：第一张 Job
+// （worker-1 在 UI 上抢的那张）走到 Accepted，第二张跑打回 → Dispute；对应
+// UI 步骤仍是 test.fixme（标各自归属的子票）。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -22,6 +23,7 @@ import {
   checkIn,
   grab,
   grabAndCheckIn,
+  PLACEHOLDER_PHOTO,
   publishE2eJob,
   rejectOnce,
   submitEvidence,
@@ -447,10 +449,80 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // 以下 Worker 端的 UI 步骤还没做，先 fixme 标归属；真实推进由夹具在
-  // 下一个用例里代做（support/flow 直调 Marketplace 命令）。抢单已由上面
-  // worker-1 的 UI 用例完成（#235）。
-  test.fixme("Worker 的 Check-in 与提交 Completion Evidence（#238）", async () => {});
+  // Worker 的 UI Check-in 与 Completion Evidence（#320，原 #238 的 fixme）：
+  // 独立新工单（不动上面 UI 抢的 assignmentId，#301 的 Timeline 用例还要
+  // 用它）。浏览器不给定位权限——getCurrentPosition 失败，正好验证
+  // 「拿不到定位时不带定位照常提交」（#40 人工确认）。提交按钮会先采集
+  // 定位再 requestSubmit，断言全用 web-first 等待，不等固定延时。
+  test("Worker 在 UI 上 Check-in 并提交 Completion Evidence（#320）", async () => {
+    const page = workerPage!;
+    const formsJob = await publishE2eJob("requester-1", "E2E worker forms job");
+    const formsAssignment = await grab("worker-1", formsJob.id);
+    await page.goto(`/worker/assignments/${formsAssignment.id}`);
+
+    const items = page.locator("ol li");
+    // 1. 到场签到：上传开工前照片（表单卡片消失、Timeline 已签到变 done）。
+    await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
+    await page
+      .locator('input[name="photo"]')
+      .setInputFiles(PLACEHOLDER_PHOTO);
+    await page.getByRole("button", { name: "Check in", exact: true }).click();
+    await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
+    await expect(items.nth(1).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+    // 签到照片显示出来；Worker 自己的照片不渲染「未提供定位」(#40 2-A)。
+    await expect(
+      page.getByAltText("Photo before starting"),
+    ).toBeVisible();
+    await expect(page.getByText("Location not provided")).toHaveCount(0);
+    // 签到表单已被完工表单替换。
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toBeVisible();
+
+    // 2. 提交完工凭证：照片 + 说明（Timeline 已提交完工凭证变 done）。
+    await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+    await page
+      .locator('textarea[name="note"]')
+      .fill("Mowed and edged the lawn.");
+    await page.getByRole("button", { name: "Submit evidence" }).click();
+    await expect(items.nth(2)).not.toHaveAttribute("aria-current", "step");
+    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(3)).toHaveAttribute("aria-current", "step");
+    // 说明按原文显示，已提交的照片不带「未提供定位」。
+    await expect(page.getByText("Mowed and edged the lawn.")).toBeVisible();
+    await expect(
+      page.getByAltText("Submitted evidence", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Location not provided")).toHaveCount(0);
+    // 完工表单消失：evidenceSubmitted 后没有可做的表单。
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toHaveCount(0);
+
+    // 3. 状态推进后再次提交（直接 POST，与 UI 提交同形）：409，渲染出的
+    //    页面带字典里的冲突文案（不回显 Core 的英文 message）。
+    const origin = new URL(page.url()).origin;
+    const again = await page.request.post(
+      `/worker/assignments/${formsAssignment.id}`,
+      {
+        headers: { Origin: origin },
+        multipart: {
+          intent: "evidence",
+          photos: PLACEHOLDER_PHOTO,
+          note: "Trying again",
+        },
+      },
+    );
+    expect(again.status()).toBe(409);
+    expect(await again.text()).toContain(
+      "This assignment can no longer accept this. Please refresh the page.",
+    );
+  });
 
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部

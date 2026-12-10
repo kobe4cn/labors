@@ -18,6 +18,16 @@ const PLACEHOLDER_PNG = Uint8Array.from(
   ),
 );
 
+/**
+ * UI 上传用的同一张占位图（#320 的 Worker 表单用例）：setInputFiles 的
+ * buffer 形式，与命令侧夹具同一张图，省得 spec 里再抄一份 base64。
+ */
+export const PLACEHOLDER_PHOTO = {
+  name: "placeholder.png",
+  mimeType: "image/png",
+  buffer: Buffer.from(PLACEHOLDER_PNG),
+};
+
 /** 夹具里的完工说明 / 打回理由都存英文原文（用户内容保存原文，GLOSSARY）。 */
 const en = (text: string): LocalizedText => ({ text, lang: "en" });
 

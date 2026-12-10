@@ -11,7 +11,7 @@
 // Assignment」由本路由挡成 404，与不存在的 id 走同一个 404（响应不带该
 // 单内容）。Assignment 上没有标题，要用 jobId 经查询门面取 Job（地址同
 // 样按查看者裁剪）。
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import {
   Form,
   data,
@@ -226,6 +226,10 @@ export function shouldRevalidate({
  * 回调里才把 location.* 写进隐藏字段再提交；拿不到（拒绝、失败、浏览器
  * 不支持）时不写、照常提交（#40 人工确认：视为「未提供定位」）。隐藏
  * 字段不预填默认值。采集期间禁用提交按钮，防双击。
+ *
+ * 采集完用 requestSubmit 重发：它同样会走本组件的 onSubmit——没有标记的
+ * 话会再次 preventDefault、再次采集，死循环卡在「采集中」。resubmitRef
+ * 只放行我们自己触发的这一次（用户下次提交重新采集，比如 400 改完重交）。
  */
 function GeoLocatingForm({
   intent,
@@ -239,13 +243,20 @@ function GeoLocatingForm({
   children: React.ReactNode;
 }) {
   const [locating, setLocating] = useState(false);
+  const resubmitRef = useRef(false);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    if (resubmitRef.current) {
+      // 采集回调里 requestSubmit 触发的重发：放行给 React Router 提交。
+      resubmitRef.current = false;
+      return;
+    }
     event.preventDefault();
     // currentTarget 在异步回调里会失效，先同步取住表单元素。
     const form = event.currentTarget;
     const geolocation = navigator.geolocation;
     if (geolocation === undefined) {
+      resubmitRef.current = true;
       form.requestSubmit();
       return;
     }
@@ -273,10 +284,12 @@ function GeoLocatingForm({
           }
         }
         setLocating(false);
+        resubmitRef.current = true;
         form.requestSubmit();
       },
       () => {
         setLocating(false);
+        resubmitRef.current = true;
         form.requestSubmit();
       },
     );
