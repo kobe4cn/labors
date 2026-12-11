@@ -1,0 +1,89 @@
+// Category 领域类型、错误与 CategoryRepository（#466 从 ports.ts 拆出）。
+
+import type { Cents } from "../money";
+
+/**
+ * 完工证据的类型（#8 的决定，按 Category 定）：配送 / 搬运类交割
+ * 前后各拍一张（pickup-delivery），其余服务做 before / after 对比。
+ */
+export type CategoryEvidenceType = "pickup-delivery" | "before-after";
+
+/**
+ * Service Fee 费率（#173）：百分比按基点存（bps，500 = 5%），
+ * 外加一笔固定额（分）。没有 Retention 比例（ADR 0004）。
+ */
+export interface ServiceFeeRate {
+  bps: number;
+  fixed: Cents;
+}
+
+/** Category 的参数（#8、#173）：Job 发布时按它生成快照。 */
+export interface CategoryParams {
+  callOutFee: Cents;
+  minPhotos: number;
+  /** Price Guide 建议区间；占位阶段为空（不写键）。 */
+  priceGuide?: { min: Cents; max: Cents };
+  /** 质保期（天）。 */
+  warrantyDays: number;
+  serviceFeeRate: ServiceFeeRate;
+  evidenceType: CategoryEvidenceType;
+}
+
+/**
+ * 预置的服务类目（GLOSSARY：Category）。预置类目名称用字典 key
+ * （就是 id，如 `plumbing`），中英文案在字典里（#8 的决定）；
+ * 运营后台新增的类目名称存 names（ADR 0008 部分修改了 #8）。
+ */
+export interface Category extends CategoryParams {
+  id: string;
+  sortOrder: number;
+  /** 是否启用：停用的类目不再出现在发布流程里。 */
+  active: boolean;
+  /**
+   * 按语言存的名称，键是语言代码字符串（如 `en`、`zh-CN`）。
+   * core 不 import app/i18n，所以不用 Lang 类型；预置类目没有该键。
+   */
+  names?: Record<string, string>;
+}
+
+/**
+ * createCategory 的结果：id 不存在时插入并读回；id 已存在时不改动
+ * 已有行（区别于 saveCategory 的覆盖式 upsert），返回 duplicate-id。
+ */
+export type CreateCategoryResult =
+  | { ok: true; category: Category }
+  | { ok: false; reason: "duplicate-id" };
+
+/**
+ * Job 发布时保存的 Category 参数快照（#173 只做存储，写入在 #8 的
+ * 后续子票）：之后 Category 参数怎么改，这张 Job 仍按发布时的算。
+ */
+export interface CategorySnapshot extends CategoryParams {
+  categoryId: string;
+}
+
+/**
+ * saveJob 的 job.category.categoryId 在 categories 表里不存在
+ * （内存版与 PG 版共用，PG 侧对应外键 jobs_category_id_categories_id_fk，
+ * #266）。调用方用 instanceof 判断。
+ */
+export class CategoryNotFoundError extends Error {
+  constructor(readonly categoryId: string) {
+    super(`saveJob: category not found: ${categoryId}`);
+    this.name = "CategoryNotFoundError";
+  }
+}
+
+/** Category 的持久化（#466 从 Repository 拆出）。 */
+export interface CategoryRepository {
+  /** 列出全部 Category（含停用），按 sortOrder 升序、同序按 id 升序。 */
+  listCategories(): Promise<Category[]>;
+  getCategory(id: string): Promise<Category | undefined>;
+  /** 按 id 新增或覆盖一个 Category（预置行也可覆盖）。 */
+  saveCategory(category: Category): Promise<Category>;
+  /**
+   * 只插入一个 Category（#363）：id 已存在时不改动已有行，返回
+   * duplicate-id——运营后台新增页用它，避免 upsert 悄悄覆盖预置类目。
+   */
+  createCategory(category: Category): Promise<CreateCategoryResult>;
+}
