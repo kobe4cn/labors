@@ -33,8 +33,10 @@ import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "./postgres-dispute-store";
+import { PostgresNotifier } from "./postgres-notifier";
 import { DisputeAlreadyExistsError } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
+import { notifierContract } from "../core/notifier-contract";
 import {
   createWarrantyClaims,
   GuaranteeAmountError,
@@ -121,6 +123,7 @@ describePg("迁移", () => {
         "system_state",
         "users",
         "otp_challenges",
+        "notifications",
       ]),
     );
   });
@@ -2502,6 +2505,101 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
          CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
       );
     }
+  });
+});
+
+// Notifier 的 PostgreSQL 适配器（#538）：契约用例与 FakeNotifier
+// （app/core/fakes.test.ts）同一组，加「重启后仍在」（新实例读回）与
+// Grab 写进 PG 的端到端。生产组装的接线（getServerNotifier 注入
+// getServerMarketplace）在 app/core/marketplace.server.test.ts。
+const NOTIFY_NOW = new Date("2026-12-11T08:00:00.000Z");
+
+describePg("PostgresNotifier（#538）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  notifierContract("PostgresNotifier", async () => ({
+    // 每个用例新建实例：通知只在库里，不依赖进程内状态。
+    notifier: new PostgresNotifier(pool),
+    reset: () => truncateAll(pool),
+  }));
+
+  it("重启后仍在：实例 A 写入并标已读，新实例 B 读到同样的通知、已读状态和未读数", async () => {
+    const a = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await a.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+    const written = (await a.listFor("u1"))[0];
+    expect(await a.markRead("u1", written.id)).toBe(true);
+
+    // 新实例模拟重启后的进程：数据库还是同一个，适配器是新建的。
+    const b = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    expect(await b.listFor("u1")).toEqual([
+      {
+        id: written.id,
+        userId: "u1",
+        event: { kind: "jobGrabbed", jobId: "job-1" },
+        createdAt: NOTIFY_NOW,
+        readAt: NOTIFY_NOW,
+      },
+    ]);
+    expect(await b.unreadCount("u1")).toBe(0);
+  });
+
+  it("库里有认不出的 kind：listFor 抛错，不返回 event 为 undefined 的通知", async () => {
+    await pool.query(
+      "INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-unknown', 'u1', 'futureKind', '{}'::jsonb, now())",
+    );
+
+    await expect(new PostgresNotifier(pool).listFor("u1")).rejects.toThrow(
+      /kind 无法识别/,
+    );
+  });
+
+  /** 生产组装同款接线（getServerMarketplace 给 marketplace 注 PostgresNotifier）。 */
+  function marketplace(): Marketplace {
+    return createMarketplace({
+      clock: new FakeClock(NOTIFY_NOW),
+      repo: new PostgresRepository(pool),
+      payments: new FakePaymentGateway(),
+      notifier: new PostgresNotifier(pool),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+  }
+
+  it("Grab 的通知写进 PG：notifications 表里能查到给 Requester 的 jobGrabbed", async () => {
+    const market = marketplace();
+    // categories 由迁移预置，不用先建用户（notifications 无外键）。
+    const job = await market.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-11T09:00:00.000Z"),
+        end: new Date("2026-12-11T12:00:00.000Z"),
+      },
+    });
+    await market.grab("w1", job.id);
+
+    const result = await pool.query<{ kind: string; params: { jobId: string } }>(
+      "SELECT kind, params FROM notifications WHERE user_id = 'r1'",
+    );
+    expect(result.rows).toEqual([
+      { kind: "jobGrabbed", params: { jobId: job.id } },
+    ]);
   });
 });
 

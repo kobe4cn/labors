@@ -7,7 +7,7 @@
 // #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { InMemoryRepository } from "./fakes";
+import { FakeNotifier, InMemoryRepository } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import type { WarrantyClaimStore } from "./warranty-claim";
 
@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   production: false,
   poolCalls: 0,
   stores: [] as WarrantyClaimStore[],
+  notifiers: [] as FakeNotifier[],
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -50,6 +51,21 @@ vi.mock("../photos/photo-store.server", async () => {
   return { getServerPhotoStore: () => new InMemoryPhotoStore() };
 });
 
+// Postgres 版通知渠道换成内存实现（适配器本身连库的行为在
+// app/db/postgres-repository.test.ts 的 PostgresNotifier 契约里测），
+// 这里只断言组装接线；构造时登记实例，测试里好拿到组装注入的那个。
+vi.mock("../db/postgres-notifier", async () => {
+  const { FakeNotifier } = await import("./fakes");
+  return {
+    PostgresNotifier: class extends FakeNotifier {
+      constructor() {
+        super();
+        state.notifiers.push(this);
+      }
+    },
+  };
+});
+
 vi.mock("../env.server", async () => ({
   isProduction: () => state.production,
 }));
@@ -59,6 +75,7 @@ beforeEach(() => {
   state.production = false;
   state.poolCalls = 0;
   state.stores = [];
+  state.notifiers = [];
   vi.resetModules();
 });
 
@@ -187,9 +204,10 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     const claims = mod.getServerWarrantyClaims();
     expect(state.poolCalls).toBe(1);
     expect(mod.getServerWarrantyClaims()).toBe(claims);
-    // 同理 getServerMarketplace 也复用单例（且与 claims 共享同一个池）。
+    // 同理 getServerMarketplace 也复用单例（且与 claims 共享同一个池）；
+    // 组装时经 getServerNotifier 再取一次池（#538），计数加到 2。
     expect(mod.getServerMarketplace()).toBe(mod.getServerMarketplace());
-    expect(state.poolCalls).toBe(1);
+    expect(state.poolCalls).toBe(2);
   });
 
   it("生产的 dueRules 注入了超时规则：advanceToNow 把满 5 个工作日的 open Claim 标成 timedOut", async () => {
@@ -255,6 +273,44 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     expect((await store.get(claim.id))?.status).toBe("recoveryEscalated");
     // 滞留不是待处理口径（listPending 只列 refused / timedOut），留给 #162。
     expect((await store.listByStatuses(["recoveryEscalated"]))).toHaveLength(1);
+  });
+});
+
+describe("通知的服务端组装（#538）", () => {
+  it("getServerNotifier 复用单例，marketplace 发的通知走它（Grab 后 items 里有 jobGrabbed）", async () => {
+    const { getServerMarketplace, getServerNotifier } = await import(
+      "./marketplace.server"
+    );
+    // getServerNotifier 返回的就是 mock 子类的实例（登记在 state.notifiers）。
+    getServerNotifier();
+    const fake = state.notifiers[0];
+    if (fake === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+    expect(getServerNotifier()).toBe(fake);
+    expect(state.notifiers).toHaveLength(1);
+
+    // 走一次会发通知的命令：Grab 给 Requester 发 jobGrabbed。
+    const marketplace = getServerMarketplace();
+    const job = await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15_000,
+      timeWindow: {
+        start: new Date(Date.now() + 24 * 3600 * 1000),
+        end: new Date(Date.now() + 26 * 3600 * 1000),
+      },
+      status: "open",
+      publishedAt: new Date(),
+    });
+    await marketplace.grab("worker-1", job.id);
+
+    // 组装注入的就是上面那个单例（没有第二个实例），通知已落在它身上。
+    expect(state.notifiers).toHaveLength(1);
+    expect(fake.items.map((n) => n.event)).toEqual([
+      { kind: "jobGrabbed", jobId: job.id },
+    ]);
   });
 });
 
