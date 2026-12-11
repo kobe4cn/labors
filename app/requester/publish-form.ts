@@ -1,14 +1,17 @@
 // 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
 // 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符，#289 只剩
 // 不可见字符的标题 / 描述按 required，#305 加 categoryId，#382 加地址
-// 四字段）：字段是字符串、非空（标题 / 描述按剥掉不可见字符后的值判定）、
-// 长度在上限内、无控制字符与不可见 / 非法字符、价格能解析且大于 0、
-// 日期时间能按新西兰本地墙钟换算成 UTC；categoryId 只判非空，格式与
-// 可用性交给 Core（#305）；地址四字段必填（street / suburb / city 走
-// parseStrictText，postcode 另判 4 位 ASCII 数字）。
+// 四字段，#383 加 requiredEquipment 多选）：字段是字符串、非空（标题 /
+// 描述按剥掉不可见字符后的值判定）、长度在上限内、无控制字符与不可见 /
+// 非法字符、价格能解析且大于 0、日期时间能按新西兰本地墙钟换算成 UTC；
+// categoryId 只判非空，格式与可用性交给 Core（#305）；地址四字段必填
+// （street / suburb / city 走 parseStrictText，postcode 另判 4 位 ASCII
+// 数字）；requiredEquipment 每项必须是预置 id 且不重复（Core 只去重不
+// 拒绝，400 只在这一层给）。
 // Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束、Category
 // 不可用）由路由映射到字段（#225、#305）。纯函数，路由 action 与测试
 // 都直接调。
+import { isEquipmentId, type EquipmentId } from "../core/equipment";
 import {
   MAX_ADDRESS_FIELD_LENGTH,
   POSTCODE,
@@ -37,9 +40,15 @@ export const PUBLISH_FIELDS = [
 export type PublishField = (typeof PUBLISH_FIELDS)[number];
 
 /**
+ * 能报错的全部字段键（#383）：requiredEquipment 是多选、不进 PUBLISH_FIELDS
+ * （values 是单值 Record），错误键单独并入这一份。
+ */
+export type PublishErrorField = PublishField | "requiredEquipment";
+
+/**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
  * #170 补长度上限与价格 0，#288 把不可见 / 非法字符也归进
- * invalidCharacters。
+ * invalidCharacters，#383 加 requiredEquipment 的 equipmentInvalid。
  */
 export type PublishErrorCode =
   | "required"
@@ -50,17 +59,25 @@ export type PublishErrorCode =
   | "tooLong"
   | "invalidDate"
   | "invalidTime"
-  | "invalidPostcode";
+  | "invalidPostcode"
+  | "equipmentInvalid";
 
 export type PublishFormResult =
   | {
       ok: true;
+      /**
+       * 勾选的 Equipment（#383）：多选值不进 values（单值 Record 装不下），
+       * 另走这一条通道；ok 和失败两种结果都带，方便调用方回填复选框。
+       */
+      requiredEquipment: string[];
       input: {
         title: string;
         description: string;
         price: Cents;
         /** 未 trim 的原值：格式与可用性交给 Core 判断，篡改值原样传过去拒绝。 */
         categoryId: string;
+        /** 所需 Equipment（#383）：过表单层校验的已知 id，按提交顺序；空数组时 Core 省略这个键。 */
+        requiredEquipment: EquipmentId[];
         /** 地址（#382）：四个字段都 trim 过、过表单层校验；core 再 normalize 一遍。 */
         address: JobAddress;
         timeWindow: { start: Date; end: Date };
@@ -68,9 +85,11 @@ export type PublishFormResult =
     }
   | {
       ok: false;
-      errors: Partial<Record<PublishField, PublishErrorCode>>;
+      errors: Partial<Record<PublishErrorField, PublishErrorCode>>;
       /** 用户原样输入，失败时回填表单（非字符串值记成空串）。 */
       values: Record<PublishField, string>;
+      /** 勾选的 Equipment 原值（#383）：只含字符串条目，未知值与勾选状态回填用。 */
+      requiredEquipment: string[];
     };
 
 const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
@@ -133,6 +152,41 @@ export function readPublishFormValues(
 }
 
 /**
+ * 取 requiredEquipment 多选的勾选值（#383）：只收字符串条目（File 复选
+ * 不了任何框，回填时丢弃），可能含未知值或重复——校验在
+ * parsePublishForm（看的是含 File 的全部条目），这里只负责回填取值；
+ * 一项都没勾时 FormData 里没有这个键，得到 []（合法）。
+ * parsePublishForm 与路由的回填共用这一份读取逻辑。
+ */
+export function readRequiredEquipment(form: FormData): string[] {
+  return form
+    .getAll("requiredEquipment")
+    .filter((value): value is string => typeof value === "string");
+}
+
+/**
+ * requiredEquipment 的判定（#383）：每项都必须是预置 id 且不重复（含
+ * File 等非字符串条目一律拒绝——验收要求的 400 覆盖非字符串），合法时
+ * 按提交顺序返回（Core 存库前会再按 EQUIPMENT_IDS 固定顺序规范化）。
+ * 出现未知值、非字符串或重复值返回 null——错误码统一 equipmentInvalid，
+ * 不细分（#381 的 decided 约定）。
+ */
+function parseRequiredEquipment(
+  raw: FormDataEntryValue[],
+): EquipmentId[] | null {
+  const seen = new Set<string>();
+  const ids: EquipmentId[] = [];
+  for (const value of raw) {
+    if (typeof value !== "string" || !isEquipmentId(value) || seen.has(value)) {
+      return null;
+    }
+    seen.add(value);
+    ids.push(value);
+  }
+  return ids;
+}
+
+/**
  * 价格字段的完整判定（从 parsePublishForm 原样抽出，#228）：长度与控制
  * 字符检查用未 trim 的原值（一长串空白或首尾控制字符 "\t150" 不能因
  * trim 绕过，#170），之后再 trim 并换成整数 cents。发布页的客户端提示
@@ -163,7 +217,7 @@ export function parsePrice(
 
 export function parsePublishForm(form: FormData): PublishFormResult {
   const values = readPublishFormValues(form);
-  const errors: Partial<Record<PublishField, PublishErrorCode>> = {};
+  const errors: Partial<Record<PublishErrorField, PublishErrorCode>> = {};
 
   // 价格 / 日期 / 开始 / 结束 / Category 只判非空（trim）。标题 / 描述的
   // 判空连不可见字符一起剥（#289）、控制字符与长度检查一起在
@@ -263,6 +317,15 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     addressPostcode = postcodeParsed.text;
   }
 
+  // requiredEquipment 多选（#383）：每项都必须是预置 id 且不重复。重复值
+  // Core 只去重不拒绝（watch-out），验收要求的 400 只能在表单层判。
+  const requiredEquipment = parseRequiredEquipment(
+    form.getAll("requiredEquipment"),
+  );
+  if (requiredEquipment === null) {
+    errors.requiredEquipment = "equipmentInvalid";
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     title === null ||
@@ -273,17 +336,26 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     addressTextParts.street === undefined ||
     addressTextParts.suburb === undefined ||
     addressTextParts.city === undefined ||
-    addressPostcode === null
+    addressPostcode === null ||
+    requiredEquipment === null
   ) {
-    return { ok: false, errors, values };
+    return {
+      ok: false,
+      errors,
+      values,
+      // 回填通道只收字符串条目（与勾选框能对上的只有字符串）。
+      requiredEquipment: readRequiredEquipment(form),
+    };
   }
   return {
     ok: true,
+    requiredEquipment,
     input: {
       title,
       description,
       price,
       categoryId: values.categoryId,
+      requiredEquipment,
       address: {
         street: addressTextParts.street,
         suburb: addressTextParts.suburb,
