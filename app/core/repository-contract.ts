@@ -10,6 +10,7 @@ import {
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
+  RatingAlreadyExistsError,
 } from "./ports";
 import type {
   Assignment,
@@ -1729,6 +1730,124 @@ export function repositoryContract(
         expect(await repo.listAssignments()).toHaveLength(1);
         expect(await repo.listLedgerEntries()).toEqual([]);
       }
+    });
+
+    /** Rating 契约（#480）共用的前置：推进到 accepted 的 Assignment。 */
+    async function acceptedAssignment(
+      repo: Repository,
+      n: number,
+    ): Promise<Assignment> {
+      const job = await repo.saveJob(newJob(n));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          accepted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(accepted);
+      return accepted;
+    }
+
+    it("ratingSummaryFor 无评分时返回 { average: null, count: 0 }，键只有这两个", async () => {
+      const assignment = await acceptedAssignment(repo, 1);
+      await repo.saveRating({
+        assignmentId: assignment.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 5,
+        createdAt: PUBLISHED_AT,
+      });
+      // 有评分的 ratee 之外（含不存在的 id）都是无评分形状
+      expect(await repo.ratingSummaryFor("requester-1")).toEqual({
+        average: 5,
+        count: 1,
+      });
+      expect(await repo.ratingSummaryFor("worker-1")).toEqual({
+        average: null,
+        count: 0,
+      });
+      expect(await repo.ratingSummaryFor("missing")).toEqual({
+        average: null,
+        count: 0,
+      });
+    });
+
+    // 调用方传来的 rateeId 直接进仓库（同 getAssignment，#325）：含 NUL
+    // 等控制字符的 id 在 PG 那侧是 invalid byte sequence 的 500，契约
+    // 要求两个实现都按「无评分」返回、不抛错。
+    it.each(controlChars)(
+      "非法形状的 rateeId（$label）：ratingSummaryFor 返回无评分，不抛错",
+      async ({ value }) => {
+        await expect(repo.ratingSummaryFor(value)).resolves.toEqual({
+          average: null,
+          count: 0,
+        });
+      },
+    );
+
+    it("saveRating 分配 id；ratingSummaryFor 跨 Assignment 聚合同一被评方的平均分", async () => {
+      const first = await acceptedAssignment(repo, 1);
+      const second = await acceptedAssignment(repo, 2);
+      const byWorker = await repo.saveRating({
+        assignmentId: first.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: PUBLISHED_AT,
+      });
+      expect(typeof byWorker.id).toBe("string");
+      await repo.saveRating({
+        assignmentId: second.id,
+        raterSide: "worker",
+        raterId: "worker-2",
+        rateeId: "requester-1",
+        score: 5,
+        createdAt: PUBLISHED_AT,
+      });
+      // 4 和 5 的平均是 4.5；返回形状只有 average 与 count（toEqual 严格
+      // 比对键），不返回评分人 id。
+      expect(await repo.ratingSummaryFor("requester-1")).toEqual({
+        average: 4.5,
+        count: 2,
+      });
+    });
+
+    it("saveRating 同一 (assignmentId, raterSide) 第二次抛 RatingAlreadyExistsError；另一方仍可评", async () => {
+      const assignment = await acceptedAssignment(repo, 1);
+      const rating = {
+        assignmentId: assignment.id,
+        raterSide: "worker" as const,
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: PUBLISHED_AT,
+      };
+      await repo.saveRating(rating);
+      // 分数不同也一样：同一方只能评一次（提交后不能改）
+      await expect(
+        repo.saveRating({ ...rating, score: 2 }),
+      ).rejects.toBeInstanceOf(RatingAlreadyExistsError);
+      // 另一方不受影响
+      const byRequester = await repo.saveRating({
+        assignmentId: assignment.id,
+        raterSide: "requester",
+        raterId: "requester-1",
+        rateeId: "worker-1",
+        score: 5,
+        createdAt: PUBLISHED_AT,
+      });
+      expect(byRequester.score).toBe(5);
+      expect(await repo.ratingSummaryFor("requester-1")).toEqual({
+        average: 4,
+        count: 1,
+      });
     });
 
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
