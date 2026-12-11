@@ -24,7 +24,15 @@ import {
   type EvidenceRejectedCode,
 } from "../core/evidence-rejected";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
-import { controlChars } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -657,9 +665,10 @@ function assignmentActionArgs(
   assignmentId: string,
   fd: FormData,
   headers: Record<string, string> = {},
+  suffix = "",
 ): Route.ActionArgs {
   return {
-    request: new Request(`http://x/worker/assignments/${assignmentId}`, {
+    request: new Request(`http://x/worker/assignments/${assignmentId}${suffix}`, {
       method: "post",
       headers: { Origin: "http://x", ...headers },
       body: fd,
@@ -1370,6 +1379,236 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
     expect(result.init.status).toBe(409);
     expect(result.data.conflict).toBe(true);
     expect(await variationsOf(assignment.id)).toEqual([]);
+  });
+});
+
+/** intent=rate 的表单（#587）：score 不传时构造「缺字段」请求。 */
+function rateForm(score?: FormDataEntryValue): FormData {
+  const fd = new FormData();
+  fd.append("intent", "rate");
+  if (score !== undefined) {
+    fd.append("score", score);
+  }
+  return fd;
+}
+
+/** 该 Job 的 Requester（requester-1）名下的评分汇总（断言「写入 / 没写入」用）。 */
+function requesterRatingSummary() {
+  return workerRouteState.repo!.ratingSummaryFor("requester-1");
+}
+
+/** worker-1 的单推进到 evidenceSubmitted（评分 409 用例的前提）。 */
+async function seedEvidenceSubmittedAssignment(marketplace: Marketplace) {
+  const checkedIn = await seedCheckedInAssignment(marketplace);
+  return marketplace.submitCompletionEvidence("worker-1", checkedIn.id, {
+    photos: [new Uint8Array([4]), new Uint8Array([5])],
+    note: { text: "All done.", lang: "en" },
+  });
+}
+
+describe("/worker/assignments/:assignmentId action：给 Requester 评分（#587）", () => {
+  it.each(["requester-1", "operator-1"] as const)(
+    "%s POST intent=rate：403（命令门面只对 worker 开放）",
+    async (userId) => {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const caught = await catchThrown(() =>
+        action(
+          assignmentActionArgs("a-1", rateForm("4"), { Cookie: cookie }),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    },
+  );
+
+  it("accepted 提交 score=4：302 回详情，评分落一行、记到该 Job 的 Requester 名下", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(accepted.id, rateForm("4"), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/worker/assignments/${accepted.id}`,
+    );
+    // count=1 且 average=4：恰好一行、分数 4；记在 requester-1 名下说明
+    // 评的是 worker 方（Requester 方评会记到 worker-1 名下）。
+    expect(await requesterRatingSummary()).toEqual({ average: 4, count: 1 });
+    // 评分不动单子状态。
+    expect(await assignmentStatus(accepted.id)).toBe("accepted");
+  });
+
+  it.each(["grabbed", "checkedIn", "evidenceSubmitted"] as const)(
+    "%s 提交评分：409（conflict），不写库",
+    async (status) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const seed =
+        status === "grabbed"
+          ? seedGrabbedAssignment().then(({ assignment }) => assignment)
+          : status === "checkedIn"
+            ? seedCheckedInAssignment(marketplace)
+            : seedEvidenceSubmittedAssignment(marketplace);
+      const assignment = await seed;
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(assignment.id, rateForm("4"), { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
+    },
+  );
+
+  it("同一 Assignment 第二次评分：409，评分不重复落库", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const first = await action(
+      assignmentActionArgs(accepted.id, rateForm("4"), { Cookie: cookie }),
+    );
+    expect((first as Response).status).toBe(302);
+
+    const second = (await action(
+      assignmentActionArgs(accepted.id, rateForm("5"), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(second.init.status).toBe(409);
+    expect(second.data.conflict).toBe(true);
+    // 仍是第一次那一行（分数 4），第二次没写进去。
+    expect(await requesterRatingSummary()).toEqual({ average: 4, count: 1 });
+  });
+
+  it("别的 Worker 提交（页面与 .data 请求）：合法分数与非法分数都 404，不写库", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    for (const score of ["4", "abc"]) {
+      // 分数校验在归属检查之后：别的 Worker 连非法分数也是 404
+      // （与看不到这张 Assignment 一致），不是 400。
+      for (const suffix of ["", ".data"]) {
+        const caught = await catchThrown(() =>
+          action(
+            assignmentActionArgs(accepted.id, rateForm(score), {
+              Cookie: cookie,
+            }, suffix),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+    }
+    expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
+  });
+
+  it.each([
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+    ...fullWidthDigits,
+    ...invisibleAndBidi,
+  ])("非法分数（$label）：400，不写库", async ({ value }) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(accepted.id, rateForm(value), { Cookie: cookie }),
+    )) as { data: { fieldErrors: { score: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.score).toBe("invalid");
+    expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
+  });
+
+  it.each(["0", "6", "3.5", " 3", "+3", "3e0", "0x3"] as const)(
+    "越界 / 数字近形分数 %s：400，不写库（Number() 会放行的也要挡）",
+    async (score) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const accepted = await seedAcceptedAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(accepted.id, rateForm(score), { Cookie: cookie }),
+      )) as { data: { fieldErrors: { score: string } }; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.score).toBe("invalid");
+      expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
+    },
+  );
+
+  it.each([
+    ["缺 score 字段", (fd: FormData) => fd],
+    [
+      "重复 score 字段",
+      (fd: FormData) => {
+        // 先放一个合法值再追加第二个：getAll 拿到两个，必须拒。
+        fd.append("score", "4");
+        fd.append("score", "3");
+        return fd;
+      },
+    ],
+    [
+      "score 是 File",
+      (fd: FormData) => {
+        fd.append(
+          "score",
+          new File([new Uint8Array([1])], "score.bin", {
+            type: "application/octet-stream",
+          }),
+        );
+        return fd;
+      },
+    ],
+  ] as const)("非字符串形态（%s）：400，不写库", async (_, tamper) => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(accepted.id, tamper(rateForm()), { Cookie: cookie }),
+    )) as { data: { fieldErrors: { score: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.score).toBe("invalid");
+    expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
+  });
+
+  it("对不存在的 Assignment 提交评分：404，不写库", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs("assignment-does-not-exist", rateForm("4"), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
   });
 });
 

@@ -195,7 +195,9 @@ export interface WorkerTierStats {
 
 /**
  * saveRating 时该 Assignment 的这一方已经评过（含并发下撞
- * (assignment_id, rater_side) 唯一约束）。调用方用 instanceof 判断。
+ * (assignment_id, rater_side) 唯一约束）。调用方（app/core/rating.ts）
+ * instanceof 之外按 name 兜底判断（测试的双模块注册表下 class 不同，
+ * 现象同 isRatingRejectedError）。
  */
 export class RatingAlreadyExistsError extends Error {
   constructor() {
