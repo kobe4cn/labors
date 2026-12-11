@@ -44,11 +44,15 @@ export const PLACEHOLDER_JPEG_PHOTO = {
 /** 夹具里的完工说明 / 打回理由都存英文原文（用户内容保存原文，GLOSSARY）。 */
 const en = (text: string): LocalizedText => ({ text, lang: "en" });
 
+/** publishE2eJob 的错开序号（#479）：进程内自增，见 publishE2eJob 注释。 */
+let nextJobSlot = 0;
+
 /**
  * 以 requesterId 发布主链路用的 Job：价格 NZ$120.00，Service Fee 按
  * general-repair 预置 Category 的 5% + $0.30 是 NZ$6.30。时间窗 start
- * 取明天、end 再过 2 小时——publishJob 要求 start 不早于现在、不晚于
- * 60 天后（app/core/marketplace.ts 的 MAX_PUBLISH_LEAD_MS）。title 默认
+ * 取明天（再按发布序号错开 3 小时，#479）、end 再过 2 小时——
+ * publishJob 要求 start 不早于现在、不晚于 60 天后（app/core/marketplace.ts
+ * 的 MAX_PUBLISH_LEAD_MS）。title 默认
  * 第一张 Job 的标题；Dispute 支线的第二张 Job 要换标题，否则列表页按
  * 标题断言会命中两行。Category 用 general-repair（不要换 plumbing：
  * Operator 用例（main-flow.spec.ts）会改它的参数）；categoryId 参数只给
@@ -59,7 +63,13 @@ export async function publishE2eJob(
   title = "E2E main flow job",
   categoryId = "general-repair",
 ): Promise<Job> {
-  const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  // #479：同一 Worker 抢两张 Time Window 重叠的单会被 Core 拦截，每张
+  // 发布的单按序号错开 3 小时（每张 2 小时，首尾不相接），主链路里
+  // worker-1 抢多张就互不冲突。仍在「明天」、离 60 天上限很远。
+  const slot = nextJobSlot++;
+  const start = new Date(
+    Date.now() + 24 * 60 * 60 * 1000 + slot * 3 * 60 * 60 * 1000,
+  );
   return marketplace().publishJob({
     requesterId,
     title,

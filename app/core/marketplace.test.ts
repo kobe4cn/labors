@@ -28,6 +28,7 @@ import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
 import {
   CATEGORY_ID,
   createMarketplace,
+  isGrabRejectedError,
   NothingToPayError,
   PublishJobRejectedError,
 } from "./marketplace";
@@ -833,6 +834,142 @@ describe("listOpenJobs / grab", () => {
     expect(notifier.notifications).toEqual([
       { userId: "r1", message: expect.stringContaining(job.id) },
     ]);
+  });
+
+  // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠的 Job 不能
+  // Grab。按小时偏移取时间段（validTimeWindow 的 start 是当天 08:00Z）。
+  function windowAt(startHour: number, endHour: number) {
+    const at = (hour: number) =>
+      new Date(new Date("2026-12-09T08:00:00.000Z").getTime() + hour * 3_600_000);
+    return { start: at(startHour - 8), end: at(endHour - 8) };
+  }
+
+  it("Time Window 与该 Worker 进行中 Assignment 重叠：抛 GrabRejectedError(timeWindowOverlap)，Job 仍 open、无 Assignment、不发通知（#479）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+
+    // 另一个 Requester 发布完全重叠的第二张（[10,14) ⊂ 同一天）
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(10, 14),
+    });
+
+    const rejection = await marketplace.grab("w1", second.id).then(
+      () => {
+        throw new Error("expected the overlapping grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("timeWindowOverlap");
+    }
+    // 拒绝不留副作用：Job 仍 open，没有 Assignment，也不发通知
+    expect((await marketplace.getJob(second.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
+    ).toHaveLength(1);
+    expect(notifier.notifications).toEqual([
+      { userId: "r1", message: expect.stringContaining(first.id) },
+    ]);
+  });
+
+  it("首尾相接（上一张 end == 下一张 start）不算重叠，能 Grab（#479）", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(12, 14),
+    });
+
+    const assignment = await marketplace.grab("w1", second.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect((await marketplace.getJob(second.id))?.status).toBe("grabbed");
+  });
+
+  it("不同 Worker 的时间段互不影响：w2 能 Grab 与 w1 进行中单重叠的 Job（#479）", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(8, 12),
+    });
+
+    const assignment = await marketplace.grab("w2", second.id);
+
+    expect(assignment.workerId).toBe("w2");
+    expect((await marketplace.getJob(second.id))?.status).toBe("grabbed");
+  });
+
+  it("已 accepted 的 Assignment 不算进行中：同一 Worker 能 Grab 重叠的新 Job（#479）", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    const assignment = await marketplace.grab("w1", first.id);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.accept("r1", assignment.id);
+
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(8, 12),
+    });
+    const next = await marketplace.grab("w1", second.id);
+
+    expect(next.status).toBe("grabbed");
+    expect((await marketplace.getJob(second.id))?.status).toBe("grabbed");
+  });
+
+  it("同一 Worker 并发 Grab 两张重叠单（Promise.all）只成功一张，另一张抛 GrabRejectedError 且 Job 仍 open（#479）", async () => {
+    const { marketplace } = await setup();
+    // 两张新单互相重叠（[20,24) 与 [22,26)），且都不与 w1 已有的单
+    // 重叠：并发时哪张先落地不定，但另一张必须因与刚落地的那张重叠被拒
+    const a = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(20, 24),
+    });
+    const b = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(22, 26),
+    });
+
+    const [first, second] = await Promise.all([
+      capture(marketplace.grab("w1", a.id)),
+      capture(marketplace.grab("w1", b.id)),
+    ]);
+
+    if (!first.ok || second.ok) {
+      throw new Error("expected exactly one of the overlapping grabs to succeed");
+    }
+    expect(first.value.workerId).toBe("w1");
+    expect(isGrabRejectedError(second.error)).toBe(true);
+    if (isGrabRejectedError(second.error)) {
+      expect(second.error.code).toBe("timeWindowOverlap");
+    }
+    // 被拒的那张 Job 仍是 open，Worker 手里只有一张 Assignment
+    const rejectedJob = second.error !== undefined && first.value.jobId === a.id ? b : a;
+    expect((await marketplace.getJob(rejectedJob.id))?.status).toBe("open");
+    expect((await marketplace.getJob(first.value.jobId))?.status).toBe("grabbed");
   });
 });
 

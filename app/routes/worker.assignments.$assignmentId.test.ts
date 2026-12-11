@@ -167,6 +167,24 @@ describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
 });
 
 describe("/worker/assignments/:assignmentId loader：本人的单", () => {
+  it("loader 取 Job 时把 disputes 接进 commandsFor（#426）：getServerDisputes 被调用、页面照常加载", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const server = await import("../core/marketplace.server");
+    const spy = vi.spyOn(server, "getServerDisputes");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { title: string };
+
+    // 接线不改页面输出：详情照常（本路由不下发地址字段）。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result.title).toBe("Garden tidy-up");
+    spy.mockRestore();
+  });
+
   it("显示工单标题（取自 Job）、grabbed 状态、Job 的时间窗", async () => {
     const { loader, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);

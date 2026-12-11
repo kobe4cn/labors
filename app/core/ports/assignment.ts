@@ -134,6 +134,10 @@ export interface AssignmentRepository {
   /**
    * 原子 Grab（ADR 0005）：只有 Job 仍为 open 时才置为 grabbed
    * 并建出 Assignment 返回；否则返回 undefined。
+   * #479 起 Worker 有进行中（IN_PROGRESS_STATUSES）且 Time Window 与
+   * 这张 Job 重叠（半开区间）的 Assignment 时抛 GrabRejectedError
+   *（code timeWindowOverlap），Job 保持 open；检查与占单在同一个原子
+   * 段里，同一 Worker 并发抢两张重叠单只有一张成功。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   claimJob(

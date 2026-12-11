@@ -1,6 +1,8 @@
 // 内存 Repository 的 Assignment 部分（原子 Grab、条件推进）（#466 从 fakes.ts 拆出）。
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
+import { GrabRejectedError } from "../../marketplace/assignments";
 import type {
   Assignment,
   AssignmentPrecondition,
@@ -113,6 +115,24 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     const job = this.jobs.get(jobId);
     if (job === undefined || job.status !== "open") {
       return undefined;
+    }
+    // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠时拒绝。
+    // 必须与置位同在同步段（不能 await，ADR 0005）：同一 Worker 并发
+    // 抢两张重叠单时，第二次 claim 才能看到第一次的 Assignment。
+    for (const assignment of this.assignments) {
+      if (
+        assignment.workerId !== workerId ||
+        !IN_PROGRESS_STATUSES.includes(assignment.status)
+      ) {
+        continue;
+      }
+      const held = this.jobs.get(assignment.jobId);
+      if (
+        held !== undefined &&
+        windowsOverlap(held.timeWindow, job.timeWindow)
+      ) {
+        throw new GrabRejectedError("timeWindowOverlap");
+      }
     }
     // 检查与置位之间不能 await（Grab 必须原子，ADR 0005）：
     // 同步段内完成，并发的第二次 claim 会看到 grabbed 而失败。

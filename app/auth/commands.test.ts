@@ -17,6 +17,7 @@ import {
 import {
   createDisputes,
   DisputeVerdictError,
+  type Disputes,
   InMemoryDisputeStore,
 } from "../core/dispute";
 import {
@@ -25,7 +26,7 @@ import {
   type Marketplace,
 } from "../core/marketplace";
 import { createOrganizations } from "../core/organization";
-import type { User, UserRole } from "../core/ports";
+import type { Job, User, UserRole } from "../core/ports";
 import {
   createWarrantyClaims,
   InMemoryWarrantyClaimStore,
@@ -60,11 +61,14 @@ function setup() {
     store: warrantyStore,
   });
   // #424：第五个参数（Disputes）同样按用例决定传不传；confirm 要写
-  // 账本，store 同样传 repo（不传时 confirm 会抛错）。
+  // 账本，store 同样传 repo（不传时 confirm 会抛错）。#426 起用例还要
+  // 直接 store.create 造进行中的记录（Rework / escalate 的命令在后续票），
+  // 把 store 暴露出来。
+  const disputeStore = new InMemoryDisputeStore(repo);
   const disputes = createDisputes({
     clock,
     repo,
-    store: new InMemoryDisputeStore(repo),
+    store: disputeStore,
   });
   return {
     repo,
@@ -74,6 +78,7 @@ function setup() {
     organizations,
     warrantyStore,
     warrantyClaims,
+    disputeStore,
     disputes,
   };
 }
@@ -1302,6 +1307,227 @@ describe("Dispute 裁决命令（#424）", () => {
     // submitMoneyVerdict 运行时不查 kind，乱写的值也会落库——白名单必须
     // 在命令层挡下：这里断言被挡后连 Dispute 记录都没建。
     expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+});
+
+describe("Dispute 结案后的地址可见性（#426）", () => {
+  /**
+   * 把一个带地址的 Job 推到 disputed：disputedAssignmentId 发布时不带
+   * address，这里带上 ADDRESS，好对 getJob 的裁剪结果做断言。
+   */
+  async function disputedWithAddress(marketplace: Marketplace) {
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.reject("requester-1", grabbed.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    const disputed = await marketplace.raiseDispute("worker-1", grabbed.id);
+    return { jobId: job.id, assignmentId: disputed.id };
+  }
+
+  function workerCommands(marketplace: Marketplace, disputes?: Disputes) {
+    return commandsFor(USERS.worker, marketplace, undefined, undefined, disputes);
+  }
+
+  function expectSuburbOnly(label: string, view: Job | undefined) {
+    expect(view, label).not.toHaveProperty("addressStreet");
+    expect(view, label).not.toHaveProperty("addressPostcode");
+    expect(view, label).toMatchObject({
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+  }
+
+  function expectFullAddress(label: string, view: Job | undefined) {
+    expect(view, label).toMatchObject({
+      addressStreet: ADDRESS.street,
+      addressSuburb: ADDRESS.suburb,
+      addressCity: ADDRESS.city,
+      addressPostcode: ADDRESS.postcode,
+    });
+  }
+
+  it.each(["payWorker", "refundRequester", "split"] as const)(
+    "资金类裁决 %s 经财务确认结案后，本单 Worker 的 getJob 只剩 Suburb 和城市（AC1）",
+    async (kind) => {
+      const { repo, marketplace, disputes } = setup();
+      await saveWorkerProfileFixture(repo, "worker-1");
+      const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+      const financeOperator = commandsFor(
+        { ...USERS.operator, operatorPermission: "finance" },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+      await financeOperator.submitDisputeVerdict(assignmentId, {
+        kind,
+        ...(kind === "split" ? { workerBps: 5_000 } : {}),
+      });
+      const confirmed = await financeOperator.confirmDisputeVerdict(assignmentId);
+      expect(confirmed.resolvedAt).toEqual(NOW);
+
+      expectSuburbOnly(kind, await workerCommands(marketplace, disputes).getJob(jobId));
+    },
+  );
+
+  it("已提交、未经财务确认的资金类裁决：本单 Worker 仍拿完整地址（AC2）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+    const generalOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    const submitted = await generalOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
+    expect(submitted.resolvedAt).toBeUndefined();
+
+    expectFullAddress(
+      "已提交未确认",
+      await workerCommands(marketplace, disputes).getJob(jobId),
+    );
+  });
+
+  it("Rework 裁决后的返工期：本单 Worker 仍拿完整地址（AC2，记录直接造，命令在 #548）", async () => {
+    const { repo, marketplace, disputeStore, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+    const record = await disputeStore.create({
+      assignmentId,
+      jobId,
+      raisedBy: "requester-1",
+      photoRefs: [],
+      verdictKind: "rework",
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt: NOW,
+    });
+    expect(record.resolvedAt).toBeUndefined();
+
+    expectFullAddress(
+      "Rework 返工期",
+      await workerCommands(marketplace, disputes).getJob(jobId),
+    );
+  });
+
+  it("escalate 之后等终裁：本单 Worker 仍拿完整地址（AC2，记录直接造，命令在 #549）", async () => {
+    const { repo, marketplace, disputeStore, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+    const record = await disputeStore.create({
+      assignmentId,
+      jobId,
+      raisedBy: "requester-1",
+      photoRefs: [],
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt: NOW,
+    });
+    expect(record.verdictKind).toBeUndefined();
+    expect(record.resolvedAt).toBeUndefined();
+
+    expectFullAddress(
+      "escalate 等终裁",
+      await workerCommands(marketplace, disputes).getJob(jobId),
+    );
+  });
+
+  it("结案后：Operator 和本单 Requester 完整地址，别的 Worker 和别的 Requester 只剩 Suburb 和城市（AC2）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // 别的 Worker 要过 #387 的可见性检查，先存资料。
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
+    await financeOperator.confirmDisputeVerdict(assignmentId);
+
+    expectFullAddress(
+      "Operator",
+      await commandsFor(
+        { ...USERS.operator, operatorPermission: "finance" },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      ).getJob(jobId),
+    );
+    expectFullAddress(
+      "本单 Requester",
+      await commandsFor(
+        USERS.requester,
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      ).getJob(jobId),
+    );
+    expectSuburbOnly(
+      "别的 Worker",
+      await commandsFor(
+        { ...USERS.worker, id: "worker-2" },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      ).getJob(jobId),
+    );
+    expectSuburbOnly(
+      "别的 Requester",
+      await commandsFor(
+        { ...USERS.requester, id: "requester-2" },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      ).getJob(jobId),
+    );
+  });
+
+  it("commandsFor 没传 disputes 时行为与现状一致：同一份结案数据下本单 Worker 仍是完整地址（AC3）", async () => {
+    const { repo, marketplace, disputeStore } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+    // 同一份「已结案」数据：不走 disputes 门面的提交 / 确认，直接落在
+    // store 里——要验的是 commandsFor 不传第五参时读路径不查 Dispute。
+    const record = await disputeStore.create({
+      assignmentId,
+      jobId,
+      raisedBy: "requester-1",
+      photoRefs: [],
+      verdictKind: "payWorker",
+      resolvedAt: NOW,
+    });
+    expect(record.resolvedAt).toEqual(NOW);
+
+    expectFullAddress(
+      "不传 disputes",
+      await commandsFor(USERS.worker, marketplace).getJob(jobId),
+    );
   });
 });
 

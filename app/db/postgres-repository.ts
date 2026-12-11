@@ -1,9 +1,11 @@
-import { and, eq, inArray, isNotNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Lang } from "../i18n";
 import { isEquipmentId } from "../core/equipment";
+import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
+import { GrabRejectedError } from "../core/marketplace/assignments";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
@@ -524,6 +526,45 @@ export class PostgresRepository implements Repository {
     at: Date,
   ): Promise<Assignment | undefined> {
     return this.db.transaction(async (tx) => {
+      // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
+      // 结束（含回滚）自动释放。指引原是锁 users 行，但 assignments
+      // 的 worker_id 没有 FK 到 users（契约测试用不存在的 worker 直调
+      // claimJob），行锁在不存在的 worker 上锁不住；hashtext 偶尔碰撞
+      // 只是让两个不同的 Worker 白白串行一次，不影响正确性。
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${workerId}))`);
+      // 先读目标 Job：不存在或已不是 open 直接返回 undefined（语义同
+      // 下面的条件 UPDATE 抢空），同时拿重叠检查要用的 Time Window。
+      const target = await tx
+        .select({
+          requesterId: schema.jobs.requesterId,
+          timeWindowStart: schema.jobs.timeWindowStart,
+          timeWindowEnd: schema.jobs.timeWindowEnd,
+        })
+        .from(schema.jobs)
+        .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.status, "open")));
+      if (target.length === 0) {
+        return undefined;
+      }
+      // #479：该 Worker 有进行中 Assignment 的 Time Window 与这张重叠
+      //（半开区间 [start, end)，首尾相接不算）就拒绝，抛错让整个事务
+      // 回滚，Job 保持 open。advisory lock 之后才查：并发抢两张重叠单
+      // 时第二个事务等锁，拿到时能看到第一个刚提交的 Assignment。
+      const overlapping = await tx
+        .select({ id: schema.assignments.id })
+        .from(schema.assignments)
+        .innerJoin(schema.jobs, eq(schema.jobs.id, schema.assignments.jobId))
+        .where(
+          and(
+            eq(schema.assignments.workerId, workerId),
+            inArray(schema.assignments.status, [...IN_PROGRESS_STATUSES]),
+            lt(schema.jobs.timeWindowStart, target[0].timeWindowEnd),
+            gt(schema.jobs.timeWindowEnd, target[0].timeWindowStart),
+          ),
+        )
+        .limit(1);
+      if (overlapping.length > 0) {
+        throw new GrabRejectedError("timeWindowOverlap");
+      }
       // 条件 UPDATE 抢占：只有仍为 open 才置为 grabbed，
       // 并发的第二次会更新 0 行而失败（ADR 0005）。
       const grabbed = await tx

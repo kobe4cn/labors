@@ -9,6 +9,7 @@ import {
   InMemoryRepository,
 } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import type { CategorySnapshot, Job } from "../core/ports";
 
@@ -21,6 +22,8 @@ export const workerRouteState = {
   // 支付网关可用性（#394）：requester 详情页的加价入口按它显隐
   //（真实实现是 !isProduction()），测试里由用例驱动；默认可用。
   paymentAvailable: true,
+  // Disputes 单例（#426）：getServerDisputes 懒建在这，与 repo 同轮重置。
+  disputes: undefined as Disputes | undefined,
 };
 
 /** beforeEach 用：换一套干净的 repo / 时钟 / 网关。 */
@@ -30,6 +33,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.clock = new FakeClock(new Date("2027-01-10T08:00:00Z"));
   workerRouteState.gateway = new FakePaymentGateway();
   workerRouteState.paymentAvailable = true;
+  workerRouteState.disputes = undefined;
 }
 
 /** repository.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）。 */
@@ -66,6 +70,16 @@ export async function workerRouteMarketplaceModule() {
       }),
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
+    // #426 起 Worker 详情路由的 commandsFor 传 disputes（地址按 Dispute
+    // 结案裁剪）；与生产同构：单例、与 marketplace 共享 clock 和 repo。
+    getServerDisputes: () => {
+      const repo = (workerRouteState.repo ??= new InMemoryRepository());
+      return (workerRouteState.disputes ??= createDisputes({
+        clock: (workerRouteState.clock ??= new FakeClock(new Date())),
+        repo,
+        store: new InMemoryDisputeStore(repo),
+      }));
+    },
   };
 }
 
@@ -134,16 +148,19 @@ export async function seedWorkerRouteUsers(
 export async function seedOpenJob(
   repo: InMemoryRepository,
   category?: CategorySnapshot,
-  options: { legacy?: boolean } = {},
+  options: { legacy?: boolean; slot?: number } = {},
 ): Promise<Job> {
+  // #479 起同一 Worker 抢多张单会被 Time Window 重叠拦截：同一用例里
+  // 要抢多张时用 slot 按 3 小时错开时间段（每张 2 小时，首尾不相接）。
+  const slotOffset = (options.slot ?? 0) * 3 * 3_600_000;
   return repo.saveJob({
     requesterId: "requester-1",
     title: "Garden tidy-up",
     description: { text: "Mow the lawn", lang: "en" },
     price: 12000,
     timeWindow: {
-      start: new Date("2027-01-11T20:00:00Z"),
-      end: new Date("2027-01-11T22:00:00Z"),
+      start: new Date(new Date("2027-01-11T20:00:00Z").getTime() + slotOffset),
+      end: new Date(new Date("2027-01-11T22:00:00Z").getTime() + slotOffset),
     },
     status: "open",
     publishedAt: new Date("2027-01-10T08:00:00Z"),

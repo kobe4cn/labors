@@ -56,3 +56,19 @@ export async function purgeExpiredLocations(
     .map((assignment) => assignment.id);
   return deps.repo.clearAssignmentLocations(expiredIds);
 }
+
+/**
+ * 手动清理入口（#464 的 npm script）共用的包装：执行
+ * purgeExpiredLocations，日志只打清理条数一行——不含坐标、Assignment /
+ * Job 的 id 等任何明细（#40 决定 3：地址和定位不进日志）。日志格式只在
+ * 这一处定义，调用方只挑输出通道（CLI 用 console.log）。
+ */
+export async function runLocationPurge(
+  deps: { repo: Repository; disputes: DisputeStore },
+  now: Date,
+  log: (line: string) => void,
+): Promise<number> {
+  const count = await purgeExpiredLocations(deps, now);
+  log(`已清空 ${count} 条 Assignment 的定位`);
+  return count;
+}

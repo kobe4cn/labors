@@ -1,10 +1,12 @@
 // 按查看者裁剪 Job 地址（#164，#40 人的决定 1-A）：
 // - Operator、本单 Requester：完整地址；
-// - 本单 Worker：Acceptance（acceptedAt 已设置）前完整（要去干活），
+// - 本单 Worker：Acceptance（acceptedAt 已设置）或 Dispute 结案
+//   （dispute.resolvedAt 已设置，#426）前完整（要去干活），
 //   之后只剩 Suburb 和城市；
 // - 其他所有人（含别的 Worker、别的 Requester）：只剩 Suburb 和城市。
 // 纯函数：不改入参，裁剪是删键（不是赋 undefined），让调用方用
 // hasProperty 就能判断字段是否可见。
+import type { DisputeRecord } from "./dispute";
 import type { Assignment, Job, User } from "./ports";
 
 /**
@@ -48,6 +50,7 @@ export function jobViewFor(
   viewer: User,
   job: Job,
   assignment: Assignment | undefined,
+  dispute?: Pick<DisputeRecord, "resolvedAt">,
 ): Job {
   if (viewer.role === "operator") {
     return job;
@@ -55,7 +58,14 @@ export function jobViewFor(
   if (viewer.id === job.requesterId) {
     return job;
   }
-  if (assignment?.workerId === viewer.id && assignment.acceptedAt === undefined) {
+  // 本单 Worker 在 Acceptance 前、且 Dispute 未结案（#426）时拿完整地址：
+  // 结案 = 资金类裁决经财务确认（resolvedAt 已设）；Rework 与 escalate
+  // 后仍没有 resolvedAt，不影响。
+  if (
+    assignment?.workerId === viewer.id &&
+    assignment.acceptedAt === undefined &&
+    dispute?.resolvedAt === undefined
+  ) {
     return job;
   }
   // 从 job 自己的键里只保留表中标成 public 的：键按 string 查表（运行时
