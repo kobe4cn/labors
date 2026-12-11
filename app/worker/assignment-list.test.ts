@@ -56,6 +56,7 @@ describe("isInProgress", () => {
     ["rejected", true],
     ["disputed", true],
     ["accepted", false],
+    ["withdrawn", false],
   ])("%s → %s", (status, expected) => {
     expect(isInProgress(status as AssignmentStatus)).toBe(expected);
   });

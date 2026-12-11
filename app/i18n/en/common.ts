@@ -46,6 +46,7 @@ export default {
   "common.status.expired": "Expired",
   "common.status.rejected": "Rejected",
   "common.status.disputed": "In dispute",
+  "common.status.withdrawn": "Withdrawn",
   // Price
   "common.price.total": "Total due",
   // Dev UI showcase page (/dev/ui)

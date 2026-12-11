@@ -9,7 +9,9 @@ import type { GeoFix, LocalizedText } from "./common";
  * grabbed → checkedIn（Check-in）→ evidenceSubmitted（Completion Evidence）
  * ⇄ rejected（Rework：打回后重交再回 evidenceSubmitted）
  * → accepted（Acceptance）；
- * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）。
+ * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）；
+ * checkedIn →（最后一条 Variation 被拒绝后）withdrawn，终态（#398 只加
+ * 状态与显示，退出动作在 #402）。
  */
 export type AssignmentStatus =
   | "grabbed"
@@ -17,7 +19,8 @@ export type AssignmentStatus =
   | "evidenceSubmitted"
   | "rejected"
   | "accepted"
-  | "disputed";
+  | "disputed"
+  | "withdrawn";
 
 /**
  * Variation 的状态（GLOSSARY：Variation）：Worker 提出后 pending，
