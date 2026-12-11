@@ -51,6 +51,8 @@ const zhTW: Record<keyof typeof enCommon, string> = {
   "common.status.rejected": "已拒絕",
   "common.status.disputed": "爭議中",
   "common.status.withdrawn": "已免責退出",
+  "common.status.pendingPayment": "待付款",
+  "common.status.paymentFailed": "支付失敗",
   // 價格
   "common.price.total": "合計應付",
   // UI 元件展示頁（/dev/ui）

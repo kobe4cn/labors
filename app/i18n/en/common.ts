@@ -48,6 +48,8 @@ export default {
   "common.status.rejected": "Rejected",
   "common.status.disputed": "In dispute",
   "common.status.withdrawn": "Withdrawn",
+  "common.status.pendingPayment": "Awaiting payment",
+  "common.status.paymentFailed": "Payment failed",
   // Price
   "common.price.total": "Total due",
   // Dev UI showcase page (/dev/ui)
