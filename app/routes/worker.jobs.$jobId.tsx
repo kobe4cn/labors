@@ -3,7 +3,9 @@
 // 裁剪，只有区 / 城市，#164）、描述；底部固定操作栏里唯一的 accent 按钮
 // 「抢单」（MASTER.md：accent 只给抢单，整宽 48px）。被抢走后（别人先抢
 // 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
-// 读后的 taken 都渲染同一个禁用态。Grab 被平台限制拦下（#483：Time
+// 读后的 taken 都渲染同一个禁用态；但本单 Worker（抢到这张单的就是当前
+// 查看者，#578）看到的不是「已被抢走」，而是去自己的 Assignment 详情的
+// 入口。Grab 被平台限制拦下（#483：Time
 // Window 重叠 / Tier 并发上限）时 Job 仍 open：按钮保持可用，上方用
 // Alert 显示拦截原因，action 以 409 + grabRejected 原因码返回。
 import {
@@ -27,7 +29,7 @@ import {
   getServerDisputes,
   getServerMarketplace,
 } from "../core/marketplace.server";
-import { t, type MessageKey } from "../i18n";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
@@ -59,6 +61,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (job === undefined) {
     throw data(null, { status: 404 });
   }
+  // 本单 Worker 的入口（#578）：抢到这张单的就是当前 Worker 时，下发本单
+  // Assignment 的 id，页面显示去「我的工单」的入口而不是「已被抢走」。只
+  // 下发 id 这个字符串，不展开 Assignment、不调 getJobContact（详情页自己
+  // 有归属检查，本页不下发地址和电话）。每次请求都查，不做进程内缓存
+  //（多实例约束）；assignment 是 withdrawn / accepted 时仍属这个 Worker，
+  // 照样给入口，由详情页自己处理。
+  const assignment = await marketplace.getAssignmentForJob(job.id);
+  const myAssignmentId =
+    assignment !== undefined && assignment.workerId === user.id
+      ? assignment.id
+      : null;
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
@@ -70,6 +83,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     status: job.status,
     taken: job.status !== "open",
+    myAssignmentId,
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
     warrantyDays: job.category?.warrantyDays ?? null,
@@ -149,6 +163,7 @@ export default function WorkerJobDetailPage() {
     timeWindowText,
     status,
     taken: loaderTaken,
+    myAssignmentId,
     addressSuburb,
     addressCity,
     warrantyDays,
@@ -224,32 +239,67 @@ export default function WorkerJobDetailPage() {
       {/* 底部固定操作栏（MASTER.md 第 5 节）：sticky 在外壳内容区的滚动
           容器底部贴住，整宽 ≥48px 的 accent 按钮——全站唯一的 accent。 */}
       <div className="sticky bottom-0 -mx-4 -mb-4 mt-auto border-t border-border bg-background px-4 py-3">
-        {taken ? (
-          <Button variant="accent" size="lg" disabled className="w-full">
-            {t(lang, "worker.jobDetail.taken")}
-          </Button>
-        ) : (
-          <div className="flex flex-col gap-3">
-            {/* Grab 被平台限制拦下（#483）：Job 仍 open，按钮保持可用，
-                原因提示放在按钮上方（Alert 自带 role="alert"）。 */}
-            {grabRejected !== undefined && (
-              <Alert tone="warning">
-                {t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])}
-              </Alert>
-            )}
-            <Form method="post">
-              <Button
-                type="submit"
-                variant="accent"
-                size="lg"
-                className="w-full"
-              >
-                {t(lang, "worker.jobDetail.grab")}
-              </Button>
-            </Form>
-          </div>
-        )}
+        <BottomAction
+          lang={lang}
+          myAssignmentId={myAssignmentId}
+          taken={taken}
+          grabRejected={grabRejected}
+        />
       </div>
+    </div>
+  );
+}
+
+/** 底部操作栏的主操作，三支按优先级（if/else，不写嵌套三元）：本单
+ *  Worker（#578）→ 去 Assignment 详情的入口——优先于 taken（含
+ *  actionData 的 409），primary 不用 accent（MASTER.md 把 accent 留给
+ *  Grab）；被别人抢走 → 禁用的「已被抢走」；open → 抢单（Grab 被
+ *  平台限制拦下时 Job 仍 open，原因提示放在按钮上方）。 */
+function BottomAction({
+  lang,
+  myAssignmentId,
+  taken,
+  grabRejected,
+}: {
+  lang: Lang;
+  myAssignmentId: string | null;
+  taken: boolean;
+  grabRejected: GrabRejectedCode | undefined;
+}) {
+  if (myAssignmentId !== null) {
+    return (
+      <Button
+        as="link"
+        to={`/worker/assignments/${myAssignmentId}`}
+        variant="primary"
+        size="lg"
+        className="w-full"
+      >
+        {t(lang, "worker.jobDetail.viewMyAssignment")}
+      </Button>
+    );
+  }
+  if (taken) {
+    return (
+      <Button variant="accent" size="lg" disabled className="w-full">
+        {t(lang, "worker.jobDetail.taken")}
+      </Button>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      {/* Grab 被平台限制拦下（#483）：Job 仍 open，按钮保持可用，原因
+          提示放在按钮上方（Alert 自带 role="alert"）。 */}
+      {grabRejected !== undefined && (
+        <Alert tone="warning">
+          {t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])}
+        </Alert>
+      )}
+      <Form method="post">
+        <Button type="submit" variant="accent" size="lg" className="w-full">
+          {t(lang, "worker.jobDetail.grab")}
+        </Button>
+      </Form>
     </div>
   );
 }
