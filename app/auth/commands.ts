@@ -34,7 +34,8 @@
 //   Job 在 Operator 端照常可见。getJobContact 只有 Worker 能调（#508）：
 //   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
-//   undefined（不泄露原因），其他角色 403。
+//   undefined（不泄露原因），其他角色 403。联系方式是敏感数据，
+//   disputes 是必需依赖（#576）：没传时本单 Worker 也一律 undefined。
 // - 以 Organization 名义发布 / 验收 / 打回（#250，ADR 0007）：调用方传
 //   onBehalfOf: orgId，命令层校验 id 形状并实时查成员关系（每次查库，
 //   不缓存——被移除的 Member 立即被拒），实际 requesterId 是 orgId、
@@ -55,7 +56,8 @@
 //   （DisputeVerdictError、DisputeStateError）同样原样抛出。
 //   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
 //   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
-//   不查记录，行为与接之前一致。
+//   不查记录，行为与接之前一致。getJobContact 则必须传 disputes
+//   （#576）：不传时一律 undefined，不跳过结案检查。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
@@ -282,11 +284,13 @@ export interface Commands {
    */
   getJob(id: string): Promise<Job | undefined>;
   /**
-   * Worker 取本单的联系方式（#508）：地址四字段加联系电话。三条同时
-   * 满足才返回——是本单 Worker、未 Acceptance、Dispute 未结案（#426：
-   * 结案后与 getJob 同样只剩 Suburb 和城市，街道和电话不再下发）；
-   * 其他情况（Job 不存在、没有 Assignment、不是本单 Worker、已
-   * Acceptance、Dispute 已结案）一律 undefined，不抛 404。
+   * Worker 取本单的联系方式（#508）：地址四字段加联系电话。必须传
+   * disputes（#576：联系方式是敏感数据，缺依赖就拒绝，不传时一律
+   * undefined）；传了时三条同时满足才返回——是本单 Worker、未
+   * Acceptance、Dispute 未结案（#426：结案后与 getJob 同样只剩 Suburb
+   * 和城市，街道和电话不再下发）；其他情况（Job 不存在、没有
+   * Assignment、不是本单 Worker、已 Acceptance、Dispute 已结案）一律
+   * undefined，不抛 404。
    */
   getJobContact(jobId: string): Promise<JobContact | undefined>;
   listOpenJobs(): Promise<Job[]>;
@@ -335,7 +339,8 @@ function isMoneyVerdictKind(value: unknown): value is MoneyVerdictKind {
 /** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
  * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）；
  * warrantyClaims 未接时（#356）Claim 的命令同样一律 403；disputes
- * 未接时（#424）两个 Dispute 裁决命令同样一律 403。 */
+ * 未接时（#424）两个 Dispute 裁决命令同样一律 403，getJobContact
+ * 也一律 undefined（#576）。 */
 export function commandsFor(
   user: User,
   marketplace: Marketplace,
@@ -604,6 +609,12 @@ export function commandsFor(
     },
     async getJobContact(jobId) {
       denyIfNot("worker");
+      // 联系方式是敏感数据，Dispute 结案检查是必需项：必须传 disputes
+      // （#576），不传就整个拒绝（undefined），不能跳过检查照常下发。
+      // 顺序在角色检查之后，requester / operator 拿到的仍是 403。
+      if (disputes === undefined) {
+        return undefined;
+      }
       const job = await marketplace.getJob(jobId);
       if (job === undefined) {
         return undefined;
@@ -615,8 +626,7 @@ export function commandsFor(
       // 时机与 getJob 的裁剪一致（jobViewFor）：Acceptance 前且 Dispute
       // 未结案才给街道和电话。Dispute 结案后 Assignment 停在 disputed、
       // 不写 acceptedAt，只看 acceptedAt 会漏（#426）。
-      const dispute =
-        disputes !== undefined ? await disputes.get(assignment.id) : undefined;
+      const dispute = await disputes.get(assignment.id);
       if (assignment.acceptedAt !== undefined || dispute?.resolvedAt !== undefined) {
         return undefined;
       }
