@@ -1057,6 +1057,28 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
     });
   });
 
+  it("别的 Worker 对不属于自己的单提出 Variation：404、不写入（不冒 500）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    let caught: unknown;
+    try {
+      await action(
+        assignmentActionArgs(checkedIn.id, variationForm("50", "Not my job"), {
+          Cookie: cookie,
+        }),
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+    expect(await variationsOf(checkedIn.id)).toEqual([]);
+  });
+
   it("多行说明（多行输入框里按回车）：302，换行原样落库", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
