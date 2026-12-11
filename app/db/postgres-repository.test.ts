@@ -200,6 +200,80 @@ describePg("PostgresRepository 契约", () => {
   }));
 });
 
+// clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
+// assignmentFromRow 是「四列全非 NULL 才算有定位」，只清一部分列时读回
+// 也显示未提供定位、契约用例看不出来，这里用原始 SQL 直接查列。
+describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("清理后原始 SQL 查 8 列全部是 NULL", async () => {
+    const job = await repo.saveJob(openJob("定位保存期限 8 列"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+    const accepted: Assignment = {
+      ...claimed,
+      status: "accepted",
+      acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+      checkInLocation: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 13,
+        capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+      },
+      evidence: {
+        photoRefs: ["photo-1"],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        location: {
+          lat: -41.2865,
+          lng: 174.7762,
+          accuracyM: 0,
+          capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+        },
+      },
+    };
+    const saved = await repo.transitionAssignment(accepted, {
+      status: "grabbed",
+      rejections: 0,
+      variations: 0,
+      variationPending: false,
+    });
+    if (saved === undefined) {
+      throw new Error("前置 transitionAssignment 意外返回 undefined");
+    }
+
+    expect(await repo.clearAssignmentLocations([accepted.id])).toBe(1);
+
+    const { rows } = await pool.query(
+      `SELECT check_in_lat, check_in_lng, check_in_accuracy_m, check_in_located_at,
+              evidence_lat, evidence_lng, evidence_accuracy_m, evidence_located_at
+         FROM assignments WHERE id = $1`,
+      [accepted.id],
+    );
+    expect(rows).toHaveLength(1);
+    for (const column of Object.values(rows[0])) {
+      expect(column).toBeNull();
+    }
+  });
+});
+
 // 预置 Category 由迁移写入（#173）：只跑迁移后 15 行就在库里，
 // 参数与代码常量 PRESET_CATEGORIES 完全一致。categories 不进
 // truncateAll，契约用例残留的 test- 行用 id 过滤掉。

@@ -169,4 +169,11 @@ export interface AssignmentRepository {
     entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;
+  /**
+   * 清掉这批 Assignment 的两组定位（#462 定位保存期限）：Check-in 的
+   * checkInLocation 与 Completion Evidence 的 evidence.location（存储里
+   * 共 8 列），照片、状态、金额、acceptedAt 等其他字段一概不动。
+   * 返回其中原来确实有定位的条数，所以对同一批 id 重复调用返回 0。
+   */
+  clearAssignmentLocations(ids: readonly string[]): Promise<number>;
 }

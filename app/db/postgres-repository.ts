@@ -1,4 +1,4 @@
-import { and, eq, lt, lte, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -692,6 +692,45 @@ export class PostgresRepository implements Repository {
       .from(schema.assignments)
       .orderBy(schema.assignments.seq);
     return rows.map(assignmentFromRow);
+  }
+
+  async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
+    // 空 ids 不发 SQL：inArray 空数组生成不了合法的 IN 列表
+    if (ids.length === 0) {
+      return 0;
+    }
+    // 一条 UPDATE 把两组定位的 8 列全置 NULL（#462 定位保存期限）：
+    // 条件带上「8 列任一非 NULL」，只统计原来确实有定位的行，
+    // 所以重复调用影响 0 行、返回 0。其余字段一概不动。
+    const rows = await this.db
+      .update(schema.assignments)
+      .set({
+        checkInLat: null,
+        checkInLng: null,
+        checkInAccuracyM: null,
+        checkInLocatedAt: null,
+        evidenceLat: null,
+        evidenceLng: null,
+        evidenceAccuracyM: null,
+        evidenceLocatedAt: null,
+      })
+      .where(
+        and(
+          inArray(schema.assignments.id, [...ids]),
+          or(
+            isNotNull(schema.assignments.checkInLat),
+            isNotNull(schema.assignments.checkInLng),
+            isNotNull(schema.assignments.checkInAccuracyM),
+            isNotNull(schema.assignments.checkInLocatedAt),
+            isNotNull(schema.assignments.evidenceLat),
+            isNotNull(schema.assignments.evidenceLng),
+            isNotNull(schema.assignments.evidenceAccuracyM),
+            isNotNull(schema.assignments.evidenceLocatedAt),
+          ),
+        ),
+      )
+      .returning({ id: schema.assignments.id });
+    return rows.length;
   }
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
