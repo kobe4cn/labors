@@ -779,6 +779,132 @@ function assert(condition: boolean): asserts condition {
   }
 }
 
+describe("publishJob 的送货字段（#474，#12）", () => {
+  /** 取货地址（#12 决定 2：沿用现有 address 四字段，Mount Wellington 查得到）。 */
+  const PICKUP_ADDRESS = {
+    street: "12 Penrose Road",
+    suburb: "Mount Wellington",
+    city: "Auckland",
+    postcode: "1060",
+  };
+
+  /** 字段齐全的送货输入（取值同 app/db/seed-demo.ts 的演示单）。 */
+  const FULL_DELIVERY = {
+    dropoff: {
+      street: "128 Ponsonby Road",
+      suburb: "Ponsonby",
+      city: "Auckland",
+      postcode: "1011",
+    },
+    pickupReference: "PM-48213",
+    cargoSize: "12 lengths of 4.8 m timber",
+    cargoWeightKg: 180,
+  };
+
+  function deliveryInput(delivery: unknown = FULL_DELIVERY): PublishJobInput {
+    return {
+      ...publishInput("r1"),
+      categoryId: "delivery",
+      address: PICKUP_ADDRESS,
+      delivery,
+    };
+  }
+
+  it("字段齐全：7 个送货字段原样存进 Job", async () => {
+    const { repo, marketplace } = await setup();
+
+    const job = await marketplace.publishJob(deliveryInput());
+
+    expect(job).toMatchObject({
+      dropoffStreet: "128 Ponsonby Road",
+      dropoffSuburb: "Ponsonby",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1011",
+      pickupReference: "PM-48213",
+      cargoSize: "12 lengths of 4.8 m timber",
+      cargoWeightKg: 180,
+    });
+    expect(await repo.getJob(job.id)).toMatchObject({
+      pickupReference: "PM-48213",
+      cargoWeightKg: 180,
+    });
+  });
+
+  // 逐项缺字段（AC1）：每项都抛对应的 field 和 code，且校验在扣款前
+  // ——不扣款、不写 Job、不记账（照 #381 的无副作用断言）。
+  it.each([
+    {
+      label: "缺取货地址（address）",
+      field: "address",
+      make: () => {
+        const input = deliveryInput();
+        delete (input as Partial<PublishJobInput>).address;
+        return input;
+      },
+    },
+    {
+      label: "缺送达地址（dropoff）",
+      field: "dropoffAddress",
+      make: () => deliveryInput({ ...FULL_DELIVERY, dropoff: undefined }),
+    },
+    {
+      label: "缺 Pickup Reference",
+      field: "pickupReference",
+      make: () =>
+        deliveryInput({ ...FULL_DELIVERY, pickupReference: undefined }),
+    },
+    {
+      label: "缺货物尺寸（cargoSize）",
+      field: "cargoSize",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoSize: undefined }),
+    },
+    {
+      label: "缺货物重量（cargoWeightKg）",
+      field: "cargoWeightKg",
+      make: () =>
+        deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: undefined }),
+    },
+  ])("$label：抛 deliveryFieldMissing，不扣款、不建单", async ({ field, make }) => {
+    const { repo, payments, marketplace } = await setup();
+    const rejected = marketplace.publishJob(make());
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field,
+      code: "deliveryFieldMissing",
+    });
+
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("别的 Category（plumbing）传了 delivery：不报错也不保存", async () => {
+    const { repo, marketplace } = await setup();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      delivery: FULL_DELIVERY,
+    });
+
+    const saved = await repo.getJob(job.id);
+    assert(saved !== undefined);
+    for (const key of [
+      "dropoffStreet",
+      "dropoffSuburb",
+      "dropoffCity",
+      "dropoffPostcode",
+      "pickupReference",
+      "cargoSize",
+      "cargoWeightKg",
+    ] as const) {
+      expect(saved, key).not.toHaveProperty(key);
+    }
+    expect(JSON.stringify(saved)).not.toContain("PM-48213");
+    expect(JSON.stringify(saved)).not.toContain("Ponsonby");
+  });
+});
+
 /** 把 Promise 的成功 / 失败都变成值，供 Promise.all 里同时观察两次 Grab 的结果。 */
 function capture<T>(
   p: Promise<T>,

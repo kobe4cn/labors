@@ -1,6 +1,7 @@
 // Job 发布、查询、Grab 前改价与取消的命令（#466 从 marketplace.ts 拆出）。
 
 import { serviceFeeFor, snapshotOf } from "../category";
+import { normalizeDeliveryFields, type DeliveryFields } from "../delivery-job";
 import {
   EQUIPMENT_IDS,
   isEquipmentId,
@@ -21,18 +22,22 @@ import type {
 } from "../ports";
 import type { MarketplaceContext } from "./context";
 
-/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment），HTTP 层映射到字段旁展示。 */
+/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
   | "endNotAfterStart"
   | "categoryRequired"
   | "categoryUnavailable"
-  | "equipmentInvalid";
+  | "equipmentInvalid"
+  | "deliveryFieldMissing"
+  | "deliveryFieldInvalid";
 
 /**
  * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
  * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
+ * #474 的两个送货 code 不区分到具体字段（field 单独带），文案同样
+ * 不带用户输入原文。
  */
 const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   startInPast: "time window start must not be in the past",
@@ -42,7 +47,22 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   categoryUnavailable: "category must be an existing active category",
   equipmentInvalid:
     "requiredEquipment must be an array of known equipment ids",
+  deliveryFieldMissing:
+    "delivery jobs must provide pickup address, dropoff address, pickup reference, cargo size and cargo weight",
+  deliveryFieldInvalid: "delivery field is invalid",
 };
+
+/** PublishJobRejectedError 的 field 取值（#474 抽成别名，属性与构造参数共用一份）。 */
+export type PublishJobRejectedField =
+  | "start"
+  | "end"
+  | "categoryId"
+  | "requiredEquipment"
+  | "address"
+  | "dropoffAddress"
+  | "pickupReference"
+  | "cargoSize"
+  | "cargoWeightKg";
 
 /**
  * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category）：抛给
@@ -51,13 +71,10 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
  * payments.charge 之前，不扣款、不建单）。
  */
 export class PublishJobRejectedError extends Error {
-  readonly field: "start" | "end" | "categoryId" | "requiredEquipment";
+  readonly field: PublishJobRejectedField;
   readonly code: PublishJobRejectedCode;
 
-  constructor(
-    field: "start" | "end" | "categoryId" | "requiredEquipment",
-    code: PublishJobRejectedCode,
-  ) {
+  constructor(field: PublishJobRejectedField, code: PublishJobRejectedCode) {
     super(PUBLISH_REJECT_MESSAGES[code]);
     this.name = "PublishJobRejectedError";
     this.field = field;
@@ -118,6 +135,14 @@ export interface PublishJobInput {
    * normalizeRequiredEquipment 在扣款前校验，非法即拒绝、不产生副作用。
    */
   requiredEquipment?: unknown;
+  /**
+   * 送货字段（#474）：categoryId 为 delivery 时必填（取货地址用现有
+   * address 四字段，#12 的决定 2），由 normalizeDeliveryFields 在扣款前
+   * 校验，缺字段或格式不对即拒绝、不产生副作用。别的 Category 传了
+   * 不读取、不保存（#12 的决定 7）。字段是未校验的外部输入（HTTP
+   * 表单直通）。
+   */
+  delivery?: unknown;
 }
 
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
@@ -304,6 +329,18 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         input.requiredEquipment,
       );
 
+      // 送货字段（#474）：delivery 类必填（按 categoryId 判断，搬运
+      // moving 不算），同样在扣款前校验。取货地址沿用现有 address 四
+      // 字段（#12 的决定 2），delivery 类缺地址也拒绝；别的 Category
+      // 传了 delivery 不读取（normalizeDeliveryFields 返回 undefined）。
+      let delivery: DeliveryFields | undefined;
+      if (input.categoryId === "delivery") {
+        if (input.address === undefined) {
+          throw new PublishJobRejectedError("address", "deliveryFieldMissing");
+        }
+        delivery = normalizeDeliveryFields(input.categoryId, input.delivery);
+      }
+
       await payments.charge(input.requesterId, price + fee);
 
       const job = await repo.saveJob({
@@ -331,6 +368,18 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         ...(requiredEquipment === undefined
           ? {}
           : { requiredEquipment }),
+        // 送货字段只在 delivery 类时写（#474）：别的 Job 没有这些键。
+        ...(delivery === undefined
+          ? {}
+          : {
+              dropoffStreet: delivery.dropoffStreet,
+              dropoffSuburb: delivery.dropoffSuburb,
+              dropoffCity: delivery.dropoffCity,
+              dropoffPostcode: delivery.dropoffPostcode,
+              pickupReference: delivery.pickupReference,
+              cargoSize: delivery.cargoSize,
+              cargoWeightKg: delivery.cargoWeightKg,
+            }),
       });
 
       await repo.appendLedgerEntry({
