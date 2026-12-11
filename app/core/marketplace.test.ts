@@ -2764,6 +2764,293 @@ describe("Variation 提出（#18）", () => {
       (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
     ).toEqual([]);
   });
+
+  describe("批准与拒绝（#400 拆 1/2）", () => {
+    /**
+     * 发布（指定 categoryId：非零费率传预置 plumbing，5% + $0.30；
+     * 零费率传 test-zero-fee）→ Grab → Check-in → 提一笔 Variation
+     * （variationInput() 的 2_500），回来等 Requester 审批。
+     */
+    async function pendingVariationOn(categoryId: string) {
+      const ctx = await setup();
+      const job = await ctx.marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId,
+      });
+      const grabbed = await ctx.marketplace.grab("w1", job.id);
+      await ctx.marketplace.checkIn("w1", grabbed.id, {
+        beforePhotos: ["before-photo-bytes"],
+      });
+      const proposed = await ctx.marketplace.proposeVariation(
+        "w1",
+        grabbed.id,
+        variationInput(),
+      );
+      return { ...ctx, job, assignment: proposed };
+    }
+
+    it("批准：补付记入 SECURED、追加的 Service Fee（只比例部分）记 FEE；扣款一笔收追加金额 + 追加 Service Fee", async () => {
+      const { marketplace, payments, clock, job, assignment } =
+        await pendingVariationOn("plumbing");
+      clock.advance(90 * 1000);
+      const respondedAt = clock.now();
+
+      const next = await marketplace.approveVariation("r1", assignment.id);
+
+      expect(next.status).toBe("checkedIn");
+      expect(next.variations).toEqual([
+        {
+          amount: 2_500,
+          status: "approved",
+          note: { text: "Stairs involved, needs a second mover", lang: "en" },
+          proposedAt: NOW,
+          respondedAt,
+        },
+      ]);
+
+      // 追加的 Service Fee 按发布时同一费率只收比例部分：
+      // 2500 × 5% = 125，固定额 $0.30 不计入
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Variation")).toEqual([
+        expect.objectContaining({
+          from: "REQUESTER:r1",
+          to: `SECURED:${job.id}`,
+          amount: 2_500,
+          jobId: job.id,
+          at: respondedAt,
+        }),
+      ]);
+      expect(
+        entries.filter((e) => e.memo === "Variation Service Fee"),
+      ).toEqual([
+        expect.objectContaining({
+          from: "REQUESTER:r1",
+          to: "FEE",
+          amount: 125,
+          jobId: job.id,
+          at: respondedAt,
+        }),
+      ]);
+      // 一笔扣款收追加金额 + 追加的 Service Fee（前一笔是发布时的
+      // 10_000 + 530）
+      expect(payments.charges).toEqual([
+        { requesterId: "r1", amount: 10_530 },
+        { requesterId: "r1", amount: 2_625 },
+      ]);
+      // SECURED 多了追加金额，FEE 多了追加的 Service Fee（发布时 530）
+      const accountBalances = balances(entries);
+      expect(accountBalances.get(`SECURED:${job.id}`)).toBe(12_500);
+      expect(accountBalances.get("FEE")).toBe(530 + 125);
+    });
+
+    it("零费率 Category 批准也固定写两笔：FEE 那笔金额为 0（不照 changeJobPrice 的差额为 0 不写）", async () => {
+      const { marketplace, payments, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+      await marketplace.approveVariation("r1", assignment.id);
+
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Variation")).toHaveLength(1);
+      expect(
+        entries.filter((e) => e.memo === "Variation Service Fee"),
+      ).toEqual([
+        expect.objectContaining({
+          from: "REQUESTER:r1",
+          to: "FEE",
+          amount: 0,
+          jobId: job.id,
+        }),
+      ]);
+      expect(payments.charges).toEqual([
+        { requesterId: "r1", amount: 10_000 },
+        { requesterId: "r1", amount: 2_500 },
+      ]);
+    });
+
+    it("批准后提交完工并 Acceptance：Worker 应付 = Job 价格 + 已批准金额，SECURED 归零", async () => {
+      const { marketplace, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+      await marketplace.approveVariation("r1", assignment.id);
+
+      // 已批准、无待批准项：可以提交完工（#18）
+      await marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      });
+      await marketplace.accept("r1", assignment.id);
+
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Acceptance")).toEqual([
+        expect.objectContaining({
+          from: `SECURED:${job.id}`,
+          to: "PAYABLE:w1",
+          amount: 12_500,
+        }),
+      ]);
+      expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+    });
+
+    it("越权：不是该 Job 的 Requester 批准被拒——不扣款、不记账、仍 pending", async () => {
+      const { marketplace, payments, repo, assignment } =
+        await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+      await expect(
+        marketplace.approveVariation("r2", assignment.id),
+      ).rejects.toThrow(
+        /cannot have its variation responded to by requester r2/,
+      );
+
+      const current = await marketplace.getAssignment(assignment.id);
+      expect(current?.status).toBe("checkedIn");
+      expect(current?.variations).toHaveLength(1);
+      expect(current?.variations[0].status).toBe("pending");
+      // 只有发布那一笔扣款：越权在扣款之前抛错
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(await repo.getAssignment(assignment.id)).toEqual(current);
+    });
+
+    it("状态不对：还没 Check-in（grabbed）不能批准——不扣款、不记账", async () => {
+      const { marketplace, payments, assignment } = await grabbedAssignment();
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(/cannot have its variation responded to/);
+
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations,
+      ).toEqual([]);
+    });
+
+    it("没有待批准的 Variation（variations 空）不能批准——不扣款、不记账", async () => {
+      const { marketplace, payments, assignment } = await checkedInAssignment();
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(/cannot have its variation responded to/);
+
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    });
+
+    it("没有 Category 快照的旧 Job 不能批准（费率无从取）——不扣款、不记账、仍 pending；这类 Job 仍可以拒绝", async () => {
+      const { marketplace, payments, repo, clock, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+      await repo.updateJob({ ...job, category: undefined });
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(/has no category snapshot/);
+
+      // 校验在扣款之前抛错：只有发布那一笔，账目也没有新增
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+      ).toBe("pending");
+
+      // 没有快照不影响拒绝：不读 Job、不动钱
+      clock.advance(90 * 1000);
+      const rejected = await marketplace.rejectVariation("r1", assignment.id);
+      expect(rejected.variations[0]).toMatchObject({
+        status: "rejected",
+        respondedAt: clock.now(),
+      });
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    });
+
+    it("拒绝：最后一条变 rejected、respondedAt = 时钟，Assignment 仍 checkedIn，不扣款、不记账", async () => {
+      const { marketplace, payments, repo, clock, assignment } =
+        await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+      clock.advance(90 * 1000);
+
+      const next = await marketplace.rejectVariation("r1", assignment.id);
+
+      expect(next.status).toBe("checkedIn");
+      expect(next.variations).toEqual([
+        {
+          amount: 2_500,
+          status: "rejected",
+          note: { text: "Stairs involved, needs a second mover", lang: "en" },
+          proposedAt: NOW,
+          respondedAt: clock.now(),
+        },
+      ]);
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    });
+
+    it("越权拒绝被拒：最后一条仍 pending", async () => {
+      const { marketplace, assignment } = await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+      await expect(
+        marketplace.rejectVariation("r2", assignment.id),
+      ).rejects.toThrow(
+        /cannot have its variation responded to by requester r2/,
+      );
+
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+      ).toBe("pending");
+    });
+
+    it("多笔 Variation 依次批准：SECURED 累计追加金额，本票不设上限", async () => {
+      const { marketplace, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+      await marketplace.approveVariation("r1", assignment.id);
+
+      // 前一条已是终态：可以再提一笔
+      await marketplace.proposeVariation("w1", assignment.id, {
+        amount: 1_500,
+        note: { text: "Second floor", lang: "en" },
+      });
+      await marketplace.approveVariation("r1", assignment.id);
+
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Variation")).toHaveLength(2);
+      expect(balances(entries).get(`SECURED:${job.id}`)).toBe(
+        10_000 + 2_500 + 1_500,
+      );
+    });
+
+    it("并发批准和拒绝（Promise.all）：恰好一方成功，最后一条终态唯一，Variation 账目要么 0 笔要么 2 笔", async () => {
+      const { marketplace, assignment } = await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+      const [approve, reject] = await Promise.all([
+        capture(marketplace.approveVariation("r1", assignment.id)),
+        capture(marketplace.rejectVariation("r1", assignment.id)),
+      ]);
+      if (approve.ok === reject.ok) {
+        throw new Error("expected exactly one of approve / reject to succeed");
+      }
+
+      // 拒绝先落库时，批准的扣款已经发生（已知缺口，见 approveVariation
+      // 的注释），所以不断言 charges；这里只看最终一致的三件事
+      const current = await marketplace.getAssignment(assignment.id);
+      const last = current?.variations[current.variations.length - 1];
+      if (last?.status !== "approved" && last?.status !== "rejected") {
+        throw new Error(
+          `expected a terminal variation status, got ${last?.status}`,
+        );
+      }
+
+      // 批准的两笔在同一事务里写入：账目要么 0 笔、要么 2 笔
+      const variationEntries = (await marketplace.getLedger()).filter(
+        (e) => e.memo === "Variation" || e.memo === "Variation Service Fee",
+      );
+      expect(
+        variationEntries.length === 0 || variationEntries.length === 2,
+      ).toBe(true);
+    });
+  });
 });
 
 describe("reject：Requester 打回完工（#102）", () => {
