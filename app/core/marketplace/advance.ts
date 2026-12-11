@@ -3,6 +3,7 @@
 import { autoAcceptDue, remindDue } from "./acceptance";
 import type { MarketplaceContext } from "./context";
 import { autoDisputeDue } from "./disputes";
+import { remindExpiryDue } from "./expiry-reminder";
 
 /** 推进时间的命令（#466）。 */
 export interface AdvanceCommands {
@@ -36,10 +37,13 @@ export function createAdvanceCommands(ctx: MarketplaceContext): AdvanceCommands 
           }
         }
         // 内置规则（72 小时自动 Acceptance、48 小时自动 Dispute、剩 12
-        // 小时验收提醒）在注入的 dueRules 之前执行
+        // 小时验收提醒、过期前 24 小时加价提醒）在注入的 dueRules 之前
+        // 执行；加价提醒排在最后：同一轮里注册了 Time Window 过期
+        // （#391）的 Job 也是先提醒再过期
         await autoAcceptDue(ctx, now);
         await autoDisputeDue(ctx, now);
         await remindDue(ctx, now);
+        await remindExpiryDue(ctx, now);
         for (const rule of dueRules) {
           await rule(now);
         }

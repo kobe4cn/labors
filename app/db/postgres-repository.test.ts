@@ -11,6 +11,7 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import { getServerMarketplace } from "../core/marketplace.server";
 import { PRESET_CATEGORIES } from "../core/category";
 import { createOtpService } from "../auth/otp-service";
 import type { NewLedgerEntry } from "../core/ledger";
@@ -197,6 +198,80 @@ describePg("PostgresRepository 契约", () => {
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
+});
+
+// clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
+// assignmentFromRow 是「四列全非 NULL 才算有定位」，只清一部分列时读回
+// 也显示未提供定位、契约用例看不出来，这里用原始 SQL 直接查列。
+describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("清理后原始 SQL 查 8 列全部是 NULL", async () => {
+    const job = await repo.saveJob(openJob("定位保存期限 8 列"));
+    const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+    if (claimed === undefined) {
+      throw new Error("前置 claimJob 意外返回 undefined");
+    }
+    const accepted: Assignment = {
+      ...claimed,
+      status: "accepted",
+      acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+      checkInLocation: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 13,
+        capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+      },
+      evidence: {
+        photoRefs: ["photo-1"],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        location: {
+          lat: -41.2865,
+          lng: 174.7762,
+          accuracyM: 0,
+          capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+        },
+      },
+    };
+    const saved = await repo.transitionAssignment(accepted, {
+      status: "grabbed",
+      rejections: 0,
+      variations: 0,
+      variationPending: false,
+    });
+    if (saved === undefined) {
+      throw new Error("前置 transitionAssignment 意外返回 undefined");
+    }
+
+    expect(await repo.clearAssignmentLocations([accepted.id])).toBe(1);
+
+    const { rows } = await pool.query(
+      `SELECT check_in_lat, check_in_lng, check_in_accuracy_m, check_in_located_at,
+              evidence_lat, evidence_lng, evidence_accuracy_m, evidence_located_at
+         FROM assignments WHERE id = $1`,
+      [accepted.id],
+    );
+    expect(rows).toHaveLength(1);
+    for (const column of Object.values(rows[0])) {
+      expect(column).toBeNull();
+    }
+  });
 });
 
 // 预置 Category 由迁移写入（#173）：只跑迁移后 15 行就在库里，
@@ -1060,6 +1135,85 @@ describePg("服务端 Repository 单例重启", () => {
 
     expect(second).not.toBe(first);
     expect(await second.getJob(job.id)).toEqual(job);
+  });
+});
+
+describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    // 本用例自己的查询池；marketplace / repository 单例另经 getServerPool
+    // 共用一个池，不与这里的连接混用（同「服务端 Repository 单例重启」）。
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterEach(() => {
+    // 失败也要恢复：假 Date 泄漏会影响本文件其他用例的 new Date()
+    vi.useRealTimers();
+  });
+
+  afterAll(async () => {
+    // marketplace 单例经 getServerRepository 持有的池
+    await closeServerRepository();
+    await pool.end();
+  });
+
+  it("getServerMarketplace().advanceToNow() 把 Time Window 已开始的 open Job 标成 expired，ledger_entries 追加两笔退款", async () => {
+    // serverClock 只读系统时间，不能注入：fake Date 推过 Time Window 开始。
+    // 只 fake Date，pg 的查询不走计时器。publishJob 拒绝 start 在过去的
+    // Job，先在假定的「现在」发布，再推到 start。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const marketplace = getServerMarketplace();
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-10T09:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    const status = await pool.query<{ status: string }>(
+      "SELECT status FROM jobs WHERE id = $1",
+      [job.id],
+    );
+    expect(status.rows[0]?.status).toBe("expired");
+
+    const refunds = await pool.query<{
+      from_account: string;
+      to_account: string;
+      amount: number;
+      memo: string;
+    }>(
+      // amount 是 bigint 列，raw pg 会读成字符串，这里转成数字再断言
+      "SELECT from_account, to_account, amount::int AS amount, memo FROM ledger_entries WHERE memo LIKE 'Refund %' ORDER BY seq",
+    );
+    expect(refunds.rows).toHaveLength(2);
+    // 15000 的 Service Fee 是 780（general-repair）：价格与 Service Fee 分两笔退
+    expect(refunds.rows[0]).toMatchObject({
+      from_account: `SECURED:${job.id}`,
+      to_account: "REQUESTER:requester-1",
+      amount: 15_000,
+      memo: "Refund Secured Amount",
+    });
+    expect(refunds.rows[1]).toMatchObject({
+      from_account: "FEE",
+      to_account: "REQUESTER:requester-1",
+      amount: 780,
+      memo: "Refund Service Fee",
+    });
   });
 });
 

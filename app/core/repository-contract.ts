@@ -16,6 +16,7 @@ import type {
   AssignmentStatus,
   Category,
   CategorySnapshot,
+  CompletionEvidence,
   Job,
   NewJob,
   OtpChallenge,
@@ -240,6 +241,27 @@ export function repositoryContract(
         "ute",
         "trailer",
       ]);
+    });
+
+    it("saveJob 没给 expiryReminderSentAt（旧 Job）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 清空都生效（#392）", async () => {
+      const plain = await repo.saveJob(newJob(4));
+      expect("expiryReminderSentAt" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 提醒规则经条件更新记时间（#392）：entries 为空，只改 Job 行
+      const remindedAt = new Date("2026-01-04T09:00:00.000Z");
+      const recorded = await repo.transitionOpenJobWithEntries(
+        { ...plain, expiryReminderSentAt: remindedAt },
+        { status: "open", price: plain.price },
+        [],
+      );
+      expect(recorded).toEqual({ ...plain, expiryReminderSentAt: remindedAt });
+      expect(await repo.getJob(plain.id)).toEqual(recorded);
+
+      // 不带该键再整体覆盖：列清回 NULL，键消失（与旧 Job 形态对齐）
+      const bare: Job = { ...plain };
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(plain.id)).toEqual(bare);
     });
 
     it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
@@ -629,6 +651,181 @@ export function repositoryContract(
       expect(read).toEqual(submitted);
       expect(read?.evidence?.location?.capturedAt).toBeInstanceOf(Date);
       expect(read?.evidence?.location?.accuracyM).toBe(0);
+    });
+
+    it("clearAssignmentLocations 清掉两组定位，照片、状态、金额、acceptedAt 等其余字段原样读回（#462）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const evidence: CompletionEvidence = {
+        photoRefs: ["photo-1", "photo-2"],
+        note: { text: "all done", lang: "en" },
+        submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        location: {
+          lat: -41.2865,
+          lng: 174.7762,
+          accuracyM: 0,
+          capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+        },
+      };
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRef: "photo-before-1",
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence,
+        // 已批准的 Variation 带金额：清理只动定位，金额字段要原样
+        variations: [
+          {
+            amount: 2500,
+            status: "approved",
+            note: { text: "extra room", lang: "en" },
+            proposedAt: new Date("2026-01-05T10:00:00.000Z"),
+            respondedAt: new Date("2026-01-05T10:30:00.000Z"),
+          },
+        ],
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(accepted, preWithoutVariations("grabbed", 0)),
+      ).toEqual(accepted);
+
+      expect(await repo.clearAssignmentLocations([accepted.id])).toBe(1);
+
+      // 清完的对象 = 原对象去掉两个定位键：toEqual 整体对照，照片、
+      // 状态、金额（variations）、acceptedAt 都在比较范围内。
+      const expectedEvidence: CompletionEvidence = { ...evidence };
+      delete expectedEvidence.location;
+      const expected: Assignment = {
+        ...accepted,
+        evidence: expectedEvidence,
+      };
+      delete expected.checkInLocation;
+      const read = await repo.getAssignment(accepted.id);
+      expect(read).toEqual(expected);
+      expect(read).not.toHaveProperty("checkInLocation");
+      expect(read?.evidence).not.toHaveProperty("location");
+    });
+
+    it("clearAssignmentLocations 只有一组定位的 Assignment 也能清，不在 ids 里的不动（#462）", async () => {
+      const job1 = await repo.saveJob(newJob(1));
+      const withCheckInOnly = await claimOrFail(repo, job1.id, "worker-1");
+      const checkedIn: Assignment = {
+        ...withCheckInOnly,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRef: "photo-before-1",
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(checkedIn, preWithoutVariations("grabbed", 0)),
+      ).toEqual(checkedIn);
+
+      const job2 = await repo.saveJob(newJob(2));
+      const withEvidenceOnly = await claimOrFail(repo, job2.id, "worker-2");
+      const submitted: Assignment = {
+        ...withEvidenceOnly,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      expect(
+        await repo.transitionAssignment(submitted, preWithoutVariations("grabbed", 0)),
+      ).toEqual(submitted);
+
+      const job3 = await repo.saveJob(newJob(3));
+      const untouched = await claimOrFail(repo, job3.id, "worker-3");
+      const untouchedCheckedIn: Assignment = {
+        ...untouched,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:20:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:19:30.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(
+          untouchedCheckedIn,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(untouchedCheckedIn);
+
+      expect(
+        await repo.clearAssignmentLocations([
+          withCheckInOnly.id,
+          withEvidenceOnly.id,
+        ]),
+      ).toBe(2);
+
+      const readCheckInOnly = await repo.getAssignment(withCheckInOnly.id);
+      expect(readCheckInOnly).not.toHaveProperty("checkInLocation");
+      expect(readCheckInOnly?.checkedInAt).toEqual(checkedIn.checkedInAt);
+      expect(readCheckInOnly?.beforePhotoRef).toBe("photo-before-1");
+      const readEvidenceOnly = await repo.getAssignment(withEvidenceOnly.id);
+      expect(readEvidenceOnly?.evidence).not.toHaveProperty("location");
+      expect(readEvidenceOnly?.evidence?.photoRefs).toEqual(["photo-1"]);
+      // 不在 ids 里的保持原样
+      expect(await repo.getAssignment(untouched.id)).toEqual(untouchedCheckedIn);
+    });
+
+    it("clearAssignmentLocations 重复调用返回 0，数据不变；空 ids 返回 0（#462）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:10:00.000Z"),
+        checkInLocation: {
+          lat: -36.8485,
+          lng: 174.7633,
+          accuracyM: 13,
+          capturedAt: new Date("2026-01-05T09:04:30.000Z"),
+        },
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+          location: {
+            lat: -41.2865,
+            lng: 174.7762,
+            accuracyM: 0,
+            capturedAt: new Date("2026-01-05T11:39:30.000Z"),
+          },
+        },
+      };
+      expect(
+        await repo.transitionAssignment(accepted, preWithoutVariations("grabbed", 0)),
+      ).toEqual(accepted);
+
+      expect(await repo.clearAssignmentLocations([])).toBe(0);
+      expect(await repo.clearAssignmentLocations([accepted.id])).toBe(1);
+      const afterFirst = await repo.getAssignment(accepted.id);
+
+      expect(await repo.clearAssignmentLocations([accepted.id])).toBe(0);
+      expect(await repo.getAssignment(accepted.id)).toEqual(afterFirst);
     });
 
     it("transitionAssignment 推进到 rejected 后，打回记录与打回相关时间完整读回（日期是 Date）", async () => {
@@ -1180,10 +1377,14 @@ export function repositoryContract(
           preWithoutVariations("checkedIn", 0),
         ),
       ]);
-      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+      const winners = results.filter((r) => r !== undefined);
+      expect(winners).toHaveLength(1);
 
+      // 两个请求谁先落库由 PG 调度决定，不能假定 Promise.all 里排第一的赢；
+      // 落库的必须正好是赢家那一条
       const stored = await repo.getAssignment(checkedIn.id);
-      expect(stored?.variations).toEqual([propose(firstAt).variations[0]]);
+      expect(stored?.variations).toEqual(winners[0]?.variations);
+      expect(stored?.variations).toHaveLength(1);
       // 提出不记账（审批才动账）
       expect(await repo.listLedgerEntries()).toEqual([]);
     });

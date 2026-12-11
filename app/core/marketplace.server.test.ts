@@ -3,10 +3,12 @@
 // 组装成功（grab 等不动钱的命令在生产可用），但 charge / payout 一旦被
 // 调用就抛「支付网关尚未接入」（真实支付未接，静默回退到 fake 会把
 // 动钱的路径跑在假网关上）。#356：Warranty Claim 的服务端组装（store
-// 单例、超时规则注入 dueRules、getServerWarrantyClaims）也在这层测。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+// 单例、超时规则注入 dueRules、getServerWarrantyClaims）也在这层测；
+// #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InMemoryRepository } from "./fakes";
+import type { Marketplace } from "./marketplace";
 import type { WarrantyClaimStore } from "./warranty-claim";
 
 const state = vi.hoisted(() => ({
@@ -253,5 +255,90 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     expect((await store.get(claim.id))?.status).toBe("recoveryEscalated");
     // 滞留不是待处理口径（listPending 只列 refused / timedOut），留给 #162。
     expect((await store.listByStatuses(["recoveryEscalated"]))).toHaveLength(1);
+  });
+});
+
+describe("Job 过期规则的服务端组装（#393）", () => {
+  // serverClock 读系统时间（new Date()），外部不能注入：用假 Date 推时间。
+  // 只 fake Date：await 的微任务与 pg / vitest 的 setTimeout 不受影响。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function publishOpenJob(marketplace: Marketplace) {
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    return marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-10T09:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+  }
+
+  it("生产的 dueRules 注入了 jobExpiryRule：advanceToNow 把 Time Window 已开始的 open Job 标成 expired 并整单退款", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    // 真实时间下发布（publishJob 拒绝 start 在过去的 Job），再推过 start。
+    const job = await publishOpenJob(marketplace);
+    expect(job.status).toBe("open");
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const refunds = (await marketplace.getLedger()).filter((entry) =>
+      entry.memo.startsWith("Refund"),
+    );
+    expect(refunds).toHaveLength(2);
+    // 15000 的 Service Fee 是 780（general-repair），价格与 Service Fee 分两笔退
+    expect(refunds[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount: 15_000,
+      memo: "Refund Secured Amount",
+    });
+    expect(refunds[1]).toMatchObject({
+      from: "FEE",
+      to: "REQUESTER:requester-1",
+      amount: 780,
+      memo: "Refund Service Fee",
+    });
+  });
+
+  it("同一进程多次取 getServerMarketplace 复用单例：规则只注入一次，再推进不重复退款", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const first = getServerMarketplace();
+    expect(getServerMarketplace()).toBe(first);
+
+    const job = await publishOpenJob(first);
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await first.advanceToNow();
+    const refunds = () =>
+      state.repo!
+        .listLedgerEntries()
+        .then((entries) =>
+          entries.filter((entry) => entry.memo.startsWith("Refund")),
+        );
+    expect(await refunds()).toHaveLength(2);
+
+    // 时间推 1ms 再推进一轮：规则重新执行，但 Job 已不是 open，不再退款
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.001Z"));
+    await first.advanceToNow();
+
+    expect(await refunds()).toHaveLength(2);
+    expect((await first.getJob(job.id))?.status).toBe("expired");
   });
 });

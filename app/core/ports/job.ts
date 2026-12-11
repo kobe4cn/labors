@@ -47,6 +47,12 @@ export interface Job {
    * 视为不要求任何 Equipment。
    */
   requiredEquipment?: EquipmentId[];
+  /**
+   * 过期前 24 小时的加价提醒已发送的时间（#392）：缺键 / NULL = 还没
+   * 发过，一个 Job 只提醒一次。经 transitionOpenJobWithEntries 条件
+   * 更新写入（不覆盖并发的 Grab / 取消，见 JobRepository）。
+   */
+  expiryReminderSentAt?: Date;
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */
