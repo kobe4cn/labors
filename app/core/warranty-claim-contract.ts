@@ -2,10 +2,14 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
+  GuaranteeCap,
   NewWarrantyClaim,
   WarrantyClaimStore,
 } from "./warranty-claim";
-import { WarrantyClaimAlreadyOpenError } from "./warranty-claim";
+import {
+  GuaranteeAmountError,
+  WarrantyClaimAlreadyOpenError,
+} from "./warranty-claim";
 
 /**
  * WarrantyClaimStore 契约用例：同一套用例分别跑 InMemoryWarrantyClaimStore
@@ -187,6 +191,124 @@ export function warrantyClaimStoreContract(
       ).toBeUndefined();
 
       expect((await store.get(saved.id))?.status).toBe("open");
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("transitionWithEntries 带 cap（#421）：同一 Job 两张 Claim 累计超过 limit 时抛 GuaranteeAmountError，状态与账本都不动；剩余额度内成功", async () => {
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const cap: GuaranteeCap = {
+        jobId: "job-assignment-1",
+        limit: 10_000,
+      };
+      const payoutOf = (claimId: string, amount: number): NewLedgerEntry[] => [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: cap.jobId,
+          memo: `Guarantee ${claimId}`,
+        },
+        {
+          at: RAISED_AT,
+          from: "RECOVERY:worker-1",
+          to: "GUARANTEE",
+          amount,
+          jobId: cap.jobId,
+          memo: `Recovery ${claimId}`,
+        },
+      ];
+
+      // 第一张赔 60.00
+      const guaranteed = await store.transitionWithEntries(
+        first.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        payoutOf(first.id, 6_000),
+        cap,
+      );
+      expect(guaranteed?.status).toBe("guaranteed");
+
+      // guaranteed 不算未结：同一 Assignment 可以再开第二张
+      const second = await store.insert(newClaim("assignment-1"));
+      await store.transition(second.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+
+      // 剩余额度 40.00：赔 50.00 超过累计上限，抛错且不留任何写入
+      const before = await handle.ledger();
+      await expect(
+        store.transitionWithEntries(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          payoutOf(second.id, 5_000),
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect((await store.get(second.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(before);
+
+      // 剩余额度内成功：恰好用满上限
+      const secondGuaranteed = await store.transitionWithEntries(
+        second.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        payoutOf(second.id, 4_000),
+        cap,
+      );
+      expect(secondGuaranteed?.status).toBe("guaranteed");
+    });
+
+    it("transitionWithEntries 带 cap：状态不符且金额会超上限时返回 undefined（不抛 GuaranteeAmountError），状态与账本都不动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const payout = (amount: number): NewLedgerEntry[] => [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: cap.jobId,
+          memo: `Guarantee ${saved.id}`,
+        },
+      ];
+
+      // 先赔 80.00（上限 100.00），Claim 变为 guaranteed
+      expect(
+        (
+          await store.transitionWithEntries(
+            saved.id,
+            ["refused", "timedOut"],
+            { status: "guaranteed" },
+            payout(8_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("guaranteed");
+
+      // 同一张 Claim 再赔 80.00：状态已不符，且 80 + 80 超上限——
+      // 状态检查优先，返回 undefined，core 据此转 WarrantyClaimStateError
+      const before = await handle.ledger();
+      expect(
+        await store.transitionWithEntries(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          payout(8_000),
+          cap,
+        ),
+      ).toBeUndefined();
+      expect((await store.get(saved.id))?.status).toBe("guaranteed");
       expect(await handle.ledger()).toEqual(before);
     });
 
