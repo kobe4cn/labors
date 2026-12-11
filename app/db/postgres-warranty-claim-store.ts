@@ -1,18 +1,21 @@
-import { and, eq, inArray, like, sql } from "drizzle-orm";
+import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import {
   OPEN_WARRANTY_CLAIM_STATUSES,
+  ACTIVE_WARRANTY_REPAIR_STATUSES,
   GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
   guaranteePaidForJob,
   type GuaranteeCap,
   type NewWarrantyClaim,
+  type NewWarrantyRepair,
   type WarrantyClaim,
   type WarrantyClaimStatus,
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
+  type WarrantyRepair,
 } from "../core/warranty-claim";
 import type { NewLedgerEntry } from "../core/ledger";
 import { isPlausibleId } from "../core/ids";
@@ -29,7 +32,9 @@ import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
  */
 
 type Db = NodePgDatabase<typeof schema>;
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type WarrantyClaimRow = typeof schema.warrantyClaims.$inferSelect;
+type WarrantyRepairRow = typeof schema.warrantyRepairs.$inferSelect;
 
 function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
   // 可空时间列 NULL 表示没有该时间戳，读回时不带该键（对齐内存实现，
@@ -68,6 +73,62 @@ function columnsOf(update: WarrantyClaimUpdate) {
     columns.closedAt = update.closedAt;
   }
   return columns;
+}
+
+function repairFromRow(row: WarrantyRepairRow): WarrantyRepair {
+  const repair: WarrantyRepair = {
+    id: row.id,
+    claimId: row.claimId,
+    jobId: row.jobId,
+    workerId: row.workerId,
+    fee: row.fee,
+    status: row.status,
+    assignedBy: row.assignedBy,
+    assignedAt: row.assignedAt,
+  };
+  if (row.submittedAt !== null) repair.submittedAt = row.submittedAt;
+  if (row.completedAt !== null) repair.completedAt = row.completedAt;
+  return repair;
+}
+
+/**
+ * 同一事务、同一把 Assignment 行锁内读该 Job 的 Guarantee 已占用额度
+ * （#458）：已赔 / 已出资合计（GUARANTEE → REQUESTER:* / PAYABLE:*，过滤
+ * 条件与 guaranteePaidForJob 同一份）+ 进行中返修单的返修费
+ * （activeRepairFeesForJob 同一份）。transitionWithEntries 与
+ * assignRepair 共用，保证「退款 vs 指派」互相占用同一把尺子。
+ */
+async function guaranteeOccupiedForJob(tx: Tx, jobId: string): Promise<number> {
+  const sumRows = await tx
+    .select({
+      total: sql<string>`coalesce(sum(${schema.ledgerEntries.amount}), 0)`,
+    })
+    .from(schema.ledgerEntries)
+    .where(
+      and(
+        eq(schema.ledgerEntries.fromAccount, "GUARANTEE"),
+        or(
+          like(schema.ledgerEntries.toAccount, "REQUESTER:%"),
+          like(schema.ledgerEntries.toAccount, "PAYABLE:%"),
+        ),
+        eq(schema.ledgerEntries.jobId, jobId),
+      ),
+    );
+  const repairRows = await tx
+    .select({
+      total: sql<string>`coalesce(sum(${schema.warrantyRepairs.fee}), 0)`,
+    })
+    .from(schema.warrantyRepairs)
+    .where(
+      and(
+        eq(schema.warrantyRepairs.jobId, jobId),
+        inArray(
+          schema.warrantyRepairs.status,
+          [...ACTIVE_WARRANTY_REPAIR_STATUSES],
+        ),
+      ),
+    );
+  return Number(sumRows[0]?.total ?? 0) + Number(repairRows[0]?.total ?? 0);
 }
 
 export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
@@ -179,26 +240,13 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       if (rows[0] === undefined) return undefined;
       if (cap !== undefined) {
         // 仍在同一事务、同一把锁内：READ COMMITTED 每条语句取新快照，
-        // sum 读到先提交事务已落的账，合计不会超上限。超了就抛错，
-        // 事务回滚，上面的状态 UPDATE 一并撤销。
-        // 过滤条件与 guaranteePaidForJob 同一份（GUARANTEE →
-        // REQUESTER:*；#332 平台出资落地后两边一起改）。
-        const sumRows = await tx
-          .select({
-            total: sql<string>`coalesce(sum(${schema.ledgerEntries.amount}), 0)`,
-          })
-          .from(schema.ledgerEntries)
-          .where(
-            and(
-              eq(schema.ledgerEntries.fromAccount, "GUARANTEE"),
-              like(schema.ledgerEntries.toAccount, "REQUESTER:%"),
-              eq(schema.ledgerEntries.jobId, cap.jobId),
-            ),
-          );
-        const paidSoFar = Number(sumRows[0]?.total ?? 0);
-        if (paidSoFar + guaranteePaidForJob(entries, cap.jobId) > cap.limit) {
+        // sum 读到先提交事务已落的账与返修单，合计不会超上限。超了就
+        // 抛错，事务回滚，上面的状态 UPDATE 一并撤销。已赔 / 已出资 +
+        // 进行中返修占用都在 guaranteeOccupiedForJob 里读（#458）。
+        const occupied = await guaranteeOccupiedForJob(tx, cap.jobId);
+        if (occupied + guaranteePaidForJob(entries, cap.jobId) > cap.limit) {
           throw new GuaranteeAmountError(
-            `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
+            `job ${cap.jobId} already paid ${occupied} cents; this payout would exceed the per-job cap ${cap.limit}`,
           );
         }
       }
@@ -207,6 +255,76 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       }
       return claimFromRow(rows[0]);
     });
+  }
+
+  async assignRepair(
+    claimId: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+    repair: NewWarrantyRepair,
+    cap: GuaranteeCap,
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(claimId) || expected.length === 0) return undefined;
+    // 与 transitionWithEntries 同一事务骨架，但 Assignment 行**无条件**先
+    // 锁：guarantee 只在带 cap 时锁（core 总是带），指派恒锁同一行，两边
+    // 在同一把锁上排队，「指派 vs guarantee」的并发额度检查才成立
+    //（#458；不锁的话两个事务各读各的旧占用，双双放行就超上限）。
+    return this.db.transaction(async (tx) => {
+      const claimRows = await tx
+        .select({ assignmentId: schema.warrantyClaims.assignmentId })
+        .from(schema.warrantyClaims)
+        .where(eq(schema.warrantyClaims.id, claimId));
+      if (claimRows[0] === undefined) return undefined;
+      await tx
+        .select({ id: schema.assignments.id })
+        .from(schema.assignments)
+        .where(eq(schema.assignments.id, claimRows[0].assignmentId))
+        .for("update");
+      // 拿到锁后先做带前置状态的条件 UPDATE，再查占用（顺序与内存实现
+      // 一致）：状态不符时返回 undefined，不因占用已满误抛
+      // GuaranteeAmountError。
+      const rows = await tx
+        .update(schema.warrantyClaims)
+        .set(columnsOf(update))
+        .where(
+          and(
+            eq(schema.warrantyClaims.id, claimId),
+            inArray(schema.warrantyClaims.status, [...expected]),
+          ),
+        )
+        .returning();
+      if (rows[0] === undefined) return undefined;
+      const occupied = await guaranteeOccupiedForJob(tx, cap.jobId);
+      if (occupied + repair.fee > cap.limit) {
+        throw new GuaranteeAmountError(
+          `job ${cap.jobId} already paid ${occupied} cents; this repair would exceed the per-job cap ${cap.limit}`,
+        );
+      }
+      // 指派不写账本（#332 决定 4A）：返修费只在返修单上占用。
+      await tx.insert(schema.warrantyRepairs).values({
+        id: crypto.randomUUID(),
+        claimId: repair.claimId,
+        jobId: repair.jobId,
+        workerId: repair.workerId,
+        fee: repair.fee,
+        status: repair.status,
+        assignedBy: repair.assignedBy,
+        assignedAt: repair.assignedAt,
+        submittedAt: repair.submittedAt,
+        completedAt: repair.completedAt,
+      });
+      return claimFromRow(rows[0]);
+    });
+  }
+
+  async getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined> {
+    if (!isPlausibleId(claimId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyRepairs)
+      .where(eq(schema.warrantyRepairs.claimId, claimId))
+      .orderBy(schema.warrantyRepairs.seq);
+    return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
   }
 
   async findOpenByAssignment(

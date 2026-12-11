@@ -51,11 +51,13 @@ function setup() {
   // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
   const organizations = createOrganizations({ repo, clock });
   // #356：第四个参数（WarrantyClaims）同样按用例决定传不传；#331 起
-  // guarantee 要原子记账，store 传同一个 repo。
+  // guarantee 要原子记账，store 传同一个 repo；#458 起用例还要直接读
+  // store 断言落下的返修单，把它暴露出来。
+  const warrantyStore = new InMemoryWarrantyClaimStore(repo);
   const warrantyClaims = createWarrantyClaims({
     clock,
     repo,
-    store: new InMemoryWarrantyClaimStore(repo),
+    store: warrantyStore,
   });
   // #424：第五个参数（Disputes）同样按用例决定传不传；confirm 要写
   // 账本，store 同样传 repo（不传时 confirm 会抛错）。
@@ -70,6 +72,7 @@ function setup() {
     marketplace,
     payments,
     organizations,
+    warrantyStore,
     warrantyClaims,
     disputes,
   };
@@ -260,6 +263,11 @@ const FORBIDDEN_CELLS: Array<{
     command: "guaranteeWarrantyClaim",
     roles: ["requester", "worker"],
     call: (c) => c.guaranteeWarrantyClaim("claim-1", "80.00"),
+  },
+  {
+    command: "assignWarrantyRepair",
+    roles: ["requester", "worker"],
+    call: (c) => c.assignWarrantyRepair("claim-1", "worker-2", "80.00"),
   },
   {
     command: "submitDisputeVerdict",
@@ -468,7 +476,7 @@ describe("命令门面的角色收口", () => {
     await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
   });
 
-  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / getLedger / guaranteeWarrantyClaim 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
+  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
     const { marketplace, warrantyClaims } = setup();
     // USERS.operator 没设 operatorPermission：两种普通运营只差有没有键。
     // 门面带全第四个参数：403 只能来自财务检查，不是「未接 WarrantyClaims」。
@@ -497,6 +505,9 @@ describe("命令门面的角色收口", () => {
       );
       await expectForbidden("Operator 调 guaranteeWarrantyClaim", () =>
         commands.guaranteeWarrantyClaim("claim-1", "80.00"),
+      );
+      await expectForbidden("Operator 调 assignWarrantyRepair", () =>
+        commands.assignWarrantyRepair("claim-1", "worker-2", "80.00"),
       );
       // advanceToNow 不分权限：去掉财务判断时这行不能跟着变 403。
       await expect(commands.advanceToNow()).resolves.toBeUndefined();
@@ -990,6 +1001,63 @@ describe("Warranty Claim 命令（#356）", () => {
     expect(entries).toHaveLength(ledgerBefore + 2);
     // 操作者是会话用户（财务 Operator），不是表单传进来的
     expect(entries.at(-2)?.memo).toContain("operator-1");
+  });
+
+  it("财务 Operator 对 refused 的 Claim 指派另一名 Worker 返修（#458）：Claim 变 reassigned、返修单 assigned 落库且不记账，操作者取自会话用户", async () => {
+    const { repo, marketplace, warrantyStore, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const financeOperator = commandsFor(
+      { ...USERS.operator, id: "operator-1", operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    // 被指派者必须是真实存在的 Worker 账号：core 用 getUser 校验角色
+    //（setup 不建用户，原 Worker 是 marketplace.grab 之外不落 users 行）。
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000099",
+      role: "worker",
+    });
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const reassigned = await financeOperator.assignWarrantyRepair(
+      raised.id,
+      "worker-2",
+      "80.00",
+    );
+
+    expect(reassigned.status).toBe("reassigned");
+    const repair = await warrantyStore.getRepairByClaim(raised.id);
+    expect(repair).toMatchObject({
+      claimId: raised.id,
+      jobId: assignment.jobId,
+      workerId: "worker-2",
+      fee: 8_000,
+      status: "assigned",
+      // 指派人是会话用户（财务 Operator），不是表单传进来的
+      assignedBy: "operator-1",
+      assignedAt: NOW,
+    });
+    // 指派只占用 Guarantee 累计额度、不记账（#332 决定 4A）
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
   it("非当事人的同角色用户走 Core 抛错（Assignment / Claim 级权限），不是 403", async () => {

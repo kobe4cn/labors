@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { PRESET_CATEGORIES } from "~/core/category";
 
+import { allMaliciousStrings, nonStrings } from "../test/malicious-inputs";
 import {
   SUPPORTED_LANGS,
   categoryDisplayName,
@@ -9,14 +10,21 @@ import {
   dictionaries,
   resolveLang,
   t,
+  type Lang,
+  type MessageKey,
 } from "./index";
 
 describe("i18n 字典", () => {
-  it("en 和 zh-CN 的键集合一致", () => {
-    expect(Object.keys(dictionaries["zh-CN"]).sort()).toEqual(
-      Object.keys(dictionaries.en).sort(),
-    );
-  });
+  // 遍历 SUPPORTED_LANGS 里每种非英文语言（#504）：后面加繁体中文时
+  // 不用改这里，新语言自动纳入检查。
+  it.each(SUPPORTED_LANGS.filter((lang) => lang !== "en"))(
+    "%s 与 en 的键集合一致",
+    (lang) => {
+      expect(Object.keys(dictionaries[lang]).sort()).toEqual(
+        Object.keys(dictionaries.en).sort(),
+      );
+    },
+  );
 
   it("每个键在每种语言下都有非空文案", () => {
     for (const lang of SUPPORTED_LANGS) {
@@ -85,6 +93,39 @@ describe("i18n 字典", () => {
     ["原型上的键", "constructor"],
   ])("未知或非法 id（%s）回落到 category.unknown", (_label, id) => {
     expect(categoryNameKey(id)).toBe("category.unknown");
+  });
+});
+
+describe("t：缺失翻译回退英文（#504）", () => {
+  it("当前语言字典缺某个键时返回英文文案", () => {
+    const key = "common.term.grab" as MessageKey;
+    const saved = dictionaries["zh-CN"][key];
+    try {
+      delete dictionaries["zh-CN"][key];
+      expect(t("zh-CN", key)).toBe("Grab");
+    } finally {
+      dictionaries["zh-CN"][key] = saved;
+    }
+  });
+
+  it("语言值不在字典里（fr）时按英文返回，不抛错", () => {
+    expect(t("fr" as Lang, "common.term.grab")).toBe("Grab");
+  });
+});
+
+describe("t × 恶意输入用例集", () => {
+  // 语言值来自 cookie / users.lang 一类不可信输入的转写（#504）：
+  // 未知值、大小写不同、带空格、空串、非字符串时字典里查不到该语言，
+  // 一律回退英文文案。去掉回退后这里会 TypeError（dictionaries[lang]
+  // 是 undefined）或返回 undefined。
+  const key = "common.term.grab" as MessageKey;
+
+  it.each(allMaliciousStrings)("$label：回退英文文案", ({ value }) => {
+    expect(t(value as Lang, key)).toBe(t("en", key));
+  });
+
+  it.each(nonStrings)("$label：回退英文文案，不抛错", ({ value }) => {
+    expect(t(value as Lang, key)).toBe(t("en", key));
   });
 });
 
