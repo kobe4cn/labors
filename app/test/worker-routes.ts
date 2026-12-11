@@ -11,7 +11,7 @@ import {
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
 import { EQUIPMENT_IDS } from "../core/equipment";
-import type { CategorySnapshot, Job } from "../core/ports";
+import type { CategorySnapshot, Job, JobStatus } from "../core/ports";
 
 /** repository.server / marketplace.server 两个 mock 共享的状态。 */
 export const workerRouteState = {
@@ -146,7 +146,7 @@ export async function seedWorkerRouteUsers(
 export async function seedOpenJob(
   repo: InMemoryRepository,
   category?: CategorySnapshot,
-  options: { legacy?: boolean; slot?: number } = {},
+  options: { legacy?: boolean; slot?: number; status?: JobStatus } = {},
 ): Promise<Job> {
   // #479 起同一 Worker 抢多张单会被 Time Window 重叠拦截：同一用例里
   // 要抢多张时用 slot 按 3 小时错开时间段（每张 2 小时，首尾不相接）。
@@ -160,7 +160,9 @@ export async function seedOpenJob(
       start: new Date(new Date("2027-01-11T20:00:00Z").getTime() + slotOffset),
       end: new Date(new Date("2027-01-11T22:00:00Z").getTime() + slotOffset),
     },
-    status: "open",
+    // #581 的用例存待付款 / 支付失败的单（地址仍是 Worker 可见的
+    // Mt Wellington，测状态过滤而不是 Service Area 过滤）。
+    status: options.status ?? "open",
     publishedAt: new Date("2027-01-10T08:00:00Z"),
     addressStreet: "12 Main Street",
     addressSuburb: "Mt Wellington",

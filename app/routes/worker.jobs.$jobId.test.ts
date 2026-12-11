@@ -412,6 +412,53 @@ describe("/worker/jobs 可见性（#387，ADR 0009）", () => {
     );
     expect((legacyCaught as { init?: ResponseInit }).init?.status).toBe(404);
   });
+
+  // #581：待付款 / 支付失败的 Job 对 Worker 按不存在处理（ADR 0009），
+  // 种子地址仍是可见的 Mt Wellington，测的才是状态过滤。页面请求、
+  // .data 请求和 Grab 的 action（页面 / .data 两种 args）都 404，且
+  // Job 状态、Assignment 都不动。
+  it.each(["pendingPayment", "paymentFailed"] as const)(
+    "%s 的 Job：列表不含、详情页面与 .data 请求都 404，Grab 的 action 也 404（#581）",
+    async (status) => {
+      const { detail, list, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        status,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const rows = (await list.loader(
+        jobsLoaderArgs({ Cookie: cookie }),
+      )) as { rows: Array<{ id: string }> };
+      expect(rows.rows.map((row) => row.id)).not.toContain(job.id);
+
+      for (const url of [
+        `http://x/worker/jobs/${job.id}`,
+        `http://x/worker/jobs/${job.id}.data`,
+      ]) {
+        const caught = await catchThrown(() =>
+          detail.loader({
+            request: new Request(url, { headers: { Cookie: cookie } }),
+            params: { jobId: job.id },
+            context: {},
+          } as Route.LoaderArgs),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+
+      for (const args of [
+        actionArgs(job.id, { Cookie: cookie }),
+        actionDataArgs(job.id, cookie),
+      ]) {
+        const caught = await catchThrown(() => detail.action(args));
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+      expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe(
+        status,
+      );
+      expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+    },
+  );
 });
 
 describe("/worker/jobs/:jobId action：抢单", () => {
