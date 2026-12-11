@@ -3673,7 +3673,7 @@ describe("Variation 提出（#18）", () => {
           capture(marketplace.approveVariation("r1", assignment.id)),
           capture(marketplace.advanceToNow()),
         ]);
-        // 超时拒绝被批准抢先时不抛错、不抛锚整个推进
+        // 超时拒绝被批准抢先时不抛错、不打断整个推进
         expect(advanced.ok).toBe(true);
 
         const current = await marketplace.getAssignment(assignment.id);
