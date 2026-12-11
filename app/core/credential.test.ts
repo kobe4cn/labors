@@ -1,0 +1,511 @@
+// Worker Credential 的核心规则（#494）：到期提醒与失效的卡线（照
+// acceptance.test.ts 的 isReminderDue 写法）、applyForCredential /
+// reviewWorkerCredential 命令、validCredentialTypeIdsFor 随时间变化，
+// 以及执照号校验对共用恶意输入用例集的接线（照
+// malicious-inputs.test.ts 的结构：每个校验函数一个 describe、每个
+// 类别一个 it.each）。
+import { describe, expect, it } from "vitest";
+
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  slashBackslash,
+} from "../test/malicious-inputs";
+import {
+  CREDENTIAL_REMINDER_DAYS,
+  applyForCredential,
+  credentialState,
+  isCredentialValid,
+  isExpiryReminderDue,
+  parseLicenceNumber,
+  reviewWorkerCredential,
+  validCredentialTypeIdsFor,
+} from "./credential";
+import {
+  CredentialApplyRejectedError,
+  isCredentialApplyRejectedError,
+} from "./credential";
+import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "./fakes";
+import type { WorkerCredential } from "./ports";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+const DAY_MS = 24 * 3600_000;
+
+/** 一条 verified 的 Credential：缺省到期时间由用例覆盖。 */
+function verifiedCredential(
+  expiresAt: Date,
+  typeId = "electrician",
+): WorkerCredential {
+  return {
+    id: "wc-1",
+    workerId: "worker-1",
+    typeId,
+    licenceNumber: "EW-1234567",
+    photoRef: "photo-1",
+    status: "verified",
+    expiresAt,
+    reviewedBy: "operator-1",
+    reviewedAt: NOW,
+    submittedAt: NOW,
+  };
+}
+
+/** 恶意执照号用例的公共底座：其余输入保持合法。 */
+function applyWithLicence(value: unknown) {
+  return applyForCredential(
+    {
+      repo: new InMemoryRepository(),
+      photos: new InMemoryPhotoStore(),
+      clock: new FakeClock(NOW),
+    },
+    "worker-1",
+    { typeId: "electrician", licenceNumber: value, photo: "photo-bytes" },
+  );
+}
+
+describe("isCredentialValid / isExpiryReminderDue（#14 原验收标准 2）", () => {
+  it("提醒窗口常量是 30 天", () => {
+    expect(CREDENTIAL_REMINDER_DAYS).toBe(30);
+  });
+
+  it("pending 记录从不算有效（即使带到期时间也不是 verified）", () => {
+    const pending: WorkerCredential = {
+      ...verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS)),
+      status: "pending",
+    };
+    expect(isCredentialValid(pending, NOW)).toBe(false);
+    expect(isExpiryReminderDue(pending, NOW)).toBe(false);
+  });
+
+  it("rejected 记录从不算有效", () => {
+    const rejected: WorkerCredential = {
+      ...verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS)),
+      status: "rejected",
+      expiresAt: undefined,
+    };
+    expect(isCredentialValid(rejected, NOW)).toBe(false);
+    expect(isExpiryReminderDue(rejected, NOW)).toBe(false);
+  });
+
+  it("到期前第 31 天：有效、不提醒", () => {
+    const expiresAt = new Date(NOW.getTime() + 31 * DAY_MS);
+    const credential = verifiedCredential(expiresAt);
+    expect(isCredentialValid(credential, NOW)).toBe(true);
+    expect(isExpiryReminderDue(credential, NOW)).toBe(false);
+  });
+
+  it("到期前第 30 天（含当天）：开始提醒", () => {
+    const expiresAt = new Date(NOW.getTime() + 30 * DAY_MS);
+    const credential = verifiedCredential(expiresAt);
+    expect(isCredentialValid(credential, NOW)).toBe(true);
+    expect(isExpiryReminderDue(credential, NOW)).toBe(true);
+  });
+
+  it("到期前 1ms：仍有效、仍提醒", () => {
+    const expiresAt = new Date(NOW.getTime() + DAY_MS);
+    const now = new Date(expiresAt.getTime() - 1);
+    const credential = verifiedCredential(expiresAt);
+    expect(isCredentialValid(credential, now)).toBe(true);
+    expect(isExpiryReminderDue(credential, now)).toBe(true);
+  });
+
+  it("到期那一刻起：失效、不再提醒", () => {
+    const expiresAt = new Date(NOW.getTime() + 60 * DAY_MS);
+    const credential = verifiedCredential(expiresAt);
+    expect(isCredentialValid(credential, expiresAt)).toBe(false);
+    expect(isExpiryReminderDue(credential, expiresAt)).toBe(false);
+    const after = new Date(expiresAt.getTime() + DAY_MS);
+    expect(isCredentialValid(credential, after)).toBe(false);
+    expect(isExpiryReminderDue(credential, after)).toBe(false);
+  });
+
+  it("verified 但缺 expiresAt（脏行）：按失效兜底", () => {
+    const dirty: WorkerCredential = {
+      ...verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS)),
+      expiresAt: undefined,
+    };
+    expect(isCredentialValid(dirty, NOW)).toBe(false);
+    expect(credentialState(dirty, NOW)).toBe("expired");
+  });
+});
+
+describe("credentialState", () => {
+  it("pending / rejected 原样返回", () => {
+    expect(
+      credentialState(
+        { ...verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS)), status: "pending" },
+        NOW,
+      ),
+    ).toBe("pending");
+    expect(
+      credentialState(
+        { ...verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS)), status: "rejected" },
+        NOW,
+      ),
+    ).toBe("rejected");
+  });
+
+  it("verified 距到期超过 30 天：valid；进入 30 天窗口：expiringSoon", () => {
+    const far = verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS));
+    expect(credentialState(far, NOW)).toBe("valid");
+    const near = verifiedCredential(new Date(NOW.getTime() + 30 * DAY_MS));
+    expect(credentialState(near, NOW)).toBe("expiringSoon");
+  });
+
+  it("verified 到期那一刻起：expired", () => {
+    const expiresAt = new Date(NOW.getTime() + 60 * DAY_MS);
+    expect(credentialState(verifiedCredential(expiresAt), expiresAt)).toBe(
+      "expired",
+    );
+  });
+});
+
+describe("parseLicenceNumber × 恶意输入用例集", () => {
+  it.each([...controlChars, ...slashBackslash, ...nonAsciiLookalikes, ...emptyAndLong])(
+    "$label：一律返回 null",
+    ({ value }) => {
+      expect(parseLicenceNumber(value)).toBeNull();
+    },
+  );
+
+  it.each(nonStrings)("$label：一律返回 null，不抛错", ({ value }) => {
+    expect(parseLicenceNumber(value)).toBeNull();
+  });
+
+  it("合法执照号：字母、数字、空格、连字符；两端空白 trim 掉", () => {
+    expect(parseLicenceNumber("EW-1234567")).toBe("EW-1234567");
+    expect(parseLicenceNumber("  EW 12-34 56 ")).toBe("EW 12-34 56");
+    expect(parseLicenceNumber("a".repeat(64))).toBe("a".repeat(64));
+  });
+});
+
+describe("applyForCredential 拒绝恶意执照号（不存照片、不写记录）", () => {
+  it.each([...controlChars, ...slashBackslash, ...nonAsciiLookalikes, ...emptyAndLong])(
+    "$label：抛 invalid-licence-number，put 没被调、没有记录",
+    async ({ value }) => {
+      const repo = new InMemoryRepository();
+      const photos = new InMemoryPhotoStore();
+      await expect(
+        applyForCredential(
+          { repo, photos, clock: new FakeClock(NOW) },
+          "worker-1",
+          { typeId: "electrician", licenceNumber: value, photo: "photo-bytes" },
+        ),
+      ).rejects.toMatchObject({
+        name: "CredentialApplyRejectedError",
+        code: "invalid-licence-number",
+      });
+      expect(photos.puts).toHaveLength(0);
+      expect(await repo.listWorkerCredentials("worker-1")).toEqual([]);
+    },
+  );
+
+  it.each(nonStrings)(
+    "$label：抛 invalid-licence-number，put 没被调、没有记录",
+    async ({ value }) => {
+      const repo = new InMemoryRepository();
+      const photos = new InMemoryPhotoStore();
+      await expect(
+        applyForCredential(
+          { repo, photos, clock: new FakeClock(NOW) },
+          "worker-1",
+          { typeId: "electrician", licenceNumber: value, photo: "photo-bytes" },
+        ),
+      ).rejects.toMatchObject({ code: "invalid-licence-number" });
+      expect(photos.puts).toHaveLength(0);
+      expect(await repo.listWorkerCredentials("worker-1")).toEqual([]);
+    },
+  );
+
+  it("拒绝错误的消息不带执照号原文（隐私数据不进错误文案）", async () => {
+    const error = await applyWithLicence("SECRET-LIC\t42").catch((e) => e);
+    expect(isCredentialApplyRejectedError(error)).toBe(true);
+    expect((error as Error).message).not.toContain("SECRET");
+    expect((error as Error).message).not.toContain("42");
+  });
+});
+
+describe("applyForCredential 命令（FakeClock + InMemoryRepository）", () => {
+  async function setup() {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64211234567",
+      role: "worker",
+    });
+    return {
+      repo,
+      worker,
+      photos: new InMemoryPhotoStore(),
+      clock: new FakeClock(NOW),
+      newId: () => "wc-test-1",
+    };
+  }
+
+  it("合法申请：存照片、写一条 pending 记录并返回", async () => {
+    const deps = await setup();
+    const saved = await applyForCredential(
+      deps,
+      deps.worker.id,
+      {
+        typeId: "electrician",
+        licenceNumber: " EW-1234567 ",
+        photo: "photo-bytes",
+      },
+    );
+    expect(saved).toEqual({
+      id: "wc-test-1",
+      workerId: deps.worker.id,
+      typeId: "electrician",
+      licenceNumber: "EW-1234567",
+      photoRef: "photo-1",
+      status: "pending",
+      submittedAt: NOW,
+    });
+    expect(deps.photos.puts).toHaveLength(1);
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toEqual([
+      saved,
+    ]);
+  });
+
+  it("类型不存在（含 typeId 非字符串）：unknown-type，不存照片、不写记录", async () => {
+    const deps = await setup();
+    for (const typeId of ["missing", 42, null]) {
+      await expect(
+        applyForCredential(deps, deps.worker.id, {
+          typeId,
+          licenceNumber: "EW-1234567",
+          photo: "photo-bytes",
+        }),
+      ).rejects.toMatchObject({ code: "unknown-type" });
+    }
+    expect(deps.photos.puts).toHaveLength(0);
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toEqual([]);
+  });
+
+  it("类型已停用：inactive-type，不存照片、不写记录", async () => {
+    const deps = await setup();
+    await deps.repo.saveCredentialType({
+      id: "electrician",
+      names: { en: "Licensed Electrician", "zh-CN": "持牌电工" },
+      active: false,
+      sortOrder: 1,
+    });
+    await expect(
+      applyForCredential(deps, deps.worker.id, {
+        typeId: "electrician",
+        licenceNumber: "EW-1234567",
+        photo: "photo-bytes",
+      }),
+    ).rejects.toMatchObject({ code: "inactive-type" });
+    expect(deps.photos.puts).toHaveLength(0);
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toEqual([]);
+  });
+
+  it("同一类型已有 pending：duplicate-pending，预检在存照片之前", async () => {
+    const deps = await setup();
+    await applyForCredential(deps, deps.worker.id, {
+      typeId: "electrician",
+      licenceNumber: "EW-1234567",
+      photo: "photo-bytes",
+    });
+    await expect(
+      applyForCredential(deps, deps.worker.id, {
+        typeId: "electrician",
+        licenceNumber: "EW-7654321",
+        photo: "photo-bytes-2",
+      }),
+    ).rejects.toMatchObject({ code: "duplicate-pending" });
+    // 预检挡住：第二次连照片都没存。
+    expect(deps.photos.puts).toHaveLength(1);
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toHaveLength(1);
+  });
+
+  it("拒绝错误可用 isCredentialApplyRejectedError 判断（instanceof 与 name 兜底）", () => {
+    const error = new CredentialApplyRejectedError("duplicate-pending");
+    expect(isCredentialApplyRejectedError(error)).toBe(true);
+    const renamed: Error & { name: string } = Object.assign(
+      new Error("crossed modules"),
+      { name: "CredentialApplyRejectedError" },
+    );
+    expect(isCredentialApplyRejectedError(renamed)).toBe(true);
+    expect(isCredentialApplyRejectedError(new Error("other"))).toBe(false);
+  });
+});
+
+describe("reviewWorkerCredential 命令", () => {
+  async function setupWithPending() {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64211234567",
+      role: "worker",
+    });
+    const operator = await repo.createUser({
+      phone: "+64211234568",
+      role: "operator",
+    });
+    const clock = new FakeClock(NOW);
+    const pending = await repo.createWorkerCredential({
+      id: "wc-1",
+      workerId: worker.id,
+      typeId: "electrician",
+      licenceNumber: "EW-1234567",
+      photoRef: "photo-1",
+      status: "pending",
+      submittedAt: NOW,
+    });
+    return { repo, worker, operator, clock, pending };
+  }
+
+  it("通过：写 verified、到期时间、审核人；审核时刻取时钟当前值", async () => {
+    const deps = await setupWithPending();
+    const result = await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "verified", expiresAt: new Date(NOW.getTime() + 365 * DAY_MS) },
+    );
+    expect(result).toEqual({
+      ok: true,
+      credential: {
+        ...deps.pending,
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 365 * DAY_MS),
+        reviewedBy: deps.operator.id,
+        reviewedAt: NOW,
+      },
+    });
+  });
+
+  it("驳回：写 rejected，不设到期时间", async () => {
+    const deps = await setupWithPending();
+    const result = await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "rejected" },
+    );
+    expect(result.ok && result.credential.status).toBe("rejected");
+    expect(result.ok && result.credential.expiresAt).toBeUndefined();
+  });
+
+  it("通过时到期时间不晚于当前时间（含相等）或不是合法 Date：抛错、记录不动", async () => {
+    const deps = await setupWithPending();
+    for (const expiresAt of [
+      NOW,
+      new Date(NOW.getTime() - DAY_MS),
+      new Date("not a date"),
+    ]) {
+      await expect(
+        reviewWorkerCredential(
+          { repo: deps.repo, clock: deps.clock },
+          deps.operator.id,
+          deps.pending.id,
+          { status: "verified", expiresAt },
+        ),
+      ).rejects.toThrow(/expiresAt|expire/);
+    }
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toEqual([
+      deps.pending,
+    ]);
+  });
+
+  it("id 不存在：not-found；已审核的记录：not-pending 且不改动", async () => {
+    const deps = await setupWithPending();
+    expect(
+      await reviewWorkerCredential(
+        { repo: deps.repo, clock: deps.clock },
+        deps.operator.id,
+        "missing",
+        { status: "rejected" },
+      ),
+    ).toEqual({ ok: false, reason: "not-found" });
+    await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "rejected" },
+    );
+    const second = await reviewWorkerCredential(
+      { repo: deps.repo, clock: deps.clock },
+      deps.operator.id,
+      deps.pending.id,
+      { status: "verified", expiresAt: new Date(NOW.getTime() + DAY_MS) },
+    );
+    expect(second).toEqual({ ok: false, reason: "not-pending" });
+    const [stored] = await deps.repo.listWorkerCredentials(deps.worker.id);
+    expect(stored.status).toBe("rejected");
+    expect(stored.expiresAt).toBeUndefined();
+  });
+});
+
+describe("validCredentialTypeIdsFor 随时间变化", () => {
+  it("verified 且未过期的类型进集合；FakeClock 推进越过到期时间后退出", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64211234567",
+      role: "worker",
+    });
+    const clock = new FakeClock(NOW);
+    const at = (ms: number) => new Date(NOW.getTime() + ms);
+    // 电工资质 90 天后到期；水管工资质 30 天后到期；燃气工还在 pending；
+    // 另有一条已驳回的申请不参与。
+    await repo.createWorkerCredential({
+      id: "wc-1",
+      workerId: worker.id,
+      typeId: "electrician",
+      licenceNumber: "EW-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: at(90 * DAY_MS),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    await repo.createWorkerCredential({
+      id: "wc-2",
+      workerId: worker.id,
+      typeId: "plumber",
+      licenceNumber: "PL-2",
+      photoRef: "photo-2",
+      status: "verified",
+      expiresAt: at(30 * DAY_MS),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    await repo.createWorkerCredential({
+      id: "wc-3",
+      workerId: worker.id,
+      typeId: "gasfitter",
+      licenceNumber: "GF-3",
+      photoRef: "photo-3",
+      status: "pending",
+      submittedAt: NOW,
+    });
+    await repo.createWorkerCredential({
+      id: "wc-4",
+      workerId: worker.id,
+      typeId: "police-vetting",
+      licenceNumber: "DL-4",
+      photoRef: "photo-4",
+      status: "rejected",
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+
+    expect(await validCredentialTypeIdsFor(repo, worker.id, clock.now())).toEqual(
+      new Set(["electrician", "plumber"]),
+    );
+    clock.advance(30 * DAY_MS);
+    expect(await validCredentialTypeIdsFor(repo, worker.id, clock.now())).toEqual(
+      new Set(["electrician"]),
+    );
+    clock.advance(60 * DAY_MS);
+    expect(await validCredentialTypeIdsFor(repo, worker.id, clock.now())).toEqual(
+      new Set(),
+    );
+  });
+});

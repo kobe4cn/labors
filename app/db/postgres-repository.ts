@@ -35,12 +35,14 @@ import type {
   User,
   UserRole,
   Variation,
+  WorkerCredential,
   WorkerProfile,
   WorkerTierStats,
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
   CategoryNotFoundError,
+  DuplicatePendingCredentialError,
   isOperatorPermission,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
@@ -79,6 +81,7 @@ type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
+type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
 
@@ -434,6 +437,23 @@ function workerProfileValues(profile: WorkerProfile) {
     equipment: profile.equipment,
     updatedAt: new Date(),
   };
+}
+
+/** worker_credentials 行到 WorkerCredential：可空字段 undefined 化。 */
+function workerCredentialFromRow(row: WorkerCredentialRow): WorkerCredential {
+  const credential: WorkerCredential = {
+    id: row.id,
+    workerId: row.workerId,
+    typeId: row.typeId,
+    licenceNumber: row.licenceNumber,
+    photoRef: row.photoRef,
+    status: row.status,
+    submittedAt: row.submittedAt,
+  };
+  if (row.expiresAt !== null) credential.expiresAt = row.expiresAt;
+  if (row.reviewedBy !== null) credential.reviewedBy = row.reviewedBy;
+  if (row.reviewedAt !== null) credential.reviewedAt = row.reviewedAt;
+  return credential;
 }
 
 function organizationFromRow(row: OrganizationRow): Organization {
@@ -1316,6 +1336,98 @@ export class PostgresRepository implements Repository {
       })
       .returning();
     return workerProfileFromRow(rows[0]);
+  }
+
+  async createWorkerCredential(
+    credential: WorkerCredential,
+  ): Promise<WorkerCredential> {
+    try {
+      const rows = await this.db
+        .insert(schema.workerCredentials)
+        .values({
+          id: credential.id,
+          workerId: credential.workerId,
+          typeId: credential.typeId,
+          licenceNumber: credential.licenceNumber,
+          photoRef: credential.photoRef,
+          status: credential.status,
+          expiresAt: credential.expiresAt ?? null,
+          reviewedBy: credential.reviewedBy ?? null,
+          reviewedAt: credential.reviewedAt ?? null,
+          submittedAt: credential.submittedAt,
+        })
+        .returning();
+      return workerCredentialFromRow(rows[0]);
+    } catch (error) {
+      // 并发下同一 Worker 同一类型的第二条 pending：部分唯一索引只放
+      // 一条过（写法同 createWarrantyClaim 的冲突转换）。
+      if (
+        isUniqueViolationOn(error, "worker_credentials_one_pending_per_type")
+      ) {
+        throw new DuplicatePendingCredentialError();
+      }
+      throw error;
+    }
+  }
+
+  async listWorkerCredentials(workerId: string): Promise<WorkerCredential[]> {
+    // 形状不合法的 userId 不用查库（写法同 getWorkerProfile）。
+    if (!isPlausibleUserId(workerId)) return [];
+    const rows = await this.db
+      .select()
+      .from(schema.workerCredentials)
+      .where(eq(schema.workerCredentials.workerId, workerId))
+      .orderBy(schema.workerCredentials.seq);
+    return rows.map(workerCredentialFromRow);
+  }
+
+  async listPendingCredentials(): Promise<WorkerCredential[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.workerCredentials)
+      .where(eq(schema.workerCredentials.status, "pending"))
+      .orderBy(schema.workerCredentials.submittedAt, schema.workerCredentials.seq);
+    return rows.map(workerCredentialFromRow);
+  }
+
+  async reviewCredential(
+    id: string,
+    review:
+      | { status: "verified"; expiresAt: Date; reviewedBy: string; reviewedAt: Date }
+      | { status: "rejected"; reviewedBy: string; reviewedAt: Date },
+  ): Promise<
+    | { ok: true; credential: WorkerCredential }
+    | { ok: false; reason: "not-found" | "not-pending" }
+  > {
+    // 条件更新（写法同 submitRepair）：并发的第二次审核等行锁释放后
+    // 重查条件、更新 0 行，只有一次成功。
+    const rows = await this.db
+      .update(schema.workerCredentials)
+      .set({
+        status: review.status,
+        expiresAt: review.status === "verified" ? review.expiresAt : null,
+        reviewedBy: review.reviewedBy,
+        reviewedAt: review.reviewedAt,
+      })
+      .where(
+        and(
+          eq(schema.workerCredentials.id, id),
+          eq(schema.workerCredentials.status, "pending"),
+        ),
+      )
+      .returning();
+    if (rows.length > 0) {
+      return { ok: true, credential: workerCredentialFromRow(rows[0]) };
+    }
+    // 0 行再按 id 查一次，区分 not-found 与 not-pending。
+    if (!isPlausibleId(id)) return { ok: false, reason: "not-found" };
+    const existing = await this.db
+      .select({ status: schema.workerCredentials.status })
+      .from(schema.workerCredentials)
+      .where(eq(schema.workerCredentials.id, id));
+    return existing.length === 0
+      ? { ok: false, reason: "not-found" }
+      : { ok: false, reason: "not-pending" };
   }
 
   async saveOtpChallenge(
