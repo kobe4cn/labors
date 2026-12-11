@@ -19,12 +19,15 @@ export function DataTable<T>({
   rows,
   getRowKey,
   empty,
+  onRowClick,
 }: {
   columns: DataTableColumn<T>[];
   rows: T[];
   getRowKey: (row: T) => string;
   /** rows 为空时渲染在一行 colSpan 全宽单元格里的空态内容。 */
   empty: React.ReactNode;
+  /** 传入时数据行可点击（tabIndex + Enter 同 onClick，供行点开抽屉等）。 */
+  onRowClick?: (row: T) => void;
 }) {
   return (
     <div className="overflow-auto rounded-control border border-border">
@@ -54,7 +57,28 @@ export function DataTable<T>({
             </tr>
           ) : (
             rows.map((row) => (
-              <tr key={getRowKey(row)} className="border-t border-border hover:bg-muted">
+              <tr
+                key={getRowKey(row)}
+                className={`border-t border-border hover:bg-muted${onRowClick ? " cursor-pointer" : ""}`}
+                tabIndex={onRowClick ? 0 : undefined}
+                onClick={onRowClick ? () => onRowClick(row) : undefined}
+                onKeyDown={
+                  onRowClick
+                    ? (event) => {
+                        // 键盘可达性：Enter 触发与点击相同的行为（Space 留给
+                        // 按钮类控件，行内没有专门的激活键语义）。
+                        if (event.key === "Enter") {
+                          // 必须 preventDefault：Enter 的默认激活行为发生在
+                          // 事件分发之后，此时 onRowClick 打开的抽屉已把焦点
+                          // 移到自己的关闭按钮上，默认行为会点到它——抽屉同一
+                          // 个按键即开即关。
+                          event.preventDefault();
+                          onRowClick(row);
+                        }
+                      }
+                    : undefined
+                }
+              >
                 {columns.map((column) => (
                   <td
                     key={column.key}

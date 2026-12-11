@@ -33,6 +33,20 @@ const WITH_HISTORY = {
       operatorName: "Operator 1",
       workerCount: 2,
       total: 111_50,
+      lines: [
+        {
+          workerId: "worker-1",
+          workerName: "Worker 1",
+          amount: 6_150,
+          recovered: null,
+        },
+        {
+          workerId: "worker-2",
+          workerName: "Worker 2",
+          amount: 5_000,
+          recovered: 1_00,
+        },
+      ],
     },
     {
       id: "payout-2",
@@ -40,6 +54,14 @@ const WITH_HISTORY = {
       operatorName: "Operator 2",
       workerCount: 1,
       total: 60_00,
+      lines: [
+        {
+          workerId: "worker-1",
+          workerName: "Worker 1",
+          amount: 60_00,
+          recovered: null,
+        },
+      ],
     },
   ],
 };
@@ -117,6 +139,27 @@ describe("打款页：历史表格", () => {
     expect(html).toContain("No payouts yet.");
     expect(html).toContain("Each payout will be listed here");
     expect(html).not.toContain("NZ$111.50");
+  });
+
+  it("历史行可点开抽屉：SSR 带抽屉壳（标题 + 关闭按钮），未选中行时明细表不渲染（#376）", () => {
+    const html = renderPayouts(WITH_HISTORY);
+
+    // 抽屉壳始终渲染（open 由 effect 控制，同确认弹窗）；点击行打开的
+    // 交互由 e2e 覆盖（vitest 环境没有 DOM）。
+    expect(html).toContain("Payout detail");
+    expect(html).toContain(">Close</button>");
+    // 未选中行：抽屉内容（按 Worker 列头与合计）不在标记里。
+    expect(html).not.toContain(">Worker</th>");
+    expect(html).not.toContain("Total paid");
+    // 历史数据行带 cursor-pointer（可点击提示）。
+    expect(html).toMatch(/<tr[^>]*cursor-pointer/);
+  });
+
+  it("zh-CN：抽屉标题与关闭按钮的中文文案（#376）", () => {
+    const html = renderPayouts({ ...WITH_HISTORY, lang: "zh-CN" });
+
+    expect(html).toContain("打款明细");
+    expect(html).toContain(">关闭</button>");
   });
 });
 
