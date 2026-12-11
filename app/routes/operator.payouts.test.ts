@@ -486,6 +486,10 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       operatorName: "Operator 1",
       workerCount: 1,
       total: 10_000,
+      lines: [
+        // 未预置的 worker 回落 unknown（userNameKey 的安全回落）。
+        { workerId: "w1", workerName: "Unknown user", amount: 10_000, recovered: null },
+      ],
     });
     expect(data.rows[1]).toEqual({
       id: data.rows[1]!.id,
@@ -493,7 +497,44 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       operatorName: "Operator 2",
       workerCount: 2,
       total: 11_150,
+      lines: [
+        { workerId: "w1", workerName: "Unknown user", amount: 6_000, recovered: null },
+        { workerId: "w2", workerName: "Unknown user", amount: 5_150, recovered: null },
+      ],
     });
+  });
+
+  it("历史行带 lines（预置名、amount、recovered），序列化结果不含 reference（#376）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    await state.repo!.savePayout({
+      at: new Date("2026-12-08T17:02:00.000Z"),
+      operatorId: "operator-1",
+      lines: [
+        // 预置 worker 名字；带扣回（#333 起 PayoutLine 存 recovered）。
+        { workerId: "worker-1", amount: 10_766, recovered: 1_234, reference: "ref-a" },
+        // 老批次没有 recovered 字段：下发 null，组件显示「—」。
+        { workerId: "worker-2", amount: 6_000, reference: "ref-b" },
+      ],
+    });
+
+    const data = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.lines).toEqual([
+      { workerId: "worker-1", workerName: "Worker 1", amount: 10_766, recovered: 1_234 },
+      { workerId: "worker-2", workerName: "Worker 2", amount: 6_000, recovered: null },
+    ]);
+    // reference 是网关流水号，不下发到页面（票面 Watch out）。
+    expect(JSON.stringify(data)).not.toContain("reference");
+    expect(JSON.stringify(data)).not.toContain("ref-a");
   });
 });
 

@@ -28,6 +28,7 @@ import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/dialog";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
+import { Drawer } from "../ui/drawer";
 import { EmptyState } from "../ui/empty-state";
 import { Banknote } from "../ui/icons";
 import { Money } from "../ui/money";
@@ -35,13 +36,20 @@ import { PageHeader } from "../ui/page-header";
 import { StatCard } from "../ui/stat-card";
 
 /** loader 下发给组件的历史行：时间与执行人的展示串在服务端拼好，金额仍
- *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。 */
+ *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。lines 供
+ *  行点开的抽屉按 Worker 显示（#376）；reference 是网关流水号，不下发。 */
 type PayoutRow = {
   id: string;
   at: string;
   operatorName: string;
   workerCount: number;
   total: Cents;
+  lines: {
+    workerId: string;
+    workerName: string;
+    amount: Cents;
+    recovered: Cents | null;
+  }[];
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -77,6 +85,14 @@ export async function loader({ request }: Route.LoaderArgs) {
       operatorName: t(lang, userNameKey(payout.operatorId)),
       workerCount: payout.lines.length,
       total: payout.lines.reduce((sum, line) => sum + line.amount, 0),
+      // 无扣回归一到 null：core 无扣回时存 0、老批次 jsonb 缺该字段，
+      // 组件都显示「—」（本票 decided 评论的显示口径）。
+      lines: payout.lines.map((line) => ({
+        workerId: line.workerId,
+        workerName: t(lang, userNameKey(line.workerId)),
+        amount: line.amount,
+        recovered: line.recovered || null,
+      })),
     })),
   };
 }
@@ -159,6 +175,8 @@ export default function OperatorPayoutsPage() {
   } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const [confirmOpen, setConfirmOpen] = useState(false);
+  // 历史行点开后抽屉里展示的那一批（#376）；null 关抽屉。
+  const [selected, setSelected] = useState<PayoutRow | null>(null);
   // 提交中（含 revalidate）：按钮 loading 禁用，弹窗里的确认也关掉了，
   // 防重复提交靠这一处状态，不在弹窗里另做。
   const submitting = fetcher.state !== "idle";
@@ -188,6 +206,29 @@ export default function OperatorPayoutsPage() {
       header: t(lang, "operator.payouts.column.total"),
       align: "right",
       render: (row) => <Money cents={row.total} lang={lang} />,
+    },
+  ];
+
+  // 抽屉里的按 Worker 明细（#376 decided 评论）：实付是 line.amount（已扣
+  // Recovery），扣回没有时显示「—」；合计只算实付，与历史行的总金额一致。
+  const drawerColumns: DataTableColumn<PayoutRow["lines"][number]>[] = [
+    {
+      key: "workerName",
+      header: t(lang, "operator.payouts.drawer.column.worker"),
+      render: (line) => line.workerName,
+    },
+    {
+      key: "amount",
+      header: t(lang, "operator.payouts.drawer.column.paid"),
+      align: "right",
+      render: (line) => <Money cents={line.amount} lang={lang} />,
+    },
+    {
+      key: "recovered",
+      header: t(lang, "operator.payouts.drawer.column.recovered"),
+      align: "right",
+      render: (line) =>
+        line.recovered === null ? "—" : <Money cents={line.recovered} lang={lang} />,
     },
   ];
 
@@ -304,6 +345,7 @@ export default function OperatorPayoutsPage() {
           columns={columns}
           rows={rows}
           getRowKey={(row) => row.id}
+          onRowClick={setSelected}
           empty={
             <EmptyState
               icon={<Banknote size={24} />}
@@ -313,6 +355,31 @@ export default function OperatorPayoutsPage() {
           }
         />
       </section>
+      {/* 历史行抽屉（#376）：按 Worker 显示实付与扣回；Esc / 关闭按钮 /
+          点遮罩都走 dialog 的 close 路径，焦点还回点开的行。 */}
+      <Drawer
+        open={selected !== null}
+        title={t(lang, "operator.payouts.drawer.title")}
+        onClose={() => setSelected(null)}
+        closeLabel={t(lang, "common.ui.close")}
+      >
+        {selected ? (
+          <div className="flex flex-col gap-3">
+            <DataTable
+              columns={drawerColumns}
+              rows={selected.lines}
+              getRowKey={(line) => line.workerId}
+              empty={null}
+            />
+            <p className="flex items-center justify-between border-t border-border pt-3 text-sm font-semibold">
+              <span>{t(lang, "operator.payouts.drawer.total")}</span>
+              <span className="tabular-nums">
+                <Money cents={selected.total} lang={lang} />
+              </span>
+            </p>
+          </div>
+        ) : null}
+      </Drawer>
     </div>
   );
 }

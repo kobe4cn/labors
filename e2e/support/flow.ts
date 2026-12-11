@@ -6,7 +6,7 @@
 // 这里来。#232 起本文件还代 Worker / Requester 推进 Assignment（Grab、
 // Check-in、提交 / 重交 Completion Evidence、验收、打回）：这些页面的
 // UI 由 #235 / #238 / #239 补，落地后这里的推进函数逐步退役。
-import type { Assignment, Job, LocalizedText } from "../../app/core/ports";
+import type { Assignment, Job, LocalizedText, Payout } from "../../app/core/ports";
 
 import { marketplace } from "./db";
 
@@ -132,4 +132,13 @@ export function rejectOnce(
     reason: en("Part of the job is not finished as described, please redo it."),
     photos: [PLACEHOLDER_PNG],
   });
+}
+
+/**
+ * Operator 执行一次 Payout（#376）：e2e 服务跑在生产构建上，页面没有
+ * 「执行打款」按钮（#235 决定 A1：fake 网关不进生产），所以由测试进程
+ * 直调真实 runPayout（fake 网关转账、真实账本 / payouts 落库）。
+ */
+export function runE2ePayout(operatorId: string): Promise<Payout> {
+  return marketplace().runPayout(operatorId);
 }

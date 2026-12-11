@@ -108,6 +108,13 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.error.nothingToPay":
     "当前没有待打款余额，可能已有人完成了本次打款，请刷新查看最新批次。",
   "operator.payouts.error.payoutFailed": "打款失败，请查看日志后重试。",
+  // 批次抽屉（#376）：按 Worker 的实付金额；合计只算实付（本票 decided
+  // 评论），与历史行的「总金额」一致。关闭按钮复用 common.ui.close。
+  "operator.payouts.drawer.title": "打款明细",
+  "operator.payouts.drawer.column.worker": "Worker",
+  "operator.payouts.drawer.column.paid": "实付",
+  "operator.payouts.drawer.column.recovered": "扣回",
+  "operator.payouts.drawer.total": "实付合计",
 };
 
 export default zhCN;
