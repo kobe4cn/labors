@@ -1377,10 +1377,14 @@ export function repositoryContract(
           preWithoutVariations("checkedIn", 0),
         ),
       ]);
-      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+      const winners = results.filter((r) => r !== undefined);
+      expect(winners).toHaveLength(1);
 
+      // 两个请求谁先落库由 PG 调度决定，不能假定 Promise.all 里排第一的赢；
+      // 落库的必须正好是赢家那一条
       const stored = await repo.getAssignment(checkedIn.id);
-      expect(stored?.variations).toEqual([propose(firstAt).variations[0]]);
+      expect(stored?.variations).toEqual(winners[0]?.variations);
+      expect(stored?.variations).toHaveLength(1);
       // 提出不记账（审批才动账）
       expect(await repo.listLedgerEntries()).toEqual([]);
     });
