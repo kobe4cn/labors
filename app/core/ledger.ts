@@ -12,7 +12,9 @@ import type { Cents } from "./money";
  * - `PAIDOUT:<workerId>`：Payout（按周汇总转账）时引入，见 #38
  * - `GUARANTEE`：平台 Guarantee 资金（#331）。Guarantee 退款从这里出资
  *   赔给 Requester、由 Recovery 记回，净额恒 0（ADR 0004 边界 3：平台
- *   自有资金赔付，不从 Worker 未结的 `PAYABLE:` 预扣）
+ *   自有资金赔付，不从 Worker 未结的 `PAYABLE:` 预扣）；
+ *   `GUARANTEE → PAYABLE:<workerId>`：平台出资返修（#459），另派返修
+ *   确认后返修费从这里付给新 Worker，同样由原 Worker 的 Recovery 记回
  * - `RECOVERY:<workerId>`：Worker 欠平台的 Recovery（#331），负余额为
  *   未结；余额 = -balances(...).get(`RECOVERY:<workerId>`)，不从
  *   `PAYABLE:` 预扣，扣回（#333）时另记 `PAYABLE:<w>` → `RECOVERY:<w>`

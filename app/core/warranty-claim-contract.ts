@@ -33,6 +33,8 @@ export interface WarrantyClaimStoreHandle {
 
 const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
 const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
+const SUBMITTED_AT = new Date("2026-12-10T08:00:00.000Z");
+const COMPLETED_AT = new Date("2026-12-11T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
   return {
@@ -642,6 +644,235 @@ export function warrantyClaimStoreContract(
           )
         )?.status,
       ).toBe("guaranteed");
+    });
+
+    it("submitRepair（#459）：前置状态满足时返修单 assigned → submitted 并写 submittedAt，其余字段不变", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+      expect(repair).toBeDefined();
+
+      const submitted = await store.submitRepair(repair!.id, SUBMITTED_AT);
+
+      expect(submitted).toEqual({
+        ...repair,
+        status: "submitted",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(await store.getRepairByClaim(saved.id)).toEqual(submitted);
+    });
+
+    it("submitRepair：前置状态不满足（已 submitted）或 id 不存在返回 undefined，不改动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+      expect(await store.submitRepair(repair!.id, SUBMITTED_AT)).toBeDefined();
+
+      // 已 submitted：再提交返回 undefined
+      expect(await store.submitRepair(repair!.id, SUBMITTED_AT)).toBeUndefined();
+      expect((await store.getRepairByClaim(saved.id))?.status).toBe("submitted");
+      // id 不存在
+      expect(
+        await store.submitRepair(
+          "00000000-0000-4000-8000-000000000000",
+          SUBMITTED_AT,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("completeRepair（#459）：前置状态满足时 Claim reassigned → closed、返修单 submitted → completed（completedAt = closedAt），同一事务原子追加两条分录", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+      await store.submitRepair(repair!.id, SUBMITTED_AT);
+      const before = await handle.ledger();
+
+      const entries: NewLedgerEntry[] = [
+        {
+          at: COMPLETED_AT,
+          from: "GUARANTEE",
+          to: "PAYABLE:worker-2",
+          amount: 5_000,
+          jobId: "job-assignment-1",
+          memo: `Warranty repair ${saved.id}`,
+        },
+        {
+          at: COMPLETED_AT,
+          from: "RECOVERY:worker-1",
+          to: "GUARANTEE",
+          amount: 5_000,
+          jobId: "job-assignment-1",
+          memo: `Recovery ${saved.id}`,
+        },
+      ];
+      const closed = await store.completeRepair(
+        saved.id,
+        { status: "closed", closedAt: COMPLETED_AT },
+        entries,
+      );
+
+      expect(closed?.status).toBe("closed");
+      expect(closed?.closedAt).toEqual(COMPLETED_AT);
+      expect(await store.get(saved.id)).toEqual(closed);
+      expect(await store.getRepairByClaim(saved.id)).toEqual({
+        ...repair,
+        status: "completed",
+        submittedAt: SUBMITTED_AT,
+        completedAt: COMPLETED_AT,
+      });
+      const after = await handle.ledger();
+      expect(after.slice(before.length)).toEqual([
+        expect.objectContaining(entries[0]!),
+        expect.objectContaining(entries[1]!),
+      ]);
+    });
+
+    it("completeRepair：返修单未提交（仍 assigned）时返回 undefined，Claim、返修单与账本都不动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const before = await handle.ledger();
+
+      expect(
+        await store.completeRepair(saved.id, { status: "closed", closedAt: COMPLETED_AT }, [
+          {
+            at: COMPLETED_AT,
+            from: "GUARANTEE",
+            to: "PAYABLE:worker-2",
+            amount: 5_000,
+            jobId: "job-assignment-1",
+            memo: `Warranty repair ${saved.id}`,
+          },
+        ]),
+      ).toBeUndefined();
+
+      expect((await store.get(saved.id))?.status).toBe("reassigned");
+      const repair = await store.getRepairByClaim(saved.id);
+      expect(repair?.status).toBe("assigned");
+      expect(repair?.completedAt).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("completeRepair：Claim 不在 reassigned 或 id 不存在返回 undefined，什么都不动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      // Claim 还在 open（也没指派返修单）
+      const before = await handle.ledger();
+      expect(
+        await store.completeRepair(saved.id, { status: "closed", closedAt: COMPLETED_AT }, []),
+      ).toBeUndefined();
+      expect((await store.get(saved.id))?.status).toBe("open");
+      // id 不存在
+      expect(
+        await store.completeRepair(
+          "00000000-0000-4000-8000-000000000000",
+          { status: "closed", closedAt: COMPLETED_AT },
+          [],
+        ),
+      ).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("completed 的返修单不再计入进行中占用（#459）：确认后返修费只算已出资一次，同一 Job 剩余额度内还能再指派", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      // 第一张 Claim：指派 60.00 → 提交 → 确认（写入 GUARANTEE →
+      // PAYABLE:worker-2 的出资账，返修单 completed）
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        first.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(first.id, cap.jobId, 6_000),
+        cap,
+      );
+      const repair = await store.getRepairByClaim(first.id);
+      await store.submitRepair(repair!.id, SUBMITTED_AT);
+      expect(
+        await store.completeRepair(
+          first.id,
+          { status: "closed", closedAt: COMPLETED_AT },
+          [
+            {
+              at: COMPLETED_AT,
+              from: "GUARANTEE",
+              to: "PAYABLE:worker-2",
+              amount: 6_000,
+              jobId: cap.jobId,
+              memo: `Warranty repair ${first.id}`,
+            },
+          ],
+        ),
+      ).toBeDefined();
+
+      // 第二张 Claim：已出资 60.00（账本）+ 进行中占用 0（返修单已
+      // completed，不重复计 60.00）→ 再指派 50.00 超上限、40.00 成功
+      const second = await store.insert(newClaim("assignment-1"));
+      await store.transition(second.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await expect(
+        store.assignRepair(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(second.id, cap.jobId, 5_000),
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect(
+        (
+          await store.assignRepair(
+            second.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(second.id, cap.jobId, 4_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
     });
 
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {
