@@ -15,6 +15,12 @@ BECS 是延迟到账的付款方式，结算大约需要 T+2 个工作日。用 
 - 「Organization 共享付款方式和账单」（GLOSSARY、ADR 0007）需要一个能离线扣款、又归属于公司而不是个人的付款方式。Stripe Customer 加 SetupIntent 正好对应这种需求。物业公司常用银行直接扣款，NZ BECS Direct Debit 也能覆盖。
 - Stripe 的 sandbox 提供测试卡、BECS 测试账号和测试用 connected account，能在不产生真实交易的情况下手工验证整条流程。
 
+## Member 使用共享付款方式的权限（2026-12-11 补充，人已拍板，见 #23）
+
+- 默认只有 Organization 的管理员能用 Organization 的付款方式发布 Job。
+- 管理员可以逐个授权 Member 使用，并给每个被授权的 Member 设单张 Job 的金额上限。
+- 超过上限直接拒绝发布，不做审批流程。审批流程以后需要时再加。
+
 ## 考虑过的其他方案
 
 - **Windcave 等本地网关**：有测试环境，但没有平台分账和给 Worker 打款的能力，打款要另外接银行批量转账，还要自己收集和保存 Worker 的银行账号。

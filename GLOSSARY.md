@@ -21,7 +21,7 @@ _Avoid_: Company、Account、Tenant
 _Avoid_: 公司号、Company number、Business ID
 
 **Member**:
-代表某个 Organization 发布和管理 Job 的个人用户，只能由 Requester 担任。Member 中的管理员可以加入和移除 Member。
+代表某个 Organization 发布和管理 Job 的个人用户，只能由 Requester 担任。Member 中的管理员可以加入和移除 Member，也决定哪些 Member 能用 Organization 的付款方式、每人单张 Job 最多能花多少。
 _Avoid_: Staff、Employee、Sub-account
 
 **Worker**:
