@@ -2106,6 +2106,14 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
+      // 已提交裁决、财务未确认：Dispute 记录已存在但未结案，仍是完整
+      // 联系方式——区分「有记录」与「已结案」，防止判断误写成
+      // dispute !== undefined 时进行中的 Dispute 被提前收窄。
+      expect(await disputes.get(assignmentId)).toBeDefined();
+      await expect(worker.getJobContact(jobId)).resolves.toMatchObject({
+        street: "2/15 Queen St",
+        postcode: "1062",
+      });
       await financeOperator.confirmDisputeVerdict(assignmentId);
 
       // 结案后（Assignment 停在 disputed、没有 acceptedAt，#426）：
