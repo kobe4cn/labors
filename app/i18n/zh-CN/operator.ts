@@ -111,7 +111,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // 批次抽屉（#376）：按 Worker 的实付金额；合计只算实付（本票 decided
   // 评论），与历史行的「总金额」一致。关闭按钮复用 common.ui.close。
   "operator.payouts.drawer.title": "打款明细",
-  "operator.payouts.drawer.column.worker": "Worker",
+  "operator.payouts.drawer.column.worker": "工人",
   "operator.payouts.drawer.column.paid": "实付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "实付合计",

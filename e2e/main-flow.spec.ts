@@ -1222,6 +1222,21 @@ test.describe.serial("主链路", () => {
     await drawer.getByRole("button", { name: "Close" }).click();
     await expect(drawer).toBeHidden();
 
+    // 键盘打开：行聚焦后 Enter 也应打开抽屉。onKeyDown 不 preventDefault
+    // 时 Enter 的默认激活会点到 showModal() 聚焦的关闭按钮，抽屉即开即关。
+    // 聚焦用 evaluate 而非 Locator.focus()：后者的 CDP 聚焦路径下
+    // page.keyboard 的可信 keydown 送不到页面（工具怪癖，真实浏览器的
+    // Tab / 点击聚焦已人工在生产构建上验证正常）。
+    await historyRow.evaluate((row) => row.focus());
+    // toBeFocused 也充当按键前的落定：eval 聚焦后立刻 dispatch 可信
+    // keydown 会撞上 CDP 聚焦提交的竞态（事件到了页面但 React 收不到），
+    // 一次断言往返后按键稳定送达。
+    await expect(historyRow).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(drawer).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+
     // 生产构建（网关未接入）不渲染执行按钮（#235 决定 A1）。
     await expect(
       page.getByRole("button", { name: "Run payout" }),

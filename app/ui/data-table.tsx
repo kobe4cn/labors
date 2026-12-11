@@ -68,6 +68,11 @@ export function DataTable<T>({
                         // 键盘可达性：Enter 触发与点击相同的行为（Space 留给
                         // 按钮类控件，行内没有专门的激活键语义）。
                         if (event.key === "Enter") {
+                          // 必须 preventDefault：Enter 的默认激活行为发生在
+                          // 事件分发之后，此时 onRowClick 打开的抽屉已把焦点
+                          // 移到自己的关闭按钮上，默认行为会点到它——抽屉同一
+                          // 个按键即开即关。
+                          event.preventDefault();
                           onRowClick(row);
                         }
                       }
