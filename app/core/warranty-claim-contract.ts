@@ -2,10 +2,14 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
+  GuaranteeCap,
   NewWarrantyClaim,
   WarrantyClaimStore,
 } from "./warranty-claim";
-import { WarrantyClaimAlreadyOpenError } from "./warranty-claim";
+import {
+  GuaranteeAmountError,
+  WarrantyClaimAlreadyOpenError,
+} from "./warranty-claim";
 
 /**
  * WarrantyClaimStore 契约用例：同一套用例分别跑 InMemoryWarrantyClaimStore
@@ -188,6 +192,77 @@ export function warrantyClaimStoreContract(
 
       expect((await store.get(saved.id))?.status).toBe("open");
       expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("transitionWithEntries 带 cap（#421）：同一 Job 两张 Claim 累计超过 limit 时抛 GuaranteeAmountError，状态与账本都不动；剩余额度内成功", async () => {
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const cap: GuaranteeCap = {
+        jobId: "job-assignment-1",
+        limit: 10_000,
+      };
+      const payoutOf = (claimId: string, amount: number): NewLedgerEntry[] => [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: cap.jobId,
+          memo: `Guarantee ${claimId}`,
+        },
+        {
+          at: RAISED_AT,
+          from: "RECOVERY:worker-1",
+          to: "GUARANTEE",
+          amount,
+          jobId: cap.jobId,
+          memo: `Recovery ${claimId}`,
+        },
+      ];
+
+      // 第一张赔 60.00
+      const guaranteed = await store.transitionWithEntries(
+        first.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        payoutOf(first.id, 6_000),
+        cap,
+      );
+      expect(guaranteed?.status).toBe("guaranteed");
+
+      // guaranteed 不算未结：同一 Assignment 可以再开第二张
+      const second = await store.insert(newClaim("assignment-1"));
+      await store.transition(second.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+
+      // 剩余额度 40.00：赔 50.00 超过累计上限，抛错且不留任何写入
+      const before = await handle.ledger();
+      await expect(
+        store.transitionWithEntries(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          payoutOf(second.id, 5_000),
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect((await store.get(second.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(before);
+
+      // 剩余额度内成功：恰好用满上限
+      const secondGuaranteed = await store.transitionWithEntries(
+        second.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        payoutOf(second.id, 4_000),
+        cap,
+      );
+      expect(secondGuaranteed?.status).toBe("guaranteed");
     });
 
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {

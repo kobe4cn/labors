@@ -1,10 +1,13 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import {
   OPEN_WARRANTY_CLAIM_STATUSES,
+  GuaranteeAmountError,
   WarrantyClaimAlreadyOpenError,
+  guaranteePaidForJob,
+  type GuaranteeCap,
   type NewWarrantyClaim,
   type WarrantyClaim,
   type WarrantyClaimStatus,
@@ -152,12 +155,51 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     expected: readonly WarrantyClaimStatus[],
     update: WarrantyClaimUpdate,
     entries: readonly NewLedgerEntry[],
+    cap?: GuaranteeCap,
   ): Promise<WarrantyClaim | undefined> {
     if (!isPlausibleId(id) || expected.length === 0) return undefined;
     // Claim 状态与账本条目在同一个数据库事务里落库（安全与部署约定：
     // 不能状态变了账没记）。并发下第二个事务的 UPDATE 被行锁挡住，放行
     // 后重新判前置条件得 0 行，直接返回 undefined，不会重复记账。
     return this.db.transaction(async (tx) => {
+      if (cap !== undefined) {
+        // 同一 Job 的累计上限（#421）要防「两张 Claim 并发各赔一次」：
+        // 先锁 Claim 对应的 Assignment 行（job_id unique，锁 Assignment
+        // 等于锁 Job），同一 Job 的并发赔付在这里排队；拿到锁后 sum 读到
+        // 的是先提交事务已落的账（READ COMMITTED 每条语句取新快照），
+        // 合计不会超上限。不能反过来用 jobId 锁 jobs 行：契约种子没有
+        // 那一行，且账本按 Claim 的 jobId 过滤（与写账一致）。
+        const claimRows = await tx
+          .select({ assignmentId: schema.warrantyClaims.assignmentId })
+          .from(schema.warrantyClaims)
+          .where(eq(schema.warrantyClaims.id, id));
+        if (claimRows[0] === undefined) return undefined;
+        await tx
+          .select({ id: schema.assignments.id })
+          .from(schema.assignments)
+          .where(eq(schema.assignments.id, claimRows[0].assignmentId))
+          .for("update");
+        // 过滤条件与 guaranteePaidForJob 同一份（GUARANTEE →
+        // REQUESTER:*；#332 平台出资落地后两边一起改）。
+        const sumRows = await tx
+          .select({
+            total: sql<string>`coalesce(sum(${schema.ledgerEntries.amount}), 0)`,
+          })
+          .from(schema.ledgerEntries)
+          .where(
+            and(
+              eq(schema.ledgerEntries.fromAccount, "GUARANTEE"),
+              like(schema.ledgerEntries.toAccount, "REQUESTER:%"),
+              eq(schema.ledgerEntries.jobId, cap.jobId),
+            ),
+          );
+        const paidSoFar = Number(sumRows[0]?.total ?? 0);
+        if (paidSoFar + guaranteePaidForJob(entries, cap.jobId) > cap.limit) {
+          throw new GuaranteeAmountError(
+            `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
+          );
+        }
+      }
       const rows = await tx
         .update(schema.warrantyClaims)
         .set(columnsOf(update))

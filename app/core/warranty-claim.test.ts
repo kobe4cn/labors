@@ -17,6 +17,7 @@ import {
   addWorkingDays,
   createWarrantyClaims,
   GuaranteeAmountError,
+  guaranteePaidForJob,
   InMemoryWarrantyClaimStore,
   validateClaimDescription,
   WarrantyClaimAccessError,
@@ -644,6 +645,49 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
 
     expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("写账失败在第二条（failNextLedgerAppend(1)）：第一条也没落账，状态回滚为 refused（#421）", async () => {
+    const ctx = await refusedClaim();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    // 放行第一条（Guarantee 赔付），第二条（Recovery）抛错：内存实现要像
+    // PG 事务一样，不留部分写入
+    ctx.repo.failNextLedgerAppend(1);
+
+    await expect(
+      ctx.claims.guarantee("operator-1", ctx.raised.id, AMOUNT),
+    ).rejects.toThrow(/ledger append failed/);
+
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("同一 Job 两张 Claim：第二次超过剩余额度被拒且账本不变，剩余额度内成功（#421）", async () => {
+    const ctx = await refusedClaim();
+    // 第一张赔 60.00（上限 10_000 = Job 价格），同一 Job 剩余额度 40.00
+    await ctx.claims.guarantee("operator-1", ctx.raised.id, "60.00");
+
+    // guaranteed 不算未结：同一 Assignment 可以再开第二张
+    const second = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await ctx.claims.refuse("w1", second.id);
+
+    // 50.00 超过剩余额度（40.00）：拒绝且不留任何写入
+    const ledgerAfterFirst = await ctx.repo.listLedgerEntries();
+    await expect(
+      ctx.claims.guarantee("operator-1", second.id, "50.00"),
+    ).rejects.toThrow(GuaranteeAmountError);
+    expect((await ctx.store.get(second.id))?.status).toBe("refused");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterFirst);
+
+    // 恰好用完剩余额度：成功，该 Job 的 Guarantee 赔付合计 == 上限
+    const guaranteed = await ctx.claims.guarantee("operator-1", second.id, "40.00");
+    expect(guaranteed.status).toBe("guaranteed");
+    expect(
+      guaranteePaidForJob(await ctx.repo.listLedgerEntries(), ctx.raised.jobId),
+    ).toBe(CAP);
   });
 });
 
