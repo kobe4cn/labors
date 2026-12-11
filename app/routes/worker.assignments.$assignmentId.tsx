@@ -113,6 +113,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (job === undefined) {
     throw data(null, { status: 404 });
   }
+  // 地址（#577）：Acceptance 之前、Dispute 未结案时 getJobContact 给全
+  // 四字段；之后（或不是本单 Worker）返回 undefined，退回 Job 视图里
+  // 对所有人可见的 suburb / city（JOB_FIELD_ACCESS 的 public 字段）。
+  // 电话任何时候都不下发（#577 用户决定）：不展开 contact 对象、不取
+  // contact.phone，字段逐个写。
+  const contact = await commands.getJobContact(assignment.jobId);
+  const address = {
+    street: contact?.street ?? null,
+    suburb: contact?.suburb ?? job.addressSuburb ?? null,
+    city: contact?.city ?? job.addressCity ?? null,
+    postcode: contact?.postcode ?? null,
+  };
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // Timeline 同样：纯函数在服务端算好 5 个节点并把时间格式化成串——
   // loader 只下发 { label, time?, state }，不下发 assignment / evidence /
@@ -160,6 +172,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           },
     warrantyEndDate,
     pendingVariation,
+    address,
   };
 }
 
@@ -492,9 +505,19 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhotos, evidence, pendingVariation } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhotos, evidence, pendingVariation, address } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
+  // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
+  // 四个字段都没有，地址卡片整块不渲染。
+  const addressLine = [
+    address.street,
+    address.suburb,
+    address.city,
+    address.postcode,
+  ]
+    .filter((part) => part !== null && part !== "")
+    .join(", ");
   // action 的 fieldErrors 是 evidence / variation 两套表单错误的联合（键
   // 不重叠：photo/note/location vs variationAmount/variationNote）：逐键用
   // in 判存在再取值（键存在性检查，联合类型收窄），运行时语义同直接访问。
@@ -575,6 +598,16 @@ export default function WorkerAssignmentPage() {
           </span>
         </p>
       </Card>
+      {/* 地址（#577）：Acceptance 之前、Dispute 未结案时是完整地址，
+          之后只剩 suburb 和 city；四个字段都没有时整块不渲染。 */}
+      {addressLine !== "" && (
+        <Card>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.address")}
+            <span className="ml-2 text-foreground">{addressLine}</span>
+          </p>
+        </Card>
+      )}
       {/* 质保到期日（#329）：Acceptance 之后才有；没有质保（快照 N = 0 /
           旧 Job 没有快照）时 loader 下发 null，整块不渲染。 */}
       {warrantyEndDate !== null && (
