@@ -64,6 +64,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.intent": "未知的表单提交。",
   // Acceptance 之后显示质保到期日（#329）
   "worker.assignment.warrantyEndsAt": "质保到期日",
+  // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
+  "worker.assignment.address": "地址",
   // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准（术语不译，同 Tier）
   "worker.assignment.variation.title": "提出 Variation",
   "worker.assignment.variation.amountLabel": "追加金额（NZD）",

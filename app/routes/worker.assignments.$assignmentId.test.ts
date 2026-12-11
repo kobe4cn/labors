@@ -179,7 +179,7 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
       assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
     )) as { title: string };
 
-    // 接线不改页面输出：详情照常（本路由不下发地址字段）。
+    // 接线不改页面输出：详情照常（地址按 #577 规则单独下发）。
     expect(spy).toHaveBeenCalledTimes(1);
     expect(result.title).toBe("Garden tidy-up");
     spy.mockRestore();
@@ -365,6 +365,239 @@ describe("/worker/assignments/:assignmentId loader：质保到期日（#329）",
 
     expect(result.status).toBe("grabbed");
     expect(result.warrantyEndDate).toBe(null);
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：地址与电话（#577）", () => {
+  /** requester-1 的电话（seedWorkerRouteUsers）：任何状态、任何角色的
+   * 响应里都不该出现——Worker 任何时候都看不到 requester 电话。 */
+  const REQUESTER_PHONE = "+64210000001";
+  /** seedOpenJob 的完整地址四字段（street / postcode 是受限字段）。 */
+  const STREET = "12 Main Street";
+  const POSTCODE = "1060";
+
+  /** loader 下发的 address 形状（宽串写起来短）。 */
+  type AddressData = {
+    street: string | null;
+    suburb: string | null;
+    city: string | null;
+    postcode: string | null;
+  };
+
+  /**
+   * 把一张已抢的单推进到 disputed（造数步骤照 app/auth/commands.test.ts
+   * 的 disputedWithAddress）：grab → checkIn → 完工凭证 → 打回 → Worker
+   * 提起 Dispute。返回 disputed 的 Assignment。
+   */
+  async function seedDisputedAssignment(marketplace: Marketplace) {
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: [new Uint8Array([1]), new Uint8Array([2])],
+      note: { text: "All done.", lang: "en" },
+    });
+    await marketplace.reject("requester-1", grabbed.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    return marketplace.raiseDispute("worker-1", grabbed.id);
+  }
+
+  it("grabbed：本单 Worker 拿到完整地址（街道、suburb、city、postcode），响应里没有 requester 电话", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { address: AddressData };
+
+    expect(result.address).toEqual({
+      street: STREET,
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: POSTCODE,
+    });
+    expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
+  });
+
+  it("accepted：只剩 suburb 和 city，没有街道、postcode、电话", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { address: AddressData };
+
+    expect(result.address).toEqual({
+      street: null,
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: null,
+    });
+    expect(JSON.stringify(result)).not.toContain(STREET);
+    expect(JSON.stringify(result)).not.toContain(POSTCODE);
+    expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
+  });
+
+  it("别的 Worker：页面和 .data 都是 404，响应里没有街道和电话特征串", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${assignment.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: assignment.id },
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      expect(JSON.stringify(caught)).not.toContain(STREET);
+      expect(JSON.stringify(caught)).not.toContain(POSTCODE);
+      expect(JSON.stringify(caught)).not.toContain(REQUESTER_PHONE);
+    }
+  });
+
+  it("Requester / Operator：页面和 .data 都是 403，响应里没有街道和电话特征串", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+
+    for (const userId of ["requester-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      for (const suffix of ["", ".data"]) {
+        const args = {
+          request: new Request(
+            `http://x/worker/assignments/${assignment.id}${suffix}`,
+            { headers: { Cookie: cookie } },
+          ),
+          params: { assignmentId: assignment.id },
+          context: {},
+        } as Route.LoaderArgs;
+
+        const caught = await catchThrown(() => loader(args));
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        expect(JSON.stringify(caught)).not.toContain(STREET);
+        expect(JSON.stringify(caught)).not.toContain(POSTCODE);
+        expect(JSON.stringify(caught)).not.toContain(REQUESTER_PHONE);
+      }
+    }
+  });
+
+  it("Dispute 进行中：本单 Worker 仍拿到完整地址，没有电话", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { status: string; address: AddressData };
+
+    // Assignment 停在 disputed（#426：结案也不改状态）。
+    expect(result.status).toBe("disputed");
+    expect(result.address).toEqual({
+      street: STREET,
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: POSTCODE,
+    });
+    expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
+  });
+
+  it("Dispute 经财务确认结案后：只剩 suburb 和 city，没有电话", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    // 结案用 core 门面直接造（现在没有 Operator 的 Dispute 页面）：
+    // disputes 单例与 marketplace 共用 repo / clock（worker-routes.ts），
+    // operator-1 是 finance。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { status: string; address: AddressData };
+
+    // Assignment 状态仍停在 disputed，裁剪以 Dispute 记录为准（#426）。
+    expect(result.status).toBe("disputed");
+    expect(result.address).toEqual({
+      street: null,
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: null,
+    });
+    expect(JSON.stringify(result)).not.toContain(STREET);
+    expect(JSON.stringify(result)).not.toContain(POSTCODE);
+    expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：地址卡片（#577）", () => {
+  it("有地址时：显示标题和拼接后的完整地址", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+
+    expect(html).toContain("Address");
+    expect(html).toContain("12 Main Street, Mt Wellington, Auckland, 1060");
+  });
+
+  it("地址四字段全空（已 Acceptance / 结案后郊区也缺）：不渲染地址卡片", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      address: { street: null, suburb: null, city: null, postcode: null },
+    });
+
+    expect(html).not.toContain("Address");
+  });
+
+  it("只剩 suburb 和 city（Acceptance 之后）：显示 suburb、city，不显示街道", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "accepted",
+      lang: "en",
+      address: {
+        street: null,
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: null,
+      },
+    });
+
+    expect(html).toContain("Address");
+    expect(html).toContain("Mt Wellington, Auckland");
+    expect(html).not.toContain("12 Main Street");
   });
 });
 
@@ -1189,6 +1422,12 @@ function renderPage(
     status: string;
     lang: "en" | "zh-CN";
     pendingVariation?: { amount: string; note: string } | null;
+    address?: {
+      street: string | null;
+      suburb: string | null;
+      city: string | null;
+      postcode: string | null;
+    };
     actionData?: unknown;
   },
 ): string {
@@ -1214,6 +1453,9 @@ function renderPage(
             beforePhotos: [],
             evidence: null,
             pendingVariation: hydration.pendingVariation ?? null,
+            address:
+              hydration.address ??
+              { street: null, suburb: null, city: null, postcode: null },
           },
         },
         actionData: { page: hydration.actionData },

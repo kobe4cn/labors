@@ -133,6 +133,29 @@ export default {
   // Completion evidence types per category (#8 decision)
   "operator.evidence.pickup-delivery": "Pickup + delivery photos",
   "operator.evidence.before-after": "Before / after photos",
+  // Tier rules page (#603, Rating/Tier 6a/11): the form parses in
+  // app/operator/tier-form.ts; the page and route land with the next
+  // sub-ticket, so only the copy is added here. navLink is for #485
+  // (Operator shell navigation).
+  "operator.tiers.metaTitle": "Tier rules · Labors",
+  "operator.tiers.title": "Tier rules",
+  "operator.tiers.description":
+    "Sets the promotion thresholds and the concurrent Assignment limit for each Worker tier.",
+  "operator.tiers.navLink": "Tier rules",
+  "operator.tiers.tier.newcomer": "Newcomer",
+  "operator.tiers.tier.skilled": "Skilled",
+  "operator.tiers.tier.senior": "Senior",
+  "operator.tiers.tier.certified": "Certified",
+  "operator.tiers.column.minCompletedJobs": "Min. completed Jobs",
+  "operator.tiers.column.minAverageRating": "Min. average rating",
+  "operator.tiers.column.requiresCredential": "Credential required",
+  "operator.tiers.column.maxConcurrentAssignments": "Max. concurrent Assignments",
+  "operator.tiers.field.minAverageRatingHelp":
+    "Leave blank if this tier does not look at the average rating.",
+  "operator.tiers.error.invalid": "Enter a valid value.",
+  "operator.tiers.error.outOfRange": "This value is outside the allowed range.",
+  "operator.tiers.error.notMonotonic":
+    "A higher tier must not set a lower threshold than the tier below.",
   // Payout page 1/3 (#374): stat cards, history table and the finance gate;
   // the per-batch drawer comes in a later ticket. 2/3 (#375) adds the run
   // button, confirm dialog and the gateway-unavailable notice.
