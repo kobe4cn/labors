@@ -771,6 +771,162 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
   });
 });
 
+// #382：地址四字段。表单层的逐类恶意输入断言在
+// app/requester/publish-form.test.ts；这里测 action 的契约：非法地址
+// 400 落到对应字段并回显（不扣款、不建单、不记账）、成功发布的 Job 存
+// trim 后的地址、确认步骤按 suburb 中心点查表下发 outOfArea。
+describe("/requester/jobs/new action：地址四字段（#382）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("发布成功：Job 的四个地址字段是 trim 后的输入", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("addressStreet", "  1 Main St  ");
+    form.set("addressSuburb", "Ōtāhuhu");
+    form.set("addressCity", "  Auckland  ");
+    form.set("addressPostcode", "1062");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressStreet).toBe("1 Main St");
+    expect(job?.addressSuburb).toBe("Ōtāhuhu");
+    expect(job?.addressCity).toBe("Auckland");
+    expect(job?.addressPostcode).toBe("1062");
+  });
+
+  it.each([
+    { label: "street 为空串", field: "addressStreet", value: "", code: "required" },
+    {
+      label: "street 201 字符（超上限 1）",
+      field: "addressStreet",
+      value: "a".repeat(201),
+      code: "tooLong",
+    },
+    {
+      label: "street 含 NUL",
+      field: "addressStreet",
+      value: "1 Main\u0000St",
+      code: "invalidCharacters",
+    },
+    { label: "suburb 为空串", field: "addressSuburb", value: "", code: "required" },
+    { label: "city 为空串", field: "addressCity", value: "", code: "required" },
+    {
+      label: "postcode 为空串",
+      field: "addressPostcode",
+      value: "",
+      code: "required",
+    },
+    {
+      label: "postcode 12a4（非 4 位数字）",
+      field: "addressPostcode",
+      value: "12a4",
+      code: "invalidPostcode",
+    },
+    {
+      label: "postcode 全角数字 １０６２",
+      field: "addressPostcode",
+      value: "１０６２",
+      code: "invalidPostcode",
+    },
+    {
+      label: "street 是 File（非字符串字段值）",
+      field: "addressStreet",
+      value: new File(["x"], "oops.txt"),
+      code: "required",
+    },
+  ])(
+    "$label：400 errors.$field = $code、输入回填到对应字段，不扣款、不建单、不记账",
+    async ({ field, value, code }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.set(field, value);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          errors: Record<string, string>;
+          values: Record<string, string>;
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({ [field]: code });
+      // 回显：非字符串（File）统一按空串（readPublishFormValues）。
+      expect(result.data.values[field]).toBe(
+        value instanceof File ? "" : value,
+      );
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  // 验收标准 3：确认步骤按 suburb 中心点查表（lookupSuburb 的归一化去
+  // 长音 / 大小写是它自己的事，app/core/nz-suburbs.test.ts）下发
+  // outOfArea；查不到只提示、不拦发布（#382 的决定，ADR 0009）。
+  it.each([
+    {
+      label: "查得到（Ōtāhuhu / Auckland）",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      outOfArea: false,
+    },
+    {
+      label: "去长音后查得到（Otahuhu / Auckland）",
+      suburb: "Otahuhu",
+      city: "Auckland",
+      outOfArea: false,
+    },
+    {
+      label: "查不到（Nowhere / Auckland）",
+      suburb: "Nowhere",
+      city: "Auckland",
+      outOfArea: true,
+    },
+  ])(
+    "intent=review suburb $label：确认步骤返回 outOfArea: $outOfArea，不扣款、不建单、不记账",
+    async ({ suburb, city, outOfArea }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.delete("intent");
+      form.set("intent", "review");
+      form.set("addressSuburb", suburb);
+      form.set("addressCity", city);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: { review: Record<string, string>; outOfArea: boolean };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.outOfArea).toBe(outOfArea);
+      expect(result.data.review.addressSuburb).toBe(suburb);
+      expect(result.data.review.addressCity).toBe(city);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+});
+
 describe("/requester/jobs/new loader", () => {
   function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
     return {

@@ -28,6 +28,12 @@ export default {
   "requester.postJob.field.date.help": "Times are in New Zealand local time.",
   "requester.postJob.field.start": "Start time",
   "requester.postJob.field.end": "End time",
+  // 地址四字段（#382）：street / suburb / city / postcode，发布后 Worker
+  // 按 suburb 中心点判可见性（ADR 0009）。
+  "requester.postJob.field.addressStreet": "Street address",
+  "requester.postJob.field.addressSuburb": "Suburb",
+  "requester.postJob.field.addressCity": "City",
+  "requester.postJob.field.addressPostcode": "Postcode",
   "requester.postJob.submit": "Confirm and pay",
   "requester.postJob.testPayment.title": "Test payment",
   "requester.postJob.testPayment.body":
@@ -72,6 +78,11 @@ export default {
   "requester.postJob.review.belowTitle": "Price below the suggested range",
   "requester.postJob.review.publish": "Post at this price",
   "requester.postJob.review.edit": "Change price",
+  // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
+  "requester.postJob.review.outOfAreaTitle":
+    "This address may be outside the matching area",
+  "requester.postJob.review.outOfAreaBody":
+    "Workers may not be able to see this job.",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",

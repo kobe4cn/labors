@@ -370,4 +370,78 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     // 「返回修改价格」不受支付开关影响。
     expect(html).toContain("Change price");
   });
+
+  // #382 验收标准 3：suburb 查不到中心点时确认步骤显示「Worker 可能
+  // 看不到」提示，发布按钮照常可点（只提示、不拦发布）。
+  it("outOfArea: true：显示不在可匹配范围的提示，发布按钮照常出现", () => {
+    const html = renderNewJob(true, "en", { review, outOfArea: true });
+
+    expect(html).toContain("This address may be outside the matching area");
+    expect(html).toContain("Workers may not be able to see this job");
+    expect(html).toContain("Post at this price");
+    expect(html).toContain("Change price");
+  });
+
+  it("outOfArea: false 或缺省：没有提示", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    expect(html).not.toContain(
+      "This address may be outside the matching area",
+    );
+    expect(html).not.toContain("Workers may not be able to see this job");
+  });
+
+  it("zh-CN：outOfArea 提示是「该地址不在可匹配范围内」", () => {
+    const html = renderNewJob(true, "zh-CN", { review, outOfArea: true });
+
+    expect(html).toContain("该地址不在可匹配范围内");
+    expect(html).toContain("Worker 可能看不到这一单");
+  });
+});
+
+// #382 验收标准 2：地址字段渲染成表单输入，400 的 values 回显到对应
+// 字段、错误提示落在字段下（错误码 → 文案的映射走组件的 errorText）。
+describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
+  it("渲染四个地址输入框（name 与 maxLength）", () => {
+    const html = renderNewJob(true);
+
+    expect(html).toContain('name="addressStreet"');
+    expect(html).toContain('name="addressSuburb"');
+    expect(html).toContain('name="addressCity"');
+    expect(html).toContain('name="addressPostcode"');
+    // maxLength 只是体验提示（street / suburb / city 与 core 共用同一
+    // 上限；postcode 输入收 4 位）；属性输出顺序由 React 决定，不写死顺序。
+    const inputTag = (name: string): string =>
+      html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? "";
+    expect(inputTag("addressStreet")).toContain('maxLength="200"');
+    expect(inputTag("addressSuburb")).toContain('maxLength="200"');
+    expect(inputTag("addressCity")).toContain('maxLength="200"');
+    expect(inputTag("addressPostcode")).toContain('maxLength="4"');
+  });
+
+  it("400 回填：地址值回显到对应字段，invalidPostcode 错误落在 postcode 字段下", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { addressPostcode: "invalidPostcode" },
+      values: {
+        addressStreet: "  1 Main St  ",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "12a4",
+      },
+    });
+
+    // values 原样回显（trim 在服务端发布时才做）。
+    expect(html).toContain('value="  1 Main St  "');
+    expect(html).toContain('value="12a4"');
+    expect(html).toContain("Enter a valid 4-digit postcode");
+  });
+
+  it("zh-CN：postcode 格式错误显示中文文案", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: { addressPostcode: "invalidPostcode" },
+      values: { addressPostcode: "12a4" },
+    });
+
+    expect(html).toContain("请输入 4 位数字的邮编");
+  });
 });
