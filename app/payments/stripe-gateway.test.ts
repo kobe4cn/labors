@@ -72,4 +72,45 @@ describe.skipIf(!secretKey)("StripePaymentGateway（sandbox 契约）", () => {
     expect(raw.on_behalf_of ?? null).toBeNull();
     expect(raw.transfer_data ?? null).toBeNull();
   });
+
+  // 验收 3 的 Stripe 侧核对：契约只比 reference，这里用 SDK 读回来，
+  // 确认退的是入参的部分金额，且同一幂等键重放后 Stripe 上只有一笔退款
+  it("refund 按给定金额部分退款；同一幂等键重放后 Stripe 上只有一笔退款", async () => {
+    const gateway = createStripeGateway(secretKey!);
+    const jobId = `job-${crypto.randomUUID()}`;
+    const intent = await gateway.createPaymentIntent({
+      jobId,
+      amount: 5_000,
+    });
+    await stripe().paymentIntents.confirm(intent.id, {
+      payment_method: "pm_card_visa",
+    });
+
+    const key = `refund-${crypto.randomUUID()}`;
+    const first = await gateway.refund({
+      paymentIntentId: intent.id,
+      amount: 2_000,
+      idempotencyKey: key,
+    });
+    await gateway.refund({
+      paymentIntentId: intent.id,
+      amount: 2_000,
+      idempotencyKey: key,
+    });
+
+    const refund = await stripe().refunds.retrieve(first.reference);
+    expect(refund.amount).toBe(2_000);
+    expect(refund.payment_intent).toBe(intent.id);
+
+    const refunds = await stripe().refunds.list({ payment_intent: intent.id });
+    expect(refunds.data).toHaveLength(1);
+
+    const raw = await stripe().paymentIntents.retrieve(intent.id);
+    // 没 expand 时 latest_charge 是 charge id 字符串
+    if (typeof raw.latest_charge !== "string") {
+      throw new Error("succeeded 的 PaymentIntent 应有 latest_charge id");
+    }
+    const charge = await stripe().charges.retrieve(raw.latest_charge);
+    expect(charge.amount_refunded).toBe(2_000);
+  });
 });
