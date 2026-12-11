@@ -32,6 +32,7 @@ import type {
   SmsSender,
 } from "./ports";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
@@ -666,6 +667,98 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
     expect(await repo.listJobs()).toEqual([]);
     expect(getCategory).not.toHaveBeenCalled();
   });
+});
+
+describe("publishJob 的 requiredEquipment（#381）", () => {
+  /**
+   * 喂未校验的 requiredEquipment（#381 恶意输入用例集）：经
+   * { requiredEquipment?: unknown } 超类型视图原样写入（字段类型就是
+   * unknown，直传也能过编译；显式走视图和 withUntrustedCategoryId
+   * 同款，标明「未校验的外部输入直通 Core」）。
+   */
+  function withUntrustedEquipment(
+    input: PublishJobInput,
+    requiredEquipment: unknown,
+  ): PublishJobInput {
+    (input as { requiredEquipment?: unknown }).requiredEquipment =
+      requiredEquipment;
+    return input;
+  }
+
+  it('合法子集去重后按 EQUIPMENT_IDS 顺序保存：["van","car","car"] → ["car","van"]', async () => {
+    const { repo, marketplace } = await setup();
+
+    const job = await marketplace.publishJob(
+      withUntrustedEquipment({ ...publishInput("r1") }, [
+        "van",
+        "car",
+        "car",
+      ]),
+    );
+
+    expect(job.requiredEquipment).toEqual(["car", "van"]);
+    expect(await repo.getJob(job.id)).toMatchObject({
+      requiredEquipment: ["car", "van"],
+    });
+  });
+
+  it("不传或传 [] 时，Job 上没有 requiredEquipment 键", async () => {
+    const { marketplace } = await setup();
+
+    const absent = await marketplace.publishJob(publishInput("r1"));
+    expect("requiredEquipment" in absent).toBe(false);
+
+    const empty = await marketplace.publishJob(
+      withUntrustedEquipment({ ...publishInput("r1") }, []),
+    );
+    expect("requiredEquipment" in empty).toBe(false);
+  });
+
+  // nonStrings 里的 undefined 表示「没传 requiredEquipment」：是合法值
+  // （Job 上不带这个键，上面单独断言过），不在 equipmentInvalid 的
+  // it.each 里；其余值（含 null）整体传入时不是合法数组。
+  const nonStringCases = nonStrings.filter(
+    (testCase) => testCase.value !== undefined,
+  );
+
+  async function expectRejectedWithoutSideEffects(
+    requiredEquipment: unknown,
+  ) {
+    const { repo, payments, marketplace } = await setup();
+    const rejected = marketplace.publishJob(
+      withUntrustedEquipment({ ...publishInput("r1") }, requiredEquipment),
+    );
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "requiredEquipment",
+      code: "equipmentInvalid",
+    });
+
+    // 校验在 payments.charge 之前：不扣款、不写 Job、不记账。
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  }
+
+  // 非数组（含 null、对象、数字、Symbol）不能靠强转或静默丢弃放行。
+  it.each(nonStringCases)("$label：整体传入拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 数组里混进非字符串元素（含 Symbol，typeof 关卡拒绝、不进字符串模板）。
+  it.each(nonStringCases)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(["car", value]),
+  );
+
+  // 恶意字符串包成单元素数组：都不是 EQUIPMENT_IDS 里的已知值。
+  it.each(allMaliciousStrings)("$label：未知值拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  // 长度上限 8（#381 的 sandcastle:decided）：在遍历和去重之前判断，
+  // 全是合法值的 9 元素数组也拒。
+  it("长度 9 的数组（重复的合法值）：拒绝且无副作用", () =>
+    expectRejectedWithoutSideEffects(Array(9).fill("car")));
 });
 
 function assert(condition: boolean): asserts condition {

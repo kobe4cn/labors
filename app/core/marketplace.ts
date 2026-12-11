@@ -12,6 +12,11 @@ import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
 import { EvidenceRejectedError } from "./evidence-rejected";
 import { refundEntriesForJob } from "./job-refund";
+import {
+  EQUIPMENT_IDS,
+  isEquipmentId,
+  type EquipmentId,
+} from "./equipment";
 import { normalizeJobAddress } from "./job-address";
 import { safePhotoContentType } from "./photo-content-type";
 import { recoveryDeduction } from "./recovery";
@@ -41,17 +46,18 @@ import type {
  * 外部能力全部来自注入的 ports（ADR 0005）。
  */
 
-/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category），HTTP 层映射到字段旁展示。 */
+/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
   | "endNotAfterStart"
   | "categoryRequired"
-  | "categoryUnavailable";
+  | "categoryUnavailable"
+  | "equipmentInvalid";
 
 /**
  * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
- * #265 的 categoryUnavailable 不带用户输入原文）。
+ * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
  */
 const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   startInPast: "time window start must not be in the past",
@@ -59,6 +65,8 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   endNotAfterStart: "time window start must be before end",
   categoryRequired: "categoryId is required",
   categoryUnavailable: "category must be an existing active category",
+  equipmentInvalid:
+    "requiredEquipment must be an array of known equipment ids",
 };
 
 /**
@@ -68,11 +76,11 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
  * payments.charge 之前，不扣款、不建单）。
  */
 export class PublishJobRejectedError extends Error {
-  readonly field: "start" | "end" | "categoryId";
+  readonly field: "start" | "end" | "categoryId" | "requiredEquipment";
   readonly code: PublishJobRejectedCode;
 
   constructor(
-    field: "start" | "end" | "categoryId",
+    field: "start" | "end" | "categoryId" | "requiredEquipment",
     code: PublishJobRejectedCode,
   ) {
     super(PUBLISH_REJECT_MESSAGES[code]);
@@ -129,6 +137,12 @@ export interface PublishJobInput {
    * categoryRequired（表单层先挡成 required，这里兜底）。
    */
   categoryId: string;
+  /**
+   * 所需 Equipment（#381）：可选，EQUIPMENT_IDS 四项的子集，去重后按
+   * 固定顺序保存。字段是未校验的外部输入（HTTP 表单直通），由
+   * normalizeRequiredEquipment 在扣款前校验，非法即拒绝、不产生副作用。
+   */
+  requiredEquipment?: unknown;
 }
 
 export interface MarketplaceDeps {
@@ -300,6 +314,49 @@ async function loadCategorySnapshot(
     throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
   }
   return snapshotOf(category);
+}
+
+/**
+ * requiredEquipment 数组的长度上限（#381 的 sandcastle:decided）：
+ * 在遍历和去重之前判断——先挡掉巨型数组，同时给少量重复留余地
+ * （重复的值会在去重后合并）。
+ */
+const MAX_REQUIRED_EQUIPMENT = 8;
+
+/**
+ * 校验并规范化未受信任的 requiredEquipment（#381）：不传、undefined
+ * 或 [] 返回 undefined（Job 上不带这个键）；合法子集去重后按
+ * EQUIPMENT_IDS 的固定顺序返回——同一组 Equipment 不管输入怎么排都
+ * 存成同一个值。非数组（含 null）、含未知值、含非字符串元素、长度
+ * 超过上限，一律按同一个错误拒绝（#381 的 sandcastle:decided，不细
+ * 分），文案固定、不带输入原文（#265 同款约定）。
+ */
+function normalizeRequiredEquipment(
+  input: unknown,
+): EquipmentId[] | undefined {
+  if (input === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(input) || input.length > MAX_REQUIRED_EQUIPMENT) {
+    throw new PublishJobRejectedError(
+      "requiredEquipment",
+      "equipmentInvalid",
+    );
+  }
+  const unique = new Set<EquipmentId>();
+  for (const item of input) {
+    if (!isEquipmentId(item)) {
+      throw new PublishJobRejectedError(
+        "requiredEquipment",
+        "equipmentInvalid",
+      );
+    }
+    unique.add(item);
+  }
+  if (unique.size === 0) {
+    return undefined;
+  }
+  return EQUIPMENT_IDS.filter((id) => unique.has(id));
 }
 
 /** put 单张照片（#319）：对象形式先过 contentType 白名单再交给存储。 */
@@ -577,6 +634,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           ? undefined
           : normalizeJobAddress(input.address);
 
+      // requiredEquipment 同样在扣款前校验（#381）：非法时不产生副作用。
+      const requiredEquipment = normalizeRequiredEquipment(
+        input.requiredEquipment,
+      );
+
       await payments.charge(input.requesterId, price + fee);
 
       const job = await repo.saveJob({
@@ -600,6 +662,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
               addressCity: address.city,
               addressPostcode: address.postcode,
             }),
+        // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
+        ...(requiredEquipment === undefined
+          ? {}
+          : { requiredEquipment }),
       });
 
       await repo.appendLedgerEntry({

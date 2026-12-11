@@ -67,6 +67,9 @@ export default {
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
   "requester.postJob.error.categoryUnavailable":
     "Please choose an available category.",
+  // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
+  "requester.postJob.error.equipmentInvalid":
+    "Choose equipment from the list (car, ute, van or trailer).",
   // Price Guide 区间与偏低提示（#395）：t 不支持插值，金额与百分比在代码里
   // 拼在前后半句之间（写法同 acceptance.payPrefix）。
   "requester.postJob.priceGuide.rangePrefix": "Suggested price range: ",
