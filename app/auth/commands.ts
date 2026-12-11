@@ -11,7 +11,8 @@
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute / acceptWarrantyClaim / refuseWarrantyClaim /
-//   submitWarrantyRepair；operator → advanceToNow / submitDisputeVerdict
+//   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
+//   返修单上的新 Worker 提交）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
@@ -36,7 +37,8 @@
 //   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
 //   命令同样 403。
 // - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
-//   #458 assignWarrantyRepair）走第四个参数 warrantyClaims（服务端从
+//   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair）走
+//   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
@@ -89,6 +91,7 @@ import { OrganizationMemberExistsError } from "../core/ports";
 import type {
   WarrantyClaim,
   WarrantyClaims,
+  WarrantyRepair,
 } from "../core/warranty-claim";
 import type { RequesterJobRow } from "../requester/job-rows";
 
@@ -174,6 +177,12 @@ export interface Commands {
   refuseWarrantyClaim(claimId: string): Promise<WarrantyClaim>;
   /** Worker 提交返修：accepted → repairSubmitted（#356）。 */
   submitWarrantyRepair(claimId: string): Promise<WarrantyClaim>;
+  /**
+   * 被指派的新 Worker 提交另派返修（#459，4b）：返修单 assigned →
+   * submitted，Claim 保持 reassigned、等 Requester 确认。只有返修单上的
+   * 新 Worker 能调（原 Worker、别的 Worker 在 core 按 AccessError 拒）。
+   */
+  submitAssignedWarrantyRepair(claimId: string): Promise<WarrantyRepair>;
   /**
    * 财务 Operator（ADR 0006，#331 决定 1A）对 refused / timedOut 的
    * Claim 执行 Guarantee 退款：金额是「元」的十进制字符串，上限为
@@ -322,7 +331,7 @@ export function commandsFor(
     return organizations;
   }
 
-  /** WarrantyClaims 没接进门面时，Claim 的五个命令一律 403（#356）。 */
+  /** WarrantyClaims 没接进门面时，Claim 的命令一律 403（#356 起）。 */
   function denyIfNoWarrantyClaims(): WarrantyClaims {
     if (warrantyClaims === undefined) {
       throw data(null, { status: 403 });
@@ -455,6 +464,12 @@ export function commandsFor(
     async submitWarrantyRepair(claimId) {
       denyIfNot("worker");
       return denyIfNoWarrantyClaims().submitRepair(user.id, claimId);
+    },
+    async submitAssignedWarrantyRepair(claimId) {
+      // 只有返修单上的新 Worker 能调：被指派者判断在 core（AccessError，
+      // 不暴露 Claim / 返修单是否存在），这层只挡角色。
+      denyIfNot("worker");
+      return denyIfNoWarrantyClaims().submitAssignedRepair(user.id, claimId);
     },
     async guaranteeWarrantyClaim(claimId, amount) {
       // 财务专属（#331 决定 1A）：Guarantee 写账本、产生 Recovery，按
