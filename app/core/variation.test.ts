@@ -179,34 +179,39 @@ describe("variationServiceFee（#400 拆 1/2）", () => {
   });
 });
 
+const PROPOSED_AT = new Date("2026-12-08T10:00:00.000Z");
+
+/** 一条 Variation：终态的 respondedAt 取 proposedAt；默认 2_000、PROPOSED_AT。 */
+function variation(
+  status: "pending" | "approved" | "rejected",
+  { amount = 2_000, proposedAt = PROPOSED_AT }: {
+    amount?: number;
+    proposedAt?: Date;
+  } = {},
+) {
+  return {
+    amount,
+    status,
+    note: { text: VALID_NOTE, lang: "en" },
+    proposedAt,
+    ...(status === "pending" ? {} : { respondedAt: proposedAt }),
+  };
+}
+
+/** 只带响应 / 到期判定会读到的字段（status + variations）。 */
+function assignmentWith(variations: Assignment["variations"]): Assignment {
+  return { status: "checkedIn", variations } as Assignment;
+}
+
 describe("respondToLatestVariation（#400 拆 1/2）", () => {
-  const PROPOSED_AT = new Date("2026-12-08T10:00:00.000Z");
   const RESPONDED_AT = new Date("2026-12-08T11:30:00.000Z");
-
-  function variation(
-    status: "pending" | "approved" | "rejected",
-    amount = 2_000,
-  ) {
-    return {
-      amount,
-      status,
-      note: { text: VALID_NOTE, lang: "en" },
-      proposedAt: PROPOSED_AT,
-      ...(status === "pending" ? {} : { respondedAt: PROPOSED_AT }),
-    };
-  }
-
-  /** 只带响应路径会读到的字段（status + variations），同上面的口径。 */
-  function assignmentWith(variations: Assignment["variations"]): Assignment {
-    return { status: "checkedIn", variations } as Assignment;
-  }
 
   it.each(["approved", "rejected"] as const)(
     "最后一条 pending 改为 %s 并写 respondedAt：其余字段、之前的条目、条数与 Assignment 状态都不变，不改入参",
     (status) => {
       const assignment = assignmentWith([
-        variation("rejected", 1_000),
-        variation("pending", 2_500),
+        variation("rejected", { amount: 1_000 }),
+        variation("pending", { amount: 2_500 }),
       ]);
       const next = respondToLatestVariation(
         assignment,
@@ -217,7 +222,7 @@ describe("respondToLatestVariation（#400 拆 1/2）", () => {
       expect(next.status).toBe("checkedIn");
       expect(next.variations).toHaveLength(2);
       // 前一条原样保留
-      expect(next.variations[0]).toEqual(variation("rejected", 1_000));
+      expect(next.variations[0]).toEqual(variation("rejected", { amount: 1_000 }));
       expect(next.variations[1]).toEqual({
         amount: 2_500,
         status,
@@ -261,28 +266,9 @@ describe("respondToLatestVariation（#400 拆 1/2）", () => {
 });
 
 describe("isVariationExpired（#400 拆 2/2）", () => {
-  const PROPOSED_AT = new Date("2026-12-08T10:00:00.000Z");
   const DUE_AT = new Date(
     PROPOSED_AT.getTime() + VARIATION_RESPONSE_WINDOW_MS,
   );
-
-  function variation(
-    status: "pending" | "approved" | "rejected",
-    proposedAt = PROPOSED_AT,
-  ) {
-    return {
-      amount: 2_000,
-      status,
-      note: { text: VALID_NOTE, lang: "en" },
-      proposedAt,
-      ...(status === "pending" ? {} : { respondedAt: proposedAt }),
-    };
-  }
-
-  /** 只带到期判定会读到的字段（status + variations），同上面的口径。 */
-  function assignmentWith(variations: Assignment["variations"]): Assignment {
-    return { status: "checkedIn", variations } as Assignment;
-  }
 
   it("时限常量是 2 小时", () => {
     expect(VARIATION_RESPONSE_WINDOW_MS).toBe(2 * 3600_000);
@@ -331,10 +317,9 @@ describe("isVariationExpired（#400 拆 2/2）", () => {
   });
 
   it("多条 variations 时只看最后一条：早一条超时、最后一条未满 2 小时，仍不到期", () => {
-    const earlier = variation(
-      "approved",
-      new Date(PROPOSED_AT.getTime() - 24 * 3600_000),
-    );
+    const earlier = variation("approved", {
+      proposedAt: new Date(PROPOSED_AT.getTime() - 24 * 3600_000),
+    });
     const assignment = assignmentWith([earlier, variation("pending")]);
     // 只看最后一条：距提出差 1ms，未到期；若错误地取第一条（已超时
     // 24 小时）会误判为到期
