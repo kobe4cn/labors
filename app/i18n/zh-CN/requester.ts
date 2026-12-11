@@ -51,6 +51,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.error.endNotAfterStart": "结束时间必须晚于开始时间。",
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
   "requester.postJob.error.categoryUnavailable": "请选择一个可用的类别。",
+  // Price Guide 区间与偏低提示（#395）：金额与百分比在代码里拼在前后半句之间。
+  "requester.postJob.priceGuide.rangePrefix": "建议价格区间：",
+  "requester.postJob.priceGuide.belowPrefix": "这一价格比建议区间下限低 ",
+  "requester.postJob.priceGuide.belowSuffix": "%，仍可按此价格发布。",
+  // 发布确认步骤（#395）：汇总金额，价格偏低时二选一。
+  "requester.postJob.review.title": "确认发布",
+  "requester.postJob.review.belowTitle": "价格低于建议区间",
+  "requester.postJob.review.publish": "仍按此价发布",
+  "requester.postJob.review.edit": "返回修改价格",
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.backToList": "返回我的工单",

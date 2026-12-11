@@ -24,6 +24,7 @@ import type {
   SystemState,
   User,
   UserRole,
+  WorkerProfile,
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
@@ -63,6 +64,7 @@ type UserRow = typeof schema.users.$inferSelect;
 type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
+type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -268,6 +270,31 @@ function otpChallengeFromRow(row: OtpChallengeRow): OtpChallenge {
     expiresAt: row.expiresAt,
     attempts: row.attempts,
     lastSentAt: row.lastSentAt,
+  };
+}
+
+/** worker_profiles 行到 WorkerProfile：两个 jsonb 数组复制成新数组返回。 */
+function workerProfileFromRow(row: WorkerProfileRow): WorkerProfile {
+  return {
+    userId: row.userId,
+    homeSuburb: row.homeSuburb,
+    homeCity: row.homeCity,
+    radiusKm: row.radiusKm,
+    categoryIds: [...row.categoryIds],
+    equipment: [...row.equipment],
+  };
+}
+
+/** WorkerProfile 到 worker_profiles 行（workerProfileFromRow 的反向）。 */
+function workerProfileValues(profile: WorkerProfile) {
+  return {
+    userId: profile.userId,
+    homeSuburb: profile.homeSuburb,
+    homeCity: profile.homeCity,
+    radiusKm: profile.radiusKm,
+    categoryIds: profile.categoryIds,
+    equipment: profile.equipment,
+    updatedAt: new Date(),
   };
 }
 
@@ -869,6 +896,30 @@ export class PostgresRepository implements Repository {
           eq(schema.users.sessionVersion, expectedVersion),
         ),
       );
+  }
+
+  async getWorkerProfile(userId: string): Promise<WorkerProfile | undefined> {
+    // 同 getUser（#325）：路由 / 表单传来的 userId 先过形状检查。
+    if (!isPlausibleUserId(userId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerProfiles)
+      .where(eq(schema.workerProfiles.userId, userId));
+    return rows.length === 0 ? undefined : workerProfileFromRow(rows[0]);
+  }
+
+  async saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile> {
+    // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveSystemState）。
+    // updatedAt 是仓库写库时刻的审计列，不进领域对象。
+    const rows = await this.db
+      .insert(schema.workerProfiles)
+      .values(workerProfileValues(profile))
+      .onConflictDoUpdate({
+        target: schema.workerProfiles.userId,
+        set: workerProfileValues(profile),
+      })
+      .returning();
+    return workerProfileFromRow(rows[0]);
   }
 
   async saveOtpChallenge(

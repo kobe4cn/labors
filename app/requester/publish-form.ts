@@ -12,14 +12,18 @@ import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import { parseFreeText, parseStrictText } from "../form-text";
 
-export type PublishField =
-  | "title"
-  | "description"
-  | "price"
-  | "date"
-  | "start"
-  | "end"
-  | "categoryId";
+/** 发布表单的全部字段（#395 起确认步骤的 hidden 字段与回填共用这一份顺序）。 */
+export const PUBLISH_FIELDS = [
+  "title",
+  "description",
+  "price",
+  "date",
+  "start",
+  "end",
+  "categoryId",
+] as const;
+
+export type PublishField = (typeof PUBLISH_FIELDS)[number];
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
@@ -96,11 +100,9 @@ export function readPublishFormValues(
     end: "",
     categoryId: "",
   };
-  for (const name of Object.keys(values) as PublishField[]) {
+  for (const name of PUBLISH_FIELDS) {
     const raw = form.get(name);
-    if (typeof raw === "string") {
-      values[name] = raw;
-    }
+    values[name] = typeof raw === "string" ? raw : "";
   }
   return values;
 }
