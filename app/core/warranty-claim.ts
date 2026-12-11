@@ -169,6 +169,28 @@ export interface WarrantyClaimStore {
   ): Promise<WarrantyClaim | undefined>;
   /** 该 Claim 的返修单（按指派顺序第一张）；没有时 undefined。 */
   getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined>;
+  /**
+   * 条件流转返修单（#459）：只有该 id 的返修单当前 status 是 assigned
+   * 才写入 `submitted` 与 submittedAt、返回新值；已被并发推进或 id 不
+   * 存在时返回 undefined，什么都不写。
+   */
+  submitRepair(repairId: string, at: Date): Promise<WarrantyRepair | undefined>;
+  /**
+   * 条件关闭 Claim + 完成返修单 + 追加账本条目是一个原子操作（#459）：
+   * 只有该 id 的 Claim 当前 status 是 reassigned、且其返修单当前是
+   * submitted 才写入——Claim 应用 claimUpdate（reassigned → closed）、
+   * 返修单变 completed 并写 completedAt（取 claimUpdate.closedAt，同一
+   * 确认时刻）——并逐条插入 entries、返回 Claim 新值；任一前置不满足
+   * 或 id 不存在时返回 undefined，什么都不写。返修费两条账（平台出资
+   * PAYABLE + 原 Worker Recovery）与状态流转必须在同一次写入里完成
+   * （安全与部署约定；#332 决定 3A）。不做 cap 检查：额度在指派时已
+   * 占住（activeRepairFeesForJob），这里再查会把返修费算两次而误拒。
+   */
+  completeRepair(
+    claimId: string,
+    claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
+    entries: readonly NewLedgerEntry[],
+  ): Promise<WarrantyClaim | undefined>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /** 按状态列出 Claim，按插入顺序返回。 */
@@ -362,6 +384,68 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   async getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined> {
     const found = this.repairs.find((repair) => repair.claimId === claimId);
     return found === undefined ? undefined : copyRepair(found);
+  }
+
+  async submitRepair(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    const found = this.repairs.find((repair) => repair.id === repairId);
+    if (found === undefined || found.status !== "assigned") {
+      return undefined;
+    }
+    found.status = "submitted";
+    found.submittedAt = new Date(at);
+    return copyRepair(found);
+  }
+
+  async completeRepair(
+    claimId: string,
+    claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
+    entries: readonly NewLedgerEntry[],
+  ): Promise<WarrantyClaim | undefined> {
+    if (this.ledger === undefined) {
+      throw new Error(
+        "completeRepair requires a ledger repository in the constructor",
+      );
+    }
+    // 检查与写入之间不能有 await（写法同 transitionWithEntries）：找到
+    // reassigned 的 Claim 与其 submitted 返修单后，改状态直到
+    // appendLedgerEntries 之间没有交错点；写账失败时把两边的可写列
+    // 一起改回（对应 PG 适配器的同一事务回滚）。
+    const found = this.claims.find((claim) => claim.id === claimId);
+    if (found === undefined || found.status !== "reassigned") {
+      return undefined;
+    }
+    const repair = this.repairs.find((candidate) => candidate.claimId === claimId);
+    if (repair === undefined || repair.status !== "submitted") {
+      return undefined;
+    }
+    const previousClaim = {
+      status: found.status,
+      respondedAt: found.respondedAt,
+      repairSubmittedAt: found.repairSubmittedAt,
+      closedAt: found.closedAt,
+    };
+    const previousRepair = {
+      status: repair.status,
+      completedAt: repair.completedAt,
+    };
+    this.applyUpdate(found, claimUpdate);
+    repair.status = "completed";
+    repair.completedAt = new Date(claimUpdate.closedAt);
+    try {
+      await this.ledger.appendLedgerEntries(entries);
+    } catch (error) {
+      found.status = previousClaim.status;
+      found.respondedAt = previousClaim.respondedAt;
+      found.repairSubmittedAt = previousClaim.repairSubmittedAt;
+      found.closedAt = previousClaim.closedAt;
+      repair.status = previousRepair.status;
+      repair.completedAt = previousRepair.completedAt;
+      throw error;
+    }
+    return copyClaim(found);
   }
 
   async findOpenByAssignment(
@@ -646,6 +730,16 @@ export interface WarrantyClaims {
   refuse(workerId: string, claimId: string): Promise<WarrantyClaim>;
   /** 原 Worker 提交返修：accepted → repairSubmitted。 */
   submitRepair(workerId: string, claimId: string): Promise<WarrantyClaim>;
+  /**
+   * 被指派的新 Worker 提交另派返修（#459，4b）：返修单 assigned →
+   * submitted，Claim 保持 reassigned、等 Requester 确认。只有返修单上的
+   * 新 Worker 能调（原 Worker、别的 Worker 都按 AccessError 拒，不暴露
+   * Claim / 返修单是否存在）。
+   */
+  submitAssignedRepair(
+    workerId: string,
+    claimId: string,
+  ): Promise<WarrantyRepair>;
   /** Requester 确认返修完成：repairSubmitted → closed。 */
   confirm(requesterId: string, claimId: string): Promise<WarrantyClaim>;
   /**
@@ -786,6 +880,34 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         status: "repairSubmitted",
         repairSubmittedAt: clock.now(),
       });
+    },
+
+    async submitAssignedRepair(workerId, claimId) {
+      const claim = await store.get(claimId);
+      const repair = await store.getRepairByClaim(claimId);
+      // 不是被指派者（原 Worker、别的 Worker）或 Claim / 返修单不存在，
+      // 一律同一个 AccessError：不向调用方暴露 id 是否存在。
+      if (
+        claim === undefined ||
+        repair === undefined ||
+        repair.workerId !== workerId
+      ) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      if (claim.status !== "reassigned" || repair.status !== "assigned") {
+        throw new WarrantyClaimStateError(
+          claimId,
+          `claim in status ${claim.status}, repair in status ${repair.status}`,
+        );
+      }
+      const submitted = await store.submitRepair(repair.id, clock.now());
+      if (submitted === undefined) {
+        throw new WarrantyClaimStateError(
+          claimId,
+          "repair no longer assigned (concurrently submitted)",
+        );
+      }
+      return submitted;
     },
 
     async confirm(requesterId, claimId) {

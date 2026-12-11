@@ -36,6 +36,18 @@ type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type WarrantyClaimRow = typeof schema.warrantyClaims.$inferSelect;
 type WarrantyRepairRow = typeof schema.warrantyRepairs.$inferSelect;
 
+/**
+ * completeRepair 事务内部的哨兵错误（#459）：返修单前置不满足时抛出以
+ * 触发回滚（Claim 的 UPDATE 已经写过，事务回调 return 只会提交它），
+ * 在方法出口转成 undefined 返回，不向调用方冒泡。
+ */
+class RepairPreconditionFailedError extends Error {
+  constructor() {
+    super("warranty repair precondition failed");
+    this.name = "RepairPreconditionFailedError";
+  }
+}
+
 function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
   // 可空时间列 NULL 表示没有该时间戳，读回时不带该键（对齐内存实现，
   // 写法同 postgres-repository.ts 的 checkedInAt）。
@@ -325,6 +337,90 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       .where(eq(schema.warrantyRepairs.claimId, claimId))
       .orderBy(schema.warrantyRepairs.seq);
     return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
+  }
+
+  async submitRepair(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    if (!isPlausibleId(repairId)) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyRepairs)
+      .set({ status: "submitted", submittedAt: at })
+      .where(
+        and(
+          eq(schema.warrantyRepairs.id, repairId),
+          // 前置状态条件防并发覆盖（写法同 Claim 的 transition）
+          eq(schema.warrantyRepairs.status, "assigned"),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
+  }
+
+  async completeRepair(
+    claimId: string,
+    claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
+    entries: readonly NewLedgerEntry[],
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(claimId)) return undefined;
+    // 照 assignRepair：Assignment 行**无条件**先锁。本方法不做 cap 检查，
+    // 但写入的 GUARANTEE → PAYABLE:* 出资账计入该 Job 的累计上限
+    //（guaranteeOccupiedForJob）：不锁的话并发 assignRepair / guarantee
+    // 在锁上排队不到本事务，会按旧的已赔合计放行而超上限。这把锁也让
+    // 并发确认只记一次账：第二个事务的 Claim 条件 UPDATE 等行锁放行后
+    // 重判前置（reassigned）得 0 行，返回 undefined。
+    //
+    // 返修单前置不满足时要抛哨兵错误回滚：事务回调里 return 只会提交
+    // 已写的语句（那时 Claim 已被改成 closed），不能像单条件 UPDATE 的
+    // 方法那样直接 return undefined。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const claimRows = await tx
+          .select({ assignmentId: schema.warrantyClaims.assignmentId })
+          .from(schema.warrantyClaims)
+          .where(eq(schema.warrantyClaims.id, claimId));
+        if (claimRows[0] === undefined) return undefined;
+        await tx
+          .select({ id: schema.assignments.id })
+          .from(schema.assignments)
+          .where(eq(schema.assignments.id, claimRows[0].assignmentId))
+          .for("update");
+        const claimUpdated = await tx
+          .update(schema.warrantyClaims)
+          .set(columnsOf(claimUpdate))
+          .where(
+            and(
+              eq(schema.warrantyClaims.id, claimId),
+              eq(schema.warrantyClaims.status, "reassigned"),
+            ),
+          )
+          .returning();
+        // 到这里为止本事务还没写过任何行，直接返回即可（无写入可回滚）
+        if (claimUpdated[0] === undefined) return undefined;
+        // 返修单 completedAt 取 claimUpdate.closedAt（同一确认时刻）
+        const repairUpdated = await tx
+          .update(schema.warrantyRepairs)
+          .set({ status: "completed", completedAt: claimUpdate.closedAt })
+          .where(
+            and(
+              eq(schema.warrantyRepairs.claimId, claimId),
+              eq(schema.warrantyRepairs.status, "submitted"),
+            ),
+          )
+          .returning();
+        if (repairUpdated[0] === undefined) {
+          throw new RepairPreconditionFailedError();
+        }
+        for (const entry of entries) {
+          await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+        }
+        return claimFromRow(claimUpdated[0]);
+      });
+    } catch (error) {
+      if (error instanceof RepairPreconditionFailedError) return undefined;
+      throw error;
+    }
   }
 
   async findOpenByAssignment(

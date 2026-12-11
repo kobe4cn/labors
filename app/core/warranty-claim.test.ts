@@ -968,6 +968,128 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
   });
 });
 
+describe("另派返修的提交与确认（#459）", () => {
+  const FEE = "80.00"; // 8_000 分
+  const FEE_CENTS = 8_000;
+
+  /** 已 accepted 的 ctx 再提出并拒绝一张 Claim（写法同 #458 describe）。 */
+  async function refusedClaim() {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await ctx.claims.refuse("w1", raised.id);
+    return { ...ctx, raised };
+  }
+
+  /**
+   * 被指派的另一名 Worker：core 的 setup 不建用户（w1 也不是 users 行），
+   * 先落一个 worker 角色的账号（写法同 #458 describe）。
+   */
+  async function seedAssignee(ctx: { repo: InMemoryRepository }, id = "w2") {
+    return ctx.repo.createUser({
+      id,
+      phone: "+64211234502",
+      role: "worker",
+    });
+  }
+
+  /** refused 的 Claim 已另派返修（#459 的公共起点）。 */
+  async function assignedRepairCtx(fee = FEE) {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      fee,
+    );
+    return { ...ctx, reassigned };
+  }
+
+  /** 记账前后余额差：不锁发布 / 验收已产生的条目（写法同 #331 describe）。 */
+  async function balancesOf(ctx: { repo: InMemoryRepository }) {
+    return balances(await ctx.repo.listLedgerEntries());
+  }
+
+  it("被指派的新 Worker 提交返修：返修单 assigned → submitted（submittedAt），Claim 保持 reassigned，不记账", async () => {
+    const ctx = await assignedRepairCtx();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    ctx.clock.advance(120_000);
+    const submitted = await ctx.claims.submitAssignedRepair(
+      "w2",
+      ctx.raised.id,
+    );
+
+    expect(submitted.status).toBe("submitted");
+    expect(submitted.submittedAt).toEqual(ctx.clock.now());
+    expect(submitted.workerId).toBe("w2");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toEqual(submitted);
+    // Claim 仍是 reassigned，等 Requester 确认才关闭
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("reassigned");
+    // 费用在 Requester 确认后才入账（#332 决定 3A）
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("只有返修单上的新 Worker 能提交：原 Worker、别的 Worker、没有返修单的 Claim 一律 WarrantyClaimAccessError，状态不变", async () => {
+    const ctx = await assignedRepairCtx();
+    // 原 Worker 与别的 Worker 都是真实存在的 worker 账号：只有这样
+    // 「不是被指派者」这条校验才会被走到，而不是被别的检查先挡掉。
+    await ctx.repo.createUser({
+      id: "w1",
+      phone: "+64211234501",
+      role: "worker",
+    });
+    await ctx.repo.createUser({
+      id: "w3",
+      phone: "+64211234504",
+      role: "worker",
+    });
+
+    // 原 Worker（Claim 存的 workerId，正是拒绝返修的那位）
+    await expect(
+      ctx.claims.submitAssignedRepair("w1", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    // 别的 Worker
+    await expect(
+      ctx.claims.submitAssignedRepair("w3", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    // 不存在的 Claim 同样 AccessError（不暴露 id 是否存在）
+    await expect(
+      ctx.claims.submitAssignedRepair("w2", "no-such-claim"),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    // Claim 还没指派返修（refused、没有返修单）
+    const unassigned = await refusedClaim();
+    await expect(
+      unassigned.claims.submitAssignedRepair("w2", unassigned.raised.id),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+
+    expect(
+      (await ctx.store.getRepairByClaim(ctx.raised.id))?.status,
+    ).toBe("assigned");
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("reassigned");
+    expect(
+      (await unassigned.store.get(unassigned.raised.id))?.status,
+    ).toBe("refused");
+  });
+
+  it("状态不允许：返修单已 submitted（重复提交）抛 WarrantyClaimStateError；原 Worker 走旧的 submitRepair 也被拒", async () => {
+    const ctx = await assignedRepairCtx();
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+
+    // 重复提交：返修单已不是 assigned
+    await expect(
+      ctx.claims.submitAssignedRepair("w2", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // 旧的 submitRepair 只认原 Worker + accepted，reassigned 一律拒
+    await expect(
+      ctx.claims.submitRepair("w1", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(
+      (await ctx.store.getRepairByClaim(ctx.raised.id))?.status,
+    ).toBe("submitted");
+  });
+});
+
 describe("addWorkingDays（NZ 工作日截止时刻）", () => {
   // 各用例的 NZ 墙钟时刻与偏移都用 node Intl 核对过（见文件头注释）。
   it("周二 21:00 NZDT 提出：跨一个周末，截止下周二 21:00 NZDT", () => {
