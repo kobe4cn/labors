@@ -15,6 +15,11 @@ import {
   InMemoryRepository,
 } from "../core/fakes";
 import {
+  createDisputes,
+  DisputeVerdictError,
+  InMemoryDisputeStore,
+} from "../core/dispute";
+import {
   createMarketplace,
   NothingToPayError,
   type Marketplace,
@@ -52,7 +57,22 @@ function setup() {
     repo,
     store: new InMemoryWarrantyClaimStore(repo),
   });
-  return { repo, clock, marketplace, payments, organizations, warrantyClaims };
+  // #424：第五个参数（Disputes）同样按用例决定传不传；confirm 要写
+  // 账本，store 同样传 repo（不传时 confirm 会抛错）。
+  const disputes = createDisputes({
+    clock,
+    repo,
+    store: new InMemoryDisputeStore(repo),
+  });
+  return {
+    repo,
+    clock,
+    marketplace,
+    payments,
+    organizations,
+    warrantyClaims,
+    disputes,
+  };
 }
 
 // 会话里的三个用户；id 与 npm run db:seed 的种子账号一致。
@@ -241,21 +261,32 @@ const FORBIDDEN_CELLS: Array<{
     roles: ["requester", "worker"],
     call: (c) => c.guaranteeWarrantyClaim("claim-1", "80.00"),
   },
+  {
+    command: "submitDisputeVerdict",
+    roles: ["requester", "worker"],
+    call: (c) => c.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
+  },
+  {
+    command: "confirmDisputeVerdict",
+    roles: ["requester", "worker"],
+    call: (c) => c.confirmDisputeVerdict("assignment-1"),
+  },
 ];
 
 describe("命令门面的角色收口", () => {
   it("角色 × 命令逐格断言：不属该角色的命令一律 403", async () => {
-    const { marketplace, warrantyClaims } = setup();
+    const { marketplace, warrantyClaims, disputes } = setup();
 
     for (const { command, roles, call } of FORBIDDEN_CELLS) {
       for (const role of roles) {
-        // 门面带全四个参数：让 403 只能来自角色检查（denyIfNot 在最前，
+        // 门面带全五个参数：让 403 只能来自角色检查（denyIfNot 在最前，
         // 拿掉它调用会进 core / 下层抛非 403，这条测试才守得住）。
         const commands = commandsFor(
           USERS[role],
           marketplace,
           undefined,
           warrantyClaims,
+          disputes,
         );
         await expectForbidden(
           `${role} 调 ${command} 应被拒`,
@@ -1021,6 +1052,188 @@ describe("Warranty Claim 命令（#356）", () => {
     await expectForbidden("三参调用提交返修", () =>
       worker.submitWarrantyRepair("claim-1"),
     );
+  });
+});
+
+describe("Dispute 裁决命令（#424）", () => {
+  /**
+   * 把一个 Job 推到 disputed（裁决命令的前置状态）：写法照
+   * app/core/dispute.test.ts 的 disputedCtx，直接走底层 marketplace。
+   */
+  async function disputedAssignmentId(marketplace: Marketplace) {
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.reject("requester-1", grabbed.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    const disputed = await marketplace.raiseDispute("worker-1", grabbed.id);
+    return disputed.id;
+  }
+
+  it("general Operator 能提交资金类裁决（#22 决定 2A）：只留提交痕、不写账本", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const generalOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    const submitted = await generalOperator.submitDisputeVerdict(
+      assignmentId,
+      { kind: "payWorker" },
+    );
+
+    expect(submitted).toMatchObject({
+      assignmentId,
+      verdictKind: "payWorker",
+      submittedBy: "operator-1",
+      submittedAt: NOW,
+    });
+    expect(submitted.confirmedBy).toBeUndefined();
+    expect(submitted.resolvedAt).toBeUndefined();
+    // 提交不动钱：确认时才写账本（#22 决定 2A）
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("confirmDisputeVerdict 只有财务能调：general、未设权限与脏权限一律 403，账本不变（ADR 0006）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
+    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
+    const denied = [
+      ["general", { ...USERS.operator, operatorPermission: "general" }],
+      ["未设权限", USERS.operator],
+      ["null", { ...USERS.operator, operatorPermission: null as never }],
+      ["大小写不同", { ...USERS.operator, operatorPermission: "Finance" as never }],
+      ["带空格", { ...USERS.operator, operatorPermission: " finance " as never }],
+      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
+    ] as const;
+    for (const [label, user] of denied) {
+      const commands = commandsFor(
+        user,
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+      await expectForbidden(`${label}的 Operator 调 confirmDisputeVerdict`, () =>
+        commands.confirmDisputeVerdict(assignmentId),
+      );
+    }
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("未接 disputes 的四参 commandsFor，两个裁决命令对任何角色一律 403", async () => {
+    const { marketplace, warrantyClaims } = setup();
+    const callers = [
+      ["worker", USERS.worker],
+      ["requester", USERS.requester],
+      ["general Operator", USERS.operator],
+      [
+        "finance Operator",
+        { ...USERS.operator, operatorPermission: "finance" },
+      ],
+    ] as const;
+
+    for (const [label, user] of callers) {
+      // 第四参照现有路由的接法带上，第五参 disputes 不传（#424 还没接进路由）
+      const commands = commandsFor(user, marketplace, undefined, warrantyClaims);
+      await expectForbidden(`${label} 调 submitDisputeVerdict`, () =>
+        commands.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
+      );
+      await expectForbidden(`${label} 调 confirmDisputeVerdict`, () =>
+        commands.confirmDisputeVerdict("assignment-1"),
+      );
+    }
+  });
+
+  it("同一个 finance 先提交、再确认：submittedBy 与 confirmedBy 都是他，确认时才写账本（AC3）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const submitted = await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
+    const confirmed = await financeOperator.confirmDisputeVerdict(assignmentId);
+
+    // 同一人两步都可以做，两步都留痕（#22 决定 2A）
+    expect(confirmed.submittedBy).toBe("operator-1");
+    expect(confirmed.confirmedBy).toBe("operator-1");
+    expect(confirmed.confirmedAt).toEqual(NOW);
+    expect(confirmed.resolvedAt).toEqual(NOW);
+    // 确认即写账本：全付 Worker 一条分录，金额 = Job 价格（基数）
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 1);
+    expect(entries.at(-1)).toMatchObject({
+      from: `SECURED:${submitted.jobId}`,
+      to: "PAYABLE:worker-1",
+      amount: 10_000,
+      jobId: submitted.jobId,
+    });
+  });
+
+  it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：rework 不走资金裁决、未知值与非对象输入都挡下", async () => {
+    const { marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const generalOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const badInputs = [
+      { kind: "rework" },
+      { kind: "bogus" },
+      "payWorker",
+      null,
+      42,
+    ];
+
+    for (const input of badInputs) {
+      await expect(
+        generalOperator.submitDisputeVerdict(assignmentId, input),
+        JSON.stringify(input),
+      ).rejects.toBeInstanceOf(DisputeVerdictError);
+    }
+    // submitMoneyVerdict 运行时不查 kind，乱写的值也会落库——白名单必须
+    // 在命令层挡下：这里断言被挡后连 Dispute 记录都没建。
+    expect(await disputes.get(assignmentId)).toBeUndefined();
   });
 });
 
