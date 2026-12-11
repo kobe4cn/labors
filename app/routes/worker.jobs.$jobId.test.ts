@@ -137,6 +137,30 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect("addressPostcode" in result).toBe(false);
   });
 
+  it("Worker 登录：页面请求与 .data 请求的详情都不含未 Grab Job 的街道与 requester 电话特征串（#510 防泄露回归）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // worker-1 没有 Grab 这张单：街道（seedOpenJob 的 12 Main Street）和
+    // requester-1 的电话都是受限数据，两种请求的 loader 结果里都不能出现。
+    // 电话比对完整 E.164：worker-1 自己是 +64210000002，截短会误判。
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs);
+      const text = JSON.stringify(result);
+      expect(text).not.toContain("12 Main Street");
+      expect(text).not.toContain("+64210000001");
+    }
+  });
+
   it("loader 读 Job 时把 disputes 接进 commandsFor（#426）：getServerDisputes 被调用、页面照常加载", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);

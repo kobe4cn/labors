@@ -7,9 +7,10 @@
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
 //
-// 带 DATABASE_URL 时另做地址泄露检查（#203）：发布一单带特征街道 / 邮编的
-// Job，用另一个 Worker 的会话请求全部已注册路由的 HTML 与 .data，Grab
-// 前后各查一次，断言响应里不含特征串。
+// 带 DATABASE_URL 时另做地址泄露检查（#203，#510 起也查 requester 电话）：
+// 发布一单带特征街道 / 邮编的 Job，用另一个 Worker 的会话请求全部已注册
+// 路由的 HTML 与 .data，Grab 前后各查一次，断言响应里不含特征串与电话；
+// 该 Worker 的 getJobContact 也必须是 undefined。
 //
 // 兜底路由断言（#222）：静态资源（/assets/*.js、/favicon.ico）不被 splat
 // 兜底路由吞掉；未匹配地址 GET 返回 404 且错误页跟随界面语言（zh-CN
@@ -338,14 +339,20 @@ const LEAK_STREET = "Smokeleak Street 4242";
 const LEAK_POSTCODE = "9876";
 
 /**
- * 响应 / 返回值里是否出现特征地址。邮编只有 4 位数字，会偶然出现在 UUID
- * （十六进制）、资源哈希或时间戳里，误报成泄露（#307 的门槛曾因此偶发失败）：
- * 邮编只在前后都不是十六进制字符和连字符时才算命中。街道串足够独特，照旧子串比对。
+ * 响应 / 返回值里是否出现特征地址或 requester 电话（#510）。邮编只有 4 位
+ * 数字、电话的国内写法只有 10 位，都会偶然出现在 UUID（十六进制）、资源
+ * 哈希或时间戳里，误报成泄露（#307 的门槛曾因此偶发失败）：两者只在前后
+ * 都不是十六进制字符和连字符时才算命中。街道串与 E.164 电话（带 + 前缀，
+ * 电话按 E.164 存储、app 里没有格式化显示的代码）足够独特，照旧子串比对。
+ * 国内写法是 0 + 后 9 位（+64210000001 ↔ 0210000001）。
  */
-function containsLeakMarker(text: string): boolean {
+function containsLeakMarker(text: string, phone: string): boolean {
+  const domestic = `0${phone.slice(-9)}`;
   return (
     text.includes(LEAK_STREET)
     || new RegExp(`(?<![0-9A-Fa-f-])${LEAK_POSTCODE}(?![0-9A-Fa-f-])`).test(text)
+    || text.includes(phone)
+    || new RegExp(`(?<![0-9A-Fa-f-])${domestic}(?![0-9A-Fa-f-])`).test(text)
   );
 }
 
@@ -394,9 +401,10 @@ async function loginAs(
 }
 
 /**
- * 地址泄露检查（#203）：发布一单带特征街道 / 邮编的 Job，以另一个 Worker
- * 的会话请求全部已注册路由（HTML 与 .data 两种形式），断言响应里不含
- * 特征串；Grab 前后各查一遍。没有 DATABASE_URL 时跳过。
+ * 地址泄露检查（#203，#510 起也查电话）：发布一单带特征街道 / 邮编的
+ * Job，以另一个 Worker 的会话请求全部已注册路由（HTML 与 .data 两种
+ * 形式），断言响应里不含特征串与 requester 电话；Grab 前后各查一遍。
+ * 没有 DATABASE_URL 时跳过。
  */
 async function checkAddressLeak(port: number): Promise<void> {
   const databaseUrl = process.env.DATABASE_URL;
@@ -506,17 +514,19 @@ async function checkAddressLeak(port: number): Promise<void> {
       `缺 ${missing.join("、")}：新路由要一并加进 checkAddressLeak 的清单`,
     );
 
-    /** Worker 视角的 Job 查询门面不走 HTTP：直接断言它的返回不含特征串。
+    /** Worker 视角的 Job 查询门面不走 HTTP：直接断言它的返回不含特征串，
+     * 且非本单 Worker 的 getJobContact 是 undefined（#510）。
      * expectOpenInList 时先证明 Worker B 真的看得到这张单（Grab 前）——
      * 可见性过滤（#387）后列表为空的话，泄露检查会空过。 */
     async function checkWorkerCommandsRedacted(
-      label: string,
+      phase: string,
       expectOpenInList: boolean,
     ): Promise<void> {
       const commands = commandsFor(workerB, marketplace);
-      const [viewed, openJobs] = await Promise.all([
+      const [viewed, openJobs, contact] = await Promise.all([
         commands.getJob(job.id),
         commands.listOpenJobs(),
+        commands.getJobContact(job.id),
       ]);
       if (expectOpenInList) {
         check(
@@ -525,11 +535,20 @@ async function checkAddressLeak(port: number): Promise<void> {
           "workerB 看不到这张 Job：可见性过滤后地址泄露检查空过",
         );
       }
-      const text = JSON.stringify([viewed, openJobs]);
+      // workerB 两次（Grab 前后）都不是本单 Worker（Grab 的是 workerA），
+      // getJobContact 都该是 undefined；值不打印。
       check(
-        label,
-        !containsLeakMarker(text),
-        "commandsFor 返回的 Job 里出现特征串：jobViewFor 的裁剪被绕过或失效（app/core/job-view.ts）",
+        `${phase}：非本单 Worker 的 getJobContact 得到 undefined（#510）`,
+        contact === undefined,
+        "getJobContact 只把联系方式给本单 Worker（#508，app/auth/commands.ts）；"
+          + "workerB 不是 assignee 却拿到了联系对象（内容不打印）",
+      );
+      const text = JSON.stringify([viewed, openJobs, contact]);
+      check(
+        `${phase}：commandsFor 给 Worker B 的 Job 不含街道 / 邮编 / 电话`,
+        !containsLeakMarker(text, requester.phone),
+        "commandsFor 返回的 Job / getJobContact 里出现特征串：jobViewFor 的裁剪被绕过或失效"
+          + "（app/core/job-view.ts），或 getJobContact 把联系方式给了非本单 Worker（#508）",
       );
     }
 
@@ -540,7 +559,7 @@ async function checkAddressLeak(port: number): Promise<void> {
         const targets = path === "/" ? [path, "/_root.data"] : [path, `${path}.data`];
         for (const target of targets) {
           const res = await getUrl(port, target, { Cookie: session });
-          if (containsLeakMarker(res.body)) {
+          if (containsLeakMarker(res.body, requester.phone)) {
             leakedAt = target;
             break outer;
           }
@@ -556,18 +575,12 @@ async function checkAddressLeak(port: number): Promise<void> {
       return;
     }
 
-    await checkWorkerCommandsRedacted(
-      "Grab 前：commandsFor 给 Worker B 的 Job 不含街道 / 邮编",
-      true,
-    );
+    await checkWorkerCommandsRedacted("Grab 前", true);
     await checkRoutesDoNotLeak("Grab 前：全部路由的 HTML 与 .data 都不含特征串", session);
 
     // Worker A Grab（页面还没有 Grab 入口，直调 marketplace），Worker B 再查一遍。
     await marketplace.grab(workerA.id, job.id);
-    await checkWorkerCommandsRedacted(
-      "Grab 后：commandsFor 给 Worker B 的 Job 不含街道 / 邮编",
-      false,
-    );
+    await checkWorkerCommandsRedacted("Grab 后", false);
     await checkRoutesDoNotLeak("Grab 后：全部路由的 HTML 与 .data 都不含特征串", session);
   } finally {
     await pool.end();
