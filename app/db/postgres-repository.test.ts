@@ -876,7 +876,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     const job = await market.publishJob(publishInput(requesterId));
     const assignment = await market.grab(workerId, job.id);
     await market.checkIn(workerId, assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await market.submitCompletionEvidence(workerId, assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
@@ -1750,7 +1750,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     });
     const assignment = await market.grab("w1", job.id);
     await market.checkIn("w1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await market.submitCompletionEvidence("w1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],

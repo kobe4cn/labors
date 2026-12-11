@@ -170,7 +170,7 @@ const FORBIDDEN_CELLS: Array<{
   {
     command: "checkIn",
     roles: ["requester", "operator"],
-    call: (c) => c.checkIn("assignment-1", { beforePhoto: "x" }),
+    call: (c) => c.checkIn("assignment-1", { beforePhotos: ["x"] }),
   },
   {
     command: "submitCompletionEvidence",
@@ -274,7 +274,7 @@ describe("命令门面的角色收口", () => {
     expect(ownJob.status).toBe("open");
     const assignment = await marketplace.grab("worker-1", ownJob.id);
     await marketplace.checkIn("worker-1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
@@ -305,7 +305,7 @@ describe("命令门面的角色收口", () => {
     const ownJob = await requester.publishJob(publishInput());
     const assignment = await marketplace.grab("worker-1", ownJob.id);
     await marketplace.checkIn("worker-1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
@@ -331,7 +331,7 @@ describe("命令门面的角色收口", () => {
     const job = await requester.publishJob(publishInput());
     const assignment = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
@@ -360,7 +360,7 @@ describe("命令门面的角色收口", () => {
     expect(assignment.status).toBe("grabbed");
     expect(assignment.workerId).toBe("worker-1");
     const checkedIn = await worker.checkIn(assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     expect(checkedIn.status).toBe("checkedIn");
     const submitted = await worker.submitCompletionEvidence(assignment.id, {
@@ -377,7 +377,7 @@ describe("命令门面的角色收口", () => {
     const worker = commandsFor(USERS.worker, marketplace);
     const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
@@ -401,7 +401,7 @@ describe("命令门面的角色收口", () => {
     const worker = commandsFor(USERS.worker, marketplace);
     const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
@@ -591,7 +591,7 @@ describe("命令门面的角色收口", () => {
       capturedAt: new Date(NOW.getTime() + 90_000),
     };
     await worker.checkIn(assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
       location: checkInFix,
     });
     await worker.submitCompletionEvidence(assignment.id, {
@@ -691,7 +691,7 @@ describe("命令门面的角色收口", () => {
 
     const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
@@ -715,7 +715,7 @@ describe("命令门面的角色收口", () => {
 
     const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
+    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
@@ -850,7 +850,7 @@ describe("Warranty Claim 命令（#356）", () => {
     });
     const assignment = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
@@ -1029,7 +1029,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
   async function submitEvidence(marketplace: Marketplace, jobId: string) {
     const assignment = await marketplace.grab("worker-1", jobId);
     await marketplace.checkIn("worker-1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     return marketplace.submitCompletionEvidence("worker-1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],

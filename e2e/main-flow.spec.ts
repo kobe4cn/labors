@@ -623,19 +623,20 @@ test.describe.serial("主链路", () => {
     // 1. 到场签到：上传一张 jpg 开工前照片（表单卡片消失、Timeline 已签到
     //    变 done）。
     await expect(items.nth(1)).toHaveAttribute("aria-current", "step");
-    await page
-      .locator('input[name="photo"]')
-      .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    // 一次多选 2 张开工前照片（#408）：照片输入带 multiple。
+    await page.locator('input[name="photo"]').setInputFiles([
+      PLACEHOLDER_JPEG_PHOTO,
+      { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
+    ]);
     await page.getByRole("button", { name: "Check in", exact: true }).click();
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(items.nth(1).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
-    // 签到照片显示出来；Worker 自己的照片不渲染「未提供定位」(#40 2-A)。
-    await expect(
-      page.getByAltText("Photo before starting"),
-    ).toBeVisible();
+    // 签到照片 2 张都显示出来；Worker 自己的照片不渲染「未提供定位」
+    // (#40 2-A)。
+    await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     await expect(page.getByText("Location not provided")).toHaveCount(0);
     // 签到表单已被完工表单替换。
     await expect(
@@ -705,6 +706,7 @@ test.describe.serial("主链路", () => {
     //    jpg 一致（照片已落到持久化存储，不只在内存里）。
     const beforePhotoSrc = await page
       .getByAltText("Photo before starting")
+      .first()
       .getAttribute("src");
     expect(beforePhotoSrc).toMatch(/^\/photos\/[^/]+$/);
     const photo = await page.request.get(beforePhotoSrc!);
