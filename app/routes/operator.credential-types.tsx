@@ -250,7 +250,10 @@ export default function OperatorCredentialTypesPage() {
             value={row.active ? "deactivate" : "activate"}
             variant={row.active ? "destructive" : "secondary"}
             size="md"
-            loading={submittingToggle}
+            // 只有正在提交的那一行转圈，其他行不受影响。
+            loading={
+              submittingToggle && navigation.formData?.get("id") === row.id
+            }
             loadingLabel={
               row.active
                 ? t(lang, "operator.credentialTypes.deactivate")
