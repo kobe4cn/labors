@@ -94,6 +94,10 @@ function validForm(): FormData {
   form.set("start", "09:00");
   form.set("end", "11:00");
   form.set("categoryId", "plumbing");
+  form.set("addressStreet", "1 Main St");
+  form.set("addressSuburb", "Ōtāhuhu");
+  form.set("addressCity", "Auckland");
+  form.set("addressPostcode", "1062");
   form.set("intent", "publish");
   return form;
 }
@@ -307,6 +311,10 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         start: "09:00",
         end: "11:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       },
     },
     {
@@ -322,6 +330,10 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         start: "09:00",
         end: "11:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       },
     },
     {
@@ -337,6 +349,10 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         start: "11:00",
         end: "09:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       },
     },
   ])(
@@ -653,6 +669,10 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
         start: "09:00",
         end: "11:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       });
       expect(state.gateway!.charges).toEqual([]);
       expect(await state.repo!.listJobs()).toEqual([]);
@@ -696,6 +716,10 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
       start: "09:00",
       end: "11:00",
       categoryId: "plumbing",
+      addressStreet: "1 Main St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
     });
     expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);

@@ -49,6 +49,9 @@ export default {
     "This field contains invisible or unrecognised characters.",
   "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
   "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
+  // 地址 postcode 的格式错误（#382）；不回显用户输入。
+  "requester.postJob.error.invalidPostcode":
+    "Enter a valid 4-digit postcode, e.g. 1062.",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
   "requester.postJob.error.startInPast": "The start time must not be in the past.",
   "requester.postJob.error.startTooFar":

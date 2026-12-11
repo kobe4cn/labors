@@ -298,6 +298,10 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
     start: "09:00",
     end: "11:00",
     categoryId: "delivery",
+    addressStreet: "1 Main St",
+    addressSuburb: "Ōtāhuhu",
+    addressCity: "Auckland",
+    addressPostcode: "1062",
   };
 
   it("汇总三项金额 + 偏低提示 + 二选一按钮；不再渲染表单", () => {
