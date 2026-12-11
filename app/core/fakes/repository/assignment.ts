@@ -185,4 +185,28 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
   }
+
+  async clearAssignmentLocations(ids: readonly string[]): Promise<number> {
+    // 同步段内完成去键（同 claimJob 的约定，避免与 transition 交错）。
+    // 用 delete 而不是赋 undefined：约定是「未提供时无此键」，
+    // copyAssignment 和契约的 toEqual 都依赖这一点。
+    let cleared = 0;
+    for (const id of ids) {
+      const assignment = this.assignments.find((a) => a.id === id);
+      if (assignment === undefined) {
+        continue;
+      }
+      const hadLocations =
+        assignment.checkInLocation !== undefined ||
+        assignment.evidence?.location !== undefined;
+      delete assignment.checkInLocation;
+      if (assignment.evidence !== undefined) {
+        delete assignment.evidence.location;
+      }
+      if (hadLocations) {
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
 }
