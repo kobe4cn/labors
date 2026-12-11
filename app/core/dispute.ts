@@ -373,7 +373,8 @@ function copyDisputeLossEvent(event: DisputeLossEvent): DisputeLossEvent {
 }
 
 /** 深拷贝一条记录：时间换成新 Date、statement 与 photoRefs 复制，调用方改副本不影响存储。 */
-function copyDisputeRecord(record: DisputeRecord): DisputeRecord {  return {
+function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
+  return {
     ...record,
     ...(record.statement === undefined
       ? {}
