@@ -39,6 +39,7 @@ import type {
   Category,
   Job,
   LocalizedText,
+  Notifier,
   PaymentGateway,
   PhotoStore,
   SmsSender,
@@ -71,6 +72,8 @@ interface SetupOptions {
   photos?: PhotoStore;
   /** 覆盖短信渠道（如让提醒短信发送失败）；断言用调用方自建的实例。 */
   sms?: SmsSender;
+  /** 覆盖通知渠道（如让 publish 失败）；断言用调用方自建的实例。 */
+  notifier?: Notifier;
 }
 
 async function setup(options?: SetupOptions) {
@@ -94,13 +97,20 @@ async function setup(options?: SetupOptions) {
     clock,
     repo,
     payments: options?.payments ?? payments,
-    notifier,
+    notifier: options?.notifier ?? notifier,
     translator: new FakeTranslator(),
     photos: options?.photos ?? photos,
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],
   });
   return { clock, repo, payments, notifier, photos, sms, marketplace };
+}
+
+/** publish 直接 reject 的 Notifier（#536：通知失败不拖垮主流程的用例）。 */
+class PublishFailsNotifier extends FakeNotifier {
+  publish(): Promise<void> {
+    return Promise.reject(new Error("notification channel down"));
+  }
 }
 
 function validTimeWindow() {
@@ -957,9 +967,35 @@ describe("listOpenJobs / grab", () => {
     expect(found?.status).toBe("grabbed");
     expect(found?.workerId).toBe("w1");
     expect(found?.jobId).toBe(job.id);
-    expect(notifier.notifications).toEqual([
-      { userId: "r1", message: expect.stringContaining(job.id) },
+    expect(notifier.items).toEqual([
+      {
+        id: expect.any(String),
+        userId: "r1",
+        event: { kind: "jobGrabbed", jobId: job.id },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
     ]);
+  });
+
+  it("通知写入失败不影响 Grab：Assignment 照常建立，错误只记一条日志且不带错误文本（#536）", async () => {
+    const { marketplace, repo } = await setup({
+      notifier: new PublishFailsNotifier(),
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.workerId).toBe("w1");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("grabbed");
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 
   // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠的 Job 不能
@@ -999,8 +1035,11 @@ describe("listOpenJobs / grab", () => {
     expect(
       (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
     ).toHaveLength(1);
-    expect(notifier.notifications).toEqual([
-      { userId: "r1", message: expect.stringContaining(first.id) },
+    expect(notifier.items).toEqual([
+      expect.objectContaining({
+        userId: "r1",
+        event: { kind: "jobGrabbed", jobId: first.id },
+      }),
     ]);
   });
 
@@ -1890,16 +1929,47 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       note: { text: "Fridge moved.", lang: "en" },
     });
 
-    // Grab 已通知过 r1 一次；提交完工要再通知一次，消息提到本次提交
-    const toRequester = notifier.notifications.filter(
-      (n) => n.userId === "r1",
-    );
+    // Grab 已通知过 r1 一次；提交完工要再通知一次，事件带 jobId 与
+    // assignmentId，别的不带（#27）
+    const toRequester = notifier.items.filter((n) => n.userId === "r1");
     expect(toRequester).toHaveLength(2);
-    expect(toRequester[1]).toEqual({
-      userId: "r1",
-      message: expect.stringContaining(job.id),
+    expect(toRequester.map((n) => n.event)).toEqual([
+      { kind: "jobGrabbed", jobId: job.id },
+      {
+        kind: "evidenceSubmitted",
+        jobId: job.id,
+        assignmentId: assignment.id,
+      },
+    ]);
+  });
+
+  it("通知写入失败不影响提交凭证：状态照常推进到 evidenceSubmitted，错误只记一条日志且不带错误文本（#536）", async () => {
+    // 从 Grab 起就用会失败的 Notifier：两步的通知都失败，主流程不受影响
+    const { marketplace, clock, assignment } = await grabbedAssignment({
+      notifier: new PublishFailsNotifier(),
     });
-    expect(toRequester[1].message).toContain("submitted completion evidence");
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(60 * 1000);
+    const next = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+
+    expect(next.status).toBe("evidenceSubmitted");
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 
   it("每步的时间戳来自时钟：checkedInAt / submittedAt / acceptedAt 递增", async () => {
@@ -3067,7 +3137,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     const { marketplace, notifier, clock, assignment } =
       await submittedAssignment();
     await marketplace.reject("r1", assignment.id, rejectInput());
-    const before = notifier.notifications.filter((n) => n.userId === "r1").length;
+    const before = notifier.items.filter((n) => n.userId === "r1").length;
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
@@ -3075,11 +3145,16 @@ describe("reject：Requester 打回完工（#102）", () => {
       note: { text: "Fixed and cleaned.", lang: "en" },
     });
 
-    expect(
-      notifier.notifications.filter(
-        (n) => n.userId === "r1" && n.message.includes(assignment.jobId),
-      ).length,
-    ).toBe(before + 1);
+    const toRequester = notifier.items.filter((n) => n.userId === "r1");
+    expect(toRequester).toHaveLength(before + 1);
+    expect(toRequester.at(-1)).toMatchObject({
+      userId: "r1",
+      event: {
+        kind: "evidenceSubmitted",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      },
+    });
   });
 
   it("完整流程：打回 → 重交 → 再打回 → disputed、disputedAt 为 clock 当时时间、rejections 两条、账本不动", async () => {
@@ -4158,11 +4233,11 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
 
     const assignment = await marketplace.grab("w1", job.id);
     expect(
-      notifier.notifications.filter((n) => n.userId === "m1"),
-    ).toEqual([{ userId: "m1", message: expect.stringContaining(job.id) }]);
+      notifier.items.filter((n) => n.userId === "m1").map((n) => n.event),
+    ).toEqual([{ kind: "jobGrabbed", jobId: job.id }]);
     // 通知不再发给 orgId（原来的行为），也不打扰其他 Member
     expect(
-      notifier.notifications.filter(
+      notifier.items.filter(
         (n) => n.userId === org.id || n.userId === "creator" || n.userId === "admin2",
       ),
     ).toEqual([]);
@@ -4174,10 +4249,15 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
-    const evidenceNotice = notifier.notifications.filter(
-      (n) => n.userId === "m1" && n.message.includes("submitted completion evidence"),
-    );
-    expect(evidenceNotice).toHaveLength(1);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "m1" &&
+          n.event.kind === "evidenceSubmitted" &&
+          n.event.jobId === job.id &&
+          n.event.assignmentId === assignment.id,
+      ),
+    ).toHaveLength(1);
 
     clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
     await marketplace.advanceToNow();
@@ -4202,7 +4282,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     ).toBe("removed");
 
     const assignment = await marketplace.grab("w1", job.id);
-    expect(notifier.notifications.map((n) => n.userId).sort()).toEqual([
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual([
       "admin2",
       "creator",
     ]);
@@ -4215,9 +4295,10 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       note: { text: "Fridge moved.", lang: "en" },
     });
     expect(
-      notifier.notifications.filter(
-        (n) => n.message.includes("submitted completion evidence"),
-      ).map((n) => n.userId).sort(),
+      notifier.items
+        .filter((n) => n.event.kind === "evidenceSubmitted")
+        .map((n) => n.userId)
+        .sort(),
     ).toEqual(["admin2", "creator"]);
 
     clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
@@ -4240,7 +4321,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     const job = await marketplace.publishJob(publishInput(org.id));
 
     const assignment = await marketplace.grab("w1", job.id);
-    expect(notifier.notifications.map((n) => n.userId).sort()).toEqual([
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual([
       "admin2",
       "creator",
     ]);
