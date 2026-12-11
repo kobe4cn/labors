@@ -46,6 +46,9 @@
 //   都能调（#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
 //   （denyIfNotFinance）；不传时一律 403。core 抛的错
 //   （DisputeVerdictError、DisputeStateError）同样原样抛出。
+//   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
+//   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
+//   不查记录，行为与接之前一致。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
@@ -537,7 +540,13 @@ export function commandsFor(
           return undefined;
         }
       }
-      return jobViewFor(user, job, assignment);
+      // Dispute 结案裁剪（#426）：接了 disputes 且这单有 Assignment 时读
+      // Dispute 记录；没接 disputes 一行逻辑都不变（不查记录，行为同现状）。
+      const dispute =
+        disputes !== undefined && assignment !== undefined
+          ? await disputes.get(assignment.id)
+          : undefined;
+      return jobViewFor(user, job, assignment, dispute);
     },
     async listOpenJobs() {
       // open 单没有 Assignment（Grab 即转 grabbed），不用逐条查。

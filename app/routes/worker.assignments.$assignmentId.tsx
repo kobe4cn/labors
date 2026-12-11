@@ -31,7 +31,10 @@ import {
 } from "../core/evidence-rejected";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import type { GeoFix } from "../core/ports";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerDisputes,
+  getServerMarketplace,
+} from "../core/marketplace.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
@@ -86,7 +89,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const marketplace = getServerMarketplace();
-  const commands = commandsFor(user, marketplace);
+  // disputes 接进 getJob（#426）：下面取 Job 时 Dispute 结案后地址只剩
+  // Suburb 和城市。action 不调 getJob，不用接。
+  const commands = commandsFor(
+    user,
+    marketplace,
+    undefined,
+    undefined,
+    getServerDisputes(),
+  );
   const assignment = await commands.getAssignment(params.assignmentId);
   if (assignment === undefined || assignment.workerId !== user.id) {
     throw data(null, { status: 404 });
