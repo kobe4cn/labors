@@ -1534,7 +1534,8 @@ test.describe.serial("主链路", () => {
 
   // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好
   // 一张 Job 已验收（第一张）、没有任何评分（评分 UI 尚未接入）——
-  // newcomer、1 单、暂无评分、并发上限 3；下一档 skilled 还差 9 单、
+  // newcomer、1 单、暂无评分、并发上限 10（e2e 编排按 #482 决定 A
+  // 把 newcomer 上限从默认 3 放宽到 10，卡片读的是实时规则）；下一档 skilled 还差 9 单、
   // 平均分需达到 4.0。卡片本身只读，不影响下面的资料表单。
   test("Worker 设置页：Tier 卡片显示当前档与升级缺口（#489）", async () => {
     const page = workerPage!;
@@ -1549,7 +1550,7 @@ test.describe.serial("主链路", () => {
     await expect(tierCard).toContainText("Newcomer");
     await expect(tierCard.getByText("1", { exact: true })).toBeVisible();
     await expect(tierCard.getByText("No ratings yet")).toBeVisible();
-    await expect(tierCard.getByText("3", { exact: true })).toBeVisible();
+    await expect(tierCard.getByText("10", { exact: true })).toBeVisible();
     await expect(tierCard).toContainText("Next tier: Skilled");
     await expect(tierCard).toContainText("You still need to complete 9 more jobs");
     await expect(tierCard).toContainText("Your average rating needs to reach 4.0");
