@@ -22,6 +22,12 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.warranty": "質保",
   "worker.jobDetail.warrantyDaysUnit": "天",
   "worker.jobDetail.noWarranty": "無質保",
+  // Grab 被平台限制攔下的原因（#483）；Tier／時間窗口沿用既有譯名，
+  // 不帶具體上限數值（t 不支援插值）。
+  "worker.jobDetail.grabRejected.timeWindowOverlap":
+    "你已有與這張單時間窗口重疊的進行中工單。",
+  "worker.jobDetail.grabRejected.concurrencyLimit":
+    "你進行中的工單數已達到目前等級的同時接單上限。",
   // Assignment 詳情（#235 最小版：標題 + 狀態 + 時間窗口）
   "worker.assignment.metaTitle": "我的工單 · Labors",
   "worker.assignment.backToJobs": "返回搶單",

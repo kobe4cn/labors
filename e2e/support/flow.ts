@@ -70,6 +70,38 @@ export async function publishE2eJob(
   const start = new Date(
     Date.now() + 24 * 60 * 60 * 1000 + slot * 3 * 60 * 60 * 1000,
   );
+  return publishMainFlowJob(requesterId, title, categoryId, {
+    start,
+    end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+  });
+}
+
+/**
+ * 发布一张与 reference 的 Time Window 完全重叠的单（#483 的
+ * timeWindowOverlap 用）：其余字段同 publishE2eJob。并发上限不在 e2e 验
+ *（e2e/run.ts 把 newcomer 上限放宽到 10，见 #482），交给路由测试。
+ */
+export function publishE2eOverlappingJob(
+  requesterId: string,
+  reference: Job,
+  title = "E2E overlapping job",
+): Promise<Job> {
+  return publishMainFlowJob(
+    requesterId,
+    title,
+    "general-repair",
+    reference.timeWindow,
+  );
+}
+
+/** publishE2eJob / publishE2eOverlappingJob 共用的发布载荷：除时间窗外
+ *  字段固定，各字段的约束见 publishE2eJob 的注释。 */
+function publishMainFlowJob(
+  requesterId: string,
+  title: string,
+  categoryId: string,
+  timeWindow: { start: Date; end: Date },
+): Promise<Job> {
   return marketplace().publishJob({
     requesterId,
     title,
@@ -79,7 +111,7 @@ export async function publishE2eJob(
     },
     price: 12000,
     categoryId,
-    timeWindow: { start, end: new Date(start.getTime() + 2 * 60 * 60 * 1000) },
+    timeWindow,
     // 地址（#387）：Worker 命令按可见性过滤，没地址 / 查不到 suburb 的
     // Job 种子 Worker 看不到。Mount Wellington 距种子资料的常驻
     // Ōtāhuhu 约 9km，半径 50km 内，全部可见。street 不进 Worker 的

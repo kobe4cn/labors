@@ -3,7 +3,9 @@
 // 裁剪，只有区 / 城市，#164）、描述；底部固定操作栏里唯一的 accent 按钮
 // 「抢单」（MASTER.md：accent 只给抢单，整宽 48px）。被抢走后（别人先抢
 // 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
-// 读后的 taken 都渲染同一个禁用态。
+// 读后的 taken 都渲染同一个禁用态。Grab 被平台限制拦下（#483：Time
+// Window 重叠 / Tier 并发上限）时 Job 仍 open：按钮保持可用，上方用
+// Alert 显示拦截原因，action 以 409 + grabRejected 原因码返回。
 import {
   Form,
   data,
@@ -18,16 +20,28 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { rejectCrossSitePost } from "../http.server";
 import {
+  isGrabRejectedError,
+  type GrabRejectedCode,
+} from "../core/marketplace";
+import {
   getServerDisputes,
   getServerMarketplace,
 } from "../core/marketplace.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Money } from "../ui/money";
 import { StatusBadge } from "../ui/status-badge";
+
+/** 拦截原因码 → 界面文案键（#483）：文案不带具体上限数值（t 不支持
+ *  插值，错误也不携带 limit）。 */
+const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
+  timeWindowOverlap: "worker.jobDetail.grabRejected.timeWindowOverlap",
+  concurrencyLimit: "worker.jobDetail.grabRejected.concurrencyLimit",
+};
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
@@ -94,6 +108,12 @@ export async function action({ request, params }: Route.ActionArgs) {
     const assignment = await commands.grab(params.jobId);
     return redirect(`/worker/assignments/${assignment.id}`);
   } catch (error) {
+    // Grab 限制的拒绝（#483）必须最先判断：抛 GrabRejectedError 时 Job
+    // 仍是 open，落进下面的重读分支会把错误原样抛出变成 500。只回原因码
+    //（不带 Job / Assignment 信息），页面按语言显示文案。
+    if (isGrabRejectedError(error)) {
+      return data({ grabRejected: error.code }, { status: 409 });
+    }
     // Core 对「已被人抢走」抛普通 Error（app/core/marketplace.ts 的 grab），
     // 没有错误类可以判断：catch 后重读 Job，status 已不是 open 就按已被
     // 抢走返回 409 + taken；其余错误原样抛出。不按消息字符串匹配。
@@ -105,9 +125,11 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
 }
 
-// action 返回 4xx 时 React Router 默认不重跑 loader：抢单输给别人（409）
-// 后页面还停在打开时的 open 状态，按钮仍可点、没有任何提示（PR #292 评审
-// 阻断项）。409 时强制重读 loader，状态徽章与按钮都换成最新的 Job。
+// action 返回 4xx 时 React Router 默认不重跑 loader：抢单输给别人（409
+// taken）后页面还停在打开时的 open 状态，按钮仍可点、没有任何提示
+//（PR #292 评审阻断项）。409 时强制重读 loader，状态徽章与按钮都换成
+// 最新的 Job；Grab 被拦（409 grabRejected）也走这里，重读后 Job 仍
+// open、按钮保持可用。
 export function shouldRevalidate({
   actionStatus,
   defaultShouldRevalidate,
@@ -131,9 +153,15 @@ export default function WorkerJobDetailPage() {
     addressCity,
     warrantyDays,
   } = useLoaderData<typeof loader>();
-  // 409 的 actionData 也算已被抢走：loader 重读完成前按钮就不能再点。
+  // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
+  // 抢走，按钮变禁用；grabRejected（#483）＝Grab 被平台限制拦下，按钮
+  // 保持可用、上方显示原因提示。
   const actionData = useActionData<typeof action>();
-  const taken = loaderTaken || actionData?.taken === true;
+  const taken = loaderTaken || (actionData !== undefined && "taken" in actionData);
+  const grabRejected =
+    actionData !== undefined && "grabRejected" in actionData
+      ? actionData.grabRejected
+      : undefined;
 
   const location = [addressSuburb, addressCity]
     .filter((part) => part !== null && part !== "")
@@ -201,16 +229,25 @@ export default function WorkerJobDetailPage() {
             {t(lang, "worker.jobDetail.taken")}
           </Button>
         ) : (
-          <Form method="post">
-            <Button
-              type="submit"
-              variant="accent"
-              size="lg"
-              className="w-full"
-            >
-              {t(lang, "worker.jobDetail.grab")}
-            </Button>
-          </Form>
+          <div className="flex flex-col gap-3">
+            {/* Grab 被平台限制拦下（#483）：Job 仍 open，按钮保持可用，
+                原因提示放在按钮上方（Alert 自带 role="alert"）。 */}
+            {grabRejected !== undefined && (
+              <Alert tone="warning">
+                {t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])}
+              </Alert>
+            )}
+            <Form method="post">
+              <Button
+                type="submit"
+                variant="accent"
+                size="lg"
+                className="w-full"
+              >
+                {t(lang, "worker.jobDetail.grab")}
+              </Button>
+            </Form>
+          </div>
         )}
       </div>
     </div>

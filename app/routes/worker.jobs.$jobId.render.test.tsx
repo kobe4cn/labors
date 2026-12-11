@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 
 import WorkerLayout from "./worker";
 import WorkerJobDetailPage from "./worker.jobs.$jobId";
+import type { GrabRejectedCode } from "../core/marketplace";
 import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
@@ -31,7 +32,7 @@ const DETAIL = {
 function renderDetail(
   loaderData: typeof DETAIL,
   lang: Lang = "en",
-  actionData?: { taken: true },
+  actionData?: { taken: true } | { grabRejected: GrabRejectedCode },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -131,6 +132,41 @@ describe("/worker/jobs/:jobId 渲染：抢单输给别人（action 409）", () =
     expect(html).not.toContain("Grab this job");
     expect(html).not.toContain("<form");
     expect(html).toContain("disabled");
+  });
+});
+
+describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 grabRejected，#483）", () => {
+  it("timeWindowOverlap（en）：按钮上方出现 role=alert 的时间窗口文案，按钮仍可点（不是 Already grabbed）", () => {
+    // Job 仍 open：提示原因，但抢单入口不撤。
+    const html = renderDetail(DETAIL, "en", {
+      grabRejected: "timeWindowOverlap",
+    });
+
+    expect(html).toContain(
+      "You already have a job that overlaps this time window.",
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Grab this job");
+    expect(html).not.toContain("Already grabbed");
+    // 抢单入口还在（一个 form POST，与未拦截时相同），按钮不禁用
+    //（导航「收入」tab 自带 aria-disabled，不能全页 not.toContain）。
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("concurrencyLimit（zh-CN）：显示并发上限文案，按钮仍可点（zh 导航与按钮同字「抢单」，不用 not.toContain 判别按钮）", () => {
+    const html = renderDetail(DETAIL, "zh-CN", {
+      grabRejected: "concurrencyLimit",
+    });
+
+    expect(html).toContain(
+      "你进行中的工单数已达到当前等级的同时接单上限。",
+    );
+    expect(html).toContain('role="alert"');
+    // 入口判别用结构：一个 form POST、按钮不禁用、没有「已被抢走」。
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("已被抢走");
   });
 });
 
