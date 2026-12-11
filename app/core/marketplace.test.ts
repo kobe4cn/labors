@@ -3269,7 +3269,7 @@ describe("Variation 提出（#18）", () => {
   it.each([
     { label: "空串", value: "" },
     { label: "只有空白", value: "   " },
-    { label: "控制字符", value: "stairs\ninvolved" },
+    { label: "控制字符（NUL）", value: "stairs\u0000involved" },
     { label: "超过 1000 字", value: "a".repeat(1001) },
     { label: "非字符串（数字）", value: 42 },
     { label: "缺 text 键", value: undefined },

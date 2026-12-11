@@ -227,6 +227,15 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.raiseDispute("assignment-1"),
   },
   {
+    command: "proposeVariation",
+    roles: ["requester", "operator"],
+    call: (c) =>
+      c.proposeVariation("assignment-1", {
+        amount: 5000,
+        note: { text: "Extra parts.", lang: "en" },
+      }),
+  },
+  {
     command: "changeJobPrice",
     roles: ["worker", "operator"],
     call: (c) => c.changeJobPrice("job-1", 20_000),
@@ -532,6 +541,62 @@ describe("命令门面的角色收口", () => {
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "rejected",
     );
+  });
+
+  it("proposeVariation：Worker 在 checkedIn 的自己单上能提出，追加一条 pending Variation（#399）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    const proposed = await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+
+    expect(proposed.status).toBe("checkedIn");
+    expect(proposed.variations).toHaveLength(1);
+    expect(proposed.variations[0]).toMatchObject({
+      amount: 5000,
+      status: "pending",
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+  });
+
+  it("proposeVariation：别的 Worker 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(otherWorker, marketplace);
+    await expect(
+      other.proposeVariation(assignment.id, {
+        amount: 5000,
+        note: { text: "Not my assignment.", lang: "en" },
+      }),
+    ).rejects.toThrow(/cannot receive a variation/);
+    // 失败路径无副作用：variations 仍为空、状态不变。
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored?.variations).toEqual([]);
+    expect(stored?.status).toBe("checkedIn");
   });
 
   it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {

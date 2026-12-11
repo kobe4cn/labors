@@ -65,6 +65,28 @@ export default {
   "worker.assignment.error.intent": "Unknown form submission.",
   // Acceptance 之后显示质保到期日（#329）
   "worker.assignment.warrantyEndsAt": "Warranty ends",
+  // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准
+  "worker.assignment.variation.title": "Propose a variation",
+  "worker.assignment.variation.amountLabel": "Additional amount (NZD)",
+  "worker.assignment.variation.noteLabel": "What's the extra work?",
+  "worker.assignment.variation.submit": "Send for approval",
+  "worker.assignment.variation.pending.title": "Variation awaiting approval",
+  "worker.assignment.variation.pending.hint":
+    "You can submit completion evidence once the requester responds.",
+  "worker.assignment.variation.pending.amountLabel": "Additional amount",
+  "worker.assignment.variation.pending.noteLabel": "Details",
+  "worker.assignment.variation.error.amount.invalidPrice":
+    "Enter a valid amount.",
+  "worker.assignment.variation.error.amount.priceNotPositive":
+    "The amount must be more than zero.",
+  "worker.assignment.variation.error.amount.priceTooHigh":
+    "The amount is above the limit.",
+  "worker.assignment.variation.error.note.required":
+    "Please describe the extra work.",
+  "worker.assignment.variation.error.note.invalidCharacters":
+    "The note contains characters that can't be saved.",
+  "worker.assignment.variation.error.note.tooLong":
+    "The note must be 1000 characters or fewer.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",

@@ -1,9 +1,12 @@
 // Worker 的 Assignment 详情（#235 最小版 + #320 操作）：抢单成功后 302 跳
 // 到这里，显示工单标题、状态徽章、5 节点 Timeline（#301）与时间窗口；
-// 本票加两个操作表单——到场签到（开工前照片）与提交完工凭证（照片 +
-// 说明，返工 rejected 时同样显示）。两个表单都在提交前用浏览器
+// 操作表单有到场签到（开工前照片）与提交完工凭证（照片 +
+// 说明，返工 rejected 时同样显示），checkedIn 且没有待批准 Variation 时
+// 还可以提出 Variation（#399：追加金额 + 说明，待 Requester 批准；待批准
+// 期间完工凭证表单不显示，#18）。前两个表单都在提交前用浏览器
 // getCurrentPosition 采集定位：成功回调里才写 location.* 隐藏字段，拿不到
-// 就不带定位照常提交（#40 人工确认）。已上传的照片用
+// 就不带定位照常提交（#40 人工确认）；Variation 表单不涉及照片 / 到场，
+// 不采集定位。已上传的照片用
 // PhotoWatermark 展示（Check-in 照片两列合并 beforePhotoRefsOf，#407；
 // showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
 // Worker 自己的照片不渲染文字层）。定位是隐私数据：错误响应只带固定
@@ -30,20 +33,23 @@ import {
   type EvidenceRejectedCode,
 } from "../core/evidence-rejected";
 import { beforePhotoRefsOf } from "../core/before-photos";
-import type { GeoFix } from "../core/ports";
+import type { Assignment, GeoFix } from "../core/ports";
 import {
   getServerDisputes,
   getServerMarketplace,
 } from "../core/marketplace.server";
+import { hasPendingVariation } from "../core/variation";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { formatNzd } from "../i18n/money";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Field, Input, Textarea } from "../ui/field";
+import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { StatusBadge } from "../ui/status-badge";
@@ -54,6 +60,7 @@ import {
   parseEvidenceForm,
   type EvidenceFieldErrors,
 } from "../worker/evidence-form";
+import { parseVariationForm } from "../worker/variation-form";
 
 /** GeoFix 下发前的串行化：capturedAt 转 ISO 字符串，组件里 new Date 还原。 */
 type SerializedGeoFix = {
@@ -117,6 +124,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.status === "accepted" && assignment.acceptedAt !== undefined
       ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
       : null;
+  // 待批准的 Variation（#399）：判定复用 hasPendingVariation（只看最后
+  // 一条，与 Core 的提出条件同源）；金额在服务端 formatNzd，说明按原文
+  // 下发（用户内容保存原文与原文语言，#5）。
+  let pendingVariation: { amount: string; note: string } | null = null;
+  if (hasPendingVariation(assignment)) {
+    // hasPendingVariation 已保证最后一条存在且为 pending。
+    const latest = assignment.variations[assignment.variations.length - 1];
+    pendingVariation = {
+      amount: formatNzd(latest.amount, lang),
+      note: latest.note.text,
+    };
+  }
   return {
     lang,
     title: job.title,
@@ -140,6 +159,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             location: geoFixData(assignment.evidence.location),
           },
     warrantyEndDate,
+    pendingVariation,
   };
 }
 
@@ -161,16 +181,31 @@ export function meta({ loaderData }: Route.MetaArgs) {
 async function conflictOrRethrow(
   commands: Commands,
   assignmentId: string,
-  intent: "checkIn" | "evidence",
+  intent: "checkIn" | "evidence" | "proposeVariation",
   error: unknown,
 ) {
   const latest = await commands.getAssignment(assignmentId);
-  const allowed =
-    intent === "checkIn" ? ["grabbed"] : ["checkedIn", "rejected"];
-  if (latest !== undefined && !allowed.includes(latest.status)) {
+  if (latest !== undefined && !allowsIntent(intent, latest)) {
     return data({ conflict: true }, { status: 409 });
   }
   throw error;
+}
+
+/** 重读到的 Assignment 是否仍允许该 intent 的操作（409 判定）。 */
+function allowsIntent(
+  intent: "checkIn" | "evidence" | "proposeVariation",
+  latest: Assignment,
+): boolean {
+  switch (intent) {
+    case "checkIn":
+      return latest.status === "grabbed";
+    case "evidence":
+      return latest.status === "checkedIn" || latest.status === "rejected";
+    case "proposeVariation":
+      // 不能只看状态：已有待批准的 Variation 时 Core 同样拒绝（#18），
+      // 重复提交要走 409 冲突提示，不能让 Core 抛错冒成 500。
+      return latest.status === "checkedIn" && !hasPendingVariation(latest);
+  }
 }
 
 /**
@@ -265,7 +300,34 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 既不是 checkIn 也不是 evidence 的 intent：只可能是手工构造的请求体。
+  if (intent === "proposeVariation") {
+    // 金额与说明先在解析模块整体校验（#399），失败 400 字段错误、不
+    // 回填提交值（写法同 evidence 分支）；错误键用 variationAmount /
+    // variationNote，与同页 evidence 表单的 note / photo 不串。
+    const parsed = parseVariationForm(fd, lang);
+    if (!parsed.ok) {
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    try {
+      await commands.proposeVariation(params.assignmentId, {
+        amount: parsed.amount,
+        note: parsed.note,
+      });
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      // 不动钱、不上传照片：没有照片证据被拒一类的前置分支，直接按
+      // 状态判 409 或重抛。
+      return conflictOrRethrow(
+        commands,
+        params.assignmentId,
+        "proposeVariation",
+        error,
+      );
+    }
+  }
+
+  // 既不是 checkIn、evidence 也不是 proposeVariation 的 intent：只可能是
+  // 手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
@@ -399,9 +461,12 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhotos, evidence } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhotos, evidence, pendingVariation } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
+  // action 的 fieldErrors 是 evidence / variation 两套表单错误的联合（键
+  // 不重叠：photo/note/location vs variationAmount/variationNote）：逐键用
+  // in 判存在再取值（键存在性检查，联合类型收窄），运行时语义同直接访问。
   const fieldErrors =
     actionData !== undefined && "fieldErrors" in actionData
       ? actionData.fieldErrors
@@ -409,18 +474,43 @@ export default function WorkerAssignmentPage() {
 
   // 字段错误文案：错误码是固定集合，字典 key 直接拼（同发布页的写法）。
   const photoError =
-    fieldErrors?.photo !== undefined
+    fieldErrors !== undefined &&
+    "photo" in fieldErrors &&
+    fieldErrors.photo !== undefined
       ? t(lang, `worker.assignment.error.photo.${fieldErrors.photo}`)
       : undefined;
   const noteError =
-    fieldErrors?.note !== undefined
+    fieldErrors !== undefined &&
+    "note" in fieldErrors &&
+    fieldErrors.note !== undefined
       ? t(lang, `worker.assignment.error.note.${fieldErrors.note}`)
       : undefined;
   const locationHint = t(lang, "worker.assignment.location.hint");
   const locatingLabel = t(lang, "worker.assignment.location.locating");
   const locationError =
-    fieldErrors?.location !== undefined
+    fieldErrors !== undefined &&
+    "location" in fieldErrors &&
+    fieldErrors.location !== undefined
       ? t(lang, "worker.assignment.error.location.invalid")
+      : undefined;
+  // Variation 表单（#399）的字段错误：金额三个价格码 + 说明三个文本码。
+  const variationAmountError =
+    fieldErrors !== undefined &&
+    "variationAmount" in fieldErrors &&
+    fieldErrors.variationAmount !== undefined
+      ? t(
+          lang,
+          `worker.assignment.variation.error.amount.${fieldErrors.variationAmount}`,
+        )
+      : undefined;
+  const variationNoteError =
+    fieldErrors !== undefined &&
+    "variationNote" in fieldErrors &&
+    fieldErrors.variationNote !== undefined
+      ? t(
+          lang,
+          `worker.assignment.variation.error.note.${fieldErrors.variationNote}`,
+        )
       : undefined;
 
   return (
@@ -544,7 +634,10 @@ export default function WorkerAssignmentPage() {
           </div>
         </Card>
       )}
-      {(status === "checkedIn" || status === "rejected") && (
+      {/* 完工凭证表单（#320）：checkedIn 且没有待批准 Variation（#399：
+          待批准期间不能提交完工，#18），或返工 rejected。 */}
+      {((status === "checkedIn" && pendingVariation === null) ||
+        status === "rejected") && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.evidence.title")}
@@ -581,6 +674,61 @@ export default function WorkerAssignmentPage() {
               )}
               <p className="text-[13px] text-muted-foreground">{locationHint}</p>
             </GeoLocatingForm>
+          </div>
+        </Card>
+      )}
+      {/* 待批准的 Variation（#399）：显示追加金额与说明原文。 */}
+      {pendingVariation !== null && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.variation.pending.title")}
+          </h3>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.variation.pending.amountLabel")}
+            <span className="ml-2 text-foreground tabular-nums">
+              {pendingVariation.amount}
+            </span>
+          </p>
+          {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.variation.pending.noteLabel")}
+          </p>
+          <p className="whitespace-pre-line text-sm">{pendingVariation.note}</p>
+          <p className="mt-3 text-[13px] text-muted-foreground">
+            {t(lang, "worker.assignment.variation.pending.hint")}
+          </p>
+        </Card>
+      )}
+      {/* 提出 Variation（#399）：仅 checkedIn 且没有待批准项；普通表单，
+          不采集定位（不涉及照片 / 到场）。 */}
+      {status === "checkedIn" && pendingVariation === null && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.variation.title")}
+          </h3>
+          <div className="mt-2">
+            <Form method="post" className="flex flex-col gap-4">
+              <input type="hidden" name="intent" value="proposeVariation" />
+              <Field
+                label={t(lang, "worker.assignment.variation.amountLabel")}
+                error={variationAmountError}
+              >
+                {(control) => (
+                  <MoneyInput name="variationAmount" required {...control} />
+                )}
+              </Field>
+              <Field
+                label={t(lang, "worker.assignment.variation.noteLabel")}
+                error={variationNoteError}
+              >
+                {(control) => (
+                  <Textarea name="variationNote" required {...control} />
+                )}
+              </Field>
+              <Button type="submit">
+                {t(lang, "worker.assignment.variation.submit")}
+              </Button>
+            </Form>
           </div>
         </Card>
       )}

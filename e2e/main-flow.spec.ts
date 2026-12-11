@@ -897,6 +897,63 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // Worker 在 UI 上提出 Variation（#399）：独立新工单（自己的 checkedIn 单，
+  // 不动主链路的 assignmentId，也不在主链上留 pending 卡住完工提交）。
+  // 提出不采集定位：普通表单直接提交。
+  test("Worker 在 UI 上提出 Variation（#399）", async () => {
+    const page = workerPage!;
+    const variationJob = await publishE2eJob(
+      "requester-1",
+      "E2E variation job",
+    );
+    const variationAssignment = await grabAndCheckIn("worker-1", variationJob.id);
+    await page.goto(`/worker/assignments/${variationAssignment.id}`);
+
+    // 1. checkedIn 且没有待批准：Variation 表单与完工凭证表单都在。
+    await expect(
+      page.getByRole("heading", { name: "Propose a variation" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Send for approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toBeVisible();
+
+    // 2. 金额填 abc 提交：金额字段下出现错误文案，表单留在原地，还没
+    //    写入待批准项（完工表单不受影响）。
+    await page.locator('input[name="variationAmount"]').fill("abc");
+    await page
+      .locator('textarea[name="variationNote"]')
+      .fill("Need to replace the tap washer.");
+    await page.getByRole("button", { name: "Send for approval" }).click();
+    await expect(page.getByText("Enter a valid amount.")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Send for approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toBeVisible();
+
+    // 3. 改成 50 提交：待批准卡片显示金额与说明原文，Variation 表单与
+    //    完工凭证表单都消失（#399：待批准期间不能提交完工）。
+    await page.locator('input[name="variationAmount"]').fill("50");
+    await page.getByRole("button", { name: "Send for approval" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toBeVisible();
+    await expect(page.getByText("NZ$50.00")).toBeVisible();
+    await expect(
+      page.getByText("Need to replace the tap washer."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Send for approval" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toHaveCount(0);
+  });
+
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
   // operator-2 在 Painting 编辑页点「停用」→ 列表状态变 Inactive；requester-1
   // 的发布页下拉不再出现 Painting；回来点「启用」→ 状态回 Active、下拉恢复。
