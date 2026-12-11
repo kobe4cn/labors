@@ -15,6 +15,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.descriptionTitle": "工作内容",
   "worker.jobDetail.grab": "抢单",
   "worker.jobDetail.taken": "已被抢走",
+  // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
+  "worker.jobDetail.viewMyAssignment": "查看我的工单",
   "worker.jobDetail.backToList": "返回抢单",
   // 质保期（#329）：抢单前显示 Category 快照的天数
   "worker.jobDetail.warranty": "质保",

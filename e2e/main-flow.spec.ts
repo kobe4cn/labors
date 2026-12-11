@@ -551,6 +551,31 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #578：本单 Worker 重开自己抢到的 Job 详情，底部是去 Assignment 详情
+  // 的入口，不是「已被抢走」；别的 Worker 仍是禁用的「已被抢走」（下面
+  // worker-2 的用例继续验证）。
+  test("worker-1 重开自己抢到的 Job 详情：入口去 Assignment，不是 Already grabbed（#578）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/jobs/${jobId}`);
+
+    const entry = page.getByRole("link", { name: "View my assignment" });
+    await expect(entry).toBeVisible();
+    await expect(entry).toHaveAttribute(
+      "href",
+      `/worker/assignments/${assignmentId}`,
+    );
+    await expect(
+      page.getByRole("button", { name: "Already grabbed" }),
+    ).toHaveCount(0);
+
+    // 入口直达 Assignment 详情。
+    await entry.click();
+    await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E main flow job" }),
+    ).toBeVisible();
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
