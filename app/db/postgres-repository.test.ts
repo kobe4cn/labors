@@ -24,7 +24,13 @@ import {
   FakeSmsSender,
   InMemoryPhotoStore,
 } from "../core/fakes";
-import type { Assignment, NewJob, Repository, User } from "../core/ports";
+import type {
+  Assignment,
+  Clock,
+  NewJob,
+  Repository,
+  User,
+} from "../core/ports";
 import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
@@ -1024,13 +1030,17 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     await Promise.all([poolA.end(), poolB.end()]);
   });
 
-  /** 用指定 Repository 建 Marketplace；时钟与支付网关两个进程共用。 */
+  /**
+   * 用指定 Repository 建 Marketplace；支付网关两个进程共用，时钟默认
+   * 共用、两池时钟不同时用 clockOverride 各传各的（#562）。
+   */
   function marketplace(
     repo: Repository,
     dueRules?: Array<(now: Date) => Promise<void>>,
+    clockOverride?: Clock,
   ): Marketplace {
     return createMarketplace({
-      clock,
+      clock: clockOverride ?? clock,
       repo,
       payments,
       notifier: new FakeNotifier(),
@@ -1117,6 +1127,88 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     await Promise.all([marketA.advanceToNow(), marketB.advanceToNow()]);
 
     expect(calls).toBe(1);
+  });
+
+  it("两池时钟不同（B 比 A 晚 1 秒）并发 advanceToNow：规则串行执行、从不重叠", async () => {
+    clock.advance(60_000);
+    // 两个进程各自用自己的时钟（生产里两台机器时钟本来就不一致），
+    // B 比 A 快 1 秒。谁先拿到锁取决于调度，两个分支都要断言到。
+    const clockA = new FakeClock(clock.now());
+    const clockB = new FakeClock(new Date(clock.now().getTime() + 1_000));
+    const T = clockA.now().getTime();
+
+    let active = 0;
+    let maxActive = 0;
+    const nows: number[] = [];
+    const rule = async (now: Date) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      nows.push(now.getTime());
+      // 短暂等待放大竞争窗口：没有数据库锁的两边会在这里重叠执行
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active -= 1;
+    };
+    const marketA = marketplace(new PostgresRepository(poolA), [rule], clockA);
+    const marketB = marketplace(new PostgresRepository(poolB), [rule], clockB);
+
+    // 不能用 Promise.all：B 先拿锁时 A 会抛 clock moved backwards，
+    // Promise.all 会把还没结束的另一次丢在半路
+    const results = await Promise.allSettled([
+      marketA.advanceToNow(),
+      marketB.advanceToNow(),
+    ]);
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+
+    // 锁让两边串行：规则从不并发执行（去掉锁 maxActive 会是 2）
+    expect(maxActive).toBe(1);
+    // 同一时间点不重复执行：两边收到的 now 本来就不同，不应再有重复
+    expect(new Set(nows).size).toBe(nows.length);
+    // 先拿锁的一方必定成功（库是空的），至多一个 rejected，
+    // 且只可能是时钟慢的 A 在 B 之后拿锁而抛的 clock moved backwards
+    expect(rejected.length).toBeLessThanOrEqual(1);
+    for (const r of rejected) {
+      expect(r.reason).toBeInstanceOf(Error);
+      expect((r.reason as Error).message).toMatch(/clock moved backwards/);
+    }
+    // A 先拿锁：A 按 T 跑一遍，B 拿锁后以自己的 T+1s 再跑一遍（按
+    // now 幂等处理到期项，两边都不抛错）；
+    // B 先拿锁：B 按 T+1s 跑一遍，A 拿锁后发现自己时钟早于已记录的
+    // 推进时间，按回拨处理抛错、规则不再执行
+    if (rejected.length === 0) {
+      expect(nows).toEqual([T, T + 1_000]);
+    } else {
+      expect(nows).toEqual([T + 1_000]);
+    }
+    // 两种分支下最终记录的都是更晚的 T+1s
+    const state = await new PostgresRepository(poolA).getSystemState();
+    expect(state?.lastAdvancedAt.getTime()).toBe(T + 1_000);
+  });
+
+  it("时钟慢的实例在快的实例推进之后调用：抛 clock moved backwards、规则不再执行", async () => {
+    clock.advance(60_000);
+    const clockA = new FakeClock(clock.now());
+    const clockB = new FakeClock(new Date(clock.now().getTime() + 1_000));
+    const T = clockA.now().getTime();
+
+    const nows: number[] = [];
+    const rule = async (now: Date) => {
+      nows.push(now.getTime());
+    };
+    const marketA = marketplace(new PostgresRepository(poolA), [rule], clockA);
+    const marketB = marketplace(new PostgresRepository(poolB), [rule], clockB);
+
+    // 已知缺口（时钟偏差的容忍处理见 #511 后续票）：这条把现状钉住，
+    // 后续改行为时它会变红提醒更新。
+    // 快的实例（B）先推进成功；慢的实例（A）随后调用，发现自己的
+    // now 早于 B 已记录的推进时间，按回拨处理抛错，规则不再执行。
+    await marketB.advanceToNow();
+    await expect(marketA.advanceToNow()).rejects.toThrow(
+      /clock moved backwards/,
+    );
+
+    expect(nows).toEqual([T + 1_000]);
   });
 });
 
