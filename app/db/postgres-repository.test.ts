@@ -375,6 +375,47 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(await repo.getJob(job.id)).toEqual({ ...job, status: "grabbed" });
   });
 
+  it("claimJob 先拿同一 Worker 的 advisory lock 再查重叠（#479）：锁被别的事务占着时阻塞、不同 Worker 不受影响，锁释放后照常完成", async () => {
+    // Promise.all 的并发用例在 PG 上常常不交错（第二个事务新建连接时
+    // 第一个已提交），去掉锁也能过；这里用另一条连接确定性地占住锁，
+    // 断言 claimJob 真的在等它——去掉 pg_advisory_xact_lock 这条就变红。
+    const held = await repo.saveJob(openJob("锁内被测的单"));
+    const other = await repo.saveJob(openJob("另一名 Worker 的单"));
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(hashtext($1))", [
+        "worker-1",
+      ]);
+
+      let settled = false;
+      const pending = repo
+        .claimJob(held.id, "worker-1", GRAB_AT)
+        .finally(() => {
+          settled = true;
+        });
+      // 不同 Worker 的锁键不同，不被这把锁挡住
+      expect(
+        await repo.claimJob(other.id, "worker-2", GRAB_AT),
+      ).toBeDefined();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect((await repo.getJob(held.id))?.status).toBe("open");
+
+      await holder.query("ROLLBACK");
+      released = true;
+      const claimed = await pending;
+      expect(claimed?.workerId).toBe("worker-1");
+      expect((await repo.getJob(held.id))?.status).toBe("grabbed");
+    } finally {
+      if (!released) {
+        await holder.query("ROLLBACK");
+      }
+      holder.release();
+    }
+  });
+
   it("两个 transitionAssignment（Promise.all）推进同一 Assignment，只有一次成功", async () => {
     const job = await repo.saveJob(openJob("并发推进"));
     const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);

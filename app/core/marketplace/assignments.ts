@@ -4,18 +4,85 @@ import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
 import type { Cents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
+import { checkCapturedAt } from "../photo-capture-time";
 import { hasPendingVariation, validateVariationInput } from "../variation";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { preconditionOf, recipientsFor } from "./shared";
 
+/** Grab 因平台限制被拒的原因码；后续票（按 Tier 的并发上限）会加 concurrencyLimit。 */
+export type GrabRejectedCode = "timeWindowOverlap";
+
+const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
+  timeWindowOverlap:
+    "worker has an in-progress assignment overlapping this job's time window",
+};
+
+/**
+ * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
+ * Window 重叠）：检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、
+ * 没有新 Assignment。界面提示在 #483；调用方用 isGrabRejectedError
+ * 判断，不要匹配错误文案。
+ */
+export class GrabRejectedError extends Error {
+  readonly code: GrabRejectedCode;
+
+  constructor(code: GrabRejectedCode) {
+    super(GRAB_REJECT_MESSAGES[code]);
+    this.name = "GrabRejectedError";
+    this.code = code;
+  }
+}
+
+/**
+ * 判断是否 Grab 限制的拒绝错误：优先 instanceof；路由测试的
+ * vi.resetModules() 会让 mock 里的 Core 与路由模块各持一份实例
+ *（class 不是同一个），instanceof 失效时按 name 兜底——构造函数
+ * 保证带 code，且 name 全仓唯一（写法同 isPublishJobRejectedError）。
+ */
+export function isGrabRejectedError(error: unknown): error is GrabRejectedError {
+  if (error instanceof GrabRejectedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "GrabRejectedError";
+}
+
+/**
+ * 逐张核对照片拍摄时间（#409）：有效期间是 grabbedAt 到服务端当前时刻、
+ * 前后各容差 10 分钟（#20 人工决定 Q2）。任一张越界（或值无效）抛
+ * EvidenceRejectedError("capturedOutOfWindow")；没有 capturedAt 的照片
+ * 本票放行（missing），照片证据 7/8 接上客户端后改拒。核对在定位校验
+ * 和上传之前：被拒时不留任何写入。
+ */
+function rejectOutOfWindowCapture(
+  photos: PhotoUpload[],
+  window: { grabbedAt: Date; now: Date },
+): void {
+  for (const photo of photos) {
+    const raw =
+      typeof photo === "object" && photo !== null && !(photo instanceof Uint8Array)
+        ? photo.capturedAt
+        : undefined;
+    if (checkCapturedAt(raw, window) === "outOfWindow") {
+      throw new EvidenceRejectedError("capturedOutOfWindow");
+    }
+  }
+}
+
 /** Grab 与 Assignment 履约相关命令（#466）。 */
 export interface AssignmentCommands {
-  /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
+  /**
+   * Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。与该
+   * Worker 进行中 Assignment 的 Time Window 重叠时抛 GrabRejectedError
+   * （code timeWindowOverlap，#479），Job 保持 open。
+   */
   grab(workerId: string, jobId: string): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
    * 张，#408）：grabbed → checkedIn。0 张抛
-   * EvidenceRejectedError("tooFewPhotos")，不上传、不推进状态。
+   * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
+   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
+   * EvidenceRejectedError("capturedOutOfWindow")。被拒时不上传、不推进
+   * 状态。
    */
   checkIn(
     workerId: string,
@@ -48,9 +115,11 @@ export interface AssignmentCommands {
   /**
    * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
    * 张数不得少于该 Job 发布时 Category 快照的 minPhotos（默认 2，#405），
-   * 不足抛 EvidenceRejectedError("tooFewPhotos")，不上传照片、不推进状态。
-   * 有待批准的 Variation 时拒绝（#18）：追加金额还没定，完工金额无从
-   * 算起。
+   * 不足抛 EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
+   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
+   * EvidenceRejectedError("capturedOutOfWindow")。被拒时不上传照片、不
+   * 推进状态。有待批准的 Variation 时拒绝（#18）：追加金额还没定，完工
+   * 金额无从算起。
    */
   submitCompletionEvidence(
     workerId: string,
@@ -76,6 +145,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
   return {
     async grab(workerId, jobId) {
+      // claimJob 在原子段里做完 Time Window 重叠检查与占单：重叠时抛
+      // GrabRejectedError（code timeWindowOverlap）原样冒出，Job 保持
+      // open（#479）；已不 open 时返回 undefined。
       const assignment = await repo.claimJob(jobId, workerId, clock.now());
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
@@ -103,6 +175,11 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (input.beforePhotos.length < 1) {
         throw new EvidenceRejectedError("tooFewPhotos");
       }
+      // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入
+      rejectOutOfWindowCapture(input.beforePhotos, {
+        grabbedAt: current.grabbedAt,
+        now: clock.now(),
+      });
       // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
       const location =
         input.location === undefined
@@ -212,6 +289,13 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (input.photos.length < (job?.category?.minPhotos ?? 2)) {
         throw new EvidenceRejectedError("tooFewPhotos");
       }
+      // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
+      // Rework 重交可能离 Grab 已好几天，期间只看 grabbedAt 下界，不用
+      // Job 的 Time Window。
+      rejectOutOfWindowCapture(input.photos, {
+        grabbedAt: current.grabbedAt,
+        now: clock.now(),
+      });
       // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
       const location =
         input.location === undefined

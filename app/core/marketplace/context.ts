@@ -63,7 +63,17 @@ export function createMarketplaceContext(
 export type PhotoUpload =
   | Uint8Array
   | string
-  | { data: Uint8Array; contentType?: unknown };
+  | {
+      data: Uint8Array;
+      contentType?: unknown;
+      /**
+       * 客户端 File.lastModified，未校验的外部输入，由 checkCapturedAt
+       * 核对（#409）：有效期间是 Grab 时刻到提交时刻 ±10 分钟，越界整单
+       * 拒绝。值可能是任何类型（字符串、数字……），不是 Date 就按
+       * outOfWindow 拒。
+       */
+      capturedAt?: unknown;
+    };
 
 /** put 单张照片（#319）：对象形式先过 contentType 白名单再交给存储。 */
 export async function putPhoto(

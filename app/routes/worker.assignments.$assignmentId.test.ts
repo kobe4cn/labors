@@ -654,6 +654,46 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
     }
   });
 
+  it("Core 拒绝签到（capturedOutOfWindow）：400 照片字段错误、不回显 message、不进日志、不推进（#409）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 路由目前只构造 { data, contentType }，越界 capturedAt 走不到命令，
+    // 只能 spy；接上客户端是照片证据 7/8 的事。
+    const restore = await rejectMarketplaceCommand(
+      "checkIn",
+      "capturedOutOfWindow",
+    );
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const result = (await action(
+        assignmentActionArgs(assignment.id, checkInForm(), { Cookie: cookie }),
+      )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+
+      // 拍摄时间类错误码与表单字段错误码同名直传（#404）。
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.photo).toBe("capturedOutOfWindow");
+      // 错误码固定、不拼提交值：响应不带 Core 的英文 message，拍摄时间
+      // 本身是隐私（#49），不得回显。
+      expect(JSON.stringify(result)).not.toContain("capture time");
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：状态没推进。
+      expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+      restore();
+    }
+  });
+
   it("已签到后重复签到：409（conflict），不匹配、不冒 500", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);

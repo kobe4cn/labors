@@ -28,11 +28,13 @@ import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
 import {
   CATEGORY_ID,
   createMarketplace,
+  isGrabRejectedError,
   NothingToPayError,
   PublishJobRejectedError,
 } from "./marketplace";
 import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
+import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import type {
   Category,
   Job,
@@ -832,6 +834,142 @@ describe("listOpenJobs / grab", () => {
     expect(notifier.notifications).toEqual([
       { userId: "r1", message: expect.stringContaining(job.id) },
     ]);
+  });
+
+  // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠的 Job 不能
+  // Grab。按小时偏移取时间段（validTimeWindow 的 start 是当天 08:00Z）。
+  function windowAt(startHour: number, endHour: number) {
+    const at = (hour: number) =>
+      new Date(new Date("2026-12-09T08:00:00.000Z").getTime() + hour * 3_600_000);
+    return { start: at(startHour - 8), end: at(endHour - 8) };
+  }
+
+  it("Time Window 与该 Worker 进行中 Assignment 重叠：抛 GrabRejectedError(timeWindowOverlap)，Job 仍 open、无 Assignment、不发通知（#479）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+
+    // 另一个 Requester 发布完全重叠的第二张（[10,14) ⊂ 同一天）
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(10, 14),
+    });
+
+    const rejection = await marketplace.grab("w1", second.id).then(
+      () => {
+        throw new Error("expected the overlapping grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("timeWindowOverlap");
+    }
+    // 拒绝不留副作用：Job 仍 open，没有 Assignment，也不发通知
+    expect((await marketplace.getJob(second.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
+    ).toHaveLength(1);
+    expect(notifier.notifications).toEqual([
+      { userId: "r1", message: expect.stringContaining(first.id) },
+    ]);
+  });
+
+  it("首尾相接（上一张 end == 下一张 start）不算重叠，能 Grab（#479）", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(12, 14),
+    });
+
+    const assignment = await marketplace.grab("w1", second.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect((await marketplace.getJob(second.id))?.status).toBe("grabbed");
+  });
+
+  it("不同 Worker 的时间段互不影响：w2 能 Grab 与 w1 进行中单重叠的 Job（#479）", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(8, 12),
+    });
+
+    const assignment = await marketplace.grab("w2", second.id);
+
+    expect(assignment.workerId).toBe("w2");
+    expect((await marketplace.getJob(second.id))?.status).toBe("grabbed");
+  });
+
+  it("已 accepted 的 Assignment 不算进行中：同一 Worker 能 Grab 重叠的新 Job（#479）", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    const assignment = await marketplace.grab("w1", first.id);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.accept("r1", assignment.id);
+
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(8, 12),
+    });
+    const next = await marketplace.grab("w1", second.id);
+
+    expect(next.status).toBe("grabbed");
+    expect((await marketplace.getJob(second.id))?.status).toBe("grabbed");
+  });
+
+  it("同一 Worker 并发 Grab 两张重叠单（Promise.all）只成功一张，另一张抛 GrabRejectedError 且 Job 仍 open（#479）", async () => {
+    const { marketplace } = await setup();
+    // 两张新单互相重叠（[20,24) 与 [22,26)），且都不与 w1 已有的单
+    // 重叠：并发时哪张先落地不定，但另一张必须因与刚落地的那张重叠被拒
+    const a = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(20, 24),
+    });
+    const b = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(22, 26),
+    });
+
+    const [first, second] = await Promise.all([
+      capture(marketplace.grab("w1", a.id)),
+      capture(marketplace.grab("w1", b.id)),
+    ]);
+
+    if (!first.ok || second.ok) {
+      throw new Error("expected exactly one of the overlapping grabs to succeed");
+    }
+    expect(first.value.workerId).toBe("w1");
+    expect(isGrabRejectedError(second.error)).toBe(true);
+    if (isGrabRejectedError(second.error)) {
+      expect(second.error.code).toBe("timeWindowOverlap");
+    }
+    // 被拒的那张 Job 仍是 open，Worker 手里只有一张 Assignment
+    const rejectedJob = second.error !== undefined && first.value.jobId === a.id ? b : a;
+    expect((await marketplace.getJob(rejectedJob.id))?.status).toBe("open");
+    expect((await marketplace.getJob(first.value.jobId))?.status).toBe("grabbed");
   });
 });
 
@@ -1963,6 +2101,113 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const after = await marketplace.getAssignment(assignment.id);
     expect(after?.status).toBe("grabbed");
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("照片拍摄时间越界被拒：抛 capturedOutOfWindow、不上传、不推进状态、不记账（#409）", async () => {
+    const { marketplace, photos, assignment, clock } = await grabbedAssignment();
+
+    // grabbedAt 是 NOW；提交时刻拨后 1 小时，有效期间是
+    // [NOW − 10min, NOW + 1h + 10min]（#20 人工决定 Q2）
+    clock.advance(60 * 60 * 1000);
+    const outOfWindowCapturedAt = [
+      { label: "比下界早 1ms", capturedAt: new Date(NOW.getTime() - CAPTURE_TOLERANCE_MS - 1) },
+      { label: "比上界晚 1ms", capturedAt: new Date(NOW.getTime() + 60 * 60 * 1000 + CAPTURE_TOLERANCE_MS + 1) },
+      { label: "Invalid Date", capturedAt: new Date(Number.NaN) },
+      { label: "ISO 字符串（非 Date）", capturedAt: "2026-12-08T08:30:00.000Z" },
+    ];
+    for (const { label: _label, capturedAt } of outOfWindowCapturedAt) {
+      const rejected = await marketplace
+        .checkIn("w1", assignment.id, {
+          beforePhotos: [{ data: new Uint8Array([1]), capturedAt }],
+        })
+        .catch((error: unknown) => error);
+      expect(isEvidenceRejectedError(rejected)).toBe(true);
+      expect(
+        isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+      ).toBe("capturedOutOfWindow");
+    }
+
+    // 不上传照片、状态不变、不记账
+    expect(photos.puts).toEqual([]);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // Check-in 成功后，Completion Evidence 同样核对：第二张越界整单拒绝
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [{ data: new Uint8Array([1]), capturedAt: new Date(NOW.getTime() + 30 * 60 * 1000) }],
+    });
+    const rejectedEvidence = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [
+          { data: new Uint8Array([2]), capturedAt: NOW },
+          { data: new Uint8Array([3]), capturedAt: new Date(Number.NaN) },
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejectedEvidence)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejectedEvidence) ? rejectedEvidence.code : undefined,
+    ).toBe("capturedOutOfWindow");
+
+    // 只有 Check-in 的 Before Photo 上传了，状态不变、不记账
+    expect(photos.puts).toHaveLength(1);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "checkedIn",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("定位与拍摄时间同时非法：抛的是 capturedOutOfWindow（核对在前，#409）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    const rejected = await marketplace
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [
+          { data: new Uint8Array([1]), capturedAt: new Date("2020-01-01T00:00:00.000Z") },
+        ],
+        location: { lat: 90.00001, lng: 174.763331, accuracyM: 12.6, capturedAt: new Date(NOW.getTime() + 30_000) },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejected)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+    ).toBe("capturedOutOfWindow");
+    expect(photos.puts).toEqual([]);
+  });
+
+  it("照片拍摄时间在两端边界放行，无 capturedAt 本票放行（#409）", async () => {
+    const { marketplace, photos, assignment, clock } = await grabbedAssignment();
+
+    // 下界：正好 Grab 前 10 分钟
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [
+        { data: new Uint8Array([1]), capturedAt: new Date(NOW.getTime() - CAPTURE_TOLERANCE_MS) },
+      ],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.beforePhotoRefs).toHaveLength(1);
+
+    // 上界：正好提交后 10 分钟（提交时刻 NOW + 1h）；第二张不带
+    // capturedAt（missing 本票放行，7/8 接上客户端后改拒）
+    clock.advance(60 * 60 * 1000);
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: [
+          { data: new Uint8Array([2]), capturedAt: new Date(NOW.getTime() + 60 * 60 * 1000 + CAPTURE_TOLERANCE_MS) },
+          { data: new Uint8Array([3]) },
+          "after-photo-bytes",
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence?.photoRefs).toHaveLength(3);
+    expect(photos.puts).toHaveLength(4);
   });
 
   it("Check-in 交 2 张 Before Photo：beforePhotoRefs 长度 2、旧列不设、字节可取回（#408）", async () => {
