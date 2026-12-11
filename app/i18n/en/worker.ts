@@ -67,6 +67,8 @@ export default {
   "worker.assignment.error.intent": "Unknown form submission.",
   // Acceptance 之后显示质保到期日（#329）
   "worker.assignment.warrantyEndsAt": "Warranty ends",
+  // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
+  "worker.assignment.address": "Address",
   // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准
   "worker.assignment.variation.title": "Propose a variation",
   "worker.assignment.variation.amountLabel": "Additional amount (NZD)",

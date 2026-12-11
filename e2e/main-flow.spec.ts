@@ -549,6 +549,16 @@ test.describe.serial("主链路", () => {
         .getByRole("heading", { level: 1 })
         .locator("span", { hasText: /^Grabbed$/ }),
     ).toBeVisible();
+    // 地址（#577，票面 Browser check）：Acceptance 之前显示完整地址
+    //（街道、suburb、city、postcode，夹具地址见 support/flow.ts），页面
+    // 里没有 requester 电话（任何时候都不下发）。标签与数值是同一段落
+    // 里的两个节点（「Address1 Smoke Test Lane…」），断言分开写（写法
+    // 同上面的质保期）。
+    await expect(page.getByText("Address")).toBeVisible();
+    await expect(
+      page.getByText("1 Smoke Test Lane, Mount Wellington, Auckland, 1060"),
+    ).toBeVisible();
+    expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
   // #578：本单 Worker 重开自己抢到的 Job 详情，底部是去 Assignment 详情
@@ -1611,6 +1621,14 @@ test.describe.serial("主链路", () => {
     // 断言分开写。
     await expect(page.getByText("Warranty ends")).toBeVisible();
     await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
+    // 地址（#577）：Acceptance 之后只剩 suburb 和 city，街道与 postcode
+    // 不再出现，电话仍然没有。
+    await expect(
+      page.getByText("Mount Wellington, Auckland"),
+    ).toBeVisible();
+    await expect(page.getByText("1 Smoke Test Lane")).toHaveCount(0);
+    await expect(page.getByText("1060", { exact: true })).toHaveCount(0);
+    expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
   test("第二张 Job：打回 → 重交 → 第二次打回进入 Dispute", async () => {
