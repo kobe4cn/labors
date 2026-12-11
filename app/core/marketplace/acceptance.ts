@@ -198,10 +198,20 @@ export async function autoRejectVariationDue(
     if (!isVariationExpired(current, now)) {
       continue;
     }
-    await repo.transitionAssignment(
-      respondToLatestVariation(current, "rejected", now),
-      preconditionOf("checkedIn", current),
-    );
+    // 单条失败不拖垮其他规则：吞掉异常、继续下一条。到期判定只看时间，
+    // 下次推进自然重试。
+    try {
+      await repo.transitionAssignment(
+        respondToLatestVariation(current, "rejected", now),
+        preconditionOf("checkedIn", current),
+      );
+    } catch (error) {
+      // 只写 assignment id 与错误类型：message 可能含隐私
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(
+        `variation auto-reject failed for assignment ${current.id}: ${errorName}`,
+      );
+    }
   }
 }
 

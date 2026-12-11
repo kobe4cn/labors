@@ -3571,6 +3571,72 @@ describe("Variation 提出（#18）", () => {
         expect(statusesAtRule).toEqual(["rejected"]);
       });
 
+      it("单条 transitionAssignment 抛错：advanceToNow 不抛错、另一条照常 rejected、注入的 dueRules 照常执行；去掉故障后再推进，失败那条也 rejected", async () => {
+        let ruleCalls = 0;
+        const { marketplace, clock, repo, assignment: failing } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID, {
+            dueRules: [
+              async () => {
+                ruleCalls += 1;
+              },
+            ],
+          });
+        const job2 = await marketplace.publishJob({
+          ...publishInput("r1"),
+          categoryId: ZERO_FEE_CATEGORY_ID,
+        });
+        const grabbed2 = await marketplace.grab("w2", job2.id);
+        await marketplace.checkIn("w2", grabbed2.id, {
+          beforePhotos: ["before-photo-bytes"],
+        });
+        const other = await marketplace.proposeVariation(
+          "w2",
+          grabbed2.id,
+          variationInput(),
+        );
+
+        // 包一层 repo：只让 failing 那条的条件更新抛错（模拟 PG 序列化失败）
+        let faulty = true;
+        const original = repo.transitionAssignment.bind(repo);
+        repo.transitionAssignment = (next, expected) => {
+          if (faulty && next.id === failing.id) {
+            return Promise.reject(new Error("could not serialize access"));
+          }
+          return original(next, expected);
+        };
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+          await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+          expect(
+            (await marketplace.getAssignment(other.id))?.variations[0].status,
+          ).toBe("rejected");
+          expect(
+            (await marketplace.getAssignment(failing.id))?.variations[0].status,
+          ).toBe("pending");
+          expect(ruleCalls).toBe(1);
+          // 日志只写 assignment id 与错误类型，不写 message
+          expect(errorSpy).toHaveBeenCalledWith(
+            expect.stringContaining(failing.id),
+          );
+          expect(errorSpy.mock.calls.flat().join(" ")).not.toContain(
+            "could not serialize access",
+          );
+        } finally {
+          errorSpy.mockRestore();
+        }
+
+        faulty = false;
+        clock.advance(60 * 1000);
+        await marketplace.advanceToNow();
+
+        const recovered = await marketplace.getAssignment(failing.id);
+        expect(recovered?.variations[0].status).toBe("rejected");
+        expect(recovered?.variations[0].respondedAt).toEqual(clock.now());
+        expect(ruleCalls).toBe(2);
+      });
+
       it("手动拒绝：FEE 余额不变、账本不新增条目（plumbing 的 5% + $0.30，非零）", async () => {
         const { marketplace, assignment } =
           await pendingVariationOn("plumbing");
