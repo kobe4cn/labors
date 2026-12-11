@@ -200,6 +200,32 @@ test.describe.serial("主链路", () => {
     await expect(plumbingOption).toHaveText("Plumbing");
   });
 
+  // #383：发布页渲染四个 Equipment 复选框。生产构建没有支付网关，UI
+  // 发不了单（发布结果的断言在路由测试），这里看渲染与双语显示名；
+  // 勾选 → 确认 → 返回修改的回显由浏览器验收在开发服务上覆盖。
+  test("发布页：四个 Equipment 复选框按语言显示名称（#383）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    await expect(page.getByText("Required equipment")).toBeVisible();
+    await expect(
+      page.locator('input[name="requiredEquipment"]'),
+    ).toHaveCount(4);
+    for (const name of ["Car", "Ute", "Van", "Trailer"]) {
+      await expect(page.getByLabel(name, { exact: true })).toBeVisible();
+    }
+
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await expect(page.getByText("所需设备")).toBeVisible();
+    for (const name of ["轿车", "厢式货车", "Trailer"]) {
+      await expect(page.getByLabel(name, { exact: true })).toBeVisible();
+    }
+
+    // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(page.getByLabel("Car", { exact: true })).toBeVisible();
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {

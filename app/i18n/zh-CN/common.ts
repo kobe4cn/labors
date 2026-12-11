@@ -146,6 +146,13 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.devUi.shells.requesterMobileNavLabel": "发单方手机导航",
   "common.devUi.shells.operatorNavLabel": "运营主导航",
   "common.watermark.noLocation": "未提供定位",
+  // Equipment 显示名（#383）：Requester 发布表单与之后的 Worker 设置页
+  // 共用；译名与 GLOSSARY「Equipment」一致，id 来自 core 的 EQUIPMENT_IDS。
+  "common.equipment.label": "所需设备",
+  "common.equipment.car": "轿车",
+  "common.equipment.ute": "Ute",
+  "common.equipment.van": "厢式货车",
+  "common.equipment.trailer": "Trailer",
 };
 
 export default zhCN;
