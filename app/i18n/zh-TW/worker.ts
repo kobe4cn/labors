@@ -107,7 +107,7 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.me.tier.jobsShortBefore": "還差",
   "worker.me.tier.jobsShortAfter": "單",
   "worker.me.tier.minAverageRating": "平均分需達到",
-  "worker.me.tier.requiresCredential": "需要平台核驗的 Credential",
+  "worker.me.tier.requiresCredential": "需要平台核驗的資質",
   "worker.me.tier.reachedTop": "已達最高檔。",
 };
 

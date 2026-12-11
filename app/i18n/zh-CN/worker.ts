@@ -105,7 +105,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.tier.jobsShortBefore": "还差",
   "worker.me.tier.jobsShortAfter": "单",
   "worker.me.tier.minAverageRating": "平均分需达到",
-  "worker.me.tier.requiresCredential": "需要平台核验的 Credential",
+  "worker.me.tier.requiresCredential": "需要平台核验的资质",
   "worker.me.tier.reachedTop": "已达最高档。",
 };
 
