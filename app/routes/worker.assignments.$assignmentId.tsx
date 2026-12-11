@@ -362,6 +362,35 @@ function clearLocationFields(form: HTMLFormElement) {
 }
 
 /**
+ * 按当前选中的非空文件重建 photoCapturedAt 隐藏字段（#555）：值取
+ * File.lastModified（客户端可伪造，只用于 Core 的拍摄时间窗核对 #409，
+ * 不回显不落日志）。每次提交先删旧再生成：400 打回后重交时文件数可能
+ * 变了，个数对不上服务端会整组忽略。字段个数跟着文件数走，所以动态
+ * 生成、不放进 JSX（定位字段是固定四个，才可以写死）。
+ */
+function writeCapturedAtFields(form: HTMLFormElement) {
+  for (const field of form.querySelectorAll<HTMLInputElement>(
+    'input[name="photoCapturedAt"]',
+  )) {
+    field.remove();
+  }
+  const fileInput = form.querySelector<HTMLInputElement>('input[type="file"]');
+  if (fileInput === null) {
+    return;
+  }
+  for (const file of Array.from(fileInput.files ?? [])) {
+    if (file.size === 0) {
+      continue;
+    }
+    const field = document.createElement("input");
+    field.type = "hidden";
+    field.name = "photoCapturedAt";
+    field.value = String(file.lastModified);
+    form.appendChild(field);
+  }
+}
+
+/**
  * 提交前在浏览器采集定位（#320 验收 2）：只有 getCurrentPosition 成功
  * 回调里才把 location.* 写进隐藏字段再提交；拿不到（拒绝、失败、浏览器
  * 不支持）时不写、照常提交（#40 人工确认：视为「未提供定位」）。隐藏
@@ -398,6 +427,8 @@ function GeoLocatingForm({
     // 每次采集前清空上一次写入的定位：400 打回后重交时如果这次拿不到
     // 定位，不能把上次的旧坐标一起提交。
     clearLocationFields(form);
+    // 拍摄时间同样每次提交按当前文件重建（文件选择在两次提交间可能变）。
+    writeCapturedAtFields(form);
     const geolocation = navigator.geolocation;
     if (geolocation === undefined) {
       resubmitRef.current = true;

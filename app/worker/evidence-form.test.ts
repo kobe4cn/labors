@@ -5,18 +5,23 @@
 // 控制字符 → invalidCharacters，超长 → tooLong，斜杠 / 协议 / 非 ASCII
 // 近形字符照常放行（#227）。定位是隐私数据：失败结果里只有固定错误码，
 // 绝不带原始值（断言 toEqual 整个返回形状，多一个键都会红）。
+// #555 起照片还带拍摄时间 photoCapturedAt（客户端 File.lastModified 的
+// 毫秒串）：解析层只做形状判定，非法 / 个数不齐一律视同未提供，是否
+// 拒绝由 Core 的窗口核对（#409）判。
 import { describe, expect, it } from "vitest";
 
 import {
   MAX_NOTE_LENGTH,
   MAX_PHOTOS,
   MAX_PHOTO_BYTES,
+  parseCapturedAtField,
   parseCheckInForm,
   parseEvidenceForm,
 } from "./evidence-form";
 import {
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -87,6 +92,99 @@ describe("parseCheckInForm：合法输入", () => {
       input: {
         beforePhotos: [
           { data: jpgBytes(), contentType: "image/jpeg" },
+          { data: jpgBytes(), contentType: "image/jpeg" },
+        ],
+      },
+    });
+  });
+
+  it("photoCapturedAt 按顺序解析进每张照片的 capturedAt（#555）", async () => {
+    const fd = new FormData();
+    fd.append("photo", jpgFile("before-1.jpg"));
+    fd.append("photoCapturedAt", "1768000000000");
+    fd.append("photo", jpgFile("before-2.jpg"));
+    fd.append("photoCapturedAt", "1768000001000");
+
+    const result = await parseCheckInForm(fd, NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        beforePhotos: [
+          {
+            data: jpgBytes(),
+            contentType: "image/jpeg",
+            capturedAt: new Date(1768000000000),
+          },
+          {
+            data: jpgBytes(),
+            contentType: "image/jpeg",
+            capturedAt: new Date(1768000001000),
+          },
+        ],
+      },
+    });
+  });
+
+  it("photoCapturedAt 个数与非空文件不一致 → 全部不带、仍是 ok（#555）", async () => {
+    const fd = new FormData();
+    fd.append("photo", jpgFile("before-1.jpg"));
+    fd.append("photo", jpgFile("before-2.jpg"));
+    fd.append("photoCapturedAt", "1768000000000");
+
+    const result = await parseCheckInForm(fd, NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        beforePhotos: [
+          { data: jpgBytes(), contentType: "image/jpeg" },
+          { data: jpgBytes(), contentType: "image/jpeg" },
+        ],
+      },
+    });
+  });
+
+  it("空文件不计入对位：1 张非空 + 1 个空控件 + 1 个字段 → 挂到非空那张（#555）", async () => {
+    const fd = new FormData();
+    fd.append("photo", jpgFile("before-1.jpg"));
+    fd.append("photo", new File([], "empty.jpg", { type: "image/jpeg" }));
+    fd.append("photoCapturedAt", "1768000000000");
+
+    const result = await parseCheckInForm(fd, NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        beforePhotos: [
+          {
+            data: jpgBytes(),
+            contentType: "image/jpeg",
+            capturedAt: new Date(1768000000000),
+          },
+        ],
+      },
+    });
+  });
+
+  it("个数一致但某条不是纯数字 → 那张不带 capturedAt，其余照常挂（#555）", async () => {
+    const fd = new FormData();
+    fd.append("photo", jpgFile("before-1.jpg"));
+    fd.append("photoCapturedAt", "1768000000000");
+    fd.append("photo", jpgFile("before-2.jpg"));
+    fd.append("photoCapturedAt", "2027-01-10T07:30:00Z");
+
+    const result = await parseCheckInForm(fd, NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        beforePhotos: [
+          {
+            data: jpgBytes(),
+            contentType: "image/jpeg",
+            capturedAt: new Date(1768000000000),
+          },
           { data: jpgBytes(), contentType: "image/jpeg" },
         ],
       },
@@ -347,6 +445,59 @@ describe("parseEvidenceForm：合法输入与边界", () => {
     expect(result).toEqual({ ok: false, fieldErrors: { photo: "tooMany" } });
   });
 
+  it("photoCapturedAt 按顺序解析进每张照片的 capturedAt（#555）", async () => {
+    const fd = new FormData();
+    fd.append("photos", jpgFile("done-1.jpg"));
+    fd.append("photoCapturedAt", "1768000000000");
+    fd.append("photos", jpgFile("done-2.jpg"));
+    fd.append("photoCapturedAt", "1768000001000");
+    fd.append("note", "All done.");
+
+    const result = await parseEvidenceForm(fd, "en", NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        photos: [
+          {
+            data: jpgBytes(),
+            contentType: "image/jpeg",
+            capturedAt: new Date(1768000000000),
+          },
+          {
+            data: jpgBytes(),
+            contentType: "image/jpeg",
+            capturedAt: new Date(1768000001000),
+          },
+        ],
+        note: { text: "All done.", lang: "en" },
+      },
+    });
+  });
+
+  it("photoCapturedAt 个数与非空文件不一致 → 全部不带、仍是 ok（#555）", async () => {
+    const fd = new FormData();
+    fd.append("photos", jpgFile("done-1.jpg"));
+    fd.append("photos", jpgFile("done-2.jpg"));
+    fd.append("photoCapturedAt", "1768000000000");
+    fd.append("photoCapturedAt", "1768000001000");
+    fd.append("photoCapturedAt", "1768000002000");
+    fd.append("note", "All done.");
+
+    const result = await parseEvidenceForm(fd, "en", NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        photos: [
+          { data: jpgBytes(), contentType: "image/jpeg" },
+          { data: jpgBytes(), contentType: "image/jpeg" },
+        ],
+        note: { text: "All done.", lang: "en" },
+      },
+    });
+  });
+
   it(`单张恰好 ${MAX_PHOTO_BYTES} 字节：通过；多 1 字节 → tooLarge`, async () => {
     const atLimit = new FormData();
     atLimit.append(
@@ -567,5 +718,64 @@ describe("parseEvidenceForm × 恶意输入用例集", () => {
         fieldErrors: { location: "invalid" },
       });
     }
+  });
+});
+
+describe("parseCapturedAtField × 恶意输入用例集", () => {
+  // #555：photoCapturedAt 是客户端隐藏字段（File.lastModified 的毫秒
+  // 串），只认 1–15 位 ASCII 数字，其余一律 undefined（视同未提供拍摄
+  // 时间，交给 Core 的窗口核对 #409），不抛错、不放行原值。
+  it.each(controlChars)("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  it.each(slashBackslash)("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  it.each(protocolAndAt)("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  it.each(nonAsciiLookalikes)("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  // 全角数字是数字近形字符：Number() 会把它当数字解析，必须先挡非 ASCII。
+  it.each(fullWidthDigits)("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  it.each(emptyAndLong)("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  // FormData 里能出现的非字符串只有 File；直传 unknown 也覆盖数字、数组
+  // （只有一个合法值的数组会被强转放行）、Symbol（typeof 关卡先挡）。
+  it.each(nonStrings)("$label：返回 undefined，不抛 TypeError", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  it.each([
+    { label: "负数 -1768000000000", value: "-1768000000000" },
+    { label: "小数 1768000000000.5", value: "1768000000000.5" },
+    { label: "16 位数字（超上限）", value: "1000000000000000" },
+    { label: "带前导 +", value: "+1768000000000" },
+    { label: "十六进制 0x10", value: "0x10" },
+    { label: "科学计数 1e12", value: "1e12" },
+    { label: "首尾空白 ' 1768000000000 '", value: " 1768000000000 " },
+    { label: "下划线分隔 1_76", value: "1_76" },
+  ])("$label：返回 undefined", ({ value }) => {
+    expect(parseCapturedAtField(value)).toBeUndefined();
+  });
+
+  it("合法输入：1–15 位 ASCII 数字转 Date（两端与满 15 位）", () => {
+    expect(parseCapturedAtField("0")).toEqual(new Date(0));
+    expect(parseCapturedAtField(String(Date.parse("2027-01-10T07:30:00Z")))).toEqual(
+      new Date("2027-01-10T07:30:00Z"),
+    );
+    expect(parseCapturedAtField("999999999999999")).toEqual(
+      new Date(999999999999999),
+    );
   });
 });
