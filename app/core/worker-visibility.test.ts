@@ -4,6 +4,7 @@
 // 10–11 km 之间，保证「半径 10 不可见、11 可见」的取值有意义）。
 import { describe, expect, it } from "vitest";
 
+import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { haversineKm } from "./geo";
 import { lookupSuburb } from "./nz-suburbs";
 import type { Job, WorkerProfile } from "./ports";
@@ -77,6 +78,35 @@ describe("isJobVisibleToWorker", () => {
     expect(
       isJobVisibleToWorker(baseProfile({ equipment: ["ute", "car"] }), baseJob()),
     ).toBe(false);
+  });
+
+  it("送货类 Job 要求 trailer、Worker 没有（#474 回归）：不可见；装备齐全：可见", () => {
+    // 送货类单（#474）：Category 换成 delivery，Equipment 要求 trailer。
+    // 送达地址（Ponsonby）不参与可见性——Service Area 按取货地址判断
+    // （#12 决定 2）。
+    const deliveryJob = baseJob({
+      category: snapshotOf(
+        PRESET_CATEGORIES.find((category) => category.id === "delivery")!,
+      ),
+      dropoffStreet: "128 Ponsonby Road",
+      dropoffSuburb: "Ponsonby",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1011",
+      pickupReference: "PM-48213",
+      cargoSize: "12 lengths of 4.8 m timber",
+      cargoWeightKg: 180,
+      requiredEquipment: ["trailer"],
+    });
+    // 基准 Profile 的 categoryIds 是 plumbing：换成 delivery 才过
+    // Category 这一条，让 Equipment 成为唯一的不可见原因。
+    const deliveryProfile = baseProfile({ categoryIds: ["delivery"] });
+    expect(
+      isJobVisibleToWorker(
+        { ...deliveryProfile, equipment: ["ute", "car"] },
+        deliveryJob,
+      ),
+    ).toBe(false);
+    expect(isJobVisibleToWorker(deliveryProfile, deliveryJob)).toBe(true);
   });
 
   it("Job 不要求 Equipment（undefined / 空数组）时视为满足：可见", () => {

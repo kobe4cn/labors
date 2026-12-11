@@ -90,6 +90,23 @@ export async function publishE2eJob(
       city: "Auckland",
       postcode: "1060",
     },
+    // 送货字段（#474）：delivery 类必填（#329 的 0 天质保用例经这里
+    // 发 delivery 单），取值同 app/db/seed-demo.ts 的演示单。
+    ...(categoryId === "delivery"
+      ? {
+          delivery: {
+            dropoff: {
+              street: "128 Ponsonby Road",
+              suburb: "Ponsonby",
+              city: "Auckland",
+              postcode: "1011",
+            },
+            pickupReference: "PM-48213",
+            cargoSize: "12 lengths of 4.8 m timber",
+            cargoWeightKg: 180,
+          },
+        }
+      : {}),
   });
 }
 

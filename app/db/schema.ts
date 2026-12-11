@@ -89,6 +89,19 @@ export const categories = pgTable(
   ],
 );
 
+/**
+ * Credential 类型（#492）：五个预置由迁移写入（生产环境 seed() 抛错，
+ * 预置只能放迁移）。名称两种语言都必填、直接存 names（#14 的 decided
+ * 决定：不像 Category 预置那样走 i18n 字典）。停用只置 active=false，
+ * 不删行（历史申请仍引用该类型）。
+ */
+export const credentialTypes = pgTable("credential_types", {
+  id: text("id").primaryKey(),
+  names: jsonb("names").$type<{ en: string; "zh-CN": string }>().notNull(),
+  active: boolean("active").notNull().default(true),
+  sortOrder: integer("sort_order").notNull(),
+});
+
 export const jobs = pgTable("jobs", {
   id: text("id").primaryKey(),
   seq: bigserial("seq", { mode: "number" }).notNull().unique(),

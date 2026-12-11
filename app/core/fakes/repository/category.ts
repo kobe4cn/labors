@@ -1,7 +1,14 @@
-// 内存 Repository 的 Category 部分（#466 从 fakes.ts 拆出）。
+// 内存 Repository 的 Category 与 Credential 类型部分（#466 从 fakes.ts 拆出）。
 
 import { PRESET_CATEGORIES } from "../../category";
-import type { Category, CategoryRepository, CreateCategoryResult } from "../../ports";
+import { PRESET_CREDENTIAL_TYPES } from "../../credential-type";
+import type {
+  Category,
+  CategoryRepository,
+  CreateCategoryResult,
+  CreateCredentialTypeResult,
+  CredentialType,
+} from "../../ports";
 import { InMemoryLedgerStore } from "./ledger";
 
 /** Category 的嵌套结构（费率、Price Guide、names）也要复制，防止外部改到存储。 */
@@ -15,6 +22,11 @@ function copyCategory(category: Category): Category {
     // names 浅拷贝成新对象：调用方改副本不动存储（ADR 0008）。
     ...(category.names === undefined ? {} : { names: { ...category.names } }),
   };
+}
+
+/** CredentialType 的 names 也要复制成新对象，防止外部改到存储。 */
+function copyCredentialType(type: CredentialType): CredentialType {
+  return { ...type, names: { ...type.names } };
 }
 
 /** Category 层（#466）。 */
@@ -61,5 +73,50 @@ export class InMemoryCategoryStore extends InMemoryLedgerStore implements Catego
     const stored = copyCategory(category);
     this.categories.set(category.id, stored);
     return { ok: true, category: copyCategory(stored) };
+  }
+
+  /**
+   * Credential 类型（#492）：与 categories 一样是平台维护的字典数据，
+   * 构造时装入预置（迁移后 PG 状态一致），reset 不清。
+   */
+  protected readonly credentialTypes = new Map<string, CredentialType>(
+    PRESET_CREDENTIAL_TYPES.map((type) => [type.id, copyCredentialType(type)]),
+  );
+
+  async listCredentialTypes(): Promise<CredentialType[]> {
+    // 排序与 listCategories 同一条规则（对齐 PG 的 ORDER BY sort_order, id）。
+    return [...this.credentialTypes.values()]
+      .sort((a, b) => {
+        if (a.sortOrder !== b.sortOrder) {
+          return a.sortOrder - b.sortOrder;
+        }
+        if (a.id < b.id) return -1;
+        if (a.id > b.id) return 1;
+        return 0;
+      })
+      .map(copyCredentialType);
+  }
+
+  async getCredentialType(id: string): Promise<CredentialType | undefined> {
+    const type = this.credentialTypes.get(id);
+    return type === undefined ? undefined : copyCredentialType(type);
+  }
+
+  async saveCredentialType(type: CredentialType): Promise<CredentialType> {
+    const stored = copyCredentialType(type);
+    this.credentialTypes.set(type.id, stored);
+    return copyCredentialType(stored);
+  }
+
+  async createCredentialType(
+    type: CredentialType,
+  ): Promise<CreateCredentialTypeResult> {
+    // 只插入（同 createCategory 的语义）：id 已存在时不动已有行。
+    if (this.credentialTypes.has(type.id)) {
+      return { ok: false, reason: "duplicate-id" };
+    }
+    const stored = copyCredentialType(type);
+    this.credentialTypes.set(type.id, stored);
+    return { ok: true, type: copyCredentialType(stored) };
   }
 }

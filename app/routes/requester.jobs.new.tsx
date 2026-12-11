@@ -266,6 +266,12 @@ export default function RequesterNewJobPage() {
     if (field === "categoryId" && code === "required") {
       return t(lang, "category.error.required");
     }
+    // 送货字段的两个错误码（#474）：发布页还没有送货字段的输入
+    // （表单与文案都在 #475），先不显示文案；这里必须先判掉，否则
+    // 模板键不在 i18n 字典的 MessageKey 里过不了 typecheck。
+    if (code === "deliveryFieldMissing" || code === "deliveryFieldInvalid") {
+      return undefined;
+    }
     return t(lang, `requester.postJob.error.${code}`);
   };
 
