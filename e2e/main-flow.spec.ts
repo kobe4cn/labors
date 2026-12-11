@@ -152,6 +152,36 @@ test.describe.serial("主链路", () => {
     await operatorPage?.context().close();
   });
 
+  // #572：公共首页换成简单欢迎页（模板 Welcome 已删），文案走字典。只覆盖
+  // en / zh-CN（zh-TW 按 #584 的决定整体删除，不新增专门用例）。未登录时
+  // 语言走 lang cookie；断言完切回英文，不把语言偏好漏给后面的步骤
+  // （同 #362 的写法）。
+  test("首页：未登录看到欢迎文案与登录链接，语言切换生效（#572）", async () => {
+    const page = requesterPage!;
+    await page.goto("/");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Welcome to Labors",
+    );
+    await expect(
+      page.getByRole("link", { name: "Log in" }),
+    ).toHaveAttribute("href", "/login");
+    // 模板的 React Router 宣传块已随 app/welcome/ 删除。
+    await expect(page.getByText("React Router")).toHaveCount(0);
+
+    await switchLang(page, "zh-CN", "/");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "欢迎使用 Labors",
+    );
+    await expect(
+      page.getByRole("link", { name: "登录" }),
+    ).toHaveAttribute("href", "/login");
+
+    await switchLang(page, "en", "/");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+      "Welcome to Labors",
+    );
+  });
+
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
     const page = requesterPage!;
     // 未登录：requireRole 跳 /login?redirectTo=%2Frequester%2Fjobs。
