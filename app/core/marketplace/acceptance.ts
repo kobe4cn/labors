@@ -101,6 +101,12 @@ function ensureRejectable(
       `assignment ${assignmentId} in status ${assignment.status} cannot be rejected by requester ${requesterId}`,
     );
   }
+  // 每个 Assignment 至多一次 Dispute（#547）：进过 Dispute 后被 Rework
+  // 退回返工的，再次打回会经 nextAfterRejection 直接进第二次 Dispute，
+  // 挡在照片上传之前，不留任何写入
+  if (assignment.disputedAt !== undefined) {
+    throw new Error(`assignment ${assignmentId} has already been disputed`);
+  }
 }
 
 /**
