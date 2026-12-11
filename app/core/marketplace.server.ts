@@ -3,7 +3,8 @@
 // 存储用各自的服务端单例、通知 / 翻译 / 短信用 fake（真实渠道未接），
 // Service Fee 按 Job 的 Category 快照费率算。#356：Warranty Claim 的
 // Postgres store 与 5 个工作日超时规则也在这里接线；#423：Dispute 的
-// Postgres store 与 Disputes 门面同样在这里接线（命令层在 #424）。
+// Postgres store 与 Disputes 门面同样在这里接线（命令层在 #424）；#393：
+// #391 的 Job 过期规则注入 dueRules，advanceToNow 会真正处理 Job 过期。
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
 // app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
@@ -16,6 +17,7 @@ import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { PaymentGateway } from "./ports";
 import { FakeNotifier, FakePaymentGateway, FakeTranslator } from "./fakes";
 import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
+import { jobExpiryRule } from "./job-expiry";
 import { createMarketplace, type Marketplace } from "./marketplace";
 import { recoveryStaleRule } from "./recovery";
 import {
@@ -75,12 +77,15 @@ export function getServerMarketplace(): Marketplace {
     sms: new ConsoleSmsSender(),
     photos: getServerPhotoStore(),
     // #355 的 5 个工作日超时规则注入生产（#356）、#333 的 Recovery 90 天
-    // 滞留规则：都在 advanceToNow 的 exclusive("advance") 锁里执行，规则
-    // 内部不能再包 repo.exclusive。store 与 getServerWarrantyClaims 用
-    // 同一个单例，repo 与 getServerRepository 共享账本。
+    // 滞留规则、#391 的 Job 过期规则（#393 接线）：都在 advanceToNow 的
+    // exclusive("advance") 锁里执行，规则内部不能再包 repo.exclusive。
+    // store 与 getServerWarrantyClaims 用同一个单例，repo 与
+    // getServerRepository 共享账本。三条规则读写的数据互不重叠，Job 过期
+    // 规则排末尾（Warranty 超时规则之后）。
     dueRules: [
       warrantyClaimTimeoutRule({ store: getServerWarrantyClaimStore() }),
       recoveryStaleRule({ repo: getServerRepository(), store: getServerWarrantyClaimStore() }),
+      jobExpiryRule({ repo: getServerRepository() }),
     ],
   });
   return singleton;
