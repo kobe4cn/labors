@@ -1,0 +1,112 @@
+// 内存 Repository 的 Job 部分（含 Grab 前改价 / 取消的条件更新）（#466 从 fakes.ts 拆出）。
+
+import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import type { Cents } from "../../money";
+import { CategoryNotFoundError } from "../../ports";
+import type { CategorySnapshot, Job, JobRepository, NewJob } from "../../ports";
+import { InMemoryCategoryStore } from "./category";
+
+/** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
+export function copyJob(job: Job): Job {
+  return {
+    ...job,
+    description: { ...job.description },
+    timeWindow: {
+      start: new Date(job.timeWindow.start),
+      end: new Date(job.timeWindow.end),
+    },
+    publishedAt: new Date(job.publishedAt),
+    ...(job.category === undefined
+      ? {}
+      : { category: copyCategorySnapshot(job.category) }),
+    // requiredEquipment 数组复制成新数组：调用方改副本不动存储（#380）。
+    ...(job.requiredEquipment === undefined
+      ? {}
+      : { requiredEquipment: [...job.requiredEquipment] }),
+  };
+}
+
+/** 同上：Job 里的 Category 参数快照深拷贝。 */
+function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
+  const copy: CategorySnapshot = {
+    categoryId: snapshot.categoryId,
+    callOutFee: snapshot.callOutFee,
+    minPhotos: snapshot.minPhotos,
+    warrantyDays: snapshot.warrantyDays,
+    serviceFeeRate: { ...snapshot.serviceFeeRate },
+    evidenceType: snapshot.evidenceType,
+  };
+  if (snapshot.priceGuide !== undefined) {
+    copy.priceGuide = { ...snapshot.priceGuide };
+  }
+  return copy;
+}
+
+/** Job 层（#466）。 */
+export class InMemoryJobStore extends InMemoryCategoryStore implements JobRepository {
+  protected readonly jobs = new Map<string, Job>();
+
+  async saveJob(job: NewJob): Promise<Job> {
+    // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
+    // 不存在时抛领域错误，检查在写入前（抛错时不留半条 Job）。
+    if (job.category !== undefined && !this.categories.has(job.category.categoryId)) {
+      throw new CategoryNotFoundError(job.category.categoryId);
+    }
+    const saved: Job = { ...job, id: crypto.randomUUID() };
+    this.jobs.set(saved.id, copyJob(saved));
+    return copyJob(saved);
+  }
+
+  async getJob(id: string): Promise<Job | undefined> {
+    const job = this.jobs.get(id);
+    return job === undefined ? undefined : copyJob(job);
+  }
+
+  async listJobs(): Promise<Job[]> {
+    return [...this.jobs.values()].map(copyJob);
+  }
+
+  async updateJob(job: Job): Promise<Job> {
+    if (!this.jobs.has(job.id)) {
+      throw new Error(`job ${job.id} not found`);
+    }
+    const stored = copyJob(job);
+    this.jobs.set(job.id, stored);
+    return copyJob(stored);
+  }
+
+  async transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    const previous = this.jobs.get(next.id);
+    // 检查与替换之间不能 await（同 claimJob）：并发的 Grab、第二次取消
+    // 或改价会看到已推进的状态 / 不同的 price 而失败，不会重复记账。
+    if (
+      previous === undefined ||
+      previous.status !== expected.status ||
+      previous.price !== expected.price
+    ) {
+      return undefined;
+    }
+    // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
+    // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
+    this.jobs.set(next.id, copyJob(next));
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.jobs.set(next.id, previous);
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyJob(next);
+  }
+}

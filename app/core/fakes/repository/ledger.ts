@@ -1,0 +1,73 @@
+// 内存 Repository 的账本部分与账本写入失败钩子，是各聚合层的基类（#466 从 fakes.ts 拆出）。
+
+import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import type { LedgerRepository } from "../../ports";
+
+/** 账本层（InMemoryRepository 继承链的最底层，#466）。 */
+export class InMemoryLedgerStore implements LedgerRepository {
+  protected readonly ledger: LedgerEntry[] = [];
+
+  async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
+    const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+    this.appendLedger(saved);
+    return saved;
+  }
+
+  /**
+   * 一次追加多条账（#421）：逐条过失败钩子放进暂存数组，全部成功后一次
+   * 提交——中途抛错时账本里不会留下部分写入，对齐 PG 侧同一个事务的
+   * 语义。只在 fake 上提供，不进 Repository port（PG 用事务，不需要
+   * 逐条接口）。方法体同步。
+   */
+  async appendLedgerEntries(
+    entries: readonly NewLedgerEntry[],
+  ): Promise<LedgerEntry[]> {
+    const staged: LedgerEntry[] = [];
+    for (const entry of entries) {
+      const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+      this.maybeFailLedgerAppend();
+      staged.push(saved);
+    }
+    this.ledger.push(...staged);
+    return staged;
+  }
+
+  /** 置为 true 后，下一次真正要写账本时抛错（见 appendLedger）。 */
+  private shouldFailNextLedgerAppend = false;
+
+  /** failNextLedgerAppend 的 skip：先放行这么多次写入再抛错。 */
+  private skipLedgerAppends = 0;
+
+  /**
+   * 测试钩子：让下一次真正要写账本时抛错（模拟存储故障），用于失败路径
+   * 测试（写法同 FakePaymentGateway.failNextCharge）。可选 skip 先放行
+   * 那么多次写入——失败落在第 skip+1 条上（#421：验证多条追加不留部分
+   * 写入）。触发一次后自动复位；不传参时行为不变。
+   */
+  failNextLedgerAppend(skip = 0): void {
+    this.skipLedgerAppends = skip;
+    this.shouldFailNextLedgerAppend = true;
+  }
+
+  /** 真正落一条账（appendLedgerEntry 与原子版共用），被钩住时抛错。 */
+  protected appendLedger(saved: LedgerEntry): void {
+    this.maybeFailLedgerAppend();
+    this.ledger.push(saved);
+  }
+
+  /** 每次账本写入前过一遍失败钩子（appendLedger / appendLedgerEntries 共用）。 */
+  private maybeFailLedgerAppend(): void {
+    if (this.skipLedgerAppends > 0) {
+      this.skipLedgerAppends -= 1;
+      return;
+    }
+    if (this.shouldFailNextLedgerAppend) {
+      this.shouldFailNextLedgerAppend = false;
+      throw new Error("ledger append failed");
+    }
+  }
+
+  async listLedgerEntries(): Promise<LedgerEntry[]> {
+    return [...this.ledger];
+  }
+}

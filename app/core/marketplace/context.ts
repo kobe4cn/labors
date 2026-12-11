@@ -1,0 +1,77 @@
+// Marketplace 各业务模块共用的依赖上下文、照片上传类型与 putPhoto（#466 从 marketplace.ts 拆出）。
+
+import { safePhotoContentType } from "../photo-content-type";
+import type {
+  Clock,
+  Notifier,
+  PaymentGateway,
+  PhotoStore,
+  Repository,
+  SmsSender,
+  Translator,
+} from "../ports";
+
+export interface MarketplaceDeps {
+  clock: Clock;
+  repo: Repository;
+  payments: PaymentGateway;
+  notifier: Notifier;
+  translator: Translator;
+  photos: PhotoStore;
+  /**
+   * 短信渠道：72 小时窗口剩 12 小时的验收提醒发给 Requester（#104）。
+   */
+  sms: SmsSender;
+  /**
+   * 注入的到期规则（Time Window 过期退款等），advanceToNow 按注册顺序
+   * 执行；规则由后续票加入。72 小时自动 Acceptance（autoAcceptDue）、
+   * 48 小时自动 Dispute（autoDisputeDue）与剩 12 小时验收提醒
+   * （remindDue）是内置规则，不在这里注入（#99、#103、#104）。
+   */
+  dueRules?: Array<(now: Date) => Promise<void>>;
+}
+
+/**
+ * createMarketplace 时从 deps 取出一次的依赖（#466）：原来是大闭包里的
+ * 局部常量，拆成模块后由各业务模块的工厂共享同一个对象。
+ */
+export interface MarketplaceContext {
+  readonly clock: Clock;
+  readonly repo: Repository;
+  readonly payments: PaymentGateway;
+  readonly notifier: Notifier;
+  readonly sms: SmsSender;
+  readonly photos: PhotoStore;
+  readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
+}
+
+/** 与原 createMarketplace 开头的解构一致：只在创建时读一次 deps。 */
+export function createMarketplaceContext(
+  deps: MarketplaceDeps,
+): MarketplaceContext {
+  const { clock, repo, payments, notifier, sms, photos } = deps;
+  const dueRules = deps.dueRules ?? [];
+  return { clock, repo, payments, notifier, sms, photos, dueRules };
+}
+
+/**
+ * Worker 上传的照片（#319）：字节 / 字符串是旧形式，contentType 缺省；
+ * 对象形式带客户端 File.type 直通的 contentType——未校验的外部输入，
+ * put 前过 safePhotoContentType 白名单，白名单外一律不存（读回回退
+ * octet-stream）。打回照片（reject）不经 Worker 客户端上传，维持旧形式。
+ */
+export type PhotoUpload =
+  | Uint8Array
+  | string
+  | { data: Uint8Array; contentType?: unknown };
+
+/** put 单张照片（#319）：对象形式先过 contentType 白名单再交给存储。 */
+export async function putPhoto(
+  photos: PhotoStore,
+  photo: PhotoUpload,
+): Promise<string> {
+  if (typeof photo === "string" || photo instanceof Uint8Array) {
+    return photos.put(photo);
+  }
+  return photos.put(photo.data, safePhotoContentType(photo.contentType));
+}

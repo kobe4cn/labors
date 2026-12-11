@@ -1,0 +1,252 @@
+// Grab 与 Assignment 履约（Check-in、Completion Evidence）及查询的命令（#466 从 marketplace.ts 拆出）。
+
+import { EvidenceRejectedError } from "../evidence-rejected";
+import { normalizeGeoFix } from "../geo-fix";
+import type { Cents } from "../money";
+import type { Assignment, LocalizedText } from "../ports";
+import { hasPendingVariation, validateVariationInput } from "../variation";
+import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
+import { preconditionOf, recipientsFor } from "./shared";
+
+/** Grab 与 Assignment 履约相关命令（#466）。 */
+export interface AssignmentCommands {
+  /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
+  grab(workerId: string, jobId: string): Promise<Assignment>;
+  /** 该 Assignment 的 Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
+  checkIn(
+    workerId: string,
+    assignmentId: string,
+    input: {
+      beforePhoto: PhotoUpload;
+      /**
+       * 浏览器定位（#165）：可选，拒绝授权或拿不到时不传（「未提供
+       * 定位」）。字段是未校验的外部输入（浏览器 API 直通），由
+       * normalizeGeoFix 在上传照片、推进状态前校验，非法即整单拒绝、
+       * 不产生副作用。精度上限 100000 米、采集时间不得晚于服务端
+       * 时间 24h 以上（#240）。
+       */
+      location?: unknown;
+    },
+  ): Promise<Assignment>;
+  /**
+   * 该 Assignment 的 Worker 在 Check-in 之后提出 Variation（#18，
+   * GLOSSARY：Variation）：追加金额（正整数分，不超过单张 Job 价格
+   * 上限）与说明，追加为 variations 里最后一条 pending。金额与说明在
+   * 写库前经 validateVariationInput 校验，不合规不写入。有待批准的
+   * Variation 期间不能提交完工（见 submitCompletionEvidence）；审批
+   * （批准 / 拒绝）在后续票。
+   */
+  proposeVariation(
+    workerId: string,
+    assignmentId: string,
+    input: { amount: Cents; note: LocalizedText },
+  ): Promise<Assignment>;
+  /**
+   * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
+   * 张数不得少于该 Job 发布时 Category 快照的 minPhotos（默认 2，#405），
+   * 不足抛 EvidenceRejectedError("tooFewPhotos")，不上传照片、不推进状态。
+   * 有待批准的 Variation 时拒绝（#18）：追加金额还没定，完工金额无从
+   * 算起。
+   */
+  submitCompletionEvidence(
+    workerId: string,
+    assignmentId: string,
+    input: {
+      photos: PhotoUpload[];
+      note: LocalizedText;
+      /** 同 checkIn 的 location（#165）：可选，非法整单拒绝。 */
+      location?: unknown;
+    },
+  ): Promise<Assignment>;
+  getAssignment(id: string): Promise<Assignment | undefined>;
+  /**
+   * 该 Job 的 Assignment（#164）：assignments.job_id 唯一，最多一条，
+   * 没有则 undefined。给查询门面裁剪地址用，Repository 端口上没有
+   * 按 jobId 取的方法，不为此加。
+   */
+  getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
+}
+
+export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCommands {
+  const { clock, repo, notifier, photos } = ctx;
+
+  return {
+    async grab(workerId, jobId) {
+      const assignment = await repo.claimJob(jobId, workerId, clock.now());
+      if (assignment === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      // Organization 名下 Job 通知 Member 而不是 orgId（#187）
+      for (const userId of await recipientsFor(ctx, assignment.requesterId, jobId)) {
+        notifier.notify(userId, `worker ${workerId} grabbed job ${jobId}`);
+      }
+      return assignment;
+    },
+
+    async checkIn(workerId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (current.status !== "grabbed" || current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be checked in by worker ${workerId}`,
+        );
+      }
+      // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
+      const location =
+        input.location === undefined
+          ? undefined
+          : normalizeGeoFix(input.location, clock.now());
+      // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
+      const beforePhotoRef = await putPhoto(photos, input.beforePhoto);
+      const next = await repo.transitionAssignment(
+        {
+          ...current,
+          status: "checkedIn",
+          checkedInAt: clock.now(),
+          beforePhotoRef,
+          ...(location === undefined ? {} : { checkInLocation: location }),
+        },
+        preconditionOf("grabbed", current),
+      );
+      if (next === undefined) {
+        throw new Error(`assignment ${assignmentId} is no longer grabbed`);
+      }
+      return next;
+    },
+
+    async proposeVariation(workerId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      // 只有该 Assignment 的 Worker 能提（#18）：报错文案不带输入值
+      if (current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} cannot receive a variation from worker ${workerId}`,
+        );
+      }
+      // 只在 checkedIn 且没有待批准 Variation 时能提：状态不变、不写入
+      if (current.status !== "checkedIn" || hasPendingVariation(current)) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot receive a variation`,
+        );
+      }
+      // 输入在写库前整体校验（纯函数）：不合规不产生任何写入
+      const validated = validateVariationInput(
+        input.amount,
+        (input.note as { text?: unknown } | null | undefined)?.text,
+      );
+      if (!validated.ok) {
+        throw new Error(
+          `variation input for assignment ${assignmentId} is invalid`,
+        );
+      }
+      const now = clock.now();
+      // 不动状态、不记账：追加一条 pending 的 Variation。审批（后续票）
+      // 才会把金额补进 SECURED。条件更新带 variations 条数与 pending
+      // 标志：两次并发提出只有一次成功（见 preconditionOf）。
+      const next = await repo.transitionAssignment(
+        {
+          ...current,
+          variations: [
+            ...current.variations,
+            {
+              amount: validated.amount,
+              status: "pending",
+              note: { text: validated.note, lang: input.note.lang },
+              proposedAt: now,
+            },
+          ],
+        },
+        preconditionOf("checkedIn", current),
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer checkedIn without a pending variation`,
+        );
+      }
+      return next;
+    },
+
+    async submitCompletionEvidence(workerId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      // checkedIn 首次提交，或 rejected 后 Rework 重交（#102）
+      if (
+        (current.status !== "checkedIn" && current.status !== "rejected") ||
+        current.workerId !== workerId
+      ) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
+        );
+      }
+      // 有待批准的 Variation 时不能提交完工（#18 原 AC1）：追加金额还没
+      // 定，完工金额无从算起。拒绝时不产生任何写入（不上传照片、不推进
+      // 状态、不记账）。
+      if (hasPendingVariation(current)) {
+        throw new Error(
+          `assignment ${assignmentId} has a pending variation; completion evidence cannot be submitted until it is responded to`,
+        );
+      }
+      // 完工照片按发布时的 Category 快照检查最少张数（#405，
+      // GLOSSARY「Completion Evidence」）：不足整单拒绝，不上传照片、
+      // 不推进状态；旧 Job 没有 category 快照时按默认 2 张。
+      const job = await repo.getJob(current.jobId);
+      if (input.photos.length < (job?.category?.minPhotos ?? 2)) {
+        throw new EvidenceRejectedError("tooFewPhotos");
+      }
+      // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
+      const location =
+        input.location === undefined
+          ? undefined
+          : normalizeGeoFix(input.location, clock.now());
+      const photoRefs: string[] = [];
+      for (const photo of input.photos) {
+        photoRefs.push(await putPhoto(photos, photo));
+      }
+      const next = await repo.transitionAssignment(
+        {
+          ...current,
+          status: "evidenceSubmitted",
+          evidence: {
+            photoRefs,
+            note: input.note,
+            submittedAt: clock.now(),
+            ...(location === undefined ? {} : { location }),
+          },
+        },
+        preconditionOf(current.status, current),
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer ${current.status}`,
+        );
+      }
+      // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）；
+      // Organization 名下 Job 发给 Member 而不是 orgId（#187）
+      for (const userId of await recipientsFor(
+        ctx,
+        current.requesterId,
+        current.jobId,
+      )) {
+        notifier.notify(
+          userId,
+          `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
+        );
+      }
+      return next;
+    },
+
+    getAssignment(id) {
+      return repo.getAssignment(id);
+    },
+
+    async getAssignmentForJob(jobId) {
+      return (await repo.listAssignments()).find((a) => a.jobId === jobId);
+    },
+  };
+}
