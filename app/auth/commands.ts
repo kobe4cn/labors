@@ -3,8 +3,10 @@
 // - 操作者 id 一律取自会话里的 user.id，调用方传不进来（publishJob 的
 //   输入里即使夹带 requesterId / publishedBy 也会被覆盖），不信任表单。
 // - 角色映射：requester → publishJob（可选以 Organization 名义）/ accept /
-//   reject（可选以 Organization 名义）/ raiseWarrantyClaim（可选以
-//   Organization 名义）/ confirmWarrantyRepair（可选以 Organization 名义）/
+//   changeJobPrice（可选以 Organization 名义，#390）/ cancelJob（可选以
+//   Organization 名义，#389）/ reject（可选以 Organization 名义）/
+//   raiseWarrantyClaim（可选以 Organization 名义）/
+//   confirmWarrantyRepair（可选以 Organization 名义）/
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
@@ -38,6 +40,7 @@ import { data } from "react-router";
 import { assignmentViewFor } from "../core/assignment-view";
 import { isValidOrgId, isPlausibleUserId } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
+import type { Cents } from "../core/money";
 import { jobViewFor } from "../core/job-view";
 import type { Marketplace, PublishJobInput } from "../core/marketplace";
 import type { Organizations } from "../core/organization";
@@ -90,6 +93,21 @@ export interface Commands {
   publishJob(input: PublishJobCommand): Promise<Job>;
   /** Requester 验收 Assignment：evidenceSubmitted → accepted。 */
   accept(assignmentId: string, opts?: OnBehalfOfOpts): Promise<Assignment>;
+  /**
+   * Requester 在 Grab 前修改自己 Job 的价格（#390）：加价补付、降价退
+   * 差额，Service Fee 按新价重算；onBehalfOf 时以 Organization 名义
+   * （Job 存的 requesterId 是 orgId，ADR 0007）。
+   */
+  changeJobPrice(
+    jobId: string,
+    newPrice: Cents,
+    opts?: OnBehalfOfOpts,
+  ): Promise<Job>;
+  /**
+   * Requester 在 Grab 前取消自己的 Job（#389）：整单退款记账；
+   * onBehalfOf 时以 Organization 名义（同上）。
+   */
+  cancelJob(jobId: string, opts?: OnBehalfOfOpts): Promise<Job>;
   /**
    * Requester 打回 Assignment 的完工（#102）：evidenceSubmitted → rejected，
    * 第二次打回 → disputed。理由必填、照片至少一张。
@@ -290,6 +308,18 @@ export function commandsFor(
     async accept(assignmentId, opts) {
       denyIfNot("requester");
       return marketplace.accept(await requesterIdFor(opts), assignmentId);
+    },
+    async changeJobPrice(jobId, newPrice, opts) {
+      denyIfNot("requester");
+      return marketplace.changeJobPrice(
+        await requesterIdFor(opts),
+        jobId,
+        newPrice,
+      );
+    },
+    async cancelJob(jobId, opts) {
+      denyIfNot("requester");
+      return marketplace.cancelJob(await requesterIdFor(opts), jobId);
     },
     async reject(assignmentId, input, opts) {
       denyIfNot("requester");

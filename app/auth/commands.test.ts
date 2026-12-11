@@ -179,6 +179,8 @@ const FORBIDDEN_CELLS: Array<{
       }),
   },
   { command: "raiseDispute", roles: ["requester", "operator"], call: (c) => c.raiseDispute("assignment-1") },
+  { command: "changeJobPrice", roles: ["worker", "operator"], call: (c) => c.changeJobPrice("job-1", 20_000) },
+  { command: "cancelJob", roles: ["worker", "operator"], call: (c) => c.cancelJob("job-1") },
   { command: "runPayout", roles: ["requester", "worker"], call: (c) => c.runPayout() },
   { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
   { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
@@ -278,6 +280,20 @@ describe("命令门面的角色收口", () => {
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
     expect(otherJob.status).toBe("open");
+  });
+
+  it("cancelJob、changeJobPrice：Requester 自己能走到底（发布 → 改价 → 取消）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+
+    const changed = await requester.changeJobPrice(ownJob.id, 20_000);
+    expect(changed.price).toBe(20_000);
+    expect(changed.status).toBe("open");
+
+    const cancelled = await requester.cancelJob(ownJob.id);
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.price).toBe(20_000);
   });
 
   it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
