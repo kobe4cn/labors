@@ -12,7 +12,10 @@ import type { Lang } from "../i18n";
 const EMPTY_DATA = {
   lang: "en" as Lang,
   total: 0,
+  recoveredTotal: 0,
+  payoutTotal: 0,
   workerCount: 0,
+  paymentsAvailable: true,
   lastPayoutAt: "—",
   rows: [],
 };
@@ -20,6 +23,7 @@ const EMPTY_DATA = {
 const WITH_HISTORY = {
   ...EMPTY_DATA,
   total: 155_000,
+  payoutTotal: 155_000,
   workerCount: 2,
   lastPayoutAt: "8 Dec 2026, 5:02 pm",
   rows: [
@@ -131,5 +135,80 @@ describe("打款页：zh-CN 文案", () => {
     expect(html).toContain("打款历史");
     expect(html).toContain("还没有打款记录");
     expect(html).toContain(">NZ$0.00</span>");
+  });
+});
+
+describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
+  it("网关可用时：页头有「执行打款」按钮，弹窗正文列 Worker 数与总额，确认按钮写明金额", () => {
+    const html = renderPayouts(WITH_HISTORY);
+
+    // 页头主操作是 type="button"（点击打开弹窗，不是表单提交）。
+    expect(html).toMatch(/<button[^>]*type="button"[^>]*>.*?Run payout/s);
+    // 弹窗在 SSR 标记里始终渲染（open 由 effect 控制），正文与确认按钮
+    // 的文案静态可断言。
+    expect(html).toContain("Confirm payout");
+    expect(html).toContain("Confirm payout NZ$1,550.00");
+    expect(html).toMatch(/Workers to pay[^<]*<span[^>]*>2<\/span>/);
+    expect(html).toMatch(/Actual payout: [^<]*<span[^>]*>NZ\$1,550\.00<\/span>/);
+    // 没有 Recovery：不列应付 / 扣回
+    expect(html).not.toContain("Recovery deducted");
+    // 取消按钮用共用的 common.ui.cancel。
+    expect(html).toContain(">Cancel</button>");
+  });
+
+  it("没有待打款 Worker：按钮禁用并显示「没有待打款」提示", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>.*?Run payout/s);
+    expect(html).toContain("Nothing to pay out yet.");
+  });
+
+  it("网关不可用（生产）：不渲染执行按钮，显示网关未接入提示（#235 决定 A1）", () => {
+    const html = renderPayouts({ ...WITH_HISTORY, paymentsAvailable: false });
+
+    expect(html).not.toContain("Run payout");
+    expect(html).toContain("Payouts not available yet");
+    expect(html).toContain("The payment gateway isn&#x27;t connected yet");
+  });
+
+  it("zh-CN：按钮、弹窗与确认按钮金额的中文文案", () => {
+    const html = renderPayouts({ ...WITH_HISTORY, lang: "zh-CN" });
+
+    expect(html).toMatch(/<button[^>]*type="button"[^>]*>.*?执行打款</s);
+    expect(html).toContain("确认打款 NZ$1,550.00");
+    expect(html).toMatch(/打款 Worker：[^<]*<span[^>]*>2<\/span>/);
+    expect(html).toMatch(/实付总额：[^<]*<span[^>]*>NZ\$1,550\.00<\/span>/);
+  });
+
+  const WITH_RECOVERY = {
+    ...WITH_HISTORY,
+    total: 155_000,
+    recoveredTotal: 5_000,
+    payoutTotal: 150_000,
+  };
+
+  it("有 Recovery：确认按钮与「实付」是扣回后的金额，正文另列应付与扣回（#375 人工决定 2）", () => {
+    const html = renderPayouts(WITH_RECOVERY);
+
+    expect(html).toContain("Confirm payout NZ$1,500.00");
+    expect(html).not.toContain("Confirm payout NZ$1,550.00");
+    expect(html).toMatch(/Payable: [^<]*<span[^>]*>NZ\$1,550\.00<\/span>/);
+    expect(html).toMatch(
+      /Recovery deducted: [^<]*<span[^>]*>-NZ\$50\.00<\/span>/,
+    );
+    expect(html).toMatch(/Actual payout: [^<]*<span[^>]*>NZ\$1,500\.00<\/span>/);
+    // 统计卡仍是应付总额
+    expect(html).toContain(">NZ$1,550.00</span>");
+  });
+
+  it("zh-CN 有 Recovery：应付 / 扣回 / 实付三行与确认按钮", () => {
+    const html = renderPayouts({ ...WITH_RECOVERY, lang: "zh-CN" });
+
+    expect(html).toContain("确认打款 NZ$1,500.00");
+    expect(html).toMatch(/应付总额：[^<]*<span[^>]*>NZ\$1,550\.00<\/span>/);
+    expect(html).toMatch(
+      /扣回 Recovery：[^<]*<span[^>]*>-NZ\$50\.00<\/span>/,
+    );
+    expect(html).toMatch(/实付总额：[^<]*<span[^>]*>NZ\$1,500\.00<\/span>/);
   });
 });
