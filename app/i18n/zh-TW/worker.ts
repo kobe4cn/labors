@@ -64,6 +64,21 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.intent": "未知的表單提交。",
   // Acceptance 之後顯示質保到期日（#329）
   "worker.assignment.warrantyEndsAt": "質保到期日",
+  // 提出 Variation（#399）：追加金額 + 說明，待 Requester 批准（術語不譯，同 Tier）
+  "worker.assignment.variation.title": "提出 Variation",
+  "worker.assignment.variation.amountLabel": "追加金額（NZD）",
+  "worker.assignment.variation.noteLabel": "追加內容說明",
+  "worker.assignment.variation.submit": "提交待批准",
+  "worker.assignment.variation.pending.title": "Variation 待批准",
+  "worker.assignment.variation.pending.hint": "Requester 回應後才能提交完工憑證。",
+  "worker.assignment.variation.pending.amountLabel": "追加金額",
+  "worker.assignment.variation.pending.noteLabel": "追加說明",
+  "worker.assignment.variation.error.amount.invalidPrice": "請輸入有效的金額。",
+  "worker.assignment.variation.error.amount.priceNotPositive": "金額必須大於 0。",
+  "worker.assignment.variation.error.amount.priceTooHigh": "金額超出上限。",
+  "worker.assignment.variation.error.note.required": "請填寫追加內容說明。",
+  "worker.assignment.variation.error.note.invalidCharacters": "說明裡有無法儲存的字元。",
+  "worker.assignment.variation.error.note.tooLong": "說明最多 1000 字。",
   // 我的工單清單（#300）：進行中 / 已完成兩個分段
   "worker.assignments.metaTitle": "我的工單 · Labors",
   "worker.assignments.title": "我的工單",

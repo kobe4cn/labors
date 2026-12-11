@@ -62,6 +62,21 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.error.intent": "未知的表单提交。",
   // Acceptance 之后显示质保到期日（#329）
   "worker.assignment.warrantyEndsAt": "质保到期日",
+  // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准（术语不译，同 Tier）
+  "worker.assignment.variation.title": "提出 Variation",
+  "worker.assignment.variation.amountLabel": "追加金额（NZD）",
+  "worker.assignment.variation.noteLabel": "追加内容说明",
+  "worker.assignment.variation.submit": "提交待批准",
+  "worker.assignment.variation.pending.title": "Variation 待批准",
+  "worker.assignment.variation.pending.hint": "Requester 回应后才能提交完工凭证。",
+  "worker.assignment.variation.pending.amountLabel": "追加金额",
+  "worker.assignment.variation.pending.noteLabel": "追加说明",
+  "worker.assignment.variation.error.amount.invalidPrice": "请输入有效的金额。",
+  "worker.assignment.variation.error.amount.priceNotPositive": "金额必须大于 0。",
+  "worker.assignment.variation.error.amount.priceTooHigh": "金额超出上限。",
+  "worker.assignment.variation.error.note.required": "请填写追加内容说明。",
+  "worker.assignment.variation.error.note.invalidCharacters": "说明里有无法保存的字符。",
+  "worker.assignment.variation.error.note.tooLong": "说明最多 1000 字。",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",

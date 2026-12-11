@@ -475,6 +475,34 @@ function singlePhotoEvidenceForm(note = "All done"): FormData {
   return fd;
 }
 
+/** worker-1 的 checkedIn 单（#399 提出 Variation 的前提）：grab 后走真实
+ * checkIn，与「说明为空」用例的种子同构。 */
+async function seedCheckedInAssignment(marketplace: Marketplace) {
+  const { assignment } = await seedGrabbedAssignment();
+  return marketplace.checkIn("worker-1", assignment.id, {
+    beforePhotos: [new Uint8Array([1, 2, 3])],
+  });
+}
+
+/** intent=proposeVariation 的表单（金额 + 说明，#399）。 */
+function variationForm(
+  amount: FormDataEntryValue,
+  note: FormDataEntryValue,
+): FormData {
+  const fd = new FormData();
+  fd.append("intent", "proposeVariation");
+  fd.append("variationAmount", amount);
+  fd.append("variationNote", note);
+  return fd;
+}
+
+/** 该单当前落库的 variations（断言「失败不写入」用）。 */
+async function variationsOf(assignmentId: string): Promise<unknown[]> {
+  const found = await workerRouteState.repo!.getAssignment(assignmentId);
+  expect(found).toBeDefined();
+  return found!.variations;
+}
+
 /** 采集时刻用真实当前时间附近的值：action 的 new Date() 不走 FakeClock
  * （固定在 2027-01-10），比它早会被判「早于 1970」之外还正常，但比真实
  * 时间晚 24h 以上会 400（#240）。 */
@@ -913,6 +941,243 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
   });
 });
 
+describe("/worker/assignments/:assignmentId action：提出 Variation（#399）", () => {
+  it.each(["requester-1", "operator-1"] as const)(
+    "%s POST intent=proposeVariation：403（命令门面只对 worker 开放）",
+    async (userId) => {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const caught = await catchThrown(() =>
+        action(
+          assignmentActionArgs("a-1", variationForm("50", "Extra parts"), {
+            Cookie: cookie,
+          }),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    },
+  );
+
+  it.each([
+    ["非数字", "abc", "Tap replacement"],
+    ["0", "0", "Tap replacement"],
+    ["负数", "-5", "Tap replacement"],
+    ["超上限", "1000000.01", "Tap replacement"],
+    ["全角数字", "５０", "Tap replacement"],
+    ["控制字符", "\u0000", "Tap replacement"],
+    ["只有空白", "   ", "Tap replacement"],
+    ["超长串", "9".repeat(30), "Tap replacement"],
+  ] as const)(
+    "金额 %s：400 variationAmount 字段错误、状态不变、不写入",
+    async (label, amount, note) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedCheckedInAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, variationForm(amount, note), {
+          Cookie: cookie,
+        }),
+      )) as {
+        data: { fieldErrors: { variationAmount: string } };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.variationAmount).toBeDefined();
+      // 失败路径无副作用：状态停在 checkedIn、不写入 Variation。
+      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      expect(await variationsOf(checkedIn.id)).toEqual([]);
+      // 不回填提交值（区别度 3 字以上的原串不出现在响应里）。
+      if (amount.length > 2) {
+        expect(JSON.stringify(result)).not.toContain(amount);
+      }
+    },
+  );
+
+  it.each([
+    ["只有空白", "   "],
+    ["含 LF", "line one\u000Aline two"],
+    ["1001 字", "x".repeat(1001)],
+  ] as const)(
+    "说明 %s：400 variationNote 字段错误、不写入（Variation 说明按单行处理）",
+    async (label, note) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedCheckedInAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, variationForm("50", note), {
+          Cookie: cookie,
+        }),
+      )) as {
+        data: { fieldErrors: { variationNote: string } };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.variationNote).toBeDefined();
+      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      expect(await variationsOf(checkedIn.id)).toEqual([]);
+    },
+  );
+
+  it("checkedIn 提出合法金额与说明：302 回详情，variations 落一条 pending、状态不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(checkedIn.id, variationForm("50", "Tap replacement"), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/worker/assignments/${checkedIn.id}`,
+    );
+    // 提出不改状态（不动钱，#18）；variations 追加一条 pending。
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+    const variations = await variationsOf(checkedIn.id);
+    expect(variations).toHaveLength(1);
+    // 金额按分落库，说明保存原文与语言（会话默认 en）。
+    expect(variations[0]).toMatchObject({
+      amount: 5000,
+      status: "pending",
+      note: { text: "Tap replacement", lang: "en" },
+    });
+  });
+
+  it("已有待批准 Variation 时重复提出：409 冲突提示，不重复写入、不冒 500", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(checkedIn.id, variationForm("60", "Another one"), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await variationsOf(checkedIn.id)).toHaveLength(1);
+  });
+
+  it("对 grabbed（还没签到）的单提出：409，不写入", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, variationForm("50", "Extra work"), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await variationsOf(assignment.id)).toEqual([]);
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399）", () => {
+  it("checkedIn 没有待批准：pendingVariation 为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { pendingVariation: unknown };
+
+    expect(result.pendingVariation).toBeNull();
+  });
+
+  it("提出后：pendingVariation 带 formatNzd 的金额与说明原文", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "zh-CN" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { pendingVariation: { amount: string; note: string } };
+
+    // 金额在服务端格式化；说明按原文下发（用户内容保存原文，#5）。
+    expect(result.pendingVariation).toEqual({
+      amount: "NZ$50.00",
+      note: "Tap replacement",
+    });
+  });
+});
+
+/**
+ * 渲染页面组件：loaderData 用最小形状（页面组件只读这几个字段，加了
+ * 字段要同步补，#399 的 pendingVariation 即如此）；actionData 注入
+ * 400 的 fieldErrors 锁住错误文案渲染路径（写法源自
+ * app/root.render.test.tsx）。供照片证据被拒（#404）与 Variation（#399）
+ * 两个 describe 共用。
+ */
+function renderPage(
+  Page: ComponentType,
+  hydration: {
+    status: string;
+    lang: "en" | "zh-CN";
+    pendingVariation?: { amount: string; note: string } | null;
+    actionData?: unknown;
+  },
+): string {
+  const Stub = createRoutesStub([
+    {
+      id: "page",
+      path: "/worker/assignments/:assignmentId",
+      Component: Page,
+    },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/worker/assignments/a-1"],
+      hydrationData: {
+        loaderData: {
+          page: {
+            lang: hydration.lang,
+            title: "Garden tidy-up",
+            status: hydration.status,
+            timeline: [],
+            timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
+            warrantyEndDate: null,
+            beforePhotos: [],
+            evidence: null,
+            pendingVariation: hydration.pendingVariation ?? null,
+          },
+        },
+        actionData: { page: hydration.actionData },
+      },
+    }),
+  );
+}
+
 /**
  * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：命令层
  * 还不会抛 EvidenceRejectedError，运行中的服务造不出这个状态，用
@@ -920,41 +1185,6 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
  * （写法源自 app/root.render.test.tsx）。
  */
 describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段错误文案", () => {
-  /** 渲染页面组件：loaderData 用最小形状（页面组件只读这几个字段）。 */
-  function renderPage(
-    Page: ComponentType,
-    status: string,
-    lang: "en" | "zh-CN",
-    photoCode: string,
-  ): string {
-    const Stub = createRoutesStub([
-      {
-        id: "page",
-        path: "/worker/assignments/:assignmentId",
-        Component: Page,
-      },
-    ]);
-    return renderToStaticMarkup(
-      createElement(Stub, {
-        initialEntries: ["/worker/assignments/a-1"],
-        hydrationData: {
-          loaderData: {
-            page: {
-              lang,
-              title: "Garden tidy-up",
-              status,
-              timeline: [],
-              timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
-              warrantyEndDate: null,
-              beforePhotos: [],
-              evidence: null,
-            },
-          },
-          actionData: { page: { fieldErrors: { photo: photoCode } } },
-        },
-      }),
-    );
-  }
 
   it.each([
     // tooFew 出现在签到表单（Check-in 张数规则后面的票加）；完工张数
@@ -985,13 +1215,88 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
     "状态 %s、语言 %s、错误码 %s：照片字段下显示对应文案",
     async (status, lang, photoCode, message) => {
       const { Page } = await loadAssignment();
-      const html = renderPage(Page, status, lang, photoCode);
+      const html = renderPage(Page, {
+        status,
+        lang,
+        actionData: { fieldErrors: { photo: photoCode } },
+      });
 
       // 文案出现在照片字段的就近错误里（Field 的 error <p>），控件带
       // aria-invalid。
       expect(html).toContain(message);
       expect(html).toContain("text-destructive");
       expect(html).toContain('aria-invalid="true"');
+    },
+  );
+});
+
+describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（renderPage 共用）。 */
+  async function renderVariationPage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  it("checkedIn 且无待批准：显示 Variation 表单（金额 + 说明），完工凭证表单仍在", async () => {
+    const html = await renderVariationPage({ status: "checkedIn", lang: "zh-CN" });
+
+    // Variation 表单：标题、金额 / 说明控件、隐藏 intent、提交按钮。
+    expect(html).toContain("提出 Variation");
+    expect(html).toContain('name="variationAmount"');
+    expect(html).toContain('name="variationNote"');
+    expect(html).toContain('value="proposeVariation"');
+    expect(html).toContain("提交待批准");
+    // 完工凭证表单不受影响（还没有待批准项）。
+    expect(html).toContain('name="photos"');
+  });
+
+  it("checkedIn 有待批准：显示待批准金额与说明，Variation 表单与完工凭证表单都消失", async () => {
+    const html = await renderVariationPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      pendingVariation: { amount: "NZ$50.00", note: "需要额外更换水龙头" },
+    });
+
+    expect(html).toContain("Variation 待批准");
+    expect(html).toContain("NZ$50.00");
+    expect(html).toContain("需要额外更换水龙头");
+    // 两张表单都不再显示（#399：待批准期间不能提交完工）。
+    expect(html).not.toContain('name="variationAmount"');
+    expect(html).not.toContain('name="photos"');
+  });
+
+  it("grabbed：不显示 Variation 表单（只有签到表单）", async () => {
+    const html = await renderVariationPage({ status: "grabbed", lang: "zh-CN" });
+
+    expect(html).not.toContain("提出 Variation");
+    expect(html).not.toContain('name="variationAmount"');
+    // 签到表单照常。
+    expect(html).toContain('name="photo"');
+  });
+
+  it.each([
+    ["variationAmount", "invalidPrice", "请输入有效的金额。"],
+    ["variationAmount", "priceNotPositive", "金额必须大于 0。"],
+    ["variationAmount", "priceTooHigh", "金额超出上限。"],
+    ["variationNote", "required", "请填写追加内容说明。"],
+    ["variationNote", "invalidCharacters", "说明里有无法保存的字符。"],
+    ["variationNote", "tooLong", "说明最多 1000 字。"],
+  ] as const)(
+    "字段错误 %s=%s：文案显示在 Variation 字段下（zh-CN）",
+    async (field, code, message) => {
+      const html = await renderVariationPage({
+        status: "checkedIn",
+        lang: "zh-CN",
+        actionData: { fieldErrors: { [field]: code } },
+      });
+
+      expect(html).toContain(message);
+      expect(html).toContain("text-destructive");
+      expect(html).toContain('aria-invalid="true"');
+      // 错误只出现一次：没有串到完工凭证 / 签到字段下（键不重叠）。
+      expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
     },
   );
 });
