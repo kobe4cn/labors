@@ -15,6 +15,7 @@ import {
   isValidOrganizationName,
 } from "../core/organization";
 import { resolveLang } from "../i18n";
+import { parseExpiryDate } from "../operator/credential-review-form";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import {
   GuaranteeAmountError,
@@ -292,4 +293,25 @@ describe("normalizePhone × 恶意输入用例集", () => {
   it.each(controlChars)("$label：返回 undefined", ({ value }) => {
     expect(normalizePhone(value)).toBeUndefined();
   });
+});
+
+describe("parseExpiryDate × 恶意输入用例集", () => {
+  // Operator 审核页的到期日（#497）：必须整串匹配 YYYY-MM-DD 且晚于
+  // NZ 今天，其余一律 null（action 据此 400），不抛未处理异常。
+  const now = new Date("2026-12-11T05:00:00Z"); // NZ 2026-12-11（NZDT）
+
+  it.each(allMaliciousStrings)("$label：返回 null", ({ value }) => {
+    expect(parseExpiryDate(value, now)).toBeNull();
+  });
+
+  it.each(nonStrings)("$label：返回 null，不抛错", ({ value }) => {
+    expect(parseExpiryDate(value, now)).toBeNull();
+  });
+
+  it.each([{ label: "全角数字", value: "２０２７-０１-０１" }])(
+    "$label：返回 null（ASCII 之外的近形数字不放行）",
+    ({ value }) => {
+      expect(parseExpiryDate(value, now)).toBeNull();
+    },
+  );
 });

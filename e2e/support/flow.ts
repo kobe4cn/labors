@@ -6,9 +6,16 @@
 // 这里来。#232 起本文件还代 Worker / Requester 推进 Assignment（Grab、
 // Check-in、提交 / 重交 Completion Evidence、验收、打回）：这些页面的
 // UI 由 #235 / #238 / #239 补，落地后这里的推进函数逐步退役。
-import type { Assignment, Job, LocalizedText, Payout } from "../../app/core/ports";
+import type {
+  Assignment,
+  Job,
+  LocalizedText,
+  Payout,
+  WorkerCredential,
+} from "../../app/core/ports";
 
-import { marketplace } from "./db";
+import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
+import { marketplace, repo } from "./db";
 
 /** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片（写法同 seed-demo）。 */
 const PLACEHOLDER_PNG = Uint8Array.from(
@@ -210,4 +217,30 @@ export function rejectOnce(
  */
 export function runE2ePayout(operatorId: string): Promise<Payout> {
   return marketplace().runPayout(operatorId);
+}
+
+/**
+ * 造一条待审核的 Worker Credential（#497 的 Operator 审核页）：Worker
+ * 申请页是 #495、还没落地，主链路由测试进程经真实仓库直接插入 pending
+ * 申请；证件照片走与 Marketplace 同一个 PHOTO_DIR 的 DiskPhotoStore，
+ * /photos/:ref（#496 的 Operator 分支）读同一目录。许可号由调用方给
+ * （带唯一后缀，断言按整串匹配不撞历史行；worker_credentials 每轮开跑
+ * 都会被 TRUNCATE，只是保险）。
+ */
+export async function submitE2eCredential(
+  workerId: string,
+  typeId: string,
+  licenceNumber: string,
+): Promise<WorkerCredential> {
+  const photos = new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos");
+  const photoRef = await photos.put(PLACEHOLDER_PNG, "image/png");
+  return repo.createWorkerCredential({
+    id: `cred-e2e-${Date.now().toString(36)}`,
+    workerId,
+    typeId,
+    licenceNumber,
+    photoRef,
+    status: "pending",
+    submittedAt: new Date(),
+  });
 }
