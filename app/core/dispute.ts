@@ -391,37 +391,40 @@ export interface Disputes {
 export function createDisputes(deps: DisputesDeps): Disputes {
   const { clock, repo, store } = deps;
 
+  // 提成局部函数：submitMoneyVerdict 直接调用，不依赖 this（门面方法被解构后照样可用）
+  async function ensure(assignmentId: string): Promise<DisputeRecord> {
+    const existing = await store.get(assignmentId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const assignment = await repo.getAssignment(assignmentId);
+    if (assignment === undefined) {
+      throw new DisputeStateError(assignmentId, "assignment not found");
+    }
+    try {
+      return await store.create({
+        assignmentId,
+        jobId: assignment.jobId,
+        photoRefs: [],
+      });
+    } catch (error) {
+      // 并发 ensure：另一个调用刚建了同一条记录，读回来用
+      if (error instanceof DisputeAlreadyExistsError) {
+        const raced = await store.get(assignmentId);
+        if (raced !== undefined) {
+          return raced;
+        }
+      }
+      throw error;
+    }
+  }
+
   return {
     get(assignmentId) {
       return store.get(assignmentId);
     },
 
-    async ensure(assignmentId) {
-      const existing = await store.get(assignmentId);
-      if (existing !== undefined) {
-        return existing;
-      }
-      const assignment = await repo.getAssignment(assignmentId);
-      if (assignment === undefined) {
-        throw new DisputeStateError(assignmentId, "assignment not found");
-      }
-      try {
-        return await store.create({
-          assignmentId,
-          jobId: assignment.jobId,
-          photoRefs: [],
-        });
-      } catch (error) {
-        // 并发 ensure：另一个调用刚建了同一条记录，读回来用
-        if (error instanceof DisputeAlreadyExistsError) {
-          const raced = await store.get(assignmentId);
-          if (raced !== undefined) {
-            return raced;
-          }
-        }
-        throw error;
-      }
-    },
+    ensure,
 
     async submitMoneyVerdict(operatorId, assignmentId, verdict) {
       // 校验全部完成（纯函数）后才碰存储：被挡下时不留任何写入
@@ -437,7 +440,7 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           `assignment in status ${assignment.status}, not disputed`,
         );
       }
-      await this.ensure(assignmentId);
+      await ensure(assignmentId);
       const next = await store.submitVerdict(assignmentId, {
         verdictKind: verdict.kind,
         workerBps,
