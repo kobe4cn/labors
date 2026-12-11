@@ -38,6 +38,7 @@ import type {
   SmsSender,
   TimeWindow,
   Translator,
+  WorkerProfile,
 } from "./ports";
 
 /**
@@ -208,6 +209,11 @@ export interface Marketplace {
   /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
   publishJob(input: PublishJobInput): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
+  /**
+   * Worker 资料（#378）：可见性过滤的输入（#387 在命令层用，
+   * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
+   */
+  getWorkerProfile(workerId: string): Promise<WorkerProfile | undefined>;
   /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
   listOpenJobs(): Promise<Job[]>;
   /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
@@ -745,6 +751,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     getJob(id) {
       return repo.getJob(id);
+    },
+
+    getWorkerProfile(workerId) {
+      return repo.getWorkerProfile(workerId);
     },
 
     async listOpenJobs() {

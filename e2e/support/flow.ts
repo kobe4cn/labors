@@ -70,6 +70,16 @@ export async function publishE2eJob(
     price: 12000,
     categoryId,
     timeWindow: { start, end: new Date(start.getTime() + 2 * 60 * 60 * 1000) },
+    // 地址（#387）：Worker 命令按可见性过滤，没地址 / 查不到 suburb 的
+    // Job 种子 Worker 看不到。Mount Wellington 距种子资料的常驻
+    // Ōtāhuhu 约 9km，半径 50km 内，全部可见。street 不进 Worker 的
+    // 抢单前视图（#164），取值无所谓。
+    address: {
+      street: "1 Smoke Test Lane",
+      suburb: "Mount Wellington",
+      city: "Auckland",
+      postcode: "1060",
+    },
   });
 }
 

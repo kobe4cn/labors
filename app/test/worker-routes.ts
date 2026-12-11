@@ -9,6 +9,7 @@ import {
   InMemoryRepository,
 } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
+import { EQUIPMENT_IDS } from "../core/equipment";
 import type { CategorySnapshot, Job } from "../core/ports";
 
 /** repository.server / marketplace.server 两个 mock 共享的状态。 */
@@ -64,7 +65,32 @@ export async function workerRouteMarketplaceModule() {
   };
 }
 
-/** 四个测试账号：worker-1 / worker-2 / requester-1 / operator-1（财务）。 */
+/**
+ * Worker 资料样例（#387）：全部 Category / Equipment、常驻 Ōtāhuhu、半径
+ * 50km——seedOpenJob 的 Mt Wellington 在半径内，可见。home 换成远处
+ * （Christchurch）即不可见。与 npm run db:seed 的种子资料同形。
+ */
+export async function saveWorkerProfileFixture(
+  repo: InMemoryRepository,
+  workerId: string,
+  home: { suburb: string; city: string } = {
+    suburb: "Ōtāhuhu",
+    city: "Auckland",
+  },
+): Promise<void> {
+  await repo.saveWorkerProfile({
+    userId: workerId,
+    homeSuburb: home.suburb,
+    homeCity: home.city,
+    radiusKm: 50,
+    categoryIds: PRESET_CATEGORIES.map((c) => c.id),
+    equipment: [...EQUIPMENT_IDS],
+  });
+}
+
+/** 四个测试账号：worker-1 / worker-2 / requester-1 / operator-1（财务）。
+ * Worker 附带资料（#387）：命令层按可见性过滤，没资料的 Worker 什么
+ * Job 都看不到，路由测试就没法测详情 / 抢单本身了。 */
 export async function seedWorkerRouteUsers(
   repo: InMemoryRepository,
 ): Promise<void> {
@@ -89,18 +115,22 @@ export async function seedWorkerRouteUsers(
     role: "operator",
     operatorPermission: "finance",
   });
+  await saveWorkerProfileFixture(repo, "worker-1");
+  await saveWorkerProfileFixture(repo, "worker-2");
 }
 
 /**
  * 一张可抢的 Job（requester-1 发布）：时间窗 2027-01-11T20:00–22:00Z
  * （新西兰本地 12 Jan 2027, 9:00 am – 11:00 am，NZDT +13）。地址四字段
- * 齐全——Street / Postcode 是受限字段，Worker 视角不该见到。category
- * 可选：传入时作为发布时的 Category 快照（#329 质保天数等取自这里），
- * 不传时模拟 #173 之前的旧 Job（没有该键）。
+ * 齐全——Street / Postcode 是受限字段，Worker 视角不该见到。默认带
+ * general-repair 的 Category 快照（#387：没有快照的 Job 对 Worker 不可见，
+ * 路由测试默认要能看见）；legacy: true 时模拟 #173 之前的旧 Job（没有
+ * 该键），只用于「旧 Job 对 Worker 不可见」一类用例。
  */
 export async function seedOpenJob(
   repo: InMemoryRepository,
   category?: CategorySnapshot,
+  options: { legacy?: boolean } = {},
 ): Promise<Job> {
   return repo.saveJob({
     requesterId: "requester-1",
@@ -117,7 +147,9 @@ export async function seedOpenJob(
     addressSuburb: "Mt Wellington",
     addressCity: "Auckland",
     addressPostcode: "1060",
-    ...(category === undefined ? {} : { category }),
+    ...(options.legacy
+      ? {}
+      : { category: category ?? snapshotOfPreset("general-repair") }),
   });
 }
 

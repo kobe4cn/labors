@@ -6,6 +6,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InMemoryRepository } from "../core/fakes";
+import { PRESET_CATEGORIES } from "../core/category";
+import { EQUIPMENT_IDS } from "../core/equipment";
 import { ACCOUNTS, seed } from "./seed";
 
 afterEach(() => {
@@ -36,6 +38,23 @@ async function expectAccountsSeeded(repo: InMemoryRepository) {
   }
 }
 
+/** 断言两个 Worker 都有资料（#387）：全部 Category / Equipment、常驻
+ * Ōtāhuhu / Auckland、半径 50km；非 Worker 账号没有资料。 */
+async function expectWorkerProfilesSeeded(repo: InMemoryRepository) {
+  for (const id of ["worker-1", "worker-2"]) {
+    await expect(repo.getWorkerProfile(id), id).resolves.toMatchObject({
+      userId: id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
+  }
+  await expect(repo.getWorkerProfile("requester-1")).resolves.toBeUndefined();
+  await expect(repo.getWorkerProfile("operator-1")).resolves.toBeUndefined();
+}
+
 describe("seed", () => {
   it("生产构建（PROD=true）下抛错说明原因，且不写任何账号", async () => {
     vi.stubEnv("PROD", true);
@@ -59,15 +78,17 @@ describe("seed", () => {
     expect(createUser).not.toHaveBeenCalled();
   });
 
-  it("开发 / 测试环境下建出 5 个账号，重复执行幂等", async () => {
+  it("开发 / 测试环境下建出 5 个账号，Worker 带资料，重复执行幂等（#387）", async () => {
     const repo = new InMemoryRepository();
 
     await seed(repo);
     await expectAccountsSeeded(repo);
+    await expectWorkerProfilesSeeded(repo);
 
-    // 第二遍按 id 跳过，不报错、不重复建。
+    // 第二遍按 id 跳过，不报错、不重复建；资料覆盖写、仍是一份。
     await seed(repo);
     await expectAccountsSeeded(repo);
+    await expectWorkerProfilesSeeded(repo);
   });
 
   it("号码经过 normalizePhone 后再写库：本地写法写成 E.164（#114）", async () => {

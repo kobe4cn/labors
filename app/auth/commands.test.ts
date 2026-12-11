@@ -25,6 +25,8 @@ import {
   createWarrantyClaims,
   InMemoryWarrantyClaimStore,
 } from "../core/warranty-claim";
+import { EQUIPMENT_IDS } from "../core/equipment";
+import { PRESET_CATEGORIES } from "../core/category";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -104,6 +106,29 @@ const ADDRESS = {
   postcode: "1062",
 };
 
+/**
+ * 给 Worker 写资料（#387）：全部 Category / Equipment、常驻 Ōtāhuhu、
+ * 半径 50km——ADDRESS 的 Job 可见；home 换成远处（Christchurch）即不可见。
+ * 与 npm run db:seed 的种子资料同形。
+ */
+async function giveWorkerProfile(
+  repo: InMemoryRepository,
+  workerId = "worker-1",
+  home: { suburb: string; city: string } = {
+    suburb: "Ōtāhuhu",
+    city: "Auckland",
+  },
+) {
+  await repo.saveWorkerProfile({
+    userId: workerId,
+    homeSuburb: home.suburb,
+    homeCity: home.city,
+    radiusKm: 50,
+    categoryIds: PRESET_CATEGORIES.map((c) => c.id),
+    equipment: [...EQUIPMENT_IDS],
+  });
+}
+
 /** Claim 说明样例：形状照 app/core/warranty-claim.test.ts 的 DESCRIPTION。 */
 const CLAIM_DESCRIPTION = { text: "Tap is leaking again.", lang: "en" };
 
@@ -137,11 +162,13 @@ async function expectForbidden(label: string, call: () => Promise<unknown>) {
   await expectStatus(label, 403, call);
 }
 
-/** 用底层 Marketplace 直接发布一个 Job，供 403 用例当靶子。 */
-async function openJob(marketplace: Marketplace) {
+/** 用底层 Marketplace 直接发布一个 Job，供 403 用例当靶子；withAddress
+ * 时带地址（#387：Worker 可见性要求 suburb 查得到）。 */
+async function openJob(marketplace: Marketplace, withAddress = false) {
   return marketplace.publishJob({
     requesterId: "requester-1",
     ...publishInput(),
+    ...(withAddress ? { address: ADDRESS } : {}),
   });
 }
 
@@ -348,9 +375,10 @@ describe("命令门面的角色收口", () => {
   });
 
   it("grab、checkIn、submitCompletionEvidence：Worker 自己能走到底", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await openJob(marketplace);
+    const job = await openJob(marketplace, true);
 
     const assignment = await worker.grab(job.id);
     expect(assignment.status).toBe("grabbed");
@@ -367,10 +395,11 @@ describe("命令门面的角色收口", () => {
   });
 
   it("raiseDispute：Worker 在首次打回后自己能发起 Dispute", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob(publishInput());
+    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
@@ -390,10 +419,11 @@ describe("命令门面的角色收口", () => {
   });
 
   it("raiseDispute：别的 Worker 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob(publishInput());
+    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
@@ -467,7 +497,11 @@ describe("命令门面的角色收口", () => {
   });
 
   it("getJob、listOpenJobs、getAssignment 所有登录用户都可调；地址按查看者裁剪：open 单 Worker 只见 Suburb 和城市（AC1），Grab 后本单 Worker 完整、别人只见 Suburb 和城市（AC2）", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
+    // worker-2 也要有资料：下面的「别的 Worker」断言测的是地址裁剪（#164），
+    // 没资料会被可见性过滤整个挡掉、测不到裁剪本身。
+    await giveWorkerProfile(repo, "worker-2");
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     const operator = commandsFor(USERS.operator, marketplace);
@@ -556,14 +590,16 @@ describe("命令门面的角色收口", () => {
   });
 
   it("getAssignment 按查看者裁剪定位、照片与备注：当事人和 Operator 原样拿到，别的 Worker / 别的 Requester 没有这些键（#167 AC1、#236）", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
+    await giveWorkerProfile(repo, "worker-2");
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     const operator = commandsFor(USERS.operator, marketplace);
     const otherWorker = commandsAs(marketplace, "worker", "worker-2");
     const otherRequester = commandsAs(marketplace, "requester", "requester-2");
 
-    const job = await requester.publishJob(publishInput());
+    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
     // 定位样例照 app/core/marketplace.test.ts：存库时坐标 4 位小数、精度取整。
     const checkInFix = {
@@ -667,7 +703,8 @@ describe("命令门面的角色收口", () => {
   });
 
   it("正常路径全程走门面：发布 → Grab → Check-in → 交证 → 验收 → Payout", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     // Payout 只有财务 Operator 能调（ADR 0006）。
@@ -676,7 +713,7 @@ describe("命令门面的角色收口", () => {
       marketplace,
     );
 
-    const job = await requester.publishJob(publishInput());
+    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
@@ -694,7 +731,8 @@ describe("命令门面的角色收口", () => {
   });
 
   it("Acceptance 后本单 Worker 的 getJob 只剩 Suburb 和城市，本单 Requester 和 Operator 仍是完整地址（AC3）", async () => {
-    const { marketplace } = setup();
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     const operator = commandsFor(USERS.operator, marketplace);
@@ -727,6 +765,82 @@ describe("命令门面的角色收口", () => {
       addressSuburb: "Ōtāhuhu",
       addressCity: "Auckland",
       addressPostcode: "1062",
+    });
+  });
+
+  it("Worker 对不可见的 Job 调 grab 抛 404、Job 仍是 open：没资料、以及改到远处 suburb 后都不可见（#387）", async () => {
+    const { repo, marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+
+    // 没资料：listOpenJobs 空、getJob undefined、grab 404（与不存在一致）。
+    await expect(worker.listOpenJobs()).resolves.toHaveLength(0);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("没资料的 Worker grab", 404, () => worker.grab(job.id));
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+
+    // 补了资料（Ōtāhuhu、50km）：Job 可见，列表里有。
+    await giveWorkerProfile(repo);
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
+
+    // 挪到 Christchurch：同一张 Job 不可见，grab 仍 404、状态不变。
+    await giveWorkerProfile(repo, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    await expect(worker.listOpenJobs()).resolves.toHaveLength(0);
+    await expectStatus("远处 suburb 的 Worker grab", 404, () =>
+      worker.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("本单 Worker Grab 之后改了 Service Area，仍能通过 getJob 看到自己那张单（#387）", async () => {
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    // Grab 后挪到 Christchurch：自己那张单不受可见性过滤。
+    await giveWorkerProfile(repo, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({
+      id: job.id,
+      status: "grabbed",
+      // 本单 Worker 拿完整地址（要去干活）。
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+  });
+
+  it("operator 调 getJob 能拿到查不到 suburb 的 Job；Worker 对它 grab 404（#387）", async () => {
+    const { repo, marketplace } = setup();
+    await giveWorkerProfile(repo);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    // suburb 不在内置中心点表里：对所有 Worker 不可见（ADR 0009），
+    // 发布只警告不拦（#382），Operator / Requester 照常可见。
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: { ...ADDRESS, suburb: "Not A Real Suburb" },
+    });
+
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("查不到 suburb 的 Job，Worker grab", 404, () =>
+      worker.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    await expect(operator.getJob(job.id)).resolves.toMatchObject({
+      id: job.id,
+      status: "open",
+      addressSuburb: "Not A Real Suburb",
     });
   });
 });

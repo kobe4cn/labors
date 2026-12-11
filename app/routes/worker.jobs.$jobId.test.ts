@@ -16,6 +16,7 @@ import { controlChars } from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
+  saveWorkerProfileFixture,
   seedOpenJob,
   seedWorkerRouteUsers,
   snapshotOfPreset,
@@ -174,7 +175,16 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     const moving = snapshotOfPreset("moving");
     const job = await seedOpenJob(workerRouteState.repo!, moving);
     await seedOpenJob(workerRouteState.repo!, snapshotOfPreset("delivery"));
-    await seedOpenJob(workerRouteState.repo!);
+    // legacy 旧 Job（没有快照）对 Worker 不可见（#387）：先让 worker-1
+    // Grab 成为本单 Worker，才走得到下面的 null 断言。
+    const legacyJob = await seedOpenJob(workerRouteState.repo!, undefined, {
+      legacy: true,
+    });
+    await workerRouteState.repo!.claimJob(
+      legacyJob.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const withSnapshot = (await detail.loader(
@@ -192,10 +202,8 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(zeroDays.warrantyDays).toBe(0);
 
     // 没有 category 键的旧 Job：null，页面同样显示「无质保」。
-    const noSnapshot = jobs.find((row) => row.category === undefined);
-    expect(noSnapshot).toBeDefined();
     const legacy = (await detail.loader(
-      detailLoaderArgs(noSnapshot!.id, { Cookie: cookie }),
+      detailLoaderArgs(legacyJob.id, { Cookie: cookie }),
     )) as { warrantyDays: number | null };
     expect(legacy.warrantyDays).toBe(null);
   });
@@ -217,6 +225,83 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     expect(result.status).toBe("grabbed");
     expect(result.taken).toBe(true);
+  });
+});
+
+describe("/worker/jobs 可见性（#387，ADR 0009）", () => {
+  it("Worker 改 Service Area 到远处 suburb 后：可抢列表不再含这张单，详情页面请求与 .data 请求都 404", async () => {
+    const { detail, list, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 种子资料（Ōtāhuhu、50km）：Mt Wellington 在半径内，列表里有这张单。
+    const visible = (await list.loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+    };
+    expect(visible.rows.map((row) => row.id)).toContain(job.id);
+
+    // 改到 Christchurch：列表里没有，详情页面请求与 .data 请求都 404
+    //（与 Job 不存在一致，不泄露原因）。
+    await saveWorkerProfileFixture(workerRouteState.repo!, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    const after = (await list.loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+    };
+    expect(after.rows.map((row) => row.id)).not.toContain(job.id);
+    expect(after.rows).toHaveLength(0);
+
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        detail.loader({
+          request: new Request(url, { headers: { Cookie: cookie } }),
+          params: { jobId: job.id },
+          context: {},
+        } as Route.LoaderArgs),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    }
+  });
+
+  it("没有资料的 Worker 看不到任何 Job：列表空、详情 404；旧 Job（无 Category 快照）对有资料的 Worker 也不可见", async () => {
+    const { detail, list, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    // seedWorkerRouteUsers 给 worker-1 / worker-2 都写了资料；这里另建
+    // 一个没填资料的 Worker（仓库没有删除资料的接口）。
+    await workerRouteState.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000009",
+      role: "worker",
+    });
+    const noProfileCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-3",
+    );
+
+    const rows = (await list.loader(
+      jobsLoaderArgs({ Cookie: noProfileCookie }),
+    )) as { rows: Array<{ id: string }> };
+    expect(rows.rows).toHaveLength(0);
+    const caught = await catchThrown(() =>
+      detail.loader(detailLoaderArgs(job.id, { Cookie: noProfileCookie })),
+    );
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+
+    // 旧 Job（#173 之前、无 Category 快照）：有资料的 Worker 也看不到。
+    const legacy = await seedOpenJob(workerRouteState.repo!, undefined, {
+      legacy: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const legacyCaught = await catchThrown(() =>
+      detail.loader(detailLoaderArgs(legacy.id, { Cookie: cookie })),
+    );
+    expect((legacyCaught as { init?: ResponseInit }).init?.status).toBe(404);
   });
 });
 
