@@ -795,6 +795,22 @@ describe("命令门面的角色收口", () => {
     });
   });
 
+  it("非本单 Worker 对别人已 Grab、但对自己不可见的单调 getJob 返回 undefined（本单例外只给本单 Worker，#387）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await saveWorkerProfileFixture(repo, "worker-2", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    const worker = commandsFor(USERS.worker, marketplace);
+    const otherWorker = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+
+    await worker.grab(job.id);
+
+    await expect(otherWorker.getJob(job.id)).resolves.toBeUndefined();
+  });
+
   it("operator 调 getJob 能拿到查不到 suburb 的 Job；Worker 对它 grab 404（#387）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
