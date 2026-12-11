@@ -20,9 +20,9 @@ import type {
  * resolvedAt 表示；待确认的裁决不能修改或驳回。
  *
  * 拆分基数 = workerPayableOnAcceptance(Job 价格 + 已批准 Variation)，
- * 不含 Service Fee。注意：已批准 Variation 目前还没有记入 SECURED 的
- * 路径（#18，见 payable.ts），有 Variation 时从这里转出的金额会超过
- * SECURED:<jobId> 的实际余额（透支），该缺口由 #18 补路径后消除。
+ * 不含 Service Fee。已批准 Variation 的补付在批准时记入
+ * SECURED:<jobId>（#528 的 approveVariation，见 payable.ts），所以
+ * 拆分基数与 SECURED 实际余额一致。
  */
 
 /** 四种裁决：全付 Worker / 全退 Requester / 按比例拆分 / 要求 Rework。 */
