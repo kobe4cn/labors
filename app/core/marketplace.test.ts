@@ -35,6 +35,7 @@ import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import { DEFAULT_TIER_RULES } from "./tier";
+import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
 import type {
   Category,
   Job,
@@ -2030,6 +2031,56 @@ function gatedPhotoStore() {
   return { store, arm: () => (armed = true), release, blockedPutStarted };
 }
 
+/**
+ * 可控的支付网关，同 gatedPhotoStore 的口径：arm() 之后的第一次
+ * charge 停在闸门上等 release()，其余调用直通。blockedChargeStarted
+ * 在那次 charge 进入时兑现，用来确定「批准已读到 pending 快照、正
+ * 在扣款」之后再放并发的超时拒绝落库——复现 #528 PR #599 审查指出
+ * 的「拒绝抢先落库时批准已扣款、未记账」。
+ */
+function gatedPayments() {
+  const inner = new FakePaymentGateway();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let markBlockedCharge!: () => void;
+  const blockedChargeStarted = new Promise<void>((resolve) => {
+    markBlockedCharge = resolve;
+  });
+  let armed = false;
+  let blocked = false;
+  const payments: PaymentGateway = {
+    charge(requesterId, amount) {
+      if (armed && !blocked) {
+        blocked = true;
+        markBlockedCharge();
+        return gate.then(() => inner.charge(requesterId, amount));
+      }
+      return inner.charge(requesterId, amount);
+    },
+    payout(workerId, amount) {
+      return inner.payout(workerId, amount);
+    },
+    createPaymentIntent(input) {
+      return inner.createPaymentIntent(input);
+    },
+    getPaymentIntent(id) {
+      return inner.getPaymentIntent(id);
+    },
+    refund(input) {
+      return inner.refund(input);
+    },
+  };
+  return {
+    payments,
+    arm: () => (armed = true),
+    release,
+    blockedChargeStarted,
+    charges: inner.charges,
+  };
+}
+
 describe("checkIn / submitCompletionEvidence / accept", () => {
 
   it("正常路径：grabbed → checkedIn → evidenceSubmitted → accepted 逐步推进", async () => {
@@ -3125,8 +3176,8 @@ describe("Variation 提出（#18）", () => {
      * 零费率传 test-zero-fee）→ Grab → Check-in → 提一笔 Variation
      * （variationInput() 的 2_500），回来等 Requester 审批。
      */
-    async function pendingVariationOn(categoryId: string) {
-      const ctx = await setup();
+    async function pendingVariationOn(categoryId: string, options?: SetupOptions) {
+      const ctx = await setup(options);
       const job = await ctx.marketplace.publishJob({
         ...publishInput("r1"),
         categoryId,
@@ -3403,6 +3454,317 @@ describe("Variation 提出（#18）", () => {
       expect(
         variationEntries.length === 0 || variationEntries.length === 2,
       ).toBe(true);
+    });
+
+    describe("2 小时未回应视为拒绝（advanceToNow，#400 拆 2/2）", () => {
+      it("差 1ms 不满 2 小时：advanceToNow 后最后一条仍 pending、状态不动、不记账", async () => {
+        const { marketplace, clock, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS - 1);
+        await marketplace.advanceToNow();
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.status).toBe("checkedIn");
+        expect(current?.variations[0].status).toBe("pending");
+        expect(current?.variations[0].respondedAt).toBeUndefined();
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("满 2 小时：最后一条变 rejected、respondedAt 等于推进时刻、Assignment 仍 checkedIn、账本条数不变", async () => {
+        const { marketplace, clock, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        // 多推进 5 分钟：respondedAt 是推进时的 now，不是 proposedAt + 2h
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS + 5 * 60 * 1000);
+        await marketplace.advanceToNow();
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.status).toBe("checkedIn");
+        expect(current?.variations[0]).toEqual({
+          amount: 2_500,
+          status: "rejected",
+          note: { text: "Stairs involved, needs a second mover", lang: "en" },
+          proposedAt: NOW,
+          respondedAt: clock.now(),
+        });
+        expect(current?.variations[0].respondedAt?.getTime()).toBe(
+          NOW.getTime() + VARIATION_RESPONSE_WINDOW_MS + 5 * 60 * 1000,
+        );
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("时钟再前进后重复 advanceToNow：不抛错、不因重复推进改写 respondedAt、不记账", async () => {
+        const { marketplace, clock, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+        const respondedAt = (
+          await marketplace.getAssignment(assignment.id)
+        )?.variations[0].respondedAt;
+        clock.advance(60 * 60 * 1000);
+        await marketplace.advanceToNow();
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].respondedAt).toEqual(respondedAt);
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("Requester 已手动拒绝后再推进：不抛错、不改写手动拒绝的 respondedAt、不记账", async () => {
+        const { marketplace, clock, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        clock.advance(90 * 1000);
+        await marketplace.rejectVariation("r1", assignment.id);
+        const manualRespondedAt = (
+          await marketplace.getAssignment(assignment.id)
+        )?.variations[0].respondedAt;
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].respondedAt).toEqual(manualRespondedAt);
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("没有 Category 快照的旧 Job 也能超时拒绝：不读 Job、不记账", async () => {
+        const { marketplace, clock, repo, job, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+        await repo.updateJob({ ...job, category: undefined });
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.variations[0]
+            .status,
+        ).toBe("rejected");
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("超时拒绝先于注入的 dueRules 执行：注入规则读到的最后一条已是 rejected", async () => {
+        const statusesAtRule: string[] = [];
+        let ruleCalls = 0;
+        const { marketplace, clock, repo, assignment } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID, {
+            dueRules: [
+              async () => {
+                ruleCalls += 1;
+                const list = await repo.listAssignments();
+                statusesAtRule.push(
+                  list.find((a) => a.id === assignment.id)?.variations.at(-1)
+                    ?.status ?? "none",
+                );
+              },
+            ],
+          });
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        // 注入规则只跑一次，且跑在内置的 2 小时超时拒绝之后
+        expect(ruleCalls).toBe(1);
+        expect(statusesAtRule).toEqual(["rejected"]);
+      });
+
+      it("单条 transitionAssignment 抛错：advanceToNow 不抛错、另一条照常 rejected、注入的 dueRules 照常执行；去掉故障后再推进，失败那条也 rejected", async () => {
+        let ruleCalls = 0;
+        const { marketplace, clock, repo, assignment: failing } =
+          await pendingVariationOn(ZERO_FEE_CATEGORY_ID, {
+            dueRules: [
+              async () => {
+                ruleCalls += 1;
+              },
+            ],
+          });
+        const job2 = await marketplace.publishJob({
+          ...publishInput("r1"),
+          categoryId: ZERO_FEE_CATEGORY_ID,
+        });
+        const grabbed2 = await marketplace.grab("w2", job2.id);
+        await marketplace.checkIn("w2", grabbed2.id, {
+          beforePhotos: ["before-photo-bytes"],
+        });
+        const other = await marketplace.proposeVariation(
+          "w2",
+          grabbed2.id,
+          variationInput(),
+        );
+
+        // 包一层 repo：只让 failing 那条的条件更新抛错（模拟 PG 序列化失败）
+        let faulty = true;
+        const original = repo.transitionAssignment.bind(repo);
+        repo.transitionAssignment = (next, expected) => {
+          if (faulty && next.id === failing.id) {
+            return Promise.reject(new Error("could not serialize access"));
+          }
+          return original(next, expected);
+        };
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+          await expect(marketplace.advanceToNow()).resolves.toBeUndefined();
+
+          expect(
+            (await marketplace.getAssignment(other.id))?.variations[0].status,
+          ).toBe("rejected");
+          expect(
+            (await marketplace.getAssignment(failing.id))?.variations[0].status,
+          ).toBe("pending");
+          expect(ruleCalls).toBe(1);
+          // 日志只写 assignment id 与错误类型，不写 message
+          expect(errorSpy).toHaveBeenCalledWith(
+            expect.stringContaining(failing.id),
+          );
+          expect(errorSpy.mock.calls.flat().join(" ")).not.toContain(
+            "could not serialize access",
+          );
+        } finally {
+          errorSpy.mockRestore();
+        }
+
+        faulty = false;
+        clock.advance(60 * 1000);
+        await marketplace.advanceToNow();
+
+        const recovered = await marketplace.getAssignment(failing.id);
+        expect(recovered?.variations[0].status).toBe("rejected");
+        expect(recovered?.variations[0].respondedAt).toEqual(clock.now());
+        expect(ruleCalls).toBe(2);
+      });
+
+      it("手动拒绝：FEE 余额不变、账本不新增条目（plumbing 的 5% + $0.30，非零）", async () => {
+        const { marketplace, assignment } =
+          await pendingVariationOn("plumbing");
+        const feeBefore = balances(await marketplace.getLedger()).get("FEE");
+        expect(feeBefore).toBe(530);
+
+        await marketplace.rejectVariation("r1", assignment.id);
+
+        const entries = await marketplace.getLedger();
+        expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
+        expect(balances(entries).get("FEE")).toBe(feeBefore);
+      });
+
+      it("超时拒绝：FEE 余额不变、账本不新增条目", async () => {
+        const { marketplace, clock, assignment } =
+          await pendingVariationOn("plumbing");
+        const feeBefore = balances(await marketplace.getLedger()).get("FEE");
+        expect(feeBefore).toBe(530);
+
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+        await marketplace.advanceToNow();
+
+        const entries = await marketplace.getLedger();
+        expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
+        expect(balances(entries).get("FEE")).toBe(feeBefore);
+      });
+
+      it("超时拒绝与批准并发（Promise.all）：推进不抛错，恰好一方落库，最后一条终态唯一，Variation 账目要么 0 笔要么 2 笔", async () => {
+        const { marketplace, clock, assignment } =
+          await pendingVariationOn("plumbing");
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+
+        const [approve, advanced] = await Promise.all([
+          capture(marketplace.approveVariation("r1", assignment.id)),
+          capture(marketplace.advanceToNow()),
+        ]);
+        // 超时拒绝被批准抢先时不抛错、不打断整个推进
+        expect(advanced.ok).toBe(true);
+
+        const current = await marketplace.getAssignment(assignment.id);
+        const last = current?.variations[current.variations.length - 1];
+        if (last?.status !== "approved" && last?.status !== "rejected") {
+          throw new Error(
+            `expected a terminal variation status, got ${last?.status}`,
+          );
+        }
+
+        // 已知缺口（#528 PR #599 审查提出，本票覆盖并发）：批准是
+        // 「先扣款、后条件更新」，拒绝抢先落库时批准已扣的款不会记账
+        // ——core 内无法消除（真实收款需幂等键），见 approveVariation 的
+        // 注释与 #24。这里只断言无论谁赢都成立的部分：账目要么 0 笔、
+        // 要么 2 笔（批准的两笔在同一事务里写入），所以不断言 charges。
+        const variationEntries = (await marketplace.getLedger()).filter(
+          (e) => e.memo === "Variation" || e.memo === "Variation Service Fee",
+        );
+        expect(
+          variationEntries.length === (last.status === "approved" ? 2 : 0),
+        ).toBe(true);
+        if (last.status === "approved") {
+          expect(approve.ok).toBe(true);
+        }
+      });
+
+      it("过了 2 小时截止点、推进还没跑时批准：扣款前抛错，不扣款、不记账，Variation 仍待推进", async () => {
+        const gate = gatedPayments();
+        const { marketplace, clock, assignment } = await pendingVariationOn(
+          "plumbing",
+          { payments: gate.payments },
+        );
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+
+        const approve = await capture(
+          marketplace.approveVariation("r1", assignment.id),
+        );
+
+        expect(approve.ok).toBe(false);
+        // 只有发布时那一笔扣款，批准没有走到网关
+        expect(gate.charges).toEqual([{ requesterId: "r1", amount: 10_530 }]);
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("pending");
+
+        // 推进照常把它视为拒绝
+        await marketplace.advanceToNow();
+        const after = await marketplace.getAssignment(assignment.id);
+        expect(after?.variations[0].status).toBe("rejected");
+      });
+
+      it("超时拒绝与批准并发（拒绝抢先落库）：批准抛错、不记账，但扣款已发生——已知缺口如实锁定（#528 PR #599 审查）", async () => {
+        const gate = gatedPayments();
+        const { marketplace, clock, assignment } = await pendingVariationOn(
+          "plumbing",
+          { payments: gate.payments },
+        );
+        // 截止前 1ms 发起批准（过了截止点会在扣款前被拒，见下一条用例），
+        // 批准停在扣款里时时钟跨过截止点、超时拒绝随后落库——确定性地
+        // 复现「拒绝抢先落库」这个剩余的窄窗口
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS - 1);
+        gate.arm();
+        const approving = capture(
+          marketplace.approveVariation("r1", assignment.id),
+        );
+        await gate.blockedChargeStarted;
+        clock.advance(1);
+        await marketplace.advanceToNow();
+        gate.release();
+        const approve = await approving;
+
+        // 恰好一方落库：批准的条件更新输给超时拒绝，抛错而不是改写
+        expect(approve.ok).toBe(false);
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.status).toBe("checkedIn");
+        expect(current?.variations[0].status).toBe("rejected");
+        expect(current?.variations[0].respondedAt).toEqual(clock.now());
+
+        // 拒绝不退 Service Fee、不写 0 元账目：账本与 FEE 余额不变
+        const entries = await marketplace.getLedger();
+        expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
+        expect(balances(entries).get("FEE")).toBe(530);
+
+        // 已知缺口（#528 PR #599 审查提出，本票锁定）：批准是「先扣款、
+        // 后条件更新」，拒绝抢先落库时已扣的「追加金额 + 追加 Service
+        // Fee」（2_500 + 125）不会记账也不退款——网关没有 refund / 幂等
+        // 键，core 内无法消除，接入真实收款后由 #24 处理（#400 / #23 的
+        // 后续项）。此断言固化现状：修复后这里要改成断言退款或记账。
+        expect(gate.charges).toEqual([
+          { requesterId: "r1", amount: 10_530 },
+          { requesterId: "r1", amount: 2_625 },
+        ]);
+      });
     });
   });
 });
