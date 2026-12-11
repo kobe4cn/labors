@@ -8,11 +8,6 @@ import type {
   Translator,
 } from "../ports";
 
-export interface SentNotification {
-  userId: string;
-  message: string;
-}
-
 function copyNotification(notification: Notification): Notification {
   return {
     ...notification,
@@ -24,13 +19,11 @@ function copyNotification(notification: Notification): Notification {
 }
 
 /**
- * 记录消息的假通知渠道。notifications / notify 是旧的字符串通道（只剩
- * Acceptance 在用，#537 迁移后删）；结构化事件走 items / publish
- * （#536）。生产组装暂时也用本类（通知存内存、重启即失，持久化是
+ * 记录消息的假通知渠道：结构化事件走 items / publish（#536）。
+ * 生产组装暂时也用本类（通知存内存、重启即失，持久化是
  * 后续票）。无参构造保持不变。
  */
 export class FakeNotifier implements Notifier {
-  readonly notifications: SentNotification[] = [];
   /** publish 落在这里，插入顺序即时间顺序（最旧在前）。 */
   readonly items: Notification[] = [];
   private nextId = 0;
@@ -38,10 +31,6 @@ export class FakeNotifier implements Notifier {
 
   constructor(now: () => Date = () => new Date()) {
     this.now = now;
-  }
-
-  notify(userId: string, message: string): void {
-    this.notifications.push({ userId, message });
   }
 
   async publish(userId: string, event: NotificationEvent): Promise<void> {
