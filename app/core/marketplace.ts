@@ -10,6 +10,7 @@ import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
+import { refundEntriesForJob } from "./job-refund";
 import { normalizeJobAddress } from "./job-address";
 import { safePhotoContentType } from "./photo-content-type";
 import { recoveryDeduction } from "./recovery";
@@ -171,6 +172,15 @@ export interface Marketplace {
   listOpenJobs(): Promise<Job[]>;
   /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
   grab(workerId: string, jobId: string): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 在 Grab 前取消（#389）：Job 变为 cancelled，
+   * 已托管的 Job 价格与 Service Fee 按账本净额整单退给 Requester
+   * （ADR 0004 边界 1 的补充：Grab 前未成交不属于 Worker 履约情况）。
+   * 退款在支付网关接入（#24）前只记账、不调网关（#11 人的决定）。
+   * 已 Grab / 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有
+   * 一方成功。Grab 后的取消不在 Core（#19）。
+   */
+  cancelJob(requesterId: string, jobId: string): Promise<Job>;
   /** 该 Assignment 的 Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
   checkIn(
     workerId: string,
@@ -626,6 +636,37 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         notifier.notify(userId, `worker ${workerId} grabbed job ${jobId}`);
       }
       return assignment;
+    },
+
+    async cancelJob(requesterId, jobId) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (job.requesterId !== requesterId || job.status !== "open") {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
+        );
+      }
+      // 退款金额从账本里该 Job 的净额算（app/core/job-refund.ts），
+      // 不按价格重算：改价等多退少补后两者会不一致。
+      const refund = refundEntriesForJob(
+        job,
+        job.requesterId,
+        await repo.listLedgerEntries(),
+        clock.now(),
+      );
+      // 条件更新（status + price）把取消与退款记账绑在同一个事务里：
+      // 与 Grab、改价并发时只有一方成功，账本写入失败时状态一起回滚。
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        { ...job, status: "cancelled" },
+        { status: "open", price: job.price },
+        refund,
+      );
+      if (cancelled === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      return cancelled;
     },
 
     async checkIn(workerId, assignmentId, input) {

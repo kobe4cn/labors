@@ -385,6 +385,41 @@ export class InMemoryRepository implements Repository {
     return copyAssignment(stored);
   }
 
+  async transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    const previous = this.jobs.get(next.id);
+    // 检查与替换之间不能 await（同 claimJob）：并发的 Grab、第二次取消
+    // 或改价会看到已推进的状态 / 不同的 price 而失败，不会重复记账。
+    if (
+      previous === undefined ||
+      previous.status !== expected.status ||
+      previous.price !== expected.price
+    ) {
+      return undefined;
+    }
+    // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
+    // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
+    this.jobs.set(next.id, copyJob(next));
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.jobs.set(next.id, previous);
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyJob(next);
+  }
+
   async listAssignments(): Promise<Assignment[]> {
     return this.assignments.map(copyAssignment);
   }

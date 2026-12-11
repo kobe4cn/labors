@@ -59,7 +59,12 @@ export interface TimeWindow {
   end: Date;
 }
 
-export type JobStatus = "open" | "grabbed";
+/**
+ * Job 的状态流转：open（发布后等 Grab）→ grabbed（某 Worker Grab 后）；
+ * open → cancelled（Grab 前 Requester 取消，#389；之后的过期规则见 #391）。
+ * grabbed 之后 Job 状态不再变，履约推进看 Assignment。
+ */
+export type JobStatus = "open" | "grabbed" | "cancelled";
 
 /**
  * Assignment 的状态流转（GLOSSARY：Assignment）：
@@ -513,6 +518,20 @@ export interface Repository {
     expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Job 并在同一事务里追加账本条目（#389）：只有该 id 的 Job
+   * 当前 status 为 open 且 price 与 expected 一致时才用 next 整体覆盖
+   * 并追加 entries，两步要么都落库、要么都不落库（账本写入失败时状态
+   * 更新一起回滚，重试可从原状态重做）。已被并发推进（Grab、取消、
+   * 改价）、price 不符或 id 不存在时什么都不写、返回 undefined。
+   * price 进条件是为了防改价与取消的并发覆盖（同 Assignment 带
+   * rejections 条数的理由）：#11 后续的改价、过期规则都复用它。
+   */
+  transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined>;
   listAssignments(): Promise<Assignment[]>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
