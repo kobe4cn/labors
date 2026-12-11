@@ -33,6 +33,7 @@ import {
 } from "./marketplace";
 import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
+import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import type {
   Category,
   Job,
@@ -1963,6 +1964,113 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const after = await marketplace.getAssignment(assignment.id);
     expect(after?.status).toBe("grabbed");
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("照片拍摄时间越界被拒：抛 capturedOutOfWindow、不上传、不推进状态、不记账（#409）", async () => {
+    const { marketplace, photos, assignment, clock } = await grabbedAssignment();
+
+    // grabbedAt 是 NOW；提交时刻拨后 1 小时，有效期间是
+    // [NOW − 10min, NOW + 1h + 10min]（#20 人工决定 Q2）
+    clock.advance(60 * 60 * 1000);
+    const outOfWindowCapturedAt = [
+      { label: "比下界早 1ms", capturedAt: new Date(NOW.getTime() - CAPTURE_TOLERANCE_MS - 1) },
+      { label: "比上界晚 1ms", capturedAt: new Date(NOW.getTime() + 60 * 60 * 1000 + CAPTURE_TOLERANCE_MS + 1) },
+      { label: "Invalid Date", capturedAt: new Date(Number.NaN) },
+      { label: "ISO 字符串（非 Date）", capturedAt: "2026-12-08T08:30:00.000Z" },
+    ];
+    for (const { label: _label, capturedAt } of outOfWindowCapturedAt) {
+      const rejected = await marketplace
+        .checkIn("w1", assignment.id, {
+          beforePhotos: [{ data: new Uint8Array([1]), capturedAt }],
+        })
+        .catch((error: unknown) => error);
+      expect(isEvidenceRejectedError(rejected)).toBe(true);
+      expect(
+        isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+      ).toBe("capturedOutOfWindow");
+    }
+
+    // 不上传照片、状态不变、不记账
+    expect(photos.puts).toEqual([]);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // Check-in 成功后，Completion Evidence 同样核对：第二张越界整单拒绝
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [{ data: new Uint8Array([1]), capturedAt: new Date(NOW.getTime() + 30 * 60 * 1000) }],
+    });
+    const rejectedEvidence = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [
+          { data: new Uint8Array([2]), capturedAt: NOW },
+          { data: new Uint8Array([3]), capturedAt: new Date(Number.NaN) },
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejectedEvidence)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejectedEvidence) ? rejectedEvidence.code : undefined,
+    ).toBe("capturedOutOfWindow");
+
+    // 只有 Check-in 的 Before Photo 上传了，状态不变、不记账
+    expect(photos.puts).toHaveLength(1);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "checkedIn",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("定位与拍摄时间同时非法：抛的是 capturedOutOfWindow（核对在前，#409）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    const rejected = await marketplace
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [
+          { data: new Uint8Array([1]), capturedAt: new Date("2020-01-01T00:00:00.000Z") },
+        ],
+        location: { lat: 90.00001, lng: 174.763331, accuracyM: 12.6, capturedAt: new Date(NOW.getTime() + 30_000) },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejected)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+    ).toBe("capturedOutOfWindow");
+    expect(photos.puts).toEqual([]);
+  });
+
+  it("照片拍摄时间在两端边界放行，无 capturedAt 本票放行（#409）", async () => {
+    const { marketplace, photos, assignment, clock } = await grabbedAssignment();
+
+    // 下界：正好 Grab 前 10 分钟
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [
+        { data: new Uint8Array([1]), capturedAt: new Date(NOW.getTime() - CAPTURE_TOLERANCE_MS) },
+      ],
+    });
+    expect(checkedIn.status).toBe("checkedIn");
+    expect(checkedIn.beforePhotoRefs).toHaveLength(1);
+
+    // 上界：正好提交后 10 分钟（提交时刻 NOW + 1h）；第二张不带
+    // capturedAt（missing 本票放行，7/8 接上客户端后改拒）
+    clock.advance(60 * 60 * 1000);
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: [
+          { data: new Uint8Array([2]), capturedAt: new Date(NOW.getTime() + 60 * 60 * 1000 + CAPTURE_TOLERANCE_MS) },
+          { data: new Uint8Array([3]) },
+          "after-photo-bytes",
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence?.photoRefs).toHaveLength(3);
+    expect(photos.puts).toHaveLength(4);
   });
 
   it("Check-in 交 2 张 Before Photo：beforePhotoRefs 长度 2、旧列不设、字节可取回（#408）", async () => {
