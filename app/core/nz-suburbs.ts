@@ -21,7 +21,8 @@ export const NZ_SUBURB_CENTROIDS: readonly SuburbCentroid[] =
 /**
  * 归一化（ADR 0009）：NFD 分解后去掉组合附加符号（长音 Ā/Ō/… 与
  * 无长音写法互相匹配），再小写、压空白、词边界上 Mt 展开 Mount、
- * St 展开 Saint（NZ 同一地名常见两种写法，LINZ 自己也不统一）。
+ * St 展开 Saint（NZ 同一地名常见两种写法，LINZ 自己也不统一），
+ * 去掉句点和撇号。
  * 非字符串或归一化后为空返回 undefined。查表输入来自用户资料，
  * 不可信，先过这一关。
  */
@@ -29,7 +30,9 @@ function normalizeSuburbName(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value
     .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
+    .replace(/[\u0300-\u036f]/g, "")
+    // 句点、直引号和弯引号都去掉：St. Arnaud = St Arnaud，Hawkes Bay = Hawke’s Bay。
+    .replace(/[.'\u2018\u2019]/g, "")
     .trim()
     .toLowerCase()
     .replace(/\s+/g, " ")

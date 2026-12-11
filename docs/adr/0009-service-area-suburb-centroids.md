@@ -33,4 +33,5 @@ Job 的 suburb 在表里查不到时，该 Job 对所有 Worker 都不可见，�
 - 离岛不覆盖：Great Barrier Island、Chatham Islands 等在 LINZ 这一层里只有 Island 类型的多边形，没有 Suburb / Locality，这些地方的 Job 对 Worker 不可见，需要时再单独补。
 - 临时子集里的几个叫法在 LINZ 里换了名字（Manukau → Manukau City Centre、Lower Hutt → Hutt Central、Porirua → Porirua City Centre 等），按旧叫法填的资料会查不到。
 - 重名 suburb（如 Frankton 在 Hamilton 和 Queenstown 各有一处）city 必须填对；名字唯一的 suburb，city 只要在同一大区就能查到，所以 `lookupSuburb` 不能拿来校验 city 填得是否精确。
-- 归一化匹配只做首尾空白、大小写、`Mt`/`Mount` 和长音符号：拼写不同的别名（如 `Wgtn`）不匹配，按查不到处理。
+- 归一化只做首尾空白、大小写、长音符号、句点与撇号、`Mt`/`Mount`、`St`/`Saint` 和双名别名：拼写不同的别名（如 `Wgtn`）和区域口头叫法（如 `Wairarapa`、`Hutt`）不匹配，按查不到处理。
+- 第 3 条只保证同一大区，不保证距离近：Hilltop + Hamilton 会定位到 Taupō 的 Hilltop（同属 Waikato，相距约 140 km）。跨两个地方政府的城镇名会同时算进两个大区。

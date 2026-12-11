@@ -109,6 +109,15 @@ describe("lookupSuburb 归一化匹配", () => {
     expect(lookupSuburb("Saint Johns", "Auckland")).toBeDefined();
   });
 
+  it("忽略句点和撇号：St Arnaud 命中 St. Arnaud，Hawkes Bay 当大区名", () => {
+    expect(lookupSuburb("St Arnaud", "Tasman")).toBeDefined();
+    expect(lookupSuburb("Mt. Eden", "Auckland")).toEqual(
+      lookupSuburb("Mount Eden", "Auckland"),
+    );
+    expect(lookupSuburb("Havelock North", "Hawkes Bay")).toBeDefined();
+    expect(lookupSuburb("Havelock North", "Hawke’s Bay")).toBeDefined();
+  });
+
   it("「A / B」双名的任一半都能查到：Oban 命中 Halfmoon Bay / Oban", () => {
     const oban = NZ_SUBURB_CENTROIDS.find((entry) =>
       entry.suburb.includes("Oban"),
@@ -154,6 +163,15 @@ describe("buildCentroidIndex 数据校验", () => {
         ["Mt Eden", "auckland", ["Auckland"], -36.9, 174.8],
       ]),
     ).toThrow(/重复/);
+  });
+
+  it("两行的别名 + city 相同：别名有歧义，不按别名收录", () => {
+    const index = buildCentroidIndex([
+      ["North / Oban", "Town", ["Southland District"], -46.9, 168.1],
+      ["South / Oban", "Town", ["Southland District"], -46.8, 168.2],
+    ]);
+    expect(index.byCity.has(JSON.stringify(["oban", "town"]))).toBe(false);
+    expect(index.byCity.has(JSON.stringify(["north / oban", "town"]))).toBe(true);
   });
 
   it("数据里出现大区表没有的地方政府：直接抛错", () => {
