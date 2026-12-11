@@ -10,9 +10,12 @@ import type {
   GeoFix,
   NewRating,
   Rating,
+  TierRule,
   Variation,
+  WorkerTierStats,
 } from "../../ports";
 import { RatingAlreadyExistsError } from "../../ports";
+import { DEFAULT_TIER_RULES, validateTierRules } from "../../tier";
 import { hasPendingVariation } from "../../variation";
 import { copyJob, InMemoryJobStore } from "./job";
 
@@ -111,19 +114,31 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
   private readonly assignments: Assignment[] = [];
   /** Rating 层（#480）：同一 (assignmentId, raterSide) 至多一条，去重在 saveRating。 */
   private readonly ratings: Rating[] = [];
+  /**
+   * Tier 规则（#481）：与 categories 一样是配置数据，构造时装入默认
+   * 副本（与迁移写入的 PG 状态一致），reset 不清；saveTierRules 校验
+   * 后整体替换。
+   */
+  private tierRules: TierRule[] = DEFAULT_TIER_RULES.map((rule) => ({
+    ...rule,
+  }));
 
   async claimJob(
     jobId: string,
     workerId: string,
     at: Date,
+    limits?: { maxConcurrent: number },
   ): Promise<Assignment | undefined> {
     const job = this.jobs.get(jobId);
     if (job === undefined || job.status !== "open") {
       return undefined;
     }
-    // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠时拒绝。
-    // 必须与置位同在同步段（不能 await，ADR 0005）：同一 Worker 并发
-    // 抢两张重叠单时，第二次 claim 才能看到第一次的 Assignment。
+    // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠时拒绝；
+    // #482：同一轮循环数出进行中数量，达到 limits.maxConcurrent 也拒绝
+    //（先重叠、再并发上限，与 PG 适配器的顺序一致）。两者都必须与置位
+    // 同在同步段（不能 await，ADR 0005）：同一 Worker 并发抢单时，第二次
+    // claim 才能看到第一次的 Assignment。
+    let inProgress = 0;
     for (const assignment of this.assignments) {
       if (
         assignment.workerId !== workerId ||
@@ -131,6 +146,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       ) {
         continue;
       }
+      inProgress += 1;
       const held = this.jobs.get(assignment.jobId);
       if (
         held !== undefined &&
@@ -138,6 +154,9 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       ) {
         throw new GrabRejectedError("timeWindowOverlap");
       }
+    }
+    if (limits !== undefined && inProgress >= limits.maxConcurrent) {
+      throw new GrabRejectedError("concurrencyLimit");
     }
     // 检查与置位之间不能 await（Grab 必须原子，ADR 0005）：
     // 同步段内完成，并发的第二次 claim 会看到 grabbed 而失败。
@@ -263,5 +282,23 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     }
     const sum = scores.reduce((total, score) => total + score, 0);
     return { average: sum / scores.length, count: scores.length };
+  }
+
+  async listTierRules(): Promise<TierRule[]> {
+    return this.tierRules.map((rule) => ({ ...rule }));
+  }
+
+  async saveTierRules(rules: TierRule[]): Promise<void> {
+    // 先校验再整体替换：非法输入抛错时不碰现有规则（同 PG 的事务语义）。
+    this.tierRules = validateTierRules(rules).map((rule) => ({ ...rule }));
+  }
+
+  async workerTierStats(workerId: string): Promise<WorkerTierStats> {
+    const completedJobs = this.assignments.filter(
+      (assignment) =>
+        assignment.workerId === workerId && assignment.status === "accepted",
+    ).length;
+    const { average, count } = await this.ratingSummaryFor(workerId);
+    return { completedJobs, averageRating: average, ratingCount: count };
   }
 }

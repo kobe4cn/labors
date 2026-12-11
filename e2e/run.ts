@@ -26,6 +26,7 @@ import { Client, Pool } from "pg";
 
 import { runMigrations } from "../app/db/migrate";
 import { seed } from "../app/db/seed";
+import { DEFAULT_TIER_RULES } from "../app/core/tier";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
@@ -157,7 +158,9 @@ class ProdServer {
     const server = new ProdServer(child);
     for (let i = 0; i < 120; i++) {
       if (server.exited) {
-        throw new Error(`${name} 启动后立即退出，服务端日志：\n${server.output}`);
+        throw new Error(
+          `${name} 启动后立即退出，服务端日志：\n${server.output}`,
+        );
       }
       if (await ping(port)) {
         return server;
@@ -232,11 +235,15 @@ function databaseNameFromUrl(url: string): string {
  * 这里；否则拒绝运行，不会 TRUNCATE 任何表。
  *
  * 迁移写入的参考数据表（categories 的 15 行预置、credential_types 的
- * 五行预置）不清：迁移日志在 drizzle schema 里不会被清，runMigrations
+ * 五行预置、tier_rules 的四档默认规则）不清：迁移日志在 drizzle schema 里不会被清，runMigrations
  * 不会重放 INSERT，清掉就永久丢了（复用库同时也是 Vitest 的测试库）。
  * jobs 对 categories 的外键只是单向引用，TRUNCATE ... CASCADE 不会波及。
  */
-const PRESERVED_TABLES = new Set(["categories", "credential_types"]);
+const PRESERVED_TABLES = new Set([
+  "categories",
+  "credential_types",
+  "tier_rules",
+]);
 
 async function truncateAllTables(pool: Pool): Promise<void> {
   const { rows: allRows } = await pool.query<{ tablename: string }>(
@@ -319,6 +326,21 @@ async function main(): Promise<number> {
       } finally {
         await drop.end().catch(() => {});
       }
+    } else {
+      // 复用库：seed 后放宽过 newcomer 并发上限（#482 决定 A），恢复
+      // 默认规则，不带放宽值留给下一次（临时库走上面的 DROP，不用恢复）。
+      // 主 pool 可能已 end，另开一个短命连接池。
+      const restore = new Pool({ connectionString: adminUrl });
+      try {
+        await new PostgresRepository(restore).saveTierRules([
+          ...DEFAULT_TIER_RULES,
+        ]);
+        console.log("已恢复 tier_rules 默认并发上限");
+      } catch (error) {
+        console.error(`恢复 tier_rules 失败：${String(error)}`);
+      } finally {
+        await restore.end().catch(() => {});
+      }
     }
     if (photoDir) {
       await rm(photoDir, { recursive: true, force: true }).catch(() => {});
@@ -340,7 +362,20 @@ async function main(): Promise<number> {
       console.log("已清空复用库的全部表");
     }
     await runMigrations(pool);
-    await seed(new PostgresRepository(pool));
+    const seedRepo = new PostgresRepository(pool);
+    await seed(seedRepo);
+    // 放宽 newcomer 的并发上限（#482 决定 A，见 #482 的 sandcastle:decided
+    // 评论）：main-flow 里 worker-1 同时进行中的单最多 5 张，默认上限 3
+    // 会在中途抛 concurrencyLimit。只放宽 e2e 编排这一份库；复用库
+    //（tier_rules 在 PRESERVED_TABLES 里，清表不清它）在 cleanup 恢复
+    // 默认，临时库会被 DROP 不用恢复。
+    await seedRepo.saveTierRules(
+      DEFAULT_TIER_RULES.map((rule) =>
+        rule.tier === "newcomer"
+          ? { ...rule, maxConcurrentAssignments: 10 }
+          : rule,
+      ),
+    );
     console.log("迁移与 seed 完成");
     // 编排进程的连接到此为止：后续查询都走服务进程与测试进程自己的池，
     // 也让 finally 里的 DROP 不被本进程的连接挡住。

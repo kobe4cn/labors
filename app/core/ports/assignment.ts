@@ -158,6 +158,39 @@ export interface Rating {
 export type NewRating = Omit<Rating, "id">;
 
 /**
+ * Worker 的四档 Tier（#481，GLOSSARY「Tier」）：从低到高，newcomer
+ * 恒满足；certified 还要求持有 Credential（#14 接入前恒按 false 判断）。
+ */
+export type Tier = "newcomer" | "skilled" | "senior" | "certified";
+
+/**
+ * 一档 Tier 的晋升条件与并发上限（#481）：Worker 的 Tier 是条件全部
+ * 满足的最高一档。minAverageRating 为 null 表示这档不看平均分；
+ * maxConcurrentAssignments 的执行（Grab 时按 Tier 限并发）在后续子票。
+ */
+export interface TierRule {
+  tier: Tier;
+  /** 最少完成（accepted）单数。 */
+  minCompletedJobs: number;
+  /** 最低平均分（1–5，一位小数，对齐 numeric(2,1) 列）；null 不看平均分。 */
+  minAverageRating: number | null;
+  /** 是否要求持有 Credential。 */
+  requiresCredential: boolean;
+  /** 并发（进行中）Assignment 上限。 */
+  maxConcurrentAssignments: number;
+}
+
+/**
+ * Worker 的 Tier 输入统计（#481）：completedJobs 是 status 为 accepted
+ * 的 Assignment 数，评分聚合与 ratingSummaryFor 同源（被评方是 Worker）。
+ */
+export interface WorkerTierStats {
+  completedJobs: number;
+  averageRating: number | null;
+  ratingCount: number;
+}
+
+/**
  * saveRating 时该 Assignment 的这一方已经评过（含并发下撞
  * (assignment_id, rater_side) 唯一约束）。调用方用 instanceof 判断。
  */
@@ -177,12 +210,17 @@ export interface AssignmentRepository {
    * 这张 Job 重叠（半开区间）的 Assignment 时抛 GrabRejectedError
    *（code timeWindowOverlap），Job 保持 open；检查与占单在同一个原子
    * 段里，同一 Worker 并发抢两张重叠单只有一张成功。
+   * #482 起可选传 limits：该 Worker 进行中（IN_PROGRESS_STATUSES）
+   * Assignment 数 >= maxConcurrent 时抛 GrabRejectedError（code
+   * concurrencyLimit），同样在原子段里检查、抛错回滚；不传就不限
+   * 并发。两个检查的顺序固定为先重叠、再并发上限（契约用例锁定）。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   claimJob(
     jobId: string,
     workerId: string,
     at: Date,
+    limits?: { maxConcurrent: number },
   ): Promise<Assignment | undefined>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**
@@ -235,4 +273,22 @@ export interface AssignmentRepository {
     average: number | null;
     count: number;
   }>;
+  /**
+   * 列出四档 Tier 规则（#481），按档位从低到高。默认值由迁移写入
+   * （与 app/core/tier.ts 的 DEFAULT_TIER_RULES 一致），Operator 之后
+   * 可在配置页改（后续子票）。
+   */
+  listTierRules(): Promise<TierRule[]>;
+  /**
+   * 整体替换四档 Tier 规则（#481）：输入先过 app/core/tier.ts 的
+   * validateTierRules，非法（缺档 / 重复档、负数、并发上限 < 1、平均分
+   * 不在 1–5、高一档门槛低于低一档）抛 TierRulesInvalidError，不落库。
+   */
+  saveTierRules(rules: TierRule[]): Promise<void>;
+  /**
+   * Worker 的 Tier 输入统计（#481）：只数 status 为 accepted 的
+   * Assignment；评分聚合与 ratingSummaryFor 同源。id 形状不对（含 NUL
+   * 会让 PG 抛错的串）按零统计返回，不抛错（同 ratingSummaryFor）。
+   */
+  workerTierStats(workerId: string): Promise<WorkerTierStats>;
 }

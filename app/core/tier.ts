@@ -1,0 +1,248 @@
+// Tier 的核心规则（#481，GLOSSARY「Tier」）：Worker 的 Tier 是条件全部
+// 满足的最高一档（newcomer 恒满足）。规则存在数据库 tier_rules 表里
+//（迁移写入默认值，Operator 之后可在配置页改），本模块只做默认常量、
+// 输入校验与纯计算，不碰存储；并发上限的执行在后续子票。
+// Credential（#14）还没接入：hasCredential 恒为 false，certified 暂时
+// 达不到。
+
+import type {
+  AssignmentRepository,
+  Tier,
+  TierRule,
+  WorkerTierStats,
+} from "./ports";
+
+/** 四档 Tier，按从低到高排列（tierOf 与两个仓库实现都依赖这个顺序）。 */
+export const TIERS: readonly Tier[] = [
+  "newcomer",
+  "skilled",
+  "senior",
+  "certified",
+];
+
+/**
+ * 默认的四档规则（#481）：迁移（drizzle/0025）写入同样的数值，内存
+ * fake 构造时装入同一份常量，保证两个实现行为一致（同 PRESET_CATEGORIES
+ * 的约定）。改这里的数值要连迁移一起改。
+ */
+export const DEFAULT_TIER_RULES: readonly TierRule[] = [
+  {
+    tier: "newcomer",
+    minCompletedJobs: 0,
+    minAverageRating: null,
+    requiresCredential: false,
+    maxConcurrentAssignments: 3,
+  },
+  {
+    tier: "skilled",
+    minCompletedJobs: 10,
+    minAverageRating: 4.0,
+    requiresCredential: false,
+    maxConcurrentAssignments: 5,
+  },
+  {
+    tier: "senior",
+    minCompletedJobs: 50,
+    minAverageRating: 4.5,
+    requiresCredential: false,
+    maxConcurrentAssignments: 8,
+  },
+  {
+    tier: "certified",
+    minCompletedJobs: 50,
+    minAverageRating: 4.5,
+    requiresCredential: true,
+    maxConcurrentAssignments: 10,
+  },
+];
+
+/**
+ * Tier 规则输入非法（saveTierRules 的调用方用它判断）：四档缺失或
+ * 重复、数值类型或范围不对、高一档门槛低于低一档。文案固定，不拼
+ * 提交的值。
+ */
+export class TierRulesInvalidError extends Error {
+  constructor() {
+    super(
+      "tier rules must cover the four tiers exactly once with monotone thresholds",
+    );
+    this.name = "TierRulesInvalidError";
+  }
+}
+
+/**
+ * 校验并归一化 Tier 规则输入（外部输入，Operator 配置页在后续子票）：
+ * 必须恰好覆盖四档各一条（顺序不限，返回按档位从低到高排列的新数组）；
+ * minCompletedJobs 是 ≥0 的整数，maxConcurrentAssignments 是 ≥1 的整数，
+ * minAverageRating 是 null 或 1–5 的一位小数（列是 numeric(2,1)，两位
+ * 小数在 PG 会被静默四舍五入、内存 fake 原样存，两边会分叉，校验层
+ * 直接挡掉）；高一档的完成单数、平均分门槛都不能低于低一档——低一档
+ * 设了平均分门槛而高一档是 null 同样算降低（null 是「不设门槛」）。
+ * 非法输入抛 TierRulesInvalidError，不返回部分结果。
+ */
+export function validateTierRules(input: unknown): TierRule[] {
+  if (!Array.isArray(input) || input.length !== TIERS.length) {
+    throw new TierRulesInvalidError();
+  }
+  const byTier = new Map<string, TierRule>();
+  for (const item of input) {
+    if (typeof item !== "object" || item === null) {
+      throw new TierRulesInvalidError();
+    }
+    const candidate = item as Record<string, unknown>;
+    if (
+      typeof candidate.tier !== "string" ||
+      !TIERS.includes(candidate.tier as Tier) ||
+      byTier.has(candidate.tier)
+    ) {
+      throw new TierRulesInvalidError();
+    }
+    if (!isNonNegativeInteger(candidate.minCompletedJobs)) {
+      throw new TierRulesInvalidError();
+    }
+    if (!isValidAverageRating(candidate.minAverageRating)) {
+      throw new TierRulesInvalidError();
+    }
+    if (typeof candidate.requiresCredential !== "boolean") {
+      throw new TierRulesInvalidError();
+    }
+    if (
+      typeof candidate.maxConcurrentAssignments !== "number" ||
+      !Number.isInteger(candidate.maxConcurrentAssignments) ||
+      candidate.maxConcurrentAssignments < 1 ||
+      candidate.maxConcurrentAssignments > PG_INT_MAX
+    ) {
+      throw new TierRulesInvalidError();
+    }
+    byTier.set(candidate.tier, {
+      tier: candidate.tier as Tier,
+      minCompletedJobs: candidate.minCompletedJobs,
+      minAverageRating: candidate.minAverageRating,
+      requiresCredential: candidate.requiresCredential,
+      maxConcurrentAssignments: candidate.maxConcurrentAssignments,
+    });
+  }
+  // 长度与档位都查过（四档各一条），这里只是取回；再查一次 undefined
+  // 是让类型收窄，不需要断言。
+  const sorted = TIERS.map((tier) => {
+    const rule = byTier.get(tier);
+    if (rule === undefined) {
+      throw new TierRulesInvalidError();
+    }
+    return rule;
+  });
+  // 完成单数、平均分门槛单调不减：null 只能出现在低一档也没设门槛时
+  //（低设高不设是降低门槛，拒绝），相等允许（certified 与 senior 的
+  // 默认完成单数同为 50）。
+  for (let i = 1; i < sorted.length; i += 1) {
+    const lower = sorted[i - 1]!;
+    const higher = sorted[i]!;
+    if (higher.minCompletedJobs < lower.minCompletedJobs) {
+      throw new TierRulesInvalidError();
+    }
+    if (lower.minAverageRating !== null) {
+      if (
+        higher.minAverageRating === null ||
+        higher.minAverageRating < lower.minAverageRating
+      ) {
+        throw new TierRulesInvalidError();
+      }
+    }
+  }
+  return sorted;
+}
+
+/** PG integer 列是 int32，超出写库会报错（Fake 不会），两边都在这里拦。 */
+const PG_INT_MAX = 2147483647;
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= PG_INT_MAX
+  );
+}
+
+function isValidAverageRating(value: unknown): value is number | null {
+  if (value === null) {
+    return true;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return false;
+  }
+  return value >= 1 && value <= 5 && Math.round(value * 10) / 10 === value;
+}
+
+/** tierOf 的结果：Tier、所用统计与下一档的晋升条件（供界面展示）。 */
+export interface TierAssessment {
+  tier: Tier;
+  stats: WorkerTierStats;
+  /**
+   * 比 tier 高一档的条件；已是最高档（certified）时无此键。
+   * 不含并发上限——那是档位的权益，不是晋升条件。
+   */
+  next?: {
+    tier: Tier;
+    minCompletedJobs: number;
+    minAverageRating: number | null;
+    requiresCredential: boolean;
+  };
+}
+
+/**
+ * 判定 Worker 的 Tier（纯计算）：条件全部满足的最高一档；一档都不
+ * 满足时按 newcomer 兜底（newcomer 恒满足是领域规则，不看配置的门槛）。
+ * rules 用 listTierRules 的返回（已按档位从低到高），这里再排一次序，
+ * 乱序传入也能算。平均分为 null 时只能拿到不要求平均分的档。
+ */
+export function tierOf(
+  stats: WorkerTierStats,
+  rules: readonly TierRule[],
+  hasCredential: boolean,
+): TierAssessment {
+  const sorted = [...rules].sort(
+    (a, b) => TIERS.indexOf(a.tier) - TIERS.indexOf(b.tier),
+  );
+  let tier: Tier = "newcomer";
+  for (const rule of sorted) {
+    const jobsReached = stats.completedJobs >= rule.minCompletedJobs;
+    const ratingReached =
+      rule.minAverageRating === null ||
+      (stats.averageRating !== null &&
+        stats.averageRating >= rule.minAverageRating);
+    const credentialReached = !rule.requiresCredential || hasCredential;
+    if (jobsReached && ratingReached && credentialReached) {
+      tier = rule.tier;
+    }
+  }
+  const assessment: TierAssessment = { tier, stats };
+  const nextRule = sorted.find(
+    (rule) => TIERS.indexOf(rule.tier) === TIERS.indexOf(tier) + 1,
+  );
+  if (nextRule !== undefined) {
+    assessment.next = {
+      tier: nextRule.tier,
+      minCompletedJobs: nextRule.minCompletedJobs,
+      minAverageRating: nextRule.minAverageRating,
+      requiresCredential: nextRule.requiresCredential,
+    };
+  }
+  return assessment;
+}
+
+/**
+ * 从仓库取规则与统计，判定 Worker 的 Tier（#481，写法照 rating.ts 的
+ * rateAssignment）。Credential（#14）还没接入：hasCredential 恒为
+ * false，certified 暂时达不到，接入见 #13 的 Split into。
+ */
+export async function tierForWorker(
+  repo: Pick<AssignmentRepository, "listTierRules" | "workerTierStats">,
+  workerId: string,
+): Promise<TierAssessment> {
+  const [rules, stats] = await Promise.all([
+    repo.listTierRules(),
+    repo.workerTierStats(workerId),
+  ]);
+  return tierOf(stats, rules, false);
+}
