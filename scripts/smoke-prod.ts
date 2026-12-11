@@ -47,6 +47,8 @@ import {
   FakeSmsSender,
   FakeTranslator,
 } from "../app/core/fakes";
+import { PRESET_CATEGORIES } from "../app/core/category";
+import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { createMarketplace } from "../app/core/marketplace";
 import type { User } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
@@ -412,6 +414,18 @@ async function checkAddressLeak(port: number): Promise<void> {
     const requester = await repo.createUser({ phone: randomPhone(), role: "requester" });
     const workerA = await repo.createUser({ phone: randomPhone(), role: "worker" });
     const workerB = await repo.createUser({ phone: randomPhone(), role: "worker" });
+    // Worker B 的资料（#387）：可见性过滤接进命令层后，没资料的 Worker
+    // listOpenJobs 全空、getJob 全 undefined，下面的泄露检查会空过——
+    // 资料给全部 Category / Equipment、常驻 Ōtāhuhu（Job 的 suburb）、
+    // 半径 50km，Worker B 确实看得到这张单。
+    await repo.saveWorkerProfile({
+      userId: workerB.id,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: [...EQUIPMENT_IDS],
+    });
 
     // 生产构建下页面发码会 500（ConsoleSmsSender），发布页 action 也 503，
     // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）。
@@ -437,7 +451,7 @@ async function checkAddressLeak(port: number): Promise<void> {
       },
       address: {
         street: LEAK_STREET,
-        suburb: "Sandcastle",
+        suburb: "Ōtāhuhu",
         city: "Auckland",
         postcode: LEAK_POSTCODE,
       },
@@ -491,13 +505,25 @@ async function checkAddressLeak(port: number): Promise<void> {
       `缺 ${missing.join("、")}：新路由要一并加进 checkAddressLeak 的清单`,
     );
 
-    /** Worker 视角的 Job 查询门面不走 HTTP：直接断言它的返回不含特征串。 */
-    async function checkWorkerCommandsRedacted(label: string): Promise<void> {
+    /** Worker 视角的 Job 查询门面不走 HTTP：直接断言它的返回不含特征串。
+     * expectOpenInList 时先证明 Worker B 真的看得到这张单（Grab 前）——
+     * 可见性过滤（#387）后列表为空的话，泄露检查会空过。 */
+    async function checkWorkerCommandsRedacted(
+      label: string,
+      expectOpenInList: boolean,
+    ): Promise<void> {
       const commands = commandsFor(workerB, marketplace);
       const [viewed, openJobs] = await Promise.all([
         commands.getJob(job.id),
         commands.listOpenJobs(),
       ]);
+      if (expectOpenInList) {
+        check(
+          "Grab 前 workerB 的 listOpenJobs 里确实有这张单（泄露检查不是空过）",
+          openJobs.some((row) => row.id === job.id) && viewed?.id === job.id,
+          "workerB 看不到这张 Job：可见性过滤后地址泄露检查空过",
+        );
+      }
       const text = JSON.stringify([viewed, openJobs]);
       check(
         label,
@@ -529,12 +555,18 @@ async function checkAddressLeak(port: number): Promise<void> {
       return;
     }
 
-    await checkWorkerCommandsRedacted("Grab 前：commandsFor 给 Worker B 的 Job 不含街道 / 邮编");
+    await checkWorkerCommandsRedacted(
+      "Grab 前：commandsFor 给 Worker B 的 Job 不含街道 / 邮编",
+      true,
+    );
     await checkRoutesDoNotLeak("Grab 前：全部路由的 HTML 与 .data 都不含特征串", session);
 
     // Worker A Grab（页面还没有 Grab 入口，直调 marketplace），Worker B 再查一遍。
     await marketplace.grab(workerA.id, job.id);
-    await checkWorkerCommandsRedacted("Grab 后：commandsFor 给 Worker B 的 Job 不含街道 / 邮编");
+    await checkWorkerCommandsRedacted(
+      "Grab 后：commandsFor 给 Worker B 的 Job 不含街道 / 邮编",
+      false,
+    );
     await checkRoutesDoNotLeak("Grab 后：全部路由的 HTML 与 .data 都不含特征串", session);
   } finally {
     await pool.end();
