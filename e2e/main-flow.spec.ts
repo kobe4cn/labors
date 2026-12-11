@@ -119,6 +119,10 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Online payments are not available yet"),
     ).toBeVisible();
+    // #396：表单右栏汇总卡下的预计公开时间（开放阶段 #15 实现前为「立即」）。
+    await expect(
+      page.getByText("As soon as it's posted"),
+    ).toBeVisible();
   });
 
   // #228：价格边界的客户端提示（不依赖支付入口，生产构建也能测）。

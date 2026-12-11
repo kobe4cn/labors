@@ -81,6 +81,17 @@ export default {
   "requester.postJob.review.belowTitle": "Price below the suggested range",
   "requester.postJob.review.publish": "Post at this price",
   "requester.postJob.review.edit": "Change price",
+  // 预计公开时间（#396）：开放阶段（Favorite 专属期、Priority Window，#15）
+  // 实现前，发布即对全体 Worker 公开。
+  "requester.postJob.publicAt.label": "Expected to go public",
+  "requester.postJob.publicAt.immediate": "As soon as it's posted",
+  // 72 小时自动 Acceptance 告知（#396）：t 不支持插值，小时数由
+  // ACCEPTANCE_WINDOW_MS 换算后在代码里拼在前后半句之间（写法同
+  // priceGuide.belowPrefix）。
+  "requester.postJob.review.autoAcceptPrefix":
+    "Once the worker submits completion evidence, you have ",
+  "requester.postJob.review.autoAcceptSuffix":
+    " hours to review it. After that, the job is automatically accepted.",
   // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
   "requester.postJob.review.outOfAreaTitle":
     "This address may be outside the matching area",
