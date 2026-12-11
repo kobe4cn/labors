@@ -1389,6 +1389,21 @@ export class PostgresRepository implements Repository {
     return rows.map(workerCredentialFromRow);
   }
 
+  // 证件照片只给 Operator（#496）：按 photoRef 精确查，ref 不做
+  // isPlausibleUserId 一类的形状过滤（证件 ref 形如 photo/wc-1），
+  // 也不按 status 过滤（审核过的记录照片照旧只有 Operator 能读）。
+  // photoRef 无唯一约束（重新申请会传新照片），limit 1 取一条即可。
+  async findWorkerCredentialByPhotoRef(
+    ref: string,
+  ): Promise<WorkerCredential | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.workerCredentials)
+      .where(eq(schema.workerCredentials.photoRef, ref))
+      .limit(1);
+    return rows.length === 0 ? undefined : workerCredentialFromRow(rows[0]);
+  }
+
   async listPendingCredentials(): Promise<WorkerCredential[]> {
     const rows = await this.db
       .select()

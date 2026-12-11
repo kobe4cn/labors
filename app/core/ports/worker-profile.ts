@@ -78,6 +78,12 @@ export interface WorkerProfileRepository {
    * 必须剔掉 photoRef 再下发。
    */
   listWorkerCredentials(workerId: string): Promise<WorkerCredential[]>;
+  /**
+   * 按证件照片 ref 查一条记录：只给 `/photos/:ref` 的 Operator 分支用
+   * （#14 决定 4：证件照片只给 Operator 看），其他调用方不该用。
+   * 查不到返回 undefined。ref 与命中记录都是隐私数据，不进日志。
+   */
+  findWorkerCredentialByPhotoRef(ref: string): Promise<WorkerCredential | undefined>;
   /** 待审核队列：按 submittedAt 升序，同值按插入顺序。 */
   listPendingCredentials(): Promise<WorkerCredential[]>;
   /**

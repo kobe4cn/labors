@@ -3040,7 +3040,7 @@ export function repositoryContract(
       });
     });
 
-    describe("Worker Credential（createWorkerCredential / listWorkerCredentials / listPendingCredentials / reviewCredential）", () => {
+    describe("Worker Credential（createWorkerCredential / listWorkerCredentials / findWorkerCredentialByPhotoRef / listPendingCredentials / reviewCredential）", () => {
       /** 一条待审核的申请：n 只进 id / licenceNumber / photoRef（测试数据）。 */
       function newCredential(
         n: number,
@@ -3283,6 +3283,47 @@ export function repositoryContract(
         const [stored] = await repo.listWorkerCredentials(worker.id);
         const winner = results.find((r) => r.ok);
         expect(winner !== undefined && winner.ok ? winner.credential : null).toEqual(stored);
+      });
+
+      it("findWorkerCredentialByPhotoRef 按 photoRef 命中：返回相等记录；返回值是副本，改它不动仓库（#496）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const other = await repo.createUser({
+          phone: "+64211234568",
+          role: "worker",
+        });
+        const mine = await repo.createWorkerCredential(
+          newCredential(1, worker.id),
+        );
+        const others = await repo.createWorkerCredential(
+          newCredential(2, other.id),
+        );
+        expect(await repo.findWorkerCredentialByPhotoRef("photo/wc-1")).toEqual(mine);
+        expect(await repo.findWorkerCredentialByPhotoRef("photo/wc-2")).toEqual(others);
+
+        // 读回的是副本：改它不能污染存储（含 Date 字段）。
+        const found = await repo.findWorkerCredentialByPhotoRef("photo/wc-1");
+        if (found === undefined) {
+          throw new Error("findWorkerCredentialByPhotoRef 意外返回 undefined");
+        }
+        found.licenceNumber = "tampered";
+        found.submittedAt = new Date("2027-01-01T00:00:00.000Z");
+        expect(await repo.findWorkerCredentialByPhotoRef("photo/wc-1")).toEqual(mine);
+        expect(await repo.listWorkerCredentials(worker.id)).toEqual([mine]);
+      });
+
+      it("findWorkerCredentialByPhotoRef 未知 ref（含空串）：undefined（#496）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        await repo.createWorkerCredential(newCredential(1, worker.id));
+        expect(
+          await repo.findWorkerCredentialByPhotoRef("photo/wc-404"),
+        ).toBeUndefined();
+        expect(await repo.findWorkerCredentialByPhotoRef("")).toBeUndefined();
       });
     });
 
