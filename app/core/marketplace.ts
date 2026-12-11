@@ -6,12 +6,12 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "./acceptance";
-import type { LedgerEntry } from "./ledger";
+import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
 import { EvidenceRejectedError } from "./evidence-rejected";
-import { refundEntriesForJob } from "./job-refund";
+import { netForJob, refundEntriesForJob } from "./job-refund";
 import {
   EQUIPMENT_IDS,
   isEquipmentId,
@@ -196,6 +196,19 @@ export interface Marketplace {
    * 一方成功。Grab 后的取消不在 Core（#19）。
    */
   cancelJob(requesterId: string, jobId: string): Promise<Job>;
+  /**
+   * 该 Job 的 Requester 在 Grab 前改价（#390）：加价先向网关补付
+   * （价差 + Service Fee 差额），降价退还差额（#24 前只记账）；
+   * Service Fee 按快照费率对新价重算、以账本已收净额多退少补
+   * （ADR 0004 第 27 行补充：Grab 前改价按新价重算）。已 Grab /
+   * 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有一方成功。
+   * 没有 Category 快照的旧 Job 拒绝（费率无从取，人的决定）。
+   */
+  changeJobPrice(
+    requesterId: string,
+    jobId: string,
+    newPrice: Cents,
+  ): Promise<Job>;
   /** 该 Assignment 的 Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
   checkIn(
     workerId: string,
@@ -738,6 +751,111 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         throw new Error(`job ${jobId} is no longer open`);
       }
       return cancelled;
+    },
+
+    async changeJobPrice(requesterId, jobId, newPrice) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (job.requesterId !== requesterId || job.status !== "open") {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be changed by requester ${requesterId}`,
+        );
+      }
+      // 价格校验在扣款前（照 publishJob），另加拒绝 0：改价必须是正整数，
+      // publishJob 自身不拒 0。assertCents 挡负数、小数与非数值输入。
+      const price = assertCents(newPrice);
+      if (price > MAX_JOB_PRICE_CENTS) {
+        throw new Error(
+          `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
+        );
+      }
+      if (price === 0) {
+        throw new Error("job price must be a positive integer (cents)");
+      }
+      if (price === job.price) {
+        throw new Error(
+          `job ${jobId} is already priced at ${job.price} cents`,
+        );
+      }
+      // 没有快照的旧 Job（#265 之前发布）拒绝：费率无从取，按默认费率
+      // 重算可能和发布时不一致、多收或少退 Service Fee（人的决定）。
+      if (job.category === undefined) {
+        throw new Error(`job ${jobId} has no category snapshot to reprice`);
+      }
+      // Service Fee 按快照费率对新价重算，差额对账本已收净额算（不是对
+      // 旧价重算）：连续改价时每次只补差，不累积舍入误差。
+      const newFee = serviceFeeFor(price, job.category.serviceFeeRate);
+      const feeNet = netForJob(
+        job.id,
+        await repo.listLedgerEntries(),
+      ).feeNet;
+      const feeDelta = newFee - feeNet;
+      const priceDelta = price - job.price;
+      const now = clock.now();
+      const entries: NewLedgerEntry[] = [];
+      // 差额为 0 的那笔不写（零费率 Job 改价只有 Secured Amount 一笔）
+      if (priceDelta !== 0) {
+        entries.push(
+          priceDelta > 0
+            ? {
+                at: now,
+                from: `REQUESTER:${requesterId}`,
+                to: `SECURED:${job.id}`,
+                amount: priceDelta,
+                jobId: job.id,
+                memo: "Secured Amount",
+              }
+            : {
+                at: now,
+                from: `SECURED:${job.id}`,
+                to: `REQUESTER:${requesterId}`,
+                amount: -priceDelta,
+                jobId: job.id,
+                memo: "Refund Secured Amount",
+              },
+        );
+      }
+      if (feeDelta !== 0) {
+        entries.push(
+          feeDelta > 0
+            ? {
+                at: now,
+                from: `REQUESTER:${requesterId}`,
+                to: "FEE",
+                amount: feeDelta,
+                jobId: job.id,
+                memo: "Service Fee",
+              }
+            : {
+                at: now,
+                from: "FEE",
+                to: `REQUESTER:${requesterId}`,
+                amount: -feeDelta,
+                jobId: job.id,
+                memo: "Refund Service Fee",
+              },
+        );
+      }
+      // 加价先向网关补付（价差 + Service Fee 差额），失败时不写任何
+      // 分录、价格不动；降价不调网关（退款在 #24 前只记账）。已知缺口：
+      // charge 成功但下面的条件更新返回 undefined（并发被 Grab / 取消
+      // 抢先）时钱已扣、未回退——网关没有 refund，接入后由 #24 处理。
+      if (priceDelta > 0) {
+        await payments.charge(requesterId, priceDelta + feeDelta);
+      }
+      // 条件更新（status + price）把改价与差额记账绑在同一个事务里：
+      // 与 Grab、取消并发时只有一方成功，账本写入失败时价格一起回滚。
+      const changed = await repo.transitionOpenJobWithEntries(
+        { ...job, price },
+        { status: "open", price: job.price },
+        entries,
+      );
+      if (changed === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      return changed;
     },
 
     async checkIn(workerId, assignmentId, input) {
