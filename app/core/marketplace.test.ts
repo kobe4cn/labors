@@ -24,6 +24,7 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import type { Marketplace } from "./marketplace";
+import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
 import {
   CATEGORY_ID,
   createMarketplace,
@@ -3411,6 +3412,225 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     expect(
       (await ctx.marketplace.getAssignment(assignment2.id))?.reminderSentAt,
     ).toEqual(ctx.clock.now());
+  });
+});
+
+describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
+  /**
+   * 提醒要查 Requester 的手机号（#104 同款约束）：内存 fake 不种子
+   * 用户，需要收到短信的用例自建 Requester。
+   */
+  async function ensureRequester(
+    ctx: Awaited<ReturnType<typeof setup>>,
+    id: string,
+  ) {
+    await ctx.repo.createUser({
+      id,
+      phone: id === "r1" ? "+64210000001" : "+64210000005",
+      role: "requester",
+    });
+  }
+
+  it("距 Time Window 开始差 1ms 不满 24 小时：不发短信、不记 expiryReminderSentAt（验收标准①）", async () => {
+    const ctx = await setup();
+    // start 距发布 25 小时：推进到 start - 24h - 1ms 时还没进窗口
+    const start = new Date(NOW.getTime() + 25 * 3600_000);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 3600_000) },
+    });
+
+    ctx.clock.set(new Date(start.getTime() - EXPIRY_REMINDER_LEAD_MS - 1));
+    await ctx.marketplace.advanceToNow();
+
+    expect(ctx.sms.sent).toEqual([]);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("Time Window 开始不足 24 小时才发布的 Job：进入窗口（含左边界）就给 Requester 发一条加价提醒并记 expiryReminderSentAt，再推进不重复发（验收标准①）", async () => {
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    // publishInput 的 start 恰为 NOW + 24h：发布后第一次推进就在窗口
+    // 左边界上（start - 24h == now）
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+
+    await ctx.marketplace.advanceToNow();
+
+    const requester = await ctx.repo.getUser("r1");
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(ctx.sms.sent[0].phone).toBe(requester?.phone);
+    // 正文只写 job id 与 Time Window 开始时间，不带手机号等个人数据
+    expect(ctx.sms.sent[0].message).toContain(job.id);
+    expect(ctx.sms.sent[0].message).toContain(
+      job.timeWindow.start.toISOString(),
+    );
+    expect(ctx.sms.sent[0].message).not.toContain(`${requester?.phone}`);
+    expect(ctx.sms.sent[0].message).not.toContain("r1");
+    expect(ctx.sms.sent[0].message).not.toContain(job.title);
+
+    const sentAt = ctx.clock.now();
+    const current = await ctx.marketplace.getJob(job.id);
+    expect(current?.expiryReminderSentAt).toEqual(sentAt);
+    expect(current?.status).toBe("open");
+    // 提醒不动账本
+    expect(await ctx.marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // 仍在窗口内再推进：一个 Job 只提醒一次
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(ctx.sms.sent).toHaveLength(1);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toEqual(sentAt);
+  });
+
+  it("一次推进直接越过 Time Window 开始：不提醒（now 已不小于 start）", async () => {
+    const ctx = await setup();
+    // start 距发布 2 小时：推进到 start 之后，窗口条件 now < start 不成立
+    const start = new Date(NOW.getTime() + 2 * 3600_000);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: { start, end: new Date(start.getTime() + 4 * 3600_000) },
+    });
+
+    ctx.clock.set(new Date(start.getTime() + 3600_000));
+    await ctx.marketplace.advanceToNow();
+
+    expect(ctx.sms.sent).toEqual([]);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+  });
+
+  it("已 Grab / 已取消 / 已过期的 Job 不发（验收标准①）", async () => {
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    const grabbed = await ctx.marketplace.publishJob(publishInput("r1"));
+    await ctx.marketplace.grab("w1", grabbed.id);
+    const cancelled = await ctx.marketplace.publishJob(publishInput("r1"));
+    await ctx.marketplace.cancelJob("r1", cancelled.id);
+    const expired = await ctx.marketplace.publishJob(publishInput("r1"));
+    await ctx.repo.updateJob({ ...expired, status: "expired" });
+
+    await ctx.marketplace.advanceToNow();
+
+    expect(ctx.sms.sent).toEqual([]);
+    for (const job of [grabbed, cancelled, expired]) {
+      expect(
+        (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+      ).toBeUndefined();
+    }
+  });
+
+  it("短信发送失败：advanceToNow 不抛错、注入的 dueRules 照常执行、不记 expiryReminderSentAt；渠道恢复后再推进（仍在窗口内）补发且只一条（验收标准②）", async () => {
+    const inner = new FakeSmsSender();
+    let failNext = false;
+    const flaky: SmsSender = {
+      async sendSms(phone, message) {
+        if (failNext) {
+          failNext = false;
+          throw new Error("sms gateway down");
+        }
+        return inner.sendSms(phone, message);
+      },
+    };
+    let ruleCalls = 0;
+    const ctx = await setup({
+      sms: flaky,
+      dueRules: [
+        async () => {
+          ruleCalls += 1;
+        },
+      ],
+    });
+    await ensureRequester(ctx, "r1");
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+
+    failNext = true;
+    await expect(ctx.marketplace.advanceToNow()).resolves.toBeUndefined();
+    expect(ruleCalls).toBe(1);
+    // 一条都没送达：不记时间（否则下次不会重试）
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+    expect(inner.sent).toEqual([]);
+
+    // 渠道恢复，仍在 24 小时窗口内：再推进补发
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+    expect(
+      (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toEqual(ctx.clock.now());
+
+    // 已记时间：再推进不重复发
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(inner.sent).toHaveLength(1);
+  });
+
+  it("一个 Job 记时间时仓库抛错不影响其他 Job：失败的下次推进重试，日志只写 job id 与错误类型（验收标准②）", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const ctx = await setup();
+    await ensureRequester(ctx, "r1");
+    await ensureRequester(ctx, "r2");
+    const first = await ctx.marketplace.publishJob(publishInput("r1"));
+    const second = await ctx.marketplace.publishJob(publishInput("r2"));
+
+    // listJobs 按发布顺序处理：第一张 Job 记时间时仓库抛错
+    vi.spyOn(ctx.repo, "transitionOpenJobWithEntries").mockImplementationOnce(() => {
+      throw new TypeError("boom");
+    });
+
+    await ctx.marketplace.advanceToNow();
+
+    // 第二张 Job 照常提醒并记时间
+    expect(
+      (await ctx.marketplace.getJob(second.id))?.expiryReminderSentAt,
+    ).toEqual(ctx.clock.now());
+    expect(
+      ctx.sms.sent.filter((s) => s.message.includes(second.id)),
+    ).toHaveLength(1);
+    // 第一张不记时间：先发后记，短信已尽力发出但下次推进仍在窗口内
+    // 会重试（与验收提醒同一套「至少一次」语义）
+    expect(
+      (await ctx.marketplace.getJob(first.id))?.expiryReminderSentAt,
+    ).toBeUndefined();
+
+    // 日志只写 job id 与错误类型，不打 message（可能含隐私）
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `expiry reminder failed for job ${first.id}: TypeError`,
+    );
+    expect(error.mock.calls.flat().join(" ")).not.toContain("boom");
+    error.mockRestore();
+
+    // 失败的 Job 下一次推进重试：记上时间，短信不再多一条之外的重发
+    ctx.clock.advance(3600_000);
+    await ctx.marketplace.advanceToNow();
+    expect(
+      (await ctx.marketplace.getJob(first.id))?.expiryReminderSentAt,
+    ).toEqual(ctx.clock.now());
+  });
+
+  it("Organization 名下的 Job：加价提醒只发给发布 Member，不发给 orgId 或管理员（验收标准①，同一套 recipientsFor）", async () => {
+    const { marketplace, repo, sms, clock, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+
+    await marketplace.advanceToNow();
+
+    const m1 = await repo.getUser("m1");
+    expect(sms.sent).toHaveLength(1);
+    expect(sms.sent[0].phone).toBe(m1?.phone);
+    expect(sms.sent[0].message).toContain(job.id);
+    expect(
+      (await marketplace.getJob(job.id))?.expiryReminderSentAt,
+    ).toEqual(clock.now());
   });
 });
 

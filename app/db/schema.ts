@@ -119,6 +119,15 @@ export const jobs = pgTable("jobs", {
    * EQUIPMENT_IDS 白名单里，空数组 = 不要求，NULL（旧 Job）= 不要求。
    */
   requiredEquipment: jsonb("required_equipment").$type<EquipmentId[]>(),
+  /**
+   * 过期前 24 小时给 Requester 发过加价提醒的时间（#392）：NULL =
+   * 还没发过，一个 Job 只提醒一次。写法照 assignments.reminderSentAt
+   * （可空，不能用 notNull 的 at() 助手）。
+   */
+  expiryReminderSentAt: timestamp("expiry_reminder_sent_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
 });
 
 export const assignments = pgTable("assignments", {
