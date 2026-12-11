@@ -1,8 +1,9 @@
 // 定位保存期限（#40 决定「定位保存期限选 A」、#462、#463）：Acceptance
 // 满或 Dispute 结案满 90 天后清空 Assignment 的两组定位。本文件测纯函数
 // 与 core 清理操作；仓库端口的契约用例在 repository-contract.ts。
+// #464：runLocationPurge 是手动清理入口共用的包装，日志只记条数。
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { InMemoryDisputeStore } from "./dispute";
 import { InMemoryRepository } from "./fakes";
@@ -11,6 +12,7 @@ import {
   isLocationExpired,
   LOCATION_RETENTION_MS,
   purgeExpiredLocations,
+  runLocationPurge,
 } from "./location-retention";
 
 const GRABBED_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -329,5 +331,131 @@ describe("purgeExpiredLocations", () => {
 
     expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(0);
     expect(await repo.getAssignment(disputed.id)).toEqual(afterFirst);
+  });
+});
+
+describe("runLocationPurge", () => {
+  it("Acceptance 分支：只打一行清理条数，不含坐标，也不含 Assignment / Job 的 id", async () => {
+    const repo = new InMemoryRepository();
+    const expired = await assignmentWithLocations(
+      repo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+    );
+    const lines: string[] = [];
+
+    const count = await runLocationPurge(
+      { repo, disputes: new InMemoryDisputeStore() },
+      NOW,
+      (line) => lines.push(line),
+    );
+
+    expect(count).toBe(1);
+    // 日志只有一行，且只含条数（#40 决定 3：地址和定位不进日志）
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("1");
+    for (const secret of [
+      "-36.8485",
+      "174.7633",
+      "-41.2865",
+      "174.7762",
+      expired.id,
+      expired.jobId,
+    ]) {
+      expect(lines[0]).not.toContain(secret);
+    }
+    // 确实执行了清理，不是只打日志
+    const read = await repo.getAssignment(expired.id);
+    expect(read).not.toHaveProperty("checkInLocation");
+    expect(read?.evidence).not.toHaveProperty("location");
+  });
+
+  it("传 console.log 时捕获到的 console 输出与收集的行相同", async () => {
+    // 两个一样的场景：一次把行收集进数组，一次传 console.log 并捕获输出
+    const collectorRepo = new InMemoryRepository();
+    await assignmentWithLocations(
+      collectorRepo,
+      1,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+    );
+    const consoleRepo = new InMemoryRepository();
+    await assignmentWithLocations(
+      consoleRepo,
+      2,
+      new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+      { checkIn: true, evidence: true },
+    );
+    const collected: string[] = [];
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    let consoleLines: string[] = [];
+
+    try {
+      await runLocationPurge(
+        { repo: collectorRepo, disputes: new InMemoryDisputeStore() },
+        NOW,
+        (line) => collected.push(line),
+      );
+      await runLocationPurge(
+        { repo: consoleRepo, disputes: new InMemoryDisputeStore() },
+        NOW,
+        console.log,
+      );
+      // mockRestore 会清掉 mock.calls，先在这里取
+      consoleLines = log.mock.calls.map((call) => call.join(" "));
+    } finally {
+      log.mockRestore();
+    }
+
+    expect(collected).toHaveLength(1);
+    expect(consoleLines).toEqual(collected);
+  });
+
+  it("Dispute 分支也被执行：结案满 90 天的清掉，日志同样只一行条数", async () => {
+    const repo = new InMemoryRepository();
+    const disputes = new InMemoryDisputeStore();
+    const disputed = await assignmentWithLocations(
+      repo,
+      1,
+      undefined,
+      { checkIn: true, evidence: true },
+      "disputed",
+    );
+    await disputes.create({
+      assignmentId: disputed.id,
+      jobId: disputed.jobId,
+      photoRefs: [],
+      resolvedAt: new Date(NOW.getTime() - LOCATION_RETENTION_MS),
+    });
+    const lines: string[] = [];
+
+    const count = await runLocationPurge(
+      { repo, disputes },
+      NOW,
+      (line) => lines.push(line),
+    );
+
+    expect(count).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("1");
+    expect(lines[0]).not.toContain(disputed.id);
+    expect(lines[0]).not.toContain(disputed.jobId);
+    expect(lines[0]).not.toContain("-36.8485");
+    expect(lines[0]).not.toContain("-41.2865");
+  });
+
+  it("没有到期条目时打一行 0 条（重复执行时的输出）", async () => {
+    const repo = new InMemoryRepository();
+    const lines: string[] = [];
+
+    const count = await runLocationPurge(
+      { repo, disputes: new InMemoryDisputeStore() },
+      NOW,
+      (line) => lines.push(line),
+    );
+
+    expect(count).toBe(0);
+    expect(lines).toEqual([expect.stringContaining("0")]);
   });
 });
