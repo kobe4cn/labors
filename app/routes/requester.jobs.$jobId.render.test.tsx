@@ -23,9 +23,10 @@ const DETAIL_BASE = {
   serviceFeeCents: 900,
 };
 
-/** 待验收（evidenceSubmitted）的验收数据：照片不带定位。 */
+/** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
+ * Check-in 照片 2 张 + 完工照片 2 张）。 */
 const ACCEPTANCE = {
-  beforePhotoSrc: "/photos/before-1",
+  beforePhotoSrcs: ["/photos/before-1", "/photos/before-2"],
   checkInLocation: undefined,
   evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
   noteText: "All done.",
@@ -136,21 +137,25 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     acceptance: ACCEPTANCE,
   };
 
-  it("待验收：开工前 / 完工后照片、说明与确认按钮都在，照片显示「未提供定位」", () => {
+  it("待验收：开工前 / 完工后照片两栏并排、说明与确认按钮都在，照片显示「未提供定位」", () => {
     const html = renderDetail(PENDING);
 
     expect(html).toContain("Review and accept");
+    // 两个照片栏各带标题（requester.jobDetail.acceptance.before / .after）。
     expect(html).toContain("Before start");
     expect(html).toContain("After completion");
     expect(html).toContain("Completion note");
     expect(html).toContain("All done.");
     expect(html).toContain("Confirm acceptance");
-    // 照片 src 用的 /photos/<ref>；两张完工照片各出现一次。
-    expect(html.match(/src="\/photos\/before-1"/g)).toHaveLength(1);
+    // 照片 src 用的 /photos/<ref>；合并后的 Check-in 照片 2 张、完工
+    // 照片 2 张，各出现一次。
+    expect(html.match(/src="\/photos\/before-[12]"/g)).toHaveLength(2);
     expect(html.match(/src="\/photos\/evidence-[12]"/g)).toHaveLength(2);
+    // 两栏并排：照片区外层容器带 sm:grid-cols-2（#407）。
+    expect(html).toContain("sm:grid-cols-2");
     // 没有定位的照片对 Requester 显示「未提供定位」（#49 决定 4），
-    // 三张照片各一条水印。
-    expect(html.match(/Location not provided/g)).toHaveLength(3);
+    // 四张照片各一条水印。
+    expect(html.match(/Location not provided/g)).toHaveLength(4);
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
@@ -203,7 +208,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     expect(html).toContain("完工说明");
     expect(html).toContain("确认验收");
     expect(html).toContain("All done.");
-    // common.watermark.noLocation 的中文。
-    expect(html.match(/未提供定位/g)).toHaveLength(3);
+    // 四张照片各一条（2 张 Check-in + 2 张完工，#407）。
+    expect(html.match(/未提供定位/g)).toHaveLength(4);
   });
 });

@@ -3,8 +3,9 @@
 // 窗口、PriceBreakdown（Job 价格与 Service Fee 分两行、合计单独一行，
 // ADR 0004）。Service Fee 不按当前费率重算，取账本里这单实际收的金额
 //（经 requesterJobRows 汇总）。#239 加验收：待验收（evidenceSubmitted）
-// 时显示开工前 / 完工后照片对比（PhotoWatermark 叠加水印，照片没有定位
-// 时按 #49 决定 4 对 Requester 显示「未提供定位」）、完工说明与「确认
+// 时显示开工前 / 完工后照片对比（#407：Check-in 照片两列合并，照片区
+// sm 以上左右两栏并排、窄屏上下排；PhotoWatermark 叠加水印，照片没有
+// 定位时按 #49 决定 4 对 Requester 显示「未提供定位」）、完工说明与「确认
 // 验收」按钮；确认走二次确认弹窗，写明将向 Worker 支付的金额（ADR 0004：
 // Job 价格 + 已批准 Variation，不扣 Retention）。发布页付款成功后跳到这里。
 import { useState } from "react";
@@ -21,6 +22,7 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { GeoFix } from "../core/ports";
+import { beforePhotoRefsOf } from "../core/before-photos";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { getServerRepository } from "../db/repository.server";
@@ -94,10 +96,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment?.status === "evidenceSubmitted" &&
     assignment.evidence !== undefined
       ? {
-          beforePhotoSrc:
-            assignment.beforePhotoRef === undefined
-              ? null
-              : `/photos/${assignment.beforePhotoRef}`,
+          beforePhotoSrcs: beforePhotoRefsOf(assignment).map(
+            (ref) => `/photos/${ref}`,
+          ),
           checkInLocation: geoFixData(assignment.checkInLocation),
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
@@ -269,40 +270,48 @@ export default function RequesterJobDetailPage() {
             {t(lang, "requester.jobDetail.acceptance.title")}
           </h2>
           <div className="mt-3 flex flex-col gap-5">
-            {acceptance.beforePhotoSrc !== null && (
+            {/* 照片两栏并排（#407）：sm 以上左 Before、右 After，窄屏上下排；
+                栏内单列（after 原来的 sm:grid-cols-2 会叠出两层两列）。
+                没有 Check-in 照片时不渲染左栏（进入待验收前都已签到）。 */}
+            <div className="grid gap-4 sm:grid-cols-2">
+              {acceptance.beforePhotoSrcs.length > 0 && (
+                <section>
+                  <h3 className="text-sm font-medium">
+                    {t(lang, "requester.jobDetail.acceptance.before")}
+                  </h3>
+                  <div className="mt-2 flex flex-col gap-2">
+                    {acceptance.beforePhotoSrcs.map((src) => (
+                      <PhotoWatermark
+                        key={src}
+                        src={src}
+                        alt={t(lang, "requester.jobDetail.acceptance.before")}
+                        location={toGeoFix(acceptance.checkInLocation)}
+                        lang={lang}
+                        // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
+                        showNoLocation={true}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
               <section>
                 <h3 className="text-sm font-medium">
-                  {t(lang, "requester.jobDetail.acceptance.before")}
+                  {t(lang, "requester.jobDetail.acceptance.after")}
                 </h3>
-                <div className="mt-2">
-                  <PhotoWatermark
-                    src={acceptance.beforePhotoSrc}
-                    alt={t(lang, "requester.jobDetail.acceptance.before")}
-                    location={toGeoFix(acceptance.checkInLocation)}
-                    lang={lang}
-                    // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
-                    showNoLocation={true}
-                  />
+                <div className="mt-2 flex flex-col gap-2">
+                  {acceptance.evidencePhotoSrcs.map((src) => (
+                    <PhotoWatermark
+                      key={src}
+                      src={src}
+                      alt={t(lang, "requester.jobDetail.acceptance.after")}
+                      location={toGeoFix(acceptance.evidenceLocation)}
+                      lang={lang}
+                      showNoLocation={true}
+                    />
+                  ))}
                 </div>
               </section>
-            )}
-            <section>
-              <h3 className="text-sm font-medium">
-                {t(lang, "requester.jobDetail.acceptance.after")}
-              </h3>
-              <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                {acceptance.evidencePhotoSrcs.map((src) => (
-                  <PhotoWatermark
-                    key={src}
-                    src={src}
-                    alt={t(lang, "requester.jobDetail.acceptance.after")}
-                    location={toGeoFix(acceptance.evidenceLocation)}
-                    lang={lang}
-                    showNoLocation={true}
-                  />
-                ))}
-              </div>
-            </section>
+            </div>
             <section>
               <h3 className="text-sm font-medium">
                 {t(lang, "requester.jobDetail.acceptance.note")}
