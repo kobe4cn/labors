@@ -34,6 +34,7 @@ import type {
   Tier,
   UserRole,
   Variation,
+  WorkerCredentialStatus,
 } from "../core/ports";
 import type {
   WarrantyClaimStatus,
@@ -611,3 +612,48 @@ export const workerProfiles = pgTable(
   },
   (table) => [check("worker_profiles_radius_check", sql`${table.radiusKm} > 0`)],
 );
+
+/**
+ * Worker Credential（#494，GLOSSARY「Credential」）：记录只追加——被驳回
+ * 或过期后重新申请是再写一条新记录，状态不回退。执照号与证件照片 ref
+ * 是隐私数据，不进日志。部分唯一索引挡「同一 Worker 同一类型重复
+ * pending」的并发写入；有效性读取时判定（不跑后台任务），所以过期
+ * 不改写本表。
+ */
+export const workerCredentials = pgTable(
+  "worker_credentials",
+  {
+    id: text("id").primaryKey(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    typeId: text("type_id")
+      .notNull()
+      .references(() => credentialTypes.id),
+    licenceNumber: text("licence_number").notNull(),
+    photoRef: text("photo_ref").notNull(),
+    // 存储层兜底：状态只在白名单里；verified 必须带到期时间
+    // （pending / rejected 不带，命令层已保证）。
+    status: text("status").$type<WorkerCredentialStatus>().notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
+    reviewedBy: text("reviewed_by"),
+    reviewedAt: timestamp("reviewed_at", { withTimezone: true, mode: "date" }),
+    submittedAt: at("submitted_at"),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+  },
+  (table) => [
+    check(
+      "worker_credentials_status_check",
+      sql`${table.status} in ('pending', 'verified', 'rejected')`,
+    ),
+    check(
+      "worker_credentials_verified_needs_expiry",
+      sql`${table.status} <> 'verified' OR ${table.expiresAt} IS NOT NULL`,
+    ),
+    index("worker_credentials_worker_id_idx").on(table.workerId),
+    uniqueIndex("worker_credentials_one_pending_per_type")
+      .on(table.workerId, table.typeId)
+      .where(sql`status = 'pending'`),
+  ],
+);
+

@@ -1,6 +1,44 @@
-// Worker 资料类型与 WorkerProfileRepository（#466 从 ports.ts 拆出）。
+// Worker 资料与 Worker Credential 类型、WorkerProfileRepository
+// （#466 从 ports.ts 拆出）。
 
 import type { EquipmentId } from "../equipment";
+
+/**
+ * Worker Credential 的状态（#494，GLOSSARY「Credential」）：申请提交后
+ * pending，Operator 审核后进 verified / rejected。被驳回或过期后可以
+ * 重新申请（再写一条新记录），所以状态不回退、记录只追加。
+ */
+export type WorkerCredentialStatus = "pending" | "verified" | "rejected";
+
+/** 一条 Worker Credential 申请（#494）：执照号与照片 ref 是隐私数据，不进日志。 */
+export interface WorkerCredential {
+  id: string;
+  workerId: string;
+  /** credential_types.id；类型存在与否、是否启用由命令层校验，仓库不查。 */
+  typeId: string;
+  licenceNumber: string;
+  /** 证件照片 ref（putPhoto 返回）。 */
+  photoRef: string;
+  status: WorkerCredentialStatus;
+  /** verified 时必有（审核时给出）；pending / rejected 为 undefined。 */
+  expiresAt?: Date;
+  /** 审核人（users.id）与审核时刻；未审核时为 undefined。 */
+  reviewedBy?: string;
+  reviewedAt?: Date;
+  submittedAt: Date;
+}
+
+/**
+ * createWorkerCredential 撞上「同一 Worker 同一类型至多一条 pending」
+ * （PG 的部分唯一索引挡并发，fake 同步检查）：不带执照号等隐私数据，
+ * 命令层转成业务错误码 duplicate-pending 再给调用方。
+ */
+export class DuplicatePendingCredentialError extends Error {
+  constructor() {
+    super("createWorkerCredential: worker already has a pending credential of this type");
+    this.name = "DuplicatePendingCredentialError";
+  }
+}
 
 /**
  * Worker 资料（#378，GLOSSARY「Service Area」）：常驻 suburb + city、
@@ -28,4 +66,30 @@ export interface WorkerProfileRepository {
    */
   getWorkerProfile(userId: string): Promise<WorkerProfile | undefined>;
   saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile>;
+
+  /**
+   * Worker Credential（#494）：写入一条申请（命令层已把输入校验完）。
+   * 同一 Worker 同一类型已有 pending 记录时抛 DuplicatePendingCredentialError。
+   */
+  createWorkerCredential(credential: WorkerCredential): Promise<WorkerCredential>;
+  /**
+   * 某个 Worker 的全部记录，按插入顺序（新申请在后）。返回完整记录（含
+   * photoRef）：照片只给 Operator 审核（#14 决定 4），Worker 页面的 loader
+   * 必须剔掉 photoRef 再下发。
+   */
+  listWorkerCredentials(workerId: string): Promise<WorkerCredential[]>;
+  /** 待审核队列：按 submittedAt 升序，同值按插入顺序。 */
+  listPendingCredentials(): Promise<WorkerCredential[]>;
+  /**
+   * 审核：只改 pending 记录（条件更新，并发下只有一次成功）。
+   * 通过时必须带 expiresAt（晚于当前时间由命令层校验）；驳回不带。
+   */
+  reviewCredential(
+    id: string,
+    review:
+      | { status: "verified"; expiresAt: Date; reviewedBy: string; reviewedAt: Date }
+      | { status: "rejected"; reviewedBy: string; reviewedAt: Date },
+  ): Promise<
+    { ok: true; credential: WorkerCredential } | { ok: false; reason: "not-found" | "not-pending" }
+  >;
 }

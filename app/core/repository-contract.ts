@@ -8,6 +8,7 @@ import type { NewLedgerEntry } from "./ledger";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import {
   CategoryNotFoundError,
+  DuplicatePendingCredentialError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
@@ -27,6 +28,7 @@ import type {
   Rejection,
   Repository,
   TierRule,
+  WorkerCredential,
   WorkerProfile,
 } from "./ports";
 import { DEFAULT_TIER_RULES, TierRulesInvalidError } from "./tier";
@@ -2977,6 +2979,252 @@ export function repositoryContract(
           active: true,
           sortOrder: 900,
         });
+      });
+    });
+
+    describe("Worker Credential（createWorkerCredential / listWorkerCredentials / listPendingCredentials / reviewCredential）", () => {
+      /** 一条待审核的申请：n 只进 id / licenceNumber / photoRef（测试数据）。 */
+      function newCredential(
+        n: number,
+        workerId: string,
+        typeId = "electrician",
+        submittedAt = new Date("2026-03-01T09:00:00.000Z"),
+      ): WorkerCredential {
+        return {
+          id: `wc-${n}`,
+          workerId,
+          typeId,
+          licenceNumber: `EW-1234${n}`,
+          photoRef: `photo/wc-${n}`,
+          status: "pending",
+          submittedAt,
+        };
+      }
+
+      it("写入申请原样读回；listWorkerCredentials 按 Worker 过滤、按插入顺序", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const other = await repo.createUser({
+          phone: "+64211234568",
+          role: "worker",
+        });
+        const first = await repo.createWorkerCredential(
+          newCredential(1, worker.id, "electrician"),
+        );
+        const second = await repo.createWorkerCredential(
+          newCredential(2, worker.id, "plumber"),
+        );
+        const others = await repo.createWorkerCredential(
+          newCredential(3, other.id, "electrician"),
+        );
+        expect(await repo.listWorkerCredentials(worker.id)).toEqual([
+          first,
+          second,
+        ]);
+        expect(await repo.listWorkerCredentials(other.id)).toEqual([others]);
+      });
+
+      it("同一 Worker 同一类型重复 pending：抛 DuplicatePendingCredentialError；不同类型互不影响", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        await repo.createWorkerCredential(
+          newCredential(1, worker.id, "electrician"),
+        );
+        await expect(
+          repo.createWorkerCredential(newCredential(2, worker.id, "electrician")),
+        ).rejects.toBeInstanceOf(DuplicatePendingCredentialError);
+        // 记录数没变（第二条没写进去）。
+        expect(await repo.listWorkerCredentials(worker.id)).toHaveLength(1);
+        // 另一个类型不受影响。
+        await expect(
+          repo.createWorkerCredential(newCredential(3, worker.id, "plumber")),
+        ).resolves.toBeDefined();
+      });
+
+      it("驳回后可以重新申请：同一类型再写一条新 pending 记录", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const operator = await repo.createUser({
+          phone: "+64211234568",
+          role: "operator",
+        });
+        const first = await repo.createWorkerCredential(
+          newCredential(1, worker.id),
+        );
+        const reviewed = await repo.reviewCredential(first.id, {
+          status: "rejected",
+          reviewedBy: operator.id,
+          reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+        });
+        expect(reviewed).toEqual({
+          ok: true,
+          credential: {
+            ...first,
+            status: "rejected",
+            reviewedBy: operator.id,
+            reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+          },
+        });
+        // rejected 不带 expiresAt。
+        expect(reviewed.ok && reviewed.credential.expiresAt).toBeUndefined();
+        // 重新申请：同一类型再写一条（verified 后过期再申请同理由此覆盖）。
+        const second = await repo.createWorkerCredential(
+          newCredential(2, worker.id),
+        );
+        expect(await repo.listWorkerCredentials(worker.id)).toEqual([
+          reviewed.ok ? reviewed.credential : undefined,
+          second,
+        ]);
+      });
+
+      it("listPendingCredentials 按 submittedAt 升序、同值按插入顺序；审核后退出队列", async () => {
+        const worker1 = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const worker2 = await repo.createUser({
+          phone: "+64211234568",
+          role: "worker",
+        });
+        const operator = await repo.createUser({
+          phone: "+64211234569",
+          role: "operator",
+        });
+        const later = await repo.createWorkerCredential(
+          newCredential(1, worker1.id, "electrician", new Date("2026-03-01T10:00:00.000Z")),
+        );
+        const early1 = await repo.createWorkerCredential(
+          newCredential(2, worker2.id, "plumber", new Date("2026-03-01T08:00:00.000Z")),
+        );
+        const early2 = await repo.createWorkerCredential(
+          newCredential(3, worker2.id, "gasfitter", new Date("2026-03-01T08:00:00.000Z")),
+        );
+        expect(await repo.listPendingCredentials()).toEqual([
+          early1,
+          early2,
+          later,
+        ]);
+        // 审核一条后队列少一条。
+        await repo.reviewCredential(early2.id, {
+          status: "verified",
+          expiresAt: new Date("2027-03-01T08:00:00.000Z"),
+          reviewedBy: operator.id,
+          reviewedAt: new Date("2026-03-01T09:00:00.000Z"),
+        });
+        expect(await repo.listPendingCredentials()).toEqual([early1, later]);
+      });
+
+      it("reviewCredential 通过：写 expiresAt / reviewedBy / reviewedAt，verified 状态读回", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const operator = await repo.createUser({
+          phone: "+64211234568",
+          role: "operator",
+        });
+        const pending = await repo.createWorkerCredential(
+          newCredential(1, worker.id),
+        );
+        const result = await repo.reviewCredential(pending.id, {
+          status: "verified",
+          expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+          reviewedBy: operator.id,
+          reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+        });
+        expect(result).toEqual({
+          ok: true,
+          credential: {
+            ...pending,
+            status: "verified",
+            expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+            reviewedBy: operator.id,
+            reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+          },
+        });
+        expect(await repo.listWorkerCredentials(worker.id)).toEqual([
+          result.ok ? result.credential : undefined,
+        ]);
+      });
+
+      it("reviewCredential 对已审核的记录返回 not-pending，不改动记录", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const operator = await repo.createUser({
+          phone: "+64211234568",
+          role: "operator",
+        });
+        const pending = await repo.createWorkerCredential(
+          newCredential(1, worker.id),
+        );
+        const verified = await repo.reviewCredential(pending.id, {
+          status: "verified",
+          expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+          reviewedBy: operator.id,
+          reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+        });
+        // 第二次（改成驳回）被拒，记录保持原样。
+        expect(
+          await repo.reviewCredential(pending.id, {
+            status: "rejected",
+            reviewedBy: operator.id,
+            reviewedAt: new Date("2026-03-03T09:00:00.000Z"),
+          }),
+        ).toEqual({ ok: false, reason: "not-pending" });
+        expect(await repo.listWorkerCredentials(worker.id)).toEqual([
+          verified.ok ? verified.credential : undefined,
+        ]);
+      });
+
+      it("reviewCredential 的 id 不存在：not-found", async () => {
+        expect(
+          await repo.reviewCredential("missing", {
+            status: "rejected",
+            reviewedBy: "anyone",
+            reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+          }),
+        ).toEqual({ ok: false, reason: "not-found" });
+      });
+
+      it("同一记录并发审核两次：恰好一次 ok: true", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const operator = await repo.createUser({
+          phone: "+64211234568",
+          role: "operator",
+        });
+        const pending = await repo.createWorkerCredential(
+          newCredential(1, worker.id),
+        );
+        const results = await Promise.all([
+          repo.reviewCredential(pending.id, {
+            status: "verified",
+            expiresAt: new Date("2027-03-01T09:00:00.000Z"),
+            reviewedBy: operator.id,
+            reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+          }),
+          repo.reviewCredential(pending.id, {
+            status: "rejected",
+            reviewedBy: operator.id,
+            reviewedAt: new Date("2026-03-02T09:00:00.000Z"),
+          }),
+        ]);
+        const okCount = results.filter((r) => r.ok).length;
+        expect(okCount).toBe(1);
+        // 记录的最终状态与那次成功的审核一致（另一个什么都没改）。
+        const [stored] = await repo.listWorkerCredentials(worker.id);
+        const winner = results.find((r) => r.ok);
+        expect(winner !== undefined && winner.ok ? winner.credential : null).toEqual(stored);
       });
     });
 
