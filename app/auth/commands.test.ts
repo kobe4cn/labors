@@ -1067,7 +1067,7 @@ describe("Dispute 裁决命令（#424）", () => {
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
