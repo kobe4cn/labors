@@ -368,7 +368,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     });
     const grabbed = await ctx.marketplace.grab("w1", job.id);
     await ctx.marketplace.checkIn("w1", grabbed.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await ctx.marketplace.submitCompletionEvidence("w1", grabbed.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],

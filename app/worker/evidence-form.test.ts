@@ -70,9 +70,43 @@ describe("parseCheckInForm：合法输入", () => {
     expect(result).toEqual({
       ok: true,
       input: {
-        beforePhoto: { data: jpgBytes(), contentType: "image/jpeg" },
+        beforePhotos: [{ data: jpgBytes(), contentType: "image/jpeg" }],
       },
     });
+  });
+
+  it("多选 2 张：beforePhotos 整组按序返回（#408）", async () => {
+    const fd = new FormData();
+    fd.append("photo", jpgFile("before-1.jpg"));
+    fd.append("photo", jpgFile("before-2.jpg"));
+
+    const result = await parseCheckInForm(fd, NOW);
+
+    expect(result).toEqual({
+      ok: true,
+      input: {
+        beforePhotos: [
+          { data: jpgBytes(), contentType: "image/jpeg" },
+          { data: jpgBytes(), contentType: "image/jpeg" },
+        ],
+      },
+    });
+  });
+
+  it(`恰好 ${MAX_PHOTOS} 张：通过；第 ${MAX_PHOTOS + 1} 张 → tooMany（#408）`, async () => {
+    const atLimit = new FormData();
+    for (let i = 0; i < MAX_PHOTOS; i += 1) {
+      atLimit.append("photo", jpgFile(`before-${i}.jpg`));
+    }
+
+    const okResult = await parseCheckInForm(atLimit, NOW);
+    expect(okResult.ok).toBe(true);
+
+    const over = atLimit;
+    over.append("photo", jpgFile("before-11.jpg"));
+
+    const result = await parseCheckInForm(over, NOW);
+    expect(result).toEqual({ ok: false, fieldErrors: { photo: "tooMany" } });
   });
 
   it("定位四字段齐全：转成 GeoFix（capturedAt 的 ISO 字符串转 Date）", async () => {
@@ -81,7 +115,7 @@ describe("parseCheckInForm：合法输入", () => {
     expect(result).toEqual({
       ok: true,
       input: {
-        beforePhoto: { data: jpgBytes(), contentType: "image/jpeg" },
+        beforePhotos: [{ data: jpgBytes(), contentType: "image/jpeg" }],
         location: {
           lat: -36.8485,
           lng: 174.7633,
