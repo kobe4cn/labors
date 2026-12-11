@@ -15,6 +15,8 @@ import type {
   Category,
   CompletionEvidence,
   CreateCategoryResult,
+  CreateCredentialTypeResult,
+  CredentialType,
   Job,
   NewJob,
   NewRating,
@@ -65,6 +67,7 @@ const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
 
 type JobRow = typeof schema.jobs.$inferSelect;
 type CategoryRow = typeof schema.categories.$inferSelect;
+type CredentialTypeRow = typeof schema.credentialTypes.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
 type PayoutRow = typeof schema.payouts.$inferSelect;
@@ -159,6 +162,30 @@ function categoryValues(category: Category) {
     evidenceType: category.evidenceType,
     active: category.active,
     names: category.names ?? null,
+  };
+}
+
+/**
+ * credential_types 行到 CredentialType 的映射（#492）：names 拷贝成新
+ * 对象返回（jsonb 读回本来就是新值，再拷一层与 fake 的副本语义对齐，
+ * categoryFromRow 直接用 row.names 是因为那里可能为 NULL、键可选）。
+ */
+function credentialTypeFromRow(row: CredentialTypeRow): CredentialType {
+  return {
+    id: row.id,
+    names: { ...row.names },
+    active: row.active,
+    sortOrder: row.sortOrder,
+  };
+}
+
+/** CredentialType 到 credential_types 行的映射（credentialTypeFromRow 的反向）。 */
+function credentialTypeValues(type: CredentialType) {
+  return {
+    id: type.id,
+    names: { ...type.names },
+    active: type.active,
+    sortOrder: type.sortOrder,
   };
 }
 
@@ -539,6 +566,52 @@ export class PostgresRepository implements Repository {
       return { ok: false, reason: "duplicate-id" };
     }
     return { ok: true, category: categoryFromRow(rows[0]) };
+  }
+
+  async listCredentialTypes(): Promise<CredentialType[]> {
+    // 排序与 listCategories 同一条规则（sortOrder 为主，同序按 id 兜底）。
+    const rows = await this.db
+      .select()
+      .from(schema.credentialTypes)
+      .orderBy(schema.credentialTypes.sortOrder, schema.credentialTypes.id);
+    return rows.map(credentialTypeFromRow);
+  }
+
+  async getCredentialType(id: string): Promise<CredentialType | undefined> {
+    // 同 getCategory（#325）：kebab 形式的 id 过不了形状检查就是不存在，
+    // 含 NUL 的路由 id 不碰数据库（PG 的 text 不收 NUL）。
+    if (!isPlausibleId(id)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.credentialTypes)
+      .where(eq(schema.credentialTypes.id, id));
+    return rows.length === 0 ? undefined : credentialTypeFromRow(rows[0]);
+  }
+
+  async saveCredentialType(type: CredentialType): Promise<CredentialType> {
+    // 按 id upsert（同 saveCategory 的写法）：新增或整体覆盖（如停用）。
+    const values = credentialTypeValues(type);
+    const rows = await this.db
+      .insert(schema.credentialTypes)
+      .values(values)
+      .onConflictDoUpdate({ target: schema.credentialTypes.id, set: values })
+      .returning();
+    return credentialTypeFromRow(rows[0]);
+  }
+
+  async createCredentialType(
+    type: CredentialType,
+  ): Promise<CreateCredentialTypeResult> {
+    // 只插入（同 createCategory 的写法与语义）：撞 id 返回 duplicate-id。
+    const rows = await this.db
+      .insert(schema.credentialTypes)
+      .values(credentialTypeValues(type))
+      .onConflictDoNothing({ target: schema.credentialTypes.id })
+      .returning();
+    if (rows.length === 0) {
+      return { ok: false, reason: "duplicate-id" };
+    }
+    return { ok: true, type: credentialTypeFromRow(rows[0]) };
   }
 
   async updateJob(job: Job): Promise<Job> {
