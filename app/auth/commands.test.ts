@@ -176,6 +176,20 @@ async function openJob(marketplace: Marketplace, withAddress = false) {
   });
 }
 
+/** worker-1 的单走真实命令推进到 accepted（#587 评分的前提）。 */
+async function acceptedAssignment(marketplace: Marketplace) {
+  const job = await openJob(marketplace);
+  const assignment = await marketplace.grab("worker-1", job.id);
+  await marketplace.checkIn("worker-1", assignment.id, {
+    beforePhotos: ["before-photo-bytes"],
+  });
+  await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    note: { text: "Fridge moved.", lang: "en" },
+  });
+  return marketplace.accept("requester-1", assignment.id);
+}
+
 // 角色 × 命令矩阵：每个命令列出不得调用的角色，逐格断言 403。
 // deny 在进 Marketplace 之前发生，参数随便给也到不了底层。
 const FORBIDDEN_CELLS: Array<{
@@ -234,6 +248,11 @@ const FORBIDDEN_CELLS: Array<{
         amount: 5000,
         note: { text: "Extra parts.", lang: "en" },
       }),
+  },
+  {
+    command: "rateRequester",
+    roles: ["requester", "operator"],
+    call: (c) => c.rateRequester("assignment-1", 4),
   },
   {
     command: "changeJobPrice",
@@ -597,6 +616,46 @@ describe("命令门面的角色收口", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.variations).toEqual([]);
     expect(stored?.status).toBe("checkedIn");
+  });
+
+  it("rateRequester：Worker 在自己 accepted 的单上给 Requester 评分，落一行、状态不变（#587）", async () => {
+    const { repo, marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    const assignment = await acceptedAssignment(marketplace);
+
+    await worker.rateRequester(assignment.id, 4);
+
+    // count=1 且 average=4：恰好一行、分数 4，记在该 Job 的 Requester
+    //（requester-1）名下——评的是 worker 方（Requester 方评会记到
+    // worker-1 名下）。
+    await expect(repo.ratingSummaryFor("requester-1")).resolves.toEqual({
+      average: 4,
+      count: 1,
+    });
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+  });
+
+  it("rateRequester：不是本单 Worker 或单不存在 → 404，不写库（#587）", async () => {
+    const { repo, marketplace } = setup();
+    const assignment = await acceptedAssignment(marketplace);
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(otherWorker, marketplace);
+
+    await expectStatus("别的 Worker 调 rateRequester", 404, () =>
+      other.rateRequester(assignment.id, 4),
+    );
+    await expectStatus("单不存在", 404, () =>
+      commandsFor(USERS.worker, marketplace).rateRequester(
+        "assignment-does-not-exist",
+        4,
+      ),
+    );
+    await expect(repo.ratingSummaryFor("requester-1")).resolves.toEqual({
+      average: null,
+      count: 0,
+    });
   });
 
   it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {

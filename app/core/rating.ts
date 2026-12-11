@@ -61,6 +61,22 @@ export function isRatingRejectedError(
   return error instanceof Error && error.name === "RatingRejectedError";
 }
 
+/**
+ * 判断是否仓库的「该方已评过」错误：instanceof 之外按 name 兜底——
+ * 路由测试的共享夹具（app/test/worker-routes.ts）里，repo 来自测试文件
+ * 顶部静态 import 的 fakes，而本模块在 vi.resetModules() 之后加载，
+ * 两边拿到的 RatingAlreadyExistsError 不是同一个 class（现象同
+ * isRatingRejectedError），只按 instanceof 会把已评过的错误冒成 500。
+ */
+function isRatingAlreadyExistsError(
+  error: unknown,
+): error is RatingAlreadyExistsError {
+  if (error instanceof RatingAlreadyExistsError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "RatingAlreadyExistsError";
+}
+
 const MIN_SCORE = 1;
 const MAX_SCORE = 5;
 
@@ -156,8 +172,9 @@ export async function rateAssignment(
     return await repo.saveRating(rating);
   } catch (error) {
     // 同一方重复评分：仓库（Fake 同步段 / PG 唯一约束）转成的
-    // RatingAlreadyExistsError 在这里换成带错误码的领域错误。
-    if (error instanceof RatingAlreadyExistsError) {
+    // RatingAlreadyExistsError 在这里换成带错误码的领域错误（判断带
+    // name 兜底，见 isRatingAlreadyExistsError）。
+    if (isRatingAlreadyExistsError(error)) {
       throw new RatingRejectedError("alreadyRated");
     }
     throw error;

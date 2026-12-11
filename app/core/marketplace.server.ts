@@ -100,6 +100,10 @@ export function getServerMarketplace(): Marketplace {
     notifier: getServerNotifier(),
     sms: new ConsoleSmsSender(),
     photos: getServerPhotoStore(),
+    // #587：rateAssignment 判断 disputed 的单是否结案要读 Dispute 记录，
+    // 与 getServerDisputes 共享同一个 Postgres store 单例（函数声明提升，
+    // 定义在下方）。
+    disputes: getServerDisputeStore(),
     // #355 的 5 个工作日超时规则注入生产（#356）、#333 的 Recovery 90 天
     // 滞留规则、#391 的 Job 过期规则（#393 接线）：都在 advanceToNow 的
     // exclusive("advance") 锁里执行，规则内部不能再包 repo.exclusive。

@@ -24,6 +24,9 @@ export const workerRouteState = {
   paymentAvailable: true,
   // Disputes 单例（#426）：getServerDisputes 懒建在这，与 repo 同轮重置。
   disputes: undefined as Disputes | undefined,
+  // Dispute 记录 store（#587）：marketplace 的 rateAssignment 与
+  // getServerDisputes 共用同一个（与生产同构），与 repo 同轮重置。
+  disputeStore: undefined as InMemoryDisputeStore | undefined,
 };
 
 /** beforeEach 用：换一套干净的 repo / 时钟 / 网关。 */
@@ -34,6 +37,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.gateway = new FakePaymentGateway();
   workerRouteState.paymentAvailable = true;
   workerRouteState.disputes = undefined;
+  workerRouteState.disputeStore = undefined;
 }
 
 /** repository.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）。 */
@@ -57,25 +61,31 @@ export async function workerRouteMarketplaceModule() {
     InMemoryRepository,
   } = await import("../core/fakes");
   return {
-    getServerMarketplace: () =>
-      createMarketplace({
+    getServerMarketplace: () => {
+      const repo = (workerRouteState.repo ??= new InMemoryRepository());
+      return createMarketplace({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
-        repo: (workerRouteState.repo ??= new InMemoryRepository()),
+        repo,
         payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-      }),
+        // #587：rateAssignment 读 Dispute 记录判断 disputed 的单是否
+        // 结案；与 getServerDisputes 共用同一个 store（与生产同构）。
+        disputes: (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
+      });
+    },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
     // #426 起 Worker 详情路由的 commandsFor 传 disputes（地址按 Dispute
-    // 结案裁剪）；与生产同构：单例、与 marketplace 共享 clock 和 repo。
+    // 结案裁剪）；与生产同构：单例、与 marketplace 共享 clock、repo 和
+    // Dispute store（#587）。
     getServerDisputes: () => {
       const repo = (workerRouteState.repo ??= new InMemoryRepository());
       return (workerRouteState.disputes ??= createDisputes({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
-        store: new InMemoryDisputeStore(repo),
+        store: (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
       }));
     },
   };
