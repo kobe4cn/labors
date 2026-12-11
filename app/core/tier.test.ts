@@ -15,6 +15,7 @@ import type { TierRule, WorkerTierStats } from "./ports";
 import {
   DEFAULT_TIER_RULES,
   TIERS,
+  TierRulesInvalidError,
   tierForWorker,
   tierOf,
   validateTierRules,
@@ -33,7 +34,7 @@ function stats(partial: Partial<WorkerTierStats> = {}): WorkerTierStats {
 
 describe("tierOf（条件全部满足的最高一档）", () => {
   it("完成单数卡线：差一单不升（9 单是 newcomer），刚好达到就升（10 单是 skilled）", () => {
-    expect(tierOf(stats({ completedJobs: 9 }), RULES, false).tier).toBe("newcomer");
+    expect(tierOf(stats({ completedJobs: 9, averageRating: 4 }), RULES, false).tier).toBe("newcomer");
     expect(
       tierOf(stats({ completedJobs: 10, averageRating: 4 }), RULES, false).tier,
     ).toBe("skilled");
@@ -101,6 +102,8 @@ describe("validateTierRules（非法规则一律拒绝）", () => {
     ["minCompletedJobs 为负数", withRule(RULES, "newcomer", { minCompletedJobs: -1 })],
     ["并发上限小于 1", withRule(RULES, "newcomer", { maxConcurrentAssignments: 0 })],
     ["并发上限非整数", withRule(RULES, "newcomer", { maxConcurrentAssignments: 1.5 })],
+    ["minCompletedJobs 超出 int32", withRule(RULES, "certified", { minCompletedJobs: 2 ** 31 })],
+    ["并发上限超出 int32", withRule(RULES, "certified", { maxConcurrentAssignments: 2 ** 31 })],
     ["平均分高于 5", withRule(RULES, "skilled", { minAverageRating: 5.5 })],
     ["平均分低于 1", withRule(RULES, "skilled", { minAverageRating: 0.5 })],
     ["平均分不是数字也不是 null", withRule(RULES, "skilled", { minAverageRating: "4.0" as unknown as number })],
@@ -109,7 +112,7 @@ describe("validateTierRules（非法规则一律拒绝）", () => {
     ["高一档平均分门槛低于低一档", withRule(RULES, "senior", { minAverageRating: 3.9 })],
     ["低一档有平均分门槛、高一档取消（null）", withRule(RULES, "senior", { minAverageRating: null })],
   ])("%s：抛错", (_label, input) => {
-    expect(() => validateTierRules(input)).toThrow();
+    expect(() => validateTierRules(input)).toThrow(TierRulesInvalidError);
   });
 
   it("非数组输入（null、对象、字符串）抛错", () => {

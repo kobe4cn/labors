@@ -63,7 +63,9 @@ export const DEFAULT_TIER_RULES: readonly TierRule[] = [
  */
 export class TierRulesInvalidError extends Error {
   constructor() {
-    super("tier rules must cover the four tiers exactly once with monotone thresholds");
+    super(
+      "tier rules must cover the four tiers exactly once with monotone thresholds",
+    );
     this.name = "TierRulesInvalidError";
   }
 }
@@ -107,7 +109,8 @@ export function validateTierRules(input: unknown): TierRule[] {
     if (
       typeof candidate.maxConcurrentAssignments !== "number" ||
       !Number.isInteger(candidate.maxConcurrentAssignments) ||
-      candidate.maxConcurrentAssignments < 1
+      candidate.maxConcurrentAssignments < 1 ||
+      candidate.maxConcurrentAssignments > PG_INT_MAX
     ) {
       throw new TierRulesInvalidError();
     }
@@ -149,9 +152,15 @@ export function validateTierRules(input: unknown): TierRule[] {
   return sorted;
 }
 
+/** PG integer 列是 int32，超出写库会报错（Fake 不会），两边都在这里拦。 */
+const PG_INT_MAX = 2147483647;
+
 function isNonNegativeInteger(value: unknown): value is number {
   return (
-    typeof value === "number" && Number.isInteger(value) && value >= 0
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= PG_INT_MAX
   );
 }
 
