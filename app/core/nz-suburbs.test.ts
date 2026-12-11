@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   NZ_SUBURB_CENTROIDS,
+  buildCentroidIndex,
   lookupSuburb,
 } from "./nz-suburbs";
 import {
@@ -64,9 +65,50 @@ describe("lookupSuburb 归一化匹配", () => {
     );
   });
 
-  it("suburb 对但 city 不对：查不到，返回 undefined", () => {
-    expect(lookupSuburb("Ōtāhuhu", "Wellington")).toBeUndefined();
-    expect(lookupSuburb("Ōtāhuhu", "Auckland ")).toBeDefined();
+  it("同名 suburb 有多处且 city 对不上：查不到，返回 undefined", () => {
+    // Frankton 在 Hamilton 和 Queenstown 各有一处。
+    expect(lookupSuburb("Frankton", "Wellington")).toBeUndefined();
+    expect(lookupSuburb("Frankton", "Hamilton")).not.toEqual(
+      lookupSuburb("Frankton", "Queenstown"),
+    );
+    expect(lookupSuburb("Frankton", "Hamilton")).toBeDefined();
+  });
+
+  it("city 填的是地方政府名也能查到：Mount Maunganui + Tauranga", () => {
+    const mountMaunganui = NZ_SUBURB_CENTROIDS.find(
+      (entry) => entry.suburb === "Mount Maunganui",
+    )!;
+    expect(mountMaunganui.city).not.toBe("Tauranga");
+    expect(lookupSuburb("Mt Maunganui", "Tauranga")).toEqual({
+      lat: mountMaunganui.lat,
+      lng: mountMaunganui.lng,
+    });
+  });
+
+  it("suburb 名全国唯一时 city 对不上也用它：Petone + Wellington、Ōtāhuhu + Wellington", () => {
+    const petone = NZ_SUBURB_CENTROIDS.find((entry) => entry.suburb === "Petone")!;
+    expect(petone.city).toBe("Lower Hutt");
+    expect(lookupSuburb("Petone", "Wellington")).toEqual({
+      lat: petone.lat,
+      lng: petone.lng,
+    });
+    expect(lookupSuburb("Ōtāhuhu", "Wellington")).toEqual(
+      lookupSuburb("Ōtāhuhu", "Auckland"),
+    );
+  });
+
+  it("覆盖全国：各主要城市的 suburb 都能查到", () => {
+    expect(NZ_SUBURB_CENTROIDS.length).toBeGreaterThan(3000);
+    for (const [suburb, city] of [
+      ["Ponsonby", "Auckland"],
+      ["Karori", "Wellington"],
+      ["Riccarton", "Christchurch"],
+      ["Hamilton East", "Hamilton"],
+      ["Mosgiel", "Dunedin"],
+      ["Milson", "Palmerston North"],
+    ]) {
+      expect(lookupSuburb(suburb, city), `${suburb}, ${city}`).toBeDefined();
+    }
   });
 
   it("表里没有的 suburb 返回 undefined", () => {
@@ -85,6 +127,26 @@ describe("lookupSuburb 归一化匹配", () => {
   });
 });
 
+describe("buildCentroidIndex 数据校验", () => {
+  it("suburb + city 归一化后重复：直接抛错，不静默顶掉", () => {
+    expect(() =>
+      buildCentroidIndex([
+        ["Mount Eden", "Auckland", ["Auckland"], -36.88, 174.75],
+        ["Mt Eden", "auckland", ["Auckland"], -36.9, 174.8],
+      ]),
+    ).toThrow(/重复/);
+  });
+
+  it("地方政府名对应多项时不按它匹配", () => {
+    const index = buildCentroidIndex([
+      ["Flagstaff", "Hamilton", ["Waikato District"], -37.7, 175.2],
+      ["Flagstaff", "Ngaruawahia", ["Waikato District"], -37.6, 175.1],
+    ]);
+    expect(index.byTerritorialAuthority.size).toBe(0);
+    expect(index.byUniqueSuburb.size).toBe(0);
+  });
+});
+
 describe("lookupSuburb × 恶意输入用例集（suburb 参数）", () => {
   it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
     expect(lookupSuburb(value, "Auckland")).toBeUndefined();
@@ -95,12 +157,14 @@ describe("lookupSuburb × 恶意输入用例集（suburb 参数）", () => {
   });
 });
 
+// city 参数用重名的 Frankton：唯一名 suburb（如 Ōtāhuhu）按 ADR 0009 的
+// 第 3 条规则不看 city 也能查到，恶意 city 只能在重名 suburb 上验出来。
 describe("lookupSuburb × 恶意输入用例集（city 参数）", () => {
   it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
-    expect(lookupSuburb("Ōtāhuhu", value)).toBeUndefined();
+    expect(lookupSuburb("Frankton", value)).toBeUndefined();
   });
 
   it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
-    expect(lookupSuburb("Ōtāhuhu", value)).toBeUndefined();
+    expect(lookupSuburb("Frankton", value)).toBeUndefined();
   });
 });

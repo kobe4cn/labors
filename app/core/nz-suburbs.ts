@@ -1,14 +1,12 @@
 /**
- * NZ suburb 中心点表（#378，ADR 0009）：Service Area 的距离判定用
- * suburb 中心点，不用具体地址（隐私 + 精度取舍见 ADR 0009）。
+ * NZ suburb 中心点查表（#378 / #379，ADR 0009）：Service Area 的距离
+ * 判定用 suburb 中心点，不用具体地址（隐私 + 精度取舍见 ADR 0009）。
  *
- * ⚠️ 临时子集，坐标为近似值：完整数据的来源是 LINZ「NZ Suburbs and
- * Localities」/ Stats NZ 开放数据（CC BY 4.0，https://data.linz.govt.nz/
- * layer/50287-nz-suburbs-and-localities/）。下载需要账号、许可要人确认，
- * 无人值守会话拿不到原始数据（#10 的代拍板评论），本表只手工整理了
- * 测试 / 种子要用的 suburb 加各主要城市的常见 suburb。完整数据的导入
- * 见 #379，届时整体替换本表并更新 ADR 0009 的数据版本说明。
+ * 数据见 `./nz-suburbs.data.ts`：LINZ「NZ Suburbs and Localities」全量
+ * suburb / locality（CC BY 4.0，© Toitū Te Whenua LINZ，2026-12-11 下载）。
  */
+
+import { NZ_SUBURB_ROWS } from "./nz-suburbs.data";
 
 export interface SuburbCentroid {
   suburb: string;
@@ -17,59 +15,8 @@ export interface SuburbCentroid {
   lng: number;
 }
 
-export const NZ_SUBURB_CENTROIDS: readonly SuburbCentroid[] = [
-  // Auckland
-  { suburb: "Ōtāhuhu", city: "Auckland", lat: -36.944, lng: 174.876 },
-  { suburb: "Mount Eden", city: "Auckland", lat: -36.879, lng: 174.765 },
-  { suburb: "Mount Wellington", city: "Auckland", lat: -36.906, lng: 174.832 },
-  { suburb: "Auckland Central", city: "Auckland", lat: -36.849, lng: 174.764 },
-  { suburb: "Ponsonby", city: "Auckland", lat: -36.856, lng: 174.745 },
-  { suburb: "Grey Lynn", city: "Auckland", lat: -36.857, lng: 174.741 },
-  { suburb: "Epsom", city: "Auckland", lat: -36.889, lng: 174.776 },
-  { suburb: "Remuera", city: "Auckland", lat: -36.873, lng: 174.805 },
-  { suburb: "Howick", city: "Auckland", lat: -36.899, lng: 174.926 },
-  { suburb: "Panmure", city: "Auckland", lat: -36.901, lng: 174.853 },
-  { suburb: "Avondale", city: "Auckland", lat: -36.882, lng: 174.684 },
-  { suburb: "Manukau", city: "Auckland", lat: -36.992, lng: 174.88 },
-  { suburb: "Papakura", city: "Auckland", lat: -37.065, lng: 174.944 },
-  { suburb: "Takapuna", city: "Auckland", lat: -36.787, lng: 174.777 },
-  { suburb: "Henderson", city: "Auckland", lat: -36.86, lng: 174.618 },
-  // Wellington
-  { suburb: "Wellington Central", city: "Wellington", lat: -41.287, lng: 174.776 },
-  { suburb: "Te Aro", city: "Wellington", lat: -41.293, lng: 174.775 },
-  { suburb: "Karori", city: "Wellington", lat: -41.284, lng: 174.744 },
-  { suburb: "Newtown", city: "Wellington", lat: -41.304, lng: 174.78 },
-  { suburb: "Miramar", city: "Wellington", lat: -41.317, lng: 174.817 },
-  { suburb: "Lower Hutt", city: "Wellington", lat: -41.217, lng: 174.911 },
-  { suburb: "Upper Hutt", city: "Wellington", lat: -41.124, lng: 175.071 },
-  { suburb: "Porirua", city: "Wellington", lat: -41.132, lng: 174.84 },
-  // Christchurch
-  { suburb: "Christchurch Central", city: "Christchurch", lat: -43.531, lng: 172.637 },
-  { suburb: "Riccarton", city: "Christchurch", lat: -43.523, lng: 172.599 },
-  { suburb: "Sydenham", city: "Christchurch", lat: -43.55, lng: 172.635 },
-  { suburb: "Papanui", city: "Christchurch", lat: -43.492, lng: 172.619 },
-  { suburb: "Linwood", city: "Christchurch", lat: -43.529, lng: 172.666 },
-  { suburb: "Cashmere", city: "Christchurch", lat: -43.578, lng: 172.623 },
-  // Hamilton
-  { suburb: "Hamilton Central", city: "Hamilton", lat: -37.787, lng: 175.279 },
-  { suburb: "Hamilton East", city: "Hamilton", lat: -37.787, lng: 175.299 },
-  { suburb: "Flagstaff", city: "Hamilton", lat: -37.756, lng: 175.269 },
-  // Tauranga
-  { suburb: "Tauranga Central", city: "Tauranga", lat: -37.686, lng: 176.167 },
-  { suburb: "Mount Maunganui", city: "Tauranga", lat: -37.642, lng: 176.184 },
-  { suburb: "Papamoa", city: "Tauranga", lat: -37.722, lng: 176.284 },
-  // Dunedin
-  { suburb: "Dunedin Central", city: "Dunedin", lat: -45.874, lng: 170.504 },
-  { suburb: "North Dunedin", city: "Dunedin", lat: -45.857, lng: 170.518 },
-  { suburb: "Mosgiel", city: "Dunedin", lat: -45.871, lng: 170.352 },
-  // Palmerston North
-  { suburb: "Palmerston North Central", city: "Palmerston North", lat: -40.355, lng: 175.609 },
-  { suburb: "Milson", city: "Palmerston North", lat: -40.328, lng: 175.585 },
-  { suburb: "Terrace End", city: "Palmerston North", lat: -40.346, lng: 175.626 },
-  // Queenstown
-  { suburb: "Queenstown Central", city: "Queenstown", lat: -45.032, lng: 168.662 },
-  { suburb: "Frankton", city: "Queenstown", lat: -45.022, lng: 168.74 },
-];
+export const NZ_SUBURB_CENTROIDS: readonly SuburbCentroid[] =
+  NZ_SUBURB_ROWS.map(([suburb, city, , lat, lng]) => ({ suburb, city, lat, lng }));
 
 /**
  * 归一化（ADR 0009）：NFD 分解后去掉组合附加符号（长音 Ā/Ō/… 与
@@ -94,21 +41,73 @@ function centroidKey(suburb: string, city: string): string {
   return JSON.stringify([suburb, city]);
 }
 
-const CENTROIDS_BY_KEY: ReadonlyMap<string, SuburbCentroid> = new Map(
-  NZ_SUBURB_CENTROIDS.map((entry) => [
-    centroidKey(
-      normalizeSuburbName(entry.suburb)!,
-      normalizeSuburbName(entry.city)!,
-    ),
-    entry,
-  ]),
-);
+/** 地方政府名去掉「City / District」后缀：Tauranga City → tauranga。 */
+function territorialAuthorityCity(name: string): string | undefined {
+  return normalizeSuburbName(name.replace(/\s+(City|District)$/, ""));
+}
+
+interface CentroidIndex {
+  /** suburb + 所属城镇（LINZ major_name），必须唯一。 */
+  byCity: ReadonlyMap<string, SuburbCentroid>;
+  /** suburb + 地方政府名；同一键对应多项时视为有歧义，不收录。 */
+  byTerritorialAuthority: ReadonlyMap<string, SuburbCentroid>;
+  /** 全国只出现一次的 suburb 名。 */
+  byUniqueSuburb: ReadonlyMap<string, SuburbCentroid>;
+}
 
 /**
- * 按 suburb 与 city 查中心点：两边都归一化后精确匹配（一个 suburb 只在
- * 它自己的 city 下有效）。查不到（表未覆盖、city 不符、空串、非字符串）
- * 一律 undefined——查不到的 Job 对所有 Worker 不可见（GLOSSARY
- * 「Service Area」），偏保守的一侧。
+ * 建索引（导出给测试）：suburb + city 归一化后重复直接抛错——数据有
+ * 问题时宁可启动失败，也不静默让一项顶掉另一项。
+ */
+export function buildCentroidIndex(
+  rows: readonly (readonly [string, string, readonly string[], number, number])[],
+): CentroidIndex {
+  const byCity = new Map<string, SuburbCentroid>();
+  const taCandidates = new Map<string, SuburbCentroid[]>();
+  const suburbCandidates = new Map<string, SuburbCentroid[]>();
+  for (const [suburb, city, territorialAuthorities, lat, lng] of rows) {
+    const entry: SuburbCentroid = { suburb, city, lat, lng };
+    const normalizedSuburb = normalizeSuburbName(suburb)!;
+    const key = centroidKey(normalizedSuburb, normalizeSuburbName(city)!);
+    if (byCity.has(key)) {
+      throw new Error(`nz-suburbs: 归一化后重复的 suburb + city：${suburb}, ${city}`);
+    }
+    byCity.set(key, entry);
+    for (const ta of territorialAuthorities) {
+      const taCity = territorialAuthorityCity(ta);
+      if (taCity === undefined) continue;
+      const taKey = centroidKey(normalizedSuburb, taCity);
+      taCandidates.set(taKey, [...(taCandidates.get(taKey) ?? []), entry]);
+    }
+    suburbCandidates.set(normalizedSuburb, [
+      ...(suburbCandidates.get(normalizedSuburb) ?? []),
+      entry,
+    ]);
+  }
+  const onlyUnambiguous = (candidates: Map<string, SuburbCentroid[]>) =>
+    new Map(
+      [...candidates]
+        .filter(([, entries]) => entries.length === 1)
+        .map(([key, entries]) => [key, entries[0]!] as const),
+    );
+  return {
+    byCity,
+    byTerritorialAuthority: onlyUnambiguous(taCandidates),
+    byUniqueSuburb: onlyUnambiguous(suburbCandidates),
+  };
+}
+
+const INDEX = buildCentroidIndex(NZ_SUBURB_ROWS);
+
+/**
+ * 按 suburb 与 city 查中心点（ADR 0009），两边都先归一化，按顺序：
+ * 1. suburb + 所属城镇精确匹配；
+ * 2. suburb + 地方政府名匹配（Mount Maunganui + Tauranga）；
+ * 3. suburb 名全国唯一时直接用它（Petone + Wellington：用户填的「城市」
+ *    常是大区名，和 LINZ 的城镇名对不上）。
+ * 同名 suburb 在全国有多处、且 city 对不上时查不到。查不到（含空串、
+ * 非字符串）一律 undefined——查不到的 Job 对所有 Worker 不可见
+ * （GLOSSARY「Service Area」），偏保守的一侧。
  */
 export function lookupSuburb(
   suburb: unknown,
@@ -119,9 +118,11 @@ export function lookupSuburb(
   if (normalizedSuburb === undefined || normalizedCity === undefined) {
     return undefined;
   }
-  const entry = CENTROIDS_BY_KEY.get(
-    centroidKey(normalizedSuburb, normalizedCity),
-  );
+  const key = centroidKey(normalizedSuburb, normalizedCity);
+  const entry =
+    INDEX.byCity.get(key) ??
+    INDEX.byTerritorialAuthority.get(key) ??
+    INDEX.byUniqueSuburb.get(normalizedSuburb);
   // 返回副本：调用方改坐标不能污染内置表。
   return entry === undefined ? undefined : { lat: entry.lat, lng: entry.lng };
 }
