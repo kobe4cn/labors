@@ -71,4 +71,29 @@ export default {
   "worker.assignments.recovery.title": "Outstanding Recovery balance",
   "worker.assignments.recovery.body":
     "This amount will be recovered from your future payouts:",
+  // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
+  "worker.me.metaTitle": "My settings · Labors",
+  "worker.me.title": "My settings",
+  "worker.me.description":
+    "Your categories, equipment and service area decide which jobs you can see.",
+  "worker.me.section.serviceArea": "Service area",
+  "worker.me.section.categories": "Categories",
+  "worker.me.section.equipment": "Equipment",
+  "worker.me.field.homeSuburb": "Home suburb",
+  "worker.me.field.homeCity": "City",
+  "worker.me.field.radiusKm": "Service radius (km)",
+  "worker.me.field.radiusKmHelp":
+    "You'll see jobs whose suburb is within this distance of your home suburb.",
+  "worker.me.save": "Save",
+  "worker.me.saving": "Saving…",
+  "worker.me.saved": "Saved.",
+  // 错误码 → 文案：不带任何提交值（常驻 suburb 是位置隐私数据）
+  "worker.me.error.required": "Please fill in this field.",
+  "worker.me.error.invalidCharacters":
+    "This field contains characters that can't be saved.",
+  "worker.me.error.tooLong": "This must be 100 characters or fewer.",
+  "worker.me.error.invalid": "This value is invalid.",
+  "worker.me.error.outOfRange":
+    "The radius must be a whole number from 1 to 200.",
+  "worker.me.error.notFound": "We couldn't find this suburb and city combination.",
 } as const;

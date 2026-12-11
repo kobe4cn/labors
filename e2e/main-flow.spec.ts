@@ -1390,5 +1390,68 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #384（Worker 设置页 /worker/me）：主链路最后一步——此前 Job 都已
+  // 验收 / 打款，之后没有别的步骤，这里改 worker-1 的可见性资料不影响
+  // 前面用例，无需恢复种子值（票 Watch out）。种子资料（#387）：
+  // Ōtāhuhu / Auckland / 50km / 全部 Category / 全部 Equipment。
+  test("Worker 设置页：改资料保存生效，suburb 查不到报错不写库（#384）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/me");
+
+    // 种子资料回显：标题、三个文本字段、15 项 Category 与 4 项 Equipment
+    // 全部勾选。
+    await expect(
+      page.getByRole("heading", { level: 1, name: "My settings" }),
+    ).toBeVisible();
+    const suburb = page.getByLabel("Home suburb");
+    await expect(suburb).toHaveValue("Ōtāhuhu");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
+    const radius = page.getByLabel("Service radius (km)");
+    await expect(radius).toHaveValue("50");
+    const categories = page.locator('input[name="categoryIds"]');
+    await expect(categories).toHaveCount(15);
+    for (let i = 0; i < 15; i++) {
+      await expect(categories.nth(i)).toBeChecked();
+    }
+    const equipment = page.locator('input[name="equipment"]');
+    await expect(equipment).toHaveCount(4);
+    for (let i = 0; i < 4; i++) {
+      await expect(equipment.nth(i)).toBeChecked();
+    }
+
+    // 只留第一个 Category、Equipment 只勾 Ute、半径改成 15，保存。
+    for (let i = 1; i < 15; i++) {
+      await categories.nth(i).uncheck();
+    }
+    for (const name of ["Car", "Van", "Trailer"]) {
+      await page.getByRole("checkbox", { name, exact: true }).uncheck();
+    }
+    await radius.fill("15");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+
+    // 刷新后是刚保存的值（验收标准 1）。
+    await page.reload();
+    await expect(radius).toHaveValue("15");
+    await expect(categories.first()).toBeChecked();
+    await expect(categories.nth(1)).not.toBeChecked();
+    await expect(
+      page.getByRole("checkbox", { name: "Ute", exact: true }),
+    ).toBeChecked();
+    await expect(
+      page.getByRole("checkbox", { name: "Car", exact: true }),
+    ).not.toBeChecked();
+
+    // suburb 查不到：字段下报错，不写库——刷新后仍是已保存的值。
+    await suburb.fill("Nowhere");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(
+      page.getByText("We couldn't find this suburb and city combination."),
+    ).toBeVisible();
+    await page.reload();
+    await expect(suburb).toHaveValue("Ōtāhuhu");
+    await expect(radius).toHaveValue("15");
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });
