@@ -6,6 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join, posix, relative, sep } from "node:path";
 import { describe, expect, it } from "vitest";
+import { stripComments } from "./ui/raw-colors";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const appDir = new URL("./", import.meta.url);
@@ -16,11 +17,11 @@ const scriptsDir = new URL("../scripts/", import.meta.url);
 // 无绑定的副作用 import "…"、export [type] {…} from "…"、export * from "…"、
 // 动态 import("…")。
 const IMPORT_FROM =
-  /import\s+(?:type\s+)?(?:([\w$]+)\s*,\s*)?(?:\{([^}]*)\}|\*\s+as\s+([\w$]+)|([\w$]+))\s*from\s*["']([^"']+)["']/g;
-const SIDE_EFFECT_IMPORT = /import\s+["']([^"']+)["']/g;
-const EXPORT_FROM = /export\s+(?:type\s+)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
-const EXPORT_ALL = /export\s+\*\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/g;
-const DYNAMIC_IMPORT = /import\s*\(\s*["']([^"']+)["']\s*\)/g;
+  /\bimport\s*(?:type\b\s*)?(?:([\w$]+)\s*,\s*)?(?:\{([^}]*)\}|\*\s*as\s+([\w$]+)|([\w$]+))\s*from\s*["']([^"']+)["']/g;
+const SIDE_EFFECT_IMPORT = /\bimport\s*["']([^"']+)["']/g;
+const EXPORT_FROM = /\bexport\s*(?:type\b\s*)?\{([^}]*)\}\s*from\s*["']([^"']+)["']/g;
+const EXPORT_ALL = /\bexport\s*(?:type\b\s*)?\*\s*(?:as\s+[\w$]+\s*)?from\s*["']([^"']+)["']/g;
+const DYNAMIC_IMPORT = /\bimport\s*\(\s*["'`]([^"'`$]+)["'`]\s*\)/g;
 
 export type FakesImport = { file: string; statement: string; names: string[] };
 
@@ -36,19 +37,14 @@ function resolvesToFakes(relPath: string, specifier: string): boolean {
     return false;
   }
   const normalized = posix.normalize(target);
-  return (
-    normalized === "app/core/fakes" ||
-    normalized === "app/core/fakes.ts" ||
-    normalized.startsWith("app/core/fakes/")
-  );
+  // 带扩展名的说明符（"../core/fakes.js"、"./fakes.ts"）在 bundler 解析下同样指向 fakes.ts。
+  return /^app\/core\/fakes(\.[cm]?[jt]sx?)?$/.test(normalized) || normalized.startsWith("app/core/fakes/");
 }
 
-// 去掉 // 行注释与 /* */ 块注释再匹配：ports.ts、warranty-claim.ts、
-// nz-suburbs.ts 和各 *-contract.ts 的注释里都出现 "fakes"，不能算引用。
-// 不处理字符串字面量里的 "//"（删注释只会少报不会误报，方向安全）。
-function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
-}
+// 匹配前用 raw-colors 的 stripComments 去掉 // 与 /* */ 注释：ports.ts、
+// warranty-claim.ts、nz-suburbs.ts 和各 *-contract.ts 的注释里都出现 "fakes"，
+// 不能算引用。它认字符串，"image/*"、"https://x" 里的 /* 和 // 不会被当成注释，
+// 后面的真实代码照样扫描（只按正则删注释会整段吞掉，守卫漏报）。
 
 function parseNames(clause: string): string[] {
   return clause
@@ -142,10 +138,10 @@ function allowlistViolations(imports: FakesImport[]): string[] {
   return violations;
 }
 
-// 递归列出目录下的 .ts/.tsx（排除 *.test.* / *.spec.*），返回仓库根相对、/ 分隔的路径。
+// 递归列出目录下的 .ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs（排除 *.test.* / *.spec.*），返回仓库根相对、/ 分隔的路径。
 function listSourceFiles(dir: URL): string[] {
   return readdirSync(dir, { encoding: "utf8", recursive: true })
-    .filter((entry) => /\.(ts|tsx)$/.test(entry) && !/\.(test|spec)\./.test(entry))
+    .filter((entry) => /\.[cm]?[jt]sx?$/.test(entry) && !/\.(test|spec)\./.test(entry))
     .map((entry) => relative(repoRoot, fileURLToPath(new URL(entry, dir))).split(sep).join("/"));
 }
 
@@ -207,6 +203,19 @@ describe("架构：正式代码禁止引用 core/fakes（替身只给测试用�
     ["不相干的兄弟模块", "app/core/marketplace.ts", 'import { helper } from "./fakes-helper";', null],
     ["相近前缀不算", "app/core/marketplace.ts", 'import { x } from "./fakescape";', null],
     ["非 fakes 的 core 模块", "app/routes/widget.tsx", 'import { Notifier } from "../core/ports";', null],
+    ["说明符带 .js 扩展名", "app/routes/widget.tsx", 'import { FakeNotifier } from "../core/fakes.js";', ["FakeNotifier"]],
+    ["不加空格的 import", "app/routes/widget.tsx", 'import{FakeNotifier}from"../core/fakes"', ["FakeNotifier"]],
+    ["不加空格的 * as", "app/routes/widget.tsx", 'import*as f from"../core/fakes"', ["*"]],
+    ["模板字符串动态 import", "app/routes/widget.tsx", "await import(`../core/fakes`);", ["*"]],
+    ["export type * from 转发", "app/routes/widget.tsx", 'export type * from "../core/fakes";', ["*"]],
+    [
+      "字符串里的 /* 不吞掉后面的代码",
+      "app/routes/widget.tsx",
+      '<input accept="image/*" />\n{void import("../core/fakes")}\n{/* 说明 */}',
+      ["*"],
+    ],
+    ["字符串里的 // 不吞掉同行代码", "app/routes/widget.tsx", 'const u = "https://x"; import { FakeNotifier } from "../core/fakes";', ["FakeNotifier"]],
+    ["前一行落单的引号不吞掉后面的代码", "app/routes/widget.tsx", "<p>Don't worry</p>\nimport { FakeNotifier } from \"../core/fakes\";", ["FakeNotifier"]],
     ["裸包名不指向仓库内", "app/routes/widget.tsx", 'import { x } from "fakes";', null],
   ])("%s", (_label, relPath, source, expected) => {
     const names = findFakesImports(relPath, source).map((found) => found.names);
