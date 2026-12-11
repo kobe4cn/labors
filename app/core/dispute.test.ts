@@ -482,6 +482,64 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     },
   );
 
+  it.each([
+    { kind: "refundRequester" as const, expectedLossEvents: 1 },
+    { kind: "payWorker" as const, expectedLossEvents: 0 },
+    { kind: "split" as const, workerBps: 7_000, expectedLossEvents: 0 },
+  ])(
+    "裁决（$kind）确认后 Worker 的 Dispute 败诉事件 $expectedLossEvents 条，再确认抛错不多记（#437 验收标准 1、2）",
+    async ({ kind, workerBps, expectedLossEvents }) => {
+      const ctx = await disputedCtx();
+      const { disputes, store, clock } = ctx;
+
+      await disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+        kind,
+        workerBps,
+      });
+      clock.advance(60_000);
+      const confirmed = await disputes.confirmVerdict(
+        "operator-finance",
+        ctx.assignmentId,
+      );
+
+      // 只有全退 Requester 记败诉（GLOSSARY「Reliability」：拆分不算）
+      const events = await store.lossEventsForWorker("w1");
+      expect(events).toHaveLength(expectedLossEvents);
+      if (expectedLossEvents === 1) {
+        assertDefined(confirmed);
+        expect(events).toEqual([
+          {
+            workerId: "w1",
+            assignmentId: ctx.assignmentId,
+            at: confirmed.confirmedAt,
+          },
+        ]);
+      }
+
+      // 裁决终局：再确认抛错，事件数量不变
+      await expect(
+        disputes.confirmVerdict("operator-finance", ctx.assignmentId),
+      ).rejects.toThrow(DisputeStateError);
+      expect(await store.lossEventsForWorker("w1")).toHaveLength(
+        expectedLossEvents,
+      );
+    },
+  );
+
+  it("Rework 裁决：confirmVerdict 抛 DisputeStateError，不写败诉事件（#437 验收标准 2）", async () => {
+    const ctx = await disputedCtx();
+    // Rework 还不能从门面提交（#423 只放开三种资金类裁决），直接走存储造数据
+    await ctx.store.submitVerdict(ctx.assignmentId, {
+      verdictKind: "rework",
+      submittedBy: "operator-1",
+      submittedAt: ctx.clock.now(),
+    });
+    await expect(
+      ctx.disputes.confirmVerdict("operator-finance", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await ctx.store.lossEventsForWorker("w1")).toEqual([]);
+  });
+
   it("裁决终局：已提交不能再提交（换一种裁决也不行），已确认不能再确认，账本不变（验收标准 3）", async () => {
     const ctx = await disputedCtx();
     const { disputes, repo } = ctx;
@@ -565,5 +623,28 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const retried = await disputes.confirmVerdict("operator-finance", assignmentId);
     expect(retried.confirmedBy).toBe("operator-finance");
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH + 2);
+  });
+
+  it("全退裁决确认时写账失败：败诉事件也不留，重试成功后恰好一条（#437 验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo, store, assignmentId } = ctx;
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "refundRequester" as const,
+    });
+
+    repo.failNextLedgerAppend();
+    await expect(
+      disputes.confirmVerdict("operator-finance", assignmentId),
+    ).rejects.toThrow();
+    // 事件与确认留痕、账本在同一个事务里：谁都不能先落
+    expect(await store.lossEventsForWorker("w1")).toEqual([]);
+    const rolled = await disputes.get(assignmentId);
+    assertDefined(rolled);
+    expect(rolled.confirmedAt).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    const retried = await disputes.confirmVerdict("operator-finance", assignmentId);
+    expect(retried.confirmedBy).toBe("operator-finance");
+    expect(await store.lossEventsForWorker("w1")).toHaveLength(1);
   });
 });

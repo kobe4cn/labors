@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 import type { NewLedgerEntry } from "../core/ledger";
 import {
   DisputeAlreadyExistsError,
+  type DisputeLossEvent,
   type DisputeRecord,
   type DisputeStore,
   type DisputeVerdictConfirmation,
@@ -133,11 +134,14 @@ export class PostgresDisputeStore implements DisputeStore {
     assignmentId: string,
     confirm: DisputeVerdictConfirmation,
     entries: readonly NewLedgerEntry[],
+    lossEvent?: DisputeLossEvent,
   ): Promise<DisputeRecord | undefined> {
     if (!isPlausibleId(assignmentId)) return undefined;
     // 确认留痕与账本分录在同一个数据库事务里落库（安全与部署约定：
     // 不能确认了账没记）。并发下第二个事务的 UPDATE 被行锁挡住，放行后
-    // 重新判前置条件（已确认）得 0 行，直接返回 undefined，不会重复记账。
+    // 重新判前置条件（已确认）得 0 行，直接返回 undefined，不会重复记账；
+    // 败诉事件（#437）也在同一事务里：主键去重只是兜底，正常路径唯一
+    // 的写入机会就在这个条件 UPDATE 成功之后。
     return this.db.transaction(async (tx) => {
       const rows = await tx
         .update(schema.disputes)
@@ -158,7 +162,28 @@ export class PostgresDisputeStore implements DisputeStore {
       for (const entry of entries) {
         await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
       }
+      if (lossEvent !== undefined) {
+        await tx.insert(schema.disputeLossEvents).values({
+          assignmentId: lossEvent.assignmentId,
+          workerId: lossEvent.workerId,
+          at: lossEvent.at,
+        });
+      }
       return recordFromRow(rows[0]);
     });
+  }
+
+  async lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]> {
+    if (!isPlausibleId(workerId)) return [];
+    const rows = await this.db
+      .select()
+      .from(schema.disputeLossEvents)
+      .where(eq(schema.disputeLossEvents.workerId, workerId))
+      .orderBy(asc(schema.disputeLossEvents.seq));
+    return rows.map((row) => ({
+      workerId: row.workerId,
+      assignmentId: row.assignmentId,
+      at: row.at,
+    }));
   }
 }

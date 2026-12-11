@@ -1,6 +1,7 @@
 import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
+import { isPlausibleId } from "./ids";
 import type {
   Assignment,
   Clock,
@@ -185,6 +186,17 @@ export interface DisputeVerdictConfirmation {
   resolvedAt: Date;
 }
 
+/**
+ * Dispute 败诉事件（#437，GLOSSARY「Reliability」）：裁决全退 Requester
+ * 确认时给 Worker 记一条，扣分权重由 #19 的 Reliability 计算读取。
+ * Dispute 没有独立 id，以 assignmentId 标识（disputes 表主键）。
+ */
+export interface DisputeLossEvent {
+  workerId: string;
+  assignmentId: string;
+  at: Date;
+}
+
 /** 同一 Assignment 已有 Dispute 记录：每个 Assignment 至多一条（GLOSSARY）。 */
 export class DisputeAlreadyExistsError extends Error {
   constructor(assignmentId: string) {
@@ -228,12 +240,22 @@ export interface DisputeStore {
    * 逐条插入 entries、返回新值；前置不满足或记录不存在时返回
    * undefined，什么都不写。确认留痕与账本分录必须在同一次写入里完成
    * （安全与部署约定），PostgreSQL 侧由同一个数据库事务保证。
+   *
+   * 可选 lossEvent（#437：全退裁决的 Worker 败诉事件）与确认在同一事务
+   * 里落库；存储层不判断裁决种类，是否带事件由门面决定。一个 Dispute
+   * 至多一条（表主键兜底），前置不满足时同样什么都不写。
    */
   confirmWithEntries(
     assignmentId: string,
     confirm: DisputeVerdictConfirmation,
     entries: readonly NewLedgerEntry[],
+    lossEvent?: DisputeLossEvent,
   ): Promise<DisputeRecord | undefined>;
+  /**
+   * 读该 Worker 的全部败诉事件，按写入顺序升序（#437）。id 形状不合法
+   * （isPlausibleId 不过）时返回空数组，不碰存储。
+   */
+  lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]>;
 }
 
 /**
@@ -243,6 +265,7 @@ export interface DisputeStore {
  */
 export class InMemoryDisputeStore implements DisputeStore {
   private readonly records: DisputeRecord[] = [];
+  private readonly lossEvents: DisputeLossEvent[] = [];
   private readonly ledger?: Pick<Repository, "appendLedgerEntry">;
 
   constructor(ledger?: Pick<Repository, "appendLedgerEntry">) {
@@ -293,6 +316,7 @@ export class InMemoryDisputeStore implements DisputeStore {
     assignmentId: string,
     confirm: DisputeVerdictConfirmation,
     entries: readonly NewLedgerEntry[],
+    lossEvent?: DisputeLossEvent,
   ): Promise<DisputeRecord | undefined> {
     if (this.ledger === undefined) {
       throw new Error(
@@ -320,6 +344,10 @@ export class InMemoryDisputeStore implements DisputeStore {
       for (const entry of entries) {
         await this.ledger.appendLedgerEntry(entry);
       }
+      // 败诉事件只在全部写账成功后落（同一事务）：写账失败时什么都不留
+      if (lossEvent !== undefined) {
+        this.lossEvents.push(copyDisputeLossEvent(lossEvent));
+      }
     } catch (error) {
       found.confirmedBy = previous.confirmedBy;
       found.confirmedAt = previous.confirmedAt;
@@ -328,11 +356,24 @@ export class InMemoryDisputeStore implements DisputeStore {
     }
     return copyDisputeRecord(found);
   }
+
+  async lossEventsForWorker(workerId: string): Promise<DisputeLossEvent[]> {
+    if (!isPlausibleId(workerId)) {
+      return [];
+    }
+    return this.lossEvents
+      .filter((event) => event.workerId === workerId)
+      .map(copyDisputeLossEvent);
+  }
+}
+
+/** 深拷贝一条败诉事件（时间换新 Date），调用方改副本不影响存储。 */
+function copyDisputeLossEvent(event: DisputeLossEvent): DisputeLossEvent {
+  return { ...event, at: new Date(event.at) };
 }
 
 /** 深拷贝一条记录：时间换成新 Date、statement 与 photoRefs 复制，调用方改副本不影响存储。 */
-function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
-  return {
+function copyDisputeRecord(record: DisputeRecord): DisputeRecord {  return {
     ...record,
     ...(record.statement === undefined
       ? {}
@@ -483,10 +524,18 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         assignment,
         at,
       });
+      // #437：只有全退 Requester 给 Worker 记 Dispute 败诉事件（拆分、
+      // 全付、Rework 都不记，GLOSSARY「Reliability」），时刻与 confirmedAt
+      // 同一个 clock.now()。裁决种类的取舍在门面，存储层不判断。
+      const lossEvent: DisputeLossEvent | undefined =
+        record.verdictKind === "refundRequester"
+          ? { workerId: assignment.workerId, assignmentId, at }
+          : undefined;
       const next = await store.confirmWithEntries(
         assignmentId,
         { confirmedBy: financeOperatorId, confirmedAt: at, resolvedAt: at },
         entries,
+        lossEvent,
       );
       if (next === undefined) {
         // 已确认过（终局）或还没提交，含并发下同时确认
