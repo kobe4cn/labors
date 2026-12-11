@@ -2,17 +2,20 @@
 // 依赖全部来自注入的 ports（ADR 0005）：时钟读系统时间、Repository 与照片
 // 存储用各自的服务端单例、通知 / 翻译 / 短信用 fake（真实渠道未接），
 // Service Fee 按 Job 的 Category 快照费率算。#356：Warranty Claim 的
-// Postgres store 与 5 个工作日超时规则也在这里接线。
+// Postgres store 与 5 个工作日超时规则也在这里接线；#423：Dispute 的
+// Postgres store 与 Disputes 门面同样在这里接线（命令层在 #424）。
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
 // app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
 import { ConsoleSmsSender } from "../auth/otp.server";
 import { PostgresWarrantyClaimStore } from "../db/postgres-warranty-claim-store";
+import { PostgresDisputeStore } from "../db/postgres-dispute-store";
 import { getServerPool, getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { PaymentGateway } from "./ports";
 import { FakeNotifier, FakePaymentGateway, FakeTranslator } from "./fakes";
+import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import { createMarketplace, type Marketplace } from "./marketplace";
 import { recoveryStaleRule } from "./recovery";
 import {
@@ -99,6 +102,37 @@ export function getServerWarrantyClaims(): WarrantyClaims {
     });
   }
   return warrantyClaimsSingleton;
+}
+
+let disputeStoreSingleton: DisputeStore | undefined;
+
+/**
+ * DisputeStore 的服务端单例（#423）：Postgres 适配器，与 Repository 共享
+ * getServerPool 的同一个连接池；懒加载写法同 getServerWarrantyClaimStore。
+ */
+function getServerDisputeStore(): DisputeStore {
+  if (disputeStoreSingleton === undefined) {
+    disputeStoreSingleton = new PostgresDisputeStore(getServerPool());
+  }
+  return disputeStoreSingleton;
+}
+
+let disputesSingleton: Disputes | undefined;
+
+/**
+ * 服务端的 Disputes 单例（#423）：命令层接入（commandsFor）在 #424，
+ * 到时从这里拿。与 getServerWarrantyClaims 共享时钟、Repository 和
+ * store，同样懒加载。
+ */
+export function getServerDisputes(): Disputes {
+  if (disputesSingleton === undefined) {
+    disputesSingleton = createDisputes({
+      clock: serverClock,
+      repo: getServerRepository(),
+      store: getServerDisputeStore(),
+    });
+  }
+  return disputesSingleton;
 }
 
 /**

@@ -14,7 +14,7 @@ import {
 import type { NewLedgerEntry } from "../core/ledger";
 import { isPlausibleId } from "../core/ids";
 import * as schema from "./schema";
-import { isUniqueViolationOn } from "./postgres-repository";
+import { isUniqueViolationOn, ledgerValues } from "./postgres-repository";
 
 /**
  * WarrantyClaimStore 的 PostgreSQL 适配器（ADR 0005：Drizzle 只出现在
@@ -65,22 +65,6 @@ function columnsOf(update: WarrantyClaimUpdate) {
     columns.closedAt = update.closedAt;
   }
   return columns;
-}
-
-/**
- * ledger_entries 的列映射：私有复制自 postgres-repository.ts 的
- * ledgerValues（那边不是导出的，也不为本票扩大它的可见性）。
- */
-function ledgerValues(entry: NewLedgerEntry) {
-  return {
-    id: crypto.randomUUID(),
-    at: entry.at,
-    fromAccount: entry.from,
-    toAccount: entry.to,
-    amount: entry.amount,
-    jobId: entry.jobId ?? null,
-    memo: entry.memo,
-  };
 }
 
 export class PostgresWarrantyClaimStore implements WarrantyClaimStore {

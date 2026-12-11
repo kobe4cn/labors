@@ -30,6 +30,9 @@ import { createOrganizations } from "../core/organization";
 import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
+import { PostgresDisputeStore } from "./postgres-dispute-store";
+import { DisputeAlreadyExistsError } from "../core/dispute";
+import { disputeStoreContract } from "../core/dispute-contract";
 import {
   createWarrantyClaims,
   WarrantyClaimAlreadyOpenError,
@@ -1910,6 +1913,78 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
          CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
       );
+    }
+  });
+});
+
+// DisputeStore 的 PostgreSQL 适配器（#423）：契约用例与
+// InMemoryDisputeStore（app/core/dispute.test.ts）同一组，加真实库上的
+// 并发创建——assignment_id 主键是「每个 Assignment 至多一条 Dispute」
+// 并发下的最终防线。命令层接入（commandsFor）在 #424，这里跑通 core +
+// 适配器。
+const DISPUTE_NOW = new Date("2026-12-11T08:00:00.000Z");
+
+describePg("PostgresDisputeStore（#423）", () => {
+  let pool: Pool;
+  let store: PostgresDisputeStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresDisputeStore(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * 契约用例用固定的 assignment id 直接 create（dispute-contract.ts 的
+   * newRecord），先把对应的 Assignment 行备好满足外键；真实流程里
+   * Assignment 一定先于 Dispute 记录存在。
+   */
+  async function seedContractAssignments() {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       VALUES
+         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'disputed', $1),
+         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'disputed', $1)`,
+      [DISPUTE_NOW],
+    );
+  }
+
+  disputeStoreContract("PostgresDisputeStore", async () => ({
+    store,
+    // confirmWithEntries 写下的账：用共享同一 pool 的仓库读。
+    ledger: () => new PostgresRepository(pool).listLedgerEntries(),
+    reset: seedContractAssignments,
+  }));
+
+  it("并发两次 create（两个连接）：主键只放一条过，另一条转成业务错误", async () => {
+    await seedContractAssignments();
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresDisputeStore(poolB);
+      const record = {
+        assignmentId: "assignment-1",
+        jobId: "job-1",
+        photoRefs: [],
+      };
+      const results = await Promise.allSettled([
+        store.create(record),
+        storeB.create(record),
+      ]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const failure = results.find((r) => r.status === "rejected");
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(DisputeAlreadyExistsError);
+      expect((await store.get("assignment-1"))?.jobId).toBe("job-1");
+    } finally {
+      await poolB.end();
     }
   });
 });

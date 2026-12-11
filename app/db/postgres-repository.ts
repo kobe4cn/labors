@@ -229,8 +229,12 @@ function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
   return entry;
 }
 
-/** appendLedgerEntry 与 transitionAssignmentWithEntry 共用的列映射。 */
-function ledgerValues(entry: NewLedgerEntry) {
+/**
+ * ledger_entries 的列映射：appendLedgerEntry、transitionAssignmentWithEntry
+ * 与本目录下各 Store 适配器的「条件更新 + 记账」事务共用（#423 起导出，
+ * 不再在各适配器里各抄一份）。
+ */
+export function ledgerValues(entry: NewLedgerEntry) {
   return {
     id: crypto.randomUUID(),
     at: entry.at,

@@ -1,13 +1,27 @@
 import { describe, expect, it } from "vitest";
 
 import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
-import { balances, type LedgerEntry } from "./ledger";
 import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  FakeTranslator,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "./fakes";
+import { balances, type LedgerEntry } from "./ledger";
+import { createMarketplace } from "./marketplace";
+import {
+  createDisputes,
+  DisputeStateError,
   DisputeVerdictError,
   disputeSettlementEntries,
+  InMemoryDisputeStore,
   parseWorkerBps,
 } from "./dispute";
 import type { Assignment, Job } from "./ports";
+import { disputeStoreContract } from "./dispute-contract";
 
 describe("parseWorkerBps", () => {
   it("放行 1–9999 的整数", () => {
@@ -274,5 +288,265 @@ describe("disputeSettlementEntries", () => {
       expect(after.get("FEE")).toBe(600);
       expect(after.get("SECURED:job-1")).toBe(0);
     }
+  });
+});
+
+disputeStoreContract("InMemoryDisputeStore", async () => {
+  // 每条用例新建一对 store / repo：make 本身就是 reset，无需额外清理
+  const repo = new InMemoryRepository();
+  return {
+    store: new InMemoryDisputeStore(repo),
+    ledger: () => repo.listLedgerEntries(),
+    reset: async () => {},
+  };
+});
+
+describe("Disputes 门面（createDisputes，#423）", () => {
+  const T0 = new Date("2026-12-11T08:00:00.000Z");
+  /** 发布后的账本条数（Secured Amount + Service Fee 两笔），此后到裁决前不再有账。 */
+  const LEDGER_AFTER_PUBLISH = 2;
+
+  function assertDefined<T>(value: T | undefined): asserts value is T {
+    if (value === undefined) {
+      throw new Error("value is undefined");
+    }
+  }
+
+  async function setup() {
+    const clock = new FakeClock(T0);
+    const repo = new InMemoryRepository();
+    const store = new InMemoryDisputeStore(repo);
+    const marketplace = createMarketplace({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      translator: new FakeTranslator(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+    });
+    const disputes = createDisputes({ clock, repo, store });
+    return { clock, repo, store, marketplace, disputes };
+  }
+
+  interface Ctx extends Awaited<ReturnType<typeof setup>> {
+    job: Job;
+    assignment: Assignment;
+    assignmentId: string;
+  }
+
+  /** setup 后把一个 Job 推进到第一次打回（status = rejected）。 */
+  async function rejectedCtx(): Promise<Ctx> {
+    const ctx = await setup();
+    const job = await ctx.marketplace.publishJob({
+      requesterId: "r1",
+      title: "Steam-clean lounge carpet",
+      description: { text: "Lounge carpet 25 m².", lang: "en" },
+      price: 10_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-11T10:00:00.000Z"),
+        end: new Date("2026-12-11T14:00:00.000Z"),
+      },
+    });
+    const grabbed = await ctx.marketplace.grab("w1", job.id);
+    await ctx.marketplace.checkIn("w1", grabbed.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    await ctx.marketplace.submitCompletionEvidence("w1", grabbed.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Carpet cleaned.", lang: "en" },
+    });
+    const rejected = await ctx.marketplace.reject("r1", grabbed.id, {
+      reason: { text: "Stain is still there.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    return { ...ctx, job, assignment: rejected, assignmentId: rejected.id };
+  }
+
+  /** rejectedCtx 再 raiseDispute（status = disputed）：裁决用例的公共起点。 */
+  async function disputedCtx(): Promise<Ctx> {
+    const ctx = await rejectedCtx();
+    ctx.clock.advance(60_000);
+    const disputed = await ctx.marketplace.raiseDispute("w1", ctx.assignmentId);
+    return { ...ctx, assignment: disputed, assignmentId: disputed.id };
+  }
+
+  it("ensure 惰性新建 Dispute 记录，重复 ensure 返回同一条", async () => {
+    const { disputes, job, assignmentId } = await disputedCtx();
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+
+    const record = await disputes.ensure(assignmentId);
+    expect(record).toEqual({ assignmentId, jobId: job.id, photoRefs: [] });
+    expect(await disputes.ensure(assignmentId)).toEqual(record);
+  });
+
+  it("ensure 不存在的 Assignment 抛 DisputeStateError", async () => {
+    const { disputes } = await setup();
+    await expect(disputes.ensure("missing-assignment")).rejects.toThrow(
+      DisputeStateError,
+    );
+  });
+
+  it.each([
+    { kind: "payWorker" as const, worker: 10_000, requester: 0 },
+    { kind: "refundRequester" as const, worker: 0, requester: 10_000 },
+    { kind: "split" as const, workerBps: 7_000, worker: 7_000, requester: 3_000 },
+  ])(
+    "资金类裁决（$kind）：提交后账本不变，财务确认后写一组分录并留痕（验收标准 2）",
+    async ({ kind, workerBps, worker, requester }) => {
+      const ctx = await disputedCtx();
+      const { disputes, clock, repo, job, assignment } = ctx;
+
+      clock.advance(60_000);
+      const submitted = await disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+        kind,
+        workerBps,
+      });
+
+      // 提交留痕：只有裁决与提交三件套，确认与结案都还没有
+      expect(submitted.verdictKind).toBe(kind);
+      expect(submitted.submittedBy).toBe("operator-1");
+      expect(submitted.submittedAt).toEqual(clock.now());
+      expect(submitted.confirmedBy).toBeUndefined();
+      expect(submitted.confirmedAt).toBeUndefined();
+      expect(submitted.resolvedAt).toBeUndefined();
+      if (workerBps !== undefined) {
+        expect(submitted.workerBps).toBe(workerBps);
+      }
+
+      // 财务确认前：账本没有任何变化
+      let entries = await repo.listLedgerEntries();
+      expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH);
+      const before = balances(entries);
+
+      clock.advance(60_000);
+      const confirmed = await disputes.confirmVerdict("operator-finance", ctx.assignmentId);
+      expect(confirmed.confirmedBy).toBe("operator-finance");
+      expect(confirmed.confirmedAt).toEqual(clock.now());
+      expect(confirmed.resolvedAt).toEqual(clock.now());
+
+      // 确认后的账：恰好 disputeSettlementEntries 的一组分录（复用 #422 的纯函数）
+      entries = await repo.listLedgerEntries();
+      const expected = disputeSettlementEntries({
+        kind,
+        workerBps,
+        job,
+        assignment,
+        at: clock.now(),
+      }).map((e) =>
+        expect.objectContaining({
+          at: e.at,
+          from: e.from,
+          to: e.to,
+          amount: e.amount,
+          jobId: e.jobId,
+          memo: e.memo,
+        }),
+      );
+      expect(entries.slice(LEDGER_AFTER_PUBLISH)).toEqual(expected);
+
+      // 余额：SECURED 清零、FEE 不动（ADR 0004 边界 1），双方按裁决分得
+      const after = balances(entries);
+      expect(after.get(`SECURED:${job.id}`)).toBe(0);
+      expect(after.get("FEE")).toBe(before.get("FEE"));
+      expect(after.get("PAYABLE:w1") ?? 0).toBe(
+        (before.get("PAYABLE:w1") ?? 0) + worker,
+      );
+      expect(after.get("REQUESTER:r1") ?? 0).toBe(
+        (before.get("REQUESTER:r1") ?? 0) + requester,
+      );
+
+      // #22 人工决定：确认后 Assignment 仍停在 disputed、不写 acceptedAt
+      const stored = await repo.getAssignment(ctx.assignmentId);
+      assertDefined(stored);
+      expect(stored.status).toBe("disputed");
+      expect(stored.acceptedAt).toBeUndefined();
+    },
+  );
+
+  it("裁决终局：已提交不能再提交（换一种裁决也不行），已确认不能再确认，账本不变（验收标准 3）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+
+    await disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker" as const,
+    });
+    const afterSubmit = await repo.listLedgerEntries();
+    await expect(
+      disputes.submitMoneyVerdict("operator-2", ctx.assignmentId, {
+        kind: "refundRequester" as const,
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await repo.listLedgerEntries()).toEqual(afterSubmit);
+
+    await disputes.confirmVerdict("operator-finance", ctx.assignmentId);
+    const afterConfirm = await repo.listLedgerEntries();
+    await expect(
+      disputes.confirmVerdict("operator-finance", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    // 账本只多一组分录，原裁决也没被换掉
+    expect(await repo.listLedgerEntries()).toEqual(afterConfirm);
+    expect(afterConfirm).toHaveLength(afterSubmit.length + 1);
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.verdictKind).toBe("payWorker");
+    expect(record.confirmedBy).toBe("operator-finance");
+  });
+
+  it("没有 Dispute 记录就确认：抛 DisputeStateError，不记账", async () => {
+    const { disputes, repo, assignmentId } = await disputedCtx();
+    await expect(
+      disputes.confirmVerdict("operator-finance", assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Assignment 不是 disputed（rejected）时提交资金类裁决：抛 DisputeStateError，不留记录、不记账（验收标准 3）", async () => {
+    const { disputes, repo, assignmentId } = await rejectedCtx();
+    await expect(
+      disputes.submitMoneyVerdict("operator-1", assignmentId, {
+        kind: "payWorker" as const,
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("split 缺 workerBps 或非法：抛 DisputeVerdictError，校验先于建记录（不留任何写入）", async () => {
+    const { disputes, repo, assignmentId } = await disputedCtx();
+    for (const bad of [undefined, 0, 1.5]) {
+      await expect(
+        disputes.submitMoneyVerdict("operator-1", assignmentId, {
+          kind: "split",
+          workerBps: bad,
+        }),
+      ).rejects.toThrow(DisputeVerdictError);
+    }
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("确认时写账失败：确认留痕整体回滚，重试可从原状态重做", async () => {
+    const { disputes, repo, assignmentId } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "split" as const,
+      workerBps: 7_000,
+    });
+
+    repo.failNextLedgerAppend();
+    await expect(
+      disputes.confirmVerdict("operator-finance", assignmentId),
+    ).rejects.toThrow();
+    const rolled = await disputes.get(assignmentId);
+    assertDefined(rolled);
+    expect(rolled.confirmedBy).toBeUndefined();
+    expect(rolled.confirmedAt).toBeUndefined();
+    expect(rolled.resolvedAt).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    const retried = await disputes.confirmVerdict("operator-finance", assignmentId);
+    expect(retried.confirmedBy).toBe("operator-finance");
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH + 2);
   });
 });

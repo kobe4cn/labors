@@ -1,11 +1,22 @@
 import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
-import type { Assignment, Job } from "./ports";
+import type {
+  Assignment,
+  Clock,
+  Job,
+  LocalizedText,
+  Repository,
+} from "./ports";
 
 /**
- * Dispute 裁决（#22，GLOSSARY「Dispute」）对账本影响的纯函数：
- * 只算要写的账本分录，不落库、不接命令；落库的票另开。
+ * Dispute 裁决（#22，GLOSSARY「Dispute」）对账本影响的纯函数，以及
+ * Dispute 记录的存储端口与内存实现（#423）：裁决分两步、两步都留痕——
+ * 先「提交」，涉及资金的裁决由财务「确认」后才写账本（ADR 0006：账本
+ * 归财务）。命令接入（commandsFor）与页面在 #424 起，本票只有 core 与
+ * 存储。#22 人工决定：Dispute 单独建表不往 assignments 加列；资金类
+ * 裁决确认后 Assignment 仍停在 disputed、不写 acceptedAt，结案由
+ * resolvedAt 表示；待确认的裁决不能修改或驳回。
  *
  * 拆分基数 = workerPayableOnAcceptance(Job 价格 + 已批准 Variation)，
  * 不含 Service Fee。注意：已批准 Variation 目前还没有记入 SECURED 的
@@ -130,4 +141,358 @@ export function disputeSettlementEntries(
       throw new DisputeVerdictError(`unknown verdict kind: ${String(kind)}`);
   }
   return entries;
+}
+
+/** 一条 Dispute 记录（#423，GLOSSARY「Dispute」）：每个 Assignment 至多一条，以 assignmentId 为主键。 */
+export interface DisputeRecord {
+  assignmentId: string;
+  jobId: string;
+  /** 发起人（可空：ensure 惰性建出的空记录还没有发起人，填写命令在后续票）。 */
+  raisedBy?: string;
+  /** Requester 的说明（原文 + 原文语言）；填写命令在后续票。 */
+  statement?: LocalizedText;
+  /** 说明所附照片的 refs；填写命令在后续票。 */
+  photoRefs: string[];
+  /** Rework 指令的下达人与时刻；下达命令在后续票。 */
+  reworkOrderedBy?: string;
+  reworkOrderedAt?: Date;
+  /** 已提交的裁决（#22 人工决定 2A：general 和 finance 都能提交）；未提交时 undefined。 */
+  verdictKind?: DisputeVerdictKind;
+  /** 拆分比例（基点）；只有 verdictKind === "split" 时有值。 */
+  workerBps?: number;
+  submittedBy?: string;
+  submittedAt?: Date;
+  /** 财务确认（#22 人工决定 2A：只有 finance 能确认）；未确认时 undefined。 */
+  confirmedBy?: string;
+  confirmedAt?: Date;
+  /** 结案时刻：资金类裁决 = 财务确认时刻（Assignment 仍停在 disputed）。 */
+  resolvedAt?: Date;
+}
+
+/** 已提交、待财务确认的裁决：一次写入 verdict_kind 与提交留痕。 */
+export interface DisputeVerdictSubmission {
+  verdictKind: DisputeVerdictKind;
+  /** 拆分比例（基点）；只有 verdictKind === "split" 时提供。 */
+  workerBps?: number;
+  submittedBy: string;
+  submittedAt: Date;
+}
+
+/** 财务确认的留痕：confirmedAt 与 resolvedAt 同一时刻（确认即结案）。 */
+export interface DisputeVerdictConfirmation {
+  confirmedBy: string;
+  confirmedAt: Date;
+  resolvedAt: Date;
+}
+
+/** 同一 Assignment 已有 Dispute 记录：每个 Assignment 至多一条（GLOSSARY）。 */
+export class DisputeAlreadyExistsError extends Error {
+  constructor(assignmentId: string) {
+    super(`assignment ${assignmentId} already has a dispute record`);
+    this.name = "DisputeAlreadyExistsError";
+  }
+}
+
+/** Dispute 记录当前状态不允许这次操作（含裁决终局、Assignment 不是 disputed）。 */
+export class DisputeStateError extends Error {
+  constructor(assignmentId: string, reason: string) {
+    super(`dispute on assignment ${assignmentId} does not allow this operation: ${reason}`);
+    this.name = "DisputeStateError";
+  }
+}
+
+/**
+ * Dispute 记录存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。
+ * 两个条件更新只比「裁决提交 / 确认」的单向状态位：verdict_kind 一旦
+ * 写入不再清空、confirmed_at 一旦写入不再清空，同一状态不会出现两次，
+ * 只比状态值就足以防并发覆盖（同 WarrantyClaimUpdate 的理由，不需要
+ * Assignment 那样的辅助计数）。
+ */
+export interface DisputeStore {
+  get(assignmentId: string): Promise<DisputeRecord | undefined>;
+  /** 新建记录；同一 Assignment 已有记录时抛 DisputeAlreadyExistsError（并发下由唯一约束保证）。 */
+  create(record: DisputeRecord): Promise<DisputeRecord>;
+  /** 全部记录，按插入顺序返回。 */
+  listAll(): Promise<DisputeRecord[]>;
+  /**
+   * 提交裁决：只有该 Assignment 的记录 verdict_kind 还是空时才写入
+   * submission 并返回新值；已提交过（终局）或记录不存在时返回 undefined。
+   */
+  submitVerdict(
+    assignmentId: string,
+    submission: DisputeVerdictSubmission,
+  ): Promise<DisputeRecord | undefined>;
+  /**
+   * 财务确认 + 追加分录是一个原子操作：只有记录已提交
+   *（submitted_at 非空）且未确认（confirmed_at 为空）时才写 confirm 并
+   * 逐条插入 entries、返回新值；前置不满足或记录不存在时返回
+   * undefined，什么都不写。确认留痕与账本分录必须在同一次写入里完成
+   * （安全与部署约定），PostgreSQL 侧由同一个数据库事务保证。
+   */
+  confirmWithEntries(
+    assignmentId: string,
+    confirm: DisputeVerdictConfirmation,
+    entries: readonly NewLedgerEntry[],
+  ): Promise<DisputeRecord | undefined>;
+}
+
+/**
+ * 内存 DisputeStore：存取都返回副本，保存顺序即列表顺序。
+ * confirmWithEntries 需要记账能力：构造时传仓库才可用，不传时调用
+ * 直接抛错（写法同 InMemoryWarrantyClaimStore）。
+ */
+export class InMemoryDisputeStore implements DisputeStore {
+  private readonly records: DisputeRecord[] = [];
+  private readonly ledger?: Pick<Repository, "appendLedgerEntry">;
+
+  constructor(ledger?: Pick<Repository, "appendLedgerEntry">) {
+    this.ledger = ledger;
+  }
+
+  /** 同步查找：前置检查与写入之间不经过 await，没有交错点。 */
+  private find(assignmentId: string): DisputeRecord | undefined {
+    return this.records.find((record) => record.assignmentId === assignmentId);
+  }
+
+  async create(record: DisputeRecord): Promise<DisputeRecord> {
+    if (this.find(record.assignmentId) !== undefined) {
+      throw new DisputeAlreadyExistsError(record.assignmentId);
+    }
+    const saved = copyDisputeRecord(record);
+    this.records.push(saved);
+    return copyDisputeRecord(saved);
+  }
+
+  async get(assignmentId: string): Promise<DisputeRecord | undefined> {
+    const found = this.find(assignmentId);
+    return found === undefined ? undefined : copyDisputeRecord(found);
+  }
+
+  async listAll(): Promise<DisputeRecord[]> {
+    return this.records.map(copyDisputeRecord);
+  }
+
+  async submitVerdict(
+    assignmentId: string,
+    submission: DisputeVerdictSubmission,
+  ): Promise<DisputeRecord | undefined> {
+    const found = this.find(assignmentId);
+    if (found === undefined || found.verdictKind !== undefined) {
+      return undefined;
+    }
+    found.verdictKind = submission.verdictKind;
+    if (submission.workerBps !== undefined) {
+      found.workerBps = submission.workerBps;
+    }
+    found.submittedBy = submission.submittedBy;
+    found.submittedAt = new Date(submission.submittedAt);
+    return copyDisputeRecord(found);
+  }
+
+  async confirmWithEntries(
+    assignmentId: string,
+    confirm: DisputeVerdictConfirmation,
+    entries: readonly NewLedgerEntry[],
+  ): Promise<DisputeRecord | undefined> {
+    if (this.ledger === undefined) {
+      throw new Error(
+        "confirmWithEntries requires a ledger repository in the constructor",
+      );
+    }
+    const found = this.find(assignmentId);
+    if (
+      found === undefined ||
+      found.submittedAt === undefined ||
+      found.confirmedAt !== undefined
+    ) {
+      return undefined;
+    }
+    // 对应 PG 适配器的同一事务：写账失败时把三列改回原值再抛
+    const previous = {
+      confirmedBy: found.confirmedBy,
+      confirmedAt: found.confirmedAt,
+      resolvedAt: found.resolvedAt,
+    };
+    found.confirmedBy = confirm.confirmedBy;
+    found.confirmedAt = new Date(confirm.confirmedAt);
+    found.resolvedAt = new Date(confirm.resolvedAt);
+    try {
+      for (const entry of entries) {
+        await this.ledger.appendLedgerEntry(entry);
+      }
+    } catch (error) {
+      found.confirmedBy = previous.confirmedBy;
+      found.confirmedAt = previous.confirmedAt;
+      found.resolvedAt = previous.resolvedAt;
+      throw error;
+    }
+    return copyDisputeRecord(found);
+  }
+}
+
+/** 深拷贝一条记录：时间换成新 Date、statement 与 photoRefs 复制，调用方改副本不影响存储。 */
+function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
+  return {
+    ...record,
+    ...(record.statement === undefined
+      ? {}
+      : { statement: { ...record.statement } }),
+    photoRefs: [...record.photoRefs],
+    ...(record.reworkOrderedAt === undefined
+      ? {}
+      : { reworkOrderedAt: new Date(record.reworkOrderedAt) }),
+    ...(record.submittedAt === undefined
+      ? {}
+      : { submittedAt: new Date(record.submittedAt) }),
+    ...(record.confirmedAt === undefined
+      ? {}
+      : { confirmedAt: new Date(record.confirmedAt) }),
+    ...(record.resolvedAt === undefined
+      ? {}
+      : { resolvedAt: new Date(record.resolvedAt) }),
+  };
+}
+
+export interface DisputesDeps {
+  clock: Clock;
+  /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）。 */
+  repo: Pick<Repository, "getAssignment" | "getJob">;
+  store: DisputeStore;
+}
+
+/**
+ * Dispute 门面（#423）：core 层只记录操作人 id——general 和 finance 都能
+ * 提交、只有 finance 能确认的权限判断在 #424 的命令层（#22 人工决定
+ * 2A：同一人两步都可以做，两步都留痕）。
+ */
+export interface Disputes {
+  /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
+  get(assignmentId: string): Promise<DisputeRecord | undefined>;
+  /** 没有记录就惰性新建（说明 / 照片 / Rework 指令的填写命令在后续票）。 */
+  ensure(assignmentId: string): Promise<DisputeRecord>;
+  /** Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。 */
+  submitMoneyVerdict(
+    operatorId: string,
+    assignmentId: string,
+    verdict: { kind: MoneyVerdictKind; workerBps?: unknown },
+  ): Promise<DisputeRecord>;
+  /**
+   * 财务确认已提交的资金类裁决：以 clock.now() 为 at 算出
+   * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
+   * confirmedAt / resolvedAt）在存储的同一事务里落库。Assignment 保持
+   * disputed、不写 acceptedAt（#22 人工决定）。
+   */
+  confirmVerdict(
+    financeOperatorId: string,
+    assignmentId: string,
+  ): Promise<DisputeRecord>;
+}
+
+export function createDisputes(deps: DisputesDeps): Disputes {
+  const { clock, repo, store } = deps;
+
+  return {
+    get(assignmentId) {
+      return store.get(assignmentId);
+    },
+
+    async ensure(assignmentId) {
+      const existing = await store.get(assignmentId);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      try {
+        return await store.create({
+          assignmentId,
+          jobId: assignment.jobId,
+          photoRefs: [],
+        });
+      } catch (error) {
+        // 并发 ensure：另一个调用刚建了同一条记录，读回来用
+        if (error instanceof DisputeAlreadyExistsError) {
+          const raced = await store.get(assignmentId);
+          if (raced !== undefined) {
+            return raced;
+          }
+        }
+        throw error;
+      }
+    },
+
+    async submitMoneyVerdict(operatorId, assignmentId, verdict) {
+      // 校验全部完成（纯函数）后才碰存储：被挡下时不留任何写入
+      const workerBps =
+        verdict.kind === "split" ? parseWorkerBps(verdict.workerBps) : undefined;
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
+      await this.ensure(assignmentId);
+      const next = await store.submitVerdict(assignmentId, {
+        verdictKind: verdict.kind,
+        workerBps,
+        submittedBy: operatorId,
+        submittedAt: clock.now(),
+      });
+      if (next === undefined) {
+        // 已提交过（终局），含并发下同时提交
+        throw new DisputeStateError(
+          assignmentId,
+          "a verdict has already been submitted",
+        );
+      }
+      return next;
+    },
+
+    async confirmVerdict(financeOperatorId, assignmentId) {
+      const record = await store.get(assignmentId);
+      if (record === undefined) {
+        throw new DisputeStateError(assignmentId, "no dispute record");
+      }
+      // 本票只有资金类裁决走确认；Rework 裁决的提交与结案在后续票
+      if (record.verdictKind === undefined || record.verdictKind === "rework") {
+        throw new DisputeStateError(
+          assignmentId,
+          "no money verdict pending confirmation",
+        );
+      }
+      const job = await repo.getJob(record.jobId);
+      const assignment = await repo.getAssignment(assignmentId);
+      // 外键下不该发生；读不到按 fail-closed 拒绝，不用 undefined 算账
+      if (job === undefined || assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "job or assignment not found");
+      }
+      const at = clock.now();
+      const entries = disputeSettlementEntries({
+        kind: record.verdictKind,
+        workerBps: record.workerBps,
+        job,
+        assignment,
+        at,
+      });
+      const next = await store.confirmWithEntries(
+        assignmentId,
+        { confirmedBy: financeOperatorId, confirmedAt: at, resolvedAt: at },
+        entries,
+      );
+      if (next === undefined) {
+        // 已确认过（终局）或还没提交，含并发下同时确认
+        throw new DisputeStateError(
+          assignmentId,
+          "verdict is not pending confirmation",
+        );
+      }
+      return next;
+    },
+  };
 }
