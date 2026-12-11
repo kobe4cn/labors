@@ -126,6 +126,26 @@ const zhTW: Record<keyof typeof enOperator, string> = {
   "operator.credentials.error.notFound": "這條申請已經不存在。",
   "operator.evidence.pickup-delivery": "取貨 + 送到照片",
   "operator.evidence.before-after": "前後對比照片",
+  // Tier 規則頁（#603，Rating、Tier 與 Grab 限制 6a/11）：表單解析在
+  // app/operator/tier-form.ts，頁面與路由在後一張子票，這裡只加文案；
+  // navLink 給 #485（Operator 外殼導覽）用。
+  "operator.tiers.metaTitle": "Tier 規則 · Labors",
+  "operator.tiers.title": "Tier 規則",
+  "operator.tiers.description":
+    "設定四個 Worker 檔位各自的晉升條件與同時進行 Assignment 上限。",
+  "operator.tiers.navLink": "Tier 規則",
+  "operator.tiers.tier.newcomer": "新人",
+  "operator.tiers.tier.skilled": "熟練",
+  "operator.tiers.tier.senior": "資深",
+  "operator.tiers.tier.certified": "認證",
+  "operator.tiers.column.minCompletedJobs": "最少完成單數",
+  "operator.tiers.column.minAverageRating": "最低平均分",
+  "operator.tiers.column.requiresCredential": "是否要求 Credential",
+  "operator.tiers.column.maxConcurrentAssignments": "同時進行 Assignment 上限",
+  "operator.tiers.field.minAverageRatingHelp": "留空表示該檔不看平均分。",
+  "operator.tiers.error.invalid": "輸入不正確。",
+  "operator.tiers.error.outOfRange": "超出允許的範圍。",
+  "operator.tiers.error.notMonotonic": "高一檔的門檻不能低於低一檔。",
   // 打款頁 1/3（#374）：統計卡、歷史表格與財務門禁；批次抽屜在後續子票。
   // 2/3（#375）加執行按鈕、確認彈窗與閘道未接入提示。
   "operator.payouts.metaTitle": "打款與對帳 · Labors",

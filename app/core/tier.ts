@@ -154,8 +154,11 @@ export function validateTierRules(input: unknown): TierRule[] {
   return sorted;
 }
 
-/** PG integer 列是 int32，超出写库会报错（Fake 不会），两边都在这里拦。 */
-const PG_INT_MAX = 2147483647;
+/**
+ * PG integer 列是 int32，超出写库会报错（Fake 不会），两边都在这里拦。
+ * 表单解析（app/operator/tier-form.ts）共用同一个上限，错误落在具体字段。
+ */
+export const PG_INT_MAX = 2147483647;
 
 function isNonNegativeInteger(value: unknown): value is number {
   return (
