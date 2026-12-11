@@ -4,35 +4,11 @@
 //（Requester 和 Operator 可见），false 完全不渲染文字层（Worker 自己的
 // 照片，不向 Worker 提示「这单没带定位」）。组件只负责展示，挂到具体
 // 页面归 #49。定位是隐私数据：水印与坐标不写 console、不进日志。
-// 时间按界面语言在新西兰时区（Pacific/Auckland）格式化，格式照
-// app/i18n/datetime.ts 的约定（那边常量未导出，这里自带一份）。
+// 时间按界面语言在新西兰时区（Pacific/Auckland）格式化，直接用
+// app/i18n/datetime.ts 的 formatDateTime，与全站展示同一份规则。
 import type { GeoFix } from "../core/ports";
 import { t, type Lang } from "../i18n";
-
-const TIME_ZONE = "Pacific/Auckland";
-
-function localeOf(lang: Lang): string {
-  return lang === "en" ? "en-NZ" : "zh-CN";
-}
-
-/** 采集时间的本地展示：日期 + 逗号/空格 + 时间（中文 24 小时制补零）。 */
-function formatCapturedAt(capturedAt: Date, lang: Lang): string {
-  const locale = localeOf(lang);
-  const dateFormat = new Intl.DateTimeFormat(locale, {
-    timeZone: TIME_ZONE,
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
-  const timeFormat = new Intl.DateTimeFormat(locale, {
-    timeZone: TIME_ZONE,
-    // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
-    hour: lang === "zh-CN" ? "2-digit" : "numeric",
-    minute: "2-digit",
-  });
-  const listSeparator = lang === "zh-CN" ? " " : ", ";
-  return `${dateFormat.format(capturedAt)}${listSeparator}${timeFormat.format(capturedAt)}`;
-}
+import { formatDateTime } from "../i18n/datetime";
 
 /**
  * 水印文字：有定位时「采集时间 · 纬度, 经度 ±精度 m」——坐标固定
@@ -46,7 +22,7 @@ export function watermarkText(
   if (location === undefined) {
     return t(lang, "common.watermark.noLocation");
   }
-  return `${formatCapturedAt(location.capturedAt, lang)} · ${location.lat.toFixed(4)}, ${location.lng.toFixed(4)} ±${location.accuracyM} m`;
+  return `${formatDateTime(location.capturedAt, lang)} · ${location.lat.toFixed(4)}, ${location.lng.toFixed(4)} ±${location.accuracyM} m`;
 }
 
 /**

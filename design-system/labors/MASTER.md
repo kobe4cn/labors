@@ -54,7 +54,7 @@
 
 - 界面文案全部走字典（`app/i18n/<lang>/<page>.ts`），包括标点（中文全角、英文半角）。领域术语按统一译名表（见 #39 的 decided 评论）。
 - 用户内容（Job 描述、完工说明、聊天、Variation 说明）显示为当前语言的译文，旁边固定有「查看原文 / View original」切换，标注原文语言。翻译未完成时显示原文并标「翻译中」。
-- 金额 `formatNzd`（en → en-NZ，zh-CN → zh-CN 格式，币种始终 NZD）；日期时间用 `Intl.DateTimeFormat`，时区显示为新西兰本地时间。
+- 金额 `formatNzd`（en → en-NZ，zh-CN → zh-CN 格式，zh-TW → zh-TW 格式，币种始终 NZD）；日期时间用 `Intl.DateTimeFormat`，时区显示为新西兰本地时间；中文两种语言都用 24 小时制补零。
 - 语言切换：Worker 在「我的」页和顶栏；Requester 和 Operator 在顶栏右侧用户菜单。
 
 ## 6. 应用外壳
