@@ -75,21 +75,33 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 /** action 的错误码：组件按它映射提示文案（operator.payouts.error.*）。 */
-export type PayoutActionError =
-  | "paymentsUnavailable"
-  | "nothingToPay"
-  | "payoutFailed";
-
-const PAYOUT_ACTION_ERRORS: ReadonlySet<string> = new Set([
+const PAYOUT_ACTION_ERRORS = [
   "paymentsUnavailable",
   "nothingToPay",
   "payoutFailed",
-]);
+] as const;
 
-/** loader 数据过了 JSON 序列化，actionData.error 只能当 string 读：
- *  字典外的值（正常不会出现）回落到无提示，不让页面 500。 */
+export type PayoutActionError = (typeof PAYOUT_ACTION_ERRORS)[number];
+
+/** action 数据过了序列化，error 只能当 string 读：字典外的值（正常不会
+ *  出现）回落到无提示，不让页面 500。 */
 function isPayoutActionError(value: unknown): value is PayoutActionError {
-  return typeof value === "string" && PAYOUT_ACTION_ERRORS.has(value);
+  return (
+    typeof value === "string" &&
+    (PAYOUT_ACTION_ERRORS as readonly string[]).includes(value)
+  );
+}
+
+/** 取 fetcher.data 里的错误码：先确认是对象再取键，历史上 action 返回过
+ *  裸 Response，直接取属性会把页面变成 500（#226）。 */
+function payoutErrorCode(actionData: unknown): PayoutActionError | undefined {
+  if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  if (!("error" in actionData) || !isPayoutActionError(actionData.error)) {
+    return undefined;
+  }
+  return actionData.error;
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -137,15 +149,8 @@ export default function OperatorPayoutsPage() {
   // 防重复提交靠这一处状态，不在弹窗里另做。
   const submitting = fetcher.state !== "idle";
 
-  // action 只返回 data(null)（成功）或错误码；先确认是对象再取键，历史
-  // 上 action 返回过裸 Response，直接取属性会把页面变成 500（#226）。
-  const actionData = fetcher.data;
-  const errorCode: PayoutActionError | undefined =
-    typeof actionData === "object" && actionData !== null && "error" in actionData
-      ? isPayoutActionError(actionData.error)
-        ? actionData.error
-        : undefined
-      : undefined;
+  // action 只返回 data(null)（成功）或错误码。
+  const errorCode = payoutErrorCode(fetcher.data);
 
   const columns: DataTableColumn<PayoutRow>[] = [
     {
