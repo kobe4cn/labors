@@ -1200,17 +1200,15 @@ describe("listOpenJobs / grab", () => {
     const { marketplace, repo } = await setup();
     try {
       await repo.saveTierRules(
-        DEFAULT_TIER_RULES.map((rule) =>
-          rule.tier === "newcomer"
-            ? { ...rule, maxConcurrentAssignments: 1 }
-            : rule.tier === "skilled"
-              ? {
-                  ...rule,
-                  minCompletedJobs: 1,
-                  minAverageRating: null,
-                  maxConcurrentAssignments: 2,
-                }
-              : rule,
+        withNewcomerLimit(1).map((rule) =>
+          rule.tier === "skilled"
+            ? {
+                ...rule,
+                minCompletedJobs: 1,
+                minAverageRating: null,
+                maxConcurrentAssignments: 2,
+              }
+            : rule,
         ),
       );
       // newcomer（上限 1）：第一张能抢
