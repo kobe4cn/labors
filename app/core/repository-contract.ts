@@ -118,8 +118,9 @@ async function claimOrFail(
   repo: Repository,
   jobId: string,
   workerId: string,
+  limits?: { maxConcurrent: number },
 ): Promise<Assignment> {
-  const assignment = await repo.claimJob(jobId, workerId, GRABBED_AT);
+  const assignment = await repo.claimJob(jobId, workerId, GRABBED_AT, limits);
   if (assignment === undefined) {
     throw new Error(`claimJob(${jobId}, ${workerId}) 意外返回 undefined`);
   }
@@ -636,6 +637,160 @@ export function repositoryContract(
       expect((await repo.getJob(succeeded[0].job.id))?.status).toBe("grabbed");
       expect((await repo.getJob(rejected[0].job.id))?.status).toBe("open");
       expect(await repo.listAssignments()).toHaveLength(1);
+    });
+
+    it("claimJob 传 limits：进行中 Assignment 数达到 maxConcurrent 时抛 GrabRejectedError(concurrencyLimit)，Job 仍 open、无新 Assignment；重叠检查优先；accepted 不计数（#482）", async () => {
+      const limits = { maxConcurrent: 2 };
+      // 时段依次首尾相接，互不重叠：[9,10) [10,11) [11,12) [9,11)
+      const first = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const firstClaim = await claimOrFail(repo, first.id, "worker-1", limits);
+      const second = await repo.saveJob(newJobWithWindow(3, 10, 11));
+      await claimOrFail(repo, second.id, "worker-1", limits);
+
+      // 进行中已 2 张，达上限：第 3 张被拦，Job 保持 open、没有新 Assignment
+      const third = await repo.saveJob(newJobWithWindow(5, 11, 12));
+      const rejection = await repo
+        .claimJob(third.id, "worker-1", GRABBED_AT, limits)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("concurrencyLimit");
+      }
+      expect((await repo.getJob(third.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.workerId === "worker-1"),
+      ).toHaveLength(2);
+
+      // 既重叠又超限时先撞重叠检查（两个实现的检查顺序要一致）
+      const overlap = await repo.saveJob(newJobWithWindow(7, 9, 11));
+      const overlapRejection = await repo
+        .claimJob(overlap.id, "worker-1", GRABBED_AT, limits)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(overlapRejection)).toBe(true);
+      if (isGrabRejectedError(overlapRejection)) {
+        expect(overlapRejection.code).toBe("timeWindowOverlap");
+      }
+
+      // first 推进到 accepted 后不计数：同一个上限下第 3 张能抢
+      const accepted: Assignment = {
+        ...firstClaim,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-06T09:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          accepted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(third.id, "worker-1", GRABBED_AT, limits),
+      ).toBeDefined();
+      expect((await repo.getJob(third.id))?.status).toBe("grabbed");
+    });
+
+    it("只剩 1 个名额时同一 Worker 并发 claimJob 两张不重叠单（Promise.all）只成功一张，另一张抛 concurrencyLimit 且 Job 仍 open（#482）", async () => {
+      const limits = { maxConcurrent: 2 };
+      // 已有 1 张进行中（[9,10)），只剩 1 个名额；a、b（[10,11) 与
+      // [11,12)）互不重叠、也不与已有的重叠：并发时哪张先落地不定，
+      // 但另一张必须因名额用完被拒
+      const held = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      await claimOrFail(repo, held.id, "worker-1", limits);
+      const a = await repo.saveJob(newJobWithWindow(3, 10, 11));
+      const b = await repo.saveJob(newJobWithWindow(5, 11, 12));
+      const results = await Promise.all(
+        [a, b].map((job) =>
+          repo
+            .claimJob(job.id, "worker-1", GRABBED_AT, limits)
+            .then(
+              (value) => ({ job, ok: true as const, value }),
+              (error: unknown) => ({ job, ok: false as const, error }),
+            ),
+        ),
+      );
+
+      const succeeded = results.filter((r) => r.ok);
+      const rejected = results.filter((r) => !r.ok);
+      expect(succeeded).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+      if (isGrabRejectedError(rejected[0].error)) {
+        expect(rejected[0].error.code).toBe("concurrencyLimit");
+      }
+      expect((await repo.getJob(succeeded[0].job.id))?.status).toBe("grabbed");
+      expect((await repo.getJob(rejected[0].job.id))?.status).toBe("open");
+      // 已有的 1 张 + 成功的那张
+      expect(await repo.listAssignments()).toHaveLength(2);
+    });
+
+    it("claimJob 的 limits 计数：rejected 计入、disputed 不计入、别的 Worker 的进行中单不占本人名额（#482）", async () => {
+      const limits = { maxConcurrent: 2 };
+      const expectConcurrencyLimit = async (jobId: string) => {
+        const error = await repo
+          .claimJob(jobId, "worker-1", GRABBED_AT, limits)
+          .then(
+            (value) => {
+              throw new Error(`claimJob 意外成功：${value?.id}`);
+            },
+            (e: unknown) => e,
+          );
+        expect(isGrabRejectedError(error)).toBe(true);
+        if (isGrabRejectedError(error)) {
+          expect(error.code).toBe("concurrencyLimit");
+        }
+        expect((await repo.getJob(jobId))?.status).toBe("open");
+      };
+      // worker-2 占着 2 张进行中，不影响 worker-1 的名额
+      for (const [n, start] of [
+        [11, 9],
+        [13, 10],
+      ]) {
+        const other = await repo.saveJob(newJobWithWindow(n, start, start + 1));
+        await claimOrFail(repo, other.id, "worker-2", limits);
+      }
+      // 时段互不重叠：[9,10) [10,11) [11,12)
+      const first = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const firstClaim = await claimOrFail(repo, first.id, "worker-1", limits);
+      const second = await repo.saveJob(newJobWithWindow(3, 10, 11));
+      await claimOrFail(repo, second.id, "worker-1", limits);
+      const third = await repo.saveJob(newJobWithWindow(5, 11, 12));
+
+      // first 被打回（rejected）仍计入：第 3 张被拦
+      const rejected: Assignment = { ...firstClaim, status: "rejected" };
+      expect(
+        await repo.transitionAssignment(
+          rejected,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      await expectConcurrencyLimit(third.id);
+
+      // first 进入 Dispute（disputed）后不计入：第 3 张能抢
+      const disputed: Assignment = {
+        ...rejected,
+        status: "disputed",
+        disputedAt: new Date("2026-01-06T09:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          disputed,
+          preWithoutVariations("rejected", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(third.id, "worker-1", GRABBED_AT, limits),
+      ).toBeDefined();
+      expect((await repo.getJob(third.id))?.status).toBe("grabbed");
     });
 
     it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {
