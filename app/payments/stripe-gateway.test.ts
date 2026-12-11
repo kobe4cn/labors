@@ -35,7 +35,8 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
   });
 });
 
-describe.skipIf(!secretKey)("StripePaymentGateway（sandbox 契约）", () => {
+// 只拿测试密钥跑：live 密钥（sk_live_）一律跳过，避免契约测试动真钱
+describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sandbox 契约）", () => {
   // describe.skipIf 也会执行回调体收集用例，SDK 客户端必须惰性建，
   // 否则没配密钥时收集阶段就抛错、整组变失败而不是跳过
   const stripe = () => new Stripe(secretKey!);
@@ -47,6 +48,9 @@ describe.skipIf(!secretKey)("StripePaymentGateway（sandbox 契约）", () => {
     succeed: async (id) => {
       await stripe().paymentIntents.confirm(id, {
         payment_method: "pm_card_visa",
+        // automatic_payment_methods 开着时 Stripe 要求 confirm 带
+        // return_url（测试卡不会真跳转），只在测试里给
+        return_url: "https://example.com/return",
       });
     },
   }));
@@ -84,6 +88,7 @@ describe.skipIf(!secretKey)("StripePaymentGateway（sandbox 契约）", () => {
     });
     await stripe().paymentIntents.confirm(intent.id, {
       payment_method: "pm_card_visa",
+      return_url: "https://example.com/return",
     });
 
     const key = `refund-${crypto.randomUUID()}`;
