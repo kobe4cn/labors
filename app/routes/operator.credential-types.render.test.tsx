@@ -93,7 +93,7 @@ describe("/operator/credential-types 渲染：新增表单（#493）", () => {
     }));
     const html = renderPage("zh-CN", undefined, zhRows);
 
-    expect(html).toContain("Credential 类型");
+    expect(html).toContain("资质类型");
     expect(html).toContain("名称（简体中文）");
     expect(html).toContain("启用中");
     expect(html).toContain("已停用");

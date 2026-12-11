@@ -69,6 +69,15 @@ function actionArgs(
 }
 
 /** 一份全部合法的新增表单：id + 两种语言的名称（两者都必填）。 */
+// 名称两个字段走同一校验，但票面要求 en、zh-CN 都测：每类恶意输入对两个字段各跑一遍。
+const NAME_FIELDS = [
+  { field: "nameEn", errorKey: "name.en" },
+  { field: "nameZh", errorKey: "name.zh-CN" },
+] as const;
+function forBothNames<T extends { label: string }>(cases: readonly T[]) {
+  return cases.flatMap((c) => NAME_FIELDS.map((f) => ({ ...c, ...f })));
+}
+
 function newForm(overrides: Record<string, string> = {}): FormData {
   const form = new FormData();
   form.set("id", "test-first-aid");
@@ -499,9 +508,9 @@ describe("/operator/credential-types action：非法输入（新增）", () => {
       const { route, commitLogin } = await loadRoute();
       const cookie = await loginOperator(commitLogin, "general");
       const form = newForm();
-      if (typeof value === "string") {
-        // 只有一个合法值的数组：重复键模拟。
-        form.append("id", value);
+      if (Array.isArray(value)) {
+        // 数组：在 newForm 已有的 id 之外再追加一个，模拟重复键。
+        form.append("id", String(value[0]));
       } else {
         form.set("id", new File(["evil"], "evil.txt", { type: "text/plain" }));
       }
@@ -527,9 +536,9 @@ describe("/operator/credential-types action：非法输入（新增）", () => {
     expect(await typeCount()).toBe(5);
   });
 
-  it.each(controlChars)(
-    "名称含控制字符（$label）：400，错误落在对应名称字段，不建行",
-    async ({ value }) => {
+  it.each(forBothNames(controlChars))(
+    "名称含控制字符（$field，$label）：400，错误落在对应名称字段，不建行",
+    async ({ value, field, errorKey }) => {
       const { route, commitLogin } = await loadRoute();
       const cookie = await loginOperator(commitLogin, "general");
 
@@ -537,11 +546,11 @@ describe("/operator/credential-types action：非法输入（新增）", () => {
       // CRLF，路由层拿到的值已和提交时不同（回填断言在 emptyAndLong /
       // 重复 id 里测，那些值不会被传输改写）。
       const result = (await route.action(
-        actionArgs(newForm({ nameEn: value }), { Cookie: cookie }),
+        actionArgs(newForm({ [field]: value }), { Cookie: cookie }),
       )) as FormErrors;
 
       expect(result.init.status).toBe(400);
-      expect(result.data.errors["name.en"]).toBe("nameInvalid");
+      expect(result.data.errors[errorKey]).toBe("nameInvalid");
       expect(await typeCount()).toBe(5);
     },
   );
@@ -550,39 +559,39 @@ describe("/operator/credential-types action：非法输入（新增）", () => {
   // 根本收不到（validateName 的拒单独代理由 app/core/credential-type.test.ts
   // 在纯函数层覆盖）。
   it.each(
-    invisibleAndBidi.filter(
-      ({ label }) => !label.includes("代理字符"),
+    forBothNames(
+      invisibleAndBidi.filter(({ label }) => !label.includes("代理字符")),
     ),
-  )("名称含不可见 / bidi 字符（$label）：400，错误落在对应名称字段，不建行", async ({ value }) => {
+  )("名称含不可见 / bidi 字符（$field，$label）：400，错误落在对应名称字段，不建行", async ({ value, field, errorKey }) => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
     const result = (await route.action(
-      actionArgs(newForm({ nameZh: value }), { Cookie: cookie }),
+      actionArgs(newForm({ [field]: value }), { Cookie: cookie }),
     )) as FormErrors;
 
     expect(result.init.status).toBe(400);
-    expect(result.data.errors["name.zh-CN"]).toBe("nameInvalid");
+    expect(result.data.errors[errorKey]).toBe("nameInvalid");
     expect(await typeCount()).toBe(5);
   });
 
-  it.each(emptyAndLong)(
-    "名称空、只有空白或超长（$label）：400，错误落在对应名称字段，回填原值，不建行",
-    async ({ value }) => {
+  it.each(forBothNames(emptyAndLong))(
+    "名称空、只有空白或超长（$field，$label）：400，错误落在对应名称字段，回填原值，不建行",
+    async ({ value, field, errorKey }) => {
       const { route, commitLogin } = await loadRoute();
       const cookie = await loginOperator(commitLogin, "general");
 
       const result = (await route.action(
-        actionArgs(newForm({ nameEn: value }), { Cookie: cookie }),
+        actionArgs(newForm({ [field]: value }), { Cookie: cookie }),
       )) as FormErrors;
 
       expect(result.init.status).toBe(400);
       // 空串是 nameRequired、超长是 nameTooLong；「只有空白」的 TAB
       // 会先被 NAME_INVISIBLE 挡成 nameInvalid（#492 的规则顺序）。
       expect(["nameRequired", "nameTooLong", "nameInvalid"]).toContain(
-        result.data.errors["name.en"],
+        result.data.errors[errorKey],
       );
-      expect(result.data.values.nameEn).toBe(value);
+      expect(result.data.values[field]).toBe(value);
       expect(await typeCount()).toBe(5);
     },
   );
@@ -593,8 +602,9 @@ describe("/operator/credential-types action：非法输入（新增）", () => {
       const { route, commitLogin } = await loadRoute();
       const cookie = await loginOperator(commitLogin, "general");
       const form = newForm();
-      if (typeof value === "string") {
-        form.append("nameEn", value);
+      if (Array.isArray(value)) {
+        // 数组：在 newForm 已有的 nameEn 之外再追加一个，模拟重复键。
+        form.append("nameEn", String(value[0]));
       } else {
         form.set(
           "nameEn",

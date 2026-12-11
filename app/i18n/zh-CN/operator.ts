@@ -70,17 +70,17 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
   // Credential 类型维护页（#493，Credential 2/11）：列表、新增表单与
   // 启用 / 停用按钮；导航入口由 #14 的最后一张子票接上。
-  "operator.credentialTypes.metaTitle": "Credential 类型 · Labors",
-  "operator.credentialTypes.title": "Credential 类型",
+  "operator.credentialTypes.metaTitle": "资质类型 · Labors",
+  "operator.credentialTypes.title": "资质类型",
   "operator.credentialTypes.description":
-    "维护 Worker 可以持有的 Credential 类型；停用只是不再被新使用，不会删除。",
+    "维护 Worker 可以持有的资质类型；停用只是不再被新使用，不会删除。",
   "operator.credentialTypes.column.id": "Key（id）",
   "operator.credentialTypes.column.nameEn": "名称（英文）",
   "operator.credentialTypes.column.nameZhCn": "名称（简体中文）",
   "operator.credentialTypes.column.status": "状态",
   "operator.credentialTypes.column.actions": "操作",
-  "operator.credentialTypes.empty": "还没有 Credential 类型。",
-  "operator.credentialTypes.section.new": "新增 Credential 类型",
+  "operator.credentialTypes.empty": "还没有资质类型。",
+  "operator.credentialTypes.section.new": "新增资质类型",
   "operator.credentialTypes.field.id": "Key（id）",
   "operator.credentialTypes.field.idHelp":
     "小写字母、数字和连字符，最多 64 个字符；用于引用该类型，创建后不能改。",
