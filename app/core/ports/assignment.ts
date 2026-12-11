@@ -1,0 +1,172 @@
+// Assignment 领域类型与 AssignmentRepository（#466 从 ports.ts 拆出）。
+
+import type { NewLedgerEntry } from "../ledger";
+import type { Cents } from "../money";
+import type { GeoFix, LocalizedText } from "./common";
+
+/**
+ * Assignment 的状态流转（GLOSSARY：Assignment）：
+ * grabbed → checkedIn（Check-in）→ evidenceSubmitted（Completion Evidence）
+ * ⇄ rejected（Rework：打回后重交再回 evidenceSubmitted）
+ * → accepted（Acceptance）；
+ * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）；
+ * checkedIn →（最后一条 Variation 被拒绝后）withdrawn，终态（#398 只加
+ * 状态与显示，退出动作在 #402）。
+ */
+export type AssignmentStatus =
+  | "grabbed"
+  | "checkedIn"
+  | "evidenceSubmitted"
+  | "rejected"
+  | "accepted"
+  | "disputed"
+  | "withdrawn";
+
+/**
+ * Variation 的状态（GLOSSARY：Variation）：Worker 提出后 pending，
+ * Requester 批准 / 拒绝后终态；#402 的免责退出会新增 withdrawn 终态
+ * （不在本票）。同一 Assignment 的 variations 里只有最后一条可能
+ * 是 pending——有待批准项时不允许再提、也不允许提交完工。
+ */
+export type VariationStatus = "pending" | "approved" | "rejected";
+
+/**
+ * 发布后追加金额的申请（GLOSSARY：Variation）；提出在 #18（本票），
+ * 审批在后续票。说明是用户内容，照 CompletionEvidence.note 用
+ * LocalizedText 保存原文和原文语言。
+ */
+export interface Variation {
+  amount: Cents;
+  status: VariationStatus;
+  note: LocalizedText;
+  proposedAt: Date;
+  /** 批准 / 拒绝的时刻；仍为 pending 时无此键。 */
+  respondedAt?: Date;
+  /**
+   * Worker 被拒后免责退出的时刻（#402 会用到）：本票只存不读。
+   * 同样只有退出后才出现。
+   */
+  withdrawnAt?: Date;
+}
+
+/** Worker 提交的完工证据（GLOSSARY：Completion Evidence）。 */
+export interface CompletionEvidence {
+  photoRefs: string[];
+  note: LocalizedText;
+  submittedAt: Date;
+  /** 提交时的浏览器定位（#165）：未提供时无此键。 */
+  location?: GeoFix;
+}
+
+/**
+ * Requester 的一次打回记录（GLOSSARY：Rework）：理由是用户内容，
+ * 照 CompletionEvidence.note 用 LocalizedText 保存原文和语言。
+ */
+export interface Rejection {
+  reason: LocalizedText;
+  photoRefs: string[];
+  rejectedAt: Date;
+  /**
+   * 打回时那一版 evidence 的照片 ref 快照（#321）：返工重交会整个
+   * 覆盖 evidence，历史完工照片靠这里保留引用。旧数据没有这个键，
+   * 读路径要容忍 undefined。
+   */
+  evidencePhotoRefs?: string[];
+}
+
+/** Job 被某个 Worker Grab 后形成的履约关系（GLOSSARY：Assignment）。 */
+export interface Assignment {
+  id: string;
+  jobId: string;
+  workerId: string;
+  requesterId: string;
+  status: AssignmentStatus;
+  grabbedAt: Date;
+  /** Check-in 时刻与 Before Photo 引用。 */
+  checkedInAt?: Date;
+  beforePhotoRef?: string;
+  /**
+   * #20：多张 Check-in 照片。旧数据只有 beforePhotoRef（本票不改写），
+   * 读取用 beforePhotoRefsOf 合并两列；还没有写入命令时无此键。
+   */
+  beforePhotoRefs?: string[];
+  /** Check-in 时的浏览器定位（#165）：隐私数据，未提供时无此键。 */
+  checkInLocation?: GeoFix;
+  evidence?: CompletionEvidence;
+  /** 本票恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
+  variations: Variation[];
+  /** 打回记录（GLOSSARY：Rework）；从未打回过时为空数组。 */
+  rejections: Rejection[];
+  /**
+   * 进入 Dispute（GLOSSARY：Dispute）的时刻；未进入过则无。进入路径：
+   * 第二次打回（#102）、Worker 发起或打回后 48 小时自动（#103）。
+   */
+  disputedAt?: Date;
+  /** 平台向 Requester 发出验收提醒（Acceptance Reminder）的时刻。 */
+  reminderSentAt?: Date;
+  acceptedAt?: Date;
+}
+
+/**
+ * 条件更新 Assignment 的前置条件（transitionAssignment /
+ * transitionAssignmentWithEntries）：存储里该 id 的 Assignment 必须
+ * status 与 rejections 条数都同调用方读到的快照一致才算「没被并发
+ * 推进」。只比 status 不够：Rework 让状态能转一圈回到原值
+ * （evidenceSubmitted → rejected → evidenceSubmitted），要把 rejections
+ * 条数一起比，条件更新才认得出这种并发覆盖（#102 review：ABA）。
+ * Variation（#18）加两个字段：variations 条数挡住「同一快照上两次
+ * 提出，第二次把第一笔悄悄覆盖」；最后一条是否 pending 挡住
+ * 「读快照时还没有待批准项、落库前别人提了一笔」——否则待批准期间
+ * 禁止提交完工的判断会被旧快照绕过。
+ */
+export interface AssignmentPrecondition {
+  status: AssignmentStatus;
+  /** 调用方读到的快照里 rejections 的条数。 */
+  rejections: number;
+  /** 调用方读到的快照里 variations 的条数。 */
+  variations: number;
+  /** 快照里最后一条 Variation 是否 pending（variations 为空时 false）。 */
+  variationPending: boolean;
+}
+
+/** Assignment 的持久化，含原子 Grab 与条件推进（#466 从 Repository 拆出）。 */
+export interface AssignmentRepository {
+  /**
+   * 原子 Grab（ADR 0005）：只有 Job 仍为 open 时才置为 grabbed
+   * 并建出 Assignment 返回；否则返回 undefined。
+   * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
+   */
+  claimJob(
+    jobId: string,
+    workerId: string,
+    at: Date,
+  ): Promise<Assignment | undefined>;
+  getAssignment(id: string): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Assignment（ADR 0005）：只有存储里该 id 的 Assignment 当前
+   * 满足 expected（status 与 rejections 条数都一致）时才用 next 整体
+   * 覆盖并返回新值；已被并发推进或 id 不存在时返回 undefined。
+   * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
+   */
+  transitionAssignment(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+  ): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Assignment，并在同一事务里追加多笔账本条目（#18：原来
+   * 一次只能记一笔，Variation 批准的「补付 + Service Fee」等多笔记账
+   * 要原子落库）：只有该 id 的 Assignment 当前满足 expected（同
+   * transitionAssignment）时才用 next 整体覆盖并追加 entries，两步
+   * 要么都落库、要么都不落库（账本写入失败时状态更新一起回滚，重试
+   * 可从原状态重做，不会留下「已验收但没记账」）。已被并发推进或
+   * id 不存在时什么都不写、返回 undefined。Acceptance 的
+   * 「evidenceSubmitted → accepted + 记 Acceptance 账」必须走它（#99）；
+   * PostgreSQL 适配器用一个事务（同一连接）实现。
+   */
+  transitionAssignmentWithEntries(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    entries: NewLedgerEntry[],
+  ): Promise<Assignment | undefined>;
+  listAssignments(): Promise<Assignment[]>;
+}

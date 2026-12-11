@@ -1,0 +1,521 @@
+// Job 发布、查询、Grab 前改价与取消的命令（#466 从 marketplace.ts 拆出）。
+
+import { serviceFeeFor, snapshotOf } from "../category";
+import {
+  EQUIPMENT_IDS,
+  isEquipmentId,
+  type EquipmentId,
+} from "../equipment";
+import { normalizeJobAddress } from "../job-address";
+import { netForJob, refundEntriesForJob } from "../job-refund";
+import type { LedgerEntry, NewLedgerEntry } from "../ledger";
+import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
+import type { Cents } from "../money";
+import type {
+  CategorySnapshot,
+  Job,
+  LocalizedText,
+  Repository,
+  TimeWindow,
+  WorkerProfile,
+} from "../ports";
+import type { MarketplaceContext } from "./context";
+
+/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment），HTTP 层映射到字段旁展示。 */
+export type PublishJobRejectedCode =
+  | "startInPast"
+  | "startTooFar"
+  | "endNotAfterStart"
+  | "categoryRequired"
+  | "categoryUnavailable"
+  | "equipmentInvalid";
+
+/**
+ * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
+ * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
+ */
+const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
+  startInPast: "time window start must not be in the past",
+  startTooFar: "time window start must not be later than 60 days after publish",
+  endNotAfterStart: "time window start must be before end",
+  categoryRequired: "categoryId is required",
+  categoryUnavailable: "category must be an existing active category",
+  equipmentInvalid:
+    "requiredEquipment must be an array of known equipment ids",
+};
+
+/**
+ * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category）：抛给
+ * 调用方带字段与错误码，HTTP 层据此返回 400 并回填表单。调用方用
+ * instanceof 判断，不要匹配错误文案。规则与检查顺序不变（都在
+ * payments.charge 之前，不扣款、不建单）。
+ */
+export class PublishJobRejectedError extends Error {
+  readonly field: "start" | "end" | "categoryId" | "requiredEquipment";
+  readonly code: PublishJobRejectedCode;
+
+  constructor(
+    field: "start" | "end" | "categoryId" | "requiredEquipment",
+    code: PublishJobRejectedCode,
+  ) {
+    super(PUBLISH_REJECT_MESSAGES[code]);
+    this.name = "PublishJobRejectedError";
+    this.field = field;
+    this.code = code;
+  }
+}
+
+/**
+ * 判断是否 publishJob 的拒绝错误：优先 instanceof；路由测试的
+ * vi.resetModules() 会让 mock 里的 Core 与路由模块各持一份
+ * marketplace.ts 实例（class 不是同一个），instanceof 失效时按
+ * name 兜底——构造函数保证带 field / code，且 name 全仓唯一。
+ */
+export function isPublishJobRejectedError(
+  error: unknown,
+): error is PublishJobRejectedError {
+  if (error instanceof PublishJobRejectedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PublishJobRejectedError";
+}
+
+export interface PublishJobInput {
+  requesterId: string;
+  /**
+   * 以 Organization 名义发布时的发布 Member 的用户 id（ADR 0007）：
+   * 命令层实时校验成员关系后填入，requesterId 此时是 Organization id。
+   * 个人发布不带这个键。
+   */
+  publishedBy?: string;
+  title: string;
+  /** 用户内容：保存原文和原文语言。 */
+  description: LocalizedText;
+  /** Job 价格（Worker 到手），不含 Service Fee。 */
+  price: Cents;
+  timeWindow: TimeWindow;
+  /**
+   * 地址（#163）：可选，四个字段要么都给、要么都不给。字段是
+   * 未校验的外部输入（HTTP 表单直通），由 normalizeJobAddress
+   * 在扣款前校验，非法即拒绝、不产生副作用。
+   */
+  address?: {
+    street: unknown;
+    suburb: unknown;
+    city: unknown;
+    postcode: unknown;
+  };
+  /**
+   * Category id（#265 起必填，#316）：必须是已存在且启用的 Category，
+   * 发布时把参数快照存进 Job、Service Fee 按快照费率算。字段是
+   * 未校验的外部输入（HTTP 表单直通），在扣款前校验；缺了抛
+   * categoryRequired（表单层先挡成 required，这里兜底）。
+   */
+  categoryId: string;
+  /**
+   * 所需 Equipment（#381）：可选，EQUIPMENT_IDS 四项的子集，去重后按
+   * 固定顺序保存。字段是未校验的外部输入（HTTP 表单直通），由
+   * normalizeRequiredEquipment 在扣款前校验，非法即拒绝、不产生副作用。
+   */
+  requiredEquipment?: unknown;
+}
+
+/** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
+const MAX_PUBLISH_LEAD_MS = 60 * 24 * 60 * 60 * 1000;
+
+/**
+ * Grab 前改价 / 取消的不变式（PR #456 B1）：open Job 在账本里的托管
+ * 净额（SECURED:<jobId>）必须等于 job.price。两处都是先读 Job、再在
+ * 事务外读账本、最后以 {status, price} 条件写入；价格能改回原值（A→B→A），
+ * 读账本时若价格正处在 B，条件写仍会成立，按 B 的账去退 / 补就会多退
+ * 少收。读到的两份快照对不上就按并发修改拒绝（与条件写失败同一种
+ * 错误：普通 Error，调用方不区分）。账本为空的 Job（发布时记账失败）
+ * 同样不满足、被拒，避免把 SECURED 记成负数或凭空记 Service Fee。
+ */
+function assertSecuredMatchesPrice(
+  job: Job,
+  ledger: readonly LedgerEntry[],
+): { securedNet: number; feeNet: number } {
+  const net = netForJob(job.id, ledger);
+  if (net.securedNet !== job.price) {
+    throw new Error(
+      `job ${job.id} was modified concurrently (secured amount does not match price)`,
+    );
+  }
+  return net;
+}
+
+/**
+ * Category id 的格式白名单：预置 Category 的 id 都是小写 kebab-case。
+ * 不合格的 id（控制字符、斜杠、协议、近形字符、空串、超长串）在 Core
+ * 挡掉、不进库——PostgreSQL 的 text 不收 NUL，交给数据库会冒成 5xx。
+ * 导出给运营后台新增页（#364）用同一条规则校验，保证新建的 id 一定能
+ * 用来发布。
+ */
+export const CATEGORY_ID = /^[a-z0-9-]{1,64}$/;
+
+/**
+ * 按 id 取启用的 Category 并生成发布时的参数快照（#265）：id 不是字符串、
+ * 格式不合格、Category 不存在或已停用，一律按同一个错误拒绝——不区分
+ * 「查无此类别」与「格式不对」，错误 message 不带用户输入原文。
+ */
+async function loadCategorySnapshot(
+  repo: Repository,
+  categoryId: unknown,
+): Promise<CategorySnapshot> {
+  if (typeof categoryId !== "string" || !CATEGORY_ID.test(categoryId)) {
+    throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
+  }
+  const category = await repo.getCategory(categoryId);
+  if (category === undefined || category.active === false) {
+    throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
+  }
+  return snapshotOf(category);
+}
+
+/**
+ * requiredEquipment 数组的长度上限（#381 的 sandcastle:decided）：
+ * 在遍历和去重之前判断——先挡掉巨型数组，同时给少量重复留余地
+ * （重复的值会在去重后合并）。
+ */
+const MAX_REQUIRED_EQUIPMENT = 8;
+
+/**
+ * 校验并规范化未受信任的 requiredEquipment（#381）：不传、undefined
+ * 或 [] 返回 undefined（Job 上不带这个键）；合法子集去重后按
+ * EQUIPMENT_IDS 的固定顺序返回——同一组 Equipment 不管输入怎么排都
+ * 存成同一个值。非数组（含 null）、含未知值、含非字符串元素、长度
+ * 超过上限，一律按同一个错误拒绝（#381 的 sandcastle:decided，不细
+ * 分），文案固定、不带输入原文（#265 同款约定）。
+ */
+function normalizeRequiredEquipment(
+  input: unknown,
+): EquipmentId[] | undefined {
+  if (input === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(input) || input.length > MAX_REQUIRED_EQUIPMENT) {
+    throw new PublishJobRejectedError(
+      "requiredEquipment",
+      "equipmentInvalid",
+    );
+  }
+  const unique = new Set<EquipmentId>();
+  for (const item of input) {
+    if (!isEquipmentId(item)) {
+      throw new PublishJobRejectedError(
+        "requiredEquipment",
+        "equipmentInvalid",
+      );
+    }
+    unique.add(item);
+  }
+  if (unique.size === 0) {
+    return undefined;
+  }
+  return EQUIPMENT_IDS.filter((id) => unique.has(id));
+}
+
+/** Job 相关命令（#466）。 */
+export interface JobCommands {
+  /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
+  publishJob(input: PublishJobInput): Promise<Job>;
+  getJob(id: string): Promise<Job | undefined>;
+  /**
+   * Worker 资料（#378）：可见性过滤的输入（#387 在命令层用，
+   * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
+   */
+  getWorkerProfile(workerId: string): Promise<WorkerProfile | undefined>;
+  /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
+  listOpenJobs(): Promise<Job[]>;
+  /**
+   * 该 Job 的 Requester 在 Grab 前取消（#389）：Job 变为 cancelled，
+   * 已托管的 Job 价格与 Service Fee 按账本净额整单退给 Requester
+   * （ADR 0004 边界 1 的补充：Grab 前未成交不属于 Worker 履约情况）。
+   * 退款在支付网关接入（#24）前只记账、不调网关（#11 人的决定）。
+   * 已 Grab / 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有
+   * 一方成功。Grab 后的取消不在 Core（#19）。
+   */
+  cancelJob(requesterId: string, jobId: string): Promise<Job>;
+  /**
+   * 该 Job 的 Requester 在 Grab 前改价（#390）：加价先向网关补付
+   * （价差 + Service Fee 差额），降价退还差额（#24 前只记账）；
+   * Service Fee 按快照费率对新价重算、以账本已收净额多退少补
+   * （ADR 0004 第 27 行补充：Grab 前改价按新价重算）。已 Grab /
+   * 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有一方成功。
+   * 没有 Category 快照的旧 Job 拒绝（费率无从取，人的决定）。
+   */
+  changeJobPrice(
+    requesterId: string,
+    jobId: string,
+    newPrice: Cents,
+  ): Promise<Job>;
+}
+
+export function createJobCommands(ctx: MarketplaceContext): JobCommands {
+  const { clock, repo, payments } = ctx;
+
+  return {
+    async publishJob(input) {
+      const price = assertCents(input.price);
+      // 单张 Job 价格上限（#168 打回 1）：在扣款前拒绝——超限的金额不是
+      // 这笔业务能合法承载的，跑完支付网关才在入库时失败就晚了。
+      if (price > MAX_JOB_PRICE_CENTS) {
+        throw new Error(
+          `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
+        );
+      }
+      // Category（#265 起必填，#316）：保存该 Category 的参数快照，Service Fee
+      // 按快照费率算，之后 Category 怎么改都不影响这张 Job。校验在扣款前，
+      // 非法时不产生副作用。
+      if (input.categoryId === undefined) {
+        throw new PublishJobRejectedError("categoryId", "categoryRequired");
+      }
+      const category = await loadCategorySnapshot(repo, input.categoryId);
+      const fee = serviceFeeFor(price, category.serviceFeeRate);
+
+      const now = clock.now();
+      const { start, end } = input.timeWindow;
+      if (start.getTime() < now.getTime()) {
+        throw new PublishJobRejectedError("start", "startInPast");
+      }
+      if (start.getTime() > now.getTime() + MAX_PUBLISH_LEAD_MS) {
+        throw new PublishJobRejectedError("start", "startTooFar");
+      }
+      if (!(start.getTime() < end.getTime())) {
+        throw new PublishJobRejectedError("end", "endNotAfterStart");
+      }
+
+      // 地址在扣款前校验（#163）：非法时上面这些检查一样，不产生副作用。
+      const address =
+        input.address === undefined
+          ? undefined
+          : normalizeJobAddress(input.address);
+
+      // requiredEquipment 同样在扣款前校验（#381）：非法时不产生副作用。
+      const requiredEquipment = normalizeRequiredEquipment(
+        input.requiredEquipment,
+      );
+
+      await payments.charge(input.requesterId, price + fee);
+
+      const job = await repo.saveJob({
+        requesterId: input.requesterId,
+        // publishedBy 只在有值时写（ADR 0007）：个人发布的 Job 没有这个键。
+        ...(input.publishedBy === undefined
+          ? {}
+          : { publishedBy: input.publishedBy }),
+        title: input.title,
+        description: input.description,
+        price,
+        timeWindow: input.timeWindow,
+        status: "open",
+        publishedAt: now,
+        ...(category === undefined ? {} : { category }),
+        ...(address === undefined
+          ? {}
+          : {
+              addressStreet: address.street,
+              addressSuburb: address.suburb,
+              addressCity: address.city,
+              addressPostcode: address.postcode,
+            }),
+        // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
+        ...(requiredEquipment === undefined
+          ? {}
+          : { requiredEquipment }),
+      });
+
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `REQUESTER:${input.requesterId}`,
+        to: `SECURED:${job.id}`,
+        amount: price,
+        jobId: job.id,
+        memo: "Secured Amount",
+      });
+      await repo.appendLedgerEntry({
+        at: now,
+        from: `REQUESTER:${input.requesterId}`,
+        to: "FEE",
+        amount: fee,
+        jobId: job.id,
+        memo: "Service Fee",
+      });
+
+      return job;
+    },
+
+    getJob(id) {
+      return repo.getJob(id);
+    },
+
+    getWorkerProfile(workerId) {
+      return repo.getWorkerProfile(workerId);
+    },
+
+    async listOpenJobs() {
+      const jobs = await repo.listJobs();
+      return jobs.filter((job) => job.status === "open");
+    },
+
+    async cancelJob(requesterId, jobId) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (job.requesterId !== requesterId || job.status !== "open") {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
+        );
+      }
+      // 退款金额从账本里该 Job 的净额算（app/core/job-refund.ts），
+      // 不按价格重算：改价等多退少补后两者会不一致。
+      const ledger = await repo.listLedgerEntries();
+      // 账本在事务外读：下面的条件写只比 {status, price}，价格能改回原值
+      // （A→B→A），挡不住「读账本时价格是 B」的 ABA。读到的托管净额必须
+      // 等于读到的 job.price，否则按并发修改拒绝；账本为空（发布时记账
+      // 失败）的 Job 同样拒绝，不在不一致的账上退款。
+      assertSecuredMatchesPrice(job, ledger);
+      const refund = refundEntriesForJob(
+        job,
+        job.requesterId,
+        ledger,
+        clock.now(),
+      );
+      // 条件更新（status + price）把取消与退款记账绑在同一个事务里：
+      // 与 Grab、改价并发时只有一方成功，账本写入失败时状态一起回滚。
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        { ...job, status: "cancelled" },
+        { status: "open", price: job.price },
+        refund,
+      );
+      if (cancelled === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      return cancelled;
+    },
+
+    async changeJobPrice(requesterId, jobId, newPrice) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (job.requesterId !== requesterId || job.status !== "open") {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be changed by requester ${requesterId}`,
+        );
+      }
+      // 价格校验在扣款前（照 publishJob），另加拒绝 0：改价必须是正整数，
+      // publishJob 自身不拒 0。assertCents 挡负数、小数与非数值输入。
+      const price = assertCents(newPrice);
+      if (price > MAX_JOB_PRICE_CENTS) {
+        throw new Error(
+          `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
+        );
+      }
+      if (price === 0) {
+        throw new Error("job price must be a positive integer (cents)");
+      }
+      if (price === job.price) {
+        throw new Error(
+          `job ${jobId} is already priced at ${job.price} cents`,
+        );
+      }
+      // 没有快照的旧 Job（#265 之前发布）拒绝：费率无从取，按默认费率
+      // 重算可能和发布时不一致、多收或少退 Service Fee（人的决定）。
+      if (job.category === undefined) {
+        throw new Error(`job ${jobId} has no category snapshot to reprice`);
+      }
+      // Service Fee 按快照费率对新价重算，差额对账本已收净额算（不是对
+      // 旧价重算）：连续改价时每次只补差，不累积舍入误差。
+      const newFee = serviceFeeFor(price, job.category.serviceFeeRate);
+      // 同 cancelJob：账本在事务外读，托管净额必须等于读到的 job.price
+      // （挡 A→B→A 的 ABA 与账本为空的 Job），否则按并发修改拒绝。
+      const { securedNet, feeNet } = assertSecuredMatchesPrice(
+        job,
+        await repo.listLedgerEntries(),
+      );
+      const feeDelta = newFee - feeNet;
+      // 价差同样对账本净额算（检查通过后等于 job.price），与 feeNet 同口径
+      const priceDelta = price - securedNet;
+      // 降价不调网关：Service Fee 差额此时必须是退或不变，否则会记一笔
+      // 没有扣款对应的 Service Fee 进账（如发布时 Fee 那笔没写进账本）。
+      if (priceDelta < 0 && feeDelta > 0) {
+        throw new Error(
+          `job ${jobId} ledger is inconsistent with its price; cannot reprice`,
+        );
+      }
+      const now = clock.now();
+      const entries: NewLedgerEntry[] = [];
+      // 差额为 0 的那笔不写（零费率 Job 改价只有 Secured Amount 一笔）
+      if (priceDelta !== 0) {
+        entries.push(
+          priceDelta > 0
+            ? {
+                at: now,
+                from: `REQUESTER:${requesterId}`,
+                to: `SECURED:${job.id}`,
+                amount: assertCents(priceDelta),
+                jobId: job.id,
+                memo: "Secured Amount",
+              }
+            : {
+                at: now,
+                from: `SECURED:${job.id}`,
+                to: `REQUESTER:${requesterId}`,
+                amount: assertCents(-priceDelta),
+                jobId: job.id,
+                memo: "Refund Secured Amount",
+              },
+        );
+      }
+      if (feeDelta !== 0) {
+        entries.push(
+          feeDelta > 0
+            ? {
+                at: now,
+                from: `REQUESTER:${requesterId}`,
+                to: "FEE",
+                amount: assertCents(feeDelta),
+                jobId: job.id,
+                memo: "Service Fee",
+              }
+            : {
+                at: now,
+                from: "FEE",
+                to: `REQUESTER:${requesterId}`,
+                amount: assertCents(-feeDelta),
+                jobId: job.id,
+                memo: "Refund Service Fee",
+              },
+        );
+      }
+      // 加价先向网关补付（价差 + Service Fee 差额），失败时不写任何
+      // 分录、价格不动；降价不调网关（退款在 #24 前只记账）。已知缺口：
+      // charge 成功但下面的条件更新返回 undefined（并发被 Grab / 取消
+      // 抢先）时钱已扣、未回退——网关没有 refund，接入后由 #24 处理。
+      if (priceDelta > 0) {
+        // 扣款额过 assertCents 并必须为正：不把 0、负数或非整数交给网关
+        const chargeAmount = assertCents(priceDelta + feeDelta);
+        if (chargeAmount <= 0) {
+          throw new Error(
+            `job ${jobId} reprice charge must be positive, got ${chargeAmount}`,
+          );
+        }
+        await payments.charge(requesterId, chargeAmount);
+      }
+      // 条件更新（status + price）把改价与差额记账绑在同一个事务里：
+      // 与 Grab、取消并发时只有一方成功，账本写入失败时价格一起回滚。
+      const changed = await repo.transitionOpenJobWithEntries(
+        { ...job, price },
+        { status: "open", price: job.price },
+        entries,
+      );
+      if (changed === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      return changed;
+    },
+  };
+}

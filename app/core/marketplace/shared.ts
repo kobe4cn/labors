@@ -1,0 +1,108 @@
+// Marketplace 多个业务模块共用的内部辅助：完成 Acceptance、解析 Requester 侧通知收件人（#466 从 marketplace.ts 拆出）。
+
+import { workerPayableOnAcceptance } from "../payable";
+import type {
+  Assignment,
+  AssignmentPrecondition,
+  AssignmentStatus,
+} from "../ports";
+import { hasPendingVariation } from "../variation";
+import type { MarketplaceContext } from "./context";
+
+/**
+ * 条件更新的前置条件（#18）：期望状态 + 读到的快照里 rejections /
+ * variations 的条数与「最后一条 Variation 是否 pending」。variations
+ * 的两个条件挡住「同一快照上两次提出互相覆盖」和「读快照后才出现
+ * 待批准项」的并发窗口，见 ports.ts 的 AssignmentPrecondition。
+ */
+export function preconditionOf(
+  status: AssignmentStatus,
+  snapshot: Assignment,
+): AssignmentPrecondition {
+  return {
+    status,
+    rejections: snapshot.rejections.length,
+    variations: snapshot.variations.length,
+    variationPending: hasPendingVariation(snapshot),
+  };
+}
+
+/**
+ * 手动与自动 Acceptance 共用的完成逻辑：状态转移、SECURED→PAYABLE
+ * 记账、通知 Worker。转移失败（并发下别人先验收完）返回 undefined，
+ * 由调用方决定抛错（手动）还是跳过（自动，见 advanceToNow）。
+ * 「状态改为 accepted + 记 Acceptance 账」由 Repository 的
+ * transitionAssignmentWithEntries 在同一事务里完成：账本写入失败时
+ * 状态一起回滚，重试从原状态重做，不会留下「已验收但没记账」。
+ */
+export async function completeAcceptance(
+  ctx: MarketplaceContext,
+  current: Assignment,
+  now: Date,
+  notification: string,
+): Promise<Assignment | undefined> {
+  const { repo, notifier } = ctx;
+  // 先读 Job 算金额（纯读，无副作用）：Job 价格发布后没有修改路径
+  // （updateJob 无调用方），事务外读是安全的。
+  const job = await repo.getJob(current.jobId);
+  if (job === undefined) {
+    throw new Error(`job ${current.jobId} not found`);
+  }
+  // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
+  // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
+  const next = await repo.transitionAssignmentWithEntries(
+    { ...current, status: "accepted", acceptedAt: now },
+    preconditionOf("evidenceSubmitted", current),
+    [
+      {
+        at: now,
+        from: `SECURED:${current.jobId}`,
+        to: `PAYABLE:${current.workerId}`,
+        amount: workerPayableOnAcceptance(job.price, current.variations),
+        jobId: current.jobId,
+        memo: "Acceptance",
+      },
+    ],
+  );
+  if (next === undefined) {
+    return undefined;
+  }
+  notifier.notify(current.workerId, notification);
+  return next;
+}
+
+/**
+ * Requester 侧通知的收件人（#187，ADR 0007）：个人 Requester 只发本人；
+ * Organization 名下 Job 发给发布 Member（publishedBy），发布人已不是
+ * 当前 Member（每次发送实时查成员关系，不缓存）或没记录发布人时，
+ * 改发全部管理员——提醒和通知不因发布人离开而丢，被移除的人也不再
+ * 收到 Organization 的 Job 信息。是否 Organization 只看 getOrganization，
+ * 不看 publishedBy 有没有值：没记发布人的 Organization Job 也发管理员。
+ */
+export async function recipientsFor(
+  ctx: MarketplaceContext,
+  requesterId: string,
+  jobId: string,
+): Promise<string[]> {
+  const { repo } = ctx;
+  const org = await repo.getOrganization(requesterId);
+  if (org === undefined) {
+    return [requesterId];
+  }
+  const job = await repo.getJob(jobId);
+  if (job?.publishedBy !== undefined) {
+    const publisher = await repo.getOrganizationMember(
+      org.id,
+      job.publishedBy,
+    );
+    if (publisher !== undefined) {
+      return [job.publishedBy];
+    }
+  }
+  const members = await repo.listOrganizationMembers(org.id);
+  return [
+    ...new Set(
+      members.filter((member) => member.role === "admin").map((m) => m.userId),
+    ),
+  ];
+}

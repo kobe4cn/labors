@@ -43,8 +43,10 @@ export default {
   "common.status.accepted": "Accepted",
   "common.status.paidOut": "Paid out",
   "common.status.cancelled": "Cancelled",
+  "common.status.expired": "Expired",
   "common.status.rejected": "Rejected",
   "common.status.disputed": "In dispute",
+  "common.status.withdrawn": "Withdrawn",
   // Price
   "common.price.total": "Total due",
   // Dev UI showcase page (/dev/ui)
@@ -151,4 +153,11 @@ export default {
   "common.devUi.shells.requesterMobileNavLabel": "Requester mobile navigation",
   "common.devUi.shells.operatorNavLabel": "Operator main navigation",
   "common.watermark.noLocation": "Location not provided",
+  // Equipment display names (#383): shared by the Requester publish form and
+  // the future Worker profile page; ids come from EQUIPMENT_IDS in core.
+  "common.equipment.label": "Required equipment",
+  "common.equipment.car": "Car",
+  "common.equipment.ute": "Ute",
+  "common.equipment.van": "Van",
+  "common.equipment.trailer": "Trailer",
 } as const;

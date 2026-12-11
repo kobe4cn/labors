@@ -22,6 +22,7 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
 import { serviceFeeFor } from "../core/category";
+import { EQUIPMENT_IDS } from "../core/equipment";
 import { MAX_ADDRESS_FIELD_LENGTH } from "../core/job-address";
 import {
   isPublishJobRejectedError,
@@ -45,7 +46,9 @@ import {
   parsePrice,
   parsePublishForm,
   readPublishFormValues,
+  readRequiredEquipment,
   type PublishErrorCode,
+  type PublishErrorField,
   type PublishField,
 } from "../requester/publish-form";
 import { rejectCrossSitePost } from "../http.server";
@@ -107,7 +110,14 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const parsed = parsePublishForm(form);
   if (!parsed.ok) {
-    return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
+    return data(
+      {
+        errors: parsed.errors,
+        values: parsed.values,
+        requiredEquipment: parsed.requiredEquipment,
+      },
+      { status: 400 },
+    );
   }
   if (!wantsPublish) {
     // 确认步骤（review）/ 返回修改（edit）：只校验、不扣款、不写库，
@@ -118,7 +128,10 @@ export async function action({ request }: Route.ActionArgs) {
     // 全变 unknown。
     const values = readPublishFormValues(form);
     if (form.get("intent") === "edit") {
-      return data({ edit: values }, { status: 200 });
+      return data(
+        { edit: values, requiredEquipment: parsed.requiredEquipment },
+        { status: 200 },
+      );
     }
     // 确认步骤下发 outOfArea（#382）：suburb + city 在内置中心点表
     // 查不到时提示「Worker 可能看不到」，查不到的 Job 对所有 Worker
@@ -131,6 +144,9 @@ export async function action({ request }: Route.ActionArgs) {
         review: values,
         outOfArea:
           lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
+        // 勾选值（#383）走单独通道：确认步骤渲染 hidden 字段，否则
+        // 「仍按此价发布」提交时勾选会丢。
+        requiredEquipment: parsed.requiredEquipment,
       },
       { status: 200 },
     );
@@ -146,23 +162,30 @@ export async function action({ request }: Route.ActionArgs) {
       // 地址（#382）：表单层已校验过（core 会拒绝的全部先挡下，watch-out），
       // core 在扣款前用 normalizeJobAddress 再 normalize 一遍。
       address: parsed.input.address,
+      // 所需 Equipment（#383）：表单层已过白名单与判重；空数组时 Core
+      // 会在 Job 上省略这个键。
+      requiredEquipment: parsed.input.requiredEquipment,
     });
     return redirect(`/requester/jobs/${job.id}`);
   } catch (error) {
-    // Core 因时间窗口不合规（#225）或 Category 不可用（#305：不存在 /
-    // 已停用 / 格式非法）拒绝发布：错误落到对应字段、输入原样保留。
-    // 规则只在 Core 一处（都在扣款前），这里只做映射；其他错误照常抛。
-    // 判定用 isPublishJobRejectedError（见该函数注释：测试的模块重置会让
-    // instanceof 失效，按 name 兜底）。
+    // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
+    // 已停用 / 格式非法）或 requiredEquipment 非法（#381）拒绝发布：
+    // 错误落到对应字段、输入原样保留。规则只在 Core 一处（都在扣款前），
+    // 这里只做映射；其他错误照常抛。判定用 isPublishJobRejectedError
+    // （见该函数注释：测试的模块重置会让 instanceof 失效，按 name 兜底）。
     if (!isPublishJobRejectedError(error)) {
       throw error;
     }
-    const errors: Partial<Record<PublishField, PublishJobRejectedCode>> = {
+    const errors: Partial<Record<PublishErrorField, PublishJobRejectedCode>> = {
       [error.field]: error.code,
     };
     // 回填值与 parsePublishForm 共用同一份取值逻辑（PR #262 评审后续项）。
     return data(
-      { errors, values: readPublishFormValues(form) },
+      {
+        errors,
+        values: readPublishFormValues(form),
+        requiredEquipment: readRequiredEquipment(form),
+      },
       { status: 400 },
     );
   }
@@ -207,10 +230,21 @@ export default function RequesterNewJobPage() {
     isObjectActionData && "review" in actionData
       ? actionData.outOfArea === true
       : false;
+  // requiredEquipment 多选（#383）的勾选值走单独通道（不进 values）：
+  // 400 回填、edit 返回修改、review 确认步骤都带；静态渲染的旧
+  // actionData 可能缺这个键或不是数组，按没有勾选处理。
+  const checkedEquipment: string[] =
+    isObjectActionData &&
+    "requiredEquipment" in actionData &&
+    Array.isArray(actionData.requiredEquipment)
+      ? actionData.requiredEquipment.filter(
+          (value): value is string => typeof value === "string",
+        )
+      : [];
   const fieldValue = (field: PublishField, fallback = ""): string =>
     values?.[field] ?? fallback;
   const errorText = (
-    field: PublishField,
+    field: PublishErrorField,
   ): string | undefined => {
     // 400 的两个来源：表单解析失败的 PublishErrorCode、Core 拒绝发布的
     // PublishJobRejectedCode（#225），都走同一组 requester.postJob.error.* 文案；
@@ -300,6 +334,7 @@ export default function RequesterNewJobPage() {
           lang={lang}
           paymentsAvailable={paymentsAvailable}
           review={review}
+          requiredEquipment={checkedEquipment}
           outOfArea={outOfArea}
           categories={categories}
           submitting={submitting}
@@ -481,6 +516,37 @@ export default function RequesterNewJobPage() {
                 </Field>
               </div>
             </div>
+            {/* 所需 Equipment（#383）：四项预置 id 的多选复选框，一项都
+                不勾也合法（Core 会在 Job 上省略这个键）；显示名在 common
+                字典（Worker 设置页之后共用这一份）。仓库里没有 Checkbox
+                组件，用原生 input、配色只用语义 token。 */}
+            <fieldset className="mt-4">
+              <legend className="block text-sm font-medium">
+                {t(lang, "common.equipment.label")}
+              </legend>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:gap-x-6">
+                {EQUIPMENT_IDS.map((id) => (
+                  <label
+                    key={id}
+                    className="flex min-h-11 items-center gap-2 text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      name="requiredEquipment"
+                      value={id}
+                      defaultChecked={checkedEquipment.includes(id)}
+                      className="size-4 accent-primary"
+                    />
+                    {t(lang, `common.equipment.${id}`)}
+                  </label>
+                ))}
+              </div>
+              {errorText("requiredEquipment") !== undefined && (
+                <p className="mt-1.5 text-[13px] text-destructive">
+                  {errorText("requiredEquipment")}
+                </p>
+              )}
+            </fieldset>
           </Card>
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.price")}</CardTitle>
@@ -603,6 +669,7 @@ function ReviewStep({
   lang,
   paymentsAvailable,
   review,
+  requiredEquipment,
   outOfArea,
   categories,
   submitting,
@@ -611,6 +678,8 @@ function ReviewStep({
   lang: Lang;
   paymentsAvailable: boolean;
   review: Record<PublishField, string>;
+  /** 勾选的 Equipment（#383）：渲染成 hidden 字段随「仍按此价发布」提交。 */
+  requiredEquipment: string[];
   outOfArea: boolean;
   categories: {
     id: string;
@@ -651,6 +720,11 @@ function ReviewStep({
           name={field}
           value={review[field]}
         />
+      ))}
+      {/* 勾选的 Equipment（#383）多值同名 hidden：漏了这里，确认发布时
+          勾选会丢（review 的 values 通道装的是单值字段）。 */}
+      {requiredEquipment.map((id) => (
+        <input key={id} type="hidden" name="requiredEquipment" value={id} />
       ))}
       <Card>
         <CardTitle>{t(lang, "requester.postJob.review.title")}</CardTitle>

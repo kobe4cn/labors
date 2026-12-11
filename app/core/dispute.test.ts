@@ -89,9 +89,26 @@ describe("disputeSettlementEntries", () => {
   it("全付 Worker：SECURED 全额转入 PAYABLE，基数含已批准 Variation", () => {
     const job = buildJob(10_000);
     const assignment = buildAssignment([
-      { amount: 2_000, status: "approved" },
-      { amount: 3_000, status: "pending" },
-      { amount: 4_000, status: "rejected" },
+      {
+        amount: 2_000,
+        status: "approved",
+        note: { text: "Stairs", lang: "en" },
+        proposedAt: NOW,
+        respondedAt: NOW,
+      },
+      {
+        amount: 3_000,
+        status: "pending",
+        note: { text: "Second mover", lang: "en" },
+        proposedAt: NOW,
+      },
+      {
+        amount: 4_000,
+        status: "rejected",
+        note: { text: "Extra parts", lang: "en" },
+        proposedAt: NOW,
+        respondedAt: NOW,
+      },
     ]);
     expect(
       disputeSettlementEntries({ kind: "payWorker", job, assignment, at: NOW }),

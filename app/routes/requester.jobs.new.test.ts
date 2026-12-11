@@ -927,6 +927,163 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
   );
 });
 
+// #383：requiredEquipment 多选。表单层的逐类恶意输入断言在
+// app/requester/publish-form.test.ts；这里测 action 的契约：勾选的值
+// 发布成功后写进 Job（Core 按固定顺序存）、一项都不勾时 Job 上没有这个
+// 键、非法输入 400 落到 requiredEquipment（不扣款、不建单、不记账）、
+// review / edit 带回勾选值。
+describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("发布成功：勾 ute 和 trailer，Job 的 requiredEquipment 是 [\"ute\",\"trailer\"]", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.append("requiredEquipment", "ute");
+    form.append("requiredEquipment", "trailer");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.requiredEquipment).toEqual(["ute", "trailer"]);
+    expect(state.gateway!.charges).toEqual([
+      expect.objectContaining({ requesterId: "requester-1" }),
+    ]);
+  });
+
+  it("一项都不勾：Job 上没有 requiredEquipment 这个键（验收标准 1）", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const response = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect("requiredEquipment" in job!).toBe(false);
+  });
+
+  it.each([
+    { label: "未知值 helicopter", values: ["helicopter"] },
+    { label: "重复值 ute,ute（Core 只去重，400 只在表单层）", values: ["ute", "ute"] },
+  ])(
+    "$label：400 errors.requiredEquipment = equipmentInvalid，不扣款、不建单、不记账（验收标准 2）",
+    async ({ values }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      for (const value of values) {
+        form.append("requiredEquipment", value);
+      }
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          errors: Record<string, string>;
+          values: Record<string, string>;
+          requiredEquipment: string[];
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({
+        requiredEquipment: "equipmentInvalid",
+      });
+      // 勾选值带回（回填复选框用）。
+      expect(result.data.requiredEquipment).toEqual(values);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  it("File（非字符串条目）：400 equipmentInvalid，不扣款、不建单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.append("requiredEquipment", new File(["x"], "oops.txt"));
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        errors: Record<string, string>;
+        requiredEquipment: string[];
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({
+      requiredEquipment: "equipmentInvalid",
+    });
+    // File 在回填通道里丢掉（复选不了任何框），得到空数组。
+    expect(result.data.requiredEquipment).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it.each([
+    { label: "确认步骤（review）", intent: "review", key: "review" },
+    { label: "返回修改（edit）", intent: "edit", key: "edit" },
+  ])(
+    "$label：带回勾选值（requiredEquipment 通道），不扣款、不建单",
+    async ({ intent, key }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.delete("intent");
+      form.set("intent", intent);
+      form.append("requiredEquipment", "ute");
+      form.append("requiredEquipment", "trailer");
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: Record<string, unknown>;
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.requiredEquipment).toEqual(["ute", "trailer"]);
+      // review / edit 的 values 记录不含多选键（另走通道）。
+      const values = result.data[key] as Record<string, unknown>;
+      expect("requiredEquipment" in values).toBe(false);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+    },
+  );
+
+  it("提交顺序与固定顺序不同（van,car）：Job 按 EQUIPMENT_IDS 固定顺序存（Core 规范化）", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.append("requiredEquipment", "van");
+    form.append("requiredEquipment", "car");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.requiredEquipment).toEqual(["car", "van"]);
+  });
+});
+
 describe("/requester/jobs/new loader", () => {
   function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
     return {

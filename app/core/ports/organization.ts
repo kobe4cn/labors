@@ -1,0 +1,82 @@
+// Organization 领域类型、错误与 OrganizationRepository（#466 从 ports.ts 拆出）。
+
+/** Organization 成员的角色（#184，ADR 0007）：创建者是 admin，可以有多个。 */
+export type OrganizationMemberRole = "admin" | "member";
+
+/** 以企业身份使用平台的 Requester（GLOSSARY：Organization）。 */
+export interface Organization {
+  id: string;
+  name: string;
+  /** 新西兰企业编号：13 位数字，注册时只校验格式，不向外部核验。 */
+  nzbn: string;
+  /** GST 号：可空，8–9 位数字。 */
+  gstNumber?: string;
+  createdAt: Date;
+}
+
+/** Organization 的成员（GLOSSARY：Member），只能是 requester。 */
+export interface OrganizationMember {
+  orgId: string;
+  userId: string;
+  role: OrganizationMemberRole;
+}
+
+/**
+ * removeOrganizationMember 的结果：删到返回 "removed"；目标不是该
+ * Organization 的 Member 返回 "notMember"；目标是该 org 唯一的
+ * admin 时拒绝删除、返回 "lastAdmin"（至少留一个管理员，含并发）。
+ */
+export type OrganizationMemberRemoval = "removed" | "notMember" | "lastAdmin";
+
+/**
+ * addOrganizationMember 时该用户已是这个 Organization 的 Member
+ * （含并发下撞 (org_id, user_id) 唯一约束，#184）。调用方用
+ * instanceof 判断。信息里不带手机号（日志只露后 3 位的约定）。
+ */
+export class OrganizationMemberExistsError extends Error {
+  constructor() {
+    super("addOrganizationMember: user is already a member");
+    this.name = "OrganizationMemberExistsError";
+  }
+}
+
+/** Organization 与 Member 的持久化（#466 从 Repository 拆出）。 */
+export interface OrganizationRepository {
+  /**
+   * 注册 Organization（#184）：id 由仓库分配；name / nzbn / gstNumber
+   * 已由 core 层校验（app/core/organization.ts），仓库不再校验。
+   * createdAt 用调用方（经 Clock）给的值。
+   */
+  createOrganization(org: Omit<Organization, "id">): Promise<Organization>;
+  getOrganization(id: string): Promise<Organization | undefined>;
+  /**
+   * 单事务建组织并把 adminUserId 加为 admin 成员（#247，ADR 0005）：
+   * 组织和成员要么都写入、要么都不写，第二步失败不会留下没有管理员
+   * 的孤儿组织。注册（register）只走这一条路。
+   */
+  createOrganizationWithAdmin(
+    org: Omit<Organization, "id">,
+    adminUserId: string,
+  ): Promise<Organization>;
+  /**
+   * 加入 Member：该用户已是成员（含并发撞 (org_id, user_id) 唯一
+   * 约束）时抛 OrganizationMemberExistsError。
+   */
+  addOrganizationMember(member: OrganizationMember): Promise<OrganizationMember>;
+  /**
+   * 移除 Member（#184，ADR 0005）：目标是该 org 唯一的 admin 时拒绝
+   * 删除、返回 "lastAdmin"（至少留一个管理员，含并发移除两个管理员，
+   * 不能先读后写）；目标不是成员返回 "notMember"；删到返回 "removed"。
+   */
+  removeOrganizationMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMemberRemoval>;
+  /** 实时查成员关系（ADR 0007：每次以 Organization 名义操作都查库，不缓存）。 */
+  getOrganizationMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMember | undefined>;
+  /** 该 org 的全部成员，按加入顺序。 */
+  listOrganizationMembers(orgId: string): Promise<OrganizationMember[]>;
+}

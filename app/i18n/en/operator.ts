@@ -116,4 +116,12 @@ export default {
     "There is nothing to pay out right now. It may already have been paid out — refresh to see the latest batch.",
   "operator.payouts.error.payoutFailed":
     "The payout failed. Check the server logs and try again.",
+  // Per-batch drawer (#376): paid amounts per Worker; the total counts the
+  // paid amounts only (this ticket's decided comment) and matches the
+  // history row's total. The close button reuses common.ui.close.
+  "operator.payouts.drawer.title": "Payout detail",
+  "operator.payouts.drawer.column.worker": "Worker",
+  "operator.payouts.drawer.column.paid": "Paid",
+  "operator.payouts.drawer.column.recovered": "Recovered",
+  "operator.payouts.drawer.total": "Total paid",
 } as const;

@@ -1,6 +1,6 @@
 // Worker 的 Assignment 详情 Timeline 纯函数（#301）：从 Assignment 推
 // 5 个节点（已抢单 → 已签到 → 已提交完工凭证 → 已验收 → 已打款），
-// 6 种状态各断言节点 state 序列与时间有无（done 步带发生时刻，
+// 7 种状态各断言节点 state 序列与时间有无（done 步带发生时刻，
 // current / upcoming 不带时间），另断言标签字典序与 en / zh-CN 的
 // 格式化串（NZDT +13）。rejected / disputed 的判法见 #237 上的
 // sandcastle:decided 评论（选项 A）。
@@ -48,6 +48,10 @@ function assignmentIn(status: AssignmentStatus): Assignment {
       return { ...checkedIn, status, evidence, disputedAt: T_ACCEPT };
     case "accepted":
       return { ...checkedIn, status, evidence, acceptedAt: T_ACCEPT };
+    case "withdrawn":
+      // 免责退出只发生在 Check-in 之后（Variation 被拒，#398 只加状态；
+      // 退出时最后一条 Variation 已是 rejected，时间线不读它）。
+      return { ...checkedIn, status };
   }
 }
 
@@ -60,7 +64,7 @@ function times(items: ReturnType<typeof assignmentTimeline>): boolean[] {
   return items.map((item) => item.time !== undefined);
 }
 
-describe("assignmentTimeline：6 种状态的节点 state 与时间", () => {
+describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
   it.each([
     ["grabbed", ["done", "current", "upcoming", "upcoming", "upcoming"]],
     ["checkedIn", ["done", "done", "current", "upcoming", "upcoming"]],
@@ -72,6 +76,9 @@ describe("assignmentTimeline：6 种状态的节点 state 与时间", () => {
     // 前四个 done，「已打款」一律 upcoming：账本按 Worker 汇总，单张
     // 工单拿不到打款时刻。
     ["accepted", ["done", "done", "done", "done", "upcoming"]],
+    // 免责退出在 Check-in 后终止（前两步 done），同 accepted 一样没有
+    // current；退出时刻不在 Assignment 上，时间线不新增节点。
+    ["withdrawn", ["done", "done", "upcoming", "upcoming", "upcoming"]],
   ] as const)("%s", (status, expected) => {
     // done 步带时间、current / upcoming 不带：按 state 序列同步断言时间
     // 有无，两条断言不会对不上。

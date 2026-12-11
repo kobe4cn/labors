@@ -45,8 +45,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.accepted": "已验收",
   "common.status.paidOut": "已打款",
   "common.status.cancelled": "已取消",
+  "common.status.expired": "已过期",
   "common.status.rejected": "已拒绝",
   "common.status.disputed": "争议中",
+  "common.status.withdrawn": "已免责退出",
   // 价格
   "common.price.total": "合计应付",
   // UI 组件展示页（/dev/ui）
@@ -146,6 +148,13 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.devUi.shells.requesterMobileNavLabel": "发单方手机导航",
   "common.devUi.shells.operatorNavLabel": "运营主导航",
   "common.watermark.noLocation": "未提供定位",
+  // Equipment 显示名（#383）：Requester 发布表单与之后的 Worker 设置页
+  // 共用；译名与 GLOSSARY「Equipment」一致，id 来自 core 的 EQUIPMENT_IDS。
+  "common.equipment.label": "所需设备",
+  "common.equipment.car": "轿车",
+  "common.equipment.ute": "Ute",
+  "common.equipment.van": "厢式货车",
+  "common.equipment.trailer": "Trailer",
 };
 
 export default zhCN;

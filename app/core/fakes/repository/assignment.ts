@@ -1,0 +1,188 @@
+// 内存 Repository 的 Assignment 部分（原子 Grab、条件推进）（#466 从 fakes.ts 拆出）。
+
+import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import type {
+  Assignment,
+  AssignmentPrecondition,
+  AssignmentRepository,
+  GeoFix,
+  Variation,
+} from "../../ports";
+import { hasPendingVariation } from "../../variation";
+import { copyJob, InMemoryJobStore } from "./job";
+
+/**
+ * 存储里的 Assignment 是否仍满足条件更新的前置条件（见 ports.ts）。
+ * Variation 两个条件（#18）：条数挡住同一快照上的两次提出互相覆盖，
+ * 最后一条是否 pending 挡住「读快照后别人才提出」的并发窗口。
+ */
+function matchesPrecondition(
+  stored: Assignment,
+  expected: AssignmentPrecondition,
+): boolean {
+  return (
+    stored.status === expected.status &&
+    stored.rejections.length === expected.rejections &&
+    stored.variations.length === expected.variations &&
+    hasPendingVariation(stored) === expected.variationPending
+  );
+}
+
+/** 定位深拷贝：capturedAt 要新的 Date，其余是原始值（#165）。 */
+function copyGeoFix(location: GeoFix): GeoFix {
+  return { ...location, capturedAt: new Date(location.capturedAt) };
+}
+
+/** Variation 深拷贝（#18）：note 复制成新对象，三个时刻都要新的 Date。 */
+function copyVariation(variation: Variation): Variation {
+  return {
+    ...variation,
+    note: { ...variation.note },
+    proposedAt: new Date(variation.proposedAt),
+    // 已响应 / 已退出时才拷贝，pending 时不多出这两个键
+    ...(variation.respondedAt === undefined
+      ? {}
+      : { respondedAt: new Date(variation.respondedAt) }),
+    ...(variation.withdrawnAt === undefined
+      ? {}
+      : { withdrawnAt: new Date(variation.withdrawnAt) }),
+  };
+}
+
+function copyAssignment(assignment: Assignment): Assignment {
+  return {
+    ...assignment,
+    grabbedAt: new Date(assignment.grabbedAt),
+    checkedInAt:
+      assignment.checkedInAt === undefined
+        ? undefined
+        : new Date(assignment.checkedInAt),
+    // 未提供定位时不放键（#165「字段不存在」），下同
+    ...(assignment.checkInLocation === undefined
+      ? {}
+      : { checkInLocation: copyGeoFix(assignment.checkInLocation) }),
+    // #20：多张 Check-in 照片，数组深拷贝，没有时不放键
+    ...(assignment.beforePhotoRefs === undefined
+      ? {}
+      : { beforePhotoRefs: [...assignment.beforePhotoRefs] }),
+    evidence:
+      assignment.evidence === undefined
+        ? undefined
+        : {
+            photoRefs: [...assignment.evidence.photoRefs],
+            note: { ...assignment.evidence.note },
+            submittedAt: new Date(assignment.evidence.submittedAt),
+            ...(assignment.evidence.location === undefined
+              ? {}
+              : { location: copyGeoFix(assignment.evidence.location) }),
+          },
+    variations: assignment.variations.map(copyVariation),
+    rejections: assignment.rejections.map((r) => ({
+      reason: { ...r.reason },
+      photoRefs: [...r.photoRefs],
+      rejectedAt: new Date(r.rejectedAt),
+      // 旧数据没有 evidencePhotoRefs 时也不多出这个键（#321）
+      ...(r.evidencePhotoRefs === undefined
+        ? {}
+        : { evidencePhotoRefs: [...r.evidencePhotoRefs] }),
+    })),
+    disputedAt:
+      assignment.disputedAt === undefined
+        ? undefined
+        : new Date(assignment.disputedAt),
+    reminderSentAt:
+      assignment.reminderSentAt === undefined
+        ? undefined
+        : new Date(assignment.reminderSentAt),
+    acceptedAt:
+      assignment.acceptedAt === undefined
+        ? undefined
+        : new Date(assignment.acceptedAt),
+  };
+}
+
+/** Assignment 层（#466）。 */
+export class InMemoryAssignmentStore extends InMemoryJobStore implements AssignmentRepository {
+  private readonly assignments: Assignment[] = [];
+
+  async claimJob(
+    jobId: string,
+    workerId: string,
+    at: Date,
+  ): Promise<Assignment | undefined> {
+    const job = this.jobs.get(jobId);
+    if (job === undefined || job.status !== "open") {
+      return undefined;
+    }
+    // 检查与置位之间不能 await（Grab 必须原子，ADR 0005）：
+    // 同步段内完成，并发的第二次 claim 会看到 grabbed 而失败。
+    this.jobs.set(jobId, { ...copyJob(job), status: "grabbed" });
+    const assignment: Assignment = {
+      id: crypto.randomUUID(),
+      jobId,
+      workerId,
+      requesterId: job.requesterId,
+      status: "grabbed",
+      grabbedAt: new Date(at),
+      variations: [],
+      rejections: [],
+    };
+    this.assignments.push(assignment);
+    return copyAssignment(assignment);
+  }
+
+  async getAssignment(id: string): Promise<Assignment | undefined> {
+    const assignment = this.assignments.find((a) => a.id === id);
+    return assignment === undefined ? undefined : copyAssignment(assignment);
+  }
+
+  async transitionAssignment(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+  ): Promise<Assignment | undefined> {
+    const index = this.assignments.findIndex((a) => a.id === next.id);
+    // 检查与替换之间不能 await（同 claimJob）：并发的第二次
+    // transition 会看到已推进的状态而失败，不会重复记账。
+    if (index === -1 || !matchesPrecondition(this.assignments[index], expected)) {
+      return undefined;
+    }
+    const stored = copyAssignment(next);
+    this.assignments[index] = stored;
+    return copyAssignment(stored);
+  }
+
+  async transitionAssignmentWithEntries(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    entries: NewLedgerEntry[],
+  ): Promise<Assignment | undefined> {
+    const index = this.assignments.findIndex((a) => a.id === next.id);
+    if (index === -1 || !matchesPrecondition(this.assignments[index], expected)) {
+      return undefined;
+    }
+    // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
+    // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
+    const previous = this.assignments[index];
+    const stored = copyAssignment(next);
+    this.assignments[index] = stored;
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.assignments[index] = previous;
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyAssignment(stored);
+  }
+
+  async listAssignments(): Promise<Assignment[]> {
+    return this.assignments.map(copyAssignment);
+  }
+}

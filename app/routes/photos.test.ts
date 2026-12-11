@@ -183,7 +183,7 @@ async function seedAssignment(photoRefs: {
             })),
           }),
     },
-    { status: "grabbed", rejections: 0 },
+    { status: "grabbed", rejections: 0, variations: 0, variationPending: false },
   );
   if (saved === undefined) {
     throw new Error("seedAssignment: transitionAssignment failed");

@@ -316,10 +316,14 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
       repo.transitionAssignment(advance(1), {
         status: "grabbed",
         rejections: 0,
+        variations: 0,
+        variationPending: false,
       }),
       repo.transitionAssignment(advance(2), {
         status: "grabbed",
         rejections: 0,
+        variations: 0,
+        variationPending: false,
       }),
     ]);
     const winner = results.find((r) => r !== undefined);
@@ -928,7 +932,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
   });
 });
 
-describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
+describePg("transitionAssignmentWithEntries 事务回滚（#99）", () => {
   let pool: Pool;
   let repo: PostgresRepository;
 
@@ -975,6 +979,8 @@ describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
     await repo.transitionAssignment(submitted, {
       status: "grabbed",
       rejections: 0,
+      variations: 0,
+      variationPending: false,
     });
 
     const accepted: Assignment = {
@@ -985,13 +991,20 @@ describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
     // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
     // 注入；此时上面的状态 UPDATE 已在事务里执行过，必须一起回滚）
     await expect(
-      repo.transitionAssignmentWithEntry(
+      repo.transitionAssignmentWithEntries(
         accepted,
-        { status: "evidenceSubmitted", rejections: 0 },
         {
-          ...acceptanceEntry(job.id),
-          amount: 10_000_000_000_000_000_000,
+          status: "evidenceSubmitted",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
         },
+        [
+          {
+            ...acceptanceEntry(job.id),
+            amount: 10_000_000_000_000_000_000,
+          },
+        ],
       ),
     ).rejects.toThrow(/ledger_entries/);
 
@@ -1002,10 +1015,15 @@ describePg("transitionAssignmentWithEntry 事务回滚（#99）", () => {
     expect(await repo.listLedgerEntries()).toEqual([]);
 
     // 重试（金额合法）：两步一起落库
-    const done = await repo.transitionAssignmentWithEntry(
+    const done = await repo.transitionAssignmentWithEntries(
       accepted,
-      { status: "evidenceSubmitted", rejections: 0 },
-      acceptanceEntry(job.id),
+      {
+        status: "evidenceSubmitted",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+      },
+      [acceptanceEntry(job.id)],
     );
     expect(done?.status).toBe("accepted");
     const entries = await repo.listLedgerEntries();

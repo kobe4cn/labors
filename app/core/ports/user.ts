@@ -1,0 +1,125 @@
+// 用户、Operator 权限领域类型、错误与 UserRepository（#466 从 ports.ts 拆出）。
+
+import type { Lang } from "../../i18n";
+
+/**
+ * 账号角色（#7 的决定）：一个手机号只对应一个角色；
+ * Operator 不能自助注册（由运营在内部创建）。
+ */
+export type UserRole = "requester" | "worker" | "operator";
+
+/**
+ * Operator 的运营权限白名单（ADR 0006）：general=普通运营，finance=财务。
+ * 白名单只在这一处定义，将来加第三种权限（ADR 0006）只改这里。
+ * 权限只对 role=operator 的用户有意义；只能由种子 / 内部脚本设置，
+ * 没有界面授予入口，也不出现在任何表单或 action 里。
+ */
+export const OPERATOR_PERMISSIONS = ["general", "finance"] as const;
+
+/** Operator 的运营权限（ADR 0006），取值见 OPERATOR_PERMISSIONS。 */
+export type OperatorPermission = (typeof OPERATOR_PERMISSIONS)[number];
+
+/** v 是否在 OPERATOR_PERMISSIONS 白名单里：读回 fail-closed 与写入校验共用。 */
+export function isOperatorPermission(v: unknown): v is OperatorPermission {
+  return (
+    typeof v === "string" &&
+    (OPERATOR_PERMISSIONS as readonly string[]).includes(v)
+  );
+}
+
+/**
+ * createUser 时手机号已注册（含并发下撞唯一约束）。调用方用 instanceof
+ * 判断，不要匹配错误文案。信息里不带手机号（日志只露后 3 位的约定）。
+ */
+export class PhoneAlreadyRegisteredError extends Error {
+  constructor() {
+    super("createUser: phone already registered");
+    this.name = "PhoneAlreadyRegisteredError";
+  }
+}
+
+/**
+ * createUser 的 operatorPermission 不被允许：非 Operator（requester /
+ * worker）带了权限，或取值不在 OPERATOR_PERMISSIONS 白名单里（ADR 0006）。
+ * 调用方用 instanceof 判断。
+ */
+export class OperatorPermissionNotAllowedError extends Error {
+  constructor(message = "createUser: operatorPermission is only allowed for operators") {
+    super(message);
+    this.name = "OperatorPermissionNotAllowedError";
+  }
+}
+
+/**
+ * createUser 的 operatorPermission 入参校验（ADR 0006）：内存版与
+ * PostgreSQL 版共用，保证两个实现行为一致。写库前调用，抛
+ * OperatorPermissionNotAllowedError 时不产生任何副作用。只放行
+ * undefined（=没传）和白名单里的两个值，其余（含 null）一律拒绝。
+ */
+export function assertOperatorPermissionAllowed(
+  role: UserRole,
+  operatorPermission: OperatorPermission | undefined,
+): void {
+  if (operatorPermission !== undefined && role !== "operator") {
+    throw new OperatorPermissionNotAllowedError();
+  }
+  if (operatorPermission !== undefined && !isOperatorPermission(operatorPermission)) {
+    throw new OperatorPermissionNotAllowedError(
+      "createUser: operatorPermission must be one of OPERATOR_PERMISSIONS",
+    );
+  }
+}
+
+/** 注册用户：手机号按 E.164 保存（app/auth/otp.ts 的 normalizePhone）。 */
+export interface User {
+  id: string;
+  /** E.164 格式（如 +64211234567），全库唯一。 */
+  phone: string;
+  role: UserRole;
+  /** 界面语言；注册时未选则为空，用默认英文。 */
+  lang?: Lang;
+  /** 会话版本号（#113）：登录时写进会话，退出时加 1 作废该用户所有会话。 */
+  sessionVersion: number;
+  /**
+   * Operator 的运营权限（ADR 0006）：只对 role=operator 有效，取值
+   * 必须在 OPERATOR_PERMISSIONS 白名单里。没设权限的 Operator 按
+   * 普通运营（general）对待（最小权限）；读回白名单外的脏值时
+   * 同样不放这个键（fail-closed，#216）。
+   */
+  operatorPermission?: OperatorPermission;
+  createdAt: Date;
+}
+
+/** 用户与会话版本号的持久化（#466 从 Repository 拆出）。 */
+export interface UserRepository {
+  /**
+   * 注册新用户：不传 id 时生成；手机号已注册时抛
+   * PhoneAlreadyRegisteredError（并发下同样抛它，不冒成 500）。createdAt 由仓库记录创建时刻。
+   */
+  createUser(input: {
+    id?: string;
+    phone: string;
+    role: UserRole;
+    lang?: Lang;
+    /**
+     * 只对 operator 有效，取值必须在 OPERATOR_PERMISSIONS 白名单里；
+     * 违反任一条抛 OperatorPermissionNotAllowedError（写库前，#216）。
+     */
+    operatorPermission?: OperatorPermission;
+  }): Promise<User>;
+  getUser(id: string): Promise<User | undefined>;
+  getUserByPhone(phone: string): Promise<User | undefined>;
+  /** 更新界面语言；用户不存在时抛错。 */
+  updateUserLang(id: string, lang: Lang): Promise<void>;
+  /**
+   * 会话版本号加 1（#113）：作废该用户已签出的所有会话 cookie。
+   * 带期望版本的条件更新（必须是单条原子 UPDATE，不能先读后写，
+   * ADR 0005）：只有该用户当前 session_version 与 expectedVersion
+   * 相等时才加 1；不匹配（cookie 已因退出 / 号被顶而作废）或用户
+   * 不存在时影响 0 行、静默无操作（不抛错，与 updateUserLang 不同：
+   * 退出时用户可能已被删，旧 cookie 本就解析不出用户，无需报错）。
+   * 不带条件的话，已作废的旧 cookie 还能反复递增版本号，把用户每次
+   * 重新登录拿到的新会话踢下线（PR #137 review 打回）。
+   */
+  bumpSessionVersion(id: string, expectedVersion: number): Promise<void>;
+}
