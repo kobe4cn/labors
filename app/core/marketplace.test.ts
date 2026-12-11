@@ -1737,6 +1737,26 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     }
   });
 
+  it("changeJobPrice 读账本时插入 Grab：改价被拒，Job 按原价 grabbed，账本不动（#482）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const original = repo.listLedgerEntries.bind(repo);
+    vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
+      const snapshot = await original();
+      await marketplace.grab("w1", job.id);
+      return snapshot;
+    });
+
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 12_000),
+    ).rejects.toThrow(/no longer open/);
+
+    const current = await marketplace.getJob(job.id);
+    expect(current?.status).toBe("grabbed");
+    expect(current?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
   it("网关扣款失败：价格和账本都不动", async () => {
     const { marketplace, payments } = await setup();
     const job = await marketplace.publishJob({

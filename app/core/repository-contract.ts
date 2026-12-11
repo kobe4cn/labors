@@ -733,6 +733,66 @@ export function repositoryContract(
       expect(await repo.listAssignments()).toHaveLength(2);
     });
 
+    it("claimJob 的 limits 计数：rejected 计入、disputed 不计入、别的 Worker 的进行中单不占本人名额（#482）", async () => {
+      const limits = { maxConcurrent: 2 };
+      const expectConcurrencyLimit = async (jobId: string) => {
+        const error = await repo
+          .claimJob(jobId, "worker-1", GRABBED_AT, limits)
+          .then(
+            (value) => {
+              throw new Error(`claimJob 意外成功：${value?.id}`);
+            },
+            (e: unknown) => e,
+          );
+        expect(isGrabRejectedError(error)).toBe(true);
+        if (isGrabRejectedError(error)) {
+          expect(error.code).toBe("concurrencyLimit");
+        }
+        expect((await repo.getJob(jobId))?.status).toBe("open");
+      };
+      // worker-2 占着 2 张进行中，不影响 worker-1 的名额
+      for (const [n, start] of [
+        [11, 9],
+        [13, 10],
+      ]) {
+        const other = await repo.saveJob(newJobWithWindow(n, start, start + 1));
+        await claimOrFail(repo, other.id, "worker-2", limits);
+      }
+      // 时段互不重叠：[9,10) [10,11) [11,12)
+      const first = await repo.saveJob(newJobWithWindow(1, 9, 10));
+      const firstClaim = await claimOrFail(repo, first.id, "worker-1", limits);
+      const second = await repo.saveJob(newJobWithWindow(3, 10, 11));
+      await claimOrFail(repo, second.id, "worker-1", limits);
+      const third = await repo.saveJob(newJobWithWindow(5, 11, 12));
+
+      // first 被打回（rejected）仍计入：第 3 张被拦
+      const rejected: Assignment = { ...firstClaim, status: "rejected" };
+      expect(
+        await repo.transitionAssignment(
+          rejected,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      await expectConcurrencyLimit(third.id);
+
+      // first 进入 Dispute（disputed）后不计入：第 3 张能抢
+      const disputed: Assignment = {
+        ...rejected,
+        status: "disputed",
+        disputedAt: new Date("2026-01-06T09:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          disputed,
+          preWithoutVariations("rejected", 0),
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.claimJob(third.id, "worker-1", GRABBED_AT, limits),
+      ).toBeDefined();
+      expect((await repo.getJob(third.id))?.status).toBe("grabbed");
+    });
+
     it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");
