@@ -29,18 +29,27 @@ import {
 
 /**
  * 生产环境的支付网关是惰性的（#235，#49 人的决定 A1）：组装 Marketplace
- * 不抛错（grab 等不动钱的命令在生产可用），但 charge / payout 一旦被调用
- * 就抛「支付网关尚未接入」——真实支付未接（#5），静默回退到 fake 会把
+ * 不抛错（grab 等不动钱的命令在生产可用），但动钱的方法（charge /
+ * payout / 收款三方法）一旦被调用就抛「支付网关尚未接入」——真实支付
+ * 未接（#5），静默回退到 fake 会把
  * 动钱的路径跑在假网关上。支付入口的显隐仍由 isPaymentGatewayAvailable
  * 判断，路由不靠这条错误文案。
  */
 function serverPaymentGateway(): PaymentGateway {
   if (isProduction()) {
-    const unavailable = (): Promise<{ reference: string }> =>
+    const unavailable = (): Promise<never> =>
       Promise.reject(
         new Error("支付网关尚未接入：真实网关接入前，生产环境不能收款或打款"),
       );
-    return { charge: unavailable, payout: unavailable };
+    // #515 给端口加了收款三方法；Stripe 适配器还没接线（#23 子票 6），
+    // 生产环境一律保持「尚未接入」
+    return {
+      charge: unavailable,
+      payout: unavailable,
+      createPaymentIntent: unavailable,
+      getPaymentIntent: unavailable,
+      refund: unavailable,
+    };
   }
   return new FakePaymentGateway();
 }

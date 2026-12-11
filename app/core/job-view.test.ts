@@ -24,7 +24,7 @@ const OTHER_REQUESTER = viewer("requester-2", "requester");
 const WORKER = viewer("worker-1", "worker");
 const OTHER_WORKER = viewer("worker-2", "worker");
 
-/** 覆盖 Job 全部 15 个键的 fixture：地址四字段与 category 快照都在。 */
+/** 覆盖 Job 全部 22 个键的 fixture：地址、送货字段与 category 快照都在。 */
 function jobWithAddress(): Job {
   return {
     id: "job-1",
@@ -39,6 +39,13 @@ function jobWithAddress(): Job {
     addressSuburb: "Ōtāhuhu",
     addressCity: "Auckland",
     addressPostcode: "1062",
+    dropoffStreet: "88 Anzac Ave",
+    dropoffSuburb: "Auckland Central",
+    dropoffCity: "Auckland",
+    dropoffPostcode: "1010",
+    pickupReference: "PKG-772019",
+    cargoSize: "Fits in a station wagon",
+    cargoWeightKg: 12,
     category: {
       categoryId: "plumbing",
       callOutFee: 8_000,
@@ -143,6 +150,13 @@ describe("jobViewFor", () => {
           addressSuburb: "Ōtāhuhu",
           addressCity: "Auckland",
           addressPostcode: "1062",
+          // 送货字段（#473）：完整视图连同 Pickup Reference、送达地址
+          // 一起给（本单 Worker 拿完整地址的档位才拿得到）。
+          dropoffStreet: "88 Anzac Ave",
+          dropoffSuburb: "Auckland Central",
+          dropoffCity: "Auckland",
+          dropoffPostcode: "1010",
+          pickupReference: "PKG-772019",
         });
       } else {
         expect(view, viewerLabel).not.toHaveProperty("addressStreet");
@@ -151,7 +165,19 @@ describe("jobViewFor", () => {
           addressSuburb: "Ōtāhuhu",
           addressCity: "Auckland",
         });
+        // Pickup Reference 与送达地址四字段（#473，#12 决定 5）：
+        // 与取货 street / postcode 同一批被裁掉。
+        expect(view, viewerLabel).not.toHaveProperty("pickupReference");
+        expect(view, viewerLabel).not.toHaveProperty("dropoffStreet");
+        expect(view, viewerLabel).not.toHaveProperty("dropoffSuburb");
+        expect(view, viewerLabel).not.toHaveProperty("dropoffCity");
+        expect(view, viewerLabel).not.toHaveProperty("dropoffPostcode");
       }
+      // cargoSize / cargoWeightKg（#473）对所有人可见，与档位无关。
+      expect(view, viewerLabel).toMatchObject({
+        cargoSize: "Fits in a station wagon",
+        cargoWeightKg: 12,
+      });
     },
   );
 
@@ -162,6 +188,27 @@ describe("jobViewFor", () => {
     const view = jobViewFor(OTHER_WORKER, job, undefined);
 
     expect(view.requiredEquipment).toEqual(["ute", "trailer"]);
+  });
+
+  it("Pickup Reference 和送达地址对未 Grab 的 Worker 被裁掉（restricted），cargoSize / cargoWeightKg 保留（#473）", () => {
+    const job = jobWithAddress();
+    expect(job.status).toBe("open");
+
+    const view = jobViewFor(OTHER_WORKER, job, undefined);
+
+    for (const key of [
+      "pickupReference",
+      "dropoffStreet",
+      "dropoffSuburb",
+      "dropoffCity",
+      "dropoffPostcode",
+    ] as const) {
+      expect(view).not.toHaveProperty(key);
+    }
+    expect(view).toMatchObject({
+      cargoSize: "Fits in a station wagon",
+      cargoWeightKg: 12,
+    });
   });
 
   it("expiryReminderSentAt 是 restricted：无权限查看者的裁剪视图里没有该键（#392）", () => {
@@ -190,6 +237,11 @@ describe("jobViewFor", () => {
     delete job.addressPostcode;
     delete job.publishedBy; // restricted（#184 新增），本用例只看地址缺失的情况
     delete job.expiryReminderSentAt; // restricted（#392 新增），同上
+    delete job.dropoffStreet; // restricted（#473 新增），同上
+    delete job.dropoffSuburb;
+    delete job.dropoffCity;
+    delete job.dropoffPostcode;
+    delete job.pickupReference;
 
     const view = jobViewFor(OTHER_WORKER, job, undefined);
 

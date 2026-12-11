@@ -234,6 +234,59 @@ export function repositoryContract(
       expect(await repo.getJob(equipped.id)).toEqual(bare);
     });
 
+    it("saveJob 带送货字段（送达地址、Pickup Reference、尺寸、重量）原样读回；没给（旧 Job）时读回没有这些键；updateJob 清空生效（#473）", async () => {
+      // 没给送货字段：读回没有这些键（旧 Job 形态）。
+      const plain = await repo.saveJob(newJob(1));
+      for (const key of [
+        "dropoffStreet",
+        "dropoffSuburb",
+        "dropoffCity",
+        "dropoffPostcode",
+        "pickupReference",
+        "cargoSize",
+        "cargoWeightKg",
+      ] as const) {
+        expect(key in plain).toBe(false);
+      }
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      const delivery = await repo.saveJob({
+        ...newJob(2),
+        dropoffStreet: "88 Anzac Ave",
+        dropoffSuburb: "Auckland Central",
+        dropoffCity: "Auckland",
+        dropoffPostcode: "1010",
+        pickupReference: "PKG-772019",
+        cargoSize: "Fits in a station wagon",
+        cargoWeightKg: 12,
+      });
+      expect(delivery).toMatchObject({
+        dropoffStreet: "88 Anzac Ave",
+        dropoffSuburb: "Auckland Central",
+        dropoffCity: "Auckland",
+        dropoffPostcode: "1010",
+        pickupReference: "PKG-772019",
+        cargoSize: "Fits in a station wagon",
+        cargoWeightKg: 12,
+      });
+      // toEqual 整体比较：cargoWeightKg 在 PG 读回是 number，形状要一致。
+      expect(await repo.getJob(delivery.id)).toEqual(delivery);
+
+      // updateJob 清掉全部送货字段（键消失，与 NULL 对齐）。
+      const {
+        dropoffStreet: _s,
+        dropoffSuburb: _su,
+        dropoffCity: _c,
+        dropoffPostcode: _p,
+        pickupReference: _r,
+        cargoSize: _sz,
+        cargoWeightKg: _kg,
+        ...bare
+      } = delivery;
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(delivery.id)).toEqual(bare);
+    });
+
     it("requiredEquipment 读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
       const saved = await repo.saveJob({
         ...newJob(1),

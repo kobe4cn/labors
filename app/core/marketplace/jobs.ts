@@ -222,6 +222,13 @@ export interface JobCommands {
   publishJob(input: PublishJobInput): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
   /**
+   * Job 的联系电话（#508，#10 人的决定）：Organization 名义发布的 Job
+   * 取 publishedBy 用户的电话，个人发布取 requester 本人。Job、用户不
+   * 存在或电话为空串都返回 undefined，不抛错（调用方拿不到就是拿不到，
+   * 不区分原因）。
+   */
+  getJobContactPhone(jobId: string): Promise<string | undefined>;
+  /**
    * Worker 资料（#378）：可见性过滤的输入（#387 在命令层用，
    * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
    */
@@ -348,6 +355,20 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     getJob(id) {
       return repo.getJob(id);
+    },
+
+    async getJobContactPhone(jobId) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        return undefined;
+      }
+      // Organization 名下的 Job 的 requesterId 是 orgId（ADR 0007），
+      // 必须先看 publishedBy（#10 人的决定）。
+      const user = await repo.getUser(job.publishedBy ?? job.requesterId);
+      if (user === undefined || user.phone === "") {
+        return undefined;
+      }
+      return user.phone;
     },
 
     getWorkerProfile(workerId) {
