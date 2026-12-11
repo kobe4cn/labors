@@ -127,6 +127,20 @@ async function withoutWrite(fn: () => Promise<unknown>) {
   expect(await state.repo!.listLedgerEntries()).toEqual(ledger);
 }
 
+const PAGE_URL = "http://x/operator/payouts";
+const DATA_URL = "http://x/operator/payouts.data";
+
+/** 建一个非 Operator 账号并登录，返回 Cookie。 */
+async function createUserAndLogin(
+  id: string,
+  phone: string,
+  role: "worker" | "requester",
+): Promise<string> {
+  await state.repo!.createUser({ id, phone, role });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
 /** 建一个 Operator 账号（权限按入参，undefined = 不设权限列）。 */
 async function createOperator(
   id: string,
@@ -528,12 +542,16 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
   // 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
   // 不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏数据）。
   // requireOperator 必须严格比较 "finance"，大小写 / 空白 / 其他值都按 general。
-  it.each([
-    ["\"Finance\"（大小写不对）", "Finance"],
-    ["\" finance \"（带空白）", " finance "],
-    ["\"admin\"（非法值）", "admin"],
-    ["null（空值）", null],
-  ])("权限列为 %s 的 Operator：403，不写库", async (_label, permission) => {
+  it.each(
+    [
+      ["\"Finance\"（大小写不对）", "Finance"],
+      ["\" finance \"（带空白）", " finance "],
+      ["\"admin\"（非法值）", "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, permission] as const),
+    ),
+  )("权限列为 %s 的 Operator 请求 %s：403，不写库", async (_label, url, permission) => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     await acceptedJob(getServerMarketplace());
     const cookie = await createOperator("operator-dirty", "+64219941098");
@@ -548,40 +566,51 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
 
     await withoutWrite(async () => {
       const caught = await catchThrown(() =>
-        operatorPayouts.action(actionArgs({ Cookie: cookie })),
+        operatorPayouts.action(actionArgs({ Cookie: cookie }, { url })),
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     });
   });
 
-  // 单页路由的 .data 请求与页面请求走同一个 action，门禁不能只挡页面。
-  it("Worker / general Operator 用 .data 请求：同样 403，不写库", async () => {
+  // 单页路由的 .data 请求与页面请求走同一个 action，门禁不能只挡页面：
+  // 每种拒绝身份都用 .data URL 再跑一遍（脏值见上面的 it.each）。
+  it("未登录用 .data 请求：302 到登录页，不写库", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     await acceptedJob(getServerMarketplace());
-    await state.repo!.createUser({
-      id: "worker-1",
-      phone: "+64210000002",
-      role: "worker",
-    });
-    const workerCookie = await (
-      await import("../auth/session.server")
-    ).commitLogin(new Request("http://x/"), "worker-1");
-    const generalCookie = await createOperator(
-      "operator-2",
-      "+64210000005",
-      "general",
-    );
 
-    for (const cookie of [workerCookie, generalCookie]) {
-      await withoutWrite(async () => {
-        const caught = await catchThrown(() =>
-          operatorPayouts.action(
-            actionArgs({ Cookie: cookie }, { url: "http://x/operator/payouts.data" }),
-          ),
-        );
-        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-      });
-    }
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({}, { url: DATA_URL })),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+    });
+  });
+
+  it.each([
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    [
+      "general Operator",
+      () => createOperator("operator-2", "+64210000005", "general"),
+    ],
+    ["未设权限的 Operator", () => createOperator("operator-none", "+64219941099")],
+  ])("%s 用 .data 请求：403，不写库", async (_label, login) => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie }, { url: DATA_URL })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
   });
 
   it("跨站 POST（外站 Origin）：抛出 403，不写库", async () => {
