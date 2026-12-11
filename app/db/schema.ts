@@ -17,6 +17,7 @@ import {
 
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
+import type { DisputeVerdictKind } from "../core/dispute";
 import type {
   AssignmentStatus,
   CategoryEvidenceType,
@@ -206,6 +207,51 @@ export const warrantyClaims = pgTable(
     uniqueIndex("warranty_claims_one_open_per_assignment")
       .on(table.assignmentId)
       .where(sql`status in ('open', 'accepted', 'repairSubmitted')`),
+  ],
+);
+
+/**
+ * Dispute 记录（#423，GLOSSARY「Dispute」）：每个 Assignment 至多一条
+ *（assignment_id 是主键，GLOSSARY「每个 Assignment 至多一次 Dispute」）。
+ * 裁决两步留痕：先提交（verdict_kind / worker_bps / submitted_*），
+ * 涉及资金的由财务确认（confirmed_*）后才写账本；resolved_at 是结案
+ * 时刻（确认后 Assignment 仍停在 disputed、不写 acceptedAt，#22 人工
+ * 决定）。说明 / 照片 / Rework 指令的填写命令在后续票，本票只有存储。
+ */
+export const disputes = pgTable(
+  "disputes",
+  {
+    assignmentId: text("assignment_id")
+      .primaryKey()
+      .references(() => assignments.id),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    jobId: text("job_id").notNull(),
+    raisedBy: text("raised_by"),
+    statement: jsonb("statement").$type<LocalizedText>(),
+    photoRefs: jsonb("photo_refs").$type<string[]>().notNull().default([]),
+    reworkOrderedBy: text("rework_ordered_by"),
+    reworkOrderedAt: timestamp("rework_ordered_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    verdictKind: text("verdict_kind").$type<DisputeVerdictKind>(),
+    /** 拆分比例（基点，1–9999）；只有 verdict_kind = 'split' 时非空。 */
+    workerBps: integer("worker_bps"),
+    submittedBy: text("submitted_by"),
+    submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+    confirmedBy: text("confirmed_by"),
+    confirmedAt: timestamp("confirmed_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    // 存储层兜底：verdict_kind 只在四种裁决里（NULL = 还没提交）
+    check(
+      "disputes_verdict_kind_check",
+      sql`${table.verdictKind} in ('payWorker', 'refundRequester', 'split', 'rework')`,
+    ),
   ],
 );
 
