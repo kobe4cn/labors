@@ -4,12 +4,15 @@ import type { Lang } from "./index";
 import { localeOf } from "./datetime";
 
 // 所有语言统一显示「NZ$」前缀（en-NZ 本地符号是「$」，容易被看成美元）。
+// 与语言无关的货币符号由常量提供、不进字典（#507 方案 C），展示与输入共用。
+export const NZD_PREFIX = "NZ$";
+
 export function formatNzd(cents: number, lang: Lang): string {
   const amount = new Intl.NumberFormat(localeOf(lang), {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(Math.abs(cents) / 100);
-  return `${cents < 0 ? "-" : ""}NZ$${amount}`;
+  return `${cents < 0 ? "-" : ""}${NZD_PREFIX}${amount}`;
 }
 
 // 只接受最多两位小数的非负数（如 "120"、"120.5"、"120.50"）。
