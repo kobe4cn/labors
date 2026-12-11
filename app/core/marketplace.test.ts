@@ -994,7 +994,7 @@ describe("listOpenJobs / grab", () => {
     expect((await repo.getAssignment(assignment.id))?.status).toBe("grabbed");
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
-    expect(JSON.stringify(error.mock.calls)).not.toContain(
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
     error.mockRestore();
@@ -2177,7 +2177,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(next.status).toBe("evidenceSubmitted");
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
-    expect(JSON.stringify(error.mock.calls)).not.toContain(
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
     error.mockRestore();
@@ -3022,7 +3022,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     ).toHaveLength(1);
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
-    expect(JSON.stringify(error.mock.calls)).not.toContain(
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
     error.mockRestore();
@@ -4422,7 +4422,7 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     ).toHaveLength(1);
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
-    expect(JSON.stringify(error.mock.calls)).not.toContain(
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
     error.mockRestore();
