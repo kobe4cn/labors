@@ -88,6 +88,25 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.error.invalid": "这个值无效。",
   "worker.me.error.outOfRange": "半径必须是 1 到 200 的整数。",
   "worker.me.error.notFound": "查不到这个城区和城市的组合。",
+  // Tier 卡片（#489）：四档名称沿用 #481 的约定（新人、熟练、资深、认证）；
+  // 数字由组件拼（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
+  "worker.me.tier.section": "等级",
+  "worker.me.tier.current": "当前等级",
+  "worker.me.tier.newcomer": "新人",
+  "worker.me.tier.skilled": "熟练",
+  "worker.me.tier.senior": "资深",
+  "worker.me.tier.certified": "认证",
+  "worker.me.tier.completedJobs": "完成单数",
+  "worker.me.tier.averageRating": "平均分",
+  "worker.me.tier.noRating": "暂无评分",
+  "worker.me.tier.ratingCount": "评分条数",
+  "worker.me.tier.maxConcurrent": "同时接单上限",
+  "worker.me.tier.next": "下一档",
+  "worker.me.tier.jobsShortBefore": "还差",
+  "worker.me.tier.jobsShortAfter": "单",
+  "worker.me.tier.minAverageRating": "平均分需达到",
+  "worker.me.tier.requiresCredential": "需要平台核验的 Credential",
+  "worker.me.tier.reachedTop": "已达最高档。",
 };
 
 export default zhCN;

@@ -90,6 +90,25 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.me.error.invalid": "這個值無效。",
   "worker.me.error.outOfRange": "半徑必須是 1 到 200 的整數。",
   "worker.me.error.notFound": "查不到這個城區和城市的組合。",
+  // Tier 卡片（#489）：四檔名稱沿用 #481 的約定（新人、熟練、資深、認證）；
+  // 數字由組件拼（t 不支援插值，寫法同 warranty 的「文案 + 數值」）。
+  "worker.me.tier.section": "等級",
+  "worker.me.tier.current": "目前等級",
+  "worker.me.tier.newcomer": "新人",
+  "worker.me.tier.skilled": "熟練",
+  "worker.me.tier.senior": "資深",
+  "worker.me.tier.certified": "認證",
+  "worker.me.tier.completedJobs": "完成單數",
+  "worker.me.tier.averageRating": "平均分",
+  "worker.me.tier.noRating": "暫無評分",
+  "worker.me.tier.ratingCount": "評分條數",
+  "worker.me.tier.maxConcurrent": "同時接單上限",
+  "worker.me.tier.next": "下一檔",
+  "worker.me.tier.jobsShortBefore": "還差",
+  "worker.me.tier.jobsShortAfter": "單",
+  "worker.me.tier.minAverageRating": "平均分需達到",
+  "worker.me.tier.requiresCredential": "需要平台核驗的 Credential",
+  "worker.me.tier.reachedTop": "已達最高檔。",
 };
 
 export default zhTW;

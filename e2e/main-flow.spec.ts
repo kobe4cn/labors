@@ -1532,5 +1532,28 @@ test.describe.serial("主链路", () => {
     await expect(radius).toHaveValue("15");
   });
 
+  // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好
+  // 一张 Job 已验收（第一张）、没有任何评分（评分 UI 尚未接入）——
+  // newcomer、1 单、暂无评分、并发上限 3；下一档 skilled 还差 9 单、
+  // 平均分需达到 4.0。卡片本身只读，不影响下面的资料表单。
+  test("Worker 设置页：Tier 卡片显示当前档与升级缺口（#489）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/me");
+
+    // 卡片标题 h2 是「Tier」，资料表单的三个 h2 不含这个词；从标题上
+    // 到卡片容器再断言内容，避免整页文本误命中。
+    const tierCard = page
+      .getByRole("heading", { name: "Tier", exact: true })
+      .locator("xpath=..");
+    await expect(tierCard).toContainText("Current tier");
+    await expect(tierCard).toContainText("Newcomer");
+    await expect(tierCard.getByText("1", { exact: true })).toBeVisible();
+    await expect(tierCard.getByText("No ratings yet")).toBeVisible();
+    await expect(tierCard.getByText("3", { exact: true })).toBeVisible();
+    await expect(tierCard).toContainText("Next tier: Skilled");
+    await expect(tierCard).toContainText("You still need to complete 9 more jobs");
+    await expect(tierCard).toContainText("Your average rating needs to reach 4.0");
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });
