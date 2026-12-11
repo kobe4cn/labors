@@ -4,6 +4,7 @@
 // 字段（Service Area 照旧按它判断），不在这里校验；所需 Equipment 照
 // 旧可以为空（#381）。报错文案不带输入值（隐私与注入面）。
 
+import { NAME_INVISIBLE } from "./display-name";
 import { normalizeJobAddress, type JobAddress } from "./job-address";
 import { PublishJobRejectedError } from "./marketplace/jobs";
 
@@ -22,19 +23,24 @@ export interface DeliveryFields {
  * Pickup Reference 的字符白名单（#474 的 sandcastle:decided）：trim 后
  * 1–64 个字符，只允许 ASCII 字母、数字、空格和 `. _ - #`。白名单同时
  * 挡下斜杠、反斜杠与非 ASCII 近形字符——只禁反斜杠拦不住 "//"。
+ * 导出给发布表单（app/requester/publish-form.ts）共用同一份规则，
+ * 两边的边界不漂移（#597）。
  */
-const PICKUP_REFERENCE = /^[A-Za-z0-9 ._#-]{1,64}$/;
+export const PICKUP_REFERENCE = /^[A-Za-z0-9 ._#-]{1,64}$/;
 
-/** 货物尺寸是自由文本（#12 的决定 3）：trim 后 1–100 个字符。 */
-const MAX_CARGO_SIZE_LENGTH = 100;
+/**
+ * 货物尺寸是自由文本（#12 的决定 3）：trim 后 1–100 个字符。导出给
+ * 发布表单共用（#597）。
+ */
+export const MAX_CARGO_SIZE_LENGTH = 100;
 
-/** 货物重量（整数 kg，#12 的决定 3）：1–10000，字符串只认 ASCII 数字。 */
-const MIN_CARGO_WEIGHT_KG = 1;
-const MAX_CARGO_WEIGHT_KG = 10_000;
-const CARGO_WEIGHT_STRING = /^[0-9]{1,5}$/;
+/** 货物重量（整数 kg，#12 的决定 3）：1–10000，字符串只认 ASCII 数字。导出给发布表单共用（#597）。 */
+export const MIN_CARGO_WEIGHT_KG = 1;
+export const MAX_CARGO_WEIGHT_KG = 10_000;
+export const CARGO_WEIGHT_STRING = /^[0-9]{1,5}$/;
 
-/** C0 控制字符（U+0000–U+001F）和 DEL（U+007F）。 */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/** C0 控制字符（U+0000–U+001F）和 DEL（U+007F）。导出给发布表单共用（#597）。 */
+export const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /** 缺字段（undefined / null / 空串）与格式非法各用一个错误码（#474）。 */
 function missing(field: "dropoffAddress" | "pickupReference" | "cargoSize" | "cargoWeightKg"): never {
@@ -67,6 +73,13 @@ function normalizeCargoSize(raw: unknown): string {
     missing("cargoSize");
   }
   if (typeof raw !== "string") {
+    invalid("cargoSize");
+  }
+  // 零宽 / 双向字符查 trim 前的原串（#475 审查意见）：开头的 U+FEFF 会被
+  // trim 当空白吃掉，只查 trim 后的串会漏。单独的代理字符（PG 的 jsonb
+  // 会静默存成 U+FFFD）另用 isWellFormed 挡、成对的合法，写法与
+  // app/core/credential-type.ts 的名称校验同款。
+  if (NAME_INVISIBLE.test(raw) || !raw.isWellFormed()) {
     invalid("cargoSize");
   }
   const value = raw.trim();

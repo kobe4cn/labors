@@ -11,14 +11,18 @@ import {
   fullWidthDigits,
   invisibleAndBidi,
   nonAsciiLookalikes,
+  nonStrings,
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
 import {
+  DELIVERY_FIELDS,
   MAX_DESCRIPTION_LENGTH,
   MAX_TITLE_LENGTH,
+  parseDeliveryFields,
   parsePrice,
   parsePublishForm,
+  type DeliveryField,
   type PublishField,
 } from "./publish-form";
 
@@ -36,6 +40,27 @@ function validForm(): FormData {
   form.set("addressSuburb", "Ōtāhuhu");
   form.set("addressCity", "Auckland");
   form.set("addressPostcode", "1062");
+  return form;
+}
+
+/** 送货字段的合法值（#597，照 app/db/seed-demo.ts 的 delivery 类 Job）。 */
+const DELIVERY_VALUES: Record<DeliveryField, string> = {
+  dropoffStreet: "128 Ponsonby Road",
+  dropoffSuburb: "Ponsonby",
+  dropoffCity: "Auckland",
+  dropoffPostcode: "1011",
+  pickupReference: "PM-48213",
+  cargoSize: "12 lengths of 4.8 m timber",
+  cargoWeightKg: "180",
+};
+
+/** categoryId 为 delivery 的合法发布表单（#597）：送货类 Job 的解析用例底座。 */
+function validDeliveryForm(): FormData {
+  const form = validForm();
+  form.set("categoryId", "delivery");
+  for (const [field, value] of Object.entries(DELIVERY_VALUES)) {
+    form.set(field, value);
+  }
   return form;
 }
 
@@ -980,6 +1005,301 @@ describe("parsePublishForm：地址四个字段（#382）", () => {
     if (!result.ok) {
       expect(result.errors.addressPostcode).toBe("invalidPostcode");
       expect(result.values.addressPostcode).toBe(postcode);
+    }
+  });
+});
+
+// #597：送货字段。规则与 Core 的 normalizeDeliveryFields 用同一组常量
+//（PICKUP_REFERENCE 白名单、MAX_CARGO_SIZE_LENGTH、CARGO_WEIGHT_STRING
+// 与重量上下限），错误码直接用 Core 的 deliveryFieldMissing /
+// deliveryFieldInvalid；只在 categoryId 是 delivery（不 trim，与 Core 同
+// 一口径）时读取。Core 在扣款前还会再 normalize 一遍，它拒绝的输入这里
+// 必须先挡下。
+describe("parsePublishForm：送货字段（#597）", () => {
+  it("delivery 且 7 个字段齐全合法：ok: true，input.delivery 形状与 Core 输入一致", () => {
+    const result = parsePublishForm(validDeliveryForm());
+    expect(result).toEqual({
+      ok: true,
+      requiredEquipment: [],
+      input: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn and trim the edges.",
+        price: 15000,
+        categoryId: "delivery",
+        requiredEquipment: [],
+        address: {
+          street: "1 Main St",
+          suburb: "Ōtāhuhu",
+          city: "Auckland",
+          postcode: "1062",
+        },
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+        timeWindow: {
+          start: new Date("2027-01-14T20:00:00.000Z"),
+          end: new Date("2027-01-14T22:00:00.000Z"),
+        },
+      },
+    });
+  });
+
+  it("送货字段 trim 后入库：重量字符串转成 number", () => {
+    const form = validDeliveryForm();
+    form.set("dropoffStreet", "  128 Ponsonby Road  ");
+    form.set("pickupReference", "  PM-48213  ");
+    form.set("cargoSize", "  12 lengths of 4.8 m timber ");
+    form.set("cargoWeightKg", " 180 ");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.delivery).toEqual({
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      });
+    }
+  });
+
+  it.each(DELIVERY_FIELDS)(
+    "缺 $field（空串）→ deliveryFieldMissing，values 保留已填的送货字段",
+    (field) => {
+      const form = validDeliveryForm();
+      form.set(field, "");
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors[field]).toBe("deliveryFieldMissing");
+        // 失败时已填的送货字段原样保留，供表单回填。
+        for (const other of DELIVERY_FIELDS) {
+          expect(result.values[other]).toBe(
+            other === field ? "" : DELIVERY_VALUES[other],
+          );
+        }
+      }
+    },
+  );
+
+  it("多个送货字段同时错：一次全部返回，不短路", () => {
+    const form = validDeliveryForm();
+    form.set("dropoffCity", "");
+    form.set("cargoWeightKg", "0");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.dropoffCity).toBe("deliveryFieldMissing");
+      expect(result.errors.cargoWeightKg).toBe("deliveryFieldInvalid");
+    }
+  });
+
+  it("其他 Category 带了送货字段：不读、不报错、没有 input.delivery", () => {
+    const form = validForm();
+    for (const [field, value] of Object.entries(DELIVERY_VALUES)) {
+      form.set(field, value);
+    }
+    // 带上非法值也一样不读（#12 的决定 7：非送货类传了不保存）。
+    form.set("cargoWeightKg", "not a number");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect("delivery" in result.input).toBe(false);
+    }
+  });
+
+  it("categoryId 是 ' delivery '（带空白）不读送货字段：与 Core 的未 trim 判断同一口径", () => {
+    const form = validDeliveryForm();
+    form.set("categoryId", " delivery ");
+    // 不读送货字段：cargoWeightKg 留空也不报送货错误（category 本身的
+    // 可用性由 Core 拒绝，不归这张票）。
+    form.set("cargoWeightKg", "");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect("delivery" in result.input).toBe(false);
+    }
+  });
+
+  it.each(DELIVERY_FIELDS)(
+    "$field 传 File → deliveryFieldMissing，values 里是空串",
+    (field) => {
+      const form = validDeliveryForm();
+      form.set(field, new File(["x"], "oops.txt"));
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors[field]).toBe("deliveryFieldMissing");
+        expect(result.values[field]).toBe("");
+      }
+    },
+  );
+});
+
+// #597：送货字段的逐字段校验抽成了纯函数（parseDeliveryFields），
+// nonStrings 不能塞进 FormData（form.set 会把 42、["/"]、[uuid] 强转成
+// 合法字符串，Symbol 直接抛 TypeError），全量直喂纯函数断言校验失败。
+describe("parseDeliveryFields：非字符串直调（#597）", () => {
+  const cases = nonStrings.flatMap((case_) =>
+    DELIVERY_FIELDS.map((field) => ({
+      field,
+      label: case_.label,
+      value: case_.value,
+      code:
+        case_.value === null || case_.value === undefined
+          ? "deliveryFieldMissing"
+          : "deliveryFieldInvalid",
+    })),
+  );
+
+  it.each(cases)("$field 传 $label → $code", ({ field, value, code }) => {
+    const result = parseDeliveryFields({
+      ...DELIVERY_VALUES,
+      [field]: value,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors[field]).toBe(code);
+    }
+  });
+});
+
+// #597：送货字段 × 恶意输入用例集（写法照地址四字段：字段 × 类别铺开、
+// 预期码算进用例）。cargoSize 的零宽检查在 trim 前的原串上，控制字符
+// 一律 deliveryFieldInvalid；其余字段可 trim 成空的控制字符
+//（TAB/LF/CR/VT/FF）按缺失。
+describe("parsePublishForm：送货字段 × 恶意输入用例集（#597）", () => {
+  function cross(cases: readonly { label: string; value: string }[]) {
+    return DELIVERY_FIELDS.flatMap((field) =>
+      cases.map(({ label, value }) => ({ field, label, value })),
+    );
+  }
+
+  function expectDeliveryError(
+    field: DeliveryField,
+    value: string,
+    code: string,
+  ) {
+    const form = validDeliveryForm();
+    form.set(field, value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors[field]).toBe(code);
+      // 恶意值原样回到 values（回填通道只收字符串；单独代理字符按
+      // toWellFormed 后的形态，与地址字段的写法一致）。
+      expect(result.values[field]).toBe(value.toWellFormed());
+    }
+  }
+
+  it.each(
+    cross(controlChars).map((testCase) => ({
+      ...testCase,
+      code:
+        testCase.field === "cargoSize" || testCase.value.trim() !== ""
+          ? "deliveryFieldInvalid"
+          : "deliveryFieldMissing",
+    })),
+  )("送货 $field 含控制字符（$label）→ $code", ({ field, value, code }) => {
+    expectDeliveryError(field, value, code);
+  });
+
+  it.each(
+    cross(emptyAndLong).map((testCase) => ({
+      ...testCase,
+      code:
+        testCase.value === "" ||
+        (testCase.value.trim() === "" && testCase.field !== "cargoSize")
+          ? "deliveryFieldMissing"
+          : "deliveryFieldInvalid",
+    })),
+  )("送货 $field（$label）→ $code", ({ field, value, code }) => {
+    expectDeliveryError(field, value, code);
+  });
+
+  // Pickup Reference 是 Core 白名单（#474 的 sandcastle:decided）：斜杠 /
+  // 反斜杠、非 ASCII 近形字符都拦（只禁反斜杠拦不住 "//"）。
+  it.each(
+    slashBackslash.map(({ label, value }) => ({
+      label,
+      value,
+      code: "deliveryFieldInvalid",
+    })),
+  )("pickupReference 是斜杠反斜杠（$label）→ $code", ({ value, code }) => {
+    expectDeliveryError("pickupReference", value, code);
+  });
+
+  it.each(
+    nonAsciiLookalikes.map(({ label, value }) => ({
+      label,
+      value,
+      code: "deliveryFieldInvalid",
+    })),
+  )("pickupReference 是非 ASCII 近形字符（$label）→ $code", ({ value, code }) => {
+    expectDeliveryError("pickupReference", value, code);
+  });
+
+  // #475 审查意见：货物尺寸在表单层也拒零宽 / 双向字符（校验查 trim 前
+  // 的原串，开头的 U+FEFF 逃不过 trim 判空）与单独代理字符。
+  it.each(
+    invisibleAndBidi.map(({ label, value }) => ({
+      label,
+      value,
+      code: "deliveryFieldInvalid",
+    })),
+  )("cargoSize 含不可见 / 双向字符（$label）→ $code", ({ value, code }) => {
+    expectDeliveryError("cargoSize", value, code);
+  });
+
+  it.each([
+    { label: "0（低于下限）", value: "0" },
+    { label: "负数 -1", value: "-1" },
+    { label: "小数 1.5", value: "1.5" },
+    { label: "科学计数 1e3", value: "1e3" },
+    { label: "超上限 10001", value: "10001" },
+    { label: "非数字 abc", value: "abc" },
+    { label: "全角数字 １８０", value: "１８０" },
+  ])("cargoWeightKg 是 $label → deliveryFieldInvalid", ({ value }) => {
+    expectDeliveryError("cargoWeightKg", value, "deliveryFieldInvalid");
+  });
+
+  it.each([
+    { label: "下限 1", value: "1", expected: 1 },
+    { label: "180", value: "180", expected: 180 },
+    { label: "上限 10000", value: "10000", expected: 10_000 },
+  ])("cargoWeightKg 是 $label：通过并转成 number", ({ value, expected }) => {
+    const form = validDeliveryForm();
+    form.set("cargoWeightKg", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.delivery?.cargoWeightKg).toBe(expected);
+    }
+  });
+
+  it.each([
+    { label: "英文尺寸 2 boxes", value: "2 boxes" },
+    { label: "中文尺寸 两箱", value: "两箱" },
+    { label: "混排 2 箱 + 1 pallet", value: "2 箱 + 1 pallet" },
+  ])("cargoSize 是 $label：照常通过（非 ASCII 合法）", ({ value }) => {
+    const form = validDeliveryForm();
+    form.set("cargoSize", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.delivery?.cargoSize).toBe(value);
     }
   });
 });
