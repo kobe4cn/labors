@@ -9,10 +9,12 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import type { LedgerEntry } from "./ledger";
 import { createMarketplace, type Marketplace } from "./marketplace";
 import {
   RECOVERY_STALE_MS,
   isRecoveryStale,
+  outstandingRecovery,
   recoveryDeduction,
   recoveryStaleRule,
 } from "./recovery";
@@ -41,6 +43,46 @@ describe("recoveryDeduction", () => {
     expect(recoveryDeduction(10_000, 0)).toBe(0);
     expect(recoveryDeduction(10_000, -1)).toBe(0);
     expect(recoveryDeduction(0, 8_000)).toBe(0);
+  });
+});
+
+/** outstandingRecovery 的用例直接构造账本条目（纯函数，不走 repo）。 */
+let entrySeq = 0;
+function recoveryEntry(from: string, to: string, amount: number): LedgerEntry {
+  entrySeq += 1;
+  return { id: `e-${entrySeq}`, at: NOW, from, to, amount, memo: "test" };
+}
+
+describe("outstandingRecovery", () => {
+  it("无条目得 0", () => {
+    expect(outstandingRecovery([], "w1")).toBe(0);
+  });
+
+  it("欠 8_000（RECOVERY 科目余额 -8_000）得 8_000", () => {
+    const entries = [recoveryEntry("RECOVERY:w1", "GUARANTEE", 8_000)];
+    expect(outstandingRecovery(entries, "w1")).toBe(8_000);
+  });
+
+  it("部分扣回后余额减少：欠 8_000、Payout 扣回 3_000 得 5_000", () => {
+    const entries = [
+      recoveryEntry("RECOVERY:w1", "GUARANTEE", 8_000),
+      recoveryEntry("PAYABLE:w1", "RECOVERY:w1", 3_000),
+    ];
+    expect(outstandingRecovery(entries, "w1")).toBe(5_000);
+  });
+
+  it("只算传入 workerId 的科目：另一个 Worker 的欠款不计入", () => {
+    const entries = [recoveryEntry("RECOVERY:w2", "GUARANTEE", 8_000)];
+    expect(outstandingRecovery(entries, "w1")).toBe(0);
+    expect(outstandingRecovery(entries, "w2")).toBe(8_000);
+  });
+
+  it("科目余额为正（理论上不该出现）时得 0", () => {
+    const entries = [
+      recoveryEntry("RECOVERY:w1", "GUARANTEE", 8_000),
+      recoveryEntry("PAYABLE:w1", "RECOVERY:w1", 9_000),
+    ];
+    expect(outstandingRecovery(entries, "w1")).toBe(0);
   });
 });
 
