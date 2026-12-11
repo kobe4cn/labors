@@ -11,6 +11,7 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import { getServerMarketplace } from "../core/marketplace.server";
 import { PRESET_CATEGORIES } from "../core/category";
 import { createOtpService } from "../auth/otp-service";
 import type { NewLedgerEntry } from "../core/ledger";
@@ -1060,6 +1061,85 @@ describePg("服务端 Repository 单例重启", () => {
 
     expect(second).not.toBe(first);
     expect(await second.getJob(job.id)).toEqual(job);
+  });
+});
+
+describePg("服务端 Marketplace 组装的 Job 过期接线（#393）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    // 本用例自己的查询池；marketplace / repository 单例另经 getServerPool
+    // 共用一个池，不与这里的连接混用（同「服务端 Repository 单例重启」）。
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterEach(() => {
+    // 失败也要恢复：假 Date 泄漏会影响本文件其他用例的 new Date()
+    vi.useRealTimers();
+  });
+
+  afterAll(async () => {
+    // marketplace 单例经 getServerRepository 持有的池
+    await closeServerRepository();
+    await pool.end();
+  });
+
+  it("getServerMarketplace().advanceToNow() 把 Time Window 已开始的 open Job 标成 expired，ledger_entries 追加两笔退款", async () => {
+    // serverClock 只读系统时间，不能注入：fake Date 推过 Time Window 开始。
+    // 只 fake Date，pg 的查询不走计时器。publishJob 拒绝 start 在过去的
+    // Job，先在假定的「现在」发布，再推到 start。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const marketplace = getServerMarketplace();
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-10T09:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    const status = await pool.query<{ status: string }>(
+      "SELECT status FROM jobs WHERE id = $1",
+      [job.id],
+    );
+    expect(status.rows[0]?.status).toBe("expired");
+
+    const refunds = await pool.query<{
+      from_account: string;
+      to_account: string;
+      amount: number;
+      memo: string;
+    }>(
+      // amount 是 bigint 列，raw pg 会读成字符串，这里转成数字再断言
+      "SELECT from_account, to_account, amount::int AS amount, memo FROM ledger_entries WHERE memo LIKE 'Refund %' ORDER BY seq",
+    );
+    expect(refunds.rows).toHaveLength(2);
+    // 15000 的 Service Fee 是 780（general-repair）：价格与 Service Fee 分两笔退
+    expect(refunds.rows[0]).toMatchObject({
+      from_account: `SECURED:${job.id}`,
+      to_account: "REQUESTER:requester-1",
+      amount: 15_000,
+      memo: "Refund Secured Amount",
+    });
+    expect(refunds.rows[1]).toMatchObject({
+      from_account: "FEE",
+      to_account: "REQUESTER:requester-1",
+      amount: 780,
+      memo: "Refund Service Fee",
+    });
   });
 });
 
