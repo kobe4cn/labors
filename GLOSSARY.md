@@ -53,7 +53,7 @@ Requester 拉黑某个 Worker，被拉黑的 Worker 看不到该 Requester 的�
 _Avoid_: 黑名单、Ban（Ban 指平台对 Worker 的处罚）
 
 **Rating**:
-Assignment 结束后 Requester 与 Worker 互相给出的评分，双向可见。
+Acceptance 通过或 Dispute 结案后 Requester 与 Worker 互相给出的评分，双向可见。结案口径：财务确认裁决（`resolvedAt` 已设），只提交裁决不算。
 _Avoid_: Review、评价分
 
 **Equipment**:

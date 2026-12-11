@@ -1,10 +1,14 @@
-// Rating 的核心规则（#480，GLOSSARY「Rating」）：Assignment 进入
-// accepted 后，Worker 与 Requester 各能给对方打一次 1–5 的整数分，
-// 提交后不能改。本模块只做规则与校验，不判断 Organization 成员资格
-// （Requester 方的 raterId 由接命令的票按 requesterIdFor 解析好再传入，
-// 见 app/auth/commands.ts）。界面与 Tier 计算在后续子票。
+// Rating 的核心规则（#480、#582，GLOSSARY「Rating」）：Assignment
+// Acceptance 通过（accepted）或 Dispute 结案（财务确认裁决、
+// resolvedAt 已设，Assignment 停在 disputed）后，Worker 与 Requester
+// 各能给对方打一次 1–5 的整数分，提交后不能改。本模块只做规则与
+// 校验，不判断 Organization 成员资格（Requester 方的 raterId 由接
+// 命令的票按 requesterIdFor 解析好再传入，见 app/auth/commands.ts）。
+// 界面与 Tier 计算在后续子票。
 
+import type { DisputeRecord, DisputeStore } from "./dispute";
 import type {
+  Assignment,
   AssignmentRepository,
   NewRating,
   Rating,
@@ -22,7 +26,7 @@ export type RatingRejectedCode =
 
 const RATING_REJECT_MESSAGES: Record<RatingRejectedCode, string> = {
   notFound: "assignment not found",
-  notAccepted: "assignment is not accepted yet",
+  notAccepted: "assignment is not accepted and its dispute is not resolved",
   notParty: "rater is not a party of this assignment",
   alreadyRated: "this side has already rated the assignment",
   invalidScore: "score must be an integer between 1 and 5",
@@ -84,16 +88,37 @@ export interface RateAssignmentInput {
 }
 
 /**
- * 给 Assignment 的对方评分（#480）：只有 accepted 的 Assignment、只有
- * 该 Assignment 的 Worker（side=worker，评 Requester 一方）或该 Job 的
- * Requester（side=requester，评 Worker）能评；同一方重复评分被拒
- * （仓库的唯一约束兜底，并发下也只成功一次）。分数先过
+ * 该 Assignment 现在能否被评分（#582）：accepted（Acceptance 通过）
+ * 可评；disputed 时要看 Dispute 记录——只有结案（财务确认裁决、
+ * resolvedAt 已设）才可评，只提交裁决不算（口径同 #426 / #577，
+ * 进了 Dispute 的 Assignment 一直停在 disputed，不再变 accepted）。
+ * 其余状态一律不可评。dispute 只在 status 是 disputed 时被读取。
+ */
+export function isRatable(
+  assignment: Pick<Assignment, "status">,
+  dispute?: DisputeRecord,
+): boolean {
+  if (assignment.status === "accepted") {
+    return true;
+  }
+  return (
+    assignment.status === "disputed" && dispute?.resolvedAt !== undefined
+  );
+}
+
+/**
+ * 给 Assignment 的对方评分（#480、#582）：只有可评状态（见
+ * isRatable：accepted，或 disputed 且 Dispute 已结案）的 Assignment、
+ * 只有该 Assignment 的 Worker（side=worker，评 Requester 一方）或
+ * 该 Job 的 Requester（side=requester，评 Worker）能评；同一方重复
+ * 评分被拒（仓库的唯一约束兜底，并发下也只成功一次）。分数先过
  * parseRatingScore。被评方：Worker 方评时记到 Assignment 的
  * requesterId（Organization 名下的 Job 就是 orgId）名下，Requester
  * 方评时记到 workerId 名下。
  */
 export async function rateAssignment(
   repo: AssignmentRepository,
+  disputes: Pick<DisputeStore, "get">,
   input: RateAssignmentInput,
 ): Promise<Rating> {
   const score = parseRatingScore(input.score);
@@ -101,7 +126,11 @@ export async function rateAssignment(
   if (current === undefined) {
     throw new RatingRejectedError("notFound");
   }
-  if (current.status !== "accepted") {
+  const dispute =
+    current.status === "disputed"
+      ? await disputes.get(current.id)
+      : undefined;
+  if (!isRatable(current, dispute)) {
     throw new RatingRejectedError("notAccepted");
   }
   // 一方比对写法照 marketplace/acceptance.ts 的 accept：Worker 方比
