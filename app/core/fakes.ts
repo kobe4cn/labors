@@ -98,6 +98,10 @@ function copyJob(job: Job): Job {
     ...(job.category === undefined
       ? {}
       : { category: copyCategorySnapshot(job.category) }),
+    // requiredEquipment 数组复制成新数组：调用方改副本不动存储（#380）。
+    ...(job.requiredEquipment === undefined
+      ? {}
+      : { requiredEquipment: [...job.requiredEquipment] }),
   };
 }
 

@@ -253,6 +253,12 @@ export interface Job {
    * #184 只打通存取，写入在 #9 的后续子票）；个人发布的 Job 没有该键。
    */
   publishedBy?: string;
+  /**
+   * Job 要求的 Equipment（#380，GLOSSARY「Equipment」）：取值在
+   * EQUIPMENT_IDS 白名单里，可为空数组（不要求）；旧 Job 没有该键，
+   * 视为不要求任何 Equipment。
+   */
+  requiredEquipment?: EquipmentId[];
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */

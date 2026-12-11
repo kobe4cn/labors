@@ -31,6 +31,9 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   category: "public",
   // Organization 名义发布时的经办 Member（#184）。先按受限处理，是否公开由 #185 决定。
   publishedBy: "restricted",
+  // Job 要求的 Equipment（#380）：Worker 要在 Grab 前看到要求才能判断
+  // 能不能干这单，对所有人公开。
+  requiredEquipment: "public",
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，
