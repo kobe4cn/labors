@@ -56,9 +56,6 @@ function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
 function copyJobPayment(payment: JobPayment): JobPayment {
   return {
     ...payment,
-    ...(payment.paymentIntentId === undefined
-      ? {}
-      : { paymentIntentId: payment.paymentIntentId }),
     createdAt: new Date(payment.createdAt),
   };
 }
