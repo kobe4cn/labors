@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   NZ_SUBURB_CENTROIDS,
+  buildCentroidIndex,
   lookupSuburb,
 } from "./nz-suburbs";
 import {
@@ -64,9 +65,78 @@ describe("lookupSuburb 归一化匹配", () => {
     );
   });
 
-  it("suburb 对但 city 不对：查不到，返回 undefined", () => {
+  it("同名 suburb 有多处且 city 对不上：查不到，返回 undefined", () => {
+    // Frankton 在 Hamilton 和 Queenstown 各有一处。
+    expect(lookupSuburb("Frankton", "Wellington")).toBeUndefined();
+    expect(lookupSuburb("Frankton", "Hamilton")).not.toEqual(
+      lookupSuburb("Frankton", "Queenstown"),
+    );
+    expect(lookupSuburb("Frankton", "Hamilton")).toBeDefined();
+  });
+
+  it("city 填的是地方政府名也能查到：Mount Maunganui + Tauranga", () => {
+    const mountMaunganui = NZ_SUBURB_CENTROIDS.find(
+      (entry) => entry.suburb === "Mount Maunganui",
+    )!;
+    expect(mountMaunganui.city).not.toBe("Tauranga");
+    expect(lookupSuburb("Mt Maunganui", "Tauranga")).toEqual({
+      lat: mountMaunganui.lat,
+      lng: mountMaunganui.lng,
+    });
+  });
+
+  it("suburb 名全国唯一、city 是同一大区的城镇：Petone + Wellington、Rolleston + Christchurch", () => {
+    const petone = NZ_SUBURB_CENTROIDS.find((entry) => entry.suburb === "Petone")!;
+    expect(petone.city).toBe("Lower Hutt");
+    expect(lookupSuburb("Petone", "Wellington")).toEqual({
+      lat: petone.lat,
+      lng: petone.lng,
+    });
+    expect(lookupSuburb("Rolleston", "Christchurch")).toBeDefined();
+    expect(lookupSuburb("Petone", "Wellington Region")).toBeUndefined();
+    expect(lookupSuburb("Rolleston", "Canterbury")).toBeDefined();
+  });
+
+  it("suburb 名全国唯一但 city 在别的大区：查不到（宁可少展示）", () => {
+    expect(lookupSuburb("Takanini", "Christchurch")).toBeUndefined();
     expect(lookupSuburb("Ōtāhuhu", "Wellington")).toBeUndefined();
-    expect(lookupSuburb("Ōtāhuhu", "Auckland ")).toBeDefined();
+    expect(lookupSuburb("Rolleston", "Auckland")).toBeUndefined();
+  });
+
+  it("St 等同于 Saint：St Heliers、St Clair、Saint Johns 都能查到", () => {
+    expect(lookupSuburb("St Heliers", "Auckland")).toBeDefined();
+    expect(lookupSuburb("St Clair", "Dunedin")).toBeDefined();
+    expect(lookupSuburb("Saint Johns", "Auckland")).toBeDefined();
+  });
+
+  it("忽略句点和撇号：St Arnaud 命中 St. Arnaud，Hawkes Bay 当大区名", () => {
+    expect(lookupSuburb("St Arnaud", "Tasman")).toBeDefined();
+    expect(lookupSuburb("Mt. Eden", "Auckland")).toEqual(
+      lookupSuburb("Mount Eden", "Auckland"),
+    );
+    expect(lookupSuburb("Havelock North", "Hawkes Bay")).toBeDefined();
+    expect(lookupSuburb("Havelock North", "Hawke’s Bay")).toBeDefined();
+  });
+
+  it("「A / B」双名的任一半都能查到：Oban 命中 Halfmoon Bay / Oban", () => {
+    const oban = NZ_SUBURB_CENTROIDS.find((entry) =>
+      entry.suburb.includes("Oban"),
+    )!;
+    expect(lookupSuburb("Oban", oban.city)).toEqual({ lat: oban.lat, lng: oban.lng });
+  });
+
+  it("覆盖全国：各主要城市的 suburb 都能查到", () => {
+    expect(NZ_SUBURB_CENTROIDS.length).toBeGreaterThan(3000);
+    for (const [suburb, city] of [
+      ["Ponsonby", "Auckland"],
+      ["Karori", "Wellington"],
+      ["Riccarton", "Christchurch"],
+      ["Hamilton East", "Hamilton"],
+      ["Mosgiel", "Dunedin"],
+      ["Milson", "Palmerston North"],
+    ]) {
+      expect(lookupSuburb(suburb, city), `${suburb}, ${city}`).toBeDefined();
+    }
   });
 
   it("表里没有的 suburb 返回 undefined", () => {
@@ -82,6 +152,41 @@ describe("lookupSuburb 归一化匹配", () => {
       lat: OTAHUHU.lat,
       lng: OTAHUHU.lng,
     });
+  });
+});
+
+describe("buildCentroidIndex 数据校验", () => {
+  it("suburb + city 归一化后重复：直接抛错，不静默顶掉", () => {
+    expect(() =>
+      buildCentroidIndex([
+        ["Mount Eden", "Auckland", ["Auckland"], -36.88, 174.75],
+        ["Mt Eden", "auckland", ["Auckland"], -36.9, 174.8],
+      ]),
+    ).toThrow(/重复/);
+  });
+
+  it("两行的别名 + city 相同：别名有歧义，不按别名收录", () => {
+    const index = buildCentroidIndex([
+      ["North / Oban", "Town", ["Southland District"], -46.9, 168.1],
+      ["South / Oban", "Town", ["Southland District"], -46.8, 168.2],
+    ]);
+    expect(index.byCity.has(JSON.stringify(["oban", "town"]))).toBe(false);
+    expect(index.byCity.has(JSON.stringify(["north / oban", "town"]))).toBe(true);
+  });
+
+  it("数据里出现大区表没有的地方政府：直接抛错", () => {
+    expect(() =>
+      buildCentroidIndex([["Somewhere", "Nowhere", ["Atlantis District"], -40, 175]]),
+    ).toThrow(/大区表/);
+  });
+
+  it("地方政府名对应多项时不按它匹配", () => {
+    const index = buildCentroidIndex([
+      ["Flagstaff", "Hamilton", ["Waikato District"], -37.7, 175.2],
+      ["Flagstaff", "Ngaruawahia", ["Waikato District"], -37.6, 175.1],
+    ]);
+    expect(index.byTerritorialAuthority.size).toBe(0);
+    expect(index.byUniqueSuburb.size).toBe(0);
   });
 });
 
