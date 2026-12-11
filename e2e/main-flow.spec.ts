@@ -1234,6 +1234,14 @@ test.describe.serial("主链路", () => {
     await expect(historyRow).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(drawer).toBeVisible();
+    // 高度占满：UA 的 dialog:modal { max-height: calc(100% - 2em - 6px) }
+    // 会把 h-dvh 封顶，抽屉底下露出一截遮罩。放在键盘打开之后断言：
+    // 放在前面时 boundingBox 轮询会让后面的可信 Enter 送不到页面（同上
+    // 的 CDP 聚焦怪癖）。
+    const viewportHeight = page.viewportSize()!.height;
+    await expect
+      .poll(async () => (await drawer.boundingBox())?.height)
+      .toBe(viewportHeight);
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
 

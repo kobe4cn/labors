@@ -44,6 +44,8 @@ export function Drawer({
 
   return (
     // 卡片只用边框，浮层才加阴影（MASTER.md 第 7 节）；backdrop 变体给遮罩上色。
+    // max-h-none：UA 的 dialog:modal { max-height: calc(100% - 2em - 6px) }
+    // 会把 h-dvh 封顶，抽屉底下露出一截遮罩。
     // dialog 本身不能设 display（flex 等）：类选择器的 specificity 会盖过
     // UA 的 dialog:not([open]) { display: none }，关闭后抽屉仍然可见；flex
     // 布局全部放在内层 div 上（ConfirmDialog 不设 display，无此问题）。
@@ -53,7 +55,7 @@ export function Drawer({
         onClose();
         restoreFocusRef.current?.focus();
       }}
-      className="m-0 ml-auto h-dvh w-96 max-w-[calc(100vw-2rem)] border-l border-border bg-background p-0 text-foreground shadow-lg backdrop:bg-foreground/45"
+      className="m-0 ml-auto h-dvh max-h-none w-96 max-w-[calc(100vw-2rem)] border-l border-border bg-background p-0 text-foreground shadow-lg backdrop:bg-foreground/45"
     >
       <div className="flex h-full flex-col">
         <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
