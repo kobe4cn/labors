@@ -289,20 +289,22 @@ describe("/requester/jobs/new 渲染：Price Guide 区间与偏低提示（#395�
 // #395 验收标准 2：actionData.review 存在时渲染确认视图——汇总 Job 价格、
 // Service Fee 与合计，价格偏低时显示偏低提示和二选一按钮；表单值放进
 // hidden 字段（「返回修改价格」带回原值、「仍按此价发布」重新提交）。
+// 确认步骤（#395）与 #396 的告知共用同一份 review 回填值。
+const review = {
+  title: "Garden tidy-up",
+  description: "Mow the lawn.",
+  price: "30",
+  date: "2027-01-15",
+  start: "09:00",
+  end: "11:00",
+  categoryId: "delivery",
+  addressStreet: "1 Main St",
+  addressSuburb: "Ōtāhuhu",
+  addressCity: "Auckland",
+  addressPostcode: "1062",
+};
+
 describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
-  const review = {
-    title: "Garden tidy-up",
-    description: "Mow the lawn.",
-    price: "30",
-    date: "2027-01-15",
-    start: "09:00",
-    end: "11:00",
-    categoryId: "delivery",
-    addressStreet: "1 Main St",
-    addressSuburb: "Ōtāhuhu",
-    addressCity: "Auckland",
-    addressPostcode: "1062",
-  };
 
   it("汇总三项金额 + 偏低提示 + 二选一按钮；不再渲染表单", () => {
     const html = renderNewJob(true, "en", { review });
@@ -396,6 +398,58 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
 
     expect(html).toContain("该地址不在可匹配范围内");
     expect(html).toContain("Worker 可能看不到这一单");
+  });
+});
+
+// #396：表单与确认步骤都显示预计公开时间（开放阶段 #15 未实现，恒为
+// 「发布后立即公开」）；72 小时自动 Acceptance 告知只在确认步骤出现，
+// 且在 paymentsAvailable 两分支之外——两支都显示。小时数由
+// ACCEPTANCE_WINDOW_MS 换算，渲染结果即 72。
+describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知（#396）", () => {
+  it.each([
+    {
+      label: "en",
+      lang: "en" as Lang,
+      publicAtLabel: "Expected to go public",
+      // 撇号在 renderToStaticMarkup 里被转义成 &#x27;，断言取不带撇号的
+      // 前半句（浏览器验收看完整文案）。
+      immediate: "As soon as it",
+    },
+    {
+      label: "zh-CN",
+      lang: "zh-CN" as Lang,
+      publicAtLabel: "预计公开时间",
+      immediate: "发布后立即公开",
+    },
+  ])("$label：表单右栏汇总卡下显示「立即公开」一行，无 72 小时告知", ({ lang, publicAtLabel, immediate }) => {
+    const html = renderNewJob(true, lang);
+
+    expect(html).toContain(publicAtLabel);
+    expect(html).toContain(immediate);
+    // 72 小时告知只在确认步骤（付款确认前）出现，表单视图不显示。
+    expect(html).not.toContain("72 hours");
+    expect(html).not.toContain("72 小时");
+  });
+
+  it.each([
+    { label: "支付可用（dev）", paymentsAvailable: true },
+    { label: "支付不可用（生产配置）", paymentsAvailable: false },
+  ])("确认步骤（$label）：显示立即公开与 72 小时自动验收告知", ({ paymentsAvailable }) => {
+    const html = renderNewJob(paymentsAvailable, "en", { review });
+
+    expect(html).toContain("Expected to go public");
+    expect(html).toContain("As soon as it");
+    expect(html).toContain("72 hours");
+    expect(html).toContain("automatically accepted");
+  });
+
+  it("zh-CN 确认步骤：「预计公开时间：发布后立即公开」与「72 小时内未处理将自动验收」", () => {
+    const html = renderNewJob(true, "zh-CN", { review });
+
+    expect(html).toContain("预计公开时间");
+    expect(html).toContain("发布后立即公开");
+    expect(html).toContain("72 小时");
+    expect(html).toContain("小时内未处理将自动验收");
   });
 });
 

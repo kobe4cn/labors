@@ -10,7 +10,7 @@ import {
 } from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
-import { createMarketplace } from "../core/marketplace";
+import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { PRESET_CATEGORIES } from "../core/category";
 import { createOtpService } from "../auth/otp-service";
 import type { NewLedgerEntry } from "../core/ledger";
@@ -30,6 +30,9 @@ import { createOrganizations } from "../core/organization";
 import { PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
+import { PostgresDisputeStore } from "./postgres-dispute-store";
+import { DisputeAlreadyExistsError } from "../core/dispute";
+import { disputeStoreContract } from "../core/dispute-contract";
 import {
   createWarrantyClaims,
   GuaranteeAmountError,
@@ -879,22 +882,31 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     return job;
   }
 
-  it("两池并发 runPayout（Promise.all）只转一次账，另一次是空 Payout", async () => {
-    const marketA = marketplace(new PostgresRepository(poolA));
+  it("两池并发 runPayout（Promise.allSettled）只转一次账、只多 1 条批次，另一次抛 NothingToPayError 不写批次（#375）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const marketA = marketplace(repoA);
     const marketB = marketplace(new PostgresRepository(poolB));
     await acceptedJob(marketA, "r1", "w1");
+    const ledgerBefore = (await repoA.listLedgerEntries()).length;
 
-    const payouts = await Promise.all([
+    const results = await Promise.allSettled([
       marketA.runPayout("op-1"),
       marketB.runPayout("op-2"),
     ]);
 
     expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
-    // 一次拿到全部应付，另一次为空；不依赖哪次先拿到锁
-    expect(payouts.map((p) => p.lines.map((l) => l.amount)).sort()).toEqual([
-      [],
-      [10_000],
-    ]);
+    // 一次拿到全部应付，另一次没有应付；不依赖哪次先拿到锁
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+      NothingToPayError,
+    );
+    const payouts = await repoA.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.lines.map((l) => l.amount)).toEqual([10_000]);
+    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore + 1);
   });
 
   it("两池并发 advanceToNow（Promise.all）：到期规则对同一时间点只执行一次", async () => {
@@ -1965,6 +1977,78 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
         `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
          CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
       );
+    }
+  });
+});
+
+// DisputeStore 的 PostgreSQL 适配器（#423）：契约用例与
+// InMemoryDisputeStore（app/core/dispute.test.ts）同一组，加真实库上的
+// 并发创建——assignment_id 主键是「每个 Assignment 至多一条 Dispute」
+// 并发下的最终防线。命令层接入（commandsFor）在 #424，这里跑通 core +
+// 适配器。
+const DISPUTE_NOW = new Date("2026-12-11T08:00:00.000Z");
+
+describePg("PostgresDisputeStore（#423）", () => {
+  let pool: Pool;
+  let store: PostgresDisputeStore;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    store = new PostgresDisputeStore(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /**
+   * 契约用例用固定的 assignment id 直接 create（dispute-contract.ts 的
+   * newRecord），先把对应的 Assignment 行备好满足外键；真实流程里
+   * Assignment 一定先于 Dispute 记录存在。
+   */
+  async function seedContractAssignments() {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       VALUES
+         ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'disputed', $1),
+         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'disputed', $1)`,
+      [DISPUTE_NOW],
+    );
+  }
+
+  disputeStoreContract("PostgresDisputeStore", async () => ({
+    store,
+    // confirmWithEntries 写下的账：用共享同一 pool 的仓库读。
+    ledger: () => new PostgresRepository(pool).listLedgerEntries(),
+    reset: seedContractAssignments,
+  }));
+
+  it("并发两次 create（两个连接）：主键只放一条过，另一条转成业务错误", async () => {
+    await seedContractAssignments();
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresDisputeStore(poolB);
+      const record = {
+        assignmentId: "assignment-1",
+        jobId: "job-1",
+        photoRefs: [],
+      };
+      const results = await Promise.allSettled([
+        store.create(record),
+        storeB.create(record),
+      ]);
+      expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const failure = results.find((r) => r.status === "rejected");
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(DisputeAlreadyExistsError);
+      expect((await store.get("assignment-1"))?.jobId).toBe("job-1");
+    } finally {
+      await poolB.end();
     }
   });
 });

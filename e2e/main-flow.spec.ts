@@ -119,6 +119,10 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Online payments are not available yet"),
     ).toBeVisible();
+    // #396：表单右栏汇总卡下的预计公开时间（开放阶段 #15 实现前为「立即」）。
+    await expect(
+      page.getByText("As soon as it's posted"),
+    ).toBeVisible();
   });
 
   // #228：价格边界的客户端提示（不依赖支付入口，生产构建也能测）。
@@ -1147,7 +1151,8 @@ test.describe.serial("主链路", () => {
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
   //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），统计卡
-  // 数值由此断言；执行打款按钮与批次抽屉在后续子票。
+  // 数值由此断言；执行打款按钮已加（#375）、生产网关未接入时隐藏，
+  // 批次抽屉在后续子票。
   test("Payout 页：general Operator 403，finance 看到统计卡与空历史（#374）", async () => {
     const page = operatorPage!;
     // operator-2（general，前面 Category 用例已登录）：403 错误页。
@@ -1179,6 +1184,31 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Payout history" }),
     ).toBeVisible();
     await expect(page.getByText("No payouts yet.")).toBeVisible();
+  });
+
+  // #375（执行打款）：e2e 服务跑在生产模式，支付网关未接入（#235 决定
+  // A1：fake 网关不进生产，也不为 e2e 开假开关），所以这里只测未接入
+  // 路径：按钮隐藏 + 网关提示；直接 POST 被 503 挡在写库之前。可点的
+  // 二次确认流程走不到生产，由 Browser check 在开发服务上覆盖。
+  test("Payout 页：网关未接入时无执行按钮，POST 503 且不写库（#375）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#374 用例末已登录）。
+    await page.goto("/operator/payouts");
+    await expect(
+      page.getByRole("button", { name: "Run payout" }),
+    ).toHaveCount(0);
+    await expect(page.getByText("Payouts not available yet")).toBeVisible();
+
+    // 直接 POST（与 UI 提交同形，带同源 Origin）：503，payouts 与账本都不写。
+    const payoutsBefore = await repo.listPayouts();
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const origin = new URL(page.url()).origin;
+    const response = await page.request.post("/operator/payouts", {
+      headers: { Origin: origin },
+    });
+    expect(response.status()).toBe(503);
+    expect(await repo.listPayouts()).toEqual(payoutsBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});

@@ -1,8 +1,10 @@
 // Operator 区的布局路由：loader 挡住未登录与非 Operator，组件渲染
-// OperatorShell 并把页面放进 <Outlet/>。财务专属入口（Payouts & reconciliation，
-// 后续票）只对 finance Operator 显示；权限标签只做展示，判断一律看
-// user.operatorPermission === "finance"（未设权限按 General 展示，ADR 0006）。
-import { Outlet, useLoaderData } from "react-router";
+// OperatorShell 并把页面放进 <Outlet/>。财务专属入口（Payouts &
+// reconciliation，#375 接上链接）只对 finance Operator 显示；权限标签只做
+// 展示，判断一律看 user.operatorPermission === "finance"（未设权限按
+// General 展示，ADR 0006）。当前项由 pathname 前缀判断（写法同
+// app/routes/worker.tsx）。
+import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/operator";
 
 import { requireOperator } from "../auth/session.server";
@@ -24,16 +26,16 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 export default function OperatorLayout() {
   const { lang, userId, isFinance } = useLoaderData<typeof loader>();
+  const pathname = useLocation().pathname;
 
-  // 导航先给全 Operator 可用的配置入口；财务 Operator 再加 Payouts
-  //（页面在后续票，渲染成禁用项）。顺序照 app/routes/dev.ui.tsx 的
-  // operatorNav：payouts 在 config 之前。
+  // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：payouts 在 config 之前。
   const nav: NavItem[] = [];
   if (isFinance) {
     nav.push({
       key: "payouts",
       label: t(lang, "common.nav.operator.payouts"),
       icon: Banknote,
+      to: "/operator/payouts",
     });
   }
   nav.push({
@@ -46,7 +48,7 @@ export default function OperatorLayout() {
   return (
     <OperatorShell
       nav={nav}
-      activeKey="config"
+      activeKey={pathname.startsWith("/operator/payouts") ? "payouts" : "config"}
       operatorName={t(lang, userNameKey(userId))}
       permissionLabel={t(
         lang,

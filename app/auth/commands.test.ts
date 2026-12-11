@@ -14,7 +14,11 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
-import { createMarketplace, type Marketplace } from "../core/marketplace";
+import {
+  createMarketplace,
+  NothingToPayError,
+  type Marketplace,
+} from "../core/marketplace";
 import { createOrganizations } from "../core/organization";
 import type { User, UserRole } from "../core/ports";
 import {
@@ -175,6 +179,8 @@ const FORBIDDEN_CELLS: Array<{
       }),
   },
   { command: "raiseDispute", roles: ["requester", "operator"], call: (c) => c.raiseDispute("assignment-1") },
+  { command: "changeJobPrice", roles: ["worker", "operator"], call: (c) => c.changeJobPrice("job-1", 20_000) },
+  { command: "cancelJob", roles: ["worker", "operator"], call: (c) => c.cancelJob("job-1") },
   { command: "runPayout", roles: ["requester", "worker"], call: (c) => c.runPayout() },
   { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
   { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
@@ -274,6 +280,20 @@ describe("命令门面的角色收口", () => {
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
     expect(otherJob.status).toBe("open");
+  });
+
+  it("cancelJob、changeJobPrice：Requester 自己能走到底（发布 → 改价 → 取消）", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const ownJob = await requester.publishJob(publishInput());
+
+    const changed = await requester.changeJobPrice(ownJob.id, 20_000);
+    expect(changed.price).toBe(20_000);
+    expect(changed.status).toBe("open");
+
+    const cancelled = await requester.cancelJob(ownJob.id);
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.price).toBe(20_000);
   });
 
   it("reject：Requester 自己能打回（发布 → 交证 → 打回）", async () => {
@@ -395,7 +415,7 @@ describe("命令门面的角色收口", () => {
     );
   });
 
-  it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
+  it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {
     const { marketplace } = setup();
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
@@ -403,9 +423,11 @@ describe("命令门面的角色收口", () => {
     );
 
     await expect(financeOperator.advanceToNow()).resolves.toBeUndefined();
-    const payout = await financeOperator.runPayout();
-    expect(payout.operatorId).toBe("operator-1");
-    await expect(financeOperator.listPayouts()).resolves.toHaveLength(1);
+    // 空账本：runPayout 能进 core（不是 403），core 因没有应付拒绝、不落批次
+    await expect(financeOperator.runPayout()).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+    await expect(financeOperator.listPayouts()).resolves.toHaveLength(0);
     await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
   });
 

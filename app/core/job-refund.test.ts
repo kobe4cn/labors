@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { refundEntriesForJob } from "./job-refund";
+import { netForJob, refundEntriesForJob } from "./job-refund";
 import type { LedgerEntry } from "./ledger";
 import type { Job } from "./ports";
 
@@ -59,6 +59,30 @@ function entryOf(
 ): LedgerEntry {
   return { id, at: REFUND_AT, from, to, amount, jobId, memo: `adjust ${id}` };
 }
+
+describe("netForJob（该 Job 在账本里的净额，#390 抽出供改价复用）", () => {
+  it("SECURED 与 FEE 各算各的净额：进的减去的，只认该 Job 的分录", () => {
+    const job = jobFixture("job-1");
+    const other = jobFixture("job-2");
+    const net = netForJob(
+      job.id,
+      ledgerOf(
+        ...publishEntries(job, 530),
+        entryOf("e-out-secured", `SECURED:${job.id}`, "REQUESTER:requester-1", 2_000, job.id),
+        entryOf("e-out-fee", "FEE", "REQUESTER:requester-1", 30, job.id),
+        // 别的 Job / 无 jobId 的账目不算
+        entryOf("o-fee", "REQUESTER:requester-1", "FEE", 88_888, other.id),
+        entryOf("n-fee", "PLATFORM", "FEE", 7_777),
+      ),
+    );
+
+    expect(net).toEqual({ securedNet: 8_000, feeNet: 500 });
+  });
+
+  it("没有任何分录时两个净额都是 0", () => {
+    expect(netForJob("job-1", [])).toEqual({ securedNet: 0, feeNet: 0 });
+  });
+});
 
 describe("refundEntriesForJob（Grab 前整单退款，#389）", () => {
   it("按账本净额生成两笔退款：SECURED 与 FEE 各退给 Requester，金额、方向、memo、jobId、at 都对", () => {

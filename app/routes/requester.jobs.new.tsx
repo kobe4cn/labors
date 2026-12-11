@@ -20,6 +20,7 @@ import type { Route } from "./+types/requester.jobs.new";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
 import { serviceFeeFor } from "../core/category";
 import { MAX_ADDRESS_FIELD_LENGTH } from "../core/job-address";
 import {
@@ -34,9 +35,10 @@ import type { ServiceFeeRate } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { categoryDisplayName, t, type Lang } from "../i18n";
-import { localDayKey } from "../i18n/datetime";
+import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
   PUBLISH_FIELDS,
@@ -526,6 +528,9 @@ export default function RequesterNewJobPage() {
               lang={lang}
             />
           </Card>
+          {/* 预计公开时间（#396）：汇总卡下的一行，写法对齐 PriceBreakdown
+              的 label / value 行。 */}
+          <ExpectedPublicAtRow lang={lang} />
           {paymentsAvailable ? (
             <>
               <Alert
@@ -556,6 +561,30 @@ export default function RequesterNewJobPage() {
           )}
         </div>
       </Form>
+    </div>
+  );
+}
+
+/**
+ * 预计公开时间一行（#396）：表单右栏与确认步骤共用。两个视图都还没有
+ * publishedAt，以渲染当刻估算；开放阶段（Favorite 专属期、Priority
+ * Window，#15）实现前 expectedPublicAt 原样返回，恒走「立即」分支，
+ * SSR 与 hydration 输出一致（不要直接渲染 new Date() 格式化出来的时间）。
+ * #15 落地后改传真实发布时刻，非「立即」分支用 formatDateTime 展示。
+ */
+function ExpectedPublicAtRow({ lang }: { lang: Lang }) {
+  const now = new Date();
+  const publicAt = expectedPublicAt(now);
+  return (
+    <div className="flex items-baseline justify-between gap-4 text-sm">
+      <span className="text-muted-foreground">
+        {t(lang, "requester.postJob.publicAt.label")}
+      </span>
+      <span>
+        {publicAt.getTime() === now.getTime()
+          ? t(lang, "requester.postJob.publicAt.immediate")
+          : formatDateTime(publicAt, lang)}
+      </span>
     </div>
   );
 }
@@ -635,6 +664,17 @@ function ReviewStep({
           />
         </div>
       </Card>
+      {/* 预计公开时间与 72 小时自动 Acceptance 告知（#396）：放在
+          paymentsAvailable 两分支之外——有没有支付入口都要让 Requester
+          在付款确认前知道。小时数由 Core 的窗口常量换算，不写死。 */}
+      <div className="flex flex-col gap-2">
+        <ExpectedPublicAtRow lang={lang} />
+        <p className="text-[13px] text-muted-foreground">
+          {t(lang, "requester.postJob.review.autoAcceptPrefix")}
+          {ACCEPTANCE_WINDOW_MS / 3_600_000}
+          {t(lang, "requester.postJob.review.autoAcceptSuffix")}
+        </p>
+      </div>
       {below !== undefined && (
         <Alert
           tone="warning"

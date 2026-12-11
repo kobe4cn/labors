@@ -71,6 +71,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.review.belowTitle": "价格低于建议区间",
   "requester.postJob.review.publish": "仍按此价发布",
   "requester.postJob.review.edit": "返回修改价格",
+  // 预计公开时间（#396）：开放阶段（#15）实现前发布即公开。
+  "requester.postJob.publicAt.label": "预计公开时间",
+  "requester.postJob.publicAt.immediate": "发布后立即公开",
+  // 72 小时自动 Acceptance 告知（#396）：小时数由 ACCEPTANCE_WINDOW_MS
+  // 换算后在代码里拼在前后半句之间。数字与中文之间留空格（写法同
+  // 「低 40%」），空格放在后缀开头。
+  "requester.postJob.review.autoAcceptPrefix": "Worker 提交完工凭证后，",
+  "requester.postJob.review.autoAcceptSuffix": " 小时内未处理将自动验收。",
   // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
   "requester.postJob.review.outOfAreaTitle": "该地址不在可匹配范围内",
   "requester.postJob.review.outOfAreaBody": "Worker 可能看不到这一单。",

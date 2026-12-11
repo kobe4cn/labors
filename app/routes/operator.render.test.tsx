@@ -1,5 +1,6 @@
-// Operator 外壳渲染测试（#179）：财务专属入口「Payouts & reconciliation」
-// 只对 finance Operator 显示；权限标签按 isFinance 显示 Finance / General。
+// Operator 外壳渲染测试（#179、#375 导航入口）：财务专属入口
+// 「Payouts & reconciliation」只对 finance Operator 显示并链接到
+// /operator/payouts；权限标签按 isFinance 显示 Finance / General。
 // 写法照 app/routes/requester.jobs.render.test.tsx（createRoutesStub +
 // hydrationData），布局挂进 stub、子路由留空壳。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -11,7 +12,7 @@ import type { Lang } from "../i18n";
 
 type LayoutData = { lang: Lang; userId: string; isFinance: boolean };
 
-function renderLayout(data: LayoutData): string {
+function renderLayout(data: LayoutData, initialEntry: string): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator",
@@ -23,12 +24,17 @@ function renderLayout(data: LayoutData): string {
           path: "categories",
           Component: () => null,
         },
+        {
+          id: "routes/operator.payouts",
+          path: "payouts",
+          Component: () => null,
+        },
       ],
     },
   ]);
   return renderToStaticMarkup(
     <Stub
-      initialEntries={["/operator/categories"]}
+      initialEntries={[initialEntry]}
       hydrationData={{
         loaderData: { "routes/operator": data },
       }}
@@ -36,13 +42,20 @@ function renderLayout(data: LayoutData): string {
   );
 }
 
+/** 当前导航项：<a> 标签里同时出现 href 与 aria-current="page"。 */
+const currentLink = (href: string) =>
+  new RegExp(`<a[^>]*href="${href}"[^>]*aria-current="page"[^>]*>`);
+
 describe("/operator 外壳渲染（en）", () => {
   it("general：导航不含「Payouts & reconciliation」，权限显示 General", () => {
-    const html = renderLayout({
-      lang: "en",
-      userId: "operator-2",
-      isFinance: false,
-    });
+    const html = renderLayout(
+      {
+        lang: "en",
+        userId: "operator-2",
+        isFinance: false,
+      },
+      "/operator/categories",
+    );
 
     expect(html).not.toContain("Payouts &amp; reconciliation");
     expect(html).toContain("General");
@@ -53,31 +66,56 @@ describe("/operator 外壳渲染（en）", () => {
     expect(html).toContain("Settings");
   });
 
-  it("finance：导航含「Payouts & reconciliation」（无 to，禁用项），权限显示 Finance", () => {
-    const html = renderLayout({
-      lang: "en",
-      userId: "operator-1",
-      isFinance: true,
-    });
+  it("finance：导航含「Payouts & reconciliation」链接到 /operator/payouts（#375），权限显示 Finance", () => {
+    const html = renderLayout(
+      {
+        lang: "en",
+        userId: "operator-1",
+        isFinance: true,
+      },
+      "/operator/categories",
+    );
 
     // 文字里的 & 在静态 markup 里转义成 &amp;。
     expect(html).toContain("Payouts &amp; reconciliation");
-    // Payouts 页还没有：渲染成 aria-disabled 的 span，不是链接。
-    expect(html).toMatch(
-      /<span[^>]*aria-disabled="true"[^>]*>.*?Payouts/s,
-    );
+    expect(html).toContain('href="/operator/payouts"');
     expect(html).toContain("Finance");
     expect(html).toContain("Operator 1");
   });
 });
 
+describe("/operator 外壳渲染：导航高亮（#375）", () => {
+  it("/operator/payouts：payouts 项是当前项，config 项不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/payouts",
+    );
+
+    expect(html).toMatch(currentLink("/operator/payouts"));
+    expect(html).not.toMatch(currentLink("/operator/categories"));
+  });
+
+  it("/operator/categories：config 项是当前项，payouts 项不高亮", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/categories",
+    );
+
+    expect(html).toMatch(currentLink("/operator/categories"));
+    expect(html).not.toMatch(currentLink("/operator/payouts"));
+  });
+});
+
 describe("/operator 外壳渲染（zh-CN）", () => {
   it("general：中文导航与权限标签，无财务入口", () => {
-    const html = renderLayout({
-      lang: "zh-CN",
-      userId: "operator-2",
-      isFinance: false,
-    });
+    const html = renderLayout(
+      {
+        lang: "zh-CN",
+        userId: "operator-2",
+        isFinance: false,
+      },
+      "/operator/categories",
+    );
 
     expect(html).not.toContain("打款与对账");
     expect(html).toContain("普通");
@@ -85,14 +123,18 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     expect(html).toContain("配置");
   });
 
-  it("finance：中文财务入口与标签", () => {
-    const html = renderLayout({
-      lang: "zh-CN",
-      userId: "operator-1",
-      isFinance: true,
-    });
+  it("finance：中文财务入口与标签，链接到打款页", () => {
+    const html = renderLayout(
+      {
+        lang: "zh-CN",
+        userId: "operator-1",
+        isFinance: true,
+      },
+      "/operator/categories",
+    );
 
     expect(html).toContain("打款与对账");
+    expect(html).toContain('href="/operator/payouts"');
     expect(html).toContain("财务");
   });
 });
