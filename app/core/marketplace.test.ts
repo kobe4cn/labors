@@ -3904,6 +3904,305 @@ describe("Variation 提出（#18）", () => {
         ]);
       });
     });
+
+    describe("Variation 被拒后免责退出（#402）", () => {
+      /**
+       * 发布 → Grab → 在 Time Window（12-09 08:00–12:00Z）内带定位
+       * Check-in → 提一笔 Variation，等审批。NOW（12-08 08:00Z）早于
+       * 窗口开始，默认的 checkedInAssignment 签到拿不到 Call-out Fee
+       * （checkIn 不检查 Time Window，判定在 callOutFeeFor），所以要
+       * 专门把时钟拨进窗口再签到。
+       */
+      async function inWindowCheckedInWithVariation(
+        overrides?: Partial<PublishJobInput>,
+      ) {
+        const ctx = await setup();
+        const job = await ctx.marketplace.publishJob({
+          ...publishInput("r1"),
+          ...overrides,
+        });
+        const grabbed = await ctx.marketplace.grab("w1", job.id);
+        const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
+        ctx.clock.set(checkedInAt);
+        await ctx.marketplace.checkIn("w1", grabbed.id, {
+          beforePhotos: ["before-photo-bytes"],
+          location: {
+            lat: -36.848461,
+            lng: 174.763331,
+            accuracyM: 12.6,
+            capturedAt: checkedInAt,
+          },
+        });
+        const proposed = await ctx.marketplace.proposeVariation(
+          "w1",
+          grabbed.id,
+          variationInput(),
+        );
+        return { ...ctx, job, assignment: proposed };
+      }
+
+      it("端到端「提出 → 批准 → 再提出 → 拒绝 → 退出」：SECURED 归零、账户余额之和为 0，Call-out Fee 与 Refund 各一笔", async () => {
+        const { marketplace, clock, payments, job, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.approveVariation("r1", assignment.id);
+        await marketplace.proposeVariation("w1", assignment.id, {
+          amount: 1_500,
+          note: { text: "Second floor", lang: "en" },
+        });
+        clock.advance(60 * 1000);
+        await marketplace.rejectVariation("r1", assignment.id);
+        clock.advance(60 * 1000);
+        const withdrawnAt = clock.now();
+
+        const next = await marketplace.withdrawAfterRejectedVariation(
+          "w1",
+          assignment.id,
+        );
+
+        // 退出只改 Assignment：状态 withdrawn、最后一条（被拒那笔）
+        // 带 withdrawnAt；Job 状态不动（保持 grabbed）
+        expect(next.status).toBe("withdrawn");
+        expect(next.variations).toHaveLength(2);
+        expect(next.variations[0]).toMatchObject({ status: "approved" });
+        expect(next.variations[1]).toMatchObject({
+          status: "rejected",
+          withdrawnAt,
+        });
+        expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+
+        // 金额从账本净额算（netForJob）：发布 10_000 + 批准追加 2_500
+        // = 12_500；Call-out Fee = min(4_000, 12_500)，Refund = 8_500
+        const entries = await marketplace.getLedger();
+        expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+          expect.objectContaining({
+            from: `SECURED:${job.id}`,
+            to: "PAYABLE:w1",
+            amount: 4_000,
+            jobId: job.id,
+            at: withdrawnAt,
+          }),
+        ]);
+        expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+          expect.objectContaining({
+            from: `SECURED:${job.id}`,
+            to: "REQUESTER:r1",
+            amount: 8_500,
+            jobId: job.id,
+            at: withdrawnAt,
+          }),
+        ]);
+        // SECURED 余额归 0；账本收支平衡：所有账户余额之和为 0
+        const accountBalances = balances(entries);
+        expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+        let sumOfAll = 0;
+        for (const balance of accountBalances.values()) {
+          sumOfAll += balance;
+        }
+        expect(sumOfAll).toBe(0);
+        // 不调 payments：扣款只有发布与批准追加两笔（退出本身不动钱），
+        // 没有 payout
+        expect(payments.charges).toEqual([
+          { requesterId: "r1", amount: 10_000 },
+          { requesterId: "r1", amount: 2_500 },
+        ]);
+        expect(payments.payouts).toEqual([]);
+      });
+
+      it("Call-out Fee 为 0（签到没带定位）：不写这一笔，Secured 净额全额退回 Requester", async () => {
+        const { marketplace, job, assignment } = await checkedInAssignment();
+        await marketplace.proposeVariation("w1", assignment.id, variationInput());
+        await marketplace.rejectVariation("r1", assignment.id);
+
+        const next = await marketplace.withdrawAfterRejectedVariation(
+          "w1",
+          assignment.id,
+        );
+
+        expect(next.status).toBe("withdrawn");
+        const entries = await marketplace.getLedger();
+        expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([]);
+        expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+          expect.objectContaining({
+            from: `SECURED:${job.id}`,
+            to: "REQUESTER:r1",
+            amount: 10_000,
+            jobId: job.id,
+          }),
+        ]);
+        expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+      });
+
+      it("Job 价格低于 Call-out Fee：付到已托管净额为止，Refund 为 0 不写（decided）", async () => {
+        // plumbing 的 Call-out Fee 是 8_000，价格 2_000
+        const { marketplace, job, assignment } =
+          await inWindowCheckedInWithVariation({
+            categoryId: "plumbing",
+            price: 2_000,
+          });
+        await marketplace.rejectVariation("r1", assignment.id);
+
+        const next = await marketplace.withdrawAfterRejectedVariation(
+          "w1",
+          assignment.id,
+        );
+
+        expect(next.status).toBe("withdrawn");
+        const entries = await marketplace.getLedger();
+        expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+          expect.objectContaining({
+            from: `SECURED:${job.id}`,
+            to: "PAYABLE:w1",
+            amount: 2_000,
+            jobId: job.id,
+          }),
+        ]);
+        expect(entries.filter((e) => e.memo === "Refund")).toEqual([]);
+        expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+      });
+
+      it("免责退出不扣 Reliability：除 Assignment 转移与两笔记账外，什么都不写（#18 原 AC3）", async () => {
+        const { marketplace, repo, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.rejectVariation("r1", assignment.id);
+        const assignmentsBefore = await repo.listAssignments();
+        const jobsBefore = await repo.listJobs();
+        const ledgerBefore = await repo.listLedgerEntries();
+
+        const next = await marketplace.withdrawAfterRejectedVariation(
+          "w1",
+          assignment.id,
+        );
+
+        // Assignment 列表里只有这一条变了（变成返回值），别的一条没动：
+        // 没有任何 Reliability / 处罚记录落在 Assignment 或别的聚合上
+        const assignmentsAfter = await repo.listAssignments();
+        expect(
+          assignmentsAfter.filter((a) => a.id === assignment.id),
+        ).toEqual([next]);
+        expect(
+          assignmentsAfter.filter((a) => a.id !== assignment.id),
+        ).toEqual(assignmentsBefore.filter((a) => a.id !== assignment.id));
+        // Job 不动
+        expect(await repo.listJobs()).toEqual(jobsBefore);
+        // 账本只多 Call-out Fee 与 Refund 两笔：不多写任何别的账目
+        const ledgerAfter = await repo.listLedgerEntries();
+        expect(ledgerAfter.slice(0, ledgerBefore.length)).toEqual(
+          ledgerBefore,
+        );
+        expect(
+          ledgerAfter.slice(ledgerBefore.length).map((e) => e.memo).sort(),
+        ).toEqual(["Call-out Fee", "Refund"]);
+      });
+
+      it("超时但还没推进（advanceToNow 没跑）的 pending 也能退出：同一次转移里先视为拒绝再写 withdrawnAt（decided）", async () => {
+        const { marketplace, repo, clock, assignment } =
+          await inWindowCheckedInWithVariation();
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS + 60 * 1000);
+        const withdrawnAt = clock.now();
+
+        const next = await marketplace.withdrawAfterRejectedVariation(
+          "w1",
+          assignment.id,
+        );
+
+        expect(next.status).toBe("withdrawn");
+        expect(next.variations[0]).toMatchObject({
+          status: "rejected",
+          respondedAt: withdrawnAt,
+          withdrawnAt,
+        });
+        expect(await repo.getAssignment(assignment.id)).toEqual(next);
+        // 退出照样按 Call-out Fee + Refund 记账（在窗口内带定位签到过）
+        const entries = await marketplace.getLedger();
+        expect(entries.filter((e) => e.memo === "Call-out Fee")).toHaveLength(
+          1,
+        );
+        expect(entries.filter((e) => e.memo === "Refund")).toHaveLength(1);
+        expect(balances(entries).get(`SECURED:${assignment.jobId}`)).toBe(0);
+      });
+
+      it.each([
+        { label: "别的 Worker（w2）", who: "w2" },
+        { label: "该 Job 的 Requester（r1）", who: "r1" },
+      ])("越权：$label 来退出被拒——状态不变、不记账", async ({ who }) => {
+        const { marketplace, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.rejectVariation("r1", assignment.id);
+
+        await expect(
+          marketplace.withdrawAfterRejectedVariation(who, assignment.id),
+        ).rejects.toThrow(
+          new RegExp(`cannot be withdrawn from by worker ${who}`),
+        );
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.status).toBe("checkedIn");
+        expect(current?.variations[0].withdrawnAt).toBeUndefined();
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
+      });
+
+      it("最后一条 Variation 不是被拒（还是 pending、未超时）不能退出：状态不变、不记账", async () => {
+        const { marketplace, assignment } =
+          await inWindowCheckedInWithVariation();
+
+        await expect(
+          marketplace.withdrawAfterRejectedVariation("w1", assignment.id),
+        ).rejects.toThrow(/cannot be withdrawn from/);
+
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.status).toBe("checkedIn");
+        expect(current?.variations[0].status).toBe("pending");
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
+      });
+
+      it("最后一条 Variation 是批准不能退出；没有 Variation 也不能退出：状态不变、不记账", async () => {
+        const { marketplace, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.approveVariation("r1", assignment.id);
+        await expect(
+          marketplace.withdrawAfterRejectedVariation("w1", assignment.id),
+        ).rejects.toThrow(/cannot be withdrawn from/);
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.status,
+        ).toBe("checkedIn");
+
+        // 没有 Variation 的 checkedIn Assignment 同样不能退
+        const { marketplace: bare, assignment: bareAssignment } =
+          await checkedInAssignment();
+        await expect(
+          bare.withdrawAfterRejectedVariation("w1", bareAssignment.id),
+        ).rejects.toThrow(/cannot be withdrawn from/);
+        expect(
+          (await bare.getAssignment(bareAssignment.id))?.status,
+        ).toBe("checkedIn");
+        expect(await bare.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      });
+
+      it("状态不是 checkedIn（已提交完工）不能退出：状态不变、不记账", async () => {
+        const { marketplace, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.rejectVariation("r1", assignment.id);
+        await marketplace.submitCompletionEvidence("w1", assignment.id, {
+          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          note: { text: "Fridge moved.", lang: "en" },
+        });
+
+        await expect(
+          marketplace.withdrawAfterRejectedVariation("w1", assignment.id),
+        ).rejects.toThrow(/cannot be withdrawn from/);
+
+        expect(
+          (await marketplace.getAssignment(assignment.id))?.status,
+        ).toBe("evidenceSubmitted");
+        expect(await marketplace.getLedger()).toHaveLength(
+          LEDGER_AFTER_PUBLISH,
+        );
+      });
+    });
   });
 });
 
