@@ -2556,6 +2556,16 @@ describePg("PostgresNotifier（#538）", () => {
     expect(await b.unreadCount("u1")).toBe(0);
   });
 
+  it("库里有认不出的 kind：listFor 抛错，不返回 event 为 undefined 的通知", async () => {
+    await pool.query(
+      "INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-unknown', 'u1', 'futureKind', '{}'::jsonb, now())",
+    );
+
+    await expect(new PostgresNotifier(pool).listFor("u1")).rejects.toThrow(
+      /kind 无法识别/,
+    );
+  });
+
   /** 生产组装同款接线（getServerMarketplace 给 marketplace 注 PostgresNotifier）。 */
   function marketplace(): Marketplace {
     return createMarketplace({

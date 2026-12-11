@@ -48,6 +48,12 @@ function eventFromRow(row: NotificationRow): NotificationEvent {
     }
     case "chatMessage":
       return { kind: row.kind, assignmentId: paramString(row, "assignmentId") };
+    default:
+      // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新 kind）：
+      // 与字段校验同一口径，认不出就抛错，不静默返回 undefined 事件。
+      throw new Error(
+        `notifications.id=${row.id} 的 kind 无法识别：${String(row.kind)}`,
+      );
   }
 }
 
