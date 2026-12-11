@@ -973,6 +973,45 @@ describe("listOpenJobs / grab", () => {
   });
 });
 
+describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => {
+  it("个人发布的 Job：返回 requester 本人的电话", async () => {
+    const { marketplace, repo } = await setup();
+    await repo.createUser({
+      id: "r1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    expect(await marketplace.getJobContactPhone(job.id)).toBe("+64210000001");
+  });
+
+  it("Organization 名义发布的 Job：返回 publishedBy 用户的电话，不取 orgId", async () => {
+    const { marketplace, org } = await orgWithMembers();
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+    });
+
+    // m1 的电话是 +64210000012；orgId 不是用户，取它会返回 undefined。
+    expect(await marketplace.getJobContactPhone(job.id)).toBe("+64210000012");
+  });
+
+  it("Job 不存在、用户不存在、电话为空串：都返回 undefined，不抛错", async () => {
+    const { marketplace, repo } = await setup();
+    // Job 不存在
+    expect(await marketplace.getJobContactPhone("job-does-not-exist")).toBeUndefined();
+
+    // 用户不存在（repo 里没建 r1）
+    const job = await marketplace.publishJob(publishInput("r1"));
+    expect(await marketplace.getJobContactPhone(job.id)).toBeUndefined();
+
+    // 电话为空串
+    await repo.createUser({ id: "r1", phone: "", role: "requester" });
+    expect(await marketplace.getJobContactPhone(job.id)).toBeUndefined();
+  });
+});
+
 describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
   it("取消自己的 open Job：Job 变 cancelled，账本按净额追加两笔退款，托管与 Service Fee 账户清零", async () => {
     const { marketplace, clock } = await setup();
