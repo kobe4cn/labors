@@ -4,6 +4,7 @@
 // submitCompletionEvidence → reject / accept），状态与账本都与真实流程一致，
 // 不直接写表。付款、通知、短信、翻译用 fake，不会产生真实扣款或外发。
 // 依赖 seed 建好的账号（requester-1、worker-1、worker-2），先跑 npm run db:seed。
+import type { EquipmentId } from "../core/equipment";
 import {
   FakeClock,
   FakeNotifier,
@@ -48,6 +49,19 @@ interface DemoJob {
   categoryId: string;
   stage: DemoStage;
   worker?: string;
+  /**
+   * 地址（#381）：suburb 都取自 nz-suburbs 表、city 为 Auckland——
+   * Service Area 可见性过滤上线后，suburb 查不到的 Job 对所有 Worker
+   * 不可见，演示数据必须查得到。
+   */
+  address: {
+    street: string;
+    suburb: string;
+    city: string;
+    postcode: string;
+  };
+  /** 所需 Equipment（#381）：语义是「全部都要有」，只在确有要求时给。 */
+  requiredEquipment?: EquipmentId[];
   /** 发布时刻距现在（负数为过去）。 */
   publishedOffset: number;
   /** Time Window 开始距发布时刻，以及持续时长。 */
@@ -66,6 +80,15 @@ export const DEMO_JOBS: DemoJob[] = [
     price: 8500,
     categoryId: "delivery",
     stage: "open",
+    // 描述写「Ute or trailer needed」：Equipment 语义是全部都要有，
+    // 只要求 ute（#381）。
+    address: {
+      street: "128 Ponsonby Road",
+      suburb: "Ponsonby",
+      city: "Auckland",
+      postcode: "1011",
+    },
+    requiredEquipment: ["ute"],
     publishedOffset: -2 * HOUR,
     startAfterPublish: 1 * DAY,
     duration: 4 * HOUR,
@@ -78,6 +101,12 @@ export const DEMO_JOBS: DemoJob[] = [
     price: 32000,
     categoryId: "end-of-tenancy-cleaning",
     stage: "open",
+    address: {
+      street: "12 Surrey Crescent",
+      suburb: "Grey Lynn",
+      city: "Auckland",
+      postcode: "1021",
+    },
     publishedOffset: -30 * 60 * 1000,
     startAfterPublish: 3 * DAY,
     duration: 6 * HOUR,
@@ -92,6 +121,12 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "gardening",
     stage: "grabbed",
     worker: WORKER_1,
+    address: {
+      street: "40 Normanby Road",
+      suburb: "Mount Eden",
+      city: "Auckland",
+      postcode: "1024",
+    },
     publishedOffset: -1 * DAY,
     startAfterPublish: 2 * DAY,
     duration: 5 * HOUR,
@@ -105,6 +140,12 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "assembly-install",
     stage: "checkedIn",
     worker: WORKER_2,
+    address: {
+      street: "25 Onehunga Mall",
+      suburb: "Onehunga",
+      city: "Auckland",
+      postcode: "1061",
+    },
     publishedOffset: -2 * DAY,
     startAfterPublish: 2 * DAY - 2 * HOUR,
     duration: 6 * HOUR,
@@ -118,6 +159,12 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "plumbing",
     stage: "evidenceSubmitted",
     worker: WORKER_1,
+    address: {
+      street: "112 Remuera Road",
+      suburb: "Remuera",
+      city: "Auckland",
+      postcode: "1050",
+    },
     publishedOffset: -3 * DAY,
     startAfterPublish: 1 * DAY,
     duration: 3 * HOUR,
@@ -131,6 +178,12 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "exterior-washing",
     stage: "rejected",
     worker: WORKER_2,
+    address: {
+      street: "18 St Stephens Avenue",
+      suburb: "Parnell",
+      city: "Auckland",
+      postcode: "1052",
+    },
     publishedOffset: -5 * DAY,
     startAfterPublish: 1 * DAY,
     duration: 8 * HOUR,
@@ -142,6 +195,12 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "moving",
     stage: "accepted",
     worker: WORKER_1,
+    address: {
+      street: "64 Lincoln Road",
+      suburb: "Henderson",
+      city: "Auckland",
+      postcode: "0610",
+    },
     publishedOffset: -10 * DAY,
     startAfterPublish: 2 * DAY,
     duration: 2 * HOUR,
@@ -153,6 +212,12 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "carpet-cleaning",
     stage: "disputed",
     worker: WORKER_2,
+    address: {
+      street: "14 High Street",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    },
     publishedOffset: -8 * DAY,
     startAfterPublish: 1 * DAY,
     duration: 4 * HOUR,
@@ -240,6 +305,8 @@ async function runDemoJob(
     price: demo.price,
     categoryId: demo.categoryId,
     timeWindow: { start, end },
+    address: demo.address,
+    requiredEquipment: demo.requiredEquipment,
   });
   if (demo.stage === "open" || demo.worker === undefined) {
     return;

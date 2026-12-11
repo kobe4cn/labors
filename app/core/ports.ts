@@ -1,4 +1,5 @@
 import type { Lang } from "../i18n";
+import type { EquipmentId } from "./equipment";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 
@@ -58,7 +59,12 @@ export interface TimeWindow {
   end: Date;
 }
 
-export type JobStatus = "open" | "grabbed";
+/**
+ * Job 的状态流转：open（发布后等 Grab）→ grabbed（某 Worker Grab 后）；
+ * open → cancelled（Grab 前 Requester 取消，#389；之后的过期规则见 #391）。
+ * grabbed 之后 Job 状态不再变，履约推进看 Assignment。
+ */
+export type JobStatus = "open" | "grabbed" | "cancelled";
 
 /**
  * Assignment 的状态流转（GLOSSARY：Assignment）：
@@ -129,6 +135,11 @@ export interface Assignment {
   /** Check-in 时刻与 Before Photo 引用。 */
   checkedInAt?: Date;
   beforePhotoRef?: string;
+  /**
+   * #20：多张 Check-in 照片。旧数据只有 beforePhotoRef（本票不改写），
+   * 读取用 beforePhotoRefsOf 合并两列；还没有写入命令时无此键。
+   */
+  beforePhotoRefs?: string[];
   /** Check-in 时的浏览器定位（#165）：隐私数据，未提供时无此键。 */
   checkInLocation?: GeoFix;
   evidence?: CompletionEvidence;
@@ -247,6 +258,12 @@ export interface Job {
    * #184 只打通存取，写入在 #9 的后续子票）；个人发布的 Job 没有该键。
    */
   publishedBy?: string;
+  /**
+   * Job 要求的 Equipment（#380，GLOSSARY「Equipment」）：取值在
+   * EQUIPMENT_IDS 白名单里，可为空数组（不要求）；旧 Job 没有该键，
+   * 视为不要求任何 Equipment。
+   */
+  requiredEquipment?: EquipmentId[];
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */
@@ -437,6 +454,24 @@ export interface OtpChallenge {
 }
 
 /**
+ * Worker 资料（#378，GLOSSARY「Service Area」）：常驻 suburb + city、
+ * 接单半径（km）决定能看到哪些 Job（ADR 0009）；categoryIds / equipment
+ * 是可见性过滤的另两个条件。每个 Worker 至多一条，按 userId 覆盖保存。
+ * 常驻 suburb 属于位置隐私数据，不写进日志。
+ */
+export interface WorkerProfile {
+  userId: string;
+  homeSuburb: string;
+  homeCity: string;
+  /** 接单半径，正整数（km）。 */
+  radiusKm: number;
+  /** 感兴趣的 Category（categories.id）；是否存在由设置页校验，仓库不查。 */
+  categoryIds: string[];
+  /** 拥有的 Equipment，取值在 EQUIPMENT_IDS 白名单里。 */
+  equipment: EquipmentId[];
+}
+
+/**
  * 持久化仓库。账本只追加：没有 update / delete；
  * Job 状态用 updateJob 普通更新覆盖，Grab 的原子性由 claimJob 保证，
  * Assignment 推进的原子性由 transitionAssignment 的条件更新保证。
@@ -494,6 +529,20 @@ export interface Repository {
     expected: AssignmentPrecondition,
     entry: NewLedgerEntry,
   ): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Job 并在同一事务里追加账本条目（#389）：只有该 id 的 Job
+   * 当前 status 为 open 且 price 与 expected 一致时才用 next 整体覆盖
+   * 并追加 entries，两步要么都落库、要么都不落库（账本写入失败时状态
+   * 更新一起回滚，重试可从原状态重做）。已被并发推进（Grab、取消、
+   * 改价）、price 不符或 id 不存在时什么都不写、返回 undefined。
+   * price 进条件是为了防改价与取消的并发覆盖（同 Assignment 带
+   * rejections 条数的理由）：#11 后续的改价、过期规则都复用它。
+   */
+  transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined>;
   listAssignments(): Promise<Assignment[]>;
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
@@ -570,6 +619,12 @@ export interface Repository {
    * 重新登录拿到的新会话踢下线（PR #137 review 打回）。
    */
   bumpSessionVersion(id: string, expectedVersion: number): Promise<void>;
+  /**
+   * Worker 资料（#378）：每个 Worker 至多一条，按 userId 覆盖保存；
+   * 没存过时返回 undefined。本片只做存取，页面与可见性过滤在后续票。
+   */
+  getWorkerProfile(userId: string): Promise<WorkerProfile | undefined>;
+  saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile>;
   /**
    * 按手机号 upsert 一条验证码挑战（同手机号只有最新一条），返回是否写入。
    * 传 minResendIntervalMs 时是原子的有条件 upsert（限频）：已有挑战且

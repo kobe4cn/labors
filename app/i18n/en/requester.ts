@@ -28,6 +28,12 @@ export default {
   "requester.postJob.field.date.help": "Times are in New Zealand local time.",
   "requester.postJob.field.start": "Start time",
   "requester.postJob.field.end": "End time",
+  // 地址四字段（#382）：street / suburb / city / postcode，发布后 Worker
+  // 按 suburb 中心点判可见性（ADR 0009）。
+  "requester.postJob.field.addressStreet": "Street address",
+  "requester.postJob.field.addressSuburb": "Suburb",
+  "requester.postJob.field.addressCity": "City",
+  "requester.postJob.field.addressPostcode": "Postcode",
   "requester.postJob.submit": "Confirm and pay",
   "requester.postJob.testPayment.title": "Test payment",
   "requester.postJob.testPayment.body":
@@ -49,6 +55,9 @@ export default {
     "This field contains invisible or unrecognised characters.",
   "requester.postJob.error.invalidDate": "Enter a valid date (YYYY-MM-DD).",
   "requester.postJob.error.invalidTime": "Enter a valid time (HH:MM).",
+  // 地址 postcode 的格式错误（#382）；不回显用户输入。
+  "requester.postJob.error.invalidPostcode":
+    "Enter a valid 4-digit postcode, e.g. 1062.",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
   "requester.postJob.error.startInPast": "The start time must not be in the past.",
   "requester.postJob.error.startTooFar":
@@ -58,6 +67,25 @@ export default {
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
   "requester.postJob.error.categoryUnavailable":
     "Please choose an available category.",
+  // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
+  "requester.postJob.error.equipmentInvalid":
+    "Choose equipment from the list (car, ute, van or trailer).",
+  // Price Guide 区间与偏低提示（#395）：t 不支持插值，金额与百分比在代码里
+  // 拼在前后半句之间（写法同 acceptance.payPrefix）。
+  "requester.postJob.priceGuide.rangePrefix": "Suggested price range: ",
+  "requester.postJob.priceGuide.belowPrefix": "This price is ",
+  "requester.postJob.priceGuide.belowSuffix":
+    "% below the suggested minimum — you can still post at this price.",
+  // 发布确认步骤（#395）：汇总金额，价格偏低时二选一。
+  "requester.postJob.review.title": "Review your job",
+  "requester.postJob.review.belowTitle": "Price below the suggested range",
+  "requester.postJob.review.publish": "Post at this price",
+  "requester.postJob.review.edit": "Change price",
+  // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
+  "requester.postJob.review.outOfAreaTitle":
+    "This address may be outside the matching area",
+  "requester.postJob.review.outOfAreaBody":
+    "Workers may not be able to see this job.",
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",

@@ -3,8 +3,9 @@
 // 更新，按所选 Category 的费率算 Service Fee（#305），ADR 0004：Job 价格
 // 与 Service Fee 分开展示不合成总价）+ 付款区块（fake 支付网关，标明测试
 // 支付；真实网关接入前生产环境隐藏支付入口，显示「在线支付尚未开放」）。
-// 地址输入不在本票（等 issue 163 合并后另开票）。Core 拒绝已映射到对应
-// 字段（#225 时间窗口、#305 Category 不可用）；完整不可信输入校验归
+// 地址四字段（#382）：表单解析在 app/requester/publish-form.ts，suburb
+// 查不到中心点（ADR 0009）时确认步骤只提示、不拦发布。Core 拒绝已映射到
+// 对应字段（#225 时间窗口、#305 Category 不可用）；完整不可信输入校验归
 // issue 144 拆出的后一张子票。
 import { useState } from "react";
 import {
@@ -20,6 +21,7 @@ import type { Route } from "./+types/requester.jobs.new";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { serviceFeeFor } from "../core/category";
+import { MAX_ADDRESS_FIELD_LENGTH } from "../core/job-address";
 import {
   isPublishJobRejectedError,
   type PublishJobRejectedCode,
@@ -28,12 +30,16 @@ import {
   getServerMarketplace,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
+import type { ServiceFeeRate } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
-import { categoryDisplayName, t } from "../i18n";
+import { categoryDisplayName, t, type Lang } from "../i18n";
 import { localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { formatNzd } from "../i18n/money";
+import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
+  PUBLISH_FIELDS,
   parsePrice,
   parsePublishForm,
   readPublishFormValues,
@@ -62,6 +68,11 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: category.id,
       name: categoryDisplayName(lang, category),
       serviceFeeRate: category.serviceFeeRate,
+      // Price Guide（#395）：区间提示与确认步骤的偏低判定都在客户端做，
+      // loader 把区间一并下发；没配置的（预置 15 个全为 NULL）不下发。
+      priceGuide: category.priceGuide
+        ? { ...category.priceGuide }
+        : undefined,
     }));
   return {
     lang,
@@ -80,15 +91,47 @@ export async function action({ request }: Route.ActionArgs) {
     throw forbidden;
   }
   const user = await requireRole(request, "requester");
-  // 真实网关接入前生产环境没有支付入口：明确的 503，不碰库也不扣款
-  //（否则 getServerMarketplace 会因 fake 网关抛错变无提示的 500）。
-  if (!isPaymentGatewayAvailable()) {
+  const form = await readFormData(request);
+  // 两步走（#395）：只有显式 intent=publish 才扣款发布；review（第一步，
+  // 确认步骤）、edit（返回修改价格）以及字段缺失 / 被篡改的 intent 都走
+  // 不扣款的路径——恶意或过期的表单最多拿到确认视图，不会动钱。
+  const wantsPublish = form.get("intent") === "publish";
+  // 真实网关接入前生产环境没有支付入口：publish 给明确的 503，不碰库也
+  // 不扣款（否则 getServerMarketplace 会因 fake 网关抛错变无提示的 500）。
+  // review / edit 不动钱，不受支付开关影响（确认步骤的付款按钮由组件按
+  // paymentsAvailable 隐藏）。
+  if (wantsPublish && !isPaymentGatewayAvailable()) {
     return data({ paymentsUnavailable: true }, { status: 503 });
   }
-  const form = await readFormData(request);
   const parsed = parsePublishForm(form);
   if (!parsed.ok) {
     return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
+  }
+  if (!wantsPublish) {
+    // 确认步骤（review）/ 返回修改（edit）：只校验、不扣款、不写库，
+    // 带回原值渲染对应视图。edit 用自己的键（不与 400 的 values 混用）：
+    // {errors, values} 是 {values} 的子类型，联合起来会被 TS 归约吸收，
+    // 组件里 "errors" in actionData 的收窄就失效（#395 踩过）。
+    // init 显式传 200：不带 init 的 data() 会掉进 unknown 重载，类型收窄
+    // 全变 unknown。
+    const values = readPublishFormValues(form);
+    if (form.get("intent") === "edit") {
+      return data({ edit: values }, { status: 200 });
+    }
+    // 确认步骤下发 outOfArea（#382）：suburb + city 在内置中心点表
+    // 查不到时提示「Worker 可能看不到」，查不到的 Job 对所有 Worker
+    // 都不可见（ADR 0009）——只提示、不拦发布。lookupSuburb 只在
+    // 服务端这里用，动态 import 引入：nz-suburbs 的数据约 234KB 且模块
+    // 加载即建索引，不进客户端 bundle、也不在组件里 import。
+    const { lookupSuburb } = await import("../core/nz-suburbs");
+    return data(
+      {
+        review: values,
+        outOfArea:
+          lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
+      },
+      { status: 200 },
+    );
   }
   const lang = await getLang(request);
   try {
@@ -98,6 +141,9 @@ export async function action({ request }: Route.ActionArgs) {
       price: parsed.input.price,
       categoryId: parsed.input.categoryId,
       timeWindow: parsed.input.timeWindow,
+      // 地址（#382）：表单层已校验过（core 会拒绝的全部先挡下，watch-out），
+      // core 在扣款前用 normalizeJobAddress 再 normalize 一遍。
+      address: parsed.input.address,
     });
     return redirect(`/requester/jobs/${job.id}`);
   } catch (error) {
@@ -139,12 +185,26 @@ export default function RequesterNewJobPage() {
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
-  // actionData 是 400（errors + values）与 503（paymentsUnavailable）的并集，
-  // 先确认是对象再 in 收窄到 400 那一支：历史上 action 返回过裸 Response /
-  // 非对象值，in 对它们抛 TypeError 会把页面变成 500（#226）。
+  // actionData 是 400（errors + values）、503（paymentsUnavailable）、确认
+  // 步骤（review）与返回修改（values，200）的并集，先确认是对象再 in 收窄：
+  // 历史上 action 返回过裸 Response / 非对象值，in 对它们抛 TypeError 会把
+  // 页面变成 500（#226）。
   const isObjectActionData =
     typeof actionData === "object" && actionData !== null;
-  const values = isObjectActionData && "values" in actionData ? actionData.values : undefined;
+  // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
+  let values: Record<PublishField, string> | undefined;
+  if (isObjectActionData && "values" in actionData) {
+    values = actionData.values;
+  } else if (isObjectActionData && "edit" in actionData) {
+    values = actionData.edit;
+  }
+  // 确认步骤（#395）：review 存在时渲染确认视图替代表单。outOfArea（#382）
+  // 只在确认步骤有：静态渲染的旧 actionData 可能缺这个键，按 false 处理。
+  const review = isObjectActionData && "review" in actionData ? actionData.review : undefined;
+  const outOfArea =
+    isObjectActionData && "review" in actionData
+      ? actionData.outOfArea === true
+      : false;
   const fieldValue = (field: PublishField, fallback = ""): string =>
     values?.[field] ?? fallback;
   const errorText = (
@@ -210,11 +270,42 @@ export default function RequesterNewJobPage() {
     priceErrorText = errorText("price");
   }
 
+  // Price Guide（#395）：所选 Category 配了区间时，价格框下方实时显示
+  // 区间；低于下限时同处显示偏低提示（含百分比，四舍五入到整数）。价格
+  // 无效（为空 / 解析失败）时不判定；判定抽成纯函数与确认步骤共用。
+  const guideHint =
+    priceCents !== null && selected !== undefined
+      ? priceGuideHint(priceCents, selected.priceGuide)
+      : undefined;
+
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
     serviceFee: t(lang, "common.term.serviceFee"),
     total: t(lang, "common.price.total"),
   };
+
+  // 确认步骤（#395）：review 存在时替代表单（表单值在确认视图里以 hidden
+  // 字段保留，「返回修改价格」经 action 的 intent=edit 走 400 同款 values
+  // 回填通道回到表单）。
+  if (review !== undefined) {
+    return (
+      <div className="flex flex-col gap-6">
+        <PageHeader
+          title={t(lang, "requester.postJob.title")}
+          description={t(lang, "requester.postJob.description")}
+        />
+        <ReviewStep
+          lang={lang}
+          paymentsAvailable={paymentsAvailable}
+          review={review}
+          outOfArea={outOfArea}
+          categories={categories}
+          submitting={submitting}
+          priceLabels={priceLabels}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -328,6 +419,66 @@ export default function RequesterNewJobPage() {
                 )}
               </Field>
             </div>
+            {/* 地址四字段（#382）：street 占整行，suburb / city / postcode
+                一行自适应；maxLength 只是体验提示，边界在服务端
+                （MAX_ADDRESS_FIELD_LENGTH 与 core 的 normalizeJobAddress
+                共用同一常量）。 */}
+            <div className="mt-4 flex flex-col gap-4">
+              <Field
+                label={t(lang, "requester.postJob.field.addressStreet")}
+                error={errorText("addressStreet")}
+              >
+                {(control) => (
+                  <Input
+                    {...control}
+                    name="addressStreet"
+                    maxLength={MAX_ADDRESS_FIELD_LENGTH}
+                    defaultValue={fieldValue("addressStreet")}
+                  />
+                )}
+              </Field>
+              <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
+                <Field
+                  label={t(lang, "requester.postJob.field.addressSuburb")}
+                  error={errorText("addressSuburb")}
+                >
+                  {(control) => (
+                    <Input
+                      {...control}
+                      name="addressSuburb"
+                      maxLength={MAX_ADDRESS_FIELD_LENGTH}
+                      defaultValue={fieldValue("addressSuburb")}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label={t(lang, "requester.postJob.field.addressCity")}
+                  error={errorText("addressCity")}
+                >
+                  {(control) => (
+                    <Input
+                      {...control}
+                      name="addressCity"
+                      maxLength={MAX_ADDRESS_FIELD_LENGTH}
+                      defaultValue={fieldValue("addressCity")}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label={t(lang, "requester.postJob.field.addressPostcode")}
+                  error={errorText("addressPostcode")}
+                >
+                  {(control) => (
+                    <Input
+                      {...control}
+                      name="addressPostcode"
+                      maxLength={4}
+                      defaultValue={fieldValue("addressPostcode")}
+                    />
+                  )}
+                </Field>
+              </div>
+            </div>
           </Card>
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.price")}</CardTitle>
@@ -346,6 +497,22 @@ export default function RequesterNewJobPage() {
                   />
                 )}
               </Field>
+              {/* 区间与偏低提示挂在输入框正下方（pages/requester.md 第 2 节），
+                  样式对齐 Field 的 help / error；偏低只是提醒，不阻止发布。 */}
+              {guideHint !== undefined && (
+                <p className="mt-1.5 text-[13px] text-muted-foreground">
+                  {t(lang, "requester.postJob.priceGuide.rangePrefix")}
+                  {formatNzd(guideHint.range.min, lang)}–
+                  {formatNzd(guideHint.range.max, lang)}
+                </p>
+              )}
+              {guideHint !== undefined && "belowByPercent" in guideHint && (
+                <p className="mt-1.5 text-[13px] text-warning">
+                  {t(lang, "requester.postJob.priceGuide.belowPrefix")}
+                  {guideHint.belowByPercent}
+                  {t(lang, "requester.postJob.priceGuide.belowSuffix")}
+                </p>
+              )}
             </div>
           </Card>
         </div>
@@ -369,6 +536,8 @@ export default function RequesterNewJobPage() {
               </Alert>
               <Button
                 type="submit"
+                name="intent"
+                value="review"
                 loading={submitting}
                 loadingLabel={t(lang, "common.ui.loading")}
               >
@@ -388,5 +557,144 @@ export default function RequesterNewJobPage() {
         </div>
       </Form>
     </div>
+  );
+}
+
+/**
+ * 发布确认步骤（#395，原型 C）：汇总 Job 价格、Service Fee 与合计；价格
+ * 低于 Price Guide 下限时显示偏低提示和二选一——「仍按此价发布」（intent=
+ * publish，扣款发布）或「返回修改价格」（intent=edit，带回原值回表单）。
+ * 表单值全部放进 hidden 字段，两个按钮都是 submit、靠自身的 name/value
+ * 区分 intent（无 JS 也能用）。支付不可用（生产配置）时不渲染付款按钮
+ * （watch-out），「返回修改价格」不受影响。outOfArea（#382）：suburb 查
+ * 不到中心点时显示「Worker 可能看不到」提示，发布按钮照常可点（ADR 0009
+ * 查不到的 Job 对所有 Worker 不可见——只提示、不拦发布）。
+ */
+function ReviewStep({
+  lang,
+  paymentsAvailable,
+  review,
+  outOfArea,
+  categories,
+  submitting,
+  priceLabels,
+}: {
+  lang: Lang;
+  paymentsAvailable: boolean;
+  review: Record<PublishField, string>;
+  outOfArea: boolean;
+  categories: {
+    id: string;
+    serviceFeeRate: ServiceFeeRate;
+    priceGuide?: PriceGuideRange;
+  }[];
+  submitting: boolean;
+  priceLabels: { jobPrice: string; serviceFee: string; total: string };
+}) {
+  // review 只在表单解析成功后由 action 返回，这里仍走同一 parsePrice /
+  // serviceFeeFor 防御：金额解析不出时汇总按 NZ$0.00、不算偏低（与表单
+  // 的回落一致）；categoryId 不在下拉里时 fee 为 0（发布时由 Core 拒绝）。
+  const parsedPrice = parsePrice(review.price);
+  const priceCents = "cents" in parsedPrice ? parsedPrice.cents : null;
+  const selected = categories.find(
+    (category) => category.id === review.categoryId,
+  );
+  const serviceFeeCents =
+    priceCents !== null && selected !== undefined
+      ? serviceFeeFor(priceCents, selected.serviceFeeRate)
+      : 0;
+  const guideHint =
+    priceCents !== null
+      ? priceGuideHint(priceCents, selected?.priceGuide)
+      : undefined;
+  const below =
+    guideHint !== undefined && "belowByPercent" in guideHint
+      ? guideHint
+      : undefined;
+
+  return (
+    // 与表单左栏同宽（640px）的单列：汇总卡 → 偏低警告 → 付款区 → 按钮。
+    <Form method="post" className="flex max-w-[40rem] flex-col gap-6">
+      {PUBLISH_FIELDS.map((field) => (
+        <input
+          key={field}
+          type="hidden"
+          name={field}
+          value={review[field]}
+        />
+      ))}
+      <Card>
+        <CardTitle>{t(lang, "requester.postJob.review.title")}</CardTitle>
+        <div className="mt-4">
+          <PriceBreakdown
+            audience="requester"
+            jobPriceCents={priceCents ?? 0}
+            serviceFeeCents={serviceFeeCents}
+            labels={priceLabels}
+            lang={lang}
+          />
+        </div>
+      </Card>
+      {below !== undefined && (
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.postJob.review.belowTitle")}
+        >
+          {t(lang, "requester.postJob.priceGuide.belowPrefix")}
+          {below.belowByPercent}
+          {t(lang, "requester.postJob.priceGuide.belowSuffix")}
+        </Alert>
+      )}
+      {outOfArea && (
+        // 地址不在可匹配范围（#382）：提醒而非拦截，「发布」按钮照常可点。
+        <Alert
+          tone="warning"
+          title={t(lang, "requester.postJob.review.outOfAreaTitle")}
+        >
+          {t(lang, "requester.postJob.review.outOfAreaBody")}
+        </Alert>
+      )}
+      {paymentsAvailable ? (
+        <>
+          <Alert
+            tone="warning"
+            title={t(lang, "requester.postJob.testPayment.title")}
+          >
+            {t(lang, "requester.postJob.testPayment.body")}
+          </Alert>
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <Button
+              type="submit"
+              name="intent"
+              value="publish"
+              loading={submitting}
+              loadingLabel={t(lang, "common.ui.loading")}
+            >
+              {t(lang, "requester.postJob.review.publish")}
+            </Button>
+            <Button
+              type="submit"
+              name="intent"
+              value="edit"
+              variant="secondary"
+            >
+              {t(lang, "requester.postJob.review.edit")}
+            </Button>
+          </div>
+        </>
+      ) : (
+        <>
+          <Alert
+            tone="info"
+            title={t(lang, "requester.postJob.paymentsUnavailable.title")}
+          >
+            {t(lang, "requester.postJob.paymentsUnavailable.body")}
+          </Alert>
+          <Button type="submit" name="intent" value="edit" variant="secondary">
+            {t(lang, "requester.postJob.review.edit")}
+          </Button>
+        </>
+      )}
+    </Form>
   );
 }

@@ -83,7 +83,8 @@ function actionArgs(
   } as Route.ActionArgs;
 }
 
-/** 一份能发布的表单：2027-01-15 09:00–11:00 NZDT，Category 选 plumbing。 */
+/** 一份能发布的表单：2027-01-15 09:00–11:00 NZDT，Category 选 plumbing。
+ * intent=publish（#395 两步走）：只有显式 publish 才扣款发布。 */
 function validForm(): FormData {
   const form = new FormData();
   form.set("title", "Garden tidy-up");
@@ -93,6 +94,11 @@ function validForm(): FormData {
   form.set("start", "09:00");
   form.set("end", "11:00");
   form.set("categoryId", "plumbing");
+  form.set("addressStreet", "1 Main St");
+  form.set("addressSuburb", "Ōtāhuhu");
+  form.set("addressCity", "Auckland");
+  form.set("addressPostcode", "1062");
+  form.set("intent", "publish");
   return form;
 }
 
@@ -159,7 +165,7 @@ describe("/requester/jobs/new action：主路径", () => {
     //（写法同 app/routes/login.test.ts）。
     const result = (await route.action(
       actionArgs(form, { Cookie: cookie }),
-    )) as { data: { errors: { price: string }; values: { price: string } }; init: ResponseInit };
+    )) as unknown as { data: { errors: { price: string }; values: { price: string } }; init: ResponseInit };
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors.price).toBe("invalidPrice");
@@ -199,7 +205,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
 
     const result = (await route.action(
       actionArgs(form, { Cookie: cookie }),
-    )) as { data: { errors: Record<string, string> }; init: ResponseInit };
+    )) as unknown as { data: { errors: Record<string, string> }; init: ResponseInit };
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors[field]).toBe(code);
@@ -216,7 +222,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
 
     const result = (await route.action(
       actionArgs(form, { Cookie: cookie }),
-    )) as { data: { errors: { price: string }; values: { price: string } }; init: ResponseInit };
+    )) as unknown as { data: { errors: { price: string }; values: { price: string } }; init: ResponseInit };
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors.price).toBe("priceNotPositive");
@@ -240,7 +246,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
           "Content-Type": "application/x-www-form-urlencoded",
         },
       ),
-    )) as { data: { errors: { title: string }; values: { title: string } }; init: ResponseInit };
+    )) as unknown as { data: { errors: { title: string }; values: { title: string } }; init: ResponseInit };
 
     expect(result.init.status).toBe(400);
     expect(result.data.errors.title).toBe("invalidCharacters");
@@ -305,6 +311,10 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         start: "09:00",
         end: "11:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       },
     },
     {
@@ -320,6 +330,10 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         start: "09:00",
         end: "11:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       },
     },
     {
@@ -335,6 +349,10 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
         start: "11:00",
         end: "09:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       },
     },
   ])(
@@ -344,7 +362,7 @@ describe("/requester/jobs/new action：Core 拒绝发布（#225）", () => {
 
       const result = (await route.action(
         actionArgs(form, { Cookie: cookie }),
-      )) as {
+      )) as unknown as {
         data: {
           errors: Record<string, string>;
           values: Record<string, string>;
@@ -386,7 +404,7 @@ describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => 
 
     const result = (await route.action(
       actionArgs(form, { Cookie: cookie }),
-    )) as {
+    )) as unknown as {
       data: { errors: Record<string, string>; values: Record<string, string> };
       init: ResponseInit;
     };
@@ -427,7 +445,7 @@ describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => 
 
     const result = (await route.action(
       actionArgs(form, { Cookie: cookie }),
-    )) as {
+    )) as unknown as {
       data: { errors: Record<string, string> };
       init: ResponseInit;
     };
@@ -448,7 +466,7 @@ describe("/requester/jobs/new action：Core 拒绝 categoryId（#305）", () => 
 
     const result = (await route.action(
       actionArgs(form, { Cookie: cookie }),
-    )) as {
+    )) as unknown as {
       data: { errors: Record<string, string> };
       init: ResponseInit;
     };
@@ -555,7 +573,7 @@ describe("/requester/jobs/new action：门禁", () => {
 
     const result = (await route.action(
       actionArgs(validForm(), { Cookie: cookie }),
-    )) as { data: { paymentsUnavailable: boolean }; init: ResponseInit };
+    )) as unknown as { data: { paymentsUnavailable: boolean }; init: ResponseInit };
 
     expect(result.init.status).toBe(503);
     expect(result.data.paymentsUnavailable).toBe(true);
@@ -594,6 +612,319 @@ describe("/requester/jobs/new action：畸形请求体（#326）", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
     expect(state.gateway!.charges).toEqual([]);
   });
+});
+
+describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** 基于 validForm 去掉 intent 再覆盖若干字段（确认步骤的提交不带 intent）。 */
+  function reviewForm(
+    intent?: string,
+    overrides: Partial<Record<string, string>> = {},
+  ): FormData {
+    const form = validForm();
+    form.delete("intent");
+    if (intent !== undefined) {
+      form.set("intent", intent);
+    }
+    for (const [name, value] of Object.entries(overrides)) {
+      if (value !== undefined) {
+        form.set(name, value);
+      }
+    }
+    return form;
+  }
+
+  it.each([
+    { label: "intent=review", intent: "review" },
+    { label: "不带 intent（字段缺失）", intent: undefined },
+    { label: "intent 被篡改成未知值", intent: "hack" },
+  ])(
+    "$label：合法表单返回 { review: values }（200），不扣款、不建单、不记账",
+    async ({ intent }) => {
+      const { route, cookie } = await loginRequester();
+
+      const result = (await route.action(
+        actionArgs(reviewForm(intent), { Cookie: cookie }),
+      )) as unknown as {
+        data: { review: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.review).toEqual({
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "150",
+        date: "2027-01-15",
+        start: "09:00",
+        end: "11:00",
+        categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
+      });
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  it("intent=review：表单校验失败照常 400 errors + values，不进确认步骤", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = reviewForm("review", { price: "abc" });
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: { errors: { price: string }; values: { price: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors.price).toBe("invalidPrice");
+    expect(result.data.values.price).toBe("abc");
+    expect(state.gateway!.charges).toEqual([]);
+  });
+
+  it("intent=edit（返回修改价格）：返回 { edit }（200）带回原值，不扣款、不建单", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const result = (await route.action(
+      actionArgs(reviewForm("edit"), { Cookie: cookie }),
+    )) as unknown as {
+      data: { edit: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(200);
+    expect(result.data.edit).toEqual({
+      title: "Garden tidy-up",
+      description: "Mow the lawn.",
+      price: "150",
+      date: "2027-01-15",
+      start: "09:00",
+      end: "11:00",
+      categoryId: "plumbing",
+      addressStreet: "1 Main St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+    });
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("intent=review + 生产配置（支付网关不可用）：确认步骤照常返回（review 不扣款不走支付），publish 仍 503", async () => {
+    const { route, cookie } = await loginRequester();
+    state.production = true;
+
+    const review = (await route.action(
+      actionArgs(reviewForm("review"), { Cookie: cookie }),
+    )) as unknown as { data: { review: unknown }; init: ResponseInit };
+    expect(review.init.status).toBe(200);
+
+    const publish = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as unknown as { data: { paymentsUnavailable: boolean }; init: ResponseInit };
+    expect(publish.init.status).toBe(503);
+    expect(publish.data.paymentsUnavailable).toBe(true);
+    // 全程无副作用。
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("价格低于 Price Guide 下限：服务端不拒绝，照常扣款发布（验收标准 3）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 给 plumbing 设 NZ$200–400 的区间，价格 150 低于下限。
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      priceGuide: { min: 20_000, max: 40_000 },
+    });
+    const form = validForm();
+    form.set("price", "150");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.price).toBe(15_000);
+    expect(state.gateway!.charges).toEqual([
+      expect.objectContaining({ requesterId: "requester-1", amount: 15_780 }),
+    ]);
+  });
+});
+
+// #382：地址四字段。表单层的逐类恶意输入断言在
+// app/requester/publish-form.test.ts；这里测 action 的契约：非法地址
+// 400 落到对应字段并回显（不扣款、不建单、不记账）、成功发布的 Job 存
+// trim 后的地址、确认步骤按 suburb 中心点查表下发 outOfArea。
+describe("/requester/jobs/new action：地址四字段（#382）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("发布成功：Job 的四个地址字段是 trim 后的输入", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.set("addressStreet", "  1 Main St  ");
+    form.set("addressSuburb", "Ōtāhuhu");
+    form.set("addressCity", "  Auckland  ");
+    form.set("addressPostcode", "1062");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.addressStreet).toBe("1 Main St");
+    expect(job?.addressSuburb).toBe("Ōtāhuhu");
+    expect(job?.addressCity).toBe("Auckland");
+    expect(job?.addressPostcode).toBe("1062");
+  });
+
+  it.each([
+    { label: "street 为空串", field: "addressStreet", value: "", code: "required" },
+    {
+      label: "street 201 字符（超上限 1）",
+      field: "addressStreet",
+      value: "a".repeat(201),
+      code: "tooLong",
+    },
+    {
+      label: "street 含 NUL",
+      field: "addressStreet",
+      value: "1 Main\u0000St",
+      code: "invalidCharacters",
+    },
+    { label: "suburb 为空串", field: "addressSuburb", value: "", code: "required" },
+    { label: "city 为空串", field: "addressCity", value: "", code: "required" },
+    {
+      label: "postcode 为空串",
+      field: "addressPostcode",
+      value: "",
+      code: "required",
+    },
+    {
+      label: "postcode 12a4（非 4 位数字）",
+      field: "addressPostcode",
+      value: "12a4",
+      code: "invalidPostcode",
+    },
+    {
+      label: "postcode 全角数字 １０６２",
+      field: "addressPostcode",
+      value: "１０６２",
+      code: "invalidPostcode",
+    },
+    {
+      label: "street 是 File（非字符串字段值）",
+      field: "addressStreet",
+      value: new File(["x"], "oops.txt"),
+      code: "required",
+    },
+  ])(
+    "$label：400 errors.$field = $code、输入回填到对应字段，不扣款、不建单、不记账",
+    async ({ field, value, code }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.set(field, value);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          errors: Record<string, string>;
+          values: Record<string, string>;
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({ [field]: code });
+      // 回显：非字符串（File）统一按空串（readPublishFormValues）。
+      expect(result.data.values[field]).toBe(
+        value instanceof File ? "" : value,
+      );
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  // 验收标准 3：确认步骤按 suburb 中心点查表（lookupSuburb 的归一化去
+  // 长音 / 大小写是它自己的事，app/core/nz-suburbs.test.ts）下发
+  // outOfArea；查不到只提示、不拦发布（#382 的决定，ADR 0009）。
+  it.each([
+    {
+      label: "查得到（Ōtāhuhu / Auckland）",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      outOfArea: false,
+    },
+    {
+      label: "去长音后查得到（Otahuhu / Auckland）",
+      suburb: "Otahuhu",
+      city: "Auckland",
+      outOfArea: false,
+    },
+    {
+      label: "查不到（Nowhere / Auckland）",
+      suburb: "Nowhere",
+      city: "Auckland",
+      outOfArea: true,
+    },
+  ])(
+    "intent=review suburb $label：确认步骤返回 outOfArea: $outOfArea，不扣款、不建单、不记账",
+    async ({ suburb, city, outOfArea }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.delete("intent");
+      form.set("intent", "review");
+      form.set("addressSuburb", suburb);
+      form.set("addressCity", city);
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: { review: Record<string, string>; outOfArea: boolean };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.outOfArea).toBe(outOfArea);
+      expect(result.data.review.addressSuburb).toBe(suburb);
+      expect(result.data.review.addressCity).toBe(city);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
 });
 
 describe("/requester/jobs/new loader", () => {
@@ -733,5 +1064,28 @@ describe("/requester/jobs/new loader", () => {
     );
     expect(find(zh.categories, "test-hvac")!.name).toBe("暖通空调");
     expect(find(zh.categories, "test-painting")!.name).toBe("油漆粉刷");
+  });
+
+  // #395：loader 把 Category 的 Price Guide 一并下发给发布页（区间提示与
+  // 确认步骤都在客户端判定）；没配置的（预置 15 个全为 NULL）没有该字段。
+  it("loader 下发 priceGuide：saveCategory 设置过的下发区间，没设置的没有该字段（#395）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      priceGuide: { min: 20_000, max: 40_000 },
+    });
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    const find = (id: string) =>
+      data.categories.find((category) => category.id === id)!;
+    expect(find("plumbing").priceGuide).toEqual({ min: 20_000, max: 40_000 });
+    expect(find("delivery").priceGuide).toBeUndefined();
   });
 });

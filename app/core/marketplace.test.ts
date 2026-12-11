@@ -24,6 +24,7 @@ import {
   createMarketplace,
   PublishJobRejectedError,
 } from "./marketplace";
+import { isEvidenceRejectedError } from "./evidence-rejected";
 import type {
   Category,
   PaymentGateway,
@@ -31,6 +32,7 @@ import type {
   SmsSender,
 } from "./ports";
 import {
+  allMaliciousStrings,
   controlChars,
   emptyAndLong,
   nonAsciiLookalikes,
@@ -667,6 +669,98 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
   });
 });
 
+describe("publishJob 的 requiredEquipment（#381）", () => {
+  /**
+   * 喂未校验的 requiredEquipment（#381 恶意输入用例集）：经
+   * { requiredEquipment?: unknown } 超类型视图原样写入（字段类型就是
+   * unknown，直传也能过编译；显式走视图和 withUntrustedCategoryId
+   * 同款，标明「未校验的外部输入直通 Core」）。
+   */
+  function withUntrustedEquipment(
+    input: PublishJobInput,
+    requiredEquipment: unknown,
+  ): PublishJobInput {
+    (input as { requiredEquipment?: unknown }).requiredEquipment =
+      requiredEquipment;
+    return input;
+  }
+
+  it('合法子集去重后按 EQUIPMENT_IDS 顺序保存：["van","car","car"] → ["car","van"]', async () => {
+    const { repo, marketplace } = await setup();
+
+    const job = await marketplace.publishJob(
+      withUntrustedEquipment({ ...publishInput("r1") }, [
+        "van",
+        "car",
+        "car",
+      ]),
+    );
+
+    expect(job.requiredEquipment).toEqual(["car", "van"]);
+    expect(await repo.getJob(job.id)).toMatchObject({
+      requiredEquipment: ["car", "van"],
+    });
+  });
+
+  it("不传或传 [] 时，Job 上没有 requiredEquipment 键", async () => {
+    const { marketplace } = await setup();
+
+    const absent = await marketplace.publishJob(publishInput("r1"));
+    expect("requiredEquipment" in absent).toBe(false);
+
+    const empty = await marketplace.publishJob(
+      withUntrustedEquipment({ ...publishInput("r1") }, []),
+    );
+    expect("requiredEquipment" in empty).toBe(false);
+  });
+
+  // nonStrings 里的 undefined 表示「没传 requiredEquipment」：是合法值
+  // （Job 上不带这个键，上面单独断言过），不在 equipmentInvalid 的
+  // it.each 里；其余值（含 null）整体传入时不是合法数组。
+  const nonStringCases = nonStrings.filter(
+    (testCase) => testCase.value !== undefined,
+  );
+
+  async function expectRejectedWithoutSideEffects(
+    requiredEquipment: unknown,
+  ) {
+    const { repo, payments, marketplace } = await setup();
+    const rejected = marketplace.publishJob(
+      withUntrustedEquipment({ ...publishInput("r1") }, requiredEquipment),
+    );
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "requiredEquipment",
+      code: "equipmentInvalid",
+    });
+
+    // 校验在 payments.charge 之前：不扣款、不写 Job、不记账。
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  }
+
+  // 非数组（含 null、对象、数字、Symbol）不能靠强转或静默丢弃放行。
+  it.each(nonStringCases)("$label：整体传入拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 数组里混进非字符串元素（含 Symbol，typeof 关卡拒绝、不进字符串模板）。
+  it.each(nonStringCases)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(["car", value]),
+  );
+
+  // 恶意字符串包成单元素数组：都不是 EQUIPMENT_IDS 里的已知值。
+  it.each(allMaliciousStrings)("$label：未知值拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  // 长度上限 8（#381 的 sandcastle:decided）：在遍历和去重之前判断，
+  // 全是合法值的 9 元素数组也拒。
+  it("长度 9 的数组（重复的合法值）：拒绝且无副作用", () =>
+    expectRejectedWithoutSideEffects(Array(9).fill("car")));
+});
+
 function assert(condition: boolean): asserts condition {
   if (!condition) {
     throw new Error("assertion failed");
@@ -731,6 +825,164 @@ describe("listOpenJobs / grab", () => {
   });
 });
 
+describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
+  it("取消自己的 open Job：Job 变 cancelled，账本按净额追加两笔退款，托管与 Service Fee 账户清零", async () => {
+    const { marketplace, clock } = await setup();
+    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect(await marketplace.getJob(job.id)).toEqual(cancelled);
+
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(4);
+    expect(entries[2]).toMatchObject({
+      at: new Date(NOW.getTime() + 60_000),
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[3]).toMatchObject({
+      at: new Date(NOW.getTime() + 60_000),
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 530,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+
+    // 整单退干净：托管、Service Fee 与 Requester 的账户余额都归零
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+  });
+
+  it("零费率的 Job：Service Fee 净额为 0，只追加 Secured Amount 一笔退款", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    await marketplace.cancelJob("r1", job.id);
+
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(3);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toEqual([]);
+  });
+
+  it("已 Grab 的 Job 取消被拒：状态不变、账本不动", async () => {
+    const ctx = await grabbedAssignment();
+    const { marketplace, job } = ctx;
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("已取消的 Job 再取消被拒：不重复退款", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.cancelJob("r1", job.id);
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect(await marketplace.getLedger()).toHaveLength(3);
+  });
+
+  it("不存在 / 别人的 Job 取消被拒：状态与账本都不动", async () => {
+    const { marketplace } = await setup();
+    await expect(marketplace.cancelJob("r1", "missing")).rejects.toThrow(
+      /not found/,
+    );
+
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await expect(marketplace.cancelJob("r2", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("取消后该 Job 不再出现在 listOpenJobs，也不能再被 Grab", async () => {
+    const { marketplace } = await setup();
+    const a = await marketplace.publishJob(publishInput("r1"));
+    const b = await marketplace.publishJob(publishInput("r1"));
+
+    await marketplace.cancelJob("r1", a.id);
+
+    expect((await marketplace.listOpenJobs()).map((j) => j.id)).toEqual([b.id]);
+    await expect(marketplace.grab("w1", a.id)).rejects.toThrow(
+      /no longer open/,
+    );
+    // 别的 Job 不受影响，照常 Grab
+    const assignment = await marketplace.grab("w1", b.id);
+    expect(assignment.jobId).toBe(b.id);
+  });
+
+  it("取消与 Grab 并发（Promise.all）：恰好一方成功", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const [cancel, grab] = await Promise.all([
+      capture(marketplace.cancelJob("r1", job.id)),
+      capture(marketplace.grab("w1", job.id)),
+    ]);
+
+    const status = (await marketplace.getJob(job.id))?.status;
+    if (cancel.ok) {
+      if (grab.ok) {
+        throw new Error("expected exactly one of cancel / grab to succeed");
+      }
+      expect(status).toBe("cancelled");
+      // 零费率：发布两笔 + 退款一笔
+      expect(await marketplace.getLedger()).toHaveLength(3);
+      expect(grab.error).toBeInstanceOf(Error);
+    } else {
+      if (!grab.ok) {
+        throw new Error("expected exactly one of cancel / grab to succeed");
+      }
+      expect(status).toBe("grabbed");
+      expect(await marketplace.getLedger()).toHaveLength(2);
+      expect(cancel.error).toBeInstanceOf(Error);
+    }
+  });
+
+  it("退款账写入失败：状态与账本一起回滚；重试成功且各只有一笔", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    repo.failNextLedgerAppend();
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /ledger append failed/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+    expect(cancelled.status).toBe("cancelled");
+    const refunds = (await marketplace.getLedger()).filter((e) =>
+      e.memo.startsWith("Refund"),
+    );
+    expect(refunds).toHaveLength(1);
+  });
+});
+
 /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 async function grabbedAssignment(options?: SetupOptions) {
   const ctx = await setup(options);
@@ -753,7 +1005,8 @@ async function submittedAssignment(options?: SetupOptions) {
     beforePhoto: "before-photo-bytes",
   });
   await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-    photos: ["after-photo-bytes"],
+    // 完工照片按 Category 最少张数检查（#405）：预置类目默认 2 张
+    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
     note: { text: "Fridge moved.", lang: "en" },
   });
   return ctx;
@@ -860,7 +1113,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -891,7 +1144,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes"],
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
         note: { text: "Done", lang: "en" },
       },
     );
@@ -937,7 +1190,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes"],
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
         note: { text: "Fridge moved.", lang: "en" },
         location: evidenceFix,
       },
@@ -997,7 +1250,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes"],
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
         note: { text: "Fridge moved.", lang: "en" },
         location: evidenceFix,
       },
@@ -1035,7 +1288,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes"],
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
         note: { text: "Fridge moved.", lang: "en" },
         location: {
           lat: -41.28646,
@@ -1063,7 +1316,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes"],
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
         note: { text: "Fridge moved.", lang: "en" },
       },
     );
@@ -1110,11 +1363,15 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       },
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: [{ data: new Uint8Array([4, 5]), contentType: "text/html" }],
+      photos: [
+        { data: new Uint8Array([4, 5]), contentType: "text/html" },
+        "after-photo-bytes",
+      ],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
     expect(photos.puts.map((put) => put.contentType)).toEqual([
+      undefined,
       undefined,
       undefined,
     ]);
@@ -1173,7 +1430,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     for (const { label: _label, ...location } of invalidLocations) {
       await expect(
         marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes"],
+          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
           note: { text: "Fridge moved.", lang: "en" },
           location,
         }),
@@ -1185,6 +1442,130 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     // 只有 Check-in 那一张照片上传了
     expect(photos.puts).toHaveLength(1);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("完工照片少于 Category 最少张数被拒：不上传照片、不推进状态（#405）", async () => {
+    const { marketplace, repo, photos, job, assignment } =
+      await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    // publishInput 的类目（general-repair 展开）没有改 minPhotos，默认 2
+    expect((await repo.getJob(job.id))?.category?.minPhotos).toBe(2);
+
+    const rejected = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: ["only-one-completion-photo"],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(rejected)).toBe(true);
+    expect(
+      isEvidenceRejectedError(rejected) ? rejected.code : undefined,
+    ).toBe("tooFewPhotos");
+
+    // 不上传照片、状态与 evidence 都不变
+    expect(photos.puts).toHaveLength(1); // 只有 Check-in 的 Before Photo
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("checkedIn");
+    expect(after?.evidence).toBeUndefined();
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("完工照片等于 Category 最少张数（默认 2）照常通过（#405）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence?.photoRefs).toHaveLength(2);
+  });
+
+  it("Rework 重交同样按最少张数检查：1 张被拒后 evidence 保持旧值（#405）", async () => {
+    const { marketplace, assignment, rejected } = await rejectedAssignment();
+    expect(rejected.status).toBe("rejected");
+
+    const error = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: ["only-one-rework-photo"],
+        note: { text: "Fixed.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(error)).toBe(true);
+    expect(
+      isEvidenceRejectedError(error) ? error.code : undefined,
+    ).toBe("tooFewPhotos");
+
+    // 状态仍是 rejected，evidence 是上一次提交的旧值（2 张）
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("rejected");
+    expect(after?.evidence?.photoRefs).toHaveLength(2);
+    expect(after?.evidence?.note.text).toBe("Fridge moved.");
+  });
+
+  it("Operator 调过 minPhotos 的类目按发布时的快照检查：3 张类目交 2 张被拒、3 张放行（#405）", async () => {
+    const { repo, marketplace } = await setup();
+
+    // 新建 minPhotos = 3 的类目（createCategory 能建出来的 id 一定过白名单）
+    const id = `test-${crypto.randomUUID()}`;
+    const category: Category = {
+      id,
+      sortOrder: 902,
+      callOutFee: 6_000,
+      minPhotos: 3,
+      priceGuide: { min: 9_000, max: 30_000 },
+      names: { en: "Fridge hauling", "zh-CN": "冰箱搬运" },
+      warrantyDays: 21,
+      serviceFeeRate: { bps: 400, fixed: 50 },
+      evidenceType: "before-after",
+      active: true,
+    };
+    expect((await repo.createCategory(category)).ok).toBe(true);
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: id,
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+
+    const error = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(error)).toBe(true);
+    expect(
+      isEvidenceRejectedError(error) ? error.code : undefined,
+    ).toBe("tooFewPhotos");
+
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: [
+          "after-photo-bytes-1",
+          "after-photo-bytes-2",
+          "after-photo-bytes-3",
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence?.photoRefs).toHaveLength(3);
   });
 
   it("Check-in 与提交成功失败都不向 console 输出坐标（隐私数据，#40）", async () => {
@@ -1211,7 +1592,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       // 提交带非法定位：被拒（报错文案见 geo-fix.test.ts，不含坐标值）
       await expect(
         marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes"],
+          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
           note: { text: "Fridge moved.", lang: "en" },
           location: {
             lat: 91,
@@ -1256,7 +1637,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     await expect(
       marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes"],
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
         note: { text: "Done", lang: "en" },
       }),
     ).rejects.toThrow(/completion evidence/);
@@ -1436,9 +1817,9 @@ describe("reject：Requester 打回完工（#102）", () => {
       lang: "zh-Hans",
     });
     // before/after 之外新上传的打回照片
-    expect(rejected.rejections[0].photoRefs).toEqual(["photo-3"]);
+    expect(rejected.rejections[0].photoRefs).toEqual(["photo-4"]);
     expect(rejected.rejections[0].rejectedAt).toEqual(NOW);
-    expect(photos.puts).toHaveLength(3);
+    expect(photos.puts).toHaveLength(4);
 
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.status).toBe("rejected");
@@ -1456,7 +1837,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes"],
+        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
         note: { text: "Fixed and cleaned.", lang: "en" },
       },
     );
@@ -1464,7 +1845,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     expect(resubmitted.status).toBe("evidenceSubmitted");
     // 重交整个替换 evidence，72 小时自动 Acceptance 从新提交时刻起算
     expect(resubmitted.evidence).toEqual({
-      photoRefs: ["photo-4"],
+      photoRefs: ["photo-5", "photo-6"],
       note: { text: "Fixed and cleaned.", lang: "en" },
       submittedAt: clock.now(),
     });
@@ -1481,16 +1862,20 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes"],
+        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
         note: { text: "Fixed and cleaned.", lang: "en" },
       },
     );
 
-    // submittedAssignment 的 ref 按序编号：before=photo-1、evidence=photo-2、
-    // 打回=photo-3、重交=photo-4；快照是打回那一刻的 evidence.photoRefs
-    expect(resubmitted.rejections[0].evidencePhotoRefs).toEqual(["photo-2"]);
+    // submittedAssignment 的 ref 按序编号：before=photo-1、evidence=
+    // photo-2/3、打回=photo-4、重交=photo-5/6；快照是打回那一刻的
+    // evidence.photoRefs
+    expect(resubmitted.rejections[0].evidencePhotoRefs).toEqual([
+      "photo-2",
+      "photo-3",
+    ]);
     // 快照和重交后的 evidence 不共用数组，内容也不同
-    expect(resubmitted.evidence?.photoRefs).toEqual(["photo-4"]);
+    expect(resubmitted.evidence?.photoRefs).toEqual(["photo-5", "photo-6"]);
     expect(resubmitted.rejections[0].evidencePhotoRefs).not.toBe(
       resubmitted.evidence?.photoRefs,
     );
@@ -1502,7 +1887,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
       location: {
         lat: -36.848461,
@@ -1517,7 +1902,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes"],
+        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
         note: { text: "Fixed and cleaned.", lang: "en" },
         location: {
           lat: -41.28646,
@@ -1549,7 +1934,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       },
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
       location: {
         lat: -36.848461,
@@ -1564,7 +1949,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes"],
+        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
         note: { text: "Fixed and cleaned.", lang: "en" },
       },
     );
@@ -1588,7 +1973,7 @@ describe("reject：Requester 打回完工（#102）", () => {
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes"],
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
       note: { text: "Fixed and cleaned.", lang: "en" },
     });
 
@@ -1609,7 +1994,7 @@ describe("reject：Requester 打回完工（#102）", () => {
 
     clock.advance(minute);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes"],
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
       note: { text: "Fixed.", lang: "en" },
     });
 
@@ -1641,8 +2026,8 @@ describe("reject：Requester 打回完工（#102）", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.status).toBe("rejected");
     expect(stored?.rejections).toHaveLength(1);
-    // 第二次的照片没被上传（第一次 1 张，共 3 张）
-    expect(photos.puts).toHaveLength(3);
+    // 第二次的照片没被上传（第一次 1 张，共 4 张）
+    expect(photos.puts).toHaveLength(4);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -1679,8 +2064,8 @@ describe("reject：Requester 打回完工（#102）", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.status).toBe("evidenceSubmitted");
     expect(stored?.rejections).toEqual([]);
-    // 校验失败的照片一张都不上传（仍只有 before/after 两张）
-    expect(photos.puts).toHaveLength(2);
+    // 校验失败的照片一张都不上传（仍只有 before/after 共 3 张）
+    expect(photos.puts).toHaveLength(3);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -1694,7 +2079,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.status).toBe("evidenceSubmitted");
     expect(stored?.rejections).toEqual([]);
-    expect(photos.puts).toHaveLength(2);
+    expect(photos.puts).toHaveLength(3);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
@@ -1711,7 +2096,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.status).toBe("evidenceSubmitted");
     expect(stored?.rejections).toEqual([]);
-    expect(photos.puts).toHaveLength(2);
+    expect(photos.puts).toHaveLength(3);
   });
 
   it("跳步被拒：checkedIn 时 reject 被拒，状态不变、不上传照片", async () => {
@@ -1764,7 +2149,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     // Worker 重交（→ evidenceSubmitted）：状态转了一圈回到 A 读到的值
     clock.advance(minute);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes"],
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
       note: { text: "Fixed after rework.", lang: "en" },
     });
 
@@ -1848,7 +2233,7 @@ describe("raiseDispute：Worker 发起 Dispute（#103）", () => {
 
     // Rework 重交后（evidenceSubmitted）：不能再发起 Dispute
     await marketplace.submitCompletionEvidence("w1", rejected.id, {
-      photos: ["rework-photo-bytes"],
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
       note: { text: "Fixed.", lang: "en" },
     });
     await expect(
@@ -1972,7 +2357,7 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     });
     ctx.clock.advance(60 * 60 * 1000);
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -2059,7 +2444,7 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", rejected.id, {
-      photos: ["rework-photo-bytes"],
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
       note: { text: "Fixed.", lang: "en" },
     });
     // 距打回 49 小时（满 48 小时）、距重交 48 小时 59 分（不满 72 小时）
@@ -2082,7 +2467,7 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Garden tidy.", lang: "en" },
     });
     ctx.clock.advance(30 * 60 * 1000);
@@ -2128,7 +2513,7 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -2256,7 +2641,7 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     });
     clock.advance(3600_000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes"],
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
       note: { text: "Fixed.", lang: "en" },
     });
 
@@ -2283,7 +2668,7 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -2374,7 +2759,7 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -2457,7 +2842,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     const evidenceNotice = notifier.notifications.filter(
@@ -2497,7 +2882,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     expect(
@@ -2535,7 +2920,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -2574,7 +2959,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -2683,7 +3068,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
       beforePhoto: "before-photo-bytes",
     });
     await ctx.marketplace.submitCompletionEvidence("w1", assignment1.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
@@ -2693,7 +3078,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
     });
     ctx.clock.advance(60 * 60 * 1000);
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -2818,7 +3203,7 @@ describe("advanceToNow / runPayout", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept(requesterId, assignment.id);

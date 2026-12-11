@@ -10,6 +10,13 @@ import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
+import { EvidenceRejectedError } from "./evidence-rejected";
+import { refundEntriesForJob } from "./job-refund";
+import {
+  EQUIPMENT_IDS,
+  isEquipmentId,
+  type EquipmentId,
+} from "./equipment";
 import { normalizeJobAddress } from "./job-address";
 import { safePhotoContentType } from "./photo-content-type";
 import { recoveryDeduction } from "./recovery";
@@ -39,17 +46,18 @@ import type {
  * 外部能力全部来自注入的 ports（ADR 0005）。
  */
 
-/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category），HTTP 层映射到字段旁展示。 */
+/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
   | "endNotAfterStart"
   | "categoryRequired"
-  | "categoryUnavailable";
+  | "categoryUnavailable"
+  | "equipmentInvalid";
 
 /**
  * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
- * #265 的 categoryUnavailable 不带用户输入原文）。
+ * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
  */
 const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   startInPast: "time window start must not be in the past",
@@ -57,6 +65,8 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   endNotAfterStart: "time window start must be before end",
   categoryRequired: "categoryId is required",
   categoryUnavailable: "category must be an existing active category",
+  equipmentInvalid:
+    "requiredEquipment must be an array of known equipment ids",
 };
 
 /**
@@ -66,11 +76,11 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
  * payments.charge 之前，不扣款、不建单）。
  */
 export class PublishJobRejectedError extends Error {
-  readonly field: "start" | "end" | "categoryId";
+  readonly field: "start" | "end" | "categoryId" | "requiredEquipment";
   readonly code: PublishJobRejectedCode;
 
   constructor(
-    field: "start" | "end" | "categoryId",
+    field: "start" | "end" | "categoryId" | "requiredEquipment",
     code: PublishJobRejectedCode,
   ) {
     super(PUBLISH_REJECT_MESSAGES[code]);
@@ -127,6 +137,12 @@ export interface PublishJobInput {
    * categoryRequired（表单层先挡成 required，这里兜底）。
    */
   categoryId: string;
+  /**
+   * 所需 Equipment（#381）：可选，EQUIPMENT_IDS 四项的子集，去重后按
+   * 固定顺序保存。字段是未校验的外部输入（HTTP 表单直通），由
+   * normalizeRequiredEquipment 在扣款前校验，非法即拒绝、不产生副作用。
+   */
+  requiredEquipment?: unknown;
 }
 
 export interface MarketplaceDeps {
@@ -171,6 +187,15 @@ export interface Marketplace {
   listOpenJobs(): Promise<Job[]>;
   /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
   grab(workerId: string, jobId: string): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 在 Grab 前取消（#389）：Job 变为 cancelled，
+   * 已托管的 Job 价格与 Service Fee 按账本净额整单退给 Requester
+   * （ADR 0004 边界 1 的补充：Grab 前未成交不属于 Worker 履约情况）。
+   * 退款在支付网关接入（#24）前只记账、不调网关（#11 人的决定）。
+   * 已 Grab / 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有
+   * 一方成功。Grab 后的取消不在 Core（#19）。
+   */
+  cancelJob(requesterId: string, jobId: string): Promise<Job>;
   /** 该 Assignment 的 Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
   checkIn(
     workerId: string,
@@ -187,7 +212,11 @@ export interface Marketplace {
       location?: unknown;
     },
   ): Promise<Assignment>;
-  /** Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。 */
+  /**
+   * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
+   * 张数不得少于该 Job 发布时 Category 快照的 minPhotos（默认 2，#405），
+   * 不足抛 EvidenceRejectedError("tooFewPhotos")，不上传照片、不推进状态。
+   */
   submitCompletionEvidence(
     workerId: string,
     assignmentId: string,
@@ -285,6 +314,49 @@ async function loadCategorySnapshot(
     throw new PublishJobRejectedError("categoryId", "categoryUnavailable");
   }
   return snapshotOf(category);
+}
+
+/**
+ * requiredEquipment 数组的长度上限（#381 的 sandcastle:decided）：
+ * 在遍历和去重之前判断——先挡掉巨型数组，同时给少量重复留余地
+ * （重复的值会在去重后合并）。
+ */
+const MAX_REQUIRED_EQUIPMENT = 8;
+
+/**
+ * 校验并规范化未受信任的 requiredEquipment（#381）：不传、undefined
+ * 或 [] 返回 undefined（Job 上不带这个键）；合法子集去重后按
+ * EQUIPMENT_IDS 的固定顺序返回——同一组 Equipment 不管输入怎么排都
+ * 存成同一个值。非数组（含 null）、含未知值、含非字符串元素、长度
+ * 超过上限，一律按同一个错误拒绝（#381 的 sandcastle:decided，不细
+ * 分），文案固定、不带输入原文（#265 同款约定）。
+ */
+function normalizeRequiredEquipment(
+  input: unknown,
+): EquipmentId[] | undefined {
+  if (input === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(input) || input.length > MAX_REQUIRED_EQUIPMENT) {
+    throw new PublishJobRejectedError(
+      "requiredEquipment",
+      "equipmentInvalid",
+    );
+  }
+  const unique = new Set<EquipmentId>();
+  for (const item of input) {
+    if (!isEquipmentId(item)) {
+      throw new PublishJobRejectedError(
+        "requiredEquipment",
+        "equipmentInvalid",
+      );
+    }
+    unique.add(item);
+  }
+  if (unique.size === 0) {
+    return undefined;
+  }
+  return EQUIPMENT_IDS.filter((id) => unique.has(id));
 }
 
 /** put 单张照片（#319）：对象形式先过 contentType 白名单再交给存储。 */
@@ -562,6 +634,11 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           ? undefined
           : normalizeJobAddress(input.address);
 
+      // requiredEquipment 同样在扣款前校验（#381）：非法时不产生副作用。
+      const requiredEquipment = normalizeRequiredEquipment(
+        input.requiredEquipment,
+      );
+
       await payments.charge(input.requesterId, price + fee);
 
       const job = await repo.saveJob({
@@ -585,6 +662,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
               addressCity: address.city,
               addressPostcode: address.postcode,
             }),
+        // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
+        ...(requiredEquipment === undefined
+          ? {}
+          : { requiredEquipment }),
       });
 
       await repo.appendLedgerEntry({
@@ -626,6 +707,37 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         notifier.notify(userId, `worker ${workerId} grabbed job ${jobId}`);
       }
       return assignment;
+    },
+
+    async cancelJob(requesterId, jobId) {
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        throw new Error(`job ${jobId} not found`);
+      }
+      if (job.requesterId !== requesterId || job.status !== "open") {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
+        );
+      }
+      // 退款金额从账本里该 Job 的净额算（app/core/job-refund.ts），
+      // 不按价格重算：改价等多退少补后两者会不一致。
+      const refund = refundEntriesForJob(
+        job,
+        job.requesterId,
+        await repo.listLedgerEntries(),
+        clock.now(),
+      );
+      // 条件更新（status + price）把取消与退款记账绑在同一个事务里：
+      // 与 Grab、改价并发时只有一方成功，账本写入失败时状态一起回滚。
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        { ...job, status: "cancelled" },
+        { status: "open", price: job.price },
+        refund,
+      );
+      if (cancelled === undefined) {
+        throw new Error(`job ${jobId} is no longer open`);
+      }
+      return cancelled;
     },
 
     async checkIn(workerId, assignmentId, input) {
@@ -674,6 +786,13 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
         );
+      }
+      // 完工照片按发布时的 Category 快照检查最少张数（#405，
+      // GLOSSARY「Completion Evidence」）：不足整单拒绝，不上传照片、
+      // 不推进状态；旧 Job 没有 category 快照时按默认 2 张。
+      const job = await repo.getJob(current.jobId);
+      if (input.photos.length < (job?.category?.minPhotos ?? 2)) {
+        throw new EvidenceRejectedError("tooFewPhotos");
       }
       // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
       const location =

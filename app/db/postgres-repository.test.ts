@@ -116,6 +116,34 @@ describePg("迁移", () => {
     );
   });
 
+  it("assignments 新增可空数组列 before_photo_refs，旧单值列 before_photo_ref 原样保留（#20 决定 3-B）", async () => {
+    const result = await pool.query<{
+      column_name: string;
+      data_type: string;
+      udt_name: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, data_type, udt_name, is_nullable
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'assignments'
+         AND column_name IN ('before_photo_refs', 'before_photo_ref')`,
+    );
+    expect(result.rows).toEqual([
+      {
+        column_name: "before_photo_ref",
+        data_type: "text",
+        udt_name: "text",
+        is_nullable: "YES",
+      },
+      {
+        column_name: "before_photo_refs",
+        data_type: "ARRAY",
+        udt_name: "_text",
+        is_nullable: "YES",
+      },
+    ]);
+  });
+
   it("ledger_entries 只允许插入：改写与移除都被拒绝", async () => {
     await pool.query(
       `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, memo)
@@ -842,7 +870,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       beforePhoto: "before-photo-bytes",
     });
     await market.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await market.accept(requesterId, assignment.id);
@@ -1693,7 +1721,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await market.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await market.accept("r1", assignment.id);

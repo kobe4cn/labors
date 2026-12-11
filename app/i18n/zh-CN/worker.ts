@@ -63,6 +63,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignments.completed": "已完成",
   "worker.assignments.empty.inProgress": "还没有进行中的工单",
   "worker.assignments.empty.completed": "还没有已完成的工单",
+  // 我的工单：未结 Recovery 余额提示（#334，金额由 Money 渲染）
+  "worker.assignments.recovery.title": "待扣回金额",
+  "worker.assignments.recovery.body": "这笔欠款会从你之后的打款里扣回：",
 };
 
 export default zhCN;

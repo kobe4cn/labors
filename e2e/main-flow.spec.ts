@@ -536,8 +536,25 @@ test.describe.serial("主链路", () => {
       page.getByRole("button", { name: "Submit evidence" }),
     ).toBeVisible();
 
-    // 2. 提交完工凭证：照片 + 说明（Timeline 已提交完工凭证变 done）。
+    // 2. 提交完工凭证：先只选一张照片 → 400，照片字段下出现 tooFew 文案
+    //    （Category 最少张数，#405）；再按两张照片 + 说明提交（Timeline
+    //    已提交完工凭证变 done）。
     await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+    await page
+      .locator('textarea[name="note"]')
+      .fill("Mowed and edged the lawn.");
+    await page.getByRole("button", { name: "Submit evidence" }).click();
+    await expect(
+      page.getByText(
+        "Not enough photos. Please retake them following this category's requirements.",
+      ),
+    ).toBeVisible();
+    // 状态没推进：Timeline 仍停在「提交完工凭证」这一步。
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+    await page.locator('input[name="photos"]').setInputFiles([
+      PLACEHOLDER_PHOTO,
+      PLACEHOLDER_PHOTO,
+    ]);
     await page
       .locator('textarea[name="note"]')
       .fill("Mowed and edged the lawn.");
@@ -547,11 +564,12 @@ test.describe.serial("主链路", () => {
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(items.nth(3)).toHaveAttribute("aria-current", "step");
-    // 说明按原文显示，已提交的照片不带「未提供定位」。
+    // 说明按原文显示，已提交的照片不带「未提供定位」：两张完工照片都
+    // 渲染出来（#405 起主流程交 2 张）。
     await expect(page.getByText("Mowed and edged the lawn.")).toBeVisible();
     await expect(
       page.getByAltText("Submitted evidence", { exact: true }),
-    ).toBeVisible();
+    ).toHaveCount(2);
     await expect(page.getByText("Location not provided")).toHaveCount(0);
     // 完工表单消失：evidenceSubmitted 后没有可做的表单。
     await expect(
@@ -652,14 +670,20 @@ test.describe.serial("主链路", () => {
         );
 
       // 1. 定位成功 + 说明只有空白 → 400 字段错误；这次提交带了 lat。
-      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page.locator('input[name="photos"]').setInputFiles([
+        PLACEHOLDER_PHOTO,
+        PLACEHOLDER_PHOTO,
+      ]);
       await page.locator('textarea[name="note"]').fill("   ");
       await page.getByRole("button", { name: "Submit evidence" }).click();
       await expect(page.getByText("Please describe the work done.")).toBeVisible();
       await expect.poll(submittedLats).toEqual(["-36.85"]);
 
       // 2. 改好说明重交，这次定位失败 → location.lat 是空串，照常提交成功。
-      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page.locator('input[name="photos"]').setInputFiles([
+        PLACEHOLDER_PHOTO,
+        PLACEHOLDER_PHOTO,
+      ]);
       await page
         .locator('textarea[name="note"]')
         .fill("Fixed the tap after the first try.");
@@ -806,6 +830,56 @@ test.describe.serial("主链路", () => {
           await repo.saveCategory({ ...saved, active: false });
         }
       }
+    }
+  });
+
+  // #395（票面验收 1）：Painting 配上 Price Guide 50–100 后，requester-1 的
+  // 发布页选中 Painting、价格输入 30 → 输入框下方实时显示建议区间与偏低
+  // 40% 提示；价格改回下限 50 → 偏低提示消失；换到没配区间的 Plumbing →
+  // 区间也不显示。确认步骤（验收 2）需要支付网关才能走到「仍按此价发布」，
+  // 生产构建没有网关、表单没有提交按钮，那条路径由组件渲染测试与浏览器
+  // 验收覆盖。
+  //
+  // 数据隔离（同 #337）：复用库模式不清 categories 表，开场把 Painting 重置
+  // 成预置（Price Guide NULL）再配上区间，收场（finally）恢复预置，不把
+  // 区间漏给下一轮运行。
+  test("发布页：Painting 配 Price Guide 后显示区间与偏低 40% 提示（#395）", async () => {
+    const requester = requesterPage!;
+    await repo.saveCategory({
+      ...painting,
+      priceGuide: { min: 5000, max: 10000 },
+    });
+    try {
+      await requester.goto("/requester/jobs/new");
+      const category = requester.getByLabel("Category");
+      await category.selectOption("painting");
+      const price = requester.getByLabel("Job price");
+
+      // 价格 30 对下限 50：区间 + 偏低 40%（(50-30)/50 四舍五入）。
+      await price.fill("30");
+      await expect(
+        requester.getByText("Suggested price range: NZ$50.00–NZ$100.00"),
+      ).toBeVisible();
+      await expect(
+        requester.getByText(/40% below the suggested minimum/),
+      ).toBeVisible();
+
+      // 价格改到下限 50：区间仍在、偏低提示消失。
+      await price.fill("50");
+      await expect(
+        requester.getByText("Suggested price range: NZ$50.00–NZ$100.00"),
+      ).toBeVisible();
+      await expect(
+        requester.getByText(/below the suggested minimum/),
+      ).toHaveCount(0);
+
+      // 换到没配区间的 Plumbing（预置 NULL）：区间也不显示。
+      await category.selectOption("plumbing");
+      await expect(
+        requester.getByText(/Suggested price range:/),
+      ).toHaveCount(0);
+    } finally {
+      await repo.saveCategory(painting);
     }
   });
 
@@ -965,6 +1039,36 @@ test.describe.serial("主链路", () => {
     await expect(
       inProgress.locator(`a[href="/worker/assignments/${assignmentId}"]`),
     ).toHaveCount(0);
+  });
+
+  // 未结 Recovery 余额（#334，票面 Browser check）：种子数据与主链路都
+  // 不产生 Recovery，直接记一条 Guarantee 赔付会写的 RECOVERY 账。有欠款
+  // 的 worker-1 在「我的工单」看到「待扣回金额」与金额（zh / en 都看），
+  // 无欠款的 worker-2 不出现这段提示。
+  test("worker-1 我的工单：显示未结 Recovery 余额，无欠款的 Worker 不显示（#334）", async () => {
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "RECOVERY:worker-1",
+      to: "GUARANTEE",
+      amount: 1234,
+      memo: "Recovery for warranty claim (e2e fixture)",
+    });
+
+    const page = workerPage!;
+    await switchLang(page, "zh-CN", "/worker/assignments");
+    await expect(page.getByText("待扣回金额")).toBeVisible();
+    await expect(page.getByText("这笔欠款会从你之后的打款里扣回：")).toBeVisible();
+    await expect(page.getByText("NZ$12.34")).toBeVisible();
+    await switchLang(page, "en", "/worker/assignments");
+    await expect(page.getByText("Outstanding Recovery balance")).toBeVisible();
+    await expect(page.getByText("NZ$12.34")).toBeVisible();
+
+    const worker2 = worker2Page!;
+    await worker2.goto("/worker/assignments");
+    await expect(
+      worker2.getByText("Outstanding Recovery balance"),
+    ).toHaveCount(0);
+    await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
   });
 
   // 质保到期日（#329，票面 Browser check）：验收后的 Assignment 详情显示

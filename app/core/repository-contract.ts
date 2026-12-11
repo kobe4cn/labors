@@ -14,10 +14,12 @@ import type {
   Assignment,
   Category,
   CategorySnapshot,
+  Job,
   NewJob,
   OtpChallenge,
   Rejection,
   Repository,
+  WorkerProfile,
 } from "./ports";
 
 /**
@@ -172,6 +174,58 @@ export function repositoryContract(
       const read = await repo.getJob(saved.id);
       expect(saved).not.toHaveProperty("category");
       expect(read).not.toHaveProperty("category");
+    });
+
+    it("saveJob 带 requiredEquipment 原样读回；没给（旧 Job）时读回没有该键；updateJob 覆盖、清空都生效", async () => {
+      // 没给 requiredEquipment：读回没有该键（不是 [] 也不是 null）。
+      const plain = await repo.saveJob(newJob(1));
+      expect("requiredEquipment" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      const equipped = await repo.saveJob({
+        ...newJob(2),
+        requiredEquipment: ["ute", "trailer"],
+      });
+      expect(equipped.requiredEquipment).toEqual(["ute", "trailer"]);
+      expect(await repo.getJob(equipped.id)).toEqual(equipped);
+
+      // 空数组 = 明确不要求，原样存取，不归一成「没有键」。
+      const none = await repo.saveJob({ ...newJob(3), requiredEquipment: [] });
+      expect(none.requiredEquipment).toEqual([]);
+      expect(await repo.getJob(none.id)).toEqual(none);
+
+      // updateJob 换一组、再清掉（键消失，与 NULL 对齐）。
+      const swapped = await repo.updateJob({
+        ...equipped,
+        requiredEquipment: ["van"],
+      });
+      expect(swapped.requiredEquipment).toEqual(["van"]);
+      expect(await repo.getJob(equipped.id)).toEqual(swapped);
+      const { requiredEquipment: _requiredEquipment, ...bare } = swapped;
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(equipped.id)).toEqual(bare);
+    });
+
+    it("requiredEquipment 读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(1),
+        requiredEquipment: ["ute", "trailer"],
+      });
+      // 改 saveJob 返回的数组（?? [] 兜底：键缺失时下面的读回断言会红）。
+      const fromSave = saved.requiredEquipment ?? [];
+      fromSave.push("van");
+      expect((await repo.getJob(saved.id))?.requiredEquipment).toEqual([
+        "ute",
+        "trailer",
+      ]);
+      // 再改 getJob 读回的数组。
+      const read = await repo.getJob(saved.id);
+      const fromRead = read?.requiredEquipment ?? [];
+      fromRead.length = 0;
+      expect((await repo.getJob(saved.id))?.requiredEquipment).toEqual([
+        "ute",
+        "trailer",
+      ]);
     });
 
     it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
@@ -430,6 +484,49 @@ export function repositoryContract(
           { status: "grabbed", rejections: 0 },
         ),
       ).toBeUndefined();
+    });
+
+    it("transitionAssignment 存取 beforePhotoRefs：有值时原样读回；没有时返回对象不带这个键", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const checkedIn: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRefs: ["photo-before-2", "photo-before-3"],
+      };
+      expect(
+        await repo.transitionAssignment(checkedIn, {
+          status: "grabbed",
+          rejections: 0,
+        }),
+      ).toEqual(checkedIn);
+      expect(await repo.getAssignment(claimed.id)).toEqual(checkedIn);
+      // 存进去后改调用方的数组，读回不受影响（数组要拷贝，不能共享引用）。
+      checkedIn.beforePhotoRefs!.push("photo-mutated");
+      expect(await repo.getAssignment(claimed.id)).toEqual({
+        ...checkedIn,
+        beforePhotoRefs: ["photo-before-2", "photo-before-3"],
+      });
+
+      // 整体覆盖：再推一版不带 beforePhotoRefs（只有旧单值），新列被置回
+      // NULL，读回没有这个键（#20 决定 3-B：不改写旧列、NULL 不放键）。
+      const legacy: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:06:00.000Z"),
+        beforePhotoRef: "photo-before-1",
+      };
+      expect(
+        await repo.transitionAssignment(legacy, {
+          status: "checkedIn",
+          rejections: 0,
+        }),
+      ).toEqual(legacy);
+      const readBack = await repo.getAssignment(claimed.id);
+      expect(readBack).toEqual(legacy);
+      expect(readBack).not.toHaveProperty("beforePhotoRefs");
     });
 
     it("transitionAssignment 推进到 evidenceSubmitted / accepted 后，证据与时间完整读回", async () => {
@@ -942,6 +1039,107 @@ export function repositoryContract(
         ),
       ).toEqual(accepted);
       expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
+    /** 契约用例共用的前置：open 的 Job 与它的两笔退款分录（#389）。 */
+    async function openJobWithRefunds(
+      repo: Repository,
+    ): Promise<{ job: Job; refund: NewLedgerEntry[] }> {
+      const job = await repo.saveJob(newJob(1));
+      const at = new Date("2026-01-03T08:00:00.000Z");
+      const refund: NewLedgerEntry[] = [
+        {
+          at,
+          from: `SECURED:${job.id}`,
+          to: "REQUESTER:requester-1",
+          amount: job.price,
+          jobId: job.id,
+          memo: "Refund Secured Amount",
+        },
+        {
+          at,
+          from: "FEE",
+          to: "REQUESTER:requester-1",
+          amount: 530,
+          jobId: job.id,
+          memo: "Refund Service Fee",
+        },
+      ];
+      return { job, refund };
+    }
+
+    it("transitionOpenJobWithEntries 条件不符或 id 不存在返回 undefined：状态与账本都不动；成功时状态与两笔账一起落", async () => {
+      const { job, refund } = await openJobWithRefunds(repo);
+      const cancelled: Job = { ...job, status: "cancelled" };
+
+      // 期望 price 不符（并发改价后的形态）：什么都不写
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          cancelled,
+          { status: "open", price: job.price + 1 },
+          refund,
+        ),
+      ).toBeUndefined();
+      // id 不存在：同样什么都不写
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          { ...cancelled, id: "missing" },
+          { status: "open", price: job.price },
+          refund,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(job.id)).toEqual(job);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 成功：Job 推进、账本多出两笔（id 由仓库分配）
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          cancelled,
+          { status: "open", price: job.price },
+          refund,
+        ),
+      ).toEqual(cancelled);
+      expect(await repo.getJob(job.id)).toEqual(cancelled);
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...refund[0], id: expect.any(String) },
+        { ...refund[1], id: expect.any(String) },
+      ]);
+
+      // 已不是 open（并发的 Grab 同理），再推一次返回 undefined，也不再多记账
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          cancelled,
+          { status: "open", price: job.price },
+          refund,
+        ),
+      ).toBeUndefined();
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {
+      const { job, refund } = await openJobWithRefunds(repo);
+      const results = await Promise.all([
+        repo.transitionOpenJobWithEntries(
+          { ...job, status: "cancelled" },
+          { status: "open", price: job.price },
+          refund,
+        ),
+        repo.claimJob(job.id, "worker-1", GRABBED_AT),
+      ]);
+      // 恰好一方拿到，另一方 undefined
+      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+
+      const status = (await repo.getJob(job.id))?.status;
+      expect(["cancelled", "grabbed"]).toContain(status);
+      if (status === "cancelled") {
+        // 取消赢了：没有 Assignment，两笔退款都落账
+        expect(await repo.listAssignments()).toEqual([]);
+        expect(await repo.listLedgerEntries()).toHaveLength(2);
+      } else {
+        // Grab 赢了：有 Assignment，没有退款
+        expect(await repo.listAssignments()).toHaveLength(1);
+        expect(await repo.listLedgerEntries()).toEqual([]);
+      }
     });
 
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
@@ -1598,6 +1796,95 @@ export function repositoryContract(
       expect(results.filter((r) => r)).toHaveLength(1);
       expect(results.filter((r) => !r)).toHaveLength(1);
       expect(await repo.getOtpChallenge("+64211234567")).toBeUndefined();
+    });
+
+    describe("Worker profile（getWorkerProfile / saveWorkerProfile）", () => {
+      it("saveWorkerProfile 原样读回；没存过时返回 undefined", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        expect(await repo.getWorkerProfile(worker.id)).toBeUndefined();
+
+        const profile: WorkerProfile = {
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving", "garden-rubbish"],
+          equipment: ["car", "trailer"],
+        };
+        const saved = await repo.saveWorkerProfile(profile);
+        expect(saved).toEqual(profile);
+        expect(await repo.getWorkerProfile(worker.id)).toEqual(saved);
+
+        // 别的 Worker 仍是 undefined。
+        const other = await repo.createUser({
+          phone: "+64211234568",
+          role: "worker",
+        });
+        expect(await repo.getWorkerProfile(other.id)).toBeUndefined();
+      });
+
+      it("覆盖保存生效：radius、categoryIds、equipment 都换成新值", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Mount Eden",
+          homeCity: "Auckland",
+          radiusKm: 10,
+          categoryIds: ["moving"],
+          equipment: ["ute"],
+        });
+        const overwritten = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Mount Wellington",
+          homeCity: "Auckland",
+          radiusKm: 25,
+          categoryIds: ["moving", "cleaning"],
+          equipment: ["van", "trailer"],
+        });
+        expect(await repo.getWorkerProfile(worker.id)).toEqual(overwritten);
+        expect(overwritten.homeSuburb).toBe("Mount Wellington");
+        expect(overwritten.radiusKm).toBe(25);
+        expect(overwritten.categoryIds).toEqual(["moving", "cleaning"]);
+        expect(overwritten.equipment).toEqual(["van", "trailer"]);
+      });
+
+      it("读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const saved = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+        });
+        // 改 saveWorkerProfile 的返回值。
+        saved.categoryIds.push("hacked");
+        saved.equipment.push("ute");
+        // 再改 getWorkerProfile 的返回值。
+        const read = (await repo.getWorkerProfile(worker.id))!;
+        read.categoryIds.length = 0;
+        read.equipment.length = 0;
+
+        const again = await repo.getWorkerProfile(worker.id);
+        expect(again).toEqual({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+        });
+      });
     });
 
     describe("exclusive", () => {

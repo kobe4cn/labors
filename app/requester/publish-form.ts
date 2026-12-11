@@ -1,25 +1,40 @@
 // 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
 // 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符，#289 只剩
-// 不可见字符的标题 / 描述按 required，#305 加 categoryId）：字段是字符串、
-// 非空（标题 / 描述按剥掉不可见字符后的值判定）、长度在上限内、无控制
-// 字符与不可见 / 非法字符、价格能解析且大于 0、日期时间能按新西兰本地
-// 墙钟换算成 UTC；categoryId 只判非空，格式与可用性交给 Core（#305）。
+// 不可见字符的标题 / 描述按 required，#305 加 categoryId，#382 加地址
+// 四字段）：字段是字符串、非空（标题 / 描述按剥掉不可见字符后的值判定）、
+// 长度在上限内、无控制字符与不可见 / 非法字符、价格能解析且大于 0、
+// 日期时间能按新西兰本地墙钟换算成 UTC；categoryId 只判非空，格式与
+// 可用性交给 Core（#305）；地址四字段必填（street / suburb / city 走
+// parseStrictText，postcode 另判 4 位 ASCII 数字）。
 // Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束、Category
 // 不可用）由路由映射到字段（#225、#305）。纯函数，路由 action 与测试
 // 都直接调。
+import {
+  MAX_ADDRESS_FIELD_LENGTH,
+  POSTCODE,
+  type JobAddress,
+} from "../core/job-address";
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import { parseFreeText, parseStrictText } from "../form-text";
 
-export type PublishField =
-  | "title"
-  | "description"
-  | "price"
-  | "date"
-  | "start"
-  | "end"
-  | "categoryId";
+/** 发布表单的全部字段（#395 起确认步骤的 hidden 字段与回填共用这一份顺序）。 */
+export const PUBLISH_FIELDS = [
+  "title",
+  "description",
+  "price",
+  "date",
+  "start",
+  "end",
+  "categoryId",
+  "addressStreet",
+  "addressSuburb",
+  "addressCity",
+  "addressPostcode",
+] as const;
+
+export type PublishField = (typeof PUBLISH_FIELDS)[number];
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
@@ -34,7 +49,8 @@ export type PublishErrorCode =
   | "invalidCharacters"
   | "tooLong"
   | "invalidDate"
-  | "invalidTime";
+  | "invalidTime"
+  | "invalidPostcode";
 
 export type PublishFormResult =
   | {
@@ -45,6 +61,8 @@ export type PublishFormResult =
         price: Cents;
         /** 未 trim 的原值：格式与可用性交给 Core 判断，篡改值原样传过去拒绝。 */
         categoryId: string;
+        /** 地址（#382）：四个字段都 trim 过、过表单层校验；core 再 normalize 一遍。 */
+        address: JobAddress;
         timeWindow: { start: Date; end: Date };
       };
     }
@@ -79,6 +97,13 @@ function isRealDate(date: string): boolean {
   );
 }
 
+/** 地址文本字段：表单字段名 → input.address 的键（#382）。 */
+const ADDRESS_TEXT_PARTS = [
+  ["addressStreet", "street"],
+  ["addressSuburb", "suburb"],
+  ["addressCity", "city"],
+] as const;
+
 /**
  * 取全部字段的回填值：字符串原样返回，File / null 记成空串（统一按
  * required 处理）。parsePublishForm 与路由的 Core 拒绝回填共用这一份
@@ -95,12 +120,14 @@ export function readPublishFormValues(
     start: "",
     end: "",
     categoryId: "",
+    addressStreet: "",
+    addressSuburb: "",
+    addressCity: "",
+    addressPostcode: "",
   };
-  for (const name of Object.keys(values) as PublishField[]) {
+  for (const name of PUBLISH_FIELDS) {
     const raw = form.get(name);
-    if (typeof raw === "string") {
-      values[name] = raw;
-    }
+    values[name] = typeof raw === "string" ? raw : "";
   }
   return values;
 }
@@ -206,13 +233,47 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     }
   }
 
+  // 地址（#382）：street / suburb / city 与标题同一份严格文本判定（上限与
+  // core 的 normalizeJobAddress 共用一个常量）；postcode 在同一份判定之上
+  // 另判 4 位 ASCII 数字 → invalidPostcode。core 在扣款前还会再 normalize
+  // 一遍，但它抛的是普通 Error（路由映射不了、会变 500），core 会拒绝的
+  // 输入这里必须全部先挡下（这里更严：不可见字符也拦）。每个字段独立
+  // 报错，不短路。
+  const addressTextParts: Partial<
+    Pick<JobAddress, "street" | "suburb" | "city">
+  > = {};
+  for (const [field, part] of ADDRESS_TEXT_PARTS) {
+    const parsed = parseStrictText(values[field], MAX_ADDRESS_FIELD_LENGTH);
+    if ("error" in parsed) {
+      errors[field] = parsed.error;
+    } else {
+      addressTextParts[part] = parsed.text;
+    }
+  }
+  let addressPostcode: string | null = null;
+  const postcodeParsed = parseStrictText(
+    values.addressPostcode,
+    MAX_ADDRESS_FIELD_LENGTH,
+  );
+  if ("error" in postcodeParsed) {
+    errors.addressPostcode = postcodeParsed.error;
+  } else if (!POSTCODE.test(postcodeParsed.text)) {
+    errors.addressPostcode = "invalidPostcode";
+  } else {
+    addressPostcode = postcodeParsed.text;
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     title === null ||
     description === null ||
     price === null ||
     !start ||
-    !end
+    !end ||
+    addressTextParts.street === undefined ||
+    addressTextParts.suburb === undefined ||
+    addressTextParts.city === undefined ||
+    addressPostcode === null
   ) {
     return { ok: false, errors, values };
   }
@@ -223,6 +284,12 @@ export function parsePublishForm(form: FormData): PublishFormResult {
       description,
       price,
       categoryId: values.categoryId,
+      address: {
+        street: addressTextParts.street,
+        suburb: addressTextParts.suburb,
+        city: addressTextParts.city,
+        postcode: addressPostcode,
+      },
       timeWindow: { start, end },
     },
   };

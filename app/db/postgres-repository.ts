@@ -3,8 +3,10 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Lang } from "../i18n";
+import { isEquipmentId } from "../core/equipment";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
+import type { Cents } from "../core/money";
 import type {
   Assignment,
   AssignmentPrecondition,
@@ -24,6 +26,7 @@ import type {
   SystemState,
   User,
   UserRole,
+  WorkerProfile,
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
@@ -63,6 +66,7 @@ type UserRow = typeof schema.users.$inferSelect;
 type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
+type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -84,6 +88,10 @@ function jobFromRow(row: JobRow): Job {
   if (row.categorySnapshot !== null) job.category = row.categorySnapshot;
   // 以 Organization 名义发布的发布 Member（#184）；个人发布不放键。
   if (row.publishedBy !== null) job.publishedBy = row.publishedBy;
+  // jsonb 读回是新的数组，filter 再过一遍白名单并返回新数组（#380）。
+  if (row.requiredEquipment !== null) {
+    job.requiredEquipment = row.requiredEquipment.filter(isEquipmentId);
+  }
   return job;
 }
 
@@ -148,6 +156,7 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
   if (row.checkedInAt !== null) assignment.checkedInAt = row.checkedInAt;
   if (row.beforePhotoRef !== null) assignment.beforePhotoRef = row.beforePhotoRef;
+  if (row.beforePhotoRefs !== null) assignment.beforePhotoRefs = row.beforePhotoRefs;
   if (row.evidence !== null) assignment.evidence = evidenceFromJson(row.evidence);
   // 定位四列全非 NULL 才算「已提供」（#165）：判断用 !== null，不能用
   // 真值判断——accuracyM 合法值有 0（米）。
@@ -233,6 +242,33 @@ function ledgerValues(entry: NewLedgerEntry) {
   };
 }
 
+/**
+ * jobs 表的列映射（不含 id）：saveJob 的 insert、updateJob 与
+ * transitionOpenJobWithEntries 的条件 update 共用，三处不会漂移。
+ */
+function jobColumns(job: NewJob | Job) {
+  return {
+    requesterId: job.requesterId,
+    title: job.title,
+    description: job.description,
+    price: job.price,
+    timeWindowStart: job.timeWindow.start,
+    timeWindowEnd: job.timeWindow.end,
+    status: job.status,
+    publishedAt: job.publishedAt,
+    addressStreet: job.addressStreet ?? null,
+    addressSuburb: job.addressSuburb ?? null,
+    addressCity: job.addressCity ?? null,
+    addressPostcode: job.addressPostcode ?? null,
+    categoryId: job.category?.categoryId ?? null,
+    categorySnapshot: job.category ?? null,
+    publishedBy: job.publishedBy ?? null,
+    // ?? null 而不是 undefined：.set 遇到 undefined 会跳过该列，
+    // updateJob 去掉字段后旧值会留着（#380）。
+    requiredEquipment: job.requiredEquipment ?? null,
+  };
+}
+
 function payoutFromRow(row: PayoutRow): Payout {
   return {
     id: row.id,
@@ -268,6 +304,31 @@ function otpChallengeFromRow(row: OtpChallengeRow): OtpChallenge {
     expiresAt: row.expiresAt,
     attempts: row.attempts,
     lastSentAt: row.lastSentAt,
+  };
+}
+
+/** worker_profiles 行到 WorkerProfile：两个 jsonb 数组复制成新数组返回。 */
+function workerProfileFromRow(row: WorkerProfileRow): WorkerProfile {
+  return {
+    userId: row.userId,
+    homeSuburb: row.homeSuburb,
+    homeCity: row.homeCity,
+    radiusKm: row.radiusKm,
+    categoryIds: [...row.categoryIds],
+    equipment: [...row.equipment],
+  };
+}
+
+/** WorkerProfile 到 worker_profiles 行（workerProfileFromRow 的反向）。 */
+function workerProfileValues(profile: WorkerProfile) {
+  return {
+    userId: profile.userId,
+    homeSuburb: profile.homeSuburb,
+    homeCity: profile.homeCity,
+    radiusKm: profile.radiusKm,
+    categoryIds: profile.categoryIds,
+    equipment: profile.equipment,
+    updatedAt: new Date(),
   };
 }
 
@@ -342,24 +403,7 @@ export class PostgresRepository implements Repository {
     try {
       const rows = await this.db
         .insert(schema.jobs)
-        .values({
-          id: crypto.randomUUID(),
-          requesterId: job.requesterId,
-          title: job.title,
-          description: job.description,
-          price: job.price,
-          timeWindowStart: job.timeWindow.start,
-          timeWindowEnd: job.timeWindow.end,
-          status: job.status,
-          publishedAt: job.publishedAt,
-          addressStreet: job.addressStreet ?? null,
-          addressSuburb: job.addressSuburb ?? null,
-          addressCity: job.addressCity ?? null,
-          addressPostcode: job.addressPostcode ?? null,
-          categoryId: job.category?.categoryId ?? null,
-          categorySnapshot: job.category ?? null,
-          publishedBy: job.publishedBy ?? null,
-        })
+        .values({ id: crypto.randomUUID(), ...jobColumns(job) })
         .returning();
       return jobFromRow(rows[0]);
     } catch (error) {
@@ -438,23 +482,7 @@ export class PostgresRepository implements Repository {
   async updateJob(job: Job): Promise<Job> {
     const rows = await this.db
       .update(schema.jobs)
-      .set({
-        requesterId: job.requesterId,
-        title: job.title,
-        description: job.description,
-        price: job.price,
-        timeWindowStart: job.timeWindow.start,
-        timeWindowEnd: job.timeWindow.end,
-        status: job.status,
-        publishedAt: job.publishedAt,
-        addressStreet: job.addressStreet ?? null,
-        addressSuburb: job.addressSuburb ?? null,
-        addressCity: job.addressCity ?? null,
-        addressPostcode: job.addressPostcode ?? null,
-        categoryId: job.category?.categoryId ?? null,
-        categorySnapshot: job.category ?? null,
-        publishedBy: job.publishedBy ?? null,
-      })
+      .set(jobColumns(job))
       .where(eq(schema.jobs.id, job.id))
       .returning();
     if (rows.length === 0) {
@@ -493,6 +521,36 @@ export class PostgresRepository implements Repository {
         })
         .returning();
       return assignmentFromRow(rows[0]);
+    });
+  }
+
+  async transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
+    // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#389）。
+    // 条件比 status 多一项 price：防改价与取消的并发覆盖（见 ports.ts）。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(schema.jobs)
+        .set(jobColumns(next))
+        .where(
+          and(
+            eq(schema.jobs.id, next.id),
+            eq(schema.jobs.status, expected.status),
+            eq(schema.jobs.price, expected.price),
+          ),
+        )
+        .returning();
+      if (rows.length === 0) {
+        return undefined;
+      }
+      if (entries.length > 0) {
+        await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
+      }
+      return jobFromRow(rows[0]);
     });
   }
 
@@ -551,6 +609,8 @@ export class PostgresRepository implements Repository {
         grabbedAt: next.grabbedAt,
         checkedInAt: next.checkedInAt ?? null,
         beforePhotoRef: next.beforePhotoRef ?? null,
+        // #20：新数组列可空，整体覆盖语义——不带时置回 NULL。
+        beforePhotoRefs: next.beforePhotoRefs ?? null,
         // 定位按 #40 决定 2-A 存独立可空列（#166 落库），不进 evidence
         // jsonb。Rework 重交不带定位时写 NULL，抹掉上一份的定位。
         checkInLat: next.checkInLocation?.lat ?? null,
@@ -869,6 +929,30 @@ export class PostgresRepository implements Repository {
           eq(schema.users.sessionVersion, expectedVersion),
         ),
       );
+  }
+
+  async getWorkerProfile(userId: string): Promise<WorkerProfile | undefined> {
+    // 同 getUser（#325）：路由 / 表单传来的 userId 先过形状检查。
+    if (!isPlausibleUserId(userId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.workerProfiles)
+      .where(eq(schema.workerProfiles.userId, userId));
+    return rows.length === 0 ? undefined : workerProfileFromRow(rows[0]);
+  }
+
+  async saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile> {
+    // 每个 Worker 至多一条：按 user_id upsert 覆盖（同 saveSystemState）。
+    // updatedAt 是仓库写库时刻的审计列，不进领域对象。
+    const rows = await this.db
+      .insert(schema.workerProfiles)
+      .values(workerProfileValues(profile))
+      .onConflictDoUpdate({
+        target: schema.workerProfiles.userId,
+        set: workerProfileValues(profile),
+      })
+      .returning();
+    return workerProfileFromRow(rows[0]);
   }
 
   async saveOtpChallenge(

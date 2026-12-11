@@ -21,7 +21,7 @@ const OTHER_REQUESTER = viewer("requester-2", "requester");
 const WORKER = viewer("worker-1", "worker");
 const OTHER_WORKER = viewer("worker-2", "worker");
 
-/** 覆盖 Job 全部 14 个键的 fixture：地址四字段与 category 快照都在。 */
+/** 覆盖 Job 全部 15 个键的 fixture：地址四字段与 category 快照都在。 */
 function jobWithAddress(): Job {
   return {
     id: "job-1",
@@ -46,6 +46,7 @@ function jobWithAddress(): Job {
       evidenceType: "before-after",
     },
     publishedBy: "member-1",
+    requiredEquipment: ["ute", "trailer"],
   };
 }
 
@@ -123,6 +124,15 @@ describe("jobViewFor", () => {
       }
     },
   );
+
+  it("requiredEquipment 对未 Grab 的 Worker 也可见（public，Worker 靠它判断能不能干这单）", () => {
+    const job = jobWithAddress();
+    expect(job.status).toBe("open");
+
+    const view = jobViewFor(OTHER_WORKER, job, undefined);
+
+    expect(view.requiredEquipment).toEqual(["ute", "trailer"]);
+  });
 
   it("不改入参：裁剪后原 Job 的四个地址字段都还在", () => {
     const job = jobWithAddress();

@@ -31,6 +31,7 @@ import type {
   SystemState,
   Translator,
   User,
+  WorkerProfile,
 } from "./ports";
 
 /**
@@ -97,6 +98,10 @@ function copyJob(job: Job): Job {
     ...(job.category === undefined
       ? {}
       : { category: copyCategorySnapshot(job.category) }),
+    // requiredEquipment 数组复制成新数组：调用方改副本不动存储（#380）。
+    ...(job.requiredEquipment === undefined
+      ? {}
+      : { requiredEquipment: [...job.requiredEquipment] }),
   };
 }
 
@@ -133,6 +138,10 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.checkInLocation === undefined
       ? {}
       : { checkInLocation: copyGeoFix(assignment.checkInLocation) }),
+    // #20：多张 Check-in 照片，数组深拷贝，没有时不放键
+    ...(assignment.beforePhotoRefs === undefined
+      ? {}
+      : { beforePhotoRefs: [...assignment.beforePhotoRefs] }),
     evidence:
       assignment.evidence === undefined
         ? undefined
@@ -207,6 +216,15 @@ function copyOrganizationMember(member: OrganizationMember): OrganizationMember 
   return { ...member };
 }
 
+/** Worker 资料的两个数组存取都复制（#378），调用方改副本不动存储。 */
+function copyWorkerProfile(profile: WorkerProfile): WorkerProfile {
+  return {
+    ...profile,
+    categoryIds: [...profile.categoryIds],
+    equipment: [...profile.equipment],
+  };
+}
+
 /** organizationMembers 的复合键（JSON 无分隔符歧义）。 */
 function memberKey(orgId: string, userId: string): string {
   return JSON.stringify([orgId, userId]);
@@ -226,6 +244,8 @@ export class InMemoryRepository implements Repository {
   private readonly ledger: LedgerEntry[] = [];
   private readonly payouts: Payout[] = [];
   private readonly users = new Map<string, User>();
+  /** Worker 资料（#378）：键是 userId，每个 Worker 至多一条。 */
+  private readonly workerProfiles = new Map<string, WorkerProfile>();
   private readonly organizations = new Map<string, Organization>();
   /** 键是 memberKey(orgId, userId)；Map 按插入序遍历（对齐 PG 的 ORDER BY seq）。 */
   private readonly organizationMembers = new Map<string, OrganizationMember>();
@@ -371,6 +391,41 @@ export class InMemoryRepository implements Repository {
       throw error;
     }
     return copyAssignment(stored);
+  }
+
+  async transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    const previous = this.jobs.get(next.id);
+    // 检查与替换之间不能 await（同 claimJob）：并发的 Grab、第二次取消
+    // 或改价会看到已推进的状态 / 不同的 price 而失败，不会重复记账。
+    if (
+      previous === undefined ||
+      previous.status !== expected.status ||
+      previous.price !== expected.price
+    ) {
+      return undefined;
+    }
+    // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
+    // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
+    this.jobs.set(next.id, copyJob(next));
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.jobs.set(next.id, previous);
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyJob(next);
   }
 
   async listAssignments(): Promise<Assignment[]> {
@@ -572,6 +627,17 @@ export class InMemoryRepository implements Repository {
     const user = this.users.get(id);
     if (user === undefined || user.sessionVersion !== expectedVersion) return;
     this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
+  }
+
+  async getWorkerProfile(userId: string): Promise<WorkerProfile | undefined> {
+    const stored = this.workerProfiles.get(userId);
+    return stored === undefined ? undefined : copyWorkerProfile(stored);
+  }
+
+  async saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile> {
+    // 按 userId 覆盖（与 PG 的 upsert 同语义）。
+    this.workerProfiles.set(profile.userId, copyWorkerProfile(profile));
+    return copyWorkerProfile(profile);
   }
 
   async saveOtpChallenge(

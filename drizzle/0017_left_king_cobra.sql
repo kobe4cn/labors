@@ -1,0 +1,1 @@
+ALTER TABLE "assignments" ADD COLUMN "before_photo_refs" text[];
