@@ -281,7 +281,7 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept("r1", assignment.id);

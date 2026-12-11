@@ -842,7 +842,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       beforePhoto: "before-photo-bytes",
     });
     await market.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await market.accept(requesterId, assignment.id);
@@ -1693,7 +1693,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await market.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await market.accept("r1", assignment.id);
