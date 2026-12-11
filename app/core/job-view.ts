@@ -30,6 +30,16 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   addressSuburb: "public",
   addressCity: "public",
   addressPostcode: "restricted",
+  // 送货类字段（#473，#12 决定 5）：Pickup Reference 和送达地址四字段
+  // （含 suburb、city）Grab 前对 Worker 一律不下发，与取货地址的分级
+  // 无关；尺寸和重量公开，Worker 靠它们判断能不能拉。
+  dropoffStreet: "restricted",
+  dropoffSuburb: "restricted",
+  dropoffCity: "restricted",
+  dropoffPostcode: "restricted",
+  pickupReference: "restricted",
+  cargoSize: "public",
+  cargoWeightKg: "public",
   category: "public",
   // Organization 名义发布时的经办 Member（#184）。先按受限处理，是否公开由 #185 决定。
   publishedBy: "restricted",

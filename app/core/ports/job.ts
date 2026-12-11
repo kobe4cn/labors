@@ -34,6 +34,27 @@ export interface Job {
   addressSuburb?: string;
   addressCity?: string;
   addressPostcode?: string;
+  /**
+   * 送货类 Job 的送达地址（#473，#12 的决定 2：现有地址四列是取货
+   * 地址，Service Area 照旧按它判断）。隐私数据：Grab 前对 Worker 不
+   * 下发（restricted，见 app/core/job-view.ts），不进日志和错误信息。
+   */
+  dropoffStreet?: string;
+  dropoffSuburb?: string;
+  dropoffCity?: string;
+  dropoffPostcode?: string;
+  /**
+   * Pickup Reference（提货单号，#473，#12 的决定 4）：送货类 Job 在
+   * 取货点出示的参考号。隐私数据：Grab 前对 Worker 不下发，不进日志。
+   */
+  pickupReference?: string;
+  /**
+   * 货物大致尺寸（#473，#12 的决定 3：自由文本）：对所有人公开，
+   * Worker 靠它判断能不能拉。
+   */
+  cargoSize?: string;
+  /** 货物重量（整数 kg，#12 的决定 3）：公开，与 cargoSize 同级。 */
+  cargoWeightKg?: number;
   /** 发布时的 Category 参数快照（#173）：迁移前的旧 Job 没有该键。 */
   category?: CategorySnapshot;
   /**
