@@ -163,6 +163,18 @@ describe("/operator/tiers loader：权限门禁", () => {
     );
   });
 
+  // 单页路由的 .data 请求与页面请求走同一个 loader，未登录也要跳登录页。
+  it("未登录用 .data 请求：302 到登录页", async () => {
+    const { route } = await loadRoute();
+
+    const caught = await catchThrown(() => route.loader(loaderArgs({}, DATA_URL)));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+  });
+
   it("Worker 登录：403", async () => {
     const { route } = await loadRoute();
     const cookie = await createUserAndLogin(
@@ -287,6 +299,22 @@ describe("/operator/tiers action：权限门禁", () => {
     await withoutTierWrite(async () => {
       const caught = await catchThrown(() =>
         route.action(actionArgs(defaultForm())),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(
+        /^\/login\?redirectTo=/,
+      );
+    });
+  });
+
+  it("未登录用 .data 请求：302 到登录页，不写库", async () => {
+    const { route } = await loadRoute();
+
+    await withoutTierWrite(async () => {
+      const caught = await catchThrown(() =>
+        route.action(actionArgs(defaultForm(), {}, { url: DATA_URL })),
       );
       expect(caught).toBeInstanceOf(Response);
       const response = caught as Response;
