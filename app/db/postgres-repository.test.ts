@@ -14,6 +14,7 @@ import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import {
@@ -115,6 +116,7 @@ describePg("迁移", () => {
         "categories",
         "assignments",
         "ratings",
+        "tier_rules",
         "ledger_entries",
         "payouts",
         "system_state",
@@ -374,6 +376,34 @@ describePg("credential_types 预置（迁移写入）", () => {
       (t) => !t.id.startsWith("test-"),
     );
     expect(rows).toEqual([...PRESET_CREDENTIAL_TYPES]);
+  });
+});
+
+// 预置 Tier 规则由迁移写入（#481）：只跑迁移后四行就在库里，数值与
+// 代码常量 DEFAULT_TIER_RULES 完全一致（tier 是 text 主键，没有契约
+// 测试会自建的行，不用过滤）。tier_rules 不进 truncateAll（同
+// categories：迁移写入的配置），契约用例改过规则要在 finally 还原。
+describePg("tier_rules 预置（迁移写入）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移后 listTierRules 恰好四行、等于 DEFAULT_TIER_RULES（从低到高）", async () => {
+    const repo = new PostgresRepository(pool);
+    expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
+  });
+
+  it("truncateAll 不清 tier_rules：清空全部业务表后默认四行仍在", async () => {
+    await truncateAll(pool);
+    const repo = new PostgresRepository(pool);
+    expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
   });
 });
 

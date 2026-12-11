@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 import type { Lang } from "../i18n";
 import { isEquipmentId } from "../core/equipment";
 import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
+import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
@@ -30,10 +31,12 @@ import type {
   Rejection,
   Repository,
   SystemState,
+  TierRule,
   User,
   UserRole,
   Variation,
   WorkerProfile,
+  WorkerTierStats,
 } from "../core/ports";
 import {
   assertOperatorPermissionAllowed,
@@ -77,6 +80,7 @@ type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
+type TierRuleRow = typeof schema.tierRules.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -250,6 +254,17 @@ function ratingFromRow(row: RatingRow): Rating {
     rateeId: row.rateeId,
     score: row.score,
     createdAt: row.createdAt,
+  };
+}
+
+/** tier_rules 行到 TierRule 的映射（#481）；numeric 列已是 number（mode）。 */
+function tierRuleFromRow(row: TierRuleRow): TierRule {
+  return {
+    tier: row.tier,
+    minCompletedJobs: row.minCompletedJobs,
+    minAverageRating: row.minAverageRating,
+    requiresCredential: row.requiresCredential,
+    maxConcurrentAssignments: row.maxConcurrentAssignments,
   };
 }
 
@@ -927,6 +942,55 @@ export class PostgresRepository implements Repository {
     return {
       average: rows[0].average === null ? null : Number(rows[0].average),
       count: Number(rows[0].count),
+    };
+  }
+
+  async listTierRules(): Promise<TierRule[]> {
+    const rows = await this.db.select().from(schema.tierRules);
+    // 排序不靠 SQL：按 core 的 TIERS 顺序排（tier 是 text 主键，按码点
+    // 排会得到 certified/newcomer/…，不是档位顺序），与内存 fake 一致。
+    const byTier = new Map(rows.map((row) => [row.tier, tierRuleFromRow(row)]));
+    return TIERS.flatMap((tier) => {
+      const rule = byTier.get(tier);
+      return rule === undefined ? [] : [rule];
+    });
+  }
+
+  async saveTierRules(rules: TierRule[]): Promise<void> {
+    // 先校验再落库：非法输入抛错时不碰现有规则（与 fake 一致）。
+    // 校验保证恰好四档各一条，按主键 upsert 就是整体替换，不会留旧行。
+    const validated = validateTierRules(rules);
+    await this.db.transaction(async (tx) => {
+      for (const rule of validated) {
+        await tx
+          .insert(schema.tierRules)
+          .values(rule)
+          .onConflictDoUpdate({ target: schema.tierRules.tier, set: rule });
+      }
+    });
+  }
+
+  async workerTierStats(workerId: string): Promise<WorkerTierStats> {
+    // 调用方传来的 id 直接进来（同 ratingSummaryFor）：形状不对（含 NUL
+    // 会让 PG 抛错的串）按零统计处理，不碰数据库。
+    if (!isPlausibleId(workerId)) {
+      return { completedJobs: 0, averageRating: null, ratingCount: 0 };
+    }
+    // count 返回 bigint 字符串，转成 number 才能和内存 fake 一致。
+    const rows = await this.db
+      .select({ completed: sql<string>`count(*)` })
+      .from(schema.assignments)
+      .where(
+        and(
+          eq(schema.assignments.workerId, workerId),
+          eq(schema.assignments.status, "accepted"),
+        ),
+      );
+    const { average, count } = await this.ratingSummaryFor(workerId);
+    return {
+      completedJobs: Number(rows[0].completed),
+      averageRating: average,
+      ratingCount: count,
     };
   }
 

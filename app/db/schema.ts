@@ -8,6 +8,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   text,
   timestamp,
@@ -30,6 +31,7 @@ import type {
   PayoutLine,
   RatingSide,
   Rejection,
+  Tier,
   UserRole,
   Variation,
 } from "../core/ports";
@@ -391,6 +393,51 @@ export const ratings = pgTable(
     ),
     // ratingSummaryFor 按被评方聚合（Tier 计算的输入）
     index("ratings_ratee_id_idx").on(table.rateeId),
+  ],
+);
+
+/**
+ * Tier 规则（#481，GLOSSARY「Tier」）：每档一行，默认四行由迁移写入
+ * （数值与 app/core/tier.ts 的 DEFAULT_TIER_RULES 完全一致），
+ * saveTierRules 可整体替换。min_average_rating 是全库第一个 numeric
+ * 列，用 mode: "number" 让读回是 number（否则是字符串）。
+ */
+export const tierRules = pgTable(
+  "tier_rules",
+  {
+    tier: text("tier").$type<Tier>().primaryKey(),
+    /** 最少完成（accepted）单数。 */
+    minCompletedJobs: integer("min_completed_jobs").notNull(),
+    /** 最低平均分（1–5，一位小数）；NULL 表示这档不看平均分。 */
+    minAverageRating: numeric("min_average_rating", {
+      precision: 2,
+      scale: 1,
+      mode: "number",
+    }),
+    /** 是否要求持有 Credential（#14 接入前恒按 false 判断）。 */
+    requiresCredential: boolean("requires_credential").notNull(),
+    /** 并发（进行中）Assignment 上限，执行在后续子票。 */
+    maxConcurrentAssignments: integer("max_concurrent_assignments").notNull(),
+  },
+  // 存储层兜底（#216）：取值范围与档位白名单，越界由 core 的
+  // validateTierRules 先挡，这里防绕过 core 直接写库。
+  (table) => [
+    check(
+      "tier_rules_tier_check",
+      sql`${table.tier} in ('newcomer', 'skilled', 'senior', 'certified')`,
+    ),
+    check(
+      "tier_rules_min_completed_jobs_check",
+      sql`${table.minCompletedJobs} >= 0`,
+    ),
+    check(
+      "tier_rules_min_average_rating_check",
+      sql`${table.minAverageRating} is null or ${table.minAverageRating} between 1 and 5`,
+    ),
+    check(
+      "tier_rules_max_concurrent_assignments_check",
+      sql`${table.maxConcurrentAssignments} >= 1`,
+    ),
   ],
 );
 
