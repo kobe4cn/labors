@@ -87,6 +87,15 @@ function jobFromRow(row: JobRow): Job {
   if (row.addressSuburb !== null) job.addressSuburb = row.addressSuburb;
   if (row.addressCity !== null) job.addressCity = row.addressCity;
   if (row.addressPostcode !== null) job.addressPostcode = row.addressPostcode;
+  // 送货类字段（#473）：照地址列的写法，列不为 null 时才写这个键。
+  if (row.dropoffStreet !== null) job.dropoffStreet = row.dropoffStreet;
+  if (row.dropoffSuburb !== null) job.dropoffSuburb = row.dropoffSuburb;
+  if (row.dropoffCity !== null) job.dropoffCity = row.dropoffCity;
+  if (row.dropoffPostcode !== null) job.dropoffPostcode = row.dropoffPostcode;
+  if (row.pickupReference !== null) job.pickupReference = row.pickupReference;
+  if (row.cargoSize !== null) job.cargoSize = row.cargoSize;
+  // integer 列读回是 number，fake 同形状（契约用 toEqual 比较）。
+  if (row.cargoWeightKg !== null) job.cargoWeightKg = row.cargoWeightKg;
   // Category 参数快照（#173）没有 Date 字段，jsonb 读回不用做类型转换。
   if (row.categorySnapshot !== null) job.category = row.categorySnapshot;
   // 以 Organization 名义发布的发布 Member（#184）；个人发布不放键。
@@ -288,6 +297,13 @@ function jobColumns(job: NewJob | Job) {
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
     addressPostcode: job.addressPostcode ?? null,
+    dropoffStreet: job.dropoffStreet ?? null,
+    dropoffSuburb: job.dropoffSuburb ?? null,
+    dropoffCity: job.dropoffCity ?? null,
+    dropoffPostcode: job.dropoffPostcode ?? null,
+    pickupReference: job.pickupReference ?? null,
+    cargoSize: job.cargoSize ?? null,
+    cargoWeightKg: job.cargoWeightKg ?? null,
     categoryId: job.category?.categoryId ?? null,
     categorySnapshot: job.category ?? null,
     publishedBy: job.publishedBy ?? null,

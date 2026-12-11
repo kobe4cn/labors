@@ -20,6 +20,7 @@ import {
   type Disputes,
   InMemoryDisputeStore,
 } from "../core/dispute";
+import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import {
   createMarketplace,
   NothingToPayError,
@@ -845,6 +846,92 @@ describe("命令门面的角色收口", () => {
       // 本单 Worker 拿完整地址（要去干活）。
       addressStreet: "2/15 Queen St",
       addressPostcode: "1062",
+    });
+  });
+
+  // 送货字段（#473）：Pickup Reference 和送达地址四字段对没 Grab 的
+  // Worker 不下发（restricted，#12 决定 5），尺寸和重量公开。发布命令
+  // 还不接收这些字段（#474），用 repo 直接存一张 delivery 类 open Job。
+  it("没 Grab 的 Worker 通过 getJob / listOpenJobs 拿不到 Pickup Reference 和送达地址；本单 Worker（Acceptance 前）、Requester、Operator 拿得到；cargoSize / cargoWeightKg 公开（#473）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const requester = commandsFor(USERS.requester, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+
+    const delivery = PRESET_CATEGORIES.find((c) => c.id === "delivery")!;
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Deliver a parcel",
+      description: { text: "Parcel delivery", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+      // 取货地址照旧（Service Area 按它判断，#12 决定 2）。
+      addressStreet: "2/15 Queen St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+      category: snapshotOf(delivery),
+      dropoffStreet: "88 Anzac Ave",
+      dropoffSuburb: "Auckland Central",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1010",
+      pickupReference: "PKG-772019",
+      cargoSize: "Fits in a station wagon",
+      cargoWeightKg: 12,
+    });
+
+    // 没 Grab 的 Worker：getJob 里没有 restricted 的送货字段。
+    const view = await worker.getJob(job.id);
+    const RESTRICTED = [
+      "pickupReference",
+      "dropoffStreet",
+      "dropoffSuburb",
+      "dropoffCity",
+      "dropoffPostcode",
+    ] as const;
+    for (const key of RESTRICTED) {
+      expect(view, key).not.toHaveProperty(key);
+    }
+    // 特征串也不在任何值里（裁剪是删键，不留残余）。
+    expect(JSON.stringify(view)).not.toContain("PKG-772019");
+    expect(JSON.stringify(view)).not.toContain("88 Anzac Ave");
+    expect(view).toMatchObject({
+      cargoSize: "Fits in a station wagon",
+      cargoWeightKg: 12,
+    });
+
+    // listOpenJobs 同一条 Job，同样裁剪、cargo 保留。
+    const open = await worker.listOpenJobs();
+    expect(open).toHaveLength(1);
+    for (const key of RESTRICTED) {
+      expect(open[0], key).not.toHaveProperty(key);
+    }
+    expect(JSON.stringify(open)).not.toContain("PKG-772019");
+    expect(open[0]).toMatchObject({
+      cargoSize: "Fits in a station wagon",
+      cargoWeightKg: 12,
+    });
+
+    // 对照：本单 Worker Grab 之后（Acceptance 前）拿全部送货字段。
+    await worker.grab(job.id);
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({
+      pickupReference: "PKG-772019",
+      dropoffStreet: "88 Anzac Ave",
+      dropoffSuburb: "Auckland Central",
+      dropoffCity: "Auckland",
+      dropoffPostcode: "1010",
+    });
+    // 对照：本单 Requester、Operator 都拿得到。
+    await expect(requester.getJob(job.id)).resolves.toMatchObject({
+      pickupReference: "PKG-772019",
+      dropoffStreet: "88 Anzac Ave",
+    });
+    await expect(operator.getJob(job.id)).resolves.toMatchObject({
+      pickupReference: "PKG-772019",
+      dropoffStreet: "88 Anzac Ave",
     });
   });
 
