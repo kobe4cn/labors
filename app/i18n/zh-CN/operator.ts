@@ -70,8 +70,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
-  // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；执行按钮、导航入口
-  // 与批次抽屉在后续子票。
+  // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；批次抽屉在后续子票。
+  // 2/3（#375）加执行按钮、确认弹窗与网关未接入提示。
   "operator.payouts.metaTitle": "打款与对账 · Labors",
   "operator.payouts.title": "打款与对账",
   "operator.payouts.description":
@@ -88,6 +88,23 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.column.total": "总金额",
   "operator.payouts.empty": "还没有打款记录",
   "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
+  // 执行打款（#375）：按钮、二次确认弹窗（Worker 数、应付总额）与
+  // action 错误提示。确认按钮显示 PAYABLE 应付总额（本票决定 1A）：
+  // 有 Recovery 时实际转出金额会更小。
+  "operator.payouts.run": "执行打款",
+  "operator.payouts.runLoading": "打款中…",
+  "operator.payouts.nothingToPay": "还没有待打款余额。",
+  "operator.payouts.confirm.title": "确认打款",
+  "operator.payouts.confirm.workers": "打款 Worker：",
+  "operator.payouts.confirm.payPrefix": "打款总额：",
+  "operator.payouts.confirm.buttonPrefix": "确认打款 ",
+  "operator.payouts.paymentsUnavailable.title": "打款暂未开放",
+  "operator.payouts.paymentsUnavailable.body":
+    "支付网关尚未接入，暂不能执行打款。",
+  "operator.payouts.error.paymentsUnavailable":
+    "支付网关不可用，本次打款未执行。",
+  "operator.payouts.error.nothingToPay": "当前没有待打款余额。",
+  "operator.payouts.error.payoutFailed": "打款失败，请查看日志后重试。",
 };
 
 export default zhCN;

@@ -1,20 +1,31 @@
-// Operator 打款页 1/3（#374）：/operator/payouts 的只读部分——三张统计卡
-//（待打款总额、待打款 Worker 数、上次打款时间）与 Payout 历史表格。
-// 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里自己
-// requireOperator(request, "finance")（loader 并行执行，见 app/routes.ts
-// 注释）。执行打款按钮、导航入口与批次抽屉在后续子票；支付网关未接生产，
+// Operator 打款页（#374 只读部分 + #375 执行打款）：三张统计卡（待打款
+// 总额、待打款 Worker 数、上次打款时间）、Payout 历史表格与「执行打款」
+//（二次确认弹窗 → POST 本路由的 action 调 runPayout）。
+// 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader / action
+// 都自己 requireOperator(request, "finance")（loader 并行执行，见
+// app/routes.ts 注释）。支付网关未接生产（#235 决定 A1）：按钮不渲染、
+// 显示网关未接入提示，action 直接 503 不写库；开发服务走 fake 网关，
 // 页面标「测试打款」。
-import { useLoaderData } from "react-router";
+import { useState } from "react";
+import { data, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
 
 import { commandsFor } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
+import { rejectCrossSitePost } from "../http.server";
 import type { Cents } from "../core/money";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerMarketplace,
+  isPaymentGatewayAvailable,
+} from "../core/marketplace.server";
 import { pendingPayables } from "../core/payout-summary";
 import { t, userNameKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
+import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
+import { Alert } from "../ui/alert";
+import { Button } from "../ui/button";
+import { ConfirmDialog } from "../ui/dialog";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
 import { Banknote } from "../ui/icons";
@@ -48,6 +59,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     lang,
     total,
     workerCount,
+    // 网关未接生产（#235 决定 A1）：组件据此不渲染执行按钮、显示提示。
+    paymentsAvailable: isPaymentGatewayAvailable(),
     lastPayoutAt: sorted[0]
       ? formatDateTime(sorted[0].at, lang)
       : t(lang, "operator.payouts.placeholder"),
@@ -61,13 +74,78 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
 }
 
+/** action 的错误码：组件按它映射提示文案（operator.payouts.error.*）。 */
+export type PayoutActionError =
+  | "paymentsUnavailable"
+  | "nothingToPay"
+  | "payoutFailed";
+
+const PAYOUT_ACTION_ERRORS: ReadonlySet<string> = new Set([
+  "paymentsUnavailable",
+  "nothingToPay",
+  "payoutFailed",
+]);
+
+/** loader 数据过了 JSON 序列化，actionData.error 只能当 string 读：
+ *  字典外的值（正常不会出现）回落到无提示，不让页面 500。 */
+function isPayoutActionError(value: unknown): value is PayoutActionError {
+  return typeof value === "string" && PAYOUT_ACTION_ERRORS.has(value);
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  // 检查顺序固定（票面 Watch out）：跨站 → 权限 → 网关 → 余额 → runPayout，
+  // 任何拒绝都发生在写库之前。403 要 throw 交给 root ErrorBoundary：
+  // return 裸 Response 会变成 actionData，组件里取属性就 500（#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request, "finance");
+  // 真实网关接入前生产环境没有打款入口：明确的 503，不写库（与发布页
+  // 同一做法，requester.jobs.new.tsx）。
+  if (!isPaymentGatewayAvailable()) {
+    return data({ error: "paymentsUnavailable" }, { status: 503 });
+  }
+  const commands = commandsFor(user, getServerMarketplace());
+  // core 的 runPayout 没有应付时也会写一条空 Payout（接口注释），服务端
+  // 先挡 0，不能只靠按钮禁用（决定 2A）。
+  const { workerCount } = pendingPayables(await commands.getLedger());
+  if (workerCount === 0) {
+    return data({ error: "nothingToPay" }, { status: 409 });
+  }
+  try {
+    await commands.runPayout();
+    return data(null);
+  } catch (error) {
+    // 网关中途失败：已付 Worker 的账本条目留下（core 先转账后记账），
+    // 不回滚也不吞错——细节进日志供排查，页面只拿到错误码（决定 3A）。
+    console.error("[operator.payouts] runPayout failed:", error);
+    return data({ error: "payoutFailed" }, { status: 502 });
+  }
+}
+
 export function meta({ loaderData }: Route.MetaArgs) {
   return [{ title: t(loaderData.lang, "operator.payouts.metaTitle") }];
 }
 
 export default function OperatorPayoutsPage() {
-  const { lang, total, workerCount, lastPayoutAt, rows } =
+  const { lang, total, workerCount, lastPayoutAt, paymentsAvailable, rows } =
     useLoaderData<typeof loader>();
+  const fetcher = useFetcher<typeof action>();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  // 提交中（含 revalidate）：按钮 loading 禁用，弹窗里的确认也关掉了，
+  // 防重复提交靠这一处状态，不在弹窗里另做。
+  const submitting = fetcher.state !== "idle";
+
+  // action 只返回 data(null)（成功）或错误码；先确认是对象再取键，历史
+  // 上 action 返回过裸 Response，直接取属性会把页面变成 500（#226）。
+  const actionData = fetcher.data;
+  const errorCode: PayoutActionError | undefined =
+    typeof actionData === "object" && actionData !== null && "error" in actionData
+      ? isPayoutActionError(actionData.error)
+        ? actionData.error
+        : undefined
+      : undefined;
 
   const columns: DataTableColumn<PayoutRow>[] = [
     {
@@ -106,7 +184,70 @@ export default function OperatorPayoutsPage() {
           </span>
         }
         description={t(lang, "operator.payouts.description")}
+        actions={
+          // 网关未接生产（#235 决定 A1）：不渲染执行按钮，提示代替。
+          paymentsAvailable ? (
+            <div className="flex items-center gap-3">
+              {workerCount === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  {t(lang, "operator.payouts.nothingToPay")}
+                </p>
+              ) : null}
+              <Button
+                type="button"
+                onClick={() => setConfirmOpen(true)}
+                disabled={workerCount === 0}
+                loading={submitting}
+                loadingLabel={t(lang, "operator.payouts.runLoading")}
+              >
+                {submitting
+                  ? t(lang, "operator.payouts.runLoading")
+                  : t(lang, "operator.payouts.run")}
+              </Button>
+            </div>
+          ) : undefined
+        }
       />
+      {!paymentsAvailable ? (
+        <Alert
+          tone="info"
+          title={t(lang, "operator.payouts.paymentsUnavailable.title")}
+        >
+          {t(lang, "operator.payouts.paymentsUnavailable.body")}
+        </Alert>
+      ) : null}
+      {errorCode ? (
+        <Alert tone="destructive">
+          {t(lang, `operator.payouts.error.${errorCode}`)}
+        </Alert>
+      ) : null}
+      {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与应付
+          总额；确认按钮的金额与统计卡同源（PAYABLE 应付总额，决定 1A）。 */}
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={t(lang, "operator.payouts.confirm.title")}
+        confirmLabel={`${t(lang, "operator.payouts.confirm.buttonPrefix")}${formatNzd(total, lang)}`}
+        cancelLabel={t(lang, "common.ui.cancel")}
+        onConfirm={() =>
+          // action 要显式给 "."（提交到本路由）：target 传 null 时
+          // getFormSubmissionInfo 解析不出 action，POST 根本发不出去
+          //（requester.jobs.$jobId.tsx 同款注释）。提交后 fetcher 自动
+          // revalidate loader，统计卡与历史表格随之刷新。
+          fetcher.submit(null, { method: "post", action: "." })
+        }
+      >
+        <p>
+          {t(lang, "operator.payouts.confirm.workers")}
+          <span className="font-semibold text-foreground">{workerCount}</span>
+        </p>
+        <p>
+          {t(lang, "operator.payouts.confirm.payPrefix")}
+          <span className="font-semibold text-foreground">
+            {formatNzd(total, lang)}
+          </span>
+        </p>
+      </ConfirmDialog>
       <div className="grid gap-4 sm:grid-cols-3">
         <StatCard
           label={t(lang, "operator.payouts.stat.payableTotal")}
