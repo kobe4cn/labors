@@ -12,12 +12,16 @@ import { preconditionOf, recipientsFor } from "./shared";
 export interface AssignmentCommands {
   /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
   grab(workerId: string, jobId: string): Promise<Assignment>;
-  /** 该 Assignment 的 Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
+  /**
+   * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
+   * 张，#408）：grabbed → checkedIn。0 张抛
+   * EvidenceRejectedError("tooFewPhotos")，不上传、不推进状态。
+   */
   checkIn(
     workerId: string,
     assignmentId: string,
     input: {
-      beforePhoto: PhotoUpload;
+      beforePhotos: PhotoUpload[];
       /**
        * 浏览器定位（#165）：可选，拒绝授权或拿不到时不传（「未提供
        * 定位」）。字段是未校验的外部输入（浏览器 API 直通），由
@@ -93,19 +97,28 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} in status ${current.status} cannot be checked in by worker ${workerId}`,
         );
       }
+      // 张数下限（#408：至少 1 张）在定位校验、上传之前：被拒时不能留
+      // 任何写入。新数据只写 beforePhotoRefs，不再设旧列 beforePhotoRef
+      // （#20 人工决定 3-B：旧列保留不动）。
+      if (input.beforePhotos.length < 1) {
+        throw new EvidenceRejectedError("tooFewPhotos");
+      }
       // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
       const location =
         input.location === undefined
           ? undefined
           : normalizeGeoFix(input.location, clock.now());
       // 状态与操作人校验通过后才上传照片：校验失败时不留任何写入
-      const beforePhotoRef = await putPhoto(photos, input.beforePhoto);
+      const beforePhotoRefs: string[] = [];
+      for (const photo of input.beforePhotos) {
+        beforePhotoRefs.push(await putPhoto(photos, photo));
+      }
       const next = await repo.transitionAssignment(
         {
           ...current,
           status: "checkedIn",
           checkedInAt: clock.now(),
-          beforePhotoRef,
+          beforePhotoRefs,
           ...(location === undefined ? {} : { checkInLocation: location }),
         },
         preconditionOf("grabbed", current),

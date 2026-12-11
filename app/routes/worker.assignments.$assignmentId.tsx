@@ -522,7 +522,7 @@ export default function WorkerAssignmentPage() {
                 error={photoError}
               >
                 {(control) => (
-                  <Input type="file" name="photo" accept="image/*" required {...control} />
+                  <Input type="file" name="photo" accept="image/*" multiple required {...control} />
                 )}
               </Field>
               {locationError !== undefined && (

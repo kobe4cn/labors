@@ -128,7 +128,7 @@ async function acceptOne(
   });
   const assignment = await marketplace.grab(workerId, job.id);
   await marketplace.checkIn(workerId, assignment.id, {
-    beforePhoto: "before-photo-bytes",
+    beforePhotos: ["before-photo-bytes"],
   });
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
     photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
@@ -240,7 +240,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     const job = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment = await ctx.marketplace.grab("w1", job.id);
     await ctx.marketplace.checkIn("w1", assignment.id, {
-      beforePhoto: "before-photo-bytes",
+      beforePhotos: ["before-photo-bytes"],
     });
     await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],

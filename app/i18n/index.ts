@@ -130,5 +130,8 @@ export function resolveLang(value: unknown): Lang {
 }
 
 export function t(lang: Lang, key: MessageKey): string {
-  return dictionaries[lang][key];
+  // 运行时兜底（#504）：当前语言字典缺该键、或 lang 不在字典里（脏值，
+  // 见 resolveLang / getLang）时回退英文文案，不渲染 undefined、不抛错。
+  // 字典本身的完整性仍由 zhCN 的严格类型在编译期保证，这里只是兜底。
+  return dictionaries[lang]?.[key] ?? dictionaries.en[key];
 }

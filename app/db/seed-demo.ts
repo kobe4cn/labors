@@ -331,7 +331,7 @@ async function runDemoJob(
 
   clock.set(new Date(Math.min(start.getTime(), now.getTime() - 50 * 60 * 1000)));
   await marketplace.checkIn(worker, assignment.id, {
-    beforePhoto: PLACEHOLDER_PNG,
+    beforePhotos: [PLACEHOLDER_PNG],
   });
   if (!reaches(demo.stage, "evidenceSubmitted")) return;
 
