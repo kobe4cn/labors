@@ -35,6 +35,7 @@ import {
 import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
+import { DEFAULT_TIER_RULES } from "./tier";
 import type {
   Category,
   Job,
@@ -1136,6 +1137,142 @@ describe("listOpenJobs / grab", () => {
     expect((await marketplace.getJob(rejectedJob.id))?.status).toBe("open");
     expect((await marketplace.getJob(first.value.jobId))?.status).toBe("grabbed");
   });
+
+  // #482：改过 tier_rules 的用例都要恢复默认（tier_rules 是配置数据，
+  // fake 的 reset 不清），照 repository-contract 的 saveTierRules 用例写。
+  function withNewcomerLimit(limit: number) {
+    return DEFAULT_TIER_RULES.map((rule) =>
+      rule.tier === "newcomer"
+        ? { ...rule, maxConcurrentAssignments: limit }
+        : rule,
+    );
+  }
+
+  it("并发上限按 tier_rules 即时生效：把 newcomer 上限改成 1 后下一张不重叠的单被拦（concurrencyLimit），Job 仍 open、无新 Assignment、不发通知；恢复默认后又能抢（#482）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 10),
+    });
+    await marketplace.grab("w1", first.id);
+    try {
+      await repo.saveTierRules(withNewcomerLimit(1));
+      const second = await marketplace.publishJob({
+        ...publishInput("r2"),
+        timeWindow: windowAt(10, 12),
+      });
+
+      const rejection = await marketplace.grab("w1", second.id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("concurrencyLimit");
+      }
+      // 拒绝不留副作用：Job 仍 open，Worker 手里只有一张 Assignment，
+      // 也只发过第一张成功的通知
+      expect((await marketplace.getJob(second.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
+      ).toHaveLength(1);
+      expect(notifier.items).toEqual([
+        expect.objectContaining({
+          userId: "r1",
+          event: { kind: "jobGrabbed", jobId: first.id },
+        }),
+      ]);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+
+    // 恢复默认（newcomer 上限 3）后立即放宽：不重叠的单又能抢
+    const third = await marketplace.publishJob({
+      ...publishInput("r3"),
+      timeWindow: windowAt(12, 14),
+    });
+    expect((await marketplace.grab("w1", third.id)).status).toBe("grabbed");
+  });
+
+  it("上限按 Worker 的 Tier 取：accept 一张单升到 skilled 后并发上限随之放宽（#482）", async () => {
+    const { marketplace, repo } = await setup();
+    try {
+      await repo.saveTierRules(
+        DEFAULT_TIER_RULES.map((rule) =>
+          rule.tier === "newcomer"
+            ? { ...rule, maxConcurrentAssignments: 1 }
+            : rule.tier === "skilled"
+              ? {
+                  ...rule,
+                  minCompletedJobs: 1,
+                  minAverageRating: null,
+                  maxConcurrentAssignments: 2,
+                }
+              : rule,
+        ),
+      );
+      // newcomer（上限 1）：第一张能抢
+      const a = await marketplace.publishJob({
+        ...publishInput("r1"),
+        timeWindow: windowAt(8, 10),
+      });
+      const assignment = await marketplace.grab("w1", a.id);
+      // 第二张不重叠，但名额已用完
+      const b = await marketplace.publishJob({
+        ...publishInput("r2"),
+        timeWindow: windowAt(10, 12),
+      });
+      const rejection = await marketplace.grab("w1", b.id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("concurrencyLimit");
+      }
+
+      // 走完这张单（accepted）：完成 1 单、无评分也满足 skilled 的门槛
+      //（minCompletedJobs 1、不看平均分），Tier 升到 skilled
+      await marketplace.checkIn("w1", assignment.id, {
+        beforePhotos: ["before-photo-bytes"],
+      });
+      await marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      });
+      await marketplace.accept("r1", assignment.id);
+
+      // skilled（上限 2）：b 和 c（互不重叠、也不在时段上撞 a）都能抢
+      expect((await marketplace.grab("w1", b.id)).status).toBe("grabbed");
+      const c = await marketplace.publishJob({
+        ...publishInput("r3"),
+        timeWindow: windowAt(12, 14),
+      });
+      expect((await marketplace.grab("w1", c.id)).status).toBe("grabbed");
+      // 进行中回到 2 张：第 3 张又到 skilled 的上限
+      const d = await marketplace.publishJob({
+        ...publishInput("r4"),
+        timeWindow: windowAt(14, 16),
+      });
+      const atLimit = await marketplace.grab("w1", d.id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(atLimit)).toBe(true);
+      if (isGrabRejectedError(atLimit)) {
+        expect(atLimit.code).toBe("concurrencyLimit");
+      }
+      expect((await marketplace.getJob(d.id))?.status).toBe("open");
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
 });
 
 describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => {
@@ -1567,7 +1704,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     ).rejects.toThrow(/cannot be changed/);
   });
 
-  it("改价与 Grab 并发（Promise.all）：恰好一方成功", async () => {
+  it("改价与 Grab 并发（Promise.all）：状态与账本一致，改价不会覆盖已 Grab 的 Job", async () => {
     const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
 
@@ -1576,24 +1713,29 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       capture(marketplace.grab("w1", job.id)),
     ]);
 
+    // #482 起 grab 先取 Tier 规则再占单（占单本身仍在原子段），先后
+    // 顺序不再恒定，两种交错都合法：改价先落地时 Job 仍 open，grab
+    // 可以按新价成功（PG 里同样可能）；grab 先落地时改价的条件更新
+    // 撞不上 open，必须失败且不留任何写入。要守的是一致性，不是谁赢。
     const current = await marketplace.getJob(job.id);
     if (change.ok) {
-      if (grab.ok) {
-        throw new Error("expected exactly one of change / grab to succeed");
+      if (!grab.ok) {
+        expect(grab.error).toBeInstanceOf(Error);
+        expect(current?.status).toBe("open");
+      } else {
+        expect(current?.status).toBe("grabbed");
       }
-      expect(current?.status).toBe("open");
       expect(current?.price).toBe(12_000);
       // 零费率：发布两笔 + 加价一笔
       expect(await marketplace.getLedger()).toHaveLength(3);
-      expect(grab.error).toBeInstanceOf(Error);
     } else {
       if (!grab.ok) {
-        throw new Error("expected exactly one of change / grab to succeed");
+        throw new Error("expected the grab to succeed when the change failed");
       }
+      expect(change.error).toBeInstanceOf(Error);
       expect(current?.status).toBe("grabbed");
       expect(current?.price).toBe(10_000);
       expect(await marketplace.getLedger()).toHaveLength(2);
-      expect(change.error).toBeInstanceOf(Error);
     }
   });
 

@@ -210,12 +210,17 @@ export interface AssignmentRepository {
    * 这张 Job 重叠（半开区间）的 Assignment 时抛 GrabRejectedError
    *（code timeWindowOverlap），Job 保持 open；检查与占单在同一个原子
    * 段里，同一 Worker 并发抢两张重叠单只有一张成功。
+   * #482 起可选传 limits：该 Worker 进行中（IN_PROGRESS_STATUSES）
+   * Assignment 数 >= maxConcurrent 时抛 GrabRejectedError（code
+   * concurrencyLimit），同样在原子段里检查、抛错回滚；不传就不限
+   * 并发。两个检查的顺序固定为先重叠、再并发上限（契约用例锁定）。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   claimJob(
     jobId: string,
     workerId: string,
     at: Date,
+    limits?: { maxConcurrent: number },
   ): Promise<Assignment | undefined>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**

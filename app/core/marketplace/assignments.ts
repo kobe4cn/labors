@@ -5,22 +5,29 @@ import { normalizeGeoFix } from "../geo-fix";
 import type { Cents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
+import { tierForWorker } from "../tier";
 import { hasPendingVariation, validateVariationInput } from "../variation";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { preconditionOf, recipientsFor } from "./shared";
 
-/** Grab 因平台限制被拒的原因码；后续票（按 Tier 的并发上限）会加 concurrencyLimit。 */
-export type GrabRejectedCode = "timeWindowOverlap";
+/**
+ * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
+ * 并发上限。
+ */
+export type GrabRejectedCode = "timeWindowOverlap" | "concurrencyLimit";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
     "worker has an in-progress assignment overlapping this job's time window",
+  concurrencyLimit:
+    "worker reached their tier's concurrent assignment limit",
 };
 
 /**
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
- * Window 重叠）：检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、
- * 没有新 Assignment。界面提示在 #483；调用方用 isGrabRejectedError
+ * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限）：
+ * 检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、没有新
+ * Assignment。界面提示在 #483；调用方用 isGrabRejectedError
  * 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
@@ -73,7 +80,9 @@ export interface AssignmentCommands {
   /**
    * Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。与该
    * Worker 进行中 Assignment 的 Time Window 重叠时抛 GrabRejectedError
-   * （code timeWindowOverlap，#479），Job 保持 open。
+   * （code timeWindowOverlap，#479）；进行中 Assignment 数达到其 Tier
+   * 的并发上限时抛 GrabRejectedError（code concurrencyLimit，#482）。
+   * 两者 Job 都保持 open。界面提示在 #483。
    */
   grab(workerId: string, jobId: string): Promise<Assignment>;
   /**
@@ -145,10 +154,26 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
   return {
     async grab(workerId, jobId) {
-      // claimJob 在原子段里做完 Time Window 重叠检查与占单：重叠时抛
-      // GrabRejectedError（code timeWindowOverlap）原样冒出，Job 保持
-      // open（#479）；已不 open 时返回 undefined。
-      const assignment = await repo.claimJob(jobId, workerId, clock.now());
+      // #482：按 Worker 当前 Tier 的并发上限拦截。Tier 与规则在原子段
+      // 外取（tierForWorker 在内存 fake 里有 await，进不了同步段），
+      // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
+      // 规则从仓库实时读（saveTierRules 改过立即生效），不写死默认值。
+      // validateTierRules 保证四档齐全，找不到只是防御性兜底：不设限。
+      const [assessment, rules] = await Promise.all([
+        tierForWorker(repo, workerId),
+        repo.listTierRules(),
+      ]);
+      const rule = rules.find((item) => item.tier === assessment.tier);
+      // claimJob 在原子段里做完 Time Window 重叠检查、并发上限检查与
+      // 占单：重叠抛 GrabRejectedError（code timeWindowOverlap，#479）、
+      // 超限抛 code concurrencyLimit（#482），都原样冒出，Job 保持
+      // open；已不 open 时返回 undefined。
+      const assignment = await repo.claimJob(
+        jobId,
+        workerId,
+        clock.now(),
+        rule === undefined ? undefined : { maxConcurrent: rule.maxConcurrentAssignments },
+      );
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }

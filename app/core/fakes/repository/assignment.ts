@@ -127,14 +127,18 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     jobId: string,
     workerId: string,
     at: Date,
+    limits?: { maxConcurrent: number },
   ): Promise<Assignment | undefined> {
     const job = this.jobs.get(jobId);
     if (job === undefined || job.status !== "open") {
       return undefined;
     }
-    // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠时拒绝。
-    // 必须与置位同在同步段（不能 await，ADR 0005）：同一 Worker 并发
-    // 抢两张重叠单时，第二次 claim 才能看到第一次的 Assignment。
+    // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠时拒绝；
+    // #482：同一轮循环数出进行中数量，达到 limits.maxConcurrent 也拒绝
+    //（先重叠、再并发上限，与 PG 适配器的顺序一致）。两者都必须与置位
+    // 同在同步段（不能 await，ADR 0005）：同一 Worker 并发抢单时，第二次
+    // claim 才能看到第一次的 Assignment。
+    let inProgress = 0;
     for (const assignment of this.assignments) {
       if (
         assignment.workerId !== workerId ||
@@ -142,6 +146,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       ) {
         continue;
       }
+      inProgress += 1;
       const held = this.jobs.get(assignment.jobId);
       if (
         held !== undefined &&
@@ -149,6 +154,9 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       ) {
         throw new GrabRejectedError("timeWindowOverlap");
       }
+    }
+    if (limits !== undefined && inProgress >= limits.maxConcurrent) {
+      throw new GrabRejectedError("concurrencyLimit");
     }
     // 检查与置位之间不能 await（Grab 必须原子，ADR 0005）：
     // 同步段内完成，并发的第二次 claim 会看到 grabbed 而失败。

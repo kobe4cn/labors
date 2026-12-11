@@ -645,6 +645,7 @@ export class PostgresRepository implements Repository {
     jobId: string,
     workerId: string,
     at: Date,
+    limits?: { maxConcurrent: number },
   ): Promise<Assignment | undefined> {
     return this.db.transaction(async (tx) => {
       // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
@@ -685,6 +686,24 @@ export class PostgresRepository implements Repository {
         .limit(1);
       if (overlapping.length > 0) {
         throw new GrabRejectedError("timeWindowOverlap");
+      }
+      // #482：按 Tier 的并发上限。计数也放在 advisory lock 之后（重叠
+      // 检查之后，顺序与内存 fake 一致）：并发抢单时第二个事务等锁，
+      // 拿到时能看到第一个刚提交的 Assignment，名额只剩一个时只有一次
+      // 成功。超限抛错让整个事务回滚，Job 保持 open。
+      if (limits !== undefined) {
+        const counted = await tx
+          .select({ total: sql<string>`count(*)` })
+          .from(schema.assignments)
+          .where(
+            and(
+              eq(schema.assignments.workerId, workerId),
+              inArray(schema.assignments.status, [...IN_PROGRESS_STATUSES]),
+            ),
+          );
+        if (Number(counted[0].total) >= limits.maxConcurrent) {
+          throw new GrabRejectedError("concurrencyLimit");
+        }
       }
       // 条件 UPDATE 抢占：只有仍为 open 才置为 grabbed，
       // 并发的第二次会更新 0 行而失败（ADR 0005）。
