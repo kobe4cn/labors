@@ -8,7 +8,6 @@ import type {
   PhotoStore,
   Repository,
   SmsSender,
-  Translator,
 } from "../ports";
 
 export interface MarketplaceDeps {
@@ -16,10 +15,6 @@ export interface MarketplaceDeps {
   repo: Repository;
   payments: PaymentGateway;
   notifier: Notifier;
-  /**
-   * #469 子票 2 删除；#28 真实翻译接入时再按需加回。
-   */
-  translator?: Translator;
   photos: PhotoStore;
   /**
    * 短信渠道：72 小时窗口剩 12 小时的验收提醒发给 Requester（#104）。
