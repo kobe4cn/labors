@@ -75,7 +75,6 @@ function fileInputLastModified(page: Page, selector: string) {
 }
 
 /**
-/**
  * 在页面里包一层 fetch 记录每次表单提交的 photoCapturedAt（#555）：开着
  * JS 时 React Router 用带 FormData 请求体的 Request 发 POST；Playwright
  * 拿不到带文件的 multipart 请求体（postDataBuffer 为 null，写法同 #320
