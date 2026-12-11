@@ -525,6 +525,35 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     });
   });
 
+  // 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
+  // 不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏数据）。
+  // requireOperator 必须严格比较 "finance"，大小写 / 空白 / 其他值都按 general。
+  it.each([
+    ["\"Finance\"（大小写不对）", "Finance"],
+    ["\" finance \"（带空白）", " finance "],
+    ["\"admin\"（非法值）", "admin"],
+    ["null（空值）", null],
+  ])("权限列为 %s 的 Operator：403，不写库", async (_label, permission) => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator("operator-dirty", "+64219941098");
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
   // 单页路由的 .data 请求与页面请求走同一个 action，门禁不能只挡页面。
   it("Worker / general Operator 用 .data 请求：同样 403，不写库", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
