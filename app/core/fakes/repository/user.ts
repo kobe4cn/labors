@@ -1,0 +1,82 @@
+// 内存 Repository 的用户部分（#466 从 fakes.ts 拆出）。
+
+import type { Lang } from "../../../i18n";
+import {
+  assertOperatorPermissionAllowed,
+  PhoneAlreadyRegisteredError,
+} from "../../ports";
+import type { User, UserRepository } from "../../ports";
+import { InMemorySystemStateStore } from "./system";
+
+function copyUser(user: User): User {
+  return {
+    ...user,
+    ...(user.lang === undefined ? {} : { lang: user.lang }),
+    createdAt: new Date(user.createdAt),
+  };
+}
+
+/** 用户层（#466）。 */
+export class InMemoryUserStore extends InMemorySystemStateStore implements UserRepository {
+  private readonly users = new Map<string, User>();
+
+  async createUser(input: {
+    id?: string;
+    phone: string;
+    role: User["role"];
+    lang?: Lang;
+    operatorPermission?: User["operatorPermission"];
+  }): Promise<User> {
+    // 与 PostgreSQL 适配器同一份校验（ports.ts）：非 operator 带权限
+    // 直接抛业务错误，不写入任何行（ADR 0006）。
+    assertOperatorPermissionAllowed(input.role, input.operatorPermission);
+    // 错误信息里不带手机号（日志只露后 3 位的约定）。
+    for (const existing of this.users.values()) {
+      if (existing.phone === input.phone) {
+        throw new PhoneAlreadyRegisteredError();
+      }
+    }
+    const id = input.id ?? crypto.randomUUID();
+    if (this.users.has(id)) {
+      throw new Error(`createUser: user ${id} already exists`);
+    }
+    const saved: User = {
+      id,
+      phone: input.phone,
+      role: input.role,
+      ...(input.lang === undefined ? {} : { lang: input.lang }),
+      ...(input.operatorPermission === undefined
+        ? {}
+        : { operatorPermission: input.operatorPermission }),
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    this.users.set(id, copyUser(saved));
+    return copyUser(saved);
+  }
+
+  async getUser(id: string): Promise<User | undefined> {
+    const user = this.users.get(id);
+    return user === undefined ? undefined : copyUser(user);
+  }
+
+  async getUserByPhone(phone: string): Promise<User | undefined> {
+    const user = [...this.users.values()].find((u) => u.phone === phone);
+    return user === undefined ? undefined : copyUser(user);
+  }
+
+  async updateUserLang(id: string, lang: Lang): Promise<void> {
+    const user = this.users.get(id);
+    if (user === undefined) {
+      throw new Error(`updateUserLang: user ${id} not found`);
+    }
+    this.users.set(id, copyUser({ ...user, lang }));
+  }
+
+  async bumpSessionVersion(id: string, expectedVersion: number): Promise<void> {
+    // 与 PG 的单条条件 UPDATE 同语义：版本不匹配时不动，全程同步。
+    const user = this.users.get(id);
+    if (user === undefined || user.sessionVersion !== expectedVersion) return;
+    this.users.set(id, copyUser({ ...user, sessionVersion: user.sessionVersion + 1 }));
+  }
+}
