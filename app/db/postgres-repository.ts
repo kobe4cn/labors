@@ -3,6 +3,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Lang } from "../i18n";
+import { isEquipmentId } from "../core/equipment";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
@@ -87,6 +88,10 @@ function jobFromRow(row: JobRow): Job {
   if (row.categorySnapshot !== null) job.category = row.categorySnapshot;
   // 以 Organization 名义发布的发布 Member（#184）；个人发布不放键。
   if (row.publishedBy !== null) job.publishedBy = row.publishedBy;
+  // jsonb 读回是新的数组，filter 再过一遍白名单并返回新数组（#380）。
+  if (row.requiredEquipment !== null) {
+    job.requiredEquipment = row.requiredEquipment.filter(isEquipmentId);
+  }
   return job;
 }
 
@@ -257,6 +262,9 @@ function jobColumns(job: NewJob | Job) {
     categoryId: job.category?.categoryId ?? null,
     categorySnapshot: job.category ?? null,
     publishedBy: job.publishedBy ?? null,
+    // ?? null 而不是 undefined：.set 遇到 undefined 会跳过该列，
+    // updateJob 去掉字段后旧值会留着（#380）。
+    requiredEquipment: job.requiredEquipment ?? null,
   };
 }
 

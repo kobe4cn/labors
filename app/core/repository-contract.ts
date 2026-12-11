@@ -176,6 +176,58 @@ export function repositoryContract(
       expect(read).not.toHaveProperty("category");
     });
 
+    it("saveJob 带 requiredEquipment 原样读回；没给（旧 Job）时读回没有该键；updateJob 覆盖、清空都生效", async () => {
+      // 没给 requiredEquipment：读回没有该键（不是 [] 也不是 null）。
+      const plain = await repo.saveJob(newJob(1));
+      expect("requiredEquipment" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      const equipped = await repo.saveJob({
+        ...newJob(2),
+        requiredEquipment: ["ute", "trailer"],
+      });
+      expect(equipped.requiredEquipment).toEqual(["ute", "trailer"]);
+      expect(await repo.getJob(equipped.id)).toEqual(equipped);
+
+      // 空数组 = 明确不要求，原样存取，不归一成「没有键」。
+      const none = await repo.saveJob({ ...newJob(3), requiredEquipment: [] });
+      expect(none.requiredEquipment).toEqual([]);
+      expect(await repo.getJob(none.id)).toEqual(none);
+
+      // updateJob 换一组、再清掉（键消失，与 NULL 对齐）。
+      const swapped = await repo.updateJob({
+        ...equipped,
+        requiredEquipment: ["van"],
+      });
+      expect(swapped.requiredEquipment).toEqual(["van"]);
+      expect(await repo.getJob(equipped.id)).toEqual(swapped);
+      const { requiredEquipment: _requiredEquipment, ...bare } = swapped;
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(equipped.id)).toEqual(bare);
+    });
+
+    it("requiredEquipment 读回和保存返回的数组改了不影响已存数据（两侧都是副本）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(1),
+        requiredEquipment: ["ute", "trailer"],
+      });
+      // 改 saveJob 返回的数组（?? [] 兜底：键缺失时下面的读回断言会红）。
+      const fromSave = saved.requiredEquipment ?? [];
+      fromSave.push("van");
+      expect((await repo.getJob(saved.id))?.requiredEquipment).toEqual([
+        "ute",
+        "trailer",
+      ]);
+      // 再改 getJob 读回的数组。
+      const read = await repo.getJob(saved.id);
+      const fromRead = read?.requiredEquipment ?? [];
+      fromRead.length = 0;
+      expect((await repo.getJob(saved.id))?.requiredEquipment).toEqual([
+        "ute",
+        "trailer",
+      ]);
+    });
+
     it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
       const list = await repo.listCategories();
       const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
