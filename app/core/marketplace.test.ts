@@ -1297,6 +1297,160 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
   });
 });
 
+describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456 B1）", () => {
+  /**
+   * 复现 ABA：被测操作读到 job@A 后、读账本时，先插一次改价 A→B，
+   * 在 B 的时刻读账本快照，再改回 B→A，把那份快照交回被测操作。条件写
+   * 只比 {status, price}，A→B→A 之后条件依然成立。
+   */
+  function interleaveAbaOnLedgerRead(
+    repo: InMemoryRepository,
+    marketplace: Marketplace,
+    jobId: string,
+    prices: { a: number; b: number },
+  ) {
+    const original = repo.listLedgerEntries.bind(repo);
+    // mockImplementationOnce：插入的两次改价自己读账本时走原实现
+    vi.spyOn(repo, "listLedgerEntries").mockImplementationOnce(async () => {
+      await marketplace.changeJobPrice("r1", jobId, prices.b);
+      const snapshot = await original();
+      await marketplace.changeJobPrice("r1", jobId, prices.a);
+      return snapshot;
+    });
+  }
+
+  /** open Job 的账本不变式：托管净额 = 价格，FEE 净额 = 快照费率算的新价 Fee。 */
+  async function expectInvariant(marketplace: Marketplace, jobId: string) {
+    const job = await marketplace.getJob(jobId);
+    assert(job !== undefined && job.category !== undefined);
+    const entries = (await marketplace.getLedger()).filter(
+      (e) => e.jobId === jobId,
+    );
+    const after = balances(entries);
+    expect(after.get(`SECURED:${jobId}`)).toBe(job.price);
+    expect(after.get("FEE")).toBe(
+      serviceFeeFor(job.price, job.category.serviceFeeRate),
+    );
+  }
+
+  it("cancelJob 读账本时插入 A→B→A 改价：被拒、不多退，不变式成立", async () => {
+    const { marketplace, repo, payments } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    interleaveAbaOnLedgerRead(repo, marketplace, job.id, {
+      a: 10_000,
+      b: 20_000,
+    });
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /modified concurrently/,
+    );
+
+    const current = await marketplace.getJob(job.id);
+    expect(current?.status).toBe("open");
+    expect(current?.price).toBe(10_000);
+    // 发布 2 笔 + 加价 2 笔 + 降价 2 笔，没有取消的退款分录
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(6);
+    await expectInvariant(marketplace, job.id);
+    // 网关实收（发布 10530 + 加价 10500）减去账本退款 = 当前托管 + Fee
+    const charged = payments.charges.reduce((sum, c) => sum + c.amount, 0);
+    const refunded = entries
+      .filter((e) => e.to === "REQUESTER:r1")
+      .reduce((sum, e) => sum + e.amount, 0);
+    expect(charged - refunded).toBe(10_000 + 530);
+  });
+
+  it("changeJobPrice 读账本时插入 A→B→A 改价：被拒、不扣款不记账，不变式成立", async () => {
+    const { marketplace, repo, payments } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    interleaveAbaOnLedgerRead(repo, marketplace, job.id, {
+      a: 10_000,
+      b: 20_000,
+    });
+
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 15_000),
+    ).rejects.toThrow(/modified concurrently/);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    // 发布 2 笔 + 插入的加价 2 笔 + 降价 2 笔，被测改价没有写分录
+    expect(await marketplace.getLedger()).toHaveLength(6);
+    // 发布 + 插入的加价，被测改价没有扣款
+    expect(payments.charges).toHaveLength(2);
+    await expectInvariant(marketplace, job.id);
+  });
+
+  /** 发布时第一笔记账失败：钱已扣、Job 已存在、账本为空。 */
+  async function jobWithEmptyLedger() {
+    const ctx = await setup();
+    ctx.repo.failNextLedgerAppend();
+    await expect(
+      ctx.marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(/ledger append failed/);
+    const [job] = await ctx.marketplace.listOpenJobs();
+    assert(job !== undefined);
+    expect(await ctx.marketplace.getLedger()).toEqual([]);
+    return { ...ctx, job };
+  }
+
+  it.each([
+    { label: "降价", price: 6_000 },
+    { label: "加价", price: 20_000 },
+  ])("账本为空的 Job 改价被拒（$label）：价格、账本、网关都不动", async ({ price }) => {
+    const { marketplace, payments, job } = await jobWithEmptyLedger();
+
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, price),
+    ).rejects.toThrow(/modified concurrently/);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toEqual([]);
+    // 只有发布那一笔
+    expect(payments.charges).toHaveLength(1);
+  });
+
+  it("账本为空的 Job 取消被拒：状态、账本、网关都不动", async () => {
+    const { marketplace, payments, job } = await jobWithEmptyLedger();
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /modified concurrently/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(payments.charges).toHaveLength(1);
+  });
+
+  it("发布时 Fee 那笔没记上的 Job 降价被拒：不凭空记 Service Fee 进账", async () => {
+    const { marketplace, repo, payments } = await setup();
+    // 放行 Secured Amount 那笔，Service Fee 那笔失败
+    repo.failNextLedgerAppend(1);
+    await expect(
+      marketplace.publishJob({ ...publishInput("r1"), categoryId: "plumbing" }),
+    ).rejects.toThrow(/ledger append failed/);
+    const [job] = await marketplace.listOpenJobs();
+    assert(job !== undefined);
+    expect(await marketplace.getLedger()).toHaveLength(1);
+
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 6_000),
+    ).rejects.toThrow(/inconsistent/);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(1);
+    expect(payments.charges).toHaveLength(1);
+  });
+});
+
 /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 async function grabbedAssignment(options?: SetupOptions) {
   const ctx = await setup(options);
