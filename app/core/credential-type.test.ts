@@ -15,7 +15,10 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
-import { PRESET_CREDENTIAL_TYPES, validateCredentialTypeInput } from "./credential-type";
+import {
+  PRESET_CREDENTIAL_TYPES,
+  validateCredentialTypeInput,
+} from "./credential-type";
 
 /** 合法输入的底座：单测里替换掉要攻击的字段。 */
 const VALID_INPUT = {
@@ -40,23 +43,29 @@ function withNames(value: unknown) {
 
 describe("validateCredentialTypeInput 的 id × 恶意输入用例集", () => {
   // id 用与 CATEGORY_ID 同一条 slug 白名单：任何不合格形状都拒绝。
-  it.each([...controlChars, ...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes, ...emptyAndLong])(
-    "$label：一律 ok: false 且 errors.id 为 invalid",
+  it.each([
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+  ])("$label：一律 ok: false 且 errors.id 为 invalid", ({ value }) => {
+    const result = withId(value);
+    expect(result).toEqual({
+      ok: false,
+      errors: expect.objectContaining({ id: "invalid" }),
+    });
+  });
+
+  it.each(nonStrings)(
+    "$label：一律 ok: false 且 errors.id 为 invalid，不抛错",
     ({ value }) => {
-      const result = withId(value);
-      expect(result).toEqual({
+      expect(withId(value)).toEqual({
         ok: false,
         errors: expect.objectContaining({ id: "invalid" }),
       });
     },
   );
-
-  it.each(nonStrings)("$label：一律 ok: false 且 errors.id 为 invalid，不抛错", ({ value }) => {
-    expect(withId(value)).toEqual({
-      ok: false,
-      errors: expect.objectContaining({ id: "invalid" }),
-    });
-  });
 
   it("保留字 new 被拒（reserved）：静态段 new 留给新建路由", () => {
     expect(withId("new")).toEqual({
@@ -98,25 +107,31 @@ describe("validateCredentialTypeInput 的名称 × 恶意输入用例集", () =>
     }
   });
 
-  it.each(emptyAndLong)("$label：一律 ok: false（空 / 空白是 nameRequired，超长是 nameTooLong）", ({ value }) => {
-    const result = withNames(value);
-    expect(result.ok).toBe(false);
-    if (!result.ok) {
-      expect(result.errors["name.en"]).toBeDefined();
-      expect(result.errors["name.zh-CN"]).toBeDefined();
-    }
-  });
+  it.each(emptyAndLong)(
+    "$label：一律 ok: false（空 / 空白是 nameRequired，超长是 nameTooLong）",
+    ({ value }) => {
+      const result = withNames(value);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors["name.en"]).toBeDefined();
+        expect(result.errors["name.zh-CN"]).toBeDefined();
+      }
+    },
+  );
 
-  it.each(nonStrings)("$label：一律 ok: false 且 nameInvalid，不抛 TypeError", ({ value }) => {
-    const result = withNames(value);
-    expect(result).toEqual({
-      ok: false,
-      errors: expect.objectContaining({
-        "name.en": "nameInvalid",
-        "name.zh-CN": "nameInvalid",
-      }),
-    });
-  });
+  it.each(nonStrings)(
+    "$label：一律 ok: false 且 nameInvalid，不抛 TypeError",
+    ({ value }) => {
+      const result = withNames(value);
+      expect(result).toEqual({
+        ok: false,
+        errors: expect.objectContaining({
+          "name.en": "nameInvalid",
+          "name.zh-CN": "nameInvalid",
+        }),
+      });
+    },
+  );
 
   it("names 本身不是对象：两个字段都报 nameInvalid", () => {
     for (const value of ["持牌电工", 42, null]) {
@@ -184,6 +199,17 @@ describe("validateCredentialTypeInput 的正常输入", () => {
     expect(
       validateCredentialTypeInput({ ...VALID_INPUT, sortOrder: "7" }),
     ).toEqual({ ok: false, errors: { sortOrder: "sortOrderInvalid" } });
+    // 超出 PG integer（int32）范围也拒，免得写库时报错。
+    for (const sortOrder of [2147483648, -2147483649, 3e9]) {
+      expect(
+        validateCredentialTypeInput({ ...VALID_INPUT, sortOrder }),
+      ).toEqual({ ok: false, errors: { sortOrder: "sortOrderInvalid" } });
+    }
+    for (const sortOrder of [2147483647, -2147483648]) {
+      expect(
+        validateCredentialTypeInput({ ...VALID_INPUT, sortOrder }),
+      ).toMatchObject({ ok: true });
+    }
     expect(
       validateCredentialTypeInput({ ...VALID_INPUT, active: "yes" }),
     ).toEqual({ ok: false, errors: { active: "activeInvalid" } });

@@ -48,11 +48,7 @@ export const PRESET_CREDENTIAL_TYPES: readonly CredentialType[] = [
 
 /** 输入校验失败的字段名（#492）：字段名沿用 Category 新增页的写法。 */
 export type CredentialTypeField =
-  | "id"
-  | "name.en"
-  | "name.zh-CN"
-  | "sortOrder"
-  | "active";
+  "id" | "name.en" | "name.zh-CN" | "sortOrder" | "active";
 
 export type CredentialTypeErrorCode =
   | "invalid"
@@ -79,7 +75,9 @@ export type CredentialTypeInputResult =
  */
 function validateName(
   raw: unknown,
-): { ok: true; value: string } | { ok: false; code: "nameRequired" | "nameInvalid" | "nameTooLong" } {
+):
+  | { ok: true; value: string }
+  | { ok: false; code: "nameRequired" | "nameInvalid" | "nameTooLong" } {
   if (typeof raw !== "string") {
     return { ok: false, code: "nameInvalid" };
   }
@@ -112,13 +110,20 @@ function validateName(
  * 不做静默强转（"7"、1 之类的脏值原样放行会把排序变成语义化字符串）。
  * 各字段的错误合并成一个 errors 返回，不抛错。
  */
-export function validateCredentialTypeInput(input: unknown): CredentialTypeInputResult {
-  const errors: Partial<Record<CredentialTypeField, CredentialTypeErrorCode>> = {};
+export function validateCredentialTypeInput(
+  input: unknown,
+): CredentialTypeInputResult {
+  const errors: Partial<Record<CredentialTypeField, CredentialTypeErrorCode>> =
+    {};
 
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     return {
       ok: false,
-      errors: { id: "invalid", "name.en": "nameInvalid", "name.zh-CN": "nameInvalid" },
+      errors: {
+        id: "invalid",
+        "name.en": "nameInvalid",
+        "name.zh-CN": "nameInvalid",
+      },
     };
   }
   const raw = input as Record<string, unknown>;
@@ -160,7 +165,10 @@ export function validateCredentialTypeInput(input: unknown): CredentialTypeInput
     sortOrder = 0;
   } else if (
     typeof rawSortOrder === "number" &&
-    Number.isInteger(rawSortOrder)
+    Number.isInteger(rawSortOrder) &&
+    // PG integer 列是 int32，超出范围写库会 5xx。
+    rawSortOrder >= -2147483648 &&
+    rawSortOrder <= 2147483647
   ) {
     sortOrder = rawSortOrder;
   } else {
