@@ -2,13 +2,15 @@
 // 满足的最高一档（newcomer 恒满足）。规则存在数据库 tier_rules 表里
 //（迁移写入默认值，Operator 之后可在配置页改），本模块只做默认常量、
 // 输入校验与纯计算，不碰存储；并发上限的执行在后续子票。
-// Credential（#14）还没接入：hasCredential 恒为 false，certified 暂时
-// 达不到。
+// certified 档要求持有有效 Credential（#491 接入，isCredentialValid），
+// 有效性在读取时按判定时刻算，不改写记录。
 
+import { isCredentialValid } from "./credential";
 import type {
   AssignmentRepository,
   Tier,
   TierRule,
+  WorkerProfileRepository,
   WorkerTierStats,
 } from "./ports";
 
@@ -232,17 +234,28 @@ export function tierOf(
 }
 
 /**
- * 从仓库取规则与统计，判定 Worker 的 Tier（#481，写法照 rating.ts 的
- * rateAssignment）。Credential（#14）还没接入：hasCredential 恒为
- * false，certified 暂时达不到，接入见 #13 的 Split into。
+ * 从仓库取规则、统计与 Credential，判定 Worker 的 Tier（#481，写法照
+ * rating.ts 的 rateAssignment）。hasCredential 是持有任一条有效
+ * Credential（isCredentialValid：verified 且 now 早于 expiresAt），不按
+ * 类型过滤——已停用类型下已核验、未过期的记录照常有效（#14 的决定）。
+ * Credential 记录里的 licenceNumber、photoRef 是隐私数据，这里只折叠成
+ * 布尔值，不进返回值。多实例部署下不缓存，每次调用现读。
  */
 export async function tierForWorker(
-  repo: Pick<AssignmentRepository, "listTierRules" | "workerTierStats">,
+  repo: Pick<
+    AssignmentRepository & WorkerProfileRepository,
+    "listTierRules" | "workerTierStats" | "listWorkerCredentials"
+  >,
   workerId: string,
+  now: Date,
 ): Promise<TierAssessment> {
-  const [rules, stats] = await Promise.all([
+  const [rules, stats, credentials] = await Promise.all([
     repo.listTierRules(),
     repo.workerTierStats(workerId),
+    repo.listWorkerCredentials(workerId),
   ]);
-  return tierOf(stats, rules, false);
+  const hasCredential = credentials.some((credential) =>
+    isCredentialValid(credential, now),
+  );
+  return tierOf(stats, rules, hasCredential);
 }
