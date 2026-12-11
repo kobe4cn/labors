@@ -2,6 +2,9 @@
 // 302 到登录页，Worker / Requester / general Operator / 未设权限的 Operator
 // 403，页面与 .data 请求都挡）与统计卡 / 历史表格数据（展示串在服务端拼
 // 好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）。
+// #375：mock 补 isPaymentGatewayAvailable（state.production 驱动，真实实现
+// 是 !isProduction()，fake 网关不许进生产），执行打款 action 的用例加在
+// 后续提交。
 // repository.server / marketplace.server 换成内存 fake（写法同
 // app/test/worker-routes.ts，本文件单独持有 state）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +19,8 @@ import { serializeLangCookie } from "../i18n/lang.server";
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
+  // 网关可用性由 state 驱动：loader / action 的网关分支用例切换它。
+  production: false,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -47,6 +52,8 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),
+    // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
+    isPaymentGatewayAvailable: () => !state.production,
   };
 });
 
@@ -104,6 +111,7 @@ async function createOperator(
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = new FakeClock(NOW);
+  state.production = false;
   const generalRepair = PRESET_CATEGORIES.find(
     (category) => category.id === "general-repair",
   );
@@ -258,35 +266,35 @@ describe("/operator/payouts loader：财务门禁", () => {
   });
 });
 
-describe("/operator/payouts loader：统计卡与历史表格", () => {
-  /** 在共享的 fake marketplace 上把一单从发布推进到 Acceptance。 */
-  async function acceptedJob(
-    marketplace: Marketplace,
-    workerId = "w1",
-    price = 10_000,
-  ) {
-    const job = await marketplace.publishJob({
-      requesterId: "r1",
-      title: "Move a fridge",
-      description: { text: "Fridge move", lang: "en" },
-      price,
-      categoryId: ZERO_FEE_CATEGORY_ID,
-      timeWindow: {
-        start: new Date("2026-12-09T08:00:00.000Z"),
-        end: new Date("2026-12-09T12:00:00.000Z"),
-      },
-    });
-    const assignment = await marketplace.grab(workerId, job.id);
-    await marketplace.checkIn(workerId, assignment.id, {
-      beforePhoto: "before-photo-bytes",
-    });
-    await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes"],
-      note: { text: "Fridge moved.", lang: "en" },
-    });
-    await marketplace.accept("r1", assignment.id);
-  }
+/** 在共享的 fake marketplace 上把一单从发布推进到 Acceptance。 */
+async function acceptedJob(
+  marketplace: Marketplace,
+  workerId = "w1",
+  price = 10_000,
+) {
+  const job = await marketplace.publishJob({
+    requesterId: "r1",
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price,
+    categoryId: ZERO_FEE_CATEGORY_ID,
+    timeWindow: {
+      start: new Date("2026-12-09T08:00:00.000Z"),
+      end: new Date("2026-12-09T12:00:00.000Z"),
+    },
+  });
+  const assignment = await marketplace.grab(workerId, job.id);
+  await marketplace.checkIn(workerId, assignment.id, {
+    beforePhoto: "before-photo-bytes",
+  });
+  await marketplace.submitCompletionEvidence(workerId, assignment.id, {
+    photos: ["after-photo-bytes"],
+    note: { text: "Fridge moved.", lang: "en" },
+  });
+  await marketplace.accept("r1", assignment.id);
+}
 
+describe("/operator/payouts loader：统计卡与历史表格", () => {
   it("推进一单到验收：待打款总额与 Worker 数等于 PAYABLE 正余额合计与个数；无 Payout 时上次打款为占位、rows 为空", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     const cookie = await createOperator(
