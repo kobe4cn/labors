@@ -17,7 +17,10 @@ import type { Route } from "./+types/worker.jobs.$jobId";
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { rejectCrossSitePost } from "../http.server";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerDisputes,
+  getServerMarketplace,
+} from "../core/marketplace.server";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -31,7 +34,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const marketplace = getServerMarketplace();
-  const job = await commandsFor(user, marketplace).getJob(params.jobId);
+  // disputes 接进 getJob（#426）：Dispute 结案后地址只剩 Suburb 和城市。
+  const job = await commandsFor(
+    user,
+    marketplace,
+    undefined,
+    undefined,
+    getServerDisputes(),
+  ).getJob(params.jobId);
   if (job === undefined) {
     throw data(null, { status: 404 });
   }
@@ -69,7 +79,14 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "worker");
   const marketplace = getServerMarketplace();
-  const commands = commandsFor(user, marketplace);
+  // 404 检查同样走 getJob：disputes 接法与 loader 一致（#426）。
+  const commands = commandsFor(
+    user,
+    marketplace,
+    undefined,
+    undefined,
+    getServerDisputes(),
+  );
   if ((await commands.getJob(params.jobId)) === undefined) {
     throw data(null, { status: 404 });
   }

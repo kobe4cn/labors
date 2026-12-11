@@ -1,9 +1,12 @@
 // 按查看者裁剪 Job 地址（#164，#40 决定 1-A）：纯函数表驱动，
-// 覆盖 open / grabbed / accepted 三种状态 × 五种查看者。
+// 覆盖 open / grabbed / accepted / disputed 四种状态 × 五种查看者。
+// disputed（#426）：资金类裁决经财务确认结案（resolvedAt 已设）后本单
+// Worker 也只剩 Suburb 和城市；进行中（resolvedAt 未设）仍完整。
 // 被裁剪 = 剔除 addressStreet / addressPostcode 两个键（不是赋
 // undefined），Suburb 和城市保留。
 import { describe, expect, it } from "vitest";
 
+import type { DisputeRecord } from "./dispute";
 import type { Assignment, Job, User, UserRole } from "./ports";
 import { JOB_FIELD_ACCESS, jobViewFor } from "./job-view";
 
@@ -65,10 +68,25 @@ function assignmentFor(workerId: string, acceptedAt?: Date): Assignment {
   };
 }
 
+/** 进入 Dispute 的 Assignment（#426）：没有 acceptedAt，停在 disputed。 */
+function disputedAssignmentFor(workerId: string): Assignment {
+  return {
+    ...assignmentFor(workerId),
+    status: "disputed",
+    disputedAt: NOW,
+  };
+}
+
+/** 已结案的 Dispute（#426）：财务确认资金类裁决后 resolvedAt 已设。 */
+const RESOLVED_DISPUTE: Pick<DisputeRecord, "resolvedAt"> = {
+  resolvedAt: new Date("2026-12-08T10:00:00.000Z"),
+};
+
 /** state × viewer 的期望：true = 完整地址，false = 只剩 Suburb 和城市。 */
 const CASES: Array<{
   state: string;
   assignment: Assignment | undefined;
+  dispute?: Pick<DisputeRecord, "resolvedAt">;
   viewer: User;
   viewerLabel: string;
   full: boolean;
@@ -91,6 +109,17 @@ const CASES: Array<{
   { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: OTHER_REQUESTER, viewerLabel: "别的 Requester", full: false },
   { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: WORKER, viewerLabel: "本单 Worker", full: false },
   { state: "accepted", assignment: assignmentFor("worker-1", NOW), viewer: OTHER_WORKER, viewerLabel: "别的 Worker", full: false },
+  // disputed 已结案（#426）：resolvedAt 已设，本单 Worker 只剩 Suburb 和
+  // 城市；Operator、本单 Requester 不受影响；别的 Worker / Requester 传
+  // 不传 dispute 都拿不到完整地址（上面的状态覆盖了不传的）。
+  { state: "disputed（结案）", assignment: disputedAssignmentFor("worker-1"), dispute: RESOLVED_DISPUTE, viewer: OPERATOR, viewerLabel: "Operator", full: true },
+  { state: "disputed（结案）", assignment: disputedAssignmentFor("worker-1"), dispute: RESOLVED_DISPUTE, viewer: REQUESTER, viewerLabel: "本单 Requester", full: true },
+  { state: "disputed（结案）", assignment: disputedAssignmentFor("worker-1"), dispute: RESOLVED_DISPUTE, viewer: OTHER_REQUESTER, viewerLabel: "别的 Requester", full: false },
+  { state: "disputed（结案）", assignment: disputedAssignmentFor("worker-1"), dispute: RESOLVED_DISPUTE, viewer: WORKER, viewerLabel: "本单 Worker", full: false },
+  { state: "disputed（结案）", assignment: disputedAssignmentFor("worker-1"), dispute: RESOLVED_DISPUTE, viewer: OTHER_WORKER, viewerLabel: "别的 Worker", full: false },
+  // disputed 进行中（#426）：已提交未确认、Rework 返工期、escalate 等终裁
+  // 都还没有 resolvedAt，本单 Worker 仍拿完整地址（dispute 为空记录）。
+  { state: "disputed（进行中）", assignment: disputedAssignmentFor("worker-1"), dispute: {}, viewer: WORKER, viewerLabel: "本单 Worker", full: true },
 ];
 
 describe("jobViewFor", () => {
@@ -104,9 +133,9 @@ describe("jobViewFor", () => {
 
   it.each(CASES)(
     "$state／$viewerLabel：$full ? 完整地址 : 只剩 Suburb 和城市",
-    ({ assignment, viewer, viewerLabel, full }) => {
+    ({ assignment, dispute, viewer, viewerLabel, full }) => {
       const job = jobWithAddress();
-      const view = jobViewFor(viewer, job, assignment);
+      const view = jobViewFor(viewer, job, assignment, dispute);
 
       if (full) {
         expect(view, viewerLabel).toMatchObject({

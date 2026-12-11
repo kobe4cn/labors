@@ -137,6 +137,26 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect("addressPostcode" in result).toBe(false);
   });
 
+  it("loader 读 Job 时把 disputes 接进 commandsFor（#426）：getServerDisputes 被调用、页面照常加载", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const server = await import("../core/marketplace.server");
+    const spy = vi.spyOn(server, "getServerDisputes");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    // 接线不改页面输出：详情照常下发（含 suburb / city，不下发 street）。
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result.title).toBe("Garden tidy-up");
+    expect(result.addressSuburb).toBe("Mt Wellington");
+    expect("addressStreet" in result).toBe(false);
+    spy.mockRestore();
+  });
+
   it("不存在的 jobId：404（jobs.id 是 text，任意字符串只是查不到）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -306,6 +326,22 @@ describe("/worker/jobs 可见性（#387，ADR 0009）", () => {
 });
 
 describe("/worker/jobs/:jobId action：抢单", () => {
+  it("action 的 getJob 同样接 disputes（#426）：getServerDisputes 被调用，抢单照常成功", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const server = await import("../core/marketplace.server");
+    const spy = vi.spyOn(server, "getServerDisputes");
+
+    const result = await detail.action(actionArgs(job.id, { Cookie: cookie }));
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    spy.mockRestore();
+  });
+
   it("Worker 抢单成功：302 到 /worker/assignments/<assignment.id>，Assignment 已建立（Job 价格即 Worker 到手，不走网关）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
