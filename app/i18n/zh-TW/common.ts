@@ -157,6 +157,12 @@ const zhTW: Record<keyof typeof enCommon, string> = {
   "common.equipment.ute": "Ute",
   "common.equipment.van": "廂式貨車",
   "common.equipment.trailer": "Trailer",
+  // 公共首頁（#572）：標題、介紹與去登入的連結。
+  "common.home.metaTitle": "Labors",
+  "common.home.title": "歡迎使用 Labors",
+  "common.home.description":
+    "Labors 為紐西蘭的發單方與熟練工人牽線搭橋。",
+  "common.home.login": "登入",
 };
 
 export default zhTW;
