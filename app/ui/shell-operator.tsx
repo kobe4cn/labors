@@ -26,7 +26,7 @@ export function OperatorShell({
   collapseLabel: string;
   expandLabel: string;
   navLabel: string;
-  /** 品牌旁的小标签文字（Ops / 运营），不传则不渲染。 */
+  /** 品牌旁的小标签文字（由页面从字典取），不传则不渲染。 */
   badgeLabel?: string;
   /** 折叠初值；之后由组件内部状态控制。 */
   collapsed?: boolean;
