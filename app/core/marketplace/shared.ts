@@ -106,3 +106,40 @@ export async function recipientsFor(
     ),
   ];
 }
+
+/**
+ * Requester 侧短信的共用发送骨架（剩 12 小时验收提醒、过期前加价提醒共用）：
+ * 按 recipientsFor 解析收件人，逐个发送，返回是否至少一条送达。
+ * 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：与个人
+ * Requester 行为一致）、不抛错（不中断其他规则）。每个收件人单独
+ * try/catch，一个失败不挡其他收件人。
+ * 日志只写调用方给的 label（job / assignment id）与错误类型，不写手机号
+ * （隐私红线）；不打印 error.message：短信服务商的错误文本常带收件号码。
+ * message 由调用方保证不带手机号等个人数据。
+ */
+export async function sendSmsToRequesterSide(
+  ctx: MarketplaceContext,
+  requesterId: string,
+  jobId: string,
+  message: string,
+  failureLogLabel: string,
+): Promise<boolean> {
+  const { repo, sms } = ctx;
+  const recipients = await recipientsFor(ctx, requesterId, jobId);
+  let sentAny = false;
+  for (const userId of recipients) {
+    const requester = await repo.getUser(userId);
+    if (requester === undefined || requester.phone === "") {
+      continue;
+    }
+    try {
+      await sms.sendSms(requester.phone, message);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(`${failureLogLabel}: ${errorName}`);
+      continue;
+    }
+    sentAny = true;
+  }
+  return sentAny;
+}
