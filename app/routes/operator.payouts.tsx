@@ -18,7 +18,8 @@ import {
   getServerMarketplace,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
-import { pendingPayables } from "../core/payout-summary";
+import { isNothingToPayError } from "../core/marketplace";
+import { planPayout } from "../core/payout-summary";
 import { t, userNameKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
@@ -51,14 +52,20 @@ export async function loader({ request }: Route.LoaderArgs) {
     commands.getLedger(),
     commands.listPayouts(),
   ]);
-  const { total, workerCount } = pendingPayables(entries);
+  // 统计卡、确认弹窗与 executePayout 用同一个 planPayout（#375 人工决定
+  // 2）：弹窗的实付与 Worker 数就是批次各行合计与行数。
+  const plan = planPayout(entries);
   // Repository 按写入序返回；页面按时间倒序展示（稳定排序让 at 相同的
   // 批次保写入序）。
   const sorted = [...payouts].sort((a, b) => b.at.getTime() - a.at.getTime());
   return {
     lang,
-    total,
-    workerCount,
+    // 应付总额（统计卡「待打款总额」）
+    total: plan.payableTotal,
+    recoveredTotal: plan.recoveredTotal,
+    // 实付总额（确认弹窗与按钮）= 批次各行 amount 合计
+    payoutTotal: plan.payoutTotal,
+    workerCount: plan.lines.length,
     // 网关未接生产（#235 决定 A1）：组件据此不渲染执行按钮、显示提示。
     paymentsAvailable: isPaymentGatewayAvailable(),
     lastPayoutAt: sorted[0]
@@ -105,7 +112,7 @@ function payoutErrorCode(actionData: unknown): PayoutActionError | undefined {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  // 检查顺序固定（票面 Watch out）：跨站 → 权限 → 网关 → 余额 → runPayout，
+  // 检查顺序固定（票面 Watch out）：跨站 → 权限 → 网关 → runPayout，
   // 任何拒绝都发生在写库之前。403 要 throw 交给 root ErrorBoundary：
   // return 裸 Response 会变成 actionData，组件里取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
@@ -119,16 +126,15 @@ export async function action({ request }: Route.ActionArgs) {
     return data({ error: "paymentsUnavailable" }, { status: 503 });
   }
   const commands = commandsFor(user, getServerMarketplace());
-  // core 的 runPayout 没有应付时也会写一条空 Payout（接口注释），服务端
-  // 先挡 0，不能只靠按钮禁用（决定 2A）。
-  const { workerCount } = pendingPayables(await commands.getLedger());
-  if (workerCount === 0) {
-    return data({ error: "nothingToPay" }, { status: 409 });
-  }
   try {
     await commands.runPayout();
     return data(null);
   } catch (error) {
+    // 没有应付：core 在 exclusive("payout") 锁内判断，不写批次、不记账
+    //（#375）。并发 / 重复提交的后到者也走这里，不能在锁外先查余额。
+    if (isNothingToPayError(error)) {
+      return data({ error: "nothingToPay" }, { status: 409 });
+    }
     // 网关中途失败：已付 Worker 的账本条目留下（core 先转账后记账），
     // 不回滚也不吞错——细节进日志供排查，页面只拿到错误码（决定 3A）。
     console.error("[operator.payouts] runPayout failed:", error);
@@ -141,8 +147,16 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function OperatorPayoutsPage() {
-  const { lang, total, workerCount, lastPayoutAt, paymentsAvailable, rows } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    total,
+    recoveredTotal,
+    payoutTotal,
+    workerCount,
+    lastPayoutAt,
+    paymentsAvailable,
+    rows,
+  } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
   const [confirmOpen, setConfirmOpen] = useState(false);
   // 提交中（含 revalidate）：按钮 loading 禁用，弹窗里的确认也关掉了，
@@ -205,9 +219,7 @@ export default function OperatorPayoutsPage() {
                 loading={submitting}
                 loadingLabel={t(lang, "operator.payouts.runLoading")}
               >
-                {submitting
-                  ? t(lang, "operator.payouts.runLoading")
-                  : t(lang, "operator.payouts.run")}
+                {t(lang, "operator.payouts.run")}
               </Button>
             </div>
           ) : undefined
@@ -226,13 +238,14 @@ export default function OperatorPayoutsPage() {
           {t(lang, `operator.payouts.error.${errorCode}`)}
         </Alert>
       ) : null}
-      {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与应付
-          总额；确认按钮的金额与统计卡同源（PAYABLE 应付总额，决定 1A）。 */}
+      {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与实付
+          总额，确认按钮也是实付——与批次合计同源（planPayout，#375 人工
+          决定 2）。有 Recovery 扣回时另列应付与扣回，看得出和统计卡的差。 */}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={t(lang, "operator.payouts.confirm.title")}
-        confirmLabel={`${t(lang, "operator.payouts.confirm.buttonPrefix")}${formatNzd(total, lang)}`}
+        confirmLabel={`${t(lang, "operator.payouts.confirm.buttonPrefix")}${formatNzd(payoutTotal, lang)}`}
         cancelLabel={t(lang, "common.ui.cancel")}
         onConfirm={() =>
           // action 要显式给 "."（提交到本路由）：target 传 null 时
@@ -246,10 +259,26 @@ export default function OperatorPayoutsPage() {
           {t(lang, "operator.payouts.confirm.workers")}
           <span className="font-semibold text-foreground">{workerCount}</span>
         </p>
+        {recoveredTotal > 0 ? (
+          <>
+            <p>
+              {t(lang, "operator.payouts.confirm.payableTotal")}
+              <span className="font-semibold text-foreground">
+                {formatNzd(total, lang)}
+              </span>
+            </p>
+            <p>
+              {t(lang, "operator.payouts.confirm.recoveredTotal")}
+              <span className="font-semibold text-foreground">
+                -{formatNzd(recoveredTotal, lang)}
+              </span>
+            </p>
+          </>
+        ) : null}
         <p>
           {t(lang, "operator.payouts.confirm.payPrefix")}
           <span className="font-semibold text-foreground">
-            {formatNzd(total, lang)}
+            {formatNzd(payoutTotal, lang)}
           </span>
         </p>
       </ConfirmDialog>

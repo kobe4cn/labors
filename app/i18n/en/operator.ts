@@ -94,22 +94,26 @@ export default {
   "operator.payouts.empty": "No payouts yet.",
   "operator.payouts.emptyDescription":
     "Each payout will be listed here with its time and total.",
-  // Run payout (#375): button, confirm dialog (worker count, payable total)
-  // and the action error notices. The confirm button shows the PAYABLE total
-  // (decided on #375): with Recovery the transferred amount can be smaller.
+  // Run payout (#375): button, confirm dialog and the action error notices.
+  // The dialog and confirm button show the actual payout (after Recovery),
+  // which equals the batch total (#375 human decision 2). When Recovery is
+  // deducted the dialog also shows the payable and recovered amounts.
   "operator.payouts.run": "Run payout",
   "operator.payouts.runLoading": "Running payout…",
   "operator.payouts.nothingToPay": "Nothing to pay out yet.",
   "operator.payouts.confirm.title": "Confirm payout",
   "operator.payouts.confirm.workers": "Workers to pay: ",
-  "operator.payouts.confirm.payPrefix": "Total to pay: ",
+  "operator.payouts.confirm.payableTotal": "Payable: ",
+  "operator.payouts.confirm.recoveredTotal": "Recovery deducted: ",
+  "operator.payouts.confirm.payPrefix": "Actual payout: ",
   "operator.payouts.confirm.buttonPrefix": "Confirm payout ",
   "operator.payouts.paymentsUnavailable.title": "Payouts not available yet",
   "operator.payouts.paymentsUnavailable.body":
     "The payment gateway isn't connected yet, so payouts can't be run.",
   "operator.payouts.error.paymentsUnavailable":
     "The payment gateway isn't available, so the payout wasn't run.",
-  "operator.payouts.error.nothingToPay": "There is nothing to pay out right now.",
+  "operator.payouts.error.nothingToPay":
+    "There is nothing to pay out right now. It may already have been paid out — refresh to see the latest batch.",
   "operator.payouts.error.payoutFailed":
     "The payout failed. Check the server logs and try again.",
 } as const;

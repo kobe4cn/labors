@@ -10,7 +10,7 @@ import {
 } from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
-import { createMarketplace } from "../core/marketplace";
+import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { PRESET_CATEGORIES } from "../core/category";
 import { createOtpService } from "../auth/otp-service";
 import type { NewLedgerEntry } from "../core/ledger";
@@ -877,22 +877,31 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     return job;
   }
 
-  it("两池并发 runPayout（Promise.all）只转一次账，另一次是空 Payout", async () => {
-    const marketA = marketplace(new PostgresRepository(poolA));
+  it("两池并发 runPayout（Promise.allSettled）只转一次账、只多 1 条批次，另一次抛 NothingToPayError 不写批次（#375）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const marketA = marketplace(repoA);
     const marketB = marketplace(new PostgresRepository(poolB));
     await acceptedJob(marketA, "r1", "w1");
+    const ledgerBefore = (await repoA.listLedgerEntries()).length;
 
-    const payouts = await Promise.all([
+    const results = await Promise.allSettled([
       marketA.runPayout("op-1"),
       marketB.runPayout("op-2"),
     ]);
 
     expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
-    // 一次拿到全部应付，另一次为空；不依赖哪次先拿到锁
-    expect(payouts.map((p) => p.lines.map((l) => l.amount)).sort()).toEqual([
-      [],
-      [10_000],
-    ]);
+    // 一次拿到全部应付，另一次没有应付；不依赖哪次先拿到锁
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+      NothingToPayError,
+    );
+    const payouts = await repoA.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.lines.map((l) => l.amount)).toEqual([10_000]);
+    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore + 1);
   });
 
   it("两池并发 advanceToNow（Promise.all）：到期规则对同一时间点只执行一次", async () => {

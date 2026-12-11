@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
-import { pendingPayables } from "./payout-summary";
+import { pendingPayables, planPayout } from "./payout-summary";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -80,6 +80,61 @@ describe("pendingPayables", () => {
     expect(pendingPayables(entries)).toEqual({
       workerCount: expectedCount,
       total: expectedTotal,
+    });
+  });
+});
+
+describe("planPayout（#375：确认弹窗与 executePayout 共用）", () => {
+  it("空账本：空计划，合计全 0", () => {
+    expect(planPayout([])).toEqual({
+      lines: [],
+      payableTotal: 0,
+      recoveredTotal: 0,
+      payoutTotal: 0,
+    });
+  });
+
+  it("有 Recovery：每位 Worker 扣 min(未结, floor(应付 × 50%))，按 workerId 排序", () => {
+    const entries = [
+      entry("SECURED:job-2", "PAYABLE:w2", 7_001),
+      entry("SECURED:job-1", "PAYABLE:w1", 10_000),
+      // w1 欠 8_000：扣 5_000；w2 欠 100：扣 100
+      entry("RECOVERY:w1", "GUARANTEE", 8_000),
+      entry("RECOVERY:w2", "GUARANTEE", 100),
+    ];
+
+    expect(planPayout(entries)).toEqual({
+      lines: [
+        { workerId: "w1", payable: 10_000, recovered: 5_000, amount: 5_000 },
+        { workerId: "w2", payable: 7_001, recovered: 100, amount: 6_901 },
+      ],
+      payableTotal: 17_001,
+      recoveredTotal: 5_100,
+      payoutTotal: 11_901,
+    });
+  });
+
+  it("应付 1 分、欠款很大：扣 floor(0.5) = 0，实付 1 分——不会出现扣完为 0 的行", () => {
+    const entries = [
+      entry("SECURED:job-1", "PAYABLE:w1", 1),
+      entry("RECOVERY:w1", "GUARANTEE", 99_999),
+    ];
+
+    expect(planPayout(entries).lines).toEqual([
+      { workerId: "w1", payable: 1, recovered: 0, amount: 1 },
+    ]);
+  });
+
+  it("pendingPayables 是 planPayout 的应付部分", () => {
+    const entries = [
+      entry("SECURED:job-1", "PAYABLE:w1", 10_000),
+      entry("RECOVERY:w1", "GUARANTEE", 8_000),
+    ];
+    const plan = planPayout(entries);
+
+    expect(pendingPayables(entries)).toEqual({
+      workerCount: plan.lines.length,
+      total: plan.payableTotal,
     });
   });
 });

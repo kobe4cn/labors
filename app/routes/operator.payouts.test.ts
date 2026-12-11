@@ -380,8 +380,52 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
 
     expect(data.total).toBe(15_500);
     expect(data.workerCount).toBe(2);
+    // 没有 Recovery：实付 = 应付
+    expect(data.recoveredTotal).toBe(0);
+    expect(data.payoutTotal).toBe(15_500);
     expect(data.lastPayoutAt).toBe("—");
     expect(data.rows).toEqual([]);
+  });
+
+  it("有 Recovery：弹窗的实付总额与 Worker 数 = 随后 action 写出的批次合计与行数（#375 人工决定 2）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    await acceptedJob(getServerMarketplace(), "w2", 5_500);
+    // w1 欠 8_000 Recovery：扣 min(8_000, floor(10_000 / 2)) = 5_000
+    await state.repo!.appendLedgerEntry({
+      at: NOW,
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      memo: "Recovery (test fixture)",
+    });
+
+    const before = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    // 统计卡仍是应付总额；弹窗另列扣回与实付
+    expect(before.total).toBe(15_500);
+    expect(before.recoveredTotal).toBe(5_000);
+    expect(before.payoutTotal).toBe(10_500);
+    expect(before.workerCount).toBe(2);
+
+    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.lines).toHaveLength(before.workerCount);
+    expect(
+      payouts[0]!.lines.reduce((sum, line) => sum + line.amount, 0),
+    ).toBe(before.payoutTotal);
+    const after = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    expect(after.rows[0]!.total).toBe(before.payoutTotal);
   });
 
   it("zh-CN：上次打款占位随语言（仍为「—」）", async () => {
@@ -674,7 +718,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     });
   });
 
-  it("没有待打款余额：409 nothingToPay，不写库（core 会写空批次，挡在 action）", async () => {
+  it("没有待打款余额：409 nothingToPay，不写库（core 在打款锁内判空，不写批次）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await createOperator(
       "operator-1",
@@ -725,6 +769,35 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
       spy.mockRestore();
       errorSpy.mockRestore();
     }
+  });
+
+  it("并发两次 POST：一次 200、一次 409 nothingToPay，payouts 只多 1 行（#375 阻断项）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+
+    const results = (await Promise.all([
+      operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      operatorPayouts.action(actionArgs({ Cookie: cookie })),
+    ])) as Array<{ data: { error?: string } | null; init?: ResponseInit }>;
+
+    const statuses = results.map((r) => r.init?.status ?? 200).sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(
+      results.find((r) => r.init?.status === 409)!.data!.error,
+    ).toBe("nothingToPay");
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.lines.map((l) => l.amount)).toEqual([10_000]);
+    // 只多一条 Payout 账（无 Recovery）
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(
+      ledgerBefore + 1,
+    );
   });
 
   it("finance Operator：执行打款成功，payouts 多一行、PAYABLE 清零", async () => {

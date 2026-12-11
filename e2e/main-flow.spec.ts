@@ -1156,14 +1156,16 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await expect(page.getByText("Payouts not available yet")).toBeVisible();
 
-    // 直接 POST（与 UI 提交同形，带同源 Origin）：503，payouts 不写。
+    // 直接 POST（与 UI 提交同形，带同源 Origin）：503，payouts 与账本都不写。
     const payoutsBefore = await repo.listPayouts();
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
     const origin = new URL(page.url()).origin;
     const response = await page.request.post("/operator/payouts", {
       headers: { Origin: origin },
     });
     expect(response.status()).toBe(503);
     expect(await repo.listPayouts()).toEqual(payoutsBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});

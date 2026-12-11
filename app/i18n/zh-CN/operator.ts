@@ -88,22 +88,25 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.column.total": "总金额",
   "operator.payouts.empty": "还没有打款记录",
   "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
-  // 执行打款（#375）：按钮、二次确认弹窗（Worker 数、应付总额）与
-  // action 错误提示。确认按钮显示 PAYABLE 应付总额（本票决定 1A）：
-  // 有 Recovery 时实际转出金额会更小。
+  // 执行打款（#375）：按钮、二次确认弹窗与 action 错误提示。弹窗和确认
+  // 按钮显示实付金额（扣除 Recovery 后，等于批次合计，#375 人工决定 2）；
+  // 有扣回时弹窗另列应付与扣回。
   "operator.payouts.run": "执行打款",
   "operator.payouts.runLoading": "打款中…",
   "operator.payouts.nothingToPay": "还没有待打款余额。",
   "operator.payouts.confirm.title": "确认打款",
   "operator.payouts.confirm.workers": "打款 Worker：",
-  "operator.payouts.confirm.payPrefix": "打款总额：",
+  "operator.payouts.confirm.payableTotal": "应付总额：",
+  "operator.payouts.confirm.recoveredTotal": "扣回 Recovery：",
+  "operator.payouts.confirm.payPrefix": "实付总额：",
   "operator.payouts.confirm.buttonPrefix": "确认打款 ",
   "operator.payouts.paymentsUnavailable.title": "打款暂未开放",
   "operator.payouts.paymentsUnavailable.body":
     "支付网关尚未接入，暂不能执行打款。",
   "operator.payouts.error.paymentsUnavailable":
     "支付网关不可用，本次打款未执行。",
-  "operator.payouts.error.nothingToPay": "当前没有待打款余额。",
+  "operator.payouts.error.nothingToPay":
+    "当前没有待打款余额，可能已有人完成了本次打款，请刷新查看最新批次。",
   "operator.payouts.error.payoutFailed": "打款失败，请查看日志后重试。",
 };
 

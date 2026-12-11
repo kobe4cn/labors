@@ -14,7 +14,11 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
-import { createMarketplace, type Marketplace } from "../core/marketplace";
+import {
+  createMarketplace,
+  NothingToPayError,
+  type Marketplace,
+} from "../core/marketplace";
 import { createOrganizations } from "../core/organization";
 import type { User, UserRole } from "../core/ports";
 import {
@@ -395,7 +399,7 @@ describe("命令门面的角色收口", () => {
     );
   });
 
-  it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调，Payout 记录的操作者是会话用户", async () => {
+  it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {
     const { marketplace } = setup();
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
@@ -403,9 +407,11 @@ describe("命令门面的角色收口", () => {
     );
 
     await expect(financeOperator.advanceToNow()).resolves.toBeUndefined();
-    const payout = await financeOperator.runPayout();
-    expect(payout.operatorId).toBe("operator-1");
-    await expect(financeOperator.listPayouts()).resolves.toHaveLength(1);
+    // 空账本：runPayout 能进 core（不是 403），core 因没有应付拒绝、不落批次
+    await expect(financeOperator.runPayout()).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+    await expect(financeOperator.listPayouts()).resolves.toHaveLength(0);
     await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
   });
 

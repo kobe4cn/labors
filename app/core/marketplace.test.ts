@@ -22,8 +22,10 @@ import type { Marketplace } from "./marketplace";
 import {
   CATEGORY_ID,
   createMarketplace,
+  NothingToPayError,
   PublishJobRejectedError,
 } from "./marketplace";
+import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import type {
   Category,
@@ -3357,15 +3359,48 @@ describe("advanceToNow / runPayout", () => {
     expect(accountBalances.get("PAIDOUT:w1")).toBe(22_000);
   });
 
-  it("没有应付时 runPayout 也记一条空 Payout，不调网关", async () => {
+  it("没有应付时 runPayout 抛 NothingToPayError：不写批次、不记账、不调网关（#375）", async () => {
     const { marketplace, payments } = await setup();
+
+    await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+
+    expect(payments.payouts).toEqual([]);
+    expect(await marketplace.listPayouts()).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+  });
+
+  it("打完一次后再 runPayout：抛 NothingToPayError，批次与账本条数不变（#375）", async () => {
+    const { marketplace } = await setup();
+    await acceptedJob(marketplace, "r1", "w1");
+    await marketplace.runPayout("op-1");
+    const ledgerCount = (await marketplace.getLedger()).length;
+
+    await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+
+    expect(await marketplace.listPayouts()).toHaveLength(1);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerCount);
+  });
+
+  it("有 Recovery 时 planPayout 的实付合计与 Worker 数 = runPayout 写出的批次合计与行数（#375 人工决定 2）", async () => {
+    const { marketplace, repo } = await setup();
+    await acceptedJob(marketplace, "r1", "w1");
+    await acceptedJob(marketplace, "r2", "w2");
+    await oweRecovery(repo, "w1", 8_000);
+    const plan = planPayout(await marketplace.getLedger());
 
     const payout = await marketplace.runPayout("op-1");
 
-    expect(payout.lines).toEqual([]);
-    expect(payout.operatorId).toBe("op-1");
-    expect(payments.payouts).toEqual([]);
-    expect(await marketplace.listPayouts()).toHaveLength(1);
+    expect(plan.recoveredTotal).toBe(5_000);
+    expect(plan.payableTotal).toBe(20_000);
+    expect(plan.payoutTotal).toBe(
+      payout.lines.reduce((sum, line) => sum + line.amount, 0),
+    );
+    expect(plan.payoutTotal).toBe(15_000);
+    expect(plan.lines).toHaveLength(payout.lines.length);
   });
 
   it("operatorId 为空时抛错，不保存 Payout", async () => {
@@ -3409,23 +3444,26 @@ describe("advanceToNow / runPayout", () => {
     expect(await marketplace.listPayouts()).toEqual([]);
   });
 
-  it("并发 runPayout（Promise.all）串行执行：只转一次账，另一次是空 Payout", async () => {
+  it("并发 runPayout（Promise.allSettled）串行执行：只转一次账、只多 1 条批次，另一次抛 NothingToPayError（#375）", async () => {
     const { marketplace, payments } = await setup();
     await acceptedJob(marketplace, "r1", "w1");
 
-    await Promise.all([
+    const results = await Promise.allSettled([
       marketplace.runPayout("op-1"),
       marketplace.runPayout("op-2"),
     ]);
 
     expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
+    // 一次成功、一次没有应付；不依赖哪次先拿到锁
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+      NothingToPayError,
+    );
     const payouts = await marketplace.listPayouts();
-    expect(payouts).toHaveLength(2);
-    // 一次拿到全部应付，另一次为空；不依赖哪次先返回
-    expect(payouts.map((p) => p.lines.map((l) => l.amount)).sort()).toEqual([
-      [],
-      [10_000],
-    ]);
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0].lines.map((l) => l.amount)).toEqual([10_000]);
     expect(balances(await marketplace.getLedger()).get("PAYABLE:w1")).toBe(0);
   });
 });
