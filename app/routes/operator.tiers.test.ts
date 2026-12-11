@@ -326,19 +326,28 @@ describe("/operator/tiers action：权限门禁", () => {
   });
 
   // 单页路由的 .data 请求与页面请求走同一个 action，门禁不能只挡页面。
-  it.each([
-    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
-    [
-      "Requester",
-      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
-    ],
-  ])("%s 用 .data 请求：403，不写库", async (_label, login) => {
+  it.each(
+    (
+      [
+        [
+          "Worker",
+          () => createUserAndLogin("worker-1", "+64210000002", "worker"),
+        ],
+        [
+          "Requester",
+          () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+        ],
+      ] as const
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, login] as const),
+    ),
+  )("%s 请求 %s：403，不写库", async (_label, url, login) => {
     const { route } = await loadRoute();
     const cookie = await login();
 
     await withoutTierWrite(async () => {
       const caught = await catchThrown(() =>
-        route.action(actionArgs(defaultForm(), { Cookie: cookie }, { url: DATA_URL })),
+        route.action(actionArgs(defaultForm(), { Cookie: cookie }, { url })),
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     });
