@@ -59,7 +59,7 @@ async function seedAcceptedAssignment(
   await workerRouteState.repo!.updateJob({ ...job, title });
   const grabbed = await marketplace.grab("worker-1", job.id);
   const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhoto: PHOTO,
+    beforePhotos: [PHOTO],
   });
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-1",

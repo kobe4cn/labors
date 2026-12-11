@@ -117,7 +117,7 @@ async function seedEvidenceSubmitted(marketplace: Marketplace) {
   const job = await seedOpenJob(workerRouteState.repo!);
   const grabbed = await marketplace.grab("worker-1", job.id);
   await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhoto: new Uint8Array([1]),
+    beforePhotos: [new Uint8Array([1])],
     location: CHECK_IN_LOCATION,
   });
   const assignment = await marketplace.submitCompletionEvidence(
@@ -332,10 +332,10 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
 
     expect(result.acceptance).not.toBeNull();
     const acceptance = result.acceptance!;
-    // Check-in 照片两列合并（#407）：checkIn 只写旧列时就是那 1 张。
-    expect(acceptance.beforePhotoSrcs).toEqual([
-      `/photos/${assignment.beforePhotoRef}`,
-    ]);
+    // checkIn 现在只写新列（#408），1 张就是新列那 1 张。
+    expect(acceptance.beforePhotoSrcs).toEqual(
+      assignment.beforePhotoRefs!.map((ref) => `/photos/${ref}`),
+    );
     // 定位要过 JSON 序列化：capturedAt 是 ISO 字符串，不是 Date。
     expect(acceptance.checkInLocation).toEqual({
       ...CHECK_IN_LOCATION,
@@ -354,16 +354,20 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
 
   it("Check-in 照片合并读取（#407）：新列 2 张时 beforePhotoSrcs 有 2 项", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
-    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
-    // 写入命令在后续票接入，先直接写新列、清掉旧列（#20 决定 3-B）。
-    await workerRouteState.repo!.transitionAssignment(
-      {
-        ...assignment,
-        beforePhotoRef: undefined,
-        beforePhotoRefs: ["before-multi-1", "before-multi-2"],
-      },
-      { status: "evidenceSubmitted", rejections: assignment.rejections.length, variations: 0, variationPending: false },
-    );
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // checkIn 命令现在直接写新列（#408）：一次交 2 张（种子里
+    // seedEvidenceSubmitted 只交 1 张，这里内联种 2 张）。
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1]), new Uint8Array([2])],
+      location: CHECK_IN_LOCATION,
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: [new Uint8Array([3]), new Uint8Array([4])],
+      note: { text: "All done.", lang: "en" },
+      location: EVIDENCE_LOCATION,
+    });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const result = (await requesterJobDetail.loader(
@@ -371,10 +375,9 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     )) as { acceptance: AcceptanceData | null };
 
     expect(result.acceptance).not.toBeNull();
-    expect(result.acceptance!.beforePhotoSrcs).toEqual([
-      "/photos/before-multi-1",
-      "/photos/before-multi-2",
-    ]);
+    expect(result.acceptance!.beforePhotoSrcs).toEqual(
+      checkedIn.beforePhotoRefs!.map((ref) => `/photos/${ref}`),
+    );
   });
 
   it("带已批准 Variation 时 payableCents 计入（Job 价格 + 已批准金额）", async () => {

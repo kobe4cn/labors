@@ -95,7 +95,7 @@ async function acceptedAssignment() {
   await ctx.chat.send(worker, ctx.assignment.id, "明天几点到？");
   await ctx.chat.send(requester, ctx.assignment.id, "9 点");
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-    beforePhoto: "before-photo-bytes",
+    beforePhotos: ["before-photo-bytes"],
   });
   await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
     photos: ["after-photo-bytes-1", "after-photo-bytes-2"],

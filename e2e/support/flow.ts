@@ -94,7 +94,7 @@ export function checkIn(
   assignmentId: string,
 ): Promise<Assignment> {
   return marketplace().checkIn(workerId, assignmentId, {
-    beforePhoto: PLACEHOLDER_PNG,
+    beforePhotos: [PLACEHOLDER_PNG],
   });
 }
 
