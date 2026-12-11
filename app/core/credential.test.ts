@@ -121,6 +121,34 @@ describe("isCredentialValid / isExpiryReminderDue（#14 原验收标准 2）", (
     expect(isExpiryReminderDue(credential, after)).toBe(false);
   });
 
+  it("FakeClock 推进：第 31 天有效不提醒 → 第 30 天有效且提醒 → 到期前 1ms 有效且提醒 → 到期那一刻失效不提醒（expired）", () => {
+    const expiresAt = new Date(NOW.getTime() + 31 * DAY_MS);
+    const credential = verifiedCredential(expiresAt);
+    const clock = new FakeClock(NOW);
+
+    // 到期前第 31 天：有效、不提醒
+    expect(isExpiryReminderDue(credential, clock.now())).toBe(false);
+    expect(isCredentialValid(credential, clock.now())).toBe(true);
+
+    // 推进 1 天到到期前第 30 天：开始提醒、仍有效
+    clock.advance(DAY_MS);
+    expect(isExpiryReminderDue(credential, clock.now())).toBe(true);
+    expect(isCredentialValid(credential, clock.now())).toBe(true);
+
+    // 推进到 expiresAt - 1ms：仍提醒、仍有效
+    clock.advance(expiresAt.getTime() - 1 - clock.now().getTime());
+    expect(clock.now().getTime()).toBe(expiresAt.getTime() - 1);
+    expect(isExpiryReminderDue(credential, clock.now())).toBe(true);
+    expect(isCredentialValid(credential, clock.now())).toBe(true);
+
+    // 再推进 1ms 到到期那一刻：失效、不再提醒、状态为 expired
+    clock.advance(1);
+    expect(clock.now().getTime()).toBe(expiresAt.getTime());
+    expect(isCredentialValid(credential, clock.now())).toBe(false);
+    expect(isExpiryReminderDue(credential, clock.now())).toBe(false);
+    expect(credentialState(credential, clock.now())).toBe("expired");
+  });
+
   it("verified 但缺 expiresAt（脏行）：按失效兜底", () => {
     const dirty: WorkerCredential = {
       ...verifiedCredential(new Date(NOW.getTime() + 90 * DAY_MS)),
