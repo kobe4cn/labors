@@ -1,6 +1,6 @@
 // 服务端 Marketplace 组装（#168）：页面 action 统一从这里拿 Marketplace。
 // 依赖全部来自注入的 ports（ADR 0005）：时钟读系统时间、Repository 与照片
-// 存储用各自的服务端单例、通知 / 翻译 / 短信用 fake（真实渠道未接），
+// 存储用各自的服务端单例、通知 / 短信用 fake（真实渠道未接），
 // Service Fee 按 Job 的 Category 快照费率算。#356：Warranty Claim 的
 // Postgres store 与 5 个工作日超时规则也在这里接线；#423：Dispute 的
 // Postgres store 与 Disputes 门面同样在这里接线（命令层在 #424）；#393：
@@ -15,7 +15,7 @@ import { getServerPool, getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { PaymentGateway } from "./ports";
-import { FakeNotifier, FakePaymentGateway, FakeTranslator } from "./fakes";
+import { FakeNotifier, FakePaymentGateway } from "./fakes";
 import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import { jobExpiryRule } from "./job-expiry";
 import { createMarketplace, type Marketplace } from "./marketplace";
@@ -82,7 +82,6 @@ export function getServerMarketplace(): Marketplace {
     repo: getServerRepository(),
     payments: serverPaymentGateway(),
     notifier: new FakeNotifier(),
-    translator: new FakeTranslator(),
     sms: new ConsoleSmsSender(),
     photos: getServerPhotoStore(),
     // #355 的 5 个工作日超时规则注入生产（#356）、#333 的 Recovery 90 天
