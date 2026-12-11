@@ -151,8 +151,13 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     // 照片 2 张，各出现一次。
     expect(html.match(/src="\/photos\/before-[12]"/g)).toHaveLength(2);
     expect(html.match(/src="\/photos\/evidence-[12]"/g)).toHaveLength(2);
-    // 两栏并排：照片区外层容器带 sm:grid-cols-2（#407）。
-    expect(html).toContain("sm:grid-cols-2");
+    // 两栏并排（#407）：外层容器是 grid gap-4 sm:grid-cols-2，里面先后是
+    // 「开工前」「完工后」两个 section，各带 <h3> 标题。
+    expect(html).toMatch(
+      /<div class="grid gap-4 sm:grid-cols-2"><section><h3[^>]*>Before start<\/h3>(?:(?!<\/section>)[\s\S])*<\/section><section><h3[^>]*>After completion<\/h3>(?:(?!<\/section>)[\s\S])*<\/section><\/div>/,
+    );
+    // 栏内单列：sm:grid-cols-2 只出现在外层一次，栏内不再叠一层两列。
+    expect(html.match(/sm:grid-cols-2/g)).toHaveLength(1);
     // 没有定位的照片对 Requester 显示「未提供定位」（#49 决定 4），
     // 四张照片各一条水印。
     expect(html.match(/Location not provided/g)).toHaveLength(4);
