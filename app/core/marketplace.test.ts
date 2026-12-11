@@ -4579,6 +4579,10 @@ describe("advanceToNow / runPayout", () => {
     const { marketplace } = await setup({
       payments: {
         charge: (requesterId, amount) => underlying.charge(requesterId, amount),
+        // 其余方法照旧走 underlying（本用例只关心 payout 中途失败）
+        createPaymentIntent: (input) => underlying.createPaymentIntent(input),
+        getPaymentIntent: (id) => underlying.getPaymentIntent(id),
+        refund: (input) => underlying.refund(input),
         payout: (workerId, amount) => {
           payoutCalls += 1;
           if (payoutCalls === 2) {
