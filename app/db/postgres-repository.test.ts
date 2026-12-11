@@ -14,7 +14,7 @@ import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { PRESET_CATEGORIES } from "../core/category";
 import { createOtpService } from "../auth/otp-service";
-import type { NewLedgerEntry } from "../core/ledger";
+import { balances, type NewLedgerEntry } from "../core/ledger";
 import {
   FakeClock,
   FakeNotifier,
@@ -2134,6 +2134,120 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       first.jobId,
     );
     expect(payoutTotal).toBe(6_000);
+  });
+
+  it("端到端（#459）：指派 → 新 Worker 提交 → Requester 确认关闭 Claim，返修费两条账，整条流程账本平衡", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    // 被指派的另一名 Worker 要是真实存在的账号（core 用 getUser 校验角色）
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "80.00");
+    // 指派不记账：确认前账本只有发布 / 验收的条目
+    const entriesBefore = await repo.listLedgerEntries();
+    const before = balances(entriesBefore);
+    expect([...before.values()].reduce((a, b) => a + b, 0)).toBe(0);
+
+    // 提交也不记账（费用在确认后才入账，#332 决定 3A）
+    await claims.submitAssignedRepair("worker-repair", raised.id);
+    expect(await repo.listLedgerEntries()).toHaveLength(entriesBefore.length);
+    clock.advance(60_000);
+    const closed = await claims.confirm("r1", raised.id);
+
+    expect(closed.status).toBe("closed");
+    expect(closed.closedAt).toEqual(clock.now());
+    expect(await store.getRepairByClaim(raised.id)).toMatchObject({
+      status: "completed",
+      completedAt: clock.now(),
+    });
+
+    // 整条流程账本平衡（验收 3）：总和 0、GUARANTEE 一出一进净 0、
+    // 新 Worker 的 PAYABLE 等于返修费、原 Worker 的 RECOVERY 为负的返修费
+    const after = balances(await repo.listLedgerEntries());
+    expect([...after.values()].reduce((a, b) => a + b, 0)).toBe(0);
+    expect(after.get("GUARANTEE")).toBe(before.get("GUARANTEE") ?? 0);
+    expect(after.get("PAYABLE:worker-repair")).toBe(
+      (before.get("PAYABLE:worker-repair") ?? 0) + 8_000,
+    );
+    expect(after.get("RECOVERY:w1")).toBe(
+      (before.get("RECOVERY:w1") ?? 0) - 8_000,
+    );
+  });
+
+  it("端到端 + 并发（#459）：reassigned 且已提交的 Claim 两个连接同时确认，恰好一个成功，账本只多两条", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "80.00");
+    await claims.submitAssignedRepair("worker-repair", raised.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    // completeRepair 与 assignRepair / guarantee 一样先无条件锁 Assignment
+    // 行：两个确认在同一把锁上排队，后到的读不到 reassigned，按状态错误
+    // 拒。先预热 poolB（同 #421：冷连接的握手延迟能让 race 不发生）。
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      await poolB.query("select 1");
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const claimsB = createWarrantyClaims({
+        clock,
+        repo: new PostgresRepository(poolB),
+        store: storeB,
+      });
+      const results = await Promise.allSettled([
+        claims.confirm("r1", raised.id),
+        claimsB.confirm("r1", raised.id),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const failure = rejected[0];
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(WarrantyClaimStateError);
+    } finally {
+      await poolB.end();
+    }
+
+    // 只有一次确认的账（PAYABLE + Recovery 两条），Claim 关闭、返修单完成
+    expect((await store.get(raised.id))?.status).toBe("closed");
+    expect((await store.getRepairByClaim(raised.id))?.status).toBe("completed");
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const [paid, recovery] = entries.slice(-2);
+    expect(paid).toMatchObject({
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-repair",
+      amount: 8_000,
+      jobId: raised.jobId,
+    });
+    expect(recovery).toMatchObject({
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: raised.jobId,
+    });
   });
 
   it("端到端 + 并发（#458）：同一 Assignment 两张 Claim，一个连接指派返修、另一个连接 Guarantee 退款各 60.00，累计上限只放一个过（占用互相串行）", async () => {

@@ -74,8 +74,7 @@ export type WarrantyRepairStatus = "assigned" | "submitted" | "completed";
  * 返修单（#458，#332 决定 4A）：财务 Operator 对 refused / timedOut 的
  * Claim 另派一名 Worker 返修的记录。jobId 存 claim.jobId（额度按 Job
  * 汇总）；fee 指派时只占用 Guarantee 累计额度、不记账，Requester 确认
- * 后才入账（4b）。本票只落 assigned，submitted / completed 的流转在
- * 后续票。
+ * 后才入账（4b：指派 → 新 Worker 提交 → Requester 确认，#459）。
  */
 export interface WarrantyRepair {
   id: string;
@@ -575,7 +574,7 @@ export interface GuaranteeCap {
   limit: Cents;
 }
 
-/** 返修单「进行中」的状态：返修费还占着额度（本票只会出现 assigned）。 */
+/** 返修单「进行中」的状态：返修费还占着额度（确认完成才转为出资）。 */
 export const ACTIVE_WARRANTY_REPAIR_STATUSES: readonly WarrantyRepairStatus[] =
   ["assigned", "submitted"];
 
@@ -740,7 +739,11 @@ export interface WarrantyClaims {
     workerId: string,
     claimId: string,
   ): Promise<WarrantyRepair>;
-  /** Requester 确认返修完成：repairSubmitted → closed。 */
+  /**
+   * Requester 确认返修完成：repairSubmitted → closed；reassigned（另派
+   * 返修，#459）且返修单已 submitted 时确认关闭 Claim、返修单变
+   * completed 并在同一事务里记返修费两条账（见 confirmAssignedRepair）。
+   */
   confirm(requesterId: string, claimId: string): Promise<WarrantyClaim>;
   /**
    * Operator（财务，ADR 0006）对 refused / timedOut 的 Claim 用 Guarantee
@@ -801,6 +804,58 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       throw new WarrantyClaimStateError(
         claim.id,
         `no longer in ${expected.join(" / ")} (concurrently advanced)`,
+      );
+    }
+    return next;
+  }
+
+  /**
+   * Requester 确认另派返修（#459，#332 决定 3A）：Claim reassigned →
+   * closed、返修单 submitted → completed，同一事务里记两条账——平台
+   * Guarantee 出资付新 Worker 返修费（GUARANTEE → PAYABLE:<新workerId>，
+   * 与 #331 同一 Guarantee 科目），原 Worker 产生等额 Recovery
+   *（RECOVERY:<原workerId> → GUARANTEE，ADR 0004 边界 3：不从原 Worker
+   * 的 PAYABLE 预扣）。GUARANTEE 一出一进净 0。closedAt 写确认时刻
+   *（decided：状态变 closed 时 closedAt 表示这次关闭，超时时刻不保留）。
+   */
+  async function confirmAssignedRepair(claim: WarrantyClaim): Promise<WarrantyClaim> {
+    const repair = await store.getRepairByClaim(claim.id);
+    if (repair === undefined || repair.status !== "submitted") {
+      throw new WarrantyClaimStateError(
+        claim.id,
+        repair === undefined
+          ? "has no repair assigned"
+          : `repair in status ${repair.status}`,
+      );
+    }
+    const at = clock.now();
+    const entries: NewLedgerEntry[] = [
+      {
+        at,
+        from: "GUARANTEE",
+        to: `PAYABLE:${repair.workerId}`,
+        amount: repair.fee,
+        jobId: claim.jobId,
+        memo: `Repair fee payout for warranty claim ${claim.id} to worker ${repair.workerId}`,
+      },
+      {
+        at,
+        from: `RECOVERY:${claim.workerId}`,
+        to: "GUARANTEE",
+        amount: repair.fee,
+        jobId: claim.jobId,
+        memo: `Recovery for reassigned repair on warranty claim ${claim.id}`,
+      },
+    ];
+    const next = await store.completeRepair(
+      claim.id,
+      { status: "closed", closedAt: at },
+      entries,
+    );
+    if (next === undefined) {
+      throw new WarrantyClaimStateError(
+        claim.id,
+        "no longer reassigned with a submitted repair (concurrently confirmed)",
       );
     }
     return next;
@@ -912,6 +967,10 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
 
     async confirm(requesterId, claimId) {
       const claim = await requireClaim(claimId, requesterId, "requester");
+      if (claim.status === "reassigned") {
+        // 另派返修的确认（#459，4b）：返修单必须已 submitted，Claim 才能关
+        return confirmAssignedRepair(claim);
+      }
       if (claim.status !== "repairSubmitted") {
         throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
       }

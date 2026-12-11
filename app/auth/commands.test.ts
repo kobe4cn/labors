@@ -30,6 +30,7 @@ import type { Job, User, UserRole } from "../core/ports";
 import {
   createWarrantyClaims,
   InMemoryWarrantyClaimStore,
+  WarrantyClaimAccessError,
 } from "../core/warranty-claim";
 import { saveWorkerProfileFixture } from "../test/worker-routes";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
@@ -263,6 +264,11 @@ const FORBIDDEN_CELLS: Array<{
     command: "submitWarrantyRepair",
     roles: ["requester", "operator"],
     call: (c) => c.submitWarrantyRepair("claim-1"),
+  },
+  {
+    command: "submitAssignedWarrantyRepair",
+    roles: ["requester", "operator"],
+    call: (c) => c.submitAssignedWarrantyRepair("claim-1"),
   },
   {
     command: "guaranteeWarrantyClaim",
@@ -1063,6 +1069,92 @@ describe("Warranty Claim 命令（#356）", () => {
     });
     // 指派只占用 Guarantee 累计额度、不记账（#332 决定 4A）
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("被指派的新 Worker 提交另派返修、Requester 确认后关闭 Claim（#459）：返修费两条账，操作者取自会话用户", async () => {
+    const { repo, marketplace, warrantyStore, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const financeOperator = commandsFor(
+      { ...USERS.operator, id: "operator-1", operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000099",
+      role: "worker",
+    });
+    await financeOperator.assignWarrantyRepair(
+      raised.id,
+      "worker-2",
+      "80.00",
+    );
+    const assignee = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    // 只有返修单上的新 Worker 能提交；原 Worker 调走 core 的 AccessError
+    //（不是 403：Assignment / Claim 级当事人判断在 core）
+    await expect(
+      worker.submitAssignedWarrantyRepair(raised.id),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+    const submitted = await assignee.submitAssignedWarrantyRepair(raised.id);
+
+    expect(submitted).toMatchObject({
+      claimId: raised.id,
+      workerId: "worker-2",
+      status: "submitted",
+      submittedAt: NOW,
+    });
+    // 提交不记账：费用在 Requester 确认后才入账（#332 决定 3A）
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect((await warrantyStore.get(raised.id))?.status).toBe("reassigned");
+
+    const closed = await requester.confirmWarrantyRepair(raised.id);
+
+    expect(closed.status).toBe("closed");
+    expect(closed.closedAt).toEqual(NOW);
+    expect(await warrantyStore.getRepairByClaim(raised.id)).toMatchObject({
+      status: "completed",
+      completedAt: NOW,
+    });
+    // 确认时同一事务两条账：平台出资付新 Worker、原 Worker 等额 Recovery
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    expect(entries.at(-2)).toMatchObject({
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-2",
+      amount: 8_000,
+      jobId: assignment.jobId,
+    });
+    expect(entries.at(-1)).toMatchObject({
+      from: "RECOVERY:worker-1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: assignment.jobId,
+    });
   });
 
   it("非当事人的同角色用户走 Core 抛错（Assignment / Claim 级权限），不是 403", async () => {
