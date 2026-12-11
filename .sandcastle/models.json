@@ -19,13 +19,13 @@
         "API_TIMEOUT_MS": "3000000",
         "SANDCASTLE_NO_IMAGES": "1"
       },
-      "limitPattern": "使用上限|Usage limit reached|\"code\":\\s*\"?13(08|10)\\b",
+      "limitPattern": "使用上限|Usage limit reached|\"code\":\\s*\"?13(08|10)\\b|\\[13(08|10)\\]|unrecognized_model",
       "resetTimeZone": "Asia/Shanghai"
     }
   },
   "phases": {
     "prep": ["opus"],
-    "implement": ["glm"],
+    "implement": ["glm", "opus"],
     "review": ["opus"],
     "revise": ["opus"],
     "fix": ["opus"],
