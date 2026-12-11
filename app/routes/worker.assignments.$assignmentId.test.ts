@@ -285,7 +285,7 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
         beforePhotoRef: undefined,
         beforePhotoRefs: ["before-multi-1", "before-multi-2"],
       },
-      { status: "checkedIn", rejections: 0 },
+      { status: "checkedIn", rejections: 0, variations: 0, variationPending: false },
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
