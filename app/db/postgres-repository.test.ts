@@ -721,9 +721,13 @@ describePg("PostgresChatStore", () => {
     expect(
       (await chat.list(requester, claimed.id)).map((m) => m.id),
     ).toEqual([first.id, second.id]);
-    expect(notifier.notifications.map((n) => n.userId)).toEqual([
+    expect(notifier.items.map((n) => n.userId)).toEqual([
       "requester-1",
       "worker-1",
+    ]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "chatMessage", assignmentId: claimed.id },
+      { kind: "chatMessage", assignmentId: claimed.id },
     ]);
 
     // NUL 在 core 层挡掉，不会以 500 的形式撞上 PostgreSQL

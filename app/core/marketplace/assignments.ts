@@ -152,9 +152,16 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
-      // Organization 名下 Job 通知 Member 而不是 orgId（#187）
+      // Organization 名下 Job 通知 Member 而不是 orgId（#187）。通知
+      // 写入失败不影响 Grab 结果：每个收件人单独兜住，只记一条日志，
+      // 一个失败不挡后面的收件人（#536，决定见 #468 的评论）。
       for (const userId of await recipientsFor(ctx, assignment.requesterId, jobId)) {
-        notifier.notify(userId, `worker ${workerId} grabbed job ${jobId}`);
+        try {
+          await notifier.publish(userId, { kind: "jobGrabbed", jobId });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(`notification jobGrabbed ${jobId}: ${errorName}`);
+        }
       }
       return assignment;
     },
@@ -324,16 +331,26 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         );
       }
       // 提交（含 Rework 重交）落地后通知 Requester（#104 验收标准①）；
-      // Organization 名下 Job 发给 Member 而不是 orgId（#187）
+      // Organization 名下 Job 发给 Member 而不是 orgId（#187）。通知
+      // 写入失败不影响提交结果：每个收件人单独兜住，只记一条日志，
+      // 一个失败不挡后面的收件人（#536，决定见 #468 的评论）。
       for (const userId of await recipientsFor(
         ctx,
         current.requesterId,
         current.jobId,
       )) {
-        notifier.notify(
-          userId,
-          `worker ${workerId} submitted completion evidence for job ${current.jobId}`,
-        );
+        try {
+          await notifier.publish(userId, {
+            kind: "evidenceSubmitted",
+            jobId: current.jobId,
+            assignmentId,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification evidenceSubmitted ${assignmentId}: ${errorName}`,
+          );
+        }
       }
       return next;
     },

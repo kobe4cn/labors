@@ -161,16 +161,22 @@ export function createChat(deps: ChatDeps): Chat {
         body: { text, lang: sender.lang ?? "en" },
         sentAt: clock.now(),
       });
-      // 写库成功后才提醒；只提醒对方，不提醒发送者。
-      // 文案只带 Assignment 编号：正文可能含电话和地址，不进通知（#27）。
+      // 写库成功后才提醒；只提醒对方，不提醒发送者。事件只带 Assignment
+      // 编号：正文可能含电话和地址，不进通知（#27）。通知写入失败不
+      // 影响发送：只记一条日志（#536，决定见 #468 的评论）。
       const recipientId =
         sender.id === assignment.requesterId
           ? assignment.workerId
           : assignment.requesterId;
-      notifier.notify(
-        recipientId,
-        `new chat message on assignment ${assignmentId}`,
-      );
+      try {
+        await notifier.publish(recipientId, {
+          kind: "chatMessage",
+          assignmentId,
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`notification chatMessage ${assignmentId}: ${errorName}`);
+      }
       return message;
     },
 
