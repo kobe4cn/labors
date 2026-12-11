@@ -28,7 +28,9 @@ const STEP_LABEL_KEYS = [
  * 是当前步（accepted 没有——验收之后没有「下一步」，只剩等打款）。
  * checkedIn 与 rejected 都是前两步 done、第三步 current，差别只在
  * rejected 的凭证步不该带时间（见上）；evidenceSubmitted 与 disputed
- * 的差别也只在 disputed 的凭证可能根本没交过。
+ * 的差别也只在 disputed 的凭证可能根本没交过。withdrawn 是另一个终态
+ * （Check-in 后免责退出），同 accepted 一样没有 current；退出时刻只
+ * 记在最后一条 Variation 上（Assignment 本身没有字段），时间线不新增节点。
  */
 const STATUS_STEPS: Record<
   AssignmentStatus,
@@ -40,6 +42,7 @@ const STATUS_STEPS: Record<
   rejected: { done: 2, current: 2 },
   disputed: { done: 3, current: 3 },
   accepted: { done: 4 },
+  withdrawn: { done: 2 },
 };
 
 /** done 节点各步的发生时刻（缺字段时该步 done 但不带时间）。 */

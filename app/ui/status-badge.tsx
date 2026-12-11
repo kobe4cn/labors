@@ -14,15 +14,16 @@ import {
   type IconComponent,
 } from "./icons";
 
-// JobStatus 与 AssignmentStatus 的并集去重后正好 10 个：AssignmentStatus 的
-// grabbed、checkedIn、evidenceSubmitted、rejected、accepted、disputed，
-// JobStatus 的 open、expired，加 UI 层独有的 paidOut、cancelled。
+// JobStatus 与 AssignmentStatus 的并集去重后正好 11 个：AssignmentStatus 的
+// grabbed、checkedIn、evidenceSubmitted、rejected、accepted、disputed、
+// withdrawn，JobStatus 的 open、expired，加 UI 层独有的 paidOut、cancelled。
 export type BadgeStatus = JobStatus | AssignmentStatus | "paidOut" | "cancelled";
 
 type Tone = "info" | "warning" | "success" | "destructive";
 
 // MASTER.md 第 8 节：evidenceSubmitted 是 warning（等 Requester 验收），
-// cancelled / expired / rejected 同为 destructive / x-circle，disputed 是 destructive / alert-triangle。
+// cancelled / expired / rejected / withdrawn 同为 destructive / x-circle，
+// disputed 是 destructive / alert-triangle。
 const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   open: { tone: "info", Icon: CircleDot },
   grabbed: { tone: "info", Icon: Hand },
@@ -34,6 +35,7 @@ const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   expired: { tone: "destructive", Icon: XCircle },
   rejected: { tone: "destructive", Icon: XCircle },
   disputed: { tone: "destructive", Icon: AlertTriangle },
+  withdrawn: { tone: "destructive", Icon: XCircle },
 };
 
 // Tailwind 按字面量生成类，色调不能拼接，只能整串写在映射里。
