@@ -31,21 +31,27 @@ export function createAdvanceScheduler(opts: {
   let timer: ReturnType<typeof setInterval> | undefined;
   let inFlight: Promise<void> | undefined;
 
+  async function runRound(): Promise<void> {
+    try {
+      await opts.advance();
+    } catch (error) {
+      try {
+        log(`[advance] 定时推进失败：${formatErrorForLog(error)}`);
+      } catch {
+        // 日志通道自身抛错也不能让这轮变成 unhandled rejection 拖垮进程。
+      }
+    }
+  }
+
   function tick(): void {
     if (inFlight !== undefined) return;
-    inFlight = (async () => {
-      try {
-        await opts.advance();
-      } catch (error) {
-        try {
-          log(`[advance] 定时推进失败：${formatErrorForLog(error)}`);
-        } catch {
-          // 日志通道自身抛错也不能让这轮变成 unhandled rejection 拖垮进程。
-        }
-      } finally {
-        inFlight = undefined;
-      }
-    })();
+    // 清空 inFlight 必须晚于赋值：advance 同步抛错时 runRound 会同步跑完，
+    // 若在 runRound 内部 finally 清空，随后的赋值会把已结束的 promise 写回
+    // inFlight，调度器从此永久跳过。.finally 回调总在微任务里执行，晚于赋值。
+    // runRound 自身已兜住所有异常，.finally 返回的 promise 不会 reject。
+    inFlight = runRound().finally(() => {
+      inFlight = undefined;
+    });
   }
 
   return {

@@ -58,6 +58,27 @@ describe("createAdvanceScheduler", () => {
     expect(advance).toHaveBeenCalledTimes(2);
   });
 
+  it("advance 同步抛错也只记日志，下一轮照常执行", async () => {
+    vi.useFakeTimers();
+    let first = true;
+    const advance = vi.fn((): Promise<void> => {
+      if (first) {
+        first = false;
+        throw new Error("sync boom");
+      }
+      return Promise.resolve();
+    });
+    const log = vi.fn();
+    const scheduler = createAdvanceScheduler({ advance, intervalMs: 60000, log });
+
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(180000);
+
+    expect(advance).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]?.[0]).toContain("sync boom");
+  });
+
   it("reject 非 Error 值：日志只报类型，不含对象里的金额和手机号", async () => {
     vi.useFakeTimers();
     const advance = vi
