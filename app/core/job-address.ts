@@ -17,11 +17,18 @@ export interface JobAddress {
 /** C0 控制字符（U+0000–U+001F）和 DEL（U+007F）。 */
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
-/** 新西兰邮编：恰好 4 位 ASCII 数字（全角数字等近形字符一律拒绝）。 */
-const POSTCODE = /^[0-9]{4}$/;
+/**
+ * 新西兰邮编：恰好 4 位 ASCII 数字（全角数字等近形字符一律拒绝）。
+ * 发布表单（app/requester/publish-form.ts）的 postcode 判定用同一个正则，
+ * 保证表单层先挡下的与 core 接受的一致。
+ */
+export const POSTCODE = /^[0-9]{4}$/;
 
-/** 每个字段的最大长度（含）。 */
-const MAX_FIELD_LENGTH = 200;
+/**
+ * 每个字段的最大长度（含）。发布表单的 parseStrictText 用同一个上限，
+ * 两边的边界不会漂移。
+ */
+export const MAX_ADDRESS_FIELD_LENGTH = 200;
 
 const FIELDS = ["street", "suburb", "city", "postcode"] as const;
 
@@ -51,9 +58,9 @@ export function normalizeJobAddress(input: unknown): JobAddress {
     if (value === "") {
       throw new Error(`address.${field} must not be empty`);
     }
-    if (value.length > MAX_FIELD_LENGTH) {
+    if (value.length > MAX_ADDRESS_FIELD_LENGTH) {
       throw new Error(
-        `address.${field} must be at most ${MAX_FIELD_LENGTH} characters`,
+        `address.${field} must be at most ${MAX_ADDRESS_FIELD_LENGTH} characters`,
       );
     }
     if (CONTROL_CHARS.test(value)) {
