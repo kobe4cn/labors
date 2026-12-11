@@ -225,13 +225,87 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "E2E main flow job" }),
     ).toBeVisible();
-    // 这三个金额在详情页各只出现一次，strict 模式直接断言。
-    await expect(page.getByText("NZ$120.00")).toBeVisible();
-    await expect(page.getByText("NZ$6.30")).toBeVisible();
+    // Job price / Service Fee 的金额在改价/取消卡里还各出现一次（关闭的
+    // 原生 <dialog> 也一直在 DOM 里，#394）：限定在价格明细的行内断言，
+    // 行标签在 DOM 里先于确认框，用 .first() 取明细那行。
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$120.00");
+    await expect(
+      page.getByText("Service Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$6.30");
     // 价格明细行没有 role：从「Total due」文案向上找一行，断言同行金额。
     await expect(page.getByText("Total due").locator("..")).toContainText(
       "NZ$126.30",
     );
+  });
+
+  // Grab 前的改价与取消（#394）：另建一张独立的 Job，改价 + 取消都会
+  // 终结这张单，不能动主链路那张。e2e 跑生产构建、支付网关不可用，
+  // 加价入口按门禁直接禁用（生产里加价走不到，Browser check 用开发
+  // 服务补截图）。
+  test("详情页：open 时改价与取消（#394）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E reprice job");
+    await page.goto(`/requester/jobs/${job.id}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E reprice job" }),
+    ).toBeVisible();
+    // open 的单才显示「改价或取消」卡：改价表单与取消入口都在。
+    await expect(
+      page.getByRole("heading", { name: "Change price or cancel" }),
+    ).toBeVisible();
+    await expect(page.getByLabel("New job price")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Cancel job" }),
+    ).toBeVisible();
+
+    // 加价（高于原价 NZ$120）：网关不可用，提示加价未开放且提交禁用。
+    await page.getByLabel("New job price").fill("150");
+    await expect(
+      page.getByText("the price can't be increased"),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Update price" })).toBeDisabled();
+
+    // 降价到 NZ$110：提交后 Job price / Service Fee / Total due 都按新价
+    // 更新（fee = 5% + $0.30 = NZ$5.80）。「Job price」「Service Fee」在
+    // 取消确认框里也各出现一行，用 .first() 取价格明细里的那行。
+    await page.getByLabel("New job price").fill("110");
+    await page.getByRole("button", { name: "Update price" }).click();
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$110.00");
+    await expect(
+      page.getByText("Service Fee", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$5.80");
+    await expect(page.getByText("Total due").locator("..")).toContainText(
+      "NZ$115.80",
+    );
+
+    // 取消：先出二次确认框（正文写明退款两行金额），确认后徽章变
+    // Cancelled、退款金额显示出来、入口整块消失。
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByText("Cancelling will refund what you paid for this job:"),
+    ).toBeVisible();
+    await expect(dialog).toContainText("NZ$110.00");
+    await expect(dialog).toContainText("NZ$5.80");
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    // 等提交回合完成（退款卡只在 loader 重读到 cancelled 后出现），
+    // 再断言徽章；这里过早 goto 会打断还没发出的提交 POST。
+    await expect(page.getByText("Refunded", { exact: true })).toBeVisible();
+    await expectJobStatus(page, job.id, "Cancelled");
+    const refundCard = page
+      .getByText("Refunded", { exact: true })
+      .locator("..");
+    await expect(refundCard).toContainText("NZ$110.00");
+    await expect(refundCard).toContainText("NZ$5.80");
+    await expect(page.getByLabel("New job price")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Cancel job" }),
+    ).toHaveCount(0);
   });
 
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
