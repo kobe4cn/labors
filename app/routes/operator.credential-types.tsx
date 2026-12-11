@@ -8,6 +8,7 @@
 // duplicate-id（路由自己扩展错误码 duplicate，core 不含它），映射成
 // 400，不覆盖已有行。切换先 getCredentialType 再 saveCredentialType：
 // save 是 upsert，不先查的话伪造的 id 会建出新行。
+import { useEffect, useRef, useState } from "react";
 import {
   data,
   Form,
@@ -157,8 +158,23 @@ export default function OperatorCredentialTypesPage() {
   // 切换分支的提交（intent 键）：行内按钮转圈，新增表单不转。
   const submittingToggle = submitting && navigation.formData?.has("intent") === true;
 
-  // 400（errors + values）时回填用户输入；首次进入与切换成功后是空表单。
-  const filled: NewTypeValues = actionData?.values ?? EMPTY_VALUES;
+  // 新增表单是受控输入：草稿存在 state，400 时以 action 回传的原值为准
+  // （回填契约，见 action）。成功新增会 redirect 回本页、组件不卸载，
+  // 受控值若停在草稿上，输入框会留着旧 id、引导重复提交撞 duplicate，
+  // 所以提交成功（结束且没有 400 数据）后清空草稿。
+  const [draft, setDraft] = useState<NewTypeValues>(EMPTY_VALUES);
+  const filled: NewTypeValues = actionData?.values ?? draft;
+  const creating =
+    navigation.state !== "idle" &&
+    navigation.formMethod === "POST" &&
+    navigation.formData?.has("intent") !== true;
+  const wasCreatingRef = useRef(false);
+  useEffect(() => {
+    if (wasCreatingRef.current && !creating && !actionData) {
+      setDraft(EMPTY_VALUES);
+    }
+    wasCreatingRef.current = creating;
+  }, [creating, actionData]);
   const errors: NewTypeErrors = actionData?.errors ?? {};
   // id 与名称（core 的错误码）各走一套文案；duplicate 是路由自己扩展的。
   const errorForId = (): string | undefined => {
@@ -269,7 +285,10 @@ export default function OperatorCredentialTypesPage() {
                   // id 只作文本渲染与引用键，字符校验在
                   // validateCredentialTypeInput（见模块头注释）。
                   autoComplete="off"
-                  defaultValue={filled.id}
+                  value={filled.id}
+                  onChange={(event) =>
+                    setDraft({ ...draft, id: event.currentTarget.value })
+                  }
                 />
               )}
             </Field>
@@ -282,7 +301,10 @@ export default function OperatorCredentialTypesPage() {
                 <Input
                   {...control}
                   name="nameEn"
-                  defaultValue={filled.nameEn}
+                  value={filled.nameEn}
+                  onChange={(event) =>
+                    setDraft({ ...draft, nameEn: event.currentTarget.value })
+                  }
                 />
               )}
             </Field>
@@ -295,7 +317,10 @@ export default function OperatorCredentialTypesPage() {
                 <Input
                   {...control}
                   name="nameZh"
-                  defaultValue={filled.nameZh}
+                  value={filled.nameZh}
+                  onChange={(event) =>
+                    setDraft({ ...draft, nameZh: event.currentTarget.value })
+                  }
                 />
               )}
             </Field>

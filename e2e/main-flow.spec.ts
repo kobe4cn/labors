@@ -1041,7 +1041,8 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
 
     // 2. 新增：id 带唯一后缀，两种语言名称都填，提交后新行启用且排最后
-    //    （sortOrder = max + 1）。
+    //    （sortOrder = max + 1）；成功后表单清空（组件停在草稿上的话会
+    //    留着旧 id 引导重复提交）。
     await operator.getByLabel("Key (id)").fill(typeId);
     await operator.getByLabel("Name (English)").fill(nameEn);
     await operator.getByLabel("Name (简体中文)").fill(nameZh);
@@ -1052,6 +1053,9 @@ test.describe.serial("主链路", () => {
     await expect(
       operator.getByRole("table").getByRole("row").last(),
     ).toContainText(typeId);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (English)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (简体中文)")).toHaveValue("");
 
     // 3. 停用 → Inactive；刷新后仍是 Inactive（库里的状态）；再启用恢复。
     await newRow.getByRole("button", { name: "Deactivate" }).click();
