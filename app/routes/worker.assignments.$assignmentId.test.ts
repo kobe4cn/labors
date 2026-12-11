@@ -354,8 +354,24 @@ function checkInForm(): FormData {
   return fd;
 }
 
-/** 一张合法 jpg + 说明的 FormData 完工请求（intent=evidence + photos + note）。 */
+/** 两张合法 jpg（默认类目的最少张数，#405）+ 说明的 FormData 完工请求（intent=evidence + photos + note）。 */
 function evidenceForm(note = "All done"): FormData {
+  const fd = new FormData();
+  fd.append("intent", "evidence");
+  fd.append(
+    "photos",
+    new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+  );
+  fd.append(
+    "photos",
+    new File([new Uint8Array([7, 8, 9])], "c.jpg", { type: "image/jpeg" }),
+  );
+  fd.append("note", note);
+  return fd;
+}
+
+/** 只带一张照片的完工请求（#405）：少于 Category 最少张数。 */
+function singlePhotoEvidenceForm(note = "All done"): FormData {
   const fd = new FormData();
   fd.append("intent", "evidence");
   fd.append(
@@ -584,6 +600,30 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
   });
 
+  it("只交 1 张完工照片：真实 Core 判 tooFewPhotos，400 照片字段错误、状态不推进（#405）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1, 2, 3]),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 不 mock：走真实 Core 的张数检查（seedOpenJob 不传类目 = 旧 Job，默认 2 张）
+    const result = (await action(
+      assignmentActionArgs(grabbed.id, singlePhotoEvidenceForm(), {
+        Cookie: cookie,
+      }),
+    )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.photo).toBe("tooFew");
+    expect(JSON.stringify(result)).not.toContain("category minimum");
+    // 失败路径无副作用：状态停在 checkedIn。
+    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+  });
+
   it("rejected 返工重交：同样推进到 evidenceSubmitted", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -593,7 +633,7 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
       beforePhoto: new Uint8Array([1, 2, 3]),
     });
     await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
-      photos: [new Uint8Array([9, 9])],
+      photos: [new Uint8Array([9, 9]), new Uint8Array([9, 9, 9])],
       note: { text: "First attempt", lang: "en" },
     });
     await marketplace.reject("requester-1", grabbed.id, {
@@ -761,7 +801,8 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
   }
 
   it.each([
-    // tooFew 出现在签到表单（Core 还没判张数，张数下限规则后面的票加）。
+    // tooFew 出现在签到表单（Check-in 张数规则后面的票加）；完工张数
+    // 已由 Core 检查（#405）。
     ["grabbed", "zh-CN", "tooFew", "照片张数不够，请按本类目要求补拍。"],
     // 拍摄时间两类出现在完工表单。
     [

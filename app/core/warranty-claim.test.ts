@@ -129,7 +129,7 @@ async function acceptOne(
     beforePhoto: "before-photo-bytes",
   });
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-    photos: ["after-photo-bytes"],
+    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
     note: { text: "Fridge moved.", lang: "en" },
   });
   const accepted = await marketplace.accept(requesterId, assignment.id);
@@ -241,7 +241,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
