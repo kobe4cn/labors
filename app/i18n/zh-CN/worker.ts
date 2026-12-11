@@ -66,6 +66,28 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 我的工单：未结 Recovery 余额提示（#334，金额由 Money 渲染）
   "worker.assignments.recovery.title": "待扣回金额",
   "worker.assignments.recovery.body": "这笔欠款会从你之后的打款里扣回：",
+  // Worker 设置页（#384）：类目 / 设备 / Service Area（常驻 suburb + 半径）
+  "worker.me.metaTitle": "我的设置 · Labors",
+  "worker.me.title": "我的设置",
+  "worker.me.description": "你的类目、设备与接单范围决定你能看到哪些工单。",
+  "worker.me.section.serviceArea": "接单范围",
+  "worker.me.section.categories": "类目",
+  "worker.me.section.equipment": "设备",
+  "worker.me.field.homeSuburb": "常驻城区",
+  "worker.me.field.homeCity": "城市",
+  "worker.me.field.radiusKm": "接单半径（km）",
+  "worker.me.field.radiusKmHelp":
+    "工单城区距你的常驻城区在这个距离内时，你才能看到它。",
+  "worker.me.save": "保存",
+  "worker.me.saving": "正在保存…",
+  "worker.me.saved": "已保存。",
+  // 错误码 → 文案：不带任何提交值（常驻 suburb 是位置隐私数据）
+  "worker.me.error.required": "请填写这个字段。",
+  "worker.me.error.invalidCharacters": "这个字段里有无法保存的字符。",
+  "worker.me.error.tooLong": "不能超过 100 个字符。",
+  "worker.me.error.invalid": "这个值无效。",
+  "worker.me.error.outOfRange": "半径必须是 1 到 200 的整数。",
+  "worker.me.error.notFound": "查不到这个城区和城市的组合。",
 };
 
 export default zhCN;

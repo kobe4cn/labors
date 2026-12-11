@@ -113,4 +113,24 @@ export default {
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
     "This job can no longer be accepted here. Refresh to see the latest status.",
+  // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
+  "requester.jobDetail.manage.title": "Change price or cancel",
+  "requester.jobDetail.changePrice.label": "New job price",
+  "requester.jobDetail.changePrice.submit": "Update price",
+  // 路由层自有的两个改价字段错误码（#394）：parsePrice 的错误码复用
+  // requester.postJob.error.*，这两个键是本页自己的。
+  "requester.jobDetail.changePrice.error.priceUnchanged":
+    "This is already the current price.",
+  "requester.jobDetail.changePrice.error.priceIncreaseUnavailable":
+    "Online payment isn't open yet, so the price can't be increased. You can lower the price or cancel the job.",
+  "requester.jobDetail.cancelJob.submit": "Cancel job",
+  "requester.jobDetail.cancelJob.confirmTitle": "Cancel this job",
+  // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
+  "requester.jobDetail.cancelJob.refundBody":
+    "Cancelling will refund what you paid for this job:",
+  // 取消后的退款金额区标题。
+  "requester.jobDetail.refund.title": "Refunded",
+  // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
+  "requester.jobDetail.editConflict":
+    "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
 } as const;

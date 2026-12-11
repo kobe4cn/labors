@@ -1,19 +1,26 @@
 // Requester 的工单详情页（#143，design-system/labors/pages/requester.md
 // 「工单详情 / 验收」）：工单标题、描述、状态徽章、新西兰本地时间的时间
 // 窗口、PriceBreakdown（Job 价格与 Service Fee 分两行、合计单独一行，
-// ADR 0004）。Service Fee 不按当前费率重算，取账本里这单实际收的金额
-//（经 requesterJobRows 汇总）。#239 加验收：待验收（evidenceSubmitted）
+// ADR 0004）。Service Fee 不按当前费率重算，取账本里这单实际收的净额
+//（经 requesterJobRows 汇总，#394：改价 / 取消退掉的差额要扣掉）。
+// #239 加验收：待验收（evidenceSubmitted）
 // 时显示开工前 / 完工后照片对比（#407：Check-in 照片两列合并，照片区
 // sm 以上左右两栏并排、窄屏上下排；PhotoWatermark 叠加水印，照片没有
 // 定位时按 #49 决定 4 对 Requester 显示「未提供定位」）、完工说明与「确认
 // 验收」按钮；确认走二次确认弹窗，写明将向 Worker 支付的金额（ADR 0004：
 // Job 价格 + 已批准 Variation，不扣 Retention）。发布页付款成功后跳到这里。
+// #394 加 Grab 前的改价与取消：open 时显示入口，改价与发布页共用
+// parsePrice 的判定；取消走二次确认弹窗（写明退款两行金额），成功后
+// 显示退款金额区。加价依赖网关（未接入时前后端都拦），降价与取消
+// 只记账，生产也能用。
 import { useState } from "react";
 import {
   data,
+  Form,
   redirect,
   useActionData,
   useLoaderData,
+  useNavigation,
   useSubmit,
   type ShouldRevalidateFunctionArgs,
 } from "react-router";
@@ -23,18 +30,29 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { GeoFix } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
-import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  getServerMarketplace,
+  isPaymentGatewayAvailable,
+} from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { getServerRepository } from "../db/repository.server";
+import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
 import { requesterJobRows } from "../requester/job-rows";
+import {
+  parsePrice,
+  type PublishErrorCode,
+} from "../requester/publish-form";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
+import { Field } from "../ui/field";
+import { MoneyInput } from "../ui/money-input";
+import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { PriceBreakdown } from "../ui/price-breakdown";
@@ -115,6 +133,25 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         }
       : null;
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
+  // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
+  // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
+  // 取消后的退款金额：Job 价格退的就是取消时的价（Core 保证托管净额
+  // 等于 price）；Service Fee 的退款不把 Refund Service Fee 加总——降价
+  // 也写这种分录——取数组里最后一条（PG 按 seq 排序，FakeClock 不走时
+  // at 相同，不能按 at 比）。
+  const refund =
+    row.status === "cancelled"
+      ? {
+          jobPriceCents: job.price,
+          serviceFeeCents:
+            ledger
+              .filter(
+                (entry) =>
+                  entry.jobId === job.id && entry.memo === "Refund Service Fee",
+              )
+              .at(-1)?.amount ?? 0,
+        }
+      : null;
   return {
     lang,
     title: row.title,
@@ -124,6 +161,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
     acceptance,
+    canEdit: row.status === "open",
+    paymentAvailable: isPaymentGatewayAvailable(),
+    refund,
   };
 }
 
@@ -133,6 +173,24 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [
     { title: t(loaderData?.lang ?? "en", "requester.jobDetail.metaTitle") },
   ];
+}
+
+/** action 认识的 intent（#394）：缺省（null）按 accept——验收的 POST 由
+ * useSubmit(null) 发出，不带任何字段。 */
+const KNOWN_INTENTS = new Set(["accept", "changePrice", "cancel"]);
+
+/** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
+ * 网关未接入不能加价）。集中成一个类型，action 的返回与组件的回显共用。 */
+type PriceFieldErrorCode = PublishErrorCode | "priceUnchanged" | "priceIncreaseUnavailable";
+
+/** 改价的 400：字段错误码 + 原样回传的输入（组件只在输入未变时回显）。 */
+function priceErrorData(price: PriceFieldErrorCode, priceValue: string) {
+  return data({ fieldErrors: { price }, priceValue }, { status: 400 });
+}
+
+/** 改价 / 取消撞上状态变化的 409（不回显 Core 的英文 message）。 */
+function editConflictData(intent: "changePrice" | "cancel") {
+  return data({ conflict: true, intent }, { status: 409 });
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
@@ -156,6 +214,71 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (requesterJobRows(user.id, [job], assignments, ledger)[0] === undefined) {
     throw data(null, { status: 404 });
   }
+  // intent 分发（#394）：三种 intent 共用上面的同源校验、角色与归属门。
+  // 验收的 POST 没有请求体也没有 content-type，直接 formData() 会抛
+  // TypeError：无 content-type 当空表单；有 content-type 的畸形请求体由
+  // readFormData 统一收口成 400（#326）。
+  const form =
+    request.headers.get("content-type") === null
+      ? new FormData()
+      : await readFormData(request);
+  const intent = form.get("intent");
+  if (
+    intent !== null &&
+    (typeof intent !== "string" || !KNOWN_INTENTS.has(intent))
+  ) {
+    throw data(null, { status: 400 });
+  }
+  const commands = commandsFor(user, getServerMarketplace());
+  if (intent === "changePrice") {
+    // 新价是不可信输入：先过 parsePrice（与发布页同一判定、同一上限），
+    // 字段错误 400 在扣款、记账之前返回，不动任何数据（#394 验收标准 2）。
+    // priceValue 原样回传，组件只在输入没变时回显服务端错误。
+    const rawPrice = form.get("price");
+    const priceValue = typeof rawPrice === "string" ? rawPrice : "";
+    if (typeof rawPrice !== "string") {
+      return priceErrorData("invalidPrice", priceValue);
+    }
+    const parsed = parsePrice(rawPrice);
+    if ("error" in parsed) {
+      return priceErrorData(parsed.error, priceValue);
+    }
+    if (parsed.cents === job.price) {
+      return priceErrorData("priceUnchanged", priceValue);
+    }
+    // 加价要先向网关补付：网关未接入（生产）时入口隐藏，服务端也要在
+    // 调命令前拦下——Core 的 charge 会抛「支付网关尚未接入」冒成 500。
+    // 降价只记账，生产也能用。
+    if (!isPaymentGatewayAvailable() && parsed.cents > job.price) {
+      return priceErrorData("priceIncreaseUnavailable", priceValue);
+    }
+    try {
+      await commands.changeJobPrice(job.id, parsed.cents);
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
+      // 409 + 字典文案（不回显 Core 的英文 message）；仍 open → 原样抛。
+      const latest = await repo.getJob(job.id);
+      if (latest !== undefined && latest.status !== "open") {
+        return editConflictData("changePrice");
+      }
+      throw error;
+    }
+  }
+  if (intent === "cancel") {
+    try {
+      // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
+      await commands.cancelJob(job.id);
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      const latest = await repo.getJob(job.id);
+      if (latest !== undefined && latest.status !== "open") {
+        return editConflictData("cancel");
+      }
+      throw error;
+    }
+  }
+  // intent 缺省或显式 accept（#239）。
   // assignmentId 不从表单里取：服务端按 jobId 找本单 Assignment
   //（assignments.job_id 唯一，最多一条）。没有 Assignment 的单不可能处于
   // 待验收，按冲突处理而不是 404（能走到这里的通常是状态已被别处推进）。
@@ -166,7 +289,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   try {
     // 归属由 Core 比对 requesterId；accept 只记一笔 SECURED→PAYABLE 账，
     // 不调支付网关（ADR 0004）。
-    await commandsFor(user, getServerMarketplace()).accept(assignment.id);
+    await commands.accept(assignment.id);
     return redirect(`/requester/jobs/${params.jobId}`);
   } catch (error) {
     // Core 拒绝抛的都是普通 Error（app/core/marketplace.ts），没有错误类
@@ -203,10 +326,59 @@ export default function RequesterJobDetailPage() {
     jobPriceCents,
     serviceFeeCents,
     acceptance,
+    canEdit,
+    paymentAvailable,
+    refund,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
+  const navigation = useNavigation();
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [cancelOpen, setCancelOpen] = useState(false);
+  // 提交期间禁用改价与取消（已知缺口：扣款发生在 Core 条件写之前，
+  // 并发两次加价会扣两次款，#24）：ConfirmDialog 没有 pending 属性，
+  // 在弹窗外先禁用触发按钮。
+  const busy = navigation.state !== "idle";
+
+  // 改价的客户端判定（#394）与发布页共用 parsePrice（同一判定、同一
+  // 上限），提交前后提示的错误码一致；输入 trim 后为空时不判定。
+  const [price, setPrice] = useState((jobPriceCents / 100).toFixed(2));
+  const parsedPrice = price.trim() === "" ? undefined : parsePrice(price);
+  const clientPriceError =
+    parsedPrice !== undefined && "error" in parsedPrice
+      ? parsedPrice.error
+      : undefined;
+  const parsedCents =
+    parsedPrice !== undefined && "cents" in parsedPrice
+      ? parsedPrice.cents
+      : null;
+  // 加价在网关未接入时前后端都拦（action 同判定）：提示同一键、禁提交。
+  const increaseUnavailable =
+    parsedCents !== null && !paymentAvailable && parsedCents > jobPriceCents;
+  // 服务端字段错误只在输入没变时回显（priceValue 是 action 收到的原值），
+  // 客户端错误优先。
+  const serverPriceError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    price === actionData.priceValue
+      ? actionData.fieldErrors.price
+      : undefined;
+  let priceError: PriceFieldErrorCode | undefined =
+    clientPriceError ?? serverPriceError;
+  if (priceError === undefined && increaseUnavailable) {
+    priceError = "priceIncreaseUnavailable";
+  }
+  const priceSubmitDisabled =
+    busy || price.trim() === "" || priceError !== undefined;
+  // 字段错误码 → 文案：本页自有的两个键之外复用发布页的价格文案。
+  let priceErrorText: string | undefined = undefined;
+  if (priceError !== undefined) {
+    if (priceError === "priceUnchanged" || priceError === "priceIncreaseUnavailable") {
+      priceErrorText = t(lang, `requester.jobDetail.changePrice.error.${priceError}`);
+    } else {
+      priceErrorText = t(lang, `requester.postJob.error.${priceError}`);
+    }
+  }
 
   // Job 价格 / Service Fee 用术语键、合计用价格键（同 dev.ui 的用法）。
   const priceLabels = {
@@ -255,11 +427,115 @@ export default function RequesterJobDetailPage() {
           lang={lang}
         />
       </Card>
-      {/* 409 的冲突文案放在验收区外：409 时会强制重读 loader，状态已被别处
-          推进，验收区随之消失，文案放在里面就看不到了（PR #370 review）。 */}
+      {/* 改价 / 取消入口（#394）只对 open 的单显示；被 Grab、取消后整块
+          消失（loader 重读后 canEdit 变 false）。 */}
+      {canEdit && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.manage.title")}
+          </h2>
+          <div className="mt-3 flex flex-col gap-4">
+            <Form
+              method="post"
+              className="flex flex-col gap-4 sm:flex-row sm:items-start"
+            >
+              <input type="hidden" name="intent" value="changePrice" />
+              <div className="flex-1">
+                <Field
+                  label={t(lang, "requester.jobDetail.changePrice.label")}
+                  error={priceErrorText}
+                >
+                  {(control) => (
+                    <MoneyInput
+                      {...control}
+                      name="price"
+                      value={price}
+                      onChange={(event) => setPrice(event.target.value)}
+                    />
+                  )}
+                </Field>
+              </div>
+              {/* secondary：改价不是主操作（MASTER.md 第 4 节的 accent 只给
+                  Worker 抢单，页面的 primary 已是「确认验收」场景）。 */}
+              <Button
+                type="submit"
+                variant="secondary"
+                disabled={priceSubmitDisabled}
+              >
+                {t(lang, "requester.jobDetail.changePrice.submit")}
+              </Button>
+            </Form>
+            <div>
+              <Button
+                variant="destructive"
+                disabled={busy}
+                onClick={() => setCancelOpen(true)}
+              >
+                {t(lang, "requester.jobDetail.cancelJob.submit")}
+              </Button>
+            </div>
+          </div>
+          {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明退款两行金额；
+              POST 用 useSubmit 提交到本路由（action "."，同验收的理由）。 */}
+          <ConfirmDialog
+            open={cancelOpen}
+            onOpenChange={setCancelOpen}
+            tone="destructive"
+            title={t(lang, "requester.jobDetail.cancelJob.confirmTitle")}
+            confirmLabel={t(lang, "requester.jobDetail.cancelJob.submit")}
+            cancelLabel={t(lang, "common.ui.cancel")}
+            onConfirm={() => {
+              const formData = new FormData();
+              formData.set("intent", "cancel");
+              submit(formData, { method: "post", action: "." });
+            }}
+          >
+            <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
+            <div className="mt-2 flex flex-col gap-1">
+              <div className="flex items-baseline justify-between gap-4">
+                <span>{priceLabels.jobPrice}</span>
+                <Money cents={jobPriceCents} lang={lang} />
+              </div>
+              <div className="flex items-baseline justify-between gap-4">
+                <span>{priceLabels.serviceFee}</span>
+                <Money cents={serviceFeeCents} lang={lang} />
+              </div>
+            </div>
+          </ConfirmDialog>
+        </Card>
+      )}
+      {/* 取消成功（302 回本页、loader 重读）后显示退款金额：Job 价格与
+          Service Fee 分两行（ADR 0004），净额来自账本。 */}
+      {refund !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.refund.title")}
+          </h2>
+          <div className="mt-2 text-sm">
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {priceLabels.jobPrice}
+              </span>
+              <Money cents={refund.jobPriceCents} lang={lang} />
+            </div>
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {priceLabels.serviceFee}
+              </span>
+              <Money cents={refund.serviceFeeCents} lang={lang} />
+            </div>
+          </div>
+        </Card>
+      )}
+      {/* 409 的冲突文案放在操作区外：409 时会强制重读 loader，状态已被别处
+          推进，验收 / 改价区随之消失，文案放在里面就看不到了（PR #370
+          review）。accept 的 409 不带 intent（acceptance.conflict），改价 /
+          取消的带（editConflict）。 */}
       {actionData !== undefined && "conflict" in actionData && (
         <p role="alert" className="text-sm text-destructive">
-          {t(lang, "requester.jobDetail.acceptance.conflict")}
+          {"intent" in actionData
+            ? t(lang, "requester.jobDetail.editConflict")
+            : t(lang, "requester.jobDetail.acceptance.conflict")}
         </p>
       )}
       {/* 验收区（#239）只在待验收时渲染；已验收后（含 accept 成功重定向
