@@ -159,7 +159,7 @@ export type NewRating = Omit<Rating, "id">;
 
 /**
  * Worker 的四档 Tier（#481，GLOSSARY「Tier」）：从低到高，newcomer
- * 恒满足；certified 还要求持有 Credential（#14 接入前恒按 false 判断）。
+ * 恒满足；certified 还要求持有任一有效 Credential（isCredentialValid）。
  */
 export type Tier = "newcomer" | "skilled" | "senior" | "certified";
 

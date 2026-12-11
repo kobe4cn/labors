@@ -11,7 +11,7 @@ import {
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
-import type { TierRule, WorkerTierStats } from "./ports";
+import type { TierRule, WorkerCredential, WorkerTierStats } from "./ports";
 import {
   DEFAULT_TIER_RULES,
   TIERS,
@@ -172,16 +172,48 @@ describe("validateTierRules（非法规则一律拒绝）", () => {
 });
 
 describe("tierForWorker", () => {
-  it("从仓库取规则与统计合成判定（Credential 恒为 false）", async () => {
-    const repo = {
+  // 判定时刻固定：Credential 的有效性在读取时按传入的 now 判定
+  //（#14 决定 3），过期与否只随 now 变化，不改写记录。
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+  const DAY_MS = 24 * 3600_000;
+
+  /** 一条 Credential（照 credential.test.ts 的 verifiedCredential，那个
+   * helper 没导出，这里放本地的）：partial 覆盖用例关心的字段。 */
+  function credential(
+    partial: Partial<WorkerCredential> = {},
+  ): WorkerCredential {
+    return {
+      id: "wc-1",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EW-1234567",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + DAY_MS),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+      ...partial,
+    };
+  }
+
+  /** 桩仓库：worker-1 的统计满足默认规则下 senior / certified 的门槛
+   *（50 单、4.5 分），差别只在 Credential。 */
+  function repoWith(credentials: WorkerCredential[]) {
+    return {
       listTierRules: async () => RULES,
       workerTierStats: async (workerId: string) =>
         workerId === "worker-1"
           ? stats({ completedJobs: 50, averageRating: 4.5, ratingCount: 60 })
           : stats(),
+      listWorkerCredentials: async (workerId: string) =>
+        workerId === "worker-1" ? credentials : [],
     };
-    // 50 单 4.5 分但没有 Credential：certified 达不到（#14 接入前恒 false）
-    expect(await tierForWorker(repo, "worker-1")).toEqual({
+  }
+
+  it("从仓库取规则、统计与 Credential 合成判定：无 Credential 时 50 单 4.5 分停在 senior", async () => {
+    const repo = repoWith([]);
+    expect(await tierForWorker(repo, "worker-1", NOW)).toEqual({
       tier: "senior",
       stats: { completedJobs: 50, averageRating: 4.5, ratingCount: 60 },
       next: {
@@ -191,7 +223,43 @@ describe("tierForWorker", () => {
         requiresCredential: true,
       },
     });
-    expect((await tierForWorker(repo, "worker-2")).tier).toBe("newcomer");
+    expect((await tierForWorker(repo, "worker-2", NOW)).tier).toBe("newcomer");
+  });
+
+  it("有效 Credential（verified 且未过期）：同样的统计升到 certified，结果不带 Credential 明细", async () => {
+    const repo = repoWith([credential()]);
+    // toEqual 全量比对：licenceNumber、photoRef 等隐私字段混进结果会红
+    expect(await tierForWorker(repo, "worker-1", NOW)).toEqual({
+      tier: "certified",
+      stats: { completedJobs: 50, averageRating: 4.5, ratingCount: 60 },
+    });
+  });
+
+  it("Credential 过期回落到下一档：到期那一刻（expiresAt === now）即失效，早于 now 同样", async () => {
+    const atDeadline = repoWith([credential({ expiresAt: NOW })]);
+    expect((await tierForWorker(atDeadline, "worker-1", NOW)).tier).toBe(
+      "senior",
+    );
+    const expired = repoWith([
+      credential({ expiresAt: new Date(NOW.getTime() - DAY_MS) }),
+    ]);
+    expect((await tierForWorker(expired, "worker-1", NOW)).tier).toBe("senior");
+  });
+
+  it.each(["pending", "rejected"] as const)(
+    "未核验（%s）回落 senior：故意带上未到的 expiresAt，证明挡它的是状态检查",
+    async (status) => {
+      const repo = repoWith([credential({ status })]);
+      expect((await tierForWorker(repo, "worker-1", NOW)).tier).toBe("senior");
+    },
+  );
+
+  it("同一 Worker 既有过期记录又有有效记录：按有效的算 certified", async () => {
+    const repo = repoWith([
+      credential({ id: "wc-expired", expiresAt: new Date(NOW.getTime() - DAY_MS) }),
+      credential({ id: "wc-valid", expiresAt: new Date(NOW.getTime() + DAY_MS) }),
+    ]);
+    expect((await tierForWorker(repo, "worker-1", NOW)).tier).toBe("certified");
   });
 });
 

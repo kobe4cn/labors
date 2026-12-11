@@ -55,7 +55,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   const [profile, categories, assessment, tierRules] = await Promise.all([
     repo.getWorkerProfile(user.id),
     repo.listCategories(),
-    tierForWorker(repo, user.id),
+    tierForWorker(repo, user.id, new Date()),
     repo.listTierRules(),
   ]);
   const values: ProfileValues = {

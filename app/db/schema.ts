@@ -421,7 +421,7 @@ export const tierRules = pgTable(
       scale: 1,
       mode: "number",
     }),
-    /** 是否要求持有 Credential（#14 接入前恒按 false 判断）。 */
+    /** 是否要求持有任一有效 Credential（isCredentialValid）。 */
     requiresCredential: boolean("requires_credential").notNull(),
     /** 并发（进行中）Assignment 上限，执行在后续子票。 */
     maxConcurrentAssignments: integer("max_concurrent_assignments").notNull(),
