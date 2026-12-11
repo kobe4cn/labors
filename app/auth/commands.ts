@@ -12,7 +12,8 @@
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute / acceptWarrantyClaim / refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
-//   返修单上的新 Worker 提交）；operator → advanceToNow / submitDisputeVerdict
+//   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
+//   suburb、city、postcode 和电话）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
@@ -29,7 +30,10 @@
 //   grab 对不可见的 Job 分别返回 undefined / 404（与 Job 不存在一致，
 //   不泄露原因），本单 Worker 例外（Grab 后即使改了 Service Area 仍能
 //   看到自己那张单）；Operator / Requester 不受影响——查不到 suburb 的
-//   Job 在 Operator 端照常可见。
+//   Job 在 Operator 端照常可见。getJobContact 只有 Worker 能调（#508）：
+//   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
+//   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
+//   undefined（不泄露原因），其他角色 403。
 // - 以 Organization 名义发布 / 验收 / 打回（#250，ADR 0007）：调用方传
 //   onBehalfOf: orgId，命令层校验 id 形状并实时查成员关系（每次查库，
 //   不缓存——被移除的 Member 立即被拒），实际 requesterId 是 orgId、
@@ -112,6 +116,19 @@ type OrganizationRegisterInput = Parameters<Organizations["register"]>[1];
 /** 以 Organization 名义验收 / 打回时的可选参数（#250）。 */
 export interface OnBehalfOfOpts {
   onBehalfOf?: string;
+}
+
+/**
+ * Worker 本单联系方式（#508）：Job 的地址字段加联系电话。单独定义、
+ * 不扩展 Job——电话不是 Job 的存储字段（按 #10 人的决定从
+ * publishedBy / requester 用户取），也不进 JOB_FIELD_ACCESS 的分级表。
+ */
+export interface JobContact {
+  street?: string;
+  suburb?: string;
+  city?: string;
+  postcode?: string;
+  phone?: string;
 }
 
 export interface Commands {
@@ -254,6 +271,14 @@ export interface Commands {
    * undefined；本单 Worker 例外。Operator / Requester 不受影响。
    */
   getJob(id: string): Promise<Job | undefined>;
+  /**
+   * Worker 取本单的联系方式（#508）：地址四字段加联系电话。三条同时
+   * 满足才返回——是本单 Worker、未 Acceptance、Dispute 未结案（#426：
+   * 结案后与 getJob 同样只剩 Suburb 和城市，街道和电话不再下发）；
+   * 其他情况（Job 不存在、没有 Assignment、不是本单 Worker、已
+   * Acceptance、Dispute 已结案）一律 undefined，不抛 404。
+   */
+  getJobContact(jobId: string): Promise<JobContact | undefined>;
   listOpenJobs(): Promise<Job[]>;
   getAssignment(id: string): Promise<Assignment | undefined>;
 }
@@ -562,6 +587,32 @@ export function commandsFor(
           ? await disputes.get(assignment.id)
           : undefined;
       return jobViewFor(user, job, assignment, dispute);
+    },
+    async getJobContact(jobId) {
+      denyIfNot("worker");
+      const job = await marketplace.getJob(jobId);
+      if (job === undefined) {
+        return undefined;
+      }
+      const assignment = await marketplace.getAssignmentForJob(jobId);
+      if (assignment === undefined || assignment.workerId !== user.id) {
+        return undefined;
+      }
+      // 时机与 getJob 的裁剪一致（jobViewFor）：Acceptance 前且 Dispute
+      // 未结案才给街道和电话。Dispute 结案后 Assignment 停在 disputed、
+      // 不写 acceptedAt，只看 acceptedAt 会漏（#426）。
+      const dispute =
+        disputes !== undefined ? await disputes.get(assignment.id) : undefined;
+      if (assignment.acceptedAt !== undefined || dispute?.resolvedAt !== undefined) {
+        return undefined;
+      }
+      return {
+        street: job.addressStreet,
+        suburb: job.addressSuburb,
+        city: job.addressCity,
+        postcode: job.addressPostcode,
+        phone: await marketplace.getJobContactPhone(jobId),
+      };
     },
     async listOpenJobs() {
       // open 单没有 Assignment（Grab 即转 grabbed），不用逐条查。
