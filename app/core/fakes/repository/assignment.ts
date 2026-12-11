@@ -8,8 +8,11 @@ import type {
   AssignmentPrecondition,
   AssignmentRepository,
   GeoFix,
+  NewRating,
+  Rating,
   Variation,
 } from "../../ports";
+import { RatingAlreadyExistsError } from "../../ports";
 import { hasPendingVariation } from "../../variation";
 import { copyJob, InMemoryJobStore } from "./job";
 
@@ -106,6 +109,8 @@ function copyAssignment(assignment: Assignment): Assignment {
 /** Assignment 层（#466）。 */
 export class InMemoryAssignmentStore extends InMemoryJobStore implements AssignmentRepository {
   private readonly assignments: Assignment[] = [];
+  /** Rating 层（#480）：同一 (assignmentId, raterSide) 至多一条，去重在 saveRating。 */
+  private readonly ratings: Rating[] = [];
 
   async claimJob(
     jobId: string,
@@ -228,5 +233,35 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       }
     }
     return cleared;
+  }
+
+  async saveRating(rating: NewRating): Promise<Rating> {
+    // 重复判断与写入都在同步段（同 claimJob 的约定）：同一方并发提交
+    // 两次时，第二次才看得到第一次的评分（#480）。
+    const duplicate = this.ratings.some(
+      (existing) =>
+        existing.assignmentId === rating.assignmentId &&
+        existing.raterSide === rating.raterSide,
+    );
+    if (duplicate) {
+      throw new RatingAlreadyExistsError();
+    }
+    const stored: Rating = { ...rating, id: crypto.randomUUID() };
+    this.ratings.push(stored);
+    return { ...stored };
+  }
+
+  async ratingSummaryFor(rateeId: string): Promise<{
+    average: number | null;
+    count: number;
+  }> {
+    const scores = this.ratings
+      .filter((rating) => rating.rateeId === rateeId)
+      .map((rating) => rating.score);
+    if (scores.length === 0) {
+      return { average: null, count: 0 };
+    }
+    const sum = scores.reduce((total, score) => total + score, 0);
+    return { average: sum / scores.length, count: scores.length };
   }
 }

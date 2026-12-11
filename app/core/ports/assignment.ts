@@ -129,6 +129,45 @@ export interface AssignmentPrecondition {
   variationPending: boolean;
 }
 
+/**
+ * 评分的哪一方（GLOSSARY「Rating」）：Worker 给 Requester 的分是
+ * worker，Requester 给 Worker 的分是 requester。
+ */
+export type RatingSide = "worker" | "requester";
+
+/**
+ * 一条评分（#480）：Assignment 进入 accepted 后，Worker 与 Requester
+ * 各能给对方打一次 1–5 的整数分，提交后不能改。Worker 给 Requester 的
+ * 分记在 Job 的 requesterId 名下（Organization 名下的 Job 就是 orgId），
+ * rateeId 就是这个被评方 id。
+ */
+export interface Rating {
+  id: string;
+  assignmentId: string;
+  raterSide: RatingSide;
+  /** 评分一方：worker 侧是用户 id，requester 侧是 requesterId（用户 id 或 orgId）。 */
+  raterId: string;
+  /** 被评方 id：worker 评分时是 Assignment 的 requesterId，反之是 workerId。 */
+  rateeId: string;
+  /** 1–5 的整数；入库前过 parseRatingScore，表结构另有 CHECK 兜底。 */
+  score: number;
+  createdAt: Date;
+}
+
+/** saveRating 的输入；id 由仓库分配（同 Job / Assignment 的约定）。 */
+export type NewRating = Omit<Rating, "id">;
+
+/**
+ * saveRating 时该 Assignment 的这一方已经评过（含并发下撞
+ * (assignment_id, rater_side) 唯一约束）。调用方用 instanceof 判断。
+ */
+export class RatingAlreadyExistsError extends Error {
+  constructor() {
+    super("saveRating: this side has already rated the assignment");
+    this.name = "RatingAlreadyExistsError";
+  }
+}
+
 /** Assignment 的持久化，含原子 Grab 与条件推进（#466 从 Repository 拆出）。 */
 export interface AssignmentRepository {
   /**
@@ -180,4 +219,20 @@ export interface AssignmentRepository {
    * 返回其中原来确实有定位的条数，所以对同一批 id 重复调用返回 0。
    */
   clearAssignmentLocations(ids: readonly string[]): Promise<number>;
+  /**
+   * 保存一条评分（#480）：同一 Assignment 的同一方（raterSide）只能
+   * 评一次，重复（含并发下撞唯一约束）抛 RatingAlreadyExistsError。
+   * 本票只有 core 的 rateAssignment 调它，分数、双方身份的校验都在
+   * 那一层做，仓库只管存与去重。
+   */
+  saveRating(rating: NewRating): Promise<Rating>;
+  /**
+   * 被评方的评分聚合（#480，Tier 计算的输入）：average 无评分时为
+   * null，count 无评分时为 0；不返回评分人 id（对被评方只暴露平均分
+   * 与条数）。
+   */
+  ratingSummaryFor(rateeId: string): Promise<{
+    average: number | null;
+    count: number;
+  }>;
 }

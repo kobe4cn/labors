@@ -21,6 +21,11 @@ import {
   parseGuaranteeAmount,
 } from "../core/warranty-claim";
 import {
+  isRatingRejectedError,
+  parseRatingScore,
+  RatingRejectedError,
+} from "../core/rating";
+import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
@@ -187,6 +192,65 @@ describe("parseGuaranteeAmount × 恶意输入用例集", () => {
     value,
   }) => {
     expect(() => parseGuaranteeAmount(value, CAP)).toThrow(GuaranteeAmountError);
+  });
+});
+
+describe("parseRatingScore × 恶意输入用例集", () => {
+  // Rating 分数（#480）：外部输入必须是 1–5 的整数（number），其余
+  // 类型与取值一律 RatingRejectedError（code invalidScore），错误码
+  // 固定、不回显提交的值。
+  function expectInvalidScore(input: unknown) {
+    let caught: unknown;
+    try {
+      parseRatingScore(input);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RatingRejectedError);
+    expect(isRatingRejectedError(caught)).toBe(true);
+    expect((caught as RatingRejectedError).code).toBe("invalidScore");
+  }
+
+  it.each(controlChars)("$label：一律抛 invalidScore", ({ value }) => {
+    expectInvalidScore(value);
+  });
+
+  it.each(slashBackslash)("$label：一律抛 invalidScore", ({ value }) => {
+    expectInvalidScore(value);
+  });
+
+  it.each(protocolAndAt)("$label：一律抛 invalidScore", ({ value }) => {
+    expectInvalidScore(value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律抛 invalidScore", ({ value }) => {
+    expectInvalidScore(value);
+  });
+
+  it.each(emptyAndLong)("$label：一律抛 invalidScore", ({ value }) => {
+    expectInvalidScore(value);
+  });
+
+  // nonStrings 里的数字 42 是 number 但不在 1–5 里，同样拒绝。
+  it.each(nonStrings)("$label：一律抛 invalidScore，不抛 TypeError", ({
+    value,
+  }) => {
+    expectInvalidScore(value);
+  });
+
+  it.each([
+    { label: "0（低于下限）", value: 0 },
+    { label: "6（高于上限）", value: 6 },
+    { label: "3.5（小数）", value: 3.5 },
+    { label: '"3"（字符串）', value: "3" },
+    { label: "NaN", value: Number.NaN },
+  ])("数值与类型越界：$label", ({ value }) => {
+    expectInvalidScore(value);
+  });
+
+  it("放行 1 和 5（闭区间两端）", () => {
+    expect(parseRatingScore(1)).toBe(1);
+    expect(parseRatingScore(5)).toBe(5);
   });
 });
 

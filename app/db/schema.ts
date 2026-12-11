@@ -28,6 +28,7 @@ import type {
   OperatorPermission,
   OrganizationMemberRole,
   PayoutLine,
+  RatingSide,
   Rejection,
   UserRole,
   Variation,
@@ -338,6 +339,46 @@ export const disputeLossEvents = pgTable(
   },
   // 按 Worker 查（Reliability 计算按 Worker 汇总），照 warranty_claims。
   (table) => [index("dispute_loss_events_worker_id_idx").on(table.workerId)],
+);
+
+/**
+ * Rating（#480，GLOSSARY「Rating」）：Assignment 进入 accepted 后，
+ * Worker 与 Requester 各给对方打一次 1–5 的整数分，提交后不能改。
+ * 「同一 Assignment 同一方只评一次」由 (assignment_id, rater_side) 唯一
+ * 约束兜底——core 的 rateAssignment 先查后存，并发下同时插入时靠它
+ * 保证只成功一次（插入撞 23505 转业务错误）。ratee_id 是被评方：
+ * Worker 评分时是 Job 的 requesterId（Organization 名下就是 orgId），
+ * Requester 评分时是 workerId；聚合（ratingSummaryFor）按它查。
+ */
+export const ratings = pgTable(
+  "ratings",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    assignmentId: text("assignment_id")
+      .notNull()
+      .references(() => assignments.id),
+    raterSide: text("rater_side").$type<RatingSide>().notNull(),
+    raterId: text("rater_id").notNull(),
+    rateeId: text("ratee_id").notNull(),
+    score: integer("score").notNull(),
+    createdAt: at("created_at"),
+  },
+  (table) => [
+    // 存储层兜底（#216）：分数是 1–5 的整数，评分一方只在 worker /
+    // requester 里。
+    check(
+      "ratings_rater_side_check",
+      sql`${table.raterSide} in ('worker', 'requester')`,
+    ),
+    check("ratings_score_check", sql`${table.score} between 1 and 5`),
+    unique("ratings_assignment_rater_side_unique").on(
+      table.assignmentId,
+      table.raterSide,
+    ),
+    // ratingSummaryFor 按被评方聚合（Tier 计算的输入）
+    index("ratings_ratee_id_idx").on(table.rateeId),
+  ],
 );
 
 export const ledgerEntries = pgTable("ledger_entries", {
