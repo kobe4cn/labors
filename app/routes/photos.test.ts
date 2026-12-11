@@ -123,11 +123,14 @@ const NOW = new Date("2026-12-08T08:00:00.000Z");
 
 /**
  * requester-1 × worker-1 的 Assignment，按参数引用照片：before 进
- * beforePhotoRef、evidence 进 evidence.photoRefs、rejections 进打回记录
- * 的 photoRefs / evidencePhotoRefs（打回时快照的完工照片 ref，#321）。
+ * beforePhotoRef、befores 进 beforePhotoRefs（#407：新列只有
+ * transitionAssignment 能写，checkIn 命令还只写旧列）、evidence 进
+ * evidence.photoRefs、rejections 进打回记录的 photoRefs /
+ * evidencePhotoRefs（打回时快照的完工照片 ref，#321）。
  */
 async function seedAssignment(photoRefs: {
   before?: string;
+  befores?: string[];
   evidence?: string[];
   rejections?: Array<{ photoRefs?: string[]; evidencePhotoRefs?: string[] }>;
 }): Promise<void> {
@@ -155,6 +158,9 @@ async function seedAssignment(photoRefs: {
       ...(photoRefs.before === undefined
         ? {}
         : { beforePhotoRef: photoRefs.before }),
+      ...(photoRefs.befores === undefined
+        ? {}
+        : { beforePhotoRefs: [...photoRefs.befores] }),
       ...(photoRefs.evidence === undefined
         ? {}
         : {
@@ -223,6 +229,23 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+  it("本单 Worker（beforePhotoRefs 引用，#407 合并读取）：200、原字节", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const bytes = new Uint8Array([11, 12, 13]);
+    const ref = await routes.getServerPhotoStore().put(bytes, "image/png");
+    await seedAssignment({ befores: [ref] });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+  });
+
   it("本单 Requester（evidence.photoRefs 引用）：200", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
@@ -240,6 +263,23 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+  it("本单 Requester（beforePhotoRefs 引用，#407 合并读取）：200", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([21, 22]), "image/jpeg");
+    await seedAssignment({ befores: [ref] });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+  });
+
   it("Operator：200", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
@@ -247,6 +287,23 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
       .getServerPhotoStore()
       .put(new Uint8Array([1]), "image/png");
     await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "operator-1",
+    );
+
+    const response = await routes.loader(loadPhoto(ref, cookie));
+
+    expect(response.status).toBe(200);
+  });
+
+  it("Operator（beforePhotoRefs 引用，#407 合并读取）：200", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([31]), "image/png");
+    await seedAssignment({ befores: [ref] });
     const cookie = await routes.commitLogin(
       new Request("http://x/"),
       "operator-1",
@@ -288,6 +345,21 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
       .getServerPhotoStore()
       .put(new Uint8Array([1]), "image/png");
     await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-2",
+    );
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+  });
+
+  it("别的 Worker 用已知 ref（beforePhotoRefs 引用，#407）：404，与「不存在」不可区分", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([41]), "image/png");
+    await seedAssignment({ befores: [ref] });
     const cookie = await routes.commitLogin(
       new Request("http://x/"),
       "worker-2",
