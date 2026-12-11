@@ -43,6 +43,7 @@ export default {
   "common.status.accepted": "Accepted",
   "common.status.paidOut": "Paid out",
   "common.status.cancelled": "Cancelled",
+  "common.status.expired": "Expired",
   "common.status.rejected": "Rejected",
   "common.status.disputed": "In dispute",
   // Price

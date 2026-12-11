@@ -8,10 +8,11 @@ import type { LocalizedText, TimeWindow } from "./common";
 
 /**
  * Job 的状态流转：open（发布后等 Grab）→ grabbed（某 Worker Grab 后）；
- * open → cancelled（Grab 前 Requester 取消，#389；之后的过期规则见 #391）。
+ * open → cancelled（Grab 前 Requester 取消，#389）；
+ * open → expired（Time Window 开始仍无人 Grab，#391）。
  * grabbed 之后 Job 状态不再变，履约推进看 Assignment。
  */
-export type JobStatus = "open" | "grabbed" | "cancelled";
+export type JobStatus = "open" | "grabbed" | "cancelled" | "expired";
 
 export interface Job {
   id: string;
