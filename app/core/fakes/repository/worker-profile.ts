@@ -78,6 +78,13 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
       .map(copyWorkerCredential);
   }
 
+  async findWorkerCredentialByPhotoRef(
+    ref: string,
+  ): Promise<WorkerCredential | undefined> {
+    const found = this.workerCredentials.find((c) => c.photoRef === ref);
+    return found === undefined ? undefined : copyWorkerCredential(found);
+  }
+
   async listPendingCredentials(): Promise<WorkerCredential[]> {
     // stable sort：submittedAt 同值时保持插入顺序（PG 侧 ORDER BY submitted_at, seq）。
     return [...this.workerCredentials]

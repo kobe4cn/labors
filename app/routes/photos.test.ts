@@ -71,11 +71,23 @@ type Routes = Awaited<ReturnType<typeof loadRoutes>>;
 
 let routes: Routes | undefined;
 
-function loadPhoto(ref: string, cookie?: string): Route.LoaderArgs {
+/**
+ * urlSuffix 为 ".data" 时构造 `.data` 请求的 URL 变体：单页路由的
+ * .data 请求与页面请求走同一个 loader，门禁不能只挡页面（写法同
+ * worker.me.test.ts 的 meLoaderArgs 第二参）；params.ref 仍是纯 ref。
+ */
+function loadPhoto(
+  ref: string,
+  cookie?: string,
+  urlSuffix = "",
+): Route.LoaderArgs {
   return {
-    request: new Request(`http://x/photos/${encodeURIComponent(ref)}`, {
-      headers: cookie === undefined ? {} : { Cookie: cookie },
-    }),
+    request: new Request(
+      `http://x/photos/${encodeURIComponent(ref)}${urlSuffix}`,
+      {
+        headers: cookie === undefined ? {} : { Cookie: cookie },
+      },
+    ),
     params: { ref },
     context: {},
   } as Route.LoaderArgs;
@@ -86,10 +98,11 @@ async function catchStatus(
   used: Routes,
   ref: string,
   cookie?: string,
+  urlSuffix = "",
 ): Promise<number | undefined> {
   let caught: unknown;
   try {
-    await used.loader(loadPhoto(ref, cookie));
+    await used.loader(loadPhoto(ref, cookie, urlSuffix));
   } catch (error) {
     caught = error;
   }
@@ -579,6 +592,127 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(response.status).toBe(200);
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
+});
+
+// 证件照片（#496，#14 决定 4）：worker_credentials.photoRef 引用的照片
+// 只给 Operator 看（general / finance 两档都放：审核 Credential 归普通
+// 运营，GLOSSARY「Operator」），上传照片的 Worker 本人、别的 Worker、
+// Requester 一律与「不存在」相同的 404。Assignment 照片的授权见上面
+// 的 describe，两套授权互不影响。
+describe("/photos/:ref loader：Credential 证件照片", () => {
+  /** 两档 Operator × 证件照片：都放行。 */
+  const OPERATOR_TIERS = [
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /** 三类非 Operator × 已知证件照片 ref：一律 404。 */
+  const NON_OPERATORS = [
+    { viewerLabel: "上传者本人 Worker", userId: "worker-1" },
+    { viewerLabel: "别的 Worker", userId: "worker-2" },
+    { viewerLabel: "Requester", userId: "requester-1" },
+  ] as const;
+
+  /**
+   * worker-1 上传的一条 pending 申请引用一张证件照片（photoRef）：
+   * 不 seedAssignment——任何 Assignment 都不引用这张照片，授权只能
+   * 走证件照片分支。
+   */
+  async function seedCredentialPhoto(): Promise<{
+    ref: string;
+    bytes: Uint8Array;
+  }> {
+    const bytes = new Uint8Array([151, 152, 153]);
+    const ref = await routes!.getServerPhotoStore().put(bytes, "image/png");
+    await state.repo!.createWorkerCredential({
+      id: "wc-route-1",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EW-1234",
+      photoRef: ref,
+      status: "pending",
+      submittedAt: NOW,
+    });
+    return { ref, bytes };
+  }
+
+  it.each(OPERATOR_TIERS)(
+    "$viewerLabel 读证件照片：200、原字节和 contentType（#496）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref, bytes } = await seedCredentialPhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(ref, cookie));
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(OPERATOR_TIERS)(
+    "$viewerLabel 用 .data 请求读证件照片：同样 200、原字节（门禁不能只挡页面）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref, bytes } = await seedCredentialPhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
+
+      expect(response.status).toBe(200);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(NON_OPERATORS)(
+    "$viewerLabel 用已知证件照片 ref：404，与「不存在」不可区分；存储的 get 没被调用",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref } = await seedCredentialPhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+      // 非 Operator 不调 findWorkerCredentialByPhotoRef（#496）。
+      const findSpy = vi.spyOn(
+        state.repo!,
+        "findWorkerCredentialByPhotoRef",
+      );
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      // 与「不存在」不可区分：对同一用户，已知 ref 与随机 ref 都是 404。
+      expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+      expect(findSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(NON_OPERATORS)(
+    "$viewerLabel 用 .data 请求已知证件照片 ref：同样 404（与「不存在」不可区分）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref } = await seedCredentialPhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+    },
+  );
 });
 
 describe("/photos/:ref loader × 恶意 ref 用例集", () => {
