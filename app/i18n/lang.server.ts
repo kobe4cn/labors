@@ -39,7 +39,10 @@ export async function getLang(
 ): Promise<Lang> {
   const user = opts !== undefined ? opts.user : await getCurrentUser(request);
   if (user?.lang !== undefined) {
-    return user.lang;
+    // users.lang 是无约束的 text 列，库里可能存白名单外的脏值（#504）：
+    // 经 resolveLang 回落 en，不把脏值原样传给页面。lang 没设（undefined，
+    // 含库里的 NULL）时仍走 cookie，不并入这条分支。
+    return resolveLang(user.lang);
   }
   return (await readLangCookie(request)) ?? "en";
 }
