@@ -37,10 +37,15 @@ describe("i18n 字典", () => {
   it("resolveLang 对未知语言回落到 en", () => {
     expect(resolveLang("fr")).toBe("en");
     expect(resolveLang(undefined)).toBe("en");
+    // zh-TW 的近似值（大小写、整字转换、带空白）都不认，严格匹配。
+    expect(resolveLang("zh-tw")).toBe("en");
+    expect(resolveLang("zh-Hant")).toBe("en");
+    expect(resolveLang(" zh-TW")).toBe("en");
   });
 
   it("resolveLang 接受支持的语言", () => {
     expect(resolveLang("zh-CN")).toBe("zh-CN");
+    expect(resolveLang("zh-TW")).toBe("zh-TW");
     expect(resolveLang("en")).toBe("en");
   });
 
@@ -48,11 +53,15 @@ describe("i18n 字典", () => {
     expect(t("zh-CN", "common.term.grab")).toBe("抢单");
   });
 
+  it("Grab 的 zh-TW 译名是「搶單」", () => {
+    expect(t("zh-TW", "common.term.grab")).toBe("搶單");
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
 
-  it("en 的标点键不含全角字符，zh-CN 用全角", () => {
+  it("en 的标点键不含全角字符，zh-CN / zh-TW 用全角", () => {
     const fullWidth = /[\uFF00-\uFFEF\u3000-\u303F]/;
     for (const key of [
       "common.punct.colon",
@@ -61,6 +70,7 @@ describe("i18n 字典", () => {
     ] as const) {
       expect(t("en", key)).not.toMatch(fullWidth);
       expect(t("zh-CN", key)).toMatch(fullWidth);
+      expect(t("zh-TW", key)).toMatch(fullWidth);
     }
     expect(t("en", "common.punct.colon")).toBe(": ");
   });

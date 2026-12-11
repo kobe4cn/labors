@@ -494,6 +494,21 @@ describe("/login loader", () => {
     expect(data).toEqual({ lang: "en", redirectTo: "/" });
   });
 
+  it("未登录带着 lang cookie（zh-TW）：loader 返回该语言（#505）", async () => {
+    const { login } = await loadRoutes();
+    const { serializeLangCookie } = await import("../i18n/lang.server");
+
+    const data = await login.loader({
+      request: new Request("http://x/login", {
+        headers: { Cookie: await serializeLangCookie("zh-TW") },
+      }),
+      params: {},
+      context: {},
+    } as LoginRoute.LoaderArgs);
+
+    expect(data).toEqual({ lang: "zh-TW", redirectTo: "/" });
+  });
+
   it("未登录访问 /login?redirectTo= 时返回值带上站内目标", async () => {
     const { login } = await loadRoutes();
 
