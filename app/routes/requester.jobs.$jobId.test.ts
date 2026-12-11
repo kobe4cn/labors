@@ -1,18 +1,29 @@
 // /requester/jobs/:jobId 的 loader / action 契约（#143 loader 门禁 + #239
 // 验收）：未登录 302 到 /login、Worker 403（布局 loader 与页面 loader 并行
 // 跑，本页 loader 自己挡）；本人的单正常返回（Service Fee 取账本 FEE
-// 金额），别人的单与不存在的 id 走同一个 404，响应里不带该单的任何内容。
+// 净额），别人的单与不存在的 id 走同一个 404，响应里不带该单的任何内容。
 // #239：待验收（evidenceSubmitted）时 loader 下发验收数据（照片 src、
 // 定位、完工说明、Worker 应付）；accept action 成功 → accepted，状态不对
 // → 409（不回显 Core 的英文 message），别人的单 / 不存在的 id → 404，
-// 跨站 POST → 403 且不动状态。repository.server / marketplace.server 都
-// 换成内存 fake，夹具复用 app/test/worker-routes.ts。
+// 跨站 POST → 403 且不动状态。#394：open 时 loader 下发 canEdit /
+// paymentAvailable，cancelled 下发退款金额；action 按 intent 分发
+// changePrice / cancel——加价被网关开关挡成字段错误，非法新价返回字段
+// 错误且不扣款不记账，非 open 的伪造 POST 409。repository.server /
+// marketplace.server 都换成内存 fake，夹具复用 app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Marketplace } from "../core/marketplace";
 import type { InMemoryRepository } from "../core/fakes";
+import type { Job } from "../core/ports";
 import type { Route } from "./+types/requester.jobs.$jobId";
-import { controlChars } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -520,5 +531,682 @@ describe("/requester/jobs/:jobId action：确认验收（#239）", () => {
         (entry) => entry.memo === "Acceptance",
       ),
     ).toEqual([]);
+  });
+});
+
+/**
+ * requester-1 经 marketplace 发布的单（#394 改价 / 取消的正例）：发布走完
+ * 扣款与 SECURED / FEE 记账，也带 Category 快照。seedMyJob / seedOpenJob
+ * 直接 saveJob，两者皆缺，改价 / 取消会被 Core 拒
+ * （assertSecuredMatchesPrice），不能当正例。
+ */
+async function publishMyJob(marketplace: Marketplace): Promise<Job> {
+  await seedWorkerRouteUsers(workerRouteState.repo!);
+  return marketplace.publishJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Mow the lawn", lang: "en" },
+    price: 12000,
+    categoryId: "general-repair",
+    timeWindow: {
+      start: new Date("2027-01-11T20:00:00Z"),
+      end: new Date("2027-01-11T22:00:00Z"),
+    },
+    address: {
+      street: "12 Main Street",
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: "1060",
+    },
+  });
+}
+
+/** 带 urlencoded 表单的 action 参数（改价 / 取消的 POST）；.data 请求把
+ * URL 换成 <pathname>.data（写法同 operator.categories.$categoryId.test.ts）。 */
+function formActionArgs(
+  jobId: string,
+  fields: Record<string, string>,
+  headers: Record<string, string> = {},
+  url = `http://x/requester/jobs/${jobId}`,
+): Route.ActionArgs {
+  return {
+    request: new Request(url, {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: new URLSearchParams(fields),
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 该 Job 的账本分录（失败路径断言「不动账」用）。 */
+function jobLedger(jobId: string): Promise<{ memo: string; amount: number }[]> {
+  return workerRouteState
+    .repo!.listLedgerEntries()
+    .then((entries) =>
+      entries
+        .filter((entry) => entry.jobId === jobId)
+        .map((entry) => ({ memo: entry.memo, amount: entry.amount })),
+    );
+}
+
+/**
+ * 非法新价的共用断言：400 + invalidPrice 字段错误，价格、扣款、账本都
+ * 不动（去掉 action 里的判定这些用例就会变红）。
+ */
+async function expectInvalidPriceRejected(
+  route: Awaited<ReturnType<typeof loadRoutes>>,
+  job: Job,
+  price: string,
+): Promise<void> {
+  const cookie = await route.commitLogin(new Request("http://x/"), "requester-1");
+  const chargesBefore = workerRouteState.gateway!.charges.length;
+  const ledgerBefore = (await jobLedger(job.id)).length;
+
+  const result = (await route.requesterJobDetail.action(
+    formActionArgs(job.id, { intent: "changePrice", price }, { Cookie: cookie }),
+  )) as {
+    data: { fieldErrors: { price: string } };
+    init: ResponseInit;
+  };
+
+  expect(result.init.status).toBe(400);
+  expect(result.data.fieldErrors.price).toBe("invalidPrice");
+  expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+  expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+}
+
+describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () => {
+  it("open：canEdit true、paymentAvailable true、refund null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canEdit: boolean;
+      paymentAvailable: boolean;
+      refund: unknown;
+    };
+
+    expect(data.canEdit).toBe(true);
+    expect(data.paymentAvailable).toBe(true);
+    expect(data.refund).toBeNull();
+  });
+
+  it("已被 Grab：canEdit false（改价 / 取消入口不显示）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canEdit: boolean };
+
+    expect(data.canEdit).toBe(false);
+  });
+
+  it("网关不可用：paymentAvailable false（加价入口隐藏，action 也会拒）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    workerRouteState.paymentAvailable = false;
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { paymentAvailable: boolean };
+
+    expect(data.paymentAvailable).toBe(false);
+  });
+
+  it("cancelled：refund 下发 Job 价格与整笔退掉的 Service Fee", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { refund: { jobPriceCents: number; serviceFeeCents: number } | null };
+
+    // general-repair 费率 5% + NZ$0.30：12000 → 630，取消整单退。
+    expect(data.refund).toEqual({ jobPriceCents: 12000, serviceFeeCents: 630 });
+  });
+
+  it("降价再取消：Service Fee 退款取最后一条 Refund Service Fee，不是把退款分录加总", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    // 降价到 11000：先退 Service Fee 差额 50（memo 也是 Refund Service Fee）。
+    await marketplace.changeJobPrice("requester-1", job.id, 11000);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { refund: { jobPriceCents: number; serviceFeeCents: number } | null };
+
+    // 取消退的是净额 580（= 11000 的费率重算），不是 50 + 580 的和。
+    expect(data.refund).toEqual({ jobPriceCents: 11000, serviceFeeCents: 580 });
+  });
+});
+
+describe("/requester/jobs/:jobId action：改价（#394）", () => {
+  it("降价：302 回本页，价格更新、账本记两笔退款差额、不向网关收款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice", price: "110.00" }, {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(11000);
+    // 价差 -1000、费差 -50（11000 的费率重算是 580，已收 630）。
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memo: "Refund Secured Amount",
+          amount: 1000,
+        }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 50 }),
+      ]),
+    );
+    // 降价不调网关：只有发布那笔扣款。
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  });
+
+  it("加价：302 回本页，网关扣价差 + 费差，账本记两笔补付", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(13000);
+    // 价差 1000 + 费差 50（13000 的费率重算是 680，已收 630）一笔扣。
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore + 1);
+    expect(workerRouteState.gateway!.charges.at(-1)).toEqual({
+      requesterId: "requester-1",
+      amount: 1050,
+    });
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ memo: "Secured Amount", amount: 1000 }),
+        expect.objectContaining({ memo: "Service Fee", amount: 50 }),
+      ]),
+    );
+  });
+
+  it("网关不可用时加价：400 priceIncreaseUnavailable，不扣款、不记账、价格不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    workerRouteState.paymentAvailable = false;
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice", price: "130.00" }, {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { fieldErrors: { price: string }; priceValue: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.price).toBe("priceIncreaseUnavailable");
+    expect(result.data.priceValue).toBe("130.00");
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("新价等于原价：400 priceUnchanged，不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice", price: "120.00" }, {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { fieldErrors: { price: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.price).toBe("priceUnchanged");
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  // 金额是不可信输入：共用恶意用例集逐类别断言（#394 验收标准 2），
+  // 金额字段另加全角数字近形（fullWidthDigits）。
+  it.each([
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+    ...fullWidthDigits,
+  ])("非法新价（$label）：400 invalidPrice，不扣款、不记账", async ({ value }) => {
+    const route = await loadRoutes();
+    const job = await publishMyJob(route.marketplace);
+
+    await expectInvalidPriceRejected(route, job, value);
+  });
+
+  it.each([
+    { price: "-50.00", label: "负数" },
+    { price: "150.505", label: "三位小数" },
+    { price: "1000000.01", label: "超上限" },
+    { price: "0", label: "价格 0" },
+    { price: "1e3", label: "科学计数法" },
+  ])("边界外新价（$label）：返回对应字段错误，不动数据", async ({ price }) => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice", price }, {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { fieldErrors: { price: string } };
+      init: ResponseInit;
+    };
+    const expected: Record<string, string> = {
+      "-50.00": "invalidPrice",
+      "150.505": "invalidPrice",
+      "1000000.01": "priceTooHigh",
+      "0": "priceNotPositive",
+      "1e3": "invalidPrice",
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.price).toBe(expected[price]);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("price 字段不是字符串（缺字段）：400 invalidPrice，不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice" }, { Cookie: cookie }),
+    )) as {
+      data: { fieldErrors: { price: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.price).toBe("invalidPrice");
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+  });
+
+  it("price 字段是 File：400 invalidPrice，不调命令", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const form = new FormData();
+    form.set("intent", "changePrice");
+    form.set("price", new File(["150"], "price.txt"));
+
+    const result = (await requesterJobDetail.action({
+      request: new Request(`http://x/requester/jobs/${job.id}`, {
+        method: "post",
+        headers: { Origin: "http://x", Cookie: cookie },
+        body: form,
+      }),
+      params: { jobId: job.id },
+      context: {},
+    } as Route.ActionArgs)) as {
+      data: { fieldErrors: { price: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.price).toBe("invalidPrice");
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+  });
+
+  it("已被 Grab：伪造 POST 返回 409（conflict + intent），不回显 Core 的英文 message、不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "changePrice", price: "110.00" }, {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(result.data.intent).toBe("changePrice");
+    expect(JSON.stringify(result)).not.toContain("cannot");
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it.each(["delete", "", "ACCEPT"])(
+    "未知 intent（%s）：400，不动数据",
+    async (intent) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await publishMyJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const ledgerBefore = (await jobLedger(job.id)).length;
+
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent }, { Cookie: cookie }),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+      expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    },
+  );
+
+  it("intent 是 File：400，不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const form = new FormData();
+    form.set("intent", new File(["cancel"], "intent.txt"));
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action({
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+          body: form,
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
+  });
+});
+
+describe("/requester/jobs/:jobId action：取消（#394）", () => {
+  it("取消：302 回本页，Job 变 cancelled、账本记整单退款、不向网关收款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+    // 整单退款（#11 人的决定：Grab 前取消含 Service Fee）。
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memo: "Refund Secured Amount",
+          amount: 12000,
+        }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 630 }),
+      ]),
+    );
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  });
+
+  it("已取消：伪造 POST 返回 409（conflict + intent），不再退款", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(result.data.intent).toBe("cancel");
+    expect(JSON.stringify(result)).not.toContain("cannot");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("已被 Grab：伪造 POST 返回 409，Assignment 状态不动、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(await assignmentStatus(grabbed.id)).toBe("grabbed");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+});
+
+describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", () => {
+  it("Worker 提交 intent=cancel：403，不扣款、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("Operator 提交 intent=changePrice（.data 请求）：403，不扣款、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}.data`,
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("别人的单（intent=cancel，页面请求）：抛出 404，响应不带该单内容、不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await publishMyJob(marketplace);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(theirs.id, { intent: "cancel" }, { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+    expect((await workerRouteState.repo!.getJob(theirs.id))!.status).toBe(
+      "open",
+    );
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  });
+
+  it("别人的单（intent=changePrice，.data 请求）：同样 404", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await publishMyJob(marketplace);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          theirs.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${theirs.id}.data`,
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect((await workerRouteState.repo!.getJob(theirs.id))!.price).toBe(9000);
+  });
+
+  it("跨站 POST（外站 Origin，intent=cancel）：抛出 403，状态不动、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "cancel" },
+          { Cookie: cookie, Origin: "https://evil.example" },
+        ),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("跨站 POST（外站 Origin，intent=changePrice）：抛出 403，不扣款、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie, Origin: "https://evil.example" },
+        ),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 });
