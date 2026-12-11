@@ -2,8 +2,8 @@
 // 填手机号 → 填验证码 → 新号码选角色；action 按 intent 分派，成功后写
 // 30 天 cookie 会话（app/auth/session.server）并跳 redirectTo 指向的
 // 站内页面（#75：目标全程随查询参数 / 表单隐藏域携带，过 safeRedirectTo，
-// 外站一律回落 /）。语言暂时用 resolveLang(undefined)（默认英文），
-// 语言偏好在 #76 接入。
+// 外站一律回落 /）。界面语言读 lang cookie（#76 的机制；登录页只有未登录
+// 用户看得到，不走 users.lang）。
 import { Form, Link, data, redirect, useActionData, useLoaderData } from "react-router";
 import type { Route } from "./+types/login";
 
@@ -16,7 +16,8 @@ import {
 } from "../auth/session.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { resolveLang, t, type MessageKey } from "../i18n";
+import { getLang } from "../i18n/lang.server";
+import { t, type Lang, type MessageKey } from "../i18n";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -69,7 +70,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   if (await getCurrentUser(request)) {
     throw redirect(redirectTo);
   }
-  return { lang: resolveLang(undefined), redirectTo };
+  // 未登录：界面语言读 lang cookie；上面已查明未登录，传 undefined 免得
+  // getLang 再读一次会话。
+  return { lang: await getLang(request, { user: undefined }), redirectTo };
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -133,7 +136,7 @@ function PhoneStep({
   redirectTo,
   error,
 }: {
-  lang: ReturnType<typeof resolveLang>;
+  lang: Lang;
   redirectTo: string;
   error?: ActionData["error"];
 }) {
@@ -171,7 +174,7 @@ function CodeStep({
   redirectTo,
   error,
 }: {
-  lang: ReturnType<typeof resolveLang>;
+  lang: Lang;
   phone: string;
   redirectTo: string;
   error?: ActionData["error"];
@@ -226,7 +229,7 @@ function RoleStep({
   code,
   redirectTo,
 }: {
-  lang: ReturnType<typeof resolveLang>;
+  lang: Lang;
   phone: string;
   code: string;
   redirectTo: string;
@@ -258,7 +261,7 @@ function RoleStep({
 function renderStep(
   step: Step,
   actionData: ActionData | undefined,
-  lang: ReturnType<typeof resolveLang>,
+  lang: Lang,
   redirectTo: string,
 ) {
   const phone = actionData?.phone;

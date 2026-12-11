@@ -1,5 +1,5 @@
 // 界面文案的字典入口。字典按语言、按页面分文件；后续子票各自新增
-// `en/<页面>.ts` / `zh-CN/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
+// `en/<页面>.ts` / `zh-CN/<页面>.ts` / `zh-TW/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
 import enAuth from "./en/auth";
 import enCategory from "./en/category";
 import enCommon from "./en/common";
@@ -14,8 +14,15 @@ import zhCnError from "./zh-CN/error";
 import zhCnOperator from "./zh-CN/operator";
 import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
+import zhTwAuth from "./zh-TW/auth";
+import zhTwCategory from "./zh-TW/category";
+import zhTwCommon from "./zh-TW/common";
+import zhTwError from "./zh-TW/error";
+import zhTwOperator from "./zh-TW/operator";
+import zhTwRequester from "./zh-TW/requester";
+import zhTwWorker from "./zh-TW/worker";
 
-export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
+export const SUPPORTED_LANGS = ["en", "zh-CN", "zh-TW"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
 
 const en = {
@@ -36,10 +43,20 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnOperator,
   ...zhCnWorker,
 };
+const zhTW: Record<keyof typeof en, string> = {
+  ...zhTwCommon,
+  ...zhTwAuth,
+  ...zhTwCategory,
+  ...zhTwRequester,
+  ...zhTwError,
+  ...zhTwOperator,
+  ...zhTwWorker,
+};
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
   en,
   "zh-CN": zhCN,
+  "zh-TW": zhTW,
 };
 
 export type MessageKey = keyof typeof en;
@@ -132,6 +149,6 @@ export function resolveLang(value: unknown): Lang {
 export function t(lang: Lang, key: MessageKey): string {
   // 运行时兜底（#504）：当前语言字典缺该键、或 lang 不在字典里（脏值，
   // 见 resolveLang / getLang）时回退英文文案，不渲染 undefined、不抛错。
-  // 字典本身的完整性仍由 zhCN 的严格类型在编译期保证，这里只是兜底。
+  // 字典本身的完整性仍由 zhCN / zhTW 的严格类型在编译期保证，这里只是兜底。
   return dictionaries[lang]?.[key] ?? dictionaries.en[key];
 }

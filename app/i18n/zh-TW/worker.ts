@@ -1,0 +1,95 @@
+// 繁體中文字典，Worker 頁面的鍵（worker.*），與 en/worker.ts 的鍵集合一致
+//（Record<keyof typeof enWorker, string> 強制齊全；全量鍵在 index.ts 合併處校驗）。
+// 領域術語沿用 zh-CN 譯名的繁體（Grab「搶單」、Check-in「到場簽到」等），
+// 一般介面用字按台灣慣例（儲存、載入、字元、欄位、重新整理等）。
+import enWorker from "../en/worker";
+
+const zhTW: Record<keyof typeof enWorker, string> = {
+  "worker.shell.title": "可搶工單",
+  "worker.shell.navLabel": "Worker 主導覽",
+  // 可搶清單（#235）
+  "worker.jobs.metaTitle": "搶單 · Labors",
+  "worker.jobs.empty.title": "現在沒有可搶的工單",
+  "worker.jobs.empty.description": "新工單會出現在這裡，記得常回來看看。",
+  // 工單詳情（#235）：「搶單」是全站唯一的 accent 按鈕
+  "worker.jobDetail.metaTitle": "工單詳情 · Labors",
+  "worker.jobDetail.youReceive": "到手金額",
+  "worker.jobDetail.descriptionTitle": "工作內容",
+  "worker.jobDetail.grab": "搶單",
+  "worker.jobDetail.taken": "已被搶走",
+  "worker.jobDetail.backToList": "返回搶單",
+  // 質保期（#329）：搶單前顯示 Category 快照的天數
+  "worker.jobDetail.warranty": "質保",
+  "worker.jobDetail.warrantyDaysUnit": "天",
+  "worker.jobDetail.noWarranty": "無質保",
+  // Assignment 詳情（#235 最小版：標題 + 狀態 + 時間窗口）
+  "worker.assignment.metaTitle": "我的工單 · Labors",
+  "worker.assignment.backToJobs": "返回搶單",
+  // 到場簽到 / 完工憑證（#320）
+  "worker.assignment.checkIn.title": "到場簽到",
+  "worker.assignment.checkIn.photoLabel": "開工前照片",
+  "worker.assignment.checkIn.submit": "提交簽到",
+  "worker.assignment.evidence.title": "提交完工憑證",
+  "worker.assignment.evidence.photoLabel": "完工照片",
+  "worker.assignment.evidence.noteLabel": "完工說明",
+  "worker.assignment.evidence.submit": "提交完工憑證",
+  // 已提交內容的展示區
+  "worker.assignment.beforePhoto.title": "開工前照片",
+  "worker.assignment.submittedEvidence.title": "已提交的完工憑證",
+  // 定位（#40）：只在採集成功時提交；拿不到時照常提交
+  "worker.assignment.location.hint":
+    "提交時會嘗試取得你的定位；拒絕或取得失敗時將不附定位提交。",
+  "worker.assignment.location.locating": "正在取得定位…",
+  // 欄位錯誤與 409：文案不帶任何提交值（定位是隱私資料）
+  "worker.assignment.error.location.invalid": "定位讀取失敗，請重新提交。",
+  "worker.assignment.error.note.required": "請填寫完工說明。",
+  "worker.assignment.error.note.invalidCharacters": "說明裡有無法儲存的字元。",
+  "worker.assignment.error.note.tooLong": "說明最多 2000 字。",
+  "worker.assignment.error.photo.required": "請至少選擇一張照片。",
+  "worker.assignment.error.photo.invalid": "照片欄位無效。",
+  "worker.assignment.error.photo.tooMany": "最多 10 張照片。",
+  "worker.assignment.error.photo.tooLarge": "每張照片不超過 10 MB。",
+  // Core 拒絕照片證據（#404）：文案不寫死張數、不拚提交值
+  "worker.assignment.error.photo.tooFew": "照片張數不夠，請按本類目要求補拍。",
+  "worker.assignment.error.photo.capturedOutOfWindow":
+    "照片的拍攝時間不在允許範圍內，請重拍。",
+  "worker.assignment.error.photo.capturedAtMissing": "照片缺少拍攝時間，請重拍。",
+  "worker.assignment.error.conflict": "目前狀態不能再進行這個操作，請重新整理頁面。",
+  "worker.assignment.error.intent": "未知的表單提交。",
+  // Acceptance 之後顯示質保到期日（#329）
+  "worker.assignment.warrantyEndsAt": "質保到期日",
+  // 我的工單清單（#300）：進行中 / 已完成兩個分段
+  "worker.assignments.metaTitle": "我的工單 · Labors",
+  "worker.assignments.title": "我的工單",
+  "worker.assignments.inProgress": "進行中",
+  "worker.assignments.completed": "已完成",
+  "worker.assignments.empty.inProgress": "還沒有進行中的工單",
+  "worker.assignments.empty.completed": "還沒有已完成的工單",
+  // 我的工單：未結 Recovery 餘額提示（#334，金額由 Money 渲染）
+  "worker.assignments.recovery.title": "待扣回金額",
+  "worker.assignments.recovery.body": "這筆欠款會從你之後的打款裡扣回：",
+  // Worker 設定頁（#384）：類目 / 設備 / Service Area（常駐城區 + 半徑）
+  "worker.me.metaTitle": "我的設定 · Labors",
+  "worker.me.title": "我的設定",
+  "worker.me.description": "你的類目、設備與接單範圍決定你能看到哪些工單。",
+  "worker.me.section.serviceArea": "接單範圍",
+  "worker.me.section.categories": "類目",
+  "worker.me.section.equipment": "設備",
+  "worker.me.field.homeSuburb": "常駐城區",
+  "worker.me.field.homeCity": "城市",
+  "worker.me.field.radiusKm": "接單半徑（km）",
+  "worker.me.field.radiusKmHelp":
+    "工單城區距你的常駐城區在這個距離內時，你才能看到它。",
+  "worker.me.save": "儲存",
+  "worker.me.saving": "正在儲存…",
+  "worker.me.saved": "已儲存。",
+  // 錯誤碼 → 文案：不帶任何提交值（常駐城區是位置隱私資料）
+  "worker.me.error.required": "請填寫這個欄位。",
+  "worker.me.error.invalidCharacters": "這個欄位裡有無法儲存的字元。",
+  "worker.me.error.tooLong": "不能超過 100 個字元。",
+  "worker.me.error.invalid": "這個值無效。",
+  "worker.me.error.outOfRange": "半徑必須是 1 到 200 的整數。",
+  "worker.me.error.notFound": "查不到這個城區和城市的組合。",
+};
+
+export default zhTW;

@@ -202,6 +202,23 @@ test.describe.serial("主链路", () => {
     await expect(plumbingOption).toHaveText("Plumbing");
   });
 
+  // #505：加入繁体中文（zh-TW）字典。预置类目沿用 zh-CN 译名的繁体
+  //（plumbing → 水暖，字形相同）。断言完切回英文，不把语言偏好漏给
+  // 后面的步骤（同 #362 的写法）。
+  test("发布页：Category 下拉 zh-TW 显示「水暖」（#505）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    const plumbingOption = page
+      .getByLabel("Category")
+      .locator('option[value="plumbing"]');
+
+    await switchLang(page, "zh-TW", "/requester/jobs/new");
+    await expect(plumbingOption).toHaveText("水暖");
+
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(plumbingOption).toHaveText("Plumbing");
+  });
+
   // #383：发布页渲染四个 Equipment 复选框。生产构建没有支付网关，UI
   // 发不了单（发布结果的断言在路由测试），这里看渲染与双语显示名；
   // 勾选 → 确认 → 返回修改的回显由浏览器验收在开发服务上覆盖。

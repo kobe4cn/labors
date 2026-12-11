@@ -86,6 +86,26 @@ describe("/lang action：保存语言偏好", () => {
     expect(response.headers.get("Set-Cookie")).toContain("lang=");
   });
 
+  it("已登录 POST zh-TW：写 users.lang，也写 lang cookie", async () => {
+    const { lang, commitLogin } = await loadRoute();
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const session = await commitLogin(new Request("http://x/"), saved.id);
+
+    const response = (await lang.action(
+      postForm(new URLSearchParams({ lang: "zh-TW", redirectTo: "/" }), {
+        Cookie: session,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getUser(saved.id))?.lang).toBe("zh-TW");
+    expect(response.headers.get("Set-Cookie")).toContain("lang=");
+  });
+
   it("不受支持的 lang 值：回落 en", async () => {
     const { lang } = await loadRoute();
 

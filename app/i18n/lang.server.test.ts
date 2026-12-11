@@ -28,7 +28,7 @@ async function loadModules() {
 
 // 框架的 cookie 值是 base64(JSON) 编码（react-router createCookie 的默认
 // 行为），cookie 头统一用 serializeLangCookie 构造，不手写字面量。
-async function langCookieHeader(lang: "en" | "zh-CN"): Promise<string> {
+async function langCookieHeader(lang: Lang): Promise<string> {
   const { serializeLangCookie } = await loadModules();
   return serializeLangCookie(lang);
 }
@@ -83,6 +83,14 @@ describe("getLang：语言来源优先级", () => {
     expect(
       await getLang(requestWithCookie(await langCookieHeader("zh-CN"))),
     ).toBe("zh-CN");
+  });
+
+  it("未登录：用 lang cookie（zh-TW）", async () => {
+    const { getLang } = await loadModules();
+
+    expect(
+      await getLang(requestWithCookie(await langCookieHeader("zh-TW"))),
+    ).toBe("zh-TW");
   });
 
   it("未登录且没有 cookie：默认 en", async () => {
