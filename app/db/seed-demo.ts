@@ -62,6 +62,12 @@ interface DemoJob {
   };
   /** 所需 Equipment（#381）：语义是「全部都要有」，只在确有要求时给。 */
   requiredEquipment?: EquipmentId[];
+  /**
+   * 送货字段（#474）：delivery 类必填（含 dropoff / pickupReference /
+   * cargoSize / cargoWeightKg），别的 Category 传了不保存。取值是演示
+   * 数据，经 publishJob 在扣款前照常校验。
+   */
+  delivery?: unknown;
   /** 发布时刻距现在（负数为过去）。 */
   publishedOffset: number;
   /** Time Window 开始距发布时刻，以及持续时长。 */
@@ -81,12 +87,24 @@ export const DEMO_JOBS: DemoJob[] = [
     categoryId: "delivery",
     stage: "open",
     // 描述写「Ute or trailer needed」：Equipment 语义是全部都要有，
-    // 只要求 ute（#381）。
+    // 只要求 ute（#381）。地址是取货的 PlaceMakers Penrose（#474 起
+    // delivery 类必选取货地址），送达地址在 delivery 里。
     address: {
-      street: "128 Ponsonby Road",
-      suburb: "Ponsonby",
+      street: "12 Penrose Road",
+      suburb: "Mount Wellington",
       city: "Auckland",
-      postcode: "1011",
+      postcode: "1060",
+    },
+    delivery: {
+      dropoff: {
+        street: "128 Ponsonby Road",
+        suburb: "Ponsonby",
+        city: "Auckland",
+        postcode: "1011",
+      },
+      pickupReference: "PM-48213",
+      cargoSize: "12 lengths of 4.8 m timber",
+      cargoWeightKg: 180,
     },
     requiredEquipment: ["ute"],
     publishedOffset: -2 * HOUR,
@@ -307,6 +325,7 @@ async function runDemoJob(
     timeWindow: { start, end },
     address: demo.address,
     requiredEquipment: demo.requiredEquipment,
+    delivery: demo.delivery,
   });
   if (demo.stage === "open" || demo.worker === undefined) {
     return;

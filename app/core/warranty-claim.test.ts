@@ -263,8 +263,27 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
   });
 
   it("0 天 Category：拒绝", async () => {
+    // delivery 类发布必填送货字段（#474）：补齐取货地址与 delivery，
+    // 本用例只关心 0 天质保，字段取值同 marketplace.test.ts 的样例。
     const { claims, assignmentId } = await acceptedCtx({
       categoryId: "delivery",
+      address: {
+        street: "12 Penrose Road",
+        suburb: "Mount Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+      delivery: {
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      },
     });
 
     await expect(claims.raise("r1", assignmentId, DESCRIPTION)).rejects.toThrow(

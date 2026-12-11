@@ -1023,6 +1023,65 @@ describe("命令门面的角色收口", () => {
     });
   });
 
+  // 送货类可见性回归（#474 AC3，#12）：发一张字段齐全、要求 trailer 的
+  // delivery 单（经 publishJob，送货字段从本票起必填），对没有 trailer
+  // 的 Worker 不可见——与不存在一致；装备齐全的 Worker 能看到。
+  it("要求 trailer 的 delivery 单：没 trailer 的 Worker listOpenJobs 不出现、getJob undefined、grab 404；装备齐全的 Worker 能看到（#474）", async () => {
+    const { repo, marketplace } = setup();
+    // saveWorkerProfileFixture 固定给全部装备，没 trailer 的 Worker 直接
+    // 写 repo（常驻照夹具：Ōtāhuhu，50km 内，Category 全选）。
+    await repo.saveWorkerProfile({
+      userId: "worker-1",
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      radiusKm: 50,
+      categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+      equipment: ["ute", "car"],
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "delivery",
+      address: ADDRESS,
+      requiredEquipment: ["trailer"],
+      delivery: {
+        dropoff: {
+          street: "128 Ponsonby Road",
+          suburb: "Ponsonby",
+          city: "Auckland",
+          postcode: "1011",
+        },
+        pickupReference: "PM-48213",
+        cargoSize: "12 lengths of 4.8 m timber",
+        cargoWeightKg: 180,
+      },
+    });
+
+    // 没 trailer：列表里不出现、getJob 拿不到、grab 与不存在同款 404，
+    // Job 仍是 open、没有 Assignment。
+    await expect(worker.listOpenJobs()).resolves.toHaveLength(0);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("没 trailer 的 Worker grab", 404, () =>
+      worker.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+
+    // 装备齐全（补上 trailer）：同一张单可见，能 Grab。
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([
+      { id: job.id },
+    ]);
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({
+      id: job.id,
+      cargoSize: "12 lengths of 4.8 m timber",
+    });
+    await expect(worker.grab(job.id)).resolves.toMatchObject({
+      status: "grabbed",
+    });
+  });
+
   it("非本单 Worker 对别人已 Grab、但对自己不可见的单调 getJob 返回 undefined（本单例外只给本单 Worker，#387）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
