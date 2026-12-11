@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { InMemoryRepository } from "../core/fakes";
+import type { Lang } from "./index";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -155,6 +156,27 @@ describe("getLang：语言来源优先级", () => {
     expect(lang).toBe("en");
     expect(getUser).not.toHaveBeenCalled();
   });
+
+  it.each(["ZH-cn", " zh-CN", "fr", ""])(
+    "users.lang 存脏值 %j：回落 en，不把脏值原样传给页面（#504）",
+    async (lang) => {
+      const { getLang } = await loadModules();
+      // users.lang 是无约束的 text 列，库里可能存白名单外的脏值；user.lang
+      // 有值时优先于 cookie，所以 zh-CN 的 cookie 也不能把结果拽回去。
+      const saved = await state.repo!.createUser({
+        id: "worker-1",
+        phone: "+64210000002",
+        role: "worker",
+      });
+
+      const result = await getLang(
+        requestWithCookie(await langCookieHeader("zh-CN")),
+        { user: { ...saved, lang: lang as Lang } },
+      );
+
+      expect(result).toBe("en");
+    },
+  );
 });
 
 describe("serializeLangCookie", () => {
