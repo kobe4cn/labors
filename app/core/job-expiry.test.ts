@@ -1,0 +1,233 @@
+// jobExpiryRule 的到期行为（#391）：Time Window 开始仍无人 Grab 的
+// open Job 自动过期并整单退款。规则经 createMarketplace 的 dueRules
+// 注入，在 advanceToNow 的 exclusive("advance") 锁里执行，测试用
+// FakeClock 推进后调 advanceToNow 验证（与 warranty-claim 的超时
+// 规则同一套结构）。
+import { describe, expect, it, vi } from "vitest";
+
+import { balances } from "./ledger";
+import { jobExpiryRule } from "./job-expiry";
+import type { PublishJobInput } from "./marketplace";
+import { createMarketplace } from "./marketplace";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakePaymentGateway,
+  FakeSmsSender,
+  FakeTranslator,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "./fakes";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+const START = new Date("2026-12-09T08:00:00.000Z");
+
+function assert(condition: boolean): asserts condition {
+  if (!condition) {
+    throw new Error("assertion failed");
+  }
+}
+
+async function setup() {
+  const clock = new FakeClock(NOW);
+  const repo = new InMemoryRepository();
+  const marketplace = createMarketplace({
+    clock,
+    repo,
+    payments: new FakePaymentGateway(),
+    notifier: new FakeNotifier(),
+    translator: new FakeTranslator(),
+    photos: new InMemoryPhotoStore(),
+    sms: new FakeSmsSender(),
+    dueRules: [jobExpiryRule({ repo })],
+  });
+  return { clock, repo, marketplace };
+}
+
+function publishInput(requesterId: string): PublishJobInput {
+  return {
+    requesterId,
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    price: 10_000,
+    categoryId: "plumbing",
+    timeWindow: {
+      start: START,
+      end: new Date("2026-12-09T12:00:00.000Z"),
+    },
+  };
+}
+
+describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
+  it("到 Time Window 开始仍无人 Grab：Job 变 expired，账本按净额追加两笔退款，账户清零", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(4);
+    expect(entries[2]).toMatchObject({
+      at: START,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[3]).toMatchObject({
+      at: START,
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 530,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+
+    // 整单退干净：托管、Service Fee 与 Requester 的账户余额都归零
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+  });
+
+  it("改价后的 Job 过期：退款金额 = 账本净额（改后的价格与 Service Fee）", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.changeJobPrice("r1", job.id, 15_000);
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const refund = (await marketplace.getLedger()).filter((entry) =>
+      entry.memo.startsWith("Refund"),
+    );
+    expect(refund).toHaveLength(2);
+    expect(refund[0]).toMatchObject({
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 15_000,
+    });
+    // 15000 的 Service Fee = 780，不是发布时 10000 的 530
+    expect(refund[1]).toMatchObject({
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 780,
+    });
+    const after = balances(await marketplace.getLedger());
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+  });
+
+  it("早 1 毫秒不动：仍是 open、账本不追加", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    clock.set(new Date(START.getTime() - 1));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("已 Grab 的 Job 不动", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.grab("w1", job.id);
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("已取消的 Job 不动：取消时退过款，过期规则不再追加", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.cancelJob("r1", job.id);
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    // 取消的两笔退款之外没有新增
+    expect(await marketplace.getLedger()).toHaveLength(4);
+  });
+
+  it("连推两次只退一次", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(await marketplace.getLedger()).toHaveLength(4);
+  });
+
+  it("过期的 Job 不再出现在 listOpenJobs", async () => {
+    const { clock, marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    assert((await marketplace.listOpenJobs()).length === 1);
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+  });
+
+  it("一个 Job 处理失败（仓库抛错）不影响同一轮其他 Job，日志只写 job id 和错误类型", async () => {
+    const { clock, repo, marketplace } = await setup();
+    const first = await marketplace.publishJob(publishInput("r1"));
+    const second = await marketplace.publishJob(publishInput("r2"));
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // listJobs 按发布顺序处理：第一张 Job 落地时仓库抛错
+    vi.spyOn(repo, "transitionOpenJobWithEntries").mockImplementationOnce(() => {
+      throw new TypeError("boom");
+    });
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    // 第二张 Job 照样过期并整单退款
+    expect((await marketplace.getJob(second.id))?.status).toBe("expired");
+    expect(
+      (await marketplace.getLedger()).filter(
+        (entry) => entry.jobId === second.id,
+      ),
+    ).toHaveLength(4);
+    // 失败的那张保持 open、账本不动
+    expect((await marketplace.getJob(first.id))?.status).toBe("open");
+    expect(
+      (await marketplace.getLedger()).filter(
+        (entry) => entry.jobId === first.id,
+      ),
+    ).toHaveLength(2);
+
+    // 日志只写 job id 与错误类型，不打 message（可能含隐私）
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      `job expiry failed for job ${first.id}: TypeError`,
+    );
+    expect(error.mock.calls.flat().join(" ")).not.toContain("boom");
+    error.mockRestore();
+
+    // 失败的 Job 下一次推进重试：过期且只退一次
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+    expect((await marketplace.getJob(first.id))?.status).toBe("expired");
+    expect(
+      (await marketplace.getLedger()).filter(
+        (entry) => entry.jobId === first.id,
+      ),
+    ).toHaveLength(4);
+  });
+});

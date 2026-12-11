@@ -45,8 +45,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.accepted": "已验收",
   "common.status.paidOut": "已打款",
   "common.status.cancelled": "已取消",
+  "common.status.expired": "已过期",
   "common.status.rejected": "已拒绝",
   "common.status.disputed": "争议中",
+  "common.status.withdrawn": "已免责退出",
   // 价格
   "common.price.total": "合计应付",
   // UI 组件展示页（/dev/ui）

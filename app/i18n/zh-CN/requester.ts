@@ -98,6 +98,25 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
     "这一单当前无法在这里验收，刷新后查看最新状态。",
+  // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
+  "requester.jobDetail.manage.title": "改价或取消",
+  "requester.jobDetail.changePrice.label": "新的工单价格",
+  "requester.jobDetail.changePrice.submit": "更新价格",
+  // 路由层自有的两个改价字段错误码（#394）：parsePrice 的错误码复用
+  // requester.postJob.error.*，这两个键是本页自己的。
+  "requester.jobDetail.changePrice.error.priceUnchanged":
+    "新价格与当前价格相同。",
+  "requester.jobDetail.changePrice.error.priceIncreaseUnavailable":
+    "在线支付尚未开放，暂时不能加价；可以降价或取消工单。",
+  "requester.jobDetail.cancelJob.submit": "取消工单",
+  "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
+  // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
+  "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
+  // 取消后的退款金额区标题。
+  "requester.jobDetail.refund.title": "已退款",
+  // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
+  "requester.jobDetail.editConflict":
+    "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
 };
 
 export default zhCN;

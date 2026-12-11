@@ -21,6 +21,10 @@ const DETAIL_BASE = {
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
   serviceFeeCents: 900,
+  // #394 loader 新增：open 时才有改价 / 取消入口；退款区只在 cancelled。
+  canEdit: true,
+  paymentAvailable: true,
+  refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
 };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
@@ -38,10 +42,17 @@ type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
 
 const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
 
+/** action 返回的三种数据形状（#394）：accept 的 409 不带 intent，
+ * 改价 / 取消的带；改价的 400 带字段错误码与原样回传的输入。 */
+type DetailActionData =
+  | { conflict: true }
+  | { conflict: true; intent: "changePrice" | "cancel" }
+  | { fieldErrors: { price: string }; priceValue: string };
+
 function renderDetail(
   loaderData: DetailData,
   lang: Lang = "en",
-  actionData?: { conflict: true },
+  actionData?: DetailActionData,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -92,9 +103,10 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("Job price");
     expect(html).toContain("Service Fee");
     expect(html).toContain("Total due");
-    // 三个金额各出现一次：12000 / 900 / 12900（合计单独一行）。
-    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
-    expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
+    // Job 价格 / Service Fee 各两次：明细行 + 取消确认框里的退款两行
+    //（#394，弹窗关闭也在 DOM 里）；合计只在明细行。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
   });
 
@@ -106,7 +118,7 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
   });
 
   it("状态用 Assignment 的文案（common.status.grabbed）", () => {
-    const html = renderDetail({ ...DETAIL, status: "grabbed" });
+    const html = renderDetail({ ...DETAIL, status: "grabbed", canEdit: false });
 
     expect(html).toContain("Grabbed");
   });
@@ -124,8 +136,9 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).toContain("平台服务费");
     expect(html).toContain("合计应付");
     expect(html).toContain("返回我的工单");
-    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
-    expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
+    // 同 en：明细行 + 取消确认框各一次，合计一次。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
   });
 });
@@ -134,6 +147,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
   const PENDING: DetailData = {
     ...DETAIL,
     status: "evidenceSubmitted",
+    canEdit: false,
     acceptance: ACCEPTANCE,
   };
 
@@ -164,7 +178,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
-    const html = renderDetail({ ...DETAIL, status: "accepted" });
+    const html = renderDetail({ ...DETAIL, status: "accepted", canEdit: false });
 
     expect(html).not.toContain("Confirm acceptance");
     expect(html).not.toContain("Before start");
@@ -185,9 +199,11 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
   it("409 后 loader 重读成已验收（acceptance: null）：冲突文案仍然显示（PR #370 review）", () => {
     // 真实流程：409 时 shouldRevalidate 强制重读，状态已不是待验收，
     // 验收区消失；冲突文案不能跟着验收区一起消失。
-    const html = renderDetail({ ...DETAIL, status: "accepted" }, "en", {
-      conflict: true,
-    });
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted", canEdit: false },
+      "en",
+      { conflict: true },
+    );
 
     expect(html).toContain(
       "This job can no longer be accepted here. Refresh to see the latest status.",
@@ -202,6 +218,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       {
         ...DETAIL,
         status: "evidenceSubmitted",
+        canEdit: false,
         acceptance: ACCEPTANCE,
       },
       "zh-CN",
@@ -215,5 +232,102 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     expect(html).toContain("All done.");
     // 四张照片各一条（2 张 Check-in + 2 张完工，#407）。
     expect(html.match(/未提供定位/g)).toHaveLength(4);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () => {
+  const CANCELLED: DetailData = {
+    ...DETAIL,
+    status: "cancelled",
+    canEdit: false,
+    refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+  };
+
+  it("open：改价表单与取消入口都在，表单带 intent=changePrice 与当前价初值", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(html).toContain("Change price or cancel");
+    expect(html).toContain("New job price");
+    expect(html).toContain("Update price");
+    expect(html).toContain("Cancel job");
+    // 改价走 Form POST：hidden intent + 受控初值（当前价）。
+    expect(html).toContain('name="intent" value="changePrice"');
+    expect(html).toContain('name="price" value="120.00"');
+  });
+
+  it("已取消：不渲染改价表单与取消入口，徽章换成 Cancelled", () => {
+    const html = renderDetail(CANCELLED);
+
+    expect(html).not.toContain("Change price or cancel");
+    expect(html).not.toContain("Update price");
+    expect(html).not.toContain("Cancel job");
+    expect(html).not.toContain('name="intent"');
+    expect(html).toContain("Cancelled");
+  });
+
+  it("已取消：退款区两行金额分开显示（ADR 0004）", () => {
+    const html = renderDetail(CANCELLED);
+
+    expect(html).toContain("Refunded");
+    // Job 价格在价格明细与退款区各一次；Service Fee 净额 630 只在退款区
+    //（明细行的 900 是取消前的旧净额，退款行是账本里实际退的）。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+  });
+
+  it("改价 / 取消的 409（conflict + intent）：显示 editConflict 文案而不是验收的", () => {
+    const html = renderDetail(DETAIL, "en", { conflict: true, intent: "cancel" });
+
+    // 撇号被 HTML 转义成 &#x27;，断言不含撇号的片段。
+    expect(html).toContain("status has changed, so it can&#x27;t be changed or cancelled here");
+    expect(html).not.toContain("can no longer be accepted here");
+  });
+
+  it("改价的 400（priceUnchanged，输入未变）：字段错误回显", () => {
+    const html = renderDetail(DETAIL, "en", {
+      fieldErrors: { price: "priceUnchanged" },
+      priceValue: "120.00",
+    });
+
+    expect(html).toContain("This is already the current price.");
+  });
+
+  it("改价的 400 但输入已改（priceValue 不同）：不回显旧错误", () => {
+    const html = renderDetail(DETAIL, "en", {
+      fieldErrors: { price: "priceUnchanged" },
+      priceValue: "999.00",
+    });
+
+    expect(html).not.toContain("This is already the current price.");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", () => {
+  it("open：中文文案的改价卡标题、字段、两个按钮", () => {
+    const html = renderDetail(DETAIL, "zh-CN");
+
+    expect(html).toContain("改价或取消");
+    expect(html).toContain("新的工单价格");
+    expect(html).toContain("更新价格");
+    expect(html).toContain("取消工单");
+  });
+
+  it("已取消：退款区的中文标题与两行金额", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "cancelled",
+        canEdit: false,
+        refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("已退款");
+    expect(html).toContain("已取消");
+    expect(html).toContain("工单价格");
+    expect(html).toContain("平台服务费");
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
   });
 });
