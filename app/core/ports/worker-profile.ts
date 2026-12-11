@@ -72,7 +72,11 @@ export interface WorkerProfileRepository {
    * 同一 Worker 同一类型已有 pending 记录时抛 DuplicatePendingCredentialError。
    */
   createWorkerCredential(credential: WorkerCredential): Promise<WorkerCredential>;
-  /** 某个 Worker 的全部记录，按插入顺序（新申请在后）。 */
+  /**
+   * 某个 Worker 的全部记录，按插入顺序（新申请在后）。返回完整记录（含
+   * photoRef）：照片只给 Operator 审核（#14 决定 4），Worker 页面的 loader
+   * 必须剔掉 photoRef 再下发。
+   */
   listWorkerCredentials(workerId: string): Promise<WorkerCredential[]>;
   /** 待审核队列：按 submittedAt 升序，同值按插入顺序。 */
   listPendingCredentials(): Promise<WorkerCredential[]>;

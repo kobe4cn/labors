@@ -4,7 +4,7 @@
 // 以及执照号校验对共用恶意输入用例集的接线（照
 // malicious-inputs.test.ts 的结构：每个校验函数一个 describe、每个
 // 类别一个 it.each）。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   controlChars,
@@ -347,6 +347,27 @@ describe("applyForCredential 命令（FakeClock + InMemoryRepository）", () => 
     ).rejects.toMatchObject({ code: "duplicate-pending" });
     // 预检挡住：第二次连照片都没存。
     expect(deps.photos.puts).toHaveLength(1);
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toHaveLength(1);
+  });
+
+  it("预检之后、写入之前被并发申请抢先（仓库抛 DuplicatePendingCredentialError）：转成 duplicate-pending，不多写记录", async () => {
+    const deps = await setup();
+    await applyForCredential(deps, deps.worker.id, {
+      typeId: "electrician",
+      licenceNumber: "EW-1234567",
+      photo: "photo-bytes",
+    });
+    // 让第二次申请的预检看不到已有的 pending，模拟两次申请同时通过预检
+    vi.spyOn(deps.repo, "listWorkerCredentials").mockResolvedValueOnce([]);
+
+    const second = applyForCredential(deps, deps.worker.id, {
+      typeId: "electrician",
+      licenceNumber: "EW-7654321",
+      photo: "photo-bytes-2",
+    });
+
+    await expect(second).rejects.toBeInstanceOf(CredentialApplyRejectedError);
+    await expect(second).rejects.toMatchObject({ code: "duplicate-pending" });
     expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toHaveLength(1);
   });
 

@@ -253,7 +253,11 @@ export async function reviewWorkerCredential(
   return deps.repo.reviewCredential(id, review);
 }
 
-/** Worker 当前有效的 Credential 类型集合：随 now 变化（过期即退出集合）。 */
+/**
+ * Worker 当前有效的 Credential 类型集合：随 now 变化（过期即退出集合）。
+ * 不看类型是否 active：停用类型只是不再接受新申请，已核验且未过期的
+ * 记录照常有效（#493「停用只是不再被新使用」），影响 #499 Grab 与 #491 Tier。
+ */
 export async function validCredentialTypeIdsFor(
   repo: Repository,
   workerId: string,

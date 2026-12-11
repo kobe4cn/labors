@@ -1399,6 +1399,8 @@ export class PostgresRepository implements Repository {
     | { ok: true; credential: WorkerCredential }
     | { ok: false; reason: "not-found" | "not-pending" }
   > {
+    // 先挡掉不像 id 的输入（含 NUL 等），别让它打到库上变成 5xx。
+    if (!isPlausibleId(id)) return { ok: false, reason: "not-found" };
     // 条件更新（写法同 submitRepair）：并发的第二次审核等行锁释放后
     // 重查条件、更新 0 行，只有一次成功。
     const rows = await this.db
@@ -1420,7 +1422,6 @@ export class PostgresRepository implements Repository {
       return { ok: true, credential: workerCredentialFromRow(rows[0]) };
     }
     // 0 行再按 id 查一次，区分 not-found 与 not-pending。
-    if (!isPlausibleId(id)) return { ok: false, reason: "not-found" };
     const existing = await this.db
       .select({ status: schema.workerCredentials.status })
       .from(schema.workerCredentials)
