@@ -79,7 +79,16 @@ describe("validateVariationInput：金额", () => {
 });
 
 describe("validateVariationInput：说明", () => {
-  it.each([...controlChars, ...emptyAndLong, ...nonStrings])(
+  // 说明是自由文本：只剩空白（trim 后为空）或含 TAB/LF/CR 之外的 C0、
+  // DEL → 拒绝；TAB/LF/CR 夹在文本中间放行（见下面「多行说明」）。
+  const NOTE_FORBIDDEN_CHAR = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+  it.each([
+    ...controlChars.filter(
+      ({ value }) => value.trim() === "" || NOTE_FORBIDDEN_CHAR.test(value),
+    ),
+    ...emptyAndLong,
+    ...nonStrings,
+  ])(
     "$label：拒绝",
     ({ value }) => {
       expect(validateVariationInput(2_000, value)).toEqual({ ok: false });
@@ -98,6 +107,15 @@ describe("validateVariationInput：说明", () => {
       });
     },
   );
+
+  it("多行说明：夹在中间的 TAB/LF/CR 原样保存", () => {
+    const note = "Replace tap.\r\n\tAlso a new washer.";
+    expect(validateVariationInput(2_000, note)).toEqual({
+      ok: true,
+      amount: 2_000,
+      note,
+    });
+  });
 
   it("合法说明 trim 后返回，前后空白去掉", () => {
     expect(validateVariationInput(2_000, `  ${VALID_NOTE}  `)).toEqual({
