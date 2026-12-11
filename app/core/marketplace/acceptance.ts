@@ -12,6 +12,7 @@ import { assertCents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
 import {
   hasPendingVariation,
+  isVariationExpired,
   respondToLatestVariation,
   variationServiceFee,
 } from "../variation";
@@ -43,7 +44,8 @@ export interface AcceptanceCommands {
    * 固定部分（#18 的决定），零费率也照写一笔 0 元的 FEE。追加金额
    * 的累计上不设上限（上限规则另开票）。越权、状态不对、没有
    * Category 快照的旧 Job（费率无从取）都在扣款之前抛错：不扣款、
-   * 不记账。2 小时超时另票（#400 拆出的超时票）。
+   * 不记账。2 小时未回应由 advanceToNow 的 autoRejectVariationDue
+   * 视为拒绝（#400 拆 2/2）。
    */
   approveVariation(
     requesterId: string,
@@ -173,6 +175,32 @@ export async function remindDue(
     await repo.transitionAssignment(
       { ...current, reminderSentAt: now },
       preconditionOf("evidenceSubmitted", current),
+    );
+  }
+}
+
+/**
+ * 2 小时未回应视为拒绝（#400 拆 2/2）：advanceToNow 内置规则，在
+ * 剩 12 小时验收提醒（remindDue）之后、过期前 24 小时加价提醒
+ * （remindExpiryDue）之前执行。超时拒绝与手动拒绝同一口径：不调
+ * payments、不写账本、不发通知——拒绝（含超时拒绝）不退 Service
+ * Fee（ADR 0004），0 元的「拒绝」账目也不写（#18 的决定），
+ * respondedAt 记推进时刻。transitionAssignment 返回 undefined 说明
+ * 并发下已被 Requester 先回应（批准 / 拒绝）或提交完工抢先落库，
+ * 跳过而不是抛错中断整个推进。
+ */
+export async function autoRejectVariationDue(
+  ctx: MarketplaceContext,
+  now: Date,
+): Promise<void> {
+  const { repo } = ctx;
+  for (const current of await repo.listAssignments()) {
+    if (!isVariationExpired(current, now)) {
+      continue;
+    }
+    await repo.transitionAssignment(
+      respondToLatestVariation(current, "rejected", now),
+      preconditionOf("checkedIn", current),
     );
   }
 }
