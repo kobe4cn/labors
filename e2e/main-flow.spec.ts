@@ -25,6 +25,7 @@ import {
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
+  publishE2eOverlappingJob,
   rejectOnce,
   runE2ePayout,
   submitEvidence,
@@ -588,6 +589,40 @@ test.describe.serial("主链路", () => {
     await expect(taken).toBeVisible();
     await expect(taken).toBeDisabled();
     await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
+  });
+
+  test("worker-2 抢时间窗重叠的单：按钮上方出现拦截原因，按钮仍可点（#483）", async () => {
+    // worker-2 已 Grab 的单（夹具代抢）与这张单的 Time Window 完全重叠
+    //（#479）：点 Grab 被 action 以 409 + grabRejected 拦下，原位显示
+    // role=alert 的原因提示；Job 仍是 open，按钮保持可点（不是 Already
+    // grabbed）。并发上限的提示走路由测试（e2e 的 newcomer 上限已放宽）。
+    const page = worker2Page!;
+    const held = await publishE2eJob("requester-1", "E2E overlap held job");
+    await grab("worker-2", held.id);
+    const overlap = await publishE2eOverlappingJob(
+      "requester-1",
+      held,
+      "E2E overlap job",
+    );
+
+    await page.goto(`/worker/jobs/${overlap.id}`);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeVisible();
+    await grabButton.click();
+
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText(
+      "You already have a job that overlaps this time window.",
+    );
+    await expect(grabButton).toBeEnabled();
+    await expect(
+      page.getByRole("button", { name: "Already grabbed" }),
+    ).toHaveCount(0);
+    // 拦下不等于被抢走：刷新后这张单仍可抢（不是 taken）。
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeVisible();
   });
 
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
