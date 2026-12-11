@@ -40,11 +40,7 @@ function expectRejected(input: unknown): void {
 }
 
 /** 断言拒绝且带对应的 field 与 code（文案按 code 生成，见 jobs.ts）。 */
-function expectRejectedWith(
-  input: unknown,
-  field: string,
-  code: string,
-): void {
+function expectRejectedWith(input: unknown, field: string, code: string): void {
   let caught: unknown;
   try {
     normalizeDeliveryFields("delivery", input);
@@ -136,7 +132,7 @@ describe("normalizeDeliveryFields 的 Category 判断（#474）", () => {
       }
       const message = (caught as Error).message;
       expect(message).not.toContain("evil.com");
-      expect(message).not.toContain("secret-cargo");
+      expect(message).not.toContain("secret");
       expect(message).not.toContain("13579");
     }
   });

@@ -185,8 +185,16 @@ const FORBIDDEN_CELLS: Array<{
   roles: UserRole[];
   call: (commands: Commands) => Promise<unknown>;
 }> = [
-  { command: "publishJob", roles: ["worker", "operator"], call: (c) => c.publishJob(publishInput()) },
-  { command: "accept", roles: ["worker", "operator"], call: (c) => c.accept("assignment-1") },
+  {
+    command: "publishJob",
+    roles: ["worker", "operator"],
+    call: (c) => c.publishJob(publishInput()),
+  },
+  {
+    command: "accept",
+    roles: ["worker", "operator"],
+    call: (c) => c.accept("assignment-1"),
+  },
   {
     command: "reject",
     roles: ["worker", "operator"],
@@ -196,7 +204,11 @@ const FORBIDDEN_CELLS: Array<{
         photos: ["rejection-photo-bytes"],
       }),
   },
-  { command: "grab", roles: ["requester", "operator"], call: (c) => c.grab("job-1") },
+  {
+    command: "grab",
+    roles: ["requester", "operator"],
+    call: (c) => c.grab("job-1"),
+  },
   {
     command: "checkIn",
     roles: ["requester", "operator"],
@@ -211,40 +223,78 @@ const FORBIDDEN_CELLS: Array<{
         note: { text: "done", lang: "en" },
       }),
   },
-  { command: "raiseDispute", roles: ["requester", "operator"], call: (c) => c.raiseDispute("assignment-1") },
-  { command: "changeJobPrice", roles: ["worker", "operator"], call: (c) => c.changeJobPrice("job-1", 20_000) },
-  { command: "cancelJob", roles: ["worker", "operator"], call: (c) => c.cancelJob("job-1") },
-  { command: "runPayout", roles: ["requester", "worker"], call: (c) => c.runPayout() },
-  { command: "advanceToNow", roles: ["requester", "worker"], call: (c) => c.advanceToNow() },
-  { command: "listPayouts", roles: ["requester", "worker"], call: (c) => c.listPayouts() },
-  { command: "getLedger", roles: ["requester", "worker"], call: (c) => c.getLedger() },
+  {
+    command: "raiseDispute",
+    roles: ["requester", "operator"],
+    call: (c) => c.raiseDispute("assignment-1"),
+  },
+  {
+    command: "changeJobPrice",
+    roles: ["worker", "operator"],
+    call: (c) => c.changeJobPrice("job-1", 20_000),
+  },
+  {
+    command: "cancelJob",
+    roles: ["worker", "operator"],
+    call: (c) => c.cancelJob("job-1"),
+  },
+  {
+    command: "runPayout",
+    roles: ["requester", "worker"],
+    call: (c) => c.runPayout(),
+  },
+  {
+    command: "advanceToNow",
+    roles: ["requester", "worker"],
+    call: (c) => c.advanceToNow(),
+  },
+  {
+    command: "listPayouts",
+    roles: ["requester", "worker"],
+    call: (c) => c.listPayouts(),
+  },
+  {
+    command: "getLedger",
+    roles: ["requester", "worker"],
+    call: (c) => c.getLedger(),
+  },
   {
     command: "registerOrganization",
     roles: ["worker", "operator"],
-    call: (c) => c.registerOrganization({ name: "Acme", nzbn: "1234567890123" }),
+    call: (c) =>
+      c.registerOrganization({ name: "Acme", nzbn: "1234567890123" }),
   },
   {
     command: "addOrganizationMember",
     roles: ["worker", "operator"],
-    call: (c) => c.addOrganizationMember("00000000-0000-0000-0000-000000000000", "021 000 0001"),
+    call: (c) =>
+      c.addOrganizationMember(
+        "00000000-0000-0000-0000-000000000000",
+        "021 000 0001",
+      ),
   },
   {
     command: "removeOrganizationMember",
     roles: ["worker", "operator"],
     call: (c) =>
-      c.removeOrganizationMember("00000000-0000-0000-0000-000000000000", "requester-1"),
+      c.removeOrganizationMember(
+        "00000000-0000-0000-0000-000000000000",
+        "requester-1",
+      ),
   },
   {
     command: "listOrganizationJobs",
     roles: ["worker", "operator"],
-    call: (c) =>
-      c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
+    call: (c) => c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
   },
   {
     command: "raiseWarrantyClaim",
     roles: ["worker", "operator"],
     call: (c) =>
-      c.raiseWarrantyClaim("assignment-1", { text: "Leaking again.", lang: "en" }),
+      c.raiseWarrantyClaim("assignment-1", {
+        text: "Leaking again.",
+        lang: "en",
+      }),
   },
   {
     command: "confirmWarrantyRepair",
@@ -313,9 +363,8 @@ describe("命令门面的角色收口", () => {
           warrantyClaims,
           disputes,
         );
-        await expectForbidden(
-          `${role} 调 ${command} 应被拒`,
-          () => call(commands),
+        await expectForbidden(`${role} 调 ${command} 应被拒`, () =>
+          call(commands),
         );
       }
     }
@@ -401,9 +450,9 @@ describe("命令门面的角色收口", () => {
         photos: ["rejection-photo-bytes"],
       }),
     ).rejects.toThrow(/cannot be rejected/);
-    expect(
-      (await marketplace.getAssignment(assignment.id))?.status,
-    ).toBe("evidenceSubmitted");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
   });
 
   it("grab、checkIn、submitCompletionEvidence：Worker 自己能走到底", async () => {
@@ -431,9 +480,14 @@ describe("命令门面的角色收口", () => {
     await saveWorkerProfileFixture(repo, "worker-1");
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
@@ -455,9 +509,14 @@ describe("命令门面的角色收口", () => {
     await saveWorkerProfileFixture(repo, "worker-1");
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
@@ -618,9 +677,9 @@ describe("命令门面的角色收口", () => {
 
     // getAssignment 仍对所有登录用户开放；定位按查看者裁剪见下一条用例。
     for (const commands of [requester, worker, operator, otherWorker]) {
-      await expect(commands.getAssignment(assignment.id)).resolves.toMatchObject(
-        { id: assignment.id, workerId: "worker-1" },
-      );
+      await expect(
+        commands.getAssignment(assignment.id),
+      ).resolves.toMatchObject({ id: assignment.id, workerId: "worker-1" });
     }
   });
 
@@ -634,7 +693,10 @@ describe("命令门面的角色收口", () => {
     const otherWorker = commandsAs(marketplace, "worker", "worker-2");
     const otherRequester = commandsAs(marketplace, "requester", "requester-2");
 
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     const assignment = await worker.grab(job.id);
     // 定位样例照 app/core/marketplace.test.ts：存库时坐标 4 位小数、精度取整。
     const checkInFix = {
@@ -748,9 +810,14 @@ describe("命令门面的角色收口", () => {
       marketplace,
     );
 
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
@@ -772,9 +839,14 @@ describe("命令门面的角色收口", () => {
     const worker = commandsFor(USERS.worker, marketplace);
     const operator = commandsFor(USERS.operator, marketplace);
 
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
@@ -815,7 +887,10 @@ describe("命令门面的角色收口", () => {
     });
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     await worker.grab(job.id);
 
     await expect(worker.getJobContact(job.id)).resolves.toEqual({
@@ -837,7 +912,10 @@ describe("命令门面的角色收口", () => {
     });
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
 
     // 没 Grab 的 Worker：Job 可见（suburb / 城市），但三个命令的结果里
     // 都不能出现街道、postcode、电话这些特征串。
@@ -873,9 +951,14 @@ describe("命令门面的角色收口", () => {
     });
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
-    const job = await requester.publishJob({ ...publishInput(), address: ADDRESS });
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
     const assignment = await worker.grab(job.id);
-    await worker.checkIn(assignment.id, { beforePhotos: ["before-photo-bytes"] });
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
@@ -899,7 +982,9 @@ describe("命令门面的角色收口", () => {
 
     // 补了资料（Ōtāhuhu、50km）：Job 可见，列表里有。
     await saveWorkerProfileFixture(repo, "worker-1");
-    await expect(worker.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([
+      { id: job.id },
+    ]);
 
     // 挪到 Christchurch：同一张 Job 不可见，grab 仍 404、状态不变。
     await saveWorkerProfileFixture(repo, "worker-1", {
@@ -1077,6 +1162,15 @@ describe("命令门面的角色收口", () => {
       id: job.id,
       cargoSize: "12 lengths of 4.8 m timber",
     });
+    // Grab 前装备齐全也拿不到送货隐私字段（Pickup Reference、送达地址）。
+    for (const seen of [
+      await worker.getJob(job.id),
+      await worker.listOpenJobs(),
+    ]) {
+      const text = JSON.stringify(seen);
+      expect(text).not.toContain("PM-48213");
+      expect(text).not.toContain("128 Ponsonby Road");
+    }
     await expect(worker.grab(job.id)).resolves.toMatchObject({
       status: "grabbed",
     });
@@ -1336,11 +1430,7 @@ describe("Warranty Claim 命令（#356）", () => {
       phone: "+64210000099",
       role: "worker",
     });
-    await financeOperator.assignWarrantyRepair(
-      raised.id,
-      "worker-2",
-      "80.00",
-    );
+    await financeOperator.assignWarrantyRepair(raised.id, "worker-2", "80.00");
     const assignee = commandsFor(
       { ...USERS.worker, id: "worker-2" },
       marketplace,
@@ -1492,10 +1582,9 @@ describe("Dispute 裁决命令（#424）", () => {
       disputes,
     );
 
-    const submitted = await generalOperator.submitDisputeVerdict(
-      assignmentId,
-      { kind: "payWorker" },
-    );
+    const submitted = await generalOperator.submitDisputeVerdict(assignmentId, {
+      kind: "payWorker",
+    });
 
     expect(submitted).toMatchObject({
       assignmentId,
@@ -1530,8 +1619,14 @@ describe("Dispute 裁决命令（#424）", () => {
       ["general", { ...USERS.operator, operatorPermission: "general" }],
       ["未设权限", USERS.operator],
       ["null", { ...USERS.operator, operatorPermission: null as never }],
-      ["大小写不同", { ...USERS.operator, operatorPermission: "Finance" as never }],
-      ["带空格", { ...USERS.operator, operatorPermission: " finance " as never }],
+      [
+        "大小写不同",
+        { ...USERS.operator, operatorPermission: "Finance" as never },
+      ],
+      [
+        "带空格",
+        { ...USERS.operator, operatorPermission: " finance " as never },
+      ],
       ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
     ] as const;
     for (const [label, user] of denied) {
@@ -1542,8 +1637,9 @@ describe("Dispute 裁决命令（#424）", () => {
         undefined,
         disputes,
       );
-      await expectForbidden(`${label}的 Operator 调 confirmDisputeVerdict`, () =>
-        commands.confirmDisputeVerdict(assignmentId),
+      await expectForbidden(
+        `${label}的 Operator 调 confirmDisputeVerdict`,
+        () => commands.confirmDisputeVerdict(assignmentId),
       );
     }
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
@@ -1563,7 +1659,12 @@ describe("Dispute 裁决命令（#424）", () => {
 
     for (const [label, user] of callers) {
       // 第四参照现有路由的接法带上，第五参 disputes 不传（#424 还没接进路由）
-      const commands = commandsFor(user, marketplace, undefined, warrantyClaims);
+      const commands = commandsFor(
+        user,
+        marketplace,
+        undefined,
+        warrantyClaims,
+      );
       await expectForbidden(`${label} 调 submitDisputeVerdict`, () =>
         commands.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
       );
@@ -1664,7 +1765,13 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
   }
 
   function workerCommands(marketplace: Marketplace, disputes?: Disputes) {
-    return commandsFor(USERS.worker, marketplace, undefined, undefined, disputes);
+    return commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
   }
 
   function expectSuburbOnly(label: string, view: Job | undefined) {
@@ -1702,10 +1809,14 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
-      const confirmed = await financeOperator.confirmDisputeVerdict(assignmentId);
+      const confirmed =
+        await financeOperator.confirmDisputeVerdict(assignmentId);
       expect(confirmed.resolvedAt).toEqual(NOW);
 
-      expectSuburbOnly(kind, await workerCommands(marketplace, disputes).getJob(jobId));
+      expectSuburbOnly(
+        kind,
+        await workerCommands(marketplace, disputes).getJob(jobId),
+      );
     },
   );
 
@@ -2022,9 +2133,9 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // 拒绝时不产生任何副作用：Job 数、扣款次数不变，Assignment 原样。
     expect((await repo.listJobs()).length).toBe(jobsBefore);
     expect(payments.charges).toHaveLength(1);
-    expect(
-      (await marketplace.getAssignment(assignment.id))?.status,
-    ).toBe("evidenceSubmitted");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
   });
 
   it("不是 Member 的 requester 带 onBehalfOf 一律 403；未接 Organizations 的两参 commandsFor，以 Organization 名义的操作和组织管理一律 403（AC2、#9）", async () => {
@@ -2173,13 +2284,10 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       a.removeOrganizationMember(org.id, "a\u0000b"),
     );
     await expectForbidden("userId 非字符串（数组）移成员", () =>
-      a.removeOrganizationMember(
-        org.id,
-        ["requester-1"] as unknown as string,
-      ),
+      a.removeOrganizationMember(org.id, ["requester-1"] as unknown as string),
     );
     // 被挡下的调用没有副作用：没发布 Job、没扣款。
-    expect((await repo.listJobs())).toHaveLength(0);
+    expect(await repo.listJobs()).toHaveLength(0);
     expect(payments.charges).toHaveLength(0);
   });
 

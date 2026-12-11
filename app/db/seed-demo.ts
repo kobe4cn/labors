@@ -79,7 +79,7 @@ const en = (text: string): LocalizedText => ({ text, lang: "en" });
 
 export const DEMO_JOBS: DemoJob[] = [
   {
-    title: "Pick up timber from PlaceMakers and deliver to Ponsonby",
+    title: "Pick up timber from PlaceMakers",
     description: en(
       "12 lengths of 90x45 framing timber, about 4.8 m each. Ute or trailer needed. Drop off at the side gate.",
     ),
@@ -208,7 +208,9 @@ export const DEMO_JOBS: DemoJob[] = [
   },
   {
     title: "Move a three-seater sofa to the upstairs lounge",
-    description: en("Two people needed. Narrow staircase, please bring straps."),
+    description: en(
+      "Two people needed. Narrow staircase, please bring straps.",
+    ),
     price: 9000,
     categoryId: "moving",
     stage: "accepted",
@@ -225,7 +227,9 @@ export const DEMO_JOBS: DemoJob[] = [
   },
   {
     title: "Steam-clean lounge carpet",
-    description: en("Lounge carpet about 25 m². Wine stain near the fireplace."),
+    description: en(
+      "Lounge carpet about 25 m². Wine stain near the fireplace.",
+    ),
     price: 22000,
     categoryId: "carpet-cleaning",
     stage: "disputed",
@@ -348,7 +352,9 @@ async function runDemoJob(
   const assignment = await marketplace.grab(worker, job.id);
   if (!reaches(demo.stage, "checkedIn")) return;
 
-  clock.set(new Date(Math.min(start.getTime(), now.getTime() - 50 * 60 * 1000)));
+  clock.set(
+    new Date(Math.min(start.getTime(), now.getTime() - 50 * 60 * 1000)),
+  );
   await marketplace.checkIn(worker, assignment.id, {
     beforePhotos: [PLACEHOLDER_PNG],
   });
