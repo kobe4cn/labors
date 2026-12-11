@@ -107,7 +107,7 @@ Worker 提交完工时附带的现场拍摄照片和说明，带时间和定位�
 _Avoid_: 凭据、Proof、Attachment
 
 **Variation**:
-Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付；补付的金额按发布时的同一费率另收 Service Fee 的比例部分（不再收固定部分）。
+Worker 在现场发现实际工作超出 Job 描述时，向 Requester 提出的追加金额和内容，需要 Requester 同意并补付；补付的金额按发布时的同一费率另收 Service Fee 的比例部分（不再收固定部分）。同一个 Assignment 已批准和待批准的 Variation 金额累计不能超过 Job 价格；超出的 Variation 不能提出，改动这么大应由 Requester 另发一张 Job。
 _Avoid_: 加价、Change order、Extra
 
 **Acceptance**:
