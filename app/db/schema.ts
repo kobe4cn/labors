@@ -32,7 +32,10 @@ import type {
   UserRole,
   Variation,
 } from "../core/ports";
-import type { WarrantyClaimStatus } from "../core/warranty-claim";
+import type {
+  WarrantyClaimStatus,
+  WarrantyRepairStatus,
+} from "../core/warranty-claim";
 
 /**
  * Marketplace Core 实体的 PostgreSQL 表结构（ADR 0005：Drizzle 只出现在
@@ -216,6 +219,44 @@ export const warrantyClaims = pgTable(
     uniqueIndex("warranty_claims_one_open_per_assignment")
       .on(table.assignmentId)
       .where(sql`status in ('open', 'accepted', 'repairSubmitted')`),
+  ],
+);
+
+/**
+ * 返修单（#458，#332 决定 4A）：财务 Operator 对 refused / timedOut 的
+ * Claim 指派另一名 Worker 返修。job_id 存 claim.job_id（额度按 Job 汇总，
+ * 不设外键，同 warranty_claims.job_id）；fee 指派时只占 Guarantee 累计
+ * 额度、不写账本（Requester 确认后入账，4b）。「一张 Claim 至多一张
+ * 进行中返修单」由 partial unique index 兜底——应用层先做 Claim 的条件
+ * 状态流转（reassigned 后不能再指派），并发下同时插入时靠它保证只有
+ * 一张（与 warranty_claims_one_open_per_assignment 同一写法）。
+ */
+export const warrantyRepairs = pgTable(
+  "warranty_repairs",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    claimId: text("claim_id")
+      .notNull()
+      .references(() => warrantyClaims.id),
+    jobId: text("job_id").notNull(),
+    /** 被指派的另一名 Worker（不是 Claim 存的原 Worker）。 */
+    workerId: text("worker_id").notNull(),
+    fee: cents("fee"),
+    status: text("status").$type<WarrantyRepairStatus>().notNull(),
+    assignedBy: text("assigned_by").notNull(),
+    assignedAt: at("assigned_at"),
+    submittedAt: timestamp("submitted_at", { withTimezone: true, mode: "date" }),
+    completedAt: timestamp("completed_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+  },
+  (table) => [
+    index("warranty_repairs_claim_id_idx").on(table.claimId),
+    uniqueIndex("warranty_repairs_one_active_per_claim")
+      .on(table.claimId)
+      .where(sql`status in ('assigned', 'submitted')`),
   ],
 );
 
