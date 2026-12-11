@@ -29,6 +29,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.date.help": "时间均为新西兰本地时间。",
   "requester.postJob.field.start": "开始时间",
   "requester.postJob.field.end": "结束时间",
+  // 地址四字段（#382）：street / suburb / city / postcode，发布后 Worker
+  // 按 suburb 中心点判可见性（ADR 0009）。
+  "requester.postJob.field.addressStreet": "街道地址",
+  "requester.postJob.field.addressSuburb": "城区",
+  "requester.postJob.field.addressCity": "城市",
+  "requester.postJob.field.addressPostcode": "邮编",
   "requester.postJob.submit": "确认并付款",
   "requester.postJob.testPayment.title": "测试支付",
   "requester.postJob.testPayment.body": "测试支付，不会真实扣款。",
@@ -45,6 +51,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.error.invalidCharacters": "这一项包含不可见或无法识别的字符。",
   "requester.postJob.error.invalidDate": "请输入有效日期（YYYY-MM-DD）。",
   "requester.postJob.error.invalidTime": "请输入有效时间（HH:MM）。",
+  // 地址 postcode 的格式错误（#382）；不回显用户输入。
+  "requester.postJob.error.invalidPostcode": "请输入 4 位数字的邮编，如 1062。",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
   "requester.postJob.error.startInPast": "开始时间不能早于现在。",
   "requester.postJob.error.startTooFar": "开始时间不能晚于发布后 60 天。",
@@ -60,6 +68,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.review.belowTitle": "价格低于建议区间",
   "requester.postJob.review.publish": "仍按此价发布",
   "requester.postJob.review.edit": "返回修改价格",
+  // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
+  "requester.postJob.review.outOfAreaTitle": "该地址不在可匹配范围内",
+  "requester.postJob.review.outOfAreaBody": "Worker 可能看不到这一单。",
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.backToList": "返回我的工单",

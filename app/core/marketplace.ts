@@ -10,6 +10,7 @@ import type { LedgerEntry } from "./ledger";
 import { balances } from "./ledger";
 import { serviceFeeFor, snapshotOf } from "./category";
 import { normalizeGeoFix } from "./geo-fix";
+import { EvidenceRejectedError } from "./evidence-rejected";
 import { refundEntriesForJob } from "./job-refund";
 import { normalizeJobAddress } from "./job-address";
 import { safePhotoContentType } from "./photo-content-type";
@@ -197,7 +198,11 @@ export interface Marketplace {
       location?: unknown;
     },
   ): Promise<Assignment>;
-  /** Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。 */
+  /**
+   * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
+   * 张数不得少于该 Job 发布时 Category 快照的 minPhotos（默认 2，#405），
+   * 不足抛 EvidenceRejectedError("tooFewPhotos")，不上传照片、不推进状态。
+   */
   submitCompletionEvidence(
     workerId: string,
     assignmentId: string,
@@ -715,6 +720,13 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
         );
+      }
+      // 完工照片按发布时的 Category 快照检查最少张数（#405，
+      // GLOSSARY「Completion Evidence」）：不足整单拒绝，不上传照片、
+      // 不推进状态；旧 Job 没有 category 快照时按默认 2 张。
+      const job = await repo.getJob(current.jobId);
+      if (input.photos.length < (job?.category?.minPhotos ?? 2)) {
+        throw new EvidenceRejectedError("tooFewPhotos");
       }
       // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
       const location =

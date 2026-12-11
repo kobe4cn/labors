@@ -11,6 +11,8 @@ import {
   fullWidthDigits,
   invisibleAndBidi,
   nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
 } from "../test/malicious-inputs";
 import {
   MAX_DESCRIPTION_LENGTH,
@@ -30,6 +32,10 @@ function validForm(): FormData {
   form.set("start", "09:00");
   form.set("end", "11:00");
   form.set("categoryId", "plumbing");
+  form.set("addressStreet", "1 Main St");
+  form.set("addressSuburb", "Ōtāhuhu");
+  form.set("addressCity", "Auckland");
+  form.set("addressPostcode", "1062");
   return form;
 }
 
@@ -43,12 +49,36 @@ describe("parsePublishForm：合法输入", () => {
         description: "Mow the lawn and trim the edges.",
         price: 15000,
         categoryId: "plumbing",
+        address: {
+          street: "1 Main St",
+          suburb: "Ōtāhuhu",
+          city: "Auckland",
+          postcode: "1062",
+        },
         timeWindow: {
           start: new Date("2027-01-14T20:00:00.000Z"),
           end: new Date("2027-01-14T22:00:00.000Z"),
         },
       },
     });
+  });
+
+  it("地址四个字段 trim 后入库：首尾空白不算内容（#382）", () => {
+    const form = validForm();
+    form.set("addressStreet", "  1 Main St  ");
+    form.set("addressSuburb", " Ōtāhuhu ");
+    form.set("addressCity", "\tAuckland\t");
+    form.set("addressPostcode", " 1062 ");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.address).toEqual({
+        street: "1 Main St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      });
+    }
   });
 
   it("标题 / 描述 trim 后入库：首尾空白不算内容", () => {
@@ -211,6 +241,10 @@ describe("parsePublishForm：非字符串值（File 等）", () => {
         start: "required",
         end: "required",
         categoryId: "required",
+        addressStreet: "required",
+        addressSuburb: "required",
+        addressCity: "required",
+        addressPostcode: "required",
       });
     }
   });
@@ -232,6 +266,10 @@ describe("parsePublishForm：失败时 values 回填", () => {
         start: "09:00",
         end: "11:00",
         categoryId: "plumbing",
+        addressStreet: "1 Main St",
+        addressSuburb: "Ōtāhuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
       });
     }
   });
@@ -779,6 +817,166 @@ describe("parsePublishForm：只剩不可见字符的标题 / 描述（#289）",
     if (!result.ok) {
       expect(result.errors.description).toBe("required");
       expect(result.values.description).toBe(value);
+    }
+  });
+});
+
+// #382：地址四个字段。street / suburb / city 与标题同一份严格文本判定
+//（parseStrictText），postcode 在同一份判定之上另判 4 位 ASCII 数字 →
+// invalidPostcode——core 的 normalizeJobAddress 在扣款前还会再校验，但它
+// 抛的是普通 Error（路由映射不了、会变 500），core 会拒绝的输入表单层
+// 必须全部先挡下（这里比 core 更严：不可见字符也拦）。
+describe("parsePublishForm：地址四个字段（#382）", () => {
+  // 表单字段名 → input.address 的键；文本三字段与 postcode 预期不同，
+  // 矩阵里分开铺。
+  const ADDRESS_PARTS = [
+    ["addressStreet", "street"],
+    ["addressSuburb", "suburb"],
+    ["addressCity", "city"],
+    ["addressPostcode", "postcode"],
+  ] as const;
+  const TEXT_PARTS = ADDRESS_PARTS.filter(([, part]) => part !== "postcode");
+
+  function cross(
+    parts: typeof ADDRESS_PARTS,
+    cases: readonly { label: string; value: string }[],
+  ) {
+    return parts.flatMap(([field]) =>
+      cases.map(({ label, value }) => ({ field, label, value })),
+    );
+  }
+
+  function expectFieldError(field: string, value: string, code: string) {
+    const form = validForm();
+    form.set(field, value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors[field as PublishField]).toBe(code);
+    }
+  }
+
+  // 控制字符：单独的 TAB/LF/CR/VT/FF trim 后为空按 required；其余（单独
+  // NUL/DEL 不是空白、夹在文本里的）→ invalidCharacters。四个字段一致。
+  it.each(
+    cross(ADDRESS_PARTS, controlChars).map((testCase) => ({
+      ...testCase,
+      code: testCase.value.trim() === "" ? "required" : "invalidCharacters",
+    })),
+  )("地址 $field 含控制字符（$label）→ $code", ({ field, value, code }) => {
+    expectFieldError(field, value, code);
+  });
+
+  it.each(
+    cross(ADDRESS_PARTS, emptyAndLong).map((testCase) => ({
+      ...testCase,
+      code: testCase.value.trim() === "" ? "required" : "tooLong",
+    })),
+  )("地址 $field（$label）→ $code", ({ field, value, code }) => {
+    expectFieldError(field, value, code);
+  });
+
+  // #288 的不可见 / 双向字符，分组写法同标题：只剩不可见字符（label 以
+  //「（单独）」结尾）按 required；夹在文本里的单独代理字符报
+  // invalidCharacters；开头的 BOM 被 trim 当空白去掉（ok: true）不在两组。
+  const invisibleOnlyRequired = invisibleAndBidi.filter(({ label }) =>
+    label.endsWith("（单独）"),
+  );
+  const invisibleRejected = invisibleAndBidi.filter(
+    ({ label }) => !label.endsWith("（单独）") && !label.includes("BOM"),
+  );
+
+  it.each(cross(ADDRESS_PARTS, invisibleOnlyRequired))(
+    "地址 $field 只剩不可见字符（$label）→ required，values 原样保留",
+    ({ field, value }) => {
+      const form = validForm();
+      form.set(field, value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors[field as PublishField]).toBe("required");
+        expect(result.values[field as PublishField]).toBe(value);
+      }
+    },
+  );
+
+  it.each(cross(ADDRESS_PARTS, invisibleRejected))(
+    "地址 $field（$label）→ invalidCharacters，values 原样保留",
+    ({ field, value }) => {
+      const form = validForm();
+      form.set(field, value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors[field as PublishField]).toBe("invalidCharacters");
+        expect(result.values[field as PublishField]).toBe(value.toWellFormed());
+      }
+    },
+  );
+
+  // 地址是自由文本（normalizeJobAddress 的约定：2/15 Queen St 的斜杠、
+  // 反斜杠、@、非 ASCII 的 Ōtāhuhu 都合法）：文本三字段对近形字符 /
+  // 斜杠 / 协议形态放行并逐字保留，防以后误加一刀切拦截；postcode 只认
+  // 4 位 ASCII 数字，这些类别一律 invalidPostcode。
+  const passOrPostcodeCategories = [
+    { name: "非 ASCII 近形字符", cases: nonAsciiLookalikes },
+    { name: "斜杠与反斜杠", cases: slashBackslash },
+    { name: "协议与 @ 形态", cases: protocolAndAt },
+    { name: "全角数字", cases: fullWidthDigits },
+  ] as const;
+
+  for (const { name, cases } of passOrPostcodeCategories) {
+    it.each(
+      cross(ADDRESS_PARTS, cases).map((testCase) => ({
+        ...testCase,
+        code: testCase.field === "addressPostcode" ? "invalidPostcode" : "ok",
+      })),
+    )(`地址 $field 是${name}（$label）→ $code`, ({ field, value, code }) => {
+      if (code === "ok") {
+        const form = validForm();
+        form.set(field, value);
+        const result = parsePublishForm(form);
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          const part = TEXT_PARTS.find(([name_]) => name_ === field)![1];
+          expect(result.input.address[part]).toBe(value);
+        }
+      } else {
+        expectFieldError(field, value, code);
+      }
+    });
+  }
+
+  // 非字符串：FormData 里能原样传到服务端的只有 File / Blob，四个字段
+  // 各传一次（数字、对象会被转成字符串，走上面的类别覆盖）。
+  it.each(ADDRESS_PARTS.map(([field]) => field))(
+    "$field 传 File → required，values 里是空串",
+    (field) => {
+      const form = validForm();
+      form.set(field, new File(["x"], "oops.txt"));
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors[field]).toBe("required");
+        expect(result.values[field]).toBe("");
+      }
+    },
+  );
+
+  it.each([
+    { label: "含字母 12a4", postcode: "12a4" },
+    { label: "只有 3 位 106", postcode: "106" },
+    { label: "5 位 10624", postcode: "10624" },
+    { label: "中间空格 10 62", postcode: "10 62" },
+    { label: "带连字符 1-62", postcode: "1-62" },
+  ])("postcode $label → invalidPostcode，values 原样保留", ({ postcode }) => {
+    const form = validForm();
+    form.set("addressPostcode", postcode);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.addressPostcode).toBe("invalidPostcode");
+      expect(result.values.addressPostcode).toBe(postcode);
     }
   });
 });

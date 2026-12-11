@@ -98,7 +98,7 @@ async function acceptedAssignment() {
     beforePhoto: "before-photo-bytes",
   });
   await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-    photos: ["after-photo-bytes"],
+    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
     note: { text: "Fridge moved.", lang: "en" },
   });
   await ctx.marketplace.accept("r1", ctx.assignment.id);

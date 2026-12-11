@@ -170,7 +170,7 @@ const FORBIDDEN_CELLS: Array<{
     roles: ["requester", "operator"],
     call: (c) =>
       c.submitCompletionEvidence("assignment-1", {
-        photos: ["x"],
+        photos: ["x", "x"],
         note: { text: "done", lang: "en" },
       }),
   },
@@ -268,7 +268,7 @@ describe("命令门面的角色收口", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
     });
     const accepted = await requester.accept(assignment.id);
@@ -285,7 +285,7 @@ describe("命令门面的角色收口", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -311,7 +311,7 @@ describe("命令门面的角色收口", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -340,7 +340,7 @@ describe("命令门面的角色收口", () => {
     });
     expect(checkedIn.status).toBe("checkedIn");
     const submitted = await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
     });
     expect(submitted.status).toBe("evidenceSubmitted");
@@ -354,7 +354,7 @@ describe("命令门面的角色收口", () => {
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await requester.reject(assignment.id, {
@@ -377,7 +377,7 @@ describe("命令门面的角色收口", () => {
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await requester.reject(assignment.id, {
@@ -561,7 +561,7 @@ describe("命令门面的角色收口", () => {
       location: checkInFix,
     });
     await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
       location: evidenceFix,
     });
@@ -658,7 +658,7 @@ describe("命令门面的角色收口", () => {
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
     });
     const accepted = await requester.accept(assignment.id);
@@ -681,7 +681,7 @@ describe("命令门面的角色收口", () => {
     const assignment = await worker.grab(job.id);
     await worker.checkIn(assignment.id, { beforePhoto: "before-photo-bytes" });
     await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved downstairs.", lang: "en" },
     });
     const accepted = await requester.accept(assignment.id);
@@ -725,7 +725,7 @@ describe("Warranty Claim 命令（#356）", () => {
       beforePhoto: "before-photo-bytes",
     });
     await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
     return marketplace.accept("requester-1", assignment.id);
@@ -904,7 +904,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       beforePhoto: "before-photo-bytes",
     });
     return marketplace.submitCompletionEvidence("worker-1", assignment.id, {
-      photos: ["after-photo-bytes"],
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
   }

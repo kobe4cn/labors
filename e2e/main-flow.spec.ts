@@ -536,8 +536,25 @@ test.describe.serial("主链路", () => {
       page.getByRole("button", { name: "Submit evidence" }),
     ).toBeVisible();
 
-    // 2. 提交完工凭证：照片 + 说明（Timeline 已提交完工凭证变 done）。
+    // 2. 提交完工凭证：先只选一张照片 → 400，照片字段下出现 tooFew 文案
+    //    （Category 最少张数，#405）；再按两张照片 + 说明提交（Timeline
+    //    已提交完工凭证变 done）。
     await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+    await page
+      .locator('textarea[name="note"]')
+      .fill("Mowed and edged the lawn.");
+    await page.getByRole("button", { name: "Submit evidence" }).click();
+    await expect(
+      page.getByText(
+        "Not enough photos. Please retake them following this category's requirements.",
+      ),
+    ).toBeVisible();
+    // 状态没推进：Timeline 仍停在「提交完工凭证」这一步。
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+    await page.locator('input[name="photos"]').setInputFiles([
+      PLACEHOLDER_PHOTO,
+      PLACEHOLDER_PHOTO,
+    ]);
     await page
       .locator('textarea[name="note"]')
       .fill("Mowed and edged the lawn.");
@@ -547,11 +564,12 @@ test.describe.serial("主链路", () => {
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(items.nth(3)).toHaveAttribute("aria-current", "step");
-    // 说明按原文显示，已提交的照片不带「未提供定位」。
+    // 说明按原文显示，已提交的照片不带「未提供定位」：两张完工照片都
+    // 渲染出来（#405 起主流程交 2 张）。
     await expect(page.getByText("Mowed and edged the lawn.")).toBeVisible();
     await expect(
       page.getByAltText("Submitted evidence", { exact: true }),
-    ).toBeVisible();
+    ).toHaveCount(2);
     await expect(page.getByText("Location not provided")).toHaveCount(0);
     // 完工表单消失：evidenceSubmitted 后没有可做的表单。
     await expect(
@@ -652,14 +670,20 @@ test.describe.serial("主链路", () => {
         );
 
       // 1. 定位成功 + 说明只有空白 → 400 字段错误；这次提交带了 lat。
-      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page.locator('input[name="photos"]').setInputFiles([
+        PLACEHOLDER_PHOTO,
+        PLACEHOLDER_PHOTO,
+      ]);
       await page.locator('textarea[name="note"]').fill("   ");
       await page.getByRole("button", { name: "Submit evidence" }).click();
       await expect(page.getByText("Please describe the work done.")).toBeVisible();
       await expect.poll(submittedLats).toEqual(["-36.85"]);
 
       // 2. 改好说明重交，这次定位失败 → location.lat 是空串，照常提交成功。
-      await page.locator('input[name="photos"]').setInputFiles(PLACEHOLDER_PHOTO);
+      await page.locator('input[name="photos"]').setInputFiles([
+        PLACEHOLDER_PHOTO,
+        PLACEHOLDER_PHOTO,
+      ]);
       await page
         .locator('textarea[name="note"]')
         .fill("Fixed the tap after the first try.");
