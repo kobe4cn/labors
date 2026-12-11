@@ -19,7 +19,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
@@ -100,7 +99,6 @@ async function setup(options?: SetupOptions) {
     repo,
     payments: options?.payments ?? payments,
     notifier: options?.notifier ?? notifier,
-    translator: new FakeTranslator(),
     photos: options?.photos ?? photos,
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],

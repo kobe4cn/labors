@@ -22,7 +22,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
 } from "../core/fakes";
 import type { Assignment, NewJob, Repository, User } from "../core/ports";
@@ -1032,7 +1031,6 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       repo,
       payments,
       notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
       dueRules,
@@ -1696,7 +1694,6 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
       repo,
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     });
@@ -1877,7 +1874,6 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       repo,
       payments,
       notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     });
@@ -1995,7 +1991,6 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       repo: new PostgresRepository(pool),
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     });

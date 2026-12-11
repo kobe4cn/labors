@@ -11,7 +11,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
 } from "../../app/core/fakes";
 import { createMarketplace } from "../../app/core/marketplace";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
@@ -40,7 +39,6 @@ export function marketplace() {
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
-    translator: new FakeTranslator(),
     photos: new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos"),
     sms: new FakeSmsSender(),
   });
