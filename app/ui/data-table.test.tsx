@@ -41,6 +41,30 @@ describe("DataTable", () => {
     expect(html).not.toContain("should not show");
   });
 
+  it("传 onRowClick：数据行带 tabindex=\"0\" 可聚焦；不传时不带", () => {
+    const rows = [{ id: "r1", name: "Row one", amount: "12.00" }];
+    const clickable = renderToStaticMarkup(
+      <DataTable
+        columns={COLUMNS}
+        rows={rows}
+        getRowKey={(row) => row.id}
+        empty="unused"
+        onRowClick={() => {}}
+      />,
+    );
+    expect(clickable).toMatch(/<tr[^>]*tabindex="0"/);
+
+    const plain = renderToStaticMarkup(
+      <DataTable
+        columns={COLUMNS}
+        rows={rows}
+        getRowKey={(row) => row.id}
+        empty="unused"
+      />,
+    );
+    expect(plain).not.toContain("tabindex");
+  });
+
   it("rows 为空：tbody 渲染一行 colSpan 全宽的空态", () => {
     const html = renderToStaticMarkup(
       <DataTable

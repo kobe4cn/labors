@@ -10,7 +10,8 @@
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
 // Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
 // Requester 端的确认验收也走 UI）。仍在夹具推进、UI 步骤留 test.fixme 的：
-// 打回与 Payout（标各自归属的子票）。
+// 打回（Requester 详情页的打回按钮）。Payout 的执行由夹具代做（#376：
+// 生产页面没有执行按钮），打款页统计与历史行抽屉有真实断言。
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -25,6 +26,7 @@ import {
   PLACEHOLDER_PHOTO,
   publishE2eJob,
   rejectOnce,
+  runE2ePayout,
   submitEvidence,
 } from "./support/flow";
 
@@ -1177,8 +1179,8 @@ test.describe.serial("主链路", () => {
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
   //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），统计卡
-  // 数值由此断言；执行打款按钮已加（#375）、生产网关未接入时隐藏，
-  // 批次抽屉在后续子票。
+  // 数值由此断言；执行打款按钮已加（#375）、生产网关未接入时隐藏；
+  // 批次抽屉与夹具执行的 Payout 在 #376 的用例里。
   test("Payout 页：general Operator 403，finance 看到统计卡与空历史（#374）", async () => {
     const page = operatorPage!;
     // operator-2（general，前面 Category 用例已登录）：403 错误页。
@@ -1235,6 +1237,83 @@ test.describe.serial("主链路", () => {
     expect(response.status()).toBe(503);
     expect(await repo.listPayouts()).toEqual(payoutsBefore);
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  // #376（历史行抽屉 + 夹具执行的 Payout）：生产构建没有「执行打款」
+  // 按钮（#235 决定 A1：fake 网关不进生产），打款由夹具直调 runPayout
+  //（FakePaymentGateway 转账，真实账本 / payouts 落库）。此前主链路只有
+  // 第一张 Job（12000 分）被验收，worker-1 带 #334 用例记下的 1234 分
+  // Recovery：抽屉里 worker-1 的「实付 + 扣回」= Job 价格，证明验收不扣
+  // Retention（ADR 0004）、扣回只在 Payout 时发生。共享库里别的 PAYABLE
+  // 余额会被同一次 Payout 一起打掉，所以按 worker-1 的名字找行，不断言
+  // Worker 数或合计的绝对值。
+  test("Payout 页：执行一次打款后历史行抽屉按 Worker 显示金额（#376）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#375 用例前已登录；发码 60 秒限频，不再登录）。
+    await runE2ePayout("operator-1");
+
+    await page.goto("/operator/payouts");
+    // 待打款清零：PAYABLE 已全部转出（统计卡第一张；确认按钮与抽屉合计
+    // 也显示 0，不能整页按文本找）。
+    const cards = page.locator("div.grid > div");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(0)).toContainText("NZ$0.00");
+
+    // 历史表格新增本次打款的一行；点开后抽屉按 Worker 列金额（抽屉里
+    // 也有表格，行定位限定在历史小节内）。
+    const historySection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Payout history" }),
+    });
+    const historyRow = historySection.locator("tbody tr").first();
+    await expect(historyRow).toBeVisible();
+    await historyRow.click();
+
+    const drawer = page.getByRole("dialog");
+    await expect(drawer).toBeVisible();
+    await expect(
+      drawer.getByRole("heading", { name: "Payout detail" }),
+    ).toBeVisible();
+    const workerLine = drawer.getByRole("row").filter({ hasText: "Worker 1" });
+    // 实付 NZ$107.66（12000 − 1234）+ 扣回 NZ$12.34 = Job 价格 NZ$120.00。
+    await expect(workerLine).toContainText("NZ$107.66");
+    await expect(workerLine).toContainText("NZ$12.34");
+
+    // Esc 关抽屉；再点开用关闭按钮关。
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+
+    await historyRow.click();
+    await expect(drawer).toBeVisible();
+    await drawer.getByRole("button", { name: "Close" }).click();
+    await expect(drawer).toBeHidden();
+
+    // 键盘打开：行聚焦后 Enter 也应打开抽屉。onKeyDown 不 preventDefault
+    // 时 Enter 的默认激活会点到 showModal() 聚焦的关闭按钮，抽屉即开即关。
+    // 聚焦用 evaluate 而非 Locator.focus()：后者的 CDP 聚焦路径下
+    // page.keyboard 的可信 keydown 送不到页面（工具怪癖，真实浏览器的
+    // Tab / 点击聚焦已人工在生产构建上验证正常）。
+    await historyRow.evaluate((row) => row.focus());
+    // toBeFocused 也充当按键前的落定：eval 聚焦后立刻 dispatch 可信
+    // keydown 会撞上 CDP 聚焦提交的竞态（事件到了页面但 React 收不到），
+    // 一次断言往返后按键稳定送达。
+    await expect(historyRow).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(drawer).toBeVisible();
+    // 高度占满：UA 的 dialog:modal { max-height: calc(100% - 2em - 6px) }
+    // 会把 h-dvh 封顶，抽屉底下露出一截遮罩。放在键盘打开之后断言：
+    // 放在前面时 boundingBox 轮询会让后面的可信 Enter 送不到页面（同上
+    // 的 CDP 聚焦怪癖）。
+    const viewportHeight = page.viewportSize()!.height;
+    await expect
+      .poll(async () => (await drawer.boundingBox())?.height)
+      .toBe(viewportHeight);
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+
+    // 生产构建（网关未接入）不渲染执行按钮（#235 决定 A1）。
+    await expect(
+      page.getByRole("button", { name: "Run payout" }),
+    ).toHaveCount(0);
   });
 
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
