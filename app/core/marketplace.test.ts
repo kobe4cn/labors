@@ -5051,7 +5051,8 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
   });
 
   it("带 disputedAt 的 evidenceSubmitted：Requester 再次打回被拒、rejections 条数不变", async () => {
-    const { marketplace, rejected } = await resubmittedAfterDispute();
+    const { marketplace, rejected, photos } = await resubmittedAfterDispute();
+    const putsBefore = photos.puts.length;
 
     await expect(
       marketplace.reject("r1", rejected.id, {
@@ -5064,6 +5065,8 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
     expect(current?.status).toBe("evidenceSubmitted");
     // 第二次打回没有发生：仍只有返工前那一条
     expect(current?.rejections).toHaveLength(1);
+    // 挡在打回照片上传之前：照片仓库没有新增写入
+    expect(photos.puts).toHaveLength(putsBefore);
     expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
