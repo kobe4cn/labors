@@ -21,6 +21,7 @@ import {
 } from "../core/delivery-job";
 import { NAME_INVISIBLE } from "../core/display-name";
 import { isEquipmentId, type EquipmentId } from "../core/equipment";
+import type { PublishJobRejectedCode } from "../core/marketplace/jobs";
 import {
   MAX_ADDRESS_FIELD_LENGTH,
   POSTCODE,
@@ -103,9 +104,10 @@ export type PublishErrorCode =
  * 拒绝走同一组码；i18n 文案（requester.postJob.error.*）在后续子票补。
  * 路由的 errorText 已按 PublishJobRejectedCode 收窄并判掉这两个码。
  */
-export type DeliveryErrorCode =
-  | "deliveryFieldMissing"
-  | "deliveryFieldInvalid";
+export type DeliveryErrorCode = Extract<
+  PublishJobRejectedCode,
+  "deliveryFieldMissing" | "deliveryFieldInvalid"
+>;
 
 /**
  * 送货字段解析通过的入库值（#597）：形状与 Core 的
