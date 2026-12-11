@@ -1390,6 +1390,32 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #385（导航「我的」入口与顶栏标题）：/worker/jobs 顶栏标题是 Jobs、
+  // 底部导航「我的」是链接；点进去后 URL、顶栏标题与当前项都切到「我的」。
+  test("Worker 外壳导航：「我的」链接到 /worker/me，顶栏标题随页面切换（#385）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    // 顶栏 h1 限定在 header 里：/worker/me 上外壳与页面 PageHeader 各有
+    // 一个同名 h1（#385 Watch out），不限定会触发 strict mode 报错。
+    await expect(page.locator("header h1")).toHaveText("Jobs");
+    const me = page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Me", exact: true });
+    await expect(me).toHaveAttribute("href", "/worker/me");
+
+    await me.click();
+    await expect(page).toHaveURL(/\/worker\/me$/);
+    await expect(page.locator("header h1")).toHaveText("My settings");
+    await expect(me).toHaveAttribute("aria-current", "page");
+    const jobs = page
+      .locator("nav[aria-label]")
+      .getByRole("link", { name: "Jobs", exact: true });
+    await expect(jobs).not.toHaveAttribute("aria-current", "page");
+    // 设置页本体渲染出来（资料表单可见）。
+    await expect(page.getByLabel("Home suburb")).toBeVisible();
+  });
+
   // #384（Worker 设置页 /worker/me）：主链路最后一步——此前 Job 都已
   // 验收 / 打款，之后没有别的步骤，这里改 worker-1 的可见性资料不影响
   // 前面用例，无需恢复种子值（票 Watch out）。种子资料（#387）：
@@ -1399,9 +1425,10 @@ test.describe.serial("主链路", () => {
     await page.goto("/worker/me");
 
     // 种子资料回显：标题、三个文本字段、15 项 Category 与 4 项 Equipment
-    // 全部勾选。
+    // 全部勾选。页面自己的 h1 在内容区，DOM 里排在顶栏 h1 之后（#385 起
+    // 顶栏也显示同名标题，role 定位不限定会命中两个）。
     await expect(
-      page.getByRole("heading", { level: 1, name: "My settings" }),
+      page.getByRole("heading", { level: 1, name: "My settings" }).last(),
     ).toBeVisible();
     const suburb = page.getByLabel("Home suburb");
     await expect(suburb).toHaveValue("Ōtāhuhu");
