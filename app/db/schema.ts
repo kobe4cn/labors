@@ -106,6 +106,19 @@ export const jobs = pgTable("jobs", {
   addressCity: text("address_city"),
   addressPostcode: text("address_postcode"),
   /**
+   * 送货类 Job 的送达地址与 Pickup Reference（#473）：全部可空——非
+   * 送货类 Job 和旧 Job 都是 NULL。隐私数据（Grab 前对 Worker 不下发，
+   * 见 app/core/job-view.ts），不进日志和错误信息。
+   */
+  dropoffStreet: text("dropoff_street"),
+  dropoffSuburb: text("dropoff_suburb"),
+  dropoffCity: text("dropoff_city"),
+  dropoffPostcode: text("dropoff_postcode"),
+  pickupReference: text("pickup_reference"),
+  /** 货物大致尺寸（自由文本）与重量（整数 kg，#473）：对所有人公开。 */
+  cargoSize: text("cargo_size"),
+  cargoWeightKg: integer("cargo_weight_kg"),
+  /**
    * 发布时的 Category 参数快照（#173）：categoryId 引用 categories.id，
    * snapshot 是参数的 jsonb 副本——之后 Category 参数怎么改，这张 Job
    * 仍按发布时的算。迁移前的旧 Job 两列都是 NULL。
