@@ -7,13 +7,13 @@
 1. **抢单 Jobs**：可抢工单列表（默认按开始时间），顶部筛选条（Category、距离、日期）。
 2. **我的工单 Assignments**：进行中 / 已完成两个分段。
 3. **收入 Earnings**：待打款（已验收未 Payout）、已打款历史，按 Payout 批次分组。
-4. **我的 Me**：资料、Tier / Reliability、Credential、Service Area、语言。
+4. **我的 Me**：资料、Category、Equipment、Service Area、Tier / Reliability、Credential、语言。
 
 ## 工单卡片（列表）
 
 - 第一行：Category 图标 + 标题（最多两行）+ 右上角到手金额（大号、粗体、`tabular-nums`）。
 - 第二行：地点（区 / 城市，不显示门牌）、距离、开始时间（「明天 09:00–11:00」）。
-- 第三行：Requester Rating、所需 Equipment / Credential 标签；不满足条件的显示原因（灰色 + 锁图标），而不是隐藏。
+- 第三行：Requester Rating、所需 Equipment / Credential 标签；Reliability、Credential 不满足的灰显并显示原因（灰色 + 锁图标）。Category、Equipment、Service Area 不满足的 Job 直接隐藏——不出现在列表和详情，Grab 时服务端也挡（#10 人工决定 3）。
 - 整张卡可点进入详情；卡片上**不放抢单按钮**，避免误触。
 
 ## 工单详情
