@@ -15,6 +15,8 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
+import { localDayKey } from "../app/i18n/datetime";
+import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
@@ -28,6 +30,7 @@ import {
   publishE2eOverlappingJob,
   rejectOnce,
   runE2ePayout,
+  submitE2eCredential,
   submitEvidence,
 } from "./support/flow";
 
@@ -1709,6 +1712,89 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toHaveCount(0);
+  });
+
+  // #497（Credential 6/11，票面 Browser check）：Operator 审核队列。
+  // #374 起本 context 登录的是 operator-1（finance）——先断言 finance 也能
+  // 打开审核页（两档都放行，#14 决定 5、ADR 0006），再由夹具造一条
+  // worker-1 的 electrician（持牌电工）pending 申请，换 operator-2
+  // （general）走完整审核：到期日填 NZ 今天被挡 400 且记录不动，改一年后
+  // 通过、行退出队列。留下的 verified 记录只影响 certified 档（还差 50 单，
+  // #489 的 Tier 卡断言不受影响）；worker_credentials 每轮开跑前会被
+  // TRUNCATE，不残留。
+  test("Operator 审核 Credential：finance 可开页，审核通过后申请退出队列（#497）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#376 用例末已登录）：页面 200、空队列提示。
+    const response = await page.goto("/operator/credentials");
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Credential review" }),
+    ).toBeVisible();
+    await expect(page.getByText("No pending applications.")).toBeVisible();
+
+    // 夹具造一条 pending 申请（真实仓库 + 同一 PHOTO_DIR 的证件照片）。
+    const licenceNumber = `E2E-EL-${Date.now().toString(36)}`;
+    await submitE2eCredential("worker-1", "electrician", licenceNumber);
+
+    // operator-2（general）：队列里出现这行申请（Worker、类型、执照号、
+    // 提交时间、照片），页面头部有到类型页的链接。
+    await login(page, "+64210000005", "/operator/credentials");
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
+    ).toBeVisible();
+    await expect(page.getByText("Worker 1", { exact: true })).toBeVisible();
+    await expect(page.getByText(licenceNumber)).toBeVisible();
+    const typesLink = page.getByRole("link", { name: "Credential types" });
+    await expect(typesLink).toHaveAttribute(
+      "href",
+      "/operator/credential-types",
+    );
+    // 证件照片经 /photos/:ref 的 Operator 分支（#496）真的取回来（不是
+    // 撕图占位）：naturalWidth > 0。
+    const photo = page.getByRole("img", {
+      name: "Worker 1 · Licensed Electrician",
+    });
+    await expect(photo).toBeVisible();
+    await expect(photo).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+    expect(
+      await photo.evaluate((img) => (img as HTMLImageElement).naturalWidth),
+    ).toBeGreaterThan(0);
+
+    // 到期日填 NZ 今天：行内报错、申请仍在队列（记录不变）。
+    const todayNz = localDayKey(new Date());
+    const expiry = page.getByLabel("Expiry date");
+    await expiry.fill(todayNz);
+    await page.getByRole("button", { name: "Approve" }).click();
+    await expect(
+      page.getByText("Enter a future date in YYYY-MM-DD format."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
+    ).toBeVisible();
+
+    // 改成一年后（2 月 29 日的次年不存在时退到 3 月 1 日）：通过、行退出
+    // 队列、空队列提示；库里 verified、到期时间是次日 NZ 00:00 的 UTC、
+    // 审核人是登录的 operator-2。
+    const [y, m, d] = todayNz.split("-").map(Number);
+    const nextYearNz =
+      m === 2 && d === 29 ? `${y + 1}-03-01` : `${y + 1}-${todayNz.slice(5)}`;
+    await expiry.fill(nextYearNz);
+    await page.getByRole("button", { name: "Approve" }).click();
+    await expect(page.getByText("No pending applications.")).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
+    ).toHaveCount(0);
+    const [reviewed] = await repo.listWorkerCredentials("worker-1");
+    expect(reviewed.status).toBe("verified");
+    expect(reviewed.reviewedBy).toBe("operator-2");
+    // 到期日 = 所填日期次日 NZ 00:00 的 UTC：次日按 UTC 正午加一天取日期
+    // 串（避开任何时区的日界），再经 nzLocalToUtc 折回。
+    const nextDay = new Date(
+      Date.parse(`${nextYearNz}T12:00:00Z`) + 24 * 60 * 60 * 1000,
+    );
+    expect(reviewed.expiresAt?.toISOString()).toBe(
+      nzLocalToUtc(nextDay.toISOString().slice(0, 10), "00:00")?.toISOString(),
+    );
   });
 
   // #385（导航「我的」入口与顶栏标题）：/worker/jobs 顶栏标题是 Jobs、

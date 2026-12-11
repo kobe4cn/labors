@@ -6,13 +6,13 @@
 // 换行原样保留（跨行块注释也保留换行，行号才不错位）；扫描跳过单引号、双引号
 // 和模板字符串的内容（处理反斜杠转义），字符串里的 //、/* 不算注释开头，
 // "https://x" 不会把同行后面的代码当注释吃掉。
-// 不处理正则字面量和 JSX 文本里的落单引号——主干上没有这种情况。
+// 不处理正则字面量和 JSX 文本里的落单引号；单双引号到行尾自动收尾，影响不出一行。
 const RAW_HEX = /#[0-9a-fA-F]{3,8}\b/;
 const PRIMITIVE_COLOR_CLASS =
   /(bg|text|border|ring|outline|fill|stroke|from|to|via)-(slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d+/;
 
 /** 剔除注释：注释字符换成空格、换行原样保留，其余（含字符串内容）不动。 */
-function stripComments(source: string): string {
+export function stripComments(source: string): string {
   let out = "";
   let quote: '"' | "'" | "`" | null = null;
   let i = 0;
@@ -25,7 +25,9 @@ function stripComments(source: string): string {
         i += 2;
         continue;
       }
-      if (ch === quote) quote = null;
+      // 单双引号字符串不能跨行：遇到换行就收尾，JSX 文本或正则字面量里落单的引号
+      // 最多影响一行，不会把后面整份代码都当成字符串跳过。
+      if (ch === quote || (ch === "\n" && quote !== "`")) quote = null;
       i += 1;
       continue;
     }

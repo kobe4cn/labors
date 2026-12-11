@@ -41,6 +41,9 @@ export default [
       "operator/credential-types",
       "routes/operator.credential-types.tsx",
     ),
+    // Credential 审核队列（#497）：待审核申请，通过 / 驳回，
+    // 导航入口由 #14 的最后一张子票接上。
+    route("operator/credentials", "routes/operator.credentials.tsx"),
   ]),
   // /worker 本身 302 到 /worker/jobs：与 /requester 同理登记在布局之外，
   // 避免布局 loader（角色门禁）与页面 loader 的 redirect / 403 竞争完成

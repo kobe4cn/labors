@@ -24,6 +24,7 @@ import {
 } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
+import { preconditionOf } from "./marketplace/shared";
 import {
   CATEGORY_ID,
   createMarketplace,
@@ -4990,6 +4991,99 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     expect(await ctx.marketplace.getLedger()).toHaveLength(
       LEDGER_AFTER_PUBLISH * 2 + 1,
     );
+  });
+});
+
+describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、自动 Dispute 与打回（#547）", () => {
+  /**
+   * 手工造「进过 Dispute 后被 Rework 退回返工」的 rejected（#547）：
+   * Rework 裁决本身在后续子票，这里只把 disputedAt 写进去。
+   * 打回发生在 NOW，1 分钟后进过 Dispute；rejections 仍是打回那一条，
+   * 不加守卫时 nextAfterRejection / isReworkExpired 都会再进 Dispute。
+   */
+  async function rejectedAfterDispute() {
+    const ctx = await rejectedAssignment();
+    ctx.clock.advance(60 * 1000);
+    await ctx.repo.transitionAssignment(
+      { ...ctx.rejected, disputedAt: ctx.clock.now() },
+      preconditionOf("rejected", ctx.rejected),
+    );
+    return ctx;
+  }
+
+  /** rejectedAfterDispute 之上再让 Worker 重交（evidenceSubmitted、rejections 已 1 条）。 */
+  async function resubmittedAfterDispute() {
+    const ctx = await rejectedAfterDispute();
+    const resubmitted = await ctx.marketplace.submitCompletionEvidence(
+      "w1",
+      ctx.rejected.id,
+      {
+        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        note: { text: "Fixed.", lang: "en" },
+      },
+    );
+    return { ...ctx, resubmitted };
+  }
+
+  it("带 disputedAt 的 rejected 满 48 小时：advanceToNow 跳过、仍是 rejected、disputedAt 不被改写、账本不变", async () => {
+    const { marketplace, clock, rejected } = await rejectedAfterDispute();
+
+    clock.advance(REWORK_WINDOW_MS + 60 * 60 * 1000);
+    await marketplace.advanceToNow();
+
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("rejected");
+    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("带 disputedAt 的 rejected：Worker 再调 raiseDispute 抛错、状态不变", async () => {
+    const { marketplace, rejected } = await rejectedAfterDispute();
+
+    await expect(marketplace.raiseDispute("w1", rejected.id)).rejects.toThrow(
+      /already been disputed/,
+    );
+
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("rejected");
+    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("带 disputedAt 的 evidenceSubmitted：Requester 再次打回被拒、rejections 条数不变", async () => {
+    const { marketplace, rejected, photos } = await resubmittedAfterDispute();
+    const putsBefore = photos.puts.length;
+
+    await expect(
+      marketplace.reject("r1", rejected.id, {
+        reason: { text: "Still scratched.", lang: "en" },
+        photos: ["rejection-photo-bytes"],
+      }),
+    ).rejects.toThrow(/already been disputed/);
+
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("evidenceSubmitted");
+    // 第二次打回没有发生：仍只有返工前那一条
+    expect(current?.rejections).toHaveLength(1);
+    // 挡在打回照片上传之前：照片仓库没有新增写入
+    expect(photos.puts).toHaveLength(putsBefore);
+    expect(current?.disputedAt?.getTime()).toBe(NOW.getTime() + 60 * 1000);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("带 disputedAt 的 evidenceSubmitted 满 72 小时：advanceToNow 照常自动 Acceptance、正常记账", async () => {
+    const { marketplace, clock, rejected } = await resubmittedAfterDispute();
+
+    // 重交发生在 NOW + 1 分钟；距重交满 72 小时
+    clock.advance(ACCEPTANCE_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    const current = await marketplace.getAssignment(rejected.id);
+    expect(current?.status).toBe("accepted");
+    // Acceptance 记账照常：Secured Amount 全额转 PAYABLE，不扣 Retention（ADR 0004）
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(LEDGER_AFTER_PUBLISH + 1);
+    expect(balances(entries).get("PAYABLE:w1")).toBe(10_000);
   });
 });
 

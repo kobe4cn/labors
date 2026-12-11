@@ -99,6 +99,31 @@ const zhTW: Record<keyof typeof enOperator, string> = {
   "operator.credentialTypes.error.nameRequired": "兩種語言的名稱都要填。",
   "operator.credentialTypes.error.nameInvalid": "名稱含有不被支援的字元。",
   "operator.credentialTypes.error.nameTooLong": "名稱不能超過 80 個字元。",
+  // Credential 審核佇列（#497，Credential 6/11）：待審核申請，通過要填
+  // 到期日，駁回不填；導覽入口由 #14 的最後一張子票接上。
+  "operator.credentials.metaTitle": "資質審核 · Labors",
+  "operator.credentials.title": "資質審核",
+  "operator.credentials.description":
+    "Worker 提交的待審核資質申請，按提交時間從早到晚排。",
+  "operator.credentials.typesLink": "資質類型",
+  "operator.credentials.column.worker": "Worker",
+  "operator.credentials.column.type": "資質",
+  "operator.credentials.column.licence": "執照號",
+  "operator.credentials.column.submittedAt": "提交時間",
+  "operator.credentials.column.photo": "照片",
+  "operator.credentials.field.expiry": "到期日",
+  "operator.credentials.field.expiryHelp":
+    "格式 YYYY-MM-DD，按紐西蘭日期理解，當天整天有效。",
+  "operator.credentials.approve": "通過",
+  "operator.credentials.approving": "通過中…",
+  "operator.credentials.reject": "駁回",
+  "operator.credentials.rejecting": "駁回中…",
+  "operator.credentials.empty": "沒有待審核的申請。",
+  "operator.credentials.emptyDescription": "新的申請會出現在這裡等待審核。",
+  "operator.credentials.error.expiryInvalid":
+    "請填晚於今天的日期，格式 YYYY-MM-DD。",
+  "operator.credentials.error.notPending": "這條申請已經被審核過了。",
+  "operator.credentials.error.notFound": "這條申請已經不存在。",
   "operator.evidence.pickup-delivery": "取貨 + 送到照片",
   "operator.evidence.before-after": "前後對比照片",
   // 打款頁 1/3（#374）：統計卡、歷史表格與財務門禁；批次抽屜在後續子票。

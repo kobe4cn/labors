@@ -11,7 +11,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
 - 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
 - 界面语言偏好（`app/i18n/`）：目前有 en 和 zh-CN（繁体中文后补），已登录写 `users.lang`，未登录写 cookie。
-- 领域核心在 `app/core/`（marketplace、ledger、payable、money、chat、acceptance，以及 ports 和 fakes），业务代码只依赖 ports。
+- 领域核心在 `app/core/`（marketplace、ledger、payable、money、chat、acceptance，以及 ports 和 fakes——fakes 只给测试用），业务代码只依赖 ports。
 - 数据库 PostgreSQL + Drizzle（迁移 `drizzle/0000`–`0005`，`npm run db:migrate`）：适配器 `app/db/postgres-repository.ts`，表有 jobs、assignments、ledger_entries、payouts、system_state、users、chat_messages、otp_challenges。
 - UI 在 `app/ui/`：三个角色（Worker / Requester / Operator）的应用外壳和基础组件。
 - CI（`.github/workflows/ci.yml`）：push 到 main 和开 PR 时触发，带 PostgreSQL 服务，依次跑 `npm ci`、typecheck、`npm test`、build、`smoke:prod`、e2e（`npm run e2e`，失败时上传 `test-results/`、`playwright-report/` 到 Actions artifact）；另有并行 job 对 `app/auth` 跑 Stryker 变异测试（`npm run test:mutation`）；不跑 docker build。
@@ -44,6 +44,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 迁移里给已有数据加 CHECK / NOT NULL / UNIQUE 约束时，PR 说明里附一条预检 SQL（找出会让迁移失败的行）：`drizzle-kit migrate` 撞上约束只返回 exit 1、不打印原因（#216）。
 - 测试里要临时改共享测试库的结构（DROP / ADD 约束等）时，放进事务或 `finally` 里恢复，进程中途被杀也不能让测试库一直缺约束。
 - 生产里走不到的路径（例如支付网关未接入时发布直接 503），在 PR 的 Browser check 里写明「生产走不到、截图来自开发服务」，并在对应 issue 记一条接入后补 `smoke:prod` 的后续项（如 #169）。
+- 正式代码（`app/`、`scripts/` 的非测试源码）不能引用 `core/fakes`：替身只给测试用，由 `app/no-fakes-in-production.test.ts` 守住，允许名单和理由写在该测试里。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
 
 ## 编码规范
