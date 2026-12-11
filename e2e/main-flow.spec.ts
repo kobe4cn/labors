@@ -68,6 +68,53 @@ async function expectJobStatus(page: Page, jobId: string, status: string) {
   ).toBeVisible();
 }
 
+/** 文件 input 里当前各文件的 lastModified 串（#555 的比对基准）。 */
+function fileInputLastModified(page: Page, selector: string) {
+  return page.locator(selector).evaluate((input) =>
+    Array.from((input as HTMLInputElement).files ?? []).map((file) =>
+      String(file.lastModified),
+    ),
+  );
+}
+
+/**
+ * 在页面里包一层 fetch 记录每次表单提交的 photoCapturedAt（#555）：开着
+ * JS 时 React Router 用带 FormData 请求体的 Request 发 POST；Playwright
+ * 拿不到带文件的 multipart 请求体（postDataBuffer 为 null，写法同 #320
+ * 的旧坐标用例），所以照它一样在页面里 clone().formData() 记条目。
+ */
+async function installSubmissionRecorder(page: Page) {
+  await page.evaluate(() => {
+    const recorded: string[][] = [];
+    (window as unknown as { __capturedAt: typeof recorded }).__capturedAt =
+      recorded;
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      if (input instanceof Request && input.method === "POST") {
+        try {
+          const form = await input.clone().formData();
+          recorded.push(
+            form
+              .getAll("photoCapturedAt")
+              .filter((value): value is string => typeof value === "string"),
+          );
+        } catch {
+          // 不是 FormData 的 POST 不记录。
+        }
+      }
+      return originalFetch(input, init);
+    };
+  });
+}
+
+/** 读回 installSubmissionRecorder 记下的各次提交的 photoCapturedAt 值。 */
+function recordedCapturedAt(page: Page): Promise<string[][]> {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __capturedAt?: string[][] }).__capturedAt ?? [],
+  );
+}
+
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
@@ -746,8 +793,21 @@ test.describe.serial("主链路", () => {
       PLACEHOLDER_JPEG_PHOTO,
       { ...PLACEHOLDER_JPEG_PHOTO, name: "placeholder-2.jpg" },
     ]);
+    // #555：请求里每个非空文件带一个 photoCapturedAt，值是该文件的
+    // lastModified（buffer 形式的 setInputFiles 是当前时间，落在核对窗
+    // 口内）。先读回 input 里的期望值；提交完成（Timeline 前进）后读回
+    // 页面里记录的提交逐值比对。
+    await installSubmissionRecorder(page);
+    const checkInLastModified = await fileInputLastModified(
+      page,
+      'input[name="photo"]',
+    );
     await page.getByRole("button", { name: "Check in", exact: true }).click();
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
+    expect(await recordedCapturedAt(page)).toEqual([checkInLastModified]);
+    for (const value of checkInLastModified) {
+      expect(value).toMatch(/^\d{1,15}$/);
+    }
     await expect(items.nth(1).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
@@ -768,6 +828,10 @@ test.describe.serial("主链路", () => {
     await page
       .locator('textarea[name="note"]')
       .fill("Mowed and edged the lawn.");
+    const firstLastModified = await fileInputLastModified(
+      page,
+      'input[name="photos"]',
+    );
     await page.getByRole("button", { name: "Submit evidence" }).click();
     await expect(
       page.getByText(
@@ -783,8 +847,20 @@ test.describe.serial("主链路", () => {
     await page
       .locator('textarea[name="note"]')
       .fill("Mowed and edged the lawn.");
+    // #555：重交那次只带这轮 2 个 photoCapturedAt，不残留上一轮的 1 个。
+    const secondLastModified = await fileInputLastModified(
+      page,
+      'input[name="photos"]',
+    );
     await page.getByRole("button", { name: "Submit evidence" }).click();
     await expect(items.nth(2)).not.toHaveAttribute("aria-current", "step");
+    // 记录器从签到前就装着：三次提交依次是签到 2 张、完工 1 张、重交
+    // 2 张——重交那次只带这轮的 2 个，不残留上一轮的 1 个。
+    expect(await recordedCapturedAt(page)).toEqual([
+      checkInLastModified,
+      firstLastModified,
+      secondLastModified,
+    ]);
     await expect(items.nth(2).locator("p").nth(1)).toHaveText(
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
