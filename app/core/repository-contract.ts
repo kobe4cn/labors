@@ -1071,6 +1071,219 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toHaveLength(1);
     });
 
+    /** 契约用例共用的前置：checkedIn 且带一条 pending Variation（#18
+     *  提出后的形态；审批在后续票，这里直接写入模拟）。 */
+    async function checkedInWithPendingVariation(
+      repo: Repository,
+    ): Promise<Assignment> {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const checkedIn: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:00:00.000Z"),
+        beforePhotoRef: "photo-1",
+        variations: [
+          {
+            amount: 2_500,
+            status: "pending",
+            note: { text: "Stairs involved", lang: "en" },
+            proposedAt: new Date("2026-01-05T10:00:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedIn,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkedIn);
+      return checkedIn;
+    }
+
+    it("transitionAssignmentWithEntries 多笔账目要么全落、要么全不落（#18）", async () => {
+      const { submitted, entry } = await submittedForAcceptance(repo);
+      const accepted: Assignment = {
+        ...submitted,
+        status: "accepted",
+        acceptedAt: entry.at,
+      };
+      // 两笔一起记是 Variation 批准「补付 + Service Fee」要的形态（#18
+      // 后续票），这里用 Acceptance + 一笔 FEE 演示机制
+      const entries: NewLedgerEntry[] = [
+        entry,
+        { ...entry, to: "FEE", amount: 125, memo: "Variation Service Fee" },
+      ];
+
+      // 条件不符（并发已推进 / 旧快照）：状态与两笔账都不落
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          accepted,
+          preWithoutVariations("checkedIn", 0),
+          entries,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(submitted.id)).toEqual(submitted);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 成功：状态推进，两笔按顺序一起落（id 由仓库分配）
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          accepted,
+          preWithoutVariations("evidenceSubmitted", 0),
+          entries,
+        ),
+      ).toEqual(accepted);
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+    });
+
+    it("两次并发提出（Promise.all、同一快照的条件）只有一次成功：variations 只多一条、不记账（#18）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const checkedIn: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:00:00.000Z"),
+        beforePhotoRef: "photo-1",
+      };
+      expect(
+        await repo.transitionAssignment(
+          checkedIn,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(checkedIn);
+
+      // 两个请求都从同一个快照（variations 0 条）提出，只有先落库的
+      // 那次成功：第二次的 jsonb_array_length 条件已不符
+      const propose = (proposedAt: Date): Assignment => ({
+        ...checkedIn,
+        variations: [
+          {
+            amount: 2_500,
+            status: "pending",
+            note: { text: "Stairs involved", lang: "en" },
+            proposedAt,
+          },
+        ],
+      });
+      const firstAt = new Date("2026-01-05T10:00:00.000Z");
+      const results = await Promise.all([
+        repo.transitionAssignment(
+          propose(firstAt),
+          preWithoutVariations("checkedIn", 0),
+        ),
+        repo.transitionAssignment(
+          propose(new Date(firstAt.getTime() + 60_000)),
+          preWithoutVariations("checkedIn", 0),
+        ),
+      ]);
+      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+
+      const stored = await repo.getAssignment(checkedIn.id);
+      expect(stored?.variations).toEqual([propose(firstAt).variations[0]]);
+      // 提出不记账（审批才动账）
+      expect(await repo.listLedgerEntries()).toEqual([]);
+    });
+
+    it("同一快照的第二次转移被 Variation 条件挡住：条数或 pending 标志不符都返回 undefined、不记账（#18）", async () => {
+      const checkedIn = await checkedInWithPendingVariation(repo);
+      const entry: NewLedgerEntry = {
+        at: new Date("2026-01-05T11:40:00.000Z"),
+        from: `SECURED:${checkedIn.jobId}`,
+        to: "PAYABLE:worker-1",
+        amount: 12_500,
+        jobId: checkedIn.jobId,
+        memo: "Acceptance",
+      };
+      const submitted: Assignment = {
+        ...checkedIn,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-2"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: entry.at,
+        },
+      };
+
+      // 快照读于提出之前（0 条）：条数不符，推不动也不记账——否则
+      // 「待批准期间禁止完工」会被旧快照绕过
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          submitted,
+          preWithoutVariations("checkedIn", 0),
+          [entry],
+        ),
+      ).toBeUndefined();
+      // 条数对但 pending 标志错：同样推不动
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          submitted,
+          {
+            status: "checkedIn",
+            rejections: 0,
+            variations: 1,
+            variationPending: false,
+          },
+          [entry],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getAssignment(checkedIn.id))?.status).toBe("checkedIn");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 审批（后续票）直接写入模拟响应：pending → approved 的条件
+      // （最后一条还是 pending）匹配，照常推进
+      const responded: Assignment = {
+        ...checkedIn,
+        variations: [
+          {
+            ...checkedIn.variations[0],
+            status: "approved",
+            respondedAt: new Date("2026-01-05T10:30:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(responded, {
+          status: "checkedIn",
+          rejections: 0,
+          variations: 1,
+          variationPending: true,
+        }),
+      ).toEqual(responded);
+
+      // 反向：响应之后再拿「最后一条 pending」当条件的旧快照推不动、
+      // 不记账；与库内一致的条件（已不是 pending）才推进
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          { ...submitted, variations: responded.variations },
+          {
+            status: "checkedIn",
+            rejections: 0,
+            variations: 1,
+            variationPending: true,
+          },
+          [entry],
+        ),
+      ).toBeUndefined();
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      expect(
+        await repo.transitionAssignmentWithEntries(
+          { ...submitted, variations: responded.variations },
+          {
+            status: "checkedIn",
+            rejections: 0,
+            variations: 1,
+            variationPending: false,
+          },
+          [entry],
+        ),
+      ).toEqual({ ...submitted, variations: responded.variations });
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
     /** 契约用例共用的前置：open 的 Job 与它的两笔退款分录（#389）。 */
     async function openJobWithRefunds(
       repo: Repository,

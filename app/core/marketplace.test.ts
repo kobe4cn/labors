@@ -35,6 +35,7 @@ import { isEvidenceRejectedError } from "./evidence-rejected";
 import type {
   Category,
   Job,
+  LocalizedText,
   PaymentGateway,
   PhotoStore,
   SmsSender,
@@ -2275,6 +2276,156 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     );
     const entries = await marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+  });
+});
+
+describe("Variation 提出（#18）", () => {
+  /** 发布 → Grab → Check-in（status = checkedIn，可以提 Variation）。 */
+  async function checkedInAssignment(options?: SetupOptions) {
+    const ctx = await grabbedAssignment(options);
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhoto: "before-photo-bytes",
+    });
+    return ctx;
+  }
+
+  const variationInput = (): { amount: number; note: LocalizedText } => ({
+    amount: 2_500,
+    note: { text: "Stairs involved, needs a second mover", lang: "en" },
+  });
+
+  /**
+   * 喂未校验的金额 / 说明（#18）：经超类型视图原样写入（类型上不再
+   * 受限，同 withUntrustedCategoryId），测 Marketplace 的运行时校验
+   * 本身——不合规在写库前整体拒绝，不产生任何写入。
+   */
+  function withUntrustedVariationInput(
+    amount: unknown,
+    noteText: unknown,
+  ): { amount: number; note: LocalizedText } {
+    const input = variationInput();
+    (input as { amount?: unknown }).amount = amount;
+    (input.note as { text?: unknown }).text = noteText;
+    return input;
+  }
+
+  it("正常提出：追加一条 pending，proposedAt 来自时钟，说明 trim 后保留原文；状态不动、不记账", async () => {
+    const { marketplace, clock, repo, assignment } = await checkedInAssignment();
+    // r1 要能被通知到与本用例无关（proposeVariation 不发通知），不建用户
+    clock.advance(90 * 1000);
+    const proposedAt = clock.now();
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "  Stairs involved, needs a second mover  ", lang: "en" },
+    });
+
+    // 不动状态、不记账：只是 variations 多一条 pending
+    expect(next.status).toBe("checkedIn");
+    expect(next.variations).toEqual([
+      {
+        amount: 2_500,
+        status: "pending",
+        note: { text: "Stairs involved, needs a second mover", lang: "en" },
+        proposedAt,
+      },
+    ]);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    expect(await repo.getAssignment(assignment.id)).toEqual(next);
+  });
+
+  it("不是该 Assignment 的 Worker 来提被拒：状态不变、不写入", async () => {
+    const { marketplace, assignment } = await checkedInAssignment();
+    await expect(
+      marketplace.proposeVariation("w2", assignment.id, variationInput()),
+    ).rejects.toThrow(/cannot receive a variation from worker w2/);
+    const current = await marketplace.getAssignment(assignment.id);
+    expect(current?.status).toBe("checkedIn");
+    expect(current?.variations).toEqual([]);
+  });
+
+  it("还没 Check-in（grabbed）不能提：不写入", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    await expect(
+      marketplace.proposeVariation("w1", assignment.id, variationInput()),
+    ).rejects.toThrow(/in status grabbed cannot receive a variation/);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual([]);
+  });
+
+  it("有待批准的 Variation 时不能再提：只留第一条", async () => {
+    const { marketplace, assignment } = await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, variationInput());
+    await expect(
+      marketplace.proposeVariation("w1", assignment.id, variationInput()),
+    ).rejects.toThrow(/in status checkedIn cannot receive a variation/);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toHaveLength(1);
+  });
+
+  it.each([
+    { label: "0", value: 0 },
+    { label: "负数", value: -1 },
+    { label: "小数", value: 100.5 },
+    { label: "超过 MAX_JOB_PRICE_CENTS", value: MAX_JOB_PRICE_CENTS + 1 },
+    { label: "数字字符串", value: "2500" },
+    { label: "null", value: null },
+  ])("金额不合规（$label）：拒绝且不写入", async ({ value }) => {
+    const { marketplace, assignment } = await checkedInAssignment();
+    await expect(
+      marketplace.proposeVariation(
+        "w1",
+        assignment.id,
+        withUntrustedVariationInput(value, "Stairs involved"),
+      ),
+    ).rejects.toThrow(/variation input for assignment .* is invalid/);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual([]);
+  });
+
+  it.each([
+    { label: "空串", value: "" },
+    { label: "只有空白", value: "   " },
+    { label: "控制字符", value: "stairs\ninvolved" },
+    { label: "超过 1000 字", value: "a".repeat(1001) },
+    { label: "非字符串（数字）", value: 42 },
+    { label: "缺 text 键", value: undefined },
+  ])("说明不合规（$label）：拒绝且不写入", async ({ value }) => {
+    const { marketplace, assignment } = await checkedInAssignment();
+    await expect(
+      marketplace.proposeVariation(
+        "w1",
+        assignment.id,
+        withUntrustedVariationInput(2_500, value),
+      ),
+    ).rejects.toThrow(/variation input for assignment .* is invalid/);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual([]);
+  });
+
+  it("有待批准的 Variation 时不能提交完工（#18 原 AC1）：状态不变、不上传照片、不记账", async () => {
+    const { marketplace, photos, assignment } = await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      }),
+    ).rejects.toThrow(/has a pending variation/);
+
+    const current = await marketplace.getAssignment(assignment.id);
+    expect(current?.status).toBe("checkedIn");
+    expect(current?.evidence).toBeUndefined();
+    // Check-in 的 before photo 已上传（1 张），被拒的提交不得再上传
+    expect(photos.puts).toHaveLength(1);
+    expect(
+      (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
+    ).toEqual([]);
   });
 });
 
