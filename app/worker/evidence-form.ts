@@ -13,7 +13,7 @@ import type { Lang } from "../i18n";
 export const MAX_NOTE_LENGTH = 2000;
 /** 单张照片的上限（#49 decided 第 3 条）；总量限制不在本票范围。 */
 export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
-/** 完工照片的张数上限（#49 decided 第 3 条）。 */
+/** 照片的张数上限（#49 decided 第 3 条）：完工与开工前（Check-in）共用。 */
 export const MAX_PHOTOS = 10;
 
 /**
@@ -35,7 +35,7 @@ export interface EvidenceFieldErrors {
 }
 
 export type CheckInFormInput = {
-  beforePhoto: { data: Uint8Array; contentType: string };
+  beforePhotos: Array<{ data: Uint8Array; contentType: string }>;
   location?: GeoFix;
 };
 
@@ -228,7 +228,7 @@ export async function parseCheckInForm(
   const { photoFiles, location } = judgePhotosAndLocation(
     fd,
     "photo",
-    1,
+    MAX_PHOTOS,
     now,
     fieldErrors,
   );
@@ -238,7 +238,7 @@ export async function parseCheckInForm(
   return {
     ok: true,
     input: {
-      beforePhoto: await photoBytes(photoFiles[0]),
+      beforePhotos: await Promise.all(photoFiles.map(photoBytes)),
       ...(location === undefined ? {} : { location }),
     },
   };
