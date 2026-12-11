@@ -68,6 +68,36 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.error.nameRequired": "至少填一种语言的名称。",
   "operator.categoryNew.error.nameInvalid": "名称含有不被支持的字符。",
   "operator.categoryNew.error.nameTooLong": "名称不能超过 80 个字符。",
+  // Credential 类型维护页（#493，Credential 2/11）：列表、新增表单与
+  // 启用 / 停用按钮；导航入口由 #14 的最后一张子票接上。
+  "operator.credentialTypes.metaTitle": "Credential 类型 · Labors",
+  "operator.credentialTypes.title": "Credential 类型",
+  "operator.credentialTypes.description":
+    "维护 Worker 可以持有的 Credential 类型；停用只是不再被新使用，不会删除。",
+  "operator.credentialTypes.column.id": "Key（id）",
+  "operator.credentialTypes.column.nameEn": "名称（英文）",
+  "operator.credentialTypes.column.nameZhCn": "名称（简体中文）",
+  "operator.credentialTypes.column.status": "状态",
+  "operator.credentialTypes.column.actions": "操作",
+  "operator.credentialTypes.empty": "还没有 Credential 类型。",
+  "operator.credentialTypes.section.new": "新增 Credential 类型",
+  "operator.credentialTypes.field.id": "Key（id）",
+  "operator.credentialTypes.field.idHelp":
+    "小写字母、数字和连字符，最多 64 个字符；用于引用该类型，创建后不能改。",
+  "operator.credentialTypes.field.nameEn": "名称（英文）",
+  "operator.credentialTypes.field.nameZhCn": "名称（简体中文）",
+  "operator.credentialTypes.field.nameHelp": "两种语言都要填。",
+  "operator.credentialTypes.create": "新增类型",
+  "operator.credentialTypes.creating": "新增中…",
+  "operator.credentialTypes.deactivate": "停用",
+  "operator.credentialTypes.activate": "启用",
+  "operator.credentialTypes.error.invalid":
+    "只能用小写字母、数字和连字符（最多 64 个字符）。",
+  "operator.credentialTypes.error.reserved": "这个 key 是保留字。",
+  "operator.credentialTypes.error.duplicate": "这个 id 已经存在。",
+  "operator.credentialTypes.error.nameRequired": "两种语言的名称都要填。",
+  "operator.credentialTypes.error.nameInvalid": "名称含有不被支持的字符。",
+  "operator.credentialTypes.error.nameTooLong": "名称不能超过 80 个字符。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
   // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；批次抽屉在后续子票。
