@@ -9,7 +9,9 @@ import { preconditionOf } from "./shared";
 export interface DisputeCommands {
   /**
    * 该 Assignment 的 Worker 在首次打回后发起 Dispute（#103）：
-   * rejected → disputed（记 disputedAt）。不碰账本、不发通知。
+   * rejected → disputed（记 disputedAt）。每个 Assignment 至多一次
+   * Dispute（#547）：进过 Dispute 后被 Rework 退回返工的，不能再次
+   * 发起。不碰账本、不发通知。
    */
   raiseDispute(workerId: string, assignmentId: string): Promise<Assignment>;
 }
@@ -28,6 +30,12 @@ export async function autoDisputeDue(
   const { repo } = ctx;
   for (const current of await repo.listAssignments()) {
     if (!isReworkExpired(current, now)) {
+      continue;
+    }
+    // 每个 Assignment 至多一次 Dispute（#547）：进过 Dispute 后被 Rework
+    // 退回返工的，返工窗口照算（isReworkExpired 只看 rejected 与最后
+    // rejectedAt），到期不再自动进第二次 Dispute
+    if (current.disputedAt !== undefined) {
       continue;
     }
     await repo.transitionAssignment(
@@ -49,6 +57,13 @@ export function createDisputeCommands(ctx: MarketplaceContext): DisputeCommands 
       if (current.status !== "rejected" || current.workerId !== workerId) {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot be disputed by worker ${workerId}`,
+        );
+      }
+      // 每个 Assignment 至多一次 Dispute（#547）：进过 Dispute 后被
+      // Rework 退回返工的（status 又回到 rejected），不能再次发起
+      if (current.disputedAt !== undefined) {
+        throw new Error(
+          `assignment ${assignmentId} has already been disputed`,
         );
       }
       const now = clock.now();
