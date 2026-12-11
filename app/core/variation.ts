@@ -1,13 +1,16 @@
 /**
- * Variation（GLOSSARY：Variation，#18）的纯函数：待批准判断与提出时
- * 的输入校验。说明是用户内容，口径照 Job 地址的自由文本字段
- * （app/core/job-address.ts）：trim 后非空、无控制字符、长度上限内；
- * 斜杠、@、非 ASCII 原样放行。后续票在这里加 variationServiceFee、
- * callOutFeeFor、isVariationExpired。
+ * Variation（GLOSSARY：Variation，#18）的纯函数：待批准判断、提出时
+ * 的输入校验，以及审批的两块计算——批准时追加的 Service Fee（比例
+ * 部分）与批准 / 拒绝对最后一条 pending 的状态改写（#400 拆 1/2；
+ * 2 小时超时的票复用 respondToLatestVariation）。说明是用户内容，
+ * 口径照 Job 地址的自由文本字段（app/core/job-address.ts）：trim 后
+ * 非空、无控制字符、长度上限内；斜杠、@、非 ASCII 原样放行。
+ * 后续票在这里加 callOutFeeFor、isVariationExpired。
  */
+import { serviceFeeFor } from "./category";
 import type { Cents } from "./money";
 import { MAX_JOB_PRICE_CENTS } from "./money";
-import type { Assignment } from "./ports";
+import type { Assignment, ServiceFeeRate } from "./ports";
 
 /** Variation 说明（trim 后）的最大长度（含）。 */
 export const MAX_VARIATION_NOTE_LENGTH = 1000;
@@ -60,4 +63,40 @@ export function validateVariationInput(
     return { ok: false };
   }
   return { ok: true, amount, note: trimmed };
+}
+
+/**
+ * 批准 Variation 时追加金额对应的 Service Fee（#400 拆 1/2，#18 的
+ * 决定）：按发布时 Category 快照的同一费率，只收比例部分、不收固定
+ * 部分。调用方不能把快照费率原样传给 serviceFeeFor，必须经它去掉
+ * fixed。零费率 Category 返回 0（批准照样写一笔 0 元的 FEE）。
+ */
+export function variationServiceFee(
+  amount: Cents,
+  rate: ServiceFeeRate,
+): Cents {
+  return serviceFeeFor(amount, { bps: rate.bps, fixed: 0 });
+}
+
+/**
+ * 批准 / 拒绝待批准的 Variation（#400 拆 1/2）：把最后一条 pending
+ * （只有最后一条可能是 pending，见 hasPendingVariation）改成给定
+ * 状态并写 respondedAt = now；条数、其余字段与 Assignment 状态都不变。
+ * 纯函数不改入参。最后一条不是 pending 是调用方的编程错误（命令层
+ * 先过 ensureVariationRespondable），抛错而不是静默改写历史条目。
+ */
+export function respondToLatestVariation(
+  assignment: Assignment,
+  status: "approved" | "rejected",
+  now: Date,
+): Assignment {
+  const variations = [...assignment.variations];
+  const latest = variations[variations.length - 1];
+  if (latest === undefined || latest.status !== "pending") {
+    throw new Error(
+      `assignment has no pending variation to respond to (last status: ${latest?.status ?? "none"})`,
+    );
+  }
+  variations[variations.length - 1] = { ...latest, status, respondedAt: now };
+  return { ...assignment, variations };
 }

@@ -39,6 +39,7 @@ import type {
   Category,
   Job,
   LocalizedText,
+  Notifier,
   PaymentGateway,
   PhotoStore,
   SmsSender,
@@ -71,6 +72,8 @@ interface SetupOptions {
   photos?: PhotoStore;
   /** 覆盖短信渠道（如让提醒短信发送失败）；断言用调用方自建的实例。 */
   sms?: SmsSender;
+  /** 覆盖通知渠道（如让 publish 失败）；断言用调用方自建的实例。 */
+  notifier?: Notifier;
 }
 
 async function setup(options?: SetupOptions) {
@@ -94,13 +97,20 @@ async function setup(options?: SetupOptions) {
     clock,
     repo,
     payments: options?.payments ?? payments,
-    notifier,
+    notifier: options?.notifier ?? notifier,
     translator: new FakeTranslator(),
     photos: options?.photos ?? photos,
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],
   });
   return { clock, repo, payments, notifier, photos, sms, marketplace };
+}
+
+/** publish 直接 reject 的 Notifier（#536：通知失败不拖垮主流程的用例）。 */
+class PublishFailsNotifier extends FakeNotifier {
+  publish(): Promise<void> {
+    return Promise.reject(new Error("notification channel down"));
+  }
 }
 
 function validTimeWindow() {
@@ -957,9 +967,35 @@ describe("listOpenJobs / grab", () => {
     expect(found?.status).toBe("grabbed");
     expect(found?.workerId).toBe("w1");
     expect(found?.jobId).toBe(job.id);
-    expect(notifier.notifications).toEqual([
-      { userId: "r1", message: expect.stringContaining(job.id) },
+    expect(notifier.items).toEqual([
+      {
+        id: expect.any(String),
+        userId: "r1",
+        event: { kind: "jobGrabbed", jobId: job.id },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
     ]);
+  });
+
+  it("通知写入失败不影响 Grab：Assignment 照常建立，错误只记一条日志且不带错误文本（#536）", async () => {
+    const { marketplace, repo } = await setup({
+      notifier: new PublishFailsNotifier(),
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.workerId).toBe("w1");
+    expect((await repo.getAssignment(assignment.id))?.status).toBe("grabbed");
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 
   // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠的 Job 不能
@@ -999,8 +1035,11 @@ describe("listOpenJobs / grab", () => {
     expect(
       (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
     ).toHaveLength(1);
-    expect(notifier.notifications).toEqual([
-      { userId: "r1", message: expect.stringContaining(first.id) },
+    expect(notifier.items).toEqual([
+      expect.objectContaining({
+        userId: "r1",
+        event: { kind: "jobGrabbed", jobId: first.id },
+      }),
     ]);
   });
 
@@ -1890,16 +1929,47 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       note: { text: "Fridge moved.", lang: "en" },
     });
 
-    // Grab 已通知过 r1 一次；提交完工要再通知一次，消息提到本次提交
-    const toRequester = notifier.notifications.filter(
-      (n) => n.userId === "r1",
-    );
+    // Grab 已通知过 r1 一次；提交完工要再通知一次，事件带 jobId 与
+    // assignmentId，别的不带（#27）
+    const toRequester = notifier.items.filter((n) => n.userId === "r1");
     expect(toRequester).toHaveLength(2);
-    expect(toRequester[1]).toEqual({
-      userId: "r1",
-      message: expect.stringContaining(job.id),
+    expect(toRequester.map((n) => n.event)).toEqual([
+      { kind: "jobGrabbed", jobId: job.id },
+      {
+        kind: "evidenceSubmitted",
+        jobId: job.id,
+        assignmentId: assignment.id,
+      },
+    ]);
+  });
+
+  it("通知写入失败不影响提交凭证：状态照常推进到 evidenceSubmitted，错误只记一条日志且不带错误文本（#536）", async () => {
+    // 从 Grab 起就用会失败的 Notifier：两步的通知都失败，主流程不受影响
+    const { marketplace, clock, assignment } = await grabbedAssignment({
+      notifier: new PublishFailsNotifier(),
     });
-    expect(toRequester[1].message).toContain("submitted completion evidence");
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(60 * 1000);
+    const next = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+
+    expect(next.status).toBe("evidenceSubmitted");
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 
   it("每步的时间戳来自时钟：checkedInAt / submittedAt / acceptedAt 递增", async () => {
@@ -2890,6 +2960,293 @@ describe("Variation 提出（#18）", () => {
       (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
     ).toEqual([]);
   });
+
+  describe("批准与拒绝（#400 拆 1/2）", () => {
+    /**
+     * 发布（指定 categoryId：非零费率传预置 plumbing，5% + $0.30；
+     * 零费率传 test-zero-fee）→ Grab → Check-in → 提一笔 Variation
+     * （variationInput() 的 2_500），回来等 Requester 审批。
+     */
+    async function pendingVariationOn(categoryId: string) {
+      const ctx = await setup();
+      const job = await ctx.marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId,
+      });
+      const grabbed = await ctx.marketplace.grab("w1", job.id);
+      await ctx.marketplace.checkIn("w1", grabbed.id, {
+        beforePhotos: ["before-photo-bytes"],
+      });
+      const proposed = await ctx.marketplace.proposeVariation(
+        "w1",
+        grabbed.id,
+        variationInput(),
+      );
+      return { ...ctx, job, assignment: proposed };
+    }
+
+    it("批准：补付记入 SECURED、追加的 Service Fee（只比例部分）记 FEE；扣款一笔收追加金额 + 追加 Service Fee", async () => {
+      const { marketplace, payments, clock, job, assignment } =
+        await pendingVariationOn("plumbing");
+      clock.advance(90 * 1000);
+      const respondedAt = clock.now();
+
+      const next = await marketplace.approveVariation("r1", assignment.id);
+
+      expect(next.status).toBe("checkedIn");
+      expect(next.variations).toEqual([
+        {
+          amount: 2_500,
+          status: "approved",
+          note: { text: "Stairs involved, needs a second mover", lang: "en" },
+          proposedAt: NOW,
+          respondedAt,
+        },
+      ]);
+
+      // 追加的 Service Fee 按发布时同一费率只收比例部分：
+      // 2500 × 5% = 125，固定额 $0.30 不计入
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Variation")).toEqual([
+        expect.objectContaining({
+          from: "REQUESTER:r1",
+          to: `SECURED:${job.id}`,
+          amount: 2_500,
+          jobId: job.id,
+          at: respondedAt,
+        }),
+      ]);
+      expect(
+        entries.filter((e) => e.memo === "Variation Service Fee"),
+      ).toEqual([
+        expect.objectContaining({
+          from: "REQUESTER:r1",
+          to: "FEE",
+          amount: 125,
+          jobId: job.id,
+          at: respondedAt,
+        }),
+      ]);
+      // 一笔扣款收追加金额 + 追加的 Service Fee（前一笔是发布时的
+      // 10_000 + 530）
+      expect(payments.charges).toEqual([
+        { requesterId: "r1", amount: 10_530 },
+        { requesterId: "r1", amount: 2_625 },
+      ]);
+      // SECURED 多了追加金额，FEE 多了追加的 Service Fee（发布时 530）
+      const accountBalances = balances(entries);
+      expect(accountBalances.get(`SECURED:${job.id}`)).toBe(12_500);
+      expect(accountBalances.get("FEE")).toBe(530 + 125);
+    });
+
+    it("零费率 Category 批准也固定写两笔：FEE 那笔金额为 0（不照 changeJobPrice 的差额为 0 不写）", async () => {
+      const { marketplace, payments, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+
+      await marketplace.approveVariation("r1", assignment.id);
+
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Variation")).toHaveLength(1);
+      expect(
+        entries.filter((e) => e.memo === "Variation Service Fee"),
+      ).toEqual([
+        expect.objectContaining({
+          from: "REQUESTER:r1",
+          to: "FEE",
+          amount: 0,
+          jobId: job.id,
+        }),
+      ]);
+      expect(payments.charges).toEqual([
+        { requesterId: "r1", amount: 10_000 },
+        { requesterId: "r1", amount: 2_500 },
+      ]);
+    });
+
+    it("批准后提交完工并 Acceptance：Worker 应付 = Job 价格 + 已批准金额，SECURED 归零", async () => {
+      const { marketplace, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+      await marketplace.approveVariation("r1", assignment.id);
+
+      // 已批准、无待批准项：可以提交完工（#18）
+      await marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      });
+      await marketplace.accept("r1", assignment.id);
+
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Acceptance")).toEqual([
+        expect.objectContaining({
+          from: `SECURED:${job.id}`,
+          to: "PAYABLE:w1",
+          amount: 12_500,
+        }),
+      ]);
+      expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+    });
+
+    it("越权：不是该 Job 的 Requester 批准被拒——不扣款、不记账、仍 pending", async () => {
+      const { marketplace, payments, repo, assignment } =
+        await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+      await expect(
+        marketplace.approveVariation("r2", assignment.id),
+      ).rejects.toThrow(
+        /cannot have its variation responded to by requester r2/,
+      );
+
+      const current = await marketplace.getAssignment(assignment.id);
+      expect(current?.status).toBe("checkedIn");
+      expect(current?.variations).toHaveLength(1);
+      expect(current?.variations[0].status).toBe("pending");
+      // 只有发布那一笔扣款：越权在扣款之前抛错
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(await repo.getAssignment(assignment.id)).toEqual(current);
+    });
+
+    it("状态不对：还没 Check-in（grabbed）不能批准——不扣款、不记账", async () => {
+      const { marketplace, payments, assignment } = await grabbedAssignment();
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(/cannot have its variation responded to/);
+
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations,
+      ).toEqual([]);
+    });
+
+    it("没有待批准的 Variation（variations 空）不能批准——不扣款、不记账", async () => {
+      const { marketplace, payments, assignment } = await checkedInAssignment();
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(/cannot have its variation responded to/);
+
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    });
+
+    it("没有 Category 快照的旧 Job 不能批准（费率无从取）——不扣款、不记账、仍 pending；这类 Job 仍可以拒绝", async () => {
+      const { marketplace, payments, repo, clock, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+      await repo.updateJob({ ...job, category: undefined });
+
+      await expect(
+        marketplace.approveVariation("r1", assignment.id),
+      ).rejects.toThrow(/has no category snapshot/);
+
+      // 校验在扣款之前抛错：只有发布那一笔，账目也没有新增
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+      ).toBe("pending");
+
+      // 没有快照不影响拒绝：不读 Job、不动钱
+      clock.advance(90 * 1000);
+      const rejected = await marketplace.rejectVariation("r1", assignment.id);
+      expect(rejected.variations[0]).toMatchObject({
+        status: "rejected",
+        respondedAt: clock.now(),
+      });
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    });
+
+    it("拒绝：最后一条变 rejected、respondedAt = 时钟，Assignment 仍 checkedIn，不扣款、不记账", async () => {
+      const { marketplace, payments, repo, clock, assignment } =
+        await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+      clock.advance(90 * 1000);
+
+      const next = await marketplace.rejectVariation("r1", assignment.id);
+
+      expect(next.status).toBe("checkedIn");
+      expect(next.variations).toEqual([
+        {
+          amount: 2_500,
+          status: "rejected",
+          note: { text: "Stairs involved, needs a second mover", lang: "en" },
+          proposedAt: NOW,
+          respondedAt: clock.now(),
+        },
+      ]);
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      expect(await repo.getAssignment(assignment.id)).toEqual(next);
+    });
+
+    it("越权拒绝被拒：最后一条仍 pending", async () => {
+      const { marketplace, assignment } = await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+      await expect(
+        marketplace.rejectVariation("r2", assignment.id),
+      ).rejects.toThrow(
+        /cannot have its variation responded to by requester r2/,
+      );
+
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations[0].status,
+      ).toBe("pending");
+    });
+
+    it("多笔 Variation 依次批准：SECURED 累计追加金额，本票不设上限", async () => {
+      const { marketplace, job, assignment } =
+        await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
+      await marketplace.approveVariation("r1", assignment.id);
+
+      // 前一条已是终态：可以再提一笔
+      await marketplace.proposeVariation("w1", assignment.id, {
+        amount: 1_500,
+        note: { text: "Second floor", lang: "en" },
+      });
+      await marketplace.approveVariation("r1", assignment.id);
+
+      const entries = await marketplace.getLedger();
+      expect(entries.filter((e) => e.memo === "Variation")).toHaveLength(2);
+      expect(balances(entries).get(`SECURED:${job.id}`)).toBe(
+        10_000 + 2_500 + 1_500,
+      );
+    });
+
+    it("并发批准和拒绝（Promise.all）：恰好一方成功，最后一条终态唯一，Variation 账目要么 0 笔要么 2 笔", async () => {
+      const { marketplace, assignment } = await checkedInAssignment();
+      await marketplace.proposeVariation("w1", assignment.id, variationInput());
+
+      const [approve, reject] = await Promise.all([
+        capture(marketplace.approveVariation("r1", assignment.id)),
+        capture(marketplace.rejectVariation("r1", assignment.id)),
+      ]);
+      if (approve.ok === reject.ok) {
+        throw new Error("expected exactly one of approve / reject to succeed");
+      }
+
+      // 拒绝先落库时，批准的扣款已经发生（已知缺口，见 approveVariation
+      // 的注释），所以不断言 charges；这里只看最终一致的三件事
+      const current = await marketplace.getAssignment(assignment.id);
+      const last = current?.variations[current.variations.length - 1];
+      if (last?.status !== "approved" && last?.status !== "rejected") {
+        throw new Error(
+          `expected a terminal variation status, got ${last?.status}`,
+        );
+      }
+
+      // 批准的两笔在同一事务里写入：账目要么 0 笔、要么 2 笔
+      const variationEntries = (await marketplace.getLedger()).filter(
+        (e) => e.memo === "Variation" || e.memo === "Variation Service Fee",
+      );
+      expect(
+        variationEntries.length === 0 || variationEntries.length === 2,
+      ).toBe(true);
+    });
+  });
 });
 
 describe("reject：Requester 打回完工（#102）", () => {
@@ -3067,7 +3424,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     const { marketplace, notifier, clock, assignment } =
       await submittedAssignment();
     await marketplace.reject("r1", assignment.id, rejectInput());
-    const before = notifier.notifications.filter((n) => n.userId === "r1").length;
+    const before = notifier.items.filter((n) => n.userId === "r1").length;
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
@@ -3075,11 +3432,16 @@ describe("reject：Requester 打回完工（#102）", () => {
       note: { text: "Fixed and cleaned.", lang: "en" },
     });
 
-    expect(
-      notifier.notifications.filter(
-        (n) => n.userId === "r1" && n.message.includes(assignment.jobId),
-      ).length,
-    ).toBe(before + 1);
+    const toRequester = notifier.items.filter((n) => n.userId === "r1");
+    expect(toRequester).toHaveLength(before + 1);
+    expect(toRequester.at(-1)).toMatchObject({
+      userId: "r1",
+      event: {
+        kind: "evidenceSubmitted",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+      },
+    });
   });
 
   it("完整流程：打回 → 重交 → 再打回 → disputed、disputedAt 为 clock 当时时间、rejections 两条、账本不动", async () => {
@@ -4158,11 +4520,11 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
 
     const assignment = await marketplace.grab("w1", job.id);
     expect(
-      notifier.notifications.filter((n) => n.userId === "m1"),
-    ).toEqual([{ userId: "m1", message: expect.stringContaining(job.id) }]);
+      notifier.items.filter((n) => n.userId === "m1").map((n) => n.event),
+    ).toEqual([{ kind: "jobGrabbed", jobId: job.id }]);
     // 通知不再发给 orgId（原来的行为），也不打扰其他 Member
     expect(
-      notifier.notifications.filter(
+      notifier.items.filter(
         (n) => n.userId === org.id || n.userId === "creator" || n.userId === "admin2",
       ),
     ).toEqual([]);
@@ -4174,10 +4536,15 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
     });
-    const evidenceNotice = notifier.notifications.filter(
-      (n) => n.userId === "m1" && n.message.includes("submitted completion evidence"),
-    );
-    expect(evidenceNotice).toHaveLength(1);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === "m1" &&
+          n.event.kind === "evidenceSubmitted" &&
+          n.event.jobId === job.id &&
+          n.event.assignmentId === assignment.id,
+      ),
+    ).toHaveLength(1);
 
     clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
     await marketplace.advanceToNow();
@@ -4202,7 +4569,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     ).toBe("removed");
 
     const assignment = await marketplace.grab("w1", job.id);
-    expect(notifier.notifications.map((n) => n.userId).sort()).toEqual([
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual([
       "admin2",
       "creator",
     ]);
@@ -4215,9 +4582,10 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
       note: { text: "Fridge moved.", lang: "en" },
     });
     expect(
-      notifier.notifications.filter(
-        (n) => n.message.includes("submitted completion evidence"),
-      ).map((n) => n.userId).sort(),
+      notifier.items
+        .filter((n) => n.event.kind === "evidenceSubmitted")
+        .map((n) => n.userId)
+        .sort(),
     ).toEqual(["admin2", "creator"]);
 
     clock.advance(ACCEPTANCE_WINDOW_MS - REMINDER_BEFORE_MS);
@@ -4240,7 +4608,7 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     const job = await marketplace.publishJob(publishInput(org.id));
 
     const assignment = await marketplace.grab("w1", job.id);
-    expect(notifier.notifications.map((n) => n.userId).sort()).toEqual([
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual([
       "admin2",
       "creator",
     ]);

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   FakeClock,
@@ -16,6 +16,13 @@ import type { ChatStore } from "./chat";
 import type { User } from "./ports";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+/** publish 直接 reject 的 Notifier（#536：通知失败不拖垮主流程的用例）。 */
+class PublishFailsNotifier extends FakeNotifier {
+  publish(): Promise<void> {
+    return Promise.reject(new Error("notification channel down"));
+  }
+}
 
 const requester: User = {
   id: "r1",
@@ -114,7 +121,7 @@ describe("chat.send 的前提", () => {
     );
 
     expect(await store.listByAssignment("missing")).toEqual([]);
-    expect(notifier.notifications).toEqual([]);
+    expect(notifier.items).toEqual([]);
   });
 
   it("Job 未被 Grab（还没有 Assignment）时发送被拒", async () => {
@@ -302,47 +309,57 @@ describe("聊天可见性：只有该 Assignment 的双方和 Operator", () => {
 });
 
 describe("新消息通过 Notifier 提醒对方", () => {
-  it("Worker 发送后只提醒 Requester：文案只带 Assignment 编号，不含正文和手机号", async () => {
+  it("Worker 发送后只提醒 Requester：事件只带 Assignment 编号，不含正文、手机号和 job id", async () => {
     const { chat, notifier, job, assignment } = await grabbedAssignment();
     // Grab 已经提醒过 r1 一次；从这里之后的通知才算新消息的
-    const before = notifier.notifications.length;
+    const before = notifier.items.length;
     const bodyText = "明天 9 点到，打我电话 021 000 0002";
 
     await chat.send(worker, assignment.id, bodyText);
 
-    expect(notifier.notifications.slice(before)).toEqual([
-      { userId: requester.id, message: expect.stringContaining(assignment.id) },
+    expect(notifier.items.slice(before)).toEqual([
+      {
+        id: expect.any(String),
+        userId: requester.id,
+        event: { kind: "chatMessage", assignmentId: assignment.id },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
     ]);
-    const message = notifier.notifications[before].message;
-    expect(message).not.toContain(bodyText);
-    expect(message).not.toContain(worker.phone);
-    expect(message).not.toContain(requester.phone);
-    expect(message).not.toContain(job.id);
+    // 事件里除 kind 和 Assignment 编号外什么都没有（#27）
+    const event = JSON.stringify(notifier.items[before].event);
+    expect(event).not.toContain(bodyText);
+    expect(event).not.toContain(worker.phone);
+    expect(event).not.toContain(requester.phone);
+    expect(event).not.toContain(job.id);
   });
 
   it("Requester 发送后只提醒 Worker", async () => {
     const { chat, notifier, assignment } = await grabbedAssignment();
-    const before = notifier.notifications.length;
+    const before = notifier.items.length;
 
     await chat.send(requester, assignment.id, "9 点麻烦到楼下");
 
-    expect(notifier.notifications.slice(before)).toEqual([
-      { userId: worker.id, message: expect.stringContaining(assignment.id) },
+    expect(notifier.items.slice(before)).toEqual([
+      expect.objectContaining({
+        userId: worker.id,
+        event: { kind: "chatMessage", assignmentId: assignment.id },
+      }),
     ]);
   });
 
   it("Operator 查看不触发通知", async () => {
     const { chat, notifier, assignment } = await grabbedAssignment();
-    const before = notifier.notifications.length;
+    const before = notifier.items.length;
 
     await chat.list(operator, assignment.id);
 
-    expect(notifier.notifications.length).toBe(before);
+    expect(notifier.items.length).toBe(before);
   });
 
   it("写库失败时不提醒（写库成功后才提醒）", async () => {
     const ctx = await grabbedAssignment();
-    const before = ctx.notifier.notifications.length;
+    const before = ctx.notifier.items.length;
     const failingStore: ChatStore = {
       append: () => Promise.reject(new Error("chat store down")),
       listByAssignment: ctx.store.listByAssignment.bind(ctx.store),
@@ -357,7 +374,31 @@ describe("新消息通过 Notifier 提醒对方", () => {
     await expect(
       chat.send(worker, ctx.assignment.id, "这条进不了库"),
     ).rejects.toThrow(/chat store down/);
-    expect(ctx.notifier.notifications.length).toBe(before);
+    expect(ctx.notifier.items.length).toBe(before);
+  });
+
+  it("通知写入失败不影响发送：消息照常入库，错误只记一条日志且不带错误文本", async () => {
+    const ctx = await grabbedAssignment();
+    const chat = createChat({
+      clock: ctx.clock,
+      repo: ctx.repo,
+      store: ctx.store,
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const message = await chat.send(worker, ctx.assignment.id, "通知发不出去也要送到");
+
+    expect(message.body.text).toBe("通知发不出去也要送到");
+    expect(
+      (await ctx.store.listByAssignment(ctx.assignment.id)).map((m) => m.id),
+    ).toContain(message.id);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 });
 
@@ -371,8 +412,11 @@ describe("chat.send 落库", () => {
 
     expect(await store.listByAssignment(assignment.id)).toEqual([]);
     // 只有 Grab 时那一条通知
-    expect(notifier.notifications).toEqual([
-      { userId: "r1", message: expect.stringContaining(job.id) },
+    expect(notifier.items).toEqual([
+      expect.objectContaining({
+        userId: "r1",
+        event: { kind: "jobGrabbed", jobId: job.id },
+      }),
     ]);
   });
 

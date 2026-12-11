@@ -9,7 +9,9 @@ import type { Assignment } from "./ports";
 import {
   hasPendingVariation,
   MAX_VARIATION_NOTE_LENGTH,
+  respondToLatestVariation,
   validateVariationInput,
+  variationServiceFee,
 } from "./variation";
 import {
   controlChars,
@@ -152,5 +154,106 @@ describe("hasPendingVariation", () => {
         assignmentWith([variation("pending"), variation("rejected")]),
       ),
     ).toBe(false);
+  });
+});
+
+describe("variationServiceFee（#400 拆 1/2）", () => {
+  it("只收比例部分：发布时费率的固定额不计入", () => {
+    // plumbing 预置 5% + $0.30：发布时收 530，追加时只按比例收 500
+    expect(variationServiceFee(10_000, { bps: 500, fixed: 30 })).toBe(500);
+  });
+
+  it("比例部分四舍五入到分", () => {
+    // 999 × 5% = 49.95 → 50
+    expect(variationServiceFee(999, { bps: 500, fixed: 30 })).toBe(50);
+    // 989 × 5% = 49.45 → 49
+    expect(variationServiceFee(989, { bps: 500, fixed: 30 })).toBe(49);
+  });
+
+  it("零费率（零 bps）为 0：批准照样写一笔 0 元的 FEE", () => {
+    expect(variationServiceFee(2_500, { bps: 0, fixed: 0 })).toBe(0);
+    // fixed 不计入：给多少都是 0
+    expect(variationServiceFee(2_500, { bps: 0, fixed: 999 })).toBe(0);
+  });
+});
+
+describe("respondToLatestVariation（#400 拆 1/2）", () => {
+  const PROPOSED_AT = new Date("2026-12-08T10:00:00.000Z");
+  const RESPONDED_AT = new Date("2026-12-08T11:30:00.000Z");
+
+  function variation(
+    status: "pending" | "approved" | "rejected",
+    amount = 2_000,
+  ) {
+    return {
+      amount,
+      status,
+      note: { text: VALID_NOTE, lang: "en" },
+      proposedAt: PROPOSED_AT,
+      ...(status === "pending" ? {} : { respondedAt: PROPOSED_AT }),
+    };
+  }
+
+  /** 只带响应路径会读到的字段（status + variations），同上面的口径。 */
+  function assignmentWith(variations: Assignment["variations"]): Assignment {
+    return { status: "checkedIn", variations } as Assignment;
+  }
+
+  it.each(["approved", "rejected"] as const)(
+    "最后一条 pending 改为 %s 并写 respondedAt：其余字段、之前的条目、条数与 Assignment 状态都不变，不改入参",
+    (status) => {
+      const assignment = assignmentWith([
+        variation("rejected", 1_000),
+        variation("pending", 2_500),
+      ]);
+      const next = respondToLatestVariation(
+        assignment,
+        status,
+        RESPONDED_AT,
+      );
+
+      expect(next.status).toBe("checkedIn");
+      expect(next.variations).toHaveLength(2);
+      // 前一条原样保留
+      expect(next.variations[0]).toEqual(variation("rejected", 1_000));
+      expect(next.variations[1]).toEqual({
+        amount: 2_500,
+        status,
+        note: { text: VALID_NOTE, lang: "en" },
+        proposedAt: PROPOSED_AT,
+        respondedAt: RESPONDED_AT,
+      });
+      // 纯函数不改入参：原对象最后一条仍 pending、无 respondedAt
+      expect(assignment.variations[1].status).toBe("pending");
+      expect(assignment.variations[1].respondedAt).toBeUndefined();
+      expect(assignment.variations[0].respondedAt).toEqual(PROPOSED_AT);
+    },
+  );
+
+  it("没有待批准项（空数组）时抛错：不产生改写", () => {
+    expect(() =>
+      respondToLatestVariation(
+        assignmentWith([]),
+        "approved",
+        RESPONDED_AT,
+      ),
+    ).toThrow(/no pending variation/);
+  });
+
+  it("最后一条已是终态时抛错：不改写历史条目的 respondedAt", () => {
+    expect(() =>
+      respondToLatestVariation(
+        assignmentWith([variation("approved")]),
+        "rejected",
+        RESPONDED_AT,
+      ),
+    ).toThrow(/no pending variation/);
+    expect(() =>
+      respondToLatestVariation(
+        assignmentWith([variation("pending"), variation("rejected")]),
+        "approved",
+        RESPONDED_AT,
+      ),
+    ).toThrow(/no pending variation/);
   });
 });

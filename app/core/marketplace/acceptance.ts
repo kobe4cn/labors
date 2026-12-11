@@ -7,7 +7,14 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "../acceptance";
+import type { NewLedgerEntry } from "../ledger";
+import { assertCents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
+import {
+  hasPendingVariation,
+  respondToLatestVariation,
+  variationServiceFee,
+} from "../variation";
 import type { MarketplaceContext } from "./context";
 import {
   completeAcceptance,
@@ -27,6 +34,29 @@ export interface AcceptanceCommands {
     requesterId: string,
     assignmentId: string,
     input: { reason: LocalizedText; photos: (Uint8Array | string)[] },
+  ): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 批准待批准的 Variation（#400 拆 1/2）：补付
+   * （追加金额记入 SECURED:<jobId>）与追加的 Service Fee 两笔账本
+   * 一次原子写入，扣款一笔收「追加金额 + 追加的 Service Fee」。
+   * 追加的 Service Fee 按发布时快照的同一费率只收比例部分、不收
+   * 固定部分（#18 的决定），零费率也照写一笔 0 元的 FEE。追加金额
+   * 的累计上不设上限（上限规则另开票）。越权、状态不对、没有
+   * Category 快照的旧 Job（费率无从取）都在扣款之前抛错：不扣款、
+   * 不记账。2 小时超时另票（#400 拆出的超时票）。
+   */
+  approveVariation(
+    requesterId: string,
+    assignmentId: string,
+  ): Promise<Assignment>;
+  /**
+   * 该 Job 的 Requester 拒绝待批准的 Variation（#400 拆 1/2）：不扣款、
+   * 不记账、不退 Service Fee（Grab 之后一律不退，ADR 0004），没有
+   * Category 快照的旧 Job 也可以拒绝。
+   */
+  rejectVariation(
+    requesterId: string,
+    assignmentId: string,
   ): Promise<Assignment>;
 }
 
@@ -49,6 +79,31 @@ function ensureRejectable(
   ) {
     throw new Error(
       `assignment ${assignmentId} in status ${assignment.status} cannot be rejected by requester ${requesterId}`,
+    );
+  }
+}
+
+/**
+ * 批准 / 拒绝 Variation 的前置检查（#400 拆 1/2）：Assignment 必须存在、
+ * 属于该 Requester、仍是 checkedIn（审批只在 Check-in 之后、提交完工
+ * 之前进行），且最后一条 Variation 是 pending。越权 / 状态不对都在
+ * 扣款之前抛错，不会扣款或记账。
+ */
+function ensureVariationRespondable(
+  assignment: Assignment | undefined,
+  assignmentId: string,
+  requesterId: string,
+): asserts assignment is Assignment {
+  if (assignment === undefined) {
+    throw new Error(`assignment ${assignmentId} not found`);
+  }
+  if (
+    assignment.requesterId !== requesterId ||
+    assignment.status !== "checkedIn" ||
+    !hasPendingVariation(assignment)
+  ) {
+    throw new Error(
+      `assignment ${assignmentId} in status ${assignment.status} cannot have its variation responded to by requester ${requesterId}`,
     );
   }
 }
@@ -123,7 +178,7 @@ export async function remindDue(
 }
 
 export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCommands {
-  const { clock, repo, photos } = ctx;
+  const { clock, repo, photos, payments } = ctx;
 
   return {
     async accept(requesterId, assignmentId) {
@@ -190,6 +245,89 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         );
       }
       // 打回不碰账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE（ADR 0004）
+      return next;
+    },
+
+    async approveVariation(requesterId, assignmentId) {
+      const current = await repo.getAssignment(assignmentId);
+      ensureVariationRespondable(current, assignmentId, requesterId);
+      // 追加的 Service Fee 按发布时快照的同一费率，所以没有快照的旧 Job
+      // （#265 之前发布）不能批准：费率无从取，按默认费率重算可能和发布
+      // 时不一致、多收或少退（人的决定，同 changeJobPrice）。这类 Job
+      // 仍可以拒绝（rejectVariation 不读 Job）或等超时。
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      if (job.category === undefined) {
+        throw new Error(
+          `job ${current.jobId} has no category snapshot to approve a variation`,
+        );
+      }
+      // 追加金额是提出时校验过的正整数分；追加的 Service Fee 只收
+      // 比例部分、不收固定部分（#18 的决定），零费率 Category 为 0
+      //（也照写一笔 0 元的 FEE，与 changeJobPrice「差额为 0 不写」不同）。
+      const amount = current.variations[current.variations.length - 1].amount;
+      const fee = variationServiceFee(amount, job.category.serviceFeeRate);
+      const at = clock.now();
+      // 两笔一次原子写入（transitionAssignmentWithEntries 的同一事务）：
+      // 补付进 SECURED:<jobId>，追加的 Service Fee 进 FEE
+      const entries: NewLedgerEntry[] = [
+        {
+          at,
+          from: `REQUESTER:${requesterId}`,
+          to: `SECURED:${current.jobId}`,
+          amount: assertCents(amount),
+          jobId: job.id,
+          memo: "Variation",
+        },
+        {
+          at,
+          from: `REQUESTER:${requesterId}`,
+          to: "FEE",
+          amount: fee,
+          jobId: job.id,
+          memo: "Variation Service Fee",
+        },
+      ];
+      // 先扣款后转移，顺序照 changeJobPrice（jobs.ts）。已知缺口：
+      // charge 成功但下面的条件更新返回 undefined（并发被拒绝抢先
+      // 落库）时钱已扣、未记账、不退款——网关没有 refund，接入后由
+      // #24 处理，本票与 changeJobPrice 同一口径。金额与费率都在安全
+      // 整数内，过 assertCents 只是兜底（不把非整数交给网关）。
+      const chargeAmount = assertCents(amount + fee);
+      await payments.charge(requesterId, chargeAmount);
+      // 条件更新带 variations 条数与 pending 标志（preconditionOf）：
+      // 与并发的拒绝 / 提交完工互斥，恰好一方成功。
+      const next = await repo.transitionAssignmentWithEntries(
+        respondToLatestVariation(current, "approved", at),
+        preconditionOf("checkedIn", current),
+        entries,
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
+        );
+      }
+      return next;
+    },
+
+    async rejectVariation(requesterId, assignmentId) {
+      const current = await repo.getAssignment(assignmentId);
+      ensureVariationRespondable(current, assignmentId, requesterId);
+      // 拒绝不读 Job（没有 Category 快照的旧 Job 也能拒绝）、不碰
+      // payments、不写账本：Grab 之后 Service Fee 一律不退（ADR 0004），
+      // 0 元的「拒绝」账目也不写（#18 的决定）。
+      const now = clock.now();
+      const next = await repo.transitionAssignment(
+        respondToLatestVariation(current, "rejected", now),
+        preconditionOf("checkedIn", current),
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
+        );
+      }
       return next;
     },
   };

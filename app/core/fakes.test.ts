@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { FakeNotifier } from "./fakes/messaging";
 import { FakePaymentGateway } from "./fakes/payments";
 import { InMemoryPhotoStore, InMemoryRepository } from "./fakes";
+import { notifierContract } from "./notifier-contract";
 import { paymentGatewayContract } from "./payment-gateway-contract";
 import { photoStoreContract } from "./photo-store-contract";
 import { repositoryContract } from "./repository-contract";
@@ -27,6 +29,14 @@ paymentGatewayContract("FakePaymentGateway", async () => {
   const gateway = new FakePaymentGateway();
   return { gateway, succeed: (id) => gateway.succeed(id) };
 });
+
+// Notifier 同理（app/core/notifier-contract.ts，#536）：目前只有内存版
+// FakeNotifier（生产也暂用它，持久化是后续票）；PostgreSQL 版落地时在
+// app/db/postgres-repository.test.ts 里跑同一套契约。
+notifierContract("FakeNotifier", async () => ({
+  notifier: new FakeNotifier(),
+  reset: async () => {},
+}));
 
 // 契约之外的 fake 专属行为（错误路径、离线扣款），Stripe 侧不共享：
 // Stripe 的失败语义由 API 决定，接线票（#23 子票 6）再对齐。
