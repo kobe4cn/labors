@@ -14,6 +14,7 @@ import type {
   Assignment,
   Category,
   CategorySnapshot,
+  Job,
   NewJob,
   OtpChallenge,
   Rejection,
@@ -943,6 +944,107 @@ export function repositoryContract(
         ),
       ).toEqual(accepted);
       expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
+    /** 契约用例共用的前置：open 的 Job 与它的两笔退款分录（#389）。 */
+    async function openJobWithRefunds(
+      repo: Repository,
+    ): Promise<{ job: Job; refund: NewLedgerEntry[] }> {
+      const job = await repo.saveJob(newJob(1));
+      const at = new Date("2026-01-03T08:00:00.000Z");
+      const refund: NewLedgerEntry[] = [
+        {
+          at,
+          from: `SECURED:${job.id}`,
+          to: "REQUESTER:requester-1",
+          amount: job.price,
+          jobId: job.id,
+          memo: "Refund Secured Amount",
+        },
+        {
+          at,
+          from: "FEE",
+          to: "REQUESTER:requester-1",
+          amount: 530,
+          jobId: job.id,
+          memo: "Refund Service Fee",
+        },
+      ];
+      return { job, refund };
+    }
+
+    it("transitionOpenJobWithEntries 条件不符或 id 不存在返回 undefined：状态与账本都不动；成功时状态与两笔账一起落", async () => {
+      const { job, refund } = await openJobWithRefunds(repo);
+      const cancelled: Job = { ...job, status: "cancelled" };
+
+      // 期望 price 不符（并发改价后的形态）：什么都不写
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          cancelled,
+          { status: "open", price: job.price + 1 },
+          refund,
+        ),
+      ).toBeUndefined();
+      // id 不存在：同样什么都不写
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          { ...cancelled, id: "missing" },
+          { status: "open", price: job.price },
+          refund,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getJob(job.id)).toEqual(job);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 成功：Job 推进、账本多出两笔（id 由仓库分配）
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          cancelled,
+          { status: "open", price: job.price },
+          refund,
+        ),
+      ).toEqual(cancelled);
+      expect(await repo.getJob(job.id)).toEqual(cancelled);
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...refund[0], id: expect.any(String) },
+        { ...refund[1], id: expect.any(String) },
+      ]);
+
+      // 已不是 open（并发的 Grab 同理），再推一次返回 undefined，也不再多记账
+      expect(
+        await repo.transitionOpenJobWithEntries(
+          cancelled,
+          { status: "open", price: job.price },
+          refund,
+        ),
+      ).toBeUndefined();
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {
+      const { job, refund } = await openJobWithRefunds(repo);
+      const results = await Promise.all([
+        repo.transitionOpenJobWithEntries(
+          { ...job, status: "cancelled" },
+          { status: "open", price: job.price },
+          refund,
+        ),
+        repo.claimJob(job.id, "worker-1", GRABBED_AT),
+      ]);
+      // 恰好一方拿到，另一方 undefined
+      expect(results.filter((r) => r !== undefined)).toHaveLength(1);
+
+      const status = (await repo.getJob(job.id))?.status;
+      expect(["cancelled", "grabbed"]).toContain(status);
+      if (status === "cancelled") {
+        // 取消赢了：没有 Assignment，两笔退款都落账
+        expect(await repo.listAssignments()).toEqual([]);
+        expect(await repo.listLedgerEntries()).toHaveLength(2);
+      } else {
+        // Grab 赢了：有 Assignment，没有退款
+        expect(await repo.listAssignments()).toHaveLength(1);
+        expect(await repo.listLedgerEntries()).toEqual([]);
+      }
     });
 
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {

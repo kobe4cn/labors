@@ -5,6 +5,7 @@ import type { Pool } from "pg";
 import type { Lang } from "../i18n";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
+import type { Cents } from "../core/money";
 import type {
   Assignment,
   AssignmentPrecondition,
@@ -235,6 +236,30 @@ function ledgerValues(entry: NewLedgerEntry) {
   };
 }
 
+/**
+ * jobs 表的列映射（不含 id）：saveJob 的 insert、updateJob 与
+ * transitionOpenJobWithEntries 的条件 update 共用，三处不会漂移。
+ */
+function jobColumns(job: NewJob | Job) {
+  return {
+    requesterId: job.requesterId,
+    title: job.title,
+    description: job.description,
+    price: job.price,
+    timeWindowStart: job.timeWindow.start,
+    timeWindowEnd: job.timeWindow.end,
+    status: job.status,
+    publishedAt: job.publishedAt,
+    addressStreet: job.addressStreet ?? null,
+    addressSuburb: job.addressSuburb ?? null,
+    addressCity: job.addressCity ?? null,
+    addressPostcode: job.addressPostcode ?? null,
+    categoryId: job.category?.categoryId ?? null,
+    categorySnapshot: job.category ?? null,
+    publishedBy: job.publishedBy ?? null,
+  };
+}
+
 function payoutFromRow(row: PayoutRow): Payout {
   return {
     id: row.id,
@@ -369,24 +394,7 @@ export class PostgresRepository implements Repository {
     try {
       const rows = await this.db
         .insert(schema.jobs)
-        .values({
-          id: crypto.randomUUID(),
-          requesterId: job.requesterId,
-          title: job.title,
-          description: job.description,
-          price: job.price,
-          timeWindowStart: job.timeWindow.start,
-          timeWindowEnd: job.timeWindow.end,
-          status: job.status,
-          publishedAt: job.publishedAt,
-          addressStreet: job.addressStreet ?? null,
-          addressSuburb: job.addressSuburb ?? null,
-          addressCity: job.addressCity ?? null,
-          addressPostcode: job.addressPostcode ?? null,
-          categoryId: job.category?.categoryId ?? null,
-          categorySnapshot: job.category ?? null,
-          publishedBy: job.publishedBy ?? null,
-        })
+        .values({ id: crypto.randomUUID(), ...jobColumns(job) })
         .returning();
       return jobFromRow(rows[0]);
     } catch (error) {
@@ -465,23 +473,7 @@ export class PostgresRepository implements Repository {
   async updateJob(job: Job): Promise<Job> {
     const rows = await this.db
       .update(schema.jobs)
-      .set({
-        requesterId: job.requesterId,
-        title: job.title,
-        description: job.description,
-        price: job.price,
-        timeWindowStart: job.timeWindow.start,
-        timeWindowEnd: job.timeWindow.end,
-        status: job.status,
-        publishedAt: job.publishedAt,
-        addressStreet: job.addressStreet ?? null,
-        addressSuburb: job.addressSuburb ?? null,
-        addressCity: job.addressCity ?? null,
-        addressPostcode: job.addressPostcode ?? null,
-        categoryId: job.category?.categoryId ?? null,
-        categorySnapshot: job.category ?? null,
-        publishedBy: job.publishedBy ?? null,
-      })
+      .set(jobColumns(job))
       .where(eq(schema.jobs.id, job.id))
       .returning();
     if (rows.length === 0) {
@@ -520,6 +512,36 @@ export class PostgresRepository implements Repository {
         })
         .returning();
       return assignmentFromRow(rows[0]);
+    });
+  }
+
+  async transitionOpenJobWithEntries(
+    next: Job,
+    expected: { status: "open"; price: Cents },
+    entries: NewLedgerEntry[],
+  ): Promise<Job | undefined> {
+    // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
+    // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#389）。
+    // 条件比 status 多一项 price：防改价与取消的并发覆盖（见 ports.ts）。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(schema.jobs)
+        .set(jobColumns(next))
+        .where(
+          and(
+            eq(schema.jobs.id, next.id),
+            eq(schema.jobs.status, expected.status),
+            eq(schema.jobs.price, expected.price),
+          ),
+        )
+        .returning();
+      if (rows.length === 0) {
+        return undefined;
+      }
+      if (entries.length > 0) {
+        await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
+      }
+      return jobFromRow(rows[0]);
     });
   }
 

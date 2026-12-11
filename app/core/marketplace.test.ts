@@ -731,6 +731,164 @@ describe("listOpenJobs / grab", () => {
   });
 });
 
+describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
+  it("取消自己的 open Job：Job 变 cancelled，账本按净额追加两笔退款，托管与 Service Fee 账户清零", async () => {
+    const { marketplace, clock } = await setup();
+    // plumbing 预置费率 5% + $0.30：10000 的 Service Fee = 530
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect(await marketplace.getJob(job.id)).toEqual(cancelled);
+
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(4);
+    expect(entries[2]).toMatchObject({
+      at: new Date(NOW.getTime() + 60_000),
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[3]).toMatchObject({
+      at: new Date(NOW.getTime() + 60_000),
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 530,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+
+    // 整单退干净：托管、Service Fee 与 Requester 的账户余额都归零
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+  });
+
+  it("零费率的 Job：Service Fee 净额为 0，只追加 Secured Amount 一笔退款", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    await marketplace.cancelJob("r1", job.id);
+
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(3);
+    expect(
+      entries.filter((e) => e.memo === "Refund Service Fee"),
+    ).toEqual([]);
+  });
+
+  it("已 Grab 的 Job 取消被拒：状态不变、账本不动", async () => {
+    const ctx = await grabbedAssignment();
+    const { marketplace, job } = ctx;
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("已取消的 Job 再取消被拒：不重复退款", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.cancelJob("r1", job.id);
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect(await marketplace.getLedger()).toHaveLength(3);
+  });
+
+  it("不存在 / 别人的 Job 取消被拒：状态与账本都不动", async () => {
+    const { marketplace } = await setup();
+    await expect(marketplace.cancelJob("r1", "missing")).rejects.toThrow(
+      /not found/,
+    );
+
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await expect(marketplace.cancelJob("r2", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("取消后该 Job 不再出现在 listOpenJobs，也不能再被 Grab", async () => {
+    const { marketplace } = await setup();
+    const a = await marketplace.publishJob(publishInput("r1"));
+    const b = await marketplace.publishJob(publishInput("r1"));
+
+    await marketplace.cancelJob("r1", a.id);
+
+    expect((await marketplace.listOpenJobs()).map((j) => j.id)).toEqual([b.id]);
+    await expect(marketplace.grab("w1", a.id)).rejects.toThrow(
+      /no longer open/,
+    );
+    // 别的 Job 不受影响，照常 Grab
+    const assignment = await marketplace.grab("w1", b.id);
+    expect(assignment.jobId).toBe(b.id);
+  });
+
+  it("取消与 Grab 并发（Promise.all）：恰好一方成功", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const [cancel, grab] = await Promise.all([
+      capture(marketplace.cancelJob("r1", job.id)),
+      capture(marketplace.grab("w1", job.id)),
+    ]);
+
+    const status = (await marketplace.getJob(job.id))?.status;
+    if (cancel.ok) {
+      if (grab.ok) {
+        throw new Error("expected exactly one of cancel / grab to succeed");
+      }
+      expect(status).toBe("cancelled");
+      // 零费率：发布两笔 + 退款一笔
+      expect(await marketplace.getLedger()).toHaveLength(3);
+      expect(grab.error).toBeInstanceOf(Error);
+    } else {
+      if (!grab.ok) {
+        throw new Error("expected exactly one of cancel / grab to succeed");
+      }
+      expect(status).toBe("grabbed");
+      expect(await marketplace.getLedger()).toHaveLength(2);
+      expect(cancel.error).toBeInstanceOf(Error);
+    }
+  });
+
+  it("退款账写入失败：状态与账本一起回滚；重试成功且各只有一笔", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    repo.failNextLedgerAppend();
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /ledger append failed/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+    expect(cancelled.status).toBe("cancelled");
+    const refunds = (await marketplace.getLedger()).filter((e) =>
+      e.memo.startsWith("Refund"),
+    );
+    expect(refunds).toHaveLength(1);
+  });
+});
+
 /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 async function grabbedAssignment(options?: SetupOptions) {
   const ctx = await setup(options);
