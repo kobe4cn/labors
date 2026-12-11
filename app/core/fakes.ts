@@ -138,6 +138,10 @@ function copyAssignment(assignment: Assignment): Assignment {
     ...(assignment.checkInLocation === undefined
       ? {}
       : { checkInLocation: copyGeoFix(assignment.checkInLocation) }),
+    // #20：多张 Check-in 照片，数组深拷贝，没有时不放键
+    ...(assignment.beforePhotoRefs === undefined
+      ? {}
+      : { beforePhotoRefs: [...assignment.beforePhotoRefs] }),
     evidence:
       assignment.evidence === undefined
         ? undefined

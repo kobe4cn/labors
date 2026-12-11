@@ -135,6 +135,11 @@ export interface Assignment {
   /** Check-in 时刻与 Before Photo 引用。 */
   checkedInAt?: Date;
   beforePhotoRef?: string;
+  /**
+   * #20：多张 Check-in 照片。旧数据只有 beforePhotoRef（本票不改写），
+   * 读取用 beforePhotoRefsOf 合并两列；还没有写入命令时无此键。
+   */
+  beforePhotoRefs?: string[];
   /** Check-in 时的浏览器定位（#165）：隐私数据，未提供时无此键。 */
   checkInLocation?: GeoFix;
   evidence?: CompletionEvidence;
