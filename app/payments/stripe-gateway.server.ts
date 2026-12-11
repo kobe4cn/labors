@@ -16,7 +16,9 @@ import type {
 } from "../core/ports";
 
 /** 端口定义的状态子集（见 ports/payments.ts），SDK 状态先过这一关再用。 */
-const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set([
+const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<
+  PaymentIntentInfo["status"]
+>([
   "requires_payment_method",
   "requires_confirmation",
   "requires_action",
@@ -24,6 +26,10 @@ const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set([
   "succeeded",
   "canceled",
 ]);
+
+function isPortStatus(status: string): status is PaymentIntentInfo["status"] {
+  return PAYMENT_INTENT_STATUSES.has(status);
+}
 
 /**
  * SDK 的 PaymentIntent 转端口信息。本适配器创建的意图都带
@@ -38,14 +44,15 @@ function toPaymentIntentInfo(intent: Stripe.PaymentIntent): PaymentIntentInfo {
       `PaymentIntent ${intent.id} has no metadata.jobId; not created by this platform?`,
     );
   }
-  if (!PAYMENT_INTENT_STATUSES.has(intent.status)) {
-    throw new Error(`unexpected PaymentIntent status: ${intent.status}`);
+  const status = intent.status;
+  if (!isPortStatus(status)) {
+    throw new Error(`unexpected PaymentIntent status: ${status}`);
   }
   return {
     id: intent.id,
     jobId,
     amount: intent.amount,
-    status: intent.status as PaymentIntentInfo["status"],
+    status,
     clientSecret: intent.client_secret ?? null,
   };
 }
