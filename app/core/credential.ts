@@ -181,7 +181,7 @@ export async function applyForCredential(
   const photoRef = await putPhoto(deps.photos, input.photo);
   try {
     return await deps.repo.createWorkerCredential({
-      id: (deps.newId ?? crypto.randomUUID)(),
+      id: deps.newId?.() ?? crypto.randomUUID(),
       workerId,
       typeId: type.id,
       licenceNumber,
