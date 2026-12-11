@@ -5,15 +5,20 @@
 // 下发（id / title / status）——Assignment 的 evidence（照片 ref、备注、
 // 定位）等隐私字段不下发。数据走 Repository 而非查询门面：门面按查看者
 // 裁剪地址，这里只需要标题，且要含全部状态（不只 open）。
+// #334：PageHeader 下另有本人的未结 Recovery 余额提示（loader 只下发
+// recoveryOutstanding 一个数字，见 loader 注释）。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.assignments";
 
 import { requireRole } from "../auth/session.server";
+import { outstandingRecovery } from "../core/recovery";
 import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { Alert } from "../ui/alert";
 import { Card } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
+import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 import {
@@ -26,12 +31,19 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request, { user });
   const repo = getServerRepository();
-  const [jobs, assignments] = await Promise.all([
+  const [jobs, assignments, ledgerEntries] = await Promise.all([
     repo.listJobs(),
     repo.listAssignments(),
+    repo.listLedgerEntries(),
   ]);
   const rows = workerAssignmentRows(user.id, jobs, assignments);
-  return { lang, ...rows };
+  // #334：只下发本人未结 Recovery 的金额这一个数字——账本条目和整张
+  // 余额表都不下发（会泄露其他 Worker 的欠款）。
+  return {
+    lang,
+    ...rows,
+    recoveryOutstanding: outstandingRecovery(ledgerEntries, user.id),
+  };
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -87,11 +99,21 @@ function Section({
 }
 
 export default function WorkerAssignmentsPage() {
-  const { lang, inProgress, completed } = useLoaderData<typeof loader>();
+  const { lang, inProgress, completed, recoveryOutstanding } =
+    useLoaderData<typeof loader>();
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title={t(lang, "worker.assignments.title")} />
+      {/* 未结 Recovery 余额（#334）：没有欠款时不显示这一块 */}
+      {recoveryOutstanding > 0 ? (
+        <Alert tone="info" title={t(lang, "worker.assignments.recovery.title")}>
+          <p>
+            {t(lang, "worker.assignments.recovery.body")}{" "}
+            <Money cents={recoveryOutstanding} lang={lang} />
+          </p>
+        </Alert>
+      ) : null}
       <Section
         lang={lang}
         title={t(lang, "worker.assignments.inProgress")}
