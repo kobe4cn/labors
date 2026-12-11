@@ -131,6 +131,11 @@ export const assignments = pgTable("assignments", {
   grabbedAt: at("grabbed_at"),
   checkedInAt: timestamp("checked_in_at", { withTimezone: true, mode: "date" }),
   beforePhotoRef: text("before_photo_ref"),
+  /**
+   * #20 人工决定 3-B：多张 Check-in 照片存可空数组列，旧单值列保留
+   * 不改写；读取用 beforePhotoRefsOf 合并。本票只有存储，无写入命令。
+   */
+  beforePhotoRefs: text("before_photo_refs").array(),
   evidence: jsonb("evidence").$type<CompletionEvidence>(),
   /** 本期恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
   variations: jsonb("variations").$type<Variation[]>().notNull().default([]),
