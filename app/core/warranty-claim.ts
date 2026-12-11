@@ -33,7 +33,8 @@ export type WarrantyClaimStatus =
   | "refused"
   | "timedOut"
   | "guaranteed"
-  | "recoveryEscalated";
+  | "recoveryEscalated"
+  | "reassigned";
 
 /** 未结束（Worker 仍可能完成返修）的状态：同一 Assignment 至多一张。 */
 export const OPEN_WARRANTY_CLAIM_STATUSES: readonly WarrantyClaimStatus[] = [
@@ -66,13 +67,41 @@ export interface WarrantyClaim {
 /** 待持久化的 Claim，id 由存储分配。 */
 export type NewWarrantyClaim = Omit<WarrantyClaim, "id">;
 
+/** 返修单状态（#458）：指派（assigned）→ 提交（submitted）→ 完成（completed）。 */
+export type WarrantyRepairStatus = "assigned" | "submitted" | "completed";
+
+/**
+ * 返修单（#458，#332 决定 4A）：财务 Operator 对 refused / timedOut 的
+ * Claim 另派一名 Worker 返修的记录。jobId 存 claim.jobId（额度按 Job
+ * 汇总）；fee 指派时只占用 Guarantee 累计额度、不记账，Requester 确认
+ * 后才入账（4b）。本票只落 assigned，submitted / completed 的流转在
+ * 后续票。
+ */
+export interface WarrantyRepair {
+  id: string;
+  claimId: string;
+  jobId: string;
+  /** 被指派的另一名 Worker（不是 Claim 存的原 Worker）。 */
+  workerId: string;
+  fee: Cents;
+  status: WarrantyRepairStatus;
+  assignedBy: string;
+  assignedAt: Date;
+  submittedAt?: Date;
+  completedAt?: Date;
+}
+
+/** 待持久化的返修单，id 由存储分配。 */
+export type NewWarrantyRepair = Omit<WarrantyRepair, "id">;
+
 /**
  * 条件更新要写入的字段：状态加本次流转的时间戳，其余列不可变。
  * 状态流单向不回环（open → accepted → repairSubmitted → closed；
  * open → refused；open / accepted → timedOut；refused / timedOut →
- * guaranteed（#331，Operator 赔付，不改时间戳）；guaranteed →
- * recoveryEscalated（#333，Recovery 满 90 天未扣回交 Operator 处理，
- * 不改时间戳，核销 / 催收在 #162）），前置条件只比状态值
+ * guaranteed（#331，Operator 赔付，不改时间戳）；refused / timedOut →
+ * reassigned（#458，财务 Operator 另派 Worker 返修，不改时间戳）；
+ * guaranteed → recoveryEscalated（#333，Recovery 满 90 天未扣回交
+ * Operator 处理，不改时间戳，核销 / 催收在 #162）），前置条件只比状态值
  * 就足以防并发覆盖，不需要像 Assignment 那样再比辅助计数（#102）。
  */
 export interface WarrantyClaimUpdate {
@@ -111,7 +140,8 @@ export interface WarrantyClaimStore {
    * 原子写入里检查「该 Job 已赔合计（guaranteePaidForJob）+ 本次
    * entries 里的赔付 ≤ limit」，超过抛 GuaranteeAmountError，状态和
    * 账本都不动。读账本与判断必须在这同一次写入里（ADR 0005），不能在
-   * core 里先读再传——并发下两个调用都会读到旧的合计。
+   * core 里先读再传——并发下两个调用都会读到旧的合计。#458 起已赔合计
+   * 还要加上同 Job 进行中返修单占用的返修费（activeRepairFeesForJob）。
    */
   transitionWithEntries(
     id: string,
@@ -120,6 +150,25 @@ export interface WarrantyClaimStore {
     entries: readonly NewLedgerEntry[],
     cap?: GuaranteeCap,
   ): Promise<WarrantyClaim | undefined>;
+  /**
+   * 条件流转 Claim + 落一张返修单是一个原子操作（#458）：只有该 id 的
+   * Claim 当前 status 在 expected 里才写入 update 并插入 repair、返回
+   * 新值；前置不满足或 id 不存在时返回 undefined，什么都不写。指派
+   * 不记账（#332 决定 4A），但 cap 要在同一次原子写入里检查：「该 Job
+   * 已赔 / 已出资合计（guaranteePaidForJob）+ 进行中返修单占用
+   * （activeRepairFeesForJob）+ 本次返修费 ≤ limit」，超过抛
+   * GuaranteeAmountError，状态和返修单都不动——与 guarantee 的累计
+   * 上限互相占用，读写都在这一次写入里（ADR 0005）。
+   */
+  assignRepair(
+    claimId: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+    repair: NewWarrantyRepair,
+    cap: GuaranteeCap,
+  ): Promise<WarrantyClaim | undefined>;
+  /** 该 Claim 的返修单（按指派顺序第一张）；没有时 undefined。 */
+  getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /** 按状态列出 Claim，按插入顺序返回。 */
@@ -147,6 +196,7 @@ export interface AtomicLedger {
  */
 export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   private readonly claims: WarrantyClaim[] = [];
+  private readonly repairs: WarrantyRepair[] = [];
   private readonly ledger?: AtomicLedger;
 
   constructor(ledger?: AtomicLedger) {
@@ -237,7 +287,10 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     }
     if (
       cap !== undefined &&
-      paidSoFar + guaranteePaidForJob(entries, cap.jobId) > cap.limit
+      paidSoFar +
+        activeRepairFeesForJob(this.repairs, cap.jobId) +
+        guaranteePaidForJob(entries, cap.jobId) >
+        cap.limit
     ) {
       throw new GuaranteeAmountError(
         `job ${cap.jobId} already paid ${paidSoFar} cents; this payout would exceed the per-job cap ${cap.limit}`,
@@ -263,6 +316,52 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       throw error;
     }
     return copyClaim(found);
+  }
+
+  async assignRepair(
+    claimId: string,
+    expected: readonly WarrantyClaimStatus[],
+    update: WarrantyClaimUpdate,
+    repair: NewWarrantyRepair,
+    cap: GuaranteeCap,
+  ): Promise<WarrantyClaim | undefined> {
+    if (this.ledger === undefined) {
+      throw new Error(
+        "assignRepair requires a ledger repository in the constructor",
+      );
+    }
+    // 同 transitionWithEntries：先读账本算该 Job 已赔 / 已出资合计，
+    // 之后查状态、查上限、改状态直到写入返修单之间不再有 await，
+    // 检查与写入之间没有交错点（ADR 0005；跨调用并发由 PG 行锁保证）。
+    const paidSoFar = guaranteePaidForJob(
+      await this.ledger.listLedgerEntries(),
+      cap.jobId,
+    );
+    const found = this.claims.find((claim) => claim.id === claimId);
+    if (found === undefined || !expected.includes(found.status)) {
+      return undefined;
+    }
+    if (
+      paidSoFar + activeRepairFeesForJob(this.repairs, cap.jobId) + repair.fee >
+      cap.limit
+    ) {
+      throw new GuaranteeAmountError(
+        `job ${cap.jobId} already paid ${paidSoFar} cents; this repair would exceed the per-job cap ${cap.limit}`,
+      );
+    }
+    // 纯内存写入不会失败，applyUpdate 后没有再 await，不需要回滚路径。
+    this.applyUpdate(found, update);
+    this.repairs.push({
+      ...repair,
+      id: crypto.randomUUID(),
+      assignedAt: new Date(repair.assignedAt),
+    });
+    return copyClaim(found);
+  }
+
+  async getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined> {
+    const found = this.repairs.find((repair) => repair.claimId === claimId);
+    return found === undefined ? undefined : copyRepair(found);
   }
 
   async findOpenByAssignment(
@@ -293,6 +392,19 @@ function copyClaim(claim: WarrantyClaim): WarrantyClaim {
       ? {}
       : { repairSubmittedAt: new Date(claim.repairSubmittedAt) }),
     ...(claim.closedAt === undefined ? {} : { closedAt: new Date(claim.closedAt) }),
+  };
+}
+
+function copyRepair(repair: WarrantyRepair): WarrantyRepair {
+  return {
+    ...repair,
+    assignedAt: new Date(repair.assignedAt),
+    ...(repair.submittedAt === undefined
+      ? {}
+      : { submittedAt: new Date(repair.submittedAt) }),
+    ...(repair.completedAt === undefined
+      ? {}
+      : { completedAt: new Date(repair.completedAt) }),
   };
 }
 
@@ -357,20 +469,38 @@ export class GuaranteeAmountError extends Error {
 }
 
 /**
+ * 返修单被指派者不合法（#458）：是原 Worker（正是拒绝 / 超时返修的那
+ * 一位）、账号不存在（含形状不对的 id）或角色不是 Worker。三种情况用
+ * 同一个错误（写法同 WarrantyClaimAccessError）。
+ */
+export class WarrantyRepairWorkerError extends Error {
+  constructor(workerId: unknown, reason: string) {
+    super(`cannot assign warranty repair to worker ${String(workerId)}: ${reason}`);
+    this.name = "WarrantyRepairWorkerError";
+  }
+}
+
+/**
  * 同一 Job 的 Guarantee 累计赔付上限（#421）：jobId 加单 Job 上限
- * （ADR 0004 Consequences「设定赔付上限」，#332 平台出资复用）。
+ * （ADR 0004 Consequences「设定赔付上限」，#332 平台出资复用）。#458
+ * 起返修费与 Guarantee 退款共用这一个上限（占用 = 已赔 / 已出资 + 进行
+ * 中返修单的返修费）。
  */
 export interface GuaranteeCap {
   jobId: string;
   limit: Cents;
 }
 
+/** 返修单「进行中」的状态：返修费还占着额度（本票只会出现 assigned）。 */
+export const ACTIVE_WARRANTY_REPAIR_STATUSES: readonly WarrantyRepairStatus[] =
+  ["assigned", "submitted"];
+
 /**
- * 该 Job 已经发生的 Guarantee 赔付合计（#421）：只统计 GUARANTEE →
- * REQUESTER:* 的条目。参数同时接受已落账的 LedgerEntry 和待写入的
- * NewLedgerEntry（同一份过滤条件只在这里定义）。#332 的平台出资落地
- * 后，出资条目也要加进这里，PG 侧（postgres-warranty-claim-store.ts
- * 的 SQL）必须同步改。
+ * 该 Job 已经发生的 Guarantee 赔付 / 出资合计（#421 / #458）：统计
+ * GUARANTEE → REQUESTER:*（退款赔付）与 GUARANTEE → PAYABLE:*（平台
+ * 出资返修，4b 完成返修时写入）的条目。参数同时接受已落账的
+ * LedgerEntry 和待写入的 NewLedgerEntry（同一份过滤条件只在这里定义，
+ * PG 侧 postgres-warranty-claim-store.ts 的 SQL 必须同步）。
  */
 export function guaranteePaidForJob(
   entries: readonly Pick<LedgerEntry, "from" | "to" | "amount" | "jobId">[],
@@ -380,10 +510,31 @@ export function guaranteePaidForJob(
   for (const entry of entries) {
     if (
       entry.from === "GUARANTEE" &&
-      entry.to.startsWith("REQUESTER:") &&
+      (entry.to.startsWith("REQUESTER:") || entry.to.startsWith("PAYABLE:")) &&
       entry.jobId === jobId
     ) {
       total += entry.amount;
+    }
+  }
+  return total;
+}
+
+/**
+ * 该 Job 进行中（assigned / submitted）返修单占用的返修费合计（#458）：
+ * 与 guaranteePaidForJob 相加就是该 Job 已占用的 Guarantee 额度。
+ * 过滤条件只在这里定义，PG 侧的 SQL 必须同步。
+ */
+export function activeRepairFeesForJob(
+  repairs: readonly Pick<WarrantyRepair, "jobId" | "fee" | "status">[],
+  jobId: string,
+): Cents {
+  let total: Cents = 0;
+  for (const repair of repairs) {
+    if (
+      repair.jobId === jobId &&
+      ACTIVE_WARRANTY_REPAIR_STATUSES.includes(repair.status)
+    ) {
+      total += repair.fee;
     }
   }
   return total;
@@ -473,8 +624,8 @@ export function validateClaimDescription(input: unknown): LocalizedText {
 
 export interface WarrantyClaimsDeps {
   clock: Clock;
-  /** 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category 快照）。 */
-  repo: Pick<Repository, "getAssignment" | "getJob">;
+  /** 质保判断要读 Assignment（状态、双方、acceptedAt）和 Job（Category 快照）；#458 指派要校验被指派者（getUser）。 */
+  repo: Pick<Repository, "getAssignment" | "getJob" | "getUser">;
   store: WarrantyClaimStore;
 }
 
@@ -508,6 +659,21 @@ export interface WarrantyClaims {
     operatorId: string,
     claimId: string,
     amount: unknown,
+  ): Promise<WarrantyClaim>;
+  /**
+   * 财务 Operator（ADR 0006）对 refused / timedOut 的 Claim 指派另一名
+   * Worker 返修（#458，#332 决定 4A）：Claim 变为 reassigned、落一张
+   * 返修单（status assigned）；指派只占用 Guarantee 累计额度、不记账
+   *（返修费在 Requester 确认后入账，4b）。返修费由 Operator 填写
+   *（「元」的十进制字符串，复用 parseGuaranteeAmount），上限与 Guarantee
+   * 退款同一算法：workerPayableOnAcceptance(job.price,
+   * assignment.variations)。
+   */
+  assignRepair(
+    operatorId: string,
+    claimId: string,
+    workerId: string,
+    fee: unknown,
   ): Promise<WarrantyClaim>;
   /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
   listPending(): Promise<WarrantyClaim[]>;
@@ -694,6 +860,69 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         throw new WarrantyClaimStateError(
           claim.id,
           "no longer in refused / timedOut (concurrently guaranteed)",
+        );
+      }
+      return next;
+    },
+
+    async assignRepair(operatorId, claimId, workerId, fee) {
+      // 与 guarantee 同一套读法：Operator 不是当事人，只按 id 读，不存在
+      // 时同样用 AccessError 拒（不向调用方暴露 id 是否存在）。
+      const claim = await store.get(claimId);
+      if (claim === undefined) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      if (claim.status !== "refused" && claim.status !== "timedOut") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      // 被指派者必须是另一名 Worker：原 Worker（Claim 存的 workerId）正是
+      // 拒绝 / 超时的那位；账号不存在（getUser 对形状不对的 id 返回
+      // undefined，不会冒成数据库错误）或角色不是 Worker 都不行。
+      if (workerId === claim.workerId) {
+        throw new WarrantyRepairWorkerError(
+          workerId,
+          "is the original worker of this claim",
+        );
+      }
+      const assignee = await repo.getUser(workerId);
+      if (assignee === undefined) {
+        throw new WarrantyRepairWorkerError(workerId, "not found");
+      }
+      if (assignee.role !== "worker") {
+        throw new WarrantyRepairWorkerError(
+          workerId,
+          `has role ${assignee.role}`,
+        );
+      }
+      // 校验全部完成后才写库（同 guarantee）：单 Job 上限同一算法、
+      // fail-closed；累计上限（已赔 / 已出资 + 进行中占用 + 本次 ≤ 上限）
+      // 在 store 的原子写入里判断（#421 / ADR 0005）。
+      const job = await repo.getJob(claim.jobId);
+      const assignment = await repo.getAssignment(claim.assignmentId);
+      const jobCap =
+        job === undefined || assignment === undefined
+          ? 0
+          : workerPayableOnAcceptance(job.price, assignment.variations);
+      const cents = parseGuaranteeAmount(fee, jobCap);
+      const next = await store.assignRepair(
+        claim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        {
+          claimId: claim.id,
+          jobId: claim.jobId,
+          workerId,
+          fee: cents,
+          status: "assigned",
+          assignedBy: operatorId,
+          assignedAt: clock.now(),
+        },
+        { jobId: claim.jobId, limit: jobCap },
+      );
+      if (next === undefined) {
+        throw new WarrantyClaimStateError(
+          claim.id,
+          "no longer in refused / timedOut (concurrently reassigned)",
         );
       }
       return next;
