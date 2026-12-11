@@ -997,12 +997,14 @@ test.describe.serial("主链路", () => {
   // 启用），行内停用 / 重新启用（刷新后保持），重复 id 报错并回填原值。
   //
   // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
-  // 只在迁移里），id 带 Date.now 后缀；留下的行保持启用，没有别的步骤
+  // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
+  // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
+  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，没有别的步骤
   // 消费这个列表，不需要恢复。排序断言只比五个预置类型的相对顺序，
   // 不锁绝对行号（复用库里可能有历史残留行）。
   test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
     const suffix = Date.now().toString(36);
-    const typeId = `e2e-cred-${suffix}`;
+    const typeId = `test-e2e-cred-${suffix}`;
     const nameEn = `E2E Credential ${suffix}`;
     const nameZh = `端到端凭证 ${suffix}`;
     const operator = operatorPage!;
@@ -1077,7 +1079,7 @@ test.describe.serial("主链路", () => {
 
     // 5. 400 之后表单仍可编辑：把 id 改成新的随机值再提交，输入框能改成
     //    新值（回填的两个名称保留），提交后新行出现、表单清空。
-    const retryId = `e2e-cred-${suffix}-retry`;
+    const retryId = `test-e2e-cred-${suffix}-retry`;
     await operator.getByLabel("Key (id)").fill(retryId);
     await expect(operator.getByLabel("Key (id)")).toHaveValue(retryId);
     await expect(operator.getByLabel("Name (English)")).toHaveValue(nameEn);
