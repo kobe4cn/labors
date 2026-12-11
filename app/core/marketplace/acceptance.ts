@@ -289,6 +289,14 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
     async approveVariation(requesterId, assignmentId) {
       const current = await repo.getAssignment(assignmentId);
       ensureVariationRespondable(current, assignmentId, requesterId);
+      // 满 2 小时未回应已视为拒绝（#529），即使推进还没跑到也不能再批准：
+      // 在扣款之前拒掉，把「批准扣款中被超时拒绝抢先落库」的窗口收窄到
+      // 「截止前发起、扣款途中跨过截止点且推进恰好落在这几秒」。
+      if (isVariationExpired(current, clock.now())) {
+        throw new Error(
+          `variation on assignment ${assignmentId} has expired and counts as rejected`,
+        );
+      }
       // 追加的 Service Fee 按发布时快照的同一费率，所以没有快照的旧 Job
       // （#265 之前发布）不能批准：费率无从取，按默认费率重算可能和发布
       // 时不一致、多收或少退（人的决定，同 changeJobPrice）。这类 Job
@@ -330,7 +338,8 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       ];
       // 先扣款后转移，顺序照 changeJobPrice（jobs.ts）。已知缺口：
       // charge 成功但下面的条件更新返回 undefined（并发被拒绝抢先
-      // 落库）时钱已扣、未记账、不退款——网关没有 refund，接入后由
+      // 落库）时钱已扣、未记账、不退款——charge 只返回 reference，网关的
+      // refund 需要 PaymentIntent、退不了这笔，接入后由
       // #24 处理，本票与 changeJobPrice 同一口径。金额与费率都在安全
       // 整数内，过 assertCents 只是兜底（不把非整数交给网关）。
       const chargeAmount = assertCents(amount + fee);

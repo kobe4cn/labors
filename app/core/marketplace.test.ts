@@ -3700,7 +3700,7 @@ describe("Variation 提出（#18）", () => {
         }
       });
 
-      it("超时拒绝与批准并发（拒绝抢先落库）：批准抛错、不记账，但扣款已发生——已知缺口如实锁定（#528 PR #599 审查）", async () => {
+      it("过了 2 小时截止点、推进还没跑时批准：扣款前抛错，不扣款、不记账，Variation 仍待推进", async () => {
         const gate = gatedPayments();
         const { marketplace, clock, assignment } = await pendingVariationOn(
           "plumbing",
@@ -3708,13 +3708,39 @@ describe("Variation 提出（#18）", () => {
         );
         clock.advance(VARIATION_RESPONSE_WINDOW_MS);
 
-        // 批准停在扣款里（已读到 pending 快照、已过校验），超时拒绝
-        // 随后落库——确定性地复现「拒绝抢先落库」的交错
+        const approve = await capture(
+          marketplace.approveVariation("r1", assignment.id),
+        );
+
+        expect(approve.ok).toBe(false);
+        // 只有发布时那一笔扣款，批准没有走到网关
+        expect(gate.charges).toEqual([{ requesterId: "r1", amount: 10_530 }]);
+        expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+        const current = await marketplace.getAssignment(assignment.id);
+        expect(current?.variations[0].status).toBe("pending");
+
+        // 推进照常把它视为拒绝
+        await marketplace.advanceToNow();
+        const after = await marketplace.getAssignment(assignment.id);
+        expect(after?.variations[0].status).toBe("rejected");
+      });
+
+      it("超时拒绝与批准并发（拒绝抢先落库）：批准抛错、不记账，但扣款已发生——已知缺口如实锁定（#528 PR #599 审查）", async () => {
+        const gate = gatedPayments();
+        const { marketplace, clock, assignment } = await pendingVariationOn(
+          "plumbing",
+          { payments: gate.payments },
+        );
+        // 截止前 1ms 发起批准（过了截止点会在扣款前被拒，见下一条用例），
+        // 批准停在扣款里时时钟跨过截止点、超时拒绝随后落库——确定性地
+        // 复现「拒绝抢先落库」这个剩余的窄窗口
+        clock.advance(VARIATION_RESPONSE_WINDOW_MS - 1);
         gate.arm();
         const approving = capture(
           marketplace.approveVariation("r1", assignment.id),
         );
         await gate.blockedChargeStarted;
+        clock.advance(1);
         await marketplace.advanceToNow();
         gate.release();
         const approve = await approving;
