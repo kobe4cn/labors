@@ -50,6 +50,8 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.rejected": "已拒绝",
   "common.status.disputed": "争议中",
   "common.status.withdrawn": "已免责退出",
+  "common.status.pendingPayment": "待付款",
+  "common.status.paymentFailed": "支付失败",
   // 价格
   "common.price.total": "合计应付",
   // UI 组件展示页（/dev/ui）
