@@ -305,6 +305,28 @@ export const disputes = pgTable(
   ],
 );
 
+/**
+ * Dispute 败诉事件（#437，GLOSSARY「Reliability」）：裁决全退 Requester
+ * 确认时给 Worker 记一条，与确认留痕在同一个事务里写入；扣分权重由
+ * #19 的 Reliability 计算读取。Dispute 没有独立 id，assignment_id 就是
+ * disputes 的主键；主键兼作兜底去重（一个 Dispute 至多一条败诉事件），
+ * 正常路径的去重在 confirmWithEntries 的条件 UPDATE，靠捕获唯一冲突
+ * 实现幂等会让「未确认却已记败诉」成为可能，不这么做。
+ */
+export const disputeLossEvents = pgTable(
+  "dispute_loss_events",
+  {
+    assignmentId: text("assignment_id")
+      .primaryKey()
+      .references(() => assignments.id),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    workerId: text("worker_id").notNull(),
+    at: at("at"),
+  },
+  // 按 Worker 查（Reliability 计算按 Worker 汇总），照 warranty_claims。
+  (table) => [index("dispute_loss_events_worker_id_idx").on(table.workerId)],
+);
+
 export const ledgerEntries = pgTable("ledger_entries", {
   id: text("id").primaryKey(),
   seq: bigserial("seq", { mode: "number" }).notNull().unique(),

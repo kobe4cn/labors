@@ -241,5 +241,131 @@ export function disputeStoreContract(
       expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
       expect(await handle.ledger()).toHaveLength(before.length + entries.length);
     });
+
+    /** 全退裁决确认时要写的败诉事件：worker-1 与 PG 契约 reset 里
+     * seedContractAssignments 种的 Assignment 行一致（外键可过）。 */
+    const lossEvent = {
+      workerId: "worker-1",
+      assignmentId: "assignment-1",
+      at: CONFIRMED_AT,
+    };
+
+    async function submitRefundVerdict(assignmentId: string) {
+      await store.create(newRecord(assignmentId));
+      await store.submitVerdict(assignmentId, {
+        verdictKind: "refundRequester",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+    }
+
+    it("confirmWithEntries 带 lossEvent：确认成功写入一条败诉事件，同一 Dispute 重复确认不会多记（#437 验收标准 1）", async () => {
+      await submitRefundVerdict("assignment-1");
+
+      const next = await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        settlementEntries(newRecord("assignment-1")),
+        lossEvent,
+      );
+      expect(next?.confirmedAt).toEqual(CONFIRMED_AT);
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([lossEvent]);
+
+      // 裁决终局：再次确认（再带一次事件也一样）返回 undefined，仍只有一条
+      expect(
+        await store.confirmWithEntries(
+          "assignment-1",
+          {
+            confirmedBy: "operator-finance",
+            confirmedAt: CONFIRMED_AT,
+            resolvedAt: CONFIRMED_AT,
+          },
+          [],
+          lossEvent,
+        ),
+      ).toBeUndefined();
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([lossEvent]);
+    });
+
+    it("confirmWithEntries 不带 lossEvent：不写败诉事件（裁决种类的取舍在门面）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.submitVerdict("assignment-1", {
+        verdictKind: "split",
+        workerBps: 7_000,
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        settlementEntries(newRecord("assignment-1")),
+      );
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([]);
+    });
+
+    it("并发两次 confirmWithEntries 各带 lossEvent：恰好一条败诉事件（#437 验收标准 1）", async () => {
+      await submitRefundVerdict("assignment-1");
+      const entries = settlementEntries(newRecord("assignment-1"));
+      const confirm = {
+        confirmedBy: "operator-finance",
+        confirmedAt: CONFIRMED_AT,
+        resolvedAt: CONFIRMED_AT,
+      };
+
+      const results = await Promise.allSettled([
+        store.confirmWithEntries("assignment-1", confirm, entries, lossEvent),
+        store.confirmWithEntries("assignment-1", confirm, entries, lossEvent),
+      ]);
+      expect(results.filter((r) => r.status === "fulfilled" && r.value !== undefined)).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([lossEvent]);
+    });
+
+    it("lossEventsForWorker：非法形状的 id 返回空数组，其他 Worker 的事件不混入（#437 验收标准 3）", async () => {
+      // 先写一条，证明空数组不是「没数据」
+      await submitRefundVerdict("assignment-1");
+      await store.confirmWithEntries(
+        "assignment-1",
+        {
+          confirmedBy: "operator-finance",
+          confirmedAt: CONFIRMED_AT,
+          resolvedAt: CONFIRMED_AT,
+        },
+        settlementEntries(newRecord("assignment-1")),
+        lossEvent,
+      );
+      expect(await store.lossEventsForWorker("a\0b")).toEqual([]);
+      expect(await store.lossEventsForWorker("../x")).toEqual([]);
+      expect(await store.lossEventsForWorker("x".repeat(500))).toEqual([]);
+      expect(await store.lossEventsForWorker("worker-2")).toEqual([]);
+    });
+
+    it("lossEventsForWorker 按写入顺序升序返回该 Worker 的事件（#437 验收标准 3）", async () => {
+      for (const assignmentId of ["assignment-1", "assignment-2"]) {
+        await submitRefundVerdict(assignmentId);
+        await store.confirmWithEntries(
+          assignmentId,
+          {
+            confirmedBy: "operator-finance",
+            confirmedAt: CONFIRMED_AT,
+            resolvedAt: CONFIRMED_AT,
+          },
+          settlementEntries(newRecord(assignmentId)),
+          { workerId: "worker-1", assignmentId, at: CONFIRMED_AT },
+        );
+      }
+      expect(await store.lossEventsForWorker("worker-1")).toEqual([
+        { workerId: "worker-1", assignmentId: "assignment-1", at: CONFIRMED_AT },
+        { workerId: "worker-1", assignmentId: "assignment-2", at: CONFIRMED_AT },
+      ]);
+    });
   });
 }
