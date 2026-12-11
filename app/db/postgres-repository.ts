@@ -19,6 +19,7 @@ import type {
   CreateCredentialTypeResult,
   CredentialType,
   Job,
+  JobPayment,
   NewJob,
   NewRating,
   Organization,
@@ -71,6 +72,7 @@ type Db = NodePgDatabase<typeof schema>;
 const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
 
 type JobRow = typeof schema.jobs.$inferSelect;
+type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
 type CategoryRow = typeof schema.categories.$inferSelect;
 type CredentialTypeRow = typeof schema.credentialTypes.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
@@ -130,6 +132,21 @@ function jobFromRow(row: JobRow): Job {
     job.expiryReminderSentAt = row.expiryReminderSentAt;
   }
   return job;
+}
+
+/** job_payments 行到 JobPayment 的映射：可空列是 NULL 就不放键（同 jobFromRow）。 */
+function jobPaymentFromRow(row: JobPaymentRow): JobPayment {
+  const payment: JobPayment = {
+    jobId: row.jobId,
+    price: row.price,
+    fee: row.fee,
+    status: row.status,
+    createdAt: row.createdAt,
+  };
+  if (row.paymentIntentId !== null) {
+    payment.paymentIntentId = row.paymentIntentId;
+  }
+  return payment;
 }
 
 /**
@@ -787,6 +804,102 @@ export class PostgresRepository implements Repository {
         await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
       }
       return jobFromRow(rows[0]);
+    });
+  }
+
+  // 付款记录（#517，#23 的决定 Q1=A：先落库、后扣款）。
+
+  async saveJobAwaitingPayment(
+    job: NewJob,
+    payment: { price: Cents; fee: Cents },
+  ): Promise<Job> {
+    // Job（status 固定 pendingPayment，不看传入的 NewJob.status）与
+    // 付款记录同一事务：任一步失败两者都不落库。categoryId 不存在时
+    // jobs 的插入撞外键、事务回滚，错误转成与 saveJob 同一个领域
+    // 错误（#266）——在事务外面 catch。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .insert(schema.jobs)
+          .values({
+            id: crypto.randomUUID(),
+            ...jobColumns(job),
+            status: "pendingPayment",
+          })
+          .returning();
+        await tx.insert(schema.jobPayments).values({
+          jobId: rows[0].id,
+          price: payment.price,
+          fee: payment.fee,
+          status: "pending",
+          createdAt: new Date(),
+        });
+        return jobFromRow(rows[0]);
+      });
+    } catch (error) {
+      if (
+        job.category !== undefined &&
+        isForeignKeyViolationOn(error, "jobs_category_id_categories_id_fk")
+      ) {
+        throw new CategoryNotFoundError(job.category.categoryId);
+      }
+      throw error;
+    }
+  }
+
+  async setJobPaymentIntent(
+    jobId: string,
+    paymentIntentId: string,
+  ): Promise<void> {
+    await this.db
+      .update(schema.jobPayments)
+      .set({ paymentIntentId })
+      .where(eq(schema.jobPayments.jobId, jobId));
+  }
+
+  async getJobPayment(jobId: string): Promise<JobPayment | undefined> {
+    // 同 getJob（#325）：非法形状按「不存在」处理，不碰数据库。
+    if (!isPlausibleId(jobId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.jobPayments)
+      .where(eq(schema.jobPayments.jobId, jobId));
+    return rows.length === 0 ? undefined : jobPaymentFromRow(rows[0]);
+  }
+
+  async settleJobPayment(
+    jobId: string,
+    outcome: "succeeded" | "failed",
+    entries: NewLedgerEntry[],
+  ): Promise<boolean> {
+    // 一个事务（同一连接）里完成 Job 的条件更新、付款记录与账本追加
+    //（写法同 transitionOpenJobWithEntries）：记账写入失败时整个事务
+    // 回滚，Job 仍是 pendingPayment，可从原状态重做。条件只认
+    // pendingPayment 且只改 status（不用 jobColumns 整行覆盖），重复
+    // 结算（webhook 重投）更新 0 行、返回 false，没有副作用。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(schema.jobs)
+        .set({ status: outcome === "succeeded" ? "open" : "paymentFailed" })
+        .where(
+          and(
+            eq(schema.jobs.id, jobId),
+            eq(schema.jobs.status, "pendingPayment"),
+          ),
+        )
+        .returning({ id: schema.jobs.id });
+      if (rows.length === 0) {
+        return false;
+      }
+      await tx
+        .update(schema.jobPayments)
+        .set({ status: outcome })
+        .where(eq(schema.jobPayments.jobId, jobId));
+      // failed 不记账（#517：Job 不发布，资金没动）
+      if (outcome === "succeeded" && entries.length > 0) {
+        await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
+      }
+      return true;
     });
   }
 

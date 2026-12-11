@@ -25,6 +25,7 @@ import type {
   CategoryEvidenceType,
   CategorySnapshot,
   CompletionEvidence,
+  JobPaymentStatus,
   JobStatus,
   LocalizedText,
   OperatorPermission,
@@ -169,6 +170,36 @@ export const jobs = pgTable("jobs", {
     mode: "date",
   }),
 });
+
+/**
+ * Job 的付款记录（#517，#23 的决定 Q1=A：先落库、后扣款）：每个 Job 一行，
+ * 与 Job 在同一事务里落库（saveJobAwaitingPayment）；支付结果由支付网关
+ * 的 webhook 推进（settleJobPayment）。price 是 Job 价格（Worker 到手）、
+ * fee 是 Service Fee（平台收），分开存两列（ADR 0004 价格透明）。
+ */
+export const jobPayments = pgTable(
+  "job_payments",
+  {
+    /** 主键就是 job_id：一个 Job 最多一条付款记录，外键指向 jobs。 */
+    jobId: text("job_id")
+      .primaryKey()
+      .references(() => jobs.id),
+    /** 支付网关的 Payment Intent id：落库时还没有（NULL），拿到后补写。 */
+    paymentIntentId: text("payment_intent_id").unique(),
+    price: cents("price"),
+    fee: cents("fee"),
+    status: text("status").$type<JobPaymentStatus>().notNull().default("pending"),
+    createdAt: at("created_at"),
+  },
+  // 存储层兜底（写法同 tier_rules，#216）：状态白名单，越界由调用方
+  // 先挡，这里防绕过 core 直接写库。
+  (table) => [
+    check(
+      "job_payments_status_check",
+      sql`${table.status} in ('pending', 'succeeded', 'failed')`,
+    ),
+  ],
+);
 
 export const assignments = pgTable("assignments", {
   id: text("id").primaryKey(),

@@ -94,6 +94,26 @@ export interface Job {
 /** 待持久化的 Job，id 由 Repository 分配。 */
 export type NewJob = Omit<Job, "id">;
 
+/**
+ * Job 付款记录的状态（#517，#23 的决定 Q1=A：先落库、后扣款）：
+ * pending（Job 落库、等支付结果）→ succeeded / failed（由支付网关的
+ * webhook 推进，结算入口是 settleJobPayment）。
+ */
+export type JobPaymentStatus = "pending" | "succeeded" | "failed";
+
+/** Job 的付款记录（job_payments，每个 Job 一行，#517）。 */
+export interface JobPayment {
+  jobId: string;
+  /** 支付网关的 Payment Intent id：落库时还没有、拿到后补写。 */
+  paymentIntentId?: string;
+  /** Job 价格（Worker 到手），不含 Service Fee（ADR 0004 价格透明）。 */
+  price: Cents;
+  /** Service Fee（平台收）。 */
+  fee: Cents;
+  status: JobPaymentStatus;
+  createdAt: Date;
+}
+
 /** Job 的持久化（#466 从 Repository 拆出）。 */
 export interface JobRepository {
   /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
@@ -116,4 +136,30 @@ export interface JobRepository {
     expected: { status: "open"; price: Cents },
     entries: NewLedgerEntry[],
   ): Promise<Job | undefined>;
+  /**
+   * 落库待付款 Job（#517）：Job（status 固定为 pendingPayment，不看
+   * 传入的 NewJob.status）与它的付款记录（status=pending）写在同一
+   * 事务里，任一步失败两者都不落库。categoryId 不存在时抛
+   * CategoryNotFoundError，与 saveJob 一致。
+   */
+  saveJobAwaitingPayment(
+    job: NewJob,
+    payment: { price: Cents; fee: Cents },
+  ): Promise<Job>;
+  /** 补写付款记录的 Payment Intent id；jobId 没有付款记录时不写。 */
+  setJobPaymentIntent(jobId: string, paymentIntentId: string): Promise<void>;
+  /** 付款记录；该 Job 没落过库（或没走待付款流程）时返回 undefined。 */
+  getJobPayment(jobId: string): Promise<JobPayment | undefined>;
+  /**
+   * 结算付款结果（#517）：同一事务里条件更新 Job（只在
+   * pendingPayment 时生效）与付款记录，succeeded 时追加 entries。
+   * 返回 true 表示本次结算生效；Job 已被结算过（或 id 不存在、
+   * 不在 pendingPayment）返回 false、什么都不写，所以重复结算没有
+   * 副作用。记账写入失败时整个事务回滚，Job 仍是 pendingPayment。
+   */
+  settleJobPayment(
+    jobId: string,
+    outcome: "succeeded" | "failed",
+    entries: NewLedgerEntry[],
+  ): Promise<boolean>;
 }

@@ -528,6 +528,72 @@ export function repositoryContract(
       expect(await repo.listJobs()).toEqual([]);
     });
 
+    it("saveJobAwaitingPayment 把 Job 落为 pendingPayment 并写同额付款记录；setJobPaymentIntent 只补写 intent", async () => {
+      const input = newJob(1);
+      const saved = await repo.saveJobAwaitingPayment(input, {
+        price: 10_001,
+        fee: 530,
+      });
+      // status 固定 pendingPayment（#517），不看传入的 NewJob.status
+      expect(saved).toEqual({
+        ...input,
+        id: saved.id,
+        status: "pendingPayment",
+      });
+      expect(await repo.getJob(saved.id)).toEqual(saved);
+
+      const payment = await repo.getJobPayment(saved.id);
+      expect(payment).toMatchObject({
+        jobId: saved.id,
+        price: 10_001,
+        fee: 530,
+        status: "pending",
+      });
+      // intent 落库时还没有（支付网关还没接），createdAt 是日期
+      expect(payment?.paymentIntentId).toBeUndefined();
+      expect(payment?.createdAt).toBeInstanceOf(Date);
+
+      // 补写 intent：只多这一个字段，其余不动
+      await repo.setJobPaymentIntent(saved.id, "pi_test_517");
+      expect(await repo.getJobPayment(saved.id)).toMatchObject({
+        jobId: saved.id,
+        price: 10_001,
+        fee: 530,
+        status: "pending",
+        paymentIntentId: "pi_test_517",
+      });
+
+      // 走 saveJob（open）的 Job 没有待付款记录
+      const plain = await repo.saveJob(newJob(2));
+      expect(await repo.getJobPayment(plain.id)).toBeUndefined();
+    });
+
+    it("saveJobAwaitingPayment 带不存在的 categoryId 抛 CategoryNotFoundError，Job 与付款记录都不落库", async () => {
+      const input = {
+        ...newJob(1),
+        category: {
+          ...snapshotOf(PRESET_CATEGORIES[0]),
+          categoryId: "no-such-category",
+        },
+      };
+      await expect(
+        repo.saveJobAwaitingPayment(input, { price: 10_001, fee: 530 }),
+      ).rejects.toBeInstanceOf(CategoryNotFoundError);
+      // Job 没落库（PG 侧付款记录的外键就是 job_id，Job 没有行、记录
+      // 也不可能留下）；之后正常的落库只读得到自己的记录，说明失败的
+      // 尝试没有残行
+      expect(await repo.listJobs()).toEqual([]);
+      const saved = await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+      });
+      expect(await repo.getJobPayment(saved.id)).toMatchObject({
+        jobId: saved.id,
+        price: 10_002,
+        status: "pending",
+      });
+    });
+
     it("listCategories 同 sortOrder 时按 id 升序（第二排序键）", async () => {
       // PG 的 text 排序受 collation 影响（"-" 等标点可能被忽略），
       // 两个 id 用同一前缀、随机段去掉横线、只在最后一个小写字母上不同，
@@ -1936,6 +2002,90 @@ export function repositoryContract(
         ),
       ).toBeUndefined();
       expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    /** 付款结算契约（#517）共用的前置：pendingPayment 的 Job 与托管两笔分录。 */
+    async function awaitingPaymentJob(
+      repo: Repository,
+      n: number,
+    ): Promise<{ job: Job; entries: NewLedgerEntry[] }> {
+      const payment = { price: 10_000 + n, fee: 500 + n };
+      const job = await repo.saveJobAwaitingPayment(newJob(n), payment);
+      const at = new Date("2026-01-03T08:00:00.000Z");
+      const entries: NewLedgerEntry[] = [
+        {
+          at,
+          from: "REQUESTER:requester-1",
+          to: `SECURED:${job.id}`,
+          amount: payment.price,
+          jobId: job.id,
+          memo: "Secure Job price",
+        },
+        {
+          at,
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: payment.fee,
+          jobId: job.id,
+          memo: "Service Fee",
+        },
+      ];
+      return { job, entries };
+    }
+
+    it("settleJobPayment succeeded 把 Job 转 open、付款记录转 succeeded 并记两笔账；重复结算返回 false 且不再记账", async () => {
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+
+      expect(await repo.settleJobPayment(job.id, "succeeded", entries)).toBe(
+        true,
+      );
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.getJobPayment(job.id)).toMatchObject({
+        jobId: job.id,
+        status: "succeeded",
+      });
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+
+      // 重复结算（webhook 重投）：返回 false，什么都不写
+      expect(await repo.settleJobPayment(job.id, "succeeded", entries)).toBe(
+        false,
+      );
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    it("settleJobPayment failed 把 Job 转 paymentFailed、付款记录转 failed，不记账；id 不存在或不是 pendingPayment 返回 false", async () => {
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+
+      expect(await repo.settleJobPayment(job.id, "failed", entries)).toBe(true);
+      expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
+      expect(await repo.getJobPayment(job.id)).toMatchObject({
+        jobId: job.id,
+        status: "failed",
+      });
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 已结算过：再推 succeeded 也返回 false，状态不翻
+      expect(await repo.settleJobPayment(job.id, "succeeded", entries)).toBe(
+        false,
+      );
+      expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // id 不存在
+      expect(
+        await repo.settleJobPayment("missing", "succeeded", entries),
+      ).toBe(false);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 走 saveJob 落的 open Job 不满足条件（只有 pendingPayment 能结算）
+      const open = await repo.saveJob(newJob(2));
+      expect(await repo.settleJobPayment(open.id, "failed", [])).toBe(false);
+      expect((await repo.getJob(open.id))?.status).toBe("open");
     });
 
     it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {

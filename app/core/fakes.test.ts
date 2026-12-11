@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import type { NewLedgerEntry } from "./ledger";
 import { FakeNotifier } from "./fakes/messaging";
 import { FakePaymentGateway } from "./fakes/payments";
 import { InMemoryPhotoStore, InMemoryRepository } from "./fakes";
@@ -138,5 +139,92 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
     await expect(gateway.getPaymentIntent("pi_unknown")).rejects.toThrow(
       /pi_unknown/,
     );
+  });
+});
+
+// settleJobPayment 的记账失败回滚（#517）：注入失败的钩子
+// （failNextLedgerAppend）不在 port 上，契约测不了，fake 在这里写、
+// PG 在 app/db/postgres-repository.test.ts 里用超出 bigint 的金额让
+// INSERT 真实失败，两边各测各的。
+describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () => {
+  function awaitingPaymentJob() {
+    return {
+      requesterId: "requester-1",
+      title: "Job 1",
+      description: { text: "description", lang: "en" },
+      price: 10_001,
+      timeWindow: {
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: new Date("2026-01-05T12:00:00.000Z"),
+      },
+      // 故意传 open：saveJobAwaitingPayment 不看传入的 status
+      status: "open" as const,
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    };
+  }
+
+  function secureEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 10_001,
+        jobId,
+        memo: "Secure Job price",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 530,
+        jobId,
+        memo: "Service Fee",
+      },
+    ];
+  }
+
+  it("failNextLedgerAppend：Job 回到 pendingPayment、付款记录回到 pending、账本没多；重试只记一次", async () => {
+    const repo = new InMemoryRepository();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob(), {
+      price: 10_001,
+      fee: 530,
+    });
+    const entries = secureEntries(job.id);
+
+    repo.failNextLedgerAppend();
+    await expect(
+      repo.settleJobPayment(job.id, "succeeded", entries),
+    ).rejects.toThrow(/ledger append failed/);
+    expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("pending");
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（故障一次后钩子自动复位）：三步一起落库，只记一次
+    expect(await repo.settleJobPayment(job.id, "succeeded", entries)).toBe(
+      true,
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+
+  it("failNextLedgerAppend(1)：第一条已落账也一起撤回，不留部分写入", async () => {
+    const repo = new InMemoryRepository();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob(), {
+      price: 10_001,
+      fee: 530,
+    });
+    const entries = secureEntries(job.id);
+
+    // 放行第一条（托管 Job 价格），第二条（Service Fee）抛错
+    repo.failNextLedgerAppend(1);
+    await expect(
+      repo.settleJobPayment(job.id, "succeeded", entries),
+    ).rejects.toThrow(/ledger append failed/);
+    expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("pending");
+    expect(await repo.listLedgerEntries()).toEqual([]);
   });
 });
