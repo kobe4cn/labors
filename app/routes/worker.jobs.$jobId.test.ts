@@ -296,6 +296,45 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(result.status).toBe("grabbed");
     expect(result.taken).toBe(true);
   });
+
+  // #578：本单 Worker 打开自己抢到的 Job 详情不该看到「已被抢走」，
+  // loader 下发 myAssignmentId 供页面渲染去 Assignment 详情的入口。
+  it("worker-1 打开自己抢到的单：myAssignmentId 是本单 Assignment 的 id", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const assignment = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myAssignmentId: string | null };
+
+    expect(result.myAssignmentId).toBe(assignment!.id);
+  });
+
+  it("worker-2 打开 worker-1 抢走的单：myAssignmentId 是 null（仍渲染「已被抢走」）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myAssignmentId: string | null; taken: boolean };
+
+    expect(result.myAssignmentId).toBe(null);
+    expect(result.taken).toBe(true);
+  });
 });
 
 describe("/worker/jobs 可见性（#387，ADR 0009）", () => {

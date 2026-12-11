@@ -14,6 +14,8 @@ export default {
   "worker.jobDetail.descriptionTitle": "Description",
   "worker.jobDetail.grab": "Grab this job",
   "worker.jobDetail.taken": "Already grabbed",
+  // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
+  "worker.jobDetail.viewMyAssignment": "View my assignment",
   "worker.jobDetail.backToList": "Back to jobs",
   // 质保期（#329）：抢单前显示 Category 快照的天数
   "worker.jobDetail.warranty": "Warranty",

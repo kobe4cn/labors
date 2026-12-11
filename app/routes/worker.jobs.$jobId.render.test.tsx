@@ -16,7 +16,8 @@ import type { Lang } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
 // 与 worker.jobs.$jobId.tsx loader 下发的结构一致（timeWindow 已格式化；
-// 质保天数来自发布时的 Category 快照，#329）。
+// 质保天数来自发布时的 Category 快照，#329；myAssignmentId 只在本单
+// Worker 时非空，#578）。
 const DETAIL = {
   title: "Garden tidy-up",
   description: { text: "Mow the lawn", lang: "en" },
@@ -24,6 +25,7 @@ const DETAIL = {
   timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
   status: "open" as BadgeStatus,
   taken: false,
+  myAssignmentId: null as string | null,
   addressSuburb: "Mount Eden",
   addressCity: "Auckland",
   warrantyDays: 7 as number | null,
@@ -120,6 +122,26 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("<button");
     expect(html).toContain("disabled");
   });
+
+  // #578：本单 Worker 打开自己抢到的 Job 详情，看到的是去 Assignment
+  // 详情的入口，不是「已被抢走」。
+  it("本单 Worker（myAssignmentId 且 taken）：显示去 Assignment 详情的链接，没有 Already grabbed，无 form", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      taken: true,
+      status: "grabbed",
+      myAssignmentId: "a-1",
+    });
+
+    expect(html).toContain('href="/worker/assignments/a-1"');
+    expect(html).toContain("View my assignment");
+    expect(html).not.toContain("Already grabbed");
+    expect(html).not.toContain("Grab this job");
+    // 入口是链接（<a>），全页无 form、无禁用按钮。
+    expect(html).not.toContain("<form");
+    expect(html).toContain("<a ");
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
 });
 
 describe("/worker/jobs/:jobId 渲染：抢单输给别人（action 409）", () => {
@@ -205,5 +227,18 @@ describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
     // 导航里的「抢单」与按钮同字，用结构判别：无 form 即没有抢单入口。
     expect(html).not.toContain("<form");
     expect(html).toContain("disabled");
+  });
+
+  // #578：zh-CN 的入口文案；导航没有同字 tab，「查看我的工单」可整串断言。
+  it("本单 Worker（myAssignmentId 且 taken）：显示「查看我的工单」链接，没有「已被抢走」", () => {
+    const html = renderDetail(
+      { ...DETAIL, taken: true, status: "grabbed", myAssignmentId: "a-1" },
+      "zh-CN",
+    );
+
+    expect(html).toContain('href="/worker/assignments/a-1"');
+    expect(html).toContain("查看我的工单");
+    expect(html).not.toContain("已被抢走");
+    expect(html).not.toContain("<form");
   });
 });

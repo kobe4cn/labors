@@ -17,6 +17,8 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.descriptionTitle": "工作內容",
   "worker.jobDetail.grab": "搶單",
   "worker.jobDetail.taken": "已被搶走",
+  // 本單 Worker 開啟已 Grab 的工單詳情（#578）：入口替代「已被搶走」
+  "worker.jobDetail.viewMyAssignment": "查看我的工單",
   "worker.jobDetail.backToList": "返回搶單",
   // 質保期（#329）：搶單前顯示 Category 快照的天數
   "worker.jobDetail.warranty": "質保",
