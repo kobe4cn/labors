@@ -41,7 +41,7 @@ Worker 的能力与经验等级，由完成单数、评分和 Credential 决定�
 _Avoid_: 等级分、Level、Rank
 
 **Reliability**:
-Worker 的履约可靠度，由放弃、违约和 Dispute 败诉记录决定，过低时限制 Grab，与 Tier 相互独立。
+Worker 的履约可靠度，由放弃、违约和 Dispute 败诉记录决定，过低时限制 Grab，与 Tier 相互独立。Dispute 败诉只指裁决全退 Requester，按比例拆分不算。
 _Avoid_: 信用分、Credit score、Trust score
 
 **Favorite**:
@@ -123,8 +123,12 @@ _Avoid_: 返修（返修指 Warranty Claim）、Redo
 _Avoid_: Complaint、售后
 
 **Dispute**:
-Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。
+Requester 和 Worker 对验收或质保有分歧、提交 Operator 裁决的事项，每个 Assignment 至多一次；裁决可以是全付 Worker、全退 Requester、按比例拆分或要求 Rework，裁决为终局。以资金类裁决（全付、全退、拆分）结案的 Assignment 不进入质保期，也不由 Guarantee 赔付；裁决为 Rework 的，返工经 Acceptance 后照常进入质保期。
 _Avoid_: 投诉、Complaint、Claim
+
+**Bad-faith Flag**:
+Operator 在裁决 Dispute 时对 Requester 打的恶意标记，须写明理由，普通运营与财务都可以打，也都可以附理由撤销，打和撤都留审计记录。被标记的 Requester 发布的 Job，Worker 在 Grab 前会看到一条中性的风险提示，不含标记理由等细节。
+_Avoid_: 黑名单、Block、Ban、恶意买家
 
 **Cancellation**:
 Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Call-out Fee。
