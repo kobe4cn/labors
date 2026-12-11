@@ -96,4 +96,23 @@ export default {
   "worker.me.error.outOfRange":
     "The radius must be a whole number from 1 to 200.",
   "worker.me.error.notFound": "We couldn't find this suburb and city combination.",
+  // Tier 卡片（#489）：四档名称沿用 #481 的约定；数字由组件拼
+  //（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
+  "worker.me.tier.section": "Tier",
+  "worker.me.tier.current": "Current tier",
+  "worker.me.tier.newcomer": "Newcomer",
+  "worker.me.tier.skilled": "Skilled",
+  "worker.me.tier.senior": "Senior",
+  "worker.me.tier.certified": "Certified",
+  "worker.me.tier.completedJobs": "Completed jobs",
+  "worker.me.tier.averageRating": "Average rating",
+  "worker.me.tier.noRating": "No ratings yet",
+  "worker.me.tier.ratingCount": "Number of ratings",
+  "worker.me.tier.maxConcurrent": "Concurrent job limit",
+  "worker.me.tier.next": "Next tier",
+  "worker.me.tier.jobsShortBefore": "You still need to complete",
+  "worker.me.tier.jobsShortAfter": "more jobs",
+  "worker.me.tier.minAverageRating": "Your average rating needs to reach",
+  "worker.me.tier.requiresCredential": "A platform-verified Credential is required",
+  "worker.me.tier.reachedTop": "You've reached the highest tier.",
 } as const;
