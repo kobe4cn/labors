@@ -9,6 +9,43 @@ import { hasPendingVariation, validateVariationInput } from "../variation";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { preconditionOf, recipientsFor } from "./shared";
 
+/** Grab 因平台限制被拒的原因码；后续票（按 Tier 的并发上限）会加 concurrencyLimit。 */
+export type GrabRejectedCode = "timeWindowOverlap";
+
+const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
+  timeWindowOverlap:
+    "worker has an in-progress assignment overlapping this job's time window",
+};
+
+/**
+ * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
+ * Window 重叠）：检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、
+ * 没有新 Assignment。界面提示在 #483；调用方用 isGrabRejectedError
+ * 判断，不要匹配错误文案。
+ */
+export class GrabRejectedError extends Error {
+  readonly code: GrabRejectedCode;
+
+  constructor(code: GrabRejectedCode) {
+    super(GRAB_REJECT_MESSAGES[code]);
+    this.name = "GrabRejectedError";
+    this.code = code;
+  }
+}
+
+/**
+ * 判断是否 Grab 限制的拒绝错误：优先 instanceof；路由测试的
+ * vi.resetModules() 会让 mock 里的 Core 与路由模块各持一份实例
+ *（class 不是同一个），instanceof 失效时按 name 兜底——构造函数
+ * 保证带 code，且 name 全仓唯一（写法同 isPublishJobRejectedError）。
+ */
+export function isGrabRejectedError(error: unknown): error is GrabRejectedError {
+  if (error instanceof GrabRejectedError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "GrabRejectedError";
+}
+
 /**
  * 逐张核对照片拍摄时间（#409）：有效期间是 grabbedAt 到服务端当前时刻、
  * 前后各容差 10 分钟（#20 人工决定 Q2）。任一张越界（或值无效）抛
@@ -33,7 +70,11 @@ function rejectOutOfWindowCapture(
 
 /** Grab 与 Assignment 履约相关命令（#466）。 */
 export interface AssignmentCommands {
-  /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
+  /**
+   * Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。与该
+   * Worker 进行中 Assignment 的 Time Window 重叠时抛 GrabRejectedError
+   * （code timeWindowOverlap，#479），Job 保持 open。
+   */
   grab(workerId: string, jobId: string): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
@@ -104,6 +145,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
   return {
     async grab(workerId, jobId) {
+      // claimJob 在原子段里做完 Time Window 重叠检查与占单：重叠时抛
+      // GrabRejectedError（code timeWindowOverlap）原样冒出，Job 保持
+      // open（#479）；已不 open 时返回 undefined。
       const assignment = await repo.claimJob(jobId, workerId, clock.now());
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);

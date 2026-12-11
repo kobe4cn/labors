@@ -22,6 +22,13 @@ import { createJobCommands, type JobCommands } from "./marketplace/jobs";
 import { createPayoutCommands, type PayoutCommands } from "./marketplace/payouts";
 
 export type { MarketplaceDeps, PhotoUpload } from "./marketplace/context";
+export type {
+  GrabRejectedCode,
+} from "./marketplace/assignments";
+export {
+  GrabRejectedError,
+  isGrabRejectedError,
+} from "./marketplace/assignments";
 export {
   CATEGORY_ID,
   isPublishJobRejectedError,
