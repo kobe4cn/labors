@@ -46,6 +46,10 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
 const currentLink = (href: string) =>
   new RegExp(`<a[^>]*href="${href}"[^>]*aria-current="page"[^>]*>`);
 
+/** 品牌旁的小标签（#573）：外壳里唯一 rounded-sm 的元素，取其文字。 */
+const badgeText = (html: string) =>
+  html.match(/<span class="rounded-sm[^"]*">([^<]*)<\/span>/)?.[1];
+
 describe("/operator 外壳渲染（en）", () => {
   it("general：导航不含「Payouts & reconciliation」，权限显示 General", () => {
     const html = renderLayout(
@@ -64,6 +68,8 @@ describe("/operator 外壳渲染（en）", () => {
     // 配置入口指向 Category 列表页。
     expect(html).toContain('href="/operator/categories"');
     expect(html).toContain("Settings");
+    // 品牌旁的小标签走字典（#573）。
+    expect(badgeText(html)).toBe("Ops");
   });
 
   it("finance：导航含「Payouts & reconciliation」链接到 /operator/payouts（#375），权限显示 Finance", () => {
@@ -121,6 +127,9 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     expect(html).toContain("普通");
     expect(html).toContain("运营 2");
     expect(html).toContain("配置");
+    // 品牌旁的小标签走字典（#573）：中文文案，不再出现写死的 Ops。
+    expect(badgeText(html)).toBe("运营");
+    expect(html).not.toContain("Ops");
   });
 
   it("finance：中文财务入口与标签，链接到打款页", () => {

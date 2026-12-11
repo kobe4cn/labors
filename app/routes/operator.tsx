@@ -59,6 +59,7 @@ export default function OperatorLayout() {
       collapseLabel={t(lang, "common.ui.collapseSidebar")}
       expandLabel={t(lang, "common.ui.expandSidebar")}
       navLabel={t(lang, "operator.shell.navLabel")}
+      badgeLabel={t(lang, "operator.shell.badge")}
     >
       <Outlet />
     </OperatorShell>
