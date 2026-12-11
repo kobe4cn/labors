@@ -1,6 +1,6 @@
 // 守卫（#54）：app/ui 与页面代码里不出现裸 hex 和 Tailwind 原色类——
 // 色值只允许写在 app/app.css 的 @theme（MASTER.md 第 3 节）。
-// app/welcome/ 不在扫描范围内（模板遗留，未按 token 改写），app.css 本身是 token 来源也不扫。
+// app.css 本身是 token 来源，不扫。
 // 匹配逻辑在 ./raw-colors 的 findRawColors（#207）：匹配前剔除注释，注释里的工单号不算裸 hex。
 // 测试文件（*.test.tsx / *.spec.tsx）不扫（#294）：它们不渲染进页面，标题里的工单号
 // 恒为合法 hex、无法按内容区分，只能在文件层豁免（见 isScannedFile）。

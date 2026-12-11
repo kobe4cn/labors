@@ -31,7 +31,7 @@ Each feature file has an H1, one paragraph, then the four H2 sections `Sub-featu
 
 ## Features
 
-- [Home](./home.md) — `GET /` renders the Labors welcome page.
+- [Home](./home.md) — `GET /` renders the Labors welcome page with a log-in link.
 - [Phone OTP](./phone-otp.md) — `/login` sends a code, registers a new worker, and stores `labors_session`.
 - [Marketplace publish and grab](./marketplace.md) — no post-job page; `createMarketplace` can publish and grab on the local verify database.
 - [Photo store](./photo-store.md) — no upload page; `DiskPhotoStore` writes a local file. S3 is not driven.

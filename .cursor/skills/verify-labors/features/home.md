@@ -1,16 +1,16 @@
 # Home
 
-The home page is the only public route. It shows the React Router welcome block titled Labors.
+The home page is the only public route. It shows a short welcome block titled "Welcome to Labors", one intro sentence, and a "Log in" link to `/login` (#572). All copy comes from the i18n dictionaries and follows the language preference.
 
 ## Sub-features
 
 - `home-open` loads `/` with title `Labors`.
-- `home-welcome` shows `What's next?` and a link named `React Router Docs`.
+- `home-login-link` shows an `h1` "Welcome to Labors" and a link named `Log in` pointing to `/login`.
 
 ## How to get to it (user POV)
 
 - Open `http://127.0.0.1:<port>/`. The port is the file `state/port` under the verify root.
-- There is no other link to this page in the app. The welcome links leave the site (`React Router Docs`, `Join Discord`).
+- There is no other link to this page in the app. The only link on it goes to `/login`.
 
 ## Driving it with verify-labors
 
@@ -19,11 +19,10 @@ Preconditions:
 - `doctor.sh` printed `doctor ok`.
 - Chrome was started by `launch.sh`.
 
-- **Load the page.** Run `bash .cursor/skills/verify-labors/scripts/drive-home.sh` once. It runs `curl -sS -D "$OUT/home.hdr" -o "$OUT/home.html" -w '%{http_code}\n' "$BASE/"` and `node .cursor/skills/verify-labors/scripts/browser.mjs --state "$STATE" open --name home --url "$BASE/"`. HTTP status is `200`, the HTML contains `<title>Labors</title>` and `What&#x27;s next?`, and the Chrome snapshot title is `Labors`, `h1` is empty, and the text includes `What's next?` and `React Router Docs`.
+- **Load the page.** Run `bash .cursor/skills/verify-labors/scripts/drive-home.sh` once. It runs `curl -sS -D "$OUT/home.hdr" -o "$OUT/home.html" -w '%{http_code}\n' "$BASE/"` and `node .cursor/skills/verify-labors/scripts/browser.mjs --state "$STATE" open --name home --url "$BASE/"`. HTTP status is `200`, the HTML contains `<title>Labors</title>` and `Welcome to Labors`, and the Chrome snapshot title is `Labors`, `h1` is `Welcome to Labors`, and the text includes `Log in` and not `React Router`.
 - **Screenshot.** The same script runs `node .cursor/skills/verify-labors/scripts/browser.mjs --state "$STATE" screenshot --name home --path "$OUT/home.png"`. The PNG is non-empty and shows the welcome block.
 
 ## Gotchas
 
-- The welcome markup has no `h1`. The document title is the stable heading.
-- The HTML entity in the curl body is `What&#x27;s next?`. Chrome's inner text is `What's next?`.
-- `open` clears cookies, so the home snapshot never inherits a session or language from an earlier drive.
+- `open` clears cookies, so the home snapshot always renders in English and never inherits a session or language from an earlier drive.
+- The template welcome block (React Router logos, "What's next?") was removed in #572; do not assert on it.
