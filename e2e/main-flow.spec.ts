@@ -1074,6 +1074,20 @@ test.describe.serial("主链路", () => {
     await expect(operator.getByLabel("Key (id)")).toHaveValue(typeId);
     await expect(operator.getByLabel("Name (English)")).toHaveValue(nameEn);
     await expect(newRow).toHaveCount(1);
+
+    // 5. 400 之后表单仍可编辑：把 id 改成新的随机值再提交，输入框能改成
+    //    新值（回填的两个名称保留），提交后新行出现、表单清空。
+    const retryId = `e2e-cred-${suffix}-retry`;
+    await operator.getByLabel("Key (id)").fill(retryId);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue(retryId);
+    await expect(operator.getByLabel("Name (English)")).toHaveValue(nameEn);
+    await expect(operator.getByLabel("Name (简体中文)")).toHaveValue(nameZh);
+    await operator.getByRole("button", { name: "Add type" }).click();
+    await expect(rowById(retryId)).toBeVisible();
+    await expect(operator.getByText("This id already exists.")).toHaveCount(0);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (English)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (简体中文)")).toHaveValue("");
   });
 
   // #395（票面验收 1）：Painting 配上 Price Guide 50–100 后，requester-1 的

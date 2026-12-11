@@ -48,8 +48,6 @@ type CredentialTypeRow = {
 /** 新增表单的字段名与回填值（非字符串 / 重复键记空串，见 action）。 */
 type NewTypeValues = { id: string; nameEn: string; nameZh: string };
 
-const EMPTY_VALUES: NewTypeValues = { id: "", nameEn: "", nameZh: "" };
-
 /** action 400 时下发的错误（键沿用 core 的字段名，id 另有路由扩展的 duplicate）。 */
 type NewTypeErrors = Partial<Record<CredentialTypeField, string>>;
 
@@ -158,12 +156,25 @@ export default function OperatorCredentialTypesPage() {
   // 切换分支的提交（intent 键）：行内按钮转圈，新增表单不转。
   const submittingToggle = submitting && navigation.formData?.has("intent") === true;
 
-  // 新增表单是受控输入：草稿存在 state，400 时以 action 回传的原值为准
-  // （回填契约，见 action）。成功新增会 redirect 回本页、组件不卸载，
-  // 受控值若停在草稿上，输入框会留着旧 id、引导重复提交撞 duplicate，
-  // 所以提交成功（结束且没有 400 数据）后清空草稿。
-  const [draft, setDraft] = useState<NewTypeValues>(EMPTY_VALUES);
-  const filled: NewTypeValues = actionData?.values ?? draft;
+  // 新增表单是非受控输入，defaultValue 取 action 回传的原值（400 回填
+  // 契约，见 action）。defaultValue 只在挂载时生效，所以每来一份新的
+  // action 结果就换 <Form> 的 key 重挂，让回填值重新生效；之后用户可以
+  // 自由修改再提交（受控输入绑在 actionData 上会改不动，#493 review）。
+  // 成功新增会 redirect 回本页、组件不卸载，actionData 若原本就是
+  // undefined 则 key 不变、输入框会留着旧 id 引导重复提交撞 duplicate，
+  // 所以提交结束且没有 400 数据时 reset 表单。
+  const formRef = useRef<HTMLFormElement>(null);
+  const [seenActionData, setSeenActionData] = useState(actionData);
+  const [formKey, setFormKey] = useState(0);
+  if (seenActionData !== actionData) {
+    setSeenActionData(actionData);
+    setFormKey((key) => key + 1);
+  }
+  const filled: NewTypeValues = actionData?.values ?? {
+    id: "",
+    nameEn: "",
+    nameZh: "",
+  };
   const creating =
     navigation.state !== "idle" &&
     navigation.formMethod === "POST" &&
@@ -171,7 +182,7 @@ export default function OperatorCredentialTypesPage() {
   const wasCreatingRef = useRef(false);
   useEffect(() => {
     if (wasCreatingRef.current && !creating && !actionData) {
-      setDraft(EMPTY_VALUES);
+      formRef.current?.reset();
     }
     wasCreatingRef.current = creating;
   }, [creating, actionData]);
@@ -267,7 +278,7 @@ export default function OperatorCredentialTypesPage() {
         getRowKey={(row) => row.id}
         empty={t(lang, "operator.credentialTypes.empty")}
       />
-      <Form method="post">
+      <Form method="post" key={formKey} ref={formRef}>
         <Card>
           <CardTitle>
             {t(lang, "operator.credentialTypes.section.new")}
@@ -285,10 +296,7 @@ export default function OperatorCredentialTypesPage() {
                   // id 只作文本渲染与引用键，字符校验在
                   // validateCredentialTypeInput（见模块头注释）。
                   autoComplete="off"
-                  value={filled.id}
-                  onChange={(event) =>
-                    setDraft({ ...draft, id: event.currentTarget.value })
-                  }
+                  defaultValue={filled.id}
                 />
               )}
             </Field>
@@ -301,10 +309,7 @@ export default function OperatorCredentialTypesPage() {
                 <Input
                   {...control}
                   name="nameEn"
-                  value={filled.nameEn}
-                  onChange={(event) =>
-                    setDraft({ ...draft, nameEn: event.currentTarget.value })
-                  }
+                  defaultValue={filled.nameEn}
                 />
               )}
             </Field>
@@ -317,10 +322,7 @@ export default function OperatorCredentialTypesPage() {
                 <Input
                   {...control}
                   name="nameZh"
-                  value={filled.nameZh}
-                  onChange={(event) =>
-                    setDraft({ ...draft, nameZh: event.currentTarget.value })
-                  }
+                  defaultValue={filled.nameZh}
                 />
               )}
             </Field>
