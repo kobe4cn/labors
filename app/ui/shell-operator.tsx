@@ -3,6 +3,7 @@
 // 外壳不 import 字典，文案与 aria-label 由页面传入。
 import { useState } from "react";
 
+import { BRAND_INITIAL } from "./brand";
 import { Menu, User } from "./icons";
 import { NavItemControl, type NavItem } from "./nav";
 
@@ -49,7 +50,7 @@ export function OperatorShell({
           ].join(" ")}
         >
           <span className="flex h-7 w-7 flex-none items-center justify-center rounded-control bg-primary text-sm font-bold text-on-primary">
-            L
+            {BRAND_INITIAL}
           </span>
           {!isCollapsed && (
             <>

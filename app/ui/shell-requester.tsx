@@ -3,6 +3,7 @@
 // md: 以下隐藏顶栏导航、显示底部 4 项标签栏；内容区最大 1200px 居中。
 // layout="mobile" 强制只渲染手机布局——展示页的窄预览框宽度触发不了 md: 断点，
 // 且此时完全不输出桌面导航（不是 CSS 隐藏）。外壳不 import 字典，文案由页面传入。
+import { BRAND_INITIAL } from "./brand";
 import { Button } from "./button";
 import { ChevronDown, Plus, User } from "./icons";
 import { NavItemControl, TabBar, type NavItem } from "./nav";
@@ -73,7 +74,7 @@ export function RequesterShell({
       >
         <span className="flex items-center gap-2 text-lg font-bold">
           <span className="flex h-7 w-7 items-center justify-center rounded-control bg-primary text-sm text-on-primary">
-            L
+            {BRAND_INITIAL}
           </span>
           Labors
         </span>
