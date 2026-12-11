@@ -15,6 +15,8 @@ import { DEFAULT_TIER_RULES, tierForWorker } from "../core/tier";
 import {
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
   nonAsciiLookalikes,
   protocolAndAt,
   slashBackslash,
@@ -500,6 +502,8 @@ describe("/operator/tiers action：表单校验", () => {
     protocolAndAt[0]!,
     nonAsciiLookalikes[0]!,
     emptyAndLong[0]!,
+    fullWidthDigits[0]!,
+    invisibleAndBidi[0]!,
   ])("$label：400，错误落在字段，输入原样回填，不写库", async ({ value }) => {
     const form = defaultForm({ "skilled.minCompletedJobs": value });
 
