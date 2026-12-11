@@ -118,6 +118,13 @@ function jobFromRow(row: JobRow): Job {
   if (row.requiredEquipment !== null) {
     job.requiredEquipment = row.requiredEquipment.filter(isEquipmentId);
   }
+  // 只过滤非字符串（#498）：Credential 类型存库、Operator 可新增，
+  // 不像 requiredEquipment 那样按预置白名单过滤；filter 同时返回新数组。
+  if (row.requiredCredentials !== null) {
+    job.requiredCredentials = row.requiredCredentials.filter(
+      (x): x is string => typeof x === "string",
+    );
+  }
   // 过期前 24 小时加价提醒已发送的时间（#392）；没发过不放键。
   if (row.expiryReminderSentAt !== null) {
     job.expiryReminderSentAt = row.expiryReminderSentAt;
@@ -372,6 +379,7 @@ function jobColumns(job: NewJob | Job) {
     // ?? null 而不是 undefined：.set 遇到 undefined 会跳过该列，
     // updateJob 去掉字段后旧值会留着（#380）。
     requiredEquipment: job.requiredEquipment ?? null,
+    requiredCredentials: job.requiredCredentials ?? null,
     expiryReminderSentAt: job.expiryReminderSentAt ?? null,
   };
 }

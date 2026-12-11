@@ -242,6 +242,42 @@ export function repositoryContract(
       expect(await repo.getJob(equipped.id)).toEqual(bare);
     });
 
+    it("saveJob 带 requiredCredentials 原样读回；没给（旧 Job）时读回没有该键；updateJob 覆盖、清空都生效（#498）", async () => {
+      // 没给 requiredCredentials：读回没有该键（不是 [] 也不是 null）。
+      const plain = await repo.saveJob(newJob(1));
+      expect("requiredCredentials" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      const licensed = await repo.saveJob({
+        ...newJob(2),
+        requiredCredentials: ["electrician", "police-vetting"],
+      });
+      expect(licensed.requiredCredentials).toEqual([
+        "electrician",
+        "police-vetting",
+      ]);
+      expect(await repo.getJob(licensed.id)).toEqual(licensed);
+
+      // 空数组 = 明确不要求，原样存取，不归一成「没有键」。
+      const none = await repo.saveJob({
+        ...newJob(3),
+        requiredCredentials: [],
+      });
+      expect(none.requiredCredentials).toEqual([]);
+      expect(await repo.getJob(none.id)).toEqual(none);
+
+      // updateJob 换一组、再清掉（键消失，与 NULL 对齐）。
+      const swapped = await repo.updateJob({
+        ...licensed,
+        requiredCredentials: ["driver-license"],
+      });
+      expect(swapped.requiredCredentials).toEqual(["driver-license"]);
+      expect(await repo.getJob(licensed.id)).toEqual(swapped);
+      const { requiredCredentials: _requiredCredentials, ...bare } = swapped;
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(licensed.id)).toEqual(bare);
+    });
+
     it("saveJob 带送货字段（送达地址、Pickup Reference、尺寸、重量）原样读回；没给（旧 Job）时读回没有这些键；updateJob 清空生效（#473）", async () => {
       // 没给送货字段：读回没有这些键（旧 Job 形态）。
       const plain = await repo.saveJob(newJob(1));
@@ -314,6 +350,28 @@ export function repositoryContract(
       expect((await repo.getJob(saved.id))?.requiredEquipment).toEqual([
         "ute",
         "trailer",
+      ]);
+    });
+
+    it("requiredCredentials 读回和保存返回的数组改了不影响已存数据（两侧都是副本）（#498）", async () => {
+      const saved = await repo.saveJob({
+        ...newJob(1),
+        requiredCredentials: ["electrician", "police-vetting"],
+      });
+      // 改 saveJob 返回的数组（?? [] 兜底：键缺失时下面的读回断言会红）。
+      const fromSave = saved.requiredCredentials ?? [];
+      fromSave.push("driver-license");
+      expect((await repo.getJob(saved.id))?.requiredCredentials).toEqual([
+        "electrician",
+        "police-vetting",
+      ]);
+      // 再改 getJob 读回的数组。
+      const read = await repo.getJob(saved.id);
+      const fromRead = read?.requiredCredentials ?? [];
+      fromRead.length = 0;
+      expect((await repo.getJob(saved.id))?.requiredCredentials).toEqual([
+        "electrician",
+        "police-vetting",
       ]);
     });
 
