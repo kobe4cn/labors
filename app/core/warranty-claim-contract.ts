@@ -265,6 +265,53 @@ export function warrantyClaimStoreContract(
       expect(secondGuaranteed?.status).toBe("guaranteed");
     });
 
+    it("transitionWithEntries 带 cap：状态不符且金额会超上限时返回 undefined（不抛 GuaranteeAmountError），状态与账本都不动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const payout = (amount: number): NewLedgerEntry[] => [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: cap.jobId,
+          memo: `Guarantee ${saved.id}`,
+        },
+      ];
+
+      // 先赔 80.00（上限 100.00），Claim 变为 guaranteed
+      expect(
+        (
+          await store.transitionWithEntries(
+            saved.id,
+            ["refused", "timedOut"],
+            { status: "guaranteed" },
+            payout(8_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("guaranteed");
+
+      // 同一张 Claim 再赔 80.00：状态已不符，且 80 + 80 超上限——
+      // 状态检查优先，返回 undefined，core 据此转 WarrantyClaimStateError
+      const before = await handle.ledger();
+      expect(
+        await store.transitionWithEntries(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          payout(8_000),
+          cap,
+        ),
+      ).toBeUndefined();
+      expect((await store.get(saved.id))?.status).toBe("guaranteed");
+      expect(await handle.ledger()).toEqual(before);
+    });
+
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {
       const saved = await store.insert(newClaim("assignment-1"));
       const open = await store.findOpenByAssignment("assignment-1");

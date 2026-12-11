@@ -165,10 +165,9 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       if (cap !== undefined) {
         // 同一 Job 的累计上限（#421）要防「两张 Claim 并发各赔一次」：
         // 先锁 Claim 对应的 Assignment 行（job_id unique，锁 Assignment
-        // 等于锁 Job），同一 Job 的并发赔付在这里排队；拿到锁后 sum 读到
-        // 的是先提交事务已落的账（READ COMMITTED 每条语句取新快照），
-        // 合计不会超上限。不能反过来用 jobId 锁 jobs 行：契约种子没有
-        // 那一行，且账本按 Claim 的 jobId 过滤（与写账一致）。
+        // 等于锁 Job），同一 Job 的并发赔付在这里排队。不能反过来用 jobId
+        // 锁 jobs 行：契约种子没有那一行，且账本按 Claim 的 jobId 过滤
+        // （与写账一致）。
         const claimRows = await tx
           .select({ assignmentId: schema.warrantyClaims.assignmentId })
           .from(schema.warrantyClaims)
@@ -179,6 +178,25 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
           .from(schema.assignments)
           .where(eq(schema.assignments.id, claimRows[0].assignmentId))
           .for("update");
+      }
+      // 拿到锁后先做带前置状态的条件 UPDATE，再查上限：状态不符时一律
+      // 返回 undefined（与内存实现「先查状态、再查上限」一致），不会因为
+      // 先到的事务已把账赔满而误抛 GuaranteeAmountError（#454 评审）。
+      const rows = await tx
+        .update(schema.warrantyClaims)
+        .set(columnsOf(update))
+        .where(
+          and(
+            eq(schema.warrantyClaims.id, id),
+            inArray(schema.warrantyClaims.status, [...expected]),
+          ),
+        )
+        .returning();
+      if (rows[0] === undefined) return undefined;
+      if (cap !== undefined) {
+        // 仍在同一事务、同一把锁内：READ COMMITTED 每条语句取新快照，
+        // sum 读到先提交事务已落的账，合计不会超上限。超了就抛错，
+        // 事务回滚，上面的状态 UPDATE 一并撤销。
         // 过滤条件与 guaranteePaidForJob 同一份（GUARANTEE →
         // REQUESTER:*；#332 平台出资落地后两边一起改）。
         const sumRows = await tx
@@ -200,17 +218,6 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
           );
         }
       }
-      const rows = await tx
-        .update(schema.warrantyClaims)
-        .set(columnsOf(update))
-        .where(
-          and(
-            eq(schema.warrantyClaims.id, id),
-            inArray(schema.warrantyClaims.status, [...expected]),
-          ),
-        )
-        .returning();
-      if (rows[0] === undefined) return undefined;
       for (const entry of entries) {
         await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
       }

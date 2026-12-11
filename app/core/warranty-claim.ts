@@ -12,7 +12,6 @@
 import { localDayKey } from "../i18n/datetime";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
-import type { InMemoryRepository } from "./fakes";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { isNzPublicHoliday } from "./nz-public-holidays";
@@ -130,21 +129,27 @@ export interface WarrantyClaimStore {
 }
 
 /**
+ * 内存 WarrantyClaimStore 需要的记账能力：读整份账本，以及一次原子写入多条
+ * 账本条目（全部成功才提交，任一条失败都不留痕）。只在内存实现用，不进
+ * Repository port；core 不依赖 fakes，由 InMemoryRepository 结构上满足。
+ */
+export interface AtomicLedger {
+  appendLedgerEntries(entries: readonly NewLedgerEntry[]): Promise<LedgerEntry[]>;
+  listLedgerEntries(): Promise<LedgerEntry[]>;
+}
+
+/**
  * 内存 WarrantyClaimStore：存取都返回副本，保存顺序即列表顺序。
  * transitionWithEntries（#331 / #421）需要记账能力：构造时传仓库才可用，
  * 不传时调用直接抛错（现有只测状态流转的调用点不用改）。要支持 cap 检查
- * 还得能读整份账本，所以只接受 InMemoryRepository（调用点传的都是它）。
+ * 还得能读整份账本，所以要的是 AtomicLedger（InMemoryRepository 满足它，
+ * 调用点传的都是它）。
  */
 export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   private readonly claims: WarrantyClaim[] = [];
-  private readonly ledger?: Pick<
-    InMemoryRepository,
-    "appendLedgerEntries" | "listLedgerEntries"
-  >;
+  private readonly ledger?: AtomicLedger;
 
-  constructor(
-    ledger?: Pick<InMemoryRepository, "appendLedgerEntries" | "listLedgerEntries">,
-  ) {
+  constructor(ledger?: AtomicLedger) {
     this.ledger = ledger;
   }
 
