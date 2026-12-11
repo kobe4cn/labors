@@ -159,7 +159,7 @@ function reviewErrorOf(actionData: unknown): ReviewError | undefined {
   if (!("id" in actionData) || !("error" in actionData)) {
     return undefined;
   }
-  const { id, error } = actionData as { id: unknown; error: unknown };
+  const { id, error } = actionData;
   if (typeof id !== "string") {
     return undefined;
   }
@@ -183,10 +183,9 @@ export default function OperatorCredentialsPage() {
   // 只有正在提交的那一行转圈：行内表单带隐藏 id（同 credential-types 的
   // 切换按钮）。redirect 成功后组件不卸载，400 / 409 / 404 的数据落在
   // 对应行；notFound 的行已不在列表里，在页面顶部提示。
+  const submittingId = navigation.formData?.get("id");
   const submittingRowId =
-    submitting && typeof navigation.formData?.get("id") === "string"
-      ? (navigation.formData.get("id") as string)
-      : null;
+    submitting && typeof submittingId === "string" ? submittingId : null;
 
   return (
     <div className="flex flex-col gap-6">
