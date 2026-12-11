@@ -1,13 +1,16 @@
 // 照片读取路由（#79，#236 决定 B1）：按 ref 从服务端 PhotoStore 读回
-// 字节。照片可能拍到人，算隐私数据：要求登录，且只有引用该 ref 的
-// Assignment（Check-in 照片两列合并 beforePhotoRefsOf、evidence.photoRefs，
-// 或打回记录的 photoRefs / evidencePhotoRefs）的本单 Worker、本单
-// Requester、Operator 能读（判断复用 app/core/assignment-view.ts 的
-// canViewAssignment，与 getAssignment、chat 同一份约定）。打回照片与
-// 返工前的历史完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中
-// 「打回照片不放行」那一句，历史完工照片靠打回时快照的
-// evidencePhotoRefs 保留引用（#321）；「无权」和「不存在」都返回同
-// 一个 404，不泄露 ref 是否存在。
+// 字节。照片可能拍到人，算隐私数据：要求登录，两类照片分开授权——
+// 引用该 ref 的 Assignment（Check-in 照片两列合并 beforePhotoRefsOf、
+// evidence.photoRefs，或打回记录的 photoRefs / evidencePhotoRefs）的
+// 本单 Worker、本单 Requester、Operator 能读（判断复用
+// app/core/assignment-view.ts 的 canViewAssignment，与 getAssignment、
+// chat 同一份约定）；Worker Credential 的证件照片（#496，
+// worker_credentials.photoRef）只给 Operator（general / finance 两档
+// 都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
+// Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
+// 完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中「打回照片不放
+// 行」那一句，历史完工照片靠打回时快照的 evidencePhotoRefs 保留引用
+//（#321）；「无权」和「不存在」都返回同一个 404，不泄露 ref 是否存在。
 import { data } from "react-router";
 import type { Route } from "./+types/photos";
 
@@ -39,12 +42,14 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data(null, { status: 404 });
   }
   const ref = params.ref;
-  // Repository 没有按照片 ref 查询的方法，全表扫描就够（#236 代拍板），
-  // 不为此加端口方法；引用关系认 Check-in 照片两列合并
-  //（beforePhotoRefsOf，#407）、evidence.photoRefs，以及打回记录的
-  // photoRefs / evidencePhotoRefs（#238 推翻 #49 B1 中打回照片不放行的
-  // 规定；旧数据的 evidencePhotoRefs 可能没有，用 ?.）。
-  const referencing = (await getServerRepository().listAssignments()).find(
+  // Assignment 的引用关系不加端口方法：全表扫描就够（#236 代拍板）；
+  // 引用关系认 Check-in 照片两列合并（beforePhotoRefsOf，#407）、
+  // evidence.photoRefs，以及打回记录的 photoRefs / evidencePhotoRefs
+  //（#238 推翻 #49 B1 中打回照片不放行的规定；旧数据的
+  // evidencePhotoRefs 可能没有，用 ?.）。证件照片的查询有自己的端口
+  // 方法（findWorkerCredentialByPhotoRef，#496），见下面的授权分支。
+  const repo = getServerRepository();
+  const referencing = (await repo.listAssignments()).find(
     (a) =>
       beforePhotoRefsOf(a).includes(ref) ||
       a.evidence?.photoRefs.includes(ref) === true ||
@@ -54,8 +59,19 @@ export async function loader({ params, request }: Route.LoaderArgs) {
           r.evidencePhotoRefs?.includes(ref) === true,
       ),
   );
+  // Assignment 命中且有权（本单 Worker / 本单 Requester / Operator）→
+  // 放行。否则只有 Operator 能走证件照片分支（#496）：按
+  // worker_credentials.photoRef 查一条记录，命中放行（#14 决定 4）；
+  // 非 Operator 不调仓库方法，与查不到一样走同一个 404，不泄露
+  // ref 是否存在。
   if (referencing === undefined || !canViewAssignment(user, referencing)) {
-    throw data(null, { status: 404 });
+    const credential =
+      user.role === "operator"
+        ? await repo.findWorkerCredentialByPhotoRef(ref)
+        : undefined;
+    if (credential === undefined) {
+      throw data(null, { status: 404 });
+    }
   }
   const photo = await getServerPhotoStore().get(ref);
   if (photo === undefined) {
