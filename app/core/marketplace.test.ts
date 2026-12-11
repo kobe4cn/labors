@@ -4100,3 +4100,36 @@ describe("advanceToNow / runPayout", () => {
     expect(balances(await marketplace.getLedger()).get("PAYABLE:w1")).toBe(0);
   });
 });
+
+describe("InMemoryRepository.transitionAssignmentWithEntries 中途失败（#18、PR #472 审核）", () => {
+  it("第 2 笔账写入失败：状态回滚，第 1 笔也撤回，账本与调用前一致", async () => {
+    const ctx = await submittedAssignment();
+    const { repo } = ctx;
+    const assignment = await repo.getAssignment(ctx.assignment.id);
+    assert(assignment !== undefined);
+    const before = await repo.listLedgerEntries();
+    const at = new Date("2026-12-08T08:00:00.000Z");
+    const entries = [
+      { at, from: "SECURED", to: "PAYABLE:w1", amount: 100, jobId: assignment.jobId, memo: "first" },
+      { at, from: "SECURED", to: "FEE", amount: 25, jobId: assignment.jobId, memo: "second" },
+    ];
+    // 放行第 1 笔，第 2 笔失败
+    repo.failNextLedgerAppend(1);
+
+    await expect(
+      repo.transitionAssignmentWithEntries(
+        { ...assignment, status: "accepted", acceptedAt: at },
+        {
+          status: "evidenceSubmitted",
+          rejections: assignment.rejections.length,
+          variations: assignment.variations.length,
+          variationPending: false,
+        },
+        entries,
+      ),
+    ).rejects.toThrow(/ledger append failed/);
+
+    expect(await repo.getAssignment(assignment.id)).toEqual(assignment);
+    expect(await repo.listLedgerEntries()).toEqual(before);
+  });
+});

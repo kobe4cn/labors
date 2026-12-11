@@ -402,21 +402,22 @@ export class InMemoryRepository implements Repository {
       return undefined;
     }
     // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
-    // 抛错（测试用 failNextLedgerAppend 注入）时状态一起回滚，
-    // 两步要么都落、要么都不落。全程同步，没有 await。
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
+    // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
     const previous = this.assignments[index];
     const stored = copyAssignment(next);
-    const saved: LedgerEntry[] = entries.map((entry) => ({
-      ...entry,
-      id: crypto.randomUUID(),
-    }));
     this.assignments[index] = stored;
+    const appended: LedgerEntry[] = [];
     try {
-      for (const entry of saved) {
-        this.appendLedger(entry);
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
       }
     } catch (error) {
       this.assignments[index] = previous;
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
       throw error;
     }
     return copyAssignment(stored);
