@@ -297,7 +297,7 @@ describe("/requester/jobs/:jobId loader：404", () => {
 
 /** loader 下发的验收数据形状（#239；GeoFix 的 capturedAt 已转 ISO 字符串）。 */
 type AcceptanceData = {
-  beforePhotoSrc: string | null;
+  beforePhotoSrcs: string[];
   checkInLocation:
     | { lat: number; lng: number; accuracyM: number; capturedAt: string }
     | null;
@@ -321,9 +321,10 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
 
     expect(result.acceptance).not.toBeNull();
     const acceptance = result.acceptance!;
-    expect(acceptance.beforePhotoSrc).toBe(
+    // Check-in 照片两列合并（#407）：checkIn 只写旧列时就是那 1 张。
+    expect(acceptance.beforePhotoSrcs).toEqual([
       `/photos/${assignment.beforePhotoRef}`,
-    );
+    ]);
     // 定位要过 JSON 序列化：capturedAt 是 ISO 字符串，不是 Date。
     expect(acceptance.checkInLocation).toEqual({
       ...CHECK_IN_LOCATION,
@@ -340,20 +341,62 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     expect(acceptance.payableCents).toBe(12000);
   });
 
+  it("Check-in 照片合并读取（#407）：新列 2 张时 beforePhotoSrcs 有 2 项", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    // 写入命令在后续票接入，先直接写新列、清掉旧列（#20 决定 3-B）。
+    await workerRouteState.repo!.transitionAssignment(
+      {
+        ...assignment,
+        beforePhotoRef: undefined,
+        beforePhotoRefs: ["before-multi-1", "before-multi-2"],
+      },
+      { status: "evidenceSubmitted", rejections: assignment.rejections.length, variations: 0, variationPending: false },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { acceptance: AcceptanceData | null };
+
+    expect(result.acceptance).not.toBeNull();
+    expect(result.acceptance!.beforePhotoSrcs).toEqual([
+      "/photos/before-multi-1",
+      "/photos/before-multi-2",
+    ]);
+  });
+
   it("带已批准 Variation 时 payableCents 计入（Job 价格 + 已批准金额）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedEvidenceSubmitted(marketplace);
-    // 本阶段还没有提出 / 审批 Variation 的流程（#18），直接写进仓库模拟已批准
+    // 审批 Variation 的流程在后续票（#18 拆票），直接写进仓库模拟已批准
     //（写法同 marketplace.test.ts「带已批准 Variation 时 Acceptance 记账」）。
+    const NOW = new Date("2026-12-08T08:00:00.000Z");
     await workerRouteState.repo!.transitionAssignment(
       {
         ...assignment,
         variations: [
-          { amount: 2500, status: "approved" },
-          { amount: 999, status: "pending" },
+          {
+            amount: 2500,
+            status: "approved",
+            note: { text: "Stairs", lang: "en" },
+            proposedAt: NOW,
+            respondedAt: NOW,
+          },
+          {
+            amount: 999,
+            status: "pending",
+            note: { text: "Second mover", lang: "en" },
+            proposedAt: NOW,
+          },
         ],
       },
-      { status: "evidenceSubmitted", rejections: assignment.rejections.length },
+      {
+        status: "evidenceSubmitted",
+        rejections: assignment.rejections.length,
+        variations: 0,
+        variationPending: false,
+      },
     );
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 

@@ -20,7 +20,12 @@
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
 //   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
 //   app/core/job-view.ts），getAssignment 按查看者裁剪定位、照片与备注
-//   （#167、#236，见 app/core/assignment-view.ts）。
+//   （#167、#236，见 app/core/assignment-view.ts）。Worker 查 Job 额外按
+//   可见性过滤（#387，ADR 0009）：listOpenJobs 只返回可见 Job，getJob /
+//   grab 对不可见的 Job 分别返回 undefined / 404（与 Job 不存在一致，
+//   不泄露原因），本单 Worker 例外（Grab 后即使改了 Service Area 仍能
+//   看到自己那张单）；Operator / Requester 不受影响——查不到 suburb 的
+//   Job 在 Operator 端照常可见。
 // - 以 Organization 名义发布 / 验收 / 打回（#250，ADR 0007）：调用方传
 //   onBehalfOf: orgId，命令层校验 id 形状并实时查成员关系（每次查库，
 //   不缓存——被移除的 Member 立即被拒），实际 requesterId 是 orgId、
@@ -188,7 +193,9 @@ export interface Commands {
   /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
    * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
-   * 见 app/core/assignment-view.ts）。
+   * 见 app/core/assignment-view.ts）。Worker 的 getJob / listOpenJobs 还
+   * 按可见性过滤（#387，ADR 0009）：不可见的 Job 与不存在同样返回
+   * undefined；本单 Worker 例外。Operator / Requester 不受影响。
    */
   getJob(id: string): Promise<Job | undefined>;
   listOpenJobs(): Promise<Job[]>;
@@ -331,6 +338,18 @@ export function commandsFor(
     },
     async grab(jobId) {
       denyIfNot("worker");
+      // 可见性门禁（#387，ADR 0009）：不可见的 Job 当不存在（404），必须
+      // 在 marketplace.grab 之前拒绝，Job 状态才不变。isJobVisibleToWorker
+      // 在函数里动态 import：静态 import 会把约 234KB 的 nz-suburbs 中心点
+      // 表带进客户端 bundle（先例见 requester.jobs.new.tsx 的 loader）。
+      const [job, profile, { isJobVisibleToWorker }] = await Promise.all([
+        marketplace.getJob(jobId),
+        marketplace.getWorkerProfile(user.id),
+        import("../core/worker-visibility"),
+      ]);
+      if (job === undefined || !isJobVisibleToWorker(profile, job)) {
+        throw data(null, { status: 404 });
+      }
       return marketplace.grab(user.id, jobId);
     },
     async checkIn(assignmentId, input) {
@@ -400,12 +419,37 @@ export function commandsFor(
         return undefined;
       }
       const assignment = await marketplace.getAssignmentForJob(id);
+      // 本单 Worker 例外（#387）：Grab 之后即使改了 Service Area 也能看到
+      // 自己那张单（worker.assignments.$assignmentId 依赖这一点）。
+      // 不可见与不存在同样返回 undefined，不泄露原因（隐私：不能据此
+      // 推断出 Job 地址与 Worker 常驻 suburb 的距离）。
+      if (user.role === "worker" && assignment?.workerId !== user.id) {
+        const [profile, { isJobVisibleToWorker }] = await Promise.all([
+          marketplace.getWorkerProfile(user.id),
+          import("../core/worker-visibility"),
+        ]);
+        if (!isJobVisibleToWorker(profile, job)) {
+          return undefined;
+        }
+      }
       return jobViewFor(user, job, assignment);
     },
     async listOpenJobs() {
       // open 单没有 Assignment（Grab 即转 grabbed），不用逐条查。
       const jobs = await marketplace.listOpenJobs();
-      return jobs.map((job) => jobViewFor(user, job, undefined));
+      // Worker 只看到可见的 Job（#387）；Operator / Requester 走原路径
+      // （查不到 suburb 的 Job 在 Operator 端照常可见）。动态 import 的
+      // 原因同 grab。
+      if (user.role !== "worker") {
+        return jobs.map((job) => jobViewFor(user, job, undefined));
+      }
+      const [profile, { isJobVisibleToWorker }] = await Promise.all([
+        marketplace.getWorkerProfile(user.id),
+        import("../core/worker-visibility"),
+      ]);
+      return jobs
+        .filter((job) => isJobVisibleToWorker(profile, job))
+        .map((job) => jobViewFor(user, job, undefined));
     },
     async getAssignment(id) {
       const assignment = await marketplace.getAssignment(id);

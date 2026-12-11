@@ -241,6 +241,80 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     expect(result.timeline[1].time).toBe("10 Jan 2027, 9:00 pm");
     expect(result.timeline[2].time).toBeUndefined();
   });
+
+  it("Check-in 照片合并读取（#407）：只有旧列时 beforePhotos 有 1 项", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1]),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as { beforePhotos: Array<{ src: string }> };
+
+    // checkIn 命令只写旧列（#406），合并读取就是那 1 张。
+    expect(result.beforePhotos).toHaveLength(1);
+    const stored = await workerRouteState.repo!.getAssignment(grabbed.id);
+    expect(result.beforePhotos[0]!.src).toBe(
+      `/photos/${stored!.beforePhotoRef}`,
+    );
+  });
+
+  it("Check-in 照片合并读取（#407）：新列 2 张时 beforePhotos 有 2 项，共用签到定位", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhoto: new Uint8Array([1]),
+      location: {
+        lat: -36.848,
+        lng: 174.7633,
+        accuracyM: 20,
+        capturedAt: new Date("2027-01-10T07:00:00Z"),
+      },
+    });
+    // 写入命令在后续票接入，先直接写新列、清掉旧列（#20 决定 3-B）。
+    await workerRouteState.repo!.transitionAssignment(
+      {
+        ...checkedIn,
+        beforePhotoRef: undefined,
+        beforePhotoRefs: ["before-multi-1", "before-multi-2"],
+      },
+      { status: "checkedIn", rejections: 0, variations: 0, variationPending: false },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as {
+      beforePhotos: Array<{ src: string; location?: unknown }>;
+    };
+
+    expect(result.beforePhotos.map((photo) => photo.src)).toEqual([
+      "/photos/before-multi-1",
+      "/photos/before-multi-2",
+    ]);
+    // Assignment 上没有按照片区分的定位：都带同一个签到定位（ISO 串）。
+    expect(result.beforePhotos.map((photo) => photo.location)).toEqual([
+      {
+        lat: -36.848,
+        lng: 174.7633,
+        accuracyM: 20,
+        capturedAt: "2027-01-10T07:00:00.000Z",
+      },
+      {
+        lat: -36.848,
+        lng: 174.7633,
+        accuracyM: 20,
+        capturedAt: "2027-01-10T07:00:00.000Z",
+      },
+    ]);
+  });
 });
 
 describe("/worker/assignments/:assignmentId loader：质保到期日（#329）", () => {
@@ -790,7 +864,7 @@ describe("/worker/assignments/:assignmentId 页面：照片证据被拒的字段
               timeline: [],
               timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
               warrantyEndDate: null,
-              beforePhoto: null,
+              beforePhotos: [],
               evidence: null,
             },
           },

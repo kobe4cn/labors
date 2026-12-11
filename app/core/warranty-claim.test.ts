@@ -290,7 +290,7 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     assert(current !== undefined);
     const stripped = await ctx.repo.transitionAssignment(
       { ...current, acceptedAt: undefined },
-      { status: "accepted", rejections: current.rejections.length },
+      { status: "accepted", rejections: current.rejections.length, variations: 0, variationPending: false },
     );
     assert(stripped !== undefined);
 

@@ -3,8 +3,9 @@
 // 本票加两个操作表单——到场签到（开工前照片）与提交完工凭证（照片 +
 // 说明，返工 rejected 时同样显示）。两个表单都在提交前用浏览器
 // getCurrentPosition 采集定位：成功回调里才写 location.* 隐藏字段，拿不到
-// 就不带定位照常提交（#40 人工确认）。已上传的照片用 PhotoWatermark 展示
-// （showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
+// 就不带定位照常提交（#40 人工确认）。已上传的照片用
+// PhotoWatermark 展示（Check-in 照片两列合并 beforePhotoRefsOf，#407；
+// showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
 // Worker 自己的照片不渲染文字层）。定位是隐私数据：错误响应只带固定
 // 错误码、不回填提交值、不进日志。getAssignment 对所有登录用户开放
 // （只按查看者裁剪隐私数据，#236），不校验本人——「不是本人的
@@ -28,6 +29,7 @@ import {
   isEvidenceRejectedError,
   type EvidenceRejectedCode,
 } from "../core/evidence-rejected";
+import { beforePhotoRefsOf } from "../core/before-photos";
 import type { GeoFix } from "../core/ports";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { readFormData } from "../form.server";
@@ -110,13 +112,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     status: assignment.status,
     timeline: assignmentTimeline(assignment, lang),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
-    beforePhoto:
-      assignment.beforePhotoRef === undefined
-        ? null
-        : {
-            src: `/photos/${assignment.beforePhotoRef}`,
-            location: geoFixData(assignment.checkInLocation),
-          },
+    // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
+    // 定位，全部共用同一个 checkInLocation；都没有时为 []。
+    beforePhotos: beforePhotoRefsOf(assignment).map((ref) => ({
+      src: `/photos/${ref}`,
+      location: geoFixData(assignment.checkInLocation),
+    })),
     evidence:
       assignment.evidence === undefined
         ? null
@@ -387,7 +388,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhoto, evidence } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhotos, evidence } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const fieldErrors =
@@ -465,19 +466,22 @@ export default function WorkerAssignmentPage() {
           {t(lang, "worker.assignment.error.intent")}
         </p>
       )}
-      {beforePhoto !== null && (
+      {beforePhotos.length > 0 && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.beforePhoto.title")}
           </h3>
-          <div className="mt-2">
-            <PhotoWatermark
-              src={beforePhoto.src}
-              alt={t(lang, "worker.assignment.beforePhoto.title")}
-              location={toGeoFix(beforePhoto.location)}
-              lang={lang}
-              showNoLocation={false}
-            />
+          <div className="mt-2 flex flex-col gap-2">
+            {beforePhotos.map((photo) => (
+              <PhotoWatermark
+                key={photo.src}
+                src={photo.src}
+                alt={t(lang, "worker.assignment.beforePhoto.title")}
+                location={toGeoFix(photo.location)}
+                lang={lang}
+                showNoLocation={false}
+              />
+            ))}
           </div>
         </Card>
       )}

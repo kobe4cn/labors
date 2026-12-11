@@ -2,6 +2,7 @@ import type { Lang } from "../i18n";
 import { PRESET_CATEGORIES } from "./category";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
+import { hasPendingVariation } from "./variation";
 import {
   assertOperatorPermissionAllowed,
   CategoryNotFoundError,
@@ -31,6 +32,7 @@ import type {
   SystemState,
   Translator,
   User,
+  Variation,
   WorkerProfile,
 } from "./ports";
 
@@ -39,14 +41,20 @@ import type {
  * （与 #6 的 PostgreSQL 适配器一致：id 是持久层的职责）。
  */
 
-/** 存储里的 Assignment 是否仍满足条件更新的前置条件（见 ports.ts）。 */
+/**
+ * 存储里的 Assignment 是否仍满足条件更新的前置条件（见 ports.ts）。
+ * Variation 两个条件（#18）：条数挡住同一快照上的两次提出互相覆盖，
+ * 最后一条是否 pending 挡住「读快照后别人才提出」的并发窗口。
+ */
 function matchesPrecondition(
   stored: Assignment,
   expected: AssignmentPrecondition,
 ): boolean {
   return (
     stored.status === expected.status &&
-    stored.rejections.length === expected.rejections
+    stored.rejections.length === expected.rejections &&
+    stored.variations.length === expected.variations &&
+    hasPendingVariation(stored) === expected.variationPending
   );
 }
 
@@ -126,6 +134,22 @@ function copyGeoFix(location: GeoFix): GeoFix {
   return { ...location, capturedAt: new Date(location.capturedAt) };
 }
 
+/** Variation 深拷贝（#18）：note 复制成新对象，三个时刻都要新的 Date。 */
+function copyVariation(variation: Variation): Variation {
+  return {
+    ...variation,
+    note: { ...variation.note },
+    proposedAt: new Date(variation.proposedAt),
+    // 已响应 / 已退出时才拷贝，pending 时不多出这两个键
+    ...(variation.respondedAt === undefined
+      ? {}
+      : { respondedAt: new Date(variation.respondedAt) }),
+    ...(variation.withdrawnAt === undefined
+      ? {}
+      : { withdrawnAt: new Date(variation.withdrawnAt) }),
+  };
+}
+
 function copyAssignment(assignment: Assignment): Assignment {
   return {
     ...assignment,
@@ -153,7 +177,7 @@ function copyAssignment(assignment: Assignment): Assignment {
               ? {}
               : { location: copyGeoFix(assignment.evidence.location) }),
           },
-    variations: assignment.variations.map((v) => ({ ...v })),
+    variations: assignment.variations.map(copyVariation),
     rejections: assignment.rejections.map((r) => ({
       reason: { ...r.reason },
       photoRefs: [...r.photoRefs],
@@ -368,26 +392,32 @@ export class InMemoryRepository implements Repository {
     return copyAssignment(stored);
   }
 
-  async transitionAssignmentWithEntry(
+  async transitionAssignmentWithEntries(
     next: Assignment,
     expected: AssignmentPrecondition,
-    entry: NewLedgerEntry,
+    entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined> {
     const index = this.assignments.findIndex((a) => a.id === next.id);
     if (index === -1 || !matchesPrecondition(this.assignments[index], expected)) {
       return undefined;
     }
     // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
-    // 抛错（测试用 failNextLedgerAppend 注入）时状态一起回滚，
-    // 两步要么都落、要么都不落。全程同步，没有 await。
+    // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
+    // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
     const previous = this.assignments[index];
     const stored = copyAssignment(next);
-    const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
     this.assignments[index] = stored;
+    const appended: LedgerEntry[] = [];
     try {
-      this.appendLedger(saved);
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
     } catch (error) {
       this.assignments[index] = previous;
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
       throw error;
     }
     return copyAssignment(stored);

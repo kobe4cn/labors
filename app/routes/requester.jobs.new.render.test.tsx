@@ -499,3 +499,99 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).toContain("请输入 4 位数字的邮编");
   });
 });
+
+// #383：所需 Equipment 多选。四个复选框按 EQUIPMENT_IDS 渲染、显示名走
+// common 字典（Worker 设置页之后共用）；400 的勾选值经单独的
+// requiredEquipment 通道回显；确认步骤把勾选值渲染成 hidden 字段。
+describe("/requester/jobs/new 渲染：所需 Equipment（#383）", () => {
+  /** 截取某个 name 的全部 checkbox input 标签，避免 hidden input 干扰。 */
+  function checkboxTags(html: string): string[] {
+    return html.match(
+      /<input[^>]*type="checkbox"[^>]*name="requiredEquipment"[^>]*>/g,
+    ) ?? [];
+  }
+
+  it.each([
+    {
+      label: "en",
+      lang: "en" as Lang,
+      names: ["Car", "Ute", "Van", "Trailer"],
+    },
+    {
+      label: "zh-CN",
+      lang: "zh-CN" as Lang,
+      names: ["轿车", "Ute", "厢式货车", "Trailer"],
+    },
+  ])("$label：四个复选框按 EQUIPMENT_IDS 顺序显示名称，都不勾选", ({ lang, names }) => {
+    const html = renderNewJob(true, lang);
+
+    expect(html).toContain(
+      lang === "en" ? "Required equipment" : "所需设备",
+    );
+    // checkbox 后紧跟显示名（label 文本）；显示名不含正则特殊字符。
+    for (const [id, name] of [
+      ["car", names[0]],
+      ["ute", names[1]],
+      ["van", names[2]],
+      ["trailer", names[3]],
+    ]) {
+      expect(html).toMatch(new RegExp(`value="${id}"[^>]*>\\s*${name}`));
+    }
+    // 没有勾选值时四个复选框都没有 checked。
+    for (const tag of checkboxTags(html)) {
+      expect(tag).not.toContain("checked");
+    }
+  });
+
+  it("400 回填：勾选的 ute / trailer 复选框带 checked，car / van 不带", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: {},
+      requiredEquipment: ["ute", "trailer"],
+    });
+
+    const tags = checkboxTags(html);
+    expect(tags).toHaveLength(4);
+    const byValue = (id: string) =>
+      tags.find((tag) => tag.includes(`value="${id}"`)) ?? "";
+    expect(byValue("ute")).toContain("checked");
+    expect(byValue("trailer")).toContain("checked");
+    expect(byValue("car")).not.toContain("checked");
+    expect(byValue("van")).not.toContain("checked");
+  });
+
+  it("errors.requiredEquipment = equipmentInvalid：fieldset 下显示错误文案", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { requiredEquipment: "equipmentInvalid" },
+      values: {},
+      requiredEquipment: ["ute"],
+    });
+
+    expect(html).toContain(
+      "Choose equipment from the list (car, ute, van or trailer).",
+    );
+  });
+
+  it("确认步骤：勾选值渲染成 hidden 的 requiredEquipment，不再渲染复选框", () => {
+    const html = renderNewJob(true, "en", {
+      review,
+      requiredEquipment: ["ute", "trailer"],
+    });
+
+    const hidden = html.match(
+      /<input[^>]*type="hidden"[^>]*name="requiredEquipment"[^>]*>/g,
+    ) ?? [];
+    expect(hidden).toHaveLength(2);
+    expect(hidden[0]).toContain('value="ute"');
+    expect(hidden[1]).toContain('value="trailer"');
+    expect(checkboxTags(html)).toHaveLength(0);
+  });
+
+  it("确认步骤没带勾选值（旧 actionData）：没有 hidden 的 requiredEquipment 也不崩", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    expect(
+      html.match(/name="requiredEquipment"/g) ?? [],
+    ).toHaveLength(0);
+  });
+});

@@ -202,6 +202,32 @@ test.describe.serial("主链路", () => {
     await expect(plumbingOption).toHaveText("Plumbing");
   });
 
+  // #383：发布页渲染四个 Equipment 复选框。生产构建没有支付网关，UI
+  // 发不了单（发布结果的断言在路由测试），这里看渲染与双语显示名；
+  // 勾选 → 确认 → 返回修改的回显由浏览器验收在开发服务上覆盖。
+  test("发布页：四个 Equipment 复选框按语言显示名称（#383）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    await expect(page.getByText("Required equipment")).toBeVisible();
+    await expect(
+      page.locator('input[name="requiredEquipment"]'),
+    ).toHaveCount(4);
+    for (const name of ["Car", "Ute", "Van", "Trailer"]) {
+      await expect(page.getByLabel(name, { exact: true })).toBeVisible();
+    }
+
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await expect(page.getByText("所需设备")).toBeVisible();
+    for (const name of ["轿车", "厢式货车", "Trailer"]) {
+      await expect(page.getByLabel(name, { exact: true })).toBeVisible();
+    }
+
+    // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(page.getByLabel("Car", { exact: true })).toBeVisible();
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
@@ -998,6 +1024,45 @@ test.describe.serial("主链路", () => {
       page.getByText("All done, photos attached."),
     ).toBeVisible();
     await expect(page.getByText("Location not provided").first()).toBeVisible();
+
+    // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
+    // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
+    const beforeSection = page
+      .getByRole("heading", { name: "Before start" })
+      .locator("xpath=ancestor::section[1]");
+    const afterSection = page
+      .getByRole("heading", { name: "After completion" })
+      .locator("xpath=ancestor::section[1]");
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    try {
+      await expect(beforeSection).toBeVisible();
+      await expect(afterSection).toBeVisible();
+      const wideBefore = await beforeSection.boundingBox();
+      const wideAfter = await afterSection.boundingBox();
+      expect(wideBefore).not.toBeNull();
+      expect(wideAfter).not.toBeNull();
+      expect(wideBefore!.x).toBeLessThan(wideAfter!.x);
+      expect(wideAfter!.y).toBeCloseTo(wideBefore!.y, 0);
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(
+        page.getByRole("heading", { name: "Before start" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "After completion" }),
+      ).toBeVisible();
+      const narrowBefore = await beforeSection.boundingBox();
+      const narrowAfter = await afterSection.boundingBox();
+      expect(narrowBefore).not.toBeNull();
+      expect(narrowAfter).not.toBeNull();
+      expect(narrowAfter!.y).toBeGreaterThan(narrowBefore!.y);
+    } finally {
+      // 用完改回原视口，免得影响后面的步骤和用例。
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
 
     // 二次确认弹窗写明将向 Worker 支付的金额：第一张 Job 价格
     // NZ$120.00、无 Variation（ADR 0004：不扣 Retention、不与 Service Fee

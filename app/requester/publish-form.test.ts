@@ -44,11 +44,14 @@ describe("parsePublishForm：合法输入", () => {
     const result = parsePublishForm(validForm());
     expect(result).toEqual({
       ok: true,
+      // 一项 Equipment 都没勾（#383）：input 与结果层都是空数组。
+      requiredEquipment: [],
       input: {
         title: "Garden tidy-up",
         description: "Mow the lawn and trim the edges.",
         price: 15000,
         categoryId: "plumbing",
+        requiredEquipment: [],
         address: {
           street: "1 Main St",
           suburb: "Ōtāhuhu",
@@ -979,4 +982,158 @@ describe("parsePublishForm：地址四个字段（#382）", () => {
       expect(result.values.addressPostcode).toBe(postcode);
     }
   });
+});
+
+// #383：requiredEquipment 多选。值走 form.getAll 另一条通道（不进
+// values），每项都必须是 EQUIPMENT_IDS 里的已知 id 且不重复——Core 的
+// normalizeRequiredEquipment 遇到重复只会去重，验收要求的 400 只能在
+// 表单层给；一项都不勾（FormData 里没有这个键）是合法输入，得到 []。
+describe("parsePublishForm：requiredEquipment 多选（#383）", () => {
+  it("勾 ute 和 trailer：input.requiredEquipment 值和顺序都对", () => {
+    const form = validForm();
+    form.append("requiredEquipment", "ute");
+    form.append("requiredEquipment", "trailer");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.requiredEquipment).toEqual(["ute", "trailer"]);
+      // 结果层带回同一份勾选值（ok 和失败都带），方便调用方回填。
+      expect(result.requiredEquipment).toEqual(["ute", "trailer"]);
+    }
+  });
+
+  it("一项都不勾：input.requiredEquipment 是 []（[] 传给 Core 会省略这个键）", () => {
+    const result = parsePublishForm(validForm());
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.requiredEquipment).toEqual([]);
+    }
+  });
+
+  it.each([
+    { label: "未知值 helicopter", value: "helicopter" },
+    { label: "大写近形 CAR", value: "CAR" },
+    { label: "带尾随空格的 \"ute \"", value: "ute " },
+  ])("$label：errors.requiredEquipment = equipmentInvalid，勾选值带回", ({ value }) => {
+    const form = validForm();
+    form.append("requiredEquipment", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+      expect(result.requiredEquipment).toEqual([value]);
+    }
+  });
+
+  it("未知值夹在两个合法值中间：不短路，照样 equipmentInvalid", () => {
+    const form = validForm();
+    form.append("requiredEquipment", "ute");
+    form.append("requiredEquipment", "helicopter");
+    form.append("requiredEquipment", "van");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+    }
+  });
+
+  it.each([
+    { label: "同一项提交两次（ute, ute）", values: ["ute", "ute"] },
+    { label: "合法值重复（car, ute, car）", values: ["car", "ute", "car"] },
+  ])("$label：重复值 → equipmentInvalid（Core 只去重不拒绝，400 只在这层给）", ({ values }) => {
+    const form = validForm();
+    for (const value of values) {
+      form.append("requiredEquipment", value);
+    }
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+      expect(result.requiredEquipment).toEqual(values);
+    }
+  });
+
+  it("File（非字符串条目）：equipmentInvalid，结果层不含 File", () => {
+    const form = validForm();
+    form.append("requiredEquipment", "ute");
+    form.append("requiredEquipment", new File(["x"], "oops.txt"));
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+      // 回填通道只收字符串条目（File 复选不了任何框）。
+      expect(result.requiredEquipment).toEqual(["ute"]);
+    }
+  });
+
+  // 字符串类恶意输入：Equipment id 是白名单值，任何别的字符串（控制
+  // 字符、斜杠 / 反斜杠、协议 / @、近形字符、空串 / 超长）都是未知值，
+  // 一律 equipmentInvalid。每个类别一个 it.each（共用用例集的约定）。
+  it.each(controlChars)(
+    "requiredEquipment 是控制字符（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  it.each(slashBackslash)(
+    "requiredEquipment 是斜杠 / 反斜杠（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "requiredEquipment 是协议 / @ 形态（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "requiredEquipment 是非 ASCII 近形字符（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "requiredEquipment 是空串 / 超长串（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  it.each(fullWidthDigits)(
+    "requiredEquipment 是全角数字（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  // 单独代理字符进 FormData 时会被换成 U+FFFD，回填值不再等于原串，
+  // 这一类只断言错误码。
+  it.each(invisibleAndBidi)(
+    "requiredEquipment 是不可见 / 双向控制字符（$label）→ equipmentInvalid",
+    ({ value }) => {
+      const form = validForm();
+      form.append("requiredEquipment", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+      }
+    },
+  );
+
+  function expectEquipmentInvalid(value: string) {
+    const form = validForm();
+    form.append("requiredEquipment", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+      expect(result.requiredEquipment).toEqual([value]);
+    }
+  }
 });

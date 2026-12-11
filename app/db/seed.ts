@@ -1,9 +1,13 @@
 // 种子数据（#74 建，#91 收口，#114 走统一号码规范化）：建浏览器验收用的
-// 测试账号，幂等（按 id 跳过已存在的）。手机号与浏览器验收一节一致；
-// operator 只能在这里建，/login 的 verifyCode 会拒绝自助注册成 operator
-// （#7 的决定）。只依赖 Repository 接口（ADR 0005），连库与收尾由 CLI
-// （seed-cli.ts）负责，本模块不在顶层连库——测试一 import 就会写库。
+// 测试账号，幂等（按 id 跳过已存在的）；Worker 账号附带资料（#387），
+// 否则命令层按可见性过滤后种子 Worker 看不到任何 Job。手机号与浏览器
+// 验收一节一致；operator 只能在这里建，/login 的 verifyCode 会拒绝自助
+// 注册成 operator（#7 的决定）。只依赖 Repository 接口（ADR 0005），连库
+// 与收尾由 CLI（seed-cli.ts）负责，本模块不在顶层连库——测试一 import
+// 就会写库。
 import { normalizePhone } from "../auth/otp";
+import { PRESET_CATEGORIES } from "../core/category";
+import { EQUIPMENT_IDS } from "../core/equipment";
 import type { OperatorPermission, Repository, UserRole } from "../core/ports";
 
 import { isProduction } from "../env.server";
@@ -61,16 +65,31 @@ export async function seed(
     // 必须按 id 判断：Postgres 版 createUser 遇到 id 重复抛的是原始数据库错误。
     if (await repo.getUser(account.id)) {
       console.log(`已存在，跳过：${account.id}`);
-      continue;
+    } else {
+      await repo.createUser({
+        id: account.id,
+        phone: account.phone,
+        role: account.role,
+        ...(account.operatorPermission === undefined
+          ? {}
+          : { operatorPermission: account.operatorPermission }),
+      });
+      console.log(`已创建：${account.id}`);
     }
-    await repo.createUser({
-      id: account.id,
-      phone: account.phone,
-      role: account.role,
-      ...(account.operatorPermission === undefined
-        ? {}
-        : { operatorPermission: account.operatorPermission }),
-    });
-    console.log(`已创建：${account.id}`);
+    // Worker 附带资料（#387，与 smoke / e2e 同形）：全部 Category、全部
+    // Equipment、常驻 Ōtāhuhu / Auckland、半径 50km——命令层按可见性
+    // 过滤后种子 Worker 才能看到（演示用的）Job。放在「已存在，跳过」
+    // 之后执行（worker_profiles 有指向 users 的外键，账号得先在），
+    // saveWorkerProfile 是覆盖写、幂等，老开发库重跑 seed 也能补上资料。
+    if (account.role === "worker") {
+      await repo.saveWorkerProfile({
+        userId: account.id,
+        homeSuburb: "Ōtāhuhu",
+        homeCity: "Auckland",
+        radiusKm: 50,
+        categoryIds: PRESET_CATEGORIES.map((category) => category.id),
+        equipment: [...EQUIPMENT_IDS],
+      });
+    }
   }
 }

@@ -41,6 +41,8 @@ const EVIDENCE_FIX = {
   capturedAt: new Date(NOW.getTime() + 90_000),
 };
 
+/** 带一条 pending Variation 的单（#18）：说明是当事人之间的用户
+ *  内容，非当事人视角整体不可见（置空，同 rejections）。 */
 function assignmentWithLocations(): Assignment {
   return {
     id: "assignment-1",
@@ -59,7 +61,14 @@ function assignmentWithLocations(): Assignment {
       submittedAt: NOW,
       location: EVIDENCE_FIX,
     },
-    variations: [],
+    variations: [
+      {
+        amount: 2_500,
+        status: "pending",
+        note: { text: "Stairs involved, needs a second mover", lang: "en" },
+        proposedAt: new Date(NOW.getTime() + 60_000),
+      },
+    ],
     rejections: [],
   };
 }

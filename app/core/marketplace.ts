@@ -25,6 +25,8 @@ import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import type {
   Assignment,
+  AssignmentPrecondition,
+  AssignmentStatus,
   CategorySnapshot,
   Clock,
   Job,
@@ -38,7 +40,9 @@ import type {
   SmsSender,
   TimeWindow,
   Translator,
+  WorkerProfile,
 } from "./ports";
+import { hasPendingVariation, validateVariationInput } from "./variation";
 
 /**
  * Marketplace Core：纯 TypeScript，不 import react / react-router。
@@ -208,6 +212,11 @@ export interface Marketplace {
   /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
   publishJob(input: PublishJobInput): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
+  /**
+   * Worker 资料（#378）：可见性过滤的输入（#387 在命令层用，
+   * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
+   */
+  getWorkerProfile(workerId: string): Promise<WorkerProfile | undefined>;
   /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
   listOpenJobs(): Promise<Job[]>;
   /** Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。 */
@@ -251,9 +260,24 @@ export interface Marketplace {
     },
   ): Promise<Assignment>;
   /**
+   * 该 Assignment 的 Worker 在 Check-in 之后提出 Variation（#18，
+   * GLOSSARY：Variation）：追加金额（正整数分，不超过单张 Job 价格
+   * 上限）与说明，追加为 variations 里最后一条 pending。金额与说明在
+   * 写库前经 validateVariationInput 校验，不合规不写入。有待批准的
+   * Variation 期间不能提交完工（见 submitCompletionEvidence）；审批
+   * （批准 / 拒绝）在后续票。
+   */
+  proposeVariation(
+    workerId: string,
+    assignmentId: string,
+    input: { amount: Cents; note: LocalizedText },
+  ): Promise<Assignment>;
+  /**
    * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
    * 张数不得少于该 Job 发布时 Category 快照的 minPhotos（默认 2，#405），
    * 不足抛 EvidenceRejectedError("tooFewPhotos")，不上传照片、不推进状态。
+   * 有待批准的 Variation 时拒绝（#18）：追加金额还没定，完工金额无从
+   * 算起。
    */
   submitCompletionEvidence(
     workerId: string,
@@ -302,6 +326,24 @@ export interface Marketplace {
   runPayout(operatorId: string): Promise<Payout>;
   /** 已发生的 Payout 记录（时间、Operator、每位 Worker 的金额）。 */
   listPayouts(): Promise<Payout[]>;
+}
+
+/**
+ * 条件更新的前置条件（#18）：期望状态 + 读到的快照里 rejections /
+ * variations 的条数与「最后一条 Variation 是否 pending」。variations
+ * 的两个条件挡住「同一快照上两次提出互相覆盖」和「读快照后才出现
+ * 待批准项」的并发窗口，见 ports.ts 的 AssignmentPrecondition。
+ */
+function preconditionOf(
+  status: AssignmentStatus,
+  snapshot: Assignment,
+): AssignmentPrecondition {
+  return {
+    status,
+    rejections: snapshot.rejections.length,
+    variations: snapshot.variations.length,
+    variationPending: hasPendingVariation(snapshot),
+  };
 }
 
 /**
@@ -483,7 +525,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
    * 记账、通知 Worker。转移失败（并发下别人先验收完）返回 undefined，
    * 由调用方决定抛错（手动）还是跳过（自动，见 advanceToNow）。
    * 「状态改为 accepted + 记 Acceptance 账」由 Repository 的
-   * transitionAssignmentWithEntry 在同一事务里完成：账本写入失败时
+   * transitionAssignmentWithEntries 在同一事务里完成：账本写入失败时
    * 状态一起回滚，重试从原状态重做，不会留下「已验收但没记账」。
    */
   async function completeAcceptance(
@@ -499,17 +541,19 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     }
     // Secured Amount 全额转入 Worker 应付，不扣 Retention（ADR 0004）；
     // 不调 payments.payout：转账由 Operator 触发 runPayout 汇总完成。
-    const next = await repo.transitionAssignmentWithEntry(
+    const next = await repo.transitionAssignmentWithEntries(
       { ...current, status: "accepted", acceptedAt: now },
-      { status: "evidenceSubmitted", rejections: current.rejections.length },
-      {
-        at: now,
-        from: `SECURED:${current.jobId}`,
-        to: `PAYABLE:${current.workerId}`,
-        amount: workerPayableOnAcceptance(job.price, current.variations),
-        jobId: current.jobId,
-        memo: "Acceptance",
-      },
+      preconditionOf("evidenceSubmitted", current),
+      [
+        {
+          at: now,
+          from: `SECURED:${current.jobId}`,
+          to: `PAYABLE:${current.workerId}`,
+          amount: workerPayableOnAcceptance(job.price, current.variations),
+          jobId: current.jobId,
+          memo: "Acceptance",
+        },
+      ],
     );
     if (next === undefined) {
       return undefined;
@@ -550,7 +594,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       }
       await repo.transitionAssignment(
         { ...current, status: "disputed", disputedAt: now },
-        { status: "rejected", rejections: current.rejections.length },
+        preconditionOf("rejected", current),
       );
     }
   }
@@ -647,7 +691,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       }
       await repo.transitionAssignment(
         { ...current, reminderSentAt: now },
-        { status: "evidenceSubmitted", rejections: current.rejections.length },
+        preconditionOf("evidenceSubmitted", current),
       );
     }
   }
@@ -745,6 +789,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     getJob(id) {
       return repo.getJob(id);
+    },
+
+    getWorkerProfile(workerId) {
+      return repo.getWorkerProfile(workerId);
     },
 
     async listOpenJobs() {
@@ -948,10 +996,64 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           beforePhotoRef,
           ...(location === undefined ? {} : { checkInLocation: location }),
         },
-        { status: "grabbed", rejections: current.rejections.length },
+        preconditionOf("grabbed", current),
       );
       if (next === undefined) {
         throw new Error(`assignment ${assignmentId} is no longer grabbed`);
+      }
+      return next;
+    },
+
+    async proposeVariation(workerId, assignmentId, input) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      // 只有该 Assignment 的 Worker 能提（#18）：报错文案不带输入值
+      if (current.workerId !== workerId) {
+        throw new Error(
+          `assignment ${assignmentId} cannot receive a variation from worker ${workerId}`,
+        );
+      }
+      // 只在 checkedIn 且没有待批准 Variation 时能提：状态不变、不写入
+      if (current.status !== "checkedIn" || hasPendingVariation(current)) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot receive a variation`,
+        );
+      }
+      // 输入在写库前整体校验（纯函数）：不合规不产生任何写入
+      const validated = validateVariationInput(
+        input.amount,
+        (input.note as { text?: unknown } | null | undefined)?.text,
+      );
+      if (!validated.ok) {
+        throw new Error(
+          `variation input for assignment ${assignmentId} is invalid`,
+        );
+      }
+      const now = clock.now();
+      // 不动状态、不记账：追加一条 pending 的 Variation。审批（后续票）
+      // 才会把金额补进 SECURED。条件更新带 variations 条数与 pending
+      // 标志：两次并发提出只有一次成功（见 preconditionOf）。
+      const next = await repo.transitionAssignment(
+        {
+          ...current,
+          variations: [
+            ...current.variations,
+            {
+              amount: validated.amount,
+              status: "pending",
+              note: { text: validated.note, lang: input.note.lang },
+              proposedAt: now,
+            },
+          ],
+        },
+        preconditionOf("checkedIn", current),
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer checkedIn without a pending variation`,
+        );
       }
       return next;
     },
@@ -968,6 +1070,14 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       ) {
         throw new Error(
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
+        );
+      }
+      // 有待批准的 Variation 时不能提交完工（#18 原 AC1）：追加金额还没
+      // 定，完工金额无从算起。拒绝时不产生任何写入（不上传照片、不推进
+      // 状态、不记账）。
+      if (hasPendingVariation(current)) {
+        throw new Error(
+          `assignment ${assignmentId} has a pending variation; completion evidence cannot be submitted until it is responded to`,
         );
       }
       // 完工照片按发布时的 Category 快照检查最少张数（#405，
@@ -997,7 +1107,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
             ...(location === undefined ? {} : { location }),
           },
         },
-        { status: current.status, rejections: current.rejections.length },
+        preconditionOf(current.status, current),
       );
       if (next === undefined) {
         throw new Error(
@@ -1073,7 +1183,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
           },
           now,
         ),
-        { status: "evidenceSubmitted", rejections: latest.rejections.length },
+        preconditionOf("evidenceSubmitted", latest),
       );
       if (next === undefined) {
         throw new Error(
@@ -1098,7 +1208,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
       const next = await repo.transitionAssignment(
         { ...current, status: "disputed", disputedAt: now },
         // rejections 条数一起比：读到的快照若已被重交等推进，旧快照推不动
-        { status: "rejected", rejections: current.rejections.length },
+        preconditionOf("rejected", current),
       );
       if (next === undefined) {
         throw new Error(`assignment ${assignmentId} is no longer rejected`);
