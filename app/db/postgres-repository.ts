@@ -93,6 +93,10 @@ function jobFromRow(row: JobRow): Job {
   if (row.requiredEquipment !== null) {
     job.requiredEquipment = row.requiredEquipment.filter(isEquipmentId);
   }
+  // 过期前 24 小时加价提醒已发送的时间（#392）；没发过不放键。
+  if (row.expiryReminderSentAt !== null) {
+    job.expiryReminderSentAt = row.expiryReminderSentAt;
+  }
   return job;
 }
 
@@ -288,6 +292,7 @@ function jobColumns(job: NewJob | Job) {
     // ?? null 而不是 undefined：.set 遇到 undefined 会跳过该列，
     // updateJob 去掉字段后旧值会留着（#380）。
     requiredEquipment: job.requiredEquipment ?? null,
+    expiryReminderSentAt: job.expiryReminderSentAt ?? null,
   };
 }
 

@@ -34,6 +34,9 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   // Job 要求的 Equipment（#380）：Worker 要在 Grab 前看到要求才能判断
   // 能不能干这单，对所有人公开。
   requiredEquipment: "public",
+  // 过期前 24 小时加价提醒已发送的时间（#392）：平台运营内部数据，
+  // 与查看者无关，不对外。
+  expiryReminderSentAt: "restricted",
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，
