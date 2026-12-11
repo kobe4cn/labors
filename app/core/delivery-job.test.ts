@@ -10,6 +10,7 @@ import {
   controlChars,
   emptyAndLong,
   fullWidthDigits,
+  invisibleAndBidi,
   nonAsciiLookalikes,
   nonStrings,
   slashBackslash,
@@ -202,6 +203,24 @@ describe("normalizeDeliveryFields 的 cargoSize（#474）", () => {
   it.each(nonStrings)("$label：拒绝", ({ value }) =>
     expectRejected(withField("cargoSize", value)),
   );
+
+  // #475 审查意见：货物尺寸是 Grab 前公开展示的自由文本，零宽 / 双向
+  // 控制字符（渲染时不可见或改变方向）与单独代理字符（PG 静默存成
+  // U+FFFD）一律 deliveryFieldInvalid——含开头的 U+FEFF（trim 会当空白
+  // 吃掉，校验必须查 trim 前的原串）。
+  it.each(invisibleAndBidi)("$label：deliveryFieldInvalid", ({ value }) =>
+    expectRejectedWith(withField("cargoSize", value), "cargoSize", "deliveryFieldInvalid"),
+  );
+
+  it.each([
+    { label: "英文尺寸 2 boxes", value: "2 boxes" },
+    { label: "中文尺寸 两箱", value: "两箱" },
+    { label: "混排 2 箱 + 1 pallet", value: "2 箱 + 1 pallet" },
+  ])("$label：照常通过（非 ASCII 合法）", ({ value }) => {
+    expect(normalizeDeliveryFields("delivery", withField("cargoSize", value))).toMatchObject({
+      cargoSize: value,
+    });
+  });
 });
 
 describe("normalizeDeliveryFields 的 dropoff.street（#474）", () => {
