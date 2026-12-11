@@ -19,6 +19,11 @@ export default {
   "worker.jobDetail.warranty": "Warranty",
   "worker.jobDetail.warrantyDaysUnit": "days",
   "worker.jobDetail.noWarranty": "No warranty",
+  // Grab 被平台限制拦下的原因（#483）：不带具体上限数值（t 不支持插值）。
+  "worker.jobDetail.grabRejected.timeWindowOverlap":
+    "You already have a job that overlaps this time window.",
+  "worker.jobDetail.grabRejected.concurrencyLimit":
+    "You've reached your current tier's limit for jobs in progress.",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
   "worker.assignment.backToJobs": "Back to jobs",

@@ -4,7 +4,9 @@
 // 跨站 POST 再 requireRole，不存在的 404；抢走成功 return redirect 到
 // /worker/assignments/<id>；别人先抢（或并发后到）时 Core 抛的是普通
 // Error（app/core/marketplace.ts 的 grab），catch 后重读 Job 判 status：
-// 非 open 返回 409 + taken，不按消息字符串匹配、不冒 500。
+// 非 open 返回 409 + taken，不按消息字符串匹配、不冒 500。#483 起 Grab
+// 限制的拒绝走 isGrabRejectedError 分支：409 + grabRejected 原因码
+//（Time Window 重叠 / Tier 并发上限），页面请求与 .data 请求同价。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // app/routes/requester.jobs.new.test.ts / requester.jobs.$jobId.test.ts）。
 import type { ShouldRevalidateFunctionArgs } from "react-router";
@@ -12,6 +14,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import { controlChars } from "../test/malicious-inputs";
 import {
   catchThrown,
@@ -80,6 +83,29 @@ function actionArgs(
     params: { jobId },
     context: {},
   } as Route.ActionArgs;
+}
+
+/** .data 请求的抢单 action args（#483）：action 同样服务 .data 端点，
+ * URL 带 .data 后缀，Origin / Cookie 与页面请求一致。 */
+function actionDataArgs(jobId: string, cookie: string): Route.ActionArgs {
+  return {
+    request: new Request(`http://x/worker/jobs/${jobId}.data`, {
+      method: "post",
+      headers: { Origin: "http://x", Cookie: cookie },
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 把 newcomer 档的并发上限改成 limit（#482 的 tier_rules 写法）：
+ * resetWorkerRouteState 每个用例都新建 repo，改完不用恢复。 */
+function withNewcomerLimit(limit: number) {
+  return DEFAULT_TIER_RULES.map((rule) =>
+    rule.tier === "newcomer"
+      ? { ...rule, maxConcurrentAssignments: limit }
+      : rule,
+  );
 }
 
 describe("/worker/jobs/:jobId loader：角色门禁", () => {
@@ -430,6 +456,100 @@ describe("/worker/jobs/:jobId action：抢单", () => {
 
     expect(result.init.status).toBe(409);
     expect(result.data.taken).toBe(true);
+  });
+
+  it("Time Window 与进行中工单重叠被拦（#483）：页面请求与 .data 请求都返回 409 和 grabRejected: timeWindowOverlap，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 同 slot 0：第二张的时间窗与第一张完全重叠。
+    const first = await seedOpenJob(workerRouteState.repo!);
+    const second = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      first.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(second.id, { Cookie: cookie }),
+      actionDataArgs(second.id, cookie),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("timeWindowOverlap");
+    }
+    // 拦下时 Job 保持 open、没有第二个 Assignment（#479 的保证）。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === second.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
+  });
+
+  it("达到 Tier 并发上限被拦（#483）：页面请求与 .data 请求都返回 409 和 grabRejected: concurrencyLimit，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const first = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      first.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    // newcomer 上限降到 1（#482）：第二张时间窗不重叠（slot 1）也被拦。
+    await workerRouteState.repo!.saveTierRules(withNewcomerLimit(1));
+    const second = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(second.id, { Cookie: cookie }),
+      actionDataArgs(second.id, cookie),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("concurrencyLimit");
+    }
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === second.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
+  });
+
+  it("grab 抛普通错误且 Job 仍 open：不被吞成 409，原样抛出（#483）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const server = await import("../core/marketplace.server");
+    const original = server.getServerMarketplace;
+    const boom = new Error("boom");
+    const spy = vi
+      .spyOn(server, "getServerMarketplace")
+      .mockImplementation(() => {
+        // commands.grab 调 marketplace.grab（app/auth/commands.ts）：
+        // 换掉 grab 让它抛普通 Error，getJob 等其余命令照常。
+        const marketplace = original();
+        return { ...marketplace, grab: () => Promise.reject(boom) };
+      });
+
+    try {
+      const caught = await catchThrown(() =>
+        detail.action(actionArgs(job.id, { Cookie: cookie })),
+      );
+      // 同一个 Error 冒出，没有被重读分支改写成 taken / grabRejected。
+      expect(caught).toBe(boom);
+    } finally {
+      spy.mockRestore();
+    }
+    // 失败路径没有副作用：Job 仍 open、没有新 Assignment。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
   });
 
   it("并发抢单（Promise.all 两个 action）：一个 302、一个 409，都不是 500，只产生一个 Assignment", async () => {
