@@ -156,6 +156,7 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
   if (row.checkedInAt !== null) assignment.checkedInAt = row.checkedInAt;
   if (row.beforePhotoRef !== null) assignment.beforePhotoRef = row.beforePhotoRef;
+  if (row.beforePhotoRefs !== null) assignment.beforePhotoRefs = row.beforePhotoRefs;
   if (row.evidence !== null) assignment.evidence = evidenceFromJson(row.evidence);
   // 定位四列全非 NULL 才算「已提供」（#165）：判断用 !== null，不能用
   // 真值判断——accuracyM 合法值有 0（米）。
@@ -608,6 +609,8 @@ export class PostgresRepository implements Repository {
         grabbedAt: next.grabbedAt,
         checkedInAt: next.checkedInAt ?? null,
         beforePhotoRef: next.beforePhotoRef ?? null,
+        // #20：新数组列可空，整体覆盖语义——不带时置回 NULL。
+        beforePhotoRefs: next.beforePhotoRefs ?? null,
         // 定位按 #40 决定 2-A 存独立可空列（#166 落库），不进 evidence
         // jsonb。Rework 重交不带定位时写 NULL，抹掉上一份的定位。
         checkInLat: next.checkInLocation?.lat ?? null,

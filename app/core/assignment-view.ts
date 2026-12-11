@@ -25,8 +25,8 @@ export function canViewAssignment(
 
 /**
  * 返回按查看者裁剪过隐私数据的 Assignment。可见时原样返回同一个
- * 对象；不可见时返回删掉 beforePhotoRef、checkInLocation、evidence
- * 三个键、rejections 置空的副本，其余字段不变。
+ * 对象；不可见时返回删掉 beforePhotoRef、beforePhotoRefs、
+ * checkInLocation、evidence 四个键、rejections 置空的副本，其余字段不变。
  */
 export function assignmentViewFor(
   viewer: User,
@@ -37,6 +37,7 @@ export function assignmentViewFor(
   }
   const {
     beforePhotoRef: _beforePhotoRef,
+    beforePhotoRefs: _beforePhotoRefs,
     checkInLocation: _checkInLocation,
     evidence: _evidence,
     ...rest

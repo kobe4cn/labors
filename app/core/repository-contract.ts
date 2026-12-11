@@ -486,6 +486,49 @@ export function repositoryContract(
       ).toBeUndefined();
     });
 
+    it("transitionAssignment 存取 beforePhotoRefs：有值时原样读回；没有时返回对象不带这个键", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const checkedIn: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:05:00.000Z"),
+        beforePhotoRefs: ["photo-before-2", "photo-before-3"],
+      };
+      expect(
+        await repo.transitionAssignment(checkedIn, {
+          status: "grabbed",
+          rejections: 0,
+        }),
+      ).toEqual(checkedIn);
+      expect(await repo.getAssignment(claimed.id)).toEqual(checkedIn);
+      // 存进去后改调用方的数组，读回不受影响（数组要拷贝，不能共享引用）。
+      checkedIn.beforePhotoRefs!.push("photo-mutated");
+      expect(await repo.getAssignment(claimed.id)).toEqual({
+        ...checkedIn,
+        beforePhotoRefs: ["photo-before-2", "photo-before-3"],
+      });
+
+      // 整体覆盖：再推一版不带 beforePhotoRefs（只有旧单值），新列被置回
+      // NULL，读回没有这个键（#20 决定 3-B：不改写旧列、NULL 不放键）。
+      const legacy: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:06:00.000Z"),
+        beforePhotoRef: "photo-before-1",
+      };
+      expect(
+        await repo.transitionAssignment(legacy, {
+          status: "checkedIn",
+          rejections: 0,
+        }),
+      ).toEqual(legacy);
+      const readBack = await repo.getAssignment(claimed.id);
+      expect(readBack).toEqual(legacy);
+      expect(readBack).not.toHaveProperty("beforePhotoRefs");
+    });
+
     it("transitionAssignment 推进到 evidenceSubmitted / accepted 后，证据与时间完整读回", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");

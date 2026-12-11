@@ -1,7 +1,7 @@
 // 按查看者裁剪 Assignment 隐私数据（#167、#236；#40 决定 2-A、#49 决定
 // B1）：纯函数表驱动，覆盖五种查看者。被裁剪 = 剔除 beforePhotoRef、
-// checkInLocation、evidence 三个键（不是赋 undefined），rejections 置空，
-// 其余字段不变；可见时原样返回同一个对象。
+// beforePhotoRefs、checkInLocation、evidence 四个键（不是赋 undefined），
+// rejections 置空，其余字段不变；可见时原样返回同一个对象。
 import { describe, expect, it } from "vitest";
 
 import type { Assignment, User, UserRole } from "./ports";
@@ -51,6 +51,7 @@ function assignmentWithLocations(): Assignment {
     grabbedAt: NOW,
     checkedInAt: NOW,
     beforePhotoRef: "before-photo-ref",
+    beforePhotoRefs: ["before-photo-2"],
     checkInLocation: CHECK_IN_FIX,
     evidence: {
       photoRefs: ["after-photo-ref"],
@@ -112,11 +113,13 @@ describe("assignmentViewFor", () => {
         // 可见时原样返回同一个对象。
         expect(view, viewerLabel).toBe(assignment);
         expect(view.beforePhotoRef, viewerLabel).toBe("before-photo-ref");
+        expect(view.beforePhotoRefs, viewerLabel).toEqual(["before-photo-2"]);
         expect(view.checkInLocation, viewerLabel).toEqual(CHECK_IN_FIX);
         expect(view.evidence?.location, viewerLabel).toEqual(EVIDENCE_FIX);
       } else {
         // 安全检查：拿掉裁剪这几条就红（删键，不是赋 undefined）。
         expect(view, viewerLabel).not.toHaveProperty("beforePhotoRef");
+        expect(view, viewerLabel).not.toHaveProperty("beforePhotoRefs");
         expect(view, viewerLabel).not.toHaveProperty("checkInLocation");
         expect(view, viewerLabel).not.toHaveProperty("evidence");
         // 其余字段不变；打回记录对非当事人置空。
