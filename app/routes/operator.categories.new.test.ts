@@ -18,7 +18,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
@@ -129,7 +128,6 @@ function marketplaceFor(repo: InMemoryRepository) {
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
-    translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [],

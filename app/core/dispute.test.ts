@@ -6,7 +6,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
@@ -338,7 +337,6 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       repo,
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     });

@@ -5,7 +5,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
@@ -70,7 +69,6 @@ function setup() {
     repo,
     payments: new FakePaymentGateway(),
     notifier,
-    translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
   });

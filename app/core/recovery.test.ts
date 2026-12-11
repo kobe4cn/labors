@@ -5,7 +5,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
@@ -117,7 +116,6 @@ async function setup() {
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
-    translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     // 只注入被测规则：滞留判定不依赖其他 dueRules

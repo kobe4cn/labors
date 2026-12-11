@@ -4,7 +4,6 @@ import { Pool } from "pg";
 import {
   FakeNotifier,
   FakePaymentGateway,
-  FakeTranslator,
 } from "../../../../app/core/fakes.ts";
 import { createMarketplace } from "../../../../app/core/marketplace";
 import { PostgresRepository } from "../../../../app/db/postgres-repository";
@@ -31,7 +30,6 @@ const marketplace = createMarketplace({
   repo,
   payments,
   notifier,
-  translator: new FakeTranslator(),
   photos: new DiskPhotoStore(photoDir),
   serviceFeePolicy,
 });
