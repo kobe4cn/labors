@@ -1,21 +1,33 @@
-// /operator/payouts 的 loader 契约（#374）：财务门禁（ADR 0006——未登录
-// 302 到登录页，Worker / Requester / general Operator / 未设权限的 Operator
-// 403，页面与 .data 请求都挡）与统计卡 / 历史表格数据（展示串在服务端拼
-// 好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）。
+// /operator/payouts 的 loader / action 契约（#374 + #375）：财务门禁
+//（ADR 0006——未登录 302 到登录页，Worker / Requester / general Operator /
+// 未设权限的 Operator 403，页面与 .data 请求都挡）与统计卡 / 历史表格数据
+//（展示串在服务端拼好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）；
+// #375 的执行打款 action：拒绝路径一律不写库（withoutWrite 回归网）、
+// 网关可用性由 state.production 驱动（真实实现是 !isProduction()，fake
+// 网关不许进生产）。
 // repository.server / marketplace.server 换成内存 fake（写法同
 // app/test/worker-routes.ts，本文件单独持有 state）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.payouts";
 import type { Marketplace } from "../core/marketplace";
-import { FakeClock, InMemoryRepository } from "../core/fakes";
+import {
+  FakeClock,
+  FakePaymentGateway,
+  InMemoryRepository,
+} from "../core/fakes";
 import { PRESET_CATEGORIES } from "../core/category";
+import { pendingPayables } from "../core/payout-summary";
 import { formatDateTime } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
+  // 网关提到共享 state：网关中途失败的用例用 spy 注入 reject。
+  gateway: undefined as FakePaymentGateway | undefined,
+  // 网关可用性由 state 驱动：loader / action 的网关分支用例切换它。
+  production: false,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -41,12 +53,14 @@ vi.mock("../core/marketplace.server", async () => {
       createMarketplace({
         clock: (state.clock ??= new FakeClock(new Date())),
         repo: (state.repo ??= new InMemoryRepository()),
-        payments: new FakePaymentGateway(),
+        payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
         translator: new FakeTranslator(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),
+    // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
+    isPaymentGatewayAvailable: () => !state.production,
   };
 });
 
@@ -74,7 +88,25 @@ function payoutsLoaderArgs(
   } as Route.LoaderArgs;
 }
 
-/** 把 loader 抛出的重定向 / 403 捕下来。 */
+/** action 的请求参数：POST，Origin 默认同站；noOrigin 供「只带外站
+ *  Referer」的用例去掉它（headers 展开只能覆盖不能删除）。 */
+function actionArgs(
+  headers: Record<string, string> = {},
+  options: { url?: string; noOrigin?: boolean } = {},
+): Route.ActionArgs {
+  const base: Record<string, string> = options.noOrigin
+    ? {}
+    : { Origin: "http://x" };
+  return {
+    request: new Request(options.url ?? "http://x/operator/payouts", {
+      method: "post",
+      headers: { ...base, ...headers },
+    }),
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 把 loader / action 抛出的重定向 / 403 捕下来。 */
 async function catchThrown(fn: () => Promise<unknown>) {
   let caught: unknown;
   try {
@@ -83,6 +115,30 @@ async function catchThrown(fn: () => Promise<unknown>) {
     caught = error;
   }
   return caught;
+}
+
+/** 拒绝路径的写库回归网：跑完一次调用，payouts 与 ledger 都没写
+ *  （防回归成先写库后判权限 / 先转账后拒绝）。 */
+async function withoutWrite(fn: () => Promise<unknown>) {
+  const payouts = await state.repo!.listPayouts();
+  const ledger = await state.repo!.listLedgerEntries();
+  await fn();
+  expect(await state.repo!.listPayouts()).toEqual(payouts);
+  expect(await state.repo!.listLedgerEntries()).toEqual(ledger);
+}
+
+const PAGE_URL = "http://x/operator/payouts";
+const DATA_URL = "http://x/operator/payouts.data";
+
+/** 建一个非 Operator 账号并登录，返回 Cookie。 */
+async function createUserAndLogin(
+  id: string,
+  phone: string,
+  role: "worker" | "requester",
+): Promise<string> {
+  await state.repo!.createUser({ id, phone, role });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
 }
 
 /** 建一个 Operator 账号（权限按入参，undefined = 不设权限列）。 */
@@ -104,6 +160,8 @@ async function createOperator(
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = new FakeClock(NOW);
+  state.gateway = new FakePaymentGateway();
+  state.production = false;
   const generalRepair = PRESET_CATEGORIES.find(
     (category) => category.id === "general-repair",
   );
@@ -255,38 +313,56 @@ describe("/operator/payouts loader：财务门禁", () => {
     expect(data.workerCount).toBe(0);
     expect(data.total).toBe(0);
     expect(data.rows).toEqual([]);
+    // 开发（fake 网关）：按钮可见。
+    expect(data.paymentsAvailable).toBe(true);
+  });
+
+  it("生产环境：paymentsAvailable 为 false（按钮不渲染，#235 决定 A1）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    state.production = true;
+
+    const data = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+
+    expect(data.paymentsAvailable).toBe(false);
   });
 });
 
-describe("/operator/payouts loader：统计卡与历史表格", () => {
-  /** 在共享的 fake marketplace 上把一单从发布推进到 Acceptance。 */
-  async function acceptedJob(
-    marketplace: Marketplace,
-    workerId = "w1",
-    price = 10_000,
-  ) {
-    const job = await marketplace.publishJob({
-      requesterId: "r1",
-      title: "Move a fridge",
-      description: { text: "Fridge move", lang: "en" },
-      price,
-      categoryId: ZERO_FEE_CATEGORY_ID,
-      timeWindow: {
-        start: new Date("2026-12-09T08:00:00.000Z"),
-        end: new Date("2026-12-09T12:00:00.000Z"),
-      },
-    });
-    const assignment = await marketplace.grab(workerId, job.id);
-    await marketplace.checkIn(workerId, assignment.id, {
-      beforePhoto: "before-photo-bytes",
-    });
-    await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
-      note: { text: "Fridge moved.", lang: "en" },
-    });
-    await marketplace.accept("r1", assignment.id);
-  }
+/** 在共享的 fake marketplace 上把一单从发布推进到 Acceptance。 */
+async function acceptedJob(
+  marketplace: Marketplace,
+  workerId = "w1",
+  price = 10_000,
+) {
+  const job = await marketplace.publishJob({
+    requesterId: "r1",
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price,
+    categoryId: ZERO_FEE_CATEGORY_ID,
+    timeWindow: {
+      start: new Date("2026-12-09T08:00:00.000Z"),
+      end: new Date("2026-12-09T12:00:00.000Z"),
+    },
+  });
+  const assignment = await marketplace.grab(workerId, job.id);
+  await marketplace.checkIn(workerId, assignment.id, {
+    beforePhoto: "before-photo-bytes",
+  });
+  await marketplace.submitCompletionEvidence(workerId, assignment.id, {
+    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    note: { text: "Fridge moved.", lang: "en" },
+  });
+  await marketplace.accept("r1", assignment.id);
+}
 
+describe("/operator/payouts loader：统计卡与历史表格", () => {
   it("推进一单到验收：待打款总额与 Worker 数等于 PAYABLE 正余额合计与个数；无 Payout 时上次打款为占位、rows 为空", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     const cookie = await createOperator(
@@ -304,8 +380,52 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
 
     expect(data.total).toBe(15_500);
     expect(data.workerCount).toBe(2);
+    // 没有 Recovery：实付 = 应付
+    expect(data.recoveredTotal).toBe(0);
+    expect(data.payoutTotal).toBe(15_500);
     expect(data.lastPayoutAt).toBe("—");
     expect(data.rows).toEqual([]);
+  });
+
+  it("有 Recovery：弹窗的实付总额与 Worker 数 = 随后 action 写出的批次合计与行数（#375 人工决定 2）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    await acceptedJob(getServerMarketplace(), "w2", 5_500);
+    // w1 欠 8_000 Recovery：扣 min(8_000, floor(10_000 / 2)) = 5_000
+    await state.repo!.appendLedgerEntry({
+      at: NOW,
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      memo: "Recovery (test fixture)",
+    });
+
+    const before = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    // 统计卡仍是应付总额；弹窗另列扣回与实付
+    expect(before.total).toBe(15_500);
+    expect(before.recoveredTotal).toBe(5_000);
+    expect(before.payoutTotal).toBe(10_500);
+    expect(before.workerCount).toBe(2);
+
+    await operatorPayouts.action(actionArgs({ Cookie: cookie }));
+
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.lines).toHaveLength(before.workerCount);
+    expect(
+      payouts[0]!.lines.reduce((sum, line) => sum + line.amount, 0),
+    ).toBe(before.payoutTotal);
+    const after = await operatorPayouts.loader(
+      payoutsLoaderArgs({ Cookie: cookie }),
+    );
+    expect(after.rows[0]!.total).toBe(before.payoutTotal);
   });
 
   it("zh-CN：上次打款占位随语言（仍为「—」）", async () => {
@@ -374,5 +494,341 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
       workerCount: 2,
       total: 11_150,
     });
+  });
+});
+
+describe("/operator/payouts action：执行打款的门禁（#375）", () => {
+  // 拒绝路径都先落一笔待打款余额（w1 / NZ$100.00）：任何「先写库后拒绝」
+  // 的回归都会被 withoutWrite 抓住。
+  it("未登录：302 到 /login?redirectTo=%2Foperator%2Fpayouts，不写库", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() => operatorPayouts.action(actionArgs()));
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(
+        "/login?redirectTo=%2Foperator%2Fpayouts",
+      );
+    });
+  });
+
+  it("Worker 登录：403，不写库", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  it("Requester 登录：403，不写库", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  it("general Operator：403，不写库（Payout 只归财务，ADR 0006）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  it("未设权限的 Operator：同样 403，不写库（按最小权限处理）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator("operator-none", "+64219941099");
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  // 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
+  // 不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏数据）。
+  // requireOperator 必须严格比较 "finance"，大小写 / 空白 / 其他值都按 general。
+  it.each(
+    [
+      ["\"Finance\"（大小写不对）", "Finance"],
+      ["\" finance \"（带空白）", " finance "],
+      ["\"admin\"（非法值）", "admin"],
+      ["null（空值）", null],
+    ].flatMap(([label, permission]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, permission] as const),
+    ),
+  )("权限列为 %s 的 Operator 请求 %s：403，不写库", async (_label, url, permission) => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator("operator-dirty", "+64219941098");
+    const repo = state.repo!;
+    const getUser = repo.getUser.bind(repo);
+    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+      const user = await getUser(id);
+      return user === undefined
+        ? user
+        : { ...user, operatorPermission: permission as never };
+    });
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie }, { url })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 action，门禁不能只挡页面：
+  // 每种拒绝身份都用 .data URL 再跑一遍（脏值见上面的 it.each）。
+  it("未登录用 .data 请求：302 到登录页，不写库", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({}, { url: DATA_URL })),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+    });
+  });
+
+  it.each([
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    [
+      "general Operator",
+      () => createOperator("operator-2", "+64210000005", "general"),
+    ],
+    ["未设权限的 Operator", () => createOperator("operator-none", "+64219941099")],
+  ])("%s 用 .data 请求：403，不写库", async (_label, login) => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(actionArgs({ Cookie: cookie }, { url: DATA_URL })),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，不写库", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    await withoutWrite(async () => {
+      // 403 是 throw 给 ErrorBoundary 的（组件渲染 403 页），不是 return。
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(
+          actionArgs({ Cookie: cookie, Origin: "https://evil.example" }),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("只带外站 Referer（无 Origin）的 POST：同样抛出 403，不写库（#226）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(
+          actionArgs(
+            { Cookie: cookie, Referer: "https://evil.example/x" },
+            { noOrigin: true },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  it("生产环境（网关不可用）：503 paymentsUnavailable，不写库（#235 决定 A1）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    await acceptedJob(getServerMarketplace());
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    state.production = true;
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(503);
+      expect(result.data.error).toBe("paymentsUnavailable");
+    });
+  });
+
+  it("没有待打款余额：409 nothingToPay，不写库（core 在打款锁内判空，不写批次）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(409);
+      expect(result.data.error).toBe("nothingToPay");
+    });
+    // 409 挡的是空批次：payouts 仍然一行都没有。
+    expect(await state.repo!.listPayouts()).toEqual([]);
+  });
+
+  it("网关中途失败：502 payoutFailed，不吞错（已记账目不回滚，决定 3A）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    // fake 网关没有失败注入（票面 Watch out）：用 spy 让 payout reject，
+    // 不改 fake 本身。
+    const spy = vi.spyOn(state.gateway!, "payout").mockRejectedValue(
+      new Error("gateway down"),
+    );
+    const errors: unknown[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args) => {
+      errors.push(args);
+    });
+
+    try {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(502);
+      expect(result.data.error).toBe("payoutFailed");
+      // 不吞错：失败细节进了日志（供排查），页面只拿到错误码。
+      expect(errors).toHaveLength(1);
+      // 网关失败发生在 savePayout 之前：没有 payouts 行。
+      expect(await state.repo!.listPayouts()).toEqual([]);
+    } finally {
+      spy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("并发两次 POST：一次 200、一次 409 nothingToPay，payouts 只多 1 行（#375 阻断项）", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+
+    const results = (await Promise.all([
+      operatorPayouts.action(actionArgs({ Cookie: cookie })),
+      operatorPayouts.action(actionArgs({ Cookie: cookie })),
+    ])) as Array<{ data: { error?: string } | null; init?: ResponseInit }>;
+
+    const statuses = results.map((r) => r.init?.status ?? 200).sort();
+    expect(statuses).toEqual([200, 409]);
+    expect(
+      results.find((r) => r.init?.status === 409)!.data!.error,
+    ).toBe("nothingToPay");
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.lines.map((l) => l.amount)).toEqual([10_000]);
+    // 只多一条 Payout 账（无 Recovery）
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(
+      ledgerBefore + 1,
+    );
+  });
+
+  it("finance Operator：执行打款成功，payouts 多一行、PAYABLE 清零", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
+    await acceptedJob(getServerMarketplace());
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }),
+    )) as { data: unknown };
+    // 成功不带错误码（组件只在 fetcher.data?.error 时提示）。
+    expect(result.data).toBeNull();
+
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+    expect(payouts[0]!.operatorId).toBe("operator-1");
+    expect(payouts[0]!.lines).toEqual([
+      {
+        workerId: "w1",
+        amount: 10_000,
+        reference: expect.any(String),
+        recovered: 0,
+      },
+    ]);
+    // 打款后 PAYABLE 清零：待打款总额回到 0。
+    expect(
+      pendingPayables(await state.repo!.listLedgerEntries()).total,
+    ).toBe(0);
   });
 });
