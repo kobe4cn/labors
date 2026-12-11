@@ -46,7 +46,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
 } from "../app/core/fakes";
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
@@ -442,7 +441,6 @@ async function checkAddressLeak(port: number): Promise<void> {
       repo,
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
-      translator: new FakeTranslator(),
       photos: new DiskPhotoStore(".data/photos"),
       sms: new FakeSmsSender(),
     });
@@ -482,6 +480,7 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/categories/x",
       "/operator/categories/new",
       "/operator/payouts",
+      "/operator/credential-types",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,

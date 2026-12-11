@@ -44,7 +44,6 @@ vi.mock("../core/marketplace.server", async () => {
     FakeNotifier,
     FakePaymentGateway,
     FakeSmsSender,
-    FakeTranslator,
     InMemoryPhotoStore,
     InMemoryRepository,
   } = await import("../core/fakes");
@@ -55,7 +54,6 @@ vi.mock("../core/marketplace.server", async () => {
         repo: (state.repo ??= new InMemoryRepository()),
         payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
-        translator: new FakeTranslator(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),

@@ -5,7 +5,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
@@ -96,7 +95,6 @@ async function setup() {
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
-    translator: new FakeTranslator(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     // 超时规则注入 advanceToNow（#355 验收 3），生产组装在 #356。

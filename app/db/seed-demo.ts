@@ -2,7 +2,7 @@
 // 在本地有东西可看。和 seed 一样只在开发环境跑，生产环境直接拒绝。
 // 全程走 Marketplace 的真实命令（publishJob → grab → checkIn →
 // submitCompletionEvidence → reject / accept），状态与账本都与真实流程一致，
-// 不直接写表。付款、通知、短信、翻译用 fake，不会产生真实扣款或外发。
+// 不直接写表。付款、通知、短信用 fake，不会产生真实扣款或外发。
 // 依赖 seed 建好的账号（requester-1、worker-1、worker-2），先跑 npm run db:seed。
 import type { EquipmentId } from "../core/equipment";
 import {
@@ -10,7 +10,6 @@ import {
   FakeNotifier,
   FakePaymentGateway,
   FakeSmsSender,
-  FakeTranslator,
 } from "../core/fakes";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Cents } from "../core/money";
@@ -298,7 +297,6 @@ export async function seedDemo(
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
-    translator: new FakeTranslator(),
     photos,
     sms: new FakeSmsSender(),
   });

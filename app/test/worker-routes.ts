@@ -53,7 +53,6 @@ export async function workerRouteMarketplaceModule() {
     FakeNotifier,
     FakePaymentGateway,
     FakeSmsSender,
-    FakeTranslator,
     InMemoryPhotoStore,
     InMemoryRepository,
   } = await import("../core/fakes");
@@ -64,7 +63,6 @@ export async function workerRouteMarketplaceModule() {
         repo: (workerRouteState.repo ??= new InMemoryRepository()),
         payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
-        translator: new FakeTranslator(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),

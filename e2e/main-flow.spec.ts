@@ -1026,6 +1026,107 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #493（Credential 2/11）：Operator（general 即可，ADR 0006 不分权限
+  // 档位）在 /operator/credential-types 维护 Credential 类型——五个预置
+  // 类型按 sortOrder 列出且状态为启用，新增（sortOrder 排最后、建为
+  // 启用），行内停用 / 重新启用（刷新后保持），重复 id 报错并回填原值。
+  //
+  // 数据隔离：e2e 清库不清 credential_types（PRESERVED_TABLES，#492 预置
+  // 只在迁移里），id 带 Date.now 后缀，并以 test- 开头：复用库也是 Vitest
+  // 的测试库，postgres-repository.test.ts 的预置断言按 test- 前缀过滤残留
+  // 行，非 test- 前缀的残留会让它失败。留下的行保持启用，没有别的步骤
+  // 消费这个列表，不需要恢复。排序断言只比五个预置类型的相对顺序，
+  // 不锁绝对行号（复用库里可能有历史残留行）。
+  test("Operator 维护 Credential 类型：预置列表、新增、停用 / 启用、重复 id 报错（#493）", async () => {
+    const suffix = Date.now().toString(36);
+    const typeId = `test-e2e-cred-${suffix}`;
+    const nameEn = `E2E Credential ${suffix}`;
+    const nameZh = `端到端凭证 ${suffix}`;
+    const operator = operatorPage!;
+    // th 只写文字不挂 label，getByLabel 不会命中同名列头，只命中表单输入。
+    const rowById = (id: string) =>
+      operator.getByRole("table").getByRole("row").filter({ hasText: id });
+
+    // 1. 五个预置类型都在（operator 界面语言是 en）、按 sortOrder 相对
+    //    有序、状态启用。
+    await operator.goto("/operator/credential-types");
+    await expect(
+      operator.getByRole("heading", { level: 1, name: "Credential types" }),
+    ).toBeVisible();
+    const presets = [
+      ["electrician", "Licensed Electrician"],
+      ["plumber", "Licensed Plumber"],
+      ["gasfitter", "Licensed Gasfitter"],
+      ["police-vetting", "Police Vetting"],
+      ["public-liability", "Public Liability Insurance"],
+    ] as const;
+    for (const [id, name] of presets) {
+      await expect(
+        rowById(id).filter({ hasText: name }),
+      ).toHaveCount(1);
+    }
+    const idOrder = await operator
+      .getByRole("table")
+      .getByRole("row")
+      .evaluateAll((rows) =>
+        rows.map((row) => row.querySelector("td")?.textContent ?? ""),
+      );
+    const positions = presets.map(([id]) => idOrder.indexOf(id));
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    await expect(
+      rowById("electrician").getByText("Active", { exact: true }),
+    ).toBeVisible();
+
+    // 2. 新增：id 带唯一后缀，两种语言名称都填，提交后新行启用且排最后
+    //    （sortOrder = max + 1）；成功后表单清空（组件停在草稿上的话会
+    //    留着旧 id 引导重复提交）。
+    await operator.getByLabel("Key (id)").fill(typeId);
+    await operator.getByLabel("Name (English)").fill(nameEn);
+    await operator.getByLabel("Name (简体中文)").fill(nameZh);
+    await operator.getByRole("button", { name: "Add type" }).click();
+    const newRow = rowById(typeId);
+    await expect(newRow).toBeVisible();
+    await expect(newRow.getByText("Active", { exact: true })).toBeVisible();
+    await expect(
+      operator.getByRole("table").getByRole("row").last(),
+    ).toContainText(typeId);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (English)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (简体中文)")).toHaveValue("");
+
+    // 3. 停用 → Inactive；刷新后仍是 Inactive（库里的状态）；再启用恢复。
+    await newRow.getByRole("button", { name: "Deactivate" }).click();
+    await expect(newRow.getByText("Inactive", { exact: true })).toBeVisible();
+    await operator.reload();
+    await expect(newRow.getByText("Inactive", { exact: true })).toBeVisible();
+    await newRow.getByRole("button", { name: "Activate" }).click();
+    await expect(newRow.getByText("Active", { exact: true })).toBeVisible();
+
+    // 4. 重复 id：400 报错文案、表单回填原值、列表不多出一行。
+    await operator.getByLabel("Key (id)").fill(typeId);
+    await operator.getByLabel("Name (English)").fill(nameEn);
+    await operator.getByLabel("Name (简体中文)").fill(nameZh);
+    await operator.getByRole("button", { name: "Add type" }).click();
+    await expect(operator.getByText("This id already exists.")).toBeVisible();
+    await expect(operator.getByLabel("Key (id)")).toHaveValue(typeId);
+    await expect(operator.getByLabel("Name (English)")).toHaveValue(nameEn);
+    await expect(newRow).toHaveCount(1);
+
+    // 5. 400 之后表单仍可编辑：把 id 改成新的随机值再提交，输入框能改成
+    //    新值（回填的两个名称保留），提交后新行出现、表单清空。
+    const retryId = `test-e2e-cred-${suffix}-retry`;
+    await operator.getByLabel("Key (id)").fill(retryId);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue(retryId);
+    await expect(operator.getByLabel("Name (English)")).toHaveValue(nameEn);
+    await expect(operator.getByLabel("Name (简体中文)")).toHaveValue(nameZh);
+    await operator.getByRole("button", { name: "Add type" }).click();
+    await expect(rowById(retryId)).toBeVisible();
+    await expect(operator.getByText("This id already exists.")).toHaveCount(0);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (English)")).toHaveValue("");
+    await expect(operator.getByLabel("Name (简体中文)")).toHaveValue("");
+  });
+
   // #395（票面验收 1）：Painting 配上 Price Guide 50–100 后，requester-1 的
   // 发布页选中 Painting、价格输入 30 → 输入框下方实时显示建议区间与偏低
   // 40% 提示；价格改回下限 50 → 偏低提示消失；换到没配区间的 Plumbing →
