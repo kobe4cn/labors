@@ -767,9 +767,13 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     expect(reassigned.closedAt).toEqual(TIMEOUT_DUE);
   });
 
-  it("被指派者不合法：原 Worker、不存在的账号、非 Worker 角色一律 WarrantyRepairWorkerError，状态与返修单不变", async () => {
+  it("被指派者不合法：原 Worker、不存在的账号、非 Worker 角色一律 WarrantyRepairWorkerError，状态、返修单与账本不变", async () => {
     const ctx = await refusedClaim();
     await seedAssignee(ctx);
+    // 原 Worker 是真实存在的 worker 账号（生产里就是这样）：只有这样
+    // 「原 Worker」这条校验才会被走到，而不是被「账号不存在」先挡掉。
+    await ctx.repo.createUser({ id: "w1", phone: "+64211234501", role: "worker" });
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
     // 存在但不是 Worker 角色
     await ctx.repo.createUser({
       id: "r9",
@@ -780,7 +784,7 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
     // 原 Worker（Claim 存的 workerId，正是拒绝返修的那位）
     await expect(
       ctx.claims.assignRepair("operator-1", ctx.raised.id, "w1", FEE),
-    ).rejects.toThrow(WarrantyRepairWorkerError);
+    ).rejects.toThrow(/original worker/);
     // 账号不存在
     await expect(
       ctx.claims.assignRepair("operator-1", ctx.raised.id, "no-such-worker", FEE),
@@ -792,6 +796,7 @@ describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
 
     expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
     expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
   it.each(nonStrings)("被指派者是非字符串：$label 一律 WarrantyRepairWorkerError", async ({ value }) => {

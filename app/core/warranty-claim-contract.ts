@@ -492,6 +492,86 @@ export function warrantyClaimStoreContract(
       ).toBe("reassigned");
     });
 
+    it("平台已出资返修费（GUARANTEE → PAYABLE:*，4b 完成返修时写）计入累计上限：assignRepair 与 transitionWithEntries 都受它约束", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      // 第一张 Claim：模拟 4b 返修完成时平台出资 60.00 给返修 Worker
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      expect(
+        (
+          await store.transitionWithEntries(
+            first.id,
+            ["refused"],
+            { status: "guaranteed" },
+            [
+              {
+                at: RAISED_AT,
+                from: "GUARANTEE",
+                to: "PAYABLE:worker-2",
+                amount: 6_000,
+                jobId: cap.jobId,
+                memo: `Warranty repair ${first.id}`,
+              },
+            ],
+          )
+        )?.status,
+      ).toBe("guaranteed");
+
+      // 第二张：已出资 60.00，再指派 50.00 超上限；Guarantee 退款 50.00 同样超
+      const second = await store.insert(newClaim("assignment-1"));
+      await store.transition(second.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const before = await handle.ledger();
+      await expect(
+        store.assignRepair(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(second.id, cap.jobId, 5_000),
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      await expect(
+        store.transitionWithEntries(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [
+            {
+              at: RAISED_AT,
+              from: "GUARANTEE",
+              to: "REQUESTER:requester-1",
+              amount: 5_000,
+              jobId: cap.jobId,
+              memo: `Guarantee ${second.id}`,
+            },
+          ],
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect((await store.get(second.id))?.status).toBe("refused");
+      expect(await store.getRepairByClaim(second.id)).toBeUndefined();
+      expect(await handle.ledger()).toEqual(before);
+
+      // 剩余额度 40.00 内指派成功
+      expect(
+        (
+          await store.assignRepair(
+            second.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(second.id, cap.jobId, 4_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+    });
+
     it("assignRepair 与 transitionWithEntries 互相占用（#458 AC3）：先指派的返修费计入累计上限，之后 Guarantee 退款超上限抛错、剩余额度内成功", async () => {
       // 第一张 Claim 指派返修占 60.00（不记账）
       const first = await store.insert(newClaim("assignment-1"));
