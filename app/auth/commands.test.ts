@@ -939,7 +939,7 @@ describe("命令门面的角色收口", () => {
   });
 
   it("本单 Worker 在 Acceptance 前用 getJobContact 拿到地址四字段和电话（#508 AC1 对照）", async () => {
-    const { repo, marketplace } = setup();
+    const { repo, marketplace, disputes } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
     // setup() 不往 repo 里写 requester-1 用户（USERS 只是会话对象），
     // 不建用户的话 getJobContactPhone 取不到电话。
@@ -949,7 +949,14 @@ describe("命令门面的角色收口", () => {
       role: "requester",
     });
     const requester = commandsFor(USERS.requester, marketplace);
-    const worker = commandsFor(USERS.worker, marketplace);
+    // #576：getJobContact 必须传 disputes，不传一律 undefined。
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
     const job = await requester.publishJob({
       ...publishInput(),
       address: ADDRESS,
@@ -965,7 +972,7 @@ describe("命令门面的角色收口", () => {
     });
   });
 
-  it("没 Grab 的 Worker（以及别的 Worker）从 getJob、listOpenJobs、getJobContact 都拿不到街道、postcode 和电话（#508 AC1）", async () => {
+  it("commandsFor 没传 disputes：本单 Worker 在 Acceptance 前调 getJobContact 也返回 undefined（#576）；requester / operator 仍是 403", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
     await repo.createUser({
@@ -974,7 +981,43 @@ describe("命令门面的角色收口", () => {
       role: "requester",
     });
     const requester = commandsFor(USERS.requester, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await worker.grab(job.id);
+
+    // Dispute 结案检查是必需项：缺 disputes 就拒绝下发联系方式，
+    // 不泄露原因（undefined，与 Job 不存在的口径一致）。
+    await expect(worker.getJobContact(job.id)).resolves.toBeUndefined();
+    // 拒绝依赖的判断在角色检查之后：其他角色拿到的仍是 403。
+    await expectStatus("requester 调 getJobContact", 403, () =>
+      requester.getJobContact(job.id),
+    );
+    await expectStatus("operator 调 getJobContact", 403, () =>
+      operator.getJobContact(job.id),
+    );
+  });
+
+  it("没 Grab 的 Worker（以及别的 Worker）从 getJob、listOpenJobs、getJobContact 都拿不到街道、postcode 和电话（#508 AC1）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    // #576：getJobContact 必须传 disputes，不传一律 undefined。
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
     const job = await requester.publishJob({
       ...publishInput(),
       address: ADDRESS,
@@ -1005,7 +1048,7 @@ describe("命令门面的角色收口", () => {
   });
 
   it("本单 Worker 在 Acceptance 之后调 getJobContact，返回 undefined（#508 AC2）", async () => {
-    const { repo, marketplace } = setup();
+    const { repo, marketplace, disputes } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
     await repo.createUser({
       id: "requester-1",
@@ -1013,7 +1056,15 @@ describe("命令门面的角色收口", () => {
       role: "requester",
     });
     const requester = commandsFor(USERS.requester, marketplace);
-    const worker = commandsFor(USERS.worker, marketplace);
+    // #576：getJobContact 必须传 disputes，不传一律 undefined——这里
+    // 传了才测得到「Acceptance 之后返回 undefined」本身。
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
     const job = await requester.publishJob({
       ...publishInput(),
       address: ADDRESS,
@@ -2055,6 +2106,14 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
         kind,
         ...(kind === "split" ? { workerBps: 5_000 } : {}),
       });
+      // 已提交裁决、财务未确认：Dispute 记录已存在但未结案，仍是完整
+      // 联系方式——区分「有记录」与「已结案」，防止判断误写成
+      // dispute !== undefined 时进行中的 Dispute 被提前收窄。
+      expect(await disputes.get(assignmentId)).toBeDefined();
+      await expect(worker.getJobContact(jobId)).resolves.toMatchObject({
+        street: "2/15 Queen St",
+        postcode: "1062",
+      });
       await financeOperator.confirmDisputeVerdict(assignmentId);
 
       // 结案后（Assignment 停在 disputed、没有 acceptedAt，#426）：
@@ -2079,8 +2138,14 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
 
   /** 注册一个组织（A = requester-1 是管理员），把 B 建为用户并加为 Member。 */
   async function orgWithMemberB() {
-    const { repo, marketplace, payments, organizations, warrantyClaims } =
-      setup();
+    const {
+      repo,
+      marketplace,
+      payments,
+      organizations,
+      warrantyClaims,
+      disputes,
+    } = setup();
     const a = commandsFor(
       USERS.requester,
       marketplace,
@@ -2104,6 +2169,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       payments,
       organizations,
       warrantyClaims,
+      disputes,
       a,
       b,
       userB,
@@ -2486,14 +2552,22 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
   });
 
   it("getJobContact 的电话（#508 AC3）：组织单取 publishedBy 用户，个人单取 requester 本人", async () => {
-    const { repo, marketplace, organizations, b, org } = await orgWithMemberB();
+    const { repo, marketplace, organizations, disputes, b, org } =
+      await orgWithMemberB();
     await saveWorkerProfileFixture(repo, "worker-1");
     await repo.createUser({
       id: "requester-1",
       phone: "+64210000001",
       role: "requester",
     });
-    const worker = commandsFor(USERS.worker, marketplace);
+    // #576：getJobContact 必须传 disputes（Worker 侧不接 organizations）。
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
 
     // Organization 名义：requesterId 是 orgId（不是用户，取它的电话会
     // 拿到 undefined），电话必须来自 publishedBy（B，+64210000011）。
