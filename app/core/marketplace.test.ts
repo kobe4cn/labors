@@ -3547,10 +3547,22 @@ describe("过期前 24 小时加价提醒（advanceToNow，#392）", () => {
     });
     await ensureRequester(ctx, "r1");
     const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const phone = (await ctx.repo.getUser("r1"))?.phone;
+    expect(phone).toBeTruthy();
 
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     failNext = true;
     await expect(ctx.marketplace.advanceToNow()).resolves.toBeUndefined();
     expect(ruleCalls).toBe(1);
+    // 日志只写 job id 与错误类型，不带手机号，也不打 error.message
+    // （短信服务商的错误文本常带收件号码）
+    expect(error).toHaveBeenCalledWith(
+      `expiry reminder send failed for job ${job.id}: Error`,
+    );
+    const logged = error.mock.calls.flat().join(" ");
+    expect(logged).not.toContain(phone);
+    expect(logged).not.toContain("sms gateway down");
+    error.mockRestore();
     // 一条都没送达：不记时间（否则下次不会重试）
     expect(
       (await ctx.marketplace.getJob(job.id))?.expiryReminderSentAt,
