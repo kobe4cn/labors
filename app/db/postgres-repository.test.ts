@@ -1317,6 +1317,79 @@ describePg("transitionAssignmentWithEntries 事务回滚（#99）", () => {
   });
 });
 
+// settleJobPayment 的记账失败回滚（#517）：真实故障用超出 bigint 的
+// amount 让 INSERT 失败（写法同上 #99 的用例），fake 侧的注入钩子
+// （failNextLedgerAppend）在 app/core/fakes.test.ts。
+describePg("settleJobPayment 事务回滚（#517）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function secureEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 10_000,
+        jobId,
+        memo: "Secure Job price",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 530,
+        jobId,
+        memo: "Service Fee",
+      },
+    ];
+  }
+
+  it("账本写入在事务内失败：Job 与付款记录一起回滚，重试从 pendingPayment 重做、只记两笔", async () => {
+    const job = await repo.saveJobAwaitingPayment(openJob("待付款结算回滚"), {
+      price: 10_000,
+      fee: 530,
+    });
+
+    // amount 超出 bigint 范围：INSERT 在事务内真实失败（真实故障，不是
+    // 注入；此时 Job 与付款记录的 UPDATE 已在事务里执行过，必须一起回滚）
+    await expect(
+      repo.settleJobPayment(job.id, "succeeded", [
+        { ...secureEntries(job.id)[0], amount: 10_000_000_000_000_000_000 },
+      ]),
+    ).rejects.toThrow(/ledger_entries/);
+
+    // 三样都跟着回滚：Job 仍是 pendingPayment、付款记录仍是 pending、
+    // 账本一条都没有
+    expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("pending");
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（金额合法）：三步一起落库
+    expect(
+      await repo.settleJobPayment(job.id, "succeeded", secureEntries(job.id)),
+    ).toBe(true);
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
 describePg("服务端 Repository 单例重启", () => {
   beforeAll(async () => {
     // 只为建表，跑完就关：单例会自己另建池，不共用这里的连接。

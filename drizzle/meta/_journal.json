@@ -204,6 +204,13 @@
       "when": 1797020052923,
       "tag": "0028_large_azazel",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1797032140681,
+      "tag": "0029_supreme_master_chief",
+      "breakpoints": true
     }
   ]
 }
