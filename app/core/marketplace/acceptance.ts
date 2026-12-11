@@ -124,12 +124,7 @@ export async function autoAcceptDue(
     if (!isAcceptanceDue(current, now)) {
       continue;
     }
-    await completeAcceptance(
-      ctx,
-      current,
-      now,
-      `job ${current.jobId} automatically accepted ${ACCEPTANCE_WINDOW_MS / 3600_000}h after completion evidence was submitted`,
-    );
+    await completeAcceptance(ctx, current, now, true);
   }
 }
 
@@ -232,12 +227,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
           `assignment ${assignmentId} in status ${current.status} cannot be accepted by requester ${requesterId}`,
         );
       }
-      const next = await completeAcceptance(
-        ctx,
-        current,
-        clock.now(),
-        `requester ${requesterId} accepted job ${current.jobId}`,
-      );
+      const next = await completeAcceptance(ctx, current, clock.now(), false);
       if (next === undefined) {
         throw new Error(
           `assignment ${assignmentId} is no longer evidenceSubmitted`,

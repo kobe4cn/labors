@@ -29,17 +29,18 @@ export function preconditionOf(
 
 /**
  * 手动与自动 Acceptance 共用的完成逻辑：状态转移、SECURED→PAYABLE
- * 记账、通知 Worker。转移失败（并发下别人先验收完）返回 undefined，
- * 由调用方决定抛错（手动）还是跳过（自动，见 advanceToNow）。
- * 「状态改为 accepted + 记 Acceptance 账」由 Repository 的
- * transitionAssignmentWithEntries 在同一事务里完成：账本写入失败时
- * 状态一起回滚，重试从原状态重做，不会留下「已验收但没记账」。
+ * 记账、给 Worker 发 jobAccepted 事件（auto 区分手动 / 自动推进）。
+ * 转移失败（并发下别人先验收完）返回 undefined，由调用方决定抛错
+ * （手动）还是跳过（自动，见 advanceToNow）。「状态改为 accepted +
+ * 记 Acceptance 账」由 Repository 的 transitionAssignmentWithEntries
+ * 在同一事务里完成：账本写入失败时状态一起回滚，重试从原状态重做，
+ * 不会留下「已验收但没记账」。通知在事务提交之后发，失败只记日志。
  */
 export async function completeAcceptance(
   ctx: MarketplaceContext,
   current: Assignment,
   now: Date,
-  notification: string,
+  auto: boolean,
 ): Promise<Assignment | undefined> {
   const { repo, notifier } = ctx;
   // 先读 Job 算金额（纯读，无副作用）：Job 价格发布后没有修改路径
@@ -67,7 +68,19 @@ export async function completeAcceptance(
   if (next === undefined) {
     return undefined;
   }
-  notifier.notify(current.workerId, notification);
+  // 通知写入失败不影响 Acceptance 结果（决定见 #468 的评论）：只记
+  // 一条日志，不让自动推进中断。日志只写 kind 与 id，不打错误文本。
+  try {
+    await notifier.publish(current.workerId, {
+      kind: "jobAccepted",
+      jobId: current.jobId,
+      assignmentId: current.id,
+      auto,
+    });
+  } catch (error) {
+    const errorName = error instanceof Error ? error.name : typeof error;
+    console.error(`notification jobAccepted ${current.id}: ${errorName}`);
+  }
   return next;
 }
 
