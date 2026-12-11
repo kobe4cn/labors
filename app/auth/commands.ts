@@ -11,10 +11,12 @@
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute / acceptWarrantyClaim / refuseWarrantyClaim /
-//   submitWarrantyRepair；operator → advanceToNow；财务 Operator
-//   （operatorPermission = "finance"）→ runPayout / listPayouts /
-//   getLedger / guaranteeWarrantyClaim（#331，Guarantee 退款，同走
-//   warrantyClaims 参数）——这四个资金命令只有财务权限能调，普通运营
+//   submitWarrantyRepair；operator → advanceToNow / submitDisputeVerdict
+//   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
+//   财务 Operator（operatorPermission = "finance"）→ runPayout /
+//   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
+//   退款，同走 warrantyClaims 参数）/ confirmDisputeVerdict（#424，同走
+//   disputes 参数）——这些资金命令只有财务权限能调，普通运营
 //   （含未设权限）和其他角色一律 403，advanceToNow 两种 Operator 权限
 //   都能调（ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
@@ -37,12 +39,23 @@
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
+// - Dispute 裁决的两个命令（#424）走第五个参数 disputes（服务端从
+//   getServerDisputes() 拿）：submitDisputeVerdict 两种 Operator 权限
+//   都能调（#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
+//   （denyIfNotFinance）；不传时一律 403。core 抛的错
+//   （DisputeVerdictError、DisputeStateError）同样原样抛出。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
 import { data } from "react-router";
 
 import { assignmentViewFor } from "../core/assignment-view";
+import {
+  DisputeVerdictError,
+  type DisputeRecord,
+  type Disputes,
+  type MoneyVerdictKind,
+} from "../core/dispute";
 import { isValidOrgId, isPlausibleUserId } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
@@ -167,6 +180,22 @@ export interface Commands {
     claimId: string,
     amount: unknown,
   ): Promise<WarrantyClaim>;
+  /**
+   * Operator 提交资金类 Dispute 裁决（#424，#22 决定 2A）：general 和
+   * finance 都能调；kind 只接受 payWorker / refundRequester / split
+   * （rework 的提交路径在后续票），split 的 workerBps 由 core 校验。
+   * 提交只留痕、不写账本。
+   */
+  submitDisputeVerdict(
+    assignmentId: string,
+    input: unknown,
+  ): Promise<DisputeRecord>;
+  /**
+   * 财务 Operator 确认已提交的资金类裁决（#424，#22 决定 2A）：确认时
+   * 才写账本（确认留痕与分录在存储同一事务里落库）。普通运营（含未设
+   * 权限）和其他角色 403；同一个 finance 可以先提交再确认。
+   */
+  confirmDisputeVerdict(assignmentId: string): Promise<DisputeRecord>;
   /** Requester 注册 Organization，创建者自动成为管理员（ADR 0007）。 */
   registerOrganization(input: OrganizationRegisterInput): Promise<Organization>;
   /** 管理员按手机号把已注册的 requester 直接加为 Member。 */
@@ -233,14 +262,24 @@ function organizationErrorResponse(error: unknown): unknown {
   throw error;
 }
 
+/** 资金类裁决的白名单（#424）：submitMoneyVerdict 运行时不查 kind，
+ * 乱写的值也会落库，命令层必须先做白名单校验。 */
+const MONEY_VERDICT_KINDS = ["payWorker", "refundRequester", "split"] as const;
+
+function isMoneyVerdictKind(value: unknown): value is MoneyVerdictKind {
+  return MONEY_VERDICT_KINDS.some((kind) => kind === value);
+}
+
 /** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
  * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）；
- * warrantyClaims 未接时（#356）Claim 的五个命令同样一律 403。 */
+ * warrantyClaims 未接时（#356）Claim 的命令同样一律 403；disputes
+ * 未接时（#424）两个 Dispute 裁决命令同样一律 403。 */
 export function commandsFor(
   user: User,
   marketplace: Marketplace,
   organizations?: Organizations,
   warrantyClaims?: WarrantyClaims,
+  disputes?: Disputes,
 ): Commands {
   function denyIfNot(...roles: UserRole[]): void {
     if (!roles.includes(user.role)) {
@@ -271,6 +310,14 @@ export function commandsFor(
       throw data(null, { status: 403 });
     }
     return warrantyClaims;
+  }
+
+  /** Disputes 没接进门面时，两个裁决命令一律 403（#424）。 */
+  function denyIfNoDisputes(): Disputes {
+    if (disputes === undefined) {
+      throw data(null, { status: 403 });
+    }
+    return disputes;
   }
 
   /**
@@ -396,6 +443,37 @@ export function commandsFor(
       // ADR 0006 只归财务；先挡角色 / 权限，再进 core。
       denyIfNotFinance();
       return denyIfNoWarrantyClaims().guarantee(user.id, claimId, amount);
+    },
+    async submitDisputeVerdict(assignmentId, input) {
+      // 两种 Operator 权限都能提交（#22 决定 2A）。kind 白名单校验是
+      // 纯检查、在任何写入之前：非对象输入或白名单外的 kind 抛
+      // DisputeVerdictError（core 的裁决校验错同型），不留任何写入
+      //（写法对齐 core 的 validateRejection）。
+      denyIfNot("operator");
+      if (typeof input !== "object" || input === null) {
+        throw new DisputeVerdictError("verdict input must be an object");
+      }
+      const { kind, workerBps } = input as {
+        kind?: unknown;
+        workerBps?: unknown;
+      };
+      if (!isMoneyVerdictKind(kind)) {
+        throw new DisputeVerdictError(
+          "kind must be one of payWorker, refundRequester, split",
+        );
+      }
+      // workerBps 只在 kind === "split" 时有意义，校验由 core 的
+      // parseWorkerBps 做（门面自己调），命令层不重复校验。
+      return denyIfNoDisputes().submitMoneyVerdict(user.id, assignmentId, {
+        kind,
+        workerBps,
+      });
+    },
+    async confirmDisputeVerdict(assignmentId) {
+      // 只有财务能确认（#22 决定 2A）：确认即写账本，归财务（ADR 0006）；
+      // 先挡角色 / 权限，再看 disputes 有没有接，最后进 core。
+      denyIfNotFinance();
+      return denyIfNoDisputes().confirmVerdict(user.id, assignmentId);
     },
     async runPayout() {
       denyIfNotFinance();
