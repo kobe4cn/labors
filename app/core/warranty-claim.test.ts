@@ -1183,9 +1183,11 @@ describe("另派返修的提交与确认（#459）", () => {
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
-  it("写账失败在第二条（failNextLedgerAppend(1)）：第一条也没落账，Claim 与返修单回滚，不再计入进行中占用", async () => {
+  it("写账失败在第二条（failNextLedgerAppend(1)）：第一条也没落账，Claim 与返修单的状态和时间列全部回滚", async () => {
     const ctx = await submittedRepairCtx();
     const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const claimBefore = await ctx.store.get(ctx.raised.id);
+    const repairBefore = await ctx.store.getRepairByClaim(ctx.raised.id);
     // 放行第一条（PAYABLE），第二条（Recovery）抛错：不留部分写入
     ctx.repo.failNextLedgerAppend(1);
 
@@ -1197,6 +1199,11 @@ describe("另派返修的提交与确认（#459）", () => {
     expect(
       (await ctx.store.getRepairByClaim(ctx.raised.id))?.status,
     ).toBe("submitted");
+    // 回滚要还原时间列，不只是 status（漏还原 closedAt / completedAt 会留下错误时刻）
+    expect(await ctx.store.get(ctx.raised.id)).toEqual(claimBefore);
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toEqual(
+      repairBefore,
+    );
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
   });
 
