@@ -13,6 +13,7 @@ import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { PRESET_CATEGORIES } from "../core/category";
+import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import {
@@ -338,6 +339,41 @@ describePg("categories 预置（迁移写入）", () => {
     ).rejects.toMatchObject({
       cause: { code: "23514", constraint: "categories_evidence_type_check" },
     });
+  });
+});
+
+// 预置 Credential 类型由迁移写入（#492）：只跑迁移后五行就在库里，
+// 参数与代码常量 PRESET_CREDENTIAL_TYPES 完全一致。credential_types
+// 不进 truncateAll（验收标准 3）：预置是长期数据，测试之间保留；
+// 契约用例残留的 test- 行按 id 过滤掉。
+describePg("credential_types 预置（迁移写入）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("迁移后 credential_types 除 test- 行外恰好五行且等于 PRESET_CREDENTIAL_TYPES", async () => {
+    const repo = new PostgresRepository(pool);
+    const rows = (await repo.listCredentialTypes()).filter(
+      (t) => !t.id.startsWith("test-"),
+    );
+    expect(rows).toHaveLength(5);
+    expect(rows).toEqual([...PRESET_CREDENTIAL_TYPES]);
+  });
+
+  it("truncateAll 不清 credential_types：清空全部业务表后预置五行仍在", async () => {
+    await truncateAll(pool);
+    const repo = new PostgresRepository(pool);
+    const rows = (await repo.listCredentialTypes()).filter(
+      (t) => !t.id.startsWith("test-"),
+    );
+    expect(rows).toEqual([...PRESET_CREDENTIAL_TYPES]);
   });
 });
 

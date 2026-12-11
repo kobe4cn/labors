@@ -231,12 +231,12 @@ function databaseNameFromUrl(url: string): string {
  * /(test|e2e|sandbox)/i，或 E2E_REUSE_DB 的值等于库名，任一满足才会走到
  * 这里；否则拒绝运行，不会 TRUNCATE 任何表。
  *
- * 迁移写入的参考数据表（categories，#173 的 15 行预置）不清：迁移日志在
- * drizzle schema 里不会被清，runMigrations 不会重放 INSERT，清掉就永久
- * 丢了（复用库同时也是 Vitest 的测试库）。jobs 对它的外键只是单向引用，
- * TRUNCATE ... CASCADE 不会波及 categories。
+ * 迁移写入的参考数据表（categories 的 15 行预置、credential_types 的
+ * 五行预置）不清：迁移日志在 drizzle schema 里不会被清，runMigrations
+ * 不会重放 INSERT，清掉就永久丢了（复用库同时也是 Vitest 的测试库）。
+ * jobs 对 categories 的外键只是单向引用，TRUNCATE ... CASCADE 不会波及。
  */
-const PRESERVED_TABLES = new Set(["categories"]);
+const PRESERVED_TABLES = new Set(["categories", "credential_types"]);
 
 async function truncateAllTables(pool: Pool): Promise<void> {
   const { rows: allRows } = await pool.query<{ tablename: string }>(

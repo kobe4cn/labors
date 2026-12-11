@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Lang } from "../i18n";
 import { controlChars } from "../test/malicious-inputs";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
+import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import {
@@ -19,6 +20,7 @@ import type {
   Category,
   CategorySnapshot,
   CompletionEvidence,
+  CredentialType,
   Job,
   NewJob,
   OtpChallenge,
@@ -2591,6 +2593,145 @@ export function repositoryContract(
           radiusKm: 15,
           categoryIds: ["moving"],
           equipment: ["car"],
+        });
+      });
+    });
+
+    describe("Credential 类型（listCredentialTypes / getCredentialType / createCredentialType / saveCredentialType）", () => {
+      it("预置五类由构造 / 迁移装入：listCredentialTypes 按 sortOrder 升序，与 PRESET_CREDENTIAL_TYPES 一致", async () => {
+        const presetIds = new Set(PRESET_CREDENTIAL_TYPES.map((t) => t.id));
+        // 只看预置行：契约自建的 test- 行（表不进 truncateAll）不能插进来。
+        const list = await repo.listCredentialTypes();
+        expect(list.filter((t) => presetIds.has(t.id))).toEqual([
+          ...PRESET_CREDENTIAL_TYPES,
+        ]);
+      });
+
+      it("getCredentialType 读回预置行；未知 id 返回 undefined", async () => {
+        expect(await repo.getCredentialType("electrician")).toEqual(
+          PRESET_CREDENTIAL_TYPES[0],
+        );
+        expect(await repo.getCredentialType("missing")).toBeUndefined();
+      });
+
+      // 同 getCategory（#325）：控制字符的 id 不进数据库，直接当「不存在」。
+      it.each(controlChars)(
+        "非法形状的 id（$label）：getCredentialType 返回 undefined，不抛错",
+        async ({ value }) => {
+          await expect(repo.getCredentialType(value)).resolves.toBeUndefined();
+        },
+      );
+
+      it("listCredentialTypes 同 sortOrder 时按 id 升序（第二排序键）", async () => {
+        // id 用 test- 前缀 + 无横线随机段、只在末尾字母不同：PG 的 text
+        // 排序受 collation 影响，去掉横线保证可比；sortOrder 避开预置的 1–5，
+        // 插入顺序故意与期望相反。
+        const base = `test-${crypto.randomUUID().replaceAll("-", "")}`;
+        const later: CredentialType = {
+          id: `${base}b`,
+          names: { en: "Test B", "zh-CN": "测试乙" },
+          active: true,
+          sortOrder: 901,
+        };
+        const earlier: CredentialType = { ...later, id: `${base}a` };
+        await repo.saveCredentialType(later);
+        await repo.saveCredentialType(earlier);
+        const listed = await repo.listCredentialTypes();
+        expect(
+          listed
+            .filter((t) => t.id.startsWith(base))
+            .map((t) => t.id),
+        ).toEqual([`${base}a`, `${base}b`]);
+      });
+
+      it("createCredentialType 只插入：新 id 建成读回一致，已有 id（含预置）返回 duplicate-id 且不动原行", async () => {
+        const id = `test-${crypto.randomUUID()}`;
+        const type: CredentialType = {
+          id,
+          names: { en: "Test credential", "zh-CN": "测试资质" },
+          active: true,
+          sortOrder: 900,
+        };
+        expect(await repo.createCredentialType(type)).toEqual({
+          ok: true,
+          type,
+        });
+        expect(await repo.getCredentialType(id)).toEqual(type);
+
+        // 同 id 再建（改掉名称）：返回 duplicate-id，已有行保持第一次的值。
+        const conflicting: CredentialType = {
+          ...type,
+          names: { en: "Overwrite attempt", "zh-CN": "覆盖尝试" },
+          active: false,
+        };
+        expect(await repo.createCredentialType(conflicting)).toEqual({
+          ok: false,
+          reason: "duplicate-id",
+        });
+        expect(await repo.getCredentialType(id)).toEqual(type);
+
+        // 预置行同理（electrician）：覆盖预置类型的企图被拒绝，原行不动。
+        const electrician = await repo.getCredentialType("electrician");
+        if (electrician === undefined) {
+          throw new Error("预置 electrician 不存在：迁移 / fake 预置被破坏");
+        }
+        expect(
+          await repo.createCredentialType({
+            ...electrician,
+            names: { en: "Overwrite attempt", "zh-CN": "覆盖尝试" },
+          }),
+        ).toEqual({ ok: false, reason: "duplicate-id" });
+        expect(await repo.getCredentialType("electrician")).toEqual(electrician);
+      });
+
+      it("saveCredentialType 按 id 覆盖：停用后 active 为 false、行还在；names 一并换新", async () => {
+        const id = `test-${crypto.randomUUID()}`;
+        const created = await repo.createCredentialType({
+          id,
+          names: { en: "Test credential", "zh-CN": "测试资质" },
+          active: true,
+          sortOrder: 900,
+        });
+        if (!created.ok) {
+          throw new Error("createCredentialType 意外返回 duplicate-id");
+        }
+
+        // 停用只是 active=false，不删行（历史申请仍引用该类型，票正文）。
+        const deactivated = await repo.saveCredentialType({
+          ...created.type,
+          active: false,
+          names: { en: "Test credential (retired)", "zh-CN": "测试资质（停用）" },
+        });
+        expect(deactivated.active).toBe(false);
+        expect(await repo.getCredentialType(id)).toEqual(deactivated);
+        // listCredentialTypes 含停用行（要不要展示由调用方决定）。
+        expect(
+          (await repo.listCredentialTypes()).some((t) => t.id === id),
+        ).toBe(true);
+      });
+
+      it("读回和保存返回的 names 对象改了不影响已存数据（两侧都是副本）", async () => {
+        const id = `test-${crypto.randomUUID()}`;
+        const created = await repo.createCredentialType({
+          id,
+          names: { en: "Test credential", "zh-CN": "测试资质" },
+          active: true,
+          sortOrder: 900,
+        });
+        if (!created.ok) {
+          throw new Error("createCredentialType 意外返回 duplicate-id");
+        }
+        // 改 createCredentialType 的返回值。
+        created.type.names.en = "hacked";
+        // 再改 getCredentialType 的返回值。
+        const read = (await repo.getCredentialType(id))!;
+        read.names["zh-CN"] = "被改";
+
+        expect(await repo.getCredentialType(id)).toEqual({
+          id,
+          names: { en: "Test credential", "zh-CN": "测试资质" },
+          active: true,
+          sortOrder: 900,
         });
       });
     });

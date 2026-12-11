@@ -7,6 +7,7 @@
 // duplicate 不在本模块（表单里查不到已有行）：action 由 createCategory
 // 返回的 duplicate-id 决定，错误码并入 NewCategoryErrorCode 供路由用。
 import { CATEGORY_ID } from "../core/marketplace";
+import { MAX_NAME_LENGTH, NAME_INVISIBLE } from "../core/display-name";
 import type { CategoryParams } from "../core/ports";
 import {
   categoryFormValues,
@@ -25,17 +26,8 @@ const NAME_FIELDS = {
   "name.zh-CN": "zh-CN",
 } as const;
 
-/** 名称长度上限（按 trim 后的长度算）。 */
-const MAX_NAME_LENGTH = 80;
-
-/**
- * 名称里要挡的字符：C0 控制字符与 DEL（PG 的 jsonb 不收 NUL，入库前
- * 必须挡）、C1 控制字符、双向控制符与零宽字符（渲染时不可见或改变
- * 方向，能冒充展示出来的名称——app/test/malicious-inputs.ts 的
- * invisibleAndBidi 注释：名称一类展示型字段必须拒）。
- */
-const NAME_INVISIBLE =
-  /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+// 名称长度上限 MAX_NAME_LENGTH 与不可见字符正则 NAME_INVISIBLE 已搬进
+// app/core/display-name.ts（#492：Credential 类型的名称共用同一条规则）。
 
 export type NewCategoryField = CategoryField | "id" | keyof typeof NAME_FIELDS;
 

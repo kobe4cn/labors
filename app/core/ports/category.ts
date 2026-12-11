@@ -1,4 +1,5 @@
 // Category 领域类型、错误与 CategoryRepository（#466 从 ports.ts 拆出）。
+// Credential 类型（#492）与 Category 同属平台维护的字典数据，放在这里。
 
 import type { Cents } from "../money";
 
@@ -55,6 +56,28 @@ export type CreateCategoryResult =
   | { ok: false; reason: "duplicate-id" };
 
 /**
+ * Credential 的类型（GLOSSARY：Credential，#492）：预置五类由迁移写入，
+ * 供 Operator 维护页、Worker 申请与 Job 所需 Credential 使用。名称不像
+ * Category 预置那样走 i18n 字典，直接存 names（#14 的 decided 决定）。
+ */
+export interface CredentialType {
+  id: string;
+  /** 两种语言的名称都必填（区别于 Category.names 的可选键）。 */
+  names: { en: string; "zh-CN": string };
+  /** 是否启用：停用只是置 false，不删行（历史申请仍引用该类型）。 */
+  active: boolean;
+  sortOrder: number;
+}
+
+/**
+ * createCredentialType 的结果（同 CreateCategoryResult 的语义）：id 已
+ * 存在时不改动已有行（区别于 saveCredentialType 的覆盖式 upsert）。
+ */
+export type CreateCredentialTypeResult =
+  | { ok: true; type: CredentialType }
+  | { ok: false; reason: "duplicate-id" };
+
+/**
  * Job 发布时保存的 Category 参数快照（#173 只做存储，写入在 #8 的
  * 后续子票）：之后 Category 参数怎么改，这张 Job 仍按发布时的算。
  */
@@ -86,4 +109,15 @@ export interface CategoryRepository {
    * duplicate-id——运营后台新增页用它，避免 upsert 悄悄覆盖预置类目。
    */
   createCategory(category: Category): Promise<CreateCategoryResult>;
+
+  /** 列出全部 Credential 类型（含停用），按 sortOrder 升序、同序按 id 升序。 */
+  listCredentialTypes(): Promise<CredentialType[]>;
+  getCredentialType(id: string): Promise<CredentialType | undefined>;
+  /** 按 id 新增或覆盖一个 Credential 类型（预置行也可覆盖，如停用）。 */
+  saveCredentialType(type: CredentialType): Promise<CredentialType>;
+  /**
+   * 只插入一个 Credential 类型（同 createCategory 的语义）：id 已存在时
+   * 不改动已有行，返回 duplicate-id——运营维护页避免 upsert 覆盖预置。
+   */
+  createCredentialType(type: CredentialType): Promise<CreateCredentialTypeResult>;
 }
