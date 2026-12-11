@@ -1330,6 +1330,39 @@ describe("命令门面的角色收口", () => {
       addressSuburb: "Not A Real Suburb",
     });
   });
+
+  // #581：待付款 / 支付失败的 Job 对 Worker 按不存在处理。先建一张
+  // 本来对 Worker 可见的单（带地址、有资料）再改状态，测的才是状态
+  // 过滤而不是 Service Area 过滤；Requester（本人）与 Operator 照常可见。
+  it.each(["pendingPayment", "paymentFailed"] as const)(
+    "%s 的 Job 对 Worker 不可见：getJob undefined、grab 404 且状态不变；Requester 与 Operator 照常可见（#581）",
+    async (status) => {
+      const { repo, marketplace } = await setup();
+      await saveWorkerProfileFixture(repo, "worker-1");
+      const worker = commandsFor(USERS.worker, marketplace);
+      const requester = commandsFor(USERS.requester, marketplace);
+      const operator = commandsFor(USERS.operator, marketplace);
+      const published = await openJob(marketplace, true);
+      const job = await repo.updateJob({ ...published, status });
+
+      await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+      await expect(worker.listOpenJobs()).resolves.toHaveLength(0);
+      await expectStatus(`${status} 的 Job，Worker grab`, 404, () =>
+        worker.grab(job.id),
+      );
+      expect((await repo.getJob(job.id))?.status).toBe(status);
+      expect(await repo.listAssignments()).toEqual([]);
+
+      await expect(requester.getJob(job.id)).resolves.toMatchObject({
+        id: job.id,
+        status,
+      });
+      await expect(operator.getJob(job.id)).resolves.toMatchObject({
+        id: job.id,
+        status,
+      });
+    },
+  );
 });
 
 describe("Warranty Claim 命令（#356）", () => {

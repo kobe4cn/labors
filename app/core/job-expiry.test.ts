@@ -157,6 +157,33 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     expect(await marketplace.getLedger()).toHaveLength(4);
   });
 
+  // #581：待付款 / 支付失败的 Job 没走发布托管，过期规则只认 open，
+  // 用 repo 直接存数据验证（真实收款链路里这两种状态在发布前出现）。
+  it.each(["pendingPayment", "paymentFailed"] as const)(
+    "%s 的 Job 不动：过期规则不处理（#581）",
+    async (status) => {
+      const { clock, repo, marketplace } = await setup();
+      const job = await repo.saveJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        timeWindow: {
+          start: START,
+          end: new Date("2026-12-09T12:00:00.000Z"),
+        },
+        status,
+        publishedAt: NOW,
+      });
+
+      clock.set(START);
+      await marketplace.advanceToNow();
+
+      expect((await marketplace.getJob(job.id))?.status).toBe(status);
+      expect(await marketplace.getLedger()).toHaveLength(0);
+    },
+  );
+
   it("连推两次只退一次", async () => {
     const { clock, marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));

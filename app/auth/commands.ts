@@ -31,7 +31,10 @@
 //   grab 对不可见的 Job 分别返回 undefined / 404（与 Job 不存在一致，
 //   不泄露原因），本单 Worker 例外（Grab 后即使改了 Service Area 仍能
 //   看到自己那张单）；Operator / Requester 不受影响——查不到 suburb 的
-//   Job 在 Operator 端照常可见。getJobContact 只有 Worker 能调（#508）：
+//   Job 在 Operator 端照常可见。待付款 / 支付失败的 Job 对 Worker 同样
+//   按不存在处理（#581）：不出现在可抢列表，getJob / grab 返回
+//   undefined / 404（这两种状态的 Job 不会有 Assignment，本单 Worker
+//   例外不适用）。getJobContact 只有 Worker 能调（#508）：
 //   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
 //   undefined（不泄露原因），其他角色 403。联系方式是敏感数据，
@@ -280,7 +283,8 @@ export interface Commands {
    * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
    * 见 app/core/assignment-view.ts）。Worker 的 getJob / listOpenJobs 还
    * 按可见性过滤（#387，ADR 0009）：不可见的 Job 与不存在同样返回
-   * undefined；本单 Worker 例外。Operator / Requester 不受影响。
+   * undefined；本单 Worker 例外。待付款 / 支付失败的 Job 对 Worker
+   * 同样按不存在处理（#581）。Operator / Requester 不受影响。
    */
   getJob(id: string): Promise<Job | undefined>;
   /**
@@ -334,6 +338,15 @@ const MONEY_VERDICT_KINDS = ["payWorker", "refundRequester", "split"] as const;
 
 function isMoneyVerdictKind(value: unknown): value is MoneyVerdictKind {
   return MONEY_VERDICT_KINDS.some((kind) => kind === value);
+}
+
+/** 待付款 / 支付失败的 Job 对 Worker 按不存在处理（#581，ADR 0009；
+ * 状态由来见 ADR 0010）：不出现在可抢列表（listOpenJobs 只回 open），
+ * getJob / grab 与 Job 不存在同样返回 undefined / 404，不泄露原因。
+ * 只看 status，与 Service Area 可见性（app/core/worker-visibility.ts，
+ * 只看 suburb）无关；Requester 和 Operator 不用它。 */
+function hiddenFromWorker(job: Job): boolean {
+  return job.status === "pendingPayment" || job.status === "paymentFailed";
 }
 
 /** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
@@ -461,7 +474,11 @@ export function commandsFor(
         marketplace.getWorkerProfile(user.id),
         import("../core/worker-visibility"),
       ]);
-      if (job === undefined || !isJobVisibleToWorker(profile, job)) {
+      if (
+        job === undefined ||
+        hiddenFromWorker(job) ||
+        !isJobVisibleToWorker(profile, job)
+      ) {
         throw data(null, { status: 404 });
       }
       return marketplace.grab(user.id, jobId);
@@ -583,6 +600,12 @@ export function commandsFor(
     async getJob(id) {
       const job = await marketplace.getJob(id);
       if (job === undefined) {
+        return undefined;
+      }
+      // 待付款 / 支付失败的 Job 对 Worker 按不存在处理（#581）：放在查
+      // Assignment 之前——这两种状态的 Job 不会有 Assignment，本单 Worker
+      // 例外不适用。Requester 和 Operator 不过滤。
+      if (user.role === "worker" && hiddenFromWorker(job)) {
         return undefined;
       }
       const assignment = await marketplace.getAssignmentForJob(id);

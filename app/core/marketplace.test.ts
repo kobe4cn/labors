@@ -1377,6 +1377,42 @@ describe("listOpenJobs / grab", () => {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
   });
+
+  // #581：真实收款起这两种状态在发布链路出现（ADR 0010），核心层
+  // listOpenJobs 只回 open、grab 只认 open，直接用 repo 存数据验证。
+  it.each(["pendingPayment", "paymentFailed"] as const)(
+    "%s 的 Job 不出现在 listOpenJobs，也不能被 Grab（#581）",
+    async (status) => {
+      const { repo, marketplace } = await setup();
+      const open = await repo.saveJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        timeWindow: validTimeWindow(),
+        status: "open",
+        publishedAt: NOW,
+      });
+      const hidden = await repo.saveJob({
+        requesterId: "r1",
+        title: "Move a sofa",
+        description: { text: "Sofa move", lang: "en" },
+        price: 8_000,
+        timeWindow: validTimeWindow(),
+        status,
+        publishedAt: NOW,
+      });
+
+      expect((await marketplace.listOpenJobs()).map((j) => j.id)).toEqual([
+        open.id,
+      ]);
+      await expect(marketplace.grab("w1", hidden.id)).rejects.toThrow(
+        /no longer open/,
+      );
+      expect((await marketplace.getJob(hidden.id))?.status).toBe(status);
+      expect(await repo.listAssignments()).toEqual([]);
+    },
+  );
 });
 
 describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => {

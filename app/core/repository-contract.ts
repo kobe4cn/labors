@@ -620,6 +620,19 @@ export function repositoryContract(
       expect(await repo.listAssignments()).toEqual([assignment]);
     });
 
+    // #581：待付款 / 支付失败的 Job 不是 open，claimJob 一律拿不到，
+    // 状态与 Assignment 都不动（对 Worker 按不存在的 Job 处理）。
+    it.each(["pendingPayment", "paymentFailed"] as const)(
+      "claimJob 对 %s 的 Job 返回 undefined，状态不变（#581）",
+      async (status) => {
+        const job = await repo.saveJob({ ...newJob(1), status });
+
+        expect(await repo.claimJob(job.id, "worker-1", GRABBED_AT)).toBeUndefined();
+        expect(await repo.getJob(job.id)).toEqual(job);
+        expect(await repo.listAssignments()).toEqual([]);
+      },
+    );
+
     it("claimJob 拒绝与该 Worker 进行中 Assignment 时间段重叠的 Job（GrabRejectedError，#479）；首尾相接、不同 Worker、已 accepted 都不拦", async () => {
       const job1 = await repo.saveJob(newJobWithWindow(1, 9, 12));
       const claimed = await claimOrFail(repo, job1.id, "worker-1");
