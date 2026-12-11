@@ -26,8 +26,10 @@ import type {
   OtpChallenge,
   Rejection,
   Repository,
+  TierRule,
   WorkerProfile,
 } from "./ports";
+import { DEFAULT_TIER_RULES, TierRulesInvalidError } from "./tier";
 
 /**
  * Repository 契约用例：同一套用例分别跑 InMemoryRepository
@@ -1851,6 +1853,93 @@ export function repositoryContract(
         count: 1,
       });
     });
+
+    it("listTierRules 返回默认四行（从低到高，等于 DEFAULT_TIER_RULES）", async () => {
+      expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
+    });
+
+    it("saveTierRules 整体替换：乱序传入也按档位从低到高读回新规则", async () => {
+      try {
+        const updated: TierRule[] = DEFAULT_TIER_RULES.map((rule) =>
+          rule.tier === "skilled"
+            ? {
+                ...rule,
+                minCompletedJobs: 7,
+                minAverageRating: 3.5,
+                maxConcurrentAssignments: 4,
+              }
+            : rule,
+        );
+        await repo.saveTierRules([...updated].reverse());
+        expect(await repo.listTierRules()).toEqual(updated);
+      } finally {
+        // tier_rules 是迁移写入的配置，不进 truncateAll：改过要还原，
+        // 否则会污染本文件后面的用例和其他测试文件。
+        await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+      }
+    });
+
+    it("saveTierRules 拒绝非法规则（高一档完成单数门槛低于低一档）：抛错且不落库", async () => {
+      const before = await repo.listTierRules();
+      const invalid: TierRule[] = DEFAULT_TIER_RULES.map((rule) =>
+        rule.tier === "senior" ? { ...rule, minCompletedJobs: 1 } : rule,
+      );
+      await expect(repo.saveTierRules(invalid)).rejects.toBeInstanceOf(
+        TierRulesInvalidError,
+      );
+      expect(await repo.listTierRules()).toEqual(before);
+    });
+
+    it("workerTierStats 只数 accepted 的 Assignment；评分聚合与 ratingSummaryFor 同源", async () => {
+      const first = await acceptedAssignment(repo, 1);
+      const second = await acceptedAssignment(repo, 2);
+      // 仍 grabbed 的不算完成单数
+      await claimOrFail(repo, (await repo.saveJob(newJob(3))).id, "worker-1");
+      // Requester 侧给 worker-1 的分才进平均：4 和 5 平均 4.5
+      for (const [assignment, score] of [
+        [first, 4],
+        [second, 5],
+      ] as const) {
+        await repo.saveRating({
+          assignmentId: assignment.id,
+          raterSide: "requester",
+          raterId: "requester-1",
+          rateeId: "worker-1",
+          score,
+          createdAt: PUBLISHED_AT,
+        });
+      }
+      expect(await repo.workerTierStats("worker-1")).toEqual({
+        completedJobs: 2,
+        averageRating: 4.5,
+        ratingCount: 2,
+      });
+      // 没有 Assignment / 评分的 Worker（含不存在的 id）是零统计
+      expect(await repo.workerTierStats("worker-2")).toEqual({
+        completedJobs: 0,
+        averageRating: null,
+        ratingCount: 0,
+      });
+      expect(await repo.workerTierStats("missing")).toEqual({
+        completedJobs: 0,
+        averageRating: null,
+        ratingCount: 0,
+      });
+    });
+
+    // 调用方传来的 workerId 直接进仓库（同 ratingSummaryFor，#325）：
+    // 含 NUL 等控制字符的 id 在 PG 那侧是 invalid byte sequence 的 500，
+    // 契约要求两个实现都按零统计返回、不抛错。
+    it.each(controlChars)(
+      "非法形状的 workerId（$label）：workerTierStats 返回零统计，不抛错",
+      async ({ value }) => {
+        await expect(repo.workerTierStats(value)).resolves.toEqual({
+          completedJobs: 0,
+          averageRating: null,
+          ratingCount: 0,
+        });
+      },
+    );
 
     it("appendLedgerEntry 分配 id；listLedgerEntries 按插入顺序返回（含无 jobId 的条目）", async () => {
       const withJob = await repo.appendLedgerEntry({

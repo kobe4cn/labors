@@ -10,9 +10,12 @@ import type {
   GeoFix,
   NewRating,
   Rating,
+  TierRule,
   Variation,
+  WorkerTierStats,
 } from "../../ports";
 import { RatingAlreadyExistsError } from "../../ports";
+import { DEFAULT_TIER_RULES, validateTierRules } from "../../tier";
 import { hasPendingVariation } from "../../variation";
 import { copyJob, InMemoryJobStore } from "./job";
 
@@ -111,6 +114,14 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
   private readonly assignments: Assignment[] = [];
   /** Rating 层（#480）：同一 (assignmentId, raterSide) 至多一条，去重在 saveRating。 */
   private readonly ratings: Rating[] = [];
+  /**
+   * Tier 规则（#481）：与 categories 一样是配置数据，构造时装入默认
+   * 副本（与迁移写入的 PG 状态一致），reset 不清；saveTierRules 校验
+   * 后整体替换。
+   */
+  private tierRules: TierRule[] = DEFAULT_TIER_RULES.map((rule) => ({
+    ...rule,
+  }));
 
   async claimJob(
     jobId: string,
@@ -263,5 +274,23 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     }
     const sum = scores.reduce((total, score) => total + score, 0);
     return { average: sum / scores.length, count: scores.length };
+  }
+
+  async listTierRules(): Promise<TierRule[]> {
+    return this.tierRules.map((rule) => ({ ...rule }));
+  }
+
+  async saveTierRules(rules: TierRule[]): Promise<void> {
+    // 先校验再整体替换：非法输入抛错时不碰现有规则（同 PG 的事务语义）。
+    this.tierRules = validateTierRules(rules).map((rule) => ({ ...rule }));
+  }
+
+  async workerTierStats(workerId: string): Promise<WorkerTierStats> {
+    const completedJobs = this.assignments.filter(
+      (assignment) =>
+        assignment.workerId === workerId && assignment.status === "accepted",
+    ).length;
+    const { average, count } = await this.ratingSummaryFor(workerId);
+    return { completedJobs, averageRating: average, ratingCount: count };
   }
 }
