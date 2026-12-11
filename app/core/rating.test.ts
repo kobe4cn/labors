@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  createDisputes,
+  type DisputeRecord,
+  InMemoryDisputeStore,
+} from "./dispute";
+import {
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
@@ -11,15 +16,18 @@ import {
 import { createMarketplace } from "./marketplace";
 import type { Assignment } from "./ports";
 import {
+  isRatable,
   isRatingRejectedError,
   rateAssignment,
   RatingRejectedError,
 } from "./rating";
 
 /**
- * Rating 核心规则（#480）：accepted 后双方各评一次、重复与越权拒绝。
- * 前置推进照 dispute.test.ts 的 marketplace 流程：publish → grab →
- * check-in → submitCompletionEvidence（→ accept）。
+ * Rating 核心规则（#480、#582）：Acceptance 通过（accepted）或
+ * Dispute 结案（resolvedAt 已设，Assignment 停在 disputed）后双方各
+ * 评一次、重复与越权拒绝。前置推进照 dispute.test.ts 的 marketplace
+ * 流程：publish → grab → check-in → submitCompletionEvidence
+ * （→ accept / → reject → raiseDispute → 裁决 → 确认）。
  */
 const T0 = new Date("2026-12-11T08:00:00.000Z");
 
@@ -34,7 +42,10 @@ async function setup() {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
   });
-  return { clock, repo, marketplace };
+  // confirmVerdict 要记账，InMemoryDisputeStore 必须传 repo 才能走到结案
+  const store = new InMemoryDisputeStore(repo);
+  const disputes = createDisputes({ clock, repo, store });
+  return { clock, repo, store, marketplace, disputes };
 }
 
 interface Ctx extends Awaited<ReturnType<typeof setup>> {
@@ -77,6 +88,22 @@ async function acceptedCtx(): Promise<Ctx> {
   return { ...ctx, assignment: accepted };
 }
 
+/**
+ * submittedCtx 再打回并进入 Dispute（status = disputed，停在这个状态
+ * 不再变）：Dispute 评分用例的公共起点，推进照 dispute.test.ts 的
+ * rejectedCtx / disputedCtx。
+ */
+async function disputedCtx(): Promise<Ctx> {
+  const ctx = await submittedCtx();
+  await ctx.marketplace.reject("r1", ctx.assignment.id, {
+    reason: { text: "Stain is still there.", lang: "en" },
+    photos: ["rejection-photo-bytes"],
+  });
+  ctx.clock.advance(60_000);
+  const disputed = await ctx.marketplace.raiseDispute("w1", ctx.assignment.id);
+  return { ...ctx, assignment: disputed };
+}
+
 /** 断言 promise 以指定错误码的 RatingRejectedError 拒绝（照 marketplace.test.ts 的写法）。 */
 async function expectRejected(promise: Promise<unknown>, code: string) {
   const rejection = await promise.then(
@@ -93,9 +120,9 @@ async function expectRejected(promise: Promise<unknown>, code: string) {
 
 describe("rateAssignment", () => {
   it("Assignment 不存在：notFound", async () => {
-    const { repo } = await setup();
+    const { repo, disputes } = await setup();
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: "w1",
         side: "worker",
         assignmentId: "missing",
@@ -106,9 +133,9 @@ describe("rateAssignment", () => {
   });
 
   it("还不是 accepted（evidenceSubmitted）：notAccepted", async () => {
-    const { repo, assignment } = await submittedCtx();
+    const { repo, disputes, assignment } = await submittedCtx();
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -119,9 +146,9 @@ describe("rateAssignment", () => {
   });
 
   it("第三方 id 评 worker 方：notParty", async () => {
-    const { repo, assignment } = await acceptedCtx();
+    const { repo, disputes, assignment } = await acceptedCtx();
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: "someone-else",
         side: "worker",
         assignmentId: assignment.id,
@@ -132,9 +159,9 @@ describe("rateAssignment", () => {
   });
 
   it("Worker 冒充 requester 方（拿 workerId 评 requester 侧）：notParty", async () => {
-    const { repo, assignment } = await acceptedCtx();
+    const { repo, disputes, assignment } = await acceptedCtx();
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: assignment.workerId,
         side: "requester",
         assignmentId: assignment.id,
@@ -145,9 +172,9 @@ describe("rateAssignment", () => {
   });
 
   it("分数非法：invalidScore，且不产生评分", async () => {
-    const { repo, assignment } = await acceptedCtx();
+    const { repo, disputes, assignment } = await acceptedCtx();
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -162,8 +189,8 @@ describe("rateAssignment", () => {
   });
 
   it("两方各评一次都成功：被评方互为对方，分数与双方身份存对", async () => {
-    const { repo, assignment } = await acceptedCtx();
-    const byWorker = await rateAssignment(repo, {
+    const { repo, disputes, assignment } = await acceptedCtx();
+    const byWorker = await rateAssignment(repo, disputes, {
       raterId: "w1",
       side: "worker",
       assignmentId: assignment.id,
@@ -177,7 +204,7 @@ describe("rateAssignment", () => {
       score: 4,
     });
 
-    const byRequester = await rateAssignment(repo, {
+    const byRequester = await rateAssignment(repo, disputes, {
       raterId: "r1",
       side: "requester",
       assignmentId: assignment.id,
@@ -202,15 +229,15 @@ describe("rateAssignment", () => {
   });
 
   it("同一方第二次评分：alreadyRated，另一方不受影响仍可评", async () => {
-    const { repo, assignment } = await acceptedCtx();
-    await rateAssignment(repo, {
+    const { repo, disputes, assignment } = await acceptedCtx();
+    await rateAssignment(repo, disputes, {
       raterId: "w1",
       side: "worker",
       assignmentId: assignment.id,
       score: 4,
     });
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -220,7 +247,7 @@ describe("rateAssignment", () => {
     );
     // 改分数重试同样拒绝：提交后不能改
     await expectRejected(
-      rateAssignment(repo, {
+      rateAssignment(repo, disputes, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -233,13 +260,185 @@ describe("rateAssignment", () => {
       count: 1,
     });
 
-    const byRequester = await rateAssignment(repo, {
+    const byRequester = await rateAssignment(repo, disputes, {
       raterId: "r1",
       side: "requester",
       assignmentId: assignment.id,
       score: 5,
     });
     expect(byRequester.score).toBe(5);
+  });
+});
+
+describe("rateAssignment（Dispute，#582）", () => {
+  it("disputed 但还没有 Dispute 记录：notAccepted", async () => {
+    const { repo, disputes, assignment } = await disputedCtx();
+    await expectRejected(
+      rateAssignment(repo, disputes, {
+        raterId: "w1",
+        side: "worker",
+        assignmentId: assignment.id,
+        score: 5,
+      }),
+      "notAccepted",
+    );
+  });
+
+  it("disputed 且已提交裁决、未财务确认：notAccepted", async () => {
+    const { repo, disputes, assignment } = await disputedCtx();
+    const submitted = await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    expect(submitted.resolvedAt).toBeUndefined();
+    await expectRejected(
+      rateAssignment(repo, disputes, {
+        raterId: "w1",
+        side: "worker",
+        assignmentId: assignment.id,
+        score: 5,
+      }),
+      "notAccepted",
+    );
+  });
+
+  it("Dispute 结案后两方各评一次都成功：被评方互为对方，分数与双方身份存对", async () => {
+    const { repo, disputes, clock, assignment } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    clock.advance(60_000);
+    const confirmed = await disputes.confirmVerdict(
+      "operator-finance",
+      assignment.id,
+    );
+    expect(confirmed.resolvedAt).toBeDefined();
+
+    const byWorker = await rateAssignment(repo, disputes, {
+      raterId: "w1",
+      side: "worker",
+      assignmentId: assignment.id,
+      score: 3,
+    });
+    expect(byWorker).toMatchObject({
+      assignmentId: assignment.id,
+      raterSide: "worker",
+      raterId: "w1",
+      rateeId: "r1",
+      score: 3,
+    });
+
+    const byRequester = await rateAssignment(repo, disputes, {
+      raterId: "r1",
+      side: "requester",
+      assignmentId: assignment.id,
+      score: 5,
+    });
+    expect(byRequester).toMatchObject({
+      assignmentId: assignment.id,
+      raterSide: "requester",
+      raterId: "r1",
+      rateeId: "w1",
+      score: 5,
+    });
+
+    expect(await repo.ratingSummaryFor("r1")).toEqual({
+      average: 3,
+      count: 1,
+    });
+    expect(await repo.ratingSummaryFor("w1")).toEqual({
+      average: 5,
+      count: 1,
+    });
+  });
+
+  it("Dispute 结案后同一方再评：alreadyRated", async () => {
+    const { repo, disputes, clock, assignment } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "refundRequester",
+    });
+    clock.advance(60_000);
+    await disputes.confirmVerdict("operator-finance", assignment.id);
+    await rateAssignment(repo, disputes, {
+      raterId: "r1",
+      side: "requester",
+      assignmentId: assignment.id,
+      score: 2,
+    });
+    await expectRejected(
+      rateAssignment(repo, disputes, {
+        raterId: "r1",
+        side: "requester",
+        assignmentId: assignment.id,
+        score: 4,
+      }),
+      "alreadyRated",
+    );
+  });
+
+  it("Dispute 结案后第三方 id：notParty", async () => {
+    const { repo, disputes, clock, assignment } = await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "split",
+      workerBps: 7_000,
+    });
+    clock.advance(60_000);
+    await disputes.confirmVerdict("operator-finance", assignment.id);
+    await expectRejected(
+      rateAssignment(repo, disputes, {
+        raterId: "someone-else",
+        side: "worker",
+        assignmentId: assignment.id,
+        score: 5,
+      }),
+      "notParty",
+    );
+  });
+});
+
+describe("isRatable", () => {
+  const disputeOf = (
+    overrides: Partial<DisputeRecord> = {},
+  ): DisputeRecord => ({
+    assignmentId: "a1",
+    jobId: "j1",
+    photoRefs: [],
+    ...overrides,
+  });
+
+  it("accepted：可评（不查 Dispute 记录）", () => {
+    expect(isRatable({ status: "accepted" })).toBe(true);
+    // accepted 与 Dispute 记录实际不会共存；即使传了也只按状态放行
+    expect(
+      isRatable({ status: "accepted" }, disputeOf({ resolvedAt: T0 })),
+    ).toBe(true);
+  });
+
+  it("disputed：记录存在且 resolvedAt 已设（财务确认）才可评", () => {
+    expect(isRatable({ status: "disputed" })).toBe(false);
+    expect(isRatable({ status: "disputed" }, disputeOf())).toBe(false);
+    expect(
+      isRatable(
+        { status: "disputed" },
+        disputeOf({ verdictKind: "payWorker", submittedAt: T0 }),
+      ),
+    ).toBe(false);
+    expect(
+      isRatable(
+        { status: "disputed" },
+        disputeOf({ resolvedAt: T0, confirmedAt: T0 }),
+      ),
+    ).toBe(true);
+  });
+
+  it("其他状态一律不可评", () => {
+    for (const status of [
+      "grabbed",
+      "checkedIn",
+      "evidenceSubmitted",
+      "rejected",
+    ] as const) {
+      expect(isRatable({ status }, disputeOf({ resolvedAt: T0 }))).toBe(false);
+    }
   });
 });
 
