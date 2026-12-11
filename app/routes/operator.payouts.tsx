@@ -355,8 +355,8 @@ export default function OperatorPayoutsPage() {
           }
         />
       </section>
-      {/* 历史行抽屉（#376）：按 Worker 显示实付与扣回；Esc / 关闭按钮 /
-          点遮罩都走 dialog 的 close 路径，焦点还回点开的行。 */}
+      {/* 历史行抽屉（#376）：按 Worker 显示实付与扣回；Esc 和关闭按钮
+          都走 dialog 的 close 路径，焦点还回点开的行。 */}
       <Drawer
         open={selected !== null}
         title={t(lang, "operator.payouts.drawer.title")}
