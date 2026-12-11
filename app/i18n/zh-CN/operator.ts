@@ -98,6 +98,31 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentialTypes.error.nameRequired": "两种语言的名称都要填。",
   "operator.credentialTypes.error.nameInvalid": "名称含有不被支持的字符。",
   "operator.credentialTypes.error.nameTooLong": "名称不能超过 80 个字符。",
+  // Credential 审核队列（#497，Credential 6/11）：待审核申请，通过要填
+  // 到期日，驳回不填；导航入口由 #14 的最后一张子票接上。
+  "operator.credentials.metaTitle": "资质审核 · Labors",
+  "operator.credentials.title": "资质审核",
+  "operator.credentials.description":
+    "Worker 提交的待审核资质申请，按提交时间从早到晚排。",
+  "operator.credentials.typesLink": "资质类型",
+  "operator.credentials.column.worker": "Worker",
+  "operator.credentials.column.type": "资质",
+  "operator.credentials.column.licence": "执照号",
+  "operator.credentials.column.submittedAt": "提交时间",
+  "operator.credentials.column.photo": "照片",
+  "operator.credentials.field.expiry": "到期日",
+  "operator.credentials.field.expiryHelp":
+    "格式 YYYY-MM-DD，按新西兰日期理解，当天整天有效。",
+  "operator.credentials.approve": "通过",
+  "operator.credentials.approving": "通过中…",
+  "operator.credentials.reject": "驳回",
+  "operator.credentials.rejecting": "驳回中…",
+  "operator.credentials.empty": "没有待审核的申请。",
+  "operator.credentials.emptyDescription": "新的申请会出现在这里等待审核。",
+  "operator.credentials.error.expiryInvalid":
+    "请填晚于今天的日期，格式 YYYY-MM-DD。",
+  "operator.credentials.error.notPending": "这条申请已经被审核过了。",
+  "operator.credentials.error.notFound": "这条申请已经不存在。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
   // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；批次抽屉在后续子票。

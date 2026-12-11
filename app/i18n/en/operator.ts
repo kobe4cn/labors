@@ -102,6 +102,34 @@ export default {
   "operator.credentialTypes.error.nameRequired": "Fill in the name in both languages.",
   "operator.credentialTypes.error.nameInvalid": "Enter a valid name.",
   "operator.credentialTypes.error.nameTooLong": "Keep the name within 80 characters.",
+  // Credential review queue (#497, Credential 6/11): pending applications,
+  // approve with an expiry date or reject; the nav entry lands with the last
+  // sub-ticket of #14, so keys live under their own prefix.
+  "operator.credentials.metaTitle": "Credential review · Labors",
+  "operator.credentials.title": "Credential review",
+  "operator.credentials.description":
+    "Pending Credential applications from Workers, oldest first.",
+  "operator.credentials.typesLink": "Credential types",
+  "operator.credentials.column.worker": "Worker",
+  "operator.credentials.column.type": "Credential",
+  "operator.credentials.column.licence": "Licence no.",
+  "operator.credentials.column.submittedAt": "Submitted",
+  "operator.credentials.column.photo": "Photo",
+  "operator.credentials.field.expiry": "Expiry date",
+  "operator.credentials.field.expiryHelp":
+    "YYYY-MM-DD, New Zealand time; the credential is valid through the end of that day.",
+  "operator.credentials.approve": "Approve",
+  "operator.credentials.approving": "Approving…",
+  "operator.credentials.reject": "Reject",
+  "operator.credentials.rejecting": "Rejecting…",
+  "operator.credentials.empty": "No pending applications.",
+  "operator.credentials.emptyDescription":
+    "New applications will appear here for review.",
+  "operator.credentials.error.expiryInvalid":
+    "Enter a future date in YYYY-MM-DD format.",
+  "operator.credentials.error.notPending":
+    "This application was already reviewed.",
+  "operator.credentials.error.notFound": "This application no longer exists.",
   // Completion evidence types per category (#8 decision)
   "operator.evidence.pickup-delivery": "Pickup + delivery photos",
   "operator.evidence.before-after": "Before / after photos",
