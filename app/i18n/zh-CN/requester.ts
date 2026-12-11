@@ -59,6 +59,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.error.endNotAfterStart": "结束时间必须晚于开始时间。",
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
   "requester.postJob.error.categoryUnavailable": "请选择一个可用的类别。",
+  // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
+  "requester.postJob.error.equipmentInvalid":
+    "请从列表里选择所需装备（轿车、Ute、厢式货车或拖车）。",
   // Price Guide 区间与偏低提示（#395）：金额与百分比在代码里拼在前后半句之间。
   "requester.postJob.priceGuide.rangePrefix": "建议价格区间：",
   "requester.postJob.priceGuide.belowPrefix": "这一价格比建议区间下限低 ",

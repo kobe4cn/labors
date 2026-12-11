@@ -35,6 +35,8 @@ import { DisputeAlreadyExistsError } from "../core/dispute";
 import { disputeStoreContract } from "../core/dispute-contract";
 import {
   createWarrantyClaims,
+  GuaranteeAmountError,
+  guaranteePaidForJob,
   WarrantyClaimAlreadyOpenError,
   WarrantyClaimStateError,
 } from "../core/warranty-claim";
@@ -1857,6 +1859,59 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       amount: 8_000,
       jobId: raised.jobId,
     });
+  });
+
+  it("端到端 + 并发（#421）：同一 Assignment 两张 Claim 各 60.00 同时 guarantee，累计上限只放一个过，合计不超 Job 价格", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    const claims = createWarrantyClaims({ clock, repo, store });
+    // 两张都到 refused（refused 不算未结，第二张能开）
+    const first = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", first.id);
+    const second = await claims.raise("r1", assignment.id, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await claims.refuse("w1", second.id);
+
+    // 两个连接同时对不同 Claim 各赔 60.00（单次都低于 100.00 上限）：
+    // 没有 Assignment 行锁时两个事务都读到已赔 0，双双成功共赔 120.00。
+    // 先预热 poolB：冷连接的握手延迟能到几百毫秒，会让第二个事务在
+    // 第一个提交之后才开始，race 根本不发生。
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      await poolB.query("select 1");
+      const storeB = new PostgresWarrantyClaimStore(poolB);
+      const claimsB = createWarrantyClaims({
+        clock,
+        repo: new PostgresRepository(poolB),
+        store: storeB,
+      });
+      const results = await Promise.allSettled([
+        claims.guarantee("op-finance", first.id, "60.00"),
+        claimsB.guarantee("op-finance", second.id, "60.00"),
+      ]);
+      const fulfilled = results.filter((r) => r.status === "fulfilled");
+      const rejected = results.filter((r) => r.status === "rejected");
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      const failure = rejected[0];
+      assert(failure?.status === "rejected");
+      expect(failure.reason).toBeInstanceOf(GuaranteeAmountError);
+    } finally {
+      await poolB.end();
+    }
+
+    // 该 Job 的 Guarantee 赔付合计 = 60.00，不超过上限 100.00（Job 价格）
+    const payoutTotal = guaranteePaidForJob(
+      await repo.listLedgerEntries(),
+      first.jobId,
+    );
+    expect(payoutTotal).toBe(6_000);
   });
 
   it("权限列空值 / 脏值的 Operator：guaranteeWarrantyClaim 按最小权限（general）403（#331 AC3）", async () => {
