@@ -103,6 +103,8 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 - prep 判断票是否涉及登录、会话、权限门禁、跨站防护（CSRF、XSS、响应头加固）、凭证、支付、打款、账本或费用计算；涉及就给票打 `sandcastle:human-merge` 标签（`gh issue edit <n> --add-label sandcastle:human-merge`），拆票时每张子票分别判断。这类改动常写在普通页面路由里，`protectedPaths` 拦不住；带这个标签的票全部通过后也只留 PR，等人合并。
 
+- Web 服务必须支持多实例（人已决定，2026-12-11）：同一份代码会以多个实例跑在负载均衡后面，将来 Requester、Worker、Operator 也可能分开部署。所以 Web 进程里不能保存跨请求的业务状态（进程内 Map / 数组 / 计数器、限流、锁、订阅列表）、不能把文件写到本地磁盘给后续请求读（照片走 S3）、不能启动定时器或后台任务。需要互斥用数据库锁（`exclusive` / advisory lock），需要定时执行的规则放进独立调度进程（`npm run scheduler`，#560）。审查时发现违反这条的写法按阻断处理。
+
 ## 合并冲突
 
 - `package-lock.json`：不要手工合并。先解决 `package.json` 的冲突，再跑 `npm install --package-lock-only` 重新生成锁文件，提交信息写「重新生成 package-lock.json」。
