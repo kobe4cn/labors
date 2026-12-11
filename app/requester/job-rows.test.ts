@@ -98,6 +98,38 @@ describe("requesterJobRows", () => {
     expect(rows[0]!.serviceFeeCents).toBe(900);
   });
 
+  it("Service Fee 是账本净额：from FEE 的分录要扣掉（退款后不再虚高）", () => {
+    // #394：改价 / 取消会写 from FEE 的退款分录（如降价的差额退款），
+    // 显示毛额会把已退的 Service Fee 算成还在收。
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", price: 12000 })],
+      [],
+      [
+        {
+          id: "entry-1",
+          at: new Date("2027-01-01T00:00:00Z"),
+          from: "REQUESTER:requester-1",
+          to: "FEE",
+          amount: 900,
+          jobId: "job-1",
+          memo: "Service Fee",
+        },
+        {
+          id: "entry-2",
+          at: new Date("2027-01-02T00:00:00Z"),
+          from: "FEE",
+          to: "REQUESTER:requester-1",
+          amount: 100,
+          jobId: "job-1",
+          memo: "Refund Service Fee",
+        },
+      ],
+    );
+
+    expect(rows[0]!.serviceFeeCents).toBe(800);
+  });
+
   it("Service Fee 不等于按任何费率算出的值时，照账本显示，不重算", () => {
     // 777 / 15000 ≈ 5.18%，不是任何整费率；以账本为准。
     const rows = requesterJobRows(
