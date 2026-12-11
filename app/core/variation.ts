@@ -5,7 +5,7 @@
  * 2 小时超时的票复用 respondToLatestVariation）。说明是用户内容，
  * 口径照 Job 地址的自由文本字段（app/core/job-address.ts）：trim 后
  * 非空、无控制字符、长度上限内；斜杠、@、非 ASCII 原样放行。
- * 后续票在这里加 callOutFeeFor、isVariationExpired。
+ * 后续票在这里加 callOutFeeFor。
  */
 import { serviceFeeFor } from "./category";
 import type { Cents } from "./money";
@@ -99,4 +99,25 @@ export function respondToLatestVariation(
   }
   variations[variations.length - 1] = { ...latest, status, respondedAt: now };
   return { ...assignment, variations };
+}
+
+/**
+ * Requester 回应 Variation 的窗口：提出后 2 小时未回应，由
+ * advanceToNow 的 autoRejectVariationDue 视为拒绝（#400 拆 2/2）。
+ */
+export const VARIATION_RESPONSE_WINDOW_MS = 2 * 3600_000;
+
+/**
+ * 到期判定（#400 拆 2/2）：Assignment 仍是 checkedIn、最后一条
+ * Variation 仍是 pending，且距它的 proposedAt 满 2 小时（>=，与
+ * 48/72 小时规则一致）。只看最后一条：更早的条目已是终态，不参与
+ * 计算（写法照 acceptance.ts 的 isReworkExpired）。
+ */
+export function isVariationExpired(a: Assignment, now: Date): boolean {
+  if (a.status !== "checkedIn" || !hasPendingVariation(a)) {
+    return false;
+  }
+  // hasPendingVariation 已保证最后一条存在且为 pending
+  const proposedAt = a.variations[a.variations.length - 1].proposedAt;
+  return now.getTime() - proposedAt.getTime() >= VARIATION_RESPONSE_WINDOW_MS;
 }
