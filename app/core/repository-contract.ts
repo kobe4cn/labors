@@ -4,6 +4,7 @@ import type { Lang } from "../i18n";
 import { controlChars } from "../test/malicious-inputs";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import type { NewLedgerEntry } from "./ledger";
+import { isGrabRejectedError } from "./marketplace/assignments";
 import {
   CategoryNotFoundError,
   OperatorPermissionNotAllowedError,
@@ -93,6 +94,18 @@ function newJob(n: number): NewJob {
         }
       : {}),
   };
+}
+
+/**
+ * #479 的重叠拦截用例要可控的 Time Window：按当天 09:00Z 起的小时数
+ * 取区间（newJob 默认是 [9,12)）。
+ */
+function newJobWithWindow(n: number, startHour: number, endHour: number): NewJob {
+  const at = (hour: number) =>
+    new Date(
+      new Date("2026-01-05T09:00:00.000Z").getTime() + (hour - 9) * 3_600_000,
+    );
+  return { ...newJob(n), timeWindow: { start: at(startHour), end: at(endHour) } };
 }
 
 /** 契约用例的前置步骤：claim 失败说明实现有 bug，直接抛错终止用例。 */
@@ -486,6 +499,85 @@ export function repositoryContract(
         await repo.claimJob("missing", "worker-1", GRABBED_AT),
       ).toBeUndefined();
       expect(await repo.listAssignments()).toEqual([assignment]);
+    });
+
+    it("claimJob 拒绝与该 Worker 进行中 Assignment 时间段重叠的 Job（GrabRejectedError，#479）；首尾相接、不同 Worker、已 accepted 都不拦", async () => {
+      const job1 = await repo.saveJob(newJobWithWindow(1, 9, 12));
+      const claimed = await claimOrFail(repo, job1.id, "worker-1");
+
+      // 与 job1 的 [9,12) 重叠：拒绝，Job 保持 open、Assignment 不多
+      const overlap = await repo.saveJob(newJobWithWindow(3, 10, 14));
+      const rejection = await repo.claimJob(overlap.id, "worker-1", GRABBED_AT).then(
+        (value) => {
+          throw new Error(`claimJob 意外成功：${value?.id}`);
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("timeWindowOverlap");
+      }
+      expect((await repo.getJob(overlap.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([claimed]);
+
+      // 首尾相接（job1 的 end == 这张的 start）不算重叠
+      const adjacent = await repo.saveJob(newJobWithWindow(5, 12, 14));
+      expect(
+        await repo.claimJob(adjacent.id, "worker-1", GRABBED_AT),
+      ).toBeDefined();
+
+      // 不同 Worker 的时间段互不影响
+      const otherWorker = await repo.saveJob(newJobWithWindow(7, 9, 12));
+      expect(
+        await repo.claimJob(otherWorker.id, "worker-2", GRABBED_AT),
+      ).toBeDefined();
+
+      // job1 推进到 accepted 后不算进行中：同一 Worker 能抢重叠的新单
+      //（新单与 adjacent 的 [12,14) 首尾相接，只测 accepted 这一条）
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-06T09:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          accepted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toBeDefined();
+      const after = await repo.saveJob(newJobWithWindow(9, 9, 12));
+      expect(
+        await repo.claimJob(after.id, "worker-1", GRABBED_AT),
+      ).toBeDefined();
+    });
+
+    it("同一 Worker 并发 claimJob 两张重叠单（Promise.all）只成功一张，另一张抛 GrabRejectedError 且 Job 仍 open（#479）", async () => {
+      // 两张互相重叠的单（[9,12) 与 [10,14)）：哪张先落地不定，但同一
+      // Worker 只能拿到一张（不能假定 Promise.all 里第一个请求获胜）
+      const a = await repo.saveJob(newJobWithWindow(1, 9, 12));
+      const b = await repo.saveJob(newJobWithWindow(3, 10, 14));
+      const results = await Promise.all(
+        [a, b].map((job) =>
+          repo
+            .claimJob(job.id, "worker-1", GRABBED_AT)
+            .then(
+              (value) => ({ job, ok: true as const, value }),
+              (error: unknown) => ({ job, ok: false as const, error }),
+            ),
+        ),
+      );
+
+      const succeeded = results.filter((r) => r.ok);
+      const rejected = results.filter((r) => !r.ok);
+      expect(succeeded).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+      if (isGrabRejectedError(rejected[0].error)) {
+        expect(rejected[0].error.code).toBe("timeWindowOverlap");
+      }
+      expect((await repo.getJob(succeeded[0].job.id))?.status).toBe("grabbed");
+      expect((await repo.getJob(rejected[0].job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toHaveLength(1);
     });
 
     it("transitionAssignment 期望状态不符或 id 不存在返回 undefined；成功时整体覆盖", async () => {

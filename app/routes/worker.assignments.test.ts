@@ -49,13 +49,15 @@ const PHOTO = new Uint8Array([1, 2, 3]);
 
 /**
  * 一张走到 Accepted 的单（worker 抢 + 全程推进，requester 验收）：
- * 返回 Assignment id。
+ * 返回 Assignment id。同一用例里还有别的被抢单时传 slot 错开时间段
+ *（#479：同一 Worker 抢重叠单会被拦截）。
  */
 async function seedAcceptedAssignment(
   marketplace: Awaited<ReturnType<typeof loadAssignments>>["marketplace"],
   title: string,
+  slot = 0,
 ): Promise<string> {
-  const job = await seedOpenJob(workerRouteState.repo!);
+  const job = await seedOpenJob(workerRouteState.repo!, undefined, { slot });
   await workerRouteState.repo!.updateJob({ ...job, title });
   const grabbed = await marketplace.grab("worker-1", job.id);
   const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
@@ -139,6 +141,7 @@ describe("/worker/assignments loader：本人的分组列表", () => {
     const acceptedId = await seedAcceptedAssignment(
       marketplace,
       "House cleaning",
+      1,
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -168,7 +171,7 @@ describe("/worker/assignments loader：本人的分组列表", () => {
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
     await marketplace.grab("worker-1", open.id);
-    await seedAcceptedAssignment(marketplace, "House cleaning");
+    await seedAcceptedAssignment(marketplace, "House cleaning", 1);
     const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
     const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
@@ -191,7 +194,9 @@ describe("/worker/assignments loader：本人的分组列表", () => {
       "worker-1",
       new Date("2027-01-10T09:00:00Z"),
     );
-    const second = await seedOpenJob(workerRouteState.repo!);
+    const second = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
     const secondAssignment = await workerRouteState.repo!.claimJob(
       second.id,
       "worker-1",
