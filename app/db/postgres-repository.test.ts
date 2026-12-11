@@ -113,6 +113,7 @@ describePg("迁移", () => {
         "jobs",
         "categories",
         "assignments",
+        "ratings",
         "ledger_entries",
         "payouts",
         "system_state",

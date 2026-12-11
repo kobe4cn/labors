@@ -17,12 +17,14 @@ import type {
   CreateCategoryResult,
   Job,
   NewJob,
+  NewRating,
   Organization,
   OrganizationMember,
   OrganizationMemberRemoval,
   OtpChallenge,
   OperatorPermission,
   Payout,
+  Rating,
   Rejection,
   Repository,
   SystemState,
@@ -37,6 +39,7 @@ import {
   isOperatorPermission,
   OrganizationMemberExistsError,
   PhoneAlreadyRegisteredError,
+  RatingAlreadyExistsError,
 } from "../core/ports";
 import * as schema from "./schema";
 
@@ -70,6 +73,7 @@ type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
 type OtpChallengeRow = typeof schema.otpChallenges.$inferSelect;
 type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
+type RatingRow = typeof schema.ratings.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -207,6 +211,19 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.reminderSentAt !== null) assignment.reminderSentAt = row.reminderSentAt;
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
   return assignment;
+}
+
+/** ratings 行到 Rating 的映射（#480）；列全部非空，没有可省的键。 */
+function ratingFromRow(row: RatingRow): Rating {
+  return {
+    id: row.id,
+    assignmentId: row.assignmentId,
+    raterSide: row.raterSide,
+    raterId: row.raterId,
+    rateeId: row.rateeId,
+    score: row.score,
+    createdAt: row.createdAt,
+  };
 }
 
 /** jsonb 里没有 Date：evidence.submittedAt 读回来是字符串，要转回 Date。 */
@@ -788,6 +805,56 @@ export class PostgresRepository implements Repository {
       )
       .returning({ id: schema.assignments.id });
     return rows.length;
+  }
+
+  async saveRating(rating: NewRating): Promise<Rating> {
+    try {
+      const rows = await this.db
+        .insert(schema.ratings)
+        .values({
+          id: crypto.randomUUID(),
+          assignmentId: rating.assignmentId,
+          raterSide: rating.raterSide,
+          raterId: rating.raterId,
+          rateeId: rating.rateeId,
+          score: rating.score,
+          createdAt: rating.createdAt,
+        })
+        .returning();
+      return ratingFromRow(rows[0]);
+    } catch (error) {
+      // core 的 rateAssignment 先查后存，并发下同时插入靠
+      // (assignment_id, rater_side) 唯一约束兜底，转成业务错误不冒
+      // 500（同 organization_members_org_user_unique 的写法）。
+      if (isUniqueViolationOn(error, "ratings_assignment_rater_side_unique")) {
+        throw new RatingAlreadyExistsError();
+      }
+      throw error;
+    }
+  }
+
+  async ratingSummaryFor(rateeId: string): Promise<{
+    average: number | null;
+    count: number;
+  }> {
+    // 调用方传来的 id 直接进来（同 getAssignment）：形状不对（含 NUL
+    // 会让 PG 抛错的串）按「无评分」处理，不碰数据库。
+    if (!isPlausibleId(rateeId)) {
+      return { average: null, count: 0 };
+    }
+    // avg 返回 numeric 字符串、count 返回 bigint 字符串，都要转成
+    // number 才能和内存 fake 一致（契约用例比对）。
+    const rows = await this.db
+      .select({
+        average: sql<string | null>`avg(${schema.ratings.score})`,
+        count: sql<string>`count(*)`,
+      })
+      .from(schema.ratings)
+      .where(eq(schema.ratings.rateeId, rateeId));
+    return {
+      average: rows[0].average === null ? null : Number(rows[0].average),
+      count: Number(rows[0].count),
+    };
   }
 
   async appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry> {
