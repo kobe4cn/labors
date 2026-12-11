@@ -11,7 +11,7 @@ import { t, type Lang } from "../i18n";
 
 // home 没有自己的 loader，meta 从 matches 里找根路由的语言；测试只喂它
 // 会读的字段，其余（location、params 等）不影响行为，按仓库测试惯例
-// （app/routes/dev.ui.test.ts 的 as Route.MetaArgs）断言一次。
+// （app/routes/dev.ui.test.tsx 的 as Route.MetaArgs）断言。
 function metaWithRootLang(lang: Lang | undefined) {
   const rootMatch =
     lang === undefined
