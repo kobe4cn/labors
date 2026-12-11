@@ -115,8 +115,7 @@ export const jobs = pgTable("jobs", {
   publishedBy: text("published_by"),
   /**
    * Job 要求的 Equipment（#378，GLOSSARY「Equipment」）：取值在
-   * EQUIPMENT_IDS 白名单里，空数组 = 不要求。本片只加列，
-   * 读写在下一张票。
+   * EQUIPMENT_IDS 白名单里，空数组 = 不要求，NULL（旧 Job）= 不要求。
    */
   requiredEquipment: jsonb("required_equipment").$type<EquipmentId[]>(),
 });

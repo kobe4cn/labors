@@ -1,0 +1,40 @@
+/**
+ * Job 对 Worker 的可见性判定（#386，ADR 0009，GLOSSARY「Service Area」）。
+ * 纯函数，接入命令层（listOpenJobs 过滤）在 #387。
+ *
+ * 三个条件全满足才可见：
+ * 1. Category 匹配：Job 的 category.categoryId 在 Worker 的 categoryIds 里；
+ * 2. Equipment 满足：Worker 拥有 Job 要求的全部 Equipment，Job 不要求
+ *    （undefined 或空数组）视为满足；
+ * 3. 在 Service Area 内：Job 的 suburb 与 Worker 的常驻 suburb 都能在
+ *    中心点表里查到，且两点 haversine 距离不超过半径（正好等于半径算
+ *    可见，ADR 0009）。
+ *
+ * Reliability 与 Credential 限制的是 Grab，不参与可见性判定
+ * （GLOSSARY「Reliability」）。不判断 job.status：调用方（listOpenJobs）
+ * 已按 open 过滤。常驻 suburb 属于位置隐私数据（ports.ts），不写进
+ * 日志或错误信息。
+ */
+import { haversineKm } from "./geo";
+import { lookupSuburb } from "./nz-suburbs";
+import type { Job, WorkerProfile } from "./ports";
+
+export function isJobVisibleToWorker(
+  profile: WorkerProfile | undefined,
+  job: Job,
+): boolean {
+  // Worker 没填资料：所有 Job 都不可见。
+  if (profile === undefined) return false;
+  // #173 之前的旧 Job 没有 Category 快照，显式判断，不靠 includes(undefined)。
+  if (job.category === undefined) return false;
+  if (!profile.categoryIds.includes(job.category.categoryId)) return false;
+  const requiredEquipment = job.requiredEquipment ?? [];
+  if (!requiredEquipment.every((e) => profile.equipment.includes(e))) {
+    return false;
+  }
+  const jobCenter = lookupSuburb(job.addressSuburb, job.addressCity);
+  const homeCenter = lookupSuburb(profile.homeSuburb, profile.homeCity);
+  // 任一 suburb 查不到都不可见：不降级到城市中心点（ADR 0009）。
+  if (jobCenter === undefined || homeCenter === undefined) return false;
+  return haversineKm(homeCenter, jobCenter) <= profile.radiusKm;
+}
