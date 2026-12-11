@@ -18,6 +18,9 @@ export const workerRouteState = {
   clock: undefined as FakeClock | undefined,
   // 网关提到共享 state：需要断言「跨站 POST 不扣款」时读 charges。
   gateway: undefined as FakePaymentGateway | undefined,
+  // 支付网关可用性（#394）：requester 详情页的加价入口按它显隐
+  //（真实实现是 !isProduction()），测试里由用例驱动；默认可用。
+  paymentAvailable: true,
 };
 
 /** beforeEach 用：换一套干净的 repo / 时钟 / 网关。 */
@@ -26,6 +29,7 @@ export function resetWorkerRouteState(): void {
   // 时钟取明天开始的窗口附近：publishJob / grab 的校验都要求时间窗不早于现在。
   workerRouteState.clock = new FakeClock(new Date("2027-01-10T08:00:00Z"));
   workerRouteState.gateway = new FakePaymentGateway();
+  workerRouteState.paymentAvailable = true;
 }
 
 /** repository.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）。 */
@@ -60,8 +64,8 @@ export async function workerRouteMarketplaceModule() {
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),
-    // worker 路由不读这个开关；给个与实现同形的占位。
-    isPaymentGatewayAvailable: () => true,
+    // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
+    isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
   };
 }
 
