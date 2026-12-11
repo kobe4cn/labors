@@ -271,6 +271,19 @@ describe("applyForCredential 命令（FakeClock + InMemoryRepository）", () => 
     };
   }
 
+  it("不注入 newId（生产路径）：用 crypto.randomUUID 生成 id，不因脱离 this 调用而抛错", async () => {
+    const { newId: _unused, ...deps } = await setup();
+    const saved = await applyForCredential(deps, deps.worker.id, {
+      typeId: "electrician",
+      licenceNumber: "EW-1234567",
+      photo: "photo-bytes",
+    });
+    expect(saved.id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(await deps.repo.listWorkerCredentials(deps.worker.id)).toHaveLength(1);
+  });
+
   it("合法申请：存照片、写一条 pending 记录并返回", async () => {
     const deps = await setup();
     const saved = await applyForCredential(
