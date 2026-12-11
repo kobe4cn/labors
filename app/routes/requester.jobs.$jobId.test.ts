@@ -351,7 +351,7 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
         beforePhotoRef: undefined,
         beforePhotoRefs: ["before-multi-1", "before-multi-2"],
       },
-      { status: "evidenceSubmitted", rejections: assignment.rejections.length },
+      { status: "evidenceSubmitted", rejections: assignment.rejections.length, variations: 0, variationPending: false },
     );
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
@@ -369,17 +369,34 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
   it("带已批准 Variation 时 payableCents 计入（Job 价格 + 已批准金额）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedEvidenceSubmitted(marketplace);
-    // 本阶段还没有提出 / 审批 Variation 的流程（#18），直接写进仓库模拟已批准
+    // 审批 Variation 的流程在后续票（#18 拆票），直接写进仓库模拟已批准
     //（写法同 marketplace.test.ts「带已批准 Variation 时 Acceptance 记账」）。
+    const NOW = new Date("2026-12-08T08:00:00.000Z");
     await workerRouteState.repo!.transitionAssignment(
       {
         ...assignment,
         variations: [
-          { amount: 2500, status: "approved" },
-          { amount: 999, status: "pending" },
+          {
+            amount: 2500,
+            status: "approved",
+            note: { text: "Stairs", lang: "en" },
+            proposedAt: NOW,
+            respondedAt: NOW,
+          },
+          {
+            amount: 999,
+            status: "pending",
+            note: { text: "Second mover", lang: "en" },
+            proposedAt: NOW,
+          },
         ],
       },
-      { status: "evidenceSubmitted", rejections: assignment.rejections.length },
+      {
+        status: "evidenceSubmitted",
+        rejections: assignment.rejections.length,
+        variations: 0,
+        variationPending: false,
+      },
     );
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 

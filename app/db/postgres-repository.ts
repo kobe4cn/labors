@@ -26,6 +26,7 @@ import type {
   SystemState,
   User,
   UserRole,
+  Variation,
   WorkerProfile,
 } from "../core/ports";
 import {
@@ -150,7 +151,7 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
     requesterId: row.requesterId,
     status: row.status,
     grabbedAt: row.grabbedAt,
-    variations: row.variations,
+    variations: variationsFromJson(row.variations),
     rejections: rejectionsFromJson(row.rejections),
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
@@ -213,6 +214,23 @@ function rejectionsFromJson(value: Rejection[]): Rejection[] {
   return value.map((rejection) => ({
     ...rejection,
     rejectedAt: new Date(rejection.rejectedAt),
+  }));
+}
+
+/**
+ * 同上（#18）：variations jsonb 里 proposedAt / respondedAt / withdrawnAt
+ * 读回来是字符串，都要转回 Date；后两个只在已响应 / 已退出时才出现。
+ */
+function variationsFromJson(value: Variation[]): Variation[] {
+  return value.map((variation) => ({
+    ...variation,
+    proposedAt: new Date(variation.proposedAt),
+    ...(variation.respondedAt === undefined
+      ? {}
+      : { respondedAt: new Date(variation.respondedAt) }),
+    ...(variation.withdrawnAt === undefined
+      ? {}
+      : { withdrawnAt: new Date(variation.withdrawnAt) }),
   }));
 }
 
@@ -576,19 +594,24 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : assignmentFromRow(rows[0]);
   }
 
-  async transitionAssignmentWithEntry(
+  async transitionAssignmentWithEntries(
     next: Assignment,
     expected: AssignmentPrecondition,
-    entry: NewLedgerEntry,
+    entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined> {
-    // 一个事务（同一连接）里完成条件更新与账本追加：账本写入失败时
-    // 状态更新一起回滚，与 InMemoryRepository 的语义一致（#99）。
+    // 一个事务（同一连接）里完成条件更新与多笔账本追加：任一笔写入
+    // 失败时状态更新一起回滚，与 InMemoryRepository 的语义一致（#99、
+    // #18 的多笔原子记账）。
     return this.db.transaction(async (tx) => {
       const rows = await this.updateAssignmentWhere(tx, next, expected);
       if (rows.length === 0) {
         return undefined;
       }
-      await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      if (entries.length > 0) {
+        await tx
+          .insert(schema.ledgerEntries)
+          .values(entries.map(ledgerValues));
+      }
       return assignmentFromRow(rows[0]);
     });
   }
@@ -597,6 +620,11 @@ export class PostgresRepository implements Repository {
    * transitionAssignment 与带账本的原子版共用的条件更新。
    * 条件比 status 多一项 rejections 条数：Rework 让状态能转一圈回到
    * 原值，只比 status 认不出这种并发覆盖（#102 review：ABA）。
+   * Variation 两个条件（#18）用 jsonb 表达：variations 条数 =
+   * jsonb_array_length；最后一条 pending ⇔ 取数组末元素（无元素时
+   * jsonb NULL，->> 'status' 也 NULL）不等于 'pending'。条数挡同一
+   * 快照上的两次提出互相覆盖，pending 标志挡「读快照后才出现待批准
+   * 项」的并发窗口（否则待批准期间禁止完工的判断会被旧快照绕过）。
    */
   private async updateAssignmentWhere(
     db: Pick<Db, "update">,
@@ -641,6 +669,13 @@ export class PostgresRepository implements Repository {
             sql`jsonb_array_length(${schema.assignments.rejections})`,
             expected.rejections,
           ),
+          eq(
+            sql`jsonb_array_length(${schema.assignments.variations})`,
+            expected.variations,
+          ),
+          expected.variationPending
+            ? sql`${schema.assignments.variations} -> -1 ->> 'status' = 'pending'`
+            : sql`(${schema.assignments.variations} -> -1 ->> 'status') IS DISTINCT FROM 'pending'`,
         ),
       )
       .returning();

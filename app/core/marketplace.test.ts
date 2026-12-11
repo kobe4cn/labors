@@ -2175,7 +2175,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
   it("带已批准 Variation 时 Acceptance 按 Job 价格 + 已批准金额记账", async () => {
     const { marketplace, repo, job, assignment } = await submittedAssignment();
-    // 本阶段还没有提出 / 审批 Variation 的流程（#18），直接写进仓库模拟已批准
+    // 审批 Variation 的流程在后续票（#18 拆票），直接写进仓库模拟已批准
     const current = await marketplace.getAssignment(assignment.id);
     if (current === undefined) {
       throw new Error("前置 assignment 不存在");
@@ -2184,11 +2184,27 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       {
         ...current,
         variations: [
-          { amount: 2_500, status: "approved" },
-          { amount: 999, status: "pending" },
+          {
+            amount: 2_500,
+            status: "approved",
+            note: { text: "Stairs", lang: "en" },
+            proposedAt: NOW,
+            respondedAt: NOW,
+          },
+          {
+            amount: 999,
+            status: "pending",
+            note: { text: "Second mover", lang: "en" },
+            proposedAt: NOW,
+          },
         ],
       },
-      { status: "evidenceSubmitted", rejections: current.rejections.length },
+      {
+        status: "evidenceSubmitted",
+        rejections: current.rejections.length,
+        variations: 0,
+        variationPending: false,
+      },
     );
 
     await marketplace.accept("r1", assignment.id);

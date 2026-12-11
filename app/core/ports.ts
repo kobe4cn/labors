@@ -81,10 +81,31 @@ export type AssignmentStatus =
   | "accepted"
   | "disputed";
 
-/** 发布后追加金额的申请（GLOSSARY：Variation）；提出与审批在 #18。 */
+/**
+ * Variation 的状态（GLOSSARY：Variation）：Worker 提出后 pending，
+ * Requester 批准 / 拒绝后终态；#402 的免责退出会新增 withdrawn 终态
+ * （不在本票）。同一 Assignment 的 variations 里只有最后一条可能
+ * 是 pending——有待批准项时不允许再提、也不允许提交完工。
+ */
+export type VariationStatus = "pending" | "approved" | "rejected";
+
+/**
+ * 发布后追加金额的申请（GLOSSARY：Variation）；提出在 #18（本票），
+ * 审批在后续票。说明是用户内容，照 CompletionEvidence.note 用
+ * LocalizedText 保存原文和原文语言。
+ */
 export interface Variation {
   amount: Cents;
-  status: "pending" | "approved" | "rejected";
+  status: VariationStatus;
+  note: LocalizedText;
+  proposedAt: Date;
+  /** 批准 / 拒绝的时刻；仍为 pending 时无此键。 */
+  respondedAt?: Date;
+  /**
+   * Worker 被拒后免责退出的时刻（#402 会用到）：本票只存不读。
+   * 同样只有退出后才出现。
+   */
+  withdrawnAt?: Date;
 }
 
 /**
@@ -159,16 +180,24 @@ export interface Assignment {
 
 /**
  * 条件更新 Assignment 的前置条件（transitionAssignment /
- * transitionAssignmentWithEntry）：存储里该 id 的 Assignment 必须
+ * transitionAssignmentWithEntries）：存储里该 id 的 Assignment 必须
  * status 与 rejections 条数都同调用方读到的快照一致才算「没被并发
  * 推进」。只比 status 不够：Rework 让状态能转一圈回到原值
  * （evidenceSubmitted → rejected → evidenceSubmitted），要把 rejections
  * 条数一起比，条件更新才认得出这种并发覆盖（#102 review：ABA）。
+ * Variation（#18）加两个字段：variations 条数挡住「同一快照上两次
+ * 提出，第二次把第一笔悄悄覆盖」；最后一条是否 pending 挡住
+ * 「读快照时还没有待批准项、落库前别人提了一笔」——否则待批准期间
+ * 禁止提交完工的判断会被旧快照绕过。
  */
 export interface AssignmentPrecondition {
   status: AssignmentStatus;
   /** 调用方读到的快照里 rejections 的条数。 */
   rejections: number;
+  /** 调用方读到的快照里 variations 的条数。 */
+  variations: number;
+  /** 快照里最后一条 Variation 是否 pending（variations 为空时 false）。 */
+  variationPending: boolean;
 }
 
 /**
@@ -516,18 +545,20 @@ export interface Repository {
     expected: AssignmentPrecondition,
   ): Promise<Assignment | undefined>;
   /**
-   * 条件更新 Assignment，并在同一事务里追加一条账本条目：只有该 id 的
-   * Assignment 当前满足 expected（同 transitionAssignment）时才用 next
-   * 整体覆盖并追加 entry，两步要么都落库、要么都不落库（账本写入失败
-   * 时状态更新一起回滚，重试可从原状态重做，不会留下「已验收但没
-   * 记账」）。已被并发推进或 id 不存在时什么都不写、返回 undefined。
-   * Acceptance 的「evidenceSubmitted → accepted + 记 Acceptance 账」
-   * 必须走它（#99）；PostgreSQL 适配器用一个事务（同一连接）实现。
+   * 条件更新 Assignment，并在同一事务里追加多笔账本条目（#18：原来
+   * 一次只能记一笔，Variation 批准的「补付 + Service Fee」等多笔记账
+   * 要原子落库）：只有该 id 的 Assignment 当前满足 expected（同
+   * transitionAssignment）时才用 next 整体覆盖并追加 entries，两步
+   * 要么都落库、要么都不落库（账本写入失败时状态更新一起回滚，重试
+   * 可从原状态重做，不会留下「已验收但没记账」）。已被并发推进或
+   * id 不存在时什么都不写、返回 undefined。Acceptance 的
+   * 「evidenceSubmitted → accepted + 记 Acceptance 账」必须走它（#99）；
+   * PostgreSQL 适配器用一个事务（同一连接）实现。
    */
-  transitionAssignmentWithEntry(
+  transitionAssignmentWithEntries(
     next: Assignment,
     expected: AssignmentPrecondition,
-    entry: NewLedgerEntry,
+    entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined>;
   /**
    * 条件更新 Job 并在同一事务里追加账本条目（#389）：只有该 id 的 Job
