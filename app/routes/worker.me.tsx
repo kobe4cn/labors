@@ -5,6 +5,8 @@
 // throw 给 root ErrorBoundary，#226），再 parseWorkerProfileForm 逐类拦截
 // 不可信输入，失败 400 + 字段错误、不写库，成功 saveWorkerProfile 覆盖
 // 保存。常驻 suburb 是位置隐私数据：错误只带固定错误码，不回显、不进日志。
+// #489 起页首另有只读的 Tier 卡片：当前档、统计、并发上限与下一档缺口
+//（tierProgress 派生，只下发本人的统计和规则阈值）。
 import {
   Form,
   data,
@@ -16,10 +18,12 @@ import type { Route } from "./+types/worker.me";
 
 import { requireRole } from "../auth/session.server";
 import { EQUIPMENT_IDS } from "../core/equipment";
+import { tierForWorker } from "../core/tier";
+import { tierProgress, type TierProgress } from "../core/tier-progress";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { categoryDisplayName, t } from "../i18n";
+import { categoryDisplayName, t, type Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
@@ -46,9 +50,13 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const repo = getServerRepository();
-  const [profile, categories] = await Promise.all([
+  // tierForWorker 内部也会读 listTierRules；并发上限要按当前档规则另算
+  // （tierProgress），多读一份四行的配置表代价可忽略。
+  const [profile, categories, assessment, tierRules] = await Promise.all([
     repo.getWorkerProfile(user.id),
     repo.listCategories(),
+    tierForWorker(repo, user.id),
+    repo.listTierRules(),
   ]);
   const values: ProfileValues = {
     homeSuburb: profile?.homeSuburb ?? "",
@@ -59,6 +67,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
   return {
     lang,
+    tier: tierProgress(assessment, tierRules),
     profile: values,
     // 只把启用的 Category 给表单：停用的不渲染复选框，已存 id 自然不勾
     // （票面）。显示名在服务端拼好（同 operator.categories）。
@@ -100,7 +109,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function WorkerMePage() {
-  const { lang, profile, categories } = useLoaderData<typeof loader>();
+  const { lang, tier, profile, categories } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -128,6 +137,8 @@ export default function WorkerMePage() {
         title={t(lang, "worker.me.title")}
         description={t(lang, "worker.me.description")}
       />
+      {/* Tier 卡片是只读展示，不进下面的表单（#489）。 */}
+      <TierCard lang={lang} tier={tier} />
       <Form method="post">
         <div className="flex flex-col gap-6">
           <Card>
@@ -258,5 +269,86 @@ export default function WorkerMePage() {
         </div>
       </Form>
     </div>
+  );
+}
+
+/** Tier 卡片的一行统计：标签在上、数值在下（#489）。 */
+function TierStat({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <dt className="text-sm text-muted-foreground">{label}</dt>
+      <dd className="mt-1 font-medium tabular-nums">{value}</dd>
+    </div>
+  );
+}
+
+/**
+ * 只读的 Tier 卡片（#489）：当前档、统计与并发上限；有下一档时列出缺口
+ * （还差的单数、平均分门槛、Credential），已是最高档则显示已达最高档。
+ * 数字与文案分开渲染（t 不支持插值，写法同 warranty 的「数值 + 单位」）；
+ * 平均分与门槛按一位小数显示（对齐 numeric(2,1)）。
+ */
+function TierCard({ lang, tier }: { lang: Lang; tier: TierProgress }) {
+  const average =
+    tier.stats.averageRating === null
+      ? t(lang, "worker.me.tier.noRating")
+      : tier.stats.averageRating.toFixed(1);
+  const next = tier.next;
+  return (
+    <Card>
+      <CardTitle>{t(lang, "worker.me.tier.section")}</CardTitle>
+      <dl className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <TierStat
+          label={t(lang, "worker.me.tier.current")}
+          value={t(lang, `worker.me.tier.${tier.tier}`)}
+        />
+        <TierStat
+          label={t(lang, "worker.me.tier.completedJobs")}
+          value={String(tier.stats.completedJobs)}
+        />
+        <TierStat label={t(lang, "worker.me.tier.averageRating")} value={average} />
+        <TierStat
+          label={t(lang, "worker.me.tier.ratingCount")}
+          value={String(tier.stats.ratingCount)}
+        />
+        <TierStat
+          label={t(lang, "worker.me.tier.maxConcurrent")}
+          value={String(tier.maxConcurrent)}
+        />
+      </dl>
+      {next === undefined ? (
+        <p className="mt-4 text-sm text-muted-foreground">
+          {t(lang, "worker.me.tier.reachedTop")}
+        </p>
+      ) : (
+        <div className="mt-4 border-t border-border pt-4">
+          <p className="text-sm font-medium">
+            {t(lang, "worker.me.tier.next")}
+            {t(lang, "common.punct.colon")}
+            {t(lang, `worker.me.tier.${next.tier}`)}
+          </p>
+          <ul className="mt-2 flex flex-col gap-1 text-sm text-muted-foreground">
+            {next.jobsShort > 0 && (
+              <li>
+                {t(lang, "worker.me.tier.jobsShortBefore")}{" "}
+                <span className="tabular-nums">{next.jobsShort}</span>{" "}
+                {t(lang, "worker.me.tier.jobsShortAfter")}
+              </li>
+            )}
+            {next.minAverageRating !== null && !next.ratingMet && (
+              <li>
+                {t(lang, "worker.me.tier.minAverageRating")}{" "}
+                <span className="tabular-nums">
+                  {next.minAverageRating.toFixed(1)}
+                </span>
+              </li>
+            )}
+            {next.requiresCredential && (
+              <li>{t(lang, "worker.me.tier.requiresCredential")}</li>
+            )}
+          </ul>
+        </div>
+      )}
+    </Card>
   );
 }

@@ -71,6 +71,37 @@ export default {
   "operator.categoryNew.error.nameRequired": "Fill in the name in at least one language.",
   "operator.categoryNew.error.nameInvalid": "Enter a valid name.",
   "operator.categoryNew.error.nameTooLong": "Keep the name within 80 characters.",
+  // Credential type maintenance page (#493, Credential 2/11): list, add form
+  // and activate / deactivate buttons; the nav entry lands with the last
+  // sub-ticket of #14, so keys live under their own prefix.
+  "operator.credentialTypes.metaTitle": "Credential types · Labors",
+  "operator.credentialTypes.title": "Credential types",
+  "operator.credentialTypes.description":
+    "Maintains the Credential types Workers can hold; deactivating hides a type from new use without deleting it.",
+  "operator.credentialTypes.column.id": "Key (id)",
+  "operator.credentialTypes.column.nameEn": "Name (English)",
+  "operator.credentialTypes.column.nameZhCn": "Name (简体中文)",
+  "operator.credentialTypes.column.status": "Status",
+  "operator.credentialTypes.column.actions": "Actions",
+  "operator.credentialTypes.empty": "No Credential types yet.",
+  "operator.credentialTypes.section.new": "Add a Credential type",
+  "operator.credentialTypes.field.id": "Key (id)",
+  "operator.credentialTypes.field.idHelp":
+    "Lowercase letters, digits and hyphens, up to 64 characters. Used to reference the type and cannot be changed later.",
+  "operator.credentialTypes.field.nameEn": "Name (English)",
+  "operator.credentialTypes.field.nameZhCn": "Name (简体中文)",
+  "operator.credentialTypes.field.nameHelp": "Both languages are required.",
+  "operator.credentialTypes.create": "Add type",
+  "operator.credentialTypes.creating": "Adding…",
+  "operator.credentialTypes.deactivate": "Deactivate",
+  "operator.credentialTypes.activate": "Activate",
+  "operator.credentialTypes.error.invalid":
+    "Use lowercase letters, digits and hyphens only (max. 64 characters).",
+  "operator.credentialTypes.error.reserved": "This key is reserved.",
+  "operator.credentialTypes.error.duplicate": "This id already exists.",
+  "operator.credentialTypes.error.nameRequired": "Fill in the name in both languages.",
+  "operator.credentialTypes.error.nameInvalid": "Enter a valid name.",
+  "operator.credentialTypes.error.nameTooLong": "Keep the name within 80 characters.",
   // Completion evidence types per category (#8 decision)
   "operator.evidence.pickup-delivery": "Pickup + delivery photos",
   "operator.evidence.before-after": "Before / after photos",

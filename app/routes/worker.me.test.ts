@@ -10,9 +10,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.me";
+import { DEFAULT_TIER_RULES } from "../core/tier";
+import type { Assignment } from "../core/ports";
+import { InMemoryRepository } from "../core/fakes";
 import {
   catchThrown,
   resetWorkerRouteState,
+  seedOpenJob,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
   workerRouteState,
@@ -90,6 +94,24 @@ type LoaderProfile = {
     equipment: string[];
   };
   categories: { id: string; name: string }[];
+};
+
+/** loader 下发的 tier 形状（#489，tierProgress 的返回）。 */
+type LoaderTier = {
+  tier: string;
+  stats: {
+    completedJobs: number;
+    averageRating: number | null;
+    ratingCount: number;
+  };
+  maxConcurrent: number;
+  next?: {
+    tier: string;
+    jobsShort: number;
+    minAverageRating: number | null;
+    ratingMet: boolean;
+    requiresCredential: boolean;
+  };
 };
 
 describe("/worker/me：权限门禁", () => {
@@ -241,6 +263,114 @@ describe("/worker/me loader：当前资料", () => {
     expect(result.categories).toHaveLength(14);
   });
 });
+
+describe("/worker/me loader：Tier 与升级条件（#489）", () => {
+  it("种子 worker-1：newcomer、0 单、暂无评分、并发 3；到 skilled 还差 10 单、平均分需达 4.0", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile & { tier: LoaderTier };
+
+    expect(result.tier).toEqual({
+      tier: "newcomer",
+      stats: { completedJobs: 0, averageRating: null, ratingCount: 0 },
+      maxConcurrent: 3,
+      next: {
+        tier: "skilled",
+        jobsShort: 10,
+        minAverageRating: 4,
+        ratingMet: false,
+        requiresCredential: false,
+      },
+    });
+  });
+
+  it("有 accepted 的 Assignment 和评分后统计随之变化（1 单、平均分 5、缺口 9）", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignment = await acceptedAssignment(workerRouteState.repo!, 0);
+    await workerRouteState.repo!.saveRating({
+      assignmentId: assignment.id,
+      raterSide: "requester",
+      raterId: "requester-1",
+      rateeId: "worker-1",
+      score: 5,
+      createdAt: new Date("2027-01-12T00:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as { tier: LoaderTier };
+
+    expect(result.tier.stats).toEqual({
+      completedJobs: 1,
+      averageRating: 5,
+      ratingCount: 1,
+    });
+    expect(result.tier.next).toMatchObject({ jobsShort: 9, ratingMet: true });
+  });
+
+  it("saveTierRules 改规则后（skilled 2 单、newcomer 并发 4）：缺口与并发上限随之变化", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 合法改动：完成单数门槛仍单调不降（0 ≤ 2 ≤ 50）。
+    const changed = DEFAULT_TIER_RULES.map((rule) => ({ ...rule }));
+    for (const rule of changed) {
+      if (rule.tier === "newcomer") {
+        rule.maxConcurrentAssignments = 4;
+      } else if (rule.tier === "skilled") {
+        rule.minCompletedJobs = 2;
+      }
+    }
+    await workerRouteState.repo!.saveTierRules(changed);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as { tier: LoaderTier };
+
+    expect(result.tier.maxConcurrent).toBe(4);
+    expect(result.tier.next).toMatchObject({ jobsShort: 2 });
+  });
+});
+
+/** 造一张 worker-1 已验收（accepted）的 Assignment：做法照
+ * app/core/repository-contract.ts 的 acceptedAssignment——saveJob →
+ * claim → transitionAssignment 到 accepted；直接走仓库层，不经过
+ * marketplace 的 Grab / 完工校验。 */
+async function acceptedAssignment(
+  repo: InMemoryRepository,
+  slot: number,
+): Promise<Assignment> {
+  const job = await seedOpenJob(repo, undefined, { slot });
+  const claimed = await repo.claimJob(
+    job.id,
+    "worker-1",
+    new Date("2027-01-10T09:00:00Z"),
+  );
+  if (claimed === undefined) {
+    throw new Error(`claimJob(${job.id}, worker-1) 意外返回 undefined`);
+  }
+  const accepted: Assignment = {
+    ...claimed,
+    status: "accepted",
+    acceptedAt: new Date("2027-01-11T22:00:00Z"),
+  };
+  const transitioned = await repo.transitionAssignment(accepted, {
+    status: "grabbed",
+    rejections: 0,
+    variations: 0,
+    variationPending: false,
+  });
+  if (transitioned === undefined) {
+    throw new Error("transitionAssignment 到 accepted 意外返回 undefined");
+  }
+  return transitioned;
+}
 
 describe("/worker/me action：保存", () => {
   it("合法表单：返回 saved，覆盖保存，重新走 loader 看到新值（验收标准 1）", async () => {

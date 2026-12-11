@@ -35,6 +35,12 @@ export default [
       "routes/operator.categories.$categoryId.tsx",
     ),
     route("operator/payouts", "routes/operator.payouts.tsx"),
+    // Credential 类型维护页（#493）：单页列表 + 新增 + 启用 / 停用，
+    // 导航入口由 #14 的最后一张子票接上。
+    route(
+      "operator/credential-types",
+      "routes/operator.credential-types.tsx",
+    ),
   ]),
   // /worker 本身 302 到 /worker/jobs：与 /requester 同理登记在布局之外，
   // 避免布局 loader（角色门禁）与页面 loader 的 redirect / 403 竞争完成

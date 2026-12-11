@@ -12,6 +12,7 @@ import { assertCents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
 import {
   hasPendingVariation,
+  isVariationExpired,
   respondToLatestVariation,
   variationServiceFee,
 } from "../variation";
@@ -43,7 +44,8 @@ export interface AcceptanceCommands {
    * 固定部分（#18 的决定），零费率也照写一笔 0 元的 FEE。追加金额
    * 的累计上不设上限（上限规则另开票）。越权、状态不对、没有
    * Category 快照的旧 Job（费率无从取）都在扣款之前抛错：不扣款、
-   * 不记账。2 小时超时另票（#400 拆出的超时票）。
+   * 不记账。2 小时未回应由 advanceToNow 的 autoRejectVariationDue
+   * 视为拒绝（#400 拆 2/2）。
    */
   approveVariation(
     requesterId: string,
@@ -177,6 +179,42 @@ export async function remindDue(
   }
 }
 
+/**
+ * 2 小时未回应视为拒绝（#400 拆 2/2）：advanceToNow 内置规则，在
+ * 剩 12 小时验收提醒（remindDue）之后、过期前 24 小时加价提醒
+ * （remindExpiryDue）之前执行。超时拒绝与手动拒绝同一口径：不调
+ * payments、不写账本、不发通知——拒绝（含超时拒绝）不退 Service
+ * Fee（ADR 0004），0 元的「拒绝」账目也不写（#18 的决定），
+ * respondedAt 记推进时刻。transitionAssignment 返回 undefined 说明
+ * 并发下已被 Requester 先回应（批准 / 拒绝）或提交完工抢先落库，
+ * 跳过而不是抛错中断整个推进。
+ */
+export async function autoRejectVariationDue(
+  ctx: MarketplaceContext,
+  now: Date,
+): Promise<void> {
+  const { repo } = ctx;
+  for (const current of await repo.listAssignments()) {
+    if (!isVariationExpired(current, now)) {
+      continue;
+    }
+    // 单条失败不拖垮其他规则：吞掉异常、继续下一条。到期判定只看时间，
+    // 下次推进自然重试。
+    try {
+      await repo.transitionAssignment(
+        respondToLatestVariation(current, "rejected", now),
+        preconditionOf("checkedIn", current),
+      );
+    } catch (error) {
+      // 只写 assignment id 与错误类型：message 可能含隐私
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(
+        `variation auto-reject failed for assignment ${current.id}: ${errorName}`,
+      );
+    }
+  }
+}
+
 export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCommands {
   const { clock, repo, photos, payments } = ctx;
 
@@ -251,6 +289,14 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
     async approveVariation(requesterId, assignmentId) {
       const current = await repo.getAssignment(assignmentId);
       ensureVariationRespondable(current, assignmentId, requesterId);
+      // 满 2 小时未回应已视为拒绝（#529），即使推进还没跑到也不能再批准：
+      // 在扣款之前拒掉，把「批准扣款中被超时拒绝抢先落库」的窗口收窄到
+      // 「截止前发起、扣款途中跨过截止点且推进恰好落在这几秒」。
+      if (isVariationExpired(current, clock.now())) {
+        throw new Error(
+          `variation on assignment ${assignmentId} has expired and counts as rejected`,
+        );
+      }
       // 追加的 Service Fee 按发布时快照的同一费率，所以没有快照的旧 Job
       // （#265 之前发布）不能批准：费率无从取，按默认费率重算可能和发布
       // 时不一致、多收或少退（人的决定，同 changeJobPrice）。这类 Job
@@ -292,7 +338,8 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       ];
       // 先扣款后转移，顺序照 changeJobPrice（jobs.ts）。已知缺口：
       // charge 成功但下面的条件更新返回 undefined（并发被拒绝抢先
-      // 落库）时钱已扣、未记账、不退款——网关没有 refund，接入后由
+      // 落库）时钱已扣、未记账、不退款——charge 只返回 reference，网关的
+      // refund 需要 PaymentIntent、退不了这笔，接入后由
       // #24 处理，本票与 changeJobPrice 同一口径。金额与费率都在安全
       // 整数内，过 assertCents 只是兜底（不把非整数交给网关）。
       const chargeAmount = assertCents(amount + fee);
