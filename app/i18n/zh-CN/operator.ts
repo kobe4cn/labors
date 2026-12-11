@@ -125,6 +125,26 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentials.error.notFound": "这条申请已经不存在。",
   "operator.evidence.pickup-delivery": "取货 + 送达照片",
   "operator.evidence.before-after": "前后对比照片",
+  // Tier 规则页（#603，Rating、Tier 与 Grab 限制 6a/11）：表单解析在
+  // app/operator/tier-form.ts，页面与路由在后一张子票，这里只加文案；
+  // navLink 给 #485（Operator 外壳导航）用。
+  "operator.tiers.metaTitle": "Tier 规则 · Labors",
+  "operator.tiers.title": "Tier 规则",
+  "operator.tiers.description":
+    "设置四个 Worker 档位各自的晋升条件与并发 Assignment 上限。",
+  "operator.tiers.navLink": "Tier 规则",
+  "operator.tiers.tier.newcomer": "新人",
+  "operator.tiers.tier.skilled": "熟练",
+  "operator.tiers.tier.senior": "资深",
+  "operator.tiers.tier.certified": "认证",
+  "operator.tiers.column.minCompletedJobs": "最少完成单数",
+  "operator.tiers.column.minAverageRating": "最低平均分",
+  "operator.tiers.column.requiresCredential": "是否要求 Credential",
+  "operator.tiers.column.maxConcurrentAssignments": "并发上限",
+  "operator.tiers.field.minAverageRatingHelp": "留空表示该档不看平均分。",
+  "operator.tiers.error.invalid": "输入不合法。",
+  "operator.tiers.error.outOfRange": "超出允许的范围。",
+  "operator.tiers.error.notMonotonic": "高一档的门槛不能低于低一档。",
   // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；批次抽屉在后续子票。
   // 2/3（#375）加执行按钮、确认弹窗与网关未接入提示。
   "operator.payouts.metaTitle": "打款与对账 · Labors",
