@@ -1315,16 +1315,20 @@ test.describe.serial("主链路", () => {
 
   // #338：zh-CN 下 Plumbing 的中文名是「水暖」（#181 评审定的译名）。走真实
   // /lang action 切语言（support/lang），断言完切回英文，不把语言偏好漏给
-  // 后面的步骤。
+  // 后面的步骤。品牌旁的小标签同页断言（#573：Ops / 运营走字典）。
   test("Operator Category 列表：zh-CN 下 Plumbing 显示「水暖」", async ({
     page,
   }) => {
     await login(page, "+64210000005", "/operator/categories");
+    await expect(page.getByText("Ops", { exact: true })).toBeVisible();
     await switchLang(page, "zh-CN", "/operator/categories");
+    await expect(page.getByText("运营", { exact: true })).toBeVisible();
+    await expect(page.getByText("Ops", { exact: true })).toHaveCount(0);
     await expect(
       page.getByRole("row", { name: "水暖" }).getByRole("link", { name: "编辑" }),
     ).toBeVisible();
     await switchLang(page, "en", "/operator/categories");
+    await expect(page.getByText("Ops", { exact: true })).toBeVisible();
     await expect(
       page.getByRole("row", { name: /Plumbing/ }).getByRole("link", { name: "Edit" }),
     ).toBeVisible();

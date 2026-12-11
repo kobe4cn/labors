@@ -14,6 +14,7 @@ export function OperatorShell({
   collapseLabel,
   expandLabel,
   navLabel,
+  badgeLabel,
   collapsed = false,
   children,
 }: {
@@ -25,6 +26,8 @@ export function OperatorShell({
   collapseLabel: string;
   expandLabel: string;
   navLabel: string;
+  /** 品牌旁的小标签文字（Ops / 运营），不传则不渲染。 */
+  badgeLabel?: string;
   /** 折叠初值；之后由组件内部状态控制。 */
   collapsed?: boolean;
   children: React.ReactNode;
@@ -51,9 +54,11 @@ export function OperatorShell({
           {!isCollapsed && (
             <>
               <span className="text-lg font-bold">Labors</span>
-              <span className="rounded-sm bg-muted px-1.5 py-0.5 text-xs font-semibold text-muted-foreground">
-                Ops
-              </span>
+              {badgeLabel !== undefined && (
+                <span className="rounded-sm bg-muted px-1.5 py-0.5 text-xs font-semibold text-muted-foreground">
+                  {badgeLabel}
+                </span>
+              )}
             </>
           )}
         </div>

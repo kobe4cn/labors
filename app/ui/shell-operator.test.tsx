@@ -75,6 +75,22 @@ describe("OperatorShell", () => {
     expect(html).toContain('aria-label="Collapse sidebar"');
   });
 
+  it("传 badgeLabel 时品牌旁显示这段标签文字", () => {
+    const html = renderToStaticMarkup(
+      <OperatorShell {...SHELL_PROPS} badgeLabel="运营">
+        <p>Sample content</p>
+      </OperatorShell>,
+    );
+
+    expect(html).toContain("运营");
+  });
+
+  it("不传 badgeLabel 时不渲染品牌旁的标签，也不出现写死的 Ops", () => {
+    const html = renderShell();
+
+    expect(html).not.toContain("Ops");
+  });
+
   it("导航项满足 ≥44px（min-h-11）", () => {
     expect(renderShell().match(/min-h-11/g)?.length).toBeGreaterThanOrEqual(8);
   });

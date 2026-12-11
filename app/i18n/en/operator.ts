@@ -183,4 +183,6 @@ export default {
   "operator.payouts.drawer.column.paid": "Paid",
   "operator.payouts.drawer.column.recovered": "Recovered",
   "operator.payouts.drawer.total": "Total paid",
+  // Sidebar brand badge (#573): the shell only displays what it is given.
+  "operator.shell.badge": "Ops",
 } as const;

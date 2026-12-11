@@ -170,6 +170,8 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.drawer.column.paid": "实付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "实付合计",
+  // 侧栏品牌旁的小标签（#573）：外壳只展示传入的文字。
+  "operator.shell.badge": "运营",
 };
 
 export default zhCN;

@@ -171,6 +171,8 @@ const zhTW: Record<keyof typeof enOperator, string> = {
   "operator.payouts.drawer.column.paid": "實付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "實付合計",
+  // 側欄品牌旁的小標籤（#573）：外殼只展示傳入的文字。
+  "operator.shell.badge": "營運",
 };
 
 export default zhTW;
