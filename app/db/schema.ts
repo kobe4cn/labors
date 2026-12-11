@@ -19,6 +19,7 @@ import {
 import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
 import type { DisputeVerdictKind } from "../core/dispute";
+import type { NotificationEvent } from "../core/ports";
 import type {
   AssignmentStatus,
   CategoryEvidenceType,
@@ -526,6 +527,28 @@ export const chatMessages = pgTable(
     sentAt: at("sent_at"),
   },
   (table) => [index("chat_messages_assignment_id_idx").on(table.assignmentId)],
+);
+
+/**
+ * 站内通知（#536 的结构化事件，#538 落库）：事件拆成 kind 和 params
+ * 两列存（params 是 kind 以外的字段，只有 id 和布尔值——不存电话、
+ * 地址、聊天正文，#27 的红线）。id 用 text 而不是 uuid：契约会用
+ * "no-such-id" 这类值调 markRead，uuid 列会直接报错。read_at 为空即
+ * 未读；用户的通知箱按 seq 倒序（新的在前）。
+ */
+export const notifications = pgTable(
+  "notifications",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    userId: text("user_id").notNull(),
+    kind: text("kind").$type<NotificationEvent["kind"]>().notNull(),
+    params: jsonb("params").$type<Record<string, string | boolean>>().notNull(),
+    createdAt: at("created_at"),
+    /** 标记已读的时间；NULL 表示未读。 */
+    readAt: timestamp("read_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [index("notifications_user_id_idx").on(table.userId)],
 );
 
 /**
