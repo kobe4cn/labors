@@ -157,10 +157,11 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // #482：按 Worker 当前 Tier 的并发上限拦截。Tier 与规则在原子段
       // 外取（tierForWorker 在内存 fake 里有 await，进不了同步段），
       // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
+      // Tier 按 Grab 时刻的 Credential 有效性判（#491，clock.now()），
       // 规则从仓库实时读（saveTierRules 改过立即生效），不写死默认值。
       // validateTierRules 保证四档齐全，找不到只是防御性兜底：不设限。
       const [assessment, rules] = await Promise.all([
-        tierForWorker(repo, workerId),
+        tierForWorker(repo, workerId, clock.now()),
         repo.listTierRules(),
       ]);
       const rule = rules.find((item) => item.tier === assessment.tier);

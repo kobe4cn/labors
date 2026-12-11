@@ -1270,6 +1270,60 @@ describe("listOpenJobs / grab", () => {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
   });
+
+  it("有效 Credential 让并发上限按 certified 档执行（#491）", async () => {
+    const { marketplace, repo } = await setup();
+    try {
+      // 完成单数与平均分门槛全降为 0（单调不减仍成立）：同一批统计下，
+      // 没有有效 Credential 落在 senior（上限 8），有则到 certified（10）。
+      await repo.saveTierRules(
+        DEFAULT_TIER_RULES.map((rule) =>
+          rule.tier === "newcomer"
+            ? rule
+            : { ...rule, minCompletedJobs: 0, minAverageRating: null },
+        ),
+      );
+      await repo.createWorkerCredential({
+        id: "wc-1",
+        workerId: "w1",
+        typeId: "electrician",
+        licenceNumber: "EW-1",
+        photoRef: "photo-1",
+        status: "verified",
+        // clock 停在 NOW，抓单期间不会过期
+        expiresAt: new Date(NOW.getTime() + 30 * 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      // 抢到 senior 上限（8）之外的第 9、10 张：certified 上限内都能抢
+      for (let i = 0; i < 10; i += 1) {
+        const job = await marketplace.publishJob({
+          ...publishInput("r1"),
+          timeWindow: windowAt(8 + i * 2, 10 + i * 2),
+        });
+        expect((await marketplace.grab("w1", job.id)).status).toBe("grabbed");
+      }
+      // 第 11 张到 certified 上限：拒绝（concurrencyLimit），Job 仍 open
+      const eleventh = await marketplace.publishJob({
+        ...publishInput("r2"),
+        timeWindow: windowAt(28, 30),
+      });
+      const rejection = await marketplace.grab("w1", eleventh.id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("concurrencyLimit");
+      }
+      expect((await marketplace.getJob(eleventh.id))?.status).toBe("open");
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
 });
 
 describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => {
