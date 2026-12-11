@@ -10,8 +10,8 @@ import type { GeoFix, LocalizedText } from "./common";
  * ⇄ rejected（Rework：打回后重交再回 evidenceSubmitted）
  * → accepted（Acceptance）；
  * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）；
- * checkedIn →（最后一条 Variation 被拒绝后）withdrawn，终态（#398 只加
- * 状态与显示，退出动作在 #402）。
+ * checkedIn →（最后一条 Variation 被拒绝后）withdrawn，终态（#402 的
+ * withdrawAfterRejectedVariation：免责退出）。
  */
 export type AssignmentStatus =
   | "grabbed"
@@ -24,9 +24,10 @@ export type AssignmentStatus =
 
 /**
  * Variation 的状态（GLOSSARY：Variation）：Worker 提出后 pending，
- * Requester 批准 / 拒绝后终态；#402 的免责退出会新增 withdrawn 终态
- * （不在本票）。同一 Assignment 的 variations 里只有最后一条可能
- * 是 pending——有待批准项时不允许再提、也不允许提交完工。
+ * Requester 批准 / 拒绝后终态。免责退出（#402）不新增 withdrawn 状态：
+ * 最后一条保持 rejected，退出只写该条的 withdrawnAt。同一 Assignment
+ * 的 variations 里只有最后一条可能是 pending——有待批准项时不允许
+ * 再提、也不允许提交完工。
  */
 export type VariationStatus = "pending" | "approved" | "rejected";
 
@@ -43,8 +44,10 @@ export interface Variation {
   /** 批准 / 拒绝的时刻；仍为 pending 时无此键。 */
   respondedAt?: Date;
   /**
-   * Worker 被拒后免责退出的时刻（#402 会用到）：本票只存不读。
-   * 同样只有退出后才出现。
+   * Worker 被拒后免责退出的时刻（#402）：由 withdrawAfterRejectedVariation
+   * 写在最后一条 Variation 上（同一次转移里把 Assignment 置为 withdrawn
+   * 并记 Call-out Fee / Refund 两笔账）；页面展示在 #403。同样只有
+   * 退出后才出现。
    */
   withdrawnAt?: Date;
 }

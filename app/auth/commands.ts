@@ -10,7 +10,8 @@
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
-//   raiseDispute / acceptWarrantyClaim / refuseWarrantyClaim /
+//   raiseDispute / proposeVariation（#399，checkedIn 的自己单上提出
+//   Variation）/ acceptWarrantyClaim / refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
 //   suburb、city、postcode 和电话）；operator → advanceToNow / submitDisputeVerdict
@@ -173,6 +174,15 @@ export interface Commands {
    * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
    */
   raiseDispute(assignmentId: string): Promise<Assignment>;
+  /**
+   * Worker 在自己 checkedIn 的 Assignment 上提出 Variation（#399，
+   * GLOSSARY：Variation）：追加金额 + 说明。别的 Worker / 状态不对由
+   * Core 抛普通 Error（Assignment 级权限，不是 403）。
+   */
+  proposeVariation(
+    assignmentId: string,
+    input: Parameters<Marketplace["proposeVariation"]>[2],
+  ): Promise<Assignment>;
   /**
    * Requester 在质保期内对自己 Job 的 accepted Assignment 提出 Warranty
    * Claim（#356）；onBehalfOf 时以 Organization 名义（Claim 存的
@@ -462,6 +472,10 @@ export function commandsFor(
     async raiseDispute(assignmentId) {
       denyIfNot("worker");
       return marketplace.raiseDispute(user.id, assignmentId);
+    },
+    async proposeVariation(assignmentId, input) {
+      denyIfNot("worker");
+      return marketplace.proposeVariation(user.id, assignmentId, input);
     },
     async raiseWarrantyClaim(assignmentId, description, opts) {
       denyIfNot("requester");

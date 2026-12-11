@@ -5,8 +5,9 @@
 import { describe, expect, it } from "vitest";
 
 import { MAX_JOB_PRICE_CENTS } from "./money";
-import type { Assignment } from "./ports";
+import type { Assignment, Job } from "./ports";
 import {
+  callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
   MAX_VARIATION_NOTE_LENGTH,
@@ -78,7 +79,16 @@ describe("validateVariationInput：金额", () => {
 });
 
 describe("validateVariationInput：说明", () => {
-  it.each([...controlChars, ...emptyAndLong, ...nonStrings])(
+  // 说明是自由文本：只剩空白（trim 后为空）或含 TAB/LF/CR 之外的 C0、
+  // DEL → 拒绝；TAB/LF/CR 夹在文本中间放行（见下面「多行说明」）。
+  const NOTE_FORBIDDEN_CHAR = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+  it.each([
+    ...controlChars.filter(
+      ({ value }) => value.trim() === "" || NOTE_FORBIDDEN_CHAR.test(value),
+    ),
+    ...emptyAndLong,
+    ...nonStrings,
+  ])(
     "$label：拒绝",
     ({ value }) => {
       expect(validateVariationInput(2_000, value)).toEqual({ ok: false });
@@ -97,6 +107,15 @@ describe("validateVariationInput：说明", () => {
       });
     },
   );
+
+  it("多行说明：夹在中间的 TAB/LF/CR 原样保存", () => {
+    const note = "Replace tap.\r\n\tAlso a new washer.";
+    expect(validateVariationInput(2_000, note)).toEqual({
+      ok: true,
+      amount: 2_000,
+      note,
+    });
+  });
 
   it("合法说明 trim 后返回，前后空白去掉", () => {
     expect(validateVariationInput(2_000, `  ${VALID_NOTE}  `)).toEqual({
@@ -326,5 +345,88 @@ describe("isVariationExpired（#400 拆 2/2）", () => {
     expect(
       isVariationExpired(assignment, new Date(DUE_AT.getTime() - 1)),
     ).toBe(false);
+  });
+});
+
+describe("callOutFeeFor（#402）", () => {
+  const WINDOW_START = new Date("2026-12-09T08:00:00.000Z");
+  const WINDOW_END = new Date("2026-12-09T12:00:00.000Z");
+
+  /** 只带 callOutFeeFor 会读到的字段（price、timeWindow、category）。 */
+  function jobWith({
+    price = 10_000,
+    callOutFee = 4_000,
+    withCategory = true,
+  }: { price?: number; callOutFee?: number; withCategory?: boolean } = {}): Job {
+    return {
+      price,
+      timeWindow: { start: WINDOW_START, end: WINDOW_END },
+      ...(withCategory
+        ? { category: { callOutFee, serviceFeeRate: { bps: 0, fixed: 0 } } }
+        : {}),
+    } as Job;
+  }
+
+  /** 在给定时刻签到、带定位的 Assignment（其余字段不读）。 */
+  function checkedInAt(checkedIn: Date): Assignment {
+    return {
+      ...assignmentWith([]),
+      checkedInAt: checkedIn,
+      checkInLocation: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 13,
+        capturedAt: checkedIn,
+      },
+    };
+  }
+
+  it("Time Window 内带定位签到：返回该 Category 的 Call-out Fee", () => {
+    expect(
+      callOutFeeFor(jobWith({ callOutFee: 4_000 }), checkedInAt(WINDOW_START)),
+    ).toBe(4_000);
+  });
+
+  it("Call-out Fee 大于 Job 价格：封顶到 Job 价格（#18 原 AC5）", () => {
+    expect(
+      callOutFeeFor(
+        jobWith({ price: 2_000, callOutFee: 8_000 }),
+        checkedInAt(WINDOW_START),
+      ),
+    ).toBe(2_000);
+  });
+
+  it("签到正好在窗口边界上（start 与 end 两端都算在内）：照付", () => {
+    expect(
+      callOutFeeFor(jobWith(), checkedInAt(WINDOW_START)),
+    ).toBe(4_000);
+    expect(callOutFeeFor(jobWith(), checkedInAt(WINDOW_END))).toBe(4_000);
+  });
+
+  it.each([
+    {
+      label: "早于 start（差 1ms）",
+      at: new Date(WINDOW_START.getTime() - 1),
+    },
+    { label: "晚于 end（多 1ms）", at: new Date(WINDOW_END.getTime() + 1) },
+  ])("签到在窗口外（$label）：0", ({ at }) => {
+    expect(callOutFeeFor(jobWith(), checkedInAt(at))).toBe(0);
+  });
+
+  it("没有定位（checkInLocation 缺键）：0", () => {
+    const { checkInLocation, ...withoutLocation } = checkedInAt(WINDOW_START);
+    expect(checkInLocation).toBeDefined();
+    expect(callOutFeeFor(jobWith(), withoutLocation as Assignment)).toBe(0);
+  });
+
+  it("没有 checkedInAt（还没 Check-in）：0", () => {
+    const { checkedInAt: _omit, ...withoutTime } = checkedInAt(WINDOW_START);
+    expect(callOutFeeFor(jobWith(), withoutTime as Assignment)).toBe(0);
+  });
+
+  it("没有 Category 的旧 Job（#265 之前发布）：按 0", () => {
+    expect(
+      callOutFeeFor(jobWith({ withCategory: false }), checkedInAt(WINDOW_START)),
+    ).toBe(0);
   });
 });

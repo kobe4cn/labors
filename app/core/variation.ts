@@ -2,21 +2,25 @@
  * Variation（GLOSSARY：Variation，#18）的纯函数：待批准判断、提出时
  * 的输入校验，以及审批的两块计算——批准时追加的 Service Fee（比例
  * 部分）与批准 / 拒绝对最后一条 pending 的状态改写（#400 拆 1/2；
- * 2 小时超时的票复用 respondToLatestVariation）。说明是用户内容，
+ * 2 小时超时的票复用 respondToLatestVariation）；还有最后一条被拒后
+ * 免责退出时 Call-out Fee 的判定（#402）。说明是用户内容，
  * 口径照 Job 地址的自由文本字段（app/core/job-address.ts）：trim 后
- * 非空、无控制字符、长度上限内；斜杠、@、非 ASCII 原样放行。
- * 后续票在这里加 callOutFeeFor。
+ * 非空、除 TAB/LF/CR 外无控制字符、长度上限内；斜杠、@、非 ASCII 原样放行。
  */
 import { serviceFeeFor } from "./category";
 import type { Cents } from "./money";
 import { MAX_JOB_PRICE_CENTS } from "./money";
-import type { Assignment, ServiceFeeRate } from "./ports";
+import type { Assignment, Job, ServiceFeeRate } from "./ports";
 
 /** Variation 说明（trim 后）的最大长度（含）。 */
 export const MAX_VARIATION_NOTE_LENGTH = 1000;
 
-/** C0 控制字符（U+0000–U+001F）和 DEL（U+007F），同 job-address。 */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/**
+ * 说明是自由文本（同完工说明、发布页描述）：TAB/LF/CR（缩进与换行）
+ * 保留，其余 C0 控制字符和 DEL 拒绝。表单是多行输入框，拒换行会让
+ * Worker 按回车后提交失败（#399 验收）。
+ */
+const NOTE_FORBIDDEN_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 /**
  * 该 Assignment 是否有待批准的 Variation：variations 里只有最后一条
@@ -35,7 +39,7 @@ export type VariationInputValidation =
 /**
  * 校验 Worker 提出 Variation 的未受信任输入：金额必须是正整数分、
  * 不超过 MAX_JOB_PRICE_CENTS（复用 Job 价格的上限：单笔追加比整张
- * Job 还贵不是合法业务输入）；说明去掉首尾空白后非空、无控制字符、
+ * Job 还贵不是合法业务输入）；说明去掉首尾空白后非空、除 TAB/LF/CR 外无控制字符、
  * 长度不超过 MAX_VARIATION_NOTE_LENGTH，返回 trim 后的文本。
  * 纯函数不抛错：不合规返回 { ok: false }，调用方在写库前拒绝。
  */
@@ -58,7 +62,7 @@ export function validateVariationInput(
   if (
     trimmed === "" ||
     trimmed.length > MAX_VARIATION_NOTE_LENGTH ||
-    CONTROL_CHARS.test(trimmed)
+    NOTE_FORBIDDEN_CHARS.test(trimmed)
   ) {
     return { ok: false };
   }
@@ -120,4 +124,28 @@ export function isVariationExpired(a: Assignment, now: Date): boolean {
   // hasPendingVariation 已保证最后一条存在且为 pending
   const proposedAt = a.variations[a.variations.length - 1].proposedAt;
   return now.getTime() - proposedAt.getTime() >= VARIATION_RESPONSE_WINDOW_MS;
+}
+
+/**
+ * 免责退出时从 Secured Amount 付给 Worker 的 Call-out Fee（#402，
+ * #18 原 AC5）：Worker 在 Time Window 内带定位 Check-in 过的，取该
+ * Job 发布时 Category 快照的 callOutFee，上限为 Job 价格（不加已批准
+ * 的 Variation——追加金额属于改价，不改变「来一趟」的代价）。
+ * 没带定位、没签到、签到不在 [start, end] 内（两端都算在内——与
+ * Time Window 半开区间的重叠判定不同，这里是单点时刻的包含），
+ * 或没有 Category 快照的旧 Job（#18 人的决定：按 0）都返回 0。
+ * checkIn 本身不检查 Time Window，早于 start 也能签到成功，所以
+ * 判定只能在这里做。
+ */
+export function callOutFeeFor(job: Job, a: Assignment): Cents {
+  if (
+    a.checkInLocation === undefined ||
+    a.checkedInAt === undefined ||
+    a.checkedInAt < job.timeWindow.start ||
+    a.checkedInAt > job.timeWindow.end ||
+    job.category === undefined
+  ) {
+    return 0;
+  }
+  return Math.min(job.category.callOutFee, job.price);
 }

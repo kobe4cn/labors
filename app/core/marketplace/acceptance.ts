@@ -7,10 +7,12 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "../acceptance";
+import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
 import {
+  callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
   respondToLatestVariation,
@@ -60,6 +62,22 @@ export interface AcceptanceCommands {
     requesterId: string,
     assignmentId: string,
   ): Promise<Assignment>;
+  /**
+   * 该 Assignment 的 Worker 在最后一条 Variation 被拒（含超时视为拒绝）
+   * 后免责退出（#402）：Assignment → withdrawn（终态），不扣
+   * Reliability、不写任何处罚记录、不改 Job 状态（保持 grabbed）、
+   * 不调 payments、不发通知。Call-out Fee 前提是 Worker 在 Time
+   * Window 内带定位 Check-in 过（判定在 callOutFeeFor），从 Secured
+   * Amount 的账本净额里付（上限 Job 价格），余额全额退回 Requester
+   * ——两笔都只记账，网关退款在 #24。Service Fee 不退（ADR 0004）。
+   * 越权（非本人的 Worker、Requester）、状态不是 checkedIn、最后一条
+   * 不是 rejected（pending 且未超时、approved、没有 Variation）都在
+   * 记账之前抛错：不记账、不转移。
+   */
+  withdrawAfterRejectedVariation(
+    workerId: string,
+    assignmentId: string,
+  ): Promise<Assignment>;
 }
 
 /**
@@ -106,6 +124,38 @@ function ensureVariationRespondable(
   ) {
     throw new Error(
       `assignment ${assignmentId} in status ${assignment.status} cannot have its variation responded to by requester ${requesterId}`,
+    );
+  }
+}
+
+/**
+ * 免责退出的前置检查（#402，写法照 ensureVariationRespondable，但比对
+ * 的是 workerId）：Assignment 必须存在、属于该 Worker、仍是 checkedIn，
+ * 且最后一条 Variation 已是 rejected——或仍是 pending 但已超时
+ * （isVariationExpired，含「视为拒绝」的口径，decided：超时还没被
+ * advanceToNow 推进的也能退）。越权 / 状态不对都在记账之前抛错，
+ * 不会记账或转移。
+ */
+function ensureWithdrawable(
+  assignment: Assignment | undefined,
+  assignmentId: string,
+  workerId: string,
+  now: Date,
+): asserts assignment is Assignment {
+  if (assignment === undefined) {
+    throw new Error(`assignment ${assignmentId} not found`);
+  }
+  const last = assignment.variations[assignment.variations.length - 1];
+  const lastCountsAsRejected =
+    last?.status === "rejected" ||
+    (last?.status === "pending" && isVariationExpired(assignment, now));
+  if (
+    assignment.workerId !== workerId ||
+    assignment.status !== "checkedIn" ||
+    !lastCountsAsRejected
+  ) {
+    throw new Error(
+      `assignment ${assignmentId} in status ${assignment.status} cannot be withdrawn from by worker ${workerId}`,
     );
   }
 }
@@ -363,6 +413,74 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       if (next === undefined) {
         throw new Error(
           `assignment ${assignmentId} is no longer checkedIn with a pending variation`,
+        );
+      }
+      return next;
+    },
+
+    async withdrawAfterRejectedVariation(workerId, assignmentId) {
+      const now = clock.now();
+      const current = await repo.getAssignment(assignmentId);
+      ensureWithdrawable(current, assignmentId, workerId, now);
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      // 金额从账本净额算（netForJob），不按 job.price 重算：SECURED 里
+      // 有发布时的 Secured Amount 和批准 Variation 时追加的部分，按
+      // 净额拆才能让 SECURED 归零。Call-out Fee 不超过已托管净额
+      // （callOutFeeFor 已封顶到 Job 价格，这里再兜住「批准金额还没
+      // 托管进来」之类净额更小的情况），余额全额退回 Requester。
+      const { securedNet } = netForJob(
+        job.id,
+        await repo.listLedgerEntries(),
+      );
+      const callOut = Math.min(callOutFeeFor(job, current), securedNet);
+      const refund = securedNet - callOut;
+      // 0 元的账目不写（#18 的决定，同拒绝）：Call-out Fee 前提不满足
+      // 时只有 Refund；价格 ≤ Call-out Fee 时只有 Call-out Fee。
+      const entries: NewLedgerEntry[] = [];
+      if (callOut > 0) {
+        entries.push({
+          at: now,
+          from: `SECURED:${job.id}`,
+          to: `PAYABLE:${workerId}`,
+          amount: assertCents(callOut),
+          jobId: job.id,
+          memo: "Call-out Fee",
+        });
+      }
+      if (refund > 0) {
+        entries.push({
+          at: now,
+          from: `SECURED:${job.id}`,
+          to: `REQUESTER:${current.requesterId}`,
+          amount: assertCents(refund),
+          jobId: job.id,
+          memo: "Refund",
+        });
+      }
+      // 超时还没被推进的 pending 在同一次转移里先改成 rejected
+      //（decided）：条件更新按读到的快照（preconditionOf 带
+      // variationPending），与并发的批准 / 拒绝 / 提交完工互斥。
+      const responded = hasPendingVariation(current)
+        ? respondToLatestVariation(current, "rejected", now)
+        : current;
+      const variations = [...responded.variations];
+      variations[variations.length - 1] = {
+        ...variations[variations.length - 1],
+        withdrawnAt: now,
+      };
+      // 转移与两笔记账在同一个事务里（transitionAssignmentWithEntries）：
+      // 不会留下「已退出但没记账」。
+      const next = await repo.transitionAssignmentWithEntries(
+        { ...responded, status: "withdrawn", variations },
+        preconditionOf("checkedIn", current),
+        entries,
+      );
+      if (next === undefined) {
+        throw new Error(
+          `assignment ${assignmentId} is no longer checkedIn with a rejected variation`,
         );
       }
       return next;
