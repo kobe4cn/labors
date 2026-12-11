@@ -19,6 +19,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
+import type { Assignment } from "../core/ports";
 import {
   EvidenceRejectedError,
   type EvidenceRejectedCode,
@@ -1452,13 +1453,18 @@ describe("/worker/assignments/:assignmentId action：给 Requester 评分（#587
     async (status) => {
       const { action, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
-      const seed =
-        status === "grabbed"
-          ? seedGrabbedAssignment().then(({ assignment }) => assignment)
-          : status === "checkedIn"
-            ? seedCheckedInAssignment(marketplace)
-            : seedEvidenceSubmittedAssignment(marketplace);
-      const assignment = await seed;
+      let assignment: Assignment;
+      switch (status) {
+        case "grabbed":
+          ({ assignment } = await seedGrabbedAssignment());
+          break;
+        case "checkedIn":
+          assignment = await seedCheckedInAssignment(marketplace);
+          break;
+        case "evidenceSubmitted":
+          assignment = await seedEvidenceSubmittedAssignment(marketplace);
+          break;
+      }
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
       const result = (await action(
