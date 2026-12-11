@@ -1104,6 +1104,28 @@ describe("parsePublishForm：requiredEquipment 多选（#383）", () => {
     },
   );
 
+  it.each(fullWidthDigits)(
+    "requiredEquipment 是全角数字（$label）→ equipmentInvalid",
+    ({ value }) => {
+      expectEquipmentInvalid(value);
+    },
+  );
+
+  // 单独代理字符进 FormData 时会被换成 U+FFFD，回填值不再等于原串，
+  // 这一类只断言错误码。
+  it.each(invisibleAndBidi)(
+    "requiredEquipment 是不可见 / 双向控制字符（$label）→ equipmentInvalid",
+    ({ value }) => {
+      const form = validForm();
+      form.append("requiredEquipment", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
+      }
+    },
+  );
+
   function expectEquipmentInvalid(value: string) {
     const form = validForm();
     form.append("requiredEquipment", value);
