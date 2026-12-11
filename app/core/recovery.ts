@@ -10,7 +10,7 @@
 //   decided 评论），起点是该科目上最近一条账的时刻。
 // ADR 0004 边界 3：Guarantee 由平台资金赔付，不从 Worker 未结的
 // PAYABLE: 预扣，也不延后支付 Job 价格——扣回只发生在 Payout 时。
-import { balances } from "./ledger";
+import { balances, type LedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import type { Repository } from "./ports";
 import type { WarrantyClaimStore } from "./warranty-claim";
@@ -36,6 +36,19 @@ export function recoveryDeduction(payable: Cents, outstanding: Cents): Cents {
  */
 export function isRecoveryStale(lastEventAt: Date, now: Date): boolean {
   return now.getTime() - lastEventAt.getTime() >= RECOVERY_STALE_MS;
+}
+
+/**
+ * Worker 的未结 Recovery 余额（#334，「我的工单」只读展示）：
+ * `RECOVERY:<workerId>` 科目的负余额（账本约定：负即欠着，见
+ * ledger.ts 头注释），正余额（理论上不该出现）按 0 处理。只算传入
+ * workerId 自己的科目，别的 Worker 的欠款天然不计入。
+ */
+export function outstandingRecovery(
+  entries: readonly LedgerEntry[],
+  workerId: string,
+): Cents {
+  return Math.max(0, -(balances(entries).get(`RECOVERY:${workerId}`) ?? 0));
 }
 
 /**

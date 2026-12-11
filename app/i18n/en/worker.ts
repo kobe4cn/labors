@@ -67,4 +67,8 @@ export default {
   "worker.assignments.completed": "Completed",
   "worker.assignments.empty.inProgress": "No assignments in progress yet",
   "worker.assignments.empty.completed": "No completed assignments yet",
+  // 我的工单：未结 Recovery 余额提示（#334，金额由 Money 渲染）
+  "worker.assignments.recovery.title": "Outstanding Recovery balance",
+  "worker.assignments.recovery.body":
+    "This amount will be recovered from your future payouts:",
 } as const;

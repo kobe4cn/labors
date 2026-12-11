@@ -1,6 +1,8 @@
 // Worker「我的工单」列表的渲染测试（#300）：进行中 / 已完成两组各有
 // 小节标题，卡片显示工单标题与状态徽章、整卡链接到 Assignment 详情；
-// 两组各自的空状态文案 en / zh-CN 都测。写法照 app/routes/
+// 两组各自的空状态文案 en / zh-CN 都测。#334：PageHeader 下的未结
+// Recovery 提示只在金额 > 0 时出现（金额用 Money 格式化成 NZ$）。
+// 写法照 app/routes/
 // worker.jobs.render.test.tsx（createRoutesStub + 两层 hydrationData +
 // renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -25,6 +27,7 @@ function renderAssignments(
   inProgress: Row[],
   completed: Row[],
   lang: Lang = "en",
+  recoveryOutstanding = 0,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -46,7 +49,12 @@ function renderAssignments(
       hydrationData={{
         loaderData: {
           "routes/worker": { lang },
-          "routes/worker.assignments": { lang, inProgress, completed },
+          "routes/worker.assignments": {
+            lang,
+            inProgress,
+            completed,
+            recoveryOutstanding,
+          },
         },
       }}
     />,
@@ -120,5 +128,30 @@ describe("/worker/assignments 空状态", () => {
     expect(html).toContain("Garden tidy-up");
     expect(html).toContain("No completed assignments yet");
     expect(html).not.toContain("No assignments in progress yet");
+  });
+});
+
+describe("/worker/assignments 未结 Recovery 提示（#334）", () => {
+  it("余额 > 0：出现提示标题、说明文案与格式化后的 NZ$ 金额", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "en", 8_000);
+
+    expect(html).toContain("Outstanding Recovery balance");
+    expect(html).toContain("recovered from your future payouts");
+    expect(html).toContain("NZ$80.00");
+  });
+
+  it("余额为 0：不出提示（标题与金额都不出现）", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "en", 0);
+
+    expect(html).not.toContain("Outstanding Recovery balance");
+    expect(html).not.toContain("NZ$80.00");
+  });
+
+  it("中文：出现「待扣回金额」与扣回说明", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "zh-CN", 8_000);
+
+    expect(html).toContain("待扣回金额");
+    expect(html).toContain("打款");
+    expect(html).toContain("NZ$80.00");
   });
 });

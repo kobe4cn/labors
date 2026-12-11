@@ -967,6 +967,36 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // 未结 Recovery 余额（#334，票面 Browser check）：种子数据与主链路都
+  // 不产生 Recovery，直接记一条 Guarantee 赔付会写的 RECOVERY 账。有欠款
+  // 的 worker-1 在「我的工单」看到「待扣回金额」与金额（zh / en 都看），
+  // 无欠款的 worker-2 不出现这段提示。
+  test("worker-1 我的工单：显示未结 Recovery 余额，无欠款的 Worker 不显示（#334）", async () => {
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "RECOVERY:worker-1",
+      to: "GUARANTEE",
+      amount: 1234,
+      memo: "Recovery for warranty claim (e2e fixture)",
+    });
+
+    const page = workerPage!;
+    await switchLang(page, "zh-CN", "/worker/assignments");
+    await expect(page.getByText("待扣回金额")).toBeVisible();
+    await expect(page.getByText("这笔欠款会从你之后的打款里扣回：")).toBeVisible();
+    await expect(page.getByText("NZ$12.34")).toBeVisible();
+    await switchLang(page, "en", "/worker/assignments");
+    await expect(page.getByText("Outstanding Recovery balance")).toBeVisible();
+    await expect(page.getByText("NZ$12.34")).toBeVisible();
+
+    const worker2 = worker2Page!;
+    await worker2.goto("/worker/assignments");
+    await expect(
+      worker2.getByText("Outstanding Recovery balance"),
+    ).toHaveCount(0);
+    await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
+  });
+
   // 质保到期日（#329，票面 Browser check）：验收后的 Assignment 详情显示
   // 到期日（NZ 本地日期，general-repair 快照 30 天）。具体数值由
   // app/core/warranty.test.ts 的纯函数用例与路由 loader 用例覆盖，
