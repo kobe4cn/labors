@@ -59,7 +59,8 @@ function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
 }
 
 /** 只写本次流转提供的列；其余列不可变（见 WarrantyClaimUpdate）。 */
-function columnsOf(update: WarrantyClaimUpdate) {  const columns: Partial<typeof schema.warrantyClaims.$inferInsert> = {
+function columnsOf(update: WarrantyClaimUpdate) {
+  const columns: Partial<typeof schema.warrantyClaims.$inferInsert> = {
     status: update.status,
   };
   if (update.respondedAt !== undefined) {
