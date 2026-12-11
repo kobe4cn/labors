@@ -69,6 +69,13 @@ export interface Job {
    */
   requiredEquipment?: EquipmentId[];
   /**
+   * Job 要求接单 Worker 持有的 Credential（#498，GLOSSARY「Credential」）：
+   * 取值是 Credential 类型的 id（CredentialType.id，存库、Operator 可
+   * 新增，读写都不按预置白名单过滤），可为空数组（不要求）；旧 Job 没有
+   * 该键，视为不要求任何 Credential。
+   */
+  requiredCredentials?: string[];
+  /**
    * 过期前 24 小时的加价提醒已发送的时间（#392）：缺键 / NULL = 还没
    * 发过，一个 Job 只提醒一次。经 transitionOpenJobWithEntries 条件
    * 更新写入（不覆盖并发的 Grab / 取消，见 JobRepository）。

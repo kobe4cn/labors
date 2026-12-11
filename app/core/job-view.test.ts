@@ -24,7 +24,7 @@ const OTHER_REQUESTER = viewer("requester-2", "requester");
 const WORKER = viewer("worker-1", "worker");
 const OTHER_WORKER = viewer("worker-2", "worker");
 
-/** 覆盖 Job 全部 22 个键的 fixture：地址、送货字段与 category 快照都在。 */
+/** 覆盖 Job 全部 23 个键的 fixture：地址、送货字段与 category 快照都在。 */
 function jobWithAddress(): Job {
   return {
     id: "job-1",
@@ -57,6 +57,7 @@ function jobWithAddress(): Job {
     },
     publishedBy: "member-1",
     requiredEquipment: ["ute", "trailer"],
+    requiredCredentials: ["electrician", "police-vetting"],
     expiryReminderSentAt: new Date("2026-12-08T20:00:00.000Z"),
   };
 }
@@ -188,6 +189,18 @@ describe("jobViewFor", () => {
     const view = jobViewFor(OTHER_WORKER, job, undefined);
 
     expect(view.requiredEquipment).toEqual(["ute", "trailer"]);
+  });
+
+  it("requiredCredentials 对未 Grab 的 Worker 也可见（public，Worker 靠它判断能不能接这单，#498）", () => {
+    const job = jobWithAddress();
+    expect(job.status).toBe("open");
+
+    const view = jobViewFor(OTHER_WORKER, job, undefined);
+
+    expect(view.requiredCredentials).toEqual([
+      "electrician",
+      "police-vetting",
+    ]);
   });
 
   it("Pickup Reference 和送达地址对未 Grab 的 Worker 被裁掉（restricted），cargoSize / cargoWeightKg 保留（#473）", () => {

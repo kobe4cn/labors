@@ -23,6 +23,10 @@ export function copyJob(job: Job): Job {
     ...(job.requiredEquipment === undefined
       ? {}
       : { requiredEquipment: [...job.requiredEquipment] }),
+    // requiredCredentials 同理（#498）。
+    ...(job.requiredCredentials === undefined
+      ? {}
+      : { requiredCredentials: [...job.requiredCredentials] }),
   };
 }
 
