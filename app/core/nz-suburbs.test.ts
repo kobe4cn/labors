@@ -85,16 +85,35 @@ describe("lookupSuburb 归一化匹配", () => {
     });
   });
 
-  it("suburb 名全国唯一时 city 对不上也用它：Petone + Wellington、Ōtāhuhu + Wellington", () => {
+  it("suburb 名全国唯一、city 是同一大区的城镇：Petone + Wellington、Rolleston + Christchurch", () => {
     const petone = NZ_SUBURB_CENTROIDS.find((entry) => entry.suburb === "Petone")!;
     expect(petone.city).toBe("Lower Hutt");
     expect(lookupSuburb("Petone", "Wellington")).toEqual({
       lat: petone.lat,
       lng: petone.lng,
     });
-    expect(lookupSuburb("Ōtāhuhu", "Wellington")).toEqual(
-      lookupSuburb("Ōtāhuhu", "Auckland"),
-    );
+    expect(lookupSuburb("Rolleston", "Christchurch")).toBeDefined();
+    expect(lookupSuburb("Petone", "Wellington Region")).toBeUndefined();
+    expect(lookupSuburb("Rolleston", "Canterbury")).toBeDefined();
+  });
+
+  it("suburb 名全国唯一但 city 在别的大区：查不到（宁可少展示）", () => {
+    expect(lookupSuburb("Takanini", "Christchurch")).toBeUndefined();
+    expect(lookupSuburb("Ōtāhuhu", "Wellington")).toBeUndefined();
+    expect(lookupSuburb("Rolleston", "Auckland")).toBeUndefined();
+  });
+
+  it("St 等同于 Saint：St Heliers、St Clair、Saint Johns 都能查到", () => {
+    expect(lookupSuburb("St Heliers", "Auckland")).toBeDefined();
+    expect(lookupSuburb("St Clair", "Dunedin")).toBeDefined();
+    expect(lookupSuburb("Saint Johns", "Auckland")).toBeDefined();
+  });
+
+  it("「A / B」双名的任一半都能查到：Oban 命中 Halfmoon Bay / Oban", () => {
+    const oban = NZ_SUBURB_CENTROIDS.find((entry) =>
+      entry.suburb.includes("Oban"),
+    )!;
+    expect(lookupSuburb("Oban", oban.city)).toEqual({ lat: oban.lat, lng: oban.lng });
   });
 
   it("覆盖全国：各主要城市的 suburb 都能查到", () => {
@@ -137,6 +156,12 @@ describe("buildCentroidIndex 数据校验", () => {
     ).toThrow(/重复/);
   });
 
+  it("数据里出现大区表没有的地方政府：直接抛错", () => {
+    expect(() =>
+      buildCentroidIndex([["Somewhere", "Nowhere", ["Atlantis District"], -40, 175]]),
+    ).toThrow(/大区表/);
+  });
+
   it("地方政府名对应多项时不按它匹配", () => {
     const index = buildCentroidIndex([
       ["Flagstaff", "Hamilton", ["Waikato District"], -37.7, 175.2],
@@ -157,14 +182,12 @@ describe("lookupSuburb × 恶意输入用例集（suburb 参数）", () => {
   });
 });
 
-// city 参数用重名的 Frankton：唯一名 suburb（如 Ōtāhuhu）按 ADR 0009 的
-// 第 3 条规则不看 city 也能查到，恶意 city 只能在重名 suburb 上验出来。
 describe("lookupSuburb × 恶意输入用例集（city 参数）", () => {
   it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
-    expect(lookupSuburb("Frankton", value)).toBeUndefined();
+    expect(lookupSuburb("Ōtāhuhu", value)).toBeUndefined();
   });
 
   it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
-    expect(lookupSuburb("Frankton", value)).toBeUndefined();
+    expect(lookupSuburb("Ōtāhuhu", value)).toBeUndefined();
   });
 });

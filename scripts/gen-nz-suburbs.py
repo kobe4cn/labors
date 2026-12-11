@@ -36,12 +36,20 @@ def centroid(geometry):
 
 
 def main(src, dest, downloaded):
+    collection = json.load(open(src, encoding="utf-8"))
+    features = collection["features"]
+    # WFS 不分页：服务端上限会静默截断，要素数对不上就停。
+    for field in ("numberMatched", "numberReturned"):
+        if isinstance(collection.get(field), int) and collection[field] != len(features):
+            sys.exit(f"{field}={collection[field]} 与实际要素数 {len(features)} 不一致，可能被截断")
     rows = []
-    for feature in json.load(open(src))["features"]:
+    for feature in features:
         p = feature["properties"]
         lat, lng = centroid(feature["geometry"])
         if not (-53 < lat < -29 and (165 < lng < 180 or -180 < lng < -175)):
             sys.exit(f"中心点不在 NZ 范围内：{p['name']} {lat} {lng}")
+        if not p["major_name"] and "," in p["territorial_authority"]:
+            sys.exit(f"{p['name']} 没有 major_name，且跨多个地方政府，不能当 city")
         tas = [t.strip() for t in p["territorial_authority"].split(",") if t.strip()]
         rows.append((p["name"], p["major_name"] or p["territorial_authority"], tas, lat, lng))
     rows.sort(key=lambda r: (r[1], r[0]))
@@ -69,7 +77,7 @@ export type SuburbRow = readonly [
 export const NZ_SUBURB_ROWS: readonly SuburbRow[] = [
 '''
     body = "\n".join("  " + json.dumps(list(r), ensure_ascii=False) + "," for r in rows)
-    with open(dest, "w") as f:
+    with open(dest, "w", encoding="utf-8") as f:
         f.write(header + body + "\n];\n")
 
 
