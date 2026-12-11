@@ -1,10 +1,10 @@
 // variation-form（#399）的解析契约：Worker 提出 Variation 的金额 +
 // 说明。金额复用发布页的 parsePrice（同一判定、同一上限
-// MAX_JOB_PRICE_CENTS），说明走单行文本规则 parseStrictText——Core 的
-// validateVariationInput 拒所有 C0 控制字符（含 LF），不能用自由文本
-// 规则，否则多行说明能过表单校验、到 Core 抛错变 500（#399 Watch out）。
+// MAX_JOB_PRICE_CENTS），说明走自由文本规则 parseFreeText（TAB/LF/CR
+// 保留），与 Core 的 validateVariationInput 同一口径：多行说明能保存，
+// 其余控制字符在表单层就挡住，不会到 Core 抛错变 500。
 // 金额按 app/test/malicious-inputs.ts 的类别逐类测（每类一个 it.each，
-// #119 的约定）；说明是单行文本：斜杠 / 协议 / 非 ASCII 近形字符照常
+// #119 的约定）；说明是自由文本：斜杠 / 协议 / 非 ASCII 近形字符照常
 // 放行（#227 自由文本）。失败结果只有固定错误码、不带提交值（断言
 // toEqual 整个返回形状，多一个键都会红）。
 import { describe, expect, it } from "vitest";
@@ -47,6 +47,19 @@ describe("parseVariationForm：合法输入与边界", () => {
       ok: true,
       amount: 5050,
       note: { text: "Needs a new tap.", lang: "zh-CN" },
+    });
+  });
+
+  it("ok：多行说明的换行与缩进原样保留（说明框是多行输入框）", () => {
+    const result = parseVariationForm(
+      variationForm("50", "Replace tap.\r\n\tAlso a new washer."),
+      "en",
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      amount: 5000,
+      note: { text: "Replace tap.\r\n\tAlso a new washer.", lang: "en" },
     });
   });
 
@@ -179,10 +192,15 @@ describe("parseVariationForm：金额 × 恶意输入用例集", () => {
 });
 
 describe("parseVariationForm：说明 × 恶意输入用例集", () => {
-  // 单行的空白控制字符（TAB/LF/CR/VT/FF）trim 后为空 → required；NUL、
-  // DEL 和嵌在文本里的控制字符 → invalidCharacters（Core 拒所有 C0，
-  // 表单层必须先挡，见文件头注释）。
-  it.each(controlChars)("$label：说明字段错误（required 或 invalidCharacters）", ({
+  // 只剩空白控制字符（TAB/LF/CR/VT/FF）trim 后为空 → required；含
+  // TAB/LF/CR 之外的 C0 或 DEL → invalidCharacters；TAB/LF/CR 夹在文本
+  // 中间是合法输入（见下面「多行说明」）。分区同 evidence-form.test.ts。
+  const NOTE_FORBIDDEN_CHAR = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+  it.each(
+    controlChars.filter(
+      ({ value }) => value.trim() === "" || NOTE_FORBIDDEN_CHAR.test(value),
+    ),
+  )("$label：说明字段错误（required 或 invalidCharacters）", ({
     value,
   }) => {
     const result = parseVariationForm(variationForm("50", value), "en");

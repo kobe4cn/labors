@@ -1001,10 +1001,10 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
 
   it.each([
     ["只有空白", "   "],
-    ["含 LF", "line one\u000Aline two"],
+    ["含 NUL", "line one\u0000line two"],
     ["1001 字", "x".repeat(1001)],
   ] as const)(
-    "说明 %s：400 variationNote 字段错误、不写入（Variation 说明按单行处理）",
+    "说明 %s：400 variationNote 字段错误、不写入",
     async (label, note) => {
       const { action, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -1054,6 +1054,28 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
       amount: 5000,
       status: "pending",
       note: { text: "Tap replacement", lang: "en" },
+    });
+  });
+
+  it("多行说明（多行输入框里按回车）：302，换行原样落库", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(
+        checkedIn.id,
+        variationForm("50", "Replace tap.\r\nAlso a new washer."),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const variations = await variationsOf(checkedIn.id);
+    expect(variations).toHaveLength(1);
+    expect(variations[0]).toMatchObject({
+      note: { text: "Replace tap.\r\nAlso a new washer.", lang: "en" },
     });
   });
 

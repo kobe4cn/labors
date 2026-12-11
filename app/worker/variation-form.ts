@@ -1,9 +1,8 @@
 // Worker 提出 Variation 表单（#399）的解析：FormData → Core 命令
 // marketplace.proposeVariation 的输入。金额复用发布页的 parsePrice（同一
 // 判定、同一上限 MAX_JOB_PRICE_CENTS，app/requester/publish-form.ts）；
-// 说明走单行文本规则 parseStrictText——Core 的 validateVariationInput 拒
-// 所有 C0 控制字符（含 LF），不能用 parseFreeText，否则多行说明能过
-// 表单校验、到 Core 抛错变成 500。纯函数、无 .server 依赖：路由 action
+// 说明是自由文本，走 parseFreeText（TAB/LF/CR 保留），与 Core 的
+// validateVariationInput 同一口径，多行说明不会过了表单再在 Core 抛错。纯函数、无 .server 依赖：路由 action
 // 与测试直接调。失败结果只带固定错误码，不拼提交值（文案在字典里）。
 import type { Cents } from "../core/money";
 import type { LocalizedText } from "../core/ports";
@@ -11,7 +10,7 @@ import {
   MAX_VARIATION_NOTE_LENGTH,
   validateVariationInput,
 } from "../core/variation";
-import { parseStrictText } from "../form-text";
+import { parseFreeText } from "../form-text";
 import type { Lang } from "../i18n";
 import { parsePrice } from "../requester/publish-form";
 
@@ -34,7 +33,7 @@ export type VariationFormResult =
  * 解析 intent=proposeVariation 的表单：金额（variationAmount，NZD 十进
  * 制串）与说明（variationNote）。非字符串条目（File、字段缺失的 null）
  * 一律无效：金额 → invalidPrice，说明 → required（与 evidence-form 的
- * 约定一致）。两个字段各自判完一起返回；parsePrice / parseStrictText
+ * 约定一致）。两个字段各自判完一起返回；parsePrice / parseFreeText
  * 都通过后再过一遍 Core 的 validateVariationInput 兜底——两层口径万一
  * 失配（上限或长度只改了一边），宁可 400 不能让 Core 抛错变 500。
  */
@@ -67,7 +66,7 @@ export function parseVariationForm(
   if (typeof noteRaw !== "string") {
     fieldErrors.variationNote = "required";
   } else {
-    const parsed = parseStrictText(noteRaw, MAX_VARIATION_NOTE_LENGTH);
+    const parsed = parseFreeText(noteRaw, MAX_VARIATION_NOTE_LENGTH);
     if ("error" in parsed) {
       fieldErrors.variationNote = parsed.error;
     } else {

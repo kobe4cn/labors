@@ -15,8 +15,12 @@ import type { Assignment, Job, ServiceFeeRate } from "./ports";
 /** Variation 说明（trim 后）的最大长度（含）。 */
 export const MAX_VARIATION_NOTE_LENGTH = 1000;
 
-/** C0 控制字符（U+0000–U+001F）和 DEL（U+007F），同 job-address。 */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/**
+ * 说明是自由文本（同完工说明、发布页描述）：TAB/LF/CR（缩进与换行）
+ * 保留，其余 C0 控制字符和 DEL 拒绝。表单是多行输入框，拒换行会让
+ * Worker 按回车后提交失败（#399 验收）。
+ */
+const NOTE_FORBIDDEN_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 /**
  * 该 Assignment 是否有待批准的 Variation：variations 里只有最后一条
@@ -58,7 +62,7 @@ export function validateVariationInput(
   if (
     trimmed === "" ||
     trimmed.length > MAX_VARIATION_NOTE_LENGTH ||
-    CONTROL_CHARS.test(trimmed)
+    NOTE_FORBIDDEN_CHARS.test(trimmed)
   ) {
     return { ok: false };
   }
