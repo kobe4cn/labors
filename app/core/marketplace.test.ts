@@ -1324,6 +1324,58 @@ describe("listOpenJobs / grab", () => {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
   });
+
+  it("Grab 按 clock.now() 判 Credential 有效性：到期前按 certified 放行第 9 张，时钟越过到期点后回落 senior 被拦（#491）", async () => {
+    const { marketplace, repo, clock } = await setup();
+    try {
+      await repo.saveTierRules(
+        DEFAULT_TIER_RULES.map((rule) =>
+          rule.tier === "newcomer"
+            ? rule
+            : { ...rule, minCompletedJobs: 0, minAverageRating: null },
+        ),
+      );
+      // 到期点选在 NOW 之后 1 天：按注入的 clock 仍有效；若实现改读墙钟
+      //（已晚于该时刻），第 9 张就会被按 senior 上限（8）拦下。
+      const expiresAt = new Date(NOW.getTime() + 24 * 3600_000);
+      await repo.createWorkerCredential({
+        id: "wc-clock",
+        workerId: "w1",
+        typeId: "electrician",
+        licenceNumber: "EW-2",
+        photoRef: "photo-2",
+        status: "verified",
+        expiresAt,
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      for (let i = 0; i < 9; i += 1) {
+        const job = await marketplace.publishJob({
+          ...publishInput("r1"),
+          timeWindow: windowAt(30 + i * 2, 32 + i * 2),
+        });
+        expect((await marketplace.grab("w1", job.id)).status).toBe("grabbed");
+      }
+      clock.advance(expiresAt.getTime() - NOW.getTime());
+      const tenth = await marketplace.publishJob({
+        ...publishInput("r2"),
+        timeWindow: windowAt(60, 62),
+      });
+      const rejection = await marketplace.grab("w1", tenth.id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("concurrencyLimit");
+      }
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
 });
 
 describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => {
