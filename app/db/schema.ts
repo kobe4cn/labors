@@ -153,6 +153,12 @@ export const jobs = pgTable("jobs", {
    */
   requiredEquipment: jsonb("required_equipment").$type<EquipmentId[]>(),
   /**
+   * Job 要求接单 Worker 持有的 Credential 类型的 id（#498）：空数组 =
+   * 不要求，NULL（旧 Job）= 不要求。存的是 CredentialType.id，Credential
+   * 类型存库且 Operator 可新增，所以不设白名单约束。
+   */
+  requiredCredentials: jsonb("required_credentials").$type<string[]>(),
+  /**
    * 过期前 24 小时给 Requester 发过加价提醒的时间（#392）：NULL =
    * 还没发过，一个 Job 只提醒一次。写法照 assignments.reminderSentAt
    * （可空，不能用 notNull 的 at() 助手）。

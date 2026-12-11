@@ -46,6 +46,9 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   // Job 要求的 Equipment（#380）：Worker 要在 Grab 前看到要求才能判断
   // 能不能干这单，对所有人公开。
   requiredEquipment: "public",
+  // Job 要求的 Credential 类型（#498）：与 requiredEquipment 同理，
+  // Worker 要在 Grab 前看到要求，内容只是类型 id，不含个人隐私。
+  requiredCredentials: "public",
   // 过期前 24 小时加价提醒已发送的时间（#392）：平台运营内部数据，
   // 与查看者无关，不对外。
   expiryReminderSentAt: "restricted",

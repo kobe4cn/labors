@@ -992,7 +992,7 @@ describe("listOpenJobs / grab", () => {
     expect((await repo.getAssignment(assignment.id))?.status).toBe("grabbed");
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
-    expect(JSON.stringify(error.mock.calls)).not.toContain(
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
     error.mockRestore();
@@ -2281,7 +2281,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(next.status).toBe("evidenceSubmitted");
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
-    expect(JSON.stringify(error.mock.calls)).not.toContain(
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
       "notification channel down",
     );
     error.mockRestore();
@@ -3093,11 +3093,43 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     // Payout 是按周汇总的转账（#38），Acceptance 不触发
     expect(payments.payouts).toEqual([]);
-    // 通知发给 Worker，账号可查
-    expect(notifier.notifications).toContainEqual({
-      userId: "w1",
-      message: expect.stringContaining(job.id),
+    // 通知发给 Worker：结构化事件，手动 Acceptance 的 auto 是 false
+    expect(notifier.items.filter((n) => n.userId === "w1")).toEqual([
+      {
+        id: expect.any(String),
+        userId: "w1",
+        event: {
+          kind: "jobAccepted",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          auto: false,
+        },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
+    ]);
+  });
+
+  it("通知写入失败不影响手动 Acceptance：Assignment 照常验收、账照记，错误只记一条日志且不带错误文本", async () => {
+    // 从 Grab 起就用会失败的 Notifier：前面几步的通知也失败，所以
+    // spy 装在提交凭证之后，只数手动 Acceptance 这一条日志
+    const { marketplace, assignment } = await submittedAssignment({
+      notifier: new PublishFailsNotifier(),
     });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const accepted = await marketplace.accept("r1", assignment.id);
+
+    expect(accepted.status).toBe("accepted");
+    expect(
+      (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
+    ).toHaveLength(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 
   it("Job 状态仍是 grabbed：Acceptance 不改 Job", async () => {
@@ -4389,12 +4421,23 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
     expect(accountBalances.get("PAYABLE:w1")).toBe(10_000);
 
-    // Acceptance 不触发 Payout（#38），通知发给 Worker
+    // Acceptance 不触发 Payout（#38），通知发给 Worker：自动推进的
+    // auto 是 true
     expect(payments.payouts).toEqual([]);
-    expect(notifier.notifications).toContainEqual({
-      userId: "w1",
-      message: expect.stringContaining(job.id),
-    });
+    expect(notifier.items.filter((n) => n.userId === "w1")).toEqual([
+      {
+        id: expect.any(String),
+        userId: "w1",
+        event: {
+          kind: "jobAccepted",
+          jobId: job.id,
+          assignmentId: assignment.id,
+          auto: true,
+        },
+        createdAt: expect.any(Date),
+        readAt: null,
+      },
+    ]);
   });
 
   it("时钟再前进后重复 advanceToNow：不重复记账、不重复通知", async () => {
@@ -4409,8 +4452,11 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     const entries = await marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
     expect(
-      notifier.notifications.filter(
-        (n) => n.userId === "w1" && n.message.includes(job.id),
+      notifier.items.filter(
+        (n) =>
+          n.userId === "w1" &&
+          n.event.kind === "jobAccepted" &&
+          n.event.assignmentId === assignment.id,
       ),
     ).toHaveLength(1);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
@@ -4459,6 +4505,31 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
 
     const entries = await ctx.marketplace.getLedger();
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
+  });
+
+  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记，错误只记一条日志且不带错误文本", async () => {
+    // 从 Grab 起就用会失败的 Notifier：前面几步的通知也失败，所以
+    // spy 装在提交凭证之后，只数自动 Acceptance 这一条日志
+    const { marketplace, clock, assignment } = await submittedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.advance(ACCEPTANCE_WINDOW_MS);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    expect(
+      (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
+    ).toHaveLength(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    // 日志只有 kind 和 id，没有错误 message
+    expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
   });
 });
 
@@ -5317,7 +5388,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
     );
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
     // Worker 没收到验收通知（通知只在两步都落库后发）
-    expect(notifier.notifications.filter((n) => n.userId === "w1")).toEqual([]);
+    expect(notifier.items.filter((n) => n.userId === "w1")).toEqual([]);
 
     // 重试从原状态重做：钱补记上，且只有一条
     const accepted = await marketplace.accept("r1", assignment.id);
@@ -5332,7 +5403,7 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
       amount: 10_000,
     });
     expect(
-      notifier.notifications.filter((n) => n.userId === "w1"),
+      notifier.items.filter((n) => n.userId === "w1"),
     ).toHaveLength(1);
   });
 
