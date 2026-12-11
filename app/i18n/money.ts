@@ -1,10 +1,11 @@
 // Job 金额展示的公共工具：内部金额一律用「分」（整数），
 // 与用户输入、界面展示的十进制字符串之间的转换集中在这里。
 import type { Lang } from "./index";
+import { localeOf } from "./datetime";
 
 // 所有语言统一显示「NZ$」前缀（en-NZ 本地符号是「$」，容易被看成美元）。
 export function formatNzd(cents: number, lang: Lang): string {
-  const amount = new Intl.NumberFormat(lang === "en" ? "en-NZ" : "zh-CN", {
+  const amount = new Intl.NumberFormat(localeOf(lang), {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(Math.abs(cents) / 100);

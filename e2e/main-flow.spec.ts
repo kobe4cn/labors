@@ -264,6 +264,39 @@ test.describe.serial("主链路", () => {
     await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
   });
 
+  // #506：zh-TW 的金额与时间窗口按新西兰格式显示——时间窗口与 zh-CN
+  // 同规则（年月日、24 小时制补零、紧凑范围符；zh-TW 的 Intl 默认是
+  // 12 小时制，会出「上午/下午」），金额仍 NZ$ 前缀两位小数。夹具的
+  // 时间窗口是相对时间，断言格式而非具体值。断言完切回英文，不把
+  // 语言偏好漏给后面的步骤（同 #505 的写法）。
+  test("列表页：zh-TW 的时间窗口 24 小时制补零、金额 NZ$ 前缀（#506）", async () => {
+    const page = requesterPage!;
+    await switchLang(page, "zh-TW", "/requester/jobs");
+    const row = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E main flow job" });
+    // 列顺序：标题、状态、時間窗口、工單價格、平台服務費。夹具按当前
+    // 时刻起算，NZ 晚间跑会跨日（终点再带一次日期），正则两种都放行。
+    await expect(row.getByRole("cell").nth(2)).toHaveText(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}–(\d{4}年\d{1,2}月\d{1,2}日 )?\d{2}:\d{2}$/,
+    );
+    await expect(row.getByRole("cell").nth(3)).toHaveText("NZ$120.00");
+
+    // 切回英文：en 仍是 12 小时制 am/pm、半角逗号与空格范围符。
+    await switchLang(page, "en", "/requester/jobs");
+    await expect(
+      page
+        .getByRole("table")
+        .getByRole("row")
+        .filter({ hasText: "E2E main flow job" })
+        .getByRole("cell")
+        .nth(2),
+    ).toHaveText(
+      /^\d{1,2} [A-Z][a-z]{2} \d{4}, \d{1,2}:\d{2} [ap]m – (\d{1,2} [A-Z][a-z]{2} \d{4}, )?\d{1,2}:\d{2} [ap]m$/,
+    );
+  });
+
   test("详情页：Job price、Service Fee、Total due 三行分开", async () => {
     const page = requesterPage!;
     await page.goto(`/requester/jobs/${jobId}`);

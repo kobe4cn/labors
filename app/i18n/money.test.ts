@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { SUPPORTED_LANGS } from "./index";
 import { formatNzd, parseNzdToCents } from "./money";
 
 describe("formatNzd", () => {
@@ -11,9 +12,13 @@ describe("formatNzd", () => {
     expect(formatNzd(12050, "zh-CN")).toContain("120.50");
   });
 
-  it("所有语言统一用 NZ$ 前缀", () => {
-    expect(formatNzd(9900, "en")).toBe("NZ$99.00");
-    expect(formatNzd(9900, "zh-CN")).toBe("NZ$99.00");
+  it("zh-TW 同样按分展示、带千分位", () => {
+    expect(formatNzd(12050, "zh-TW")).toBe("NZ$120.50");
+    expect(formatNzd(123400, "zh-TW")).toBe("NZ$1,234.00");
+  });
+
+  it.each(SUPPORTED_LANGS)("所有语言（%s）统一用 NZ$ 前缀", (lang) => {
+    expect(formatNzd(9900, lang)).toBe("NZ$99.00");
   });
 
   it("千分位与负数", () => {
