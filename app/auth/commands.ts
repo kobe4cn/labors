@@ -15,8 +15,9 @@
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
-//   退款，同走 warrantyClaims 参数）/ confirmDisputeVerdict（#424，同走
-//   disputes 参数）——这些资金命令只有财务权限能调，普通运营
+//   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
+//   Worker 返修，同走 warrantyClaims 参数）/ confirmDisputeVerdict
+//   （#424，同走 disputes 参数）——这些资金命令只有财务权限能调，普通运营
 //   （含未设权限）和其他角色一律 403，advanceToNow 两种 Operator 权限
 //   都能调（ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
@@ -34,8 +35,9 @@
 //   publishedBy 是会话用户。commandsFor 的第三个参数 organizations 不传
 //   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
 //   命令同样 403。
-// - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim）走
-//   第四个参数 warrantyClaims（服务端从 getServerWarrantyClaims() 拿）：
+// - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
+//   #458 assignWarrantyRepair）走第四个参数 warrantyClaims（服务端从
+//   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
@@ -179,6 +181,19 @@ export interface Commands {
   guaranteeWarrantyClaim(
     claimId: string,
     amount: unknown,
+  ): Promise<WarrantyClaim>;
+  /**
+   * 财务 Operator（ADR 0006，#458，#332 决定 4A）对 refused / timedOut 的
+   * Claim 指派另一名 Worker 返修：Claim 变 reassigned、落一张 assigned
+   * 返修单；指派只占用 Guarantee 累计额度、不记账（返修费在 Requester
+   * 确认后才入账，4b）。返修费是「元」的十进制字符串，上限与
+   * guaranteeWarrantyClaim 同一算法（workerPayableOnAcceptance）。普通
+   * 运营（含未设权限）和其他角色 403。
+   */
+  assignWarrantyRepair(
+    claimId: string,
+    workerId: string,
+    fee: unknown,
   ): Promise<WarrantyClaim>;
   /**
    * Operator 提交资金类 Dispute 裁决（#424，#22 决定 2A）：general 和
@@ -443,6 +458,18 @@ export function commandsFor(
       // ADR 0006 只归财务；先挡角色 / 权限，再进 core。
       denyIfNotFinance();
       return denyIfNoWarrantyClaims().guarantee(user.id, claimId, amount);
+    },
+    async assignWarrantyRepair(claimId, workerId, fee) {
+      // 财务专属（#458，#332 决定 4A）：指派占用 Guarantee 累计额度
+      //（平台出资返修，ADR 0004 边界 3），按 ADR 0006 只归财务；先挡
+      // 角色 / 权限，再进 core（被指派者校验、金额解析都在 core）。
+      denyIfNotFinance();
+      return denyIfNoWarrantyClaims().assignRepair(
+        user.id,
+        claimId,
+        workerId,
+        fee,
+      );
     },
     async submitDisputeVerdict(assignmentId, input) {
       // 两种 Operator 权限都能提交（#22 决定 2A）。kind 白名单校验是

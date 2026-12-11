@@ -24,6 +24,7 @@ import {
   WarrantyClaimAlreadyOpenError,
   WarrantyClaimStateError,
   WarrantyPeriodEndedError,
+  WarrantyRepairWorkerError,
   warrantyClaimTimeoutRule,
 } from "./warranty-claim";
 import { warrantyClaimStoreContract } from "./warranty-claim-contract";
@@ -688,6 +689,282 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
     expect(
       guaranteePaidForJob(await ctx.repo.listLedgerEntries(), ctx.raised.jobId),
     ).toBe(CAP);
+  });
+});
+
+describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
+  const FEE = "80.00"; // 8_000 分
+  const FEE_CENTS = 8_000;
+
+  /** 已 accepted 的 ctx 再提出并拒绝一张 Claim（#458 的公共起点）。 */
+  async function refusedClaim() {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await ctx.claims.refuse("w1", raised.id);
+    return { ...ctx, raised };
+  }
+
+  /**
+   * 被指派的另一名 Worker：core 的 setup 不建用户（w1、worker-1 都不是
+   * users 行），先落一个 worker 角色的账号（写法见 repository-contract）。
+   */
+  async function seedAssignee(ctx: { repo: InMemoryRepository }, id = "w2") {
+    return ctx.repo.createUser({
+      id,
+      phone: "+64211234502",
+      role: "worker",
+    });
+  }
+
+  it("refused 的 Claim：指派后状态 reassigned，返修单（被指派 Worker、返修费、assigned、指派人、指派时间）落库，不记账，退出 listPending", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    ctx.clock.advance(120_000);
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      FEE,
+    );
+
+    expect(reassigned.status).toBe("reassigned");
+    // 不更新时间戳（同 guarantee）：refused 的回应时刻保留，closedAt 不写
+    expect(reassigned.respondedAt).toEqual(NOW);
+    expect(reassigned.closedAt).toBeUndefined();
+
+    const repair = await ctx.store.getRepairByClaim(ctx.raised.id);
+    expect(repair).toEqual({
+      id: expect.any(String),
+      claimId: ctx.raised.id,
+      jobId: ctx.raised.jobId,
+      workerId: "w2",
+      fee: FEE_CENTS,
+      status: "assigned",
+      assignedBy: "operator-1",
+      assignedAt: ctx.clock.now(),
+    });
+    // 指派只占额度、不记账（#332 决定 4A：返修费 4b 确认后才入账）
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.claims.listPending()).toEqual([]);
+  });
+
+  it("timedOut 的 Claim 同样能指派，closedAt 保留超时时刻", async () => {
+    const ctx = await acceptedCtx();
+    await seedAssignee(ctx);
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    ctx.clock.set(TIMEOUT_DUE);
+    await ctx.marketplace.advanceToNow();
+
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      raised.id,
+      "w2",
+      FEE,
+    );
+    expect(reassigned.status).toBe("reassigned");
+    expect(reassigned.closedAt).toEqual(TIMEOUT_DUE);
+  });
+
+  it("被指派者不合法：原 Worker、不存在的账号、非 Worker 角色一律 WarrantyRepairWorkerError，状态、返修单与账本不变", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    // 原 Worker 是真实存在的 worker 账号（生产里就是这样）：只有这样
+    // 「原 Worker」这条校验才会被走到，而不是被「账号不存在」先挡掉。
+    await ctx.repo.createUser({ id: "w1", phone: "+64211234501", role: "worker" });
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    // 存在但不是 Worker 角色
+    await ctx.repo.createUser({
+      id: "r9",
+      phone: "+64211234503",
+      role: "requester",
+    });
+
+    // 原 Worker（Claim 存的 workerId，正是拒绝返修的那位）
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w1", FEE),
+    ).rejects.toThrow(/original worker/);
+    // 账号不存在
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "no-such-worker", FEE),
+    ).rejects.toThrow(WarrantyRepairWorkerError);
+    // 角色不对
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "r9", FEE),
+    ).rejects.toThrow(WarrantyRepairWorkerError);
+
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it.each(nonStrings)("被指派者是非字符串：$label 一律 WarrantyRepairWorkerError", async ({ value }) => {
+    const ctx = await refusedClaim();
+    await expect(
+      ctx.claims.assignRepair(
+        "operator-1",
+        ctx.raised.id,
+        value as unknown as string,
+        FEE,
+      ),
+    ).rejects.toThrow(WarrantyRepairWorkerError);
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+  });
+
+  it("状态不允许：open / accepted / repairSubmitted / closed / guaranteed / reassigned 抛 WarrantyClaimStateError，不落返修单", async () => {
+    const ctx = await acceptedCtx();
+    await seedAssignee(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+
+    // open
+    await expect(
+      ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // accepted
+    await ctx.claims.accept("w1", raised.id);
+    await expect(
+      ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // repairSubmitted
+    await ctx.claims.submitRepair("w1", raised.id);
+    await expect(
+      ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // closed
+    await ctx.claims.confirm("r1", raised.id);
+    await expect(
+      ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // guaranteed（先造一张：refused → guaranteed）
+    const ctx2 = await refusedClaim();
+    await ctx2.claims.guarantee("operator-1", ctx2.raised.id, "60.00");
+    await expect(
+      ctx2.claims.assignRepair("operator-1", ctx2.raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    // reassigned（先造一张：refused → reassigned）
+    const ctx3 = await refusedClaim();
+    await seedAssignee(ctx3);
+    await ctx3.claims.assignRepair("operator-1", ctx3.raised.id, "w2", "60.00");
+    await expect(
+      ctx3.claims.assignRepair("operator-1", ctx3.raised.id, "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    await expect(
+      ctx3.claims.guarantee("operator-1", ctx3.raised.id, FEE),
+    ).rejects.toThrow(WarrantyClaimStateError);
+
+    // 全程没落任何新的返修单（ctx3 那张来自前置准备，不是被拒的调用）
+    expect(await ctx.store.getRepairByClaim(raised.id)).toBeUndefined();
+    expect((await ctx3.store.getRepairByClaim(ctx3.raised.id))?.workerId).toBe(
+      "w2",
+    );
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it("返修费非法：超上限 1 分、0、负数、三位小数、非数字一律 GuaranteeAmountError，且状态与返修单不变", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    for (const bad of ["100.01", "0", "-1", "1.005", "abc", "", "1e3", "１００"]) {
+      await expect(
+        ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", bad),
+      ).rejects.toThrow(GuaranteeAmountError);
+    }
+    // 数字 42 也不是合法输入（只认字符串）
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", 42),
+    ).rejects.toThrow(GuaranteeAmountError);
+
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+
+  it.each(nonStrings)("返修费是非字符串：$label 一律 GuaranteeAmountError", async ({ value }) => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    await expect(
+      ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", value),
+    ).rejects.toThrow(GuaranteeAmountError);
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("refused");
+  });
+
+  it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
+    const ctx = await acceptedCtx();
+    await seedAssignee(ctx);
+    await expect(
+      ctx.claims.assignRepair("operator-1", "no-such-claim", "w2", FEE),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+  });
+
+  it("额度互相占用：先指派返修 60.00，再对同一 Job 另一张 Claim 赔 50.00 被拒（占用计入），40.00 成功", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", "60.00");
+
+    // reassigned 不算未结：同一 Assignment 可以再开第二张
+    const second = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await ctx.claims.refuse("w1", second.id);
+
+    // 进行中返修单占用 60.00，剩 40.00：赔 50.00 被拒且不留任何写入
+    const ledgerAfterAssign = await ctx.repo.listLedgerEntries();
+    await expect(
+      ctx.claims.guarantee("operator-1", second.id, "50.00"),
+    ).rejects.toThrow(GuaranteeAmountError);
+    expect((await ctx.store.get(second.id))?.status).toBe("refused");
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerAfterAssign);
+
+    // 恰好用完剩余额度：成功
+    const guaranteed = await ctx.claims.guarantee(
+      "operator-1",
+      second.id,
+      "40.00",
+    );
+    expect(guaranteed.status).toBe("guaranteed");
+  });
+
+  it("额度互相占用（反向）：先赔 60.00，再指派返修 50.00 被拒（已赔计入），40.00 成功", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    await ctx.claims.guarantee("operator-1", ctx.raised.id, "60.00");
+
+    const second = await ctx.claims.raise("r1", ctx.assignmentId, {
+      text: "Still leaking.",
+      lang: "en",
+    });
+    await ctx.claims.refuse("w1", second.id);
+
+    await expect(
+      ctx.claims.assignRepair("operator-1", second.id, "w2", "50.00"),
+    ).rejects.toThrow(GuaranteeAmountError);
+    expect((await ctx.store.get(second.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(second.id)).toBeUndefined();
+
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      second.id,
+      "w2",
+      "40.00",
+    );
+    expect(reassigned.status).toBe("reassigned");
+    expect((await ctx.store.getRepairByClaim(second.id))?.fee).toBe(4_000);
+  });
+
+  it("金额恰好等于上限（Job 价格，variations 恒为空）时放行", async () => {
+    const ctx = await refusedClaim();
+    await seedAssignee(ctx);
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      "100.00",
+    );
+    expect(reassigned.status).toBe("reassigned");
   });
 });
 
