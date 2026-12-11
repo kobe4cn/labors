@@ -4,6 +4,7 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
   GuaranteeCap,
   NewWarrantyClaim,
+  NewWarrantyRepair,
   WarrantyClaimStore,
 } from "./warranty-claim";
 import {
@@ -31,6 +32,7 @@ export interface WarrantyClaimStoreHandle {
 }
 
 const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
+const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
   return {
@@ -41,6 +43,23 @@ function newClaim(assignmentId: string): NewWarrantyClaim {
     description: { text: "Leaking again", lang: "en" },
     status: "open",
     raisedAt: RAISED_AT,
+  };
+}
+
+/** #458 返修单：被指派者固定用另一名 Worker（区别于 Claim 的 worker-1）。 */
+function newRepair(
+  claimId: string,
+  jobId: string,
+  fee: number,
+): NewWarrantyRepair {
+  return {
+    claimId,
+    jobId,
+    workerId: "worker-2",
+    fee,
+    status: "assigned",
+    assignedBy: "operator-1",
+    assignedAt: ASSIGNED_AT,
   };
 }
 
@@ -310,6 +329,239 @@ export function warrantyClaimStoreContract(
       ).toBeUndefined();
       expect((await store.get(saved.id))?.status).toBe("guaranteed");
       expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("assignRepair（#458）：前置状态满足时 Claim 变 reassigned、落一张 assigned 返修单（getRepairByClaim 读回），不写账本", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const before = await handle.ledger();
+
+      const next = await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+
+      expect(next?.status).toBe("reassigned");
+      expect(await store.get(saved.id)).toEqual(next);
+      const repair = await store.getRepairByClaim(saved.id);
+      expect(typeof repair?.id).toBe("string");
+      expect(repair).toEqual({
+        ...newRepair(saved.id, "job-assignment-1", 5_000),
+        id: repair?.id,
+      });
+      // 没有返修单的 Claim 读回 undefined
+      const other = await store.insert(newClaim("assignment-2"));
+      expect(await store.getRepairByClaim(other.id)).toBeUndefined();
+      // 指派只占额度、不记账（#332 决定 4A：返修费 4b 确认后才入账）
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("assignRepair：前置状态不满足或 id 不存在返回 undefined，状态与返修单都不动", async () => {
+      const saved = await store.insert(newClaim("assignment-1"));
+
+      // open 不在 ["refused", "timedOut"] 里
+      expect(
+        await store.assignRepair(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(saved.id, "job-assignment-1", 5_000),
+          { jobId: "job-assignment-1", limit: 10_000 },
+        ),
+      ).toBeUndefined();
+      expect((await store.get(saved.id))?.status).toBe("open");
+      expect(await store.getRepairByClaim(saved.id)).toBeUndefined();
+
+      // id 不存在
+      expect(
+        await store.assignRepair(
+          "00000000-0000-4000-8000-000000000000",
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair("00000000-0000-4000-8000-000000000000", "job-x", 5_000),
+          { jobId: "job-x", limit: 10_000 },
+        ),
+      ).toBeUndefined();
+    });
+
+    it("assignRepair：已赔 / 已出资 + 进行中返修占用 + 本次返修费超过 limit 时抛 GuaranteeAmountError，状态与返修单都不动；剩余额度内成功", async () => {
+      // 第一张 Claim：guarantee 赔 40.00（占用来自账本）
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const payoutOf = (claimId: string, amount: number): NewLedgerEntry[] => [
+        {
+          at: RAISED_AT,
+          from: "GUARANTEE",
+          to: "REQUESTER:requester-1",
+          amount,
+          jobId: cap.jobId,
+          memo: `Guarantee ${claimId}`,
+        },
+        {
+          at: RAISED_AT,
+          from: "RECOVERY:worker-1",
+          to: "GUARANTEE",
+          amount,
+          jobId: cap.jobId,
+          memo: `Recovery ${claimId}`,
+        },
+      ];
+      expect(
+        (
+          await store.transitionWithEntries(
+            first.id,
+            ["refused", "timedOut"],
+            { status: "guaranteed" },
+            payoutOf(first.id, 4_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("guaranteed");
+
+      // 第二张 Claim（guaranteed 不算未结，同一 Assignment 能再开）：
+      // 已赔 40.00，再指派返修 70.00 超上限，抛错且不留任何写入
+      const second = await store.insert(newClaim("assignment-1"));
+      await store.transition(second.id, ["open"], {
+        status: "timedOut",
+        closedAt: RAISED_AT,
+      });
+      await expect(
+        store.assignRepair(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(second.id, cap.jobId, 7_000),
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect((await store.get(second.id))?.status).toBe("timedOut");
+      expect(await store.getRepairByClaim(second.id)).toBeUndefined();
+
+      // 第三张：先指派一张占 30.00（占用来自进行中返修单），再对它指派
+      // 40.00 会超（40 已赔 + 30 占用 + 40 > 100），剩余额度内 30.00 成功
+      const third = await store.insert(newClaim("assignment-1"));
+      await store.transition(third.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      expect(
+        (
+          await store.assignRepair(
+            third.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(third.id, cap.jobId, 3_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+      const fourth = await store.insert(newClaim("assignment-1"));
+      await store.transition(fourth.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await expect(
+        store.assignRepair(
+          fourth.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(fourth.id, cap.jobId, 4_000),
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect(
+        (
+          await store.assignRepair(
+            fourth.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(fourth.id, cap.jobId, 3_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+    });
+
+    it("assignRepair 与 transitionWithEntries 互相占用（#458 AC3）：先指派的返修费计入累计上限，之后 Guarantee 退款超上限抛错、剩余额度内成功", async () => {
+      // 第一张 Claim 指派返修占 60.00（不记账）
+      const first = await store.insert(newClaim("assignment-1"));
+      await store.transition(first.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      expect(
+        (
+          await store.assignRepair(
+            first.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(first.id, cap.jobId, 6_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+
+      // 第二张 Claim（reassigned 不算未结，同一 Assignment 能再开）退款：
+      // 60 占用 + 50 赔付 > 100 上限，抛错且状态、账本都不动
+      const second = await store.insert(newClaim("assignment-1"));
+      await store.transition(second.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const before = await handle.ledger();
+      await expect(
+        store.transitionWithEntries(
+          second.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [
+            {
+              at: RAISED_AT,
+              from: "GUARANTEE",
+              to: "REQUESTER:requester-1",
+              amount: 5_000,
+              jobId: cap.jobId,
+              memo: `Guarantee ${second.id}`,
+            },
+          ],
+          cap,
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+      expect((await store.get(second.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(before);
+
+      // 剩余额度内（40.00）成功：恰好用满 60 + 40 = 100
+      expect(
+        (
+          await store.transitionWithEntries(
+            second.id,
+            ["refused", "timedOut"],
+            { status: "guaranteed" },
+            [
+              {
+                at: RAISED_AT,
+                from: "GUARANTEE",
+                to: "REQUESTER:requester-1",
+                amount: 4_000,
+                jobId: cap.jobId,
+                memo: `Guarantee ${second.id}`,
+              },
+            ],
+            cap,
+          )
+        )?.status,
+      ).toBe("guaranteed");
     });
 
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {
