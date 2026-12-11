@@ -9,7 +9,11 @@ import {
 } from "../acceptance";
 import type { Assignment, LocalizedText } from "../ports";
 import type { MarketplaceContext } from "./context";
-import { completeAcceptance, preconditionOf, recipientsFor } from "./shared";
+import {
+  completeAcceptance,
+  preconditionOf,
+  sendSmsToRequesterSide,
+} from "./shared";
 
 /** 验收相关命令（#466）。 */
 export interface AcceptanceCommands {
@@ -90,7 +94,7 @@ export async function remindDue(
   ctx: MarketplaceContext,
   now: Date,
 ): Promise<void> {
-  const { repo, sms } = ctx;
+  const { repo } = ctx;
   for (const current of await repo.listAssignments()) {
     const submittedAt = current.evidence?.submittedAt;
     if (submittedAt === undefined || !isReminderDue(current, now)) {
@@ -98,35 +102,13 @@ export async function remindDue(
     }
     // 隐私红线：正文只写 job id 与截止时间，不带手机号等个人数据
     const dueAt = new Date(submittedAt.getTime() + ACCEPTANCE_WINDOW_MS);
-    const recipients = await recipientsFor(
+    const sentAny = await sendSmsToRequesterSide(
       ctx,
       current.requesterId,
       current.jobId,
+      `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
+      `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id})`,
     );
-    let sentAny = false;
-    for (const userId of recipients) {
-      const requester = await repo.getUser(userId);
-      // 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：
-      // 与个人 Requester 行为一致）、不抛错（不中断其他规则）
-      if (requester === undefined || requester.phone === "") {
-        continue;
-      }
-      try {
-        await sms.sendSms(
-          requester.phone,
-          `job ${current.jobId}: accept or reject the completion evidence by ${dueAt.toISOString()}, or it will be accepted automatically`,
-        );
-      } catch (error) {
-        // 日志只写 job / assignment id 与错误类型，不写手机号（隐私红线）。
-        // 不打印 error.message：短信服务商的错误文本常带收件号码。
-        const errorName = error instanceof Error ? error.name : typeof error;
-        console.error(
-          `acceptance reminder send failed for job ${current.jobId} (assignment ${current.id}): ${errorName}`,
-        );
-        continue;
-      }
-      sentAny = true;
-    }
     // 至少一条送达才记 reminderSentAt（#187 决定）：一条都没发出去
     // （收件人都查不到手机号或全部失败）时不记，下次推进仍在窗口内
     // 就重试。

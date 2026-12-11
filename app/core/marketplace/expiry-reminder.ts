@@ -6,7 +6,7 @@
 // 内部不能再调 repo.exclusive。
 
 import type { MarketplaceContext } from "./context";
-import { recipientsFor } from "./shared";
+import { sendSmsToRequesterSide } from "./shared";
 
 /** 提前量：距 Time Window 开始不足这个毫秒数时提醒（#11 agent 代拍板）。 */
 export const EXPIRY_REMINDER_LEAD_MS = 24 * 3600_000;
@@ -26,7 +26,7 @@ export async function remindExpiryDue(
   ctx: MarketplaceContext,
   now: Date,
 ): Promise<void> {
-  const { repo, sms } = ctx;
+  const { repo } = ctx;
   const due = (await repo.listJobs()).filter(
     (job) =>
       job.status === "open" &&
@@ -38,33 +38,15 @@ export async function remindExpiryDue(
   );
   for (const job of due) {
     try {
-      const recipients = await recipientsFor(ctx, job.requesterId, job.id);
-      let sentAny = false;
-      for (const userId of recipients) {
-        const requester = await repo.getUser(userId);
-        // 收件人用户或手机号不存在：跳过这个收件人，不改发（#187 决定：
-        // 与个人 Requester 行为一致）、不抛错（不中断其他规则）
-        if (requester === undefined || requester.phone === "") {
-          continue;
-        }
-        try {
-          // 隐私红线：正文只写 job id 与 Time Window 开始时间，不带
-          // 标题、地址、手机号等个人数据
-          await sms.sendSms(
-            requester.phone,
-            `job ${job.id}: no worker has grabbed your job yet, it expires at ${job.timeWindow.start.toISOString()}; you can raise the price to attract workers`,
-          );
-        } catch (error) {
-          // 日志只写 job id 与错误类型，不写手机号（隐私红线）。不打印
-          // error.message：短信服务商的错误文本常带收件号码。
-          const errorName = error instanceof Error ? error.name : typeof error;
-          console.error(
-            `expiry reminder send failed for job ${job.id}: ${errorName}`,
-          );
-          continue;
-        }
-        sentAny = true;
-      }
+      // 隐私红线：正文只写 job id 与 Time Window 开始时间，不带
+      // 标题、地址、手机号等个人数据
+      const sentAny = await sendSmsToRequesterSide(
+        ctx,
+        job.requesterId,
+        job.id,
+        `job ${job.id}: no worker has grabbed your job yet, it expires at ${job.timeWindow.start.toISOString()}; you can raise the price to attract workers`,
+        `expiry reminder send failed for job ${job.id}`,
+      );
       if (!sentAny) {
         continue;
       }
