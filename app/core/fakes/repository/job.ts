@@ -3,7 +3,13 @@
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
 import { CategoryNotFoundError } from "../../ports";
-import type { CategorySnapshot, Job, JobRepository, NewJob } from "../../ports";
+import type {
+  CategorySnapshot,
+  Job,
+  JobPayment,
+  JobRepository,
+  NewJob,
+} from "../../ports";
 import { InMemoryCategoryStore } from "./category";
 
 /** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
@@ -46,9 +52,19 @@ function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
   return copy;
 }
 
+/** 付款记录的深拷贝（#517）：createdAt 换新 Date，调用方改副本不动存储。 */
+function copyJobPayment(payment: JobPayment): JobPayment {
+  return {
+    ...payment,
+    createdAt: new Date(payment.createdAt),
+  };
+}
+
 /** Job 层（#466）。 */
 export class InMemoryJobStore extends InMemoryCategoryStore implements JobRepository {
   protected readonly jobs = new Map<string, Job>();
+  /** 付款记录（#517）：每个 Job 一行，键是 jobId。读写都复制一份。 */
+  protected readonly jobPayments = new Map<string, JobPayment>();
 
   async saveJob(job: NewJob): Promise<Job> {
     // 与 PG 的外键 jobs_category_id_categories_id_fk 对齐：categoryId
@@ -59,6 +75,42 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     const saved: Job = { ...job, id: crypto.randomUUID() };
     this.jobs.set(saved.id, copyJob(saved));
     return copyJob(saved);
+  }
+
+  async saveJobAwaitingPayment(
+    job: NewJob,
+    payment: { price: Cents; fee: Cents },
+  ): Promise<Job> {
+    // 同 saveJob 的检查；整个方法体同步执行（校验与两笔写入之间没有
+    // await），与 PG 一个事务对齐：任一步失败两者都不留。
+    if (job.category !== undefined && !this.categories.has(job.category.categoryId)) {
+      throw new CategoryNotFoundError(job.category.categoryId);
+    }
+    const saved: Job = {
+      ...job,
+      id: crypto.randomUUID(),
+      status: "pendingPayment",
+    };
+    this.jobs.set(saved.id, copyJob(saved));
+    this.jobPayments.set(saved.id, copyJobPayment({
+      jobId: saved.id,
+      price: payment.price,
+      fee: payment.fee,
+      status: "pending",
+      createdAt: new Date(),
+    }));
+    return copyJob(saved);
+  }
+
+  async setJobPaymentIntent(jobId: string, paymentIntentId: string): Promise<void> {
+    const payment = this.jobPayments.get(jobId);
+    if (payment === undefined) return;
+    this.jobPayments.set(jobId, copyJobPayment({ ...payment, paymentIntentId }));
+  }
+
+  async getJobPayment(jobId: string): Promise<JobPayment | undefined> {
+    const payment = this.jobPayments.get(jobId);
+    return payment === undefined ? undefined : copyJobPayment(payment);
   }
 
   async getJob(id: string): Promise<Job | undefined> {
@@ -112,5 +164,53 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       throw error;
     }
     return copyJob(next);
+  }
+
+  async settleJobPayment(
+    jobId: string,
+    outcome: "succeeded" | "failed",
+    entries: NewLedgerEntry[],
+  ): Promise<boolean> {
+    const previous = this.jobs.get(jobId);
+    const previousPayment = this.jobPayments.get(jobId);
+    // 检查与写入之间不能 await（同 transitionOpenJobWithEntries）：
+    // 并发的第二次结算会看到已推进的状态而返回 false，不重复记账。
+    if (previous === undefined || previous.status !== "pendingPayment") {
+      return false;
+    }
+    // 同 PG 一个事务的语义：状态、付款记录先改，账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时三样一起回滚。全程
+    // 同步，没有 await。
+    const next = copyJob({
+      ...previous,
+      status: outcome === "succeeded" ? "open" : "paymentFailed",
+    });
+    this.jobs.set(jobId, next);
+    if (previousPayment !== undefined) {
+      this.jobPayments.set(
+        jobId,
+        copyJobPayment({ ...previousPayment, status: outcome }),
+      );
+    }
+    const appended: LedgerEntry[] = [];
+    try {
+      // failed 不记账（#517：Job 不发布，资金没动）
+      if (outcome === "succeeded") {
+        for (const entry of entries) {
+          const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+          this.appendLedger(saved);
+          appended.push(saved);
+        }
+      }
+    } catch (error) {
+      this.jobs.set(jobId, previous);
+      if (previousPayment !== undefined) {
+        this.jobPayments.set(jobId, previousPayment);
+      }
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return true;
   }
 }

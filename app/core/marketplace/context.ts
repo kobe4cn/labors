@@ -1,5 +1,6 @@
 // Marketplace 各业务模块共用的依赖上下文、照片上传类型与 putPhoto（#466 从 marketplace.ts 拆出）。
 
+import type { DisputeStore } from "../dispute";
 import { safePhotoContentType } from "../photo-content-type";
 import type {
   Clock,
@@ -27,6 +28,14 @@ export interface MarketplaceDeps {
    * （remindDue）是内置规则，不在这里注入（#99、#103、#104）。
    */
   dueRules?: Array<(now: Date) => Promise<void>>;
+  /**
+   * Dispute 记录的读取（#587）：rateAssignment 判断 disputed 的单是否
+   * 结案要读它。可选——缺省兜底成「永远查不到记录」，disputed 的单一
+   * 律视为未结案、不可评（fail-closed，口径同 #576 getJobContact：缺
+   * 依赖就拒绝，不跳过检查；accepted 的单不读它，不受影响）。生产由
+   * marketplace.server.ts 传 Postgres 适配器。
+   */
+  disputes?: Pick<DisputeStore, "get">;
 }
 
 /**
@@ -41,6 +50,8 @@ export interface MarketplaceContext {
   readonly sms: SmsSender;
   readonly photos: PhotoStore;
   readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
+  /** 见 MarketplaceDeps.disputes（#587）：必填，缺省已在组装时兜底。 */
+  readonly disputes: Pick<DisputeStore, "get">;
 }
 
 /** 与原 createMarketplace 开头的解构一致：只在创建时读一次 deps。 */
@@ -49,7 +60,16 @@ export function createMarketplaceContext(
 ): MarketplaceContext {
   const { clock, repo, payments, notifier, sms, photos } = deps;
   const dueRules = deps.dueRules ?? [];
-  return { clock, repo, payments, notifier, sms, photos, dueRules };
+  return {
+    clock,
+    repo,
+    payments,
+    notifier,
+    sms,
+    photos,
+    dueRules,
+    disputes: deps.disputes ?? { get: async () => undefined },
+  };
 }
 
 /**

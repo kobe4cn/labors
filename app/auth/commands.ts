@@ -11,7 +11,8 @@
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute / proposeVariation（#399，checkedIn 的自己单上提出
-//   Variation）/ acceptWarrantyClaim / refuseWarrantyClaim /
+//   Variation）/ rateRequester（#587，给自己已可评 Assignment 的
+//   Requester 打 1–5 分）/ acceptWarrantyClaim / refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
 //   suburb、city、postcode 和电话）；operator → advanceToNow / submitDisputeVerdict
@@ -188,6 +189,14 @@ export interface Commands {
     assignmentId: string,
     input: Parameters<Marketplace["proposeVariation"]>[2],
   ): Promise<Assignment>;
+  /**
+   * Worker 给自己 Assignment 的 Requester 评分（#587，1–5 整数、一次
+   * 不可改；可评状态是 accepted 或 Dispute 已结案）。不是本单 Worker
+   * 或单不存在 → 404（与看不到这张 Assignment 一致，判断在分数校验
+   * 之前）；其余被拒抛 RatingRejectedError（app/core/rating.ts，按
+   * 错误码区分），由路由层映射 404 / 409 / 400。
+   */
+  rateRequester(assignmentId: string, score: number): Promise<void>;
   /**
    * Requester 在质保期内对自己 Job 的 accepted Assignment 提出 Warranty
    * Claim（#356）；onBehalfOf 时以 Organization 名义（Claim 存的
@@ -498,6 +507,24 @@ export function commandsFor(
     async proposeVariation(assignmentId, input) {
       denyIfNot("worker");
       return marketplace.proposeVariation(user.id, assignmentId, input);
+    },
+    async rateRequester(assignmentId, score) {
+      denyIfNot("worker");
+      // 别的 Worker 的单与不存在的 id 同响应（404，写法同 grab）：归属
+      // 判断必须在 marketplace.rateAssignment 之前——core 先校验分数再
+      // 查 Assignment，「别人的单 + 非法分数」要靠这里先挡成 404。
+      const assignment = await marketplace.getAssignment(assignmentId);
+      if (assignment === undefined || assignment.workerId !== user.id) {
+        throw data(null, { status: 404 });
+      }
+      // raterId 固定取会话用户（不信任调用方）；RatingRejectedError
+      // 原样冒给路由层按错误码映射（同 warrantyClaims 的先例不在这层转）。
+      await marketplace.rateAssignment({
+        raterId: user.id,
+        side: "worker",
+        assignmentId,
+        score,
+      });
     },
     async raiseWarrantyClaim(assignmentId, description, opts) {
       denyIfNot("requester");

@@ -11,7 +11,17 @@
 // Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束、Category
 // 不可用）由路由映射到字段（#225、#305）。纯函数，路由 action 与测试
 // 都直接调。
+import {
+  CARGO_WEIGHT_STRING,
+  CONTROL_CHARS,
+  MAX_CARGO_SIZE_LENGTH,
+  MAX_CARGO_WEIGHT_KG,
+  MIN_CARGO_WEIGHT_KG,
+  PICKUP_REFERENCE,
+} from "../core/delivery-job";
+import { NAME_INVISIBLE } from "../core/display-name";
 import { isEquipmentId, type EquipmentId } from "../core/equipment";
+import type { PublishJobRejectedCode } from "../core/marketplace/jobs";
 import {
   MAX_ADDRESS_FIELD_LENGTH,
   POSTCODE,
@@ -40,15 +50,41 @@ export const PUBLISH_FIELDS = [
 export type PublishField = (typeof PUBLISH_FIELDS)[number];
 
 /**
- * 能报错的全部字段键（#383）：requiredEquipment 是多选、不进 PUBLISH_FIELDS
- * （values 是单值 Record），错误键单独并入这一份。
+ * 送货类 Job（categoryId 是 delivery）的 7 个送货字段（#597）。不并进
+ * PUBLISH_FIELDS：确认步骤（ReviewStep）按 PUBLISH_FIELDS 给所有
+ * Category 输出 hidden 字段，并进去会让非 delivery 的请求体也带上这组
+ * 字段。只在 categoryId 是 delivery（不 trim，与 Core 的判断同一口径）
+ * 时读取与校验；其他 Category 传了不读、不报错、不保存（#12 的决定 7）。
  */
-export type PublishErrorField = PublishField | "requiredEquipment";
+export const DELIVERY_FIELDS = [
+  "dropoffStreet",
+  "dropoffSuburb",
+  "dropoffCity",
+  "dropoffPostcode",
+  "pickupReference",
+  "cargoSize",
+  "cargoWeightKg",
+] as const;
+
+export type DeliveryField = (typeof DELIVERY_FIELDS)[number];
+
+/**
+ * 能报错的全部字段键（#383）：requiredEquipment 是多选、不进 PUBLISH_FIELDS
+ * （values 是单值 Record），错误键单独并入这一份；#597 加送货 7 字段
+ * （DeliveryField）。
+ */
+export type PublishErrorField =
+  | PublishField
+  | DeliveryField
+  | "requiredEquipment";
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
  * #170 补长度上限与价格 0，#288 把不可见 / 非法字符也归进
  * invalidCharacters，#383 加 requiredEquipment 的 equipmentInvalid。
+ * 送货字段的两个码不在这份里：价格一类直接拼
+ * requester.postJob.error.${code} 的调用方（发布页与改价页的客户端
+ * 提示）只对这份成立。
  */
 export type PublishErrorCode =
   | "required"
@@ -61,6 +97,29 @@ export type PublishErrorCode =
   | "invalidTime"
   | "invalidPostcode"
   | "equipmentInvalid";
+
+/**
+ * 送货字段的错误码（#597）：缺字段 / 格式非法，直接用 Core 的两个码
+ *（PublishJobRejectedCode 的送货子集，同名同义），表单 400 与 Core
+ * 拒绝走同一组码；i18n 文案（requester.postJob.error.*）在后续子票补。
+ * 路由的 errorText 已按 PublishJobRejectedCode 收窄并判掉这两个码。
+ */
+export type DeliveryErrorCode = Extract<
+  PublishJobRejectedCode,
+  "deliveryFieldMissing" | "deliveryFieldInvalid"
+>;
+
+/**
+ * 送货字段解析通过的入库值（#597）：形状与 Core 的
+ * normalizeDeliveryFields 输入（PublishJobInput.delivery）一致，Core
+ * 扣款前会再 normalize 一遍。
+ */
+export interface PublishDeliveryInput {
+  dropoff: JobAddress;
+  pickupReference: string;
+  cargoSize: string;
+  cargoWeightKg: number;
+}
 
 export type PublishFormResult =
   | {
@@ -80,22 +139,33 @@ export type PublishFormResult =
         requiredEquipment: EquipmentId[];
         /** 地址（#382）：四个字段都 trim 过、过表单层校验；core 再 normalize 一遍。 */
         address: JobAddress;
+        /**
+         * 送货字段（#597）：只有 categoryId 是 delivery 时才有这个键
+         *（其他 Category 不读不存，#12 的决定 7），值过表单层校验；
+         * Core 的 normalizeDeliveryFields 扣款前再 normalize 一遍。
+         */
+        delivery?: PublishDeliveryInput;
         timeWindow: { start: Date; end: Date };
       };
     }
   | {
       ok: false;
-      errors: Partial<Record<PublishErrorField, PublishErrorCode>>;
-      /** 用户原样输入，失败时回填表单（非字符串值记成空串）。 */
-      values: Record<PublishField, string>;
+      errors: Partial<Record<PublishErrorField, PublishErrorCode | DeliveryErrorCode>>;
+      /**
+       * 用户原样输入，失败时回填表单（非字符串值记成空串）。送货字段
+       * （#597）平铺进同一份 values（不另开 delivery 值通道），只有
+       * categoryId 是 delivery 时才带上。
+       */
+      values: Record<PublishField, string> & Partial<Record<DeliveryField, string>>;
       /** 勾选的 Equipment 原值（#383）：只含字符串条目，未知值与勾选状态回填用。 */
       requiredEquipment: string[];
     };
 
 const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
 
-/** C0 控制字符（U+0000–U+001F）与 DEL：价格原值一律拒绝（parsePrice 用）。 */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+// C0 控制字符（U+0000–U+001F）与 DEL 的正则不再在本文件另抄一份：价格
+//（parsePrice）与货物尺寸共用 core/delivery-job 导出的 CONTROL_CHARS，
+// 同一种校验全仓只有一份（#597 起两边不漂移）。
 
 
 // 长度按 JS 字符串长度（UTF-16 码元）计：emoji 等增补平面字符算 2。
@@ -130,8 +200,9 @@ const ADDRESS_TEXT_PARTS = [
  */
 export function readPublishFormValues(
   form: FormData,
-): Record<PublishField, string> {
-  const values: Record<PublishField, string> = {
+): Record<PublishField, string> & Partial<Record<DeliveryField, string>> {
+  const values: Record<PublishField, string> &
+    Partial<Record<DeliveryField, string>> = {
     title: "",
     description: "",
     price: "",
@@ -147,6 +218,16 @@ export function readPublishFormValues(
   for (const name of PUBLISH_FIELDS) {
     const raw = form.get(name);
     values[name] = typeof raw === "string" ? raw : "";
+  }
+  // 送货字段（#597）只在 delivery 类读（File / 缺失记成空串，照上面同一
+  // 份写法）：其他 Category 的请求体即使带上也不读、不回填（#12 的
+  // 决定 7）。判断用未 trim 的 categoryId，与 parsePublishForm / Core 的
+  // 判断同一口径。
+  if (values.categoryId === "delivery") {
+    for (const name of DELIVERY_FIELDS) {
+      const raw = form.get(name);
+      values[name] = typeof raw === "string" ? raw : "";
+    }
   }
   return values;
 }
@@ -215,9 +296,174 @@ export function parsePrice(
   return { cents };
 }
 
+/** 送达地址文本字段：表单字段名 → input.delivery.dropoff 的键（#597）。 */
+const DROPOFF_TEXT_PARTS = [
+  ["dropoffStreet", "street"],
+  ["dropoffSuburb", "suburb"],
+  ["dropoffCity", "city"],
+] as const;
+
+/**
+ * 送货字段的逐字段校验（#597，纯函数）：规则与 Core 的
+ * normalizeDeliveryFields 用同一组常量——送达地址 street / suburb /
+ * city 与取货地址同一份严格文本判定（上限共用 MAX_ADDRESS_FIELD_LENGTH）、
+ * postcode 另判 4 位 ASCII 数字，Pickup Reference 用 Core 的白名单
+ *（斜杠、反斜杠、非 ASCII 近形字符都在白名单外），货物尺寸的零宽 /
+ * 双向字符查 trim 前的原串（U+FEFF 会被 trim 当空白吃掉）、单独代理
+ * 字符 isWellFormed 挡，重量只认 1–10000 的 ASCII 数字串并通过后转成
+ * number——表单层先挡下的与 Core 接受的不漂移。错误码直接用 Core 的
+ * deliveryFieldMissing / deliveryFieldInvalid。
+ *
+ * 非字符串的预处理与 Core 一致：null / undefined 按缺失；其余非字符串
+ *（42、对象、数组、Symbol——FormData 只能传字符串和 File，File 在取值
+ * 时已记成空串）一律 deliveryFieldInvalid，不靠强转放行。Core 对
+ * number 直调重量的宽容不在表单层放开（FormData 里到不了 number）。
+ * 每个字段独立报错，不短路；键缺省（Partial）与传 undefined 等同按
+ * 缺失处理。
+ */
+export function parseDeliveryFields(
+  raw: Partial<Record<DeliveryField, unknown>>,
+):
+  | { ok: true; delivery: PublishDeliveryInput }
+  | { ok: false; errors: Partial<Record<DeliveryField, DeliveryErrorCode>> } {
+  const errors: Partial<Record<DeliveryField, DeliveryErrorCode>> = {};
+
+  // null / undefined（含键缺省）→ 缺失；其余非字符串 → 非法。
+  function readText(field: DeliveryField): string | null {
+    const value = raw[field];
+    if (value === null || value === undefined) {
+      errors[field] = "deliveryFieldMissing";
+      return null;
+    }
+    if (typeof value !== "string") {
+      errors[field] = "deliveryFieldInvalid";
+      return null;
+    }
+    return value;
+  }
+
+  const dropoffParts: Partial<
+    Pick<JobAddress, "street" | "suburb" | "city">
+  > = {};
+  for (const [field, part] of DROPOFF_TEXT_PARTS) {
+    const text = readText(field);
+    if (text === null) {
+      continue;
+    }
+    const parsed = parseStrictText(text, MAX_ADDRESS_FIELD_LENGTH);
+    if ("error" in parsed) {
+      errors[field] =
+        parsed.error === "required"
+          ? "deliveryFieldMissing"
+          : "deliveryFieldInvalid";
+    } else {
+      dropoffParts[part] = parsed.text;
+    }
+  }
+  let dropoffPostcode: string | null = null;
+  const postcodeText = readText("dropoffPostcode");
+  if (postcodeText !== null) {
+    const parsed = parseStrictText(postcodeText, MAX_ADDRESS_FIELD_LENGTH);
+    if ("error" in parsed) {
+      errors.dropoffPostcode =
+        parsed.error === "required"
+          ? "deliveryFieldMissing"
+          : "deliveryFieldInvalid";
+    } else if (!POSTCODE.test(parsed.text)) {
+      errors.dropoffPostcode = "deliveryFieldInvalid";
+    } else {
+      dropoffPostcode = parsed.text;
+    }
+  }
+
+  let pickupReference: string | null = null;
+  const referenceText = readText("pickupReference");
+  if (referenceText !== null) {
+    const trimmed = referenceText.trim();
+    if (trimmed === "") {
+      errors.pickupReference = "deliveryFieldMissing";
+    } else if (!PICKUP_REFERENCE.test(trimmed)) {
+      errors.pickupReference = "deliveryFieldInvalid";
+    } else {
+      pickupReference = trimmed;
+    }
+  }
+
+  let cargoSize: string | null = null;
+  const sizeText = readText("cargoSize");
+  if (sizeText !== null) {
+    // U+FFFD 是非法 UTF-8 字节经表单解码后的落点（孤立代理字符走
+    // HTTP 表单时已变成它，app/form-text.ts 同款口径）：在这里一并拒，
+    // Core 直调时才是原始的孤立代理（由 isWellFormed 挡）。
+    if (
+      NAME_INVISIBLE.test(sizeText) ||
+      sizeText.includes("�") ||
+      !sizeText.isWellFormed()
+    ) {
+      errors.cargoSize = "deliveryFieldInvalid";
+    } else {
+      const trimmed = sizeText.trim();
+      if (trimmed === "") {
+        errors.cargoSize = "deliveryFieldMissing";
+      } else if (
+        trimmed.length > MAX_CARGO_SIZE_LENGTH ||
+        CONTROL_CHARS.test(trimmed)
+      ) {
+        errors.cargoSize = "deliveryFieldInvalid";
+      } else {
+        cargoSize = trimmed;
+      }
+    }
+  }
+
+  let cargoWeightKg: number | null = null;
+  const weightText = readText("cargoWeightKg");
+  if (weightText !== null) {
+    const trimmed = weightText.trim();
+    if (trimmed === "") {
+      errors.cargoWeightKg = "deliveryFieldMissing";
+    } else if (!CARGO_WEIGHT_STRING.test(trimmed)) {
+      errors.cargoWeightKg = "deliveryFieldInvalid";
+    } else {
+      const weight = Number(trimmed);
+      if (weight < MIN_CARGO_WEIGHT_KG || weight > MAX_CARGO_WEIGHT_KG) {
+        errors.cargoWeightKg = "deliveryFieldInvalid";
+      } else {
+        cargoWeightKg = weight;
+      }
+    }
+  }
+
+  if (
+    dropoffParts.street === undefined ||
+    dropoffParts.suburb === undefined ||
+    dropoffParts.city === undefined ||
+    dropoffPostcode === null ||
+    pickupReference === null ||
+    cargoSize === null ||
+    cargoWeightKg === null
+  ) {
+    return { ok: false, errors };
+  }
+  return {
+    ok: true,
+    delivery: {
+      dropoff: {
+        street: dropoffParts.street,
+        suburb: dropoffParts.suburb,
+        city: dropoffParts.city,
+        postcode: dropoffPostcode,
+      },
+      pickupReference,
+      cargoSize,
+      cargoWeightKg,
+    },
+  };
+}
+
 export function parsePublishForm(form: FormData): PublishFormResult {
   const values = readPublishFormValues(form);
-  const errors: Partial<Record<PublishErrorField, PublishErrorCode>> = {};
+  const errors: Partial<Record<PublishErrorField, PublishErrorCode | DeliveryErrorCode>> = {};
 
   // 价格 / 日期 / 开始 / 结束 / Category 只判非空（trim）。标题 / 描述的
   // 判空连不可见字符一起剥（#289）、控制字符与长度检查一起在
@@ -317,6 +563,21 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     addressPostcode = postcodeParsed.text;
   }
 
+  // 送货字段（#597）：只在 categoryId 是 delivery（不 trim，与 Core 的
+  // normalizeDeliveryFields 同一口径）时读取校验——values 里送货字段的
+  // 取值与 PUBLISH_FIELDS 同一份逻辑（File / 缺失记成空串 → 按缺失拒）。
+  // 其他 Category 的请求体即使带上这组字段也不读、不报错、不进 input
+  //（#12 的决定 7）。解析失败只记字段错误，不影响其他字段的判定。
+  let delivery: PublishDeliveryInput | null = null;
+  if (values.categoryId === "delivery") {
+    const deliveryParsed = parseDeliveryFields(values);
+    if (deliveryParsed.ok) {
+      delivery = deliveryParsed.delivery;
+    } else {
+      Object.assign(errors, deliveryParsed.errors);
+    }
+  }
+
   // requiredEquipment 多选（#383）：每项都必须是预置 id 且不重复。重复值
   // Core 只去重不拒绝（watch-out），验收要求的 400 只能在表单层判。
   const requiredEquipment = parseRequiredEquipment(
@@ -362,6 +623,9 @@ export function parsePublishForm(form: FormData): PublishFormResult {
         city: addressTextParts.city,
         postcode: addressPostcode,
       },
+      // 送货类才有这个键（#597）：delivery 解析失败时 errors 非空、走不到
+      // 这里；非 delivery 不读不存（#12 的决定 7），键整个省略。
+      ...(delivery !== null ? { delivery } : {}),
       timeWindow: { start, end },
     },
   };

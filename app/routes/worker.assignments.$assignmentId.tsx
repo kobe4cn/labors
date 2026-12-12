@@ -32,6 +32,7 @@ import {
   isEvidenceRejectedError,
   type EvidenceRejectedCode,
 } from "../core/evidence-rejected";
+import { isRatingRejectedError } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import type { Assignment, GeoFix } from "../core/ports";
 import {
@@ -339,8 +340,41 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 既不是 checkIn、evidence 也不是 proposeVariation 的 intent：只可能是
-  // 手工构造的请求体。
+  if (intent === "rate") {
+    // 分数先过正则（#587）：直接 Number() 会放行 " 3"、"+3"、"3e0"、
+    // "0x3" 一类形态。getAll 挡重复字段，typeof 挡缺字段与 File（表单值
+    // 只可能是字符串或 File）。开头的「别人的单 404」门已在分数校验
+    // 之前，别的 Worker 连非法分数也是 404。
+    const scores = fd.getAll("score");
+    const score = scores.length === 1 ? scores[0] : undefined;
+    if (typeof score !== "string" || !/^[1-5]$/.test(score)) {
+      return data({ fieldErrors: { score: "invalid" } }, { status: 400 });
+    }
+    try {
+      await commands.rateRequester(params.assignmentId, Number(score));
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      // Rating 被拒（app/core/rating.ts 的错误码）映射：查无此单 / 不是
+      // 本单一方 → 404；状态不可评 / 重复评分 → 409（形状同
+      // conflictOrRethrow 的响应）；分数非法 → 400（正则已挡，core 的
+      // parseRatingScore 兜底）。用 isRatingRejectedError 而不是
+      // instanceof：测试的 resetModules 后 class 不是同一个。其余错误
+      // 原样抛出。
+      if (isRatingRejectedError(error)) {
+        if (error.code === "notFound" || error.code === "notParty") {
+          throw data(null, { status: 404 });
+        }
+        if (error.code === "notAccepted" || error.code === "alreadyRated") {
+          return data({ conflict: true }, { status: 409 });
+        }
+        return data({ fieldErrors: { score: "invalid" } }, { status: 400 });
+      }
+      throw error;
+    }
+  }
+
+  // 既不是 checkIn、evidence、proposeVariation 也不是 rate 的 intent：
+  // 只可能是手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
