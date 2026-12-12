@@ -110,6 +110,34 @@ describe("postGrabCancelAmounts", () => {
     });
   });
 
+  it("memo 相同但账户不对的分录不计入：to 不是 REQUESTER:/PAYABLE:、from 不是本单托管账户、近似 memo（#981 验收补测）", () => {
+    const ledger = [
+      entry({ amount: 2000, memo: "Refund" }),
+      entry({ amount: 8000, to: "PAYABLE:worker-1", memo: "Call-out Fee" }),
+      // memo 对、to 不对
+      entry({ amount: 111, to: "FEE", memo: "Refund" }),
+      entry({ amount: 222, to: "GUARANTEE", memo: "Call-out Fee" }),
+      // memo 对、from 不是本单托管账户
+      entry({ amount: 333, from: "GUARANTEE", memo: "Refund" }),
+      entry({
+        amount: 444,
+        from: "FEE",
+        to: "PAYABLE:worker-1",
+        memo: "Call-out Fee",
+      }),
+      // 近似 memo
+      entry({
+        amount: 555,
+        to: "PAYABLE:worker-1",
+        memo: "Call-out Fee (Abandonment)",
+      }),
+    ];
+    expect(postGrabCancelAmounts("job-1", ledger)).toEqual({
+      refundCents: 2000,
+      callOutFeeCents: 8000,
+    });
+  });
+
   it("没有分录时结果为 0", () => {
     expect(postGrabCancelAmounts("job-1", [])).toEqual({
       refundCents: 0,
