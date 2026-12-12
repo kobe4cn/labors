@@ -404,6 +404,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
   },
   {
+    command: "orderDisputeRework",
+    roles: ["requester", "worker"],
+    call: (c) => c.orderDisputeRework("assignment-1"),
+  },
+  {
     command: "confirmDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.confirmDisputeVerdict("assignment-1"),
@@ -2228,11 +2233,17 @@ describe("Dispute 裁决命令（#424）", () => {
   /**
    * 把一个 Job 推到 disputed（裁决命令的前置状态）：写法照
    * app/core/dispute.test.ts 的 disputedCtx，直接走底层 marketplace。
+   * 同一测试里要推两单时传错开的时间窗（rejected 仍算进行中，同一
+   * Worker 抢重叠时间窗会被 claimJob 拒）。
    */
-  async function disputedAssignmentId(marketplace: Marketplace) {
+  async function disputedAssignmentId(
+    marketplace: Marketplace,
+    timeWindow = validTimeWindow(),
+  ) {
     const job = await marketplace.publishJob({
       requesterId: "requester-1",
       ...publishInput(),
+      timeWindow,
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", grabbed.id, {
@@ -2276,6 +2287,81 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(submitted.resolvedAt).toBeUndefined();
     // 提交不动钱：确认时才写账本（#22 决定 2A）
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("general 与 finance Operator 都能下 Rework（#548，#22 决定 2A）：立即退回返工、不动钱", async () => {
+    const { repo, marketplace, disputes } = setup();
+    // 第二单时间窗错开一天，避开 worker-1 的进行中重叠检查
+    //（rejected 仍算进行中）
+    const operators = [
+      [
+        "general",
+        { ...USERS.operator, operatorPermission: "general" as const },
+        await disputedAssignmentId(marketplace),
+      ],
+      [
+        "finance",
+        { ...USERS.operator, operatorPermission: "finance" as const },
+        await disputedAssignmentId(marketplace, {
+          start: new Date("2026-12-10T08:00:00.000Z"),
+          end: new Date("2026-12-10T12:00:00.000Z"),
+        }),
+      ],
+    ] as const;
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    for (const [label, operator, assignmentId] of operators) {
+      const disputed = await repo.getAssignment(assignmentId);
+      const commands = commandsFor(
+        operator,
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+
+      const ordered = await commands.orderDisputeRework(assignmentId);
+
+      // 留痕：只有 Rework 两件套，裁决与结案都为空
+      expect(ordered, `${label} Operator 下 Rework`).toMatchObject({
+        assignmentId,
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: NOW,
+      });
+      expect(ordered.verdictKind).toBeUndefined();
+      expect(ordered.resolvedAt).toBeUndefined();
+      // 立即生效：disputed → rejected，disputedAt 保留（#547：Rework 后
+      // 不能再发起第二次 Dispute）
+      const stored = await repo.getAssignment(assignmentId);
+      expect(stored?.status, label).toBe("rejected");
+      expect(stored?.disputedAt, label).toEqual(disputed?.disputedAt);
+    }
+    // 不动钱：两单 Rework 后账本条数不变
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("submitDisputeVerdict 的 kind: rework 转调同一段 Rework 逻辑（#548）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    const ordered = await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "rework",
+    });
+
+    expect(ordered).toMatchObject({
+      assignmentId,
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt: NOW,
+    });
+    expect(ordered.verdictKind).toBeUndefined();
+    expect((await repo.getAssignment(assignmentId))?.status).toBe("rejected");
   });
 
   it("confirmDisputeVerdict 只有财务能调：general、未设权限与脏权限一律 403，账本不变（ADR 0006）", async () => {
@@ -2325,7 +2411,7 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
-  it("未接 disputes 的四参 commandsFor，两个裁决命令对任何角色一律 403", async () => {
+  it("未接 disputes 的四参 commandsFor，三个裁决命令对任何角色一律 403", async () => {
     const { marketplace, warrantyClaims } = setup();
     const callers = [
       ["worker", USERS.worker],
@@ -2347,6 +2433,9 @@ describe("Dispute 裁决命令（#424）", () => {
       );
       await expectForbidden(`${label} 调 submitDisputeVerdict`, () =>
         commands.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
+      );
+      await expectForbidden(`${label} 调 orderDisputeRework`, () =>
+        commands.orderDisputeRework("assignment-1"),
       );
       await expectForbidden(`${label} 调 confirmDisputeVerdict`, () =>
         commands.confirmDisputeVerdict("assignment-1"),
@@ -2387,7 +2476,7 @@ describe("Dispute 裁决命令（#424）", () => {
     });
   });
 
-  it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：rework 不走资金裁决、未知值与非对象输入都挡下", async () => {
+  it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：未知值与非对象输入都挡下", async () => {
     const { marketplace, disputes } = setup();
     const assignmentId = await disputedAssignmentId(marketplace);
     const generalOperator = commandsFor(
@@ -2397,13 +2486,7 @@ describe("Dispute 裁决命令（#424）", () => {
       undefined,
       disputes,
     );
-    const badInputs = [
-      { kind: "rework" },
-      { kind: "bogus" },
-      "payWorker",
-      null,
-      42,
-    ];
+    const badInputs = [{ kind: "bogus" }, "payWorker", null, 42];
 
     for (const input of badInputs) {
       await expect(
@@ -3018,6 +3101,37 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       average: 5,
       count: 1,
     });
+  });
+
+  it("以 Organization 名义取消已被 Grab 的 Job（#632）：Member B 带 onBehalfOf 能取消，Job 转 cancelled、Assignment 转 withdrawn、Job 价格退给 Organization；个人身份被拒", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await marketplace.grab("worker-1", job.id);
+
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester（orgId），
+    // Core 拒绝（抛普通 Error，同批准 / 拒绝 Variation）
+    await expect(b.cancelJob(job.id)).rejects.toThrow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+
+    const cancelled = await b.cancelJob(job.id, { onBehalfOf: org.id });
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    // Grab 后 Check-in 前取消：只有一笔 Refund，退给 Organization
+    //（Job 的 requesterId 就是 orgId），Service Fee 不退
+    const refunds = (await repo.listLedgerEntries()).filter((e) =>
+      e.memo.startsWith("Refund"),
+    );
+    expect(refunds).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: `REQUESTER:${org.id}`,
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
   });
 
   it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {

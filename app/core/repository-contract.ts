@@ -12,6 +12,7 @@ import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
 import { isGrabRejectedError } from "./marketplace/assignments";
+import { preconditionOf } from "./marketplace/shared";
 import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
@@ -63,7 +64,7 @@ function preWithoutVariations(
   status: AssignmentStatus,
   rejections: number,
 ): AssignmentPrecondition {
-  return { status, rejections, variations: 0, variationPending: false };
+  return { status, rejections, variations: 0, variationPending: false, disputed: false };
 }
 
 const PUBLISHED_AT = new Date("2026-01-01T08:00:00.000Z");
@@ -989,6 +990,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(checkedIn);
       expect(await repo.getAssignment(claimed.id)).toEqual(checkedIn);
@@ -1013,6 +1015,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(legacy);
       const readBack = await repo.getAssignment(claimed.id);
@@ -1375,6 +1378,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(submitted);
 
@@ -1394,6 +1398,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(rejected);
 
@@ -1413,6 +1418,7 @@ export function repositoryContract(
           rejections: 1,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(resubmitted);
 
@@ -1424,6 +1430,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toBeUndefined();
       expect(await repo.getAssignment(claimed.id)).toEqual(resubmitted);
@@ -1448,8 +1455,75 @@ export function repositoryContract(
           rejections: 1,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(disputed);
+    });
+
+    it("transitionAssignment 还要满足 disputedAt 是否已设：Dispute → Rework 回到 rejected 后，Dispute 前的旧快照推不动（#659 review：ABA）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(submitted, preconditionOf("grabbed", claimed)),
+      ).toEqual(submitted);
+      const rejected: Assignment = {
+        ...submitted,
+        status: "rejected",
+        rejections: [
+          {
+            reason: { text: "Not clean enough", lang: "en" },
+            photoRefs: ["photo-r1"],
+            rejectedAt: new Date("2026-01-05T12:05:00.000Z"),
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(rejected, preconditionOf("evidenceSubmitted", submitted)),
+      ).toEqual(rejected);
+
+      // 旧快照：Dispute 之前读到的 rejected（还没有 disputedAt）
+      const stale = rejected;
+
+      // raiseDispute → orderRework：状态转一圈回到 rejected，rejections
+      // 条数不变，只有 disputedAt 已设
+      const disputedAt = new Date("2026-01-05T13:00:00.000Z");
+      const disputed: Assignment = { ...rejected, status: "disputed", disputedAt };
+      expect(
+        await repo.transitionAssignment(disputed, preconditionOf("rejected", rejected)),
+      ).toEqual(disputed);
+      const reworked: Assignment = { ...disputed, status: "rejected" };
+      expect(
+        await repo.transitionAssignment(reworked, preconditionOf("disputed", disputed)),
+      ).toEqual(reworked);
+
+      // (a) 旧快照再推进 disputed（第二次 Dispute）推不动
+      expect(
+        await repo.transitionAssignment(
+          { ...stale, status: "disputed", disputedAt: new Date("2026-01-05T14:00:00.000Z") },
+          preconditionOf("rejected", stale),
+        ),
+      ).toBeUndefined();
+      // (b) 旧快照整体覆盖（会把 disputedAt 清空）推不动
+      expect(
+        await repo.transitionAssignment(
+          { ...stale, status: "rejected" },
+          preconditionOf("rejected", stale),
+        ),
+      ).toBeUndefined();
+
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.status).toBe("rejected");
+      expect(read?.disputedAt).toEqual(disputedAt);
+      expect(read).toEqual(reworked);
     });
 
     it("Rework 重交不带定位：读回的 evidence 没有 location 键，checkInLocation 仍在", async () => {
@@ -1677,6 +1751,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         }),
       ).toEqual(resubmitted);
 
@@ -2048,6 +2123,7 @@ export function repositoryContract(
             rejections: 0,
             variations: 1,
             variationPending: false,
+            disputed: false,
           },
           [entry],
         ),
@@ -2073,6 +2149,7 @@ export function repositoryContract(
           rejections: 0,
           variations: 1,
           variationPending: true,
+          disputed: false,
         }),
       ).toEqual(responded);
 
@@ -2086,6 +2163,7 @@ export function repositoryContract(
             rejections: 0,
             variations: 1,
             variationPending: true,
+            disputed: false,
           },
           [entry],
         ),
@@ -2099,6 +2177,7 @@ export function repositoryContract(
             rejections: 0,
             variations: 1,
             variationPending: false,
+            disputed: false,
           },
           [entry],
         ),

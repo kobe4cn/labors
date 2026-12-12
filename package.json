@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "react-router build",
+    "build": "react-router build && vite build -c vite.scheduler.config.ts",
     "dev": "react-router dev",
+    "scheduler": "node build/scheduler/scheduler-cli.js",
     "start": "react-router-serve ./build/server/index.js",
     "typecheck": "react-router typegen && tsc",
     "test": "vitest run --passWithNoTests",
