@@ -80,7 +80,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 下发 id 这个字符串，不展开 Assignment、不调 getJobContact（详情页自己
   // 有归属检查，本页不下发地址和电话）。每次请求都查，不做进程内缓存
   //（多实例约束）；assignment 是 withdrawn / accepted 时仍属这个 Worker，
-  // 照样给入口，由详情页自己处理。
+  // 照样给入口，由详情页自己处理。Abandonment（abandonedAt 有值）除外：
+  // getAssignmentForJob 跳过被放弃的记录，原 Worker 放弃后不再有入口。
   const assignment = await marketplace.getAssignmentForJob(job.id);
   const myAssignmentId =
     assignment !== undefined && assignment.workerId === user.id
