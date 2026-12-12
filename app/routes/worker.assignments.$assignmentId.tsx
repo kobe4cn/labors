@@ -160,8 +160,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 待批准的 Variation（#399）：判定复用 hasPendingVariation（只看最后
   // 一条，与 Core 的提出条件同源）；金额在服务端 formatNzd，说明按原文
   // 下发（用户内容保存原文与原文语言，#5）。
+  // 只在 checkedIn 时下发：Check-in 后 Job 被 Requester 取消（#632）时
+  // Assignment 转 withdrawn、最后一条 Variation 原样留在 pending（已失效），
+  // 不能再显示「等待 Requester 批准」。与 Requester 页的判定一致。
   let pendingVariation: { amount: string; note: string } | null = null;
-  if (hasPendingVariation(assignment)) {
+  if (assignment.status === "checkedIn" && hasPendingVariation(assignment)) {
     // hasPendingVariation 已保证最后一条存在且为 pending。
     const latest = assignment.variations[assignment.variations.length - 1];
     pendingVariation = {

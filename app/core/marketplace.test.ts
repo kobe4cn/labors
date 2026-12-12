@@ -1818,9 +1818,8 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
     ).toEqual([]);
   });
 
-  it("已 Grab 的 Job 取消被拒：状态不变、账本不动", async () => {
-    const ctx = await grabbedAssignment();
-    const { marketplace, job } = ctx;
+  it("已提交凭证（evidenceSubmitted）后取消被拒：状态不变、账本不动（#632 起允许的是 Check-in 前后，交证之后不行）", async () => {
+    const { marketplace, job } = await submittedAssignment();
 
     await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
       /cannot be cancelled/,
@@ -1919,6 +1918,296 @@ describe("cancelJob：Grab 前取消并整单退款（#389）", () => {
       e.memo.startsWith("Refund"),
     );
     expect(refunds).toHaveLength(1);
+  });
+});
+
+describe("cancelJob：Grab 后取消（#19）", () => {
+  /** 发布（plumbing：费率 5% + $0.30、Call-out Fee 8_000）→ Grab。 */
+  async function grabbedPlumbingAssignment() {
+    const ctx = await setup();
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    return { ...ctx, job, assignment };
+  }
+
+  /**
+   * 发布（plumbing）→ Grab → 在 Time Window（12-09 08:00–12:00Z）内
+   * 带定位 Check-in（status = checkedIn，能拿到 Call-out Fee）。照
+   * #402 的 inWindowCheckedInWithVariation 造，但不含 Variation。
+   */
+  async function inWindowCheckedIn() {
+    const ctx = await grabbedPlumbingAssignment();
+    const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
+    ctx.clock.set(checkedInAt);
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: checkedInAt,
+      },
+    });
+    return ctx;
+  }
+
+  it("同一 Job 有已放弃的旧 Assignment 时取消：只转当前那条，旧那条不动，整笔退款（#632 review：abandonedAt 过滤）", async () => {
+    const { marketplace, repo, clock, job, assignment: abandoned } =
+      await grabbedPlumbingAssignment();
+    // 造一条已放弃的旧 Assignment（#629 的放弃命令出来前直接走存储）：
+    // withdrawn + abandonedAt，Job 回到 open
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      { ...abandoned, status: "withdrawn", abandonedAt },
+      preconditionOf("grabbed", abandoned),
+      "open",
+      [],
+    );
+    expect(moved).toBeDefined();
+    clock.advance(60_000);
+    const current = await marketplace.grab("w2", job.id);
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(await marketplace.getAssignment(current.id)).toMatchObject({
+      status: "withdrawn",
+    });
+    expect(
+      (await marketplace.getAssignment(current.id))?.abandonedAt,
+    ).toBeUndefined();
+    // 旧那条原样不动（仍是放弃时写下的 abandonedAt）
+    expect(await marketplace.getAssignment(abandoned.id)).toMatchObject({
+      status: "withdrawn",
+      abandonedAt,
+    });
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+  });
+
+  it("Grab 后、Check-in 前取消：Job 转 cancelled、Assignment 转 withdrawn（不写 abandonedAt），SECURED 净额全额退给 Requester、FEE 不动", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.advance(60_000);
+    const cancelledAt = clock.now();
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect(await marketplace.getJob(job.id)).toEqual(cancelled);
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after?.abandonedAt).toBeUndefined();
+
+    // Check-in 前没有 Call-out Fee：只有一笔 Refund
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        at: cancelledAt,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
+    // Service Fee 不退（ADR 0004：以 Grab 为界），SECURED 归零、账平
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("FEE")).toBe(530);
+    let sumOfAll = 0;
+    for (const balance of accountBalances.values()) {
+      sumOfAll += balance;
+    }
+    expect(sumOfAll).toBe(0);
+  });
+
+  it("Check-in 后取消但没带定位（不在 Time Window）：Call-out Fee 为 0，照 #402 的规则全额退款", async () => {
+    const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
+    // NOW（12-08 08:00Z）早于窗口开始，checkIn 本身不查窗口，签到成功
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
+    expect(balances(entries).get("FEE")).toBe(530);
+  });
+
+  it("Check-in 在窗口内带定位后取消：Call-out Fee（plumbing 8_000）付给 Worker，余额退 Requester、FEE 不动", async () => {
+    const { marketplace, clock, job, assignment } = await inWindowCheckedIn();
+    clock.advance(60 * 1000);
+    const cancelledAt = clock.now();
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+      expect.objectContaining({
+        at: cancelledAt,
+        from: `SECURED:${job.id}`,
+        to: "PAYABLE:w1",
+        amount: 8_000,
+        jobId: job.id,
+      }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        at: cancelledAt,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 2_000,
+        jobId: job.id,
+      }),
+    ]);
+    const accountBalances = balances(entries);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    expect(accountBalances.get("FEE")).toBe(530);
+    let sumOfAll = 0;
+    for (const balance of accountBalances.values()) {
+      sumOfAll += balance;
+    }
+    expect(sumOfAll).toBe(0);
+  });
+
+  it("批准过 Variation 后取消：金额按托管净额算（10_000 + 2_500 → Call-out 8_000 + Refund 4_500），不按 job.price", async () => {
+    const { marketplace, job, assignment } = await inWindowCheckedIn();
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+      expect.objectContaining({ to: "PAYABLE:w1", amount: 8_000 }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({ to: "REQUESTER:r1", amount: 4_500 }),
+    ]);
+    // Service Fee 是发布 530 + 批准追加 125，两笔都不退
+    expect(balances(entries).get("FEE")).toBe(655);
+  });
+
+  it("有待批准 Variation 时也能取消（#632 决定）：待批准金额没托管，资金结果与没有 Variation 相同", async () => {
+    const { marketplace, job, assignment } = await inWindowCheckedIn();
+    const proposed = await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("withdrawn");
+    // 待批准的 Variation 原样留着：Assignment 已 withdrawn，批准 /
+    // 拒绝都要求 checkedIn，这笔 Variation 自然失效（#632 决定）
+    expect(after?.variations).toEqual(proposed.variations);
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Call-out Fee")).toEqual([
+      expect.objectContaining({ to: "PAYABLE:w1", amount: 8_000 }),
+    ]);
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({ to: "REQUESTER:r1", amount: 2_000 }),
+    ]);
+  });
+
+  it("别的 Requester 取消被拒：状态不变、账本不动", async () => {
+    const { marketplace, job } = await grabbedPlumbingAssignment();
+
+    await expect(marketplace.cancelJob("r2", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("已验收（accepted）后取消被拒：状态不变、账本不动", async () => {
+    const { marketplace, job, assignment } = await submittedAssignment();
+    await marketplace.accept("r1", assignment.id);
+
+    await expect(marketplace.cancelJob("r1", job.id)).rejects.toThrow(
+      /cannot be cancelled/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    // 零费率：发布两笔 + Acceptance 一笔
+    expect(await marketplace.getLedger()).toHaveLength(3);
+  });
+
+  it("取消与提交完工并发（Promise.all）：恰好一方成功", async () => {
+    const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    const [cancel, submit] = await Promise.all([
+      capture(marketplace.cancelJob("r1", job.id)),
+      capture(
+        marketplace.submitCompletionEvidence("w1", assignment.id, {
+          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          note: { text: "Fridge moved.", lang: "en" },
+        }),
+      ),
+    ]);
+
+    if (cancel.ok) {
+      if (submit.ok) {
+        throw new Error("expected exactly one of cancel / submit to succeed");
+      }
+      expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+      expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+        "withdrawn",
+      );
+      expect(submit.error).toBeInstanceOf(Error);
+    } else {
+      if (!submit.ok) {
+        throw new Error("expected exactly one of cancel / submit to succeed");
+      }
+      expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+      expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+        "evidenceSubmitted",
+      );
+      expect(cancel.error).toBeInstanceOf(Error);
+    }
   });
 });
 
