@@ -453,6 +453,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.orderDisputeRework("assignment-1"),
   },
   {
+    command: "escalateDispute",
+    roles: ["worker", "operator"],
+    call: (c) => c.escalateDispute("assignment-1"),
+  },
+  {
     command: "confirmDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.confirmDisputeVerdict("assignment-1"),
@@ -2652,7 +2657,65 @@ describe("Dispute 裁决命令（#424）", () => {
       await expectForbidden(`${label} 调 confirmDisputeVerdict`, () =>
         commands.confirmDisputeVerdict("assignment-1"),
       );
+      await expectForbidden(`${label} 调 escalateDispute`, () =>
+        commands.escalateDispute("assignment-1"),
+      );
     }
+  });
+
+  it("escalateDispute 只有 Requester 能调：两种 Operator 权限档位都 403（#549）", async () => {
+    const { marketplace, disputes } = setup();
+    for (const permission of ["general", "finance"] as const) {
+      const commands = commandsFor(
+        { ...USERS.operator, operatorPermission: permission },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+      await expectForbidden(`${permission} Operator 调 escalateDispute`, () =>
+        commands.escalateDispute("assignment-1"),
+      );
+    }
+  });
+
+  it("Requester 在返工提交证据后 escalateDispute：Assignment 送回 disputed、沿用同一次 Dispute（#549 验收标准 1）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const before = await repo.getAssignment(assignmentId);
+    // Operator 下 Rework，Worker 返工提交证据（evidenceSubmitted）
+    const operator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await operator.orderDisputeRework(assignmentId);
+    await marketplace.submitCompletionEvidence("worker-1", assignmentId, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved again.", lang: "en" },
+    });
+
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const escalated = await requester.escalateDispute(assignmentId);
+
+    // 送回 disputed，沿用原 disputedAt（终裁还是同一次 Dispute）
+    expect(escalated.status).toBe("disputed");
+    expect(escalated.disputedAt).toEqual(before?.disputedAt);
+    const stored = await repo.getAssignment(assignmentId);
+    expect(stored?.status).toBe("disputed");
+    expect(stored?.disputedAt).toEqual(before?.disputedAt);
+    // 沿用同一条 Dispute 记录（Rework 建的那条），escalate 不新建
+    const record = await disputes.get(assignmentId);
+    expect(record?.reworkOrderedBy).toBe("operator-1");
+    expect(record?.verdictKind).toBeUndefined();
   });
 
   it("同一个 finance 先提交、再确认：submittedBy 与 confirmedBy 都是他，确认时才写账本（AC3）", async () => {

@@ -476,8 +476,10 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     assignmentId: string;
   }
 
-  /** setup 后把一个 Job 推进到第一次打回（status = rejected）。 */
-  async function rejectedCtx(): Promise<Ctx> {
+  /** setup 后把一个 Job 推进到首次提交完工（status = evidenceSubmitted，
+   * 没有打回、没有 Dispute）：rejectedCtx 的前半段，#549 的「没 Rework 过
+   * 就到了 evidenceSubmitted」拒绝路径直接用。 */
+  async function firstEvidenceCtx(): Promise<Ctx> {
     const ctx = await setup();
     const job = await ctx.marketplace.publishJob({
       requesterId: "r1",
@@ -494,15 +496,25 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     await ctx.marketplace.checkIn("w1", grabbed.id, {
       beforePhotos: ["before-photo-bytes"],
     });
-    await ctx.marketplace.submitCompletionEvidence("w1", grabbed.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
-      note: { text: "Carpet cleaned.", lang: "en" },
-    });
-    const rejected = await ctx.marketplace.reject("r1", grabbed.id, {
+    const submitted = await ctx.marketplace.submitCompletionEvidence(
+      "w1",
+      grabbed.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Carpet cleaned.", lang: "en" },
+      },
+    );
+    return { ...ctx, job, assignment: submitted, assignmentId: submitted.id };
+  }
+
+  /** setup 后把一个 Job 推进到第一次打回（status = rejected）。 */
+  async function rejectedCtx(): Promise<Ctx> {
+    const ctx = await firstEvidenceCtx();
+    const rejected = await ctx.marketplace.reject("r1", ctx.assignmentId, {
       reason: { text: "Stain is still there.", lang: "en" },
       photos: ["rejection-photo-bytes"],
     });
-    return { ...ctx, job, assignment: rejected, assignmentId: rejected.id };
+    return { ...ctx, assignment: rejected, assignmentId: rejected.id };
   }
 
   /** rejectedCtx 再 raiseDispute（status = disputed）：裁决用例的公共起点。 */
@@ -511,6 +523,23 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     ctx.clock.advance(60_000);
     const disputed = await ctx.marketplace.raiseDispute("w1", ctx.assignmentId);
     return { ...ctx, assignment: disputed, assignmentId: disputed.id };
+  }
+
+  /** disputedCtx 再 Rework、Worker 返工提交证据（status =
+   * evidenceSubmitted，记录里 reworkOrderedAt 已设、disputedAt 保留）：
+   * escalate 用例的公共起点（#549）。 */
+  async function reworkSubmittedCtx(): Promise<Ctx> {
+    const ctx = await disputedCtx();
+    await ctx.disputes.orderRework("operator-1", ctx.assignmentId);
+    const submitted = await ctx.marketplace.submitCompletionEvidence(
+      "w1",
+      ctx.assignmentId,
+      {
+        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        note: { text: "Stain removed this time.", lang: "en" },
+      },
+    );
+    return { ...ctx, assignment: submitted, assignmentId: submitted.id };
   }
 
   it("ensure 惰性新建 Dispute 记录，重复 ensure 返回同一条", async () => {
@@ -851,6 +880,79 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     // 状态检查在惰性建记录之前：连带 Rework 留痕的空记录都不能留
     expect(await disputes.get(assignmentId)).toBeUndefined();
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("返工提交证据后 Requester escalate：送回 disputed、沿用同一条记录、之后只能资金类裁决（#549 验收标准 1）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo, store, clock, assignment } = ctx;
+
+    const escalated = await disputes.escalate("r1", ctx.assignmentId);
+
+    // 送回 disputed，沿用原 disputedAt（终裁还是同一次 Dispute）
+    expect(escalated.status).toBe("disputed");
+    expect(escalated.disputedAt).toEqual(assignment.disputedAt);
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+    expect(stored.disputedAt).toEqual(assignment.disputedAt);
+
+    // 沿用同一条 Dispute 记录（Rework 的 ensure 建过一条），escalate 不新建
+    expect(await store.listAll()).toHaveLength(1);
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedBy).toBe("operator-1");
+    expect(record.verdictKind).toBeUndefined();
+
+    // 之后 Operator 再 Rework 抛 DisputeStateError（reworkOrderedAt 已设）
+    await expect(
+      disputes.orderRework("operator-2", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+
+    // 资金类裁决照常能提交（Rework 不写 verdictKind）
+    clock.advance(60_000);
+    const submitted = await disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker",
+    });
+    expect(submitted.verdictKind).toBe("payWorker");
+
+    // escalate 本身不动钱：提交裁决也不记账（确认才写账本）
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("escalate 非本人 Requester：抛 DisputeStateError，Assignment 不动（#549）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo } = ctx;
+
+    await expect(disputes.escalate("r2", ctx.assignmentId)).rejects.toThrow(
+      DisputeStateError,
+    );
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("evidenceSubmitted");
+  });
+
+  it("escalate 还在 rejected（返工没交）：抛 DisputeStateError，Assignment 不动（#549）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+    await disputes.orderRework("operator-1", ctx.assignmentId);
+
+    await expect(disputes.escalate("r1", ctx.assignmentId)).rejects.toThrow(
+      DisputeStateError,
+    );
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("rejected");
+  });
+
+  it("escalate 没 Rework 过的 evidenceSubmitted（首交完工、从未 Dispute）：抛 DisputeStateError，不多建记录（#549）", async () => {
+    const ctx = await firstEvidenceCtx();
+    const { disputes, store } = ctx;
+
+    await expect(disputes.escalate("r1", ctx.assignmentId)).rejects.toThrow(
+      DisputeStateError,
+    );
+    // escalate 不调 ensure：连空记录都不能留
+    expect(await store.listAll()).toEqual([]);
   });
 
   it("裁决终局：已提交不能再提交（换一种裁决也不行），已确认不能再确认，账本不变（验收标准 3）", async () => {
