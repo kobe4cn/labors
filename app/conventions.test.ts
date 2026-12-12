@@ -6,7 +6,10 @@
 // 3) app/routes/ 里除 requester 自己的页面外不许直接读 Job（#203：地址裁剪
 //    在 commandsFor 里做，绕过它就读到未裁剪的地址）；
 // 4) app/routes/ 的 loader 返回值不许整体展开 Job（#203：白名单外的字段
-//    一旦加进去就会原样下发）。
+//    一旦加进去就会原样下发）；
+// 5) Web 入口（entry.server.tsx、root.tsx、app/routes/）不许引用调度器、
+//    不许 setInterval(（PROJECT.md「安全与部署约定」：Web 服务多实例，
+//    进程里不能起定时器，定时推进放独立调度进程 npm run scheduler，#560）。
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { relative } from "node:path";
@@ -37,6 +40,12 @@ const ACTION_EXPORT =
 // 只认带 process.env. 前缀或方括号取值的写法；注释里光写 NODE_ENV= 不算。
 const NODE_ENV_ACCESS =
   /process\.env\.NODE_ENV\b|process\.env\[\s*["']NODE_ENV["']\s*\]/;
+// Web 入口（#663）不许引用调度器、不许起定时器：调度器模块名和入口函数
+// 名（scheduler-cli 引用打包产物、createAdvanceScheduler / startScheduler
+// 是调度器入口），setInterval( 是在 Web 进程里挂定时器的最小写法。
+// 点号和左括号要转义。
+const WEB_ENTRY_SCHEDULER =
+  /advance-scheduler|scheduler\.server|scheduler-cli|createAdvanceScheduler|startScheduler|setInterval\(/;
 // 直接在 repository / marketplace 上读 Job 的调用（#203）。必须按调用对象
 // 区分：commandsFor(...).getJob( 走了裁剪，不算违规，所以不能只匹配方法名。
 const DIRECT_JOB_READ =
@@ -123,6 +132,35 @@ describe("代码约定：PROJECT.md「安全与部署约定」", () => {
           violations.push(
             `${rel}:${index + 1} — ${line.trim()}` +
               `。PROJECT.md「安全与部署约定」：判断生产环境只用 isProduction()（app/env.server.ts）。`,
+          );
+        }
+      });
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("Web 入口不引用调度器、不起 setInterval（定时推进只在独立调度进程）", () => {
+    // 注释也扫（#663 票面要求）：这约定挡的是「Web 入口文件里出现这类写法」
+    // 本身——注释里留下 setInterval( 或调度器模块名，同样会把后来人引去
+    // Web 入口起定时器。
+    const violations: string[] = [];
+    // listSourceFiles 只接受目录：entry.server.tsx、root.tsx 两个文件用
+    // import.meta.url 单独拼路径。
+    const webEntryFiles = [
+      ...listSourceFiles("routes"),
+      fileURLToPath(new URL("./entry.server.tsx", import.meta.url)),
+      fileURLToPath(new URL("./root.tsx", import.meta.url)),
+    ];
+    for (const file of webEntryFiles) {
+      const rel = relative(appDir, file);
+      readLines(file).forEach((line, index) => {
+        if (WEB_ENTRY_SCHEDULER.test(line)) {
+          violations.push(
+            `${rel}:${index + 1} — ${line.trim()}` +
+              `。Web 入口（entry.server.tsx、root.tsx、app/routes/）不许引用调度器、` +
+              `不许 setInterval(：Web 服务多实例部署，进程里不能起定时器，` +
+              `定时推进放独立调度进程 npm run scheduler` +
+              `（PROJECT.md「安全与部署约定」，#560）。`,
           );
         }
       });
