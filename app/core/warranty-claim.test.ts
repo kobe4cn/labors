@@ -1465,12 +1465,14 @@ describe("财务取消另派返修单（#758）", () => {
   });
 
   it("返修单已 submitted / 已结束（completed）：WarrantyClaimStateError，状态不变（验收 2）", async () => {
-    // submitted：已干完活等 Requester 确认，不能取消（decided Q1 = A）
+    // submitted：已干完活等 Requester 确认，不能取消（decided Q1 = A）。
+    // 报错文案来自「返修单不是 assigned 就拒」的前置检查（#759 守住：
+    // 删掉它后 releaseRepair 只会报 concurrently released，文案不同）
     const ctx = await assignedRepairCtx(FEE);
     await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
-    await expect(
-      ctx.claims.cancelRepair("operator-1", ctx.raised.id),
-    ).rejects.toThrow(WarrantyClaimStateError);
+    const rejection = ctx.claims.cancelRepair("operator-1", ctx.raised.id);
+    await expect(rejection).rejects.toThrow(WarrantyClaimStateError);
+    await expect(rejection).rejects.toThrow(/repair in status submitted/);
     expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
       "submitted",
     );

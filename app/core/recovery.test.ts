@@ -170,6 +170,63 @@ async function recoverSome(
   });
 }
 
+/**
+ * 落一张另派返修已完成的返修单（#459 流程的落地状态，#759 的第二类
+ * 滞留对象）：Claim closed、返修单 completed，completeRepair 在同一事务
+ * 写 RECOVERY:<原Worker> 的欠款账，不需要再 oweRecovery。
+ */
+async function completedRepair(
+  store: InMemoryWarrantyClaimStore,
+  originalWorkerId: string,
+  n: number,
+  fee: number,
+) {
+  const claim = await store.insert({
+    ...guaranteedClaim(originalWorkerId, n),
+    status: "refused" as const,
+  });
+  await store.assignRepair(
+    claim.id,
+    ["refused", "timedOut"],
+    { status: "reassigned" },
+    {
+      claimId: claim.id,
+      jobId: claim.jobId,
+      workerId: "w-repair",
+      fee,
+      status: "assigned",
+      assignedBy: "operator-1",
+      assignedAt: NOW,
+    },
+    { jobId: claim.jobId, limit: 100_000 },
+  );
+  const repair = await store.getRepairByClaim(claim.id);
+  await store.submitRepair(repair!.id, NOW);
+  await store.completeRepair(
+    claim.id,
+    { status: "closed", closedAt: NOW },
+    [
+      {
+        at: NOW,
+        from: "GUARANTEE",
+        to: "PAYABLE:w-repair",
+        amount: fee,
+        jobId: claim.jobId,
+        memo: "Repair fee payout (test fixture)",
+      },
+      {
+        at: NOW,
+        from: `RECOVERY:${originalWorkerId}`,
+        to: "GUARANTEE",
+        amount: fee,
+        jobId: claim.jobId,
+        memo: "Recovery for reassigned repair (test fixture)",
+      },
+    ],
+  );
+  return { claim, repairId: repair!.id };
+}
+
 describe("recoveryStaleRule", () => {
   it("Recovery 产生后满 90 天没扣回：advanceToNow 把该 Worker 所有 guaranteed Claim 标为 recoveryEscalated（验收 3）", async () => {
     const { clock, repo, store, marketplace } = await setup();
@@ -235,5 +292,71 @@ describe("recoveryStaleRule", () => {
 
     // open 不是本规则的目标（留给超时规则），listPending 口径不变
     expect((await store.get(openClaim.id))?.status).toBe("open");
+  });
+
+  it("另派返修产生的 Recovery 满 90 天没扣回：advanceToNow 把该原 Worker 名下所有 completed 返修单写上 recoveryEscalatedAt，Claim 仍是 closed（验收 1）", async () => {
+    const { clock, store, marketplace } = await setup();
+    // 该 Worker 没有 guaranteed Claim：只有返修欠款也要被检查（否则第二类
+    // 滞留对象永远不会被标）
+    const first = await completedRepair(store, "w1", 1, 8_000);
+    const second = await completedRepair(store, "w1", 2, 6_000);
+
+    clock.set(new Date(NOW.getTime() + RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    const staleAt = clock.now();
+    expect(
+      (await store.getRepairByClaim(first.claim.id))?.recoveryEscalatedAt,
+    ).toEqual(staleAt);
+    expect(
+      (await store.getRepairByClaim(second.claim.id))?.recoveryEscalatedAt,
+    ).toEqual(staleAt);
+    // 标记只落在返修单上：Claim 仍是 closed，不新增状态流转（#460 决定 Q2 = A）
+    expect((await store.get(first.claim.id))?.status).toBe("closed");
+    expect((await store.get(second.claim.id))?.status).toBe("closed");
+  });
+
+  it("差 1ms 不标（返修单）", async () => {
+    const { clock, store, marketplace } = await setup();
+    const { claim } = await completedRepair(store, "w1", 1, 8_000);
+
+    clock.set(new Date(NOW.getTime() + RECOVERY_STALE_MS - 1));
+    await marketplace.advanceToNow();
+
+    expect(
+      (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
+    ).toBeUndefined();
+    expect((await store.get(claim.id))?.status).toBe("closed");
+  });
+
+  it("欠款已扣清（RECOVERY 余额 ≥ 0）的返修单不标", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    const { claim } = await completedRepair(store, "w1", 1, 8_000);
+    // Payout 全额扣回：科目余额回到 0，没有未结欠款
+    await recoverSome(repo, "w1", 8_000, new Date(NOW.getTime() + 24 * 3600_000));
+
+    clock.set(new Date(NOW.getTime() + 2 * RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    expect(
+      (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
+    ).toBeUndefined();
+  });
+
+  it("同一 Worker 同时有 guaranteed Claim 和另派返修单：满 90 天时 Claim 标 recoveryEscalated、返修单写 recoveryEscalatedAt（验收 1）", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    const guaranteed = await store.insert(guaranteedClaim("w1", 1));
+    await oweRecovery(repo, "w1", 4_000);
+    const { claim } = await completedRepair(store, "w1", 2, 8_000);
+
+    clock.set(new Date(NOW.getTime() + RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    // 欠款按 Worker 汇总（12_000 未结）：两类滞留对象在同一次判断里一起标
+    expect((await store.get(guaranteed.id))?.status).toBe("recoveryEscalated");
+    expect(
+      (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
+    ).toEqual(clock.now());
+    expect((await store.get(claim.id))?.status).toBe("closed");
   });
 });
