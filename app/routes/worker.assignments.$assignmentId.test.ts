@@ -4,8 +4,7 @@
 // 响应体断言只测页面请求——直调 loader 区分不出 .data 请求，.data 的
 // 序列化由 smoke:prod 的 checkRoutesDoNotLeak 用真实 HTTP 覆盖，#688）；
 // getAssignment 对所有登录用户开放、不校验本人（#236），「不是本人的
-// Assignment」由本路由挡成
-// 404，与不存在的 id 走同一个响应（不带该单内容）；本人打开显示工单标题
+// Assignment」由本路由挡成 404，与不存在的 id 走同一个响应（不带该单内容）；本人打开显示工单标题
 // （Assignment 上没有标题，取 jobId 的 Job）、状态徽章、时间窗与 5 节点
 // Timeline（app/worker/assignment-timeline.ts 的纯函数，服务端格式化时间）。
 // action（#320）：到场签到 / 提交完工凭证——签到成功 → checkedIn；完工

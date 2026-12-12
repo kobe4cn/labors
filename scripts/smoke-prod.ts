@@ -656,6 +656,26 @@ async function checkAddressLeak(port: number): Promise<void> {
           + "（识别失效，泄露检查在空跑；内容不打印）",
     );
 
+    // 逐路正向对照（PR #916 审查）：containsLeakMarker 是四路 OR，上面
+    // 那条只要街道串命中就过，电话的两路和邮编的边界正则写错也测不出。
+    // 这里各喂一段只含一种特征的合成文本，每路都必须单独认得出；再加两条
+    // 反向对照，确认边界正则不会把 UUID 里的数字误认成邮编 / 电话。
+    const domesticPhone = `0${requester.phone.slice(-9)}`;
+    for (const [label, text, expected] of [
+      ["E.164 电话", `call ${requester.phone} now`, true],
+      ["国内写法电话", `call ${domesticPhone} now`, true],
+      ["特征街道", `at ${LEAK_STREET}`, true],
+      ["特征邮编", `Auckland ${LEAK_POSTCODE}`, true],
+      ["UUID 里的邮编数字（不算）", `id a${LEAK_POSTCODE}b-0000`, false],
+      ["UUID 里的国内写法数字（不算）", `id f${domesticPhone}e`, false],
+    ] as const) {
+      check(
+        `正向对照（逐路）：${label}`,
+        containsLeakMarker(text, requester.phone) === expected,
+        `containsLeakMarker 对「${label}」应为 ${expected}（内容不打印）`,
+      );
+    }
+
     // 真实 Assignment 的页与 .data（#802）：leakPaths 里的字面量 x 碰不到
     // 真实单，workerB 与 requester 两个会话都要额外请求这一条。
     const realAssignmentPaths = [`/worker/assignments/${assignment.id}`];
