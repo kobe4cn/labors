@@ -360,6 +360,35 @@ describe("/worker/jobs loader：标题译文（#808）", () => {
     expect(translator.calls).toHaveLength(0);
   });
 
+  // 原文语言要取 Job 自己的描述语言，不能写死 en（#928 验收补测：原夹具
+  // 全是英文，把源语言写死成 "en" 时测试仍绿）。
+  it("原文是中文、阅读者 zh-CN：不翻译；阅读者 en：以中文原文为源翻成 en", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "花园修剪", text: "修剪草坪", lang: "zh-CN" },
+    });
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const zhCookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const zh = (await loader(jobsLoaderArgs({ Cookie: zhCookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(zh.rows[0].title).toBe("花园修剪");
+    expect("translatedTitle" in zh.rows[0]).toBe(false);
+    expect(translator.calls).toHaveLength(0);
+
+    await workerRouteState.repo!.updateUserLang("worker-1", "en");
+    const enCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const en = (await loader(jobsLoaderArgs({ Cookie: enCookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+    expect(en.rows[0].translatedTitle).toBe("[en] 花园修剪");
+    expect(translator.calls).toEqual([{ text: "花园修剪", toLang: "en" }]);
+  });
+
   it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     workerRouteState.translation.translator = {

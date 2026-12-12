@@ -377,6 +377,29 @@ describe("/worker/assignments loader：标题译文（#808）", () => {
     ]);
   });
 
+  // 原文语言取 Job 的描述语言（#928 验收补测：titleLang 写死 "en" 时原
+  // 用例仍绿）。
+  it("原文是中文、阅读者 zh-CN：行不写 translatedTitle 键，不调用 Translator", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!, undefined, {
+      content: { title: "花园修剪", text: "修剪草坪", lang: "zh-CN" },
+    });
+    await marketplace.grab("worker-1", open.id);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      inProgress: Array<Record<string, unknown>>;
+    };
+
+    expect(result.inProgress[0].title).toBe("花园修剪");
+    expect("translatedTitle" in result.inProgress[0]).toBe(false);
+    expect(translator.calls).toHaveLength(0);
+  });
+
   it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     workerRouteState.translation.translator = {

@@ -244,6 +244,9 @@ export async function seedOpenJob(
     /** Organization 名义发布时的经办 Member（#184）：restricted 字段，
      * 用来验「loader 不下发 publishedBy」。 */
     publishedBy?: string;
+    /** 标题与描述的原文（#808 验收补测原文语言）：默认英文的
+     * "Garden tidy-up" / "Mow the lawn"。 */
+    content?: { title: string; text: string; lang: Job["description"]["lang"] };
     /** 送货字段（#689）：形状照 publishJob 的 delivery 入参（dropoff 嵌套，
      *  取值照 app/db/seed-demo.ts 的演示单），用 normalizeDeliveryFields
      *  规范化成 Job 的平铺送货列后并入 saveJob。 */
@@ -263,8 +266,10 @@ export async function seedOpenJob(
     ...(options.publishedBy === undefined
       ? {}
       : { publishedBy: options.publishedBy }),
-    title: "Garden tidy-up",
-    description: { text: "Mow the lawn", lang: "en" },
+    title: options.content?.title ?? "Garden tidy-up",
+    description: options.content
+      ? { text: options.content.text, lang: options.content.lang }
+      : { text: "Mow the lawn", lang: "en" },
     price: 12000,
     timeWindow: {
       start: new Date(new Date("2027-01-11T20:00:00Z").getTime() + slotOffset),
