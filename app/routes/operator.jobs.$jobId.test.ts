@@ -1,0 +1,314 @@
+// /operator/jobs/:jobId 的 loader 契约（#706，运营人工核对 2/3）：运营
+// 后台的只读 Job 详情。两种权限的 Operator 都放行（ADR 0006：非资金功能
+// 不区分档位）；未登录 302 到登录页、Worker / Requester 403（页面与
+// .data 请求都挡）、不存在的 Job id 404。电话 / 当前 Worker 的口径在
+// app/operator/job-detail.test.ts，这里只测路由接线：loadOperatorJobDetail
+// 的结果逐字段下发。mock 写法照 app/routes/operator.jobs.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/operator.jobs.$jobId";
+import { InMemoryRepository } from "../core/fakes";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+async function loadRoute() {
+  vi.resetModules();
+  const route = await import("./operator.jobs.$jobId");
+  const { commitLogin } = await import("../auth/session.server");
+  return { route, commitLogin };
+}
+
+function loaderArgs(
+  jobId: string,
+  headers: Record<string, string> = {},
+  url?: string,
+): Route.LoaderArgs {
+  return {
+    request: new Request(url ?? `http://x/operator/jobs/${jobId}`, {
+      headers,
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** 把 loader 抛出的重定向 / 403 / 404 捕下来。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+/** 建一个非 Operator 账号并登录，返回 Cookie。 */
+async function createUserAndLogin(
+  id: string,
+  phone: string,
+  role: "worker" | "requester",
+): Promise<string> {
+  await state.repo!.createUser({ id, phone, role });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/** 建一个 Operator 账号（权限按入参）。 */
+async function createOperator(
+  id: string,
+  phone: string,
+  operatorPermission: "general" | "finance",
+): Promise<string> {
+  await state.repo!.createUser({
+    id,
+    phone,
+    role: "operator",
+    operatorPermission,
+  });
+  const { commitLogin } = await import("../auth/session.server");
+  return commitLogin(new Request("http://x/"), id);
+}
+
+/** 建一张有地址的 Job（有 Worker 的场景另用 claimJob 抓走）。 */
+async function seedJob() {
+  const repo = state.repo!;
+  await repo.createUser({
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+  });
+  return repo.saveJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Trim the hedge", lang: "en" },
+    price: 12000,
+    timeWindow: {
+      start: new Date("2027-01-08T20:00:00Z"),
+      end: new Date("2027-01-08T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2027-01-01T00:00:00Z"),
+    addressStreet: "12 Main Street",
+    addressSuburb: "Parnell",
+    addressCity: "Auckland",
+    addressPostcode: "1010",
+  });
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+});
+
+describe("/operator/jobs/:jobId loader：权限门禁", () => {
+  it("未登录：302 到 /login?redirectTo=<本页>", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+
+    const caught = await catchThrown(() => route.loader(loaderArgs(job.id)));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/login?redirectTo=${encodeURIComponent(`/operator/jobs/${job.id}`)}`,
+    );
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，未登录也要跳登录页。
+  it("未登录用 .data 请求：302 到登录页", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(job.id, {}, `http://x/operator/jobs/${job.id}.data`)),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
+  });
+
+  it("Worker 登录：403", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    const cookie = await createUserAndLogin(
+      "worker-1",
+      "+64210000002",
+      "worker",
+    );
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(job.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Requester 登录：同样 403", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    const cookie = await createUserAndLogin(
+      "requester-2",
+      "+64210000009",
+      "requester",
+    );
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs(job.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
+  it("Worker / Requester 用 .data 请求：同样 403", async () => {
+    const { route } = await loadRoute();
+    // 门禁在 Job 查询之前，Job 不存在也不影响 403。
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const { commitLogin } = await import("../auth/session.server");
+
+    for (const userId of ["worker-1", "requester-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const caught = await catchThrown(() =>
+        route.loader(loaderArgs("job-1", { Cookie: cookie }, "http://x/operator/jobs/job-1.data")),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+
+  it("general Operator：放行，返回详情", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.title).toBe("Garden tidy-up");
+  });
+
+  it("finance Operator：同样放行（非资金功能不区分权限，ADR 0006）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.title).toBe("Garden tidy-up");
+  });
+
+  it("不存在的 Job id：404", async () => {
+    const { route } = await loadRoute();
+    await seedJob();
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs("no-such-job", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+
+describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
+  async function loginGeneral() {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+
+  it("无 Worker：下单人电话下发、worker 为 null", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByPhone).toBe("+64210000001");
+    expect(data.placedByName).toBe("Requester 1");
+    expect(data.organizationName).toBeNull();
+    expect(data.worker).toBeNull();
+    expect(data.address).toBe("12 Main Street, Parnell, Auckland 1010");
+    expect(data.status).toBe("open");
+  });
+
+  it("有当前 Worker：电话、Tier、Assignment 状态下发（tel: 用）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.worker).toEqual({
+      name: "Worker 1",
+      phone: "+64210000002",
+      tierKey: "operator.tiers.tier.newcomer",
+      assignmentStatus: "grabbed",
+    });
+  });
+  it("Organization 名下的 Job：下单 Member 的电话与 Organization 名称下发（#706 验收补测）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "member-1",
+      phone: "+64219999999",
+      role: "requester",
+    });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Acme Ltd",
+        nzbn: "1234567890123",
+        createdAt: new Date("2027-01-01T00:00:00Z"),
+      },
+      "member-1",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "member-1",
+      title: "Deliver timber",
+      description: { text: "Pick up and deliver", lang: "en" },
+      price: 8000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      addressStreet: "1 Queen Street",
+      addressSuburb: "CBD",
+      addressCity: "Auckland",
+      addressPostcode: "1010",
+    });
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByPhone).toBe("+64219999999");
+    expect(data.organizationName).toBe("Acme Ltd");
+  });
+});

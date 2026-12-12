@@ -48,7 +48,7 @@ import {
   isVariationRejectedError,
   type VariationRejectedCode,
 } from "../core/variation-rejected";
-import { isRatingRejectedError } from "../core/rating";
+import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { abandonmentSeverity } from "../core/reliability";
 import type { Assignment, GeoFix } from "../core/ports";
@@ -125,13 +125,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const lang = await getLang(request);
   const marketplace = getServerMarketplace();
   // disputes 接进 getJob（#426）：下面取 Job 时 Dispute 结案后地址只剩
-  // Suburb 和城市。action 不调 getJob，不用接。
+  // Suburb 和城市；评分的可评判定（#849）也用它读 Dispute 记录。
+  // action 不调 getJob，不用接。
+  const disputes = getServerDisputes();
   const commands = commandsFor(
     user,
     marketplace,
     undefined,
     undefined,
-    getServerDisputes(),
+    disputes,
   );
   const assignment = await commands.getAssignment(params.assignmentId);
   if (assignment === undefined || assignment.workerId !== user.id) {
@@ -186,12 +188,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.status === "accepted" && assignment.acceptedAt !== undefined
       ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
       : null;
-  // 自己已打的评分（#589）：照质保到期日的写法只在 accepted 查（可评状态
-  // 在 core 里还包括 Dispute 已结案，本票按验收标准只在 accepted 显示
-  // 表单 / 查分）。loader 只经命令层拿数字，不直接调 marketplace.getRating
+  // 可评状态（#849）：accepted，或 disputed 且 Dispute 已结案——判定复用
+  // Core 的 isRatable，路由不另写口径。disputed 时读 Dispute 记录（get
+  // 返回 Promise，必须 await）；只提交裁决、财务未确认的 resolvedAt 未设，
+  // 不可评。其余状态不读 Dispute。
+  let canRate = isRatable(assignment);
+  if (assignment.status === "disputed") {
+    const dispute = await disputes.get(assignment.id);
+    canRate = isRatable(assignment, dispute);
+  }
+  // 自己已打的评分（#589）：accepted 与 disputed 都可能已评（disputed
+  // 结案后也能显示「已评分 N」），这两个状态查，其余 null。loader 只经
+  // 命令层拿数字，不直接调 marketplace.getRating，也不下发 Dispute 细节
   //（#588 验收：不下发 Rating 对象、raterId、rateeId）。
   const myRating =
-    assignment.status === "accepted"
+    assignment.status === "accepted" || assignment.status === "disputed"
       ? await commands.myRating(assignment.id)
       : null;
   // 待批准的 Variation（#399）：判定复用 hasPendingVariation（只看最后
@@ -271,6 +282,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           },
     warrantyEndDate,
     myRating,
+    canRate,
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
@@ -618,9 +630,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
       // Rating 被拒（app/core/rating.ts 的错误码）映射：查无此单 / 不是
-      // 本单一方 → 404；状态不可评 / 重复评分 → 409（形状同
-      // conflictOrRethrow 的响应）；分数非法 → 400（正则已挡，core 的
-      // parseRatingScore 兜底）。用 isRatingRejectedError 而不是
+      // 本单一方 → 404；状态不可评 / 重复评分 → 409（带 intent:"rate"，
+      // 形状同 requester.jobs.$jobId.tsx）；分数非法 → 400（正则已挡，
+      // core 的 parseRatingScore 兜底）。用 isRatingRejectedError 而不是
       // instanceof：测试的 resetModules 后 class 不是同一个。其余错误
       // 原样抛出。
       if (isRatingRejectedError(error)) {
@@ -628,7 +640,10 @@ export async function action({ request, params }: Route.ActionArgs) {
           throw data(null, { status: 404 });
         }
         if (error.code === "notAccepted" || error.code === "alreadyRated") {
-          return data({ conflict: true }, { status: 409 });
+          return data(
+            { conflict: true, intent: "rate" as const },
+            { status: 409 },
+          );
         }
         return data(
           { fieldErrors: { score: "invalid" as const } },
@@ -805,7 +820,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1263,12 +1278,11 @@ export default function WorkerAssignmentPage() {
           </div>
         </Card>
       )}
-      {/* 给 Requester 的评分（#589）：accepted 且未评分时显示 1–5 的
-          评分表单；评过只显示「已评分 N」（一次不可改）。可评状态在
-          core 里还包括 Dispute 已结案，本票按验收标准只覆盖 accepted
-          （loader 也只在这个状态查分）。409（状态不可评 / 重复评分）复用
-          上方 conflict 整单级提示。 */}
-      {status === "accepted" && myRating === null && (
+      {/* 给 Requester 的评分（#589、#849）：可评（accepted，或 Dispute
+          已结案——loader 的 canRate）且未评分时显示 1–5 的评分表单；评过
+          只显示「已评分 N」（一次不可改）。409（状态不可评 / 重复评分）
+          复用上方 conflict 整单级提示。 */}
+      {canRate && myRating === null && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.rating.title")}
@@ -1296,6 +1310,11 @@ export default function WorkerAssignmentPage() {
                         aria-invalid={
                           scoreError !== undefined ? "true" : undefined
                         }
+                        aria-describedby={
+                          scoreError !== undefined
+                            ? "rating-score-error"
+                            : undefined
+                        }
                         className="size-4 accent-primary"
                       />
                       <span className="tabular-nums">{score}</span>
@@ -1303,7 +1322,10 @@ export default function WorkerAssignmentPage() {
                   ))}
                 </div>
                 {scoreError !== undefined && (
-                  <p className="mt-1.5 text-[13px] text-destructive">
+                  <p
+                    id="rating-score-error"
+                    className="mt-1.5 text-[13px] text-destructive"
+                  >
                     {scoreError}
                   </p>
                 )}
@@ -1315,8 +1337,8 @@ export default function WorkerAssignmentPage() {
           </div>
         </Card>
       )}
-      {/* 已评分（#589）：只显示文案和数字，不再给表单。 */}
-      {status === "accepted" && myRating !== null && (
+      {/* 已评分（#589、#849）：只显示文案和数字，不再给表单。 */}
+      {myRating !== null && (
         <Card>
           <p className="text-sm text-muted-foreground">
             {t(lang, "worker.assignment.rating.rated")}

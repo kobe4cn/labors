@@ -48,6 +48,7 @@ import {
   DuplicatePendingCredentialError,
   isOperatorPermission,
   OrganizationMemberExistsError,
+  PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
 } from "../core/ports";
@@ -934,10 +935,40 @@ export class PostgresRepository implements Repository {
     jobId: string,
     paymentIntentId: string,
   ): Promise<void> {
-    await this.db
-      .update(schema.jobPayments)
-      .set({ paymentIntentId })
-      .where(eq(schema.jobPayments.jobId, jobId));
+    // 条件更新（#519 真实收款 5a）：只在 intent 还是空或与传入值相同
+    // 时写入（同值幂等）。并发下靠行锁 + 条件重估：先到的写入提交后，
+    // 后到的 UPDATE 够不着这行（0 行），跨单撞唯一约束则报 23505。
+    let updated: { jobId: string }[];
+    try {
+      updated = await this.db
+        .update(schema.jobPayments)
+        .set({ paymentIntentId })
+        .where(
+          and(
+            eq(schema.jobPayments.jobId, jobId),
+            or(
+              isNull(schema.jobPayments.paymentIntentId),
+              eq(schema.jobPayments.paymentIntentId, paymentIntentId),
+            ),
+          ),
+        )
+        .returning({ jobId: schema.jobPayments.jobId });
+    } catch (error) {
+      if (
+        isUniqueViolationOn(error, "job_payments_payment_intent_id_unique")
+      ) {
+        // intent 已被另一张 Job 占用
+        throw new PaymentIntentConflictError(jobId, paymentIntentId);
+      }
+      throw error;
+    }
+    // 0 行：要么这张 Job 没有付款记录（保持静默不写），要么本单已持有
+    // 不同的 intent（条件没够着）——后者是冲突。
+    if (updated.length === 0) {
+      if ((await this.getJobPayment(jobId)) !== undefined) {
+        throw new PaymentIntentConflictError(jobId, paymentIntentId);
+      }
+    }
   }
 
   async getJobPayment(jobId: string): Promise<JobPayment | undefined> {

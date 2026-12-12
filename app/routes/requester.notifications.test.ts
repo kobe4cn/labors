@@ -411,7 +411,7 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
   });
 });
 
-describe("loadNotificationsPage：4 种事件的双语文案", () => {
+describe("loadNotificationsPage：5 种事件的双语文案", () => {
   /** 共用 loader 直测（绕过 getLang；存量 zh-TW 经 resolveStoredLang
    * 按 zh-CN 显示，#678），文案只含 Job 或 Assignment 编号。 */
   async function textsOf(lang: "en" | "zh-CN") {
@@ -447,6 +447,10 @@ describe("loadNotificationsPage：4 种事件的双语文案", () => {
       kind: "chatMessage",
       assignmentId: "asg-4",
     });
+    await publish(notifier, "requester-1", {
+      kind: "jobPaymentSucceeded",
+      jobId: "job-5",
+    });
     const data = await loadNotificationsPage(
       user,
       lang,
@@ -462,6 +466,7 @@ describe("loadNotificationsPage：4 种事件的双语文案", () => {
       "Completion evidence has been submitted for job job-2.",
       "Assignment asg-3 has been accepted.",
       "New chat message on assignment asg-4.",
+      "Payment for job job-5 succeeded.",
     ]);
   });
 
@@ -471,6 +476,7 @@ describe("loadNotificationsPage：4 种事件的双语文案", () => {
       "工单 job-2 已提交完工凭证。",
       "工单 asg-3 已验收。",
       "工单 asg-4 有新的聊天消息。",
+      "工单 job-5 支付已成功。",
     ]);
   });
 
@@ -680,6 +686,26 @@ describe("/requester/notifications action：标记已读并跳转", () => {
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-pf");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("jobPaymentSucceeded（#858 新增的 kind）：列表渲染出带 jobId 的文案，点击 302 到 /requester/jobs/:jobId", async () => {
+    const { loader, action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobPaymentSucceeded",
+      jobId: "job-ps",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string }>;
+    };
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0].text).toBe("Payment for job job-ps succeeded.");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-ps");
     expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 

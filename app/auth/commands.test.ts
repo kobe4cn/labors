@@ -31,6 +31,7 @@ import {
   NothingToPayError,
   type Marketplace,
 } from "../core/marketplace";
+import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { createOrganizations } from "../core/organization";
 import type { Job, User, UserRole } from "../core/ports";
 import {
@@ -187,6 +188,21 @@ async function expectStatus(
   }
   expect(caught, label).not.toBeUndefined();
   expect((caught as { init?: ResponseInit }).init?.status, label).toBe(status);
+}
+
+/** 命令层应把 Core 的 RatingRejectedError 原样透传（code 一致，#734）。 */
+async function expectRatingRejected(
+  code: RatingRejectedCode,
+  call: () => Promise<unknown>,
+) {
+  let caught: unknown;
+  try {
+    await call();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(RatingRejectedError);
+  expect((caught as RatingRejectedError).code).toBe(code);
 }
 
 /** 角色不符时应抛 data(null, {status:403})。 */
@@ -1132,6 +1148,52 @@ describe("命令门面的角色收口", () => {
       average: 4,
       count: 1,
     });
+  });
+
+  // #734 的评论要求：命令层把 Core 的 RatingRejectedError 原样透传
+  //（路由按 code 映射 404 / 409 / 400），两个命令 × 两种错误码各一条。
+  it("rateRequester：状态不可评 → RatingRejectedError notAccepted 原样抛出", async () => {
+    const { marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+
+    await expectRatingRejected("notAccepted", () =>
+      worker.rateRequester(grabbed.id, 4),
+    );
+  });
+
+  it("rateRequester：重复评分 → RatingRejectedError alreadyRated 原样抛出", async () => {
+    const { marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    const assignment = await acceptedAssignment(marketplace);
+    await worker.rateRequester(assignment.id, 4);
+
+    await expectRatingRejected("alreadyRated", () =>
+      worker.rateRequester(assignment.id, 5),
+    );
+  });
+
+  it("rateWorker：状态不可评 → RatingRejectedError notAccepted 原样抛出", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const job = await openJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+
+    await expectRatingRejected("notAccepted", () =>
+      requester.rateWorker(grabbed.id, 4),
+    );
+  });
+
+  it("rateWorker：重复评分 → RatingRejectedError alreadyRated 原样抛出", async () => {
+    const { marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const assignment = await acceptedAssignment(marketplace);
+    await requester.rateWorker(assignment.id, 4);
+
+    await expectRatingRejected("alreadyRated", () =>
+      requester.rateWorker(assignment.id, 5),
+    );
   });
 
   // #592：Worker 查可见 Job 的 Requester 评分汇总。评分直接落仓库造数

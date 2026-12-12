@@ -1486,6 +1486,48 @@ test.describe.serial("主链路", () => {
     ).not.toHaveAttribute("aria-current", "page");
   });
 
+  // #706（票面 Browser check）：运营后台 Job 详情页。operator-2 复用上面
+  // 的登录会话（发码 60 秒限频，整场只登录一次）。夹具主链路单此时已被
+  // worker-1 抢走、还没 Check-in：下单人电话是 requester-1 的，Worker
+  // 区块有 worker-1 的电话、Tier、Assignment 状态（withdrawn 不算当前
+  // Worker 的口径在 app/operator/job-detail.test.ts，这里只测页面呈现）。
+  test("Operator Job 详情：列表点进详情，双方电话与当前 Worker，404（#706）", async () => {
+    const page = operatorPage!;
+
+    // 列表行标题链到详情（href 精确到这张单，避开同名行；列表在 PC 表格
+    // 和手机卡片里各渲染一份链接，限定 table 才不撞 strict mode）。
+    await page.goto("/operator/jobs");
+    await page.locator(`table a[href="/operator/jobs/${jobId}"]`).click();
+    await expect(page).toHaveURL(`/operator/jobs/${jobId}`);
+
+    // 需求描述原文 + 完整地址（street / suburb / city / postcode 拼一行）。
+    await expect(
+      page.getByText("Job published by the e2e main-flow fixture."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("1 Smoke Test Lane, Mount Wellington, Auckland 1060"),
+    ).toBeVisible();
+
+    // 下单人电话是 tel: 链接；Worker 区块按卡片标题圈定范围：worker-1
+    // 电话、Tier、Assignment 状态（此时 Tier Newcomer、状态 Grabbed）。
+    await expect(page.locator('a[href="tel:+64210000001"]')).toBeVisible();
+    const workerCard = page.locator("div.bg-card", {
+      has: page.getByRole("heading", { name: "Current worker" }),
+    });
+    await expect(
+      workerCard.locator('a[href="tel:+64210000002"]'),
+    ).toBeVisible();
+    await expect(workerCard.getByText("Newcomer")).toBeVisible();
+    await expect(workerCard.getByText("Grabbed")).toBeVisible();
+
+    // 不存在的 Job id：404 错误页（写法同 Requester 详情用例）。
+    const missing = await page.goto("/operator/jobs/does-not-exist");
+    expect(missing?.status()).toBe(404);
+    await expect(
+      page.getByRole("heading", { name: "Page not found" }),
+    ).toBeVisible();
+  });
+
   // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认
   // 收起，点顶栏 ☰ 以完整 240px 浮层展开，点遮罩或导航项后收起。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），

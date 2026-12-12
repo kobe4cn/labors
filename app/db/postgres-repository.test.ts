@@ -3160,6 +3160,45 @@ describePg("PostgresNotifier（#538）", () => {
     });
   });
 
+  it("jobPaymentSucceeded 事件写进 PG 并按 kind 读回（#858，验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "jobPaymentSucceeded",
+      jobId: "job-1",
+    });
+
+    const written = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(written).toEqual({
+      id: expect.any(String),
+      userId: "u1",
+      event: { kind: "jobPaymentSucceeded", jobId: "job-1" },
+      createdAt: NOTIFY_NOW,
+      readAt: null,
+    });
+  });
+
+  it("jobPaymentSucceeded 的 params 缺 jobId：跳过坏行并记 badParams 日志（#858，验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-ps-empty', 'u1', 'jobPaymentSucceeded', '{}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls).toEqual([
+        ["notification row n-ps-empty: badParams"],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
     const notifier = new PostgresNotifier(pool);
     await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
