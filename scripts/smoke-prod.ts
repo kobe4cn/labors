@@ -11,7 +11,9 @@
 // 带 DATABASE_URL 时另做地址泄露检查（#203，#510 起也查 requester 电话）：
 // 发布一单带特征街道 / 邮编的 Job，用另一个 Worker 的会话请求全部已注册
 // 路由的 HTML 与 .data，Grab 前后各查一次，断言响应里不含特征串与电话；
-// 该 Worker 的 getJobContact 也必须是 undefined。
+// 该 Worker 的 getJobContact 也必须是 undefined；Grab 后换 Requester 会话
+// 再查一遍（两个会话都额外请求真实 Assignment 的页与 .data），并用本单
+// Worker 的 getJobContact 做正向对照，证明特征识别本身有效（#802）。
 //
 // 兜底路由断言（#222）：静态资源（/assets/*.js、/favicon.ico）不被 splat
 // 兜底路由吞掉；未匹配地址 GET 返回 404 且错误页跟随界面语言（zh-CN
@@ -54,7 +56,9 @@ import { withInstantPayment } from "../app/core/fakes/instant-payment";
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { createMarketplace } from "../app/core/marketplace";
+import { createDisputes } from "../app/core/dispute";
 import type { User } from "../app/core/ports";
+import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { runMigrations } from "../app/db/migrate";
 import { DiskPhotoStore } from "../app/photos/disk-photo-store";
@@ -584,10 +588,18 @@ async function checkAddressLeak(port: number): Promise<void> {
       );
     }
 
-    /** 带 Worker B 的会话请求全部路由的 HTML 与 .data，断言响应不含特征串。 */
-    async function checkRoutesDoNotLeak(label: string, session: string): Promise<void> {
+    /** 带给定会话请求全部路由（外加 extraPaths 里的真实路径）的 HTML 与
+     * .data，断言响应不含特征串。leakPaths 里的 /worker/assignments/x 是
+     * 字面量：别的 Worker 会在单据归属上 404、Requester 在角色门 403，都
+     * 碰不到真实单——真实 Assignment 的页与 .data 由调用方在 Grab 后用
+     * extraPaths 追加。 */
+    async function checkRoutesDoNotLeak(
+      label: string,
+      session: string,
+      extraPaths: string[] = [],
+    ): Promise<void> {
       let leakedAt: string | undefined;
-      outer: for (const path of leakPaths) {
+      outer: for (const path of [...leakPaths, ...extraPaths]) {
         const targets = path === "/" ? [path, "/_root.data"] : [path, `${path}.data`];
         for (const target of targets) {
           const res = await getUrl(port, target, { Cookie: session });
@@ -602,8 +614,11 @@ async function checkAddressLeak(port: number): Promise<void> {
     }
 
     // 发码、取验证码、以验证码登录走共用 loginAs（%00 id 检查也用它登录）。
+    // requester 会话（#802）：Grab 后用它把 Requester 视角（含自己那张
+    // /requester/jobs/:id）也过一遍泄露检查。
     const session = await loginAs(port, repo, workerB);
-    if (session === undefined) {
+    const requesterSession = await loginAs(port, repo, requester);
+    if (session === undefined || requesterSession === undefined) {
       return;
     }
 
@@ -611,9 +626,70 @@ async function checkAddressLeak(port: number): Promise<void> {
     await checkRoutesDoNotLeak("Grab 前：全部路由的 HTML 与 .data 都不含特征串", session);
 
     // Worker A Grab（页面还没有 Grab 入口，直调 marketplace），Worker B 再查一遍。
-    await marketplace.grab(workerA.id, job.id);
+    const assignment = await marketplace.grab(workerA.id, job.id);
+
+    // 正向对照（#802）：containsLeakMarker 对已知含 requester 电话与特征
+    // 地址的 getJobContact 必须认得出——识别本身失效的话，上面和下面所有
+    // 「不含特征串」的断言都在空跑。getJobContact 只把联系方式给本单
+    // Worker（#508），用 workerA 的命令层调；接 disputes 与路由 loader
+    // 的组装一致（#426 结案裁剪要读 Dispute 记录）。结果只写布尔结论，
+    // 不打印电话与地址。
+    const disputes = createDisputes({
+      clock: { now: () => new Date() },
+      repo,
+      store: new PostgresDisputeStore(pool),
+      photos: new DiskPhotoStore(".data/photos"),
+    });
+    const contact = await commandsFor(
+      workerA,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    ).getJobContact(job.id);
+    check(
+      "正向对照：containsLeakMarker 认得出本单 Worker getJobContact 里的电话与地址",
+      contact !== undefined && containsLeakMarker(JSON.stringify(contact), requester.phone),
+      contact === undefined
+        ? "workerA 是本单 Worker，getJobContact 应返回联系对象却是 undefined（内容不打印）"
+        : "getJobContact 明明含 requester 电话与特征地址，containsLeakMarker 却没认出"
+          + "（识别失效，泄露检查在空跑；内容不打印）",
+    );
+
+    // 逐路正向对照（PR #916 审查）：containsLeakMarker 是四路 OR，上面
+    // 那条只要街道串命中就过，电话的两路和邮编的边界正则写错也测不出。
+    // 这里各喂一段只含一种特征的合成文本，每路都必须单独认得出；再加两条
+    // 反向对照，确认边界正则不会把 UUID 里的数字误认成邮编 / 电话。
+    const domesticPhone = `0${requester.phone.slice(-9)}`;
+    for (const [label, text, expected] of [
+      ["E.164 电话", `call ${requester.phone} now`, true],
+      ["国内写法电话", `call ${domesticPhone} now`, true],
+      ["特征街道", `at ${LEAK_STREET}`, true],
+      ["特征邮编", `Auckland ${LEAK_POSTCODE}`, true],
+      ["UUID 里的邮编数字（不算）", `id a${LEAK_POSTCODE}b-0000`, false],
+      ["UUID 里的国内写法数字（不算）", `id f${domesticPhone}e`, false],
+    ] as const) {
+      check(
+        `正向对照（逐路）：${label}`,
+        containsLeakMarker(text, requester.phone) === expected,
+        `containsLeakMarker 对「${label}」应为 ${expected}（内容不打印）`,
+      );
+    }
+
+    // 真实 Assignment 的页与 .data（#802）：leakPaths 里的字面量 x 碰不到
+    // 真实单，workerB 与 requester 两个会话都要额外请求这一条。
+    const realAssignmentPaths = [`/worker/assignments/${assignment.id}`];
     await checkWorkerCommandsRedacted("Grab 后", false);
-    await checkRoutesDoNotLeak("Grab 后：全部路由的 HTML 与 .data 都不含特征串", session);
+    await checkRoutesDoNotLeak(
+      "Grab 后：全部路由的 HTML 与 .data 都不含特征串",
+      session,
+      realAssignmentPaths,
+    );
+    await checkRoutesDoNotLeak(
+      "Grab 后（Requester 会话）：全部路由的 HTML 与 .data 都不含特征串",
+      requesterSession,
+      realAssignmentPaths,
+    );
   } finally {
     await pool.end();
   }
