@@ -10,6 +10,9 @@
 // 送货字段（#598）：Category 选 delivery 时条件渲染送达地址四字段、
 // Pickup Reference、尺寸与重量（#597 的 parsePublishForm 已校验），确认
 // 步骤带上 hidden 字段并在摘要里显示；别的 Category 不渲染、不提交。
+// 所需 Credential（#500）：启用中的类型多选（loader 从 credential_types
+// 读，名称按界面语言，ADR 0008），表单层只判字符串与判重，类型存在 /
+// 启用由 Core 扣款前查库拒绝；确认步骤同样带 hidden 字段。
 import { useState } from "react";
 import {
   Form,
@@ -52,6 +55,7 @@ import {
   parsePrice,
   parsePublishForm,
   readPublishFormValues,
+  readRequiredCredentials,
   readRequiredEquipment,
   type DeliveryField,
   type PublishErrorCode,
@@ -86,11 +90,24 @@ export async function loader({ request }: Route.LoaderArgs) {
         ? { ...category.priceGuide }
         : undefined,
     }));
+  // 「所需资质」多选（#500）：和 categories 一样直接拿仓库（不走
+  // commandsFor）。listCredentialTypes 含已停用的（#493：停用只是不再被
+  // 新使用），这里过滤 active；名称按界面语言取 names（类型名存数据库
+  // 不走 i18n 字典，ADR 0008；names 只有 en / zh-CN 两键，zh-TW 回落
+  // zh-CN，先例 operator.credentials）。类型存在 / 启用最终由 Core 在
+  // 扣款前把关，下拉只是界面。
+  const credentialTypes = (await getServerRepository().listCredentialTypes())
+    .filter((type) => type.active)
+    .map((type) => ({
+      id: type.id,
+      name: type.names[lang === "en" ? "en" : "zh-CN"],
+    }));
   return {
     lang,
     paymentsAvailable: isPaymentGatewayAvailable(),
     defaults: { date: nzTomorrow(new Date()), start: "09:00", end: "11:00" },
     categories,
+    credentialTypes,
   };
 }
 
@@ -122,6 +139,7 @@ export async function action({ request }: Route.ActionArgs) {
         errors: parsed.errors,
         values: parsed.values,
         requiredEquipment: parsed.requiredEquipment,
+        requiredCredentials: parsed.requiredCredentials,
       },
       { status: 400 },
     );
@@ -136,7 +154,11 @@ export async function action({ request }: Route.ActionArgs) {
     const values = readPublishFormValues(form);
     if (form.get("intent") === "edit") {
       return data(
-        { edit: values, requiredEquipment: parsed.requiredEquipment },
+        {
+          edit: values,
+          requiredEquipment: parsed.requiredEquipment,
+          requiredCredentials: parsed.requiredCredentials,
+        },
         { status: 200 },
       );
     }
@@ -151,9 +173,10 @@ export async function action({ request }: Route.ActionArgs) {
         review: values,
         outOfArea:
           lookupSuburb(values.addressSuburb, values.addressCity) === undefined,
-        // 勾选值（#383）走单独通道：确认步骤渲染 hidden 字段，否则
+        // 勾选值（#383 / #500）走单独通道：确认步骤渲染 hidden 字段，否则
         // 「仍按此价发布」提交时勾选会丢。
         requiredEquipment: parsed.requiredEquipment,
+        requiredCredentials: parsed.requiredCredentials,
       },
       { status: 200 },
     );
@@ -172,6 +195,9 @@ export async function action({ request }: Route.ActionArgs) {
       // 所需 Equipment（#383）：表单层已过白名单与判重；空数组时 Core
       // 会在 Job 上省略这个键。
       requiredEquipment: parsed.input.requiredEquipment,
+      // 所需 Credential（#500）：表单层已过判「是字符串且不重复」；类型
+      // 存在 / 启用由 Core 扣款前查库拒绝，空数组时 Core 省略这个键。
+      requiredCredentials: parsed.input.requiredCredentials,
       // 送货字段（#598）：表单层已校验过（#597 与 Core 同一组常量，且更
       // 严），只有 delivery 类才有这个键，Core 扣款前再 normalize 一遍。
       delivery: parsed.input.delivery,
@@ -179,8 +205,10 @@ export async function action({ request }: Route.ActionArgs) {
     return redirect(`/requester/jobs/${job.id}`);
   } catch (error) {
     // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
-    // 已停用 / 格式非法）、requiredEquipment 非法（#381）或送货字段
-    // 不合规（#474）拒绝发布：错误落到对应字段、输入原样保留。规则只在
+    // 已停用 / 格式非法）、requiredEquipment 非法（#381）、送货字段
+    // 不合规（#474）或 requiredCredentials 非法（#499：未知 / 已停用 /
+    // 格式不合格 / 超过 8 项）拒绝发布：错误落到对应字段、输入原样保留。
+    // 规则只在
     // Core 一处（都在扣款前），这里只做映射；其他错误照常抛。判定用
     // isPublishJobRejectedError（见该函数注释：测试的模块重置会让
     // instanceof 失效，按 name 兜底）。
@@ -196,6 +224,7 @@ export async function action({ request }: Route.ActionArgs) {
         errors,
         values: readPublishFormValues(form),
         requiredEquipment: readRequiredEquipment(form),
+        requiredCredentials: readRequiredCredentials(form),
       },
       { status: 400 },
     );
@@ -217,7 +246,7 @@ function nzTomorrow(now: Date): string {
  * Core 拒绝的 field 映射到表单字段键（#598）：Core 把取货 / 送达地址整组
  * 各报成一个键（address / dropoffAddress，#474），表单是四列一组——错误
  * 落到地址第一列旁；其余字段名两边一致（start / end / categoryId /
- * requiredEquipment / 送货三字段）。Core 的 field 联合不是
+ * requiredEquipment / requiredCredentials / 送货三字段）。Core 的 field 联合不是
  * PublishErrorField 的子集，映射后才能放进 400 的 errors。
  */
 function coreFieldToFormField(
@@ -234,7 +263,7 @@ function coreFieldToFormField(
 }
 
 export default function RequesterNewJobPage() {
-  const { lang, defaults, paymentsAvailable, categories } =
+  const { lang, defaults, paymentsAvailable, categories, credentialTypes } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
@@ -277,6 +306,15 @@ export default function RequesterNewJobPage() {
           (value): value is string => typeof value === "string",
         )
       : [];
+  // requiredCredentials 多选（#500）走同一条通道，写法同上。
+  const checkedCredentials: string[] =
+    isObjectActionData &&
+    "requiredCredentials" in actionData &&
+    Array.isArray(actionData.requiredCredentials)
+      ? actionData.requiredCredentials.filter(
+          (value): value is string => typeof value === "string",
+        )
+      : [];
   const fieldValue = (
     field: PublishField | DeliveryField,
     fallback = "",
@@ -303,11 +341,6 @@ export default function RequesterNewJobPage() {
     }
     if (field === "categoryId" && code === "required") {
       return t(lang, "category.error.required");
-    }
-    // requiredCredentials 的 credentialInvalid（#499 拆 1/2）：发布表单
-    // 还没有这个字段（#500 加表单与文案），先判掉、不显示文案。
-    if (code === "credentialInvalid") {
-      return undefined;
     }
     return t(lang, `requester.postJob.error.${code}`);
   };
@@ -382,6 +415,7 @@ export default function RequesterNewJobPage() {
           paymentsAvailable={paymentsAvailable}
           review={review}
           requiredEquipment={checkedEquipment}
+          requiredCredentials={checkedCredentials}
           outOfArea={outOfArea}
           categories={categories}
           submitting={submitting}
@@ -719,6 +753,44 @@ export default function RequesterNewJobPage() {
                 </p>
               )}
             </fieldset>
+            {/* 所需 Credential（#500）：启用中的类型列表（loader 已按
+                界面语言取名称），一项都不勾也合法（Core 会在 Job 上省略
+                这个键）；类型存在 / 启用由服务端 Core 把关，下拉只是界面。
+                名称来自数据库（ADR 0008），不从 i18n 字典取。写法对齐
+                上面的 Equipment fieldset。 */}
+            <fieldset className="mt-4">
+              <legend className="block text-sm font-medium">
+                {t(lang, "requester.postJob.field.requiredCredentials")}
+              </legend>
+              <p className="mt-1.5 text-[13px] text-muted-foreground">
+                {t(
+                  lang,
+                  "requester.postJob.field.requiredCredentials.help",
+                )}
+              </p>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:gap-x-6">
+                {credentialTypes.map((type) => (
+                  <label
+                    key={type.id}
+                    className="flex min-h-11 items-center gap-2 text-sm"
+                  >
+                    <input
+                      type="checkbox"
+                      name="requiredCredentials"
+                      value={type.id}
+                      defaultChecked={checkedCredentials.includes(type.id)}
+                      className="size-4 accent-primary"
+                    />
+                    {type.name}
+                  </label>
+                ))}
+              </div>
+              {errorText("requiredCredentials") !== undefined && (
+                <p className="mt-1.5 text-[13px] text-destructive">
+                  {errorText("requiredCredentials")}
+                </p>
+              )}
+            </fieldset>
           </Card>
           <Card>
             <CardTitle>{t(lang, "requester.postJob.section.price")}</CardTitle>
@@ -852,6 +924,7 @@ function ReviewStep({
   paymentsAvailable,
   review,
   requiredEquipment,
+  requiredCredentials,
   outOfArea,
   categories,
   submitting,
@@ -864,6 +937,8 @@ function ReviewStep({
     Partial<Record<DeliveryField, string>>;
   /** 勾选的 Equipment（#383）：渲染成 hidden 字段随「仍按此价发布」提交。 */
   requiredEquipment: string[];
+  /** 勾选的 Credential（#500）：与 requiredEquipment 同一条 hidden 通道。 */
+  requiredCredentials: string[];
   outOfArea: boolean;
   categories: {
     id: string;
@@ -922,6 +997,10 @@ function ReviewStep({
           勾选会丢（review 的 values 通道装的是单值字段）。 */}
       {requiredEquipment.map((id) => (
         <input key={id} type="hidden" name="requiredEquipment" value={id} />
+      ))}
+      {/* 勾选的 Credential（#500）多值同名 hidden：同上，漏了就丢。 */}
+      {requiredCredentials.map((id) => (
+        <input key={id} type="hidden" name="requiredCredentials" value={id} />
       ))}
       <Card>
         <CardTitle>{t(lang, "requester.postJob.review.title")}</CardTitle>
