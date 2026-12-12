@@ -2,11 +2,16 @@ import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import { isPlausibleId } from "./ids";
+import { preconditionOf } from "./marketplace/shared";
+import { isPhotoUpload } from "./photo-limits";
+import { validateClaimDescription } from "./warranty-claim";
+import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import type {
   Assignment,
   Clock,
   Job,
   LocalizedText,
+  PhotoStore,
   Repository,
 } from "./ports";
 
@@ -14,10 +19,11 @@ import type {
  * Dispute 裁决（#22，GLOSSARY「Dispute」）对账本影响的纯函数，以及
  * Dispute 记录的存储端口与内存实现（#423）：裁决分两步、两步都留痕——
  * 先「提交」，涉及资金的裁决由财务「确认」后才写账本（ADR 0006：账本
- * 归财务）。命令接入（commandsFor）与页面在 #424 起，本票只有 core 与
- * 存储。#22 人工决定：Dispute 单独建表不往 assignments 加列；资金类
- * 裁决确认后 Assignment 仍停在 disputed、不写 acceptedAt，结案由
- * resolvedAt 表示；待确认的裁决不能修改或驳回。
+ * 归财务）；Rework 裁决（#548）立即生效、不动钱。命令接入（commandsFor）
+ * 与页面在 #424 起，本票只有 core 与存储。#22 人工决定：Dispute 单独
+ * 建表不往 assignments 加列；资金类裁决确认后 Assignment 仍停在
+ * disputed、不写 acceptedAt，结案由 resolvedAt 表示；待确认的裁决
+ * 不能修改或驳回。
  *
  * 拆分基数 = workerPayableOnAcceptance(Job 价格 + 已批准 Variation)，
  * 不含 Service Fee。已批准 Variation 的补付在批准时记入
@@ -154,7 +160,7 @@ export interface DisputeRecord {
   statement?: LocalizedText;
   /** 说明所附照片的 refs；填写命令在后续票。 */
   photoRefs: string[];
-  /** Rework 指令的下达人与时刻；下达命令在后续票。 */
+  /** Rework 指令的下达人与时刻（#548，#22 决定 2A：立即生效、不动钱）。 */
   reworkOrderedBy?: string;
   reworkOrderedAt?: Date;
   /** 已提交的裁决（#22 人工决定 2A：general 和 finance 都能提交）；未提交时 undefined。 */
@@ -186,6 +192,25 @@ export interface DisputeVerdictConfirmation {
   resolvedAt: Date;
 }
 
+/** Rework 指令的留痕（#548）：立即生效，不写裁决、不动账本。 */
+export interface DisputeReworkOrder {
+  reworkOrderedBy: string;
+  reworkOrderedAt: Date;
+}
+
+/**
+ * recordRaise 的写入字段（#657）：jobId 只在没有记录、需要新建时用
+ *（disputes 表的 job_id NOT NULL，门面从 Assignment 读出后传入——指引
+ * 里的三字段签名少了它，新建分支无从取值，见票上的 decided 评论）；
+ * 已有记录时只补写其余三个字段。
+ */
+export interface DisputeRaiseFields {
+  jobId: string;
+  raisedBy: string;
+  statement: LocalizedText;
+  photoRefs: string[];
+}
+
 /**
  * Dispute 败诉事件（#437，GLOSSARY「Reliability」）：裁决全退 Requester
  * 确认时给 Worker 记一条，扣分权重由 #19 的 Reliability 计算读取。
@@ -214,11 +239,62 @@ export class DisputeStateError extends Error {
 }
 
 /**
+ * Dispute 说明最多能附的照片张数（#657，#427 decided）：0–5 张，比打回 /
+ * 完工证据的 MAX_PHOTOS（10）收紧——Dispute 的说明以文字为主，照片是
+ * 辅证。恶意输入一次传一大串照片会全部真实上传、占用存储，超限直接抛。
+ */
+export const MAX_DISPUTE_PHOTOS = 5;
+
+/**
+ * 校验 Worker 发起 Dispute 的输入（外部输入，#657）：`{ statement, photos? }`。
+ * `statement` 复用 Warranty Claim 描述的规则（validateClaimDescription：
+ * #427 decided）；`photos` 缺省为 []，必须是数组、不超过
+ * MAX_DISPUTE_PHOTOS 张，且每个元素在任何 put 之前先检查形状（对齐
+ * PhotoUpload：Uint8Array、string，或 data 是 Uint8Array 的对象——元素
+ * 形状不对会让 photos.put 中途失败，前几张已上传、留下没有记录引用的
+ * 孤儿照片）。失败抛普通 Error（与 validateRejection 一致），调用方在
+ * 抛错前不得产生任何副作用（不上传照片、不推进 Assignment、不写记录）。
+ * 反斜杠、`//` 开头、全角近形字符是合法正文，照原文保存、渲染时转义。
+ */
+export function validateDisputeRaiseInput(input: unknown): {
+  statement: LocalizedText;
+  photos: PhotoUpload[];
+} {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new Error("dispute raise input must be an object");
+  }
+  const { statement, photos } = input as {
+    statement?: unknown;
+    photos?: unknown;
+  };
+  const parsedStatement = validateClaimDescription(statement);
+  return { statement: parsedStatement, photos: parseDisputePhotos(photos) };
+}
+
+function parseDisputePhotos(photos: unknown): PhotoUpload[] {
+  if (photos === undefined) {
+    return [];
+  }
+  if (!Array.isArray(photos)) {
+    throw new Error("dispute photos must be an array");
+  }
+  if (photos.length > MAX_DISPUTE_PHOTOS) {
+    throw new Error(
+      `dispute photos must not exceed ${MAX_DISPUTE_PHOTOS} photos`,
+    );
+  }
+  if (!photos.every(isPhotoUpload)) {
+    throw new Error("dispute photos must contain only photo payloads");
+  }
+  return photos;
+}
+
+/**
  * Dispute 记录存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。
- * 两个条件更新只比「裁决提交 / 确认」的单向状态位：verdict_kind 一旦
- * 写入不再清空、confirmed_at 一旦写入不再清空，同一状态不会出现两次，
- * 只比状态值就足以防并发覆盖（同 WarrantyClaimUpdate 的理由，不需要
- * Assignment 那样的辅助计数）。
+ * 三个条件更新只比「Rework 指令 / 裁决提交 / 确认」的单向状态位：
+ * rework_ordered_at、verdict_kind、confirmed_at 一旦写入不再清空，
+ * 同一状态不会出现两次，只比状态值就足以防并发覆盖（同
+ * WarrantyClaimUpdate 的理由，不需要 Assignment 那样的辅助计数）。
  */
 export interface DisputeStore {
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
@@ -227,12 +303,34 @@ export interface DisputeStore {
   /** 全部记录，按插入顺序返回。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * Worker 发起 Dispute 时补写说明与照片（#657）：没有记录就新建
+   *（fields.jobId 只在这时用），有就补写 raisedBy、statement、
+   * photoRefs，返回写后的记录。不做条件更新——命令层先经
+   * marketplace.raiseDispute 把 Assignment 推进 disputed（每个
+   * Assignment 至多一次），写入只会到达一次；id 形状不合法（含 NUL）
+   * 抛 DisputeStateError，不碰存储。
+   */
+  recordRaise(
+    assignmentId: string,
+    fields: DisputeRaiseFields,
+  ): Promise<DisputeRecord>;
+  /**
    * 提交裁决：只有该 Assignment 的记录 verdict_kind 还是空时才写入
    * submission 并返回新值；已提交过（终局）或记录不存在时返回 undefined。
    */
   submitVerdict(
     assignmentId: string,
     submission: DisputeVerdictSubmission,
+  ): Promise<DisputeRecord | undefined>;
+  /**
+   * 下 Rework 指令（#548）：只有该 Assignment 的记录 rework_ordered_at
+   * 还是空**且**没提交过任何裁决（verdict_kind 为空）时才写入留痕并
+   * 返回新值；已有 Rework（同一个 Dispute 只能一次）、已提交裁决或
+   * 记录不存在时返回 undefined，什么都不写。
+   */
+  orderRework(
+    assignmentId: string,
+    order: DisputeReworkOrder,
   ): Promise<DisputeRecord | undefined>;
   /**
    * 财务确认 + 追加分录是一个原子操作：只有记录已提交
@@ -295,6 +393,31 @@ export class InMemoryDisputeStore implements DisputeStore {
     return this.records.map(copyDisputeRecord);
   }
 
+  async recordRaise(
+    assignmentId: string,
+    fields: DisputeRaiseFields,
+  ): Promise<DisputeRecord> {
+    if (!isPlausibleId(assignmentId)) {
+      throw new DisputeStateError(assignmentId, "assignment id is not plausible");
+    }
+    const found = this.find(assignmentId);
+    if (found === undefined) {
+      const saved = copyDisputeRecord({
+        assignmentId,
+        jobId: fields.jobId,
+        raisedBy: fields.raisedBy,
+        statement: { ...fields.statement },
+        photoRefs: [...fields.photoRefs],
+      });
+      this.records.push(saved);
+      return copyDisputeRecord(saved);
+    }
+    found.raisedBy = fields.raisedBy;
+    found.statement = { ...fields.statement };
+    found.photoRefs = [...fields.photoRefs];
+    return copyDisputeRecord(found);
+  }
+
   async submitVerdict(
     assignmentId: string,
     submission: DisputeVerdictSubmission,
@@ -309,6 +432,23 @@ export class InMemoryDisputeStore implements DisputeStore {
     }
     found.submittedBy = submission.submittedBy;
     found.submittedAt = new Date(submission.submittedAt);
+    return copyDisputeRecord(found);
+  }
+
+  async orderRework(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<DisputeRecord | undefined> {
+    const found = this.find(assignmentId);
+    if (
+      found === undefined ||
+      found.reworkOrderedAt !== undefined ||
+      found.verdictKind !== undefined
+    ) {
+      return undefined;
+    }
+    found.reworkOrderedBy = order.reworkOrderedBy;
+    found.reworkOrderedAt = new Date(order.reworkOrderedAt);
     return copyDisputeRecord(found);
   }
 
@@ -397,9 +537,11 @@ function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
 
 export interface DisputesDeps {
   clock: Clock;
-  /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）。 */
-  repo: Pick<Repository, "getAssignment" | "getJob">;
+  /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）；Rework 要转移 Assignment。 */
+  repo: Pick<Repository, "getAssignment" | "getJob" | "transitionAssignment">;
   store: DisputeStore;
+  /** 说明所附照片的上传（#657）：与 marketplace 共用同一个照片存储。 */
+  photos: PhotoStore;
 }
 
 /**
@@ -410,14 +552,33 @@ export interface DisputesDeps {
 export interface Disputes {
   /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
-  /** 没有记录就惰性新建（说明 / 照片 / Rework 指令的填写命令在后续票）。 */
+  /** 没有记录就惰性新建（说明 / 照片的填写命令在后续票）。 */
   ensure(assignmentId: string): Promise<DisputeRecord>;
+  /**
+   * Worker 发起 Dispute 时补写说明与照片（#657）：逐张上传照片（contentType
+   * 白名单在 putPhoto）得到 refs，再把 raisedBy、statement、photoRefs 写进
+   * Dispute 记录（没有就新建）。输入校验与 Assignment 的推进都在命令层
+   * （commandsFor 的 raiseDispute）先完成；照片上传或写记录失败时 Assignment
+   * 已是 disputed 但记录里没有说明——已接受的降级（#427 decided），不在
+   * core 补救（两步之间没有跨表事务）。
+   */
+  recordRaise(
+    workerId: string,
+    assignmentId: string,
+    parsed: { statement: LocalizedText; photos: PhotoUpload[] },
+  ): Promise<DisputeRecord>;
   /** Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。 */
   submitMoneyVerdict(
     operatorId: string,
     assignmentId: string,
     verdict: { kind: MoneyVerdictKind; workerBps?: unknown },
   ): Promise<DisputeRecord>;
+  /**
+   * Operator 下 Rework 裁决（#548，#22 决定 2A）：立即生效——Assignment
+   * 从 disputed 退回 rejected（保留 disputedAt，不加打回条目），不动账本
+   * （ADR 0004：资金留在 SECURED）。同一个 Dispute 只能 Rework 一次。
+   */
+  orderRework(operatorId: string, assignmentId: string): Promise<DisputeRecord>;
   /**
    * 财务确认已提交的资金类裁决：以 clock.now() 为 at 算出
    * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
@@ -431,7 +592,7 @@ export interface Disputes {
 }
 
 export function createDisputes(deps: DisputesDeps): Disputes {
-  const { clock, repo, store } = deps;
+  const { clock, repo, store, photos } = deps;
 
   // 提成局部函数：submitMoneyVerdict 直接调用，不依赖 this（门面方法被解构后照样可用）
   async function ensure(assignmentId: string): Promise<DisputeRecord> {
@@ -468,6 +629,39 @@ export function createDisputes(deps: DisputesDeps): Disputes {
 
     ensure,
 
+    async recordRaise(workerId, assignmentId, parsed) {
+      // 先读 Assignment（新建记录要 jobId），再上传照片、最后写记录：
+      // 每一步失败时最多多出几张没有记录引用的照片，不会出现记录里引用
+      // 了不存在照片的半个状态（#427 decided 的失败降级顺序）。
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      // 门面自检（#787 审查）：只有本单 Worker、且单子已进 disputed 才能写
+      // 发起记录。现在命令层先调 marketplace.raiseDispute 已经挡住，这里再
+      // 挡一次，防止以后调换顺序或有别的调用方直接调门面时，别人能往他人
+      // 的 Dispute 记录写说明、上传照片。放在上传照片之前。
+      if (assignment.workerId !== workerId) {
+        throw new DisputeStateError(assignmentId, "not the assigned worker");
+      }
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
+      const photoRefs: string[] = [];
+      for (const photo of parsed.photos) {
+        photoRefs.push(await putPhoto(photos, photo));
+      }
+      return store.recordRaise(assignmentId, {
+        jobId: assignment.jobId,
+        raisedBy: workerId,
+        statement: parsed.statement,
+        photoRefs,
+      });
+    },
+
     async submitMoneyVerdict(operatorId, assignmentId, verdict) {
       // 校验全部完成（纯函数）后才碰存储：被挡下时不留任何写入
       const workerBps =
@@ -499,12 +693,55 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       return next;
     },
 
+    async orderRework(operatorId, assignmentId) {
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
+      await ensure(assignmentId);
+      const next = await store.orderRework(assignmentId, {
+        reworkOrderedBy: operatorId,
+        reworkOrderedAt: clock.now(),
+      });
+      if (next === undefined) {
+        // 已下过 Rework（同一个 Dispute 只能一次）或已提交裁决，含并发
+        throw new DisputeStateError(
+          assignmentId,
+          "a rework order or verdict has already been recorded",
+        );
+      }
+      // 写留痕和转移 Assignment 不是同一个事务：先条件写留痕（并发下
+      // 只有一次成功），再转移。转移返回 undefined（并发下 Assignment
+      // 已被推进）时留痕已落下、Assignment 仍停在 disputed——已知缺口，
+      // 抛错交由上层处理，不在本票补救。
+      const moved = await repo.transitionAssignment(
+        // 立即退回返工：保留 disputedAt（#547：Rework 后不能再发起第二次
+        // Dispute），不加打回条目、不写 verdictKind / resolvedAt
+        { ...assignment, status: "rejected" },
+        preconditionOf("disputed", assignment),
+      );
+      if (moved === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "assignment is no longer disputed",
+        );
+      }
+      return next;
+    },
+
     async confirmVerdict(financeOperatorId, assignmentId) {
       const record = await store.get(assignmentId);
       if (record === undefined) {
         throw new DisputeStateError(assignmentId, "no dispute record");
       }
-      // 本票只有资金类裁决走确认；Rework 裁决的提交与结案在后续票
+      // 只有资金类裁决走确认（两步、留确认痕）；Rework 在 orderRework
+      // 立即生效、不写 verdictKind 也不结案，没有可确认的东西
       if (record.verdictKind === undefined || record.verdictKind === "rework") {
         throw new DisputeStateError(
           assignmentId,

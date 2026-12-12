@@ -76,3 +76,47 @@ describe("迁移白名单只放行 0030 的那一句 DROP CONSTRAINT（#629 决�
     ).toBeGreaterThan(0);
   });
 });
+
+describe("迁移白名单只放行 0031 的那一句 DROP INDEX（#653，PR #780 决定 A）", () => {
+  const whitelistedSql = [
+    'CREATE INDEX "notifications_user_id_seq_idx" ON "notifications" USING btree ("user_id","seq");--> statement-breakpoint',
+    'DROP INDEX "notifications_user_id_idx";',
+  ].join("\n");
+
+  it("白名单句子在 0031_ 文件里放行（先建复合索引后删旧索引）", () => {
+    expect(forbiddenIn("0031_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同一句换一个文件名就失败（含 0030_，两条白名单不串用）", () => {
+    for (const file of ["0032_next_one.sql", "0030_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.join("；")).toContain("DROP");
+    }
+  });
+
+  it("换一个索引名、改大小写、加 IF EXISTS 或 CASCADE 都失败", () => {
+    for (const sql of [
+      whitelistedSql.replace('"notifications_user_id_idx"', '"jobs_pkey"'),
+      whitelistedSql.replace("DROP INDEX", "DROP INDEX IF EXISTS"),
+      // 大小写不同也不放行：白名单整句精确相等
+      whitelistedSql.replace("DROP INDEX", "drop index"),
+      whitelistedSql.replace('"notifications_user_id_idx";', '"notifications_user_id_idx" CASCADE;'),
+    ]) {
+      expect(forbiddenIn("0031_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一条 DROP TABLE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nDROP TABLE "notifications";`;
+    expect(forbiddenIn("0031_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0031 迁移确实依赖白名单，且先建复合索引后删旧索引", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0031_"));
+    expect(files, "drizzle/ 下应有且只有一个 0031_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(forbiddenIn("0099_not_whitelisted.sql", sql).length).toBeGreaterThan(0);
+    expect(sql.indexOf("CREATE INDEX")).toBeLessThan(sql.indexOf("DROP INDEX"));
+  });
+});

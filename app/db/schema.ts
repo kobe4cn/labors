@@ -601,7 +601,9 @@ export const notifications = pgTable(
     /** 标记已读的时间；NULL 表示未读。 */
     readAt: timestamp("read_at", { withTimezone: true, mode: "date" }),
   },
-  (table) => [index("notifications_user_id_idx").on(table.userId)],
+  // 查询都带 user_id 并按 seq 排序（listFor 分页游标也是 user_id + seq，
+  // #653）：复合索引让「本人的通知按 seq 倒序」不用额外排序。
+  (table) => [index("notifications_user_id_seq_idx").on(table.userId, table.seq)],
 );
 
 /**

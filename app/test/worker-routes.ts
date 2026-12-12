@@ -79,13 +79,15 @@ export async function workerRouteMarketplaceModule() {
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
     // #426 起 Worker 详情路由的 commandsFor 传 disputes（地址按 Dispute
     // 结案裁剪）；与生产同构：单例、与 marketplace 共享 clock、repo 和
-    // Dispute store（#587）。
+    // Dispute store（#587）。#657 起 recordRaise 上传说明照片，mock 里
+    // 与 marketplace 的照片一样按调用新建内存仓库（还没有路由走到它）。
     getServerDisputes: () => {
       const repo = (workerRouteState.repo ??= new InMemoryRepository());
       return (workerRouteState.disputes ??= createDisputes({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
         store: (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
+        photos: new InMemoryPhotoStore(),
       }));
     },
   };

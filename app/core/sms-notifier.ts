@@ -60,8 +60,18 @@ export class SmsNotifier implements Notifier {
     }
   }
 
-  async listFor(userId: string): Promise<Notification[]> {
-    return this.deps.inner.listFor(userId);
+  async listFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<Notification[]> {
+    return this.deps.inner.listFor(userId, page);
+  }
+
+  async findFor(
+    userId: string,
+    id: string,
+  ): Promise<Notification | undefined> {
+    return this.deps.inner.findFor(userId, id);
   }
 
   async unreadCount(userId: string): Promise<number> {

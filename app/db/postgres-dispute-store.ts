@@ -6,7 +6,10 @@ import type { NewLedgerEntry } from "../core/ledger";
 import {
   DisputeAlreadyExistsError,
   type DisputeLossEvent,
+  type DisputeRaiseFields,
   type DisputeRecord,
+  type DisputeReworkOrder,
+  DisputeStateError,
   type DisputeStore,
   type DisputeVerdictConfirmation,
   type DisputeVerdictSubmission,
@@ -106,6 +109,38 @@ export class PostgresDisputeStore implements DisputeStore {
     return rows.map(recordFromRow);
   }
 
+  async recordRaise(
+    assignmentId: string,
+    fields: DisputeRaiseFields,
+  ): Promise<DisputeRecord> {
+    if (!isPlausibleId(assignmentId)) {
+      // 含 NUL 的 id 会让 PG 抛 500，先挡成业务错误（不碰数据库）
+      throw new DisputeStateError(assignmentId, "assignment id is not plausible");
+    }
+    // upsert（#657）：insert … on conflict (assignment_id) do update 写法同
+    // create。正常路径命令层刚把 Assignment 推进 disputed、记录还不存在
+    //（走 insert）；并发或记录已由 ensure 惰性建出时补写三个字段。
+    const rows = await this.db
+      .insert(schema.disputes)
+      .values({
+        assignmentId,
+        jobId: fields.jobId,
+        raisedBy: fields.raisedBy,
+        statement: fields.statement,
+        photoRefs: [...fields.photoRefs],
+      })
+      .onConflictDoUpdate({
+        target: schema.disputes.assignmentId,
+        set: {
+          raisedBy: fields.raisedBy,
+          statement: fields.statement,
+          photoRefs: [...fields.photoRefs],
+        },
+      })
+      .returning();
+    return recordFromRow(rows[0]!);
+  }
+
   async submitVerdict(
     assignmentId: string,
     submission: DisputeVerdictSubmission,
@@ -123,6 +158,31 @@ export class PostgresDisputeStore implements DisputeStore {
       .where(
         and(
           eq(schema.disputes.assignmentId, assignmentId),
+          isNull(schema.disputes.verdictKind),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async orderRework(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<DisputeRecord | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    // 前置：还没下过 Rework（rework_ordered_at 为空，同一个 Dispute 只能
+    // 一次）且没提交过任何裁决（verdict_kind 为空）。并发下第二个
+    // UPDATE 被行锁挡住，放行后重新判前置条件得 0 行，返回 undefined
+    const rows = await this.db
+      .update(schema.disputes)
+      .set({
+        reworkOrderedBy: order.reworkOrderedBy,
+        reworkOrderedAt: order.reworkOrderedAt,
+      })
+      .where(
+        and(
+          eq(schema.disputes.assignmentId, assignmentId),
+          isNull(schema.disputes.reworkOrderedAt),
           isNull(schema.disputes.verdictKind),
         ),
       )

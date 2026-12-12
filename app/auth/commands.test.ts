@@ -42,16 +42,17 @@ import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
-function setup() {
+function setup(opts?: { sharePhotos?: boolean }) {
   const repo = new InMemoryRepository();
   const clock = new FakeClock(NOW);
   const payments = new FakePaymentGateway();
+  const photos = new InMemoryPhotoStore();
   const marketplace = createMarketplace({
     clock,
     repo,
     payments,
     notifier: new FakeNotifier(),
-    photos: new InMemoryPhotoStore(),
+    photos,
     sms: new FakeSmsSender(),
   });
   // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
@@ -68,12 +69,18 @@ function setup() {
   // #424：第五个参数（Disputes）同样按用例决定传不传；confirm 要写
   // 账本，store 同样传 repo（不传时 confirm 会抛错）。#426 起用例还要
   // 直接 store.create 造进行中的记录（Rework / escalate 的命令在后续票），
-  // 把 store 暴露出来。
+  // 把 store 暴露出来。#657 起 recordRaise 上传说明照片：默认与
+  // marketplace 各用一个照片仓库（Dispute 照片的 ref 从 photo-1 起数），
+  // sharePhotos 时共用同一个（断言照片 refs 的用例）。
   const disputeStore = new InMemoryDisputeStore(repo);
+  const disputePhotos = opts?.sharePhotos
+    ? photos
+    : new InMemoryPhotoStore();
   const disputes = createDisputes({
     clock,
     repo,
     store: disputeStore,
+    photos: disputePhotos,
   });
   // #105：第六个参数（Chat）同样按用例决定传不传；store 暴露出来供
   // 断言「校验失败 / 403 不写库」。
@@ -89,6 +96,8 @@ function setup() {
     clock,
     marketplace,
     payments,
+    photos,
+    disputePhotos,
     organizations,
     warrantyStore,
     warrantyClaims,
@@ -204,6 +213,41 @@ async function acceptedAssignment(marketplace: Marketplace) {
     note: { text: "Fridge moved.", lang: "en" },
   });
   return marketplace.accept("requester-1", assignment.id);
+}
+
+/** worker-1 的单走真实命令推进到第一次打回（#657 raiseDispute 用 input
+ * 用例的公共起点）：disputes 传入时 Worker 命令接了第五个参数。 */
+async function rejectedForDisputeRaise(
+  repo: InMemoryRepository,
+  marketplace: Marketplace,
+  disputes?: Disputes,
+): Promise<{ worker: Commands; assignmentId: string }> {
+  await saveWorkerProfileFixture(repo, "worker-1");
+  const requester = commandsFor(USERS.requester, marketplace);
+  const worker = commandsFor(
+    USERS.worker,
+    marketplace,
+    undefined,
+    undefined,
+    disputes,
+  );
+  const job = await requester.publishJob({
+    ...publishInput(),
+    address: ADDRESS,
+  });
+  const assignment = await worker.grab(job.id);
+  await worker.checkIn(assignment.id, {
+    beforePhotos: ["before-photo-bytes"],
+  });
+  await worker.submitCompletionEvidence(assignment.id, {
+    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    note: { text: "Fridge moved.", lang: "en" },
+  });
+  const rejected = await requester.reject(assignment.id, {
+    reason: { text: "Fridge door is scratched.", lang: "en" },
+    photos: ["rejection-photo-bytes"],
+  });
+  return { worker, assignmentId: rejected.id };
 }
 
 // 角色 × 命令矩阵：每个命令列出不得调用的角色，逐格断言 403。
@@ -402,6 +446,11 @@ const FORBIDDEN_CELLS: Array<{
     command: "submitDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
+  },
+  {
+    command: "orderDisputeRework",
+    roles: ["requester", "worker"],
+    call: (c) => c.orderDisputeRework("assignment-1"),
   },
   {
     command: "confirmDisputeVerdict",
@@ -615,6 +664,174 @@ describe("命令门面的角色收口", () => {
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "rejected",
     );
+  });
+
+  it("raiseDispute 带 input：说明与照片写进 Dispute 记录，照片 refs 能从照片仓库读到（#657 验收标准 1）", async () => {
+    const { repo, marketplace, disputes, disputeStore, photos } = setup({
+      sharePhotos: true,
+    });
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+
+    const disputed = await worker.raiseDispute(assignmentId, {
+      statement: { text: "Scratch was there before I moved it.", lang: "en" },
+      photos: ["dispute-photo-bytes"],
+    });
+
+    expect(disputed.status).toBe("disputed");
+    const record = await disputeStore.get(assignmentId);
+    expect(record?.raisedBy).toBe("worker-1");
+    expect(record?.statement).toEqual({
+      text: "Scratch was there before I moved it.",
+      lang: "en",
+    });
+    // 照片真实落在照片仓库：ref 能读回上传的字节（与 marketplace 共用
+    // 同一个仓库，ref 续着 marketplace 的计数）
+    const ref = record?.photoRefs[0];
+    const stored = ref === undefined ? undefined : await photos.get(ref);
+    expect(stored && new TextDecoder().decode(stored.data)).toBe(
+      "dispute-photo-bytes",
+    );
+  });
+
+  it("raiseDispute 带 input：别的 Worker 发起、或已 disputed 后再次发起都抛错，不写记录、不上传照片（#787 审查）", async () => {
+    const { repo, marketplace, disputes, disputeStore, disputePhotos } =
+      setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const input = {
+      statement: { text: "Scratch was there before.", lang: "en" },
+      photos: ["dispute-photo-bytes"],
+    };
+
+    const other = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await expect(other.raiseDispute(assignmentId, input)).rejects.toThrow();
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "rejected",
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
+    expect(disputePhotos.puts).toEqual([]);
+
+    // 本人先不带 input 发起，再带 input 重复发起：第二次被挡，记录与照片都没有
+    await worker.raiseDispute(assignmentId);
+    await expect(worker.raiseDispute(assignmentId, input)).rejects.toThrow();
+    expect(await disputeStore.listAll()).toEqual([]);
+    expect(disputePhotos.puts).toEqual([]);
+  });
+
+  it("raiseDispute 带 input 但 Disputes 没接进门面时 403，不带 input 的旧调用照常（#657 验收标准 1）", async () => {
+    const { repo, marketplace } = setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+    );
+    await expectForbidden("带 input、未接 disputes", () =>
+      worker.raiseDispute(assignmentId, {
+        statement: { text: "Scratch was there.", lang: "en" },
+      }),
+    );
+    // 403 不产生副作用：单子仍在 rejected，之后不带 input 照常发起
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "rejected",
+    );
+    const disputed = await worker.raiseDispute(assignmentId);
+    expect(disputed.status).toBe("disputed");
+  });
+
+  it("raiseDispute 带不合法 input：校验先于推进——Assignment 仍 rejected、无 Dispute 记录、照片仓库无写入（#657 验收标准 2）", async () => {
+    const { repo, marketplace, disputes, disputeStore, disputePhotos } =
+      setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+
+    // 说明带控制字符、照片超 5 张各挡一次（恶意输入类别的代表，完整
+    // 类别在 app/core/dispute.test.ts 的 validateDisputeRaiseInput）
+    await expect(
+      worker.raiseDispute(assignmentId, {
+        statement: { text: "scratch\twas there", lang: "en" },
+      }),
+    ).rejects.toThrow(/control characters/);
+    await expect(
+      worker.raiseDispute(assignmentId, {
+        statement: { text: "ok", lang: "en" },
+        photos: ["1", "2", "3", "4", "5", "6"],
+      }),
+    ).rejects.toThrow(/must not exceed 5/);
+
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "rejected",
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
+    expect(disputePhotos.puts).toEqual([]);
+  });
+
+  it("raiseDispute 不带 input：单子进 disputed 但不写 Dispute 记录（#657 验收标准 1）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+
+    const disputed = await worker.raiseDispute(assignmentId);
+
+    expect(disputed.status).toBe("disputed");
+    expect(await disputeStore.get(assignmentId)).toBeUndefined();
+  });
+
+  it("48 小时自动 Dispute 进 disputed 后没有 Dispute 记录（说明只随 Worker 主动发起写入，#657 验收标准 1）", async () => {
+    const { repo, marketplace, clock, disputeStore } = setup();
+    const { assignmentId } = await rejectedForDisputeRaise(repo, marketplace);
+
+    clock.advance(48 * 3600_000 + 60_000);
+    const operator = commandsFor(USERS.operator, marketplace);
+    await operator.advanceToNow();
+
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "disputed",
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
+  });
+
+  it("Requester 第二次打回进入 disputed 后没有 Dispute 记录（Requester 的说明沿用打回理由与照片，#657 验收标准 1）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    // Worker 返工：从 rejected 重交完工证据，Requester 再次打回
+    await worker.submitCompletionEvidence(assignmentId, {
+      photos: ["after-photo-bytes-rework-1", "after-photo-bytes-rework-2"],
+      note: { text: "Fridge moved again.", lang: "en" },
+    });
+    const secondRejected = await requester.reject(assignmentId, {
+      reason: { text: "Still scratched.", lang: "en" },
+      photos: ["second-rejection-photo-bytes"],
+    });
+
+    expect(secondRejected.status).toBe("disputed");
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "disputed",
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
   });
 
   it("proposeVariation：Worker 在 checkedIn 的自己单上能提出，追加一条 pending Variation（#399）", async () => {
@@ -2228,11 +2445,17 @@ describe("Dispute 裁决命令（#424）", () => {
   /**
    * 把一个 Job 推到 disputed（裁决命令的前置状态）：写法照
    * app/core/dispute.test.ts 的 disputedCtx，直接走底层 marketplace。
+   * 同一测试里要推两单时传错开的时间窗（rejected 仍算进行中，同一
+   * Worker 抢重叠时间窗会被 claimJob 拒）。
    */
-  async function disputedAssignmentId(marketplace: Marketplace) {
+  async function disputedAssignmentId(
+    marketplace: Marketplace,
+    timeWindow = validTimeWindow(),
+  ) {
     const job = await marketplace.publishJob({
       requesterId: "requester-1",
       ...publishInput(),
+      timeWindow,
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", grabbed.id, {
@@ -2276,6 +2499,81 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(submitted.resolvedAt).toBeUndefined();
     // 提交不动钱：确认时才写账本（#22 决定 2A）
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("general 与 finance Operator 都能下 Rework（#548，#22 决定 2A）：立即退回返工、不动钱", async () => {
+    const { repo, marketplace, disputes } = setup();
+    // 第二单时间窗错开一天，避开 worker-1 的进行中重叠检查
+    //（rejected 仍算进行中）
+    const operators = [
+      [
+        "general",
+        { ...USERS.operator, operatorPermission: "general" as const },
+        await disputedAssignmentId(marketplace),
+      ],
+      [
+        "finance",
+        { ...USERS.operator, operatorPermission: "finance" as const },
+        await disputedAssignmentId(marketplace, {
+          start: new Date("2026-12-10T08:00:00.000Z"),
+          end: new Date("2026-12-10T12:00:00.000Z"),
+        }),
+      ],
+    ] as const;
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    for (const [label, operator, assignmentId] of operators) {
+      const disputed = await repo.getAssignment(assignmentId);
+      const commands = commandsFor(
+        operator,
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+
+      const ordered = await commands.orderDisputeRework(assignmentId);
+
+      // 留痕：只有 Rework 两件套，裁决与结案都为空
+      expect(ordered, `${label} Operator 下 Rework`).toMatchObject({
+        assignmentId,
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: NOW,
+      });
+      expect(ordered.verdictKind).toBeUndefined();
+      expect(ordered.resolvedAt).toBeUndefined();
+      // 立即生效：disputed → rejected，disputedAt 保留（#547：Rework 后
+      // 不能再发起第二次 Dispute）
+      const stored = await repo.getAssignment(assignmentId);
+      expect(stored?.status, label).toBe("rejected");
+      expect(stored?.disputedAt, label).toEqual(disputed?.disputedAt);
+    }
+    // 不动钱：两单 Rework 后账本条数不变
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("submitDisputeVerdict 的 kind: rework 转调同一段 Rework 逻辑（#548）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+
+    const ordered = await financeOperator.submitDisputeVerdict(assignmentId, {
+      kind: "rework",
+    });
+
+    expect(ordered).toMatchObject({
+      assignmentId,
+      reworkOrderedBy: "operator-1",
+      reworkOrderedAt: NOW,
+    });
+    expect(ordered.verdictKind).toBeUndefined();
+    expect((await repo.getAssignment(assignmentId))?.status).toBe("rejected");
   });
 
   it("confirmDisputeVerdict 只有财务能调：general、未设权限与脏权限一律 403，账本不变（ADR 0006）", async () => {
@@ -2325,7 +2623,7 @@ describe("Dispute 裁决命令（#424）", () => {
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
-  it("未接 disputes 的四参 commandsFor，两个裁决命令对任何角色一律 403", async () => {
+  it("未接 disputes 的四参 commandsFor，三个裁决命令对任何角色一律 403", async () => {
     const { marketplace, warrantyClaims } = setup();
     const callers = [
       ["worker", USERS.worker],
@@ -2347,6 +2645,9 @@ describe("Dispute 裁决命令（#424）", () => {
       );
       await expectForbidden(`${label} 调 submitDisputeVerdict`, () =>
         commands.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
+      );
+      await expectForbidden(`${label} 调 orderDisputeRework`, () =>
+        commands.orderDisputeRework("assignment-1"),
       );
       await expectForbidden(`${label} 调 confirmDisputeVerdict`, () =>
         commands.confirmDisputeVerdict("assignment-1"),
@@ -2387,7 +2688,7 @@ describe("Dispute 裁决命令（#424）", () => {
     });
   });
 
-  it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：rework 不走资金裁决、未知值与非对象输入都挡下", async () => {
+  it("kind 非法时提交抛 DisputeVerdictError 且不留任何写入：未知值与非对象输入都挡下", async () => {
     const { marketplace, disputes } = setup();
     const assignmentId = await disputedAssignmentId(marketplace);
     const generalOperator = commandsFor(
@@ -2397,13 +2698,7 @@ describe("Dispute 裁决命令（#424）", () => {
       undefined,
       disputes,
     );
-    const badInputs = [
-      { kind: "rework" },
-      { kind: "bogus" },
-      "payWorker",
-      null,
-      42,
-    ];
+    const badInputs = [{ kind: "bogus" }, "payWorker", null, 42];
 
     for (const input of badInputs) {
       await expect(
@@ -3018,6 +3313,37 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       average: 5,
       count: 1,
     });
+  });
+
+  it("以 Organization 名义取消已被 Grab 的 Job（#632）：Member B 带 onBehalfOf 能取消，Job 转 cancelled、Assignment 转 withdrawn、Job 价格退给 Organization；个人身份被拒", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await marketplace.grab("worker-1", job.id);
+
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester（orgId），
+    // Core 拒绝（抛普通 Error，同批准 / 拒绝 Variation）
+    await expect(b.cancelJob(job.id)).rejects.toThrow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+
+    const cancelled = await b.cancelJob(job.id, { onBehalfOf: org.id });
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    // Grab 后 Check-in 前取消：只有一笔 Refund，退给 Organization
+    //（Job 的 requesterId 就是 orgId），Service Fee 不退
+    const refunds = (await repo.listLedgerEntries()).filter((e) =>
+      e.memo.startsWith("Refund"),
+    );
+    expect(refunds).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: `REQUESTER:${org.id}`,
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
   });
 
   it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {

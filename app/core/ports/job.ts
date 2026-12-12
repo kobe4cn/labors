@@ -9,10 +9,12 @@ import type { LocalizedText, TimeWindow } from "./common";
 /**
  * Job 的状态流转：open（发布后等 Grab）→ grabbed（某 Worker Grab 后）；
  * open → cancelled（Grab 前 Requester 取消，#389）；
- * open → expired（Time Window 开始仍无人 Grab，#391）。
+ * open → expired（Time Window 开始仍无人 Grab，#391）；
+ * grabbed → cancelled（Grab 后 Requester 取消，#19：Assignment 转
+ * withdrawn，区别于 #629 的放弃不回 open）。
  * pendingPayment（#580，Job 已落库、在等支付结果）与 paymentFailed（#580，
  * 支付失败、Job 不发布）都在 open 之前，转移方法由后续子票另加。
- * grabbed 之后 Job 状态不再变，履约推进看 Assignment。
+ * grabbed 之后 Job 状态只出不进，履约推进看 Assignment。
  */
 export type JobStatus =
   | "open"

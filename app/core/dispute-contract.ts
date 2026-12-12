@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { DisputeRecord, DisputeStore } from "./dispute";
-import { DisputeAlreadyExistsError } from "./dispute";
+import { DisputeAlreadyExistsError, DisputeStateError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 
 /**
@@ -112,6 +112,53 @@ export function disputeStoreContract(
       ]);
     });
 
+    it("recordRaise：没有记录时新建，写入 raisedBy、statement、photoRefs（#657 验收标准 1）", async () => {
+      const next = await store.recordRaise("assignment-2", {
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: ["photo-1", "photo-2"],
+      });
+      expect(next).toEqual({
+        assignmentId: "assignment-2",
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: ["photo-1", "photo-2"],
+      });
+      expect(await store.get("assignment-2")).toEqual(next);
+    });
+
+    it("recordRaise：已有空记录时补写三个字段，其余字段不动（#657 验收标准 1）", async () => {
+      const created = await store.create(newRecord("assignment-1"));
+      const next = await store.recordRaise("assignment-1", {
+        // 故意传一个和已有记录不同的 jobId：已有记录时不能被覆盖（#787 审查）
+        jobId: "job-other",
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-1"],
+      });
+      expect(next).toEqual({
+        ...created,
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-1"],
+      });
+      expect(await store.get("assignment-1")).toEqual(next);
+    });
+
+    it("recordRaise：非法形状的 assignmentId（含 NUL）抛 DisputeStateError，不写任何记录", async () => {
+      await expect(
+        store.recordRaise("a\0b", {
+          jobId: "job-1",
+          raisedBy: "worker-1",
+          statement: { text: "x", lang: "en" },
+          photoRefs: [],
+        }),
+      ).rejects.toThrow(DisputeStateError);
+      expect(await store.listAll()).toEqual([]);
+    });
+
     it("submitVerdict：未提交过时写入裁决与提交留痕，其余字段不变", async () => {
       const created = await store.create(newRecord("assignment-1"));
       const next = await store.submitVerdict("assignment-1", {
@@ -155,6 +202,83 @@ export function disputeStoreContract(
         }),
       ).toBeUndefined();
       expect(created.verdictKind).toBeUndefined();
+    });
+
+    it("orderRework：没下过且没提交过裁决时写入留痕，其余字段不变（#548 验收标准 2）", async () => {
+      const created = await store.create(newRecord("assignment-1"));
+      const next = await store.orderRework("assignment-1", {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      expect(next).toEqual({
+        ...created,
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      expect(await store.get("assignment-1")).toEqual(next);
+    });
+
+    it("orderRework：已有 Rework、已提交裁决或记录不存在时返回 undefined，不改动（#548 验收标准 2）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.orderRework("assignment-1", {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      // 同一个 Dispute 只能 Rework 一次（换一个 Operator 也不行）
+      expect(
+        await store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
+        "operator-1",
+      );
+
+      // 已提交过资金类裁决（终局方向已定）：不能再下 Rework
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.orderRework("assignment-2", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+      expect((await store.get("assignment-2"))?.reworkOrderedAt).toBeUndefined();
+
+      // 记录不存在
+      expect(
+        await store.orderRework("assignment-3", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+    });
+
+    it("并发两次 orderRework：恰好一次成功，留痕只有一份（#548 验收标准 2）", async () => {
+      await store.create(newRecord("assignment-1"));
+      const results = await Promise.allSettled([
+        store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+        store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ]);
+      expect(
+        results.filter((r) => r.status === "fulfilled" && r.value !== undefined),
+      ).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
+      // 留痕只有一份，落在先到的那个 Operator 名下
+      const record = await store.get("assignment-1");
+      expect(["operator-1", "operator-2"]).toContain(record?.reworkOrderedBy);
+      expect(record?.reworkOrderedAt).toEqual(SUBMITTED_AT);
     });
 
     it("confirmWithEntries：已提交且未确认时写确认留痕并原子追加账本分录", async () => {
