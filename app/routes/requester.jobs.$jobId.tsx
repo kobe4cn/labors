@@ -36,6 +36,7 @@ import { requireRole } from "../auth/session.server";
 import type { GeoFix } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import {
+  getServerDisputes,
   getServerMarketplace,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
@@ -285,8 +286,8 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
- * rejectVariation）：必填——缺失（null）或未知都 400。验收的 POST 由
- * useSubmit({ intent: "accept" }) 显式发出。 */
+ * rejectVariation，#431 拆 1/2 加 escalate）：必填——缺失（null）或未知都
+ * 400。验收的 POST 由 useSubmit({ intent: "accept" }) 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
@@ -294,6 +295,7 @@ const KNOWN_INTENTS = new Set([
   "rate",
   "approveVariation",
   "rejectVariation",
+  "escalate",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
@@ -308,6 +310,13 @@ function priceErrorData(price: PriceFieldErrorCode, priceValue: string) {
 /** 改价 / 取消撞上状态变化的 409（不回显 Core 的英文 message）。 */
 function editConflictData(intent: "changePrice" | "cancel") {
   return data({ conflict: true, intent }, { status: 409 });
+}
+
+/** escalate 撞上状态变化的 409（conflict + intent，不回显 Core 的英文
+ * message；组件按 intent 区分文案）。accept 的 409 不带 intent——组件
+ * 靠这个区分 accept，不要给它加。 */
+function escalateConflictData() {
+  return data({ conflict: true, intent: "escalate" as const }, { status: 409 });
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
@@ -331,8 +340,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (requesterJobRows(user.id, [job], assignments, ledger)[0] === undefined) {
     throw data(null, { status: 404 });
   }
-  // intent 分发（#394、#590、#601）：六种 intent 共用上面的同源校验、角色与
-  // 归属门。没有 content-type 的空 POST 直接 formData() 会抛
+  // intent 分发（#394、#590、#601、#431 拆 1/2）：七种 intent 共用上面的
+  // 同源校验、角色与归属门。没有 content-type 的空 POST 直接 formData() 会抛
   // TypeError：无 content-type 当空表单；有 content-type 的畸形请求体由
   // readFormData 统一收口成 400（#326）。#601 起 intent 必填：缺失
   //（空表单 / 空 POST）与未知、非字符串一样 400。
@@ -344,7 +353,15 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (typeof intent !== "string" || !KNOWN_INTENTS.has(intent)) {
     throw data(null, { status: 400 });
   }
-  const commands = commandsFor(user, getServerMarketplace());
+  // #431 拆 1/2 起 escalate 走 Disputes 门面（escalateDispute）：
+  // 不传时 commandsFor 对它一律 403。
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    undefined,
+    getServerDisputes(),
+  );
   if (intent === "changePrice") {
     // 新价是不可信输入：先过 parsePrice（与发布页同一判定、同一上限），
     // 字段错误 400 在扣款、记账之前返回，不动任何数据（#394 验收标准 2）。
@@ -488,6 +505,42 @@ export async function action({ request, params }: Route.ActionArgs) {
         isVariationExpired(latest, new Date())
       ) {
         return data({ conflict: true, intent }, { status: 409 });
+      }
+      throw error;
+    }
+  }
+  if (intent === "escalate") {
+    // Rework 后 Worker 再交证据：Requester 把单子交 Operator 终裁
+    //（#431 拆 1/2，按钮和裁决展示在下一张子票，先收服务端）。
+    // assignmentId 同 accept 不从表单里取：服务端按 jobId 取本单在用的
+    // 那条 Assignment（跳过 Abandonment 的旧记录，#775）。没有
+    // Assignment 的单不可能处于 evidenceSubmitted，按冲突处理而不是
+    // 404（能走到这里的通常是状态已被别处推进）。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
+    if (assignment === undefined) {
+      return escalateConflictData();
+    }
+    try {
+      // 归属由 Core 比对 requesterId（ADR 0007：本页只认 user.id，与
+      // accept 一致）；escalate 不动钱、不记账，escalatedAt /
+      // escalatedBy 留痕留给 Operator 终裁页的票。
+      await commands.escalateDispute(assignment.id);
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后
+      // class 不是同一个（写法同 rate 分支的 isRatingRejectedError）。
+      // 不存在与非本人（Core 的 DisputeAccessError）→ 404：入口归属门
+      // 之外的第二道防线；状态不符 / 并发落败（DisputeStateError，如
+      // 撞上 72 小时自动 Acceptance）→ 409（conflict + intent），不回显
+      // Core 的英文 message；其他错误原样抛出。
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "DisputeAccessError") {
+        throw data(null, { status: 404 });
+      }
+      if (errorName === "DisputeStateError") {
+        return escalateConflictData();
       }
       throw error;
     }
