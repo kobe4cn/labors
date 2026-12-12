@@ -18,8 +18,8 @@
 //   Variation）/ withdrawAfterRejectedVariation（#403 拆 1/2，最后一条
 //   Variation 被拒后免责退出）/ rateRequester（#587，给自己已可评
 //   Assignment 的 Requester 打 1–5 分）/ myRating（#589，读自己这张单
-//   已打的分，只
-//   返回数字不带 Rating 对象）/ acceptWarrantyClaim / refuseWarrantyClaim /
+//   已打的分，只返回数字不带 Rating 对象）/ acceptWarrantyClaim /
+//   refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
 //   suburb、city、postcode 和电话）/ getJobRequesterRating（#592，可见
