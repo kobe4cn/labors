@@ -490,6 +490,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/assignments/x",
       "/worker/me",
       "/worker/credentials",
+      // Assignment 聊天页（#105）。
+      "/assignments/x/chat",
       "/no-such-page",
     ];
     const routeConfig = await readFile(join(ROOT, "app", "routes.ts"), "utf8");

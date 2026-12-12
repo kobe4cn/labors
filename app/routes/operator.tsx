@@ -10,8 +10,7 @@ import type { Route } from "./+types/operator";
 import { requireOperator } from "../auth/session.server";
 import { t, userNameKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
-import { Banknote, Settings } from "../ui/icons";
-import type { NavItem } from "../ui/nav";
+import { operatorNavItems } from "../ui/role-navs";
 import { OperatorShell } from "../ui/shell-operator";
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -28,22 +27,9 @@ export default function OperatorLayout() {
   const { lang, userId, isFinance } = useLoaderData<typeof loader>();
   const pathname = useLocation().pathname;
 
-  // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：payouts 在 config 之前。
-  const nav: NavItem[] = [];
-  if (isFinance) {
-    nav.push({
-      key: "payouts",
-      label: t(lang, "common.nav.operator.payouts"),
-      icon: Banknote,
-      to: "/operator/payouts",
-    });
-  }
-  nav.push({
-    key: "config",
-    label: t(lang, "common.nav.operator.config"),
-    icon: Settings,
-    to: "/operator/categories",
-  });
+  // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：payouts 在 config 之前
+  //（共用 helper 见 app/ui/role-navs.ts）。
+  const nav = operatorNavItems(lang, isFinance);
 
   return (
     <OperatorShell

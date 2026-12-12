@@ -681,6 +681,52 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // Assignment 聊天页（#105，票面 Browser check）：直开 /assignments/:id/chat
+  //（入口链接不在本票范围），Grabbed 时双方可发。先 worker-1 发一条，
+  // 下一个用例 requester 在同一页看到并回复。
+  test("worker-1 直开 Assignment 聊天页：空状态，发送后消息出现（#105）", async () => {
+    const page = workerPage!;
+    await page.goto(`/assignments/${assignmentId}/chat`);
+
+    // 外壳与空状态：没有消息时显示空状态卡，发送表单在。
+    await expect(
+      page.getByText("No messages yet"),
+    ).toBeVisible();
+    const body = page.getByPlaceholder("Type a message");
+    await expect(body).toBeVisible();
+
+    await body.fill("Hello from worker");
+    await page.getByRole("button", { name: "Send" }).click();
+
+    // POST 后 redirect 回本页：消息出现，元信息行带 Worker 角色标签
+    //（标签与时间在同一段落，「Worker · <时间>」，用 containText 断言）。
+    const sent = page.locator("li").filter({ hasText: "Hello from worker" });
+    await expect(sent).toHaveCount(1);
+    await expect(sent.locator("p.text-xs")).toContainText("Worker");
+    await expect(page.getByText("No messages yet")).toHaveCount(0);
+    // 发送成功后输入框清空，避免重复发送。
+    await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
+  });
+
+  test("requester-1 打开同一聊天页：看到 worker 的消息并回复（#105）", async () => {
+    const page = requesterPage!;
+    await page.goto(`/assignments/${assignmentId}/chat`);
+
+    // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
+    await expect(page.getByText("Hello from worker")).toBeVisible();
+
+    const body = page.getByPlaceholder("Type a message");
+    await body.fill("Hi from requester");
+    await page.getByRole("button", { name: "Send" }).click();
+
+    // 两条都在，自己那条的元信息行带 Requester 角色标签（写法同上一用例）。
+    const reply = page.locator("li").filter({ hasText: "Hi from requester" });
+    await expect(reply).toHaveCount(1);
+    await expect(reply.locator("p.text-xs")).toContainText("Requester");
+    await expect(page.getByText("Hello from worker")).toBeVisible();
+    await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
@@ -1788,6 +1834,23 @@ test.describe.serial("主链路", () => {
     await expect(
       inProgress.locator(`a[href="/worker/assignments/${assignmentId}"]`),
     ).toHaveCount(0);
+  });
+
+  // 聊天页（#105，票面 Browser check）：accepted 后只读——历史消息仍可见，
+  // 没有发送表单，显示只读提示。
+  test("worker-1 聊天页：accepted 后只读，历史可见、无发送框（#105）", async () => {
+    const page = workerPage!;
+    await page.goto(`/assignments/${assignmentId}/chat`);
+
+    await expect(page.getByText("Hello from worker")).toBeVisible();
+    await expect(page.getByText("Hi from requester")).toBeVisible();
+    await expect(
+      page.getByText(
+        "This assignment has been accepted. The chat is read-only.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByPlaceholder("Type a message")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Send" })).toHaveCount(0);
   });
 
   // 未结 Recovery 余额（#334，票面 Browser check）：种子数据与主链路都

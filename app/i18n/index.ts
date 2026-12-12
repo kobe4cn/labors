@@ -1,6 +1,7 @@
 // 界面文案的字典入口。字典按语言、按页面分文件；后续子票各自新增
 // `en/<页面>.ts` / `zh-CN/<页面>.ts` / `zh-TW/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
 import enAuth from "./en/auth";
+import enChat from "./en/chat";
 import enCategory from "./en/category";
 import enCommon from "./en/common";
 import enError from "./en/error";
@@ -10,6 +11,7 @@ import enRequester from "./en/requester";
 import enWorker from "./en/worker";
 import enWorkerCredentials from "./en/worker-credentials";
 import zhCnAuth from "./zh-CN/auth";
+import zhCnChat from "./zh-CN/chat";
 import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
@@ -19,6 +21,7 @@ import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
 import zhCnWorkerCredentials from "./zh-CN/worker-credentials";
 import zhTwAuth from "./zh-TW/auth";
+import zhTwChat from "./zh-TW/chat";
 import zhTwCategory from "./zh-TW/category";
 import zhTwCommon from "./zh-TW/common";
 import zhTwError from "./zh-TW/error";
@@ -34,6 +37,7 @@ export type Lang = (typeof SUPPORTED_LANGS)[number];
 const en = {
   ...enCommon,
   ...enAuth,
+  ...enChat,
   ...enCategory,
   ...enRequester,
   ...enError,
@@ -45,6 +49,7 @@ const en = {
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
   ...zhCnAuth,
+  ...zhCnChat,
   ...zhCnCategory,
   ...zhCnRequester,
   ...zhCnError,
@@ -56,6 +61,7 @@ const zhCN: Record<keyof typeof en, string> = {
 const zhTW: Record<keyof typeof en, string> = {
   ...zhTwCommon,
   ...zhTwAuth,
+  ...zhTwChat,
   ...zhTwCategory,
   ...zhTwRequester,
   ...zhTwError,

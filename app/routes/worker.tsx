@@ -12,8 +12,7 @@ import type { Route } from "./+types/worker";
 import { requireRole } from "../auth/session.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
-import { Briefcase, ClipboardList, User, Wallet } from "../ui/icons";
-import type { NavItem } from "../ui/nav";
+import { workerNavItems } from "../ui/role-navs";
 import { WorkerShell } from "../ui/shell-worker";
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -35,31 +34,7 @@ export default function WorkerLayout() {
     activeKey = "assignments";
   }
 
-  const nav: NavItem[] = [
-    {
-      key: "jobs",
-      label: t(lang, "common.nav.worker.jobs"),
-      icon: Briefcase,
-      to: "/worker/jobs",
-    },
-    {
-      key: "assignments",
-      label: t(lang, "common.nav.worker.assignments"),
-      icon: ClipboardList,
-      to: "/worker/assignments",
-    },
-    {
-      key: "earnings",
-      label: t(lang, "common.nav.worker.earnings"),
-      icon: Wallet,
-    },
-    {
-      key: "me",
-      label: t(lang, "common.nav.worker.me"),
-      icon: User,
-      to: "/worker/me",
-    },
-  ];
+  const nav = workerNavItems(lang);
 
   return (
     <WorkerShell

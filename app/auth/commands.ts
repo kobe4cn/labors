@@ -75,12 +75,26 @@
 //   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
 //   不查记录，行为与接之前一致。getJobContact 则必须传 disputes
 //   （#576）：不传时一律 undefined，不跳过结案检查。
+// - Assignment 聊天的两个命令（#105）走第六个参数 chat（服务端从
+//   getServerChat() 拿）：listChatMessages 所有角色可调（能不能看由核心
+//   canViewAssignment 判定：本单 Requester / Worker 与 Operator，其余
+//   403），sendChatMessage 只有 Requester / Worker 能调（denyIfNot，
+//   Operator 一律 403）；不传 chat 时两者一律 403。core 抛的错在这层
+//   映射：ChatAccessError → 403、ChatReadOnlyError（已 accepted）→ 409、
+//   validateChatBody 失败 → 400（普通 Error，不先校验会变成 500）。
 // - 调了不属于自己角色的命令抛 data(null, {status:403})，与 requireRole
 //   一致。403 只在这一层抛，app/core 保持纯 TS（ADR 0005）；core 的
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
 import { data } from "react-router";
 
 import { assignmentViewFor } from "../core/assignment-view";
+import {
+  ChatAccessError,
+  ChatReadOnlyError,
+  validateChatBody,
+  type Chat,
+  type ChatMessage,
+} from "../core/chat";
 import {
   DisputeVerdictError,
   type DisputeRecord,
@@ -392,6 +406,18 @@ export interface Commands {
     }>
   >;
   getAssignment(id: string): Promise<Assignment | undefined>;
+  /**
+   * Assignment 的聊天消息（#105）：所有角色可调，能不能看由核心
+   * canViewAssignment 判定（本单 Requester / Worker 与 Operator），
+   * 其余用户（含 Assignment 不存在）403；accepted 后仍可看。
+   */
+  listChatMessages(assignmentId: string): Promise<ChatMessage[]>;
+  /**
+   * 发送一条聊天消息（#105）：只有该 Assignment 的双方（Requester /
+   * Worker 角色）能调，Operator 一律 403；非当事人 403；Assignment 已
+   * accepted（只读）409；正文非法（空、只有空白、超长、非字符串）400。
+   */
+  sendChatMessage(assignmentId: string, body: unknown): Promise<ChatMessage>;
 }
 
 /**
@@ -425,6 +451,22 @@ function organizationErrorResponse(error: unknown): unknown {
   throw error;
 }
 
+/**
+ * core 的聊天错误映射成 HTTP 状态（#105）：无权访问（含 Assignment 不
+ * 存在，两种情况同一个错误）403；已 accepted 只读 409。其余错误（含
+ * validateChatBody 之外的校验错）原样抛出——正文校验错在命令里先于
+ * chat.send 拦下（见 sendChatMessage），不会走到这里。
+ */
+function chatErrorResponse(error: unknown): unknown {
+  if (error instanceof ChatAccessError) {
+    return data(null, { status: 403 });
+  }
+  if (error instanceof ChatReadOnlyError) {
+    return data(null, { status: 409 });
+  }
+  throw error;
+}
+
 /** 资金类裁决的白名单（#424）：submitMoneyVerdict 运行时不查 kind，
  * 乱写的值也会落库，命令层必须先做白名单校验。 */
 const MONEY_VERDICT_KINDS = ["payWorker", "refundRequester", "split"] as const;
@@ -446,13 +488,15 @@ function hiddenFromWorker(job: Job): boolean {
  * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）；
  * warrantyClaims 未接时（#356）Claim 的命令同样一律 403；disputes
  * 未接时（#424）两个 Dispute 裁决命令同样一律 403，getJobContact
- * 也一律 undefined（#576）。 */
+ * 也一律 undefined（#576）；chat 未接时（#105）两个聊天命令同样
+ * 一律 403。 */
 export function commandsFor(
   user: User,
   marketplace: Marketplace,
   organizations?: Organizations,
   warrantyClaims?: WarrantyClaims,
   disputes?: Disputes,
+  chat?: Chat,
 ): Commands {
   function denyIfNot(...roles: UserRole[]): void {
     if (!roles.includes(user.role)) {
@@ -491,6 +535,14 @@ export function commandsFor(
       throw data(null, { status: 403 });
     }
     return disputes;
+  }
+
+  /** Chat 没接进门面时，两个聊天命令一律 403（#105）。 */
+  function denyIfNoChat(): Chat {
+    if (chat === undefined) {
+      throw data(null, { status: 403 });
+    }
+    return chat;
   }
 
   /**
@@ -971,6 +1023,33 @@ export function commandsFor(
       denyIfNot("requester");
       const id = await orgIdIfMember(orgId);
       return denyIfNoOrganizations().listJobRows(id);
+    },
+    async listChatMessages(assignmentId) {
+      // 所有角色都能调：能不能看在核心 canViewAssignment（不在这层按
+      // 角色挡，Operator 两档权限同样放行查看，ADR 0006）。
+      const chatFacade = denyIfNoChat();
+      try {
+        return await chatFacade.list(user, assignmentId);
+      } catch (error) {
+        throw chatErrorResponse(error);
+      }
+    },
+    async sendChatMessage(assignmentId, body) {
+      // 只有双方能发（#105）：Operator 一律 403（能不能发与查看不同，
+      // 不进核心判定）。正文先校验再进核心——validateChatBody 抛的是
+      // 普通 Error，不先挡会变成 500；校验失败 400，不碰存储和通知。
+      denyIfNot("requester", "worker");
+      const chatFacade = denyIfNoChat();
+      try {
+        validateChatBody(body);
+      } catch {
+        throw data(null, { status: 400 });
+      }
+      try {
+        return await chatFacade.send(user, assignmentId, body);
+      } catch (error) {
+        throw chatErrorResponse(error);
+      }
     },
   };
 }
