@@ -952,6 +952,32 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #707：本单 Worker 视角的 Job 详情、Assignment 详情，页面和 .data
+  // 响应都不下发 Requester 电话（#577 的口径；#705 / #706 的运营侧查询
+  // 不能把电话带到 Worker 侧）。只读，复用 worker-1 会话（发码 60 秒
+  // 限频）。只断言电话：本单 Worker 本来就看得到完整地址，街道不算
+  // 泄漏标记；worker-1 自己的电话是 +64210000002，比对用完整串。
+  test("worker-1 的 Job / Assignment 详情：页面与 .data 都没有 Requester 电话（#707）", async () => {
+    const page = workerPage!;
+
+    for (const path of [
+      `/worker/jobs/${jobId}`,
+      `/worker/assignments/${assignmentId}`,
+    ]) {
+      await page.goto(path);
+      expect(await page.content()).not.toContain(REQUESTER_PHONE);
+
+      // .data 是单测够不到的真实出口（turbo-stream 序列化）：与浏览器
+      // context 共用 cookie。先确认 200（会话与路由都通），再看 E.164
+      // 和国内写法两种电话格式。
+      const res = await page.request.get(`${path}.data`);
+      expect(res.status()).toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain(REQUESTER_PHONE);
+      expect(body).not.toContain("0210000001");
+    }
+  });
+
   // Assignment 聊天页（#105，票面 Browser check）：直开 /assignments/:id/chat
   //（入口链接不在本票范围），Grabbed 时双方可发。先 worker-1 发一条，
   // 下一个用例 requester 在同一页看到并回复。
