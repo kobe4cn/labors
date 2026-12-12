@@ -12,6 +12,7 @@ import {
   PhoneNotRegisteredError,
   RequesterRoleRequiredError,
 } from "./organization";
+import { MAX_PAYMENT_LIMIT_CENTS } from "./payment-limit";
 import { OrganizationMemberExistsError } from "./ports";
 import type { NewJob, Repository, User } from "./ports";
 
@@ -359,6 +360,197 @@ describe("removeMember", () => {
     await expect(
       orgs.removeMember(owner, organization.id, outsider.id),
     ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
+  });
+});
+
+describe("setMemberPaymentLimit / revokeMemberPaymentLimit（#865，ADR 0010）", () => {
+  it("管理员授权 → getOrganizationMember 读到上限；改上限是新值；撤销后键消失（AC3）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+
+    await expect(
+      orgs.setMemberPaymentLimit(owner, organization.id, member.id, "500000"),
+    ).resolves.toBeUndefined();
+    expect(
+      await repo.getOrganizationMember(organization.id, member.id),
+    ).toEqual({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+      paymentLimitCents: 500_000,
+    });
+
+    // 改上限：直接覆盖为新值。
+    await orgs.setMemberPaymentLimit(owner, organization.id, member.id, "600000");
+    expect(
+      await repo.getOrganizationMember(organization.id, member.id),
+    ).toEqual({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+      paymentLimitCents: 600_000,
+    });
+
+    // 撤销：键不存在（不是值为 undefined 的键）。
+    await expect(
+      orgs.revokeMemberPaymentLimit(owner, organization.id, member.id),
+    ).resolves.toBeUndefined();
+    const revoked = await repo.getOrganizationMember(organization.id, member.id);
+    expect(revoked).toBeDefined();
+    expect("paymentLimitCents" in revoked!).toBe(false);
+  });
+
+  it("操作者不是该 Organization 的管理员时拒绝（普通 Member、无关用户、别的 org 的管理员），什么都不写；非管理员拿非法值也是 403，不暴露校验细节", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+
+    const outsider = await requester(3);
+    const otherAdmin = await requester(4);
+    await registerOrg(otherAdmin, "Other Ltd");
+    const target = await requester(5);
+    await orgs.addMember(owner, organization.id, "+64210000005");
+
+    for (const actor of [member, outsider, otherAdmin]) {
+      await expect(
+        orgs.setMemberPaymentLimit(actor, organization.id, target.id, "50000"),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+      await expect(
+        orgs.revokeMemberPaymentLimit(actor, organization.id, target.id),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    }
+    // 没有任何写入：目标的成员记录不带上限键。
+    const targetMember = await repo.getOrganizationMember(
+      organization.id,
+      target.id,
+    );
+    expect("paymentLimitCents" in targetMember!).toBe(false);
+
+    // 权限检查在最前：非管理员拿非法值只能得到 403（不暴露校验细节）。
+    await expect(
+      orgs.setMemberPaymentLimit(member, organization.id, target.id, 42),
+    ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    await expect(
+      orgs.setMemberPaymentLimit(member, organization.id, target.id, "1.5"),
+    ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+  });
+
+  it("目标不是该 Organization 的成员时抛 OrganizationMemberNotFoundError（404）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const outsider = await requester(2);
+    await expect(
+      orgs.setMemberPaymentLimit(owner, organization.id, outsider.id, "50000"),
+    ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
+    await expect(
+      orgs.revokeMemberPaymentLimit(owner, organization.id, outsider.id),
+    ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
+    // 被拒的调用不产生任何成员行。
+    expect(
+      await repo.getOrganizationMember(organization.id, outsider.id),
+    ).toBeUndefined();
+  });
+
+  it("目标是管理员（本人 / 其他管理员）时 400、不写：管理员不受上限约束（#865 的决定 A）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const otherAdmin = await requester(2);
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: otherAdmin.id,
+      role: "admin",
+    });
+
+    await expect(
+      orgs.setMemberPaymentLimit(owner, organization.id, owner.id, "50000"),
+    ).rejects.toBeInstanceOf(OrganizationValidationError);
+    await expect(
+      orgs.setMemberPaymentLimit(owner, organization.id, otherAdmin.id, "50000"),
+    ).rejects.toBeInstanceOf(OrganizationValidationError);
+    await expect(
+      orgs.revokeMemberPaymentLimit(owner, organization.id, otherAdmin.id),
+    ).rejects.toBeInstanceOf(OrganizationValidationError);
+
+    // 两位管理员的成员记录都原样：没有上限键。
+    expect(await repo.getOrganizationMember(organization.id, owner.id)).toEqual({
+      orgId: organization.id,
+      userId: owner.id,
+      role: "admin",
+    });
+    expect(
+      await repo.getOrganizationMember(organization.id, otherAdmin.id),
+    ).toEqual({
+      orgId: organization.id,
+      userId: otherAdmin.id,
+      role: "admin",
+    });
+  });
+
+  it("上限非法时抛 OrganizationValidationError、原值不变（先校验后写入，不产生副作用）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    await orgs.setMemberPaymentLimit(owner, organization.id, member.id, "500000");
+
+    const bad: unknown[] = [
+      "0",
+      "-1",
+      "1.5",
+      "1e3",
+      "0100",
+      " 100",
+      String(MAX_PAYMENT_LIMIT_CENTS + 1),
+      "1000000000000",
+      42,
+      0,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      null,
+      ["500000"],
+    ];
+    for (const raw of bad) {
+      await expect(
+        orgs.setMemberPaymentLimit(owner, organization.id, member.id, raw),
+      ).rejects.toBeInstanceOf(OrganizationValidationError);
+    }
+    // 非法输入没有触发任何写入：原值不变。
+    expect(
+      await repo.getOrganizationMember(organization.id, member.id),
+    ).toEqual({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+      paymentLimitCents: 500_000,
+    });
+
+    // 从未授权的 Member 上首次设非法值：键仍然不存在。
+    const fresh = await requester(3);
+    await orgs.addMember(owner, organization.id, "+64210000003");
+    await expect(
+      orgs.setMemberPaymentLimit(owner, organization.id, fresh.id, "0"),
+    ).rejects.toBeInstanceOf(OrganizationValidationError);
+    const freshMember = await repo.getOrganizationMember(
+      organization.id,
+      fresh.id,
+    );
+    expect("paymentLimitCents" in freshMember!).toBe(false);
+  });
+
+  it("移除 Member 后再加回，授权随之失效（未授权，无 paymentLimitCents 键）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    await orgs.setMemberPaymentLimit(owner, organization.id, member.id, "50000");
+
+    await orgs.removeMember(owner, organization.id, member.id);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    const readded = await repo.getOrganizationMember(organization.id, member.id);
+    expect(readded).toEqual({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    expect("paymentLimitCents" in readded!).toBe(false);
   });
 });
 
