@@ -351,6 +351,31 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
     )) as { status: string };
     expect(afterRegrab.status).toBe("grabbed");
   });
+
+  // #775：loader 自己取的 Assignment 也必须是在用新记录——status 来自
+  // requesterJobRows，不能证明这一点；验收区只在取到 worker-2 的
+  // evidenceSubmitted 记录时才下发（误取旧 withdrawn 记录则为 null）。
+  it("放弃后重新 Grab 并提交凭证：验收区取自新 Assignment（worker-2 的凭证）（#775）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedRegrabbedEvidenceSubmitted(
+      marketplace,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      acceptance: { evidencePhotoSrcs: string[]; noteText: string } | null;
+    };
+
+    expect(data.status).toBe("evidenceSubmitted");
+    expect(data.acceptance).not.toBeNull();
+    expect(data.acceptance!.evidencePhotoSrcs).toEqual(
+      assignment.evidence!.photoRefs.map((ref) => `/photos/${ref}`),
+    );
+    expect(data.acceptance!.noteText).toBe("All done.");
+  });
 });
 
 describe("/requester/jobs/:jobId loader：404", () => {
