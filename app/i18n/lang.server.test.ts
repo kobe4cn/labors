@@ -63,13 +63,13 @@ describe("getLang：语言来源优先级", () => {
 
   it("已登录且用户偏好旧值 zh-TW：优先于 lang=en 的 cookie，按 zh-CN 显示（#584）", async () => {
     const { getLang, commitLogin } = await loadModules();
-    // POST /lang 在 2/2 删掉 zh-TW 前仍会写入 zh-TW：迁移只改存量行，
-    // 读取这一侧把旧值映射掉。
+    // zh-TW 已不在 Lang 里，但库里还有迁移前的存量行：读取这一侧把旧值
+    // 映射掉（zh-TW as unknown as Lang 模拟无约束 text 列里的旧值）。
     const saved = await state.repo!.createUser({
       id: "worker-1",
       phone: "+64210000002",
       role: "worker",
-      lang: "zh-TW",
+      lang: "zh-TW" as unknown as Lang,
     });
     const session = await commitLogin(requestWithCookie(), saved.id);
 
@@ -108,7 +108,9 @@ describe("getLang：语言来源优先级", () => {
     const { getLang } = await loadModules();
 
     expect(
-      await getLang(requestWithCookie(await langCookieHeader("zh-TW"))),
+      await getLang(
+        requestWithCookie(await langCookieHeader("zh-TW" as unknown as Lang)),
+      ),
     ).toBe("zh-CN");
   });
 

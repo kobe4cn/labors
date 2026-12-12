@@ -231,7 +231,7 @@ describe("/operator/credentials loader：队列内容", () => {
 
   async function loadAsOperator(
     operatorPermission: "general" | "finance",
-    lang?: "zh-CN" | "zh-TW",
+    lang?: "zh-CN",
   ): Promise<Row[]> {
     const { route, commitLogin } = await loadRoute();
     await state.repo!.createUser({
@@ -295,14 +295,6 @@ describe("/operator/credentials loader：队列内容", () => {
     expect(rows[0]!.workerName).toBe("工人 1");
     expect(rows[0]!.typeName).toBe("持牌电工");
     expect(rows[0]!.submittedAt).toBe("2026年12月1日 18:00");
-  });
-
-  it("zh-TW 界面：类型名没有繁体键，回落 zh-CN 名称", async () => {
-    await seedPending(state.repo!);
-
-    const rows = await loadAsOperator("general", "zh-TW");
-
-    expect(rows[0]!.typeName).toBe("持牌电工");
   });
 });
 

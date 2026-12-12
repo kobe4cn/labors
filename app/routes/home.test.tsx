@@ -1,6 +1,5 @@
 // 首页测试（#572）：模板 Welcome 换成简单首页，meta 与正文文案都按根路由
-// 的语言走字典。按 #584 的决定只覆盖 en / zh-CN（zh-TW 将整体删除，不新增
-// 专门用例）；zh-TW 字典仍补键，缺键会在编译期由严格类型报错。
+// 的语言走字典。只覆盖 en / zh-CN 两种支持语言（#584 已去掉繁体中文）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub, Outlet } from "react-router";
 import { describe, expect, it } from "vitest";

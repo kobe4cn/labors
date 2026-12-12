@@ -16,8 +16,8 @@ import {
 } from "./index";
 
 describe("i18n 字典", () => {
-  // 遍历 SUPPORTED_LANGS 里每种非英文语言（#504）：后面加繁体中文时
-  // 不用改这里，新语言自动纳入检查。
+  // 遍历 SUPPORTED_LANGS 里每种非英文语言（#504）：以后加新语言时
+  // 不用改这里，自动纳入检查。
   it.each(SUPPORTED_LANGS.filter((lang) => lang !== "en"))(
     "%s 与 en 的键集合一致",
     (lang) => {
@@ -38,7 +38,9 @@ describe("i18n 字典", () => {
   it("resolveLang 对未知语言回落到 en", () => {
     expect(resolveLang("fr")).toBe("en");
     expect(resolveLang(undefined)).toBe("en");
-    // zh-TW 的近似值（大小写、整字转换、带空白）都不认，严格匹配。
+    // zh-TW 已删除（#584 2/2）：和其他非法值一样回落 en。近似值（大小写、
+    // 整字转换、带空白）也都不认，严格匹配。
+    expect(resolveLang("zh-TW")).toBe("en");
     expect(resolveLang("zh-tw")).toBe("en");
     expect(resolveLang("zh-Hant")).toBe("en");
     expect(resolveLang(" zh-TW")).toBe("en");
@@ -46,7 +48,6 @@ describe("i18n 字典", () => {
 
   it("resolveLang 接受支持的语言", () => {
     expect(resolveLang("zh-CN")).toBe("zh-CN");
-    expect(resolveLang("zh-TW")).toBe("zh-TW");
     expect(resolveLang("en")).toBe("en");
   });
 
@@ -54,15 +55,11 @@ describe("i18n 字典", () => {
     expect(t("zh-CN", "common.term.grab")).toBe("抢单");
   });
 
-  it("Grab 的 zh-TW 译名是「搶單」", () => {
-    expect(t("zh-TW", "common.term.grab")).toBe("搶單");
-  });
-
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
 
-  it("en 的标点键不含全角字符，zh-CN / zh-TW 用全角", () => {
+  it("en 的标点键不含全角字符，zh-CN 用全角", () => {
     const fullWidth = /[\uFF00-\uFFEF\u3000-\u303F]/;
     for (const key of [
       "common.punct.colon",
@@ -71,7 +68,6 @@ describe("i18n 字典", () => {
     ] as const) {
       expect(t("en", key)).not.toMatch(fullWidth);
       expect(t("zh-CN", key)).toMatch(fullWidth);
-      expect(t("zh-TW", key)).toMatch(fullWidth);
     }
     expect(t("en", "common.punct.colon")).toBe(": ");
   });
@@ -109,8 +105,8 @@ describe("i18n 字典", () => {
 
 describe("resolveStoredLang：读已存储的语言时映射旧值（#584）", () => {
   // 读取已存值（lang cookie、users.lang）的那一侧用 resolveStoredLang：
-  // zh-TW 是旧存量值，按 zh-CN 显示。POST /lang 的校验不用它（2/2 删掉
-  // zh-TW 前 zh-TW 仍可提交），resolveLang 保持接受 zh-TW。
+  // zh-TW 是去掉繁体前的旧存量值，按 zh-CN 显示。POST /lang 的校验不用
+  // 它——zh-TW 已不合法，resolveLang 回落 en。
   it("旧值 zh-TW：按 zh-CN 显示；近似值不映射，回落 en", () => {
     expect(resolveStoredLang("zh-TW")).toBe("zh-CN");
     expect(resolveStoredLang("zh-tw")).toBe("en");
