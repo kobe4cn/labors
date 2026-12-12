@@ -1,0 +1,20 @@
+// 简体中文字典，通知列表页（#654，站内通知 4b）的键（notifications.*），
+// 与 en/notifications.ts 的键集合一致（Record<keyof typeof enNotifications,
+// string> 强制齐全）。术语照统一译名：Job → 工单、Grab → 抢单、
+// Assignment 编号在文案里也叫工单（编号本身可区分），验收 / 完工凭证 /
+// 聊天消息沿用 common.status / chat 的译法。
+import enNotifications from "../en/notifications";
+
+const zhCN: Record<keyof typeof enNotifications, string> = {
+  "notifications.event.jobGrabbed": "你的工单 {id} 已被抢单。",
+  "notifications.event.newJobAvailable": "新工单 {id} 可以抢单。",
+  "notifications.event.evidenceSubmitted": "工单 {id} 已提交完工凭证。",
+  "notifications.event.jobAccepted": "工单 {id} 已验收。",
+  "notifications.event.chatMessage": "工单 {id} 有新的聊天消息。",
+  "notifications.unread": "未读：{count}",
+  "notifications.empty.title": "暂无通知",
+  "notifications.empty.description": "工单进展和聊天消息会显示在这里。",
+  "notifications.ui.older": "更早的通知",
+};
+
+export default zhCN;

@@ -1,0 +1,357 @@
+// /worker/notifications 的 loader / action 契约（#654，站内通知 4b）：
+// loader 未登录 302 到 /login、Requester / Operator 403（页面与 .data
+// 请求都测）；列表只按登录用户的 id 查。action：跨站 POST 403 且不动
+// 数据；别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名
+// id 重复 + File）一律 404 且不改任何数据；自己的通知标记已读并按
+// 跳转表 redirect（jobAccepted / chatMessage → Assignment 详情，
+// jobGrabbed / evidenceSubmitted / newJobAvailable → 回本页）。与
+// requester.notifications.test.ts 同构，mock 夹具复用
+// app/test/worker-routes.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { FakeNotifier } from "../core/fakes";
+import type { NotificationEvent } from "../core/ports";
+import type { Route } from "./+types/worker.notifications";
+import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+async function loadNotifications() {
+  vi.resetModules();
+  const route = await import("./worker.notifications");
+  const { commitLogin } = await import("../auth/session.server");
+  const { getServerNotifier } = await import("../core/marketplace.server");
+  return {
+    loader: route.loader,
+    action: route.action,
+    commitLogin,
+    notifier: getServerNotifier() as FakeNotifier,
+  };
+}
+
+function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+  return {
+    request: new Request("http://x/worker/notifications", { headers }),
+    params: {},
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** action 的 args：POST 到本页，Origin 默认同站（跨站用例另传外站 Origin）。 */
+function actionArgs(
+  fd: FormData,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request("http://x/worker/notifications", {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: fd,
+    }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 给 userId publish 一条事件，返回新通知的 id（FakeNotifier 的自增 id）。 */
+async function publish(
+  notifier: FakeNotifier,
+  userId: string,
+  event: NotificationEvent,
+): Promise<string> {
+  await notifier.publish(userId, event);
+  return notifier.items[notifier.items.length - 1].id;
+}
+
+/** 只带 id 的表单（页面里每条通知的 Form）。 */
+function idForm(id: unknown): FormData {
+  const fd = new FormData();
+  fd.set("id", id as string);
+  return fd;
+}
+
+describe("/worker/notifications loader：角色门禁", () => {
+  it("未登录：302 到 /login，Location 带回跳地址", async () => {
+    const { loader } = await loadNotifications();
+
+    const caught = await catchThrown(() => loader(loaderArgs()));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent("/worker/notifications"),
+    );
+  });
+
+  it("Requester 登录：403", async () => {
+    const { loader, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Operator 登录：同样 403", async () => {
+    const { loader, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Requester / Operator 用 .data 请求：同样 403", async () => {
+    const { loader, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+
+    for (const userId of ["requester-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const args = {
+        request: new Request("http://x/worker/notifications.data", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+});
+
+describe("/worker/notifications loader：只看到自己的通知", () => {
+  it("两个用户各几条：只返回本人的条目和未读数", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "jobAccepted",
+      jobId: "job-a",
+      assignmentId: "asg-a",
+      auto: false,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: "job-b",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-r",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string; read: boolean }>;
+      unread: number;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(["2", "1"]);
+    expect(data.unread).toBe(2);
+    // worker-1 没设语言偏好：默认英文文案。
+    expect(data.rows[0].text).toBe("New job job-b is available to grab.");
+    // 别人的通知（编号）不出现。
+    expect(JSON.stringify(data)).not.toContain("job-r");
+  });
+});
+
+describe("/worker/notifications action：门禁与归属检查", () => {
+  it("跨站 POST（外站 Origin）：抛出 403，不标记已读（#226）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "jobAccepted",
+      jobId: "job-a",
+      assignmentId: "asg-a",
+      auto: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(idForm(mine), { Cookie: cookie, Origin: "https://evil.example" }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await notifier.unreadCount("worker-1")).toBe(1);
+  });
+
+  it("Requester 登录：403 且不标记已读", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm(mine), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await notifier.unreadCount("worker-1")).toBe(1);
+  });
+
+  it("别人的通知：404，对方那条仍未读", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const theirs = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-r",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm(theirs), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("requester-1")).toBe(1);
+  });
+
+  it("不存在的 id：404", async () => {
+    const { action, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm("no-such-id"), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+
+  it.each(allMaliciousStrings)("恶意 id（%s）：404 且不改数据", async ({ value }) => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 自己有一条未读：证明挡下的是 id 校验，不是「没有通知」。
+    await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm(value), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("worker-1")).toBe(1);
+  });
+
+  it("同名 id 追加两次（数组形态）：404 且不改数据", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = new FormData();
+    fd.append("id", mine);
+    fd.append("id", mine);
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("worker-1")).toBe(1);
+  });
+
+  it("File 值的 id：404 且不改数据", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(idForm(new File(["x"], "oops.txt")), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("worker-1")).toBe(1);
+  });
+});
+
+describe("/worker/notifications action：标记已读并跳转", () => {
+  it("jobAccepted：标记已读，302 到 /worker/assignments/:assignmentId", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "jobAccepted",
+      jobId: "job-a",
+      assignmentId: "asg-a",
+      auto: true,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-a");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+
+  it("chatMessage：302 到 /worker/assignments/:assignmentId", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-b",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.headers.get("Location")).toBe("/worker/assignments/asg-b");
+  });
+
+  it("jobGrabbed / evidenceSubmitted / newJobAvailable（Worker 没有目的地）：302 回本通知页，仍标记已读", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const grabbed = await publish(notifier, "worker-1", {
+      kind: "jobGrabbed",
+      jobId: "job-c",
+    });
+    const pushed = await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: "job-d",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const id of [grabbed, pushed]) {
+      const result = await action(actionArgs(idForm(id), { Cookie: cookie }));
+      expect(result.headers.get("Location")).toBe("/worker/notifications");
+    }
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
+});
