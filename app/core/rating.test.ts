@@ -395,6 +395,84 @@ describe("rateAssignment（Dispute，#582）", () => {
   });
 });
 
+describe("marketplace 组装接线（#587）", () => {
+  it("marketplace.rateAssignment 转调 core：accepted 的单正常评、落库", async () => {
+    const { marketplace, repo, assignment } = await acceptedCtx();
+
+    const rating = await marketplace.rateAssignment({
+      raterId: "w1",
+      side: "worker",
+      assignmentId: assignment.id,
+      score: 4,
+    });
+
+    expect(rating).toMatchObject({
+      assignmentId: assignment.id,
+      raterSide: "worker",
+      raterId: "w1",
+      rateeId: "r1",
+      score: 4,
+    });
+    expect(await repo.ratingSummaryFor("r1")).toEqual({
+      average: 4,
+      count: 1,
+    });
+  });
+
+  it("没接 disputes 的 marketplace：disputed 的单即使已结案也按 notAccepted 拒（fail-closed）", async () => {
+    const { marketplace, store, disputes, clock, assignment } =
+      await disputedCtx();
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    clock.advance(60_000);
+    await disputes.confirmVerdict("operator-finance", assignment.id);
+    // setup() 的 marketplace 没接 disputes：结案记录在 store 里也读不到，
+    // 缺依赖向安全方向收敛（口径同 #576 getJobContact），不冒 500。
+    await expectRejected(
+      marketplace.rateAssignment({
+        raterId: "w1",
+        side: "worker",
+        assignmentId: assignment.id,
+        score: 4,
+      }),
+      "notAccepted",
+    );
+  });
+
+  it("接了 disputes 的 marketplace（生产的接线形状）：结案后能评", async () => {
+    const ctx = await disputedCtx();
+    await ctx.disputes.submitMoneyVerdict("operator-1", ctx.assignment.id, {
+      kind: "payWorker",
+    });
+    ctx.clock.advance(60_000);
+    await ctx.disputes.confirmVerdict("operator-finance", ctx.assignment.id);
+
+    const wired = createMarketplace({
+      clock: ctx.clock,
+      repo: ctx.repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+      disputes: ctx.store,
+    });
+    const rating = await wired.rateAssignment({
+      raterId: "w1",
+      side: "worker",
+      assignmentId: ctx.assignment.id,
+      score: 5,
+    });
+
+    expect(rating).toMatchObject({
+      raterSide: "worker",
+      raterId: "w1",
+      rateeId: "r1",
+      score: 5,
+    });
+  });
+});
+
 describe("isRatable", () => {
   const disputeOf = (
     overrides: Partial<DisputeRecord> = {},

@@ -858,6 +858,56 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
+  // 步已登录（发码 60 秒限频，整场只登录一次），这里直接复用会话。
+  // run.ts 起场会把 newcomer 并发上限放宽到 10（#482 决定 A：主链路里
+  // worker-1 同时进行中的单最多 5 张，默认 3 会中途撞 concurrencyLimit），
+  // 所以开场看到的是 10 不是默认 3；收场把开场读到的规则原样写回去——
+  // 写回默认 3 会挡住后面步骤的抢单，恢复放宽值由 run.ts 的 cleanup 做。
+  test("Operator 配置 Tier 规则：改完成单数保存生效、并发上限 0 被挡（#604）", async () => {
+    const page = operatorPage!;
+    const initialRules = await repo.listTierRules();
+    try {
+      // 开场：四行档位；newcomer 并发上限是 run.ts 放宽后的 10，skilled
+      // 最少完成单数是默认 10。
+      await page.goto("/operator/tiers");
+      const newcomerMax = page.getByLabel(
+        "Newcomer — Max. concurrent Assignments",
+      );
+      await expect(newcomerMax).toHaveValue("10");
+      const skilledMin = page.getByLabel("Skilled — Min. completed Jobs");
+      await expect(skilledMin).toHaveValue("10");
+      await expect(
+        page.getByRole("row", { name: /Certified/ }),
+      ).toBeVisible();
+
+      // skilled 最少完成单数改 12 保存：回本页无报错，输入框是 12，
+      // 刷新（重新走 loader 现读）后仍是 12。
+      await skilledMin.fill("12");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/tiers$/);
+      await expect(skilledMin).toHaveValue("12");
+      await expect(
+        page.getByText("This value is outside the allowed range."),
+      ).toHaveCount(0);
+      await page.goto("/operator/tiers");
+      await expect(skilledMin).toHaveValue("12");
+
+      // newcomer 并发上限改 0：留在本页，字段下报错、输入框回填 0；
+      // 刷新后仍是放宽值（没写库）。
+      await newcomerMax.fill("0");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText("This value is outside the allowed range."),
+      ).toBeVisible();
+      await expect(newcomerMax).toHaveValue("0");
+      await page.goto("/operator/tiers");
+      await expect(newcomerMax).toHaveValue("10");
+    } finally {
+      await repo.saveTierRules(initialRules.map((rule) => ({ ...rule })));
+    }
+  });
+
   // Worker 的 UI Check-in 与 Completion Evidence（#320，原 #238 的 fixme）：
   // 独立新工单（不动上面 UI 抢的 assignmentId，#301 的 Timeline 用例还要
   // 用它）。浏览器不给定位权限——getCurrentPosition 失败，正好验证
