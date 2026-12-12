@@ -18,8 +18,9 @@
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute（#657 起可附说明与 0–5 张照片，带 input 时需接
 //   disputes，不带 input 的旧调用照旧不写记录）/ proposeVariation
-//   （#399，checkedIn 的自己单上提出 Variation）/ withdrawAfterRejectedVariation（#403 拆 1/2，最后一条
-//   Variation 被拒后免责退出）/ abandonAssignment（#631 拆 2/4，Worker
+//   （#399，checkedIn 的自己单上提出 Variation）/
+//   withdrawAfterRejectedVariation（#403 拆 1/2，最后一条 Variation
+//   被拒后免责退出）/ abandonAssignment（#631 拆 2/4，Worker
 //   Abandonment 的命令层接入）/ rateRequester（#587，给自己已可评
 //   Assignment 的 Requester 打 1–5 分）/ myRating（#589，读自己这张单
 //   已打的分，只返回数字不带 Rating 对象）/ acceptWarrantyClaim /
@@ -40,8 +41,9 @@
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
 //   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
 //   confirmDisputeVerdict（#424，同走 disputes 参数）——这些资金命令只有
-//   财务权限能调，普通运营（含未设权限）和其他角色一律 403，advanceToNow 两种 Operator 权限
-//   都能调（ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
+//   财务权限能调，普通运营（含未设权限）和其他角色一律 403，
+//   advanceToNow 两种 Operator 权限都能调（ADR 0006，
+//   operator_permission 列见 #216）；getJob / listOpenJobs /
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
 //   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
 //   app/core/job-view.ts），getAssignment 按查看者裁剪定位、照片与备注
@@ -639,13 +641,14 @@ export function commandsFor(
   }
 
   /**
-   * 按查看者取出可见的 Job 及其 Assignment（getJob #587 起的可见性
-   * 判定，getJobRequesterRating #592 起共用）：待付款 / 支付失败的
-   * Job 对 Worker 按不存在处理（#581）；本单 Worker 例外（#387），
-   * 其余 Worker 按 Service Area / Category / 装备过滤。不可见与不
-   * 存在同样返回 undefined，不泄露原因（隐私：不能据此推断出 Job
-   * 地址与 Worker 常驻 suburb 的距离）。只做可见性，地址裁剪
-   * （jobViewFor）和 Dispute 结案裁剪留给各命令自己。
+   * 按查看者取出可见的 Job 及其 Assignment（getJob 的可见性判定，
+   * getJobRequesterRating #592 起共用）。可见性来源是两张票：#387
+   * （Worker 查 Job 按 Service Area / Category / 装备过滤，本单
+   * Worker 例外——Grab 之后即使改了 Service Area 也能看到自己那张
+   * 单）和 #581（待付款 / 支付失败的 Job 对 Worker 按不存在处理）。
+   * 不可见与不存在同样返回 undefined，不泄露原因（隐私：不能据此
+   * 推断出 Job 地址与 Worker 常驻 suburb 的距离）。只做可见性，地址
+   * 裁剪（jobViewFor）和 Dispute 结案裁剪留给各命令自己。
    */
   async function visibleJobAndAssignment(
     jobId: string,
