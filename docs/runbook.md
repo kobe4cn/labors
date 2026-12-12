@@ -63,7 +63,8 @@ npm run scheduler
 ```
 
 - **怎么跑**：用和 Web 相同的镜像另起一个容器，启动命令改成
-  `npm run scheduler`（即 `node build/scheduler/scheduler-cli.js`）。
+  `npm run scheduler`（即 `node build/scheduler/scheduler-cli.js`）；
+  容器健康检查用下面「调度进程健康检查（#790）」的命令。
   镜像运行阶段已带上完整 `build/`（包括 `build/scheduler/`），
   `npm run build` 在打 Web 产物的同时也用 `vite.scheduler.config.ts`
   打出了这个入口，不需要单独构建。
@@ -90,3 +91,34 @@ npm run scheduler
 - **停止**：收到 SIGTERM 后等本轮结束再退出由 #561 实现，目前还没合并
   ——现在收到信号进程直接终止。编排平台的停止宽限期要比一轮的耗时长
   （#561 合并后也要遵守这条）。
+
+## 调度进程健康检查（#790）
+
+调度进程是单副本常驻进程，挂了不会有请求失败来暴露——用下面这条命令
+检查它是否还在推进（Web 的 `/healthz` 复用同一判定，是 #567 的下一张
+子票）：
+
+```sh
+npm run scheduler:health
+```
+
+- **怎么跑**：`node build/scheduler/scheduler-health-cli.js`（即
+  `npm run scheduler:health`），在带 `build/` 的镜像或仓库检出里执行；
+  只读 `DATABASE_URL`（必需）和可选的 `ADVANCE_STALE_AFTER_MS`，不需要
+  照片存储、`SESSION_SECRET`、`APP_ORIGIN`。跑完即退出，适合当部署平台
+  的容器健康检查 / 存活探针，不影响调度进程本身。
+- **退出码**：0 = 健康（`system_state.last_advanced_at` 距今不超过
+  阈值）；1 = 不健康（超过阈值、从未推进、连不上库或
+  `ADVANCE_STALE_AFTER_MS` 非法）。stdout 打一行
+  「距上次推进 N 秒 / 阈值 M 秒」（从未推进时是「从未推进 / 阈值 M 秒」），
+  不含业务数据；失败原因打在 stderr。
+- **阈值变量**：`ADVANCE_STALE_AFTER_MS`，毫秒、正整数，不设时默认
+  600000（10 分钟）。建议不低于 `ADVANCE_INTERVAL_MS` 的 2 倍——阈值
+  比间隔还小的话，一轮正常耗时（或一次短暂卡顿）就会误报。
+- **告警建议**：
+  - 单次退出码 1 先不动作：一轮推进慢、数据库抖动都会造成瞬时超阈，
+    连续 2–3 次退出码 1 再告警或重启，避免抖动告警风暴。
+  - 新库（或清库后）从未推进时退出码恒为 1：调度进程第一轮跑完前这是
+    正常的，接入告警时把「部署后前几分钟」考虑进去。
+  - 调度进程每轮全失败时 `last_advanced_at` 不更新（只在整轮成功后写），
+    这条检查能发现「进程活着但每轮都报错」的状态，别只盯进程存活。
