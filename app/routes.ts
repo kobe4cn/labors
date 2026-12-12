@@ -10,6 +10,8 @@ export default [
   route("login", "routes/login.tsx"),
   route("lang", "routes/lang.tsx"),
   route("logout", "routes/logout.tsx"),
+  // 只读健康检查（#791）：资源路由，不进任何布局、不需要登录。
+  route("healthz", "routes/healthz.ts"),
   route("dev/ui", "routes/dev.ui.tsx"),
   route("photos/:ref", "routes/photos.tsx"),
   // /requester 本身 302 到 /requester/jobs。这条登记在 Requester 布局之外：
