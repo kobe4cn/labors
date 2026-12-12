@@ -1,5 +1,7 @@
 // 记录调用的假支付网关（#466 从 fakes.ts 拆出；#515 扩展收款三方法）。
 
+import { randomUUID } from "node:crypto";
+
 import type { Cents } from "../money";
 import type {
   CreatePaymentIntentInput,
@@ -88,7 +90,11 @@ export class FakePaymentGateway implements PaymentGateway {
       }
       return { ...existing };
     }
-    const id = `pi_fake_${this.nextReference++}`;
+    // 意图 id 不走 nextReference 自增：e2e / seed-demo 每次组装都 new 一个
+    // 本类，跨实例的自增会从头数，同一个库里第二次发布就撞
+    // job_payments.payment_intent_id 的唯一约束。真实网关的意图 id 本就
+    // 全局唯一（约束按这个语义建），fake 用随机后缀对齐（#694）。
+    const id = `pi_fake_${randomUUID()}`;
     const intent: PaymentIntentInfo = input.customer
       ? // 离线扣款已确认：停在 processing 模拟异步结算，测试用 succeed(id)
         // 推进到 succeeded（ADR 0010：离线扣卡可能被要求验证、失败）

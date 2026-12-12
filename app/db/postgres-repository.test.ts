@@ -2287,8 +2287,11 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
-    // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）。
-    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_530 }]);
+    // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）：
+    // 发布只创建挂在 Job 上的收款意图，不再 charge。
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,
       publishedBy: "requester-2",

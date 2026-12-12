@@ -279,9 +279,10 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     )) as Response;
 
     expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
     // Service Fee 按预置费率 5% + $0.30：100_000_000 → 5_000_030。
-    expect(state.gateway!.charges).toEqual([
-      expect.objectContaining({ requesterId: "requester-1", amount: 105_000_030 }),
+    expect(state.gateway!.paymentIntents).toMatchObject([
+      { jobId, amount: 105_000_030 },
     ]);
   });
 });
@@ -778,8 +779,8 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     const jobId = (response.headers.get("Location") ?? "").split("/").pop();
     const job = await state.repo!.getJob(jobId!);
     expect(job?.price).toBe(15_000);
-    expect(state.gateway!.charges).toEqual([
-      expect.objectContaining({ requesterId: "requester-1", amount: 15_780 }),
+    expect(state.gateway!.paymentIntents).toMatchObject([
+      { jobId: job!.id, amount: 15_780 },
     ]);
   });
 });
@@ -1048,8 +1049,8 @@ describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () =
     const jobId = (response.headers.get("Location") ?? "").split("/").pop();
     const job = await state.repo!.getJob(jobId!);
     expect(job?.requiredEquipment).toEqual(["ute", "trailer"]);
-    expect(state.gateway!.charges).toEqual([
-      expect.objectContaining({ requesterId: "requester-1" }),
+    expect(state.gateway!.paymentIntents).toMatchObject([
+      { jobId: job!.id },
     ]);
   });
 
@@ -1206,8 +1207,8 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
     const jobId = (response.headers.get("Location") ?? "").split("/").pop();
     const job = await state.repo!.getJob(jobId!);
     expect(job?.requiredCredentials).toEqual(["electrician", "police-vetting"]);
-    expect(state.gateway!.charges).toEqual([
-      expect.objectContaining({ requesterId: "requester-1" }),
+    expect(state.gateway!.paymentIntents).toMatchObject([
+      { jobId: job!.id },
     ]);
   });
 

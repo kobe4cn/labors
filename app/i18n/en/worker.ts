@@ -169,6 +169,24 @@ export default {
   "worker.me.error.outOfRange":
     "The radius must be a whole number from 1 to 200.",
   "worker.me.error.notFound": "We couldn't find this suburb and city combination.",
+  // 短信推送卡片（#651）：免打扰时段与每日上限，全部留空 = 不限
+  "worker.me.sms.section": "Text alerts",
+  "worker.me.sms.description":
+    "We'll text you when a new job matches you. Set quiet hours (24-hour HH:MM, e.g. 22:00) and a daily cap; leave everything empty for no limits.",
+  "worker.me.sms.field.quietStart": "Quiet hours start",
+  "worker.me.sms.field.quietEnd": "Quiet hours end",
+  "worker.me.sms.field.dailySmsLimit": "Daily text limit",
+  "worker.me.sms.save": "Save",
+  "worker.me.sms.saved": "Alert settings saved.",
+  // 短信偏好表单的错误码（#651）：invalid / invalidTime / limitOutOfRange /
+  // pairRequired 来自表单解析，profileRequired 来自 action（先填资料）
+  "worker.me.error.invalidTime": "Enter a time in 24-hour HH:MM format (00:00–23:59).",
+  "worker.me.error.limitOutOfRange":
+    "The daily limit must be a whole number from 0 to 50.",
+  "worker.me.error.pairRequired":
+    "Set both the quiet hours start and end, or leave both empty.",
+  "worker.me.error.profileRequired":
+    "Fill in your service area, categories and equipment above before setting text alerts.",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定；数字由组件拼
   //（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "Tier",

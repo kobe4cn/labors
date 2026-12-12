@@ -110,15 +110,20 @@ vi.mock("../env.server", async () => ({
   isProduction: () => state.production,
 }));
 
-// #693：包装换成记录调用的替身（返回 inner 本身）——这里只断言组装
-// 接线（非生产包、生产不包）；withInstantPayment 自身的行为在
-// app/core/fakes/instant-payment.test.ts。
-vi.mock("./fakes/instant-payment", () => ({
-  withInstantPayment: (inner: Marketplace) => {
-    state.instantWraps.push(inner);
-    return inner;
-  },
-}));
+// #693：包装换成记录调用的替身（记录后委托真包装）——这里只断言组装
+// 接线（非生产包、生产不包）；#694 起 publishJob 落 pendingPayment，
+// 真包装的 confirmJobPayment 才把 Job 转 open；withInstantPayment 自身
+// 的行为在 app/core/fakes/instant-payment.test.ts。
+vi.mock("./fakes/instant-payment", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./fakes/instant-payment")>();
+  return {
+    withInstantPayment: (inner: Marketplace) => {
+      state.instantWraps.push(inner);
+      return actual.withInstantPayment(inner);
+    },
+  };
+});
 
 beforeEach(() => {
   state.repo = new InMemoryRepository();
@@ -236,8 +241,11 @@ describe("getServerMarketplace", () => {
         },
       }),
     ).rejects.toThrow(/支付网关尚未接入/);
-    // 扣款失败的单不落库（先转账后记账，两步都没走）。
-    expect(await state.repo!.listJobs()).toEqual([]);
+    // #694：先落库后创建意图——网关失败的单已落库，但转 paymentFailed
+    // 不发布（failJobPayment），Worker 看不到。
+    expect(await state.repo!.listJobs()).toEqual([
+      expect.objectContaining({ status: "paymentFailed" }),
+    ]);
 
     // payout：先在账本造一笔 PAYABLE 余额，runPayout 转账时调网关。
     await state.repo!.appendLedgerEntry({

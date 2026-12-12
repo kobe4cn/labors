@@ -151,6 +151,22 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.error.invalid": "这个值无效。",
   "worker.me.error.outOfRange": "半径必须是 1 到 200 的整数。",
   "worker.me.error.notFound": "查不到这个城区和城市的组合。",
+  // 短信推送卡片（#651）：免打扰时段与每日上限，全部留空 = 不限
+  "worker.me.sms.section": "短信推送",
+  "worker.me.sms.description":
+    "有匹配你的新工单时我们会发短信通知。可设置免打扰时段（24 小时制 HH:MM，如 22:00）和每日短信上限，全部留空表示不限。",
+  "worker.me.sms.field.quietStart": "免打扰开始",
+  "worker.me.sms.field.quietEnd": "免打扰结束",
+  "worker.me.sms.field.dailySmsLimit": "每日短信上限",
+  "worker.me.sms.save": "保存",
+  "worker.me.sms.saved": "推送设置已保存。",
+  // 短信偏好表单的错误码（#651）：invalid / invalidTime / limitOutOfRange /
+  // pairRequired 来自表单解析，profileRequired 来自 action（先填资料）
+  "worker.me.error.invalidTime": "请输入 24 小时制的 HH:MM 时刻（00:00–23:59）。",
+  "worker.me.error.limitOutOfRange": "每日上限必须是 0 到 50 的整数。",
+  "worker.me.error.pairRequired": "免打扰的开始和结束要同时填写，或同时留空。",
+  "worker.me.error.profileRequired":
+    "请先在上方填好接单范围、类目和设备，再设置短信推送。",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定（新人、熟练、资深、认证）；
   // 数字由组件拼（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "等级",
