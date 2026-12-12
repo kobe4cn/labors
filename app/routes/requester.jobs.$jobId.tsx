@@ -14,7 +14,10 @@
 // 显示退款金额区。加价依赖网关（未接入时前后端都拦），降价与取消
 // 只记账，生产也能用。
 // #601 加批准 / 拒绝待批准 Variation 的 action（intent=approveVariation /
-// rejectVariation）：只做服务端，Variation 区块与按钮在 #401 拆 2/2。
+// rejectVariation）；#602（#401 拆 2/2）加 Variation 区块与按钮：待批准
+// 时显示追加金额、说明与批准要付的追加 Service Fee（单独一行），批准后
+// 价格区把发布时的 Service Fee 与追加部分分开展示（ADR 0004 第 4 条，
+// 不合并成一个数），拒绝后显示「已拒绝」。
 import { useState } from "react";
 import {
   data,
@@ -38,7 +41,11 @@ import {
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { isRatingRejectedError } from "../core/rating";
-import { hasPendingVariation, isVariationExpired } from "../core/variation";
+import {
+  hasPendingVariation,
+  isVariationExpired,
+  variationServiceFee,
+} from "../core/variation";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -163,6 +170,49 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               .at(-1)?.amount ?? 0,
         }
       : null;
+  // Variation 展示数据（#602）：全部从 repo / ledger 现算，不留进程内
+  // 状态（多实例部署）。只下发展示需要的字段；超时判定与 action 同源
+  // 用 new Date()（生产时钟，见 marketplace.server.ts）。
+  const latestVariation = assignment?.variations.at(-1) ?? null;
+  const variation =
+    latestVariation === null
+      ? null
+      : {
+          amount: latestVariation.amount,
+          noteText: latestVariation.note.text,
+          status: latestVariation.status,
+        };
+  const variationActionable =
+    assignment !== undefined &&
+    assignment.status === "checkedIn" &&
+    hasPendingVariation(assignment) &&
+    !isVariationExpired(assignment, new Date());
+  // 没有 Category 快照的旧单算不出追加 Service Fee（批准也必然失败）：
+  // null，页面只渲染「拒绝」。
+  const pendingVariationFeeCents =
+    variationActionable &&
+    assignment !== undefined &&
+    job.category !== undefined
+      ? variationServiceFee(
+          assignment.variations[assignment.variations.length - 1].amount,
+          job.category.serviceFeeRate,
+        )
+      : null;
+  const approvedVariationCents = (assignment?.variations ?? [])
+    .filter((entry) => entry.status === "approved")
+    .reduce((sum, entry) => sum + entry.amount, 0);
+  // 已收的追加 Service Fee：本 Job 账本里 memo "Variation Service Fee"
+  // 且汇入 FEE 的合计（过滤写法同上面的退款区）。发布时的 Service Fee
+  // 从净额里减掉追加部分——row.serviceFeeCents 批准后会含追加，直接用
+  // 会把两笔混成一个数（ADR 0004 分列展示）。
+  const variationServiceFeeCents = ledger
+    .filter(
+      (entry) =>
+        entry.jobId === job.id &&
+        entry.memo === "Variation Service Fee" &&
+        entry.to === "FEE",
+    )
+    .reduce((sum, entry) => sum + entry.amount, 0);
   return {
     lang,
     title: row.title,
@@ -171,6 +221,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
+    publishServiceFeeCents: row.serviceFeeCents - variationServiceFeeCents,
+    variation,
+    variationActionable,
+    pendingVariationFeeCents,
+    approvedVariationCents,
+    variationServiceFeeCents,
     acceptance,
     myRating,
     canEdit: row.status === "open",
@@ -426,6 +482,12 @@ export default function RequesterJobDetailPage() {
     timeWindowText,
     jobPriceCents,
     serviceFeeCents,
+    publishServiceFeeCents,
+    variation,
+    variationActionable,
+    pendingVariationFeeCents,
+    approvedVariationCents,
+    variationServiceFeeCents,
     acceptance,
     myRating,
     canEdit,
@@ -502,17 +564,23 @@ export default function RequesterJobDetailPage() {
       ? t(lang, `worker.assignment.rating.error.${actionData.fieldErrors.score}`)
       : undefined;
 
-  // 409 的冲突文案按 intent 区分（#591）：rate 是评分专用的（已评过 /
-  // 状态不可评共用一条），accept（无 intent）与改价 / 取消沿用各自文案。
+  // 409 的冲突文案按 intent 区分（#591、#602）：rate 是评分专用的
+  //（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation 的各自一条，
+  // accept（无 intent）与改价 / 取消沿用各自文案。
   // 不用嵌套三元，这里先算好再渲染。
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
-    if ("intent" in actionData && actionData.intent === "rate") {
-      conflictText = t(lang, "requester.jobDetail.rating.conflict");
-    } else if ("intent" in actionData) {
-      conflictText = t(lang, "requester.jobDetail.editConflict");
-    } else {
+    if (!("intent" in actionData)) {
       conflictText = t(lang, "requester.jobDetail.acceptance.conflict");
+    } else if (actionData.intent === "rate") {
+      conflictText = t(lang, "requester.jobDetail.rating.conflict");
+    } else if (
+      actionData.intent === "approveVariation" ||
+      actionData.intent === "rejectVariation"
+    ) {
+      conflictText = t(lang, "requester.jobDetail.variation.conflict");
+    } else {
+      conflictText = t(lang, "requester.jobDetail.editConflict");
     }
   }
 
@@ -551,11 +619,90 @@ export default function RequesterJobDetailPage() {
         <PriceBreakdown
           audience="requester"
           jobPriceCents={jobPriceCents}
-          serviceFeeCents={serviceFeeCents}
+          serviceFeeCents={publishServiceFeeCents}
           labels={priceLabels}
           lang={lang}
         />
+        {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
+           （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行），不加
+            总计行——四项合并成一个数违反 ADR 0004 第 4 条。 */}
+        {approvedVariationCents > 0 && (
+          <div className="mt-2 text-sm">
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.approvedAmountLabel")}
+              </span>
+              <Money cents={approvedVariationCents} lang={lang} />
+            </div>
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+              </span>
+              <Money cents={variationServiceFeeCents} lang={lang} />
+            </div>
+          </div>
+        )}
       </Card>
+      {/* 待批准的 Variation（#602）：追加金额、说明与批准要付的追加
+          Service Fee 单独一行（ADR 0004 分列），批准 / 拒绝走 #601 的
+          action。没有 Category 快照（fee 为 null）或网关不可用时批准
+          走不通（action 是 503 / Core 抛错），只渲染「拒绝」。 */}
+      {variationActionable && variation !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.variation.title")}
+          </h2>
+          <div className="mt-2 text-sm">
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.variation.amountLabel")}
+              </span>
+              <Money cents={variation.amount} lang={lang} />
+            </div>
+            {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
+            <p className="mt-2 text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.variation.noteLabel")}
+            </p>
+            <p className="whitespace-pre-line text-sm">{variation.noteText}</p>
+            {pendingVariationFeeCents !== null && (
+              <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+                </span>
+                <Money cents={pendingVariationFeeCents} lang={lang} />
+              </div>
+            )}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-3">
+            {paymentAvailable && pendingVariationFeeCents !== null && (
+              <Form method="post">
+                <input type="hidden" name="intent" value="approveVariation" />
+                <Button type="submit" disabled={busy}>
+                  {t(lang, "requester.jobDetail.variation.approve")}
+                </Button>
+              </Form>
+            )}
+            <Form method="post">
+              <input type="hidden" name="intent" value="rejectVariation" />
+              <Button type="submit" variant="secondary" disabled={busy}>
+                {t(lang, "requester.jobDetail.variation.reject")}
+              </Button>
+            </Form>
+          </div>
+        </Card>
+      )}
+      {/* 最后一条已被拒绝（#602；含满 2 小时视为拒绝、免责退出）：显示
+          「已拒绝」，没有按钮——再提一条由 Worker 发起。 */}
+      {!variationActionable && variation?.status === "rejected" && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.variation.title")}
+          </h2>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {t(lang, "requester.jobDetail.variation.rejected")}
+          </p>
+        </Card>
+      )}
       {/* 改价 / 取消入口（#394）只对 open 的单显示；被 Grab、取消后整块
           消失（loader 重读后 canEdit 变 false）。 */}
       {canEdit && (

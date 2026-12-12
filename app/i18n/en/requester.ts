@@ -160,4 +160,19 @@ export default {
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   "requester.jobDetail.editConflict":
     "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
+  // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加 Service Fee
+  // 分开展示（ADR 0004 第 4 条），不合并成一个数。
+  "requester.jobDetail.variation.title": "Variation from the worker",
+  "requester.jobDetail.variation.amountLabel": "Additional amount",
+  "requester.jobDetail.variation.noteLabel": "Details",
+  "requester.jobDetail.variation.serviceFeeLabel": "Additional Service Fee",
+  // 批准后的两行（在价格明细下方，无总计行）。
+  "requester.jobDetail.variation.approvedAmountLabel":
+    "Approved additional amount",
+  "requester.jobDetail.variation.approve": "Approve",
+  "requester.jobDetail.variation.reject": "Reject",
+  "requester.jobDetail.variation.rejected": "Rejected",
+  // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
+  "requester.jobDetail.variation.conflict":
+    "This variation can no longer be responded to here. Refresh to see the latest status.",
 } as const;

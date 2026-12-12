@@ -27,6 +27,18 @@ const DETAIL_BASE = {
   refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
+  // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
+  // 发布时的 Service Fee 没有追加时与 serviceFeeCents 相同）。
+  variation: null as {
+    amount: number;
+    noteText: string;
+    status: "pending" | "approved" | "rejected";
+  } | null,
+  variationActionable: false,
+  pendingVariationFeeCents: null as number | null,
+  approvedVariationCents: 0,
+  variationServiceFeeCents: 0,
+  publishServiceFeeCents: 900,
 };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
@@ -44,12 +56,16 @@ type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
 
 const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
 
-/** action 返回的数据形状（#394 / #591）：accept 的 409 不带 intent，
- * 改价 / 取消 / 评分的各带自己的 intent；改价的 400 带字段错误码与
- * 原样回传的输入，评分的只有字段错误码。 */
+/** action 返回的数据形状（#394 / #591 / #602）：accept 的 409 不带
+ * intent，改价 / 取消 / 评分 / 批准拒绝 Variation 的各带自己的 intent；
+ * 改价的 400 带字段错误码与原样回传的输入，评分的只有字段错误码。 */
 type DetailActionData =
   | { conflict: true }
   | { conflict: true; intent: "changePrice" | "cancel" | "rate" }
+  | {
+      conflict: true;
+      intent: "approveVariation" | "rejectVariation";
+    }
   | { fieldErrors: { price: string }; priceValue: string }
   | { fieldErrors: { score: string } };
 
@@ -421,5 +437,173 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("平台服务费");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
+  const PENDING: DetailData = {
+    ...DETAIL,
+    status: "checkedIn",
+    canEdit: false,
+    variationActionable: true,
+    variation: { amount: 2500, noteText: "Stairs", status: "pending" },
+    pendingVariationFeeCents: 125,
+  };
+
+  it("待批准：追加金额、说明、追加 Service Fee 单独一行与「批准」「拒绝」按钮都在", () => {
+    const html = renderDetail(PENDING);
+
+    expect(html).toContain("Variation from the worker");
+    expect(html).toContain("Additional amount");
+    expect(html).toContain("Stairs");
+    expect(html).toContain("Additional Service Fee");
+    // 追加金额与追加 Service Fee 各出现一次（单独两行，不合并成一个数）。
+    expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
+    // 两个按钮各自带 hidden intent（#601 的 action 分发）。
+    expect(html).toContain('name="intent" value="approveVariation"');
+    expect(html).toContain('name="intent" value="rejectVariation"');
+    expect(html).toContain(">Approve</button>");
+    expect(html).toContain(">Reject</button>");
+  });
+
+  it("待批准：价格明细的 Service Fee 用发布时的净额，不含待批准的追加（ADR 0004）", () => {
+    const html = renderDetail(PENDING);
+
+    // checkedIn 没有取消确认框（open 才有）：明细行的 Service Fee 与
+    // 合计各一次，都是发布口径（900 / 12000+900）。
+    expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  it("网关不可用（paymentAvailable false）：不渲染「批准」，「拒绝」仍在", () => {
+    const html = renderDetail({ ...PENDING, paymentAvailable: false });
+
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).not.toContain(">Approve</button>");
+    expect(html).toContain('name="intent" value="rejectVariation"');
+    expect(html).toContain(">Reject</button>");
+  });
+
+  it("没有 Category 快照（pendingVariationFeeCents null）：不渲染「批准」与追加 Service Fee 行", () => {
+    const html = renderDetail({ ...PENDING, pendingVariationFeeCents: null });
+
+    expect(html).not.toContain("Additional Service Fee");
+    expect(html).not.toContain("NZ$1.25");
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).toContain('name="intent" value="rejectVariation"');
+  });
+
+  it("已批准：四行金额分开（原 Job 价格、发布时 Service Fee、已批准追加金额、追加 Service Fee），无按钮", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "approved" },
+      approvedVariationCents: 2500,
+      variationServiceFeeCents: 125,
+      publishServiceFeeCents: 900,
+    });
+
+    // 四个金额各出现一次；合计行仍是发布口径（12000 + 900）。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
+    expect(html).toContain("Approved additional amount");
+    expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
+    expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+    // 没有把它们合并成一个数的行（155.25 = 四项之和、26.25 = 追加两项之和）。
+    expect(html).not.toContain("NZ$155.25");
+    expect(html).not.toContain("NZ$26.25");
+    // 已回应过：没有批准 / 拒绝按钮。
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).not.toContain('name="intent" value="rejectVariation"');
+  });
+
+  it("已拒绝：显示「已拒绝」，无按钮", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "rejected" },
+    });
+
+    expect(html).toContain("Rejected");
+    expect(html).not.toContain('name="intent" value="approveVariation"');
+    expect(html).not.toContain('name="intent" value="rejectVariation"');
+  });
+
+  it("批准 / 拒绝的 409（conflict + intent）：显示 variation.conflict 文案而不是改价的", () => {
+    const html = renderDetail(
+      PENDING,
+      "en",
+      { conflict: true, intent: "approveVariation" },
+    );
+
+    expect(html).toContain(
+      "This variation can no longer be responded to here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("can&#x27;t be changed or cancelled here");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
+  it("待批准：中文文案、追加金额与追加 Service Fee 两行、两个按钮", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        variationActionable: true,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "pending" },
+        pendingVariationFeeCents: 125,
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("Worker 提出的 Variation");
+    expect(html).toContain("追加金额");
+    expect(html).toContain("需要额外更换水龙头");
+    expect(html).toContain("追加的平台服务费");
+    expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
+    expect(html).toContain(">批准</button>");
+    expect(html).toContain(">拒绝</button>");
+  });
+
+  it("已批准：中文两行标签分开，无按钮", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "approved" },
+        approvedVariationCents: 2500,
+        variationServiceFeeCents: 125,
+        publishServiceFeeCents: 900,
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("已批准的追加金额");
+    expect(html).toContain("追加的平台服务费");
+    expect(html).not.toContain(">批准</button>");
+    expect(html).not.toContain(">拒绝</button>");
+  });
+
+  it("已拒绝：显示「已拒绝」，无按钮", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "rejected" },
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("已拒绝");
+    expect(html).not.toContain(">批准</button>");
+    expect(html).not.toContain(">拒绝</button>");
   });
 });

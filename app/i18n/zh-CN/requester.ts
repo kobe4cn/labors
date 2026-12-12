@@ -141,6 +141,20 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
+  // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费
+  // 分开展示（ADR 0004 第 4 条），不合并成一个数。
+  "requester.jobDetail.variation.title": "Worker 提出的 Variation",
+  "requester.jobDetail.variation.amountLabel": "追加金额",
+  "requester.jobDetail.variation.noteLabel": "追加说明",
+  "requester.jobDetail.variation.serviceFeeLabel": "追加的平台服务费",
+  // 批准后的两行（在价格明细下方，无总计行）。
+  "requester.jobDetail.variation.approvedAmountLabel": "已批准的追加金额",
+  "requester.jobDetail.variation.approve": "批准",
+  "requester.jobDetail.variation.reject": "拒绝",
+  "requester.jobDetail.variation.rejected": "已拒绝",
+  // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
+  "requester.jobDetail.variation.conflict":
+    "这条 Variation 已无法在这里回应，刷新后查看最新状态。",
 };
 
 export default zhCN;

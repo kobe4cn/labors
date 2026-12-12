@@ -774,6 +774,194 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
   });
 });
 
+describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () => {
+  /** loader 下发的 Variation 展示字段（#602）。 */
+  type VariationLoaderData = {
+    variation: { amount: number; noteText: string; status: string } | null;
+    variationActionable: boolean;
+    pendingVariationFeeCents: number | null;
+    approvedVariationCents: number;
+    variationServiceFeeCents: number;
+    publishServiceFeeCents: number;
+    serviceFeeCents: number;
+  };
+
+  /**
+   * 发布过的单（账本里有发布时的 Service Fee 630）推进到有待批准
+   * Variation：worker-1 抢单、签到（带定位）后提出追加 NZ$25。区别于
+   * #601 的 seedPendingVariation（seedOpenJob 不写发布费分录）：本组
+   * 用例要断言发布时的 Service Fee 与追加部分分开。
+   */
+  async function seedPendingVariationOnPublishedJob(marketplace: Marketplace) {
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: CHECK_IN_LOCATION,
+    });
+    const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    return { job, assignment: proposed };
+  }
+
+  it("待批准：下发最后一条（金额 / 说明 / 状态），可回应，追加 Service Fee 只收比例部分", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariationOnPublishedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    expect(data.variation).toEqual({
+      amount: 2500,
+      noteText: "Stairs",
+      status: "pending",
+    });
+    expect(data.variationActionable).toBe(true);
+    // general-repair 快照 500bps + 固定 30：追加 2500 的 Service Fee 只收
+    // 比例部分 125（#18 的决定）。
+    expect(data.pendingVariationFeeCents).toBe(125);
+    // 还没有已批准的：四个汇总字段都是 0 / 发布净额。
+    expect(data.approvedVariationCents).toBe(0);
+    expect(data.variationServiceFeeCents).toBe(0);
+    expect(data.publishServiceFeeCents).toBe(630);
+    expect(data.serviceFeeCents).toBe(630);
+  });
+
+  it("批准后：publishServiceFeeCents 不变，追加金额与追加 Service Fee 分开下发（ADR 0004）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariationOnPublishedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+    );
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    expect(data.variation).toEqual({
+      amount: 2500,
+      noteText: "Stairs",
+      status: "approved",
+    });
+    expect(data.variationActionable).toBe(false);
+    expect(data.pendingVariationFeeCents).toBeNull();
+    // 追加金额与追加 Service Fee 各自下发；发布时的 Service Fee 不把
+    // 追加部分算进去（直接用 row.serviceFeeCents 会得 755，两笔混成
+    // 一个数违反 ADR 0004）。
+    expect(data.approvedVariationCents).toBe(2500);
+    expect(data.variationServiceFeeCents).toBe(125);
+    expect(data.publishServiceFeeCents).toBe(630);
+    expect(data.serviceFeeCents).toBe(755);
+  });
+
+  it("拒绝后：下发 rejected，被拒的不计入追加金额与追加 Service Fee", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariationOnPublishedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rejectVariation" }, { Cookie: cookie }),
+    );
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    expect(data.variation).toEqual({
+      amount: 2500,
+      noteText: "Stairs",
+      status: "rejected",
+    });
+    expect(data.variationActionable).toBe(false);
+    expect(data.pendingVariationFeeCents).toBeNull();
+    expect(data.approvedVariationCents).toBe(0);
+    expect(data.variationServiceFeeCents).toBe(0);
+    expect(data.publishServiceFeeCents).toBe(630);
+  });
+
+  it("满 2 小时未回应、推进还没跑到：variationActionable false（不显示按钮）", async () => {
+    // loader 按 new Date() 判断超时（与 action 同源）：系统时间与 fake
+    // clock 同步拨动，登录也在同一时间线上（写法同 #601 的超时用例）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2027-01-10T08:00:00Z"));
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      workerRouteState.clock!.set(new Date("2027-01-10T08:00:00Z"));
+      const { job } = await seedPendingVariationOnPublishedJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      workerRouteState.clock!.advance(3 * 60 * 60 * 1000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      )) as VariationLoaderData;
+
+      // 视为已拒绝：不显示按钮，也拿不到追加 Service Fee（fee 为 null）。
+      expect(data.variation?.status).toBe("pending");
+      expect(data.variationActionable).toBe(false);
+      expect(data.pendingVariationFeeCents).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("没有 Category 快照的旧单：variationActionable true 但追加 Service Fee 为 null（只渲染拒绝）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // legacy 旧 Job 对 Worker 不可见（#387）：直接 claim 成为本单 Worker
+    //（写法同 worker.jobs.$jobId.test.ts 的旧单用例）。
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+      legacy: true,
+    });
+    const claimed = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    expect(claimed).toBeDefined();
+    await marketplace.checkIn("worker-1", claimed!.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: CHECK_IN_LOCATION,
+    });
+    await marketplace.proposeVariation("worker-1", claimed!.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    expect(data.variationActionable).toBe(true);
+    // 没有 Category 快照算不出追加 Service Fee（批准也必然失败）：
+    // 下发 null，页面不渲染「批准」。
+    expect(data.pendingVariationFeeCents).toBeNull();
+  });
+
+  it("没有 Variation（open）：variation null，汇总字段都是 0 / 发布净额", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    expect(data.variation).toBeNull();
+    expect(data.variationActionable).toBe(false);
+    expect(data.pendingVariationFeeCents).toBeNull();
+    expect(data.approvedVariationCents).toBe(0);
+    expect(data.variationServiceFeeCents).toBe(0);
+    expect(data.publishServiceFeeCents).toBe(630);
+  });
+});
+
 describe("/requester/jobs/:jobId action：改价（#394）", () => {
   it("降价：302 回本页，价格更新、账本记两笔退款差额、不向网关收款", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
