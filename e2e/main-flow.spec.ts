@@ -12,7 +12,7 @@
 // Requester 端的确认验收也走 UI）。仍在夹具推进、UI 步骤留 test.fixme 的：
 // 打回（Requester 详情页的打回按钮）。Payout 的执行由夹具代做（#376：
 // 生产页面没有执行按钮），打款页统计与历史行抽屉有真实断言。
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { localDayKey } from "../app/i18n/datetime";
@@ -920,6 +920,20 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No messages yet")).toHaveCount(0);
     // 发送成功后输入框清空，避免重复发送。
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
+
+    // 内容翻译（#806，票面 Browser check 1-2）：Worker 切到简体中文再发一条
+    // 中文消息（原文语言取发送者界面语言 zh-CN），下一个用例由英文界面的
+    // Requester 打开，验证没配 Key 时只显示中文原文。
+    await switchLang(page, "zh-CN", `/assignments/${assignmentId}/chat`);
+    await page.getByPlaceholder("输入消息").fill("你好，明天见");
+    await page.getByRole("button", { name: "发送" }).click();
+    await expect(
+      page.locator("li").filter({ hasText: "你好，明天见" }),
+    ).toHaveCount(1);
+    await expect(page.getByPlaceholder("输入消息")).toHaveValue("");
+    // 切回英文，不把语言偏好漏给后面的用例。
+    await switchLang(page, "en", `/assignments/${assignmentId}/chat`);
+    await expect(page.getByPlaceholder("Type a message")).toBeVisible();
   });
 
   test("requester-1 打开同一聊天页：看到 worker 的消息并回复（#105）", async () => {
@@ -928,6 +942,12 @@ test.describe.serial("主链路", () => {
 
     // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
     await expect(page.getByText("Hello from worker")).toBeVisible();
+    // 内容翻译（#806）：worker 用中文（zh-CN）发的消息，英文界面的
+    // Requester 打开时语言不同、会走翻译；E2E 没配 GOOGLE_TRANSLATE_API_KEY，
+    // 正文只显示中文原文——不出现「机器翻译」标记和「查看原文」入口。
+    await expect(page.getByText("你好，明天见")).toBeVisible();
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await expect(page.getByText("Show original")).toHaveCount(0);
 
     const body = page.getByPlaceholder("Type a message");
     await body.fill("Hi from requester");
@@ -1340,6 +1360,24 @@ test.describe.serial("主链路", () => {
       });
       // 默认收起：侧栏不占位（max-lg:hidden）。
       await expect(nav).toBeHidden();
+
+      // #814（票面 Browser check）：390 下页面本身不横向滚动，内容区
+      // 占满屏宽。main 与 root.tsx 的外包层都是 overflow-y-auto，x 方向
+      // 也被算成 auto，溢出只在这两层内部滚，document.scrollingElement
+      // 查不出来，所以两层分别断言（返回 scrollWidth − clientWidth，溢出
+      // 为正）；表格（约 700px：三个 w-36 输入格加勾选列）在 DataTable
+      // 外层 overflow-auto 容器里自己横滚。
+      const overflowOf = (locator: Locator) =>
+        locator.evaluate((el) => el.scrollWidth - el.clientWidth);
+      await expect
+        .poll(() => overflowOf(page.locator("main")))
+        .toBeLessThanOrEqual(0);
+      const rootWrap = page.locator("body > div.flex.min-h-0");
+      await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
+      const tableWrap = page.locator(
+        "div.overflow-auto.rounded-control.border.border-border",
+      );
+      await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
 
       // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
       // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
@@ -2108,6 +2146,32 @@ test.describe.serial("主链路", () => {
         operator.getByRole("row", { name: new RegExp(nameEn) }),
       ).toBeVisible();
 
+      // 3.5（#816）：同一个 id 再提交一次：停在新增页，id 字段下出现
+      // 重复错误，其他输入保留刚填的值（400 回填），已有行不被覆盖。
+      // 参数字段要填全：参数非法的 400 落在参数字段，走不到 duplicate。
+      await operator.goto("/operator/categories/new");
+      await operator.getByLabel("Key (id)").fill(categoryId);
+      await operator.getByLabel("Name (English)").fill(`Duplicate ${suffix}`);
+      await operator.getByLabel("Call-out Fee").fill("45");
+      await operator
+        .getByLabel("Service Fee (%)", { exact: true })
+        .fill("5");
+      await operator
+        .getByLabel("Service Fee (fixed)", { exact: true })
+        .fill("0.30");
+      await operator.getByLabel("Min. photos").fill("2");
+      await operator.getByLabel("Warranty (days)").fill("30");
+      await operator.getByRole("button", { name: "Create category" }).click();
+      await expect(operator).toHaveURL(/\/operator\/categories\/new$/);
+      await expect(
+        operator.getByText("This id already exists."),
+      ).toBeVisible();
+      await expect(operator.getByLabel("Key (id)")).toHaveValue(categoryId);
+      await expect(operator.getByLabel("Name (English)")).toHaveValue(
+        `Duplicate ${suffix}`,
+      );
+      await expect(operator.getByLabel("Call-out Fee")).toHaveValue("45");
+
       // 4. Requester 发布页下拉出现新类目（en 名称）并选中。
       const category = requester.getByLabel("Category");
       const option = category.locator(`option[value="${categoryId}"]`);
@@ -2258,6 +2322,23 @@ test.describe.serial("主链路", () => {
     await expect(operator.getByLabel("Key (id)")).toHaveValue("");
     await expect(operator.getByLabel("Name (English)")).toHaveValue("");
     await expect(operator.getByLabel("Name (简体中文)")).toHaveValue("");
+
+    // 6. 非法名称（超长）：错误文案落在名称输入框下并回填原值，列表不
+    //    多出一行（#817 浏览器验收沉淀：跨站 403 改 throw 后，400 的
+    //    回填 / 清空逻辑不变）。
+    const longName = "L".repeat(81);
+    await operator.getByLabel("Key (id)").fill(`test-e2e-cred-${suffix}-long`);
+    await operator.getByLabel("Name (English)").fill(longName);
+    await operator.getByLabel("Name (简体中文)").fill(nameZh);
+    await operator.getByRole("button", { name: "Add type" }).click();
+    await expect(
+      operator.getByText("Keep the name within 80 characters."),
+    ).toBeVisible();
+    await expect(operator.getByLabel("Name (English)")).toHaveValue(longName);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue(
+      `test-e2e-cred-${suffix}-long`,
+    );
+    await expect(rowById(`test-e2e-cred-${suffix}-long`)).toHaveCount(0);
   });
 
   // #395（票面验收 1）：Painting 配上 Price Guide 50–100 后，requester-1 的
@@ -2780,6 +2861,44 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toHaveCount(0);
+  });
+
+  // #814（票面 Browser check）：payouts 页 390 窄屏。operator-1（finance）
+  // 在 #376 用例末已登录（发码 60 秒限频，不再登录），历史里已有 #376 造的
+  // payout 行。断言与 #813 用例的 tiers 相同：main 与 root 外包层都不横向
+  // 溢出，页面本身不出横向滚动；历史表格在 DataTable 的 overflow-auto
+  // 容器里自己横滚。统计卡 grid 在 390 下单列堆叠，不参与横向溢出。
+  test("Payout 页窄屏：内容占满屏宽，历史表格在容器内横滚（#814）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.goto("/operator/payouts");
+      // 历史表有行（#376 造的 payout），页面确实在测有数据的布局。
+      const historySection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Payout history" }),
+      });
+      await expect(historySection.locator("tbody tr").first()).toBeVisible();
+
+      const overflowOf = (locator: Locator) =>
+        locator.evaluate((el) => el.scrollWidth - el.clientWidth);
+      await expect
+        .poll(() => overflowOf(page.locator("main")))
+        .toBeLessThanOrEqual(0);
+      const rootWrap = page.locator("body > div.flex.min-h-0");
+      await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
+      // 历史表格（较宽的金额 / 状态列）在容器内横滚；抽屉没开，页面上
+      // 只有历史这一个 DataTable 表格容器（统计卡不是 DataTable）。
+      const tableWrap = page
+        .locator("div.overflow-auto.rounded-control.border.border-border")
+        .first();
+      await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
+    } finally {
+      // 用完改回原视口，免得影响后面的用例（写法同 #813 用例）。
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
   });
 
   // #497（Credential 6/11，票面 Browser check）：Operator 审核队列。

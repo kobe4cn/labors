@@ -111,6 +111,21 @@ describe("createContentTranslator", () => {
     warn.mockRestore();
   });
 
+  it("Translator 为 null 时多次调用只 warn 1 次（#806：没配 Key 的日志去重）", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const translateContent = createContentTranslator(null, {
+      getOrCreate: async () => {
+        throw new Error("Translator 为 null 不应碰缓存");
+      },
+    });
+
+    await translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en");
+    await translateContent({ text: "搬冰箱", lang: "zh-CN" }, "en");
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
   it("Translator 抛错时返回 undefined，console.warn 一行且不含正文和报错原文", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const translator = new FlakyTranslator(1);

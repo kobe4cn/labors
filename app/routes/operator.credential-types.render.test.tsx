@@ -99,3 +99,29 @@ describe("/operator/credential-types 渲染：新增表单（#493）", () => {
     expect(html).toContain("已停用");
   });
 });
+
+describe("/operator/credential-types 渲染：actionData 防御（#226）", () => {
+  // action 曾 return 裸 403 Response，空 body 被解析成 "" 交给组件（#817
+  // 已改成 throw，这里是组件层的回归防线）。组件把 actionData 收成只认
+  // 对象的 formResult："" / null 一律按没有 action 数据渲染（表单默认值
+  // 为空、不显示错误文案，输出与没有 actionData 时逐字节一致）。
+  // 去掉对象判断，静态渲染的输出也一样（"".values 是 undefined），这组
+  // 用例不会变红；"" 让 formKey 变化、表单重挂只在两次渲染之间出现，要
+  // 客户端渲染环境才测得到（仓库没有 jsdom 一类依赖）。所以收窄抽成了
+  // 纯函数 formResultOf（app/form-result.ts），由它的单测锁住判断本身。
+  it.each([
+    { label: "空字符串", actionData: "" },
+    { label: "null", actionData: null },
+  ])(
+    "actionData 为非对象（$label）：渲染不抛错，页面内容和没有 actionData 时一致",
+    ({ actionData }) => {
+      const html = renderPage("en", actionData);
+
+      expect(html).toBe(renderPage("en"));
+      expect(html).toContain('value=""');
+      expect(html).not.toContain("This id already exists.");
+      expect(html).not.toContain("Fill in the name in both languages.");
+      expect(html).not.toContain("Enter a valid name.");
+    },
+  );
+});

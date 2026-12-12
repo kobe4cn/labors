@@ -170,7 +170,14 @@ export default function OperatorTiersPage() {
     {
       key: "tier",
       header: null,
-      render: (rule) => t(lang, `operator.tiers.tier.${rule.tier}`),
+      // #814：390 下表格在容器内横滚，行名列会被表格布局压到一字一行
+      // 竖排（中文档位名两字折两行），nowrap 保住水平可读；宽屏列宽
+      // 充裕不受影响。
+      render: (rule) => (
+        <span className="whitespace-nowrap">
+          {t(lang, `operator.tiers.tier.${rule.tier}`)}
+        </span>
+      ),
     },
     {
       key: "minCompletedJobs",

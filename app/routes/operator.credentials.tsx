@@ -87,11 +87,12 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  // 先挡来源再动库（同 app/routes/operator.credential-types.tsx）；跨站
-  // 请求在这里 return，不要 throw。
+  // 先挡来源再动库（同 app/routes/operator.credential-types.tsx）。403 要
+  // throw 交给 ErrorBoundary：return 裸 Response 会变成 actionData（空
+  // body 解析成 ""），组件取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
-    return forbidden;
+    throw forbidden;
   }
   const user = await requireOperator(request);
   const form = await readFormData(request);

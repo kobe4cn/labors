@@ -82,6 +82,9 @@ export default {
   "common.ui.language": "Language",
   "common.ui.userMenu": "Account menu",
   "common.ui.signOut": "Sign out",
+  // 内容翻译（#806，#28 拆）：TranslatedText 的标记与展开原文入口。
+  "common.translation.machineTranslated": "Machine translated",
+  "common.translation.showOriginal": "Show original",
   "common.devUi.section.layout": "Layout",
   "common.devUi.section.timeline": "Timeline",
   "common.devUi.section.table": "Data table",

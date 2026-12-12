@@ -26,6 +26,7 @@ import {
 } from "../core/credential-type";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
@@ -71,11 +72,12 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  // 先挡来源再动库（同 app/routes/operator.categories.new.tsx）；跨站请求
-  // 在这里 return，不要 throw。
+  // 先挡来源再动库（同 app/routes/operator.categories.new.tsx）。403 要
+  // throw 交给 ErrorBoundary：return 裸 Response 会变成 actionData（空
+  // body 解析成 ""），组件取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
-    return forbidden;
+    throw forbidden;
   }
   await requireOperator(request);
   const repo = getServerRepository();
@@ -163,14 +165,19 @@ export default function OperatorCredentialTypesPage() {
   // 成功新增会 redirect 回本页、组件不卸载，actionData 若原本就是
   // undefined 则 key 不变、输入框会留着旧 id 引导重复提交撞 duplicate，
   // 所以提交结束且没有 400 数据时 reset 表单。
+  // actionData 只认对象（#226，写法同 operator.tiers.tsx）：action 曾
+  // return 裸 403 Response，空 body 会以 "" 传进来。下面的 key 比较、
+  // reset 判断和回填都走 formResult，"" / null 一律按没有 action 数据
+  // 处理，不会让表单重挂或重置。
+  const formResult = formResultOf(actionData);
   const formRef = useRef<HTMLFormElement>(null);
-  const [seenActionData, setSeenActionData] = useState(actionData);
+  const [seenActionData, setSeenActionData] = useState(formResult);
   const [formKey, setFormKey] = useState(0);
-  if (seenActionData !== actionData) {
-    setSeenActionData(actionData);
+  if (seenActionData !== formResult) {
+    setSeenActionData(formResult);
     setFormKey((key) => key + 1);
   }
-  const filled: NewTypeValues = actionData?.values ?? {
+  const filled: NewTypeValues = formResult?.values ?? {
     id: "",
     nameEn: "",
     nameZh: "",
@@ -181,12 +188,12 @@ export default function OperatorCredentialTypesPage() {
     navigation.formData?.has("intent") !== true;
   const wasCreatingRef = useRef(false);
   useEffect(() => {
-    if (wasCreatingRef.current && !creating && !actionData) {
+    if (wasCreatingRef.current && !creating && !formResult) {
       formRef.current?.reset();
     }
     wasCreatingRef.current = creating;
-  }, [creating, actionData]);
-  const errors: NewTypeErrors = actionData?.errors ?? {};
+  }, [creating, formResult]);
+  const errors: NewTypeErrors = formResult?.errors ?? {};
   // id 与名称（core 的错误码）各走一套文案；duplicate 是路由自己扩展的。
   const errorForId = (): string | undefined => {
     const code = errors.id;

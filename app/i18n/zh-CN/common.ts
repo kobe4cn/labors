@@ -83,6 +83,9 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.ui.language": "语言",
   "common.ui.userMenu": "账户菜单",
   "common.ui.signOut": "退出登录",
+  // 内容翻译（#806，#28 拆）：TranslatedText 的标记与展开原文入口。
+  "common.translation.machineTranslated": "机器翻译",
+  "common.translation.showOriginal": "查看原文",
   "common.devUi.section.layout": "布局",
   "common.devUi.section.timeline": "时间线",
   "common.devUi.section.table": "数据表",

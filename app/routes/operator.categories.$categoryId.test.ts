@@ -401,14 +401,18 @@ describe("/operator/categories/:categoryId action：门禁", () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
-    const response = (await route.action(
-      actionArgs("plumbing", editForm(), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("plumbing", editForm(), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
 
-    expect(response.status).toBe(403);
+    // throw 的是裸 Response（不是 data()），直接读 .status。
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
     expect((await state.repo!.getCategory("plumbing"))!.callOutFee).toBe(8000);
   });
 
@@ -483,14 +487,18 @@ describe("/operator/categories/:categoryId action：门禁", () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
-    const response = (await route.action(
-      actionArgs("plumbing", intentForm("deactivate"), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs("plumbing", intentForm("deactivate"), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
 
-    expect(response.status).toBe(403);
+    // throw 的是裸 Response（不是 data()），直接读 .status。
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
     expect((await state.repo!.getCategory("plumbing"))!.active).toBe(true);
   });
 });

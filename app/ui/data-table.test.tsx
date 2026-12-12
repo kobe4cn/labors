@@ -34,6 +34,11 @@ describe("DataTable", () => {
 
     // sticky 放在 th 上（Chrome 不支持 sticky 的 thead/tr）。
     expect(html).toMatch(/<th[^>]*sticky top-0 bg-muted/);
+    // #814：390 窄屏下表头不折成一字一行，th 在窄屏（<1024，#813 的
+    // 收起侧栏区间）不换行；宽屏保持可折行——无条件 nowrap 会让表比
+    // 宽屏容器更宽（tiers 在 1280 溢出 55px）。表格的横向滚动由外层
+    // overflow-auto 容器承担。
+    expect(html).toMatch(/<th[^>]*max-lg:whitespace-nowrap/);
     expect(html).toMatch(/<th[^>]*text-right tabular-nums/);
     expect(html).toMatch(/<td[^>]*text-right tabular-nums/);
     expect(html).toContain("Row one");
