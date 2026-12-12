@@ -709,4 +709,26 @@ describe("新 Job 推送规则的服务端组装（#826）", () => {
       { userId: worker.id, event: { kind: "newJobAvailable", jobId: job.id } },
     ]);
   });
+
+  it("推送规则排在 Job 过期规则之后：同一轮里 Time Window 已开始的 open Job 先 expired，不推给匹配的 Worker（#943 验收补测）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    const worker = await createMatchingWorker();
+    const job = await publishOpenJobWithAddress(marketplace);
+
+    // 第一次推进就已过了 start：过期规则先把 Job 标成 expired，
+    // 推送规则只认 open，这一轮不能把它推出去。
+    vi.setSystemTime(new Date("2026-12-11T09:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(notifier.items.filter((n) => n.userId === worker.id)).toEqual([]);
+  });
 });
