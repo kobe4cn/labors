@@ -6,6 +6,7 @@ import enCategory from "./en/category";
 import enCommon from "./en/common";
 import enError from "./en/error";
 import enNotifications from "./en/notifications";
+import enOpenPhases from "./en/openPhases";
 import enOperator from "./en/operator";
 import enRating from "./en/rating";
 import enRequester from "./en/requester";
@@ -17,6 +18,7 @@ import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
 import zhCnNotifications from "./zh-CN/notifications";
+import zhCnOpenPhases from "./zh-CN/openPhases";
 import zhCnOperator from "./zh-CN/operator";
 import zhCnRating from "./zh-CN/rating";
 import zhCnRequester from "./zh-CN/requester";
@@ -34,6 +36,7 @@ const en = {
   ...enRequester,
   ...enError,
   ...enNotifications,
+  ...enOpenPhases,
   ...enOperator,
   ...enRating,
   ...enWorker,
@@ -47,6 +50,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnRequester,
   ...zhCnError,
   ...zhCnNotifications,
+  ...zhCnOpenPhases,
   ...zhCnOperator,
   ...zhCnRating,
   ...zhCnWorker,

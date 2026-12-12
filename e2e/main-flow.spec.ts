@@ -1212,6 +1212,68 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #737（票面 Browser check）：Operator 配置开放阶段时长。operator-2
+  // 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），这里直接
+  // 复用会话。收场把开场读到的配置原样写回去——后面的票（按阶段开放
+  // 抢单的可见性）要用这个配置，写回 30/10 之外的值会串场。
+  test("Operator 配置开放阶段时长：改 Priority Window 保存生效、负数被挡（#737）", async () => {
+    const page = operatorPage!;
+    const initial = await repo.getOpenPhaseConfig();
+    try {
+      // #737：Category 配置页页头有「Open phases」入口；点进去 URL 是
+      // /operator/open-phases。
+      await page.goto("/operator/categories");
+      await page.getByRole("link", { name: "Open phases" }).click();
+      await expect(page).toHaveURL(/\/operator\/open-phases$/);
+
+      // 开场：两个输入框显示迁移默认 30 / 10。
+      const favorite = page.getByLabel("Favorite-only period (minutes)");
+      const priority = page.getByLabel("Priority Window (minutes)");
+      await expect(favorite).toHaveValue("30");
+      await expect(priority).toHaveValue("10");
+
+      // Priority Window 改 15 保存：回本页、刷新（重新走 loader 现读）
+      // 后仍是 15。等保存的 POST 返回再往下（写法同上面 Tier 用例，
+      // 紧接的 page.goto 会打断还在路上的保存）。
+      await priority.fill("15");
+      await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === "POST" &&
+            new URL(res.url()).pathname.startsWith("/operator/open-phases"),
+        ),
+        page.getByRole("button", { name: "Save changes" }).click(),
+      ]);
+      await expect(page).toHaveURL(/\/operator\/open-phases$/);
+      await expect(priority).toHaveValue("15");
+      await expect(page.getByText("Enter a valid value.")).toHaveCount(0);
+      await page.goto("/operator/open-phases");
+      await expect(priority).toHaveValue("15");
+      await expect(
+        await repo.getOpenPhaseConfig(),
+      ).toEqual({ ...initial, priorityMinutes: 15 });
+
+      // Priority Window 输 -1：留在本页，字段下报错（-1 过不了
+      // /^\d{1,4}$/，落 invalid 而不是 outOfRange）、输入框回填 -1、
+      // aria-invalid；刷新后仍是 15（没写库）。
+      await priority.fill("-1");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page.getByText("Enter a valid value.")).toBeVisible();
+      await expect(priority).toHaveValue("-1");
+      await expect(priority).toHaveAttribute("aria-invalid", "true");
+      await page.goto("/operator/open-phases");
+      await expect(priority).toHaveValue("15");
+    } finally {
+      // 恢复失败不能把 try 里原本的失败信息顶掉，只记日志不抛（写法同
+      // 上面 Tier 用例）。
+      try {
+        await repo.saveOpenPhaseConfig(initial);
+      } catch (error) {
+        console.error(`恢复 open_phase_config 失败：${String(error)}`);
+      }
+    }
+  });
+
   // Worker 的 UI Check-in 与 Completion Evidence（#320，原 #238 的 fixme）：
   // 独立新工单（不动上面 UI 抢的 assignmentId，#301 的 Timeline 用例还要
   // 用它）。浏览器不给定位权限——getCurrentPosition 失败，正好验证
@@ -2454,7 +2516,14 @@ test.describe.serial("主链路", () => {
     // keydown 会撞上 CDP 聚焦提交的竞态（事件到了页面但 React 收不到），
     // 一次断言往返后按键稳定送达。
     await expect(historyRow).toBeFocused();
+    // CDP 聚焦提交的竞态偶发让第一下可信 Enter 到不了页面（上面的
+    // 工具怪癖，toBeFocused 的一次往返也不总够）：先用短超时探一次，
+    // 没开就再按一下——第二下远离聚焦提交，稳定送达；开没开最终都由
+    // 下面这条全超时断言说了算。
     await page.keyboard.press("Enter");
+    await expect(drawer).toBeVisible({ timeout: 1500 }).catch(async () => {
+      await page.keyboard.press("Enter");
+    });
     await expect(drawer).toBeVisible();
     // 高度占满：UA 的 dialog:modal { max-height: calc(100% - 2em - 6px) }
     // 会把 h-dvh 封顶，抽屉底下露出一截遮罩。放在键盘打开之后断言：
