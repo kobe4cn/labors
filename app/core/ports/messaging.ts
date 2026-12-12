@@ -6,6 +6,7 @@
  */
 export type NotificationEvent =
   | { kind: "jobGrabbed"; jobId: string }
+  | { kind: "newJobAvailable"; jobId: string }
   | { kind: "evidenceSubmitted"; jobId: string; assignmentId: string }
   | {
       kind: "jobAccepted";

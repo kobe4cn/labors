@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import type { Marketplace } from "./marketplace";
+import type { SmsNotifierDeps } from "./sms-notifier";
 import type { WarrantyClaimStore } from "./warranty-claim";
 
 const state = vi.hoisted(() => ({
@@ -17,6 +18,7 @@ const state = vi.hoisted(() => ({
   poolCalls: 0,
   stores: [] as WarrantyClaimStore[],
   notifiers: [] as FakeNotifier[],
+  smsNotifierDeps: [] as SmsNotifierDeps[],
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -66,6 +68,39 @@ vi.mock("../db/postgres-notifier", async () => {
   };
 });
 
+// #647：marketplace 的通知渠道在 PostgresNotifier 外包了一层短信组合
+// （SmsNotifier）。这里换成纯转发 inner 的替身：构造时登记注入的依赖，
+// 好断言组装接线（inner 是哪个实例、sms / users 来自哪里）；组合行为
+// 本身的测试在 app/core/sms-notifier.test.ts。
+vi.mock("./sms-notifier", () => ({
+  SmsNotifier: class {
+    constructor(deps: SmsNotifierDeps) {
+      state.smsNotifierDeps.push(deps);
+      this.inner = deps.inner;
+    }
+
+    readonly inner: SmsNotifierDeps["inner"];
+
+    publish(...args: Parameters<SmsNotifierDeps["inner"]["publish"]>) {
+      return this.inner.publish(...args);
+    }
+
+    listFor(...args: Parameters<SmsNotifierDeps["inner"]["listFor"]>) {
+      return this.inner.listFor(...args);
+    }
+
+    unreadCount(
+      ...args: Parameters<SmsNotifierDeps["inner"]["unreadCount"]>
+    ) {
+      return this.inner.unreadCount(...args);
+    }
+
+    markRead(...args: Parameters<SmsNotifierDeps["inner"]["markRead"]>) {
+      return this.inner.markRead(...args);
+    }
+  },
+}));
+
 vi.mock("../env.server", async () => ({
   isProduction: () => state.production,
 }));
@@ -76,6 +111,7 @@ beforeEach(() => {
   state.poolCalls = 0;
   state.stores = [];
   state.notifiers = [];
+  state.smsNotifierDeps = [];
   vi.resetModules();
 });
 
@@ -312,6 +348,25 @@ describe("通知的服务端组装（#538）", () => {
     expect(fake.items.map((n) => n.event)).toEqual([
       { kind: "jobGrabbed", jobId: job.id },
     ]);
+  });
+
+  it("#647：marketplace 的通知渠道包了 SmsNotifier，inner 是 getServerNotifier 单例，users 是服务端 Repository", async () => {
+    const { getServerMarketplace, getServerNotifier } = await import(
+      "./marketplace.server"
+    );
+    const { ConsoleSmsSender } = await import("../auth/otp.server");
+    getServerMarketplace();
+
+    expect(state.smsNotifierDeps).toHaveLength(1);
+    const deps = state.smsNotifierDeps[0];
+    if (deps === undefined) {
+      throw new Error("组装后应已创建 SmsNotifier");
+    }
+    // 站内通知仍落在 #538 的 PostgresNotifier 单例上（chat.server 与
+    // 通知页直接用 getServerNotifier，见 #647 指引）。
+    expect(deps.inner).toBe(getServerNotifier());
+    expect(deps.users).toBe(state.repo);
+    expect(deps.sms).toBeInstanceOf(ConsoleSmsSender);
   });
 });
 
