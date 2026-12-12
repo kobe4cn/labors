@@ -1,0 +1,243 @@
+// 新 Job 推送（#648 拆 2/5）：pushNewJob 按可见性判定挑 Worker、经
+// claimJobPush 去重后发 newJobAvailable。可见性三条件各留一条「只改
+// 一个字段就收不到」的用例（夹具沿用 worker-visibility.test.ts 的基准
+// Job + Profile：Mount Eden → Ōtāhuhu 约 10.51 km）。
+import { describe, expect, it } from "vitest";
+
+import { localDayKey } from "../i18n/datetime";
+import { FakeClock, FakeNotifier, InMemoryRepository } from "./fakes";
+import type { NotificationEvent, Notifier } from "./ports";
+import type { Job, WorkerProfile } from "./ports";
+import { pushNewJob } from "./new-job-push";
+
+const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+/** 基准 Job：Ōtāhuhu / Auckland，plumbing，要求 ute + trailer。 */
+function baseJob(overrides: Partial<Job> = {}): Job {
+  return {
+    id: "job-1",
+    requesterId: "requester-1",
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price: 10_000,
+    timeWindow: { start: NOW, end: new Date("2026-12-09T12:00:00.000Z") },
+    status: "open",
+    publishedAt: NOW,
+    addressStreet: "2/15 Queen St",
+    addressSuburb: "Ōtāhuhu",
+    addressCity: "Auckland",
+    addressPostcode: "1062",
+    category: {
+      categoryId: "plumbing",
+      callOutFee: 8_000,
+      minPhotos: 2,
+      priceGuide: { min: 15_000, max: 60_000 },
+      warrantyDays: 90,
+      serviceFeeRate: { bps: 500, fixed: 30 },
+      evidenceType: "before-after",
+    },
+    requiredEquipment: ["ute", "trailer"],
+    ...overrides,
+  };
+}
+
+/** 基准 Profile：Mount Eden / Auckland，半径 15，plumbing，ute + trailer + car。 */
+function baseProfile(overrides: Partial<WorkerProfile> = {}): WorkerProfile {
+  return {
+    userId: "worker-1",
+    homeSuburb: "Mount Eden",
+    homeCity: "Auckland",
+    radiusKm: 15,
+    categoryIds: ["plumbing"],
+    equipment: ["ute", "trailer", "car"],
+    ...overrides,
+  };
+}
+
+/** 只对指定 Worker 发送失败的通知渠道：验证一人失败不拖垮其他人。 */
+class NotifierFailingFor implements Notifier {
+  private readonly inner = new FakeNotifier();
+  constructor(private readonly failFor: string) {}
+  async publish(userId: string, event: NotificationEvent): Promise<void> {
+    if (userId === this.failFor) {
+      throw new Error("模拟短信渠道故障");
+    }
+    return this.inner.publish(userId, event);
+  }
+  listFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ) {
+    return this.inner.listFor(userId, page);
+  }
+  unreadCount(userId: string) {
+    return this.inner.unreadCount(userId);
+  }
+  markRead(userId: string, id: string) {
+    return this.inner.markRead(userId, id);
+  }
+  findFor(userId: string, id: string) {
+    return this.inner.findFor(userId, id);
+  }
+}
+
+describe("pushNewJob", () => {
+  it("只给三条件都匹配的 Worker 发 newJobAvailable：Category / Equipment / Service Area 不匹配、没资料的用户、Job 的 Requester 都收不到", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const matching = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const wrongCategory = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    const missingEquipment = await repo.createUser({
+      phone: "+64210000004",
+      role: "worker",
+    });
+    const tooFar = await repo.createUser({
+      phone: "+64210000005",
+      role: "worker",
+    });
+    // 没有资料的用户：不保存 profile。
+    await repo.createUser({ phone: "+64210000006", role: "worker" });
+    // Requester 本人：有完全匹配的 profile 也跳过（不给自己推）。
+    const profiles: WorkerProfile[] = [
+      baseProfile({ userId: requester.id }),
+      baseProfile({ userId: matching.id }),
+      baseProfile({ userId: wrongCategory.id, categoryIds: ["moving"] }),
+      baseProfile({ userId: missingEquipment.id, equipment: ["ute", "car"] }),
+      baseProfile({ userId: tooFar.id, radiusKm: 10 }),
+    ];
+    for (const profile of profiles) {
+      await repo.saveWorkerProfile(profile);
+    }
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+    const job = baseJob({ requesterId: requester.id });
+
+    const sent = await pushNewJob({ repo, notifier, clock }, job);
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([matching.id]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: job.id },
+    ]);
+  });
+
+  it("同一个 Job 调两次：每个 Worker 仍然只收到一次，第二次返回 0", async () => {
+    const repo = new InMemoryRepository();
+    const worker1 = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    const worker2 = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    for (const worker of [worker1, worker2]) {
+      await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    }
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+    const job = baseJob();
+
+    expect(await pushNewJob({ repo, notifier, clock }, job)).toBe(2);
+    expect(await pushNewJob({ repo, notifier, clock }, job)).toBe(0);
+
+    expect(notifier.items).toHaveLength(2);
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual(
+      [worker1.id, worker2.id].sort(),
+    );
+    for (const worker of [worker1, worker2]) {
+      expect(
+        notifier.items.filter((n) => n.userId === worker.id),
+      ).toHaveLength(1);
+    }
+  });
+
+  it("dayKey 用 clock.now() 的 Pacific/Auckland 日期（跨天后再推，新 Job 照常可推）", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+    const firstJob = baseJob();
+    await pushNewJob({ repo, notifier, clock }, firstJob);
+
+    // 拨到本地次日凌晨（NOW 是 Auckland 21:00，拨 4 小时跨天）。
+    clock.advance(4 * 3_600_000);
+    const secondJob = baseJob({ id: "job-2" });
+    const sent = await pushNewJob({ repo, notifier, clock }, secondJob);
+
+    expect(localDayKey(clock.now())).not.toBe(localDayKey(NOW));
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: firstJob.id },
+      { kind: "newJobAvailable", jobId: secondJob.id },
+    ]);
+  });
+
+  it("某个 Worker 发送失败不拖垮其他人：失败者跳过，其余照常收到", async () => {
+    const repo = new InMemoryRepository();
+    const failing = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    const healthy = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    // 先存会失败的那个：推送顺序里它排在前，抛错后 healthy 仍要收到。
+    await repo.saveWorkerProfile(baseProfile({ userId: failing.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: healthy.id }));
+    const notifier = new NotifierFailingFor(failing.id);
+    const clock = new FakeClock(NOW);
+
+    const sent = await pushNewJob({ repo, notifier, clock }, baseJob());
+
+    expect(sent).toBe(1);
+    const delivered = await notifier.listFor(healthy.id, { limit: 10 });
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.event).toEqual({
+      kind: "newJobAvailable",
+      jobId: "job-1",
+    });
+  });
+
+  it("claimJobPush 抛错时也只跳过该 Worker，其他人照常收到", async () => {
+    const repo = new InMemoryRepository();
+    const worker1 = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    const worker2 = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: worker1.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: worker2.id }));
+    const original = repo.claimJobPush.bind(repo);
+    repo.claimJobPush = async (input) => {
+      if (input.workerId === worker1.id) {
+        throw new Error("模拟写库失败");
+      }
+      return original(input);
+    };
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    const sent = await pushNewJob({ repo, notifier, clock }, baseJob());
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([worker2.id]);
+  });
+});

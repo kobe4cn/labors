@@ -66,6 +66,25 @@ export interface WorkerProfileRepository {
    */
   getWorkerProfile(userId: string): Promise<WorkerProfile | undefined>;
   saveWorkerProfile(profile: WorkerProfile): Promise<WorkerProfile>;
+  /**
+   * 全部 Worker 资料（#648 新 Job 推送用：逐个跑可见性判定，量级是
+   * Worker 数，不另做服务端过滤）。顺序不做保证，调用方别依赖。
+   */
+  listWorkerProfiles(): Promise<WorkerProfile[]>;
+  /**
+   * 新 Job 推送的去重记录（#648）：同一 (jobId, workerId) 只推一次，
+   * 用 insert … on conflict do nothing 抢占，抢到返回 true。带
+   * dailyLimit 时，该 Worker 在同一 dayKey（Pacific/Auckland 日期，
+   * 见 localDayKey）下已有记录数达到上限就直接返回 false、不写入；
+   * 偏好上限由调用方决定（3/5 接线），本方法只管计数。
+   */
+  claimJobPush(input: {
+    jobId: string;
+    workerId: string;
+    dayKey: string;
+    sentAt: Date;
+    dailyLimit?: number;
+  }): Promise<boolean>;
 
   /**
    * Worker Credential（#494）：写入一条申请（命令层已把输入校验完）。
