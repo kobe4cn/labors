@@ -201,54 +201,76 @@ export const jobPayments = pgTable(
   ],
 );
 
-export const assignments = pgTable("assignments", {
-  id: text("id").primaryKey(),
-  seq: bigserial("seq", { mode: "number" }).notNull().unique(),
-  /** 一个 Job 只有一个 Assignment（Grab 后 Job 即被占用）。 */
-  jobId: text("job_id").notNull().unique(),
-  workerId: text("worker_id").notNull(),
-  requesterId: text("requester_id").notNull(),
-  status: text("status").$type<AssignmentStatus>().notNull(),
-  grabbedAt: at("grabbed_at"),
-  checkedInAt: timestamp("checked_in_at", { withTimezone: true, mode: "date" }),
-  beforePhotoRef: text("before_photo_ref"),
-  /**
-   * #20 人工决定 3-B：多张 Check-in 照片存可空数组列，旧单值列保留
-   * 不改写；读取用 beforePhotoRefsOf 合并。本票只有存储，无写入命令。
-   */
-  beforePhotoRefs: text("before_photo_refs").array(),
-  evidence: jsonb("evidence").$type<CompletionEvidence>(),
-  /** 本期恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
-  variations: jsonb("variations").$type<Variation[]>().notNull().default([]),
-  /** 打回记录（#100）：时间存 jsonb 里是字符串，读回在适配器转 Date。 */
-  rejections: jsonb("rejections").$type<Rejection[]>().notNull().default([]),
-  disputedAt: timestamp("disputed_at", { withTimezone: true, mode: "date" }),
-  reminderSentAt: timestamp("reminder_sent_at", {
-    withTimezone: true,
-    mode: "date",
-  }),
-  /**
-   * Check-in 定位（#165，#40 决定 2-A）：隐私数据，未提供时四列全 NULL。
-   * 经纬度 4 位小数用 float8（numeric 读回是字符串，不用），精度是米
-   * （入口 normalizeGeoFix 已限 0–100000，integer 不会溢出）。
-   */
-  checkInLat: doublePrecision("check_in_lat"),
-  checkInLng: doublePrecision("check_in_lng"),
-  checkInAccuracyM: integer("check_in_accuracy_m"),
-  checkInLocatedAt: timestamp("check_in_located_at", {
-    withTimezone: true,
-    mode: "date",
-  }),
-  /** Completion Evidence 定位（#165）：同上，不进 evidence jsonb。 */
-  evidenceLat: doublePrecision("evidence_lat"),
-  evidenceLng: doublePrecision("evidence_lng"),
-  evidenceAccuracyM: integer("evidence_accuracy_m"),
-  evidenceLocatedAt: timestamp("evidence_located_at", {
-    withTimezone: true,
-    mode: "date",
-  }),
-  acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
-});
+export const assignments = pgTable(
+  "assignments",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    /**
+     * 一个 Job 至多一条未放弃的 Assignment（#629 起放宽：Abandonment
+     * 后同一个 Job 能被别的 Worker 再 Grab）。由表级部分唯一索引
+     * assignments_job_id_active_unique（WHERE abandoned_at IS NULL）
+     * 保证，不再用列级 unique 约束。
+     */
+    jobId: text("job_id").notNull(),
+    workerId: text("worker_id").notNull(),
+    requesterId: text("requester_id").notNull(),
+    status: text("status").$type<AssignmentStatus>().notNull(),
+    grabbedAt: at("grabbed_at"),
+    checkedInAt: timestamp("checked_in_at", { withTimezone: true, mode: "date" }),
+    beforePhotoRef: text("before_photo_ref"),
+    /**
+     * #20 人工决定 3-B：多张 Check-in 照片存可空数组列，旧单值列保留
+     * 不改写；读取用 beforePhotoRefsOf 合并。本票只有存储，无写入命令。
+     */
+    beforePhotoRefs: text("before_photo_refs").array(),
+    evidence: jsonb("evidence").$type<CompletionEvidence>(),
+    /** 本期恒为空数组；已批准项在 Acceptance 时计入 Worker 应付。 */
+    variations: jsonb("variations").$type<Variation[]>().notNull().default([]),
+    /** 打回记录（#100）：时间存 jsonb 里是字符串，读回在适配器转 Date。 */
+    rejections: jsonb("rejections").$type<Rejection[]>().notNull().default([]),
+    disputedAt: timestamp("disputed_at", { withTimezone: true, mode: "date" }),
+    reminderSentAt: timestamp("reminder_sent_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /**
+     * Check-in 定位（#165，#40 决定 2-A）：隐私数据，未提供时四列全 NULL。
+     * 经纬度 4 位小数用 float8（numeric 读回是字符串，不用），精度是米
+     * （入口 normalizeGeoFix 已限 0–100000，integer 不会溢出）。
+     */
+    checkInLat: doublePrecision("check_in_lat"),
+    checkInLng: doublePrecision("check_in_lng"),
+    checkInAccuracyM: integer("check_in_accuracy_m"),
+    checkInLocatedAt: timestamp("check_in_located_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /** Completion Evidence 定位（#165）：同上，不进 evidence jsonb。 */
+    evidenceLat: doublePrecision("evidence_lat"),
+    evidenceLng: doublePrecision("evidence_lng"),
+    evidenceAccuracyM: integer("evidence_accuracy_m"),
+    evidenceLocatedAt: timestamp("evidence_located_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true, mode: "date" }),
+    /**
+     * Abandonment（#19、#629）的时刻：仅 Abandonment 写入，有值即这条
+     * Assignment 是因 Abandonment 进入 withdrawn 的。有值就不占 Job 的
+     * 唯一索引位（Job 可再被 Grab）；旧数据全为 NULL，读回不带键。
+     */
+    abandonedAt: timestamp("abandoned_at", { withTimezone: true, mode: "date" }),
+  },
+  (table) => [
+    // 每个 Job 至多一条未放弃的 Assignment（#629）：写法同
+    // warranty_claims_one_open_per_assignment 的部分唯一索引；迁移
+    // 0030 先建它、再删旧的 assignments_job_id_unique 列级约束。
+    uniqueIndex("assignments_job_id_active_unique")
+      .on(table.jobId)
+      .where(sql`abandoned_at IS NULL`),
+  ],
+);
 
 /**
  * 质保期内 Requester 对 accepted Assignment 提出的返修请求（#355，

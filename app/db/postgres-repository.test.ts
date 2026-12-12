@@ -36,7 +36,7 @@ import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
-import { PostgresRepository } from "./postgres-repository";
+import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "./postgres-dispute-store";
@@ -2880,6 +2880,82 @@ describePg("PostgresDisputeStore（#423）", () => {
     } finally {
       await poolB.end();
     }
+  });
+});
+
+// #629：abandoned_at 存储与放宽后的唯一约束——每个 Job 至多一条
+// 「未放弃」的 Assignment 由部分唯一索引 assignments_job_id_active_unique
+// （WHERE abandoned_at IS NULL）保证，已放弃（abandoned_at 非空）的不
+// 占位，Job 能再被 Grab。用裸 SQL 插入，直接对着库验证约束行为。
+describePg("PostgresRepository abandoned_at 与部分唯一索引（#629）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  /** 裸 SQL 插一条 Assignment（默认未放弃）。 */
+  async function insertAssignment(
+    id: string,
+    jobId: string,
+    abandonedAt?: Date,
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at, variations, rejections, abandoned_at)
+       VALUES ($1, $2, 'worker-1', 'requester-1', 'withdrawn', $3, '[]'::jsonb, '[]'::jsonb, $4)`,
+      [id, jobId, GRAB_AT, abandonedAt ?? null],
+    );
+  }
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("两条 abandoned_at IS NULL 的 Assignment 指向同一 Job 撞 assignments_job_id_active_unique", async () => {
+    await insertAssignment("a-1", "job-1");
+    let caught: unknown;
+    try {
+      await insertAssignment("a-2", "job-1");
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught, "第二条未放弃的 Assignment 不该插得进去").toBeDefined();
+    expect(
+      isUniqueViolationOn(caught, "assignments_job_id_active_unique"),
+    ).toBe(true);
+  });
+
+  it("其中一条有 abandoned_at 时不撞：已放弃的不占唯一索引位", async () => {
+    await insertAssignment("a-1", "job-1", new Date("2026-01-05T10:00:00.000Z"));
+    await insertAssignment("a-2", "job-1");
+    const rows = await pool.query<{ id: string; abandoned_at: Date | null }>(
+      "SELECT id, abandoned_at FROM assignments WHERE job_id = $1 ORDER BY seq",
+      ["job-1"],
+    );
+    expect(rows.rows.map((row) => row.id)).toEqual(["a-1", "a-2"]);
+  });
+
+  it("裸 SQL 插入的旧行（不带 abandoned_at）读回不带这个键，有值的读回带", async () => {
+    await insertAssignment("legacy-1", "job-legacy");
+    await insertAssignment(
+      "gone-1",
+      "job-gone",
+      new Date("2026-01-05T10:00:00.000Z"),
+    );
+    const legacy = await repo.getAssignment("legacy-1");
+    expect(legacy?.status).toBe("withdrawn");
+    expect(legacy).not.toHaveProperty("abandonedAt");
+    const abandoned = await repo.getAssignment("gone-1");
+    expect(abandoned?.abandonedAt?.getTime()).toBe(
+      new Date("2026-01-05T10:00:00.000Z").getTime(),
+    );
   });
 });
 

@@ -108,6 +108,13 @@ export interface Assignment {
   /** 平台向 Requester 发出验收提醒（Acceptance Reminder）的时刻。 */
   reminderSentAt?: Date;
   acceptedAt?: Date;
+  /**
+   * Abandonment（#19、#629）的时刻：仅 Abandonment 写入；有值即这条
+   * Assignment 进入 withdrawn 的原因是 Abandonment。旧数据没有这个
+   * 值，读回不带这个键（有值时不占 Job 的唯一索引位，Job 可再被
+   * Grab）。
+   */
+  abandonedAt?: Date;
 }
 
 /**
@@ -252,6 +259,25 @@ export interface AssignmentRepository {
   transitionAssignmentWithEntries(
     next: Assignment,
     expected: AssignmentPrecondition,
+    entries: NewLedgerEntry[],
+  ): Promise<Assignment | undefined>;
+  /**
+   * 条件更新 Assignment，并在同一原子写入里把它的 Job 从 grabbed
+   * 转成 jobTo、追加多笔账本条目（#629，Worker Abandonment 的存储
+   * 基础，命令在后续子票）：Job 用 next.jobId 定位、前置状态固定
+   * grabbed，Assignment 的条件同 transitionAssignment（存储里该条的
+   * job_id 也必须等于 next.jobId）。任一前置不符（Assignment 不满足
+   * expected、Job 不是 grabbed、id / Job 不存在）就整体不写、返回
+   * undefined——Job 不会被单独改状态。Abandonment 走它把 Assignment
+   * 置为 withdrawn + abandonedAt、Job 回 open（此后别的 Worker 可再
+   * Grab，靠部分唯一索引 assignments_job_id_active_unique 兜底），
+   * 账本分录一并落库；PostgreSQL 适配器用一个事务（同一连接）实现，
+   * fake 在同步段里完成。
+   */
+  transitionAssignmentAndJobWithEntries(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    jobTo: "open" | "expired" | "cancelled",
     entries: NewLedgerEntry[],
   ): Promise<Assignment | undefined>;
   listAssignments(): Promise<Assignment[]>;

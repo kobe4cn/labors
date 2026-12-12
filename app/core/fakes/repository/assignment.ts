@@ -109,6 +109,10 @@ function copyAssignment(assignment: Assignment): Assignment {
       assignment.acceptedAt === undefined
         ? undefined
         : new Date(assignment.acceptedAt),
+    // 有 Abandonment（#629）时刻才拷贝，没有时不放键
+    ...(assignment.abandonedAt === undefined
+      ? {}
+      : { abandonedAt: new Date(assignment.abandonedAt) }),
   };
 }
 
@@ -222,6 +226,52 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       }
     } catch (error) {
       this.assignments[index] = previous;
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return copyAssignment(stored);
+  }
+
+  async transitionAssignmentAndJobWithEntries(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    jobTo: "open" | "expired" | "cancelled",
+    entries: NewLedgerEntry[],
+  ): Promise<Assignment | undefined> {
+    // Assignment 与 Job 两个前置条件都在同步段查完再改（中间不能
+    // await，同 transitionAssignment 的约定）：并发的第二次调用会看到
+    // 已推进的 Assignment 或已离开 grabbed 的 Job 而失败。存储里这条
+    // Assignment 的 job_id 必须等于 next.jobId（PG 的条件更新也带这一条）。
+    const index = this.assignments.findIndex((a) => a.id === next.id);
+    const job = this.jobs.get(next.jobId);
+    if (
+      index === -1 ||
+      job === undefined ||
+      job.status !== "grabbed" ||
+      this.assignments[index].jobId !== next.jobId ||
+      !matchesPrecondition(this.assignments[index], expected)
+    ) {
+      return undefined;
+    }
+    // 同 PostgreSQL 一个事务的语义（#629）：Assignment、Job、账本三步
+    // 要么都落、要么都不落；账本写入抛错（测试用 failNextLedgerAppend
+    // 注入）时前两步恢复原值、已落的账目撤回。
+    const previousAssignment = this.assignments[index];
+    const previousJob = job;
+    const stored = copyAssignment(next);
+    this.assignments[index] = stored;
+    this.jobs.set(next.jobId, { ...copyJob(job), status: jobTo });
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.assignments[index] = previousAssignment;
+      this.jobs.set(next.jobId, previousJob);
       // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
       this.ledger.splice(this.ledger.length - appended.length, appended.length);
       throw error;

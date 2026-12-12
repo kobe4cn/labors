@@ -211,6 +211,13 @@
       "when": 1797032140681,
       "tag": "0029_supreme_master_chief",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1797049950403,
+      "tag": "0030_assignment_abandoned_at",
+      "breakpoints": true
     }
   ]
 }
