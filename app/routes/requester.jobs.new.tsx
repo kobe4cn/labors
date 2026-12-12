@@ -7,6 +7,9 @@
 // 查不到中心点（ADR 0009）时确认步骤只提示、不拦发布。Core 拒绝已映射到
 // 对应字段（#225 时间窗口、#305 Category 不可用）；完整不可信输入校验归
 // issue 144 拆出的后一张子票。
+// 送货字段（#598）：Category 选 delivery 时条件渲染送达地址四字段、
+// Pickup Reference、尺寸与重量（#597 的 parsePublishForm 已校验），确认
+// 步骤带上 hidden 字段并在摘要里显示；别的 Category 不渲染、不提交。
 import { useState } from "react";
 import {
   Form,
@@ -245,7 +248,12 @@ export default function RequesterNewJobPage() {
   const isObjectActionData =
     typeof actionData === "object" && actionData !== null;
   // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
-  let values: Record<PublishField, string> | undefined;
+  // 送货字段（#598）是 Partial：readPublishFormValues 只在 delivery 类
+  // 读取，别的 Category 回填里没有这组键。
+  let values:
+    | (Record<PublishField, string> &
+        Partial<Record<DeliveryField, string>>)
+    | undefined;
   if (isObjectActionData && "values" in actionData) {
     values = actionData.values;
   } else if (isObjectActionData && "edit" in actionData) {
@@ -269,8 +277,10 @@ export default function RequesterNewJobPage() {
           (value): value is string => typeof value === "string",
         )
       : [];
-  const fieldValue = (field: PublishField, fallback = ""): string =>
-    values?.[field] ?? fallback;
+  const fieldValue = (
+    field: PublishField | DeliveryField,
+    fallback = "",
+  ): string => values?.[field] ?? fallback;
   const errorText = (
     field: PublishErrorField,
   ): string | undefined => {
@@ -294,12 +304,6 @@ export default function RequesterNewJobPage() {
     if (field === "categoryId" && code === "required") {
       return t(lang, "category.error.required");
     }
-    // 送货字段的两个错误码（#474）：发布页还没有送货字段的输入
-    // （表单与文案都在 #475），先不显示文案；这里必须先判掉，否则
-    // 模板键不在 i18n 字典的 MessageKey 里过不了 typecheck。
-    if (code === "deliveryFieldMissing" || code === "deliveryFieldInvalid") {
-      return undefined;
-    }
     return t(lang, `requester.postJob.error.${code}`);
   };
 
@@ -308,6 +312,10 @@ export default function RequesterNewJobPage() {
   // 400 回填后保持用户选的那项。
   const [price, setPrice] = useState(fieldValue("price"));
   const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
+  // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
+  // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
+  // 不能再带这些字段）。判断不 trim，与 parsePublishForm / Core 同一口径。
+  const isDelivery = categoryId === "delivery";
   // 客户端价格边界提示（#228）：与服务端共用 parsePrice（同一判定、同一
   // 上限常量），提交前后提示的错误码一致；输入 trim 后为空时不判定、
   // 不提示。得到错误码时金额按解析失败处理：汇总卡不照常显示超限金额。
@@ -493,8 +501,15 @@ export default function RequesterNewJobPage() {
             {/* 地址四字段（#382）：street 占整行，suburb / city / postcode
                 一行自适应；maxLength 只是体验提示，边界在服务端
                 （MAX_ADDRESS_FIELD_LENGTH 与 core 的 normalizeJobAddress
-                共用同一常量）。 */}
+                共用同一常量）。送货类（#598）时这四字段是取货地址，
+                加小标题区分，后面接送达地址与货物信息（#12 的决定 1：
+                现有地址四列即取货地址）。 */}
             <div className="mt-4 flex flex-col gap-4">
+              {isDelivery && (
+                <h3 className="text-sm font-medium">
+                  {t(lang, "requester.postJob.section.pickupAddress")}
+                </h3>
+              )}
               <Field
                 label={t(lang, "requester.postJob.field.addressStreet")}
                 error={errorText("addressStreet")}
@@ -549,6 +564,124 @@ export default function RequesterNewJobPage() {
                   )}
                 </Field>
               </div>
+              {/* 送货字段（#598）：送达地址照取货地址四字段写（label 带
+                  Drop-off 前缀区分），autoComplete 关掉——浏览器按
+                  street / suburb 一类通用名自动填充会填成取货地址；
+                  Pickup Reference 的 64 与重量的 5 只是体验提示，边界在
+                  服务端（PICKUP_REFERENCE 的 {1,64}、CARGO_WEIGHT_STRING
+                  的 1–5 位数字）。cargoSize 用单行 input 不用 Textarea：
+                  不可见字符在 trim 前查，粘贴的结尾换行会被拒（#597
+                  验收）。 */}
+              {isDelivery && (
+                <>
+                  <h3 className="text-sm font-medium">
+                    {t(lang, "requester.postJob.section.dropoffAddress")}
+                  </h3>
+                  <Field
+                    label={t(lang, "requester.postJob.field.dropoffStreet")}
+                    error={errorText("dropoffStreet")}
+                  >
+                    {(control) => (
+                      <Input
+                        {...control}
+                        name="dropoffStreet"
+                        maxLength={MAX_ADDRESS_FIELD_LENGTH}
+                        autoComplete="off"
+                        defaultValue={fieldValue("dropoffStreet")}
+                      />
+                    )}
+                  </Field>
+                  <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
+                    <Field
+                      label={t(lang, "requester.postJob.field.dropoffSuburb")}
+                      error={errorText("dropoffSuburb")}
+                    >
+                      {(control) => (
+                        <Input
+                          {...control}
+                          name="dropoffSuburb"
+                          maxLength={MAX_ADDRESS_FIELD_LENGTH}
+                          autoComplete="off"
+                          defaultValue={fieldValue("dropoffSuburb")}
+                        />
+                      )}
+                    </Field>
+                    <Field
+                      label={t(lang, "requester.postJob.field.dropoffCity")}
+                      error={errorText("dropoffCity")}
+                    >
+                      {(control) => (
+                        <Input
+                          {...control}
+                          name="dropoffCity"
+                          maxLength={MAX_ADDRESS_FIELD_LENGTH}
+                          autoComplete="off"
+                          defaultValue={fieldValue("dropoffCity")}
+                        />
+                      )}
+                    </Field>
+                    <Field
+                      label={t(
+                        lang,
+                        "requester.postJob.field.dropoffPostcode",
+                      )}
+                      error={errorText("dropoffPostcode")}
+                    >
+                      {(control) => (
+                        <Input
+                          {...control}
+                          name="dropoffPostcode"
+                          maxLength={4}
+                          autoComplete="off"
+                          defaultValue={fieldValue("dropoffPostcode")}
+                        />
+                      )}
+                    </Field>
+                  </div>
+                  <Field
+                    label={t(lang, "requester.postJob.field.pickupReference")}
+                    error={errorText("pickupReference")}
+                  >
+                    {(control) => (
+                      <Input
+                        {...control}
+                        name="pickupReference"
+                        maxLength={64}
+                        defaultValue={fieldValue("pickupReference")}
+                      />
+                    )}
+                  </Field>
+                  <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
+                    <Field
+                      label={t(lang, "requester.postJob.field.cargoSize")}
+                      error={errorText("cargoSize")}
+                    >
+                      {(control) => (
+                        <Input
+                          {...control}
+                          name="cargoSize"
+                          maxLength={MAX_CARGO_SIZE_LENGTH}
+                          defaultValue={fieldValue("cargoSize")}
+                        />
+                      )}
+                    </Field>
+                    <Field
+                      label={t(lang, "requester.postJob.field.cargoWeightKg")}
+                      error={errorText("cargoWeightKg")}
+                    >
+                      {(control) => (
+                        <Input
+                          {...control}
+                          name="cargoWeightKg"
+                          maxLength={5}
+                          inputMode="numeric"
+                          defaultValue={fieldValue("cargoWeightKg")}
+                        />
+                      )}
+                    </Field>
+                  </div>
+                </>
+              )}
             </div>
             {/* 所需 Equipment（#383）：四项预置 id 的多选复选框，一项都
                 不勾也合法（Core 会在 Job 上省略这个键）；显示名在 common
@@ -689,6 +822,16 @@ function ExpectedPublicAtRow({ lang }: { lang: Lang }) {
   );
 }
 
+/** 确认步骤摘要的 label / value 行（#598）：写法对齐 ExpectedPublicAtRow。 */
+function ReviewRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-4 text-sm">
+      <span className="text-muted-foreground">{label}</span>
+      <span>{value}</span>
+    </div>
+  );
+}
+
 /**
  * 发布确认步骤（#395，原型 C）：汇总 Job 价格、Service Fee 与合计；价格
  * 低于 Price Guide 下限时显示偏低提示和二选一——「仍按此价发布」（intent=
@@ -711,7 +854,9 @@ function ReviewStep({
 }: {
   lang: Lang;
   paymentsAvailable: boolean;
-  review: Record<PublishField, string>;
+  /** review 的值来自 readPublishFormValues：送货字段（#598）只在 delivery 类时有。 */
+  review: Record<PublishField, string> &
+    Partial<Record<DeliveryField, string>>;
   /** 勾选的 Equipment（#383）：渲染成 hidden 字段随「仍按此价发布」提交。 */
   requiredEquipment: string[];
   outOfArea: boolean;
@@ -755,6 +900,19 @@ function ReviewStep({
           value={review[field]}
         />
       ))}
+      {/* 送货字段（#598）：只在 delivery 类输出 hidden，不并进
+          PUBLISH_FIELDS——否则所有 Category 的确认请求都带上这组字段，
+          非送货类的请求体就不干净了。旧 actionData 缺送货值时按空串
+          提交，parsePublishForm 会以 deliveryFieldMissing 拒回表单。 */}
+      {review.categoryId === "delivery" &&
+        DELIVERY_FIELDS.map((field) => (
+          <input
+            key={field}
+            type="hidden"
+            name={field}
+            value={review[field] ?? ""}
+          />
+        ))}
       {/* 勾选的 Equipment（#383）多值同名 hidden：漏了这里，确认发布时
           勾选会丢（review 的 values 通道装的是单值字段）。 */}
       {requiredEquipment.map((id) => (
@@ -770,6 +928,36 @@ function ReviewStep({
             labels={priceLabels}
             lang={lang}
           />
+          {/* 送货信息（#598）：确认付款前核对 Pickup reference、送达地址、
+              尺寸与重量（Pickup Reference 和送达地址是隐私数据，只回显
+              在 Requester 自己的确认步骤，不写日志）。 */}
+          {review.categoryId === "delivery" && (
+            <div className="mt-4 flex flex-col gap-2">
+              <ReviewRow
+                label={t(lang, "requester.postJob.field.pickupReference")}
+                value={review.pickupReference ?? ""}
+              />
+              <ReviewRow
+                label={t(lang, "requester.postJob.section.dropoffAddress")}
+                value={[
+                  review.dropoffStreet,
+                  review.dropoffSuburb,
+                  review.dropoffCity,
+                  review.dropoffPostcode,
+                ]
+                  .map((part) => part ?? "")
+                  .join(", ")}
+              />
+              <ReviewRow
+                label={t(lang, "requester.postJob.field.cargoSize")}
+                value={review.cargoSize ?? ""}
+              />
+              <ReviewRow
+                label={t(lang, "requester.postJob.field.cargoWeightKg")}
+                value={review.cargoWeightKg ?? ""}
+              />
+            </div>
+          )}
         </div>
       </Card>
       {/* 预计公开时间与 72 小时自动 Acceptance 告知（#396）：放在
