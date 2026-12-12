@@ -164,6 +164,14 @@ export default {
     "Cancelling will refund what you paid for this job:",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
+  // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
+  // （GLOSSARY 把 Settlement 列为 Avoid）；标题不含 "Refunded"，
+  // e2e 靠它断言退款区出现 0 次。分行展示，不加合计（ADR 0004 第 4 条）。
+  "requester.jobDetail.postGrabCancel.title": "Amounts after cancelling",
+  "requester.jobDetail.postGrabCancel.refund": "Job price refunded",
+  "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee (paid to worker)",
+  "requester.jobDetail.postGrabCancel.serviceFeeKept":
+    "Service Fee (not refunded)",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   "requester.jobDetail.editConflict":
     "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",

@@ -144,6 +144,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
+  // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
+  // （GLOSSARY 把 Settlement 列为 Avoid）；分行展示，不加合计
+  // （ADR 0004 第 4 条）。
+  "requester.jobDetail.postGrabCancel.title": "取消后的金额",
+  "requester.jobDetail.postGrabCancel.refund": "退回工单价格",
+  "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给 Worker）",
+  "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
