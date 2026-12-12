@@ -30,6 +30,8 @@ import {
   redirect,
   useActionData,
   useLoaderData,
+  useNavigation,
+  useSubmit,
   type ShouldRevalidateFunctionArgs,
 } from "react-router";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
@@ -46,6 +48,7 @@ import {
 } from "../core/variation-rejected";
 import { isRatingRejectedError } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
+import { abandonmentSeverity } from "../core/reliability";
 import type { Assignment, GeoFix } from "../core/ports";
 import {
   getServerDisputes,
@@ -65,6 +68,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
@@ -215,6 +219,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const fee = callOutFeeFor(job, assignment);
     withdrawCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
   }
+  // 放弃档位（#631 Abandonment 6/9）：确认文案按「现在离 Time Window 开始
+  // 多久」分三档，服务端算好下发（不用浏览器时间）；只有 grabbed /
+  // checkedIn 可放弃（其余状态 null，页面不渲染放弃入口）。有待批准的
+  // Variation 也可以放弃（#19 决定，档位不看 Variation）。
+  const abandonSeverity =
+    assignment.status === "grabbed" || assignment.status === "checkedIn"
+      ? abandonmentSeverity(new Date(), job.timeWindow.start)
+      : null;
   return {
     lang,
     title: job.title,
@@ -242,6 +254,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
+    abandonSeverity,
     address,
     isDelivery,
     pickupReference,
@@ -270,7 +283,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 async function conflictOrRethrow(
   commands: Commands,
   assignmentId: string,
-  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw",
+  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   error: unknown,
 ) {
   const latest = await commands.getAssignment(assignmentId);
@@ -282,7 +295,7 @@ async function conflictOrRethrow(
 
 /** 重读到的 Assignment 是否仍允许该 intent 的操作（409 判定）。 */
 function allowsIntent(
-  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw",
+  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   latest: Assignment,
 ): boolean {
   switch (intent) {
@@ -307,6 +320,15 @@ function allowsIntent(
       // 口径）才能免责退出；重复提交时状态已是 withdrawn，同样落
       // 这里 → 409。不满足时 Core 在记账之前抛错，不会留半套副作用。
       return latestVariationCountsAsRejected(latest, new Date());
+    case "abandon":
+      // #631：grabbed / checkedIn 且未放弃过才能放弃。withdrawn（#402
+      // 免责退出 / #632 Requester 取消）不再可放弃；已放弃过
+      // （abandonedAt 有值）同样 409。有待批准的 Variation 不挡——
+      // pending 也可以放弃（#19 决定），与 loader 的档位判定同口径。
+      return (
+        (latest.status === "grabbed" || latest.status === "checkedIn") &&
+        latest.abandonedAt === undefined
+      );
   }
 }
 
@@ -480,6 +502,43 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
+  if (intent === "abandon") {
+    // 放弃这单（#631 6/9）：先按开头读到的状态预判（grabbed /
+    // checkedIn 且未放弃过），不放行直接 409，不进命令层；命令层把
+    // 「别人的单 / 不存在」映射成空体 404、「不可放弃 / 已放弃」映射成
+    // 空体 409（data(null, {status}) 是 DataWithResponseInit 不是
+    // Response，读 init.status，写法同 assignments.$assignmentId.chat），
+    // 其余原样抛。成功后跳回列表并带 ?abandoned=1：原 Worker 再开本页
+    // 会 404（Job 回 open 后不再享受本单 Worker 例外），不能回本页。
+    if (!allowsIntent("abandon", assignment)) {
+      return data({ conflict: true }, { status: 409 });
+    }
+    // 确认框里的后果文案是页面加载时算的档位：页面开着放过 24 小时
+    // 或 Time Window 开始的边界再点确认，实际档位已经变了（最坏是开工
+    // 前看到重度、开工后确认 → Job 过期）。表单带上页面显示的档位，
+    // 这里用现在的时间重算，不一致就 409：shouldRevalidate 遇 409 重跑
+    // loader，确认框换成新档位的文案，Worker 重新确认（PR #914 审查）。
+    const job = await commands.getJob(assignment.jobId);
+    if (job === undefined) {
+      throw data(null, { status: 404 });
+    }
+    if (
+      fd.get("severity") !==
+      abandonmentSeverity(new Date(), job.timeWindow.start)
+    ) {
+      return data({ abandonSeverityChanged: true }, { status: 409 });
+    }
+    try {
+      await commands.abandonAssignment(params.assignmentId);
+      return redirect("/worker/assignments?abandoned=1");
+    } catch (error) {
+      if ((error as { init?: ResponseInit } | null)?.init?.status === 409) {
+        return data({ conflict: true }, { status: 409 });
+      }
+      throw error;
+    }
+  }
+
   if (intent === "rate") {
     // 分数先过正则（#587）：直接 Number() 会放行 " 3"、"+3"、"3e0"、
     // "0x3" 一类形态。getAll 挡重复字段，typeof 挡缺字段与 File（表单值
@@ -519,8 +578,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 既不是 checkIn、evidence、proposeVariation、withdraw 也不是 rate 的
-  // intent：只可能是手工构造的请求体。
+  // 既不是 checkIn、evidence、proposeVariation、withdraw、abandon 也不是
+  // rate 的 intent：只可能是手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
@@ -685,9 +744,14 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
+  const submit = useSubmit();
+  const navigation = useNavigation();
+  const [abandonOpen, setAbandonOpen] = useState(false);
+  // 提交期间禁用按钮（防双击重复 POST），写法同 requester 详情的取消。
+  const busy = navigation.state !== "idle";
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
   // 四个字段都没有，地址卡片整块不渲染。
   const addressLine = [
@@ -862,6 +926,11 @@ export default function WorkerAssignmentPage() {
       {actionData !== undefined && "conflict" in actionData && (
         <p className="text-sm text-destructive">
           {t(lang, "worker.assignment.error.conflict")}
+        </p>
+      )}
+      {actionData !== undefined && "abandonSeverityChanged" in actionData && (
+        <p className="text-sm text-destructive">
+          {t(lang, "worker.assignment.abandon.severityChanged")}
         </p>
       )}
       {actionData !== undefined && "intentError" in actionData && (
@@ -1175,6 +1244,41 @@ export default function WorkerAssignmentPage() {
             {t(lang, "worker.assignment.rating.rated")}
             <span className="ml-2 text-foreground tabular-nums">{myRating}</span>
           </p>
+        </Card>
+      )}
+      {/* 放弃这单（#631 6/9）：grabbed / checkedIn 都有（loader 的
+          abandonSeverity 非空就是这两个状态；有待批准或被拒的 Variation
+          也可以放弃，#19 决定），所以独立一张卡放在页面末尾，不塞进
+          各状态的操作卡片、也不和 rejectedVariation 的免责退出卡片混在
+          一起（那是另一条不扣分的路径）。destructive 按钮 + 确认弹窗
+          （MASTER.md 第 7 节），确认正文按服务端算好的档位显示
+          Reliability 后果；POST 用 useSubmit 提交到本路由（action "."，
+          写法同 requester 详情的取消确认）。 */}
+      {abandonSeverity !== null && (
+        <Card>
+          <Button
+            variant="destructive"
+            disabled={busy}
+            onClick={() => setAbandonOpen(true)}
+          >
+            {t(lang, "worker.assignment.abandon.submit")}
+          </Button>
+          <ConfirmDialog
+            open={abandonOpen}
+            onOpenChange={setAbandonOpen}
+            tone="destructive"
+            title={t(lang, "worker.assignment.abandon.confirmTitle")}
+            confirmLabel={t(lang, "worker.assignment.abandon.confirm")}
+            cancelLabel={t(lang, "worker.assignment.abandon.cancel")}
+            onConfirm={() => {
+              const formData = new FormData();
+              formData.set("intent", "abandon");
+              formData.set("severity", abandonSeverity);
+              submit(formData, { method: "post", action: "." });
+            }}
+          >
+            <p>{t(lang, `worker.assignment.abandon.severity.${abandonSeverity}`)}</p>
+          </ConfirmDialog>
         </Card>
       )}
     </div>
