@@ -3719,6 +3719,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
         rejections: current.rejections.length,
         variations: 0,
         variationPending: false,
+        disputed: false,
       },
     );
 
@@ -7184,6 +7185,7 @@ describe("InMemoryRepository.transitionAssignmentWithEntries 中途失败（#18�
           rejections: assignment.rejections.length,
           variations: assignment.variations.length,
           variationPending: false,
+          disputed: false,
         },
         entries,
       ),

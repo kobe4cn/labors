@@ -470,6 +470,7 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
         rejections: assignment.rejections.length,
         variations: 0,
         variationPending: false,
+        disputed: false,
       },
     );
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");

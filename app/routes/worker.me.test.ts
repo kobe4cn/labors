@@ -365,6 +365,7 @@ async function acceptedAssignment(
     rejections: 0,
     variations: 0,
     variationPending: false,
+    disputed: false,
   });
   if (transitioned === undefined) {
     throw new Error("transitionAssignment 到 accepted 意外返回 undefined");

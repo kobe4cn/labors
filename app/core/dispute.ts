@@ -2,6 +2,7 @@ import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import { isPlausibleId } from "./ids";
+import { preconditionOf } from "./marketplace/shared";
 import type {
   Assignment,
   Clock,
@@ -14,10 +15,11 @@ import type {
  * Dispute 裁决（#22，GLOSSARY「Dispute」）对账本影响的纯函数，以及
  * Dispute 记录的存储端口与内存实现（#423）：裁决分两步、两步都留痕——
  * 先「提交」，涉及资金的裁决由财务「确认」后才写账本（ADR 0006：账本
- * 归财务）。命令接入（commandsFor）与页面在 #424 起，本票只有 core 与
- * 存储。#22 人工决定：Dispute 单独建表不往 assignments 加列；资金类
- * 裁决确认后 Assignment 仍停在 disputed、不写 acceptedAt，结案由
- * resolvedAt 表示；待确认的裁决不能修改或驳回。
+ * 归财务）；Rework 裁决（#548）立即生效、不动钱。命令接入（commandsFor）
+ * 与页面在 #424 起，本票只有 core 与存储。#22 人工决定：Dispute 单独
+ * 建表不往 assignments 加列；资金类裁决确认后 Assignment 仍停在
+ * disputed、不写 acceptedAt，结案由 resolvedAt 表示；待确认的裁决
+ * 不能修改或驳回。
  *
  * 拆分基数 = workerPayableOnAcceptance(Job 价格 + 已批准 Variation)，
  * 不含 Service Fee。已批准 Variation 的补付在批准时记入
@@ -154,7 +156,7 @@ export interface DisputeRecord {
   statement?: LocalizedText;
   /** 说明所附照片的 refs；填写命令在后续票。 */
   photoRefs: string[];
-  /** Rework 指令的下达人与时刻；下达命令在后续票。 */
+  /** Rework 指令的下达人与时刻（#548，#22 决定 2A：立即生效、不动钱）。 */
   reworkOrderedBy?: string;
   reworkOrderedAt?: Date;
   /** 已提交的裁决（#22 人工决定 2A：general 和 finance 都能提交）；未提交时 undefined。 */
@@ -186,6 +188,12 @@ export interface DisputeVerdictConfirmation {
   resolvedAt: Date;
 }
 
+/** Rework 指令的留痕（#548）：立即生效，不写裁决、不动账本。 */
+export interface DisputeReworkOrder {
+  reworkOrderedBy: string;
+  reworkOrderedAt: Date;
+}
+
 /**
  * Dispute 败诉事件（#437，GLOSSARY「Reliability」）：裁决全退 Requester
  * 确认时给 Worker 记一条，扣分权重由 #19 的 Reliability 计算读取。
@@ -215,10 +223,10 @@ export class DisputeStateError extends Error {
 
 /**
  * Dispute 记录存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。
- * 两个条件更新只比「裁决提交 / 确认」的单向状态位：verdict_kind 一旦
- * 写入不再清空、confirmed_at 一旦写入不再清空，同一状态不会出现两次，
- * 只比状态值就足以防并发覆盖（同 WarrantyClaimUpdate 的理由，不需要
- * Assignment 那样的辅助计数）。
+ * 三个条件更新只比「Rework 指令 / 裁决提交 / 确认」的单向状态位：
+ * rework_ordered_at、verdict_kind、confirmed_at 一旦写入不再清空，
+ * 同一状态不会出现两次，只比状态值就足以防并发覆盖（同
+ * WarrantyClaimUpdate 的理由，不需要 Assignment 那样的辅助计数）。
  */
 export interface DisputeStore {
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
@@ -233,6 +241,16 @@ export interface DisputeStore {
   submitVerdict(
     assignmentId: string,
     submission: DisputeVerdictSubmission,
+  ): Promise<DisputeRecord | undefined>;
+  /**
+   * 下 Rework 指令（#548）：只有该 Assignment 的记录 rework_ordered_at
+   * 还是空**且**没提交过任何裁决（verdict_kind 为空）时才写入留痕并
+   * 返回新值；已有 Rework（同一个 Dispute 只能一次）、已提交裁决或
+   * 记录不存在时返回 undefined，什么都不写。
+   */
+  orderRework(
+    assignmentId: string,
+    order: DisputeReworkOrder,
   ): Promise<DisputeRecord | undefined>;
   /**
    * 财务确认 + 追加分录是一个原子操作：只有记录已提交
@@ -309,6 +327,23 @@ export class InMemoryDisputeStore implements DisputeStore {
     }
     found.submittedBy = submission.submittedBy;
     found.submittedAt = new Date(submission.submittedAt);
+    return copyDisputeRecord(found);
+  }
+
+  async orderRework(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<DisputeRecord | undefined> {
+    const found = this.find(assignmentId);
+    if (
+      found === undefined ||
+      found.reworkOrderedAt !== undefined ||
+      found.verdictKind !== undefined
+    ) {
+      return undefined;
+    }
+    found.reworkOrderedBy = order.reworkOrderedBy;
+    found.reworkOrderedAt = new Date(order.reworkOrderedAt);
     return copyDisputeRecord(found);
   }
 
@@ -397,8 +432,8 @@ function copyDisputeRecord(record: DisputeRecord): DisputeRecord {
 
 export interface DisputesDeps {
   clock: Clock;
-  /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）。 */
-  repo: Pick<Repository, "getAssignment" | "getJob">;
+  /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）；Rework 要转移 Assignment。 */
+  repo: Pick<Repository, "getAssignment" | "getJob" | "transitionAssignment">;
   store: DisputeStore;
 }
 
@@ -410,7 +445,7 @@ export interface DisputesDeps {
 export interface Disputes {
   /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
-  /** 没有记录就惰性新建（说明 / 照片 / Rework 指令的填写命令在后续票）。 */
+  /** 没有记录就惰性新建（说明 / 照片的填写命令在后续票）。 */
   ensure(assignmentId: string): Promise<DisputeRecord>;
   /** Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。 */
   submitMoneyVerdict(
@@ -418,6 +453,12 @@ export interface Disputes {
     assignmentId: string,
     verdict: { kind: MoneyVerdictKind; workerBps?: unknown },
   ): Promise<DisputeRecord>;
+  /**
+   * Operator 下 Rework 裁决（#548，#22 决定 2A）：立即生效——Assignment
+   * 从 disputed 退回 rejected（保留 disputedAt，不加打回条目），不动账本
+   * （ADR 0004：资金留在 SECURED）。同一个 Dispute 只能 Rework 一次。
+   */
+  orderRework(operatorId: string, assignmentId: string): Promise<DisputeRecord>;
   /**
    * 财务确认已提交的资金类裁决：以 clock.now() 为 at 算出
    * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
@@ -499,12 +540,55 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       return next;
     },
 
+    async orderRework(operatorId, assignmentId) {
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
+      await ensure(assignmentId);
+      const next = await store.orderRework(assignmentId, {
+        reworkOrderedBy: operatorId,
+        reworkOrderedAt: clock.now(),
+      });
+      if (next === undefined) {
+        // 已下过 Rework（同一个 Dispute 只能一次）或已提交裁决，含并发
+        throw new DisputeStateError(
+          assignmentId,
+          "a rework order or verdict has already been recorded",
+        );
+      }
+      // 写留痕和转移 Assignment 不是同一个事务：先条件写留痕（并发下
+      // 只有一次成功），再转移。转移返回 undefined（并发下 Assignment
+      // 已被推进）时留痕已落下、Assignment 仍停在 disputed——已知缺口，
+      // 抛错交由上层处理，不在本票补救。
+      const moved = await repo.transitionAssignment(
+        // 立即退回返工：保留 disputedAt（#547：Rework 后不能再发起第二次
+        // Dispute），不加打回条目、不写 verdictKind / resolvedAt
+        { ...assignment, status: "rejected" },
+        preconditionOf("disputed", assignment),
+      );
+      if (moved === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "assignment is no longer disputed",
+        );
+      }
+      return next;
+    },
+
     async confirmVerdict(financeOperatorId, assignmentId) {
       const record = await store.get(assignmentId);
       if (record === undefined) {
         throw new DisputeStateError(assignmentId, "no dispute record");
       }
-      // 本票只有资金类裁决走确认；Rework 裁决的提交与结案在后续票
+      // 只有资金类裁决走确认（两步、留确认痕）；Rework 在 orderRework
+      // 立即生效、不写 verdictKind 也不结案，没有可确认的东西
       if (record.verdictKind === undefined || record.verdictKind === "rework") {
         throw new DisputeStateError(
           assignmentId,

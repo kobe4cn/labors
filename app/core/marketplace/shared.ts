@@ -14,7 +14,9 @@ import type { MarketplaceContext } from "./context";
  * 条件更新的前置条件（#18）：期望状态 + 读到的快照里 rejections /
  * variations 的条数与「最后一条 Variation 是否 pending」。variations
  * 的两个条件挡住「同一快照上两次提出互相覆盖」和「读快照后才出现
- * 待批准项」的并发窗口，见 ports.ts 的 AssignmentPrecondition。
+ * 待批准项」的并发窗口；disputed（快照里 disputedAt 是否已设）挡住
+ * Dispute → Rework 回到 rejected 后旧快照的写入（#659 review：ABA），
+ * 见 ports.ts 的 AssignmentPrecondition。
  */
 export function preconditionOf(
   status: AssignmentStatus,
@@ -25,6 +27,7 @@ export function preconditionOf(
     rejections: snapshot.rejections.length,
     variations: snapshot.variations.length,
     variationPending: hasPendingVariation(snapshot),
+    disputed: snapshot.disputedAt !== undefined,
   };
 }
 
