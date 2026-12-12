@@ -12,6 +12,7 @@ import type { Route } from "./+types/operator.categories.new";
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -93,10 +94,7 @@ export default function OperatorCategoryNewPage() {
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
   // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
-  const formResult =
-    typeof actionData === "object" && actionData !== null
-      ? actionData
-      : undefined;
+  const formResult = formResultOf(actionData);
   // 400（errors + values）时回填用户输入；首次进入是空表单。
   const filled: NewCategoryValues = formResult?.values ?? EMPTY_NEW_CATEGORY_VALUES;
   const errors = formResult?.errors ?? {};
