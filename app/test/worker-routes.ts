@@ -14,14 +14,20 @@ import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
+import type { TranslateContent } from "../core/translation";
 import type {
   CategorySnapshot,
   Job,
   JobStatus,
   Organization,
+  Translator,
 } from "../core/ports";
 
-/** repository.server / marketplace.server 两个 mock 共享的状态。 */
+/** repository.server / marketplace.server / translator.server 三个 mock 共享的状态。 */
 export const workerRouteState = {
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
@@ -39,6 +45,16 @@ export const workerRouteState = {
   // 测试往里 publish 造数据，marketplace 命令发的通知也落在这里；与
   // repo 同轮重建，用例之间不串数据。
   notifier: undefined as FakeNotifier | undefined,
+  // 内容翻译（#806 / #808）：translator / cache 从这里取，组装出的
+  // translateContent 也 memo 在这——与生产同构（懒加载单例，同一轮内
+  // 多次 loader 调用共用同一份缓存）。默认 RecordingTranslator（多数
+  // 用例只关心「没有译文」）；要断言调用 / 替换抛错实现的用例在
+  // loader 第一次调用之前自己换 translator。
+  translation: {
+    translator: undefined as Translator | null | undefined,
+    cache: undefined as InMemoryTranslationCache | undefined,
+    content: undefined as TranslateContent | undefined,
+  },
 };
 
 /** beforeEach 用：换一套干净的 repo / 时钟 / 网关。 */
@@ -51,6 +67,9 @@ export function resetWorkerRouteState(): void {
   workerRouteState.disputes = undefined;
   workerRouteState.disputeStore = undefined;
   workerRouteState.notifier = new FakeNotifier();
+  workerRouteState.translation.translator = new RecordingTranslator();
+  workerRouteState.translation.cache = new InMemoryTranslationCache();
+  workerRouteState.translation.content = undefined;
 }
 
 /** repository.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）。 */
@@ -59,6 +78,23 @@ export async function workerRouteRepositoryModule() {
     getServerRepository: () =>
       (workerRouteState.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+}
+
+/** translator.server 的 mock 工厂（各测试文件的 vi.mock 里包一层，
+ * #806 / #808）：createContentTranslator 加内存缓存，translator / cache
+ * 与 memo 都挂在 workerRouteState.translation 上。 */
+export async function workerRouteTranslationModule() {
+  const { createContentTranslator } = await import("../core/translation");
+  return {
+    getServerContentTranslator: (): TranslateContent => {
+      const { translation } = workerRouteState;
+      translation.content ??= createContentTranslator(
+        translation.translator ?? null,
+        translation.cache ?? new InMemoryTranslationCache(),
+      );
+      return translation.content;
+    },
   };
 }
 
@@ -208,6 +244,9 @@ export async function seedOpenJob(
     /** Organization 名义发布时的经办 Member（#184）：restricted 字段，
      * 用来验「loader 不下发 publishedBy」。 */
     publishedBy?: string;
+    /** 标题与描述的原文（#808 验收补测原文语言）：默认英文的
+     * "Garden tidy-up" / "Mow the lawn"。 */
+    content?: { title: string; text: string; lang: Job["description"]["lang"] };
     /** 送货字段（#689）：形状照 publishJob 的 delivery 入参（dropoff 嵌套，
      *  取值照 app/db/seed-demo.ts 的演示单），用 normalizeDeliveryFields
      *  规范化成 Job 的平铺送货列后并入 saveJob。 */
@@ -227,8 +266,10 @@ export async function seedOpenJob(
     ...(options.publishedBy === undefined
       ? {}
       : { publishedBy: options.publishedBy }),
-    title: "Garden tidy-up",
-    description: { text: "Mow the lawn", lang: "en" },
+    title: options.content?.title ?? "Garden tidy-up",
+    description: options.content
+      ? { text: options.content.text, lang: options.content.lang }
+      : { text: "Mow the lawn", lang: "en" },
     price: 12000,
     timeWindow: {
       start: new Date(new Date("2027-01-11T20:00:00Z").getTime() + slotOffset),

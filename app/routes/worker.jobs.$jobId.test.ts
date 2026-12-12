@@ -33,10 +33,13 @@ import {
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+// 列表路由的 loader 会取内容翻译（#808），也 mock 掉（不建真实连接池）。
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 // 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
 // 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调

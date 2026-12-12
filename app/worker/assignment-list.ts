@@ -9,6 +9,11 @@ import type { Assignment, AssignmentStatus, Job } from "../core/ports";
 export interface WorkerAssignmentRow {
   id: string;
   title: string;
+  /**
+   * 标题的原文语言（#808）：取自 job.description.lang，路由层据此按阅读者
+   * 语言翻标题。只给 loader 用，不下发给组件（见路由里的下发行类型）。
+   */
+  titleLang: string;
   status: AssignmentStatus;
 }
 
@@ -22,8 +27,8 @@ export function isInProgress(status: AssignmentStatus): boolean {
 }
 
 /**
- * 汇总 worker 本人的工单行：只留 workerId 匹配的 Assignment，标题按
- * jobId 从 jobs 里取（取不到的跳过——没有 Job 就没有标题可展示），
+ * 汇总 worker 本人的工单行：只留 workerId 匹配的 Assignment，标题与原文
+ * 语言按 jobId 从 jobs 里取（取不到的跳过——没有 Job 就没有标题可展示），
  * 两组各自按 grabbedAt 倒序（最新抢的在最前）。
  */
 export function workerAssignmentRows(
@@ -31,7 +36,9 @@ export function workerAssignmentRows(
   jobs: Job[],
   assignments: Assignment[],
 ): { inProgress: WorkerAssignmentRow[]; completed: WorkerAssignmentRow[] } {
-  const titleByJobId = new Map(jobs.map((job) => [job.id, job.title]));
+  const titleByJobId = new Map(
+    jobs.map((job) => [job.id, { title: job.title, lang: job.description.lang }]),
+  );
   const mine = assignments
     .filter((a) => a.workerId === workerId)
     .sort((a, b) => b.grabbedAt.getTime() - a.grabbedAt.getTime());
@@ -39,11 +46,16 @@ export function workerAssignmentRows(
   const inProgress: WorkerAssignmentRow[] = [];
   const completed: WorkerAssignmentRow[] = [];
   for (const a of mine) {
-    const title = titleByJobId.get(a.jobId);
-    if (title === undefined) {
+    const entry = titleByJobId.get(a.jobId);
+    if (entry === undefined) {
       continue;
     }
-    const row: WorkerAssignmentRow = { id: a.id, title, status: a.status };
+    const row: WorkerAssignmentRow = {
+      id: a.id,
+      title: entry.title,
+      titleLang: entry.lang,
+      status: a.status,
+    };
     if (isInProgress(a.status)) {
       inProgress.push(row);
     } else {
