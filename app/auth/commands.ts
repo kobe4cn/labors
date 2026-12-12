@@ -9,6 +9,8 @@
 //   以 Organization 名义）/
 //   approveVariation / rejectVariation（#401，批准 / 拒绝自己单上待批准
 //   的 Variation，可选以 Organization 名义）/
+//   escalateDispute（#549，返工提交证据后把单子交 Operator 终裁，可选
+//   以 Organization 名义）/
 //   raiseWarrantyClaim（可选以 Organization 名义）/
 //   confirmWarrantyRepair（可选以 Organization 名义）/
 //   registerOrganization / addOrganizationMember /
@@ -69,11 +71,12 @@
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
-// - Dispute 裁决的三个命令（#424 资金类两个，#548 Rework 一个）走第五个
-//   参数 disputes（服务端从 getServerDisputes() 拿）：
+// - Dispute 的四个命令（#424 资金类两个，#548 Rework 一个，#549 Requester
+//   交终裁一个）走第五个参数 disputes（服务端从 getServerDisputes() 拿）：
 //   submitDisputeVerdict 与 orderDisputeRework 两种 Operator 权限都能调
 //   （#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
-//   （denyIfNotFinance）；不传时一律 403。core 抛的错
+//   （denyIfNotFinance），escalateDispute 只有 Requester 能调（返工提交
+//   证据后交 Operator 终裁）；不传时一律 403。core 抛的错
 //   （DisputeVerdictError、DisputeStateError）同样原样抛出。
 //   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
 //   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
@@ -345,6 +348,16 @@ export interface Commands {
    */
   orderDisputeRework(assignmentId: string): Promise<DisputeRecord>;
   /**
+   * Requester 在返工提交证据（evidenceSubmitted）后把单子交 Operator
+   * 终裁（#549）：Assignment 送回 disputed，沿用同一条 Dispute 记录
+   *（不新建），之后 Operator 只能提交资金类裁决、不能再 Rework。
+   * Worker 和 Operator 调用 403；core 抛的 DisputeStateError 原样抛出。
+   */
+  escalateDispute(
+    assignmentId: string,
+    opts?: OnBehalfOfOpts,
+  ): Promise<Assignment>;
+  /**
    * 财务 Operator 确认已提交的资金类裁决（#424，#22 决定 2A）：确认时
    * 才写账本（确认留痕与分录在存储同一事务里落库）。普通运营（含未设
    * 权限）和其他角色 403；同一个 finance 可以先提交再确认。
@@ -501,7 +514,7 @@ function hiddenFromWorker(job: Job): boolean {
 /** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
  * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）；
  * warrantyClaims 未接时（#356）Claim 的命令同样一律 403；disputes
- * 未接时（#424、#548）三个 Dispute 裁决命令同样一律 403，getJobContact
+ * 未接时（#424、#548、#549）四个 Dispute 命令同样一律 403，getJobContact
  * 也一律 undefined（#576）；chat 未接时（#105）两个聊天命令同样
  * 一律 403。 */
 export function commandsFor(
@@ -543,7 +556,7 @@ export function commandsFor(
     return warrantyClaims;
   }
 
-  /** Disputes 没接进门面时，三个裁决命令一律 403（#424、#548）。 */
+  /** Disputes 没接进门面时，四个 Dispute 命令一律 403（#424、#548、#549）。 */
   function denyIfNoDisputes(): Disputes {
     if (disputes === undefined) {
       throw data(null, { status: 403 });
@@ -698,6 +711,15 @@ export function commandsFor(
     async rejectVariation(assignmentId, opts) {
       denyIfNot("requester");
       return marketplace.rejectVariation(
+        await requesterIdFor(opts),
+        assignmentId,
+      );
+    },
+    async escalateDispute(assignmentId, opts) {
+      // #549：返工提交证据后只有 Requester 能交终裁（可 Organization 代发，
+      // 名下 Job 的 requesterId 是 orgId，与 requesterIdFor 的结果对得上）
+      denyIfNot("requester");
+      return denyIfNoDisputes().escalate(
         await requesterIdFor(opts),
         assignmentId,
       );

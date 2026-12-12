@@ -453,6 +453,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.orderDisputeRework("assignment-1"),
   },
   {
+    command: "escalateDispute",
+    roles: ["worker", "operator"],
+    call: (c) => c.escalateDispute("assignment-1"),
+  },
+  {
     command: "confirmDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.confirmDisputeVerdict("assignment-1"),
@@ -2652,7 +2657,65 @@ describe("Dispute 裁决命令（#424）", () => {
       await expectForbidden(`${label} 调 confirmDisputeVerdict`, () =>
         commands.confirmDisputeVerdict("assignment-1"),
       );
+      await expectForbidden(`${label} 调 escalateDispute`, () =>
+        commands.escalateDispute("assignment-1"),
+      );
     }
+  });
+
+  it("escalateDispute 只有 Requester 能调：两种 Operator 权限档位都 403（#549）", async () => {
+    const { marketplace, disputes } = setup();
+    for (const permission of ["general", "finance"] as const) {
+      const commands = commandsFor(
+        { ...USERS.operator, operatorPermission: permission },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+      await expectForbidden(`${permission} Operator 调 escalateDispute`, () =>
+        commands.escalateDispute("assignment-1"),
+      );
+    }
+  });
+
+  it("Requester 在返工提交证据后 escalateDispute：Assignment 送回 disputed、沿用同一次 Dispute（#549 验收标准 1）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    const assignmentId = await disputedAssignmentId(marketplace);
+    const before = await repo.getAssignment(assignmentId);
+    // Operator 下 Rework，Worker 返工提交证据（evidenceSubmitted）
+    const operator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await operator.orderDisputeRework(assignmentId);
+    await marketplace.submitCompletionEvidence("worker-1", assignmentId, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved again.", lang: "en" },
+    });
+
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const escalated = await requester.escalateDispute(assignmentId);
+
+    // 送回 disputed，沿用原 disputedAt（终裁还是同一次 Dispute）
+    expect(escalated.status).toBe("disputed");
+    expect(escalated.disputedAt).toEqual(before?.disputedAt);
+    const stored = await repo.getAssignment(assignmentId);
+    expect(stored?.status).toBe("disputed");
+    expect(stored?.disputedAt).toEqual(before?.disputedAt);
+    // 沿用同一条 Dispute 记录（Rework 建的那条），escalate 不新建
+    const record = await disputes.get(assignmentId);
+    expect(record?.reworkOrderedBy).toBe("operator-1");
+    expect(record?.verdictKind).toBeUndefined();
   });
 
   it("同一个 finance 先提交、再确认：submittedBy 与 confirmedBy 都是他，确认时才写账本（AC3）", async () => {
@@ -3444,6 +3507,63 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "evidenceSubmitted",
     );
+  });
+
+  it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {
+    const { repo, marketplace, organizations, disputes, b, userB, org } =
+      await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    await marketplace.reject(org.id, assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    await marketplace.raiseDispute("worker-1", assignment.id);
+    const operator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await operator.orderDisputeRework(assignment.id);
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved again.", lang: "en" },
+    });
+
+    const member = commandsFor(
+      userB,
+      marketplace,
+      organizations,
+      undefined,
+      disputes,
+    );
+    // 不带 onBehalfOf：以 B 本人名义，Job 的 requesterId 是 orgId，不是本人
+    await expect(member.escalateDispute(assignment.id)).rejects.toThrow();
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const outsider = commandsFor(
+      userC,
+      marketplace,
+      organizations,
+      undefined,
+      disputes,
+    );
+    await expectForbidden("非 Member 以 org 名义 escalate", () =>
+      outsider.escalateDispute(assignment.id, { onBehalfOf: org.id }),
+    );
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+
+    const escalated = await member.escalateDispute(assignment.id, {
+      onBehalfOf: org.id,
+    });
+    expect(escalated.status).toBe("disputed");
   });
 
   it("不是 Member 的 requester 带 onBehalfOf 一律 403；未接 Organizations 的两参 commandsFor，以 Organization 名义的操作和组织管理一律 403（AC2、#9）", async () => {
