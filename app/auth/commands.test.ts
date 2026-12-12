@@ -774,6 +774,32 @@ describe("命令门面的角色收口", () => {
     expect(await disputeStore.listAll()).toEqual([]);
   });
 
+  it("Requester 第二次打回进入 disputed 后没有 Dispute 记录（Requester 的说明沿用打回理由与照片，#657 验收标准 1）", async () => {
+    const { repo, marketplace, disputes, disputeStore } = setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    // Worker 返工：从 rejected 重交完工证据，Requester 再次打回
+    await worker.submitCompletionEvidence(assignmentId, {
+      photos: ["after-photo-bytes-rework-1", "after-photo-bytes-rework-2"],
+      note: { text: "Fridge moved again.", lang: "en" },
+    });
+    const secondRejected = await requester.reject(assignmentId, {
+      reason: { text: "Still scratched.", lang: "en" },
+      photos: ["second-rejection-photo-bytes"],
+    });
+
+    expect(secondRejected.status).toBe("disputed");
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "disputed",
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
+  });
+
   it("proposeVariation：Worker 在 checkedIn 的自己单上能提出，追加一条 pending Variation（#399）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
