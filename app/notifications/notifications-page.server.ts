@@ -47,6 +47,7 @@ function idForText(event: NotificationEvent): string {
     case "jobGrabbed":
     case "newJobAvailable":
     case "evidenceSubmitted":
+    case "jobPaymentFailed":
       return event.jobId;
     case "jobAccepted":
     case "chatMessage":

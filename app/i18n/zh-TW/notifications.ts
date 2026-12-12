@@ -7,6 +7,7 @@ const zhTW: Record<keyof typeof enNotifications, string> = {
   "notifications.event.jobGrabbed": "你的工單 {id} 已被搶單。",
   "notifications.event.newJobAvailable": "新工單 {id} 可以搶單。",
   "notifications.event.evidenceSubmitted": "工單 {id} 已提交完工憑證。",
+  "notifications.event.jobPaymentFailed": "工單 {id} 支付失敗。",
   "notifications.event.jobAccepted": "工單 {id} 已驗收。",
   "notifications.event.chatMessage": "工單 {id} 有新的聊天訊息。",
   "notifications.unread": "未讀：{count}",

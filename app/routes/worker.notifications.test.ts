@@ -253,12 +253,18 @@ describe("/worker/notifications action：门禁与归属检查", () => {
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
+    // 非法 id 必须在碰库之前挡掉（isPlausibleId）：PG 版拿到含 \0 的
+    // 串会抛错变 500，所以 findFor / markRead 一次都不能被调用。
+    const findFor = vi.spyOn(notifier, "findFor");
+    const markRead = vi.spyOn(notifier, "markRead");
     const caught = await catchThrown(() =>
       action(actionArgs(idForm(value), { Cookie: cookie })),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(await notifier.unreadCount("worker-1")).toBe(1);
+    expect(findFor).not.toHaveBeenCalled();
+    expect(markRead).not.toHaveBeenCalled();
   });
 
   it("同名 id 追加两次（数组形态）：404 且不改数据", async () => {

@@ -9,6 +9,7 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
   "notifications.event.jobGrabbed": "你的工单 {id} 已被抢单。",
   "notifications.event.newJobAvailable": "新工单 {id} 可以抢单。",
   "notifications.event.evidenceSubmitted": "工单 {id} 已提交完工凭证。",
+  "notifications.event.jobPaymentFailed": "工单 {id} 支付失败。",
   "notifications.event.jobAccepted": "工单 {id} 已验收。",
   "notifications.event.chatMessage": "工单 {id} 有新的聊天消息。",
   "notifications.unread": "未读：{count}",

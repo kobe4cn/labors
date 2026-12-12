@@ -17,6 +17,11 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event)).toBe("/requester/jobs/j-1");
   });
 
+  it("jobPaymentFailed → /requester/jobs/:jobId", () => {
+    const event: NotificationEvent = { kind: "jobPaymentFailed", jobId: "j-7" };
+    expect(notificationHref("requester", event)).toBe("/requester/jobs/j-7");
+  });
+
   it("evidenceSubmitted → /requester/jobs/:jobId", () => {
     const event: NotificationEvent = {
       kind: "evidenceSubmitted",
@@ -76,6 +81,11 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("jobPaymentFailed：Worker → null", () => {
+    const event: NotificationEvent = { kind: "jobPaymentFailed", jobId: "j-6" };
+    expect(notificationHref("worker", event)).toBeNull();
+  });
+
   it("evidenceSubmitted：Worker → null", () => {
     const event: NotificationEvent = {
       kind: "evidenceSubmitted",
@@ -102,6 +112,12 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
     expect(
       notificationTextKey({ kind: "newJobAvailable", jobId: "j" }),
     ).toBe("notifications.event.newJobAvailable");
+  });
+
+  it("jobPaymentFailed", () => {
+    expect(
+      notificationTextKey({ kind: "jobPaymentFailed", jobId: "j" }),
+    ).toBe("notifications.event.jobPaymentFailed");
   });
 
   it("evidenceSubmitted", () => {

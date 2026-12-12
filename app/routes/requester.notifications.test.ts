@@ -410,12 +410,18 @@ describe("/requester/notifications action：归属检查（一律 404 且不改�
     });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
+    // 非法 id 必须在碰库之前挡掉（isPlausibleId）：PG 版拿到含 \0 的
+    // 串会抛错变 500，所以 findFor / markRead 一次都不能被调用。
+    const findFor = vi.spyOn(notifier, "findFor");
+    const markRead = vi.spyOn(notifier, "markRead");
     const caught = await catchThrown(() =>
       action(actionArgs(idForm(value), { Cookie: cookie })),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(await notifier.unreadCount("requester-1")).toBe(1);
+    expect(findFor).not.toHaveBeenCalled();
+    expect(markRead).not.toHaveBeenCalled();
   });
 
   it("同名 id 追加两次（数组形态）：404 且不改数据", async () => {
@@ -489,6 +495,26 @@ describe("/requester/notifications action：标记已读并跳转", () => {
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
 
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-b");
+  });
+
+  it("jobPaymentFailed（#692 新增的 kind）：列表渲染出带 jobId 的文案，点击 302 到 /requester/jobs/:jobId", async () => {
+    const { loader, action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobPaymentFailed",
+      jobId: "job-pf",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string }>;
+    };
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0].text).toBe("Payment for job job-pf failed.");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-pf");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
   });
 
   it("chatMessage：查到 Assignment 的 jobId，302 到 /requester/jobs/:jobId", async () => {

@@ -7,6 +7,8 @@ const en = {
   "notifications.event.newJobAvailable": "New job {id} is available to grab.",
   "notifications.event.evidenceSubmitted":
     "Completion evidence has been submitted for job {id}.",
+  "notifications.event.jobPaymentFailed":
+    "Payment for job {id} failed.",
   "notifications.event.jobAccepted": "Assignment {id} has been accepted.",
   "notifications.event.chatMessage":
     "New chat message on assignment {id}.",
