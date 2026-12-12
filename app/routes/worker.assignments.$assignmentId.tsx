@@ -297,6 +297,7 @@ async function conflictOrRethrow(
   intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   error: unknown,
   before?: Assignment,
+  at: Date = new Date(),
 ) {
   const latest = await commands.getAssignment(assignmentId);
   if (
@@ -306,16 +307,23 @@ async function conflictOrRethrow(
   ) {
     return data({ conflict: true }, { status: 409 });
   }
-  if (latest !== undefined && !allowsIntent(intent, latest)) {
+  if (latest !== undefined && !allowsIntent(intent, latest, at)) {
     return data({ conflict: true }, { status: 409 });
   }
   throw error;
 }
 
-/** 重读到的 Assignment 是否仍允许该 intent 的操作（409 判定）。 */
+/**
+ * 重读到的 Assignment 是否仍允许该 intent 的操作（409 判定）。at 是判
+ * 超时用的时刻：evidence / withdraw 传调用 Core 之前取的时间——Core 自己
+ * 取 clock.now() 在它之后，若 Core 判「未超时」抛错，路由用更早的 at
+ * 判也一定是未超时，落 409；catch 里再 new Date() 可能刚好跨过 2 小时，
+ * 把 Core 的拒绝误判成「本该放行」原样重抛成 500（#925 验收）。
+ */
 function allowsIntent(
   intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   latest: Assignment,
+  at: Date,
 ): boolean {
   switch (intent) {
     case "checkIn":
@@ -332,7 +340,7 @@ function allowsIntent(
         latest.status === "rejected" ||
         (latest.status === "checkedIn" &&
           (!hasPendingVariation(latest) ||
-            latestVariationCountsAsRejected(latest, new Date())))
+            latestVariationCountsAsRejected(latest, at)))
       );
     case "proposeVariation":
       // 不能只看状态：已有待批准的 Variation 时 Core 同样拒绝（#18），
@@ -342,7 +350,7 @@ function allowsIntent(
       // 最后一条被拒（含超时视为拒绝，Core 的 ensureWithdrawable 同
       // 口径）才能免责退出；重复提交时状态已是 withdrawn，同样落
       // 这里 → 409。不满足时 Core 在记账之前抛错，不会留半套副作用。
-      return latestVariationCountsAsRejected(latest, new Date());
+      return latestVariationCountsAsRejected(latest, at);
     case "abandon":
       // #631：grabbed / checkedIn 且未放弃过才能放弃。withdrawn（#402
       // 免责退出 / #632 Requester 取消）不再可放弃；已放弃过
@@ -459,6 +467,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (!parsed.ok) {
       return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
     }
+    // 判超时的时刻取在调用 Core 之前（见 allowsIntent 的注释）。
+    const coreCalledAt = new Date();
     try {
       await commands.submitCompletionEvidence(
         params.assignmentId,
@@ -477,6 +487,7 @@ export async function action({ request, params }: Route.ActionArgs) {
           "evidence",
           error,
           assignment,
+          coreCalledAt,
         )
       );
     }
@@ -515,6 +526,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 免责退出（#403 拆 1/2）：没有要校验的表单字段，直接调命令；
     // 前提不满足（Core 抛普通 Error）由 conflictOrRethrow 重读后判
     // 409。页面按钮与提示见组件里的被拒卡片（#403 拆 2/2）。
+    // 判超时的时刻取在调用 Core 之前（见 allowsIntent 的注释）。
+    const coreCalledAt = new Date();
     try {
       await commands.withdrawAfterRejectedVariation(params.assignmentId);
       return redirect(`/worker/assignments/${params.assignmentId}`);
@@ -527,6 +540,7 @@ export async function action({ request, params }: Route.ActionArgs) {
         "withdraw",
         error,
         assignment,
+        coreCalledAt,
       );
     }
   }
@@ -539,7 +553,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // Response，读 init.status，写法同 assignments.$assignmentId.chat），
     // 其余原样抛。成功后跳回列表并带 ?abandoned=1：原 Worker 再开本页
     // 会 404（Job 回 open 后不再享受本单 Worker 例外），不能回本页。
-    if (!allowsIntent("abandon", assignment)) {
+    if (!allowsIntent("abandon", assignment, new Date())) {
       return data({ conflict: true }, { status: 409 });
     }
     // 确认框里的后果文案是页面加载时算的档位：页面开着放过 24 小时

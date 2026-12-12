@@ -1574,6 +1574,109 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     }
   });
 
+  // #925 验收：Core 判「差 1ms 未超时」抛错后，路由重读时可能刚好跨过
+  // 2 小时。判超时要用调用 Core 之前的时刻，不能在 catch 里再取
+  // new Date()，否则会把 Core 的拒绝误判成「本该放行」重抛成 500。
+  it("Core 判未超时抛错、重读时刚跨过 2 小时：仍按调用前的时刻判 409（#925）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      workerRouteState.clock!.advance(2 * 3600_000 - 1);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const marketplaceServer = await import("../core/marketplace.server");
+      const originalGet = marketplaceServer.getServerMarketplace;
+      const spy = vi
+        .spyOn(marketplaceServer, "getServerMarketplace")
+        .mockImplementation(() => {
+          const instance = originalGet();
+          const real = instance.submitCompletionEvidence.bind(instance);
+          vi.spyOn(instance, "submitCompletionEvidence").mockImplementation(
+            async (...args: Parameters<typeof real>) => {
+              try {
+                return await real(...args);
+              } finally {
+                // Core 已按「未超时」拒绝；抛回路由前时间跨过 2 小时
+                workerRouteState.clock!.advance(1);
+                vi.setSystemTime(workerRouteState.clock!.now());
+              }
+            },
+          );
+          return instance;
+        });
+      try {
+        const result = (await action(
+          assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+        )) as { data: { conflict: boolean }; init: ResponseInit };
+
+        expect(result.init.status).toBe(409);
+        expect(result.data.conflict).toBe(true);
+        expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #925 验收：evidence 前提满足时 Core 抛的别的错误要原样冒出来，不能
+  // 被 allowsIntent 收窄吞成 409——没有 Variation、以及最后一条 pending
+  // 已超时（Core 同样会收下）两种都是「前提满足」。
+  it.each([
+    { label: "没有 Variation", timedOutPending: false },
+    { label: "最后一条 pending 已超时", timedOutPending: true },
+  ])(
+    "$label 时发 evidence、Core 抛出别的错误：原样抛出，不伪装成 409（#925）",
+    async ({ timedOutPending }) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(workerRouteState.clock!.now());
+      try {
+        const { action, commitLogin, marketplace } = await loadAssignment();
+        await seedWorkerRouteUsers(workerRouteState.repo!);
+        const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+        if (timedOutPending) {
+          await marketplace.proposeVariation("worker-1", checkedIn.id, {
+            amount: 5000,
+            note: { text: "Tap replacement", lang: "en" },
+          });
+          workerRouteState.clock!.advance(2 * 3600_000);
+          vi.setSystemTime(workerRouteState.clock!.now());
+        }
+        const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+        const boom = new Error("database write failed");
+        const marketplaceServer = await import("../core/marketplace.server");
+        const originalGet = marketplaceServer.getServerMarketplace;
+        const spy = vi
+          .spyOn(marketplaceServer, "getServerMarketplace")
+          .mockImplementation(() => {
+            const instance = originalGet();
+            vi.spyOn(instance, "submitCompletionEvidence").mockRejectedValue(boom);
+            return instance;
+          });
+        try {
+          await expect(
+            action(
+              assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+            ),
+          ).rejects.toBe(boom);
+          expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+        } finally {
+          spy.mockRestore();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   // #812（decided 选 A）：并发窗口。action 读完快照（有 pending）到
   // Core 写库之间隔着上传照片，调度进程的 autoRejectVariationDue 可能
   // 先把那条写成 rejected——Core 的条件更新（precondition 带
