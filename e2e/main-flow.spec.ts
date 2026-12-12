@@ -818,6 +818,18 @@ test.describe.serial("主链路", () => {
     const page = operatorPage!;
     const initialRules = await repo.listTierRules();
     try {
+      // #485：Category 配置页页头有「Tier rules」入口；点进去 URL 是
+      // /operator/tiers，顶部导航高亮 config（en 文案 "Settings"，非
+      // payouts 路径即 config）。只读不改，不影响后面的保存步骤。
+      await page.goto("/operator/categories");
+      await page.getByRole("link", { name: "Tier rules" }).click();
+      await expect(page).toHaveURL(/\/operator\/tiers$/);
+      await expect(
+        page
+          .getByRole("navigation", { name: "Operator main navigation" })
+          .getByRole("link", { name: "Settings" }),
+      ).toHaveAttribute("aria-current", "page");
+
       // 开场：四行档位；newcomer 并发上限是 run.ts 放宽后的 10，skilled
       // 最少完成单数是默认 10。
       await page.goto("/operator/tiers");
@@ -834,7 +846,17 @@ test.describe.serial("主链路", () => {
       // skilled 最少完成单数改 12 保存：回本页无报错，输入框是 12，
       // 刷新（重新走 loader 现读）后仍是 12。
       await skilledMin.fill("12");
+      // 先等保存的响应回来再往下走：重定向目标是当前页，下面的 URL /
+      // 输入框断言对旧 DOM 立刻通过，紧跟的 goto 可能在写库提交前发出、
+      // 还会中断在途的 POST，读到旧值（Category 用例没这个问题——它的
+      // 重定向会换 URL，toHaveURL 会真的等导航完成）。
+      const savePost = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url().includes("/operator/tiers.data"),
+      );
       await page.getByRole("button", { name: "Save changes" }).click();
+      await savePost;
       await expect(page).toHaveURL(/\/operator\/tiers$/);
       await expect(skilledMin).toHaveValue("12");
       await expect(
