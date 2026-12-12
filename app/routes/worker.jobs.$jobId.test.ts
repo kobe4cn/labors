@@ -278,6 +278,56 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(legacy.warrantyDays).toBe(null);
   });
 
+  // #593：Grab 前能看到 Requester 评分；loader 只下发聚合值（average +
+  // count），评分人 id 和单条评分不下发（页面请求与 .data 请求同价）。
+  it("Worker 登录：下发 Requester 评分聚合 { average, count }，不带评分人 id（#593）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 4,
+      createdAt: new Date(),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as { requesterRating: Record<string, unknown> };
+
+      expect(result.requesterRating).toEqual({ average: 4, count: 1 });
+      // 键只有 average / count（写法同 worker.assignments 的键断言）：
+      // 评分人 id（worker-2）和单条评分都不进 loader 数据。
+      expect(Object.keys(result.requesterRating).sort()).toEqual([
+        "average",
+        "count",
+      ]);
+      expect(JSON.stringify(result)).not.toContain("worker-2");
+    }
+  });
+
+  it("Requester 还没有评分：requesterRating 是 { average: null, count: 0 }（页面显示「暂无评分」的数据来源，#593）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { requesterRating: Record<string, unknown> };
+
+    expect(result.requesterRating).toEqual({ average: null, count: 0 });
+  });
+
   it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);

@@ -29,6 +29,8 @@ const DETAIL = {
   addressSuburb: "Mount Eden",
   addressCity: "Auckland",
   warrantyDays: 7 as number | null,
+  // Requester 评分（#593）：loader 总会下发 { average, count }。
+  requesterRating: { average: null as number | null, count: 0 },
 };
 
 function renderDetail(

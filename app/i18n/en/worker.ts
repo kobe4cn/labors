@@ -21,6 +21,11 @@ export default {
   "worker.jobDetail.warranty": "Warranty",
   "worker.jobDetail.warrantyDaysUnit": "days",
   "worker.jobDetail.noWarranty": "No warranty",
+  // Requester 评分（#593）：Grab 前展示聚合；数字由组件拼
+  //（t 不支持插值，写法同 warrantyDaysUnit）。
+  "worker.jobDetail.requesterRating": "Requester rating",
+  "worker.jobDetail.ratingCountUnit": "rating(s)",
+  "worker.jobDetail.noRating": "No ratings yet",
   // Grab 被平台限制拦下的原因（#483）：不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":
     "You already have a job that overlaps this time window.",

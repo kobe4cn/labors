@@ -587,6 +587,10 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Warranty")).toBeVisible();
     await expect(page.getByText("30 days", { exact: true })).toBeVisible();
 
+    // Requester 评分（#593，票面 Browser check）：种子数据和 e2e 夹具都
+    // 没有评分，抢单前显示「暂无评分」；有评分的展示走 Browser check 截图。
+    await expect(page.getByText("No ratings yet")).toBeVisible();
+
     const grab = page.getByRole("button", { name: "Grab this job" });
     await expect(grab).toBeVisible();
     await grab.click();
