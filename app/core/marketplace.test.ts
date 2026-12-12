@@ -3976,7 +3976,7 @@ describe("Variation 提出（#18）", () => {
       ).toBe("pending");
     });
 
-    it("多笔 Variation 依次批准：SECURED 累计追加金额，本票不设上限", async () => {
+    it("多笔 Variation 依次批准：SECURED 累计追加金额（合计在累计上限内；上限在提出时校验，#642）", async () => {
       const { marketplace, job, assignment } =
         await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
       await marketplace.approveVariation("r1", assignment.id);
