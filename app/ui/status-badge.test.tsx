@@ -17,9 +17,18 @@ const TONE_BY_STATUS: Record<BadgeStatus, string> = {
   expired: "destructive",
   rejected: "destructive",
   disputed: "destructive",
-  withdrawn: "destructive",
+  withdrawn: "neutral",
   pendingPayment: "warning",
   paymentFailed: "destructive",
+};
+
+// 每种色调的底色与文字类；neutral 用 muted 灰（withdrawn）。
+const TONE_CLASSES: Record<string, [string, string]> = {
+  info: ["bg-info-soft", "text-info"],
+  warning: ["bg-warning-soft", "text-warning"],
+  success: ["bg-success-soft", "text-success"],
+  destructive: ["bg-destructive-soft", "text-destructive"],
+  neutral: ["bg-muted", "text-muted-foreground"],
 };
 
 const ALL_STATUSES = Object.keys(TONE_BY_STATUS) as BadgeStatus[];
@@ -37,8 +46,9 @@ describe("StatusBadge", () => {
         <StatusBadge status={status} label={`label-${status}`} />,
       );
 
-      expect(html).toContain(`bg-${tone}-soft`);
-      expect(html).toContain(`text-${tone}`);
+      const [bg, text] = TONE_CLASSES[tone];
+      expect(html).toContain(bg);
+      expect(html).toContain(text);
       expect(html).toContain("<svg");
       expect(html).toContain(`label-${status}`);
     });
