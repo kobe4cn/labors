@@ -39,6 +39,7 @@ describe("parseAdvanceIntervalMs", () => {
     { label: "默认值写法 60000", raw: "60000" },
     { label: "最小正整数 1", raw: "1" },
     { label: "五分钟 300000", raw: "300000" },
+    { label: "定时器上限 2147483647", raw: "2147483647" },
   ])("合法值 $label：解析成毫秒数", ({ raw }) => {
     expect(parseAdvanceIntervalMs(raw)).toBe(Number(raw));
   });
@@ -53,6 +54,9 @@ describe("parseAdvanceIntervalMs", () => {
     { label: "科学计数 1e3", raw: "1e3" },
     { label: "超出安全整数范围 99999999999999999999", raw: "99999999999999999999" },
     { label: "前导零 060000", raw: "060000" },
+    // #781 审查：超过 2^31-1 时 Node 会把间隔改成 1 毫秒，变成忙循环
+    { label: "超出定时器上限 2147483648", raw: "2147483648" },
+    { label: "最大安全整数 9007199254740991", raw: "9007199254740991" },
     { label: "带加号 +60000", raw: "+60000" },
   ])("$label：抛错且错误信息只含变量名、不回显原值", ({ raw }) => {
     expectRejectedInterval(raw, raw);

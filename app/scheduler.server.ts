@@ -11,13 +11,20 @@ import type { AdvanceScheduler } from "./advance-scheduler.server";
 /** 间隔未设置时的默认值：每分钟推进一轮。 */
 export const DEFAULT_ADVANCE_INTERVAL_MS = 60000;
 
+/**
+ * 间隔上限：Node 定时器只接受 ≤ 2^31-1 毫秒（约 24.8 天）。超过时 setInterval
+ * 只发 TimeoutOverflowWarning 并改成 1 毫秒，进程变成忙循环（#781 审查实测），
+ * 所以这里必须启动失败，而不是只挡安全整数范围。
+ */
+export const MAX_ADVANCE_INTERVAL_MS = 2_147_483_647;
+
 // 只认十进制正整数字面量（无符号、无空白、无前导零、无科学计数），
 // 再用 Number.isSafeInteger 挡超出安全整数范围的超长数字串。
 const INTERVAL_PATTERN = /^[1-9]\d*$/;
 
 /**
  * 解析调度间隔 ADVANCE_INTERVAL_MS：未设置（undefined）返回默认 60000；
- * 否则必须是正整数字符串且在安全整数范围内。非法值一律抛错，错误信息
+ * 否则必须是正整数字符串，且不超过定时器上限 MAX_ADVANCE_INTERVAL_MS。非法值一律抛错，错误信息
  * 只写变量名、不回显原值（环境变量可能带敏感字符，也不给攻击者探测
  * 回显渠道）。
  */
@@ -31,6 +38,9 @@ export function parseAdvanceIntervalMs(raw: unknown): number {
   const value = Number(raw);
   if (!Number.isSafeInteger(value)) {
     throw new Error("ADVANCE_INTERVAL_MS 非法：超出安全整数范围");
+  }
+  if (value > MAX_ADVANCE_INTERVAL_MS) {
+    throw new Error("ADVANCE_INTERVAL_MS 非法：超出定时器上限（2147483647 毫秒）");
   }
   return value;
 }

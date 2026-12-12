@@ -13,12 +13,17 @@ import { parseAdvanceIntervalMs, startScheduler } from "./scheduler.server";
 
 try {
   const intervalMs = parseAdvanceIntervalMs(process.env.ADVANCE_INTERVAL_MS);
+  // 启动前先组装一次 marketplace（读 DATABASE_URL、照片存储等配置）：配置
+  // 缺失时立即以退出码 1 失败，让容器重启或告警，而不是常驻后每轮只记错误
+  // （#781 审查）。连库检查不在这里做，留给 #561。
+  const marketplace = getServerMarketplace();
   startScheduler({
-    advance: () => getServerMarketplace().advanceToNow(),
+    advance: () => marketplace.advanceToNow(),
     intervalMs,
   });
 } catch (error) {
-  // 只打 message：parseAdvanceIntervalMs 的错误信息只含变量名、不含原值。
+  // 只打 message：parseAdvanceIntervalMs 的错误信息只含变量名、不含原值；
+  // 配置缺失的错误信息只写变量名，不含连接串。
   // 设 exitCode 后自然退出，不调 process.exit——避免截断在写的 stdout。
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;
