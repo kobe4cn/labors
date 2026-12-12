@@ -1,5 +1,7 @@
 // Organization 领域类型、错误与 OrganizationRepository（#466 从 ports.ts 拆出）。
 
+import type { Cents } from "../money";
+
 /** Organization 成员的角色（#184，ADR 0007）：创建者是 admin，可以有多个。 */
 export type OrganizationMemberRole = "admin" | "member";
 
@@ -19,6 +21,12 @@ export interface OrganizationMember {
   orgId: string;
   userId: string;
   role: OrganizationMemberRole;
+  /**
+   * 使用 Organization 付款方式的单张上限（#864，ADR 0010）：单位分。
+   * 键不存在（而不是 undefined）表示未授权；授权与清空只走
+   * setOrganizationMemberPaymentLimit 一个入口。
+   */
+  paymentLimitCents?: Cents;
 }
 
 /**
@@ -79,4 +87,16 @@ export interface OrganizationRepository {
   ): Promise<OrganizationMember | undefined>;
   /** 该 org 的全部成员，按加入顺序。 */
   listOrganizationMembers(orgId: string): Promise<OrganizationMember[]>;
+  /**
+   * 写入或清空 Member 使用 Organization 付款方式的单张上限（#864，
+   * ADR 0010）：limit 为 null 清空（未授权）。返回 true=已写入或清空；
+   * false=目标不是该 Organization 的成员，未写任何行。limit 为 0 或
+   * 负数被拒（PG 由 CHECK 抛 23514，fake 抛错），原值不变——不悄悄
+   * 改调用方的意图。
+   */
+  setOrganizationMemberPaymentLimit(
+    orgId: string,
+    userId: string,
+    limit: Cents | null,
+  ): Promise<boolean>;
 }
