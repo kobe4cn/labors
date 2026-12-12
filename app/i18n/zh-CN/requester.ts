@@ -157,6 +157,25 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":
     "这条 Variation 已无法在这里回应，刷新后查看最新状态。",
+  // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
+  // 拼（t 不支持插值）；全退要写明平台服务费不退（#22 决定 1A），三条都
+  // 注明裁决为终局（GLOSSARY「Dispute」）。
+  "requester.jobDetail.dispute.title": "争议裁决",
+  "requester.jobDetail.dispute.awaitingOperator": "等待 Operator 裁决",
+  "requester.jobDetail.dispute.reworkOrdered": "已要求 Worker 返工",
+  "requester.jobDetail.dispute.resolvedPrefix": "裁决已确认：",
+  "requester.jobDetail.dispute.resolved.payWorker": "全额付给 Worker。",
+  "requester.jobDetail.dispute.resolved.refundRequesterPrefix": "全额退给你（",
+  "requester.jobDetail.dispute.resolved.refundRequesterSuffix":
+    "，平台服务费不退）。",
+  "requester.jobDetail.dispute.resolved.splitPrefix": "按比例拆分（退给你 ",
+  "requester.jobDetail.dispute.resolved.splitSuffix": "）。",
+  "requester.jobDetail.dispute.final": "裁决为终局",
+  // Rework 后 Worker 再交证据时，验收区里「确认」之外的另一个操作。
+  "requester.jobDetail.dispute.escalate": "交 Operator 终裁",
+  // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
+  "requester.jobDetail.dispute.escalateConflict":
+    "这一单已无法在这里交 Operator 终裁，刷新后查看最新状态。",
 };
 
 export default zhCN;

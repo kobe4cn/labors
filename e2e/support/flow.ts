@@ -16,7 +16,7 @@ import type {
 } from "../../app/core/ports";
 
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
-import { marketplace, repo } from "./db";
+import { disputes, marketplace, repo } from "./db";
 
 /** 1×1 灰色 PNG，充当 Before Photo / 完工照片 / 打回照片（写法同 seed-demo）。 */
 const PLACEHOLDER_PNG = Uint8Array.from(
@@ -284,6 +284,15 @@ export function rejectVariation(
  */
 export function runE2ePayout(operatorId: string): Promise<Payout> {
   return marketplace().runPayout(operatorId);
+}
+
+/**
+ * Operator 对 disputed 单下 Rework 裁决（#549，#824 的支线）：disputed →
+ * rejected（保留 disputedAt），Dispute 记录写 reworkOrderedAt，不动钱。
+ * Worker 随后 submitEvidence 重交即成 reworkSubmitted。
+ */
+export function orderRework(operatorId: string, assignmentId: string) {
+  return disputes().orderRework(operatorId, assignmentId);
 }
 
 /**
