@@ -151,6 +151,43 @@ describe("requireUser / requireRole / requireOperator / safeRedirectTo（#75）"
     );
   });
 
+  // #270：未登录访问 .data（single fetch）时 redirectTo 要还原成页面地址：
+  // 剥掉末尾 .data 后缀（根路径是 /_.data，规则照搬 React Router 内部的
+  // getNormalizedPath）和 _routes、无值 index 等单次请求参数；index=x 是
+  // 用户可见参数，保留。路径中间的 .data（/a.data/b）不剥。
+  it.each([
+    { requestPath: "/operator/categories.data", redirectTo: "/operator/categories" },
+    {
+      requestPath: "/requester/jobs.data?_routes=a,b&page=2",
+      redirectTo: "/requester/jobs?page=2",
+    },
+    { requestPath: "/_.data", redirectTo: "/" },
+    { requestPath: "/foo/_.data", redirectTo: "/foo/" },
+    { requestPath: "/a?index", redirectTo: "/a" },
+    { requestPath: "/a?index=x", redirectTo: "/a?index=x" },
+    { requestPath: "/a?b=1", redirectTo: "/a?b=1" },
+    { requestPath: "/a.data/b", redirectTo: "/a.data/b" },
+  ])(
+    "requireUser 未登录请求 $requestPath → redirectTo 指向页面地址 $redirectTo",
+    async ({ requestPath, redirectTo }) => {
+      const { requireUser } = await loadSessionServer();
+
+      let caught: unknown;
+      try {
+        await requireUser(new Request(`http://x${requestPath}`));
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(
+        `/login?redirectTo=${encodeURIComponent(redirectTo)}`,
+      );
+    },
+  );
+
   it("requireUser 已登录时返回当前用户", async () => {
     const { commitLogin, requireUser } = await loadSessionServer();
     const saved = await state.repo!.createUser({ ...WORKER });
@@ -209,6 +246,24 @@ describe("requireUser / requireRole / requireOperator / safeRedirectTo（#75）"
     expect(caught).toBeInstanceOf(Response);
     expect((caught as Response).headers.get("Location")).toBe(
       "/login?redirectTo=%2Fa",
+    );
+  });
+
+  it("requireOperator 未登录的 .data 请求：redirectTo 剥掉后缀再跳登录页（#270）", async () => {
+    const { requireOperator } = await loadSessionServer();
+
+    let caught: unknown;
+    try {
+      await requireOperator(
+        new Request("http://x/operator/categories.data"),
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fcategories",
     );
   });
 
