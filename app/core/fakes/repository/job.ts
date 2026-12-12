@@ -49,6 +49,10 @@ function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
   if (snapshot.priceGuide !== undefined) {
     copy.priceGuide = { ...snapshot.priceGuide };
   }
+  // 接单所需 Credential（#717）：字符串值直接拷贝，只在有值时写键。
+  if (snapshot.requiredCredential !== undefined) {
+    copy.requiredCredential = snapshot.requiredCredential;
+  }
   return copy;
 }
 

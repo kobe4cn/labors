@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PublishJobRejectedError } from "../core/marketplace";
@@ -1196,6 +1197,9 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
   it("发布成功：勾持牌电工和 Police Vetting，Job 的 requiredCredentials 是 [\"electrician\",\"police-vetting\"]（验收标准 1）", async () => {
     const { route, cookie } = await loginRequester();
     const form = validForm();
+    // general-repair 不预置接单门槛（#717）：这里测的是勾选值接线，
+    // Category 预设值的并进在 app/core/marketplace.test.ts 单独测。
+    form.set("categoryId", "general-repair");
     form.append("requiredCredentials", "electrician");
     form.append("requiredCredentials", "police-vetting");
 
@@ -1214,9 +1218,12 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
 
   it("一项都不勾：Job 上没有 requiredCredentials 这个键（验收标准 1）", async () => {
     const { route, cookie } = await loginRequester();
+    const form = validForm();
+    // general-repair 不预置接单门槛（#717）：一项都不勾时才真的没有键。
+    form.set("categoryId", "general-repair");
 
     const response = (await route.action(
-      actionArgs(validForm(), { Cookie: cookie }),
+      actionArgs(form, { Cookie: cookie }),
     )) as Response;
 
     expect(response.status).toBe(302);
@@ -1363,8 +1370,10 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
   it("从确认步骤再次提交（publish）：勾选值不丢，Job 上有 requiredCredentials（验收标准 3）", async () => {
     const { route, cookie } = await loginRequester();
     // 第一步 review：确认步骤返回勾选值（渲染成 hidden 字段，见
-    // requester.jobs.new.render.test.tsx）。
+    // requester.jobs.new.render.test.tsx）。general-repair 不预置接单
+    // 门槛（#717），断言保持只看勾选值。
     const reviewForm = validForm();
+    reviewForm.set("categoryId", "general-repair");
     reviewForm.set("intent", "review");
     reviewForm.append("requiredCredentials", "electrician");
     reviewForm.append("requiredCredentials", "police-vetting");
@@ -1378,6 +1387,7 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
 
     // 第二步 publish：确认页的 hidden 字段随表单再次提交。
     const publishForm = validForm();
+    publishForm.set("categoryId", "general-repair");
     publishForm.append("requiredCredentials", "electrician");
     publishForm.append("requiredCredentials", "police-vetting");
     const response = (await route.action(
@@ -1756,5 +1766,24 @@ describe("/requester/jobs/new loader", () => {
       { id: "police-vetting", name: "Police Vetting" },
       { id: "public-liability", name: "公众责任险" },
     ]);
+  });
+
+  // #736：预计公开时间改按开放阶段配置算，loader 下发配置与发布时刻的
+  // 估计值 now；now 是 ISO 字符串（不下发 Date 对象），渲染层不再取当刻
+  //（SSR / hydration 一致）。内存仓库空表回落默认配置。
+  it("loader 下发 openPhaseConfig 与 now：配置等于默认值，now 是合法 ISO 字符串（#736）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.openPhaseConfig).toEqual(DEFAULT_OPEN_PHASE_CONFIG);
+    expect(typeof data.now).toBe("string");
+    // 合法 ISO 字符串：能被 Date 解析回原值（toISOString 的往返）。
+    expect(new Date(data.now).toISOString()).toBe(data.now);
   });
 });

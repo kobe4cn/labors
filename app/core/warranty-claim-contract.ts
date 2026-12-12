@@ -35,6 +35,7 @@ const RAISED_AT = new Date("2026-12-08T08:00:00.000Z");
 const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
 const SUBMITTED_AT = new Date("2026-12-10T08:00:00.000Z");
 const COMPLETED_AT = new Date("2026-12-11T08:00:00.000Z");
+const RELEASED_AT = new Date("2026-12-12T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
   return {
@@ -873,6 +874,223 @@ export function warrantyClaimStoreContract(
           )
         )?.status,
       ).toBe("reassigned");
+    });
+
+    it("releaseRepair（#758）：前置满足时返修单 assigned → to（写 endedAt）、Claim reassigned 退回指派前状态（closedAt 为空退 refused、有值退 timedOut 且不覆盖），其余字段不动、不记账", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+      const before = await handle.ledger();
+
+      const timedOut = await store.releaseRepair(
+        repair!.id,
+        "timedOut",
+        RELEASED_AT,
+      );
+
+      expect(timedOut).toEqual({
+        ...repair,
+        status: "timedOut",
+        endedAt: RELEASED_AT,
+      });
+      expect(await store.getRepairByClaim(saved.id)).toEqual(timedOut);
+      // 指派前是 refused（closedAt 为空）：退回 refused、仍不写 closedAt
+      const claim = await store.get(saved.id);
+      expect(claim?.status).toBe("refused");
+      expect(claim?.closedAt).toBeUndefined();
+      expect(claim?.respondedAt).toEqual(RAISED_AT);
+      expect(await handle.ledger()).toEqual(before);
+
+      // 指派前 timedOut（closedAt 有值）的 Claim：退回 timedOut、保留原时刻
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      const second = await store.getRepairByClaim(saved.id);
+      const cancelled = await store.releaseRepair(
+        second!.id,
+        "cancelled",
+        RELEASED_AT,
+      );
+      expect(cancelled?.status).toBe("cancelled");
+      expect(cancelled?.endedAt).toEqual(RELEASED_AT);
+      expect((await store.get(saved.id))?.status).toBe("refused");
+      expect(await handle.ledger()).toEqual(before);
+    });
+
+    it("releaseRepair：指派前 timedOut 的 Claim 退回 timedOut，closedAt 保留原超时时刻", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "timedOut",
+        closedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+
+      await store.releaseRepair(repair!.id, "timedOut", RELEASED_AT);
+
+      const claim = await store.get(saved.id);
+      expect(claim?.status).toBe("timedOut");
+      expect(claim?.closedAt).toEqual(RAISED_AT);
+    });
+
+    it("releaseRepair：前置不满足（返修单已 submitted / 已结束、Claim 不在 reassigned、id 不存在或非法）返回 undefined，什么都不动", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+
+      // 返修单已 submitted：不释放（等的是 Requester 确认）
+      await store.submitRepair(repair!.id, SUBMITTED_AT);
+      expect(
+        await store.releaseRepair(repair!.id, "timedOut", RELEASED_AT),
+      ).toBeUndefined();
+      expect((await store.getRepairByClaim(saved.id))?.status).toBe("submitted");
+      expect((await store.get(saved.id))?.status).toBe("reassigned");
+
+      // 返修单 assigned、但 Claim 不在 reassigned（并发退回）：不释放
+      const other = await store.insert(newClaim("assignment-2"));
+      await store.transition(other.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        other.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(other.id, "job-assignment-2", 5_000),
+        { jobId: "job-assignment-2", limit: 10_000 },
+      );
+      const otherRepair = await store.getRepairByClaim(other.id);
+      await store.transition(other.id, ["reassigned"], { status: "refused" });
+      expect(
+        await store.releaseRepair(otherRepair!.id, "cancelled", RELEASED_AT),
+      ).toBeUndefined();
+      expect((await store.getRepairByClaim(other.id))?.status).toBe("assigned");
+      expect((await store.get(other.id))?.status).toBe("refused");
+
+      // id 不存在或非法形状
+      expect(
+        await store.releaseRepair(
+          "00000000-0000-4000-8000-000000000000",
+          "timedOut",
+          RELEASED_AT,
+        ),
+      ).toBeUndefined();
+      expect(
+        await store.releaseRepair("a\0b", "timedOut", RELEASED_AT),
+      ).toBeUndefined();
+    });
+
+    it("released 的返修单不再计入进行中占用（#758）：释放后返修费不再占额度，同一 Claim 在原额度内再派成功、getRepairByClaim 读回最新一张", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 6_000),
+        cap,
+      );
+      const first = await store.getRepairByClaim(saved.id);
+      expect(
+        await store.releaseRepair(first!.id, "timedOut", RELEASED_AT),
+      ).toBeDefined();
+
+      // 已赔 0 + 占用 0（旧单已释放）：再派 90.00 在 100.00 上限内成功；
+      // 若释放没把占用拿掉（6_000 + 9_000 > 10_000）会抛 GuaranteeAmountError
+      expect(
+        (
+          await store.assignRepair(
+            saved.id,
+            ["refused", "timedOut"],
+            { status: "reassigned" },
+            newRepair(saved.id, cap.jobId, 9_000),
+            cap,
+          )
+        )?.status,
+      ).toBe("reassigned");
+
+      // 读回的是最新一张（第二张），不是已超时的旧单
+      const second = await store.getRepairByClaim(saved.id);
+      expect(second?.status).toBe("assigned");
+      expect(second?.id).not.toBe(first?.id);
+      expect((await store.get(saved.id))?.status).toBe("reassigned");
+    });
+
+    it("listRepairsByStatuses：只列所给状态，按指派顺序返回", async () => {
+      const seed = async (assignmentId: string, fee: number) => {
+        const claim = await store.insert(newClaim(assignmentId));
+        await store.transition(claim.id, ["open"], {
+          status: "refused",
+          respondedAt: RAISED_AT,
+        });
+        await store.assignRepair(
+          claim.id,
+          ["refused", "timedOut"],
+          { status: "reassigned" },
+          newRepair(claim.id, `job-${assignmentId}`, fee),
+          { jobId: `job-${assignmentId}`, limit: 10_000 },
+        );
+        return store.getRepairByClaim(claim.id);
+      };
+      const assigned = await seed("assignment-1", 1_000);
+      const submitted = await seed("assignment-2", 2_000);
+      await store.submitRepair(submitted!.id, SUBMITTED_AT);
+      const timedOut = await seed("assignment-3", 3_000);
+      await store.releaseRepair(timedOut!.id, "timedOut", RELEASED_AT);
+
+      expect(
+        (await store.listRepairsByStatuses(["assigned"])).map((r) => r.id),
+      ).toEqual([assigned!.id]);
+      expect(
+        (await store.listRepairsByStatuses(["submitted"])).map((r) => r.id),
+      ).toEqual([submitted!.id]);
+      expect(
+        (await store.listRepairsByStatuses(["timedOut"])).map((r) => r.id),
+      ).toEqual([timedOut!.id]);
+      expect(
+        (await store.listRepairsByStatuses(["assigned", "submitted"])).map(
+          (r) => r.id,
+        ),
+      ).toEqual([assigned!.id, submitted!.id]);
+      expect(await store.listRepairsByStatuses(["cancelled"])).toEqual([]);
+      expect(await store.listRepairsByStatuses([])).toEqual([]);
     });
 
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {

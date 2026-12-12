@@ -15,6 +15,7 @@ import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
 import type {
   CategorySnapshot,
+  CredentialType,
   Job,
   LocalizedText,
   Repository,
@@ -257,24 +258,26 @@ function normalizeRequiredEquipment(
 
 /**
  * requiredCredentials 数组的长度上限（同 #381 的 sandcastle:decided）：
- * 在去重之前判断，先挡掉巨型数组、给少量重复留余地。
+ * 在去重之前判断，先挡掉巨型数组、给少量重复留余地。只约束 Requester
+ * 的输入：发布时再并进 Category 的接单所需 Credential（#717），Job 上
+ * 最多可能是 9 项。
  */
 const MAX_REQUIRED_CREDENTIALS = 8;
 
 /**
  * 校验并规范化未受信任的 requiredCredentials（#499 拆 1/2）：不传、
  * undefined 或 [] 返回 undefined（Job 上不带这个键）；合法输入去重后按
- * 类型 sortOrder 升序返回（listCredentialTypes 本身按这个顺序排，过滤
- * 它一次完成去重与排序）。非数组（含 null）、含非字符串 / 格式不合格
- * / 未知 / 已停用的 id、长度超过上限，一律按同一个错误拒绝，文案固定、
- * 不带输入原文（#265 同款约定）。id 先过 CATEGORY_ID 白名单再查库
- * （控制字符、超长串、非 ASCII 不进库），类型表每次现查、不在模块级
- * 缓存（Web 进程不能保存跨请求的状态）。
+ * 类型 sortOrder 升序返回（types 按 listCredentialTypes 的顺序由调用方
+ * 现查传入，过滤它一次完成去重与排序）。非数组（含 null）、含非字符串
+ * / 格式不合格 / 未知 / 已停用的 id、长度超过上限，一律按同一个错误拒绝
+ * ，文案固定、不带输入原文（#265 同款约定）。id 先过 CATEGORY_ID
+ * 白名单再比对类型表（控制字符、超长串、非 ASCII 不进库），类型表不在
+ * 模块级缓存（Web 进程不能保存跨请求的状态）。
  */
-async function normalizeRequiredCredentials(
-  repo: Repository,
+function normalizeRequiredCredentials(
   input: unknown,
-): Promise<string[] | undefined> {
+  types: CredentialType[],
+): string[] | undefined {
   if (input === undefined) {
     return undefined;
   }
@@ -294,7 +297,6 @@ async function normalizeRequiredCredentials(
     }
     requested.add(item);
   }
-  const types = await repo.listCredentialTypes();
   // 只取启用中的类型；requested 已去重，两边数量对不上就是输入里有
   // 未知或已停用的 id。
   const ordered = types
@@ -310,6 +312,28 @@ async function normalizeRequiredCredentials(
     return undefined;
   }
   return ordered;
+}
+
+/**
+ * Category 预置的接单所需 Credential（#183 / #717）并进 Requester
+ * 所选：并集去重后按类型 sortOrder 升序（types 含停用类型、已按
+ * listCredentialTypes 的顺序排好，过滤它一次完成排序；类型表里找不到
+ * 的 id 不丢弃，排在最后）。Category 的值不比对 active——引用的类型
+ * 即使已停用也照样并入、发布不因此被拒：停用只挡 Requester 手选
+ * （normalizeRequiredCredentials），不回写 Category 的存量设置。
+ */
+function mergeCategoryCredential(
+  requested: string[] | undefined,
+  categoryCredential: string,
+  types: CredentialType[],
+): string[] {
+  const merged = new Set(requested ?? []);
+  merged.add(categoryCredential);
+  const known = types.map((type) => type.id);
+  return [
+    ...known.filter((id) => merged.has(id)),
+    ...[...merged].filter((id) => !known.includes(id)),
+  ];
 }
 
 /** Job 相关命令（#466）。 */
@@ -438,10 +462,27 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       );
 
       // 所需 Credential（#499 拆 1/2）同样在落库前校验：非法时不产生副作用。
-      const requiredCredentials = await normalizeRequiredCredentials(
-        repo,
+      // 类型表只在要用时查一次（#717）：Requester 传了 requiredCredentials
+      //（校验）或 Category 预置了 Credential（并集排序）才需要，其余发布
+      // 不多查。Requester 的输入照旧过上面的校验（停用 / 未知的 id 拒绝
+      // 发布），Category 的预置值不查 active、直接并进去。
+      const types =
+        input.requiredCredentials !== undefined ||
+        category.requiredCredential !== undefined
+          ? await repo.listCredentialTypes()
+          : [];
+      const requested = normalizeRequiredCredentials(
         input.requiredCredentials,
+        types,
       );
+      const requiredCredentials =
+        category.requiredCredential === undefined
+          ? requested
+          : mergeCategoryCredential(
+              requested,
+              category.requiredCredential,
+              types,
+            );
 
       // 送货字段（#474）：delivery 类必填（按 categoryId 判断，搬运
       // moving 不算），同样在落库前校验。取货地址沿用现有 address 四

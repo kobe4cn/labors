@@ -134,7 +134,21 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
   });
 
   it("已 Grab 的 Job 不动", async () => {
-    const { clock, marketplace } = await setup();
+    const { clock, repo, marketplace } = await setup();
+    // publishInput 发到 plumbing：预置要求 plumber（#717），先给 w1 造一张
+    // 有效的（费率算式见上面 publishInput 的注释，不换 Category）。
+    await repo.createWorkerCredential({
+      id: "wc-plumber",
+      workerId: "w1",
+      typeId: "plumber",
+      licenceNumber: "PL-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
     const job = await marketplace.publishJob(publishInput("r1"));
     await marketplace.grab("w1", job.id);
 

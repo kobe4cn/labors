@@ -212,9 +212,14 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("Online payments are not available yet"),
     ).toBeVisible();
-    // #396：表单右栏汇总卡下的预计公开时间（开放阶段 #15 实现前为「立即」）。
+    // #396（#736 起按开放阶段算）：表单右栏汇总卡下的预计公开时间。
+    // 默认 Time Window（明天 09:00 NZ）距当刻至少 9 小时，30 / 10 分钟
+    // 两段不压缩，显示「打开页面时刻 + 40 分钟」的具体时刻（en-NZ 的
+    // 12 小时制），不再是「As soon as it's posted」。
+    await expect(page.getByText("As soon as it's posted")).toHaveCount(0);
+    await expect(page.getByText("Expected to go public")).toBeVisible();
     await expect(
-      page.getByText("As soon as it's posted"),
+      page.getByText(/\d{1,2}:\d{2}\s?(am|pm)/).first(),
     ).toBeVisible();
   });
 
