@@ -414,7 +414,7 @@ test.describe.serial("主链路", () => {
 
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
   // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
-  //「我的」没有页面）；发布项还没有发布页路由，仍是禁用项（#682 下一片）。
+  //「我的」没有页面）；发布项自 #799 起链接到发布页，不再是禁用项。
   test("Requester 外壳导航：PC 顶栏与手机底栏只留有页面的入口（#797）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs");
@@ -422,7 +422,7 @@ test.describe.serial("主链路", () => {
     const nav = page.getByRole("navigation", {
       name: "Requester main navigation",
     });
-    await expect(nav.getByRole("link")).toHaveCount(1);
+    await expect(nav.getByRole("link")).toHaveCount(2);
     await expect(nav.getByText("Saved workers")).toHaveCount(0);
     await expect(nav.getByText("Billing")).toHaveCount(0);
 
@@ -431,9 +431,58 @@ test.describe.serial("主链路", () => {
     const mobileNav = page.locator(
       'nav[aria-label="Requester mobile navigation"]',
     );
-    await expect(mobileNav.locator("a")).toHaveCount(1);
+    await expect(mobileNav.locator("a")).toHaveCount(2);
     await expect(mobileNav.getByText("Saved")).toHaveCount(0);
     await expect(mobileNav.getByText("Me")).toHaveCount(0);
+  });
+
+  // #799（外壳导航 3/3）：当前项按页面切换——发布页高亮发布项（PC 顶栏
+  // 与手机底栏各一个 aria-current），其余 Requester 页面高亮「我的工单」。
+  test("Requester 外壳导航：发布页高亮发布项，其余页面高亮 My jobs（#799）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    // 发布页有两个指向 /requester/jobs/new 的链接（顶栏右侧 Post a job
+    // 按钮与导航项），当前项用 aria-current 定位，不按文案找唯一一个。
+    const nav = page.getByRole("navigation", {
+      name: "Requester main navigation",
+    });
+    await expect(nav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/jobs/new",
+    );
+    const myJobs = nav.getByRole("link", { name: "My jobs" });
+    await expect(myJobs).not.toHaveAttribute("aria-current", "page");
+    // 手机底栏在桌面视口隐藏，但 aria-current 仍在 DOM 里（md:hidden 只
+    // 是 CSS 显隐）。
+    const mobileNav = page.locator(
+      'nav[aria-label="Requester mobile navigation"]',
+    );
+    await expect(mobileNav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/jobs/new",
+    );
+
+    // 点「我的工单」回列表页：当前项切回去，发布项不再带 aria-current。
+    await myJobs.click();
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    await expect(myJobs).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Post a job" }),
+    ).not.toHaveAttribute("aria-current", "page");
+    await expect(mobileNav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/jobs",
+    );
+
+    // zh-CN：发布页「发布工单」高亮（看完切回 en，不把语言偏好漏给后面）。
+    // 导航的 aria-label 也随语言变（「Requester 主导航」），这段用 header nav
+    // 定位，不按可访问名找。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await expect(
+      page.locator("header nav").getByRole("link", { name: "发布工单" }),
+    ).toHaveAttribute("aria-current", "page");
+    await switchLang(page, "en", "/requester/jobs/new");
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
