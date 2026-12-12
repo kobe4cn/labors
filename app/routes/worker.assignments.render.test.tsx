@@ -15,8 +15,14 @@ import WorkerLayout from "./worker";
 import WorkerAssignmentsPage from "./worker.assignments";
 import type { Lang } from "../i18n";
 
-// 与 worker.assignments.tsx loader 下发的行结构一致（WorkerAssignmentRow）。
-type Row = { id: string; title: string; status: string };
+// 与 worker.assignments.tsx loader 下发的行结构一致（titleLang 不下发，
+// 有译文时多一个 translatedTitle，#808）。
+type Row = {
+  id: string;
+  title: string;
+  status: string;
+  translatedTitle?: string;
+};
 
 const IN_PROGRESS: Row[] = [
   { id: "a-1", title: "Garden tidy-up", status: "grabbed" },
@@ -78,6 +84,21 @@ describe("/worker/assignments 渲染（en）", () => {
     expect(html).toContain("House cleaning");
     expect(html).toContain("Accepted");
     expect(html).toContain('href="/worker/assignments/a-2"');
+  });
+
+  // #808：卡片标题显示译文（translatedTitle ?? title）。假译文用不包含
+  // 原文子串的「花园整理」，才能断言原标题整条不出现（译文优先，查看
+  // 原文入口在详情页 #807，列表不放）。
+  it("行带 translatedTitle 时卡片标题显示译文，不显示原标题；没译文的行照常（#808）", () => {
+    const html = renderAssignments(
+      [{ ...IN_PROGRESS[0], translatedTitle: "花园整理" }],
+      COMPLETED,
+    );
+
+    expect(html).toContain("花园整理");
+    expect(html).not.toContain("Garden tidy-up");
+    // 已完成那行没有译文：照常显示原标题。
+    expect(html).toContain("House cleaning");
   });
 
   it("进行中的单出现在 In progress 组、已完成的单出现在 Completed 组", () => {

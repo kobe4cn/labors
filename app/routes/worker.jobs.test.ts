@@ -4,13 +4,15 @@
 // 字段逐个下发，时间窗在服务端格式化成展示串，地址按查看者裁剪（Grab
 // 前只有区 / 城市，#164，不下发 street / postcode），按开始时间升序；
 // 每行带 requesterRating 聚合 { average, count }（#490，不带评分人 id，
-// 同一 Requester 只查一次）。/worker 本身 302 到 /worker/jobs。mock 夹具
-// 见 app/test/worker-routes.ts（写法源自 app/routes/requester.jobs.test.ts /
+// 同一 Requester 只查一次）。#808：卡片标题按阅读者语言带译文
+//（translatedTitle，同语言 / 没配 Key / 翻译失败都不带、显示原标题）。
+// mock 夹具见 app/test/worker-routes.ts（写法源自 app/routes/requester.jobs.test.ts /
 // requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.jobs";
 import type { Route as IndexRoute } from "./+types/worker.index";
+import { RecordingTranslator } from "../core/fakes/translation";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -20,10 +22,14 @@ import {
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+// 内容翻译（#808）：translator / cache 的共享状态与重置都在
+// worker-routes 夹具里（resetWorkerRouteState 默认 RecordingTranslator）。
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -309,6 +315,72 @@ describe("/worker/jobs loader：可抢列表", () => {
     };
 
     expect(result.rows).toEqual([]);
+  });
+});
+
+describe("/worker/jobs loader：标题译文（#808）", () => {
+  it("阅读者语言与原文不同：行带 translatedTitle，Translator 收到标题与目标语言", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!);
+    // 阅读者（worker-1）切到 zh-CN：用户偏好优先于 cookie；标题原文语言
+    // 沿用描述的语言（seedOpenJob 的 description.lang 是 en）。
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].title).toBe("Garden tidy-up");
+    expect(result.rows[0].translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+    ]);
+  });
+
+  it("阅读者语言与原文相同：行不写 translatedTitle 键，不调用 Translator", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!);
+    // worker-1 没设 lang（默认 en），与标题原文同语言。
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+
+    expect(result.rows[0].title).toBe("Garden tidy-up");
+    expect("translatedTitle" in result.rows[0]).toBe(false);
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把翻译失败收口成 undefined，loader 不往外抛。
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.rows[0].title).toBe("Garden tidy-up");
+    expect(result.rows[0].translatedTitle).toBeUndefined();
+    warn.mockRestore();
   });
 });
 
