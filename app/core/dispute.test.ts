@@ -21,6 +21,7 @@ import { createMarketplace } from "./marketplace";
 import { preconditionOf } from "./marketplace/shared";
 import {
   createDisputes,
+  DisputeAccessError,
   DisputeStateError,
   DisputeVerdictError,
   disputeSettlementEntries,
@@ -450,6 +451,16 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     if (value === undefined) {
       throw new Error("value is undefined");
     }
+  }
+
+  /** 捕获被拒 Promise 的错误本体（「不存在与非本人报错文字相同」的对比用）。 */
+  async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
+    return promise.then(
+      () => {
+        throw new Error("expected rejection");
+      },
+      (error: Error) => error,
+    );
   }
 
   async function setup() {
@@ -989,16 +1000,71 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
-  it("escalate 非本人 Requester：抛 DisputeStateError，Assignment 不动（#549）", async () => {
+  it("escalate 非本人 Requester：抛 DisputeAccessError，Assignment 不动（#549，#803 审查）", async () => {
     const ctx = await reworkSubmittedCtx();
     const { disputes, repo } = ctx;
 
     await expect(disputes.escalate("r2", ctx.assignmentId)).rejects.toThrow(
-      DisputeStateError,
+      DisputeAccessError,
     );
     const stored = await repo.getAssignment(ctx.assignmentId);
     assertDefined(stored);
     expect(stored.status).toBe("evidenceSubmitted");
+  });
+
+  it("escalate 不存在的 Assignment：抛 DisputeAccessError，不留任何记录（#803 审查）", async () => {
+    const { disputes, store } = await setup();
+
+    await expect(
+      disputes.escalate("r1", "missing-assignment"),
+    ).rejects.toThrow(DisputeAccessError);
+    // escalate 不调 ensure：连空记录都不能留
+    expect(await store.listAll()).toEqual([]);
+  });
+
+  it("escalate 别人的单（evidenceSubmitted / disputed）：与不存在抛同一个 DisputeAccessError、报错文字相同，拿不到状态信息（#803 审查）", async () => {
+    // 先查本人再查状态：非本人不论单子处在什么状态，都只得到同一个
+    // Access 错（包括等待裁决的 disputed——状态本身不允许 escalate，
+    // 但非本人连这一点都推断不出来）。报错文字里只有调用方传进来的
+    // id：对同一个 id，「别人的单」和「不存在」文字完全相同，推不出
+    // 单子是否存在、处在什么状态。
+    const evidenceCtx = await reworkSubmittedCtx();
+    const evidenceRejected = await rejectionOf(
+      evidenceCtx.disputes.escalate("r2", evidenceCtx.assignmentId),
+    );
+    const disputedAgain = await disputedCtx();
+    const disputedRejected = await rejectionOf(
+      disputedAgain.disputes.escalate("r2", disputedAgain.assignmentId),
+    );
+    // 同一个 id 在空仓库里当「不存在」调：文字应与「别人的单」完全相同。
+    const evidenceMissingCtx = await setup();
+    const evidenceMissing = await rejectionOf(
+      evidenceMissingCtx.disputes.escalate("r1", evidenceCtx.assignmentId),
+    );
+    const disputedMissingCtx = await setup();
+    const disputedMissing = await rejectionOf(
+      disputedMissingCtx.disputes.escalate("r1", disputedAgain.assignmentId),
+    );
+
+    expect(evidenceRejected).toBeInstanceOf(DisputeAccessError);
+    expect(disputedRejected).toBeInstanceOf(DisputeAccessError);
+    expect(evidenceMissing).toBeInstanceOf(DisputeAccessError);
+    expect(disputedMissing).toBeInstanceOf(DisputeAccessError);
+    expect(evidenceRejected.message).toBe(evidenceMissing.message);
+    expect(disputedRejected.message).toBe(disputedMissing.message);
+    // 报错文字不泄漏状态：非本人拿到的只有同一条固定文字。
+    expect(evidenceRejected.message).not.toContain("evidenceSubmitted");
+    expect(disputedRejected.message).not.toContain("disputed");
+    const evidenceStored = await evidenceCtx.repo.getAssignment(
+      evidenceCtx.assignmentId,
+    );
+    assertDefined(evidenceStored);
+    expect(evidenceStored.status).toBe("evidenceSubmitted");
+    const disputedStored = await disputedAgain.repo.getAssignment(
+      disputedAgain.assignmentId,
+    );
+    assertDefined(disputedStored);
+    expect(disputedStored.status).toBe("disputed");
   });
 
   it("escalate 还在 rejected（返工没交）：抛 DisputeStateError，Assignment 不动（#549）", async () => {
