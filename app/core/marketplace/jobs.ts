@@ -75,7 +75,7 @@ export type PublishJobRejectedField =
  * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category）：抛给
  * 调用方带字段与错误码，HTTP 层据此返回 400 并回填表单。调用方用
  * instanceof 判断，不要匹配错误文案。规则与检查顺序不变（都在
- * payments.charge 之前，不扣款、不建单）。
+ * 落库之前，不建单、不创建 PaymentIntent）。
  */
 export class PublishJobRejectedError extends Error {
   readonly field: PublishJobRejectedField;
@@ -121,7 +121,7 @@ export interface PublishJobInput {
   /**
    * 地址（#163）：可选，四个字段要么都给、要么都不给。字段是
    * 未校验的外部输入（HTTP 表单直通），由 normalizeJobAddress
-   * 在扣款前校验，非法即拒绝、不产生副作用。
+   * 在落库前校验，非法即拒绝、不产生副作用。
    */
   address?: {
     street: unknown;
@@ -132,26 +132,26 @@ export interface PublishJobInput {
   /**
    * Category id（#265 起必填，#316）：必须是已存在且启用的 Category，
    * 发布时把参数快照存进 Job、Service Fee 按快照费率算。字段是
-   * 未校验的外部输入（HTTP 表单直通），在扣款前校验；缺了抛
+   * 未校验的外部输入（HTTP 表单直通），在落库前校验；缺了抛
    * categoryRequired（表单层先挡成 required，这里兜底）。
    */
   categoryId: string;
   /**
    * 所需 Equipment（#381）：可选，EQUIPMENT_IDS 四项的子集，去重后按
    * 固定顺序保存。字段是未校验的外部输入（HTTP 表单直通），由
-   * normalizeRequiredEquipment 在扣款前校验，非法即拒绝、不产生副作用。
+   * normalizeRequiredEquipment 在落库前校验，非法即拒绝、不产生副作用。
    */
   requiredEquipment?: unknown;
   /**
    * 所需 Credential 类型（#499 拆 1/2）：可选，启用中的 Credential 类型
    * id 的数组，去重后按类型的 sortOrder 保存（发布表单字段在 #500）。
    * 字段是未校验的外部输入（HTTP 表单直通），由
-   * normalizeRequiredCredentials 在扣款前校验，非法即拒绝、不产生副作用。
+   * normalizeRequiredCredentials 在落库前校验，非法即拒绝、不产生副作用。
    */
   requiredCredentials?: unknown;
   /**
    * 送货字段（#474）：categoryId 为 delivery 时必填（取货地址用现有
-   * address 四字段，#12 的决定 2），由 normalizeDeliveryFields 在扣款前
+   * address 四字段，#12 的决定 2），由 normalizeDeliveryFields 在落库前
    * 校验，缺字段或格式不对即拒绝、不产生副作用。别的 Category 传了
    * 不读取、不保存（#12 的决定 7）。字段是未校验的外部输入（HTTP
    * 表单直通）。
@@ -393,18 +393,20 @@ export interface JobCommands {
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   const { clock, repo, payments, notifier } = ctx;
 
-  return {
+  // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
+  // failJobPayment（比在 catch 里重抄一遍结算逻辑可靠）。
+  const commands: JobCommands = {
     async publishJob(input) {
       const price = assertCents(input.price);
-      // 单张 Job 价格上限（#168 打回 1）：在扣款前拒绝——超限的金额不是
-      // 这笔业务能合法承载的，跑完支付网关才在入库时失败就晚了。
+      // 单张 Job 价格上限（#168 打回 1）：在落库前拒绝——超限的金额不是
+      // 这笔业务能合法承载的，落了库才失败就把脏数据留给了支付流程。
       if (price > MAX_JOB_PRICE_CENTS) {
         throw new Error(
           `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
         );
       }
       // Category（#265 起必填，#316）：保存该 Category 的参数快照，Service Fee
-      // 按快照费率算，之后 Category 怎么改都不影响这张 Job。校验在扣款前，
+      // 按快照费率算，之后 Category 怎么改都不影响这张 Job。校验在落库前，
       // 非法时不产生副作用。
       if (input.categoryId === undefined) {
         throw new PublishJobRejectedError("categoryId", "categoryRequired");
@@ -424,25 +426,25 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new PublishJobRejectedError("end", "endNotAfterStart");
       }
 
-      // 地址在扣款前校验（#163）：非法时上面这些检查一样，不产生副作用。
+      // 地址在落库前校验（#163）：非法时上面这些检查一样，不产生副作用。
       const address =
         input.address === undefined
           ? undefined
           : normalizeJobAddress(input.address);
 
-      // requiredEquipment 同样在扣款前校验（#381）：非法时不产生副作用。
+      // requiredEquipment 同样在落库前校验（#381）：非法时不产生副作用。
       const requiredEquipment = normalizeRequiredEquipment(
         input.requiredEquipment,
       );
 
-      // 所需 Credential（#499 拆 1/2）同样在扣款前校验：非法时不产生副作用。
+      // 所需 Credential（#499 拆 1/2）同样在落库前校验：非法时不产生副作用。
       const requiredCredentials = await normalizeRequiredCredentials(
         repo,
         input.requiredCredentials,
       );
 
       // 送货字段（#474）：delivery 类必填（按 categoryId 判断，搬运
-      // moving 不算），同样在扣款前校验。取货地址沿用现有 address 四
+      // moving 不算），同样在落库前校验。取货地址沿用现有 address 四
       // 字段（#12 的决定 2），delivery 类缺地址也拒绝；别的 Category
       // 传了 delivery 不读取（normalizeDeliveryFields 返回 undefined）。
       let delivery: DeliveryFields | undefined;
@@ -453,68 +455,83 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         delivery = normalizeDeliveryFields(input.categoryId, input.delivery);
       }
 
-      await payments.charge(input.requesterId, price + fee);
+      // 先落库后创建 PaymentIntent（#23 的决定 Q1，#517）：Job 与
+      // pending 付款记录（price / fee，不含 Service Fee 之外的任何
+      // 金额）同一事务落库，状态 pendingPayment；这里不记账，转 open
+      // 与记账只由 confirmJobPayment 在支付结果回来后做。
+      const job = await repo.saveJobAwaitingPayment(
+        {
+          requesterId: input.requesterId,
+          // publishedBy 只在有值时写（ADR 0007）：个人发布的 Job 没有这个键。
+          ...(input.publishedBy === undefined
+            ? {}
+            : { publishedBy: input.publishedBy }),
+          title: input.title,
+          description: input.description,
+          price,
+          timeWindow: input.timeWindow,
+          // saveJobAwaitingPayment 固定落 pendingPayment、不看这里的
+          // status，写成目标状态只是让字段与落库结果一致。
+          status: "pendingPayment",
+          publishedAt: now,
+          ...(category === undefined ? {} : { category }),
+          ...(address === undefined
+            ? {}
+            : {
+                addressStreet: address.street,
+                addressSuburb: address.suburb,
+                addressCity: address.city,
+                addressPostcode: address.postcode,
+              }),
+          // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
+          ...(requiredEquipment === undefined
+            ? {}
+            : { requiredEquipment }),
+          // requiredCredentials 同样只在非空时写（#499）：不要求的 Job
+          // 没有这个键。
+          ...(requiredCredentials === undefined
+            ? {}
+            : { requiredCredentials }),
+          // 送货字段只在 delivery 类时写（#474）：别的 Job 没有这些键。
+          ...(delivery === undefined
+            ? {}
+            : {
+                dropoffStreet: delivery.dropoffStreet,
+                dropoffSuburb: delivery.dropoffSuburb,
+                dropoffCity: delivery.dropoffCity,
+                dropoffPostcode: delivery.dropoffPostcode,
+                pickupReference: delivery.pickupReference,
+                cargoSize: delivery.cargoSize,
+                cargoWeightKg: delivery.cargoWeightKg,
+              }),
+        },
+        { price, fee },
+      );
 
-      const job = await repo.saveJob({
-        requesterId: input.requesterId,
-        // publishedBy 只在有值时写（ADR 0007）：个人发布的 Job 没有这个键。
-        ...(input.publishedBy === undefined
-          ? {}
-          : { publishedBy: input.publishedBy }),
-        title: input.title,
-        description: input.description,
-        price,
-        timeWindow: input.timeWindow,
-        status: "open",
-        publishedAt: now,
-        ...(category === undefined ? {} : { category }),
-        ...(address === undefined
-          ? {}
-          : {
-              addressStreet: address.street,
-              addressSuburb: address.suburb,
-              addressCity: address.city,
-              addressPostcode: address.postcode,
-            }),
-        // requiredEquipment 只在非空时写（#381）：不要求的 Job 没有这个键。
-        ...(requiredEquipment === undefined
-          ? {}
-          : { requiredEquipment }),
-        // requiredCredentials 同样只在非空时写（#499）：不要求的 Job
-        // 没有这个键。
-        ...(requiredCredentials === undefined
-          ? {}
-          : { requiredCredentials }),
-        // 送货字段只在 delivery 类时写（#474）：别的 Job 没有这些键。
-        ...(delivery === undefined
-          ? {}
-          : {
-              dropoffStreet: delivery.dropoffStreet,
-              dropoffSuburb: delivery.dropoffSuburb,
-              dropoffCity: delivery.dropoffCity,
-              dropoffPostcode: delivery.dropoffPostcode,
-              pickupReference: delivery.pickupReference,
-              cargoSize: delivery.cargoSize,
-              cargoWeightKg: delivery.cargoWeightKg,
-            }),
-      });
-
-      await repo.appendLedgerEntry({
-        at: now,
-        from: `REQUESTER:${input.requesterId}`,
-        to: `SECURED:${job.id}`,
-        amount: price,
-        jobId: job.id,
-        memo: "Secured Amount",
-      });
-      await repo.appendLedgerEntry({
-        at: now,
-        from: `REQUESTER:${input.requesterId}`,
-        to: "FEE",
-        amount: fee,
-        jobId: job.id,
-        memo: "Service Fee",
-      });
+      try {
+        const intent = await payments.createPaymentIntent({
+          jobId: job.id,
+          amount: price + fee,
+        });
+        await repo.setJobPaymentIntent(job.id, intent.id);
+      } catch (err) {
+        // 网关失败（#518）：转 paymentFailed 与通知 Requester 都交给
+        // failJobPayment（通知它自己发，这里不重复发）。它自己的报错
+        // 兜住，不能盖掉原错误——调用方仍按「网关失败」处理。
+        try {
+          await commands.failJobPayment(job.id);
+        } catch (settleError) {
+          // 日志只写 jobId 与错误名，不写个人数据（口径同 failJobPayment）。
+          const errorName =
+            settleError instanceof Error
+              ? settleError.name
+              : typeof settleError;
+          console.error(
+            `failJobPayment after gateway error ${job.id}: ${errorName}`,
+          );
+        }
+        throw err;
+      }
 
       return job;
     },
@@ -833,4 +850,5 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
     },
   };
+  return commands;
 }
