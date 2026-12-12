@@ -51,8 +51,10 @@ import {
   createWarrantyClaims,
   GuaranteeAmountError,
   guaranteePaidForJob,
+  warrantyClaimTimeoutRule,
   WarrantyClaimAlreadyOpenError,
   WarrantyClaimStateError,
+  warrantyRepairTimeoutRule,
 } from "../core/warranty-claim";
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { runMigrations } from "./migrate";
@@ -2349,7 +2351,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
        VALUES
          ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'accepted', $1),
-         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'accepted', $1)`,
+         ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'accepted', $1),
+         ('assignment-3', 'job-3', 'worker-1', 'requester-1', 'accepted', $1)`,
       [CLAIM_NOW],
     );
   }
@@ -2361,8 +2364,14 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     reset: seedContractAssignments,
   }));
 
-  /** 用本节的池建 Marketplace；PG 预置 categories 由迁移 0007 写入。 */
-  function marketplace(clock: FakeClock): Marketplace {
+  /**
+   * 用本节的池建 Marketplace；PG 预置 categories 由迁移 0007 写入。
+   * dueRules（#758 起超时 e2e 用）照生产组装注册 Warranty 超时规则。
+   */
+  function marketplace(
+    clock: FakeClock,
+    dueRules?: Array<(now: Date) => Promise<void>>,
+  ): Marketplace {
     return withInstantPayment(createMarketplace({
       clock,
       repo: new PostgresRepository(pool),
@@ -2370,6 +2379,7 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       notifier: new FakeNotifier(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
+      dueRules,
     }));
   }
 
@@ -2625,6 +2635,69 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
     expect(after.get("RECOVERY:w1")).toBe(
       (before.get("RECOVERY:w1") ?? 0) - 8_000,
     );
+  });
+
+  it("端到端（#758）：指派 → 满 5 个工作日超时（Claim 退回 refused）→ 再派 → 提交 → 确认，超时不记账、确认才记两条", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "80.00");
+    const first = await store.getRepairByClaim(raised.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    // 满 5 个工作日（周二 2026-12-08 → 下周二 2026-12-15，隔一个周末），
+    // advanceToNow 的 dueRules 把仍是 assigned 的返修单标为 timedOut
+    clock.set(new Date("2026-12-15T08:00:00.000Z"));
+    await marketplace(clock, [
+      warrantyClaimTimeoutRule({ store }),
+      warrantyRepairTimeoutRule({ store }),
+    ]).advanceToNow();
+
+    const repair = await store.getRepairByClaim(raised.id);
+    expect(repair).toMatchObject({
+      id: first?.id,
+      status: "timedOut",
+      endedAt: clock.now(),
+    });
+    // 指派前是 refused：Claim 退回 refused、closedAt 仍为空、不记账
+    const claim = await store.get(raised.id);
+    expect(claim?.status).toBe("refused");
+    expect(claim?.closedAt).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+
+    // 被超时的旧单不能再提交；释放占用后同额度再派，读回新单
+    await expect(
+      claims.submitAssignedRepair("worker-repair", raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    clock.advance(60_000);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "80.00");
+    const second = await store.getRepairByClaim(raised.id);
+    expect(second?.status).toBe("assigned");
+    expect(second?.id).not.toBe(first?.id);
+
+    clock.advance(60_000);
+    await claims.submitAssignedRepair("worker-repair", raised.id);
+    clock.advance(60_000);
+    const closed = await claims.confirm("r1", raised.id);
+
+    expect(closed.status).toBe("closed");
+    expect(await store.getRepairByClaim(raised.id)).toMatchObject({
+      status: "completed",
+      completedAt: clock.now(),
+    });
+    // 只有确认时的两条账（PAYABLE + Recovery）：超时与再派本身都不记账
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore + 2);
   });
 
   it("端到端 + 并发（#459）：reassigned 且已提交的 Claim 两个连接同时确认，恰好一个成功，账本只多两条", async () => {
