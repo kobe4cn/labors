@@ -14,7 +14,8 @@ export type NotificationEvent =
       assignmentId: string;
       auto: boolean;
     }
-  | { kind: "chatMessage"; assignmentId: string };
+  | { kind: "chatMessage"; assignmentId: string }
+  | { kind: "jobPaymentFailed"; jobId: string };
 
 /** 通知箱里的一条通知（#536）。 */
 export interface Notification {
