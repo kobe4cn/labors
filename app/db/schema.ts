@@ -21,6 +21,7 @@ import type { Lang } from "../i18n";
 import type { EquipmentId } from "../core/equipment";
 import type { DisputeVerdictKind } from "../core/dispute";
 import type { NotificationEvent } from "../core/ports";
+import type { RequesterMarkKind } from "../core/ports/open-phase";
 import type {
   AssignmentStatus,
   CategoryEvidenceType,
@@ -777,3 +778,71 @@ export const workerCredentials = pgTable(
   ],
 );
 
+
+/**
+ * 开放阶段配置（#735，GLOSSARY「Favorite」「Priority Window」）：单行表
+ * （id 固定 1，写法同 system_state），默认值由迁移写入（同 tier_rules），
+ * 不进 truncateAll。分钟数的取值范围由命令层校验，这里只兜底 ≥ 0。
+ */
+export const openPhaseConfig = pgTable(
+  "open_phase_config",
+  {
+    id: integer("id").primaryKey(),
+    favoriteMinutes: integer("favorite_minutes").notNull(),
+    priorityMinutes: integer("priority_minutes").notNull(),
+  },
+  (table) => [
+    check("open_phase_config_singleton", sql`${table.id} = 1`),
+    check(
+      "open_phase_config_favorite_minutes_check",
+      sql`${table.favoriteMinutes} >= 0`,
+    ),
+    check(
+      "open_phase_config_priority_minutes_check",
+      sql`${table.priorityMinutes} >= 0`,
+    ),
+  ],
+);
+
+/**
+ * Job 的开放阶段截止时间（#735）：发布时按配置算出、随发布写库，每张
+ * Job 至多一条（job_id 主键）。放独立表而不是 jobs 加列——后续票只在
+ * 发布路径读写，不带动 ports/job.ts、JOB_FIELD_ACCESS、jobFromRow 等
+ * 五处伴生改动。
+ */
+export const jobOpenPhases = pgTable("job_open_phases", {
+  jobId: text("job_id")
+    .primaryKey()
+    .references(() => jobs.id),
+  favoriteUntil: at("favorite_until"),
+  priorityUntil: at("priority_until"),
+});
+
+/**
+ * Requester 对 Worker 的标记（#735，GLOSSARY「Favorite」「Block」）：
+ * 同一 (owner_id, worker_id) 至多一条（后写覆盖 kind）。owner_id 与
+ * jobs.requester_id 同口径（ADR 0007：可能是 userId 也可能是 orgId），
+ * 不加外键；worker_id 引用 users.id。
+ */
+export const requesterWorkerMarks = pgTable(
+  "requester_worker_marks",
+  {
+    ownerId: text("owner_id").notNull(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    kind: text("kind").$type<RequesterMarkKind>().notNull(),
+    createdAt: at("created_at"),
+  },
+  (table) => [
+    // 存储层兜底（写法同 tier_rules 的 tier_check）：kind 只在白名单里。
+    check(
+      "requester_worker_marks_kind_check",
+      sql`${table.kind} in ('favorite', 'block')`,
+    ),
+    uniqueIndex("requester_worker_marks_owner_worker_unique").on(
+      table.ownerId,
+      table.workerId,
+    ),
+  ],
+);

@@ -2583,6 +2583,12 @@ test.describe.serial("主链路", () => {
     }
 
     // 只留第一个 Category、Equipment 只勾 Ute、半径改成 15，保存。
+    // #651 起页面有两张表单、两个「Save」按钮：从「Service area」卡片
+    // 所在的 form 圈出资料表单自己的保存按钮。
+    const profileSave = page
+      .getByRole("heading", { name: "Service area", exact: true })
+      .locator("xpath=ancestor::form")
+      .getByRole("button", { name: "Save", exact: true });
     for (let i = 1; i < 15; i++) {
       await categories.nth(i).uncheck();
     }
@@ -2590,7 +2596,7 @@ test.describe.serial("主链路", () => {
       await page.getByRole("checkbox", { name, exact: true }).uncheck();
     }
     await radius.fill("15");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await profileSave.click();
     await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
 
     // 刷新后是刚保存的值（验收标准 1）。
@@ -2607,13 +2613,97 @@ test.describe.serial("主链路", () => {
 
     // suburb 查不到：字段下报错，不写库——刷新后仍是已保存的值。
     await suburb.fill("Nowhere");
-    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await profileSave.click();
     await expect(
       page.getByText("We couldn't find this suburb and city combination."),
     ).toBeVisible();
     await page.reload();
     await expect(suburb).toHaveValue("Ōtāhuhu");
     await expect(radius).toHaveValue("15");
+  });
+
+  // #651（/worker/me 短信推送卡片）：第二张独立表单——免打扰时段与
+  // 每日短信上限。收尾在 #384 的资料表单测试之后：先设偏好、再改资料，
+  // 验证两张表单互不覆盖；25:00 挡格式不写库；清空变回不限；zh-CN 有
+  // 对应文案。种子资料此时已被 #384 改过（半径 15 等），不影响本用例。
+  test("Worker 设置页：短信推送卡片设置免打扰与每日上限，与资料表单互不覆盖（#651）", async () => {
+    const page = workerPage!;
+    // 自带登录：主链路完整跑时 worker-1 已登录（再登一次无害，换个新
+    // 会话 cookie）；单跑（playwright -g 过滤）时前置登录用例被跳过，
+    // 不登录 /worker/me 会 302 到 /login。
+    await login(page, WORKER_PHONE, "/worker/me");
+    await page.goto("/worker/me");
+
+    // 卡片从自己的标题圈出来：三个输入框初始为空（种子资料没设偏好）。
+    const smsCard = page
+      .getByRole("heading", { name: "Text alerts", exact: true })
+      .locator("xpath=..");
+    const quietStart = smsCard.getByLabel("Quiet hours start");
+    const quietEnd = smsCard.getByLabel("Quiet hours end");
+    const dailyLimit = smsCard.getByLabel("Daily text limit");
+    const smsSave = page
+      .getByRole("heading", { name: "Text alerts", exact: true })
+      .locator("xpath=ancestor::form")
+      .getByRole("button", { name: "Save", exact: true });
+    await expect(quietStart).toHaveValue("");
+    await expect(quietEnd).toHaveValue("");
+    await expect(dailyLimit).toHaveValue("");
+
+    // 填 22:00 / 07:00 / 5 保存：卡片内出现已保存提示。
+    await quietStart.fill("22:00");
+    await quietEnd.fill("07:00");
+    await dailyLimit.fill("5");
+    await smsSave.click();
+    await expect(page.getByText("Alert settings saved.")).toBeVisible();
+
+    // 刷新后回显同样的值（验收标准 1）。
+    await page.reload();
+    await expect(quietStart).toHaveValue("22:00");
+    await expect(quietEnd).toHaveValue("07:00");
+    await expect(dailyLimit).toHaveValue("5");
+
+    // 开始时刻改成 25:00：字段下出现格式错误，不写库——刷新后仍是 22:00。
+    await quietStart.fill("25:00");
+    await smsSave.click();
+    await expect(
+      page.getByText("Enter a time in 24-hour HH:MM format (00:00–23:59)."),
+    ).toBeVisible();
+    await page.reload();
+    await expect(quietStart).toHaveValue("22:00");
+
+    // 在资料卡片里改半径并保存：短信偏好不受影响（两张表单互不覆盖）。
+    const radius = page.getByLabel("Service radius (km)");
+    await radius.fill("30");
+    await page
+      .getByRole("heading", { name: "Service area", exact: true })
+      .locator("xpath=ancestor::form")
+      .getByRole("button", { name: "Save", exact: true })
+      .click();
+    await expect(page.getByText("Saved.", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(radius).toHaveValue("30");
+    await expect(quietStart).toHaveValue("22:00");
+    await expect(quietEnd).toHaveValue("07:00");
+    await expect(dailyLimit).toHaveValue("5");
+
+    // 三项清空后保存：刷新后都是空（不限）。
+    await quietStart.fill("");
+    await quietEnd.fill("");
+    await dailyLimit.fill("");
+    await smsSave.click();
+    await expect(page.getByText("Alert settings saved.")).toBeVisible();
+    await page.reload();
+    await expect(quietStart).toHaveValue("");
+    await expect(quietEnd).toHaveValue("");
+    await expect(dailyLimit).toHaveValue("");
+
+    // zh-CN：卡片标题显示中文。看完切回 en：后面的 Tier 卡片用例
+    //（#489）还在断言英文文案，lang cookie 是 context 级的。
+    await switchLang(page, "zh-CN", "/worker/me");
+    await expect(
+      page.getByRole("heading", { name: "短信推送", exact: true }),
+    ).toBeVisible();
+    await switchLang(page, "en", "/worker/me");
   });
 
   // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好

@@ -16,6 +16,7 @@ import { getServerMarketplace } from "../core/marketplace.server";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import { DEFAULT_TIER_RULES } from "../core/tier";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
 import {
@@ -133,6 +134,9 @@ describePg("迁移", () => {
         "users",
         "otp_challenges",
         "notifications",
+        "open_phase_config",
+        "job_open_phases",
+        "requester_worker_marks",
       ]),
     );
   });
@@ -496,6 +500,57 @@ describePg("tier_rules 预置（迁移写入）", () => {
     await truncateAll(pool);
     const repo = new PostgresRepository(pool);
     expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
+  });
+});
+
+// 预置开放阶段配置由迁移写入（#735）：只跑迁移后行就在库里，数值与代码
+// 常量 DEFAULT_OPEN_PHASE_CONFIG 完全一致。open_phase_config 不进
+// truncateAll（同 tier_rules：迁移写入的配置），契约用例改过配置要在
+// finally 还原。
+describePg("open_phase_config 预置（迁移写入）", () => {
+  let pool: Pool;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // 直接查表：getOpenPhaseConfig 在空表时回落代码常量，经 repo 读
+  // 分不出默认值来自迁移还是回落（PR #856 审查）。
+  const configRows = async () =>
+    (
+      await pool.query(
+        "select id, favorite_minutes, priority_minutes from open_phase_config",
+      )
+    ).rows;
+
+  it("迁移写入恰好一行默认配置，与 DEFAULT_OPEN_PHASE_CONFIG 一致", async () => {
+    expect(await configRows()).toEqual([
+      {
+        id: 1,
+        favorite_minutes: DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes,
+        priority_minutes: DEFAULT_OPEN_PHASE_CONFIG.priorityMinutes,
+      },
+    ]);
+    const repo = new PostgresRepository(pool);
+    expect(await repo.getOpenPhaseConfig()).toEqual({
+      ...DEFAULT_OPEN_PHASE_CONFIG,
+    });
+  });
+
+  it("truncateAll 不清 open_phase_config：清空全部业务表后默认配置那一行仍在", async () => {
+    await truncateAll(pool);
+    expect(await configRows()).toEqual([
+      {
+        id: 1,
+        favorite_minutes: DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes,
+        priority_minutes: DEFAULT_OPEN_PHASE_CONFIG.priorityMinutes,
+      },
+    ]);
   });
 });
 
@@ -2232,8 +2287,11 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
-    // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）。
-    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_530 }]);
+    // 价格 10_000 + general-repair 的 Service Fee（5% + 30 分 = 530）：
+    // 发布只创建挂在 Job 上的收款意图，不再 charge。
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,
       publishedBy: "requester-2",

@@ -253,6 +253,13 @@
       "when": 1797068740497,
       "tag": "0035_categories_required_credential",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1797071906602,
+      "tag": "0036_open_phase",
+      "breakpoints": true
     }
   ]
 }

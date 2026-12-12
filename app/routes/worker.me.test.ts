@@ -74,13 +74,25 @@ function validForm(): FormData {
   return fd;
 }
 
+/** 短信偏好表单（#651）：三个输入框都提交（与页面真实提交同形），可再 set 覆盖。 */
+function smsForm(): FormData {
+  const fd = new FormData();
+  fd.set("intent", "sms-preferences");
+  fd.set("quietStart", "");
+  fd.set("quietEnd", "");
+  fd.set("dailySmsLimit", "");
+  return fd;
+}
+
 /** action 直接调用的返回形状（data() 的 TypedResponse）。 */
 type ActionData = {
   data: {
+    intent?: "profile" | "sms";
     errors?: Record<string, string>;
     values?: Record<string, unknown>;
     saved?: boolean;
-  };
+    profileRequired?: boolean;
+  } | null;
   init?: ResponseInit;
 };
 
@@ -92,6 +104,9 @@ type LoaderProfile = {
     radiusKm: string;
     categoryIds: string[];
     equipment: string[];
+    quietStart: string;
+    quietEnd: string;
+    dailySmsLimit: string;
   };
   categories: { id: string; name: string }[];
 };
@@ -241,6 +256,10 @@ describe("/worker/me loader：当前资料", () => {
       radiusKm: "",
       categoryIds: [],
       equipment: [],
+      // 短信偏好（#651）：没资料时三空串（不限）。
+      quietStart: "",
+      quietEnd: "",
+      dailySmsLimit: "",
     });
     expect(result.categories).toHaveLength(15);
   });
@@ -387,7 +406,7 @@ describe("/worker/me action：保存", () => {
       meActionArgs(fd, { Cookie: cookie }),
     )) as ActionData;
 
-    expect(result.data.saved).toBe(true);
+    expect(result.data?.saved).toBe(true);
     expect(result.init?.status).toBeUndefined();
     const saved = await workerRouteState.repo!.getWorkerProfile("worker-1");
     expect(saved).toMatchObject({
@@ -421,7 +440,7 @@ describe("/worker/me action：保存", () => {
       meActionArgs(validForm(), { Cookie: cookie }),
     )) as ActionData;
 
-    expect(result.data.saved).toBe(true);
+    expect(result.data?.saved).toBe(true);
     expect(await workerRouteState.repo!.getWorkerProfile("worker-3"))
       .toMatchObject({
         homeSuburb: "Ōtāhuhu",
@@ -444,9 +463,9 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     )) as ActionData;
 
     expect(result.init?.status).toBe(400);
-    expect(result.data.errors?.homeSuburb).toBe("notFound");
+    expect(result.data?.errors?.homeSuburb).toBe("notFound");
     // 400 回填用户输入（复选框 / 文本都还原）。
-    expect(result.data.values).toMatchObject({
+    expect(result.data?.values).toMatchObject({
       homeSuburb: "Nowhere",
       homeCity: "Auckland",
       radiusKm: "50",
@@ -469,7 +488,7 @@ describe("/worker/me action：非法输入 400 不写库", () => {
       )) as ActionData;
 
       expect(result.init?.status).toBe(400);
-      expect(result.data.errors?.radiusKm).toBe("outOfRange");
+      expect(result.data?.errors?.radiusKm).toBe("outOfRange");
     }
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ radiusKm: 50 });
@@ -492,7 +511,7 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     )) as ActionData;
 
     expect(result.init?.status).toBe(400);
-    expect(result.data.errors?.categoryIds).toBe("invalid");
+    expect(result.data?.errors?.categoryIds).toBe("invalid");
     // 种子资料勾着全部类目（含 plumbing），不能被改写。
     const saved = await workerRouteState.repo!.getWorkerProfile("worker-1");
     expect(saved!.categoryIds).toContain("plumbing");
@@ -511,7 +530,7 @@ describe("/worker/me action：非法输入 400 不写库", () => {
     )) as ActionData;
 
     expect(result.init?.status).toBe(400);
-    expect(result.data.errors?.equipment).toBe("invalid");
+    expect(result.data?.errors?.equipment).toBe("invalid");
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ equipment: expect.arrayContaining(["car", "ute"]) });
   });
@@ -553,6 +572,184 @@ describe("/worker/me action：跨站与登录", () => {
     expect(response.headers.get("Location")).toBe(
       "/login?redirectTo=%2Fworker%2Fme",
     );
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ radiusKm: 50 });
+  });
+});
+
+// 短信偏好表单（#651）：/worker/me 的第二张独立表单，action 按 intent
+// 分支。字段级格式 / 恶意输入在 app/worker/sms-preferences-form.test.ts，
+// 这里测路由契约：保存后 loader 回显、清空后三项缺键（= 不限）、与资料
+// 表单互不覆盖（saveWorkerProfile 是整行覆盖，两支都要先读再合并）、
+// 非法值 400 不写库、没有资料 400 profileRequired（decided 决定 1）、
+// intent 未知 / 重复 400。
+describe("/worker/me action：短信偏好（#651）", () => {
+  it("22:00 / 07:00 / 5：保存并回显；清空后三项缺键（验收标准 1）", async () => {
+    const { loader, action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const fd = smsForm();
+    fd.set("quietStart", "22:00");
+    fd.set("quietEnd", "07:00");
+    fd.set("dailySmsLimit", "5");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.data?.saved).toBe(true);
+    expect(result.data?.intent).toBe("sms");
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({
+        quietStart: "22:00",
+        quietEnd: "07:00",
+        dailySmsLimit: 5,
+      });
+
+    // 保存后重新打开：loader 下发刚保存的值。
+    const reopened = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+    expect(reopened.profile.quietStart).toBe("22:00");
+    expect(reopened.profile.quietEnd).toBe("07:00");
+    expect(reopened.profile.dailySmsLimit).toBe("5");
+
+    // 清空后保存：三项都变回空（不限）——库里缺键，loader 下发空串。
+    const cleared = (await action(
+      meActionArgs(smsForm(), { Cookie: cookie }),
+    )) as ActionData;
+    expect(cleared.data?.saved).toBe(true);
+    const stored = await workerRouteState.repo!.getWorkerProfile("worker-1");
+    expect(stored!.quietStart).toBeUndefined();
+    expect(stored!.quietEnd).toBeUndefined();
+    expect(stored!.dailySmsLimit).toBeUndefined();
+    const reopened2 = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderProfile;
+    expect(reopened2.profile.quietStart).toBe("");
+    expect(reopened2.profile.quietEnd).toBe("");
+    expect(reopened2.profile.dailySmsLimit).toBe("");
+  });
+
+  it("两张表单互不覆盖：保存资料不动短信偏好，保存短信偏好不动资料（验收标准 1）", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 先设好偏好。
+    const fd = smsForm();
+    fd.set("quietStart", "22:00");
+    fd.set("quietEnd", "07:00");
+    fd.set("dailySmsLimit", "5");
+    await action(meActionArgs(fd, { Cookie: cookie }));
+
+    // 再保存资料表单（改半径）：偏好必须原样带上。
+    const profile = validForm();
+    profile.set("radiusKm", "15");
+    const savedProfile = (await action(
+      meActionArgs(profile, { Cookie: cookie }),
+    )) as ActionData;
+    expect(savedProfile.data?.saved).toBe(true);
+    expect(savedProfile.data?.intent).toBe("profile");
+    let stored = await workerRouteState.repo!.getWorkerProfile("worker-1");
+    expect(stored).toMatchObject({
+      radiusKm: 15,
+      quietStart: "22:00",
+      quietEnd: "07:00",
+      dailySmsLimit: 5,
+    });
+
+    // 反过来：保存短信偏好（只填上限），资料字段不变。
+    const onlyLimit = smsForm();
+    onlyLimit.set("dailySmsLimit", "0");
+    const savedSms = (await action(
+      meActionArgs(onlyLimit, { Cookie: cookie }),
+    )) as ActionData;
+    expect(savedSms.data?.saved).toBe(true);
+    stored = await workerRouteState.repo!.getWorkerProfile("worker-1");
+    expect(stored).toMatchObject({
+      radiusKm: 15,
+      homeSuburb: "Ōtāhuhu",
+      homeCity: "Auckland",
+      categoryIds: ["general-repair"],
+      equipment: ["ute"],
+      dailySmsLimit: 0,
+    });
+    // 只填上限是合法输入：清掉的时刻键与原 quietStart/End 一并消失。
+    expect(stored!.quietStart).toBeUndefined();
+    expect(stored!.quietEnd).toBeUndefined();
+  });
+
+  it("非法时刻 25:00：400 带 intent 与字段错误，不写库", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 先设好偏好，再提交非法值：库保持旧值。
+    const fd = smsForm();
+    fd.set("quietStart", "22:00");
+    fd.set("quietEnd", "07:00");
+    fd.set("dailySmsLimit", "5");
+    await action(meActionArgs(fd, { Cookie: cookie }));
+
+    const bad = smsForm();
+    bad.set("quietStart", "25:00");
+    bad.set("quietEnd", "07:00");
+    const result = (await action(
+      meActionArgs(bad, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.intent).toBe("sms");
+    expect(result.data?.errors?.quietStart).toBe("invalidTime");
+    expect(result.data?.values).toMatchObject({ quietStart: "25:00" });
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
+      .toMatchObject({ quietStart: "22:00", dailySmsLimit: 5 });
+  });
+
+  it("没有资料的 Worker 保存短信偏好：400 profileRequired，不写库", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "worker-3",
+      phone: "+64210000007",
+      role: "worker",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-3");
+
+    const fd = smsForm();
+    fd.set("quietStart", "22:00");
+    fd.set("quietEnd", "07:00");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    expect(result.init?.status).toBe(400);
+    expect(result.data?.intent).toBe("sms");
+    expect(result.data?.profileRequired).toBe(true);
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-3")).toBeUndefined();
+  });
+
+  it("intent 未知 / 重复：400，不进任何一个分支", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const unknown = new FormData();
+    unknown.set("intent", "delete-everything");
+    const repeated = smsForm();
+    repeated.append("intent", "sms-preferences");
+
+    for (const fd of [unknown, repeated]) {
+      const result = (await action(
+        meActionArgs(fd, { Cookie: cookie }),
+      )) as ActionData;
+      // 400 来自 intent 检查本身：data 是 null，不落任何字段错误
+      //（写成资料分支的 required 会把伪造 intent 的表单当资料编辑）。
+      expect(result.init?.status).toBe(400);
+      expect(result.data).toBeNull();
+    }
+    // 不写库：种子资料原样。
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ radiusKm: 50 });
   });
