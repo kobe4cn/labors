@@ -18,6 +18,7 @@ import {
   DuplicatePendingCredentialError,
   OperatorPermissionNotAllowedError,
   OrganizationMemberExistsError,
+  PaymentIntentConflictError,
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
 } from "./ports";
@@ -599,6 +600,102 @@ export function repositoryContract(
       // 走 saveJob（open）的 Job 没有待付款记录
       const plain = await repo.saveJob(newJob(2));
       expect(await repo.getJobPayment(plain.id)).toBeUndefined();
+    });
+
+    it("setJobPaymentIntent 覆盖不同的已有 intent 或写入被其他 Job 占用的 intent 时抛 PaymentIntentConflictError，数据不变；同值幂等", async () => {
+      const first = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+      });
+      const second = await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+      });
+      await repo.setJobPaymentIntent(first.id, "pi_857_first");
+      await repo.setJobPaymentIntent(second.id, "pi_857_second");
+
+      // 同值重复写入：幂等，不抛、数据不动
+      await repo.setJobPaymentIntent(first.id, "pi_857_first");
+      expect(await repo.getJobPayment(first.id)).toMatchObject({
+        paymentIntentId: "pi_857_first",
+      });
+      expect(await repo.getJobPayment(second.id)).toMatchObject({
+        paymentIntentId: "pi_857_second",
+      });
+
+      // 覆盖本单已有的不同 intent：抛错，两张单的数据都没变
+      await expect(
+        repo.setJobPaymentIntent(first.id, "pi_857_third"),
+      ).rejects.toBeInstanceOf(PaymentIntentConflictError);
+      expect(await repo.getJobPayment(first.id)).toMatchObject({
+        paymentIntentId: "pi_857_first",
+      });
+      expect(await repo.getJobPayment(second.id)).toMatchObject({
+        paymentIntentId: "pi_857_second",
+      });
+
+      // 写入被另一张 Job 占用的 intent（本单还是空）：抛错，两边都没动
+      const third = await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_003,
+        fee: 532,
+      });
+      await expect(
+        repo.setJobPaymentIntent(third.id, "pi_857_first"),
+      ).rejects.toBeInstanceOf(PaymentIntentConflictError);
+      expect(
+        (await repo.getJobPayment(third.id))?.paymentIntentId,
+      ).toBeUndefined();
+      expect(await repo.getJobPayment(first.id)).toMatchObject({
+        paymentIntentId: "pi_857_first",
+      });
+
+      // 没有付款记录的 Job 保持原行为：静默不写
+      const plain = await repo.saveJob(newJob(4));
+      await repo.setJobPaymentIntent(plain.id, "pi_857_fourth");
+      expect(await repo.getJobPayment(plain.id)).toBeUndefined();
+    });
+
+    it("setJobPaymentIntent 并发：同一张单同时写两个不同 intent、或两张单同时写同一个 intent，都恰好一方成功、另一方抛 PaymentIntentConflictError（#857 验收补测）", async () => {
+      const a = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+      });
+      const sameJob = await Promise.allSettled([
+        repo.setJobPaymentIntent(a.id, "pi_857_race_x"),
+        repo.setJobPaymentIntent(a.id, "pi_857_race_y"),
+      ]);
+      expect(sameJob.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejectedSame = sameJob.filter((r) => r.status === "rejected");
+      expect(rejectedSame).toHaveLength(1);
+      expect((rejectedSame[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        PaymentIntentConflictError,
+      );
+      const winner = (await repo.getJobPayment(a.id))?.paymentIntentId;
+      expect(["pi_857_race_x", "pi_857_race_y"]).toContain(winner);
+
+      const b = await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+      });
+      const c = await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_003,
+        fee: 532,
+      });
+      const crossJob = await Promise.allSettled([
+        repo.setJobPaymentIntent(b.id, "pi_857_race_shared"),
+        repo.setJobPaymentIntent(c.id, "pi_857_race_shared"),
+      ]);
+      expect(crossJob.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejectedCross = crossJob.filter((r) => r.status === "rejected");
+      expect(rejectedCross).toHaveLength(1);
+      expect((rejectedCross[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        PaymentIntentConflictError,
+      );
+      const holders = [
+        (await repo.getJobPayment(b.id))?.paymentIntentId,
+        (await repo.getJobPayment(c.id))?.paymentIntentId,
+      ].filter((v) => v === "pi_857_race_shared");
+      expect(holders).toHaveLength(1);
     });
 
     it("saveJobAwaitingPayment 带不存在的 categoryId 抛 CategoryNotFoundError，Job 与付款记录都不落库", async () => {
@@ -2381,6 +2478,22 @@ export function repositoryContract(
       );
       expect((await repo.getJob(job.id))?.status).toBe("open");
       expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    it("同一 Job 并发两次 settleJobPayment succeeded（webhook 重投）：恰好一次生效，账本只记一次", async () => {
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+
+      const results = await Promise.all([
+        repo.settleJobPayment(job.id, "succeeded", entries),
+        repo.settleJobPayment(job.id, "succeeded", entries),
+      ]);
+      // 恰好一次 true、一次 false（写法同 #389 的并发用例）
+      expect(results.filter((r) => r === true)).toHaveLength(1);
+      expect(results.filter((r) => r === false)).toHaveLength(1);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+      // 账本只记一次（两笔分录），不是两轮各记一遍
       expect(await repo.listLedgerEntries()).toHaveLength(2);
     });
 
