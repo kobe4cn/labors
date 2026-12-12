@@ -5178,6 +5178,67 @@ describe("Variation 提出（#18）", () => {
     ).toEqual([]);
   });
 
+  it("超时未推进（advanceToNow 没跑）的 pending 视为拒绝：同一次转移里先写 rejected 再收完工凭证（#811）", async () => {
+    const { marketplace, repo, clock, assignment } = await checkedInAssignment();
+    const proposed = await marketplace.proposeVariation(
+      "w1",
+      assignment.id,
+      variationInput(),
+    );
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS);
+    const now = clock.now();
+
+    const next = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+
+    expect(next.status).toBe("evidenceSubmitted");
+    expect(next.variations).toHaveLength(1);
+    expect(next.variations[0]).toMatchObject({
+      amount: proposed.variations[0].amount,
+      note: proposed.variations[0].note,
+      proposedAt: proposed.variations[0].proposedAt,
+      status: "rejected",
+      respondedAt: now,
+    });
+    // respondedAt 与 evidence.submittedAt 是同一时刻（函数开头取一次 now）
+    expect(next.evidence?.submittedAt).toEqual(now);
+    expect(await repo.getAssignment(assignment.id)).toEqual(next);
+  });
+
+  it("差 1ms 到期的 pending 仍不能提交完工（#811）：报错文案不变、数据不变", async () => {
+    const { marketplace, photos, clock, assignment } =
+      await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, variationInput());
+    clock.advance(VARIATION_RESPONSE_WINDOW_MS - 1);
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      }),
+    ).rejects.toThrow(
+      /has a pending variation; completion evidence cannot be submitted until it is responded to/,
+    );
+
+    const current = await marketplace.getAssignment(assignment.id);
+    expect(current?.status).toBe("checkedIn");
+    expect(current?.variations[0]).toMatchObject({
+      status: "pending",
+    });
+    expect(current?.variations[0].respondedAt).toBeUndefined();
+    expect(current?.evidence).toBeUndefined();
+    expect(photos.puts).toHaveLength(1);
+    expect(
+      (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
+    ).toEqual([]);
+  });
+
   describe("批准与拒绝（#400 拆 1/2）", () => {
     /**
      * 发布（指定 categoryId：非零费率传预置 plumbing，5% + $0.30；
