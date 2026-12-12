@@ -2845,7 +2845,7 @@ test.describe.serial("主链路", () => {
       const rootWrap = page.locator("body > div.flex.min-h-0");
       await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
       // 历史表格（较宽的金额 / 状态列）在容器内横滚；抽屉没开，页面上
-      // 只有统计卡与历史两个 DataTable 里的表格容器，历史是第一个。
+      // 只有历史这一个 DataTable 表格容器（统计卡不是 DataTable）。
       const tableWrap = page
         .locator("div.overflow-auto.rounded-control.border.border-border")
         .first();
