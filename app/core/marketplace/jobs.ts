@@ -515,7 +515,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         });
         await repo.setJobPaymentIntent(job.id, intent.id);
       } catch (err) {
-        // 网关失败（#518）：转 paymentFailed 与通知 Requester 都交给
+        // 网关失败（#518），或存 intent id 时存储出错（setJobPaymentIntent
+        // 也在 try 里；这种情况网关上可能已有意图，见 #519 / #523 的边界
+        // 说明）：转 paymentFailed 与通知 Requester 都交给
         // failJobPayment（通知它自己发，这里不重复发）。它自己的报错
         // 兜住，不能盖掉原错误——调用方仍按「网关失败」处理。
         try {

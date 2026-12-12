@@ -277,6 +277,32 @@ describe("publishJob", () => {
     ]);
   });
 
+  it("创建 PaymentIntent 失败后 failJobPayment 自己也出错：抛出的仍是网关的原错误，不被盖掉（#694）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    // failJobPayment 转 paymentFailed 时存储出错；它的报错只记日志。
+    vi.spyOn(repo, "settleJobPayment").mockRejectedValue(
+      new Error("settleJobPayment failed"),
+    );
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    payments.failNextPaymentIntent();
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+
+    // 日志只写 jobId 与错误名，不写错误内容（不含个人数据）
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(String(log.mock.calls[0][0])).toMatch(/^failJobPayment after gateway error .+: Error$/);
+    // 钱没动：账本没有分录
+    expect(await marketplace.getLedger()).toEqual([]);
+    log.mockRestore();
+  });
+
   it.each([
     {
       label: "存储故障",
