@@ -15,6 +15,7 @@ import type { Route } from "./+types/operator.categories.$categoryId";
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { categoryDisplayName, t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -97,10 +98,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
-  // 先挡来源再动库（同 app/routes/requester.jobs.new.tsx）。
+  // 先挡来源再动库。403 要 throw 交给 ErrorBoundary：return 裸 Response
+  // 会变成 actionData（空 body 解析成 ""），组件取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
-    return forbidden;
+    throw forbidden;
   }
   // 不传 permission：普通运营和财务都能维护 Category 参数（ADR 0006）。
   await requireOperator(request);
@@ -203,9 +205,11 @@ export default function OperatorCategoryEditPage() {
     submitting && navigation.formData?.has("intent") === true;
   const submittingParams = submitting && !submittingStatus;
 
+  // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
+  const formResult = formResultOf(actionData);
   // 400（errors + values）时回填用户输入；首次进入回填 loader 的当前参数。
-  const filled = actionData?.values ?? values;
-  const errors = actionData?.errors ?? {};
+  const filled = formResult?.values ?? values;
+  const errors = formResult?.errors ?? {};
   const errorFor = (field: CategoryField): string | undefined => {
     const code = errors[field];
     return code === undefined ? undefined : errorText(lang, code);
@@ -213,7 +217,7 @@ export default function OperatorCategoryEditPage() {
   // 接单所需 Credential 的 400：固定文案（不带回提交原文）；下拉回填当前
   // 已存的值，不用提交的原文（防 XSS）。
   const credentialError =
-    actionData?.requiredCredentialError === true
+    formResult?.requiredCredentialError === true
       ? t(lang, "operator.categoryEdit.error.requiredCredential")
       : undefined;
 

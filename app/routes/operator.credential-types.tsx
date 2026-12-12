@@ -26,6 +26,7 @@ import {
 } from "../core/credential-type";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
@@ -146,19 +147,6 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [
     { title: t(loaderData?.lang ?? "en", "operator.credentialTypes.metaTitle") },
   ];
-}
-
-/**
- * actionData 只认对象（#226、#817）："" / null / undefined 一律返回
- * undefined，组件的 key 比较、reset 判断和回填都走它的结果。抽成纯函数
- * 是为了能单测（静态渲染测不到跨渲染的重挂和 reset）。
- */
-export function formResultOf<T>(
-  actionData: T,
-): Extract<T, object> | undefined {
-  return typeof actionData === "object" && actionData !== null
-    ? (actionData as Extract<T, object>)
-    : undefined;
 }
 
 export default function OperatorCredentialTypesPage() {

@@ -2128,6 +2128,32 @@ test.describe.serial("主链路", () => {
         operator.getByRole("row", { name: new RegExp(nameEn) }),
       ).toBeVisible();
 
+      // 3.5（#816）：同一个 id 再提交一次：停在新增页，id 字段下出现
+      // 重复错误，其他输入保留刚填的值（400 回填），已有行不被覆盖。
+      // 参数字段要填全：参数非法的 400 落在参数字段，走不到 duplicate。
+      await operator.goto("/operator/categories/new");
+      await operator.getByLabel("Key (id)").fill(categoryId);
+      await operator.getByLabel("Name (English)").fill(`Duplicate ${suffix}`);
+      await operator.getByLabel("Call-out Fee").fill("45");
+      await operator
+        .getByLabel("Service Fee (%)", { exact: true })
+        .fill("5");
+      await operator
+        .getByLabel("Service Fee (fixed)", { exact: true })
+        .fill("0.30");
+      await operator.getByLabel("Min. photos").fill("2");
+      await operator.getByLabel("Warranty (days)").fill("30");
+      await operator.getByRole("button", { name: "Create category" }).click();
+      await expect(operator).toHaveURL(/\/operator\/categories\/new$/);
+      await expect(
+        operator.getByText("This id already exists."),
+      ).toBeVisible();
+      await expect(operator.getByLabel("Key (id)")).toHaveValue(categoryId);
+      await expect(operator.getByLabel("Name (English)")).toHaveValue(
+        `Duplicate ${suffix}`,
+      );
+      await expect(operator.getByLabel("Call-out Fee")).toHaveValue("45");
+
       // 4. Requester 发布页下拉出现新类目（en 名称）并选中。
       const category = requester.getByLabel("Category");
       const option = category.locator(`option[value="${categoryId}"]`);
