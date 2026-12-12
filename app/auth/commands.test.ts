@@ -14,6 +14,10 @@ import {
   InMemoryRepository,
 } from "../core/fakes";
 import {
+  createChat,
+  InMemoryChatStore,
+} from "../core/chat";
+import {
   createDisputes,
   DisputeVerdictError,
   type Disputes,
@@ -33,6 +37,7 @@ import {
   WarrantyClaimAccessError,
 } from "../core/warranty-claim";
 import { saveWorkerProfileFixture } from "../test/worker-routes";
+import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -70,6 +75,15 @@ function setup() {
     repo,
     store: disputeStore,
   });
+  // #105：第六个参数（Chat）同样按用例决定传不传；store 暴露出来供
+  // 断言「校验失败 / 403 不写库」。
+  const chatStore = new InMemoryChatStore();
+  const chat = createChat({
+    clock,
+    repo,
+    store: chatStore,
+    notifier: new FakeNotifier(),
+  });
   return {
     repo,
     clock,
@@ -80,6 +94,8 @@ function setup() {
     warrantyClaims,
     disputeStore,
     disputes,
+    chatStore,
+    chat,
   };
 }
 
@@ -2613,6 +2629,173 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
       await expect(worker.getJobContact(jobId)).resolves.toBeUndefined();
     },
   );
+});
+
+describe("聊天命令（#105）", () => {
+  /** worker-1 抢走的单（requester-1 发布）：聊天双方就是这两人。 */
+  async function grabbedAssignment(marketplace: Marketplace) {
+    const job = await openJob(marketplace, true);
+    return marketplace.grab("worker-1", job.id);
+  }
+
+  it("Requester 与 Worker 双方都能发送，list 按先后返回双方的消息", async () => {
+    const { marketplace, chat, chatStore } = setup();
+    const assignment = await grabbedAssignment(marketplace);
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      undefined,
+      undefined,
+      chat,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      undefined,
+      chat,
+    );
+
+    await worker.sendChatMessage(assignment.id, "On my way");
+    await requester.sendChatMessage(assignment.id, "Great, see you soon");
+
+    const messages = await requester.listChatMessages(assignment.id);
+    expect(messages.map((m) => m.body.text)).toEqual([
+      "On my way",
+      "Great, see you soon",
+    ]);
+    expect(messages.map((m) => m.senderId)).toEqual(["worker-1", "requester-1"]);
+    // Worker 一侧看到的列表一致（Operator 只读查看见下一用例）。
+    await expect(worker.listChatMessages(assignment.id)).resolves.toHaveLength(2);
+    // 只写了两条，没多落库。
+    expect(await chatStore.listByAssignment(assignment.id)).toHaveLength(2);
+  });
+
+  it("Operator 两档权限都能看（canSend 由路由按当事人算，恒为 false），但发送得 403", async () => {
+    const { marketplace, chat } = setup();
+    const assignment = await grabbedAssignment(marketplace);
+    const operators = [
+      ["finance", { ...USERS.operator, operatorPermission: "finance" }],
+      ["general", { ...USERS.operator, operatorPermission: "general" }],
+      ["未设权限", USERS.operator],
+    ] as const;
+
+    for (const [label, user] of operators) {
+      const commands = commandsFor(
+        user,
+        marketplace,
+        undefined,
+        undefined,
+        undefined,
+        chat,
+      );
+      await expect(
+        commands.listChatMessages(assignment.id),
+        `${label} 的 Operator 应能看`,
+      ).resolves.toEqual([]);
+      await expectForbidden(
+        `${label} 的 Operator 调 sendChatMessage`,
+        () => commands.sendChatMessage(assignment.id, "hi"),
+      );
+    }
+  });
+
+  it("非当事 Worker（worker-2）list 和 send 都得 403，不写库", async () => {
+    const { marketplace, chat, chatStore } = setup();
+    const assignment = await grabbedAssignment(marketplace);
+    const other = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      undefined,
+      undefined,
+      chat,
+    );
+
+    await expectForbidden("非当事 Worker 调 listChatMessages", () =>
+      other.listChatMessages(assignment.id),
+    );
+    await expectForbidden("非当事 Worker 调 sendChatMessage", () =>
+      other.sendChatMessage(assignment.id, "let me in"),
+    );
+    expect(await chatStore.listByAssignment(assignment.id)).toEqual([]);
+  });
+
+  it("Assignment 已 accepted：send 得 409，list 仍可看（历史消息）", async () => {
+    const { marketplace, chat } = setup();
+    // 先在未验收时发一条留作历史，再把单推进到 accepted。
+    const job = await openJob(marketplace, true);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      undefined,
+      undefined,
+      chat,
+    );
+    await requester.sendChatMessage(grabbed.id, "before acceptance");
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    const accepted = await marketplace.accept("requester-1", grabbed.id);
+
+    await expectStatus("accepted 后发送", 409, () =>
+      requester.sendChatMessage(accepted.id, "after acceptance"),
+    );
+    // 只读不是不可见：历史消息照常列出（AC1）。
+    await expect(requester.listChatMessages(accepted.id)).resolves.toHaveLength(1);
+  });
+
+  it("未传 chat 的五参 commandsFor：两个命令对任何角色一律 403", async () => {
+    const { marketplace } = setup();
+    const assignment = await grabbedAssignment(marketplace);
+    const callers = [
+      ["requester", USERS.requester],
+      ["worker", USERS.worker],
+      ["operator", USERS.operator],
+    ] as const;
+
+    for (const [label, user] of callers) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden(`${label} 调 listChatMessages`, () =>
+        commands.listChatMessages(assignment.id),
+      );
+      await expectForbidden(`${label} 调 sendChatMessage`, () =>
+        commands.sendChatMessage(assignment.id, "hi"),
+      );
+    }
+  });
+
+  it("正文校验失败映射 400 且不写库：空串、只有空白、超长串、非字符串", async () => {
+    const { marketplace, chat, chatStore } = setup();
+    const assignment = await grabbedAssignment(marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      undefined,
+      chat,
+    );
+    const badBodies: Array<[string, unknown]> = [
+      ...emptyAndLong.map((c) => [c.label, c.value] as [string, unknown]),
+      ...nonStrings.map((c) => [c.label, c.value] as [string, unknown]),
+    ];
+
+    for (const [label, body] of badBodies) {
+      await expectStatus(`发送「${label}」应得 400`, 400, () =>
+        worker.sendChatMessage(assignment.id, body),
+      );
+    }
+    expect(await chatStore.listByAssignment(assignment.id)).toEqual([]);
+  });
 });
 
 describe("Organization：以组织名义发布、验收、打回与 Job 列表（#250、#186）", () => {

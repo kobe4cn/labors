@@ -1,0 +1,20 @@
+// 简体中文字典，Assignment 聊天页（#105）的键（chat.*），与 en/chat.ts
+// 的键集合一致（Record<keyof typeof enChat, string> 强制齐全；全量键在
+// index.ts 合并处校验）。「发单方」是 Requester 的统一译名（GLOSSARY /
+// common.role.requester）。
+import enChat from "../en/chat";
+
+const zhCN: Record<keyof typeof enChat, string> = {
+  "chat.metaTitle": "聊天",
+  "chat.title": "聊天",
+  "chat.description": "这张工单上发单方与 Worker 之间的消息。",
+  "chat.empty.title": "还没有消息",
+  "chat.empty.description": "这张工单上发送的消息会显示在这里。",
+  "chat.bodyLabel": "消息",
+  "chat.bodyPlaceholder": "输入消息",
+  "chat.send": "发送",
+  "chat.readOnly": "这张工单已验收，聊天只读。",
+  "chat.error.body": "请输入 1–2000 个字符的消息。",
+};
+
+export default zhCN;
