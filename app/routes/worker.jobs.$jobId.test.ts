@@ -534,7 +534,14 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
       detailLoaderArgs(job.id, { Cookie: cookie }),
     );
 
-    expect(JSON.stringify(result)).not.toContain("+64210000001");
+    // 正向对照：确实是本单 Worker 视角（抢单成功、地址已放开）
+    expect(
+      (result as { myAssignmentId: string | null }).myAssignmentId,
+    ).not.toBeNull();
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("+64210000001");
+    // 国内写法同样不能出现（原先只有 e2e 能抓到）
+    expect(serialized).not.toContain("0210000001");
   });
 
   it("worker-2 打开 worker-1 抢走的单：myAssignmentId 是 null（仍渲染「已被抢走」）", async () => {
