@@ -1032,12 +1032,11 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Grab this job" }),
     ).toBeVisible();
-    // 票面 Browser check 最后一步：这张单仍在 /worker/jobs 可抢列表里。
-    // 用卡片链接的 href 定位（与上面列表断言一致），再核对标题。
+    // #718：worker-2 缺 electrician，这张单不再出现在 /worker/jobs 可抢
+    // 列表（服务端按 Credential 过滤；详情页直开仍可见，上面已验证）。
     await page.goto("/worker/jobs");
     const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
-    await expect(card).toBeVisible();
-    await expect(card).toContainText("E2E credential job");
+    await expect(card).toHaveCount(0);
   });
 
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
