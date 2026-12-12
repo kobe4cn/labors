@@ -65,6 +65,27 @@ describe("parseRequiredCredential × 恶意输入用例集", () => {
   });
 });
 
+// 上面的矩阵里，恶意值本来就不在 ACTIVE_IDS 里，集合检查自己就会挡掉，
+// 证明不了形状校验在起作用。这里把恶意值本身放进合法集合，仍须
+// { ok: false }：守住 CATEGORY_ID 形状这一层（集合来自库，不能只靠它）。
+describe("parseRequiredCredential：形状校验独立于合法集合", () => {
+  const stringValues = [
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...fullWidthDigits,
+    ...invisibleAndBidi,
+    ...invisibleFormatting,
+    ...emptyAndLong.filter(({ value }) => value !== ""),
+  ].filter(({ value }) => typeof value === "string");
+
+  it.each(stringValues)("$label：即使在集合里也 { ok: false }", ({ value }) => {
+    const ids = new Set([...ACTIVE_IDS, value as string]);
+    expect(parseRequiredCredential(value, ids)).toEqual({ ok: false });
+  });
+});
+
 describe("parseRequiredCredential：合法值", () => {
   it("空串：{ ok: true, value: undefined }（「不要求」）", () => {
     expect(parseRequiredCredential("", ACTIVE_IDS)).toEqual({

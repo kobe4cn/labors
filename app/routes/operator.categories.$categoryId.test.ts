@@ -862,6 +862,27 @@ describe("/operator/categories/:categoryId loader", () => {
     expect(data.requiredCredential).toBe("plumber");
   });
 
+  it("停用且不是当前值的类型不列出；名称按当前语言取（#719）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const gasfitter = (await state.repo!.getCredentialType("gasfitter"))!;
+    await state.repo!.saveCredentialType({ ...gasfitter, active: false });
+
+    const data = (await route.loader(
+      loaderArgs("plumbing", {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { credentialTypes: { id: string; name: string; active: boolean }[] };
+
+    // gasfitter 已停用、plumbing 当前值是 plumber：不出现在下拉里。
+    expect(data.credentialTypes).toEqual([
+      { id: "electrician", name: "持牌电工", active: true },
+      { id: "plumber", name: "持牌水管工", active: true },
+      { id: "police-vetting", name: "Police Vetting", active: true },
+      { id: "public-liability", name: "公众责任险", active: true },
+    ]);
+  });
+
   it("带 Price Guide 的 Category：两端转成表单串", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
