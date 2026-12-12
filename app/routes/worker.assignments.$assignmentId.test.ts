@@ -1520,7 +1520,14 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
     const afterWithdraw = (
       await workerRouteState.repo!.listLedgerEntries()
     ).length;
-    expect(afterWithdraw).toBeGreaterThan(entriesBefore);
+    expect(afterWithdraw).toBe(entriesBefore + 1);
+    const added = (await workerRouteState.repo!.listLedgerEntries()).slice(-1)[0];
+    expect(added).toMatchObject({
+      memo: "Refund",
+      from: `SECURED:${checkedIn.jobId}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_000,
+    });
 
     // 重复提交：状态已是 withdrawn，自然落 409，且不再记账。
     const second = (await action(
@@ -1532,6 +1539,38 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
     expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
       afterWithdraw,
     );
+  });
+
+  it("前提满足但 Core 抛出别的错误（如仓库写入失败）：原样抛出，不伪装成 409", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const entriesBefore = (await workerRouteState.repo!.listLedgerEntries()).length;
+    const boom = new Error("database write failed");
+    const marketplaceServer = await import("../core/marketplace.server");
+    const original = marketplaceServer.getServerMarketplace;
+    const spy = vi
+      .spyOn(marketplaceServer, "getServerMarketplace")
+      .mockImplementation(() => {
+        const instance = original();
+        vi.spyOn(instance, "withdrawAfterRejectedVariation").mockRejectedValue(boom);
+        return instance;
+      });
+    try {
+      await expect(
+        action(assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie })),
+      ).rejects.toBe(boom);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+    expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(entriesBefore);
   });
 
   it("最后一条 pending 已超时（还没被调度推进）也能退出：302、状态 withdrawn、该条改写成 rejected", async () => {
