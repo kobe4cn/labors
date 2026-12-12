@@ -1,5 +1,7 @@
 // Grab 与 Assignment 履约（Check-in、Completion Evidence）及查询的命令（#466 从 marketplace.ts 拆出）。
 
+import { validCredentialTypeIdsFor } from "../credential";
+import { missingCredentials } from "../credential-requirement";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
 import type { Cents } from "../money";
@@ -18,31 +20,40 @@ import { preconditionOf, recipientsFor } from "./shared";
 
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
- * 并发上限。
+ * 并发上限、#624 缺少 Job 要求的 Credential。
  */
-export type GrabRejectedCode = "timeWindowOverlap" | "concurrencyLimit";
+export type GrabRejectedCode =
+  | "timeWindowOverlap"
+  | "concurrencyLimit"
+  | "credentialMissing";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
     "worker has an in-progress assignment overlapping this job's time window",
   concurrencyLimit:
     "worker reached their tier's concurrent assignment limit",
+  credentialMissing:
+    "worker lacks a credential the job requires",
 };
 
 /**
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
  * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限）：
  * 检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、没有新
- * Assignment。界面提示在 #483；调用方用 isGrabRejectedError
- * 判断，不要匹配错误文案。
+ * Assignment。#624 的 credentialMissing 在原子段外先查（见 grab），
+ * missing 带 Job 上缺少的 Credential 类型 id、顺序与 Job 一致。界面
+ * 提示在 #483；调用方用 isGrabRejectedError 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
   readonly code: GrabRejectedCode;
+  /** credentialMissing 时缺少的 Credential 类型 id（顺序同 Job）；其余 code 为 undefined。 */
+  readonly missing?: readonly string[];
 
-  constructor(code: GrabRejectedCode) {
+  constructor(code: GrabRejectedCode, missing?: readonly string[]) {
     super(GRAB_REJECT_MESSAGES[code]);
     this.name = "GrabRejectedError";
     this.code = code;
+    this.missing = missing;
   }
 }
 
@@ -87,8 +98,10 @@ export interface AssignmentCommands {
    * Worker 按一口价 Grab（先到先得）；Job 已不是 open 时抛错。与该
    * Worker 进行中 Assignment 的 Time Window 重叠时抛 GrabRejectedError
    * （code timeWindowOverlap，#479）；进行中 Assignment 数达到其 Tier
-   * 的并发上限时抛 GrabRejectedError（code concurrencyLimit，#482）。
-   * 两者 Job 都保持 open。界面提示在 #483。
+   * 的并发上限时抛 GrabRejectedError（code concurrencyLimit，#482）；
+   * 缺少 Job 要求的 Credential 时抛 GrabRejectedError（code
+   * credentialMissing，#624，missing 带缺的类型 id）。三者 Job 都保持
+   * open。界面提示在 #483。
    */
   grab(workerId: string, jobId: string): Promise<Assignment>;
   /**
@@ -178,6 +191,24 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
   return {
     async grab(workerId, jobId) {
+      // #624：Job 要求的每一项 Credential 都必须是该 Worker 当前有效的
+      //（verified 且未过期，clock.now()）。与 #482 的 Tier 一样在原子段
+      // 外判：Credential 恰好在 Grab 瞬间过期的竞争可以接受（#14 决定），
+      // Job 不存在或不是 open 时不查，照旧交给 claimJob 报错。被拒不留
+      // 任何写入、不发通知，missing 的顺序与 Job 的 requiredCredentials
+      // 一致（具体列出缺哪几项给用户看在 #501）。
+      const requiredJob = await repo.getJob(jobId);
+      if (
+        requiredJob !== undefined &&
+        requiredJob.status === "open" &&
+        (requiredJob.requiredCredentials?.length ?? 0) > 0
+      ) {
+        const valid = await validCredentialTypeIdsFor(repo, workerId, clock.now());
+        const missing = missingCredentials(requiredJob.requiredCredentials, valid);
+        if (missing.length > 0) {
+          throw new GrabRejectedError("credentialMissing", missing);
+        }
+      }
       // #482：按 Worker 当前 Tier 的并发上限拦截。Tier 与规则在原子段
       // 外取（tierForWorker 在内存 fake 里有 await，进不了同步段），
       // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
