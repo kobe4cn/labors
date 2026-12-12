@@ -3605,6 +3605,62 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
+  // 完工说明的 Core 层校验（#753）：与打回理由同一道底线（非空、无控制
+  // 字符），但说明是多行文本，TAB/LF/CR 放行（口径同 Variation 说明）。
+  // 拒绝时不上传照片、不推进状态。
+  it.each([
+    { label: "NUL 夹在说明里", note: { text: "a\u0000b", lang: "en" } },
+    { label: "说明只有空白", note: { text: "  \t ", lang: "en" } },
+    { label: "说明不是对象", note: "Fridge moved." },
+    { label: "text 不是字符串", note: { text: 42, lang: "en" } },
+  ])(
+    "完工说明不合法（$label）被拒：不上传照片、不推进状态（#753）",
+    async ({ note }) => {
+      const { marketplace, photos, assignment } = await grabbedAssignment();
+
+      await marketplace.checkIn("w1", assignment.id, {
+        beforePhotos: ["before-photo-bytes"],
+      });
+
+      await expect(
+        marketplace.submitCompletionEvidence("w1", assignment.id, {
+          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          // note 的类型是 LocalizedText，恶意形状经 as 直接入参（外部
+          // 输入不靠类型系统把关，正是本票要堵的口子）
+          note: note as { text: string; lang: string },
+        }),
+      ).rejects.toThrow(/completion note/);
+
+      // 不上传照片、状态与 evidence 都不变（仍只有 Check-in 的 Before Photo）
+      expect(photos.puts).toHaveLength(1);
+      const after = await marketplace.getAssignment(assignment.id);
+      expect(after?.status).toBe("checkedIn");
+      expect(after?.evidence).toBeUndefined();
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    },
+  );
+
+  it("多行完工说明放行：TAB/LF/CR 不在 Core 拒绝之列，存储不 trim（#753）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    // 首尾空白 + 换行 + TAB 缩进：校验只看底线，存储值原样保留
+    const noteText = " Fridge moved:\n\t- doors reattached\n ";
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: noteText, lang: "en" },
+      },
+    );
+
+    expect(submitted.status).toBe("evidenceSubmitted");
+    expect(submitted.evidence?.note.text).toBe(noteText);
+  });
+
   it(`完工照片超过 ${MAX_PHOTOS} 张被拒：不上传照片、不推进状态（#138）`, async () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
@@ -3871,6 +3927,26 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(after?.status).toBe("rejected");
     expect(after?.evidence?.photoRefs).toHaveLength(2);
     expect(after?.evidence?.note.text).toBe("Fridge moved.");
+  });
+
+  it("Rework 重交同样校验完工说明：只有空白被拒后 evidence 保持旧值（#753）", async () => {
+    const { marketplace, photos, assignment, rejected } =
+      await rejectedAssignment();
+    expect(rejected.status).toBe("rejected");
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "   ", lang: "en" },
+      }),
+    ).rejects.toThrow(/completion note/);
+
+    // 状态仍是 rejected，evidence 是上一次提交的旧值，没有新照片上传
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("rejected");
+    expect(after?.evidence?.note.text).toBe("Fridge moved.");
+    // Check-in 1 张 + 第一次提交 2 张 + 打回 1 张，重交被拒没有新增
+    expect(photos.puts).toHaveLength(4);
   });
 
   it("Operator 调过 minPhotos 的类目按发布时的快照检查：3 张类目交 2 张被拒、3 张放行（#405）", async () => {
