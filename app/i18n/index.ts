@@ -5,6 +5,7 @@ import enCategory from "./en/category";
 import enCommon from "./en/common";
 import enError from "./en/error";
 import enOperator from "./en/operator";
+import enRating from "./en/rating";
 import enRequester from "./en/requester";
 import enWorker from "./en/worker";
 import zhCnAuth from "./zh-CN/auth";
@@ -12,6 +13,7 @@ import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
 import zhCnError from "./zh-CN/error";
 import zhCnOperator from "./zh-CN/operator";
+import zhCnRating from "./zh-CN/rating";
 import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
 import zhTwAuth from "./zh-TW/auth";
@@ -19,6 +21,7 @@ import zhTwCategory from "./zh-TW/category";
 import zhTwCommon from "./zh-TW/common";
 import zhTwError from "./zh-TW/error";
 import zhTwOperator from "./zh-TW/operator";
+import zhTwRating from "./zh-TW/rating";
 import zhTwRequester from "./zh-TW/requester";
 import zhTwWorker from "./zh-TW/worker";
 
@@ -32,6 +35,7 @@ const en = {
   ...enRequester,
   ...enError,
   ...enOperator,
+  ...enRating,
   ...enWorker,
 };
 const zhCN: Record<keyof typeof en, string> = {
@@ -41,6 +45,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnRequester,
   ...zhCnError,
   ...zhCnOperator,
+  ...zhCnRating,
   ...zhCnWorker,
 };
 const zhTW: Record<keyof typeof en, string> = {
@@ -50,6 +55,7 @@ const zhTW: Record<keyof typeof en, string> = {
   ...zhTwRequester,
   ...zhTwError,
   ...zhTwOperator,
+  ...zhTwRating,
   ...zhTwWorker,
 };
 
