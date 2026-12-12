@@ -250,6 +250,11 @@ const FORBIDDEN_CELLS: Array<{
       }),
   },
   {
+    command: "withdrawAfterRejectedVariation",
+    roles: ["requester", "operator"],
+    call: (c) => c.withdrawAfterRejectedVariation("assignment-1"),
+  },
+  {
     command: "approveVariation",
     roles: ["worker", "operator"],
     call: (c) => c.approveVariation("assignment-1"),
@@ -650,6 +655,37 @@ describe("命令门面的角色收口", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.variations).toEqual([]);
     expect(stored?.status).toBe("checkedIn");
+  });
+
+  it("withdrawAfterRejectedVariation：别的 Worker 调用走 Core 抛错（Assignment 级权限），不是 403", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    // 免责退出的前提：最后一条 Variation 已被拒。
+    await requester.rejectVariation(assignment.id);
+
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(otherWorker, marketplace);
+    await expect(
+      other.withdrawAfterRejectedVariation(assignment.id),
+    ).rejects.toThrow(/cannot be withdrawn from/);
+    // 失败路径无副作用：状态不变、不记账（Refund 不落账）。
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored?.status).toBe("checkedIn");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
   });
 
   it("approveVariation：Requester 自己能批准（提出 → 批准，扣款一笔、账本两笔）（#401）", async () => {

@@ -10,6 +10,7 @@ import {
   callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
+  latestVariationCountsAsRejected,
   MAX_VARIATION_NOTE_LENGTH,
   respondToLatestVariation,
   validateVariationInput,
@@ -380,6 +381,69 @@ describe("isVariationExpired（#400 拆 2/2）", () => {
     // 24 小时）会误判为到期
     expect(
       isVariationExpired(assignment, new Date(DUE_AT.getTime() - 1)),
+    ).toBe(false);
+  });
+});
+
+describe("latestVariationCountsAsRejected（#403 拆 1/2）", () => {
+  const DUE_AT = new Date(
+    PROPOSED_AT.getTime() + VARIATION_RESPONSE_WINDOW_MS,
+  );
+
+  it("没有 Variation：false（没有可算作被拒的条目）", () => {
+    expect(latestVariationCountsAsRejected(assignmentWith([]), DUE_AT)).toBe(
+      false,
+    );
+  });
+
+  it("最后一条 pending 且未超时：false（还不是「视为拒绝」）", () => {
+    expect(
+      latestVariationCountsAsRejected(
+        assignmentWith([variation("pending")]),
+        new Date(DUE_AT.getTime() - 1),
+      ),
+    ).toBe(false);
+  });
+
+  it("最后一条 pending 已超时：true（视为拒绝，decided：超时还没被推进的也能退）", () => {
+    expect(
+      latestVariationCountsAsRejected(assignmentWith([variation("pending")]), DUE_AT),
+    ).toBe(true);
+  });
+
+  it("最后一条 approved：false（已被批准，不是免责退出的前提）", () => {
+    expect(
+      latestVariationCountsAsRejected(assignmentWith([variation("approved")]), DUE_AT),
+    ).toBe(false);
+  });
+
+  it("最后一条 rejected：true", () => {
+    expect(
+      latestVariationCountsAsRejected(
+        assignmentWith([variation("rejected")]),
+        DUE_AT,
+      ),
+    ).toBe(true);
+  });
+
+  it("状态不是 checkedIn（如 evidenceSubmitted）：false，即使最后一条是 rejected", () => {
+    const assignment: Assignment = {
+      ...assignmentWith([variation("rejected")]),
+      status: "evidenceSubmitted",
+    };
+    expect(latestVariationCountsAsRejected(assignment, DUE_AT)).toBe(false);
+  });
+
+  it("多条 variations 只看最后一条：早一条 rejected、最后一条 pending 未超时，false", () => {
+    const assignment = assignmentWith([
+      variation("rejected"),
+      variation("pending"),
+    ]);
+    expect(
+      latestVariationCountsAsRejected(
+        assignment,
+        new Date(DUE_AT.getTime() - 1),
+      ),
     ).toBe(false);
   });
 });

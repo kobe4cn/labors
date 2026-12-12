@@ -15,9 +15,11 @@
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute / proposeVariation（#399，checkedIn 的自己单上提出
-//   Variation）/ rateRequester（#587，给自己已可评 Assignment 的
-//   Requester 打 1–5 分）/ myRating（#589，读自己这张单已打的分，只
-//   返回数字不带 Rating 对象）/ acceptWarrantyClaim / refuseWarrantyClaim /
+//   Variation）/ withdrawAfterRejectedVariation（#403 拆 1/2，最后一条
+//   Variation 被拒后免责退出）/ rateRequester（#587，给自己已可评
+//   Assignment 的 Requester 打 1–5 分）/ myRating（#589，读自己这张单
+//   已打的分，只返回数字不带 Rating 对象）/ acceptWarrantyClaim /
+//   refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
 //   suburb、city、postcode 和电话）/ getJobRequesterRating（#592，可见
@@ -218,6 +220,12 @@ export interface Commands {
     assignmentId: string,
     input: Parameters<Marketplace["proposeVariation"]>[2],
   ): Promise<Assignment>;
+  /**
+   * Worker 在最后一条 Variation 被拒（含超时视为拒绝）后免责退出
+   * （#403 拆 1/2）：Assignment → withdrawn。别的 Worker / 状态不对
+   * 由 Core 抛普通 Error（Assignment 级权限，不是 403）。
+   */
+  withdrawAfterRejectedVariation(assignmentId: string): Promise<Assignment>;
   /**
    * Worker 给自己 Assignment 的 Requester 评分（#587，1–5 整数、一次
    * 不可改；可评状态是 accepted 或 Dispute 已结案）。不是本单 Worker
@@ -651,6 +659,12 @@ export function commandsFor(
     async proposeVariation(assignmentId, input) {
       denyIfNot("worker");
       return marketplace.proposeVariation(user.id, assignmentId, input);
+    },
+    async withdrawAfterRejectedVariation(assignmentId) {
+      denyIfNot("worker");
+      // 别的 Worker / 前提不满足由 Core 抛普通 Error（Assignment 级
+      // 权限，先例见文件头「core 抛的错原样抛出」），不在这层转 403。
+      return marketplace.withdrawAfterRejectedVariation(user.id, assignmentId);
     },
     async rateRequester(assignmentId, score) {
       denyIfNot("worker");

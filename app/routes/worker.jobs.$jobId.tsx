@@ -20,6 +20,7 @@ import type { Route } from "./+types/worker.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import { getServerRepository } from "../db/repository.server";
 import { rejectCrossSitePost } from "../http.server";
 import {
   isGrabRejectedError,
@@ -83,6 +84,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment !== undefined && assignment.workerId === user.id
       ? assignment.id
       : null;
+  // 所需 Credential 的 { id, name }（#501）：类型名单每次请求现查，不做
+  // 模块级缓存（多实例约束）。不按 active 过滤——Job 发布后类型被停用，
+  // 这项要求仍保留、名称照常显示（#493：停用只是不再接受新申请）；名称
+  // 按界面语言取，zh-TW 回落 zh-CN（credential_types.names 只有 en /
+  // zh-CN 两键，写法同 operator.credentials.tsx），查不到的类型回落显示
+  // id。只带类型 id 和名称，不带 Worker 的执照号、证件照片之类信息。
+  const credentialTypes = await getServerRepository().listCredentialTypes();
+  const requiredCredentials = (job.requiredCredentials ?? []).map((id) => {
+    const names = credentialTypes.find((type) => type.id === id)?.names;
+    return {
+      id,
+      name: names === undefined ? id : names[lang === "en" ? "en" : "zh-CN"],
+    };
+  });
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
@@ -103,6 +118,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       average: requesterRating.average,
       count: requesterRating.count,
     },
+    requiredCredentials,
   };
 }
 
@@ -142,6 +158,15 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 仍是 open，落进下面的重读分支会把错误原样抛出变成 500。只回原因码
     //（不带 Job / Assignment 信息），页面按语言显示文案。
     if (isGrabRejectedError(error)) {
+      // credentialMissing（#501）多带 missing（缺少项的类型 id，顺序与
+      // Job 一致）：Core 侧是 readonly，复制成新数组再下发；action 不查
+      // 名称，页面用 loader 的 id→name 映射转。其余 code 不带额外字段。
+      if (error.code === "credentialMissing") {
+        return data(
+          { grabRejected: error.code, missing: [...(error.missing ?? [])] },
+          { status: 409 },
+        );
+      }
       return data({ grabRejected: error.code }, { status: 409 });
     }
     // Core 对「已被人抢走」抛普通 Error（app/core/marketplace.ts 的 grab），
@@ -184,16 +209,31 @@ export default function WorkerJobDetailPage() {
     addressCity,
     warrantyDays,
     requesterRating,
+    requiredCredentials,
   } = useLoaderData<typeof loader>();
   // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
   // 抢走，按钮变禁用；grabRejected（#483）＝Grab 被平台限制拦下，按钮
-  // 保持可用、上方显示原因提示。
+  // 保持可用、上方显示原因提示。credentialMissing 再多带 missing（缺少
+  // 项的类型 id，#501）。
   const actionData = useActionData<typeof action>();
   const taken = loaderTaken || (actionData !== undefined && "taken" in actionData);
   const grabRejected =
     actionData !== undefined && "grabRejected" in actionData
       ? actionData.grabRejected
       : undefined;
+  const missingIds =
+    actionData !== undefined && "missing" in actionData
+      ? actionData.missing
+      : undefined;
+  // alert 里逐项列名称（#501）：id→name 用 loader 的所需清单映射（含停用
+  // 类型），查不到的类型回落显示 id 本身。
+  const nameOfCredential = new Map(
+    requiredCredentials.map((credential) => [credential.id, credential.name]),
+  );
+  const missingCredentials = missingIds?.map((id) => ({
+    id,
+    name: nameOfCredential.get(id) ?? id,
+  }));
 
   const location = [addressSuburb, addressCity]
     .filter((part) => part !== null && part !== "")
@@ -253,6 +293,21 @@ export default function WorkerJobDetailPage() {
         {/* 描述按原文显示（用户内容保存原文与原文语言，#5 的 TranslatedText 后补）。 */}
         <p className="mt-1 whitespace-pre-line text-sm">{description.text}</p>
       </section>
+      {/* 所需 Credential（#501）：Grab 前就列出这张单要求哪些资质；
+          列表为空（不要求，含旧 Job）时整块不显示。名称由 loader 按
+          界面语言拼好，这里只渲染。 */}
+      {requiredCredentials.length > 0 && (
+        <section>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.jobDetail.requiredCredentials")}
+          </h3>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4 text-sm">
+            {requiredCredentials.map((credential) => (
+              <li key={credential.id}>{credential.name}</li>
+            ))}
+          </ul>
+        </section>
+      )}
       {/* Requester 评分（#593）：Grab 前展示聚合值——平均分一位小数
           （formatRating 收 number，null 先挡掉）+ 条数；无评分整句显示
           「暂无评分」。数字与单位分开渲染（t 不支持插值，写法同 warranty，
@@ -281,6 +336,7 @@ export default function WorkerJobDetailPage() {
           myAssignmentId={myAssignmentId}
           taken={taken}
           grabRejected={grabRejected}
+          missingCredentials={missingCredentials}
         />
       </div>
     </div>
@@ -291,17 +347,20 @@ export default function WorkerJobDetailPage() {
  *  Worker（#578）→ 去 Assignment 详情的入口——优先于 taken（含
  *  actionData 的 409），primary 不用 accent（MASTER.md 把 accent 留给
  *  Grab）；被别人抢走 → 禁用的「已被抢走」；open → 抢单（Grab 被
- *  平台限制拦下时 Job 仍 open，原因提示放在按钮上方）。 */
+ *  平台限制拦下时 Job 仍 open，原因提示放在按钮上方）。credentialMissing
+ *  时提示逐项列出缺少的 Credential 名称，并给出去申请的链接（#501）。 */
 function BottomAction({
   lang,
   myAssignmentId,
   taken,
   grabRejected,
+  missingCredentials,
 }: {
   lang: Lang;
   myAssignmentId: string | null;
   taken: boolean;
   grabRejected: GrabRejectedCode | undefined;
+  missingCredentials: { id: string; name: string }[] | undefined;
 }) {
   if (myAssignmentId !== null) {
     return (
@@ -326,10 +385,35 @@ function BottomAction({
   return (
     <div className="flex flex-col gap-3">
       {/* Grab 被平台限制拦下（#483）：Job 仍 open，按钮保持可用，原因
-          提示放在按钮上方（Alert 自带 role="alert"）。 */}
+          提示放在按钮上方（Alert 自带 role="alert"）。credentialMissing
+          （#501）逐项列出缺少的名称，再给一个去 /worker/credentials
+          申请的链接；名称由页面从 loader 的清单映射好传进来。 */}
       {grabRejected !== undefined && (
         <Alert tone="warning">
-          {t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])}
+          {grabRejected === "credentialMissing" &&
+          missingCredentials !== undefined ? (
+            <>
+              <p>
+                {t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])}
+                {t(lang, "common.punct.colon")}
+              </p>
+              <ul className="mt-1 list-disc pl-4">
+                {missingCredentials.map((credential) => (
+                  <li key={credential.id}>{credential.name}</li>
+                ))}
+              </ul>
+              <Button
+                as="link"
+                to="/worker/credentials"
+                variant="secondary"
+                className="mt-2"
+              >
+                {t(lang, "worker.jobDetail.applyCredentials")}
+              </Button>
+            </>
+          ) : (
+            t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])
+          )}
         </Alert>
       )}
       <Form method="post">

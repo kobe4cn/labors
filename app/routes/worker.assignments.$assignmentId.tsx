@@ -6,7 +6,9 @@
 // 期间完工凭证表单不显示，#18）。前两个表单都在提交前用浏览器
 // getCurrentPosition 采集定位：成功回调里才写 location.* 隐藏字段，拿不到
 // 就不带定位照常提交（#40 人工确认）；Variation 表单不涉及照片 / 到场，
-// 不采集定位。已上传的照片用
+// 不采集定位。action 另接了 intent=withdraw（#403 拆 1/2）：最后一条
+// Variation 被拒（含超时视为拒绝）时免责退出 → withdrawn（前提不满足
+// 409）；页面上的按钮与终态提示在后一张子票。已上传的照片用
 // PhotoWatermark 展示（Check-in 照片两列合并 beforePhotoRefsOf，#407；
 // showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
 // Worker 自己的照片不渲染文字层）。定位是隐私数据：错误响应只带固定
@@ -39,7 +41,10 @@ import {
   getServerDisputes,
   getServerMarketplace,
 } from "../core/marketplace.server";
-import { hasPendingVariation } from "../core/variation";
+import {
+  hasPendingVariation,
+  latestVariationCountsAsRejected,
+} from "../core/variation";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
@@ -204,7 +209,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 async function conflictOrRethrow(
   commands: Commands,
   assignmentId: string,
-  intent: "checkIn" | "evidence" | "proposeVariation",
+  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw",
   error: unknown,
 ) {
   const latest = await commands.getAssignment(assignmentId);
@@ -216,7 +221,7 @@ async function conflictOrRethrow(
 
 /** 重读到的 Assignment 是否仍允许该 intent 的操作（409 判定）。 */
 function allowsIntent(
-  intent: "checkIn" | "evidence" | "proposeVariation",
+  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw",
   latest: Assignment,
 ): boolean {
   switch (intent) {
@@ -228,6 +233,11 @@ function allowsIntent(
       // 不能只看状态：已有待批准的 Variation 时 Core 同样拒绝（#18），
       // 重复提交要走 409 冲突提示，不能让 Core 抛错冒成 500。
       return latest.status === "checkedIn" && !hasPendingVariation(latest);
+    case "withdraw":
+      // 最后一条被拒（含超时视为拒绝，Core 的 ensureWithdrawable 同
+      // 口径）才能免责退出；重复提交时状态已是 withdrawn，同样落
+      // 这里 → 409。不满足时 Core 在记账之前抛错，不会留半套副作用。
+      return latestVariationCountsAsRejected(latest, new Date());
   }
 }
 
@@ -349,6 +359,23 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
+  if (intent === "withdraw") {
+    // 免责退出（#403 拆 1/2）：没有要校验的表单字段，直接调命令；
+    // 前提不满足（Core 抛普通 Error）由 conflictOrRethrow 重读后判
+    // 409。页面上的按钮与提示在后一张子票。
+    try {
+      await commands.withdrawAfterRejectedVariation(params.assignmentId);
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      return conflictOrRethrow(
+        commands,
+        params.assignmentId,
+        "withdraw",
+        error,
+      );
+    }
+  }
+
   if (intent === "rate") {
     // 分数先过正则（#587）：直接 Number() 会放行 " 3"、"+3"、"3e0"、
     // "0x3" 一类形态。getAll 挡重复字段，typeof 挡缺字段与 File（表单值
@@ -388,8 +415,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 既不是 checkIn、evidence、proposeVariation 也不是 rate 的 intent：
-  // 只可能是手工构造的请求体。
+  // 既不是 checkIn、evidence、proposeVariation、withdraw 也不是 rate 的
+  // intent：只可能是手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
