@@ -162,6 +162,37 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → categories，finance 在 credentials 后多 payouts（#946 验收补测）", () => {
+    const order = (html: string, hrefs: string[]) =>
+      hrefs
+        .filter((h) => html.includes(`href="${h}"`))
+        .sort(
+          (a, b) => html.indexOf(`href="${a}"`) - html.indexOf(`href="${b}"`),
+        );
+    const all = [
+      "/operator/jobs",
+      "/operator/credentials",
+      "/operator/payouts",
+      "/operator/categories",
+    ];
+
+    const general = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/jobs",
+    );
+    expect(order(general, all)).toEqual([
+      "/operator/jobs",
+      "/operator/credentials",
+      "/operator/categories",
+    ]);
+
+    const finance = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/jobs",
+    );
+    expect(order(finance, all)).toEqual(all);
+  });
+
   it("/operator/credentials：credentials 项是当前项，config 项不高亮（#760）", () => {
     const html = renderLayout(
       { lang: "en", userId: "operator-2", isFinance: false },
