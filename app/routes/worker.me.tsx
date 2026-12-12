@@ -7,6 +7,10 @@
 // 保存。常驻 suburb 是位置隐私数据：错误只带固定错误码，不回显、不进日志。
 // #489 起页首另有只读的 Tier 卡片：当前档、统计、并发上限与下一档缺口
 //（tierProgress 派生，只下发本人的统计和规则阈值）。
+// #651 起页尾多一张「短信推送」表单卡片：免打扰时段与每日短信上限。
+// 两张表单共用本 action，按表单里的 intent 键分开（不新增路由），各自
+// 的 400 / saved 结果也带 intent，互不打乱回显。saveWorkerProfile 是整行
+// 覆盖，两支都先 getWorkerProfile 读出已有资料再合并保存。
 import {
   Form,
   data,
@@ -18,6 +22,7 @@ import type { Route } from "./+types/worker.me";
 
 import { requireRole } from "../auth/session.server";
 import { EQUIPMENT_IDS } from "../core/equipment";
+import type { WorkerProfile } from "../core/ports/worker-profile";
 import { tierForWorker } from "../core/tier";
 import { tierProgress, type TierProgress } from "../core/tier-progress";
 import { getServerRepository } from "../db/repository.server";
@@ -35,6 +40,11 @@ import {
   type WorkerProfileErrorCode,
   type WorkerProfileField,
 } from "../worker/profile-form";
+import {
+  parseSmsPreferencesForm,
+  type SmsPreferencesErrorCode,
+  type SmsPreferencesField,
+} from "../worker/sms-preferences-form";
 
 /** loader 下发的当前资料：字符串形态（radiusKm 也是），组件直接回填。 */
 type ProfileValues = {
@@ -43,6 +53,10 @@ type ProfileValues = {
   radiusKm: string;
   categoryIds: string[];
   equipment: string[];
+  /** 短信偏好（#651）：缺键（不限）下发空串。 */
+  quietStart: string;
+  quietEnd: string;
+  dailySmsLimit: string;
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -64,6 +78,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     radiusKm: profile === undefined ? "" : String(profile.radiusKm),
     categoryIds: profile?.categoryIds ?? [],
     equipment: profile?.equipment ?? [],
+    quietStart: profile?.quietStart ?? "",
+    quietEnd: profile?.quietEnd ?? "",
+    dailySmsLimit:
+      profile?.dailySmsLimit === undefined
+        ? ""
+        : String(profile.dailySmsLimit),
   };
   return {
     lang,
@@ -90,17 +110,85 @@ export async function action({ request }: Route.ActionArgs) {
   const user = await requireRole(request, "worker");
   const repo = getServerRepository();
   const form = await readFormData(request);
-  // 解析用全部 Category（含停用）：停用 id 与未知 id 同样落 invalid。
+  // intent 严格取值（getAll：重复键 / File / 未知值一律 400，写法同
+  // operator.categories.$categoryId 的停用分支）：不提交 intent 是原有
+  // 资料表单，"sms-preferences" 是短信偏好表单（#651）。伪造 intent 的
+  // 表单不能落进任何一个保存分支。
+  const intents = form.getAll("intent");
+  let intent: "profile" | "sms-preferences";
+  if (intents.length === 0) {
+    intent = "profile";
+  } else if (
+    intents.length === 1 &&
+    intents[0] === "sms-preferences"
+  ) {
+    intent = "sms-preferences";
+  } else {
+    return data(null, { status: 400 });
+  }
+
+  // 短信偏好分支：先校验再查资料（没有资料没法合并保存，见下），全程
+  // 失败不写库。
+  if (intent === "sms-preferences") {
+    const parsed = parseSmsPreferencesForm(form);
+    if (!parsed.ok) {
+      return data(
+        { intent: "sms" as const, errors: parsed.errors, values: parsed.values },
+        { status: 400 },
+      );
+    }
+    const existing = await repo.getWorkerProfile(user.id);
+    if (existing === undefined) {
+      // WorkerProfile 的必填字段（Service Area 等）没法凭空补：没有资料
+      // 时先让 Worker 填资料（issue #651 的 decided 决定 1），不写库。
+      return data(
+        { intent: "sms" as const, profileRequired: true },
+        { status: 400 },
+      );
+    }
+    // 去掉旧短信键再放解析结果：清空的偏好（结果缺键）要能覆盖掉旧值
+    //（存储层整行覆盖、缺键写 NULL）。
+    const { quietStart, quietEnd, dailySmsLimit, ...base } = existing;
+    await repo.saveWorkerProfile({ ...base, ...parsed.value });
+    return data({ intent: "sms" as const, saved: true });
+  }
+
+  // 资料分支：解析用全部 Category（含停用）：停用 id 与未知 id 同样落
+  // invalid。
   const parsed = await parseWorkerProfileForm(form, await repo.listCategories());
+  const existing = await repo.getWorkerProfile(user.id);
   if (!parsed.ok) {
     return data(
-      { errors: parsed.errors, values: parsed.values },
+      { intent: "profile" as const, errors: parsed.errors, values: parsed.values },
       { status: 400 },
     );
   }
-  await repo.saveWorkerProfile({ userId: user.id, ...parsed.value });
+  // 保存资料时带上已有的短信偏好（decided：两个表单互不覆盖）。
+  await repo.saveWorkerProfile({
+    ...(existing === undefined ? {} : smsPreferenceKeys(existing)),
+    userId: user.id,
+    ...parsed.value,
+  });
   // 成功后框架默认重验证 loader，页面回到新资料并显示 saved 提示。
-  return data({ saved: true });
+  return data({ intent: "profile" as const, saved: true });
+}
+
+/** existing 里已设的短信偏好键（缺键不放）：资料表单保存时原样带上。 */
+function smsPreferenceKeys(
+  profile: WorkerProfile,
+): Pick<WorkerProfile, "quietStart" | "quietEnd" | "dailySmsLimit"> {
+  const keys: Pick<WorkerProfile, "quietStart" | "quietEnd" | "dailySmsLimit"> =
+    {};
+  if (profile.quietStart !== undefined) {
+    keys.quietStart = profile.quietStart;
+  }
+  if (profile.quietEnd !== undefined) {
+    keys.quietEnd = profile.quietEnd;
+  }
+  if (profile.dailySmsLimit !== undefined) {
+    keys.dailySmsLimit = profile.dailySmsLimit;
+  }
+  return keys;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -114,22 +202,58 @@ export default function WorkerMePage() {
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
+  // 两张表单各自的提交中：带 intent=sms-preferences 的是短信偏好表单，
+  // 否则是资料表单（写法同 operator.categories.$categoryId 的两分支）。
+  const submittingSms =
+    submitting && navigation.formData?.get("intent") === "sms-preferences";
+  const submittingProfile = submitting && !submittingSms;
 
-  // action 的两种结果先收窄：400（errors + values）回填用户输入；首次
-  // 进入 / 保存成功后用 loader 的当前资料（成功后 loader 重验证，值与刚
-  // 保存的一致）。
-  const failure =
-    actionData !== undefined && "errors" in actionData ? actionData : undefined;
-  const saved = actionData !== undefined && "saved" in actionData;
-  const filled: ProfileValues = failure?.values ?? profile;
+  // action 的结果先按 intent 收窄（#651 起两张表单共用 action，互不打乱
+  // 回显）：各自的 400（errors + values）回填用户输入；首次进入 / 保存
+  // 成功后用 loader 的当前资料（成功后 loader 重验证，值与刚保存的一致）。
+  // intent 非法时 data 是 null，先排掉再取键。
+  const profileFailure =
+    actionData != null && actionData.intent === "profile" && "errors" in actionData
+      ? actionData
+      : undefined;
+  const profileSaved =
+    actionData != null && actionData.intent === "profile" && "saved" in actionData;
+  const smsFailure =
+    actionData != null && actionData.intent === "sms" && "errors" in actionData
+      ? actionData
+      : undefined;
+  const smsSaved =
+    actionData != null && actionData.intent === "sms" && "saved" in actionData;
+  const smsProfileRequired =
+    actionData != null &&
+    actionData.intent === "sms" &&
+    "profileRequired" in actionData;
+
+  // 资料表单的回填：400 时用提交值，否则 loader 的当前资料（两种形状
+  // 都有资料表单的五个字段；短信三项只来自 loader，见 smsFilled）。
+  const filled = profileFailure?.values ?? profile;
   const errors: Partial<Record<WorkerProfileField, WorkerProfileErrorCode>> =
-    failure?.errors ?? {};
+    profileFailure?.errors ?? {};
   const errorFor = (field: WorkerProfileField): string | undefined => {
     const code = errors[field];
     return code === undefined ? undefined : t(lang, `worker.me.error.${code}`);
   };
   const categoryError = errorFor("categoryIds");
   const equipmentError = errorFor("equipment");
+
+  // 短信偏好表单：回填与错误同上，只是另一组字段。
+  const smsFilled = smsFailure?.values ?? {
+    quietStart: profile.quietStart,
+    quietEnd: profile.quietEnd,
+    dailySmsLimit: profile.dailySmsLimit,
+  };
+  const smsErrors: Partial<
+    Record<SmsPreferencesField, SmsPreferencesErrorCode>
+  > = smsFailure?.errors ?? {};
+  const smsErrorFor = (field: SmsPreferencesField): string | undefined => {
+    const code = smsErrors[field];
+    return code === undefined ? undefined : t(lang, `worker.me.error.${code}`);
+  };
 
   return (
     <div className="flex flex-col gap-6">
@@ -255,18 +379,93 @@ export default function WorkerMePage() {
           <div className="flex items-center gap-3">
             <Button
               type="submit"
-              loading={submitting}
+              loading={submittingProfile}
               loadingLabel={t(lang, "worker.me.saving")}
             >
               {t(lang, "worker.me.save")}
             </Button>
-            {saved && (
+            {profileSaved && (
               <p role="status" className="text-sm text-muted-foreground">
                 {t(lang, "worker.me.saved")}
               </p>
             )}
           </div>
         </div>
+      </Form>
+      {/* 短信推送（#651）：独立的表单卡片——与资料表单分开提交，资料表单
+          的 400 回显不会被这张卡片打乱，反之亦然。 */}
+      <Form method="post">
+        <input type="hidden" name="intent" value="sms-preferences" />
+        <Card>
+          <CardTitle>{t(lang, "worker.me.sms.section")}</CardTitle>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "worker.me.sms.description")}
+          </p>
+          {smsProfileRequired && (
+            <p className="mt-1.5 text-[13px] text-destructive">
+              {t(lang, "worker.me.error.profileRequired")}
+            </p>
+          )}
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <Field
+              label={t(lang, "worker.me.sms.field.quietStart")}
+              error={smsErrorFor("quietStart")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="quietStart"
+                  autoComplete="off"
+                  maxLength={5}
+                  defaultValue={smsFilled.quietStart}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "worker.me.sms.field.quietEnd")}
+              error={smsErrorFor("quietEnd")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="quietEnd"
+                  autoComplete="off"
+                  maxLength={5}
+                  defaultValue={smsFilled.quietEnd}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "worker.me.sms.field.dailySmsLimit")}
+              error={smsErrorFor("dailySmsLimit")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="dailySmsLimit"
+                  autoComplete="off"
+                  inputMode="numeric"
+                  maxLength={2}
+                  defaultValue={smsFilled.dailySmsLimit}
+                />
+              )}
+            </Field>
+          </div>
+          <div className="mt-4 flex items-center gap-3">
+            <Button
+              type="submit"
+              loading={submittingSms}
+              loadingLabel={t(lang, "worker.me.saving")}
+            >
+              {t(lang, "worker.me.sms.save")}
+            </Button>
+            {smsSaved && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {t(lang, "worker.me.sms.saved")}
+              </p>
+            )}
+          </div>
+        </Card>
       </Form>
     </div>
   );
