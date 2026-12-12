@@ -143,6 +143,8 @@ export default {
     "Abandoning now will take a light deduction from your Reliability score.",
   "worker.assignment.abandon.severity.heavy":
     "Abandoning now will take a heavy deduction from your Reliability score.",
+  "worker.assignment.abandon.severityChanged":
+    "The consequences of abandoning have changed since you opened this page. Please review and confirm again.",
   "worker.assignment.abandon.severity.afterStart":
     "Abandoning now will take the heaviest deduction from your Reliability score, and this job will expire.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段

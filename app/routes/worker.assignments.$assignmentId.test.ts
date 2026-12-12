@@ -2970,10 +2970,35 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
   });
 });
 
-/** intent=abandon 的表单（#631 6/9）：不带其他字段。 */
-function abandonForm(): FormData {
+describe("/worker/assignments/:assignmentId 渲染：放弃档位已变化的提示（PR #914 审查）", () => {
+  it.each([
+    ["en", "The consequences of abandoning have changed since you opened this page. Please review and confirm again."],
+    ["zh-CN", "打开页面后放弃的后果已经变化，请重新查看并确认。"],
+  ] as const)("%s：actionData.abandonSeverityChanged 显示提示", async (lang, message) => {
+    const { Page } = await loadAssignment();
+    const html = await renderPage(Page, {
+      status: "grabbed",
+      lang,
+      abandonSeverity: "heavy",
+      actionData: { abandonSeverityChanged: true },
+    });
+
+    expect(html).toContain(message);
+    expect(html.match(new RegExp(message.replace(/[.?]/g, "\\$&"), "g"))).toHaveLength(1);
+  });
+});
+
+/** intent=abandon 的表单（#631 6/9）：带上页面确认框显示的档位
+ *  （action 用现在的时间重算核对，PR #914 审查）；默认 light 对应
+ *  seedOpenJob 起点距开工 36 小时。 */
+function abandonForm(
+  severity: "light" | "heavy" | "afterStart" | null = "light",
+): FormData {
   const fd = new FormData();
   fd.append("intent", "abandon");
+  if (severity !== null) {
+    fd.append("severity", severity);
+  }
   return fd;
 }
 
@@ -3119,7 +3144,7 @@ describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）"
     ).length;
 
     const result = await action(
-      assignmentActionArgs(checkedIn.id, abandonForm(), { Cookie: cookie }),
+      assignmentActionArgs(checkedIn.id, abandonForm("afterStart"), { Cookie: cookie }),
     );
 
     expect((result as Response).status).toBe(302);
@@ -3173,7 +3198,7 @@ describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）"
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const first = await action(
-      assignmentActionArgs(checkedIn.id, abandonForm(), { Cookie: cookie }),
+      assignmentActionArgs(checkedIn.id, abandonForm("afterStart"), { Cookie: cookie }),
     );
     expect((first as Response).status).toBe(302);
     const afterFirst = (
@@ -3181,7 +3206,7 @@ describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）"
     ).length;
 
     const second = (await action(
-      assignmentActionArgs(checkedIn.id, abandonForm(), { Cookie: cookie }),
+      assignmentActionArgs(checkedIn.id, abandonForm("afterStart"), { Cookie: cookie }),
     )) as { data: { conflict: boolean }; init: ResponseInit };
 
     expect(second.init.status).toBe(409);
@@ -3206,6 +3231,83 @@ describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）"
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("页面显示的档位已过期（打开时 light、确认时已不足 24 小时）：409 abandonSeverityChanged，不放弃", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    workerRouteState.clock!.advance(13 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, abandonForm("light"), { Cookie: cookie }),
+    )) as unknown as { data: Record<string, unknown>; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ abandonSeverityChanged: true });
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("开工前打开（heavy、文案不提过期）、开工后才确认：409，Job 不会在 Worker 不知情时过期", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment();
+    workerRouteState.clock!.advance(37 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, abandonForm("heavy"), { Cookie: cookie }),
+    )) as unknown as { data: Record<string, unknown>; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ abandonSeverityChanged: true });
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("grabbed");
+  });
+
+  it("缺档位字段（手工构造的请求）：409 abandonSeverityChanged，不放弃", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, abandonForm(null), { Cookie: cookie }),
+    )) as unknown as { data: Record<string, unknown>; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("预判通过后被并发放弃（命令层重读判 409）：路由回 409 { conflict: true }，不冒 500", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 路由预判读到的是 grabbed（仓库第一次读返回放弃前的快照），
+    // 读完之后另一个请求先放弃成功；这次 Core abandon 抛错，命令层
+    // 重读到 abandonedAt → 空 409。
+    const repo = workerRouteState.repo!;
+    const original = repo.getAssignment.bind(repo);
+    const spy = vi
+      .spyOn(repo, "getAssignment")
+      .mockImplementationOnce(async (id) => {
+        const snapshot = await original(id);
+        await marketplace.abandon(assignment.workerId, assignment.id);
+        return snapshot;
+      });
+
+    const result = (await action(
+      assignmentActionArgs(assignment.id, abandonForm(), { Cookie: cookie }),
+    )) as unknown as { data: Record<string, unknown>; init: ResponseInit };
+
+    expect(spy).toHaveBeenCalled();
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true });
+    spy.mockRestore();
   });
 
   it("不存在的 id：404（不冒 500）", async () => {

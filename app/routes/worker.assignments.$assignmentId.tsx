@@ -512,6 +512,21 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (!allowsIntent("abandon", assignment)) {
       return data({ conflict: true }, { status: 409 });
     }
+    // 确认框里的后果文案是页面加载时算的档位：页面开着放过 24 小时
+    // 或 Time Window 开始的边界再点确认，实际档位已经变了（最坏是开工
+    // 前看到重度、开工后确认 → Job 过期）。表单带上页面显示的档位，
+    // 这里用现在的时间重算，不一致就 409：shouldRevalidate 遇 409 重跑
+    // loader，确认框换成新档位的文案，Worker 重新确认（PR #914 审查）。
+    const job = await commands.getJob(assignment.jobId);
+    if (job === undefined) {
+      throw data(null, { status: 404 });
+    }
+    if (
+      fd.get("severity") !==
+      abandonmentSeverity(new Date(), job.timeWindow.start)
+    ) {
+      return data({ abandonSeverityChanged: true }, { status: 409 });
+    }
     try {
       await commands.abandonAssignment(params.assignmentId);
       return redirect("/worker/assignments?abandoned=1");
@@ -912,6 +927,11 @@ export default function WorkerAssignmentPage() {
           {t(lang, "worker.assignment.error.conflict")}
         </p>
       )}
+      {actionData !== undefined && "abandonSeverityChanged" in actionData && (
+        <p className="text-sm text-destructive">
+          {t(lang, "worker.assignment.abandon.severityChanged")}
+        </p>
+      )}
       {actionData !== undefined && "intentError" in actionData && (
         <p className="text-sm text-destructive">
           {t(lang, "worker.assignment.error.intent")}
@@ -1252,6 +1272,7 @@ export default function WorkerAssignmentPage() {
             onConfirm={() => {
               const formData = new FormData();
               formData.set("intent", "abandon");
+              formData.set("severity", abandonSeverity);
               submit(formData, { method: "post", action: "." });
             }}
           >

@@ -127,6 +127,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.abandon.cancel": "取消",
   "worker.assignment.abandon.severity.light": "现在放弃会轻度扣减你的 Reliability 分数。",
   "worker.assignment.abandon.severity.heavy": "现在放弃会重度扣减你的 Reliability 分数。",
+  "worker.assignment.abandon.severityChanged":
+    "打开页面后放弃的后果已经变化，请重新查看并确认。",
   "worker.assignment.abandon.severity.afterStart":
     "现在放弃会按最重一档扣减 Reliability 分数，这张工单也会过期。",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
