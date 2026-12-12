@@ -13,7 +13,11 @@ import { maskPhone } from "~/auth/otp";
 import { emptyAndLong } from "~/test/malicious-inputs";
 import { AwsSmsSender } from "./aws-sms-sender";
 import { ConsoleSmsSender } from "./console-sms-sender";
-import { closeServerSmsSender, getServerSmsSender } from "./sms-sender.server";
+import {
+  SMS_ENV_VARS,
+  closeServerSmsSender,
+  getServerSmsSender,
+} from "./sms-sender.server";
 
 // 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender
 // 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
@@ -139,6 +143,27 @@ describe("getServerSmsSender", () => {
       expect(message).not.toContain("ap-southeast-2");
     },
   );
+
+  it("生产环境 4 个 AWS_SMS_* 都只有空白时按全不配处理：抛错，信息列出 4 个变量名和「生产」", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    for (const name of SMS_ENV_VARS) {
+      vi.stubEnv(name, " \t ");
+    }
+
+    let caught: unknown;
+    try {
+      getServerSmsSender();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    for (const name of SMS_ENV_VARS) {
+      expect(message).toContain(name);
+    }
+    expect(message).toContain("生产");
+  });
 
   it("4 个值都带前后空白时用 trim 后的值构造，仍返回 AwsSmsSender", async () => {
     stubEmptySmsEnv();
