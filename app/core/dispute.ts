@@ -283,10 +283,10 @@ function parseDisputePhotos(photos: unknown): PhotoUpload[] {
       `dispute photos must not exceed ${MAX_DISPUTE_PHOTOS} photos`,
     );
   }
-  if (photos.some((photo) => !isPhotoUpload(photo))) {
+  if (!photos.every(isPhotoUpload)) {
     throw new Error("dispute photos must contain only photo payloads");
   }
-  return photos as PhotoUpload[];
+  return photos;
 }
 
 /**
