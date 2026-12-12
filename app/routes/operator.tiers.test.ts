@@ -96,6 +96,11 @@ async function catchThrown(fn: () => Promise<unknown>) {
 }
 
 /** 一份与默认规则等值的合法表单（checkbox 只在勾选时带键，value "on"）。 */
+/** 和默认规则不同的合法表单：拒绝类用例用它，真写了库 withoutTierWrite 才看得出来。 */
+function changedForm(): FormData {
+  return defaultForm({ "skilled.minCompletedJobs": "12" });
+}
+
 function defaultForm(overrides: Record<string, string> = {}): FormData {
   const form = new FormData();
   for (const rule of DEFAULT_TIER_RULES) {
@@ -298,7 +303,7 @@ describe("/operator/tiers action：权限门禁", () => {
 
     await withoutTierWrite(async () => {
       const caught = await catchThrown(() =>
-        route.action(actionArgs(defaultForm())),
+        route.action(actionArgs(changedForm())),
       );
       expect(caught).toBeInstanceOf(Response);
       const response = caught as Response;
@@ -314,7 +319,7 @@ describe("/operator/tiers action：权限门禁", () => {
 
     await withoutTierWrite(async () => {
       const caught = await catchThrown(() =>
-        route.action(actionArgs(defaultForm(), {}, { url: DATA_URL })),
+        route.action(actionArgs(changedForm(), {}, { url: DATA_URL })),
       );
       expect(caught).toBeInstanceOf(Response);
       const response = caught as Response;
@@ -347,7 +352,7 @@ describe("/operator/tiers action：权限门禁", () => {
 
     await withoutTierWrite(async () => {
       const caught = await catchThrown(() =>
-        route.action(actionArgs(defaultForm(), { Cookie: cookie }, { url })),
+        route.action(actionArgs(changedForm(), { Cookie: cookie }, { url })),
       );
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     });
@@ -362,13 +367,16 @@ describe("/operator/tiers action：权限门禁", () => {
     );
 
     await withoutTierWrite(async () => {
-      const response = (await route.action(
-        actionArgs(defaultForm(), {
-          Cookie: cookie,
-          Origin: "https://evil.example",
-        }),
-      )) as Response;
-      expect(response.status).toBe(403);
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(changedForm(), {
+            Cookie: cookie,
+            Origin: "https://evil.example",
+          }),
+        ),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      expect((caught as Response).status).toBe(403);
     });
   });
 
@@ -381,14 +389,17 @@ describe("/operator/tiers action：权限门禁", () => {
     );
 
     await withoutTierWrite(async () => {
-      const response = (await route.action(
-        actionArgs(
-          defaultForm(),
-          { Cookie: cookie, Referer: "https://evil.example/x" },
-          { noOrigin: true },
+      const caught = await catchThrown(() =>
+        route.action(
+          actionArgs(
+            changedForm(),
+            { Cookie: cookie, Referer: "https://evil.example/x" },
+            { noOrigin: true },
+          ),
         ),
-      )) as Response;
-      expect(response.status).toBe(403);
+      );
+      expect(caught).toBeInstanceOf(Response);
+      expect((caught as Response).status).toBe(403);
     });
   });
 

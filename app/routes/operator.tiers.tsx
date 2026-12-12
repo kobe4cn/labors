@@ -39,10 +39,11 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  // 先挡来源再动库（同 app/routes/operator.categories.$categoryId.tsx）。
+  // 先挡来源再动库。403 要 throw 交给 ErrorBoundary：return 裸 Response
+  // 会变成 actionData（空 body 解析成 ""），组件取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
-    return forbidden;
+    throw forbidden;
   }
   await requireOperator(request);
   const form = await readFormData(request);
@@ -89,13 +90,18 @@ export default function OperatorTiersPage() {
   const rows = [...rules].sort(
     (a, b) => TIERS.indexOf(a.tier) - TIERS.indexOf(b.tier),
   );
-  const errors = actionData?.errors ?? {};
+  // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
+  const formResult =
+    typeof actionData === "object" && actionData !== null
+      ? actionData
+      : undefined;
+  const errors = formResult?.errors ?? {};
   const errorFor = (key: TierFieldKey): string | undefined => {
     const code = errors[key];
     return code === undefined ? undefined : errorText(lang, code);
   };
   const valueFor = (tier: Tier, suffix: TierFieldSuffix): string =>
-    actionData?.values[`${tier}.${suffix}`] ??
+    formResult?.values[`${tier}.${suffix}`] ??
     ruleToInput(
       rows.find((rule) => rule.tier === tier) ?? {
         tier,
