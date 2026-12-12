@@ -150,6 +150,29 @@ export function isVariationExpired(a: Assignment, now: Date): boolean {
 }
 
 /**
+ * 最后一条 Variation 是否算作被拒（#403 拆 1/2 免责退出的前提，口径
+ * 照 acceptance.ts 的 ensureWithdrawable）：Assignment 仍是 checkedIn，
+ * 且最后一条是 rejected——或仍是 pending 但已超时（isVariationExpired
+ * 的「视为拒绝」，decided：超时还没被 advanceToNow 推进的也能退）。
+ * 没有 Variation、最后一条是 approved、pending 未超时、状态不是
+ * checkedIn 都返回 false。路由层 catch Core 的错后用它把失败映射成
+ * 409；真正的门在 Core（ensureWithdrawable 在记账之前抛错）。
+ */
+export function latestVariationCountsAsRejected(
+  a: Assignment,
+  now: Date,
+): boolean {
+  if (a.status !== "checkedIn") {
+    return false;
+  }
+  const last = a.variations[a.variations.length - 1];
+  return (
+    last?.status === "rejected" ||
+    (last?.status === "pending" && isVariationExpired(a, now))
+  );
+}
+
+/**
  * 免责退出时从 Secured Amount 付给 Worker 的 Call-out Fee（#402，
  * #18 原 AC5）：Worker 在 Time Window 内带定位 Check-in 过的，取该
  * Job 发布时 Category 快照的 callOutFee，上限为 Job 价格（不加已批准
