@@ -1,16 +1,17 @@
-// Worker 外壳渲染测试（#301 验收标准 2、#385 验收标准 1/2）：底部导航
-//「我的工单」链接到 /worker/assignments；/worker/assignments 与
-// /worker/assignments/:id 都高亮「我的工单」，/worker/jobs* 高亮「抢单」，
-// /worker/me 高亮「我的」且顶栏标题切换（其余页面是「可抢工单」）。路由表里
-// worker/assignments 与 worker/assignments/:id 是布局下的平级兄弟
-//（不是父子），高亮只能按 pathname 前缀判断。写法照
+// Worker 外壳渲染测试（#301 验收标准 2、#385 验收标准 1/2、#797 验收标准
+// 1/2）：底部导航「我的工单」链接到 /worker/assignments；/worker/assignments
+// 与 /worker/assignments/:id 都高亮「我的工单」且页头标题切到「我的工单」，
+// /worker/jobs* 高亮「抢单」、标题是 Jobs／可抢工单，/worker/me 高亮「我的」
+// 且顶栏标题切换。路由表里 worker/assignments 与 worker/assignments/:id
+// 是布局下的平级兄弟（不是父子），高亮只能按 pathname 前缀判断（判定抽成
+// worker.tsx 的 workerShellState 纯函数，一并直测）。写法照
 // app/routes/operator.render.test.tsx（createRoutesStub + hydrationData），
 // 布局挂进 stub、子路由留空壳。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import WorkerLayout from "./worker";
+import WorkerLayout, { workerShellState } from "./worker";
 import type { Lang } from "../i18n";
 
 function renderLayout(lang: Lang, initialEntry: string): string {
@@ -115,15 +116,71 @@ describe("/worker 外壳渲染：底部导航高亮（zh-CN）", () => {
 });
 
 describe("/worker 外壳渲染：底部导航（en）", () => {
-  it("四项导航：Jobs、Assignments、Me 都是链接，收入仍是禁用项", () => {
+  it("三项导航：Jobs、Assignments、Me 都是链接，收入没有页面已隐藏（#797）", () => {
     const html = renderLayout("en", "/worker/assignments");
 
     expect(html).toContain('href="/worker/jobs"');
     expect(html).toContain('href="/worker/assignments"');
-    // 「我的」接上 /worker/me 后是链接（#385）；只剩收入未实现，是禁用 span。
     expect(html).toContain('href="/worker/me"');
-    expect(html).toMatch(/<span[^>]*aria-disabled="true"[^>]*>.*?Earnings/s);
-    // 禁用项只剩一个（收入）：「我的」不再是禁用 span。
-    expect(html.match(/<span[^>]*aria-disabled="true"/g)).toHaveLength(1);
+    // 收入入口没有页面，随 #797 隐藏后底栏不再有禁用项。
+    expect(html).not.toContain("Earnings");
+    expect(html).not.toContain("aria-disabled");
+  });
+});
+
+// #797 验收标准 2：页头标题按栏目切换——assignments 显示「我的工单」，
+// jobs 仍是 Jobs／可抢工单（zh 的 Jobs 标题沿用现有「可抢工单」）。
+// stub 子路由的 Component 返回 null，整页只有外壳这一个 h1。
+describe.each([
+  ["en", "/worker/assignments", "Assignments"],
+  ["en", "/worker/assignments/a1", "Assignments"],
+  ["en", "/worker/jobs", "Jobs"],
+  ["en", "/worker/jobs/j1", "Jobs"],
+  ["zh-CN", "/worker/assignments", "我的工单"],
+  ["zh-CN", "/worker/assignments/a1", "我的工单"],
+  ["zh-CN", "/worker/jobs", "可抢工单"],
+  ["zh-CN", "/worker/jobs/j1", "可抢工单"],
+] as const)("/worker 外壳渲染：页头标题（%s %s）", (lang, path, title) => {
+  it(`外壳 h1 是「${title}」`, () => {
+    const html = renderLayout(lang, path);
+
+    expect(html).toMatch(new RegExp(`<h1[^>]*>${title}</h1>`));
+  });
+});
+
+describe("workerShellState：pathname → 当前项与标题键（#797）", () => {
+  it("/worker/me 与 /worker/credentials 归「我的」，标题是我的设置", () => {
+    expect(workerShellState("/worker/me")).toEqual({
+      activeKey: "me",
+      titleKey: "worker.me.title",
+    });
+    expect(workerShellState("/worker/credentials")).toEqual({
+      activeKey: "me",
+      titleKey: "worker.me.title",
+    });
+  });
+
+  it("/worker/assignments 前缀（列表与详情）归「我的工单」，标题用导航同款键", () => {
+    expect(workerShellState("/worker/assignments")).toEqual({
+      activeKey: "assignments",
+      titleKey: "common.nav.worker.assignments",
+    });
+    expect(workerShellState("/worker/assignments/a1")).toEqual({
+      activeKey: "assignments",
+      titleKey: "common.nav.worker.assignments",
+    });
+  });
+
+  it("其余（含 /worker/jobs、/worker/jobs/j1 与未列出的页面）归「抢单」", () => {
+    for (const pathname of [
+      "/worker/jobs",
+      "/worker/jobs/j1",
+      "/worker/notifications",
+    ]) {
+      expect(workerShellState(pathname)).toEqual({
+        activeKey: "jobs",
+        titleKey: "worker.shell.title",
+      });
+    }
   });
 });

@@ -1,17 +1,17 @@
 // Worker 区的布局路由（#235）：loader 挡住未登录与非 Worker，组件渲染
 // WorkerShell 并把页面放进 <Outlet/>。导航照 MASTER.md 第 6 节（结构同
-// app/routes/dev.ui.tsx 的 workerNav）：已实现的页面给 to（工单、我的
-// 工单，#301；我的，#385），未实现的（收入）渲染为禁用项。当前项由
-// pathname 前缀判断：/worker/assignments 与 /worker/assignments/:id 在
-// 路由表里是本布局下的平级兄弟（不是父子），高亮只能按前缀。顶栏标题
-// 按页面切换（#385）：/worker/me 与从它进入的 /worker/credentials（#761）
-// 显示设置页标题，其余显示可抢工单列表
-// 的标题；页面自己的标题仍走各自的 PageHeader。
+// app/routes/dev.ui.tsx 的 workerNav）：三项都有页面、都是链接（#797 隐藏了
+// 没有页面的收入项）。当前项与顶栏标题由 pathname 前缀判断
+//（workerShellState，#797）：/worker/assignments 与 /worker/assignments/:id
+// 在路由表里是本布局下的平级兄弟（不是父子），高亮只能按前缀；页头标题按
+// 栏目切换——assignments 显示「我的工单」，/worker/me 与从它进入的
+// /worker/credentials（#761）显示设置页标题，其余（含 jobs 列表与详情）
+// 显示可抢工单列表的标题；页面自己的标题仍走各自的 PageHeader。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/worker";
 
 import { requireRole } from "../auth/session.server";
-import { t } from "../i18n";
+import { t, type MessageKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
 import { workerNavItems } from "../ui/role-navs";
 import { WorkerShell } from "../ui/shell-worker";
@@ -22,27 +22,44 @@ export async function loader({ request }: Route.LoaderArgs) {
   return { lang };
 }
 
+/** 底栏当前项与页头标题键：布局组件和测试共用同一份判定（#797）。 */
+export type WorkerShellState = {
+  activeKey: "jobs" | "assignments" | "me";
+  titleKey: MessageKey;
+};
+
+/**
+ * pathname → 当前项与标题键：/worker/me 先判，避免被兜底的「抢单」盖掉；
+ * /worker/credentials 从「我的」页进入（#761），同样归「我的」项；
+ * /worker/assignments 前缀（列表与详情）归「我的工单」，标题与底栏共用
+ * common.nav.worker.assignments；其余（含详情页之外的 worker 区页面）都归「抢单」。
+ */
+export function workerShellState(pathname: string): WorkerShellState {
+  if (
+    pathname.startsWith("/worker/me") ||
+    pathname.startsWith("/worker/credentials")
+  ) {
+    return { activeKey: "me", titleKey: "worker.me.title" };
+  }
+  if (pathname.startsWith("/worker/assignments")) {
+    return {
+      activeKey: "assignments",
+      titleKey: "common.nav.worker.assignments",
+    };
+  }
+  return { activeKey: "jobs", titleKey: "worker.shell.title" };
+}
+
 export default function WorkerLayout() {
   const { lang } = useLoaderData<typeof loader>();
-  // 「我的工单」两页（列表 / 详情）共用 assignments 项；/worker/me 先判，
-  // 避免被兜底的「抢单」盖掉；其余（含详情页之外的 worker 区页面）都归「抢单」。
   const pathname = useLocation().pathname;
-  // /worker/credentials 从「我的」页进入（#761），同样归「我的」项。
-  const inMe =
-    pathname.startsWith("/worker/me") ||
-    pathname.startsWith("/worker/credentials");
-  let activeKey = "jobs";
-  if (inMe) {
-    activeKey = "me";
-  } else if (pathname.startsWith("/worker/assignments")) {
-    activeKey = "assignments";
-  }
+  const { activeKey, titleKey } = workerShellState(pathname);
 
   const nav = workerNavItems(lang);
 
   return (
     <WorkerShell
-      title={inMe ? t(lang, "worker.me.title") : t(lang, "worker.shell.title")}
+      title={t(lang, titleKey)}
       nav={nav}
       activeKey={activeKey}
       navLabel={t(lang, "worker.shell.navLabel")}
