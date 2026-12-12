@@ -241,6 +241,22 @@ export function lookupSuburb(
   suburb: unknown,
   city: unknown,
 ): { lat: number; lng: number } | undefined {
+  const entry = resolveSuburb(suburb, city);
+  return entry === undefined ? undefined : { lat: entry.lat, lng: entry.lng };
+}
+
+/**
+ * 查 suburb 中心点并返回 LINZ 表里的规范名（#828）：AddressFinder 返回的
+ * suburb / city 是上游的写法，Service Area 判定和展示都要用 LINZ 的
+ * 规范名。匹配规则与 lookupSuburb 相同（见上方注释）。注意 LINZ 的
+ * city 是所属城镇名（major name），不是大城市：Petone 的 city 是
+ * Lower Hutt，不是 Wellington。返回条目的副本，查不到（含空串、
+ * 非字符串）返回 undefined。
+ */
+export function resolveSuburb(
+  suburb: unknown,
+  city: unknown,
+): SuburbCentroid | undefined {
   const normalizedSuburb = normalizeSuburbName(suburb);
   const normalizedCity = normalizeSuburbName(city);
   if (normalizedSuburb === undefined || normalizedCity === undefined) {
@@ -251,8 +267,8 @@ export function lookupSuburb(
     INDEX.byCity.get(key) ??
     INDEX.byTerritorialAuthority.get(key) ??
     uniqueInRegion(normalizedSuburb, normalizedCity);
-  // 返回副本：调用方改坐标不能污染内置表。
-  return entry === undefined ? undefined : { lat: entry.lat, lng: entry.lng };
+  // 返回副本：调用方改名称或坐标不能污染内置表。
+  return entry === undefined ? undefined : { ...entry };
 }
 
 function uniqueInRegion(

@@ -1,0 +1,179 @@
+import type {
+  AddressDetails,
+  AddressLookup,
+  AddressSuggestion,
+} from "../core/ports";
+
+/**
+ * AddressFinder NZ 的 Address API 生产适配器（#828，ADR 0011）。
+ *
+ * - 认证照上游文档的 API key + secret 方式：key 放查询参数，secret
+ *   放 Authorization 请求头（值就是 secret 本身，不加前缀）。secret
+ *   不进 URL，代理 / 网关的访问日志记不到它（#938 验收）。key 仍在
+ *   URL 里，所以任何报错都不能带 URL：适配器不抛错，上游超时
+ *   （AbortError / TimeoutError）、网络错误、非 2xx、返回 JSON 结构
+ *   不对一律 { ok: false }，发布页退回手动输入（#441 人的决定）。
+ * - Key / Secret 放在工厂函数的闭包里：实例没有对应属性，
+ *   util.inspect、JSON.stringify 和测试断言的 diff 都打印不出值。
+ * - 地址是隐私数据（PROJECT.md 红线）：不打日志，query 和返回内容
+ *   都不输出。
+ * - 构造时不读 env，密钥由调用方传入（接线在 address-lookup.server.ts，
+ *   先例：app/payments/stripe-gateway.server.ts 的 createStripeGateway）。
+ * - 不在进程内缓存候选、不限流：Web 服务多实例部署，跨请求状态
+ *   不能放在进程里。
+ */
+
+const AUTOCOMPLETE_URL =
+  "https://api.addressfinder.nz/api/nz/address/autocomplete";
+const METADATA_URL =
+  "https://api.addressfinder.nz/api/nz/address/metadata";
+
+const DEFAULT_TIMEOUT_MS = 3000;
+
+export interface AddressFinderOptions {
+  key: string;
+  secret: string;
+  /** 注入的 fetch（测试用），默认全局 fetch。只用到「URL 字符串 + init」。 */
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
+  /** 请求超时，默认 3000：联想是打字时的辅助，慢了不如没有。 */
+  timeoutMs?: number;
+}
+
+export function createAddressFinderLookup(
+  options: AddressFinderOptions,
+): AddressLookup {
+  const key = options.key;
+  const secret = options.secret;
+  // 包一层箭头函数：全局 fetch 解绑了 this 再调用，某些运行时会拒绝。
+  const fetchImpl =
+    options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  // 请求上游并解析 JSON：失败（含上游错误体）不读、不带出，统一 undefined。
+  async function callUpstream(
+    endpoint: string,
+    params: Record<string, string>,
+  ): Promise<unknown> {
+    const search = new URLSearchParams({
+      ...params,
+      format: "json",
+      key,
+    });
+    try {
+      const response = await fetchImpl(`${endpoint}?${search}`, {
+        headers: { Authorization: secret },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        // 错误体可能回显请求内容（含查询参数里的 key），不读它。
+        await response.body?.cancel();
+        return undefined;
+      }
+      return await response.json();
+    } catch {
+      // 超时（AbortError / TimeoutError）和网络错误的 message 可能带
+      // 整个 URL（Key 在查询参数里），原错误不带出。
+      return undefined;
+    }
+  }
+
+  return {
+    async suggest(query: string) {
+      if (query.trim().length === 0) {
+        // 空白查询不打上游：不为空输入花配额，也不把垃圾发出去。
+        return { ok: true as const, suggestions: [] };
+      }
+      const suggestions = completionsOf(
+        await callUpstream(AUTOCOMPLETE_URL, { q: query }),
+      );
+      return suggestions === undefined
+        ? { ok: false as const }
+        : { ok: true as const, suggestions };
+    },
+
+    async details(id: string) {
+      const pxid = id.trim();
+      if (pxid.length === 0) {
+        return { ok: false as const };
+      }
+      const address = addressDetailsOf(
+        await callUpstream(METADATA_URL, { pxid }),
+      );
+      return address === undefined
+        ? { ok: false as const }
+        : { ok: true as const, address };
+    },
+  };
+}
+
+/**
+ * 从 autocomplete 响应体取候选：[{ a, pxid }] → [{ id, label }]。
+ * 形状不对（含任一条目缺字段或字段类型不对）整体放弃，返回 undefined。
+ */
+function completionsOf(body: unknown): AddressSuggestion[] | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const completions = (body as { completions?: unknown }).completions;
+  if (!Array.isArray(completions)) return undefined;
+  const suggestions: AddressSuggestion[] = [];
+  for (const completion of completions) {
+    if (typeof completion !== "object" || completion === null) {
+      return undefined;
+    }
+    const label = (completion as { a?: unknown }).a;
+    const id = (completion as { pxid?: unknown }).pxid;
+    if (typeof label !== "string" || label.length === 0) return undefined;
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    suggestions.push({ id, label });
+  }
+  return suggestions;
+}
+
+/**
+ * 从 metadata 响应体取地址详情。上游没有单独的街道字段，街道部分从完整
+ * 地址 a 推出：按逗号切开、逐段 trim，从末尾剥掉不属于街道的段——
+ * 先去掉最后一段（城市或城镇加邮编，如「Auckland 1024」「Kaeo 0496」），
+ * 再看此时的最后一段：等于响应里的 suburb（不区分大小写）或是乡村投递段
+ * （「RD 1」）也去掉。剩下的段用「, 」拼回，单元号得以保留（「Flat 2,
+ * 10 Smith Street, Mount Eden, Auckland 1024」→「Flat 2, 10 Smith
+ * Street」）。分不出街道（a 缺失、不是字符串、剥完是空串）返回
+ * undefined。suburb / city / postcode 缺失按空串（乡村地址常见），映射
+ * LINZ 规范名时自然查不到。
+ */
+function addressDetailsOf(body: unknown): AddressDetails | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const fullAddress = (body as { a?: unknown }).a;
+  if (typeof fullAddress !== "string") return undefined;
+  const suburb = stringFieldOrEmpty(body, "suburb");
+  const street = streetPartOf(fullAddress, suburb);
+  if (street === undefined) return undefined;
+  return {
+    street,
+    suburb,
+    city: stringFieldOrEmpty(body, "city"),
+    postcode: stringFieldOrEmpty(body, "postcode"),
+  };
+}
+
+const RURAL_DELIVERY_SEGMENT = /^RD \d+$/i;
+
+/** 完整地址剥掉末尾的城市段、suburb 段 / 乡村投递段后剩下的街道部分。 */
+function streetPartOf(fullAddress: string, suburb: string): string | undefined {
+  const segments = fullAddress.split(",").map((segment) => segment.trim());
+  segments.pop();
+  const last = segments.at(-1);
+  if (
+    last !== undefined &&
+    ((suburb.length > 0 && last.toLowerCase() === suburb.trim().toLowerCase()) ||
+      RURAL_DELIVERY_SEGMENT.test(last))
+  ) {
+    segments.pop();
+  }
+  const street = segments.join(", ");
+  return street.length === 0 ? undefined : street;
+}
+
+/** 读一个可选的字符串字段：缺失或类型不对按空串。 */
+function stringFieldOrEmpty(body: object, field: string): string {
+  const value = (body as Record<string, unknown>)[field];
+  return typeof value === "string" ? value : "";
+}
