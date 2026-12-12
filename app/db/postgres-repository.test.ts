@@ -59,6 +59,7 @@ import {
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
 import { RECOVERY_STALE_MS, recoveryStaleRule } from "../core/recovery";
 import { runMigrations } from "./migrate";
+import { checkDatabase } from "../scheduler.server";
 import {
   closeServerRepository,
   createServerPool,
@@ -3538,4 +3539,49 @@ describePg("Payout 路由门禁：权限列空值 / 脏值按最小权限 403", 
       }
     },
   );
+});
+
+describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
+  /** 把 log 的调用拼成一段文本，供「不含连接串和密码」断言用。 */
+  function loggedText(log: ReturnType<typeof vi.fn>): string {
+    return log.mock.calls.map((call) => call.map(String).join(" ")).join("\n");
+  }
+
+  it("连接成功：返回 true，不记日志", async () => {
+    const pool = createServerPool(pgTestUrl()!);
+    try {
+      const log = vi.fn();
+      await expect(checkDatabase(pool, log)).resolves.toBe(true);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("密码错误：返回 false，日志不含连接串和密码", async () => {
+    const url = pgTestUrl()!;
+    const wrong = new URL(url);
+    // 发出去的错误密码取一个不会和用户名、库名撞上的值：断言它不进日志。
+    const sentPassword = "wrong-pw-788-7f3a";
+    wrong.password = sentPassword;
+    const pool = createServerPool(wrong.toString());
+    const log = vi.fn();
+    try {
+      await expect(checkDatabase(pool, log)).resolves.toBe(false);
+      const logged = loggedText(log);
+      expect(logged).toContain("连库检查失败");
+      // pg 认证失败的 message 带用户名、不带密码，但这里只断言日志：
+      // 不能出现整条连接串，也不能单独漏出真密码。
+      expect(logged).not.toContain(url);
+      expect(logged).not.toContain(sentPassword);
+      // 真密码也不能漏；但 pg 认证失败的 message 本来就带用户名，真密码和
+      // 用户名相同（CI 的 labors:labors）时这条断言分不清，跳过。
+      const real = new URL(url);
+      if (real.password && real.password !== real.username) {
+        expect(logged).not.toContain(real.password);
+      }
+    } finally {
+      await pool.end();
+    }
+  });
 });
