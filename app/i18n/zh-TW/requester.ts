@@ -22,6 +22,10 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   "requester.postJob.section.content": "工單內容",
   "requester.postJob.section.schedule": "時間與地點",
   "requester.postJob.section.price": "價格",
+  // 送貨欄位（#598）：Category 選 delivery（送貨 / 取貨）時出現；取貨
+  // 地址是現有地址四欄位（#12 的決定 2），送達地址另起一組。
+  "requester.postJob.section.pickupAddress": "取貨地址",
+  "requester.postJob.section.dropoffAddress": "送達地址",
   "requester.postJob.field.title": "工單標題",
   "requester.postJob.field.description": "工單描述",
   "requester.postJob.field.price": "工單價格",
@@ -37,6 +41,14 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.addressSuburb": "城區",
   "requester.postJob.field.addressCity": "城市",
   "requester.postJob.field.addressPostcode": "郵遞區號",
+  // 送貨欄位（#598）：Pickup Reference 的譯名沿用 zh-CN 的繁體。
+  "requester.postJob.field.dropoffStreet": "送達街道地址",
+  "requester.postJob.field.dropoffSuburb": "送達城區",
+  "requester.postJob.field.dropoffCity": "送達城市",
+  "requester.postJob.field.dropoffPostcode": "送達郵遞區號",
+  "requester.postJob.field.pickupReference": "取貨單號",
+  "requester.postJob.field.cargoSize": "貨物尺寸",
+  "requester.postJob.field.cargoWeightKg": "重量（kg）",
   "requester.postJob.submit": "確認並付款",
   "requester.postJob.testPayment.title": "測試付款",
   "requester.postJob.testPayment.body": "測試付款，不會真實扣款。",
@@ -64,6 +76,10 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   // Core 拒絕發佈的 Equipment 錯誤（#381）；不回顯使用者輸入。
   "requester.postJob.error.equipmentInvalid":
     "請從清單裡選擇所需設備（轎車、Ute、廂式貨車或拖車）。",
+  // 送貨欄位的兩個錯誤碼（#474/#597）；取貨單號與送達地址是隱私資料，
+  // 文案不回顯輸入值。
+  "requester.postJob.error.deliveryFieldMissing": "請填寫這一項。",
+  "requester.postJob.error.deliveryFieldInvalid": "請輸入有效的內容。",
   // Price Guide 區間與偏低提示（#395）：金額與百分比在程式碼裡接在前後半句之間。
   "requester.postJob.priceGuide.rangePrefix": "建議價格區間：",
   "requester.postJob.priceGuide.belowPrefix": "這個價格比建議區間下限低 ",

@@ -22,12 +22,14 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { ACCEPTANCE_WINDOW_MS } from "../core/acceptance";
 import { serviceFeeFor } from "../core/category";
+import { MAX_CARGO_SIZE_LENGTH } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import { MAX_ADDRESS_FIELD_LENGTH } from "../core/job-address";
 import {
   isPublishJobRejectedError,
   type PublishJobRejectedCode,
 } from "../core/marketplace";
+import type { PublishJobRejectedField } from "../core/marketplace/jobs";
 import {
   getServerMarketplace,
   isPaymentGatewayAvailable,
@@ -42,11 +44,13 @@ import { formatNzd } from "../i18n/money";
 import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
+  DELIVERY_FIELDS,
   PUBLISH_FIELDS,
   parsePrice,
   parsePublishForm,
   readPublishFormValues,
   readRequiredEquipment,
+  type DeliveryField,
   type PublishErrorCode,
   type PublishErrorField,
   type PublishField,
@@ -165,19 +169,23 @@ export async function action({ request }: Route.ActionArgs) {
       // 所需 Equipment（#383）：表单层已过白名单与判重；空数组时 Core
       // 会在 Job 上省略这个键。
       requiredEquipment: parsed.input.requiredEquipment,
+      // 送货字段（#598）：表单层已校验过（#597 与 Core 同一组常量，且更
+      // 严），只有 delivery 类才有这个键，Core 扣款前再 normalize 一遍。
+      delivery: parsed.input.delivery,
     });
     return redirect(`/requester/jobs/${job.id}`);
   } catch (error) {
     // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
-    // 已停用 / 格式非法）或 requiredEquipment 非法（#381）拒绝发布：
-    // 错误落到对应字段、输入原样保留。规则只在 Core 一处（都在扣款前），
-    // 这里只做映射；其他错误照常抛。判定用 isPublishJobRejectedError
-    // （见该函数注释：测试的模块重置会让 instanceof 失效，按 name 兜底）。
+    // 已停用 / 格式非法）、requiredEquipment 非法（#381）或送货字段
+    // 不合规（#474）拒绝发布：错误落到对应字段、输入原样保留。规则只在
+    // Core 一处（都在扣款前），这里只做映射；其他错误照常抛。判定用
+    // isPublishJobRejectedError（见该函数注释：测试的模块重置会让
+    // instanceof 失效，按 name 兜底）。
     if (!isPublishJobRejectedError(error)) {
       throw error;
     }
     const errors: Partial<Record<PublishErrorField, PublishJobRejectedCode>> = {
-      [error.field]: error.code,
+      [coreFieldToFormField(error.field)]: error.code,
     };
     // 回填值与 parsePublishForm 共用同一份取值逻辑（PR #262 评审后续项）。
     return data(
@@ -200,6 +208,26 @@ export function meta({ loaderData }: Route.MetaArgs) {
 function nzTomorrow(now: Date): string {
   const [year, month, day] = localDayKey(now).split("-").map(Number);
   return new Date(Date.UTC(year, month - 1, day + 1)).toISOString().slice(0, 10);
+}
+
+/**
+ * Core 拒绝的 field 映射到表单字段键（#598）：Core 把取货 / 送达地址整组
+ * 各报成一个键（address / dropoffAddress，#474），表单是四列一组——错误
+ * 落到地址第一列旁；其余字段名两边一致（start / end / categoryId /
+ * requiredEquipment / 送货三字段）。Core 的 field 联合不是
+ * PublishErrorField 的子集，映射后才能放进 400 的 errors。
+ */
+function coreFieldToFormField(
+  field: PublishJobRejectedField,
+): PublishErrorField {
+  switch (field) {
+    case "address":
+      return "addressStreet";
+    case "dropoffAddress":
+      return "dropoffStreet";
+    default:
+      return field;
+  }
 }
 
 export default function RequesterNewJobPage() {
