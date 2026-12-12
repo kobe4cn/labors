@@ -67,8 +67,18 @@ export interface WarrantyClaim {
 /** 待持久化的 Claim，id 由存储分配。 */
 export type NewWarrantyClaim = Omit<WarrantyClaim, "id">;
 
-/** 返修单状态（#458）：指派（assigned）→ 提交（submitted）→ 完成（completed）。 */
-export type WarrantyRepairStatus = "assigned" | "submitted" | "completed";
+/**
+ * 返修单状态（#458）：指派（assigned）→ 提交（submitted）→ 完成
+ * （completed）；assigned 的另两个出口（#758，#460 决定 Q1 = A）：满
+ * 5 个工作日未提交超时（timedOut）或被财务 Operator 取消（cancelled），
+ * 两种都释放返修费额度、Claim 退回指派前状态。
+ */
+export type WarrantyRepairStatus =
+  | "assigned"
+  | "submitted"
+  | "completed"
+  | "timedOut"
+  | "cancelled";
 
 /**
  * 返修单（#458，#332 决定 4A）：财务 Operator 对 refused / timedOut 的
@@ -88,6 +98,8 @@ export interface WarrantyRepair {
   assignedAt: Date;
   submittedAt?: Date;
   completedAt?: Date;
+  /** 超时 / 取消（#758）的时刻；进行中与 completed 的返修单没有。 */
+  endedAt?: Date;
 }
 
 /** 待持久化的返修单，id 由存储分配。 */
@@ -99,6 +111,8 @@ export type NewWarrantyRepair = Omit<WarrantyRepair, "id">;
  * open → refused；open / accepted → timedOut；refused / timedOut →
  * guaranteed（#331，Operator 赔付，不改时间戳）；refused / timedOut →
  * reassigned（#458，财务 Operator 另派 Worker 返修，不改时间戳）；
+ * reassigned → refused / timedOut（#758，另派的返修单超时或被财务取消，
+ * Claim 退回指派前状态，按 closedAt 推导退回哪个、不改任何时间戳）；
  * guaranteed → recoveryEscalated（#333，Recovery 满 90 天未扣回交
  * Operator 处理，不改时间戳，核销 / 催收在 #162）），前置条件只比状态值
  * 就足以防并发覆盖，不需要像 Assignment 那样再比辅助计数（#102）。
@@ -166,7 +180,11 @@ export interface WarrantyClaimStore {
     repair: NewWarrantyRepair,
     cap: GuaranteeCap,
   ): Promise<WarrantyClaim | undefined>;
-  /** 该 Claim 的返修单（按指派顺序第一张）；没有时 undefined。 */
+  /**
+   * 该 Claim 最新的一张返修单（#758 起按指派顺序取最后一张：超时 / 取消
+   * 释放额度后可以再派，submitAssignedRepair 与 confirm 必须读到新单，
+   * 不能读到已超时的旧单）；没有时 undefined。
+   */
   getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined>;
   /**
    * 条件流转返修单（#459）：只有该 id 的返修单当前 status 是 assigned
@@ -190,6 +208,24 @@ export interface WarrantyClaimStore {
     claimUpdate: WarrantyClaimUpdate & { closedAt: Date },
     entries: readonly NewLedgerEntry[],
   ): Promise<WarrantyClaim | undefined>;
+  /**
+   * 释放进行中的返修单（#758，#460 决定 Q1 = A）：一次原子写入——返修单
+   * `assigned → to`（写 endedAt），Claim `reassigned → 退回指派前的状态`
+   *（closedAt 有值说明指派前是 timedOut、退回 timedOut；为空退回
+   * refused），其余字段（含 closedAt）一律不动。任一前置不满足（返修单
+   * 不在 assigned、Claim 不在 reassigned、id 不存在）返回 undefined，
+   * 什么都不写。不记账：返修费只在占用里消失（不进
+   * ACTIVE_WARRANTY_REPAIR_STATUSES），不产生退款或追偿。
+   */
+  releaseRepair(
+    repairId: string,
+    to: "timedOut" | "cancelled",
+    at: Date,
+  ): Promise<WarrantyRepair | undefined>;
+  /** 按状态列出返修单，按指派顺序返回（超时规则用）。 */
+  listRepairsByStatuses(
+    statuses: readonly WarrantyRepairStatus[],
+  ): Promise<WarrantyRepair[]>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /** 按状态列出 Claim，按插入顺序返回。 */
@@ -381,7 +417,11 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
   }
 
   async getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined> {
-    const found = this.repairs.find((repair) => repair.claimId === claimId);
+    // 最新的一张 = 数组末尾匹配的那张（push 顺序即指派顺序，#758 再派后
+    // 旧单已超时 / 取消，读写都必须落到新单上）。
+    const found = this.repairs
+      .filter((repair) => repair.claimId === claimId)
+      .at(-1);
     return found === undefined ? undefined : copyRepair(found);
   }
 
@@ -416,8 +456,13 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     if (found === undefined || found.status !== "reassigned") {
       return undefined;
     }
-    const repair = this.repairs.find((candidate) => candidate.claimId === claimId);
-    if (repair === undefined || repair.status !== "submitted") {
+    // submitted 的返修单至多一张（partial unique index 的内存对应），
+    // #758 再派后跳过已超时 / 取消的旧单直接找它。
+    const repair = this.repairs.find(
+      (candidate) =>
+        candidate.claimId === claimId && candidate.status === "submitted",
+    );
+    if (repair === undefined) {
       return undefined;
     }
     const previousClaim = {
@@ -445,6 +490,37 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       throw error;
     }
     return copyClaim(found);
+  }
+
+  async releaseRepair(
+    repairId: string,
+    to: "timedOut" | "cancelled",
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    // 检查与写入之间不能有 await（同 completeRepair）：返回修单、改 Claim
+    // 是一次原子写入，纯内存不会失败，也不需要回滚路径。
+    const repair = this.repairs.find((candidate) => candidate.id === repairId);
+    if (repair === undefined || repair.status !== "assigned") {
+      return undefined;
+    }
+    const claim = this.claims.find((candidate) => candidate.id === repair.claimId);
+    if (claim === undefined || claim.status !== "reassigned") {
+      return undefined;
+    }
+    repair.status = to;
+    repair.endedAt = new Date(at);
+    // 退回状态由 closedAt 推导（decided）：refused 不写 closedAt，退回后
+    // 仍不写；timedOut 保留原来的超时时刻，不覆盖。
+    claim.status = claim.closedAt === undefined ? "refused" : "timedOut";
+    return copyRepair(repair);
+  }
+
+  async listRepairsByStatuses(
+    statuses: readonly WarrantyRepairStatus[],
+  ): Promise<WarrantyRepair[]> {
+    return this.repairs
+      .filter((repair) => statuses.includes(repair.status))
+      .map(copyRepair);
   }
 
   async findOpenByAssignment(
@@ -488,6 +564,7 @@ function copyRepair(repair: WarrantyRepair): WarrantyRepair {
     ...(repair.completedAt === undefined
       ? {}
       : { completedAt: new Date(repair.completedAt) }),
+    ...(repair.endedAt === undefined ? {} : { endedAt: new Date(repair.endedAt) }),
   };
 }
 
@@ -772,6 +849,14 @@ export interface WarrantyClaims {
     workerId: string,
     fee: unknown,
   ): Promise<WarrantyClaim>;
+  /**
+   * 财务 Operator（ADR 0006）取消还没提交的另派返修单（#758，#460 决定
+   * Q1 = A）：返修单 assigned → cancelled（写 endedAt）、Claim 退回指派
+   * 前的 refused / timedOut（按 closedAt 推导），不记账、不退款。只有
+   * `assigned` 能取消——`submitted` 的返修单已干完活等 Requester 确认，
+   * 取消会牵扯给新 Worker 付钱，不在范围。返回取消后的返修单。
+   */
+  cancelRepair(operatorId: string, claimId: string): Promise<WarrantyRepair>;
   /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
   listPending(): Promise<WarrantyClaim[]>;
 }
@@ -1109,6 +1194,41 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       return next;
     },
 
+    async cancelRepair(operatorId, claimId) {
+      // 与 assignRepair 同一套读法：Operator 不是当事人，只按 id 读，
+      // 不存在时同样用 AccessError 拒（不向调用方暴露 id 是否存在）。
+      // operatorId 只用于留痕（操作者身份由 commands 层的会话保证）。
+      void operatorId;
+      const claim = await store.get(claimId);
+      if (claim === undefined) {
+        throw new WarrantyClaimAccessError("claim", claimId);
+      }
+      if (claim.status !== "reassigned") {
+        throw new WarrantyClaimStateError(claimId, `in status ${claim.status}`);
+      }
+      const repair = await store.getRepairByClaim(claimId);
+      if (repair === undefined || repair.status !== "assigned") {
+        throw new WarrantyClaimStateError(
+          claimId,
+          repair === undefined
+            ? "has no repair assigned"
+            : `repair in status ${repair.status}`,
+        );
+      }
+      const released = await store.releaseRepair(
+        repair.id,
+        "cancelled",
+        clock.now(),
+      );
+      if (released === undefined) {
+        throw new WarrantyClaimStateError(
+          claimId,
+          "repair no longer assigned (concurrently released)",
+        );
+      }
+      return released;
+    },
+
     listPending() {
       return store.listByStatuses(["refused", "timedOut"]);
     },
@@ -1199,6 +1319,41 @@ export function warrantyClaimTimeoutRule(deps: {
         const errorName = error instanceof Error ? error.name : typeof error;
         console.error(
           `warranty claim timeout failed for claim ${claim.id}: ${errorName}`,
+        );
+      }
+    }
+  };
+}
+
+/**
+ * 另派返修单的 5 个工作日超时规则（#758，#460 决定 Q1 = A）：返修单从
+ * 指派起满 5 个工作日仍是 assigned（新 Worker 没提交返修）时标为
+ * timedOut，Claim 在同一次写入里退回指派前的 refused / timedOut，返修费
+ * 额度随之释放。submitted 的不超时（等的是 Requester 确认）。同样注入
+ * createMarketplace 的 dueRules、在 advanceToNow 的 exclusive("advance")
+ * 锁里执行——规则内部不能再调 repo.exclusive，否则死锁。每张返修单单独
+ * try/catch（同上）；日志只写返修单 id 与错误类型。
+ */
+export function warrantyRepairTimeoutRule(deps: {
+  store: WarrantyClaimStore;
+}): (now: Date) => Promise<void> {
+  return async (now: Date) => {
+    const repairs = await deps.store.listRepairsByStatuses(["assigned"]);
+    for (const repair of repairs) {
+      try {
+        const dueAt = addWorkingDays(
+          repair.assignedAt,
+          WARRANTY_CLAIM_WORKING_DAYS,
+        );
+        if (now.getTime() >= dueAt.getTime()) {
+          // 前置条件（返修单仍 assigned、Claim 仍 reassigned）在
+          // releaseRepair 的原子写入里重判，防并发推进。
+          await deps.store.releaseRepair(repair.id, "timedOut", now);
+        }
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(
+          `warranty repair timeout failed for repair ${repair.id}: ${errorName}`,
         );
       }
     }

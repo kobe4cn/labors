@@ -42,7 +42,9 @@ vi.mock("../db/postgres-warranty-claim-store", async () => {
   return {
     PostgresWarrantyClaimStore: class extends InMemoryWarrantyClaimStore {
       constructor() {
-        super();
+        // #758：接线用例经 assignRepair 造进行中的返修单，cap 检查要读
+        // 账本（AtomicLedger），把共享的 Repository 传进去。
+        super(state.repo);
         state.stores.push(this);
       }
     },
@@ -316,6 +318,54 @@ describe("Warranty Claim 的服务端组装（#356）", () => {
     expect((await store.get(aged.id))?.status).toBe("timedOut");
     // 门面与 dueRule 共享同一个 store 单例：timedOut 的 Claim 进了
     // claims 的待处理列表（留给 #331 / #332 的 Operator 处理）。
+    expect(await claims.listPending()).toHaveLength(1);
+  });
+
+  it("生产的 dueRules 注入了返修单超时规则（#758）：advanceToNow 把满 5 个工作日的 assigned 返修单标成 timedOut、Claim 退回 refused", async () => {
+    const { getServerMarketplace, getServerWarrantyClaims } = await import(
+      "./marketplace.server"
+    );
+    const marketplace = getServerMarketplace();
+    const claims = getServerWarrantyClaims();
+
+    // 直接往 store 放一张 refused 的 Claim，再经 assignRepair 落一张
+    // 14 天前（≥ 5 个工作日）指派的返修单：只验证 dueRules 接线，
+    // 不经过 raise / assignRepair 命令的校验。
+    const store = state.stores.at(-1);
+    if (store === undefined) {
+      throw new Error("组装后应已创建 WarrantyClaimStore 单例");
+    }
+    const claim = await store.insert({
+      assignmentId: "assignment-1",
+      jobId: "job-1",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Tap is leaking.", lang: "en" },
+      status: "refused",
+      raisedAt: new Date(Date.now() - 15 * 24 * 3600_000),
+      respondedAt: new Date(Date.now() - 15 * 24 * 3600_000),
+    });
+    await store.assignRepair(
+      claim.id,
+      ["refused", "timedOut"],
+      { status: "reassigned" },
+      {
+        claimId: claim.id,
+        jobId: "job-1",
+        workerId: "worker-2",
+        fee: 8_000,
+        status: "assigned",
+        assignedBy: "operator-1",
+        assignedAt: new Date(Date.now() - 14 * 24 * 3600_000),
+      },
+      { jobId: "job-1", limit: 100_000 },
+    );
+
+    await marketplace.advanceToNow();
+
+    expect((await store.getRepairByClaim(claim.id))?.status).toBe("timedOut");
+    // Claim 退回指派前的 refused，重新进待处理列表由财务再选
+    expect((await store.get(claim.id))?.status).toBe("refused");
     expect(await claims.listPending()).toHaveLength(1);
   });
 

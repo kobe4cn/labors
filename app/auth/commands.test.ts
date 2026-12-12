@@ -444,6 +444,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.assignWarrantyRepair("claim-1", "worker-2", "80.00"),
   },
   {
+    command: "cancelWarrantyRepair",
+    roles: ["requester", "worker"],
+    call: (c) => c.cancelWarrantyRepair("claim-1"),
+  },
+  {
     command: "submitDisputeVerdict",
     roles: ["requester", "worker"],
     call: (c) => c.submitDisputeVerdict("assignment-1", { kind: "payWorker" }),
@@ -1313,7 +1318,7 @@ describe("命令门面的角色收口", () => {
     await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
   });
 
-  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
+  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
     const { marketplace, warrantyClaims } = setup();
     // USERS.operator 没设 operatorPermission：两种普通运营只差有没有键。
     // 门面带全第四个参数：403 只能来自财务检查，不是「未接 WarrantyClaims」。
@@ -1345,6 +1350,9 @@ describe("命令门面的角色收口", () => {
       );
       await expectForbidden("Operator 调 assignWarrantyRepair", () =>
         commands.assignWarrantyRepair("claim-1", "worker-2", "80.00"),
+      );
+      await expectForbidden("Operator 调 cancelWarrantyRepair", () =>
+        commands.cancelWarrantyRepair("claim-1"),
       );
       // advanceToNow 不分权限：去掉财务判断时这行不能跟着变 403。
       await expect(commands.advanceToNow()).resolves.toBeUndefined();
@@ -2301,6 +2309,56 @@ describe("Warranty Claim 命令（#356）", () => {
       assignedAt: NOW,
     });
     // 指派只占用 Guarantee 累计额度、不记账（#332 决定 4A）
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
+  it("财务 Operator 取消 assigned 的另派返修单（#758）：返修单变 cancelled、Claim 退回 refused 且不记账，退回待处理", async () => {
+    const { repo, marketplace, warrantyStore, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const financeOperator = commandsFor(
+      { ...USERS.operator, id: "operator-1", operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const assignment = await acceptOne(marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000099",
+      role: "worker",
+    });
+    await financeOperator.assignWarrantyRepair(raised.id, "worker-2", "80.00");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const cancelled = await financeOperator.cancelWarrantyRepair(raised.id);
+
+    expect(cancelled).toMatchObject({
+      claimId: raised.id,
+      status: "cancelled",
+      endedAt: NOW,
+    });
+    expect(await warrantyStore.getRepairByClaim(raised.id)).toEqual(cancelled);
+    // 指派前是 refused：退回 refused，重新进 listPending 由财务再选
+    const claim = await warrantyStore.get(raised.id);
+    expect(claim?.status).toBe("refused");
+    expect(claim?.closedAt).toBeUndefined();
+    // 取消不退款、不追偿、不记账（#460 决定 Q1 = A）
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
