@@ -1,3 +1,4 @@
+import { MAX_PHOTOS } from "./photo-limits";
 import type { Assignment, Rejection } from "./ports";
 
 /**
@@ -109,9 +110,15 @@ export function validateRejection(input: unknown): void {
   if (!Array.isArray(photos) || photos.length < 1) {
     throw new Error("rejection photos must be a non-empty array");
   }
+  // 张数上限（#138）：恶意输入一次传上万张会全部真实上传、占用存储。
+  // 上限取值与完工证据、表单层共用同一份 MAX_PHOTOS。
+  if (photos.length > MAX_PHOTOS) {
+    throw new Error(
+      `rejection photos must not exceed ${MAX_PHOTOS} photos`,
+    );
+  }
   // 元素必须是照片载荷（Uint8Array | string）：夹着别的类型会让 photos.put
-  // 中途失败，前几张已经上传、留下没有 Assignment 引用的孤儿照片。张数
-  // 上限等接路由 / 页面的票再定（PR review 的非阻断建议）。
+  // 中途失败，前几张已经上传、留下没有 Assignment 引用的孤儿照片。
   if (
     photos.some(
       (photo) => !(photo instanceof Uint8Array || typeof photo === "string"),

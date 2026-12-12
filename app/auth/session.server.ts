@@ -167,15 +167,46 @@ export function safeRedirectTo(value: unknown): string {
 }
 
 /**
+ * 从请求 URL 还原用户可见的页面地址（#270）：single fetch 的 `.data` 请求
+ * 要剥掉单次请求的痕迹，登录后才能回到页面而不是 turbo-stream 原始数据。
+ * pathname 的剥法照搬 React Router 内部的 getNormalizedPath（未公开导出，
+ * 不能 import）：以 `/_.data` 结尾删掉 `_.data`（`/_.data`→`/`、
+ * `/foo/_.data`→`/foo/`，根路径的 data 请求是 `/_.data`，只删 `.data`
+ * 会剩 `/_`），否则只删末尾的 `.data`（路径中间的不动）。查询串删掉
+ * `_routes` 和无值的 `index`（POST 到 index 路由时框架加的 `?index`；
+ * `index=x` 是用户可见参数，保留），空时不留 `?`。
+ * 只负责剥后缀，不做安全校验：结果由调用方 encodeURIComponent 进
+ * redirectTo，登录页仍过 safeRedirectTo 把关（不改它的语义）。
+ */
+export function pageLocationFor(url: URL): string {
+  let pathname = url.pathname;
+  if (pathname.endsWith("/_.data")) {
+    pathname = pathname.replace(/_\.data$/, "");
+  } else {
+    pathname = pathname.replace(/\.data$/, "");
+  }
+  const searchParams = new URLSearchParams(url.search);
+  searchParams.delete("_routes");
+  const indexValues = searchParams.getAll("index").filter(Boolean);
+  searchParams.delete("index");
+  for (const value of indexValues) {
+    searchParams.append("index", value);
+  }
+  const search = searchParams.toString();
+  return search ? `${pathname}?${search}` : pathname;
+}
+
+/**
  * 受保护路由的入口（#75）：未登录时 302 到
- * `/login?redirectTo=<原路径含查询串>`，登录后回到原页面。
+ * `/login?redirectTo=<页面路径含查询串>`（`.data` 请求先经 pageLocationFor
+ * 还原成页面地址，#270），登录后回到原页面。
  */
 export async function requireUser(request: Request): Promise<User> {
   const user = await getCurrentUser(request);
   if (!user) {
     const url = new URL(request.url);
     throw redirect(
-      `/login?redirectTo=${encodeURIComponent(url.pathname + url.search)}`,
+      `/login?redirectTo=${encodeURIComponent(pageLocationFor(url))}`,
     );
   }
   return user;
