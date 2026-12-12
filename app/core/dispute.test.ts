@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import {
@@ -624,6 +624,30 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     assertDefined(stored);
     expect(stored.status).toBe("rejected");
     expect(stored.disputedAt).toEqual(disputed.disputedAt);
+  });
+
+  it("Rework 留痕后转移 Assignment 失败（并发下已被推进）：抛 DisputeStateError，留痕保留、Assignment 与账本不动（#659 已知缺口）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+    // 模拟门面读到 disputed 之后、条件转移之前，Assignment 已被别的写入推进
+    const spy = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
+
+    await expect(
+      disputes.orderRework("operator-1", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+
+    // 已知缺口：留痕已先落下（不同事务），Assignment 仍停在 disputed
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedBy).toBe("operator-1");
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
   it("Assignment 不是 disputed（rejected）时下 Rework：抛 DisputeStateError，不留记录、不动账（#548）", async () => {
