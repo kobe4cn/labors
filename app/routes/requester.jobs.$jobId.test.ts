@@ -1253,6 +1253,51 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     },
   );
 
+  it("满 2 小时未回应、推进还没跑到时批准：409（视为已拒绝），不扣款、不记账（#529）", async () => {
+    // 路由按 new Date() 判断是否超时（生产时钟同源）：系统时间与 fake
+    // clock 同步拨动，登录也在同一时间线上。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2027-01-10T08:00:00Z"));
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      workerRouteState.clock!.set(new Date("2027-01-10T08:00:00Z"));
+      const { job, assignment } = await seedPendingVariation(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      workerRouteState.clock!.advance(3 * 60 * 60 * 1000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+      )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ conflict: true, intent: "approveVariation" });
+      expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("网关扣款失败（仍可回应）：错误原样抛出，Variation 仍 pending，不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    workerRouteState.gateway!.failNextCharge();
+
+    await expect(
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+      ),
+    ).rejects.toThrow(Error);
+
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
   it("网关不可用时批准：503，不扣款、不记账", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedPendingVariation(marketplace);

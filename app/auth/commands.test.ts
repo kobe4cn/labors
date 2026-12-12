@@ -2743,6 +2743,72 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   });
 
+  it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {
+    const { repo, marketplace, payments, a, b, userB, org } =
+      await orgWithMemberB();
+    async function pendingVariation() {
+      const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+      const assignment = await marketplace.grab("worker-1", job.id);
+      await marketplace.checkIn("worker-1", assignment.id, {
+        beforePhotos: ["before-photo-bytes"],
+      });
+      await marketplace.proposeVariation("worker-1", assignment.id, {
+        amount: 2000,
+        note: { text: "Extra panel.", lang: "en" },
+      });
+      return assignment;
+    }
+    /** 回应后走完验收，腾出 worker-1 的时间窗给下一张单。 */
+    async function finish(assignmentId: string) {
+      await marketplace.submitCompletionEvidence("worker-1", assignmentId, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Done.", lang: "en" },
+      });
+      await a.accept(assignmentId, { onBehalfOf: org.id });
+    }
+
+    const first = await pendingVariation();
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester，Core 拒绝
+    //（同 accept，抛普通 Error；页面按 user.id 过滤，组织单进不来），
+    // 不扣款。
+    const chargesAtStart = payments.charges.length;
+    await expect(b.approveVariation(first.id)).rejects.toThrow();
+    expect(payments.charges).toHaveLength(chargesAtStart);
+    const approved = await b.approveVariation(first.id, { onBehalfOf: org.id });
+    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
+    await finish(first.id);
+
+    const second = await pendingVariation();
+    const rejected = await a.rejectVariation(second.id, { onBehalfOf: org.id });
+    expect(rejected.variations.at(-1)).toMatchObject({ status: "rejected" });
+    await finish(second.id);
+
+    const third = await pendingVariation();
+    await a.removeOrganizationMember(org.id, userB.id);
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace);
+    const chargesBefore = payments.charges.length;
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    await expectForbidden("被移除的 B 以 org 名义批准", () =>
+      b.approveVariation(third.id, { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 B 以 org 名义拒绝", () =>
+      b.rejectVariation(third.id, { onBehalfOf: org.id }),
+    );
+    await expectForbidden("非 Member 以 org 名义批准", () =>
+      c.approveVariation(third.id, { onBehalfOf: org.id }),
+    );
+    expect(payments.charges).toHaveLength(chargesBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(
+      (await repo.getAssignment(third.id))!.variations.at(-1),
+    ).toMatchObject({ status: "pending" });
+  });
+
   it("A 移除 B 后，B 再以 Organization 名义发布 / 验收 / 打回一律 403，不落库、不扣款（AC1）", async () => {
     const { repo, marketplace, payments, a, b, userB, org } =
       await orgWithMemberB();

@@ -38,7 +38,7 @@ import {
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { isRatingRejectedError } from "../core/rating";
-import { hasPendingVariation } from "../core/variation";
+import { hasPendingVariation, isVariationExpired } from "../core/variation";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -352,12 +352,16 @@ export async function action({ request, params }: Route.ActionArgs) {
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛普通 Error（同 accept）：重读 Assignment，已不是带待批准
-      // Variation 的 checkedIn → 409 + 字典文案；仍可回应 → 原样抛出。
+      // Variation 的 checkedIn → 409 + 字典文案；满 2 小时已视为拒绝、
+      // 推进还没跑到的（Core 在扣款前拒批准，#529）同样是状态已变 →
+      // 409（生产时钟就是 new Date()，见 marketplace.server.ts）；仍可
+      // 回应（如网关扣款失败）→ 原样抛出。
       const latest = await repo.getAssignment(assignment.id);
       if (
         latest === undefined ||
         latest.status !== "checkedIn" ||
-        !hasPendingVariation(latest)
+        !hasPendingVariation(latest) ||
+        isVariationExpired(latest, new Date())
       ) {
         return data({ conflict: true, intent }, { status: 409 });
       }
