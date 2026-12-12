@@ -129,7 +129,8 @@ export default function OperatorCategoriesPage() {
         actions={
           // 入口链接：写法同行内 Edit 链接（#338）。「新增」文案复用新增页
           // 标题键（#365）；「Tier 规则」指向 /operator/tiers（#485），文案键
-          // #603 已加，不另加 i18n 键。
+          // #603 已加，不另加 i18n 键；「开放阶段」指向 /operator/open-phases
+          //（#737，侧栏不另加项：非 payouts 路径都高亮成 config）。
           <>
             <Link
               to="/operator/categories/new"
@@ -142,6 +143,12 @@ export default function OperatorCategoriesPage() {
               className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
             >
               {t(lang, "operator.tiers.navLink")}
+            </Link>
+            <Link
+              to="/operator/open-phases"
+              className="inline-flex min-h-11 items-center font-medium text-primary hover:underline"
+            >
+              {t(lang, "operator.openPhases.navLink")}
             </Link>
           </>
         }
