@@ -112,12 +112,16 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 不用 { ...existing, ...parsed.params }：Price Guide 清空时 params 不带
   // priceGuide 键，展开会把旧区间留下。id / sortOrder / active 不从表单读。
   // names 不在表单里：带上已有的值，否则保存会把库里的名称写成空（#362）。
+  // requiredCredential 同理（#716 只做存储，表单字段在后面的票）。
   await repo.saveCategory({
     ...parsed.params,
     id: existing.id,
     sortOrder: existing.sortOrder,
     active: existing.active,
     ...(existing.names === undefined ? {} : { names: existing.names }),
+    ...(existing.requiredCredential === undefined
+      ? {}
+      : { requiredCredential: existing.requiredCredential }),
   });
   return redirect("/operator/categories");
 }

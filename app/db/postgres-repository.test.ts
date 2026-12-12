@@ -402,9 +402,11 @@ describePg("categories 预置（迁移写入）", () => {
     expect(rows).toHaveLength(15);
     expect(rows).toEqual([...PRESET_CATEGORIES]);
     // 迁移 0015 只加列不回填：预置 15 行的名称继续走 i18n 字典，
-    // 读回不该有 names 键（#361）。toEqual 分不清 undefined，得逐行查键。
+    // 读回不该有 names 键（#361）。迁移 0035 同理：预置不设接单门槛
+    //（#716）。toEqual 分不清 undefined，得逐行查键。
     for (const row of rows) {
       expect(row).not.toHaveProperty("names");
+      expect(row).not.toHaveProperty("requiredCredential");
     }
   });
 

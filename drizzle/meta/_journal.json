@@ -246,6 +246,13 @@
       "when": 1797065965710,
       "tag": "0034_worker_sms_prefs",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1797068740497,
+      "tag": "0035_categories_required_credential",
+      "breakpoints": true
     }
   ]
 }
