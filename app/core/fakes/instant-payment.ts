@@ -1,9 +1,8 @@
 /**
  * withInstantPayment（#693）：Fake 网关下模拟支付 webhook 的 marketplace
  * 包装——调用 publishJob 后立即调 confirmJobPayment，返回 getJob 读到的
- * Job。现在的 publishJob 直接发布成 open、confirm 是 no-op，包不包行为
- * 一样；下一张票把 publishJob 改成落 pendingPayment 后，包过的组装点
- * （dev 服务、seed-demo、smoke:prod、e2e、测试）不用再动。
+ * Job。publishJob（#694）只落 pendingPayment 并创建 PaymentIntent，这里
+ * 由 confirm 把账记上、转成 open，不包的话 Job 停在 pendingPayment。
  *
  * 正式代码（marketplace.server.ts、smoke-prod.ts）引用本文件由
  * no-fakes-in-production 的允许名单点名放行。生产网关由 webhook 推进，

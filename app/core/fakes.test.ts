@@ -59,6 +59,21 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
     ).rejects.toThrow(/amount/);
   });
 
+  it("不同实例生成的意图 id 不重（#694）：每次组装各 new 一个网关，同一个库里两次发布不能撞 job_payments.payment_intent_id 的唯一约束", async () => {
+    // e2e 的夹具正是这么组装的（e2e/support/db.ts 的 marketplace() 每次
+    // 调用都建新 FakePaymentGateway）：真实网关的意图 id 全局唯一，库的
+    // 唯一约束按这个语义建，fake 不能只在单实例内自增。
+    const first = await new FakePaymentGateway().createPaymentIntent({
+      jobId: "job-1",
+      amount: 1_000,
+    });
+    const second = await new FakePaymentGateway().createPaymentIntent({
+      jobId: "job-2",
+      amount: 1_000,
+    });
+    expect(second.id).not.toBe(first.id);
+  });
+
   it("带 customer 的 createPaymentIntent 按离线扣款确认：processing、无 clientSecret", async () => {
     const gateway = new FakePaymentGateway();
     const intent = await gateway.createPaymentIntent({

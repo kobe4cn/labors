@@ -1555,8 +1555,10 @@ describe("命令门面的角色收口", () => {
     expect(Object.hasOwn(job, "publishedBy")).toBe(false);
     const stored = await repo.getJob(job.id);
     expect(Object.hasOwn(stored!, "publishedBy")).toBe(false);
-    expect(payments.charges).toEqual([
-      { requesterId: "requester-1", amount: 10_530 },
+    // 发布只创建挂在 Job 上的收款意图（不带付款方身份），金额照认证后
+    // 本人（requester-1）的 Job 价格 + Service Fee 算。
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
     ]);
   });
 
@@ -3283,9 +3285,12 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
 
     expect(job.requesterId).toBe(org.id);
     expect(job.publishedBy).toBe("requester-2");
-    // 「共享付款方」做到这一步：扣款方和 REQUESTER:<orgId> 账户都是
-    // Organization（ADR 0007），真实付款绑定归 #23。
-    expect(payments.charges).toEqual([{ requesterId: org.id, amount: 10_530 }]);
+    // 「共享付款方」做到这一步：REQUESTER:<orgId> 账户记账的是
+    // Organization（ADR 0007），真实付款绑定归 #23。发布不再 charge，
+    // 只创建挂在 Job 上的收款意图（金额 = 价格 + Service Fee）。
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
       marketplace,
@@ -3300,8 +3305,9 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     const personal = await b.publishJob(publishInput());
     expect(personal.requesterId).toBe("requester-2");
     expect(Object.hasOwn(personal, "publishedBy")).toBe(false);
-    expect(payments.charges.at(-1)).toEqual({
-      requesterId: "requester-2",
+    // 收款意图挂在 B 个人的 Job 上（金额 = 价格 + Service Fee）
+    expect(payments.paymentIntents.at(-1)).toMatchObject({
+      jobId: personal.id,
       amount: 10_530,
     });
 
@@ -3502,9 +3508,10 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         { onBehalfOf: org.id },
       ),
     );
-    // 拒绝时不产生任何副作用：Job 数、扣款次数不变，Assignment 原样。
+    // 拒绝时不产生任何副作用：Job 数、网关不动（发布也不 charge），
+    // Assignment 原样。
     expect((await repo.listJobs()).length).toBe(jobsBefore);
-    expect(payments.charges).toHaveLength(1);
+    expect(payments.charges).toHaveLength(0);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "evidenceSubmitted",
     );

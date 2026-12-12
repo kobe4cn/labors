@@ -51,6 +51,7 @@ import type {
   PhotoStore,
   SmsSender,
 } from "./ports";
+import { CategoryNotFoundError } from "./ports";
 import {
   allMaliciousStrings,
   controlChars,
@@ -83,7 +84,7 @@ interface SetupOptions {
   notifier?: Notifier;
   /**
    * 是否包 withInstantPayment（#693，默认 true，与生产非生产分支同构）：
-   * 下一张票测待付款路径的用例传 false，拿未包装的 marketplace。
+   * 测待付款 / 支付失败路径的用例传 false，拿未包装的 marketplace。
    */
   instantPayment?: boolean;
 }
@@ -114,8 +115,9 @@ async function setup(options?: SetupOptions) {
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],
   });
-  // #693：默认包 withInstantPayment（Fake 网关下模拟支付 webhook），
-  // 现在的 publishJob 直接发布成 open、confirm 是 no-op，行为不变。
+  // #693：默认包 withInstantPayment（Fake 网关下模拟支付 webhook）：
+  // publishJob（#694）落 pendingPayment 并创建 PaymentIntent，包装里的
+  // confirmJobPayment 接着记账并转 open，发布结果与旧版一致。
   const marketplace =
     options?.instantPayment === false
       ? assembled
@@ -201,9 +203,10 @@ describe("publishJob", () => {
       amount: 530,
     });
 
-    // 付款一笔收 Job 价格 + Service Fee
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_530 },
+    // 收款意图一笔收 Job 价格 + Service Fee（#694：发布只创建意图，
+    // 记账由 instantPayment 包装里的 confirmJobPayment 做）
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
     ]);
     // 两笔条目都在发布时刻记账
     expect(entries.map((e) => e.at.getTime())).toEqual([
@@ -211,6 +214,128 @@ describe("publishJob", () => {
       NOW.getTime(),
     ]);
   });
+
+  it("不包 withInstantPayment：落 pendingPayment、只创建 PaymentIntent 不记账，Job 不进可抢列表（#694）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    // Job 落库为待付款：不发布，Worker 看不到
+    expect(job.status).toBe("pendingPayment");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    // 记账与转 open 只由 confirmJobPayment 做：发布不动账、不扣款
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(payments.charges).toEqual([]);
+
+    // 网关有一笔金额 = price + Service Fee、jobId 对得上的收款意图
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
+    // 付款记录存了它的 id；price 与 fee 分开存（ADR 0004 价格透明）
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment).toMatchObject({
+      price: 10_000,
+      fee: 530,
+      status: "pending",
+      paymentIntentId: payments.paymentIntents[0].id,
+    });
+  });
+
+  it("创建 PaymentIntent 失败：原错误照样抛出，Job 转 paymentFailed 不发布，Requester 收到通知（#694）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+
+    payments.failNextPaymentIntent();
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    // 不发布就不动钱：账本没有分录
+    expect(await marketplace.getLedger()).toEqual([]);
+    // 意图没建成，网关不留记录
+    expect(payments.paymentIntents).toEqual([]);
+    expect(payments.charges).toEqual([]);
+    // jobPaymentFailed 通知由 failJobPayment 发（#518 验收 1）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("创建 PaymentIntent 失败后 failJobPayment 自己也出错：抛出的仍是网关的原错误，不被盖掉（#694）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    // failJobPayment 转 paymentFailed 时存储出错；它的报错只记日志。
+    vi.spyOn(repo, "settleJobPayment").mockRejectedValue(
+      new Error("settleJobPayment failed"),
+    );
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    payments.failNextPaymentIntent();
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        categoryId: "plumbing",
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+
+    // 日志只写 jobId 与错误名，不写错误内容（不含个人数据）
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(String(log.mock.calls[0][0])).toMatch(/^failJobPayment after gateway error .+: Error$/);
+    // 钱没动：账本没有分录
+    expect(await marketplace.getLedger()).toEqual([]);
+    log.mockRestore();
+  });
+
+  it.each([
+    {
+      label: "存储故障",
+      error: () => new Error("saveJobAwaitingPayment failed"),
+    },
+    {
+      label: "Category 在校验后被并发删除（外键失败）",
+      error: () => new CategoryNotFoundError("plumbing"),
+    },
+  ])(
+    "落库失败（$label）：错误抛出，网关不创建 PaymentIntent、不落任何 Job（#694）",
+    async ({ error }) => {
+      const { repo, payments, marketplace } = await setup({
+        instantPayment: false,
+      });
+      vi.spyOn(repo, "saveJobAwaitingPayment").mockImplementationOnce(() =>
+        Promise.reject(error()),
+      );
+
+      await expect(
+        marketplace.publishJob({
+          ...publishInput("r1"),
+          categoryId: "plumbing",
+        }),
+      ).rejects.toThrow();
+
+      // 先落库后创建意图：落库失败时网关什么都没发生（#518 验收 2）
+      expect(payments.paymentIntents).toEqual([]);
+      expect(payments.charges).toEqual([]);
+      expect(await repo.listJobs()).toEqual([]);
+      expect(await marketplace.getLedger()).toEqual([]);
+    },
+  );
 
   it("非整数金额被拒，不扣款、不写账本", async () => {
     const { repo, payments, marketplace } = await setup();
@@ -223,6 +348,7 @@ describe("publishJob", () => {
     ).rejects.toThrow(/integer cents/);
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -245,6 +371,7 @@ describe("publishJob", () => {
     ).rejects.toThrow(/job price/);
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -263,8 +390,8 @@ describe("publishJob", () => {
 
     expect(job.status).toBe("open");
     // 上限 NZ$1,000,000 + plumbing 预置 Service Fee（5% + $0.30）：一笔收全。
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 105_000_030 },
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 105_000_030 },
     ]);
   });
 
@@ -279,6 +406,7 @@ describe("publishJob", () => {
     ).rejects.toThrow(/>= 0/);
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
   });
 
   it("开始时间晚于发布时刻 60 天时被拒，不扣款、不写账本", async () => {
@@ -302,6 +430,7 @@ describe("publishJob", () => {
     await expect(rejected).rejects.toThrow(/60 days/);
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -326,6 +455,7 @@ describe("publishJob", () => {
     await expect(rejected).rejects.toThrow(/in the past/);
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -387,6 +517,7 @@ describe("publishJob", () => {
     }
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -469,6 +600,7 @@ describe("publishJob", () => {
     }
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -540,9 +672,9 @@ describe("publishJob", () => {
     expect(entries.find((entry) => entry.memo === "Service Fee")).toMatchObject({
       amount: 530,
     });
-    // 付款一笔收 Job 价格 + Service Fee
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_530 },
+    // 收款意图一笔收 Job 价格 + Service Fee
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
     ]);
 
     // 之后修改 Category 参数，已发布 Job 读回的快照不变
@@ -570,6 +702,7 @@ describe("publishJob", () => {
     await expect(rejected).rejects.toThrow(/categoryId is required/);
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -594,6 +727,7 @@ describe("publishJob", () => {
     }
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -654,6 +788,7 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
     });
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
     expect(getCategory).not.toHaveBeenCalled();
@@ -702,6 +837,7 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
     });
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
     expect(getCategory).not.toHaveBeenCalled();
@@ -775,6 +911,7 @@ describe("publishJob 的 requiredEquipment（#381）", () => {
 
     // 校验在 payments.charge 之前：不扣款、不写 Job、不记账。
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   }
@@ -872,6 +1009,7 @@ describe("publishJob 的 requiredCredentials（#499 拆 1/2）", () => {
 
     // 校验在 payments.charge 之前：不扣款、不写 Job、不记账。
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   }
@@ -1032,6 +1170,7 @@ describe("publishJob 的送货字段（#474，#12）", () => {
     });
 
     expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
     expect(await marketplace.getLedger()).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   });
@@ -2277,9 +2416,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const changed = await marketplace.changeJobPrice("r1", job.id, 20_000);
 
     // 20000 的 Service Fee = 1030，差额 500；charge = 价差 10000 + 500
-    //（首笔是发布时的 10000 + 530）
+    //（发布不再 charge，只创建金额 10000 + 530 的 PaymentIntent）
     expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_530 },
       { requesterId: "r1", amount: 10_500 },
     ]);
     expect(changed).toEqual({ ...job, price: 20_000 });
@@ -2320,10 +2458,9 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     clock.advance(60_000);
     const changed = await marketplace.changeJobPrice("r1", job.id, 6_000);
 
-    // 降价退款在 #24 前只记账、不调网关：charges 只有发布那一笔
-    expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_530 },
-    ]);
+    // 降价退款在 #24 前只记账、不调网关；发布也只创建 PaymentIntent
+    //（金额 10000 + 530）不 charge：全程没有 charge
+    expect(payments.charges).toEqual([]);
     expect(changed).toEqual({ ...job, price: 6_000 });
 
     const entries = await marketplace.getLedger();
@@ -2361,9 +2498,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     await marketplace.changeJobPrice("r1", job.id, 12_000);
 
     // 只有加价那次 charge：15000 的 Fee = 780、差额 250，charge 5000 + 250；
-    // 第二次降价不调网关（首笔是发布时的 10000 + 530）
+    // 第二次降价不调网关，发布也不再 charge
     expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_530 },
       { requesterId: "r1", amount: 5_250 },
     ]);
 
@@ -2379,9 +2515,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
     await marketplace.changeJobPrice("r1", job.id, 12_000);
 
-    // 零费率：charges 是发布 10000 + 加价 2000 两笔
+    // 零费率：charges 只有加价 2000 那一笔（发布不 charge）
     expect(payments.charges).toEqual([
-      { requesterId: "r1", amount: 10_000 },
       { requesterId: "r1", amount: 2_000 },
     ]);
     const entries = await marketplace.getLedger();
@@ -2411,8 +2546,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
-    // 只有发布那一笔，改价没有再扣款
-    expect(payments.charges).toHaveLength(1);
+    // 发布只创建 PaymentIntent 不 charge，改价也没有扣款
+    expect(payments.charges).toHaveLength(0);
   });
 
   it("已取消的 Job 改价被拒：不重复记账", async () => {
@@ -2426,8 +2561,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
     expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
     expect(await marketplace.getLedger()).toHaveLength(3);
-    // 只有发布那一笔，改价没有再扣款
-    expect(payments.charges).toHaveLength(1);
+    // 发布只创建 PaymentIntent 不 charge，改价也没有扣款
+    expect(payments.charges).toHaveLength(0);
   });
 
   it("新价等于旧价被拒：不产生任何分录", async () => {
@@ -2439,7 +2574,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     ).rejects.toThrow(/already priced at/);
 
     expect(await marketplace.getLedger()).toHaveLength(2);
-    expect(payments.charges).toHaveLength(1);
+    // 发布只创建 PaymentIntent 不 charge，改价也没有扣款
+    expect(payments.charges).toHaveLength(0);
   });
 
   it("没有 Category 快照的旧 Job 改价被拒（费率无从取，按人的决定拒绝）", async () => {
@@ -2544,8 +2680,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
-    // 失败的那次 charge 不入账：只有发布那一笔
-    expect(payments.charges).toHaveLength(1);
+    // 失败的那次 charge 不入账；发布也只创建 PaymentIntent 不 charge
+    expect(payments.charges).toHaveLength(0);
   });
 
   it.each([
@@ -2569,8 +2705,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(2);
-    // 校验在扣款前：只有发布那一笔，非法输入没有再扣款
-    expect(payments.charges).toHaveLength(1);
+    // 校验在扣款前；发布也只创建 PaymentIntent 不 charge，非法输入没有扣款
+    expect(payments.charges).toHaveLength(0);
   });
 });
 
@@ -2632,8 +2768,11 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     const entries = await marketplace.getLedger();
     expect(entries).toHaveLength(6);
     await expectInvariant(marketplace, job.id);
-    // 网关实收（发布 10530 + 加价 10500）减去账本退款 = 当前托管 + Fee
-    const charged = payments.charges.reduce((sum, c) => sum + c.amount, 0);
+    // 网关实收（发布收款意图 10530 + 加价 charge 10500）减去账本退款 =
+    // 当前托管 + Fee
+    const charged =
+      payments.paymentIntents.reduce((sum, i) => sum + i.amount, 0) +
+      payments.charges.reduce((sum, c) => sum + c.amount, 0);
     const refunded = entries
       .filter((e) => e.to === "REQUESTER:r1")
       .reduce((sum, e) => sum + e.amount, 0);
@@ -2658,23 +2797,27 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     // 发布 2 笔 + 插入的加价 2 笔 + 降价 2 笔，被测改价没有写分录
     expect(await marketplace.getLedger()).toHaveLength(6);
-    // 发布 + 插入的加价，被测改价没有扣款
-    expect(payments.charges).toHaveLength(2);
+    // 只有插入的加价 charge 一笔，被测改价没有扣款（发布不 charge）
+    expect(payments.charges).toHaveLength(1);
     await expectInvariant(marketplace, job.id);
   });
 
-  /** 发布时第一笔记账失败：钱已扣、Job 已存在、账本为空。 */
+  /**
+   * 数据异常态：Job 是 open 但账本为空（#694 前旧版本发布时记账失败会
+   * 留下这种 Job；现在的结算与记账在同一事务里，正常流程不再产生）。
+   * 直接落库构造：未包装的 publishJob 落 pendingPayment，再以空分录
+   * 结算成 open。
+   */
   async function jobWithEmptyLedger() {
-    const ctx = await setup();
-    ctx.repo.failNextLedgerAppend();
-    await expect(
-      ctx.marketplace.publishJob({
-        ...publishInput("r1"),
-        categoryId: "plumbing",
-      }),
-    ).rejects.toThrow(/ledger append failed/);
-    const [job] = await ctx.marketplace.listOpenJobs();
+    const ctx = await setup({ instantPayment: false });
+    const awaiting = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    await ctx.repo.settleJobPayment(awaiting.id, "succeeded", []);
+    const job = await ctx.marketplace.getJob(awaiting.id);
     assert(job !== undefined);
+    expect(job.status).toBe("open");
     expect(await ctx.marketplace.getLedger()).toEqual([]);
     return { ...ctx, job };
   }
@@ -2691,8 +2834,8 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toEqual([]);
-    // 只有发布那一笔
-    expect(payments.charges).toHaveLength(1);
+    // 发布不 charge（只创建 PaymentIntent），改价也没有扣款
+    expect(payments.charges).toHaveLength(0);
   });
 
   it("账本为空的 Job 取消被拒：状态、账本、网关都不动", async () => {
@@ -2704,16 +2847,30 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
 
     expect((await marketplace.getJob(job.id))?.status).toBe("open");
     expect(await marketplace.getLedger()).toEqual([]);
-    expect(payments.charges).toHaveLength(1);
+    expect(payments.charges).toHaveLength(0);
   });
 
   it("发布时 Fee 那笔没记上的 Job 降价被拒：不凭空记 Service Fee 进账", async () => {
-    const { marketplace, repo, payments } = await setup();
-    // 放行 Secured Amount 那笔，Service Fee 那笔失败
-    repo.failNextLedgerAppend(1);
-    await expect(
-      marketplace.publishJob({ ...publishInput("r1"), categoryId: "plumbing" }),
-    ).rejects.toThrow(/ledger append failed/);
+    const { marketplace, repo, payments } = await setup({
+      instantPayment: false,
+    });
+    // 数据异常态（同 jobWithEmptyLedger 的由来）：只记 Secured Amount
+    // 那笔、Fee 没记上的 open Job——结算时少给一条 Fee 分录。
+    const awaiting = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const moved = await repo.settleJobPayment(awaiting.id, "succeeded", [
+      {
+        at: new Date(NOW),
+        from: "REQUESTER:r1",
+        to: `SECURED:${awaiting.id}`,
+        amount: 10_000,
+        jobId: awaiting.id,
+        memo: "Secured Amount",
+      },
+    ]);
+    expect(moved).toBe(true);
     const [job] = await marketplace.listOpenJobs();
     assert(job !== undefined);
     expect(await marketplace.getLedger()).toHaveLength(1);
@@ -2724,7 +2881,8 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
 
     expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
     expect(await marketplace.getLedger()).toHaveLength(1);
-    expect(payments.charges).toHaveLength(1);
+    // 发布不 charge（只创建 PaymentIntent），改价也没有扣款
+    expect(payments.charges).toHaveLength(0);
   });
 });
 
@@ -4202,10 +4360,9 @@ describe("Variation 提出（#18）", () => {
           at: respondedAt,
         }),
       ]);
-      // 一笔扣款收追加金额 + 追加的 Service Fee（前一笔是发布时的
-      // 10_000 + 530）
+      // 一笔扣款收追加金额 + 追加的 Service Fee（发布不再 charge，
+      // 只创建金额 10_000 + 530 的 PaymentIntent）
       expect(payments.charges).toEqual([
-        { requesterId: "r1", amount: 10_530 },
         { requesterId: "r1", amount: 2_625 },
       ]);
       // SECURED 多了追加金额，FEE 多了追加的 Service Fee（发布时 530）
@@ -4232,8 +4389,8 @@ describe("Variation 提出（#18）", () => {
           jobId: job.id,
         }),
       ]);
+      // 发布不 charge（只创建零费率的 PaymentIntent）：只有追加那一笔
       expect(payments.charges).toEqual([
-        { requesterId: "r1", amount: 10_000 },
         { requesterId: "r1", amount: 2_500 },
       ]);
     });
@@ -4276,8 +4433,8 @@ describe("Variation 提出（#18）", () => {
       expect(current?.status).toBe("checkedIn");
       expect(current?.variations).toHaveLength(1);
       expect(current?.variations[0].status).toBe("pending");
-      // 只有发布那一笔扣款：越权在扣款之前抛错
-      expect(payments.charges).toHaveLength(1);
+      // 发布不 charge：越权在扣款之前抛错，charges 为空
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
       expect(await repo.getAssignment(assignment.id)).toEqual(current);
     });
@@ -4314,8 +4471,8 @@ describe("Variation 提出（#18）", () => {
         code: "cumulativeCapExceeded",
       });
 
-      // 超限在扣款之前抛错：只有发布那一笔扣款，账目没有新增
-      expect(payments.charges).toHaveLength(1);
+      // 超限在扣款之前抛错：发布不 charge，账目也没有新增
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
       // Variation 保持原状：前一条仍 approved、本笔仍 pending
       const current = await marketplace.getAssignment(assignment.id);
@@ -4355,9 +4512,9 @@ describe("Variation 提出（#18）", () => {
         amount: 2_500,
         status: "approved",
       });
-      // 照常扣款：发布 10_530 + 本笔 2_625（2_500 + 5% 比例部分的 125）
+      // 照常扣款：本笔 2_625（2_500 + 5% 比例部分的 125）；发布不再
+      // charge，只创建金额 10_530 的 PaymentIntent
       expect(payments.charges).toEqual([
-        { requesterId: "r1", amount: 10_530 },
         { requesterId: "r1", amount: 2_625 },
       ]);
       // 直接写库的 7_500 没有对应账目，SECURED = Job 价格 + 本笔 2_500
@@ -4372,7 +4529,8 @@ describe("Variation 提出（#18）", () => {
         marketplace.approveVariation("r1", assignment.id),
       ).rejects.toThrow(/cannot have its variation responded to/);
 
-      expect(payments.charges).toHaveLength(1);
+      // 发布不 charge：拒绝路径没有扣款
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
       expect(
         (await marketplace.getAssignment(assignment.id))?.variations,
@@ -4386,7 +4544,8 @@ describe("Variation 提出（#18）", () => {
         marketplace.approveVariation("r1", assignment.id),
       ).rejects.toThrow(/cannot have its variation responded to/);
 
-      expect(payments.charges).toHaveLength(1);
+      // 发布不 charge：拒绝路径没有扣款
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
     });
 
@@ -4399,8 +4558,8 @@ describe("Variation 提出（#18）", () => {
         marketplace.approveVariation("r1", assignment.id),
       ).rejects.toThrow(/has no category snapshot/);
 
-      // 校验在扣款之前抛错：只有发布那一笔，账目也没有新增
-      expect(payments.charges).toHaveLength(1);
+      // 校验在扣款之前抛错：发布不 charge，账目也没有新增
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
       expect(
         (await marketplace.getAssignment(assignment.id))?.variations[0].status,
@@ -4413,7 +4572,8 @@ describe("Variation 提出（#18）", () => {
         status: "rejected",
         respondedAt: clock.now(),
       });
-      expect(payments.charges).toHaveLength(1);
+      // 发布不 charge：拒绝不动钱
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
     });
 
@@ -4435,7 +4595,8 @@ describe("Variation 提出（#18）", () => {
           respondedAt: clock.now(),
         },
       ]);
-      expect(payments.charges).toHaveLength(1);
+      // 发布不 charge：拒绝不动钱
+      expect(payments.charges).toHaveLength(0);
       expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
       expect(await repo.getAssignment(assignment.id)).toEqual(next);
     });
@@ -4760,8 +4921,8 @@ describe("Variation 提出（#18）", () => {
         );
 
         expect(approve.ok).toBe(false);
-        // 只有发布时那一笔扣款，批准没有走到网关
-        expect(gate.charges).toEqual([{ requesterId: "r1", amount: 10_530 }]);
+        // 发布不 charge、批准也没有走到网关：charges 为空
+        expect(gate.charges).toEqual([]);
         expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
         const current = await marketplace.getAssignment(assignment.id);
         expect(current?.variations[0].status).toBe("pending");
@@ -4810,7 +4971,6 @@ describe("Variation 提出（#18）", () => {
         // 键，core 内无法消除，接入真实收款后由 #24 处理（#400 / #23 的
         // 后续项）。此断言固化现状：修复后这里要改成断言退款或记账。
         expect(gate.charges).toEqual([
-          { requesterId: "r1", amount: 10_530 },
           { requesterId: "r1", amount: 2_625 },
         ]);
       });
@@ -4912,10 +5072,9 @@ describe("Variation 提出（#18）", () => {
           sumOfAll += balance;
         }
         expect(sumOfAll).toBe(0);
-        // 不调 payments：扣款只有发布与批准追加两笔（退出本身不动钱），
-        // 没有 payout
+        // 不调 payments：扣款只有批准追加那一笔（发布不 charge，退出
+        // 本身不动钱），没有 payout
         expect(payments.charges).toEqual([
-          { requesterId: "r1", amount: 10_000 },
           { requesterId: "r1", amount: 2_500 },
         ]);
         expect(payments.payouts).toEqual([]);
@@ -6988,9 +7147,10 @@ describe("advanceToNow / runPayout", () => {
 
     expect(first.operatorId).toBe("op-1");
     expect(first.at).toEqual(NOW);
-    // 两次发布产生 charge-1、charge-2，所以第一笔 payout 引用是 payout-3
+    // #694 起发布创建 PaymentIntent，意图 id 不进网关引用计数器，
+    // payout 引用从 payout-1 起
     expect(first.lines).toEqual([
-      { workerId: "w1", amount: 20_000, reference: "payout-3", recovered: 0 },
+      { workerId: "w1", amount: 20_000, reference: "payout-1", recovered: 0 },
     ]);
 
     clock.advance(hour);
@@ -7001,7 +7161,7 @@ describe("advanceToNow / runPayout", () => {
     expect(second.operatorId).toBe("op-2");
     expect(second.at.getTime()).toBe(NOW.getTime() + hour);
     expect(second.lines).toEqual([
-      { workerId: "w2", amount: 10_000, reference: "payout-5", recovered: 0 },
+      { workerId: "w2", amount: 10_000, reference: "payout-2", recovered: 0 },
     ]);
 
     const payouts = await marketplace.listPayouts();
@@ -7068,10 +7228,11 @@ describe("advanceToNow / runPayout", () => {
 
     const payout = await marketplace.runPayout("op-1");
 
-    // 两次发布产生 charge-1、charge-2，payout 引用从 payout-3 起
+    // #694 起发布创建 PaymentIntent，意图 id 不进网关引用计数器，
+    // payout 引用从 payout-1 起
     expect(payout.lines).toEqual([
-      { workerId: "w1", amount: 5_000, reference: "payout-3", recovered: 5_000 },
-      { workerId: "w2", amount: 10_000, reference: "payout-4", recovered: 0 },
+      { workerId: "w1", amount: 5_000, reference: "payout-1", recovered: 5_000 },
+      { workerId: "w2", amount: 10_000, reference: "payout-2", recovered: 0 },
     ]);
     expect(payments.payouts).toEqual([
       { workerId: "w1", amount: 5_000 },
@@ -7100,7 +7261,7 @@ describe("advanceToNow / runPayout", () => {
     await acceptedJob(marketplace, "r1", "w1");
     const first = await marketplace.runPayout("op-1");
     expect(first.lines).toEqual([
-      { workerId: "w1", amount: 5_000, reference: "payout-2", recovered: 5_000 },
+      { workerId: "w1", amount: 5_000, reference: "payout-1", recovered: 5_000 },
     ]);
 
     clock.advance(hour);
@@ -7108,14 +7269,14 @@ describe("advanceToNow / runPayout", () => {
     const second = await marketplace.runPayout("op-2");
     // 只剩 3_000：min(3_000, 5_000) = 3_000，实付 7_000
     expect(second.lines).toEqual([
-      { workerId: "w1", amount: 7_000, reference: "payout-4", recovered: 3_000 },
+      { workerId: "w1", amount: 7_000, reference: "payout-2", recovered: 3_000 },
     ]);
 
     clock.advance(hour);
     await acceptedJob(marketplace, "r3", "w1");
     const third = await marketplace.runPayout("op-3");
     expect(third.lines).toEqual([
-      { workerId: "w1", amount: 10_000, reference: "payout-6", recovered: 0 },
+      { workerId: "w1", amount: 10_000, reference: "payout-3", recovered: 0 },
     ]);
 
     const accountBalances = balances(await marketplace.getLedger());
