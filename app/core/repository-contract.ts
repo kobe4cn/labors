@@ -2965,6 +2965,36 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toEqual([withJob, withoutJob]);
     });
 
+    it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      expect((await repo.listGatewayRefundEntryIds()).size).toBe(0);
+
+      const record = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        reference: "refund-1",
+      };
+      await repo.recordGatewayRefund(record);
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id]),
+      );
+
+      // 幂等：同一分录重复落记录不报错，set 里仍只有这一个 id
+      await repo.recordGatewayRefund(record);
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id]),
+      );
+    });
+
     it("savePayout 分配 id；listPayouts 按插入顺序返回", async () => {
       const first = await repo.savePayout({
         at: PUBLISHED_AT,

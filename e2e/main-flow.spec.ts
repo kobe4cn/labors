@@ -659,13 +659,13 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  // Grab 后取消（#632 / #782）：Requester 侧的取消入口按钮由后续子票
-  // 加，这里用 Core 的 cancelJob 推进（等价于路由 action 伪造 POST 的
-  // 路径）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
+  // Grab 后取消（#632 / #782 / #893）：Requester 侧的取消入口按钮由
+  // 后续子票加，这里用 Core 的 cancelJob 推进（等价于路由 action 伪造
+  // POST 的路径）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
   // 详情页也不显示 Grab 前那套「Refunded」退款区——Grab 后 Service Fee
-  // 不退（ADR 0004），按 Grab 前算法显示整笔退回是错的；正确的按账本
-  // 显示由后续子票做。
-  test("Grab 后取消：详情页与列表页徽章显示 Cancelled、无退款区（#782）", async () => {
+  // 不退（ADR 0004）；金额改由「取消后的金额」卡按账本显示（#893），
+  // 不再渲染带 Total due 的 PriceBreakdown。
+  test("Grab 后取消：详情页与列表页徽章显示 Cancelled、取消金额卡按账本显示（#782、#893）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E post-grab cancel job");
     // 抢单用现建的 Worker（写法同下面的第二个 Requester）：withdrawn
@@ -680,6 +680,18 @@ test.describe.serial("主链路", () => {
 
     await expectJobStatus(page, job.id, "Cancelled");
     await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
+    // 取消金额卡（#893）：没 Check-in 就取消，Call-out Fee 为 0 不出行；
+    // 退回整笔托管净额 NZ$120.00，Service Fee NZ$6.30 不退（#893 验收）。
+    const cancelAmountsCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    await expect(cancelAmountsCard).toContainText("NZ$120.00");
+    await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
+    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
+    // 没有 PriceBreakdown：不显示「Total due」合计。
+    await expect(page.getByText("Total due")).toHaveCount(0);
     // 「改价或取消」入口只在 open 的单上显示。
     await expect(
       page.getByRole("button", { name: "Cancel job" }),
@@ -956,6 +968,32 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "E2E main flow job" }),
     ).toBeVisible();
+  });
+
+  // #707：本单 Worker 视角的 Job 详情、Assignment 详情，页面和 .data
+  // 响应都不下发 Requester 电话（#577 的口径；#705 / #706 的运营侧查询
+  // 不能把电话带到 Worker 侧）。只读，复用 worker-1 会话（发码 60 秒
+  // 限频）。只断言电话：本单 Worker 本来就看得到完整地址，街道不算
+  // 泄漏标记；worker-1 自己的电话是 +64210000002，比对用完整串。
+  test("worker-1 的 Job / Assignment 详情：页面与 .data 都没有 Requester 电话（#707）", async () => {
+    const page = workerPage!;
+
+    for (const path of [
+      `/worker/jobs/${jobId}`,
+      `/worker/assignments/${assignmentId}`,
+    ]) {
+      await page.goto(path);
+      expect(await page.content()).not.toContain(REQUESTER_PHONE);
+
+      // .data 是单测够不到的真实出口（turbo-stream 序列化）：与浏览器
+      // context 共用 cookie。先确认 200（会话与路由都通），再看 E.164
+      // 和国内写法两种电话格式。
+      const res = await page.request.get(`${path}.data`);
+      expect(res.status()).toBe(200);
+      const body = await res.text();
+      expect(body).not.toContain(REQUESTER_PHONE);
+      expect(body).not.toContain("0210000001");
+    }
   });
 
   // Assignment 聊天页（#105，票面 Browser check）：直开 /assignments/:id/chat

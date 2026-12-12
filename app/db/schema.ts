@@ -536,6 +536,24 @@ export const ledgerEntries = pgTable("ledger_entries", {
   memo: text("memo").notNull(),
 });
 
+/**
+ * 已对 PaymentIntent 发出的网关退款（#862）：幂等键是 ledger_entry_id
+ * （主键，外键指向 ledger_entries），退款派发规则靠它保证一条退款分录
+ * 只发一次。金额等于账本分录金额（含 Service Fee，Stripe 手续费由
+ * 平台承担）。
+ */
+export const gatewayRefunds = pgTable("gateway_refunds", {
+  /** 主键就是 ledger_entry_id：一条退款分录最多一条网关退款记录。 */
+  ledgerEntryId: text("ledger_entry_id")
+    .primaryKey()
+    .references(() => ledgerEntries.id),
+  jobId: text("job_id").notNull(),
+  paymentIntentId: text("payment_intent_id").notNull(),
+  amount: cents("amount"),
+  reference: text("reference").notNull(),
+  createdAt: at("created_at"),
+});
+
 export const payouts = pgTable("payouts", {
   id: text("id").primaryKey(),
   seq: bigserial("seq", { mode: "number" }).notNull().unique(),
