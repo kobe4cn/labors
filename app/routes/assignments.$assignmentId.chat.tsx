@@ -1,0 +1,283 @@
+// Assignment 的聊天页（#105）：/assignments/:assignmentId/chat。登记在三个
+// 角色布局之外（页面自己按 user.role 选外壳），所以门禁全在本路由：
+// 未登录 302 到 /login；能否查看由核心 canViewAssignment 经命令层
+// listChatMessages 判定（非当事人 / 不存在都是同一个 403，不暴露 id 是否
+// 存在）；Operator 只读（sendChatMessage 在命令层 denyIfNot，403）。
+// Assignment 已 accepted 后只读：loader 下发 canSend=false 不渲染发送
+// 表单，表单渲染期间状态被推进的竞态由 action 收口成 409。
+// 正文只显示原文（译文由 #28 负责）、只经 React 默认转义渲染（JSX 文本
+// 节点）；不做轮询定时器（多实例约束），刷新页面才看到新消息。
+// 入口链接（Worker 单详情、Requester Job 详情）不在本票范围。
+import {
+  Form,
+  data,
+  redirect,
+  useActionData,
+  useLoaderData,
+  type ShouldRevalidateFunctionArgs,
+} from "react-router";
+
+import type { Route } from "./+types/assignments.$assignmentId.chat";
+
+import { commandsFor } from "../auth/commands";
+import { requireUser } from "../auth/session.server";
+import { validateChatBody } from "../core/chat";
+import { getServerChat } from "../core/chat.server";
+import { getServerMarketplace } from "../core/marketplace.server";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
+import { t, userNameKey } from "../i18n";
+import { formatDateTime } from "../i18n/datetime";
+import { getLang } from "../i18n/lang.server";
+import { Button } from "../ui/button";
+import { Card } from "../ui/card";
+import { EmptyState } from "../ui/empty-state";
+import { Field, Textarea } from "../ui/field";
+import { PageHeader } from "../ui/page-header";
+import {
+  operatorNavItems,
+  requesterNavItems,
+  workerNavItems,
+} from "../ui/role-navs";
+import { OperatorShell } from "../ui/shell-operator";
+import { RequesterShell } from "../ui/shell-requester";
+import { WorkerShell } from "../ui/shell-worker";
+
+export async function loader({ request, params }: Route.LoaderArgs) {
+  const user = await requireUser(request);
+  const lang = await getLang(request);
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    undefined,
+    undefined,
+    getServerChat(),
+  );
+  // 403（非当事人 / Assignment 不存在，两者同响应）由命令层抛出、原样
+  // 冒泡到 root ErrorBoundary 出错误页。
+  const messages = await commands.listChatMessages(params.assignmentId);
+  // listChatMessages 已过 canViewAssignment，这里只为算 canSend / 只读
+  // 提示再读一次 Assignment（getAssignment 对所有登录用户开放，#236）。
+  const assignment = await commands.getAssignment(params.assignmentId);
+  // 只读口径与核心一致（#27 的 decided 评论）：accepted 后只读，其余状态
+  // （含 withdrawn）双方仍可发。Operator 不是当事人，恒 canSend=false。
+  const readOnly = assignment?.status === "accepted";
+  const isParty =
+    assignment !== undefined &&
+    (user.id === assignment.requesterId || user.id === assignment.workerId);
+  // 下发前串行化：时间在服务端格式化（组件不格式化 Date）、正文按原文
+  // 下发（用户内容保存原文与原文语言，#5）、senderId 只以角色标签和
+  // mine 标记的形式出现（不下发对方 / 自己的用户 id）。
+  return {
+    lang,
+    role: user.role,
+    // Operator 外壳的顶栏显示名与侧栏入口要用。
+    userId: user.id,
+    isFinance: user.operatorPermission === "finance",
+    canSend: isParty && !readOnly,
+    readOnly,
+    messages: messages.map((message) => ({
+      id: message.id,
+      text: message.body.text,
+      senderRole:
+        assignment !== undefined && message.senderId === assignment.requesterId
+          ? ("requester" as const)
+          : ("worker" as const),
+      mine: message.senderId === user.id,
+      sentAtText: formatDateTime(message.sentAt, lang),
+    })),
+  };
+}
+
+export function meta({ loaderData }: Route.MetaArgs) {
+  // 403 时框架不走本模块的 meta（root ErrorBoundary 渲染），loaderData 是
+  // undefined：回退默认语言 en（写法同 worker.assignments.$assignmentId.tsx）。
+  return [{ title: t(loaderData?.lang ?? "en", "chat.metaTitle") }];
+}
+
+export async function action({ request, params }: Route.ActionArgs) {
+  // 跨站 POST 不能写库：先挡来源再读请求体。403 要 throw 交给 root
+  // ErrorBoundary（return 裸 Response 会变成 actionData，#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireUser(request);
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    undefined,
+    undefined,
+    getServerChat(),
+  );
+  // 畸形请求体（boundary 不符等）由 readFormData 统一收口成 400（#347）。
+  const fd = await readFormData(request);
+  // 正文先在路由里校验（共用核心的 validateChatBody，同一份实现）：失败
+  // 返回 400 供页面内联显示字典文案，不进命令层、不碰存储和通知。
+  // 非字符串（缺字段 / File）与空串、超长串在这里一并挡下。
+  try {
+    validateChatBody(fd.get("body"));
+  } catch {
+    return data({ bodyError: true }, { status: 400 });
+  }
+  try {
+    await commands.sendChatMessage(params.assignmentId, fd.get("body"));
+    return redirect(`/assignments/${params.assignmentId}/chat`);
+  } catch (error) {
+    // 409 判定不解析抛出值的形状（命令层映射过的 data 在这里 instanceof
+    // Response 不成立）：重读 Assignment，确实已 accepted 才收口成 409
+    // 冲突标记（写法同 worker.assignments.$assignmentId.tsx 的
+    // conflictOrRethrow）；其余（Operator / 非当事人的 403 等）原样抛出。
+    const latest = await commands.getAssignment(params.assignmentId);
+    if (latest !== undefined && latest.status === "accepted") {
+      return data({ conflict: true }, { status: 409 });
+    }
+    throw error;
+  }
+}
+
+// action 返回 409 时强制重读（写法同 worker.assignments.$assignmentId.tsx）：
+// 页面从可发送切到只读；400 不重读，表单留在原地显示字段错误。
+export function shouldRevalidate({
+  actionStatus,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (actionStatus === 409) {
+    return true;
+  }
+  return defaultShouldRevalidate;
+}
+
+export default function AssignmentChatPage() {
+  const { lang, role, userId, isFinance, canSend, readOnly, messages } =
+    useLoaderData<typeof loader>();
+  const actionData = useActionData<typeof action>();
+  const bodyError =
+    actionData !== undefined && "bodyError" in actionData
+      ? t(lang, "chat.error.body")
+      : undefined;
+  const conflict = actionData !== undefined && "conflict" in actionData;
+
+  const content = (
+    <div className="flex flex-col gap-4">
+      <PageHeader
+        title={t(lang, "chat.title")}
+        description={t(lang, "chat.description")}
+      />
+      {/* 消息列表：正文是 JSX 文本节点（React 默认转义），whitespace-pre-line
+          保留发送时的换行；自己的消息靠右、对方的靠左。 */}
+      {messages.length === 0 ? (
+        <Card>
+          <EmptyState
+            title={t(lang, "chat.empty.title")}
+            description={t(lang, "chat.empty.description")}
+          />
+        </Card>
+      ) : (
+        <Card>
+          <ul className="flex flex-col gap-4">
+            {messages.map((message) => (
+              <li
+                key={message.id}
+                className={`flex flex-col ${message.mine ? "items-end" : "items-start"}`}
+              >
+                <p className="text-xs text-muted-foreground">
+                  {t(lang, `common.role.${message.senderRole}`)}
+                  <span className="mx-1.5" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="tabular-nums">{message.sentAtText}</span>
+                </p>
+                <p className="max-w-[80%] rounded-control bg-muted px-3 py-2 text-sm whitespace-pre-line">
+                  {message.text}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+      {/* accepted 后只读：不渲染发送表单，显示提示（Operator 只是没有表单，
+          提示文案只描述 Assignment 已验收，不给 Operator 误导）。 */}
+      {readOnly && <p className="text-sm text-muted-foreground">{t(lang, "chat.readOnly")}</p>}
+      {conflict && (
+        <p className="text-sm text-destructive">{t(lang, "chat.readOnly")}</p>
+      )}
+      {canSend && (
+        <Card>
+          <Form method="post" className="flex flex-col gap-4">
+            <Field
+              label={t(lang, "chat.bodyLabel")}
+              error={bodyError}
+            >
+              {(control) => (
+                <Textarea
+                  name="body"
+                  required
+                  placeholder={t(lang, "chat.bodyPlaceholder")}
+                  rows={3}
+                  {...control}
+                />
+              )}
+            </Field>
+            <Button type="submit" className="self-start">
+              {t(lang, "chat.send")}
+            </Button>
+          </Form>
+        </Card>
+      )}
+    </div>
+  );
+
+  // 页面在三个角色布局之外，自己按角色选外壳（导航共用
+  // app/ui/role-navs.ts，与布局同款）。activeKey 给所属业务入口。
+  if (role === "worker") {
+    return (
+      <WorkerShell
+        title={t(lang, "chat.title")}
+        nav={workerNavItems(lang)}
+        activeKey="assignments"
+        navLabel={t(lang, "worker.shell.navLabel")}
+      >
+        {content}
+      </WorkerShell>
+    );
+  }
+  if (role === "requester") {
+    const { nav, mobileNav } = requesterNavItems(lang);
+    return (
+      <RequesterShell
+        nav={nav}
+        mobileNav={mobileNav}
+        activeKey="myJobs"
+        postJobLabel={t(lang, "common.nav.requester.postJob")}
+        postJobTo="/requester/jobs/new"
+        userMenuLabel={t(lang, "common.ui.userMenu")}
+        navLabel={t(lang, "requester.shell.navLabel")}
+        mobileNavLabel={t(lang, "requester.shell.mobileNavLabel")}
+      >
+        {content}
+      </RequesterShell>
+    );
+  }
+  return (
+    <OperatorShell
+      nav={operatorNavItems(lang, isFinance)}
+      activeKey="config"
+      operatorName={t(lang, userNameKey(userId))}
+      permissionLabel={t(
+        lang,
+        isFinance
+          ? "common.operator.permission.finance"
+          : "common.operator.permission.general",
+      )}
+      collapseLabel={t(lang, "common.ui.collapseSidebar")}
+      expandLabel={t(lang, "common.ui.expandSidebar")}
+      navLabel={t(lang, "operator.shell.navLabel")}
+      badgeLabel={t(lang, "operator.shell.badge")}
+    >
+      {content}
+    </OperatorShell>
+  );
+}

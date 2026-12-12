@@ -64,6 +64,13 @@ export default [
     // 导航入口由 #502 接上。
     route("worker/credentials", "routes/worker.credentials.tsx"),
   ]),
+  // Assignment 的聊天页（#105）：三个角色都能进（当事人收发、Operator 只
+  // 读），门禁在页面自己的 loader（canViewAssignment），所以登记在三个
+  // 角色布局之外、兜底路由之前。
+  route(
+    "assignments/:assignmentId/chat",
+    "routes/assignments.$assignmentId.chat.tsx",
+  ),
   // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
   // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root
   // ErrorBoundary 出正式错误页（app/routes/not-found.tsx）。

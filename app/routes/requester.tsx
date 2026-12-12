@@ -8,8 +8,7 @@ import type { Route } from "./+types/requester";
 import { requireRole } from "../auth/session.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
-import { ClipboardList, Plus, Receipt, Star, User } from "../ui/icons";
-import type { NavItem } from "../ui/nav";
+import { requesterNavItems } from "../ui/role-navs";
 import { RequesterShell } from "../ui/shell-requester";
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -21,42 +20,9 @@ export async function loader({ request }: Route.LoaderArgs) {
 export default function RequesterLayout() {
   const { lang } = useLoaderData<typeof loader>();
 
-  // PC 顶栏与手机底栏是同一组入口的两套摆法；「我的工单」两边 key 相同，
-  // 发布项 PC 用 postJob、手机用 post（发布页在后续票，届时两边分别高亮）。
-  const nav: NavItem[] = [
-    {
-      key: "myJobs",
-      label: t(lang, "common.nav.requester.myJobs"),
-      icon: ClipboardList,
-      to: "/requester/jobs",
-    },
-    { key: "postJob", label: t(lang, "common.nav.requester.postJob"), icon: Plus },
-    {
-      key: "favorites",
-      label: t(lang, "common.nav.requester.favorites"),
-      icon: Star,
-    },
-    {
-      key: "billing",
-      label: t(lang, "common.nav.requester.billing"),
-      icon: Receipt,
-    },
-  ];
-  const mobileNav: NavItem[] = [
-    {
-      key: "myJobs",
-      label: t(lang, "common.nav.requesterMobile.jobs"),
-      icon: ClipboardList,
-      to: "/requester/jobs",
-    },
-    { key: "post", label: t(lang, "common.nav.requesterMobile.post"), icon: Plus },
-    {
-      key: "favorites",
-      label: t(lang, "common.nav.requesterMobile.favorites"),
-      icon: Star,
-    },
-    { key: "me", label: t(lang, "common.nav.requesterMobile.me"), icon: User },
-  ];
+  // PC 顶栏与手机底栏是同一组入口的两套摆法（共用 helper 见
+  // app/ui/role-navs.ts）。
+  const { nav, mobileNav } = requesterNavItems(lang);
 
   return (
     <RequesterShell
