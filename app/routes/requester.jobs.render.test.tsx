@@ -100,6 +100,13 @@ describe("/requester/jobs 渲染（en）", () => {
 
     expect(html).toContain("Evidence submitted");
   });
+
+  it("Grab 后取消的行显示 Cancelled 徽章（common.status.cancelled，#782）", () => {
+    const html = renderJobs([{ ...ROWS[0]!, status: "cancelled" }]);
+
+    expect(html).toContain("Cancelled");
+    expect(html).not.toContain("Withdrawn");
+  });
 });
 
 describe("/requester/jobs 渲染（zh-CN）", () => {

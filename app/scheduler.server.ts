@@ -1,12 +1,16 @@
 // 调度进程入口（#662，父票 #560/#511）的纯函数部分：解析 ADVANCE_INTERVAL_MS
-// 环境变量、组装并启动 #559 的 createAdvanceScheduler。定时、不重入、单轮失败
-// 兜底都在 advance-scheduler.server.ts 里，这里只做接线和变量校验。
+// 环境变量、启动前连库检查（#788）、组装并启动 #559 的 createAdvanceScheduler。
+// 定时、不重入、单轮失败兜底都在 advance-scheduler.server.ts 里，这里只做
+// 接线和变量校验。
 //
 // import 时零副作用（不开定时器、不连库）；副作用入口在同目录的
 // scheduler-cli.ts（npm run scheduler 的构建产物），测试只 import 本模块。
 
+import type { Pool } from "pg";
+
 import { createAdvanceScheduler } from "./advance-scheduler.server";
 import type { AdvanceScheduler } from "./advance-scheduler.server";
+import { formatErrorForLog } from "./db/db-error-log";
 
 /** 间隔未设置时的默认值：每分钟推进一轮。 */
 export const DEFAULT_ADVANCE_INTERVAL_MS = 60000;
@@ -60,4 +64,45 @@ export function startScheduler(opts: {
   const scheduler = createAdvanceScheduler({ ...opts, log });
   scheduler.start();
   return scheduler;
+}
+
+/**
+ * 启动前的连库检查（#788，#781 审查）：执行一次 SELECT 1，连不上
+ * （DATABASE_URL 配错：密码错、地址连不上……）返回 false，让调度进程入口
+ * 关池、以退出码 1 退出、不启动定时器——否则进程照常驻留，每轮只记一次
+ * 认证失败，容器不重启也不告警。成功返回 true，照常启动。
+ * 日志走 formatErrorForLog：pg 认证失败的 message 带用户名、不带密码，
+ * 但不直接打整个错误对象（stack / pool.options 可能藏连接串）。
+ */
+export async function checkDatabase(
+  pool: Pick<Pool, "query">,
+  log: (line: string) => void = (line: string) => console.error(line),
+): Promise<boolean> {
+  try {
+    await pool.query("SELECT 1");
+    return true;
+  } catch (error) {
+    log(`[scheduler] 连库检查失败：${formatErrorForLog(error)}`);
+    return false;
+  }
+}
+
+/**
+ * 调度进程启动的分支逻辑（#788）：先连库检查，失败时关连接池、返回退出码 1、
+ * 不启动定时器；成功时启动定时器、返回 undefined（进程常驻）。依赖全部注入，
+ * scheduler-cli.ts 只负责把真实的连接池、关池函数和 startScheduler 传进来，
+ * 并把返回值写进 process.exitCode——这样「失败时退出码为 1、关池、不起定时器」
+ * 有测试守着，而不只靠手工验证。
+ */
+export async function bootScheduler(deps: {
+  check: () => Promise<boolean>;
+  close: () => Promise<void>;
+  start: () => void;
+}): Promise<number | undefined> {
+  if (!(await deps.check())) {
+    await deps.close();
+    return 1;
+  }
+  deps.start();
+  return undefined;
 }
