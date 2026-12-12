@@ -10,6 +10,15 @@ export async function switchLang(
   lang: Lang,
   redirectTo = "/",
 ): Promise<void> {
+  // form.submit() 只是发起导航，evaluate 不会等它：POST /lang → 302 →
+  // GET redirectTo。不等这次导航提交并加载完，紧接着的 page.goto 会被
+  // 它打断（"interrupted by another navigation"，CI run 48970921438）。
+  // redirectTo 常与当前地址相同，所以不能用 waitForURL，改等主框架的
+  // 下一次 framenavigated（重定向后的最终文档提交时触发）再等 load。
+  const navigated = page.waitForEvent(
+    "framenavigated",
+    (frame) => frame === page.mainFrame(),
+  );
   await page.evaluate(
     ({ lang, redirectTo }) => {
       const form = document.createElement("form");
@@ -27,4 +36,6 @@ export async function switchLang(
     },
     { lang, redirectTo },
   );
+  await navigated;
+  await page.waitForLoadState("load");
 }
