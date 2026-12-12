@@ -889,7 +889,17 @@ test.describe.serial("主链路", () => {
       // skilled 最少完成单数改 12 保存：回本页无报错，输入框是 12，
       // 刷新（重新走 loader 现读）后仍是 12。
       await skilledMin.fill("12");
-      await page.getByRole("button", { name: "Save changes" }).click();
+      // 等保存的 POST 返回再往下：点击后 URL、输入框、无报错三条断言在
+      // 提交前就已成立，紧接的 page.goto 会打断还在路上的保存（CI 上
+      // 读回 10，见 PR #702）。
+      await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === "POST" &&
+            new URL(res.url()).pathname.startsWith("/operator/tiers"),
+        ),
+        page.getByRole("button", { name: "Save changes" }).click(),
+      ]);
       await expect(page).toHaveURL(/\/operator\/tiers$/);
       await expect(skilledMin).toHaveValue("12");
       await expect(
