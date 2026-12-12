@@ -557,6 +557,21 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         { price, fee },
       );
 
+      // 开放阶段（#741）：发布时按当时配置与「有没有符合条件的候选」
+      // （口径在 open-phase-candidates，#15 的决定 2）算出 Favorite
+      // 专属期与 Priority Window 的截止时刻，随 Job 存进
+      // job_open_phases；读取方与当前时刻比较，不起定时器（多实例
+      // 约束）。时刻用上面的 now（= job.publishedAt），不再读时钟。动态
+      // import：本模块经 core/marketplace 会打进前端包，候选判定连带
+      // worker-visibility（nz-suburbs 约 234KB 数据表）不能静态引入
+      // （约束同 new-job-push.ts 的头注释）。网关失败的 Job 也会留下
+      // 这条记录（本票只算和存，不影响可见性）；这里写失败也不回滚
+      // 已落库的 Job（job_open_phases 指向 jobs 的外键，只能在 Job
+      // 落库后写）。
+      const { openPhaseForNewJob } = await import("./open-phase-candidates");
+      const phase = await openPhaseForNewJob(repo, job, now);
+      await repo.saveJobOpenPhase(job.id, phase);
+
       try {
         const intent = await payments.createPaymentIntent({
           jobId: job.id,

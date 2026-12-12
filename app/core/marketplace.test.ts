@@ -41,6 +41,9 @@ import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import { MAX_PHOTOS } from "./photo-limits";
 import { DEFAULT_TIER_RULES } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
+import { computeOpenPhases } from "./open-phase";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
+import type { JobOpenPhase, OpenPhaseConfig } from "./ports/open-phase";
 import type {
   Category,
   Job,
@@ -50,6 +53,8 @@ import type {
   PaymentGateway,
   PhotoStore,
   SmsSender,
+  TierRule,
+  WorkerProfile,
 } from "./ports";
 import { CategoryNotFoundError } from "./ports";
 import {
@@ -762,6 +767,118 @@ describe("publishJob", () => {
       categoryId: id,
     });
     expect(job.category).toEqual(snapshotOf(category));
+  });
+});
+
+describe("publishJob 开放阶段（#741）", () => {
+  // 候选 Worker 的基准资料（照 worker-visibility.test.ts 的 baseProfile）：
+  // 家在 Mount Eden / Auckland，离基准 Job 的 Ōtāhuhu 约 10.51 km，半径 15
+  // 在 Service Area 内、半径 10 在外；categoryIds 带 publishInput 的
+  // test-zero-fee，Job 不要求 Equipment，空列表即满足。
+  function candidateProfile(
+    overrides: Partial<WorkerProfile> = {},
+  ): WorkerProfile {
+    return {
+      userId: "w-cand",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: [ZERO_FEE_CATEGORY_ID],
+      equipment: [],
+      ...overrides,
+    };
+  }
+
+  /** 基准 Job：publishInput 加 Ōtāhuhu 地址，候选可见性按它判定（ADR 0009）。 */
+  function candidateJobInput(): PublishJobInput {
+    return {
+      ...publishInput("r1"),
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    };
+  }
+
+  // 四档门槛归零、senior / certified 要求 Credential 的规则（写法照
+  // 「并发上限按 tier_rules 即时生效」#482 的 saveTierRules 用例）：
+  // 持有效 Credential 的 Worker 判到 certified（senior / certified 都算
+  // Priority 候选），没有 Credential 的最高 skilled，不会跟着变候选。
+  // 改过规则的用例在 finally 恢复默认。
+  function credentialGatedTierRules(): TierRule[] {
+    return DEFAULT_TIER_RULES.map((rule) => ({
+      ...rule,
+      minCompletedJobs: 0,
+      minAverageRating: null,
+      requiresCredential: rule.tier === "senior" || rule.tier === "certified",
+    }));
+  }
+
+  /** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
+  async function grantCertifiedCredential(
+    repo: InMemoryRepository,
+    workerId: string,
+    id: string,
+  ): Promise<void> {
+    await repo.createWorkerCredential({
+      id,
+      workerId,
+      typeId: "electrician",
+      licenceNumber: `EW-${id}`,
+      photoRef: `photo-${id}`,
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+  }
+
+  // 期望值统一按 computeOpenPhases（#736）算：发布时刻 NOW、Time Window
+  // 开始 12-09 08:00——24 小时 lead，40 分钟的阶段不触发压缩。
+  function expectedPhase(
+    config: OpenPhaseConfig,
+    hasFavoriteCandidates: boolean,
+    hasPriorityCandidates: boolean,
+  ): JobOpenPhase {
+    return computeOpenPhases({
+      publishedAt: NOW,
+      timeWindowStart: validTimeWindow().start,
+      config,
+      hasFavoriteCandidates,
+      hasPriorityCandidates,
+    });
+  }
+
+  it("两类候选都有：记录等于 computeOpenPhases 按当时（默认）配置算出的结果——favorite 30 分钟、顺接 Priority 10 分钟", async () => {
+    const { repo, marketplace } = await setup();
+    // r1 的 favorite：可见（半径 15 > 10.51 km）。
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+    try {
+      // w-senior：可见 + 有效 Credential，判到 certified。
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+      await grantCertifiedCredential(repo, "w-senior", "wc-741-a");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      const phase = await repo.getJobOpenPhase(job.id);
+      expect(phase).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, true),
+      );
+      // 绝对时刻锚定（#15 的默认口径）：NOW 起算，不压缩。
+      expect(phase?.favoriteUntil).toEqual(
+        new Date(NOW.getTime() + 30 * 60_000),
+      );
+      expect(phase?.priorityUntil).toEqual(
+        new Date(NOW.getTime() + 40 * 60_000),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 });
 
