@@ -9,6 +9,10 @@ const zhCN: Record<keyof typeof enRating, string> = {
   "worker.assignment.rating.submit": "提交评分",
   "worker.assignment.rating.rated": "已评分",
   "worker.assignment.rating.error.invalid": "请选择 1–5 的分数。",
+  // Requester 的 Job 详情页给 Worker 评分（#591）。
+  "requester.jobDetail.rating.title": "给 Worker 评分",
+  "requester.jobDetail.rating.conflict":
+    "这一单当前无法在这里评分，刷新后查看最新状态。",
 };
 
 export default zhCN;
