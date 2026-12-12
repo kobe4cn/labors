@@ -2778,6 +2778,18 @@ test.describe.serial("主链路", () => {
     // grabbed 在 Requester 侧是 Requester 视角文案（#159）。
     await expectJobStatus(page, jobId, "Worker assigned");
 
+    // #159：时间窗口单独成块——描述 Card 不含时间窗口；时间窗口在自己
+    // 的无标题 Card 里（中文覆盖见 requester.jobs.$jobId.render 测试）。
+    const descriptionCard = page
+      .locator("main .bg-card")
+      .filter({ has: page.getByRole("heading", { name: "Description" }) });
+    await expect(descriptionCard).toBeVisible();
+    await expect(descriptionCard).not.toContainText("Time Window");
+    const timeWindowCard = page
+      .locator("main .bg-card")
+      .filter({ has: page.getByText("Time Window", { exact: true }) });
+    await expect(timeWindowCard.getByRole("heading")).toHaveCount(0);
+
     await checkIn("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Checked in");
 
