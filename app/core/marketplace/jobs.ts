@@ -258,7 +258,9 @@ function normalizeRequiredEquipment(
 
 /**
  * requiredCredentials 数组的长度上限（同 #381 的 sandcastle:decided）：
- * 在去重之前判断，先挡掉巨型数组、给少量重复留余地。
+ * 在去重之前判断，先挡掉巨型数组、给少量重复留余地。只约束 Requester
+ * 的输入：发布时再并进 Category 的接单所需 Credential（#717），Job 上
+ * 最多可能是 9 项。
  */
 const MAX_REQUIRED_CREDENTIALS = 8;
 

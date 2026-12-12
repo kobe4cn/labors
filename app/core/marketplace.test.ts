@@ -1120,6 +1120,19 @@ describe("publishJob 的 requiredCredentials（#499 拆 1/2）", () => {
     expect(job.requiredCredentials).toEqual(["plumber"]);
   });
 
+  it("Category 引用类型表里没有的 id：不丢弃，排在已知类型之后", async () => {
+    const { repo, marketplace } = await setup();
+    const plumbing = await repo.getCategory("plumbing");
+    assert(plumbing !== undefined);
+    await repo.saveCategory({ ...plumbing, requiredCredential: "legacy-licence" });
+
+    const job = await marketplace.publishJob(
+      withUntrustedCredentials(licensedInput("r1"), ["police-vetting"]),
+    );
+
+    expect(job.requiredCredentials).toEqual(["police-vetting", "legacy-licence"]);
+  });
+
   it("发到没设 requiredCredential 的 Category（general-repair）：Job 上没有 requiredCredentials 键", async () => {
     const { marketplace } = await setup();
 
