@@ -2917,6 +2917,9 @@ describe("Abandonment（#631）", () => {
   it("getAssignmentForJob：放弃后再 Grab 返回在用的新那条；#402 免责退出（withdrawn 无 abandonedAt）仍返回该条（#774）", async () => {
     const { marketplace, job, assignment } = await grabbedAssignment();
     await marketplace.abandon("w1", assignment.id);
+    // 放弃后、还没人重新 Grab：没有在用的 Assignment，返回 undefined
+    // （不能退回去取被放弃的旧那条，否则原 Worker 仍被当成本单 Worker）。
+    await expect(marketplace.getAssignmentForJob(job.id)).resolves.toBeUndefined();
     const reGrabbed = await marketplace.grab("w2", job.id);
 
     // 跳过被放弃的旧记录（abandonedAt 有值），只取在用的那条。

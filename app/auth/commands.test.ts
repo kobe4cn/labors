@@ -2099,6 +2099,27 @@ describe("命令门面的角色收口", () => {
     );
   });
 
+  it("abandonAssignment：Core 抛出与状态无关的异常（如数据库错误）时原样冒出，不吞成 409（#774）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    const dbError = new Error("connection terminated unexpectedly");
+    vi.spyOn(marketplace, "abandon").mockRejectedValueOnce(dbError);
+
+    // 重读后仍属本人、仍可放弃：说明不是业务拒绝，要原样冒出让上层按
+    // 500 处理，而不是告诉 Worker「状态不可放弃」。
+    await expect(worker.abandonAssignment(assignment.id)).rejects.toBe(dbError);
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "grabbed",
+    });
+  });
+
   it("Worker 对不可见的 Job 调 grab 抛 404、Job 仍是 open：没资料、以及改到远处 suburb 后都不可见（#387）", async () => {
     const { repo, marketplace } = setup();
     const worker = commandsFor(USERS.worker, marketplace);
