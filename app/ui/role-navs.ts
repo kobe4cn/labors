@@ -9,16 +9,13 @@ import {
   Briefcase,
   ClipboardList,
   Plus,
-  Receipt,
   Settings,
   ShieldCheck,
-  Star,
   User,
-  Wallet,
 } from "./icons";
 import type { NavItem } from "./nav";
 
-/** Worker 底部标签栏的四项：已实现的给 to，收入渲染为禁用项。 */
+/** Worker 底部标签栏的三项：都有页面、都是链接（#797 隐藏了没有页面的收入项）。 */
 export function workerNavItems(lang: Lang): NavItem[] {
   return [
     {
@@ -34,11 +31,6 @@ export function workerNavItems(lang: Lang): NavItem[] {
       to: "/worker/assignments",
     },
     {
-      key: "earnings",
-      label: t(lang, "common.nav.worker.earnings"),
-      icon: Wallet,
-    },
-    {
       key: "me",
       label: t(lang, "common.nav.worker.me"),
       icon: User,
@@ -50,7 +42,8 @@ export function workerNavItems(lang: Lang): NavItem[] {
 /**
  * Requester 的两套导航：PC 顶栏与手机底栏是同一组入口的两套摆法；
  * 「我的工单」两边 key 相同，发布项 PC 用 postJob、手机用 post
- * （发布页两边分别高亮）。
+ * （发布页两边分别高亮）。收藏、账单、手机「我的」还没有页面，
+ * 随 #797 先隐藏（字典键保留，/dev/ui 演示与 #686 还要用）。
  */
 export function requesterNavItems(lang: Lang): {
   nav: NavItem[];
@@ -69,16 +62,6 @@ export function requesterNavItems(lang: Lang): {
         label: t(lang, "common.nav.requester.postJob"),
         icon: Plus,
       },
-      {
-        key: "favorites",
-        label: t(lang, "common.nav.requester.favorites"),
-        icon: Star,
-      },
-      {
-        key: "billing",
-        label: t(lang, "common.nav.requester.billing"),
-        icon: Receipt,
-      },
     ],
     mobileNav: [
       {
@@ -91,16 +74,6 @@ export function requesterNavItems(lang: Lang): {
         key: "post",
         label: t(lang, "common.nav.requesterMobile.post"),
         icon: Plus,
-      },
-      {
-        key: "favorites",
-        label: t(lang, "common.nav.requesterMobile.favorites"),
-        icon: Star,
-      },
-      {
-        key: "me",
-        label: t(lang, "common.nav.requesterMobile.me"),
-        icon: User,
       },
     ],
   };

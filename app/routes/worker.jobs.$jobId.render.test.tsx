@@ -246,8 +246,7 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).toContain('role="alert"');
     expect(html).toContain("Grab this job");
     expect(html).not.toContain("Already grabbed");
-    // 抢单入口还在（一个 form POST，与未拦截时相同），按钮不禁用
-    //（导航「收入」tab 自带 aria-disabled，不能全页 not.toContain）。
+    // 抢单入口还在（一个 form POST，与未拦截时相同），按钮不禁用。
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
     expect(html).not.toMatch(/<button[^>]*disabled/);
   });
