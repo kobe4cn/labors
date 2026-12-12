@@ -873,6 +873,18 @@ test.describe.serial("主链路", () => {
     const page = operatorPage!;
     const initialRules = await repo.listTierRules();
     try {
+      // #485：Category 配置页页头有「Tier rules」入口；点进去 URL 是
+      // /operator/tiers，顶部导航高亮 config（en 文案 "Settings"，非
+      // payouts 路径即 config）。只读不改，不影响后面的保存步骤。
+      await page.goto("/operator/categories");
+      await page.getByRole("link", { name: "Tier rules" }).click();
+      await expect(page).toHaveURL(/\/operator\/tiers$/);
+      await expect(
+        page
+          .getByRole("navigation", { name: "Operator main navigation" })
+          .getByRole("link", { name: "Settings" }),
+      ).toHaveAttribute("aria-current", "page");
+
       // 开场：四行档位；newcomer 并发上限是 run.ts 放宽后的 10，skilled
       // 最少完成单数是默认 10。
       await page.goto("/operator/tiers");
