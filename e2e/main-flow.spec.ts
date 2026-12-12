@@ -412,6 +412,30 @@ test.describe.serial("主链路", () => {
     ).toHaveText("Plumbing");
   });
 
+  // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
+  // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
+  //「我的」没有页面）；发布项还没有发布页路由，仍是禁用项（#682 下一片）。
+  test("Requester 外壳导航：PC 顶栏与手机底栏只留有页面的入口（#797）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+
+    const nav = page.getByRole("navigation", {
+      name: "Requester main navigation",
+    });
+    await expect(nav.getByRole("link")).toHaveCount(1);
+    await expect(nav.getByText("Saved workers")).toHaveCount(0);
+    await expect(nav.getByText("Billing")).toHaveCount(0);
+
+    // 手机底栏在桌面视口被 md:hidden 收起来：getByRole 默认不匹配隐藏
+    // 元素，改用 aria-label 直接定位。
+    const mobileNav = page.locator(
+      'nav[aria-label="Requester mobile navigation"]',
+    );
+    await expect(mobileNav.locator("a")).toHaveCount(1);
+    await expect(mobileNav.getByText("Saved")).toHaveCount(0);
+    await expect(mobileNav.getByText("Me")).toHaveCount(0);
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
@@ -2708,6 +2732,25 @@ test.describe.serial("主链路", () => {
     await expect(jobs).not.toHaveAttribute("aria-current", "page");
     // 设置页本体渲染出来（资料表单可见）。
     await expect(page.getByLabel("Home suburb")).toBeVisible();
+  });
+
+  // #797（外壳导航 1/3）：收入没有页面，底栏入口先隐藏——只剩 Jobs /
+  // Assignments / Me 三项链接、没有禁用项；页头标题按栏目切换：
+  //「我的工单」页显示 Assignments（与底栏当前项一致），可抢列表仍是 Jobs。
+  test("Worker 外壳导航：底栏三项无禁用项，页头标题按栏目切换（#797）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    const nav = page.locator("nav[aria-label]");
+    await expect(nav.getByRole("link")).toHaveCount(3);
+    await expect(nav.getByText("Earnings")).toHaveCount(0);
+    await expect(nav.locator("[aria-disabled]")).toHaveCount(0);
+
+    await page.goto("/worker/assignments");
+    await expect(page.locator("header h1")).toHaveText("Assignments");
+    await expect(
+      nav.getByRole("link", { name: "Assignments", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
   });
 
   // #384（Worker 设置页 /worker/me）：主链路最后一步——此前 Job 都已
