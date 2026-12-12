@@ -792,7 +792,10 @@ function withdrawForm(): FormData {
  * 才有净额可退。签到不带定位（Call-out Fee 为 0，退出只写一笔 Refund）。
  * 时间窗与 seedOpenJob 相同。
  */
-async function seedSecuredCheckedInAssignment(marketplace: Marketplace) {
+async function seedSecuredCheckedInAssignment(
+  marketplace: Marketplace,
+  options: { checkInInWindowWithLocation?: boolean } = {},
+) {
   const job = await marketplace.publishJob({
     requesterId: "requester-1",
     title: "Garden tidy-up",
@@ -805,6 +808,21 @@ async function seedSecuredCheckedInAssignment(marketplace: Marketplace) {
     },
   });
   const grabbed = await marketplace.grab("worker-1", job.id);
+  if (options.checkInInWindowWithLocation) {
+    // #403 拆 2/2：Call-out Fee 非 0 的数据——把时钟推进到时间窗内
+    // （2027-01-11T20:30Z）再带定位签到（callOutFeeFor 要求
+    // checkedInAt 落在 [start, end] 且带定位）。
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    return marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 25,
+        capturedAt: workerRouteState.clock!.now(),
+      },
+    });
+  }
   return marketplace.checkIn("worker-1", grabbed.id, {
     beforePhotos: [new Uint8Array([1])],
   });
@@ -1164,6 +1182,41 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(result.init.status).toBe(409);
     expect(result.data.conflict).toBe(true);
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  // #403 拆 2/2：最后一条 pending 已超时（还没被调度推进）时 Core 对任何
+  // pending 都拒绝完工提交（普通 Error），路由的 allowsIntent 不收窄会
+  // 冒成 500；页面此时显示「稍后刷新」，Worker 手滑重提交单也要落在 409。
+  it("最后一条 pending 已超时（还没被调度推进）时发 evidence：409，不冒 500、不推进（#403 拆 2/2）", async () => {
+    // 路由的 allowsIntent 用 new Date()、Core 用 FakeClock：两边一起钉住
+    // 再一起推进 2 小时（写法同免责退出 describe 的 beforeEach）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      workerRouteState.clock!.advance(2 * 3600_000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      // 失败路径无副作用：状态停在 checkedIn，没有写出完工凭证。
+      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      const after = await workerRouteState.repo!.getAssignment(checkedIn.id);
+      expect(after!.evidence).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("说明为空：400 note 字段错误，不回填照片和说明", async () => {
@@ -1979,6 +2032,127 @@ describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399�
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：被拒 Variation 与退出的 Call-out Fee（#403 拆 2/2）", () => {
+  beforeEach(() => {
+    // loader 的 latestVariationCountsAsRejected 用 new Date()、Core 用
+    // FakeClock：两边钉在同一起点（超时用例里再一起推进，写法同免责
+    // 退出 describe）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("最后一条被拒：rejectedVariation 为 true；签到不带定位且早于时间窗 → Call-out Fee 为 0，withdrawCallOutFee 为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { rejectedVariation: boolean; withdrawCallOutFee: string | null };
+
+    expect(result.rejectedVariation).toBe(true);
+    // seedSecuredCheckedInAssignment 的签到不带定位、早于时间窗，
+    // callOutFeeFor 为 0 → 下发 null（页面显示「不支付」）。
+    expect(result.withdrawCallOutFee).toBeNull();
+  });
+
+  it("签到带定位且在时间窗内：withdrawCallOutFee 是 formatNzd 的金额（快照 callOutFee NZ$40.00）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace, {
+      checkInInWindowWithLocation: true,
+    });
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { withdrawCallOutFee: string | null };
+
+    // general-repair 快照的 callOutFee 是 4000 分、Job 价格 12000 分，
+    // 取小后 4000 分；金额在服务端格式化成 en 的 NZ$40.00。
+    expect(result.withdrawCallOutFee).toBe("NZ$40.00");
+  });
+
+  it("最后一条 pending 未超时：rejectedVariation 为 false、withdrawCallOutFee 为 null", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { rejectedVariation: boolean; withdrawCallOutFee: string | null };
+
+    expect(result.rejectedVariation).toBe(false);
+    expect(result.withdrawCallOutFee).toBeNull();
+  });
+
+  it("最后一条 pending 已超时（还没被调度推进）：rejectedVariation 为 true（超时视为拒绝）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    workerRouteState.clock!.advance(2 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { rejectedVariation: boolean; withdrawCallOutFee: string | null };
+
+    expect(result.rejectedVariation).toBe(true);
+    // 签到不带定位，Call-out Fee 仍为 0。
+    expect(result.withdrawCallOutFee).toBeNull();
+  });
+
+  it("withdrawn 终态：rejectedVariation 为 false（退出按钮与完工表单都不再显示）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    await marketplace.withdrawAfterRejectedVariation("worker-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      rejectedVariation: boolean;
+      withdrawCallOutFee: string | null;
+    };
+
+    expect(result.status).toBe("withdrawn");
+    expect(result.rejectedVariation).toBe(false);
+    expect(result.withdrawCallOutFee).toBeNull();
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：自己的评分（#589）", () => {
   it("accepted 未评分：myRating 为 null；经 action 提交 4 后为 4", async () => {
     const { loader, action, commitLogin, marketplace } = await loadAssignment();
@@ -2086,6 +2260,8 @@ function renderPage(
     lang: "en" | "zh-CN";
     myRating?: number | null;
     pendingVariation?: { amount: string; note: string } | null;
+    rejectedVariation?: boolean;
+    withdrawCallOutFee?: string | null;
     address?: {
       street: string | null;
       suburb: string | null;
@@ -2118,6 +2294,8 @@ function renderPage(
             beforePhotos: [],
             evidence: null,
             pendingVariation: hydration.pendingVariation ?? null,
+            rejectedVariation: hydration.rejectedVariation ?? false,
+            withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
             address:
               hydration.address ??
               { street: null, suburb: null, city: null, postcode: null },
@@ -2267,6 +2445,105 @@ describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () =>
     );
     expect(html).toContain("text-destructive");
     expect(html).toContain('aria-invalid="true"');
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责退出（#403 拆 2/2）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（renderPage 共用）。 */
+  async function renderRejectedPage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  it("checkedIn 最后一条被拒（Call-out Fee 为 0）：被拒提示、免责退出按钮与「不支付」、完工凭证表单、提出 Variation 表单都在", async () => {
+    const html = await renderRejectedPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    // 被拒卡片：标题、退出表单（隐藏 intent）、「不支付 Call-out Fee」。
+    expect(html).toContain("Variation 已被拒绝");
+    expect(html).toContain('value="withdraw"');
+    expect(html).toContain("免责退出");
+    expect(html).toContain("本次退出不支付 Call-out Fee。");
+    expect(html).not.toContain("本次退出可得的 Call-out Fee");
+    // 被拒后仍可按原价继续做：完工凭证表单照常（#403 的 decided）。
+    expect(html).toContain('name="photos"');
+    // 被拒后仍显示提出 Variation 的表单（#403 的 decided）。
+    expect(html).toContain("提出 Variation");
+    expect(html).toContain('name="variationAmount"');
+    // 不是超时路径：没有超时说明与「稍后刷新」。
+    expect(html).not.toContain("超时视为拒绝");
+    expect(html).not.toContain("稍后刷新");
+  });
+
+  it("Call-out Fee 非 0：按钮旁显示金额，不出现「不支付」那句", async () => {
+    const html = await renderRejectedPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      withdrawCallOutFee: "NZ$40.00",
+    });
+
+    expect(html).toContain("本次退出可得的 Call-out Fee：");
+    expect(html).toContain("NZ$40.00");
+    expect(html).not.toContain("本次退出不支付 Call-out Fee。");
+  });
+
+  it("checkedIn 最后一条 pending 已超时：显示被拒提示、超时说明与「稍后刷新」、退出按钮；待批准卡片与完工凭证表单都不显示", async () => {
+    const html = await renderRejectedPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      rejectedVariation: true,
+      pendingVariation: { amount: "NZ$50.00", note: "需要更换水龙头" },
+      withdrawCallOutFee: null,
+    });
+
+    expect(html).toContain("Variation 已被拒绝");
+    expect(html).toContain("超时视为拒绝");
+    expect(html).toContain("稍后刷新本页即可继续提交完工凭证。");
+    expect(html).toContain('value="withdraw"');
+    expect(html).toContain("免责退出");
+    // 待批准卡片让位给被拒卡片；完工表单保持隐藏（提交会 409）。
+    expect(html).not.toContain("Variation 待批准");
+    expect(html).not.toContain('name="photos"');
+    // 有待批准项（pendingVariation 非 null），提出表单同样隐藏。
+    expect(html).not.toContain('name="variationAmount"');
+  });
+
+  it("withdrawn 终态：退出按钮与完工凭证表单都不出现，徽标是「已免责退出」", async () => {
+    const html = await renderRejectedPage({
+      status: "withdrawn",
+      lang: "zh-CN",
+    });
+
+    expect(html).toContain("已免责退出");
+    expect(html).not.toContain('value="withdraw"');
+    // 退出按钮不在（状态徽标的「已免责退出」不含裸的「免责退出」文本
+    // 节点，按钮渲染形如 >免责退出<）。
+    expect(html).not.toContain(">免责退出<");
+    expect(html).not.toContain('name="photos"');
+    expect(html).not.toContain('name="variationAmount"');
+    expect(html).not.toContain("Variation 已被拒绝");
+  });
+
+  // 英文文案抽一条（键一致由 app/i18n/index.test.ts 保证）：e2e 主链路
+  // 断言的就是这句「不支付 Call-out Fee」。
+  it("Call-out Fee 为 0（en）：显示英文「不支付」那句", async () => {
+    const html = await renderRejectedPage({
+      status: "checkedIn",
+      lang: "en",
+      rejectedVariation: true,
+      withdrawCallOutFee: null,
+    });
+
+    expect(html).toContain("Variation rejected");
+    expect(html).toContain("No Call-out Fee is paid for withdrawing.");
+    expect(html).toContain("Withdraw without penalty");
   });
 });
 
