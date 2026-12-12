@@ -134,16 +134,58 @@ function renderDetail(
   );
 }
 
+/** 把 HTML 按 Card 开标签切段（app/ui/card.tsx 的 class 固定以
+ *  bg-card 开头；详情页的 Card 平铺不嵌套，每段到下一个 Card 为止），
+ *  用来断言「某段内容在哪个 Card 里」。 */
+function cardContents(html: string): string[] {
+  const parts = html.split(/<div class="bg-card /);
+  // 第 0 段是第一个 Card 之前的外壳，丢弃。
+  return parts.slice(1);
+}
+
 describe("/requester/jobs/:jobId 渲染（en）", () => {
   it("标题、描述、状态徽章文字、时间窗口都显示", () => {
     const html = renderDetail(DETAIL);
 
     expect(html).toContain("Garden tidy-up");
     expect(html).toContain("Mow the lawn");
-    // StatusBadge 的文字（common.status.open）。
-    expect(html).toContain("Open");
+    // StatusBadge 的文字（requester.status.open，Requester 视角，#159）。
+    expect(html).toContain("Waiting for a worker");
     expect(html).toContain("9 Jan 2027, 9:00 am – 11:00 am");
     expect(html).toContain("Time Window");
+  });
+
+  it("标题旁的徽章是 Requester 视角的文字，不再是「Open」（#159）", () => {
+    const html = renderDetail(DETAIL);
+
+    // 精确到徽章元素：整页查「不含 Open」会撞上别的英文。
+    const badges = html.match(
+      /<span class="[^"]*whitespace-nowrap[^"]*">[\s\S]*?<\/span>/g,
+    );
+    expect(badges).toHaveLength(1);
+    expect(badges![0]).toContain("Waiting for a worker");
+    expect(badges![0]).not.toContain("Open");
+  });
+
+  it("时间窗口在独立的 Card 里，不挂在描述标题下面（#159）", () => {
+    const html = renderDetail(DETAIL);
+
+    const cards = cardContents(html);
+    // 描述 Card（h2 是 descriptionTitle）不含时间窗口的任何文字。
+    const descriptionCard = cards.find((card) =>
+      card.includes(">Description</h2>"),
+    );
+    expect(descriptionCard).toBeDefined();
+    expect(descriptionCard).not.toContain("Time Window");
+    expect(descriptionCard).not.toContain("9 Jan 2027");
+    // 时间窗口在自己的 Card 里：无 h2，带 timeWindowText，排在描述之前。
+    const windowIndex = cards.findIndex((card) =>
+      card.includes("9 Jan 2027, 9:00 am – 11:00 am"),
+    );
+    expect(windowIndex).toBeGreaterThan(-1);
+    expect(cards[windowIndex]).not.toContain("<h2");
+    expect(cards[windowIndex]).toContain("Time Window");
+    expect(windowIndex).toBeLessThan(cards.indexOf(descriptionCard!));
   });
 
   it("价格明细：Job 价格、Service Fee、合计三个金额分开出现", () => {
@@ -167,10 +209,11 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("Back to my jobs");
   });
 
-  it("状态用 Assignment 的文案（common.status.grabbed）", () => {
+  it("grabbed 的徽章用 Requester 视角的文字（#159）", () => {
     const html = renderDetail({ ...DETAIL, status: "grabbed", canEdit: false });
 
-    expect(html).toContain("Grabbed");
+    expect(html).toContain("Worker assigned");
+    expect(html).not.toContain(">Grabbed</span>");
   });
 });
 
@@ -181,7 +224,7 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).toContain("Garden tidy-up");
     expect(html).toContain("工单描述");
     expect(html).toContain("时间窗口");
-    expect(html).toContain("可抢");
+    expect(html).toContain("等待接单");
     expect(html).toContain("工单价格");
     expect(html).toContain("平台服务费");
     expect(html).toContain("合计应付");
@@ -190,6 +233,32 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  it("中文：徽章是「等待接单」，时间窗口在独立 Card 里（#159）", () => {
+    const html = renderDetail(DETAIL, "zh-CN");
+
+    const badges = html.match(
+      /<span class="[^"]*whitespace-nowrap[^"]*">[\s\S]*?<\/span>/g,
+    );
+    expect(badges).toHaveLength(1);
+    expect(badges![0]).toContain("等待接单");
+    expect(badges![0]).not.toContain("可抢");
+    // 描述 Card 不含时间窗口；时间窗口在自己的无 h2 Card 里、在描述之前。
+    const cards = cardContents(html);
+    const descriptionCard = cards.find((card) =>
+      card.includes(">工单描述</h2>"),
+    );
+    expect(descriptionCard).toBeDefined();
+    expect(descriptionCard).not.toContain("时间窗口");
+    expect(descriptionCard).not.toContain("9 Jan 2027");
+    const windowIndex = cards.findIndex((card) =>
+      card.includes("9 Jan 2027, 9:00 am – 11:00 am"),
+    );
+    expect(windowIndex).toBeGreaterThan(-1);
+    expect(cards[windowIndex]).not.toContain("<h2");
+    expect(cards[windowIndex]).toContain("时间窗口");
+    expect(windowIndex).toBeLessThan(cards.indexOf(descriptionCard!));
   });
 });
 

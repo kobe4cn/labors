@@ -22,6 +22,7 @@ import { PageHeader } from "../ui/page-header";
 import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
 import { requesterJobRows } from "../requester/job-rows";
+import { requesterStatusKey } from "../requester/status-label";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
 type JobRow = {
@@ -72,8 +73,13 @@ function TitleLink({ row }: { row: JobRow }) {
 }
 
 function StatusBadgeFor({ row, lang }: { row: JobRow; lang: Lang }) {
+  // Requester 视角的文案（#159）：open / grabbed / withdrawn 换成
+  // requester.status.*，其余沿用 common.status.*。
   return (
-    <StatusBadge status={row.status} label={t(lang, `common.status.${row.status}`)} />
+    <StatusBadge
+      status={row.status}
+      label={t(lang, requesterStatusKey(row.status))}
+    />
   );
 }
 
