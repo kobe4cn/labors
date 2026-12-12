@@ -47,6 +47,11 @@ export default {
   "requester.postJob.field.pickupReference": "Pickup reference",
   "requester.postJob.field.cargoSize": "Size",
   "requester.postJob.field.cargoWeightKg": "Weight (kg)",
+  // 所需 Credential（#500）：类型名来自数据库（ADR 0008），只有标签与
+  // 说明走字典。
+  "requester.postJob.field.requiredCredentials": "Required credentials",
+  "requester.postJob.field.requiredCredentials.help":
+    "Only workers who hold every selected credential can grab this job. Leave empty to allow everyone.",
   "requester.postJob.submit": "Confirm and pay",
   "requester.postJob.testPayment.title": "Test payment",
   "requester.postJob.testPayment.body":
@@ -83,6 +88,10 @@ export default {
   // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
   "requester.postJob.error.equipmentInvalid":
     "Choose equipment from the list (car, ute, van or trailer).",
+  // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
+  // 用户输入。
+  "requester.postJob.error.credentialInvalid":
+    "Choose credentials from the list.",
   // 送货字段的两个错误码（#474/#597，表单 400 与 Core 拒绝同一组）；
   // Pickup Reference 与送达地址是隐私数据，文案不回显输入值。
   "requester.postJob.error.deliveryFieldMissing": "This field is required.",

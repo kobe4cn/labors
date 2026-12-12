@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
+import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
 import { PublishJobRejectedError } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
@@ -1095,6 +1096,222 @@ describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () =
   });
 });
 
+// #500：requiredCredentials 多选接线。表单层只判「是字符串且不重复」
+//（解析与逐类恶意输入断言在 app/requester/publish-form.test.ts）；这里
+// 测 action 的契约：勾选的值传给 publishJob、经 Core 查库去重排序写进
+// Job、一项都不勾时 Job 上没有这个键、未知 / 已停用的 id 与格式不合格
+// 的字符串由 Core 拒成 400 credentialInvalid（不扣款、不建单、不记账、
+// 勾选值原样回填）、review / edit 带回勾选值、确认发布后 Job 上有这个键。
+describe("/requester/jobs/new action：requiredCredentials 多选（#500）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("发布成功：勾持牌电工和 Police Vetting，Job 的 requiredCredentials 是 [\"electrician\",\"police-vetting\"]（验收标准 1）", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.append("requiredCredentials", "electrician");
+    form.append("requiredCredentials", "police-vetting");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.requiredCredentials).toEqual(["electrician", "police-vetting"]);
+    expect(state.gateway!.charges).toEqual([
+      expect.objectContaining({ requesterId: "requester-1" }),
+    ]);
+  });
+
+  it("一项都不勾：Job 上没有 requiredCredentials 这个键（验收标准 1）", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const response = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect("requiredCredentials" in job!).toBe(false);
+  });
+
+  it.each([
+    { label: "未知 id helicopter", values: ["helicopter"] },
+    {
+      label: "格式不合格（控制字符，表单层放行、Core 拒）",
+      values: ["elec\u0000trician"],
+    },
+    {
+      label: "格式不合格（反斜杠）",
+      values: ["electrician\\"],
+    },
+    {
+      label: "格式不合格（全角斜杠近形字符）",
+      values: ["electrician／"],
+    },
+    { label: "空串", values: [""] },
+  ])(
+    "$label：400 errors.requiredCredentials = credentialInvalid，不扣款、不建单、不记账、勾选值原样回填（验收标准 2）",
+    async ({ values }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      for (const value of values) {
+        form.append("requiredCredentials", value);
+      }
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: {
+          errors: Record<string, string>;
+          values: Record<string, string>;
+          requiredCredentials: string[];
+        };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.errors).toEqual({
+        requiredCredentials: "credentialInvalid",
+      });
+      // 勾选值带回（回填复选框用）。
+      expect(result.data.requiredCredentials).toEqual(values);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  it("已停用的 id（gasfitter 被停用）：400 credentialInvalid，不扣款、不建单、不记账（验收标准 2）", async () => {
+    const { route, cookie } = await loginRequester();
+    const gasfitter = PRESET_CREDENTIAL_TYPES.find(
+      (type) => type.id === "gasfitter",
+    )!;
+    await state.repo!.saveCredentialType({ ...gasfitter, active: false });
+    const form = validForm();
+    form.append("requiredCredentials", "gasfitter");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        errors: Record<string, string>;
+        requiredCredentials: string[];
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({
+      requiredCredentials: "credentialInvalid",
+    });
+    expect(result.data.requiredCredentials).toEqual(["gasfitter"]);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("File（非字符串条目）：400 credentialInvalid（表单层拒），不扣款、不建单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = validForm();
+    form.append("requiredCredentials", new File(["x"], "oops.txt"));
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        errors: Record<string, string>;
+        requiredCredentials: string[];
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({
+      requiredCredentials: "credentialInvalid",
+    });
+    // File 在回填通道里丢掉（复选不了任何框），得到空数组。
+    expect(result.data.requiredCredentials).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it.each([
+    { label: "确认步骤（review）", intent: "review", key: "review" },
+    { label: "返回修改（edit）", intent: "edit", key: "edit" },
+  ])(
+    "$label：带回勾选值（requiredCredentials 通道），不扣款、不建单",
+    async ({ intent, key }) => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.delete("intent");
+      form.set("intent", intent);
+      form.append("requiredCredentials", "electrician");
+      form.append("requiredCredentials", "police-vetting");
+
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as {
+        data: Record<string, unknown>;
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(200);
+      expect(result.data.requiredCredentials).toEqual([
+        "electrician",
+        "police-vetting",
+      ]);
+      // review / edit 的 values 记录不含多选键（另走通道）。
+      const values = result.data[key] as Record<string, unknown>;
+      expect("requiredCredentials" in values).toBe(false);
+      expect(state.gateway!.charges).toEqual([]);
+      expect(await state.repo!.listJobs()).toEqual([]);
+    },
+  );
+
+  it("从确认步骤再次提交（publish）：勾选值不丢，Job 上有 requiredCredentials（验收标准 3）", async () => {
+    const { route, cookie } = await loginRequester();
+    // 第一步 review：确认步骤返回勾选值（渲染成 hidden 字段，见
+    // requester.jobs.new.render.test.tsx）。
+    const reviewForm = validForm();
+    reviewForm.set("intent", "review");
+    reviewForm.append("requiredCredentials", "electrician");
+    reviewForm.append("requiredCredentials", "police-vetting");
+    const review = (await route.action(
+      actionArgs(reviewForm, { Cookie: cookie }),
+    )) as unknown as { data: { requiredCredentials: string[] } };
+    expect(review.data.requiredCredentials).toEqual([
+      "electrician",
+      "police-vetting",
+    ]);
+
+    // 第二步 publish：确认页的 hidden 字段随表单再次提交。
+    const publishForm = validForm();
+    publishForm.append("requiredCredentials", "electrician");
+    publishForm.append("requiredCredentials", "police-vetting");
+    const response = (await route.action(
+      actionArgs(publishForm, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.requiredCredentials).toEqual(["electrician", "police-vetting"]);
+  });
+});
+
 // #598：送货字段接线（解析与逐类恶意输入在 #597 的
 // app/requester/publish-form.test.ts）。这里测 action 的契约：delivery
 // 发布成功把 delivery 交给 publishJob 存 7 个送货字段、缺字段 400 落到
@@ -1420,5 +1637,54 @@ describe("/requester/jobs/new loader", () => {
       data.categories.find((category) => category.id === id)!;
     expect(find("plumbing").priceGuide).toEqual({ min: 20_000, max: 40_000 });
     expect(find("delivery").priceGuide).toBeUndefined();
+  });
+
+  // #500：loader 下发 Credential 类型给「所需资质」多选。只下发启用的
+  //（listCredentialTypes 含已停用，#493：停用只是不再被新使用）、按
+  // sortOrder 排；名称按界面语言取 names（zh-TW 回落 zh-CN，先例
+  // operator.credentials），类型名存数据库不走 i18n 字典（ADR 0008）。
+  it("loader 下发 credentialTypes：只含启用的、按 sortOrder 排、只带 id 和 name；zh-CN / zh-TW 时名称取对应语言（zh-TW 回落 zh-CN）（#500）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 停用一个预置项（InMemoryRepository 构造时已装入五个预置）：下发
+    // 列表不应含它，其余顺序不变。
+    const gasfitter = PRESET_CREDENTIAL_TYPES.find(
+      (type) => type.id === "gasfitter",
+    )!;
+    await state.repo!.saveCredentialType({ ...gasfitter, active: false });
+
+    const en = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(en.credentialTypes).toEqual([
+      { id: "electrician", name: "Licensed Electrician" },
+      { id: "plumber", name: "Licensed Plumber" },
+      { id: "police-vetting", name: "Police Vetting" },
+      { id: "public-liability", name: "Public Liability Insurance" },
+    ]);
+
+    const zhCn = await route.loader(
+      loaderArgs({
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    );
+    expect(zhCn.credentialTypes).toEqual([
+      { id: "electrician", name: "持牌电工" },
+      { id: "plumber", name: "持牌水管工" },
+      { id: "police-vetting", name: "Police Vetting" },
+      { id: "public-liability", name: "公众责任险" },
+    ]);
+
+    // zh-TW：names 只有 en / zh-CN 两键，回落 zh-CN（先例
+    // operator.credentials）。
+    const zhTw = await route.loader(
+      loaderArgs({
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-TW")}`,
+      }),
+    );
+    expect(zhTw.credentialTypes).toEqual(zhCn.credentialTypes);
   });
 });

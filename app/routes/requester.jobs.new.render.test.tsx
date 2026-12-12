@@ -11,7 +11,9 @@ import type { Lang } from "../i18n";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
 // id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
-// 配了 50–100，plumbing 故意不配，覆盖「没配就不显示」）。
+// 配了 50–100，plumbing 故意不配，覆盖「没配就不显示」；#500 起含
+// credentialTypes：id / 界面语言名称，预置五个里的四个——gasfitter 故意
+// 不放，覆盖「停用不下发」）。
 const LOADER_DATA = {
   lang: "en" as Lang,
   paymentsAvailable: true,
@@ -28,6 +30,12 @@ const LOADER_DATA = {
       name: "Plumbing",
       serviceFeeRate: { bps: 500, fixed: 30 },
     },
+  ],
+  credentialTypes: [
+    { id: "electrician", name: "Licensed Electrician" },
+    { id: "plumber", name: "Licensed Plumber" },
+    { id: "police-vetting", name: "Police Vetting" },
+    { id: "public-liability", name: "Public Liability Insurance" },
   ],
 };
 
@@ -728,5 +736,103 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
     expect(html).toContain('<input type="hidden" name="addressStreet"');
     expect(html).not.toContain("Pickup reference");
     expect(html).not.toContain("128 Ponsonby Road, Ponsonby, Auckland, 1011");
+  });
+});
+
+// #500：所需 Credential 多选。复选框按 loader 下发的 credentialTypes
+// 渲染（名称来自数据库，ADR 0008；标签与说明走 requester 字典）；400 的
+// 勾选值经单独的 requiredCredentials 通道回显、credentialInvalid 文案
+// 落在 fieldset 下；确认步骤把勾选值渲染成 hidden 字段。
+describe("/requester/jobs/new 渲染：所需 Credential（#500）", () => {
+  /** 截取某个 name 的全部 checkbox input 标签，避免 hidden input 干扰。 */
+  function checkboxTags(html: string): string[] {
+    return html.match(
+      /<input[^>]*type="checkbox"[^>]*name="requiredCredentials"[^>]*>/g,
+    ) ?? [];
+  }
+
+  it.each([
+    { label: "en", lang: "en" as Lang, label1: "Required credentials" },
+    { label: "zh-CN", lang: "zh-CN" as Lang, label1: "所需资质" },
+  ])(
+    "$label：标签与说明显示对应语言，四个复选框按下发顺序显示名称，都不勾选",
+    ({ lang, label1 }) => {
+      const html = renderNewJob(true, lang);
+
+      expect(html).toContain(label1);
+      expect(html).toContain(
+        lang === "en"
+          ? "Only workers who hold every selected credential can grab this job."
+          : "只有持有全部所选资质的工人才能抢这一单",
+      );
+      // checkbox 后紧跟名称（label 文本）；名称不含正则特殊字符。
+      for (const [id, name] of [
+        ["electrician", "Licensed Electrician"],
+        ["plumber", "Licensed Plumber"],
+        ["police-vetting", "Police Vetting"],
+        ["public-liability", "Public Liability Insurance"],
+      ]) {
+        expect(html).toMatch(new RegExp(`value="${id}"[^>]*>\\s*${name}`));
+      }
+      for (const tag of checkboxTags(html)) {
+        expect(tag).not.toContain("checked");
+      }
+    },
+  );
+
+  it("400 回填：勾选的 electrician / police-vetting 复选框带 checked，plumber 不带", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: {},
+      requiredCredentials: ["electrician", "police-vetting"],
+    });
+
+    const tags = checkboxTags(html);
+    expect(tags).toHaveLength(4);
+    const byValue = (id: string) =>
+      tags.find((tag) => tag.includes(`value="${id}"`)) ?? "";
+    expect(byValue("electrician")).toContain("checked");
+    expect(byValue("police-vetting")).toContain("checked");
+    expect(byValue("plumber")).not.toContain("checked");
+    expect(byValue("public-liability")).not.toContain("checked");
+  });
+
+  it("errors.requiredCredentials = credentialInvalid：fieldset 下显示错误文案（en / zh-CN）", () => {
+    const en = renderNewJob(true, "en", {
+      errors: { requiredCredentials: "credentialInvalid" },
+      values: {},
+      requiredCredentials: ["electrician"],
+    });
+    expect(en).toContain("Choose credentials from the list.");
+
+    const zh = renderNewJob(true, "zh-CN", {
+      errors: { requiredCredentials: "credentialInvalid" },
+      values: {},
+      requiredCredentials: ["electrician"],
+    });
+    expect(zh).toContain("请从列表里选择资质。");
+  });
+
+  it("确认步骤：勾选值渲染成 hidden 的 requiredCredentials，不再渲染复选框", () => {
+    const html = renderNewJob(true, "en", {
+      review,
+      requiredCredentials: ["electrician", "police-vetting"],
+    });
+
+    const hidden = html.match(
+      /<input[^>]*type="hidden"[^>]*name="requiredCredentials"[^>]*>/g,
+    ) ?? [];
+    expect(hidden).toHaveLength(2);
+    expect(hidden[0]).toContain('value="electrician"');
+    expect(hidden[1]).toContain('value="police-vetting"');
+    expect(checkboxTags(html)).toHaveLength(0);
+  });
+
+  it("确认步骤没带勾选值（旧 actionData）：没有 hidden 的 requiredCredentials 也不崩", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    expect(
+      html.match(/name="requiredCredentials"/g) ?? [],
+    ).toHaveLength(0);
   });
 });

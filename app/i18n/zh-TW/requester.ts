@@ -49,6 +49,11 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.pickupReference": "取貨單號",
   "requester.postJob.field.cargoSize": "貨物尺寸",
   "requester.postJob.field.cargoWeightKg": "重量（kg）",
+  // 所需 Credential（#500）：類型名來自資料庫（ADR 0008），只有標籤與
+  // 說明走字典。
+  "requester.postJob.field.requiredCredentials": "所需資質",
+  "requester.postJob.field.requiredCredentials.help":
+    "只有持有全部所選資質的工人才能搶這一單；不選則所有工人都可以搶。",
   "requester.postJob.submit": "確認並付款",
   "requester.postJob.testPayment.title": "測試付款",
   "requester.postJob.testPayment.body": "測試付款，不會真實扣款。",
@@ -76,6 +81,9 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   // Core 拒絕發佈的 Equipment 錯誤（#381）；不回顯使用者輸入。
   "requester.postJob.error.equipmentInvalid":
     "請從清單裡選擇所需設備（轎車、Ute、廂式貨車或拖車）。",
+  // 表單 400 與 Core 拒絕共用的 requiredCredentials 錯誤（#500）；不回顯
+  // 使用者輸入。
+  "requester.postJob.error.credentialInvalid": "請從清單裡選擇資質。",
   // 送貨欄位的兩個錯誤碼（#474/#597）；取貨單號與送達地址是隱私資料，
   // 文案不回顯輸入值。
   "requester.postJob.error.deliveryFieldMissing": "請填寫這一項。",

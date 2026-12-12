@@ -1,13 +1,15 @@
 // 发布表单的完整解析（#168 最小解析，#170 逐类拦下不可信输入，#228 抽出
 // 价格纯函数给发布页客户端共用，#288 追拦不可见 / 非法字符，#289 只剩
 // 不可见字符的标题 / 描述按 required，#305 加 categoryId，#382 加地址
-// 四字段，#383 加 requiredEquipment 多选）：字段是字符串、非空（标题 /
+// 四字段，#383 加 requiredEquipment 多选，#500 加 requiredCredentials
+// 多选）：字段是字符串、非空（标题 /
 // 描述按剥掉不可见字符后的值判定）、长度在上限内、无控制字符与不可见 /
 // 非法字符、价格能解析且大于 0、日期时间能按新西兰本地墙钟换算成 UTC；
 // categoryId 只判非空，格式与可用性交给 Core（#305）；地址四字段必填
 // （street / suburb / city 走 parseStrictText，postcode 另判 4 位 ASCII
 // 数字）；requiredEquipment 每项必须是预置 id 且不重复（Core 只去重不
-// 拒绝，400 只在这一层给）。
+// 拒绝，400 只在这一层给）；requiredCredentials 只判是字符串且不重复，
+// 类型存在 / 启用交给 Core 查库拒绝（#500）。
 // Core 的拒绝（开始时间在过去、领先超 60 天、开始晚于结束、Category
 // 不可用）由路由映射到字段（#225、#305）。纯函数，路由 action 与测试
 // 都直接调。
@@ -83,10 +85,11 @@ export type PublishErrorField =
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
  * #170 补长度上限与价格 0，#288 把不可见 / 非法字符也归进
- * invalidCharacters，#383 加 requiredEquipment 的 equipmentInvalid。
- * 送货字段的两个码不在这份里：价格一类直接拼
- * requester.postJob.error.${code} 的调用方（发布页与改价页的客户端
- * 提示）只对这份成立。
+ * invalidCharacters，#383 加 requiredEquipment 的 equipmentInvalid，
+ * #500 加 requiredCredentials 的 credentialInvalid（与 Core 的拒绝码
+ * 同名同义，表单 400 与 Core 拒绝走同一个码）。送货字段的两个码不在
+ * 这份里：价格一类直接拼 requester.postJob.error.${code} 的调用方
+ * （发布页与改价页的客户端提示）只对这份成立。
  */
 export type PublishErrorCode =
   | "required"
@@ -98,7 +101,8 @@ export type PublishErrorCode =
   | "invalidDate"
   | "invalidTime"
   | "invalidPostcode"
-  | "equipmentInvalid";
+  | "equipmentInvalid"
+  | "credentialInvalid";
 
 /**
  * 送货字段的错误码（#597）：缺字段 / 格式非法，直接用 Core 的两个码
@@ -131,6 +135,8 @@ export type PublishFormResult =
        * 另走这一条通道；ok 和失败两种结果都带，方便调用方回填复选框。
        */
       requiredEquipment: string[];
+      /** 勾选的 Credential（#500）：与 requiredEquipment 同一条通道。 */
+      requiredCredentials: string[];
       input: {
         title: string;
         description: string;
@@ -139,6 +145,12 @@ export type PublishFormResult =
         categoryId: string;
         /** 所需 Equipment（#383）：过表单层校验的已知 id，按提交顺序；空数组时 Core 省略这个键。 */
         requiredEquipment: EquipmentId[];
+        /**
+         * 所需 Credential（#500）：过表单层「是字符串且不重复」的判定，
+         * 按提交顺序；类型是否存在 / 启用由 Core 扣款前查库拒绝，空数组
+         * 时 Core 省略这个键。
+         */
+        requiredCredentials: string[];
         /** 地址（#382）：四个字段都 trim 过、过表单层校验；core 再 normalize 一遍。 */
         address: JobAddress;
         /**
@@ -161,6 +173,8 @@ export type PublishFormResult =
       values: Record<PublishField, string> & Partial<Record<DeliveryField, string>>;
       /** 勾选的 Equipment 原值（#383）：只含字符串条目，未知值与勾选状态回填用。 */
       requiredEquipment: string[];
+      /** 勾选的 Credential 原值（#500）：只含字符串条目，与上面同一条回填通道。 */
+      requiredCredentials: string[];
     };
 
 const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
@@ -248,6 +262,18 @@ export function readRequiredEquipment(form: FormData): string[] {
 }
 
 /**
+ * 取 requiredCredentials 多选的勾选值（#500）：与 readRequiredEquipment
+ * 同一条通道，只收字符串条目（File 复选不了任何框，回填时丢弃）；
+ * 一项都没勾时 FormData 里没有这个键，得到 []（合法）。parsePublishForm
+ * 与路由的回填共用这一份读取逻辑。
+ */
+export function readRequiredCredentials(form: FormData): string[] {
+  return form
+    .getAll("requiredCredentials")
+    .filter((value): value is string => typeof value === "string");
+}
+
+/**
  * requiredEquipment 的判定（#383）：每项都必须是预置 id 且不重复（含
  * File 等非字符串条目一律拒绝——验收要求的 400 覆盖非字符串），合法时
  * 按提交顺序返回（Core 存库前会再按 EQUIPMENT_IDS 固定顺序规范化）。
@@ -261,6 +287,30 @@ function parseRequiredEquipment(
   const ids: EquipmentId[] = [];
   for (const value of raw) {
     if (typeof value !== "string" || !isEquipmentId(value) || seen.has(value)) {
+      return null;
+    }
+    seen.add(value);
+    ids.push(value);
+  }
+  return ids;
+}
+
+/**
+ * requiredCredentials 的判定（#500）：只判「是字符串且不重复」（含 File
+ * 等非字符串条目一律拒绝——验收要求的 400 覆盖非字符串，且不能让只收
+ * 字符串的读取函数把 File 悄悄丢掉后当成「一项都不选」发布成功），
+ * 合法时按提交顺序返回。格式白名单、类型是否存在 / 启用不在这一层判：
+ * 类型列表在数据库里，表单层不查库、不做进程内缓存（Web 服务多实例），
+ * 全部交给 Core 的 normalizeRequiredCredentials 在扣款前查库拒绝
+ * （credentialInvalid）——重复值 Core 只去重不拒绝，400 只能在表单层给。
+ */
+function parseRequiredCredentials(
+  raw: FormDataEntryValue[],
+): string[] | null {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== "string" || seen.has(value)) {
       return null;
     }
     seen.add(value);
@@ -589,6 +639,15 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     errors.requiredEquipment = "equipmentInvalid";
   }
 
+  // requiredCredentials 多选（#500）：表单层只判「是字符串且不重复」，
+  // 未知 / 已停用的 id 与格式不合格的字符串交给 Core 在扣款前查库拒绝。
+  const requiredCredentials = parseRequiredCredentials(
+    form.getAll("requiredCredentials"),
+  );
+  if (requiredCredentials === null) {
+    errors.requiredCredentials = "credentialInvalid";
+  }
+
   if (
     Object.keys(errors).length > 0 ||
     title === null ||
@@ -600,7 +659,8 @@ export function parsePublishForm(form: FormData): PublishFormResult {
     addressTextParts.suburb === undefined ||
     addressTextParts.city === undefined ||
     addressPostcode === null ||
-    requiredEquipment === null
+    requiredEquipment === null ||
+    requiredCredentials === null
   ) {
     return {
       ok: false,
@@ -608,17 +668,20 @@ export function parsePublishForm(form: FormData): PublishFormResult {
       values,
       // 回填通道只收字符串条目（与勾选框能对上的只有字符串）。
       requiredEquipment: readRequiredEquipment(form),
+      requiredCredentials: readRequiredCredentials(form),
     };
   }
   return {
     ok: true,
     requiredEquipment,
+    requiredCredentials,
     input: {
       title,
       description,
       price,
       categoryId: values.categoryId,
       requiredEquipment,
+      requiredCredentials,
       address: {
         street: addressTextParts.street,
         suburb: addressTextParts.suburb,
