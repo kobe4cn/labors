@@ -2598,6 +2598,7 @@ function renderPage(
     pendingVariation?: { amount: string; note: string } | null;
     rejectedVariation?: boolean;
     withdrawCallOutFee?: string | null;
+    abandonSeverity?: "light" | "heavy" | "afterStart" | null;
     address?: {
       street: string | null;
       suburb: string | null;
@@ -2644,6 +2645,7 @@ function renderPage(
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
+            abandonSeverity: hydration.abandonSeverity ?? null,
             address:
               hydration.address ??
               { street: null, suburb: null, city: null, postcode: null },
@@ -2966,4 +2968,300 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
     expect(html).toContain("text-destructive");
     expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
   });
+});
+
+/** intent=abandon 的表单（#631 6/9）：不带其他字段。 */
+function abandonForm(): FormData {
+  const fd = new FormData();
+  fd.append("intent", "abandon");
+  return fd;
+}
+
+describe("/worker/assignments/:assignmentId loader：放弃档位（#631 6/9）", () => {
+  beforeEach(() => {
+    // 档位用 new Date()（路由没有 clock 端口）、种子推进用 FakeClock：
+    // 两边钉在同一时间再一起推进（写法同免责退出 describe 的 beforeEach），
+    // 否则用例会随真实时间漂移。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // seedOpenJob 的时间窗从 FakeClock 起点（2027-01-10T08:00Z）起 36 小时
+  // 后开始（2027-01-11T20:00Z）：起点即 light；推进 13h → 23h（heavy）；
+  // 推进 37h → 开工后 1 小时（afterStart）。
+  it.each([
+    ["grabbed、距开工 36 小时（≥24h）", 0, "grabbed", "light"],
+    ["grabbed、距开工 23 小时（<24h）", 13, "grabbed", "heavy"],
+    ["grabbed、开工后 1 小时", 37, "grabbed", "afterStart"],
+    ["checkedIn、距开工 36 小时", 0, "checkedIn", "light"],
+    ["checkedIn、开工后 30 分钟", 36.5, "checkedIn", "afterStart"],
+  ] as const)(
+    "%s：loader 在服务端算好下发 abandonSeverity",
+    async (_label, advanceHours, kind, severity) => {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const assignment =
+        kind === "grabbed"
+          ? (await seedGrabbedAssignment()).assignment
+          : await seedCheckedInAssignment(marketplace);
+      workerRouteState.clock!.advance(advanceHours * 3600_000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { abandonSeverity: string };
+
+      expect(result.abandonSeverity).toBe(severity);
+    },
+  );
+
+  it.each(["evidenceSubmitted", "accepted"] as const)(
+    "%s：abandonSeverity 为 null（页面不出放弃入口）",
+    async (status) => {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const assignment =
+        status === "evidenceSubmitted"
+          ? await seedEvidenceSubmittedAssignment(marketplace)
+          : await seedAcceptedAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { abandonSeverity: string | null };
+
+      expect(result.abandonSeverity).toBeNull();
+    },
+  );
+});
+
+describe("/worker/assignments/:assignmentId action：放弃这单（#631 6/9）", () => {
+  beforeEach(() => {
+    // 同免责退出：路由的 allowsIntent 用 new Date()、Core 用 FakeClock，
+    // 两边钉在一起，防真实时间越过 2027 后判档漂移。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(["requester-1", "operator-1"] as const)(
+    "%s POST intent=abandon：403（命令门面只对 worker 开放，页面与 .data）",
+    async (userId) => {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      for (const suffix of ["", ".data"]) {
+        const caught = await catchThrown(() =>
+          action(
+            assignmentActionArgs(
+              "a-1",
+              abandonForm(),
+              { Cookie: cookie },
+              suffix,
+            ),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    },
+  );
+
+  it("开工前放弃（grabbed、距开工 36 小时）：302 到 /worker/assignments?abandoned=1，Assignment withdrawn 带 abandonedAt、Job 回 open，不记账", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job, assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const entriesBefore = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+
+    const result = await action(
+      assignmentActionArgs(assignment.id, abandonForm(), { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/worker/assignments?abandoned=1",
+    );
+    // 状态 withdrawn + abandonedAt（FakeClock 当前时刻，非浏览器时间）。
+    const after = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(after).toMatchObject({ status: "withdrawn" });
+    expect(after!.abandonedAt).toEqual(workerRouteState.clock!.now());
+    // 开始前：Job 回 open（可被别人重新 Grab）。
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
+    // seedOpenJob 不写托管账：放弃也不该写任何账。
+    expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
+      entriesBefore,
+    );
+  });
+
+  it("开工后放弃（checkedIn、有托管）：302，Job 转 expired，SECURED 净额退给 Requester（不退 Service Fee）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    // 两边时钟一起推进到时间窗内（start 2027-01-11T20:00Z，推进 36.5h
+    // → 20:30Z）：开工后放弃。
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const entriesBefore = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+
+    const result = await action(
+      assignmentActionArgs(checkedIn.id, abandonForm(), { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      "/worker/assignments?abandoned=1",
+    );
+    expect(await assignmentStatus(checkedIn.id)).toBe("withdrawn");
+    // 开始后：Job 过期（不再回 open）。
+    expect(
+      (await workerRouteState.repo!.getJob(checkedIn.jobId))!.status,
+    ).toBe("expired");
+    // 发布写了 SECURED 12000 + FEE 两笔：放弃只退 SECURED 净额（ADR
+    // 0004：Service Fee 不退），一笔。
+    const entries = await workerRouteState.repo!.listLedgerEntries();
+    expect(entries).toHaveLength(entriesBefore + 1);
+    expect(entries.slice(-1)[0]).toMatchObject({
+      memo: "Refund Secured Amount (Abandonment)",
+      from: `SECURED:${checkedIn.jobId}`,
+      to: "REQUESTER:requester-1",
+      amount: 12_000,
+    });
+  });
+
+  it("不可放弃的状态（evidenceSubmitted）提交 abandon：409（{ conflict: true }），状态不变、不记账、不冒 500", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const submitted = await seedEvidenceSubmittedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const entriesBefore = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+
+    const result = (await action(
+      assignmentActionArgs(submitted.id, abandonForm(), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(submitted.id)).toBe("evidenceSubmitted");
+    expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
+      entriesBefore,
+    );
+  });
+
+  it("已放弃过再提交：409，账本不再变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const first = await action(
+      assignmentActionArgs(checkedIn.id, abandonForm(), { Cookie: cookie }),
+    );
+    expect((first as Response).status).toBe(302);
+    const afterFirst = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+
+    const second = (await action(
+      assignmentActionArgs(checkedIn.id, abandonForm(), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(second.init.status).toBe(409);
+    expect(second.data.conflict).toBe(true);
+    expect(await assignmentStatus(checkedIn.id)).toBe("withdrawn");
+    expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
+      afterFirst,
+    );
+  });
+
+  it("别的 Worker 对不属于自己的单放弃：404、状态不变（不冒 500）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(assignment.id, abandonForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+  });
+
+  it("不存在的 id：404（不冒 500）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(assignmentActionArgs("a-404", abandonForm(), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：放弃这单（#631 6/9）", () => {
+  // ConfirmDialog 关闭态 SSR 也会输出 children，直接查确认文案即可。
+  it.each([
+    ["light", "en", "take a light deduction from your Reliability score"],
+    ["heavy", "en", "take a heavy deduction from your Reliability score"],
+    [
+      "afterStart",
+      "en",
+      "take the heaviest deduction from your Reliability score",
+    ],
+    ["light", "zh-CN", "轻度扣减你的 Reliability 分数"],
+    ["heavy", "zh-CN", "重度扣减你的 Reliability 分数"],
+    ["afterStart", "zh-CN", "最重一档扣减 Reliability 分数，这张工单也会过期"],
+  ] as const)("档位 %s、语言 %s：按钮与确认弹窗显示对应档位文案", async (severity, lang, message) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang,
+      abandonSeverity: severity,
+    });
+
+    // 按钮与弹窗标题（en / zh-CN 的提交文案）。
+    expect(html).toContain(
+      lang === "en" ? "Abandon this assignment" : "放弃这单",
+    );
+    // 弹窗正文按档位（三档文案互不包含，见字典）。
+    expect(html).toContain(message);
+  });
+
+  it.each(["evidenceSubmitted", "accepted"] as const)(
+    "%s（abandonSeverity=null）：不出放弃按钮与任何档位文案",
+    async (status) => {
+      const { Page } = await loadAssignment();
+      const html = renderPage(Page, {
+        status,
+        lang: "en",
+        abandonSeverity: null,
+      });
+
+      expect(html).not.toContain("Abandon this assignment");
+      expect(html).not.toContain("deduction from your Reliability score");
+    },
+  );
 });

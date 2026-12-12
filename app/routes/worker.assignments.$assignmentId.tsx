@@ -501,6 +501,28 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
+  if (intent === "abandon") {
+    // 放弃这单（#631 6/9）：先按开头读到的状态预判（grabbed /
+    // checkedIn 且未放弃过），不放行直接 409，不进命令层；命令层把
+    // 「别人的单 / 不存在」映射成空体 404、「不可放弃 / 已放弃」映射成
+    // 空体 409（data(null, {status}) 是 DataWithResponseInit 不是
+    // Response，读 init.status，写法同 assignments.$assignmentId.chat），
+    // 其余原样抛。成功后跳回列表并带 ?abandoned=1：原 Worker 再开本页
+    // 会 404（Job 回 open 后不再享受本单 Worker 例外），不能回本页。
+    if (!allowsIntent("abandon", assignment)) {
+      return data({ conflict: true }, { status: 409 });
+    }
+    try {
+      await commands.abandonAssignment(params.assignmentId);
+      return redirect("/worker/assignments?abandoned=1");
+    } catch (error) {
+      if ((error as { init?: ResponseInit } | null)?.init?.status === 409) {
+        return data({ conflict: true }, { status: 409 });
+      }
+      throw error;
+    }
+  }
+
   if (intent === "rate") {
     // 分数先过正则（#587）：直接 Number() 会放行 " 3"、"+3"、"3e0"、
     // "0x3" 一类形态。getAll 挡重复字段，typeof 挡缺字段与 File（表单值
@@ -540,8 +562,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 既不是 checkIn、evidence、proposeVariation、withdraw 也不是 rate 的
-  // intent：只可能是手工构造的请求体。
+  // 既不是 checkIn、evidence、proposeVariation、withdraw、abandon 也不是
+  // rate 的 intent：只可能是手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
@@ -706,9 +728,14 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
+  const submit = useSubmit();
+  const navigation = useNavigation();
+  const [abandonOpen, setAbandonOpen] = useState(false);
+  // 提交期间禁用按钮（防双击重复 POST），写法同 requester 详情的取消。
+  const busy = navigation.state !== "idle";
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
   // 四个字段都没有，地址卡片整块不渲染。
   const addressLine = [
@@ -1196,6 +1223,40 @@ export default function WorkerAssignmentPage() {
             {t(lang, "worker.assignment.rating.rated")}
             <span className="ml-2 text-foreground tabular-nums">{myRating}</span>
           </p>
+        </Card>
+      )}
+      {/* 放弃这单（#631 6/9）：grabbed / checkedIn 都有（loader 的
+          abandonSeverity 非空就是这两个状态；有待批准或被拒的 Variation
+          也可以放弃，#19 决定），所以独立一张卡放在页面末尾，不塞进
+          各状态的操作卡片、也不和 rejectedVariation 的免责退出卡片混在
+          一起（那是另一条不扣分的路径）。destructive 按钮 + 确认弹窗
+          （MASTER.md 第 7 节），确认正文按服务端算好的档位显示
+          Reliability 后果；POST 用 useSubmit 提交到本路由（action "."，
+          写法同 requester 详情的取消确认）。 */}
+      {abandonSeverity !== null && (
+        <Card>
+          <Button
+            variant="destructive"
+            disabled={busy}
+            onClick={() => setAbandonOpen(true)}
+          >
+            {t(lang, "worker.assignment.abandon.submit")}
+          </Button>
+          <ConfirmDialog
+            open={abandonOpen}
+            onOpenChange={setAbandonOpen}
+            tone="destructive"
+            title={t(lang, "worker.assignment.abandon.confirmTitle")}
+            confirmLabel={t(lang, "worker.assignment.abandon.confirm")}
+            cancelLabel={t(lang, "worker.assignment.abandon.cancel")}
+            onConfirm={() => {
+              const formData = new FormData();
+              formData.set("intent", "abandon");
+              submit(formData, { method: "post", action: "." });
+            }}
+          >
+            <p>{t(lang, `worker.assignment.abandon.severity.${abandonSeverity}`)}</p>
+          </ConfirmDialog>
         </Card>
       )}
     </div>

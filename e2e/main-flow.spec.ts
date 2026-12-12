@@ -1854,6 +1854,65 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // Worker 放弃这单（#631 6/9，票面 Browser check 的主链路版）：夹具发布
+  // （时间窗从明天起 → 距开工 ≥24 小时，轻度档）+ 夹具抢，UI 上打开
+  // Assignment 详情点「放弃这单」→ 确认框显示轻度扣减文案 → 确认后 302
+  // 到 /worker/assignments?abandoned=1 出现「已放弃」提示、这单不在
+  // 进行中；Job 回 open，worker-2 的详情页按钮恢复 Grab this job。
+  // 重度 / 最重两档与「开工后放弃会过期并退款」由路由测试覆盖（夹具
+  // 的时间窗无法推进到开工后）。
+  test("Worker 在 Assignment 详情放弃这单：确认框按档位提示，成功后列表显示已放弃（#631 6/9）", async () => {
+    const page = workerPage!;
+    const abandonJob = await publishE2eJob("requester-1", "E2E abandon job");
+    const abandonAssignment = await grab("worker-1", abandonJob.id);
+
+    // 1. 详情页有放弃入口；点开确认框，正文是轻度档文案（Reliability
+    //    轻度扣减、不含「工单会过期」）。
+    await page.goto(`/worker/assignments/${abandonAssignment.id}`);
+    await page
+      .getByRole("button", { name: "Abandon this assignment" })
+      .click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByText(
+        "take a light deduction from your Reliability score",
+      ),
+    ).toBeVisible();
+    await expect(dialog).not.toContainText("will expire");
+
+    // 2. 确认：提交 intent=abandon，302 到 /worker/assignments?abandoned=1，
+    //    顶部出现「已放弃」提示（此后再开旧详情页会 404，所以停在列表）。
+    await dialog
+      .getByRole("button", { name: "Abandon this assignment" })
+      .click();
+    await expect(page).toHaveURL(/\/worker\/assignments\?abandoned=1$/);
+    await expect(page.getByText("Assignment abandoned.")).toBeVisible();
+
+    // 3. 这单不在进行中：归到已完成一段，徽章 Withdrawn。
+    const card = page.locator(
+      `a[href="/worker/assignments/${abandonAssignment.id}"]`,
+    );
+    await expect(card).toBeVisible();
+    await expect(card.getByText("Withdrawn", { exact: true })).toBeVisible();
+    const inProgress = page.locator("section", {
+      has: page.getByRole("heading", { name: "In progress" }),
+    });
+    await expect(
+      inProgress.locator(
+        `a[href="/worker/assignments/${abandonAssignment.id}"]`,
+      ),
+    ).toHaveCount(0);
+
+    // 4. Job 回 open：worker-2 的可抢详情页按钮恢复 Grab this job
+    //    （放弃前是禁用的 Already grabbed）。
+    const other = worker2Page!;
+    await other.goto(`/worker/jobs/${abandonJob.id}`);
+    await expect(
+      other.getByRole("button", { name: "Grab this job" }),
+    ).toBeEnabled();
+  });
+
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
   // operator-2 在 Painting 编辑页点「停用」→ 列表状态变 Inactive；requester-1
   // 的发布页下拉不再出现 Painting；回来点「启用」→ 状态回 Active、下拉恢复。
