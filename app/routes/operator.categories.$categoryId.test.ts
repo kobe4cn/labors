@@ -309,6 +309,27 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
     expect(saved!.names).toEqual(names);
   });
 
+  it("保存参数保留已有的 requiredCredential：不被清掉（#716）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const plumbing = (await state.repo!.getCategory("plumbing"))!;
+    await state.repo!.saveCategory({
+      ...plumbing,
+      id: "test-gasfitting",
+      requiredCredential: "plumber",
+    });
+
+    const response = (await route.action(
+      actionArgs("test-gasfitting", editForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    // 参数更新为表单值，接单门槛原样保留（编辑表单里还没有这个字段）。
+    const saved = await state.repo!.getCategory("test-gasfitting");
+    expect(saved!.callOutFee).toBe(9000);
+    expect(saved!.requiredCredential).toBe("plumber");
+  });
+
   it("保存前已存在的 Job：category 快照不变（saveCategory 不回写旧 Job）", async () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");

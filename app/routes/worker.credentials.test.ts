@@ -338,12 +338,17 @@ describe("/worker/credentials loader：状态与到期提醒（假时钟）", ()
     // 顶部提醒本身（role="alert"）出现，而不只是状态徽章的同名文字。
     expect(html).toContain('role="alert"');
     expect(html).toContain("Expiring soon");
-    // 2027-03-12T08:00Z 是 NZ 本地 12 Mar 21:00（NZDT +13），localDayKey 2027-03-12。
-    expect(html).toContain("2027-03-12");
+    // 2027-03-12T08:00Z 是 NZ 本地 12 Mar 21:00（NZDT +13），localDayKey
+    // 2027-03-12；页面按界面语言格式化（#730），原始 dayKey 不再出现。
+    expect(html).toContain("12 Mar 2027");
+    expect(html).not.toContain("2027-03-12");
     expect(html).toContain("Licensed Electrician");
+    // 卡片是带可访问名称的 region（#730：e2e 按 role 定位，不依赖 DOM 层级；
+    // aria-label 只放类型名，执照号是隐私数据不进可访问名称）。
+    expect(html).toContain('<section aria-label="Licensed Electrician"');
     // 中文界面：提醒文案把 {type} / {date} 换成类型与日期。
     expect(renderPage(Page, { ...data, lang: "zh-CN" })).toContain(
-      "将于2027-03-12到期",
+      "将于2027年3月12日到期",
     );
 
     // 到期那一刻起：expired，提醒消失。
@@ -364,7 +369,7 @@ describe("/worker/credentials loader：到期日显示与 Operator 填的日期�
     vi.useRealTimers();
   });
 
-  it("Operator 填 2027-02-01（入库为次日 NZ 00:00）：列表与提醒都显示 2027-02-01，不是 2027-02-02", async () => {
+  it("Operator 填 2027-02-01（入库为次日 NZ 00:00）：列表与提醒都显示 2027年2月1日，不是 2027-02-02", async () => {
     const { loader, commitLogin, Page } = await loadPage();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const pending = await seedCredential("worker-1");
@@ -384,7 +389,9 @@ describe("/worker/credentials loader：到期日显示与 Operator 填的日期�
     expect(data.rows[0].state).toBe("expiringSoon");
     expect(data.rows[0].expiresOn).toBe("2027-02-01");
     const html = renderPage(Page, { ...data, lang: "zh-CN" });
-    expect(html).toContain("将于2027-02-01到期");
+    // 提醒与列表里的到期日都按界面语言格式化（#730），原始 dayKey 不出现。
+    expect(html).toContain("将于2027年2月1日到期");
+    expect(html).not.toContain("2027-02-01");
     expect(html).not.toContain("2027-02-02");
   });
 });

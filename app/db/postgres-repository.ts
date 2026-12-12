@@ -162,7 +162,8 @@ function jobPaymentFromRow(row: JobPaymentRow): JobPayment {
 /**
  * categories 行到 Category 的映射：费率从 fee_bps / fee_fixed 两列拼回
  * 结构；Price Guide 两列同 NULL 时不放键（同 jobFromRow 的约定）；
- * names 为 NULL 时不放键（预置类目继续用 i18n 字典，ADR 0008）。
+ * names / requiredCredential 为 NULL 时不放键（预置类目继续用 i18n
+ * 字典取名，ADR 0008；预置不设接单门槛，#716）。
  */
 function categoryFromRow(row: CategoryRow): Category {
   const category: Category = {
@@ -181,13 +182,17 @@ function categoryFromRow(row: CategoryRow): Category {
   if (row.names !== null) {
     category.names = row.names;
   }
+  if (row.requiredCredential !== null) {
+    category.requiredCredential = row.requiredCredential;
+  }
   return category;
 }
 
 /**
  * Category 到 categories 行的映射（categoryFromRow 的反向）：
- * Price Guide / names 不写键时两列存 NULL；null 也写进 values——
- * saveCategory 覆盖保存可以把名称清空（回到 i18n 字典取名）。
+ * Price Guide / names / requiredCredential 不写键时列存 NULL；null 也
+ * 写进 values——saveCategory 覆盖保存可以把名称清空（回到 i18n 字典
+ * 取名）、把接单门槛清掉。
  */
 function categoryValues(category: Category) {
   return {
@@ -203,6 +208,7 @@ function categoryValues(category: Category) {
     evidenceType: category.evidenceType,
     active: category.active,
     names: category.names ?? null,
+    requiredCredential: category.requiredCredential ?? null,
   };
 }
 

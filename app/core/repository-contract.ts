@@ -434,7 +434,7 @@ export function repositoryContract(
       },
     );
 
-    it("saveCategory 按 id 新增 / 覆盖：getCategory 原样读回，覆盖时 Price Guide 与 names 可清空", async () => {
+    it("saveCategory 按 id 新增 / 覆盖：getCategory 原样读回，覆盖时 Price Guide、names 与 requiredCredential 可清空", async () => {
       // 契约自建的行用 test- 前缀 + 随机 id：不覆盖预置，且 categories
       // 不进 reset（迁移预置不能被清），残留行不能影响其他用例。
       const id = `test-${crypto.randomUUID()}`;
@@ -448,6 +448,7 @@ export function repositoryContract(
         warrantyDays: 14,
         serviceFeeRate: { bps: 300, fixed: 0 },
         evidenceType: "before-after",
+        requiredCredential: "plumber",
         active: true,
       };
       expect(await repo.saveCategory(category)).toEqual(category);
@@ -457,7 +458,8 @@ export function repositoryContract(
         category,
       );
 
-      // 覆盖：改参数、停用、Price Guide 与 names 清空（读回没有这两个键）。
+      // 覆盖：改参数、停用、Price Guide / names / requiredCredential 清空
+      //（读回没有这三个键；不设时对象上不能留 undefined 值的键）。
       const updated: Category = {
         id,
         sortOrder: 900,
@@ -473,6 +475,7 @@ export function repositoryContract(
       expect(read).toEqual(updated);
       expect(read).not.toHaveProperty("priceGuide");
       expect(read).not.toHaveProperty("names");
+      expect(read).not.toHaveProperty("requiredCredential");
     });
 
     it("createCategory 只插入：新 id 建成读回一致（含 names），已有 id（含预置）返回 duplicate-id 且不动原行", async () => {

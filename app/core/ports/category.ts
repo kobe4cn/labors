@@ -28,6 +28,8 @@ export interface CategoryParams {
   warrantyDays: number;
   serviceFeeRate: ServiceFeeRate;
   evidenceType: CategoryEvidenceType;
+  /** Credential 类型 id，接单所需（#183）：不设时 Worker 无此门槛。 */
+  requiredCredential?: string;
 }
 
 /**
