@@ -171,6 +171,8 @@ export default {
     "Approved additional amount",
   "requester.jobDetail.variation.approve": "Approve",
   "requester.jobDetail.variation.reject": "Reject",
+  "requester.jobDetail.variation.approvedSection":
+    "Approved variations (charged separately, not included in the total above)",
   "requester.jobDetail.variation.rejected": "Rejected",
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":

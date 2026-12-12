@@ -180,8 +180,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       : {
           amount: latestVariation.amount,
           noteText: latestVariation.note.text,
-          status: latestVariation.status,
+          // 满 2 小时的 pending 按规则视为拒绝；调度推进前库里仍是
+          // pending，这里按「已拒绝」展示，免得页面什么都不显示（#602 验收）。
+          status:
+            latestVariation.status === "pending" &&
+            assignment !== undefined &&
+            isVariationExpired(assignment, new Date())
+              ? ("rejected" as const)
+              : latestVariation.status,
         };
+  // 页面上这条 Variation 的序号（#602 验收）：批准 / 拒绝表单带回，
+  // action 比对当前最后一条，页面过期时不会按另一条新提的金额扣款。
+  const variationIndex =
+    assignment === undefined ? null : assignment.variations.length - 1;
   const variationActionable =
     assignment !== undefined &&
     assignment.status === "checkedIn" &&
@@ -223,6 +234,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     serviceFeeCents: row.serviceFeeCents,
     publishServiceFeeCents: row.serviceFeeCents - variationServiceFeeCents,
     variation,
+    variationIndex,
     variationActionable,
     pendingVariationFeeCents,
     approvedVariationCents,
@@ -408,6 +420,16 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (assignment === undefined) {
       return data({ conflict: true, intent }, { status: 409 });
     }
+    // 页面带回的 Variation 序号（#602 验收）：与当前最后一条不符说明
+    // 页面已过期（原来那条已被拒 / 超时，Worker 又提了新的一条），
+    // 按冲突处理，不按新那条的金额扣款或拒绝。不带时沿用 #601 的契约。
+    const variationIndex = form.get("variationIndex");
+    if (
+      variationIndex !== null &&
+      variationIndex !== String(assignment.variations.length - 1)
+    ) {
+      return data({ conflict: true, intent }, { status: 409 });
+    }
     // 批准要向网关补付追加金额：网关未接入（生产）时在调命令前拦下
     //（同 changePrice 加价的思路），Core 的 charge 会抛错冒成 500。
     // 拒绝不扣款，不查网关。
@@ -484,6 +506,7 @@ export default function RequesterJobDetailPage() {
     serviceFeeCents,
     publishServiceFeeCents,
     variation,
+    variationIndex,
     variationActionable,
     pendingVariationFeeCents,
     approvedVariationCents,
@@ -626,8 +649,13 @@ export default function RequesterJobDetailPage() {
         {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
            （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行），不加
             总计行——四项合并成一个数违反 ADR 0004 第 4 条。 */}
+        {/* 小节标题与分隔线（#602 验收）：追加两行紧贴在「合计应付」下方时
+            容易被读成合计已含追加；单列一节并写明另行扣款、不含在上方合计。 */}
         {approvedVariationCents > 0 && (
-          <div className="mt-2 text-sm">
+          <div className="mt-3 border-t border-border pt-3 text-sm">
+            <p className="pb-1 font-medium">
+              {t(lang, "requester.jobDetail.variation.approvedSection")}
+            </p>
             <div className="flex items-baseline justify-between gap-4 py-1.5">
               <span className="text-muted-foreground">
                 {t(lang, "requester.jobDetail.variation.approvedAmountLabel")}
@@ -677,6 +705,11 @@ export default function RequesterJobDetailPage() {
             {paymentAvailable && pendingVariationFeeCents !== null && (
               <Form method="post">
                 <input type="hidden" name="intent" value="approveVariation" />
+                <input
+                  type="hidden"
+                  name="variationIndex"
+                  value={variationIndex ?? ""}
+                />
                 <Button type="submit" disabled={busy}>
                   {t(lang, "requester.jobDetail.variation.approve")}
                 </Button>
@@ -684,6 +717,11 @@ export default function RequesterJobDetailPage() {
             )}
             <Form method="post">
               <input type="hidden" name="intent" value="rejectVariation" />
+              <input
+                type="hidden"
+                name="variationIndex"
+                value={variationIndex ?? ""}
+              />
               <Button type="submit" variant="secondary" disabled={busy}>
                 {t(lang, "requester.jobDetail.variation.reject")}
               </Button>
@@ -698,7 +736,13 @@ export default function RequesterJobDetailPage() {
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.variation.title")}
           </h2>
-          <p className="mt-2 text-sm text-muted-foreground">
+          <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5 text-sm">
+            <span className="text-muted-foreground">
+              {t(lang, "requester.jobDetail.variation.amountLabel")}
+            </span>
+            <Money cents={variation.amount} lang={lang} />
+          </div>
+          <p className="text-sm text-muted-foreground">
             {t(lang, "requester.jobDetail.variation.rejected")}
           </p>
         </Card>

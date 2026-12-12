@@ -151,6 +151,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.approvedAmountLabel": "已批准的追加金额",
   "requester.jobDetail.variation.approve": "批准",
   "requester.jobDetail.variation.reject": "拒绝",
+  "requester.jobDetail.variation.approvedSection":
+    "已批准的 Variation（另行扣款，不含在上方合计中）",
   "requester.jobDetail.variation.rejected": "已拒绝",
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":

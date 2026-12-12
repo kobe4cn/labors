@@ -34,6 +34,7 @@ const DETAIL_BASE = {
     noteText: string;
     status: "pending" | "approved" | "rejected";
   } | null,
+  variationIndex: null as number | null,
   variationActionable: false,
   pendingVariationFeeCents: null as number | null,
   approvedVariationCents: 0,
@@ -447,6 +448,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     canEdit: false,
     variationActionable: true,
     variation: { amount: 2500, noteText: "Stairs", status: "pending" },
+    variationIndex: 2,
     pendingVariationFeeCents: 125,
   };
 
@@ -465,6 +467,10 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html).toContain('name="intent" value="rejectVariation"');
     expect(html).toContain(">Approve</button>");
     expect(html).toContain(">Reject</button>");
+    // 两个表单都带回这条 Variation 的序号（#602 验收：页面过期不按新那条扣款）。
+    expect(
+      html.match(/name="variationIndex" value="2"/g),
+    ).toHaveLength(2);
   });
 
   it("待批准：价格明细的 Service Fee 用发布时的净额，不含待批准的追加（ADR 0004）", () => {
@@ -502,13 +508,20 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
       variation: { amount: 2500, noteText: "Stairs", status: "approved" },
       approvedVariationCents: 2500,
       variationServiceFeeCents: 125,
+      // 批准后账本净额含追加（900 + 125）；价格区必须用发布口径 900。
+      serviceFeeCents: 1025,
       publishServiceFeeCents: 900,
     });
 
+    expect(html).not.toContain("NZ$10.25");
     // 四个金额各出现一次；合计行仍是发布口径（12000 + 900）。
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(1);
     expect(html).toContain("Approved additional amount");
+    // 追加两行单列一节，写明不含在上方合计里（#602 验收：避免读成合计已含追加）。
+    expect(html).toContain(
+      "Approved variations (charged separately, not included in the total above)",
+    );
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
@@ -529,6 +542,8 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     });
 
     expect(html).toContain("Rejected");
+    // 写明被拒的是哪一笔。
+    expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html).not.toContain('name="intent" value="approveVariation"');
     expect(html).not.toContain('name="intent" value="rejectVariation"');
   });
@@ -586,6 +601,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     );
 
     expect(html).toContain("已批准的追加金额");
+    expect(html).toContain("已批准的 Variation（另行扣款，不含在上方合计中）");
     expect(html).toContain("追加的平台服务费");
     expect(html).not.toContain(">批准</button>");
     expect(html).not.toContain(">拒绝</button>");
@@ -603,6 +619,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     );
 
     expect(html).toContain("已拒绝");
+    expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html).not.toContain(">批准</button>");
     expect(html).not.toContain(">拒绝</button>");
   });

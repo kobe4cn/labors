@@ -153,6 +153,8 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.variation.approvedAmountLabel": "已批准的追加金額",
   "requester.jobDetail.variation.approve": "批准",
   "requester.jobDetail.variation.reject": "拒絕",
+  "requester.jobDetail.variation.approvedSection":
+    "已批准的 Variation（另行扣款，不含在上方合計中）",
   "requester.jobDetail.variation.rejected": "已拒絕",
   // 批准 / 拒絕撞上狀態變化（409）的衝突文案（含滿 2 小時視為已拒絕）。
   "requester.jobDetail.variation.conflict":
