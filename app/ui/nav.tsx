@@ -61,7 +61,8 @@ export function NavItemControl({
 
 /**
  * 底部标签栏（Worker 与 Requester 手机版共用骨架，MASTER.md 第 6 节）：
- * 图标在上、文字在下，四项平分宽度；className 用来追加响应式显隐（如 md:hidden）。
+ * 图标在上、文字在下，各项平分宽度（#797：项数随实现进度增减，
+ * 用 auto-cols-fr 均分，不再写死列数）；className 用来追加响应式显隐（如 md:hidden）。
  */
 export function TabBar({
   items,
@@ -78,7 +79,7 @@ export function TabBar({
     <nav
       aria-label={label}
       className={[
-        "grid flex-none grid-cols-4 border-t border-border bg-card pb-[env(safe-area-inset-bottom)]",
+        "grid flex-none grid-flow-col auto-cols-fr border-t border-border bg-card pb-[env(safe-area-inset-bottom)]",
         className,
       ]
         .filter(Boolean)
