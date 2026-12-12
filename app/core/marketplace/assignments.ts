@@ -12,6 +12,7 @@ import type {
   RatingSide,
 } from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
+import { validateCompletionPhotos } from "../photo-limits";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import { tierForWorker } from "../tier";
 import { hasPendingVariation, validateVariationInput, variationCapExceeded } from "../variation";
@@ -146,8 +147,10 @@ export interface AssignmentCommands {
   ): Promise<Assignment>;
   /**
    * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
-   * 张数不得少于该 Job 发布时 Category 快照的 minPhotos（默认 2，#405），
-   * 不足抛 EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
+   * 先过类型与张数上限校验（#138，validateCompletionPhotos：元素须为
+   * PhotoUpload，最多 MAX_PHOTOS 张）。张数不得少于该 Job 发布时
+   * Category 快照的 minPhotos（默认 2，#405），不足抛
+   * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
    * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
    * EvidenceRejectedError("capturedOutOfWindow")。被拒时不上传照片、不
    * 推进状态。有待批准的 Variation 时拒绝（#18）：追加金额还没定，完工
@@ -385,6 +388,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} has a pending variation; completion evidence cannot be submitted until it is responded to`,
         );
       }
+      // 完工照片先过类型与张数上限校验（#138）：必须在下限检查、拍摄
+      // 时间核对、定位解析和上传之前——伪造形状的 photos 若漏到
+      // input.photos.length 或上传循环，会 TypeError 或留下孤儿照片。
+      validateCompletionPhotos(input.photos);
       // 完工照片按发布时的 Category 快照检查最少张数（#405，
       // GLOSSARY「Completion Evidence」）：不足整单拒绝，不上传照片、
       // 不推进状态；旧 Job 没有 category 快照时按默认 2 张。

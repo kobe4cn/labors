@@ -11,6 +11,7 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "./acceptance";
+import { MAX_PHOTOS } from "./photo-limits";
 import type { Assignment, Rejection } from "./ports";
 
 const SUBMITTED_AT = new Date("2026-12-08T08:00:00.000Z");
@@ -399,6 +400,22 @@ describe("validateRejection（验收标准逐行）", () => {
         photos: [new Uint8Array([1, 2, 3]), "base64-or-ref"],
       }),
     ).not.toThrow();
+  });
+
+  it(`photos 恰好 ${MAX_PHOTOS} 张通过，第 ${MAX_PHOTOS + 1} 张被拒（#138）`, () => {
+    const atLimit = Array.from(
+      { length: MAX_PHOTOS },
+      (_, index) => `rejection-photo-${index}`,
+    );
+    expect(() =>
+      validateRejection({ ...validRejectionInput(), photos: atLimit }),
+    ).not.toThrow();
+    expect(() =>
+      validateRejection({
+        ...validRejectionInput(),
+        photos: [...atLimit, "one-too-many"],
+      }),
+    ).toThrow(/photos/);
   });
 
   it("合法理由照原文通过：反斜杠、// 开头、全角斜杠、中文；lang 不校验", () => {

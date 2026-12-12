@@ -1,12 +1,13 @@
 import { canViewAssignment } from "./assignment-view";
+import { recipientsFor } from "./marketplace/shared";
 import type { Clock, LocalizedText, Notifier, Repository, User } from "./ports";
 
 /**
  * Assignment 下 Requester 与 Worker 的平台内聊天（#27）：Grab 之后开聊，
  * Assignment 到 accepted 后只读。纯 TypeScript，不 import react-router
  * 和 drizzle（ADR 0005）；存储走独立的 ChatStore 端口（见 #27 的
- * sandcastle:decided 评论第 4 条）。页面接入在 #105，Organization
- * Member 参与在 #106。
+ * sandcastle:decided 评论第 4 条）。Organization 的 Member 也能参与
+ * （#106）；页面接入在 #105。
  */
 
 /** 正文长度上限（UTF-16 码元数）。 */
@@ -112,31 +113,46 @@ export function validateChatBody(input: unknown): string {
   return text;
 }
 
-/** 发送只限双方：Operator 能看，不能发。 */
-function canSend(
+/**
+ * 聊天参与者（#106）：双方本人，或发布该 Job 的 Organization 的
+ * Member（admin 和 member 都算，每次实时查成员关系，不缓存——
+ * ADR 0007）。Operator 不在其中：能看，不能发。
+ */
+async function isParticipant(
+  repo: ChatDeps["repo"],
   user: User,
   assignment: { requesterId: string; workerId: string },
-): boolean {
+): Promise<boolean> {
+  if (user.id === assignment.requesterId || user.id === assignment.workerId) {
+    return true;
+  }
   return (
-    user.id === assignment.requesterId || user.id === assignment.workerId
+    (await repo.getOrganizationMember(assignment.requesterId, user.id)) !==
+    undefined
   );
 }
 
 export interface ChatDeps {
   clock: Clock;
-  /** 只需要查 Assignment；可见性判断在 core（不依赖命令层）。 */
-  repo: Pick<Repository, "getAssignment">;
+  /**
+   * 查 Assignment、Job 与 Organization 成员关系（#106 的参与者判断和
+   * Requester 侧提醒收件人都实时查库）；可见性判断在 core。
+   */
+  repo: Pick<
+    Repository,
+    | "getAssignment"
+    | "getJob"
+    | "getOrganization"
+    | "getOrganizationMember"
+    | "listOrganizationMembers"
+  >;
   store: ChatStore;
   notifier: Notifier;
 }
 
 export interface Chat {
   /** 发送一条消息；校验与权限判断都在写库之前完成。 */
-  send(
-    sender: User,
-    assignmentId: string,
-    body: unknown,
-  ): Promise<ChatMessage>;
+  send(sender: User, assignmentId: string, body: unknown): Promise<ChatMessage>;
   /** 查看该 Assignment 的全部消息；accepted 后仍可查看。 */
   list(viewer: User, assignmentId: string): Promise<ChatMessage[]>;
 }
@@ -149,7 +165,10 @@ export function createChat(deps: ChatDeps): Chat {
       // 先做完所有校验（纯函数，不产生副作用），再碰存储和通知
       const text = validateChatBody(body);
       const assignment = await repo.getAssignment(assignmentId);
-      if (assignment === undefined || !canSend(sender, assignment)) {
+      if (
+        assignment === undefined ||
+        !(await isParticipant(repo, sender, assignment))
+      ) {
         throw new ChatAccessError();
       }
       if (assignment.status === "accepted") {
@@ -161,28 +180,55 @@ export function createChat(deps: ChatDeps): Chat {
         body: { text, lang: sender.lang ?? "en" },
         sentAt: clock.now(),
       });
-      // 写库成功后才提醒；只提醒对方，不提醒发送者。事件只带 Assignment
-      // 编号：正文可能含电话和地址，不进通知（#27）。通知写入失败不
-      // 影响发送：只记一条日志（#536，决定见 #468 的评论）。
-      const recipientId =
-        sender.id === assignment.requesterId
-          ? assignment.workerId
-          : assignment.requesterId;
+      // 写库成功后才提醒；不提醒发送者。Worker 发送时提醒 Requester 侧
+      // 的相关人（#106）：个人 Requester 发本人，Organization 名下的 Job
+      // 沿用 #187 的 recipientsFor 规则（发布 Member，已不是 Member 或
+      // 没记录时改发全部 admin）——不能 publish 给 orgId 这个非用户 id。
+      // 其他参与者（个人 Requester 或 Organization 的 Member）发送时只
+      // 提醒 Worker，不给 Member 群发。事件只带 Assignment 编号：正文
+      // 可能含电话和地址，不进通知（#27）。通知写入失败不影响发送：
+      // 逐个 publish、每个只记一条日志（#536，决定见 #468 的评论）。
+      // 收件人解析要查库，消息已写库，查库失败也只记日志、不让 send 抛错
+      let recipientIds: string[];
       try {
-        await notifier.publish(recipientId, {
-          kind: "chatMessage",
-          assignmentId,
-        });
+        recipientIds =
+          sender.id === assignment.workerId
+            ? (
+                await recipientsFor(
+                  { repo },
+                  assignment.requesterId,
+                  assignment.jobId,
+                )
+              ).filter((id) => id !== sender.id)
+            : [assignment.workerId];
       } catch (error) {
         const errorName = error instanceof Error ? error.name : typeof error;
         console.error(`notification chatMessage ${assignmentId}: ${errorName}`);
+        return message;
+      }
+      for (const recipientId of recipientIds) {
+        try {
+          await notifier.publish(recipientId, {
+            kind: "chatMessage",
+            assignmentId,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification chatMessage ${assignmentId}: ${errorName}`,
+          );
+        }
       }
       return message;
     },
 
     async list(viewer, assignmentId) {
       const assignment = await repo.getAssignment(assignmentId);
-      if (assignment === undefined || !canViewAssignment(viewer, assignment)) {
+      if (
+        assignment === undefined ||
+        (!canViewAssignment(viewer, assignment) &&
+          !(await isParticipant(repo, viewer, assignment)))
+      ) {
         throw new ChatAccessError();
       }
       return store.listByAssignment(assignmentId);
