@@ -2255,6 +2255,44 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
     expect(result.data.conflict).toBe(true);
     expect(await variationsOf(assignment.id)).toEqual([]);
   });
+
+  // #815（AC1，写法照 withdraw 的同名用例）：前提满足（checkedIn 且没有
+  // 待批准的 Variation）时 Core 抛的别的错误要原样冒出来，不能被
+  // allowsIntent("proposeVariation") 收窄吞成 409——把该判定改成恒 false
+  // （恒 409）时这条必须变红。错误文案不能撞 isVariationRejectedError
+  // 识别的 VariationRejectedError（那会被收口成 400）。
+  it("前提满足但 Core 抛出别的错误（如仓库写入失败）：原样抛出，不伪装成 409（#815）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const boom = new Error("database write failed");
+    const marketplaceServer = await import("../core/marketplace.server");
+    const original = marketplaceServer.getServerMarketplace;
+    const spy = vi
+      .spyOn(marketplaceServer, "getServerMarketplace")
+      .mockImplementation(() => {
+        const instance = original();
+        vi.spyOn(instance, "proposeVariation").mockRejectedValue(boom);
+        return instance;
+      });
+    try {
+      await expect(
+        action(
+          assignmentActionArgs(
+            checkedIn.id,
+            variationForm("50", "Tap replacement"),
+            { Cookie: cookie },
+          ),
+        ),
+      ).rejects.toBe(boom);
+    } finally {
+      spy.mockRestore();
+    }
+    // 失败路径无副作用：状态停在 checkedIn、不写入 Variation。
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+    expect(await variationsOf(checkedIn.id)).toEqual([]);
+  });
 });
 
 describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2）", () => {
@@ -2498,6 +2536,137 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
     expect(after!.variations[0]).toMatchObject({ status: "rejected" });
     expect(after!.variations[0]!.withdrawnAt).toBeUndefined();
     expect(await repo.listLedgerEntries()).toHaveLength(entriesBefore);
+  });
+
+  // #815（AC2①，写法照 evidence 的 #925 用例）：免责退出恰好卡在 2 小时
+  // 超时那一刻——Core 按调用时的时刻判「未超时」抛错，重读时可能刚好
+  // 跨过 2 小时。路由判超时要用调用 Core 之前的时刻（coreCalledAt），
+  // 不能在 catch 里再取 new Date()，否则会把 Core 的拒绝误判成「本该
+  // 放行」重抛成 500。
+  it("Core 判未超时抛错、重读时刚跨过 2 小时：仍按调用前的时刻判 409，状态不变、不记账（#815）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      // 两边时钟一起钉在「差 1ms 满 2 小时」：Core 与 coreCalledAt 都判
+      // 未超时，Core 在记账之前抛错。
+      workerRouteState.clock!.advance(2 * 3600_000 - 1);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const entriesBefore = (
+        await workerRouteState.repo!.listLedgerEntries()
+      ).length;
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const marketplaceServer = await import("../core/marketplace.server");
+      const originalGet = marketplaceServer.getServerMarketplace;
+      const spy = vi
+        .spyOn(marketplaceServer, "getServerMarketplace")
+        .mockImplementation(() => {
+          const instance = originalGet();
+          const real = instance.withdrawAfterRejectedVariation.bind(instance);
+          vi.spyOn(instance, "withdrawAfterRejectedVariation").mockImplementation(
+            async (...args: Parameters<typeof real>) => {
+              try {
+                return await real(...args);
+              } finally {
+                // Core 已按「未超时」拒绝；抛回路由前时间跨过 2 小时
+                workerRouteState.clock!.advance(1);
+                vi.setSystemTime(workerRouteState.clock!.now());
+              }
+            },
+          );
+          return instance;
+        });
+      try {
+        const result = (await action(
+          assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+        )) as { data: { conflict: boolean }; init: ResponseInit };
+
+        expect(result.init.status).toBe(409);
+        expect(result.data.conflict).toBe(true);
+        // 失败路径无副作用：状态停在 checkedIn、那条仍是 pending、
+        // 账本一笔不多。
+        expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+        const after = await workerRouteState.repo!.getAssignment(checkedIn.id);
+        expect(after!.variations[0]).toMatchObject({ status: "pending" });
+        expect(after!.variations[0]!.withdrawnAt).toBeUndefined();
+        expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
+          entriesBefore,
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #815（AC2②）：并发二次退出（双击 / 两个标签页）。第一个退出在第二个
+  // 的条件更新落库之前先完成：第二个的条件更新按旧快照匹配 0 行，Core
+  // 抛「已不再满足」的普通 Error；conflictOrRethrow 重读到 withdrawn，
+  // allowsIntent("withdraw") 不放行 → 409，不冒 500，账本只多一套。
+  it("并发二次退出（第一个先落地）：409，状态 withdrawn、只记一套账（Call-out Fee / Refund 各一笔）（#815）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      // 窗口内带定位签到：退出会写 Call-out Fee + Refund 两笔，「只记
+      // 一套账」的断言才有分录可数（至少一边 > 0）。
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace, {
+        checkInInWindowWithLocation: true,
+      });
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      await marketplace.rejectVariation("requester-1", checkedIn.id);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const repo = workerRouteState.repo!;
+      const entriesBefore = (await repo.listLedgerEntries()).length;
+      const original = repo.transitionAssignmentWithEntries.bind(repo);
+      // 只拦截路由这次 Core 的转移 + 记账：先让竞争方（另一个标签页）
+      // 走完整退出（嵌套调用是 spy 的第二次、不再被
+      // mockImplementationOnce 拦截，走原方法），再按原参数调原方法
+      // ——precondition 已不满足（状态已是 withdrawn），返回 undefined，
+      // Core 抛冲突错误（acceptance.ts）。
+      const spy = vi
+        .spyOn(repo, "transitionAssignmentWithEntries")
+        .mockImplementationOnce(async (next, expected, entries) => {
+          await marketplace.withdrawAfterRejectedVariation("worker-1", next.id);
+          return original(next, expected, entries);
+        });
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      // 一次竞争退出 + 一次失败的尝试
+      expect(spy).toHaveBeenCalledTimes(2);
+      const after = await repo.getAssignment(checkedIn.id);
+      expect(after!.status).toBe("withdrawn");
+      expect(after!.variations[0]!.withdrawnAt).toBeDefined();
+      // 只多一套：Call-out Fee 与 Refund 各恰好一笔（金额：Call-out Fee
+      // 4000（general-repair 快照）、Refund 12000 − 4000）。
+      const added = (await repo.listLedgerEntries()).slice(entriesBefore);
+      expect(added.filter((e) => e.memo === "Call-out Fee")).toEqual([
+        expect.objectContaining({ amount: 4_000 }),
+      ]);
+      expect(added.filter((e) => e.memo === "Refund")).toEqual([
+        expect.objectContaining({ amount: 8_000 }),
+      ]);
+      expect(added).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("别的 Worker 对不属于自己的单退出：404、状态不变（不冒 500）", async () => {
