@@ -19,6 +19,7 @@ const state = vi.hoisted(() => ({
   stores: [] as WarrantyClaimStore[],
   notifiers: [] as FakeNotifier[],
   smsNotifierDeps: [] as SmsNotifierDeps[],
+  instantWraps: [] as unknown[],
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -109,6 +110,16 @@ vi.mock("../env.server", async () => ({
   isProduction: () => state.production,
 }));
 
+// #693：包装换成记录调用的替身（返回 inner 本身）——这里只断言组装
+// 接线（非生产包、生产不包）；withInstantPayment 自身的行为在
+// app/core/fakes/instant-payment.test.ts。
+vi.mock("./fakes/instant-payment", () => ({
+  withInstantPayment: (inner: Marketplace) => {
+    state.instantWraps.push(inner);
+    return inner;
+  },
+}));
+
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.production = false;
@@ -116,6 +127,7 @@ beforeEach(() => {
   state.stores = [];
   state.notifiers = [];
   state.smsNotifierDeps = [];
+  state.instantWraps = [];
   vi.resetModules();
 });
 
@@ -149,6 +161,23 @@ describe("getServerMarketplace", () => {
   it("同一次进程内复用单例", async () => {
     const { getServerMarketplace } = await import("./marketplace.server");
     expect(getServerMarketplace()).toBe(getServerMarketplace());
+  });
+
+  it("#693：非生产包 withInstantPayment（Fake 网关下模拟 webhook），生产不包", async () => {
+    const dev = await import("./marketplace.server");
+    const devMarketplace = dev.getServerMarketplace();
+    expect(state.instantWraps).toHaveLength(1);
+    expect(state.instantWraps[0]).toBeDefined();
+
+    // 生产分支：重置模块清掉单例再组装，不能包——真实网关下由 webhook
+    // 推进（路由已按 isPaymentGatewayAvailable 返回 503）。
+    vi.resetModules();
+    state.instantWraps = [];
+    state.production = true;
+    const prod = await import("./marketplace.server");
+    const prodMarketplace = prod.getServerMarketplace();
+    expect(state.instantWraps).toHaveLength(0);
+    expect(prodMarketplace).not.toBe(devMarketplace);
   });
 
   it("生产环境：组装成功，grab 等不动钱的命令照常可用（#49 人的决定 A1）", async () => {

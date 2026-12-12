@@ -16,6 +16,7 @@ import {
   FakePaymentGateway,
   InMemoryRepository,
 } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PRESET_CATEGORIES } from "../core/category";
 import { pendingPayables } from "../core/payout-summary";
 import { formatDateTime } from "../i18n/datetime";
@@ -49,14 +50,14 @@ vi.mock("../core/marketplace.server", async () => {
   } = await import("../core/fakes");
   return {
     getServerMarketplace: () =>
-      createMarketplace({
+      withInstantPayment(createMarketplace({
         clock: (state.clock ??= new FakeClock(new Date())),
         repo: (state.repo ??= new InMemoryRepository()),
         payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-      }),
+      })),
     // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
     isPaymentGatewayAvailable: () => !state.production,
   };

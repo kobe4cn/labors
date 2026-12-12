@@ -13,6 +13,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import {
   createChat,
   InMemoryChatStore,
@@ -47,14 +48,14 @@ function setup(opts?: { sharePhotos?: boolean }) {
   const clock = new FakeClock(NOW);
   const payments = new FakePaymentGateway();
   const photos = new InMemoryPhotoStore();
-  const marketplace = createMarketplace({
+  const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments,
     notifier: new FakeNotifier(),
     photos,
     sms: new FakeSmsSender(),
-  });
+  }));
   // #250：命令门面第三个参数（Organizations）在这里造好，按用例决定传不传。
   const organizations = createOrganizations({ repo, clock });
   // #356：第四个参数（WarrantyClaims）同样按用例决定传不传；#331 起

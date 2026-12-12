@@ -47,6 +47,7 @@ import {
   FakePaymentGateway,
   FakeSmsSender,
 } from "../app/core/fakes";
+import { withInstantPayment } from "../app/core/fakes/instant-payment";
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { EQUIPMENT_IDS } from "../app/core/equipment";
 import { createMarketplace } from "../app/core/marketplace";
@@ -435,15 +436,18 @@ async function checkAddressLeak(port: number): Promise<void> {
     });
 
     // 生产构建下页面发码会 500（ConsoleSmsSender），发布页 action 也 503，
-    // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）。
-    const marketplace = createMarketplace({
-      clock: { now: () => new Date() },
-      repo,
-      payments: new FakePaymentGateway(),
-      notifier: new FakeNotifier(),
-      photos: new DiskPhotoStore(".data/photos"),
-      sms: new FakeSmsSender(),
-    });
+    // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）；
+    // #693：withInstantPayment 在 Fake 网关下模拟支付 webhook。
+    const marketplace = withInstantPayment(
+      createMarketplace({
+        clock: { now: () => new Date() },
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new DiskPhotoStore(".data/photos"),
+        sms: new FakeSmsSender(),
+      }),
+    );
     const now = Date.now();
     const job = await marketplace.publishJob({
       requesterId: requester.id,
