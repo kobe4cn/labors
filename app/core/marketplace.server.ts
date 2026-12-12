@@ -29,6 +29,7 @@ import { SmsNotifier } from "./sms-notifier";
 import {
   createWarrantyClaims,
   warrantyClaimTimeoutRule,
+  warrantyRepairTimeoutRule,
   type WarrantyClaims,
   type WarrantyClaimStore,
 } from "./warranty-claim";
@@ -117,14 +118,17 @@ export function getServerMarketplace(): Marketplace {
     // 与 getServerDisputes 共享同一个 Postgres store 单例（函数声明提升，
     // 定义在下方）。
     disputes: getServerDisputeStore(),
-    // #355 的 5 个工作日超时规则注入生产（#356）、#333 的 Recovery 90 天
+    // #355 的 5 个工作日超时规则注入生产（#356）、#758 的另派返修单
+    // 5 个工作日超时规则、#333 的 Recovery 90 天
     // 滞留规则、#391 的 Job 过期规则（#393 接线）：都在 advanceToNow 的
     // exclusive("advance") 锁里执行，规则内部不能再包 repo.exclusive。
     // store 与 getServerWarrantyClaims 用同一个单例，repo 与
-    // getServerRepository 共享账本。三条规则读写的数据互不重叠，Job 过期
-    // 规则排末尾（Warranty 超时规则之后）。
+    // getServerRepository 共享账本。四条规则读写的数据互不重叠（Warranty
+    // 两条超时分别只碰 open / accepted 的 Claim 与 assigned 的返修单），
+    // Job 过期规则排末尾（Warranty 超时规则之后）。
     dueRules: [
       warrantyClaimTimeoutRule({ store: getServerWarrantyClaimStore() }),
+      warrantyRepairTimeoutRule({ store: getServerWarrantyClaimStore() }),
       recoveryStaleRule({ repo: getServerRepository(), store: getServerWarrantyClaimStore() }),
       jobExpiryRule({ repo: getServerRepository() }),
     ],

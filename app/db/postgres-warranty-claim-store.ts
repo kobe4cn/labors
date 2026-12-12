@@ -1,4 +1,4 @@
-import { and, eq, inArray, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -16,6 +16,7 @@ import {
   type WarrantyClaimStore,
   type WarrantyClaimUpdate,
   type WarrantyRepair,
+  type WarrantyRepairStatus,
 } from "../core/warranty-claim";
 import type { NewLedgerEntry } from "../core/ledger";
 import { isPlausibleId } from "../core/ids";
@@ -100,6 +101,7 @@ function repairFromRow(row: WarrantyRepairRow): WarrantyRepair {
   };
   if (row.submittedAt !== null) repair.submittedAt = row.submittedAt;
   if (row.completedAt !== null) repair.completedAt = row.completedAt;
+  if (row.endedAt !== null) repair.endedAt = row.endedAt;
   return repair;
 }
 
@@ -324,6 +326,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
         assignedAt: repair.assignedAt,
         submittedAt: repair.submittedAt,
         completedAt: repair.completedAt,
+        endedAt: repair.endedAt,
       });
       return claimFromRow(rows[0]);
     });
@@ -331,11 +334,13 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
 
   async getRepairByClaim(claimId: string): Promise<WarrantyRepair | undefined> {
     if (!isPlausibleId(claimId)) return undefined;
+    // 最新的一张（#758 再派后旧单已超时 / 取消）：seq 倒序取第一张。
     const rows = await this.db
       .select()
       .from(schema.warrantyRepairs)
       .where(eq(schema.warrantyRepairs.claimId, claimId))
-      .orderBy(schema.warrantyRepairs.seq);
+      .orderBy(desc(schema.warrantyRepairs.seq))
+      .limit(1);
     return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
   }
 
@@ -421,6 +426,85 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       if (error instanceof RepairPreconditionFailedError) return undefined;
       throw error;
     }
+  }
+
+  async releaseRepair(
+    repairId: string,
+    to: "timedOut" | "cancelled",
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    if (!isPlausibleId(repairId)) return undefined;
+    // 事务骨架照 completeRepair：Assignment 行**无条件**先锁——释放会把
+    // 返修费从进行中占用里拿掉（activeRepairFeesForJob 同一份 SQL），并发
+    // assignRepair / guarantee 的额度检查必须与本事务在同一把锁上排队，
+    // 否则两边各读各的占用就放行超上限。返修单与 Claim 的条件 UPDATE 任一
+    // 0 行都抛哨兵错误回滚（那时另一边可能已写过，return 只会提交）。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const repairRows = await tx
+          .select({ claimId: schema.warrantyRepairs.claimId })
+          .from(schema.warrantyRepairs)
+          .where(eq(schema.warrantyRepairs.id, repairId));
+        if (repairRows[0] === undefined) return undefined;
+        const claimRows = await tx
+          .select({ assignmentId: schema.warrantyClaims.assignmentId })
+          .from(schema.warrantyClaims)
+          .where(eq(schema.warrantyClaims.id, repairRows[0].claimId));
+        if (claimRows[0] === undefined) return undefined;
+        await tx
+          .select({ id: schema.assignments.id })
+          .from(schema.assignments)
+          .where(eq(schema.assignments.id, claimRows[0].assignmentId))
+          .for("update");
+        const repairUpdated = await tx
+          .update(schema.warrantyRepairs)
+          .set({ status: to, endedAt: at })
+          .where(
+            and(
+              eq(schema.warrantyRepairs.id, repairId),
+              eq(schema.warrantyRepairs.status, "assigned"),
+            ),
+          )
+          .returning();
+        if (repairUpdated[0] === undefined) {
+          throw new RepairPreconditionFailedError();
+        }
+        // Claim 退回状态在 SQL 里由 closed_at 推导（decided）：NULL →
+        // refused（refused 从不写 closed_at），有值 → timedOut；closed_at
+        // 等其余列一律不动。
+        const claimUpdated = await tx
+          .update(schema.warrantyClaims)
+          .set({
+            status: sql`case when ${schema.warrantyClaims.closedAt} is null then 'refused' else 'timedOut' end`,
+          })
+          .where(
+            and(
+              eq(schema.warrantyClaims.id, repairRows[0].claimId),
+              eq(schema.warrantyClaims.status, "reassigned"),
+            ),
+          )
+          .returning();
+        if (claimUpdated[0] === undefined) {
+          throw new RepairPreconditionFailedError();
+        }
+        return repairFromRow(repairUpdated[0]);
+      });
+    } catch (error) {
+      if (error instanceof RepairPreconditionFailedError) return undefined;
+      throw error;
+    }
+  }
+
+  async listRepairsByStatuses(
+    statuses: readonly WarrantyRepairStatus[],
+  ): Promise<WarrantyRepair[]> {
+    if (statuses.length === 0) return [];
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyRepairs)
+      .where(inArray(schema.warrantyRepairs.status, [...statuses]))
+      .orderBy(schema.warrantyRepairs.seq);
+    return rows.map(repairFromRow);
   }
 
   async findOpenByAssignment(
