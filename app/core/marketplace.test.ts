@@ -3909,6 +3909,8 @@ describe("Variation 提出（#18）", () => {
         preconditionOf("checkedIn", assignment),
       );
 
+      const before = await repo.getAssignment(assignment.id);
+
       const rejected = marketplace.approveVariation("r1", assignment.id);
       await expect(rejected).rejects.toBeInstanceOf(VariationRejectedError);
       await expect(rejected).rejects.toMatchObject({
@@ -3924,7 +3926,7 @@ describe("Variation 提出（#18）", () => {
       expect(current?.variations).toHaveLength(2);
       expect(current?.variations[0].status).toBe("approved");
       expect(current?.variations[1].status).toBe("pending");
-      expect(await repo.getAssignment(assignment.id)).toEqual(current);
+      expect(current).toEqual(before);
     });
 
     it("累计正好等于 Job 价格（7_500 + 本笔 2_500 = 10_000）放行，照常批准", async () => {
