@@ -38,7 +38,7 @@ import {
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
-import { localDayKey } from "../i18n/datetime";
+import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import { Alert } from "../ui/alert";
@@ -246,7 +246,8 @@ export default function WorkerCredentialsPage() {
               <li key={row.id}>
                 {fillTemplate(t(lang, "worker.credentials.reminder"), {
                   type: row.typeName,
-                  date: row.expiresOn ?? "",
+                  // 到期日按界面语言格式化（#730），不直接显示 dayKey。
+                  date: row.expiresOn ? formatDayKey(row.expiresOn, lang) : "",
                 })}
               </li>
             ))}
@@ -263,34 +264,41 @@ export default function WorkerCredentialsPage() {
         </Card>
       ) : (
         rows.map((row) => (
-          <Card key={row.id}>
-            <CardHeader>
-              <CardTitle>{row.typeName}</CardTitle>
-              {/* 状态用色调 + 文字区分（MASTER.md 第 8 节），样式串只能
-                  整写（同 StatusBadge）。 */}
-              <span
-                className={`${STATE_TONE[row.state]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
-              >
-                {t(lang, `worker.credentials.state.${row.state}`)}
-              </span>
-            </CardHeader>
-            <dl className="mt-4 grid content-start gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
-              <div>
-                <dt className="text-[13px] font-medium text-muted-foreground">
-                  {t(lang, "worker.credentials.column.licenceNumber")}
-                </dt>
-                <dd className="mt-0.5 font-mono text-xs">{row.licenceNumber}</dd>
-              </div>
-              <div>
-                <dt className="text-[13px] font-medium text-muted-foreground">
-                  {t(lang, "worker.credentials.column.expiresOn")}
-                </dt>
-                <dd className="mt-0.5 tabular-nums">
-                  {row.expiresOn ?? "—"}
-                </dd>
-              </div>
-            </dl>
-          </Card>
+          // 卡片包一层带可访问名称的 section（role=region，名称=类型名）：
+          // e2e 与测试按 role 定位卡片，不依赖 DOM 层级（#730）。Card 不
+          // 透传属性，所以名称放在外层 section；执照号是隐私数据，不进
+          // 可访问名称。
+          <section key={row.id} aria-label={row.typeName}>
+            <Card>
+              <CardHeader>
+                <CardTitle>{row.typeName}</CardTitle>
+                {/* 状态用色调 + 文字区分（MASTER.md 第 8 节），样式串只能
+                    整写（同 StatusBadge）。 */}
+                <span
+                  className={`${STATE_TONE[row.state]} inline-flex items-center rounded-full px-2.5 py-1 text-[13px] font-semibold`}
+                >
+                  {t(lang, `worker.credentials.state.${row.state}`)}
+                </span>
+              </CardHeader>
+              <dl className="mt-4 grid content-start gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+                <div>
+                  <dt className="text-[13px] font-medium text-muted-foreground">
+                    {t(lang, "worker.credentials.column.licenceNumber")}
+                  </dt>
+                  <dd className="mt-0.5 font-mono text-xs">{row.licenceNumber}</dd>
+                </div>
+                <div>
+                  <dt className="text-[13px] font-medium text-muted-foreground">
+                    {t(lang, "worker.credentials.column.expiresOn")}
+                  </dt>
+                  {/* 到期日按界面语言格式化（#730），不直接显示 dayKey。 */}
+                  <dd className="mt-0.5 tabular-nums">
+                    {row.expiresOn ? formatDayKey(row.expiresOn, lang) : "—"}
+                  </dd>
+                </div>
+              </dl>
+            </Card>
+          </section>
         ))
       )}
       {/* 申请表单：证件照片是隐私数据，本页不回显（照片只给 Operator 看）。 */}
