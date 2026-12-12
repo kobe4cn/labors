@@ -91,17 +91,19 @@ describe("workerAssignmentRows：按状态分组", () => {
     expect(rows.completed.map((row) => row.id)).toEqual(["a-6"]);
   });
 
-  it("行带工单标题与状态", () => {
+  it("行带工单标题、原文语言与状态", () => {
     const rows = workerAssignmentRows("worker-1", jobs, assignments);
 
     expect(rows.inProgress[0]).toEqual({
       id: "a-1",
       title: "Job 1",
+      titleLang: "en",
       status: "grabbed",
     });
     expect(rows.completed[0]).toEqual({
       id: "a-6",
       title: "Job 6",
+      titleLang: "en",
       status: "accepted",
     });
   });

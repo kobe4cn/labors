@@ -17,6 +17,7 @@ import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatRating } from "../i18n/rating-format";
+import { getServerContentTranslator } from "../translate/translator.server";
 import { Briefcase } from "../ui/icons";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
@@ -39,12 +40,18 @@ type OpenJobRow = {
   organizationName: string | null;
   /** Requester 的评分聚合（#490）：键只有 average / count，无评分 null + 0。 */
   requesterRating: { average: number | null; count: number };
+  /**
+   * 标题按阅读者语言的译文（#808）：同语言、没配翻译服务、翻译失败都
+   * 返回 undefined，此时不写这个键，卡片照常显示原标题。
+   */
+  translatedTitle?: string;
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
-  const lang = await getLang(request);
+  // user 已取到，经 opts 传入（不重复读会话），写法同 /worker/assignments。
+  const lang = await getLang(request, { user });
   const marketplace = getServerMarketplace();
   // 命令层按 requesterId 去重查评分聚合（#490），loader 不逐卡重复查。
   const jobs = await commandsFor(
@@ -89,6 +96,23 @@ export async function loader({ request }: Route.LoaderArgs) {
       count: entry.requesterRating.count,
     },
   }));
+  // 标题按阅读者语言带译文（#808）：原文语言沿用描述的语言（与 #807
+  // 详情页一致，代拍板）。逐条串行（for…of + await，不用 Promise.all）——
+  // 缓存的 getOrCreate 在事务里占着连接调 Google，并发会把连接池占满
+  //（#806 的 decided 评论）。translateContent 不抛错：同语言、没配 Key、
+  // 翻译失败都返回 undefined，行不写 translatedTitle 键、卡片照常显示
+  // 原标题。列表卡片不放「查看原文」（详情页 #807 可看），也不用
+  // TranslatedText 组件（带机器翻译标记，列表不需要）。
+  const translateContent = getServerContentTranslator();
+  for (const [index, entry] of sorted.entries()) {
+    const translated = await translateContent(
+      { text: entry.job.title, lang: entry.job.description.lang },
+      lang,
+    );
+    if (translated !== undefined) {
+      rows[index].translatedTitle = translated;
+    }
+  }
   return { lang, rows };
 }
 
@@ -121,7 +145,10 @@ export default function WorkerJobsPage() {
             <Link to={`/worker/jobs/${row.id}`} className="block">
               <Card className="transition-colors hover:border-primary">
                 <CardHeader>
-                  <CardTitle className="line-clamp-2">{row.title}</CardTitle>
+                  {/* 标题带译文时显示译文（#808），原文进详情页（#807）看。 */}
+                  <CardTitle className="line-clamp-2">
+                    {row.translatedTitle ?? row.title}
+                  </CardTitle>
                   <span className="text-base font-semibold tabular-nums">
                     <Money cents={row.priceCents} lang={lang} />
                   </span>

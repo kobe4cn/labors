@@ -25,6 +25,8 @@ const ROWS: Array<{
   addressCity: string | null;
   organizationName: string | null;
   requesterRating: { average: number | null; count: number };
+  /** 标题按阅读者语言的译文（#808）：没有译文时没有这个键。 */
+  translatedTitle?: string;
 }> = [
   {
     id: "job-1",
@@ -123,6 +125,18 @@ describe("/worker/jobs 渲染（en）", () => {
     // 个人单（job-2）没有名称行：整页不出现 Organization 名称。
     const personal = renderJobs(ROWS);
     expect(personal).not.toContain("Kiwi Plumbing Ltd");
+  });
+
+  // #808：卡片标题显示译文（translatedTitle ?? title）。假译文用不包含
+  // 原文子串的「花园整理」，才能断言原标题整条不出现（译文优先，查看
+  // 原文入口在详情页 #807，列表不放）。
+  it("行带 translatedTitle 时卡片标题显示译文，不显示原标题（#808）", () => {
+    const html = renderJobs([{ ...ROWS[0], translatedTitle: "花园整理" }, ROWS[1]]);
+
+    expect(html).toContain("花园整理");
+    expect(html).not.toContain("Garden tidy-up");
+    // 第二行没有译文：照常显示原标题。
+    expect(html).toContain("House cleaning");
   });
 
   it("卡片上不放抢单按钮（抢单只在详情页）", () => {

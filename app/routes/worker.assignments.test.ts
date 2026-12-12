@@ -5,11 +5,14 @@
 // 下发（id / title / status，不带 evidence 里的照片 ref、备注与定位），
 // 两组各自按 grabbedAt 倒序。#334：另下发本人的未结 Recovery 余额
 //（recoveryOutstanding，只这一个数字，不下发账本条目或余额表）。
+// #808：标题按阅读者语言带译文（translatedTitle；同语言 / 没配 Key /
+// 翻译失败都不带、显示原标题），中间字段 titleLang 不下发。
 // mock 夹具见 app/test/worker-routes.ts，
 // 状态推进走 marketplace 命令（grab → checkIn → evidence → accept）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.assignments";
+import { RecordingTranslator } from "../core/fakes/translation";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -18,10 +21,14 @@ import {
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+// 内容翻译（#808）：translator / cache 的共享状态与重置都在
+// worker-routes 夹具里（resetWorkerRouteState 默认 RecordingTranslator）。
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -337,5 +344,64 @@ describe("/worker/assignments loader：放弃成功提示参数（#631 6/9）", 
     )) as { abandoned: boolean };
 
     expect(result.abandoned).toBe(expected);
+  });
+});
+
+describe("/worker/assignments loader：标题译文（#808）", () => {
+  it("阅读者语言与原文不同：进行中与已完成的行都带 translatedTitle，原文键仍是原标题", async () => {
+    const translator = new RecordingTranslator();
+    workerRouteState.translation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", open.id);
+    await seedAcceptedAssignment(marketplace, "House cleaning", 1);
+    // 阅读者（worker-1）切到 zh-CN：用户偏好优先于 cookie；标题原文语言
+    // 沿用描述的语言（seedOpenJob 的 description.lang 是 en）。
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      inProgress: Array<{ title: string; translatedTitle?: string }>;
+      completed: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.inProgress[0].title).toBe("Garden tidy-up");
+    expect(result.inProgress[0].translatedTitle).toBe("[zh-CN] Garden tidy-up");
+    expect(result.completed[0].title).toBe("House cleaning");
+    expect(result.completed[0].translatedTitle).toBe("[zh-CN] House cleaning");
+    // 两组逐行串行翻（#806 的 decided 评论：不用 Promise.all）。
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "House cleaning", toLang: "zh-CN" },
+    ]);
+  });
+
+  it("Translator 抛错：loader 照常返回（页面 200），行只带原标题", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    workerRouteState.translation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    await marketplace.grab("worker-1", open.id);
+    await seedAcceptedAssignment(marketplace, "House cleaning", 1);
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把翻译失败收口成 undefined，loader 不往外抛。
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      inProgress: Array<{ title: string; translatedTitle?: string }>;
+      completed: Array<{ title: string; translatedTitle?: string }>;
+    };
+
+    expect(result.inProgress[0].title).toBe("Garden tidy-up");
+    expect(result.inProgress[0].translatedTitle).toBeUndefined();
+    expect(result.completed[0].title).toBe("House cleaning");
+    expect(result.completed[0].translatedTitle).toBeUndefined();
+    warn.mockRestore();
   });
 });

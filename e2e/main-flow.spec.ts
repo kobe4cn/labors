@@ -1013,6 +1013,26 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // 内容翻译（#808，票面 Browser check 1-2）：Worker 切到简体中文打开两个
+  // 列表——Job 标题原文是 en，阅读者语言不同会走翻译；E2E 没配
+  // GOOGLE_TRANSLATE_API_KEY，标题只显示英文原文，列表照常渲染。切回
+  // 英文，不把语言偏好漏给后面的用例（写法同 #806 的聊天用例）。
+  test("worker-1 切中文后：两个列表的标题没配 Key 时照常显示英文原文（#808）", async () => {
+    const page = workerPage!;
+    await switchLang(page, "zh-CN", "/worker/jobs");
+    // 可抢列表：标题照常显示原文（卡片数不变，同名单唯一）。
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+    // 我的工单：进行中那单的标题照常显示原文（组标题此时是中文文案）。
+    await page.goto("/worker/assignments");
+    const card = page.locator(`a[href="/worker/assignments/${assignmentId}"]`);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("E2E main flow job");
+    await expect(page.getByText("进行中")).toBeVisible();
+
+    await switchLang(page, "en", "/worker/jobs");
+    await expect(page.getByText("E2E main flow job")).toBeVisible();
+  });
+
   // #153（手机布局 2/2，票面 Browser check 的长内容情况）：390×844 下可抢
   // 列表超过一屏，TabBar 仍贴视口底部、页面本身不滚（只有中间内容区滚）。
   // 复用本组已登录的 worker-1 页面（同号 60 秒限频，不重新登录）。

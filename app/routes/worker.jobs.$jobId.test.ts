@@ -27,10 +27,13 @@ import {
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
+  workerRouteTranslationModule,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+// 列表路由的 loader 会取内容翻译（#808），也 mock 掉（不建真实连接池）。
+vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
