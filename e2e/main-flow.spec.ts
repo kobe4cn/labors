@@ -21,6 +21,7 @@ import { repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import {
+  approveVariationE2e,
   checkIn,
   grab,
   grabAndCheckIn,
@@ -1249,10 +1250,11 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // Worker 在 UI 上提出 Variation（#399）：独立新工单（自己的 checkedIn 单，
-  // 不动主链路的 assignmentId，也不在主链上留 pending 卡住完工提交）。
-  // 提出不采集定位：普通表单直接提交。
-  test("Worker 在 UI 上提出 Variation（#399）", async () => {
+  // Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）：
+  // 独立新工单（自己的 checkedIn 单，不动主链路的 assignmentId；本测试
+  // 收尾把 Variation 批准 / 拒绝掉，不在主链上留 pending 卡住完工提交）。
+  // 提出不采集定位：普通表单直接提交；批准要网关，由测试进程直调。
+  test("Worker 在 UI 上提出 Variation、Requester 批准 / 拒绝（#399 / #602）", async () => {
     const page = workerPage!;
     const variationJob = await publishE2eJob(
       "requester-1",
@@ -1304,6 +1306,76 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Submit evidence" }),
     ).toHaveCount(0);
+
+    // 4. Requester 详情页（#602）：待批准卡显示追加金额 NZ$50.00、说明
+    //    原文、单独一行的追加 Service Fee NZ$2.50（只收比例部分：5%）。
+    //    e2e 服务是生产构建、没有支付网关，「Approve」不渲染（loader 的
+    //    paymentAvailable），只渲染「Reject」；价格区仍是发布时的两行。
+    const requester = requesterPage!;
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(
+      requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    await expect(requester.getByText("NZ$50.00")).toBeVisible();
+    await expect(
+      requester.getByText("Need to replace the tap washer."),
+    ).toBeVisible();
+    await expect(requester.getByText("NZ$2.50")).toBeVisible();
+    await expect(
+      requester.getByRole("button", { name: "Reject" }),
+    ).toBeVisible();
+    await expect(
+      requester.getByRole("button", { name: "Approve" }),
+    ).toHaveCount(0);
+    await expect(requester.getByText("NZ$120.00")).toBeVisible();
+    await expect(requester.getByText("NZ$6.30")).toBeVisible();
+
+    // 5. 批准（#602）：UI 按钮要网关，由测试进程直调真实
+    //    approveVariation（同 runE2ePayout 的先例），断言批准后的展示：
+    //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.30、已批准的追加
+    //    金额 NZ$50.00、追加的 Service Fee NZ$2.50 四行分开，没有合并成
+    //    一个数（ADR 0004 第 4 条）；待批准卡与按钮都消失。
+    await approveVariationE2e("requester-1", variationAssignment.id);
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(
+      requester.getByText("Approved additional amount"),
+    ).toBeVisible();
+    await expect(requester.getByText("NZ$50.00")).toBeVisible();
+    await expect(requester.getByText("NZ$2.50")).toBeVisible();
+    await expect(requester.getByText("NZ$120.00")).toBeVisible();
+    await expect(requester.getByText("NZ$6.30")).toBeVisible();
+    await expect(
+      requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toHaveCount(0);
+    await expect(
+      requester.getByRole("button", { name: "Reject" }),
+    ).toHaveCount(0);
+
+    // 6. Worker 再提一条 NZ$20：Requester 在 UI 点「Reject」（拒绝不动
+    //    钱、不要网关）→ 卡片变「Rejected」、无按钮、金额行消失；已
+    //    批准的两行与发布时 Service Fee 保持原值（拒绝不记账）。
+    await page.goto(`/worker/assignments/${variationAssignment.id}`);
+    await page.locator('input[name="variationAmount"]').fill("20");
+    await page
+      .locator('textarea[name="variationNote"]')
+      .fill("Second small extra part.");
+    await page.getByRole("button", { name: "Send for approval" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toBeVisible();
+
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(requester.getByText("NZ$20.00")).toBeVisible();
+    await expect(requester.getByText("NZ$1.00")).toBeVisible();
+    await requester.getByRole("button", { name: "Reject" }).click();
+    await expect(requester.getByText("Rejected")).toBeVisible();
+    await expect(
+      requester.getByRole("button", { name: "Reject" }),
+    ).toHaveCount(0);
+    await expect(requester.getByText("NZ$20.00")).toHaveCount(0);
+    await expect(requester.getByText("NZ$50.00")).toBeVisible();
+    await expect(requester.getByText("NZ$2.50")).toBeVisible();
+    await expect(requester.getByText("NZ$6.30")).toBeVisible();
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
