@@ -21,7 +21,7 @@ export default {
   "requester.postJob.section.price": "Price",
   // 送货字段（#598）：Category 选 delivery 时出现。取货地址是现有地址
   // 四字段（#12 的决定 2），送达地址另起一组；label 带前缀区分。
-  "requester.postJob.section.pickupAddress": "Pick-up address",
+  "requester.postJob.section.pickupAddress": "Pickup address",
   "requester.postJob.section.dropoffAddress": "Drop-off address",
   "requester.postJob.field.title": "Job title",
   "requester.postJob.field.description": "Description",

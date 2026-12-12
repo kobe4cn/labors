@@ -395,7 +395,7 @@ test.describe.serial("主链路", () => {
 
     const category = page.getByLabel("Category");
     await category.selectOption("delivery");
-    await expect(page.getByText("Pick-up address")).toBeVisible();
+    await expect(page.getByText("Pickup address", { exact: true })).toBeVisible();
     await expect(page.getByText("Drop-off address")).toBeVisible();
     for (const label of [
       "Drop-off street address",
@@ -411,7 +411,7 @@ test.describe.serial("主链路", () => {
 
     // 改选 Plumbing：字段组与两个小标题都消失，取货地址四字段照常。
     await category.selectOption("plumbing");
-    await expect(page.getByText("Pick-up address")).toHaveCount(0);
+    await expect(page.getByText("Pickup address", { exact: true })).toHaveCount(0);
     await expect(page.getByText("Drop-off address")).toHaveCount(0);
     for (const name of [
       "dropoffStreet",
