@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AdvanceScheduler } from "./advance-scheduler.server";
 import { createServerPool } from "./db/repository.server";
-import { describePg, pgTestUrl } from "./db/test-db";
 import {
   checkDatabase,
   parseAdvanceIntervalMs,
@@ -198,38 +197,6 @@ describe("checkDatabase", () => {
     }
   });
 
-  describePg("checkDatabase（有 PostgreSQL 时）", () => {
-    it("连接成功：返回 true，不记日志", async () => {
-      const pool = createServerPool(pgTestUrl()!);
-      try {
-        const log = vi.fn();
-        await expect(checkDatabase(pool, log)).resolves.toBe(true);
-        expect(log).not.toHaveBeenCalled();
-      } finally {
-        await pool.end();
-      }
-    });
-
-    it("密码错误：返回 false，日志不含连接串和密码", async () => {
-      const url = pgTestUrl()!;
-      const wrong = new URL(url);
-      wrong.password = "wrong";
-      const pool = createServerPool(wrong.toString());
-      const log = vi.fn();
-      try {
-        await expect(checkDatabase(pool, log)).resolves.toBe(false);
-        const logged = loggedText(log);
-        expect(logged).toContain("连库检查失败");
-        // pg 认证失败的 message 带用户名、不带密码，但这里只断言日志：
-        // 不能出现整条连接串，也不能单独漏出真密码。
-        expect(logged).not.toContain(url);
-        const password = new URL(url).password;
-        if (password) {
-          expect(logged).not.toContain(password);
-        }
-      } finally {
-        await pool.end();
-      }
-    });
-  });
+  // 连真实 PG 的两条（连接成功 / 密码错误）按 #129 的守卫放在
+  // db/postgres-repository.test.ts。
 });
