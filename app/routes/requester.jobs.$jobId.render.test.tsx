@@ -140,7 +140,7 @@ function renderDetail(
 function cardContents(html: string): string[] {
   const parts = html.split(/<div class="bg-card /);
   // 第 0 段是第一个 Card 之前的外壳，丢弃。
-  return parts.slice(1).map((part) => part);
+  return parts.slice(1);
 }
 
 describe("/requester/jobs/:jobId 渲染（en）", () => {

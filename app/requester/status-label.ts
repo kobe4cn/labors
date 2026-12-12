@@ -7,8 +7,9 @@
 import type { MessageKey } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
-// 显式 Record，不拼模板字符串 key：新增状态时缺映射在这里就是编译错误，
-// 而不是运行时静默落到不存在的 key（t 会回退成 undefined 文案键）。
+// 只列 Requester 视角要换文案的状态；其余回落到 common.status.<status>。
+// 回落的模板字符串由 MessageKey 类型兜住：新增 BadgeStatus 而字典里没有
+// 对应的 common.status.* 时是编译错误。
 const REQUESTER_VIEW_KEYS: Partial<Record<BadgeStatus, MessageKey>> = {
   open: "requester.status.open",
   grabbed: "requester.status.grabbed",
