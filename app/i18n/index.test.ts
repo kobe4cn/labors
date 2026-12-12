@@ -9,6 +9,7 @@ import {
   categoryNameKey,
   dictionaries,
   resolveLang,
+  resolveStoredLang,
   t,
   type Lang,
   type MessageKey,
@@ -103,6 +104,30 @@ describe("i18n 字典", () => {
     ["原型上的键", "constructor"],
   ])("未知或非法 id（%s）回落到 category.unknown", (_label, id) => {
     expect(categoryNameKey(id)).toBe("category.unknown");
+  });
+});
+
+describe("resolveStoredLang：读已存储的语言时映射旧值（#584）", () => {
+  // 读取已存值（lang cookie、users.lang）的那一侧用 resolveStoredLang：
+  // zh-TW 是旧存量值，按 zh-CN 显示。POST /lang 的校验不用它（2/2 删掉
+  // zh-TW 前 zh-TW 仍可提交），resolveLang 保持接受 zh-TW。
+  it("旧值 zh-TW：按 zh-CN 显示；近似值不映射，回落 en", () => {
+    expect(resolveStoredLang("zh-TW")).toBe("zh-CN");
+    expect(resolveStoredLang("zh-tw")).toBe("en");
+    expect(resolveStoredLang(" zh-TW")).toBe("en");
+  });
+
+  it("en 和 zh-CN 原样返回", () => {
+    expect(resolveStoredLang("en")).toBe("en");
+    expect(resolveStoredLang("zh-CN")).toBe("zh-CN");
+  });
+
+  it.each(allMaliciousStrings)("$label：非法值回落 en", ({ value }) => {
+    expect(resolveStoredLang(value)).toBe("en");
+  });
+
+  it.each(nonStrings)("$label：非字符串回落 en", ({ value }) => {
+    expect(resolveStoredLang(value)).toBe("en");
   });
 });
 

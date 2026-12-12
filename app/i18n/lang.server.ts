@@ -9,7 +9,7 @@ import { createCookie } from "react-router";
 import { getCurrentUser } from "../auth/session.server";
 import type { User } from "../core/ports";
 import { isProduction } from "../env.server";
-import { resolveLang, type Lang } from "./index";
+import { resolveStoredLang, type Lang } from "./index";
 
 /** 语言偏好的有效期：一年（跟会话无关，未登录期间也要记住）。 */
 const LANG_MAX_AGE_S = 365 * 24 * 60 * 60;
@@ -21,10 +21,11 @@ const langCookie = createCookie("lang", {
   maxAge: LANG_MAX_AGE_S,
 });
 
-/** 读请求里的 lang cookie；没有 cookie 时 undefined，非法值经 resolveLang 回落。 */
+/** 读请求里的 lang cookie；没有 cookie 时 undefined。旧值 zh-TW 是
+ * #584 去掉繁体前的存量值，按 zh-CN 显示；非法值经 resolveStoredLang 回落。 */
 async function readLangCookie(request: Request): Promise<Lang | undefined> {
   const value: unknown = await langCookie.parse(request.headers.get("Cookie"));
-  return typeof value === "string" ? resolveLang(value) : undefined;
+  return typeof value === "string" ? resolveStoredLang(value) : undefined;
 }
 
 /**
@@ -40,9 +41,10 @@ export async function getLang(
   const user = opts !== undefined ? opts.user : await getCurrentUser(request);
   if (user?.lang !== undefined) {
     // users.lang 是无约束的 text 列，库里可能存白名单外的脏值（#504）：
-    // 经 resolveLang 回落 en，不把脏值原样传给页面。lang 没设（undefined，
-    // 含库里的 NULL）时仍走 cookie，不并入这条分支。
-    return resolveLang(user.lang);
+    // 经 resolveStoredLang 回落 en，不把脏值原样传给页面；旧值 zh-TW
+    // 按 zh-CN 显示（#584 去掉繁体，读取这一侧映射）。lang 没设
+    // （undefined，含库里的 NULL）时仍走 cookie，不并入这条分支。
+    return resolveStoredLang(user.lang);
   }
   return (await readLangCookie(request)) ?? "en";
 }

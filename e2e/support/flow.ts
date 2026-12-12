@@ -225,6 +225,34 @@ export function rejectOnce(
 }
 
 /**
+ * Worker 提出待批准的 Variation（#403 拆 2/2 的免责退出支线）：直调真实
+ * proposeVariation（金额与说明走真实校验）。UI 提出的路径已由 #399 的
+ * 用例覆盖，这里只负责把单推到「有待批准项」。
+ */
+export function proposeVariation(
+  workerId: string,
+  assignmentId: string,
+  input: { amount: number; note: string },
+): Promise<Assignment> {
+  return marketplace().proposeVariation(workerId, assignmentId, {
+    amount: input.amount,
+    note: en(input.note),
+  });
+}
+
+/**
+ * Requester 拒绝待批准的 Variation（#403 拆 2/2）：拒绝不动钱、不要
+ * 网关，Requester 详情页也有「Reject」按钮（#602）；Worker 视角的支线
+ * 由测试进程直调，省一次换登录。
+ */
+export function rejectVariation(
+  requesterId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().rejectVariation(requesterId, assignmentId);
+}
+
+/**
  * Operator 执行一次 Payout（#376）：e2e 服务跑在生产构建上，页面没有
  * 「执行打款」按钮（#235 决定 A1：fake 网关不进生产），所以由测试进程
  * 直调真实 runPayout（fake 网关转账、真实账本 / payouts 落库）。

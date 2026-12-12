@@ -1,0 +1,138 @@
+// getServerSmsSender 的配置解析契约（#668）：4 个 AWS_SMS_* 要么全配
+// （AWS 适配器）、要么全不配（开发退回 ConsoleSmsSender、生产抛错），
+// 只配一部分直接报错且只报缺的变量名。stubEnv 写法同
+// app/photos/photo-store.server.test.ts，生产模拟同
+// app/auth/otp.server.test.ts。
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { maskPhone } from "~/auth/otp";
+import { AwsSmsSender } from "./aws-sms-sender";
+import { ConsoleSmsSender } from "./console-sms-sender";
+import { closeServerSmsSender, getServerSmsSender } from "./sms-sender.server";
+
+// 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender
+// 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
+function stubEmptySmsEnv(): void {
+  vi.stubEnv("AWS_SMS_REGION", "");
+  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "");
+  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "");
+  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "");
+}
+
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await closeServerSmsSender();
+});
+
+describe("getServerSmsSender", () => {
+  it("4 个 AWS_SMS_* 都配了时返回 AwsSmsSender（只构造，不发请求）", async () => {
+    stubEmptySmsEnv();
+    vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
+    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
+    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "pool-076d");
+
+    const sender = getServerSmsSender();
+
+    expect(sender).toBeInstanceOf(AwsSmsSender);
+  });
+
+  it("只配了一部分时抛错：信息列出缺的变量名，不含已配变量的值", async () => {
+    stubEmptySmsEnv();
+    vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "AKID-value-xyzzy");
+    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "SECRET-value-xyzzy");
+    // AWS_SMS_ORIGINATION_IDENTITY 留空：缺的就是它。
+
+    let caught: unknown;
+    try {
+      getServerSmsSender();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
+    expect(message).toContain("缺");
+    // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
+    expect(message).not.toContain("AKID-value-xyzzy");
+    expect(message).not.toContain("SECRET-value-xyzzy");
+    expect(message).not.toContain("ap-southeast-2");
+  });
+
+  it("全不配、开发环境：退回 ConsoleSmsSender", async () => {
+    stubEmptySmsEnv();
+
+    const sender = getServerSmsSender();
+
+    expect(sender).toBeInstanceOf(ConsoleSmsSender);
+  });
+
+  it("全不配、生产环境：抛错，信息列出 4 个变量名和「生产必须全配」", async () => {
+    stubEmptySmsEnv();
+    vi.stubEnv("NODE_ENV", "production");
+
+    let caught: unknown;
+    try {
+      getServerSmsSender();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    for (const name of [
+      "AWS_SMS_REGION",
+      "AWS_SMS_ACCESS_KEY_ID",
+      "AWS_SMS_SECRET_ACCESS_KEY",
+      "AWS_SMS_ORIGINATION_IDENTITY",
+    ]) {
+      expect(message).toContain(name);
+    }
+    expect(message).toContain("生产");
+  });
+
+  it("同一进程内是单例，close 后再取是新实例", async () => {
+    stubEmptySmsEnv();
+
+    const first = getServerSmsSender();
+    expect(getServerSmsSender()).toBe(first);
+
+    await closeServerSmsSender();
+    expect(getServerSmsSender()).not.toBe(first);
+  });
+});
+
+describe("ConsoleSmsSender（app/sms 下的新副本）", () => {
+  it("开发环境打印到日志：前缀 [sms]、手机号只露后 3 位", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const phone = "+64211234567";
+
+    await new ConsoleSmsSender().sendSms(
+      phone,
+      "Your Labors verification code is 123456",
+    );
+
+    expect(log).toHaveBeenCalledOnce();
+    const line = log.mock.calls[0]!.join(" ");
+    expect(line).toContain("[sms]");
+    expect(line).toContain(maskPhone(phone));
+    expect(line).toContain("123456");
+    // 完整手机号不能出现在日志里。
+    expect(line).not.toContain(phone);
+  });
+
+  it("生产环境抛错，且不输出任何内容", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await expect(
+      new ConsoleSmsSender().sendSms(
+        "+64211234567",
+        "Your Labors verification code is 654321",
+      ),
+    ).rejects.toThrow("短信服务商尚未接入");
+    expect(log).not.toHaveBeenCalled();
+  });
+});

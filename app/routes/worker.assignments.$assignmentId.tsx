@@ -6,9 +6,12 @@
 // 期间完工凭证表单不显示，#18）。前两个表单都在提交前用浏览器
 // getCurrentPosition 采集定位：成功回调里才写 location.* 隐藏字段，拿不到
 // 就不带定位照常提交（#40 人工确认）；Variation 表单不涉及照片 / 到场，
-// 不采集定位。action 另接了 intent=withdraw（#403 拆 1/2）：最后一条
-// Variation 被拒（含超时视为拒绝）时免责退出 → withdrawn（前提不满足
-// 409）；页面上的按钮与终态提示在后一张子票。已上传的照片用
+// 不采集定位。action 另接了 intent=withdraw（#403 拆 1/2，本票补页面）：
+// 最后一条 Variation 被拒（含超时视为拒绝）时页面显示被拒提示与「免责
+// 退出」按钮（旁注 Call-out Fee 预算，为 0 时注明不支付；loader 用
+// callOutFeeFor 预算、formatNzd 格式化）；pending 已超时还没被调度推进时
+// 显示超时视为拒绝、隐藏完工表单（此时提交完工走 409），提示稍后刷新。
+// 退出后是 withdrawn 终态：退出按钮与完工凭证表单都不再显示。已上传的照片用
 // PhotoWatermark 展示（Check-in 照片两列合并 beforePhotoRefsOf，#407；
 // showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
 // Worker 自己的照片不渲染文字层）。定位是隐私数据：错误响应只带固定
@@ -46,6 +49,7 @@ import {
   getServerMarketplace,
 } from "../core/marketplace.server";
 import {
+  callOutFeeFor,
   hasPendingVariation,
   latestVariationCountsAsRejected,
 } from "../core/variation";
@@ -172,6 +176,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       note: latest.note.text,
     };
   }
+  // 最后一条 Variation 是否算作被拒（#403 拆 2/2 的展示前提）：与 action
+  // 的 409 判定同口径（latestVariationCountsAsRejected，含 pending 已超时
+  // 视为拒绝）。免责退出的 Call-out Fee 只在被拒时预算：callOutFeeFor 为
+  // 0 时下发 null（页面注明不支付），非 0 时在服务端 formatNzd——组件不
+  // 格式化金额，loader 也不下发整条 assignment。
+  const rejectedVariation = latestVariationCountsAsRejected(
+    assignment,
+    new Date(),
+  );
+  let withdrawCallOutFee: string | null = null;
+  if (rejectedVariation) {
+    const fee = callOutFeeFor(job, assignment);
+    withdrawCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
+  }
   return {
     lang,
     title: job.title,
@@ -197,6 +215,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     warrantyEndDate,
     myRating,
     pendingVariation,
+    rejectedVariation,
+    withdrawCallOutFee,
     address,
   };
 }
@@ -238,7 +258,15 @@ function allowsIntent(
     case "checkIn":
       return latest.status === "grabbed";
     case "evidence":
-      return latest.status === "checkedIn" || latest.status === "rejected";
+      // 有待批准的 Variation（含已超时还没被调度推进的——Core 对任何
+      // pending 都拒绝完工提交，普通 Error）时同步收窄，让
+      // conflictOrRethrow 判成 409 而不是冒成 500（#403 拆 2/2：超时
+      // 未推进时页面提示「稍后刷新」，重提也要落冲突提示）。返工
+      // rejected 那条路不受影响。
+      return (
+        latest.status === "rejected" ||
+        (latest.status === "checkedIn" && !hasPendingVariation(latest))
+      );
     case "proposeVariation":
       // 不能只看状态：已有待批准的 Variation 时 Core 同样拒绝（#18），
       // 重复提交要走 409 冲突提示，不能让 Core 抛错冒成 500。
@@ -407,7 +435,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (intent === "withdraw") {
     // 免责退出（#403 拆 1/2）：没有要校验的表单字段，直接调命令；
     // 前提不满足（Core 抛普通 Error）由 conflictOrRethrow 重读后判
-    // 409。页面上的按钮与提示在后一张子票。
+    // 409。页面按钮与提示见组件里的被拒卡片（#403 拆 2/2）。
     try {
       await commands.withdrawAfterRejectedVariation(params.assignmentId);
       return redirect(`/worker/assignments/${params.assignmentId}`);
@@ -626,7 +654,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, address } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, address } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
@@ -869,8 +897,10 @@ export default function WorkerAssignmentPage() {
           </div>
         </Card>
       )}
-      {/* 待批准的 Variation（#399）：显示追加金额与说明原文。 */}
-      {pendingVariation !== null && (
+      {/* 待批准的 Variation（#399）：显示追加金额与说明原文。最后一条
+          pending 已超时（rejectedVariation 仍为 true）时不显示，改由下方
+          的「已被拒绝」卡片接管（#403 拆 2/2）。 */}
+      {pendingVariation !== null && !rejectedVariation && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.variation.pending.title")}
@@ -889,6 +919,48 @@ export default function WorkerAssignmentPage() {
           <p className="mt-3 text-[13px] text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.hint")}
           </p>
+        </Card>
+      )}
+      {/* 被拒的 Variation（#403 拆 2/2）：被拒提示 + 免责退出按钮（action
+          的 withdraw 分支已接好）。pendingVariation 仍非 null 说明是超时
+          视为拒绝（调度还没推进）：补一句说明，完工表单保持隐藏，提示
+          稍后刷新即可继续提交（此时 POST evidence 是 409）。普通表单、
+          不采集定位（退出不涉及照片 / 到场）。 */}
+      {rejectedVariation && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.variation.rejected.title")}
+          </h3>
+          {pendingVariation !== null && (
+            <>
+              <p className="mt-2 text-sm text-muted-foreground">
+                {t(lang, "worker.assignment.variation.rejected.timeoutHint")}
+              </p>
+              <p className="mt-2 text-sm text-muted-foreground">
+                {t(lang, "worker.assignment.variation.rejected.refreshHint")}
+              </p>
+            </>
+          )}
+          <div className="mt-3 flex flex-col items-start gap-2">
+            <Form method="post">
+              <input type="hidden" name="intent" value="withdraw" />
+              <Button type="submit">
+                {t(lang, "worker.assignment.variation.withdraw.submit")}
+              </Button>
+            </Form>
+            <p className="text-[13px] text-muted-foreground">
+              {withdrawCallOutFee === null ? (
+                t(lang, "worker.assignment.variation.withdraw.noCallOutFee")
+              ) : (
+                <>
+                  {t(lang, "worker.assignment.variation.withdraw.callOutFee")}
+                  <span className="ml-2 text-foreground tabular-nums">
+                    {withdrawCallOutFee}
+                  </span>
+                </>
+              )}
+            </p>
+          </div>
         </Card>
       )}
       {/* 提出 Variation（#399）：仅 checkedIn 且没有待批准项；普通表单，

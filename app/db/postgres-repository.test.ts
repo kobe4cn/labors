@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Pool } from "pg";
 import {
   afterAll,
@@ -188,6 +189,33 @@ describePg("迁移", () => {
       },
     ]);
     // 全表清空不触发行级触发器，清回测试数据。
+    await truncateAll(pool);
+  });
+
+  it("迁移 0032：users.lang 旧值 zh-TW 改成 zh-CN，其余值不动（#584）", async () => {
+    // 存量 zh-TW 用户按简体显示：迁移只改写这一个值（#584 用户决定）。
+    // zh-CN / en / NULL 的行必须原样保留，不能整列覆盖。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, lang, created_at) VALUES
+         ('migration-lang-tw', '+64219999001', 'worker', 'zh-TW', now()),
+         ('migration-lang-cn', '+64219999002', 'worker', 'zh-CN', now()),
+         ('migration-lang-en', '+64219999003', 'worker', 'en', now()),
+         ('migration-lang-null', '+64219999004', 'worker', NULL, now())`,
+    );
+    // beforeAll 的 runMigrations 已经跑过一遍这条迁移；这里对插入的
+    // 存量行重放同一句，同时证明它幂等、不依赖只跑一次的顺序。
+    await pool.query(
+      readFileSync("drizzle/0032_users_lang_zh_tw_to_zh_cn.sql", "utf8"),
+    );
+    const result = await pool.query<{ id: string; lang: string | null }>(
+      "SELECT id, lang FROM users WHERE id LIKE 'migration-lang-%' ORDER BY id",
+    );
+    expect(result.rows).toEqual([
+      { id: "migration-lang-cn", lang: "zh-CN" },
+      { id: "migration-lang-en", lang: "en" },
+      { id: "migration-lang-null", lang: null },
+      { id: "migration-lang-tw", lang: "zh-CN" },
+    ]);
     await truncateAll(pool);
   });
 });
