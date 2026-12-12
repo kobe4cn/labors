@@ -73,6 +73,9 @@ export async function publishE2eJob(
   title = "E2E main flow job",
   categoryId = "general-repair",
   requiredCredentials?: string[],
+  // 内容翻译（#807）：中文标题 / 描述的单走这里（描述 lang 标 zh-CN，
+  // 英文界面的阅读者打开时语言不同）；不传时用默认英文描述。
+  description?: LocalizedText,
 ): Promise<Job> {
   // #479：同一 Worker 抢两张 Time Window 重叠的单会被 Core 拦截，每张
   // 发布的单按序号错开 3 小时（每张 2 小时，首尾不相接），主链路里
@@ -90,6 +93,7 @@ export async function publishE2eJob(
       end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
     },
     requiredCredentials,
+    description,
   );
 }
 
@@ -121,14 +125,12 @@ function publishMainFlowJob(
   categoryId: string,
   timeWindow: { start: Date; end: Date },
   requiredCredentials?: string[],
+  description: LocalizedText = en("Job published by the e2e main-flow fixture."),
 ): Promise<Job> {
   return marketplace().publishJob({
     requesterId,
     title,
-    description: {
-      text: "Job published by the e2e main-flow fixture.",
-      lang: "en",
-    },
+    description,
     price: 12000,
     categoryId,
     timeWindow,
@@ -210,15 +212,17 @@ export async function grabAndCheckIn(
 
 /**
  * Worker 提交（或 Rework 后重交）Completion Evidence：
- * checkedIn / rejected → evidenceSubmitted。
+ * checkedIn / rejected → evidenceSubmitted。note 可换（#807：中文完工
+ * 说明的单走这里，lang 标 zh-CN），不传用默认英文。
  */
 export function submitEvidence(
   workerId: string,
   assignmentId: string,
+  note: LocalizedText = en("All done, photos attached."),
 ): Promise<Assignment> {
   return marketplace().submitCompletionEvidence(workerId, assignmentId, {
     photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
-    note: en("All done, photos attached."),
+    note,
   });
 }
 

@@ -58,6 +58,8 @@ import {
   parsePrice,
   type PublishErrorCode,
 } from "../requester/publish-form";
+import { getServerContentTranslator } from "../translate/translator.server";
+import { TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
@@ -125,6 +127,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const assignment = assignments.find(
     (a) => a.jobId === job.id && a.abandonedAt === undefined,
   );
+  // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
+  // 串行 await（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，
+  // 并发会占满连接池）。同语言、没配 Key、翻译失败都返回 undefined，
+  // 页面照常显示原文（#28 人的决定）。标题语言沿用描述的语言：jobs 表
+  // 的标题没有语言字段（#28 评论的代拍板）。
+  const translateContent = getServerContentTranslator();
+  const translatedTitle = await translateContent(
+    { text: row.title, lang: job.description.lang },
+    lang,
+  );
+  const translatedDescription = await translateContent(job.description, lang);
+  const translatedNoteText =
+    assignment?.status === "evidenceSubmitted" &&
+    assignment.evidence !== undefined
+      ? await translateContent(assignment.evidence.note, lang)
+      : undefined;
   const acceptance =
     assignment?.status === "evidenceSubmitted" &&
     assignment.evidence !== undefined
@@ -136,8 +154,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           evidencePhotoSrcs: assignment.evidence.photoRefs.map(
             (ref) => `/photos/${ref}`,
           ),
-          // 说明按原文显示（用户内容保存原文与原文语言，#5）。
+          // 说明按原文下发（用户内容保存原文与原文语言，#5），
+          // 译文由阅读者语言算出（#807）。
           noteText: assignment.evidence.note.text,
+          translatedNoteText,
           evidenceLocation: geoFixData(assignment.evidence.location),
           // ADR 0004：Worker 应得 = Job 价格 + 已批准 Variation，不扣
           // Retention，也不和 Service Fee 合并展示。
@@ -234,7 +254,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   return {
     lang,
     title: row.title,
+    translatedTitle,
     description: job.description,
+    translatedDescription,
     status: row.status,
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
@@ -516,6 +538,8 @@ export default function RequesterJobDetailPage() {
     lang,
     title,
     description,
+    translatedTitle,
+    translatedDescription,
     status,
     timeWindowText,
     jobPriceCents,
@@ -628,7 +652,9 @@ export default function RequesterJobDetailPage() {
       <PageHeader
         title={
           <span className="flex flex-wrap items-center gap-3">
-            {title}
+            {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
+                PageHeader 的 h1，原文收进描述区的 <details>（#807）。 */}
+            {translatedTitle ?? title}
             <StatusBadge
               status={status}
               label={t(lang, `common.status.${status}`)}
@@ -651,8 +677,17 @@ export default function RequesterJobDetailPage() {
             {timeWindowText}
           </span>
         </p>
-        {/* 描述按原文显示（用户内容保存原文与原文语言，#5 的 TranslatedText 后补）。 */}
-        <p className="mt-3 whitespace-pre-line text-sm">{description.text}</p>
+        {/* 描述与标题的原文收进 <details>（#807）：用户内容保存原文，
+            界面上始终可以查看原文（#5）。originalTitle 只在标题有译文时
+            才传（translatedTitle 为 undefined 时不显示空的原标题行）。 */}
+        <div className="mt-3 text-sm">
+          <TranslatedText
+            lang={lang}
+            original={description.text}
+            translated={translatedDescription}
+            originalTitle={translatedTitle ? title : undefined}
+          />
+        </div>
       </Card>
       <Card>
         <PriceBreakdown
@@ -926,10 +961,14 @@ export default function RequesterJobDetailPage() {
               <h3 className="text-sm font-medium">
                 {t(lang, "requester.jobDetail.acceptance.note")}
               </h3>
-              {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
-              <p className="mt-1 whitespace-pre-line text-sm">
-                {acceptance.noteText}
-              </p>
+              {/* 完工说明的原文收进 <details>（#807），原文始终可查看（#5）。 */}
+              <div className="mt-1 text-sm">
+                <TranslatedText
+                  lang={lang}
+                  original={acceptance.noteText}
+                  translated={acceptance.translatedNoteText}
+                />
+              </div>
             </section>
             {/* primary 不用 accent：accent 只给 Worker 抢单（MASTER.md 第 4 节）。 */}
             <div>
