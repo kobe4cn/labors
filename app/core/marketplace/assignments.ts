@@ -14,7 +14,8 @@ import type {
 import { checkCapturedAt } from "../photo-capture-time";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import { tierForWorker } from "../tier";
-import { hasPendingVariation, validateVariationInput } from "../variation";
+import { hasPendingVariation, validateVariationInput, variationCapExceeded } from "../variation";
+import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { preconditionOf, recipientsFor } from "./shared";
 
@@ -129,11 +130,14 @@ export interface AssignmentCommands {
   ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 在 Check-in 之后提出 Variation（#18，
-   * GLOSSARY：Variation）：追加金额（正整数分，不超过单张 Job 价格
-   * 上限）与说明，追加为 variations 里最后一条 pending。金额与说明在
-   * 写库前经 validateVariationInput 校验，不合规不写入。有待批准的
-   * Variation 期间不能提交完工（见 submitCompletionEvidence）；审批
-   * （批准 / 拒绝）在后续票。
+   * GLOSSARY：Variation）：追加金额（正整数分，单笔不超过
+   * MAX_JOB_PRICE_CENTS；累计上已批准 + 待批准 + 本笔合计不超过该
+   * Job 的 Job 价格——#530 的决定，超限抛
+   * VariationRejectedError("cumulativeCapExceeded")）与说明，追加为
+   * variations 里最后一条 pending。金额与说明在写库前经
+   * validateVariationInput 校验，不合规不写入。有待批准的 Variation
+   * 期间不能提交完工（见 submitCompletionEvidence）；审批（批准 /
+   * 拒绝 / 超时视为拒绝）见 approveVariation / rejectVariation。
    */
   proposeVariation(
     workerId: string,
@@ -321,9 +325,20 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `variation input for assignment ${assignmentId} is invalid`,
         );
       }
+      // 累计上限（#530 的决定，#642）：已批准 + 待批准 + 本笔只算追加的
+      // Job 价格（不含 Service Fee，ADR 0004 价格分列），合计不得超过该
+      // Job 的 Job 价格；已拒绝（含超时视为拒绝）不计入。超限在写库前
+      // 拒绝：不落库、不发通知。
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      if (variationCapExceeded(job.price, current.variations, validated.amount)) {
+        throw new VariationRejectedError("cumulativeCapExceeded");
+      }
       const now = clock.now();
-      // 不动状态、不记账：追加一条 pending 的 Variation。审批（后续票）
-      // 才会把金额补进 SECURED。条件更新带 variations 条数与 pending
+      // 不动状态、不记账：追加一条 pending 的 Variation。审批
+      // （approveVariation）才会把金额补进 SECURED。条件更新带 variations 条数与 pending
       // 标志：两次并发提出只有一次成功（见 preconditionOf）。
       const next = await repo.transitionAssignment(
         {
