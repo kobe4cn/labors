@@ -1275,6 +1275,64 @@ describe("命令门面的角色收口", () => {
     expect(summary).not.toHaveBeenCalled();
   });
 
+  // #711（#592 验收）：下面两条原先只靠 getJob 的用例（#581 状态过滤、
+  // #387 本单 Worker 例外）间接覆盖，getJobRequesterRating 自己的用例
+  // 在变异下仍是绿的。都先建 Worker 资料并用带地址的 openJob，测的才
+  // 是对应的那条可见性规则，不是 Service Area 过滤。
+  it.each(["pendingPayment", "paymentFailed"] as const)(
+    "%s 的 Job：getJobRequesterRating 返回 undefined，不查评分（#581、#711）",
+    async (status) => {
+      const { repo, marketplace } = setup();
+      await saveWorkerProfileFixture(repo, "worker-1");
+      const worker = commandsFor(USERS.worker, marketplace);
+      const published = await openJob(marketplace, true);
+      const job = await repo.updateJob({ ...published, status });
+      // 先存一条评分：若可见性漏了状态过滤，会返回聚合而不是 undefined。
+      await repo.saveRating({
+        assignmentId: "a-1",
+        raterSide: "worker",
+        raterId: "worker-2",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: NOW,
+      });
+      const summary = vi.spyOn(repo, "ratingSummaryFor");
+
+      await expect(
+        worker.getJobRequesterRating(job.id),
+      ).resolves.toBeUndefined();
+      // 不可见不进评分查询，不泄露 Job 存不存在。
+      expect(summary).not.toHaveBeenCalled();
+    },
+  );
+
+  it("getJobRequesterRating：本单 Worker Grab 之后改了 Service Area，仍能拿到 Requester 的评分（#387、#711）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    await worker.grab(job.id);
+
+    // Grab 后挪到 Christchurch：评分命令不受 Service Area 过滤。
+    await saveWorkerProfileFixture(repo, "worker-1", {
+      suburb: "Riccarton",
+      city: "Christchurch",
+    });
+    await repo.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 4,
+      createdAt: NOW,
+    });
+    // 断言非空评分：无评分时返回 { average: null, count: 0 }，也是 defined。
+    await expect(worker.getJobRequesterRating(job.id)).resolves.toEqual({
+      average: 4,
+      count: 1,
+    });
+  });
+
   // #490：可抢列表卡片显示 Requester 评分。命令返回可见 Job + 每张单
   // Requester 的聚合（键只有 average / count，同 getJobRequesterRating）；
   // 同一 Requester 名下多张单只查一次评分（loader 不逐卡重复查）。
