@@ -937,6 +937,83 @@ describe("/requester/jobs/new action：地址四字段（#382）", () => {
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
   );
+
+  // 验收标准 2（#171）：地址校验失败的报错文案不含输入的地址内容；发布
+  // 两条路径（成功、地址校验失败）都不向 console 输出地址（#40 决定 3）。
+  // 「去掉检查就变红」：action 里加一句 console.log(address) 会让这里变红。
+  // data.values 是表单回填用的，本来就带地址（正常），不在此断言。
+  describe("地址不写进 console", () => {
+    function spyConsole() {
+      return (["log", "error", "warn", "info"] as const).map((method) =>
+        vi.spyOn(console, method).mockImplementation(() => {}),
+      );
+    }
+
+    function expectNoSecrets(actual: string, secrets: string[]) {
+      for (const secret of secrets) {
+        expect(actual).not.toContain(secret);
+      }
+    }
+
+    it("发布成功：console.log/error/warn/info 的全部调用参数不含地址", async () => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.set("addressStreet", "77 Sentinel Rd");
+      form.set("addressSuburb", "Ōtāhuhu");
+      form.set("addressCity", "Sentinelton");
+      form.set("addressPostcode", "1062");
+      const secrets = ["77 Sentinel Rd", "Ōtāhuhu", "Sentinelton", "1062"];
+      const spies = spyConsole();
+
+      try {
+        const response = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as Response;
+
+        expect(response.status).toBe(302);
+        for (const spy of spies) {
+          expectNoSecrets(JSON.stringify(spy.mock.calls), secrets);
+        }
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    });
+
+    it("地址校验失败：errors 只含错误码不带地址内容，console 调用参数不含地址", async () => {
+      const { route, cookie } = await loginRequester();
+      const form = validForm();
+      form.set("addressStreet", "77 Sentinel Rd");
+      form.set("addressSuburb", "Ōtāhuhu");
+      form.set("addressCity", "Sentinelton");
+      form.set("addressPostcode", "12a4");
+      const secrets = ["77 Sentinel Rd", "Ōtāhuhu", "Sentinelton", "12a4"];
+      const spies = spyConsole();
+
+      try {
+        const result = (await route.action(
+          actionArgs(form, { Cookie: cookie }),
+        )) as unknown as {
+          data: { errors: Record<string, string> };
+          init: ResponseInit;
+        };
+
+        expect(result.init.status).toBe(400);
+        expect(result.data.errors.addressPostcode).toBe("invalidPostcode");
+        for (const value of Object.values(result.data.errors)) {
+          expectNoSecrets(value, secrets);
+        }
+        for (const spy of spies) {
+          expectNoSecrets(JSON.stringify(spy.mock.calls), secrets);
+        }
+      } finally {
+        for (const spy of spies) {
+          spy.mockRestore();
+        }
+      }
+    });
+  });
 });
 
 // #383：requiredEquipment 多选。表单层的逐类恶意输入断言在

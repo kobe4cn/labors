@@ -26,7 +26,7 @@ RUN curl -fsSL -o /tmp/gh.deb \
 # linux/arm64 has no Google Chrome, so use Playwright's bundled Chromium; browsers live in a shared directory so the agent user can use them too.
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ENV PLAYWRIGHT_MCP_BROWSER=chromium
-RUN npm install -g @playwright/cli@0.1.23 \
+RUN npm install -g @playwright/cli@0.1.26 \
   && node "$(npm root -g)/@playwright/cli/node_modules/playwright/cli.js" install --with-deps chromium \
   && chmod -R a+rX /ms-playwright \
   && rm -rf /var/lib/apt/lists/*
