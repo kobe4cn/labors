@@ -2696,8 +2696,23 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       status: "completed",
       completedAt: clock.now(),
     });
-    // 只有确认时的两条账（PAYABLE + Recovery）：超时与再派本身都不记账
-    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore + 2);
+    // 只有确认时的两条账（PAYABLE + Recovery）：超时与再派本身都不记账；
+    // 金额取再派那张单的 fee（80.00）。
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    const [paid, recovery] = entries.slice(-2);
+    expect(paid).toMatchObject({
+      from: "GUARANTEE",
+      to: "PAYABLE:worker-repair",
+      amount: 8_000,
+      jobId: raised.jobId,
+    });
+    expect(recovery).toMatchObject({
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 8_000,
+      jobId: raised.jobId,
+    });
   });
 
   it("端到端 + 并发（#459）：reassigned 且已提交的 Claim 两个连接同时确认，恰好一个成功，账本只多两条", async () => {
