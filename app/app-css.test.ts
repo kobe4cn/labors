@@ -100,7 +100,9 @@ describe("根布局占满视口（#150）", () => {
   it("页面内容在占满剩余高度、可单独滚动的包裹层里", () => {
     // 包裹 {children} 的 div：外壳的 h-full 落在「视口减语言条」的高度上。
     const wrapper =
-      rootTsx.match(/<div className="([^"]*)">\s*\{children\}/)?.[1] ?? "";
+      rootTsx.match(
+        /<div\b[^>]*\bclassName="([^"]*)"[^>]*>\s*\{children\}/,
+      )?.[1] ?? "";
     const classes = wrapper.split(/\s+/);
     expect(classes).toContain("flex");
     expect(classes).toContain("min-h-0");

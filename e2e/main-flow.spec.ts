@@ -1210,6 +1210,77 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #160：pathname 变化时外壳内容区滚回顶部（框架的 ScrollRestoration 只管
+  // window）。复用上一条留下的 9 张卡片和已登录的 worker-1 页面（同号 60 秒
+  // 限频，不重新登录）。
+  test("worker-1 手机 390：列表滚到底后点进详情，内容区从顶部开始显示（#160）", async () => {
+    const page = workerPage!;
+    const original = page.viewportSize();
+    // 高度降到 460：详情页（夹具描述只有一句话）在 844 高下不满一屏，
+    // scrollHeight <= clientHeight 时浏览器会自动把 scrollTop 夹到 0，
+    // 去掉归零也照样通过。560 下可滚范围只有 26px，460 下约 126px；
+    // 下面先断言详情页能滚（> 100）再 poll 归零。
+    await page.setViewportSize({ width: 390, height: 460 });
+    try {
+      await page.goto("/worker/jobs");
+      // 外壳滚动区还是 TabBar 的前一个兄弟节点；root 的内容包裹层也带
+      // data-scroll-reset，不能用「第一个带标记的元素」选。
+      const scrolled = await page.evaluate(() => {
+        const scroller = document.querySelector("nav[aria-label]")!
+          .previousElementSibling as HTMLElement;
+        scroller.scrollTop = scroller.scrollHeight;
+        return scroller.scrollTop;
+      });
+      expect(scrolled).toBeGreaterThan(0);
+
+      // 点最后一张卡片的 <Link>（整卡是链接）；导航栏 / TabBar 的项是
+      // 普通 <a>，点了会整页刷新，复现不了本票要修的行为。
+      // 打标记证明走的是客户端导航：点击若落在 hydration 之前会整页加载，
+      // 新文档 scrollTop 天然是 0，去掉归零也会假通过（#988 验收补测）。
+      await page.evaluate(() => {
+        (window as { __spa160?: number }).__spa160 = 1;
+      });
+      await page.locator('a[href^="/worker/jobs/"]').last().click();
+      await expect(page).toHaveURL(/\/worker\/jobs\/[^/]+$/);
+      expect(
+        await page.evaluate(() => (window as { __spa160?: number }).__spa160),
+      ).toBe(1);
+      // 等详情页渲染出来，再确认这一页内容区真的能滚（否则 scrollTop
+      // 会被浏览器夹到 0，归零断言测不到东西）。
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toBeAttached();
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const scroller = document.querySelector("nav[aria-label]")!
+              .previousElementSibling as HTMLElement;
+            return scroller.scrollHeight - scroller.clientHeight;
+          }),
+        )
+        .toBeGreaterThan(100);
+
+      // pathname 变化后归零：effect 在 commit 之后执行，用 poll 等。
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const scroller = document.querySelector("nav[aria-label]")!
+              .previousElementSibling as HTMLElement;
+            return scroller.scrollTop;
+          }),
+        )
+        .toBe(0);
+
+      await page.screenshot({
+        path: "test-results/worker-160-scroll-reset-detail-top.png",
+      });
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
   test("worker-2：列表里没有这张单，详情按钮是禁用的 Already grabbed", async () => {
     const page = worker2Page!;
     await login(page, WORKER2_PHONE, "/worker/jobs");

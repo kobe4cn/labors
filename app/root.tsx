@@ -24,6 +24,7 @@ import { getLang } from "./i18n/lang.server";
 import { Button } from "./ui/button";
 import { EmptyState } from "./ui/empty-state";
 import { AlertTriangle, Globe, XCircle, type IconComponent } from "./ui/icons";
+import { ScrollContainerReset } from "./ui/scroll-reset";
 // Inter 自托管（沙箱和国内网络都连不上 Google Fonts），字体族名为 "Inter Variable"。
 import "@fontsource-variable/inter";
 import "./app.css";
@@ -106,10 +107,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <LanguageSwitcher lang={lang} />
         {/* 高度链（150）：body 占满动态视口、语言条 flex-none 固定高，
             页面内容放进占满剩余高度的包裹层里单独滚动，外壳的 h-full 因此
-            落在「视口减语言条」上，底部 TabBar 贴视口底部。 */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            落在「视口减语言条」上，底部 TabBar 贴视口底部。不在外壳里的页面
+            在这一层滚，data-scroll-reset 让 pathname 变化时也归零（#160）。 */}
+        <div
+          data-scroll-reset
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+        >
           {children}
         </div>
+        {/* 外壳内容区随 pathname 变化滚回顶部（#160），框架的 ScrollRestoration
+            只管 window。 */}
+        <ScrollContainerReset />
         <ScrollRestoration />
         <Scripts />
       </body>

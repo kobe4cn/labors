@@ -27,7 +27,13 @@ export function WorkerShell({
           <div className="flex items-center gap-2">{headerActions}</div>
         )}
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">{children}</div>
+      {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。 */}
+      <div
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
+        data-scroll-reset
+      >
+        {children}
+      </div>
       <TabBar items={nav} activeKey={activeKey} label={navLabel} />
     </div>
   );
