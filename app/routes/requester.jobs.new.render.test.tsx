@@ -700,7 +700,7 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
       values: { categoryId: "delivery" },
     });
 
-    expect(html).toContain("Pick-up address");
+    expect(html).toContain("Pickup address");
     expect(html).toContain("Drop-off address");
     for (const name of DELIVERY_INPUT_NAMES) {
       expect(html).toContain(`name="${name}"`);
@@ -733,7 +733,7 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
     for (const name of DELIVERY_INPUT_NAMES) {
       expect(html).not.toContain(`name="${name}"`);
     }
-    expect(html).not.toContain("Pick-up address");
+    expect(html).not.toContain("Pickup address");
     expect(html).not.toContain("Drop-off address");
     expect(html).toContain('name="addressStreet"');
   });

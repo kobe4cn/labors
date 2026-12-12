@@ -2587,6 +2587,39 @@ describe("/worker/assignments/:assignmentId action：给 Requester 评分（#587
     expect(await assignmentStatus(accepted.id)).toBe("accepted");
   });
 
+  it("Dispute 结案后提交 score=4：302 回详情，评分记到该 Job 的 Requester 名下，单子仍停在 disputed", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    // 结案造数照「Dispute 经财务确认结案后」的 loader 用例：disputes
+    // 单例与 marketplace 共用同一个 store（worker-routes.ts），operator-1
+    // 是 finance。夹具若漏接这个 store，rateAssignment 读不到结案记录，
+    // 这里会 409——本用例守住夹具与生产的同构接线（#587）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(disputed.id, rateForm("4"), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/worker/assignments/${disputed.id}`,
+    );
+    // 断言写法照上面 accepted 的用例：恰好一行、分数 4、记在
+    // requester-1 名下。
+    expect(await requesterRatingSummary()).toEqual({ average: 4, count: 1 });
+    // #426：结案不改 Assignment 状态（一直停在 disputed），评分也不动。
+    expect(await assignmentStatus(disputed.id)).toBe("disputed");
+  });
+
   it.each(["grabbed", "checkedIn", "evidenceSubmitted"] as const)(
     "%s 提交评分：409（conflict），不写库",
     async (status) => {
