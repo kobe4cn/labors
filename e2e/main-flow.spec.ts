@@ -155,10 +155,9 @@ test.describe.serial("主链路", () => {
     await operatorPage?.context().close();
   });
 
-  // #572：公共首页换成简单欢迎页（模板 Welcome 已删），文案走字典。只覆盖
-  // en / zh-CN（zh-TW 按 #584 的决定整体删除，不新增专门用例）。未登录时
-  // 语言走 lang cookie；断言完切回英文，不把语言偏好漏给后面的步骤
-  // （同 #362 的写法）。
+  // #572：公共首页换成简单欢迎页（模板 Welcome 已删），文案走字典。未登录时
+  // 语言走 lang cookie；语言切换只剩 en / zh-CN 两项（#584 已去掉繁体中文）。
+  // 断言完切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
   test("首页：未登录看到欢迎文案与登录链接，语言切换生效（#572）", async () => {
     const page = requesterPage!;
     await page.goto("/");
@@ -170,6 +169,13 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", "/login");
     // 模板的 React Router 宣传块已随 app/welcome/ 删除。
     await expect(page.getByText("React Router")).toHaveCount(0);
+    // 语言切换只有两个选项：English 和简体中文（#584）。
+    const langSelect = page.getByLabel("Language");
+    await expect(langSelect.locator("option")).toHaveCount(2);
+    await expect(langSelect.locator("option")).toHaveText([
+      "English",
+      "简体中文",
+    ]);
 
     await switchLang(page, "zh-CN", "/");
     await expect(page.getByRole("heading", { level: 1 })).toHaveText(
@@ -280,23 +286,6 @@ test.describe.serial("主链路", () => {
     await expect(plumbingOption).toHaveText("Plumbing");
 
     await switchLang(page, "zh-CN", "/requester/jobs/new");
-    await expect(plumbingOption).toHaveText("水暖");
-
-    await switchLang(page, "en", "/requester/jobs/new");
-    await expect(plumbingOption).toHaveText("Plumbing");
-  });
-
-  // #505：加入繁体中文（zh-TW）字典。预置类目沿用 zh-CN 译名的繁体
-  //（plumbing → 水暖，字形相同）。断言完切回英文，不把语言偏好漏给
-  // 后面的步骤（同 #362 的写法）。
-  test("发布页：Category 下拉 zh-TW 显示「水暖」（#505）", async () => {
-    const page = requesterPage!;
-    await page.goto("/requester/jobs/new");
-    const plumbingOption = page
-      .getByLabel("Category")
-      .locator('option[value="plumbing"]');
-
-    await switchLang(page, "zh-TW", "/requester/jobs/new");
     await expect(plumbingOption).toHaveText("水暖");
 
     await switchLang(page, "en", "/requester/jobs/new");
@@ -436,19 +425,18 @@ test.describe.serial("主链路", () => {
     await expect(row.getByRole("cell").nth(4)).toContainText("NZ$6.30");
   });
 
-  // #506：zh-TW 的金额与时间窗口按新西兰格式显示——时间窗口与 zh-CN
-  // 同规则（年月日、24 小时制补零、紧凑范围符；zh-TW 的 Intl 默认是
-  // 12 小时制，会出「上午/下午」），金额仍 NZ$ 前缀两位小数。夹具的
-  // 时间窗口是相对时间，断言格式而非具体值。断言完切回英文，不把
-  // 语言偏好漏给后面的步骤（同 #505 的写法）。
-  test("列表页：zh-TW 的时间窗口 24 小时制补零、金额 NZ$ 前缀（#506）", async () => {
+  // #506：zh-CN 的金额与时间窗口按新西兰格式显示——年月日、24 小时制
+  // 补零、紧凑范围符，金额 NZ$ 前缀两位小数。夹具的时间窗口是相对时间，
+  // 断言格式而非具体值。断言完切回英文，不把语言偏好漏给后面的步骤
+  // （同 #505 的写法）。
+  test("列表页：zh-CN 的时间窗口 24 小时制补零、金额 NZ$ 前缀（#506）", async () => {
     const page = requesterPage!;
-    await switchLang(page, "zh-TW", "/requester/jobs");
+    await switchLang(page, "zh-CN", "/requester/jobs");
     const row = page
       .getByRole("table")
       .getByRole("row")
       .filter({ hasText: "E2E main flow job" });
-    // 列顺序：标题、状态、時間窗口、工單價格、平台服務費。夹具按当前
+    // 列顺序：标题、状态、时间窗口、工单价格、平台服务费。夹具按当前
     // 时刻起算，NZ 晚间跑会跨日（终点再带一次日期），正则两种都放行。
     await expect(row.getByRole("cell").nth(2)).toHaveText(
       /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}–(\d{4}年\d{1,2}月\d{1,2}日 )?\d{2}:\d{2}$/,

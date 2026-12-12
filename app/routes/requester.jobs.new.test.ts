@@ -1718,9 +1718,9 @@ describe("/requester/jobs/new loader", () => {
 
   // #500：loader 下发 Credential 类型给「所需资质」多选。只下发启用的
   //（listCredentialTypes 含已停用，#493：停用只是不再被新使用）、按
-  // sortOrder 排；名称按界面语言取 names（zh-TW 回落 zh-CN，先例
-  // operator.credentials），类型名存数据库不走 i18n 字典（ADR 0008）。
-  it("loader 下发 credentialTypes：只含启用的、按 sortOrder 排、只带 id 和 name；zh-CN / zh-TW 时名称取对应语言（zh-TW 回落 zh-CN）（#500）", async () => {
+  // sortOrder 排；名称按界面语言取 names（类型名存数据库不走 i18n 字典，
+  // ADR 0008；names 只有 en / zh-CN 两键，先例 operator.credentials）。
+  it("loader 下发 credentialTypes：只含启用的、按 sortOrder 排、只带 id 和 name；en / zh-CN 时名称取对应语言（#500）", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -1754,14 +1754,5 @@ describe("/requester/jobs/new loader", () => {
       { id: "police-vetting", name: "Police Vetting" },
       { id: "public-liability", name: "公众责任险" },
     ]);
-
-    // zh-TW：names 只有 en / zh-CN 两键，回落 zh-CN（先例
-    // operator.credentials）。
-    const zhTw = await route.loader(
-      loaderArgs({
-        Cookie: `${cookie}; ${await serializeLangCookie("zh-TW")}`,
-      }),
-    );
-    expect(zhTw.credentialTypes).toEqual(zhCn.credentialTypes);
   });
 });

@@ -246,35 +246,35 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toContain("已被抢走");
   });
 
-  it("credentialMissing（zh-TW）：alert 列出缺少项的名称并带去申请的链接，按钮仍可点（#501）", () => {
+  it("credentialMissing（zh-CN）：alert 列出缺少项的名称并带去申请的链接，按钮仍可点（#501）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
         requiredCredentials: [
-          { id: "electrician", name: "持牌電工" },
-          { id: "gasfitter", name: "持牌燃氣工" },
+          { id: "electrician", name: "持牌电工" },
+          { id: "gasfitter", name: "持牌燃气工" },
         ],
       },
-      "zh-TW",
+      "zh-CN",
       { grabRejected: "credentialMissing", missing: ["gasfitter"] },
     );
 
     // 引导语（冒号走 common.punct）；alert 里只列缺的那一项——详情区的
-    // 所需列表也列了持牌電工，断言要切出 alert 区块再比对。
-    expect(html).toContain("你沒有這張單要求的資質：");
+    // 所需列表也列了持牌电工，断言要切出 alert 区块再比对。
+    expect(html).toContain("你没有这张单要求的资质：");
     const alert = html.slice(
       html.indexOf('role="alert"'),
       html.indexOf("<form"),
     );
-    expect(alert).toContain("<li>持牌燃氣工</li>");
-    expect(alert).not.toContain("持牌電工");
+    expect(alert).toContain("<li>持牌燃气工</li>");
+    expect(alert).not.toContain("持牌电工");
     // 去申请的链接指向 /worker/credentials（#620 的页面）。
     expect(html).toContain('href="/worker/credentials"');
-    expect(html).toContain("去申請資質");
+    expect(html).toContain("去申请资质");
     expect(html).toContain('role="alert"');
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
     expect(html).not.toMatch(/<button[^>]*disabled/);
-    expect(html).not.toContain("已被搶走");
+    expect(html).not.toContain("已被抢走");
   });
 });
 

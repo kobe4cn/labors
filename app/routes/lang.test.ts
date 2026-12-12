@@ -86,7 +86,9 @@ describe("/lang action：保存语言偏好", () => {
     expect(response.headers.get("Set-Cookie")).toContain("lang=");
   });
 
-  it("已登录 POST zh-TW：写 users.lang，也写 lang cookie", async () => {
+  // zh-TW 已删除（#584 2/2）：POST /lang 提交它按非法语言处理，和其他
+  // 非法值一样回落 en，不 500。
+  it("已登录 POST zh-TW：按非法值回落 en", async () => {
     const { lang, commitLogin } = await loadRoute();
     const saved = await state.repo!.createUser({
       id: "worker-1",
@@ -102,8 +104,15 @@ describe("/lang action：保存语言偏好", () => {
     )) as Response;
 
     expect(response.status).toBe(302);
-    expect((await state.repo!.getUser(saved.id))?.lang).toBe("zh-TW");
-    expect(response.headers.get("Set-Cookie")).toContain("lang=");
+    expect((await state.repo!.getUser(saved.id))?.lang).toBe("en");
+    // 回落的 en 也会写进 cookie。
+    const setCookie = response.headers.get("Set-Cookie")!;
+    const { getLang } = await import("../i18n/lang.server");
+    expect(
+      await getLang(
+        new Request("http://x/", { headers: { Cookie: setCookie } }),
+      ),
+    ).toBe("en");
   });
 
   it("不受支持的 lang 值：回落 en", async () => {

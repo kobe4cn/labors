@@ -449,8 +449,8 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
   });
 
   // #501：详情页要列出这张单要求哪些 Credential。loader 下发
-  // { id, name }：名称按界面语言取（zh-TW 回落 zh-CN，写法同
-  // operator.credentials.tsx 的 typeName），只带类型 id 和名称，不带
+  // { id, name }：名称按界面语言取（写法同 operator.credentials.tsx 的
+  // typeName），只带类型 id 和名称，不带
   // Worker 的执照号之类信息。en / zh-CN 各测一次；police-vetting 两
   // 种语言同名，不能拿它区分语言（区分用 electrician）。
   it("Job 要求 Credential：逐项下发 { id, name }，名称按界面语言取（en / zh-CN，#501）", async () => {

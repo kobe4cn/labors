@@ -257,12 +257,12 @@ describe("parseVariationForm：说明 × 恶意输入用例集", () => {
   it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
     "$label：说明照常放行",
     ({ value }) => {
-      const result = parseVariationForm(variationForm("50", value), "zh-TW");
+      const result = parseVariationForm(variationForm("50", value), "zh-CN");
 
       expect(result).toEqual({
         ok: true,
         amount: 5000,
-        note: { text: value, lang: "zh-TW" },
+        note: { text: value, lang: "zh-CN" },
       });
     },
   );

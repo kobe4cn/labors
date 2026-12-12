@@ -6,7 +6,7 @@ import type { Lang } from "./index";
 // 导出供 nz-time.ts（本地时间 → UTC 换算）复用：时区名全仓只写这一处。
 export const TIME_ZONE = "Pacific/Auckland";
 
-/** 界面语言 → Intl locale（en → en-NZ、zh-CN → zh-CN、zh-TW → zh-TW）。
+/** 界面语言 → Intl locale（en → en-NZ、zh-CN → zh-CN）。
  * 导出供 money.ts 等展示模块复用：locale 映射全仓只写这一处。 */
 export function localeOf(lang: Lang): string {
   switch (lang) {
@@ -14,8 +14,6 @@ export function localeOf(lang: Lang): string {
       return "en-NZ";
     case "zh-CN":
       return "zh-CN";
-    case "zh-TW":
-      return "zh-TW";
   }
 }
 
@@ -39,7 +37,7 @@ function timeFormatOf(lang: Lang): Intl.DateTimeFormat {
   return new Intl.DateTimeFormat(localeOf(lang), {
     timeZone: TIME_ZONE,
     // 中文界面用 24 小时制且补零（09:00）；en-NZ 保持本地习惯的 9:00 am。
-    // zh-TW 的 Intl 默认是 12 小时制，两种中文都显式 hourCycle: "h23"。
+    // 中文显式 hourCycle: "h23"，不依赖 Intl 的默认小时制。
     hour: isChinese(lang) ? "2-digit" : "numeric",
     minute: "2-digit",
     ...(isChinese(lang) ? { hourCycle: "h23" as const } : {}),

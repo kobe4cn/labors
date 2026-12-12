@@ -1,7 +1,7 @@
 // /requester/notifications 的 loader / action 契约（#654，站内通知 4b）：
 // loader 未登录 302 到 /login、Worker / Operator 403（页面与 .data 请求
 // 都测）；列表只按登录用户的 id 查（别人的通知不出现），未读数只算
-// 本人的；文案在服务端按用户语言算好（en / zh-CN / zh-TW 共用模块直
+// 本人的；文案在服务端按用户语言算好（en / zh-CN 共用模块直
 // 测），只含 Job 或 Assignment 编号。action：跨站 POST 403 且不动数据；
 // 别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名 id 重复
 // + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
@@ -240,10 +240,10 @@ describe("/requester/notifications loader：只看到自己的通知", () => {
   });
 });
 
-describe("loadNotificationsPage：4 种事件的三语文案", () => {
-  /** 共用 loader 直测（绕过 getLang，zh-TW 经路由已不可达：存量值按
-   * zh-CN 显示，#678），文案只含 Job 或 Assignment 编号。 */
-  async function textsOf(lang: "en" | "zh-CN" | "zh-TW") {
+describe("loadNotificationsPage：4 种事件的双语文案", () => {
+  /** 共用 loader 直测（绕过 getLang；存量 zh-TW 经 resolveStoredLang
+   * 按 zh-CN 显示，#678），文案只含 Job 或 Assignment 编号。 */
+  async function textsOf(lang: "en" | "zh-CN") {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
       "../notifications/notifications-page.server"
@@ -296,15 +296,6 @@ describe("loadNotificationsPage：4 种事件的三语文案", () => {
       "工单 job-2 已提交完工凭证。",
       "工单 asg-3 已验收。",
       "工单 asg-4 有新的聊天消息。",
-    ]);
-  });
-
-  it("zh-TW：模板只插编号", async () => {
-    expect(await textsOf("zh-TW")).toEqual([
-      "你的工單 job-1 已被搶單。",
-      "工單 job-2 已提交完工憑證。",
-      "工單 asg-3 已驗收。",
-      "工單 asg-4 有新的聊天訊息。",
     ]);
   });
 

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route as LoginRoute } from "./+types/login";
 import type { Route as LogoutRoute } from "./+types/logout";
 import { FakeClock, FakeSmsSender, InMemoryRepository } from "../core/fakes";
+import type { Lang } from "../i18n";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -500,7 +501,9 @@ describe("/login loader", () => {
 
     const data = await login.loader({
       request: new Request("http://x/login", {
-        headers: { Cookie: await serializeLangCookie("zh-TW") },
+        headers: {
+          Cookie: await serializeLangCookie("zh-TW" as unknown as Lang),
+        },
       }),
       params: {},
       context: {},
