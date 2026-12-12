@@ -936,6 +936,29 @@ describe("/requester/jobs/:jobId action：交 Operator 终裁（#431 拆 1/2）"
     expect(await jobLedger(job.id)).toEqual(ledgerBefore);
   });
 
+  // assignmentId 只在服务端按 jobId 找，表单里带的一律忽略（#935 验收补测：
+  // 原用例都不带 assignmentId，「优先取表单、没有才退回服务端」的变异存活）。
+  it("表单里夹带别的 assignmentId：忽略，仍按本单的 Assignment 交终裁", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedReworkSubmitted(
+      marketplace,
+      disputes,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "escalate", assignmentId: "no-such-assignment" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+  });
+
   it("返工没交（仍在 rejected）：409（conflict + intent: escalate），不回显 Core 的英文 message、不动状态不动账", async () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
