@@ -35,6 +35,7 @@ import {
 } from "./marketplace";
 import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
+import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import { DEFAULT_TIER_RULES } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
@@ -3632,6 +3633,92 @@ describe("Variation 提出（#18）", () => {
     ).toEqual([]);
   });
 
+  it("本笔正好等于累计上限（该 Job 的 Job 价格 10_000）：放行", async () => {
+    const { marketplace, assignment } = await checkedInAssignment();
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 10_000,
+    });
+
+    expect(next.variations).toHaveLength(1);
+    expect(next.variations[0]).toMatchObject({
+      amount: 10_000,
+      status: "pending",
+    });
+  });
+
+  it("累计超 1 分：抛 cumulativeCapExceeded，不落库、不记账、不发通知", async () => {
+    const { marketplace, notifier, assignment } = await checkedInAssignment();
+    const notificationsBefore = notifier.items.length;
+
+    const rejected = marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 10_001,
+    });
+    await expect(rejected).rejects.toBeInstanceOf(VariationRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      code: "cumulativeCapExceeded",
+    });
+
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations,
+    ).toEqual([]);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("已批准的计入累计：批准后再提，正好等于放行、超 1 分被拒", async () => {
+    const { marketplace, assignment } = await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 6_000,
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+
+    const rejected = marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 4_001,
+    });
+    await expect(rejected).rejects.toMatchObject({
+      code: "cumulativeCapExceeded",
+    });
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 4_000,
+    });
+    expect(next.variations).toHaveLength(2);
+    expect(next.variations[0]).toMatchObject({
+      amount: 6_000,
+      status: "approved",
+    });
+    expect(next.variations[1]).toMatchObject({
+      amount: 4_000,
+      status: "pending",
+    });
+  });
+
+  it("被拒的不计入累计（超时视为拒绝同样写成 rejected）：拒绝后再提，本笔仍可到 Job 价格", async () => {
+    const { marketplace, assignment } = await checkedInAssignment();
+    await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 6_000,
+    });
+    const responded = await marketplace.rejectVariation("r1", assignment.id);
+    expect(responded.variations[0].status).toBe("rejected");
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      amount: 10_000,
+    });
+    expect(next.variations).toHaveLength(2);
+    expect(next.variations[1]).toMatchObject({
+      amount: 10_000,
+      status: "pending",
+    });
+  });
+
   it("有待批准的 Variation 时不能提交完工（#18 原 AC1）：状态不变、不上传照片、不记账", async () => {
     const { marketplace, photos, assignment } = await checkedInAssignment();
     await marketplace.proposeVariation("w1", assignment.id, variationInput());
@@ -3889,7 +3976,7 @@ describe("Variation 提出（#18）", () => {
       ).toBe("pending");
     });
 
-    it("多笔 Variation 依次批准：SECURED 累计追加金额，本票不设上限", async () => {
+    it("多笔 Variation 依次批准：SECURED 累计追加金额（合计在累计上限内；上限在提出时校验，#642）", async () => {
       const { marketplace, job, assignment } =
         await pendingVariationOn(ZERO_FEE_CATEGORY_ID);
       await marketplace.approveVariation("r1", assignment.id);
@@ -4260,6 +4347,9 @@ describe("Variation 提出（#18）", () => {
        */
       async function inWindowCheckedInWithVariation(
         overrides?: Partial<PublishJobInput>,
+        // #642 起 Variation 金额受累计上限（Job 价格）约束：把价格压低
+        // 的用例（Job 价格 2_000 < 默认本笔 2_500）要连带压低本笔。
+        variationAmount: number = variationInput().amount,
       ) {
         const ctx = await setup();
         const job = await ctx.marketplace.publishJob({
@@ -4278,11 +4368,10 @@ describe("Variation 提出（#18）", () => {
             capturedAt: checkedInAt,
           },
         });
-        const proposed = await ctx.marketplace.proposeVariation(
-          "w1",
-          grabbed.id,
-          variationInput(),
-        );
+        const proposed = await ctx.marketplace.proposeVariation("w1", grabbed.id, {
+          ...variationInput(),
+          amount: variationAmount,
+        });
         return { ...ctx, job, assignment: proposed };
       }
 
@@ -4378,12 +4467,16 @@ describe("Variation 提出（#18）", () => {
       });
 
       it("Job 价格低于 Call-out Fee：付到已托管净额为止，Refund 为 0 不写（decided）", async () => {
-        // plumbing 的 Call-out Fee 是 8_000，价格 2_000
+        // plumbing 的 Call-out Fee 是 8_000，价格 2_000；本笔 1_500
+        // 不超过累计上限（Job 价格 2_000）
         const { marketplace, job, assignment } =
-          await inWindowCheckedInWithVariation({
-            categoryId: "plumbing",
-            price: 2_000,
-          });
+          await inWindowCheckedInWithVariation(
+            {
+              categoryId: "plumbing",
+              price: 2_000,
+            },
+            1_500,
+          );
         await marketplace.rejectVariation("r1", assignment.id);
 
         const next = await marketplace.withdrawAfterRejectedVariation(

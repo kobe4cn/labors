@@ -255,6 +255,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.rateRequester("assignment-1", 4),
   },
   {
+    command: "rateWorker",
+    roles: ["worker", "operator"],
+    call: (c) => c.rateWorker("assignment-1", 4),
+  },
+  {
     command: "myRating",
     roles: ["requester", "operator"],
     call: (c) => c.myRating("assignment-1"),
@@ -672,6 +677,57 @@ describe("命令门面的角色收口", () => {
       ),
     );
     await expect(repo.ratingSummaryFor("requester-1")).resolves.toEqual({
+      average: null,
+      count: 0,
+    });
+  });
+
+  it("rateWorker：Requester 在自己已验收的单上给 Worker 评分，落一行、状态不变（#590）", async () => {
+    const { repo, marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+    const assignment = await acceptedAssignment(marketplace);
+
+    await requester.rateWorker(assignment.id, 4);
+
+    // 落下的一行：requester 方（raterSide requester、raterId 是 Job 的
+    // requesterId）、被评方是该 Assignment 的 workerId（#590 验收标准 1）。
+    const stored = await repo.getRating(assignment.id, "requester");
+    expect(stored).toMatchObject({
+      score: 4,
+      raterId: "requester-1",
+      rateeId: "worker-1",
+    });
+    // count=1 且 average=4：恰好一行、分数 4，记在 worker-1 名下
+    //（Worker 方评才会记到 requester-1 名下）。
+    await expect(repo.ratingSummaryFor("worker-1")).resolves.toEqual({
+      average: 4,
+      count: 1,
+    });
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+  });
+
+  it("rateWorker：不是本单 Requester 或单不存在 → 404，不写库（#590）", async () => {
+    const { repo, marketplace } = setup();
+    const assignment = await acceptedAssignment(marketplace);
+    const other = commandsAs(marketplace, "requester", "requester-2");
+
+    await expectStatus("别的 Requester 调 rateWorker", 404, () =>
+      other.rateWorker(assignment.id, 4),
+    );
+    // 归属门在 core 的分数校验之前：别人的单连非法分数也是 404（路由
+    // 层不会把它映射成 400，#590 验收标准 2）。
+    await expectStatus("别的 Requester 带非法分数调 rateWorker", 404, () =>
+      other.rateWorker(assignment.id, 0),
+    );
+    await expectStatus("单不存在", 404, () =>
+      commandsFor(USERS.requester, marketplace).rateWorker(
+        "assignment-does-not-exist",
+        4,
+      ),
+    );
+    await expect(repo.ratingSummaryFor("worker-1")).resolves.toEqual({
       average: null,
       count: 0,
     });
@@ -2552,6 +2608,60 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     expect(rejected.status).toBe("rejected");
     expect(rejected.rejections).toHaveLength(1);
+  });
+
+  it("以 Organization 名义给 Worker 评分（#590）：Member B 评的一行 raterId 是 orgId；被移除的 Member、非 Member 带 onBehalfOf → 403，不落库", async () => {
+    const { repo, marketplace, a, b, userB, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    await a.accept(assignment.id, { onBehalfOf: org.id });
+
+    // B 不带 onBehalfOf：组织单 Assignment 的 requesterId 是 orgId（Grab
+    // 时从 Job 复制），个人身份不是这张 Job 的 Requester → 404（与看不
+    // 到一致，写法同 accept）。
+    await expectStatus("B 以个人身份评组织单", 404, () =>
+      b.rateWorker(assignment.id, 5),
+    );
+
+    // B 以 Organization 名义评分：落的一行以 orgId 为 raterId（ADR
+    // 0007），被评方是该 Assignment 的 workerId。
+    await b.rateWorker(assignment.id, 5, { onBehalfOf: org.id });
+    const stored = await repo.getRating(assignment.id, "requester");
+    expect(stored).toMatchObject({
+      score: 5,
+      raterId: org.id,
+      rateeId: "worker-1",
+    });
+
+    // 第二单走到 accepted 后移除 B：成员关系实时查库，B 再以组织名义
+    // 评分一律 403。
+    const job2 = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment2 = await submitEvidence(marketplace, job2.id);
+    await a.accept(assignment2.id, { onBehalfOf: org.id });
+    await a.removeOrganizationMember(org.id, userB.id);
+    await expectForbidden("被移除的 B 以 org 名义评分", () =>
+      b.rateWorker(assignment2.id, 4, { onBehalfOf: org.id }),
+    );
+
+    // 不是 Member 的 requester 带 onBehalfOf → 403。
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace);
+    await expectForbidden("非 Member 以 org 名义评分", () =>
+      c.rateWorker(assignment2.id, 4, { onBehalfOf: org.id }),
+    );
+
+    // 被拒的调用都没写库：第二张单仍未评分，worker-1 名下只有第一行。
+    await expect(
+      repo.getRating(assignment2.id, "requester"),
+    ).resolves.toBeUndefined();
+    await expect(repo.ratingSummaryFor("worker-1")).resolves.toEqual({
+      average: 5,
+      count: 1,
+    });
   });
 
   it("A 移除 B 后，B 再以 Organization 名义发布 / 验收 / 打回一律 403，不落库、不扣款（AC1）", async () => {

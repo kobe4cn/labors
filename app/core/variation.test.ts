@@ -14,6 +14,7 @@ import {
   respondToLatestVariation,
   validateVariationInput,
   VARIATION_RESPONSE_WINDOW_MS,
+  variationCapExceeded,
   variationServiceFee,
 } from "./variation";
 import {
@@ -175,6 +176,41 @@ describe("hasPendingVariation", () => {
         assignmentWith([variation("pending"), variation("rejected")]),
       ),
     ).toBe(false);
+  });
+});
+
+describe("variationCapExceeded（#642，规则定于 #530）", () => {
+  const JOB_PRICE = 10_000;
+
+  it("还没有 Variation：本笔正好等于 Job 价格放行，超 1 分超限", () => {
+    expect(variationCapExceeded(JOB_PRICE, [], JOB_PRICE)).toBe(false);
+    expect(variationCapExceeded(JOB_PRICE, [], JOB_PRICE + 1)).toBe(true);
+  });
+
+  it("approved 与 pending 都计入：合计正好等于放行，多 1 分超限", () => {
+    const variations = [
+      variation("approved", { amount: 3_000 }),
+      variation("pending", { amount: 2_000 }),
+    ];
+    expect(variationCapExceeded(JOB_PRICE, variations, 5_000)).toBe(false);
+    expect(variationCapExceeded(JOB_PRICE, variations, 5_001)).toBe(true);
+  });
+
+  it("多笔 pending 合计超限也判超（核心只允许最后一条 pending，这里只算账）", () => {
+    const variations = [
+      variation("pending", { amount: 4_000 }),
+      variation("pending", { amount: 4_000 }),
+    ];
+    expect(variationCapExceeded(JOB_PRICE, variations, 2_000)).toBe(false);
+    expect(variationCapExceeded(JOB_PRICE, variations, 2_001)).toBe(true);
+  });
+
+  it("rejected 不计入：被拒的金额再大也不占累计", () => {
+    const variations = [
+      variation("rejected", { amount: 50_000 }),
+      variation("rejected", { amount: 9_999 }),
+    ];
+    expect(variationCapExceeded(JOB_PRICE, variations, JOB_PRICE)).toBe(false);
   });
 });
 

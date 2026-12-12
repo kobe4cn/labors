@@ -10,7 +10,7 @@
 import { serviceFeeFor } from "./category";
 import type { Cents } from "./money";
 import { MAX_JOB_PRICE_CENTS } from "./money";
-import type { Assignment, Job, ServiceFeeRate } from "./ports";
+import type { Assignment, Job, ServiceFeeRate, Variation } from "./ports";
 
 /** Variation 说明（trim 后）的最大长度（含）。 */
 export const MAX_VARIATION_NOTE_LENGTH = 1000;
@@ -39,7 +39,8 @@ export type VariationInputValidation =
 /**
  * 校验 Worker 提出 Variation 的未受信任输入：金额必须是正整数分、
  * 不超过 MAX_JOB_PRICE_CENTS（复用 Job 价格的上限：单笔追加比整张
- * Job 还贵不是合法业务输入）；说明去掉首尾空白后非空、除 TAB/LF/CR 外无控制字符、
+ * Job 还贵不是合法业务输入；累计上限是另一层，见 variationCapExceeded）；
+ * 说明去掉首尾空白后非空、除 TAB/LF/CR 外无控制字符、
  * 长度不超过 MAX_VARIATION_NOTE_LENGTH，返回 trim 后的文本。
  * 纯函数不抛错：不合规返回 { ok: false }，调用方在写库前拒绝。
  */
@@ -67,6 +68,28 @@ export function validateVariationInput(
     return { ok: false };
   }
   return { ok: true, amount, note: trimmed };
+}
+
+/**
+ * Variation 累计上限（#530 的决定，#642 落地）：同一 Assignment 的
+ * 已批准 + 待批准 + 本笔追加金额（只算 Job 价格部分，不含 Service
+ * Fee——ADR 0004 价格分列）不得超过该 Job 的 Job 价格；正好等于
+ * 放行，超 1 分即超限。已拒绝的不计入（含超时经 autoRejectVariationDue
+ * 视为拒绝的：到期推进写成 rejected，按 status 判断即可）。纯函数
+ * 不改入参。
+ */
+export function variationCapExceeded(
+  jobPrice: Cents,
+  variations: readonly Variation[],
+  extra: Cents,
+): boolean {
+  let cumulative = extra;
+  for (const { amount, status } of variations) {
+    if (status !== "rejected") {
+      cumulative += amount;
+    }
+  }
+  return cumulative > jobPrice;
 }
 
 /**
