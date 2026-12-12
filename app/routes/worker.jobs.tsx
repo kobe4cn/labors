@@ -1,8 +1,10 @@
 // Worker 的可抢工单列表（#235，design-system/labors/pages/worker.md
 // 「工单卡片」）：数据经 commandsFor 走查询门面——Grab 前地址按查看者
 // 裁剪，只有区 / 城市（#164）。手机优先，一列卡片：标题 + 到手金额，
-// 区 / 城市与时间窗口；整张卡链接到详情页，卡片上不放抢单按钮（避免
-// 误触，抢单只在详情页底部操作栏）。筛选条、距离、标签由后续子票补。
+// 区 / 城市与时间窗口，第三行 Requester 评分（#490，聚合 { average,
+// count }，无评分显示「暂无评分」）；整张卡链接到详情页，卡片上不放
+// 抢单按钮（避免误触，抢单只在详情页底部操作栏）。筛选条、距离、标签
+// 由后续子票补。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.jobs";
 
@@ -12,6 +14,7 @@ import { getServerMarketplace } from "../core/marketplace.server";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { formatRating } from "../i18n/rating-format";
 import { Briefcase } from "../ui/icons";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
@@ -26,6 +29,8 @@ type OpenJobRow = {
   timeWindowText: string;
   addressSuburb: string | null;
   addressCity: string | null;
+  /** Requester 的评分聚合（#490）：键只有 average / count，无评分 null + 0。 */
+  requesterRating: { average: number | null; count: number };
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -33,22 +38,31 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const marketplace = getServerMarketplace();
-  const jobs = await commandsFor(user, marketplace).listOpenJobs();
+  // 命令层按 requesterId 去重查评分聚合（#490），loader 不逐卡重复查。
+  const jobs = await commandsFor(
+    user,
+    marketplace,
+  ).listOpenJobsWithRequesterRating();
   // 默认按开始时间升序（design-system/labors/pages/worker.md 第 1 节）。
   // slice 复制后再排（不改门面返回的数组；conventions 禁止 ...jobs 写法）。
   const sorted = jobs.slice().sort(
-    (a, b) => a.timeWindow.start.getTime() - b.timeWindow.start.getTime(),
+    (a, b) => a.job.timeWindow.start.getTime() - b.job.timeWindow.start.getTime(),
   );
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发；
-  // 字段逐个列（conventions：不整体下发 Job）。
-  const rows: OpenJobRow[] = sorted.map((job) => ({
-    id: job.id,
-    title: job.title,
+  // 字段逐个列（conventions：不整体下发 Job），requesterRating 只带
+  // average / count（不带评分人 id 或单条评分）。
+  const rows: OpenJobRow[] = sorted.map((entry) => ({
+    id: entry.job.id,
+    title: entry.job.title,
     status: "open",
-    priceCents: job.price,
-    timeWindowText: formatTimeWindow(job.timeWindow, lang),
-    addressSuburb: job.addressSuburb ?? null,
-    addressCity: job.addressCity ?? null,
+    priceCents: entry.job.price,
+    timeWindowText: formatTimeWindow(entry.job.timeWindow, lang),
+    addressSuburb: entry.job.addressSuburb ?? null,
+    addressCity: entry.job.addressCity ?? null,
+    requesterRating: {
+      average: entry.requesterRating.average,
+      count: entry.requesterRating.count,
+    },
   }));
   return { lang, rows };
 }
@@ -90,6 +104,27 @@ export default function WorkerJobsPage() {
                 <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
                   {location && <span>{location}</span>}
                   <span className="tabular-nums">{row.timeWindowText}</span>
+                </p>
+                {/* Requester 评分（#490，卡片第三行，写法同详情页
+                    worker.jobs.$jobId）：平均分一位小数（formatRating 收
+                    number，null 先挡掉）+ 条数；无评分整句「暂无评分」。
+                    数字与单位分开渲染（t 不支持插值），括号用
+                    common.punct 的语言内标点。 */}
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {t(lang, "worker.jobDetail.requesterRating")}
+                  {row.requesterRating.average !== null ? (
+                    <span className="ml-2 text-foreground tabular-nums">
+                      {formatRating(row.requesterRating.average, lang)}
+                      {t(lang, "common.punct.openParen")}
+                      {row.requesterRating.count}{" "}
+                      {t(lang, "worker.jobDetail.ratingCountUnit")}
+                      {t(lang, "common.punct.closeParen")}
+                    </span>
+                  ) : (
+                    <span className="ml-2 text-foreground">
+                      {t(lang, "worker.jobDetail.noRating")}
+                    </span>
+                  )}
                 </p>
               </Card>
             </Link>

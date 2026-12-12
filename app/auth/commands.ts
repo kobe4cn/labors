@@ -17,7 +17,9 @@
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
 //   suburb、city、postcode 和电话）/ getJobRequesterRating（#592，可见
-//   Job 的 Requester 评分汇总 { average, count }）；operator → advanceToNow / submitDisputeVerdict
+//   Job 的 Requester 评分汇总 { average, count }）/
+//   listOpenJobsWithRequesterRating（#490，可抢列表逐张带 Requester
+//   评分聚合，按 requesterId 去重查询）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
@@ -331,6 +333,20 @@ export interface Commands {
     jobId: string,
   ): Promise<{ average: number | null; count: number } | undefined>;
   listOpenJobs(): Promise<Job[]>;
+  /**
+   * Worker 取可抢列表，每张单带 Requester 的评分汇总（#490，列表卡片
+   * 用）：可见性过滤与 listOpenJobs 的 Worker 分支一致（共用同一个
+   * 内部函数，列表只查一次）；requesterRating 键只有 average / count
+   * （同 getJobRequesterRating），无评分 { average: null, count: 0 }。
+   * 同一 Requester 名下多张单只查一次评分（请求内去重，按 requesterId
+   * 聚合——Organization 名下 Job 的 requesterId 是 orgId，ADR 0007）。
+   */
+  listOpenJobsWithRequesterRating(): Promise<
+    Array<{
+      job: Job;
+      requesterRating: { average: number | null; count: number };
+    }>
+  >;
   getAssignment(id: string): Promise<Assignment | undefined>;
 }
 
@@ -494,6 +510,23 @@ export function commandsFor(
       }
     }
     return { job, assignment };
+  }
+
+  /**
+   * listOpenJobs / listOpenJobsWithRequesterRating 共用的 Worker 分支
+   * （#490 起两份可见性过滤合成一份）：按 Service Area / Category / 装备
+   * 过滤（#387，ADR 0009）后用 jobViewFor 裁剪地址。列表和 Worker 资料
+   * 都只查一次，两个命令不重复查。动态 import 的原因同 grab。
+   */
+  async function visibleOpenJobsForWorker(): Promise<Job[]> {
+    const jobs = await marketplace.listOpenJobs();
+    const [profile, { isJobVisibleToWorker }] = await Promise.all([
+      marketplace.getWorkerProfile(user.id),
+      import("../core/worker-visibility"),
+    ]);
+    return jobs
+      .filter((job) => isJobVisibleToWorker(profile, job))
+      .map((job) => jobViewFor(user, job, undefined));
   }
 
   return {
@@ -761,20 +794,46 @@ export function commandsFor(
     },
     async listOpenJobs() {
       // open 单没有 Assignment（Grab 即转 grabbed），不用逐条查。
-      const jobs = await marketplace.listOpenJobs();
       // Worker 只看到可见的 Job（#387）；Operator / Requester 走原路径
-      // （查不到 suburb 的 Job 在 Operator 端照常可见）。动态 import 的
-      // 原因同 grab。
+      // （查不到 suburb 的 Job 在 Operator 端照常可见）。
       if (user.role !== "worker") {
+        const jobs = await marketplace.listOpenJobs();
         return jobs.map((job) => jobViewFor(user, job, undefined));
       }
-      const [profile, { isJobVisibleToWorker }] = await Promise.all([
-        marketplace.getWorkerProfile(user.id),
-        import("../core/worker-visibility"),
-      ]);
-      return jobs
-        .filter((job) => isJobVisibleToWorker(profile, job))
-        .map((job) => jobViewFor(user, job, undefined));
+      return visibleOpenJobsForWorker();
+    },
+    async listOpenJobsWithRequesterRating() {
+      // 只有 Worker 能调（#490）：requester / operator 403。可见性过滤
+      // 与 listOpenJobs 共用 visibleOpenJobsForWorker（列表不查两次）。
+      denyIfNot("worker");
+      const jobs = await visibleOpenJobsForWorker();
+      // 同一 Requester 名下的多张单只查一次评分：请求内的局部 Map 回填
+      // （多实例部署，Web 进程不存跨请求状态，不做模块级缓存）。
+      const summaries = new Map<
+        string,
+        { average: number | null; count: number }
+      >();
+      await Promise.all(
+        [...new Set(jobs.map((job) => job.requesterId))].map(
+          async (requesterId) => {
+            summaries.set(
+              requesterId,
+              await marketplace.ratingSummaryFor(requesterId),
+            );
+          },
+        ),
+      );
+      return jobs.map((job) => {
+        // Map 按 jobs 的 requesterId 集合填满，必命中；回退值只是让类型
+        // 收窄（不写非空断言），不会真的走到。
+        const summary =
+          summaries.get(job.requesterId) ?? { average: null, count: 0 };
+        // 键只有 average / count，逐字段写：不把 raterId 或单条评分带出去。
+        return {
+          job,
+          requesterRating: { average: summary.average, count: summary.count },
+        };
+      });
     },
     async getAssignment(id) {
       const assignment = await marketplace.getAssignment(id);

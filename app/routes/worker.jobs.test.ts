@@ -2,9 +2,11 @@
 // /login?redirectTo=…，Requester / Operator 403（布局 loader 与页面 loader
 // 并行跑，本页必须自己挡，app/routes.ts 注释）；可抢列表只含 open 单，
 // 字段逐个下发，时间窗在服务端格式化成展示串，地址按查看者裁剪（Grab
-// 前只有区 / 城市，#164，不下发 street / postcode），按开始时间升序。
-// /worker 本身 302 到 /worker/jobs。mock 夹具见 app/test/worker-routes.ts
-//（写法源自 app/routes/requester.jobs.test.ts / requester.jobs.$jobId.test.ts）。
+// 前只有区 / 城市，#164，不下发 street / postcode），按开始时间升序；
+// 每行带 requesterRating 聚合 { average, count }（#490，不带评分人 id，
+// 同一 Requester 只查一次）。/worker 本身 302 到 /worker/jobs。mock 夹具
+// 见 app/test/worker-routes.ts（写法源自 app/routes/requester.jobs.test.ts /
+// requester.jobs.$jobId.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/worker.jobs";
@@ -149,6 +151,58 @@ describe("/worker/jobs loader：可抢列表", () => {
       expect(text).not.toContain("12 Main Street");
       expect(text).not.toContain("+64210000001");
     }
+  });
+
+  // #490：列表卡片显示 Requester 评分。loader 只下发聚合值（average +
+  // count），评分人 id 和 requesterId 不进 loader 数据（页面请求与 .data
+  // 请求同价）；同一 Requester 名下多张单只查一次评分（loader 不逐卡
+  // 重复查同一个 Requester）。
+  it("Worker 登录：每行下发 requesterRating 聚合 { average, count }，不带评分人 id 与 requesterId；同一 Requester 只查一次（#490）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 两张单都是 requester-1 发布（slot 错开时间窗）。
+    await seedOpenJob(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!, undefined, { slot: 1 });
+    await workerRouteState.repo!.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 4,
+      createdAt: new Date(),
+    });
+    const summary = vi.spyOn(workerRouteState.repo!, "ratingSummaryFor");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of ["http://x/worker/jobs", "http://x/worker/jobs.data"]) {
+      const result = (await loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs)) as {
+        rows: Array<{ requesterRating: Record<string, unknown> }>;
+      };
+
+      expect(result.rows).toHaveLength(2);
+      for (const row of result.rows) {
+        // 键只有 average / count（写法同 worker.jobs.$jobId 的键断言）：
+        // 评分人 id（worker-2）和 requesterId 都不进 loader 数据。
+        expect(Object.keys(row.requesterRating).sort()).toEqual([
+          "average",
+          "count",
+        ]);
+        expect(row.requesterRating).toEqual({ average: 4, count: 1 });
+      }
+      const text = JSON.stringify(result);
+      expect(text).not.toContain("worker-2");
+      expect(text).not.toContain("requester-1");
+    }
+    // 两张卡同一个 Requester：评分聚合只查一次（两次 loader 请求各一次，
+    // 第二次请求前清零）。
+    summary.mockClear();
+    await loader(jobsLoaderArgs({ Cookie: cookie }));
+    expect(summary).toHaveBeenCalledTimes(1);
+    expect(summary).toHaveBeenCalledWith("requester-1");
   });
 
   it("按开始时间升序排列（早开始的排前面）", async () => {

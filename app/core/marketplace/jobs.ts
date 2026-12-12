@@ -22,7 +22,7 @@ import type {
 } from "../ports";
 import type { MarketplaceContext } from "./context";
 
-/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段），HTTP 层映射到字段旁展示。 */
+/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
@@ -30,6 +30,7 @@ export type PublishJobRejectedCode =
   | "categoryRequired"
   | "categoryUnavailable"
   | "equipmentInvalid"
+  | "credentialInvalid"
   | "deliveryFieldMissing"
   | "deliveryFieldInvalid";
 
@@ -47,6 +48,8 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   categoryUnavailable: "category must be an existing active category",
   equipmentInvalid:
     "requiredEquipment must be an array of known equipment ids",
+  credentialInvalid:
+    "requiredCredentials must be an array of active credential type ids",
   deliveryFieldMissing:
     "delivery jobs must provide pickup address, dropoff address, pickup reference, cargo size and cargo weight",
   deliveryFieldInvalid: "delivery field is invalid",
@@ -58,6 +61,7 @@ export type PublishJobRejectedField =
   | "end"
   | "categoryId"
   | "requiredEquipment"
+  | "requiredCredentials"
   | "address"
   | "dropoffAddress"
   | "pickupReference"
@@ -135,6 +139,13 @@ export interface PublishJobInput {
    * normalizeRequiredEquipment 在扣款前校验，非法即拒绝、不产生副作用。
    */
   requiredEquipment?: unknown;
+  /**
+   * 所需 Credential 类型（#499 拆 1/2）：可选，启用中的 Credential 类型
+   * id 的数组，去重后按类型的 sortOrder 保存（发布表单字段在 #500）。
+   * 字段是未校验的外部输入（HTTP 表单直通），由
+   * normalizeRequiredCredentials 在扣款前校验，非法即拒绝、不产生副作用。
+   */
+  requiredCredentials?: unknown;
   /**
    * 送货字段（#474）：categoryId 为 delivery 时必填（取货地址用现有
    * address 四字段，#12 的决定 2），由 normalizeDeliveryFields 在扣款前
@@ -241,6 +252,63 @@ function normalizeRequiredEquipment(
   return EQUIPMENT_IDS.filter((id) => unique.has(id));
 }
 
+/**
+ * requiredCredentials 数组的长度上限（同 #381 的 sandcastle:decided）：
+ * 在去重之前判断，先挡掉巨型数组、给少量重复留余地。
+ */
+const MAX_REQUIRED_CREDENTIALS = 8;
+
+/**
+ * 校验并规范化未受信任的 requiredCredentials（#499 拆 1/2）：不传、
+ * undefined 或 [] 返回 undefined（Job 上不带这个键）；合法输入去重后按
+ * 类型 sortOrder 升序返回（listCredentialTypes 本身按这个顺序排，过滤
+ * 它一次完成去重与排序）。非数组（含 null）、含非字符串 / 格式不合格
+ * / 未知 / 已停用的 id、长度超过上限，一律按同一个错误拒绝，文案固定、
+ * 不带输入原文（#265 同款约定）。id 先过 CATEGORY_ID 白名单再查库
+ * （控制字符、超长串、非 ASCII 不进库），类型表每次现查、不在模块级
+ * 缓存（Web 进程不能保存跨请求的状态）。
+ */
+async function normalizeRequiredCredentials(
+  repo: Repository,
+  input: unknown,
+): Promise<string[] | undefined> {
+  if (input === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(input) || input.length > MAX_REQUIRED_CREDENTIALS) {
+    throw new PublishJobRejectedError(
+      "requiredCredentials",
+      "credentialInvalid",
+    );
+  }
+  const requested = new Set<string>();
+  for (const item of input) {
+    if (typeof item !== "string" || !CATEGORY_ID.test(item)) {
+      throw new PublishJobRejectedError(
+        "requiredCredentials",
+        "credentialInvalid",
+      );
+    }
+    requested.add(item);
+  }
+  const types = await repo.listCredentialTypes();
+  // 只取启用中的类型；requested 已去重，两边数量对不上就是输入里有
+  // 未知或已停用的 id。
+  const ordered = types
+    .filter((type) => type.active && requested.has(type.id))
+    .map((type) => type.id);
+  if (ordered.length !== requested.size) {
+    throw new PublishJobRejectedError(
+      "requiredCredentials",
+      "credentialInvalid",
+    );
+  }
+  if (ordered.length === 0) {
+    return undefined;
+  }
+  return ordered;
+}
+
 /** Job 相关命令（#466）。 */
 export interface JobCommands {
   /** Requester 发布一口价 Job 并付款，账本记下 Secured Amount 与 Service Fee。 */
@@ -338,6 +406,12 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         input.requiredEquipment,
       );
 
+      // 所需 Credential（#499 拆 1/2）同样在扣款前校验：非法时不产生副作用。
+      const requiredCredentials = await normalizeRequiredCredentials(
+        repo,
+        input.requiredCredentials,
+      );
+
       // 送货字段（#474）：delivery 类必填（按 categoryId 判断，搬运
       // moving 不算），同样在扣款前校验。取货地址沿用现有 address 四
       // 字段（#12 的决定 2），delivery 类缺地址也拒绝；别的 Category
@@ -377,6 +451,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         ...(requiredEquipment === undefined
           ? {}
           : { requiredEquipment }),
+        // requiredCredentials 同样只在非空时写（#499）：不要求的 Job
+        // 没有这个键。
+        ...(requiredCredentials === undefined
+          ? {}
+          : { requiredCredentials }),
         // 送货字段只在 delivery 类时写（#474）：别的 Job 没有这些键。
         ...(delivery === undefined
           ? {}
