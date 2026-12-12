@@ -8,6 +8,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 import { balances } from "./ledger";
 import type { Marketplace, PublishJobInput } from "./marketplace";
 import { createMarketplace } from "./marketplace";
@@ -90,7 +91,7 @@ async function setup() {
   // transitionWithEntries（#331）要原子地改状态 + 记账，内存实现靠这个
   // repo 模拟：写账失败时把状态改回去。
   const store = new InMemoryWarrantyClaimStore(repo);
-  const marketplace = createMarketplace({
+  const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments: new FakePaymentGateway(),
@@ -99,7 +100,7 @@ async function setup() {
     sms: new FakeSmsSender(),
     // 超时规则注入 advanceToNow（#355 验收 3），生产组装在 #356。
     dueRules: [warrantyClaimTimeoutRule({ store })],
-  });
+  }));
   const claims = createWarrantyClaims({ clock, repo, store });
   return { clock, repo, store, marketplace, claims };
 }

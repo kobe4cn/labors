@@ -21,6 +21,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import { createMarketplace } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
 
@@ -123,7 +124,7 @@ beforeEach(() => {
  * action 写库，publishJob 走真实 Core 读库，断言「新建的类目马上能发布」。
  */
 function marketplaceFor(repo: InMemoryRepository) {
-  return createMarketplace({
+  return withInstantPayment(createMarketplace({
     clock: new FakeClock(new Date("2026-12-08T08:00:00.000Z")),
     repo,
     payments: new FakePaymentGateway(),
@@ -131,7 +132,7 @@ function marketplaceFor(repo: InMemoryRepository) {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [],
-  });
+  }));
 }
 
 describe("/operator/categories/new action：合法提交", () => {

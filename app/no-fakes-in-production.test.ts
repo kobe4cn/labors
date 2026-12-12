@@ -104,17 +104,17 @@ const FAKES_ALLOWED = new Map<string, { names: string[] | "*"; reason: string }>
   [
     "app/core/marketplace.server.ts",
     {
-      names: ["FakePaymentGateway"],
+      names: ["FakePaymentGateway", "withInstantPayment"],
       reason:
-        "开发模式下的测试支付，生产环境组装已直接报错；等 Stripe 接入（ADR 0010）、开发模式改用 Stripe 测试环境后从名单删掉",
+        "开发模式下的测试支付（FakePaymentGateway；生产环境组装已直接报错，等 Stripe 接入 ADR 0010 后从名单删掉）与 Fake 网关下模拟支付 webhook（withInstantPayment，#693：只在非生产分支包）；等 Stripe 接入、开发模式改用 Stripe 测试环境后从名单删掉",
     },
   ],
   [
     "scripts/smoke-prod.ts",
     {
-      names: ["FakeNotifier", "FakePaymentGateway", "FakeSmsSender"],
+      names: ["FakeNotifier", "FakePaymentGateway", "FakeSmsSender", "withInstantPayment"],
       reason:
-        "生产模式冒烟脚本，不随应用部署；用替身防止真实扣款和外发（#470 的 sandcastle:decided 评论）",
+        "生产模式冒烟脚本，不随应用部署；用替身防止真实扣款和外发（#470 的 sandcastle:decided 评论），withInstantPayment 在 Fake 网关下模拟支付 webhook（#693）",
     },
   ],
 ]);
@@ -224,11 +224,13 @@ describe("架构：正式代码禁止引用 core/fakes（替身只给测试用�
 
   it.each<[string, string, string, number]>([
     ["名单外文件引用 fakes 算违规", "app/routes/widget.tsx", 'import { FakeNotifier } from "../core/fakes";', 1],
-    ["marketplace.server.ts 只放行 FakePaymentGateway", "app/core/marketplace.server.ts", 'import { FakePaymentGateway } from "./fakes";', 0],
+    ["marketplace.server.ts 放行 FakePaymentGateway 与 withInstantPayment", "app/core/marketplace.server.ts", 'import { FakePaymentGateway } from "./fakes";', 0],
     ["marketplace.server.ts 引别的名字算违规", "app/core/marketplace.server.ts", 'import { FakeNotifier } from "./fakes";', 1],
+    ["marketplace.server.ts 经 fakes/instant-payment 放行 withInstantPayment（#693）", "app/core/marketplace.server.ts", 'import { withInstantPayment } from "./fakes/instant-payment";', 0],
     ["seed-demo.ts 不限名字", "app/db/seed-demo.ts", 'import { FakeClock, FakeNotifier, FakeSmsSender } from "../core/fakes";', 0],
-    ["smoke-prod.ts 只放行三个名字", "scripts/smoke-prod.ts", 'import {\n  FakeNotifier,\n  FakePaymentGateway,\n  FakeSmsSender,\n} from "../app/core/fakes";', 0],
+    ["smoke-prod.ts 放行四个名字", "scripts/smoke-prod.ts", 'import {\n  FakeNotifier,\n  FakePaymentGateway,\n  FakeSmsSender,\n} from "../app/core/fakes";', 0],
     ["smoke-prod.ts 引 FakeClock 算违规", "scripts/smoke-prod.ts", 'import { FakeClock } from "../app/core/fakes";', 1],
+    ["smoke-prod.ts 经 fakes/instant-payment 放行 withInstantPayment（#693）", "scripts/smoke-prod.ts", 'import { withInstantPayment } from "../app/core/fakes/instant-payment";', 0],
   ])("允许名单：%s", (_label, relPath, source, violationCount) => {
     expect(allowlistViolations(findFakesImports(relPath, source))).toHaveLength(violationCount);
   });
