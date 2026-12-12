@@ -800,14 +800,25 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
-  // 站内通知 4b（#654，票面 Browser check）：上面 UI 抢单后 requester 收到
-  // jobGrabbed 站内通知。通知页只列本人的条目、页头有未读数；点一条先
-  // 标记已读再按跳转表跳到 /requester/jobs/:jobId。夹具的 marketplace 用
-  // FakeNotifier 不落库，只有 UI 抢单走服务端 PostgresNotifier，所以这一步
-  // 必须排在 UI 抢单之后（此前 requester 没有别的通知，未读恰好是 1）。
-  test("requester-1 通知页：jobGrabbed 未读，点它标记已读并跳 Job 详情（#654）", async () => {
+  // 站内通知 4b（#654，票面 Browser check）+ 5b（#837）：上面 UI 抢单后
+  // requester 收到 jobGrabbed 站内通知。顶栏铃铛先亮（未读角标 1、
+  // aria-label 带数），点它进通知页；点一条先标记已读再按跳转表跳到
+  // /requester/jobs/:jobId，布局 loader 重跑后角标消失。夹具的 marketplace
+  // 用 FakeNotifier 不落库，只有 UI 抢单走服务端 PostgresNotifier，所以
+  // 这一步必须排在 UI 抢单之后（此前 requester 没有别的通知，未读恰好
+  // 是 1；下面翻页用例依赖本用例恰好留下 1 条已读通知，不能多产生）。
+  test("requester-1 顶栏铃铛与通知页：jobGrabbed 未读，点它标记已读并跳 Job 详情（#654 / #837）", async () => {
     const page = requesterPage!;
-    await page.goto("/requester/notifications");
+    // #837：顶栏铃铛带未读角标，指向通知页。
+    await page.goto("/requester/jobs");
+    const bell = page.getByRole("link", { name: "Notifications (1 unread)" });
+    await expect(bell).toBeVisible();
+    await expect(bell).toHaveAttribute("href", "/requester/notifications");
+    // 角标是铃铛链接里唯一的 span，显示未读数。
+    await expect(bell.locator("span")).toHaveText("1");
+
+    await bell.click();
+    await expect(page).toHaveURL("/requester/notifications");
 
     // 页头未读数 1；唯一未读条目是 jobGrabbed，文案只含 Job 编号
     //（#27：不含电话、地址）。
@@ -821,6 +832,13 @@ test.describe.serial("主链路", () => {
     // 点通知：action 标记已读后 302 到 Job 详情。
     await unread.click();
     await expect(page).toHaveURL(`/requester/jobs/${jobId}`);
+
+    // #837：布局 loader 随导航重跑，未读清零，角标消失、aria-label 不带数
+    //（exact 排除通知页 PageHeader 的同名标题——这里在 Job 详情页，本就
+    // 只有铃铛，写法同 worker 用例）。
+    const quiet = page.getByRole("link", { name: "Notifications", exact: true });
+    await expect(quiet).toBeVisible();
+    await expect(quiet.locator("span")).toHaveCount(0);
 
     // 回通知页：未读清零，条目还在但已是已读样式（无 data-unread）。
     await page.goto("/requester/notifications");
@@ -1395,6 +1413,35 @@ test.describe.serial("主链路", () => {
         console.error(`恢复 tier_rules 失败：${String(error)}`);
       }
     }
+  });
+
+  // #840（票面 Browser check）：运营导航加 Jobs 入口。operator-2 在上面
+  // Tier 用例里已登录（发码 60 秒限频，整场只登录一次），复用会话；
+  // finance 档「Jobs + Payouts 并存」由渲染测试覆盖
+  // （app/routes/operator.render.test.tsx），这里不再多一次登录。
+  test("Operator 导航：Jobs 入口两档都有、/operator/jobs 下高亮（#840）", async () => {
+    const page = operatorPage!;
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    // 导航项和页头标题同名（Jobs），断言限定在 navigation / heading 范围内。
+    await page.goto("/operator/jobs");
+    await expect(
+      nav.getByRole("link", { name: "Jobs" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Jobs" }),
+    ).toBeVisible();
+
+    // 点「Settings」到 /operator/categories：Settings 变当前项，Jobs 不再高亮。
+    await nav.getByRole("link", { name: "Settings" }).click();
+    await expect(page).toHaveURL(/\/operator\/categories$/);
+    await expect(
+      nav.getByRole("link", { name: "Settings" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Jobs" }),
+    ).not.toHaveAttribute("aria-current", "page");
   });
 
   // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认

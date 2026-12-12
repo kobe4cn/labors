@@ -27,8 +27,8 @@ export default function OperatorLayout() {
   const { lang, userId, isFinance } = useLoaderData<typeof loader>();
   const pathname = useLocation().pathname;
 
-  // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：credentials、payouts 在
-  // config 之前（共用 helper 见 app/ui/role-navs.ts）。/operator/credential
+  // 顺序照 app/routes/dev.ui.tsx 的 operatorNav：jobs、credentials、payouts
+  // 在 config 之前（共用 helper 见 app/ui/role-navs.ts）。/operator/credential
   // 前缀（不带 s）同时覆盖 /operator/credentials 和 /operator/credential-types。
   const nav = operatorNavItems(lang, isFinance);
   let activeKey = "config";
@@ -36,6 +36,8 @@ export default function OperatorLayout() {
     activeKey = "payouts";
   } else if (pathname.startsWith("/operator/credential")) {
     activeKey = "credentials";
+  } else if (pathname.startsWith("/operator/jobs")) {
+    activeKey = "jobs";
   }
 
   return (
