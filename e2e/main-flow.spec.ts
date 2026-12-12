@@ -1398,7 +1398,8 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
 
     // 6. Worker 再提一条 NZ$20：Requester 在 UI 点「Reject」（拒绝不动
-    //    钱、不要网关）→ 卡片变「Rejected」、无按钮、金额行消失；已
+    //    钱、不要网关）→ 卡片变「Rejected」、无按钮；卡上保留被拒金额
+    //    （#769 验收：写明被拒的是哪一笔），追加 Service Fee 行消失；已
     //    批准的两行与发布时 Service Fee 保持原值（拒绝不记账）。
     await page.goto(`/worker/assignments/${variationAssignment.id}`);
     await page.locator('input[name="variationAmount"]').fill("20");
@@ -1418,7 +1419,8 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByRole("button", { name: "Reject" }),
     ).toHaveCount(0);
-    await expect(requester.getByText("NZ$20.00")).toHaveCount(0);
+    await expect(requester.getByText("NZ$20.00")).toHaveCount(1);
+    await expect(requester.getByText("NZ$1.00")).toHaveCount(0);
     await expect(requester.getByText("NZ$50.00")).toBeVisible();
     await expect(requester.getByText("NZ$2.50")).toBeVisible();
     await expect(requester.getByText("NZ$6.30")).toBeVisible();
