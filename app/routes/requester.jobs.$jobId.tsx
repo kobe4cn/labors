@@ -119,8 +119,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   }
   // 验收数据（#239）在 404 门之后取：照片 / 定位 / 完工说明只给本单
   // Requester。其余状态为 null，页面不渲染验收区、不显示确认按钮。
-  // assignmentId 不下发：accept 由 action 在服务端按 jobId 找。
-  const assignment = assignments.find((a) => a.jobId === job.id);
+  // assignmentId 不下发：accept 由 action 在服务端按 jobId 找。#629 之后
+  // 一张 Job 可能有多条 Assignment：只看未放弃的那条（和 cancelJob 的
+  // 找法一致）。
+  const assignment = assignments.find(
+    (a) => a.jobId === job.id && a.abandonedAt === undefined,
+  );
   const acceptance =
     assignment?.status === "evidenceSubmitted" &&
     assignment.evidence !== undefined
@@ -157,8 +161,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 等于 price）；Service Fee 的退款不把 Refund Service Fee 加总——降价
   // 也写这种分录——取数组里最后一条（PG 按 seq 排序，FakeClock 不走时
   // at 相同，不能按 at 比）。
+  // #782：只有 Grab 前取消（没有未放弃的 Assignment）才下发退款区；
+  // Grab 后取消（ADR 0004：Service Fee 不退）按上面的算法会显示成整笔
+  // 退回，金额是错的，暂不下发——正确的按账本显示由后续子票做。
   const refund =
-    row.status === "cancelled"
+    row.status === "cancelled" && assignment === undefined
       ? {
           jobPriceCents: job.price,
           serviceFeeCents:

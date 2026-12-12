@@ -67,6 +67,47 @@ describe("requesterJobRows", () => {
     expect(rows.find((row) => row.id === "job-2")?.status).toBe("open");
   });
 
+  it("Job cancelled 且 Assignment withdrawn（Grab 后取消，#632）：状态显示 cancelled", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", status: "cancelled" })],
+      [assignment({ jobId: "job-1", status: "withdrawn" })],
+      [],
+    );
+
+    expect(rows.find((row) => row.id === "job-1")?.status).toBe("cancelled");
+  });
+
+  it("Job grabbed 且 Assignment withdrawn（#402 免责退出）：照旧显示 withdrawn", () => {
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", status: "grabbed" })],
+      [assignment({ jobId: "job-1", status: "withdrawn" })],
+      [],
+    );
+
+    expect(rows.find((row) => row.id === "job-1")?.status).toBe("withdrawn");
+  });
+
+  it("已放弃的 Assignment（abandonedAt 有值）不算数：Job 回 open 时显示 open", () => {
+    // #629 之后一张 Job 可能有多条 Assignment：取状态时只看未放弃的
+    // 那条，已放弃的不该再决定展示状态（和 cancelJob 的找法一致）。
+    const rows = requesterJobRows(
+      "requester-1",
+      [job({ id: "job-1", status: "open" })],
+      [
+        assignment({
+          jobId: "job-1",
+          status: "withdrawn",
+          abandonedAt: new Date("2027-01-03T00:00:00Z"),
+        }),
+      ],
+      [],
+    );
+
+    expect(rows.find((row) => row.id === "job-1")?.status).toBe("open");
+  });
+
   it("Service Fee 取账本里该 Job 的 FEE 条目金额", () => {
     const rows = requesterJobRows(
       "requester-1",

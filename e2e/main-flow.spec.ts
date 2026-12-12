@@ -17,7 +17,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { localDayKey } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
-import { pool, repo } from "./support/db";
+import { marketplace, pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import {
@@ -550,6 +550,40 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Cancel job" }),
     ).toHaveCount(0);
+  });
+
+  // Grab 后取消（#632 / #782）：Requester 侧的取消入口按钮由后续子票
+  // 加，这里用 Core 的 cancelJob 推进（等价于路由 action 伪造 POST 的
+  // 路径）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
+  // 详情页也不显示 Grab 前那套「Refunded」退款区——Grab 后 Service Fee
+  // 不退（ADR 0004），按 Grab 前算法显示整笔退回是错的；正确的按账本
+  // 显示由后续子票做。
+  test("Grab 后取消：详情页与列表页徽章显示 Cancelled、无退款区（#782）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E post-grab cancel job");
+    // 抢单用现建的 Worker（写法同下面的第二个 Requester）：withdrawn
+    // Assignment 会进 Worker 的「已完成」列表，用共享的 worker-1 会
+    // 弄脏后面「已完成是空状态」的断言（#300）。
+    const grabber = await repo.createUser({
+      phone: "+64210000098",
+      role: "worker",
+    });
+    await grab(grabber.id, job.id);
+    await marketplace().cancelJob("requester-1", job.id);
+
+    await expectJobStatus(page, job.id, "Cancelled");
+    await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
+    // 「改价或取消」入口只在 open 的单上显示。
+    await expect(
+      page.getByRole("button", { name: "Cancel job" }),
+    ).toHaveCount(0);
+
+    // 列表页这一行的徽章也是 Cancelled（不是 Withdrawn）。
+    await page.goto("/requester/jobs");
+    const row = page.getByRole("row", { name: /E2E post-grab cancel job/ });
+    await expect(row).toBeVisible();
+    await expect(row.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
   });
 
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
