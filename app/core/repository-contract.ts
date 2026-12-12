@@ -2670,6 +2670,79 @@ export function repositoryContract(
       },
     );
 
+    it("两个 saveRating（Promise.allSettled）抢同一 (assignmentId, raterSide)，只落一行（#480 并发缺口）", async () => {
+      const assignment = await acceptedAssignment(repo, 1);
+      const results = await Promise.allSettled(
+        [5, 3].map((score) =>
+          repo.saveRating({
+            assignmentId: assignment.id,
+            raterSide: "worker",
+            raterId: "worker-1",
+            rateeId: "requester-1",
+            score,
+            createdAt: PUBLISHED_AT,
+          }),
+        ),
+      );
+      // 不能假定哪一次胜出（PG 侧两条连接谁先提交不定）：恰好一次
+      // 成功、一次转成 RatingAlreadyExistsError，不冒 500。
+      const savedScores: number[] = [];
+      const reasons: unknown[] = [];
+      for (const result of results) {
+        if (result.status === "fulfilled") {
+          savedScores.push(result.value.score);
+        } else {
+          reasons.push(result.reason);
+        }
+      }
+      expect(savedScores).toHaveLength(1);
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toBeInstanceOf(RatingAlreadyExistsError);
+      // 只落一行，读回的分数等于胜出那次
+      expect((await repo.ratingSummaryFor("requester-1")).count).toBe(1);
+      expect((await repo.getRating(assignment.id, "worker"))?.score).toBe(
+        savedScores[0],
+      );
+    });
+
+    it("getRating 读回和保存返回的对象改了不影响已存数据（两侧都是副本）", async () => {
+      const assignment = await acceptedAssignment(repo, 1);
+      const byWorker = await repo.saveRating({
+        assignmentId: assignment.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: PUBLISHED_AT,
+      });
+      // 改 saveRating 返回的对象。createdAt 用赋值改：浅拷贝下 Date 是
+      // 共享引用，原地 setTime 会连正确实现一起改掉。
+      byWorker.score = 1;
+      byWorker.createdAt = new Date("2026-02-02T08:00:00.000Z");
+      expect((await repo.getRating(assignment.id, "worker"))?.score).toBe(4);
+      // 再改 getRating 读回的对象（抓 fake 直接返回内部对象的变异），
+      // 后续读回与聚合仍是原值。
+      const read = await repo.getRating(assignment.id, "worker");
+      if (read === undefined) {
+        throw new Error("getRating 意外返回 undefined");
+      }
+      read.score = 2;
+      read.createdAt = new Date("2026-03-03T08:00:00.000Z");
+      expect(await repo.getRating(assignment.id, "worker")).toEqual({
+        id: byWorker.id,
+        assignmentId: assignment.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: PUBLISHED_AT,
+      });
+      expect(await repo.ratingSummaryFor("requester-1")).toEqual({
+        average: 4,
+        count: 1,
+      });
+    });
+
     it("listTierRules 返回默认四行（从低到高，等于 DEFAULT_TIER_RULES）", async () => {
       expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
     });
