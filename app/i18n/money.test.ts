@@ -10,6 +10,8 @@ describe("formatNzd", () => {
 
   it("zh-CN 同样按分展示", () => {
     expect(formatNzd(12050, "zh-CN")).toContain("120.50");
+    // 中文 locale 下千分位仍是逗号（删 zh-TW 时把这条覆盖挪到 zh-CN，#679）。
+    expect(formatNzd(123400, "zh-CN")).toBe("NZ$1,234.00");
   });
 
   it.each(SUPPORTED_LANGS)("所有语言（%s）统一用 NZ$ 前缀", (lang) => {

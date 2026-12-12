@@ -431,7 +431,12 @@ function userFromRow(row: UserRow): User {
     createdAt: row.createdAt,
   };
   // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
-  if (row.lang !== null) user.lang = row.lang;
+  // 旧值 zh-TW（#584 去掉繁体）：0032 之后、删 zh-TW 之前 POST /lang 仍可
+  // 写入，库里会有新的存量行。读出时统一按 zh-CN，短信、聊天这些不经
+  // getLang 的入口才不会拿到字典里已没有的语言（#679 审查）。
+  if (row.lang !== null) {
+    user.lang = (row.lang as string) === "zh-TW" ? "zh-CN" : row.lang;
+  }
   // fail-closed（#216）：$type 只是类型断言，库里可能存着白名单外的
   // 脏值（约束缺失期间写入的存量行）；只认白名单内的值，其余不放键、
   // 不抛错——抛错会让这个用户的每个页面都 500，不放键按普通运营对待。
