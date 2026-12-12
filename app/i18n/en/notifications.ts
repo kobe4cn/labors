@@ -11,6 +11,8 @@ const en = {
     "Completion evidence has been submitted for job {id}.",
   "notifications.event.jobPaymentFailed":
     "Payment for job {id} failed.",
+  "notifications.event.jobPaymentSucceeded":
+    "Payment for job {id} succeeded.",
   "notifications.event.jobAccepted": "Assignment {id} has been accepted.",
   "notifications.event.chatMessage":
     "New chat message on assignment {id}.",
