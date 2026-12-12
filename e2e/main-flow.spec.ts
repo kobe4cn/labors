@@ -1205,9 +1205,7 @@ test.describe.serial("主链路", () => {
       await page.locator('a[href^="/worker/jobs/"]').last().click();
       await expect(page).toHaveURL(/\/worker\/jobs\/[^/]+$/);
       expect(
-        await page.evaluate(
-          () => (window as { __spa160?: number }).__spa160,
-        ),
+        await page.evaluate(() => (window as { __spa160?: number }).__spa160),
       ).toBe(1);
       // 等详情页渲染出来，再确认这一页内容区真的能滚（否则 scrollTop
       // 会被浏览器夹到 0，归零断言测不到东西）。
