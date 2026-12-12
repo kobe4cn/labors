@@ -71,12 +71,14 @@ export type DeliveryField = (typeof DELIVERY_FIELDS)[number];
 /**
  * 能报错的全部字段键（#383）：requiredEquipment 是多选、不进 PUBLISH_FIELDS
  * （values 是单值 Record），错误键单独并入这一份；#597 加送货 7 字段
- * （DeliveryField）。
+ * （DeliveryField）。requiredCredentials 同样是多选、单独并入（#499：
+ * 表单字段与文案在 #500，Core 的 credentialInvalid 先落到这个键）。
  */
 export type PublishErrorField =
   | PublishField
   | DeliveryField
-  | "requiredEquipment";
+  | "requiredEquipment"
+  | "requiredCredentials";
 
 /**
  * 可扩展的错误码：#168 的最小解析与打回补充（控制字符、价格上限），
