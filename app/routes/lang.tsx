@@ -17,6 +17,8 @@ export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能替用户改语言偏好：先挡来源，再碰库和 cookie。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
+    // 保留 return 而不是 throw（#698 拆 3 的结论）：本路由无组件（见文件
+    // 头注释），return 与 throw 都直接得到 403，改 throw 没有收益。
     return forbidden;
   }
 

@@ -16,6 +16,9 @@ export async function loader(_args: Route.LoaderArgs) {
 export async function action({ request }: Route.ActionArgs) {
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
+    // 保留 return 而不是 throw（#698 拆 3 的结论）：本路由是 resource
+    // route、没有 default 组件，return 与 throw 都直接得到不带页面的 403，
+    // 改 throw 没有收益。
     return forbidden;
   }
   return redirect("/login", {

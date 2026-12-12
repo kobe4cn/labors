@@ -79,6 +79,11 @@ export async function action({ request }: Route.ActionArgs) {
   // 跨站 POST 不能建立会话（login CSRF）：先挡来源，再动 OTP 和 cookie。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
+    // 保留 return 而不是 throw（#698 拆 3 的结论）：组件读 actionData
+    // （step / error / phone），改成 throw 会让跨站请求改由 root
+    // ErrorBoundary 渲染错误页，而不是回到登录页，是登录流程上的行为变化。
+    // 裸 403 Response 的空 body 会被解析成 "" 交给组件，组件只认对象类型的
+    // actionData（见 Login），非对象一律按没有 actionData 渲染初始状态。
     return forbidden;
   }
   const form = await readFormData(request);
@@ -298,7 +303,14 @@ function renderStep(
 
 export default function Login() {
   const { lang, redirectTo: loaderRedirectTo } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
+  const rawActionData = useActionData<typeof action>();
+  // 只认对象类型的 actionData：action return 裸 403 Response 时空 body 被
+  // 解析成 ""（#226），null 等退化值同样不读字段，按没有 actionData 处理，
+  // 渲染初始登录状态。
+  const actionData: ActionData | undefined =
+    typeof rawActionData === "object" && rawActionData !== null
+      ? rawActionData
+      : undefined;
   const step: Step = actionData?.step ?? "phone";
   const redirectTo = actionData?.redirectTo ?? loaderRedirectTo;
 
