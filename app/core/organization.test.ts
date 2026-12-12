@@ -189,6 +189,26 @@ describe("register", () => {
     });
   });
 
+  // #310（#308 评审事项）：名称多拦一层不可见格式字符（软连字符、不可
+  // 见算符、谚文填充、行 / 段分隔符）——与发布表单（app/form-text.ts）
+  // 对齐同一份共享常量（app/core/invisible-chars.ts），但名称没有「夹在
+  // 中间放行」的例外：中间的 ZWJ 也拒绝（发布表单对 emoji ZWJ 序列放行）。
+  it("name 含不可见格式字符或夹在中间的零宽连接符时拒绝（#310）：不落库", async () => {
+    const owner = await requester(1);
+    const bad = [
+      "ab\u00ADcd", // 软连字符 U+00AD
+      "a\u2061b", // 不可见数学算符 U+2061
+      "a\u115Fb", // 初声填充 U+115F
+      "a\u2028b", // 行分隔符 U+2028
+      "a\u200Db", // 中间的 ZWJ（发布表单放行，名称不放行）
+    ];
+    for (const name of bad) {
+      await expect(
+        orgs.register(owner, { name, nzbn: NZBN }),
+      ).rejects.toBeInstanceOf(OrganizationValidationError);
+    }
+  });
+
   it("name 是正常非 ASCII（毛利语长音、中文、成对代理的 emoji）时注册成功并原样读回", async () => {
     const owner = await requester(1);
     const names = ["Māori Builders Ltd", "新西兰建筑有限公司", "Kiwi 🥝 Builders"];

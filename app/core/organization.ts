@@ -9,6 +9,13 @@ import type {
   Repository,
   User,
 } from "./ports";
+import {
+  BIDI_CONTROL,
+  BIDI_MARKS,
+  INVISIBLE_FORMATTING,
+  ZERO_WIDTH,
+  ZERO_WIDTH_JOINERS,
+} from "./invisible-chars";
 
 /**
  * Organization 的领域服务（#184，ADR 0007）：注册、成员管理、实时查
@@ -97,10 +104,23 @@ export class LastOrganizationAdminError extends Error {
 const C0_AND_DEL = /[\u0000-\u001f\u007f]/;
 /** C1 控制字符 U+0080–U+009F（#249）：trim 不认它，会原样存进单行文本。 */
 const C1_CONTROL = /[\u0080-\u009f]/;
-/** 双向控制符（#249）：覆盖 / isolate 方向，渲染顺序会骗过肉眼审查。 */
-const BIDI_CONTROL = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/;
-/** 零宽字符（#249）：不可见但参与匹配，能拼出肉眼分不出的同名。 */
-const ZERO_WIDTH = /[\u200b-\u200d\u2060\ufeff]/;
+/**
+ * 双向控制符（#249；字符类 #310 起从共享常量拼出）：覆盖 / isolate /
+ * 标记方向（含 LRM / RLM / ALM），渲染顺序会骗过肉眼审查。名称没有
+ * 「夹在中间放行」的例外，双向标记一并拒。
+ */
+const BIDI_CONTROL_RE = new RegExp(`[${BIDI_CONTROL}${BIDI_MARKS}]`);
+/**
+ * 零宽字符（#249；字符类 #310 起从共享常量拼出）：不可见但参与匹配，
+ * 能拼出肉眼分不出的同名。名称不放行任何零宽字符——夹在中间的
+ * U+200C / U+200D 也拒（发布表单才有 emoji / 波斯文的例外）。
+ */
+const ZERO_WIDTH_RE = new RegExp(`[${ZERO_WIDTH}${ZERO_WIDTH_JOINERS}]`);
+/**
+ * 不可见格式字符（#310，#308 评审事项）：软连字符、不可见算符、谚文
+ * 填充、行 / 段分隔符，与发布表单同一份共享常量对齐。
+ */
+const INVISIBLE_FORMATTING_RE = new RegExp(`[${INVISIBLE_FORMATTING}]`);
 
 /**
  * Organization 名称的拒绝规则：命中第一条就返回错误信息，全部通过
@@ -108,12 +128,12 @@ const ZERO_WIDTH = /[\u200b-\u200d\u2060\ufeff]/;
  * isValidOrganizationName（布尔版）共用这一份——同一种校验全仓只有
  * 一份。名称是自由文本：非 ASCII（毛利语长音、中文、成对代理的
  * emoji）、斜杠、@、全角近形字符都合法放行，不做「只许 ASCII」一
- * 类的限制。不可见字符（C1、双向、零宽）与单独代理字符在 trim 之
- * 前的原串上查：trim 会把首尾的 U+FEFF 当空白去掉，trim 之后再查
- * 就漏了开头的 BOM。每一类单独一条检查，去掉任一类，用例集里对
- * 应的用例会变红（#249）。C0 与 DEL 维持在 trim 之后查（首尾的
- * TAB 一类 trim 掉即算合法）；长度上限按 trim 之后的 UTF-16 码元
- * 数算。
+ * 类的限制。不可见字符（C1、双向、零宽、不可见格式）与单独代理字
+ * 符在 trim 之前的原串上查：trim 会把首尾的 U+FEFF 当空白去掉，
+ * trim 之后再查就漏了开头的 BOM。每一类单独一条检查，去掉任一类，
+ * 用例集里对应的用例会变红（#249、#310）。C0 与 DEL 维持在 trim
+ * 之后查（首尾的 TAB 一类 trim 掉即算合法）；长度上限按 trim 之后的
+ * UTF-16 码元数算。
  */
 function organizationNameRejection(v: unknown): string | undefined {
   if (typeof v !== "string") {
@@ -122,11 +142,14 @@ function organizationNameRejection(v: unknown): string | undefined {
   if (C1_CONTROL.test(v)) {
     return "organization name must not contain C1 control characters";
   }
-  if (BIDI_CONTROL.test(v)) {
+  if (BIDI_CONTROL_RE.test(v)) {
     return "organization name must not contain bidi control characters";
   }
-  if (ZERO_WIDTH.test(v)) {
+  if (ZERO_WIDTH_RE.test(v)) {
     return "organization name must not contain zero-width characters";
+  }
+  if (INVISIBLE_FORMATTING_RE.test(v)) {
+    return "organization name must not contain invisible formatting characters";
   }
   // 单独的高 / 低代理字符（PG 会静默存成 U+FFFD）；成对的（emoji）合法。
   if (!v.isWellFormed()) {
