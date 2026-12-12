@@ -44,4 +44,19 @@ describe("/login 渲染", () => {
 
     expect(html).toContain("This role cannot be self-registered.");
   });
+
+  // action 在跨站拒绝时 return 裸 403 Response，空 body 会被解析成 ""（#226
+  // 同类问题）；null 是框架对「无 actionData」之外的另一种退化值。组件只认
+  // 对象，其余按没有 actionData 渲染初始登录状态（填手机号第一步）。
+  it.each([
+    { label: "空字符串", actionData: "" },
+    { label: "null", actionData: null },
+  ])("actionData 为非对象（$label）：渲染不抛错，显示初始登录状态", ({ actionData }) => {
+    const html = renderWithActionData(actionData);
+
+    expect(html).toContain('name="phone"');
+    expect(html).toContain("Send code");
+    expect(html).not.toContain("Choose your role");
+    expect(html).not.toContain("Enter the 6-digit code sent to");
+  });
 });
