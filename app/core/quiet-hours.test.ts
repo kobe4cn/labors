@@ -14,6 +14,12 @@ describe("localTimeOfDay", () => {
     expect(localTimeOfDay(new Date("2026-06-15T05:30:00.000Z"))).toBe("17:30");
   });
 
+  it("本地午夜那个钟点读作 00:xx，不是 24:xx（hourCycle: h23）", () => {
+    // 2026-12-08 11:00 UTC = Auckland 2026-12-09 00:00 NZDT。
+    expect(localTimeOfDay(new Date("2026-12-08T11:00:00.000Z"))).toBe("00:00");
+    expect(localTimeOfDay(new Date("2026-12-08T11:30:00.000Z"))).toBe("00:30");
+  });
+
   it("夏令时切换日（2026-09-27 本地 02:00 拨快到 03:00）：02:xx 不存在，01:30 的下一个钟点是 03:15", () => {
     // 切换前 NZST +12：2026-09-26 13:30 UTC = 本地 09-27 01:30。
     expect(localTimeOfDay(new Date("2026-09-26T13:30:00.000Z"))).toBe("01:30");
@@ -53,6 +59,14 @@ describe("isInQuietHours", () => {
     expect(isInQuietHours(at("2026-12-08T18:00:00.000Z"), "22:00", "07:00")).toBe(false);
     // 中午 12:00 本地（01:00 UTC 次日）不命中。
     expect(isInQuietHours(at("2026-12-07T23:00:00.000Z"), "22:00", "07:00")).toBe(false);
+  });
+
+  it("本地 00:00 / 00:30：跨午夜区间与从 00:00 开始的区间都命中", () => {
+    const at = (iso: string) => new Date(iso);
+    // 2026-12-08T11:00Z = 本地 00:00；11:30Z = 本地 00:30。
+    expect(isInQuietHours(at("2026-12-08T11:30:00.000Z"), "22:00", "07:00")).toBe(true);
+    expect(isInQuietHours(at("2026-12-08T11:00:00.000Z"), "00:00", "06:00")).toBe(true);
+    expect(isInQuietHours(at("2026-12-08T11:30:00.000Z"), "00:00", "06:00")).toBe(true);
   });
 
   it("start === end、任一为空或空串、非法格式（24:00、7:5）都视为不设免打扰", () => {
