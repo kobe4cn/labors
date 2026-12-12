@@ -26,7 +26,8 @@
 //   refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
-//   suburb、city、postcode 和电话）/ getJobRequesterRating（#592，可见
+//   suburb、city、postcode 和电话）/ getJobAddress（#800，同规则但
+//   只要地址四字段，不查电话）/ getJobRequesterRating（#592，可见
 //   Job 的 Requester 评分汇总 { average, count }）/
 //   listOpenJobsWithRequesterRating（#490，可抢列表逐张带 Requester
 //   评分聚合，按 requesterId 去重查询）；operator → advanceToNow / submitDisputeVerdict
@@ -60,6 +61,8 @@
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
 //   undefined（不泄露原因），其他角色 403。联系方式是敏感数据，
 //   disputes 是必需依赖（#576）：没传时本单 Worker 也一律 undefined。
+//   getJobAddress（#800）可见规则与之完全相同，但只返回地址四字段、
+//   不查电话（详情页 #577 任何时候都不下发电话）。
 //   getJobRequesterRating 同样只有 Worker 能调（#592）：可见性判定与
 //   getJob 一致（不可见与不存在同样 undefined，先判可见再查评分），
 //   返回 { average, count } 两个字段，不带评分人。
@@ -87,7 +90,8 @@
 //   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
 //   （resolvedAt 已设）后本单 Worker 只剩 Suburb 和城市；不传时
 //   不查记录，行为与接之前一致。getJobContact 则必须传 disputes
-//   （#576）：不传时一律 undefined，不跳过结案检查。
+//   （#576）：不传时一律 undefined，不跳过结案检查。getJobAddress（#800）
+//   与 getJobContact 同一条必需依赖，也不接 disputes 就不下发。
 // - Assignment 聊天的两个命令（#105）走第六个参数 chat（服务端从
 //   getServerChat() 拿）：listChatMessages 所有角色可调（能不能看由核心
 //   canViewAssignment 判定：本单 Requester / Worker 与 Operator，其余
@@ -178,6 +182,10 @@ export interface JobContact {
   postcode?: string;
   phone?: string;
 }
+
+/** Worker 本单地址四字段（#800）：JobContact 去掉电话——详情页只要地址，
+ * 用它就查不到 requester 电话（#577：任何时候都不下发）。 */
+export type JobAddress = Omit<JobContact, "phone">;
 
 export interface Commands {
   /** Requester 发布一口价 Job 并付款；onBehalfOf 时以 Organization 名义。 */
@@ -428,6 +436,15 @@ export interface Commands {
    * undefined，不抛 404。
    */
   getJobContact(jobId: string): Promise<JobContact | undefined>;
+  /**
+   * Worker 取本单的地址四字段（#800，#688 拆 1/3）：可见规则与
+   * getJobContact 完全相同（同样必须传 disputes，#576；三条可见条件
+   * 缺一不可），但只返回地址、不查也不返回 requester 电话——Assignment
+   * 详情页加载时不再经 getJobContactPhone 查电话（#577 用户决定：
+   * 详情页任何时候都不下发电话）。不满足条件时同样 undefined 不抛 404，
+   * requester / operator 调用 403。
+   */
+  getJobAddress(jobId: string): Promise<JobAddress | undefined>;
   /**
    * Worker 查可见 Job 的 Requester 评分汇总（#592，下一张票的页面用）：
    * 返回 `{ average, count }`（键只有这两个，不带 raterId 或单条评分），
@@ -704,6 +721,45 @@ export function commandsFor(
   ): Promise<DisputeRecord> {
     denyIfNot("operator");
     return denyIfNoDisputes().orderRework(user.id, assignmentId);
+  }
+
+  /**
+   * getJobContact / getJobAddress 共用的可见性判定（#508，#800 起两份）：
+   * 通过时返回 Job，地址四字段由两个命令自己逐字段取。顺序不能变——
+   * 角色检查（requester / operator 403）在最前；联系方式是敏感数据，
+   * Dispute 结案检查是必需项：必须传 disputes（#576），不传就整个拒绝
+   * （undefined），不能跳过检查照常下发。本单 Assignment 用
+   * getAssignmentForJob 取（#892 起只返回没写 abandonedAt 的在用记录，
+   * 被放弃的旧记录自然轮空）。时机与 getJob 的裁剪一致（jobViewFor）：
+   * Acceptance 前、Dispute 未结案、未免责退出（#402 / #616）才通过。
+   * Dispute 结案后 Assignment 停在 disputed、不写 acceptedAt，只看
+   * acceptedAt 会漏（#426）；免责退出后停在 withdrawn 同理。不满足
+   * 任何一条都返回 undefined，不泄露原因。
+   */
+  async function jobIfContactVisible(
+    jobId: string,
+  ): Promise<Job | undefined> {
+    denyIfNot("worker");
+    if (disputes === undefined) {
+      return undefined;
+    }
+    const job = await marketplace.getJob(jobId);
+    if (job === undefined) {
+      return undefined;
+    }
+    const assignment = await marketplace.getAssignmentForJob(jobId);
+    if (assignment === undefined || assignment.workerId !== user.id) {
+      return undefined;
+    }
+    const dispute = await disputes.get(assignment.id);
+    if (
+      assignment.acceptedAt !== undefined ||
+      dispute?.resolvedAt !== undefined ||
+      assignment.status === "withdrawn"
+    ) {
+      return undefined;
+    }
+    return job;
   }
 
   return {
@@ -1033,31 +1089,8 @@ export function commandsFor(
       return jobViewFor(user, job, assignment, dispute);
     },
     async getJobContact(jobId) {
-      denyIfNot("worker");
-      // 联系方式是敏感数据，Dispute 结案检查是必需项：必须传 disputes
-      // （#576），不传就整个拒绝（undefined），不能跳过检查照常下发。
-      // 顺序在角色检查之后，requester / operator 拿到的仍是 403。
-      if (disputes === undefined) {
-        return undefined;
-      }
-      const job = await marketplace.getJob(jobId);
+      const job = await jobIfContactVisible(jobId);
       if (job === undefined) {
-        return undefined;
-      }
-      const assignment = await marketplace.getAssignmentForJob(jobId);
-      if (assignment === undefined || assignment.workerId !== user.id) {
-        return undefined;
-      }
-      // 时机与 getJob 的裁剪一致（jobViewFor）：Acceptance 前、Dispute
-      // 未结案、未免责退出（#402 / #616）才给街道和电话。Dispute 结案后
-      // Assignment 停在 disputed、不写 acceptedAt，只看 acceptedAt 会漏
-      // （#426）；免责退出后停在 withdrawn 同理。
-      const dispute = await disputes.get(assignment.id);
-      if (
-        assignment.acceptedAt !== undefined ||
-        dispute?.resolvedAt !== undefined ||
-        assignment.status === "withdrawn"
-      ) {
         return undefined;
       }
       return {
@@ -1066,6 +1099,21 @@ export function commandsFor(
         city: job.addressCity,
         postcode: job.addressPostcode,
         phone: await marketplace.getJobContactPhone(jobId),
+      };
+    },
+    async getJobAddress(jobId) {
+      // 可见性判定与 getJobContact 共用（#800）：通过后只逐字段取地址，
+      // 不调 marketplace.getJobContactPhone——页面加载不查 requester
+      // 电话（#577 用户决定：详情页任何时候都不下发电话）。
+      const job = await jobIfContactVisible(jobId);
+      if (job === undefined) {
+        return undefined;
+      }
+      return {
+        street: job.addressStreet,
+        suburb: job.addressSuburb,
+        city: job.addressCity,
+        postcode: job.addressPostcode,
       };
     },
     async getJobRequesterRating(jobId) {
