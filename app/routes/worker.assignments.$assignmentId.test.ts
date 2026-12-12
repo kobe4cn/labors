@@ -1,7 +1,10 @@
 // /worker/assignments/:assignmentId 的 loader / action 契约（#235 最小
 // 详情 + #301 Timeline + #320 操作表单）：loader 未登录 302 到 /login、
-// Requester / Operator 403（页面与 .data 请求都测）；getAssignment 对所有
-// 登录用户开放、不校验本人（#236），「不是本人的 Assignment」由本路由挡成
+// Requester / Operator 403（角色门禁的 .data 请求仍单测；地址与电话的
+// 响应体断言只测页面请求——直调 loader 区分不出 .data 请求，.data 的
+// 序列化由 smoke:prod 的 checkRoutesDoNotLeak 用真实 HTTP 覆盖，#688）；
+// getAssignment 对所有登录用户开放、不校验本人（#236），「不是本人的
+// Assignment」由本路由挡成
 // 404，与不存在的 id 走同一个响应（不带该单内容）；本人打开显示工单标题
 // （Assignment 上没有标题，取 jobId 的 Job）、状态徽章、时间窗与 5 节点
 // Timeline（app/worker/assignment-timeline.ts 的纯函数，服务端格式化时间）。
@@ -454,6 +457,17 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
   /** seedOpenJob 的完整地址四字段（street / postcode 是受限字段）。 */
   const STREET = "12 Main Street";
   const POSTCODE = "1060";
+  /** postcode 的边界正则（#802）：前后都不是十六进制字符或连字符才算
+   * 命中，写法同 smoke:prod 的 containsLeakMarker——测试里的 id 全是
+   * 十六进制 UUID，裸 toContain 会把撞型的 UUID 误判成泄露。 */
+  const POSTCODE_PATTERN = new RegExp(
+    `(?<![0-9A-Fa-f-])${POSTCODE}(?![0-9A-Fa-f-])`,
+  );
+
+  /** 带边界的「不含邮编」：替换原先的 not.toContain(POSTCODE)。 */
+  function expectNoPostcode(text: string): void {
+    expect(text).not.toMatch(POSTCODE_PATTERN);
+  }
 
   /** loader 下发的 address 形状（宽串写起来短）。 */
   type AddressData = {
@@ -501,6 +515,9 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
       city: "Auckland",
       postcode: POSTCODE,
     });
+    // 正向对照：边界正则真能命中下发的 postcode——否则上面的
+    // expectNoPostcode 全是恒过（识别失效时泄露检查在空跑）。
+    expect(JSON.stringify(result)).toMatch(POSTCODE_PATTERN);
     expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
   });
 
@@ -521,7 +538,7 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
       postcode: null,
     });
     expect(JSON.stringify(result)).not.toContain(STREET);
-    expect(JSON.stringify(result)).not.toContain(POSTCODE);
+    expectNoPostcode(JSON.stringify(result));
     expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
   });
 
@@ -560,36 +577,31 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
       postcode: null,
     });
     expect(JSON.stringify(result)).not.toContain(STREET);
-    expect(JSON.stringify(result)).not.toContain(POSTCODE);
+    expectNoPostcode(JSON.stringify(result));
     expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
   });
 
-  it("别的 Worker：页面和 .data 都是 404，响应里没有街道和电话特征串", async () => {
+  // 直调 loader 区分不出 .data 请求（构造的 URL 始终是页面形态），
+  // 下面两个用例只测页面请求；.data 的序列化由 smoke:prod 的
+  // checkRoutesDoNotLeak 用真实 HTTP 覆盖（workerB 与 requester 两个
+  // 会话都会请求真实单的页面与 .data，#688）。
+  it("别的 Worker：页面 404，响应里没有街道和电话特征串", async () => {
     const { loader, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
     const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
-    for (const suffix of ["", ".data"]) {
-      const args = {
-        request: new Request(
-          `http://x/worker/assignments/${assignment.id}${suffix}`,
-          { headers: { Cookie: cookie } },
-        ),
-        params: { assignmentId: assignment.id },
-        context: {},
-      } as Route.LoaderArgs;
+    const caught = await catchThrown(() =>
+      loader(assignmentLoaderArgs(assignment.id, { Cookie: cookie })),
+    );
 
-      const caught = await catchThrown(() => loader(args));
-
-      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
-      expect(JSON.stringify(caught)).not.toContain(STREET);
-      expect(JSON.stringify(caught)).not.toContain(POSTCODE);
-      expect(JSON.stringify(caught)).not.toContain(REQUESTER_PHONE);
-    }
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain(STREET);
+    expectNoPostcode(JSON.stringify(caught));
+    expect(JSON.stringify(caught)).not.toContain(REQUESTER_PHONE);
   });
 
-  it("Requester / Operator：页面和 .data 都是 403，响应里没有街道和电话特征串", async () => {
+  it("Requester / Operator：页面 403，响应里没有街道和电话特征串", async () => {
     const { loader, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
@@ -597,23 +609,14 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
     for (const userId of ["requester-1", "operator-1"]) {
       const cookie = await commitLogin(new Request("http://x/"), userId);
 
-      for (const suffix of ["", ".data"]) {
-        const args = {
-          request: new Request(
-            `http://x/worker/assignments/${assignment.id}${suffix}`,
-            { headers: { Cookie: cookie } },
-          ),
-          params: { assignmentId: assignment.id },
-          context: {},
-        } as Route.LoaderArgs;
+      const caught = await catchThrown(() =>
+        loader(assignmentLoaderArgs(assignment.id, { Cookie: cookie })),
+      );
 
-        const caught = await catchThrown(() => loader(args));
-
-        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-        expect(JSON.stringify(caught)).not.toContain(STREET);
-        expect(JSON.stringify(caught)).not.toContain(POSTCODE);
-        expect(JSON.stringify(caught)).not.toContain(REQUESTER_PHONE);
-      }
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(JSON.stringify(caught)).not.toContain(STREET);
+      expectNoPostcode(JSON.stringify(caught));
+      expect(JSON.stringify(caught)).not.toContain(REQUESTER_PHONE);
     }
   });
 
@@ -666,7 +669,7 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
       postcode: null,
     });
     expect(JSON.stringify(result)).not.toContain(STREET);
-    expect(JSON.stringify(result)).not.toContain(POSTCODE);
+    expectNoPostcode(JSON.stringify(result));
     expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
   });
 });
