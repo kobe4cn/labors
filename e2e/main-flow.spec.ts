@@ -928,6 +928,10 @@ test.describe.serial("主链路", () => {
 
     // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
     await expect(page.getByText("Hello from worker")).toBeVisible();
+    // 内容翻译（#806）：E2E 没配 GOOGLE_TRANSLATE_API_KEY，正文只显示
+    // 原文——不出现「机器翻译」标记和「查看原文」入口。
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await expect(page.getByText("Show original")).toHaveCount(0);
 
     const body = page.getByPlaceholder("Type a message");
     await body.fill("Hi from requester");

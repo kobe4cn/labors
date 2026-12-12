@@ -17,6 +17,12 @@ import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import type { InMemoryChatStore } from "../core/chat";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
+import type { Translator } from "../core/ports";
+import type { TranslateContent } from "../core/translation";
 import type { Route } from "./+types/assignments.$assignmentId.chat";
 import { emptyAndLong } from "../test/malicious-inputs";
 import {
@@ -63,9 +69,39 @@ vi.mock("../core/chat.server", async () => {
   };
 });
 
+// 内容翻译（#806）：translator / cache 挂在 vi.hoisted 对象上，组装出的
+// translateContent 也 memo 在这里——与生产同构（getServerContentTranslator
+// 是懒加载单例），同一轮内多次 loader 调用共用同一份缓存，「同一条消息
+// 打开两次只翻一次」的验收靠它。
+const mockTranslation = vi.hoisted(
+  (): {
+    translator: Translator | null | undefined;
+    cache: InMemoryTranslationCache | undefined;
+    content: TranslateContent | undefined;
+  } => ({ translator: undefined, cache: undefined, content: undefined }),
+);
+
+vi.mock("../translate/translator.server", async () => {
+  const { createContentTranslator } = await import("../core/translation");
+  return {
+    getServerContentTranslator: () => {
+      mockTranslation.content ??= createContentTranslator(
+        mockTranslation.translator ?? null,
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.content;
+    },
+  };
+});
+
 beforeEach(() => {
   resetWorkerRouteState();
   mockChatStore.store = undefined;
+  // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
+  // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换。
+  mockTranslation.translator = new RecordingTranslator();
+  mockTranslation.cache = new InMemoryTranslationCache();
+  mockTranslation.content = undefined;
 });
 
 // 本文件不 vi.resetModules（与 worker.assignments.$assignmentId.test.ts 不同）：
@@ -383,6 +419,126 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
 
     expect((result as { init: ResponseInit }).init.status).toBe(409);
     expect(await messageCount(assignment.id)).toBe(0);
+  });
+});
+
+describe("/assignments/:assignmentId/chat：消息译文（#806）", () => {
+  /** 种好一条 worker-1 发的英文消息（夹具用户没有 lang，写入时
+   * sender.lang ?? "en"），返回 assignment。 */
+  async function seedEnglishMessage() {
+    const { action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const result = await action(
+      chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
+        Cookie: workerCookie,
+      }),
+    );
+    expect((result as Response).status).toBe(302);
+    return assignment;
+  }
+
+  it("阅读者语言与原文不同：消息带译文，Translator 收到正文和目标语言", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin } = await loadChat();
+    const assignment = await seedEnglishMessage();
+    // 阅读者（requester-1）切到 zh-CN：用户偏好优先于 cookie，消息原文 en。
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const view = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: requesterCookie }),
+    )) as {
+      messages: Array<{ text: string; translated?: string }>;
+    };
+
+    expect(view.messages[0].text).toBe("hello");
+    expect(view.messages[0].translated).toBe("[zh-CN] hello");
+    expect(translator.calls).toEqual([{ text: "hello", toLang: "zh-CN" }]);
+  });
+
+  it("阅读者语言与原文相同：translated 是 undefined，不调用 Translator", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin } = await loadChat();
+    const assignment = await seedEnglishMessage();
+    // requester-1 没设 lang，默认 en，与消息原文同语言。
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const view = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: requesterCookie }),
+    )) as {
+      messages: Array<{ text: string; translated?: string }>;
+    };
+
+    expect(view.messages[0].text).toBe("hello");
+    expect(view.messages[0].translated).toBeUndefined();
+    expect(translator.calls).toHaveLength(0);
+  });
+
+  it("Translator 抛错：loader 照常返回（页面 200），消息只显示原文", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, commitLogin } = await loadChat();
+    const assignment = await seedEnglishMessage();
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    // translateContent 把翻译失败收口成 undefined，loader 不往外抛。
+    const view = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: requesterCookie }),
+    )) as {
+      messages: Array<{ text: string; translated?: string }>;
+    };
+
+    expect(view.messages[0].text).toBe("hello");
+    expect(view.messages[0].translated).toBeUndefined();
+    warn.mockRestore();
+  });
+
+  it("同一条消息同一阅读语言打开两次：Translator 只调 1 次（缓存命中）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin } = await loadChat();
+    const assignment = await seedEnglishMessage();
+    await workerRouteState.repo!.updateUserLang("requester-1", "zh-CN");
+    const requesterCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const first = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: requesterCookie }),
+    )) as {
+      messages: Array<{ translated?: string }>;
+    };
+    const second = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: requesterCookie }),
+    )) as {
+      messages: Array<{ translated?: string }>;
+    };
+
+    expect(translator.calls).toHaveLength(1);
+    expect(first.messages[0].translated).toBe("[zh-CN] hello");
+    expect(second.messages[0].translated).toBe("[zh-CN] hello");
   });
 });
 
@@ -723,7 +879,12 @@ function renderChatPage(
     role: "worker" | "requester" | "operator";
     canSend: boolean;
     readOnly: boolean;
-    messages: Array<{ id: string; text: string; mine: boolean }>;
+    messages: Array<{
+      id: string;
+      text: string;
+      mine: boolean;
+      translated?: string;
+    }>;
   },
 ): string {
   const Stub = createRoutesStub([
@@ -748,6 +909,7 @@ function renderChatPage(
             messages: hydration.messages.map((m) => ({
               id: m.id,
               text: m.text,
+              translated: m.translated,
               senderRole: "worker",
               mine: m.mine,
               sentAtText: "12 Jan 2027, 9:00 am",
@@ -775,6 +937,25 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
 
     expect(markup).toContain("&lt;script&gt;");
     expect(markup).not.toContain("<script>");
+  });
+
+  it("消息带译文（#806）：气泡里显示译文、机器翻译标记和查看原文入口", async () => {
+    const { Page } = await loadChat();
+
+    const markup = renderChatPage(Page, {
+      lang: "en",
+      role: "worker",
+      canSend: true,
+      readOnly: false,
+      messages: [{ id: "m-1", text: "你好", mine: false, translated: "Hello" }],
+    });
+
+    expect(markup).toContain("Hello");
+    expect(markup).toContain("Machine translated");
+    expect(markup).toContain("Show original");
+    expect(markup).toContain("<details");
+    // 原文收在 details 里，始终可以查看。
+    expect(markup).toContain("你好");
   });
 
   it("canSend=false（accepted）：不渲染发送表单，显示只读提示", async () => {
