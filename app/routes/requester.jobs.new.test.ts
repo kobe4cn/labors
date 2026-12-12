@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
+import { PublishJobRejectedError } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
   controlChars,
@@ -21,6 +22,10 @@ const state = vi.hoisted(() => ({
   // 网关提到共享 state：断言「生产配置下不扣款」要读 charges（打回 3）。
   gateway: undefined as FakePaymentGateway | undefined,
   production: false,
+  // Core 拒绝发布的注入口（#598 送货字段映射测试）：表单层比 Core 严，
+  // 真实路径造不出「表单放过、Core 拒」的送货输入，置值后 publishJob
+  // 直接抛这个错误。
+  rejectPublish: undefined as PublishJobRejectedError | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -42,15 +47,22 @@ vi.mock("../core/marketplace.server", async () => {
     InMemoryRepository,
   } = await import("../core/fakes");
   return {
-    getServerMarketplace: () =>
-      createMarketplace({
+    getServerMarketplace: () => {
+      const marketplace = createMarketplace({
         clock: (state.clock ??= new FakeClock(new Date("2027-01-10T08:00:00.000Z"))),
         repo: (state.repo ??= new InMemoryRepository()),
         payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-      }),
+      });
+      if (state.rejectPublish !== undefined) {
+        marketplace.publishJob = async () => {
+          throw state.rejectPublish;
+        };
+      }
+      return marketplace;
+    },
     // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
     isPaymentGatewayAvailable: () => !state.production,
   };
@@ -116,6 +128,7 @@ beforeEach(() => {
   state.clock = new FakeClock(new Date("2027-01-10T08:00:00.000Z"));
   state.gateway = new FakePaymentGateway();
   state.production = false;
+  state.rejectPublish = undefined;
 });
 
 describe("/requester/jobs/new action：主路径", () => {
@@ -1079,6 +1092,171 @@ describe("/requester/jobs/new action：requiredEquipment 多选（#383）", () =
     const jobId = (response.headers.get("Location") ?? "").split("/").pop();
     const job = await state.repo!.getJob(jobId!);
     expect(job?.requiredEquipment).toEqual(["car", "van"]);
+  });
+});
+
+// #598：送货字段接线（解析与逐类恶意输入在 #597 的
+// app/requester/publish-form.test.ts）。这里测 action 的契约：delivery
+// 发布成功把 delivery 交给 publishJob 存 7 个送货字段、缺字段 400 落到
+// 对应字段并回填（含勾选 Equipment）、非 delivery 类不读不存、Core 拒绝
+// 的 field（dropoffAddress）映射到表单字段（dropoffStreet）。
+describe("/requester/jobs/new action：送货字段（#598）", () => {
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  /** delivery 类的合法表单：取货地址 PlaceMakers Penrose、送达 Ponsonby（值抄 app/db/seed-demo.ts）。 */
+  function deliveryForm(): FormData {
+    const form = validForm();
+    form.set("categoryId", "delivery");
+    form.set("dropoffStreet", "128 Ponsonby Road");
+    form.set("dropoffSuburb", "Ponsonby");
+    form.set("dropoffCity", "Auckland");
+    form.set("dropoffPostcode", "1011");
+    form.set("pickupReference", "PM-48213");
+    form.set("cargoSize", "2 boxes");
+    form.set("cargoWeightKg", "20");
+    return form;
+  }
+
+  it("发布成功：Job 存 7 个送货字段（trim 后），302 到 /requester/jobs/<id>", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = deliveryForm();
+    form.set("dropoffStreet", "  128 Ponsonby Road  ");
+    form.set("cargoSize", "  2 boxes  ");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    expect(jobId).toBeTruthy();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.dropoffStreet).toBe("128 Ponsonby Road");
+    expect(job?.dropoffSuburb).toBe("Ponsonby");
+    expect(job?.dropoffCity).toBe("Auckland");
+    expect(job?.dropoffPostcode).toBe("1011");
+    expect(job?.pickupReference).toBe("PM-48213");
+    expect(job?.cargoSize).toBe("2 boxes");
+    expect(job?.cargoWeightKg).toBe(20);
+    // 取货地址照旧存 address 四字段（#12 的决定 2）。
+    expect(job?.addressStreet).toBe("1 Main St");
+  });
+
+  it("缺 Pickup Reference：400 errors.pickupReference = deliveryFieldMissing，送货字段与勾选 Equipment 回填，不扣款、不建单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = deliveryForm();
+    form.set("pickupReference", "");
+    form.append("requiredEquipment", "ute");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        errors: Record<string, string>;
+        values: Record<string, string>;
+        requiredEquipment: string[];
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({
+      pickupReference: "deliveryFieldMissing",
+    });
+    // 已填内容回填（验收标准 2）：送货字段原样带回，勾选的 Equipment 也带回。
+    expect(result.data.values.dropoffStreet).toBe("128 Ponsonby Road");
+    expect(result.data.values.dropoffPostcode).toBe("1011");
+    expect(result.data.values.cargoSize).toBe("2 boxes");
+    expect(result.data.values.cargoWeightKg).toBe("20");
+    expect(result.data.requiredEquipment).toEqual(["ute"]);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("plumbing 带送货字段：发布成功，Job 上没有送货字段（不读不存，#12 决定 7）", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = deliveryForm();
+    form.set("categoryId", "plumbing");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobId = (response.headers.get("Location") ?? "").split("/").pop();
+    const job = await state.repo!.getJob(jobId!);
+    expect(job?.dropoffStreet).toBeUndefined();
+    expect(job?.dropoffSuburb).toBeUndefined();
+    expect(job?.dropoffCity).toBeUndefined();
+    expect(job?.dropoffPostcode).toBeUndefined();
+    expect(job?.pickupReference).toBeUndefined();
+    expect(job?.cargoSize).toBeUndefined();
+    expect(job?.cargoWeightKg).toBeUndefined();
+  });
+
+  it("Core 拒绝 dropoffAddress（deliveryFieldInvalid）：错误映射到 dropoffStreet，values 回填，不扣款、不建单", async () => {
+    const { route, cookie } = await loginRequester();
+    // 表单层比 Core 严（Core 会拒的这里全先挡下），真实路径造不出这一
+    // 拒绝，用注入口直接抛（isPublishJobRejectedError 按 name 兜底）。
+    state.rejectPublish = new PublishJobRejectedError(
+      "dropoffAddress",
+      "deliveryFieldInvalid",
+    );
+
+    const result = (await route.action(
+      actionArgs(deliveryForm(), { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        errors: Record<string, string>;
+        values: Record<string, string>;
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({
+      dropoffStreet: "deliveryFieldInvalid",
+    });
+    expect(result.data.values.pickupReference).toBe("PM-48213");
+    expect(result.data.values.dropoffStreet).toBe("128 Ponsonby Road");
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("intent=review（delivery）：确认步骤的 review 带回 7 个送货字段，不扣款、不建单", async () => {
+    const { route, cookie } = await loginRequester();
+    const form = deliveryForm();
+    form.delete("intent");
+    form.set("intent", "review");
+
+    const result = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as unknown as {
+      data: { review: Record<string, string> };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(200);
+    expect(result.data.review.dropoffStreet).toBe("128 Ponsonby Road");
+    expect(result.data.review.dropoffSuburb).toBe("Ponsonby");
+    expect(result.data.review.dropoffCity).toBe("Auckland");
+    expect(result.data.review.dropoffPostcode).toBe("1011");
+    expect(result.data.review.pickupReference).toBe("PM-48213");
+    expect(result.data.review.cargoSize).toBe("2 boxes");
+    expect(result.data.review.cargoWeightKg).toBe("20");
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
   });
 });
 

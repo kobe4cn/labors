@@ -1174,6 +1174,20 @@ describe("parseDeliveryFields：非字符串直调（#597）", () => {
       expect(result.errors[field]).toBe(code);
     }
   });
+
+  // #597 验收的变异缺口：删掉 cargoSize 的 isWellFormed 检查后其余用例
+  // 仍全绿（孤立代理字符经 HTTP 表单会变 U+FFFD，直调才是原始代理），
+  // 这条单独挡下。
+  it("cargoSize 含孤立代理字符（a\\uD800b）→ deliveryFieldInvalid", () => {
+    const result = parseDeliveryFields({
+      ...DELIVERY_VALUES,
+      cargoSize: "a\uD800b",
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.cargoSize).toBe("deliveryFieldInvalid");
+    }
+  });
 });
 
 // #597：送货字段 × 恶意输入用例集（写法照地址四字段：字段 × 类别铺开、
