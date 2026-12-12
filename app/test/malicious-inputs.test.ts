@@ -71,6 +71,53 @@ describe("safeRedirectTo × 恶意输入用例集", () => {
   });
 });
 
+describe("pageLocationFor × 恶意输入用例集", () => {
+  // #270：requireUser 里 `new URL(request.url)` 之后才轮到 pageLocationFor，
+  // 它只剥 .data 后缀与单次请求参数、透传 URL 解析出的 pathname（如
+  // /@evil），安全仍由 safeRedirectTo 把关。把用例当 request.url 解析
+  // （当不成 URL 的根本进不了 requireUser），输出再过 safeRedirectTo 必须
+  // 仍是 / 或站内相对路径——剥后缀逻辑不能把外站地址漏出来。
+  function isSiteRelativePath(value: string): boolean {
+    return (
+      value.startsWith("/") &&
+      !value.startsWith("//") &&
+      !value.includes("\\") &&
+      !value.includes("@")
+    );
+  }
+
+  it.each(allMaliciousStrings)(
+    "$label：输出再过 safeRedirectTo 后仍是 / 或站内路径",
+    async ({ value }) => {
+      const { pageLocationFor, safeRedirectTo } = await loadSessionServer();
+      let location: string;
+      try {
+        location = pageLocationFor(new URL(value, "https://x.invalid"));
+      } catch {
+        // 当不成 URL 的串构造 Request 时就抛，进不了 requireUser。
+        return;
+      }
+      const safe = safeRedirectTo(location);
+      expect(safe === "/" || isSiteRelativePath(safe)).toBe(true);
+    },
+  );
+
+  // 非字符串当不成 request.url（requireUser 读的是 Request.url，恒为
+  // string）：URL 构造函数会把它们强转成字符串，这里断言强转后输出同样
+  // 出不了站。
+  it.each(nonStrings)(
+    "$label：强转后当 request.url，输出再过 safeRedirectTo 后仍是 / 或站内路径",
+    async ({ value }) => {
+      const { pageLocationFor, safeRedirectTo } = await loadSessionServer();
+      const location = pageLocationFor(
+        new URL(String(value), "https://x.invalid"),
+      );
+      const safe = safeRedirectTo(location);
+      expect(safe === "/" || isSiteRelativePath(safe)).toBe(true);
+    },
+  );
+});
+
 describe("resolveLang × 恶意输入用例集", () => {
   it.each(allMaliciousStrings)("$label：一律回落 en", ({ value }) => {
     expect(resolveLang(value)).toBe("en");

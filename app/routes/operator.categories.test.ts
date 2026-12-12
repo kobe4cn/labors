@@ -1,7 +1,7 @@
 // /operator/categories 与 /operator 的 loader 契约（#179）：未登录 302 到
-// /login?redirectTo=<原路径>，Requester / Worker 403（页面与 .data 请求都
-// 挡，#339），Operator 放行且返回全部 15 个预置 Category（含停用，按
-// sortOrder 升序），展示串在服务端拼好。
+// /login?redirectTo=<原路径>（.data 请求剥后缀，#270），Requester / Worker
+// 403（页面与 .data 请求都挡，#339），Operator 放行且返回全部 15 个预置
+// Category（含停用，按 sortOrder 升序），展示串在服务端拼好。
 // repository.server 换成内存 fake（写法同 app/routes/requester.jobs.test.ts）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -72,6 +72,25 @@ describe("/operator/categories loader：权限门禁", () => {
 
     const caught = await catchThrown(() =>
       operatorCategories.loader(getCategoriesLoaderArgs()),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Foperator%2Fcategories",
+    );
+  });
+
+  // #270：未登录的 .data 请求同样 302，且 redirectTo 要剥掉 .data 后缀，
+  // 登录后回到页面地址而不是 turbo-stream 原始数据。
+  it("未登录的 .data 请求：302 到 /login?redirectTo=%2Foperator%2Fcategories", async () => {
+    const { operatorCategories } = await loadRoutes();
+
+    const caught = await catchThrown(() =>
+      operatorCategories.loader(
+        getCategoriesLoaderArgs({}, "http://x/operator/categories.data"),
+      ),
     );
 
     expect(caught).toBeInstanceOf(Response);
