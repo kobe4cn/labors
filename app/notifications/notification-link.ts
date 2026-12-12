@@ -40,8 +40,10 @@ export function notificationHref(
       // Worker 的跳转按 #539 的 decided 评论：先回本页。
       return null;
     case "jobPaymentFailed":
-      // 支付失败只发给 Requester（及 Organization 的 Member，#692）：
-      // 跳到 Job 详情页看状态；Worker 收不到，保底回本页。
+    case "jobPaymentSucceeded":
+      // 支付结果（失败 / 成功）只发给 Requester（及 Organization 的
+      // Member，#692、#858）：跳到 Job 详情页看状态；Worker 收不到，
+      // 保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
   }
 }
@@ -65,6 +67,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.chatMessage";
     case "jobPaymentFailed":
       return "notifications.event.jobPaymentFailed";
+    case "jobPaymentSucceeded":
+      return "notifications.event.jobPaymentSucceeded";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;
