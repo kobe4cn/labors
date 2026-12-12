@@ -15,7 +15,8 @@
 //   Requester 打 1–5 分）/ acceptWarrantyClaim / refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
-//   suburb、city、postcode 和电话）；operator → advanceToNow / submitDisputeVerdict
+//   suburb、city、postcode 和电话）/ getJobRequesterRating（#592，可见
+//   Job 的 Requester 评分汇总 { average, count }）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
@@ -40,6 +41,9 @@
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
 //   undefined（不泄露原因），其他角色 403。联系方式是敏感数据，
 //   disputes 是必需依赖（#576）：没传时本单 Worker 也一律 undefined。
+//   getJobRequesterRating 同样只有 Worker 能调（#592）：可见性判定与
+//   getJob 一致（不可见与不存在同样 undefined，先判可见再查评分），
+//   返回 { average, count } 两个字段，不带评分人。
 // - 以 Organization 名义发布 / 验收 / 打回（#250，ADR 0007）：调用方传
 //   onBehalfOf: orgId，命令层校验 id 形状并实时查成员关系（每次查库，
 //   不缓存——被移除的 Member 立即被拒），实际 requesterId 是 orgId、
@@ -306,6 +310,18 @@ export interface Commands {
    * undefined，不抛 404。
    */
   getJobContact(jobId: string): Promise<JobContact | undefined>;
+  /**
+   * Worker 查可见 Job 的 Requester 评分汇总（#592，下一张票的页面用）：
+   * 返回 `{ average, count }`（键只有这两个，不带 raterId 或单条评分），
+   * 无评分时 `{ average: null, count: 0 }`；Organization 名下的 Job
+   * （requesterId 是 orgId，ADR 0007）返回该 Organization 的聚合。
+   * Job 不可见或不存在同样返回 undefined（可见性判定与 getJob 一致，
+   * 先判可见再查评分，不泄露 Job 存不存在）；命令只收 jobId，不能拿
+   * 来查任意人的评分。
+   */
+  getJobRequesterRating(
+    jobId: string,
+  ): Promise<{ average: number | null; count: number } | undefined>;
   listOpenJobs(): Promise<Job[]>;
   getAssignment(id: string): Promise<Assignment | undefined>;
 }
@@ -433,6 +449,43 @@ export function commandsFor(
     return opts?.onBehalfOf === undefined
       ? user.id
       : await orgIdIfMember(opts.onBehalfOf);
+  }
+
+  /**
+   * 按查看者取出可见的 Job 及其 Assignment（getJob #587 起的可见性
+   * 判定，getJobRequesterRating #592 起共用）：待付款 / 支付失败的
+   * Job 对 Worker 按不存在处理（#581）；本单 Worker 例外（#387），
+   * 其余 Worker 按 Service Area / Category / 装备过滤。不可见与不
+   * 存在同样返回 undefined，不泄露原因（隐私：不能据此推断出 Job
+   * 地址与 Worker 常驻 suburb 的距离）。只做可见性，地址裁剪
+   * （jobViewFor）和 Dispute 结案裁剪留给各命令自己。
+   */
+  async function visibleJobAndAssignment(
+    jobId: string,
+  ): Promise<{ job: Job; assignment: Assignment | undefined } | undefined> {
+    const job = await marketplace.getJob(jobId);
+    if (job === undefined) {
+      return undefined;
+    }
+    // 待付款 / 支付失败的 Job 对 Worker 按不存在处理（#581）：放在查
+    // Assignment 之前——这两种状态的 Job 不会有 Assignment，本单 Worker
+    // 例外不适用。Requester 和 Operator 不过滤。
+    if (user.role === "worker" && hiddenFromWorker(job)) {
+      return undefined;
+    }
+    const assignment = await marketplace.getAssignmentForJob(jobId);
+    // 本单 Worker 例外（#387）：Grab 之后即使改了 Service Area 也能看到
+    // 自己那张单（worker.assignments.$assignmentId 依赖这一点）。
+    if (user.role === "worker" && assignment?.workerId !== user.id) {
+      const [profile, { isJobVisibleToWorker }] = await Promise.all([
+        marketplace.getWorkerProfile(user.id),
+        import("../core/worker-visibility"),
+      ]);
+      if (!isJobVisibleToWorker(profile, job)) {
+        return undefined;
+      }
+    }
+    return { job, assignment };
   }
 
   return {
@@ -625,30 +678,11 @@ export function commandsFor(
       return marketplace.getLedger();
     },
     async getJob(id) {
-      const job = await marketplace.getJob(id);
-      if (job === undefined) {
+      const visible = await visibleJobAndAssignment(id);
+      if (visible === undefined) {
         return undefined;
       }
-      // 待付款 / 支付失败的 Job 对 Worker 按不存在处理（#581）：放在查
-      // Assignment 之前——这两种状态的 Job 不会有 Assignment，本单 Worker
-      // 例外不适用。Requester 和 Operator 不过滤。
-      if (user.role === "worker" && hiddenFromWorker(job)) {
-        return undefined;
-      }
-      const assignment = await marketplace.getAssignmentForJob(id);
-      // 本单 Worker 例外（#387）：Grab 之后即使改了 Service Area 也能看到
-      // 自己那张单（worker.assignments.$assignmentId 依赖这一点）。
-      // 不可见与不存在同样返回 undefined，不泄露原因（隐私：不能据此
-      // 推断出 Job 地址与 Worker 常驻 suburb 的距离）。
-      if (user.role === "worker" && assignment?.workerId !== user.id) {
-        const [profile, { isJobVisibleToWorker }] = await Promise.all([
-          marketplace.getWorkerProfile(user.id),
-          import("../core/worker-visibility"),
-        ]);
-        if (!isJobVisibleToWorker(profile, job)) {
-          return undefined;
-        }
-      }
+      const { job, assignment } = visible;
       // Dispute 结案裁剪（#426）：接了 disputes 且这单有 Assignment 时读
       // Dispute 记录；没接 disputes 一行逻辑都不变（不查记录，行为同现状）。
       const dispute =
@@ -687,6 +721,22 @@ export function commandsFor(
         postcode: job.addressPostcode,
         phone: await marketplace.getJobContactPhone(jobId),
       };
+    },
+    async getJobRequesterRating(jobId) {
+      // 只有 Worker 能查（#592）：先挡角色，requester / operator 403。
+      denyIfNot("worker");
+      // 先判可见性再查评分（可见性判定与 getJob 共用
+      // visibleJobAndAssignment）：不可见与不存在同样返回 undefined，
+      // 不泄露 Job 存不存在；命令只收 jobId，不是查任意 ratee 的口子。
+      const visible = await visibleJobAndAssignment(jobId);
+      if (visible === undefined) {
+        return undefined;
+      }
+      const summary = await marketplace.ratingSummaryFor(
+        visible.job.requesterId,
+      );
+      // 键只有 average / count，逐字段写：不把 raterId 或单条评分带出去。
+      return { average: summary.average, count: summary.count };
     },
     async listOpenJobs() {
       // open 单没有 Assignment（Grab 即转 grabbed），不用逐条查。
