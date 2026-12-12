@@ -835,6 +835,44 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #501：Job 要求 Credential 而 Worker 没有——Grab 前详情页就列出所
+  // 需项，点 Grab 被 409 + credentialMissing 拦下，alert 逐项给名称并附
+  // 去 /worker/credentials 申请的链接。worker-2 整场没有 Credential，
+  // 正好当「缺」的一方；「持有有效 Credential 后抢单成功」造已核验
+  // Credential 要写库夹具，走路由测试（worker.jobs.$jobId.test.ts）。
+  test("worker-2 缺所需 Credential 抢单被拒：alert 列名称并给申请链接（#501）", async () => {
+    const page = worker2Page!;
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E credential job",
+      undefined,
+      ["electrician"],
+    );
+
+    await page.goto(`/worker/jobs/${job.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Required credentials", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Licensed Electrician")).toBeVisible();
+
+    await page.getByRole("button", { name: "Grab this job" }).click();
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText(
+      "You don't have the credentials this job requires:",
+    );
+    await expect(alert).toContainText("Licensed Electrician");
+    const applyLink = alert.getByRole("link", {
+      name: "Apply for credentials",
+    });
+    await expect(applyLink).toHaveAttribute("href", "/worker/credentials");
+
+    // 拦下不是被抢走：刷新后这张单仍可抢（不是 taken）。
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeVisible();
+  });
+
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
     const page = requesterPage!;
     const response = await page.goto("/worker/jobs");
