@@ -3,11 +3,15 @@ import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
 import { isPlausibleId } from "./ids";
 import { preconditionOf } from "./marketplace/shared";
+import { isPhotoUpload } from "./photo-limits";
+import { validateClaimDescription } from "./warranty-claim";
+import { putPhoto, type PhotoUpload } from "./marketplace/context";
 import type {
   Assignment,
   Clock,
   Job,
   LocalizedText,
+  PhotoStore,
   Repository,
 } from "./ports";
 
@@ -195,6 +199,19 @@ export interface DisputeReworkOrder {
 }
 
 /**
+ * recordRaise 的写入字段（#657）：jobId 只在没有记录、需要新建时用
+ *（disputes 表的 job_id NOT NULL，门面从 Assignment 读出后传入——指引
+ * 里的三字段签名少了它，新建分支无从取值，见票上的 decided 评论）；
+ * 已有记录时只补写其余三个字段。
+ */
+export interface DisputeRaiseFields {
+  jobId: string;
+  raisedBy: string;
+  statement: LocalizedText;
+  photoRefs: string[];
+}
+
+/**
  * Dispute 败诉事件（#437，GLOSSARY「Reliability」）：裁决全退 Requester
  * 确认时给 Worker 记一条，扣分权重由 #19 的 Reliability 计算读取。
  * Dispute 没有独立 id，以 assignmentId 标识（disputes 表主键）。
@@ -222,6 +239,57 @@ export class DisputeStateError extends Error {
 }
 
 /**
+ * Dispute 说明最多能附的照片张数（#657，#427 decided）：0–5 张，比打回 /
+ * 完工证据的 MAX_PHOTOS（10）收紧——Dispute 的说明以文字为主，照片是
+ * 辅证。恶意输入一次传一大串照片会全部真实上传、占用存储，超限直接抛。
+ */
+export const MAX_DISPUTE_PHOTOS = 5;
+
+/**
+ * 校验 Worker 发起 Dispute 的输入（外部输入，#657）：`{ statement, photos? }`。
+ * `statement` 复用 Warranty Claim 描述的规则（validateClaimDescription：
+ * #427 decided）；`photos` 缺省为 []，必须是数组、不超过
+ * MAX_DISPUTE_PHOTOS 张，且每个元素在任何 put 之前先检查形状（对齐
+ * PhotoUpload：Uint8Array、string，或 data 是 Uint8Array 的对象——元素
+ * 形状不对会让 photos.put 中途失败，前几张已上传、留下没有记录引用的
+ * 孤儿照片）。失败抛普通 Error（与 validateRejection 一致），调用方在
+ * 抛错前不得产生任何副作用（不上传照片、不推进 Assignment、不写记录）。
+ * 反斜杠、`//` 开头、全角近形字符是合法正文，照原文保存、渲染时转义。
+ */
+export function validateDisputeRaiseInput(input: unknown): {
+  statement: LocalizedText;
+  photos: PhotoUpload[];
+} {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new Error("dispute raise input must be an object");
+  }
+  const { statement, photos } = input as {
+    statement?: unknown;
+    photos?: unknown;
+  };
+  const parsedStatement = validateClaimDescription(statement);
+  return { statement: parsedStatement, photos: parseDisputePhotos(photos) };
+}
+
+function parseDisputePhotos(photos: unknown): PhotoUpload[] {
+  if (photos === undefined) {
+    return [];
+  }
+  if (!Array.isArray(photos)) {
+    throw new Error("dispute photos must be an array");
+  }
+  if (photos.length > MAX_DISPUTE_PHOTOS) {
+    throw new Error(
+      `dispute photos must not exceed ${MAX_DISPUTE_PHOTOS} photos`,
+    );
+  }
+  if (!photos.every(isPhotoUpload)) {
+    throw new Error("dispute photos must contain only photo payloads");
+  }
+  return photos;
+}
+
+/**
  * Dispute 记录存储端口：内存 fake 给测试，PostgreSQL 适配器在 app/db/。
  * 三个条件更新只比「Rework 指令 / 裁决提交 / 确认」的单向状态位：
  * rework_ordered_at、verdict_kind、confirmed_at 一旦写入不再清空，
@@ -234,6 +302,18 @@ export interface DisputeStore {
   create(record: DisputeRecord): Promise<DisputeRecord>;
   /** 全部记录，按插入顺序返回。 */
   listAll(): Promise<DisputeRecord[]>;
+  /**
+   * Worker 发起 Dispute 时补写说明与照片（#657）：没有记录就新建
+   *（fields.jobId 只在这时用），有就补写 raisedBy、statement、
+   * photoRefs，返回写后的记录。不做条件更新——命令层先经
+   * marketplace.raiseDispute 把 Assignment 推进 disputed（每个
+   * Assignment 至多一次），写入只会到达一次；id 形状不合法（含 NUL）
+   * 抛 DisputeStateError，不碰存储。
+   */
+  recordRaise(
+    assignmentId: string,
+    fields: DisputeRaiseFields,
+  ): Promise<DisputeRecord>;
   /**
    * 提交裁决：只有该 Assignment 的记录 verdict_kind 还是空时才写入
    * submission 并返回新值；已提交过（终局）或记录不存在时返回 undefined。
@@ -311,6 +391,31 @@ export class InMemoryDisputeStore implements DisputeStore {
 
   async listAll(): Promise<DisputeRecord[]> {
     return this.records.map(copyDisputeRecord);
+  }
+
+  async recordRaise(
+    assignmentId: string,
+    fields: DisputeRaiseFields,
+  ): Promise<DisputeRecord> {
+    if (!isPlausibleId(assignmentId)) {
+      throw new DisputeStateError(assignmentId, "assignment id is not plausible");
+    }
+    const found = this.find(assignmentId);
+    if (found === undefined) {
+      const saved = copyDisputeRecord({
+        assignmentId,
+        jobId: fields.jobId,
+        raisedBy: fields.raisedBy,
+        statement: { ...fields.statement },
+        photoRefs: [...fields.photoRefs],
+      });
+      this.records.push(saved);
+      return copyDisputeRecord(saved);
+    }
+    found.raisedBy = fields.raisedBy;
+    found.statement = { ...fields.statement };
+    found.photoRefs = [...fields.photoRefs];
+    return copyDisputeRecord(found);
   }
 
   async submitVerdict(
@@ -435,6 +540,8 @@ export interface DisputesDeps {
   /** 裁决要读 Assignment（状态、双方、variations）和 Job（价格）；Rework 要转移 Assignment。 */
   repo: Pick<Repository, "getAssignment" | "getJob" | "transitionAssignment">;
   store: DisputeStore;
+  /** 说明所附照片的上传（#657）：与 marketplace 共用同一个照片存储。 */
+  photos: PhotoStore;
 }
 
 /**
@@ -447,6 +554,19 @@ export interface Disputes {
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
   /** 没有记录就惰性新建（说明 / 照片的填写命令在后续票）。 */
   ensure(assignmentId: string): Promise<DisputeRecord>;
+  /**
+   * Worker 发起 Dispute 时补写说明与照片（#657）：逐张上传照片（contentType
+   * 白名单在 putPhoto）得到 refs，再把 raisedBy、statement、photoRefs 写进
+   * Dispute 记录（没有就新建）。输入校验与 Assignment 的推进都在命令层
+   * （commandsFor 的 raiseDispute）先完成；照片上传或写记录失败时 Assignment
+   * 已是 disputed 但记录里没有说明——已接受的降级（#427 decided），不在
+   * core 补救（两步之间没有跨表事务）。
+   */
+  recordRaise(
+    workerId: string,
+    assignmentId: string,
+    parsed: { statement: LocalizedText; photos: PhotoUpload[] },
+  ): Promise<DisputeRecord>;
   /** Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。 */
   submitMoneyVerdict(
     operatorId: string,
@@ -472,7 +592,7 @@ export interface Disputes {
 }
 
 export function createDisputes(deps: DisputesDeps): Disputes {
-  const { clock, repo, store } = deps;
+  const { clock, repo, store, photos } = deps;
 
   // 提成局部函数：submitMoneyVerdict 直接调用，不依赖 this（门面方法被解构后照样可用）
   async function ensure(assignmentId: string): Promise<DisputeRecord> {
@@ -508,6 +628,39 @@ export function createDisputes(deps: DisputesDeps): Disputes {
     },
 
     ensure,
+
+    async recordRaise(workerId, assignmentId, parsed) {
+      // 先读 Assignment（新建记录要 jobId），再上传照片、最后写记录：
+      // 每一步失败时最多多出几张没有记录引用的照片，不会出现记录里引用
+      // 了不存在照片的半个状态（#427 decided 的失败降级顺序）。
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      // 门面自检（#787 审查）：只有本单 Worker、且单子已进 disputed 才能写
+      // 发起记录。现在命令层先调 marketplace.raiseDispute 已经挡住，这里再
+      // 挡一次，防止以后调换顺序或有别的调用方直接调门面时，别人能往他人
+      // 的 Dispute 记录写说明、上传照片。放在上传照片之前。
+      if (assignment.workerId !== workerId) {
+        throw new DisputeStateError(assignmentId, "not the assigned worker");
+      }
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
+      const photoRefs: string[] = [];
+      for (const photo of parsed.photos) {
+        photoRefs.push(await putPhoto(photos, photo));
+      }
+      return store.recordRaise(assignmentId, {
+        jobId: assignment.jobId,
+        raisedBy: workerId,
+        statement: parsed.statement,
+        photoRefs,
+      });
+    },
 
     async submitMoneyVerdict(operatorId, assignmentId, verdict) {
       // 校验全部完成（纯函数）后才碰存储：被挡下时不留任何写入

@@ -1,0 +1,109 @@
+import {
+  PinpointSMSVoiceV2Client,
+  SendTextMessageCommand,
+} from "@aws-sdk/client-pinpoint-sms-voice-v2";
+
+import type { SmsSender } from "../core/ports";
+
+/**
+ * AwsSmsSender 依赖的 SDK 客户端子集：只用到 send，
+ * 测试注入假客户端（app/sms/aws-sms-sender.test.ts），
+ * 生产传 createAwsSmsClient 的返回值（#668）。
+ */
+export interface SmsLikeClient {
+  send(command: unknown): Promise<unknown>;
+}
+
+export interface AwsSmsClientOptions {
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+/**
+ * 建 AWS Pinpoint SMS Voice v2 客户端：只构造不发请求。
+ * 只在服务端装配时调用，不要在模块顶层建实例（npm run build 会静态
+ * 执行模块，写法同 app/photos/s3-photo-store.ts 的 createS3Client）。
+ * 凭据显式传入、不用 SDK 默认凭据链：避免它静默读标准 AWS_* 变量
+ * （配置用 AWS_SMS_* 前缀的原因，见 #575 的决定）。
+ */
+export function createAwsSmsClient(
+  options: AwsSmsClientOptions,
+): PinpointSMSVoiceV2Client {
+  return new PinpointSMSVoiceV2Client({
+    region: options.region,
+    credentials: {
+      accessKeyId: options.accessKeyId,
+      secretAccessKey: options.secretAccessKey,
+    },
+  });
+}
+
+/**
+ * AWS 短信发送失败：只带 SDK 错误的 name 和 HTTP 状态码，不带原
+ * message 和 cause——app/entry.server.tsx 的 handleError 会原样打印
+ * 非 Drizzle 错误的 message 和 stack，而 SDK 的错误信息可能回显
+ * 手机号或短信内容（验证码）。
+ */
+export class SmsSendError extends Error {
+  constructor(
+    readonly sdkErrorName: string,
+    readonly httpStatusCode?: number,
+  ) {
+    super(
+      `AWS 短信发送失败：${sdkErrorName}` +
+        (httpStatusCode === undefined ? "" : `（HTTP ${httpStatusCode}）`),
+    );
+    this.name = "SmsSendError";
+  }
+}
+
+/**
+ * AWS 短信适配器（#668）：走共享短代码池（OriginationIdentity 从
+ * AWS_SMS_ORIGINATION_IDENTITY 读），验证码一类的事务短信用
+ * TRANSACTIONAL 优先级。phone 由调用方保证是 E.164。
+ * 不打日志：号码和内容（验证码）不进日志。
+ */
+export class AwsSmsSender implements SmsSender {
+  constructor(
+    private readonly client: SmsLikeClient,
+    private readonly originationIdentity: string,
+  ) {}
+
+  async sendSms(phone: string, message: string): Promise<void> {
+    try {
+      await this.client.send(
+        new SendTextMessageCommand({
+          DestinationPhoneNumber: phone,
+          MessageBody: message,
+          OriginationIdentity: this.originationIdentity,
+          MessageType: "TRANSACTIONAL",
+        }),
+      );
+    } catch (err) {
+      throw toSmsSendError(err);
+    }
+  }
+}
+
+/** 从未知形状的 SDK 错误里只提取 name 和 $metadata.httpStatusCode。 */
+function toSmsSendError(err: unknown): SmsSendError {
+  let sdkErrorName = "UnknownError";
+  let httpStatusCode: number | undefined;
+  if (typeof err === "object" && err !== null) {
+    const name: unknown = (err as { name?: unknown }).name;
+    if (typeof name === "string" && name !== "") {
+      sdkErrorName = name;
+    }
+    const metadata: unknown = (err as { $metadata?: unknown }).$metadata;
+    if (typeof metadata === "object" && metadata !== null) {
+      const status: unknown = (
+        metadata as { httpStatusCode?: unknown }
+      ).httpStatusCode;
+      if (typeof status === "number") {
+        httpStatusCode = status;
+      }
+    }
+  }
+  return new SmsSendError(sdkErrorName, httpStatusCode);
+}
