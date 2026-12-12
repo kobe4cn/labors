@@ -212,6 +212,94 @@ describe("pushNewJob", () => {
     });
   });
 
+  it("免打扰时段内的 Worker 不发也不写推送记录（claimJobPush 不被调用），时段外照发", async () => {
+    const repo = new InMemoryRepository();
+    const quiet = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    const awake = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    // NOW 是 Auckland 21:00：quiet 的免打扰从 21:00 开始（命中开始边界），
+    // awake 的从 22:00 开始（21:00 不在时段内）。
+    await repo.saveWorkerProfile(
+      baseProfile({
+        userId: quiet.id,
+        quietStart: "21:00",
+        quietEnd: "23:00",
+      }),
+    );
+    await repo.saveWorkerProfile(
+      baseProfile({ userId: awake.id, quietStart: "22:00", quietEnd: "23:00" }),
+    );
+    const original = repo.claimJobPush.bind(repo);
+    const claimedFor: string[] = [];
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return original(input);
+    };
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    const sent = await pushNewJob({ repo, notifier, clock }, baseJob());
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([awake.id]);
+    // 免打扰命中时连 claimJobPush 都不调用：不抢占、不写推送记录
+    //（#16 决定：跳过的推送直接丢弃，不补发也不记录）。
+    expect(claimedFor).toEqual([awake.id]);
+  });
+
+  it("每日上限 1：同一天第二个 Job 不发，跨天（拨到次日凌晨）后再发", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(
+      baseProfile({ userId: worker.id, dailySmsLimit: 1 }),
+    );
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    expect(await pushNewJob({ repo, notifier, clock }, baseJob())).toBe(1);
+    expect(await pushNewJob({ repo, notifier, clock }, baseJob({ id: "job-2" }))).toBe(0);
+
+    // 拨到本地次日凌晨（NOW 是 Auckland 21:00，拨 4 小时跨天）。
+    clock.advance(4 * 3_600_000);
+    expect(await pushNewJob({ repo, notifier, clock }, baseJob({ id: "job-3" }))).toBe(1);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: "job-1" },
+      { kind: "newJobAvailable", jobId: "job-3" },
+    ]);
+  });
+
+  it("每日上限 0 表示不发；上限为空表示不限", async () => {
+    const repo = new InMemoryRepository();
+    const muted = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    const unlimited = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(
+      baseProfile({ userId: muted.id, dailySmsLimit: 0 }),
+    );
+    await repo.saveWorkerProfile(baseProfile({ userId: unlimited.id }));
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    expect(await pushNewJob({ repo, notifier, clock }, baseJob())).toBe(1);
+    expect(await pushNewJob({ repo, notifier, clock }, baseJob({ id: "job-2" }))).toBe(1);
+
+    expect(notifier.items.filter((n) => n.userId === muted.id)).toHaveLength(0);
+    expect(notifier.items.filter((n) => n.userId === unlimited.id)).toHaveLength(2);
+  });
+
   it("claimJobPush 抛错时也只跳过该 Worker，其他人照常收到", async () => {
     const repo = new InMemoryRepository();
     const worker1 = await repo.createUser({

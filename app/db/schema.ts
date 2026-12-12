@@ -693,6 +693,12 @@ export const workerProfiles = pgTable(
     radiusKm: integer("radius_km").notNull(),
     categoryIds: jsonb("category_ids").$type<string[]>().notNull().default([]),
     equipment: jsonb("equipment").$type<EquipmentId[]>().notNull().default([]),
+    // 短信推送偏好（#650）：免打扰时段 [quiet_start, quiet_end) 与每日新
+    // Job 推送上限。null 表示不设；HH:MM 是 Pacific/Auckland 本地墙钟，
+    // 可跨午夜。取值校验在 #651 的表单解析里，这里不加 CHECK。
+    quietStart: text("quiet_start"),
+    quietEnd: text("quiet_end"),
+    dailySmsLimit: integer("daily_sms_limit"),
     updatedAt: at("updated_at"),
   },
   (table) => [check("worker_profiles_radius_check", sql`${table.radiusKm} > 0`)],

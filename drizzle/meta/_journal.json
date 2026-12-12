@@ -239,6 +239,13 @@
       "when": 1797060549360,
       "tag": "0033_job_push_deliveries",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1797065965710,
+      "tag": "0034_worker_sms_prefs",
+      "breakpoints": true
     }
   ]
 }
