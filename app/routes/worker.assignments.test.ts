@@ -36,9 +36,12 @@ async function loadAssignments() {
   return { loader, commitLogin, marketplace: getServerMarketplace() };
 }
 
-function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+function loaderArgs(
+  headers: Record<string, string> = {},
+  query = "",
+): Route.LoaderArgs {
   return {
-    request: new Request("http://x/worker/assignments", { headers }),
+    request: new Request(`http://x/worker/assignments${query}`, { headers }),
     params: {},
     context: {},
   } as Route.LoaderArgs;
@@ -280,6 +283,7 @@ describe("/worker/assignments loader：未结 Recovery 余额（#334）", () => 
     >;
 
     expect(Object.keys(result).sort()).toEqual([
+      "abandoned",
       "completed",
       "inProgress",
       "lang",
@@ -308,5 +312,30 @@ describe("/worker/assignments loader：未结 Recovery 余额（#334）", () => 
     };
 
     expect(result.recoveryOutstanding).toBe(2_000);
+  });
+});
+
+describe("/worker/assignments loader：放弃成功提示参数（#631 6/9）", () => {
+  // 参数只当开关用（严格等于 "1" 才亮提示），值不回显、不落库，别的值
+  // 一律视同没有——含空串与超长串。
+  it.each([
+    ["?abandoned=1", "1", true],
+    ["缺参数", undefined, false],
+    ["?abandoned=0", "0", false],
+    ["?abandoned=（空串）", "", false],
+    ["?abandoned=true", "true", false],
+    ["?abandoned=（超长串）", "x".repeat(300), false],
+  ] as const)("%s：loader 下发 abandoned=%s", async (_label, value, expected) => {
+    const { loader, commitLogin } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const query =
+      value === undefined ? "" : `?abandoned=${encodeURIComponent(value)}`;
+
+    const result = (await loader(
+      loaderArgs({ Cookie: cookie }, query),
+    )) as { abandoned: boolean };
+
+    expect(result.abandoned).toBe(expected);
   });
 });

@@ -41,6 +41,7 @@ import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
 import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
+import { PostgresTranslationCache } from "./postgres-translation-cache";
 import { PostgresWarrantyClaimStore } from "./postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "./postgres-dispute-store";
 import { PostgresNotifier } from "./postgres-notifier";
@@ -979,6 +980,91 @@ describePg("PostgresChatStore", () => {
     await expect(chat.send(worker, claimed.id, "a\0b")).rejects.toThrow(
       /control/,
     );
+  });
+});
+
+// 译文缓存的 PostgreSQL 适配器（#805）：advisory lock 串行化同键并发，
+// core 层的 translateContent 契约在 app/core/translation.test.ts。
+describePg("PostgresTranslationCache", () => {
+  let pool: Pool;
+  let cache: PostgresTranslationCache;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    cache = new PostgresTranslationCache(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("先后两次 getOrCreate 只调一次 produce，第二次直接命中缓存", async () => {
+    let produceCalls = 0;
+    const first = await cache.getOrCreate("hash-a", "zh-CN", async () => {
+      produceCalls += 1;
+      return "第一次的译文";
+    });
+    const second = await cache.getOrCreate("hash-a", "zh-CN", async () => {
+      produceCalls += 1;
+      return "不该再产生";
+    });
+
+    expect(first).toBe("第一次的译文");
+    expect(second).toBe("第一次的译文");
+    expect(produceCalls).toBe(1);
+  });
+
+  it("并发两次 getOrCreate（Promise.all，produce 有延迟）也只调一次 produce", async () => {
+    let produceCalls = 0;
+    const produce = async (): Promise<string> => {
+      produceCalls += 1;
+      // 留出第二个事务跑到「查缓存」之前的时间窗口。
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return "并发译文";
+    };
+
+    const results = await Promise.all([
+      cache.getOrCreate("hash-b", "en", produce),
+      cache.getOrCreate("hash-b", "en", produce),
+    ]);
+
+    expect(results).toEqual(["并发译文", "并发译文"]);
+    expect(produceCalls).toBe(1);
+    const { rows } = await pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM content_translations",
+    );
+    expect(rows[0].count).toBe("1");
+  });
+
+  it("sourceHash 或 targetLang 不同则互不命中", async () => {
+    const first = await cache.getOrCreate("hash-c", "en", async () => "c→en");
+    const otherLang = await cache.getOrCreate("hash-c", "zh-CN", async () => "c→zh");
+    const otherHash = await cache.getOrCreate("hash-d", "en", async () => "d→en");
+
+    expect(first).toBe("c→en");
+    expect(otherLang).toBe("c→zh");
+    expect(otherHash).toBe("d→en");
+  });
+
+  it("produce 抛错时原样抛出且不写缓存：表里没有行，下次重试", async () => {
+    await expect(
+      cache.getOrCreate("hash-e", "en", async () => {
+        throw new Error("翻译服务失败");
+      }),
+    ).rejects.toThrow("翻译服务失败");
+
+    const { rows } = await pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM content_translations",
+    );
+    expect(rows[0].count).toBe("0");
+
+    const retried = await cache.getOrCreate("hash-e", "en", async () => "重试译文");
+    expect(retried).toBe("重试译文");
   });
 });
 

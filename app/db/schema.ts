@@ -856,3 +856,20 @@ export const requesterWorkerMarks = pgTable(
     ),
   ],
 );
+
+/**
+ * 内容译文缓存（#805）：同一段原文（source_hash 由归一化后的原文语言
+ * 加正文求 sha256，见 app/core/translation.ts 的 sourceHashOf）对同一
+ * 目标语言只翻译一次，(source_hash, target_lang) 至多一条。译文是
+ * 翻译服务的产出，可以随时重算，不需要外键回原文所在的表。
+ */
+export const contentTranslations = pgTable(
+  "content_translations",
+  {
+    sourceHash: text("source_hash").notNull(),
+    targetLang: text("target_lang").notNull(),
+    translated: text("translated").notNull(),
+    createdAt: at("created_at"),
+  },
+  (table) => [primaryKey({ columns: [table.sourceHash, table.targetLang] })],
+);

@@ -133,6 +133,20 @@ export default {
     "The note contains characters that can't be saved.",
   "worker.assignment.variation.error.note.tooLong":
     "The note must be 1000 characters or fewer.",
+  // Worker 放弃这单（#631 Abandonment 6/9）：确认对话框按时间分档的
+  // Reliability 扣减文案（afterStart 档要写明 Job 会过期）。
+  "worker.assignment.abandon.submit": "Abandon this assignment",
+  "worker.assignment.abandon.confirmTitle": "Abandon this assignment?",
+  "worker.assignment.abandon.confirm": "Abandon this assignment",
+  "worker.assignment.abandon.cancel": "Cancel",
+  "worker.assignment.abandon.severity.light":
+    "Abandoning now will take a light deduction from your Reliability score.",
+  "worker.assignment.abandon.severity.heavy":
+    "Abandoning now will take a heavy deduction from your Reliability score.",
+  "worker.assignment.abandon.severityChanged":
+    "The consequences of abandoning have changed since you opened this page. Please review and confirm again.",
+  "worker.assignment.abandon.severity.afterStart":
+    "Abandoning now will take the heaviest deduction from your Reliability score, and this job will expire.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",
@@ -140,6 +154,8 @@ export default {
   "worker.assignments.completed": "Completed",
   "worker.assignments.empty.inProgress": "No assignments in progress yet",
   "worker.assignments.empty.completed": "No completed assignments yet",
+  // 我的工单：放弃成功后（?abandoned=1）的成功提示（#631 6/9）
+  "worker.assignments.abandoned": "Assignment abandoned.",
   // 我的工单：未结 Recovery 余额提示（#334，金额由 Money 渲染）
   "worker.assignments.recovery.title": "Outstanding Recovery balance",
   "worker.assignments.recovery.body":
