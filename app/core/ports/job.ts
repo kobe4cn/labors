@@ -127,6 +127,22 @@ export interface JobPayment {
   createdAt: Date;
 }
 
+/**
+ * setJobPaymentIntent 拒绝写入时抛（#519，真实收款 5a/11）：该 Job 的
+ * 付款记录已持有不同的 Payment Intent id，或传入的 intent 已被另一张
+ * Job 的付款记录占用。同一个值重复写入是幂等的，不抛。内存版与 PG
+ * 版共用（PG 侧对应唯一约束 job_payments_payment_intent_id_unique，
+ * 以及条件更新没够着已存在的不同 intent），调用方用 instanceof 判断。
+ */
+export class PaymentIntentConflictError extends Error {
+  constructor(readonly jobId: string, readonly paymentIntentId: string) {
+    super(
+      `setJobPaymentIntent: ${paymentIntentId} conflicts with job ${jobId}`,
+    );
+    this.name = "PaymentIntentConflictError";
+  }
+}
+
 /** Job 的持久化（#466 从 Repository 拆出）。 */
 export interface JobRepository {
   /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
@@ -159,7 +175,12 @@ export interface JobRepository {
     job: NewJob,
     payment: { price: Cents; fee: Cents },
   ): Promise<Job>;
-  /** 补写付款记录的 Payment Intent id；jobId 没有付款记录时不写。 */
+  /**
+   * 补写付款记录的 Payment Intent id：只在记录的 intent 还是空、或与
+   * 传入值相同时写入（同值幂等）。已有不同的 intent、或这个 intent 已
+   * 被另一张 Job 的付款记录占用时抛 PaymentIntentConflictError，不写
+   * 任何数据。jobId 没有付款记录时不写、不抛。
+   */
   setJobPaymentIntent(jobId: string, paymentIntentId: string): Promise<void>;
   /** 付款记录；该 Job 没落过库（或没走待付款流程）时返回 undefined。 */
   getJobPayment(jobId: string): Promise<JobPayment | undefined>;

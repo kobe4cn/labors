@@ -2,7 +2,10 @@
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { Cents } from "../../money";
-import { CategoryNotFoundError } from "../../ports";
+import {
+  CategoryNotFoundError,
+  PaymentIntentConflictError,
+} from "../../ports";
 import type {
   CategorySnapshot,
   Job,
@@ -109,6 +112,20 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
   async setJobPaymentIntent(jobId: string, paymentIntentId: string): Promise<void> {
     const payment = this.jobPayments.get(jobId);
     if (payment === undefined) return;
+    // 检查与写入之间不能 await（同 settleJobPayment）：并发补写时
+    // 只有一次能成。两处拒绝：本单已持有不同的 intent；intent 已被
+    // 别的单占用。同一个值重复写入是幂等的。
+    if (
+      payment.paymentIntentId !== undefined &&
+      payment.paymentIntentId !== paymentIntentId
+    ) {
+      throw new PaymentIntentConflictError(jobId, paymentIntentId);
+    }
+    for (const other of this.jobPayments.values()) {
+      if (other.jobId !== jobId && other.paymentIntentId === paymentIntentId) {
+        throw new PaymentIntentConflictError(jobId, paymentIntentId);
+      }
+    }
     this.jobPayments.set(jobId, copyJobPayment({ ...payment, paymentIntentId }));
   }
 
