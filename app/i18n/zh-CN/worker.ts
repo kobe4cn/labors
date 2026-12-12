@@ -105,8 +105,6 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.rejected.title": "Variation 已被拒绝",
   "worker.assignment.variation.rejected.timeoutHint":
     "Requester 未在 2 小时内回应，这条 Variation 超时视为拒绝。",
-  "worker.assignment.variation.rejected.refreshHint":
-    "稍后刷新本页即可继续提交完工凭证。",
   "worker.assignment.variation.withdraw.submit": "免责退出",
   "worker.assignment.variation.withdraw.callOutFee":
     "本次退出可得的 Call-out Fee：",
