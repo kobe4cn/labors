@@ -16,7 +16,7 @@ import type { LocalizedText, TimeWindow } from "./common";
  * Assignment 转 withdrawn + abandonedAt，重新开放的 Job 从公开阶段
  * 开始、别的 Worker 可再 Grab）；
  * grabbed → expired（Time Window 开始后 Worker Abandonment，#631：
- * Job 过期并退 Job 价格，Service Fee 不退）。
+ * Job 过期并退 Secured Amount 净额，Service Fee 不退）。
  * pendingPayment（#580，Job 已落库、在等支付结果）与 paymentFailed（#580，
  * 支付失败、Job 不发布）都在 open 之前，转移方法由后续子票另加。
  * 履约推进看 Assignment。

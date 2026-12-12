@@ -3069,6 +3069,59 @@ describe("Abandonment（#631）", () => {
       marketplace.abandon("w1", "no-such-assignment"),
     ).rejects.toThrow(/not found/);
   });
+
+  it("批准过 Variation 后、开始后放弃：按 SECURED 净额退（含已批准的追加 12_500），不是 job.price，FEE 不动", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    const feeBefore = balances(await marketplace.getLedger()).get("FEE");
+    clock.advance(24 * 3600_000);
+
+    await marketplace.abandon("w1", assignment.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount (Abandonment)"),
+    ).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 12_500,
+        jobId: job.id,
+      }),
+    ]);
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+    // 追加金额的 Service Fee 同样不退（ADR 0004）
+    expect(balances(entries).get("FEE")).toBe(feeBefore);
+  });
+
+  it("并发两次放弃（开始后）：一个成功、一个被拒，只退一笔", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.advance(24 * 3600_000);
+
+    const results = await Promise.allSettled([
+      marketplace.abandon("w1", assignment.id),
+      marketplace.abandon("w1", assignment.id),
+    ]);
+
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const refunds = (await marketplace.getLedger()).filter(
+      (e) => e.memo === "Refund Secured Amount (Abandonment)",
+    );
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]?.amount).toBe(10_000);
+  });
 });
 
 /**
