@@ -475,6 +475,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/requester/jobs",
       "/requester/jobs/new",
       `/requester/jobs/${job.id}`,
+      // Requester 的通知列表页（#654）。
+      "/requester/notifications",
       "/operator",
       "/operator/categories",
       "/operator/categories/x",
@@ -490,6 +492,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/assignments/x",
       "/worker/me",
       "/worker/credentials",
+      // Worker 的通知列表页（#654）。
+      "/worker/notifications",
       // Assignment 聊天页（#105）。
       "/assignments/x/chat",
       "/no-such-page",

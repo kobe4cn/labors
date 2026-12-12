@@ -659,6 +659,37 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
+  // 站内通知 4b（#654，票面 Browser check）：上面 UI 抢单后 requester 收到
+  // jobGrabbed 站内通知。通知页只列本人的条目、页头有未读数；点一条先
+  // 标记已读再按跳转表跳到 /requester/jobs/:jobId。夹具的 marketplace 用
+  // FakeNotifier 不落库，只有 UI 抢单走服务端 PostgresNotifier，所以这一步
+  // 必须排在 UI 抢单之后（此前 requester 没有别的通知，未读恰好是 1）。
+  test("requester-1 通知页：jobGrabbed 未读，点它标记已读并跳 Job 详情（#654）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/notifications");
+
+    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案只含 Job 编号
+    //（#27：不含电话、地址）。
+    await expect(page.getByText("Unread: 1")).toBeVisible();
+    const unread = page.locator("[data-unread]");
+    await expect(unread).toHaveCount(1);
+    await expect(unread).toContainText(
+      `Your job ${jobId} has been grabbed.`,
+    );
+
+    // 点通知：action 标记已读后 302 到 Job 详情。
+    await unread.click();
+    await expect(page).toHaveURL(`/requester/jobs/${jobId}`);
+
+    // 回通知页：未读清零，条目还在但已是已读样式（无 data-unread）。
+    await page.goto("/requester/notifications");
+    await expect(page.getByText("Unread: 0")).toBeVisible();
+    await expect(page.locator("[data-unread]")).toHaveCount(0);
+    await expect(
+      page.getByText(`Your job ${jobId} has been grabbed.`),
+    ).toBeVisible();
+  });
+
   // #578：本单 Worker 重开自己抢到的 Job 详情，底部是去 Assignment 详情
   // 的入口，不是「已被抢走」；别的 Worker 仍是禁用的「已被抢走」（下面
   // worker-2 的用例继续验证）。

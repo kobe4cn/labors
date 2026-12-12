@@ -20,6 +20,8 @@ export default [
     route("requester/jobs", "routes/requester.jobs.tsx"),
     route("requester/jobs/new", "routes/requester.jobs.new.tsx"),
     route("requester/jobs/:jobId", "routes/requester.jobs.$jobId.tsx"),
+    // Requester 的通知列表页（#654，站内通知 4b）。
+    route("requester/notifications", "routes/requester.notifications.tsx"),
   ]),
   // /operator 本身 302 到 /operator/categories：与 /requester 同理登记在
   // 布局之外，避免布局 loader（权限门禁）与页面 loader 的 redirect / 403
@@ -63,6 +65,8 @@ export default [
     // Worker 的 Credential 页（#620）：列表、到期提醒与提交申请；
     // 导航入口由 #502 接上。
     route("worker/credentials", "routes/worker.credentials.tsx"),
+    // Worker 的通知列表页（#654，站内通知 4b）。
+    route("worker/notifications", "routes/worker.notifications.tsx"),
   ]),
   // Assignment 的聊天页（#105）：三个角色都能进（当事人收发、Operator 只
   // 读），门禁在页面自己的 loader（canViewAssignment），所以登记在三个
