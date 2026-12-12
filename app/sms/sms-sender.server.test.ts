@@ -2,14 +2,13 @@
 // （AWS 适配器）、要么全不配（开发退回 ConsoleSmsSender、生产抛错），
 // 只配一部分直接报错且只报缺的变量名。stubEnv 写法同
 // app/photos/photo-store.server.test.ts，生产模拟同
-// app/auth/otp.server.test.ts。
+// app/sms/console-sms-sender.test.ts。
 import {
   PinpointSMSVoiceV2Client,
   type SendTextMessageCommand,
 } from "@aws-sdk/client-pinpoint-sms-voice-v2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { maskPhone } from "~/auth/otp";
 import { emptyAndLong } from "~/test/malicious-inputs";
 import { AwsSmsSender } from "./aws-sms-sender";
 import { ConsoleSmsSender } from "./console-sms-sender";
@@ -212,38 +211,5 @@ describe("getServerSmsSender", () => {
       accessKeyId: "test-key",
       secretAccessKey: "test-secret",
     });
-  });
-});
-
-describe("ConsoleSmsSender（app/sms 下的新副本）", () => {
-  it("开发环境打印到日志：前缀 [sms]、手机号只露后 3 位", async () => {
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const phone = "+64211234567";
-
-    await new ConsoleSmsSender().sendSms(
-      phone,
-      "Your Labors verification code is 123456",
-    );
-
-    expect(log).toHaveBeenCalledOnce();
-    const line = log.mock.calls[0]!.join(" ");
-    expect(line).toContain("[sms]");
-    expect(line).toContain(maskPhone(phone));
-    expect(line).toContain("123456");
-    // 完整手机号不能出现在日志里。
-    expect(line).not.toContain(phone);
-  });
-
-  it("生产环境抛错，且不输出任何内容", async () => {
-    vi.stubEnv("NODE_ENV", "production");
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-
-    await expect(
-      new ConsoleSmsSender().sendSms(
-        "+64211234567",
-        "Your Labors verification code is 654321",
-      ),
-    ).rejects.toThrow("短信服务商尚未接入");
-    expect(log).not.toHaveBeenCalled();
   });
 });

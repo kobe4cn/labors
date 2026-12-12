@@ -19,7 +19,8 @@
 //   raiseDispute（#657 起可附说明与 0–5 张照片，带 input 时需接
 //   disputes，不带 input 的旧调用照旧不写记录）/ proposeVariation
 //   （#399，checkedIn 的自己单上提出 Variation）/ withdrawAfterRejectedVariation（#403 拆 1/2，最后一条
-//   Variation 被拒后免责退出）/ rateRequester（#587，给自己已可评
+//   Variation 被拒后免责退出）/ abandonAssignment（#631 拆 2/4，Worker
+//   Abandonment 的命令层接入）/ rateRequester（#587，给自己已可评
 //   Assignment 的 Requester 打 1–5 分）/ myRating（#589，读自己这张单
 //   已打的分，只返回数字不带 Rating 对象）/ acceptWarrantyClaim /
 //   refuseWarrantyClaim /
@@ -256,6 +257,14 @@ export interface Commands {
    * 由 Core 抛普通 Error（Assignment 级权限，不是 403）。
    */
   withdrawAfterRejectedVariation(assignmentId: string): Promise<Assignment>;
+  /**
+   * Worker Abandonment 的命令层（#631 拆 2/4）：本单 Worker 在
+   * grabbed / checkedIn 状态下放弃履约（开始前 Job 回 open、开始后
+   * expired 并退 SECURED 净额，规则全在 Core abandon）。不存在或别的
+   * Worker 的单 → 404（写法同 rateRequester）；本人单但状态不可放弃
+   * 或已放弃过 → 409；其余异常（数据库错误等）原样抛出。
+   */
+  abandonAssignment(assignmentId: string): Promise<Assignment>;
   /**
    * Worker 给自己 Assignment 的 Requester 评分（#587，1–5 整数、一次
    * 不可改；可评状态是 accepted 或 Dispute 已结案）。不是本单 Worker
@@ -810,6 +819,35 @@ export function commandsFor(
       // 别的 Worker / 前提不满足由 Core 抛普通 Error（Assignment 级
       // 权限，先例见文件头「core 抛的错原样抛出」），不在这层转 403。
       return marketplace.withdrawAfterRejectedVariation(user.id, assignmentId);
+    },
+    async abandonAssignment(assignmentId) {
+      denyIfNot("worker");
+      // 归属门写法同 rateRequester：别人的单与不存在的 id 同 404，
+      // 不泄露这张 Assignment 是否存在（含别的 Worker 探测）。
+      const assignment = await marketplace.getAssignment(assignmentId);
+      if (assignment === undefined || assignment.workerId !== user.id) {
+        throw data(null, { status: 404 });
+      }
+      // 本文件「core 抛的错原样抛出」在此是例外：core abandon 的报错
+      // 文案带 Assignment 的状态名（#773 审查后续），不能原样交给
+      // 客户端。归属已在上面核实，业务拒绝只剩「状态不可放弃 / 已
+      // 放弃过」（含并发下先被取消、先验收：重读即知）这一种，吞成
+      // 空 409（路由层按状态码分支）；重读后仍属本人且可放弃说明是
+      // 别的异常（数据库错误等），照旧原样冒出。
+      try {
+        return await marketplace.abandon(user.id, assignmentId);
+      } catch (error) {
+        const current = await marketplace.getAssignment(assignmentId);
+        if (
+          current !== undefined &&
+          current.workerId === user.id &&
+          (current.abandonedAt !== undefined ||
+            (current.status !== "grabbed" && current.status !== "checkedIn"))
+        ) {
+          throw data(null, { status: 409 });
+        }
+        throw error;
+      }
     },
     async rateRequester(assignmentId, score) {
       denyIfNot("worker");

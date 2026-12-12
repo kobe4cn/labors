@@ -7,6 +7,7 @@
 // #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SMS_ENV_VARS } from "../sms/sms-sender.server";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import type { SmsNotifierDeps } from "./sms-notifier";
@@ -16,6 +17,8 @@ const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   production: false,
   poolCalls: 0,
+  repoCalls: 0,
+  marketplaceSms: [] as unknown[],
   stores: [] as WarrantyClaimStore[],
   notifiers: [] as FakeNotifier[],
   smsNotifierDeps: [] as SmsNotifierDeps[],
@@ -25,7 +28,12 @@ const state = vi.hoisted(() => ({
 vi.mock("../db/repository.server", async () => {
   const { InMemoryRepository } = await import("./fakes");
   return {
-    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    // repoCalls 计数：真实现第一次调用就建连接池，「缺短信配置时不建池」
+    // 要靠它断言（getServerPool 的计数覆盖不到 getServerRepository）。
+    getServerRepository: () => {
+      state.repoCalls += 1;
+      return (state.repo ??= new InMemoryRepository());
+    },
     // 计数用于断言懒加载：import 模块不能建池（构建期静态执行的约束）。
     getServerPool: () => {
       state.poolCalls += 1;
@@ -116,6 +124,19 @@ vi.mock("../env.server", async () => ({
 // 接线（非生产包、生产不包）；#694 起 publishJob 落 pendingPayment，
 // 真包装的 confirmJobPayment 才把 Job 转 open；withInstantPayment 自身
 // 的行为在 app/core/fakes/instant-payment.test.ts。
+// 记下 createMarketplace 收到的 sms：Requester 侧提醒短信（验收提醒、
+// 过期提醒）走这一路，与 SmsNotifier 的 sms 必须是同一个出口（#796 审查）。
+vi.mock("./marketplace", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./marketplace")>();
+  return {
+    ...actual,
+    createMarketplace: (deps: Parameters<typeof actual.createMarketplace>[0]) => {
+      state.marketplaceSms.push(deps.sms);
+      return actual.createMarketplace(deps);
+    },
+  };
+});
+
 vi.mock("./fakes/instant-payment", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("./fakes/instant-payment")>();
@@ -131,12 +152,36 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.production = false;
   state.poolCalls = 0;
+  state.repoCalls = 0;
+  state.marketplaceSms = [];
   state.stores = [];
   state.notifiers = [];
   state.smsNotifierDeps = [];
   state.instantWraps = [];
+  stubEmptySmsEnv();
   vi.resetModules();
 });
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+// #796：组装经 getServerSmsSender 读 AWS_SMS_*。4 个变量都要 stub 成非
+// undefined——留 undefined 的话它会从宿主机 .env 读进值（设成 ""，空串按
+// 「没配」处理，开发环境回退 ConsoleSmsSender）。生产环境的组装用例再
+// 覆盖成假值，否则缺配置直接抛错。
+function stubEmptySmsEnv(): void {
+  for (const name of SMS_ENV_VARS) {
+    vi.stubEnv(name, "");
+  }
+}
+
+function stubFakeSmsEnv(): void {
+  vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
+  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
+  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "test-pool");
+}
 
 describe("getServerMarketplace", () => {
   it("非生产环境：能组装并跑通 publishJob（含 Service Fee 记账）", async () => {
@@ -181,6 +226,7 @@ describe("getServerMarketplace", () => {
     vi.resetModules();
     state.instantWraps = [];
     state.production = true;
+    stubFakeSmsEnv();
     const prod = await import("./marketplace.server");
     const prodMarketplace = prod.getServerMarketplace();
     expect(state.instantWraps).toHaveLength(0);
@@ -189,6 +235,7 @@ describe("getServerMarketplace", () => {
 
   it("生产环境：组装成功，grab 等不动钱的命令照常可用（#49 人的决定 A1）", async () => {
     state.production = true;
+    stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -216,6 +263,7 @@ describe("getServerMarketplace", () => {
 
   it("生产环境：charge / payout 抛「支付网关尚未接入」，且不写库", async () => {
     state.production = true;
+    stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -261,6 +309,34 @@ describe("getServerMarketplace", () => {
     await expect(marketplace.runPayout("operator-1")).rejects.toThrow(
       /支付网关尚未接入/,
     );
+  });
+
+  it("生产缺 AWS 短信配置：getServerMarketplace 第一次组装就抛错，信息含 4 个变量名与「生产」，且不缓存、不建池", async () => {
+    state.production = true;
+    // beforeEach 已把 4 个变量 stub 成空串：生产全不配的场景。
+    const { getServerMarketplace } = await import("./marketplace.server");
+
+    let caught: unknown;
+    try {
+      getServerMarketplace();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    for (const name of SMS_ENV_VARS) {
+      expect(message).toContain(name);
+    }
+    expect(message).toContain("生产");
+    // 错误信息只列变量名，不带任何变量的值（凭据不进日志）。
+    expect(message).not.toContain("test-secret");
+    expect(message).not.toContain("ap-southeast-2");
+    // sms 在建池之前先取：报错时不能已经建了数据库连接池；抛错不缓存
+    // 单例，再调还是抛。
+    expect(state.poolCalls).toBe(0);
+    expect(state.repoCalls).toBe(0);
+    expect(() => getServerMarketplace()).toThrow(/AWS_SMS/);
   });
 });
 
@@ -445,7 +521,7 @@ describe("通知的服务端组装（#538）", () => {
     const { getServerMarketplace, getServerNotifier } = await import(
       "./marketplace.server"
     );
-    const { ConsoleSmsSender } = await import("../auth/otp.server");
+    const { getServerSmsSender } = await import("../sms/sms-sender.server");
     getServerMarketplace();
 
     expect(state.smsNotifierDeps).toHaveLength(1);
@@ -457,7 +533,11 @@ describe("通知的服务端组装（#538）", () => {
     // 通知页直接用 getServerNotifier，见 #647 指引）。
     expect(deps.inner).toBe(getServerNotifier());
     expect(deps.users).toBe(state.repo);
-    expect(deps.sms).toBeInstanceOf(ConsoleSmsSender);
+    // #796：短信出口来自 getServerSmsSender（同一个实例，一条短信出口）。
+    expect(deps.sms).toBe(getServerSmsSender());
+    // createMarketplace 的 sms（Requester 侧提醒短信）也是同一个出口。
+    expect(state.marketplaceSms).toHaveLength(1);
+    expect(state.marketplaceSms[0]).toBe(getServerSmsSender());
   });
 });
 

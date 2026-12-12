@@ -1,6 +1,6 @@
 // e2e 登录辅助（#194，方式见 #190 的 sandcastle:decided 评论）：生产构建下
-// isProduction() 构建时固定为 true，点 UI 的「Send code」会走
-// ConsoleSmsSender 直接抛错，日志里也不会有验证码。所以发码由测试进程
+// isProduction() 构建时固定为 true，点 UI 的「Send code」会走 AWS 短信
+// （#796；e2e 配的是假凭据，会被 AWS 拒绝），日志里也不会有验证码。所以发码由测试进程
 // 直调 createOtpService（fake 短信、同一个库、同一个 SESSION_SECRET 派生
 // 的 HMAC 密钥，哈希与服务端一致），浏览器只提交 intent=verify 的原生
 // 表单——走的仍是真实的 /login action、真实 verifyCode 和会话 cookie。

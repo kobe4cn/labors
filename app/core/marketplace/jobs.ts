@@ -664,8 +664,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (job.status === "grabbed") {
         // Grab 后取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
         //（区别于 #629 的放弃回 open），Job 转 cancelled。getAssignmentForJob
-        // 是 AssignmentCommands 的方法、这里调不到，而且它的 find 可能命中
-        // 已放弃的那条，所以自己从 listAssignments 里过滤。
+        // 是 AssignmentCommands 的方法、这里调不到，所以按同一口径（跳过
+        // abandonedAt 有值的旧记录）自己从 listAssignments 里过滤。
         const active = (await repo.listAssignments()).find(
           (candidate) =>
             candidate.jobId === job.id && candidate.abandonedAt === undefined,

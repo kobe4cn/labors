@@ -2,7 +2,8 @@
 // 依赖全部来自注入的 ports（ADR 0005）：时钟读系统时间、Repository 与照片
 // 存储用各自的服务端单例、通知走 PostgreSQL 持久化（#538）、#647 起
 // marketplace 的通知渠道包一层短信组合（站内照常 + newJobAvailable 发
-// 短信）、短信用 fake（真实渠道未接），Service Fee 按 Job 的 Category
+// 短信）、短信统一走 getServerSmsSender（#668：生产 AWS、开发打印到
+// 日志、缺配置组装即报错），Service Fee 按 Job 的 Category
 // 快照费率算。
 // #356：Warranty Claim 的 Postgres store 与 5 个工作日超时规则也在这里
 // 接线；#423：Dispute 的 Postgres store 与 Disputes 门面同样在这里接线
@@ -11,13 +12,13 @@
 // 顶层不建实例：路由模块在 `npm run build` 时会被静态执行（collect
 // exports），顶层组装会在构建期就建出数据库连接等副作用（写法同
 // app/db/repository.server.ts）——store、claims 两个单例都必须懒加载。
-import { ConsoleSmsSender } from "../auth/otp.server";
 import { PostgresWarrantyClaimStore } from "../db/postgres-warranty-claim-store";
 import { PostgresDisputeStore } from "../db/postgres-dispute-store";
 import { PostgresNotifier } from "../db/postgres-notifier";
 import { getServerPool, getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
+import { getServerSmsSender } from "../sms/sms-sender.server";
 import type { Notifier, PaymentGateway } from "./ports";
 import { FakePaymentGateway } from "./fakes";
 import { withInstantPayment } from "./fakes/instant-payment";
@@ -99,10 +100,13 @@ export function getServerMarketplace(): Marketplace {
     return singleton;
   }
   // #647：marketplace 的通知渠道在 PostgresNotifier 外包一层短信组合
-  // （站内照常写入，newJobAvailable 再发短信）。ConsoleSmsSender 与下面
-  // 的 sms 共用同一个实例（同一条短信出口）；getServerNotifier 本身不包
-  // ——chat.server 与通知页直接拿的是不带短信的站内渠道。
-  const sms = new ConsoleSmsSender();
+  // （站内照常写入，newJobAvailable 再发短信）。sms 统一来自
+  // getServerSmsSender（#796：生产 AWS、开发打印到日志、缺配置第一次
+  // 组装就报错），SmsNotifier 与下面的 sms 注入同一个实例（同一条短信
+  // 出口）；getServerNotifier 本身不包——chat.server 与通知页直接拿的是
+  // 不带短信的站内渠道。sms 在建池之前先取：生产缺 AWS 短信配置的错误
+  // 不能落到连接池建好之后才报。
+  const sms = getServerSmsSender();
   const assembled = createMarketplace({
     clock: serverClock,
     repo: getServerRepository(),
