@@ -16,8 +16,10 @@ import {
   hasPendingVariation,
   isVariationExpired,
   respondToLatestVariation,
+  variationCapExceeded,
   variationServiceFee,
 } from "../variation";
+import { VariationRejectedError } from "../variation-rejected";
 import type { MarketplaceContext } from "./context";
 import {
   completeAcceptance,
@@ -45,8 +47,8 @@ export interface AcceptanceCommands {
    * 追加的 Service Fee 按发布时快照的同一费率只收比例部分、不收
    * 固定部分（#18 的决定），零费率也照写一笔 0 元的 FEE。追加金额
    * 的累计上限在提出时校验（#642：已批准 + 待批准 + 本笔不超过该
-   * Job 的 Job 价格）；#530 定了批准时还要再校验一次作为防御（已批准
-   * + 本笔不超过 Job 价格），由 #643 落地。越权、状态不对、没有
+   * Job 的 Job 价格），批准时再校验一次作为防御（#643：已批准 +
+   * 本笔不超过 Job 价格）。越权、状态不对、超出累计上限、没有
    * Category 快照的旧 Job（费率无从取）都在扣款之前抛错：不扣款、
    * 不记账。2 小时未回应由 advanceToNow 的 autoRejectVariationDue
    * 视为拒绝（#400 拆 2/2）。
@@ -362,6 +364,16 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       // 比例部分、不收固定部分（#18 的决定），零费率 Category 为 0
       //（也照写一笔 0 元的 FEE，与 changeJobPrice「差额为 0 不写」不同）。
       const amount = current.variations[current.variations.length - 1].amount;
+      // 批准时再校验一次累计上限（#530 的决定，#643）：提出时已校验过
+      //（#642），这里是防御路径，正常流程走不到超限。只能传「除本笔
+      // 以外」的 variations：纯函数会把所有非 rejected 的金额都计入
+      //（pending 也算在内），传全部再加本笔会把本笔算两次。超限在扣款
+      // 之前抛错：不扣款、不记账，Variation 保持原状。
+      if (
+        variationCapExceeded(job.price, current.variations.slice(0, -1), amount)
+      ) {
+        throw new VariationRejectedError("cumulativeCapExceeded");
+      }
       const fee = variationServiceFee(amount, job.category.serviceFeeRate);
       const at = clock.now();
       // 两笔一次原子写入（transitionAssignmentWithEntries 的同一事务）：
