@@ -10,7 +10,9 @@
 // 最后一条 Variation 被拒（含超时视为拒绝）时页面显示被拒提示与「免责
 // 退出」按钮（旁注 Call-out Fee 预算，为 0 时注明不支付；loader 用
 // callOutFeeFor 预算、formatNzd 格式化）；pending 已超时还没被调度推进时
-// 显示超时视为拒绝、隐藏完工表单（此时提交完工走 409），提示稍后刷新。
+// 显示超时视为拒绝，完工凭证表单照常显示、提交能走通（#812：Core 的
+// submitCompletionEvidence 在同一次转移里把它视为拒绝，#811）；并发下
+// 调度先把那条写成 rejected 时提交落 409（decided 选 A，见 #812）。
 // 退出后是 withdrawn 终态：退出按钮与完工凭证表单都不再显示。已上传的照片用
 // PhotoWatermark 展示（Check-in 照片两列合并 beforePhotoRefsOf，#407；
 // showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
@@ -279,14 +281,31 @@ export function meta({ loaderData }: Route.MetaArgs) {
  * 400，所以 catch 后重读 Assignment：状态确实不允许这个操作 → 409 +
  * 字典文案（组件渲染，不匹配、不回显 Core 的英文 message）；状态仍允许
  * （错误另有原因）→ 原样抛出。写法同 worker.jobs.$jobId.tsx 的 grab。
+ *
+ * before 是 action 开头读到的快照（Worker 读完到 Core 写库之间隔着
+ * 上传照片等耗时步骤）：快照里还有 pending、重读时已没有，说明这条
+ * pending 在窗口内被调度进程的 autoRejectVariationDue（或 Requester
+ * 回应）抢先写成终态，Core 的条件更新（precondition 带
+ * variationPending）因此冲突——同样是普通 Error，与「前提不满足」
+ * 无法按错误区分，用快照对比判 409（#812 decided 选 A：409 触发重新
+ * 加载，页面随后显示完工表单，Worker 重提一次即可；不自动重试——
+ * 照片已在 Core 里上传过一次，重试会再传一遍）。
  */
 async function conflictOrRethrow(
   commands: Commands,
   assignmentId: string,
   intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   error: unknown,
+  before?: Assignment,
 ) {
   const latest = await commands.getAssignment(assignmentId);
+  if (
+    before !== undefined &&
+    hasPendingVariation(before) &&
+    (latest === undefined || !hasPendingVariation(latest))
+  ) {
+    return data({ conflict: true }, { status: 409 });
+  }
   if (latest !== undefined && !allowsIntent(intent, latest)) {
     return data({ conflict: true }, { status: 409 });
   }
@@ -302,14 +321,18 @@ function allowsIntent(
     case "checkIn":
       return latest.status === "grabbed";
     case "evidence":
-      // 有待批准的 Variation（含已超时还没被调度推进的——Core 对任何
-      // pending 都拒绝完工提交，普通 Error）时同步收窄，让
-      // conflictOrRethrow 判成 409 而不是冒成 500（#403 拆 2/2：超时
-      // 未推进时页面提示「稍后刷新」，重提也要落冲突提示）。返工
+      // #811 起，超时还没被调度推进的 pending 由 Core 在同一次转移里
+      // 视为拒绝并收下完工凭证，这里同步放行（口径同免责退出 #402
+      // decided 第 1 条）。仍待批准（未超时）的 pending 才收窄成 409
+      //（#18：追加金额没定，完工金额无从算起）。不能只看
+      // latestVariationCountsAsRejected——没有 Variation、或最后一条是
+      // approved 时它返回 false，正常提交会被误判成 409。返工
       // rejected 那条路不受影响。
       return (
         latest.status === "rejected" ||
-        (latest.status === "checkedIn" && !hasPendingVariation(latest))
+        (latest.status === "checkedIn" &&
+          (!hasPendingVariation(latest) ||
+            latestVariationCountsAsRejected(latest, new Date())))
       );
     case "proposeVariation":
       // 不能只看状态：已有待批准的 Variation 时 Core 同样拒绝（#18），
@@ -443,7 +466,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       );
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      // 照片证据被拒先收口成 400，其余照旧按状态判 409 或重抛。
+      // 照片证据被拒先收口成 400，其余照旧按状态判 409 或重抛
+      //（before 传开头的快照：并发推进把 pending 抢先写成终态时
+      // 判 409，不冒 500，见 conflictOrRethrow 的注释）。
       return (
         evidenceRejected(error) ??
         conflictOrRethrow(
@@ -451,6 +476,7 @@ export async function action({ request, params }: Route.ActionArgs) {
           params.assignmentId,
           "evidence",
           error,
+          assignment,
         )
       );
     }
@@ -493,11 +519,14 @@ export async function action({ request, params }: Route.ActionArgs) {
       await commands.withdrawAfterRejectedVariation(params.assignmentId);
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
+      // before 传开头的快照：并发推进把 pending 抢先写成终态时判
+      // 409 而不是冒 500（同 evidence 分支，见 conflictOrRethrow）。
       return conflictOrRethrow(
         commands,
         params.assignmentId,
         "withdraw",
         error,
+        assignment,
       );
     }
   }
@@ -1043,9 +1072,12 @@ export default function WorkerAssignmentPage() {
           </div>
         </Card>
       )}
-      {/* 完工凭证表单（#320）：checkedIn 且没有待批准 Variation（#399：
-          待批准期间不能提交完工，#18），或返工 rejected。 */}
-      {((status === "checkedIn" && pendingVariation === null) ||
+      {/* 完工凭证表单（#320）：checkedIn 且没有待批准（未超时）的
+          Variation（#399：待批准期间不能提交完工，#18），或返工
+          rejected；#812/#811 起，最后一条 pending 已超时还没被调度推进
+          时视为拒绝，表单照常显示（Core 在同一次转移里收下提交）。 */}
+      {((status === "checkedIn" &&
+        (pendingVariation === null || rejectedVariation)) ||
         status === "rejected") && (
         <Card>
           <h3 className="text-base font-semibold">
@@ -1112,23 +1144,18 @@ export default function WorkerAssignmentPage() {
       )}
       {/* 被拒的 Variation（#403 拆 2/2）：被拒提示 + 免责退出按钮（action
           的 withdraw 分支已接好）。pendingVariation 仍非 null 说明是超时
-          视为拒绝（调度还没推进）：补一句说明，完工表单保持隐藏，提示
-          稍后刷新即可继续提交（此时 POST evidence 是 409）。普通表单、
-          不采集定位（退出不涉及照片 / 到场）。 */}
+          视为拒绝（调度还没推进）：补一句说明；完工表单照常显示、提交
+          能走通（#812），不再提示「稍后刷新」。普通表单、不采集定位
+          （退出不涉及照片 / 到场）。 */}
       {rejectedVariation && (
         <Card>
           <h3 className="text-base font-semibold">
             {t(lang, "worker.assignment.variation.rejected.title")}
           </h3>
           {pendingVariation !== null && (
-            <>
-              <p className="mt-2 text-sm text-muted-foreground">
-                {t(lang, "worker.assignment.variation.rejected.timeoutHint")}
-              </p>
-              <p className="mt-2 text-sm text-muted-foreground">
-                {t(lang, "worker.assignment.variation.rejected.refreshHint")}
-              </p>
-            </>
+            <p className="mt-2 text-sm text-muted-foreground">
+              {t(lang, "worker.assignment.variation.rejected.timeoutHint")}
+            </p>
           )}
           <div className="mt-3 flex flex-col items-start gap-2">
             <Form method="post">

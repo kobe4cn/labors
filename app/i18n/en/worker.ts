@@ -112,8 +112,6 @@ export default {
   "worker.assignment.variation.rejected.title": "Variation rejected",
   "worker.assignment.variation.rejected.timeoutHint":
     "The requester didn't respond within 2 hours, so this variation is treated as rejected.",
-  "worker.assignment.variation.rejected.refreshHint":
-    "Refresh this page shortly to submit completion evidence again.",
   "worker.assignment.variation.withdraw.submit": "Withdraw without penalty",
   "worker.assignment.variation.withdraw.callOutFee":
     "Call-out Fee for withdrawing:",
