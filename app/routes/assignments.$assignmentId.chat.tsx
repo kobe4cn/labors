@@ -212,7 +212,14 @@ export default function AssignmentChatPage() {
       )}
       {canSend && (
         <Card>
-          <Form method="post" className="flex flex-col gap-4">
+          {/* key 随消息数变：发送成功 redirect 回本页时组件不重新挂载，非受控
+              textarea 会留着原文、容易重复发送；消息数一变就重挂载清空。
+              400 时消息数不变，输入保留供用户修改。 */}
+          <Form
+            key={messages.length}
+            method="post"
+            className="flex flex-col gap-4"
+          >
             <Field
               label={t(lang, "chat.bodyLabel")}
               error={bodyError}

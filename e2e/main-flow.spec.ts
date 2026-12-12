@@ -704,6 +704,8 @@ test.describe.serial("主链路", () => {
     await expect(sent).toHaveCount(1);
     await expect(sent.locator("p.text-xs")).toContainText("Worker");
     await expect(page.getByText("No messages yet")).toHaveCount(0);
+    // 发送成功后输入框清空，避免重复发送。
+    await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
   });
 
   test("requester-1 打开同一聊天页：看到 worker 的消息并回复（#105）", async () => {
@@ -722,6 +724,7 @@ test.describe.serial("主链路", () => {
     await expect(reply).toHaveCount(1);
     await expect(reply.locator("p.text-xs")).toContainText("Requester");
     await expect(page.getByText("Hello from worker")).toBeVisible();
+    await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
   });
 
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
