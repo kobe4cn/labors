@@ -94,10 +94,12 @@ describe("迁移白名单只放行 0031 的那一句 DROP INDEX（#653，PR #780
     }
   });
 
-  it("换一个索引名、加 IF EXISTS 或 CASCADE 都失败", () => {
+  it("换一个索引名、改大小写、加 IF EXISTS 或 CASCADE 都失败", () => {
     for (const sql of [
       whitelistedSql.replace('"notifications_user_id_idx"', '"jobs_pkey"'),
       whitelistedSql.replace("DROP INDEX", "DROP INDEX IF EXISTS"),
+      // 大小写不同也不放行：白名单整句精确相等
+      whitelistedSql.replace("DROP INDEX", "drop index"),
       whitelistedSql.replace('"notifications_user_id_idx";', '"notifications_user_id_idx" CASCADE;'),
     ]) {
       expect(forbiddenIn("0031_anything.sql", sql).length).toBeGreaterThan(0);

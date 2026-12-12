@@ -7,6 +7,7 @@ import type {
   SmsSender,
   Translator,
 } from "../ports";
+import { assertNotificationPageLimit } from "../ports";
 
 function copyNotification(notification: Notification): Notification {
   return {
@@ -47,6 +48,7 @@ export class FakeNotifier implements Notifier {
     userId: string,
     page: { limit: number; before?: string },
   ): Promise<Notification[]> {
+    assertNotificationPageLimit(page.limit);
     // 新的在前：倒着取插入顺序，同一毫秒内的先后也稳定
     const own = this.items.filter((n) => n.userId === userId).reverse();
     if (page.before !== undefined) {

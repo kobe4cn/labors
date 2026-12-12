@@ -196,6 +196,11 @@ describe("SmsNotifier（#647）", () => {
     expect((await h.notifier.listFor("u1", { limit: 1 })).map((n) => n.event)).toEqual([
       { kind: "jobGrabbed", jobId: "job-2" },
     ]);
+    // before 也原样转发：从最新一条往后翻，只剩更早的那条
+    const latest = (await h.notifier.listFor("u1", { limit: 1 }))[0];
+    expect(
+      (await h.notifier.listFor("u1", { limit: 50, before: latest.id })).map((n) => n.event),
+    ).toEqual([{ kind: "newJobAvailable", jobId: "job-1" }]);
     expect(await h.notifier.unreadCount("u1")).toBe(2);
 
     const newer = (await h.notifier.listFor("u1", { limit: 1 }))[0];

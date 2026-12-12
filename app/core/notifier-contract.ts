@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Notifier } from "./ports";
+import { MAX_NOTIFICATION_PAGE_LIMIT } from "./ports";
 
 /**
  * Notifier 契约用例（#536）：同一套用例分别跑 FakeNotifier
@@ -138,6 +139,16 @@ export function notifierContract(
       ]);
       // before 是最旧的那条：没有更早的，返回空
       expect(await notifier.listFor("u1", { limit: 50, before: list[3].id })).toEqual([]);
+    });
+
+    it("listFor 的 limit 不是 1 到上限的整数时抛 RangeError，两个实现一致（#780 审查）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      for (const limit of [0, -1, 2.5, Number.NaN, MAX_NOTIFICATION_PAGE_LIMIT + 1]) {
+        await expect(notifier.listFor("u1", { limit })).rejects.toBeInstanceOf(RangeError);
+      }
+      expect(
+        await notifier.listFor("u1", { limit: MAX_NOTIFICATION_PAGE_LIMIT }),
+      ).toHaveLength(1);
     });
 
     it("listFor 的 before 是别人的或不存在的通知 id：返回空数组，不把别人的通知漏出来（#653）", async () => {

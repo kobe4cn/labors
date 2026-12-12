@@ -3,6 +3,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
 import type { Notification, NotificationEvent, Notifier } from "../core/ports";
+import { assertNotificationPageLimit } from "../core/ports";
 import * as schema from "./schema";
 
 /**
@@ -118,6 +119,7 @@ export class PostgresNotifier implements Notifier {
     userId: string,
     page: { limit: number; before?: string },
   ): Promise<Notification[]> {
+    assertNotificationPageLimit(page.limit);
     // before 的 seq 要从本人的通知里找（user_id = $userId）：别人的 id
     // 或不存在时子查询为 NULL，比较结果为 NULL，一行都不会返回——不能
     // 退化成「忽略 before 返回首页」，否则别人的通知会被当游标用。

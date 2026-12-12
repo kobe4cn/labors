@@ -25,6 +25,26 @@ export interface Notification {
   readAt: Date | null;
 }
 
+/** listFor 每页条数上限（#780 审查：通知页会从 URL 读 limit，必须有上限）。 */
+export const MAX_NOTIFICATION_PAGE_LIMIT = 100;
+
+/**
+ * 校验 listFor 的 page.limit：必须是 1 到 MAX_NOTIFICATION_PAGE_LIMIT 的整数，
+ * 否则抛 RangeError。Fake 与 PostgreSQL 两个实现开头都调用它，保证边界上
+ * 行为一致（之前负数、小数、NaN 在两边结果不同）。
+ */
+export function assertNotificationPageLimit(limit: number): void {
+  if (
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_NOTIFICATION_PAGE_LIMIT
+  ) {
+    throw new RangeError(
+      `listFor 的 limit 必须是 1 到 ${MAX_NOTIFICATION_PAGE_LIMIT} 的整数`,
+    );
+  }
+}
+
 /** 通知渠道（站内信 / 邮件 / 推送的具体实现在外围）。 */
 export interface Notifier {
   /** 发一条结构化通知事件。 */
@@ -33,8 +53,9 @@ export interface Notifier {
    * 该用户的通知，新的在前。page.limit 是本页条数上限；page.before
    * 是不透明游标（一条通知的 id），只返回比它严格更早的。before 不
    * 属于这个用户（别人的通知 id）或不存在时返回 []，不会把别人的
-   * 通知漏出来。PostgreSQL 版会跳过坏行（记日志），返回条数可能
-   * 少于 limit。
+   * 通知漏出来。limit 必须是 1 到 MAX_NOTIFICATION_PAGE_LIMIT 的整数，
+   * 否则抛 RangeError。PostgreSQL 版会跳过坏行（记日志），返回条数可能
+   * 少于 limit，所以「少于 limit」不代表没有更早的通知（见 #539）。
    */
   listFor(
     userId: string,
