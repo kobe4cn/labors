@@ -38,7 +38,11 @@ export function DataTable<T>({
               <th
                 key={column.key}
                 // sticky 放在 th 上：Chrome 不支持 thead/tr 的 position: sticky。
-                className={`sticky top-0 bg-muted px-3 py-2 text-left font-semibold ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
+                // max-lg:whitespace-nowrap：窄屏（#697 的 390，#813 收起
+                // 侧栏的 <1024 区间）表头不折成一字一行，溢出交给外层
+                // overflow-auto 容器横滚（#814）；宽屏保持可折行——无条件
+                // nowrap 会让表比宽屏容器还宽（tiers 在 1280 溢出 55px）。
+                className={`sticky top-0 bg-muted px-3 py-2 text-left font-semibold max-lg:whitespace-nowrap ${CELL_ALIGN_CLASS[column.align ?? "left"]}`}
               >
                 {column.header}
               </th>

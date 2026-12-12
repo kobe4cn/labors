@@ -12,7 +12,7 @@
 // Requester 端的确认验收也走 UI）。仍在夹具推进、UI 步骤留 test.fixme 的：
 // 打回（Requester 详情页的打回按钮）。Payout 的执行由夹具代做（#376：
 // 生产页面没有执行按钮），打款页统计与历史行抽屉有真实断言。
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { localDayKey } from "../app/i18n/datetime";
@@ -1360,6 +1360,24 @@ test.describe.serial("主链路", () => {
       });
       // 默认收起：侧栏不占位（max-lg:hidden）。
       await expect(nav).toBeHidden();
+
+      // #814（票面 Browser check）：390 下页面本身不横向滚动，内容区
+      // 占满屏宽。main 与 root.tsx 的外包层都是 overflow-y-auto，x 方向
+      // 也被算成 auto，溢出只在这两层内部滚，document.scrollingElement
+      // 查不出来，所以两层分别断言（返回 scrollWidth − clientWidth，溢出
+      // 为正）；表格（约 700px：三个 w-36 输入格加勾选列）在 DataTable
+      // 外层 overflow-auto 容器里自己横滚。
+      const overflowOf = (locator: Locator) =>
+        locator.evaluate((el) => el.scrollWidth - el.clientWidth);
+      await expect
+        .poll(() => overflowOf(page.locator("main")))
+        .toBeLessThanOrEqual(0);
+      const rootWrap = page.locator("body > div.flex.min-h-0");
+      await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
+      const tableWrap = page.locator(
+        "div.overflow-auto.rounded-control.border.border-border",
+      );
+      await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
 
       // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
       // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
@@ -2800,6 +2818,44 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toHaveCount(0);
+  });
+
+  // #814（票面 Browser check）：payouts 页 390 窄屏。operator-1（finance）
+  // 在 #376 用例末已登录（发码 60 秒限频，不再登录），历史里已有 #376 造的
+  // payout 行。断言与 #813 用例的 tiers 相同：main 与 root 外包层都不横向
+  // 溢出，页面本身不出横向滚动；历史表格在 DataTable 的 overflow-auto
+  // 容器里自己横滚。统计卡 grid 在 390 下单列堆叠，不参与横向溢出。
+  test("Payout 页窄屏：内容占满屏宽，历史表格在容器内横滚（#814）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.goto("/operator/payouts");
+      // 历史表有行（#376 造的 payout），页面确实在测有数据的布局。
+      const historySection = page.locator("section", {
+        has: page.getByRole("heading", { name: "Payout history" }),
+      });
+      await expect(historySection.locator("tbody tr").first()).toBeVisible();
+
+      const overflowOf = (locator: Locator) =>
+        locator.evaluate((el) => el.scrollWidth - el.clientWidth);
+      await expect
+        .poll(() => overflowOf(page.locator("main")))
+        .toBeLessThanOrEqual(0);
+      const rootWrap = page.locator("body > div.flex.min-h-0");
+      await expect.poll(() => overflowOf(rootWrap)).toBeLessThanOrEqual(0);
+      // 历史表格（较宽的金额 / 状态列）在容器内横滚；抽屉没开，页面上
+      // 只有统计卡与历史两个 DataTable 里的表格容器，历史是第一个。
+      const tableWrap = page
+        .locator("div.overflow-auto.rounded-control.border.border-border")
+        .first();
+      await expect.poll(() => overflowOf(tableWrap)).toBeGreaterThan(0);
+    } finally {
+      // 用完改回原视口，免得影响后面的用例（写法同 #813 用例）。
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
   });
 
   // #497（Credential 6/11，票面 Browser check）：Operator 审核队列。
