@@ -32,6 +32,9 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "你已有与这张单时间窗口重叠的进行中工单。",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "你进行中的工单数已达到当前等级的同时接单上限。",
+  // 缺少 Job 要求的 Credential（#624）：通用文案，具体列出缺哪几项在 #501。
+  "worker.jobDetail.grabRejected.credentialMissing":
+    "你没有这张单要求的资质。",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
   "worker.assignment.backToJobs": "返回抢单",

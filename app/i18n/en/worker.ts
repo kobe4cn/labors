@@ -31,6 +31,9 @@ export default {
     "You already have a job that overlaps this time window.",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "You've reached your current tier's limit for jobs in progress.",
+  // 缺少 Job 要求的 Credential（#624）：通用文案，具体列出缺哪几项在 #501。
+  "worker.jobDetail.grabRejected.credentialMissing":
+    "You don't have the credentials this job requires.",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
   "worker.assignment.backToJobs": "Back to jobs",

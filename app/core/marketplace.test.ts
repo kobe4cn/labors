@@ -1138,6 +1138,182 @@ describe("listOpenJobs / grab", () => {
     expect((await marketplace.getJob(first.value.jobId))?.status).toBe("grabbed");
   });
 
+  // #624（#499 拆 2/2）：Job 的 requiredCredentials 每一项都必须是该
+  // Worker 当前有效的 Credential，缺任何一项 Grab 被拒。发布侧校验在
+  // #498 的另一张子票，这里直接用 repo.saveJob 造带要求的 open Job。
+  async function saveOpenJob(
+    repo: InMemoryRepository,
+    requiredCredentials?: string[],
+    timeWindow = validTimeWindow(),
+  ) {
+    return repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow,
+      status: "open",
+      publishedAt: NOW,
+      ...(requiredCredentials === undefined ? {} : { requiredCredentials }),
+    });
+  }
+
+  it.each([
+    ["没有对应记录", "none"],
+    ["记录在 pending 状态", "pending"],
+    ["记录被 rejected", "rejected"],
+  ] as const)(
+    "缺少所需 Credential（%s）：抛 GrabRejectedError(credentialMissing)，missing 带缺的类型，Job 仍 open、无 Assignment、不发通知（#624）",
+    async (_label, credentialState) => {
+      const { marketplace, repo, notifier } = await setup();
+      if (credentialState !== "none") {
+        await repo.createWorkerCredential({
+          id: "wc-1",
+          workerId: "w1",
+          typeId: "electrician",
+          licenceNumber: "EW-1",
+          photoRef: "photo-1",
+          status: credentialState,
+          ...(credentialState === "rejected"
+            ? { reviewedBy: "operator-1", reviewedAt: NOW }
+            : {}),
+          submittedAt: NOW,
+        });
+      }
+      const job = await saveOpenJob(repo, ["electrician"]);
+
+      const rejection = await marketplace.grab("w1", job.id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("credentialMissing");
+        expect(rejection.missing).toEqual(["electrician"]);
+      }
+      // 拒绝不留副作用：Job 仍 open，没有 Assignment，也不发通知
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
+      ).toHaveLength(0);
+      expect(notifier.items).toEqual([]);
+    },
+  );
+
+  it("缺多项时 missing 正好列出缺的那几项、顺序与 Job 上的一致（#624）", async () => {
+    const { marketplace, repo } = await setup();
+    // 要求两项，Worker 只持有其中有效的 plumber：缺 gasfitter 和
+    // electrician，顺序跟 Job 的 requiredCredentials 一致
+    await repo.createWorkerCredential({
+      id: "wc-plumber",
+      workerId: "w1",
+      typeId: "plumber",
+      licenceNumber: "PL-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    const job = await saveOpenJob(repo, ["gasfitter", "plumber", "electrician"]);
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("credentialMissing");
+      expect(rejection.missing).toEqual(["gasfitter", "electrician"]);
+    }
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+  });
+
+  it("Credential 过期后 Grab 被拒：FakeClock 推过 expiresAt 前能抢、推过后 credentialMissing（#624）", async () => {
+    const { marketplace, repo, clock } = await setup();
+    const expiresAt = new Date(NOW.getTime() + 24 * 3600_000);
+    await repo.createWorkerCredential({
+      id: "wc-expiring",
+      workerId: "w1",
+      typeId: "electrician",
+      licenceNumber: "EW-2",
+      photoRef: "photo-2",
+      status: "verified",
+      expiresAt,
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    // 有效期内（clock 停在 NOW）能抢；两张单时间窗错开，避免先落到
+    // #479 的 timeWindowOverlap
+    const first = await saveOpenJob(repo, ["electrician"], windowAt(8, 10));
+    expect((await marketplace.grab("w1", first.id)).status).toBe("grabbed");
+
+    clock.advance(expiresAt.getTime() - NOW.getTime());
+    const second = await saveOpenJob(repo, ["electrician"], windowAt(12, 14));
+
+    const rejection = await marketplace.grab("w1", second.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("credentialMissing");
+      expect(rejection.missing).toEqual(["electrician"]);
+    }
+    expect((await marketplace.getJob(second.id))?.status).toBe("open");
+  });
+
+  it("持有全部有效 Credential 时能 Grab 成功（#624）", async () => {
+    const { marketplace, repo } = await setup();
+    for (const [id, typeId, licence] of [
+      ["wc-1", "electrician", "EW-1"],
+      ["wc-2", "plumber", "PL-2"],
+    ] as const) {
+      await repo.createWorkerCredential({
+        id,
+        workerId: "w1",
+        typeId,
+        licenceNumber: licence,
+        photoRef: `photo-${id}`,
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 30 * 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+    }
+    const job = await saveOpenJob(repo, ["electrician", "plumber"]);
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it.each([
+    ["缺键（旧 Job）", undefined],
+    ["空数组", []],
+  ] as Array<[string, string[] | undefined]>)(
+    "Job 不要求 Credential（%s）时行为不变：照常能 Grab（#624）",
+    async (_label, requiredCredentials) => {
+      const { marketplace, repo } = await setup();
+      const job = await saveOpenJob(repo, requiredCredentials);
+
+      const assignment = await marketplace.grab("w1", job.id);
+
+      expect(assignment.status).toBe("grabbed");
+      expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    },
+  );
+
   // #482：改过 tier_rules 的用例都要恢复默认（tier_rules 是配置数据，
   // fake 的 reset 不清），照 repository-contract 的 saveTierRules 用例写。
   function withNewcomerLimit(limit: number) {
