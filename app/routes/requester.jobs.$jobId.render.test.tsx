@@ -17,6 +17,10 @@ import type { BadgeStatus } from "../ui/status-badge";
 const DETAIL_BASE = {
   title: "Garden tidy-up",
   description: { text: "Mow the lawn", lang: "en" },
+  // #807 译文：undefined 键序列化后消失，按可选处理；有译文时标题 /
+  // 描述显示译文，原文收进「查看原文」。
+  translatedTitle: undefined as string | undefined,
+  translatedDescription: undefined as string | undefined,
   status: "open" as BadgeStatus,
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
@@ -49,6 +53,7 @@ const ACCEPTANCE = {
   checkInLocation: undefined,
   evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
   noteText: "All done.",
+  translatedNoteText: undefined as string | undefined,
   evidenceLocation: undefined,
   payableCents: 12000,
 };
@@ -161,6 +166,62 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：内容翻译（#807，en）", () => {
+  /** 中文原文的 hydration（阅读者 en，原文 zh-CN）；带不带译文两个用例
+   *  共用（没有译文的用例不传 translated* 字段）。 */
+  const CHINESE: DetailData = {
+    ...DETAIL,
+    title: "花园整理",
+    description: { text: "修剪草坪并运走", lang: "zh-CN" },
+  };
+
+  it("有译文：标题位显示标题译文，描述显示译文，原标题与原描述在「查看原文」里", () => {
+    const html = renderDetail({
+      ...CHINESE,
+      translatedTitle: "Garden tidy-up",
+      translatedDescription: "Mow the lawn and take it away",
+    });
+
+    // 标题位只放译文纯文本（PageHeader 的 h1 里放不了块级元素）。
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Mow the lawn and take it away");
+    expect(html).toContain("Machine translated");
+    expect(html).toContain("Show original");
+    // 原文始终可查看：原标题与原描述都在 details 展开区（在 summary 后）。
+    expect(html).toContain("花园整理");
+    expect(html).toContain("修剪草坪并运走");
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("花园整理"),
+    );
+  });
+
+  it("没有译文：标题与描述显示原文，无标记、无「查看原文」", () => {
+    const html = renderDetail(CHINESE);
+
+    expect(html).toContain("花园整理");
+    expect(html).toContain("修剪草坪并运走");
+    expect(html).not.toContain("Machine translated");
+    expect(html).not.toContain("Show original");
+  });
+
+  it("完工说明有译文：验收区显示译文，「查看原文」里是原说明", () => {
+    const html = renderDetail({
+      ...CHINESE,
+      translatedTitle: "Garden tidy-up",
+      translatedDescription: "Mow the lawn and take it away",
+      acceptance: {
+        ...ACCEPTANCE,
+        noteText: "全部完成",
+        translatedNoteText: "All done.",
+      },
+    });
+
+    expect(html).toContain("All done.");
+    expect(html).toContain("Show original");
+    expect(html).toContain("全部完成");
   });
 });
 

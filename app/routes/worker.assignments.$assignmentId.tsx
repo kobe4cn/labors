@@ -66,6 +66,8 @@ import { t } from "../i18n";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { getServerContentTranslator } from "../translate/translator.server";
+import { TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
@@ -227,9 +229,24 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.status === "grabbed" || assignment.status === "checkedIn"
       ? abandonmentSeverity(new Date(), job.timeWindow.start)
       : null;
+  // 内容翻译（#807）：标题与完工说明按阅读者语言取译文，串行 await（#806
+  // 的决定：getOrCreate 在事务里占着连接调翻译服务，并发会占满连接池）。
+  // 同语言、没配 Key、翻译失败都返回 undefined，页面照常显示原文（#28
+  // 人的决定）。标题语言沿用描述的语言：jobs 表的标题没有语言字段
+  //（#28 评论的代拍板）。
+  const translateContent = getServerContentTranslator();
+  const translatedTitle = await translateContent(
+    { text: job.title, lang: job.description.lang },
+    lang,
+  );
+  const translatedNote =
+    assignment.evidence === undefined
+      ? undefined
+      : await translateContent(assignment.evidence.note, lang);
   return {
     lang,
     title: job.title,
+    translatedTitle,
     status: assignment.status,
     timeline: assignmentTimeline(assignment, lang),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
@@ -247,6 +264,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
               src: `/photos/${ref}`,
             })),
             note: assignment.evidence.note.text,
+            translatedNote,
             location: geoFixData(assignment.evidence.location),
           },
     warrantyEndDate,
@@ -744,7 +762,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -834,7 +852,9 @@ export default function WorkerAssignmentPage() {
       <PageHeader
         title={
           <span className="flex flex-wrap items-center gap-3">
-            {title}
+            {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了
+                PageHeader 的 h1（#807）。 */}
+            {translatedTitle ?? title}
             <StatusBadge
               status={status}
               label={t(lang, `common.status.${status}`)}
@@ -847,6 +867,17 @@ export default function WorkerAssignmentPage() {
           </Button>
         }
       />
+      {/* 标题的原文（#807）：本页不显示 Job 描述，没有描述区的
+          <details> 可收；有标题译文时在 PageHeader 下方单独放一个展开区
+          （代拍板，见 #807 的 decided 评论）。 */}
+      {translatedTitle !== undefined && (
+        <details>
+          <summary className="cursor-pointer text-xs text-muted-foreground underline">
+            {t(lang, "common.translation.showOriginal")}
+          </summary>
+          <p className="mt-1 whitespace-pre-line text-sm">{title}</p>
+        </details>
+      )}
       {/* 设计稿「Assignment 详情」：顶部 Timeline（PageHeader 之后、
           时间窗口 Card 之前）。 */}
       <Card>
@@ -994,8 +1025,14 @@ export default function WorkerAssignmentPage() {
               />
             ))}
           </div>
-          {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
-          <p className="mt-3 whitespace-pre-line text-sm">{evidence.note}</p>
+          {/* 完工说明的原文收进 <details>（#807），原文始终可查看（#5）。 */}
+          <div className="mt-3 text-sm">
+            <TranslatedText
+              lang={lang}
+              original={evidence.note}
+              translated={evidence.translatedNote}
+            />
+          </div>
         </Card>
       )}
       {/* 到场签到（#320）；送货类单这是取货（#690，GLOSSARY「Check-in」）：
