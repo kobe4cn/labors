@@ -29,6 +29,13 @@ const DETAIL_BASE = {
   canEdit: true,
   paymentAvailable: true,
   refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
+  // #893 loader 新增：Grab 后取消的金额卡（只有未放弃 Assignment 的
+  // cancelled 单才有）；金额全部取自账本。
+  postGrabCancel: null as {
+    refundCents: number;
+    callOutFeeCents: number;
+    serviceFeeCents: number;
+  } | null,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -505,6 +512,55 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
   });
 
+  it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      postGrabCancel: {
+        refundCents: 2000,
+        callOutFeeCents: 8000,
+        serviceFeeCents: 530,
+      },
+    });
+
+    expect(html).toContain("Amounts after cancelling");
+    expect(html).toContain("Job price refunded");
+    expect(html).toContain("Call-out Fee (paid to worker)");
+    expect(html).toContain("Service Fee (not refunded)");
+    // 三行金额各一次（#19 plumbing 的数字：NZ$20 / NZ$80 / NZ$5.30）。
+    expect(html.match(/NZ\$20\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$80\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$5\.30/g)).toHaveLength(1);
+    // 不渲染 PriceBreakdown：没有「Total due」合计，也没有明细行的
+    // 旧净额（NZ$120 / NZ$9.00 / 合计 NZ$129.00 都不应出现）。
+    expect(html).not.toContain("Total due");
+    expect(html).not.toContain("NZ$120.00");
+    expect(html).not.toContain("NZ$9.00");
+    expect(html).not.toContain("NZ$129.00");
+    // Grab 后 Service Fee 不退（ADR 0004）：没有退款区。
+    expect(html).not.toContain("Refunded");
+  });
+
+  it("Grab 后取消：Call-out Fee 为 0 时不出现该行，另两行仍在（#893）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      postGrabCancel: {
+        refundCents: 12000,
+        callOutFeeCents: 0,
+        serviceFeeCents: 630,
+      },
+    });
+
+    expect(html).not.toContain("Call-out Fee");
+    expect(html).toContain("Job price refunded");
+    expect(html).toContain("Service Fee (not refunded)");
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+  });
+
   it("改价 / 取消的 409（conflict + intent）：显示 editConflict 文案而不是验收的", () => {
     const html = renderDetail(DETAIL, "en", { conflict: true, intent: "cancel" });
 
@@ -559,6 +615,33 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("平台服务费");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+  });
+
+  it("Grab 后取消：金额卡的中文标题与三行金额，没有「合计应付」（#893）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "cancelled",
+        canEdit: false,
+        postGrabCancel: {
+          refundCents: 2000,
+          callOutFeeCents: 8000,
+          serviceFeeCents: 530,
+        },
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("取消后的金额");
+    expect(html).toContain("退回工单价格");
+    expect(html).toContain("Call-out Fee（付给 Worker）");
+    expect(html).toContain("平台服务费（不退）");
+    expect(html.match(/NZ\$20\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$80\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$5\.30/g)).toHaveLength(1);
+    // 没有 PriceBreakdown 的「合计应付」，也没有「已退款」区。
+    expect(html).not.toContain("合计应付");
+    expect(html).not.toContain("已退款");
   });
 });
 
@@ -652,6 +735,38 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     // 已回应过：没有批准 / 拒绝按钮。
     expect(html).not.toContain('name="intent" value="approveVariation"');
     expect(html).not.toContain('name="intent" value="rejectVariation"');
+  });
+
+  it("已批准且 Grab 后取消：取消金额卡代替 PriceBreakdown，追加一节仍显示（#893）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      variation: { amount: 2500, noteText: "Stairs", status: "approved" },
+      approvedVariationCents: 2500,
+      variationServiceFeeCents: 125,
+      serviceFeeCents: 1025,
+      publishServiceFeeCents: 900,
+      // 批准过 Variation 的单托管净额 14500 大于 job.price：取消金额
+      // 按账本拆（Call-out Fee 4000 + 退回 10500），不按价格推算。
+      postGrabCancel: {
+        refundCents: 10500,
+        callOutFeeCents: 4000,
+        serviceFeeCents: 1025,
+      },
+    });
+
+    // PriceBreakdown 没了（没有合计），追加两行还在（挂同一张卡）。
+    expect(html).not.toContain("Total due");
+    expect(html).not.toContain("NZ$129.00");
+    expect(html).toContain("Approved additional amount");
+    expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
+    // 取消金额卡三行：退回 10500、Call-out Fee 4000、不退的 1025。
+    expect(html).toContain("Amounts after cancelling");
+    expect(html.match(/NZ\$105\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$40\.00/g)).toHaveLength(1);
+    expect(html.match(/NZ\$10\.25/g)).toHaveLength(1);
   });
 
   it("已拒绝：显示「已拒绝」，无按钮", () => {

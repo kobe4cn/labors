@@ -54,6 +54,7 @@ import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
+import { postGrabCancelAmounts } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { requesterJobRows } from "../requester/job-rows";
 import {
@@ -178,7 +179,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // at 相同，不能按 at 比）。
   // #782：只有 Grab 前取消（没有未放弃的 Assignment）才下发退款区；
   // Grab 后取消（ADR 0004：Service Fee 不退）按上面的算法会显示成整笔
-  // 退回，金额是错的，暂不下发——正确的按账本显示由后续子票做。
+  // 退回，金额是错的，不下发——改由下面的 postGrabCancel 按账本显示。
   const refund =
     row.status === "cancelled" && assignment === undefined
       ? {
@@ -190,6 +191,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
                   entry.jobId === job.id && entry.memo === "Refund Service Fee",
               )
               .at(-1)?.amount ?? 0,
+        }
+      : null;
+  // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
+  //（#402 免责退出后 Job 仍是 grabbed，不会进来；Abandonment 回 open 的
+  // 也不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
+  // job.price，不能按价格推算；Service Fee 用 row.serviceFeeCents（账本
+  // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。只下发金额
+  // 数字（loader 数据要过 JSON 序列化）。
+  const postGrabCancel =
+    row.status === "cancelled" && assignment !== undefined
+      ? {
+          ...postGrabCancelAmounts(job.id, ledger),
+          serviceFeeCents: row.serviceFeeCents,
         }
       : null;
   // Variation 展示数据（#602）：全部从 repo / ledger 现算，不留进程内
@@ -294,6 +308,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canEdit: row.status === "open",
     paymentAvailable: isPaymentGatewayAvailable(),
     refund,
+    postGrabCancel,
   };
 }
 
@@ -631,6 +646,7 @@ export default function RequesterJobDetailPage() {
     canEdit,
     paymentAvailable,
     refund,
+    postGrabCancel,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -788,39 +804,46 @@ export default function RequesterJobDetailPage() {
           />
         </div>
       </Card>
-      <Card>
-        <PriceBreakdown
-          audience="requester"
-          jobPriceCents={jobPriceCents}
-          serviceFeeCents={publishServiceFeeCents}
-          labels={priceLabels}
-          lang={lang}
-        />
-        {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
-           （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行），不加
-            总计行——四项合并成一个数违反 ADR 0004 第 4 条。 */}
-        {/* 小节标题与分隔线（#602 验收）：追加两行紧贴在「合计应付」下方时
-            容易被读成合计已含追加；单列一节并写明另行扣款、不含在上方合计。 */}
-        {approvedVariationCents > 0 && (
-          <div className="mt-3 border-t border-border pt-3 text-sm">
-            <p className="pb-1 font-medium">
-              {t(lang, "requester.jobDetail.variation.approvedSection")}
-            </p>
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {t(lang, "requester.jobDetail.variation.approvedAmountLabel")}
-              </span>
-              <Money cents={approvedVariationCents} lang={lang} />
+      {/* Grab 后取消（#893）：不再显示带「合计应付」的 PriceBreakdown，
+          金额改由下面的取消金额卡按账本分行列出（#636 的决定）；已批准
+          Variation 一节仍照常显示。两者都没有时整张卡不渲染。 */}
+      {(postGrabCancel === null || approvedVariationCents > 0) && (
+        <Card>
+          {postGrabCancel === null && (
+            <PriceBreakdown
+              audience="requester"
+              jobPriceCents={jobPriceCents}
+              serviceFeeCents={publishServiceFeeCents}
+              labels={priceLabels}
+              lang={lang}
+            />
+          )}
+          {/* 已批准的追加金额与追加 Service Fee（#602）：在明细下方手写两行
+             （PriceBreakdown 的 props 固定为价格 / 费用 / 合计三行），不加
+              总计行——四项合并成一个数违反 ADR 0004 第 4 条。 */}
+          {/* 小节标题与分隔线（#602 验收）：追加两行紧贴在「合计应付」下方时
+              容易被读成合计已含追加；单列一节并写明另行扣款、不含在上方合计。 */}
+          {approvedVariationCents > 0 && (
+            <div className="mt-3 border-t border-border pt-3 text-sm">
+              <p className="pb-1 font-medium">
+                {t(lang, "requester.jobDetail.variation.approvedSection")}
+              </p>
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.variation.approvedAmountLabel")}
+                </span>
+                <Money cents={approvedVariationCents} lang={lang} />
+              </div>
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
+                </span>
+                <Money cents={variationServiceFeeCents} lang={lang} />
+              </div>
             </div>
-            <div className="flex items-baseline justify-between gap-4 py-1.5">
-              <span className="text-muted-foreground">
-                {t(lang, "requester.jobDetail.variation.serviceFeeLabel")}
-              </span>
-              <Money cents={variationServiceFeeCents} lang={lang} />
-            </div>
-          </div>
-        )}
-      </Card>
+          )}
+        </Card>
+      )}
       {/* 待批准的 Variation（#602）：追加金额、说明与批准要付的追加
           Service Fee 单独一行（ADR 0004 分列），批准 / 拒绝走 #601 的
           action。没有 Category 快照（fee 为 null）或网关不可用时批准
@@ -993,6 +1016,39 @@ export default function RequesterJobDetailPage() {
                 {priceLabels.serviceFee}
               </span>
               <Money cents={refund.serviceFeeCents} lang={lang} />
+            </div>
+          </div>
+        </Card>
+      )}
+      {/* Grab 后取消的金额卡（#893）：退回的 Job 价格、Check-in 后付给
+          Worker 的 Call-out Fee、不退的 Service Fee 各一行，金额全部
+          取自账本（loader 的 postGrabCancel），不加合计行（ADR 0004
+          第 4 条）。Call-out Fee 为 0（没 Check-in 就取消）时不出该行。 */}
+      {postGrabCancel !== null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.postGrabCancel.title")}
+          </h2>
+          <div className="mt-2 text-sm">
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.postGrabCancel.refund")}
+              </span>
+              <Money cents={postGrabCancel.refundCents} lang={lang} />
+            </div>
+            {postGrabCancel.callOutFeeCents > 0 && (
+              <div className="flex items-baseline justify-between gap-4 py-1.5">
+                <span className="text-muted-foreground">
+                  {t(lang, "requester.jobDetail.postGrabCancel.callOutFee")}
+                </span>
+                <Money cents={postGrabCancel.callOutFeeCents} lang={lang} />
+              </div>
+            )}
+            <div className="flex items-baseline justify-between gap-4 py-1.5">
+              <span className="text-muted-foreground">
+                {t(lang, "requester.jobDetail.postGrabCancel.serviceFeeKept")}
+              </span>
+              <Money cents={postGrabCancel.serviceFeeCents} lang={lang} />
             </div>
           </div>
         </Card>

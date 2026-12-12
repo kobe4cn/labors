@@ -659,13 +659,13 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  // Grab 后取消（#632 / #782）：Requester 侧的取消入口按钮由后续子票
-  // 加，这里用 Core 的 cancelJob 推进（等价于路由 action 伪造 POST 的
-  // 路径）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
+  // Grab 后取消（#632 / #782 / #893）：Requester 侧的取消入口按钮由
+  // 后续子票加，这里用 Core 的 cancelJob 推进（等价于路由 action 伪造
+  // POST 的路径）。详情页与列表页徽章都显示 Cancelled（不是 Withdrawn），
   // 详情页也不显示 Grab 前那套「Refunded」退款区——Grab 后 Service Fee
-  // 不退（ADR 0004），按 Grab 前算法显示整笔退回是错的；正确的按账本
-  // 显示由后续子票做。
-  test("Grab 后取消：详情页与列表页徽章显示 Cancelled、无退款区（#782）", async () => {
+  // 不退（ADR 0004）；金额改由「取消后的金额」卡按账本显示（#893），
+  // 不再渲染带 Total due 的 PriceBreakdown。
+  test("Grab 后取消：详情页与列表页徽章显示 Cancelled、取消金额卡按账本显示（#782、#893）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E post-grab cancel job");
     // 抢单用现建的 Worker（写法同下面的第二个 Requester）：withdrawn
@@ -680,6 +680,18 @@ test.describe.serial("主链路", () => {
 
     await expectJobStatus(page, job.id, "Cancelled");
     await expect(page.getByText("Refunded", { exact: true })).toHaveCount(0);
+    // 取消金额卡（#893）：没 Check-in 就取消，Call-out Fee 为 0 不出行；
+    // 退回整笔托管净额 NZ$120.00，Service Fee NZ$6.30 不退（#893 验收）。
+    const cancelAmountsCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    await expect(cancelAmountsCard).toContainText("NZ$120.00");
+    await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
+    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    await expect(cancelAmountsCard).not.toContainText("Call-out Fee");
+    // 没有 PriceBreakdown：不显示「Total due」合计。
+    await expect(page.getByText("Total due")).toHaveCount(0);
     // 「改价或取消」入口只在 open 的单上显示。
     await expect(
       page.getByRole("button", { name: "Cancel job" }),
