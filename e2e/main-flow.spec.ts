@@ -17,7 +17,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { PRESET_CATEGORIES } from "../app/core/category";
 import { localDayKey } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
-import { repo } from "./support/db";
+import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import {
@@ -675,6 +675,48 @@ test.describe.serial("主链路", () => {
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
       page.getByText(`Your job ${jobId} has been grabbed.`),
+    ).toBeVisible();
+  });
+
+  // 站内通知 4c（#655，票面 Browser check）：上一条点完后 requester-1
+  // 有 1 条已读通知，这里直插 25 条已读通知（走真实库，seq 递增）凑出
+  // 两页：第一页 20 条 + 「更早的通知」链接；点它地址带 ?before=，第二
+  // 页 6 条、链接消失、未读数仍是全部通知的未读数（0，不随翻页变化）。
+  // 非法游标（%00）回落第一页，不报错。插库放这一步而不是夹具阶段：
+  // 更早的步骤依赖「requester 只有 1 条通知」。
+  test("requester-1 通知页翻页：满 20 条给「更早的通知」，非法游标回落第一页（#655）", async () => {
+    const page = requesterPage!;
+    for (let i = 0; i < 25; i += 1) {
+      await pool.query(
+        `insert into notifications (id, user_id, kind, params, created_at, read_at)
+         values ($1, 'requester-1', 'newJobAvailable', $2::jsonb, now(), now())`,
+        [crypto.randomUUID(), JSON.stringify({ jobId: `job-older-${i}` })],
+      );
+    }
+
+    await page.goto("/requester/notifications");
+    // 26 条（上面 1 条 jobGrabbed + 25 条直插）：第一页 20 条。
+    await expect(page.getByText("Unread: 0")).toBeVisible();
+    await expect(page.locator("main li")).toHaveCount(20);
+
+    // 点「更早的通知」：地址带 ?before=，第二页 6 条、链接消失，
+    // 未读数不随翻页变化。
+    const older = page.getByRole("link", { name: "Older notifications" });
+    await expect(older).toBeVisible();
+    await older.click();
+    await expect(page).toHaveURL(/\/requester\/notifications\?before=/);
+    await expect(page.locator("main li")).toHaveCount(6);
+    await expect(
+      page.getByRole("link", { name: "Older notifications" }),
+    ).toHaveCount(0);
+    await expect(page.getByText("Unread: 0")).toBeVisible();
+
+    // 非法游标（NUL）：回落第一页，返回 200（页面正常渲染 20 条）。
+    const response = await page.goto("/requester/notifications?before=%00");
+    expect(response?.status()).toBe(200);
+    await expect(page.locator("main li")).toHaveCount(20);
+    await expect(
+      page.getByRole("link", { name: "Older notifications" }),
     ).toBeVisible();
   });
 

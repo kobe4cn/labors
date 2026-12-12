@@ -1,5 +1,5 @@
 // 两个通知页（/requester/notifications、/worker/notifications）共用的
-// loader / action 逻辑（#654，站内通知 4b）：翻页子票只改这一处。
+// loader / action 逻辑（#654，站内通知 4b；#655 翻页）。
 // 列表只按登录用户的 id 查（listFor / unreadCount 都收 userId），不
 // 接受用户传入的 userId；下发给页面的每条只有 { id, text, read,
 // createdAt }——文案在服务端按事件算好，event 原文（含 jobId /
@@ -34,6 +34,12 @@ export interface NotificationsPageData {
   lang: Lang;
   rows: NotificationRow[];
   unread: number;
+  /**
+   * 还有更早的通知时下一页的地址（?before=<本页最后一条的 id>），
+   * 没有更早的通知（或本页为空）时为 null。游标只放在 URL 里，
+   * 不进进程内状态（多实例部署）。
+   */
+  olderHref: string | null;
 }
 
 /**
@@ -63,23 +69,42 @@ export function notificationsPagePath(role: NotificationRole): string {
 }
 
 /**
- * 通知页的 loader 共用体：取第一页（最新 NOTIFICATION_PAGE_SIZE 条）
- * 和未读数。读路径永远只按 user.id 查（Notifier 的归属检查在
- * listFor / unreadCount 里），恶意输入碰不到这里。
+ * 通知页的 loader 共用体：取一页（NOTIFICATION_PAGE_SIZE 条，?before=
+ * 游标之前的）和未读数（全部通知的未读数，不随翻页变化）。读路径
+ * 永远只按 user.id 查（Notifier 的归属检查在 listFor / unreadCount
+ * 里）；?before= 是唯一的外部输入，非法（形状不过 / 重复参数）时回落
+ * 第一页而不是报错——GET 列表页不该因为一个链接参数 500。
  */
 export async function loadNotificationsPage(
   user: User,
   lang: Lang,
+  url: URL,
 ): Promise<NotificationsPageData> {
+  // 恰好 1 个值、形状合法（isPlausibleId：控制字符、斜杠、非 ASCII
+  // 近形字符、空串、超长串都过不了）才当游标，否则当没有游标。写法
+  // 同下面 action 里 getAll("id")：同名参数出现两次按非法处理。
+  const all = url.searchParams.getAll("before");
+  const before =
+    all.length === 1 && isPlausibleId(all[0]) ? all[0] : undefined;
   const notifier = getServerNotifier();
+  // 多取 1 条只用来判断「还有更早的通知」，页面只显示前 20 条。
   const [notifications, unread] = await Promise.all([
-    notifier.listFor(user.id, { limit: NOTIFICATION_PAGE_SIZE }),
+    notifier.listFor(user.id, {
+      limit: NOTIFICATION_PAGE_SIZE + 1,
+      before,
+    }),
     notifier.unreadCount(user.id),
   ]);
+  const hasOlder = notifications.length > NOTIFICATION_PAGE_SIZE;
+  const rows = notifications.slice(0, NOTIFICATION_PAGE_SIZE);
+  // 「有没有更早」按本次取到的原始条数是否超过 20 判断：PG 版会跳过
+  // 坏行（记日志）导致一页可能不满 limit，坏行多时会漏显示「更早」
+  // 链接（可接受，#539），不会多显示。
+  const lastRow = rows[rows.length - 1];
   return {
     lang,
     unread,
-    rows: notifications.map((notification) => ({
+    rows: rows.map((notification) => ({
       id: notification.id,
       // 字典文案不支持下划线插值：占位符在服务端替换（split/join，
       // 值里的 $ 等字符不会被当作替换模式，写法同 worker.credentials）。
@@ -89,6 +114,10 @@ export async function loadNotificationsPage(
       read: notification.readAt !== null,
       createdAt: formatDateTime(notification.createdAt, lang),
     })),
+    olderHref:
+      hasOlder && lastRow !== undefined
+        ? `?before=${encodeURIComponent(lastRow.id)}`
+        : null,
   };
 }
 

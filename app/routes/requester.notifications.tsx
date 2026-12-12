@@ -25,7 +25,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "requester");
   const lang = await getLang(request, { user });
-  return loadNotificationsPage(user, lang);
+  return loadNotificationsPage(user, lang, new URL(request.url));
 }
 
 export async function action({ request }: Route.ActionArgs) {
@@ -54,6 +54,13 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function RequesterNotificationsPage() {
-  const { lang, rows, unread } = useLoaderData<typeof loader>();
-  return <NotificationList lang={lang} rows={rows} unread={unread} />;
+  const { lang, rows, unread, olderHref } = useLoaderData<typeof loader>();
+  return (
+    <NotificationList
+      lang={lang}
+      rows={rows}
+      unread={unread}
+      olderHref={olderHref}
+    />
+  );
 }
