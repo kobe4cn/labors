@@ -271,4 +271,44 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
       assignmentStatus: "grabbed",
     });
   });
+  it("Organization 名下的 Job：下单 Member 的电话与 Organization 名称下发（#706 验收补测）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "member-1",
+      phone: "+64219999999",
+      role: "requester",
+    });
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Acme Ltd",
+        nzbn: "1234567890123",
+        createdAt: new Date("2027-01-01T00:00:00Z"),
+      },
+      "member-1",
+    );
+    const job = await repo.saveJob({
+      requesterId: org.id,
+      publishedBy: "member-1",
+      title: "Deliver timber",
+      description: { text: "Pick up and deliver", lang: "en" },
+      price: 8000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+      addressStreet: "1 Queen Street",
+      addressSuburb: "CBD",
+      addressCity: "Auckland",
+      addressPostcode: "1010",
+    });
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByPhone).toBe("+64219999999");
+    expect(data.organizationName).toBe("Acme Ltd");
+  });
 });
