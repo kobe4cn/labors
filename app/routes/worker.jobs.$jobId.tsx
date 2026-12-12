@@ -36,6 +36,8 @@ import { t, type Lang, type MessageKey } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { formatRating } from "../i18n/rating-format";
 import { getLang } from "../i18n/lang.server";
+import { getServerContentTranslator } from "../translate/translator.server";
+import { TranslatedText } from "../ui/translated-text";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
@@ -107,13 +109,26 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       name: names === undefined ? id : names[lang === "en" ? "en" : "zh-CN"],
     };
   });
+  // 内容翻译（#807）：标题 / 描述按阅读者语言取译文，串行 await（#806
+  // 的决定：getOrCreate 在事务里占着连接调翻译服务，并发会占满连接池）。
+  // 同语言、没配 Key、翻译失败都返回 undefined，页面照常显示原文（#28
+  // 人的决定）。标题语言沿用描述的语言：jobs 表的标题没有语言字段
+  //（#28 评论的代拍板）。
+  const translateContent = getServerContentTranslator();
+  const translatedTitle = await translateContent(
+    { text: job.title, lang: job.description.lang },
+    lang,
+  );
+  const translatedDescription = await translateContent(job.description, lang);
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // 质保天数来自发布时的 Category 快照（#329）：没有快照的旧 Job 下发
   // null（页面显示「无质保」），N = 0 原样下发、同样显示「无质保」。
   return {
     lang,
     title: job.title,
+    translatedTitle,
     description: job.description,
+    translatedDescription,
     priceCents: job.price,
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     status: job.status,
@@ -216,7 +231,9 @@ export default function WorkerJobDetailPage() {
   const {
     lang,
     title,
+    translatedTitle,
     description,
+    translatedDescription,
     priceCents,
     timeWindowText,
     status,
@@ -278,7 +295,9 @@ export default function WorkerJobDetailPage() {
           label={t(lang, `common.status.${status}`)}
         />
       </div>
-      <h2 className="text-lg font-semibold">{title}</h2>
+      {/* 标题只放译文纯文本：TranslatedText 是块级元素进不了 h2，
+          原文收进描述区的 <details>（#807）。 */}
+      <h2 className="text-lg font-semibold">{translatedTitle ?? title}</h2>
       <Card>
         <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}
@@ -327,8 +346,17 @@ export default function WorkerJobDetailPage() {
         <h3 className="text-base font-semibold">
           {t(lang, "worker.jobDetail.descriptionTitle")}
         </h3>
-        {/* 描述按原文显示（用户内容保存原文与原文语言，#5 的 TranslatedText 后补）。 */}
-        <p className="mt-1 whitespace-pre-line text-sm">{description.text}</p>
+        {/* 描述与标题的原文收进 <details>（#807）：用户内容保存原文，
+            界面上始终可以查看原文（#5）。originalTitle 只在标题有译文时
+            才传（translatedTitle 为 undefined 时不显示空的原标题行）。 */}
+        <div className="mt-1 text-sm">
+          <TranslatedText
+            lang={lang}
+            original={description.text}
+            translated={translatedDescription}
+            originalTitle={translatedTitle ? title : undefined}
+          />
+        </div>
       </section>
       {/* 所需 Credential（#501）：Grab 前就列出这张单要求哪些资质；
           列表为空（不要求，含旧 Job）时整块不显示。名称由 loader 按

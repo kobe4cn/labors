@@ -22,8 +22,13 @@ import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { preconditionOf } from "../core/marketplace/shared";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
 import { respondToLatestVariation } from "../core/variation";
-import type { Assignment } from "../core/ports";
+import type { Assignment, Translator } from "../core/ports";
+import type { TranslateContent } from "../core/translation";
 import {
   EvidenceRejectedError,
   type EvidenceRejectedCode,
@@ -52,8 +57,38 @@ import {
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
+// 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
+// 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
+// getServerContentTranslator 会崩。translator / cache 挂在 vi.hoisted
+// 对象上，组装出的 translateContent memo 在这里（与生产同构）。
+const mockTranslation = vi.hoisted(
+  (): {
+    translator: Translator | null | undefined;
+    cache: InMemoryTranslationCache | undefined;
+    content: TranslateContent | undefined;
+  } => ({ translator: undefined, cache: undefined, content: undefined }),
+);
+
+vi.mock("../translate/translator.server", async () => {
+  const { createContentTranslator } = await import("../core/translation");
+  return {
+    getServerContentTranslator: () => {
+      mockTranslation.content ??= createContentTranslator(
+        mockTranslation.translator ?? null,
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.content;
+    },
+  };
+});
+
 beforeEach(() => {
   resetWorkerRouteState();
+  // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
+  // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换（#807）。
+  mockTranslation.translator = new RecordingTranslator();
+  mockTranslation.cache = new InMemoryTranslationCache();
+  mockTranslation.content = undefined;
 });
 
 /** loader 返回值里 Timeline 的形状（state 用宽串，断言写起来短）。 */
@@ -956,6 +991,97 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
       assignmentLoaderArgs(plainGrabbed.id, { Cookie: cookie }),
     )) as { pickedUpAt: string | null };
     expect(plain.pickedUpAt).toBeNull();
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", () => {
+  /** worker-1 抢到的中文单推进到待验收：标题 / 完工说明原文都是
+   * zh-CN，阅读者（worker-1）没设 lang、默认 en。 */
+  async function seedChineseEvidenceSubmitted(marketplace: Marketplace) {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "花园整理",
+      description: { text: "修剪草坪并运走", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      category: snapshotOfPreset("general-repair"),
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    const assignment = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [new Uint8Array([1]), new Uint8Array([2])],
+        note: { text: "全部完成", lang: "zh-CN" },
+      },
+    );
+    return { job, assignment };
+  }
+
+  it("阅读者语言与原文不同：标题与完工说明带译文，Translator 依次收到正文和目标语言", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    const { job, assignment } = await seedChineseEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      evidence: { note: string; translatedNote?: string } | null;
+    };
+
+    expect(result.title).toBe("花园整理");
+    expect(result.translatedTitle).toBe("[en] 花园整理");
+    expect(result.evidence!.note).toBe("全部完成");
+    expect(result.evidence!.translatedNote).toBe("[en] 全部完成");
+    // 串行（#806 的决定：翻译缓存在事务里占连接，不并发）。
+    expect(translator.calls).toEqual([
+      { text: "花园整理", toLang: "en" },
+      { text: "全部完成", toLang: "en" },
+    ]);
+  });
+
+  it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    const { assignment } = await seedChineseEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把翻译失败收口成 undefined，loader 不往外抛。
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      evidence: { note: string; translatedNote?: string } | null;
+    };
+
+    expect(result.title).toBe("花园整理");
+    expect(result.evidence!.note).toBe("全部完成");
+    expect(result.translatedTitle).toBeUndefined();
+    expect(result.evidence!.translatedNote).toBeUndefined();
+    warn.mockRestore();
   });
 });
 
@@ -2916,6 +3042,15 @@ function renderPage(
   hydration: {
     status: string;
     lang: "en" | "zh-CN";
+    /** #807 内容翻译：标题原文 / 译文与完工说明证据块（默认 title 是
+     * "Garden tidy-up"、evidence 为 null，与改动前的形状一致）。 */
+    title?: string;
+    translatedTitle?: string;
+    evidence?: {
+      photos: Array<{ src: string }>;
+      note: string;
+      translatedNote?: string;
+    } | null;
     myRating?: number | null;
     pendingVariation?: { amount: string; note: string } | null;
     rejectedVariation?: boolean;
@@ -2956,14 +3091,15 @@ function renderPage(
         loaderData: {
           page: {
             lang: hydration.lang,
-            title: "Garden tidy-up",
+            title: hydration.title ?? "Garden tidy-up",
+            translatedTitle: hydration.translatedTitle,
             status: hydration.status,
             timeline: [],
             timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
             warrantyEndDate: null,
             myRating: hydration.myRating ?? null,
             beforePhotos: hydration.beforePhotos ?? [],
-            evidence: null,
+            evidence: hydration.evidence ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
@@ -2986,6 +3122,56 @@ function renderPage(
     }),
   );
 }
+
+describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", () => {
+  it("标题有译文：PageHeader 显示译文，下方「Show original」展开是原标题", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      title: "花园整理",
+      translatedTitle: "Garden tidy-up",
+    });
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Show original");
+    expect(html).toContain("花园整理");
+    // 原标题在 details 展开区（summary 之后）。
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("花园整理"),
+    );
+  });
+
+  it("标题没有译文：显示原标题，无「Show original」展开区", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      title: "花园整理",
+    });
+
+    expect(html).toContain("花园整理");
+    expect(html).not.toContain("Show original");
+  });
+
+  it("完工说明有译文：显示译文与机器翻译标记，原文在「查看原文」里", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "evidenceSubmitted",
+      lang: "en",
+      evidence: {
+        photos: [{ src: "/photos/evidence-1" }],
+        note: "全部完成",
+        translatedNote: "All done.",
+      },
+    });
+
+    expect(html).toContain("All done.");
+    expect(html).toContain("Machine translated");
+    expect(html).toContain("Show original");
+    expect(html).toContain("全部完成");
+  });
+});
 
 /**
  * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：命令层
