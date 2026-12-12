@@ -3,6 +3,10 @@
 // 只配一部分直接报错且只报缺的变量名。stubEnv 写法同
 // app/photos/photo-store.server.test.ts，生产模拟同
 // app/auth/otp.server.test.ts。
+import {
+  PinpointSMSVoiceV2Client,
+  type SendTextMessageCommand,
+} from "@aws-sdk/client-pinpoint-sms-voice-v2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { maskPhone } from "~/auth/otp";
@@ -136,16 +140,49 @@ describe("getServerSmsSender", () => {
     },
   );
 
-  it("4 个值都带前后空白时用 trim 后的值构造，仍返回 AwsSmsSender", () => {
+  it("4 个值都带前后空白时用 trim 后的值构造，仍返回 AwsSmsSender", async () => {
     stubEmptySmsEnv();
     vi.stubEnv("AWS_SMS_REGION", "  ap-southeast-2\t");
     vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", " test-key ");
     vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "\ttest-secret ");
     vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", " pool-076d ");
+    // 截获 send、不发真实请求：从命令和客户端配置读回构造时用的值。
+    const seen: {
+      originationIdentity?: string;
+      region?: string;
+      accessKeyId?: string;
+      secretAccessKey?: string;
+    } = {};
+    const send = vi
+      .spyOn(PinpointSMSVoiceV2Client.prototype, "send")
+      .mockImplementation(async function (
+        this: PinpointSMSVoiceV2Client,
+        command: unknown,
+      ) {
+        const input = (command as SendTextMessageCommand).input;
+        seen.originationIdentity = input.OriginationIdentity;
+        seen.region = await this.config.region();
+        const credentials = await this.config.credentials();
+        seen.accessKeyId = credentials.accessKeyId;
+        seen.secretAccessKey = credentials.secretAccessKey;
+        return {};
+      } as never);
 
-    const sender = getServerSmsSender();
+    try {
+      const sender = getServerSmsSender();
+      expect(sender).toBeInstanceOf(AwsSmsSender);
+      await sender.sendSms("+64210000002", "x");
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      send.mockRestore();
+    }
 
-    expect(sender).toBeInstanceOf(AwsSmsSender);
+    expect(seen).toEqual({
+      originationIdentity: "pool-076d",
+      region: "ap-southeast-2",
+      accessKeyId: "test-key",
+      secretAccessKey: "test-secret",
+    });
   });
 });
 
