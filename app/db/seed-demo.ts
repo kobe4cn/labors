@@ -11,6 +11,7 @@ import {
   FakePaymentGateway,
   FakeSmsSender,
 } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Cents } from "../core/money";
 import type { LocalizedText, PhotoStore, Repository } from "../core/ports";
@@ -292,14 +293,15 @@ export async function seedDemo(
   }
 
   const clock = new FakeClock(now);
-  const marketplace = createMarketplace({
+  // #693：Fake 网关下模拟支付 webhook，发布后立即确认支付。
+  const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
     photos,
     sms: new FakeSmsSender(),
-  });
+  }));
 
   for (const demo of DEMO_JOBS) {
     await runDemoJob(marketplace, clock, now, demo);

@@ -12,6 +12,7 @@ import {
   FakePaymentGateway,
   FakeSmsSender,
 } from "../../app/core/fakes";
+import { withInstantPayment } from "../../app/core/fakes/instant-payment";
 import { createMarketplace } from "../../app/core/marketplace";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
@@ -34,12 +35,15 @@ export const repo = new PostgresRepository(pool);
  * 临时 PHOTO_DIR，时钟用真实墙钟。
  */
 export function marketplace() {
-  return createMarketplace({
-    clock: { now: () => new Date() },
-    repo,
-    payments: new FakePaymentGateway(),
-    notifier: new FakeNotifier(),
-    photos: new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos"),
-    sms: new FakeSmsSender(),
-  });
+  // #693：withInstantPayment 在 Fake 网关下模拟支付 webhook。
+  return withInstantPayment(
+    createMarketplace({
+      clock: { now: () => new Date() },
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos: new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos"),
+      sms: new FakeSmsSender(),
+    }),
+  );
 }

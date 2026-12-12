@@ -13,6 +13,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 import { createMarketplace } from "./marketplace";
 import type { Assignment, RatingSide } from "./ports";
 import {
@@ -35,14 +36,14 @@ const T0 = new Date("2026-12-11T08:00:00.000Z");
 async function setup() {
   const clock = new FakeClock(T0);
   const repo = new InMemoryRepository();
-  const marketplace = createMarketplace({
+  const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments: new FakePaymentGateway(),
     notifier: new FakeNotifier(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
-  });
+  }));
   // confirmVerdict 要记账，InMemoryDisputeStore 必须传 repo 才能走到结案
   const store = new InMemoryDisputeStore(repo);
   // #657：recordRaise 上传说明照片需要的照片仓库（这里只走到裁决结案）
@@ -480,7 +481,7 @@ describe("marketplace 组装接线（#587）", () => {
     ctx.clock.advance(60_000);
     await ctx.disputes.confirmVerdict("operator-finance", ctx.assignment.id);
 
-    const wired = createMarketplace({
+    const wired = withInstantPayment(createMarketplace({
       clock: ctx.clock,
       repo: ctx.repo,
       payments: new FakePaymentGateway(),
@@ -488,7 +489,7 @@ describe("marketplace 组装接线（#587）", () => {
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
       disputes: ctx.store,
-    });
+    }));
     const rating = await wired.rateAssignment({
       raterId: "w1",
       side: "worker",

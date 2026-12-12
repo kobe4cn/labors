@@ -20,6 +20,7 @@ import { isProduction } from "../env.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import type { Notifier, PaymentGateway } from "./ports";
 import { FakePaymentGateway } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 import { createDisputes, type Disputes, type DisputeStore } from "./dispute";
 import { jobExpiryRule } from "./job-expiry";
 import { createMarketplace, type Marketplace } from "./marketplace";
@@ -101,7 +102,7 @@ export function getServerMarketplace(): Marketplace {
   // 的 sms 共用同一个实例（同一条短信出口）；getServerNotifier 本身不包
   // ——chat.server 与通知页直接拿的是不带短信的站内渠道。
   const sms = new ConsoleSmsSender();
-  singleton = createMarketplace({
+  const assembled = createMarketplace({
     clock: serverClock,
     repo: getServerRepository(),
     payments: serverPaymentGateway(),
@@ -128,6 +129,10 @@ export function getServerMarketplace(): Marketplace {
       jobExpiryRule({ repo: getServerRepository() }),
     ],
   });
+  // #693：只在非生产（Fake 网关那一支）包 withInstantPayment 模拟支付
+  // webhook，发布后立即确认。生产那一支不包——真实网关下由 webhook 推进
+  // （网关不可用时路由已按 isPaymentGatewayAvailable 返回 503）。
+  singleton = isProduction() ? assembled : withInstantPayment(assembled);
   return singleton;
 }
 

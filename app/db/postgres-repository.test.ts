@@ -25,6 +25,7 @@ import {
   FakeSmsSender,
   InMemoryPhotoStore,
 } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import type {
   Assignment,
   Clock,
@@ -1166,7 +1167,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     dueRules?: Array<(now: Date) => Promise<void>>,
     clockOverride?: Clock,
   ): Marketplace {
-    return createMarketplace({
+    return withInstantPayment(createMarketplace({
       clock: clockOverride ?? clock,
       repo,
       payments,
@@ -1174,7 +1175,7 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
       dueRules,
-    });
+    }));
   }
 
   function publishInput(requesterId: string) {
@@ -1987,14 +1988,14 @@ describePg("users.operator_permission 的 CHECK 与 fail-closed", () => {
 
   /** 用本 describePg 的仓库建 Marketplace（照「两阶段提交」describePg 的 helper）。 */
   function marketplace(repo: Repository): Marketplace {
-    return createMarketplace({
+    return withInstantPayment(createMarketplace({
       clock: new FakeClock(OTP_NOW),
       repo,
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-    });
+    }));
   }
 });
 
@@ -2167,14 +2168,14 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
   function setupPg() {
     const clock = new FakeClock(ORG_NOW);
     const payments = new FakePaymentGateway();
-    const marketplace = createMarketplace({
+    const marketplace = withInstantPayment(createMarketplace({
       clock,
       repo,
       payments,
       notifier: new FakeNotifier(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-    });
+    }));
     const organizations = createOrganizations({ repo, clock });
     return { marketplace, payments, organizations };
   }
@@ -2284,14 +2285,14 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
 
   /** 用本节的池建 Marketplace；PG 预置 categories 由迁移 0007 写入。 */
   function marketplace(clock: FakeClock): Marketplace {
-    return createMarketplace({
+    return withInstantPayment(createMarketplace({
       clock,
       repo: new PostgresRepository(pool),
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-    });
+    }));
   }
 
   async function acceptedAssignment(clock: FakeClock) {
@@ -2933,14 +2934,14 @@ describePg("PostgresNotifier（#538）", () => {
 
   /** 生产组装同款接线（getServerMarketplace 给 marketplace 注 PostgresNotifier）。 */
   function marketplace(): Marketplace {
-    return createMarketplace({
+    return withInstantPayment(createMarketplace({
       clock: new FakeClock(NOTIFY_NOW),
       repo: new PostgresRepository(pool),
       payments: new FakePaymentGateway(),
       notifier: new PostgresNotifier(pool),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-    });
+    }));
   }
 
   it("Grab 的通知写进 PG：notifications 表里能查到给 Requester 的 jobGrabbed", async () => {

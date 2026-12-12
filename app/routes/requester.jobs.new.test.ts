@@ -9,6 +9,7 @@ import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PublishJobRejectedError } from "../core/marketplace";
 import { serializeLangCookie } from "../i18n/lang.server";
 import {
@@ -49,14 +50,14 @@ vi.mock("../core/marketplace.server", async () => {
   } = await import("../core/fakes");
   return {
     getServerMarketplace: () => {
-      const marketplace = createMarketplace({
+      const marketplace = withInstantPayment(createMarketplace({
         clock: (state.clock ??= new FakeClock(new Date("2027-01-10T08:00:00.000Z"))),
         repo: (state.repo ??= new InMemoryRepository()),
         payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-      });
+      }));
       if (state.rejectPublish !== undefined) {
         marketplace.publishJob = async () => {
           throw state.rejectPublish;

@@ -23,6 +23,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 import type { Marketplace } from "./marketplace";
 import { EXPIRY_REMINDER_LEAD_MS } from "./marketplace/expiry-reminder";
 import { preconditionOf } from "./marketplace/shared";
@@ -80,6 +81,11 @@ interface SetupOptions {
   sms?: SmsSender;
   /** 覆盖通知渠道（如让 publish 失败）；断言用调用方自建的实例。 */
   notifier?: Notifier;
+  /**
+   * 是否包 withInstantPayment（#693，默认 true，与生产非生产分支同构）：
+   * 下一张票测待付款路径的用例传 false，拿未包装的 marketplace。
+   */
+  instantPayment?: boolean;
 }
 
 async function setup(options?: SetupOptions) {
@@ -99,7 +105,7 @@ async function setup(options?: SetupOptions) {
     id: ZERO_FEE_CATEGORY_ID,
     serviceFeeRate: { bps: 0, fixed: 0 },
   });
-  const marketplace = createMarketplace({
+  const assembled = createMarketplace({
     clock,
     repo,
     payments: options?.payments ?? payments,
@@ -108,6 +114,12 @@ async function setup(options?: SetupOptions) {
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],
   });
+  // #693：默认包 withInstantPayment（Fake 网关下模拟支付 webhook），
+  // 现在的 publishJob 直接发布成 open、confirm 是 no-op，行为不变。
+  const marketplace =
+    options?.instantPayment === false
+      ? assembled
+      : withInstantPayment(assembled);
   return { clock, repo, payments, notifier, photos, sms, marketplace };
 }
 

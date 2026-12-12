@@ -15,6 +15,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 import { balances, type LedgerEntry } from "./ledger";
 import { createMarketplace } from "./marketplace";
 import { preconditionOf } from "./marketplace/shared";
@@ -458,14 +459,14 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     // #657：说明所附照片走独立仓库（与 marketplace 各一个，ref 从 photo-1
     // 起数），断言照片内容的用例直接读它。
     const photos = new InMemoryPhotoStore();
-    const marketplace = createMarketplace({
+    const marketplace = withInstantPayment(createMarketplace({
       clock,
       repo,
       payments: new FakePaymentGateway(),
       notifier: new FakeNotifier(),
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
-    });
+    }));
     const disputes = createDisputes({ clock, repo, store, photos });
     return { clock, repo, store, photos, marketplace, disputes };
   }

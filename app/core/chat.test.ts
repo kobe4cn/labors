@@ -8,6 +8,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 import { createMarketplace } from "./marketplace";
 import { createChat, InMemoryChatStore, validateChatBody } from "./chat";
 import { ChatAccessError, ChatReadOnlyError } from "./chat";
@@ -94,14 +95,14 @@ function setup() {
   const repo = new InMemoryRepository();
   const notifier = new FakeNotifier();
   const store = new InMemoryChatStore();
-  const marketplace = createMarketplace({
+  const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments: new FakePaymentGateway(),
     notifier,
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
-  });
+  }));
   const chat = createChat({ clock, repo, store, notifier });
   return { clock, repo, notifier, store, marketplace, chat };
 }

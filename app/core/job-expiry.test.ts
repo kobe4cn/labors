@@ -17,6 +17,7 @@ import {
   InMemoryPhotoStore,
   InMemoryRepository,
 } from "./fakes";
+import { withInstantPayment } from "./fakes/instant-payment";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 const START = new Date("2026-12-09T08:00:00.000Z");
@@ -30,7 +31,7 @@ function assert(condition: boolean): asserts condition {
 async function setup() {
   const clock = new FakeClock(NOW);
   const repo = new InMemoryRepository();
-  const marketplace = createMarketplace({
+  const marketplace = withInstantPayment(createMarketplace({
     clock,
     repo,
     payments: new FakePaymentGateway(),
@@ -38,7 +39,7 @@ async function setup() {
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
     dueRules: [jobExpiryRule({ repo })],
-  });
+  }));
   return { clock, repo, marketplace };
 }
 

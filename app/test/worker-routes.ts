@@ -9,6 +9,7 @@ import {
   FakePaymentGateway,
   InMemoryRepository,
 } from "../core/fakes";
+import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
 import { normalizeDeliveryFields } from "../core/delivery-job";
@@ -70,7 +71,9 @@ export async function workerRouteMarketplaceModule() {
   return {
     getServerMarketplace: () => {
       const repo = (workerRouteState.repo ??= new InMemoryRepository());
-      return createMarketplace({
+      // #693：与生产（非生产分支）同构，包上 withInstantPayment 模拟
+      // 支付 webhook。
+      return withInstantPayment(createMarketplace({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
         payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
@@ -81,7 +84,7 @@ export async function workerRouteMarketplaceModule() {
         // #587：rateAssignment 读 Dispute 记录判断 disputed 的单是否
         // 结案；与 getServerDisputes 共用同一个 store（与生产同构）。
         disputes: (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
-      });
+      }));
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
