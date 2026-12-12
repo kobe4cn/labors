@@ -2129,6 +2129,51 @@ describe("命令门面的角色收口", () => {
     },
   );
 
+  it("Job 要求多项 Credential、Worker 只持有其中一部分有效的：列表看不到（缺任一项即过滤，#718）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    // 只持有有效的 electrician，没有 plumber。
+    await repo.createWorkerCredential({
+      id: "wc-partial-electrician",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "LIC-electrician",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    // plumbing 预置 plumber（#717），再手选 electrician：手选在前、
+    // 预置在后，要求 ["electrician","plumber"]——持有的是第一项、缺的是
+    // 第二项，只看第一项的实现会漏掉（顺序也断言住，防夹具悄悄失效）。
+    const both = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "plumbing",
+      address: ADDRESS,
+      requiredCredentials: ["electrician"],
+    });
+    expect(both.requiredCredentials).toEqual(["electrician", "plumber"]);
+    // 对照：只要求 electrician 的 Job 能看到（证明过滤看的是缺项，而非一概隐藏）。
+    const electricianOnly = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      requiredCredentials: ["electrician"],
+    });
+
+    const listed = (await worker.listOpenJobs()).map((open) => open.id);
+    expect(listed).toContain(electricianOnly.id);
+    expect(listed).not.toContain(both.id);
+    const rated = (await worker.listOpenJobsWithRequesterRating()).map(
+      (open) => open.job.id,
+    );
+    expect(rated).toContain(electricianOnly.id);
+    expect(rated).not.toContain(both.id);
+  });
+
   it("Credential 过期后列表同样过滤：推过 expiresAt 前能看到、推过后看不到，getJob 仍能取到（#718）", async () => {
     const { repo, clock, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");

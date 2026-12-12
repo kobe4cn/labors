@@ -1035,6 +1035,9 @@ test.describe.serial("主链路", () => {
     // #718：worker-2 缺 electrician，这张单不再出现在 /worker/jobs 可抢
     // 列表（服务端按 Credential 过滤；详情页直开仍可见，上面已验证）。
     await page.goto("/worker/jobs");
+    // 先确认列表页本身渲染成功（loader 正常时才有这个 title），否定断言
+    // 才不会在报错页上空过。
+    await expect(page).toHaveTitle("Jobs · Labors");
     const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
     await expect(card).toHaveCount(0);
   });
