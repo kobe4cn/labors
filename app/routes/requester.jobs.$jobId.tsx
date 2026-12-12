@@ -35,6 +35,7 @@ import {
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
+import { isRatingRejectedError } from "../core/rating";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -175,9 +176,9 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-/** action 认识的 intent（#394）：缺省（null）按 accept——验收的 POST 由
- * useSubmit(null) 发出，不带任何字段。 */
-const KNOWN_INTENTS = new Set(["accept", "changePrice", "cancel"]);
+/** action 认识的 intent（#394，#590 加 rate）：缺省（null）按 accept——
+ * 验收的 POST 由 useSubmit(null) 发出，不带任何字段。 */
+const KNOWN_INTENTS = new Set(["accept", "changePrice", "cancel", "rate"]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
  * 网关未接入不能加价）。集中成一个类型，action 的返回与组件的回显共用。 */
@@ -278,6 +279,50 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  if (intent === "rate") {
+    // 分数先过正则（#590，写法同 Worker 端 #587）：直接 Number() 会放行
+    // " 3"、"+3"、"3e0"、"0x3" 一类形态。getAll 挡重复字段，typeof 挡缺
+    // 字段与 File（表单值只可能是字符串或 File）。开头的「别人的单 404」
+    // 门已在分数校验之前，别的 Requester 连非法分数也是 404。
+    const scores = form.getAll("score");
+    const score = scores.length === 1 ? scores[0] : undefined;
+    if (typeof score !== "string" || !/^[1-5]$/.test(score)) {
+      return data(
+        { fieldErrors: { score: "invalid" as const } },
+        { status: 400 },
+      );
+    }
+    // assignmentId 不从表单里取（写法同 accept 分支）：服务端按 jobId 找
+    // 本单 Assignment。没有 Assignment 的单不可能已验收，按冲突处理而
+    // 不是 404（能走到这里的通常是状态已被别处推进）。
+    const assignment = assignments.find((a) => a.jobId === job.id);
+    if (assignment === undefined) {
+      return data({ conflict: true }, { status: 409 });
+    }
+    try {
+      await commands.rateWorker(assignment.id, Number(score));
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // Rating 被拒（app/core/rating.ts 的错误码）映射：查无此单 / 不是
+      // 本单一方 → 404；状态不可评 / 重复评分 → 409（形状同 accept 分支
+      // 的响应）；分数非法 → 400（正则已挡，core 的 parseRatingScore 兜
+      // 底）。用 isRatingRejectedError 而不是 instanceof：测试的
+      // resetModules 后 class 不是同一个。其余错误原样抛出。
+      if (isRatingRejectedError(error)) {
+        if (error.code === "notFound" || error.code === "notParty") {
+          throw data(null, { status: 404 });
+        }
+        if (error.code === "notAccepted" || error.code === "alreadyRated") {
+          return data({ conflict: true }, { status: 409 });
+        }
+        return data(
+          { fieldErrors: { score: "invalid" as const } },
+          { status: 400 },
+        );
+      }
+      throw error;
+    }
+  }
   // intent 缺省或显式 accept（#239）。
   // assignmentId 不从表单里取：服务端按 jobId 找本单 Assignment
   //（assignments.job_id 唯一，最多一条）。没有 Assignment 的单不可能处于
@@ -356,10 +401,12 @@ export default function RequesterJobDetailPage() {
   const increaseUnavailable =
     parsedCents !== null && !paymentAvailable && parsedCents > jobPriceCents;
   // 服务端字段错误只在输入没变时回显（priceValue 是 action 收到的原值），
-  // 客户端错误优先。
+  // 客户端错误优先。#590 起 action 的 fieldErrors 是改价 / 评分两套的联合
+  //（键不重叠）：只有改价的错误带 priceValue，按它收窄再取 price（键存
+  // 在性检查，运行时语义同直接访问，写法同 worker.assignments.$assignmentId）。
   const serverPriceError =
     actionData !== undefined &&
-    "fieldErrors" in actionData &&
+    "priceValue" in actionData &&
     price === actionData.priceValue
       ? actionData.fieldErrors.price
       : undefined;
