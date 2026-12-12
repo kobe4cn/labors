@@ -304,6 +304,11 @@ export default function RequesterNewJobPage() {
     if (field === "categoryId" && code === "required") {
       return t(lang, "category.error.required");
     }
+    // requiredCredentials 的 credentialInvalid（#499 拆 1/2）：发布表单
+    // 还没有这个字段（#500 加表单与文案），先判掉、不显示文案。
+    if (code === "credentialInvalid") {
+      return undefined;
+    }
     return t(lang, `requester.postJob.error.${code}`);
   };
 

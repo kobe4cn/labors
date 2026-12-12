@@ -12,6 +12,7 @@ import {
   serviceFeeFor,
   snapshotOf,
 } from "./category";
+import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import { balances } from "./ledger";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import {
@@ -782,6 +783,137 @@ describe("publishJob 的 requiredEquipment（#381）", () => {
   // 全是合法值的 9 元素数组也拒。
   it("长度 9 的数组（重复的合法值）：拒绝且无副作用", () =>
     expectRejectedWithoutSideEffects(Array(9).fill("car")));
+});
+
+describe("publishJob 的 requiredCredentials（#499 拆 1/2）", () => {
+  /**
+   * 喂未校验的 requiredCredentials：与 withUntrustedEquipment 同款，经
+   * { requiredCredentials?: unknown } 超类型视图原样写入（字段类型就是
+   * unknown，标明「未校验的外部输入直通 Core」）。
+   */
+  function withUntrustedCredentials(
+    input: PublishJobInput,
+    requiredCredentials: unknown,
+  ): PublishJobInput {
+    (input as { requiredCredentials?: unknown }).requiredCredentials =
+      requiredCredentials;
+    return input;
+  }
+
+  it('合法输入去重后按类型 sortOrder 保存：["police-vetting","electrician","electrician"] → ["electrician","police-vetting"]', async () => {
+    const { marketplace } = await setup();
+
+    const job = await marketplace.publishJob(
+      withUntrustedCredentials({ ...publishInput("r1") }, [
+        "police-vetting",
+        "electrician",
+        "electrician",
+      ]),
+    );
+
+    expect(job.requiredCredentials).toEqual([
+      "electrician",
+      "police-vetting",
+    ]);
+    expect(await marketplace.getJob(job.id)).toMatchObject({
+      requiredCredentials: ["electrician", "police-vetting"],
+    });
+  });
+
+  it("不传或传 [] 时，Job 上没有 requiredCredentials 键", async () => {
+    const { marketplace } = await setup();
+
+    const absent = await marketplace.publishJob(publishInput("r1"));
+    expect("requiredCredentials" in absent).toBe(false);
+
+    const empty = await marketplace.publishJob(
+      withUntrustedCredentials({ ...publishInput("r1") }, []),
+    );
+    expect("requiredCredentials" in empty).toBe(false);
+  });
+
+  // nonStrings 里的 undefined 表示「没传 requiredCredentials」：是合法值
+  //（Job 上不带这个键，上面单独断言过），不在 it.each 里。
+  const nonStringCases = nonStrings.filter(
+    (testCase) => testCase.value !== undefined,
+  );
+
+  async function expectRejectedWithoutSideEffects(
+    requiredCredentials: unknown,
+    prepare?: (repo: InMemoryRepository) => Promise<void>,
+  ) {
+    const { repo, payments, marketplace } = await setup();
+    if (prepare !== undefined) {
+      await prepare(repo);
+    }
+    const rejected = marketplace.publishJob(
+      withUntrustedCredentials({ ...publishInput("r1") }, requiredCredentials),
+    );
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field: "requiredCredentials",
+      code: "credentialInvalid",
+    });
+
+    // 校验在 payments.charge 之前：不扣款、不写 Job、不记账。
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  }
+
+  // 非数组（含 null、对象、数字、Symbol）不能靠强转或静默丢弃放行；
+  // null 在验收标准里点名，单独再测一次。
+  it.each(nonStringCases)("$label：整体传入拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it("null：整体传入拒绝且无副作用", () =>
+    expectRejectedWithoutSideEffects(null));
+
+  // 数组里混进非字符串元素（含 Symbol，typeof 关卡拒绝、不进字符串模板）。
+  it.each(nonStringCases)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(["electrician", value]),
+  );
+
+  // 恶意字符串包成单元素数组：都过不了 CATEGORY_ID（控制字符、斜杠、
+  // 协议、近形字符、空串、超长串），先挡掉再查库。
+  it.each(controlChars)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  it.each(slashBackslash)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  it.each(protocolAndAt)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  it.each(nonAsciiLookalikes)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  it.each(emptyAndLong)("$label：作为数组元素拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects([value]),
+  );
+
+  it("含未知的类型 id：拒绝且无副作用", () =>
+    expectRejectedWithoutSideEffects(["electrician", "no-such-credential"]));
+
+  it("含已停用的类型 id：拒绝且无副作用", () =>
+    expectRejectedWithoutSideEffects(["electrician"], async (repo) => {
+      // InMemoryRepository 构造时装入预置五类（#492）：停用 electrician。
+      const preset = PRESET_CREDENTIAL_TYPES.find(
+        (type) => type.id === "electrician",
+      );
+      assert(preset !== undefined);
+      await repo.saveCredentialType({ ...preset, active: false });
+    }));
+
+  // 长度上限 8（同 #381 的 sandcastle:decided）：在去重之前判断，全是
+  // 合法值的 9 元素数组也拒。
+  it("长度 9 的数组（重复的合法值）：拒绝且无副作用", () =>
+    expectRejectedWithoutSideEffects(Array(9).fill("electrician")));
 });
 
 function assert(condition: boolean): asserts condition {

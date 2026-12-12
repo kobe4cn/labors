@@ -255,6 +255,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.rateRequester("assignment-1", 4),
   },
   {
+    command: "myRating",
+    roles: ["requester", "operator"],
+    call: (c) => c.myRating("assignment-1"),
+  },
+  {
     command: "changeJobPrice",
     roles: ["worker", "operator"],
     call: (c) => c.changeJobPrice("job-1", 20_000),
@@ -662,6 +667,34 @@ describe("命令门面的角色收口", () => {
     await expect(repo.ratingSummaryFor("requester-1")).resolves.toEqual({
       average: null,
       count: 0,
+    });
+  });
+
+  it("myRating：本单 Worker 未评分得 null、评后得分数；别的 Worker 或单不存在 → 404（#589）", async () => {
+    const { repo, marketplace } = setup();
+    const worker = commandsFor(USERS.worker, marketplace);
+    const assignment = await acceptedAssignment(marketplace);
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(otherWorker, marketplace);
+
+    // 未评分：null；评分后：只返回数字（不带 Rating 对象 / raterId /
+    // rateeId，#588 验收要求）。
+    await expect(worker.myRating(assignment.id)).resolves.toBeNull();
+    await worker.rateRequester(assignment.id, 4);
+    await expect(worker.myRating(assignment.id)).resolves.toBe(4);
+
+    // 归属门在 getRating 之前（getRating 本身不鉴权）：别人的单与不存在
+    // 的 id 同 404。
+    await expectStatus("别的 Worker 调 myRating", 404, () =>
+      other.myRating(assignment.id),
+    );
+    await expectStatus("单不存在", 404, () =>
+      worker.myRating("assignment-does-not-exist"),
+    );
+    // 别人的查询不写库（评分仍只有本单 Worker 那一行）。
+    await expect(repo.ratingSummaryFor("requester-1")).resolves.toEqual({
+      average: 4,
+      count: 1,
     });
   });
 

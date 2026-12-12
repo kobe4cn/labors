@@ -12,7 +12,8 @@
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
 //   raiseDispute / proposeVariation（#399，checkedIn 的自己单上提出
 //   Variation）/ rateRequester（#587，给自己已可评 Assignment 的
-//   Requester 打 1–5 分）/ acceptWarrantyClaim / refuseWarrantyClaim /
+//   Requester 打 1–5 分）/ myRating（#589，读自己这张单已打的分，只
+//   返回数字不带 Rating 对象）/ acceptWarrantyClaim / refuseWarrantyClaim /
 //   submitWarrantyRepair / submitAssignedWarrantyRepair（#459，另派
 //   返修单上的新 Worker 提交）/ getJobContact（#508，本单的街道、
 //   suburb、city、postcode 和电话）/ getJobRequesterRating（#592，可见
@@ -201,6 +202,13 @@ export interface Commands {
    * 错误码区分），由路由层映射 404 / 409 / 400。
    */
   rateRequester(assignmentId: string, score: number): Promise<void>;
+  /**
+   * Worker 查自己给某张 Assignment 的 Requester 已打的分（#589，「已
+   * 评分 N」用）：未评返回 null。只返回数字，不带 Rating 对象（raterId /
+   * rateeId 不下发页面，#588 验收要求）。不是本单 Worker 或单不存在 →
+   * 404（归属判断在 getRating 之前——core 的 getRating 不鉴权）。
+   */
+  myRating(assignmentId: string): Promise<number | null>;
   /**
    * Requester 在质保期内对自己 Job 的 accepted Assignment 提出 Warranty
    * Claim（#356）；onBehalfOf 时以 Organization 名义（Claim 存的
@@ -578,6 +586,19 @@ export function commandsFor(
         assignmentId,
         score,
       });
+    },
+    async myRating(assignmentId) {
+      denyIfNot("worker");
+      // 归属门写法同 rateRequester：别人的单与不存在的 id 同 404，且必须
+      // 挡在 getRating 之前——core 的 getRating 不鉴权、返回整条 Rating
+      //（含 raterId / rateeId）。
+      const assignment = await marketplace.getAssignment(assignmentId);
+      if (assignment === undefined || assignment.workerId !== user.id) {
+        throw data(null, { status: 404 });
+      }
+      // 只把分数带出命令层：raterId / rateeId 留在服务端（#588 验收）。
+      const rating = await marketplace.getRating(assignmentId, "worker");
+      return rating?.score ?? null;
     },
     async raiseWarrantyClaim(assignmentId, description, opts) {
       denyIfNot("requester");

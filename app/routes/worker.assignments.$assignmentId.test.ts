@@ -1654,18 +1654,112 @@ describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399�
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：自己的评分（#589）", () => {
+  it("accepted 未评分：myRating 为 null；经 action 提交 4 后为 4", async () => {
+    const { loader, action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const before = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { myRating: number | null };
+    expect(before.myRating).toBeNull();
+
+    const result = await action(
+      assignmentActionArgs(accepted.id, rateForm("4"), { Cookie: cookie }),
+    );
+    expect((result as Response).status).toBe(302);
+
+    const after = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as { myRating: number | null };
+    expect(after.myRating).toBe(4);
+  });
+
+  it.each(["grabbed", "checkedIn"] as const)(
+    "%s：myRating 为 null（只在 accepted 查分）",
+    async (seed) => {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const assignment =
+        seed === "grabbed"
+          ? (await seedGrabbedAssignment()).assignment
+          : await seedCheckedInAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as { myRating: number | null };
+
+      expect(result.myRating).toBeNull();
+    },
+  );
+
+  it("已评分的 accepted：返回数据里与评分有关的键只有 myRating，整个 JSON 不含 raterId / rateeId", async () => {
+    const { loader, action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      assignmentActionArgs(accepted.id, rateForm("4"), { Cookie: cookie }),
+    );
+
+    const result = (await loader(
+      assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
+    )) as Record<string, unknown>;
+
+    // 评分相关的键只有 myRating（#588 验收：不下发 Rating 对象、
+    // raterId、rateeId）。
+    expect(Object.keys(result).filter((key) => /rat/i.test(key))).toEqual([
+      "myRating",
+    ]);
+    expect(JSON.stringify(result)).not.toContain("raterId");
+    expect(JSON.stringify(result)).not.toContain("rateeId");
+  });
+
+  it("别的 Worker：页面和 .data 都是 404（已评分的单不下发分数）", async () => {
+    const { loader, action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const workerCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    await action(
+      assignmentActionArgs(accepted.id, rateForm("4"), { Cookie: workerCookie }),
+    );
+    const other = await commitLogin(new Request("http://x/"), "worker-2");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${accepted.id}${suffix}`,
+          { headers: { Cookie: other } },
+        ),
+        params: { assignmentId: accepted.id },
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      expect(JSON.stringify(caught)).not.toContain("myRating");
+    }
+  });
+});
+
 /**
  * 渲染页面组件：loaderData 用最小形状（页面组件只读这几个字段，加了
- * 字段要同步补，#399 的 pendingVariation 即如此）；actionData 注入
+ * 字段要同步补，#399 的 pendingVariation、#589 的 myRating 即如此——
+ * myRating 缺省补 null，组件不会读到 undefined）；actionData 注入
  * 400 的 fieldErrors 锁住错误文案渲染路径（写法源自
- * app/root.render.test.tsx）。供照片证据被拒（#404）与 Variation（#399）
- * 两个 describe 共用。
+ * app/root.render.test.tsx）。供照片证据被拒（#404）、Variation（#399）
+ * 与评分表单（#589）三个 describe 共用。
  */
 function renderPage(
   Page: ComponentType,
   hydration: {
     status: string;
     lang: "en" | "zh-CN";
+    myRating?: number | null;
     pendingVariation?: { amount: string; note: string } | null;
     address?: {
       street: string | null;
@@ -1695,6 +1789,7 @@ function renderPage(
             timeline: [],
             timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
             warrantyEndDate: null,
+            myRating: hydration.myRating ?? null,
             beforePhotos: [],
             evidence: null,
             pendingVariation: hydration.pendingVariation ?? null,
@@ -1830,4 +1925,69 @@ describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () =>
       expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
     },
   );
+});
+
+describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分」（#589）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（renderPage 共用）。 */
+  async function renderRatingPage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  it("accepted 未评分：显示评分表单，1–5 五个选项和提交按钮", async () => {
+    const html = await renderRatingPage({
+      status: "accepted",
+      lang: "zh-CN",
+      myRating: null,
+    });
+
+    expect(html).toContain("给发单方评分");
+    expect(html).toContain('name="intent" value="rate"');
+    // 五个选项：name="score" 的 radio 恰好 5 个，value 1–5 各一个。
+    expect(html.match(/name="score"/g)).toHaveLength(5);
+    for (const score of [1, 2, 3, 4, 5]) {
+      expect(html).toContain(`value="${score}"`);
+    }
+    expect(html).toContain("提交评分");
+  });
+
+  it("已评分：显示「已评分」文案和数字，评分表单消失", async () => {
+    const html = await renderRatingPage({
+      status: "accepted",
+      lang: "zh-CN",
+      myRating: 4,
+    });
+
+    expect(html).toContain("已评分");
+    expect(html).toContain(">4</span>");
+    expect(html).not.toContain('name="intent" value="rate"');
+    expect(html).not.toContain('name="score"');
+    expect(html).not.toContain("提交评分");
+  });
+
+  it.each(["grabbed", "checkedIn", "evidenceSubmitted"] as const)(
+    "%s：页面上没有评分表单",
+    async (status) => {
+      const html = await renderRatingPage({ status, lang: "zh-CN" });
+
+      expect(html).not.toContain("给发单方评分");
+      expect(html).not.toContain('name="score"');
+    },
+  );
+
+  it("字段错误 score=invalid：无效分数文案显示一次（zh-CN）", async () => {
+    const html = await renderRatingPage({
+      status: "accepted",
+      lang: "zh-CN",
+      myRating: null,
+      actionData: { fieldErrors: { score: "invalid" } },
+    });
+
+    const message = "请选择 1–5 的分数。";
+    expect(html).toContain(message);
+    expect(html).toContain("text-destructive");
+    expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
+  });
 });
