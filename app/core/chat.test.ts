@@ -58,6 +58,36 @@ const operator: User = {
   sessionVersion: 0,
   createdAt: NOW,
 };
+// Organization 夹具的用户（#106）：creator、admin2 是 admin，m1 是
+// member 兼发布人；x1 是另一个 Organization 的 admin。
+const orgCreator: User = {
+  id: "creator",
+  phone: "+64210000010",
+  role: "requester",
+  sessionVersion: 0,
+  createdAt: NOW,
+};
+const orgAdmin2: User = {
+  id: "admin2",
+  phone: "+64210000011",
+  role: "requester",
+  sessionVersion: 0,
+  createdAt: NOW,
+};
+const orgMemberM1: User = {
+  id: "m1",
+  phone: "+64210000012",
+  role: "requester",
+  sessionVersion: 0,
+  createdAt: NOW,
+};
+const otherOrgAdmin: User = {
+  id: "x1",
+  phone: "+64210000013",
+  role: "requester",
+  sessionVersion: 0,
+  createdAt: NOW,
+};
 
 function setup() {
   const clock = new FakeClock(NOW);
@@ -92,6 +122,56 @@ async function grabbedAssignment() {
   });
   const assignment = await ctx.marketplace.grab("w1", job.id);
   return { ...ctx, job, assignment };
+}
+
+/**
+ * Organization 名下的 Assignment（#106）：夹具照 marketplace.test.ts
+ * 的 orgWithMembers——creator、admin2 是 Acme Ltd 的 admin，m1 是
+ * member 并作为 publishedBy 发布；x1 是另一个 Organization（Beta Ltd）
+ * 的 admin。发布后 w1 Grab。
+ */
+async function orgGrabbedAssignment() {
+  const ctx = setup();
+  for (const [id, phone] of [
+    ["creator", "+64210000010"],
+    ["admin2", "+64210000011"],
+    ["m1", "+64210000012"],
+    ["x1", "+64210000013"],
+  ] as const) {
+    await ctx.repo.createUser({ id, phone, role: "requester" });
+  }
+  const org = await ctx.repo.createOrganizationWithAdmin(
+    { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+    "creator",
+  );
+  await ctx.repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "admin2",
+    role: "admin",
+  });
+  await ctx.repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "m1",
+    role: "member",
+  });
+  const otherOrg = await ctx.repo.createOrganizationWithAdmin(
+    { name: "Beta Ltd", nzbn: "123456789013", createdAt: NOW },
+    "x1",
+  );
+  const job = await ctx.marketplace.publishJob({
+    requesterId: org.id,
+    publishedBy: "m1",
+    title: "Move a fridge",
+    description: { text: "Fridge move", lang: "en" },
+    price: 10_000,
+    categoryId: "general-repair",
+    timeWindow: {
+      start: new Date("2026-12-09T08:00:00.000Z"),
+      end: new Date("2026-12-09T12:00:00.000Z"),
+    },
+  });
+  const assignment = await ctx.marketplace.grab("w1", job.id);
+  return { ...ctx, job, assignment, org, otherOrg };
 }
 
 /** 推进到 accepted：Acceptance 之前双方各发一条消息，供只读用例查看。 */
@@ -225,7 +305,9 @@ describe("validateChatBody（验收标准逐行）", () => {
     expect(validateChatBody("a\\b")).toBe("a\\b");
     expect(validateChatBody("//example.com")).toBe("//example.com");
     expect(validateChatBody("／etc／passwd")).toBe("／etc／passwd");
-    expect(validateChatBody("搬一台冰箱下楼，谢谢")).toBe("搬一台冰箱下楼，谢谢");
+    expect(validateChatBody("搬一台冰箱下楼，谢谢")).toBe(
+      "搬一台冰箱下楼，谢谢",
+    );
   });
 });
 
@@ -303,6 +385,73 @@ describe("聊天可见性：只有该 Assignment 的双方和 Operator", () => {
     }
     expect(forbiddenList.message).toBe(missingList.message);
     expect(forbiddenSend.message).toBe(missingSend.message);
+  });
+});
+
+describe("Organization 的 Member 参与 Assignment 聊天（#106）", () => {
+  it("本 Organization 的 member（m1）和 admin（creator）都能发送和查看", async () => {
+    const { chat, assignment } = await orgGrabbedAssignment();
+
+    await chat.send(orgMemberM1, assignment.id, "发布人问一下时间");
+    await chat.send(orgCreator, assignment.id, "管理员也能问");
+
+    const messages = await chat.list(orgAdmin2, assignment.id);
+    expect(messages.map((m) => m.senderId)).toEqual(["m1", "creator"]);
+    expect(messages.map((m) => m.body.text)).toEqual([
+      "发布人问一下时间",
+      "管理员也能问",
+    ]);
+  });
+
+  it("Member 发的消息 senderId 是本人 user id，不是 orgId", async () => {
+    const { chat, assignment, org } = await orgGrabbedAssignment();
+
+    const message = await chat.send(orgMemberM1, assignment.id, "以本人名义");
+
+    expect(message.senderId).toBe("m1");
+    expect(message.senderId).not.toBe(org.id);
+  });
+
+  it("另一个 Organization 的 Member 查看和发送都被拒，不写库", async () => {
+    const { chat, store, assignment } = await orgGrabbedAssignment();
+
+    await expect(
+      chat.send(otherOrgAdmin, assignment.id, "我也能发？"),
+    ).rejects.toThrow(ChatAccessError);
+    await expect(chat.list(otherOrgAdmin, assignment.id)).rejects.toThrow(
+      ChatAccessError,
+    );
+
+    expect(await store.listByAssignment(assignment.id)).toEqual([]);
+  });
+
+  it("个人 Requester（r2）查看和发送都被拒", async () => {
+    const { chat, assignment } = await orgGrabbedAssignment();
+
+    await expect(
+      chat.send(otherRequester, assignment.id, "我也能发？"),
+    ).rejects.toThrow(ChatAccessError);
+    await expect(chat.list(otherRequester, assignment.id)).rejects.toThrow(
+      ChatAccessError,
+    );
+  });
+
+  it("m1 被移除后立即被拒（成员关系实时查，不缓存），移除前的消息保留", async () => {
+    const { chat, repo, assignment, org } = await orgGrabbedAssignment();
+    await chat.send(orgMemberM1, assignment.id, "移除前还能发");
+
+    const removal = await repo.removeOrganizationMember(org.id, "m1");
+    expect(removal).toBe("removed");
+
+    await expect(
+      chat.send(orgMemberM1, assignment.id, "移除后不能发"),
+    ).rejects.toThrow(ChatAccessError);
+    await expect(chat.list(orgMemberM1, assignment.id)).rejects.toThrow(
+      ChatAccessError,
+    );
+    // 移除前的消息还在，当事 Worker 仍能看到
+    const messages = await chat.list(worker, assignment.id);
+    expect(messages.map((m) => m.body.text)).toEqual(["移除前还能发"]);
   });
 });
 
@@ -385,7 +534,11 @@ describe("新消息通过 Notifier 提醒对方", () => {
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const message = await chat.send(worker, ctx.assignment.id, "通知发不出去也要送到");
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "通知发不出去也要送到",
+    );
 
     expect(message.body.text).toBe("通知发不出去也要送到");
     expect(
@@ -400,9 +553,193 @@ describe("新消息通过 Notifier 提醒对方", () => {
   });
 });
 
+describe("Worker 发出的新消息提醒 Organization 的相关 Member（#106）", () => {
+  /** 只看 chatMessage 事件：Grab 等其他流程也发通知。 */
+  function chatMessageUserIds(
+    items: FakeNotifier["items"],
+    since: number,
+  ): string[] {
+    return items
+      .slice(since)
+      .filter((n) => n.event.kind === "chatMessage")
+      .map((n) => n.userId);
+  }
+
+  it("Worker 发送后只提醒发布 Member（m1），不提醒 orgId、其他 Member 和发送者", async () => {
+    const { chat, notifier, assignment, org } = await orgGrabbedAssignment();
+    const before = notifier.items.length;
+
+    await chat.send(worker, assignment.id, "明天 9 点到");
+
+    expect(chatMessageUserIds(notifier.items, before)).toEqual(["m1"]);
+    // 任何情况都不 publish 给 orgId（非用户 id），也不打扰其他 Member
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id ||
+          n.userId === "creator" ||
+          n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
+  it("发布 Member 被移除后改发全部 admin，不再提醒被移除的人", async () => {
+    const { chat, repo, notifier, assignment, org } =
+      await orgGrabbedAssignment();
+    await repo.removeOrganizationMember(org.id, "m1");
+    const before = notifier.items.length;
+
+    await chat.send(worker, assignment.id, "改发管理员");
+
+    expect(chatMessageUserIds(notifier.items, before).sort()).toEqual([
+      "admin2",
+      "creator",
+    ]);
+    // 之后没有再发给被移除的 m1 或 orgId（Grab 时的 jobGrabbed 不算）
+    expect(
+      notifier.items
+        .slice(before)
+        .filter((n) => n.userId === org.id || n.userId === "m1"),
+    ).toEqual([]);
+  });
+
+  it("Member 发送后只提醒 Worker，不提醒其他 Member 也不提醒发送者", async () => {
+    const { chat, notifier, assignment, org } = await orgGrabbedAssignment();
+    const before = notifier.items.length;
+
+    // 由非发布人的 admin（creator）发送：若误走 recipientsFor，发布人 m1
+    // 会收到提醒，这里就能看出来
+    await chat.send(orgCreator, assignment.id, "成员只提醒 Worker");
+
+    expect(chatMessageUserIds(notifier.items, before)).toEqual(["w1"]);
+    expect(
+      notifier.items
+        .slice(before)
+        .filter((n) => n.event.kind === "chatMessage")
+        .map((n) => n.userId),
+    ).not.toContain("m1");
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id ||
+          n.userId === "creator" ||
+          n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
+  it("发送者本人不在收件人里：Worker 兼任该 org 的 admin 时也不提醒自己", async () => {
+    const { chat, repo, notifier, assignment, org } =
+      await orgGrabbedAssignment();
+    // w1 同时是这个 org 的 admin，且发布人 m1 已被移除：改发全部 admin
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "w1",
+      role: "admin",
+    });
+    await repo.removeOrganizationMember(org.id, "m1");
+    const before = notifier.items.length;
+
+    await chat.send(worker, assignment.id, "别提醒我自己");
+
+    expect(chatMessageUserIds(notifier.items, before).sort()).toEqual([
+      "admin2",
+      "creator",
+    ]);
+  });
+
+  it("通知写入失败不影响发送：消息照常入库，每个收件人只记一条日志", async () => {
+    const ctx = await orgGrabbedAssignment();
+    const chat = createChat({
+      clock: ctx.clock,
+      repo: ctx.repo,
+      store: ctx.store,
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "通知发不出去也要送到",
+    );
+
+    expect(message.body.text).toBe("通知发不出去也要送到");
+    // 只提醒 m1 一个收件人，也只记一条日志
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(error.mock.calls)).not.toContain(
+      "notification channel down",
+    );
+    error.mockRestore();
+  });
+
+  it("多个收件人时逐个 publish：一个失败不影响下一个，每个各记一条日志", async () => {
+    const ctx = await orgGrabbedAssignment();
+    // 发布人 m1 被移除后改发两个 admin
+    await ctx.repo.removeOrganizationMember(ctx.org.id, "m1");
+    const attempted: string[] = [];
+    class RecordingFailsNotifier extends FakeNotifier {
+      publish(userId: string): Promise<void> {
+        attempted.push(userId);
+        return Promise.reject(new Error("notification channel down"));
+      }
+    }
+    const chat = createChat({
+      clock: ctx.clock,
+      repo: ctx.repo,
+      store: ctx.store,
+      notifier: new RecordingFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "两个 admin 都要试",
+    );
+
+    expect(message.body.text).toBe("两个 admin 都要试");
+    expect(attempted.sort()).toEqual(["admin2", "creator"]);
+    expect(error).toHaveBeenCalledTimes(2);
+    error.mockRestore();
+  });
+
+  it("收件人解析查库失败：消息已入库，send 不抛错，只记一条日志", async () => {
+    const ctx = await orgGrabbedAssignment();
+    const repo = Object.create(ctx.repo) as typeof ctx.repo;
+    repo.getOrganization = () => Promise.reject(new Error("db down"));
+    const chat = createChat({
+      clock: ctx.clock,
+      repo,
+      store: ctx.store,
+      notifier: ctx.notifier,
+    });
+    const before = ctx.notifier.items.length;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "查库失败也要送到",
+    );
+
+    expect(message.body.text).toBe("查库失败也要送到");
+    expect(
+      (await ctx.store.listByAssignment(ctx.assignment.id)).map(
+        (m) => m.body.text,
+      ),
+    ).toEqual(["查库失败也要送到"]);
+    expect(ctx.notifier.items.length).toBe(before);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(error.mock.calls)).not.toContain("db down");
+    error.mockRestore();
+  });
+});
+
 describe("chat.send 落库", () => {
   it("被拒的正文不写库、不发通知（除 Grab 通知外没有别的）", async () => {
-    const { chat, store, notifier, job, assignment } = await grabbedAssignment();
+    const { chat, store, notifier, job, assignment } =
+      await grabbedAssignment();
 
     for (const bad of ["a\tb", "a\0b", "", "   ", "a".repeat(2001), 42]) {
       await expect(chat.send(worker, assignment.id, bad)).rejects.toThrow();

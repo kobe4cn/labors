@@ -5,6 +5,7 @@ import type {
   Assignment,
   AssignmentPrecondition,
   AssignmentStatus,
+  Repository,
 } from "../ports";
 import { hasPendingVariation } from "../variation";
 import type { MarketplaceContext } from "./context";
@@ -93,7 +94,15 @@ export async function completeAcceptance(
  * 不看 publishedBy 有没有值：没记发布人的 Organization Job 也发管理员。
  */
 export async function recipientsFor(
-  ctx: MarketplaceContext,
+  ctx: {
+    repo: Pick<
+      Repository,
+      | "getOrganization"
+      | "getJob"
+      | "getOrganizationMember"
+      | "listOrganizationMembers"
+    >;
+  },
   requesterId: string,
   jobId: string,
 ): Promise<string[]> {
