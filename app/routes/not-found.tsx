@@ -23,9 +23,10 @@ export async function action({ request }: Route.ActionArgs) {
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
     // 保留 return 而不是 throw（#698 拆 3 的结论）：组件返回 null、不读
-    // actionData；改成 throw 会冒泡到 root ErrorBoundary 渲染出带样式的
-    // 错误页，而且 action 出错时框架不跑 root loader，错误页语言会回落
-    // en。裸 403 已经足够。
+    // actionData。return 时 action 正常结束，框架照常跑 loader（含 root
+    // loader），本路由 loader 恒抛 404，得到「403 状态码 + 跟随用户语言的
+    // 404 页」；改成 throw 时框架不跑 root loader，错误页语言回落 en。
+    //（#927 验收用 createStaticHandler 实测。）
     return forbidden;
   }
   let lang: Lang = "en";

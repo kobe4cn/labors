@@ -15,6 +15,7 @@ import {
   safeRedirectTo,
 } from "../auth/session.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { getLang } from "../i18n/lang.server";
 import { t, type Lang, type MessageKey } from "../i18n";
@@ -306,11 +307,9 @@ export default function Login() {
   const rawActionData = useActionData<typeof action>();
   // 只认对象类型的 actionData：action return 裸 403 Response 时空 body 被
   // 解析成 ""（#226），null 等退化值同样不读字段，按没有 actionData 处理，
-  // 渲染初始登录状态。
-  const actionData: ActionData | undefined =
-    typeof rawActionData === "object" && rawActionData !== null
-      ? rawActionData
-      : undefined;
+  // 渲染初始登录状态。判断用共用的 formResultOf（#698：删掉判断时只有它
+  // 的单测会红，渲染测试挡不住——renderStep 全是可选链）。
+  const actionData = formResultOf(rawActionData);
   const step: Step = actionData?.step ?? "phone";
   const redirectTo = actionData?.redirectTo ?? loaderRedirectTo;
 
