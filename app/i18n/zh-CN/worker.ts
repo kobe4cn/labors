@@ -86,6 +86,18 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.pending.hint": "Requester 回应后才能提交完工凭证。",
   "worker.assignment.variation.pending.amountLabel": "追加金额",
   "worker.assignment.variation.pending.noteLabel": "追加说明",
+  // 最后一条 Variation 被拒（含超时视为拒绝，#403 拆 2/2）：被拒提示、
+  // 免责退出按钮与 Call-out Fee 预算（金额由 loader formatNzd 后拼接）。
+  "worker.assignment.variation.rejected.title": "Variation 已被拒绝",
+  "worker.assignment.variation.rejected.timeoutHint":
+    "Requester 未在 2 小时内回应，这条 Variation 超时视为拒绝。",
+  "worker.assignment.variation.rejected.refreshHint":
+    "稍后刷新本页即可继续提交完工凭证。",
+  "worker.assignment.variation.withdraw.submit": "免责退出",
+  "worker.assignment.variation.withdraw.callOutFee":
+    "本次退出可得的 Call-out Fee：",
+  "worker.assignment.variation.withdraw.noCallOutFee":
+    "本次退出不支付 Call-out Fee。",
   "worker.assignment.variation.error.amount.invalidPrice": "请输入有效的金额。",
   "worker.assignment.variation.error.amount.priceNotPositive": "金额必须大于 0。",
   "worker.assignment.variation.error.amount.priceTooHigh": "金额超出上限。",
