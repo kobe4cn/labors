@@ -129,7 +129,7 @@ export function getServerMarketplace(): Marketplace {
     disputes: getServerDisputeStore(),
     // #355 的 5 个工作日超时规则注入生产（#356）、#758 的另派返修单
     // 5 个工作日超时规则、#333 的 Recovery 90 天
-    // 滞留规则、#391 的 Job 过期规则（#393 接线）、#648 的新 Job 推送
+    // 滞留规则、#391 的 Job 过期规则（#393 接线）、#825 的新 Job 推送
     // 规则（#826 接线）：都在 advanceToNow 的
     // exclusive("advance") 锁里执行，规则内部不能再包 repo.exclusive。
     // store 与 getServerWarrantyClaims 用同一个单例，repo 与
