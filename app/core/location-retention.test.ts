@@ -104,6 +104,7 @@ async function assignmentWithLocations(
     rejections: 0,
     variations: 0,
     variationPending: false,
+    disputed: false,
   });
   if (updated === undefined) {
     throw new Error("前置 transitionAssignment 意外返回 undefined");

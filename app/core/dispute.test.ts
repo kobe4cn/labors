@@ -11,6 +11,7 @@ import {
 } from "./fakes";
 import { balances, type LedgerEntry } from "./ledger";
 import { createMarketplace } from "./marketplace";
+import { preconditionOf } from "./marketplace/shared";
 import {
   createDisputes,
   DisputeStateError,
@@ -594,6 +595,35 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(record.reworkOrderedAt).toBeUndefined();
     expect(record.verdictKind).toBe("payWorker");
     expect(await repo.listLedgerEntries()).toEqual(after);
+  });
+
+  it("Rework 后用 Dispute 前读到的 rejected 旧快照条件写入：返回 undefined，disputedAt 与状态不变（#659 review：ABA）", async () => {
+    const ctx = await rejectedCtx();
+    const { disputes, repo, marketplace, clock } = ctx;
+    // 旧快照：还没有 disputedAt 的 rejected
+    const stale = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stale);
+    expect(stale.disputedAt).toBeUndefined();
+
+    clock.advance(60_000);
+    const disputed = await marketplace.raiseDispute("w1", ctx.assignmentId);
+    await disputes.orderRework("operator-1", ctx.assignmentId);
+
+    clock.advance(60_000);
+    expect(
+      await repo.transitionAssignment(
+        { ...stale, status: "disputed", disputedAt: clock.now() },
+        preconditionOf("rejected", stale),
+      ),
+    ).toBeUndefined();
+    expect(
+      await repo.transitionAssignment(stale, preconditionOf("rejected", stale)),
+    ).toBeUndefined();
+
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("rejected");
+    expect(stored.disputedAt).toEqual(disputed.disputedAt);
   });
 
   it("Assignment 不是 disputed（rejected）时下 Rework：抛 DisputeStateError，不留记录、不动账（#548）", async () => {

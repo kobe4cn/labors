@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -1005,6 +1005,10 @@ export class PostgresRepository implements Repository {
           expected.variationPending
             ? sql`${schema.assignments.variations} -> -1 ->> 'status' = 'pending'`
             : sql`(${schema.assignments.variations} -> -1 ->> 'status') IS DISTINCT FROM 'pending'`,
+          // #659 review：ABA——Dispute → Rework 回到 rejected 只多了 disputedAt
+          expected.disputed
+            ? isNotNull(schema.assignments.disputedAt)
+            : isNull(schema.assignments.disputedAt),
         ),
       )
       .returning();
