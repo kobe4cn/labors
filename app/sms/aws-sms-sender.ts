@@ -21,6 +21,20 @@ export interface AwsSmsClientOptions {
 }
 
 /**
+ * 客户端的超时与重试上限（毫秒 / 次）：SDK 默认不超时（requestTimeout=0）
+ * 且最多发 3 次。短信在登录的同步路径上，AWS 不响应时请求会一直挂着，
+ * 重试还可能重复发短信，所以收紧成连接 3 秒、单次请求 5 秒、最多 2 次
+ *（#795）。throwOnRequestTimeout 必须为 true：@smithy/node-http-handler
+ * 默认在 requestTimeout 到点时只打一条警告、请求照样挂着，不会失败。
+ */
+export const AWS_SMS_CLIENT_LIMITS = {
+  connectionTimeout: 3000,
+  requestTimeout: 5000,
+  throwOnRequestTimeout: true,
+  maxAttempts: 2,
+} as const;
+
+/**
  * 建 AWS Pinpoint SMS Voice v2 客户端：只构造不发请求。
  * 只在服务端装配时调用，不要在模块顶层建实例（npm run build 会静态
  * 执行模块，写法同 app/photos/s3-photo-store.ts 的 createS3Client）。
@@ -36,6 +50,12 @@ export function createAwsSmsClient(
       accessKeyId: options.accessKeyId,
       secretAccessKey: options.secretAccessKey,
     },
+    requestHandler: {
+      connectionTimeout: AWS_SMS_CLIENT_LIMITS.connectionTimeout,
+      requestTimeout: AWS_SMS_CLIENT_LIMITS.requestTimeout,
+      throwOnRequestTimeout: AWS_SMS_CLIENT_LIMITS.throwOnRequestTimeout,
+    },
+    maxAttempts: AWS_SMS_CLIENT_LIMITS.maxAttempts,
   });
 }
 
