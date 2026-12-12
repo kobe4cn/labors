@@ -91,6 +91,18 @@ export default {
     "You can submit completion evidence once the requester responds.",
   "worker.assignment.variation.pending.amountLabel": "Additional amount",
   "worker.assignment.variation.pending.noteLabel": "Details",
+  // 最后一条 Variation 被拒（含超时视为拒绝，#403 拆 2/2）：被拒提示、
+  // 免责退出按钮与 Call-out Fee 预算（金额由 loader formatNzd 后拼接）。
+  "worker.assignment.variation.rejected.title": "Variation rejected",
+  "worker.assignment.variation.rejected.timeoutHint":
+    "The requester didn't respond within 2 hours, so this variation is treated as rejected.",
+  "worker.assignment.variation.rejected.refreshHint":
+    "Refresh this page shortly to submit completion evidence again.",
+  "worker.assignment.variation.withdraw.submit": "Withdraw without penalty",
+  "worker.assignment.variation.withdraw.callOutFee":
+    "Call-out Fee for withdrawing:",
+  "worker.assignment.variation.withdraw.noCallOutFee":
+    "No Call-out Fee is paid for withdrawing.",
   "worker.assignment.variation.error.amount.invalidPrice":
     "Enter a valid amount.",
   "worker.assignment.variation.error.amount.priceNotPositive":

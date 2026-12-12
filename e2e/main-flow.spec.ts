@@ -30,6 +30,8 @@ import {
   publishE2eJob,
   publishE2eOverlappingJob,
   rejectOnce,
+  rejectVariation,
+  proposeVariation,
   runE2ePayout,
   submitE2eCredential,
   submitEvidence,
@@ -1441,6 +1443,93 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("NZ$50.00")).toBeVisible();
     await expect(requester.getByText("NZ$2.50")).toBeVisible();
     await expect(requester.getByText("NZ$6.30")).toBeVisible();
+  });
+
+  // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立
+  // 新工单（不动主链路）。提出 / 拒绝的 UI 路径已由上面 #399 / #602 的
+  // 用例覆盖，这里直调命令把单推到「最后一条被拒」，专测 Worker 页的
+  // 被拒提示、免责退出按钮（Call-out Fee 为 0 → 「不支付」）与 withdrawn
+  // 终态（徽标、时间线、「我的工单」分段）。超时视为拒绝的路径要等 2
+  // 小时，e2e 测不了，只在路由测试里覆盖。
+  test("Variation 被拒绝 → Worker 免责退出（#403 拆 2/2）", async () => {
+    const page = workerPage!;
+    const withdrawJob = await publishE2eJob("requester-1", "E2E withdraw job");
+    const withdrawAssignment = await grabAndCheckIn("worker-1", withdrawJob.id);
+    await proposeVariation("worker-1", withdrawAssignment.id, {
+      amount: 5000,
+      note: "Need to replace the tap washer.",
+    });
+    await rejectVariation("requester-1", withdrawAssignment.id);
+
+    // 1. 被拒后的 Worker 详情页：被拒提示、免责退出按钮（e2e 夹具的
+    //    签到不带定位、早于时间窗 → Call-out Fee 为 0，注明不支付）、
+    //    完工凭证表单（继续按原价做）与提出 Variation 的表单同时都在，
+    //    待批准卡片不再显示。
+    await page.goto(`/worker/assignments/${withdrawAssignment.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Variation rejected" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Withdraw without penalty" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No Call-out Fee is paid for withdrawing."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Send for approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toHaveCount(0);
+
+    // 2. 点「免责退出」：状态徽标变灰色的 Withdrawn（x-circle），退出
+    //    按钮与两张表单都消失；时间线前两步 done、其余 upcoming
+    //    （withdrawn 没有 current 步）。
+    await page.getByRole("button", { name: "Withdraw without penalty" }).click();
+    await expect(page.getByText("Withdrawn", { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Withdraw without penalty" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Send for approval" }),
+    ).toHaveCount(0);
+    const steps = page.locator("ol li");
+    await expect(steps).toHaveCount(5);
+    await expect(steps.nth(0)).toContainText("Grabbed");
+    await expect(steps.nth(0).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(steps.nth(1)).toContainText("Checked in");
+    await expect(steps.nth(1).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(steps.nth(2)).toContainText("Evidence submitted");
+    await expect(steps.nth(2)).not.toHaveAttribute("aria-current");
+    // 前两步 done、其余 upcoming：按节点图标的状态色断言（done 用
+    // success、upcoming 用 muted；label / 时间也带 muted 类，不算进来）。
+    await expect(page.locator("ol li svg.text-success")).toHaveCount(2);
+    await expect(page.locator("ol li svg.text-muted-foreground")).toHaveCount(3);
+
+    // 3. 「我的工单」：这张单归到已完成一段，徽标灰色 neutral 的
+    //    Withdrawn，不在进行中。
+    await page.goto("/worker/assignments");
+    const card = page.locator(
+      `a[href="/worker/assignments/${withdrawAssignment.id}"]`,
+    );
+    await expect(card).toBeVisible();
+    await expect(card.getByText("Withdrawn", { exact: true })).toBeVisible();
+    const inProgress = page.locator("section", {
+      has: page.getByRole("heading", { name: "In progress" }),
+    });
+    await expect(
+      inProgress.locator(`a[href="/worker/assignments/${withdrawAssignment.id}"]`),
+    ).toHaveCount(0);
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
