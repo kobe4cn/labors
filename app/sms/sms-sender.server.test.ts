@@ -63,7 +63,9 @@ describe("getServerSmsSender", () => {
     expect(caught).toBeInstanceOf(Error);
     const message = (caught as Error).message;
     expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
-    expect(message).toContain("缺");
+    // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
+    // 单查变量名查不出 missing 判断错）。
+    expect(message).toContain("缺：AWS_SMS_ORIGINATION_IDENTITY。");
     // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
     expect(message).not.toContain("AKID-value-xyzzy");
     expect(message).not.toContain("SECRET-value-xyzzy");
@@ -136,7 +138,9 @@ describe("getServerSmsSender", () => {
       expect(caught).toBeInstanceOf(Error);
       const message = (caught as Error).message;
       expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
-      expect(message).toContain("缺");
+      // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
+      // 单查变量名查不出 missing 判断错）。
+      expect(message).toContain("缺：AWS_SMS_ORIGINATION_IDENTITY。");
       // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
       expect(message).not.toContain("AKID-value-xyzzy");
       expect(message).not.toContain("SECRET-value-xyzzy");

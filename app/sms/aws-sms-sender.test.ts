@@ -127,6 +127,7 @@ describe("createAwsSmsClient", () => {
     expect(AWS_SMS_CLIENT_LIMITS).toEqual({
       connectionTimeout: 3000,
       requestTimeout: 5000,
+      throwOnRequestTimeout: true,
       maxAttempts: 2,
     });
     // maxAttempts 与超时都从客户端配置读回：实现里去掉任何一项，这里
@@ -140,12 +141,15 @@ describe("createAwsSmsClient", () => {
       configProvider: Promise<{
         connectionTimeout?: unknown;
         requestTimeout?: unknown;
+        throwOnRequestTimeout?: unknown;
       }>;
     };
     await expect(handler.configProvider).resolves.toEqual(
       expect.objectContaining({
         connectionTimeout: AWS_SMS_CLIENT_LIMITS.connectionTimeout,
         requestTimeout: AWS_SMS_CLIENT_LIMITS.requestTimeout,
+        // 不设它，请求超时到点只打警告、请求照样挂着（#795 审查）。
+        throwOnRequestTimeout: true,
       }),
     );
   });
