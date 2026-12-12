@@ -209,6 +209,31 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No jobs yet")).toBeVisible();
   });
 
+  // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
+  // 拆 3/3 接上）。用浏览器 context 带登录 cookie 直接 POST，断言状态码、
+  // 响应头和响应体。e2e 环境没配 ADDRESSFINDER_*，两个 intent 都回落
+  // unavailable（200，不报 500）；每个响应都带 Cache-Control: private, no-store。
+  test("地址查询资源路由：requester-1 直接 POST suggest / resolve 得 200 unavailable 且不缓存（#829）", async () => {
+    const page = requesterPage!;
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+
+    const suggest = await page.request.post("/requester/address-lookup", {
+      form: { intent: "suggest", q: "Queen St" },
+      headers: { Origin: origin },
+    });
+    expect(suggest.status()).toBe(200);
+    expect(await suggest.json()).toEqual({ status: "unavailable" });
+    expect(suggest.headers()["cache-control"]).toBe("private, no-store");
+
+    const resolve = await page.request.post("/requester/address-lookup", {
+      form: { intent: "resolve", id: "2-.F.1W.p.0Bnrq" },
+      headers: { Origin: origin },
+    });
+    expect(resolve.status()).toBe(200);
+    expect(await resolve.json()).toEqual({ status: "unavailable" });
+    expect(resolve.headers()["cache-control"]).toBe("private, no-store");
+  });
+
   test("发布页：生产构建没有支付网关，显示 Online payments are not available yet", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs/new");
@@ -699,6 +724,17 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
+  });
+
+  // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
+  test("地址查询资源路由：worker-1 直接 POST 得 403（#829）", async () => {
+    const page = workerPage!;
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    const response = await page.request.post("/requester/address-lookup", {
+      form: { intent: "suggest", q: "Queen St" },
+      headers: { Origin: origin },
+    });
+    expect(response.status()).toBe(403);
   });
 
   // Worker 侧（#235，票面 Browser check）：可抢列表 → 详情抢单 → Assignment

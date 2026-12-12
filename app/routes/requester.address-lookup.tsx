@@ -1,0 +1,123 @@
+// /requester/address-lookup（#829，#441 拆 2/3，ADR 0011）：发布页的地址
+// 查询资源路由，没有页面组件。POST 两种 intent（#441 人的决定：地址不进
+// URL 和访问日志）：suggest 按片段查候选；resolve 按候选 id 取详情并把
+// suburb / city 映射成 LINZ 中心点表的规范名（ADR 0009），映射不到返回
+// unmatched、不回上游原名（页面退回手动输入，别把查不到的 suburb 填进
+// 表单发布出 Service Area 外的 Job）。服务不可用或没配 Key 返回
+// unavailable（200）：补全是增强，不能把发布页拖成 500。地址是隐私数据：
+// 不写日志、响应不进共享缓存。
+import { data } from "react-router";
+import type { Route } from "./+types/requester.address-lookup";
+
+import { getServerAddressLookup } from "../address/address-lookup.server";
+import { requireRole } from "../auth/session.server";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
+
+// 地址片段指向用户家里的位置：与照片同款缓存策略（照 app/routes/photos.tsx），
+// 查询结果只给当前会话，不进共享缓存。直接 POST 资源路由时 React Router
+// 不走 headers() 导出（只有 .data 请求经过它），所以 action 的每个 data()
+// 都自带 NO_STORE；headers() 保留给 .data 路径。
+const NO_STORE = { "Cache-Control": "private, no-store" };
+
+export function headers() {
+  return NO_STORE;
+}
+
+// q 的字符白名单（本票 sandcastle:decided 评论，选项 A）：ASCII 字母数字、
+// 半角空格、, . ' ’ & / -，加 Latin-1 与 Latin Extended-A 的字母（含毛利
+// 语长音 ā ē ī ō ū，不含 × ÷）。挡住 C0 / DEL、反斜杠、@、:、全角与
+// 近形斜杠、BOM、U+3164 填充符等；parseStrictText 挡不住其中几种，不用它。
+const QUERY_WHITELIST = /^[A-Za-z0-9 ,.'’&\/\-À-ÖØ-öø-ſ]*$/;
+// AddressFinder 的候选 id（pxid，形如 2-.F.1W.p.0Bnrq）。
+const ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * 地址片段校验：一律查 trim 之前的原串——trim 只去首尾，夹在中间的控制
+ * 字符、BOM 会留下。白名单外加两条：`/` 在白名单里（NZ 门牌的 2/15 写
+ * 法），但开头 `/` 与含 `//` 的串拒（协议相对 / 路径形态）。长度：原串
+ * 上限 200（适配器不限制长度，超长会原样发给 AddressFinder），trim 后
+ * 3–100。返回 trim 后的串，无效返回 undefined。
+ */
+export function parseLookupQuery(v: unknown): string | undefined {
+  if (typeof v !== "string" || v.length > 200) return undefined;
+  if (!QUERY_WHITELIST.test(v)) return undefined;
+  if (v.startsWith("/") || v.includes("//")) return undefined;
+  const query = v.trim();
+  // 原串开头是空白时，trim 后才露出开头的 /（如 " /evil.com"）：再查一次。
+  if (query.startsWith("/")) return undefined;
+  return query.length >= 3 && query.length <= 100 ? query : undefined;
+}
+
+/**
+ * 候选 id 校验：只认 pxid 形状（字母数字、. _ -，1–64 位）。形状不对按
+ * 「没选中候选」处理，返回 undefined。不 trim——空白本身就是形状错误。
+ */
+export function parseLookupId(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  return ID_PATTERN.test(v) ? v : undefined;
+}
+
+export async function action({ request }: Route.ActionArgs) {
+  // 跨站 POST 不能拿用户会话去查地址：先挡来源（资源路由没有 default，
+  // return 裸 403 即可，写法同 app/routes/logout.tsx）。再挡角色，之后才
+  // 组装 AddressLookup——只配一个凭据时 getServerAddressLookup 抛错走
+  // 500，不吞成 unavailable，也不先用 isAddressLookupConfigured() 预判
+  //（#938 验收后续项：那会在生产环境静默关掉补全）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    return forbidden;
+  }
+  await requireRole(request, "requester");
+  const lookup = getServerAddressLookup();
+  const form = await readFormData(request);
+  const intent = form.get("intent");
+  if (intent === "suggest") {
+    // 无效片段按「没有候选」处理（200），不打上游：页面照常手动输入，
+    // 恶意输入与普通打错字行为一致，不泄露校验细节。
+    const query = parseLookupQuery(form.get("q"));
+    if (query === undefined) {
+      return data({ status: "ok", suggestions: [] }, { status: 200, headers: NO_STORE });
+    }
+    const result = await lookup.suggest(query);
+    if (!result.ok) {
+      return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
+    }
+    return data(
+      { status: "ok", suggestions: result.suggestions },
+      { status: 200, headers: NO_STORE },
+    );
+  }
+  if (intent === "resolve") {
+    // 无效 id 同样按「映射不到」处理（200）：页面退回手动输入。
+    const id = parseLookupId(form.get("id"));
+    if (id === undefined) {
+      return data({ status: "unmatched" }, { status: 200, headers: NO_STORE });
+    }
+    const result = await lookup.details(id);
+    // port 约定不抛错、不区分未知 id 与服务不可用，按不可用处理。
+    if (!result.ok) {
+      return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
+    }
+    // nz-suburbs 的数据约 234KB 且模块加载即建索引：动态 import，不在
+    // 模块顶层引入（先例 app/routes/requester.jobs.new.tsx 的 lookupSuburb）。
+    const { resolveSuburb } = await import("../core/nz-suburbs");
+    const mapped = resolveSuburb(result.address.suburb, result.address.city);
+    if (mapped === undefined) {
+      return data({ status: "unmatched" }, { status: 200, headers: NO_STORE });
+    }
+    return data(
+      {
+        status: "ok",
+        address: {
+          street: result.address.street,
+          suburb: mapped.suburb,
+          city: mapped.city,
+          postcode: result.address.postcode,
+        },
+      },
+      { status: 200, headers: NO_STORE },
+    );
+  }
+  return data({ status: "invalid" }, { status: 400, headers: NO_STORE });
+}
