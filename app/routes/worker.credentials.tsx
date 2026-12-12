@@ -28,6 +28,7 @@ import {
 } from "../core/credential";
 import type { CredentialType } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
+import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
@@ -98,7 +99,9 @@ export async function loader({ request }: Route.LoaderArgs) {
     expiresOn:
       credential.expiresAt === undefined
         ? null
-        : localDayKey(credential.expiresAt),
+        : // expiresAt 是「最后有效日的次日 NZ 00:00」（#497 parseExpiryDate），
+          // 显示 Operator 填的那一天要往前退 1 毫秒再取日期，否则晚一天。
+          localDayKey(new Date(credential.expiresAt.getTime() - 1)),
     licenceNumber: credential.licenceNumber,
   }));
   return {
@@ -125,7 +128,12 @@ export async function action({ request }: Route.ActionArgs) {
   const form = await readFormData(request);
   // 没有照片（缺字段、字符串、空文件）挡 400：照片是申请的必填项。
   const photoEntry = form.get("photo");
-  if (!(photoEntry instanceof File) || photoEntry.size === 0) {
+  // 单张上限同完工凭证（MAX_PHOTO_BYTES，10 MB）：超了 400、不存照片。
+  if (
+    !(photoEntry instanceof File) ||
+    photoEntry.size === 0 ||
+    photoEntry.size > MAX_PHOTO_BYTES
+  ) {
     return data({ error: "rejected" as const }, { status: 400 });
   }
   const photo = {

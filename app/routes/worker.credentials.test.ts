@@ -17,6 +17,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import { reviewWorkerCredential } from "../core/credential";
+import { parseExpiryDate } from "../operator/credential-review-form";
+import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import { InMemoryPhotoStore } from "../core/fakes/photo-store";
 import type { Route } from "./+types/worker.credentials";
 import { controlChars } from "../test/malicious-inputs";
@@ -317,6 +319,8 @@ describe("/worker/credentials loader：状态与到期提醒（假时钟）", ()
     data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
     expect(data.rows[0].state).toBe("expiringSoon");
     const html = renderPage(Page, data);
+    // 顶部提醒本身（role="alert"）出现，而不只是状态徽章的同名文字。
+    expect(html).toContain('role="alert"');
     expect(html).toContain("Expiring soon");
     // 2027-03-12T08:00Z 是 NZ 本地 12 Mar 21:00（NZDT +13），localDayKey 2027-03-12。
     expect(html).toContain("2027-03-12");
@@ -332,6 +336,40 @@ describe("/worker/credentials loader：状态与到期提醒（假时钟）", ()
     data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
     expect(data.rows[0].state).toBe("expired");
     expect(renderPage(Page, data)).not.toContain('role="alert"');
+  });
+});
+
+describe("/worker/credentials loader：到期日显示与 Operator 填的日期一致", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("Operator 填 2027-02-01（入库为次日 NZ 00:00）：列表与提醒都显示 2027-02-01，不是 2027-02-02", async () => {
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const pending = await seedCredential("worker-1");
+    // 用 Operator 审核页的真实解析造 expiresAt（「当天整天有效」）。
+    const expiresAt = parseExpiryDate("2027-02-01", T0);
+    expect(expiresAt).not.toBeNull();
+    const result = await reviewWorkerCredential(
+      { repo: workerRouteState.repo!, clock: { now: () => new Date() } },
+      "operator-1",
+      pending.id,
+      { status: "verified", expiresAt: expiresAt! },
+    );
+    expect(result.ok).toBe(true);
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(data.rows[0].state).toBe("expiringSoon");
+    expect(data.rows[0].expiresOn).toBe("2027-02-01");
+    const html = renderPage(Page, { ...data, lang: "zh-CN" });
+    expect(html).toContain("将于2027-02-01到期");
+    expect(html).not.toContain("2027-02-02");
   });
 });
 
@@ -371,6 +409,26 @@ describe("/worker/credentials action：提交申请", () => {
     const cookie = await workerCookie(commitLogin);
     const fd = applyForm();
     fd.delete("photo");
+
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+      data: unknown;
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ error: "rejected" });
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("照片超过 MAX_PHOTO_BYTES：400 通用错误码，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const fd = applyForm();
+    fd.set(
+      "photo",
+      new File([new Uint8Array(MAX_PHOTO_BYTES + 1)], "big.jpg", { type: "image/jpeg" }),
+    );
 
     const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
       data: unknown;
