@@ -20,6 +20,7 @@
     "e2e": "tsx e2e/run.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-pinpoint-sms-voice-v2": "^3.1187.0",
     "@aws-sdk/client-s3": "^3.1187.0",
     "@fontsource-variable/inter": "^5.3.1",
     "@react-router/node": "^8.5.3",
