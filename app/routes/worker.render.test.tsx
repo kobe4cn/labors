@@ -1,12 +1,12 @@
 // Worker 外壳渲染测试（#301 验收标准 2、#385 验收标准 1/2、#797 验收标准
-// 1/2）：底部导航「我的工单」链接到 /worker/assignments；/worker/assignments
-// 与 /worker/assignments/:id 都高亮「我的工单」且页头标题切到「我的工单」，
-// /worker/jobs* 高亮「抢单」、标题是 Jobs／可抢工单，/worker/me 高亮「我的」
-// 且顶栏标题切换。路由表里 worker/assignments 与 worker/assignments/:id
-// 是布局下的平级兄弟（不是父子），高亮只能按 pathname 前缀判断（判定抽成
-// worker.tsx 的 workerShellState 纯函数，一并直测）。写法照
-// app/routes/operator.render.test.tsx（createRoutesStub + hydrationData），
-// 布局挂进 stub、子路由留空壳。
+// 1/2、#836 顶栏通知铃铛）：底部导航「我的工单」链接到 /worker/assignments；
+// /worker/assignments 与 /worker/assignments/:id 都高亮「我的工单」且页头标题
+// 切到「我的工单」，/worker/jobs* 高亮「抢单」、标题是 Jobs／可抢工单，
+// /worker/me 高亮「我的」且顶栏标题切换。路由表里 worker/assignments 与
+// worker/assignments/:id 是布局下的平级兄弟（不是父子），高亮只能按
+// pathname 前缀判断（判定抽成 worker.tsx 的 workerShellState 纯函数，
+// 一并直测）。写法照 app/routes/operator.render.test.tsx（createRoutesStub +
+// hydrationData），布局挂进 stub、子路由留空壳。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -14,7 +14,12 @@ import { describe, expect, it } from "vitest";
 import WorkerLayout, { workerShellState } from "./worker";
 import type { Lang } from "../i18n";
 
-function renderLayout(lang: Lang, initialEntry: string): string {
+/** 布局的 loaderData：unreadCount 只在铃铛用例里喂（#836），其余靠 ?? 0 兜底。 */
+function renderLayout(
+  lang: Lang,
+  initialEntry: string,
+  layoutData: { lang: Lang; unreadCount?: number } = { lang },
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/worker",
@@ -58,7 +63,7 @@ function renderLayout(lang: Lang, initialEntry: string): string {
     <Stub
       initialEntries={[initialEntry]}
       hydrationData={{
-        loaderData: { "routes/worker": { lang } },
+        loaderData: { "routes/worker": layoutData },
       }}
     />,
   );
@@ -148,6 +153,34 @@ describe.each([
     const html = renderLayout(lang, path);
 
     expect(html).toMatch(new RegExp(`<h1[^>]*>${title}</h1>`));
+  });
+});
+
+describe("/worker 外壳渲染：顶栏通知铃铛（#836）", () => {
+  it("布局数据带 unreadCount: 2 时，顶栏有指向通知页的链接，aria-label 带未读数、角标显示 2", () => {
+    const html = renderLayout("en", "/worker/jobs", { lang: "en", unreadCount: 2 });
+
+    expect(html).toContain('href="/worker/notifications"');
+    expect(html).toContain('aria-label="Notifications (2 unread)"');
+    expect(html).toMatch(/<span[^>]*aria-hidden="true"[^>]*>2<\/span>/);
+  });
+
+  it("zh-CN：aria-label 是「通知（2 条未读）」（括号全角）", () => {
+    const html = renderLayout("zh-CN", "/worker/jobs", {
+      lang: "zh-CN",
+      unreadCount: 2,
+    });
+
+    expect(html).toContain('aria-label="通知（2 条未读）"');
+  });
+
+  it("布局数据没有 unreadCount（只喂 lang）时角标不显示，aria-label 不带数", () => {
+    const html = renderLayout("zh-CN", "/worker/jobs");
+
+    expect(html).toContain('href="/worker/notifications"');
+    expect(html).toContain('aria-label="通知"');
+    // 角标的 bg-primary 在 Worker 外壳里唯一（底栏选中项是 text-primary）。
+    expect(html).not.toContain("bg-primary");
   });
 });
 

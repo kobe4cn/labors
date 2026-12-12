@@ -4,6 +4,7 @@ import {
   NZ_SUBURB_CENTROIDS,
   buildCentroidIndex,
   lookupSuburb,
+  resolveSuburb,
 } from "./nz-suburbs";
 import {
   allMaliciousStrings,
@@ -207,5 +208,68 @@ describe("lookupSuburb × 恶意输入用例集（city 参数）", () => {
 
   it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
     expect(lookupSuburb("Ōtāhuhu", value)).toBeUndefined();
+  });
+});
+
+describe("resolveSuburb 规范名（#828）", () => {
+  it("输入简写和小写，返回表里的规范名与坐标：Mt Wellington + auckland", () => {
+    const canonical = NZ_SUBURB_CENTROIDS.find(
+      (entry) => entry.suburb === "Mount Wellington" && entry.city === "Auckland",
+    )!;
+    expect(resolveSuburb("Mt Wellington", "auckland")).toEqual(canonical);
+  });
+
+  it("city 填大区大城市也返回城镇规范名：Petone + Wellington 命中 city 为 Lower Hutt 的条目", () => {
+    const petone = NZ_SUBURB_CENTROIDS.find(
+      (entry) => entry.suburb === "Petone",
+    )!;
+    // LINZ 的 city 是所属城镇名：Petone 的城镇是 Lower Hutt，不是 Wellington。
+    expect(petone.city).toBe("Lower Hutt");
+    expect(resolveSuburb("Petone", "Wellington")).toEqual(petone);
+  });
+
+  it("与 lookupSuburb 同一输入查到同一坐标", () => {
+    const resolved = resolveSuburb("Mt Eden", "Auckland");
+    expect(resolved === undefined ? undefined : { lat: resolved.lat, lng: resolved.lng }).toEqual(
+      lookupSuburb("Mt Eden", "Auckland"),
+    );
+  });
+
+  it("返回的是副本：调用方改 suburb / city / 坐标不影响后续查表", () => {
+    const first = resolveSuburb("Ōtāhuhu", "Auckland")!;
+    first.suburb = "tampered";
+    first.city = "tampered";
+    first.lat = 0;
+    first.lng = 0;
+    expect(resolveSuburb("Ōtāhuhu", "Auckland")).toEqual({
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      lat: OTAHUHU.lat,
+      lng: OTAHUHU.lng,
+    });
+  });
+
+  it("表里没有的 suburb 返回 undefined", () => {
+    expect(resolveSuburb("Atlantis", "Auckland")).toBeUndefined();
+  });
+});
+
+describe("resolveSuburb × 恶意输入用例集（suburb 参数）", () => {
+  it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
+    expect(resolveSuburb(value, "Auckland")).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
+    expect(resolveSuburb(value, "Auckland")).toBeUndefined();
+  });
+});
+
+describe("resolveSuburb × 恶意输入用例集（city 参数）", () => {
+  it.each(allMaliciousStrings)("$label：一律返回 undefined", ({ value }) => {
+    expect(resolveSuburb("Ōtāhuhu", value)).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", ({ value }) => {
+    expect(resolveSuburb("Ōtāhuhu", value)).toBeUndefined();
   });
 });
