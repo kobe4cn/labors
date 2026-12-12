@@ -3529,5 +3529,79 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("Show original")).toHaveCount(0);
   });
 
+  // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
+  // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一
+  // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
+  // 言；用 worker-2 抢单，不占 worker-1 的并发名额（写法同上一条中文
+  // 内容用例）。
+  test("Operator Job 列表：全部 / 待确认 / 进行中筛选（#839）", async () => {
+    const page = operatorPage!;
+    const openJob = await publishE2eJob(
+      "requester-1",
+      "E2E operator list open job",
+    );
+    const goingJob = await publishE2eJob(
+      "requester-1",
+      "E2E operator list going job",
+    );
+    await grabAndCheckIn("worker-2", goingJob.id);
+
+    // 列表页：标题、表头齐全，两张新单都在（All 是默认筛选）。
+    await page.goto("/operator/jobs");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Jobs" }),
+    ).toBeVisible();
+    for (const header of [
+      "Title",
+      "Category",
+      "Location",
+      "Time Window",
+      "Job price",
+      "Status",
+      "Worker",
+    ]) {
+      await expect(
+        page.getByRole("columnheader", { name: header, exact: true }),
+      ).toBeVisible();
+    }
+    const openRow = page.getByRole("row", {
+      name: /E2E operator list open job/,
+    });
+    const goingRow = page.getByRole("row", {
+      name: /E2E operator list going job/,
+    });
+    await expect(openRow).toBeVisible();
+    // open 的单没人接：Worker 列是 Not assigned。
+    await expect(openRow).toContainText("Not assigned");
+    await expect(goingRow).toContainText("Assigned");
+
+    // 筛选 Open：只剩待确认的单（checkedIn 的那张不在），链接带
+    // aria-current。
+    await page
+      .getByRole("navigation", { name: "Filter by status" })
+      .getByRole("link", { name: "Open" })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/jobs\?status=open$/);
+    await expect(
+      page.getByRole("link", { name: "Open", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(openRow).toBeVisible();
+    await expect(goingRow).toHaveCount(0);
+
+    // 筛选 In progress：checkedIn 的那张在，open 的不在。
+    await page
+      .getByRole("navigation", { name: "Filter by status" })
+      .getByRole("link", { name: "In progress" })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/jobs\?status=inProgress$/);
+    await expect(goingRow).toBeVisible();
+    await expect(openRow).toHaveCount(0);
+
+    // 白名单外的 ?status= 回落 All：两张都在。
+    await page.goto("/operator/jobs?status=bogus");
+    await expect(openRow).toBeVisible();
+    await expect(goingRow).toBeVisible();
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });

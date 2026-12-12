@@ -33,6 +33,10 @@ const JOB_READ_EXEMPT = new Map<string, string>([
     "routes/worker.assignments.tsx",
     "Worker 自己的 Assignment 列表（#300）：门面没有「全部状态 Job」的查询，只取标题且逐字段下发",
   ],
+  [
+    "routes/operator.jobs.tsx",
+    "Operator 只读核对页（#612）：jobViewFor 对 Operator 本来就返回整个 Job（app/core/job-view.ts:70），loader 逐字段下发",
+  ],
 ]);
 
 const ACTION_EXPORT =
