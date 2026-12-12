@@ -84,9 +84,28 @@ function assignmentLoaderArgs(
   } as Route.LoaderArgs;
 }
 
-/** worker-1 已抢走的单（直接走 repo.claimJob）：返回 {job, assignment}。 */
-async function seedGrabbedAssignment() {
-  const job = await seedOpenJob(workerRouteState.repo!);
+/** 送货字段种子（#690）：形状与取值同 app/core/marketplace.test.ts 的
+ *  FULL_DELIVERY / app/db/seed-demo.ts 的演示单。 */
+const DELIVERY_JOB_SEED = {
+  dropoff: {
+    street: "128 Ponsonby Road",
+    suburb: "Ponsonby",
+    city: "Auckland",
+    postcode: "1011",
+  },
+  pickupReference: "PM-48213",
+  cargoSize: "12 lengths of 4.8 m timber",
+  cargoWeightKg: 180,
+};
+
+/** worker-1 已抢走的单（直接走 repo.claimJob）：返回 {job, assignment}；
+ *  delivery 时带 delivery 快照与送货字段（#690 的送货单种子）。 */
+async function seedGrabbedAssignment(options: { delivery?: boolean } = {}) {
+  const job = await seedOpenJob(
+    workerRouteState.repo!,
+    options.delivery ? snapshotOfPreset("delivery") : undefined,
+    options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
+  );
   const assignment = await workerRouteState.repo!.claimJob(
     job.id,
     "worker-1",
@@ -647,6 +666,243 @@ describe("/worker/assignments/:assignmentId 页面：地址卡片（#577）", ()
     expect(html).toContain("Address");
     expect(html).toContain("Mt Wellington, Auckland");
     expect(html).not.toContain("12 Main Street");
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：送货信息与取货（#690）", () => {
+  /** 一份 loader 的送货 hydration（grabbed：送货字段都在）。 */
+  const DELIVERY_HYDRATION = {
+    status: "grabbed" as const,
+    lang: "en" as const,
+    isDelivery: true,
+    pickupReference: "PM-48213",
+    dropoff: {
+      street: "128 Ponsonby Road",
+      suburb: "Ponsonby",
+      city: "Auckland",
+      postcode: "1011",
+    },
+    cargoSize: "12 lengths of 4.8 m timber",
+    cargoWeightKg: 180,
+  };
+
+  it("送货单：显示提货单号、送达地址、尺寸、重量；Check-in 区块换成取货文案", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, DELIVERY_HYDRATION);
+
+    expect(html).toContain("Pickup reference");
+    expect(html).toContain("PM-48213");
+    expect(html).toContain("Drop-off address");
+    expect(html).toContain("128 Ponsonby Road, Ponsonby, Auckland, 1011");
+    expect(html).toContain("Size");
+    expect(html).toContain("12 lengths of 4.8 m timber");
+    expect(html).toContain("Weight");
+    expect(html).toContain("180 kg");
+    // 取货区块（标题 / 按钮 / 照片标签）替代签到文案。
+    expect(html).toContain("Pick up");
+    expect(html).toContain("Photo at pickup");
+    expect(html).not.toContain("Check in");
+    expect(html).not.toContain("Photo before starting");
+  });
+
+  it("送货单取货后：照片卡标题是取货照片，显示取货时间与照片", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      ...DELIVERY_HYDRATION,
+      status: "checkedIn",
+      pickedUpAt: "10 Jan 2027, 9:00 pm",
+      beforePhotos: [{ src: "/photos/pickup-1" }],
+    });
+
+    expect(html).toContain("Photo at pickup");
+    expect(html).toContain("Picked up");
+    expect(html).toContain("10 Jan 2027, 9:00 pm");
+    expect(html).toContain("/photos/pickup-1");
+    expect(html).not.toContain("Photo before starting");
+  });
+
+  it("zh-CN 的送货单：取货区块与取货照片出现「取货」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      ...DELIVERY_HYDRATION,
+      lang: "zh-CN",
+      status: "checkedIn",
+      pickedUpAt: "2027年1月10日 9:00 pm",
+      beforePhotos: [{ src: "/photos/pickup-1" }],
+    });
+
+    expect(html).toContain("取货");
+    expect(html).toContain("提货单号");
+    expect(html).toContain("送达地址");
+    expect(html).not.toContain("到场签到");
+    expect(html).not.toContain("开工前照片");
+  });
+
+  it("非送货单：不渲染送货信息区块，Check-in 仍是签到文案", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "grabbed", lang: "en" });
+
+    expect(html).not.toContain("Pickup reference");
+    expect(html).not.toContain("Drop-off address");
+    expect(html).not.toContain("PM-48213");
+    expect(html).not.toContain("Size");
+    expect(html).not.toContain("Weight");
+    expect(html).not.toContain("Pick up");
+    expect(html).not.toContain("Photo at pickup");
+    expect(html).toContain("Check in");
+    expect(html).toContain("Photo before starting");
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：送货信息（#690）", () => {
+  /** loader 下发的 dropoff 形状（宽串写起来短）。 */
+  type DropoffData = {
+    street: string | null;
+    suburb: string | null;
+    city: string | null;
+    postcode: string | null;
+  };
+  type DeliveryData = {
+    isDelivery: boolean;
+    pickupReference: string | null;
+    dropoff: DropoffData;
+    cargoSize: string | null;
+    cargoWeightKg: number | null;
+  };
+
+  /** 走真实命令推进到 accepted 的送货单（对照 seedAcceptedAssignment，
+   *  换成 delivery 快照 + 送货字段；delivery 预置最少 1 张凭证照片）。 */
+  async function seedAcceptedDeliveryAssignment(marketplace: Marketplace) {
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      { delivery: DELIVERY_JOB_SEED },
+    );
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: [new Uint8Array([1]), new Uint8Array([2])],
+      note: { text: "Delivered.", lang: "en" },
+    });
+    return marketplace.accept("requester-1", grabbed.id);
+  }
+
+  it("grabbed 的送货单：下发 isDelivery、Pickup Reference、送达地址、尺寸、重量", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment({ delivery: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as DeliveryData;
+
+    expect(result.isDelivery).toBe(true);
+    expect(result.pickupReference).toBe("PM-48213");
+    expect(result.dropoff).toEqual({
+      street: "128 Ponsonby Road",
+      suburb: "Ponsonby",
+      city: "Auckland",
+      postcode: "1011",
+    });
+    expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+    expect(result.cargoWeightKg).toBe(180);
+  });
+
+  it("accepted 的送货单：Pickup Reference 和送达地址不再下发（页面与 .data 请求都不含特征串），尺寸重量照旧", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedDeliveryAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${accepted.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: accepted.id },
+        context: {},
+      } as Route.LoaderArgs;
+      const result = (await loader(args)) as DeliveryData;
+
+      expect(result.isDelivery).toBe(true);
+      expect(result.pickupReference).toBeNull();
+      expect(result.dropoff).toEqual({
+        street: null,
+        suburb: null,
+        city: null,
+        postcode: null,
+      });
+      // 尺寸和重量是公开字段，Acceptance 之后仍可见（#12 决定 5）。
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
+      // restricted 字段整个响应里都不出现（提货单号与送达街道是隐私数据）。
+      expect(JSON.stringify(result)).not.toContain("PM-48213");
+      expect(JSON.stringify(result)).not.toContain("Ponsonby");
+    }
+  });
+
+  it("非送货单：isDelivery 为 false，送货字段全空、响应不含送货特征串", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as DeliveryData;
+
+    expect(result.isDelivery).toBe(false);
+    expect(result.pickupReference).toBeNull();
+    expect(result.dropoff).toEqual({
+      street: null,
+      suburb: null,
+      city: null,
+      postcode: null,
+    });
+    expect(result.cargoSize).toBeNull();
+    expect(result.cargoWeightKg).toBeNull();
+    expect(JSON.stringify(result)).not.toContain("PM-48213");
+    expect(JSON.stringify(result)).not.toContain("Ponsonby");
+  });
+
+  it("送货单 checkedIn：下发取货时间（服务端按语言格式化）；非送货单 checkedIn 不发", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { formatDateTime } = await import("../i18n/datetime");
+
+    // FakeClock 停在 2027-01-10T08:00:00Z（NZ 本地 10 Jan 21:00）。
+    const deliveryJob = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      { delivery: DELIVERY_JOB_SEED },
+    );
+    const deliveryGrabbed = await marketplace.grab("worker-1", deliveryJob.id);
+    await marketplace.checkIn("worker-1", deliveryGrabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    const delivery = (await loader(
+      assignmentLoaderArgs(deliveryGrabbed.id, { Cookie: cookie }),
+    )) as { pickedUpAt: string | null };
+    expect(delivery.pickedUpAt).toBe(
+      formatDateTime(new Date("2027-01-10T08:00:00Z"), "en"),
+    );
+
+    const plainJob = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    const plainGrabbed = await marketplace.grab("worker-1", plainJob.id);
+    await marketplace.checkIn("worker-1", plainGrabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    const plain = (await loader(
+      assignmentLoaderArgs(plainGrabbed.id, { Cookie: cookie }),
+    )) as { pickedUpAt: string | null };
+    expect(plain.pickedUpAt).toBeNull();
   });
 });
 
@@ -2296,6 +2552,18 @@ function renderPage(
       city: string | null;
       postcode: string | null;
     };
+    isDelivery?: boolean;
+    pickupReference?: string | null;
+    dropoff?: {
+      street: string | null;
+      suburb: string | null;
+      city: string | null;
+      postcode: string | null;
+    };
+    cargoSize?: string | null;
+    cargoWeightKg?: number | null;
+    pickedUpAt?: string | null;
+    beforePhotos?: Array<{ src: string; location?: unknown }>;
     actionData?: unknown;
   },
 ): string {
@@ -2319,7 +2587,7 @@ function renderPage(
             timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
             warrantyEndDate: null,
             myRating: hydration.myRating ?? null,
-            beforePhotos: [],
+            beforePhotos: hydration.beforePhotos ?? [],
             evidence: null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
@@ -2327,6 +2595,14 @@ function renderPage(
             address:
               hydration.address ??
               { street: null, suburb: null, city: null, postcode: null },
+            isDelivery: hydration.isDelivery ?? false,
+            pickupReference: hydration.pickupReference ?? null,
+            dropoff:
+              hydration.dropoff ??
+              { street: null, suburb: null, city: null, postcode: null },
+            cargoSize: hydration.cargoSize ?? null,
+            cargoWeightKg: hydration.cargoWeightKg ?? null,
+            pickedUpAt: hydration.pickedUpAt ?? null,
           },
         },
         actionData: { page: hydration.actionData },

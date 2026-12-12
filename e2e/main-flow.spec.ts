@@ -1243,6 +1243,62 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // 送货类 Assignment 详情（#690，票面 Browser check）：本单 Worker 在
+  // Acceptance 之前看到提货单号、送达地址、尺寸、重量；Check-in 区块
+  // 换成「Pick up」，取货后照片卡显示取货照片与取货时间。非送货单的
+  // 对照（仍是签到文案）由上面 #320 的用例覆盖（general-repair）。
+  test("Worker 打开送货类 Assignment：送货信息可见，Check-in 是取货，取货后显示取货时间与照片（#690）", async () => {
+    const page = workerPage!;
+    const deliveryJob = await publishE2eJob(
+      "requester-1",
+      "E2E delivery pickup job",
+      "delivery",
+    );
+    const deliveryAssignment = await grab("worker-1", deliveryJob.id);
+    await page.goto(`/worker/assignments/${deliveryAssignment.id}`);
+
+    // Acceptance 之前的送货信息（restricted 字段对本单 Worker 下发；
+    // 取值来自 support/flow 的 delivery 载荷）。
+    await expect(page.getByText("PM-48213")).toBeVisible();
+    await expect(
+      page.getByText("128 Ponsonby Road, Ponsonby, Auckland, 1011"),
+    ).toBeVisible();
+    await expect(
+      page.getByText("12 lengths of 4.8 m timber"),
+    ).toBeVisible();
+    await expect(page.getByText("180 kg")).toBeVisible();
+    // Check-in 区块换成取货：标题、按钮、照片标签；不再出现签到文案。
+    await expect(
+      page.getByRole("heading", { name: "Pick up" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Pick up", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByLabel("Photo at pickup")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Check in", exact: true }),
+    ).toHaveCount(0);
+
+    // 取货：交一张取货照片（浏览器不给定位权限，不带定位照常提交）。
+    const items = page.locator("ol li");
+    await page
+      .locator('input[name="photo"]')
+      .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page
+      .getByRole("button", { name: "Pick up", exact: true })
+      .click();
+    // 照片卡是取货照片（alt），显示取货时间（标签与值同段，正则断言）；
+    // Timeline 前进到下一步。
+    await expect(
+      page.getByAltText("Photo at pickup", { exact: true }),
+    ).toHaveCount(1);
+    await expect(page.getByText("Picked up")).toHaveText(
+      /^Picked up\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
+    await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+  });
+
   // 400 后重交不带旧定位（#320 验收 2，review 意见 1）：同一个完工表单
   // 第一次采集成功、因说明只有空白被打回 400；第二次采集失败时，隐藏的
   // location.* 必须是空串，不能沿用上一次的坐标。新开一个同 context 的

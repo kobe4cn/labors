@@ -1061,6 +1061,25 @@ describe("publishJob 的送货字段（#474，#12）", () => {
     expect(JSON.stringify(saved)).not.toContain("PM-48213");
     expect(JSON.stringify(saved)).not.toContain("Ponsonby");
   });
+
+  // #690：送货类把 Check-in 当取货（GLOSSARY「Check-in」），不新增列——
+  // 取货时间是 checkedInAt，取货照片是 beforePhotoRefs。此用例锁定该契约
+  // （路由按它展示「取货」文案），Core 本身不用改。
+  it("grab 后 checkIn：checkedInAt 来自时钟、beforePhotoRefs 是取货照片（#690）", async () => {
+    const { marketplace, clock } = await setup();
+
+    const job = await marketplace.publishJob(deliveryInput());
+    const grabbed = await marketplace.grab("w1", job.id);
+    const minute = 60 * 1000;
+
+    clock.advance(minute);
+    const checkedIn = await marketplace.checkIn("w1", grabbed.id, {
+      beforePhotos: ["pickup-photo-bytes-1", "pickup-photo-bytes-2"],
+    });
+
+    expect(checkedIn.checkedInAt?.getTime()).toBe(NOW.getTime() + minute);
+    expect(checkedIn.beforePhotoRefs).toEqual(["photo-1", "photo-2"]);
+  });
 });
 
 /** 把 Promise 的成功 / 失败都变成值，供 Promise.all 里同时观察两次 Grab 的结果。 */

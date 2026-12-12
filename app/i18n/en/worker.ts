@@ -86,6 +86,17 @@ export default {
   "worker.assignment.warrantyEndsAt": "Warranty ends",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "Address",
+  // 送货类 Assignment（#690）：Check-in 就是取货（GLOSSARY「Check-in」），
+  // 区块标题 / 按钮 / 照片标签换成取货；取货后的照片卡与取货时间、
+  // Acceptance 之前的提货单号与送达地址。尺寸 / 重量 / kg 复用 #689 的
+  // worker.jobDetail.cargoSize / cargoWeight / kgUnit，不另加键。
+  "worker.assignment.pickUp.title": "Pick up",
+  "worker.assignment.pickUp.submit": "Pick up",
+  "worker.assignment.pickUp.photoLabel": "Photo at pickup",
+  "worker.assignment.pickupPhoto.title": "Photo at pickup",
+  "worker.assignment.pickedUpAt": "Picked up",
+  "worker.assignment.pickupReference": "Pickup reference",
+  "worker.assignment.dropoffAddress": "Drop-off address",
   // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准
   "worker.assignment.variation.title": "Propose a variation",
   "worker.assignment.variation.amountLabel": "Additional amount (NZD)",
