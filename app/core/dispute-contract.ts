@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { DisputeRecord, DisputeStore } from "./dispute";
-import { DisputeAlreadyExistsError } from "./dispute";
+import { DisputeAlreadyExistsError, DisputeStateError } from "./dispute";
 import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 
 /**
@@ -110,6 +110,52 @@ export function disputeStoreContract(
         "assignment-2",
         "assignment-1",
       ]);
+    });
+
+    it("recordRaise：没有记录时新建，写入 raisedBy、statement、photoRefs（#657 验收标准 1）", async () => {
+      const next = await store.recordRaise("assignment-2", {
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: ["photo-1", "photo-2"],
+      });
+      expect(next).toEqual({
+        assignmentId: "assignment-2",
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: ["photo-1", "photo-2"],
+      });
+      expect(await store.get("assignment-2")).toEqual(next);
+    });
+
+    it("recordRaise：已有空记录时补写三个字段，其余字段不动（#657 验收标准 1）", async () => {
+      const created = await store.create(newRecord("assignment-1"));
+      const next = await store.recordRaise("assignment-1", {
+        jobId: "job-assignment-1",
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-1"],
+      });
+      expect(next).toEqual({
+        ...created,
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-1"],
+      });
+      expect(await store.get("assignment-1")).toEqual(next);
+    });
+
+    it("recordRaise：非法形状的 assignmentId（含 NUL）抛 DisputeStateError，不写任何记录", async () => {
+      await expect(
+        store.recordRaise("a\0b", {
+          jobId: "job-1",
+          raisedBy: "worker-1",
+          statement: { text: "x", lang: "en" },
+          photoRefs: [],
+        }),
+      ).rejects.toThrow(DisputeStateError);
+      expect(await store.listAll()).toEqual([]);
     });
 
     it("submitVerdict：未提交过时写入裁决与提交留痕，其余字段不变", async () => {

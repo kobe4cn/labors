@@ -6,8 +6,10 @@ import type { NewLedgerEntry } from "../core/ledger";
 import {
   DisputeAlreadyExistsError,
   type DisputeLossEvent,
+  type DisputeRaiseFields,
   type DisputeRecord,
   type DisputeReworkOrder,
+  DisputeStateError,
   type DisputeStore,
   type DisputeVerdictConfirmation,
   type DisputeVerdictSubmission,
@@ -105,6 +107,38 @@ export class PostgresDisputeStore implements DisputeStore {
       .from(schema.disputes)
       .orderBy(asc(schema.disputes.seq));
     return rows.map(recordFromRow);
+  }
+
+  async recordRaise(
+    assignmentId: string,
+    fields: DisputeRaiseFields,
+  ): Promise<DisputeRecord> {
+    if (!isPlausibleId(assignmentId)) {
+      // 含 NUL 的 id 会让 PG 抛 500，先挡成业务错误（不碰数据库）
+      throw new DisputeStateError(assignmentId, "assignment id is not plausible");
+    }
+    // upsert（#657）：insert … on conflict (assignment_id) do update 写法同
+    // create。正常路径命令层刚把 Assignment 推进 disputed、记录还不存在
+    //（走 insert）；并发或记录已由 ensure 惰性建出时补写三个字段。
+    const rows = await this.db
+      .insert(schema.disputes)
+      .values({
+        assignmentId,
+        jobId: fields.jobId,
+        raisedBy: fields.raisedBy,
+        statement: fields.statement,
+        photoRefs: [...fields.photoRefs],
+      })
+      .onConflictDoUpdate({
+        target: schema.disputes.assignmentId,
+        set: {
+          raisedBy: fields.raisedBy,
+          statement: fields.statement,
+          photoRefs: [...fields.photoRefs],
+        },
+      })
+      .returning();
+    return recordFromRow(rows[0]!);
   }
 
   async submitVerdict(

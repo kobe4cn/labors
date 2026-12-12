@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   FakeClock,
   FakeNotifier,
@@ -19,6 +25,7 @@ import {
   disputeSettlementEntries,
   InMemoryDisputeStore,
   parseWorkerBps,
+  validateDisputeRaiseInput,
 } from "./dispute";
 import type { Assignment, Job } from "./ports";
 import { disputeStoreContract } from "./dispute-contract";
@@ -308,6 +315,121 @@ describe("disputeSettlementEntries", () => {
   });
 });
 
+describe("validateDisputeRaiseInput（外部输入，#657）", () => {
+  it("合法输入：statement 原样解析，photos 缺省为 []、三种载荷形状都放行", () => {
+    const statement = { text: "Carpet was not cleaned.", lang: "en" };
+    expect(
+      validateDisputeRaiseInput({ statement }),
+    ).toEqual({ statement, photos: [] });
+
+    const photos = [
+      "photo-bytes",
+      new Uint8Array([1, 2, 3]),
+      { data: new Uint8Array([4]), contentType: "image/png" },
+    ];
+    expect(
+      validateDisputeRaiseInput({ statement, photos }),
+    ).toEqual({ statement, photos });
+  });
+
+  it.each([
+    { label: "null", value: null },
+    { label: "数组", value: [] },
+    { label: "字符串", value: "statement" },
+    { label: "数字", value: 42 },
+  ])("input 不是普通对象时拒绝：$label", ({ value }) => {
+    expect(() => validateDisputeRaiseInput(value)).toThrow(
+      /must be an object/,
+    );
+  });
+
+  it("statement 缺失或不是对象时拒绝", () => {
+    expect(() => validateDisputeRaiseInput({})).toThrow(/claim description/);
+    expect(() =>
+      validateDisputeRaiseInput({ statement: "not an object" }),
+    ).toThrow(/claim description/);
+  });
+
+  it.each(controlChars)("statement.text 拒绝控制字符：$label", ({ value }) => {
+    expect(() =>
+      validateDisputeRaiseInput({ statement: { text: value, lang: "en" } }),
+    ).toThrow(/empty|blank|control characters/);
+  });
+
+  it.each(emptyAndLong)("statement.text 拒绝空串与超长：$label", ({ value }) => {
+    expect(() =>
+      validateDisputeRaiseInput({ statement: { text: value, lang: "en" } }),
+    ).toThrow(/empty|blank|exceed/);
+  });
+
+  it.each(nonStrings)("statement.text 拒绝非字符串：$label", ({ value }) => {
+    expect(() =>
+      validateDisputeRaiseInput({ statement: { text: value, lang: "en" } }),
+    ).toThrow(/must be a string/);
+  });
+
+  it.each([
+    ...slashBackslash,
+    ...nonAsciiLookalikes,
+    { label: "协议相对开头 //evil.com", value: "//evil.com" },
+  ])(
+    "反斜杠、// 开头与非 ASCII 近形字符是合法正文，照原文放行：$label",
+    ({ value }) => {
+      const parsed = validateDisputeRaiseInput({
+        statement: { text: value, lang: "en" },
+      });
+      // 存进去的值和输入完全一致（渲染时转义，不在校验层改写）
+      expect(parsed.statement).toEqual({ text: value, lang: "en" });
+    },
+  );
+
+  it.each([
+    { label: "字符串", value: "photo-bytes" },
+    { label: "数字", value: 42 },
+    { label: "null", value: null },
+    { label: "对象", value: { data: "not uint8" } },
+    { label: "没有 data 的对象", value: { contentType: "image/png" } },
+  ])("photos 不是数组时拒绝：$label", ({ value }) => {
+    expect(() =>
+      validateDisputeRaiseInput({
+        statement: { text: "ok", lang: "en" },
+        photos: value,
+      }),
+    ).toThrow(/photos must be an array/);
+  });
+
+  it.each([
+    { label: "数字", value: 42 },
+    { label: "null", value: null },
+    { label: "字符串元素的对象", value: { data: "not uint8" } },
+    { label: "没有 data 的对象", value: { contentType: "image/png" } },
+  ])("photos 元素形状不对时拒绝：$label", ({ value }) => {
+    expect(() =>
+      validateDisputeRaiseInput({
+        statement: { text: "ok", lang: "en" },
+        photos: [value],
+      }),
+    ).toThrow(/only photo payloads/);
+  });
+
+  it("photos 超过 5 张时拒绝", () => {
+    const photos = ["1", "2", "3", "4", "5", "6"];
+    expect(() =>
+      validateDisputeRaiseInput({
+        statement: { text: "ok", lang: "en" },
+        photos,
+      }),
+    ).toThrow(/must not exceed 5/);
+    // 0–5 张放行
+    expect(
+      validateDisputeRaiseInput({
+        statement: { text: "ok", lang: "en" },
+        photos: photos.slice(0, 5),
+      }),
+    ).toEqual({ statement: { text: "ok", lang: "en" }, photos: photos.slice(0, 5) });
+  });
+});
+
 disputeStoreContract("InMemoryDisputeStore", async () => {
   // 每条用例新建一对 store / repo：make 本身就是 reset，无需额外清理
   const repo = new InMemoryRepository();
@@ -333,6 +455,9 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     const clock = new FakeClock(T0);
     const repo = new InMemoryRepository();
     const store = new InMemoryDisputeStore(repo);
+    // #657：说明所附照片走独立仓库（与 marketplace 各一个，ref 从 photo-1
+    // 起数），断言照片内容的用例直接读它。
+    const photos = new InMemoryPhotoStore();
     const marketplace = createMarketplace({
       clock,
       repo,
@@ -341,8 +466,8 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       photos: new InMemoryPhotoStore(),
       sms: new FakeSmsSender(),
     });
-    const disputes = createDisputes({ clock, repo, store });
-    return { clock, repo, store, marketplace, disputes };
+    const disputes = createDisputes({ clock, repo, store, photos });
+    return { clock, repo, store, photos, marketplace, disputes };
   }
 
   interface Ctx extends Awaited<ReturnType<typeof setup>> {
@@ -402,6 +527,48 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     await expect(disputes.ensure("missing-assignment")).rejects.toThrow(
       DisputeStateError,
     );
+  });
+
+  it("recordRaise：上传说明照片并把 raisedBy、statement、photoRefs 写进记录（#657 验收标准 1）", async () => {
+    const { disputes, photos, job, assignmentId } = await disputedCtx();
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+
+    const record = await disputes.recordRaise("w1", assignmentId, {
+      statement: { text: "Stain was already fixed.", lang: "en" },
+      photos: [
+        "dispute-photo-bytes",
+        { data: new Uint8Array([1, 2]), contentType: "image/png" },
+      ],
+    });
+
+    expect(record).toEqual({
+      assignmentId,
+      jobId: job.id,
+      raisedBy: "w1",
+      statement: { text: "Stain was already fixed.", lang: "en" },
+      photoRefs: ["photo-1", "photo-2"],
+    });
+    expect(await disputes.get(assignmentId)).toEqual(record);
+    // 照片真实落在照片仓库、能按 ref 读回（对象形式过白名单记下 contentType）
+    const first = await photos.get("photo-1");
+    expect(first && new TextDecoder().decode(first.data)).toBe(
+      "dispute-photo-bytes",
+    );
+    expect(await photos.get("photo-2")).toEqual({
+      data: new Uint8Array([1, 2]),
+      contentType: "image/png",
+    });
+  });
+
+  it("recordRaise：Assignment 不存在时抛 DisputeStateError，不上传照片", async () => {
+    const { disputes, photos } = await setup();
+    await expect(
+      disputes.recordRaise("w1", "missing-assignment", {
+        statement: { text: "Stain is still there.", lang: "en" },
+        photos: ["dispute-photo-bytes"],
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(photos.puts).toEqual([]);
   });
 
   it.each([

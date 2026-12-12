@@ -175,6 +175,8 @@ export function getServerDisputes(): Disputes {
       clock: serverClock,
       repo: getServerRepository(),
       store: getServerDisputeStore(),
+      // #657：说明所附照片与 marketplace 共用同一个服务端照片存储
+      photos: getServerPhotoStore(),
     });
   }
   return disputesSingleton;

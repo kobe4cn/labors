@@ -29,7 +29,9 @@ export function validateCompletionPhotos(photos: unknown): void {
   }
 }
 
-function isPhotoUpload(photo: unknown): boolean {
+/** 照片载荷的形状（#657 起导出共用）：完工证据与 Dispute 说明的照片校验
+ * 是同一种检查，只判形状各写一份会漂移（「同一种校验全仓只有一份」）。 */
+export function isPhotoUpload(photo: unknown): boolean {
   if (photo instanceof Uint8Array || typeof photo === "string") {
     return true;
   }
