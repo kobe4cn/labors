@@ -1,9 +1,11 @@
-// Requester 外壳渲染测试（#797 验收标准 1、#799 验收标准 1）：没有页面的
-// 导航入口先隐藏——PC 顶栏不再出现收藏的工人 / 账单，手机底栏不再出现
-// 收藏 / 我的；有页面的入口（我的工单、发布）都是链接、没有禁用项；
-// 当前项（aria-current="page"）随页面切换：发布页高亮发布项（#799），
-// 其余 Requester 页面高亮「我的工单」。写法照 app/routes/worker.render.test.tsx
-//（createRoutesStub + hydrationData），布局挂进 stub、子路由留空壳。
+// Requester 外壳渲染测试（#797 验收标准 1、#799 验收标准 1、#837 顶栏通知
+// 铃铛）：没有页面的导航入口先隐藏——PC 顶栏不再出现收藏的工人 / 账单，
+// 手机底栏不再出现收藏 / 我的；有页面的入口（我的工单、发布）都是链接、
+// 没有禁用项；当前项（aria-current="page"）随页面切换：发布页高亮发布项
+//（#799），其余 Requester 页面高亮「我的工单」。#837 起顶栏有通知铃铛：
+// 有未读时角标带数、aria-label 带数，没有未读时两者都不带。写法照
+// app/routes/worker.render.test.tsx（createRoutesStub + hydrationData），
+// 布局挂进 stub、子路由留空壳。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -11,7 +13,12 @@ import { describe, expect, it } from "vitest";
 import RequesterLayout from "./requester";
 import type { Lang } from "../i18n";
 
-function renderLayout(lang: Lang, initialEntry: string): string {
+/** 布局的 loaderData：unreadCount 只在铃铛用例里喂（#837），其余靠 ?? 0 兜底。 */
+function renderLayout(
+  lang: Lang,
+  initialEntry: string,
+  layoutData: { lang: Lang; unreadCount?: number } = { lang },
+): string {
   const Stub = createRoutesStub([
     {
       id: "routes/requester",
@@ -36,7 +43,7 @@ function renderLayout(lang: Lang, initialEntry: string): string {
     <Stub
       initialEntries={[initialEntry]}
       hydrationData={{
-        loaderData: { "routes/requester": { lang } },
+        loaderData: { "routes/requester": layoutData },
       }}
     />,
   );
@@ -104,5 +111,39 @@ describe("/requester 外壳渲染：导航高亮按当前页面切换（#799）"
     expect(html.match(/aria-current="page"/g)).toHaveLength(2);
     expect(html.match(currentLink("/requester/jobs"))).toHaveLength(2);
     expect(html).not.toMatch(currentLink("/requester/jobs/new"));
+  });
+});
+
+describe("/requester 外壳渲染：顶栏通知铃铛（#837）", () => {
+  it("布局数据带 unreadCount: 2 时，顶栏有指向通知页的链接，aria-label 带未读数、角标显示 2", () => {
+    const html = renderLayout("en", "/requester/jobs", {
+      lang: "en",
+      unreadCount: 2,
+    });
+
+    expect(html).toContain('href="/requester/notifications"');
+    expect(html).toContain('aria-label="Notifications (2 unread)"');
+    expect(html).toMatch(/<span[^>]*aria-hidden="true"[^>]*>2<\/span>/);
+  });
+
+  it("zh-CN：aria-label 是「通知（2 条未读）」（括号全角）", () => {
+    const html = renderLayout("zh-CN", "/requester/jobs", {
+      lang: "zh-CN",
+      unreadCount: 2,
+    });
+
+    expect(html).toContain('aria-label="通知（2 条未读）"');
+  });
+
+  it("布局数据没有 unreadCount（只喂 lang）时角标不显示，aria-label 不带数", () => {
+    const html = renderLayout("en", "/requester/jobs");
+
+    expect(html).toContain('href="/requester/notifications"');
+    // 用 toMatch 锚定收尾引号：label 若错误地带数（"Notifications (0
+    // unread)"）这条也会红。
+    expect(html).toMatch(/aria-label="Notifications"/);
+    // Requester 顶栏的发布按钮就是 bg-primary，不能用整页 not.toContain 判
+    // 角标：角标是唯一「aria-hidden 的 span 里直接放数字」的节点。
+    expect(html).not.toMatch(/<span[^>]*aria-hidden="true"[^>]*>\d/);
   });
 });
