@@ -852,6 +852,51 @@ describe("parsePublishForm：只剩不可见字符的标题 / 描述（#289）",
   });
 });
 
+// #310（#308 评审事项，第 1 项 A + 决定 2a）：软连字符、不可见算符、
+// 谚文填充、行 / 段分隔符一律 invalidCharacters——不加进判空剥离集，
+// 只剩它们（如单独的 U+00AD）不按 required 处理；U+200C / U+200D 只有
+// 前后都紧挨可见字符（夹在文本中间）才放行，开头 / 结尾 / 挨着空白、
+// 挨着别的不可见字符一律拒绝。
+describe("parsePublishForm：不可见格式字符与零宽连接符位置（#310）", () => {
+  it.each([
+    { label: "软连字符（单独）\\u00AD", value: "\u00AD" },
+    { label: "软连字符夹中间 ab\\u00ADcd", value: "ab\u00ADcd" },
+    { label: "不可见算符夹中间 a\\u2061b", value: "a\u2061b" },
+    { label: "谚文填充夹中间 a\\u3164b", value: "a\u3164b" },
+    { label: "行分隔符夹中间 a\\u2028b", value: "a\u2028b" },
+    { label: "开头的 ZWJ \\u200Dabc", value: "\u200Dabc" },
+    { label: "结尾的 ZWJ abc\\u200D", value: "abc\u200D" },
+    { label: "挨着空白的 ZWJ a \\u200D b", value: "a \u200Db" },
+    { label: "挨着 LRM 的 ZWJ a\\u200E\\u200Db", value: "a\u200E\u200Db" },
+    { label: "开头的 ZWNJ \\u200Cabc", value: "\u200Cabc" },
+  ])("标题 $label → invalidCharacters，values 原样保留", ({ value }) => {
+    const form = validForm();
+    form.set("title", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.title).toBe("invalidCharacters");
+      expect(result.values.title).toBe(value);
+    }
+  });
+
+  // 防误伤（#227 / #288 / #310 第 2 项 C 已定的放行项）：emoji ZWJ 序
+  // 列、夹在文本中间的 ZWNJ / ZWJ，以及阿拉伯文 / 希伯来文混排需要的
+  // LRM / RLM / ALM 夹在文本中间仍然放行。
+  it.each([
+    { label: "emoji ZWJ 序列", value: "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}" },
+    { label: "中间 ZWNJ a\\u200Cb", value: "a\u200Cb" },
+    { label: "中间 ZWJ a\\u200Db", value: "a\u200Db" },
+    { label: "中间 LRM שלום\\u200Eabc", value: "שלום\u200Eabc" },
+    { label: "中间 RLM a\\u200Fb", value: "a\u200Fb" },
+    { label: "中间 ALM a\\u061Cb", value: "a\u061Cb" },
+  ])("描述 $label → ok: true", ({ value }) => {
+    const form = validForm();
+    form.set("description", value);
+    expect(parsePublishForm(form).ok).toBe(true);
+  });
+});
+
 // #382：地址四个字段。street / suburb / city 与标题同一份严格文本判定
 //（parseStrictText），postcode 在同一份判定之上另判 4 位 ASCII 数字 →
 // invalidPostcode——core 的 normalizeJobAddress 在扣款前还会再校验，但它

@@ -108,6 +108,34 @@ export const invisibleAndBidi: readonly MaliciousCase<string>[] = [
   { label: "单独低代理字符 \\uDC00", value: "\uDC00" },
 ];
 
+/**
+ * 不可见格式字符与位置非法的零宽连接符（#310，#308 评审事项）：软连字
+ * 符 U+00AD、U+2061–U+2064（不可见数学算符）、U+3164 / U+115F（谚文
+ * 填充）、U+2028 / U+2029（行 / 段分隔符）在单行文本与名称里没有正当
+ * 用途，一律拒绝（决定 1a：不加进判空剥离集，只剩它们时报
+ * invalidCharacters 而不是 required）；U+200C / U+200D 夹在两个可见字
+ * 符中间放行（emoji ZWJ 序列、波斯文 / 天城文的 ZWNJ，#227），但位于
+ * 开头 / 结尾、紧挨空白或别的不可见字符时同样拒绝（决定 2a）。U+2028 /
+ * U+2029 是 JS trim 认识的空白，首尾的会被 trim 掉，所以只在夹在中间
+ * 的形态上断言。不并入 allMaliciousStrings：约 15 个模块和路由测试按
+ * label 过滤 invisibleAndBidi（「（单独）」结尾、「BOM」字样），加进
+ * 去会变红；要用的测试自己 import，同 fullWidthDigits。
+ */
+export const invisibleFormatting: readonly MaliciousCase<string>[] = [
+  { label: "软连字符 U+00AD（单独）", value: "\u00AD" },
+  { label: "软连字符夹在中间 ab\\u00ADcd", value: "ab\u00ADcd" },
+  { label: "不可见算符 U+2061 夹在中间 a\\u2061b", value: "a\u2061b" },
+  { label: "不可见算符 U+2064 夹在中间 a\\u2064b", value: "a\u2064b" },
+  { label: "谚文填充 U+3164 夹在中间 a\\u3164b", value: "a\u3164b" },
+  { label: "初声填充 U+115F 夹在中间 a\\u115Fb", value: "a\u115Fb" },
+  { label: "行分隔符 U+2028 夹在中间 a\\u2028b", value: "a\u2028b" },
+  { label: "段分隔符 U+2029 夹在中间 a\\u2029b", value: "a\u2029b" },
+  { label: "开头的 ZWJ \\u200Dabc", value: "\u200Dabc" },
+  { label: "挨着空白的 ZWJ a \\u200D b", value: "a \u200Db" },
+  { label: "结尾的 ZWJ abc\\u200D", value: "abc\u200D" },
+  { label: "开头的 ZWNJ \\u200Cabc", value: "\u200Cabc" },
+];
+
 /** 空串、只有空白的串、超长串（10k 字符）。 */
 export const emptyAndLong: readonly MaliciousCase<string>[] = [
   { label: "空串", value: "" },
