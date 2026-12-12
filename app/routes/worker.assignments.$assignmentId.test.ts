@@ -13,7 +13,7 @@
 // 还不会抛，用 spyOn 注入）。
 // mock 夹具见 app/test/worker-routes.ts（写法源自
 // requester.jobs.$jobId.test.ts）。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -739,6 +739,38 @@ function variationForm(
   return fd;
 }
 
+/** intent=withdraw 的表单（#403 拆 1/2）：不带其他字段。 */
+function withdrawForm(): FormData {
+  const fd = new FormData();
+  fd.append("intent", "withdraw");
+  return fd;
+}
+
+/**
+ * 走发布路径建单再推进到 checkedIn（#403 拆 1/2 的免责退出要断言
+ * 「不记账」）：seedOpenJob 用 repo.saveJob，没有托管记账，退出时本来
+ * 一条账都不写；这里 publishJob 会写 SECURED + FEE 两笔，退出时 Refund
+ * 才有净额可退。签到不带定位（Call-out Fee 为 0，退出只写一笔 Refund）。
+ * 时间窗与 seedOpenJob 相同。
+ */
+async function seedSecuredCheckedInAssignment(marketplace: Marketplace) {
+  const job = await marketplace.publishJob({
+    requesterId: "requester-1",
+    title: "Garden tidy-up",
+    description: { text: "Mow the lawn", lang: "en" },
+    price: 12000,
+    categoryId: "general-repair",
+    timeWindow: {
+      start: new Date("2027-01-11T20:00:00Z"),
+      end: new Date("2027-01-11T22:00:00Z"),
+    },
+  });
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  return marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [new Uint8Array([1])],
+  });
+}
+
 /** 该单当前落库的 variations（断言「失败不写入」用）。 */
 async function variationsOf(assignmentId: string): Promise<unknown[]> {
   const found = await workerRouteState.repo!.getAssignment(assignmentId);
@@ -1380,6 +1412,173 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
     expect(result.init.status).toBe(409);
     expect(result.data.conflict).toBe(true);
     expect(await variationsOf(assignment.id)).toEqual([]);
+  });
+});
+
+describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2）", () => {
+  beforeEach(() => {
+    // 路由的 allowsIntent 用 new Date()、Core 用 FakeClock（2027-01-10）：
+    // 两边不对齐，用例会随真实时间漂移（真实时间越过 2027-01-10 后路由
+    // 判「已超时」、Core 不判，409 变 500）。withdraw 的用例统一把系统
+    // 时间钉在 FakeClock 当前值上（生产环境两边都是真实时钟，
+    // app/core/marketplace.server.ts 的 serverClock）。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each(["requester-1", "operator-1"] as const)(
+    "%s POST intent=withdraw：403（命令门面只对 worker 开放，页面与 .data）",
+    async (userId) => {
+      const { action, commitLogin } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      for (const suffix of ["", ".data"]) {
+        const caught = await catchThrown(() =>
+          action(
+            assignmentActionArgs(
+              "a-1",
+              withdrawForm(),
+              { Cookie: cookie },
+              suffix,
+            ),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+    },
+  );
+
+  it.each([
+    ["没有 Variation", "none"],
+    ["最后一条 pending 且未超时", "pending"],
+    ["最后一条 approved", "approved"],
+  ] as const)(
+    "%s：409 冲突提示（{ conflict: true }），状态不变、不记账、不冒 500",
+    async (_label, kind) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      if (kind !== "none") {
+        await marketplace.proposeVariation("worker-1", checkedIn.id, {
+          amount: 5000,
+          note: { text: "Tap replacement", lang: "en" },
+        });
+        if (kind === "approved") {
+          await marketplace.approveVariation("requester-1", checkedIn.id);
+        }
+      }
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const entriesBefore = (
+        await workerRouteState.repo!.listLedgerEntries()
+      ).length;
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      // 失败路径无副作用：状态停在 checkedIn、账本一笔不多。
+      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
+        entriesBefore,
+      );
+    },
+  );
+
+  it("最后一条被拒后退出：302 回详情、状态 withdrawn、Refund 落账；重复提交 409，账本不再变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const entriesBefore = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+
+    const result = await action(
+      assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/worker/assignments/${checkedIn.id}`,
+    );
+    expect(await assignmentStatus(checkedIn.id)).toBe("withdrawn");
+    // 有真实托管（发布写了 SECURED 12000）时退出写 Refund：条数确实
+    // 增加（签到不带定位，Call-out Fee 为 0，只写一笔）。
+    const afterWithdraw = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+    expect(afterWithdraw).toBeGreaterThan(entriesBefore);
+
+    // 重复提交：状态已是 withdrawn，自然落 409，且不再记账。
+    const second = (await action(
+      assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(second.init.status).toBe(409);
+    expect(second.data.conflict).toBe(true);
+    expect(await workerRouteState.repo!.listLedgerEntries()).toHaveLength(
+      afterWithdraw,
+    );
+  });
+
+  it("最后一条 pending 已超时（还没被调度推进）也能退出：302、状态 withdrawn、该条改写成 rejected", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    // 两边时钟一起推进 2 小时：Core 判「已超时视为拒绝」（decided），
+    // 路由的 allowsIntent（new Date()）同样判超时。
+    workerRouteState.clock!.advance(2 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(checkedIn.id)).toBe("withdrawn");
+    // 超时的 pending 在同一次转移里先改成 rejected（Core 的行为）。
+    const variations = await variationsOf(checkedIn.id);
+    expect(variations).toHaveLength(1);
+    expect(variations[0]).toMatchObject({ status: "rejected" });
+  });
+
+  it("别的 Worker 对不属于自己的单退出：404、状态不变（不冒 500）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", checkedIn.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
   });
 });
 
