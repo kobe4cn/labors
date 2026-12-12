@@ -655,6 +655,49 @@ export function repositoryContract(
       expect(await repo.getJobPayment(plain.id)).toBeUndefined();
     });
 
+    it("setJobPaymentIntent 并发：同一张单同时写两个不同 intent、或两张单同时写同一个 intent，都恰好一方成功、另一方抛 PaymentIntentConflictError（#857 验收补测）", async () => {
+      const a = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+      });
+      const sameJob = await Promise.allSettled([
+        repo.setJobPaymentIntent(a.id, "pi_857_race_x"),
+        repo.setJobPaymentIntent(a.id, "pi_857_race_y"),
+      ]);
+      expect(sameJob.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejectedSame = sameJob.filter((r) => r.status === "rejected");
+      expect(rejectedSame).toHaveLength(1);
+      expect((rejectedSame[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        PaymentIntentConflictError,
+      );
+      const winner = (await repo.getJobPayment(a.id))?.paymentIntentId;
+      expect(["pi_857_race_x", "pi_857_race_y"]).toContain(winner);
+
+      const b = await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_002,
+        fee: 531,
+      });
+      const c = await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_003,
+        fee: 532,
+      });
+      const crossJob = await Promise.allSettled([
+        repo.setJobPaymentIntent(b.id, "pi_857_race_shared"),
+        repo.setJobPaymentIntent(c.id, "pi_857_race_shared"),
+      ]);
+      expect(crossJob.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejectedCross = crossJob.filter((r) => r.status === "rejected");
+      expect(rejectedCross).toHaveLength(1);
+      expect((rejectedCross[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        PaymentIntentConflictError,
+      );
+      const holders = [
+        (await repo.getJobPayment(b.id))?.paymentIntentId,
+        (await repo.getJobPayment(c.id))?.paymentIntentId,
+      ].filter((v) => v === "pi_857_race_shared");
+      expect(holders).toHaveLength(1);
+    });
+
     it("saveJobAwaitingPayment 带不存在的 categoryId 抛 CategoryNotFoundError，Job 与付款记录都不落库", async () => {
       const input = {
         ...newJob(1),
