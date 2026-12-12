@@ -2866,6 +2866,264 @@ describe("cancelJob：Grab 后取消（#19）", () => {
   });
 });
 
+describe("Abandonment（#631）", () => {
+  /** 发布（plumbing：费率 5% + $0.30）→ Grab，AC2 的费率断言用。 */
+  async function grabbedPlumbingAssignment() {
+    const ctx = await setup();
+    // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
+    await grantPlumberCredential(ctx.repo);
+    const job = await ctx.marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const assignment = await ctx.marketplace.grab("w1", job.id);
+    return { ...ctx, job, assignment };
+  }
+
+  it("AC1：Time Window 开始前放弃：Assignment 转 withdrawn 并写 abandonedAt、Job 回 open、不记账；非 Favorite 的 Worker 立刻能再 Grab", async () => {
+    const { marketplace, clock, job, assignment } = await grabbedAssignment();
+    // clock 停在 NOW（12-08 08:00Z），validTimeWindow 的开始是 12-09
+    // 08:00Z：默认场景就是「开始前」。
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+    const entriesBefore = await marketplace.getLedger();
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "withdrawn",
+      abandonedAt,
+    });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 开始前放弃不记账：账本原样不动（零费率发布两笔）
+    expect(await marketplace.getLedger()).toEqual(entriesBefore);
+    // 重新开放的 Job 从公开阶段开始，不重走 Favorite 专属期（#19 原
+    // AC2 前半）：非 Favorite 的 w2 立刻能在 listOpenJobs 里看到并
+    // Grab 成功（Favorite 专属期还没接到 grab / listOpenJobs，#19
+    // decided 评论第 3 条）。再 Grab 用 grab 的返回值：
+    // getAssignmentForJob 可能找到已放弃的旧那条（#774 / #775 修）。
+    expect((await marketplace.listOpenJobs()).map((item) => item.id)).toContain(
+      job.id,
+    );
+    const reGrabbed = await marketplace.grab("w2", job.id);
+    expect(reGrabbed).toMatchObject({
+      jobId: job.id,
+      workerId: "w2",
+      status: "grabbed",
+    });
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("AC2：Time Window 开始后放弃：Job 转 expired，SECURED 净额全额退给 Requester、FEE 不动", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    // NOW（12-08 08:00Z）前进 24 小时＝窗口开始 12-09 08:00Z 之后
+    clock.advance(24 * 3600_000);
+    const abandonedAt = clock.now();
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await marketplace.getLedger();
+    // REQUESTER 收到的是 SECURED 净额（Job 价格 10_000，不含 Service
+    // Fee：plumbing 费率 5% + $0.30，即 500 + 30）
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount (Abandonment)"),
+    ).toEqual([
+      expect.objectContaining({
+        at: abandonedAt,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
+    // Service Fee 不退（ADR 0004：以 Grab 为界），SECURED 归零、账平
+    const accountBalances = balances(entries);
+    expect(accountBalances.get("FEE")).toBe(530);
+    expect(accountBalances.get(`SECURED:${job.id}`)).toBe(0);
+    let sumOfAll = 0;
+    for (const balance of accountBalances.values()) {
+      sumOfAll += balance;
+    }
+    expect(sumOfAll).toBe(0);
+  });
+
+  it("Check-in 后、窗口开始后放弃：Job 同样转 expired；待批准 Variation 不挡（#632 同款），退款按托管净额算、待批准的追加不退", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    clock.advance(24 * 3600_000);
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 待批准的追加金额没托管，退的是托管净额 10_000（不是 12_500）
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount (Abandonment)"),
+    ).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
+    expect(balances(entries).get("FEE")).toBe(530);
+  });
+
+  it("Check-in 后、开始前放弃：Job 同样回 open、不记账", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    const entriesBefore = await marketplace.getLedger();
+    clock.advance(60_000);
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toEqual(entriesBefore);
+  });
+
+  it("正好在 Time Window 开始那一刻放弃算开始后：Job 过期并退 Job 价格", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.set(new Date("2026-12-09T08:00:00.000Z"));
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount (Abandonment)"),
+    ).toEqual([
+      expect.objectContaining({ amount: 10_000, jobId: job.id }),
+    ]);
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+  });
+
+  it("别的 Worker 放弃被拒：状态、账本不动", async () => {
+    const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
+
+    await expect(marketplace.abandon("w2", assignment.id)).rejects.toThrow(
+      /cannot be abandoned/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "grabbed",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("已验收（accepted）后放弃被拒：状态、账本不动", async () => {
+    const { marketplace, job, assignment } = await submittedAssignment();
+    await marketplace.accept("r1", assignment.id);
+
+    await expect(marketplace.abandon("w1", assignment.id)).rejects.toThrow(
+      /cannot be abandoned/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "accepted",
+    );
+    // 零费率：发布两笔 + Acceptance 一笔
+    expect(await marketplace.getLedger()).toHaveLength(3);
+  });
+
+  it("已放弃过的 Assignment 不能再放弃：Job 已回 open，状态、账本不动", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.advance(60_000);
+    await marketplace.abandon("w1", assignment.id);
+
+    await expect(marketplace.abandon("w1", assignment.id)).rejects.toThrow(
+      /cannot be abandoned/,
+    );
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("Assignment 不存在抛错", async () => {
+    const { marketplace } = await setup();
+    await expect(
+      marketplace.abandon("w1", "no-such-assignment"),
+    ).rejects.toThrow(/not found/);
+  });
+
+  it("批准过 Variation 后、开始后放弃：按 SECURED 净额退（含已批准的追加 12_500），不是 job.price，FEE 不动", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Stairs involved", lang: "en" },
+    });
+    await marketplace.approveVariation("r1", assignment.id);
+    const feeBefore = balances(await marketplace.getLedger()).get("FEE");
+    clock.advance(24 * 3600_000);
+
+    await marketplace.abandon("w1", assignment.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.filter((e) => e.memo === "Refund Secured Amount (Abandonment)"),
+    ).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 12_500,
+        jobId: job.id,
+      }),
+    ]);
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+    // 追加金额的 Service Fee 同样不退（ADR 0004）
+    expect(balances(entries).get("FEE")).toBe(feeBefore);
+  });
+
+  it("并发两次放弃（开始后）：一个成功、一个被拒，只退一笔", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    clock.advance(24 * 3600_000);
+
+    const results = await Promise.allSettled([
+      marketplace.abandon("w1", assignment.id),
+      marketplace.abandon("w1", assignment.id),
+    ]);
+
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    const refunds = (await marketplace.getLedger()).filter(
+      (e) => e.memo === "Refund Secured Amount (Abandonment)",
+    );
+    expect(refunds).toHaveLength(1);
+    expect(refunds[0]?.amount).toBe(10_000);
+  });
+});
+
 /**
  * 喂未校验的新价格（#390 恶意输入）：经 newPrice: unknown 的超类型
  * 视图调用（Marketplace 可赋给它，安全的视图转换），值在类型上不再
