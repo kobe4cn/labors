@@ -8,7 +8,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SMS_ENV_VARS } from "../sms/sms-sender.server";
+import type { InMemoryDisputeStore } from "./dispute";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
+import { preconditionOf } from "./marketplace/shared";
 import type { Marketplace } from "./marketplace";
 import type { SmsNotifierDeps } from "./sms-notifier";
 import type { WarrantyClaimStore } from "./warranty-claim";
@@ -23,6 +25,7 @@ const state = vi.hoisted(() => ({
   notifiers: [] as FakeNotifier[],
   smsNotifierDeps: [] as SmsNotifierDeps[],
   instantWraps: [] as unknown[],
+  disputeStores: [] as InMemoryDisputeStore[],
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -54,6 +57,23 @@ vi.mock("../db/postgres-warranty-claim-store", async () => {
         // 账本（AtomicLedger），把共享的 Repository 传进去。
         super(state.repo);
         state.stores.push(this);
+      }
+    },
+  };
+});
+
+// Postgres 版 Dispute store 同样换成内存实现（#587）：组装给
+// marketplace.rateAssignment 注入的就是这个单例（与 getServerDisputes
+// 共享），构造时登记实例，测试里好拿到它往里放 Dispute 记录。
+vi.mock("../db/postgres-dispute-store", async () => {
+  const { InMemoryDisputeStore } = await import("./dispute");
+  return {
+    PostgresDisputeStore: class extends InMemoryDisputeStore {
+      constructor() {
+        // confirmWithEntries 要记账（AtomicLedger），把共享的 Repository
+        // 传进去（写法同上面的 warranty claim store mock）。
+        super(state.repo);
+        state.disputeStores.push(this);
       }
     },
   };
@@ -158,6 +178,7 @@ beforeEach(() => {
   state.notifiers = [];
   state.smsNotifierDeps = [];
   state.instantWraps = [];
+  state.disputeStores = [];
   stubEmptySmsEnv();
   vi.resetModules();
 });
@@ -337,6 +358,87 @@ describe("getServerMarketplace", () => {
     expect(state.poolCalls).toBe(0);
     expect(state.repoCalls).toBe(0);
     expect(() => getServerMarketplace()).toThrow(/AWS_SMS/);
+  });
+
+  it("#587：disputes 接的是组装的 store 单例——Dispute 结案的单 Worker 能评 Requester，未结案仍拒", async () => {
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const store = state.disputeStores.at(-1);
+    if (store === undefined) {
+      throw new Error("组装后应已创建 DisputeStore 单例");
+    }
+
+    // repo 直接造数（不经命令层，publishJob 还要求 requester 用户存在）：
+    // open Job → grab → 直接推进到 disputed。disputed 不占时间段
+    // （grab-limits 的 IN_PROGRESS_STATUSES），同一 Worker 连造两张不冲突。
+    const seedDisputed = async () => {
+      const job = await state.repo!.saveJob({
+        requesterId: "requester-1",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 15_000,
+        timeWindow: {
+          start: new Date(Date.now() + 24 * 3600 * 1000),
+          end: new Date(Date.now() + 26 * 3600 * 1000),
+        },
+        status: "open",
+        publishedAt: new Date(),
+      });
+      const grabbed = await state.repo!.claimJob(
+        job.id,
+        "worker-1",
+        new Date(),
+      );
+      if (grabbed === undefined) {
+        throw new Error("claimJob 应成功");
+      }
+      const disputed = await state.repo!.transitionAssignment(
+        { ...grabbed, status: "disputed", disputedAt: new Date() },
+        preconditionOf("grabbed", grabbed),
+      );
+      if (disputed === undefined) {
+        throw new Error("transitionAssignment 应成功");
+      }
+      return { job, assignment: disputed };
+    };
+
+    // 反例：Dispute 记录存在但未结案（resolvedAt 没设）——仍按
+    // notAccepted 拒（口径同 #582：只提交裁决不算结案）。
+    const unresolved = await seedDisputed();
+    await store.create({
+      assignmentId: unresolved.assignment.id,
+      jobId: unresolved.job.id,
+      photoRefs: [],
+    });
+    await expect(
+      marketplace.rateAssignment({
+        raterId: "worker-1",
+        side: "worker",
+        assignmentId: unresolved.assignment.id,
+        score: 5,
+      }),
+    ).rejects.toMatchObject({ code: "notAccepted" });
+
+    // 正例：结案（resolvedAt 已设）后 Worker 能评，记到该 Job 的
+    // Requester 名下。组装若漏接 disputes（context 兜底成读不到记录），
+    // 这一条会按 notAccepted 拒——本用例就是守住这根接线。
+    const resolved = await seedDisputed();
+    await store.create({
+      assignmentId: resolved.assignment.id,
+      jobId: resolved.job.id,
+      photoRefs: [],
+      resolvedAt: new Date(),
+    });
+    const rating = await marketplace.rateAssignment({
+      raterId: "worker-1",
+      side: "worker",
+      assignmentId: resolved.assignment.id,
+      score: 5,
+    });
+    expect(rating).toMatchObject({
+      rateeId: resolved.job.requesterId,
+      score: 5,
+    });
   });
 });
 
