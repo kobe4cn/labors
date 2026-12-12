@@ -1955,6 +1955,17 @@ test.describe.serial("主链路", () => {
     await expect(
       operator.getByRole("heading", { level: 1, name: "Credential types" }),
     ).toBeVisible();
+    // #760：侧栏「资质审核」入口（general 档也有），credential 前缀的
+    // 页面高亮这一项而不是 Settings。
+    const operatorNav = operator.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      operatorNav.getByRole("link", { name: "Credential review" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      operatorNav.getByRole("link", { name: "Settings" }),
+    ).not.toHaveAttribute("aria-current");
     const presets = [
       ["electrician", "Licensed Electrician"],
       ["plumber", "Licensed Plumber"],
@@ -2561,6 +2572,12 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { level: 1, name: "Credential review" }),
     ).toBeVisible();
     await expect(page.getByText("No pending applications.")).toBeVisible();
+    // #760：侧栏「资质审核」入口在审核页处于选中（aria-current）。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Credential review" }),
+    ).toHaveAttribute("aria-current", "page");
 
     // 夹具造一条 pending 申请（真实仓库 + 同一 PHOTO_DIR 的证件照片）。
     const licenceNumber = `E2E-EL-${Date.now().toString(36)}`;
@@ -2569,6 +2586,12 @@ test.describe.serial("主链路", () => {
     // operator-2（general）：队列里出现这行申请（Worker、类型、执照号、
     // 提交时间、照片），页面头部有到类型页的链接。
     await login(page, "+64210000005", "/operator/credentials");
+    // #760：general 档侧栏同样有「资质审核」入口且处于选中。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Credential review" }),
+    ).toHaveAttribute("aria-current", "page");
     await expect(
       page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
     ).toBeVisible();
