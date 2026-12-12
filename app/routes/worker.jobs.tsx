@@ -1,15 +1,17 @@
 // Worker 的可抢工单列表（#235，design-system/labors/pages/worker.md
 // 「工单卡片」）：数据经 commandsFor 走查询门面——Grab 前地址按查看者
 // 裁剪，只有区 / 城市（#164）。手机优先，一列卡片：标题 + 到手金额，
-// 区 / 城市与时间窗口，第三行 Requester 评分（#490，聚合 { average,
-// count }，无评分显示「暂无评分」）；整张卡链接到详情页，卡片上不放
-// 抢单按钮（避免误触，抢单只在详情页底部操作栏）。筛选条、距离、标签
-// 由后续子票补。
+// 区 / 城市与时间窗口，Organization 名义发布的单带 Organization 名称行
+//（#748，ADR 0007，不显示发布的 Member），第三行 Requester 评分（#490，
+// 聚合 { average, count }，无评分显示「暂无评分」）；整张卡链接到详情页，
+// 卡片上不放抢单按钮（避免误触，抢单只在详情页底部操作栏）。筛选条、
+// 距离、标签由后续子票补。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.jobs";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
+import { getServerRepository } from "../db/repository.server";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
@@ -29,6 +31,12 @@ type OpenJobRow = {
   timeWindowText: string;
   addressSuburb: string | null;
   addressCity: string | null;
+  /**
+   * Organization 名义发布时的名称（#748，ADR 0007）：个人 Requester 的
+   * 单是 null（页面不渲染名称行）。只下发 name，nzbn / gstNumber 不进
+   * loader 数据。
+   */
+  organizationName: string | null;
   /** Requester 的评分聚合（#490）：键只有 average / count，无评分 null + 0。 */
   requesterRating: { average: number | null; count: number };
 };
@@ -43,6 +51,21 @@ export async function loader({ request }: Route.LoaderArgs) {
     user,
     marketplace,
   ).listOpenJobsWithRequesterRating();
+  // Organization 名称（#748，ADR 0007）：Organization 单的 requesterId 就是
+  // orgId，照评分聚合的去重写法（#490）按 requesterId 去重查，不逐卡重复
+  // 查；查不到（个人 Requester）是 null。直接读 Organization 不违反
+  // conventions 的「不直接读 Job」（读的不是 Job，也无地址裁剪问题）。
+  const repository = getServerRepository();
+  const organizationNames = new Map(
+    await Promise.all(
+      [...new Set(jobs.map((entry) => entry.job.requesterId))].map(
+        async (requesterId) => {
+          const organization = await repository.getOrganization(requesterId);
+          return [requesterId, organization?.name ?? null] as const;
+        },
+      ),
+    ),
+  );
   // 默认按开始时间升序（design-system/labors/pages/worker.md 第 1 节）。
   // slice 复制后再排（不改门面返回的数组；conventions 禁止 ...jobs 写法）。
   const sorted = jobs.slice().sort(
@@ -59,6 +82,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     timeWindowText: formatTimeWindow(entry.job.timeWindow, lang),
     addressSuburb: entry.job.addressSuburb ?? null,
     addressCity: entry.job.addressCity ?? null,
+    organizationName:
+      organizationNames.get(entry.job.requesterId) ?? null,
     requesterRating: {
       average: entry.requesterRating.average,
       count: entry.requesterRating.count,
@@ -105,6 +130,15 @@ export default function WorkerJobsPage() {
                   {location && <span>{location}</span>}
                   <span className="tabular-nums">{row.timeWindowText}</span>
                 </p>
+                {/* Organization 名称（#748，ADR 0007）：Organization 名义
+                    发布的单显示名称、不显示发布的 Member；个人单
+                    organizationName 是 null，整行不渲染。名称是用户内容
+                    原样显示，不加文案键（企业名不走译名表）。 */}
+                {row.organizationName !== null && (
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    <span className="text-foreground">{row.organizationName}</span>
+                  </p>
+                )}
                 {/* Requester 评分（#490，卡片第三行，写法同详情页
                     worker.jobs.$jobId）：平均分一位小数（formatRating 收
                     number，null 先挡掉）+ 条数；无评分整句「暂无评分」。

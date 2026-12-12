@@ -1,6 +1,8 @@
 // Worker 的工单详情（#235，design-system/labors/pages/worker.md「工单
 // 详情」）：到手金额 + 状态徽章、标题、时间窗口、地点（Grab 前按查看者
-// 裁剪，只有区 / 城市，#164）、描述；底部固定操作栏里唯一的 accent 按钮
+// 裁剪，只有区 / 城市，#164）、描述；Organization 名义发布的单显示
+// Organization 名称与评分、不显示发布的 Member（#748，ADR 0007）；
+// 底部固定操作栏里唯一的 accent 按钮
 // 「抢单」（MASTER.md：accent 只给抢单，整宽 48px）。被抢走后（别人先抢
 // 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
 // 读后的 taken 都渲染同一个禁用态；但本单 Worker（抢到这张单的就是当前
@@ -90,7 +92,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 按界面语言取（credential_types.names 只有 en / zh-CN 两键，写法同
   // operator.credentials.tsx），查不到的类型回落显示 id。只带类型 id 和
   // 名称，不带 Worker 的执照号、证件照片之类信息。
-  const credentialTypes = await getServerRepository().listCredentialTypes();
+  const repository = getServerRepository();
+  const credentialTypes = await repository.listCredentialTypes();
+  // Organization 名称（#748，ADR 0007）：Organization 单的 requesterId 就是
+  // orgId，查到就下发 name（不显示发布的 Member）；个人 Requester 查不到
+  // Organization，下发 null。只下发 name，nzbn / gstNumber 不进 loader
+  // 数据。直接读 Organization 不违反 conventions 的「不直接读 Job」。
+  const organization = await repository.getOrganization(job.requesterId);
   const requiredCredentials = (job.requiredCredentials ?? []).map((id) => {
     const names = credentialTypes.find((type) => type.id === id)?.names;
     return {
@@ -123,6 +131,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       average: requesterRating.average,
       count: requesterRating.count,
     },
+    // Organization 名义发布时的名称（#748）：个人 Requester 的单是 null
+    //（页面不渲染名称行）。
+    organizationName: organization?.name ?? null,
     requiredCredentials,
   };
 }
@@ -216,6 +227,7 @@ export default function WorkerJobDetailPage() {
     cargoSize,
     cargoWeightKg,
     requesterRating,
+    organizationName,
     requiredCredentials,
   } = useLoaderData<typeof loader>();
   // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
@@ -331,6 +343,15 @@ export default function WorkerJobDetailPage() {
             ))}
           </ul>
         </section>
+      )}
+      {/* Organization 名称（#748，ADR 0007）：Organization 名义发布的单
+          显示名称、不显示发布的 Member；个人单 organizationName 是 null，
+          整行不渲染。名称是用户内容原样显示，不加文案键（企业名不走
+          译名表）。 */}
+      {organizationName !== null && (
+        <p className="text-sm text-muted-foreground">
+          <span className="text-foreground">{organizationName}</span>
+        </p>
       )}
       {/* Requester 评分（#593）：Grab 前展示聚合值——平均分一位小数
           （formatRating 收 number，null 先挡掉）+ 条数；无评分整句显示
