@@ -42,7 +42,6 @@ describe("parseStaleAfterMs", () => {
   it.each([
     { label: "默认值写法 600000", raw: "600000" },
     { label: "最小正整数 1", raw: "1" },
-    { label: "十分钟 600000", raw: "600000" },
     // 与 ADVANCE_INTERVAL_MS 不同：这里不起定时器，没有 2^31-1 上限，
     // 只受安全整数范围约束。
     { label: "超出定时器上限的 2147483648 也合法", raw: "2147483648" },
