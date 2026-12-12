@@ -3,7 +3,7 @@
 // mock 通过共享的 state 用同一个 Repository + FakeClock 组 Marketplace，
 // 与生产里 commandsFor(user, getServerMarketplace()) 一致）。写法照
 // app/routes/requester.jobs.$jobId.test.ts 与 app/routes/login.test.ts。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
@@ -132,6 +132,16 @@ beforeEach(() => {
   state.gateway = new FakePaymentGateway();
   state.production = false;
   state.rejectPublish = undefined;
+  // loader 会调 getServerAddressLookup()（#830）：两个变量留 undefined 时
+  // 真模块会从宿主机 .env 读值，开发机只配一个凭据就会让本文件的 loader
+  // 用例全部抛错。默认 stub 成 ""（补全关闭），需要别的取值的用例自己再
+  // stub（#968 验收补）。
+  vi.stubEnv("ADDRESSFINDER_KEY", "");
+  vi.stubEnv("ADDRESSFINDER_SECRET", "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("/requester/jobs/new action：主路径", () => {
@@ -1817,5 +1827,106 @@ describe("/requester/jobs/new loader", () => {
     expect(typeof data.now).toBe("string");
     // 合法 ISO 字符串：能被 Date 解析回原值（toISOString 的往返）。
     expect(new Date(data.now).toISOString()).toBe(data.now);
+  });
+});
+
+// #830：loader 下发 addressAutocomplete，判断方式不许是
+// isAddressLookupConfigured()——只配一个凭据时它返回 false，补全会被
+// 悄悄关掉（#938 验收后续项，见 #830 评论）。不 mock
+// address-lookup.server，用真模块 + vi.stubEnv 验证（写法照
+// app/routes/requester.address-lookup.config.test.ts）。
+describe("/requester/jobs/new loader：addressAutocomplete（#830）", () => {
+  function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+    return {
+      request: new Request("http://x/requester/jobs/new", { headers }),
+      context: {},
+    } as Route.LoaderArgs;
+  }
+
+  // 两个变量都 stub 成非 undefined（不配就 stub 成 ""）：留 undefined 的
+  // 话真模块的 readAddressEnv 会从宿主机 .env 读值。
+  function stubAddressEnv(key: string, secret: string): void {
+    vi.stubEnv("ADDRESSFINDER_KEY", key);
+    vi.stubEnv("ADDRESSFINDER_SECRET", secret);
+  }
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    // 动态 import 拿的是当前模块表里的实例（与 loader 动态 import 的是
+    // 同一个），清单例避免用例间串。
+    const { closeServerAddressLookup } = await import(
+      "../address/address-lookup.server"
+    );
+    closeServerAddressLookup();
+  });
+
+  async function loginRequester() {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return { route, cookie };
+  }
+
+  it("两个凭据都不配：addressAutocomplete 为 false（页面退回手动输入）", async () => {
+    stubAddressEnv("", "");
+    const { route, cookie } = await loginRequester();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.addressAutocomplete).toBe(false);
+  });
+
+  it("两个凭据都配：addressAutocomplete 为 true", async () => {
+    stubAddressEnv("fake-key", "fake-secret");
+    const { route, cookie } = await loginRequester();
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+
+    expect(data.addressAutocomplete).toBe(true);
+  });
+
+  it("只配 KEY：loader 抛错，不吞成 false（半配置不能静默关掉补全）", async () => {
+    stubAddressEnv("fake-key", "");
+    const { route, cookie } = await loginRequester();
+
+    const caught = await catchThrown(() =>
+      route.loader(loaderArgs({ Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Error);
+    // 只报缺的变量名，不带值（凭据不进日志）。
+    expect((caught as Error).message).toContain("ADDRESSFINDER_SECRET");
+    expect((caught as Error).message).not.toContain("fake-key");
+  });
+});
+
+// #968 验收补：地址候选的 fetcher 提交不重跑本页 loader，其余提交照默认。
+describe("/requester/jobs/new shouldRevalidate（#830）", () => {
+  it("formAction 是 /requester/address-lookup 时返回 false，其余按 defaultShouldRevalidate", async () => {
+    const { shouldRevalidate } = await import("./requester.jobs.new");
+    const base = {
+      currentUrl: new URL("http://x/requester/jobs/new"),
+      nextUrl: new URL("http://x/requester/jobs/new"),
+      currentParams: {},
+      nextParams: {},
+      defaultShouldRevalidate: true,
+    } as Parameters<typeof shouldRevalidate>[0];
+    expect(
+      shouldRevalidate({ ...base, formAction: "/requester/address-lookup" }),
+    ).toBe(false);
+    expect(
+      shouldRevalidate({ ...base, formAction: "/requester/jobs/new" }),
+    ).toBe(true);
+    expect(
+      shouldRevalidate({
+        ...base,
+        formAction: "/requester/jobs/new",
+        defaultShouldRevalidate: false,
+      }),
+    ).toBe(false);
   });
 });

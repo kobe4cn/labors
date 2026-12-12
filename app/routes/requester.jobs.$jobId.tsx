@@ -41,7 +41,7 @@ import {
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
-import { isRatingRejectedError } from "../core/rating";
+import { isRatable, isRatingRejectedError } from "../core/rating";
 import {
   hasPendingVariation,
   isVariationExpired,
@@ -169,13 +169,6 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           ),
         }
       : null;
-  // 本方（Requester）对这张 Assignment 的评分（#591）：accepted 才查，
-  // 其余状态不评也不显示。只下发数字——不把 Rating 对象（raterId /
-  // rateeId）展开下发，页面只需要「已评分 N」。
-  const myRating =
-    assignment?.status === "accepted"
-      ? ((await repo.getRating(assignment.id, "requester"))?.score ?? null)
-      : null;
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
   // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
@@ -261,6 +254,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment === undefined
       ? undefined
       : await getServerDisputes().get(assignment.id);
+  // 本方（Requester）对这张 Assignment 的评分（#591、#850）：可评口径
+  // 复用 Core 的 isRatable——Acceptance 通过或 Dispute 结案（resolvedAt
+  // 已设）都可评，只提交裁决不算（GLOSSARY「Rating」），路由不另写一套。
+  // canRate 为假时连分都不查（「只提交裁决」不下发分数）；只下发数字——
+  // 不把 Rating 对象（raterId / rateeId）展开下发，页面只需要「已评分 N」。
+  const canRate = assignment !== undefined && isRatable(assignment, disputeRecord);
+  const myRating = canRate
+    ? ((await repo.getRating(assignment.id, "requester"))?.score ?? null)
+    : null;
   const disputeView =
     assignment === undefined
       ? null
@@ -287,6 +289,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     variationServiceFeeCents,
     acceptance,
     myRating,
+    canRate,
     dispute,
     canEdit: row.status === "open",
     paymentAvailable: isPaymentGatewayAvailable(),
@@ -623,6 +626,7 @@ export default function RequesterJobDetailPage() {
     variationServiceFeeCents,
     acceptance,
     myRating,
+    canRate,
     dispute,
     canEdit,
     paymentAvailable,
@@ -1145,11 +1149,13 @@ export default function RequesterJobDetailPage() {
           </ConfirmDialog>
         </Card>
       )}
-      {/* 给 Worker 的评分（#591）：accepted 且未评分时显示 1–5 的评分表单；
-          评过只显示「已评分 N」（一次不可改）。409 的冲突文案在上方冲突区
-          ——「已评过」时 409 会强制重读 loader，卡片随之换成「已评分 N」。
-          提交 / 已评分 / 分数无效的文案与 Worker 端（#589）共用字典。 */}
-      {status === "accepted" && myRating === null && (
+      {/* 给 Worker 的评分（#591、#850）：Acceptance 通过或 Dispute 结案
+          （canRate，口径复用 Core 的 isRatable）且未评分时显示 1–5 的评分
+          表单；评过只显示「已评分 N」（一次不可改）。409 的冲突文案在上方
+          冲突区——「已评过」时 409 会强制重读 loader，卡片随之换成
+          「已评分 N」。提交 / 已评分 / 分数无效的文案与 Worker 端（#589）
+          共用字典。 */}
+      {canRate && myRating === null && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.rating.title")}
@@ -1177,6 +1183,11 @@ export default function RequesterJobDetailPage() {
                         aria-invalid={
                           scoreError !== undefined ? "true" : undefined
                         }
+                        aria-describedby={
+                          scoreError !== undefined
+                            ? "rating-score-error"
+                            : undefined
+                        }
                         className="size-4 accent-primary"
                       />
                       <span className="tabular-nums">{score}</span>
@@ -1184,7 +1195,10 @@ export default function RequesterJobDetailPage() {
                   ))}
                 </div>
                 {scoreError !== undefined && (
-                  <p className="mt-1.5 text-[13px] text-destructive">
+                  <p
+                    id="rating-score-error"
+                    className="mt-1.5 text-[13px] text-destructive"
+                  >
                     {scoreError}
                   </p>
                 )}
@@ -1196,9 +1210,10 @@ export default function RequesterJobDetailPage() {
           </div>
         </Card>
       )}
-      {/* 已评分（#591）：只显示文案和数字，不再给表单。t 不支持插值，数字
-          照本页 payPrefix 的写法单独渲染。 */}
-      {status === "accepted" && myRating !== null && (
+      {/* 已评分（#591、#850）：Acceptance 通过或 Dispute 结案后评过，只
+          显示文案和数字，不再给表单。t 不支持插值，数字照本页 payPrefix
+          的写法单独渲染。 */}
+      {myRating !== null && (
         <Card>
           <p className="text-sm text-muted-foreground">
             {t(lang, "worker.assignment.rating.rated")}

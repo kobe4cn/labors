@@ -39,6 +39,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.addressSuburb": "城区",
   "requester.postJob.field.addressCity": "城市",
   "requester.postJob.field.addressPostcode": "邮编",
+  // 地址自动补全（#830，ADR 0011）：隐私说明、映射不到 LINZ 规范名时的
+  // 提示（不回填任何字段，只提示不拦发布）、候选下拉的 aria-label。
+  "requester.postJob.address.privacyNote":
+    "你在这里输入的地址会发送给 AddressFinder 用于联想候选。",
+  "requester.postJob.address.unmatched": "没能自动识别城区，请手动填写。",
+  "requester.postJob.address.suggestionsLabel": "候选地址",
   // 送货字段（#598）：Pickup Reference 按 GLOSSARY 译「提货单号」。
   "requester.postJob.field.dropoffStreet": "送达街道地址",
   "requester.postJob.field.dropoffSuburb": "送达城区",

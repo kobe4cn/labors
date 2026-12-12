@@ -20,6 +20,9 @@ import {
 } from "../core/fakes/translation";
 import type { Job } from "../core/ports";
 import type { Translator } from "../core/ports";
+// 409 并发用例直接 new：resetModules 之后这里的 class 与路由侧不是同一个，
+// Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
+import { RatingAlreadyExistsError } from "../core/ports";
 import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
 import type { Route } from "./+types/requester.jobs.$jobId";
@@ -2698,15 +2701,16 @@ async function seedAcceptedJob(marketplace: Marketplace) {
 }
 
 describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
-  it("accepted 未评分：myRating 为 null", async () => {
+  it("accepted 未评分：canRate 为 true，myRating 为 null", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job } = await seedAcceptedJob(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const result = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { myRating: number | null };
+    )) as { canRate: boolean; myRating: number | null };
 
+    expect(result.canRate).toBe(true);
     expect(result.myRating).toBeNull();
   });
 
@@ -2729,15 +2733,95 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     expect(JSON.stringify(result)).not.toContain("rateeId");
   });
 
-  it("非 accepted（evidenceSubmitted）：myRating 为 null", async () => {
+  it("非 accepted（evidenceSubmitted）：canRate 为 false，myRating 为 null", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job } = await seedEvidenceSubmitted(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const result = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { myRating: number | null };
+    )) as { canRate: boolean; myRating: number | null };
 
+    expect(result.canRate).toBe(false);
+    expect(result.myRating).toBeNull();
+  });
+
+  // #850：GLOSSARY「Rating」——Acceptance 通过或 Dispute 结案（resolvedAt
+  // 已设）后双方都可评。结案 = 资金裁决 + 财务确认（口径同 #824）。
+
+  it("Dispute 已结案（财务已确认）未评分：canRate 为 true，myRating 为 null（#850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.canRate).toBe(true);
+    expect(result.myRating).toBeNull();
+  });
+
+  it("Dispute 已结案后评分（rate 4）：myRating 为 4；返回 JSON 不含 raterId、rateeId（#850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const rated = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rate", score: "4" }, { Cookie: cookie }),
+    );
+    // 结案的 disputed 单 Core 也接受（isRatable），302 落分、不动状态。
+    expect((rated as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.canRate).toBe(true);
+    expect(result.myRating).toBe(4);
+    // 只下发本方打的分数（隐私：不展开 Rating 对象），也不带 Dispute 细节。
+    expect(JSON.stringify(result)).not.toContain("raterId");
+    expect(JSON.stringify(result)).not.toContain("rateeId");
+    expect(JSON.stringify(result)).not.toContain("resolvedAt");
+  });
+
+  it("只提交了资金裁决、财务还没确认：canRate 为 false，myRating 为 null（#850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "refundRequester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.canRate).toBe(false);
+    expect(result.myRating).toBeNull();
+  });
+
+  it("Dispute 未结案（disputed、没有裁决记录）：canRate 为 false，myRating 为 null（#850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedDisputedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.canRate).toBe(false);
     expect(result.myRating).toBeNull();
   });
 
@@ -2965,6 +3049,38 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
     expect(JSON.stringify(second)).not.toContain("already");
     // 仍是第一次那一行（分数 4），第二次没写进去。
     expect(await workerRatingSummary()).toEqual({ average: 4, count: 1 });
+  });
+
+  it("并发撞唯一约束（saveRating 抛 RatingAlreadyExistsError）：409 且 intent 为 rate（#850）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // Core 会把仓库的 RatingAlreadyExistsError 换成 alreadyRated 的
+    // RatingRejectedError，路由再映射 409：mock 仓库抛错，测整条链路
+    //（写法同 worker.assignments.$assignmentId 的 #849 用例）。
+    vi.spyOn(workerRouteState.repo!, "saveRating").mockRejectedValueOnce(
+      new RatingAlreadyExistsError(),
+    );
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "rate", score: "4" },
+        { Cookie: cookie },
+      ),
+    )) as unknown as {
+      data: { conflict: boolean; intent: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true, intent: "rate" });
+    expect(await workerRatingSummary()).toEqual({ average: null, count: 0 });
   });
 
   it("别人的单（页面与 .data 请求）：合法分数与非法分数都 404，不写库", async () => {
