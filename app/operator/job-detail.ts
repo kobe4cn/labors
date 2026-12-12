@@ -1,0 +1,159 @@
+// 运营后台 Job 详情的数据拼装（#706，运营人工核对 2/3）：从 Repository
+// 逐字段拼出只读详情，供运营打电话人工核对。电话是隐私数据：只进本模块
+// 的返回值（Operator 详情 loader 用），不放进任何共享 loader 或命令，也
+// 不做模块级缓存（Web 多实例约定）。
+import type {
+  Assignment,
+  AssignmentStatus,
+  JobStatus,
+  Repository,
+  Tier,
+  TimeWindow,
+} from "../core/ports";
+import type { Cents } from "../core/money";
+import { tierForWorker } from "../core/tier";
+
+/** loadOperatorJobDetail 需要的仓库方法（含 tierForWorker 的三个）。 */
+export type OperatorJobDetailRepo = Pick<
+  Repository,
+  | "getJob"
+  | "listAssignments"
+  | "getUser"
+  | "getOrganization"
+  | "listTierRules"
+  | "workerTierStats"
+  | "listWorkerCredentials"
+>;
+
+/**
+ * Job 当前的 Assignment：abandonedAt 为空且状态不是 withdrawn（#706 验收
+ * 标准 3）。比 app/operator/job-rows.ts 私有的同名函数多了「排除
+ * withdrawn」：#402 免责退出的 withdrawn 不写 abandonedAt，运营核对时
+ * 不算「当前 Worker」；Abandonment 的旧记录（#629 之后一张 Job 可能有多
+ * 条 Assignment）靠 abandonedAt 排除。不要改用 core 的
+ * getAssignmentForJob（#774：对没有 abandonedAt 的 withdrawn 仍会返回）。
+ */
+export function currentAssignment(
+  jobId: string,
+  assignments: readonly Assignment[],
+): Assignment | undefined {
+  return assignments.find(
+    (a) =>
+      a.jobId === jobId &&
+      a.abandonedAt === undefined &&
+      a.status !== "withdrawn",
+  );
+}
+
+/**
+ * 地址四列拼成一行（「12 Main Street, Parnell, Auckland 1010」）。写入侧
+ * 保证四列要么都有、要么都没有（app/core/ports/job.ts），以 street 判断
+ * 整组是否存在；个别列缺失时跳过该列，不留下悬空逗号。
+ */
+function joinedAddress(address: {
+  street?: string;
+  suburb?: string;
+  city?: string;
+  postcode?: string;
+}): string | undefined {
+  if (address.street === undefined) {
+    return undefined;
+  }
+  const cityLine = [address.city, address.postcode].filter(Boolean).join(" ");
+  return [address.street, address.suburb, cityLine].filter(Boolean).join(", ");
+}
+
+/** 下单人：个人发布是 Requester 本人；Organization 名下是下单 Member。 */
+export interface OperatorJobPlacedBy {
+  userId: string;
+  /** 用户表里的手机号；用户记录缺失（脏数据）时为空串，页面显示占位。 */
+  phone: string;
+  /** Organization 名称；个人发布的 Job 没有该键。 */
+  organizationName?: string;
+}
+
+/** 当前 Worker；没有（含已 withdrawn）时详情不带该键，页面整块不渲染。 */
+export interface OperatorJobWorker {
+  userId: string;
+  phone: string;
+  tier: Tier;
+  assignmentStatus: AssignmentStatus;
+}
+
+/** 逐字段拼好的运营详情：时间窗、金额由路由按语言格式化后再下发。 */
+export interface OperatorJobDetail {
+  title: string;
+  /** 需求描述原文（description.text），不翻译。 */
+  descriptionText: string;
+  /** 完整地址，已拼成一行；没有地址的 Job 没有该键。 */
+  address?: string;
+  /** 送货类 Job 的送达地址，同样拼成一行；没有该键。 */
+  dropoff?: string;
+  timeWindow: TimeWindow;
+  price: Cents;
+  status: JobStatus;
+  placedBy: OperatorJobPlacedBy;
+  worker?: OperatorJobWorker;
+}
+
+/**
+ * 拼运营详情。Job 不存在返回 undefined（路由据此 404）。只读查询，互相
+ * 独立的三路并行读；Worker 一路要再查用户与 Tier，串在后面。
+ */
+export async function loadOperatorJobDetail(
+  repo: OperatorJobDetailRepo,
+  jobId: string,
+  now: Date,
+): Promise<OperatorJobDetail | undefined> {
+  const job = await repo.getJob(jobId);
+  if (job === undefined) {
+    return undefined;
+  }
+  // Organization 名下的 Job 的 requesterId 是 orgId（ADR 0007），下单
+  // Member 存在 publishedBy：先看它（写法同 getJobContactPhone）。
+  const placedById = job.publishedBy ?? job.requesterId;
+  const [placedByUser, assignments, organization] = await Promise.all([
+    repo.getUser(placedById),
+    repo.listAssignments(),
+    job.publishedBy === undefined
+      ? undefined
+      : repo.getOrganization(job.requesterId),
+  ]);
+  const assignment = currentAssignment(jobId, assignments);
+  const worker =
+    assignment === undefined
+      ? undefined
+      : {
+          userId: assignment.workerId,
+          phone: (await repo.getUser(assignment.workerId))?.phone ?? "",
+          tier: (await tierForWorker(repo, assignment.workerId, now)).tier,
+          assignmentStatus: assignment.status,
+        };
+  const address = joinedAddress({
+    street: job.addressStreet,
+    suburb: job.addressSuburb,
+    city: job.addressCity,
+    postcode: job.addressPostcode,
+  });
+  const dropoff = joinedAddress({
+    street: job.dropoffStreet,
+    suburb: job.dropoffSuburb,
+    city: job.dropoffCity,
+    postcode: job.dropoffPostcode,
+  });
+  return {
+    title: job.title,
+    descriptionText: job.description.text,
+    ...(address === undefined ? {} : { address }),
+    ...(dropoff === undefined ? {} : { dropoff }),
+    timeWindow: job.timeWindow,
+    price: job.price,
+    status: job.status,
+    placedBy: {
+      userId: placedById,
+      phone: placedByUser?.phone ?? "",
+      ...(organization === undefined ? {} : { organizationName: organization.name }),
+    },
+    ...(worker === undefined ? {} : { worker }),
+  };
+}

@@ -1,8 +1,8 @@
 // /operator/jobs（#839，运营人工核对 1a）：运营后台的只读 Job 列表，
 // 供人工核对（背景见 #612 的「用户决定（2026-12-12）」）。列出全部
 // Job、按 publishedAt 倒序，?status= 按白名单筛选（all / open /
-// inProgress，非法值回落 all，规则在 app/operator/job-rows.ts）。详情
-// 页在 #706、导航入口在下一张子票，列表行先不做成链接。普通运营和
+// inProgress，非法值回落 all，规则在 app/operator/job-rows.ts）。标题
+// 链到详情页（#706，运营人工核对 2/3）。普通运营和
 // 财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader 虽然也调
 // 了 requireOperator，但两个 loader 并行执行，本页必须自己挡。地址只
 // 下发 suburb / city（#203），Category 名称、时间窗在服务端拼好再下发。
@@ -92,7 +92,15 @@ export default function OperatorJobsPage() {
     {
       key: "title",
       header: t(lang, "operator.jobs.column.title"),
-      render: (row) => <span className="font-medium">{row.title}</span>,
+      // 标题链到详情页（#706）：运营从列表点进详情打电话核对。
+      render: (row) => (
+        <Link
+          to={`/operator/jobs/${row.id}`}
+          className="font-medium text-primary hover:underline"
+        >
+          {row.title}
+        </Link>
+      ),
     },
     {
       key: "category",
@@ -186,7 +194,12 @@ export default function OperatorJobsPage() {
           <li key={row.id}>
             <Card>
               <div className="flex items-start justify-between gap-3">
-                <span className="font-semibold">{row.title}</span>
+                <Link
+                  to={`/operator/jobs/${row.id}`}
+                  className="font-semibold text-primary hover:underline"
+                >
+                  {row.title}
+                </Link>
                 <StatusBadge
                   status={row.status}
                   label={t(lang, `common.status.${row.status}`)}
