@@ -3,6 +3,14 @@
 // invalidCharacters → tooLong 规则，同一种错误码全仓只有一种判定
 //（PROJECT.md「安全与部署约定」的「同一种校验全仓只有一份」）。纯函数、
 // 无 .server 依赖：路由 action 与测试直接调，返回 trim 后的入库值。
+import {
+  BIDI_CONTROL,
+  BIDI_MARKS,
+  INVISIBLE_FORMATTING,
+  ZERO_WIDTH,
+  ZERO_WIDTH_JOINERS,
+} from "./core/invisible-chars";
+
 export type TextErrorCode = "required" | "invalidCharacters" | "tooLong";
 
 /** C0 控制字符（U+0000–U+001F）与 DEL：单行文本（标题等）一律拒绝。 */
@@ -11,15 +19,20 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const CONTROL_CHARS_KEEP_TAB_NEWLINE =
   /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 /**
- * 不可见或非法字符（#288）：C1 控制字符、双向覆盖 / isolate、零宽字符、
- * U+FEFF 与 U+FFFD（非法 UTF-8 字节经表单解码后的落点）。零宽字符逐个
- * 列出，不写成区间——U+200C / U+200D（ZWNJ / ZWJ）夹在文本中间放行
- *（#227 的决定：emoji ZWJ 序列合法）。判定在 trim 后的值上：开头的
- * U+FEFF 被 JS trim 当空白去掉，不在这里拦。单独的代理字符另用
- * isWellFormed 挡（走 HTTP 表单时已变成 U+FFFD，直调时靠它兜住）。
+ * 不可见或非法字符（#288；字符类 #310 起从 app/core/invisible-chars.ts
+ * 的共享常量拼出，与 Organization 名称对齐）：C1 控制字符、双向覆盖 /
+ * isolate、零宽字符（不含 U+200C / U+200D，见下）、不可见格式字符
+ *（软连字符、不可见算符、谚文填充、U+2028 / U+2029，#310 第 1 项 A）
+ * 与 U+FFFD（非法 UTF-8 字节经表单解码后的落点）。判定在 trim 后的值
+ * 上：开头的 U+FEFF 被 JS trim 当空白去掉，不在这里拦；U+2028 /
+ * U+2029 同理（#310 决定 3a：只在 trim 之后查）。LRM / RLM / ALM 与
+ * 夹在文本中间的 U+200C / U+200D 放行（#227 / #310 第 2 项 C 的例外，
+ * 位置另判）。单独的代理字符另用 isWellFormed 挡（走 HTTP 表单时已变
+ * 成 U+FFFD，直调时靠它兜住）。
  */
-const INVISIBLE_OR_INVALID =
-  /[\u0080-\u009f\u202a-\u202e\u2066-\u2069\u200b\u2060\ufeff\ufffd]/;
+const INVISIBLE_OR_INVALID = new RegExp(
+  `[\\u0080-\\u009f${BIDI_CONTROL}${ZERO_WIDTH}${INVISIBLE_FORMATTING}\\ufffd]`,
+);
 
 /**
  * 判空专用（#289）的不可见字符剥离集：C1、双向覆盖 / isolate / 标记
@@ -27,12 +40,32 @@ const INVISIBLE_OR_INVALID =
  * INVISIBLE_OR_INVALID 差两处：多含 U+200C / U+200D / LRM / RLM / ALM
  *——它们夹在文本中间放行（#227 决定），但只剩它们时同样显示成空字段，
  * 按 required 处理；不含 U+FFFD（非法 UTF-8 的替换字符，继续报
- * invalidCharacters）。带 g 标志整体剥掉，只用 .replace()、不做 .test()
- *（g 标志的 lastIndex 会串状态），所以与 INVISIBLE_OR_INVALID 分开成
- * 两个正则。
+ * invalidCharacters）与 #310 新增的不可见格式字符（决定 1a：只剩软连
+ * 字符一类时报 invalidCharacters，不按 required）。带 g 标志整体剥掉，
+ * 只用 .replace()、不做 .test()（g 标志的 lastIndex 会串状态），所以
+ * 与 INVISIBLE_OR_INVALID 分开成两个正则。
  */
-const INVISIBLE_FOR_EMPTY =
-  /[\u0080-\u009f\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u200b-\u200d\u2060\ufeff]/g;
+const INVISIBLE_FOR_EMPTY = new RegExp(
+  `[\\u0080-\\u009f${BIDI_CONTROL}${BIDI_MARKS}${ZERO_WIDTH}${ZERO_WIDTH_JOINERS}]`,
+  "g",
+);
+
+/**
+ * 零宽连接符的位置判定（#310 决定 2a）：U+200C / U+200D 只有前后都
+ * 紧挨可见字符（夹在文本中间）才放行——emoji ZWJ 序列里 U+200D 前后
+ * 的码元是代理对的一半，不在下面这个「空白或不可见」字符类里，不受
+ * 影响（所以字符类逐个列出、不用 \p{…}、不带 u 标志）。位于开头 /
+ * 结尾，或紧挨空白、任何不可见字符（含 LRM 一类例外字符）时一律报
+ * invalidCharacters。两条都在 trim 后的 text 上跑、不带 g。
+ */
+const JOINER_AT_EDGE = new RegExp(
+  `^[${ZERO_WIDTH_JOINERS}]|[${ZERO_WIDTH_JOINERS}]$`,
+);
+const BLANK_OR_INVISIBLE =
+  `[\\s\\u0080-\\u009f${BIDI_CONTROL}${BIDI_MARKS}${ZERO_WIDTH}${ZERO_WIDTH_JOINERS}${INVISIBLE_FORMATTING}\\ufffd]`;
+const JOINER_NEXT_TO_BLANK_OR_INVISIBLE = new RegExp(
+  `${BLANK_OR_INVISIBLE}[${ZERO_WIDTH_JOINERS}]|[${ZERO_WIDTH_JOINERS}]${BLANK_OR_INVISIBLE}`,
+);
 
 function parseText(
   raw: string,
@@ -53,6 +86,8 @@ function parseText(
   if (
     controlChars.test(text) ||
     INVISIBLE_OR_INVALID.test(text) ||
+    JOINER_AT_EDGE.test(text) ||
+    JOINER_NEXT_TO_BLANK_OR_INVISIBLE.test(text) ||
     !text.isWellFormed()
   ) {
     return { error: "invalidCharacters" };

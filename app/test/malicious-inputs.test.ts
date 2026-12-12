@@ -17,6 +17,7 @@ import {
 import { resolveLang } from "../i18n";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
+import { parseFreeText, parseStrictText } from "../form-text";
 import {
   GuaranteeAmountError,
   parseGuaranteeAmount,
@@ -32,6 +33,7 @@ import {
   emptyAndLong,
   fullWidthDigits,
   invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
@@ -129,8 +131,33 @@ describe("isValidOrganizationName × 恶意输入用例集", () => {
     expect(isValidOrganizationName(value)).toBe(false);
   });
 
+  // #310：名称对不可见格式字符与零宽连接符一律拒绝，没有「夹在中间」
+  // 例外（发布表单才有），名称不放行任何零宽 / 双向字符。
+  it.each(invisibleFormatting)("$label：一律返回 false", ({ value }) => {
+    expect(isValidOrganizationName(value)).toBe(false);
+  });
+
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidOrganizationName(value)).toBe(false);
+  });
+});
+
+describe("parseStrictText × 恶意输入用例集", () => {
+  // #310 第 1 项 A：不可见格式字符（软连字符、不可见算符、谚文填充、
+  // 行 / 段分隔符）一律报 invalidCharacters，不加进判空剥离集（决定 1a：
+  // 只剩它们时不按 required）；决定 2a：U+200C / U+200D 只有前后都紧
+  // 挨可见字符才放行，开头 / 结尾 / 挨着空白一律拒绝。
+  it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
+    expect(parseStrictText(value, 80)).toEqual({ error: "invalidCharacters" });
+  });
+});
+
+describe("parseFreeText × 恶意输入用例集", () => {
+  // 自由文本（描述、完工说明）与单行文本同一份不可见字符判定，只差
+  // TAB / LF / CR 的去留（#320），invisibleFormatting 里的字符不属于
+  // 那三个，两边结果一致。
+  it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
+    expect(parseFreeText(value, 1000)).toEqual({ error: "invalidCharacters" });
   });
 });
 
