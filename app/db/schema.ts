@@ -347,6 +347,14 @@ export const warrantyRepairs = pgTable(
     }),
     /** 超时 / 取消（#758）的时刻；进行中（assigned / submitted）为 NULL。 */
     endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
+    /**
+     * 另派返修产生的 Recovery 满 90 天未扣回的升级时刻（#759）；
+     * 未升级为 NULL。
+     */
+    recoveryEscalatedAt: timestamp("recovery_escalated_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
   },
   (table) => [
     index("warranty_repairs_claim_id_idx").on(table.claimId),
