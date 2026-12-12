@@ -3441,6 +3441,136 @@ export function repositoryContract(
       );
     });
 
+    it("setOrganizationMemberPaymentLimit 写入 / 清空返回 true；非成员 false 且不写；非正数被拒、原值不变", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const u1 = await repo.createUser({
+        phone: "+64211234578",
+        role: "requester",
+      });
+      const outsider = await repo.createUser({
+        phone: "+64211234579",
+        role: "requester",
+      });
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+      });
+
+      // 未授权：读取的对象里没有 paymentLimitCents 键（get 和 list 都没有）。
+      const before = await repo.getOrganizationMember(org.id, u1.id);
+      expect(before).toBeDefined();
+      expect("paymentLimitCents" in before!).toBe(false);
+      expect(await repo.listOrganizationMembers(org.id)).toEqual([
+        { orgId: org.id, userId: u1.id, role: "member" },
+      ]);
+
+      // 写入上限：get / list 都带 paymentLimitCents。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, 500_000),
+      ).toBe(true);
+      expect(await repo.getOrganizationMember(org.id, u1.id)).toEqual({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+        paymentLimitCents: 500_000,
+      });
+      expect(await repo.listOrganizationMembers(org.id)).toEqual([
+        {
+          orgId: org.id,
+          userId: u1.id,
+          role: "member",
+          paymentLimitCents: 500_000,
+        },
+      ]);
+
+      // 非正数被拒（PG 是 CHECK 23514，fake 抛错），原值不变。
+      await expect(
+        repo.setOrganizationMemberPaymentLimit(org.id, u1.id, 0),
+      ).rejects.toThrow();
+      await expect(
+        repo.setOrganizationMemberPaymentLimit(org.id, u1.id, -1),
+      ).rejects.toThrow();
+      expect(await repo.getOrganizationMember(org.id, u1.id)).toEqual({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+        paymentLimitCents: 500_000,
+      });
+
+      // 清空：返回 true，键消失。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, null),
+      ).toBe(true);
+      const cleared = await repo.getOrganizationMember(org.id, u1.id);
+      expect(cleared).toBeDefined();
+      expect("paymentLimitCents" in cleared!).toBe(false);
+
+      // 非成员 / 不存在的 org：返回 false，不写任何行。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, outsider.id, 100),
+      ).toBe(false);
+      expect(
+        await repo.setOrganizationMemberPaymentLimit("missing", u1.id, 100),
+      ).toBe(false);
+      expect(await repo.getOrganizationMember(org.id, outsider.id)).toBeUndefined();
+      const after = await repo.getOrganizationMember(org.id, u1.id);
+      expect("paymentLimitCents" in after!).toBe(false);
+    });
+
+    it("移除成员后重新加入，paymentLimitCents 不存在（授权不残留，add 带了也忽略）", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const admin = await repo.createUser({
+        phone: "+64211234580",
+        role: "requester",
+      });
+      const u1 = await repo.createUser({
+        phone: "+64211234581",
+        role: "requester",
+      });
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+      });
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, 200_000),
+      ).toBe(true);
+
+      // 移除是删行（PG / fake 都是），重新加入是新行：授权不残留。
+      expect(await repo.removeOrganizationMember(org.id, u1.id)).toBe("removed");
+      const readded = await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+        // 授权只有 setOrganizationMemberPaymentLimit 一个入口：add 带了
+        // 也忽略（新成员一律未授权）。
+        paymentLimitCents: 999_999,
+      });
+      expect(readded).toEqual({ orgId: org.id, userId: u1.id, role: "member" });
+      expect(await repo.getOrganizationMember(org.id, u1.id)).toEqual({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+      });
+      expect("paymentLimitCents" in readded).toBe(false);
+    });
+
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
       const first: OtpChallenge = {
         phone: "+64211234567",

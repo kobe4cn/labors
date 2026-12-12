@@ -1,0 +1,2 @@
+ALTER TABLE "organization_members" ADD COLUMN "payment_limit_cents" bigint;--> statement-breakpoint
+ALTER TABLE "organization_members" ADD CONSTRAINT "organization_members_payment_limit_positive" CHECK ("organization_members"."payment_limit_cents" IS NULL OR "organization_members"."payment_limit_cents" > 0);

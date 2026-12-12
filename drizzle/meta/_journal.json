@@ -302,6 +302,13 @@
       "when": 1797111737839,
       "tag": "0042_gateway_refunds",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1797115068386,
+      "tag": "0043_organization_member_payment_limit",
+      "breakpoints": true
     }
   ]
 }

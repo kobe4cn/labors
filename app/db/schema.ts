@@ -685,6 +685,11 @@ export const organizationMembers = pgTable(
       .notNull()
       .references(() => users.id),
     role: text("role").$type<OrganizationMemberRole>().notNull(),
+    /**
+     * 使用 Organization 付款方式的单张上限（#864，ADR 0010）：单位分。
+     * NULL 表示未授权；不用 cents() 辅助函数（它自带 notNull）。
+     */
+    paymentLimitCents: bigint("payment_limit_cents", { mode: "number" }),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
   },
   (table) => [
@@ -697,6 +702,11 @@ export const organizationMembers = pgTable(
     check(
       "organization_members_role_check",
       sql`${table.role} in ('admin', 'member')`,
+    ),
+    // 存储层兜底：上限只能是 NULL（未授权）或正数（ADR 0010）。
+    check(
+      "organization_members_payment_limit_positive",
+      sql`${table.paymentLimitCents} IS NULL OR ${table.paymentLimitCents} > 0`,
     ),
   ],
 );

@@ -545,7 +545,17 @@ function organizationFromRow(row: OrganizationRow): Organization {
 function organizationMemberFromRow(
   row: OrganizationMemberRow,
 ): OrganizationMember {
-  return { orgId: row.orgId, userId: row.userId, role: row.role };
+  const member: OrganizationMember = {
+    orgId: row.orgId,
+    userId: row.userId,
+    role: row.role,
+  };
+  // paymentLimitCents 可空：NULL 不放键（ADR 0010：NULL=未授权），与
+  // fake 的返回形状一致（契约用 toEqual 比较，照 gstNumber 的写法）。
+  if (row.paymentLimitCents !== null) {
+    member.paymentLimitCents = row.paymentLimitCents;
+  }
+  return member;
 }
 
 /** open_phase_config 行到 OpenPhaseConfig 的映射（#735）。 */
@@ -1656,6 +1666,27 @@ export class PostgresRepository implements Repository {
       .where(eq(schema.organizationMembers.orgId, orgId))
       .orderBy(schema.organizationMembers.seq);
     return rows.map(organizationMemberFromRow);
+  }
+
+  async setOrganizationMemberPaymentLimit(
+    orgId: string,
+    userId: string,
+    limit: Cents | null,
+  ): Promise<boolean> {
+    // 单条条件 UPDATE（ADR 0005：不先读后写）：不是成员时一行都不匹配，
+    // 返回 false、不写任何行；limit 非正数由 CHECK 拒绝（23514），
+    // UPDATE 整条失败，原值不变。
+    const rows = await this.db
+      .update(schema.organizationMembers)
+      .set({ paymentLimitCents: limit })
+      .where(
+        and(
+          eq(schema.organizationMembers.orgId, orgId),
+          eq(schema.organizationMembers.userId, userId),
+        ),
+      )
+      .returning({ orgId: schema.organizationMembers.orgId });
+    return rows.length > 0;
   }
 
   async updateUserLang(id: string, lang: Lang): Promise<void> {

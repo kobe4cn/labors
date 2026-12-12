@@ -2227,6 +2227,56 @@ describePg("organizations / organization_members 的 CHECK 与外键", () => {
     await expect(badRole).rejects.toThrow(/organization_members_role_check/);
   });
 
+  it("CHECK：payment_limit_cents 只能是 NULL 或正整数（#864）", async () => {
+    const user = await repo.createUser({
+      phone: "+64211234503",
+      role: "requester",
+    });
+    await insertValidOrg("org-ok");
+    await pool.query(
+      `INSERT INTO organization_members (org_id, user_id, role)
+       VALUES ('org-ok', $1, 'member')`,
+      [user.id],
+    );
+
+    // 0 和负数被 CHECK 拒绝。
+    const zero = pool.query(
+      `UPDATE organization_members SET payment_limit_cents = 0
+       WHERE org_id = 'org-ok' AND user_id = $1`,
+      [user.id],
+    );
+    await expect(zero).rejects.toMatchObject({ code: "23514" });
+    await expect(zero).rejects.toThrow(
+      /organization_members_payment_limit_positive/,
+    );
+
+    const negative = pool.query(
+      `UPDATE organization_members SET payment_limit_cents = -1
+       WHERE org_id = 'org-ok' AND user_id = $1`,
+      [user.id],
+    );
+    await expect(negative).rejects.toMatchObject({ code: "23514" });
+    await expect(negative).rejects.toThrow(
+      /organization_members_payment_limit_positive/,
+    );
+
+    // NULL（未授权）和正整数放行。
+    await expect(
+      pool.query(
+        `UPDATE organization_members SET payment_limit_cents = 500000
+         WHERE org_id = 'org-ok' AND user_id = $1`,
+        [user.id],
+      ),
+    ).resolves.toBeDefined();
+    await expect(
+      pool.query(
+        `UPDATE organization_members SET payment_limit_cents = NULL
+         WHERE org_id = 'org-ok' AND user_id = $1`,
+        [user.id],
+      ),
+    ).resolves.toBeDefined();
+  });
+
   it("外键：org_id / user_id 指向不存在的行都被拒绝", async () => {
     const user = await repo.createUser({
       phone: "+64211234501",

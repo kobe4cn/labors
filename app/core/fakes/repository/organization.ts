@@ -7,6 +7,7 @@ import type {
   OrganizationMemberRemoval,
   OrganizationRepository,
 } from "../../ports";
+import type { Cents } from "../../money";
 import { InMemoryUserStore } from "./user";
 
 function copyOrganization(organization: Organization): Organization {
@@ -79,8 +80,15 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
     if (this.organizationMembers.has(key)) {
       throw new OrganizationMemberExistsError();
     }
-    this.organizationMembers.set(key, copyOrganizationMember(member));
-    return copyOrganizationMember(member);
+    // 授权只有 setOrganizationMemberPaymentLimit 一个入口：即使调用方
+    // 带了 paymentLimitCents 也不写入（新成员一律未授权，与 PG 一致）。
+    const saved: OrganizationMember = {
+      orgId: member.orgId,
+      userId: member.userId,
+      role: member.role,
+    };
+    this.organizationMembers.set(key, copyOrganizationMember(saved));
+    return copyOrganizationMember(saved);
   }
 
   async removeOrganizationMember(
@@ -119,5 +127,30 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
     return [...this.organizationMembers.values()]
       .filter((m) => m.orgId === orgId)
       .map(copyOrganizationMember);
+  }
+
+  async setOrganizationMemberPaymentLimit(
+    orgId: string,
+    userId: string,
+    limit: Cents | null,
+  ): Promise<boolean> {
+    const member = this.organizationMembers.get(memberKey(orgId, userId));
+    if (member === undefined) {
+      return false;
+    }
+    if (limit === null) {
+      // 清空是删键（不是赋 undefined）：读回的对象里没有 paymentLimitCents。
+      delete member.paymentLimitCents;
+      return true;
+    }
+    // 模拟 PG 的 CHECK（organization_members_payment_limit_positive）：
+    // 非正数拒绝且不落任何改动，与适配器行为一致。
+    if (limit <= 0) {
+      throw new Error(
+        `setOrganizationMemberPaymentLimit: limit must be positive cents, got ${limit}`,
+      );
+    }
+    member.paymentLimitCents = limit;
+    return true;
   }
 }
