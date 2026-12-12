@@ -1064,7 +1064,14 @@ test.describe.serial("主链路", () => {
       await page.goto("/operator/tiers");
       await expect(newcomerMax).toHaveValue("10");
     } finally {
-      await repo.saveTierRules(initialRules.map((rule) => ({ ...rule })));
+      // 恢复失败不能把 try 里原本的失败信息顶掉（测试本身的失败更该被
+      // 看见），只记日志不抛；写回的仍是开场读到的 initialRules（不是
+      // 默认值），写法同 e2e/run.ts 的 cleanup。
+      try {
+        await repo.saveTierRules(initialRules.map((rule) => ({ ...rule })));
+      } catch (error) {
+        console.error(`恢复 tier_rules 失败：${String(error)}`);
+      }
     }
   });
 
