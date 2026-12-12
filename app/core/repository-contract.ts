@@ -3371,6 +3371,61 @@ export function repositoryContract(
         expect(await repo.getWorkerProfile(other.id)).toBeUndefined();
       });
 
+      it("短信偏好三字段原样往返（含 dailySmsLimit: 0，0 是「不发」不是缺省）", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        const profile: WorkerProfile = {
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+          quietStart: "22:00",
+          quietEnd: "07:00",
+          dailySmsLimit: 0,
+        };
+        const saved = await repo.saveWorkerProfile(profile);
+        expect(saved).toEqual(profile);
+        expect(await repo.getWorkerProfile(worker.id)).toEqual(profile);
+      });
+
+      it("覆盖保存不带短信偏好字段时清空，读回没有这三个键", async () => {
+        const worker = await repo.createUser({
+          phone: "+64211234567",
+          role: "worker",
+        });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["car"],
+          quietStart: "22:00",
+          quietEnd: "07:00",
+          dailySmsLimit: 3,
+        });
+        const overwritten = await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Mount Eden",
+          homeCity: "Auckland",
+          radiusKm: 25,
+          categoryIds: ["moving"],
+          equipment: ["ute"],
+        });
+        // toEqual 分不出「键不存在」和「值为 undefined」，用键不存在断言。
+        expect(Object.keys(overwritten)).not.toContain("quietStart");
+        expect(Object.keys(overwritten)).not.toContain("quietEnd");
+        expect(Object.keys(overwritten)).not.toContain("dailySmsLimit");
+        const read = (await repo.getWorkerProfile(worker.id))!;
+        expect(Object.keys(read)).not.toContain("quietStart");
+        expect(Object.keys(read)).not.toContain("quietEnd");
+        expect(Object.keys(read)).not.toContain("dailySmsLimit");
+      });
+
       it("覆盖保存生效：radius、categoryIds、equipment 都换成新值", async () => {
         const worker = await repo.createUser({
           phone: "+64211234567",

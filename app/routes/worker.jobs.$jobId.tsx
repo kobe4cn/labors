@@ -87,9 +87,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 所需 Credential 的 { id, name }（#501）：类型名单每次请求现查，不做
   // 模块级缓存（多实例约束）。不按 active 过滤——Job 发布后类型被停用，
   // 这项要求仍保留、名称照常显示（#493：停用只是不再接受新申请）；名称
-  // 按界面语言取，zh-TW 回落 zh-CN（credential_types.names 只有 en /
-  // zh-CN 两键，写法同 operator.credentials.tsx），查不到的类型回落显示
-  // id。只带类型 id 和名称，不带 Worker 的执照号、证件照片之类信息。
+  // 按界面语言取（credential_types.names 只有 en / zh-CN 两键，写法同
+  // operator.credentials.tsx），查不到的类型回落显示 id。只带类型 id 和
+  // 名称，不带 Worker 的执照号、证件照片之类信息。
   const credentialTypes = await getServerRepository().listCredentialTypes();
   const requiredCredentials = (job.requiredCredentials ?? []).map((id) => {
     const names = credentialTypes.find((type) => type.id === id)?.names;

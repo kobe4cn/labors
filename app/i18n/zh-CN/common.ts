@@ -8,7 +8,6 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.switcher.submit": "切换",
   "common.lang.en": "English",
   "common.lang.zh-CN": "简体中文",
-  "common.lang.zh-TW": "繁體中文",
   // Punctuation（标点也走字典，避免英文界面出现全角符号）
   "common.punct.colon": "：",
   "common.punct.openParen": "（",

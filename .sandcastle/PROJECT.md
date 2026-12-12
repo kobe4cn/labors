@@ -10,7 +10,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - cookie 会话（`app/auth/session.server.ts`）：cookie 名 `labors_session`，用 `SESSION_SECRET` 签名，跳转地址走 `safeRedirectTo`；改状态 POST 的同源校验在 `app/http.server.ts`。
 - 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
 - 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
-- 界面语言偏好（`app/i18n/`）：目前有 en 和 zh-CN（繁体中文后补），已登录写 `users.lang`，未登录写 cookie。
+- 界面语言偏好（`app/i18n/`）：目前有 en 和 zh-CN，已登录写 `users.lang`，未登录写 cookie。
 - 领域核心在 `app/core/`（marketplace、ledger、payable、money、chat、acceptance，以及 ports 和 fakes——fakes 只给测试用），业务代码只依赖 ports。
 - 数据库 PostgreSQL + Drizzle（迁移 `drizzle/0000`–`0005`，`npm run db:migrate`）：适配器 `app/db/postgres-repository.ts`，表有 jobs、assignments、ledger_entries、payouts、system_state、users、chat_messages、otp_challenges。
 - UI 在 `app/ui/`：三个角色（Worker / Requester / Operator）的应用外壳和基础组件。
@@ -55,7 +55,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 资源路由（既没有 `default` 也没有 `ErrorBoundary` 导出）的 loader / action 抛出的 4xx 原样返回，不经过 root 的 `ErrorBoundary`（响应体为空时浏览器只显示自带的错误页）；需要本项目错误页的路由要导出 `default`（参考 `app/routes/not-found.tsx`）。资源路由抛出的响应头（如 `Allow`）原样带出，不需要额外处理；改成导出 `default` 后，错误由 root 的 `ErrorBoundary` 渲染，抛出的响应上除 `Set-Cookie` 以外的头都会丢掉，路由自己的 `headers` 导出也不起作用，要带出去得在 root 加 `headers` 导出并返回 `errorHeaders`（root 目前没有，需要时再加）。
 - 样式用 Tailwind 工具类，不另加 CSS 框架。
 - 界面规范以 `design-system/labors/MASTER.md` 为准，做某个角色的页面还要读 `design-system/labors/pages/<worker|requester|operator>.md`（冲突时以 pages 为准）。视觉效果以 `design-system/labors/preview.html` 为准（用户已确认的静态稿，浏览器打开，`#worker` / `#requester` / `#operator` 切换角色，加 `-en` 看英文），做页面时对照它的布局、间距和组件样子。页面放进对应角色的应用外壳，只用 `app/ui/` 的基础组件和 `app/app.css` 的语义 token，不写裸 hex、不用 Tailwind 原色类（`bg-blue-600` 等），不在页面里另起一套按钮、卡片样式。改了页面的票按 MASTER.md 第 10 节的交付检查截图（中英文各一张，Worker / Requester 另加手机 390）。
-- 界面多语言：首期支持英文、简体中文、繁体中文，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按统一译名表翻译（如 Grab →「抢单」），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文，繁体中文后补。
+- 界面多语言：首期支持英文、简体中文两种，**默认英文**。界面文案不要写死在组件里，集中放在按语言分开的字典里；领域术语按统一译名表翻译（如 Grab →「抢单」），GLOSSARY 的英文术语只用于代码和文档。用户内容（Job 描述、聊天、完工说明、Variation 说明）保存原文和原文语言，界面上始终可以查看原文。#5 起先搭字典结构并提供英文和简体中文。
 - 数据库：PostgreSQL，ORM 用 Drizzle（见 ADR 0005）。业务代码只依赖 Repository 接口，Drizzle 只出现在 PostgreSQL 适配器和迁移里。
 - 本地开发用到的中间件（PostgreSQL、以后的缓存、对象存储等）都用 Apple container（`container` CLI）运行，不用 Docker，也不写 docker-compose。连接信息从环境变量读（如 `DATABASE_URL`），不要写死地址和账号。
 - 本地开发把 `S3_*` 指向宿主机 Apple container 里的 S3 兼容服务（`S3_ENDPOINT=http://localhost:<端口>`，客户端固定 path-style，bucket 要先在服务里建好）；不配 `S3_*` 时走磁盘适配器（`PHOTO_DIR`，默认 `.data/photos`），沙箱和门槛里都不配。

@@ -219,6 +219,15 @@ describePg("迁移", () => {
     ]);
     await truncateAll(pool);
   });
+
+  it("getUser：users.lang 存的旧值 zh-TW 读出为 zh-CN（#679，0032 之后新写入的存量行）", async () => {
+    await pool.query(
+      `INSERT INTO users (id, phone, role, lang, created_at) VALUES
+         ('late-lang-tw', '+64219999005', 'worker', 'zh-TW', now())`,
+    );
+    expect((await new PostgresRepository(pool).getUser("late-lang-tw"))?.lang).toBe("zh-CN");
+    await truncateAll(pool);
+  });
 });
 
 // 所有连测试库的用例都只能放在这一个文件里（有守卫测试

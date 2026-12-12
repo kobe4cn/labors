@@ -35,16 +35,9 @@ describe("watermarkText", () => {
     );
   });
 
-  it("有定位（zh-TW）：与 zh-CN 同规则（中文日期、24 小时制补零）", () => {
-    expect(watermarkText(FIX, "zh-TW")).toBe(
-      `2026年12月9日 21:30 · ${COORDS}`,
-    );
-  });
-
   it("没有定位：各语言用字典里的「未提供定位」", () => {
     expect(watermarkText(undefined, "en")).toBe("Location not provided");
     expect(watermarkText(undefined, "zh-CN")).toBe("未提供定位");
-    expect(watermarkText(undefined, "zh-TW")).toBe("未提供定位");
   });
 });
 

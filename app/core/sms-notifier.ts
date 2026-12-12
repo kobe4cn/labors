@@ -19,7 +19,6 @@ import type {
 const NEW_JOB_SMS: Record<Lang, string> = {
   en: "A new job is available to grab. Open Labors to check details.",
   "zh-CN": "有新的工单可以抢啦，打开 Labors 查看详情。",
-  "zh-TW": "有新的工單可以搶啦，開啟 Labors 查看詳情。",
 };
 
 export interface SmsNotifierDeps {

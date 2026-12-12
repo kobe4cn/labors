@@ -1,5 +1,5 @@
 // 界面文案的字典入口。字典按语言、按页面分文件；后续子票各自新增
-// `en/<页面>.ts` / `zh-CN/<页面>.ts` / `zh-TW/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
+// `en/<页面>.ts` / `zh-CN/<页面>.ts`，并只在下方合并处各加一行，避免几张票改同一段。
 import enAuth from "./en/auth";
 import enChat from "./en/chat";
 import enCategory from "./en/category";
@@ -22,19 +22,8 @@ import zhCnRating from "./zh-CN/rating";
 import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
 import zhCnWorkerCredentials from "./zh-CN/worker-credentials";
-import zhTwAuth from "./zh-TW/auth";
-import zhTwChat from "./zh-TW/chat";
-import zhTwCategory from "./zh-TW/category";
-import zhTwCommon from "./zh-TW/common";
-import zhTwError from "./zh-TW/error";
-import zhTwNotifications from "./zh-TW/notifications";
-import zhTwOperator from "./zh-TW/operator";
-import zhTwRating from "./zh-TW/rating";
-import zhTwRequester from "./zh-TW/requester";
-import zhTwWorker from "./zh-TW/worker";
-import zhTwWorkerCredentials from "./zh-TW/worker-credentials";
 
-export const SUPPORTED_LANGS = ["en", "zh-CN", "zh-TW"] as const;
+export const SUPPORTED_LANGS = ["en", "zh-CN"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
 
 const en = {
@@ -63,24 +52,10 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnWorker,
   ...zhCnWorkerCredentials,
 };
-const zhTW: Record<keyof typeof en, string> = {
-  ...zhTwCommon,
-  ...zhTwAuth,
-  ...zhTwChat,
-  ...zhTwCategory,
-  ...zhTwRequester,
-  ...zhTwError,
-  ...zhTwNotifications,
-  ...zhTwOperator,
-  ...zhTwRating,
-  ...zhTwWorker,
-  ...zhTwWorkerCredentials,
-};
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
   en,
   "zh-CN": zhCN,
-  "zh-TW": zhTW,
 };
 
 export type MessageKey = keyof typeof en;
@@ -172,9 +147,8 @@ export function resolveLang(value: unknown): Lang {
 
 /**
  * 读已存储的语言（lang cookie、users.lang）时用它，不用 resolveLang：
- * zh-TW 是 #584 去掉繁体前的旧值，按 zh-CN 显示（2/2 删掉 zh-TW 前存量
- * 行和旧 cookie 仍是这个值）；其余值交给 resolveLang。POST /lang 的
- * 校验仍用 resolveLang——zh-TW 在下一张票之前仍是可提交的合法语言。
+ * zh-TW 是去掉繁体前的旧值，按 zh-CN 显示（存量行和旧 cookie 仍是这个
+ * 值）；其余值交给 resolveLang。POST /lang 用 resolveLang，zh-TW 已不合法。
  */
 export function resolveStoredLang(value: unknown): Lang {
   return resolveLang(value === "zh-TW" ? "zh-CN" : value);
@@ -183,6 +157,6 @@ export function resolveStoredLang(value: unknown): Lang {
 export function t(lang: Lang, key: MessageKey): string {
   // 运行时兜底（#504）：当前语言字典缺该键、或 lang 不在字典里（脏值，
   // 见 resolveLang / getLang）时回退英文文案，不渲染 undefined、不抛错。
-  // 字典本身的完整性仍由 zhCN / zhTW 的严格类型在编译期保证，这里只是兜底。
+  // 字典本身的完整性仍由 zhCN 的严格类型在编译期保证，这里只是兜底。
   return dictionaries[lang]?.[key] ?? dictionaries.en[key];
 }

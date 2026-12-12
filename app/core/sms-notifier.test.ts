@@ -10,7 +10,6 @@ import { SmsNotifier } from "./sms-notifier";
 // 固定文案的预期值：不带链接，不含 Job 标题、地址、电话（#16 人的决定）。
 const EN = "A new job is available to grab. Open Labors to check details.";
 const ZH_CN = "有新的工单可以抢啦，打开 Labors 查看详情。";
-const ZH_TW = "有新的工單可以搶啦，開啟 Labors 查看詳情。";
 
 const PHONE = "+64210000002";
 
@@ -31,7 +30,6 @@ describe("SmsNotifier（#647）", () => {
     it.each([
       ["en", EN],
       ["zh-CN", ZH_CN],
-      ["zh-TW", ZH_TW],
     ] as const)("用户语言 %s：短信发对应文案，内层收到同一事件", async (lang, message) => {
       const h = make();
       await h.repo.createUser({

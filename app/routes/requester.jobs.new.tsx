@@ -93,8 +93,8 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 「所需资质」多选（#500）：和 categories 一样直接拿仓库（不走
   // commandsFor）。listCredentialTypes 含已停用的（#493：停用只是不再被
   // 新使用），这里过滤 active；名称按界面语言取 names（类型名存数据库
-  // 不走 i18n 字典，ADR 0008；names 只有 en / zh-CN 两键，zh-TW 回落
-  // zh-CN，先例 operator.credentials）。类型存在 / 启用最终由 Core 在
+  // 不走 i18n 字典，ADR 0008；names 只有 en / zh-CN 两键，先例
+  // operator.credentials）。类型存在 / 启用最终由 Core 在
   // 扣款前把关，下拉只是界面。
   const credentialTypes = (await getServerRepository().listCredentialTypes())
     .filter((type) => type.active)
