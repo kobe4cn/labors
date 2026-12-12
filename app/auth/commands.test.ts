@@ -1558,6 +1558,64 @@ describe("命令门面的角色收口", () => {
     await expect(worker.getJobContact(job.id)).resolves.toBeUndefined();
   });
 
+  it("本单 Worker 免责退出后调 getJobContact 返回 undefined、getJob 不再下发街道和 postcode（#616）；退出前能拿到（对照）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // setup() 不往 repo 里写 requester-1 用户（USERS 只是会话对象），
+    // 不建用户的话 getJobContactPhone 取不到电话。
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    // #576：getJobContact 必须传 disputes，不传一律 undefined——
+    // 不传的话退出后的断言会假绿。
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    // 免责退出的前提：最后一条 Variation 已被拒。
+    await requester.rejectVariation(assignment.id);
+
+    // 对照（#508 AC1 同款断言）：退出前本单 Worker 拿得到地址四字段和电话。
+    await expect(worker.getJobContact(job.id)).resolves.toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+      phone: "+64210000001",
+    });
+
+    const withdrawn = await worker.withdrawAfterRejectedVariation(assignment.id);
+    expect(withdrawn.status).toBe("withdrawn");
+
+    // #616：退出后联系方式不下发，getJob 也只剩 Suburb 和城市。
+    await expect(worker.getJobContact(job.id)).resolves.toBeUndefined();
+    const workerView = await worker.getJob(job.id);
+    expect(workerView).not.toHaveProperty("addressStreet");
+    expect(workerView).not.toHaveProperty("addressPostcode");
+    expect(workerView).toMatchObject({
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+  });
+
   it("Worker 对不可见的 Job 调 grab 抛 404、Job 仍是 open：没资料、以及改到远处 suburb 后都不可见（#387）", async () => {
     const { repo, marketplace } = setup();
     const worker = commandsFor(USERS.worker, marketplace);

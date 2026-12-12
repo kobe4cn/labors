@@ -901,11 +901,16 @@ export function commandsFor(
       if (assignment === undefined || assignment.workerId !== user.id) {
         return undefined;
       }
-      // 时机与 getJob 的裁剪一致（jobViewFor）：Acceptance 前且 Dispute
-      // 未结案才给街道和电话。Dispute 结案后 Assignment 停在 disputed、
-      // 不写 acceptedAt，只看 acceptedAt 会漏（#426）。
+      // 时机与 getJob 的裁剪一致（jobViewFor）：Acceptance 前、Dispute
+      // 未结案、未免责退出（#402 / #616）才给街道和电话。Dispute 结案后
+      // Assignment 停在 disputed、不写 acceptedAt，只看 acceptedAt 会漏
+      // （#426）；免责退出后停在 withdrawn 同理。
       const dispute = await disputes.get(assignment.id);
-      if (assignment.acceptedAt !== undefined || dispute?.resolvedAt !== undefined) {
+      if (
+        assignment.acceptedAt !== undefined ||
+        dispute?.resolvedAt !== undefined ||
+        assignment.status === "withdrawn"
+      ) {
         return undefined;
       }
       return {
