@@ -105,13 +105,13 @@ describe("/worker 外壳渲染：底部导航高亮（zh-CN）", () => {
     expect(html).toMatch(/<h1[^>]*>我的设置<\/h1>/);
   });
 
-  it("/worker/credentials：从「我的」页进入，同样高亮「我的」、顶栏是「我的设置」（#761）", () => {
+  it("/worker/credentials：从「我的」页进入，同样高亮「我的」、顶栏是「我的资质」（#761 #762）", () => {
     const html = renderLayout("zh-CN", "/worker/credentials");
 
     expect(html).toMatch(currentLink("/worker/me"));
     expect(html).not.toMatch(currentLink("/worker/jobs"));
     expect(html).not.toMatch(currentLink("/worker/assignments"));
-    expect(html).toMatch(/<h1[^>]*>我的设置<\/h1>/);
+    expect(html).toMatch(/<h1[^>]*>我的资质<\/h1>/);
   });
 });
 
@@ -129,15 +129,18 @@ describe("/worker 外壳渲染：底部导航（en）", () => {
 });
 
 // #797 验收标准 2：页头标题按栏目切换——assignments 显示「我的工单」，
-// jobs 仍是 Jobs／可抢工单（zh 的 Jobs 标题沿用现有「可抢工单」）。
+// jobs 仍是 Jobs／可抢工单（zh 的 Jobs 标题沿用现有「可抢工单」）；
+// #762 起 credentials 显示本页标题（en 覆盖在这里补齐）。
 // stub 子路由的 Component 返回 null，整页只有外壳这一个 h1。
 describe.each([
   ["en", "/worker/assignments", "Assignments"],
   ["en", "/worker/assignments/a1", "Assignments"],
+  ["en", "/worker/credentials", "My credentials"],
   ["en", "/worker/jobs", "Jobs"],
   ["en", "/worker/jobs/j1", "Jobs"],
   ["zh-CN", "/worker/assignments", "我的工单"],
   ["zh-CN", "/worker/assignments/a1", "我的工单"],
+  ["zh-CN", "/worker/credentials", "我的资质"],
   ["zh-CN", "/worker/jobs", "可抢工单"],
   ["zh-CN", "/worker/jobs/j1", "可抢工单"],
 ] as const)("/worker 外壳渲染：页头标题（%s %s）", (lang, path, title) => {
@@ -149,14 +152,17 @@ describe.each([
 });
 
 describe("workerShellState：pathname → 当前项与标题键（#797）", () => {
-  it("/worker/me 与 /worker/credentials 归「我的」，标题是我的设置", () => {
+  it("/worker/me 归「我的」，标题是我的设置", () => {
     expect(workerShellState("/worker/me")).toEqual({
       activeKey: "me",
       titleKey: "worker.me.title",
     });
+  });
+
+  it("/worker/credentials 归「我的」，标题是我的资质（#762）", () => {
     expect(workerShellState("/worker/credentials")).toEqual({
       activeKey: "me",
-      titleKey: "worker.me.title",
+      titleKey: "worker.credentials.title",
     });
   });
 

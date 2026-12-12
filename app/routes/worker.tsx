@@ -4,9 +4,10 @@
 // 没有页面的收入项）。当前项与顶栏标题由 pathname 前缀判断
 //（workerShellState，#797）：/worker/assignments 与 /worker/assignments/:id
 // 在路由表里是本布局下的平级兄弟（不是父子），高亮只能按前缀；页头标题按
-// 栏目切换——assignments 显示「我的工单」，/worker/me 与从它进入的
-// /worker/credentials（#761）显示设置页标题，其余（含 jobs 列表与详情）
-// 显示可抢工单列表的标题；页面自己的标题仍走各自的 PageHeader。
+// 栏目切换——assignments 显示「我的工单」，/worker/me 显示设置页标题，
+// /worker/credentials（#761 的入口在「我的」页）显示本页标题（#762），
+// 其余（含 jobs 列表与详情）显示可抢工单列表的标题；页面自己的标题仍走
+// 各自的 PageHeader。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/worker";
 
@@ -30,16 +31,17 @@ export type WorkerShellState = {
 
 /**
  * pathname → 当前项与标题键：/worker/me 先判，避免被兜底的「抢单」盖掉；
- * /worker/credentials 从「我的」页进入（#761），同样归「我的」项；
- * /worker/assignments 前缀（列表与详情）归「我的工单」，标题与底栏共用
- * common.nav.worker.assignments；其余（含详情页之外的 worker 区页面）都归「抢单」。
+ * /worker/credentials 从「我的」页进入（#761），归「我的」项但顶栏显示
+ * 本页标题（#762）；/worker/assignments 前缀（列表与详情）归「我的工单」，
+ * 标题与底栏共用 common.nav.worker.assignments；其余（含详情页之外的
+ * worker 区页面）都归「抢单」。
  */
 export function workerShellState(pathname: string): WorkerShellState {
-  if (
-    pathname.startsWith("/worker/me") ||
-    pathname.startsWith("/worker/credentials")
-  ) {
+  if (pathname.startsWith("/worker/me")) {
     return { activeKey: "me", titleKey: "worker.me.title" };
+  }
+  if (pathname.startsWith("/worker/credentials")) {
+    return { activeKey: "me", titleKey: "worker.credentials.title" };
   }
   if (pathname.startsWith("/worker/assignments")) {
     return {
