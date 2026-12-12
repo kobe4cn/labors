@@ -3030,9 +3030,11 @@ test.describe.serial("主链路", () => {
     const page = worker2Page!;
     const response = await page.goto("/worker/credentials");
     expect(response?.status()).toBe(200);
+    // #762 起外壳顶栏的 h1 也是本页标题：顶栏与页面 PageHeader 各一个。
+    // Worker 外壳没有 <main> 可限定范围，直接断言恰好两个。
     await expect(
       page.getByRole("heading", { level: 1, name: "My credentials" }),
-    ).toBeVisible();
+    ).toHaveCount(2);
     // 空态 + 隐私：没有 worker-1 的记录（记录卡标题是 h2，类型名还会出现在
     // 下拉 option 里，不能按整页文本找），也没有任何证件照片（无 img）。
     await expect(page.getByText("No credentials yet")).toBeVisible();
