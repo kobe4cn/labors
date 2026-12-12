@@ -228,3 +228,65 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     expect(await repo.listLedgerEntries()).toEqual([]);
   });
 });
+
+// #629 审查补测：fake 的 transitionAssignmentAndJobWithEntries 在账本写入
+// 失败时要像 PG 事务一样整体回滚（PG 由事务自动保证，契约用例覆盖不到
+// fake 的手工恢复）。放行第一笔、第二笔抛错，三处都必须恢复原样。
+describe("InMemoryRepository transitionAssignmentAndJobWithEntries 写账失败整体回滚（#629）", () => {
+  it("第二笔账抛错：Assignment、Job 状态、账本都恢复原样", async () => {
+    const repo = new InMemoryRepository();
+    const job = await repo.saveJob({
+      requesterId: "requester-1",
+      title: "Job 1",
+      description: { text: "description 1", lang: "en" },
+      price: 10_000,
+      timeWindow: {
+        start: new Date("2026-01-05T09:00:00.000Z"),
+        end: new Date("2026-01-05T12:00:00.000Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2026-01-01T08:00:00.000Z"),
+    });
+    const claimed = await repo.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2026-01-05T08:30:00.000Z"),
+    );
+    if (claimed === undefined) throw new Error("claimJob 意外返回 undefined");
+    const at = new Date("2026-01-05T10:00:00.000Z");
+    const entry = (memo: string, amount: number): NewLedgerEntry => ({
+      at,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:requester-1",
+      amount,
+      jobId: job.id,
+      memo,
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    repo.failNextLedgerAppend(1);
+
+    await expect(
+      repo.transitionAssignmentAndJobWithEntries(
+        { ...claimed, status: "withdrawn", abandonedAt: at },
+        {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+        },
+        "open",
+        [
+          entry("Refund Secured Amount", 6_000),
+          entry("Refund Secured Amount", 4_000),
+        ],
+      ),
+    ).rejects.toThrow(/ledger append failed/);
+
+    expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+    expect(await repo.getAssignment(claimed.id)).not.toHaveProperty(
+      "abandonedAt",
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+  });
+});

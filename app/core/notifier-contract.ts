@@ -50,6 +50,18 @@ export function notifierContract(
       expect(await notifier.listFor("u3")).toEqual([]);
     });
 
+    it("newJobAvailable 事件写入后能按本人读回，其他用户看不到（#647）", async () => {
+      await notifier.publish("u1", { kind: "newJobAvailable", jobId: "job-1" });
+      await notifier.publish("u2", { kind: "jobGrabbed", jobId: "job-2" });
+
+      expect((await notifier.listFor("u1")).map((n) => n.event)).toEqual([
+        { kind: "newJobAvailable", jobId: "job-1" },
+      ]);
+      expect((await notifier.listFor("u2")).map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-2" },
+      ]);
+    });
+
     it("Notification 带 id、userId、event、createdAt，未读时 readAt 为 null", async () => {
       await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
 

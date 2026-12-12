@@ -28,6 +28,8 @@ function eventFromRow(row: NotificationRow): NotificationEvent {
   switch (row.kind) {
     case "jobGrabbed":
       return { kind: row.kind, jobId: paramString(row, "jobId") };
+    case "newJobAvailable":
+      return { kind: row.kind, jobId: paramString(row, "jobId") };
     case "evidenceSubmitted":
       return {
         kind: row.kind,

@@ -1863,6 +1863,176 @@ export function repositoryContract(
       ]);
     });
 
+    /** 契约用例共用的前置：grabbed 的 Assignment 与退款形状的账（#629）。 */
+    async function grabbedForAbandonment(
+      repo: Repository,
+    ): Promise<{ claimed: Assignment; entry: NewLedgerEntry }> {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const entry: NewLedgerEntry = {
+        at: new Date("2026-01-05T10:00:00.000Z"),
+        from: `SECURED:${job.id}`,
+        to: `REQUESTER:requester-1`,
+        amount: job.price,
+        jobId: job.id,
+        memo: "Refund Secured Amount",
+      };
+      return { claimed, entry };
+    }
+
+    it("transitionAssignmentAndJobWithEntries 条件不符或 Job 不是 grabbed 返回 undefined：Assignment / Job / 账本都不动；成功时三步一起落（#629）", async () => {
+      const { claimed, entry } = await grabbedForAbandonment(repo);
+      const jobId = claimed.jobId;
+      const withdrawn: Assignment = {
+        ...claimed,
+        status: "withdrawn",
+        abandonedAt: entry.at,
+      };
+
+      // Assignment 条件不符（期望状态错了）：三处都不动
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          preWithoutVariations("checkedIn", 0),
+          "open",
+          [entry],
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+      expect((await repo.getJob(jobId))?.status).toBe("grabbed");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // id 不存在（Job 条件其实吻合）：Job 不能被单独改成 open
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...withdrawn, id: "missing" },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [entry],
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+      expect((await repo.getJob(jobId))?.status).toBe("grabbed");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // Assignment 挂在别的 Job 上（next.jobId 指向另一张 grabbed 的
+      // Job）：Job 按 next.jobId 定位、条件吻合，但这条 Assignment 的
+      // job_id 对不上 → 整体不写，那张 Job 也不能被单独改
+      const other = await repo.saveJob(newJob(2));
+      await claimOrFail(repo, other.id, "worker-2");
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...withdrawn, jobId: other.id },
+          preWithoutVariations("grabbed", 0),
+          "cancelled",
+          [],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(other.id))?.status).toBe("grabbed");
+      expect(await repo.getAssignment(claimed.id)).toEqual(claimed);
+      expect((await repo.getJob(jobId))?.status).toBe("grabbed");
+
+      // 成功：Assignment 推进（带 abandonedAt）、Job 离开 grabbed、
+      // 账本多出这一条（id 由仓库分配），三步一起落
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [entry],
+        ),
+      ).toEqual(withdrawn);
+      expect(await repo.getAssignment(claimed.id)).toEqual(withdrawn);
+      expect((await repo.getJob(jobId))?.status).toBe("open");
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entry, id: expect.any(String) },
+      ]);
+
+      // Job 不是 grabbed：把 Assignment 拉回 grabbed（存储层允许）再调，
+      // Job 已是 open，条件不符 → 三处都不动
+      const regrabbed: Assignment = { ...claimed, status: "grabbed" };
+      expect(
+        await repo.transitionAssignment(
+          regrabbed,
+          preWithoutVariations("withdrawn", 0),
+        ),
+      ).toEqual(regrabbed);
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...regrabbed, status: "withdrawn", abandonedAt: entry.at },
+          preWithoutVariations("grabbed", 0),
+          "cancelled",
+          [entry],
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(claimed.id)).toEqual(regrabbed);
+      expect((await repo.getJob(jobId))?.status).toBe("open");
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
+    it("transitionAssignmentAndJobWithEntries 并发两次（Promise.all）只有一次成功：Assignment 只推进一次、Job 只转一次、账本只有一条（#629）", async () => {
+      const { claimed, entry } = await grabbedForAbandonment(repo);
+      const later = new Date(entry.at.getTime() + 60_000);
+      const results = await Promise.all([
+        repo.transitionAssignmentAndJobWithEntries(
+          { ...claimed, status: "withdrawn", abandonedAt: entry.at },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [entry],
+        ),
+        repo.transitionAssignmentAndJobWithEntries(
+          { ...claimed, status: "withdrawn", abandonedAt: later },
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [entry],
+        ),
+      ]);
+      const winner = results.find((r) => r !== undefined);
+      expect(winner).toBeDefined();
+      expect(results.filter((r) => r === undefined)).toHaveLength(1);
+
+      expect((await repo.getJob(claimed.jobId))?.status).toBe("open");
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.status).toBe("withdrawn");
+      expect(read?.abandonedAt?.getTime()).toBe(
+        winner?.abandonedAt?.getTime(),
+      );
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
+    it("Abandonment 后 Job 回 open，另一个 Worker 能再 Grab；abandonedAt 能读回，新 Assignment 没有这个键（#629）", async () => {
+      const { claimed, entry } = await grabbedForAbandonment(repo);
+      const abandonedAt = new Date("2026-01-05T10:00:00.000Z");
+      const withdrawn: Assignment = {
+        ...claimed,
+        status: "withdrawn",
+        abandonedAt,
+      };
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [entry],
+        ),
+      ).toEqual(withdrawn);
+      expect((await repo.getJob(claimed.jobId))?.status).toBe("open");
+
+      // 同一个 Job 被另一个 Worker 再 Grab：Job 回到 grabbed，长出
+      // 第二条 Assignment（部分唯一索引只挡未放弃的那条）
+      const second = await claimOrFail(repo, claimed.jobId, "worker-2");
+      expect(second.workerId).toBe("worker-2");
+      expect(second.id).not.toBe(claimed.id);
+      expect((await repo.getJob(claimed.jobId))?.status).toBe("grabbed");
+
+      // 读回：放弃的那条带 abandonedAt，新抓的没有这个键
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.abandonedAt?.getTime()).toBe(abandonedAt.getTime());
+      expect(await repo.getAssignment(second.id)).not.toHaveProperty(
+        "abandonedAt",
+      );
+    });
+
     it("两次并发提出（Promise.all、同一快照的条件）只有一次成功：variations 只多一条、不记账（#18）", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");

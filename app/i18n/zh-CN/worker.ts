@@ -89,6 +89,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.error.amount.invalidPrice": "请输入有效的金额。",
   "worker.assignment.variation.error.amount.priceNotPositive": "金额必须大于 0。",
   "worker.assignment.variation.error.amount.priceTooHigh": "金额超出上限。",
+  "worker.assignment.variation.error.amount.cumulativeCapExceeded": "改动太大，请让 Requester 另发一张 Job。",
   "worker.assignment.variation.error.note.required": "请填写追加内容说明。",
   "worker.assignment.variation.error.note.invalidCharacters": "说明里有无法保存的字符。",
   "worker.assignment.variation.error.note.tooLong": "说明最多 1000 字。",

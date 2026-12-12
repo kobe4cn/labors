@@ -91,6 +91,7 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.error.amount.invalidPrice": "請輸入有效的金額。",
   "worker.assignment.variation.error.amount.priceNotPositive": "金額必須大於 0。",
   "worker.assignment.variation.error.amount.priceTooHigh": "金額超出上限。",
+  "worker.assignment.variation.error.amount.cumulativeCapExceeded": "改動太大，請讓 Requester 另發一張 Job。",
   "worker.assignment.variation.error.note.required": "請填寫追加內容說明。",
   "worker.assignment.variation.error.note.invalidCharacters": "說明裡有無法儲存的字元。",
   "worker.assignment.variation.error.note.tooLong": "說明最多 1000 字。",

@@ -1436,6 +1436,54 @@ describe("/worker/assignments/:assignmentId action：提出 Variation（#399）"
     expect(await variationsOf(checkedIn.id)).toHaveLength(1);
   });
 
+  it("超出累计上限（本笔 + 已批准 > Job 价格）：400 金额字段错误 cumulativeCapExceeded，不写入、不冒 500（#644）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // seedOpenJob 的 Job 价格 12000（$120.00，不含 Service Fee）：本笔
+    // 120.01 严格大于上限（#642 的规则），表单层不拦、由 Core 拒绝。
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        checkedIn.id,
+        variationForm("120.01", "Bigger than the whole job"),
+        { Cookie: cookie },
+      ),
+    )) as {
+      data: { fieldErrors: { variationAmount: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.variationAmount).toBe(
+      "cumulativeCapExceeded",
+    );
+    // 失败路径无副作用：状态停在 checkedIn、不写入 Variation。
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+    expect(await variationsOf(checkedIn.id)).toEqual([]);
+  });
+
+  it("正好等于 Job 价格（合计不严格大于上限）：302 照常提出（#644）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(
+        checkedIn.id,
+        variationForm("120.00", "Exactly the job price"),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const variations = await variationsOf(checkedIn.id);
+    expect(variations).toHaveLength(1);
+    expect(variations[0]).toMatchObject({ amount: 12000, status: "pending" });
+  });
+
   it("对 grabbed（还没签到）的单提出：409，不写入", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2183,6 +2231,8 @@ describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () =>
     ["variationAmount", "invalidPrice", "请输入有效的金额。"],
     ["variationAmount", "priceNotPositive", "金额必须大于 0。"],
     ["variationAmount", "priceTooHigh", "金额超出上限。"],
+    // 累计超限（#644）：Core 的错误码也走同一渲染路径。
+    ["variationAmount", "cumulativeCapExceeded", "改动太大，请让 Requester 另发一张 Job。"],
     ["variationNote", "required", "请填写追加内容说明。"],
     ["variationNote", "invalidCharacters", "说明里有无法保存的字符。"],
     ["variationNote", "tooLong", "说明最多 1000 字。"],
@@ -2202,6 +2252,22 @@ describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () =>
       expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
     },
   );
+
+  // 累计超限（#644）的英文文案各抽一条（键一致由 app/i18n/index.test.ts
+  // 保证，写法同照片证据的 describe）。
+  it("字段错误 variationAmount=cumulativeCapExceeded：金额字段下显示英文提示（#644）", async () => {
+    const html = await renderVariationPage({
+      status: "checkedIn",
+      lang: "en",
+      actionData: { fieldErrors: { variationAmount: "cumulativeCapExceeded" } },
+    });
+
+    expect(html).toContain(
+      "This change is too big. Ask the Requester to post a new Job.",
+    );
+    expect(html).toContain("text-destructive");
+    expect(html).toContain('aria-invalid="true"');
+  });
 });
 
 describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分」（#589）", () => {
