@@ -28,7 +28,10 @@ export function WorkerShell({
         )}
       </header>
       {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。 */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4" data-scroll-reset>
+      <div
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
+        data-scroll-reset
+      >
         {children}
       </div>
       <TabBar items={nav} activeKey={activeKey} label={navLabel} />

@@ -5,7 +5,7 @@
 // 统一监听 pathname 变化并归零，三个外壳和直连外壳的页面一次全覆盖。
 // 依赖只放 pathname、不放 search / hash：只改 search（Operator 列表的
 // ?status= 筛选、翻页）时保留滚动位置（#160 代拍板，见票上评论）。
-import { useEffect } from "react";
+import { useLayoutEffect } from "react";
 import { useLocation } from "react-router";
 
 export const SCROLL_RESET_ATTR = "data-scroll-reset";
@@ -14,15 +14,21 @@ export const SCROLL_RESET_ATTR = "data-scroll-reset";
 export function resetScrollContainers(
   root: Pick<ParentNode, "querySelectorAll">,
 ): void {
-  for (const el of root.querySelectorAll<HTMLElement>(`[${SCROLL_RESET_ATTR}]`)) {
+  for (const el of root.querySelectorAll<HTMLElement>(
+    `[${SCROLL_RESET_ATTR}]`,
+  )) {
     el.scrollTop = 0;
   }
 }
 
-/** pathname 变化后归零页面上所有带标记的滚动容器，不渲染任何内容。 */
+/**
+ * pathname 变化后归零页面上所有带标记的滚动容器，不渲染任何内容。
+ * 用 useLayoutEffect 在浏览器绘制前归零，避免新页面先以旧滚动位置闪一帧
+ * （框架的 ScrollRestoration 同样用 layout effect）。
+ */
 export function ScrollContainerReset() {
   const { pathname } = useLocation();
-  useEffect(() => {
+  useLayoutEffect(() => {
     resetScrollContainers(document);
   }, [pathname]);
   return null;

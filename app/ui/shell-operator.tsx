@@ -182,7 +182,10 @@ export function OperatorShell({
           </div>
         </header>
         {/* data-scroll-reset（#160）：pathname 变化时由 root 布局归零，见 scroll-reset.tsx。 */}
-        <main className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6" data-scroll-reset>
+        <main
+          className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6"
+          data-scroll-reset
+        >
           {children}
         </main>
       </div>

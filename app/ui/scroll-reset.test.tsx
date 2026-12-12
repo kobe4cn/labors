@@ -1,6 +1,8 @@
 // #160：外壳内切换页面时内容区滚回顶部。node 环境不引入 jsdom（#52 决定），
 // 纯函数用假 DOM 对象测；三个外壳只断言内容区带 data-scroll-reset 标记，
 // pathname 变化后的真实归零行为由 e2e/main-flow.spec.ts 覆盖。
+import { readFileSync } from "node:fs";
+
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
@@ -140,5 +142,29 @@ describe("外壳内容区带 data-scroll-reset 标记（#160）", () => {
     const mains = html.match(/<main[^>]*>/g) ?? [];
     expect(mains).toHaveLength(1);
     expect(mains[0]).toContain("data-scroll-reset");
+  });
+});
+
+// node 环境跑不了 effect，这里在源码层锁住两件 e2e 之外没人守的事（#988 验收补测）：
+// root 布局确实挂了 ScrollContainerReset；effect 依赖只有 pathname（#160 拍板：
+// 只改 search 不归零，依赖加 search 或改成 [] 都会变红）。
+describe("ScrollContainerReset 接线（#160）", () => {
+  const rootTsx = readFileSync(new URL("../root.tsx", import.meta.url), "utf8");
+  const resetTsx = readFileSync(
+    new URL("./scroll-reset.tsx", import.meta.url),
+    "utf8",
+  );
+
+  it("root 布局渲染 <ScrollContainerReset />", () => {
+    expect(rootTsx).toMatch(/<ScrollContainerReset\s*\/>/);
+  });
+
+  it("effect 只依赖 pathname 并调用归零函数", () => {
+    const effect = resetTsx.match(
+      /useLayoutEffect\(\(\) => \{([\s\S]*?)\}, \[([^\]]*)\]\);/,
+    );
+    expect(effect).not.toBeNull();
+    expect(effect![1]).toContain("resetScrollContainers(document)");
+    expect(effect![2].trim()).toBe("pathname");
   });
 });
