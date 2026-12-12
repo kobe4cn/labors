@@ -5,6 +5,7 @@ import { createServerPool } from "./db/repository.server";
 import {
   bootScheduler,
   checkDatabase,
+  createShutdown,
   parseAdvanceIntervalMs,
   startScheduler,
 } from "./scheduler.server";
@@ -253,5 +254,127 @@ describe("bootScheduler（#788：CLI 的启动分支）", () => {
     resolveCheck(false);
     await expect(booting).resolves.toBe(1);
     expect(start).not.toHaveBeenCalled();
+  });
+});
+
+describe("createShutdown（#789）", () => {
+  let scheduler: AdvanceScheduler | undefined;
+
+  afterEach(async () => {
+    await scheduler?.stop();
+    scheduler = undefined;
+    vi.useRealTimers();
+  });
+
+  /**
+   * 用真的 startScheduler 起表并推进到第一轮挂起（advance 已调 1 次、等
+   * resolveRound 放行），同时备好记录顺序的 close / exit 和干净的 log，
+   * 返回 createShutdown 用的全套依赖。超时统一用票面默认的 25000 毫秒。
+   */
+  async function bootWithHangingRound() {
+    vi.useFakeTimers();
+    let resolveRound!: () => void;
+    const advance = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => (resolveRound = resolve)),
+    );
+    scheduler = startScheduler({ advance, intervalMs: 60000, log: vi.fn() });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(advance).toHaveBeenCalledTimes(1);
+    const calls: string[] = [];
+    const close = vi.fn((): Promise<void> => {
+      calls.push("close");
+      return Promise.resolve();
+    });
+    const exit = vi.fn((code: number) => {
+      calls.push(`exit:${code}`);
+    });
+    const log = vi.fn();
+    const shutdown = createShutdown({ scheduler, close, timeoutMs: 25000, exit, log });
+    return { advance, calls, close, exit, log, resolveRound, shutdown };
+  }
+
+  it("收到 SIGTERM 后停表：本轮结束后再推进几个间隔，advance 不再被调用", async () => {
+    const { advance, resolveRound, shutdown } = await bootWithHangingRound();
+
+    const handling = shutdown("SIGTERM");
+    resolveRound();
+    await handling;
+    await vi.advanceTimersByTimeAsync(180000);
+    expect(advance).toHaveBeenCalledTimes(1);
+  });
+
+  it("本轮结束前不 close 不 exit；结束后按 close → exit(0) 的顺序退出", async () => {
+    const { calls, close, exit, resolveRound, shutdown } = await bootWithHangingRound();
+
+    const handling = shutdown("SIGTERM");
+    // 推进到 10 秒（未到 25 秒超时），本轮仍挂起：什么都不该发生。
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(close).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+
+    resolveRound();
+    await handling;
+    expect(calls).toEqual(["close", "exit:0"]);
+  });
+
+  it("本轮超过 25 秒未结束：只记一行日志（信号名 + 毫秒数）后 exit(1)，不 close", async () => {
+    const { close, exit, log, resolveRound, shutdown } = await bootWithHangingRound();
+
+    const handling = shutdown("SIGTERM");
+    await vi.advanceTimersByTimeAsync(25000);
+    // 超时回调在 25000 毫秒触发：exit(1)、一行日志、不 close。此时 handler
+    // 还挂在 stop() 上（本轮未结束），断言不需要等它。
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(close).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledTimes(1);
+    const line = String(log.mock.calls[0]?.[0] ?? "");
+    expect(line).toContain("SIGTERM");
+    expect(line).toContain("25000");
+    expect(line).not.toContain("\n");
+
+    // 放行挂起的一轮：handler 从 stop() 返回后不再 close / exit(0)。
+    resolveRound();
+    await handling;
+  });
+
+  it("连续两次信号（SIGTERM 再 SIGINT）：close 和 exit 各只调用一次", async () => {
+    const { close, exit, resolveRound, shutdown } = await bootWithHangingRound();
+
+    const first = shutdown("SIGTERM");
+    const second = shutdown("SIGINT");
+    resolveRound();
+    await first;
+    await second;
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(0);
+  });
+
+  it("按时退出后超时定时器已清：再推进 25000 毫秒不会二次 exit，也不补日志", async () => {
+    vi.useFakeTimers();
+    // 这一轮立即 resolve：shutdown 时没有在飞的一轮，走「按时结束」分支。
+    const advance = vi.fn().mockResolvedValue(undefined);
+    const calls: string[] = [];
+    const close = vi.fn((): Promise<void> => {
+      calls.push("close");
+      return Promise.resolve();
+    });
+    const exit = vi.fn((code: number) => {
+      calls.push(`exit:${code}`);
+    });
+    const log = vi.fn();
+    scheduler = startScheduler({ advance, intervalMs: 60000, log: vi.fn() });
+    await vi.advanceTimersByTimeAsync(60000);
+    const shutdown = createShutdown({ scheduler, close, timeoutMs: 25000, exit, log });
+
+    const handling = shutdown("SIGTERM");
+    await handling;
+    expect(calls).toEqual(["close", "exit:0"]);
+
+    // 超时定时器若没清，这里会触发 exit(1) 的分支。
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(log).not.toHaveBeenCalled();
   });
 });
