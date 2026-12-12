@@ -39,6 +39,8 @@ export default [
     route("operator/payouts", "routes/operator.payouts.tsx"),
     // Tier 规则配置页（#604）：四档晋升门槛与并发上限，整体保存。
     route("operator/tiers", "routes/operator.tiers.tsx"),
+    // 开放阶段时长配置页（#737）：Favorite 专属期与 Priority Window 的分钟数。
+    route("operator/open-phases", "routes/operator.open-phases.tsx"),
     // Credential 类型维护页（#493）：单页列表 + 新增 + 启用 / 停用，
     // 导航入口由 #14 的最后一张子票接上。
     route(
