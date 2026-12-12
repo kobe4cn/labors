@@ -2901,8 +2901,7 @@ describe("Abandonment（#631）", () => {
     // 重新开放的 Job 从公开阶段开始，不重走 Favorite 专属期（#19 原
     // AC2 前半）：非 Favorite 的 w2 立刻能在 listOpenJobs 里看到并
     // Grab 成功（Favorite 专属期还没接到 grab / listOpenJobs，#19
-    // decided 评论第 3 条）。再 Grab 用 grab 的返回值：
-    // getAssignmentForJob 可能找到已放弃的旧那条（#774 / #775 修）。
+    // decided 评论第 3 条）。
     expect((await marketplace.listOpenJobs()).map((item) => item.id)).toContain(
       job.id,
     );
@@ -2913,6 +2912,49 @@ describe("Abandonment（#631）", () => {
       status: "grabbed",
     });
     expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("getAssignmentForJob：放弃后再 Grab 返回在用的新那条；#402 免责退出（withdrawn 无 abandonedAt）仍返回该条（#774）", async () => {
+    const { marketplace, job, assignment } = await grabbedAssignment();
+    await marketplace.abandon("w1", assignment.id);
+    // 放弃后、还没人重新 Grab：没有在用的 Assignment，返回 undefined
+    // （不能退回去取被放弃的旧那条，否则原 Worker 仍被当成本单 Worker）。
+    await expect(marketplace.getAssignmentForJob(job.id)).resolves.toBeUndefined();
+    const reGrabbed = await marketplace.grab("w2", job.id);
+
+    // 跳过被放弃的旧记录（abandonedAt 有值），只取在用的那条。
+    await expect(marketplace.getAssignmentForJob(job.id)).resolves.toMatchObject(
+      {
+        id: reGrabbed.id,
+        workerId: "w2",
+        status: "grabbed",
+      },
+    );
+
+    // #402 免责退出同是 withdrawn 但不写 abandonedAt：那条仍是本 Job
+    // 的当前记录，不能按 status 一并筛掉（jobViewFor / getJobContact
+    // 靠它裁地址）。
+    const ctx2 = await grabbedAssignment();
+    await ctx2.marketplace.checkIn("w1", ctx2.assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await ctx2.marketplace.proposeVariation("w1", ctx2.assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    await ctx2.marketplace.rejectVariation("r1", ctx2.assignment.id);
+    await ctx2.marketplace.withdrawAfterRejectedVariation(
+      "w1",
+      ctx2.assignment.id,
+    );
+    const withdrawn = await ctx2.marketplace.getAssignment(
+      ctx2.assignment.id,
+    );
+    expect(withdrawn).toMatchObject({ status: "withdrawn" });
+    expect(withdrawn?.abandonedAt).toBeUndefined();
+    await expect(
+      ctx2.marketplace.getAssignmentForJob(ctx2.job.id),
+    ).resolves.toMatchObject({ id: ctx2.assignment.id, status: "withdrawn" });
   });
 
   it("AC2：Time Window 开始后放弃：Job 转 expired，SECURED 净额全额退给 Requester、FEE 不动", async () => {

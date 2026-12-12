@@ -38,6 +38,7 @@ import {
   InMemoryWarrantyClaimStore,
   WarrantyClaimAccessError,
 } from "../core/warranty-claim";
+import { requesterJobRows } from "../requester/job-rows";
 import { saveWorkerProfileFixture } from "../test/worker-routes";
 import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
@@ -315,6 +316,11 @@ const FORBIDDEN_CELLS: Array<{
     command: "withdrawAfterRejectedVariation",
     roles: ["requester", "operator"],
     call: (c) => c.withdrawAfterRejectedVariation("assignment-1"),
+  },
+  {
+    command: "abandonAssignment",
+    roles: ["requester", "operator"],
+    call: (c) => c.abandonAssignment("assignment-1"),
   },
   {
     command: "approveVariation",
@@ -1912,6 +1918,205 @@ describe("命令门面的角色收口", () => {
     expect(workerView).toMatchObject({
       addressSuburb: "Ōtāhuhu",
       addressCity: "Auckland",
+    });
+  });
+
+  it("本单 Worker abandonAssignment 后 getJobContact 返回 undefined、getJob 不再下发街道；重新 Grab 的新 Worker 能拿到；Requester 列表行显示 Job 的 open（#774）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // 重新 Grab 的新 Worker 也要有资料，否则 Job 被 Service Area 过滤。
+    await saveWorkerProfileFixture(repo, "worker-2");
+    // setup() 不往 repo 里写 requester-1 用户（USERS 只是会话对象），
+    // 不建用户的话 getJobContactPhone 取不到电话。
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    // #576：getJobContact 必须传 disputes，不传一律 undefined——
+    // 不传的话放弃后的断言会假绿。
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+
+    // 对照（安全测试要先证明放弃前拿得到）：本单 Worker 拿得到地址
+    // 四字段和电话（#508 AC1 同款断言）。
+    await expect(worker.getJobContact(job.id)).resolves.toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+      phone: "+64210000001",
+    });
+
+    // 测试 NOW（12-08 08:00Z）在窗口开始（12-09 08:00Z）之前：放弃后
+    // Assignment 转 withdrawn 并写 abandonedAt、Job 回 open（开始后
+    // 转 expired 并退净额在 marketplace.test.ts 的 Abandonment 已覆盖）。
+    const abandoned = await worker.abandonAssignment(assignment.id);
+    expect(abandoned).toMatchObject({ status: "withdrawn" });
+    expect(abandoned.abandonedAt).toBeInstanceOf(Date);
+
+    // 放弃后原 Worker 看不到地址和电话（getJob 只剩 Suburb 和城市）。
+    await expect(worker.getJobContact(job.id)).resolves.toBeUndefined();
+    const workerView = await worker.getJob(job.id);
+    expect(workerView).not.toHaveProperty("addressStreet");
+    expect(workerView).not.toHaveProperty("addressPostcode");
+    expect(workerView).toMatchObject({
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+
+    // Requester 的列表行显示 Job 的 open，不显示被放弃那条 Assignment
+    // 的 withdrawn（requesterJobRows 与 requester.jobs 路由同一份）。
+    const [jobs, assignments, ledger] = await Promise.all([
+      repo.listJobs(),
+      repo.listAssignments(),
+      repo.listLedgerEntries(),
+    ]);
+    expect(
+      requesterJobRows("requester-1", jobs, assignments, ledger),
+    ).toMatchObject([{ id: job.id, status: "open" }]);
+
+    // 重新 Grab 的新 Worker 拿得到地址和电话：getAssignmentForJob 必须
+    // 跳过被放弃的旧记录（去掉 abandonedAt 过滤这条会变红）。
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(
+      otherWorker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const reGrabbed = await other.grab(job.id);
+    expect(reGrabbed).toMatchObject({
+      jobId: job.id,
+      workerId: "worker-2",
+      status: "grabbed",
+    });
+    await expect(other.getJobContact(job.id)).resolves.toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+      phone: "+64210000001",
+    });
+    expect(await other.getJob(job.id)).toHaveProperty(
+      "addressStreet",
+      "2/15 Queen St",
+    );
+  });
+
+  it("abandonAssignment：别的 Worker 调用得 404、Assignment 不变；响应体为空，不带 Assignment 的状态名（#774）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(otherWorker, marketplace);
+    let caught: unknown;
+    try {
+      await other.abandonAssignment(assignment.id);
+    } catch (error) {
+      caught = error;
+    }
+    // #773 审查后续：别的 Worker 的单与不存在的 id 同 404，Core 的报错
+    // 文案（含状态名）不交给客户端——响应体是 null。
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect((caught as { data?: unknown }).data).toBeNull();
+    // 失败路径无副作用：Assignment 不变（仍 grabbed、未写 abandonedAt，
+    // fake 读回未写的键不带）。
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored?.status).toBe("grabbed");
+    expect(stored?.abandonedAt).toBeUndefined();
+    // 单不存在同样 404（写法同 rateRequester）。
+    await expectStatus(
+      "单不存在",
+      404,
+      () => worker.abandonAssignment("assignment-404"),
+    );
+  });
+
+  it("abandonAssignment：本人对不可放弃状态（accepted）与已放弃过的单得 409、响应体为空（#774）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const acceptedJob = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const accepted = await worker.grab(acceptedJob.id);
+    await worker.checkIn(accepted.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.submitCompletionEvidence(accepted.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    expect((await requester.accept(accepted.id)).status).toBe("accepted");
+
+    let caught: unknown;
+    try {
+      await worker.abandonAssignment(accepted.id);
+    } catch (error) {
+      caught = error;
+    }
+    // 本人的单但状态不可放弃 → 409，响应体 null：不含 Core 报错里的
+    // 状态名（#773 审查后续）。
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((caught as { data?: unknown }).data).toBeNull();
+    expect(await marketplace.getAssignment(accepted.id)).toMatchObject({
+      status: "accepted",
+    });
+
+    // 已放弃过的再放弃同样 409（abandonedAt 有值，Job 已回 open）。
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.abandonAssignment(assignment.id);
+    await expectStatus(
+      "已放弃过的单再放弃",
+      409,
+      () => worker.abandonAssignment(assignment.id),
+    );
+  });
+
+  it("abandonAssignment：Core 抛出与状态无关的异常（如数据库错误）时原样冒出，不吞成 409（#774）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    const dbError = new Error("connection terminated unexpectedly");
+    vi.spyOn(marketplace, "abandon").mockRejectedValueOnce(dbError);
+
+    // 重读后仍属本人、仍可放弃：说明不是业务拒绝，要原样冒出让上层按
+    // 500 处理，而不是告诉 Worker「状态不可放弃」。
+    await expect(worker.abandonAssignment(assignment.id)).rejects.toBe(dbError);
+    expect(await marketplace.getAssignment(assignment.id)).toMatchObject({
+      status: "grabbed",
     });
   });
 

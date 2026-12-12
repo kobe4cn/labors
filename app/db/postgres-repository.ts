@@ -599,10 +599,10 @@ function isForeignKeyViolationOn(error: unknown, constraint: string): boolean {
 
 /**
  * transitionAssignmentAndJobWithEntries 的内部哨兵（#629）：Job 已被
- * 条件更新而 Assignment 条件不符时，靠抛它让事务回滚（事务回调里
- * 直接 return undefined 不会回滚已改的 Job），在 db.transaction 外
- * 接住并转回 undefined。不导出：调用方只会看到 undefined 或真正的
- * 意外错误。
+ * 条件更新而 Assignment 条件不符（含已放弃，#631 拆 4/4）时，靠抛它
+ * 让事务回滚（事务回调里直接 return undefined 不会回滚已改的 Job），
+ * 在 db.transaction 外接住并转回 undefined。不导出：调用方只会看到
+ * undefined 或真正的意外错误。
  */
 class AssignmentConditionFailedError extends Error {
   constructor() {
@@ -1049,7 +1049,9 @@ export class PostgresRepository implements Repository {
         if (jobs.length === 0) {
           return undefined;
         }
-        const rows = await this.updateAssignmentWhere(tx, next, expected);
+        const rows = await this.updateAssignmentWhere(tx, next, expected, {
+          requireNotAbandoned: true,
+        });
         if (rows.length === 0) {
           throw new AssignmentConditionFailedError();
         }
@@ -1077,11 +1079,16 @@ export class PostgresRepository implements Repository {
    * jsonb NULL，->> 'status' 也 NULL）不等于 'pending'。条数挡同一
    * 快照上的两次提出互相覆盖，pending 标志挡「读快照后才出现待批准
    * 项」的并发窗口（否则待批准期间禁止完工的判断会被旧快照绕过）。
+   * opts.requireNotAbandoned 只由 transitionAssignmentAndJobWithEntries
+   * 传（#631 拆 4/4）：库里这条已放弃（abandoned_at 非 NULL）时不许再
+   * 触发 Job 转移——旧快照的常规前置全吻合也挡不住已被别人重新 Grab
+   * 的 Job；条件看库里的旧行而不是 next，Abandonment 本身不受影响。
    */
   private async updateAssignmentWhere(
     db: Pick<Db, "update">,
     next: Assignment,
     expected: AssignmentPrecondition,
+    opts?: { requireNotAbandoned?: boolean },
   ) {
     return db
       .update(schema.assignments)
@@ -1137,6 +1144,10 @@ export class PostgresRepository implements Repository {
           expected.disputed
             ? isNotNull(schema.assignments.disputedAt)
             : isNull(schema.assignments.disputedAt),
+          // and() 忽略 undefined：不要求时不多加条件
+          opts?.requireNotAbandoned
+            ? isNull(schema.assignments.abandonedAt)
+            : undefined,
         ),
       )
       .returning();

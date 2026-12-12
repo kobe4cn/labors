@@ -245,6 +245,12 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     // await，同 transitionAssignment 的约定）：并发的第二次调用会看到
     // 已推进的 Assignment 或已离开 grabbed 的 Job 而失败。存储里这条
     // Assignment 的 job_id 必须等于 next.jobId（PG 的条件更新也带这一条）。
+    // 已放弃的旧行（库里有 abandonedAt）也不许再触发 Job 转移（#631
+    // 拆 4/4 纵深防御，#770 review）：Job 可能已被别的 Worker 重新 Grab，
+    // 旧快照的 expected 全都吻合也挡不住，只能看库里的 abandoned_at；
+    // 检查的是旧行而不是 next，Abandonment 本身（next 才带 abandonedAt、
+    // 旧行还是 NULL）不受影响。条件只加在本方法，transitionAssignment
+    // 仍能把 abandoned_at 覆盖回 NULL。
     const index = this.assignments.findIndex((a) => a.id === next.id);
     const job = this.jobs.get(next.jobId);
     if (
@@ -252,6 +258,7 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       job === undefined ||
       job.status !== "grabbed" ||
       this.assignments[index].jobId !== next.jobId ||
+      this.assignments[index].abandonedAt !== undefined ||
       !matchesPrecondition(this.assignments[index], expected)
     ) {
       return undefined;
