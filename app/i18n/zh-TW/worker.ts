@@ -26,6 +26,10 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.warranty": "質保",
   "worker.jobDetail.warrantyDaysUnit": "天",
   "worker.jobDetail.noWarranty": "無質保",
+  // 貨物尺寸與重量（#689）：譯名與 requester 發布表單一致。
+  "worker.jobDetail.cargoSize": "貨物尺寸",
+  "worker.jobDetail.cargoWeight": "重量",
+  "worker.jobDetail.kgUnit": "kg",
   // Requester 評分（#593）：數字由組件拚（寫法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "發單方評分",
   "worker.jobDetail.ratingCountUnit": "條評分",

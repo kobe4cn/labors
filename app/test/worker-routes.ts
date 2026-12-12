@@ -10,6 +10,7 @@ import {
 } from "../core/fakes";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
+import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import type { CategorySnapshot, Job, JobStatus } from "../core/ports";
 
@@ -158,7 +159,20 @@ export async function seedWorkerRouteUsers(
 export async function seedOpenJob(
   repo: InMemoryRepository,
   category?: CategorySnapshot,
-  options: { legacy?: boolean; slot?: number; status?: JobStatus } = {},
+  options: {
+    legacy?: boolean;
+    slot?: number;
+    status?: JobStatus;
+    /** 送货字段（#689）：形状照 publishJob 的 delivery 入参（dropoff 嵌套，
+     *  取值照 app/db/seed-demo.ts 的演示单），用 normalizeDeliveryFields
+     *  规范化成 Job 的平铺送货列后并入 saveJob。 */
+    delivery?: {
+      dropoff: { street: string; suburb: string; city: string; postcode: string };
+      pickupReference: string;
+      cargoSize: string;
+      cargoWeightKg: number;
+    };
+  } = {},
 ): Promise<Job> {
   // #479 起同一 Worker 抢多张单会被 Time Window 重叠拦截：同一用例里
   // 要抢多张时用 slot 按 3 小时错开时间段（每张 2 小时，首尾不相接）。
@@ -183,6 +197,11 @@ export async function seedOpenJob(
     ...(options.legacy
       ? {}
       : { category: category ?? snapshotOfPreset("general-repair") }),
+    // 送货列只在给了 delivery 时写入（#474：别的 Category 不带这些键）；
+    // 规范化复用发布命令的同一份校验，测试值与生产形状不漂移。
+    ...(options.delivery === undefined
+      ? {}
+      : normalizeDeliveryFields("delivery", options.delivery)),
   });
 }
 

@@ -113,6 +113,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
     warrantyDays: job.category?.warrantyDays ?? null,
+    // 货物尺寸和重量（#689）：公开字段（JOB_FIELD_ACCESS），Worker 靠它们
+    // 判断能不能拉；Pickup Reference 与送达地址是 restricted，jobViewFor
+    // 已裁掉，这里也不逐个下发。
+    cargoSize: job.cargoSize ?? null,
+    cargoWeightKg: job.cargoWeightKg ?? null,
     // 逐字段写（conventions）：只下发聚合，不带评分人 id 或单条评分。
     requesterRating: {
       average: requesterRating.average,
@@ -208,6 +213,8 @@ export default function WorkerJobDetailPage() {
     addressSuburb,
     addressCity,
     warrantyDays,
+    cargoSize,
+    cargoWeightKg,
     requesterRating,
     requiredCredentials,
   } = useLoaderData<typeof loader>();
@@ -285,6 +292,23 @@ export default function WorkerJobDetailPage() {
             t(lang, "worker.jobDetail.noWarranty")
           )}
         </p>
+        {/* 货物尺寸与重量（#689）：送货类 Job 的公开字段，Worker 靠它们
+            判断能不能拉；非送货类 Job 两个都是 null，整块不渲染。重量带
+            kg 单位（数字由组件拼，写法同 warrantyDaysUnit）。 */}
+        {cargoSize !== null && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "worker.jobDetail.cargoSize")}
+            <span className="ml-2 text-foreground">{cargoSize}</span>
+          </p>
+        )}
+        {cargoWeightKg !== null && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "worker.jobDetail.cargoWeight")}
+            <span className="ml-2 text-foreground tabular-nums">
+              {cargoWeightKg} {t(lang, "worker.jobDetail.kgUnit")}
+            </span>
+          </p>
+        )}
       </Card>
       <section>
         <h3 className="text-base font-semibold">
