@@ -35,9 +35,10 @@
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
-//   Worker 返修，同走 warrantyClaims 参数）/ confirmDisputeVerdict
-//   （#424，同走 disputes 参数）——这些资金命令只有财务权限能调，普通运营
-//   （含未设权限）和其他角色一律 403，advanceToNow 两种 Operator 权限
+//   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
+//   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
+//   confirmDisputeVerdict（#424，同走 disputes 参数）——这些资金命令只有
+//   财务权限能调，普通运营（含未设权限）和其他角色一律 403，advanceToNow 两种 Operator 权限
 //   都能调（ADR 0006，operator_permission 列见 #216）；getJob / listOpenJobs /
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
 //   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
@@ -65,7 +66,8 @@
 //   时（#9 的决定，现有路由都是两参调用）这些操作一律 403，组织管理
 //   命令同样 403。
 // - Warranty Claim 的命令（#356 五个 + #331 guaranteeWarrantyClaim +
-//   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair）走
+//   #458 assignWarrantyRepair + #459 submitAssignedWarrantyRepair + #758
+//   cancelWarrantyRepair）走
 //   第四个参数 warrantyClaims（服务端从
 //   getServerWarrantyClaims() 拿）：
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
@@ -331,6 +333,13 @@ export interface Commands {
     workerId: string,
     fee: unknown,
   ): Promise<WarrantyClaim>;
+  /**
+   * 财务 Operator（ADR 0006，#758，#460 决定 Q1 = A）取消还没提交的另派
+   * 返修单：返修单变 cancelled、Claim 退回指派前的 refused / timedOut，
+   * 不记账。只有 assigned 能取消（submitted 已干完活等确认）；普通运营
+   * （含未设权限）和其他角色 403。
+   */
+  cancelWarrantyRepair(claimId: string): Promise<WarrantyRepair>;
   /**
    * Operator 提交 Dispute 裁决（#424，#22 决定 2A）：general 和 finance
    * 都能调；kind 为 payWorker / refundRequester / split 时走资金类裁决
@@ -883,6 +892,13 @@ export function commandsFor(
         workerId,
         fee,
       );
+    },
+    async cancelWarrantyRepair(claimId) {
+      // 财务专属（#758，#460 决定 Q1 = A）：取消释放返修费占用、Claim
+      // 退回待处理，按 ADR 0006 只归财务；先挡角色 / 权限，再进 core
+      //（状态判断、退回哪个状态都在 core）。
+      denyIfNotFinance();
+      return denyIfNoWarrantyClaims().cancelRepair(user.id, claimId);
     },
     async submitDisputeVerdict(assignmentId, input) {
       // 两种 Operator 权限都能提交（#22 决定 2A）。denyIfNoDisputes 在

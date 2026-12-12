@@ -345,6 +345,8 @@ export const warrantyRepairs = pgTable(
       withTimezone: true,
       mode: "date",
     }),
+    /** 超时 / 取消（#758）的时刻；进行中（assigned / submitted）为 NULL。 */
+    endedAt: timestamp("ended_at", { withTimezone: true, mode: "date" }),
   },
   (table) => [
     index("warranty_repairs_claim_id_idx").on(table.claimId),
