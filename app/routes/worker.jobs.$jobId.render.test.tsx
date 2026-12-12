@@ -192,6 +192,18 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toMatch(/<button[^>]*disabled/);
     expect(html).not.toContain("已被抢走");
   });
+
+  it("credentialMissing（zh-TW）：显示缺资质的通用文案，按钮仍可点（#624；具体列出缺哪几项在 #501）", () => {
+    const html = renderDetail(DETAIL, "zh-TW", {
+      grabRejected: "credentialMissing",
+    });
+
+    expect(html).toContain("你沒有這張單要求的資質。");
+    expect(html).toContain('role="alert"');
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("已被搶走");
+  });
 });
 
 describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {

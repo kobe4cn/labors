@@ -44,6 +44,7 @@ import { StatusBadge } from "../ui/status-badge";
 const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   timeWindowOverlap: "worker.jobDetail.grabRejected.timeWindowOverlap",
   concurrencyLimit: "worker.jobDetail.grabRejected.concurrencyLimit",
+  credentialMissing: "worker.jobDetail.grabRejected.credentialMissing",
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {

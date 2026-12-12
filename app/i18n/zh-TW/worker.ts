@@ -34,6 +34,9 @@ const zhTW: Record<keyof typeof enWorker, string> = {
     "你已有與這張單時間窗口重疊的進行中工單。",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "你進行中的工單數已達到目前等級的同時接單上限。",
+  // 缺少 Job 要求的 Credential（#624）：通用文案，具體列出缺哪幾項在 #501。
+  "worker.jobDetail.grabRejected.credentialMissing":
+    "你沒有這張單要求的資質。",
   // Assignment 詳情（#235 最小版：標題 + 狀態 + 時間窗口）
   "worker.assignment.metaTitle": "我的工單 · Labors",
   "worker.assignment.backToJobs": "返回搶單",
