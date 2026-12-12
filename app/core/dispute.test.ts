@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
 import {
@@ -11,6 +11,7 @@ import {
 } from "./fakes";
 import { balances, type LedgerEntry } from "./ledger";
 import { createMarketplace } from "./marketplace";
+import { preconditionOf } from "./marketplace/shared";
 import {
   createDisputes,
   DisputeStateError,
@@ -536,6 +537,127 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       ctx.disputes.confirmVerdict("operator-finance", ctx.assignmentId),
     ).rejects.toThrow(DisputeStateError);
     expect(await ctx.store.lossEventsForWorker("w1")).toEqual([]);
+  });
+
+  it("Rework 裁决立即生效：Assignment 退回 rejected、disputedAt 保留、rejections 与账本不变（#548 验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo, clock, assignment } = ctx;
+
+    clock.advance(60_000);
+    const ordered = await disputes.orderRework("operator-1", ctx.assignmentId);
+
+    // 留痕：只有 Rework 两件套，裁决与结案全部为空
+    expect(ordered.reworkOrderedBy).toBe("operator-1");
+    expect(ordered.reworkOrderedAt).toEqual(clock.now());
+    expect(ordered.verdictKind).toBeUndefined();
+    expect(ordered.submittedAt).toBeUndefined();
+    expect(ordered.resolvedAt).toBeUndefined();
+
+    // Assignment：disputed → rejected（立即退回返工），disputedAt 保留
+    //（#547：Rework 后不能再发起第二次 Dispute），不加打回条目
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("rejected");
+    expect(stored.disputedAt).toEqual(assignment.disputedAt);
+    expect(stored.rejections).toHaveLength(assignment.rejections.length);
+    // 不动钱：账本条数不变（#22 决定 2A，ADR 0004：资金留在 SECURED）
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("同一个 Dispute 只能 Rework 一次：第二次抛 DisputeStateError，记录与账本不变（#548 验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+
+    await disputes.orderRework("operator-1", ctx.assignmentId);
+    const after = await repo.listLedgerEntries();
+    await expect(
+      disputes.orderRework("operator-2", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedBy).toBe("operator-1");
+    expect(await repo.listLedgerEntries()).toEqual(after);
+  });
+
+  it("已提交资金类裁决后 Rework：抛 DisputeStateError，记录与账本不动（#548 验收标准 1）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+
+    await disputes.submitMoneyVerdict("operator-1", ctx.assignmentId, {
+      kind: "payWorker",
+    });
+    const after = await repo.listLedgerEntries();
+    await expect(
+      disputes.orderRework("operator-1", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedAt).toBeUndefined();
+    expect(record.verdictKind).toBe("payWorker");
+    expect(await repo.listLedgerEntries()).toEqual(after);
+  });
+
+  it("Rework 后用 Dispute 前读到的 rejected 旧快照条件写入：返回 undefined，disputedAt 与状态不变（#659 review：ABA）", async () => {
+    const ctx = await rejectedCtx();
+    const { disputes, repo, marketplace, clock } = ctx;
+    // 旧快照：还没有 disputedAt 的 rejected
+    const stale = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stale);
+    expect(stale.disputedAt).toBeUndefined();
+
+    clock.advance(60_000);
+    const disputed = await marketplace.raiseDispute("w1", ctx.assignmentId);
+    await disputes.orderRework("operator-1", ctx.assignmentId);
+
+    clock.advance(60_000);
+    expect(
+      await repo.transitionAssignment(
+        { ...stale, status: "disputed", disputedAt: clock.now() },
+        preconditionOf("rejected", stale),
+      ),
+    ).toBeUndefined();
+    expect(
+      await repo.transitionAssignment(stale, preconditionOf("rejected", stale)),
+    ).toBeUndefined();
+
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("rejected");
+    expect(stored.disputedAt).toEqual(disputed.disputedAt);
+  });
+
+  it("Rework 留痕后转移 Assignment 失败（并发下已被推进）：抛 DisputeStateError，留痕保留、Assignment 与账本不动（#659 已知缺口）", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+    // 模拟门面读到 disputed 之后、条件转移之前，Assignment 已被别的写入推进
+    const spy = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockResolvedValueOnce(undefined);
+
+    await expect(
+      disputes.orderRework("operator-1", ctx.assignmentId),
+    ).rejects.toThrow(DisputeStateError);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+
+    // 已知缺口：留痕已先落下（不同事务），Assignment 仍停在 disputed
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedBy).toBe("operator-1");
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("Assignment 不是 disputed（rejected）时下 Rework：抛 DisputeStateError，不留记录、不动账（#548）", async () => {
+    const { disputes, repo, assignmentId } = await rejectedCtx();
+    await expect(disputes.orderRework("operator-1", assignmentId)).rejects.toThrow(
+      DisputeStateError,
+    );
+    // 状态检查在惰性建记录之前：连带 Rework 留痕的空记录都不能留
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
   it("裁决终局：已提交不能再提交（换一种裁决也不行），已确认不能再确认，账本不变（验收标准 3）", async () => {

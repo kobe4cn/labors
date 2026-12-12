@@ -26,7 +26,9 @@
 //   Job 的 Requester 评分汇总 { average, count }）/
 //   listOpenJobsWithRequesterRating（#490，可抢列表逐张带 Requester
 //   评分聚合，按 requesterId 去重查询）；operator → advanceToNow / submitDisputeVerdict
-//   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）；
+//   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）/
+//   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
+//   立即退回返工、不动钱）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
@@ -66,9 +68,10 @@
 //   不传时一律 403；core 抛的错（WarrantyClaimAccessError、描述校验错）
 //   照 raiseDispute 的先例原样抛出，不在这层转 403——Assignment / Claim
 //   级的当事人判断在 core。
-// - Dispute 裁决的两个命令（#424）走第五个参数 disputes（服务端从
-//   getServerDisputes() 拿）：submitDisputeVerdict 两种 Operator 权限
-//   都能调（#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
+// - Dispute 裁决的三个命令（#424 资金类两个，#548 Rework 一个）走第五个
+//   参数 disputes（服务端从 getServerDisputes() 拿）：
+//   submitDisputeVerdict 与 orderDisputeRework 两种 Operator 权限都能调
+//   （#22 决定 2A），confirmDisputeVerdict 只有财务权限能调
 //   （denyIfNotFinance）；不传时一律 403。core 抛的错
 //   （DisputeVerdictError、DisputeStateError）同样原样抛出。
 //   getJob 也读 disputes 做地址裁剪（#426）：Dispute 结案
@@ -321,15 +324,21 @@ export interface Commands {
     fee: unknown,
   ): Promise<WarrantyClaim>;
   /**
-   * Operator 提交资金类 Dispute 裁决（#424，#22 决定 2A）：general 和
-   * finance 都能调；kind 只接受 payWorker / refundRequester / split
-   * （rework 的提交路径在后续票），split 的 workerBps 由 core 校验。
-   * 提交只留痕、不写账本。
+   * Operator 提交 Dispute 裁决（#424，#22 决定 2A）：general 和 finance
+   * 都能调；kind 为 payWorker / refundRequester / split 时走资金类裁决
+   * （split 的 workerBps 由 core 校验，提交只留痕、不写账本），kind 为
+   * rework 时转调 orderDisputeRework 的同一段逻辑（#548：立即退回返工）。
    */
   submitDisputeVerdict(
     assignmentId: string,
     input: unknown,
   ): Promise<DisputeRecord>;
+  /**
+   * Operator 下 Rework 裁决（#548，#22 决定 2A）：general 和 finance 都
+   * 能调（不动钱，不设财务门槛）；立即生效——Assignment 从 disputed
+   * 退回 rejected，账本不变；同一个 Dispute 只能 Rework 一次。
+   */
+  orderDisputeRework(assignmentId: string): Promise<DisputeRecord>;
   /**
    * 财务 Operator 确认已提交的资金类裁决（#424，#22 决定 2A）：确认时
    * 才写账本（确认留痕与分录在存储同一事务里落库）。普通运营（含未设
@@ -487,7 +496,7 @@ function hiddenFromWorker(job: Job): boolean {
 /** 返回按 user.role 收口的 Marketplace 门面。organizations 未接时以
  * Organization 名义的操作一律 403（#9 的决定，两参调用行为不变）；
  * warrantyClaims 未接时（#356）Claim 的命令同样一律 403；disputes
- * 未接时（#424）两个 Dispute 裁决命令同样一律 403，getJobContact
+ * 未接时（#424、#548）三个 Dispute 裁决命令同样一律 403，getJobContact
  * 也一律 undefined（#576）；chat 未接时（#105）两个聊天命令同样
  * 一律 403。 */
 export function commandsFor(
@@ -529,7 +538,7 @@ export function commandsFor(
     return warrantyClaims;
   }
 
-  /** Disputes 没接进门面时，两个裁决命令一律 403（#424）。 */
+  /** Disputes 没接进门面时，三个裁决命令一律 403（#424、#548）。 */
   function denyIfNoDisputes(): Disputes {
     if (disputes === undefined) {
       throw data(null, { status: 403 });
@@ -623,6 +632,18 @@ export function commandsFor(
     return jobs
       .filter((job) => isJobVisibleToWorker(profile, job))
       .map((job) => jobViewFor(user, job, undefined));
+  }
+
+  /**
+   * Rework 裁决（#548）：两种 Operator 权限都能下（#22 决定 2A——Rework
+   * 不动钱，不设财务门槛），命令对象上的 orderDisputeRework 与
+   * submitDisputeVerdict 的 kind === "rework" 分支共用这一段。
+   */
+  async function orderDisputeRework(
+    assignmentId: string,
+  ): Promise<DisputeRecord> {
+    denyIfNot("operator");
+    return denyIfNoDisputes().orderRework(user.id, assignmentId);
   }
 
   return {
@@ -825,11 +846,13 @@ export function commandsFor(
       );
     },
     async submitDisputeVerdict(assignmentId, input) {
-      // 两种 Operator 权限都能提交（#22 决定 2A）。kind 白名单校验是
-      // 纯检查、在任何写入之前：非对象输入或白名单外的 kind 抛
-      // DisputeVerdictError（core 的裁决校验错同型），不留任何写入
-      //（写法对齐 core 的 validateRejection）。
+      // 两种 Operator 权限都能提交（#22 决定 2A）。denyIfNoDisputes 在
+      // kind 校验之前（#543 跟进项）：未接 disputes 时 403 优先于输入
+      // 校验。kind 白名单校验是纯检查、在任何写入之前：非对象输入或
+      // 白名单外的 kind 抛 DisputeVerdictError（core 的裁决校验错同型），
+      // 不留任何写入（写法对齐 core 的 validateRejection）。
       denyIfNot("operator");
+      const wired = denyIfNoDisputes();
       if (typeof input !== "object" || input === null) {
         throw new DisputeVerdictError("verdict input must be an object");
       }
@@ -837,17 +860,24 @@ export function commandsFor(
         kind?: unknown;
         workerBps?: unknown;
       };
+      // rework 不动钱：转调 orderDisputeRework 的同一段逻辑（#548）
+      if (kind === "rework") {
+        return orderDisputeRework(assignmentId);
+      }
       if (!isMoneyVerdictKind(kind)) {
         throw new DisputeVerdictError(
-          "kind must be one of payWorker, refundRequester, split",
+          "kind must be one of payWorker, refundRequester, split, rework",
         );
       }
       // workerBps 只在 kind === "split" 时有意义，校验由 core 的
       // parseWorkerBps 做（门面自己调），命令层不重复校验。
-      return denyIfNoDisputes().submitMoneyVerdict(user.id, assignmentId, {
+      return wired.submitMoneyVerdict(user.id, assignmentId, {
         kind,
         workerBps,
       });
+    },
+    async orderDisputeRework(assignmentId) {
+      return orderDisputeRework(assignmentId);
     },
     async confirmDisputeVerdict(assignmentId) {
       // 只有财务能确认（#22 决定 2A）：确认即写账本，归财务（ADR 0006）；

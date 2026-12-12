@@ -273,6 +273,7 @@ describe("InMemoryRepository transitionAssignmentAndJobWithEntries 写账失败�
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         },
         "open",
         [

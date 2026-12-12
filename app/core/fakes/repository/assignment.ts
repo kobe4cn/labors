@@ -26,6 +26,7 @@ import { copyJob, InMemoryJobStore } from "./job";
  * 存储里的 Assignment 是否仍满足条件更新的前置条件（见 ports.ts）。
  * Variation 两个条件（#18）：条数挡住同一快照上的两次提出互相覆盖，
  * 最后一条是否 pending 挡住「读快照后别人才提出」的并发窗口。
+ * disputedAt 是否已设挡住 Dispute → Rework 后的旧快照（#659 review：ABA）。
  */
 function matchesPrecondition(
   stored: Assignment,
@@ -35,7 +36,8 @@ function matchesPrecondition(
     stored.status === expected.status &&
     stored.rejections.length === expected.rejections &&
     stored.variations.length === expected.variations &&
-    hasPendingVariation(stored) === expected.variationPending
+    hasPendingVariation(stored) === expected.variationPending &&
+    (stored.disputedAt !== undefined) === expected.disputed
   );
 }
 

@@ -19,6 +19,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
+import { preconditionOf } from "../core/marketplace/shared";
 import type { Assignment } from "../core/ports";
 import {
   EvidenceRejectedError,
@@ -285,7 +286,7 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
         beforePhotoRef: "before-legacy-1",
         beforePhotoRefs: undefined,
       },
-      { status: "checkedIn", rejections: 0, variations: 0, variationPending: false },
+      { status: "checkedIn", rejections: 0, variations: 0, variationPending: false, disputed: false },
     );
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -1976,6 +1977,33 @@ describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399�
       amount: "NZ$50.00",
       note: "Tap replacement",
     });
+  });
+
+  it("Job 被 Requester 取消后（Assignment withdrawn、Variation 仍 pending）：pendingVariation 为 null（#632 review）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    const proposed = await marketplace.proposeVariation(
+      "worker-1",
+      checkedIn.id,
+      { amount: 5000, note: { text: "Tap replacement", lang: "zh-CN" } },
+    );
+    // Check-in 后取消（#632）只把 Assignment 转 withdrawn、不动 variations：
+    // 直接造出取消后的状态
+    const withdrawn = await workerRouteState.repo!.transitionAssignment(
+      { ...proposed, status: "withdrawn" },
+      preconditionOf("checkedIn", proposed),
+    );
+    expect(withdrawn?.variations.at(-1)?.status).toBe("pending");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
+    )) as { status: string; pendingVariation: unknown };
+
+    // 已失效的 Variation 不再显示「等待 Requester 批准」卡片
+    expect(result.status).toBe("withdrawn");
+    expect(result.pendingVariation).toBeNull();
   });
 });
 
