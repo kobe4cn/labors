@@ -21,6 +21,7 @@ import {
   resetWorkerRouteState,
   saveWorkerProfileFixture,
   seedOpenJob,
+  seedOrganization,
   seedWorkerRouteUsers,
   snapshotOfPreset,
   workerRouteRepositoryModule,
@@ -388,6 +389,52 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     )) as { requesterRating: Record<string, unknown> };
 
     expect(result.requesterRating).toEqual({ average: null, count: 0 });
+  });
+
+  // #748（#15 验收标准）：Organization 名义发布的 Job 在详情里显示
+  // Organization 名称（不显示 Member）；个人单 organizationName 是 null。
+  // 页面请求与 .data 请求同价：loader 数据不含 publishedBy、Member 的
+  // user id 和电话（publishedBy 是 restricted，#203 的 JOB_FIELD_ACCESS）。
+  it("Organization 名义发布的 Job：下发 organizationName；个人单是 null；loader 数据不含 publishedBy 与 Member 的 id / 电话（#748）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const org = await seedOrganization(workerRouteState.repo!);
+    const orgJob = await seedOpenJob(workerRouteState.repo!, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    const personal = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [
+      `http://x/worker/jobs/${orgJob.id}`,
+      `http://x/worker/jobs/${orgJob.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: orgJob.id },
+        context: {},
+      } as Route.LoaderArgs)) as {
+        organizationName: string | null;
+      };
+
+      expect(result.organizationName).toBe("Kiwi Plumbing Ltd");
+      // Member（requester-1）的任何标识都不进 loader 数据：种子里的
+      // publishedBy、user id 和电话（完整 E.164，截短会误判 worker 自己）。
+      const text = JSON.stringify(result);
+      expect(text).not.toContain("publishedBy");
+      expect(text).not.toContain("requester-1");
+      expect(text).not.toContain("+64210000001");
+    }
+
+    // 个人 Requester 的单：organizationName 是 null（名称行不渲染的数据
+    // 来源）。
+    const personalResult = (await detail.loader(
+      detailLoaderArgs(personal.id, { Cookie: cookie }),
+    )) as { organizationName: string | null };
+    expect(personalResult.organizationName).toBe(null);
   });
 
   it("已被 worker-1 抢走后，worker-2 打开：status 不是 open、taken true（按钮渲染成「已被抢走」的数据来源）", async () => {

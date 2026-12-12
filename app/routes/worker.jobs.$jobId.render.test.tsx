@@ -31,6 +31,8 @@ const DETAIL = {
   warrantyDays: 7 as number | null,
   // Requester 评分（#593）：loader 总会下发 { average, count }。
   requesterRating: { average: null as number | null, count: 0 },
+  // Organization 名称（#748）：loader 总会下发，个人 Requester 的单是 null。
+  organizationName: null as string | null,
   // 所需 Credential（#501）：loader 总会下发（不要求时空数组）。
   requiredCredentials: [] as Array<{ id: string; name: string }>,
   // 货物尺寸与重量（#689）：loader 总会下发，非送货类 Job 两个都是 null。
@@ -146,6 +148,25 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     // 空列表（不要求，含没有该键的旧 Job）不渲染这一块。
     const none = renderDetail(DETAIL);
     expect(none).not.toContain("Required credentials");
+  });
+
+  // #748（#15 验收标准）：Organization 名义发布的单显示 Organization
+  // 名称（评分行前），不显示发布的 Member；个人单不渲染名称行。
+  it("Organization 单显示名称行（评分行前）；个人单不显示（#748）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      organizationName: "Kiwi Plumbing Ltd",
+    });
+
+    // 名称原样显示（不加文案键），出现在评分行之前。
+    const nameAt = html.indexOf("Kiwi Plumbing Ltd");
+    const ratingAt = html.indexOf("Requester rating");
+    expect(nameAt).toBeGreaterThan(-1);
+    expect(nameAt).toBeLessThan(ratingAt);
+
+    // 个人单（organizationName null）没有名称行。
+    const personal = renderDetail(DETAIL);
+    expect(personal).not.toContain("Kiwi Plumbing Ltd");
   });
 
   it("未被抓走：底部是唯一的抢单按钮（一个 form，POST 提交）", () => {

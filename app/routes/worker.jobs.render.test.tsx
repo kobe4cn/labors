@@ -13,7 +13,8 @@ import WorkerJobsPage from "./worker.jobs";
 import type { Lang } from "../i18n";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
-// 第一行有评分、第二行无评分（#490 的两种展示都覆盖）。
+// 第一行有评分、第二行无评分（#490 的两种展示都覆盖）；两行都是个人
+// Requester 的单（organizationName null，#748 的名称行用例单独造）。
 const ROWS: Array<{
   id: string;
   title: string;
@@ -22,6 +23,7 @@ const ROWS: Array<{
   timeWindowText: string;
   addressSuburb: string | null;
   addressCity: string | null;
+  organizationName: string | null;
   requesterRating: { average: number | null; count: number };
 }> = [
   {
@@ -32,6 +34,7 @@ const ROWS: Array<{
     timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
     addressSuburb: "Mount Eden",
     addressCity: "Auckland",
+    organizationName: null,
     requesterRating: { average: 4, count: 1 },
   },
   {
@@ -42,6 +45,7 @@ const ROWS: Array<{
     timeWindowText: "13 Jan 2027, 9:00 am – 11:00 am",
     addressSuburb: "Mount Eden",
     addressCity: "Auckland",
+    organizationName: null,
     requesterRating: { average: null, count: 0 },
   },
 ];
@@ -99,6 +103,26 @@ describe("/worker/jobs 渲染（en）", () => {
     // 无评分：整句 No ratings yet（不发 0.0 或 NaN）。
     expect(html).toContain("No ratings yet");
     expect(html).not.toContain("NaN");
+  });
+
+  // #748（#15 验收标准）：Organization 名义发布的单显示 Organization
+  // 名称（名称行在评分行前），不显示发布的 Member；个人单不渲染名称行。
+  it("Organization 单的卡片显示名称行（评分行前）；个人单不显示（#748）", () => {
+    const orgRows = [
+      { ...ROWS[0], organizationName: "Kiwi Plumbing Ltd" },
+      ROWS[1],
+    ];
+    const html = renderJobs(orgRows);
+
+    // 名称原样显示（不加文案键），出现在第一张卡的评分行之前。
+    const cardStart = html.indexOf('href="/worker/jobs/job-1"');
+    const nameAt = html.indexOf("Kiwi Plumbing Ltd");
+    const ratingAt = html.indexOf("Requester rating");
+    expect(nameAt).toBeGreaterThan(cardStart);
+    expect(nameAt).toBeLessThan(ratingAt);
+    // 个人单（job-2）没有名称行：整页不出现 Organization 名称。
+    const personal = renderJobs(ROWS);
+    expect(personal).not.toContain("Kiwi Plumbing Ltd");
   });
 
   it("卡片上不放抢单按钮（抢单只在详情页）", () => {

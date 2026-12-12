@@ -15,6 +15,7 @@ import {
   catchThrown,
   resetWorkerRouteState,
   seedOpenJob,
+  seedOrganization,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
@@ -203,6 +204,74 @@ describe("/worker/jobs loader：可抢列表", () => {
     await loader(jobsLoaderArgs({ Cookie: cookie }));
     expect(summary).toHaveBeenCalledTimes(1);
     expect(summary).toHaveBeenCalledWith("requester-1");
+  });
+
+  // #748（#15 验收标准）：Organization 名义发布的 Job 对 Worker 显示
+  // Organization 名称（不显示 Member）；个人单 organizationName 是 null。
+  // 页面请求与 .data 请求同价：loader 数据不含 publishedBy、Member 的
+  // user id 和电话（publishedBy 是 restricted，#203 的 JOB_FIELD_ACCESS）。
+  it("Worker 登录：Organization 单的行带 organizationName，个人单是 null；loader 数据不含 publishedBy 与 Member 的 id / 电话（#748）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const org = await seedOrganization(workerRouteState.repo!);
+    const orgJob = await seedOpenJob(workerRouteState.repo!, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      slot: 1,
+    });
+    const personal = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of ["http://x/worker/jobs", "http://x/worker/jobs.data"]) {
+      const result = (await loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs)) as {
+        rows: Array<{ id: string; organizationName: string | null }>;
+      };
+
+      // 先确认两张单都在列表里，避免列表缺行时白白通过。
+      const byId = new Map(result.rows.map((row) => [row.id, row]));
+      expect(byId.get(orgJob.id)).toBeDefined();
+      expect(byId.get(personal.id)).toBeDefined();
+      expect(byId.get(orgJob.id)!.organizationName).toBe("Kiwi Plumbing Ltd");
+      expect(byId.get(personal.id)!.organizationName).toBe(null);
+      // Member（requester-1）的任何标识都不进 loader 数据：种子里的
+      // publishedBy、user id 和电话（完整 E.164，截短会误判 worker 自己）。
+      const text = JSON.stringify(result);
+      expect(text).not.toContain("publishedBy");
+      expect(text).not.toContain("requester-1");
+      expect(text).not.toContain("+64210000001");
+    }
+  });
+
+  // #748：名称查询照评分聚合的去重写法（#490）——按 requesterId 去重，
+  // 同一 Organization 名下多张单只查一次 getOrganization。
+  it("同一 Organization 名下多张单：getOrganization 按 requesterId 去重，只查一次（#748）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const org = await seedOrganization(workerRouteState.repo!);
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+    });
+    await seedOpenJob(workerRouteState.repo!, undefined, {
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      slot: 1,
+    });
+    const summary = vi.spyOn(workerRouteState.repo!, "getOrganization");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+    };
+    expect(result.rows).toHaveLength(2);
+    // 两张卡同一个 Organization：只查一次；个人 Requester 不在列表里，
+    // 不会多出别的调用。
+    expect(summary).toHaveBeenCalledTimes(1);
+    expect(summary).toHaveBeenCalledWith(org.id);
   });
 
   it("按开始时间升序排列（早开始的排前面）", async () => {
