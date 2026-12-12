@@ -177,4 +177,28 @@ export default {
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":
     "This variation can no longer be responded to here. Refresh to see the latest status.",
+  // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
+  // 拼（t 不支持插值，写法同验收的 payPrefix）；全退要写明 Service Fee
+  // 不退（#22 决定 1A），三条都注明裁决为终局（GLOSSARY「Dispute」）。
+  "requester.jobDetail.dispute.title": "Dispute",
+  "requester.jobDetail.dispute.awaitingOperator":
+    "Waiting for the Operator's decision",
+  "requester.jobDetail.dispute.reworkOrdered":
+    "The worker has been asked to redo the job",
+  "requester.jobDetail.dispute.resolvedPrefix": "Decision confirmed: ",
+  "requester.jobDetail.dispute.resolved.payWorker":
+    "the full amount goes to the worker.",
+  "requester.jobDetail.dispute.resolved.refundRequesterPrefix":
+    "the full amount was refunded to you (",
+  "requester.jobDetail.dispute.resolved.refundRequesterSuffix":
+    ", Service Fee not refunded).",
+  "requester.jobDetail.dispute.resolved.splitPrefix":
+    "the amount was split (refunded to you ",
+  "requester.jobDetail.dispute.resolved.splitSuffix": ").",
+  "requester.jobDetail.dispute.final": "This decision is final.",
+  // Rework 后 Worker 再交证据时，验收区里「确认」之外的另一个操作。
+  "requester.jobDetail.dispute.escalate": "Refer to the Operator",
+  // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
+  "requester.jobDetail.dispute.escalateConflict":
+    "This job can no longer be escalated here. Refresh to see the latest status.",
 } as const;
