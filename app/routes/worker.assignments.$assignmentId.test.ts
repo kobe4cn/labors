@@ -33,6 +33,9 @@ import {
   EvidenceRejectedError,
   type EvidenceRejectedCode,
 } from "../core/evidence-rejected";
+// 静态 import 的错误类与 resetModules 后路由模块各持一份实例：
+// Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
+import { RatingAlreadyExistsError } from "../core/ports";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
 import {
   controlChars,
@@ -169,6 +172,29 @@ async function seedAcceptedAssignment(marketplace: Marketplace) {
     note: { text: "All done.", lang: "en" },
   });
   return marketplace.accept("requester-1", grabbed.id);
+}
+
+/**
+ * 把一张已抢的单推进到 disputed（造数步骤照 app/auth/commands.test.ts
+ * 的 disputedWithAddress）：grab → checkIn → 完工凭证 → 打回 → Worker
+ * 提起 Dispute。返回 disputed 的 Assignment。地址（#577）与评分（#849）
+ * 两处 describe 共用。
+ */
+async function seedDisputedAssignment(marketplace: Marketplace) {
+  const open = await seedOpenJob(workerRouteState.repo!);
+  const grabbed = await marketplace.grab("worker-1", open.id);
+  await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [new Uint8Array([1])],
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [new Uint8Array([1]), new Uint8Array([2])],
+    note: { text: "All done.", lang: "en" },
+  });
+  await marketplace.reject("requester-1", grabbed.id, {
+    reason: { text: "Not clean.", lang: "en" },
+    photos: [new Uint8Array([7, 7])],
+  });
+  return marketplace.raiseDispute("worker-1", grabbed.id);
 }
 
 describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
@@ -511,28 +537,6 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
     city: string | null;
     postcode: string | null;
   };
-
-  /**
-   * 把一张已抢的单推进到 disputed（造数步骤照 app/auth/commands.test.ts
-   * 的 disputedWithAddress）：grab → checkIn → 完工凭证 → 打回 → Worker
-   * 提起 Dispute。返回 disputed 的 Assignment。
-   */
-  async function seedDisputedAssignment(marketplace: Marketplace) {
-    const open = await seedOpenJob(workerRouteState.repo!);
-    const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
-    });
-    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
-      photos: [new Uint8Array([1]), new Uint8Array([2])],
-      note: { text: "All done.", lang: "en" },
-    });
-    await marketplace.reject("requester-1", grabbed.id, {
-      reason: { text: "Not clean.", lang: "en" },
-      photos: [new Uint8Array([7, 7])],
-    });
-    return marketplace.raiseDispute("worker-1", grabbed.id);
-  }
 
   it("grabbed：本单 Worker 拿到完整地址（街道、suburb、city、postcode），响应里没有 requester 电话", async () => {
     const { loader, commitLogin } = await loadAssignment();
@@ -2632,6 +2636,30 @@ describe("/worker/assignments/:assignmentId action：给 Requester 评分（#587
     expect(await requesterRatingSummary()).toEqual({ average: 4, count: 1 });
   });
 
+  it("并发撞唯一约束（saveRating 抛 RatingAlreadyExistsError）：409 且 intent 为 rate（#849）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await seedAcceptedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // Core 会把仓库的 RatingAlreadyExistsError 换成 alreadyRated 的
+    // RatingRejectedError，路由再映射 409：mock 仓库抛错，测整条链路
+    //（形状与 requester.jobs.$jobId.tsx 的 rate 409 一致）。
+    vi.spyOn(workerRouteState.repo!, "saveRating").mockRejectedValueOnce(
+      new RatingAlreadyExistsError(),
+    );
+
+    const result = (await action(
+      assignmentActionArgs(accepted.id, rateForm("4"), { Cookie: cookie }),
+    )) as unknown as {
+      data: { conflict: boolean; intent: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true, intent: "rate" });
+    expect(await requesterRatingSummary()).toEqual({ average: null, count: 0 });
+  });
+
   it("别的 Worker 提交（页面与 .data 请求）：合法分数与非法分数都 404，不写库", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2938,6 +2966,25 @@ describe("/worker/assignments/:assignmentId loader：被拒 Variation 与退出�
 });
 
 describe("/worker/assignments/:assignmentId loader：自己的评分（#589）", () => {
+  /**
+   * Dispute 结案造数（写法照「Dispute 经财务确认结案后」用例）：
+   * operator-1 由 seedWorkerRouteUsers 建、是 finance；只调
+   * submitMoneyVerdict 不调 confirmVerdict 即「只提交裁决」。
+   */
+  async function verdictDispute(
+    assignmentId: string,
+    opts: { confirm: boolean },
+  ) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", assignmentId, {
+      kind: "payWorker",
+    });
+    if (opts.confirm) {
+      await disputes.confirmVerdict("operator-1", assignmentId);
+    }
+  }
+
   it("accepted 未评分：myRating 为 null；经 action 提交 4 后为 4", async () => {
     const { loader, action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2960,8 +3007,61 @@ describe("/worker/assignments/:assignmentId loader：自己的评分（#589）",
     expect(after.myRating).toBe(4);
   });
 
+  it("Dispute 经财务确认结案后未评分：canRate 为 true、myRating 为 null（#849）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, { confirm: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.canRate).toBe(true);
+    expect(result.myRating).toBeNull();
+  });
+
+  it("Dispute 已结案已评分：myRating 返回真实分数（#849）", async () => {
+    const { loader, action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await verdictDispute(disputed.id, { confirm: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const submitted = await action(
+      assignmentActionArgs(disputed.id, rateForm("4"), { Cookie: cookie }),
+    );
+    expect((submitted as Response).status).toBe(302);
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.myRating).toBe(4);
+  });
+
+  it.each([
+    ["Dispute 未结案（只提起）", false],
+    ["只提交裁决、财务未确认", true],
+  ] as const)("%s：canRate 为 false、myRating 为 null（#849）", async (_label, submitOnly) => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    if (submitOnly) {
+      await verdictDispute(disputed.id, { confirm: false });
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { canRate: boolean; myRating: number | null };
+
+    expect(result.canRate).toBe(false);
+    expect(result.myRating).toBeNull();
+  });
+
   it.each(["grabbed", "checkedIn"] as const)(
-    "%s：myRating 为 null（只在 accepted 查分）",
+    "%s：myRating 为 null（不在可查分的状态查分）",
     async (seed) => {
       const { loader, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2973,13 +3073,14 @@ describe("/worker/assignments/:assignmentId loader：自己的评分（#589）",
 
       const result = (await loader(
         assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
-      )) as { myRating: number | null };
+      )) as { myRating: number | null; canRate: boolean };
 
       expect(result.myRating).toBeNull();
+      expect(result.canRate).toBe(false);
     },
   );
 
-  it("已评分的 accepted：返回数据里与评分有关的键只有 myRating，整个 JSON 不含 raterId / rateeId", async () => {
+  it("已评分的 accepted：返回数据里与评分有关的键只有 myRating 和 canRate，整个 JSON 不含 raterId / rateeId", async () => {
     const { loader, action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const accepted = await seedAcceptedAssignment(marketplace);
@@ -2992,10 +3093,11 @@ describe("/worker/assignments/:assignmentId loader：自己的评分（#589）",
       assignmentLoaderArgs(accepted.id, { Cookie: cookie }),
     )) as Record<string, unknown>;
 
-    // 评分相关的键只有 myRating（#588 验收：不下发 Rating 对象、
-    // raterId、rateeId）。
+    // 评分相关的键只有 myRating 和 canRate（#588 验收：不下发 Rating
+    // 对象、raterId、rateeId；#849 的 canRate 是布尔，不带 Dispute 细节）。
     expect(Object.keys(result).filter((key) => /rat/i.test(key))).toEqual([
       "myRating",
+      "canRate",
     ]);
     expect(JSON.stringify(result)).not.toContain("raterId");
     expect(JSON.stringify(result)).not.toContain("rateeId");
@@ -3052,6 +3154,9 @@ function renderPage(
       translatedNote?: string;
     } | null;
     myRating?: number | null;
+    /** #849 评分卡开关：accepted 由 loader 下发 true，disputed 只有
+     * Dispute 已结案才是 true；缺省 false（不可评状态不渲染评分卡）。 */
+    canRate?: boolean;
     pendingVariation?: { amount: string; note: string } | null;
     rejectedVariation?: boolean;
     withdrawCallOutFee?: string | null;
@@ -3098,6 +3203,7 @@ function renderPage(
             timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
             warrantyEndDate: null,
             myRating: hydration.myRating ?? null,
+            canRate: hydration.canRate ?? false,
             beforePhotos: hydration.beforePhotos ?? [],
             evidence: hydration.evidence ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
@@ -3429,6 +3535,7 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
       status: "accepted",
       lang: "zh-CN",
       myRating: null,
+      canRate: true,
     });
 
     expect(html).toContain("给发单方评分");
@@ -3455,13 +3562,14 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
     expect(html).not.toContain("提交评分");
   });
 
-  it.each(["grabbed", "checkedIn", "evidenceSubmitted"] as const)(
-    "%s：页面上没有评分表单",
+  it.each(["grabbed", "checkedIn", "evidenceSubmitted", "disputed"] as const)(
+    "%s：页面上既没有评分表单，也没有「已评分」",
     async (status) => {
       const html = await renderRatingPage({ status, lang: "zh-CN" });
 
       expect(html).not.toContain("给发单方评分");
       expect(html).not.toContain('name="score"');
+      expect(html).not.toContain("已评分");
     },
   );
 
@@ -3470,6 +3578,7 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
       status: "accepted",
       lang: "zh-CN",
       myRating: null,
+      canRate: true,
       actionData: { fieldErrors: { score: "invalid" } },
     });
 
@@ -3477,6 +3586,27 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
     expect(html).toContain(message);
     expect(html).toContain("text-destructive");
     expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
+  });
+
+  it("字段错误 score=invalid：错误段落带 id，选项 aria-invalid 且 aria-describedby 指向它（#849）", async () => {
+    const html = await renderRatingPage({
+      status: "accepted",
+      lang: "zh-CN",
+      myRating: null,
+      canRate: true,
+      actionData: { fieldErrors: { score: "invalid" } },
+    });
+
+    // 错误段落带固定 id、落在评分卡片内（卡片标题之后），五个选项全部
+    // aria-invalid 并关联到该段落。
+    expect(html).toContain('<p id="rating-score-error"');
+    expect(html.indexOf("给发单方评分")).toBeLessThan(
+      html.indexOf('<p id="rating-score-error"'),
+    );
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(5);
+    expect(html.match(/aria-describedby="rating-score-error"/g)).toHaveLength(
+      5,
+    );
   });
 });
 
