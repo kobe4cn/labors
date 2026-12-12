@@ -79,7 +79,10 @@ export class InMemoryLedgerStore implements LedgerRepository {
   }
 
   async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
-    // 同一分录重复落记录幂等：Map 按 key 覆盖，不会重复
-    this.gatewayRefunds.set(record.ledgerEntryId, record);
+    // 同一分录重复落记录幂等：保留第一次的记录，与 PG 的
+    // ON CONFLICT DO NOTHING 一致
+    if (!this.gatewayRefunds.has(record.ledgerEntryId)) {
+      this.gatewayRefunds.set(record.ledgerEntryId, record);
+    }
   }
 }

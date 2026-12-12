@@ -230,3 +230,68 @@ describe("refundDispatchRule（advanceToNow 注入 dueRules）", () => {
     expect(error).not.toHaveBeenCalled();
   });
 });
+
+describe("refundDispatchRule 纳入范围与超额（#971 验收补测）", () => {
+  it("同一 Job 既有付给 Worker 的分录（SECURED → PAYABLE）又有退给 Requester 的分录：只退后者", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const { job, intentId } = await publishPaid(marketplace, payments, "r1");
+    // Call-out 结算形状：一部分付给 Worker，其余退回 Requester
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: `SECURED:${job.id}`,
+      to: "PAYABLE:w1",
+      amount: 4_000,
+      jobId: job.id,
+      memo: "Call-out Fee",
+    });
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 6_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(payments.refunds).toHaveLength(1);
+    expect(payments.refunds[0]).toMatchObject({
+      paymentIntentId: intentId,
+      amount: 6_000,
+    });
+    expect((await repo.listGatewayRefundEntryIds()).size).toBe(1);
+  });
+
+  it("退款金额超过 PaymentIntent 已收金额：该条失败记日志、不落记录，其余分录照常派发；规则不自行封顶", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await publishPaid(marketplace, payments, "r1");
+    const second = await publishPaid(marketplace, payments, "r2");
+    // 已收 10530，退 12000 会被网关拒绝（加价部分不在 PaymentIntent 上）
+    const over = await repo.appendLedgerEntry({
+      at: NOW,
+      from: `SECURED:${first.job.id}`,
+      to: "REQUESTER:r1",
+      amount: 12_000,
+      jobId: first.job.id,
+      memo: "Refund Secured Amount",
+    });
+    await marketplace.cancelJob("r2", second.job.id);
+
+    clock.advance(3_600_000);
+    await marketplace.advanceToNow();
+
+    expect(
+      payments.refunds.filter((r) => r.paymentIntentId === first.intentId),
+    ).toEqual([]);
+    expect(
+      payments.refunds
+        .filter((r) => r.paymentIntentId === second.intentId)
+        .reduce((sum, r) => sum + r.amount, 0),
+    ).toBe(10_530);
+    expect((await repo.listGatewayRefundEntryIds()).has(over.id)).toBe(false);
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+});
