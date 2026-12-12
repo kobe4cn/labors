@@ -453,7 +453,7 @@ function otpChallengeFromRow(row: OtpChallengeRow): OtpChallenge {
 
 /** worker_profiles 行到 WorkerProfile：两个 jsonb 数组复制成新数组返回。 */
 function workerProfileFromRow(row: WorkerProfileRow): WorkerProfile {
-  return {
+  const profile: WorkerProfile = {
     userId: row.userId,
     homeSuburb: row.homeSuburb,
     homeCity: row.homeCity,
@@ -461,6 +461,11 @@ function workerProfileFromRow(row: WorkerProfileRow): WorkerProfile {
     categoryIds: [...row.categoryIds],
     equipment: [...row.equipment],
   };
+  // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
+  if (row.quietStart !== null) profile.quietStart = row.quietStart;
+  if (row.quietEnd !== null) profile.quietEnd = row.quietEnd;
+  if (row.dailySmsLimit !== null) profile.dailySmsLimit = row.dailySmsLimit;
+  return profile;
 }
 
 /** WorkerProfile 到 worker_profiles 行（workerProfileFromRow 的反向）。 */
@@ -472,6 +477,10 @@ function workerProfileValues(profile: WorkerProfile) {
     radiusKm: profile.radiusKm,
     categoryIds: profile.categoryIds,
     equipment: profile.equipment,
+    // 一律 ?? null：saveWorkerProfile 是整行覆盖，缺键要能清掉旧值。
+    quietStart: profile.quietStart ?? null,
+    quietEnd: profile.quietEnd ?? null,
+    dailySmsLimit: profile.dailySmsLimit ?? null,
     updatedAt: new Date(),
   };
 }
