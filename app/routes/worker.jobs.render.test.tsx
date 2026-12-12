@@ -1,6 +1,7 @@
 // Worker 可抢列表的渲染测试（#235）：卡片显示标题、到手金额、区 / 城市
-// 与时间窗口，整张卡链接到详情页；卡片上不放抢单按钮（票面：抢单只在
-// 详情页底部操作栏）。写法照 app/routes/requester.jobs.render.test.tsx
+// 与时间窗口，第三行 Requester 评分（#490：平均分一位小数 + 条数，无
+// 评分「暂无评分」），整张卡链接到详情页；卡片上不放抢单按钮（票面：
+// 抢单只在详情页底部操作栏）。写法照 app/routes/requester.jobs.render.test.tsx
 //（createRoutesStub + 两层 hydrationData + renderToStaticMarkup 查串），
 // 布局与页面两层一起挂进 stub，顺带验证外壳的导航接线。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -12,6 +13,7 @@ import WorkerJobsPage from "./worker.jobs";
 import type { Lang } from "../i18n";
 
 // 与 worker.jobs.tsx loader 下发的行结构一致（timeWindow 已格式化）。
+// 第一行有评分、第二行无评分（#490 的两种展示都覆盖）。
 const ROWS: Array<{
   id: string;
   title: string;
@@ -20,6 +22,7 @@ const ROWS: Array<{
   timeWindowText: string;
   addressSuburb: string | null;
   addressCity: string | null;
+  requesterRating: { average: number | null; count: number };
 }> = [
   {
     id: "job-1",
@@ -29,6 +32,17 @@ const ROWS: Array<{
     timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
     addressSuburb: "Mount Eden",
     addressCity: "Auckland",
+    requesterRating: { average: 4, count: 1 },
+  },
+  {
+    id: "job-2",
+    title: "House cleaning",
+    status: "open",
+    priceCents: 9000,
+    timeWindowText: "13 Jan 2027, 9:00 am – 11:00 am",
+    addressSuburb: "Mount Eden",
+    addressCity: "Auckland",
+    requesterRating: { average: null, count: 0 },
   },
 ];
 
@@ -75,6 +89,18 @@ describe("/worker/jobs 渲染（en）", () => {
     expect(html).toContain('href="/worker/jobs/job-1"');
   });
 
+  it("卡片第三行显示 Requester 评分：有评分显示一位小数平均分与条数，无评分显示 No ratings yet（#490）", () => {
+    const html = renderJobs(ROWS);
+
+    // 有评分（average 4、count 1）：「4.0 (1 rating(s))」——平均分一位
+    // 小数（formatRating），数字与单位分开渲染，括号是 common.punct。
+    expect(html).toContain("Requester rating");
+    expect(html).toContain("4.0 (1 rating(s))");
+    // 无评分：整句 No ratings yet（不发 0.0 或 NaN）。
+    expect(html).toContain("No ratings yet");
+    expect(html).not.toContain("NaN");
+  });
+
   it("卡片上不放抢单按钮（抢单只在详情页）", () => {
     const html = renderJobs(ROWS);
 
@@ -97,6 +123,15 @@ describe("/worker/jobs 渲染（zh-CN）", () => {
     // 用结构判别：没有 form / button 就没有抢单入口。
     expect(html).not.toContain("<form");
     expect(html).not.toContain("<button");
+  });
+
+  it("评分行中文文案：发单方评分 + 平均分与条数，无评分暂无评分（#490）", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(html).toContain("发单方评分");
+    // 平均分一位小数在 zh-CN 同样是 4.0，括号用全角（common.punct）。
+    expect(html).toContain("4.0（1 条评分）");
+    expect(html).toContain("暂无评分");
   });
 });
 

@@ -573,6 +573,9 @@ test.describe.serial("主链路", () => {
     await expect(card).toBeVisible();
     await expect(card).toContainText("E2E main flow job");
     await expect(card).toContainText("NZ$120.00");
+    // Requester 评分（#490，票面 Browser check）：夹具没有评分，卡片
+    // 第三行显示「暂无评分」；有评分的展示走路由与渲染测试。
+    await expect(card).toContainText("No ratings yet");
     // 卡片是整卡链接，不带抢单按钮（抢单只在详情页底部操作栏）。
     await expect(card.getByRole("button")).toHaveCount(0);
   });

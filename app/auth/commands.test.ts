@@ -384,6 +384,13 @@ const FORBIDDEN_CELLS: Array<{
     roles: ["requester", "operator"],
     call: (c) => c.getJobRequesterRating("job-1"),
   },
+  {
+    // 空列表照常 resolve（不抛错）：403 只能来自角色检查，
+    // 拿掉 denyIfNot 这条才会变红。
+    command: "listOpenJobsWithRequesterRating",
+    roles: ["requester", "operator"],
+    call: (c) => c.listOpenJobsWithRequesterRating(),
+  },
 ];
 
 describe("命令门面的角色收口", () => {
@@ -774,6 +781,109 @@ describe("命令门面的角色收口", () => {
       worker.getJobRequesterRating("job-does-not-exist"),
     ).resolves.toBeUndefined();
     // 不可见与不存在都不进评分查询，不泄露 Job 存不存在。
+    expect(summary).not.toHaveBeenCalled();
+  });
+
+  // #490：可抢列表卡片显示 Requester 评分。命令返回可见 Job + 每张单
+  // Requester 的聚合（键只有 average / count，同 getJobRequesterRating）；
+  // 同一 Requester 名下多张单只查一次评分（loader 不逐卡重复查）。
+  it("listOpenJobsWithRequesterRating：可见 Job 带 Requester 的 { average, count }，键只有这两个；无评分 { average: null, count: 0 }；同一 Requester 只查一次（#490）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    const summary = vi.spyOn(repo, "ratingSummaryFor");
+
+    // 无评分：{ average: null, count: 0 }，键只有 average / count。
+    const empty = await worker.listOpenJobsWithRequesterRating();
+    expect(empty).toHaveLength(1);
+    expect(empty[0].job.id).toBe(job.id);
+    expect(Object.keys(empty[0].requesterRating).sort()).toEqual([
+      "average",
+      "count",
+    ]);
+    expect(empty[0].requesterRating).toEqual({ average: null, count: 0 });
+
+    // 两条评分（不同 Assignment）：平均 4.5、count 2。
+    await repo.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 4,
+      createdAt: NOW,
+    });
+    await repo.saveRating({
+      assignmentId: "a-2",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 5,
+      createdAt: NOW,
+    });
+    const rated = await worker.listOpenJobsWithRequesterRating();
+    expect(rated[0].requesterRating).toEqual({ average: 4.5, count: 2 });
+
+    // 同一 Requester 名下再发一张（时间窗错开）：两张卡都有评分，
+    // ratingSummaryFor 对 requester-1 只查一次（去重在每次命令调用内，
+    // 前两次调用的计数先清掉）。
+    await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+      timeWindow: {
+        start: new Date("2026-12-10T08:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+    summary.mockClear();
+    const two = await worker.listOpenJobsWithRequesterRating();
+    expect(two).toHaveLength(2);
+    expect(two.map((row) => row.requesterRating)).toEqual([
+      { average: 4.5, count: 2 },
+      { average: 4.5, count: 2 },
+    ]);
+    expect(summary).toHaveBeenCalledTimes(1);
+    expect(summary).toHaveBeenCalledWith("requester-1");
+  });
+
+  it("listOpenJobsWithRequesterRating：Organization 名下的 Job 返回该 Organization 的聚合评分（#490）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    // requesterId 直接给 orgId（ADR 0007：Organization 名下的 Job
+    // requesterId 就是 orgId），评分也记在 orgId 名下。
+    await marketplace.publishJob({
+      requesterId: "org-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await repo.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "org-1",
+      score: 4,
+      createdAt: NOW,
+    });
+    await expect(worker.listOpenJobsWithRequesterRating()).resolves.toEqual([
+      {
+        job: expect.objectContaining({ requesterId: "org-1" }),
+        requesterRating: { average: 4, count: 1 },
+      },
+    ]);
+  });
+
+  it("listOpenJobsWithRequesterRating：不可见 Job 不出现在结果里，也不查评分（#490）", async () => {
+    const { repo, marketplace } = setup();
+    // 没存 Worker 资料：对所有 Job 不可见（#387）。
+    const worker = commandsFor(USERS.worker, marketplace);
+    await openJob(marketplace, true);
+    const summary = vi.spyOn(repo, "ratingSummaryFor");
+
+    await expect(
+      worker.listOpenJobsWithRequesterRating(),
+    ).resolves.toEqual([]);
     expect(summary).not.toHaveBeenCalled();
   });
 
