@@ -793,6 +793,41 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // 按 Grab 前算法算出来的金额是错的，暂不显示。
     expect(data.refund).toBeNull();
   });
+
+  it("Abandonment 回 open 后再取消：按 Grab 前处理，refund 照常下发（已放弃的 Assignment 不算，#782）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // Abandonment 命令在后续子票：直接用存储方法模拟「开始前放弃、Job 回 open」
+    // （#629 的存储基础），Assignment 置 withdrawn 并带 abandonedAt。
+    const repo = workerRouteState.repo!;
+    const abandoned = await repo.transitionAssignmentAndJobWithEntries(
+      { ...grabbed, status: "withdrawn", abandonedAt: new Date() },
+      {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      },
+      "open",
+      [],
+    );
+    expect(abandoned).toBeDefined();
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      refund: { jobPriceCents: number; serviceFeeCents: number } | null;
+    };
+
+    expect(data.status).toBe("cancelled");
+    expect(data.refund).not.toBeNull();
+    expect(data.refund?.jobPriceCents).toBe(12000);
+  });
 });
 
 describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () => {
