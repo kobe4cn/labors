@@ -192,9 +192,12 @@ export interface AssignmentCommands {
     raterSide: RatingSide,
   ): Promise<Rating | undefined>;
   /**
-   * 该 Job 的 Assignment（#164）：assignments.job_id 唯一，最多一条，
-   * 没有则 undefined。给查询门面裁剪地址用，Repository 端口上没有
-   * 按 jobId 取的方法，不为此加。
+   * 该 Job 的在用 Assignment（#164）：一个 Job 可有一条被放弃的旧记录
+   *（#629 Abandonment 写 abandonedAt）加一条重新 Grab 的在用记录，跳过
+   * abandonedAt 有值的，只取在用的那条，没有则 undefined。给查询门面裁
+   * 剪地址用，Repository 端口上没有按 jobId 取的方法，不为此加。必须按
+   * abandonedAt 筛、不能按 status：#402 免责退出和 #19 Grab 后取消也是
+   * withdrawn、不写 abandonedAt，那条仍是本 Job 的当前记录。
    */
   getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
   /**
@@ -561,7 +564,11 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     },
 
     async getAssignmentForJob(jobId) {
-      return (await repo.listAssignments()).find((a) => a.jobId === jobId);
+      // 只取在用的那条（接口注释）：abandonedAt 有值的是被放弃的旧
+      // 记录，重新 Grab 后另有新的一条在用。
+      return (await repo.listAssignments()).find(
+        (a) => a.jobId === jobId && a.abandonedAt === undefined,
+      );
     },
   };
 }
