@@ -1,6 +1,6 @@
-// createAddressFinderLookup 的适配器契约（#828）：Key / Secret 走查询参数
-// （上游只有这一种认证方式），所以 URL 里必然带凭据——任何报错不能带
-// URL，返回值和 JSON.stringify / inspect 的结果里不能出现 Key / Secret。
+// createAddressFinderLookup 的适配器契约（#828）：Key 走查询参数、
+// Secret 走 Authorization 请求头（上游文档的 API key + secret 方式，
+// #938 验收），URL 里仍带 Key——任何报错不能带 URL，返回值和 JSON.stringify / inspect 的结果里不能出现 Key / Secret。
 // 超时、非 2xx、返回 JSON 结构不对一律 { ok: false }，不抛错。沙箱连不
 // 到 AddressFinder，fetch 全部注入假实现（写法同
 // app/translate/google-translator.test.ts，只是断言的是 { ok: false }）。
@@ -38,7 +38,7 @@ afterEach(() => {
 });
 
 describe("createAddressFinderLookup · suggest", () => {
-  it("正常路径：GET autocomplete，q / format / key / secret 在查询参数里，completions 映射成 { id, label }", async () => {
+  it("正常路径：GET autocomplete，q / format / key 在查询参数里、secret 在 Authorization 头，completions 映射成 { id, label }", async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init: RequestInit) =>
         completionsResponse(
@@ -65,9 +65,11 @@ describe("createAddressFinderLookup · suggest", () => {
     );
     expect(parsed.searchParams.get("q")).toBe("1 bays");
     expect(parsed.searchParams.get("format")).toBe("json");
-    // 认证走查询参数（上游只有这一种方式），Key / Secret 必须在这里。
+    // Key 在查询参数里；Secret 只在 Authorization 头，不进 URL。
     expect(parsed.searchParams.get("key")).toBe(KEY);
-    expect(parsed.searchParams.get("secret")).toBe(SECRET);
+    expect(parsed.searchParams.has("secret")).toBe(false);
+    expect(url).not.toContain(SECRET);
+    expect(new Headers(init.headers).get("Authorization")).toBe(SECRET);
     expect(init.method).toBeUndefined();
     expect(init.signal).toBeInstanceOf(AbortSignal);
     expect(init.signal?.aborted).toBe(false);
@@ -159,7 +161,7 @@ describe("createAddressFinderLookup · suggest", () => {
 });
 
 describe("createAddressFinderLookup · details", () => {
-  it("正常路径：GET metadata，pxid / format / key / secret 在查询参数里；street 取 a 剥掉末尾城市段 / suburb 段后的部分，suburb / city / postcode 取对应字段", async () => {
+  it("正常路径：GET metadata，pxid / format / key 在查询参数里、secret 在 Authorization 头；street 取 a 剥掉末尾城市段 / suburb 段后的部分，suburb / city / postcode 取对应字段", async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init: RequestInit) =>
         metadataResponse({
@@ -183,14 +185,16 @@ describe("createAddressFinderLookup · details", () => {
         postcode: "0620",
       },
     });
-    const [url] = fetchMock.mock.calls[0];
+    const [url, init] = fetchMock.mock.calls[0];
     const parsed = new URL(url);
     expect(parsed.origin + parsed.pathname).toBe(
       "https://api.addressfinder.nz/api/nz/address/metadata",
     );
     expect(parsed.searchParams.get("pxid")).toBe("pxid-1");
     expect(parsed.searchParams.get("key")).toBe(KEY);
-    expect(parsed.searchParams.get("secret")).toBe(SECRET);
+    expect(parsed.searchParams.has("secret")).toBe(false);
+    expect(url).not.toContain(SECRET);
+    expect(new Headers(init.headers).get("Authorization")).toBe(SECRET);
     expect(JSON.stringify(result)).not.toContain(KEY);
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });
@@ -315,5 +319,51 @@ describe("createAddressFinderLookup · 凭据不泄露", () => {
     expect(inspect(lookup, { showHidden: true, depth: 5 })).not.toContain(SECRET);
     expect(JSON.stringify(lookup)).not.toContain(KEY);
     expect(JSON.stringify(lookup)).not.toContain(SECRET);
+  });
+});
+
+describe("createAddressFinderLookup · 查询编码与日志（#938 验收补测）", () => {
+  it("query 含 & # % + = 等字符：q 原样编码进一个参数，不会拆出或覆盖 key / format", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      completionsResponse(),
+    );
+    const lookup = createLookup(fetchMock);
+    const query = "1 a&key=evil&format=xml#frag 50% + b";
+
+    await lookup.suggest(query);
+
+    const [url] = fetchMock.mock.calls[0];
+    const parsed = new URL(url);
+    expect(parsed.hash).toBe("");
+    expect(parsed.searchParams.get("q")).toBe(query);
+    expect(parsed.searchParams.getAll("key")).toEqual([KEY]);
+    expect(parsed.searchParams.getAll("format")).toEqual(["json"]);
+  });
+
+  it("成功和各种失败路径都不写 console：地址原文、Key、Secret 不进日志", async () => {
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (method) => vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+    try {
+      const query = "1 Bayswater Lane private-address-marker";
+      const responses: Array<() => Promise<Response>> = [
+        async () => completionsResponse({ a: "1 Bayswater Lane", pxid: "p" }),
+        async () => new Response("upstream echo", { status: 500 }),
+        async () => new Response("not json", { status: 200 }),
+        async () => {
+          throw new Error(`fetch failed ?key=${KEY} ${SECRET} ${query}`);
+        },
+      ];
+      for (const respond of responses) {
+        const lookup = createLookup(vi.fn(respond));
+        await lookup.suggest(query);
+        await lookup.details("pxid-1");
+      }
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 });

@@ -170,10 +170,11 @@ describe("getServerAddressLookup", () => {
 
     await getServerAddressLookup().suggest("1 bays");
 
-    const [url] = fetchMock.mock.calls[0];
+    const [url, init] = fetchMock.mock.calls[0];
     const parsed = new URL(url);
     expect(parsed.searchParams.get("key")).toBe("fake-key");
-    expect(parsed.searchParams.get("secret")).toBe("fake-secret");
+    // Secret 走 Authorization 头（#938 验收）。
+    expect(new Headers(init.headers).get("Authorization")).toBe("fake-secret");
   });
 
   it("同一进程内是单例，close 后再取是新实例", () => {

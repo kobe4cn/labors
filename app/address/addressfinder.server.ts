@@ -7,10 +7,12 @@ import type {
 /**
  * AddressFinder NZ 的 Address API 生产适配器（#828，ADR 0011）。
  *
- * - 认证只有查询参数一种方式（key / secret 跟着 URL 走），因此任何
- *   报错都不能带 URL：适配器不抛错，上游超时（AbortError /
- *   TimeoutError）、网络错误、非 2xx、返回 JSON 结构不对一律
- *   { ok: false }，发布页退回手动输入（#441 人的决定）。
+ * - 认证照上游文档的 API key + secret 方式：key 放查询参数，secret
+ *   放 Authorization 请求头（值就是 secret 本身，不加前缀）。secret
+ *   不进 URL，代理 / 网关的访问日志记不到它（#938 验收）。key 仍在
+ *   URL 里，所以任何报错都不能带 URL：适配器不抛错，上游超时
+ *   （AbortError / TimeoutError）、网络错误、非 2xx、返回 JSON 结构
+ *   不对一律 { ok: false }，发布页退回手动输入（#441 人的决定）。
  * - Key / Secret 放在工厂函数的闭包里：实例没有对应属性，
  *   util.inspect、JSON.stringify 和测试断言的 diff 都打印不出值。
  * - 地址是隐私数据（PROJECT.md 红线）：不打日志，query 和返回内容
@@ -56,21 +58,21 @@ export function createAddressFinderLookup(
       ...params,
       format: "json",
       key,
-      secret,
     });
     try {
       const response = await fetchImpl(`${endpoint}?${search}`, {
+        headers: { Authorization: secret },
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) {
-        // 错误体可能回显请求内容（含查询参数里的凭据），不读它。
+        // 错误体可能回显请求内容（含查询参数里的 key），不读它。
         await response.body?.cancel();
         return undefined;
       }
       return await response.json();
     } catch {
       // 超时（AbortError / TimeoutError）和网络错误的 message 可能带
-      // 整个 URL（Key / Secret 在查询参数里），原错误不带出。
+      // 整个 URL（Key 在查询参数里），原错误不带出。
       return undefined;
     }
   }

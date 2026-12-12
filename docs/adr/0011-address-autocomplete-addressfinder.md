@@ -4,7 +4,7 @@ Requester 发布 Job 时输入地址，服务端按输入联想候选、选中�
 
 - **隐私**：Requester 输入的地址（query）会发给 AddressFinder——补全必须把正在输入的内容发给上游才能联想，人选型时接受了这一点。平台不存查询内容、不打日志（地址是隐私数据，PROJECT.md 红线），也不在进程内缓存候选（多实例部署）。
 - **与 Service Area 的关系：ADR 0009 不变。** 距离判定仍用内置的 LINZ suburb 中心点表，不用 AddressFinder 的坐标。AddressFinder 返回的 suburb / city 经 `resolveSuburb`（`app/core/nz-suburbs.ts`）映射成 LINZ 表里的规范名；映射不上时退回手动输入（#441 的 sandcastle:decided 评论，选项 A），查不到只提示、不拦发布（#382）。接线在 #829（资源路由）与 #830（发布页）。
-- **失败处理**：适配器不抛错——超时（默认 3000 ms）、非 2xx、返回 JSON 结构不对一律 `{ ok: false }`，发布页停用补全、退回手动输入。Key / Secret 走查询参数（上游只有这一种认证方式），因此任何报错不带 URL，凭据不进日志、返回值和 JSON 序列化结果。
+- **失败处理**：适配器不抛错——超时（默认 3000 ms）、非 2xx、返回 JSON 结构不对一律 `{ ok: false }`，发布页停用补全、退回手动输入。认证用上游文档的 API key + secret 方式：Key 放查询参数，Secret 放 `Authorization` 请求头（不进 URL，代理和网关的访问日志记不到）。URL 里仍有 Key，因此任何报错不带 URL，凭据不进日志、返回值和 JSON 序列化结果。
 - **配置**：`ADDRESSFINDER_KEY` / `ADDRESSFINDER_SECRET` 要么全配、要么全不配。全不配时功能关闭，开发和生产都照常发布——这是 PROJECT.md「安全与部署约定」里「生产环境缺配置就失败」的例外（补全是可选的输入辅助，缺了不能挡发布，同 `GOOGLE_TRANSLATE_API_KEY` 的处理）；只配一个是配置错误，生产抛错（开发和测试同样抛，早暴露），报错只列变量名。
 
 ## 为什么
