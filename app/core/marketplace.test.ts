@@ -658,7 +658,7 @@ describe("publishJob", () => {
     });
 
     // PRESET_CATEGORIES 里 plumbing：费率 5% + $0.30、Call-out $80、
-    // 质保 90 天；priceGuide 占位为空不写键。
+    // 质保 90 天；priceGuide 占位为空不写键；预置接单所需 plumber（#717）。
     expect(job.category).toEqual({
       categoryId: "plumbing",
       callOutFee: 8_000,
@@ -666,6 +666,7 @@ describe("publishJob", () => {
       warrantyDays: 90,
       serviceFeeRate: { bps: 500, fixed: 30 },
       evidenceType: "before-after",
+      requiredCredential: "plumber",
     });
     // Service Fee = 10000 × 5% 四舍五入 + 30 = 530
     const entries = await marketplace.getLedger();
@@ -1067,6 +1068,78 @@ describe("publishJob 的 requiredCredentials（#499 拆 1/2）", () => {
   // 合法值的 9 元素数组也拒。
   it("长度 9 的数组（重复的合法值）：拒绝且无副作用", () =>
     expectRejectedWithoutSideEffects(Array(9).fill("electrician")));
+
+  // #717：Category 预置的接单所需 Credential 并进 job.requiredCredentials。
+  // 带默认输入发到持牌类预置（plumbing，费率 5% + $0.30、$80 Call-out）。
+  function licensedInput(requesterId: string): PublishJobInput {
+    return { ...publishInput(requesterId), categoryId: "plumbing" };
+  }
+
+  it("发到 plumbing：快照带 requiredCredential，Job 的 requiredCredentials 为 [\"plumber\"]", async () => {
+    const { marketplace } = await setup();
+
+    const job = await marketplace.publishJob(licensedInput("r1"));
+
+    expect(job.category?.requiredCredential).toBe("plumber");
+    expect(job.requiredCredentials).toEqual(["plumber"]);
+    expect(await marketplace.getJob(job.id)).toMatchObject({
+      requiredCredentials: ["plumber"],
+    });
+  });
+
+  it("Requester 另选 [\"police-vetting\"] 再发 plumbing：并集按 sortOrder 排为 [\"plumber\",\"police-vetting\"]", async () => {
+    const { marketplace } = await setup();
+
+    const job = await marketplace.publishJob(
+      withUntrustedCredentials(licensedInput("r1"), ["police-vetting"]),
+    );
+
+    expect(job.requiredCredentials).toEqual(["plumber", "police-vetting"]);
+  });
+
+  it("Requester 另选 [\"plumber\"] 再发 plumbing：去重，结果仍为 [\"plumber\"]", async () => {
+    const { marketplace } = await setup();
+
+    const job = await marketplace.publishJob(
+      withUntrustedCredentials(licensedInput("r1"), ["plumber"]),
+    );
+
+    expect(job.requiredCredentials).toEqual(["plumber"]);
+  });
+
+  it("plumber 类型已停用再发 plumbing：不拒绝发布，照样并进去", async () => {
+    const { repo, marketplace } = await setup();
+    const preset = PRESET_CREDENTIAL_TYPES.find(
+      (type) => type.id === "plumber",
+    );
+    assert(preset !== undefined);
+    await repo.saveCredentialType({ ...preset, active: false });
+
+    const job = await marketplace.publishJob(licensedInput("r1"));
+
+    expect(job.requiredCredentials).toEqual(["plumber"]);
+  });
+
+  it("Category 引用类型表里没有的 id：不丢弃，排在已知类型之后", async () => {
+    const { repo, marketplace } = await setup();
+    const plumbing = await repo.getCategory("plumbing");
+    assert(plumbing !== undefined);
+    await repo.saveCategory({ ...plumbing, requiredCredential: "legacy-licence" });
+
+    const job = await marketplace.publishJob(
+      withUntrustedCredentials(licensedInput("r1"), ["police-vetting"]),
+    );
+
+    expect(job.requiredCredentials).toEqual(["police-vetting", "legacy-licence"]);
+  });
+
+  it("发到没设 requiredCredential 的 Category（general-repair）：Job 上没有 requiredCredentials 键", async () => {
+    const { marketplace } = await setup();
+
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    expect("requiredCredentials" in job).toBe(false);
+  });
 });
 
 function assert(condition: boolean): asserts condition {
@@ -1603,6 +1676,49 @@ describe("listOpenJobs / grab", () => {
     expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
   });
 
+  // #717：发到持牌类预置（plumbing）的真实发布：Category 的
+  // requiredCredential 并进 Job，Grab 门槛（#624）自动生效。
+  async function publishPlumbingJob(marketplace: Marketplace) {
+    return marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+  }
+
+  it("发到 plumbing：没有 plumber 的 Worker Grab 被拒，missing 为 [\"plumber\"]（#717）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const job = await publishPlumbingJob(marketplace);
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("credentialMissing");
+      expect(rejection.missing).toEqual(["plumber"]);
+    }
+    // 拒绝不留副作用：Job 仍 open，没有 Assignment，也不发通知
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.workerId === "w1"),
+    ).toHaveLength(0);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("发到 plumbing：持有有效 plumber 的 Worker 能 Grab（#717）", async () => {
+    const { marketplace, repo } = await setup();
+    await grantPlumberCredential(repo);
+    const job = await publishPlumbingJob(marketplace);
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
   it.each([
     ["缺键（旧 Job）", undefined],
     ["空数组", []],
@@ -2096,6 +2212,8 @@ describe("cancelJob：Grab 后取消（#19）", () => {
   /** 发布（plumbing：费率 5% + $0.30、Call-out Fee 8_000）→ Grab。 */
   async function grabbedPlumbingAssignment() {
     const ctx = await setup();
+    // plumbing 预置要求 plumber（#717）：给 w1 造一张有效的再 Grab。
+    await grantPlumberCredential(ctx.repo);
     const job = await ctx.marketplace.publishJob({
       ...publishInput("r1"),
       categoryId: "plumbing",
@@ -2140,6 +2258,8 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     );
     expect(moved).toBeDefined();
     clock.advance(60_000);
+    // Job 回到 open 后由 w2 重新 Grab：同样要先过 plumber 门槛（#717）。
+    await grantPlumberCredential(repo, "w2");
     const current = await marketplace.grab("w2", job.id);
 
     clock.advance(60_000);
@@ -2885,6 +3005,30 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
     expect(payments.charges).toHaveLength(0);
   });
 });
+
+/**
+ * 给指定 Worker 造一张有效的 plumber Credential：发到 plumbing 预置的
+ * 用例要 Grab 时过 #717 的接单门槛（只读快照 / 费率的用例不 Grab、
+ * 不用造）。
+ */
+async function grantPlumberCredential(
+  repo: InMemoryRepository,
+  workerId = "w1",
+  now = NOW,
+) {
+  await repo.createWorkerCredential({
+    id: `wc-plumber-for-grab-${workerId}`,
+    workerId,
+    typeId: "plumber",
+    licenceNumber: "PL-GRAB",
+    photoRef: "photo-plumber-grab",
+    status: "verified",
+    expiresAt: new Date(now.getTime() + 90 * 24 * 3600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: now,
+    submittedAt: now,
+  });
+}
 
 /** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 async function grabbedAssignment(options?: SetupOptions) {
@@ -4302,6 +4446,9 @@ describe("Variation 提出（#18）", () => {
      */
     async function pendingVariationOn(categoryId: string, options?: SetupOptions) {
       const ctx = await setup(options);
+      // plumbing 预置要求 plumber（#717）：Grab 前给 w1 造一张有效的
+      //（ZERO_FEE 用例多这张 Credential 不影响门槛）。
+      await grantPlumberCredential(ctx.repo);
       const job = await ctx.marketplace.publishJob({
         ...publishInput("r1"),
         categoryId,
@@ -4991,6 +5138,9 @@ describe("Variation 提出（#18）", () => {
         variationAmount: number = variationInput().amount,
       ) {
         const ctx = await setup();
+        // overrides 常带 categoryId: "plumbing"（非零费率 / Call-out 用例）：
+        // Grab 前给 w1 造一张有效的 plumber（#717），其余 Category 不受影响。
+        await grantPlumberCredential(ctx.repo);
         const job = await ctx.marketplace.publishJob({
           ...publishInput("r1"),
           ...overrides,
@@ -7176,7 +7326,9 @@ describe("advanceToNow / runPayout", () => {
   });
 
   it("完整路径（发布 → Grab → Check-in → Completion Evidence → Acceptance → Payout）后账本收支平衡", async () => {
-    const { marketplace } = await setup();
+    const { marketplace, repo } = await setup();
+    // plumbing 预置要求 plumber（#717）：Grab 前给 w1 造一张有效的。
+    await grantPlumberCredential(repo);
     // plumbing 预置费率（5% + $0.30）：Service Fee = 500 + 30 = 530，
     // 让 FEE 账户有非零余额可对账。
     const job = await acceptedJob(marketplace, "r1", "w1", {

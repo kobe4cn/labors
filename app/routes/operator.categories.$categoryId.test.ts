@@ -287,6 +287,8 @@ describe("/operator/categories/:categoryId action：合法保存", () => {
         warrantyDays: 30,
         serviceFeeRate: { bps: 525, fixed: 50 },
         evidenceType: "before-after",
+        // 预置的接单门槛（#717）：编辑表单不碰这个字段，保存后保留。
+        requiredCredential: "plumber",
       });
     },
   );

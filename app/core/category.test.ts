@@ -141,7 +141,7 @@ describe("PRESET_CATEGORIES", () => {
     }
   });
 
-  it("没有 Retention 比例（ADR 0004）：字段只有 Category 的九个键", () => {
+  it("没有 Retention 比例（ADR 0004）：字段只有 Category 的十个键", () => {
     const allowedKeys = new Set([
       "id",
       "sortOrder",
@@ -152,10 +152,28 @@ describe("PRESET_CATEGORIES", () => {
       "serviceFeeRate",
       "evidenceType",
       "active",
+      "requiredCredential",
     ]);
     for (const preset of PRESET_CATEGORIES) {
       for (const key of Object.keys(preset)) {
         expect(allowedKeys.has(key), `${preset.id} 多了字段 ${key}`).toBe(true);
+      }
+    }
+  });
+
+  it("四个持牌类预置接单所需 Credential（#717），其余预置没有这个键", () => {
+    const expected: Record<string, string> = {
+      locksmith: "police-vetting",
+      plumbing: "plumber",
+      electrical: "electrician",
+      gasfitting: "gasfitter",
+    };
+    for (const preset of PRESET_CATEGORIES) {
+      const credential = expected[preset.id];
+      if (credential !== undefined) {
+        expect(preset.requiredCredential, preset.id).toBe(credential);
+      } else {
+        expect(preset, preset.id).not.toHaveProperty("requiredCredential");
       }
     }
   });
@@ -189,6 +207,16 @@ describe("snapshotOf", () => {
   it("没有 Price Guide 的 Category 快照里也没有该键", () => {
     const { priceGuide: _ignored, ...withoutGuide } = category;
     expect(snapshotOf(withoutGuide)).not.toHaveProperty("priceGuide");
+  });
+
+  it("带 requiredCredential 时快照带上这个键（#717）", () => {
+    expect(snapshotOf({ ...category, requiredCredential: "plumber" })).toMatchObject(
+      { requiredCredential: "plumber" },
+    );
+  });
+
+  it("不带 requiredCredential 时快照里没有该键（#717）", () => {
+    expect(snapshotOf(category)).not.toHaveProperty("requiredCredential");
   });
 
   it("返回深拷贝：改快照不影响原 Category", () => {

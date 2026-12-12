@@ -47,6 +47,11 @@ export function snapshotOf(category: Category): CategorySnapshot {
   if (category.priceGuide !== undefined) {
     snapshot.priceGuide = { ...category.priceGuide };
   }
+  // 接单所需 Credential（#183 / #717）：只在 Category 设了时写键，
+  // 没设的快照不带（与 priceGuide 同款写法）。
+  if (category.requiredCredential !== undefined) {
+    snapshot.requiredCredential = category.requiredCredential;
+  }
   return snapshot;
 }
 
@@ -57,6 +62,7 @@ function preset(
     callOutFee: Cents;
     warrantyDays: number;
     evidenceType: Category["evidenceType"];
+    requiredCredential?: string;
   },
 ): Category {
   return {
@@ -68,6 +74,10 @@ function preset(
     serviceFeeRate: { ...DEFAULT_SERVICE_FEE_RATE },
     evidenceType: params.evidenceType,
     active: true,
+    // 只在设了时写键：其余预置没有 requiredCredential 键。
+    ...(params.requiredCredential === undefined
+      ? {}
+      : { requiredCredential: params.requiredCredential }),
   };
 }
 
@@ -79,6 +89,8 @@ function preset(
  * 最少照片 2 张；Price Guide 区间占位为空。中文名称（示意）：
  * 送货、搬运、垃圾清运、房屋清洁、退租清洁、地毯清洗、外墙清洗、
  * 园艺、一般维修、组装安装、油漆、开锁、水暖、电工、燃气工。
+ * 接单所需 Credential（#717）：开锁要 Police Vetting，水、电、燃气
+ * 各要对应持牌类型，其余预置不设。
  */
 export const PRESET_CATEGORIES: readonly Category[] = [
   preset("delivery", 1, { callOutFee: 4_000, warrantyDays: 0, evidenceType: "pickup-delivery" }),
@@ -92,8 +104,8 @@ export const PRESET_CATEGORIES: readonly Category[] = [
   preset("general-repair", 9, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
   preset("assembly-install", 10, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
   preset("painting", 11, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
-  preset("locksmith", 12, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after" }),
-  preset("plumbing", 13, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after" }),
-  preset("electrical", 14, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after" }),
-  preset("gasfitting", 15, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after" }),
+  preset("locksmith", 12, { callOutFee: 4_000, warrantyDays: 30, evidenceType: "before-after", requiredCredential: "police-vetting" }),
+  preset("plumbing", 13, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after", requiredCredential: "plumber" }),
+  preset("electrical", 14, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after", requiredCredential: "electrician" }),
+  preset("gasfitting", 15, { callOutFee: 8_000, warrantyDays: 90, evidenceType: "before-after", requiredCredential: "gasfitter" }),
 ];

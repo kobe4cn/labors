@@ -29,6 +29,11 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  * - 0032（#584，用户决定去掉繁体、存量 zh-TW 按简体显示）：把 users.lang
  *   的旧值 'zh-TW' 改写成 'zh-CN'。这是改写已有数据的 UPDATE，本来不在
  *   「只新建」的底线内，例外只放行这一句、只在 0032_ 文件里生效。
+ * - 0037（#183 / #717，预置决定见票正文）：给四个持牌类预置 Category
+ *   写「接单所需 Credential」（locksmith→police-vetting、plumbing→
+ *   plumber、electrical→electrician、gasfitting→gasfitter）。列是
+ *   0035 新加的可空列，只在仍为 NULL 时写（不覆盖已人工设置的值），
+ *   四句逐条精确放行、只在 0037_ 文件里生效。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -44,6 +49,26 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
     filePrefix: "0032_",
     statement:
       'UPDATE "users" SET "lang" = \'zh-CN\' WHERE "lang" = \'zh-TW\'',
+  },
+  {
+    filePrefix: "0037_",
+    statement:
+      "UPDATE \"categories\" SET \"required_credential\" = 'police-vetting' WHERE \"id\" = 'locksmith' AND \"required_credential\" IS NULL",
+  },
+  {
+    filePrefix: "0037_",
+    statement:
+      "UPDATE \"categories\" SET \"required_credential\" = 'plumber' WHERE \"id\" = 'plumbing' AND \"required_credential\" IS NULL",
+  },
+  {
+    filePrefix: "0037_",
+    statement:
+      "UPDATE \"categories\" SET \"required_credential\" = 'electrician' WHERE \"id\" = 'electrical' AND \"required_credential\" IS NULL",
+  },
+  {
+    filePrefix: "0037_",
+    statement:
+      "UPDATE \"categories\" SET \"required_credential\" = 'gasfitter' WHERE \"id\" = 'gasfitting' AND \"required_credential\" IS NULL",
   },
 ];
 
