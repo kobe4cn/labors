@@ -1661,6 +1661,115 @@ async function seedAcceptedJob(marketplace: Marketplace) {
   };
 }
 
+describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
+  it("accepted 未评分：myRating 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myRating: number | null };
+
+    expect(result.myRating).toBeNull();
+  });
+
+  it("评分后（rate 4）：myRating 为 4；返回 JSON 不含 raterId、rateeId", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedAcceptedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const rated = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rate", score: "4" }, { Cookie: cookie }),
+    );
+    expect((rated as Response).status).toBe(302);
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myRating: number | null };
+
+    // 只下发本方打的分数（隐私：不展开 Rating 对象）。
+    expect(result.myRating).toBe(4);
+    expect(JSON.stringify(result)).not.toContain("raterId");
+    expect(JSON.stringify(result)).not.toContain("rateeId");
+  });
+
+  it("非 accepted（evidenceSubmitted）：myRating 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { myRating: number | null };
+
+    expect(result.myRating).toBeNull();
+  });
+
+  it("accepted 状态下别人的单（页面与 .data 请求）：404，响应不带该单评分", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+    });
+    // 推进到 accepted 并让 requester-2 评过分：404 门在评分查询之前，
+    // 别人的评分一个字段也不能漏出去。
+    const grabbed = await marketplace.grab("worker-1", theirs.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: CHECK_IN_LOCATION,
+    });
+    const submitted = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [new Uint8Array([2]), new Uint8Array([3])],
+        note: { text: "All done.", lang: "en" },
+        location: EVIDENCE_LOCATION,
+      },
+    );
+    const accepted = await marketplace.accept("requester-2", submitted.id);
+    await marketplace.rateAssignment({
+      raterId: "requester-2",
+      side: "requester",
+      assignmentId: accepted.id,
+      score: 2,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caughts: unknown[] = [];
+    for (const suffix of ["", ".data"]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.loader({
+          request: new Request(`http://x/requester/jobs/${theirs.id}${suffix}`, {
+            headers: { Cookie: cookie },
+          }),
+          params: { jobId: theirs.id },
+          context: {},
+        } as Route.LoaderArgs),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      caughts.push(caught);
+    }
+    expect(JSON.stringify(caughts)).not.toContain("Someone else's job");
+    expect(JSON.stringify(caughts)).not.toContain("requester-2");
+  });
+});
+
 describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
   it("accepted 的单提交 intent=rate&score=4：302 回本页，评分落一行、记到该 Assignment 的 Worker 名下", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
@@ -1777,10 +1886,12 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
         { intent: "rate", score: "5" },
         { Cookie: cookie },
       ),
-    )) as { data: { conflict: boolean }; init: ResponseInit };
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
 
     expect(second.init.status).toBe(409);
     expect(second.data.conflict).toBe(true);
+    // #591：评分的 409 带 intent: "rate"，组件按它显示评分专用的冲突文案。
+    expect(second.data.intent).toBe("rate");
     expect(JSON.stringify(second)).not.toContain("already");
     // 仍是第一次那一行（分数 4），第二次没写进去。
     expect(await workerRatingSummary()).toEqual({ average: 4, count: 1 });

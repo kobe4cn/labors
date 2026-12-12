@@ -136,6 +136,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           ),
         }
       : null;
+  // 本方（Requester）对这张 Assignment 的评分（#591）：accepted 才查，
+  // 其余状态不评也不显示。只下发数字——不把 Rating 对象（raterId /
+  // rateeId）展开下发，页面只需要「已评分 N」。
+  const myRating =
+    assignment?.status === "accepted"
+      ? ((await repo.getRating(assignment.id, "requester"))?.score ?? null)
+      : null;
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
   // #394：open（有 Assignment 时 row.status 已取 Assignment 的）才给
   // 改价 / 取消入口；加价依赖网关，入口显隐由 paymentAvailable 下发。
@@ -165,6 +172,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
     acceptance,
+    myRating,
     canEdit: row.status === "open",
     paymentAvailable: isPaymentGatewayAvailable(),
     refund,
@@ -306,7 +314,7 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 不是 404（能走到这里的通常是状态已被别处推进）。
     const assignment = assignments.find((a) => a.jobId === job.id);
     if (assignment === undefined) {
-      return data({ conflict: true }, { status: 409 });
+      return data({ conflict: true, intent: "rate" as const }, { status: 409 });
     }
     try {
       await commands.rateWorker(assignment.id, Number(score));
@@ -322,7 +330,10 @@ export async function action({ request, params }: Route.ActionArgs) {
           throw data(null, { status: 404 });
         }
         if (error.code === "notAccepted" || error.code === "alreadyRated") {
-          return data({ conflict: true }, { status: 409 });
+          return data(
+            { conflict: true, intent: "rate" as const },
+            { status: 409 },
+          );
         }
         return data(
           { fieldErrors: { score: "invalid" as const } },
@@ -416,6 +427,7 @@ export default function RequesterJobDetailPage() {
     jobPriceCents,
     serviceFeeCents,
     acceptance,
+    myRating,
     canEdit,
     paymentAvailable,
     refund,
@@ -478,6 +490,31 @@ export default function RequesterJobDetailPage() {
     serviceFee: t(lang, "common.term.serviceFee"),
     total: t(lang, "common.price.total"),
   };
+
+  // 评分表单（#591）的字段错误：分数只有 invalid 一个错误码。fieldErrors
+  // 是改价 / 评分两套的联合（键不重叠），按 score 键收窄（运行时语义同
+  // 直接访问，写法同 worker.assignments.$assignmentId）。
+  const scoreError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "score" in actionData.fieldErrors &&
+    actionData.fieldErrors.score !== undefined
+      ? t(lang, `worker.assignment.rating.error.${actionData.fieldErrors.score}`)
+      : undefined;
+
+  // 409 的冲突文案按 intent 区分（#591）：rate 是评分专用的（已评过 /
+  // 状态不可评共用一条），accept（无 intent）与改价 / 取消沿用各自文案。
+  // 不用嵌套三元，这里先算好再渲染。
+  let conflictText: string | undefined = undefined;
+  if (actionData !== undefined && "conflict" in actionData) {
+    if ("intent" in actionData && actionData.intent === "rate") {
+      conflictText = t(lang, "requester.jobDetail.rating.conflict");
+    } else if ("intent" in actionData) {
+      conflictText = t(lang, "requester.jobDetail.editConflict");
+    } else {
+      conflictText = t(lang, "requester.jobDetail.acceptance.conflict");
+    }
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -620,14 +657,12 @@ export default function RequesterJobDetailPage() {
         </Card>
       )}
       {/* 409 的冲突文案放在操作区外：409 时会强制重读 loader，状态已被别处
-          推进，验收 / 改价区随之消失，文案放在里面就看不到了（PR #370
+          推进，验收 / 评分区随之消失，文案放在里面就看不到了（PR #370
           review）。accept 的 409 不带 intent（acceptance.conflict），改价 /
-          取消的带（editConflict）。 */}
-      {actionData !== undefined && "conflict" in actionData && (
+          取消 / 评分的各带自己的 intent（conflictText 上面先算好）。 */}
+      {conflictText !== undefined && (
         <p role="alert" className="text-sm text-destructive">
-          {"intent" in actionData
-            ? t(lang, "requester.jobDetail.editConflict")
-            : t(lang, "requester.jobDetail.acceptance.conflict")}
+          {conflictText}
         </p>
       )}
       {/* 验收区（#239）只在待验收时渲染；已验收后（含 accept 成功重定向
@@ -722,6 +757,67 @@ export default function RequesterJobDetailPage() {
               </span>
             </p>
           </ConfirmDialog>
+        </Card>
+      )}
+      {/* 给 Worker 的评分（#591）：accepted 且未评分时显示 1–5 的评分表单；
+          评过只显示「已评分 N」（一次不可改）。409 的冲突文案在上方冲突区
+          ——「已评过」时 409 会强制重读 loader，卡片随之换成「已评分 N」。
+          提交 / 已评分 / 分数无效的文案与 Worker 端（#589）共用字典。 */}
+      {status === "accepted" && myRating === null && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.rating.title")}
+          </h2>
+          <div className="mt-3">
+            <Form method="post" className="flex flex-col gap-4">
+              <input type="hidden" name="intent" value="rate" />
+              {/* 单选组写法同 worker.assignments.$assignmentId：legend 用
+                  sr-only（区块标题已在 h2）；错误 aria-invalid 标在每个选项上。 */}
+              <fieldset>
+                <legend className="sr-only">
+                  {t(lang, "requester.jobDetail.rating.title")}
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  {[1, 2, 3, 4, 5].map((score) => (
+                    <label
+                      key={score}
+                      className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+                    >
+                      <input
+                        type="radio"
+                        name="score"
+                        value={score}
+                        required
+                        aria-invalid={
+                          scoreError !== undefined ? "true" : undefined
+                        }
+                        className="size-4 accent-primary"
+                      />
+                      <span className="tabular-nums">{score}</span>
+                    </label>
+                  ))}
+                </div>
+                {scoreError !== undefined && (
+                  <p className="mt-1.5 text-[13px] text-destructive">
+                    {scoreError}
+                  </p>
+                )}
+              </fieldset>
+              <Button type="submit">
+                {t(lang, "worker.assignment.rating.submit")}
+              </Button>
+            </Form>
+          </div>
+        </Card>
+      )}
+      {/* 已评分（#591）：只显示文案和数字，不再给表单。t 不支持插值，数字
+          照本页 payPrefix 的写法单独渲染。 */}
+      {status === "accepted" && myRating !== null && (
+        <Card>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.rating.rated")}
+            <span className="ml-2 text-foreground tabular-nums">{myRating}</span>
+          </p>
         </Card>
       )}
     </div>

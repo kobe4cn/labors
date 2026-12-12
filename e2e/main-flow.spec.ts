@@ -2234,6 +2234,39 @@ test.describe.serial("主链路", () => {
     await expect(tierCard).toContainText("Your average rating needs to reach 4.0");
   });
 
+  // Requester 给 Worker 的评分（#591，票面 Browser check）：验收后的 Job
+  // 详情出现 1–5 评分表单（验收按钮只在待验收时出现，此时没有）；提交后
+  // 表单换成「已评分」与数字，刷新不变。评 5 分；worker-1 在 #589 步已给
+  // Requester 打过 3 分，两个方向的评分互不影响。必须放在上面 Tier 卡
+  //（#489）之后：这步给 worker-1 名下落一条收到的评分，Tier 卡断言的是
+  // 「暂无评分」。
+  test("requester-1 验收后的工单详情：给 Worker 评分，提交后表单换成「已评分」（#591）", async () => {
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${jobId}`);
+
+    await expect(
+      page.getByRole("heading", { name: "Rate the worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toHaveCount(0);
+    const options = page.getByRole("radio", { name: /^[1-5]$/ });
+    await expect(options).toHaveCount(5);
+    await options.nth(4).check();
+    await page.getByRole("button", { name: "Submit rating" }).click();
+
+    // 提交后重定向回详情：表单消失，「已评分」段落与数字出现（段落是
+    // 「Rated」文案 + 数字的两个节点，用 toContainText 断言数字）。
+    const rated = page.getByText("Rated");
+    await expect(rated).toBeVisible();
+    await expect(rated).toContainText("5");
+    await expect(page.getByRole("radio")).toHaveCount(0);
+    // 刷新后仍是数字、没有表单（一次不可改）。
+    await page.reload();
+    await expect(page.getByText("Rated")).toContainText("5");
+    await expect(page.getByRole("radio")).toHaveCount(0);
+  });
+
   // #620（Credential 4a/11，票面 Browser check）：Worker 自己的资质页。
   // 用 worker-2（自己的 context，早已登录）：主链路里 credential 记录只有
   // #497 给 worker-1 造的那条 verified，worker-2 的列表天然是空的——正好

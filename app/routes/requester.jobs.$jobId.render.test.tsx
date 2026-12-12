@@ -25,6 +25,8 @@ const DETAIL_BASE = {
   canEdit: true,
   paymentAvailable: true,
   refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
+  // #591 loader 新增：本方（Requester）已打的分，未评是 null。
+  myRating: null as number | null,
 };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
@@ -42,12 +44,14 @@ type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
 
 const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
 
-/** action 返回的三种数据形状（#394）：accept 的 409 不带 intent，
- * 改价 / 取消的带；改价的 400 带字段错误码与原样回传的输入。 */
+/** action 返回的数据形状（#394 / #591）：accept 的 409 不带 intent，
+ * 改价 / 取消 / 评分的各带自己的 intent；改价的 400 带字段错误码与
+ * 原样回传的输入，评分的只有字段错误码。 */
 type DetailActionData =
   | { conflict: true }
-  | { conflict: true; intent: "changePrice" | "cancel" }
-  | { fieldErrors: { price: string }; priceValue: string };
+  | { conflict: true; intent: "changePrice" | "cancel" | "rate" }
+  | { fieldErrors: { price: string }; priceValue: string }
+  | { fieldErrors: { score: string } };
 
 function renderDetail(
   loaderData: DetailData,
@@ -209,6 +213,94 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
       "This job can no longer be accepted here. Refresh to see the latest status.",
     );
     expect(html).not.toContain("Confirm acceptance");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
+  it("accepted 未评分：显示评分表单（标题、5 个选项、提交按钮），没有验收按钮", () => {
+    const html = renderDetail({ ...DETAIL, status: "accepted", canEdit: false });
+
+    expect(html).toContain("Rate the worker");
+    expect(html).toContain("Submit rating");
+    // 5 个分数单选（value 1–5 各一个，hidden intent=rate）。React 渲染
+    // 的属性顺序与 JSX 不同（required / class 排在 name 前），正则从
+    // name="score" 起匹配。
+    expect(html.match(/name="score" value="[1-5]"/g)).toHaveLength(5);
+    expect(html).toContain('name="intent" value="rate"');
+    // accepted 不是待验收：验收区整块不渲染。
+    expect(html).not.toContain("Confirm acceptance");
+    expect(html).not.toContain("Before start");
+  });
+
+  it("已评分（myRating: 4）：只显示「已评分」与数字，没有表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted",
+      canEdit: false,
+      myRating: 4,
+    });
+
+    // 段落是「Rated」文案 + 数字的两个节点。
+    expect(html).toContain("Rated");
+    expect(html).toContain('>4</span>');
+    expect(html).not.toContain("Rate the worker");
+    expect(html).not.toContain('name="intent" value="rate"');
+    expect(html.match(/type="radio"/g)).toBeNull();
+  });
+
+  it("非 accepted（evidenceSubmitted）：没有评分表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "evidenceSubmitted",
+      canEdit: false,
+      acceptance: ACCEPTANCE,
+    });
+
+    expect(html).not.toContain("Rate the worker");
+    expect(html).not.toContain("Submit rating");
+    expect(html.match(/type="radio"/g)).toBeNull();
+  });
+
+  it("评分的 409（conflict + intent=rate）：显示评分冲突文案，不显示验收 / 改价的", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted", canEdit: false },
+      "en",
+      { conflict: true, intent: "rate" },
+    );
+
+    expect(html).toContain(
+      "This job can no longer be rated here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("can no longer be accepted here");
+    expect(html).not.toContain("can&#x27;t be changed or cancelled here");
+  });
+
+  it("评分的 400（score invalid）：表单下方显示分数无效文案", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "accepted", canEdit: false },
+      "en",
+      { fieldErrors: { score: "invalid" } },
+    );
+
+    expect(html).toContain("Choose a rating from 1 to 5.");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：评分卡（#591，zh-CN）", () => {
+  it("accepted 未评分：中文标题与提交按钮；已评分的用 zh-CN 显示数字", () => {
+    const formHtml = renderDetail(
+      { ...DETAIL, status: "accepted", canEdit: false },
+      "zh-CN",
+    );
+    expect(formHtml).toContain("给 Worker 评分");
+    expect(formHtml).toContain("提交评分");
+
+    const ratedHtml = renderDetail(
+      { ...DETAIL, status: "accepted", canEdit: false, myRating: 5 },
+      "zh-CN",
+    );
+    expect(ratedHtml).toContain("已评分");
+    expect(ratedHtml).toContain('>5</span>');
   });
 });
 
