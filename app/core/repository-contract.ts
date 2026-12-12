@@ -4189,8 +4189,16 @@ export function repositoryContract(
         });
 
         expect(await repo.listRequesterMarks(owner)).toEqual([]);
-        await repo.setRequesterMark(owner, worker1.id, "favorite");
-        await repo.setRequesterMark(owner, worker2.id, "block");
+        // 按 workerId 降序写入：插入序和升序必然相反，没排序的实现一定
+        // 变红（两个随机 UUID 若按创建顺序写入，有一半概率碰巧已是升序）。
+        const marks: [string, "favorite" | "block"][] = [
+          [worker1.id, "favorite"],
+          [worker2.id, "block"],
+        ];
+        marks.sort((a, b) => (a[0] < b[0] ? 1 : -1));
+        for (const [workerId, kind] of marks) {
+          await repo.setRequesterMark(owner, workerId, kind);
+        }
         // 另一个 owner 的标记不混进来。
         await repo.setRequesterMark("requester-2", worker1.id, "favorite");
 
