@@ -23,6 +23,14 @@ function copyRequesterMark(mark: RequesterMark): RequesterMark {
   return { ...mark, createdAt: new Date(mark.createdAt) };
 }
 
+/**
+ * Requester 标记的 Map 键：两个 id 用 NUL（^@）连接——NUL 不会出现在
+ * plausible id 里，拼接不会撞键（`|` 之类可见字符做分隔就不保证）。
+ */
+function markKey(ownerId: string, workerId: string): string {
+  return `${ownerId}\u0000${workerId}`;
+}
+
 /** 开放阶段层（#735）。 */
 export class InMemoryOpenPhaseStore
   extends InMemoryOtpStore
@@ -37,9 +45,8 @@ export class InMemoryOpenPhaseStore
   /** Job 的开放阶段截止时间：键是 jobId，每张 Job 至多一条。 */
   private readonly jobOpenPhases = new Map<string, JobOpenPhase>();
   /**
-   * Requester 标记：键 `${ownerId}^@${workerId}`——^@ 不会出现在
-   * plausible id 里（控制字符），不会键碰撞（比 `${a}|${b}` 的 | 可进
-   * id 更稳）。值完整存 RequesterMark（键冗余 ownerId 无妨）。
+   * Requester 标记：键见 markKey。值完整存 RequesterMark（键冗余
+   * ownerId 无妨）。
    */
   private readonly requesterMarks = new Map<string, RequesterMark>();
 
@@ -67,7 +74,7 @@ export class InMemoryOpenPhaseStore
   ): Promise<void> {
     // createdAt 是本轮标记的设置时刻（仓库定，调用方不传；同 PG 的
     // onConflictDoUpdate 一起覆盖，重设标记会刷新它）。
-    this.requesterMarks.set(`${ownerId}^@${workerId}`, {
+    this.requesterMarks.set(markKey(ownerId, workerId), {
       ownerId,
       workerId,
       kind,
@@ -79,7 +86,7 @@ export class InMemoryOpenPhaseStore
     ownerId: string,
     workerId: string,
   ): Promise<RequesterMarkKind | undefined> {
-    return this.requesterMarks.get(`${ownerId}^@${workerId}`)?.kind;
+    return this.requesterMarks.get(markKey(ownerId, workerId))?.kind;
   }
 
   async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {
@@ -89,6 +96,6 @@ export class InMemoryOpenPhaseStore
   }
 
   async removeRequesterMark(ownerId: string, workerId: string): Promise<void> {
-    this.requesterMarks.delete(`${ownerId}^@${workerId}`);
+    this.requesterMarks.delete(markKey(ownerId, workerId));
   }
 }
