@@ -953,6 +953,16 @@ describe("Disputes 门面（createDisputes，#423）", () => {
 
     // escalate 本身不动钱：提交裁决也不记账（确认才写账本）
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // 财务确认照常成功（#660）：confirmVerdict 的守卫只看 Assignment 仍在
+    // disputed，不看 reworkOrderedAt——这条记录 reworkOrderedAt 已设，守卫
+    // 若误看它，escalate 之后就永远结不了案
+    clock.advance(60_000);
+    const confirmed = await disputes.confirmVerdict("operator-finance", ctx.assignmentId);
+    expect(confirmed.resolvedAt).toBeDefined();
+    expect((await repo.listLedgerEntries()).length).toBeGreaterThan(
+      LEDGER_AFTER_PUBLISH,
+    );
   });
 
   it("两次 escalate 并发：只成功一次，另一次抛 DisputeStateError，状态是 disputed（#549 审查）", async () => {
