@@ -171,6 +171,28 @@ async function seedAcceptedAssignment(marketplace: Marketplace) {
   return marketplace.accept("requester-1", grabbed.id);
 }
 
+/**
+ * 把一张已抢的单推进到 disputed（造数步骤照 app/auth/commands.test.ts
+ * 的 disputedWithAddress）：grab → checkIn → 完工凭证 → 打回 → Worker
+ * 提起 Dispute。返回 disputed 的 Assignment。
+ */
+async function seedDisputedAssignment(marketplace: Marketplace) {
+  const open = await seedOpenJob(workerRouteState.repo!);
+  const grabbed = await marketplace.grab("worker-1", open.id);
+  await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [new Uint8Array([1])],
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [new Uint8Array([1]), new Uint8Array([2])],
+    note: { text: "All done.", lang: "en" },
+  });
+  await marketplace.reject("requester-1", grabbed.id, {
+    reason: { text: "Not clean.", lang: "en" },
+    photos: [new Uint8Array([7, 7])],
+  });
+  return marketplace.raiseDispute("worker-1", grabbed.id);
+}
+
 describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
   it("未登录：302 到 /login，Location 带回跳地址", async () => {
     const { loader } = await loadAssignment();
@@ -511,28 +533,6 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
     city: string | null;
     postcode: string | null;
   };
-
-  /**
-   * 把一张已抢的单推进到 disputed（造数步骤照 app/auth/commands.test.ts
-   * 的 disputedWithAddress）：grab → checkIn → 完工凭证 → 打回 → Worker
-   * 提起 Dispute。返回 disputed 的 Assignment。
-   */
-  async function seedDisputedAssignment(marketplace: Marketplace) {
-    const open = await seedOpenJob(workerRouteState.repo!);
-    const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
-    });
-    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
-      photos: [new Uint8Array([1]), new Uint8Array([2])],
-      note: { text: "All done.", lang: "en" },
-    });
-    await marketplace.reject("requester-1", grabbed.id, {
-      reason: { text: "Not clean.", lang: "en" },
-      photos: [new Uint8Array([7, 7])],
-    });
-    return marketplace.raiseDispute("worker-1", grabbed.id);
-  }
 
   it("grabbed：本单 Worker 拿到完整地址（街道、suburb、city、postcode），响应里没有 requester 电话", async () => {
     const { loader, commitLogin } = await loadAssignment();
@@ -2581,6 +2581,39 @@ describe("/worker/assignments/:assignmentId action：给 Requester 评分（#587
     expect(await requesterRatingSummary()).toEqual({ average: 4, count: 1 });
     // 评分不动单子状态。
     expect(await assignmentStatus(accepted.id)).toBe("accepted");
+  });
+
+  it("Dispute 结案后提交 score=4：302 回详情，评分记到该 Job 的 Requester 名下，单子仍停在 disputed", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    // 结案造数照「Dispute 经财务确认结案后」的 loader 用例：disputes
+    // 单例与 marketplace 共用同一个 store（worker-routes.ts），operator-1
+    // 是 finance。夹具若漏接这个 store，rateAssignment 读不到结案记录，
+    // 这里会 409——本用例守住夹具与生产的同构接线（#587）。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(disputed.id, rateForm("4"), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      `/worker/assignments/${disputed.id}`,
+    );
+    // 断言写法照上面 accepted 的用例：恰好一行、分数 4、记在
+    // requester-1 名下。
+    expect(await requesterRatingSummary()).toEqual({ average: 4, count: 1 });
+    // #426：结案不改 Assignment 状态（一直停在 disputed），评分也不动。
+    expect(await assignmentStatus(disputed.id)).toBe("disputed");
   });
 
   it.each(["grabbed", "checkedIn", "evidenceSubmitted"] as const)(
