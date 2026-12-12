@@ -37,11 +37,16 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listLedgerEntries(),
   ]);
   const rows = workerAssignmentRows(user.id, jobs, assignments);
+  // 放弃成功的提示（#631 6/9）：只认 ?abandoned=1 这一个查询参数值，
+  // 别的值（含恶意串）一律视同没有——参数只当开关用，不回显、不落日志。
+  const abandoned =
+    new URL(request.url).searchParams.get("abandoned") === "1";
   // #334：只下发本人未结 Recovery 的金额这一个数字——账本条目和整张
   // 余额表都不下发（会泄露其他 Worker 的欠款）。
   return {
     lang,
     ...rows,
+    abandoned,
     recoveryOutstanding: outstandingRecovery(ledgerEntries, user.id),
   };
 }
@@ -99,12 +104,17 @@ function Section({
 }
 
 export default function WorkerAssignmentsPage() {
-  const { lang, inProgress, completed, recoveryOutstanding } =
+  const { lang, inProgress, completed, abandoned, recoveryOutstanding } =
     useLoaderData<typeof loader>();
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader title={t(lang, "worker.assignments.title")} />
+      {/* 放弃成功（#631 6/9）：详情页 action 302 过来时带 ?abandoned=1；
+          提示只在这次渲染出现，不放会话状态（多实例约定）。 */}
+      {abandoned ? (
+        <Alert tone="success">{t(lang, "worker.assignments.abandoned")}</Alert>
+      ) : null}
       {/* 未结 Recovery 余额（#334）：没有欠款时不显示这一块 */}
       {recoveryOutstanding > 0 ? (
         <Alert tone="info" title={t(lang, "worker.assignments.recovery.title")}>

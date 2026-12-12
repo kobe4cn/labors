@@ -2,6 +2,8 @@
 // 小节标题，卡片显示工单标题与状态徽章、整卡链接到 Assignment 详情；
 // 两组各自的空状态文案 en / zh-CN 都测。#334：PageHeader 下的未结
 // Recovery 提示只在金额 > 0 时出现（金额用 Money 格式化成 NZ$）。
+// #631 6/9：放弃成功（?abandoned=1 → loader 下发 abandoned）时的
+// 成功提示 Alert 只在该值为 true 时出现。
 // 写法照 app/routes/
 // worker.jobs.render.test.tsx（createRoutesStub + 两层 hydrationData +
 // renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
@@ -28,6 +30,7 @@ function renderAssignments(
   completed: Row[],
   lang: Lang = "en",
   recoveryOutstanding = 0,
+  abandoned = false,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -53,6 +56,7 @@ function renderAssignments(
             lang,
             inProgress,
             completed,
+            abandoned,
             recoveryOutstanding,
           },
         },
@@ -153,5 +157,25 @@ describe("/worker/assignments 未结 Recovery 提示（#334）", () => {
     expect(html).toContain("待扣回金额");
     expect(html).toContain("打款");
     expect(html).toContain("NZ$80.00");
+  });
+});
+
+describe("/worker/assignments 放弃成功提示（#631 6/9）", () => {
+  it("abandoned=true：PageHeader 下出现成功提示（en）", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "en", 0, true);
+
+    expect(html).toContain("Assignment abandoned.");
+  });
+
+  it("abandoned=false：不出提示", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "en", 0, false);
+
+    expect(html).not.toContain("Assignment abandoned.");
+  });
+
+  it("abandoned=true：中文提示「已放弃这单。」", () => {
+    const html = renderAssignments(IN_PROGRESS, COMPLETED, "zh-CN", 0, true);
+
+    expect(html).toContain("已放弃这单。");
   });
 });
