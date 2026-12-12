@@ -19,7 +19,10 @@
 // （只按查看者裁剪隐私数据，#236），不校验本人——「不是本人的
 // Assignment」由本路由挡成 404，与不存在的 id 走同一个 404（响应不带该
 // 单内容）。Assignment 上没有标题，要用 jobId 经查询门面取 Job（地址同
-// 样按查看者裁剪）。
+// 样按查看者裁剪）。送货类单（#690，按 Category 快照判断）：Check-in
+// 就是取货——区块文案换成取货、照片卡显示取货照片与取货时间
+// （checkedInAt，不新增列）；Acceptance 之前另显示提货单号、送达地址、
+// 尺寸与重量（restricted 字段由 getJob 的 Job 视图裁剪，之后自动消失）。
 import { useRef, useState, type FormEvent } from "react";
 import {
   Form,
@@ -57,7 +60,7 @@ import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
 import { t } from "../i18n";
-import { formatTimeWindow } from "../i18n/datetime";
+import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { Button } from "../ui/button";
@@ -142,6 +145,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     city: contact?.city ?? job.addressCity ?? null,
     postcode: contact?.postcode ?? null,
   };
+  // 送货信息（#690）：isDelivery 按 Category 快照判断（#12 决定 1）。
+  // Pickup Reference 与送达地址四字段是 restricted：commands.getJob 已按
+  // jobViewFor 裁剪（Acceptance / Dispute 结案 / 免责退出后自动消失），
+  // 路由逐个字段读、?? null，不自己判断状态；尺寸和重量是公开字段，
+  // Acceptance 之后仍可见。取货时间只在送货类有 checkedInAt 时下发
+  // （送货类的 Check-in 就是取货，GLOSSARY「Check-in」），时间窗口一样
+  // 在服务端格式化；非送货单 Check-in 仍是签到，不发这个键。
+  const isDelivery = job.category?.categoryId === "delivery";
+  const pickupReference = job.pickupReference ?? null;
+  const dropoff = {
+    street: job.dropoffStreet ?? null,
+    suburb: job.dropoffSuburb ?? null,
+    city: job.dropoffCity ?? null,
+    postcode: job.dropoffPostcode ?? null,
+  };
+  const cargoSize = job.cargoSize ?? null;
+  const cargoWeightKg = job.cargoWeightKg ?? null;
+  const pickedUpAt =
+    isDelivery && assignment.checkedInAt !== undefined
+      ? formatDateTime(assignment.checkedInAt, lang)
+      : null;
   // 字段逐个列（conventions：不整体下发 Job）；时间窗口在服务端格式化。
   // Timeline 同样：纯函数在服务端算好 5 个节点并把时间格式化成串——
   // loader 只下发 { label, time?, state }，不下发 assignment / evidence /
@@ -218,6 +242,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     rejectedVariation,
     withdrawCallOutFee,
     address,
+    isDelivery,
+    pickupReference,
+    dropoff,
+    cargoSize,
+    cargoWeightKg,
+    pickedUpAt,
   };
 }
 
@@ -654,7 +684,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, address } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
@@ -664,6 +694,17 @@ export default function WorkerAssignmentPage() {
     address.suburb,
     address.city,
     address.postcode,
+  ]
+    .filter((part) => part !== null && part !== "")
+    .join(", ");
+  // 送达地址行（#690）：对送货类单，地址卡片是取货地址，送达地址单独
+  // 一块；restricted 字段 Acceptance 之后由 loader 置 null，空串时该行
+  // 不渲染（与取货地址卡片的写法一致）。
+  const dropoffLine = [
+    dropoff.street,
+    dropoff.suburb,
+    dropoff.city,
+    dropoff.postcode,
   ]
     .filter((part) => part !== null && part !== "")
     .join(", ");
@@ -755,13 +796,53 @@ export default function WorkerAssignmentPage() {
         </p>
       </Card>
       {/* 地址（#577）：Acceptance 之前、Dispute 未结案时是完整地址，
-          之后只剩 suburb 和 city；四个字段都没有时整块不渲染。 */}
+          之后只剩 suburb 和 city；四个字段都没有时整块不渲染。送货类
+          单这是取货地址（#12 决定 2：沿用现有四字段）。 */}
       {addressLine !== "" && (
         <Card>
           <p className="text-sm text-muted-foreground">
             {t(lang, "worker.assignment.address")}
             <span className="ml-2 text-foreground">{addressLine}</span>
           </p>
+        </Card>
+      )}
+      {/* 送货信息（#690）：提货单号 + 送达地址，都是 restricted 字段，
+          Acceptance 之后 loader 置 null、整块不渲染；非送货单本来就没有，
+          也不渲染。 */}
+      {(pickupReference !== null || dropoffLine !== "") && (
+        <Card>
+          {pickupReference !== null && (
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "worker.assignment.pickupReference")}
+              <span className="ml-2 text-foreground">{pickupReference}</span>
+            </p>
+          )}
+          {dropoffLine !== "" && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(lang, "worker.assignment.dropoffAddress")}
+              <span className="ml-2 text-foreground">{dropoffLine}</span>
+            </p>
+          )}
+        </Card>
+      )}
+      {/* 货物尺寸与重量（#690，键复用 #689 的 worker.jobDetail.*）：公开
+          字段，Acceptance 之后仍可见；非送货单两个都是 null，不渲染。 */}
+      {isDelivery && (cargoSize !== null || cargoWeightKg !== null) && (
+        <Card>
+          {cargoSize !== null && (
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "worker.jobDetail.cargoSize")}
+              <span className="ml-2 text-foreground">{cargoSize}</span>
+            </p>
+          )}
+          {cargoWeightKg !== null && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(lang, "worker.jobDetail.cargoWeight")}
+              <span className="ml-2 text-foreground tabular-nums">
+                {cargoWeightKg} {t(lang, "worker.jobDetail.kgUnit")}
+              </span>
+            </p>
+          )}
         </Card>
       )}
       {/* 质保到期日（#329）：Acceptance 之后才有；没有质保（快照 N = 0 /
@@ -787,17 +868,37 @@ export default function WorkerAssignmentPage() {
           {t(lang, "worker.assignment.error.intent")}
         </p>
       )}
+      {/* Check-in 照片（送货类是取货照片，#690）：标题 / alt 按类目切换，
+          取货后另显示取货时间（loader 已按语言格式化）。 */}
       {beforePhotos.length > 0 && (
         <Card>
           <h3 className="text-base font-semibold">
-            {t(lang, "worker.assignment.beforePhoto.title")}
+            {t(
+              lang,
+              isDelivery
+                ? "worker.assignment.pickupPhoto.title"
+                : "worker.assignment.beforePhoto.title",
+            )}
           </h3>
+          {pickedUpAt !== null && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(lang, "worker.assignment.pickedUpAt")}
+              <span className="ml-2 text-foreground tabular-nums">
+                {pickedUpAt}
+              </span>
+            </p>
+          )}
           <div className="mt-2 flex flex-col gap-2">
             {beforePhotos.map((photo) => (
               <PhotoWatermark
                 key={photo.src}
                 src={photo.src}
-                alt={t(lang, "worker.assignment.beforePhoto.title")}
+                alt={t(
+                  lang,
+                  isDelivery
+                    ? "worker.assignment.pickupPhoto.title"
+                    : "worker.assignment.beforePhoto.title",
+                )}
                 location={toGeoFix(photo.location)}
                 lang={lang}
                 showNoLocation={false}
@@ -827,19 +928,37 @@ export default function WorkerAssignmentPage() {
           <p className="mt-3 whitespace-pre-line text-sm">{evidence.note}</p>
         </Card>
       )}
+      {/* 到场签到（#320）；送货类单这是取货（#690，GLOSSARY「Check-in」）：
+          区块标题、按钮与照片标签换成取货文案，action 仍是 intent=checkIn
+          （不新增列，取货时间就是 checkedInAt）。 */}
       {status === "grabbed" && (
         <Card>
           <h3 className="text-base font-semibold">
-            {t(lang, "worker.assignment.checkIn.title")}
+            {t(
+              lang,
+              isDelivery
+                ? "worker.assignment.pickUp.title"
+                : "worker.assignment.checkIn.title",
+            )}
           </h3>
           <div className="mt-2">
             <GeoLocatingForm
               intent="checkIn"
-              submitLabel={t(lang, "worker.assignment.checkIn.submit")}
+              submitLabel={t(
+                lang,
+                isDelivery
+                  ? "worker.assignment.pickUp.submit"
+                  : "worker.assignment.checkIn.submit",
+              )}
               locatingLabel={locatingLabel}
             >
               <Field
-                label={t(lang, "worker.assignment.checkIn.photoLabel")}
+                label={t(
+                  lang,
+                  isDelivery
+                    ? "worker.assignment.pickUp.photoLabel"
+                    : "worker.assignment.checkIn.photoLabel",
+                )}
                 error={photoError}
               >
                 {(control) => (

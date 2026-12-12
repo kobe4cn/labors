@@ -81,6 +81,16 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.warrantyEndsAt": "质保到期日",
   // Assignment 详情的地址卡片（#577）：Acceptance 之前是完整地址
   "worker.assignment.address": "地址",
+  // 送货类 Assignment（#690）：Check-in 就是取货；提货单号按 GLOSSARY
+  // 译名（同 requester.postJob.field.pickupReference），送达地址同
+  // requester.postJob.section.dropoffAddress。
+  "worker.assignment.pickUp.title": "取货",
+  "worker.assignment.pickUp.submit": "取货",
+  "worker.assignment.pickUp.photoLabel": "取货照片",
+  "worker.assignment.pickupPhoto.title": "取货照片",
+  "worker.assignment.pickedUpAt": "取货时间",
+  "worker.assignment.pickupReference": "提货单号",
+  "worker.assignment.dropoffAddress": "送达地址",
   // 提出 Variation（#399）：追加金额 + 说明，待 Requester 批准（术语不译，同 Tier）
   "worker.assignment.variation.title": "提出 Variation",
   "worker.assignment.variation.amountLabel": "追加金额（NZD）",
