@@ -3509,6 +3509,63 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
   });
 
+  it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {
+    const { repo, marketplace, organizations, disputes, b, userB, org } =
+      await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await submitEvidence(marketplace, job.id);
+    await marketplace.reject(org.id, assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+    await marketplace.raiseDispute("worker-1", assignment.id);
+    const operator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await operator.orderDisputeRework(assignment.id);
+    await marketplace.submitCompletionEvidence("worker-1", assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved again.", lang: "en" },
+    });
+
+    const member = commandsFor(
+      userB,
+      marketplace,
+      organizations,
+      undefined,
+      disputes,
+    );
+    // 不带 onBehalfOf：以 B 本人名义，Job 的 requesterId 是 orgId，不是本人
+    await expect(member.escalateDispute(assignment.id)).rejects.toThrow();
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const outsider = commandsFor(
+      userC,
+      marketplace,
+      organizations,
+      undefined,
+      disputes,
+    );
+    await expectForbidden("非 Member 以 org 名义 escalate", () =>
+      outsider.escalateDispute(assignment.id, { onBehalfOf: org.id }),
+    );
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "evidenceSubmitted",
+    );
+
+    const escalated = await member.escalateDispute(assignment.id, {
+      onBehalfOf: org.id,
+    });
+    expect(escalated.status).toBe("disputed");
+  });
+
   it("不是 Member 的 requester 带 onBehalfOf 一律 403；未接 Organizations 的两参 commandsFor，以 Organization 名义的操作和组织管理一律 403（AC2、#9）", async () => {
     const { repo, marketplace, organizations, userB, org } =
       await orgWithMemberB();

@@ -919,6 +919,29 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
+  it("两次 escalate 并发：只成功一次，另一次抛 DisputeStateError，状态是 disputed（#549 审查）", async () => {
+    const ctx = await reworkSubmittedCtx();
+    const { disputes, repo, store } = ctx;
+
+    const results = await Promise.allSettled([
+      disputes.escalate("r1", ctx.assignmentId),
+      disputes.escalate("r1", ctx.assignmentId),
+    ]);
+
+    // 落败的一方不能拿旧快照当成功返回：条件转移失败必须抛错
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(DisputeStateError);
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+    expect(await store.listAll()).toHaveLength(1);
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
   it("escalate 非本人 Requester：抛 DisputeStateError，Assignment 不动（#549）", async () => {
     const ctx = await reworkSubmittedCtx();
     const { disputes, repo } = ctx;
