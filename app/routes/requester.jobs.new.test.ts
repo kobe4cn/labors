@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PublishJobRejectedError } from "../core/marketplace";
@@ -1765,5 +1766,24 @@ describe("/requester/jobs/new loader", () => {
       { id: "police-vetting", name: "Police Vetting" },
       { id: "public-liability", name: "公众责任险" },
     ]);
+  });
+
+  // #736：预计公开时间改按开放阶段配置算，loader 下发配置与发布时刻的
+  // 估计值 now；now 是 ISO 字符串（不下发 Date 对象），渲染层不再取当刻
+  //（SSR / hydration 一致）。内存仓库空表回落默认配置。
+  it("loader 下发 openPhaseConfig 与 now：配置等于默认值，now 是合法 ISO 字符串（#736）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(data.openPhaseConfig).toEqual(DEFAULT_OPEN_PHASE_CONFIG);
+    expect(typeof data.now).toBe("string");
+    // 合法 ISO 字符串：能被 Date 解析回原值（toISOString 的往返）。
+    expect(new Date(data.now).toISOString()).toBe(data.now);
   });
 });

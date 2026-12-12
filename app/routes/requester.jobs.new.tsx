@@ -41,12 +41,14 @@ import {
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import type { ServiceFeeRate } from "../core/ports";
+import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { categoryDisplayName, t, type Lang } from "../i18n";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { nzLocalToUtc } from "../i18n/nz-time";
 import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
@@ -102,10 +104,17 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: type.id,
       name: type.names[lang === "en" ? "en" : "zh-CN"],
     }));
+  // #736：预计公开时间按开放阶段配置算，发布时刻用 loader 下发的 now
+  //（ISO 字符串，不下发 Date 对象）——渲染时不再取当刻，SSR 与 hydration
+  // 输出一致。defaults 的「明天」与 now 取同一时刻。
+  const openPhaseConfig = await getServerRepository().getOpenPhaseConfig();
+  const now = new Date();
   return {
     lang,
     paymentsAvailable: isPaymentGatewayAvailable(),
-    defaults: { date: nzTomorrow(new Date()), start: "09:00", end: "11:00" },
+    defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
+    openPhaseConfig,
+    now: now.toISOString(),
     categories,
     credentialTypes,
   };
@@ -262,8 +271,15 @@ function coreFieldToFormField(
 }
 
 export default function RequesterNewJobPage() {
-  const { lang, defaults, paymentsAvailable, categories, credentialTypes } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    defaults,
+    openPhaseConfig,
+    now,
+    paymentsAvailable,
+    categories,
+    credentialTypes,
+  } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -349,6 +365,11 @@ export default function RequesterNewJobPage() {
   // 400 回填后保持用户选的那项。
   const [price, setPrice] = useState(fieldValue("price"));
   const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
+  // Time Window 的 date / start（#736）：受控才能让右栏的预计公开时间随
+  // 输入实时变（非受控读不到当前值）；初值仍走 fieldValue，400 回填与
+  // edit 返回修改的回填不变。
+  const [date, setDate] = useState(fieldValue("date", defaults.date));
+  const [start, setStart] = useState(fieldValue("start", defaults.start));
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
   // 不能再带这些字段）。判断不 trim，与 parsePublishForm / Core 同一口径。
@@ -412,6 +433,8 @@ export default function RequesterNewJobPage() {
         <ReviewStep
           lang={lang}
           paymentsAvailable={paymentsAvailable}
+          openPhaseConfig={openPhaseConfig}
+          now={now}
           review={review}
           requiredEquipment={checkedEquipment}
           requiredCredentials={checkedCredentials}
@@ -505,7 +528,8 @@ export default function RequesterNewJobPage() {
                     {...control}
                     type="date"
                     name="date"
-                    defaultValue={fieldValue("date", defaults.date)}
+                    value={date}
+                    onChange={(event) => setDate(event.target.value)}
                   />
                 )}
               </Field>
@@ -518,7 +542,8 @@ export default function RequesterNewJobPage() {
                     {...control}
                     type="time"
                     name="start"
-                    defaultValue={fieldValue("start", defaults.start)}
+                    value={start}
+                    onChange={(event) => setStart(event.target.value)}
                   />
                 )}
               </Field>
@@ -837,9 +862,15 @@ export default function RequesterNewJobPage() {
               lang={lang}
             />
           </Card>
-          {/* 预计公开时间（#396）：汇总卡下的一行，写法对齐 PriceBreakdown
-              的 label / value 行。 */}
-          <ExpectedPublicAtRow lang={lang} />
+          {/* 预计公开时间（#396，#736 起随 Time Window 输入实时变）：
+              汇总卡下的一行，写法对齐 PriceBreakdown 的 label / value 行。 */}
+          <ExpectedPublicAtRow
+            lang={lang}
+            date={date}
+            start={start}
+            config={openPhaseConfig}
+            now={now}
+          />
           {paymentsAvailable ? (
             <>
               <Alert
@@ -875,22 +906,39 @@ export default function RequesterNewJobPage() {
 }
 
 /**
- * 预计公开时间一行（#396）：表单右栏与确认步骤共用。两个视图都还没有
- * publishedAt，以渲染当刻估算；开放阶段（Favorite 专属期、Priority
- * Window，#15）实现前 expectedPublicAt 原样返回，恒走「立即」分支，
- * SSR 与 hydration 输出一致（不要直接渲染 new Date() 格式化出来的时间）。
- * #15 落地后改传真实发布时刻，非「立即」分支用 formatDateTime 展示。
+ * 预计公开时间一行（#396，#736 起按开放阶段算）：表单右栏与确认步骤
+ * 共用。两个视图都还没发布，发布时刻取 loader 下发的 now（ISO 字符串），
+ * 渲染时不再 new Date()——SSR 与 hydration 输出一致；Time Window 取
+ * 表单当前值。预计值按两段都有候选算上限（见 expectedPublicAt）；解析
+ * 不出开始时刻（输入还没填完 / 不存在）或结果等于发布时刻（距开始不足
+ * 1 小时）时走「立即」分支。
  */
-function ExpectedPublicAtRow({ lang }: { lang: Lang }) {
-  const now = new Date();
-  const publicAt = expectedPublicAt(now);
+function ExpectedPublicAtRow({
+  lang,
+  date,
+  start,
+  config,
+  now,
+}: {
+  lang: Lang;
+  date: string;
+  start: string;
+  config: OpenPhaseConfig;
+  now: string;
+}) {
+  const publishedAt = new Date(now);
+  const startAt = nzLocalToUtc(date, start);
+  const publicAt =
+    startAt === null
+      ? publishedAt
+      : expectedPublicAt(publishedAt, startAt, config);
   return (
     <div className="flex items-baseline justify-between gap-4 text-sm">
       <span className="text-muted-foreground">
         {t(lang, "requester.postJob.publicAt.label")}
       </span>
       <span>
-        {publicAt.getTime() === now.getTime()
+        {publicAt.getTime() === publishedAt.getTime()
           ? t(lang, "requester.postJob.publicAt.immediate")
           : formatDateTime(publicAt, lang)}
       </span>
@@ -921,6 +969,8 @@ function ReviewRow({ label, value }: { label: string; value: string }) {
 function ReviewStep({
   lang,
   paymentsAvailable,
+  openPhaseConfig,
+  now,
   review,
   requiredEquipment,
   requiredCredentials,
@@ -931,6 +981,9 @@ function ReviewStep({
 }: {
   lang: Lang;
   paymentsAvailable: boolean;
+  /** 预计公开时间用（#736）：与表单右栏同一份配置与发布时刻。 */
+  openPhaseConfig: OpenPhaseConfig;
+  now: string;
   /** review 的值来自 readPublishFormValues：送货字段（#598）只在 delivery 类时有。 */
   review: Record<PublishField, string> &
     Partial<Record<DeliveryField, string>>;
@@ -1047,7 +1100,13 @@ function ReviewStep({
           paymentsAvailable 两分支之外——有没有支付入口都要让 Requester
           在付款确认前知道。小时数由 Core 的窗口常量换算，不写死。 */}
       <div className="flex flex-col gap-2">
-        <ExpectedPublicAtRow lang={lang} />
+        <ExpectedPublicAtRow
+          lang={lang}
+          date={review.date}
+          start={review.start}
+          config={openPhaseConfig}
+          now={now}
+        />
         <p className="text-[13px] text-muted-foreground">
           {t(lang, "requester.postJob.review.autoAcceptPrefix")}
           {ACCEPTANCE_WINDOW_MS / 3_600_000}
