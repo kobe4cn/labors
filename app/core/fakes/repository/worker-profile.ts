@@ -42,6 +42,16 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
    */
   private readonly workerCredentials: WorkerCredential[] = [];
 
+  /**
+   * 新 Job 推送记录（#648）：键 `jobId|workerId`（主键语义），值带
+   * workerId / dayKey 供每日上限计数。只用内存结构做去重，多实例
+   * 语义由 PG 版的表保证；本类只给测试用。
+   */
+  private readonly jobPushDeliveries = new Map<
+    string,
+    { workerId: string; dayKey: string; sentAt: Date }
+  >();
+
   async getWorkerProfile(userId: string): Promise<WorkerProfile | undefined> {
     const stored = this.workerProfiles.get(userId);
     return stored === undefined ? undefined : copyWorkerProfile(stored);
@@ -51,6 +61,46 @@ export class InMemoryWorkerProfileStore extends InMemoryOrganizationStore implem
     // 按 userId 覆盖（与 PG 的 upsert 同语义）。
     this.workerProfiles.set(profile.userId, copyWorkerProfile(profile));
     return copyWorkerProfile(profile);
+  }
+
+  async listWorkerProfiles(): Promise<WorkerProfile[]> {
+    // 插入顺序返回（顺序契约上不做保证，调用方别依赖）。
+    return [...this.workerProfiles.values()].map(copyWorkerProfile);
+  }
+
+  async claimJobPush(input: {
+    jobId: string;
+    workerId: string;
+    dayKey: string;
+    sentAt: Date;
+    dailyLimit?: number;
+  }): Promise<boolean> {
+    // 计数 / 冲突检查与写入之间不能 await（同 createWorkerCredential 的
+    // 约定），与 PG 的 advisory lock + on conflict 同语义。
+    if (input.dailyLimit !== undefined) {
+      let todayCount = 0;
+      for (const delivery of this.jobPushDeliveries.values()) {
+        if (
+          delivery.workerId === input.workerId &&
+          delivery.dayKey === input.dayKey
+        ) {
+          todayCount += 1;
+        }
+      }
+      if (todayCount >= input.dailyLimit) {
+        return false;
+      }
+    }
+    const key = `${input.jobId}|${input.workerId}`;
+    if (this.jobPushDeliveries.has(key)) {
+      return false;
+    }
+    this.jobPushDeliveries.set(key, {
+      workerId: input.workerId,
+      dayKey: input.dayKey,
+      sentAt: new Date(input.sentAt),
+    });
+    return true;
   }
 
   async createWorkerCredential(

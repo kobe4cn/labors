@@ -8,7 +8,9 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
   ["DROP", /\bDROP\b/i],
   ["DELETE FROM", /\bDELETE\s+FROM\b/i],
   ["TRUNCATE", /\bTRUNCATE\b/i],
-  ["UPDATE <表> SET", /\bUPDATE\s+\w+\s+SET\b/i],
+  // 表名带引号（UPDATE "users" SET）和不带引号在 PostgreSQL 里等价，
+  // 两种写法都要认出来，只认不带引号的会被引号绕过。
+  ["UPDATE <表> SET", /\bUPDATE\s+"?\w+"?\s+SET\b/i],
   ["ALTER … DROP", /\bALTER\b[\s\S]*?\bDROP\b/i],
 ];
 
@@ -24,6 +26,9 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
  * - 0031（#653，人在 PR #780 决定「A」）：删除 notifications(user_id) 旧
  *   单列索引。删索引不删数据：同一迁移先建 (user_id, seq) 复合索引再删旧
  *   索引，复合索引的最左列覆盖旧索引的全部用途。
+ * - 0032（#584，用户决定去掉繁体、存量 zh-TW 按简体显示）：把 users.lang
+ *   的旧值 'zh-TW' 改写成 'zh-CN'。这是改写已有数据的 UPDATE，本来不在
+ *   「只新建」的底线内，例外只放行这一句、只在 0032_ 文件里生效。
  */
 const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
@@ -34,6 +39,11 @@ const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
   {
     filePrefix: "0031_",
     statement: 'DROP INDEX "notifications_user_id_idx"',
+  },
+  {
+    filePrefix: "0032_",
+    statement:
+      'UPDATE "users" SET "lang" = \'zh-CN\' WHERE "lang" = \'zh-TW\'',
   },
 ];
 

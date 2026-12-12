@@ -10,6 +10,7 @@ import {
   jsonb,
   numeric,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -695,6 +696,33 @@ export const workerProfiles = pgTable(
     updatedAt: at("updated_at"),
   },
   (table) => [check("worker_profiles_radius_check", sql`${table.radiusKm} > 0`)],
+);
+
+/**
+ * 新 Job 推送记录（#648）：一个 Worker 对一个 Job 至多推一次，
+ * (job_id, worker_id) 复合主键，用 insert … on conflict do nothing
+ * 抢占（ADR 0005 条件写入），多实例并发也只成功一次。day_key 是推送
+ * 时刻的 Pacific/Auckland 日期（localDayKey），按 (worker_id, day_key)
+ * 建索引支撑「每天推送上限」计数；sent_at 是审计列。与 notifications
+ * （站内通知箱）分开：那边按用户读流水，没有按 kind / jobId 查询的
+ * 端口，不复用。
+ */
+export const jobPushDeliveries = pgTable(
+  "job_push_deliveries",
+  {
+    jobId: text("job_id")
+      .notNull()
+      .references(() => jobs.id),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    dayKey: text("day_key").notNull(),
+    sentAt: at("sent_at"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.jobId, table.workerId] }),
+    index("job_push_deliveries_worker_day_idx").on(table.workerId, table.dayKey),
+  ],
 );
 
 /**

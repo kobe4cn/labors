@@ -225,6 +225,20 @@
       "when": 1797053277984,
       "tag": "0031_empty_terror",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797057302435,
+      "tag": "0032_users_lang_zh_tw_to_zh_cn",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1797060549360,
+      "tag": "0033_job_push_deliveries",
+      "breakpoints": true
     }
   ]
 }
