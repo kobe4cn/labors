@@ -137,12 +137,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (job === undefined) {
     throw data(null, { status: 404 });
   }
-  // 地址（#577）：Acceptance 之前、Dispute 未结案时 getJobContact 给全
+  // 地址（#577）：Acceptance 之前、Dispute 未结案时 getJobAddress 给全
   // 四字段；之后（或不是本单 Worker）返回 undefined，退回 Job 视图里
   // 对所有人可见的 suburb / city（JOB_FIELD_ACCESS 的 public 字段）。
-  // 电话任何时候都不下发（#577 用户决定）：不展开 contact 对象、不取
-  // contact.phone，字段逐个写。
-  const contact = await commands.getJobContact(assignment.jobId);
+  // 页面不查电话（#577 用户决定：任何时候都不下发）：getJobAddress
+  // 只返回地址四字段，不会走到 getJobContactPhone；字段逐个写、
+  // 不展开对象。
+  const contact = await commands.getJobAddress(assignment.jobId);
   const address = {
     street: contact?.street ?? null,
     suburb: contact?.suburb ?? job.addressSuburb ?? null,

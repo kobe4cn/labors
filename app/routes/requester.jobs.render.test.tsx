@@ -128,16 +128,17 @@ describe("/requester/jobs 空状态与发布入口（AC3）", () => {
 
     expect(html).toContain("No jobs yet");
     expect(html).toContain("Post your first job and workers can grab it.");
-    // 空状态按钮与顶栏「发布工单」都指向发布页。
-    expect(html.match(/href="\/requester\/jobs\/new"/g)).toHaveLength(2);
+    // 空状态按钮、外壳顶栏「发布工单」按钮、导航发布项（PC 顶栏 + 手机底栏，#799）都指向发布页。
+    expect(html.match(/href="\/requester\/jobs\/new"/g)).toHaveLength(4);
     expect(html).not.toContain("<table");
     expect(html).not.toContain("Garden tidy-up");
   });
 
-  it("有工单时只有顶栏「发布工单」一个发布入口", () => {
+  it("有工单时没有空状态按钮：只剩外壳顶栏「发布工单」按钮与导航两处发布项", () => {
     const html = renderJobs(ROWS, "en");
 
-    expect(html.match(/href="\/requester\/jobs\/new"/g)).toHaveLength(1);
+    // 外壳顶栏「发布工单」按钮（postJobTo）+ 导航发布项（PC 顶栏 + 手机底栏，#799）。
+    expect(html.match(/href="\/requester\/jobs\/new"/g)).toHaveLength(3);
   });
 
   it("中文空状态文案与「发布工单」入口", () => {
@@ -145,6 +146,6 @@ describe("/requester/jobs 空状态与发布入口（AC3）", () => {
 
     expect(html).toContain("还没有工单");
     expect(html).toContain("发布第一单，工人就可以抢单。");
-    expect(html.match(/href="\/requester\/jobs\/new"/g)).toHaveLength(2);
+    expect(html.match(/href="\/requester\/jobs\/new"/g)).toHaveLength(4);
   });
 });

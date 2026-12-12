@@ -414,7 +414,7 @@ test.describe.serial("主链路", () => {
 
   // #797（外壳导航 1/3）：没有页面的入口先隐藏——PC 顶栏不再有
   // Saved workers / Billing，手机底栏只剩 Jobs 与 Post 两项（Favorites /
-  //「我的」没有页面）；发布项还没有发布页路由，仍是禁用项（#682 下一片）。
+  //「我的」没有页面）；发布项自 #799 起链接到发布页，不再是禁用项。
   test("Requester 外壳导航：PC 顶栏与手机底栏只留有页面的入口（#797）", async () => {
     const page = requesterPage!;
     await page.goto("/requester/jobs");
@@ -422,7 +422,7 @@ test.describe.serial("主链路", () => {
     const nav = page.getByRole("navigation", {
       name: "Requester main navigation",
     });
-    await expect(nav.getByRole("link")).toHaveCount(1);
+    await expect(nav.getByRole("link")).toHaveCount(2);
     await expect(nav.getByText("Saved workers")).toHaveCount(0);
     await expect(nav.getByText("Billing")).toHaveCount(0);
 
@@ -431,9 +431,58 @@ test.describe.serial("主链路", () => {
     const mobileNav = page.locator(
       'nav[aria-label="Requester mobile navigation"]',
     );
-    await expect(mobileNav.locator("a")).toHaveCount(1);
+    await expect(mobileNav.locator("a")).toHaveCount(2);
     await expect(mobileNav.getByText("Saved")).toHaveCount(0);
     await expect(mobileNav.getByText("Me")).toHaveCount(0);
+  });
+
+  // #799（外壳导航 3/3）：当前项按页面切换——发布页高亮发布项（PC 顶栏
+  // 与手机底栏各一个 aria-current），其余 Requester 页面高亮「我的工单」。
+  test("Requester 外壳导航：发布页高亮发布项，其余页面高亮 My jobs（#799）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    // 发布页有两个指向 /requester/jobs/new 的链接（顶栏右侧 Post a job
+    // 按钮与导航项），当前项用 aria-current 定位，不按文案找唯一一个。
+    const nav = page.getByRole("navigation", {
+      name: "Requester main navigation",
+    });
+    await expect(nav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/jobs/new",
+    );
+    const myJobs = nav.getByRole("link", { name: "My jobs" });
+    await expect(myJobs).not.toHaveAttribute("aria-current", "page");
+    // 手机底栏在桌面视口隐藏，但 aria-current 仍在 DOM 里（md:hidden 只
+    // 是 CSS 显隐）。
+    const mobileNav = page.locator(
+      'nav[aria-label="Requester mobile navigation"]',
+    );
+    await expect(mobileNav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/jobs/new",
+    );
+
+    // 点「我的工单」回列表页：当前项切回去，发布项不再带 aria-current。
+    await myJobs.click();
+    await expect(page).toHaveURL(/\/requester\/jobs$/);
+    await expect(myJobs).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Post a job" }),
+    ).not.toHaveAttribute("aria-current", "page");
+    await expect(mobileNav.locator('a[aria-current="page"]')).toHaveAttribute(
+      "href",
+      "/requester/jobs",
+    );
+
+    // zh-CN：发布页「发布工单」高亮（看完切回 en，不把语言偏好漏给后面）。
+    // 导航的 aria-label 也随语言变（「Requester 主导航」），这段用 header nav
+    // 定位，不按可访问名找。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await expect(
+      page.locator("header nav").getByRole("link", { name: "发布工单" }),
+    ).toHaveAttribute("aria-current", "page");
+    await switchLang(page, "en", "/requester/jobs/new");
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
@@ -735,9 +784,13 @@ test.describe.serial("主链路", () => {
     // 地址（#577，票面 Browser check）：Acceptance 之前显示完整地址
     //（街道、suburb、city、postcode，夹具地址见 support/flow.ts），页面
     // 里没有 requester 电话（任何时候都不下发）。标签与数值是同一段落
-    // 里的两个节点（「Address1 Smoke Test Lane…」），断言分开写（写法
-    // 同上面的质保期）。
-    await expect(page.getByText("Address")).toBeVisible();
+    // 里的两个节点（段落全文「Address1 Smoke Test Lane…」），断言分开
+    // 写（写法同上面的质保期）。标签用锚定段首的 /^Address/ 匹配段落：
+    // getByText 的 exact 匹配对的是元素全文，段落全文多了地址，命中不
+    // 了「Address」（#801，验收后那一步同写法）。
+    await expect(
+      page.locator("p", { hasText: /^Address/ }),
+    ).toBeVisible();
     await expect(
       page.getByText("1 Smoke Test Lane, Mount Wellington, Auckland, 1060"),
     ).toBeVisible();
@@ -2468,12 +2521,19 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Warranty ends")).toBeVisible();
     await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
     // 地址（#577）：Acceptance 之后只剩 suburb 和 city，街道与 postcode
-    // 不再出现，电话仍然没有。
+    // 不再出现，电话仍然没有。地址值是 <span> 的完整文本，用 exact: true
+    // 精确匹配：postcode 泄露（span 变成「…, Auckland, 1060」）时匹配不
+    // 上、这一步变红（#801）。标签与数值是同一段落里的两个节点（段落全
+    // 文「AddressMount Wellington, Auckland」），getByText 的 exact 匹配
+    // 的是元素全文、命中不了「Address」，标签改用锚定段首的 /^Address/
+    // 匹配段落（grabbed 那一步同写法）。
     await expect(
-      page.getByText("Mount Wellington, Auckland"),
+      page.locator("p", { hasText: /^Address/ }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Mount Wellington, Auckland", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText("1 Smoke Test Lane")).toHaveCount(0);
-    await expect(page.getByText("1060", { exact: true })).toHaveCount(0);
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
@@ -2972,8 +3032,11 @@ test.describe.serial("主链路", () => {
   // electrician（不在 30 天提醒期），链接旁不该出现「Needs attention」
   // 标记；提醒期的正反两态在路由测试里用假时钟覆盖（e2e 推不动系统
   // 时间）。单跑（-g 过滤）时 worker-1 没有 Credential，同样不提醒。
-  test("Worker 设置页：「我的 Credential」链接进 credentials 页，无提醒时不出现标记（#761）", async () => {
+  test("Worker 设置页：「我的 Credential」链接进 credentials 页，无提醒时不出现标记（#761 #762）", async () => {
     const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过，不登录会 302 到
+    // /login（#651 同款）；主链路完整跑时再登一次无害。
+    await login(page, WORKER_PHONE, "/worker/me");
     await page.goto("/worker/me");
 
     const link = page.getByRole("link", { name: "My credentials", exact: true });
@@ -2987,6 +3050,18 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: "My credentials" }).first(),
     ).toBeVisible();
+
+    // #762：credentials 页的外壳顶栏也切成本页标题（不再沿用「我的
+    // 设置」），底栏仍高亮「我的」、「抢单」不高亮；header h1 限定在
+    // 顶栏，与页面自己的 PageHeader 区分开。
+    await expect(page.locator("header h1")).toHaveText("My credentials");
+    const nav = page.locator("nav[aria-label]");
+    await expect(
+      nav.getByRole("link", { name: "Me", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Jobs", exact: true }),
+    ).not.toHaveAttribute("aria-current", "page");
   });
 
   // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好
@@ -3063,9 +3138,11 @@ test.describe.serial("主链路", () => {
     const page = worker2Page!;
     const response = await page.goto("/worker/credentials");
     expect(response?.status()).toBe(200);
+    // #762 起外壳顶栏的 h1 也是本页标题：顶栏与页面 PageHeader 各一个。
+    // Worker 外壳没有 <main> 可限定范围，直接断言恰好两个。
     await expect(
       page.getByRole("heading", { level: 1, name: "My credentials" }),
-    ).toBeVisible();
+    ).toHaveCount(2);
     // 空态 + 隐私：没有 worker-1 的记录（记录卡标题是 h2，类型名还会出现在
     // 下拉 option 里，不能按整页文本找），也没有任何证件照片（无 img）。
     await expect(page.getByText("No credentials yet")).toBeVisible();

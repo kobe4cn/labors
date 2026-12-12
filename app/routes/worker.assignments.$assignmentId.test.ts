@@ -214,6 +214,56 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     spy.mockRestore();
   });
 
+  it("loader 用 getJobAddress 取地址：页面加载时 getJobContactPhone 调用 0 次（#800，#577 页面不查电话）", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // getServerMarketplace 每次调用都新建 marketplace 实例（mock 工厂里
+    // withInstantPayment 返回展开后的新对象），不能在外面 spy 实例：
+    // 在模块导出上包一层，调原实现拿到实例、在实例上 spy
+    // getJobContactPhone 后原样返回，loader 用的就是被 spy 的那个。
+    const marketplaceServer = await import("../core/marketplace.server");
+    const original = marketplaceServer.getServerMarketplace;
+    const spied: Array<ReturnType<typeof original>> = [];
+    const spy = vi
+      .spyOn(marketplaceServer, "getServerMarketplace")
+      .mockImplementation(() => {
+        const marketplace = original();
+        spied.push(marketplace);
+        vi.spyOn(marketplace, "getJobContactPhone");
+        return marketplace;
+      });
+
+    try {
+      const result = (await loader(
+        assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as {
+        address: {
+          street: string | null;
+          suburb: string | null;
+          city: string | null;
+          postcode: string | null;
+        };
+      };
+
+      // 页面照常拿到完整地址（getJobAddress 生效），但全程没查电话：
+      // 去掉「换用 getJobAddress」（改回 getJobContact）这条会变红。
+      expect(result.address).toMatchObject({
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      });
+      expect(spied.length).toBeGreaterThan(0);
+      for (const marketplace of spied) {
+        expect(marketplace.getJobContactPhone).not.toHaveBeenCalled();
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("显示工单标题（取自 Job）、grabbed 状态、Job 的时间窗", async () => {
     const { loader, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
