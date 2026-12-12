@@ -683,6 +683,17 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
     );
   }
 
+  /** 按可见 label 文本找字段控件的 id（Field 的 label for 指向控件 id，
+   * 错误段落 id 是 `${id}-error`）。找不到直接抛错，别让后续断言拿
+   * undefined 静默通过。 */
+  function fieldIdByLabel(html: string, label: string): string {
+    const id = html.match(
+      new RegExp(`<label[^>]*for="([^"]+)"[^>]*>${label}</label>`),
+    )?.[1];
+    if (!id) throw new Error(`label not found in html: ${label}`);
+    return id;
+  }
+
   it("选 Delivery：渲染 7 个送货输入框与取货 / 送达地址小标题（属性对齐服务端上限）", () => {
     const html = renderNewJob(true, "en", {
       errors: {},
@@ -741,7 +752,20 @@ describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
     expect(html).toContain('value="128 Ponsonby Road"');
     expect(html).toContain('value="2 boxes"');
     expect(html).toContain('value="20"');
-    expect(html).toContain("This field is required.");
+    // 错误文案按字段定位（#832）：先按可见 label 找到 Pickup reference 的
+    // 控件 id，断言 This field is required. 就在这个字段的错误段落
+    // <p id="{id}-error"> 里。useId 的 id 含 «» 等特殊字符，用字符串
+    // 包含取段落，不把 id 拼进正则。
+    const pickupId = fieldIdByLabel(html, "Pickup reference");
+    const errorStart = html.indexOf(`<p id="${pickupId}-error"`);
+    expect(errorStart).toBeGreaterThanOrEqual(0);
+    expect(html.slice(errorStart, html.indexOf("</p>", errorStart))).toContain(
+      "This field is required.",
+    );
+    // 反证：错误只挂 Pickup reference，另一个送货字段（Drop-off street
+    // address）没有错误元素。
+    const dropoffId = fieldIdByLabel(html, "Drop-off street address");
+    expect(html).not.toContain(`<p id="${dropoffId}-error"`);
   });
 
   it("zh-CN：小标题是取货 / 送达地址，deliveryFieldInvalid 显示中文文案", () => {
