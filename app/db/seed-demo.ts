@@ -293,6 +293,23 @@ export async function seedDemo(
   }
 
   const clock = new FakeClock(now);
+  // WORKER_1 要 Grab plumbing 的演示 Job（Fix leaking bathroom tap），
+  // plumbing 预置要求 plumber（#717）：先造一张有效的演示 Credential。
+  // 幂等靠上面的跳过检查：已有演示 Job 时整批跳过、不会重复插入；id 带
+  // 时间戳（写法同 e2e/support/flow.ts），上次中途失败后重跑不会撞唯一
+  // 约束。
+  await repo.createWorkerCredential({
+    id: `wc-demo-plumber-${now.getTime().toString(36)}`,
+    workerId: WORKER_1,
+    typeId: "plumber",
+    licenceNumber: "PL-DEMO-1",
+    photoRef: await photos.put(PLACEHOLDER_PNG, "image/png"),
+    status: "verified",
+    expiresAt: new Date(now.getTime() + 365 * 24 * 3600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: now,
+    submittedAt: now,
+  });
   // #693：Fake 网关下模拟支付 webhook，发布后立即确认支付。
   const marketplace = withInstantPayment(createMarketplace({
     clock,

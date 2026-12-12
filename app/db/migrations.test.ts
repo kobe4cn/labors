@@ -176,3 +176,51 @@ describe("迁移白名单只放行 0032 的那一句 UPDATE users SET lang（#58
     ).toBeGreaterThan(0);
   });
 });
+
+describe("迁移白名单只放行 0037 的四句预置 UPDATE（#183 / #717 持牌类接单门槛）", () => {
+  const whitelistedSql = [
+    "UPDATE \"categories\" SET \"required_credential\" = 'police-vetting' WHERE \"id\" = 'locksmith' AND \"required_credential\" IS NULL;",
+    "UPDATE \"categories\" SET \"required_credential\" = 'plumber' WHERE \"id\" = 'plumbing' AND \"required_credential\" IS NULL;",
+    "UPDATE \"categories\" SET \"required_credential\" = 'electrician' WHERE \"id\" = 'electrical' AND \"required_credential\" IS NULL;",
+    "UPDATE \"categories\" SET \"required_credential\" = 'gasfitter' WHERE \"id\" = 'gasfitting' AND \"required_credential\" IS NULL;",
+  ].join("\n--> statement-breakpoint\n");
+
+  it("四句在 0037_ 文件里放行", () => {
+    expect(forbiddenIn("0037_anything.sql", whitelistedSql)).toEqual([]);
+  });
+
+  it("同样的 UPDATE 出现在别的文件前缀下仍然被拦", () => {
+    for (const file of ["0038_next_one.sql", "0032_anything.sql"]) {
+      const violations = forbiddenIn(file, whitelistedSql);
+      expect(violations.length).toBeGreaterThan(0);
+      expect(violations.join("；")).toContain("UPDATE");
+    }
+  });
+
+  it("改了类别、Credential 或去掉 IS NULL 条件就失败", () => {
+    for (const sql of [
+      whitelistedSql.replace("'plumbing'", "'gardening'"),
+      whitelistedSql.replace("'plumber'", "'public-liability'"),
+      whitelistedSql.replace(" AND \"required_credential\" IS NULL", ""),
+    ]) {
+      expect(forbiddenIn("0037_anything.sql", sql).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("白名单文件里另有一句 UPDATE 也失败", () => {
+    const sql = `${whitelistedSql}\n--> statement-breakpoint\nUPDATE "jobs" SET "status" = 'open';`;
+    expect(forbiddenIn("0037_anything.sql", sql).length).toBeGreaterThan(0);
+  });
+
+  it("真实的 0037 迁移确实依赖白名单：换个文件名扫就报违规", () => {
+    const files = migrationFiles().filter((name) => name.startsWith("0037_"));
+    expect(files, "drizzle/ 下应有且只有一个 0037_ 迁移").toHaveLength(1);
+    const sql = readFileSync(`drizzle/${files[0]}`, "utf8");
+    expect(forbiddenIn(files[0], sql)).toEqual([]);
+    expect(sql.match(/UPDATE/g)).toHaveLength(4);
+    // 同一内容换成别的文件名就必须报违规——去掉白名单逻辑时这条变红
+    expect(
+      forbiddenIn("0099_not_whitelisted.sql", sql).length,
+    ).toBeGreaterThan(0);
+  });
+});

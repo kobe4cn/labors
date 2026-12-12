@@ -79,7 +79,7 @@ _Avoid_: 预约时间、Schedule、Slot
 _Avoid_: 提货码、Order number、PO
 
 **Category**:
-平台统一维护的 Job 工作类别，如送货、搬运、家政清洁、园艺、一般维修、开锁，以及水、电、燃气等持牌类；决定质保期、Call-out Fee、凭证要求（含完工照片的最少张数，默认 2 张）和接单所需的 Credential。名称来源：预置类目的文案在 i18n 字典，运营后台新增的类目名称存在 `categories.names`（ADR 0008）。
+平台统一维护的 Job 工作类别，如送货、搬运、家政清洁、园艺、一般维修、开锁，以及水、电、燃气等持牌类；决定质保期、Call-out Fee、凭证要求（含完工照片的最少张数，默认 2 张）和接单所需的 Credential。名称来源：预置类目的文案在 i18n 字典，运营后台新增的类目名称存在 `categories.names`（ADR 0008）。预置的接单所需 Credential：开锁 locksmith→Police Vetting、水暖 plumbing→plumber、电工 electrical→electrician、燃气 gasfitting→gasfitter，其余预置不设（发布时并进 Job 的 requiredCredentials）。
 _Avoid_: 工种、Skill、Tag、Service type
 
 **Price Guide**:

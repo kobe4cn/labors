@@ -406,11 +406,20 @@ describePg("categories 预置（迁移写入）", () => {
     expect(rows).toHaveLength(15);
     expect(rows).toEqual([...PRESET_CATEGORIES]);
     // 迁移 0015 只加列不回填：预置 15 行的名称继续走 i18n 字典，
-    // 读回不该有 names 键（#361）。迁移 0035 同理：预置不设接单门槛
-    //（#716）。toEqual 分不清 undefined，得逐行查键。
+    // 读回不该有 names 键（#361）。迁移 0035 加列（#716）、0037 给四个
+    // 持牌类预置写接单所需 Credential（#717），其余 11 行不设；
+    // toEqual 分不清 undefined，得逐行查键。
+    const licensed = new Set([
+      "locksmith",
+      "plumbing",
+      "electrical",
+      "gasfitting",
+    ]);
     for (const row of rows) {
       expect(row).not.toHaveProperty("names");
-      expect(row).not.toHaveProperty("requiredCredential");
+      if (!licensed.has(row.id)) {
+        expect(row).not.toHaveProperty("requiredCredential");
+      }
     }
   });
 
