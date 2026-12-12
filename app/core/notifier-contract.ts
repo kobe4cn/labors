@@ -1,11 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Notifier } from "./ports";
+import { MAX_NOTIFICATION_PAGE_LIMIT } from "./ports";
 
 /**
  * Notifier 契约用例（#536）：同一套用例分别跑 FakeNotifier
- * （app/core/fakes.test.ts），保证「按用户读、未读数、标记已读」的
- * 行为在实现之间一致；通知箱的 PostgreSQL 持久化是后续票，落地时在
+ * （app/core/fakes.test.ts），保证「按用户分页读、未读数、标记已读、
+ * 取本人单条」的行为在实现之间一致（分页与 findFor 是 #653 加的）；
+ * 通知箱的 PostgreSQL 持久化是后续票，落地时在
  * app/db/postgres-repository.test.ts 里跑同一套契约（照
  * repositoryContract / photoStoreContract 的先例，PG 用例只能放那个
  * 文件，见 #129）。本文件不是测试文件（名字不带 .test.），由各实现的
@@ -40,24 +42,24 @@ export function notifierContract(
         assignmentId: "a-2",
       });
 
-      expect((await notifier.listFor("u1")).map((n) => n.event)).toEqual([
+      expect((await notifier.listFor("u1", { limit: 50 })).map((n) => n.event)).toEqual([
         { kind: "evidenceSubmitted", jobId: "job-2", assignmentId: "a-2" },
         { kind: "jobGrabbed", jobId: "job-1" },
       ]);
-      expect((await notifier.listFor("u2")).map((n) => n.event)).toEqual([
+      expect((await notifier.listFor("u2", { limit: 50 })).map((n) => n.event)).toEqual([
         { kind: "chatMessage", assignmentId: "a-1" },
       ]);
-      expect(await notifier.listFor("u3")).toEqual([]);
+      expect(await notifier.listFor("u3", { limit: 50 })).toEqual([]);
     });
 
     it("newJobAvailable 事件写入后能按本人读回，其他用户看不到（#647）", async () => {
       await notifier.publish("u1", { kind: "newJobAvailable", jobId: "job-1" });
       await notifier.publish("u2", { kind: "jobGrabbed", jobId: "job-2" });
 
-      expect((await notifier.listFor("u1")).map((n) => n.event)).toEqual([
+      expect((await notifier.listFor("u1", { limit: 50 })).map((n) => n.event)).toEqual([
         { kind: "newJobAvailable", jobId: "job-1" },
       ]);
-      expect((await notifier.listFor("u2")).map((n) => n.event)).toEqual([
+      expect((await notifier.listFor("u2", { limit: 50 })).map((n) => n.event)).toEqual([
         { kind: "jobGrabbed", jobId: "job-2" },
       ]);
     });
@@ -65,7 +67,7 @@ export function notifierContract(
     it("Notification 带 id、userId、event、createdAt，未读时 readAt 为 null", async () => {
       await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
 
-      const list = await notifier.listFor("u1");
+      const list = await notifier.listFor("u1", { limit: 50 });
       expect(list).toHaveLength(1);
       expect(list[0]).toEqual({
         id: expect.any(String),
@@ -74,6 +76,116 @@ export function notifierContract(
         createdAt: expect.any(Date),
         readAt: null,
       });
+    });
+
+    it("listFor 分页：只取本人最新的 limit 条，新的在前（#653）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u2", { kind: "chatMessage", assignmentId: "a-1" });
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-3" });
+      await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-2" });
+
+      // u1 有 3 条，新的在前：a-2、job-3、job-1；limit 2 只取前两条
+      expect(
+        (await notifier.listFor("u1", { limit: 2 })).map((n) => n.event),
+      ).toEqual([
+        { kind: "chatMessage", assignmentId: "a-2" },
+        { kind: "jobGrabbed", jobId: "job-3" },
+      ]);
+      // limit 大于本人通知数时返回全部
+      expect(await notifier.listFor("u1", { limit: 50 })).toHaveLength(3);
+      expect(await notifier.listFor("u3", { limit: 50 })).toEqual([]);
+    });
+
+    it("listFor 的 before 是本人的通知 id：返回严格更早的、最多 limit 条（#653）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u2", { kind: "jobGrabbed", jobId: "job-5" });
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-2" });
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-3" });
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-4" });
+
+      // u1 的 4 条新的在前：job-4、job-3、job-2、job-1
+      const list = await notifier.listFor("u1", { limit: 50 });
+      expect(list.map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-4" },
+        { kind: "jobGrabbed", jobId: "job-3" },
+        { kind: "jobGrabbed", jobId: "job-2" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+
+      // before 是 job-3：更早的是 job-2、job-1，limit 2 恰好全拿
+      expect(
+        (await notifier.listFor("u1", { limit: 2, before: list[1].id })).map(
+          (n) => n.event,
+        ),
+      ).toEqual([
+        { kind: "jobGrabbed", jobId: "job-2" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+      // limit 1 只拿更早里最新的那条（job-2）
+      expect(
+        (await notifier.listFor("u1", { limit: 1, before: list[1].id })).map(
+          (n) => n.event,
+        ),
+      ).toEqual([{ kind: "jobGrabbed", jobId: "job-2" }]);
+      // before 是最新的那条：返回其余更早的，不含游标自己
+      expect(
+        (await notifier.listFor("u1", { limit: 3, before: list[0].id })).map(
+          (n) => n.event,
+        ),
+      ).toEqual([
+        { kind: "jobGrabbed", jobId: "job-3" },
+        { kind: "jobGrabbed", jobId: "job-2" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+      // before 是最旧的那条：没有更早的，返回空
+      expect(await notifier.listFor("u1", { limit: 50, before: list[3].id })).toEqual([]);
+    });
+
+    it("listFor 的 limit 不是 1 到上限的整数时抛 RangeError，两个实现一致（#780 审查）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      for (const limit of [0, -1, 2.5, Number.NaN, MAX_NOTIFICATION_PAGE_LIMIT + 1]) {
+        await expect(notifier.listFor("u1", { limit })).rejects.toBeInstanceOf(RangeError);
+      }
+      expect(
+        await notifier.listFor("u1", { limit: MAX_NOTIFICATION_PAGE_LIMIT }),
+      ).toHaveLength(1);
+    });
+
+    it("listFor 的 before 是别人的或不存在的通知 id：返回空数组，不把别人的通知漏出来（#653）", async () => {
+      // u1 的通知先发（seq 更小）、u2 的后发：如果实现只比 seq 不比
+      // user_id，u1 的行会落进「比 u2 的游标更早」的范围里被漏出来。
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+      await notifier.publish("u2", { kind: "jobGrabbed", jobId: "job-2" });
+      const otherItem = (await notifier.listFor("u2", { limit: 50 }))[0];
+      expect(otherItem.event).toEqual({ kind: "jobGrabbed", jobId: "job-2" });
+
+      expect(
+        await notifier.listFor("u1", { limit: 50, before: otherItem.id }),
+      ).toEqual([]);
+      expect(
+        await notifier.listFor("u1", { limit: 50, before: "no-such-id" }),
+      ).toEqual([]);
+    });
+
+    it("findFor 只返回本人的通知，别人的和不存在的 id 都返回 undefined（#653）", async () => {
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u2", { kind: "chatMessage", assignmentId: "a-1" });
+      const own = (await notifier.listFor("u1", { limit: 50 }))[0];
+      const other = (await notifier.listFor("u2", { limit: 50 }))[0];
+
+      expect(await notifier.findFor("u1", own.id)).toEqual({
+        id: own.id,
+        userId: "u1",
+        event: { kind: "jobGrabbed", jobId: "job-1" },
+        createdAt: expect.any(Date),
+        readAt: null,
+      });
+      // u2 想拿 u1 的通知：返回 undefined
+      expect(await notifier.findFor("u2", own.id)).toBeUndefined();
+      // u1 想拿 u2 的通知：同样 undefined
+      expect(await notifier.findFor("u1", other.id)).toBeUndefined();
+      expect(await notifier.findFor("u1", "no-such-id")).toBeUndefined();
     });
 
     it("unreadCount 只数本人的未读", async () => {
@@ -91,10 +203,10 @@ export function notifierContract(
       await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-2" });
 
       // 新的在前：第一条是 job-2
-      const newer = (await notifier.listFor("u1"))[0];
+      const newer = (await notifier.listFor("u1", { limit: 50 }))[0];
       expect(await notifier.markRead("u1", newer.id)).toBe(true);
       expect(await notifier.unreadCount("u1")).toBe(1);
-      const after = (await notifier.listFor("u1")).find(
+      const after = (await notifier.listFor("u1", { limit: 50 })).find(
         (n) => n.id === newer.id,
       );
       expect(after?.readAt).toBeInstanceOf(Date);
@@ -102,19 +214,19 @@ export function notifierContract(
 
     it("markRead 自己的已读通知再标一次：仍返回 true，未读数与 readAt 都不变", async () => {
       await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
-      const item = (await notifier.listFor("u1"))[0];
+      const item = (await notifier.listFor("u1", { limit: 50 }))[0];
       expect(await notifier.markRead("u1", item.id)).toBe(true);
-      const readAt = (await notifier.listFor("u1"))[0].readAt;
+      const readAt = (await notifier.listFor("u1", { limit: 50 }))[0].readAt;
 
       expect(await notifier.markRead("u1", item.id)).toBe(true);
       expect(await notifier.unreadCount("u1")).toBe(0);
-      expect((await notifier.listFor("u1"))[0].readAt).toEqual(readAt);
+      expect((await notifier.listFor("u1", { limit: 50 }))[0].readAt).toEqual(readAt);
     });
 
     it("markRead 标别人的或不存在的 id：返回 false、不改任何数据、对方未读数不变", async () => {
       await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
       await notifier.publish("u2", { kind: "jobGrabbed", jobId: "job-2" });
-      const u1Item = (await notifier.listFor("u1"))[0];
+      const u1Item = (await notifier.listFor("u1", { limit: 50 }))[0];
 
       // u2 想标 u1 的通知；u1 想标不存在的 id
       expect(await notifier.markRead("u2", u1Item.id)).toBe(false);
@@ -123,7 +235,9 @@ export function notifierContract(
       expect(await notifier.unreadCount("u1")).toBe(1);
       expect(await notifier.unreadCount("u2")).toBe(1);
       expect(
-        (await notifier.listFor("u1")).find((n) => n.id === u1Item.id)?.readAt,
+        (await notifier.listFor("u1", { limit: 50 })).find(
+          (n) => n.id === u1Item.id,
+        )?.readAt,
       ).toBeNull();
     });
   });
