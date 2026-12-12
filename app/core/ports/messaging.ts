@@ -29,8 +29,17 @@ export interface Notification {
 export interface Notifier {
   /** 发一条结构化通知事件。 */
   publish(userId: string, event: NotificationEvent): Promise<void>;
-  /** 该用户的通知，新的在前。 */
-  listFor(userId: string): Promise<Notification[]>;
+  /**
+   * 该用户的通知，新的在前。page.limit 是本页条数上限；page.before
+   * 是不透明游标（一条通知的 id），只返回比它严格更早的。before 不
+   * 属于这个用户（别人的通知 id）或不存在时返回 []，不会把别人的
+   * 通知漏出来。PostgreSQL 版会跳过坏行（记日志），返回条数可能
+   * 少于 limit。
+   */
+  listFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<Notification[]>;
   /** 该用户的未读数。 */
   unreadCount(userId: string): Promise<number>;
   /**
@@ -38,6 +47,11 @@ export interface Notifier {
    * 数据；自己的已读通知再标一次返回 true。
    */
   markRead(userId: string, id: string): Promise<boolean>;
+  /**
+   * 拿这个用户的一条通知：不存在或不属于这个用户时返回
+   * undefined（通知页 action 拿事件、拼跳转地址用）。
+   */
+  findFor(userId: string, id: string): Promise<Notification | undefined>;
 }
 
 /** 短信渠道：验证码的发送口（#7 的决定：验证码走短信）。 */

@@ -43,12 +43,30 @@ export class FakeNotifier implements Notifier {
     });
   }
 
-  async listFor(userId: string): Promise<Notification[]> {
+  async listFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<Notification[]> {
     // 新的在前：倒着取插入顺序，同一毫秒内的先后也稳定
-    return this.items
-      .filter((n) => n.userId === userId)
-      .reverse()
-      .map(copyNotification);
+    const own = this.items.filter((n) => n.userId === userId).reverse();
+    if (page.before !== undefined) {
+      // before 虽是游标，但只能用本人的通知定位：别人的 id 或不存在
+      // 时没有更早可返回，返回 []（不把别人的通知当游标用）。
+      const cursor = own.findIndex((n) => n.id === page.before);
+      if (cursor === -1) {
+        return [];
+      }
+      return own.slice(cursor + 1, cursor + 1 + page.limit).map(copyNotification);
+    }
+    return own.slice(0, page.limit).map(copyNotification);
+  }
+
+  async findFor(
+    userId: string,
+    id: string,
+  ): Promise<Notification | undefined> {
+    const item = this.items.find((n) => n.id === id && n.userId === userId);
+    return item === undefined ? undefined : copyNotification(item);
   }
 
   async unreadCount(userId: string): Promise<number> {

@@ -2747,12 +2747,12 @@ describePg("PostgresNotifier（#538）", () => {
   it("重启后仍在：实例 A 写入并标已读，新实例 B 读到同样的通知、已读状态和未读数", async () => {
     const a = new PostgresNotifier(pool, () => NOTIFY_NOW);
     await a.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
-    const written = (await a.listFor("u1"))[0];
+    const written = (await a.listFor("u1", { limit: 50 }))[0];
     expect(await a.markRead("u1", written.id)).toBe(true);
 
     // 新实例模拟重启后的进程：数据库还是同一个，适配器是新建的。
     const b = new PostgresNotifier(pool, () => NOTIFY_NOW);
-    expect(await b.listFor("u1")).toEqual([
+    expect(await b.listFor("u1", { limit: 50 })).toEqual([
       {
         id: written.id,
         userId: "u1",
@@ -2764,14 +2764,70 @@ describePg("PostgresNotifier（#538）", () => {
     expect(await b.unreadCount("u1")).toBe(0);
   });
 
-  it("库里有认不出的 kind：listFor 抛错，不返回 event 为 undefined 的通知", async () => {
+  it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+    // 直接混进一行 kind 是未来版本的：params 里有内容也不该进日志。
     await pool.query(
-      "INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-unknown', 'u1', 'futureKind', '{}'::jsonb, now())",
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-unknown', 'u1', 'futureKind', '{"jobId":"job-leak"}'::jsonb, now())`,
     );
 
-    await expect(new PostgresNotifier(pool).listFor("u1")).rejects.toThrow(
-      /kind 无法识别/,
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "jobGrabbed", jobId: "job-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls).toEqual([
+        ["notification row n-unknown: unknownKind"],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("库里 params 缺字段：同样跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    // jobGrabbed 需要 params.jobId：只放别的字段或什么都不放就是坏行。
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-bad-params', 'u1', 'jobGrabbed', '{}'::jsonb, now())`,
     );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls).toEqual([
+        ["notification row n-bad-params: badParams"],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("findFor 碰上坏行：同样记一条日志并返回 undefined（#653）", async () => {
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-unknown', 'u2', 'futureKind', '{}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const found = await new PostgresNotifier(pool).findFor(
+        "u2",
+        "n-unknown",
+      );
+      expect(found).toBeUndefined();
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls).toEqual([
+        ["notification row n-unknown: unknownKind"],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
   });
 
   /** 生产组装同款接线（getServerMarketplace 给 marketplace 注 PostgresNotifier）。 */
