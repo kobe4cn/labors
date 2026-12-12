@@ -580,6 +580,13 @@ export interface Disputes {
    */
   orderRework(operatorId: string, assignmentId: string): Promise<DisputeRecord>;
   /**
+   * 返工提交证据后，Requester 把单子交 Operator 终裁（#549）：Assignment
+   * 从 evidenceSubmitted 送回 disputed，沿用同一条 Dispute 记录（不新建、
+   * 不写任何字段），保留原 disputedAt。之后 Operator 只能提交资金类裁决
+   * （reworkOrderedAt 已设，store.orderRework 会拒绝）。
+   */
+  escalate(requesterId: string, assignmentId: string): Promise<Assignment>;
+  /**
    * 财务确认已提交的资金类裁决：以 clock.now() 为 at 算出
    * disputeSettlementEntries 的分录，与确认留痕（confirmedBy /
    * confirmedAt / resolvedAt）在存储的同一事务里落库。Assignment 保持
@@ -733,6 +740,56 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         );
       }
       return next;
+    },
+
+    async escalate(requesterId, assignmentId) {
+      // 前置全部检查完才碰仓库：被挡下时不留任何写入。不调 ensure、
+      // 不新建记录（终裁沿用 Rework 时 ensure 建的那一条），也不写
+      // Dispute 记录的任何字段——「escalate 过」由 reworkOrderedAt 加
+      // Assignment 状态推断（多实例下只靠持久化状态，不在进程内记）。
+      const assignment = await repo.getAssignment(assignmentId);
+      if (assignment === undefined) {
+        throw new DisputeStateError(assignmentId, "assignment not found");
+      }
+      if (assignment.status !== "evidenceSubmitted") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not evidenceSubmitted`,
+        );
+      }
+      if (assignment.requesterId !== requesterId) {
+        throw new DisputeStateError(
+          assignmentId,
+          "not the requester of this assignment",
+        );
+      }
+      if (assignment.disputedAt === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "assignment has never been disputed",
+        );
+      }
+      const record = await store.get(assignmentId);
+      if (record === undefined || record.reworkOrderedAt === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "no rework order on this dispute",
+        );
+      }
+      // 送回 disputed：保留原 disputedAt（终裁还是同一次 Dispute，#547）。
+      // 返回 undefined 说明与 72 小时自动 Acceptance 并发时输了（快照上的
+      // evidenceSubmitted 已被推进），抛错交由上层处理。
+      const moved = await repo.transitionAssignment(
+        { ...assignment, status: "disputed" },
+        preconditionOf("evidenceSubmitted", assignment),
+      );
+      if (moved === undefined) {
+        throw new DisputeStateError(
+          assignmentId,
+          "assignment is no longer evidenceSubmitted",
+        );
+      }
+      return moved;
     },
 
     async confirmVerdict(financeOperatorId, assignmentId) {

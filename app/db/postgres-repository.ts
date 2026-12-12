@@ -73,6 +73,14 @@ type Db = NodePgDatabase<typeof schema>;
  */
 const EXCLUSIVE_LOCK_NAMESPACE = 0x4558_434c;
 
+/**
+ * claimJobPush 每日上限计数用的双 int 形式 advisory lock 的命名空间
+ * （"PUSH" 四个字母的 ASCII 字节拼成）。与 exclusive 的键空间不同，
+ * 也与 claimJob 的单参数 hashtext(workerId)（#479）处在不同键空间，
+ * 互不排队。
+ */
+const JOB_PUSH_LOCK_NAMESPACE = 0x5055_5348;
+
 type JobRow = typeof schema.jobs.$inferSelect;
 type JobPaymentRow = typeof schema.jobPayments.$inferSelect;
 type CategoryRow = typeof schema.categories.$inferSelect;
@@ -1553,6 +1561,60 @@ export class PostgresRepository implements Repository {
       })
       .returning();
     return workerProfileFromRow(rows[0]);
+  }
+
+  async listWorkerProfiles(): Promise<WorkerProfile[]> {
+    // 全量拉给 pushNewJob 逐个跑可见性判定（#648）：Worker 量级，
+    // 不在 SQL 里做 Service Area 距离过滤。
+    const rows = await this.db
+      .select()
+      .from(schema.workerProfiles)
+      .orderBy(schema.workerProfiles.userId);
+    return rows.map(workerProfileFromRow);
+  }
+
+  async claimJobPush(input: {
+    jobId: string;
+    workerId: string;
+    dayKey: string;
+    sentAt: Date;
+    dailyLimit?: number;
+  }): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      if (input.dailyLimit !== undefined) {
+        // 同一 Worker 的每日上限「计数 + 写入」串行化（写法同 claimJob
+        // 的 #479）：事务级锁，事务结束自动释放。计数在锁之后，并发
+        // 下第二个事务等锁，拿到时能看到第一个刚提交的记录。
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(${JOB_PUSH_LOCK_NAMESPACE}, hashtext(${input.workerId}))`,
+        );
+        const counted = await tx
+          .select({ total: sql<string>`count(*)` })
+          .from(schema.jobPushDeliveries)
+          .where(
+            and(
+              eq(schema.jobPushDeliveries.workerId, input.workerId),
+              eq(schema.jobPushDeliveries.dayKey, input.dayKey),
+            ),
+          );
+        if (Number(counted[0]?.total ?? 0) >= input.dailyLimit) {
+          return false;
+        }
+      }
+      // (job_id, worker_id) 主键冲突说明这 Worker 对这 Job 已推过：
+      // 多实例并发下也只有一个 insert 返回行。
+      const rows = await tx
+        .insert(schema.jobPushDeliveries)
+        .values({
+          jobId: input.jobId,
+          workerId: input.workerId,
+          dayKey: input.dayKey,
+          sentAt: input.sentAt,
+        })
+        .onConflictDoNothing()
+        .returning({ jobId: schema.jobPushDeliveries.jobId });
+      return rows.length > 0;
+    });
   }
 
   async createWorkerCredential(

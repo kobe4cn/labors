@@ -3432,6 +3432,177 @@ export function repositoryContract(
       });
     });
 
+    describe("新 Job 推送记录（listWorkerProfiles / claimJobPush）", () => {
+      /** 建一个有资料的 Worker；jobPushDeliveries 的两个 FK 都要先有行。 */
+      async function workerWithProfile(phone: string): Promise<string> {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        await repo.saveWorkerProfile({
+          userId: worker.id,
+          homeSuburb: "Ōtāhuhu",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["moving"],
+          equipment: ["ute"],
+        });
+        return worker.id;
+      }
+
+      it("listWorkerProfiles 返回全部已存资料；没存过资料的 Worker 不在其中", async () => {
+        const worker1 = await workerWithProfile("+64211234567");
+        const worker2 = await workerWithProfile("+64211234568");
+        const noProfile = await repo.createUser({
+          phone: "+64211234569",
+          role: "worker",
+        });
+
+        const listed = await repo.listWorkerProfiles();
+        const userIds = listed.map((p) => p.userId);
+        expect(userIds.sort()).toEqual([worker1, worker2].sort());
+        expect(userIds).not.toContain(noProfile.id);
+        // 读回的是副本：改它不影响已存数据（同 getWorkerProfile）。
+        listed[0]!.categoryIds.length = 0;
+        const again = await repo.listWorkerProfiles();
+        expect(again.some((p) => p.categoryIds.length === 0)).toBe(false);
+      });
+
+      it("claimJobPush 首次 true；同一 (jobId, workerId) 再抢 false（换 dayKey 也不行）；另一 Worker 对同一 Job 各自 true", async () => {
+        const worker1 = await workerWithProfile("+64211234567");
+        const worker2 = await workerWithProfile("+64211234568");
+        const job = await repo.saveJob(newJob(1));
+        const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+        expect(
+          await repo.claimJobPush({
+            jobId: job.id,
+            workerId: worker1,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ).toBe(true);
+        // 换 dayKey / sentAt 也不放行：主键是 (job_id, worker_id)。
+        expect(
+          await repo.claimJobPush({
+            jobId: job.id,
+            workerId: worker1,
+            dayKey: "2026-12-09",
+            sentAt: new Date("2026-12-09T08:00:00.000Z"),
+          }),
+        ).toBe(false);
+        expect(
+          await repo.claimJobPush({
+            jobId: job.id,
+            workerId: worker2,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ).toBe(true);
+      });
+
+      it("dailyLimit 达上限：返回 false 且不写入（提高上限再抢同一对能证明没写）；不同 dayKey 不计入", async () => {
+        const worker = await workerWithProfile("+64211234567");
+        const job1 = await repo.saveJob(newJob(1));
+        const job2 = await repo.saveJob(newJob(2));
+        const job3 = await repo.saveJob(newJob(3));
+        const job4 = await repo.saveJob(newJob(4));
+        const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+        // 当天已有 2 条（上限 2）：第 3 条被拒。
+        expect(
+          await repo.claimJobPush({
+            jobId: job1.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ).toBe(true);
+        expect(
+          await repo.claimJobPush({
+            jobId: job2.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ).toBe(true);
+        expect(
+          await repo.claimJobPush({
+            jobId: job3.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+            dailyLimit: 2,
+          }),
+        ).toBe(false);
+        // 被拒的那次没有写入：提高上限再抢同一对 (job3, worker)，
+        // 若刚才偷偷写了行，主键冲突会这里返回 false。
+        expect(
+          await repo.claimJobPush({
+            jobId: job3.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+            dailyLimit: 3,
+          }),
+        ).toBe(true);
+        // 不同 dayKey 的已有记录不计入：新的一天从 0 计数。
+        expect(
+          await repo.claimJobPush({
+            jobId: job4.id,
+            workerId: worker,
+            dayKey: "2026-12-09",
+            sentAt: SENT_AT,
+            dailyLimit: 1,
+          }),
+        ).toBe(true);
+      });
+
+      it("两个 claimJobPush（Promise.all）抢同一 (jobId, workerId)，只有一次成功", async () => {
+        const worker = await workerWithProfile("+64211234567");
+        const job = await repo.saveJob(newJob(1));
+        const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+        const results = await Promise.all([
+          repo.claimJobPush({
+            jobId: job.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+          repo.claimJobPush({
+            jobId: job.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ]);
+        expect(results.filter((claimed) => claimed)).toHaveLength(1);
+        expect(results.filter((claimed) => !claimed)).toHaveLength(1);
+      });
+
+      it("不带 dailyLimit 时不设上限：同一 Worker 一天内可多次（不同 Job）claim 成功", async () => {
+        const worker = await workerWithProfile("+64211234567");
+        const job1 = await repo.saveJob(newJob(1));
+        const job2 = await repo.saveJob(newJob(2));
+        const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+        expect(
+          await repo.claimJobPush({
+            jobId: job1.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ).toBe(true);
+        expect(
+          await repo.claimJobPush({
+            jobId: job2.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+          }),
+        ).toBe(true);
+      });
+    });
+
     describe("Credential 类型（listCredentialTypes / getCredentialType / createCredentialType / saveCredentialType）", () => {
       it("预置五类由构造 / 迁移装入：listCredentialTypes 按 sortOrder 升序，与 PRESET_CREDENTIAL_TYPES 一致", async () => {
         const presetIds = new Set(PRESET_CREDENTIAL_TYPES.map((t) => t.id));
