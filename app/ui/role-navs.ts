@@ -41,9 +41,9 @@ export function workerNavItems(lang: Lang): NavItem[] {
 
 /**
  * Requester 的两套导航：PC 顶栏与手机底栏是同一组入口的两套摆法；
- * 「我的工单」两边 key 相同，发布项 PC 用 postJob、手机用 post
- * （发布页两边分别高亮）。收藏、账单、手机「我的」还没有页面，
- * 随 #797 先隐藏（字典键保留，/dev/ui 演示与 #686 还要用）。
+ * 「我的工单」与发布项两边 key 相同（postJob），发布页两边同时高亮
+ * （#799）。收藏、账单、手机「我的」还没有页面，随 #797 先隐藏
+ * （字典键保留，/dev/ui 演示与 #686 还要用）。
  */
 export function requesterNavItems(lang: Lang): {
   nav: NavItem[];
@@ -61,6 +61,7 @@ export function requesterNavItems(lang: Lang): {
         key: "postJob",
         label: t(lang, "common.nav.requester.postJob"),
         icon: Plus,
+        to: "/requester/jobs/new",
       },
     ],
     mobileNav: [
@@ -71,9 +72,10 @@ export function requesterNavItems(lang: Lang): {
         to: "/requester/jobs",
       },
       {
-        key: "post",
+        key: "postJob",
         label: t(lang, "common.nav.requesterMobile.post"),
         icon: Plus,
+        to: "/requester/jobs/new",
       },
     ],
   };
