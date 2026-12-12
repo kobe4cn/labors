@@ -25,8 +25,13 @@ try {
   process.exitCode = result.ok ? 0 : 1;
 } catch (error) {
   // 只打 message：变量解析的错误只含变量名，连库错误不含连接串。
+  // drizzle 把底层错误包成「Failed query: …」，真正原因（连接被拒、
+  // 认证失败、表不存在等）在 cause 里，一并打出便于排查；pg 的错误
+  // 信息不含密码。
   const message = error instanceof Error ? error.message : String(error);
-  console.error(`调度健康检查失败：${message}`);
+  const cause =
+    error instanceof Error && error.cause instanceof Error ? `（原因：${error.cause.message}）` : "";
+  console.error(`调度健康检查失败：${message}${cause}`);
   process.exitCode = 1;
 } finally {
   // 关连接池，否则进程要多挂到池超时才退出。

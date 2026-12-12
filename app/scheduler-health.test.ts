@@ -163,6 +163,12 @@ describe("formatHealthLine", () => {
     );
   });
 
+  it("阈值不是整秒：阈值秒数向下取整（1500ms 显示 1 秒，判定仍以毫秒为准）", () => {
+    expect(formatHealthLine({ ok: true, lagSeconds: 1 }, 1500)).toBe(
+      "距上次推进 1 秒 / 阈值 1 秒",
+    );
+  });
+
   it("从未推进：「从未推进 / 阈值 M 秒」", () => {
     expect(formatHealthLine({ ok: false, lagSeconds: null }, 600000)).toBe(
       "从未推进 / 阈值 600 秒",
