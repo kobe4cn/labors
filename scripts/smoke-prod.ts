@@ -506,6 +506,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       `/requester/jobs/${job.id}`,
       // Requester 的通知列表页（#654）。
       "/requester/notifications",
+      // Requester 的地址查询资源路由（#829）：无页面，只收 POST。
+      "/requester/address-lookup",
       "/operator",
       "/operator/categories",
       "/operator/categories/x",

@@ -18,6 +18,10 @@ export default [
   // 布局 loader（角色门禁）与页面 loader 并行执行，若重定向挂在布局下，
   // 两个 loader 各自抛 redirect / 403 时谁生效取决于完成顺序，行为不确定。
   route("requester", "routes/requester.index.tsx"),
+  // Requester 的地址查询资源路由（#829，#441 拆 2/3）：POST 查 AddressFinder
+  // 候选与解析，没有页面组件。登记在布局外：布局 loader 是页面门禁，资源
+  // 路由不走它，角色与跨站由 action 自己挡。
+  route("requester/address-lookup", "routes/requester.address-lookup.tsx"),
   layout("routes/requester.tsx", [
     route("requester/jobs", "routes/requester.jobs.tsx"),
     route("requester/jobs/new", "routes/requester.jobs.new.tsx"),
