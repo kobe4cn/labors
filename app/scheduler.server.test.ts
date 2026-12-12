@@ -58,6 +58,15 @@ describe("parseAdvanceIntervalMs", () => {
     expectRejectedInterval(raw, raw);
   });
 
+  // 票里点名的两种非字符串：数字 60000、数组 ["60000"]（Number 强转后
+  // 正好是合法值，最容易被误放行）。
+  it.each([
+    { label: "数字 60000", value: 60000 as unknown },
+    { label: '数组 ["60000"]', value: ["60000"] as unknown },
+  ])("$label：非字符串一律抛错", ({ value }) => {
+    expectRejectedInterval(value, "60000");
+  });
+
   // 以下三类复用共用恶意输入用例集（#119），只断言抛错：环境变量理应是
   // string，但解析函数不做类型检查就会把这些值强转后放行（如 [\"60000\"]）。
   it.each(controlChars)("$label：一律抛错", ({ value }) => {
