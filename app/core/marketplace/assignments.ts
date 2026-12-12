@@ -2,6 +2,7 @@
 
 import { validCredentialTypeIdsFor } from "../credential";
 import { missingCredentials } from "../credential-requirement";
+import { validateCompletionNote } from "../completion-note";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
 import type { Cents } from "../money";
@@ -152,9 +153,12 @@ export interface AssignmentCommands {
    * Category 快照的 minPhotos（默认 2，#405），不足抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
    * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
-   * EvidenceRejectedError("capturedOutOfWindow")。被拒时不上传照片、不
-   * 推进状态。有待批准的 Variation 时拒绝（#18）：追加金额还没定，完工
-   * 金额无从算起。
+   * EvidenceRejectedError("capturedOutOfWindow")。说明（note）在写库与
+   * 上传之前经 validateCompletionNote 校验（#753）：text 须为字符串、
+   * trim 后非空、除 TAB/LF/CR 外无控制字符（多行说明放行，口径同
+   * Variation 说明）；不设长度上限、存储不 trim，长度由表单层管，不
+   * 合规抛普通 Error。被拒时不上传照片、不推进状态。有待批准的
+   * Variation 时拒绝（#18）：追加金额还没定，完工金额无从算起。
    */
   submitCompletionEvidence(
     workerId: string,
@@ -388,6 +392,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} has a pending variation; completion evidence cannot be submitted until it is responded to`,
         );
       }
+      // 完工说明先过 Core 层校验（#753）：必须在照片校验、上传和推进
+      // 状态之前——表单层之外还有别的入口直调 Core（seed、脚本），说明
+      // 的形状与底线（非空、除 TAB/LF/CR 外无控制字符）不能只靠表单把
+      // 关。口径见 app/core/completion-note.ts（同 Variation 说明，
+      // 多行放行；Core 不设长度上限）。
+      validateCompletionNote(input.note);
       // 完工照片先过类型与张数上限校验（#138）：必须在下限检查、拍摄
       // 时间核对、定位解析和上传之前——伪造形状的 photos 若漏到
       // input.photos.length 或上传循环，会 TypeError 或留下孤儿照片。
