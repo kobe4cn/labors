@@ -1392,7 +1392,10 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
 
       const result = (await requesterJobDetail.action(
         formActionArgs(job.id, { intent, variationIndex: "0" }, { Cookie: cookie }),
-      )) as { data: { conflict: boolean; intent: string }; init: ResponseInit };
+      )) as unknown as {
+        data: { conflict: boolean; intent?: string };
+        init: ResponseInit;
+      };
 
       expect(result.init.status).toBe(409);
       expect(result.data).toEqual({ conflict: true, intent });
