@@ -13,6 +13,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.metaTitle": "工单详情 · Labors",
   "worker.jobDetail.youReceive": "到手金额",
   "worker.jobDetail.descriptionTitle": "工作内容",
+  // 所需 Credential 列表的标题（#501）；空列表整块不显示。
+  "worker.jobDetail.requiredCredentials": "所需资质",
   "worker.jobDetail.grab": "抢单",
   "worker.jobDetail.taken": "已被抢走",
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
@@ -32,9 +34,11 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "你已有与这张单时间窗口重叠的进行中工单。",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "你进行中的工单数已达到当前等级的同时接单上限。",
-  // 缺少 Job 要求的 Credential（#624）：通用文案，具体列出缺哪几项在 #501。
+  // 缺少 Job 要求的 Credential（#624 / #501）：引导语，冒号后逐项列出
+  // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
-    "你没有这张单要求的资质。",
+    "你没有这张单要求的资质",
+  "worker.jobDetail.applyCredentials": "去申请资质",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
   "worker.assignment.backToJobs": "返回抢单",

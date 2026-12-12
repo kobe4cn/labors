@@ -15,6 +15,8 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.metaTitle": "工單詳情 · Labors",
   "worker.jobDetail.youReceive": "到手金額",
   "worker.jobDetail.descriptionTitle": "工作內容",
+  // 所需 Credential 列表的標題（#501）；空列表整塊不顯示。
+  "worker.jobDetail.requiredCredentials": "所需資質",
   "worker.jobDetail.grab": "搶單",
   "worker.jobDetail.taken": "已被搶走",
   // 本單 Worker 開啟已 Grab 的工單詳情（#578）：入口替代「已被搶走」
@@ -34,9 +36,11 @@ const zhTW: Record<keyof typeof enWorker, string> = {
     "你已有與這張單時間窗口重疊的進行中工單。",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "你進行中的工單數已達到目前等級的同時接單上限。",
-  // 缺少 Job 要求的 Credential（#624）：通用文案，具體列出缺哪幾項在 #501。
+  // 缺少 Job 要求的 Credential（#624 / #501）：引導語，冒號後逐項列出
+  // 缺少項的名稱，再跟「去申請」連結。
   "worker.jobDetail.grabRejected.credentialMissing":
-    "你沒有這張單要求的資質。",
+    "你沒有這張單要求的資質",
+  "worker.jobDetail.applyCredentials": "去申請資質",
   // Assignment 詳情（#235 最小版：標題 + 狀態 + 時間窗口）
   "worker.assignment.metaTitle": "我的工單 · Labors",
   "worker.assignment.backToJobs": "返回搶單",

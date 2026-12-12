@@ -31,12 +31,17 @@ const DETAIL = {
   warrantyDays: 7 as number | null,
   // Requester 评分（#593）：loader 总会下发 { average, count }。
   requesterRating: { average: null as number | null, count: 0 },
+  // 所需 Credential（#501）：loader 总会下发（不要求时空数组）。
+  requiredCredentials: [] as Array<{ id: string; name: string }>,
 };
 
 function renderDetail(
   loaderData: typeof DETAIL,
   lang: Lang = "en",
-  actionData?: { taken: true } | { grabRejected: GrabRejectedCode },
+  actionData?:
+    | { taken: true }
+    | { grabRejected: GrabRejectedCode }
+    | { grabRejected: "credentialMissing"; missing: string[] },
 ): string {
   const Stub = createRoutesStub([
     {
@@ -93,6 +98,24 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     const none = renderDetail({ ...DETAIL, warrantyDays: 0 });
     expect(none).toContain("No warranty");
     expect(none).not.toContain("7 days");
+  });
+
+  it("所需 Credential（#501）：列表非空时显示标题并逐项列出名称；不要求的单整块不显示", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      requiredCredentials: [
+        { id: "electrician", name: "Licensed Electrician" },
+        { id: "police-vetting", name: "Police Vetting" },
+      ],
+    });
+
+    expect(html).toContain("Required credentials");
+    expect(html).toContain("Licensed Electrician");
+    expect(html).toContain("Police Vetting");
+
+    // 空列表（不要求，含没有该键的旧 Job）不渲染这一块。
+    const none = renderDetail(DETAIL);
+    expect(none).not.toContain("Required credentials");
   });
 
   it("未被抓走：底部是唯一的抢单按钮（一个 form，POST 提交）", () => {
@@ -193,12 +216,31 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toContain("已被抢走");
   });
 
-  it("credentialMissing（zh-TW）：显示缺资质的通用文案，按钮仍可点（#624；具体列出缺哪几项在 #501）", () => {
-    const html = renderDetail(DETAIL, "zh-TW", {
-      grabRejected: "credentialMissing",
-    });
+  it("credentialMissing（zh-TW）：alert 列出缺少项的名称并带去申请的链接，按钮仍可点（#501）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        requiredCredentials: [
+          { id: "electrician", name: "持牌電工" },
+          { id: "gasfitter", name: "持牌燃氣工" },
+        ],
+      },
+      "zh-TW",
+      { grabRejected: "credentialMissing", missing: ["gasfitter"] },
+    );
 
-    expect(html).toContain("你沒有這張單要求的資質。");
+    // 引导语（冒号走 common.punct）；alert 里只列缺的那一项——详情区的
+    // 所需列表也列了持牌電工，断言要切出 alert 区块再比对。
+    expect(html).toContain("你沒有這張單要求的資質：");
+    const alert = html.slice(
+      html.indexOf('role="alert"'),
+      html.indexOf("<form"),
+    );
+    expect(alert).toContain("<li>持牌燃氣工</li>");
+    expect(alert).not.toContain("持牌電工");
+    // 去申请的链接指向 /worker/credentials（#620 的页面）。
+    expect(html).toContain('href="/worker/credentials"');
+    expect(html).toContain("去申請資質");
     expect(html).toContain('role="alert"');
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
     expect(html).not.toMatch(/<button[^>]*disabled/);

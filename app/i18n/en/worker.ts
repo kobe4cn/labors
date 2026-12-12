@@ -12,6 +12,8 @@ export default {
   "worker.jobDetail.metaTitle": "Job details · Labors",
   "worker.jobDetail.youReceive": "You receive",
   "worker.jobDetail.descriptionTitle": "Description",
+  // 所需 Credential 列表的标题（#501）；空列表整块不显示。
+  "worker.jobDetail.requiredCredentials": "Required credentials",
   "worker.jobDetail.grab": "Grab this job",
   "worker.jobDetail.taken": "Already grabbed",
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
@@ -31,9 +33,11 @@ export default {
     "You already have a job that overlaps this time window.",
   "worker.jobDetail.grabRejected.concurrencyLimit":
     "You've reached your current tier's limit for jobs in progress.",
-  // 缺少 Job 要求的 Credential（#624）：通用文案，具体列出缺哪几项在 #501。
+  // 缺少 Job 要求的 Credential（#624 / #501）：引导语，冒号后逐项列出
+  // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
-    "You don't have the credentials this job requires.",
+    "You don't have the credentials this job requires",
+  "worker.jobDetail.applyCredentials": "Apply for credentials",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
   "worker.assignment.backToJobs": "Back to jobs",
