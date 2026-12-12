@@ -22,7 +22,7 @@ export default defineConfig({
           // externalize 后 Node ESM 直跑解析不了；交给 esbuild 预打包成
           // 单个 ESM 文件就没这个问题。只影响测试。
           enabled: true,
-          include: ["@aws-sdk/client-s3"],
+          include: ["@aws-sdk/client-s3", "@aws-sdk/client-pinpoint-sms-voice-v2"],
         },
       },
     },

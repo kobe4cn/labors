@@ -45,7 +45,13 @@ async function setup() {
   });
   // confirmVerdict 要记账，InMemoryDisputeStore 必须传 repo 才能走到结案
   const store = new InMemoryDisputeStore(repo);
-  const disputes = createDisputes({ clock, repo, store });
+  // #657：recordRaise 上传说明照片需要的照片仓库（这里只走到裁决结案）
+  const disputes = createDisputes({
+    clock,
+    repo,
+    store,
+    photos: new InMemoryPhotoStore(),
+  });
   return { clock, repo, store, marketplace, disputes };
 }
 

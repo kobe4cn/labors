@@ -14,8 +14,9 @@
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
-//   raiseDispute / proposeVariation（#399，checkedIn 的自己单上提出
-//   Variation）/ withdrawAfterRejectedVariation（#403 拆 1/2，最后一条
+//   raiseDispute（#657 起可附说明与 0–5 张照片，带 input 时需接
+//   disputes，不带 input 的旧调用照旧不写记录）/ proposeVariation
+//   （#399，checkedIn 的自己单上提出 Variation）/ withdrawAfterRejectedVariation（#403 拆 1/2，最后一条
 //   Variation 被拒后免责退出）/ rateRequester（#587，给自己已可评
 //   Assignment 的 Requester 打 1–5 分）/ myRating（#589，读自己这张单
 //   已打的分，只返回数字不带 Rating 对象）/ acceptWarrantyClaim /
@@ -103,6 +104,7 @@ import {
   type DisputeRecord,
   type Disputes,
   type MoneyVerdictKind,
+  validateDisputeRaiseInput,
 } from "../core/dispute";
 import { isValidOrgId, isPlausibleUserId } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
@@ -226,8 +228,11 @@ export interface Commands {
   ): Promise<Assignment>;
   /**
    * Worker 在首次打回后发起 Dispute（#103）：rejected → disputed。
+   * 带 input（#657）时附说明与照片（0–5 张）：先校验（不合法直接抛、
+   * Assignment 不动），推进后把 raisedBy、statement、photoRefs 写进
+   * Dispute 记录。不带 input 的旧调用行为不变、不写记录。
    */
-  raiseDispute(assignmentId: string): Promise<Assignment>;
+  raiseDispute(assignmentId: string, input?: unknown): Promise<Assignment>;
   /**
    * Worker 在自己 checkedIn 的 Assignment 上提出 Variation（#399，
    * GLOSSARY：Variation）：追加金额 + 说明。别的 Worker / 状态不对由
@@ -725,9 +730,21 @@ export function commandsFor(
       denyIfNot("worker");
       return marketplace.submitCompletionEvidence(user.id, assignmentId, input);
     },
-    async raiseDispute(assignmentId) {
+    async raiseDispute(assignmentId, input) {
       denyIfNot("worker");
-      return marketplace.raiseDispute(user.id, assignmentId);
+      // 旧调用（不带 input）：行为不变，不写 Dispute 记录
+      if (input === undefined) {
+        return marketplace.raiseDispute(user.id, assignmentId);
+      }
+      // #657：全部校验（纯函数）在动状态之前完成——不合法的说明 / 照片
+      // 不能把单子推进 disputed，也不上传照片、不写记录
+      const facade = denyIfNoDisputes();
+      const parsed = validateDisputeRaiseInput(input);
+      const disputed = await marketplace.raiseDispute(user.id, assignmentId);
+      // 推进与写记录之间没有跨表事务：照片上传或 recordRaise 失败时单子
+      // 已是 disputed 但记录里没有说明——已接受的降级（#427 decided）
+      await facade.recordRaise(user.id, assignmentId, parsed);
+      return disputed;
     },
     async proposeVariation(assignmentId, input) {
       denyIfNot("worker");
