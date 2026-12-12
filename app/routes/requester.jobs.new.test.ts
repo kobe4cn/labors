@@ -132,6 +132,16 @@ beforeEach(() => {
   state.gateway = new FakePaymentGateway();
   state.production = false;
   state.rejectPublish = undefined;
+  // loader 会调 getServerAddressLookup()（#830）：两个变量留 undefined 时
+  // 真模块会从宿主机 .env 读值，开发机只配一个凭据就会让本文件的 loader
+  // 用例全部抛错。默认 stub 成 ""（补全关闭），需要别的取值的用例自己再
+  // stub（#968 验收补）。
+  vi.stubEnv("ADDRESSFINDER_KEY", "");
+  vi.stubEnv("ADDRESSFINDER_SECRET", "");
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("/requester/jobs/new action：主路径", () => {
@@ -1891,5 +1901,32 @@ describe("/requester/jobs/new loader：addressAutocomplete（#830）", () => {
     // 只报缺的变量名，不带值（凭据不进日志）。
     expect((caught as Error).message).toContain("ADDRESSFINDER_SECRET");
     expect((caught as Error).message).not.toContain("fake-key");
+  });
+});
+
+// #968 验收补：地址候选的 fetcher 提交不重跑本页 loader，其余提交照默认。
+describe("/requester/jobs/new shouldRevalidate（#830）", () => {
+  it("formAction 是 /requester/address-lookup 时返回 false，其余按 defaultShouldRevalidate", async () => {
+    const { shouldRevalidate } = await import("./requester.jobs.new");
+    const base = {
+      currentUrl: new URL("http://x/requester/jobs/new"),
+      nextUrl: new URL("http://x/requester/jobs/new"),
+      currentParams: {},
+      nextParams: {},
+      defaultShouldRevalidate: true,
+    } as Parameters<typeof shouldRevalidate>[0];
+    expect(
+      shouldRevalidate({ ...base, formAction: "/requester/address-lookup" }),
+    ).toBe(false);
+    expect(
+      shouldRevalidate({ ...base, formAction: "/requester/jobs/new" }),
+    ).toBe(true);
+    expect(
+      shouldRevalidate({
+        ...base,
+        formAction: "/requester/jobs/new",
+        defaultShouldRevalidate: false,
+      }),
+    ).toBe(false);
   });
 });

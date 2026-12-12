@@ -18,6 +18,7 @@ import {
   Form,
   data,
   redirect,
+  type ShouldRevalidateFunctionArgs,
   useActionData,
   useFetcher,
   useLoaderData,
@@ -287,6 +288,20 @@ function coreFieldToFormField(
     default:
       return field;
   }
+}
+
+// 地址补全的 fetcher（#830）每次 POST 到 /requester/address-lookup 返回后，
+// React Router 默认会重跑本页 loader（categories、credentialTypes、开放阶段
+// 配置都要查库），防抖后每输入一轮就多一轮读库。候选查询不改本页数据，
+// 这类提交不重跑；其余提交仍按默认规则。
+export function shouldRevalidate({
+  formAction,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (formAction === "/requester/address-lookup") {
+    return false;
+  }
+  return defaultShouldRevalidate;
 }
 
 export default function RequesterNewJobPage() {
