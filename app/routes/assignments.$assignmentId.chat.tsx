@@ -61,11 +61,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 提示再读一次 Assignment（getAssignment 对所有登录用户开放，#236）。
   const assignment = await commands.getAssignment(params.assignmentId);
   // 只读口径与核心一致（#27 的 decided 评论）：accepted 后只读，其余状态
-  // （含 withdrawn）双方仍可发。Operator 不是当事人，恒 canSend=false。
+  // （含 withdrawn）双方仍可发。listChatMessages 只放行三类人：双方本人、
+  // 发布该 Job 的 Organization 的 Member（#106，核心实时查成员关系）和
+  // Operator。能走到这里且不是 Operator 的就是参与者——不能只比
+  // requesterId（Organization 名下的 Job 那是 orgId，Member 会看不到发送框）。
   const readOnly = assignment?.status === "accepted";
-  const isParty =
-    assignment !== undefined &&
-    (user.id === assignment.requesterId || user.id === assignment.workerId);
+  const isParty = assignment !== undefined && user.role !== "operator";
   // 下发前串行化：时间在服务端格式化（组件不格式化 Date）、正文按原文
   // 下发（用户内容保存原文与原文语言，#5）、senderId 只以角色标签和
   // mine 标记的形式出现（不下发对方 / 自己的用户 id）。
@@ -80,10 +81,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     messages: messages.map((message) => ({
       id: message.id,
       text: message.body.text,
+      // 按 workerId 判：Organization 名下的 Job，Requester 侧的发送者是
+      // Member 本人（senderId 不等于 orgId），不能按 requesterId 判。
       senderRole:
-        assignment !== undefined && message.senderId === assignment.requesterId
-          ? ("requester" as const)
-          : ("worker" as const),
+        assignment !== undefined && message.senderId === assignment.workerId
+          ? ("worker" as const)
+          : ("requester" as const),
       mine: message.senderId === user.id,
       sentAtText: formatDateTime(message.sentAt, lang),
     })),
@@ -126,18 +129,12 @@ export async function action({ request, params }: Route.ActionArgs) {
     await commands.sendChatMessage(params.assignmentId, fd.get("body"));
     return redirect(`/assignments/${params.assignmentId}/chat`);
   } catch (error) {
-    // 409 判定不解析抛出值的形状（命令层映射过的 data 在这里 instanceof
-    // Response 不成立）：重读 Assignment，确实已 accepted 才收口成 409
-    // 冲突标记（写法同 worker.assignments.$assignmentId.tsx 的
-    // conflictOrRethrow）；其余（Operator / 非当事人的 403 等）原样抛出。
-    // 只有当事人才收口成 409：getAssignment 对所有登录用户开放，不限当事人
-    // 的话 Operator / 非当事人的 403 会被改写成 409，还能凭 id 探出单已验收。
-    const latest = await commands.getAssignment(params.assignmentId);
-    if (
-      latest !== undefined &&
-      latest.status === "accepted" &&
-      (user.id === latest.requesterId || user.id === latest.workerId)
-    ) {
+    // 只收口命令层映射出的 409（ChatReadOnlyError）：核心 send 先判参与者
+    // （双方本人 + 该 Organization 的 Member，#106）再判 accepted，能拿到
+    // 409 的一定是参与者——Operator（命令层 denyIfNot）与非当事人拿到的
+    // 都是 403，原样抛出，不会被改写成 409 探出单已验收。命令层抛的是
+    // data(null, {status})（DataWithResponseInit，不是 Response），读 init。
+    if ((error as { init?: ResponseInit } | null)?.init?.status === 409) {
       return data({ conflict: true }, { status: 409 });
     }
     throw error;
@@ -206,7 +203,11 @@ export default function AssignmentChatPage() {
       )}
       {/* accepted 后只读：不渲染发送表单，显示提示（Operator 只是没有表单，
           提示文案只描述 Assignment 已验收，不给 Operator 误导）。 */}
-      {readOnly && <p className="text-sm text-muted-foreground">{t(lang, "chat.readOnly")}</p>}
+      {readOnly && (
+        <p className="text-sm text-muted-foreground">
+          {t(lang, "chat.readOnly")}
+        </p>
+      )}
       {conflict && (
         <p className="text-sm text-destructive">{t(lang, "chat.readOnly")}</p>
       )}
@@ -220,10 +221,7 @@ export default function AssignmentChatPage() {
             method="post"
             className="flex flex-col gap-4"
           >
-            <Field
-              label={t(lang, "chat.bodyLabel")}
-              error={bodyError}
-            >
+            <Field label={t(lang, "chat.bodyLabel")} error={bodyError}>
               {(control) => (
                 <Textarea
                   name="body"

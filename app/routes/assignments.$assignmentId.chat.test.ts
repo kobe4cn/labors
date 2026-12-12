@@ -35,15 +35,15 @@ vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
 // mock 的 getServerChat 单例要挂的 ChatStore：vi.hoisted 提到 vi.mock 之前，
 // 工厂（惰性执行）与本文件 beforeEach 都能引用同一个对象。
-const mockChatStore = vi.hoisted((): {
-  store: InMemoryChatStore | undefined;
-} => ({ store: undefined }));
+const mockChatStore = vi.hoisted(
+  (): {
+    store: InMemoryChatStore | undefined;
+  } => ({ store: undefined }),
+);
 
-// createChat / fakes 必须在工厂里动态导入：本文件的测试每个用例都会
-// vi.resetModules()，命令层 instanceof ChatAccessError 判的是重置后的
-// 新 class，工厂若引用文件顶部的静态导入（重置前的旧实例）会错判身份
-// （同 app/core/rating.ts 用 isRatingRejectedError 而不是 instanceof 的
-// 原因）；动态导入让每次工厂重跑都拿当前一代的 class。
+// createChat / fakes 在工厂里动态导入：工厂与路由的 commands 拿同一代
+// 模块，命令层 instanceof ChatAccessError 才认得 createChat 抛出的错
+// （本文件不 vi.resetModules，原因见下方 loadChatModule 上的注释）。
 vi.mock("../core/chat.server", async () => {
   const { createChat, InMemoryChatStore } = await import("../core/chat");
   const { FakeClock, FakeNotifier } = await import("../core/fakes");
@@ -143,6 +143,7 @@ async function seedGrabbedAssignment() {
 async function advanceToAccepted(
   marketplace: Marketplace,
   assignmentId: string,
+  acceptedBy = "requester-1",
 ): Promise<void> {
   await marketplace.checkIn("worker-1", assignmentId, {
     beforePhotos: [new Uint8Array([1])],
@@ -151,7 +152,7 @@ async function advanceToAccepted(
     photos: [new Uint8Array([1]), new Uint8Array([2])],
     note: { text: "All done.", lang: "en" },
   });
-  await marketplace.accept("requester-1", assignmentId);
+  await marketplace.accept(acceptedBy, assignmentId);
 }
 
 /** operator-2（普通运营、未设权限）：seedWorkerRouteUsers 只建 operator-1
@@ -260,7 +261,10 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
     const { loader, action, commitLogin } = await loadChat();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
-    const workerCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
     const result = await action(
       chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
@@ -296,7 +300,10 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
     const { loader, action, commitLogin } = await loadChat();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
-    const workerCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
     await action(
       chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
         Cookie: workerCookie,
@@ -330,7 +337,10 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
     const { loader, action, commitLogin } = await loadChat();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
-    const workerCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
     await action(
       chatActionArgs(assignment.id, new URLSearchParams({ body: "hello" }), {
         Cookie: workerCookie,
@@ -360,7 +370,10 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
     const { assignment } = await seedGrabbedAssignment();
     const { getServerMarketplace } = await import("../core/marketplace.server");
     await advanceToAccepted(getServerMarketplace(), assignment.id);
-    const workerCookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
 
     const result = await action(
       chatActionArgs(assignment.id, new URLSearchParams({ body: "late" }), {
@@ -370,6 +383,167 @@ describe("/assignments/:assignmentId/chat：双方收发与只读", () => {
 
     expect((result as { init: ResponseInit }).init.status).toBe(409);
     expect(await messageCount(assignment.id)).toBe(0);
+  });
+});
+
+/** Organization 名下的单（#106）：admin「org-admin」建 Acme Ltd，「org-m1」是
+ * member 且作为 publishedBy 发布；「org-x」是不属于该 Organization 的
+ * requester。worker-1 抢单。返回 {assignment}。 */
+async function seedOrgGrabbedAssignment() {
+  const repo = workerRouteState.repo!;
+  for (const [id, phone] of [
+    ["org-admin", "+64210000020"],
+    ["org-m1", "+64210000021"],
+    ["org-x", "+64210000022"],
+  ] as const) {
+    await repo.createUser({ id, phone, role: "requester" });
+  }
+  const org = await repo.createOrganizationWithAdmin(
+    {
+      name: "Acme Ltd",
+      nzbn: "9429041234567",
+      createdAt: new Date("2027-01-01T00:00:00Z"),
+    },
+    "org-admin",
+  );
+  await repo.addOrganizationMember({
+    orgId: org.id,
+    userId: "org-m1",
+    role: "member",
+  });
+  const job = await seedOpenJob(repo);
+  await repo.updateJob({ ...job, requesterId: org.id, publishedBy: "org-m1" });
+  const assignment = await repo.claimJob(
+    job.id,
+    "worker-1",
+    new Date("2027-01-10T09:00:00Z"),
+  );
+  expect(assignment).toBeDefined();
+  return { assignment: assignment!, org };
+}
+
+describe("/assignments/:assignmentId/chat：Organization 的 Member（#106）", () => {
+  it("发布人与非发布人 admin 都能看能发（canSend=true），Worker 看到的标签是 requester", async () => {
+    const { loader, action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedOrgGrabbedAssignment();
+
+    for (const userId of ["org-m1", "org-admin"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const view = (await loader(
+        chatLoaderArgs(assignment.id, { Cookie: cookie }),
+      )) as {
+        canSend: boolean;
+        readOnly: boolean;
+      };
+      expect(view.canSend).toBe(true);
+      expect(view.readOnly).toBe(false);
+      const sent = await action(
+        chatActionArgs(
+          assignment.id,
+          new URLSearchParams({ body: `from ${userId}` }),
+          {
+            Cookie: cookie,
+          },
+        ),
+      );
+      expect((sent as Response).status).toBe(302);
+    }
+
+    const workerCookie = await commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const workerView = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: workerCookie }),
+    )) as {
+      messages: Array<{ text: string; senderRole: string; mine: boolean }>;
+    };
+    expect(workerView.messages).toEqual([
+      expect.objectContaining({
+        text: "from org-m1",
+        senderRole: "requester",
+        mine: false,
+      }),
+      expect.objectContaining({
+        text: "from org-admin",
+        senderRole: "requester",
+        mine: false,
+      }),
+    ]);
+
+    // Worker 回一条：Member 那边标签是 worker、自己发的 mine=true。
+    await action(
+      chatActionArgs(assignment.id, new URLSearchParams({ body: "reply" }), {
+        Cookie: workerCookie,
+      }),
+    );
+    const adminCookie = await commitLogin(
+      new Request("http://x/"),
+      "org-admin",
+    );
+    const adminView = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: adminCookie }),
+    )) as {
+      messages: Array<{ text: string; senderRole: string; mine: boolean }>;
+    };
+    expect(
+      adminView.messages.map((m) => [m.text, m.senderRole, m.mine]),
+    ).toEqual([
+      ["from org-m1", "requester", false],
+      ["from org-admin", "requester", true],
+      ["reply", "worker", false],
+    ]);
+  });
+
+  it("accepted 后 Member：canSend=false、readOnly=true，POST 409 内联（不抛错误页）", async () => {
+    const { loader, action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment, org } = await seedOrgGrabbedAssignment();
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    // 核心 accept 比的是 Assignment 上的 requesterId（Organization 名下即 orgId）。
+    await advanceToAccepted(getServerMarketplace(), assignment.id, org.id);
+    const cookie = await commitLogin(new Request("http://x/"), "org-admin");
+
+    const view = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { canSend: boolean; readOnly: boolean };
+    expect(view.canSend).toBe(false);
+    expect(view.readOnly).toBe(true);
+
+    const result = await action(
+      chatActionArgs(assignment.id, new URLSearchParams({ body: "late" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: unknown }).data).toEqual({ conflict: true });
+  });
+
+  it("不属于该 Organization 的 requester：loader 与 POST 都 403，不写库", async () => {
+    const { loader, action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedOrgGrabbedAssignment();
+    const cookie = await commitLogin(new Request("http://x/"), "org-x");
+
+    const caught = await catchThrown(() =>
+      loader(chatLoaderArgs(assignment.id, { Cookie: cookie })),
+    );
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    const posted = await catchThrown(() =>
+      action(
+        chatActionArgs(assignment.id, new URLSearchParams({ body: "x" }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+    expect((posted as { init?: ResponseInit }).init?.status).toBe(403);
+
+    const memberCookie = await commitLogin(new Request("http://x/"), "org-m1");
+    const view = (await loader(
+      chatLoaderArgs(assignment.id, { Cookie: memberCookie }),
+    )) as { messages: unknown[] };
+    expect(view.messages).toEqual([]);
   });
 });
 
@@ -485,23 +659,24 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
   // 表单值只可能是字符串、File 或缺失：字符串类的空 / 空白 / 超长接
   // emptyAndLong，非字符串的两种 HTTP 形态（File、缺字段）单独测；
   // 完整 nonStrings 类别在命令层测试（app/auth/commands.test.ts）覆盖。
-  it.each(
-    emptyAndLong.map((c) => [c.label, c.value] as [string, string]),
-  )("恶意正文（%s）：400 且不写库", async (_label, value) => {
-    const { action, commitLogin } = await loadChat();
-    await seedWorkerRouteUsers(workerRouteState.repo!);
-    const { assignment } = await seedGrabbedAssignment();
-    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+  it.each(emptyAndLong.map((c) => [c.label, c.value] as [string, string]))(
+    "恶意正文（%s）：400 且不写库",
+    async (_label, value) => {
+      const { action, commitLogin } = await loadChat();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const { assignment } = await seedGrabbedAssignment();
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    const result = await action(
-      chatActionArgs(assignment.id, new URLSearchParams({ body: value }), {
-        Cookie: cookie,
-      }),
-    );
+      const result = await action(
+        chatActionArgs(assignment.id, new URLSearchParams({ body: value }), {
+          Cookie: cookie,
+        }),
+      );
 
-    expect((result as { init: ResponseInit }).init.status).toBe(400);
-    expect(await messageCount(assignment.id)).toBe(0);
-  });
+      expect((result as { init: ResponseInit }).init.status).toBe(400);
+      expect(await messageCount(assignment.id)).toBe(0);
+    },
+  );
 
   it("正文是 File（multipart 把字段伪装成文件）：400 且不写库", async () => {
     const { action, commitLogin } = await loadChat();
