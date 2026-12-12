@@ -1,0 +1,168 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { AdvanceScheduler } from "./advance-scheduler.server";
+import { parseAdvanceIntervalMs, startScheduler } from "./scheduler.server";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  slashBackslash,
+} from "./test/malicious-inputs";
+
+// 调度进程入口（#662）纯函数部分的单元测试：间隔变量解析规则 + startScheduler
+// 的启动日志与按间隔触发。CLI 入口（scheduler-cli.ts）有顶层副作用不进测试，
+// 由「手工验证」覆盖；定时行为复用 #559 的 createAdvanceScheduler，这里只测
+// 接线（启动日志、启动即跑、传参）。
+
+/** 断言解析抛错，且错误信息含变量名、不回显原值。 */
+function expectRejectedInterval(raw: unknown, echoed: string) {
+  let message = "";
+  try {
+    parseAdvanceIntervalMs(raw);
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  expect(message, `输入 ${echoed} 应抛错`).toMatch(/ADVANCE_INTERVAL_MS/);
+  // 空串是任何串的子串，跳过回显检查（抛错 + 变量名已覆盖）。
+  if (echoed !== "") {
+    expect(message).not.toContain(echoed);
+  }
+}
+
+describe("parseAdvanceIntervalMs", () => {
+  it("未设置（undefined）返回默认 60000", () => {
+    expect(parseAdvanceIntervalMs(undefined)).toBe(60000);
+  });
+
+  it.each([
+    { label: "默认值写法 60000", raw: "60000" },
+    { label: "最小正整数 1", raw: "1" },
+    { label: "五分钟 300000", raw: "300000" },
+    { label: "定时器上限 2147483647", raw: "2147483647" },
+  ])("合法值 $label：解析成毫秒数", ({ raw }) => {
+    expect(parseAdvanceIntervalMs(raw)).toBe(Number(raw));
+  });
+
+  it.each([
+    { label: "负数 -1", raw: "-1" },
+    { label: "小数 1.5", raw: "1.5" },
+    { label: "0（已决定算非法）", raw: "0" },
+    { label: "非数字 abc", raw: "abc" },
+    { label: "空串", raw: "" },
+    { label: "带空白「 60000」", raw: " 60000" },
+    { label: "科学计数 1e3", raw: "1e3" },
+    { label: "超出安全整数范围 99999999999999999999", raw: "99999999999999999999" },
+    { label: "前导零 060000", raw: "060000" },
+    // #781 审查：超过 2^31-1 时 Node 会把间隔改成 1 毫秒，变成忙循环
+    { label: "超出定时器上限 2147483648", raw: "2147483648" },
+    { label: "最大安全整数 9007199254740991", raw: "9007199254740991" },
+    { label: "带加号 +60000", raw: "+60000" },
+  ])("$label：抛错且错误信息只含变量名、不回显原值", ({ raw }) => {
+    expectRejectedInterval(raw, raw);
+  });
+
+  // 票里点名的两种非字符串：数字 60000、数组 ["60000"]（Number 强转后
+  // 正好是合法值，最容易被误放行）。
+  it.each([
+    { label: "数字 60000", value: 60000 as unknown },
+    { label: '数组 ["60000"]', value: ["60000"] as unknown },
+  ])("$label：非字符串一律抛错", ({ value }) => {
+    expectRejectedInterval(value, "60000");
+  });
+
+  // 以下三类复用共用恶意输入用例集（#119），只断言抛错：环境变量理应是
+  // string，但解析函数不做类型检查就会把这些值强转后放行（如 [\"60000\"]）。
+  it.each(controlChars)("$label：一律抛错", ({ value }) => {
+    expectRejectedInterval(value, value);
+  });
+
+  // 反斜杠 / 非 ASCII 近形字符（全角数字等）同样过不了 ASCII 数字正则。
+  it.each(slashBackslash)("$label：一律抛错", ({ value }) => {
+    expectRejectedInterval(value, value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律抛错", ({ value }) => {
+    expectRejectedInterval(value, value);
+  });
+
+  it.each(emptyAndLong)("$label：一律抛错", ({ value }) => {
+    expectRejectedInterval(value, value);
+  });
+
+  // nonStrings 里的 undefined 是「未设置」，走默认值分支（上面已单独测），
+  // 这里剔除后断言其余非字符串一律抛错、不抛 TypeError。
+  it.each(nonStrings.filter(({ value }) => value !== undefined))(
+    "$label：一律抛错，不抛 TypeError",
+    ({ value }) => {
+      expectRejectedInterval(value, String(value));
+    },
+  );
+});
+
+describe("startScheduler", () => {
+  let scheduler: AdvanceScheduler | undefined;
+
+  afterEach(async () => {
+    await scheduler?.stop();
+    scheduler = undefined;
+    vi.useRealTimers();
+  });
+
+  it("启动时先打一行含间隔毫秒数的日志，再按间隔调用 advance", async () => {
+    vi.useFakeTimers();
+    const advance = vi.fn().mockResolvedValue(undefined);
+    const log = vi.fn();
+    scheduler = startScheduler({ advance, intervalMs: 30000, log });
+
+    expect(scheduler.isRunning()).toBe(true);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]?.[0] ?? "").toContain("30000");
+
+    await vi.advanceTimersByTimeAsync(90000);
+    expect(advance).toHaveBeenCalledTimes(3);
+  });
+
+  it("启动后过一个间隔才跑第一轮（已决定：不立即 advance）", async () => {
+    vi.useFakeTimers();
+    const advance = vi.fn().mockResolvedValue(undefined);
+    scheduler = startScheduler({ advance, intervalMs: 60000, log: vi.fn() });
+
+    expect(advance).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(advance).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(advance).toHaveBeenCalledTimes(1);
+  });
+
+  it("单轮出错只记日志并继续下一轮：日志沿用 formatErrorForLog 脱敏", async () => {
+    vi.useFakeTimers();
+    const advance = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("boom\nparams: +6421555123,12345"))
+      .mockResolvedValueOnce(undefined);
+    const log = vi.fn();
+    scheduler = startScheduler({ advance, intervalMs: 60000, log });
+
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(advance).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledTimes(2); // 启动日志 + 一条错误日志
+    const errorLine = log.mock.calls[1]?.[0] ?? "";
+    expect(errorLine).toContain("boom");
+    expect(errorLine).not.toContain("+6421555123");
+    expect(errorLine).not.toContain("12345");
+  });
+
+  it("stop() 停表：不再触发 advance", async () => {
+    vi.useFakeTimers();
+    const advance = vi.fn().mockResolvedValue(undefined);
+    scheduler = startScheduler({ advance, intervalMs: 60000, log: vi.fn() });
+    scheduler.stop();
+
+    await vi.advanceTimersByTimeAsync(180000);
+    expect(advance).not.toHaveBeenCalled();
+    expect(scheduler.isRunning()).toBe(false);
+  });
+});
