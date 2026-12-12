@@ -137,6 +137,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.status === "accepted" && assignment.acceptedAt !== undefined
       ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
       : null;
+  // 自己已打的评分（#589）：照质保到期日的写法只在 accepted 查（可评状态
+  // 在 core 里还包括 Dispute 已结案，本票按验收标准只在 accepted 显示
+  // 表单 / 查分）。loader 只经命令层拿数字，不直接调 marketplace.getRating
+  //（#588 验收：不下发 Rating 对象、raterId、rateeId）。
+  const myRating =
+    assignment.status === "accepted"
+      ? await commands.myRating(assignment.id)
+      : null;
   // 待批准的 Variation（#399）：判定复用 hasPendingVariation（只看最后
   // 一条，与 Core 的提出条件同源）；金额在服务端 formatNzd，说明按原文
   // 下发（用户内容保存原文与原文语言，#5）。
@@ -172,6 +180,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             location: geoFixData(assignment.evidence.location),
           },
     warrantyEndDate,
+    myRating,
     pendingVariation,
     address,
   };
@@ -348,7 +357,10 @@ export async function action({ request, params }: Route.ActionArgs) {
     const scores = fd.getAll("score");
     const score = scores.length === 1 ? scores[0] : undefined;
     if (typeof score !== "string" || !/^[1-5]$/.test(score)) {
-      return data({ fieldErrors: { score: "invalid" } }, { status: 400 });
+      return data(
+          { fieldErrors: { score: "invalid" as const } },
+          { status: 400 },
+        );
     }
     try {
       await commands.rateRequester(params.assignmentId, Number(score));
@@ -367,7 +379,10 @@ export async function action({ request, params }: Route.ActionArgs) {
         if (error.code === "notAccepted" || error.code === "alreadyRated") {
           return data({ conflict: true }, { status: 409 });
         }
-        return data({ fieldErrors: { score: "invalid" } }, { status: 400 });
+        return data(
+          { fieldErrors: { score: "invalid" as const } },
+          { status: 400 },
+        );
       }
       throw error;
     }
@@ -539,7 +554,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, beforePhotos, evidence, pendingVariation, address } =
+  const { lang, title, status, timeline, timeWindowText, warrantyEndDate, myRating, beforePhotos, evidence, pendingVariation, address } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   // 地址行（#577）：拼接写法同 worker.jobs.$jobId 的 location；空串表示
@@ -599,6 +614,13 @@ export default function WorkerAssignmentPage() {
           lang,
           `worker.assignment.variation.error.note.${fieldErrors.variationNote}`,
         )
+      : undefined;
+  // 评分表单（#589）的字段错误：分数只有 invalid 一个错误码。
+  const scoreError =
+    fieldErrors !== undefined &&
+    "score" in fieldErrors &&
+    fieldErrors.score !== undefined
+      ? t(lang, `worker.assignment.rating.error.${fieldErrors.score}`)
       : undefined;
 
   return (
@@ -828,6 +850,67 @@ export default function WorkerAssignmentPage() {
               </Button>
             </Form>
           </div>
+        </Card>
+      )}
+      {/* 给 Requester 的评分（#589）：accepted 且未评分时显示 1–5 的
+          评分表单；评过只显示「已评分 N」（一次不可改）。可评状态在
+          core 里还包括 Dispute 已结案，本票按验收标准只覆盖 accepted
+          （loader 也只在这个状态查分）。409（状态不可评 / 重复评分）复用
+          上方 conflict 整单级提示。 */}
+      {status === "accepted" && myRating === null && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.rating.title")}
+          </h3>
+          <div className="mt-2">
+            <Form method="post" className="flex flex-col gap-4">
+              <input type="hidden" name="intent" value="rate" />
+              {/* 单选组写法同 worker.me 的复选框组：legend 用 sr-only，
+                  区块标题已在 h3；错误 aria-invalid 标在每个选项上。 */}
+              <fieldset>
+                <legend className="sr-only">
+                  {t(lang, "worker.assignment.rating.title")}
+                </legend>
+                <div className="flex flex-wrap gap-2">
+                  {[1, 2, 3, 4, 5].map((score) => (
+                    <label
+                      key={score}
+                      className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+                    >
+                      <input
+                        type="radio"
+                        name="score"
+                        value={score}
+                        required
+                        aria-invalid={
+                          scoreError !== undefined ? "true" : undefined
+                        }
+                        className="size-4 accent-primary"
+                      />
+                      <span className="tabular-nums">{score}</span>
+                    </label>
+                  ))}
+                </div>
+                {scoreError !== undefined && (
+                  <p className="mt-1.5 text-[13px] text-destructive">
+                    {scoreError}
+                  </p>
+                )}
+              </fieldset>
+              <Button type="submit">
+                {t(lang, "worker.assignment.rating.submit")}
+              </Button>
+            </Form>
+          </div>
+        </Card>
+      )}
+      {/* 已评分（#589）：只显示文案和数字，不再给表单。 */}
+      {status === "accepted" && myRating !== null && (
+        <Card>
+          <p className="text-sm text-muted-foreground">
+            {t(lang, "worker.assignment.rating.rated")}
+            <span className="ml-2 text-foreground tabular-nums">{myRating}</span>
+          </p>
         </Card>
       )}
     </div>
