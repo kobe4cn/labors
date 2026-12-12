@@ -2278,6 +2278,23 @@ test.describe.serial("主链路", () => {
     await expect(operator.getByLabel("Key (id)")).toHaveValue("");
     await expect(operator.getByLabel("Name (English)")).toHaveValue("");
     await expect(operator.getByLabel("Name (简体中文)")).toHaveValue("");
+
+    // 6. 非法名称（超长）：错误文案落在名称输入框下并回填原值，列表不
+    //    多出一行（#817 浏览器验收沉淀：跨站 403 改 throw 后，400 的
+    //    回填 / 清空逻辑不变）。
+    const longName = "L".repeat(81);
+    await operator.getByLabel("Key (id)").fill(`test-e2e-cred-${suffix}-long`);
+    await operator.getByLabel("Name (English)").fill(longName);
+    await operator.getByLabel("Name (简体中文)").fill(nameZh);
+    await operator.getByRole("button", { name: "Add type" }).click();
+    await expect(
+      operator.getByText("Keep the name within 80 characters."),
+    ).toBeVisible();
+    await expect(operator.getByLabel("Name (English)")).toHaveValue(longName);
+    await expect(operator.getByLabel("Key (id)")).toHaveValue(
+      `test-e2e-cred-${suffix}-long`,
+    );
+    await expect(rowById(`test-e2e-cred-${suffix}-long`)).toHaveCount(0);
   });
 
   // #395（票面验收 1）：Painting 配上 Price Guide 50–100 后，requester-1 的

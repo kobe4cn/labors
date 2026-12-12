@@ -509,14 +509,17 @@ describe("/operator/credentials action：门禁", () => {
     const created = await seedPending(state.repo!);
     const cookie = await loginOperator(commitLogin, "general");
 
-    const response = (await route.action(
-      actionArgs(approveForm(created.id), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(approveForm(created.id), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
 
-    expect(response.status).toBe(403);
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
     const saved = await workerCredential();
     expect(saved.status).toBe("pending");
     expect(saved.reviewedBy).toBeUndefined();
