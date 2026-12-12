@@ -26,6 +26,6 @@ ALTER TABLE "requester_worker_marks" ADD CONSTRAINT "requester_worker_marks_work
 CREATE UNIQUE INDEX "requester_worker_marks_owner_worker_unique" ON "requester_worker_marks" USING btree ("owner_id","worker_id");--> statement-breakpoint
 -- 开放阶段默认配置（#735）：数值必须与代码常量 DEFAULT_OPEN_PHASE_CONFIG
 -- （app/core/ports/open-phase.ts）完全一致；与 tier_rules 一样是迁移
--- 写入的配置，不进 truncateAll，重放迁移按 id 主键不重复插入（迁移只
--- 跑一次）。
+-- 写入的配置，不进 truncateAll。迁移由 drizzle 的迁移记录保证只跑
+-- 一次（普通 INSERT 重放会撞 id 主键）。
 INSERT INTO "open_phase_config" ("id","favorite_minutes","priority_minutes") VALUES (1, 30, 10);

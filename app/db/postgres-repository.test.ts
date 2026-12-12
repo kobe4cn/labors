@@ -519,19 +519,38 @@ describePg("open_phase_config 预置（迁移写入）", () => {
     await pool.end();
   });
 
-  it("迁移后 getOpenPhaseConfig 等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
+  // 直接查表：getOpenPhaseConfig 在空表时回落代码常量，经 repo 读
+  // 分不出默认值来自迁移还是回落（PR #856 审查）。
+  const configRows = async () =>
+    (
+      await pool.query(
+        "select id, favorite_minutes, priority_minutes from open_phase_config",
+      )
+    ).rows;
+
+  it("迁移写入恰好一行默认配置，与 DEFAULT_OPEN_PHASE_CONFIG 一致", async () => {
+    expect(await configRows()).toEqual([
+      {
+        id: 1,
+        favorite_minutes: DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes,
+        priority_minutes: DEFAULT_OPEN_PHASE_CONFIG.priorityMinutes,
+      },
+    ]);
     const repo = new PostgresRepository(pool);
     expect(await repo.getOpenPhaseConfig()).toEqual({
       ...DEFAULT_OPEN_PHASE_CONFIG,
     });
   });
 
-  it("truncateAll 不清 open_phase_config：清空全部业务表后默认配置仍在", async () => {
+  it("truncateAll 不清 open_phase_config：清空全部业务表后默认配置那一行仍在", async () => {
     await truncateAll(pool);
-    const repo = new PostgresRepository(pool);
-    expect(await repo.getOpenPhaseConfig()).toEqual({
-      ...DEFAULT_OPEN_PHASE_CONFIG,
-    });
+    expect(await configRows()).toEqual([
+      {
+        id: 1,
+        favorite_minutes: DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes,
+        priority_minutes: DEFAULT_OPEN_PHASE_CONFIG.priorityMinutes,
+      },
+    ]);
   });
 });
 
