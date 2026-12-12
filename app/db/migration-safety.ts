@@ -13,16 +13,29 @@ const FORBIDDEN: ReadonlyArray<[string, RegExp]> = [
 ];
 
 /**
- * 精确白名单（#629，人已在本票评论决定「A」）：只放行 0030 迁移里
- * 这一句删除 assignments.job_id 旧唯一约束的 DDL。删约束不删数据：
- * 同一迁移先建 WHERE abandoned_at IS NULL 的部分唯一索引再删旧约束，
- * 未放弃的 Assignment 仍然每个 Job 至多一条，中途也没有失去唯一约束
- * 的窗口。整句完全相等才放行（文件名、约束名、大小写、多一句都不行），
- * 以后要放行别的语句仍需人来决定、改这里并过 review。
+ * 精确白名单：每条只在指定前缀的迁移文件里放行一句 DDL，整句完全相等才
+ * 放行（文件名、对象名、大小写、多一句都不行）。以后要放行别的语句仍需人
+ * 来决定、在这里加一条并过 review。
+ *
+ * - 0030（#629，人在本票评论决定「A」）：删除 assignments.job_id 旧唯一
+ *   约束。删约束不删数据：同一迁移先建 WHERE abandoned_at IS NULL 的部分
+ *   唯一索引再删旧约束，未放弃的 Assignment 仍然每个 Job 至多一条，中途也
+ *   没有失去唯一约束的窗口。
+ * - 0031（#653，人在 PR #780 决定「A」）：删除 notifications(user_id) 旧
+ *   单列索引。删索引不删数据：同一迁移先建 (user_id, seq) 复合索引再删旧
+ *   索引，复合索引的最左列覆盖旧索引的全部用途。
  */
-const WHITELIST_FILE_PREFIX = "0030_";
-const WHITELIST_STATEMENT =
-  'ALTER TABLE "assignments" DROP CONSTRAINT "assignments_job_id_unique"';
+const WHITELIST: ReadonlyArray<{ filePrefix: string; statement: string }> = [
+  {
+    filePrefix: "0030_",
+    statement:
+      'ALTER TABLE "assignments" DROP CONSTRAINT "assignments_job_id_unique"',
+  },
+  {
+    filePrefix: "0031_",
+    statement: 'DROP INDEX "notifications_user_id_idx"',
+  },
+];
 
 /** 归一成可与白名单比较的一条语句：去首尾空白和句尾分号。 */
 function normalizeStatement(statement: string): string {
@@ -45,9 +58,12 @@ export function forbiddenIn(file: string, sql: string): string[] {
     if (raw.trim().length === 0) {
       continue;
     }
+    const statement = normalizeStatement(raw);
     if (
-      file.startsWith(WHITELIST_FILE_PREFIX) &&
-      normalizeStatement(raw) === WHITELIST_STATEMENT
+      WHITELIST.some(
+        (entry) =>
+          file.startsWith(entry.filePrefix) && statement === entry.statement,
+      )
     ) {
       continue;
     }

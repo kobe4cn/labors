@@ -89,6 +89,10 @@ vi.mock("./sms-notifier", () => ({
       return this.inner.listFor(...args);
     }
 
+    findFor(...args: Parameters<SmsNotifierDeps["inner"]["findFor"]>) {
+      return this.inner.findFor(...args);
+    }
+
     unreadCount(
       ...args: Parameters<SmsNotifierDeps["inner"]["unreadCount"]>
     ) {
