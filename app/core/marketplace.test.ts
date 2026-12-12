@@ -3886,18 +3886,19 @@ describe("Variation 提出（#18）", () => {
       expect(await repo.getAssignment(assignment.id)).toEqual(current);
     });
 
-    it("超出累计上限：已批准 + 本笔 > Job 价格——抛 cumulativeCapExceeded，不扣款、不记账、Variation 保持原状", async () => {
+    it("超出累计上限（只超 1 分）：已批准 + 本笔 > Job 价格——抛 cumulativeCapExceeded，不扣款、不记账、Variation 保持原状", async () => {
       const { marketplace, payments, repo, assignment } =
         await pendingVariationOn("plumbing");
       // 正常流程走不到超限（提出时已校验，#642）：直接写库在本笔前面
-      // 插一条 approved 8_000（8_000 + 2_500 > 10_000），本笔仍是最后
+      // 插一条 approved 7_501（7_501 + 2_500 = 10_001，只超 1 分，
+      // 放宽阈值哪怕 1 分也会被抓到），本笔仍是最后
       // 一条 pending。InMemoryRepository 不校验上限，能直接写入。
       await repo.transitionAssignment(
         {
           ...assignment,
           variations: [
             {
-              amount: 8_000,
+              amount: 7_501,
               status: "approved",
               note: { text: "Extra movers", lang: "en" },
               proposedAt: NOW,
