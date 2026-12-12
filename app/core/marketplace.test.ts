@@ -7504,6 +7504,22 @@ describe("confirm / fail 的边界：数据异常与已结算的 Job 都是安�
     expect(await marketplace.getLedger()).toHaveLength(2);
   });
 
+  it("存量 open Job 没有付款记录（#517 之前的发布路径）：confirm 重放是 no-op，不抛错、不记日志（#692 审查）", async () => {
+    const { marketplace, repo } = await setup();
+    // saveJob 不写付款记录：模拟旧扣款路径发布、已经 open 的存量 Job
+    const job = await repo.saveJob(awaitingPaymentJob("r1"));
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(marketplace.confirmJobPayment(job.id)).resolves.toBeUndefined();
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect(await marketplace.getLedger()).toEqual([]);
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("不存在的 Job：confirm / fail 都不抛错、什么都不做", async () => {
     const { marketplace } = await setup();
     await expect(marketplace.confirmJobPayment("job-missing")).resolves.toBeUndefined();
