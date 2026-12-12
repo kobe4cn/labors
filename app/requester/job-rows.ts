@@ -17,8 +17,11 @@ export interface RequesterJobRow {
 }
 
 /**
- * 当前 Requester 的工单行：只保留 requesterId 相符的 Job；状态有 Assignment
- * 时取 Assignment 的 status，否则取 Job 的 status；Service Fee 取账本里该
+ * 当前 Requester 的工单行：只保留 requesterId 相符的 Job；状态在 Job 已
+ * cancelled 时优先显示 cancelled（Grab 后由 Requester 取消时 Assignment
+ * 是 withdrawn，#632），否则有未放弃的 Assignment 时取 Assignment 的
+ * status、没有时取 Job 的 status（#402 的免责退出 Job 仍是 grabbed，
+ * 照旧显示 withdrawn）；Service Fee 取账本里该
  * Job 汇到 FEE 账户的净额（ADR 0004 价格透明——费率以后改了，旧单仍显示
  * 当时实际收的钱，不按当前费率重算；改价 / 取消退掉的差额要从净额里扣，
  * #394：按毛额算会把已退的 Service Fee 显示成还在收）。
@@ -38,11 +41,18 @@ export function requesterJobRows(
         a.id.localeCompare(b.id),
     );
   return mine.map((job) => {
-    const assignment = assignments.find((a) => a.jobId === job.id);
+    // #629 之后一张 Job 可能有多条 Assignment：只看未放弃的那条（和
+    // cancelJob 的找法一致），已放弃的不该再决定展示状态。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
     return {
       id: job.id,
       title: job.title,
-      status: assignment?.status ?? job.status,
+      status:
+        job.status === "cancelled"
+          ? "cancelled"
+          : (assignment?.status ?? job.status),
       timeWindow: job.timeWindow,
       jobPriceCents: job.price,
       serviceFeeCents: serviceFeeCentsFor(job.id, ledger),
