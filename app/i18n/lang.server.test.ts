@@ -61,6 +61,25 @@ describe("getLang：语言来源优先级", () => {
     expect(lang).toBe("zh-CN");
   });
 
+  it("已登录且用户偏好旧值 zh-TW：优先于 lang=en 的 cookie，按 zh-CN 显示（#584）", async () => {
+    const { getLang, commitLogin } = await loadModules();
+    // POST /lang 在 2/2 删掉 zh-TW 前仍会写入 zh-TW：迁移只改存量行，
+    // 读取这一侧把旧值映射掉。
+    const saved = await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+      lang: "zh-TW",
+    });
+    const session = await commitLogin(requestWithCookie(), saved.id);
+
+    const lang = await getLang(
+      requestWithCookie(`${await langCookieHeader("en")}; ${session}`),
+    );
+
+    expect(lang).toBe("zh-CN");
+  });
+
   it("已登录但用户没存偏好：用 lang cookie", async () => {
     const { getLang, commitLogin } = await loadModules();
     const saved = await state.repo!.createUser({
@@ -85,12 +104,12 @@ describe("getLang：语言来源优先级", () => {
     ).toBe("zh-CN");
   });
 
-  it("未登录：用 lang cookie（zh-TW）", async () => {
+  it("未登录：用 lang cookie（旧值 zh-TW）按 zh-CN 显示（#584）", async () => {
     const { getLang } = await loadModules();
 
     expect(
       await getLang(requestWithCookie(await langCookieHeader("zh-TW"))),
-    ).toBe("zh-TW");
+    ).toBe("zh-CN");
   });
 
   it("未登录且没有 cookie：默认 en", async () => {
