@@ -1697,18 +1697,7 @@ describe("listOpenJobs / grab", () => {
 
   it("发到 plumbing：持有有效 plumber 的 Worker 能 Grab（#717）", async () => {
     const { marketplace, repo } = await setup();
-    await repo.createWorkerCredential({
-      id: "wc-plumber",
-      workerId: "w1",
-      typeId: "plumber",
-      licenceNumber: "PL-1",
-      photoRef: "photo-1",
-      status: "verified",
-      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
-      reviewedBy: "operator-1",
-      reviewedAt: NOW,
-      submittedAt: NOW,
-    });
+    await grantPlumberCredential(repo);
     const job = await publishPlumbingJob(marketplace);
 
     const assignment = await marketplace.grab("w1", job.id);
@@ -3004,7 +2993,6 @@ describe("Grab 前改价 / 取消：托管净额 = job.price 不变式（PR #456
   });
 });
 
-/** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 /**
  * 给指定 Worker 造一张有效的 plumber Credential：发到 plumbing 预置的
  * 用例要 Grab 时过 #717 的接单门槛（只读快照 / 费率的用例不 Grab、
@@ -3029,6 +3017,7 @@ async function grantPlumberCredential(
   });
 }
 
+/** 发布 → Grab，返回 job 与 Assignment（status = grabbed）。 */
 async function grabbedAssignment(options?: SetupOptions) {
   const ctx = await setup(options);
   const job = await ctx.marketplace.publishJob(publishInput("r1"));
