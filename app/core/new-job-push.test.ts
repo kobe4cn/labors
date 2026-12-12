@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { localDayKey } from "../i18n/datetime";
 import { FakeClock, FakeNotifier, InMemoryRepository } from "./fakes";
 import type { Job, NotificationEvent, Notifier, WorkerProfile } from "./ports";
-import { pushNewJob } from "./new-job-push";
+import { NEW_JOB_PUSH_DAILY_LIMIT, pushNewJob } from "./new-job-push";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -298,6 +298,41 @@ describe("pushNewJob", () => {
 
     expect(notifier.items.filter((n) => n.userId === muted.id)).toHaveLength(0);
     expect(notifier.items.filter((n) => n.userId === unlimited.id)).toHaveLength(2);
+  });
+
+  it("#826：claimJobPush 一律带 dailyLimit：设了上限的传上限，没设的传 NEW_JOB_PUSH_DAILY_LIMIT（Infinity）", async () => {
+    const repo = new InMemoryRepository();
+    const limited = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    const unlimited = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(
+      baseProfile({ userId: limited.id, dailySmsLimit: 2 }),
+    );
+    await repo.saveWorkerProfile(baseProfile({ userId: unlimited.id }));
+    // 包一层记下入参（写法同「claimJobPush 抛错时」用例）。
+    const claims: { workerId: string; dailyLimit?: number }[] = [];
+    const original = repo.claimJobPush.bind(repo);
+    repo.claimJobPush = async (input) => {
+      claims.push({ workerId: input.workerId, dailyLimit: input.dailyLimit });
+      return original(input);
+    };
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    expect(await pushNewJob({ repo, notifier, clock }, baseJob())).toBe(2);
+
+    // PG 版不传 dailyLimit 时既不加锁也不计数（仓库所有者的要求），
+    // 所以每次调用都要传。listWorkerProfiles 的顺序契约上不保证，按
+    // workerId 取值断言。
+    expect(NEW_JOB_PUSH_DAILY_LIMIT).toBe(Number.POSITIVE_INFINITY);
+    const byWorker = new Map(claims.map((c) => [c.workerId, c.dailyLimit]));
+    expect(byWorker.get(limited.id)).toBe(2);
+    expect(byWorker.get(unlimited.id)).toBe(NEW_JOB_PUSH_DAILY_LIMIT);
   });
 
   it("claimJobPush 抛错时也只跳过该 Worker，其他人照常收到", async () => {

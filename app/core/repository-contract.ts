@@ -3680,6 +3680,38 @@ export function repositoryContract(
         ).toBe(true);
       });
 
+      it("dailyLimit 为 Infinity（Worker 没设上限的平台默认）：照常写入不限量，同一对 (jobId, workerId) 再抢仍返回 false", async () => {
+        const worker = await workerWithProfile("+64211234567");
+        const job1 = await repo.saveJob(newJob(1));
+        const job2 = await repo.saveJob(newJob(2));
+        const job3 = await repo.saveJob(newJob(3));
+        const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+        // 同一天抢 3 个都放行：上限比较在 JS 里做（Infinity 恒不命中），
+        // 不会作为 SQL 参数下传，PG 版照常加锁、计数。
+        for (const job of [job1, job2, job3]) {
+          expect(
+            await repo.claimJobPush({
+              jobId: job.id,
+              workerId: worker,
+              dayKey: "2026-12-08",
+              sentAt: SENT_AT,
+              dailyLimit: Number.POSITIVE_INFINITY,
+            }),
+          ).toBe(true);
+        }
+        // (job_id, worker_id) 主键去重不受 Infinity 影响。
+        expect(
+          await repo.claimJobPush({
+            jobId: job1.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+            dailyLimit: Number.POSITIVE_INFINITY,
+          }),
+        ).toBe(false);
+      });
+
       it("两个 claimJobPush（Promise.all）抢同一 (jobId, workerId)，只有一次成功", async () => {
         const worker = await workerWithProfile("+64211234567");
         const job = await repo.saveJob(newJob(1));
