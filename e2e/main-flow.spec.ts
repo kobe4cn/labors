@@ -1333,7 +1333,24 @@ test.describe.serial("主链路", () => {
       page.getByRole("button", { name: "Submit evidence" }),
     ).toBeVisible();
 
-    // 3. 改成 50 提交：待批准卡片显示金额与说明原文，Variation 表单与
+    // 3. 改成 120.01（超出 Job 价格 $120.00 的累计上限，#644）提交：
+    //    金额字段下出现可读提示，不写入待批准项（表单都还在）。
+    await page.locator('input[name="variationAmount"]').fill("120.01");
+    await page.getByRole("button", { name: "Send for approval" }).click();
+    await expect(
+      page.getByText("This change is too big. Ask the Requester to post a new Job."),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Send for approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Submit evidence" }),
+    ).toBeVisible();
+
+    // 4. 改成 50 提交：待批准卡片显示金额与说明原文，Variation 表单与
     //    完工凭证表单都消失（#399：待批准期间不能提交完工）。
     await page.locator('input[name="variationAmount"]').fill("50");
     await page.getByRole("button", { name: "Send for approval" }).click();

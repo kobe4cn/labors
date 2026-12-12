@@ -34,6 +34,10 @@ import {
   isEvidenceRejectedError,
   type EvidenceRejectedCode,
 } from "../core/evidence-rejected";
+import {
+  isVariationRejectedError,
+  type VariationRejectedCode,
+} from "../core/variation-rejected";
 import { isRatingRejectedError } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import type { Assignment, GeoFix } from "../core/ports";
@@ -66,7 +70,10 @@ import {
   parseEvidenceForm,
   type EvidenceFieldErrors,
 } from "../worker/evidence-form";
-import { parseVariationForm } from "../worker/variation-form";
+import {
+  parseVariationForm,
+  type VariationFieldErrors,
+} from "../worker/variation-form";
 
 /** GeoFix 下发前的串行化：capturedAt 转 ISO 字符串，组件里 new Date 还原。 */
 type SerializedGeoFix = {
@@ -270,6 +277,38 @@ function evidenceRejected(error: unknown) {
   return data({ fieldErrors }, { status: 400 });
 }
 
+/**
+ * Variation 表单的字段错误（#644）：金额码在表单层的三个价格码之外
+ * 多一个 Core 的 cumulativeCapExceeded（#642）。不改 variation-form
+ * 的导出类型（并行票在改它），路由里局部放宽；字段保持可选，否则
+ * actionData 联合形状被收窄、渲染处 `"variationNote" in fieldErrors`
+ * 之后取值报类型错。
+ */
+type RouteVariationFieldErrors = Omit<
+  VariationFieldErrors,
+  "variationAmount"
+> & {
+  variationAmount?: VariationFieldErrors["variationAmount"] | VariationRejectedCode;
+};
+
+/**
+ * Core 拒绝 Variation 提出（累计上限，#642 的规则）：400 金额字段
+ * 错误，形状与表单校验错误一致（组件按同一 key 渲染字典文案）。必须
+ * 在 conflictOrRethrow 之前判断——超限时单子仍是 checkedIn 且无待批准，
+ * allowsIntent 放行后会原样重抛成 500。
+ */
+function variationRejected(error: unknown) {
+  if (!isVariationRejectedError(error)) {
+    return undefined;
+  }
+  // 显式标 RouteVariationFieldErrors：内联字面量会把 variationNote 收窄
+  // 掉（写法同上 evidenceRejected 的注释）。
+  const fieldErrors: RouteVariationFieldErrors = {
+    variationAmount: error.code,
+  };
+  return data({ fieldErrors }, { status: 400 });
+}
+
 export async function action({ request, params }: Route.ActionArgs) {
   // 跨站 POST 不能动状态：先挡来源再读请求体。403 要 throw 交给 root
   // ErrorBoundary：return 裸 Response 会变成 actionData（#226）。
@@ -348,13 +387,16 @@ export async function action({ request, params }: Route.ActionArgs) {
       });
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      // 不动钱、不上传照片：没有照片证据被拒一类的前置分支，直接按
-      // 状态判 409 或重抛。
-      return conflictOrRethrow(
-        commands,
-        params.assignmentId,
-        "proposeVariation",
-        error,
+      // 累计超限（#644）先收口成 400 金额字段错误（不动钱、不上传
+      // 照片，Core 在写库前拒绝），其余照旧按状态判 409 或重抛。
+      return (
+        variationRejected(error) ??
+        conflictOrRethrow(
+          commands,
+          params.assignmentId,
+          "proposeVariation",
+          error,
+        )
       );
     }
   }

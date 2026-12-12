@@ -97,6 +97,8 @@ export default {
     "The amount must be more than zero.",
   "worker.assignment.variation.error.amount.priceTooHigh":
     "The amount is above the limit.",
+  "worker.assignment.variation.error.amount.cumulativeCapExceeded":
+    "This change is too big. Ask the Requester to post a new Job.",
   "worker.assignment.variation.error.note.required":
     "Please describe the extra work.",
   "worker.assignment.variation.error.note.invalidCharacters":
