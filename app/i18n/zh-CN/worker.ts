@@ -119,6 +119,16 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.error.note.required": "请填写追加内容说明。",
   "worker.assignment.variation.error.note.invalidCharacters": "说明里有无法保存的字符。",
   "worker.assignment.variation.error.note.tooLong": "说明最多 1000 字。",
+  // Worker 放弃这单（#631 Abandonment 6/9）：确认对话框按时间分档的
+  // Reliability 扣减文案（afterStart 档要写明 Job 会过期）。
+  "worker.assignment.abandon.submit": "放弃这单",
+  "worker.assignment.abandon.confirmTitle": "放弃这单？",
+  "worker.assignment.abandon.confirm": "放弃这单",
+  "worker.assignment.abandon.cancel": "取消",
+  "worker.assignment.abandon.severity.light": "现在放弃会轻度扣减你的 Reliability 分数。",
+  "worker.assignment.abandon.severity.heavy": "现在放弃会重度扣减你的 Reliability 分数。",
+  "worker.assignment.abandon.severity.afterStart":
+    "现在放弃会按最重一档扣减 Reliability 分数，这张工单也会过期。",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",
@@ -126,6 +136,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignments.completed": "已完成",
   "worker.assignments.empty.inProgress": "还没有进行中的工单",
   "worker.assignments.empty.completed": "还没有已完成的工单",
+  // 我的工单：放弃成功后（?abandoned=1）的成功提示（#631 6/9）
+  "worker.assignments.abandoned": "已放弃这单。",
   // 我的工单：未结 Recovery 余额提示（#334，金额由 Money 渲染）
   "worker.assignments.recovery.title": "待扣回金额",
   "worker.assignments.recovery.body": "这笔欠款会从你之后的打款里扣回：",

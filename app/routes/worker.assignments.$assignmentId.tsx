@@ -30,6 +30,8 @@ import {
   redirect,
   useActionData,
   useLoaderData,
+  useNavigation,
+  useSubmit,
   type ShouldRevalidateFunctionArgs,
 } from "react-router";
 import type { Route } from "./+types/worker.assignments.$assignmentId";
@@ -46,6 +48,7 @@ import {
 } from "../core/variation-rejected";
 import { isRatingRejectedError } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
+import { abandonmentSeverity } from "../core/reliability";
 import type { Assignment, GeoFix } from "../core/ports";
 import {
   getServerDisputes,
@@ -65,6 +68,7 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
@@ -214,6 +218,14 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const fee = callOutFeeFor(job, assignment);
     withdrawCallOutFee = fee === 0 ? null : formatNzd(fee, lang);
   }
+  // 放弃档位（#631 Abandonment 6/9）：确认文案按「现在离 Time Window 开始
+  // 多久」分三档，服务端算好下发（不用浏览器时间）；只有 grabbed /
+  // checkedIn 可放弃（其余状态 null，页面不渲染放弃入口）。有待批准的
+  // Variation 也可以放弃（#19 决定，档位不看 Variation）。
+  const abandonSeverity =
+    assignment.status === "grabbed" || assignment.status === "checkedIn"
+      ? abandonmentSeverity(new Date(), job.timeWindow.start)
+      : null;
   return {
     lang,
     title: job.title,
@@ -241,6 +253,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
+    abandonSeverity,
     address,
     isDelivery,
     pickupReference,
@@ -269,7 +282,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 async function conflictOrRethrow(
   commands: Commands,
   assignmentId: string,
-  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw",
+  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   error: unknown,
 ) {
   const latest = await commands.getAssignment(assignmentId);
@@ -281,7 +294,7 @@ async function conflictOrRethrow(
 
 /** 重读到的 Assignment 是否仍允许该 intent 的操作（409 判定）。 */
 function allowsIntent(
-  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw",
+  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
   latest: Assignment,
 ): boolean {
   switch (intent) {
@@ -306,6 +319,15 @@ function allowsIntent(
       // 口径）才能免责退出；重复提交时状态已是 withdrawn，同样落
       // 这里 → 409。不满足时 Core 在记账之前抛错，不会留半套副作用。
       return latestVariationCountsAsRejected(latest, new Date());
+    case "abandon":
+      // #631：grabbed / checkedIn 且未放弃过才能放弃。withdrawn（#402
+      // 免责退出 / #632 Requester 取消）不再可放弃；已放弃过
+      // （abandonedAt 有值）同样 409。有待批准的 Variation 不挡——
+      // pending 也可以放弃（#19 决定），与 loader 的档位判定同口径。
+      return (
+        (latest.status === "grabbed" || latest.status === "checkedIn") &&
+        latest.abandonedAt === undefined
+      );
   }
 }
 
