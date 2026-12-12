@@ -57,6 +57,7 @@ import { getLang } from "../i18n/lang.server";
 import { postGrabCancelAmounts } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { requesterJobRows } from "../requester/job-rows";
+import { requesterStatusKey } from "../requester/status-label";
 import {
   parsePrice,
   type PublishErrorCode,
@@ -772,7 +773,7 @@ export default function RequesterJobDetailPage() {
             {translatedTitle ?? title}
             <StatusBadge
               status={status}
-              label={t(lang, `common.status.${status}`)}
+              label={t(lang, requesterStatusKey(status))}
             />
           </span>
         }
@@ -782,16 +783,20 @@ export default function RequesterJobDetailPage() {
           </Button>
         }
       />
+      {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
+          免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。 */}
       <Card>
-        <h2 className="text-base font-semibold">
-          {t(lang, "requester.jobDetail.descriptionTitle")}
-        </h2>
-        <p className="mt-1 text-sm text-muted-foreground">
+        <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}
           <span className="ml-2 text-foreground tabular-nums">
             {timeWindowText}
           </span>
         </p>
+      </Card>
+      <Card>
+        <h2 className="text-base font-semibold">
+          {t(lang, "requester.jobDetail.descriptionTitle")}
+        </h2>
         {/* 描述与标题的原文收进 <details>（#807）：用户内容保存原文，
             界面上始终可以查看原文（#5）。originalTitle 只在标题有译文时
             才传（translatedTitle 为 undefined 时不显示空的原标题行）。 */}

@@ -58,6 +58,13 @@ function renderJobs(rows: typeof ROWS, lang: Lang = "en"): string {
   );
 }
 
+/** 页面上所有状态徽章的完整 HTML：徽章是带 whitespace-nowrap 的圆角
+ *  span（app/ui/status-badge.tsx 的 TONE_CLASS + 固定类），svg 里没有
+ *  嵌套 span，非贪婪到第一个 </span> 就是徽章本身。 */
+function statusBadges(html: string): string[] {
+  return html.match(/<span class="[^"]*whitespace-nowrap[^"]*">[\s\S]*?<\/span>/g) ?? [];
+}
+
 describe("/requester/jobs 渲染（en）", () => {
   it("PC 表格：Job 价格与 Service Fee 各一列，不合成总价", () => {
     const html = renderJobs(ROWS);
@@ -78,9 +85,23 @@ describe("/requester/jobs 渲染（en）", () => {
 
     expect(html).toContain("Garden tidy-up");
     expect(html).toContain('href="/requester/jobs/job-1"');
-    // StatusBadge 的文字（common.status.open）。
-    expect(html).toContain("Open");
+    // StatusBadge 的文字（requester.status.open，Requester 视角，#159）。
+    expect(html).toContain("Waiting for a worker");
     expect(html).toContain("9 Jan 2027, 9:00 am – 11:00 am");
+  });
+
+  it("open 的徽章是 Requester 视角的文字，不再是「Open」（#159）", () => {
+    const html = renderJobs(ROWS);
+
+    // 精确到徽章元素：整个页面查「不含 Open」会撞上别的英文
+    //（如空状态文案），只对每个徽章断言。
+    const badges = statusBadges(html);
+    // PC 表格一行 + 手机卡片一张，各一个徽章。
+    expect(badges).toHaveLength(2);
+    for (const badge of badges) {
+      expect(badge).toContain("Waiting for a worker");
+      expect(badge).not.toContain("Open");
+    }
   });
 
   it("手机宽度用卡片列表（md:hidden），PC 表格在 md: 以上显示", () => {
@@ -93,7 +114,7 @@ describe("/requester/jobs 渲染（en）", () => {
     expect(html).toMatch(/<ul[^>]*class="[^"]*md:hidden/);
   });
 
-  it("状态徽章用 common.status 的文字", () => {
+  it("其余状态沿用 common.status 的文字（evidenceSubmitted，#159）", () => {
     const html = renderJobs([
       { ...ROWS[0]!, status: "evidenceSubmitted" },
     ]);
@@ -119,6 +140,16 @@ describe("/requester/jobs 渲染（zh-CN）", () => {
     expect(html).toContain("我的工单");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
+  });
+
+  it("open 的徽章是「等待接单」，不是「可抢」（#159）", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    for (const badge of statusBadges(html)) {
+      expect(badge).toContain("等待接单");
+      expect(badge).not.toContain("可抢");
+      expect(badge).not.toContain("已抢单");
+    }
   });
 });
 

@@ -12,6 +12,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobs.column.status": "状态",
   "requester.jobs.empty.title": "还没有工单",
   "requester.jobs.empty.description": "发布第一单，工人就可以抢单。",
+  // Requester 视角的状态文案（#159）：与 en/requester.ts 同一批 key，
+  // 只换 open / grabbed / withdrawn 三个 Worker 视角的说法。
+  "requester.status.open": "等待接单",
+  "requester.status.grabbed": "已有工人接单",
+  "requester.status.withdrawn": "工人已退出",
   // 发布工单页（#168）
   "requester.postJob.metaTitle": "发布工单 · Labors",
   "requester.postJob.title": "发布工单",

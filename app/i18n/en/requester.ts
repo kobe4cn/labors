@@ -11,6 +11,13 @@ export default {
   "requester.jobs.empty.title": "No jobs yet",
   "requester.jobs.empty.description":
     "Post your first job and workers can grab it.",
+  // Requester 视角的状态文案（#159）：open / grabbed / withdrawn 三个状态
+  // 在 common.status.* 里是 Worker 视角的说法（Open / Grabbed /
+  // Withdrawn），Requester 的列表与详情改用这三条；其余状态沿用
+  // common.status.*（映射见 app/requester/status-label.ts）。
+  "requester.status.open": "Waiting for a worker",
+  "requester.status.grabbed": "Worker assigned",
+  "requester.status.withdrawn": "Worker withdrew",
   // 发布工单页（#168）
   "requester.postJob.metaTitle": "Post a job · Labors",
   "requester.postJob.title": "Post a job",

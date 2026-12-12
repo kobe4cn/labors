@@ -2775,7 +2775,8 @@ test.describe.serial("主链路", () => {
   test("第一张 Job：worker-1 夹具推进到待验收，Requester 点 UI 确认验收（#239）", async () => {
     const page = requesterPage!;
     // 抢单已在 worker-1 的 UI 用例里做过（#235），这里接着那张 Assignment。
-    await expectJobStatus(page, jobId, "Grabbed");
+    // grabbed 在 Requester 侧是 Requester 视角文案（#159）。
+    await expectJobStatus(page, jobId, "Worker assigned");
 
     await checkIn("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Checked in");
