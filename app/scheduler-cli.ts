@@ -12,6 +12,7 @@
 import { getServerMarketplace } from "./core/marketplace.server";
 import { closeServerRepository, getServerPool } from "./db/repository.server";
 import {
+  bootScheduler,
   checkDatabase,
   parseAdvanceIntervalMs,
   startScheduler,
@@ -26,15 +27,20 @@ async function main(): Promise<void> {
   // 连库检查（#788）：DATABASE_URL 配错（密码错、地址连不上）时同样立即
   // 失败——关连接池、退出码 1、不启动定时器，否则进程常驻，每轮只记一次
   // 认证失败。
-  if (!(await checkDatabase(getServerPool()))) {
-    await closeServerRepository();
-    process.exitCode = 1;
-    return;
-  }
-  startScheduler({
-    advance: () => marketplace.advanceToNow(),
-    intervalMs,
+  // 分支逻辑在 bootScheduler（有测试），这里只接真实依赖。
+  const exitCode = await bootScheduler({
+    check: () => checkDatabase(getServerPool()),
+    close: closeServerRepository,
+    start: () => {
+      startScheduler({
+        advance: () => marketplace.advanceToNow(),
+        intervalMs,
+      });
+    },
   });
+  if (exitCode !== undefined) {
+    process.exitCode = exitCode;
+  }
 }
 
 try {

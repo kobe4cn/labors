@@ -3561,7 +3561,9 @@ describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
   it("密码错误：返回 false，日志不含连接串和密码", async () => {
     const url = pgTestUrl()!;
     const wrong = new URL(url);
-    wrong.password = "wrong";
+    // 发出去的错误密码取一个不会和用户名、库名撞上的值：断言它不进日志。
+    const sentPassword = "wrong-pw-788-7f3a";
+    wrong.password = sentPassword;
     const pool = createServerPool(wrong.toString());
     const log = vi.fn();
     try {
@@ -3571,9 +3573,12 @@ describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
       // pg 认证失败的 message 带用户名、不带密码，但这里只断言日志：
       // 不能出现整条连接串，也不能单独漏出真密码。
       expect(logged).not.toContain(url);
-      const password = new URL(url).password;
-      if (password) {
-        expect(logged).not.toContain(password);
+      expect(logged).not.toContain(sentPassword);
+      // 真密码也不能漏；但 pg 认证失败的 message 本来就带用户名，真密码和
+      // 用户名相同（CI 的 labors:labors）时这条断言分不清，跳过。
+      const real = new URL(url);
+      if (real.password && real.password !== real.username) {
+        expect(logged).not.toContain(real.password);
       }
     } finally {
       await pool.end();
