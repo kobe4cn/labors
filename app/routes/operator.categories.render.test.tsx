@@ -96,9 +96,21 @@ describe("Category 列表页：编辑链接（#180）", () => {
     expect(html).toContain(">New category</a>");
   });
 
+  it("页头有「Tier rules」链接，指向 /operator/tiers 且带 44px 触控高度（#485）", () => {
+    const html = renderCategories(ROWS);
+
+    const link = html.match(/<a [^>]*href="\/operator\/tiers"[^>]*>/)?.[0];
+    expect(link).toBeDefined();
+    expect(link).toContain("inline-flex");
+    expect(link).toContain("min-h-11");
+    expect(link).toContain("items-center");
+    expect(html).toContain(">Tier rules</a>");
+  });
+
   it("zh-CN：链接文案随界面语言", () => {
     const html = renderCategories(ROWS, "zh-CN");
 
     expect(html).toContain(">编辑</a>");
+    expect(html).toContain(">Tier 规则</a>");
   });
 });
