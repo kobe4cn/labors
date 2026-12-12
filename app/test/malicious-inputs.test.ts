@@ -15,6 +15,7 @@ import {
   isValidOrganizationName,
 } from "../core/organization";
 import { resolveLang } from "../i18n";
+import { isInQuietHours } from "../core/quiet-hours";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
 import { parseFreeText, parseStrictText } from "../form-text";
@@ -388,4 +389,18 @@ describe("parseExpiryDate × 恶意输入用例集", () => {
       expect(parseExpiryDate(value, now)).toBeNull();
     },
   );
+});
+
+describe("isInQuietHours × 恶意输入用例集", () => {
+  // 免打扰偏好（#650）存 worker_profiles 的 text 列：表单校验在 #651
+  // 才有，存量 / 手工写入可能是脏值。白名单正则只放行合法 HH:MM，
+  // 其余一律回落到「不设免打扰」（false），不抛未处理异常。
+  const now = new Date("2026-12-08T08:00:00.000Z"); // Auckland 21:00
+
+  it.each(allMaliciousStrings)("$label：作开始或结束都视为不设免打扰", ({ value }) => {
+    // 两头各测一次，端点挑「字符串比较下容易落进区间」的值，保证
+    // 删掉白名单校验这些用例会变红。
+    expect(isInQuietHours(now, value, "23:00")).toBe(false);
+    expect(isInQuietHours(now, "07:00", value)).toBe(false);
+  });
 });

@@ -56,6 +56,19 @@ export interface WorkerProfile {
   categoryIds: string[];
   /** 拥有的 Equipment，取值在 EQUIPMENT_IDS 白名单里。 */
   equipment: EquipmentId[];
+  /**
+   * 免打扰时段 [quietStart, quietEnd)（#650）："HH:MM" 定长的
+   * Pacific/Auckland 本地墙钟（24 小时制），start > end 表示跨午夜。
+   * 缺键表示不设免打扰；是否命中由 pushNewJob 判定，表单解析在 #651。
+   */
+  quietStart?: string;
+  /** 免打扰结束（含头不含尾），缺键表示不设；语义同 quietStart。 */
+  quietEnd?: string;
+  /**
+   * 每日新 Job 短信上限：按 Pacific/Auckland 的 localDayKey 计数。
+   * 缺键表示不限；0 表示不发。
+   */
+  dailySmsLimit?: number;
 }
 
 /** Worker 资料的持久化（#466 从 Repository 拆出）。 */
@@ -76,7 +89,8 @@ export interface WorkerProfileRepository {
    * 用 insert … on conflict do nothing 抢占，抢到返回 true。带
    * dailyLimit 时，该 Worker 在同一 dayKey（Pacific/Auckland 日期，
    * 见 localDayKey）下已有记录数达到上限就直接返回 false、不写入；
-   * 偏好上限由调用方决定（3/5 接线），本方法只管计数。
+   * 偏好上限由调用方决定（pushNewJob 按 Worker 偏好传入），本方法只管
+   * 计数。
    */
   claimJobPush(input: {
     jobId: string;
