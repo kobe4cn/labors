@@ -60,6 +60,9 @@ export default [
       "routes/worker.assignments.$assignmentId.tsx",
     ),
     route("worker/me", "routes/worker.me.tsx"),
+    // Worker 的 Credential 页（#620）：列表、到期提醒与提交申请；
+    // 导航入口由 #502 接上。
+    route("worker/credentials", "routes/worker.credentials.tsx"),
   ]),
   // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
   // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root

@@ -2157,5 +2157,51 @@ test.describe.serial("主链路", () => {
     await expect(tierCard).toContainText("Your average rating needs to reach 4.0");
   });
 
+  // #620（Credential 4a/11，票面 Browser check）：Worker 自己的资质页。
+  // 用 worker-2（自己的 context，早已登录）：主链路里 credential 记录只有
+  // #497 给 worker-1 造的那条 verified，worker-2 的列表天然是空的——正好
+  // 覆盖票面「页面显示没有记录」的空态；顺带断言 worker-1 的记录不出现
+  // （「Worker 只能看到自己的记录」）。到期提醒 / 状态边界走路由测试的
+  // 假时钟，不在这里造数据。
+  test("Worker 资质页：空态，提交电工申请后列表出现 Under review（#620）", async () => {
+    const page = worker2Page!;
+    const response = await page.goto("/worker/credentials");
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "My credentials" }),
+    ).toBeVisible();
+    // 空态 + 隐私：没有 worker-1 的记录（记录卡标题是 h2，类型名还会出现在
+    // 下拉 option 里，不能按整页文本找），也没有任何证件照片（无 img）。
+    await expect(page.getByText("No credentials yet")).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
+    ).toHaveCount(0);
+    await expect(page.locator("img")).toHaveCount(0);
+
+    // 类型下拉只列启用的类型：预置的持牌电工在（停用与否由 #493 的步骤
+    // 覆盖，跑到这里 Painting 类的启停不影响 credential 类型）。
+    const type = page.getByLabel("Credential type");
+    await expect(
+      type.locator("option", { hasText: "Licensed Electrician" }),
+    ).toHaveCount(1);
+
+    // 提交一条申请（电工 + 执照号 + jpg 证件照，票面 Browser check 的
+    // 输入）：302 回本页后列表出现一行 Under review，空态消失。
+    await type.selectOption("electrician");
+    await page.getByLabel("Licence number", { exact: true }).fill("EW 123456");
+    await page.getByLabel("ID photo").setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page.getByRole("button", { name: "Submit application" }).click();
+    // 从卡片标题（h2）上到卡片容器再断言内容（EW 123456 还出现在表单的
+    // helper 文案里，不能按整页文本找）。
+    const card = page
+      .getByRole("heading", { level: 2, name: "Licensed Electrician" })
+      .locator("xpath=../..");
+    await expect(card).toContainText("Under review");
+    await expect(card).toContainText("EW 123456");
+    await expect(page.getByText("No credentials yet")).toHaveCount(0);
+    // 提交成功后页面仍不显示证件照片（照片只给 Operator 看，#14 决定 4）。
+    await expect(page.locator("img")).toHaveCount(0);
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });

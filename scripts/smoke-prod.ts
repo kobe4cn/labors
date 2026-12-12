@@ -489,6 +489,7 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/assignments",
       "/worker/assignments/x",
       "/worker/me",
+      "/worker/credentials",
       "/no-such-page",
     ];
     const routeConfig = await readFile(join(ROOT, "app", "routes.ts"), "utf8");
