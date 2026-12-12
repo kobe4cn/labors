@@ -6,7 +6,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import OperatorCredentialTypesPage from "./operator.credential-types";
+import OperatorCredentialTypesPage, {
+  formResultOf,
+} from "./operator.credential-types";
 import type { Lang } from "../i18n";
 
 // 与 loader 下发的行结构一致（展示串已拼好）。
@@ -105,9 +107,10 @@ describe("/operator/credential-types 渲染：actionData 防御（#226）", () =
   // 已改成 throw，这里是组件层的回归防线）。组件把 actionData 收成只认
   // 对象的 formResult："" / null 一律按没有 action 数据渲染（表单默认值
   // 为空、不显示错误文案，输出与没有 actionData 时逐字节一致）。
-  // 已知缺口：去掉对象判断，静态渲染的输出也一样（"".values 是
-  // undefined），这里不会变红；"" 让 formKey 变化、表单重挂只在两次渲染
-  // 之间出现，要客户端渲染环境才测得到，仓库没有 jsdom 一类依赖，没补。
+  // 去掉对象判断，静态渲染的输出也一样（"".values 是 undefined），这组
+  // 用例不会变红；"" 让 formKey 变化、表单重挂只在两次渲染之间出现，要
+  // 客户端渲染环境才测得到（仓库没有 jsdom 一类依赖）。所以收窄抽成了
+  // 纯函数 formResultOf，由下一个 describe 直接锁住判断本身。
   it.each([
     { label: "空字符串", actionData: "" },
     { label: "null", actionData: null },
@@ -123,4 +126,23 @@ describe("/operator/credential-types 渲染：actionData 防御（#226）", () =
       expect(html).not.toContain("Enter a valid name.");
     },
   );
+});
+
+describe("formResultOf：actionData 只认对象（#817）", () => {
+  it.each([
+    { label: "空字符串", actionData: "" as unknown },
+    { label: "null", actionData: null as unknown },
+    { label: "undefined", actionData: undefined as unknown },
+  ])("$label 按没有 action 数据处理：返回 undefined", ({ actionData }) => {
+    expect(formResultOf(actionData)).toBeUndefined();
+  });
+
+  it("400 回填对象原样返回（同一个引用，key 比较才不会误判）", () => {
+    const result = {
+      values: { id: "x", nameEn: "X", nameZh: "叉" },
+      errors: { id: "duplicate" },
+    };
+
+    expect(formResultOf(result)).toBe(result);
+  });
 });

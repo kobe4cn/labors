@@ -148,6 +148,19 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
+/**
+ * actionData 只认对象（#226、#817）："" / null / undefined 一律返回
+ * undefined，组件的 key 比较、reset 判断和回填都走它的结果。抽成纯函数
+ * 是为了能单测（静态渲染测不到跨渲染的重挂和 reset）。
+ */
+export function formResultOf<T>(
+  actionData: T,
+): Extract<T, object> | undefined {
+  return typeof actionData === "object" && actionData !== null
+    ? (actionData as Extract<T, object>)
+    : undefined;
+}
+
 export default function OperatorCredentialTypesPage() {
   const { lang, rows } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
@@ -168,10 +181,7 @@ export default function OperatorCredentialTypesPage() {
   // return 裸 403 Response，空 body 会以 "" 传进来。下面的 key 比较、
   // reset 判断和回填都走 formResult，"" / null 一律按没有 action 数据
   // 处理，不会让表单重挂或重置。
-  const formResult =
-    typeof actionData === "object" && actionData !== null
-      ? actionData
-      : undefined;
+  const formResult = formResultOf(actionData);
   const formRef = useRef<HTMLFormElement>(null);
   const [seenActionData, setSeenActionData] = useState(formResult);
   const [formKey, setFormKey] = useState(0);
