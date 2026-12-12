@@ -1,7 +1,7 @@
 // 内存 Repository 的账本部分与账本写入失败钩子，是各聚合层的基类（#466 从 fakes.ts 拆出）。
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
-import type { LedgerRepository } from "../../ports";
+import type { GatewayRefundRecord, LedgerRepository } from "../../ports";
 
 /** 账本层（InMemoryRepository 继承链的最底层，#466）。 */
 export class InMemoryLedgerStore implements LedgerRepository {
@@ -69,5 +69,20 @@ export class InMemoryLedgerStore implements LedgerRepository {
 
   async listLedgerEntries(): Promise<LedgerEntry[]> {
     return [...this.ledger];
+  }
+
+  /** 已发出的网关退款（gateway_refunds 的内存版），key 是分录 id。 */
+  protected readonly gatewayRefunds = new Map<string, GatewayRefundRecord>();
+
+  async listGatewayRefundEntryIds(): Promise<Set<string>> {
+    return new Set(this.gatewayRefunds.keys());
+  }
+
+  async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
+    // 同一分录重复落记录幂等：保留第一次的记录，与 PG 的
+    // ON CONFLICT DO NOTHING 一致
+    if (!this.gatewayRefunds.has(record.ledgerEntryId)) {
+      this.gatewayRefunds.set(record.ledgerEntryId, record);
+    }
   }
 }

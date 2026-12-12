@@ -203,7 +203,8 @@ export interface TierRule {
 
 /**
  * Worker 的 Tier 输入统计（#481）：completedJobs 是 status 为 accepted
- * 的 Assignment 数，评分聚合与 ratingSummaryFor 同源（被评方是 Worker）。
+ * 的 Assignment 数，评分聚合与 ratingSummaryFor 同源（被评方是 Worker，
+ * 聚合到的是 raterSide = "requester" 的评分；同源的前提见该方法注释）。
  */
 export interface WorkerTierStats {
   completedJobs: number;
@@ -313,7 +314,14 @@ export interface AssignmentRepository {
   /**
    * 被评方的评分聚合（#480，Tier 计算的输入）：average 无评分时为
    * null，count 无评分时为 0；不返回评分人 id（对被评方只暴露平均分
-   * 与条数）。
+   * 与条数）。不按 raterSide 过滤，正确性依赖一个前提（#711 起在此
+   * 写明，人已决定不改签名，见 #711 的 Decisions）：rateeId 的命名
+   * 空间按角色互斥——Requester / Organization id 与 Worker id 不重叠，
+   * 一个 rateeId 只可能是其中一种角色，聚合到的必然是评给该角色的分。
+   * 也不能在聚合里写死 raterSide = "worker"：Worker 侧的 Tier 统计
+   * （workerTierStats）复用本方法，要的是 raterSide = "requester" 的
+   * 评分（Requester 给 Worker 打的分）。以后若出现同一用户既当
+   * Requester 又当 Worker，须加 side 参数显式区分（届时另开票）。
    */
   ratingSummaryFor(rateeId: string): Promise<{
     average: number | null;

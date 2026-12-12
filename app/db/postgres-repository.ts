@@ -19,6 +19,7 @@ import type {
   CreateCategoryResult,
   CreateCredentialTypeResult,
   CredentialType,
+  GatewayRefundRecord,
   Job,
   JobPayment,
   NewJob,
@@ -1372,6 +1373,29 @@ export class PostgresRepository implements Repository {
       .from(schema.ledgerEntries)
       .orderBy(schema.ledgerEntries.seq);
     return rows.map(ledgerEntryFromRow);
+  }
+
+  async listGatewayRefundEntryIds(): Promise<Set<string>> {
+    const rows = await this.db
+      .select({ ledgerEntryId: schema.gatewayRefunds.ledgerEntryId })
+      .from(schema.gatewayRefunds);
+    return new Set(rows.map((row) => row.ledgerEntryId));
+  }
+
+  async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
+    // 同一 ledgerEntryId 重复落记录幂等（onConflictDoNothing），对齐
+    // 内存 fake 的 Map 写入语义
+    await this.db
+      .insert(schema.gatewayRefunds)
+      .values({
+        ledgerEntryId: record.ledgerEntryId,
+        jobId: record.jobId,
+        paymentIntentId: record.paymentIntentId,
+        amount: record.amount,
+        reference: record.reference,
+        createdAt: new Date(),
+      })
+      .onConflictDoNothing();
   }
 
   async savePayout(payout: Omit<Payout, "id">): Promise<Payout> {

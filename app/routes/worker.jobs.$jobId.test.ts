@@ -515,6 +515,35 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(result.myAssignmentId).toBe(assignment!.id);
   });
 
+  // #707：上面 #510 的防泄露回归只测「未 Grab」。本单 Worker 抢下之后
+  // 地址放开，但 Requester 电话任何时候都不下发（#577）；#706 的运营侧
+  // 查询也不能把电话带进 Worker 详情。电话比对完整 E.164：worker-1 自己
+  // 是 +64210000002，截短会误判。
+  it("worker-1 打开自己抢到的单：loader 数据不含 Requester 电话（#577 / #707）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+
+    // 正向对照：确实是本单 Worker 视角（抢单成功、地址已放开）
+    expect(
+      (result as { myAssignmentId: string | null }).myAssignmentId,
+    ).not.toBeNull();
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain("+64210000001");
+    // 国内写法同样不能出现（原先只有 e2e 能抓到）
+    expect(serialized).not.toContain("0210000001");
+  });
+
   it("worker-2 打开 worker-1 抢走的单：myAssignmentId 是 null（仍渲染「已被抢走」）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
