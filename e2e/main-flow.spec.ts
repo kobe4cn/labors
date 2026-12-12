@@ -871,6 +871,12 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Grab this job" }),
     ).toBeVisible();
+    // 票面 Browser check 最后一步：这张单仍在 /worker/jobs 可抢列表里。
+    // 用卡片链接的 href 定位（与上面列表断言一致），再核对标题。
+    await page.goto("/worker/jobs");
+    const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("E2E credential job");
   });
 
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
