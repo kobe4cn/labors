@@ -2,8 +2,9 @@
 // HTTPS + react-router-serve 只监听 HTTP」的生产部署，验证同源与 CSRF：
 //   1. 带测试用 APP_ORIGIN=https://app.example 构建（公网 host 写进产物
 //      的 allowedActionOrigins）；
-//   2. NODE_ENV=production 在随机空闲端口起两个服务：APP_ORIGIN 正常的、
-//      显式设为空串的；
+//   2. NODE_ENV=production 在随机空闲端口起三个服务：APP_ORIGIN 正常的、
+//      显式设为空串的、AWS_SMS_* 缺一项的；服务都配假 AWS_SMS_* 凭据
+//      （#796 生产组装要求配齐），CI 不需要真实 AWS 凭据，也不会真发短信；
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
 //
@@ -24,9 +25,11 @@
 // （multipart 缺 boundary、application/json）得到 400（readFormData
 // 收口，#326）。
 //
-// 不需要数据库也能跑：没有 DATABASE_URL 时跳过 /login 的短信日志断言
-// （那次的 500 来自「未设置 DATABASE_URL」）与地址泄露、%00 id 两个带
-// 库的检查，仍断言不是 400/403、畸形请求体 400。
+// 不需要数据库也能跑：没有 DATABASE_URL 时 /login 的 POST 得到 500（来自
+// 「未设置 DATABASE_URL」，短信组装用假 AWS_SMS_* 已配齐、不再挡在前面），
+// 跳过地址泄露、%00 id 两个带库的检查，仍断言 500 错误页与畸形请求体 400。
+// AWS_SMS_* 缺配置的服务（第 5 步）不依赖数据库：组装先取短信配置再取
+// Repository，缺配置的错误第一个报出。
 //
 // 环境变量的「不设」必须用显式空串模拟：http.server.ts 等模块只在变量为
 // undefined 时才 loadEnvFile(".env")，宿主机 .env 不能混进子进程。请求用
@@ -166,9 +169,17 @@ class ProdServer {
     });
   }
 
-  static async start(name: string, port: number, appOrigin: string): Promise<ProdServer> {
+  static async start(
+    name: string,
+    port: number,
+    appOrigin: string,
+    envOverrides: Record<string, string> = {},
+  ): Promise<ProdServer> {
     // 显式构造子进程 env：「不设」用空串占位（变量为 undefined 时那些模块
     // 才会去读宿主机 .env），受控变量逐一赋值，其余按当前环境原样传。
+    // AWS_SMS_* 给假值（#796）：生产组装要求 4 个全配，假凭据让组装通过、
+    // CI 不需要真实 AWS 凭据，也不会真发出短信；缺配置的服务用
+    // envOverrides 把个别变量显式改回空串。
     const child = spawn(
       process.execPath,
       [
@@ -185,6 +196,11 @@ class ProdServer {
           APP_ORIGIN: appOrigin,
           SESSION_SECRET: SMOKE_SESSION_SECRET,
           DATABASE_URL: process.env.DATABASE_URL ?? "",
+          AWS_SMS_REGION: "ap-southeast-2",
+          AWS_SMS_ACCESS_KEY_ID: "smoke-fake",
+          AWS_SMS_SECRET_ACCESS_KEY: "smoke-fake-secret",
+          AWS_SMS_ORIGINATION_IDENTITY: "smoke-fake-pool",
+          ...envOverrides,
         },
         stdio: ["ignore", "pipe", "pipe"],
       },
@@ -359,7 +375,8 @@ function containsLeakMarker(text: string, phone: string): boolean {
 /**
  * 发码并以 intent=verify 登录，返回可直接用作 Cookie 头的 labors_session
  * 串（地址泄露与 %00 id 检查共用）。失败时记一条失败并返回 undefined，
- * 调用方别再往下测。发码只能走 fake 短信取（生产 ConsoleSmsSender 抛错）；
+ * 调用方别再往下测。发码只能走 fake 短信直调 core（生产服务配的是假
+ * AWS_SMS_* 凭据，页面上发码会真连 AWS 被拒、SDK 还会重试）；
  * 验证码哈希的 HMAC 密钥从 SESSION_SECRET 派生，先对齐服务端的
  * SMOKE_SESSION_SECRET 再发码。
  */
@@ -435,8 +452,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       equipment: [...EQUIPMENT_IDS],
     });
 
-    // 生产构建下页面发码会 500（ConsoleSmsSender），发布页 action 也 503，
-    // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）；
+    // 生产构建下页面发码会真连 AWS（假凭据被拒）打出错误，发布页 action
+    // 也 503，所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）；
     // #693：withInstantPayment 在 Fake 网关下模拟支付 webhook。
     const marketplace = withInstantPayment(
       createMarketplace({
@@ -676,7 +693,7 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
-    // [3/6] 里 /login 的 500（短信未接入）也在日志里。
+    // [3/7] 里 /login 在没有 DATABASE_URL 的环境打出 500，也在日志里。
     check(
       "服务端日志不回显 %00 的参数值",
       !server.hasLogged("\x00") &&
@@ -693,14 +710,14 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/6] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/7] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/6] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/7] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -709,7 +726,7 @@ async function main(): Promise<void> {
       + "这种产物配上运行时设置的 APP_ORIGIN 会让同站 POST /login 被框架 CSRF 检查以 400 拒绝",
   );
 
-  console.log(`[3/6] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(`[3/7] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -732,39 +749,33 @@ async function main(): Promise<void> {
     Referer: "https://evil.example/attack",
   });
 
-  // 发码同一号码 60 秒限一次、手机号格式不对也是 400——都会把「被 CSRF 挡下」
-  // 误判成业务失败，所以每次用随机号码，400 时把响应体打出来便于区分。
+  // 同站 POST /login 用 intent=verify 加错误验证码：随机号码在库里没有验证码
+  // 记录，业务上得到 no_challenge 的 400。不走 intent=request——配了假
+  // AWS_SMS_* 后发码会真连 AWS（假凭据被拒，SDK 还会重试），这条链路只验
+  // 同源放行，不必在那上面耗时。随机号码避开「60 秒限一次 / 手机号格式」
+  // 的业务 400 与 CSRF 拒绝的混淆；业务错误渲染登录页文案，CSRF 拒绝是
+  // 空响应体的 403，按状态码加响应体区分。
   const phone = `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
   const login = await postForm(
     port,
     "/login",
     { Origin: APP_ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
-    `intent=request&phone=${encodeURIComponent(phone)}`,
-  );
-  check(
-    "同站 POST /login（intent=request、合法手机号）→ 不是 400/403",
-    login.status !== 400 && login.status !== 403,
-    `实际 ${login.status}，响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
+    `intent=verify&phone=${encodeURIComponent(phone)}&code=000000`,
   );
   if (hasDatabase) {
     check(
-      "同站 POST /login → 500（生产的 ConsoleSmsSender 抛「短信服务商尚未接入」）",
-      login.status === 500,
-      `实际 ${login.status}，响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
-    );
-    check(
-      "服务端日志里出现「短信服务商尚未接入」",
-      normal.hasLogged("短信服务商尚未接入"),
-      normal.log(),
-    );
-    check(
-      "生产 500 响应体渲染错误页文案，不含内部报错文案与堆栈（#154）",
-      login.body.includes("Something went wrong") &&
-        !login.body.includes("短信服务商尚未接入") &&
-        !login.body.includes("    at "),
-      `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
+      "同站 POST /login（intent=verify、错误验证码）→ 400 且正文是 no_challenge 的业务错误（不是 CSRF 拒绝、不是 5xx）",
+      login.status === 400 &&
+        login.body.includes("No code was found for this number."),
+      `期望 400 与 no_challenge 文案，实际 ${login.status}，`
+        + `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
     );
   } else {
+    check(
+      "同站 POST /login → 500（未设置 DATABASE_URL；假 AWS_SMS_* 已配齐，短信组装不再挡在前面）",
+      login.status === 500,
+      `期望 500，实际 ${login.status}，响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
+    );
     check(
       "生产 500 响应体渲染错误页文案，不含内部报错文案与堆栈（#154）",
       login.body.includes("Something went wrong") &&
@@ -772,7 +783,7 @@ async function main(): Promise<void> {
         !login.body.includes("    at "),
       `响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
     );
-    console.log("  （本环境没有 DATABASE_URL：跳过 500 与短信日志两条细化断言，本次 500 来自「未设置 DATABASE_URL」）");
+    console.log("  （本环境没有 DATABASE_URL：本次 /login 的 500 来自「未设置 DATABASE_URL」）");
   }
 
   // 兜底路由（#222）：静态资源不被 splat 吞掉、未匹配地址 404 跟随语言、
@@ -884,7 +895,7 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log('[4/6] APP_ORIGIN 为空串的服务');
+  console.log('[4/7] APP_ORIGIN 为空串的服务');
   const emptyPort = await freePort();
   const empty = await ProdServer.start('server(APP_ORIGIN="")', emptyPort, "");
   const logoutNoAppOrigin = await postForm(emptyPort, "/logout", { Origin: APP_ORIGIN });
@@ -899,10 +910,45 @@ async function main(): Promise<void> {
     empty.log(),
   );
 
-  console.log("[5/6] 地址泄露检查（#203，Grab 前后各一遍）");
+  console.log('[5/7] AWS 短信缺一项配置的服务（#796：缺配置第一次组装即报错）');
+  const missingSmsPort = await freePort();
+  const missingSms = await ProdServer.start(
+    'server(AWS_SMS_SECRET_ACCESS_KEY="")',
+    missingSmsPort,
+    APP_ORIGIN,
+    // 其余三项用 start 里的假值，只把密钥显式改回空串（不能删掉：
+    // 变量为 undefined 时会去读宿主机 .env）。
+    { AWS_SMS_SECRET_ACCESS_KEY: "" },
+  );
+  const missingSmsPhone = `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+  const loginMissingSms = await postForm(
+    missingSmsPort,
+    "/login",
+    { Origin: APP_ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
+    `intent=request&phone=${encodeURIComponent(missingSmsPhone)}`,
+  );
+  check(
+    'AWS_SMS_* 缺一项时同站 POST /login → 5xx（第一次组装即失败，不需要真发短信）',
+    loginMissingSms.status >= 500,
+    `期望 5xx，实际 ${loginMissingSms.status}，响应体开头 ${JSON.stringify(loginMissingSms.body.slice(0, 300))}`,
+  );
+  check(
+    "该服务的日志里出现「AWS_SMS_SECRET_ACCESS_KEY」（缺的变量名）",
+    missingSms.hasLogged("AWS_SMS_SECRET_ACCESS_KEY"),
+    missingSms.log(),
+  );
+  check(
+    "日志不含任何已配变量的值（smoke-fake、smoke-fake-pool、ap-southeast-2）",
+    !missingSms.hasLogged("smoke-fake") &&
+      !missingSms.hasLogged("smoke-fake-pool") &&
+      !missingSms.hasLogged("ap-southeast-2"),
+    missingSms.log(),
+  );
+
+  console.log("[6/7] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);
 
-  console.log("[6/6] %00 id 检查（#281 的验收 4）");
+  console.log("[7/7] %00 id 检查（#281 的验收 4）");
   await checkMalformedIds(port, normal);
 }
 
