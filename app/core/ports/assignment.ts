@@ -11,7 +11,9 @@ import type { GeoFix, LocalizedText } from "./common";
  * → accepted（Acceptance）；
  * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）；
  * checkedIn →（最后一条 Variation 被拒绝后）withdrawn，终态（#402 的
- * withdrawAfterRejectedVariation：免责退出）。
+ * withdrawAfterRejectedVariation：免责退出）；
+ * grabbed / checkedIn →（Abandonment，Worker 放弃履约）withdrawn +
+ * abandonedAt，终态（#631 的 abandon，见 AssignmentCommands）。
  */
 export type AssignmentStatus =
   | "grabbed"
@@ -273,15 +275,16 @@ export interface AssignmentRepository {
   /**
    * 条件更新 Assignment，并在同一原子写入里把它的 Job 从 grabbed
    * 转成 jobTo、追加多笔账本条目（#629，Worker Abandonment 的存储
-   * 基础，命令在后续子票）：Job 用 next.jobId 定位、前置状态固定
-   * grabbed，Assignment 的条件同 transitionAssignment（存储里该条的
-   * job_id 也必须等于 next.jobId）。任一前置不符（Assignment 不满足
-   * expected、Job 不是 grabbed、id / Job 不存在）就整体不写、返回
-   * undefined——Job 不会被单独改状态。Abandonment 走它把 Assignment
-   * 置为 withdrawn + abandonedAt、Job 回 open（此后别的 Worker 可再
-   * Grab，靠部分唯一索引 assignments_job_id_active_unique 兜底），
-   * 账本分录一并落库；PostgreSQL 适配器用一个事务（同一连接）实现，
-   * fake 在同步段里完成。
+   * 基础，命令是 AssignmentCommands.abandon，#631）：Job 用 next.jobId
+   * 定位、前置状态固定 grabbed，Assignment 的条件同
+   * transitionAssignment（存储里该条的 job_id 也必须等于 next.jobId）。
+   * 任一前置不符（Assignment 不满足 expected、Job 不是 grabbed、
+   * id / Job 不存在）就整体不写、返回 undefined——Job 不会被单独改
+   * 状态。Abandonment 走它把 Assignment 置为 withdrawn + abandonedAt：
+   * Time Window 开始前 Job 回 open（此后别的 Worker 可再 Grab，靠
+   * 部分唯一索引 assignments_job_id_active_unique 兜底），开始后
+   * jobTo 为 expired、退 Job 价格的账本分录一并落库；PostgreSQL 适配器
+   * 用一个事务（同一连接）实现，fake 在同步段里完成。
    */
   transitionAssignmentAndJobWithEntries(
     next: Assignment,
