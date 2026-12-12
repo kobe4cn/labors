@@ -305,7 +305,9 @@ describe("validateChatBody（验收标准逐行）", () => {
     expect(validateChatBody("a\\b")).toBe("a\\b");
     expect(validateChatBody("//example.com")).toBe("//example.com");
     expect(validateChatBody("／etc／passwd")).toBe("／etc／passwd");
-    expect(validateChatBody("搬一台冰箱下楼，谢谢")).toBe("搬一台冰箱下楼，谢谢");
+    expect(validateChatBody("搬一台冰箱下楼，谢谢")).toBe(
+      "搬一台冰箱下楼，谢谢",
+    );
   });
 });
 
@@ -532,7 +534,11 @@ describe("新消息通过 Notifier 提醒对方", () => {
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const message = await chat.send(worker, ctx.assignment.id, "通知发不出去也要送到");
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "通知发不出去也要送到",
+    );
 
     expect(message.body.text).toBe("通知发不出去也要送到");
     expect(
@@ -569,7 +575,10 @@ describe("Worker 发出的新消息提醒 Organization 的相关 Member（#106�
     // 任何情况都不 publish 给 orgId（非用户 id），也不打扰其他 Member
     expect(
       notifier.items.filter(
-        (n) => n.userId === org.id || n.userId === "creator" || n.userId === "admin2",
+        (n) =>
+          n.userId === org.id ||
+          n.userId === "creator" ||
+          n.userId === "admin2",
       ),
     ).toEqual([]);
   });
@@ -598,7 +607,9 @@ describe("Worker 发出的新消息提醒 Organization 的相关 Member（#106�
     const { chat, notifier, assignment, org } = await orgGrabbedAssignment();
     const before = notifier.items.length;
 
-    await chat.send(orgMemberM1, assignment.id, "成员只提醒 Worker");
+    // 由非发布人的 admin（creator）发送：若误走 recipientsFor，发布人 m1
+    // 会收到提醒，这里就能看出来
+    await chat.send(orgCreator, assignment.id, "成员只提醒 Worker");
 
     expect(chatMessageUserIds(notifier.items, before)).toEqual(["w1"]);
     expect(
@@ -647,7 +658,11 @@ describe("Worker 发出的新消息提醒 Organization 的相关 Member（#106�
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-    const message = await chat.send(worker, ctx.assignment.id, "通知发不出去也要送到");
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "通知发不出去也要送到",
+    );
 
     expect(message.body.text).toBe("通知发不出去也要送到");
     // 只提醒 m1 一个收件人，也只记一条日志
@@ -657,11 +672,74 @@ describe("Worker 发出的新消息提醒 Organization 的相关 Member（#106�
     );
     error.mockRestore();
   });
+
+  it("多个收件人时逐个 publish：一个失败不影响下一个，每个各记一条日志", async () => {
+    const ctx = await orgGrabbedAssignment();
+    // 发布人 m1 被移除后改发两个 admin
+    await ctx.repo.removeOrganizationMember(ctx.org.id, "m1");
+    const attempted: string[] = [];
+    class RecordingFailsNotifier extends FakeNotifier {
+      publish(userId: string): Promise<void> {
+        attempted.push(userId);
+        return Promise.reject(new Error("notification channel down"));
+      }
+    }
+    const chat = createChat({
+      clock: ctx.clock,
+      repo: ctx.repo,
+      store: ctx.store,
+      notifier: new RecordingFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "两个 admin 都要试",
+    );
+
+    expect(message.body.text).toBe("两个 admin 都要试");
+    expect(attempted.sort()).toEqual(["admin2", "creator"]);
+    expect(error).toHaveBeenCalledTimes(2);
+    error.mockRestore();
+  });
+
+  it("收件人解析查库失败：消息已入库，send 不抛错，只记一条日志", async () => {
+    const ctx = await orgGrabbedAssignment();
+    const repo = Object.create(ctx.repo) as typeof ctx.repo;
+    repo.getOrganization = () => Promise.reject(new Error("db down"));
+    const chat = createChat({
+      clock: ctx.clock,
+      repo,
+      store: ctx.store,
+      notifier: ctx.notifier,
+    });
+    const before = ctx.notifier.items.length;
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const message = await chat.send(
+      worker,
+      ctx.assignment.id,
+      "查库失败也要送到",
+    );
+
+    expect(message.body.text).toBe("查库失败也要送到");
+    expect(
+      (await ctx.store.listByAssignment(ctx.assignment.id)).map(
+        (m) => m.body.text,
+      ),
+    ).toEqual(["查库失败也要送到"]);
+    expect(ctx.notifier.items.length).toBe(before);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(error.mock.calls)).not.toContain("db down");
+    error.mockRestore();
+  });
 });
 
 describe("chat.send 落库", () => {
   it("被拒的正文不写库、不发通知（除 Grab 通知外没有别的）", async () => {
-    const { chat, store, notifier, job, assignment } = await grabbedAssignment();
+    const { chat, store, notifier, job, assignment } =
+      await grabbedAssignment();
 
     for (const bad of ["a\tb", "a\0b", "", "   ", "a".repeat(2001), 42]) {
       await expect(chat.send(worker, assignment.id, bad)).rejects.toThrow();

@@ -123,10 +123,7 @@ async function isParticipant(
   user: User,
   assignment: { requesterId: string; workerId: string },
 ): Promise<boolean> {
-  if (
-    user.id === assignment.requesterId ||
-    user.id === assignment.workerId
-  ) {
+  if (user.id === assignment.requesterId || user.id === assignment.workerId) {
     return true;
   }
   return (
@@ -155,11 +152,7 @@ export interface ChatDeps {
 
 export interface Chat {
   /** 发送一条消息；校验与权限判断都在写库之前完成。 */
-  send(
-    sender: User,
-    assignmentId: string,
-    body: unknown,
-  ): Promise<ChatMessage>;
+  send(sender: User, assignmentId: string, body: unknown): Promise<ChatMessage>;
   /** 查看该 Assignment 的全部消息；accepted 后仍可查看。 */
   list(viewer: User, assignmentId: string): Promise<ChatMessage[]>;
 }
@@ -195,16 +188,24 @@ export function createChat(deps: ChatDeps): Chat {
       // 提醒 Worker，不给 Member 群发。事件只带 Assignment 编号：正文
       // 可能含电话和地址，不进通知（#27）。通知写入失败不影响发送：
       // 逐个 publish、每个只记一条日志（#536，决定见 #468 的评论）。
-      const recipientIds =
-        sender.id === assignment.workerId
-          ? (
-              await recipientsFor(
-                { repo },
-                assignment.requesterId,
-                assignment.jobId,
-              )
-            ).filter((id) => id !== sender.id)
-          : [assignment.workerId];
+      // 收件人解析要查库，消息已写库，查库失败也只记日志、不让 send 抛错
+      let recipientIds: string[];
+      try {
+        recipientIds =
+          sender.id === assignment.workerId
+            ? (
+                await recipientsFor(
+                  { repo },
+                  assignment.requesterId,
+                  assignment.jobId,
+                )
+              ).filter((id) => id !== sender.id)
+            : [assignment.workerId];
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : typeof error;
+        console.error(`notification chatMessage ${assignmentId}: ${errorName}`);
+        return message;
+      }
       for (const recipientId of recipientIds) {
         try {
           await notifier.publish(recipientId, {
