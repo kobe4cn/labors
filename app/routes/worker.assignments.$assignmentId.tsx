@@ -842,8 +842,8 @@ export default function WorkerAssignmentPage() {
           </span>
         }
         actions={
-          <Button as="link" variant="secondary" to="/worker/jobs">
-            {t(lang, "worker.assignment.backToJobs")}
+          <Button as="link" variant="secondary" to="/worker/assignments">
+            {t(lang, "worker.assignment.backToAssignments")}
           </Button>
         }
       />

@@ -45,7 +45,7 @@ export default {
   "worker.jobDetail.applyCredentials": "Apply for credentials",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
-  "worker.assignment.backToJobs": "Back to jobs",
+  "worker.assignment.backToAssignments": "Back to my assignments",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "Check in",
   "worker.assignment.checkIn.photoLabel": "Photo before starting",

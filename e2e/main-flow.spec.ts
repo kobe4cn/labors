@@ -1345,6 +1345,56 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认
+  // 收起，点顶栏 ☰ 以完整 240px 浮层展开，点遮罩或导航项后收起。
+  // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），
+  // 这里直接复用会话；不改任何配置，只切视口并在收场恢复原值。
+  test("Operator 窄屏：侧栏默认隐藏，点 ☰ 展开浮层，点导航项或遮罩后收起（#813）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.goto("/operator/tiers");
+      const nav = page.getByRole("navigation", {
+        name: "Operator main navigation",
+      });
+      // 默认收起：侧栏不占位（max-lg:hidden）。
+      await expect(nav).toBeHidden();
+
+      // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
+      // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
+      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      await expect(nav).toBeVisible();
+      const box = await nav.boundingBox();
+      expect(box).not.toBeNull();
+      // 完整 240px（boundingBox 在 390px 视口下有 ±1px 的亚像素舍入，
+      // 不用 toBeCloseTo(240, 0)；断言重点是没缩成 64px 图标条）。
+      expect(box!.width).toBeGreaterThan(230);
+      await expect(nav.getByRole("link", { name: "Settings" })).toBeVisible();
+      const mask = page.locator("div.fixed.inset-0");
+      await expect(mask).toBeVisible();
+
+      // 点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层盖住，
+      // hit-target 检查过不去，点右侧未被盖住的区域（x=320）。
+      await mask.click({ position: { x: 320, y: 400 } });
+      await expect(nav).toBeHidden();
+
+      // 再展开，点导航项（Settings → /operator/categories）：跳到对应
+      // 页面，浮层收起（整页导航后 mobileOpen 回到初值）。
+      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      await expect(nav).toBeVisible();
+      await nav.getByRole("link", { name: "Settings" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(nav).toBeHidden();
+    } finally {
+      // playwright.config.ts 只配了 Desktop Chrome：用完改回原视口，
+      // 免得影响后面的用例。
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
   // #737（票面 Browser check）：Operator 配置开放阶段时长。operator-2
   // 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），这里直接
   // 复用会话。收场把开场读到的配置原样写回去——后面的票（按阶段开放
@@ -2890,6 +2940,30 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Assignments", exact: true }),
     ).toHaveAttribute("aria-current", "page");
+  });
+
+  // #798（外壳导航 2/3）：Assignment 详情的返回按钮改成返回「我的工单」
+  // 列表——点进第一张工单卡，按钮是新文案、指向 /worker/assignments，
+  // 点击回列表；此时外壳（#797 的前缀判定）标题与底栏高亮仍归
+  // 「我的工单」。
+  test("Worker Assignment 详情：返回我的工单列表（#798）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/assignments");
+
+    // 列表卡是整卡链接；底栏的 Assignments 链接没有尾部斜杠，不会命中。
+    await page.locator('a[href^="/worker/assignments/"]').first().click();
+    await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+    await expect(page.locator("header h1")).toHaveText("Assignments");
+    await expect(
+      page
+        .locator("nav[aria-label]")
+        .getByRole("link", { name: "Assignments", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+
+    const back = page.getByRole("link", { name: "Back to my assignments" });
+    await expect(back).toHaveAttribute("href", "/worker/assignments");
+    await back.click();
+    await expect(page).toHaveURL("/worker/assignments");
   });
 
   // #384（Worker 设置页 /worker/me）：主链路最后一步——此前 Job 都已

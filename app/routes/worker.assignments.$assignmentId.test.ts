@@ -1493,12 +1493,14 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(assignment.id)).toBe("grabbed");
   });
 
-  // #403 拆 2/2：最后一条 pending 已超时（还没被调度推进）时 Core 对任何
-  // pending 都拒绝完工提交（普通 Error），路由的 allowsIntent 不收窄会
-  // 冒成 500；页面此时显示「稍后刷新」，Worker 手滑重提交单也要落在 409。
-  it("最后一条 pending 已超时（还没被调度推进）时发 evidence：409，不冒 500、不推进（#403 拆 2/2）", async () => {
-    // 路由的 allowsIntent 用 new Date()、Core 用 FakeClock：两边一起钉住
-    // 再一起推进 2 小时（写法同免责退出 describe 的 beforeEach）。
+  // #811：最后一条 pending 已超时（还没被调度推进）时 Core 在同一次
+  // 转移里先把它视为拒绝再收完工凭证（口径同免责退出 #402 decided
+  // 第 1 条），不再抛错——action 直接走成功重定向，路由的 409 收窄
+  //（catch 路径）随之不再触发。页面此时仍显示「稍后刷新」、表单
+  // 隐藏，由 #812 改。
+  it("最后一条 pending 已超时（还没被调度推进）时发 evidence：302，同一次转移里该条写成 rejected（#811）", async () => {
+    // 路由用 new Date()、Core 用 FakeClock：两边一起钉住再一起推进
+    // 2 小时（写法同免责退出 describe 的 beforeEach）。
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(workerRouteState.clock!.now());
     try {
@@ -1511,18 +1513,23 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
       });
       workerRouteState.clock!.advance(2 * 3600_000);
       vi.setSystemTime(workerRouteState.clock!.now());
+      const now = workerRouteState.clock!.now();
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-      const result = (await action(
+      const result = await action(
         assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
-      )) as { data: { conflict: boolean }; init: ResponseInit };
+      );
 
-      expect(result.init.status).toBe(409);
-      expect(result.data.conflict).toBe(true);
-      // 失败路径无副作用：状态停在 checkedIn，没有写出完工凭证。
-      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      expect(result).toBeInstanceOf(Response);
+      expect((result as Response).status).toBe(302);
+      expect(await assignmentStatus(checkedIn.id)).toBe("evidenceSubmitted");
       const after = await workerRouteState.repo!.getAssignment(checkedIn.id);
-      expect(after!.evidence).toBeUndefined();
+      // 超时那条在同一次转移里写成 rejected，respondedAt 是提交时刻
+      expect(after!.variations[0]).toMatchObject({
+        status: "rejected",
+        respondedAt: now,
+      });
+      expect(after!.evidence).toBeDefined();
     } finally {
       vi.useRealTimers();
     }
@@ -3418,4 +3425,26 @@ describe("/worker/assignments/:assignmentId 页面：放弃这单（#631 6/9）"
       expect(html).not.toContain("deduction from your Reliability score");
     },
   );
+});
+
+describe("/worker/assignments/:assignmentId 页面：返回我的工单（#798）", () => {
+  // 返回按钮从「返回抢单」（/worker/jobs）改成「返回我的工单」
+  // （/worker/assignments）。zh-CN 必须连 href 一起断言：renderPage 不带
+  // 外壳，只断言文案说明不了按钮指向。
+  it.each([
+    ["en", "Back to my assignments", "Back to jobs"],
+    ["zh-CN", "返回我的工单", "返回抢单"],
+  ] as const)("%s：返回按钮指向 /worker/assignments，新文案", async (
+    lang,
+    label,
+    oldLabel,
+  ) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "grabbed", lang });
+
+    expect(html).toContain('href="/worker/assignments"');
+    expect(html).toContain(label);
+    expect(html).not.toContain('href="/worker/jobs"');
+    expect(html).not.toContain(oldLabel);
+  });
 });
