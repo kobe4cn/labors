@@ -1397,6 +1397,35 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #840（票面 Browser check）：运营导航加 Jobs 入口。operator-2 在上面
+  // Tier 用例里已登录（发码 60 秒限频，整场只登录一次），复用会话；
+  // finance 档「Jobs + Payouts 并存」由渲染测试覆盖
+  // （app/routes/operator.render.test.tsx），这里不再多一次登录。
+  test("Operator 导航：Jobs 入口两档都有、/operator/jobs 下高亮（#840）", async () => {
+    const page = operatorPage!;
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    // 导航项和页头标题同名（Jobs），断言限定在 navigation / heading 范围内。
+    await page.goto("/operator/jobs");
+    await expect(
+      nav.getByRole("link", { name: "Jobs" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Jobs" }),
+    ).toBeVisible();
+
+    // 点「Settings」到 /operator/categories：Settings 变当前项，Jobs 不再高亮。
+    await nav.getByRole("link", { name: "Settings" }).click();
+    await expect(page).toHaveURL(/\/operator\/categories$/);
+    await expect(
+      nav.getByRole("link", { name: "Settings" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Jobs" }),
+    ).not.toHaveAttribute("aria-current", "page");
+  });
+
   // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认
   // 收起，点顶栏 ☰ 以完整 240px 浮层展开，点遮罩或导航项后收起。
   // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），
