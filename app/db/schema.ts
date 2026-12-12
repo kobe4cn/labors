@@ -173,6 +173,14 @@ export const jobs = pgTable("jobs", {
     withTimezone: true,
     mode: "date",
   }),
+  /**
+   * 新 Job 短信推送已执行的时间（#825）：NULL = 还没推过，一个 Job
+   * 只推一轮。写法照上面的 expiryReminderSentAt（#392）。
+   */
+  newJobPushedAt: timestamp("new_job_pushed_at", {
+    withTimezone: true,
+    mode: "date",
+  }),
 });
 
 /**
