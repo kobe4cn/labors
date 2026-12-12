@@ -26,6 +26,7 @@ import {
   WarrantyPeriodEndedError,
   WarrantyRepairWorkerError,
   warrantyClaimTimeoutRule,
+  warrantyRepairTimeoutRule,
 } from "./warranty-claim";
 import { warrantyClaimStoreContract } from "./warranty-claim-contract";
 import {
@@ -98,8 +99,12 @@ async function setup() {
     notifier: new FakeNotifier(),
     photos: new InMemoryPhotoStore(),
     sms: new FakeSmsSender(),
-    // 超时规则注入 advanceToNow（#355 验收 3），生产组装在 #356。
-    dueRules: [warrantyClaimTimeoutRule({ store })],
+    // 超时规则注入 advanceToNow（#355 验收 3；#758 返修单超时同），
+    // 生产组装在 #356。
+    dueRules: [
+      warrantyClaimTimeoutRule({ store }),
+      warrantyRepairTimeoutRule({ store }),
+    ],
   }));
   const claims = createWarrantyClaims({ clock, repo, store });
   return { clock, repo, store, marketplace, claims };
@@ -144,6 +149,39 @@ async function acceptedCtx(
   const ctx = await setup();
   const assignmentId = await acceptOne(ctx.marketplace, "r1", "w1", overrides);
   return { ...ctx, assignmentId };
+}
+
+/** 已 accepted 的 ctx 再提出并拒绝一张 Claim（#458 / #459 / #758 共用）。 */
+async function refusedClaim() {
+  const ctx = await acceptedCtx();
+  const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+  await ctx.claims.refuse("w1", raised.id);
+  return { ...ctx, raised };
+}
+
+/**
+ * 被指派的另一名 Worker：core 的 setup 不建用户（w1 也不是 users 行），
+ * 先落一个 worker 角色的账号（写法同 #458 describe）。
+ */
+async function seedAssignee(ctx: { repo: InMemoryRepository }, id = "w2") {
+  return ctx.repo.createUser({
+    id,
+    phone: "+64211234502",
+    role: "worker",
+  });
+}
+
+/** refused 的 Claim 已另派返修（#459 / #758 的公共起点）。 */
+async function assignedRepairCtx(fee = "80.00") {
+  const ctx = await refusedClaim();
+  await seedAssignee(ctx);
+  const reassigned = await ctx.claims.assignRepair(
+    "operator-1",
+    ctx.raised.id,
+    "w2",
+    fee,
+  );
+  return { ...ctx, reassigned };
 }
 
 describe("Warranty Claim 流程（createWarrantyClaims）", () => {
@@ -990,39 +1028,6 @@ describe("另派返修的提交与确认（#459）", () => {
   const FEE = "80.00"; // 8_000 分
   const FEE_CENTS = 8_000;
 
-  /** 已 accepted 的 ctx 再提出并拒绝一张 Claim（写法同 #458 describe）。 */
-  async function refusedClaim() {
-    const ctx = await acceptedCtx();
-    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
-    await ctx.claims.refuse("w1", raised.id);
-    return { ...ctx, raised };
-  }
-
-  /**
-   * 被指派的另一名 Worker：core 的 setup 不建用户（w1 也不是 users 行），
-   * 先落一个 worker 角色的账号（写法同 #458 describe）。
-   */
-  async function seedAssignee(ctx: { repo: InMemoryRepository }, id = "w2") {
-    return ctx.repo.createUser({
-      id,
-      phone: "+64211234502",
-      role: "worker",
-    });
-  }
-
-  /** refused 的 Claim 已另派返修（#459 的公共起点）。 */
-  async function assignedRepairCtx(fee = FEE) {
-    const ctx = await refusedClaim();
-    await seedAssignee(ctx);
-    const reassigned = await ctx.claims.assignRepair(
-      "operator-1",
-      ctx.raised.id,
-      "w2",
-      fee,
-    );
-    return { ...ctx, reassigned };
-  }
-
   /** 记账前后余额差：不锁发布 / 验收已产生的条目（写法同 #331 describe）。 */
   async function balancesOf(ctx: { repo: InMemoryRepository }) {
     return balances(await ctx.repo.listLedgerEntries());
@@ -1264,6 +1269,269 @@ describe("另派返修的提交与确认（#459）", () => {
     const entries = await ctx.repo.listLedgerEntries();
     const payable = entries.filter((entry) => entry.to === "PAYABLE:w2");
     expect(payable.map((entry) => entry.amount)).toEqual([FEE_CENTS]);
+  });
+});
+
+describe("另派返修单的 5 个工作日超时（#758）", () => {
+  const FEE = "80.00"; // 8_000 分；Job 价格 10_000（100.00）
+
+  /**
+   * assignedRepairCtx 的指派发生在 NOW（2026-12-08 周二 21:00 NZDT），
+   * 满 5 个工作日的截止与 Claim 超时同一时刻：TIMEOUT_DUE
+   * （2026-12-15T08:00:00Z，下周二 21:00 NZDT）。
+   */
+  const REPAIR_DUE = TIMEOUT_DUE;
+
+  it("满 5 个工作日：advanceToNow 把返修单标为 timedOut（endedAt 是推进时刻），Claim 同一事务退回指派前的 refused（closedAt 仍为空），ledger_entries 不变（验收 1）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    const repairBefore = await ctx.store.getRepairByClaim(ctx.raised.id);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    ctx.clock.set(REPAIR_DUE);
+    await ctx.marketplace.advanceToNow();
+
+    const repair = await ctx.store.getRepairByClaim(ctx.raised.id);
+    expect(repair?.status).toBe("timedOut");
+    expect(repair?.endedAt).toEqual(REPAIR_DUE);
+    expect(repair?.id).toBe(repairBefore?.id);
+    // 指派前是 refused：退回 refused，closedAt 本来就没有、也不写
+    const claim = await ctx.store.get(ctx.raised.id);
+    expect(claim?.status).toBe("refused");
+    expect(claim?.closedAt).toBeUndefined();
+    // 不退款、不追偿、不记账
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    // 退回待处理：listPending 重新看得到，由财务再选
+    expect(await ctx.claims.listPending()).toEqual([claim]);
+  });
+
+  it("超时之后被超时的新 Worker 提交返修被拒（验收 1）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    ctx.clock.set(REPAIR_DUE);
+    await ctx.marketplace.advanceToNow();
+
+    await expect(
+      ctx.claims.submitAssignedRepair("w2", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(
+      (await ctx.store.getRepairByClaim(ctx.raised.id))?.status,
+    ).toBe("timedOut");
+  });
+
+  it("指派前 timedOut 的 Claim：超时退回 timedOut，closedAt 保留原超时时刻（验收 1）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    // 先让 Claim 自己超时（closedAt = 推进时刻），再从 timedOut 指派
+    ctx.clock.set(TIMEOUT_DUE);
+    await ctx.marketplace.advanceToNow();
+    const timedOutAt = (await ctx.store.get(raised.id))?.closedAt;
+    expect(timedOutAt).toEqual(TIMEOUT_DUE);
+
+    await seedAssignee(ctx);
+    ctx.clock.advance(60_000);
+    await ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE);
+
+    // 指派起再满 5 个工作日
+    ctx.clock.set(addWorkingDays(ctx.clock.now(), 5));
+    await ctx.marketplace.advanceToNow();
+
+    const claim = await ctx.store.get(raised.id);
+    expect(claim?.status).toBe("timedOut");
+    // 退回 timedOut 不覆盖 closedAt：仍是第一次超时的时刻
+    expect(claim?.closedAt).toEqual(TIMEOUT_DUE);
+    expect(await ctx.claims.listPending()).toEqual([claim]);
+  });
+
+  it("submitted 的返修单不超时（等的是 Requester 确认）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+
+    ctx.clock.set(new Date(REPAIR_DUE.getTime() + 24 * 3600_000));
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "submitted",
+    );
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("reassigned");
+  });
+
+  it("差 1ms 不超时：返修单仍是 assigned", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+
+    ctx.clock.set(new Date(REPAIR_DUE.getTime() - 1));
+    await ctx.marketplace.advanceToNow();
+
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "assigned",
+    );
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("reassigned");
+  });
+
+  it("超时释放占用后可以再派：同一额度的第二张返修单正常提交、Requester 确认后正常记账（验收 3）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    const firstRepair = await ctx.store.getRepairByClaim(ctx.raised.id);
+    ctx.clock.set(REPAIR_DUE);
+    await ctx.marketplace.advanceToNow();
+    const ledgerAfterTimeout = await ctx.repo.listLedgerEntries();
+
+    // Job 价格 100.00、第一张返修费 80.00：若旧单还占着额度，再派 80.00
+    // 会超上限（GuaranteeAmountError）；释放后同一额度内成功
+    ctx.clock.advance(60_000);
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      FEE,
+    );
+    expect(reassigned.status).toBe("reassigned");
+    const secondRepair = await ctx.store.getRepairByClaim(ctx.raised.id);
+    expect(secondRepair?.status).toBe("assigned");
+    // getRepairByClaim 读到的是新单，不是已超时的旧单
+    expect(secondRepair?.id).not.toBe(firstRepair?.id);
+
+    ctx.clock.advance(60_000);
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+    ctx.clock.advance(60_000);
+    const closed = await ctx.claims.confirm("r1", ctx.raised.id);
+
+    expect(closed.status).toBe("closed");
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "completed",
+    );
+    // 只多了确认时的两条账（PAYABLE + Recovery），超时本身不记账
+    const entries = await ctx.repo.listLedgerEntries();
+    expect(entries.slice(0, ledgerAfterTimeout.length)).toEqual(
+      ledgerAfterTimeout,
+    );
+    expect(entries).toHaveLength(ledgerAfterTimeout.length + 2);
+  });
+
+  it("超时退回后也可以走 Guarantee 退款（验收 3）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    ctx.clock.set(REPAIR_DUE);
+    await ctx.marketplace.advanceToNow();
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    const guaranteed = await ctx.claims.guarantee(
+      "operator-1",
+      ctx.raised.id,
+      "80.00",
+    );
+
+    expect(guaranteed.status).toBe("guaranteed");
+    expect(await ctx.repo.listLedgerEntries()).toHaveLength(
+      ledgerBefore.length + 2,
+    );
+  });
+});
+
+describe("财务取消另派返修单（#758）", () => {
+  const FEE = "80.00"; // 8_000 分；Job 价格 10_000（100.00）
+
+  it("取消 assigned 的返修单：变 cancelled（endedAt 是取消时刻），Claim 退回指派前的 refused，不记账、进 listPending（验收 2）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    const ledgerBefore = await ctx.repo.listLedgerEntries();
+
+    ctx.clock.advance(120_000);
+    const cancelled = await ctx.claims.cancelRepair(
+      "operator-1",
+      ctx.raised.id,
+    );
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.endedAt).toEqual(ctx.clock.now());
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toEqual(cancelled);
+    const claim = await ctx.store.get(ctx.raised.id);
+    expect(claim?.status).toBe("refused");
+    expect(claim?.closedAt).toBeUndefined();
+    expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
+    expect(await ctx.claims.listPending()).toEqual([claim]);
+  });
+
+  it("指派前 timedOut 的 Claim：取消退回 timedOut，closedAt 保留原超时时刻（验收 2）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    ctx.clock.set(TIMEOUT_DUE);
+    await ctx.marketplace.advanceToNow();
+    await seedAssignee(ctx);
+    ctx.clock.advance(60_000);
+    await ctx.claims.assignRepair("operator-1", raised.id, "w2", FEE);
+
+    ctx.clock.advance(60_000);
+    await ctx.claims.cancelRepair("operator-1", raised.id);
+
+    const claim = await ctx.store.get(raised.id);
+    expect(claim?.status).toBe("timedOut");
+    expect(claim?.closedAt).toEqual(TIMEOUT_DUE);
+  });
+
+  it("返修单已 submitted / 已结束（completed）：WarrantyClaimStateError，状态不变（验收 2）", async () => {
+    // submitted：已干完活等 Requester 确认，不能取消（decided Q1 = A）
+    const ctx = await assignedRepairCtx(FEE);
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+    await expect(
+      ctx.claims.cancelRepair("operator-1", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "submitted",
+    );
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("reassigned");
+
+    // 已结束：确认完成后 Claim 是 closed
+    await ctx.claims.confirm("r1", ctx.raised.id);
+    await expect(
+      ctx.claims.cancelRepair("operator-1", ctx.raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect((await ctx.store.get(ctx.raised.id))?.status).toBe("closed");
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "completed",
+    );
+  });
+
+  it("Claim 不在 reassigned（open / refused）：WarrantyClaimStateError，不落任何改动（验收 2）", async () => {
+    const ctx = await acceptedCtx();
+    const raised = await ctx.claims.raise("r1", ctx.assignmentId, DESCRIPTION);
+    await expect(
+      ctx.claims.cancelRepair("operator-1", raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect((await ctx.store.get(raised.id))?.status).toBe("open");
+
+    await ctx.claims.refuse("w1", raised.id);
+    await expect(
+      ctx.claims.cancelRepair("operator-1", raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect((await ctx.store.get(raised.id))?.status).toBe("refused");
+    expect(await ctx.store.getRepairByClaim(raised.id)).toBeUndefined();
+  });
+
+  it("不存在的 Claim：WarrantyClaimAccessError（不暴露是否存在）", async () => {
+    const ctx = await acceptedCtx();
+    await expect(
+      ctx.claims.cancelRepair("operator-1", "no-such-claim"),
+    ).rejects.toThrow(WarrantyClaimAccessError);
+  });
+
+  it("取消释放占用后可以再派（验收 3）", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+    const firstRepair = await ctx.store.getRepairByClaim(ctx.raised.id);
+    await ctx.claims.cancelRepair("operator-1", ctx.raised.id);
+
+    // Job 价格 100.00、第一张返修费 80.00：旧单不再占用，同额度再派成功
+    ctx.clock.advance(60_000);
+    const reassigned = await ctx.claims.assignRepair(
+      "operator-1",
+      ctx.raised.id,
+      "w2",
+      FEE,
+    );
+    expect(reassigned.status).toBe("reassigned");
+    const secondRepair = await ctx.store.getRepairByClaim(ctx.raised.id);
+    expect(secondRepair?.status).toBe("assigned");
+    expect(secondRepair?.id).not.toBe(firstRepair?.id);
+    // 新单是最新一张：新 Worker 能提交（读到的不是已取消的旧单）
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+    expect((await ctx.store.getRepairByClaim(ctx.raised.id))?.status).toBe(
+      "submitted",
+    );
   });
 });
 

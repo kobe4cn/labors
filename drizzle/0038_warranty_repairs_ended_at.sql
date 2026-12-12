@@ -1,0 +1,1 @@
+ALTER TABLE "warranty_repairs" ADD COLUMN "ended_at" timestamp with time zone;
