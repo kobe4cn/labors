@@ -51,6 +51,13 @@ import {
   PhoneAlreadyRegisteredError,
   RatingAlreadyExistsError,
 } from "../core/ports";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
+import type {
+  JobOpenPhase,
+  OpenPhaseConfig,
+  RequesterMark,
+  RequesterMarkKind,
+} from "../core/ports/open-phase";
 import * as schema from "./schema";
 
 /**
@@ -96,6 +103,9 @@ type WorkerProfileRow = typeof schema.workerProfiles.$inferSelect;
 type WorkerCredentialRow = typeof schema.workerCredentials.$inferSelect;
 type RatingRow = typeof schema.ratings.$inferSelect;
 type TierRuleRow = typeof schema.tierRules.$inferSelect;
+type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
+type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
+type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -529,6 +539,29 @@ function organizationMemberFromRow(
   row: OrganizationMemberRow,
 ): OrganizationMember {
   return { orgId: row.orgId, userId: row.userId, role: row.role };
+}
+
+/** open_phase_config 行到 OpenPhaseConfig 的映射（#735）。 */
+function openPhaseConfigFromRow(row: OpenPhaseConfigRow): OpenPhaseConfig {
+  return {
+    favoriteMinutes: row.favoriteMinutes,
+    priorityMinutes: row.priorityMinutes,
+  };
+}
+
+/** job_open_phases 行到 JobOpenPhase 的映射（#735）。 */
+function jobOpenPhaseFromRow(row: JobOpenPhaseRow): JobOpenPhase {
+  return { favoriteUntil: row.favoriteUntil, priorityUntil: row.priorityUntil };
+}
+
+/** requester_worker_marks 行到 RequesterMark 的映射（#735）。 */
+function requesterMarkFromRow(row: RequesterMarkRow): RequesterMark {
+  return {
+    ownerId: row.ownerId,
+    workerId: row.workerId,
+    kind: row.kind,
+    createdAt: row.createdAt,
+  };
 }
 
 /**
@@ -1635,6 +1668,116 @@ export class PostgresRepository implements Repository {
         .returning({ jobId: schema.jobPushDeliveries.jobId });
       return rows.length > 0;
     });
+  }
+
+  async getOpenPhaseConfig(): Promise<OpenPhaseConfig> {
+    // 每次读库（多实例约束：不在进程里缓存配置）。
+    const rows = await this.db.select().from(schema.openPhaseConfig);
+    // 单行表由迁移写入默认值且不进 truncateAll；行缺失时回落代码常量，
+    // 不让读取方拿不到配置。
+    return rows.length === 0
+      ? { ...DEFAULT_OPEN_PHASE_CONFIG }
+      : openPhaseConfigFromRow(rows[0]);
+  }
+
+  async saveOpenPhaseConfig(config: OpenPhaseConfig): Promise<void> {
+    // 单行表（id=1，CHECK 约束）：upsert 覆盖两个分钟数（写法同 saveSystemState）。
+    await this.db
+      .insert(schema.openPhaseConfig)
+      .values({ id: 1, ...config })
+      .onConflictDoUpdate({
+        target: schema.openPhaseConfig.id,
+        set: {
+          favoriteMinutes: config.favoriteMinutes,
+          priorityMinutes: config.priorityMinutes,
+        },
+      });
+  }
+
+  async saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void> {
+    // 按 jobId 覆盖（每张 Job 至多一条，写法同 saveWorkerProfile 的 upsert）。
+    await this.db
+      .insert(schema.jobOpenPhases)
+      .values({ jobId, ...phase })
+      .onConflictDoUpdate({
+        target: schema.jobOpenPhases.jobId,
+        set: {
+          favoriteUntil: phase.favoriteUntil,
+          priorityUntil: phase.priorityUntil,
+        },
+      });
+  }
+
+  async getJobOpenPhase(jobId: string): Promise<JobOpenPhase | undefined> {
+    // 形状不合法的 jobId 不用查库（写法同 getJob #325）。
+    if (!isPlausibleId(jobId)) return undefined;
+    const rows = await this.db
+      .select()
+      .from(schema.jobOpenPhases)
+      .where(eq(schema.jobOpenPhases.jobId, jobId));
+    return rows.length === 0 ? undefined : jobOpenPhaseFromRow(rows[0]);
+  }
+
+  async setRequesterMark(
+    ownerId: string,
+    workerId: string,
+    kind: RequesterMarkKind,
+  ): Promise<void> {
+    // 同一 (ownerId, workerId) 只留一条：后写覆盖（createdAt 一并更新为
+    // 本轮标记的设置时刻）。
+    const createdAt = new Date();
+    await this.db
+      .insert(schema.requesterWorkerMarks)
+      .values({ ownerId, workerId, kind, createdAt })
+      .onConflictDoUpdate({
+        target: [schema.requesterWorkerMarks.ownerId, schema.requesterWorkerMarks.workerId],
+        set: { kind, createdAt },
+      });
+  }
+
+  async getRequesterMark(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMarkKind | undefined> {
+    // 形状不合法的 id 不用查库（写法同 getWorkerProfile #325）。
+    if (!isPlausibleId(ownerId) || !isPlausibleUserId(workerId)) {
+      return undefined;
+    }
+    const rows = await this.db
+      .select({ kind: schema.requesterWorkerMarks.kind })
+      .from(schema.requesterWorkerMarks)
+      .where(
+        and(
+          eq(schema.requesterWorkerMarks.ownerId, ownerId),
+          eq(schema.requesterWorkerMarks.workerId, workerId),
+        ),
+      );
+    return rows.length === 0 ? undefined : rows[0].kind;
+  }
+
+  async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {
+    if (!isPlausibleId(ownerId)) return [];
+    const rows = await this.db
+      .select()
+      .from(schema.requesterWorkerMarks)
+      .where(eq(schema.requesterWorkerMarks.ownerId, ownerId))
+      .orderBy(schema.requesterWorkerMarks.workerId);
+    return rows.map(requesterMarkFromRow);
+  }
+
+  async removeRequesterMark(ownerId: string, workerId: string): Promise<void> {
+    // 没有这条标记时删除 0 行，同 fake 的 no-op 语义。
+    if (!isPlausibleId(ownerId) || !isPlausibleUserId(workerId)) {
+      return;
+    }
+    await this.db
+      .delete(schema.requesterWorkerMarks)
+      .where(
+        and(
+          eq(schema.requesterWorkerMarks.ownerId, ownerId),
+          eq(schema.requesterWorkerMarks.workerId, workerId),
+        ),
+      );
   }
 
   async createWorkerCredential(

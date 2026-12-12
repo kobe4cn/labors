@@ -4,6 +4,7 @@ import type { AssignmentRepository } from "./assignment";
 import type { CategoryRepository } from "./category";
 import type { JobRepository } from "./job";
 import type { LedgerRepository } from "./ledger";
+import type { OpenPhaseRepository } from "./open-phase";
 import type { OrganizationRepository } from "./organization";
 import type { OtpRepository } from "./otp";
 import type { PayoutRepository } from "./payout";
@@ -28,4 +29,5 @@ export interface Repository
     OrganizationRepository,
     WorkerProfileRepository,
     OtpRepository,
+    OpenPhaseRepository,
     ExclusiveRepository {}
