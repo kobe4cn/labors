@@ -405,6 +405,27 @@ export function repositoryContract(
       expect(await repo.getJob(plain.id)).toEqual(bare);
     });
 
+    it("saveJob 没给 newJobPushedAt（旧 Job）时读回没有该键；transitionOpenJobWithEntries 写入、updateJob 清空都生效（#825）", async () => {
+      const plain = await repo.saveJob(newJob(6));
+      expect("newJobPushedAt" in plain).toBe(false);
+      expect(await repo.getJob(plain.id)).toEqual(plain);
+
+      // 新 Job 推送规则经条件更新记时间（#825）：entries 为空，只改 Job 行
+      const pushedAt = new Date("2026-01-04T09:05:00.000Z");
+      const recorded = await repo.transitionOpenJobWithEntries(
+        { ...plain, newJobPushedAt: pushedAt },
+        { status: "open", price: plain.price },
+        [],
+      );
+      expect(recorded).toEqual({ ...plain, newJobPushedAt: pushedAt });
+      expect(await repo.getJob(plain.id)).toEqual(recorded);
+
+      // 不带该键再整体覆盖：列清回 NULL，键消失（与旧 Job 形态对齐）
+      const bare: Job = { ...plain };
+      expect(await repo.updateJob(bare)).toEqual(bare);
+      expect(await repo.getJob(plain.id)).toEqual(bare);
+    });
+
     it("listCategories 包含全部预置（参数一致）且按 sortOrder 升序", async () => {
       const list = await repo.listCategories();
       const presetIds = new Set(PRESET_CATEGORIES.map((c) => c.id));
@@ -3657,6 +3678,38 @@ export function repositoryContract(
             dailyLimit: 1,
           }),
         ).toBe(true);
+      });
+
+      it("dailyLimit 为 Infinity（Worker 没设上限的平台默认）：照常写入不限量，同一对 (jobId, workerId) 再抢仍返回 false", async () => {
+        const worker = await workerWithProfile("+64211234567");
+        const job1 = await repo.saveJob(newJob(1));
+        const job2 = await repo.saveJob(newJob(2));
+        const job3 = await repo.saveJob(newJob(3));
+        const SENT_AT = new Date("2026-12-08T08:00:00.000Z");
+
+        // 同一天抢 3 个都放行：上限比较在 JS 里做（Infinity 恒不命中），
+        // 不会作为 SQL 参数下传，PG 版照常加锁、计数。
+        for (const job of [job1, job2, job3]) {
+          expect(
+            await repo.claimJobPush({
+              jobId: job.id,
+              workerId: worker,
+              dayKey: "2026-12-08",
+              sentAt: SENT_AT,
+              dailyLimit: Number.POSITIVE_INFINITY,
+            }),
+          ).toBe(true);
+        }
+        // (job_id, worker_id) 主键去重不受 Infinity 影响。
+        expect(
+          await repo.claimJobPush({
+            jobId: job1.id,
+            workerId: worker,
+            dayKey: "2026-12-08",
+            sentAt: SENT_AT,
+            dailyLimit: Number.POSITIVE_INFINITY,
+          }),
+        ).toBe(false);
       });
 
       it("两个 claimJobPush（Promise.all）抢同一 (jobId, workerId)，只有一次成功", async () => {

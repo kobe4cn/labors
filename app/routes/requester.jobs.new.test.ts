@@ -1405,7 +1405,8 @@ describe("/requester/jobs/new action：requiredCredentials 多选（#500）", ()
 // app/requester/publish-form.test.ts）。这里测 action 的契约：delivery
 // 发布成功把 delivery 交给 publishJob 存 7 个送货字段、缺字段 400 落到
 // 对应字段并回填（含勾选 Equipment）、非 delivery 类不读不存、Core 拒绝
-// 的 field（dropoffAddress）映射到表单字段（dropoffStreet）。
+// 的 field（address / dropoffAddress）映射到表单字段（addressStreet /
+// dropoffStreet）。
 describe("/requester/jobs/new action：送货字段（#598）", () => {
   async function loginRequester() {
     const { route, commitLogin } = await loadRoutes();
@@ -1535,6 +1536,37 @@ describe("/requester/jobs/new action：送货字段（#598）", () => {
     });
     expect(result.data.values.pickupReference).toBe("PM-48213");
     expect(result.data.values.dropoffStreet).toBe("128 Ponsonby Road");
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  // #832：Core 把取货地址整组报成 address，映射到 addressStreet（#704 拆，
+  // 守住 coreFieldToFormField 的 case "address"，杀掉变异 M5）。
+  it("Core 拒绝 address（deliveryFieldMissing）：错误映射到 addressStreet，values 回填，不扣款、不建单、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+    state.rejectPublish = new PublishJobRejectedError(
+      "address",
+      "deliveryFieldMissing",
+    );
+
+    const result = (await route.action(
+      actionArgs(deliveryForm(), { Cookie: cookie }),
+    )) as unknown as {
+      data: {
+        errors: Record<string, string>;
+        values: Record<string, string>;
+      };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.errors).toEqual({
+      addressStreet: "deliveryFieldMissing",
+    });
+    // 取货地址来自 validForm（deliveryForm 不改这四字段），原样回填。
+    expect(result.data.values.addressStreet).toBe("1 Main St");
+    expect(result.data.values.pickupReference).toBe("PM-48213");
     expect(state.gateway!.charges).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);

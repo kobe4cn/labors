@@ -14,3 +14,4 @@ export { InMemoryRepository } from "./fakes/repository/in-memory-repository";
 export * from "./fakes/payments";
 export * from "./fakes/messaging";
 export * from "./fakes/photo-store";
+export * from "./fakes/address-lookup";

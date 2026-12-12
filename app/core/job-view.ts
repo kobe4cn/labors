@@ -52,6 +52,8 @@ export const JOB_FIELD_ACCESS: Record<keyof Job, "public" | "restricted"> = {
   // 过期前 24 小时加价提醒已发送的时间（#392）：平台运营内部数据，
   // 与查看者无关，不对外。
   expiryReminderSentAt: "restricted",
+  // 新 Job 短信推送已执行的时间（#825）：平台运营内部数据，同上不对外。
+  newJobPushedAt: "restricted",
 };
 /**
  * 返回按查看者裁剪过地址的 Job。可见时原样返回同一个对象，

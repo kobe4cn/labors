@@ -151,6 +151,10 @@ function jobFromRow(row: JobRow): Job {
   if (row.expiryReminderSentAt !== null) {
     job.expiryReminderSentAt = row.expiryReminderSentAt;
   }
+  // 新 Job 短信推送已执行的时间（#825）；没推过不放键。
+  if (row.newJobPushedAt !== null) {
+    job.newJobPushedAt = row.newJobPushedAt;
+  }
   return job;
 }
 
@@ -426,6 +430,7 @@ function jobColumns(job: NewJob | Job) {
     requiredEquipment: job.requiredEquipment ?? null,
     requiredCredentials: job.requiredCredentials ?? null,
     expiryReminderSentAt: job.expiryReminderSentAt ?? null,
+    newJobPushedAt: job.newJobPushedAt ?? null,
   };
 }
 

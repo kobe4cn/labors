@@ -23,3 +23,4 @@ export * from "./ports/otp";
 export * from "./ports/worker-profile";
 export * from "./ports/ledger";
 export * from "./ports/repository";
+export * from "./ports/address-lookup";

@@ -96,6 +96,12 @@ export interface Job {
    * 更新写入（不覆盖并发的 Grab / 取消，见 JobRepository）。
    */
   expiryReminderSentAt?: Date;
+  /**
+   * 新 Job 短信推送已执行的时间（#825，#649 拆 3a/5）：缺键 / NULL =
+   * 还没推过，一个 Job 只推一轮。经 transitionOpenJobWithEntries 条件
+   * 写入（entries 为空），不用 updateJob——那会冲掉并发的 Grab / 取消。
+   */
+  newJobPushedAt?: Date;
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */

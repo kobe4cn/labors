@@ -1,0 +1,1 @@
+ALTER TABLE "jobs" ADD COLUMN "new_job_pushed_at" timestamp with time zone;

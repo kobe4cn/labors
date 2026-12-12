@@ -964,6 +964,35 @@ test.describe.serial("主链路", () => {
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
   });
 
+  // 站内通知 5a（#836，票面 Browser check）：上一用例 requester 回复后
+  // worker-1 收到一条 chatMessage 站内通知（夹具的 marketplace 用
+  // FakeNotifier 不落库，聊天 action 走服务端 PostgresNotifier，所以这一步
+  // 必须排在 requester 回复之后——此前 worker 没有别的通知，未读恰好是 1）。
+  // 顶栏铃铛显示未读角标、aria-label 带数；点铃铛进通知页，点这条通知
+  // 标记已读并跳 Assignment 详情；布局 loader 重跑，角标消失。
+  test("worker-1 顶栏铃铛：未读角标，点通知标记已读后角标消失（#836）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    const bell = page.getByRole("link", { name: "Notifications (1 unread)" });
+    await expect(bell).toBeVisible();
+    await expect(bell).toHaveAttribute("href", "/worker/notifications");
+    // 角标是铃铛链接里唯一的 span，显示未读数。
+    await expect(bell.locator("span")).toHaveText("1");
+
+    await bell.click();
+    await expect(page).toHaveURL("/worker/notifications");
+    const unread = page.locator("[data-unread]");
+    await expect(unread).toHaveCount(1);
+    await unread.click();
+    await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+
+    // 布局 loader 随导航重跑：未读清零，角标消失，aria-label 不再带数。
+    const quiet = page.getByRole("link", { name: "Notifications", exact: true });
+    await expect(quiet).toBeVisible();
+    await expect(quiet.locator("span")).toHaveCount(0);
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
@@ -3558,6 +3587,80 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("两张沙发已经搬完，没有刮伤。")).toBeVisible();
     await expect(requester.getByText("Machine translated")).toHaveCount(0);
     await expect(requester.getByText("Show original")).toHaveCount(0);
+  });
+
+  // #839（票面 Browser check）：运营后台的只读 Job 列表与状态筛选。
+  // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一
+  // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
+  // 言；用 worker-2 抢单，不占 worker-1 的并发名额（写法同上一条中文
+  // 内容用例）。
+  test("Operator Job 列表：全部 / 待确认 / 进行中筛选（#839）", async () => {
+    const page = operatorPage!;
+    const openJob = await publishE2eJob(
+      "requester-1",
+      "E2E operator list open job",
+    );
+    const goingJob = await publishE2eJob(
+      "requester-1",
+      "E2E operator list going job",
+    );
+    await grabAndCheckIn("worker-2", goingJob.id);
+
+    // 列表页：标题、表头齐全，两张新单都在（All 是默认筛选）。
+    await page.goto("/operator/jobs");
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Jobs" }),
+    ).toBeVisible();
+    for (const header of [
+      "Title",
+      "Category",
+      "Location",
+      "Time Window",
+      "Job price",
+      "Status",
+      "Worker",
+    ]) {
+      await expect(
+        page.getByRole("columnheader", { name: header, exact: true }),
+      ).toBeVisible();
+    }
+    const openRow = page.getByRole("row", {
+      name: /E2E operator list open job/,
+    });
+    const goingRow = page.getByRole("row", {
+      name: /E2E operator list going job/,
+    });
+    await expect(openRow).toBeVisible();
+    // open 的单没人接：Worker 列是 Not assigned。
+    await expect(openRow).toContainText("Not assigned");
+    await expect(goingRow).toContainText("Assigned");
+
+    // 筛选 Open：只剩待确认的单（checkedIn 的那张不在），链接带
+    // aria-current。
+    await page
+      .getByRole("navigation", { name: "Filter by status" })
+      .getByRole("link", { name: "Open" })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/jobs\?status=open$/);
+    await expect(
+      page.getByRole("link", { name: "Open", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(openRow).toBeVisible();
+    await expect(goingRow).toHaveCount(0);
+
+    // 筛选 In progress：checkedIn 的那张在，open 的不在。
+    await page
+      .getByRole("navigation", { name: "Filter by status" })
+      .getByRole("link", { name: "In progress" })
+      .click();
+    await expect(page).toHaveURL(/\/operator\/jobs\?status=inProgress$/);
+    await expect(goingRow).toBeVisible();
+    await expect(openRow).toHaveCount(0);
+
+    // 白名单外的 ?status= 回落 All：两张都在。
+    await page.goto("/operator/jobs?status=bogus");
+    await expect(openRow).toBeVisible();
+    await expect(goingRow).toBeVisible();
   });
 
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
