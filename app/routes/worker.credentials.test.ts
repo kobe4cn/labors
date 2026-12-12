@@ -1,0 +1,530 @@
+// /worker/credentials 的 loader / action 契约（#620，Credential 4a/11）：
+// loader 未登录 302 到 /login、Requester / Operator 403（页面与 .data 请求
+// 都测）；只下发自己的记录，按白名单剔掉 photoRef（隐私数据，照片只给
+// Operator 看）；状态由 credentialState 读取时判定，假时钟构造：提醒期
+// （到期前 30 天内）页面顶部出现到期提醒，过期后「已过期」、提醒消失；
+// 停用类型的历史记录照常显示名称，表单选项只列启用的类型。action（合法
+// multipart 申请）：跨站 POST 先挡 403（throw，不读表单、不存照片、不写
+// 记录）；照片缺失 → 400 通用错误码；Core 的 CredentialApplyRejectedError
+// （恶意执照号、未知 / 停用类型、重复 pending）→ 400，错误不带执照号
+// 原文（隐私数据不进 actionData / 日志）；成功 → 302 回本页 + 一条
+// pending 记录、照片已存。
+// mock 夹具见 app/test/worker-routes.ts；photo store 用测试内共享的
+// InMemoryPhotoStore（.puts 断言「没存照片」，先例 app/core/credential.test.ts）。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+
+import { reviewWorkerCredential } from "../core/credential";
+import { parseExpiryDate } from "../operator/credential-review-form";
+import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
+import { InMemoryPhotoStore } from "../core/fakes/photo-store";
+import type { Route } from "./+types/worker.credentials";
+import { controlChars } from "../test/malicious-inputs";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedWorkerRouteUsers,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+
+// photo-store.server 的 mock：getServerPhotoStore 返回共享实例，puts 记录
+// 每次 put（断言失败路径不存照片）。
+const photoState = { store: undefined as InMemoryPhotoStore | undefined };
+vi.mock("../photos/photo-store.server", () => ({
+  getServerPhotoStore: () => (photoState.store ??= new InMemoryPhotoStore()),
+  closeServerPhotoStore: async () => {},
+}));
+
+beforeEach(() => {
+  resetWorkerRouteState();
+  photoState.store = new InMemoryPhotoStore();
+});
+
+/** 假时钟组共用的基准时刻（与 workerRouteState.clock 同一时刻）。 */
+const T0 = new Date("2027-01-10T08:00:00Z");
+const DAY_MS = 24 * 3600_000;
+
+async function loadPage() {
+  vi.resetModules();
+  const route = await import("./worker.credentials");
+  const { commitLogin } = await import("../auth/session.server");
+  return { loader: route.loader, action: route.action, Page: route.default, commitLogin };
+}
+
+function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+  return {
+    request: new Request("http://x/worker/credentials", { headers }),
+    params: {},
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** action 的 args：multipart POST 到本页，Origin 默认同站。 */
+function actionArgs(fd: FormData, headers: Record<string, string> = {}): Route.ActionArgs {
+  return {
+    request: new Request("http://x/worker/credentials", {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: fd,
+    }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 一条 pending 申请（photoRef 故意起可识别的名字，断言它不出现在下发数据里）。 */
+async function seedCredential(
+  workerId = "worker-1",
+  overrides: { typeId?: string; licenceNumber?: string } = {},
+) {
+  return workerRouteState.repo!.createWorkerCredential({
+    id: crypto.randomUUID(),
+    workerId,
+    typeId: overrides.typeId ?? "electrician",
+    licenceNumber: overrides.licenceNumber ?? "EW 123456",
+    photoRef: "photo-secret-ref",
+    status: "pending",
+    submittedAt: T0,
+  });
+}
+
+/** 一张合法 jpg 的申请 FormData。 */
+function applyForm(overrides: { typeId?: string; licenceNumber?: string } = {}): FormData {
+  const fd = new FormData();
+  fd.append("typeId", overrides.typeId ?? "electrician");
+  fd.append("licenceNumber", overrides.licenceNumber ?? "EW 123456");
+  fd.append(
+    "photo",
+    new File([new Uint8Array([1, 2, 3])], "licence.jpg", { type: "image/jpeg" }),
+  );
+  return fd;
+}
+
+/** loader 下发数据在测试里断言的形状（宽串，写起来短）。 */
+type LoaderData = {
+  lang: string;
+  rows: { id: string; typeName: string; state: string; expiresOn: string | null }[];
+  types: { id: string; name: string }[];
+};
+
+/** createRoutesStub 渲染整页（hydrationData 注入 loaderData）。 */
+function renderPage(Page: ComponentType, loaderData: unknown): string {
+  const Stub = createRoutesStub([
+    { id: "page", path: "/worker/credentials", Component: Page },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/worker/credentials"],
+      hydrationData: { loaderData: { page: loaderData } },
+    }),
+  );
+}
+
+describe("/worker/credentials loader：角色门禁", () => {
+  it("未登录：302 到 /login，Location 带回跳地址", async () => {
+    const { loader } = await loadPage();
+
+    const caught = await catchThrown(() => loader(loaderArgs()));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent("/worker/credentials"),
+    );
+  });
+
+  it("Requester 登录：403", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Operator 登录：同样 403", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Requester / Operator 用 .data 请求：同样 403", async () => {
+    const { loader, commitLogin } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+
+    for (const userId of ["requester-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const args = {
+        request: new Request("http://x/worker/credentials.data", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+});
+
+describe("/worker/credentials loader：列表、隐私与类型选项", () => {
+  beforeEach(async () => {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+  });
+
+  it("没有记录：rows 为空，表单选项含启用的类型（electrician 在内）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+      types: { id: string; name: string }[];
+    };
+
+    expect(data.rows).toEqual([]);
+    expect(data.types.map((type) => type.id)).toContain("electrician");
+    expect(data.types.map((type) => type.id)).not.toContain("nonexistent");
+  });
+
+  it("自己的记录出现在列表（含执照号），数据不带 photoRef（隐私）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    const credential = await seedCredential("worker-1");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: { id: string; licenceNumber: string; state: string }[];
+    };
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]).toMatchObject({
+      id: credential.id,
+      licenceNumber: "EW 123456",
+      state: "pending",
+    });
+    // photoRef 不下发：序列化后既没有键名、也没有存进去的 ref 值。
+    expect(JSON.stringify(data)).not.toContain("photoRef");
+    expect(JSON.stringify(data)).not.toContain("photo-secret-ref");
+  });
+
+  it("只能看到自己的：worker-2 的记录不进 worker-1 的列表", async () => {
+    const { loader, commitLogin } = await loadPage();
+    const other = await seedCredential("worker-2", { licenceNumber: "EW 999999" });
+    await seedCredential("worker-1");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: { id: string }[];
+    };
+
+    expect(data.rows.map((row) => row.id)).not.toContain(other.id);
+    expect(data.rows).toHaveLength(1);
+  });
+
+  it("停用类型的历史记录照常显示名称，表单选项只列启用的", async () => {
+    const { loader, commitLogin } = await loadPage();
+    const repo = workerRouteState.repo!;
+    // 覆盖预置 gasfitter 为停用（saveCredentialType 是 upsert）。
+    const gasfitter = (await repo.listCredentialTypes()).find(
+      (type) => type.id === "gasfitter",
+    )!;
+    await repo.saveCredentialType({ ...gasfitter, active: false });
+    const credential = await seedCredential("worker-1", { typeId: "gasfitter" });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: { id: string; typeName: string }[];
+      types: { id: string }[];
+    };
+
+    const row = data.rows.find((item) => item.id === credential.id);
+    expect(row?.typeName).toBe("Licensed Gasfitter");
+    expect(data.types.map((type) => type.id)).not.toContain("gasfitter");
+  });
+
+  it("驳回后的重新申请各自成行（同一类型多条都列出）", async () => {
+    const { loader, commitLogin } = await loadPage();
+    const repo = workerRouteState.repo!;
+    const first = await seedCredential("worker-1");
+    await reviewWorkerCredential(
+      { repo, clock: { now: () => new Date() } },
+      "operator-1",
+      first.id,
+      { status: "rejected" },
+    );
+    await seedCredential("worker-1");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: { state: string }[];
+    };
+
+    // 一条已驳回、一条待审核：驳回后重新申请，两条都在列表里。
+    expect(data.rows.map((row) => row.state)).toEqual(["rejected", "pending"]);
+  });
+});
+
+describe("/worker/credentials loader：状态与到期提醒（假时钟）", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 造一条已核验、expiresAt = T0 + 61 天的记录（先审核再推进系统时间）。 */
+  async function seedVerified() {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const pending = await seedCredential("worker-1");
+    const result = await reviewWorkerCredential(
+      { repo: workerRouteState.repo!, clock: { now: () => new Date() } },
+      "operator-1",
+      pending.id,
+      { status: "verified", expiresAt: new Date(T0.getTime() + 61 * DAY_MS) },
+    );
+    expect(result.ok).toBe(true);
+    return pending.id;
+  }
+
+  it("到期前第 31 天：已核验、不提醒；第 30 天：即将到期、顶部出现提醒；到期后：已过期、提醒消失", async () => {
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedVerified();
+    // 会话 cookie 30 天过期：每次推进后重新签发，别让 302 混进断言。
+
+    // 到期前第 31 天（剩 31 天 > 30 天窗口）：valid，页面无提醒
+    //（提醒 Alert 带 role="alert"，与状态徽章区分开）。
+    vi.setSystemTime(new Date(T0.getTime() + 30 * DAY_MS));
+    let cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    let data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(data.rows[0].state).toBe("valid");
+    expect(renderPage(Page, data)).not.toContain('role="alert"');
+
+    // 第 30 天（剩 30 天 ≤ 30 天，含当天）：expiringSoon，顶部提醒带类型与日期。
+    vi.setSystemTime(new Date(T0.getTime() + 31 * DAY_MS));
+    cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(data.rows[0].state).toBe("expiringSoon");
+    const html = renderPage(Page, data);
+    // 顶部提醒本身（role="alert"）出现，而不只是状态徽章的同名文字。
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Expiring soon");
+    // 2027-03-12T08:00Z 是 NZ 本地 12 Mar 21:00（NZDT +13），localDayKey 2027-03-12。
+    expect(html).toContain("2027-03-12");
+    expect(html).toContain("Licensed Electrician");
+    // 中文界面：提醒文案把 {type} / {date} 换成类型与日期。
+    expect(renderPage(Page, { ...data, lang: "zh-CN" })).toContain(
+      "将于2027-03-12到期",
+    );
+
+    // 到期那一刻起：expired，提醒消失。
+    vi.setSystemTime(new Date(T0.getTime() + 61 * DAY_MS));
+    cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(data.rows[0].state).toBe("expired");
+    expect(renderPage(Page, data)).not.toContain('role="alert"');
+  });
+});
+
+describe("/worker/credentials loader：到期日显示与 Operator 填的日期一致", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("Operator 填 2027-02-01（入库为次日 NZ 00:00）：列表与提醒都显示 2027-02-01，不是 2027-02-02", async () => {
+    const { loader, commitLogin, Page } = await loadPage();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const pending = await seedCredential("worker-1");
+    // 用 Operator 审核页的真实解析造 expiresAt（「当天整天有效」）。
+    const expiresAt = parseExpiryDate("2027-02-01", T0);
+    expect(expiresAt).not.toBeNull();
+    const result = await reviewWorkerCredential(
+      { repo: workerRouteState.repo!, clock: { now: () => new Date() } },
+      "operator-1",
+      pending.id,
+      { status: "verified", expiresAt: expiresAt! },
+    );
+    expect(result.ok).toBe(true);
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as LoaderData;
+    expect(data.rows[0].state).toBe("expiringSoon");
+    expect(data.rows[0].expiresOn).toBe("2027-02-01");
+    const html = renderPage(Page, { ...data, lang: "zh-CN" });
+    expect(html).toContain("将于2027-02-01到期");
+    expect(html).not.toContain("2027-02-02");
+  });
+});
+
+describe("/worker/credentials action：提交申请", () => {
+  beforeEach(async () => {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+  });
+
+  async function workerCookie(
+    commitLogin: (request: Request, userId: string) => Promise<string>,
+  ) {
+    return commitLogin(new Request("http://x/"), "worker-1");
+  }
+
+  it("合法申请：302 回本页，出现一条 pending 记录、照片已存", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+
+    const result = await action(actionArgs(applyForm(), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/worker/credentials");
+    const records = await workerRouteState.repo!.listWorkerCredentials("worker-1");
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      typeId: "electrician",
+      licenceNumber: "EW 123456",
+      status: "pending",
+    });
+    expect(photoState.store!.puts).toHaveLength(1);
+  });
+
+  it("没有照片：400 通用错误码，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const fd = applyForm();
+    fd.delete("photo");
+
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+      data: unknown;
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ error: "rejected" });
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("照片超过 MAX_PHOTO_BYTES：400 通用错误码，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const fd = applyForm();
+    fd.set(
+      "photo",
+      new File([new Uint8Array(MAX_PHOTO_BYTES + 1)], "big.jpg", { type: "image/jpeg" }),
+    );
+
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+      data: unknown;
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ error: "rejected" });
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it.each(controlChars)(
+    "恶意执照号（$label）：400，不写记录、不存照片，响应不带原文",
+    async ({ value }) => {
+      const { action, commitLogin } = await loadPage();
+      const cookie = await workerCookie(commitLogin);
+
+      const result = (await action(
+        actionArgs(applyForm({ licenceNumber: `EW${value}123` }), { Cookie: cookie }),
+      )) as { data: unknown; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(JSON.stringify(result.data)).not.toContain("EW");
+      expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+      expect(photoState.store!.puts).toHaveLength(0);
+    },
+  );
+
+  it("未知类型与停用类型：400，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const repo = workerRouteState.repo!;
+    const gasfitter = (await repo.listCredentialTypes()).find(
+      (type) => type.id === "gasfitter",
+    )!;
+    await repo.saveCredentialType({ ...gasfitter, active: false });
+
+    for (const typeId of ["no-such-type", "gasfitter"]) {
+      const result = (await action(
+        actionArgs(applyForm({ typeId }), { Cookie: cookie }),
+      )) as { data: unknown; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ error: "rejected" });
+      expect(await repo.listWorkerCredentials("worker-1")).toEqual([]);
+      expect(photoState.store!.puts).toHaveLength(0);
+    }
+  });
+
+  it("同一类型已有 pending：400 duplicate，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    await seedCredential("worker-1");
+
+    const result = (await action(
+      actionArgs(applyForm(), { Cookie: cookie }),
+    )) as { data: unknown; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    // 仍是那一条 pending，没有第二条。
+    const records = await workerRouteState.repo!.listWorkerCredentials("worker-1");
+    expect(records).toHaveLength(1);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("Requester / Operator POST：403", async () => {
+    const { action, commitLogin } = await loadPage();
+    for (const userId of ["requester-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const caught = await catchThrown(() =>
+        action(actionArgs(applyForm(), { Cookie: cookie })),
+      );
+
+      // requireRole 的 403 是 data() 抛出的（同 loader 门禁用例）。
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，不写记录、不存照片（#226）", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(applyForm(), { Cookie: cookie, Origin: "https://evil.example" }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+});
