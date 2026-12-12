@@ -239,6 +239,18 @@ export class DisputeStateError extends Error {
 }
 
 /**
+ * Assignment 不存在或该用户不是本单 Requester。两种情况故意用同一个
+ * 错误：不向调用方暴露 id 是否存在（写法同 WarrantyClaimAccessError，
+ * #803 审查）。
+ */
+export class DisputeAccessError extends Error {
+  constructor(assignmentId: string) {
+    super(`dispute: assignment ${assignmentId} not available for this user`);
+    this.name = "DisputeAccessError";
+  }
+}
+
+/**
  * Dispute 说明最多能附的照片张数（#657，#427 decided）：0–5 张，比打回 /
  * 完工证据的 MAX_PHOTOS（10）收紧——Dispute 的说明以文字为主，照片是
  * 辅证。恶意输入一次传一大串照片会全部真实上传、占用存储，超限直接抛。
@@ -584,6 +596,8 @@ export interface Disputes {
    * 从 evidenceSubmitted 送回 disputed，沿用同一条 Dispute 记录（不新建、
    * 不写任何字段），保留原 disputedAt。之后 Operator 只能提交资金类裁决
    * （reworkOrderedAt 已设，store.orderRework 会拒绝）。
+   * Assignment 不存在或非本单 Requester 抛 DisputeAccessError（同一个错，
+   * 不暴露 id 是否存在，#803 审查）；其余前置不符抛 DisputeStateError。
    */
   escalate(requesterId: string, assignmentId: string): Promise<Assignment>;
   /**
@@ -748,19 +762,15 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       // Dispute 记录的任何字段——「escalate 过」由 reworkOrderedAt 加
       // Assignment 状态推断（多实例下只靠持久化状态，不在进程内记）。
       const assignment = await repo.getAssignment(assignmentId);
-      if (assignment === undefined) {
-        throw new DisputeStateError(assignmentId, "assignment not found");
+      // 不存在与非本人同一个错、放在状态检查之前（#803 审查）：别人的
+      // 单不论处在什么状态，都只拿到 Access 错，拿不到状态信息。
+      if (assignment === undefined || assignment.requesterId !== requesterId) {
+        throw new DisputeAccessError(assignmentId);
       }
       if (assignment.status !== "evidenceSubmitted") {
         throw new DisputeStateError(
           assignmentId,
           `assignment in status ${assignment.status}, not evidenceSubmitted`,
-        );
-      }
-      if (assignment.requesterId !== requesterId) {
-        throw new DisputeStateError(
-          assignmentId,
-          "not the requester of this assignment",
         );
       }
       if (assignment.disputedAt === undefined) {

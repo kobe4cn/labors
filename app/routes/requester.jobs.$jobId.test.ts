@@ -21,6 +21,7 @@ import {
 import type { Job } from "../core/ports";
 import type { Translator } from "../core/ports";
 import type { TranslateContent } from "../core/translation";
+import type { Disputes } from "../core/dispute";
 import type { Route } from "./+types/requester.jobs.$jobId";
 import {
   controlChars,
@@ -74,8 +75,17 @@ async function loadRoutes() {
   vi.resetModules();
   const requesterJobDetail = await import("./requester.jobs.$jobId");
   const { commitLogin } = await import("../auth/session.server");
-  const { getServerMarketplace } = await import("../core/marketplace.server");
-  return { requesterJobDetail, commitLogin, marketplace: getServerMarketplace() };
+  const { getServerMarketplace, getServerDisputes } = await import(
+    "../core/marketplace.server"
+  );
+  return {
+    requesterJobDetail,
+    commitLogin,
+    marketplace: getServerMarketplace(),
+    // #431 拆 1/2 起 escalate 的造数 / 断言用：与 action 里
+    // commandsFor 传的是同一个单例（共用 repo / clock / disputeStore）。
+    disputes: getServerDisputes(),
+  };
 }
 
 function getDetailLoaderArgs(
@@ -228,6 +238,45 @@ async function seedRegrabbedEvidenceSubmitted(marketplace: Marketplace) {
     },
   );
   return { job, abandoned, assignment: submitted };
+}
+
+/**
+ * requester-1 的单推进到等待裁决（disputed，#431 拆 1/2）：seedEvidenceSubmitted
+ * → Requester 打回 → Worker 提起 Dispute。accept / escalate 冲突用例的起点。
+ */
+async function seedDisputedJob(marketplace: Marketplace) {
+  const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+  await marketplace.reject("requester-1", assignment.id, {
+    reason: { text: "Not clean.", lang: "en" },
+    photos: [new Uint8Array([7, 7])],
+  });
+  const disputed = await marketplace.raiseDispute("worker-1", assignment.id);
+  return { job, assignment: disputed };
+}
+
+/**
+ * requester-1 的单推进到 Rework 后 Worker 再交证据（#431 拆 1/2，#549）：
+ * seedDisputedJob 的前半 → Operator 下 Rework → Worker 返工交证据
+ * （status = evidenceSubmitted，记录里 reworkOrderedAt 已设、disputedAt
+ * 保留）。escalate 用例的公共起点。造数走 marketplace 命令和 disputes
+ * 门面（与生产同构：单例、共用 repo / clock，见 worker-routes.ts）。
+ */
+async function seedReworkSubmitted(
+  marketplace: Marketplace,
+  disputes: Pick<Disputes, "orderRework">,
+) {
+  const { job, assignment } = await seedDisputedJob(marketplace);
+  await disputes.orderRework("operator-1", assignment.id);
+  const submitted = await marketplace.submitCompletionEvidence(
+    "worker-1",
+    assignment.id,
+    {
+      photos: [new Uint8Array([4]), new Uint8Array([5])],
+      note: { text: "Done again.", lang: "en" },
+      location: EVIDENCE_LOCATION,
+    },
+  );
+  return { job, assignment: submitted };
 }
 
 /** action 的参数（POST 本路由；默认同站 Origin，写法同 worker 端）。
@@ -860,6 +909,190 @@ describe("/requester/jobs/:jobId action：确认验收（#239）", () => {
         (entry) => entry.memo === "Acceptance",
       ),
     ).toEqual([]);
+  });
+});
+
+describe("/requester/jobs/:jobId action：交 Operator 终裁（#431 拆 1/2）", () => {
+  it("Rework 后再交证据：302 回本页，Assignment 回到 disputed，不动账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedReworkSubmitted(
+      marketplace,
+      disputes,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+    // escalate 本身不动钱：终裁提交不记账（裁决确认才写账本，#660 同款）。
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("返工没交（仍在 rejected）：409（conflict + intent: escalate），不回显 Core 的英文 message、不动状态不动账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    // Rework 已下、Worker 还没返工交证据：Assignment 还在 rejected。
+    await disputes.orderRework("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true, intent: "escalate" });
+    expect(JSON.stringify(result)).not.toContain("does not allow");
+    expect(await assignmentStatus(assignment.id)).toBe("rejected");
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+  });
+
+  it("别人的单（页面请求）：抛出 404（与 loader 同一个门）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedEvidenceSubmitted(marketplace);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          theirs.id,
+          { intent: "escalate" },
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+  });
+
+  it("别人的单（.data 请求）：同样 404", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedEvidenceSubmitted(marketplace);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          theirs.id,
+          { intent: "escalate" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${theirs.id}.data`,
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+  });
+
+  it("等待裁决（disputed）：accept 与 escalate 都 409，账本分录数不变、Assignment 不变（验收标准 3）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+    const assignmentBefore = await workerRouteState.repo!.getAssignment(
+      assignment.id,
+    );
+
+    const acceptResult = (await requesterJobDetail.action(
+      acceptActionArgs(job.id, { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+    expect(acceptResult.init.status).toBe(409);
+    expect(acceptResult.data.conflict).toBe(true);
+
+    const escalateResult = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+    expect(escalateResult.init.status).toBe(409);
+    expect(escalateResult.data).toEqual({ conflict: true, intent: "escalate" });
+
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    expect(
+      await workerRouteState.repo!.getAssignment(assignment.id),
+    ).toEqual(assignmentBefore);
+  });
+
+  it("结案（resolvedAt 有值）：accept 与 escalate 都 409，账本分录数不变、Assignment 不变（验收标准 3）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    // 终裁流程：资金类裁决 + 财务确认（operator-1 是 finance 权限）。
+    // 确认后 Assignment 仍停在 disputed（#22 决定 2A），结案以 Dispute
+    // 记录的 resolvedAt 为准。
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    const confirmed = await disputes.confirmVerdict(
+      "operator-1",
+      assignment.id,
+    );
+    expect(confirmed.resolvedAt).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = await jobLedger(job.id);
+    const assignmentBefore = await workerRouteState.repo!.getAssignment(
+      assignment.id,
+    );
+
+    const acceptResult = (await requesterJobDetail.action(
+      acceptActionArgs(job.id, { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+    expect(acceptResult.init.status).toBe(409);
+    expect(acceptResult.data.conflict).toBe(true);
+
+    const escalateResult = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+    expect(escalateResult.init.status).toBe(409);
+    expect(escalateResult.data).toEqual({ conflict: true, intent: "escalate" });
+
+    expect(await jobLedger(job.id)).toEqual(ledgerBefore);
+    expect(
+      await workerRouteState.repo!.getAssignment(assignment.id),
+    ).toEqual(assignmentBefore);
   });
 });
 
