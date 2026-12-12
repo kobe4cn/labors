@@ -49,6 +49,12 @@ export default {
     "Fill in both ends of the range, or leave both blank.",
   "operator.categoryEdit.error.priceGuideOrder":
     "The minimum must not be higher than the maximum.",
+  // 接单所需 Credential（#719）：下拉与 400 固定文案（不带回提交原文）。
+  "operator.categoryEdit.field.requiredCredential": "Required credential",
+  "operator.categoryEdit.requiredCredential.none": "Not required",
+  "operator.categoryEdit.requiredCredential.inactiveSuffix": " (inactive)",
+  "operator.categoryEdit.error.requiredCredential":
+    "Choose a credential type from the list.",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*，这里只有标识部分（id / 名称）的键。
   "operator.categoryNew.metaTitle": "New category · Labors",

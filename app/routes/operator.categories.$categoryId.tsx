@@ -4,6 +4,9 @@
 // 这里只 saveCategory，不回写旧 Job（快照端到端由 #265 验收）。
 // #337 起同页停用 / 重新启用：停用后不能再选来发布新 Job（Core 拒绝、
 // 发布页下拉过滤），已有 Job 不受影响。
+// #719 起同页设置接单所需 Credential：下拉列出「不要求」和启用中的
+// Credential 类型；列没有外键和 CHECK（drizzle/0035），提交值由
+// parseRequiredCredential 在应用层校验（400 固定文案，不带回原文）。
 // 不可信输入由 parseCategoryForm 在应用层逐类拦截（400 落字段），非法
 // evidenceType 不会落到 categories 表 CHECK 约束的 23514 变 5xx。
 import { data, Form, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
@@ -16,7 +19,9 @@ import { rejectCrossSitePost } from "../http.server";
 import { categoryDisplayName, t } from "../i18n";
 import type { Lang } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { parseRequiredCredential } from "../operator/category-credential";
 import {
+  categoryFormValues,
   parseCategoryForm,
   type CategoryErrorCode,
   type CategoryField,
@@ -44,16 +49,34 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   await requireOperator(request);
   const lang = await getLang(request);
-  const category = await getServerRepository().getCategory(params.categoryId);
+  const repo = getServerRepository();
+  const category = await repo.getCategory(params.categoryId);
   if (category === undefined) {
     throw data(null, { status: 404 });
   }
+  // 每次请求现查类型表，不做模块级缓存（Web 多实例约定）。启用中的全部
+  // 列出；当前值引用的类型已停用时也列出（active: false），下拉预选它并
+  // 标「（已停用）」——改别的参数一保存不会悄悄清掉接单门槛（#719
+  // decided 第 2 条）。listCredentialTypes 已按 sortOrder、id 排好序。
+  // 名称按界面语言取 names（类型名存库不走 i18n 字典，先例
+  // requester.jobs.new，ADR 0008）。
+  const credentialTypes = (await repo.listCredentialTypes())
+    .filter((type) => type.active || type.id === category.requiredCredential)
+    .map((type) => ({
+      id: type.id,
+      name: type.names[lang === "en" ? "en" : "zh-CN"],
+      active: type.active,
+    }));
   return {
     lang,
     id: category.id,
     // 标题的显示名称走集中回退（#362 / ADR 0008），meta 仍只用固定文案键。
     name: categoryDisplayName(lang, category),
     active: category.active,
+    // 「不要求」用空串表示；不放进 values——那套 Record 按 CategoryField
+    // 键，新建页复用（#364），本票不给它加键。
+    requiredCredential: category.requiredCredential ?? "",
+    credentialTypes,
     values: {
       callOutFee: centsToInput(category.callOutFee),
       minPhotos: String(category.minPhotos),
@@ -105,23 +128,54 @@ export async function action({ request, params }: Route.ActionArgs) {
     });
     return redirect("/operator/categories");
   }
+  // 接单所需 Credential（#719）：页面下拉每次都会提交，旧表单 / 脚本缺
+  // 这个字段时保留旧值（decided 第 1 条）；同名字段提交多个值时把整个
+  // 数组传进去，typeof 关卡拒绝（nonStrings 的「只有一个合法值的数组」）。
+  const submitted = form.getAll("requiredCredential");
+  let parsedCredential: { ok: true; value: string | undefined } | { ok: false };
+  if (submitted.length === 0) {
+    parsedCredential = { ok: true, value: existing.requiredCredential };
+  } else {
+    // 合法集合 = 启用中的类型 id，加上当前已存的值（引用的类型已停用时
+    // 允许原样保留，decided 第 2 条；换成别的停用类型仍被拒）。
+    const activeIds = new Set(
+      (await repo.listCredentialTypes())
+        .filter((type) => type.active || type.id === existing.requiredCredential)
+        .map((type) => type.id),
+    );
+    parsedCredential = parseRequiredCredential(
+      submitted.length === 1 ? submitted[0] : submitted,
+      activeIds,
+    );
+  }
   const parsed = parseCategoryForm(form);
-  if (!parsed.ok) {
-    return data({ errors: parsed.errors, values: parsed.values }, { status: 400 });
+  if (!parsed.ok || !parsedCredential.ok) {
+    // 任一字段非法都不保存（包括 Credential 合法而参数非法的反向组合）；
+    // Credential 的 400 用固定文案，回填值不带提交原文（防 XSS），下拉
+    // 回到当前已存的值（组件读 loader 的 requiredCredential）。
+    return data(
+      {
+        errors: parsed.ok ? {} : parsed.errors,
+        values: parsed.ok ? categoryFormValues(form) : parsed.values,
+        requiredCredentialError: parsedCredential.ok ? undefined : true,
+      },
+      { status: 400 },
+    );
   }
   // 不用 { ...existing, ...parsed.params }：Price Guide 清空时 params 不带
   // priceGuide 键，展开会把旧区间留下。id / sortOrder / active 不从表单读。
   // names 不在表单里：带上已有的值，否则保存会把库里的名称写成空（#362）。
-  // requiredCredential 同理（#716 只做存储，表单字段在后面的票）。
+  // requiredCredential 值 undefined（「不要求」）时不带键——saveCategory
+  // 整体覆盖，正好把存量清掉。
   await repo.saveCategory({
     ...parsed.params,
     id: existing.id,
     sortOrder: existing.sortOrder,
     active: existing.active,
     ...(existing.names === undefined ? {} : { names: existing.names }),
-    ...(existing.requiredCredential === undefined
+    ...(parsedCredential.value === undefined
       ? {}
-      : { requiredCredential: existing.requiredCredential }),
+      : { requiredCredential: parsedCredential.value }),
   });
   return redirect("/operator/categories");
 }
@@ -138,7 +192,8 @@ function errorText(lang: Lang, code: CategoryErrorCode): string {
 }
 
 export default function OperatorCategoryEditPage() {
-  const { lang, name, active, values } = useLoaderData<typeof loader>();
+  const { lang, name, active, values, requiredCredential, credentialTypes } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -155,6 +210,12 @@ export default function OperatorCategoryEditPage() {
     const code = errors[field];
     return code === undefined ? undefined : errorText(lang, code);
   };
+  // 接单所需 Credential 的 400：固定文案（不带回提交原文）；下拉回填当前
+  // 已存的值，不用提交的原文（防 XSS）。
+  const credentialError =
+    actionData?.requiredCredentialError === true
+      ? t(lang, "operator.categoryEdit.error.requiredCredential")
+      : undefined;
 
   return (
     <div className="flex flex-col gap-6">
@@ -242,6 +303,32 @@ export default function OperatorCategoryEditPage() {
                   {(["pickup-delivery", "before-after"] as const).map((type) => (
                     <option key={type} value={type}>
                       {t(lang, `operator.evidence.${type}`)}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </Field>
+            <Field
+              label={t(lang, "operator.categoryEdit.field.requiredCredential")}
+              error={credentialError}
+            >
+              {(control) => (
+                <Select
+                  {...control}
+                  name="requiredCredential"
+                  defaultValue={requiredCredential}
+                >
+                  <option value="">
+                    {t(lang, "operator.categoryEdit.requiredCredential.none")}
+                  </option>
+                  {credentialTypes.map((type) => (
+                    <option key={type.id} value={type.id}>
+                      {type.active
+                        ? type.name
+                        : `${type.name}${t(
+                            lang,
+                            "operator.categoryEdit.requiredCredential.inactiveSuffix",
+                          )}`}
                     </option>
                   ))}
                 </Select>

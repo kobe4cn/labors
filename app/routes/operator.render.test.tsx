@@ -29,6 +29,16 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           path: "payouts",
           Component: () => null,
         },
+        {
+          id: "routes/operator.credentials",
+          path: "credentials",
+          Component: () => null,
+        },
+        {
+          id: "routes/operator.credential-types",
+          path: "credential-types",
+          Component: () => null,
+        },
       ],
     },
   ]);
@@ -68,6 +78,9 @@ describe("/operator 外壳渲染（en）", () => {
     // 配置入口指向 Category 列表页。
     expect(html).toContain('href="/operator/categories"');
     expect(html).toContain("Settings");
+    // 资质审核入口两档 Operator 都显示（#760）。
+    expect(html).toContain("Credential review");
+    expect(html).toContain('href="/operator/credentials"');
     // 品牌旁的小标签走字典（#573）。
     expect(badgeText(html)).toBe("Ops");
   });
@@ -85,6 +98,9 @@ describe("/operator 外壳渲染（en）", () => {
     // 文字里的 & 在静态 markup 里转义成 &amp;。
     expect(html).toContain("Payouts &amp; reconciliation");
     expect(html).toContain('href="/operator/payouts"');
+    // 资质审核入口两档 Operator 都显示（#760）。
+    expect(html).toContain("Credential review");
+    expect(html).toContain('href="/operator/credentials"');
     expect(html).toContain("Finance");
     expect(html).toContain("Operator 1");
   });
@@ -108,6 +124,28 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     );
 
     expect(html).toMatch(currentLink("/operator/categories"));
+    expect(html).not.toMatch(currentLink("/operator/payouts"));
+    expect(html).not.toMatch(currentLink("/operator/credentials"));
+  });
+
+  it("/operator/credentials：credentials 项是当前项，config 项不高亮（#760）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/credentials",
+    );
+
+    expect(html).toMatch(currentLink("/operator/credentials"));
+    expect(html).not.toMatch(currentLink("/operator/categories"));
+  });
+
+  it("/operator/credential-types：credentials 项是当前项，config 项不高亮（#760）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/credential-types",
+    );
+
+    expect(html).toMatch(currentLink("/operator/credentials"));
+    expect(html).not.toMatch(currentLink("/operator/categories"));
     expect(html).not.toMatch(currentLink("/operator/payouts"));
   });
 });
