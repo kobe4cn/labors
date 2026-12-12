@@ -25,6 +25,11 @@ function renderLayout(data: LayoutData, initialEntry: string): string {
           Component: () => null,
         },
         {
+          id: "routes/operator.jobs",
+          path: "jobs",
+          Component: () => null,
+        },
+        {
           id: "routes/operator.payouts",
           path: "payouts",
           Component: () => null,
@@ -81,6 +86,9 @@ describe("/operator 外壳渲染（en）", () => {
     // 资质审核入口两档 Operator 都显示（#760）。
     expect(html).toContain("Credential review");
     expect(html).toContain('href="/operator/credentials"');
+    // Jobs 入口两档 Operator 都显示，链接到 Job 列表页（#840）。
+    expect(html).toContain("Jobs");
+    expect(html).toContain('href="/operator/jobs"');
     // 品牌旁的小标签走字典（#573）。
     expect(badgeText(html)).toBe("Ops");
   });
@@ -101,6 +109,9 @@ describe("/operator 外壳渲染（en）", () => {
     // 资质审核入口两档 Operator 都显示（#760）。
     expect(html).toContain("Credential review");
     expect(html).toContain('href="/operator/credentials"');
+    // Jobs 入口两档 Operator 都显示（#840）。
+    expect(html).toContain("Jobs");
+    expect(html).toContain('href="/operator/jobs"');
     expect(html).toContain("Finance");
     expect(html).toContain("Operator 1");
   });
@@ -126,6 +137,60 @@ describe("/operator 外壳渲染：导航高亮（#375）", () => {
     expect(html).toMatch(currentLink("/operator/categories"));
     expect(html).not.toMatch(currentLink("/operator/payouts"));
     expect(html).not.toMatch(currentLink("/operator/credentials"));
+  });
+
+  it("/operator/jobs：jobs 项是当前项，其余项不高亮（#840，general）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/jobs",
+    );
+
+    expect(html).toMatch(currentLink("/operator/jobs"));
+    expect(html).not.toMatch(currentLink("/operator/categories"));
+    expect(html).not.toMatch(currentLink("/operator/credentials"));
+  });
+
+  it("/operator/jobs：jobs 项是当前项，其余项不高亮（#840，finance）", () => {
+    const html = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/jobs",
+    );
+
+    expect(html).toMatch(currentLink("/operator/jobs"));
+    expect(html).not.toMatch(currentLink("/operator/categories"));
+    expect(html).not.toMatch(currentLink("/operator/credentials"));
+    expect(html).not.toMatch(currentLink("/operator/payouts"));
+  });
+
+  it("导航顺序：Jobs 排第一，general 为 jobs → credentials → categories，finance 在 credentials 后多 payouts（#946 验收补测）", () => {
+    const order = (html: string, hrefs: string[]) =>
+      hrefs
+        .filter((h) => html.includes(`href="${h}"`))
+        .sort(
+          (a, b) => html.indexOf(`href="${a}"`) - html.indexOf(`href="${b}"`),
+        );
+    const all = [
+      "/operator/jobs",
+      "/operator/credentials",
+      "/operator/payouts",
+      "/operator/categories",
+    ];
+
+    const general = renderLayout(
+      { lang: "en", userId: "operator-2", isFinance: false },
+      "/operator/jobs",
+    );
+    expect(order(general, all)).toEqual([
+      "/operator/jobs",
+      "/operator/credentials",
+      "/operator/categories",
+    ]);
+
+    const finance = renderLayout(
+      { lang: "en", userId: "operator-1", isFinance: true },
+      "/operator/jobs",
+    );
+    expect(order(finance, all)).toEqual(all);
   });
 
   it("/operator/credentials：credentials 项是当前项，config 项不高亮（#760）", () => {
@@ -165,6 +230,9 @@ describe("/operator 外壳渲染（zh-CN）", () => {
     expect(html).toContain("普通");
     expect(html).toContain("运营 2");
     expect(html).toContain("配置");
+    // Jobs 入口两档 Operator 都显示（#840）。
+    expect(html).toContain("工单");
+    expect(html).toContain('href="/operator/jobs"');
     // 品牌旁的小标签走字典（#573）：中文文案，不再出现写死的 Ops。
     expect(badgeText(html)).toBe("运营");
     expect(html).not.toContain("Ops");
@@ -182,6 +250,9 @@ describe("/operator 外壳渲染（zh-CN）", () => {
 
     expect(html).toContain("打款与对账");
     expect(html).toContain('href="/operator/payouts"');
+    // Jobs 入口两档 Operator 都显示（#840）。
+    expect(html).toContain("工单");
+    expect(html).toContain('href="/operator/jobs"');
     expect(html).toContain("财务");
   });
 });

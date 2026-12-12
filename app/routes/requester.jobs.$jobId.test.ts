@@ -669,6 +669,177 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
   });
 });
 
+/** loader 下发的裁决状态形状（#824；只放算好的种类和退款 cents）。 */
+type DisputeData =
+  | { kind: "awaitingOperator" }
+  | { kind: "reworkOrdered" }
+  | { kind: "reworkSubmitted" }
+  | { kind: "resolved"; verdictKind: string; refundCents: number }
+  | null;
+
+describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
+  it("等待裁决（disputed、没有 Dispute 记录）：awaitingOperator", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedDisputedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toEqual({ kind: "awaitingOperator" });
+  });
+
+  it("Rework 已下、Worker 还没返工（rejected + reworkOrderedAt）：reworkOrdered", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.orderRework("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toEqual({ kind: "reworkOrdered" });
+  });
+
+  it("Rework 后 Worker 再交证据：reworkSubmitted；escalate 之后变 awaitingOperator", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedReworkSubmitted(
+      marketplace,
+      disputes,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const before = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+    expect(before.dispute).toEqual({ kind: "reworkSubmitted" });
+
+    // 点「交 Operator 终裁」后（action 成功 302），重读 loader 应显示
+    // 等待 Operator 裁决（escalate 不写记录、保留 reworkOrderedAt）。
+    await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    );
+
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+    expect(after.dispute).toEqual({ kind: "awaitingOperator" });
+  });
+
+  it("资金裁决已提交、财务还没确认：仍 awaitingOperator（结案只看 resolvedAt）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "refundRequester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toEqual({ kind: "awaitingOperator" });
+  });
+
+  it("全付 Worker 确认结案：resolved，退款为 0", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toEqual({
+      kind: "resolved",
+      verdictKind: "payWorker",
+      refundCents: 0,
+    });
+  });
+
+  it("全退确认结案：resolved，退款取账本里给 Requester 的分录", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "refundRequester",
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toEqual({
+      kind: "resolved",
+      verdictKind: "refundRequester",
+      refundCents: 12000,
+    });
+  });
+
+  it("拆分确认结案：resolved，退款是 Requester 份额（NZ$120 按 4:6 拆，退 7200）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    await disputes.submitMoneyVerdict("operator-1", assignment.id, {
+      kind: "split",
+      workerBps: 4000,
+    });
+    await disputes.confirmVerdict("operator-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toEqual({
+      kind: "resolved",
+      verdictKind: "split",
+      refundCents: 7200,
+    });
+  });
+
+  it("第一次打回（rejected、没有记录）：dispute 为 null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    await marketplace.reject("requester-1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toBeNull();
+  });
+
+  it("没有 Assignment（open）：dispute 为 null（不读 Disputes）", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { dispute: DisputeData };
+
+    expect(result.dispute).toBeNull();
+  });
+});
+
 describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
   /** requester-1 的中文单推进到待验收：标题 / 描述 / 完工说明原文都是
    * zh-CN，阅读者（requester-1）没设 lang、默认 en。 */
