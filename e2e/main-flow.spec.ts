@@ -372,8 +372,13 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("提货单号")).toBeVisible();
     await expect(page.getByLabel("货物尺寸")).toBeVisible();
 
-    // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+    // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。switchLang
+    // 只提交表单、不等跳转：要用英文文案断言等页面稳定，否则下一步的
+    // page.goto 会被这次跳转打断（CI 上「夹具发布 Job」因此稳定失败）。
     await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.locator('select[name="categoryId"] option[value="plumbing"]'),
+    ).toHaveText("Plumbing");
   });
 
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
