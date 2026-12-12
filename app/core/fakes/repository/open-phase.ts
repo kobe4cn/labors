@@ -1,0 +1,94 @@
+// 内存 Repository 的开放阶段部分（#735）。
+
+import {
+  DEFAULT_OPEN_PHASE_CONFIG,
+  type JobOpenPhase,
+  type OpenPhaseConfig,
+  type OpenPhaseRepository,
+  type RequesterMark,
+  type RequesterMarkKind,
+} from "../../ports/open-phase";
+import { InMemoryOtpStore } from "./otp";
+
+/** 存取都复制 Date，调用方改手里的 Date 不动存储（写法同 copyOtpChallenge）。 */
+function copyJobOpenPhase(phase: JobOpenPhase): JobOpenPhase {
+  return {
+    favoriteUntil: new Date(phase.favoriteUntil),
+    priorityUntil: new Date(phase.priorityUntil),
+  };
+}
+
+/** 同上：RequesterMark 的 Date 也复制。 */
+function copyRequesterMark(mark: RequesterMark): RequesterMark {
+  return { ...mark, createdAt: new Date(mark.createdAt) };
+}
+
+/** 开放阶段层（#735）。 */
+export class InMemoryOpenPhaseStore
+  extends InMemoryOtpStore
+  implements OpenPhaseRepository
+{
+  /**
+   * 开放阶段配置（#735）：与 tier_rules 一样是配置数据，构造时装入默认
+   * 副本（与迁移写入的 PG 状态一致），reset 不清；saveOpenPhaseConfig
+   * 覆盖。
+   */
+  private openPhaseConfig: OpenPhaseConfig = { ...DEFAULT_OPEN_PHASE_CONFIG };
+  /** Job 的开放阶段截止时间：键是 jobId，每张 Job 至多一条。 */
+  private readonly jobOpenPhases = new Map<string, JobOpenPhase>();
+  /**
+   * Requester 标记：键 `${ownerId}^@${workerId}`——^@ 不会出现在
+   * plausible id 里（控制字符），不会键碰撞（比 `${a}|${b}` 的 | 可进
+   * id 更稳）。值完整存 RequesterMark（键冗余 ownerId 无妨）。
+   */
+  private readonly requesterMarks = new Map<string, RequesterMark>();
+
+  async getOpenPhaseConfig(): Promise<OpenPhaseConfig> {
+    return { ...this.openPhaseConfig };
+  }
+
+  async saveOpenPhaseConfig(config: OpenPhaseConfig): Promise<void> {
+    this.openPhaseConfig = { ...config };
+  }
+
+  async saveJobOpenPhase(jobId: string, phase: JobOpenPhase): Promise<void> {
+    this.jobOpenPhases.set(jobId, copyJobOpenPhase(phase));
+  }
+
+  async getJobOpenPhase(jobId: string): Promise<JobOpenPhase | undefined> {
+    const stored = this.jobOpenPhases.get(jobId);
+    return stored === undefined ? undefined : copyJobOpenPhase(stored);
+  }
+
+  async setRequesterMark(
+    ownerId: string,
+    workerId: string,
+    kind: RequesterMarkKind,
+  ): Promise<void> {
+    // createdAt 是本轮标记的设置时刻（仓库定，调用方不传；同 PG 的
+    // onConflictDoUpdate 一起覆盖，重设标记会刷新它）。
+    this.requesterMarks.set(`${ownerId}^@${workerId}`, {
+      ownerId,
+      workerId,
+      kind,
+      createdAt: new Date(),
+    });
+  }
+
+  async getRequesterMark(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMarkKind | undefined> {
+    return this.requesterMarks.get(`${ownerId}^@${workerId}`)?.kind;
+  }
+
+  async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {
+    return [...this.requesterMarks.values()]
+      .filter((mark) => mark.ownerId === ownerId)
+      .map(copyRequesterMark);
+  }
+
+  async removeRequesterMark(ownerId: string, workerId: string): Promise<void> {
+    this.requesterMarks.delete(`${ownerId}^@${workerId}`);
+  }
+}

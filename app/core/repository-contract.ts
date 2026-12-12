@@ -40,6 +40,7 @@ import type {
   WorkerProfile,
 } from "./ports";
 import { DEFAULT_TIER_RULES, TierRulesInvalidError } from "./tier";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
 
 /**
  * Repository 契约用例：同一套用例分别跑 InMemoryRepository
@@ -3658,6 +3659,130 @@ export function repositoryContract(
             sentAt: SENT_AT,
           }),
         ).toBe(true);
+      });
+    });
+
+    describe("开放阶段（getOpenPhaseConfig / saveOpenPhaseConfig / saveJobOpenPhase / getJobOpenPhase / setRequesterMark / getRequesterMark / listRequesterMarks / removeRequesterMark）", () => {
+      it("getOpenPhaseConfig 空库（迁移后）返回默认配置，等于 DEFAULT_OPEN_PHASE_CONFIG", async () => {
+        expect(await repo.getOpenPhaseConfig()).toEqual({
+          ...DEFAULT_OPEN_PHASE_CONFIG,
+        });
+      });
+
+      it("saveOpenPhaseConfig 写入后读回一致", async () => {
+        try {
+          const updated = { favoriteMinutes: 45, priorityMinutes: 15 };
+          await repo.saveOpenPhaseConfig(updated);
+          expect(await repo.getOpenPhaseConfig()).toEqual(updated);
+        } finally {
+          // open_phase_config 是迁移写入的配置、不进 truncateAll（同
+          // tier_rules）：改过要还原，否则污染后面的用例。
+          await repo.saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG });
+        }
+      });
+
+      it("saveJobOpenPhase 覆盖保存：getJobOpenPhase 读写一致，没存过返回 undefined；读回的是副本", async () => {
+        // job_open_phases.job_id 有外键：先建 Job。
+        const job = await repo.saveJob(newJob(1));
+        expect(await repo.getJobOpenPhase(job.id)).toBeUndefined();
+
+        const first = {
+          favoriteUntil: new Date("2026-12-12T08:00:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:10:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, first);
+        expect(await repo.getJobOpenPhase(job.id)).toEqual(first);
+
+        // 同一张 Job 覆盖保存，读回最新值。
+        const second = {
+          favoriteUntil: new Date("2026-12-12T08:30:00.000Z"),
+          priorityUntil: new Date("2026-12-12T08:40:00.000Z"),
+        };
+        await repo.saveJobOpenPhase(job.id, second);
+        expect(await repo.getJobOpenPhase(job.id)).toEqual(second);
+
+        // 读回的是副本：改手里的 Date 不影响已存数据（同 getWorkerProfile）。
+        const read = await repo.getJobOpenPhase(job.id);
+        read!.favoriteUntil.setFullYear(2000);
+        expect((await repo.getJobOpenPhase(job.id))?.favoriteUntil).toEqual(
+          second.favoriteUntil,
+        );
+      });
+
+      it("setRequesterMark 对同一 (ownerId, workerId) 只留一条（后写覆盖）；getRequesterMark / removeRequesterMark 一致", async () => {
+        const owner = "requester-1";
+        // requester_worker_marks.worker_id 有外键：先建 Worker 用户。
+        const worker = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+
+        expect(await repo.getRequesterMark(owner, worker.id)).toBeUndefined();
+        await repo.setRequesterMark(owner, worker.id, "favorite");
+        expect(await repo.getRequesterMark(owner, worker.id)).toBe("favorite");
+        // 后写覆盖：同一对改标记，只留一条。
+        await repo.setRequesterMark(owner, worker.id, "block");
+        expect(await repo.getRequesterMark(owner, worker.id)).toBe("block");
+
+        await repo.removeRequesterMark(owner, worker.id);
+        expect(await repo.getRequesterMark(owner, worker.id)).toBeUndefined();
+        // 没有标记时删除是 no-op，不抛错。
+        await expect(
+          repo.removeRequesterMark(owner, worker.id),
+        ).resolves.toBeUndefined();
+      });
+
+      it("listRequesterMarks 只列该 owner 名下的标记；读回的副本改不动已存数据", async () => {
+        const owner = "requester-1";
+        const worker1 = await repo.createUser({
+          phone: "+64211234570",
+          role: "worker",
+        });
+        const worker2 = await repo.createUser({
+          phone: "+64211234571",
+          role: "worker",
+        });
+
+        expect(await repo.listRequesterMarks(owner)).toEqual([]);
+        await repo.setRequesterMark(owner, worker1.id, "favorite");
+        await repo.setRequesterMark(owner, worker2.id, "block");
+        // 另一个 owner 的标记不混进来。
+        await repo.setRequesterMark("requester-2", worker1.id, "favorite");
+
+        // 排序后再比较（顺序契约不做保证：fake 是插入序，PG 按 worker_id，
+        // 而 id 是随机 UUID，两条谁先谁后不确定，按 workerId 找回再比）。
+        const listed = (await repo.listRequesterMarks(owner)).sort((a, b) =>
+          a.workerId < b.workerId ? -1 : 1,
+        );
+        expect(listed).toHaveLength(2);
+        expect(listed.map((mark) => mark.workerId)).toEqual(
+          [worker1.id, worker2.id].sort(),
+        );
+        const byWorker = new Map(listed.map((mark) => [mark.workerId, mark]));
+        expect(byWorker.get(worker1.id)).toMatchObject({
+          ownerId: owner,
+          kind: "favorite",
+        });
+        expect(byWorker.get(worker2.id)).toMatchObject({
+          ownerId: owner,
+          kind: "block",
+        });
+        // createdAt 读回是 Date（PG 侧 timestamptz 映射正确，不是字符串）。
+        expect(byWorker.get(worker1.id)).toHaveProperty(
+          "createdAt",
+          expect.any(Date),
+        );
+
+        // 读回的是副本：改它（含 Date）不影响已存数据（同 getWorkerProfile）。
+        const favorite = byWorker.get(worker1.id)!;
+        favorite.kind = "block";
+        favorite.createdAt.setFullYear(2000);
+        expect(await repo.getRequesterMark(owner, worker1.id)).toBe("favorite");
+        expect(
+          (await repo.listRequesterMarks(owner)).some(
+            (mark) => mark.createdAt.getFullYear() === 2000,
+          ),
+        ).toBe(false);
       });
     });
 

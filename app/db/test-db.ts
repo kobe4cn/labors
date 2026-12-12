@@ -25,6 +25,7 @@ export const describePg = describe.skipIf(!pgTestUrl());
  */
 export async function truncateAll(pool: Pool): Promise<void> {
   await pool.query(
-    "TRUNCATE jobs, job_payments, assignments, ratings, warranty_claims, warranty_repairs, disputes, dispute_loss_events, ledger_entries, payouts, system_state, users, worker_profiles, worker_credentials, job_push_deliveries, otp_challenges, chat_messages, organizations, organization_members, notifications RESTART IDENTITY",
+    // open_phase_config 不清（同 categories / tier_rules：迁移写入的配置）。
+    "TRUNCATE jobs, job_payments, assignments, ratings, warranty_claims, warranty_repairs, disputes, dispute_loss_events, ledger_entries, payouts, system_state, users, worker_profiles, worker_credentials, job_push_deliveries, otp_challenges, chat_messages, organizations, organization_members, notifications, job_open_phases, requester_worker_marks RESTART IDENTITY",
   );
 }
