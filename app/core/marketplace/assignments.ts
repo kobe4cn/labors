@@ -18,7 +18,13 @@ import { checkCapturedAt } from "../photo-capture-time";
 import { validateCompletionPhotos } from "../photo-limits";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import { tierForWorker } from "../tier";
-import { hasPendingVariation, validateVariationInput, variationCapExceeded } from "../variation";
+import {
+  hasPendingVariation,
+  isVariationExpired,
+  respondToLatestVariation,
+  validateVariationInput,
+  variationCapExceeded,
+} from "../variation";
 import { VariationRejectedError } from "../variation-rejected";
 import { putPhoto, type MarketplaceContext, type PhotoUpload } from "./context";
 import { preconditionOf, recipientsFor } from "./shared";
@@ -139,8 +145,9 @@ export interface AssignmentCommands {
    * Job 的 Job 价格——#530 的决定，超限抛
    * VariationRejectedError("cumulativeCapExceeded")）与说明，追加为
    * variations 里最后一条 pending。金额与说明在写库前经
-   * validateVariationInput 校验，不合规不写入。有待批准的 Variation
-   * 期间不能提交完工（见 submitCompletionEvidence）；审批（批准 /
+   * validateVariationInput 校验，不合规不写入。未超时的 pending
+   * Variation 期间不能提交完工（见 submitCompletionEvidence；超时还没
+   * 被 advanceToNow 推进的在同一次转移里视为拒绝）；审批（批准 /
    * 拒绝 / 超时视为拒绝）见 approveVariation / rejectVariation。
    */
   proposeVariation(
@@ -159,8 +166,10 @@ export interface AssignmentCommands {
    * 上传之前经 validateCompletionNote 校验（#753）：text 须为字符串、
    * trim 后非空、除 TAB/LF/CR 外无控制字符（多行说明放行，口径同
    * Variation 说明）；不设长度上限、存储不 trim，长度由表单层管，不
-   * 合规抛普通 Error。被拒时不上传照片、不推进状态。有待批准的
-   * Variation 时拒绝（#18）：追加金额还没定，完工金额无从算起。
+   * 合规抛普通 Error。被拒时不上传照片、不推进状态。未超时的 pending
+   * Variation 时拒绝（#18）：追加金额还没定，完工金额无从算起；已超时
+   * 但还没被 advanceToNow 推进的，在同一次转移里先视为拒绝再收凭证
+   *（#811，口径同免责退出 #402 decided 第 1 条）。
    */
   submitCompletionEvidence(
     workerId: string,
@@ -452,6 +461,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     },
 
     async submitCompletionEvidence(workerId, assignmentId, input) {
+      const now = clock.now();
       const current = await repo.getAssignment(assignmentId);
       if (current === undefined) {
         throw new Error(`assignment ${assignmentId} not found`);
@@ -465,10 +475,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
           `assignment ${assignmentId} in status ${current.status} cannot receive completion evidence from worker ${workerId}`,
         );
       }
-      // 有待批准的 Variation 时不能提交完工（#18 原 AC1）：追加金额还没
-      // 定，完工金额无从算起。拒绝时不产生任何写入（不上传照片、不推进
-      // 状态、不记账）。
-      if (hasPendingVariation(current)) {
+      // 未超时的 pending Variation 不能提交完工（#18 原 AC1）：追加金额
+      // 还没定，完工金额无从算起。拒绝时不产生任何写入（不上传照片、
+      // 不推进状态、不记账）。已超时的见下面转移前的「视为拒绝」。
+      if (hasPendingVariation(current) && !isVariationExpired(current, now)) {
         throw new Error(
           `assignment ${assignmentId} has a pending variation; completion evidence cannot be submitted until it is responded to`,
         );
@@ -495,25 +505,33 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // Job 的 Time Window。
       rejectOutOfWindowCapture(input.photos, {
         grabbedAt: current.grabbedAt,
-        now: clock.now(),
+        now,
       });
       // 定位在上传照片、推进状态前校验（#165）：非法时不留任何写入
       const location =
         input.location === undefined
           ? undefined
-          : normalizeGeoFix(input.location, clock.now());
+          : normalizeGeoFix(input.location, now);
       const photoRefs: string[] = [];
       for (const photo of input.photos) {
         photoRefs.push(await putPhoto(photos, photo));
       }
+      // 超时还没被 advanceToNow 推进的 pending 在同一次转移里先改成
+      // rejected（#811，口径同免责退出 #402 decided 第 1 条）：条件更新
+      // 按读到的快照（preconditionOf 用 current，带 variationPending），
+      // 与并发的批准 / 拒绝互斥。Rework 重交（rejected）不会有 pending，
+      // 这里恒为 current 本身。
+      const base = hasPendingVariation(current)
+        ? respondToLatestVariation(current, "rejected", now)
+        : current;
       const next = await repo.transitionAssignment(
         {
-          ...current,
+          ...base,
           status: "evidenceSubmitted",
           evidence: {
             photoRefs,
             note: input.note,
-            submittedAt: clock.now(),
+            submittedAt: now,
             ...(location === undefined ? {} : { location }),
           },
         },
