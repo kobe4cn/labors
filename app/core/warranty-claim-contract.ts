@@ -36,6 +36,7 @@ const ASSIGNED_AT = new Date("2026-12-09T08:00:00.000Z");
 const SUBMITTED_AT = new Date("2026-12-10T08:00:00.000Z");
 const COMPLETED_AT = new Date("2026-12-11T08:00:00.000Z");
 const RELEASED_AT = new Date("2026-12-12T08:00:00.000Z");
+const ESCALATED_AT = new Date("2026-12-13T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
   return {
@@ -1091,6 +1092,130 @@ export function warrantyClaimStoreContract(
       ).toEqual([assigned!.id, submitted!.id]);
       expect(await store.listRepairsByStatuses(["cancelled"])).toEqual([]);
       expect(await store.listRepairsByStatuses([])).toEqual([]);
+    });
+
+    /** 造一张走完 #459 流程的 completed 返修单（#759 升级规则的对象）。 */
+    async function seedCompletedRepair(assignmentId: string, fee: number) {
+      const claim = await store.insert(newClaim(assignmentId));
+      await store.transition(claim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        claim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(claim.id, `job-${assignmentId}`, fee),
+        { jobId: `job-${assignmentId}`, limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(claim.id);
+      await store.submitRepair(repair!.id, SUBMITTED_AT);
+      await store.completeRepair(claim.id, {
+        status: "closed",
+        closedAt: COMPLETED_AT,
+      }, []);
+      return { claim, repairId: repair!.id };
+    }
+
+    it("listEscalatableRepairs（#759）：只列 completed 且未升级的返修单，originalWorkerId 是 Claim 的 Worker（不是被指派的返修 Worker），按指派顺序", async () => {
+      // assigned / submitted 的不算：另造两张进行中的
+      const assignedClaim = await store.insert(newClaim("assignment-1"));
+      await store.transition(assignedClaim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        assignedClaim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(assignedClaim.id, "job-assignment-1", 1_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const submittedClaim = await store.insert(newClaim("assignment-2"));
+      await store.transition(submittedClaim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        submittedClaim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(submittedClaim.id, "job-assignment-2", 2_000),
+        { jobId: "job-assignment-2", limit: 10_000 },
+      );
+      const submitting = await store.getRepairByClaim(submittedClaim.id);
+      await store.submitRepair(submitting!.id, SUBMITTED_AT);
+
+      const first = await seedCompletedRepair("assignment-3", 3_000);
+      const second = await seedCompletedRepair("assignment-4", 4_000);
+      // 已升级的不再列出
+      expect(
+        await store.markRepairRecoveryEscalated(second.repairId, ESCALATED_AT),
+      ).toBeDefined();
+
+      const escalatable = await store.listEscalatableRepairs();
+      expect(escalatable.map((item) => item.repair.id)).toEqual([
+        first.repairId,
+      ]);
+      // 返修单的 workerId 是新 Worker（worker-2），originalWorkerId 是
+      // Claim 的 worker-1（欠款记在原 Worker 头上）
+      expect(escalatable[0]!.repair.workerId).toBe("worker-2");
+      expect(escalatable.map((item) => item.originalWorkerId)).toEqual([
+        "worker-1",
+      ]);
+    });
+
+    it("markRepairRecoveryEscalated（#759）：completed 且未标的写上 recoveryEscalatedAt 并读回；已标过再标返回 undefined 且不覆盖，未完成 / id 不存在返回 undefined", async () => {
+      const { claim, repairId } = await seedCompletedRepair("assignment-1", 5_000);
+
+      const marked = await store.markRepairRecoveryEscalated(
+        repairId,
+        ESCALATED_AT,
+      );
+      expect(marked).toMatchObject({
+        id: repairId,
+        status: "completed",
+        recoveryEscalatedAt: ESCALATED_AT,
+      });
+      expect(await store.getRepairByClaim(claim.id)).toEqual(marked);
+
+      // 已标过：不能重复标，时刻不覆盖，也不再列出
+      expect(
+        await store.markRepairRecoveryEscalated(repairId, RELEASED_AT),
+      ).toBeUndefined();
+      expect(
+        (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
+      ).toEqual(ESCALATED_AT);
+      expect(await store.listEscalatableRepairs()).toEqual([]);
+
+      // 未完成的不能标：assigned 的返修单返回 undefined、不写字段
+      const assignedClaim = await store.insert(newClaim("assignment-2"));
+      await store.transition(assignedClaim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        assignedClaim.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(assignedClaim.id, "job-assignment-2", 2_000),
+        { jobId: "job-assignment-2", limit: 10_000 },
+      );
+      const assignedRepair = await store.getRepairByClaim(assignedClaim.id);
+      expect(
+        await store.markRepairRecoveryEscalated(assignedRepair!.id, ESCALATED_AT),
+      ).toBeUndefined();
+      expect(
+        (await store.getRepairByClaim(assignedClaim.id))?.recoveryEscalatedAt,
+      ).toBeUndefined();
+
+      // id 不存在
+      expect(
+        await store.markRepairRecoveryEscalated(
+          "00000000-0000-4000-8000-000000000000",
+          ESCALATED_AT,
+        ),
+      ).toBeUndefined();
     });
 
     it("findOpenByAssignment：只返回未结（open / accepted / repairSubmitted）的那张", async () => {

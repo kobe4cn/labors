@@ -1360,6 +1360,71 @@ describe("命令门面的角色收口", () => {
     }
   });
 
+  it("非财务 Operator 取消真实处于 assigned 的另派返修单：403，返修单仍是 assigned、Claim 仍是 reassigned（#759 验收 3）", async () => {
+    const { repo, marketplace, warrantyStore, warrantyClaims } = setup();
+    const requester = commandsFor(
+      USERS.requester,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    // USERS.operator 没设 operatorPermission：普通运营与未设权限各测一次
+    const generalOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "general" },
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+    const unsetOperator = commandsFor(
+      USERS.operator,
+      marketplace,
+      undefined,
+      warrantyClaims,
+    );
+
+    // 造一张真实处于 assigned 的另派返修单（#758 流程），替代不存在的
+    // claim-1：403 用例也要测到真单上被拒后状态不变
+    const assignment = await acceptedAssignment(marketplace);
+    const raised = await requester.raiseWarrantyClaim(
+      assignment.id,
+      CLAIM_DESCRIPTION,
+    );
+    await worker.refuseWarrantyClaim(raised.id);
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000099",
+      role: "worker",
+    });
+    await financeOperator.assignWarrantyRepair(raised.id, "worker-2", "80.00");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    for (const commands of [generalOperator, unsetOperator]) {
+      await expectForbidden("general Operator 取消另派返修单", () =>
+        commands.cancelWarrantyRepair(raised.id),
+      );
+    }
+
+    // 403 不留副作用：返修单仍 assigned、Claim 仍 reassigned、不记账
+    expect(await warrantyStore.getRepairByClaim(raised.id)).toMatchObject({
+      status: "assigned",
+      workerId: "worker-2",
+    });
+    expect((await warrantyStore.get(raised.id))?.status).toBe("reassigned");
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+  });
+
   it("getJob、listOpenJobs、getAssignment 所有登录用户都可调；地址按查看者裁剪：open 单 Worker 只见 Suburb 和城市（AC1），Grab 后本单 Worker 完整、别人只见 Suburb 和城市（AC2）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");

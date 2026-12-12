@@ -57,6 +57,7 @@ import {
   warrantyRepairTimeoutRule,
 } from "../core/warranty-claim";
 import { warrantyClaimStoreContract } from "../core/warranty-claim-contract";
+import { RECOVERY_STALE_MS, recoveryStaleRule } from "../core/recovery";
 import { runMigrations } from "./migrate";
 import {
   closeServerRepository,
@@ -2352,7 +2353,8 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
        VALUES
          ('assignment-1', 'job-1', 'worker-1', 'requester-1', 'accepted', $1),
          ('assignment-2', 'job-2', 'worker-1', 'requester-1', 'accepted', $1),
-         ('assignment-3', 'job-3', 'worker-1', 'requester-1', 'accepted', $1)`,
+         ('assignment-3', 'job-3', 'worker-1', 'requester-1', 'accepted', $1),
+         ('assignment-4', 'job-4', 'worker-1', 'requester-1', 'accepted', $1)`,
       [CLAIM_NOW],
     );
   }
@@ -2713,6 +2715,45 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       amount: 8_000,
       jobId: raised.jobId,
     });
+  });
+
+  it("端到端（#759）：另派返修确认后原 Worker 的 Recovery 满 90 天未扣回，advanceToNow 在返修单上写 recoveryEscalatedAt，Claim 仍是 closed", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const { assignment } = await acceptedAssignment(clock);
+    const repo = new PostgresRepository(pool);
+    await repo.createUser({
+      id: "worker-repair",
+      phone: "+64219942001",
+      role: "worker",
+    });
+    const claims = createWarrantyClaims({ clock, repo, store });
+    const raised = await claims.raise("r1", assignment.id, {
+      text: "Tap is leaking again.",
+      lang: "en",
+    });
+    await claims.refuse("w1", raised.id);
+    await claims.assignRepair("op-finance", raised.id, "worker-repair", "80.00");
+    await claims.submitAssignedRepair("worker-repair", raised.id);
+    await claims.confirm("r1", raised.id);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    // 确认写的 RECOVERY:w1 欠款（起点是那条账）满 90 天：advanceToNow
+    // 只在返修单上落升级标记，Claim 仍是 closed（#460 决定 Q2 = A）
+    clock.set(new Date(CLAIM_NOW.getTime() + RECOVERY_STALE_MS));
+    await marketplace(clock, [
+      recoveryStaleRule({ repo, store }),
+    ]).advanceToNow();
+
+    const staleAt = clock.now();
+    expect(await store.getRepairByClaim(raised.id)).toMatchObject({
+      status: "completed",
+      recoveryEscalatedAt: staleAt,
+    });
+    expect((await store.get(raised.id))?.status).toBe("closed");
+    // 升级只是标记：不写账、不推进 Claim
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    // 已升级的返修单不再被列出
+    expect(await store.listEscalatableRepairs()).toEqual([]);
   });
 
   it("端到端 + 并发（#459）：reassigned 且已提交的 Claim 两个连接同时确认，恰好一个成功，账本只多两条", async () => {

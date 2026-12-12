@@ -274,6 +274,13 @@
       "when": 1797075210953,
       "tag": "0038_warranty_repairs_ended_at",
       "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1797078541501,
+      "tag": "0039_warranty_repairs_recovery_escalated_at",
+      "breakpoints": true
     }
   ]
 }

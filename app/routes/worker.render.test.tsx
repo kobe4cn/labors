@@ -45,6 +45,11 @@ function renderLayout(lang: Lang, initialEntry: string): string {
           ],
         },
         { id: "routes/worker.me", path: "me", Component: () => null },
+        {
+          id: "routes/worker.credentials",
+          path: "credentials",
+          Component: () => null,
+        },
       ],
     },
   ]);
@@ -94,6 +99,15 @@ describe("/worker 外壳渲染：底部导航高亮（zh-CN）", () => {
 
     expect(html).toMatch(currentLink("/worker/me"));
     expect(html).toContain("我的");
+    expect(html).not.toMatch(currentLink("/worker/jobs"));
+    expect(html).not.toMatch(currentLink("/worker/assignments"));
+    expect(html).toMatch(/<h1[^>]*>我的设置<\/h1>/);
+  });
+
+  it("/worker/credentials：从「我的」页进入，同样高亮「我的」、顶栏是「我的设置」（#761）", () => {
+    const html = renderLayout("zh-CN", "/worker/credentials");
+
+    expect(html).toMatch(currentLink("/worker/me"));
     expect(html).not.toMatch(currentLink("/worker/jobs"));
     expect(html).not.toMatch(currentLink("/worker/assignments"));
     expect(html).toMatch(/<h1[^>]*>我的设置<\/h1>/);

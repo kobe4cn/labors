@@ -1955,6 +1955,17 @@ test.describe.serial("主链路", () => {
     await expect(
       operator.getByRole("heading", { level: 1, name: "Credential types" }),
     ).toBeVisible();
+    // #760：侧栏「资质审核」入口（general 档也有），credential 前缀的
+    // 页面高亮这一项而不是 Settings。
+    const operatorNav = operator.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      operatorNav.getByRole("link", { name: "Credential review" }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      operatorNav.getByRole("link", { name: "Settings" }),
+    ).not.toHaveAttribute("aria-current");
     const presets = [
       ["electrician", "Licensed Electrician"],
       ["plumber", "Licensed Plumber"],
@@ -2561,6 +2572,12 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { level: 1, name: "Credential review" }),
     ).toBeVisible();
     await expect(page.getByText("No pending applications.")).toBeVisible();
+    // #760：侧栏「资质审核」入口在审核页处于选中（aria-current）。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Credential review" }),
+    ).toHaveAttribute("aria-current", "page");
 
     // 夹具造一条 pending 申请（真实仓库 + 同一 PHOTO_DIR 的证件照片）。
     const licenceNumber = `E2E-EL-${Date.now().toString(36)}`;
@@ -2569,6 +2586,12 @@ test.describe.serial("主链路", () => {
     // operator-2（general）：队列里出现这行申请（Worker、类型、执照号、
     // 提交时间、照片），页面头部有到类型页的链接。
     await login(page, "+64210000005", "/operator/credentials");
+    // #760：general 档侧栏同样有「资质审核」入口且处于选中。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Credential review" }),
+    ).toHaveAttribute("aria-current", "page");
     await expect(
       page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
     ).toBeVisible();
@@ -2805,6 +2828,29 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "短信推送", exact: true }),
     ).toBeVisible();
     await switchLang(page, "en", "/worker/me");
+  });
+
+  // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
+  // 标记）：/worker/me 的 PageHeader 下有「My credentials」链接。主链路
+  // 跑到这里 #497 已给 worker-1 造了一条一年后到期的 verified
+  // electrician（不在 30 天提醒期），链接旁不该出现「Needs attention」
+  // 标记；提醒期的正反两态在路由测试里用假时钟覆盖（e2e 推不动系统
+  // 时间）。单跑（-g 过滤）时 worker-1 没有 Credential，同样不提醒。
+  test("Worker 设置页：「我的 Credential」链接进 credentials 页，无提醒时不出现标记（#761）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/me");
+
+    const link = page.getByRole("link", { name: "My credentials", exact: true });
+    await expect(link).toHaveAttribute("href", "/worker/credentials");
+    await expect(page.getByText("Needs attention")).toHaveCount(0);
+
+    // 点击进 credentials 页：URL 与页面标题都切过去（标题与链接同名，
+    // 用 heading role 定位区分）。
+    await link.click();
+    await expect(page).toHaveURL(/\/worker\/credentials$/);
+    await expect(
+      page.getByRole("heading", { level: 1, name: "My credentials" }).first(),
+    ).toBeVisible();
   });
 
   // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好

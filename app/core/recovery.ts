@@ -7,7 +7,10 @@
 // - 滞留：Recovery 产生（或最近一次扣回）后满 90 天仍没有扣回时，
 //   把该 Worker 仍为 guaranteed 的 Claim 标为 recoveryEscalated（待
 //   Operator 处理，核销 / 催收在 #162）。90 天按 Worker 计（#333
-//   decided 评论），起点是该科目上最近一条账的时刻。
+//   decided 评论），起点是该科目上最近一条账的时刻。#759 起第二类
+//   滞留对象：另派返修产生的 Recovery 记在返修单上
+//  （recoveryEscalatedAt），Claim 仍是 closed、不新增状态流转
+//  （#460 决定 Q2 = A）。
 // ADR 0004 边界 3：Guarantee 由平台资金赔付，不从 Worker 未结的
 // PAYABLE: 预扣，也不延后支付 Job 价格——扣回只发生在 Payout 时。
 import { balances, type LedgerEntry } from "./ledger";
@@ -52,14 +55,18 @@ export function outstandingRecovery(
 }
 
 /**
- * 90 天滞留规则（#333 验收 3）：注入 createMarketplace 的 dueRules，在
- * advanceToNow 的 exclusive("advance") 锁里执行——规则内部不能再调
- * repo.exclusive，否则死锁。把仍为 guaranteed、且 RECOVERY:<workerId>
- * 有未结欠款的 Claim 标为 recoveryEscalated（待 Operator 处理，#162），
- * 滞留起点是该科目上最近一条账（产生或扣回）的时刻，按 Worker 计。
- * 标记只加状态不改时间戳；标过后 Payout 仍继续扣，扣回也不把状态改
- * 回去。每条 Claim 单独 try/catch：一条失败不拖垮其他 Claim（安全与
- * 部署约定）；日志只写 claim id 与错误类型，不打 description。
+ * 90 天滞留规则（#333 验收 3；#759 起加返修单）：注入 createMarketplace
+ * 的 dueRules，在 advanceToNow 的 exclusive("advance") 锁里执行——规则
+ * 内部不能再调 repo.exclusive，否则死锁。把仍为 guaranteed、且
+ * RECOVERY:<workerId> 有未结欠款的 Claim 标为 recoveryEscalated（待
+ * Operator 处理，#162），滞留起点是该科目上最近一条账（产生或扣回）的
+ * 时刻，按 Worker 计。#759 起同一 Worker 名下另派返修已完成的返修单
+ *（originalWorkerId 取 Claim 的 workerId）写 recoveryEscalatedAt，
+ * Claim 仍是 closed、不新增状态流转（#460 决定 Q2 = A）。两类欠款同一
+ * 科目、按 Worker 汇总：同一 Worker 的 Claim 和返修单在同一次判断里
+ * 一起标。标记只加状态 / 时间戳；标过后 Payout 仍继续扣，扣回也不把
+ * 状态改回去。每条 Claim / 返修单独 try/catch：一条失败不拖垮其他
+ *（安全与部署约定）；日志只写 id 与错误类型，不打 description。
  */
 export function recoveryStaleRule(deps: {
   repo: Repository;
@@ -67,21 +74,33 @@ export function recoveryStaleRule(deps: {
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
     const claims = await deps.store.listByStatuses(["guaranteed"]);
-    const byWorker = new Map<string, typeof claims>();
-    for (const claim of claims) {
-      const list = byWorker.get(claim.workerId);
-      if (list === undefined) {
-        byWorker.set(claim.workerId, [claim]);
-      } else {
-        list.push(claim);
+    const escalatableRepairs = await deps.store.listEscalatableRepairs();
+    // 按 Worker 汇总两类滞留对象（欠款按 Worker 计，不按单）
+    const byWorker = new Map<
+      string,
+      { claims: typeof claims; repairs: typeof escalatableRepairs }
+    >();
+    const groupOf = (workerId: string) => {
+      let group = byWorker.get(workerId);
+      if (group === undefined) {
+        group = { claims: [], repairs: [] };
+        byWorker.set(workerId, group);
       }
+      return group;
+    };
+    for (const claim of claims) {
+      groupOf(claim.workerId).claims.push(claim);
     }
+    for (const escalatable of escalatableRepairs) {
+      groupOf(escalatable.originalWorkerId).repairs.push(escalatable);
+    }
+    // 两类都空才返回：只有返修欠款的 Worker 也要被检查（#759）
     if (byWorker.size === 0) {
       return;
     }
     const entries = await deps.repo.listLedgerEntries();
     const accountBalances = balances(entries);
-    for (const [workerId, workerClaims] of byWorker) {
+    for (const [workerId, group] of byWorker) {
       const account = `RECOVERY:${workerId}`;
       // 负余额才是未结欠款（ledger.ts 科目约定）；扣清的 Worker 不标
       const outstanding = -(accountBalances.get(account) ?? 0);
@@ -98,7 +117,7 @@ export function recoveryStaleRule(deps: {
       if (lastEventAt === undefined || !isRecoveryStale(lastEventAt, now)) {
         continue;
       }
-      for (const claim of workerClaims) {
+      for (const claim of group.claims) {
         try {
           // 前置状态条件（仍是 guaranteed 才改）防并发推进
           await deps.store.transition(claim.id, ["guaranteed"], {
@@ -108,6 +127,18 @@ export function recoveryStaleRule(deps: {
           const errorName = error instanceof Error ? error.name : typeof error;
           console.error(
             `recovery escalation failed for claim ${claim.id}: ${errorName}`,
+          );
+        }
+      }
+      for (const { repair } of group.repairs) {
+        try {
+          // 前置条件（completed 且未标过）由 markRepairRecoveryEscalated
+          // 自带，防并发重复标记
+          await deps.store.markRepairRecoveryEscalated(repair.id, now);
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `recovery escalation failed for repair ${repair.id}: ${errorName}`,
           );
         }
       }

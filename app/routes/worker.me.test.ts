@@ -7,9 +7,13 @@
 // 重新走 loader 能看到刚保存的值（验收标准 1）。字段级恶意输入的逐类
 // 断言在 app/worker/profile-form.test.ts，这里只测路由契约与「不写库」。
 // 夹具与 mock 见 app/test/worker-routes.ts（写法同 worker.jobs.test.ts）。
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
 
 import type { Route } from "./+types/worker.me";
+import { reviewWorkerCredential } from "../core/credential";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import type { Assignment } from "../core/ports";
 import { InMemoryRepository } from "../core/fakes";
@@ -28,12 +32,44 @@ beforeEach(() => {
   resetWorkerRouteState();
 });
 
+/** 假时钟组共用的基准时刻（与 workerRouteState.clock 同一时刻）。 */
+const T0 = new Date("2027-01-10T08:00:00Z");
+const DAY_MS = 24 * 3600_000;
+
+/** 一条 pending 的 Credential 申请（photoRef 起可识别的名字，断言它
+ * 不出现在「我的」页的下发数据里——照片只给 Operator 看）。 */
+async function seedPendingCredential(typeId = "electrician") {
+  return workerRouteState.repo!.createWorkerCredential({
+    id: crypto.randomUUID(),
+    workerId: "worker-1",
+    typeId,
+    licenceNumber: "EW 123456",
+    photoRef: "photo-secret-ref",
+    status: "pending",
+    submittedAt: T0,
+  });
+}
+
+/** createRoutesStub 渲染整页（hydrationData 注入 loaderData），写法同
+ * worker.credentials.test.ts 的 renderPage——Link 需要 router 上下文。 */
+function renderMe(Page: ComponentType, loaderData: unknown): string {
+  const Stub = createRoutesStub([
+    { id: "page", path: "/worker/me", Component: Page },
+  ]);
+  return renderToStaticMarkup(
+    createElement(Stub, {
+      initialEntries: ["/worker/me"],
+      hydrationData: { loaderData: { page: loaderData } },
+    }),
+  );
+}
+
 /** 页面 + 登录（worker.me 与 session.server 在同一轮 registry）。 */
 async function loadMe() {
   vi.resetModules();
   const workerMe = await import("./worker.me");
   const { commitLogin } = await import("../auth/session.server");
-  return { ...workerMe, commitLogin };
+  return { ...workerMe, commitLogin, Page: workerMe.default };
 }
 
 function meLoaderArgs(
@@ -752,5 +788,158 @@ describe("/worker/me action：短信偏好（#651）", () => {
     // 不写库：种子资料原样。
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ radiusKm: 50 });
+  });
+});
+
+describe("/worker/me loader：Credential 提醒标记（#761，假时钟）", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 造一条已核验、expiresAt = T0 + 61 天的记录（先审核再推进系统时间）。 */
+  async function seedVerified(typeId = "electrician") {
+    const pending = await seedPendingCredential(typeId);
+    const result = await reviewWorkerCredential(
+      { repo: workerRouteState.repo!, clock: { now: () => new Date() } },
+      "operator-1",
+      pending.id,
+      { status: "verified", expiresAt: new Date(T0.getTime() + 61 * DAY_MS) },
+    );
+    expect(result.ok).toBe(true);
+    return pending.id;
+  }
+
+  it("没有 Credential：credentialAttention = false，链接照常出现", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      credentialAttention: boolean;
+    };
+
+    expect(data.credentialAttention).toBe(false);
+  });
+
+  it("到期前第 31 天 false；第 30 天 true；且 photoRef 不进下发数据", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedVerified();
+    // 会话 cookie 30 天过期：每次推进后重新签发，别让 302 混进断言。
+
+    // 第 31 天（剩 31 天 > 30 天窗口）：valid，不提醒。
+    vi.setSystemTime(new Date(T0.getTime() + 30 * DAY_MS));
+    let cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    let data = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      credentialAttention: boolean;
+    };
+    expect(data.credentialAttention).toBe(false);
+
+    // 第 30 天（剩 30 天 ≤ 30 天，含当天）：expiringSoon，提醒。
+    vi.setSystemTime(new Date(T0.getTime() + 31 * DAY_MS));
+    cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    data = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      credentialAttention: boolean;
+    };
+    expect(data.credentialAttention).toBe(true);
+
+    // 只下发布尔：photoRef / licenceNumber 是隐私数据，不出现在 loader
+    // 数据的任何层级。
+    expect(JSON.stringify(data)).not.toContain("photo-secret-ref");
+    expect(JSON.stringify(data)).not.toContain("EW 123456");
+  });
+
+  it("续期后旧过期记录不再触发：同类型另有 valid 记录时 false", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 旧记录：T0 审核、61 天后到期（推进 70 天时已过期 9 天）。
+    await seedVerified();
+    vi.setSystemTime(new Date(T0.getTime() + 70 * DAY_MS));
+    // 续期：再申请一条并核验，长有效期。
+    const renewed = await seedPendingCredential();
+    const result = await reviewWorkerCredential(
+      { repo: workerRouteState.repo!, clock: { now: () => new Date() } },
+      "operator-1",
+      renewed.id,
+      { status: "verified", expiresAt: new Date(T0.getTime() + 400 * DAY_MS) },
+    );
+    expect(result.ok).toBe(true);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      credentialAttention: boolean;
+    };
+
+    expect(data.credentialAttention).toBe(false);
+  });
+});
+
+describe("/worker/me 渲染：「我的 Credential」链接与提醒标记（#761）", () => {
+  // loader 用 new Date() 判定提醒：造 10 天后到期的记录也要假时钟固定
+  //「现在」，否则离真实时间的天数不确定。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 拿真实 loader 数据渲染整页（lang 可覆盖成 zh-CN）。 */
+  async function renderWithCredentials(
+    overrides: { lang?: string } = {},
+  ): Promise<string> {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const pending = await seedPendingCredential();
+    const result = await reviewWorkerCredential(
+      { repo: workerRouteState.repo!, clock: { now: () => new Date() } },
+      "operator-1",
+      pending.id,
+      {
+        status: "verified",
+        expiresAt: new Date(T0.getTime() + 10 * DAY_MS),
+      },
+    );
+    expect(result.ok).toBe(true);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = (await loader(meLoaderArgs({ Cookie: cookie }))) as Record<
+      string,
+      unknown
+    >;
+    return renderMe(Page, { ...data, ...overrides });
+  }
+
+  it("PageHeader 下出现指向 /worker/credentials 的链接；处于提醒期时带「需要处理」标记", async () => {
+    const html = await renderWithCredentials();
+
+    // 链接：href 指向 credentials 页，文字走 i18n 字典。
+    expect(html).toContain('href="/worker/credentials"');
+    expect(html).toContain("My credentials");
+    // 标记：可见文字 = worker.me.credentialsAttention，方便断言。
+    expect(html).toContain("Needs attention");
+  });
+
+  it("中文界面：链接与标记都用字典文案（全角标点）", async () => {
+    const html = await renderWithCredentials({ lang: "zh-CN" });
+
+    expect(html).toContain("我的资质");
+    expect(html).toContain("需要处理");
+  });
+
+  it("没有提醒时不出现标记文字（链接仍在）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const data = await loader(meLoaderArgs({ Cookie: cookie }));
+
+    const html = renderMe(Page, data);
+
+    expect(html).toContain("My credentials");
+    expect(html).not.toContain("Needs attention");
   });
 });

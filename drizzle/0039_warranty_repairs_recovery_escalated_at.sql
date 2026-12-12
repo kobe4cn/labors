@@ -1,0 +1,1 @@
+ALTER TABLE "warranty_repairs" ADD COLUMN "recovery_escalated_at" timestamp with time zone;
