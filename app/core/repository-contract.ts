@@ -4167,6 +4167,7 @@ export function repositoryContract(
         // 后写覆盖：同一对改标记，只留一条。
         await repo.setRequesterMark(owner, worker.id, "block");
         expect(await repo.getRequesterMark(owner, worker.id)).toBe("block");
+        expect(await repo.listRequesterMarks(owner)).toHaveLength(1);
 
         await repo.removeRequesterMark(owner, worker.id);
         expect(await repo.getRequesterMark(owner, worker.id)).toBeUndefined();
@@ -4188,16 +4189,22 @@ export function repositoryContract(
         });
 
         expect(await repo.listRequesterMarks(owner)).toEqual([]);
-        await repo.setRequesterMark(owner, worker1.id, "favorite");
-        await repo.setRequesterMark(owner, worker2.id, "block");
+        // 按 workerId 降序写入：插入序和升序必然相反，没排序的实现一定
+        // 变红（两个随机 UUID 若按创建顺序写入，有一半概率碰巧已是升序）。
+        const marks: [string, "favorite" | "block"][] = [
+          [worker1.id, "favorite"],
+          [worker2.id, "block"],
+        ];
+        marks.sort((a, b) => (a[0] < b[0] ? 1 : -1));
+        for (const [workerId, kind] of marks) {
+          await repo.setRequesterMark(owner, workerId, kind);
+        }
         // 另一个 owner 的标记不混进来。
         await repo.setRequesterMark("requester-2", worker1.id, "favorite");
 
-        // 排序后再比较（顺序契约不做保证：fake 是插入序，PG 按 worker_id，
-        // 而 id 是随机 UUID，两条谁先谁后不确定，按 workerId 找回再比）。
-        const listed = (await repo.listRequesterMarks(owner)).sort((a, b) =>
-          a.workerId < b.workerId ? -1 : 1,
-        );
+        // 顺序契约：按 workerId 升序（期望值自己排——id 是随机 UUID，
+        // 两条谁先谁后要按字典序算出来）。
+        const listed = await repo.listRequesterMarks(owner);
         expect(listed).toHaveLength(2);
         expect(listed.map((mark) => mark.workerId)).toEqual(
           [worker1.id, worker2.id].sort(),
