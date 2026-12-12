@@ -10,6 +10,12 @@ function objectPhotos(count: number) {
   }));
 }
 
+describe("MAX_PHOTOS（#138）", () => {
+  it("取值为 10：分诊时人定的上限，且三份字典的 photo.tooMany 文案写死了 10，改这里要同步改文案", () => {
+    expect(MAX_PHOTOS).toBe(10);
+  });
+});
+
 describe("validateCompletionPhotos（#138）", () => {
   it(`恰好 ${MAX_PHOTOS} 张通过，第 ${MAX_PHOTOS + 1} 张被拒`, () => {
     expect(() => validateCompletionPhotos(objectPhotos(MAX_PHOTOS))).not.toThrow();

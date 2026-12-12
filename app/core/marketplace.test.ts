@@ -5081,6 +5081,49 @@ describe("reject：Requester 打回完工（#102）", () => {
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
+  it(`被打回后 Rework 重交超过 ${MAX_PHOTOS} 张同样被拒：仍是 rejected、不上传（#138）`, async () => {
+    const { marketplace, photos, assignment } = await submittedAssignment();
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo"],
+    });
+    const putsAfterReject = photos.puts.length;
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: Array.from(
+          { length: MAX_PHOTOS + 1 },
+          (_, index) => `rework-photo-${index}`,
+        ),
+        note: { text: "Cleaned again.", lang: "en" },
+      }),
+    ).rejects.toThrow(/photos/);
+
+    expect(photos.puts).toHaveLength(putsAfterReject);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "rejected",
+    );
+  });
+
+  it("照片少于 minPhotos 且夹着非法元素：先报 photos 载荷错误，不是 tooFewPhotos（#138 校验顺序）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    // 默认 minPhotos 为 2：只交 1 个且是非法元素。上限 / 载荷校验必须排在
+    // minPhotos 之前，否则这里会被当成「张数不够」的业务拒绝。
+    const rejected = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [123],
+        note: { text: "Fridge moved.", lang: "en" },
+      } as unknown as Parameters<Marketplace["submitCompletionEvidence"]>[2])
+      .catch((error: unknown) => error);
+
+    expect(isEvidenceRejectedError(rejected)).toBe(false);
+    expect(String((rejected as Error).message)).toMatch(/photos/);
+  });
+
   it(`打回照片超过 ${MAX_PHOTOS} 张被拒：状态不变、一张照片都不上传（#138）`, async () => {
     const { marketplace, photos, assignment } = await submittedAssignment();
 
