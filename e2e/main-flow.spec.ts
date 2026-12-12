@@ -2924,8 +2924,11 @@ test.describe.serial("主链路", () => {
   // electrician（不在 30 天提醒期），链接旁不该出现「Needs attention」
   // 标记；提醒期的正反两态在路由测试里用假时钟覆盖（e2e 推不动系统
   // 时间）。单跑（-g 过滤）时 worker-1 没有 Credential，同样不提醒。
-  test("Worker 设置页：「我的 Credential」链接进 credentials 页，无提醒时不出现标记（#761）", async () => {
+  test("Worker 设置页：「我的 Credential」链接进 credentials 页，无提醒时不出现标记（#761 #762）", async () => {
     const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过，不登录会 302 到
+    // /login（#651 同款）；主链路完整跑时再登一次无害。
+    await login(page, WORKER_PHONE, "/worker/me");
     await page.goto("/worker/me");
 
     const link = page.getByRole("link", { name: "My credentials", exact: true });
@@ -2939,6 +2942,18 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: "My credentials" }).first(),
     ).toBeVisible();
+
+    // #762：credentials 页的外壳顶栏也切成本页标题（不再沿用「我的
+    // 设置」），底栏仍高亮「我的」、「抢单」不高亮；header h1 限定在
+    // 顶栏，与页面自己的 PageHeader 区分开。
+    await expect(page.locator("header h1")).toHaveText("My credentials");
+    const nav = page.locator("nav[aria-label]");
+    await expect(
+      nav.getByRole("link", { name: "Me", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Jobs", exact: true }),
+    ).not.toHaveAttribute("aria-current", "page");
   });
 
   // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好
