@@ -84,21 +84,28 @@ describe("withInstantPayment：发布后立即确认支付（#693）", () => {
     const { repo, inner, marketplace } = await setup();
     // 模拟下一张票的语义：publishJob 只落 pendingPayment Job 与付款
     // 记录，等 webhook（这里是包装里的 confirmJobPayment）结算。
-    inner.publishJob = async (input) =>
-      repo.saveJobAwaitingPayment(awaitingPaymentJob(input), {
+    // 桩被调用的次数：证明包装在调用时才取 inner.publishJob（包装时就
+    // 解构的话会调到原来的真实 publishJob，计数为 0）。fee 用 777 与真实
+    // 费率算出的 530 区分开（#838 验收）。
+    let stubCalls = 0;
+    inner.publishJob = async (input) => {
+      stubCalls += 1;
+      return repo.saveJobAwaitingPayment(awaitingPaymentJob(input), {
         price: input.price,
-        fee: 530,
+        fee: 777,
       });
+    };
 
     const job = await marketplace.publishJob(publishInput());
 
+    expect(stubCalls).toBe(1);
     expect(job.status).toBe("open");
     const entries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.jobId === job.id,
     );
     expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
       [`SECURED:${job.id}`, 10_000],
-      ["FEE", 530],
+      ["FEE", 777],
     ]);
   });
 
