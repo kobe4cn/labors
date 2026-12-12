@@ -5,7 +5,9 @@ import { missingCredentials } from "../credential-requirement";
 import { validateCompletionNote } from "../completion-note";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
-import type { Cents } from "../money";
+import { netForJob } from "../job-refund";
+import type { NewLedgerEntry } from "../ledger";
+import { assertCents, type Cents } from "../money";
 import type {
   Assignment,
   LocalizedText,
@@ -195,6 +197,23 @@ export interface AssignmentCommands {
    * 按 jobId 取的方法，不为此加。
    */
   getAssignmentForJob(jobId: string): Promise<Assignment | undefined>;
+  /**
+   * Worker Abandonment（GLOSSARY「Abandonment」，#631 的 Core 命令）：
+   * 该 Assignment 的 Worker 放弃履约。Time Window 开始前放弃：
+   * Assignment 转 withdrawn 并写 abandonedAt、Job 回 open（重新开放
+   * 的 Job 从公开阶段开始，不重走 Favorite 专属期——#19 的决定，别的
+   * Worker 可再 Grab，靠部分唯一索引兜底）、不记账。Time Window
+   * 开始后放弃（含恰好开始那一刻，>= 的口径同 abandonmentSeverity 与
+   * 过期规则）：Job 转 expired、SECURED 净额全额退给 Requester（金额
+   * 按账本净额算、不按 job.price；Service Fee 不退——Grab 后一律
+   * 不退，ADR 0004；净额为 0 时不生成分录）。待批准的 Variation
+   * 不挡放弃：Assignment 已 withdrawn，这笔 Variation 自然失效
+   *（#632 同款决定）。Assignment 不存在、别的 Worker、状态不是
+   * grabbed / checkedIn、已放弃过（abandonedAt 有值）抛普通 Error，
+   * 不产生任何写入。扣 Reliability 在 #633、命令层接入在 #774、
+   * 通知不在本票范围（接入前生产代码走不到这里）。
+   */
+  abandon(workerId: string, assignmentId: string): Promise<Assignment>;
 }
 
 export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCommands {
@@ -301,6 +320,65 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       );
       if (next === undefined) {
         throw new Error(`assignment ${assignmentId} is no longer grabbed`);
+      }
+      return next;
+    },
+
+    async abandon(workerId, assignmentId) {
+      const current = await repo.getAssignment(assignmentId);
+      if (current === undefined) {
+        throw new Error(`assignment ${assignmentId} not found`);
+      }
+      if (
+        current.workerId !== workerId ||
+        (current.status !== "grabbed" && current.status !== "checkedIn") ||
+        current.abandonedAt !== undefined
+      ) {
+        throw new Error(
+          `assignment ${assignmentId} in status ${current.status} cannot be abandoned by worker ${workerId}`,
+        );
+      }
+      const job = await repo.getJob(current.jobId);
+      if (job === undefined) {
+        throw new Error(`job ${current.jobId} not found`);
+      }
+      // 恰好在 start 那一刻放弃算开始后（>=，口径同 abandonmentSeverity
+      // 与 #391 的过期规则）；abandonedAt 与比较用同一个 now。
+      const now = clock.now();
+      const beforeStart = now.getTime() < job.timeWindow.start.getTime();
+      // 开始后：SECURED 净额全额退给 Requester（#24 前只记账）。别用
+      // refundEntriesForJob——它会连 Service Fee 一起退，Grab 后 Service
+      // Fee 一律不退（ADR 0004）；金额从账本净额算、不按 job.price 重算
+      //（同 cancelJob），净额为 0（没托管过）不生成。开始前不记账。
+      const entries: NewLedgerEntry[] = [];
+      if (!beforeStart) {
+        const { securedNet } = netForJob(
+          job.id,
+          await repo.listLedgerEntries(),
+        );
+        if (securedNet > 0) {
+          entries.push({
+            at: now,
+            from: `SECURED:${job.id}`,
+            to: `REQUESTER:${current.requesterId}`,
+            amount: assertCents(securedNet),
+            jobId: job.id,
+            memo: "Refund Secured Amount (Abandonment)",
+          });
+        }
+      }
+      // Assignment 条件更新（checkedIn 时可能带待批准 Variation，必须用
+      // preconditionOf，不要手写 expected）+ Job 离开 grabbed + 记账在
+      // 同一个事务（#629 的方法）：与完工提交、Variation 批准 / 拒绝
+      // 并发时只有一方成功。开始前 Job 回 open、开始后转 expired。
+      const next = await repo.transitionAssignmentAndJobWithEntries(
+        { ...current, status: "withdrawn", abandonedAt: now },
+        preconditionOf(current.status, current),
+        beforeStart ? "open" : "expired",
+        entries,
+      );
+      if (next === undefined) {
+        throw new Error(`assignment ${assignmentId} is no longer abandonable`);
       }
       return next;
     },
