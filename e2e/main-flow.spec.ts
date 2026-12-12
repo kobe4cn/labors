@@ -1052,7 +1052,8 @@ test.describe.serial("主链路", () => {
   // 运营后台编辑 Category 参数（#180，票面 Browser check）：普通运营
   // operator-2 打开 Category 列表 → 进 Plumbing 编辑页 → 改 Call-out Fee
   // 保存 → 列表显示新值；再提交负数 → 留在编辑页、字段下报错、值回填、
-  // 不写库。
+  // 不写库。#719 起同一步骤覆盖接单所需 Credential：预选 Licensed
+  // Plumber → 清成 Not required → 改回来，重进编辑页各断言选中值。
   //
   // 数据隔离：本步会把 Plumbing 的 Call-out Fee 改成 NZ$90.00，而 Plumbing
   // 是主链路其他步骤（发布 Job 等）可能依赖的预置 Category；复用库模式
@@ -1103,6 +1104,30 @@ test.describe.serial("主链路", () => {
       await expect(
         plumbingRow.getByRole("cell", { name: "NZ$90.00", exact: true }),
       ).toBeVisible();
+
+      // #719（票面 Browser check）：接单所需 Credential 下拉。进编辑页：
+      // 预选预置的 Licensed Plumber（plumbing → plumber）。
+      await plumbingRow.getByRole("link", { name: "Edit" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      const requiredCredential = page.getByLabel("Required credential");
+      await expect(requiredCredential).toHaveValue("plumber");
+
+      // 改成 Not required 保存：跳回列表；再进编辑页选中 Not required。
+      await requiredCredential.selectOption("");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await plumbingRow.getByRole("link", { name: "Edit" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(requiredCredential).toHaveValue("");
+
+      // 改回 Licensed Plumber 保存：再进编辑页选中 plumber（finally 的
+      // saveCategory(plumbing) 也会恢复这个预置值）。
+      await requiredCredential.selectOption("plumber");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await plumbingRow.getByRole("link", { name: "Edit" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories\/plumbing$/);
+      await expect(requiredCredential).toHaveValue("plumber");
     } finally {
       await repo.saveCategory(plumbing);
     }
