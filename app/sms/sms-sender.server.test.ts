@@ -6,6 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { maskPhone } from "~/auth/otp";
+import { emptyAndLong } from "~/test/malicious-inputs";
 import { AwsSmsSender } from "./aws-sms-sender";
 import { ConsoleSmsSender } from "./console-sms-sender";
 import { closeServerSmsSender, getServerSmsSender } from "./sms-sender.server";
@@ -101,6 +102,50 @@ describe("getServerSmsSender", () => {
 
     await closeServerSmsSender();
     expect(getServerSmsSender()).not.toBe(first);
+  });
+
+  // 只有空白（空格、TAB 等）按没配处理：emptyAndLong 里 trim 后为空
+  // 的用例（超长串对 env 是合法值，不在「按没配」之列）。
+  const blankValues = emptyAndLong.filter((c) => c.value.trim() === "");
+
+  it.each(blankValues)(
+    "生产环境 AWS_SMS_ORIGINATION_IDENTITY 为「$label」时按没配处理：报缺它，不含已配变量的值",
+    async ({ value }) => {
+      stubEmptySmsEnv();
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+      vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "AKID-value-xyzzy");
+      vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "SECRET-value-xyzzy");
+      vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", value);
+
+      let caught: unknown;
+      try {
+        getServerSmsSender();
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const message = (caught as Error).message;
+      expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
+      expect(message).toContain("缺");
+      // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
+      expect(message).not.toContain("AKID-value-xyzzy");
+      expect(message).not.toContain("SECRET-value-xyzzy");
+      expect(message).not.toContain("ap-southeast-2");
+    },
+  );
+
+  it("4 个值都带前后空白时用 trim 后的值构造，仍返回 AwsSmsSender", () => {
+    stubEmptySmsEnv();
+    vi.stubEnv("AWS_SMS_REGION", "  ap-southeast-2\t");
+    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", " test-key ");
+    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "\ttest-secret ");
+    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", " pool-076d ");
+
+    const sender = getServerSmsSender();
+
+    expect(sender).toBeInstanceOf(AwsSmsSender);
   });
 });
 
