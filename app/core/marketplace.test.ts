@@ -37,6 +37,7 @@ import { planPayout } from "./payout-summary";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
+import { MAX_PHOTOS } from "./photo-limits";
 import { DEFAULT_TIER_RULES } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
 import type {
@@ -2981,6 +2982,79 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
 
+  it(`完工照片超过 ${MAX_PHOTOS} 张被拒：不上传照片、不推进状态（#138）`, async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    const tooMany = Array.from(
+      { length: MAX_PHOTOS + 1 },
+      (_, index) => `after-photo-${index}`,
+    );
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: tooMany,
+        note: { text: "Fridge moved.", lang: "en" },
+      }),
+    ).rejects.toThrow(/photos/);
+
+    // 超限的张数一张都不上传（仍只有 Check-in 的 Before Photo）
+    expect(photos.puts).toHaveLength(1);
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("checkedIn");
+    expect(after?.evidence).toBeUndefined();
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("完工 photos 夹着非照片载荷被拒：任何上传发生之前整单拒绝（#138）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    // 夹着的非法元素若在上传循环里才暴露，前几张已经上传、留下孤儿照片
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: ["after-photo-bytes-1", 123, "after-photo-bytes-2"],
+        note: { text: "Fridge moved.", lang: "en" },
+      } as unknown as Parameters<Marketplace["submitCompletionEvidence"]>[2]),
+    ).rejects.toThrow(/photos/);
+
+    expect(photos.puts).toHaveLength(1); // 只有 Check-in 的 Before Photo
+    const after = await marketplace.getAssignment(assignment.id);
+    expect(after?.status).toBe("checkedIn");
+    expect(after?.evidence).toBeUndefined();
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it(`恰好 ${MAX_PHOTOS} 张对象形式照片能提交成功（#138）`, async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    // worker 路由的实际形状：{ data, contentType }（capturedAt 不传，
+    // 拍摄时间窗口只对提供的值核对）
+    const next = await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: Array.from({ length: MAX_PHOTOS }, (_, index) => ({
+        data: new Uint8Array([index + 1]),
+        contentType: "image/jpeg",
+      })),
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    expect(next.status).toBe("evidenceSubmitted");
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.evidence?.photoRefs,
+    ).toHaveLength(MAX_PHOTOS);
+    // Check-in 1 张 + 完工 MAX_PHOTOS 张
+    expect(photos.puts).toHaveLength(MAX_PHOTOS + 1);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
   it("Check-in 交 0 张 Before Photo 被拒：抛 tooFewPhotos、不上传、不推进状态（#408）", async () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
@@ -5003,6 +5077,70 @@ describe("reject：Requester 打回完工（#102）", () => {
     expect(stored?.status).toBe("evidenceSubmitted");
     expect(stored?.rejections).toEqual([]);
     // 校验失败的照片一张都不上传（仍只有 before/after 共 3 张）
+    expect(photos.puts).toHaveLength(3);
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it(`被打回后 Rework 重交超过 ${MAX_PHOTOS} 张同样被拒：仍是 rejected、不上传（#138）`, async () => {
+    const { marketplace, photos, assignment } = await submittedAssignment();
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: ["rejection-photo"],
+    });
+    const putsAfterReject = photos.puts.length;
+
+    await expect(
+      marketplace.submitCompletionEvidence("w1", assignment.id, {
+        photos: Array.from(
+          { length: MAX_PHOTOS + 1 },
+          (_, index) => `rework-photo-${index}`,
+        ),
+        note: { text: "Cleaned again.", lang: "en" },
+      }),
+    ).rejects.toThrow(/photos/);
+
+    expect(photos.puts).toHaveLength(putsAfterReject);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "rejected",
+    );
+  });
+
+  it("照片少于 minPhotos 且夹着非法元素：先报 photos 载荷错误，不是 tooFewPhotos（#138 校验顺序）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+
+    // 默认 minPhotos 为 2：只交 1 个且是非法元素。上限 / 载荷校验必须排在
+    // minPhotos 之前，否则这里会被当成「张数不够」的业务拒绝。
+    const rejected = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [123],
+        note: { text: "Fridge moved.", lang: "en" },
+      } as unknown as Parameters<Marketplace["submitCompletionEvidence"]>[2])
+      .catch((error: unknown) => error);
+
+    expect(isEvidenceRejectedError(rejected)).toBe(false);
+    expect(String((rejected as Error).message)).toMatch(/photos/);
+  });
+
+  it(`打回照片超过 ${MAX_PHOTOS} 张被拒：状态不变、一张照片都不上传（#138）`, async () => {
+    const { marketplace, photos, assignment } = await submittedAssignment();
+
+    await expect(
+      marketplace.reject("r1", assignment.id, {
+        reason: { text: "Not clean.", lang: "en" },
+        photos: Array.from(
+          { length: MAX_PHOTOS + 1 },
+          (_, index) => `rejection-photo-${index}`,
+        ),
+      }),
+    ).rejects.toThrow(/photos/);
+
+    const stored = await marketplace.getAssignment(assignment.id);
+    expect(stored?.status).toBe("evidenceSubmitted");
+    expect(stored?.rejections).toEqual([]);
+    // 超限的张数一张都不上传（submittedAssignment 的 before/after 共 3 张）
     expect(photos.puts).toHaveLength(3);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
