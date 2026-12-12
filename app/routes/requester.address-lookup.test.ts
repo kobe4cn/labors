@@ -480,6 +480,53 @@ describe("/requester/address-lookup action：q 的长度边界（trim 后）", (
   });
 });
 
+// #949 验收补测：单独锁住票面的三条 q 规则。恶意输入集里带 / 或 // 的串
+// 总会先被别的检查（白名单外字符、长度）挡下，删掉其中任何一条规则测试
+// 仍然全绿，所以这里用只违反一条规则、其余都合法的串逐条测。
+describe("/requester/address-lookup action：q 的单条规则（#949 验收补测）", () => {
+  async function loggedInSuggest() {
+    const { route, cookie } = await loginRequester();
+    return async (q: string): Promise<ActionResult & { calls: number }> => {
+      const result = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q }), { Cookie: cookie }),
+      )) as unknown as ActionResult;
+      return { ...result, calls: state.lookup!.suggestQueries.length };
+    };
+  }
+
+  it.each([
+    ["开头是 /", "/evil.com"],
+    ["trim 后开头是 /", " /evil.com"],
+    ["开头是 //", "//evil.com"],
+    ["中间含 //", "Queen//St"],
+  ])("%s（%j）：空候选，不调上游", async (_name, q) => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest(q);
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  // 白名单查 trim 之前的原串：首尾的 TAB、LF、BOM 会被 trim 去掉，
+  // 改成查 trim 之后的串这几条会变红。
+  it.each([
+    ["首部 TAB", "\tQueen St"],
+    ["尾部 LF", "Queen St\n"],
+    ["首部 BOM", "\uFEFFQueen St"],
+  ])("%s：空候选，不调上游", async (_name, q) => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest(q);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  it("白名单内的 ’ 与 &：放行，调用上游", async () => {
+    const suggest = await loggedInSuggest();
+    expect((await suggest("O’Brien St")).calls).toBe(1);
+    expect((await suggest("Smith & Sons Rd")).calls).toBe(2);
+  });
+});
+
 describe("/requester/address-lookup action：恶意输入（app/test/malicious-inputs）", () => {
   // 各类别的串都过不了白名单 / 长度 / 形状检查：结果是空候选或
   // unmatched（与打错字行为一致，不泄露校验细节），并且不打上游。
@@ -593,7 +640,7 @@ describe("parseLookupId × 恶意输入用例集", () => {
 
 describe("地址片段不写进 console（#441 决定 3 同款）", () => {
   function spyConsole() {
-    return (["log", "error", "warn", "info"] as const).map((method) =>
+    return (["log", "error", "warn", "info", "debug"] as const).map((method) =>
       vi.spyOn(console, method).mockImplementation(() => {}),
     );
   }

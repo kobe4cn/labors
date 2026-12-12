@@ -44,6 +44,8 @@ export function parseLookupQuery(v: unknown): string | undefined {
   if (!QUERY_WHITELIST.test(v)) return undefined;
   if (v.startsWith("/") || v.includes("//")) return undefined;
   const query = v.trim();
+  // 原串开头是空白时，trim 后才露出开头的 /（如 " /evil.com"）：再查一次。
+  if (query.startsWith("/")) return undefined;
   return query.length >= 3 && query.length <= 100 ? query : undefined;
 }
 
