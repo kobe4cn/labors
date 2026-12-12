@@ -1,22 +1,48 @@
-// expectedPublicAt 的纯函数单测（#396 验收标准 1）：开放阶段（Favorite
-// 专属期、Priority Window，#15）实现前，预计公开时间就是发布时刻本身。
+// expectedPublicAt 的纯函数单测（#396 → #736）：发布页的预计公开时间是
+// 开放阶段（Favorite 专属期 + Priority Window）结束时刻的上限估计——发布
+// 页不知道 Requester 有没有 Favorite / Priority 候选，按两段都有候选算。
 import { describe, expect, it } from "vitest";
 
 import { expectedPublicAt } from "./expected-public-at";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
+
+const MINUTE = 60_000;
+const PUBLISHED = new Date("2027-01-10T08:00:00.000Z");
 
 describe("expectedPublicAt", () => {
-  it("返回值与入参 getTime() 相等（「发布后立即公开」）", () => {
-    const publishedAt = new Date("2026-12-11T09:00:00.000Z");
+  it("间隔充裕：等于发布时刻加两段配置时长（30 + 10 = 40 分钟）", () => {
+    const start = new Date("2027-01-10T12:00:00.000Z");
 
-    expect(expectedPublicAt(publishedAt).getTime()).toBe(
-      publishedAt.getTime(),
-    );
+    expect(
+      expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG).getTime(),
+    ).toBe(PUBLISHED.getTime() + 40 * MINUTE);
   });
 
-  it("毫秒精度不丢失：不同入参得到不同时刻", () => {
-    const a = new Date(1765432109876);
-    const b = new Date(1765432109877);
+  it("距 Time Window 开始不足 1 小时：等于发布时刻（发布后立即公开）", () => {
+    const start = new Date("2027-01-10T08:30:00.000Z");
 
-    expect(expectedPublicAt(a).getTime()).not.toBe(expectedPublicAt(b).getTime());
+    expect(
+      expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG).getTime(),
+    ).toBe(PUBLISHED.getTime());
+  });
+
+  it("间隔只够压缩：按上限估计缩到 A = T − 1h（4 分钟）", () => {
+    // T = 1 小时 4 分钟：30 / 10 同比例缩成 3 / 1，公开时刻 = +4 分钟。
+    const start = new Date("2027-01-10T09:04:00.000Z");
+
+    expect(
+      expectedPublicAt(PUBLISHED, start, DEFAULT_OPEN_PHASE_CONFIG).getTime(),
+    ).toBe(PUBLISHED.getTime() + 4 * MINUTE);
+  });
+
+  it("不修改入参 Date 对象（渲染层复用同一发布时刻）", () => {
+    const publishedAt = new Date(1765432109876);
+    const start = new Date(publishedAt.getTime() + 6 * 60 * MINUTE);
+    const before = publishedAt.getTime();
+
+    expectedPublicAt(publishedAt, start, DEFAULT_OPEN_PHASE_CONFIG);
+
+    expect(publishedAt.getTime()).toBe(before);
+    expect(start.getTime()).toBe(before + 6 * 60 * MINUTE);
   });
 });

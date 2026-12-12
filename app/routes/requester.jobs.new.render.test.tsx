@@ -8,16 +8,23 @@ import { describe, expect, it } from "vitest";
 
 import RequesterNewJobPage from "./requester.jobs.new";
 import type { Lang } from "../i18n";
+import { formatDateTime } from "../i18n/datetime";
 
 // 与 requester.jobs.new.tsx loader 下发的结构一致（#305 起含 categories：
 // id / 界面语言名称 / Service Fee 费率；#395 起含 Price Guide——delivery
 // 配了 50–100，plumbing 故意不配，覆盖「没配就不显示」；#500 起含
 // credentialTypes：id / 界面语言名称，预置五个里的四个——gasfitter 故意
-// 不放，覆盖「停用不下发」）。
+// 不放，覆盖「停用不下发」；#736 起含 openPhaseConfig 与 now——预计公开
+// 时间按两者算，渲染时不再取当刻。now 取 2027-01-13T21:00Z（NZDT 之外
+// 的 1 月是 NZST +12，即 NZ 2027-01-14 09:00），默认 Time Window
+// 2027-01-15 09:00 NZ = 2027-01-14T21:00Z，间隔 24 小时不压缩：30 + 10
+// 分钟全额，公开时刻 = now + 40 分钟 = 2027-01-13T21:40Z（NZ 09:40）。
 const LOADER_DATA = {
   lang: "en" as Lang,
   paymentsAvailable: true,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
+  openPhaseConfig: { favoriteMinutes: 30, priorityMinutes: 10 },
+  now: "2027-01-13T21:00:00.000Z",
   categories: [
     {
       id: "delivery",
@@ -43,6 +50,8 @@ function renderNewJob(
   paymentsAvailable: boolean,
   lang: Lang = "en",
   actionData?: unknown,
+  // 覆盖 LOADER_DATA 的个别键（#736：Time Window 很近的用例改 defaults）。
+  loaderOverrides?: Record<string, unknown>,
 ): string {
   const Stub = createRoutesStub([
     {
@@ -56,7 +65,12 @@ function renderNewJob(
       initialEntries={["/requester/jobs/new"]}
       hydrationData={{
         loaderData: {
-          "routes/requester.jobs.new": { ...LOADER_DATA, lang, paymentsAvailable },
+          "routes/requester.jobs.new": {
+            ...LOADER_DATA,
+            lang,
+            paymentsAvailable,
+            ...loaderOverrides,
+          },
         },
         actionData:
           actionData === undefined
@@ -418,8 +432,9 @@ describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
   });
 });
 
-// #396：表单与确认步骤都显示预计公开时间（开放阶段 #15 未实现，恒为
-// 「发布后立即公开」）；72 小时自动 Acceptance 告知只在确认步骤出现，
+// #396（#736 起按开放阶段算）：表单与确认步骤都显示预计公开时间，取
+// loader 下发的 now + 30 / 10 分钟（间隔充裕不压缩）= 2027-01-13T21:40Z，
+// 即 NZ 2027-01-14 09:40；72 小时自动 Acceptance 告知只在确认步骤出现，
 // 且在 paymentsAvailable 两分支之外——两支都显示。小时数由
 // ACCEPTANCE_WINDOW_MS 换算，渲染结果即 72。
 describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知（#396）", () => {
@@ -428,8 +443,6 @@ describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知�
       label: "en",
       lang: "en" as Lang,
       publicAtLabel: "Expected to go public",
-      // 撇号在 renderToStaticMarkup 里被转义成 &#x27;，断言取不带撇号的
-      // 前半句（浏览器验收看完整文案）。
       immediate: "As soon as it",
     },
     {
@@ -438,11 +451,15 @@ describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知�
       publicAtLabel: "预计公开时间",
       immediate: "发布后立即公开",
     },
-  ])("$label：表单右栏汇总卡下显示「立即公开」一行，无 72 小时告知", ({ lang, publicAtLabel, immediate }) => {
+  ])("$label：表单右栏显示具体公开时刻（now + 40 分钟），无 72 小时告知", ({ lang, publicAtLabel, immediate }) => {
     const html = renderNewJob(true, lang);
 
     expect(html).toContain(publicAtLabel);
-    expect(html).toContain(immediate);
+    expect(html).toContain(
+      formatDateTime(new Date("2027-01-13T21:40:00.000Z"), lang),
+    );
+    // 默认 Time Window（明天 09:00）距 now 充裕：不是「立即」分支。
+    expect(html).not.toContain(immediate);
     // 72 小时告知只在确认步骤（付款确认前）出现，表单视图不显示。
     expect(html).not.toContain("72 hours");
     expect(html).not.toContain("72 小时");
@@ -451,22 +468,53 @@ describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知�
   it.each([
     { label: "支付可用（dev）", paymentsAvailable: true },
     { label: "支付不可用（生产配置）", paymentsAvailable: false },
-  ])("确认步骤（$label）：显示立即公开与 72 小时自动验收告知", ({ paymentsAvailable }) => {
+  ])("确认步骤（$label）：显示同一公开时刻与 72 小时自动验收告知", ({ paymentsAvailable }) => {
     const html = renderNewJob(paymentsAvailable, "en", { review });
 
     expect(html).toContain("Expected to go public");
-    expect(html).toContain("As soon as it");
+    expect(html).toContain(
+      formatDateTime(new Date("2027-01-13T21:40:00.000Z"), "en"),
+    );
+    expect(html).not.toContain("As soon as it");
     expect(html).toContain("72 hours");
     expect(html).toContain("automatically accepted");
   });
 
-  it("zh-CN 确认步骤：「预计公开时间：发布后立即公开」与「72 小时内未处理将自动验收」", () => {
+  it("zh-CN 确认步骤：同一公开时刻（与表单右栏一致）与「72 小时内未处理将自动验收」", () => {
     const html = renderNewJob(true, "zh-CN", { review });
 
     expect(html).toContain("预计公开时间");
-    expect(html).toContain("发布后立即公开");
+    expect(html).toContain(
+      formatDateTime(new Date("2027-01-13T21:40:00.000Z"), "zh-CN"),
+    );
+    expect(html).not.toContain("发布后立即公开");
     expect(html).toContain("72 小时");
     expect(html).toContain("小时内未处理将自动验收");
+  });
+
+  // #736 验收标准 3：Time Window 距发布不足 1 小时（T = 30 分钟）时两段
+  // 都压缩为 0，回到「立即」分支。defaults 改成 now 之后 30 分钟
+  // （2027-01-14 09:30 NZ = 2027-01-13T21:30Z）。
+  it.each([
+    {
+      label: "en",
+      lang: "en" as Lang,
+      immediate: "As soon as it",
+    },
+    {
+      label: "zh-CN",
+      lang: "zh-CN" as Lang,
+      immediate: "发布后立即公开",
+    },
+  ])("$label：Time Window 很近（不足 1 小时）时显示「立即公开」", ({ lang, immediate }) => {
+    const html = renderNewJob(true, lang, undefined, {
+      defaults: { date: "2027-01-14", start: "09:30", end: "11:00" },
+    });
+
+    expect(html).toContain(immediate);
+    expect(html).not.toContain(
+      formatDateTime(new Date("2027-01-13T21:40:00.000Z"), lang),
+    );
   });
 });
 
