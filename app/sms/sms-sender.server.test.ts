@@ -3,12 +3,21 @@
 // 只配一部分直接报错且只报缺的变量名。stubEnv 写法同
 // app/photos/photo-store.server.test.ts，生产模拟同
 // app/auth/otp.server.test.ts。
+import {
+  PinpointSMSVoiceV2Client,
+  type SendTextMessageCommand,
+} from "@aws-sdk/client-pinpoint-sms-voice-v2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { maskPhone } from "~/auth/otp";
+import { emptyAndLong } from "~/test/malicious-inputs";
 import { AwsSmsSender } from "./aws-sms-sender";
 import { ConsoleSmsSender } from "./console-sms-sender";
-import { closeServerSmsSender, getServerSmsSender } from "./sms-sender.server";
+import {
+  SMS_ENV_VARS,
+  closeServerSmsSender,
+  getServerSmsSender,
+} from "./sms-sender.server";
 
 // 4 个变量都要 stub 成非 undefined：留 undefined 的话 getServerSmsSender
 // 会从宿主机 .env 读进值（设成 ""，空字符串按「没配」处理）。
@@ -54,7 +63,9 @@ describe("getServerSmsSender", () => {
     expect(caught).toBeInstanceOf(Error);
     const message = (caught as Error).message;
     expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
-    expect(message).toContain("缺");
+    // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
+    // 单查变量名查不出 missing 判断错）。
+    expect(message).toContain("缺：AWS_SMS_ORIGINATION_IDENTITY。");
     // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
     expect(message).not.toContain("AKID-value-xyzzy");
     expect(message).not.toContain("SECRET-value-xyzzy");
@@ -101,6 +112,106 @@ describe("getServerSmsSender", () => {
 
     await closeServerSmsSender();
     expect(getServerSmsSender()).not.toBe(first);
+  });
+
+  // 只有空白（空格、TAB 等）按没配处理：emptyAndLong 里 trim 后为空
+  // 的用例（超长串对 env 是合法值，不在「按没配」之列）。
+  const blankValues = emptyAndLong.filter((c) => c.value.trim() === "");
+
+  it.each(blankValues)(
+    "生产环境 AWS_SMS_ORIGINATION_IDENTITY 为「$label」时按没配处理：报缺它，不含已配变量的值",
+    async ({ value }) => {
+      stubEmptySmsEnv();
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+      vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "AKID-value-xyzzy");
+      vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "SECRET-value-xyzzy");
+      vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", value);
+
+      let caught: unknown;
+      try {
+        getServerSmsSender();
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const message = (caught as Error).message;
+      expect(message).toContain("AWS_SMS_ORIGINATION_IDENTITY");
+      // 「缺：」后面的列表只能是这一个变量（文案末尾会列出全部 4 个变量名，
+      // 单查变量名查不出 missing 判断错）。
+      expect(message).toContain("缺：AWS_SMS_ORIGINATION_IDENTITY。");
+      // 已配变量的值一个都不能出现（凭据不进日志、不进错误信息）。
+      expect(message).not.toContain("AKID-value-xyzzy");
+      expect(message).not.toContain("SECRET-value-xyzzy");
+      expect(message).not.toContain("ap-southeast-2");
+    },
+  );
+
+  it("生产环境 4 个 AWS_SMS_* 都只有空白时按全不配处理：抛错，信息列出 4 个变量名和「生产」", () => {
+    vi.stubEnv("NODE_ENV", "production");
+    for (const name of SMS_ENV_VARS) {
+      vi.stubEnv(name, " \t ");
+    }
+
+    let caught: unknown;
+    try {
+      getServerSmsSender();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    for (const name of SMS_ENV_VARS) {
+      expect(message).toContain(name);
+    }
+    expect(message).toContain("生产");
+  });
+
+  it("4 个值都带前后空白时用 trim 后的值构造，仍返回 AwsSmsSender", async () => {
+    stubEmptySmsEnv();
+    vi.stubEnv("AWS_SMS_REGION", "  ap-southeast-2\t");
+    vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", " test-key ");
+    vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "\ttest-secret ");
+    vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", " pool-076d ");
+    // 截获 send、不发真实请求：从命令和客户端配置读回构造时用的值。
+    const seen: {
+      originationIdentity?: string;
+      region?: string;
+      accessKeyId?: string;
+      secretAccessKey?: string;
+    } = {};
+    const send = vi
+      .spyOn(PinpointSMSVoiceV2Client.prototype, "send")
+      .mockImplementation(async function (
+        this: PinpointSMSVoiceV2Client,
+        command: unknown,
+      ) {
+        const input = (command as SendTextMessageCommand).input;
+        seen.originationIdentity = input.OriginationIdentity;
+        seen.region = await this.config.region();
+        const credentials = await this.config.credentials();
+        seen.accessKeyId = credentials.accessKeyId;
+        seen.secretAccessKey = credentials.secretAccessKey;
+        return {};
+      } as never);
+
+    try {
+      const sender = getServerSmsSender();
+      expect(sender).toBeInstanceOf(AwsSmsSender);
+      await sender.sendSms("+64210000002", "x");
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      send.mockRestore();
+    }
+
+    expect(seen).toEqual({
+      originationIdentity: "pool-076d",
+      region: "ap-southeast-2",
+      accessKeyId: "test-key",
+      secretAccessKey: "test-secret",
+    });
   });
 });
 
