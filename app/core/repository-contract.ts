@@ -2037,6 +2037,51 @@ export function repositoryContract(
       );
     });
 
+    it("已放弃的旧 Assignment 不能再触发 Job 转移：条件写看库里的 abandonedAt，Job 仍是别人的 grabbed（#631 拆 4/4）", async () => {
+      // 前半段同 #629 用例：A 放弃（Job 回 open、落 1 条退款账），
+      // B 重新 Grab，Job 回到 grabbed
+      const { claimed, entry } = await grabbedForAbandonment(repo);
+      const abandonedAt = new Date("2026-01-05T10:00:00.000Z");
+      const withdrawn: Assignment = {
+        ...claimed,
+        status: "withdrawn",
+        abandonedAt,
+      };
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          preWithoutVariations("grabbed", 0),
+          "open",
+          [entry],
+        ),
+      ).toEqual(withdrawn);
+      const second = await claimOrFail(repo, claimed.jobId, "worker-2");
+      expect((await repo.getJob(claimed.jobId))?.status).toBe("grabbed");
+
+      // 纵深防御（#770 review）：A 那条旧记录本身满足 withdrawn 的全部
+      // 常规前置（status / rejections / variations / pending / disputed
+      // 都和库里一致），挡住它的只能是「库里这条已放弃」这一条件
+      for (const jobTo of ["open", "expired"] as const) {
+        expect(
+          await repo.transitionAssignmentAndJobWithEntries(
+            withdrawn,
+            preWithoutVariations("withdrawn", 0),
+            jobTo,
+            [entry],
+          ),
+        ).toBeUndefined();
+      }
+
+      // Job 仍是 B 的 grabbed、B 的 Assignment 不变、A 读回仍带原
+      // abandonedAt、账本不多分录（只有放弃时的 1 条退款）
+      expect((await repo.getJob(claimed.jobId))?.status).toBe("grabbed");
+      expect(await repo.getAssignment(second.id)).toEqual(second);
+      const readA = await repo.getAssignment(claimed.id);
+      expect(readA?.status).toBe("withdrawn");
+      expect(readA?.abandonedAt?.getTime()).toBe(abandonedAt.getTime());
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    });
+
     it("两次并发提出（Promise.all、同一快照的条件）只有一次成功：variations 只多一条、不记账（#18）", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");

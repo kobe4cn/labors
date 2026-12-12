@@ -277,7 +277,10 @@ export interface AssignmentRepository {
    * 转成 jobTo、追加多笔账本条目（#629，Worker Abandonment 的存储
    * 基础，命令是 AssignmentCommands.abandon，#631）：Job 用 next.jobId
    * 定位、前置状态固定 grabbed，Assignment 的条件同
-   * transitionAssignment（存储里该条的 job_id 也必须等于 next.jobId）。
+   * transitionAssignment（存储里该条的 job_id 也必须等于 next.jobId），
+   * 另外要求存储里这条 Assignment 未放弃（没有 abandonedAt）——已
+   * 放弃的旧 Assignment 满足 withdrawn 的常规前置也不能再触发 Job
+   * 转移，否则可能把已被别人重新 Grab 的 Job 改回去（#631 拆 4/4）。
    * 任一前置不符（Assignment 不满足 expected、Job 不是 grabbed、
    * id / Job 不存在）就整体不写、返回 undefined——Job 不会被单独改
    * 状态。Abandonment 走它把 Assignment 置为 withdrawn + abandonedAt：
