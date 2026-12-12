@@ -4,7 +4,9 @@
 // 数据；别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名
 // id 重复 + File）一律 404 且不改任何数据；自己的通知标记已读并按
 // 跳转表 redirect（jobAccepted / chatMessage → Assignment 详情，
-// jobGrabbed / evidenceSubmitted / newJobAvailable → 回本页）。与
+// jobGrabbed / evidenceSubmitted / newJobAvailable → 回本页）。#655（通知
+// 页翻页）：满 20 条且还有更早的时给 olderHref（?before=<第 20 条 id>）；
+// 非法游标一律回落第一页。与
 // requester.notifications.test.ts 同构，mock 夹具复用
 // app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -42,9 +44,12 @@ async function loadNotifications() {
   };
 }
 
-function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+function loaderArgs(
+  headers: Record<string, string> = {},
+  url: string = "http://x/worker/notifications",
+): Route.LoaderArgs {
   return {
-    request: new Request("http://x/worker/notifications", { headers }),
+    request: new Request(url, { headers }),
     params: {},
     context: {},
   } as Route.LoaderArgs;
@@ -170,6 +175,164 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
     expect(data.rows[0].text).toBe("New job job-b is available to grab.");
     // 别人的通知（编号）不出现。
     expect(JSON.stringify(data)).not.toContain("job-r");
+  });
+});
+
+describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
+  /** 给 worker-1 造 count 条通知，返回按发布顺序的 id 数组。 */
+  async function seedNotifications(notifier: FakeNotifier, count: number) {
+    const ids: string[] = [];
+    for (let i = 1; i <= count; i += 1) {
+      ids.push(
+        await publish(notifier, "worker-1", {
+          kind: "newJobAvailable",
+          jobId: `job-${i}`,
+        }),
+      );
+    }
+    return ids;
+  }
+
+  it("25 条：第一页显示最新 20 条，olderHref 指向本页最后一条", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(
+      Array.from({ length: 20 }, (_, i) => String(25 - i)),
+    );
+    expect(data.olderHref).toBe("?before=6");
+  });
+
+  it("用 olderHref 取第二页：剩下 5 条、没有更早的链接，未读数不随翻页变化", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(
+      loaderArgs({ Cookie: cookie }, "http://x/worker/notifications?before=6"),
+    )) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+      unread: number;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(["5", "4", "3", "2", "1"]);
+    expect(data.olderHref).toBeNull();
+    expect(data.unread).toBe(25);
+  });
+
+  it("正好 20 条：第一页不显示「更早的通知」链接", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 20);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+    };
+
+    expect(data.rows).toHaveLength(20);
+    expect(data.rows[19].id).toBe("1");
+    expect(data.olderHref).toBeNull();
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意 before（%s）：回落第一页，listFor 收到 before=undefined",
+    async ({ value }) => {
+      const { loader, commitLogin, notifier } = await loadNotifications();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedNotifications(notifier, 25);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const listFor = vi.spyOn(notifier, "listFor");
+
+      const data = (await loader(
+        loaderArgs(
+          { Cookie: cookie },
+          `http://x/worker/notifications?before=${encodeURIComponent(value)}`,
+        ),
+      )) as {
+        rows: Array<{ id: string }>;
+        olderHref: string | null;
+        unread: number;
+      };
+
+      expect(data.rows.map((row) => row.id)).toEqual(
+        Array.from({ length: 20 }, (_, i) => String(25 - i)),
+      );
+      expect(data.olderHref).toBe("?before=6");
+      expect(data.unread).toBe(25);
+      // 非法游标必须在碰库之前回落：PG 里含 \0 的串会抛编码错误变
+      // 500，before 必须是 undefined。
+      expect(listFor).toHaveBeenCalledTimes(1);
+      expect(listFor).toHaveBeenCalledWith("worker-1", {
+        limit: 21,
+        before: undefined,
+      });
+    },
+  );
+
+  it("before 重复出现两次（同一个合法值）：回落第一页", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const listFor = vi.spyOn(notifier, "listFor");
+
+    const data = (await loader(
+      loaderArgs(
+        { Cookie: cookie },
+        "http://x/worker/notifications?before=6&before=6",
+      ),
+    )) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(
+      Array.from({ length: 20 }, (_, i) => String(25 - i)),
+    );
+    expect(data.olderHref).toBe("?before=6");
+    expect(listFor).toHaveBeenCalledWith("worker-1", {
+      limit: 21,
+      before: undefined,
+    });
+  });
+
+  it("before 是别人的通知 id 或不存在的 id：列表为空，不泄露别人的通知", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    // 第 26 条是 requester-1 的：id 形状合法但只能当本人的游标用。
+    await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-r",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const before of ["26", "999999"]) {
+      const data = (await loader(
+        loaderArgs(
+          { Cookie: cookie },
+          `http://x/worker/notifications?before=${before}`,
+        ),
+      )) as {
+        rows: unknown[];
+        olderHref: string | null;
+      };
+
+      expect(data.rows).toEqual([]);
+      expect(data.olderHref).toBeNull();
+      expect(JSON.stringify(data)).not.toContain("job-r");
+    }
   });
 });
 
