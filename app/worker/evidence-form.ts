@@ -8,6 +8,7 @@
 // 或个数不齐视同未提供，是否拒绝由 Core 的窗口核对（#409）判；拍摄时
 // 间不回显、不写日志（见 app/core/evidence-rejected.ts 文件头）。
 import { normalizeGeoFix } from "../core/geo-fix";
+import { MAX_PHOTOS } from "../core/photo-limits";
 import type { GeoFix, LocalizedText } from "../core/ports";
 import { parseFreeText } from "../form-text";
 import type { Lang } from "../i18n";
@@ -16,8 +17,11 @@ import type { Lang } from "../i18n";
 export const MAX_NOTE_LENGTH = 2000;
 /** 单张照片的上限（#49 decided 第 3 条）；总量限制不在本票范围。 */
 export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
-/** 照片的张数上限（#49 decided 第 3 条）：完工与开工前（Check-in）共用。 */
-export const MAX_PHOTOS = 10;
+/**
+ * 照片的张数上限（#49 decided 第 3 条）：常量挪到 Core（#138，打回与
+ * 完工证据的 Core 层校验也用它），这里再导出，表单层用法不变。
+ */
+export { MAX_PHOTOS };
 
 /**
  * 字段错误码固定，不拼任何提交值（定位隐私；文案在字典里）。photo 的
