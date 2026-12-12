@@ -23,6 +23,11 @@ export default {
   "worker.jobDetail.warranty": "Warranty",
   "worker.jobDetail.warrantyDaysUnit": "days",
   "worker.jobDetail.noWarranty": "No warranty",
+  // 货物尺寸与重量（#689）：送货类 Job 的公开字段；译名与 requester
+  // 发布表单（requester.postJob.field.*）一致。
+  "worker.jobDetail.cargoSize": "Size",
+  "worker.jobDetail.cargoWeight": "Weight",
+  "worker.jobDetail.kgUnit": "kg",
   // Requester 评分（#593）：Grab 前展示聚合；数字由组件拼
   //（t 不支持插值，写法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "Requester rating",
