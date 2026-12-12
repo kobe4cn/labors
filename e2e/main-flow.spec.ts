@@ -711,9 +711,13 @@ test.describe.serial("主链路", () => {
     // 地址（#577，票面 Browser check）：Acceptance 之前显示完整地址
     //（街道、suburb、city、postcode，夹具地址见 support/flow.ts），页面
     // 里没有 requester 电话（任何时候都不下发）。标签与数值是同一段落
-    // 里的两个节点（「Address1 Smoke Test Lane…」），断言分开写（写法
-    // 同上面的质保期）。
-    await expect(page.getByText("Address")).toBeVisible();
+    // 里的两个节点（段落全文「Address1 Smoke Test Lane…」），断言分开
+    // 写（写法同上面的质保期）。标签用锚定段首的 /^Address/ 匹配段落：
+    // getByText 的 exact 匹配对的是元素全文，段落全文多了地址，命中不
+    // 了「Address」（#801，验收后那一步同写法）。
+    await expect(
+      page.locator("p", { hasText: /^Address/ }),
+    ).toBeVisible();
     await expect(
       page.getByText("1 Smoke Test Lane, Mount Wellington, Auckland, 1060"),
     ).toBeVisible();
@@ -2385,12 +2389,19 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Warranty ends")).toBeVisible();
     await expect(page.getByText(/^\d{4}-\d{2}-\d{2}$/)).toBeVisible();
     // 地址（#577）：Acceptance 之后只剩 suburb 和 city，街道与 postcode
-    // 不再出现，电话仍然没有。
+    // 不再出现，电话仍然没有。地址值是 <span> 的完整文本，用 exact: true
+    // 精确匹配：postcode 泄露（span 变成「…, Auckland, 1060」）时匹配不
+    // 上、这一步变红（#801）。标签与数值是同一段落里的两个节点（段落全
+    // 文「AddressMount Wellington, Auckland」），getByText 的 exact 匹配
+    // 的是元素全文、命中不了「Address」，标签改用锚定段首的 /^Address/
+    // 匹配段落（grabbed 那一步同写法）。
     await expect(
-      page.getByText("Mount Wellington, Auckland"),
+      page.locator("p", { hasText: /^Address/ }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Mount Wellington, Auckland", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText("1 Smoke Test Lane")).toHaveCount(0);
-    await expect(page.getByText("1060", { exact: true })).toHaveCount(0);
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
