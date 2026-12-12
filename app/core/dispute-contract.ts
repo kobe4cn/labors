@@ -132,7 +132,8 @@ export function disputeStoreContract(
     it("recordRaise：已有空记录时补写三个字段，其余字段不动（#657 验收标准 1）", async () => {
       const created = await store.create(newRecord("assignment-1"));
       const next = await store.recordRaise("assignment-1", {
-        jobId: "job-assignment-1",
+        // 故意传一个和已有记录不同的 jobId：已有记录时不能被覆盖（#787 审查）
+        jobId: "job-other",
         raisedBy: "worker-1",
         statement: { text: "Stain is still there.", lang: "en" },
         photoRefs: ["photo-1"],

@@ -637,6 +637,19 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       if (assignment === undefined) {
         throw new DisputeStateError(assignmentId, "assignment not found");
       }
+      // 门面自检（#787 审查）：只有本单 Worker、且单子已进 disputed 才能写
+      // 发起记录。现在命令层先调 marketplace.raiseDispute 已经挡住，这里再
+      // 挡一次，防止以后调换顺序或有别的调用方直接调门面时，别人能往他人
+      // 的 Dispute 记录写说明、上传照片。放在上传照片之前。
+      if (assignment.workerId !== workerId) {
+        throw new DisputeStateError(assignmentId, "not the assigned worker");
+      }
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
       const photoRefs: string[] = [];
       for (const photo of parsed.photos) {
         photoRefs.push(await putPhoto(photos, photo));

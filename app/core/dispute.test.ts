@@ -560,6 +560,32 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     });
   });
 
+  it("recordRaise：不是本单 Worker 时抛 DisputeStateError，不上传照片、不写记录（#787 审查）", async () => {
+    const { disputes, photos, assignmentId } = await disputedCtx();
+    const putsBefore = photos.puts.length;
+    await expect(
+      disputes.recordRaise("w2", assignmentId, {
+        statement: { text: "Not my job.", lang: "en" },
+        photos: ["dispute-photo-bytes"],
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(photos.puts).toHaveLength(putsBefore);
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+
+  it("recordRaise：单子还没进 disputed（仍 rejected）时抛 DisputeStateError，不上传照片、不写记录（#787 审查）", async () => {
+    const { disputes, photos, assignmentId } = await rejectedCtx();
+    const putsBefore = photos.puts.length;
+    await expect(
+      disputes.recordRaise("w1", assignmentId, {
+        statement: { text: "Stain was already fixed.", lang: "en" },
+        photos: ["dispute-photo-bytes"],
+      }),
+    ).rejects.toThrow(DisputeStateError);
+    expect(photos.puts).toHaveLength(putsBefore);
+    expect(await disputes.get(assignmentId)).toBeUndefined();
+  });
+
   it("recordRaise：Assignment 不存在时抛 DisputeStateError，不上传照片", async () => {
     const { disputes, photos } = await setup();
     await expect(

@@ -697,6 +697,40 @@ describe("命令门面的角色收口", () => {
     );
   });
 
+  it("raiseDispute 带 input：别的 Worker 发起、或已 disputed 后再次发起都抛错，不写记录、不上传照片（#787 审查）", async () => {
+    const { repo, marketplace, disputes, disputeStore, disputePhotos } =
+      setup();
+    const { worker, assignmentId } = await rejectedForDisputeRaise(
+      repo,
+      marketplace,
+      disputes,
+    );
+    const input = {
+      statement: { text: "Scratch was there before.", lang: "en" },
+      photos: ["dispute-photo-bytes"],
+    };
+
+    const other = commandsFor(
+      { ...USERS.worker, id: "worker-2" },
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await expect(other.raiseDispute(assignmentId, input)).rejects.toThrow();
+    expect((await marketplace.getAssignment(assignmentId))?.status).toBe(
+      "rejected",
+    );
+    expect(await disputeStore.listAll()).toEqual([]);
+    expect(disputePhotos.puts).toEqual([]);
+
+    // 本人先不带 input 发起，再带 input 重复发起：第二次被挡，记录与照片都没有
+    await worker.raiseDispute(assignmentId);
+    await expect(worker.raiseDispute(assignmentId, input)).rejects.toThrow();
+    expect(await disputeStore.listAll()).toEqual([]);
+    expect(disputePhotos.puts).toEqual([]);
+  });
+
   it("raiseDispute 带 input 但 Disputes 没接进门面时 403，不带 input 的旧调用照常（#657 验收标准 1）", async () => {
     const { repo, marketplace } = setup();
     const { worker, assignmentId } = await rejectedForDisputeRaise(
