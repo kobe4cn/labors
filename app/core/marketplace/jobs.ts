@@ -2,6 +2,7 @@
 
 import { callOutSettlementEntries } from "../call-out-settlement";
 import { serviceFeeFor, snapshotOf } from "../category";
+import { validCredentialTypeIdsFor } from "../credential";
 import { normalizeDeliveryFields, type DeliveryFields } from "../delivery-job";
 import {
   EQUIPMENT_IDS,
@@ -362,6 +363,13 @@ export interface JobCommands {
    * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
    */
   getWorkerProfile(workerId: string): Promise<WorkerProfile | undefined>;
+  /**
+   * Worker 当前有效（verified 且未过期）的 Credential 类型集合（#718）：
+   * 可抢列表按 Credential 过滤的输入，口径与 grab 的门槛（#624）同一
+   * 套（validCredentialTypeIdsFor + missingCredentials）。每次现查、
+   * 不缓存（多实例部署，Web 进程不存跨请求状态）。
+   */
+  validCredentialTypeIdsFor(workerId: string): Promise<Set<string>>;
   /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
   listOpenJobs(): Promise<Job[]>;
   /**
@@ -603,6 +611,11 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     getWorkerProfile(workerId) {
       return repo.getWorkerProfile(workerId);
+    },
+
+    validCredentialTypeIdsFor(workerId) {
+      // 每次现查、不缓存：多实例部署下其他实例审核 / 到期要立即生效。
+      return validCredentialTypeIdsFor(repo, workerId, clock.now());
     },
 
     async listOpenJobs() {

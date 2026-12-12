@@ -10,10 +10,13 @@
  *    中心点表里查到，且两点 haversine 距离不超过半径（正好等于半径算
  *    可见，ADR 0009）。
  *
- * Reliability 与 Credential 限制的是 Grab，不参与可见性判定
- * （GLOSSARY「Reliability」）。不判断 job.status：调用方（listOpenJobs）
- * 已按 open 过滤。常驻 suburb 属于位置隐私数据（ports.ts），不写进
- * 日志或错误信息。
+ * Reliability 限制的是 Grab，不参与可见性判定（GLOSSARY
+ * 「Reliability」）。Credential 的可抢列表过滤（#718）也不在这里：
+ * 在命令层的 visibleOpenJobsForWorker（app/auth/commands.ts），本函数
+ * 本身不看 Credential——getJob 与 grab 前的可见性预检共用它，塞进来
+ * 详情页会变 404、grab 的 credentialMissing 变 404。不判断
+ * job.status：调用方（listOpenJobs）已按 open 过滤。常驻 suburb 属于
+ * 位置隐私数据（ports.ts），不写进日志或错误信息。
  */
 import { haversineKm } from "./geo";
 import { lookupSuburb } from "./nz-suburbs";
