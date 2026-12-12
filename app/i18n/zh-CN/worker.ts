@@ -186,6 +186,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.tier.minAverageRating": "平均分需达到",
   "worker.me.tier.requiresCredential": "需要平台核验的资质",
   "worker.me.tier.reachedTop": "已达最高档。",
+  // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或
+  //（未续期的）过期时出现。
+  "worker.me.credentialsLink": "我的资质",
+  "worker.me.credentialsAttention": "需要处理",
 };
 
 export default zhCN;

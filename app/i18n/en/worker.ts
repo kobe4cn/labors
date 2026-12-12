@@ -206,4 +206,8 @@ export default {
   "worker.me.tier.minAverageRating": "Your average rating needs to reach",
   "worker.me.tier.requiresCredential": "A platform-verified Credential is required",
   "worker.me.tier.reachedTop": "You've reached the highest tier.",
+  // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或
+  //（未续期的）过期时出现。
+  "worker.me.credentialsLink": "My credentials",
+  "worker.me.credentialsAttention": "Needs attention",
 } as const;
