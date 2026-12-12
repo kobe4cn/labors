@@ -482,6 +482,13 @@ const FORBIDDEN_CELLS: Array<{
   },
   {
     // job-1 不存在：去掉角色检查后命令返回 undefined 不抛错，
+    // 这条才会变红（守得住 denyIfNot 在最前，与 getJobContact 同款）。
+    command: "getJobAddress",
+    roles: ["requester", "operator"],
+    call: (c) => c.getJobAddress("job-1"),
+  },
+  {
+    // job-1 不存在：去掉角色检查后命令返回 undefined 不抛错，
     // 这条才会变红（守得住 denyIfNot 在最前）。
     command: "getJobRequesterRating",
     roles: ["requester", "operator"],
@@ -2014,6 +2021,237 @@ describe("命令门面的角色收口", () => {
       "addressStreet",
       "2/15 Queen St",
     );
+  });
+
+  it("本单 Worker 在 Acceptance 前用 getJobAddress 拿到地址四字段，结果里没有 phone 键（#800，#508 AC1 对照）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // 建 requester 用户：电话在库里真实存在，getJobAddress 不查它才
+    // 算数——不建的话「没有 phone」恒真，测不出新命令没查电话。
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await worker.grab(job.id);
+
+    const address = await worker.getJobAddress(job.id);
+    expect(address).toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    });
+    // toEqual 之外单独点明（AC）：电话键不能出现。
+    expect(address).not.toHaveProperty("phone");
+  });
+
+  it("commandsFor 没传 disputes：本单 Worker 在 Acceptance 前调 getJobAddress 也返回 undefined（#576 同规则，#800）；requester / operator 仍是 403", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await worker.grab(job.id);
+
+    await expect(worker.getJobAddress(job.id)).resolves.toBeUndefined();
+    await expectStatus("requester 调 getJobAddress", 403, () =>
+      requester.getJobAddress(job.id),
+    );
+    await expectStatus("operator 调 getJobAddress", 403, () =>
+      operator.getJobAddress(job.id),
+    );
+  });
+
+  it("别的 Worker 调 getJobAddress 拿不到地址（#800，#508 AC1 对照）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await worker.grab(job.id);
+
+    // worker-1 Grab 之后，worker-2 对这张单不是本单 Worker，拿不到地址，
+    // 也不泄露街道 / postcode / 电话这些特征串。这里必须给 worker-2 也
+    // 传 disputes：只缺依赖时 undefined 是 #576 的口径，测不出
+    // 「不是本单 Worker」这条判定本身。
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(
+      otherWorker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const view = await other.getJobAddress(job.id);
+    expect(view).toBeUndefined();
+    expect(JSON.stringify({ view })).not.toContain("2/15 Queen St");
+    expect(JSON.stringify({ view })).not.toContain("1062");
+    expect(JSON.stringify({ view })).not.toContain("+64210000001");
+  });
+
+  it("本单 Worker 在 Acceptance 之后调 getJobAddress，返回 undefined（#800，#508 AC2 对照）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.submitCompletionEvidence(assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved downstairs.", lang: "en" },
+    });
+    const accepted = await requester.accept(assignment.id);
+    expect(accepted.status).toBe("accepted");
+
+    await expect(worker.getJobAddress(job.id)).resolves.toBeUndefined();
+  });
+
+  it("本单 Worker 免责退出后调 getJobAddress 返回 undefined（#800，#616 同规则）；退出前能拿到（对照）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    await requester.rejectVariation(assignment.id);
+
+    await expect(worker.getJobAddress(job.id)).resolves.toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    });
+
+    const withdrawn = await worker.withdrawAfterRejectedVariation(assignment.id);
+    expect(withdrawn.status).toBe("withdrawn");
+
+    await expect(worker.getJobAddress(job.id)).resolves.toBeUndefined();
+  });
+
+  it("本单 Worker abandonAssignment 后 getJobAddress 返回 undefined；重新 Grab 的新 Worker 拿到四字段（#800，#774 同规则）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // 重新 Grab 的新 Worker 也要有资料，否则 Job 被 Service Area 过滤。
+    await saveWorkerProfileFixture(repo, "worker-2");
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await expect(worker.getJobAddress(job.id)).resolves.toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    });
+
+    const abandoned = await worker.abandonAssignment(assignment.id);
+    expect(abandoned.status).toBe("withdrawn");
+
+    // 放弃后原 Worker 拿不到地址；被放弃的记录轮空，新 Worker 拿得到。
+    await expect(worker.getJobAddress(job.id)).resolves.toBeUndefined();
+    const otherWorker: User = { ...USERS.worker, id: "worker-2" };
+    const other = commandsFor(
+      otherWorker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    await other.grab(job.id);
+    await expect(other.getJobAddress(job.id)).resolves.toEqual({
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    });
   });
 
   it("abandonAssignment：别的 Worker 调用得 404、Assignment 不变；响应体为空，不带 Assignment 的状态名（#774）", async () => {
@@ -3586,6 +3824,45 @@ describe("Dispute 结案后的地址可见性（#426）", () => {
       // 结案后（Assignment 停在 disputed、没有 acceptedAt，#426）：
       // getJobContact 与 getJob 的裁剪对齐，不再下发街道和电话。
       await expect(worker.getJobContact(jobId)).resolves.toBeUndefined();
+    },
+  );
+
+  it.each(["payWorker", "refundRequester", "split"] as const)(
+    "资金类裁决 %s 进行中本单 Worker 的 getJobAddress 拿四字段，经财务确认结案后返回 undefined（#800，#508 同规则）",
+    async (kind) => {
+      const { repo, marketplace, disputes } = setup();
+      await saveWorkerProfileFixture(repo, "worker-1");
+      const { jobId, assignmentId } = await disputedWithAddress(marketplace);
+      const worker = workerCommands(marketplace, disputes);
+      const financeOperator = commandsFor(
+        { ...USERS.operator, operatorPermission: "finance" },
+        marketplace,
+        undefined,
+        undefined,
+        disputes,
+      );
+
+      // 结案前：disputed、未 Acceptance，本单 Worker 仍拿得到地址。
+      await expect(worker.getJobAddress(jobId)).resolves.toEqual({
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      });
+
+      await financeOperator.submitDisputeVerdict(assignmentId, {
+        kind,
+        ...(kind === "split" ? { workerBps: 5_000 } : {}),
+      });
+      // 已提交裁决、财务未确认：仍是完整地址——区分「有记录」与「已结案」。
+      await expect(worker.getJobAddress(jobId)).resolves.toMatchObject({
+        street: "2/15 Queen St",
+        postcode: "1062",
+      });
+      await financeOperator.confirmDisputeVerdict(assignmentId);
+
+      // 结案后：getJobAddress 与 getJobContact 的裁剪对齐。
+      await expect(worker.getJobAddress(jobId)).resolves.toBeUndefined();
     },
   );
 });
