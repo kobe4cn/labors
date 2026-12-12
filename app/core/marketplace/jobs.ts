@@ -565,12 +565,25 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // import：本模块经 core/marketplace 会打进前端包，候选判定连带
       // worker-visibility（nz-suburbs 约 234KB 数据表）不能静态引入
       // （约束同 new-job-push.ts 的头注释）。网关失败的 Job 也会留下
-      // 这条记录（本票只算和存，不影响可见性）；这里写失败也不回滚
+      // 这条记录（本票只算和存，不影响可见性）。算或写阶段出错时只记
+      // 日志、不抛：此刻 Job 已落库为 pendingPayment，在这里抛错会绕过
+      // 下面网关失败时的 failJobPayment，让 Job 永远卡在 pendingPayment，
+      // Requester 也收不到通知。没有阶段记录的 Job 按直接公开处理
+      // （#742 的约定，与旧 Job 相同），降级只是少了专属期。也不回滚
       // 已落库的 Job（job_open_phases 指向 jobs 的外键，只能在 Job
       // 落库后写）。
-      const { openPhaseForNewJob } = await import("./open-phase-candidates");
-      const phase = await openPhaseForNewJob(repo, job, now);
-      await repo.saveJobOpenPhase(job.id, phase);
+      try {
+        const { openPhaseForNewJob } = await import(
+          "./open-phase-candidates"
+        );
+        const phase = await openPhaseForNewJob(repo, job, now);
+        await repo.saveJobOpenPhase(job.id, phase);
+      } catch (phaseError) {
+        // 日志只写 jobId 与错误名，不写个人数据（口径同 failJobPayment）。
+        const errorName =
+          phaseError instanceof Error ? phaseError.name : typeof phaseError;
+        console.error(`open phase for new job ${job.id}: ${errorName}`);
+      }
 
       try {
         const intent = await payments.createPaymentIntent({
