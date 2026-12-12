@@ -62,6 +62,8 @@ describe("StatusBadge", () => {
     expect(html).toContain("rounded-full");
     expect(html).toContain("font-semibold");
     expect(html).toContain("inline-flex");
+    // 表格列被挤窄时文字不折行（#940 验收：zh-CN「可抢」被拆成两行）
+    expect(html).toContain("whitespace-nowrap");
   });
 
   it("图标尺寸 14px 且对屏幕阅读器隐藏", () => {

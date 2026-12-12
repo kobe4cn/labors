@@ -7,20 +7,24 @@
 // 栏目切换——assignments 显示「我的工单」，/worker/me 显示设置页标题，
 // /worker/credentials（#761 的入口在「我的」页）显示本页标题（#762），
 // 其余（含 jobs 列表与详情）显示可抢工单列表的标题；页面自己的标题仍走
-// 各自的 PageHeader。
+// 各自的 PageHeader。#836 起顶栏右侧挂通知铃铛（未读数角标），loader 每次
+// 导航都查一次未读数（一条 count 查询，不拉列表、不在进程里缓存——多实例）。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/worker";
 
 import { requireRole } from "../auth/session.server";
+import { getServerNotifier } from "../core/marketplace.server";
 import { t, type MessageKey } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { NotificationBell } from "../ui/notification-bell";
 import { workerNavItems } from "../ui/role-navs";
 import { WorkerShell } from "../ui/shell-worker";
 
 export async function loader({ request }: Route.LoaderArgs) {
-  await requireRole(request, "worker");
+  const user = await requireRole(request, "worker");
   const lang = await getLang(request);
-  return { lang };
+  const unreadCount = await getServerNotifier().unreadCount(user.id);
+  return { lang, unreadCount };
 }
 
 /** 底栏当前项与页头标题键：布局组件和测试共用同一份判定（#797）。 */
@@ -53,11 +57,21 @@ export function workerShellState(pathname: string): WorkerShellState {
 }
 
 export default function WorkerLayout() {
-  const { lang } = useLoaderData<typeof loader>();
+  const { lang, unreadCount } = useLoaderData<typeof loader>();
+  // 只喂 { lang } 的渲染测试缺这个键：按 0 兜底（角标不显示）。
+  const unread = unreadCount ?? 0;
   const pathname = useLocation().pathname;
   const { activeKey, titleKey } = workerShellState(pathname);
 
   const nav = workerNavItems(lang);
+  // 铃铛的 aria-label：有未读时带数（占位符替换照 notifications.unread 的
+  // 写法），没有时复用 common.ui.notifications，不在字典里另写一份。
+  const bellLabel =
+    unread > 0
+      ? t(lang, "notifications.bell.labelWithCount")
+          .split("{count}")
+          .join(String(unread))
+      : t(lang, "common.ui.notifications");
 
   return (
     <WorkerShell
@@ -65,6 +79,13 @@ export default function WorkerLayout() {
       nav={nav}
       activeKey={activeKey}
       navLabel={t(lang, "worker.shell.navLabel")}
+      headerActions={
+        <NotificationBell
+          to="/worker/notifications"
+          unreadCount={unread}
+          label={bellLabel}
+        />
+      }
     >
       <Outlet />
     </WorkerShell>

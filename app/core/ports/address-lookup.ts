@@ -1,0 +1,34 @@
+// 地址自动补全外部端口（#828，ADR 0011）：Requester 发布 Job 时按输入
+// 联想地址。实现约定不抛错——上游超时、非 2xx、返回结构不对一律
+// { ok: false }，调用方（发布页）收到 ok: false 时退回手动输入
+//（#441 人的决定，选项 A）。
+
+/** 联想候选：id 用于取详情，label 是给用户看的完整地址。 */
+export interface AddressSuggestion {
+  id: string;
+  label: string;
+}
+
+/**
+ * 地址详情：街道部分 + suburb / city / postcode。这里是上游原样的
+ * 名字，还没映射到 LINZ 规范名（映射用 app/core/nz-suburbs.ts 的
+ * resolveSuburb，#829）。
+ */
+export interface AddressDetails {
+  street: string;
+  suburb: string;
+  city: string;
+  postcode: string;
+}
+
+/** 地址补全外部接口。约定：实现不抛错，失败一律返回 { ok: false }。 */
+export interface AddressLookup {
+  suggest(query: string): Promise<
+    | { ok: true; suggestions: AddressSuggestion[] }
+    | { ok: false }
+  >;
+  details(id: string): Promise<
+    | { ok: true; address: AddressDetails }
+    | { ok: false }
+  >;
+}

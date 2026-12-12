@@ -63,7 +63,7 @@ export function StatusBadge({
   const { tone, Icon } = STATUS_META[status];
   return (
     <span
-      className={`${TONE_CLASS[tone]} inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-semibold`}
+      className={`${TONE_CLASS[tone]} inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[13px] font-semibold`}
     >
       <Icon size={14} />
       {label}
