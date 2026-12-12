@@ -63,17 +63,34 @@ export function formatTimeWindow(
   return `${start}${rangeSeparator}${end}`;
 }
 
+/** 年月日的 Intl 选项：formatDateTime 的日期部分与 formatDayKey 共用，
+ * 日期样式（「12 Mar 2027」/「2027年3月12日」）两种展示保持一致。 */
+function dayFormatOf(lang: Lang, timeZone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat(localeOf(lang), {
+    timeZone,
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
 /**
  * 单个时刻的本地展示串（Assignment Timeline 的时间戳、时间窗口的起点
  * 等）：「日期 + 时间」，夏令时由 Intl 按各时刻自动换算。
  */
 export function formatDateTime(date: Date, lang: Lang): string {
-  const dateFormat = new Intl.DateTimeFormat(localeOf(lang), {
-    timeZone: TIME_ZONE,
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-  });
+  const dateFormat = dayFormatOf(lang, TIME_ZONE);
   const listSeparator = isChinese(lang) ? " " : ", ";
   return `${dateFormat.format(date)}${listSeparator}${timeFormatOf(lang).format(date)}`;
+}
+
+/**
+ * dayKey（localDayKey 的产物，YYYY-MM-DD）的展示串。dayKey 本身没有
+ * 时刻：按 UTC 构造、按 UTC 格式化，不走 Pacific/Auckland 换算（按
+ * 本地时区格式化会把日期推前一天，测试恰好正确只是巧合）。
+ */
+export function formatDayKey(dayKey: string, lang: Lang): string {
+  const [year, month, day] = dayKey.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return dayFormatOf(lang, "UTC").format(date);
 }

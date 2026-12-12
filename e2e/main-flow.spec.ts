@@ -2680,11 +2680,11 @@ test.describe.serial("主链路", () => {
     await page.getByLabel("Licence number", { exact: true }).fill("EW 123456");
     await page.getByLabel("ID photo").setInputFiles(PLACEHOLDER_JPEG_PHOTO);
     await page.getByRole("button", { name: "Submit application" }).click();
-    // 从卡片标题（h2）上到卡片容器再断言内容（EW 123456 还出现在表单的
-    // helper 文案里，不能按整页文本找）。
-    const card = page
-      .getByRole("heading", { level: 2, name: "Licensed Electrician" })
-      .locator("xpath=../..");
+    // 卡片是带可访问名称的 region（#730：section + aria-label=类型名），
+    // 按 role 定位、不依赖 DOM 层级（EW 123456 还出现在表单的 helper
+    // 文案里，不能按整页文本找；到这一步 worker-2 只有一张电工卡片，
+    // 可访问名称不重复）。
+    const card = page.getByRole("region", { name: "Licensed Electrician" });
     await expect(card).toContainText("Under review");
     await expect(card).toContainText("EW 123456");
     await expect(page.getByText("No credentials yet")).toHaveCount(0);
