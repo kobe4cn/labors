@@ -22,6 +22,9 @@ import { formatDateTime } from "../i18n/datetime";
 const LOADER_DATA = {
   lang: "en" as Lang,
   paymentsAvailable: true,
+  // #830：默认关闭（开发 / CI 不配 ADDRESSFINDER_*），开启的用例走
+  // loaderOverrides。
+  addressAutocomplete: false,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
   openPhaseConfig: { favoriteMinutes: 30, priorityMinutes: 10 },
   now: "2027-01-13T21:00:00.000Z",
@@ -562,6 +565,37 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     });
 
     expect(html).toContain("请输入 4 位数字的邮编");
+  });
+
+  // #830：地址自动补全开启时地址区有隐私说明（地址会发给 AddressFinder，
+  // ADR 0011）与候选下拉容器；关闭时两者都不渲染，表单与原来完全一样。
+  it("地址自动补全开启（#830）：地址区显示隐私说明与候选下拉容器", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: true,
+    });
+
+    expect(html).toContain("sent to AddressFinder");
+    expect(html).toContain('aria-label="Address suggestions"');
+  });
+
+  it("地址自动补全关闭（#830）：没有隐私说明也没有下拉容器，四个地址框照常", () => {
+    const html = renderNewJob(true);
+
+    expect(html).not.toContain("sent to AddressFinder");
+    expect(html).not.toContain('aria-label="Address suggestions"');
+    expect(html).toContain('name="addressStreet"');
+    expect(html).toContain('name="addressSuburb"');
+    expect(html).toContain('name="addressCity"');
+    expect(html).toContain('name="addressPostcode"');
+  });
+
+  it("zh-CN：隐私说明与下拉 aria-label 是中文（#830）", () => {
+    const html = renderNewJob(true, "zh-CN", undefined, {
+      addressAutocomplete: true,
+    });
+
+    expect(html).toContain("发送给 AddressFinder");
+    expect(html).toContain('aria-label="候选地址"');
   });
 });
 

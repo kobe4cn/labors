@@ -31,6 +31,9 @@ const DETAIL_BASE = {
   refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
+  // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
+  // 未结案 / 只提交裁决等其他状态是 false。
+  canRate: false,
   // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
   // 发布时的 Service Fee 没有追加时与 serviceFeeCents 相同）。
   variation: null as {
@@ -310,7 +313,12 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
 
 describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
   it("accepted 未评分：显示评分表单（标题、5 个选项、提交按钮），没有验收按钮", () => {
-    const html = renderDetail({ ...DETAIL, status: "accepted", canEdit: false });
+    const html = renderDetail({
+      ...DETAIL,
+      status: "accepted",
+      canEdit: false,
+      canRate: true,
+    });
 
     expect(html).toContain("Rate the worker");
     expect(html).toContain("Submit rating");
@@ -329,6 +337,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
       ...DETAIL,
       status: "accepted",
       canEdit: false,
+      canRate: true,
       myRating: 4,
     });
 
@@ -353,6 +362,21 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
     expect(html.match(/type="radio"/g)).toBeNull();
   });
 
+  // #850：Dispute 未结案、只提交裁决（canRate: false、myRating: null，
+  // loader 对这两种情形都这么下发）：既不显示表单，也不显示「已评分」。
+  it("不可评（canRate: false、myRating: null）：既没有评分表单，也没有「已评分」", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+    });
+
+    expect(html).not.toContain("Rate the worker");
+    expect(html).not.toContain("Submit rating");
+    expect(html).not.toContain("Rated");
+    expect(html.match(/type="radio"/g)).toBeNull();
+  });
+
   it("评分的 409（conflict + intent=rate）：显示评分冲突文案，不显示验收 / 改价的", () => {
     const html = renderDetail(
       { ...DETAIL, status: "accepted", canEdit: false },
@@ -367,28 +391,50 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
     expect(html).not.toContain("can&#x27;t be changed or cancelled here");
   });
 
-  it("评分的 400（score invalid）：表单下方显示分数无效文案", () => {
+  it("评分的 400（score invalid）：错误在评分卡片内，选项 aria-invalid 且指向错误段落（#850）", () => {
     const html = renderDetail(
-      { ...DETAIL, status: "accepted", canEdit: false },
+      { ...DETAIL, status: "accepted", canEdit: false, canRate: true },
       "en",
       { fieldErrors: { score: "invalid" } },
     );
 
     expect(html).toContain("Choose a rating from 1 to 5.");
+    // 错误出现在评分卡片内（标题之后、卡片之内），不是页面别处。
+    expect(html.indexOf("Choose a rating from 1 to 5.")).toBeGreaterThan(
+      html.indexOf("Rate the worker"),
+    );
+    // 5 个选项都带 aria-invalid="true"。
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(5);
+    // aria-describedby 指向错误段落的 id（写法同 app/ui/field.test.tsx）。
+    const errorId = html.match(/id="([^"]*error[^"]*)"/)?.[1];
+    expect(errorId).toBeTruthy();
+    const describedBy = [...html.matchAll(/aria-describedby="([^"]*)"/g)].map(
+      (match) => match[1],
+    );
+    expect(describedBy).toHaveLength(5);
+    for (const value of describedBy) {
+      expect(value.split(" ")).toContain(errorId);
+    }
   });
 });
 
 describe("/requester/jobs/:jobId 渲染：评分卡（#591，zh-CN）", () => {
   it("accepted 未评分：中文标题与提交按钮；已评分的用 zh-CN 显示数字", () => {
     const formHtml = renderDetail(
-      { ...DETAIL, status: "accepted", canEdit: false },
+      { ...DETAIL, status: "accepted", canEdit: false, canRate: true },
       "zh-CN",
     );
     expect(formHtml).toContain("给 Worker 评分");
     expect(formHtml).toContain("提交评分");
 
     const ratedHtml = renderDetail(
-      { ...DETAIL, status: "accepted", canEdit: false, myRating: 5 },
+      {
+        ...DETAIL,
+        status: "accepted",
+        canEdit: false,
+        canRate: true,
+        myRating: 5,
+      },
       "zh-CN",
     );
     expect(ratedHtml).toContain("已评分");

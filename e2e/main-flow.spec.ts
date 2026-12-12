@@ -423,6 +423,12 @@ test.describe.serial("主链路", () => {
     }
     await expect(page.getByLabel("Street address")).toBeVisible();
 
+    // #830：e2e 把 ADDRESSFINDER_* 置空（e2e/run.ts），补全关闭——没有
+    // 候选下拉，也没有 AddressFinder 隐私说明，取货地址四字段照常手动
+    // 输入（候选下拉的交互路径要配真实 Key 才走得到，见 #441 后续项）。
+    await expect(page.getByLabel("Address suggestions")).toHaveCount(0);
+    await expect(page.getByText(/AddressFinder/)).toHaveCount(0);
+
     // zh-CN：小标题与送货字段是中文（下拉 label 也换了，改按 name 选）。
     await switchLang(page, "zh-CN", "/requester/jobs/new");
     await page.locator('select[name="categoryId"]').selectOption("delivery");

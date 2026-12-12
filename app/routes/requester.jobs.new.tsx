@@ -13,16 +13,21 @@
 // 所需 Credential（#500）：启用中的类型多选（loader 从 credential_types
 // 读，名称按界面语言，ADR 0008），表单层只判字符串与判重，类型存在 /
 // 启用由 Core 扣款前查库拒绝；确认步骤同样带 hidden 字段。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Form,
   data,
   redirect,
+  type ShouldRevalidateFunctionArgs,
   useActionData,
+  useFetcher,
   useLoaderData,
   useNavigation,
 } from "react-router";
 import type { Route } from "./+types/requester.jobs.new";
+// 只能 import 类型：该模块引用了 .server 依赖（值引用会把它们带进
+// 客户端 bundle）。
+import type { action as lookupAction } from "./requester.address-lookup";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
@@ -41,6 +46,7 @@ import {
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import type { ServiceFeeRate } from "../core/ports";
+import type { AddressSuggestion } from "../core/ports/address-lookup";
 import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
@@ -49,6 +55,10 @@ import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
+import {
+  applyResolvedAddress,
+  parseSuggestions,
+} from "../requester/address-autofill";
 import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
@@ -109,9 +119,19 @@ export async function loader({ request }: Route.LoaderArgs) {
   // 输出一致。defaults 的「明天」与 now 取同一时刻。
   const openPhaseConfig = await getServerRepository().getOpenPhaseConfig();
   const now = new Date();
+  // 地址自动补全（#830，ADR 0011）：按下发的 AddressLookup 是不是「不可用」
+  // 实现判断，不用 isAddressLookupConfigured() 预判——只配一个凭据时它
+  // 返回 false，补全会被悄悄关掉（#938 验收后续项）；这里让半配置直接
+  // 抛错（不 catch），与 /requester/address-lookup 的行为一致。动态
+  // import：该模块读环境变量、引用 .server 依赖，不进客户端 bundle
+  //（先例：下面 action 里 nz-suburbs 的动态 import）。
+  const { getServerAddressLookup, unavailableAddressLookup } = await import(
+    "../address/address-lookup.server"
+  );
   return {
     lang,
     paymentsAvailable: isPaymentGatewayAvailable(),
+    addressAutocomplete: getServerAddressLookup() !== unavailableAddressLookup,
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
     openPhaseConfig,
     now: now.toISOString(),
@@ -270,6 +290,20 @@ function coreFieldToFormField(
   }
 }
 
+// 地址补全的 fetcher（#830）每次 POST 到 /requester/address-lookup 返回后，
+// React Router 默认会重跑本页 loader（categories、credentialTypes、开放阶段
+// 配置都要查库），防抖后每输入一轮就多一轮读库。候选查询不改本页数据，
+// 这类提交不重跑；其余提交仍按默认规则。
+export function shouldRevalidate({
+  formAction,
+  defaultShouldRevalidate,
+}: ShouldRevalidateFunctionArgs) {
+  if (formAction === "/requester/address-lookup") {
+    return false;
+  }
+  return defaultShouldRevalidate;
+}
+
 export default function RequesterNewJobPage() {
   const {
     lang,
@@ -277,6 +311,7 @@ export default function RequesterNewJobPage() {
     openPhaseConfig,
     now,
     paymentsAvailable,
+    addressAutocomplete,
     categories,
     credentialTypes,
   } = useLoaderData<typeof loader>();
@@ -370,6 +405,79 @@ export default function RequesterNewJobPage() {
   // edit 返回修改的回填不变。
   const [date, setDate] = useState(fieldValue("date", defaults.date));
   const [start, setStart] = useState(fieldValue("start", defaults.start));
+  // 地址四字段改受控（#830）：选中候选后要把 resolve 的结果写进 state；初值
+  // 仍走 fieldValue，400 回填与 edit 返回修改的回填不变（写法同上面的
+  // date / start）。
+  const [addressStreet, setAddressStreet] = useState(
+    fieldValue("addressStreet"),
+  );
+  const [addressSuburb, setAddressSuburb] = useState(
+    fieldValue("addressSuburb"),
+  );
+  const [addressCity, setAddressCity] = useState(fieldValue("addressCity"));
+  const [addressPostcode, setAddressPostcode] = useState(
+    fieldValue("addressPostcode"),
+  );
+  // 候选地址下拉（#830，ADR 0011）：suggest / resolve 各用一个 fetcher，
+  // POST 到 /requester/address-lookup（#441 人的决定：地址不进 URL）。
+  // 只在浏览器里跑：SSR 渲染 idle 态，候选为空、下拉隐藏。
+  const suggestFetcher = useFetcher<typeof lookupAction>();
+  const resolveFetcher = useFetcher<typeof lookupAction>();
+  const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
+  const [unmatchedHint, setUnmatchedHint] = useState(false);
+  // 选中候选后 resolve 会改写 addressStreet，别让 suggest 效应立刻拿完整
+  // 地址再查一轮候选（下拉刚关上又弹出来）：跳过紧随其后的那一次。
+  const skipNextSuggestRef = useRef(false);
+  // 输入 3 个以上字符（trim 后）防抖约 300ms 才查候选；更短不发请求、清空
+  // 候选。setTimeout 在浏览器端组件里跑，不受多实例部署约束。
+  useEffect(() => {
+    if (!addressAutocomplete) return;
+    if (skipNextSuggestRef.current) {
+      skipNextSuggestRef.current = false;
+      return;
+    }
+    const query = addressStreet.trim();
+    if (query.length < 3) {
+      setSuggestions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      suggestFetcher.submit(
+        { intent: "suggest", q: query },
+        { method: "post", action: "/requester/address-lookup" },
+      );
+    }, 300);
+    return () => clearTimeout(timer);
+    // suggestFetcher 故意不进依赖：它的对象身份随 fetcher 状态变化，进了
+    // 会让每次状态翻动都重置防抖并重复提交（闭包里的 submit 绑定的是同
+    // 一个 router 实例，不会过期）。
+  }, [addressStreet, addressAutocomplete]);
+  // suggest 返回：unavailable / 结构不对时 parseSuggestions 给空数组——
+  // 下拉隐藏、不报错，表单照常手动输入（#830 验收标准 2）。
+  const suggestData = suggestFetcher.data;
+  useEffect(() => {
+    if (suggestData === undefined) return;
+    setSuggestions(parseSuggestions(suggestData));
+  }, [suggestData]);
+  // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
+  // 表的规范名）；unmatched 时不动字段、显示提示（applyResolvedAddress 的
+  // 防御见该模块注释）。
+  const resolveData = resolveFetcher.data;
+  useEffect(() => {
+    if (resolveData === undefined) return;
+    const applied = applyResolvedAddress(resolveData);
+    if (applied.fields !== undefined) {
+      setAddressStreet(applied.fields.addressStreet);
+      setAddressSuburb(applied.fields.addressSuburb);
+      setAddressCity(applied.fields.addressCity);
+      setAddressPostcode(applied.fields.addressPostcode);
+      setSuggestions([]);
+      setUnmatchedHint(false);
+      skipNextSuggestRef.current = true;
+    } else {
+      setUnmatchedHint(applied.hintKey !== undefined);
+    }
+  }, [resolveData]);
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
   // 不能再带这些字段）。判断不 trim，与 parsePublishForm / Core 同一口径。
@@ -582,10 +690,60 @@ export default function RequesterNewJobPage() {
                     {...control}
                     name="addressStreet"
                     maxLength={MAX_ADDRESS_FIELD_LENGTH}
-                    defaultValue={fieldValue("addressStreet")}
+                    autoComplete={
+                      // 补全开着时关掉浏览器原生自动填充：两层候选叠在一起
+                      // 会互相挡（写法同下面的送达地址字段）。
+                      addressAutocomplete ? "off" : undefined
+                    }
+                    value={addressStreet}
+                    onChange={(event) => {
+                      setAddressStreet(event.target.value);
+                      // 用户重新输入后旧的「没能自动识别」提示不再挂着。
+                      setUnmatchedHint(false);
+                    }}
                   />
                 )}
               </Field>
+              {/* 候选下拉（#830）：容器常驻（补全开启时）便于 SSR 断言与样式
+                  稳定，没候选时 display:none；按钮一律 type="button"，不能
+                  触发主表单提交。 */}
+              {addressAutocomplete && (
+                <ul
+                  aria-label={t(
+                    lang,
+                    "requester.postJob.address.suggestionsLabel",
+                  )}
+                  className={`flex flex-col overflow-hidden rounded-control border border-input bg-card ${suggestions.length === 0 ? "hidden" : ""}`}
+                >
+                  {suggestions.map((suggestion) => (
+                    <li key={suggestion.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSuggestions([]);
+                          resolveFetcher.submit(
+                            { intent: "resolve", id: suggestion.id },
+                            {
+                              method: "post",
+                              action: "/requester/address-lookup",
+                            },
+                          );
+                        }}
+                        className="w-full px-3 py-2 text-left text-sm hover:bg-muted"
+                      >
+                        {suggestion.label}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {/* resolve 映射不到 LINZ 规范名时只提示、不拦发布（#830 收窄：
+                  unmatched 不回填任何字段，回填街道和邮编去了 #955）。 */}
+              {addressAutocomplete && unmatchedHint && (
+                <p className="text-[13px] text-muted-foreground">
+                  {t(lang, "requester.postJob.address.unmatched")}
+                </p>
+              )}
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
                 <Field
                   label={t(lang, "requester.postJob.field.addressSuburb")}
@@ -596,7 +754,8 @@ export default function RequesterNewJobPage() {
                       {...control}
                       name="addressSuburb"
                       maxLength={MAX_ADDRESS_FIELD_LENGTH}
-                      defaultValue={fieldValue("addressSuburb")}
+                      value={addressSuburb}
+                      onChange={(event) => setAddressSuburb(event.target.value)}
                     />
                   )}
                 </Field>
@@ -609,7 +768,8 @@ export default function RequesterNewJobPage() {
                       {...control}
                       name="addressCity"
                       maxLength={MAX_ADDRESS_FIELD_LENGTH}
-                      defaultValue={fieldValue("addressCity")}
+                      value={addressCity}
+                      onChange={(event) => setAddressCity(event.target.value)}
                     />
                   )}
                 </Field>
@@ -622,11 +782,21 @@ export default function RequesterNewJobPage() {
                       {...control}
                       name="addressPostcode"
                       maxLength={4}
-                      defaultValue={fieldValue("addressPostcode")}
+                      value={addressPostcode}
+                      onChange={(event) =>
+                        setAddressPostcode(event.target.value)
+                      }
                     />
                   )}
                 </Field>
               </div>
+              {/* 隐私说明（#830，ADR 0011）：输入的地址会发给 AddressFinder
+                  用于联想，只在补全开启（配了凭据）时显示。 */}
+              {addressAutocomplete && (
+                <p className="text-[13px] text-muted-foreground">
+                  {t(lang, "requester.postJob.address.privacyNote")}
+                </p>
+              )}
               {/* 送货字段（#598）：送达地址照取货地址四字段写（label 带
                   Drop-off 前缀区分），autoComplete 关掉——浏览器按
                   street / suburb 一类通用名自动填充会填成取货地址；
