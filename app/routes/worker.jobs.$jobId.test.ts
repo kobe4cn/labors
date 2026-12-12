@@ -187,6 +187,68 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     }
   });
 
+  // #689：送货类 Job 在 Grab 前显示货物尺寸和重量（公开字段）；Pickup
+  // Reference 与送达街道是 restricted，页面请求与 .data 请求都不能出现
+  //（写法同上面的 #510 防泄露回归）。
+  it("送货类 Job：页面请求与 .data 请求都下发尺寸和重量，不含 Pickup Reference 与送达街道特征串（#689）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        // 取值照 app/db/seed-demo.ts 的演示单：特征串不用过短的邮编
+        //（1011 容易误判）。
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of [
+      `http://x/worker/jobs/${job.id}`,
+      `http://x/worker/jobs/${job.id}.data`,
+    ]) {
+      const result = (await detail.loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.LoaderArgs)) as {
+        cargoSize: string | null;
+        cargoWeightKg: number | null;
+      };
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
+      const text = JSON.stringify(result);
+      expect(text).not.toContain("PM-48213");
+      expect(text).not.toContain("128 Ponsonby Road");
+    }
+  });
+
+  // #689：非送货类 Job 没有尺寸和重量（页面整块不渲染的数据来源）。
+  it("非送货类 Job：cargoSize 与 cargoWeightKg 都下发 null（尺寸重量区块不渲染，#689）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { cargoSize: string | null; cargoWeightKg: number | null };
+
+    expect(result.cargoSize).toBe(null);
+    expect(result.cargoWeightKg).toBe(null);
+  });
+
   it("loader 读 Job 时把 disputes 接进 commandsFor（#426）：getServerDisputes 被调用、页面照常加载", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);

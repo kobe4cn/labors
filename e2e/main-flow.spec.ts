@@ -740,8 +740,10 @@ test.describe.serial("主链路", () => {
   });
 
   // 质保期 N = 0（#329，票面 Browser check）：delivery 类目的 Job 详情
-  // 显示「No warranty」，不出现天数。
-  test("worker-1 打开 delivery 类目的可抢 Job 详情：No warranty（#329）", async () => {
+  // 显示「No warranty」，不出现天数。#689（票面 Browser check）：同一张
+  // 送货单 Grab 前还显示货物尺寸和重量（180 kg），Pickup Reference 与
+  // 送达街道不下发。
+  test("worker-1 打开 delivery 类目的可抢 Job 详情：No warranty、尺寸与重量可见且不泄露提货单号与送达街道（#329 / #689）", async () => {
     const page = workerPage!;
     const noWarrantyJob = await publishE2eJob(
       "requester-1",
@@ -752,6 +754,16 @@ test.describe.serial("主链路", () => {
 
     await expect(page.getByText("No warranty", { exact: true })).toBeVisible();
     await expect(page.getByText("days", { exact: true })).toHaveCount(0);
+    // 货物尺寸和重量（#689）：取值来自 support/flow 的 delivery 载荷。
+    // 标签和值同段渲染（写法同 warranty），按值断言；标签三语在
+    // Browser check 截图与路由测试里覆盖。
+    await expect(
+      page.getByText("12 lengths of 4.8 m timber"),
+    ).toBeVisible();
+    await expect(page.getByText("180 kg")).toBeVisible();
+    // Grab 前不下发 Pickup Reference 与送达街道（restricted 字段）。
+    await expect(page.getByText("PM-48213")).toHaveCount(0);
+    await expect(page.getByText("128 Ponsonby Road")).toHaveCount(0);
   });
 
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，
@@ -1064,7 +1076,14 @@ test.describe.serial("主链路", () => {
       await page.goto("/operator/tiers");
       await expect(newcomerMax).toHaveValue("10");
     } finally {
-      await repo.saveTierRules(initialRules.map((rule) => ({ ...rule })));
+      // 恢复失败不能把 try 里原本的失败信息顶掉（测试本身的失败更该被
+      // 看见），只记日志不抛；写回的仍是开场读到的 initialRules（不是
+      // 默认值），写法同 e2e/run.ts 的 cleanup。
+      try {
+        await repo.saveTierRules(initialRules.map((rule) => ({ ...rule })));
+      } catch (error) {
+        console.error(`恢复 tier_rules 失败：${String(error)}`);
+      }
     }
   });
 

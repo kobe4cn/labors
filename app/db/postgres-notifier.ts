@@ -65,6 +65,12 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, assignmentId } }
         : { ok: false, reason: "badParams" };
     }
+    case "jobPaymentFailed": {
+      const jobId = row.params.jobId;
+      return typeof jobId === "string"
+        ? { ok: true, event: { kind: row.kind, jobId } }
+        : { ok: false, reason: "badParams" };
+    }
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

@@ -44,6 +44,7 @@ import type {
   Category,
   Job,
   LocalizedText,
+  NewJob,
   Notifier,
   PaymentGateway,
   PhotoStore,
@@ -7236,5 +7237,293 @@ describe("InMemoryRepository.transitionAssignmentWithEntries 中途失败（#18�
 
     expect(await repo.getAssignment(assignment.id)).toEqual(assignment);
     expect(await repo.listLedgerEntries()).toEqual(before);
+  });
+});
+
+/**
+ * confirmJobPayment / failJobPayment（#692）：支付结果结算的幂等入口，
+ * 供 webhook（#519）调用。Job 用 repo.saveJobAwaitingPayment 直接造
+ * （状态 pendingPayment、付款记录 pending），不走 publishJob。
+ */
+describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知（#692）", () => {
+  /** saveJobAwaitingPayment 的入参（status 固定成 pendingPayment，不看传入值）。 */
+  function awaitingPaymentJob(requesterId: string): NewJob {
+    return {
+      requesterId,
+      title: "Fix a leaky tap",
+      description: { text: "Kitchen tap drips.", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      // 故意传 open：saveJobAwaitingPayment 不看传入的 status
+      status: "open" as const,
+      publishedAt: NOW,
+    };
+  }
+
+  it("failJobPayment：Job 转 paymentFailed、不在可抢列表、不记账，个人 Requester 收到 jobPaymentFailed；重复调用不重复通知", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+
+    await marketplace.failJobPayment(job.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+
+    // 重复调用：状态不动、不重复通知
+    await marketplace.failJobPayment(job.id);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobPaymentFailed"),
+    ).toHaveLength(1);
+  });
+
+  it("Organization 名下的 Job 支付失败：通知发给经办 Member，不发给 orgId 或其他管理员", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+
+    await marketplace.failJobPayment(job.id);
+
+    expect(
+      notifier.items.filter((n) => n.userId === "m1").map((n) => n.event),
+    ).toEqual([{ kind: "jobPaymentFailed", jobId: job.id }]);
+    expect(
+      notifier.items.filter(
+        (n) =>
+          n.userId === org.id ||
+          n.userId === "creator" ||
+          n.userId === "admin2",
+      ),
+    ).toEqual([]);
+  });
+
+  it("通知发送失败不拖垮 failJobPayment：状态照常推进，只记一条日志（kind、jobId 与错误名，不含个人数据）", async () => {
+    const { marketplace, repo } = await setup({
+      notifier: new PublishFailsNotifier(),
+    });
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.failJobPayment(job.id);
+      expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification jobPaymentFailed ${job.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+});
+
+describe("confirmJobPayment：按付款记录记账并把 Job 转 open（#692）", () => {
+  function awaitingPaymentJob(requesterId: string): NewJob {
+    return {
+      requesterId,
+      title: "Move a fridge",
+      description: { text: "Fridge upstairs.", lang: "en" },
+      price: 12_345,
+      timeWindow: validTimeWindow(),
+      status: "open" as const,
+      publishedAt: NOW,
+    };
+  }
+
+  it("两笔分录的金额与 getJobPayment 的 price、fee 一致，Job 转 open 进可抢列表；重复调用只记一次", async () => {
+    const { marketplace, repo, clock } = await setup();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 12_345,
+      fee: 617,
+    });
+
+    await marketplace.confirmJobPayment(job.id);
+
+    const current = await marketplace.getJob(job.id);
+    expect(current?.status).toBe("open");
+    expect(await marketplace.listOpenJobs()).toEqual([current]);
+    expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+
+    // 金额只取付款记录（price / fee），不是网关或 webhook 回传值
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    const entries = await marketplace.getLedger();
+    expect(
+      entries.map((e) => ({
+        at: e.at,
+        from: e.from,
+        to: e.to,
+        amount: e.amount,
+        jobId: e.jobId,
+        memo: e.memo,
+      })),
+    ).toEqual([
+      {
+        at: clock.now(),
+        from: "REQUESTER:r1",
+        to: `SECURED:${job.id}`,
+        amount: payment.price,
+        jobId: job.id,
+        memo: "Secured Amount",
+      },
+      {
+        at: clock.now(),
+        from: "REQUESTER:r1",
+        to: "FEE",
+        amount: payment.fee,
+        jobId: job.id,
+        memo: "Service Fee",
+      },
+    ]);
+
+    // 重复调用：Job 已不在 pendingPayment，什么都不做
+    await marketplace.confirmJobPayment(job.id);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("Organization 名下的 Job 确认支付：from 用 orgId（REQUESTER:<orgId>），记账照付款记录", async () => {
+    const { marketplace, repo, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 8_000, fee: 400 },
+    );
+
+    await marketplace.confirmJobPayment(job.id);
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await marketplace.getLedger()).map((e) => [e.from, e.amount]),
+    ).toEqual([
+      [`REQUESTER:${org.id}`, 8_000],
+      [`REQUESTER:${org.id}`, 400],
+    ]);
+  });
+
+  it("settleJobPayment 记账抛错：Job 仍 pendingPayment、不在可抢列表、账本没有分录；重试后恰好两笔且不重复", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+
+    repo.failNextLedgerAppend();
+    await expect(marketplace.confirmJobPayment(job.id)).rejects.toThrow(
+      /ledger append failed/,
+    );
+    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+
+    await marketplace.confirmJobPayment(job.id);
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    // 再来一次也不重复
+    await marketplace.confirmJobPayment(job.id);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+});
+
+describe("confirm / fail 的边界：数据异常与已结算的 Job 都是安全 no-op（#692）", () => {
+  function awaitingPaymentJob(requesterId: string): NewJob {
+    return {
+      requesterId,
+      title: "Paint a fence",
+      description: { text: "Front fence.", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open" as const,
+      publishedAt: NOW,
+    };
+  }
+
+  it("pendingPayment 却没有付款记录：confirmJobPayment 抛错并记日志（只写 jobId），Job 不变、账本没有分录", async () => {
+    const { marketplace, repo } = await setup();
+    // saveJob 不写付款记录：造出「pendingPayment 但没有付款记录」的数据异常
+    const job = await repo.saveJob({
+      ...awaitingPaymentJob("r1"),
+      status: "pendingPayment",
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(marketplace.confirmJobPayment(job.id)).rejects.toThrow(
+        /no payment record/,
+      );
+      expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+      expect(await marketplace.listOpenJobs()).toEqual([]);
+      expect(await marketplace.getLedger()).toEqual([]);
+      // 日志只写 jobId，不带其他数据
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls).toEqual([
+        [`job ${job.id} awaiting payment has no payment record`],
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("对 open 或 paymentFailed 的 Job 调用 confirm / fail 都是 no-op：状态、账本、通知都不动", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+    await marketplace.confirmJobPayment(job.id);
+
+    // open 的 Job：两个入口都不动
+    await marketplace.failJobPayment(job.id);
+    await marketplace.confirmJobPayment(job.id);
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    expect(notifier.items).toEqual([]);
+
+    // paymentFailed 的 Job：同样不动
+    const failed = await repo.saveJobAwaitingPayment(
+      awaitingPaymentJob("r2"),
+      { price: 5_000, fee: 250 },
+    );
+    await marketplace.failJobPayment(failed.id);
+    const notificationsAfterFail = notifier.items.length;
+    await marketplace.failJobPayment(failed.id);
+    await marketplace.confirmJobPayment(failed.id);
+    expect((await marketplace.getJob(failed.id))?.status).toBe("paymentFailed");
+    expect(notifier.items).toHaveLength(notificationsAfterFail);
+    expect(await marketplace.getLedger()).toHaveLength(2);
+  });
+
+  it("存量 open Job 没有付款记录（#517 之前的发布路径）：confirm 重放是 no-op，不抛错、不记日志（#692 审查）", async () => {
+    const { marketplace, repo } = await setup();
+    // saveJob 不写付款记录：模拟旧扣款路径发布、已经 open 的存量 Job
+    const job = await repo.saveJob(awaitingPaymentJob("r1"));
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(marketplace.confirmJobPayment(job.id)).resolves.toBeUndefined();
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect(await marketplace.getLedger()).toEqual([]);
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("不存在的 Job：confirm / fail 都不抛错、什么都不做", async () => {
+    const { marketplace } = await setup();
+    await expect(marketplace.confirmJobPayment("job-missing")).resolves.toBeUndefined();
+    await expect(marketplace.failJobPayment("job-missing")).resolves.toBeUndefined();
+    expect(await marketplace.getLedger()).toEqual([]);
   });
 });
