@@ -2,24 +2,32 @@
 // 组件渲染 RequesterShell 并把页面放进 <Outlet/>。导航项照 MASTER.md 第 6 节
 //（结构同 app/routes/dev.ui.tsx 的 requesterNav / requesterMobileNav）：
 // 已实现的页面（我的工单、发布）给 to，没有页面的（收藏、账单）不进导航。
+// #837 起顶栏右侧（发布按钮与用户菜单之间）挂通知铃铛（未读数角标），
+// loader 每次导航都查一次未读数（一条 count 查询，不在进程里缓存——
+// 多实例约束）。
 import { Outlet, useLoaderData, useLocation } from "react-router";
 import type { Route } from "./+types/requester";
 
 import { requireRole } from "../auth/session.server";
+import { getServerNotifier } from "../core/marketplace.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import { NotificationBell } from "../ui/notification-bell";
 import { requesterNavItems } from "../ui/role-navs";
 import { RequesterShell } from "../ui/shell-requester";
 
 export async function loader({ request }: Route.LoaderArgs) {
-  await requireRole(request, "requester");
+  const user = await requireRole(request, "requester");
   const lang = await getLang(request);
-  return { lang };
+  const unreadCount = await getServerNotifier().unreadCount(user.id);
+  return { lang, unreadCount };
 }
 
 export default function RequesterLayout() {
-  const { lang } = useLoaderData<typeof loader>();
+  const { lang, unreadCount } = useLoaderData<typeof loader>();
   const { pathname } = useLocation();
+  // 只喂 { lang } 的渲染测试缺这个键：按 0 兜底（角标不显示）。
+  const unread = unreadCount ?? 0;
 
   // PC 顶栏与手机底栏是同一组入口的两套摆法（共用 helper 见
   // app/ui/role-navs.ts）。当前项按页面切换（#799）：发布页高亮发布项，
@@ -31,6 +39,15 @@ export default function RequesterLayout() {
       ? "postJob"
       : "myJobs";
 
+  // 铃铛的 aria-label：有未读时带数（占位符替换照 worker.tsx 的写法），
+  // 没有时复用 common.ui.notifications，不在字典里另写一份。
+  const bellLabel =
+    unread > 0
+      ? t(lang, "notifications.bell.labelWithCount")
+          .split("{count}")
+          .join(String(unread))
+      : t(lang, "common.ui.notifications");
+
   return (
     <RequesterShell
       nav={nav}
@@ -41,6 +58,13 @@ export default function RequesterLayout() {
       userMenuLabel={t(lang, "common.ui.userMenu")}
       navLabel={t(lang, "requester.shell.navLabel")}
       mobileNavLabel={t(lang, "requester.shell.mobileNavLabel")}
+      headerActions={
+        <NotificationBell
+          to="/requester/notifications"
+          unreadCount={unread}
+          label={bellLabel}
+        />
+      }
     >
       <Outlet />
     </RequesterShell>

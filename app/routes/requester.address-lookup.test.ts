@@ -1,0 +1,681 @@
+// /requester/address-lookup 的 action 契约（#829，#441 拆 2/3）：走公开的
+// 表单接口，repository.server 换内存 fake，address-lookup.server 换
+// FakeAddressLookup（记录调用参数，供「不调上游」断言）。写法照
+// app/routes/requester.jobs.new.test.ts；门禁用例照
+// app/routes/operator.categories.test.ts。凭据配置的用例（真模块 +
+// vi.stubEnv）单独放在 requester.address-lookup.config.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route } from "./+types/requester.address-lookup";
+import { FakeAddressLookup, InMemoryRepository } from "../core/fakes";
+import type { AddressDetails, AddressSuggestion } from "../core/ports";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
+
+const state = vi.hoisted(() => ({
+  repo: undefined as InMemoryRepository | undefined,
+  lookup: undefined as FakeAddressLookup | undefined,
+}));
+
+vi.mock("../db/repository.server", async () => {
+  const { InMemoryRepository } = await import("../core/fakes");
+  return {
+    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    closeServerRepository: async () => {},
+  };
+});
+
+vi.mock("../address/address-lookup.server", async () => {
+  const { FakeAddressLookup } = await import("../core/fakes");
+  return {
+    getServerAddressLookup: () =>
+      (state.lookup ??= new FakeAddressLookup()),
+  };
+});
+
+async function loadRoutes() {
+  vi.resetModules();
+  const route = await import("./requester.address-lookup");
+  const { commitLogin } = await import("../auth/session.server");
+  return { route, commitLogin };
+}
+
+function actionArgs(
+  body: BodyInit,
+  headers: Record<string, string> = {},
+  options: { url?: string } = {},
+): Route.ActionArgs {
+  // Origin 默认带上（同站 http://x）；跨站用例经 headers 覆盖成别站。
+  return {
+    request: new Request(options.url ?? "http://x/requester/address-lookup", {
+      method: "post",
+      body,
+      headers: { Origin: "http://x", ...headers },
+    }),
+    context: {},
+  } as Route.ActionArgs;
+}
+
+const LOOKUP_URL = "http://x/requester/address-lookup";
+const LOOKUP_DATA_URL = "http://x/requester/address-lookup.data";
+
+function lookupForm(fields: Record<string, string>): FormData {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) {
+    form.set(name, value);
+  }
+  return form;
+}
+
+/** action 里 data() 的返回（DataWithResponseInit），写法同 login.test.ts。 */
+type ActionResult = { data: unknown; init: ResponseInit };
+
+/** 抛出的重定向与 403 捕下来，返回抛出的值。 */
+async function catchThrown(fn: () => Promise<unknown>) {
+  let caught: unknown;
+  try {
+    await fn();
+  } catch (error) {
+    caught = error;
+  }
+  return caught;
+}
+
+async function loginRequester() {
+  const { route, commitLogin } = await loadRoutes();
+  await state.repo!.createUser({
+    id: "requester-1",
+    phone: "+64210000001",
+    role: "requester",
+  });
+  const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+  return { route, commitLogin, cookie };
+}
+
+/** 候选与详情 fixture：Mount Wellington 映射用例的数据（nz-suburbs 193 行）。 */
+function mountWellingtonFixture() {
+  const suggestions: AddressSuggestion[] = [
+    { id: "pxid-1", label: "2/15 Queen St, Mount Wellington, Auckland 1062" },
+  ];
+  const addresses: Record<string, AddressDetails> = {
+    "pxid-1": {
+      street: "2/15 Queen St",
+      suburb: "Mt Wellington",
+      city: "auckland",
+      postcode: "1062",
+    },
+  };
+  return new FakeAddressLookup(suggestions, addresses);
+}
+
+beforeEach(() => {
+  state.repo = new InMemoryRepository();
+  state.lookup = new FakeAddressLookup();
+});
+
+describe("/requester/address-lookup action：权限门禁", () => {
+  it("未登录：302 到 /login?redirectTo=%2Frequester%2Faddress-lookup", async () => {
+    const { route } = await loadRoutes();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(lookupForm({ intent: "suggest", q: "Queen St" })),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Frequester%2Faddress-lookup",
+    );
+    expect(state.lookup!.suggestQueries).toEqual([]);
+  });
+
+  it("未登录的 .data 请求：同样 302，redirectTo 剥掉 .data 后缀", async () => {
+    const { route } = await loadRoutes();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(lookupForm({ intent: "resolve", id: "pxid-1" }), {}, {
+          url: LOOKUP_DATA_URL,
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(
+      "/login?redirectTo=%2Frequester%2Faddress-lookup",
+    );
+  });
+
+  // 门禁不能只挡页面：Worker 与两档 Operator 直接请求、.data 请求都 403。
+  it.each([
+    { label: "Worker", id: "worker-1", phone: "+64210000002", role: "worker" as const },
+    {
+      label: "Operator（general）",
+      id: "operator-2",
+      phone: "+64210000005",
+      role: "operator" as const,
+      operatorPermission: "general" as const,
+    },
+    {
+      label: "Operator（finance）",
+      id: "operator-1",
+      phone: "+64210000004",
+      role: "operator" as const,
+      operatorPermission: "finance" as const,
+    },
+  ])(
+    "$label：直接请求与 .data 请求都 403，不调上游",
+    async ({ id, phone, role, operatorPermission }) => {
+      const { route, commitLogin } = await loadRoutes();
+      await state.repo!.createUser({
+        id,
+        phone,
+        role,
+        ...(operatorPermission === undefined ? {} : { operatorPermission }),
+      });
+      const cookie = await commitLogin(new Request("http://x/"), id);
+
+      for (const url of [LOOKUP_URL, LOOKUP_DATA_URL]) {
+        const caught = await catchThrown(() =>
+          route.action(
+            actionArgs(lookupForm({ intent: "suggest", q: "Queen St" }), {
+              Cookie: cookie,
+            }, { url }),
+          ),
+        );
+
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      }
+      expect(state.lookup!.suggestQueries).toEqual([]);
+      expect(state.lookup!.detailsIds).toEqual([]);
+    },
+  );
+
+  it("跨站 POST：403 Response，不调上游", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const response = (await route.action(
+      actionArgs(lookupForm({ intent: "suggest", q: "Queen St" }), {
+        Cookie: cookie,
+        Origin: "https://evil.example",
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(403);
+    expect(state.lookup!.suggestQueries).toEqual([]);
+    expect(state.lookup!.detailsIds).toEqual([]);
+  });
+});
+
+describe("/requester/address-lookup action：suggest", () => {
+  it("Requester 查询：200，返回候选列表，q 以 trim 后的串发给上游", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = mountWellingtonFixture();
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "suggest", q: "  Queen  " }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({
+      status: "ok",
+      suggestions: [
+        { id: "pxid-1", label: "2/15 Queen St, Mount Wellington, Auckland 1062" },
+      ],
+    });
+    expect(state.lookup!.suggestQueries).toEqual(["Queen"]);
+  });
+
+  it("q 缺失：空候选（200），不调上游", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "suggest" }), { Cookie: cookie }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(state.lookup!.suggestQueries).toEqual([]);
+  });
+});
+
+describe("/requester/address-lookup action：resolve", () => {
+  it("上游详情映射到 LINZ 规范名：Mt Wellington + auckland → Mount Wellington + Auckland", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = mountWellingtonFixture();
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id: "pxid-1" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({
+      status: "ok",
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Mount Wellington",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+    expect(state.lookup!.detailsIds).toEqual(["pxid-1"]);
+  });
+
+  it("suburb 为空（乡村地址）：{status:\"unmatched\"}，不回上游原名", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = new FakeAddressLookup(
+      [{ id: "pxid-rural", label: "123 Rural Rd, Whanganui 4471" }],
+      {
+        "pxid-rural": {
+          street: "123 Rural Rd",
+          suburb: "",
+          city: "Whanganui",
+          postcode: "4471",
+        },
+      },
+    );
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id: "pxid-rural" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "unmatched" });
+    expect(state.lookup!.detailsIds).toEqual(["pxid-rural"]);
+  });
+
+  it("suburb 在 LINZ 表查不到：{status:\"unmatched\"}，不回上游原名", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = new FakeAddressLookup(
+      [{ id: "pxid-x", label: "1 Nowhere St, Auckland 1062" }],
+      {
+        "pxid-x": {
+          street: "1 Nowhere St",
+          suburb: "Nowhere",
+          city: "Auckland",
+          postcode: "1062",
+        },
+      },
+    );
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id: "pxid-x" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "unmatched" });
+  });
+});
+
+describe("/requester/address-lookup action：Cache-Control", () => {
+  // 直接 POST 资源路由时 React Router 不走 headers() 导出，只有 .data
+  // 请求经过它：action 的每个 data() 都要自带 no-store。
+  it("suggest ok / unavailable、resolve ok / unmatched 的 init.headers 都带 private, no-store", async () => {
+    const { route, cookie } = await loginRequester();
+    const call = async (fields: Record<string, string>) =>
+      (await route.action(
+        actionArgs(lookupForm(fields), { Cookie: cookie }),
+      )) as unknown as ActionResult;
+    const cacheControl = (result: ActionResult) =>
+      new Headers(result.init.headers).get("Cache-Control");
+
+    state.lookup = mountWellingtonFixture();
+    const suggestOk = await call({ intent: "suggest", q: "Queen" });
+    const resolveOk = await call({ intent: "resolve", id: "pxid-1" });
+    state.lookup.setUnavailable();
+    const suggestUnavailable = await call({ intent: "suggest", q: "Queen" });
+
+    expect(suggestOk.data).toMatchObject({ status: "ok" });
+    expect(suggestUnavailable.data).toEqual({ status: "unavailable" });
+    expect(resolveOk.data).toMatchObject({ status: "ok" });
+    for (const result of [suggestOk, suggestUnavailable, resolveOk]) {
+      expect(cacheControl(result)).toBe("private, no-store");
+    }
+
+    // resolve unmatched：用 LINZ 表查不到的 suburb。
+    state.lookup = new FakeAddressLookup([], {
+      "pxid-x": {
+        street: "1 Nowhere St",
+        suburb: "Nowhere",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+    const unmatched = await call({ intent: "resolve", id: "pxid-x" });
+    expect(unmatched.data).toEqual({ status: "unmatched" });
+    expect(cacheControl(unmatched)).toBe("private, no-store");
+  });
+});
+
+describe("/requester/address-lookup action：服务不可用", () => {
+  it("suggest 与 resolve 都返回 {status:\"unavailable\"}（200）", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = mountWellingtonFixture();
+    state.lookup.setUnavailable();
+
+    const suggest = (await route.action(
+      actionArgs(lookupForm({ intent: "suggest", q: "Queen" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+    const resolve = (await route.action(
+      actionArgs(lookupForm({ intent: "resolve", id: "pxid-1" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(suggest.init.status).toBe(200);
+    expect(suggest.data).toEqual({ status: "unavailable" });
+    expect(resolve.init.status).toBe(200);
+    expect(resolve.data).toEqual({ status: "unavailable" });
+  });
+});
+
+describe("/requester/address-lookup action：intent", () => {
+  it("未知 intent：400 {status:\"invalid\"}，不调上游", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const result = (await route.action(
+      actionArgs(lookupForm({ intent: "delete", q: "Queen St" }), {
+        Cookie: cookie,
+      }),
+    )) as unknown as ActionResult;
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ status: "invalid" });
+    expect(state.lookup!.suggestQueries).toEqual([]);
+    expect(state.lookup!.detailsIds).toEqual([]);
+  });
+
+  it("intent 缺失或为 File（非字符串）：同样 400", async () => {
+    const { route, cookie } = await loginRequester();
+    const noIntent = new FormData();
+    const fileIntent = new FormData();
+    fileIntent.set("intent", new File(["x"], "intent.txt"));
+
+    for (const form of [noIntent, fileIntent]) {
+      const result = (await route.action(
+        actionArgs(form, { Cookie: cookie }),
+      )) as unknown as ActionResult;
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ status: "invalid" });
+    }
+    expect(state.lookup!.suggestQueries).toEqual([]);
+  });
+});
+
+describe("/requester/address-lookup action：q 的长度边界（trim 后）", () => {
+  /** 登录一次、多次查询：同一测试里反复登录会撞手机号唯一约束。 */
+  async function loggedInSuggest() {
+    const { route, cookie } = await loginRequester();
+    return async (q: string): Promise<ActionResult & { calls: number }> => {
+      const result = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q }), { Cookie: cookie }),
+      )) as unknown as ActionResult;
+      return { ...result, calls: state.lookup!.suggestQueries.length };
+    };
+  }
+
+  it("2 个字符：空候选，不调上游", async () => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest("ab");
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  it("101 个字符：空候选，不调上游", async () => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest("a".repeat(101));
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  it("3 个与 100 个字符：放行，调用上游", async () => {
+    const suggest = await loggedInSuggest();
+    const min = await suggest("abc");
+    expect(min.data).toEqual({ status: "ok", suggestions: [] });
+    expect(min.calls).toBe(1);
+
+    const max = await suggest("a".repeat(100));
+    expect(max.data).toEqual({ status: "ok", suggestions: [] });
+    expect(max.calls).toBe(2);
+  });
+
+  // 原串长度上限 200 在 trim 之前检查：101 个前导空格 + 100 个字母，
+  // trim 后正好 100（长度合法），靠原串上限挡下（去掉它这条会变红）。
+  it("原串 201 个字符（trim 后 100）：空候选，不调上游", async () => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest(" ".repeat(101) + "a".repeat(100));
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  it("合法的 \"2/15 Queen St\" 与 \"Ōtāhuhu\"：放行，调用上游", async () => {
+    const suggest = await loggedInSuggest();
+    const slash = await suggest("2/15 Queen St");
+    expect(slash.calls).toBe(1);
+    const macron = await suggest("Ōtāhuhu");
+    expect(macron.calls).toBe(2);
+  });
+});
+
+// #949 验收补测：单独锁住票面的三条 q 规则。恶意输入集里带 / 或 // 的串
+// 总会先被别的检查（白名单外字符、长度）挡下，删掉其中任何一条规则测试
+// 仍然全绿，所以这里用只违反一条规则、其余都合法的串逐条测。
+describe("/requester/address-lookup action：q 的单条规则（#949 验收补测）", () => {
+  async function loggedInSuggest() {
+    const { route, cookie } = await loginRequester();
+    return async (q: string): Promise<ActionResult & { calls: number }> => {
+      const result = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q }), { Cookie: cookie }),
+      )) as unknown as ActionResult;
+      return { ...result, calls: state.lookup!.suggestQueries.length };
+    };
+  }
+
+  it.each([
+    ["开头是 /", "/evil.com"],
+    ["trim 后开头是 /", " /evil.com"],
+    ["开头是 //", "//evil.com"],
+    ["中间含 //", "Queen//St"],
+  ])("%s（%j）：空候选，不调上游", async (_name, q) => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest(q);
+    expect(result.init.status).toBe(200);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  // 白名单查 trim 之前的原串：首尾的 TAB、LF、BOM 会被 trim 去掉，
+  // 改成查 trim 之后的串这几条会变红。
+  it.each([
+    ["首部 TAB", "\tQueen St"],
+    ["尾部 LF", "Queen St\n"],
+    ["首部 BOM", "\uFEFFQueen St"],
+  ])("%s：空候选，不调上游", async (_name, q) => {
+    const suggest = await loggedInSuggest();
+    const result = await suggest(q);
+    expect(result.data).toEqual({ status: "ok", suggestions: [] });
+    expect(result.calls).toBe(0);
+  });
+
+  it("白名单内的 ’ 与 &：放行，调用上游", async () => {
+    const suggest = await loggedInSuggest();
+    expect((await suggest("O’Brien St")).calls).toBe(1);
+    expect((await suggest("Smith & Sons Rd")).calls).toBe(2);
+  });
+});
+
+describe("/requester/address-lookup action：恶意输入（app/test/malicious-inputs）", () => {
+  // 各类别的串都过不了白名单 / 长度 / 形状检查：结果是空候选或
+  // unmatched（与打错字行为一致，不泄露校验细节），并且不打上游。
+  const stringCategories = [
+    controlChars,
+    slashBackslash,
+    protocolAndAt,
+    nonAsciiLookalikes,
+    emptyAndLong,
+  ].flat();
+
+  it.each(stringCategories.map(({ label, value }) => ({ label, value })))(
+    "suggest：q=$label → 空候选（200），不调上游",
+    async ({ value }) => {
+      const { route, cookie } = await loginRequester();
+
+      const result = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q: value }), {
+          Cookie: cookie,
+        }),
+      )) as unknown as ActionResult;
+
+      expect(result.init.status).toBe(200);
+      expect(result.data).toEqual({ status: "ok", suggestions: [] });
+      expect(state.lookup!.suggestQueries).toEqual([]);
+    },
+  );
+
+  it.each(stringCategories.map(({ label, value }) => ({ label, value })))(
+    "resolve：id=$label → unmatched（200），不调上游",
+    async ({ value }) => {
+      const { route, cookie } = await loginRequester();
+
+      const result = (await route.action(
+        actionArgs(lookupForm({ intent: "resolve", id: value }), {
+          Cookie: cookie,
+        }),
+      )) as unknown as ActionResult;
+
+      expect(result.init.status).toBe(200);
+      expect(result.data).toEqual({ status: "unmatched" });
+      expect(state.lookup!.detailsIds).toEqual([]);
+    },
+  );
+
+  // FormData 里能出现的非字符串字段值是 File：与 nonStrings 同口径，
+  // 校验函数自己拒（不靠 form.get 的类型巧合）。
+  it("q / id 为 File（非字符串字段值）：空候选 / unmatched，不调上游", async () => {
+    const { route, cookie } = await loginRequester();
+    const qForm = lookupForm({});
+    qForm.set("intent", "suggest");
+    qForm.set("q", new File(["x"], "q.txt"));
+    const idForm = lookupForm({});
+    idForm.set("intent", "resolve");
+    idForm.set("id", new File(["x"], "id.txt"));
+
+    const suggest = (await route.action(
+      actionArgs(qForm, { Cookie: cookie }),
+    )) as unknown as ActionResult;
+    const resolve = (await route.action(
+      actionArgs(idForm, { Cookie: cookie }),
+    )) as unknown as ActionResult;
+
+    expect(suggest.data).toEqual({ status: "ok", suggestions: [] });
+    expect(resolve.data).toEqual({ status: "unmatched" });
+    expect(state.lookup!.suggestQueries).toEqual([]);
+    expect(state.lookup!.detailsIds).toEqual([]);
+  });
+});
+
+describe("parseLookupQuery × 恶意输入用例集", () => {
+  it.each(
+    [controlChars, slashBackslash, protocolAndAt, nonAsciiLookalikes, emptyAndLong]
+      .flat()
+      .map(({ label, value }) => ({ label, value })),
+  )("$label：一律返回 undefined", async ({ value }) => {
+    const { route } = await loadRoutes();
+    expect(route.parseLookupQuery(value)).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", async ({ value }) => {
+    const { route } = await loadRoutes();
+    expect(route.parseLookupQuery(value)).toBeUndefined();
+  });
+});
+
+describe("parseLookupId × 恶意输入用例集", () => {
+  it.each(
+    [controlChars, slashBackslash, protocolAndAt, nonAsciiLookalikes, emptyAndLong]
+      .flat()
+      .map(({ label, value }) => ({ label, value })),
+  )("$label：一律返回 undefined", async ({ value }) => {
+    const { route } = await loadRoutes();
+    expect(route.parseLookupId(value)).toBeUndefined();
+  });
+
+  it.each(nonStrings)("$label：一律返回 undefined，不抛错", async ({ value }) => {
+    const { route } = await loadRoutes();
+    expect(route.parseLookupId(value)).toBeUndefined();
+  });
+
+  it("合法 pxid 放行：带 . _ - 的 1–64 位；65 位与带空白的拒（不 trim）", async () => {
+    const { route } = await loadRoutes();
+    expect(route.parseLookupId("2-.F.1W.p.0Bnrq")).toBe("2-.F.1W.p.0Bnrq");
+    expect(route.parseLookupId("a")).toBe("a");
+    expect(route.parseLookupId("A".repeat(64))).toBe("A".repeat(64));
+    expect(route.parseLookupId("A".repeat(65))).toBeUndefined();
+    expect(route.parseLookupId(" pxid-1 ")).toBeUndefined();
+  });
+});
+
+describe("地址片段不写进 console（#441 决定 3 同款）", () => {
+  function spyConsole() {
+    return (["log", "error", "warn", "info", "debug"] as const).map((method) =>
+      vi.spyOn(console, method).mockImplementation(() => {}),
+    );
+  }
+
+  it("suggest 与 resolve 的全部调用参数不含地址片段与详情", async () => {
+    const { route, cookie } = await loginRequester();
+    state.lookup = mountWellingtonFixture();
+    // 「去掉检查就变红」：action 里加一句 console.log(q) 会让这里变红。
+    const secrets = ["Queen", "2/15 Queen St", "Mt Wellington", "auckland"];
+    const spies = spyConsole();
+
+    try {
+      const suggest = (await route.action(
+        actionArgs(lookupForm({ intent: "suggest", q: "Queen" }), {
+          Cookie: cookie,
+        }),
+      )) as unknown as ActionResult;
+      const resolve = (await route.action(
+        actionArgs(lookupForm({ intent: "resolve", id: "pxid-1" }), {
+          Cookie: cookie,
+        }),
+      )) as unknown as ActionResult;
+
+      expect(suggest.init.status).toBe(200);
+      expect(resolve.init.status).toBe(200);
+      for (const spy of spies) {
+        const output = JSON.stringify(spy.mock.calls);
+        for (const secret of secrets) {
+          expect(output).not.toContain(secret);
+        }
+      }
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  });
+});

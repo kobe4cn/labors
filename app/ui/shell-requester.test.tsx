@@ -101,6 +101,19 @@ describe("RequesterShell responsive", () => {
     );
   });
 
+  it("headerActions 渲染在发布按钮与用户菜单之间（#837 通知铃铛的位置）", () => {
+    const html = renderToStaticMarkup(
+      <RequesterShell {...SHELL_PROPS} headerActions={<p>BELL</p>}>
+        <p>Sample content</p>
+      </RequesterShell>,
+    );
+
+    expect(html).toContain("BELL");
+    const bell = html.indexOf("BELL");
+    expect(bell).toBeGreaterThan(html.indexOf("Post a job"));
+    expect(bell).toBeLessThan(html.indexOf('aria-label="Account menu"'));
+  });
+
   it("postJobTo 有值时顶栏「发布工单」渲染为链接（仍是 primary、手机隐藏）", () => {
     // 链接变体走 react-router 的 Link，需要 router 上下文（createRoutesStub 提供）。
     const Stub = createRoutesStub([

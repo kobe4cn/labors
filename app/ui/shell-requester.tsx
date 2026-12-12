@@ -43,6 +43,7 @@ export function RequesterShell({
   userMenuLabel,
   navLabel,
   mobileNavLabel,
+  headerActions,
   layout = "responsive",
   children,
 }: {
@@ -58,6 +59,8 @@ export function RequesterShell({
   userMenuLabel: string;
   navLabel: string;
   mobileNavLabel: string;
+  /** 顶栏右侧的动作区（发布按钮与用户菜单之间），如通知铃铛（#837）。 */
+  headerActions?: React.ReactNode;
   layout?: "responsive" | "mobile";
   children: React.ReactNode;
 }) {
@@ -108,6 +111,8 @@ export function RequesterShell({
           {!forceMobile && (
             <PostJobButton to={postJobTo} label={postJobLabel} />
           )}
+          {/* 通知铃铛等顶栏动作：在发布按钮与用户菜单之间（MASTER.md 第 6 节）。 */}
+          {headerActions}
           <button
             type="button"
             aria-label={userMenuLabel}

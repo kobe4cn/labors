@@ -418,6 +418,11 @@ async function main(): Promise<number> {
       AWS_SMS_ACCESS_KEY_ID: "e2e-fake",
       AWS_SMS_SECRET_ACCESS_KEY: "e2e-fake-secret",
       AWS_SMS_ORIGINATION_IDENTITY: "e2e-fake-pool",
+      // ADDRESSFINDER_* 显式置空（#949 验收）：readAddressEnv 在变量缺键时会读
+      // 本地 .env，配了真 Key 时测试会真打 AddressFinder（违反 #441「测试和
+      // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
+      ADDRESSFINDER_KEY: "",
+      ADDRESSFINDER_SECRET: "",
     });
     console.log(`生产服务就绪：${appOrigin}`);
 

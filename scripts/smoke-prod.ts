@@ -206,6 +206,11 @@ class ProdServer {
           AWS_SMS_ACCESS_KEY_ID: "smoke-fake",
           AWS_SMS_SECRET_ACCESS_KEY: "smoke-fake-secret",
           AWS_SMS_ORIGINATION_IDENTITY: "smoke-fake-pool",
+          // ADDRESSFINDER_* 显式置空（#949 验收）：readAddressEnv 在变量缺键时会读
+          // 本地 .env，配了真 Key 时测试会真打 AddressFinder（违反 #441「测试和
+          // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
+          ADDRESSFINDER_KEY: "",
+          ADDRESSFINDER_SECRET: "",
           ...envOverrides,
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -506,6 +511,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       `/requester/jobs/${job.id}`,
       // Requester 的通知列表页（#654）。
       "/requester/notifications",
+      // Requester 的地址查询资源路由（#829）：无页面，只收 POST。
+      "/requester/address-lookup",
       "/operator",
       "/operator/categories",
       "/operator/categories/x",
