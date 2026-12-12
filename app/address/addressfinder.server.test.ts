@@ -159,7 +159,7 @@ describe("createAddressFinderLookup · suggest", () => {
 });
 
 describe("createAddressFinderLookup · details", () => {
-  it("正常路径：GET metadata，pxid / format / key / secret 在查询参数里；street 取 a 的第一个逗号前段，suburb / city / postcode 取对应字段", async () => {
+  it("正常路径：GET metadata，pxid / format / key / secret 在查询参数里；street 取 a 剥掉末尾城市段 / suburb 段后的部分，suburb / city / postcode 取对应字段", async () => {
     const fetchMock = vi.fn(
       async (_url: string, _init: RequestInit) =>
         metadataResponse({
@@ -197,14 +197,49 @@ describe("createAddressFinderLookup · details", () => {
 
   it("缺 suburb / city / postcode 字段（乡村地址等）按空串，street 仍取得到", async () => {
     const fetchMock = vi.fn(
-      async () => metadataResponse({ a: "RD 1, Kaeo 0496" }),
+      async () => metadataResponse({ a: "123 Some Road, RD 1, Kaeo 0496" }),
     );
     const lookup = createLookup(fetchMock);
 
     await expect(lookup.details("pxid-rd")).resolves.toEqual({
       ok: true,
-      address: { street: "RD 1", suburb: "", city: "", postcode: "" },
+      address: { street: "123 Some Road", suburb: "", city: "", postcode: "" },
     });
+  });
+
+  it.each([
+    [
+      "带单元号：保留单元号段，剥掉 suburb 和城市段",
+      { a: "Flat 2, 10 Smith Street, Mount Eden, Auckland 1024", suburb: "Mount Eden" },
+      "Flat 2, 10 Smith Street",
+    ],
+    [
+      "suburb 名不同于城市",
+      { a: "1 Queen Street, Auckland Central, Auckland 1010", suburb: "Auckland Central" },
+      "1 Queen Street",
+    ],
+    [
+      "乡村投递段 RD n，没有 suburb 字段",
+      { a: "123 Some Road, RD 1, Kaeo 0496" },
+      "123 Some Road",
+    ],
+    [
+      "正常路径",
+      { a: "1 Bayswater Lane, Bayswater, Auckland 0620", suburb: "Bayswater" },
+      "1 Bayswater Lane",
+    ],
+    [
+      "suburb 比较不区分大小写",
+      { a: "1 Bayswater Lane, BAYSWATER, Auckland 0620", suburb: "Bayswater" },
+      "1 Bayswater Lane",
+    ],
+  ])("street 从 a 末尾剥掉非街道段（%s）", async (_label, fields, street) => {
+    const fetchMock = vi.fn(async () => metadataResponse(fields));
+    const lookup = createLookup(fetchMock);
+
+    const result = await lookup.details("pxid-1");
+
+    expect(result).toMatchObject({ ok: true, address: { street } });
   });
 
   it("空白 id：不打上游，返回 { ok: false }", async () => {
@@ -251,7 +286,8 @@ describe("createAddressFinderLookup · details", () => {
     ["缺 a", () => metadataResponse({ suburb: "Bayswater", city: "Auckland" })],
     ["a 不是字符串", () => metadataResponse({ a: 42 })],
     ["a 没有逗号（分不出街道部分）", () => metadataResponse({ a: "1 Bayswater Lane" })],
-    ["a 的街道部分是空白", () => metadataResponse({ a: "  , Bayswater, Auckland 0620" })],
+    ["a 只有 suburb 和城市段（剥完是空串）", () => metadataResponse({ a: "Bayswater, Auckland 0620", suburb: "Bayswater" })],
+    ["a 的街道部分是空白", () => metadataResponse({ a: "  , Bayswater, Auckland 0620", suburb: "Bayswater" })],
   ])("2xx 但结构不对（%s）：返回 { ok: false }，不抛错", async (_label, respond) => {
     const fetchMock = vi.fn(async () => respond());
     const lookup = createLookup(fetchMock);

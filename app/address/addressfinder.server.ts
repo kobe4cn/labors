@@ -127,26 +127,47 @@ function completionsOf(body: unknown): AddressSuggestion[] | undefined {
 }
 
 /**
- * 从 metadata 响应体取地址详情。上游没有单独的街道字段，街道部分取
- * 完整地址 a 的第一个逗号前段（如「1 Bayswater Lane, Bayswater,
- * Auckland 0620」→「1 Bayswater Lane」）；分不出街道（a 缺失、不是
- * 字符串、没有逗号、前段空白）返回 undefined。suburb / city /
- * postcode 缺失按空串（乡村地址常见），映射 LINZ 规范名时自然查不到。
+ * 从 metadata 响应体取地址详情。上游没有单独的街道字段，街道部分从完整
+ * 地址 a 推出：按逗号切开、逐段 trim，从末尾剥掉不属于街道的段——
+ * 先去掉最后一段（城市或城镇加邮编，如「Auckland 1024」「Kaeo 0496」），
+ * 再看此时的最后一段：等于响应里的 suburb（不区分大小写）或是乡村投递段
+ * （「RD 1」）也去掉。剩下的段用「, 」拼回，单元号得以保留（「Flat 2,
+ * 10 Smith Street, Mount Eden, Auckland 1024」→「Flat 2, 10 Smith
+ * Street」）。分不出街道（a 缺失、不是字符串、剥完是空串）返回
+ * undefined。suburb / city / postcode 缺失按空串（乡村地址常见），映射
+ * LINZ 规范名时自然查不到。
  */
 function addressDetailsOf(body: unknown): AddressDetails | undefined {
   if (typeof body !== "object" || body === null) return undefined;
   const fullAddress = (body as { a?: unknown }).a;
   if (typeof fullAddress !== "string") return undefined;
-  const commaIndex = fullAddress.indexOf(",");
-  if (commaIndex < 1) return undefined;
-  const street = fullAddress.slice(0, commaIndex).trim();
-  if (street.length === 0) return undefined;
+  const suburb = stringFieldOrEmpty(body, "suburb");
+  const street = streetPartOf(fullAddress, suburb);
+  if (street === undefined) return undefined;
   return {
     street,
-    suburb: stringFieldOrEmpty(body, "suburb"),
+    suburb,
     city: stringFieldOrEmpty(body, "city"),
     postcode: stringFieldOrEmpty(body, "postcode"),
   };
+}
+
+const RURAL_DELIVERY_SEGMENT = /^RD \d+$/i;
+
+/** 完整地址剥掉末尾的城市段、suburb 段 / 乡村投递段后剩下的街道部分。 */
+function streetPartOf(fullAddress: string, suburb: string): string | undefined {
+  const segments = fullAddress.split(",").map((segment) => segment.trim());
+  segments.pop();
+  const last = segments.at(-1);
+  if (
+    last !== undefined &&
+    ((suburb.length > 0 && last.toLowerCase() === suburb.trim().toLowerCase()) ||
+      RURAL_DELIVERY_SEGMENT.test(last))
+  ) {
+    segments.pop();
+  }
+  const street = segments.join(", ");
+  return street.length === 0 ? undefined : street;
 }
 
 /** 读一个可选的字符串字段：缺失或类型不对按空串。 */
