@@ -8672,3 +8672,165 @@ describe("confirm / fail 的边界：数据异常与已结算的 Job 都是安�
     expect(await marketplace.getLedger()).toEqual([]);
   });
 });
+
+describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回 open（#859，#519 决定 A）", () => {
+  function awaitingPaymentJob(requesterId: string): NewJob {
+    return {
+      requesterId,
+      title: "Move a piano",
+      description: { text: "Piano downstairs.", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      // 故意传 open：saveJobAwaitingPayment 不看传入的 status
+      status: "open" as const,
+      publishedAt: NOW,
+    };
+  }
+
+  it("传一致 intent 的 confirmJobPayment：pendingPayment 转 open、按付款记录记两笔账；正常确认不发通知", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 12_345,
+      fee: 617,
+    });
+    await repo.setJobPaymentIntent(job.id, "pi_859_confirm");
+
+    await marketplace.confirmJobPayment(job.id, "pi_859_confirm");
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+    // 金额只取付款记录的 price / fee
+    expect(
+      (await marketplace.getLedger()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      [`REQUESTER:r1`, `SECURED:${job.id}`, 12_345, "Secured Amount"],
+      [`REQUESTER:r1`, "FEE", 617, "Service Fee"],
+    ]);
+    // jobPaymentSucceeded 只在乱序恢复成功时补发，正常确认不发
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("intent 不一致、或付款记录没有 intent：confirm / fail 都只记一行只含 jobId 的日志，状态、账本、通知都不变", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const mismatch = await repo.saveJobAwaitingPayment(
+      awaitingPaymentJob("r1"),
+      { price: 10_000, fee: 500 },
+    );
+    await repo.setJobPaymentIntent(mismatch.id, "pi_859_mine");
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // confirm 带别人的 intent：不推进、不抛错
+      await marketplace.confirmJobPayment(mismatch.id, "pi_859_other");
+      expect((await marketplace.getJob(mismatch.id))?.status).toBe(
+        "pendingPayment",
+      );
+      // fail 同样忽略
+      await marketplace.failJobPayment(mismatch.id, "pi_859_other");
+      expect((await marketplace.getJob(mismatch.id))?.status).toBe(
+        "pendingPayment",
+      );
+      expect(error.mock.calls).toEqual([
+        [`confirmJobPayment intent mismatch ${mismatch.id}`],
+        [`failJobPayment intent mismatch ${mismatch.id}`],
+      ]);
+
+      // 付款记录没有 intent（setJobPaymentIntent 还没写）：同样忽略
+      const noIntent = await repo.saveJobAwaitingPayment(
+        awaitingPaymentJob("r2"),
+        { price: 10_000, fee: 500 },
+      );
+      await marketplace.confirmJobPayment(noIntent.id, "pi_859_any");
+      expect((await marketplace.getJob(noIntent.id))?.status).toBe(
+        "pendingPayment",
+      );
+      expect(error).toHaveBeenCalledTimes(3);
+      expect(error.mock.calls[2]).toEqual([
+        `confirmJobPayment intent mismatch ${noIntent.id}`,
+      ]);
+    } finally {
+      error.mockRestore();
+    }
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("乱序恢复：failed 先到、succeeded 后到（带一致 intent）——Job 转回 open、付款记录 succeeded、记两笔账、Requester 收到一条 jobPaymentSucceeded；重放不再增加", async () => {
+    const { marketplace, repo, notifier, clock } = await setup();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+    await repo.setJobPaymentIntent(job.id, "pi_859_recover");
+    await marketplace.failJobPayment(job.id, "pi_859_recover");
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+
+    await marketplace.confirmJobPayment(job.id, "pi_859_recover");
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+    expect(
+      (await marketplace.getLedger()).map((e) => [
+        e.at,
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      [
+        clock.now(),
+        `REQUESTER:r1`,
+        `SECURED:${job.id}`,
+        10_000,
+        "Secured Amount",
+      ],
+      [clock.now(), `REQUESTER:r1`, "FEE", 500, "Service Fee"],
+    ]);
+    // 先到的 failed 发过一条 jobPaymentFailed，恢复补发一条
+    // jobPaymentSucceeded（各一条，不重复）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+      { userId: "r1", event: { kind: "jobPaymentSucceeded", jobId: job.id } },
+    ]);
+
+    // 重放（webhook 重投）：settle 与 recover 都没够着，账本和通知不再增加
+    await marketplace.confirmJobPayment(job.id, "pi_859_recover");
+    expect(await marketplace.getLedger()).toHaveLength(2);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "jobPaymentSucceeded"),
+    ).toHaveLength(1);
+  });
+
+  it("通知发送失败不拖垮恢复：Job 照常转 open、账本照记，只记一条日志（kind、jobId 与错误名）", async () => {
+    const { marketplace, repo } = await setup({
+      notifier: new PublishFailsNotifier(),
+    });
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob("r1"), {
+      price: 10_000,
+      fee: 500,
+    });
+    await repo.setJobPaymentIntent(job.id, "pi_859_notify");
+    await marketplace.failJobPayment(job.id, "pi_859_notify");
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.confirmJobPayment(job.id, "pi_859_notify");
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect(await marketplace.getLedger()).toHaveLength(2);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification jobPaymentSucceeded ${job.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+});
