@@ -824,7 +824,6 @@ export const workerCredentials = pgTable(
   ],
 );
 
-
 /**
  * 开放阶段配置（#735，GLOSSARY「Favorite」「Priority Window」）：单行表
  * （id 固定 1，写法同 system_state），默认值由迁移写入（同 tier_rules），

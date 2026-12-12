@@ -90,8 +90,12 @@ export class InMemoryOpenPhaseStore
   }
 
   async listRequesterMarks(ownerId: string): Promise<RequesterMark[]> {
+    // 与 PG 的 ORDER BY worker_id 一致：按 workerId 升序（端口契约）。
+    // 不用 localeCompare：PG 的排序是字节序，localeCompare 会带本地化
+    // 规则，两边可能不一致。
     return [...this.requesterMarks.values()]
       .filter((mark) => mark.ownerId === ownerId)
+      .sort((a, b) => (a.workerId < b.workerId ? -1 : 1))
       .map(copyRequesterMark);
   }
 

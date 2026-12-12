@@ -69,7 +69,7 @@ export interface OpenPhaseRepository {
     ownerId: string,
     workerId: string,
   ): Promise<RequesterMarkKind | undefined>;
-  /** ownerId 名下的全部标记。顺序不做保证，调用方别依赖。 */
+  /** ownerId 名下的全部标记，按 workerId 升序。 */
   listRequesterMarks(ownerId: string): Promise<RequesterMark[]>;
   /** 删掉一条标记（没有标记时是 no-op）。 */
   removeRequesterMark(ownerId: string, workerId: string): Promise<void>;

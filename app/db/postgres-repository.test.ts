@@ -566,6 +566,37 @@ describePg("open_phase_config 预置（迁移写入）", () => {
       },
     ]);
   });
+
+  it("有预置行时 getOpenPhaseConfig 不打告警", async () => {
+    const repo = new PostgresRepository(pool);
+    // vite.config.ts 设了 disableConsoleIntercept: true，spy 要换成空实现
+    // 并在结束时恢复，否则错误输出混进 Vitest 自己的报告。
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await repo.getOpenPhaseConfig();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("空表回落代码默认值并打一条含「默认」的告警", async () => {
+    const repo = new PostgresRepository(pool);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await pool.query("delete from open_phase_config");
+      expect(await repo.getOpenPhaseConfig()).toEqual({
+        ...DEFAULT_OPEN_PHASE_CONFIG,
+      });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(String(errorSpy.mock.calls[0]?.[0])).toContain("默认");
+    } finally {
+      // 预置行必须紧跟着恢复（同一个 finally）：open_phase_config 不进
+      // truncateAll，窗口拖长会让并行的别的用例读到空表。
+      await repo.saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG });
+      errorSpy.mockRestore();
+    }
+  });
 });
 
 describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {

@@ -1799,10 +1799,15 @@ export class PostgresRepository implements Repository {
     // 每次读库（多实例约束：不在进程里缓存配置）。
     const rows = await this.db.select().from(schema.openPhaseConfig);
     // 单行表由迁移写入默认值且不进 truncateAll；行缺失时回落代码常量，
-    // 不让读取方拿不到配置。
-    return rows.length === 0
-      ? { ...DEFAULT_OPEN_PHASE_CONFIG }
-      : openPhaseConfigFromRow(rows[0]);
+    // 不让读取方拿不到配置。空表说明预置行丢了（迁移没跑或被人删），
+    // 每次读到都告警（不加「只打一次」标志：多实例不留跨请求状态）。
+    if (rows.length === 0) {
+      console.error(
+        "[db] open_phase_config 缺少预置行，正在用代码默认值（DEFAULT_OPEN_PHASE_CONFIG）",
+      );
+      return { ...DEFAULT_OPEN_PHASE_CONFIG };
+    }
+    return openPhaseConfigFromRow(rows[0]);
   }
 
   async saveOpenPhaseConfig(config: OpenPhaseConfig): Promise<void> {
