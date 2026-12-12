@@ -143,6 +143,22 @@ const zhTW: Record<keyof typeof enRequester, string> = {
   // 改價 / 取消撞上狀態變化（409）的衝突文案；驗收的見 acceptance.conflict。
   "requester.jobDetail.editConflict":
     "這一單的狀態已變化，無法在這裡改價或取消，重新整理後查看最新狀態。",
+  // 待批准 / 已回應的 Variation 區（#602）：追加金額與追加的平台服務費
+  // 分開展示（ADR 0004 第 4 條），不合併成一個數。
+  "requester.jobDetail.variation.title": "Worker 提出的 Variation",
+  "requester.jobDetail.variation.amountLabel": "追加金額",
+  "requester.jobDetail.variation.noteLabel": "追加說明",
+  "requester.jobDetail.variation.serviceFeeLabel": "追加的平台服務費",
+  // 批准後的兩行（在價格明細下方，無總計行）。
+  "requester.jobDetail.variation.approvedAmountLabel": "已批准的追加金額",
+  "requester.jobDetail.variation.approve": "批准",
+  "requester.jobDetail.variation.reject": "拒絕",
+  "requester.jobDetail.variation.approvedSection":
+    "已批准的 Variation（另行扣款，不含在上方合計中）",
+  "requester.jobDetail.variation.rejected": "已拒絕",
+  // 批准 / 拒絕撞上狀態變化（409）的衝突文案（含滿 2 小時視為已拒絕）。
+  "requester.jobDetail.variation.conflict":
+    "這條 Variation 已無法在這裡回應，重新整理後查看最新狀態。",
 };
 
 export default zhTW;

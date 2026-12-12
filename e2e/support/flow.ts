@@ -234,6 +234,20 @@ export function runE2ePayout(operatorId: string): Promise<Payout> {
 }
 
 /**
+ * Requester 批准待批准的 Variation（#602）：批准要经支付网关补付，e2e
+ * 服务跑在生产构建上没有网关（isPaymentGatewayAvailable() 为 false），
+ * 详情页不渲染「Approve」按钮（loader 的 paymentAvailable），所以由测试
+ * 进程直调真实 approveVariation（fake 网关扣款、真实账本落库），UI 只
+ * 断言批准后的展示；拒绝不需要网关，仍走页面按钮。
+ */
+export function approveVariationE2e(
+  requesterId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().approveVariation(requesterId, assignmentId);
+}
+
+/**
  * 造一条待审核的 Worker Credential（#497 的 Operator 审核页）：Worker
  * 申请页是 #495、还没落地，主链路由测试进程经真实仓库直接插入 pending
  * 申请；证件照片走与 Marketplace 同一个 PHOTO_DIR 的 DiskPhotoStore，
