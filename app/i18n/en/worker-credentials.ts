@@ -34,7 +34,16 @@ export default {
     "One clear photo of the document (JPG or PNG).",
   "worker.credentials.form.submit": "Submit application",
   "worker.credentials.form.submitting": "Submitting…",
-  // 通用提交失败（逐项错误文案在下一张子票）：不带提交值（隐私数据）。
-  "worker.credentials.error.rejected":
-    "We couldn't accept this application. Please check the details and try again.",
+  // 提交失败的逐项错误文案（#621）：只描述问题，不带提交值（隐私数据）。
+  "worker.credentials.error.licenceInvalid":
+    "Enter the licence number using letters, numbers, spaces and hyphens only, 64 characters at most.",
+  "worker.credentials.error.typeUnknown": "Select a credential type.",
+  "worker.credentials.error.typeInactive":
+    "This credential type is no longer accepting applications.",
+  "worker.credentials.error.photoMissing": "Upload a photo of the document.",
+  "worker.credentials.error.photoTooLarge": "The photo must be 10 MB or smaller.",
+  "worker.credentials.error.photoNotImage":
+    "The file must be a JPG, PNG, WebP or HEIC image.",
+  "worker.credentials.error.duplicatePending":
+    "You already have an application of this type under review.",
 };

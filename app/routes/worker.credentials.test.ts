@@ -1,14 +1,16 @@
-// /worker/credentials 的 loader / action 契约（#620，Credential 4a/11）：
-// loader 未登录 302 到 /login、Requester / Operator 403（页面与 .data 请求
-// 都测）；只下发自己的记录，按白名单剔掉 photoRef（隐私数据，照片只给
-// Operator 看）；状态由 credentialState 读取时判定，假时钟构造：提醒期
-// （到期前 30 天内）页面顶部出现到期提醒，过期后「已过期」、提醒消失；
-// 停用类型的历史记录照常显示名称，表单选项只列启用的类型。action（合法
-// multipart 申请）：跨站 POST 先挡 403（throw，不读表单、不存照片、不写
-// 记录）；照片缺失 → 400 通用错误码；Core 的 CredentialApplyRejectedError
-// （恶意执照号、未知 / 停用类型、重复 pending）→ 400，错误不带执照号
-// 原文（隐私数据不进 actionData / 日志）；成功 → 302 回本页 + 一条
-// pending 记录、照片已存。
+// /worker/credentials 的 loader / action 契约（#620，Credential 4a/11；
+// action 的逐项校验 #621，4b/11）：loader 未登录 302 到 /login、
+// Requester / Operator 403（页面与 .data 请求都测）；只下发自己的记录，
+// 按白名单剔掉 photoRef（隐私数据，照片只给 Operator 看）；状态由
+// credentialState 读取时判定，假时钟构造：提醒期（到期前 30 天内）页面
+// 顶部出现到期提醒，过期后「已过期」、提醒消失；停用类型的历史记录照常
+// 显示名称，表单选项只列启用的类型。action（合法 multipart 申请）：跨站
+// POST 先挡 403（throw，不读表单、不存照片、不写记录）；照片与执照号
+// 经 parseCredentialForm 逐项校验（缺失 / 超大 / 非图片、恶意执照号）→
+// 400 + 对应字段的错误码；Core 的 CredentialApplyRejectedError（未知 /
+// 停用类型、重复 pending）按 code 落到对应字段；错误一律不带执照号原文
+// （隐私数据不进 actionData / 日志）；成功 → 302 回本页 + 一条 pending
+// 记录、照片已存。
 // mock 夹具见 app/test/worker-routes.ts；photo store 用测试内共享的
 // InMemoryPhotoStore（.puts 断言「没存照片」，先例 app/core/credential.test.ts）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -21,7 +23,14 @@ import { parseExpiryDate } from "../operator/credential-review-form";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import { InMemoryPhotoStore } from "../core/fakes/photo-store";
 import type { Route } from "./+types/worker.credentials";
-import { controlChars } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -112,15 +121,22 @@ type LoaderData = {
   types: { id: string; name: string }[];
 };
 
-/** createRoutesStub 渲染整页（hydrationData 注入 loaderData）。 */
-function renderPage(Page: ComponentType, loaderData: unknown): string {
+/** createRoutesStub 渲染整页（hydrationData 注入 loaderData / actionData）。 */
+function renderPage(
+  Page: ComponentType,
+  loaderData: unknown,
+  actionData?: unknown,
+): string {
   const Stub = createRoutesStub([
     { id: "page", path: "/worker/credentials", Component: Page },
   ]);
   return renderToStaticMarkup(
     createElement(Stub, {
       initialEntries: ["/worker/credentials"],
-      hydrationData: { loaderData: { page: loaderData } },
+      hydrationData: {
+        loaderData: { page: loaderData },
+        ...(actionData === undefined ? {} : { actionData: { page: actionData } }),
+      },
     }),
   );
 }
@@ -404,24 +420,28 @@ describe("/worker/credentials action：提交申请", () => {
     expect(photoState.store!.puts).toHaveLength(1);
   });
 
-  it("没有照片：400 通用错误码，不写记录、不存照片", async () => {
+  it("没有照片（缺字段与字符串条目）：400 photoMissing，不写记录、不存照片", async () => {
     const { action, commitLogin } = await loadPage();
     const cookie = await workerCookie(commitLogin);
-    const fd = applyForm();
-    fd.delete("photo");
+    const missing = applyForm();
+    missing.delete("photo");
+    const stringEntry = applyForm();
+    stringEntry.set("photo", "not-a-file");
 
-    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
-      data: unknown;
-      init: ResponseInit;
-    };
+    for (const fd of [missing, stringEntry]) {
+      const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+        data: unknown;
+        init: ResponseInit;
+      };
 
-    expect(result.init.status).toBe(400);
-    expect(result.data).toEqual({ error: "rejected" });
-    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
-    expect(photoState.store!.puts).toHaveLength(0);
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ errors: { photo: "photoMissing" } });
+      expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+      expect(photoState.store!.puts).toHaveLength(0);
+    }
   });
 
-  it("照片超过 MAX_PHOTO_BYTES：400 通用错误码，不写记录、不存照片", async () => {
+  it("照片超过 MAX_PHOTO_BYTES：400 photoTooLarge，不写记录、不存照片", async () => {
     const { action, commitLogin } = await loadPage();
     const cookie = await workerCookie(commitLogin);
     const fd = applyForm();
@@ -436,13 +456,36 @@ describe("/worker/credentials action：提交申请", () => {
     };
 
     expect(result.init.status).toBe(400);
-    expect(result.data).toEqual({ error: "rejected" });
+    expect(result.data).toEqual({ errors: { photo: "photoTooLarge" } });
     expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
     expect(photoState.store!.puts).toHaveLength(0);
   });
 
-  it.each(controlChars)(
-    "恶意执照号（$label）：400，不写记录、不存照片，响应不带原文",
+  it("照片不是图片（text/html）：400 photoNotImage，不写记录、不存照片", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const fd = applyForm();
+    // text/html 存进照片库是同源存储型 XSS 的载荷（#319）：Core 对
+    // content-type 不在白名单的照片照存，这一步必须在路由层挡住。
+    fd.set(
+      "photo",
+      new File([new Uint8Array([1])], "licence.html", { type: "text/html" }),
+    );
+
+    const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+      data: unknown;
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ errors: { photo: "photoNotImage" } });
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+    expect(photoState.store!.puts).toHaveLength(0);
+  });
+
+  // 夹在合法前后缀里（EW…123）：长度仍 ≤ 64，被拒只可能是字符本身非法。
+  it.each([...controlChars, ...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "恶意执照号（$label）：400 licenceInvalid，不写记录、不存照片，响应不带原文",
     async ({ value }) => {
       const { action, commitLogin } = await loadPage();
       const cookie = await workerCookie(commitLogin);
@@ -452,13 +495,55 @@ describe("/worker/credentials action：提交申请", () => {
       )) as { data: unknown; init: ResponseInit };
 
       expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ errors: { licenceNumber: "licenceInvalid" } });
       expect(JSON.stringify(result.data)).not.toContain("EW");
       expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
       expect(photoState.store!.puts).toHaveLength(0);
     },
   );
 
-  it("未知类型与停用类型：400，不写记录、不存照片", async () => {
+  // 空串 / 只有空白 / 超长直传原值：包进 EW…123 时空串会拼成合法的 EW123。
+  it.each(emptyAndLong)(
+    "执照号（$label）：400 licenceInvalid，不写记录、不存照片",
+    async ({ value }) => {
+      const { action, commitLogin } = await loadPage();
+      const cookie = await workerCookie(commitLogin);
+
+      const result = (await action(
+        actionArgs(applyForm({ licenceNumber: value }), { Cookie: cookie }),
+      )) as { data: unknown; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ errors: { licenceNumber: "licenceInvalid" } });
+      expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+      expect(photoState.store!.puts).toHaveLength(0);
+    },
+  );
+
+  // FormData 里能出现的非字符串只有 File（append 对数字等强转、Symbol 抛
+  // TypeError）：用 File 代表这一类（先例 app/worker/evidence-form.test.ts）。
+  it.each(nonStrings)(
+    "执照号非字符串（$label，经 FormData 落成 File）：400 licenceInvalid",
+    async () => {
+      const { action, commitLogin } = await loadPage();
+      const cookie = await workerCookie(commitLogin);
+      const fd = applyForm();
+      fd.set(
+        "licenceNumber",
+        new File([new Uint8Array([1])], "licence.txt", { type: "text/plain" }),
+      );
+
+      const result = (await action(actionArgs(fd, { Cookie: cookie }))) as {
+        data: unknown;
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ errors: { licenceNumber: "licenceInvalid" } });
+    },
+  );
+
+  it("未知类型（含未选择的空串）与停用类型：400 typeUnknown / typeInactive，不写记录、不存照片", async () => {
     const { action, commitLogin } = await loadPage();
     const cookie = await workerCookie(commitLogin);
     const repo = workerRouteState.repo!;
@@ -467,19 +552,25 @@ describe("/worker/credentials action：提交申请", () => {
     )!;
     await repo.saveCredentialType({ ...gasfitter, active: false });
 
-    for (const typeId of ["no-such-type", "gasfitter"]) {
+    const cases = [
+      { typeId: "no-such-type", code: "typeUnknown" },
+      // 下拉的占位 option 是空串：服务端不能只靠 required 挡。
+      { typeId: "", code: "typeUnknown" },
+      { typeId: "gasfitter", code: "typeInactive" },
+    ] as const;
+    for (const { typeId, code } of cases) {
       const result = (await action(
         actionArgs(applyForm({ typeId }), { Cookie: cookie }),
       )) as { data: unknown; init: ResponseInit };
 
       expect(result.init.status).toBe(400);
-      expect(result.data).toEqual({ error: "rejected" });
+      expect(result.data).toEqual({ errors: { typeId: code } });
       expect(await repo.listWorkerCredentials("worker-1")).toEqual([]);
       expect(photoState.store!.puts).toHaveLength(0);
     }
   });
 
-  it("同一类型已有 pending：400 duplicate，不写记录、不存照片", async () => {
+  it("同一类型已有 pending：400 duplicatePending（表单级错误码），不写记录、不存照片", async () => {
     const { action, commitLogin } = await loadPage();
     const cookie = await workerCookie(commitLogin);
     await seedCredential("worker-1");
@@ -489,6 +580,7 @@ describe("/worker/credentials action：提交申请", () => {
     )) as { data: unknown; init: ResponseInit };
 
     expect(result.init.status).toBe(400);
+    expect(result.data).toEqual({ errors: { form: "duplicatePending" } });
     // 仍是那一条 pending，没有第二条。
     const records = await workerRouteState.repo!.listWorkerCredentials("worker-1");
     expect(records).toHaveLength(1);
@@ -526,5 +618,65 @@ describe("/worker/credentials action：提交申请", () => {
     expect((caught as Response).status).toBe(403);
     expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
     expect(photoState.store!.puts).toHaveLength(0);
+  });
+});
+
+describe("/worker/credentials 组件：逐项错误提示（#621）", () => {
+  /** 空列表的 loader 数据（错误提示只依赖 actionData，与行数据无关）。 */
+  const emptyPage = {
+    lang: "en",
+    rows: [],
+    types: [{ id: "electrician", name: "Licensed Electrician" }],
+  };
+
+  it("字段错误显示在对应字段下（aria-invalid + 就近文案），不出现表单级 role=alert", async () => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, emptyPage, {
+      errors: { licenceNumber: "licenceInvalid", photo: "photoNotImage" },
+    });
+
+    expect(html).toContain("letters, numbers, spaces and hyphens");
+    expect(html).toContain("must be a JPG, PNG, WebP or HEIC image");
+    // Field 的 error 只挂到出错的控件（aria-invalid），类型下拉不受牵连。
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(2);
+    expect(html).not.toContain('name="typeId" aria-invalid');
+    expect(html).not.toContain('role="alert"');
+  });
+
+  it("typeId 错误挂在类型下拉上，文案区分未知与停用", async () => {
+    const { Page } = await loadPage();
+
+    const unknown = renderPage(Page, emptyPage, {
+      errors: { typeId: "typeUnknown" },
+    });
+    const inactive = renderPage(Page, emptyPage, {
+      errors: { typeId: "typeInactive" },
+    });
+
+    expect(unknown).toContain("Select a credential type.");
+    expect(unknown.match(/aria-invalid="true"/g)).toHaveLength(1);
+    expect(inactive).toContain("no longer accepting applications");
+  });
+
+  it("form 级错误（duplicatePending）用 role=alert 显示，不挂到任何字段", async () => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, emptyPage, {
+      errors: { form: "duplicatePending" },
+    });
+
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("application of this type under review");
+    expect(html).not.toContain('aria-invalid="true"');
+  });
+
+  it("没有错误时：无 aria-invalid、无 role=alert", async () => {
+    const { Page } = await loadPage();
+
+    const html = renderPage(Page, emptyPage);
+
+    expect(html).not.toContain('aria-invalid="true"');
+    expect(html).not.toContain('role="alert"');
   });
 });
