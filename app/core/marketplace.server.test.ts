@@ -17,6 +17,8 @@ const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   production: false,
   poolCalls: 0,
+  repoCalls: 0,
+  marketplaceSms: [] as unknown[],
   stores: [] as WarrantyClaimStore[],
   notifiers: [] as FakeNotifier[],
   smsNotifierDeps: [] as SmsNotifierDeps[],
@@ -26,7 +28,12 @@ const state = vi.hoisted(() => ({
 vi.mock("../db/repository.server", async () => {
   const { InMemoryRepository } = await import("./fakes");
   return {
-    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
+    // repoCalls 计数：真实现第一次调用就建连接池，「缺短信配置时不建池」
+    // 要靠它断言（getServerPool 的计数覆盖不到 getServerRepository）。
+    getServerRepository: () => {
+      state.repoCalls += 1;
+      return (state.repo ??= new InMemoryRepository());
+    },
     // 计数用于断言懒加载：import 模块不能建池（构建期静态执行的约束）。
     getServerPool: () => {
       state.poolCalls += 1;
@@ -117,6 +124,19 @@ vi.mock("../env.server", async () => ({
 // 接线（非生产包、生产不包）；#694 起 publishJob 落 pendingPayment，
 // 真包装的 confirmJobPayment 才把 Job 转 open；withInstantPayment 自身
 // 的行为在 app/core/fakes/instant-payment.test.ts。
+// 记下 createMarketplace 收到的 sms：Requester 侧提醒短信（验收提醒、
+// 过期提醒）走这一路，与 SmsNotifier 的 sms 必须是同一个出口（#796 审查）。
+vi.mock("./marketplace", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./marketplace")>();
+  return {
+    ...actual,
+    createMarketplace: (deps: Parameters<typeof actual.createMarketplace>[0]) => {
+      state.marketplaceSms.push(deps.sms);
+      return actual.createMarketplace(deps);
+    },
+  };
+});
+
 vi.mock("./fakes/instant-payment", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("./fakes/instant-payment")>();
@@ -132,6 +152,8 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.production = false;
   state.poolCalls = 0;
+  state.repoCalls = 0;
+  state.marketplaceSms = [];
   state.stores = [];
   state.notifiers = [];
   state.smsNotifierDeps = [];
@@ -313,6 +335,7 @@ describe("getServerMarketplace", () => {
     // sms 在建池之前先取：报错时不能已经建了数据库连接池；抛错不缓存
     // 单例，再调还是抛。
     expect(state.poolCalls).toBe(0);
+    expect(state.repoCalls).toBe(0);
     expect(() => getServerMarketplace()).toThrow(/AWS_SMS/);
   });
 });
@@ -512,6 +535,9 @@ describe("通知的服务端组装（#538）", () => {
     expect(deps.users).toBe(state.repo);
     // #796：短信出口来自 getServerSmsSender（同一个实例，一条短信出口）。
     expect(deps.sms).toBe(getServerSmsSender());
+    // createMarketplace 的 sms（Requester 侧提醒短信）也是同一个出口。
+    expect(state.marketplaceSms).toHaveLength(1);
+    expect(state.marketplaceSms[0]).toBe(getServerSmsSender());
   });
 });
 

@@ -6,9 +6,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ConsoleSmsSender } from "../sms/console-sms-sender";
-import { closeServerSmsSender } from "../sms/sms-sender.server";
+import { AwsSmsSender } from "../sms/aws-sms-sender";
+import { closeServerSmsSender, getServerSmsSender } from "../sms/sms-sender.server";
 
-const state = vi.hoisted(() => ({ repoFails: false }));
+const state = vi.hoisted(() => ({
+  repoFails: false,
+  otpSms: [] as unknown[],
+}));
+
+// 记下 createOtpService 收到的 sms：断言注入的就是 getServerSmsSender()
+// 那一个实例，而不是另建的（#796 审查：只断言「不抛错」守不住）。
+vi.mock("./otp-service", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./otp-service")>();
+  return {
+    ...actual,
+    createOtpService: (deps: Parameters<typeof actual.createOtpService>[0]) => {
+      state.otpSms.push(deps.sms);
+      return actual.createOtpService(deps);
+    },
+  };
+});
 
 // Repository 用内存替身：不连库就能组装；repoFails 打开时抛「未设置
 // DATABASE_URL」，用来断言依赖的取出顺序（先 sms 后 repo）。
@@ -35,6 +52,7 @@ function stubEmptySmsEnv(): void {
 
 afterEach(async () => {
   state.repoFails = false;
+  state.otpSms = [];
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await closeServerSmsSender();
@@ -54,6 +72,8 @@ describe("getOtpService", () => {
     // 注入的短信出口就是开发回退的 ConsoleSmsSender（真实现会把验证码
     // 打进日志，被 spy 记到），不是各建一个的新实例。
     expect(sendSms).toHaveBeenCalledOnce();
+    expect(state.otpSms).toHaveLength(1);
+    expect(state.otpSms[0]).toBe(getServerSmsSender());
   });
 
   it("生产配齐 4 个 AWS_SMS_*：组装成功（AwsSmsSender 只构造，不发请求）", async () => {
@@ -66,6 +86,10 @@ describe("getOtpService", () => {
     const { getOtpService } = await import("./otp.server");
 
     expect(() => getOtpService()).not.toThrow();
+    // 注入的是 getServerSmsSender() 那个 AwsSmsSender 实例，不是另建的替身。
+    expect(state.otpSms).toHaveLength(1);
+    expect(state.otpSms[0]).toBeInstanceOf(AwsSmsSender);
+    expect(state.otpSms[0]).toBe(getServerSmsSender());
   });
 
   it("生产缺 AWS 短信配置：第一次组装就报缺配置的错误，不被 DATABASE_URL 盖掉", async () => {
