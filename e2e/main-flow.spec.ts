@@ -961,6 +961,35 @@ test.describe.serial("主链路", () => {
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
   });
 
+  // 站内通知 5a（#836，票面 Browser check）：上一用例 requester 回复后
+  // worker-1 收到一条 chatMessage 站内通知（夹具的 marketplace 用
+  // FakeNotifier 不落库，聊天 action 走服务端 PostgresNotifier，所以这一步
+  // 必须排在 requester 回复之后——此前 worker 没有别的通知，未读恰好是 1）。
+  // 顶栏铃铛显示未读角标、aria-label 带数；点铃铛进通知页，点这条通知
+  // 标记已读并跳 Assignment 详情；布局 loader 重跑，角标消失。
+  test("worker-1 顶栏铃铛：未读角标，点通知标记已读后角标消失（#836）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    const bell = page.getByRole("link", { name: "Notifications (1 unread)" });
+    await expect(bell).toBeVisible();
+    await expect(bell).toHaveAttribute("href", "/worker/notifications");
+    // 角标是铃铛链接里唯一的 span，显示未读数。
+    await expect(bell.locator("span")).toHaveText("1");
+
+    await bell.click();
+    await expect(page).toHaveURL("/worker/notifications");
+    const unread = page.locator("[data-unread]");
+    await expect(unread).toHaveCount(1);
+    await unread.click();
+    await expect(page).toHaveURL(`/worker/assignments/${assignmentId}`);
+
+    // 布局 loader 随导航重跑：未读清零，角标消失，aria-label 不再带数。
+    const quiet = page.getByRole("link", { name: "Notifications", exact: true });
+    await expect(quiet).toBeVisible();
+    await expect(quiet.locator("span")).toHaveCount(0);
+  });
+
   test("抢单后：worker-1 的可抢列表里这张单消失，同名的另一张还在", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
