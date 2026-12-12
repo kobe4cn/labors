@@ -1954,6 +1954,49 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     return ctx;
   }
 
+  it("同一 Job 有已放弃的旧 Assignment 时取消：只转当前那条，旧那条不动，整笔退款（#632 review：abandonedAt 过滤）", async () => {
+    const { marketplace, repo, clock, job, assignment: abandoned } =
+      await grabbedPlumbingAssignment();
+    // 造一条已放弃的旧 Assignment（#629 的放弃命令出来前直接走存储）：
+    // withdrawn + abandonedAt，Job 回到 open
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+    const moved = await repo.transitionAssignmentAndJobWithEntries(
+      { ...abandoned, status: "withdrawn", abandonedAt },
+      preconditionOf("grabbed", abandoned),
+      "open",
+      [],
+    );
+    expect(moved).toBeDefined();
+    clock.advance(60_000);
+    const current = await marketplace.grab("w2", job.id);
+
+    clock.advance(60_000);
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(await marketplace.getAssignment(current.id)).toMatchObject({
+      status: "withdrawn",
+    });
+    expect(
+      (await marketplace.getAssignment(current.id))?.abandonedAt,
+    ).toBeUndefined();
+    // 旧那条原样不动（仍是放弃时写下的 abandonedAt）
+    expect(await marketplace.getAssignment(abandoned.id)).toMatchObject({
+      status: "withdrawn",
+      abandonedAt,
+    });
+    const entries = await marketplace.getLedger();
+    expect(entries.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+      }),
+    ]);
+    expect(balances(entries).get(`SECURED:${job.id}`)).toBe(0);
+  });
+
   it("Grab 后、Check-in 前取消：Job 转 cancelled、Assignment 转 withdrawn（不写 abandonedAt），SECURED 净额全额退给 Requester、FEE 不动", async () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
