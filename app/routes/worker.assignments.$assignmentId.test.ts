@@ -455,6 +455,45 @@ describe("/worker/assignments/:assignmentId loader：地址与电话（#577）",
     expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
   });
 
+  it("withdrawn（#616）：退出前拿得到完整地址，退出后只剩 suburb 和 city，没有街道、postcode、电话", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 对照：退出前（checkedIn、Variation 已被拒）仍是完整地址，
+    // 证明下面的 null 来自退出，而不是造数缺字段。
+    const before = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as { address: AddressData };
+    expect(before.address.street).toBe(STREET);
+    expect(before.address.postcode).toBe(POSTCODE);
+
+    await marketplace.withdrawAfterRejectedVariation("worker-1", grabbed.id);
+    const result = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as { address: AddressData };
+
+    expect(result.address).toEqual({
+      street: null,
+      suburb: "Mt Wellington",
+      city: "Auckland",
+      postcode: null,
+    });
+    expect(JSON.stringify(result)).not.toContain(STREET);
+    expect(JSON.stringify(result)).not.toContain(POSTCODE);
+    expect(JSON.stringify(result)).not.toContain(REQUESTER_PHONE);
+  });
+
   it("别的 Worker：页面和 .data 都是 404，响应里没有街道和电话特征串", async () => {
     const { loader, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
