@@ -38,10 +38,11 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  // 先挡来源再动库（同编辑页）；跨站请求在这里 return，不要 throw。
+  // 先挡来源再动库。403 要 throw 交给 ErrorBoundary：return 裸 Response
+  // 会变成 actionData（空 body 解析成 ""），组件取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
-    return forbidden;
+    throw forbidden;
   }
   await requireOperator(request);
   const repo = getServerRepository();
@@ -91,9 +92,14 @@ export default function OperatorCategoryNewPage() {
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
+  // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
+  const formResult =
+    typeof actionData === "object" && actionData !== null
+      ? actionData
+      : undefined;
   // 400（errors + values）时回填用户输入；首次进入是空表单。
-  const filled: NewCategoryValues = actionData?.values ?? EMPTY_NEW_CATEGORY_VALUES;
-  const errors = actionData?.errors ?? {};
+  const filled: NewCategoryValues = formResult?.values ?? EMPTY_NEW_CATEGORY_VALUES;
+  const errors = formResult?.errors ?? {};
   // id / 名称（标识区）与参数字段（复用编辑页文案）各走一套错误码。
   const errorForId = (): string | undefined => {
     const code = errors.id;
