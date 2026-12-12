@@ -13,8 +13,9 @@
 //
 // 全程不读本地 .env（验收标准 2）：本脚本不走 drizzle.config.ts（它会
 // loadEnvFile），传给 build 与服务进程的 APP_ORIGIN、S3_* 等变量逐个
-// 显式给值（S3 给空串，即本地磁盘照片存储）——下游模块只在变量为
-// undefined 时才回落读 .env，显式给值后一条都不会触发。
+// 显式给值（S3 给空串，即本地磁盘照片存储；AWS_SMS_* 给假值，生产组装
+// 要求 4 个全配，#796）——下游模块只在变量为 undefined 时才回落读 .env，
+// 显式给值后一条都不会触发。
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -410,6 +411,13 @@ async function main(): Promise<number> {
       S3_ACCESS_KEY_ID: "",
       S3_SECRET_ACCESS_KEY: "",
       S3_REGION: "",
+      // AWS_SMS_* 给假值（#796）：生产组装要求 4 个全配，假凭据让组装通过、
+      // 不需要真实 AWS。真走到发短信（如发布 Job 后通知 Worker）也只是被
+      // AWS 拒绝，错误由 SmsNotifier 吞掉，不会真发出短信。
+      AWS_SMS_REGION: "ap-southeast-2",
+      AWS_SMS_ACCESS_KEY_ID: "e2e-fake",
+      AWS_SMS_SECRET_ACCESS_KEY: "e2e-fake-secret",
+      AWS_SMS_ORIGINATION_IDENTITY: "e2e-fake-pool",
     });
     console.log(`生产服务就绪：${appOrigin}`);
 

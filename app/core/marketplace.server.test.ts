@@ -7,6 +7,7 @@
 // #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SMS_ENV_VARS } from "../sms/sms-sender.server";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import type { Marketplace } from "./marketplace";
 import type { SmsNotifierDeps } from "./sms-notifier";
@@ -135,8 +136,30 @@ beforeEach(() => {
   state.notifiers = [];
   state.smsNotifierDeps = [];
   state.instantWraps = [];
+  stubEmptySmsEnv();
   vi.resetModules();
 });
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+// #796：组装经 getServerSmsSender 读 AWS_SMS_*。4 个变量都要 stub 成非
+// undefined——留 undefined 的话它会从宿主机 .env 读进值（设成 ""，空串按
+// 「没配」处理，开发环境回退 ConsoleSmsSender）。生产环境的组装用例再
+// 覆盖成假值，否则缺配置直接抛错。
+function stubEmptySmsEnv(): void {
+  for (const name of SMS_ENV_VARS) {
+    vi.stubEnv(name, "");
+  }
+}
+
+function stubFakeSmsEnv(): void {
+  vi.stubEnv("AWS_SMS_REGION", "ap-southeast-2");
+  vi.stubEnv("AWS_SMS_ACCESS_KEY_ID", "test-key");
+  vi.stubEnv("AWS_SMS_SECRET_ACCESS_KEY", "test-secret");
+  vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "test-pool");
+}
 
 describe("getServerMarketplace", () => {
   it("非生产环境：能组装并跑通 publishJob（含 Service Fee 记账）", async () => {
@@ -181,6 +204,7 @@ describe("getServerMarketplace", () => {
     vi.resetModules();
     state.instantWraps = [];
     state.production = true;
+    stubFakeSmsEnv();
     const prod = await import("./marketplace.server");
     const prodMarketplace = prod.getServerMarketplace();
     expect(state.instantWraps).toHaveLength(0);
@@ -189,6 +213,7 @@ describe("getServerMarketplace", () => {
 
   it("生产环境：组装成功，grab 等不动钱的命令照常可用（#49 人的决定 A1）", async () => {
     state.production = true;
+    stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -216,6 +241,7 @@ describe("getServerMarketplace", () => {
 
   it("生产环境：charge / payout 抛「支付网关尚未接入」，且不写库", async () => {
     state.production = true;
+    stubFakeSmsEnv();
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();
     await state.repo!.createUser({
@@ -261,6 +287,33 @@ describe("getServerMarketplace", () => {
     await expect(marketplace.runPayout("operator-1")).rejects.toThrow(
       /支付网关尚未接入/,
     );
+  });
+
+  it("生产缺 AWS 短信配置：getServerMarketplace 第一次组装就抛错，信息含 4 个变量名与「生产」，且不缓存、不建池", async () => {
+    state.production = true;
+    // beforeEach 已把 4 个变量 stub 成空串：生产全不配的场景。
+    const { getServerMarketplace } = await import("./marketplace.server");
+
+    let caught: unknown;
+    try {
+      getServerMarketplace();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    for (const name of SMS_ENV_VARS) {
+      expect(message).toContain(name);
+    }
+    expect(message).toContain("生产");
+    // 错误信息只列变量名，不带任何变量的值（凭据不进日志）。
+    expect(message).not.toContain("test-secret");
+    expect(message).not.toContain("ap-southeast-2");
+    // sms 在建池之前先取：报错时不能已经建了数据库连接池；抛错不缓存
+    // 单例，再调还是抛。
+    expect(state.poolCalls).toBe(0);
+    expect(() => getServerMarketplace()).toThrow(/AWS_SMS/);
   });
 });
 
@@ -445,7 +498,7 @@ describe("通知的服务端组装（#538）", () => {
     const { getServerMarketplace, getServerNotifier } = await import(
       "./marketplace.server"
     );
-    const { ConsoleSmsSender } = await import("../auth/otp.server");
+    const { getServerSmsSender } = await import("../sms/sms-sender.server");
     getServerMarketplace();
 
     expect(state.smsNotifierDeps).toHaveLength(1);
@@ -457,7 +510,8 @@ describe("通知的服务端组装（#538）", () => {
     // 通知页直接用 getServerNotifier，见 #647 指引）。
     expect(deps.inner).toBe(getServerNotifier());
     expect(deps.users).toBe(state.repo);
-    expect(deps.sms).toBeInstanceOf(ConsoleSmsSender);
+    // #796：短信出口来自 getServerSmsSender（同一个实例，一条短信出口）。
+    expect(deps.sms).toBe(getServerSmsSender());
   });
 });
 
