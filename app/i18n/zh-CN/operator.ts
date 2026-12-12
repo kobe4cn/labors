@@ -46,6 +46,11 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryEdit.error.outOfRange": "超出允许的范围。",
   "operator.categoryEdit.error.priceGuideIncomplete": "区间要两端都填，或两端都留空。",
   "operator.categoryEdit.error.priceGuideOrder": "下限不能高于上限。",
+  // 接单所需 Credential（#719）：下拉与 400 固定文案（不带回提交原文）。
+  "operator.categoryEdit.field.requiredCredential": "接单所需资质",
+  "operator.categoryEdit.requiredCredential.none": "不要求",
+  "operator.categoryEdit.requiredCredential.inactiveSuffix": "（已停用）",
+  "operator.categoryEdit.error.requiredCredential": "请从列表中选择资质类型。",
   // Category 新增页（#364）。参数字段的标签和错误码复用
   // operator.categoryEdit.*；Category 按术语表保留英文。
   "operator.categoryNew.metaTitle": "新增 Category · Labors",

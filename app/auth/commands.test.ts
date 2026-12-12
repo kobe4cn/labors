@@ -27,6 +27,7 @@ import {
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import {
   createMarketplace,
+  isGrabRejectedError,
   NothingToPayError,
   type Marketplace,
 } from "../core/marketplace";
@@ -2119,6 +2120,217 @@ describe("命令门面的角色收口", () => {
     await expect(worker.grab(job.id)).resolves.toMatchObject({
       status: "grabbed",
     });
+  });
+
+  // #718（#183 决定 4）：Job 要求 Credential（Category 预置并入的或
+  // Requester 手选的）时，缺有效 Credential 的 Worker 在可抢列表里看不到
+  // 该 Job；详情页直开仍可见、Grab 照旧被 marketplace 以
+  // credentialMissing 拒（#624 的门槛不变）。列表过滤在命令层
+  // visibleOpenJobsForWorker，isJobVisibleToWorker 本身不看 Credential
+  //（getJob / grab 预检共用它，塞进去详情页就变 404 了）。
+  it.each([
+    ["没有对应记录", "none"],
+    ["记录在 pending 状态", "pending"],
+    ["记录被 rejected", "rejected"],
+  ] as const)(
+    "要求 Credential 的 Job（%s 的 Worker）：listOpenJobs / listOpenJobsWithRequesterRating 都不出现，getJob 仍能取到、grab credentialMissing（#718）",
+    async (_label, credentialState) => {
+      const { repo, marketplace } = setup();
+      await saveWorkerProfileFixture(repo, "worker-1");
+      const requester = commandsFor(USERS.requester, marketplace);
+      const worker = commandsFor(USERS.worker, marketplace);
+      if (credentialState !== "none") {
+        for (const typeId of ["plumber", "electrician"]) {
+          await repo.createWorkerCredential({
+            id: `wc-${credentialState}-${typeId}`,
+            workerId: "worker-1",
+            typeId,
+            licenceNumber: `LIC-${typeId}`,
+            photoRef: "photo-1",
+            status: credentialState,
+            ...(credentialState === "rejected"
+              ? { reviewedBy: "operator-1", reviewedAt: NOW }
+              : {}),
+            submittedAt: NOW,
+          });
+        }
+      }
+      // 一张 plumbing：Category 预置并入 plumber（#717）；一张
+      // general-repair 手选 electrician。资料 / 装备 / 地址都满足，
+      // 测的才是 Credential 过滤而不是其他可见性门槛。
+      const plumbing = await requester.publishJob({
+        ...publishInput(),
+        categoryId: "plumbing",
+        address: ADDRESS,
+      });
+      const electrical = await requester.publishJob({
+        ...publishInput(),
+        address: ADDRESS,
+        requiredCredentials: ["electrician"],
+      });
+
+      for (const job of [plumbing, electrical]) {
+        const listed = await worker.listOpenJobs();
+        expect(listed.map((open) => open.id)).not.toContain(job.id);
+        const rated = await worker.listOpenJobsWithRequesterRating();
+        expect(rated.map((open) => open.job.id)).not.toContain(job.id);
+        // 详情页直开不受影响（#183 决定 4）。
+        await expect(worker.getJob(job.id)).resolves.toMatchObject({
+          id: job.id,
+        });
+        // Grab 照旧被拒（#624），拒绝不留副作用：Job 仍 open。
+        const rejection = await worker.grab(job.id).then(
+          () => {
+            throw new Error("expected the grab to be rejected");
+          },
+          (error: unknown) => error,
+        );
+        expect(isGrabRejectedError(rejection)).toBe(true);
+        if (isGrabRejectedError(rejection)) {
+          expect(rejection.code).toBe("credentialMissing");
+        }
+        expect((await repo.getJob(job.id))?.status).toBe("open");
+      }
+    },
+  );
+
+  it("Job 要求多项 Credential、Worker 只持有其中一部分有效的：列表看不到（缺任一项即过滤，#718）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    // 只持有有效的 electrician，没有 plumber。
+    await repo.createWorkerCredential({
+      id: "wc-partial-electrician",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "LIC-electrician",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    // plumbing 预置 plumber（#717），再手选 electrician：手选在前、
+    // 预置在后，要求 ["electrician","plumber"]——持有的是第一项、缺的是
+    // 第二项，只看第一项的实现会漏掉（顺序也断言住，防夹具悄悄失效）。
+    const both = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "plumbing",
+      address: ADDRESS,
+      requiredCredentials: ["electrician"],
+    });
+    expect(both.requiredCredentials).toEqual(["electrician", "plumber"]);
+    // 对照：只要求 electrician 的 Job 能看到（证明过滤看的是缺项，而非一概隐藏）。
+    const electricianOnly = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      requiredCredentials: ["electrician"],
+    });
+
+    const listed = (await worker.listOpenJobs()).map((open) => open.id);
+    expect(listed).toContain(electricianOnly.id);
+    expect(listed).not.toContain(both.id);
+    const rated = (await worker.listOpenJobsWithRequesterRating()).map(
+      (open) => open.job.id,
+    );
+    expect(rated).toContain(electricianOnly.id);
+    expect(rated).not.toContain(both.id);
+  });
+
+  it("Credential 过期后列表同样过滤：推过 expiresAt 前能看到、推过后看不到，getJob 仍能取到（#718）", async () => {
+    const { repo, clock, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const expiresAt = new Date(NOW.getTime() + 24 * 3600_000);
+    for (const typeId of ["plumber", "electrician"]) {
+      await repo.createWorkerCredential({
+        id: `wc-expiring-${typeId}`,
+        workerId: "worker-1",
+        typeId,
+        licenceNumber: `LIC-${typeId}`,
+        photoRef: "photo-1",
+        status: "verified",
+        expiresAt,
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+    }
+    const plumbing = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "plumbing",
+      address: ADDRESS,
+    });
+    const before = await worker.listOpenJobs();
+    expect(before.map((open) => open.id)).toContain(plumbing.id);
+
+    clock.advance(expiresAt.getTime() - NOW.getTime() + 1);
+
+    const after = await worker.listOpenJobs();
+    expect(after.map((open) => open.id)).not.toContain(plumbing.id);
+    // 详情页直开不受影响（#183 决定 4）。
+    await expect(worker.getJob(plumbing.id)).resolves.toMatchObject({
+      id: plumbing.id,
+    });
+  });
+
+  it("持有全部有效 Credential 的 Worker 能看到要求 Credential 的 Job；不要求的 Job 照常可见；Requester / Operator 的列表不受影响（#718）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const operator = commandsFor(USERS.operator, marketplace);
+    const holder = commandsAs(marketplace, "worker", "worker-2");
+    const lacking = commandsFor(USERS.worker, marketplace);
+    for (const typeId of ["plumber", "electrician"]) {
+      await repo.createWorkerCredential({
+        id: `wc-holder-${typeId}`,
+        workerId: "worker-2",
+        typeId,
+        licenceNumber: `LIC-${typeId}`,
+        photoRef: "photo-1",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+    }
+    const plumbing = await requester.publishJob({
+      ...publishInput(),
+      categoryId: "plumbing",
+      address: ADDRESS,
+    });
+    const electrical = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      requiredCredentials: ["electrician"],
+    });
+    const plain = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const allIds = [plumbing.id, electrical.id, plain.id].sort();
+
+    // 持有全部有效 Credential：三张都在（评分版列表同样）。
+    const holderListed = await holder.listOpenJobs();
+    expect(holderListed.map((open) => open.id).sort()).toEqual(allIds);
+    const holderRated = await holder.listOpenJobsWithRequesterRating();
+    expect(holderRated.map((open) => open.job.id).sort()).toEqual(allIds);
+
+    // 缺 Credential 的 Worker：只剩不要求 Credential 的那张。
+    await expect(lacking.listOpenJobs()).resolves.toMatchObject([
+      { id: plain.id },
+    ]);
+
+    // Requester / Operator 的列表不受影响：三张都在。
+    for (const commands of [requester, operator]) {
+      const listed = await commands.listOpenJobs();
+      expect(listed.map((open) => open.id).sort()).toEqual(allIds);
+    }
   });
 
   it("非本单 Worker 对别人已 Grab、但对自己不可见的单调 getJob 返回 undefined（本单例外只给本单 Worker，#387）", async () => {

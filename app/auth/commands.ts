@@ -51,7 +51,10 @@
 //   Job 在 Operator 端照常可见。待付款 / 支付失败的 Job 对 Worker 同样
 //   按不存在处理（#581）：不出现在可抢列表，getJob / grab 返回
 //   undefined / 404（这两种状态的 Job 不会有 Assignment，本单 Worker
-//   例外不适用）。getJobContact 只有 Worker 能调（#508）：
+//   例外不适用）。Worker 缺 Job 所需有效 Credential 时，该 Job 同样
+//   不出现在可抢列表（#718，口径与 #624 的 Grab 门槛一致）：但 getJob
+//   仍能取到（详情页直开可见），grab 照旧被拒（credentialMissing）。
+//   getJobContact 只有 Worker 能调（#508）：
 //   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
 //   undefined（不泄露原因），其他角色 403。联系方式是敏感数据，
@@ -401,7 +404,9 @@ export interface Commands {
    * 见 app/core/assignment-view.ts）。Worker 的 getJob / listOpenJobs 还
    * 按可见性过滤（#387，ADR 0009）：不可见的 Job 与不存在同样返回
    * undefined；本单 Worker 例外。待付款 / 支付失败的 Job 对 Worker
-   * 同样按不存在处理（#581）。Operator / Requester 不受影响。
+   * 同样按不存在处理（#581）。Worker 的可抢列表还隐藏缺所需有效
+   * Credential 的 Job（#718）：getJob 不受此过滤（详情页直开仍可见），
+   * grab 照旧 credentialMissing（#624）。Operator / Requester 不受影响。
    */
   getJob(id: string): Promise<Job | undefined>;
   /**
@@ -647,17 +652,36 @@ export function commandsFor(
   /**
    * listOpenJobs / listOpenJobsWithRequesterRating 共用的 Worker 分支
    * （#490 起两份可见性过滤合成一份）：按 Service Area / Category / 装备
-   * 过滤（#387，ADR 0009）后用 jobViewFor 裁剪地址。列表和 Worker 资料
-   * 都只查一次，两个命令不重复查。动态 import 的原因同 grab。
+   * 过滤（#387，ADR 0009），再滤掉缺 Job 所需有效 Credential 的 Job
+   * （#718，口径与 #624 的 Grab 门槛一致：validCredentialTypeIdsFor +
+   * missingCredentials），之后用 jobViewFor 裁剪地址。Credential 过滤
+   * 只在列表做，getJob / grab 预检不走这里（详情页直开仍可见，
+   * grab 照旧 credentialMissing，#183 决定 4）。列表、Worker 资料、
+   * 有效 Credential 集合都只查一次，两个命令不重复查。动态 import 的
+   * 原因同 grab（worker-visibility 带 nz-suburbs 大表；
+   * credential-requirement 顺路同写法）。没有任何 Job 带 Credential
+   * 要求时跳过有效集合的查询（绝大多数请求，省一次库查）。
    */
   async function visibleOpenJobsForWorker(): Promise<Job[]> {
     const jobs = await marketplace.listOpenJobs();
-    const [profile, { isJobVisibleToWorker }] = await Promise.all([
-      marketplace.getWorkerProfile(user.id),
-      import("../core/worker-visibility"),
-    ]);
+    const credentialRequired = jobs.some(
+      (job) => (job.requiredCredentials?.length ?? 0) > 0,
+    );
+    const [profile, { isJobVisibleToWorker }, valid, { missingCredentials }] =
+      await Promise.all([
+        marketplace.getWorkerProfile(user.id),
+        import("../core/worker-visibility"),
+        // 有效集合每个请求现查、不缓存：其他实例审核 / 到期要立即生效。
+        credentialRequired
+          ? marketplace.validCredentialTypeIdsFor(user.id)
+          : Promise.resolve(new Set<string>()),
+        import("../core/credential-requirement"),
+      ]);
     return jobs
       .filter((job) => isJobVisibleToWorker(profile, job))
+      .filter(
+        (job) => missingCredentials(job.requiredCredentials, valid).length === 0,
+      )
       .map((job) => jobViewFor(user, job, undefined));
   }
 
