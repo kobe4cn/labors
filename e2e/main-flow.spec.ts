@@ -1762,6 +1762,34 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
+  // 给 Requester 的评分（#589，票面 Browser check）：验收后的 Assignment
+  // 详情出现 1–5 评分表单；提交后表单换成「已评分」与数字，刷新不变。
+  // 评 3 分；这条是 worker-1 打给 Requester 的（被评方不是自己），下面
+  // Tier 卡片的统计不受它影响。
+  test("worker-1 验收后的工单详情：给 Requester 评分，提交后表单换成「已评分」（#589）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/assignments/${assignmentId}`);
+
+    await expect(
+      page.getByRole("heading", { name: "Rate the requester" }),
+    ).toBeVisible();
+    const options = page.getByRole("radio", { name: /^[1-5]$/ });
+    await expect(options).toHaveCount(5);
+    await options.nth(2).check();
+    await page.getByRole("button", { name: "Submit rating" }).click();
+
+    // 提交后重定向回详情：表单消失，「已评分」段落与数字出现（段落是
+    // 「Rated」文案 + 数字的两个节点，用 toContainText 断言数字）。
+    const rated = page.getByText("Rated");
+    await expect(rated).toBeVisible();
+    await expect(rated).toContainText("3");
+    await expect(page.getByRole("radio")).toHaveCount(0);
+    // 刷新后仍是数字、没有表单（一次不可改）。
+    await page.reload();
+    await expect(page.getByText("Rated")).toContainText("3");
+    await expect(page.getByRole("radio")).toHaveCount(0);
+  });
+
   test("第二张 Job：打回 → 重交 → 第二次打回进入 Dispute", async () => {
     const page = requesterPage!;
     // accept 和 dispute 互斥：Dispute 支线用第二张 Job，不与第一张共用
@@ -2096,10 +2124,12 @@ test.describe.serial("主链路", () => {
   });
 
   // #489（Worker「我的」页的 Tier 卡片）：主链路跑到这里 worker-1 恰好
-  // 一张 Job 已验收（第一张）、没有任何评分（评分 UI 尚未接入）——
-  // newcomer、1 单、暂无评分、并发上限 10（e2e 编排按 #482 决定 A
-  // 把 newcomer 上限从默认 3 放宽到 10，卡片读的是实时规则）；下一档 skilled 还差 9 单、
-  // 平均分需达到 4.0。卡片本身只读，不影响下面的资料表单。
+  // 一张 Job 已验收（第一张）——newcomer、1 单、暂无评分、并发上限 10
+  // （e2e 编排按 #482 决定 A 把 newcomer 上限从默认 3 放宽到 10，卡片
+  // 读的是实时规则）；下一档 skilled 还差 9 单、平均分需达到 4.0。前面
+  // #589 的步骤是 worker-1 给 Requester 打分（被评方是 Requester），
+  // 不进这张卡片（ratingSummaryFor 按 rateeId 聚合收到的评分）。
+  // 卡片本身只读，不影响下面的资料表单。
   test("Worker 设置页：Tier 卡片显示当前档与升级缺口（#489）", async () => {
     const page = workerPage!;
     await page.goto("/worker/me");
@@ -2111,9 +2141,14 @@ test.describe.serial("主链路", () => {
       .locator("xpath=..");
     await expect(tierCard).toContainText("Current tier");
     await expect(tierCard).toContainText("Newcomer");
-    await expect(tierCard.getByText("1", { exact: true })).toBeVisible();
-    await expect(tierCard.getByText("No ratings yet")).toBeVisible();
-    await expect(tierCard.getByText("10", { exact: true })).toBeVisible();
+    // 统计行的值按标签定位（已完成单数等多处都是「1」，整卡按文本找
+    // 会命中多个元素）。
+    const stat = (label: string) =>
+      tierCard.getByText(label, { exact: true }).locator("xpath=..").locator("dd");
+    await expect(stat("Completed jobs")).toHaveText("1");
+    await expect(stat("Average rating")).toHaveText("No ratings yet");
+    await expect(stat("Number of ratings")).toHaveText("0");
+    await expect(stat("Concurrent job limit")).toHaveText("10");
     await expect(tierCard).toContainText("Next tier: Skilled");
     await expect(tierCard).toContainText("You still need to complete 9 more jobs");
     await expect(tierCard).toContainText("Your average rating needs to reach 4.0");
