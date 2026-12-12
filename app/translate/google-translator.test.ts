@@ -1,0 +1,140 @@
+// GoogleTranslator 的适配器契约（#805）：Key 只出现在 X-goog-api-key 头，
+// 不进 URL、请求体、报错信息；超时和非 2xx 都抛只带状态信息的
+// TranslateError。沙箱连不到 Google，fetch 全部 stub（写法同
+// app/sms/aws-sms-sender.test.ts 的假 SDK 客户端）。
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { GoogleTranslator, TranslateError } from "./google-translator";
+
+// 测试里的 Key 用明显的假值：一旦哪条路径把它漏进 URL / 日志，
+// 断言能看出来。
+const API_KEY = "fake-google-key-DO-NOT-LEAK";
+
+function okResponse(translatedText: string): Response {
+  return new Response(
+    JSON.stringify({ data: { translations: [{ translatedText }] } }),
+    { status: 200 },
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("GoogleTranslator", () => {
+  it("translate 发 POST：带 X-goog-api-key 头和 text 格式，URL 与请求体不含 Key", async () => {
+    const fetchMock = vi.fn(
+      async (_url: string, _init: RequestInit): Promise<Response> =>
+        okResponse("搬一台冰箱下楼"),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    const translated = await translator.translate(
+      "Move a fridge downstairs",
+      "zh-CN",
+    );
+
+    expect(translated).toBe("搬一台冰箱下楼");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(
+      "https://translation.googleapis.com/language/translate/v2",
+    );
+    expect(url).not.toContain(API_KEY);
+    expect(init.method).toBe("POST");
+    const headers = init.headers as Record<string, string>;
+    expect(headers["X-goog-api-key"]).toBe(API_KEY);
+    expect(headers["content-type"]).toBe("application/json");
+    expect(init.body).toBe(
+      JSON.stringify({ q: "Move a fridge downstairs", target: "zh-CN", format: "text" }),
+    );
+    expect(String(init.body)).not.toContain(API_KEY);
+    // 默认超时 5 秒的信号挂在请求上（advisory lock 期间只占这么久）。
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.signal?.aborted).toBe(false);
+  });
+
+  it("timeoutMs 传 1 时信号很快触发中止", async () => {
+    const fetchMock = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () =>
+            reject(
+              Object.assign(new Error("The operation was aborted"), {
+                name: "TimeoutError",
+              }),
+            ),
+          );
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY, timeoutMs: 1 });
+
+    await expect(translator.translate("hello", "zh-CN")).rejects.toBeInstanceOf(
+      TranslateError,
+    );
+  });
+
+  it("非 2xx 响应抛 TranslateError：只带 HTTP 状态码，message 不含 Key 和正文", async () => {
+    const fetchMock = vi.fn(
+      async () =>
+        // Google 的错误体可能回显请求内容，故意放进去。
+        new Response(`{"error":{"message":"API key ${API_KEY} invalid for 搬冰箱"}}`, {
+          status: 403,
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    let caught: unknown;
+    try {
+      await translator.translate("搬冰箱", "en");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TranslateError);
+    const error = caught as TranslateError;
+    expect(error.status).toBe(403);
+    expect(error.message).toBe("Google 翻译请求失败：HTTP 403");
+    expect(error.message).not.toContain(API_KEY);
+    expect(error.message).not.toContain("搬冰箱");
+    expect((error as { cause?: unknown }).cause).toBeUndefined();
+  });
+
+  it("fetch 抛 AbortError / TimeoutError 时抛 TranslateError：status 为 timeout，message 不含 Key", async () => {
+    for (const name of ["AbortError", "TimeoutError"]) {
+      const fetchMock = vi.fn(() =>
+        Promise.reject(
+          Object.assign(new Error(`aborted ${API_KEY} 搬冰箱`), { name }),
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+      let caught: unknown;
+      try {
+        await translator.translate("搬冰箱", "en");
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(TranslateError);
+      const error = caught as TranslateError;
+      expect(error.status).toBe("timeout");
+      expect(error.message).not.toContain(API_KEY);
+      expect(error.message).not.toContain("搬冰箱");
+    }
+  });
+
+  it("2xx 但响应体缺 data.translations[0].translatedText 时抛 TranslateError", async () => {
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    await expect(translator.translate("搬冰箱", "en")).rejects.toBeInstanceOf(
+      TranslateError,
+    );
+  });
+});
