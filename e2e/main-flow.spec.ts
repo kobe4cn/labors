@@ -1178,7 +1178,11 @@ test.describe.serial("主链路", () => {
   test("worker-1 手机 390：列表滚到底后点进详情，内容区从顶部开始显示（#160）", async () => {
     const page = workerPage!;
     const original = page.viewportSize();
-    await page.setViewportSize({ width: 390, height: 844 });
+    // 高度降到 460：详情页（夹具描述只有一句话）在 844 高下不满一屏，
+    // scrollHeight <= clientHeight 时浏览器会自动把 scrollTop 夹到 0，
+    // 去掉归零也照样通过。560 下可滚范围只有 26px，460 下约 126px；
+    // 下面先断言详情页能滚（> 100）再 poll 归零。
+    await page.setViewportSize({ width: 390, height: 460 });
     try {
       await page.goto("/worker/jobs");
       // 外壳滚动区还是 TabBar 的前一个兄弟节点；root 的内容包裹层也带
@@ -1195,6 +1199,20 @@ test.describe.serial("主链路", () => {
       // 普通 <a>，点了会整页刷新，复现不了本票要修的行为。
       await page.locator('a[href^="/worker/jobs/"]').last().click();
       await expect(page).toHaveURL(/\/worker\/jobs\/[^/]+$/);
+      // 等详情页渲染出来，再确认这一页内容区真的能滚（否则 scrollTop
+      // 会被浏览器夹到 0，归零断言测不到东西）。
+      await expect(
+        page.getByRole("button", { name: "Grab this job" }),
+      ).toBeAttached();
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const scroller = document.querySelector("nav[aria-label]")!
+              .previousElementSibling as HTMLElement;
+            return scroller.scrollHeight - scroller.clientHeight;
+          }),
+        )
+        .toBeGreaterThan(100);
 
       // pathname 变化后归零：effect 在 commit 之后执行，用 poll 等。
       await expect
