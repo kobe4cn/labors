@@ -432,7 +432,7 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (intent === "withdraw") {
     // 免责退出（#403 拆 1/2）：没有要校验的表单字段，直接调命令；
     // 前提不满足（Core 抛普通 Error）由 conflictOrRethrow 重读后判
-    // 409。页面上的按钮与提示在后一张子票。
+    // 409。页面按钮与提示见组件里的被拒卡片（#403 拆 2/2）。
     try {
       await commands.withdrawAfterRejectedVariation(params.assignmentId);
       return redirect(`/worker/assignments/${params.assignmentId}`);
