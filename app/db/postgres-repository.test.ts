@@ -28,6 +28,7 @@ import type {
   Assignment,
   Clock,
   NewJob,
+  RatingSide,
   Repository,
   User,
 } from "../core/ports";
@@ -282,6 +283,48 @@ describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
     expect(rows).toHaveLength(1);
     for (const column of Object.values(rows[0])) {
       expect(column).toBeNull();
+    }
+  });
+});
+
+// getRating 的形状守卫（#588）：id 不过 isPlausibleId、side 不过
+// isRatingSide 时必须在查库前就返回 undefined——不然含 NUL 的串会冒成
+// PG 的 invalid byte sequence 500。spy 在 pool.query 上，去掉守卫就红。
+describePg("getRating 非法 id / side 不发查询（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("含 NUL 的 assignmentId：返回 undefined，pool.query 一次都没调", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(
+        repo.getRating("a\u0000b", "worker"),
+      ).resolves.toBeUndefined();
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("非法 raterSide（大小写不同）：返回 undefined，pool.query 一次都没调", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      await expect(
+        repo.getRating("missing", "Worker" as RatingSide),
+      ).resolves.toBeUndefined();
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
     }
   });
 });

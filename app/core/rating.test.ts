@@ -14,10 +14,11 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import { createMarketplace } from "./marketplace";
-import type { Assignment } from "./ports";
+import type { Assignment, RatingSide } from "./ports";
 import {
   isRatable,
   isRatingRejectedError,
+  isRatingSide,
   rateAssignment,
   RatingRejectedError,
 } from "./rating";
@@ -419,6 +420,31 @@ describe("marketplace 组装接线（#587）", () => {
     });
   });
 
+  it("marketplace.getRating 读回该方评分；另一方没评返回 undefined（#588）", async () => {
+    const { marketplace, assignment } = await acceptedCtx();
+
+    const rating = await marketplace.rateAssignment({
+      raterId: "w1",
+      side: "worker",
+      assignmentId: assignment.id,
+      score: 4,
+    });
+    // 已评分一方：读回整条，与仓库里的一致
+    expect(await marketplace.getRating(assignment.id, "worker")).toEqual(
+      rating,
+    );
+    // 另一方评过而这一方没评（这里是 requester 没评）
+    expect(
+      await marketplace.getRating(assignment.id, "requester"),
+    ).toBeUndefined();
+    // 形状合法但不存在的 Assignment
+    expect(await marketplace.getRating("missing", "worker")).toBeUndefined();
+    // 非法 side：同样按「无评分」返回，不抛错
+    expect(
+      await marketplace.getRating(assignment.id, "Worker" as RatingSide),
+    ).toBeUndefined();
+  });
+
   it("没接 disputes 的 marketplace：disputed 的单即使已结案也按 notAccepted 拒（fail-closed）", async () => {
     const { marketplace, store, disputes, clock, assignment } =
       await disputedCtx();
@@ -517,6 +543,25 @@ describe("isRatable", () => {
     ] as const) {
       expect(isRatable({ status }, disputeOf({ resolvedAt: T0 }))).toBe(false);
     }
+  });
+});
+
+describe("isRatingSide（#588）", () => {
+  it("只接受严格等于 worker / requester", () => {
+    expect(isRatingSide("worker")).toBe(true);
+    expect(isRatingSide("requester")).toBe(true);
+  });
+
+  it.each([
+    { label: "大小写不同（Worker / REQUESTER）", value: "Worker" },
+    { label: "带空格（\" worker\"）", value: " worker" },
+    { label: "空串", value: "" },
+    { label: "null", value: null },
+    { label: "数字 1", value: 1 },
+    { label: "对象 {}", value: {} },
+    { label: '数组 ["worker"]', value: ["worker"] },
+  ])("脏值（$label）一律 false，不抛错", ({ value }) => {
+    expect(isRatingSide(value)).toBe(false);
   });
 });
 
