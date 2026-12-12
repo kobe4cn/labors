@@ -1,5 +1,6 @@
 // 调度进程入口（#662，父票 #560/#511）的纯函数部分：解析 ADVANCE_INTERVAL_MS
-// 环境变量、启动前连库检查（#788）、组装并启动 #559 的 createAdvanceScheduler。
+// 环境变量、启动前连库检查（#788）、组装并启动 #559 的 createAdvanceScheduler、
+// 接 SIGTERM / SIGINT 的优雅退出（#789）。
 // 定时、不重入、单轮失败兜底都在 advance-scheduler.server.ts 里，这里只做
 // 接线和变量校验。
 //
@@ -105,4 +106,49 @@ export async function bootScheduler(deps: {
   }
   deps.start();
   return undefined;
+}
+
+/** 优雅退出等在飞一轮的上限（#789）：给编排器随后的强制终止留余量。 */
+export const SHUTDOWN_TIMEOUT_MS = 25_000;
+
+/**
+ * 生成 SIGTERM / SIGINT 的优雅退出处理器（#789）：停表、等在飞的那一轮
+ * 结束，按时结束后关连接池、exit(0)；超过 timeoutMs 还没结束，由超时回调
+ * 记一行日志（只写信号名和毫秒数，不带业务数据）、exit(1)。超时后不再等
+ * close——pool.end() 会等借出去的连接还回来，可能一直挂住；也不能只让
+ * 超时 Promise 去 race 后再分支：那样超时定时器 late 触发时只是没人理，
+ * 漏掉 clearTimeout 也测不出来。幂等：第二次调用直接返回，所以 CLI 用
+ * process.on 注册（once 会让第二个信号落回 Node 默认处理直接杀进程，退出码
+ * 143/130）。exit 必须注入：测试不能真调 process.exit。
+ */
+export function createShutdown(opts: {
+  scheduler: Pick<AdvanceScheduler, "stop">;
+  close: () => Promise<void>;
+  timeoutMs: number;
+  exit: (code: number) => void;
+  log?: (line: string) => void;
+}): (signal: string) => Promise<void> {
+  const log = opts.log ?? ((line: string) => console.error(line));
+  let stopping = false;
+  return async (signal: string): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      try {
+        log(`[scheduler] 收到 ${signal}，等待本轮结束超过 ${opts.timeoutMs} 毫秒，强制退出`);
+      } catch {
+        // 日志通道自身抛错也不能吞掉 exit(1)（照 runRound 的兜法）。
+      }
+      opts.exit(1);
+    }, opts.timeoutMs);
+    // stop() 永不 reject（advance-scheduler.server.ts 的契约），不用兜。
+    await opts.scheduler.stop();
+    if (timedOut) return;
+    // 不清的话超时回调还会触发 exit(1)（或在进程里白挂 25 秒）。
+    clearTimeout(timeout);
+    await opts.close();
+    opts.exit(0);
+  };
 }
