@@ -32,11 +32,13 @@ export interface GoogleTranslatorOptions {
 }
 
 export class GoogleTranslator implements Translator {
-  private readonly apiKey: string;
+  // ES 私有字段：不可枚举，util.inspect、JSON.stringify 和测试断言的
+  // diff 都打印不出 Key（PR #915 审查）。
+  readonly #apiKey: string;
   private readonly timeoutMs: number;
 
   constructor(options: GoogleTranslatorOptions) {
-    this.apiKey = options.apiKey;
+    this.#apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
@@ -46,7 +48,7 @@ export class GoogleTranslator implements Translator {
       response = await fetch(TRANSLATE_URL, {
         method: "POST",
         headers: {
-          "X-goog-api-key": this.apiKey,
+          "X-goog-api-key": this.#apiKey,
           "content-type": "application/json",
         },
         body: JSON.stringify({ q: text, target: toLang, format: "text" }),

@@ -63,9 +63,14 @@ export function createContentTranslator(
         translator.translate(content.text, to),
       );
     } catch (err) {
-      // 只记错误类型，不带原错误 message（可能回显 Key 或正文）。
+      // 只记错误类型和状态（适配器的 TranslateError 带 HTTP 状态码或
+      // "timeout"，区分 Key 无效 403 / 超额 429 / 超时），不带原错误
+      // message（可能回显 Key 或正文）。
       const errorName = err instanceof Error ? err.name : "unknown";
-      console.warn(`内容翻译失败，显示原文（${errorName}）`);
+      const status = (err as { status?: unknown } | null)?.status;
+      const statusPart =
+        typeof status === "number" || status === "timeout" ? ` ${status}` : "";
+      console.warn(`内容翻译失败，显示原文（${errorName}${statusPart}）`);
       return undefined;
     }
   };

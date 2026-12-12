@@ -125,7 +125,19 @@ describe("GoogleTranslator", () => {
       expect(error.status).toBe("timeout");
       expect(error.message).not.toContain(API_KEY);
       expect(error.message).not.toContain("搬冰箱");
+      // 原错误不能挂在 cause 上：它的 message 回显了 Key 和正文。
+      expect((error as { cause?: unknown }).cause).toBeUndefined();
     }
+  });
+
+  it("Key 不出现在实例的 inspect / JSON 里（断言 diff、日志打印对象时不泄露）", async () => {
+    const { inspect } = await import("node:util");
+    const translator = new GoogleTranslator({ apiKey: API_KEY });
+
+    expect(inspect(translator, { showHidden: true, depth: 5 })).not.toContain(
+      API_KEY,
+    );
+    expect(JSON.stringify(translator)).not.toContain(API_KEY);
   });
 
   it("2xx 但响应体缺 data.translations[0].translatedText 时抛 TranslateError", async () => {

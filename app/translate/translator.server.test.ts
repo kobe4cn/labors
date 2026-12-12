@@ -11,6 +11,18 @@ import {
   getServerTranslator,
 } from "./translator.server";
 
+// 本文件不读宿主机 .env：「undefined」用例会走到 loadEnvFile 分支，
+// 本机 .env 填了真 Key 时用例会失败、断言 diff 还会打印出 Key（PR #915
+// 审查）；顺带也不把 .env 里的 DATABASE_URL 等变量灌进测试进程。
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    existsSync: (path: Parameters<typeof actual.existsSync>[0]) =>
+      path === ".env" ? false : actual.existsSync(path),
+  };
+});
+
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -38,7 +50,9 @@ describe("getServerTranslator", () => {
   });
 
   it("没配（undefined，模拟连 .env 都没有）时返回 null", () => {
-    // 不 stub：变量保持 undefined（沙箱里没有 .env 时 loadEnvFile 也不会跑）。
+    // 显式删掉变量（CI 或宿主机环境里可能设了）；.env 已被上面的 mock 屏蔽。
+    vi.stubEnv("GOOGLE_TRANSLATE_API_KEY", undefined);
+
     expect(getServerTranslator()).toBeNull();
   });
 

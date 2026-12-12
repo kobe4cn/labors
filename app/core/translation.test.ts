@@ -28,31 +28,37 @@ class FlakyTranslator implements Translator {
 
 describe("createContentTranslator", () => {
   it("原文语言与目标语言相同时不调用 Translator，返回 undefined", async () => {
+    // 用真的缓存：抛错的缓存会被 translateContent 的 catch 吞掉，同语言
+    // 判断删了测试也照样绿（PR #915 审查的变异检验）。
     const translator = new RecordingTranslator();
-    const translateContent = createContentTranslator(translator, {
-      getOrCreate: async () => {
-        throw new Error("同语言不应碰缓存");
-      },
-    });
+    const cache = new InMemoryTranslationCache();
+    const getOrCreate = vi.spyOn(cache, "getOrCreate");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const translateContent = createContentTranslator(translator, cache);
 
     await expect(
       translateContent({ text: "你好", lang: "zh-CN" }, "zh-CN"),
     ).resolves.toBeUndefined();
     expect(translator.calls).toHaveLength(0);
+    expect(getOrCreate).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('"zh" 与 "zh-CN" 视为同语言：不调用 Translator，返回 undefined', async () => {
     const translator = new RecordingTranslator();
-    const translateContent = createContentTranslator(translator, {
-      getOrCreate: async () => {
-        throw new Error("同语言不应碰缓存");
-      },
-    });
+    const cache = new InMemoryTranslationCache();
+    const getOrCreate = vi.spyOn(cache, "getOrCreate");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const translateContent = createContentTranslator(translator, cache);
 
     await expect(
       translateContent({ text: "你好", lang: "zh" }, "zh-CN"),
     ).resolves.toBeUndefined();
     expect(translator.calls).toHaveLength(0);
+    expect(getOrCreate).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it("第一次翻译并写缓存，第二次同样内容直接命中：Translator 只调 1 次", async () => {
@@ -120,6 +126,32 @@ describe("createContentTranslator", () => {
     // 原错误 message 回显了正文（boom 修剪树篱 en），不能跟着进日志。
     expect(warn.mock.calls.flat().join(" ")).not.toContain("修剪树篱");
     expect(warn.mock.calls.flat().join(" ")).not.toContain("boom");
+    warn.mockRestore();
+  });
+
+  it("报错带 status（适配器的 TranslateError）时日志记上状态码，区分 403 / 429 / 超时", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (const status of [403, 429, "timeout"] as const) {
+      warn.mockClear();
+      const translateContent = createContentTranslator(
+        {
+          translate: async () => {
+            throw Object.assign(new Error("secret-echo 修剪树篱"), {
+              name: "TranslateError",
+              status,
+            });
+          },
+        },
+        new InMemoryTranslationCache(),
+      );
+
+      await translateContent({ text: "修剪树篱", lang: "zh-CN" }, "en");
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      const line = warn.mock.calls.flat().join(" ");
+      expect(line).toContain(`TranslateError ${status}`);
+      expect(line).not.toContain("secret-echo");
+    }
     warn.mockRestore();
   });
 
