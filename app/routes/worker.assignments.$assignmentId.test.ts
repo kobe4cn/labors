@@ -3573,6 +3573,34 @@ describe("/worker/assignments/:assignmentId 页面：评分表单与「已评分
     },
   );
 
+  // #957 验收补测：Dispute 结案后（loader 给 canRate=true），disputed 的
+  // 单子也显示表单；评过后显示「已评分 N」。状态仍是 disputed。
+  it("disputed 且已结案（canRate=true）未评分：显示评分表单（#957 验收补测）", async () => {
+    const html = await renderRatingPage({
+      status: "disputed",
+      lang: "zh-CN",
+      myRating: null,
+      canRate: true,
+    });
+
+    expect(html).toContain("给发单方评分");
+    expect(html).toContain('name="intent" value="rate"');
+    expect(html.match(/name="score"/g)).toHaveLength(5);
+    expect(html).not.toContain("已评分");
+  });
+
+  it("disputed 且已评分：显示「已评分」和数字，没有评分表单（#957 验收补测）", async () => {
+    const html = await renderRatingPage({
+      status: "disputed",
+      lang: "zh-CN",
+      myRating: 4,
+    });
+
+    expect(html).toContain("已评分");
+    expect(html).toContain(">4</span>");
+    expect(html).not.toContain('name="score"');
+  });
+
   it("字段错误 score=invalid：无效分数文案显示一次（zh-CN）", async () => {
     const html = await renderRatingPage({
       status: "accepted",
