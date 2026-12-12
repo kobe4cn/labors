@@ -208,8 +208,7 @@ export async function action({ request }: Route.ActionArgs) {
     // 已停用 / 格式非法）、requiredEquipment 非法（#381）、送货字段
     // 不合规（#474）或 requiredCredentials 非法（#499：未知 / 已停用 /
     // 格式不合格 / 超过 8 项）拒绝发布：错误落到对应字段、输入原样保留。
-    // 规则只在
-    // Core 一处（都在扣款前），这里只做映射；其他错误照常抛。判定用
+    // 规则只在 Core 一处（都在扣款前），这里只做映射；其他错误照常抛。判定用
     // isPublishJobRejectedError（见该函数注释：测试的模块重置会让
     // instanceof 失效，按 name 兜底）。
     if (!isPublishJobRejectedError(error)) {
