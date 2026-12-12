@@ -67,6 +67,8 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /** 模拟的公网来源：代理后面的站点对外是 https://app.example。 */
 const APP_ORIGIN = "https://app.example";
+/** 模拟的攻击者来源：跨站 POST 检查拿它当 Origin / Referer。 */
+const EVIL_ORIGIN = "https://evil.example";
 /** 模拟代理改写后的 Host 头。 */
 const HOST_HEADER = "app.example";
 /** 写死的测试密钥：不能等于 secret.server.ts 的开发回退值（生产会拒绝）。 */
@@ -768,6 +770,38 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
         `期望 ${expectedPost}，实际 ${post.status}`,
       );
     }
+    // #698 拆 4/4：Operator 表单页的跨站 POST 在生产模式不能是渲染出来的
+    // 5xx。带外站 Origin 的请求到不了 action——先被框架 CSRF 检查挡下
+    // （400），只断言 4xx；只带外站 Referer、不带 Origin 的请求框架放行，
+    // 由 action 第一步的 rejectCrossSitePost throw 403（#816、#817），
+    // 此时还没到 requireOperator 和表单解析，权限档位、表单内容都不影响。
+    // 必须带会话：未登录会先被 302 到登录页，测不到 action。
+    const operatorFormPaths = [
+      "/operator/categories/new",
+      "/operator/categories/plumbing",
+      "/operator/credential-types",
+      "/operator/credentials",
+    ];
+    for (const path of operatorFormPaths) {
+      const crossOrigin = await postForm(port, path, {
+        Cookie: operatorSession,
+        Origin: EVIL_ORIGIN,
+      });
+      check(
+        `跨站 Origin 的 POST ${path} → 4xx（不是 5xx）`,
+        crossOrigin.status >= 400 && crossOrigin.status < 500,
+        `期望 4xx，实际 ${crossOrigin.status}`,
+      );
+      const crossReferer = await postForm(port, path, {
+        Cookie: operatorSession,
+        Referer: `${EVIL_ORIGIN}/attack`,
+      });
+      check(
+        `只带外站 Referer 的 POST ${path} → 403`,
+        crossReferer.status === 403,
+        `期望 403，实际 ${crossReferer.status}`,
+      );
+    }
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
@@ -818,13 +852,13 @@ async function main(): Promise<void> {
   );
 
   await checkRejected("跨站 Origin 的 POST /logout → 4xx 且没有 Set-Cookie", port, {
-    Origin: "https://evil.example",
+    Origin: EVIL_ORIGIN,
   });
   await checkRejected("Origin: null 的 POST /logout → 4xx 且没有 Set-Cookie", port, {
     Origin: "null",
   });
   await checkRejected("只带外站 Referer 的 POST /logout → 4xx 且没有 Set-Cookie", port, {
-    Referer: "https://evil.example/attack",
+    Referer: `${EVIL_ORIGIN}/attack`,
   });
 
   // 同站 POST /login 用 intent=verify 加错误验证码：随机号码在库里没有验证码
@@ -930,7 +964,7 @@ async function main(): Promise<void> {
       + `Set-Cookie ${JSON.stringify(notFoundPost.setCookies)}`,
   );
   const notFoundCrossSite = await postForm(port, "/no-such-page", {
-    Origin: "https://evil.example",
+    Origin: EVIL_ORIGIN,
   });
   check(
     "跨站 POST /no-such-page → 4xx 且无 Set-Cookie（不是 5xx）",
@@ -939,6 +973,25 @@ async function main(): Promise<void> {
       notFoundCrossSite.setCookies.length === 0,
     `期望 4xx 且没有 Set-Cookie，实际 ${notFoundCrossSite.status}，`
       + `Set-Cookie ${JSON.stringify(notFoundCrossSite.setCookies)}`,
+  );
+
+  // /login 不带会话做同样的两组检查（#698 拆 4/4，login CSRF）：带外站
+  // Origin 的由框架 CSRF 检查挡下（400，只断言 4xx）；只带外站 Referer
+  // 的能到 action，第一步的 rejectCrossSitePost 直接 return 403，发生在
+  // 读表单之前，空请求体也能测。
+  const loginCrossOrigin = await postForm(port, "/login", { Origin: EVIL_ORIGIN });
+  check(
+    "跨站 Origin 的 POST /login → 4xx（不是 5xx）",
+    loginCrossOrigin.status >= 400 && loginCrossOrigin.status < 500,
+    `期望 4xx，实际 ${loginCrossOrigin.status}`,
+  );
+  const loginCrossReferer = await postForm(port, "/login", {
+    Referer: `${EVIL_ORIGIN}/attack`,
+  });
+  check(
+    "只带外站 Referer 的 POST /login → 403",
+    loginCrossReferer.status === 403,
+    `期望 403，实际 ${loginCrossReferer.status}`,
   );
 
   // 未登录发畸形请求体（#281 的验收 4）：boundary 与请求体不符的
