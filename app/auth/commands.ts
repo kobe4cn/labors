@@ -5,6 +5,8 @@
 // - 角色映射：requester → publishJob（可选以 Organization 名义）/ accept /
 //   changeJobPrice（可选以 Organization 名义，#390）/ cancelJob（可选以
 //   Organization 名义，#389）/ reject（可选以 Organization 名义）/
+//   rateWorker（#590，给自己已可评 Assignment 的 Worker 打 1–5 分，可选
+//   以 Organization 名义）/
 //   raiseWarrantyClaim（可选以 Organization 名义）/
 //   confirmWarrantyRepair（可选以 Organization 名义）/
 //   registerOrganization / addOrganizationMember /
@@ -204,6 +206,20 @@ export interface Commands {
    * 错误码区分），由路由层映射 404 / 409 / 400。
    */
   rateRequester(assignmentId: string, score: number): Promise<void>;
+  /**
+   * Requester 给自己 Job 上 Assignment 的 Worker 评分（#590，1–5 整数、
+   * 一次不可改；可评状态是 accepted 或 Dispute 已结案）。onBehalfOf 时
+   * 以 Organization 名义（成员关系实时查库，非 Member 403；Organization
+   * 名下的 Job 存的 requesterId 是 orgId，ADR 0007）。不是本 Job 的
+   * Requester 或单不存在 → 404（与看不到这张 Job 一致，判断在分数校验
+   * 之前）；其余被拒抛 RatingRejectedError（app/core/rating.ts，按错误
+   * 码区分），由路由层映射 404 / 409 / 400。
+   */
+  rateWorker(
+    assignmentId: string,
+    score: number,
+    opts?: OnBehalfOfOpts,
+  ): Promise<void>;
   /**
    * Worker 查自己给某张 Assignment 的 Requester 已打的分（#589，「已
    * 评分 N」用）：未评返回 null。只返回数字，不带 Rating 对象（raterId /
@@ -616,6 +632,30 @@ export function commandsFor(
       await marketplace.rateAssignment({
         raterId: user.id,
         side: "worker",
+        assignmentId,
+        score,
+      });
+    },
+    async rateWorker(assignmentId, score, opts) {
+      denyIfNot("requester");
+      // raterId 是会话用户，或 onBehalfOf 解析出的 orgId（非 Member 由
+      // orgIdIfMember 实时查库后抛 403）。Organization 名下的 Job，
+      // Assignment 的 requesterId 是 orgId（Grab 时从 Job 复制），必须
+      // 用解析结果比对——传个人 id 会被 core 判 notParty。
+      const raterId = await requesterIdFor(opts);
+      // 别的 Requester 的单与不存在的 id 同响应（404，写法同
+      // rateRequester）：归属判断必须在 marketplace.rateAssignment 之前
+      // ——core 先校验分数再查 Assignment，「别人的单 + 非法分数」要靠
+      // 这里先挡成 404。
+      const assignment = await marketplace.getAssignment(assignmentId);
+      if (assignment === undefined || assignment.requesterId !== raterId) {
+        throw data(null, { status: 404 });
+      }
+      // RatingRejectedError 原样冒给路由层按错误码映射（写法同
+      // rateRequester）。
+      await marketplace.rateAssignment({
+        raterId,
+        side: "requester",
         assignmentId,
         score,
       });

@@ -8,6 +8,7 @@ import enOperator from "./en/operator";
 import enRating from "./en/rating";
 import enRequester from "./en/requester";
 import enWorker from "./en/worker";
+import enWorkerCredentials from "./en/worker-credentials";
 import zhCnAuth from "./zh-CN/auth";
 import zhCnCategory from "./zh-CN/category";
 import zhCnCommon from "./zh-CN/common";
@@ -16,6 +17,7 @@ import zhCnOperator from "./zh-CN/operator";
 import zhCnRating from "./zh-CN/rating";
 import zhCnRequester from "./zh-CN/requester";
 import zhCnWorker from "./zh-CN/worker";
+import zhCnWorkerCredentials from "./zh-CN/worker-credentials";
 import zhTwAuth from "./zh-TW/auth";
 import zhTwCategory from "./zh-TW/category";
 import zhTwCommon from "./zh-TW/common";
@@ -24,6 +26,7 @@ import zhTwOperator from "./zh-TW/operator";
 import zhTwRating from "./zh-TW/rating";
 import zhTwRequester from "./zh-TW/requester";
 import zhTwWorker from "./zh-TW/worker";
+import zhTwWorkerCredentials from "./zh-TW/worker-credentials";
 
 export const SUPPORTED_LANGS = ["en", "zh-CN", "zh-TW"] as const;
 export type Lang = (typeof SUPPORTED_LANGS)[number];
@@ -37,6 +40,7 @@ const en = {
   ...enOperator,
   ...enRating,
   ...enWorker,
+  ...enWorkerCredentials,
 };
 const zhCN: Record<keyof typeof en, string> = {
   ...zhCnCommon,
@@ -47,6 +51,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnOperator,
   ...zhCnRating,
   ...zhCnWorker,
+  ...zhCnWorkerCredentials,
 };
 const zhTW: Record<keyof typeof en, string> = {
   ...zhTwCommon,
@@ -57,6 +62,7 @@ const zhTW: Record<keyof typeof en, string> = {
   ...zhTwOperator,
   ...zhTwRating,
   ...zhTwWorker,
+  ...zhTwWorkerCredentials,
 };
 
 export const dictionaries: Record<Lang, Record<string, string>> = {
