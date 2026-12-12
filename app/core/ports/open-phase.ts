@@ -14,9 +14,9 @@ export interface OpenPhaseConfig {
 
 /** 一张 Job 的开放阶段截止时间（#735）：发布时按配置算出并存下。 */
 export interface JobOpenPhase {
-  /** Favorite 专属期截止（= 发布时刻 + favoriteMinutes）。 */
+  /** Favorite 专属期截止：发布时刻起算，按 computeOpenPhases 算（含压缩与跳过）。 */
   favoriteUntil: Date;
-  /** Priority Window 截止（= 发布时刻 + priorityMinutes）。 */
+  /** Priority Window 截止：顺接 favoriteUntil（GLOSSARY：接在专属期之后），按 computeOpenPhases 算。 */
   priorityUntil: Date;
 }
 
