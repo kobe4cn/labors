@@ -3,7 +3,12 @@
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
 import type { Cents } from "../money";
-import type { Assignment, LocalizedText, Rating } from "../ports";
+import type {
+  Assignment,
+  LocalizedText,
+  Rating,
+  RatingSide,
+} from "../ports";
 import { checkCapturedAt } from "../photo-capture-time";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
 import { tierForWorker } from "../tier";
@@ -151,6 +156,15 @@ export interface AssignmentCommands {
    * 拿不到 repo，评分必须走这里。
    */
   rateAssignment(input: RateAssignmentInput): Promise<Rating>;
+  /**
+   * 读某一方对某张 Assignment 的评分（#588，页面显示「已评分」用）：
+   * 直接转调 repo（同 getAssignment，不另加规则），已评分返回该条，
+   * 未评分、Assignment 不存在、id / side 形状非法都返回 undefined。
+   */
+  getRating(
+    assignmentId: string,
+    raterSide: RatingSide,
+  ): Promise<Rating | undefined>;
   /**
    * 该 Job 的 Assignment（#164）：assignments.job_id 唯一，最多一条，
    * 没有则 undefined。给查询门面裁剪地址用，Repository 端口上没有
@@ -399,6 +413,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 转调 core（#587）：规则全在 app/core/rating.ts，这里只补上
       // Marketplace 组装层的 Dispute 记录读取（ctx.disputes）。
       return coreRateAssignment(repo, ctx.disputes, input);
+    },
+
+    getRating(assignmentId, raterSide) {
+      return repo.getRating(assignmentId, raterSide);
     },
 
     async getAssignmentForJob(jobId) {

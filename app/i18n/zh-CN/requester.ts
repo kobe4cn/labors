@@ -20,6 +20,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.section.content": "工单内容",
   "requester.postJob.section.schedule": "时间与地点",
   "requester.postJob.section.price": "价格",
+  // 送货字段（#598）：Category 选 delivery（送货 / 取货）时出现；取货
+  // 地址是现有地址四字段（#12 的决定 2），送达地址另起一组。
+  "requester.postJob.section.pickupAddress": "取货地址",
+  "requester.postJob.section.dropoffAddress": "送达地址",
   "requester.postJob.field.title": "工单标题",
   "requester.postJob.field.description": "工单描述",
   "requester.postJob.field.price": "工单价格",
@@ -35,6 +39,14 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.addressSuburb": "城区",
   "requester.postJob.field.addressCity": "城市",
   "requester.postJob.field.addressPostcode": "邮编",
+  // 送货字段（#598）：Pickup Reference 按 GLOSSARY 译「提货单号」。
+  "requester.postJob.field.dropoffStreet": "送达街道地址",
+  "requester.postJob.field.dropoffSuburb": "送达城区",
+  "requester.postJob.field.dropoffCity": "送达城市",
+  "requester.postJob.field.dropoffPostcode": "送达邮编",
+  "requester.postJob.field.pickupReference": "提货单号",
+  "requester.postJob.field.cargoSize": "货物尺寸",
+  "requester.postJob.field.cargoWeightKg": "重量（kg）",
   "requester.postJob.submit": "确认并付款",
   "requester.postJob.testPayment.title": "测试支付",
   "requester.postJob.testPayment.body": "测试支付，不会真实扣款。",
@@ -62,6 +74,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
   "requester.postJob.error.equipmentInvalid":
     "请从列表里选择所需装备（轿车、Ute、厢式货车或拖车）。",
+  // 送货字段的两个错误码（#474/#597）；提货单号与送达地址是隐私数据，
+  // 文案不回显输入值。
+  "requester.postJob.error.deliveryFieldMissing": "请填写这一项。",
+  "requester.postJob.error.deliveryFieldInvalid": "请输入有效的内容。",
   // Price Guide 区间与偏低提示（#395）：金额与百分比在代码里拼在前后半句之间。
   "requester.postJob.priceGuide.rangePrefix": "建议价格区间：",
   "requester.postJob.priceGuide.belowPrefix": "这一价格比建议区间下限低 ",

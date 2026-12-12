@@ -3,6 +3,8 @@
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
 import { GrabRejectedError } from "../../marketplace/assignments";
+import { isPlausibleId } from "../../ids";
+import { isRatingSide } from "../../rating";
 import type {
   Assignment,
   AssignmentPrecondition,
@@ -10,6 +12,7 @@ import type {
   GeoFix,
   NewRating,
   Rating,
+  RatingSide,
   TierRule,
   Variation,
   WorkerTierStats,
@@ -282,6 +285,23 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     }
     const sum = scores.reduce((total, score) => total + score, 0);
     return { average: sum / scores.length, count: scores.length };
+  }
+
+  async getRating(
+    assignmentId: string,
+    raterSide: RatingSide,
+  ): Promise<Rating | undefined> {
+    // 形状守卫（口径同 PG 的 get*）：非法 id / side 按「无评分」返回。
+    if (!isPlausibleId(assignmentId) || !isRatingSide(raterSide)) {
+      return undefined;
+    }
+    // 去重条件与 saveRating 一致：同一 (assignmentId, raterSide) 至多一条
+    const found = this.ratings.find(
+      (rating) =>
+        rating.assignmentId === assignmentId &&
+        rating.raterSide === raterSide,
+    );
+    return found === undefined ? undefined : { ...found };
   }
 
   async listTierRules(): Promise<TierRule[]> {

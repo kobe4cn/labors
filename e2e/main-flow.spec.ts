@@ -326,6 +326,61 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("Car", { exact: true })).toBeVisible();
   });
 
+  // #598：送货字段组只在 Category 选 Delivery 时渲染（条件渲染而非 CSS
+  // 隐藏——改选别的 Category 后请求体里不能带这组字段）。生产构建没有
+  // 支付网关，UI 发布 / 确认步骤走不到（下面的 test.fixme），这里看渲染
+  // 与双语；400 回填与确认步骤的断言由路由测试与浏览器验收覆盖。
+  test("发布页：选 Delivery 出现送货字段与地址小标题，改选 Plumbing 消失（#598）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    const category = page.getByLabel("Category");
+    await category.selectOption("delivery");
+    await expect(page.getByText("Pick-up address")).toBeVisible();
+    await expect(page.getByText("Drop-off address")).toBeVisible();
+    for (const label of [
+      "Drop-off street address",
+      "Drop-off suburb",
+      "Drop-off city",
+      "Drop-off postcode",
+      "Pickup reference",
+      "Size",
+      "Weight (kg)",
+    ]) {
+      await expect(page.getByLabel(label, { exact: true })).toBeVisible();
+    }
+
+    // 改选 Plumbing：字段组与两个小标题都消失，取货地址四字段照常。
+    await category.selectOption("plumbing");
+    await expect(page.getByText("Pick-up address")).toHaveCount(0);
+    await expect(page.getByText("Drop-off address")).toHaveCount(0);
+    for (const name of [
+      "dropoffStreet",
+      "pickupReference",
+      "cargoSize",
+      "cargoWeightKg",
+    ]) {
+      await expect(page.locator(`input[name="${name}"]`)).toHaveCount(0);
+    }
+    await expect(page.getByLabel("Street address")).toBeVisible();
+
+    // zh-CN：小标题与送货字段是中文（下拉 label 也换了，改按 name 选）。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await page.locator('select[name="categoryId"]').selectOption("delivery");
+    await expect(page.getByText("取货地址")).toBeVisible();
+    await expect(page.getByText("送达地址")).toBeVisible();
+    await expect(page.getByLabel("提货单号")).toBeVisible();
+    await expect(page.getByLabel("货物尺寸")).toBeVisible();
+
+    // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。switchLang
+    // 只提交表单、不等跳转：要用英文文案断言等页面稳定，否则下一步的
+    // page.goto 会被这次跳转打断（CI 上「夹具发布 Job」因此稳定失败）。
+    await switchLang(page, "en", "/requester/jobs/new");
+    await expect(
+      page.locator('select[name="categoryId"] option[value="plumbing"]'),
+    ).toHaveText("Plumbing");
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
@@ -846,17 +901,17 @@ test.describe.serial("主链路", () => {
       // skilled 最少完成单数改 12 保存：回本页无报错，输入框是 12，
       // 刷新（重新走 loader 现读）后仍是 12。
       await skilledMin.fill("12");
-      // 先等保存的响应回来再往下走：重定向目标是当前页，下面的 URL /
-      // 输入框断言对旧 DOM 立刻通过，紧跟的 goto 可能在写库提交前发出、
-      // 还会中断在途的 POST，读到旧值（Category 用例没这个问题——它的
-      // 重定向会换 URL，toHaveURL 会真的等导航完成）。
-      const savePost = page.waitForResponse(
-        (response) =>
-          response.request().method() === "POST" &&
-          response.url().includes("/operator/tiers.data"),
-      );
-      await page.getByRole("button", { name: "Save changes" }).click();
-      await savePost;
+      // 等保存的 POST 返回再往下：点击后 URL、输入框、无报错三条断言在
+      // 提交前就已成立，紧接的 page.goto 会打断还在路上的保存（CI 上
+      // 读回 10，见 PR #702）。
+      await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === "POST" &&
+            new URL(res.url()).pathname.startsWith("/operator/tiers"),
+        ),
+        page.getByRole("button", { name: "Save changes" }).click(),
+      ]);
       await expect(page).toHaveURL(/\/operator\/tiers$/);
       await expect(skilledMin).toHaveValue("12");
       await expect(

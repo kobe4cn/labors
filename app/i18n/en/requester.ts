@@ -19,6 +19,10 @@ export default {
   "requester.postJob.section.content": "About the job",
   "requester.postJob.section.schedule": "Time & place",
   "requester.postJob.section.price": "Price",
+  // 送货字段（#598）：Category 选 delivery 时出现。取货地址是现有地址
+  // 四字段（#12 的决定 2），送达地址另起一组；label 带前缀区分。
+  "requester.postJob.section.pickupAddress": "Pick-up address",
+  "requester.postJob.section.dropoffAddress": "Drop-off address",
   "requester.postJob.field.title": "Job title",
   "requester.postJob.field.description": "Description",
   "requester.postJob.field.price": "Job price",
@@ -34,6 +38,15 @@ export default {
   "requester.postJob.field.addressSuburb": "Suburb",
   "requester.postJob.field.addressCity": "City",
   "requester.postJob.field.addressPostcode": "Postcode",
+  // 送货字段（#598）：送达地址四字段的 label 与取货地址区分（watch-out：
+  // 同名会让按 label 文本找元素的断言撞车）。
+  "requester.postJob.field.dropoffStreet": "Drop-off street address",
+  "requester.postJob.field.dropoffSuburb": "Drop-off suburb",
+  "requester.postJob.field.dropoffCity": "Drop-off city",
+  "requester.postJob.field.dropoffPostcode": "Drop-off postcode",
+  "requester.postJob.field.pickupReference": "Pickup reference",
+  "requester.postJob.field.cargoSize": "Size",
+  "requester.postJob.field.cargoWeightKg": "Weight (kg)",
   "requester.postJob.submit": "Confirm and pay",
   "requester.postJob.testPayment.title": "Test payment",
   "requester.postJob.testPayment.body":
@@ -70,6 +83,11 @@ export default {
   // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
   "requester.postJob.error.equipmentInvalid":
     "Choose equipment from the list (car, ute, van or trailer).",
+  // 送货字段的两个错误码（#474/#597，表单 400 与 Core 拒绝同一组）；
+  // Pickup Reference 与送达地址是隐私数据，文案不回显输入值。
+  "requester.postJob.error.deliveryFieldMissing": "This field is required.",
+  "requester.postJob.error.deliveryFieldInvalid":
+    "Enter a valid value for this field.",
   // Price Guide 区间与偏低提示（#395）：t 不支持插值，金额与百分比在代码里
   // 拼在前后半句之间（写法同 acceptance.payPrefix）。
   "requester.postJob.priceGuide.rangePrefix": "Suggested price range: ",

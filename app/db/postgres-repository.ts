@@ -8,6 +8,7 @@ import { IN_PROGRESS_STATUSES } from "../core/grab-limits";
 import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
+import { isRatingSide } from "../core/rating";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type {
@@ -29,6 +30,7 @@ import type {
   OperatorPermission,
   Payout,
   Rating,
+  RatingSide,
   Rejection,
   Repository,
   SystemState,
@@ -1103,6 +1105,29 @@ export class PostgresRepository implements Repository {
       average: rows[0].average === null ? null : Number(rows[0].average),
       count: Number(rows[0].count),
     };
+  }
+
+  async getRating(
+    assignmentId: string,
+    raterSide: RatingSide,
+  ): Promise<Rating | undefined> {
+    // 形状守卫（同 ratingSummaryFor，#588）：id / side 任一不过直接按
+    // 「无评分」返回，不碰数据库（含 NUL 的串会让 PG 抛错）。
+    if (!isPlausibleId(assignmentId) || !isRatingSide(raterSide)) {
+      return undefined;
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.ratings)
+      .where(
+        and(
+          eq(schema.ratings.assignmentId, assignmentId),
+          eq(schema.ratings.raterSide, raterSide),
+        ),
+      )
+      .limit(1);
+    // ratingFromRow 丢掉行里的其余列（如 seq），键与契约的 toEqual 对齐
+    return rows[0] === undefined ? undefined : ratingFromRow(rows[0]);
   }
 
   async listTierRules(): Promise<TierRule[]> {

@@ -302,6 +302,15 @@ const review = {
   addressSuburb: "Ōtāhuhu",
   addressCity: "Auckland",
   addressPostcode: "1062",
+  // 送货字段（#598）：review 夹具本就 categoryId=delivery，带上合法值后
+  // 既有「表单值原样放进 hidden 字段」用例自动覆盖送货 hidden。
+  dropoffStreet: "128 Ponsonby Road",
+  dropoffSuburb: "Ponsonby",
+  dropoffCity: "Auckland",
+  dropoffPostcode: "1011",
+  pickupReference: "PM-1",
+  cargoSize: "2 boxes",
+  cargoWeightKg: "20",
 };
 
 describe("/requester/jobs/new 渲染：确认步骤（#395）", () => {
@@ -593,5 +602,131 @@ describe("/requester/jobs/new 渲染：所需 Equipment（#383）", () => {
     expect(
       html.match(/name="requiredEquipment"/g) ?? [],
     ).toHaveLength(0);
+  });
+});
+
+// #598：送货字段只在 Category 选 Delivery 时渲染（条件渲染而非 CSS 隐藏，
+// 改选别的 Category 后请求体不带这些字段）；400 的送货值回显到对应字段、
+// deliveryFieldMissing / deliveryFieldInvalid 文案落在字段下；确认步骤按
+// DELIVERY_FIELDS 输出 hidden 字段并在摘要卡显示送货信息。
+describe("/requester/jobs/new 渲染：送货字段（#598）", () => {
+  const DELIVERY_INPUT_NAMES = [
+    "dropoffStreet",
+    "dropoffSuburb",
+    "dropoffCity",
+    "dropoffPostcode",
+    "pickupReference",
+    "cargoSize",
+    "cargoWeightKg",
+  ] as const;
+
+  /** 截取某个 name 的第一个 input 标签，断言 maxLength 等属性。 */
+  function inputTag(html: string, name: string): string {
+    return (
+      html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? ""
+    );
+  }
+
+  it("选 Delivery：渲染 7 个送货输入框与取货 / 送达地址小标题（属性对齐服务端上限）", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "delivery" },
+    });
+
+    expect(html).toContain("Pick-up address");
+    expect(html).toContain("Drop-off address");
+    for (const name of DELIVERY_INPUT_NAMES) {
+      expect(html).toContain(`name="${name}"`);
+    }
+    // maxLength 只是体验提示（与服务端共用同一上限：地址 200 / 邮编 4 /
+    // Pickup Reference 64（PICKUP_REFERENCE 的 {1,64}）/ 尺寸 100 /
+    // 重量最多 5 位数字）；送达地址关掉自动填充（浏览器猜的是取货地址
+    // 一类的通用字段）。属性输出顺序由 React 决定，不写死顺序。
+    expect(inputTag(html, "dropoffStreet")).toContain('maxLength="200"');
+    expect(inputTag(html, "dropoffSuburb")).toContain('maxLength="200"');
+    expect(inputTag(html, "dropoffCity")).toContain('maxLength="200"');
+    expect(inputTag(html, "dropoffPostcode")).toContain('maxLength="4"');
+    expect(inputTag(html, "dropoffStreet")).toContain('autoComplete="off"');
+    expect(inputTag(html, "dropoffPostcode")).toContain('autoComplete="off"');
+    expect(inputTag(html, "pickupReference")).toContain('maxLength="64"');
+    expect(inputTag(html, "cargoSize")).toContain('maxLength="100"');
+    expect(inputTag(html, "cargoWeightKg")).toContain('maxLength="5"');
+    expect(inputTag(html, "cargoWeightKg")).toContain('inputMode="numeric"');
+    // 尺寸是单行 input 不是 Textarea（#597 验收：trim 前查不可见字符，
+    // 粘贴的结尾换行会被 Textarea 拒）。
+    expect(html).not.toMatch(/<textarea[^>]*name="cargoSize"/);
+  });
+
+  it("选 Plumbing：不渲染送货输入框与两个地址小标题，取货地址四字段照常", () => {
+    const html = renderNewJob(true, "en", {
+      errors: {},
+      values: { categoryId: "plumbing" },
+    });
+
+    for (const name of DELIVERY_INPUT_NAMES) {
+      expect(html).not.toContain(`name="${name}"`);
+    }
+    expect(html).not.toContain("Pick-up address");
+    expect(html).not.toContain("Drop-off address");
+    expect(html).toContain('name="addressStreet"');
+  });
+
+  it("400 回填：送货值回显到对应字段，deliveryFieldMissing 文案落在 Pickup reference 下", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { pickupReference: "deliveryFieldMissing" },
+      values: {
+        categoryId: "delivery",
+        dropoffStreet: "128 Ponsonby Road",
+        cargoSize: "2 boxes",
+        cargoWeightKg: "20",
+      },
+    });
+
+    expect(html).toContain('value="128 Ponsonby Road"');
+    expect(html).toContain('value="2 boxes"');
+    expect(html).toContain('value="20"');
+    expect(html).toContain("This field is required.");
+  });
+
+  it("zh-CN：小标题是取货 / 送达地址，deliveryFieldInvalid 显示中文文案", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: { cargoSize: "deliveryFieldInvalid" },
+      values: { categoryId: "delivery" },
+    });
+
+    expect(html).toContain("取货地址");
+    expect(html).toContain("送达地址");
+    expect(html).toContain("请输入有效的内容。");
+  });
+
+  it("确认步骤（delivery）：送货字段输出 hidden 并在摘要卡显示送货信息", () => {
+    const html = renderNewJob(true, "en", { review });
+
+    for (const name of DELIVERY_INPUT_NAMES) {
+      expect(html).toContain(`<input type="hidden" name="${name}"`);
+    }
+    expect(html).toContain(
+      '<input type="hidden" name="pickupReference" value="PM-1"',
+    );
+    // 摘要行（label / value 行的 value 是 <span> 里的文本）：Pickup
+    // reference、送达地址四段拼接、尺寸、重量。
+    expect(html).toContain(">PM-1</span>");
+    expect(html).toContain("128 Ponsonby Road, Ponsonby, Auckland, 1011");
+    expect(html).toContain(">2 boxes</span>");
+    expect(html).toContain(">20</span>");
+  });
+
+  it("确认步骤（plumbing）：不输出送货 hidden 字段，摘要没有送货行", () => {
+    const html = renderNewJob(true, "en", {
+      review: { ...review, categoryId: "plumbing" },
+    });
+
+    for (const name of DELIVERY_INPUT_NAMES) {
+      expect(html).not.toContain(`name="${name}"`);
+    }
+    // 普通字段的 hidden 照常。
+    expect(html).toContain('<input type="hidden" name="addressStreet"');
+    expect(html).not.toContain("Pickup reference");
+    expect(html).not.toContain("128 Ponsonby Road, Ponsonby, Auckland, 1011");
   });
 });

@@ -1,7 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { Lang } from "../i18n";
-import { controlChars } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
@@ -25,6 +31,7 @@ import type {
   Job,
   NewJob,
   OtpChallenge,
+  RatingSide,
   Rejection,
   Repository,
   TierRule,
@@ -2231,6 +2238,118 @@ export function repositoryContract(
         count: 1,
       });
     });
+
+    it("getRating 已评分时读回该方整条 Rating；未评、另一方评过而这方没评、Assignment 不存在都返回 undefined", async () => {
+      const assignment = await acceptedAssignment(repo, 1);
+      // 未评分：双方都是 undefined，不抛错
+      expect(await repo.getRating(assignment.id, "worker")).toBeUndefined();
+      expect(
+        await repo.getRating(assignment.id, "requester"),
+      ).toBeUndefined();
+      const byWorker = await repo.saveRating({
+        assignmentId: assignment.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 4,
+        createdAt: PUBLISHED_AT,
+      });
+      // 已评分：读回整条（含 raterId / rateeId；页面侧只下发 score，
+      // 见 ports 的注释），toEqual 严格比对键。
+      expect(await repo.getRating(assignment.id, "worker")).toEqual(byWorker);
+      // 另一方评过而这方没评（这时是 worker 评了、requester 没评）
+      expect(
+        await repo.getRating(assignment.id, "requester"),
+      ).toBeUndefined();
+      const byRequester = await repo.saveRating({
+        assignmentId: assignment.id,
+        raterSide: "requester",
+        raterId: "requester-1",
+        rateeId: "worker-1",
+        score: 5,
+        createdAt: PUBLISHED_AT,
+      });
+      expect(
+        await repo.getRating(assignment.id, "requester"),
+      ).toEqual(byRequester);
+      // Assignment 不存在：形状合法但不存在的 id（不要求是 UUID）
+      expect(await repo.getRating("missing", "worker")).toBeUndefined();
+    });
+
+    // 调用方传来的 assignmentId 直接进仓库（同 ratingSummaryFor，#325）：
+    // 形状非法（含 NUL 让 PG 抛 invalid byte sequence 的串）按「无评分」
+    // 返回、不抛错，PG 那侧守卫不发查询（见 postgres-repository.test.ts）。
+    it.each(controlChars)(
+      "非法形状的 assignmentId（$label）：getRating 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.getRating(value, "worker"),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it.each(slashBackslash)(
+      "斜杠与反斜杠的 assignmentId（$label）：getRating 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.getRating(value, "worker"),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it.each(nonAsciiLookalikes)(
+      "非 ASCII 近形字符的 assignmentId（$label）：getRating 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.getRating(value, "worker"),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it.each(emptyAndLong)(
+      "空串与超长串的 assignmentId（$label）：getRating 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.getRating(value, "worker"),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it.each(nonStrings)(
+      "非字符串的 assignmentId（$label）：getRating 返回 undefined，不抛错",
+      async ({ value }) => {
+        await expect(
+          repo.getRating(value as string, "worker"),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it.each([
+      { label: "大小写不同（Worker）", value: "Worker" },
+      { label: "带空格（\" worker\"）", value: " worker" },
+      { label: "空串", value: "" },
+      { label: "null", value: null },
+      { label: "数字 5", value: 5 },
+      { label: "对象 {}", value: {} },
+      { label: '数组 ["worker"]', value: ["worker"] },
+    ])(
+      "raterSide 不是 worker/requester（$label）：getRating 返回 undefined，不抛错",
+      async ({ value }) => {
+        // 形状合法的 id 配非法 side：同样按「无评分」返回
+        const assignment = await acceptedAssignment(repo, 1);
+        await repo.saveRating({
+          assignmentId: assignment.id,
+          raterSide: "worker",
+          raterId: "worker-1",
+          rateeId: "requester-1",
+          score: 4,
+          createdAt: PUBLISHED_AT,
+        });
+        await expect(
+          repo.getRating(assignment.id, value as RatingSide),
+        ).resolves.toBeUndefined();
+      },
+    );
 
     it("listTierRules 返回默认四行（从低到高，等于 DEFAULT_TIER_RULES）", async () => {
       expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
