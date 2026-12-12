@@ -10,6 +10,7 @@ import type {
   Assignment,
   Job,
   LocalizedText,
+  Organization,
   Payout,
   WorkerCredential,
 } from "../../app/core/ports";
@@ -161,6 +162,26 @@ function publishMainFlowJob(
     // 所需 Credential（#501）：undefined 时整个键不带。
     ...(requiredCredentials !== undefined ? { requiredCredentials } : {}),
   });
+}
+
+/**
+ * 造一个 Organization（#748）：requester-1 当 admin Member，走真实仓库的
+ * 单事务创建（#247）。种子里没有 Organization，主链路要自己造。以其名义
+ * 发布 Job 用 publishE2eJob(org.id, …)：Organization 单的 requesterId 就是
+ * orgId（ADR 0007），publishJob 不校验 requester 是不是用户、jobs 表也无
+ * 该外键（app/auth/commands.test.ts 的 #490 用例同款写法）。
+ */
+export function seedE2eOrganization(
+  name = "E2E Organization Ltd",
+): Promise<Organization> {
+  return repo.createOrganizationWithAdmin(
+    {
+      name,
+      nzbn: "9429035681278",
+      createdAt: new Date(),
+    },
+    "requester-1",
+  );
 }
 
 /** Worker 按一口价 Grab（先到先得）：Job open → Assignment grabbed。 */

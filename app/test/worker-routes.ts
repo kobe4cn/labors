@@ -14,7 +14,12 @@ import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
-import type { CategorySnapshot, Job, JobStatus } from "../core/ports";
+import type {
+  CategorySnapshot,
+  Job,
+  JobStatus,
+  Organization,
+} from "../core/ports";
 
 /** repository.server / marketplace.server 两个 mock 共享的状态。 */
 export const workerRouteState = {
@@ -163,12 +168,32 @@ export async function seedWorkerRouteUsers(
 }
 
 /**
- * 一张可抢的 Job（requester-1 发布）：时间窗 2027-01-11T20:00–22:00Z
+ * 一个 Organization（#748）：requester-1 是它的 admin Member（单事务建，
+ * #247）。Organization 名义发布的 Job：requesterId 是 orgId（ADR 0007），
+ * publishedBy 是 Member 的 user id（restricted，#203 的 JOB_FIELD_ACCESS）。
+ */
+export async function seedOrganization(
+  repo: InMemoryRepository,
+  name = "Kiwi Plumbing Ltd",
+): Promise<Organization> {
+  return repo.createOrganizationWithAdmin(
+    {
+      name,
+      nzbn: "9429035681278",
+      createdAt: new Date("2026-01-05T08:00:00Z"),
+    },
+    "requester-1",
+  );
+}
+
+/**
+ * 一张可抢的 Job（默认 requester-1 个人发布）：时间窗 2027-01-11T20:00–22:00Z
  * （新西兰本地 12 Jan 2027, 9:00 am – 11:00 am，NZDT +13）。地址四字段
  * 齐全——Street / Postcode 是受限字段，Worker 视角不该见到。默认带
  * general-repair 的 Category 快照（#387：没有快照的 Job 对 Worker 不可见，
  * 路由测试默认要能看见）；legacy: true 时模拟 #173 之前的旧 Job（没有
- * 该键），只用于「旧 Job 对 Worker 不可见」一类用例。
+ * 该键），只用于「旧 Job 对 Worker 不可见」一类用例。Organization 名义
+ * 发布（#748）用 requesterId 传 orgId、publishedBy 传 Member 的 user id。
  */
 export async function seedOpenJob(
   repo: InMemoryRepository,
@@ -177,6 +202,12 @@ export async function seedOpenJob(
     legacy?: boolean;
     slot?: number;
     status?: JobStatus;
+    /** 发布者（#748）：默认个人发布（requester-1），Organization 单传
+     * orgId（ADR 0007：Job 的 requesterId 就是 orgId）。 */
+    requesterId?: string;
+    /** Organization 名义发布时的经办 Member（#184）：restricted 字段，
+     * 用来验「loader 不下发 publishedBy」。 */
+    publishedBy?: string;
     /** 送货字段（#689）：形状照 publishJob 的 delivery 入参（dropoff 嵌套，
      *  取值照 app/db/seed-demo.ts 的演示单），用 normalizeDeliveryFields
      *  规范化成 Job 的平铺送货列后并入 saveJob。 */
@@ -192,7 +223,10 @@ export async function seedOpenJob(
   // 要抢多张时用 slot 按 3 小时错开时间段（每张 2 小时，首尾不相接）。
   const slotOffset = (options.slot ?? 0) * 3 * 3_600_000;
   return repo.saveJob({
-    requesterId: "requester-1",
+    requesterId: options.requesterId ?? "requester-1",
+    ...(options.publishedBy === undefined
+      ? {}
+      : { publishedBy: options.publishedBy }),
     title: "Garden tidy-up",
     description: { text: "Mow the lawn", lang: "en" },
     price: 12000,
