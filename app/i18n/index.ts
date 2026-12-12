@@ -164,6 +164,16 @@ export function resolveLang(value: unknown): Lang {
   return SUPPORTED_LANGS.find((lang) => lang === value) ?? "en";
 }
 
+/**
+ * 读已存储的语言（lang cookie、users.lang）时用它，不用 resolveLang：
+ * zh-TW 是 #584 去掉繁体前的旧值，按 zh-CN 显示（2/2 删掉 zh-TW 前存量
+ * 行和旧 cookie 仍是这个值）；其余值交给 resolveLang。POST /lang 的
+ * 校验仍用 resolveLang——zh-TW 在下一张票之前仍是可提交的合法语言。
+ */
+export function resolveStoredLang(value: unknown): Lang {
+  return resolveLang(value === "zh-TW" ? "zh-CN" : value);
+}
+
 export function t(lang: Lang, key: MessageKey): string {
   // 运行时兜底（#504）：当前语言字典缺该键、或 lang 不在字典里（脏值，
   // 见 resolveLang / getLang）时回退英文文案，不渲染 undefined、不抛错。

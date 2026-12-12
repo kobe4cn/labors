@@ -64,8 +64,8 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listPendingCredentials(),
     repo.listCredentialTypes(),
   ]);
-  // 类型名不查 active（停用类型只是不再接受新申请，#493）；zh-TW 回落
-  // zh-CN：credential_types.names 只有 en / zh-CN 两键。类型被删时行仍
+  // 类型名不查 active（停用类型只是不再接受新申请，#493）；
+  // credential_types.names 只有 en / zh-CN 两键。类型被删时行仍
   // 要能列出来，回落显示 typeId。
   const namesOf = (typeId: string) =>
     types.find((type) => type.id === typeId)?.names;
