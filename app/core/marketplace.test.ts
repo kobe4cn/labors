@@ -3886,6 +3886,89 @@ describe("Variation 提出（#18）", () => {
       expect(await repo.getAssignment(assignment.id)).toEqual(current);
     });
 
+    it("超出累计上限（只超 1 分）：已批准 + 本笔 > Job 价格——抛 cumulativeCapExceeded，不扣款、不记账、Variation 保持原状", async () => {
+      const { marketplace, payments, repo, assignment } =
+        await pendingVariationOn("plumbing");
+      // 正常流程走不到超限（提出时已校验，#642）：直接写库在本笔前面
+      // 插一条 approved 7_501（7_501 + 2_500 = 10_001，只超 1 分，
+      // 放宽阈值哪怕 1 分也会被抓到），本笔仍是最后
+      // 一条 pending。InMemoryRepository 不校验上限，能直接写入。
+      await repo.transitionAssignment(
+        {
+          ...assignment,
+          variations: [
+            {
+              amount: 7_501,
+              status: "approved",
+              note: { text: "Extra movers", lang: "en" },
+              proposedAt: NOW,
+              respondedAt: NOW,
+            },
+            ...assignment.variations.slice(-1),
+          ],
+        },
+        preconditionOf("checkedIn", assignment),
+      );
+
+      const before = await repo.getAssignment(assignment.id);
+
+      const rejected = marketplace.approveVariation("r1", assignment.id);
+      await expect(rejected).rejects.toBeInstanceOf(VariationRejectedError);
+      await expect(rejected).rejects.toMatchObject({
+        code: "cumulativeCapExceeded",
+      });
+
+      // 超限在扣款之前抛错：只有发布那一笔扣款，账目没有新增
+      expect(payments.charges).toHaveLength(1);
+      expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+      // Variation 保持原状：前一条仍 approved、本笔仍 pending
+      const current = await marketplace.getAssignment(assignment.id);
+      expect(current?.status).toBe("checkedIn");
+      expect(current?.variations).toHaveLength(2);
+      expect(current?.variations[0].status).toBe("approved");
+      expect(current?.variations[1].status).toBe("pending");
+      expect(current).toEqual(before);
+    });
+
+    it("累计正好等于 Job 价格（7_500 + 本笔 2_500 = 10_000）放行，照常批准", async () => {
+      const { marketplace, payments, repo, job, assignment } =
+        await pendingVariationOn("plumbing");
+      // 同上，直接写库插一条 approved 7_500：7_500 + 2_500 正好等于
+      // Job 价格 10_000，不超限（variationCapExceeded 是严格大于）
+      await repo.transitionAssignment(
+        {
+          ...assignment,
+          variations: [
+            {
+              amount: 7_500,
+              status: "approved",
+              note: { text: "Extra movers", lang: "en" },
+              proposedAt: NOW,
+              respondedAt: NOW,
+            },
+            ...assignment.variations.slice(-1),
+          ],
+        },
+        preconditionOf("checkedIn", assignment),
+      );
+
+      const next = await marketplace.approveVariation("r1", assignment.id);
+
+      expect(next.variations).toHaveLength(2);
+      expect(next.variations[1]).toMatchObject({
+        amount: 2_500,
+        status: "approved",
+      });
+      // 照常扣款：发布 10_530 + 本笔 2_625（2_500 + 5% 比例部分的 125）
+      expect(payments.charges).toEqual([
+        { requesterId: "r1", amount: 10_530 },
+        { requesterId: "r1", amount: 2_625 },
+      ]);
+      // 直接写库的 7_500 没有对应账目，SECURED = Job 价格 + 本笔 2_500
+      const entries = await marketplace.getLedger();
+      expect(balances(entries).get(`SECURED:${job.id}`)).toBe(12_500);
+    });
+
     it("状态不对：还没 Check-in（grabbed）不能批准——不扣款、不记账", async () => {
       const { marketplace, payments, assignment } = await grabbedAssignment();
 
