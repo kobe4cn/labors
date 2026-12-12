@@ -50,12 +50,19 @@ export function createContentTranslator(
   translator: Translator | null,
   cache: TranslationCache,
 ): TranslateContent {
+  // 没配 Key 的 warn 只在第一次打（闭包标记，不是模块级变量：测试之间
+  // 不串状态）。这只是日志去重，不算跨请求的业务状态（多实例约束只管
+  // 业务数据）。翻译失败的 warn（下方 catch）保留每次都打。
+  let warnedMissing = false;
   return async (content, to) => {
     if (normalizeSourceLang(content.lang) === to) {
       return undefined;
     }
     if (translator === null) {
-      console.warn("内容翻译不可用：未配置翻译服务，显示原文");
+      if (!warnedMissing) {
+        warnedMissing = true;
+        console.warn("内容翻译不可用：未配置翻译服务，显示原文");
+      }
       return undefined;
     }
     try {

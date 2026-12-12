@@ -920,6 +920,20 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No messages yet")).toHaveCount(0);
     // 发送成功后输入框清空，避免重复发送。
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
+
+    // 内容翻译（#806，票面 Browser check 1-2）：Worker 切到简体中文再发一条
+    // 中文消息（原文语言取发送者界面语言 zh-CN），下一个用例由英文界面的
+    // Requester 打开，验证没配 Key 时只显示中文原文。
+    await switchLang(page, "zh-CN", `/assignments/${assignmentId}/chat`);
+    await page.getByPlaceholder("输入消息").fill("你好，明天见");
+    await page.getByRole("button", { name: "发送" }).click();
+    await expect(
+      page.locator("li").filter({ hasText: "你好，明天见" }),
+    ).toHaveCount(1);
+    await expect(page.getByPlaceholder("输入消息")).toHaveValue("");
+    // 切回英文，不把语言偏好漏给后面的用例。
+    await switchLang(page, "en", `/assignments/${assignmentId}/chat`);
+    await expect(page.getByPlaceholder("Type a message")).toBeVisible();
   });
 
   test("requester-1 打开同一聊天页：看到 worker 的消息并回复（#105）", async () => {
@@ -928,6 +942,12 @@ test.describe.serial("主链路", () => {
 
     // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
     await expect(page.getByText("Hello from worker")).toBeVisible();
+    // 内容翻译（#806）：worker 用中文（zh-CN）发的消息，英文界面的
+    // Requester 打开时语言不同、会走翻译；E2E 没配 GOOGLE_TRANSLATE_API_KEY，
+    // 正文只显示中文原文——不出现「机器翻译」标记和「查看原文」入口。
+    await expect(page.getByText("你好，明天见")).toBeVisible();
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await expect(page.getByText("Show original")).toHaveCount(0);
 
     const body = page.getByPlaceholder("Type a message");
     await body.fill("Hi from requester");
