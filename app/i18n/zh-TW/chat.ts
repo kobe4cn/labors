@@ -7,7 +7,7 @@ import enChat from "../en/chat";
 const zhTW: Record<keyof typeof enChat, string> = {
   "chat.metaTitle": "聊天",
   "chat.title": "聊天",
-  "chat.description": "這張工單上發單方與 Worker 之間的訊息。",
+  "chat.description": "這張工單上發單方與工人之間的訊息。",
   "chat.empty.title": "還沒有訊息",
   "chat.empty.description": "這張工單上發送的訊息會顯示在這裡。",
   "chat.bodyLabel": "訊息",

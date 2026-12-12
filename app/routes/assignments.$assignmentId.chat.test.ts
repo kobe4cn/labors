@@ -645,6 +645,9 @@ describe("/assignments/:assignmentId/chat 页面渲染", () => {
 
     expect(markup).toContain("还没有消息");
     expect(markup).toContain("发送");
+    // 界面用统一译名「工人」，不直接露出英文术语 Worker。
+    expect(markup).toContain("发单方与工人之间的消息");
+    expect(markup).not.toContain("发单方与 Worker");
   });
 
   it("Operator 视角：渲染 Operator 外壳，无发送表单", async () => {
