@@ -24,6 +24,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.warranty": "质保",
   "worker.jobDetail.warrantyDaysUnit": "天",
   "worker.jobDetail.noWarranty": "无质保",
+  // 货物尺寸与重量（#689）：译名与 requester 发布表单一致。
+  "worker.jobDetail.cargoSize": "货物尺寸",
+  "worker.jobDetail.cargoWeight": "重量",
+  "worker.jobDetail.kgUnit": "kg",
   // Requester 评分（#593）：数字由组件拼（写法同 warrantyDaysUnit）。
   "worker.jobDetail.requesterRating": "发单方评分",
   "worker.jobDetail.ratingCountUnit": "条评分",

@@ -2,8 +2,10 @@
 // 6b/11）：Tier 规则配置页。两种权限的 Operator 都放行（ADR 0006：配置类
 // 页面不区分档位），权限列空值 / 脏值也放行；未登录 302 到登录页、
 // Worker / Requester 403（页面与 .data 请求都挡），跨站 POST 403 且不写
-// 库；合法表单整体保存后 listTierRules 读到新值、tierForWorker 按新值
-// 判定；非法输入 400、错误落在对应字段、输入原样回填、库里不变。表单
+// 库；合法表单整体保存后 listTierRules 读到新值、loader 再调一次也现读
+// 到新值（不缓存）、tierForWorker 按新值判定；非法输入 400、错误落在对
+// 应字段、输入原样回填、库里不变（完成单数与平均分的单调性在路由层各
+// 有一条用例）。表单
 // 解析的穷举矩阵在 app/operator/tier-form.test.ts（#603），这里每个恶意
 // 类别挑一条代表值测路由接线。mock 写法照 app/routes/operator.categories.
 // test.ts 与 operator.payouts.test.ts。
@@ -453,6 +455,41 @@ describe("/operator/tiers action：保存", () => {
     );
   });
 
+  // 验收标准（loader 现读）：保存后再调一次 loader，读到的是新值——
+  // 挡住给 loader 加进程级缓存的回归（多实例部署下其他实例会读到旧值，
+  // 见路由模块头注释）。loadRoute 每次都 resetModules（会清掉模块级
+  // 缓存，变异时用例就变不红），所以三步必须在同一次 loadRoute 拿到的
+  // route 上做，且第一次 loader 读在保存之前。
+  it("保存后 loader 现读：skilled 完成单数从 10 读到 12", async () => {
+    const { route } = await loadRoute();
+    const cookie = await createOperator(
+      "operator-2",
+      "+64210000005",
+      "general",
+    );
+
+    const before = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
+      rules: typeof DEFAULT_TIER_RULES;
+    };
+    expect(
+      before.rules.find((rule) => rule.tier === "skilled")!.minCompletedJobs,
+    ).toBe(10);
+
+    const result = (await route.action(
+      actionArgs(defaultForm({ "skilled.minCompletedJobs": "12" }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+    expect(result.status).toBe(302);
+
+    const after = (await route.loader(loaderArgs({ Cookie: cookie }))) as {
+      rules: typeof DEFAULT_TIER_RULES;
+    };
+    expect(
+      after.rules.find((rule) => rule.tier === "skilled")!.minCompletedJobs,
+    ).toBe(12);
+  });
+
   it("finance Operator：同样能保存（Tier 配置不区分权限）", async () => {
     const { route } = await loadRoute();
     const cookie = await createOperator(
@@ -605,5 +642,19 @@ describe("/operator/tiers action：表单校验", () => {
     );
 
     expect(data.errors["senior.minCompletedJobs"]).toBe("notMonotonic");
+  });
+
+  // 路由层的接线用例：单调用矩阵在 app/operator/tier-form.test.ts。只断
+  // 400 不够——去掉表单解析层的单调性后，app/core/tier.ts 的
+  // validateTierRules 兜底仍会 400，只是错误落到 errors.form 上，所以必须
+  // 断言字段级的 notMonotonic。
+  it("高一档平均分低于低一档：notMonotonic 落在高一档字段，不写库", async () => {
+    // 默认 skilled 要 4.0 分，把 senior 降到 3.5；不能改成调高（如 4.8）
+    // ——那会高过 certified 的 4.5，错误挪到 certified 字段上。
+    const data = await expectRejected(
+      defaultForm({ "senior.minAverageRating": "3.5" }),
+    );
+
+    expect(data.errors["senior.minAverageRating"]).toBe("notMonotonic");
   });
 });

@@ -33,6 +33,15 @@ const DETAIL = {
   requesterRating: { average: null as number | null, count: 0 },
   // 所需 Credential（#501）：loader 总会下发（不要求时空数组）。
   requiredCredentials: [] as Array<{ id: string; name: string }>,
+  // 货物尺寸与重量（#689）：loader 总会下发，非送货类 Job 两个都是 null。
+  cargoSize: null as string | null,
+  cargoWeightKg: null as number | null,
+};
+
+const DELIVERY = {
+  ...DETAIL,
+  cargoSize: "12 lengths of 4.8 m timber",
+  cargoWeightKg: 180,
 };
 
 function renderDetail(
@@ -87,6 +96,27 @@ describe("/worker/jobs/:jobId 渲染（en）", () => {
     // 到手金额（Job 价格即 Worker 到手金额，ADR 0004）。
     expect(html).toContain("You receive");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
+  });
+
+  it("送货类 Job（#689）：显示 Size 与带 kg 单位的 Weight", () => {
+    const html = renderDetail(DELIVERY);
+    expect(html).toContain("Size");
+    expect(html).toContain("12 lengths of 4.8 m timber");
+    expect(html).toContain("Weight");
+    expect(html).toContain("180 kg");
+  });
+
+  it("非送货类 Job（#689，两字段 null）：没有 Size、Weight 行，也没有 kg", () => {
+    const html = renderDetail(DETAIL);
+    expect(html).not.toContain("Size");
+    expect(html).not.toContain("Weight");
+    expect(html).not.toMatch(/\bkg\b/);
+  });
+
+  it("只有重量没有尺寸：只渲染 Weight 一行（两字段各自判断）", () => {
+    const html = renderDetail({ ...DETAIL, cargoWeightKg: 25 });
+    expect(html).toContain("25 kg");
+    expect(html).not.toContain("Size");
   });
 
   it("质保期（Category 快照 N 天）显示在时间窗 / 地点卡片里；N = 0 显示 No warranty", () => {
@@ -264,6 +294,20 @@ describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).toContain("7 天");
     // 抢单按钮存在（一个 form POST）。
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+  });
+
+  it("送货类 Job（#689）：中文标签「货物尺寸」「重量」，重量带 kg", () => {
+    const html = renderDetail(DELIVERY, "zh-CN");
+    expect(html).toContain("货物尺寸");
+    expect(html).toContain("12 lengths of 4.8 m timber");
+    expect(html).toContain("重量");
+    expect(html).toContain("180 kg");
+  });
+
+  it("非送货类 Job（#689）：没有「货物尺寸」「重量」", () => {
+    const html = renderDetail(DETAIL, "zh-CN");
+    expect(html).not.toContain("货物尺寸");
+    expect(html).not.toContain("重量");
   });
 
   it("没有快照（warrantyDays null）显示「无质保」", () => {
