@@ -2236,5 +2236,64 @@ test.describe.serial("主链路", () => {
     await expect(page.locator("img")).toHaveCount(0);
   });
 
+  // #621（Credential 4b/11，票面 Browser check）：申请表单的逐项错误
+  // 提示与提交成功后清空。顺着上一步（#620）的状态做：worker-2 刚成功
+  // 提交了一条电工申请。
+  test("Worker 资质页：表单逐项错误与提交成功后清空（#621）", async () => {
+    const page = worker2Page!;
+    const type = page.getByLabel("Credential type");
+    const licence = page.getByLabel("Licence number", { exact: true });
+    const photo = page.getByLabel("ID photo");
+
+    // 上一步刚成功提交：表单已清空（#621 验收标准 2），可以直接再提交。
+    await expect(licence).toHaveValue("");
+    await expect(photo).toHaveValue("");
+
+    // 同一类型再提交：duplicatePending 的表单级错误（role="alert"），
+    // 校验失败不清空，执照号保留用户输入，列表仍只有一条电工记录。
+    await type.selectOption("electrician");
+    await licence.fill("EW 654321");
+    await photo.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page.getByRole("button", { name: "Submit application" }).click();
+    await expect(page.getByRole("alert")).toContainText(
+      "You already have an application of this type under review",
+    );
+    await expect(licence).toHaveValue("EW 654321");
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
+    ).toHaveCount(1);
+
+    // 非法执照号（EW/123，斜杠不在白名单）：licenceInvalid 显示在执照号
+    // 字段下（不再有表单级 role="alert"），输入保留，列表不变。
+    await type.selectOption("plumber");
+    await licence.fill("EW/123");
+    await photo.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page.getByRole("button", { name: "Submit application" }).click();
+    await expect(
+      page.getByText("letters, numbers, spaces and hyphens"),
+    ).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(licence).toHaveValue("EW/123");
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Plumber" }),
+    ).toHaveCount(0);
+
+    // 照片不是图片（.txt 绕过 accept 限制，setInputFiles 不受 accept 约束）：
+    // photoNotImage 显示在照片字段下，列表不变。
+    await licence.fill("PL 1");
+    await photo.setInputFiles({
+      name: "notes.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("not an image"),
+    });
+    await page.getByRole("button", { name: "Submit application" }).click();
+    await expect(
+      page.getByText("must be a JPG, PNG, WebP or HEIC image"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Plumber" }),
+    ).toHaveCount(0);
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });

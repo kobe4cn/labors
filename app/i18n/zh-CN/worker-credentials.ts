@@ -29,11 +29,18 @@ const zhCN: Record<keyof typeof enWorkerCredentials, string> = {
   "worker.credentials.form.licenceNumber": "执照号",
   "worker.credentials.form.licenceNumberHelp": "执照上的编号，如 EW 123456。",
   "worker.credentials.form.photo": "证件照片",
-  "worker.credentials.form.photoHelp": "一张清晰的照片（JPG 或 PNG）。",
+  "worker.credentials.form.photoHelp": "一张清晰的照片（JPG、PNG、WebP 或 HEIC）。",
   "worker.credentials.form.submit": "提交申请",
   "worker.credentials.form.submitting": "提交中…",
-  // 通用提交失败（逐项错误文案在下一张子票）：不带提交值（隐私数据）。
-  "worker.credentials.error.rejected": "申请未通过校验，请检查后重试。",
+  // 提交失败的逐项错误文案（#621）：只描述问题，不带提交值（隐私数据）。
+  "worker.credentials.error.licenceInvalid":
+    "执照号只能含字母、数字、空格和连字符，最长 64 个字符。",
+  "worker.credentials.error.typeUnknown": "请选择资质类型。",
+  "worker.credentials.error.typeInactive": "该资质类型已停止接受申请。",
+  "worker.credentials.error.photoMissing": "请上传证件照片。",
+  "worker.credentials.error.photoTooLarge": "照片不能超过 10 MB。",
+  "worker.credentials.error.photoNotImage": "文件必须是 JPG、PNG、WebP 或 HEIC 图片。",
+  "worker.credentials.error.duplicatePending": "该类型的申请正在审核中，请等待审核结果。",
 };
 
 export default zhCN;

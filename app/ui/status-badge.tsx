@@ -20,11 +20,12 @@ import {
 // 加 UI 层独有的 paidOut、cancelled。
 export type BadgeStatus = JobStatus | AssignmentStatus | "paidOut" | "cancelled";
 
-type Tone = "info" | "warning" | "success" | "destructive";
+type Tone = "info" | "warning" | "success" | "destructive" | "neutral";
 
 // MASTER.md 第 8 节：evidenceSubmitted 是 warning（等 Requester 验收），
-// cancelled / expired / rejected / withdrawn 同为 destructive / x-circle，
-// disputed 是 destructive / alert-triangle。
+// cancelled / expired / rejected 同为 destructive / x-circle，
+// disputed 是 destructive / alert-triangle。withdrawn（免责退出）是 Worker
+// 依规则退出、不算过错，用 neutral 灰色 / x-circle（用户定，2026-12-12）。
 // pendingPayment（#580）是 warning（等支付结果）、paymentFailed（#580）
 // 是 destructive。
 const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
@@ -38,7 +39,7 @@ const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
   expired: { tone: "destructive", Icon: XCircle },
   rejected: { tone: "destructive", Icon: XCircle },
   disputed: { tone: "destructive", Icon: AlertTriangle },
-  withdrawn: { tone: "destructive", Icon: XCircle },
+  withdrawn: { tone: "neutral", Icon: XCircle },
   pendingPayment: { tone: "warning", Icon: Banknote },
   paymentFailed: { tone: "destructive", Icon: XCircle },
 };
@@ -49,6 +50,7 @@ const TONE_CLASS: Record<Tone, string> = {
   warning: "bg-warning-soft text-warning",
   success: "bg-success-soft text-success",
   destructive: "bg-destructive-soft text-destructive",
+  neutral: "bg-muted text-muted-foreground",
 };
 
 export function StatusBadge({

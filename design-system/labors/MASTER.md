@@ -107,7 +107,7 @@
 | accepted | 已验收 | success | check-circle |
 | paidOut | 已打款 | success | banknote |
 | cancelled / rejected | 已取消 / 已拒绝 | destructive | x-circle |
-| withdrawn | 已免责退出 | destructive | x-circle |
+| withdrawn | 已免责退出 | neutral（`muted` 底 + `muted-foreground` 字，不算过错） | x-circle |
 | disputed | 争议中 | destructive | alert-triangle |
 
 ## 9. 交互与可访问性底线
