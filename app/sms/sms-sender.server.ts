@@ -16,7 +16,9 @@ import { ConsoleSmsSender } from "./console-sms-sender";
  * （写法同 app/photos/photo-store.server.ts）。
  */
 
-// 空字符串按「没配」算。
+// 空字符串和只有空白（空格、TAB 等）都按「没配」算：读值时统一 trim，
+// 值前后带空白时用 trim 后的值构造（#795，防 .env 里手滑多敲空格
+// 把凭据或号码池 ID 弄成「配了一半」或带空格的值）。
 export const SMS_ENV_VARS = [
   "AWS_SMS_REGION",
   "AWS_SMS_ACCESS_KEY_ID",
@@ -26,6 +28,12 @@ export const SMS_ENV_VARS = [
 
 let singleton: SmsSender | undefined;
 let singletonClient: ReturnType<typeof createAwsSmsClient> | undefined;
+
+/** 读一个 AWS_SMS_* 变量并 trim：undefined 还是 undefined，空白的值 trim 成空串。 */
+function trimSmsEnv(name: (typeof SMS_ENV_VARS)[number]): string | undefined {
+  const value = process.env[name];
+  return value === undefined ? undefined : value.trim();
+}
 
 export function getServerSmsSender(): SmsSender {
   if (singleton) {
@@ -40,12 +48,12 @@ export function getServerSmsSender(): SmsSender {
   ) {
     process.loadEnvFile(".env");
   }
-  const region = process.env.AWS_SMS_REGION;
-  const accessKeyId = process.env.AWS_SMS_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.AWS_SMS_SECRET_ACCESS_KEY;
-  const originationIdentity = process.env.AWS_SMS_ORIGINATION_IDENTITY;
+  const region = trimSmsEnv("AWS_SMS_REGION");
+  const accessKeyId = trimSmsEnv("AWS_SMS_ACCESS_KEY_ID");
+  const secretAccessKey = trimSmsEnv("AWS_SMS_SECRET_ACCESS_KEY");
+  const originationIdentity = trimSmsEnv("AWS_SMS_ORIGINATION_IDENTITY");
   // 报错只列变量名，不带任何变量的值（凭据、号码池 ID 都不进日志）。
-  const missing = SMS_ENV_VARS.filter((name) => !process.env[name]);
+  const missing = SMS_ENV_VARS.filter((name) => !trimSmsEnv(name));
   if (region && accessKeyId && secretAccessKey && originationIdentity) {
     singletonClient = createAwsSmsClient({
       region,

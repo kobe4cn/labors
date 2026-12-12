@@ -2,6 +2,7 @@ import { SendTextMessageCommand } from "@aws-sdk/client-pinpoint-sms-voice-v2";
 import { describe, expect, it } from "vitest";
 
 import {
+  AWS_SMS_CLIENT_LIMITS,
   AwsSmsSender,
   SmsSendError,
   createAwsSmsClient,
@@ -112,5 +113,44 @@ describe("createAwsSmsClient", () => {
       secretAccessKey: "test-secret",
     });
     expect(typeof client.send).toBe("function");
+  });
+
+  it("带请求超时和重试上限：构造参数用 AWS_SMS_CLIENT_LIMITS 的值", async () => {
+    const client = createAwsSmsClient({
+      region: "ap-southeast-2",
+      accessKeyId: "test-key",
+      secretAccessKey: "test-secret",
+    });
+
+    // 常量值即验收标准：连接超时 3 秒、请求超时 5 秒、最多尝试 2 次
+    //（SDK 默认不超时、最多 3 次，短信在登录的同步路径上会一直挂着）。
+    expect(AWS_SMS_CLIENT_LIMITS).toEqual({
+      connectionTimeout: 3000,
+      requestTimeout: 5000,
+      throwOnRequestTimeout: true,
+      maxAttempts: 2,
+    });
+    // maxAttempts 与超时都从客户端配置读回：实现里去掉任何一项，这里
+    // 就能发现。httpHandlerConfigs() 第一次请求前返回 {}（见 #795 探
+    // 索），超时要走 requestHandler 的 configProvider（SDK 未暴露类型，
+    // 读回后立刻用 expect 验证形状）。
+    await expect(client.config.maxAttempts()).resolves.toBe(
+      AWS_SMS_CLIENT_LIMITS.maxAttempts,
+    );
+    const handler = client.config.requestHandler as unknown as {
+      configProvider: Promise<{
+        connectionTimeout?: unknown;
+        requestTimeout?: unknown;
+        throwOnRequestTimeout?: unknown;
+      }>;
+    };
+    await expect(handler.configProvider).resolves.toEqual(
+      expect.objectContaining({
+        connectionTimeout: AWS_SMS_CLIENT_LIMITS.connectionTimeout,
+        requestTimeout: AWS_SMS_CLIENT_LIMITS.requestTimeout,
+        // 不设它，请求超时到点只打警告、请求照样挂着（#795 审查）。
+        throwOnRequestTimeout: true,
+      }),
+    );
   });
 });
