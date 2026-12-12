@@ -801,6 +801,8 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     expect(html.match(/name="intent"/g)).toHaveLength(1);
     // 等待裁决的文案不出现（状态卡不渲染）。
     expect(html).not.toContain("Waiting for the Operator");
+    // 连卡片标题也没有：不能渲染只有「Dispute」标题的空卡（#944 验收补测）。
+    expect(html).not.toMatch(/>Dispute<\/h\d>/);
   });
 
   it("dispute 为 null（普通单）：不渲染状态卡", () => {

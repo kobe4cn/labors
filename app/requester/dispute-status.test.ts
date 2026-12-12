@@ -148,6 +148,26 @@ describe("requesterDisputeView：判定顺序", () => {
     expect(view).toEqual({ kind: "none" });
   });
 
+  it("evidenceSubmitted、有 disputedAt 但没有 Dispute 记录 → none（缺 reworkOrderedAt 不算重交，#944 验收补测）", () => {
+    const view = requesterDisputeView(
+      assignment({ status: "evidenceSubmitted", disputedAt: AT }),
+      undefined,
+      [],
+    );
+
+    expect(view).toEqual({ kind: "none" });
+  });
+
+  it("evidenceSubmitted、有 reworkOrderedAt 但没有 disputedAt → none（#944 验收补测）", () => {
+    const view = requesterDisputeView(
+      assignment({ status: "evidenceSubmitted" }),
+      record({ reworkOrderedAt: AT }),
+      [],
+    );
+
+    expect(view).toEqual({ kind: "none" });
+  });
+
   it("resolvedAt 有值但 verdictKind 脏（rework 不结案）→ awaitingOperator", () => {
     const view = requesterDisputeView(
       assignment({ status: "disputed", disputedAt: AT }),
@@ -222,6 +242,24 @@ describe("requesterDisputeView：resolved 的退款金额", () => {
       kind: "resolved",
       verdictKind: "payWorker",
       refundCents: 0,
+    });
+  });
+
+  it("同 Job、同 Requester 但不是 Dispute 的退款分录不算（只认两条 Dispute memo，#944 验收补测）", () => {
+    const view = requesterDisputeView(
+      assignment({ status: "disputed" }),
+      record({ verdictKind: "refundRequester", resolvedAt: AT }),
+      [
+        entry({ amount: 18000, memo: "Dispute: Refund Requester" }),
+        entry({ amount: 18000, memo: "Refund Secured Amount" }),
+        entry({ amount: 930, memo: "Refund Service Fee" }),
+      ],
+    );
+
+    expect(view).toEqual({
+      kind: "resolved",
+      verdictKind: "refundRequester",
+      refundCents: 18000,
     });
   });
 
