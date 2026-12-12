@@ -1359,14 +1359,37 @@ export class PostgresRepository implements Repository {
     return rows.map(payoutFromRow);
   }
 
-  async getSystemState(): Promise<SystemState | undefined> {
-    const rows = await this.db
-      .select()
-      .from(schema.systemState)
-      .where(eq(schema.systemState.id, 1));
-    return rows.length === 0
-      ? undefined
-      : { lastAdvancedAt: rows[0].lastAdvancedAt };
+  async getSystemState(
+    options?: { statementTimeoutMs?: number },
+  ): Promise<SystemState | undefined> {
+    // 不带超时：原查询一字不动（调度器 advance、既有调用方都走这里，
+    // 端口接口 SystemStateRepository 的签名也不变）。
+    if (options?.statementTimeoutMs === undefined) {
+      const rows = await this.db
+        .select()
+        .from(schema.systemState)
+        .where(eq(schema.systemState.id, 1));
+      return rows.length === 0
+        ? undefined
+        : { lastAdvancedAt: rows[0].lastAdvancedAt };
+    }
+    // 带 per-查询语句超时（#791 的 /healthz）：set_config(..., true) 等同
+    // SET LOCAL，能用绑定参数（SET LOCAL 本身不接受参数），事务结束自动
+    // 还原，不污染池里复用的连接；system_state 被锁住时读取在超时后以
+    // SQLSTATE 57014 失败而不是无限等待。
+    const timeoutMs = String(options.statementTimeoutMs);
+    return this.db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select set_config('statement_timeout', ${timeoutMs}, true)`,
+      );
+      const rows = await tx
+        .select()
+        .from(schema.systemState)
+        .where(eq(schema.systemState.id, 1));
+      return rows.length === 0
+        ? undefined
+        : { lastAdvancedAt: rows[0].lastAdvancedAt };
+    });
   }
 
   async saveSystemState(state: SystemState): Promise<void> {

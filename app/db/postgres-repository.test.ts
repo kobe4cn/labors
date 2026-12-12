@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import {
   afterAll,
   afterEach,
@@ -3583,5 +3583,72 @@ describePg("checkDatabase 启动连库检查（#788，PG 专属）", () => {
     } finally {
       await pool.end();
     }
+  });
+});
+
+/** 取错误（或其 cause，drizzle 会把 pg 错误包进去）上的 SQLSTATE。 */
+function sqlstateOf(error: unknown): string | undefined {
+  if (!(error instanceof Error)) {
+    return undefined;
+  }
+  for (const candidate of [error, error.cause]) {
+    if (candidate instanceof Error) {
+      const code = "code" in candidate ? candidate.code : undefined;
+      if (typeof code === "string") {
+        return code;
+      }
+    }
+  }
+  return undefined;
+}
+
+// getSystemState 的 per-查询语句超时（#791 的 /healthz）：system_state 被
+// 另一个连接 ACCESS EXCLUSIVE 锁住（迁移期间会发生）时，带超时的读取在
+// 超时后以 SQLSTATE 57014 失败，不会无限等待；不传参数的调用不受影响。
+describePg("getSystemState 语句超时（#791）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("表被锁：带超时的读取在超时后以 57014 reject；解锁后不带参数照常返回", async () => {
+    // 先查一次证明无锁时读得到（truncate 后没有行，undefined）。
+    expect(await repo.getSystemState()).toBeUndefined();
+
+    const blocker = new Client({ connectionString: pgTestUrl() });
+    await blocker.connect();
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query("LOCK TABLE system_state IN ACCESS EXCLUSIVE MODE");
+
+      const failure = await repo
+        .getSystemState({ statementTimeoutMs: 200 })
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+      expect(failure).toBeInstanceOf(Error);
+      expect(sqlstateOf(failure)).toBe("57014");
+
+      await blocker.query("ROLLBACK");
+    } finally {
+      // 无论成败都释放连接：锁不释放会拖垮同库的其他用例。
+      await blocker.end();
+    }
+
+    // 不传参数的调用行为不变：锁释放后照常返回。
+    expect(await repo.getSystemState()).toBeUndefined();
   });
 });

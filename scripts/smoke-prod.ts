@@ -490,6 +490,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/login",
       "/lang",
       "/logout",
+      // 只读健康检查（#791）：资源路由，响应体不含业务数据。
+      "/healthz",
       "/dev/ui",
       "/photos/x",
       "/requester",
