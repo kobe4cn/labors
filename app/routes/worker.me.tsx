@@ -7,12 +7,16 @@
 // 保存。常驻 suburb 是位置隐私数据：错误只带固定错误码，不回显、不进日志。
 // #489 起页首另有只读的 Tier 卡片：当前档、统计、并发上限与下一档缺口
 //（tierProgress 派生，只下发本人的统计和规则阈值）。
+// #761 起 PageHeader 下有「我的 Credential」链接：有记录处于提醒期或
+//（未续期的）过期时链接旁出现标记（credentialAttention 只下发布尔，
+// 记录本身是隐私数据不离开服务端）。
 // #651 起页尾多一张「短信推送」表单卡片：免打扰时段与每日短信上限。
 // 两张表单共用本 action，按表单里的 intent 键分开（不新增路由），各自
 // 的 400 / saved 结果也带 intent，互不打乱回显。saveWorkerProfile 是整行
 // 覆盖，两支都先 getWorkerProfile 读出已有资料再合并保存。
 import {
   Form,
+  Link,
   data,
   useActionData,
   useLoaderData,
@@ -21,6 +25,7 @@ import {
 import type { Route } from "./+types/worker.me";
 
 import { requireRole } from "../auth/session.server";
+import { credentialAttention } from "../core/credential-attention";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import type { WorkerProfile } from "../core/ports/worker-profile";
 import { tierForWorker } from "../core/tier";
@@ -64,14 +69,18 @@ export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const repo = getServerRepository();
+  // credentialAttention 与 tier 的读数用同一个 now（#761）。
+  const now = new Date();
   // tierForWorker 内部也会读 listTierRules；并发上限要按当前档规则另算
   // （tierProgress），多读一份四行的配置表代价可忽略。
-  const [profile, categories, assessment, tierRules] = await Promise.all([
-    repo.getWorkerProfile(user.id),
-    repo.listCategories(),
-    tierForWorker(repo, user.id, new Date()),
-    repo.listTierRules(),
-  ]);
+  const [profile, categories, assessment, tierRules, credentials] =
+    await Promise.all([
+      repo.getWorkerProfile(user.id),
+      repo.listCategories(),
+      tierForWorker(repo, user.id, now),
+      repo.listTierRules(),
+      repo.listWorkerCredentials(user.id),
+    ]);
   const values: ProfileValues = {
     homeSuburb: profile?.homeSuburb ?? "",
     homeCity: profile?.homeCity ?? "",
@@ -88,6 +97,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   return {
     lang,
     tier: tierProgress(assessment, tierRules),
+    // 只下发布尔：记录本身（photoRef、licenceNumber 是隐私数据）不离开
+    // 服务端，标记的判定规则见 credentialAttention（#761）。
+    credentialAttention: credentialAttention(credentials, now),
     profile: values,
     // 只把启用的 Category 给表单：停用的不渲染复选框，已存 id 自然不勾
     // （票面）。显示名在服务端拼好（同 operator.categories）。
@@ -197,7 +209,10 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function WorkerMePage() {
-  const { lang, tier, profile, categories } = useLoaderData<typeof loader>();
+  // credentialAttention 在这里是 loader 下发的布尔（判定在服务端），
+  // 改名避免遮蔽上面 import 的同名纯函数。
+  const { lang, tier, profile, categories, credentialAttention: attention } =
+    useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -261,6 +276,21 @@ export default function WorkerMePage() {
         title={t(lang, "worker.me.title")}
         description={t(lang, "worker.me.description")}
       />
+      {/* 「我的 Credential」入口（#761）：有记录处于提醒期或（未续期的）
+          过期时，链接旁出现标记，点进去处理；判定在 loader（布尔下发）。 */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Link
+          to="/worker/credentials"
+          className="font-semibold text-primary hover:underline"
+        >
+          {t(lang, "worker.me.credentialsLink")}
+        </Link>
+        {attention && (
+          <span className="inline-flex items-center rounded-full bg-warning-soft px-2.5 py-1 text-[13px] font-semibold text-warning">
+            {t(lang, "worker.me.credentialsAttention")}
+          </span>
+        )}
+      </div>
       {/* Tier 卡片是只读展示，不进下面的表单（#489）。 */}
       <TierCard lang={lang} tier={tier} />
       <Form method="post">
