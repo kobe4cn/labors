@@ -22,7 +22,13 @@ import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { preconditionOf } from "../core/marketplace/shared";
-import type { Assignment } from "../core/ports";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
+import { respondToLatestVariation } from "../core/variation";
+import type { Assignment, Translator } from "../core/ports";
+import type { TranslateContent } from "../core/translation";
 import {
   EvidenceRejectedError,
   type EvidenceRejectedCode,
@@ -51,8 +57,38 @@ import {
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
+// 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
+// 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
+// getServerContentTranslator 会崩。translator / cache 挂在 vi.hoisted
+// 对象上，组装出的 translateContent memo 在这里（与生产同构）。
+const mockTranslation = vi.hoisted(
+  (): {
+    translator: Translator | null | undefined;
+    cache: InMemoryTranslationCache | undefined;
+    content: TranslateContent | undefined;
+  } => ({ translator: undefined, cache: undefined, content: undefined }),
+);
+
+vi.mock("../translate/translator.server", async () => {
+  const { createContentTranslator } = await import("../core/translation");
+  return {
+    getServerContentTranslator: () => {
+      mockTranslation.content ??= createContentTranslator(
+        mockTranslation.translator ?? null,
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.content;
+    },
+  };
+});
+
 beforeEach(() => {
   resetWorkerRouteState();
+  // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
+  // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换（#807）。
+  mockTranslation.translator = new RecordingTranslator();
+  mockTranslation.cache = new InMemoryTranslationCache();
+  mockTranslation.content = undefined;
 });
 
 /** loader 返回值里 Timeline 的形状（state 用宽串，断言写起来短）。 */
@@ -958,6 +994,97 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", () => {
+  /** worker-1 抢到的中文单推进到待验收：标题 / 完工说明原文都是
+   * zh-CN，阅读者（worker-1）没设 lang、默认 en。 */
+  async function seedChineseEvidenceSubmitted(marketplace: Marketplace) {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await workerRouteState.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "花园整理",
+      description: { text: "修剪草坪并运走", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      category: snapshotOfPreset("general-repair"),
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    const assignment = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [new Uint8Array([1]), new Uint8Array([2])],
+        note: { text: "全部完成", lang: "zh-CN" },
+      },
+    );
+    return { job, assignment };
+  }
+
+  it("阅读者语言与原文不同：标题与完工说明带译文，Translator 依次收到正文和目标语言", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    const { job, assignment } = await seedChineseEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      evidence: { note: string; translatedNote?: string } | null;
+    };
+
+    expect(result.title).toBe("花园整理");
+    expect(result.translatedTitle).toBe("[en] 花园整理");
+    expect(result.evidence!.note).toBe("全部完成");
+    expect(result.evidence!.translatedNote).toBe("[en] 全部完成");
+    // 串行（#806 的决定：翻译缓存在事务里占连接，不并发）。
+    expect(translator.calls).toEqual([
+      { text: "花园整理", toLang: "en" },
+      { text: "全部完成", toLang: "en" },
+    ]);
+  });
+
+  it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    const { assignment } = await seedChineseEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把翻译失败收口成 undefined，loader 不往外抛。
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      evidence: { note: string; translatedNote?: string } | null;
+    };
+
+    expect(result.title).toBe("花园整理");
+    expect(result.evidence!.note).toBe("全部完成");
+    expect(result.translatedTitle).toBeUndefined();
+    expect(result.evidence!.translatedNote).toBeUndefined();
+    warn.mockRestore();
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：404", () => {
   it("不存在的 assignmentId：404", async () => {
     const { loader, commitLogin } = await loadAssignment();
@@ -1496,8 +1623,7 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
   // #811：最后一条 pending 已超时（还没被调度推进）时 Core 在同一次
   // 转移里先把它视为拒绝再收完工凭证（口径同免责退出 #402 decided
   // 第 1 条），不再抛错——action 直接走成功重定向，路由的 409 收窄
-  //（catch 路径）随之不再触发。页面此时仍显示「稍后刷新」、表单
-  // 隐藏，由 #812 改。
+  //（catch 路径）随之不再触发。页面照常显示完工凭证表单（#812）。
   it("最后一条 pending 已超时（还没被调度推进）时发 evidence：302，同一次转移里该条写成 rejected（#811）", async () => {
     // 路由用 new Date()、Core 用 FakeClock：两边一起钉住再一起推进
     // 2 小时（写法同免责退出 describe 的 beforeEach）。
@@ -1530,6 +1656,210 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
         respondedAt: now,
       });
       expect(after!.evidence).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #812：未超时（差 1ms 满 2 小时窗口）的 pending 仍不能提交完工
+  //（#18 原 AC1：追加金额没定，完工金额无从算起）——Core 抛错后
+  // catch 重读，allowsIntent("evidence") 按「有 pending 且未超时」收窄
+  // 成 409，不冒 500、数据不变。
+  it("最后一条 pending 差 1ms 未超时时发 evidence：409，数据不变（#812）", async () => {
+    // 写法同上一条：路由用 new Date()、Core 用 FakeClock，两边一起
+    // 钉住再一起推进到「差 1ms 满 2 小时」。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      workerRouteState.clock!.advance(2 * 3600_000 - 1);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      // 失败路径无副作用：状态停在 checkedIn、那条仍是 pending、
+      // 也没留下完工证据。
+      expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      const after = await workerRouteState.repo!.getAssignment(checkedIn.id);
+      expect(after!.variations).toHaveLength(1);
+      expect(after!.variations[0]).toMatchObject({ status: "pending" });
+      expect(after!.evidence).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #925 验收：Core 判「差 1ms 未超时」抛错后，路由重读时可能刚好跨过
+  // 2 小时。判超时要用调用 Core 之前的时刻，不能在 catch 里再取
+  // new Date()，否则会把 Core 的拒绝误判成「本该放行」重抛成 500。
+  it("Core 判未超时抛错、重读时刚跨过 2 小时：仍按调用前的时刻判 409（#925）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      workerRouteState.clock!.advance(2 * 3600_000 - 1);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const marketplaceServer = await import("../core/marketplace.server");
+      const originalGet = marketplaceServer.getServerMarketplace;
+      const spy = vi
+        .spyOn(marketplaceServer, "getServerMarketplace")
+        .mockImplementation(() => {
+          const instance = originalGet();
+          const real = instance.submitCompletionEvidence.bind(instance);
+          vi.spyOn(instance, "submitCompletionEvidence").mockImplementation(
+            async (...args: Parameters<typeof real>) => {
+              try {
+                return await real(...args);
+              } finally {
+                // Core 已按「未超时」拒绝；抛回路由前时间跨过 2 小时
+                workerRouteState.clock!.advance(1);
+                vi.setSystemTime(workerRouteState.clock!.now());
+              }
+            },
+          );
+          return instance;
+        });
+      try {
+        const result = (await action(
+          assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+        )) as { data: { conflict: boolean }; init: ResponseInit };
+
+        expect(result.init.status).toBe(409);
+        expect(result.data.conflict).toBe(true);
+        expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #925 验收：evidence 前提满足时 Core 抛的别的错误要原样冒出来，不能
+  // 被 allowsIntent 收窄吞成 409——没有 Variation、以及最后一条 pending
+  // 已超时（Core 同样会收下）两种都是「前提满足」。
+  it.each([
+    { label: "没有 Variation", timedOutPending: false },
+    { label: "最后一条 pending 已超时", timedOutPending: true },
+  ])(
+    "$label 时发 evidence、Core 抛出别的错误：原样抛出，不伪装成 409（#925）",
+    async ({ timedOutPending }) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(workerRouteState.clock!.now());
+      try {
+        const { action, commitLogin, marketplace } = await loadAssignment();
+        await seedWorkerRouteUsers(workerRouteState.repo!);
+        const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+        if (timedOutPending) {
+          await marketplace.proposeVariation("worker-1", checkedIn.id, {
+            amount: 5000,
+            note: { text: "Tap replacement", lang: "en" },
+          });
+          workerRouteState.clock!.advance(2 * 3600_000);
+          vi.setSystemTime(workerRouteState.clock!.now());
+        }
+        const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+        const boom = new Error("database write failed");
+        const marketplaceServer = await import("../core/marketplace.server");
+        const originalGet = marketplaceServer.getServerMarketplace;
+        const spy = vi
+          .spyOn(marketplaceServer, "getServerMarketplace")
+          .mockImplementation(() => {
+            const instance = originalGet();
+            vi.spyOn(instance, "submitCompletionEvidence").mockRejectedValue(boom);
+            return instance;
+          });
+        try {
+          await expect(
+            action(
+              assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+            ),
+          ).rejects.toBe(boom);
+          expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+        } finally {
+          spy.mockRestore();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  // #812（decided 选 A）：并发窗口。action 读完快照（有 pending）到
+  // Core 写库之间隔着上传照片，调度进程的 autoRejectVariationDue 可能
+  // 先把那条写成 rejected——Core 的条件更新（precondition 带
+  // variationPending）随之冲突，抛普通 Error，与「前提不满足」无法按
+  // 错误区分。conflictOrRethrow 用快照对比（before 有 pending、重读
+  // 没有）判 409，不冒 500。已上传的照片成为孤儿文件不在本票范围
+  //（PhotoStore 没有删除接口，先例 app/core/credential.ts:193）。
+  it("写库前那条 pending 被调度抢先写成 rejected（并发冲突）：409，状态不变、不冒 500（#812）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(workerRouteState.clock!.now());
+    try {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+      await marketplace.proposeVariation("worker-1", checkedIn.id, {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "en" },
+      });
+      workerRouteState.clock!.advance(2 * 3600_000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const repo = workerRouteState.repo!;
+      const original = repo.transitionAssignment.bind(repo);
+      // 只拦截 Core 的那一次写：先把超时的 pending 按 autoRejectVariationDue
+      // 的写法（acceptance.ts：respondToLatestVariation +
+      // preconditionOf("checkedIn", current)）落成 rejected，再按 Core 的
+      // 原参数调原方法——precondition 已不满足，返回 undefined，Core
+      // 抛冲突错误。
+      const spy = vi
+        .spyOn(repo, "transitionAssignment")
+        .mockImplementationOnce(async (next, expected) => {
+          const stored = await repo.getAssignment(next.id);
+          expect(stored).toBeDefined();
+          await original(
+            respondToLatestVariation(
+              stored!,
+              "rejected",
+              workerRouteState.clock!.now(),
+            ),
+            preconditionOf("checkedIn", stored!),
+          );
+          return original(next, expected);
+        });
+
+      const result = (await action(
+        assignmentActionArgs(checkedIn.id, evidenceForm(), { Cookie: cookie }),
+      )) as { data: { conflict: boolean }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(spy).toHaveBeenCalledTimes(1);
+      // 并发赢家（调度）的写入保留：那条已是 rejected，但状态没被
+      // 这次的提交推进，也没留下完工证据。
+      const after = await repo.getAssignment(checkedIn.id);
+      expect(after!.status).toBe("checkedIn");
+      expect(after!.variations[0]).toMatchObject({ status: "rejected" });
+      expect(after!.evidence).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }
@@ -2107,6 +2437,65 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
     expect(variations[0]).toMatchObject({ status: "rejected" });
   });
 
+  // #812（decided 选 A）：免责退出的并发窗口，同 evidence 的用例——
+  // Core 写库（transitionAssignmentWithEntries）前那条 pending 被调度
+  // 抢先写成 rejected，条件更新冲突抛普通 Error。conflictOrRethrow 按
+  // 快照对比判 409（重读后最后一条是 rejected，allowsIntent("withdraw")
+  // 本来也放行，没有 before 判定就会把冲突冒成 500）。
+  it("写库前那条 pending 被调度抢先写成 rejected（并发冲突）：409，状态不变、不记账、不冒 500（#812）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedSecuredCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    workerRouteState.clock!.advance(2 * 3600_000);
+    vi.setSystemTime(workerRouteState.clock!.now());
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const entriesBefore = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).length;
+    const repo = workerRouteState.repo!;
+    const original = repo.transitionAssignmentWithEntries.bind(repo);
+    const rejectWrite = repo.transitionAssignment.bind(repo);
+    // 只拦截 Core 的那一次转移 + 记账：先按 autoRejectVariationDue 的
+    // 写法把超时的 pending 落成 rejected，再按 Core 的原参数调原方法
+    // ——precondition 已不满足，返回 undefined，Core 抛冲突错误
+    //（acceptance.ts 的 withdrawAfterRejectedVariation）。
+    const spy = vi
+      .spyOn(repo, "transitionAssignmentWithEntries")
+      .mockImplementationOnce(async (next, expected, entries) => {
+        const stored = await repo.getAssignment(next.id);
+        expect(stored).toBeDefined();
+        await rejectWrite(
+          respondToLatestVariation(
+            stored!,
+            "rejected",
+            workerRouteState.clock!.now(),
+          ),
+          preconditionOf("checkedIn", stored!),
+        );
+        return original(next, expected, entries);
+      });
+
+    const result = (await action(
+      assignmentActionArgs(checkedIn.id, withdrawForm(), { Cookie: cookie }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(spy).toHaveBeenCalledTimes(1);
+    // 并发赢家（调度）的写入保留：那条已是 rejected；这次退出没落地
+    //——状态停在 checkedIn、那条没写 withdrawnAt（退出会写，见
+    // ports/assignment.ts）、账本一笔不多。
+    const after = await repo.getAssignment(checkedIn.id);
+    expect(after!.status).toBe("checkedIn");
+    expect(after!.variations[0]).toMatchObject({ status: "rejected" });
+    expect(after!.variations[0]!.withdrawnAt).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toHaveLength(entriesBefore);
+  });
+
   it("别的 Worker 对不属于自己的单退出：404、状态不变（不冒 500）", async () => {
     const { action, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -2653,6 +3042,15 @@ function renderPage(
   hydration: {
     status: string;
     lang: "en" | "zh-CN";
+    /** #807 内容翻译：标题原文 / 译文与完工说明证据块（默认 title 是
+     * "Garden tidy-up"、evidence 为 null，与改动前的形状一致）。 */
+    title?: string;
+    translatedTitle?: string;
+    evidence?: {
+      photos: Array<{ src: string }>;
+      note: string;
+      translatedNote?: string;
+    } | null;
     myRating?: number | null;
     pendingVariation?: { amount: string; note: string } | null;
     rejectedVariation?: boolean;
@@ -2693,14 +3091,15 @@ function renderPage(
         loaderData: {
           page: {
             lang: hydration.lang,
-            title: "Garden tidy-up",
+            title: hydration.title ?? "Garden tidy-up",
+            translatedTitle: hydration.translatedTitle,
             status: hydration.status,
             timeline: [],
             timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
             warrantyEndDate: null,
             myRating: hydration.myRating ?? null,
             beforePhotos: hydration.beforePhotos ?? [],
-            evidence: null,
+            evidence: hydration.evidence ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
@@ -2723,6 +3122,56 @@ function renderPage(
     }),
   );
 }
+
+describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", () => {
+  it("标题有译文：PageHeader 显示译文，下方「Show original」展开是原标题", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      title: "花园整理",
+      translatedTitle: "Garden tidy-up",
+    });
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Show original");
+    expect(html).toContain("花园整理");
+    // 原标题在 details 展开区（summary 之后）。
+    expect(html.indexOf("Show original")).toBeLessThan(
+      html.indexOf("花园整理"),
+    );
+  });
+
+  it("标题没有译文：显示原标题，无「Show original」展开区", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      title: "花园整理",
+    });
+
+    expect(html).toContain("花园整理");
+    expect(html).not.toContain("Show original");
+  });
+
+  it("完工说明有译文：显示译文与机器翻译标记，原文在「查看原文」里", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "evidenceSubmitted",
+      lang: "en",
+      evidence: {
+        photos: [{ src: "/photos/evidence-1" }],
+        note: "全部完成",
+        translatedNote: "All done.",
+      },
+    });
+
+    expect(html).toContain("All done.");
+    expect(html).toContain("Machine translated");
+    expect(html).toContain("Show original");
+    expect(html).toContain("全部完成");
+  });
+});
 
 /**
  * 页面把 fieldErrors.photo 渲染成照片字段下的就近错误（#404）：命令层
@@ -2911,7 +3360,7 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).not.toContain("本次退出不支付 Call-out Fee。");
   });
 
-  it("checkedIn 最后一条 pending 已超时：显示被拒提示、超时说明与「稍后刷新」、退出按钮；待批准卡片与完工凭证表单都不显示", async () => {
+  it("checkedIn 最后一条 pending 已超时：显示被拒提示、超时说明与退出按钮，完工凭证表单照常显示（#812）；待批准卡片与提出表单不显示", async () => {
     const html = await renderRejectedPage({
       status: "checkedIn",
       lang: "zh-CN",
@@ -2922,12 +3371,14 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
 
     expect(html).toContain("Variation 已被拒绝");
     expect(html).toContain("超时视为拒绝");
-    expect(html).toContain("稍后刷新本页即可继续提交完工凭证。");
+    // 「稍后刷新」提示已删（#812）：Core 直接收下超时未推进的提交，
+    // 表单照常显示、不再需要刷新。
+    expect(html).not.toContain("稍后刷新");
     expect(html).toContain('value="withdraw"');
     expect(html).toContain("免责退出");
-    // 待批准卡片让位给被拒卡片；完工表单保持隐藏（提交会 409）。
+    // 待批准卡片让位给被拒卡片；完工表单照常显示（提交走 302）。
     expect(html).not.toContain("Variation 待批准");
-    expect(html).not.toContain('name="photos"');
+    expect(html).toContain('name="photos"');
     // 有待批准项（pendingVariation 非 null），提出表单同样隐藏。
     expect(html).not.toContain('name="variationAmount"');
   });

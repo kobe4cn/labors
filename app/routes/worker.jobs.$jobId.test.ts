@@ -15,6 +15,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/worker.jobs.$jobId";
 import type { Route as JobsRoute } from "./+types/worker.jobs";
 import { DEFAULT_TIER_RULES } from "../core/tier";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
+import type { Translator } from "../core/ports";
+import type { TranslateContent } from "../core/translation";
 import { controlChars } from "../test/malicious-inputs";
 import {
   catchThrown,
@@ -35,8 +41,38 @@ vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 // 列表路由的 loader 会取内容翻译（#808），也 mock 掉（不建真实连接池）。
 vi.mock("../translate/translator.server", () => workerRouteTranslationModule());
 
+// 内容翻译（#807）：写法照 assignments.$assignmentId.chat.test.ts——
+// 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
+// getServerContentTranslator 会崩。translator / cache 挂在 vi.hoisted
+// 对象上，组装出的 translateContent memo 在这里（与生产同构）。
+const mockTranslation = vi.hoisted(
+  (): {
+    translator: Translator | null | undefined;
+    cache: InMemoryTranslationCache | undefined;
+    content: TranslateContent | undefined;
+  } => ({ translator: undefined, cache: undefined, content: undefined }),
+);
+
+vi.mock("../translate/translator.server", async () => {
+  const { createContentTranslator } = await import("../core/translation");
+  return {
+    getServerContentTranslator: () => {
+      mockTranslation.content ??= createContentTranslator(
+        mockTranslation.translator ?? null,
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.content;
+    },
+  };
+});
+
 beforeEach(() => {
   resetWorkerRouteState();
+  // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
+  // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换（#807）。
+  mockTranslation.translator = new RecordingTranslator();
+  mockTranslation.cache = new InMemoryTranslationCache();
+  mockTranslation.content = undefined;
 });
 
 /** 详情路由 + 列表路由（验「抢单后列表不再有」）+ 登录，同一轮 registry。 */
@@ -544,6 +580,91 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     )) as { requiredCredentials: unknown[] };
 
     expect(result.requiredCredentials).toEqual([]);
+  });
+});
+
+describe("/worker/jobs/:jobId loader：内容翻译（#807）", () => {
+  /** 中文原文的 open 单（阅读者 worker-1 没设 lang、默认 en）。 */
+  async function seedChineseJob() {
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    return workerRouteState.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "花园整理",
+      description: { text: "修剪草坪并运走", lang: "zh-CN" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      category: snapshotOfPreset("general-repair"),
+    });
+  }
+
+  it("阅读者语言与原文不同：标题、描述都带译文，Translator 依次收到正文和目标语言", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { detail, commitLogin } = await loadRoutes();
+    const job = await seedChineseJob();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      description: { text: string; lang: string };
+      translatedDescription?: string;
+    };
+
+    expect(result.title).toBe("花园整理");
+    expect(result.translatedTitle).toBe("[en] 花园整理");
+    expect(result.description).toEqual({
+      text: "修剪草坪并运走",
+      lang: "zh-CN",
+    });
+    expect(result.translatedDescription).toBe("[en] 修剪草坪并运走");
+    // 串行（#806 的决定：翻译缓存在事务里占连接，不并发）。
+    expect(translator.calls).toEqual([
+      { text: "花园整理", toLang: "en" },
+      { text: "修剪草坪并运走", toLang: "en" },
+    ]);
+  });
+
+  it("Translator 抛错：loader 照常返回（页面 200），译文字段都是 undefined", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { detail, commitLogin } = await loadRoutes();
+    const job = await seedChineseJob();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // translateContent 把翻译失败收口成 undefined，loader 不往外抛。
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      title: string;
+      translatedTitle?: string;
+      description: { text: string; lang: string };
+      translatedDescription?: string;
+    };
+
+    expect(result.title).toBe("花园整理");
+    expect(result.description).toEqual({
+      text: "修剪草坪并运走",
+      lang: "zh-CN",
+    });
+    expect(result.translatedTitle).toBeUndefined();
+    expect(result.translatedDescription).toBeUndefined();
+    warn.mockRestore();
   });
 });
 

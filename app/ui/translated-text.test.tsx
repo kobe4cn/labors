@@ -41,6 +41,40 @@ describe("TranslatedText", () => {
     expect(html).not.toContain("Machine translated");
   });
 
+  it("只有 originalTitle（标题有译文、描述没有）：主文字是描述原文，details 里粗体原标题在前", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedText lang="en" original="Mow the lawn" originalTitle="花园整理" />,
+    );
+
+    // 描述翻译失败但标题成功：主文字回落描述原文，标记照旧（标题是译文）。
+    expect(html).toContain("Mow the lawn");
+    expect(html).toContain("Machine translated");
+    expect(html).toContain("Show original");
+    // 原标题粗体在前、原描述在后。
+    expect(html).toContain("花园整理");
+    expect(html).toContain('font-bold">花园整理');
+    expect(html.indexOf("花园整理")).toBeLessThan(html.lastIndexOf("Mow the lawn"));
+  });
+
+  it("translated 和 originalTitle 都有：主文字是译文，details 里粗体原标题加原描述", () => {
+    const html = renderToStaticMarkup(
+      <TranslatedText
+        lang="en"
+        original="割草并运走"
+        translated="Mow the lawn and take it away"
+        originalTitle="花园整理"
+      />,
+    );
+
+    expect(html).toContain("Mow the lawn and take it away");
+    expect(html).toContain("Machine translated");
+    expect(html).toContain("Show original");
+    expect(html).toContain("花园整理");
+    expect(html).toContain("割草并运走");
+    // 原标题在原描述前面（都在 details 展开区）。
+    expect(html.indexOf("花园整理")).toBeLessThan(html.indexOf("割草并运走"));
+  });
+
   it("zh-CN：标记与 summary 用中文字典文案", () => {
     const html = renderToStaticMarkup(
       <TranslatedText lang="zh-CN" original="Hello" translated="你好" />,

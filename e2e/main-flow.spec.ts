@@ -3448,5 +3448,57 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // 内容翻译（#807，票面 Browser check）：中文标题 / 描述 / 完工说明的
+  // 单，英文界面的 Worker 与 Requester 打开三个详情页。E2E 没配
+  // GOOGLE_TRANSLATE_API_KEY，译文一律缺失：标题、描述、完工说明都只
+  // 显示中文原文，不出现「机器翻译」标记和「查看原文」入口（#806 聊天
+  // 消息同口径）。有译文时的显示由路由测试（mock translator）与 render
+  // 测试覆盖，e2e 只锁没配 Key 的回落。放最后：新发的单不进前面用例的
+  // 列表与统计断言；用 worker-2 抢单，不占 worker-1 的并发名额。
+  test("中文内容的 Job：三个详情页显示中文原文，无翻译标记（#807）", async () => {
+    const zhJob = await publishE2eJob(
+      "requester-1",
+      "搬运两张沙发到新公寓",
+      "general-repair",
+      undefined,
+      { text: "需要把两张双人沙发从二楼搬到楼下的货车。", lang: "zh-CN" },
+    );
+
+    // Worker 的 Job 详情：标题（h2）与描述都是中文原文。
+    const worker = worker2Page!;
+    await worker.goto(`/worker/jobs/${zhJob.id}`);
+    await expect(
+      worker.getByRole("heading", { name: "搬运两张沙发到新公寓" }),
+    ).toBeVisible();
+    await expect(
+      worker.getByText("需要把两张双人沙发从二楼搬到楼下的货车。"),
+    ).toBeVisible();
+    await expect(worker.getByText("Machine translated")).toHaveCount(0);
+    await expect(worker.getByText("Show original")).toHaveCount(0);
+
+    // 抢单 + 签到后交中文完工说明（夹具直调，lang 标 zh-CN）。
+    const assignment = await grabAndCheckIn("worker-2", zhJob.id);
+    await submitEvidence("worker-2", assignment.id, {
+      text: "两张沙发已经搬完，没有刮伤。",
+      lang: "zh-CN",
+    });
+
+    // Worker 的 Assignment 详情：标题与完工说明都是中文原文。
+    await worker.goto(`/worker/assignments/${assignment.id}`);
+    await expect(
+      worker.getByRole("heading", { name: "搬运两张沙发到新公寓" }),
+    ).toBeVisible();
+    await expect(worker.getByText("两张沙发已经搬完，没有刮伤。")).toBeVisible();
+    await expect(worker.getByText("Machine translated")).toHaveCount(0);
+    await expect(worker.getByText("Show original")).toHaveCount(0);
+
+    // Requester 的验收区：完工说明中文原文。
+    const requester = requesterPage!;
+    await requester.goto(`/requester/jobs/${zhJob.id}`);
+    await expect(requester.getByText("两张沙发已经搬完，没有刮伤。")).toBeVisible();
+    await expect(requester.getByText("Machine translated")).toHaveCount(0);
+    await expect(requester.getByText("Show original")).toHaveCount(0);
+  });
+
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
 });
