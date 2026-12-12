@@ -1498,6 +1498,58 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
   });
 
+  // Core 层加了说明校验（#753）后，表单层仍先拦住同一类输入：不会把
+  // Core 的普通 Error 冒成 500。NUL 属于 invalidCharacters 类错误。
+  it("说明含 NUL：表单层 400 note invalidCharacters，不冒 500、不推进（#753）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1, 2, 3])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(grabbed.id, evidenceForm("a\u0000b"), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { fieldErrors: { note: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.note).toBe("invalidCharacters");
+    // 失败路径无副作用：状态停在 checkedIn。
+    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+  });
+
+  // 反向守卫：多行说明是表单放行的合法输入（TAB/LF/CR），Core 不得
+  // 比表单严（#753 的决定 A）——否则这里会变成 500。
+  it("多行说明：表单与 Core 都放行，302 推进到 evidenceSubmitted（#753）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1, 2, 3])],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(
+        grabbed.id,
+        evidenceForm("Fridge moved:\n\t- doors reattached"),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
+  });
+
   it.each(["capturedOutOfWindow", "capturedAtMissing"] as const)(
     "Core 拒绝完工证据（%s）：400 照片字段错误、不推进（#404）",
     async (code) => {
