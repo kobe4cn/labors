@@ -64,11 +64,14 @@ let nextJobSlot = 0;
  * 标题断言会命中两行。Category 用 general-repair（不要换 plumbing：
  * Operator 用例（main-flow.spec.ts）会改它的参数）；categoryId 参数只给
  * 需要别的快照的用例传（#329 质保用 delivery 覆盖 N = 0）。
+ * requiredCredentials 只给要验 Credential 拦截的用例传（#501）：Core 的
+ * publishJob 会校验类型 id（须启用中），预置类型见 drizzle 迁移。
  */
 export async function publishE2eJob(
   requesterId: string,
   title = "E2E main flow job",
   categoryId = "general-repair",
+  requiredCredentials?: string[],
 ): Promise<Job> {
   // #479：同一 Worker 抢两张 Time Window 重叠的单会被 Core 拦截，每张
   // 发布的单按序号错开 3 小时（每张 2 小时，首尾不相接），主链路里
@@ -77,10 +80,16 @@ export async function publishE2eJob(
   const start = new Date(
     Date.now() + 24 * 60 * 60 * 1000 + slot * 3 * 60 * 60 * 1000,
   );
-  return publishMainFlowJob(requesterId, title, categoryId, {
-    start,
-    end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
-  });
+  return publishMainFlowJob(
+    requesterId,
+    title,
+    categoryId,
+    {
+      start,
+      end: new Date(start.getTime() + 2 * 60 * 60 * 1000),
+    },
+    requiredCredentials,
+  );
 }
 
 /**
@@ -102,12 +111,15 @@ export function publishE2eOverlappingJob(
 }
 
 /** publishE2eJob / publishE2eOverlappingJob 共用的发布载荷：除时间窗外
- *  字段固定，各字段的约束见 publishE2eJob 的注释。 */
+ *  字段固定，各字段的约束见 publishE2eJob 的注释。requiredCredentials
+ *  （#501）只在给了时才带上，不传则 Job 上没有这个键（Core 的
+ *  normalizeRequiredCredentials 把 undefined 和 [] 同等对待）。 */
 function publishMainFlowJob(
   requesterId: string,
   title: string,
   categoryId: string,
   timeWindow: { start: Date; end: Date },
+  requiredCredentials?: string[],
 ): Promise<Job> {
   return marketplace().publishJob({
     requesterId,
@@ -146,6 +158,8 @@ function publishMainFlowJob(
           },
         }
       : {}),
+    // 所需 Credential（#501）：undefined 时整个键不带。
+    ...(requiredCredentials !== undefined ? { requiredCredentials } : {}),
   });
 }
 
