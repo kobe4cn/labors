@@ -1,7 +1,9 @@
 // 按查看者裁剪 Job 地址（#164，#40 决定 1-A）：纯函数表驱动，
-// 覆盖 open / grabbed / accepted / disputed 四种状态 × 五种查看者。
+// 覆盖 open / grabbed / accepted / disputed / withdrawn 五种状态 × 五种查看者。
 // disputed（#426）：资金类裁决经财务确认结案（resolvedAt 已设）后本单
 // Worker 也只剩 Suburb 和城市；进行中（resolvedAt 未设）仍完整。
+// withdrawn（#616，#402 免责退出）：退出的本单 Worker 同样只剩 Suburb
+// 和城市。
 // 被裁剪 = 剔除 addressStreet / addressPostcode 两个键（不是赋
 // undefined），Suburb 和城市保留。
 import { describe, expect, it } from "vitest";
@@ -85,6 +87,11 @@ function disputedAssignmentFor(workerId: string): Assignment {
   };
 }
 
+/** 免责退出后的 Assignment（#402）：终态 withdrawn，没有 acceptedAt。 */
+function withdrawnAssignmentFor(workerId: string): Assignment {
+  return { ...assignmentFor(workerId), status: "withdrawn" };
+}
+
 /** 已结案的 Dispute（#426）：财务确认资金类裁决后 resolvedAt 已设。 */
 const RESOLVED_DISPUTE: Pick<DisputeRecord, "resolvedAt"> = {
   resolvedAt: new Date("2026-12-08T10:00:00.000Z"),
@@ -128,6 +135,11 @@ const CASES: Array<{
   // disputed 进行中（#426）：已提交未确认、Rework 返工期、escalate 等终裁
   // 都还没有 resolvedAt，本单 Worker 仍拿完整地址（dispute 为空记录）。
   { state: "disputed（进行中）", assignment: disputedAssignmentFor("worker-1"), dispute: {}, viewer: WORKER, viewerLabel: "本单 Worker", full: true },
+  // withdrawn（#616，#402 免责退出后）：退出的本单 Worker 不再拿完整
+  // 地址（Job 状态不变，仍 grabbed）；Operator、本单 Requester 不受影响。
+  { state: "withdrawn", assignment: withdrawnAssignmentFor("worker-1"), viewer: OPERATOR, viewerLabel: "Operator", full: true },
+  { state: "withdrawn", assignment: withdrawnAssignmentFor("worker-1"), viewer: REQUESTER, viewerLabel: "本单 Requester", full: true },
+  { state: "withdrawn", assignment: withdrawnAssignmentFor("worker-1"), viewer: WORKER, viewerLabel: "本单 Worker", full: false },
 ];
 
 describe("jobViewFor", () => {
