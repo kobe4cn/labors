@@ -104,8 +104,10 @@ describe("/operator/credential-types 渲染：actionData 防御（#226）", () =
   // action 曾 return 裸 403 Response，空 body 被解析成 "" 交给组件（#817
   // 已改成 throw，这里是组件层的回归防线）。组件把 actionData 收成只认
   // 对象的 formResult："" / null 一律按没有 action 数据渲染（表单默认值
-  // 为空、不显示错误文案，输出与没有 actionData 时逐字节一致），也不
-  // 参与 formKey 的比较、不触发提交后的 reset。
+  // 为空、不显示错误文案，输出与没有 actionData 时逐字节一致）。
+  // 已知缺口：去掉对象判断，静态渲染的输出也一样（"".values 是
+  // undefined），这里不会变红；"" 让 formKey 变化、表单重挂只在两次渲染
+  // 之间出现，要客户端渲染环境才测得到，仓库没有 jsdom 一类依赖，没补。
   it.each([
     { label: "空字符串", actionData: "" },
     { label: "null", actionData: null },
