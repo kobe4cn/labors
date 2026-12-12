@@ -270,6 +270,8 @@ function assignmentFromRow(row: AssignmentRow): Assignment {
   if (row.disputedAt !== null) assignment.disputedAt = row.disputedAt;
   if (row.reminderSentAt !== null) assignment.reminderSentAt = row.reminderSentAt;
   if (row.acceptedAt !== null) assignment.acceptedAt = row.acceptedAt;
+  // Abandonment（#629）的时刻：旧数据 NULL 不放键
+  if (row.abandonedAt !== null) assignment.abandonedAt = row.abandonedAt;
   return assignment;
 }
 
@@ -532,6 +534,19 @@ export function isUniqueViolationOn(error: unknown, constraint: string): boolean
 
 function isForeignKeyViolationOn(error: unknown, constraint: string): boolean {
   return isPgViolationOn(error, "23503", constraint);
+}
+
+/**
+ * transitionAssignmentAndJobWithEntries 的内部哨兵（#629）：Job 已被
+ * 条件更新而 Assignment 条件不符时，靠抛它让事务回滚（事务回调里
+ * 直接 return undefined 不会回滚已改的 Job），在 db.transaction 外
+ * 接住并转回 undefined。不导出：调用方只会看到 undefined 或真正的
+ * 意外错误。
+ */
+class AssignmentConditionFailedError extends Error {
+  constructor() {
+    super("transitionAssignmentAndJobWithEntries: assignment precondition failed");
+  }
 }
 
 export class PostgresRepository implements Repository {
@@ -945,6 +960,53 @@ export class PostgresRepository implements Repository {
     });
   }
 
+  async transitionAssignmentAndJobWithEntries(
+    next: Assignment,
+    expected: AssignmentPrecondition,
+    jobTo: "open" | "expired" | "cancelled",
+    entries: NewLedgerEntry[],
+  ): Promise<Assignment | undefined> {
+    // 一个事务（同一连接）里完成 Job 的条件更新、Assignment 的条件
+    // 更新与账本追加（#629）：任一前置不符或任一笔写入失败时整体
+    // 回滚，与 InMemoryRepository 的语义一致。Job 的条件更新先做，
+    // 0 行（不是 grabbed / 不存在）直接返回 undefined、什么都不写；
+    // Assignment 条件不符时 Job 已被改，事务回调里直接 return
+    // undefined 不会回滚它——必须抛哨兵错误让事务回滚，在外面转回
+    // undefined。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const jobs = await tx
+          .update(schema.jobs)
+          .set({ status: jobTo })
+          .where(
+            and(
+              eq(schema.jobs.id, next.jobId),
+              eq(schema.jobs.status, "grabbed"),
+            ),
+          )
+          .returning({ id: schema.jobs.id });
+        if (jobs.length === 0) {
+          return undefined;
+        }
+        const rows = await this.updateAssignmentWhere(tx, next, expected);
+        if (rows.length === 0) {
+          throw new AssignmentConditionFailedError();
+        }
+        if (entries.length > 0) {
+          await tx
+            .insert(schema.ledgerEntries)
+            .values(entries.map(ledgerValues));
+        }
+        return assignmentFromRow(rows[0]);
+      });
+    } catch (error) {
+      if (error instanceof AssignmentConditionFailedError) {
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
   /**
    * transitionAssignment 与带账本的原子版共用的条件更新。
    * 条件比 status 多一项 rejections 条数：Rework 让状态能转一圈回到
@@ -989,10 +1051,15 @@ export class PostgresRepository implements Repository {
         disputedAt: next.disputedAt ?? null,
         reminderSentAt: next.reminderSentAt ?? null,
         acceptedAt: next.acceptedAt ?? null,
+        // Abandonment（#629）：不带时写 NULL（整体覆盖语义，同上）
+        abandonedAt: next.abandonedAt ?? null,
       })
       .where(
         and(
           eq(schema.assignments.id, next.id),
+          // job_id 也必须一致（#629）：transitionAssignmentAndJobWithEntries
+          // 按 next.jobId 定位 Job，Assignment 却挂在别的 Job 上时不许写
+          eq(schema.assignments.jobId, next.jobId),
           eq(schema.assignments.status, expected.status),
           eq(
             sql`jsonb_array_length(${schema.assignments.rejections})`,
