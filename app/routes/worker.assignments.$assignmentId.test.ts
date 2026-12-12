@@ -3419,3 +3419,25 @@ describe("/worker/assignments/:assignmentId 页面：放弃这单（#631 6/9）"
     },
   );
 });
+
+describe("/worker/assignments/:assignmentId 页面：返回我的工单（#798）", () => {
+  // 返回按钮从「返回抢单」（/worker/jobs）改成「返回我的工单」
+  // （/worker/assignments）。zh-CN 必须连 href 一起断言：renderPage 不带
+  // 外壳，只断言文案说明不了按钮指向。
+  it.each([
+    ["en", "Back to my assignments", "Back to jobs"],
+    ["zh-CN", "返回我的工单", "返回抢单"],
+  ] as const)("%s：返回按钮指向 /worker/assignments，新文案", async (
+    lang,
+    label,
+    oldLabel,
+  ) => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "grabbed", lang });
+
+    expect(html).toContain('href="/worker/assignments"');
+    expect(html).toContain(label);
+    expect(html).not.toContain('href="/worker/jobs"');
+    expect(html).not.toContain(oldLabel);
+  });
+});

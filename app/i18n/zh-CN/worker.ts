@@ -45,7 +45,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.applyCredentials": "去申请资质",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
-  "worker.assignment.backToJobs": "返回抢单",
+  "worker.assignment.backToAssignments": "返回我的工单",
   // 到场签到 / 完工凭证（#320）
   "worker.assignment.checkIn.title": "到场签到",
   "worker.assignment.checkIn.photoLabel": "开工前照片",

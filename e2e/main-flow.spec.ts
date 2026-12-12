@@ -2872,6 +2872,30 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("aria-current", "page");
   });
 
+  // #798（外壳导航 2/3）：Assignment 详情的返回按钮改成返回「我的工单」
+  // 列表——点进第一张工单卡，按钮是新文案、指向 /worker/assignments，
+  // 点击回列表；此时外壳（#797 的前缀判定）标题与底栏高亮仍归
+  // 「我的工单」。
+  test("Worker Assignment 详情：返回我的工单列表（#798）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/assignments");
+
+    // 列表卡是整卡链接；底栏的 Assignments 链接没有尾部斜杠，不会命中。
+    await page.locator('a[href^="/worker/assignments/"]').first().click();
+    await expect(page).toHaveURL(/\/worker\/assignments\/[^/]+$/);
+    await expect(page.locator("header h1")).toHaveText("Assignments");
+    await expect(
+      page
+        .locator("nav[aria-label]")
+        .getByRole("link", { name: "Assignments", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+
+    const back = page.getByRole("link", { name: "Back to my assignments" });
+    await expect(back).toHaveAttribute("href", "/worker/assignments");
+    await back.click();
+    await expect(page).toHaveURL("/worker/assignments");
+  });
+
   // #384（Worker 设置页 /worker/me）：主链路最后一步——此前 Job 都已
   // 验收 / 打款，之后没有别的步骤，这里改 worker-1 的可见性资料不影响
   // 前面用例，无需恢复种子值（票 Watch out）。种子资料（#387）：
