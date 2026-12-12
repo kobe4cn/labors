@@ -410,6 +410,46 @@ describe("/assignments/:assignmentId/chat action：门禁与输入校验", () =>
     expect(await messageCount(assignment.id)).toBe(0);
   });
 
+  it("accepted 单上 Operator POST：仍是 403（不收口成 409），不写库", async () => {
+    const { action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    await advanceToAccepted(getServerMarketplace(), assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const caught = await catchThrown(() =>
+      action(
+        chatActionArgs(assignment.id, new URLSearchParams({ body: "hi" }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await messageCount(assignment.id)).toBe(0);
+  });
+
+  it("accepted 单上非当事 Worker（worker-2）POST：仍是 403（不暴露已验收），不写库", async () => {
+    const { action, commitLogin } = await loadChat();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    await advanceToAccepted(getServerMarketplace(), assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      action(
+        chatActionArgs(assignment.id, new URLSearchParams({ body: "hi" }), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await messageCount(assignment.id)).toBe(0);
+  });
+
   it("未登录 POST：302 到 /login", async () => {
     const { action } = await loadChat();
 

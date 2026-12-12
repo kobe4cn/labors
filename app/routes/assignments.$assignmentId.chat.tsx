@@ -130,8 +130,14 @@ export async function action({ request, params }: Route.ActionArgs) {
     // Response 不成立）：重读 Assignment，确实已 accepted 才收口成 409
     // 冲突标记（写法同 worker.assignments.$assignmentId.tsx 的
     // conflictOrRethrow）；其余（Operator / 非当事人的 403 等）原样抛出。
+    // 只有当事人才收口成 409：getAssignment 对所有登录用户开放，不限当事人
+    // 的话 Operator / 非当事人的 403 会被改写成 409，还能凭 id 探出单已验收。
     const latest = await commands.getAssignment(params.assignmentId);
-    if (latest !== undefined && latest.status === "accepted") {
+    if (
+      latest !== undefined &&
+      latest.status === "accepted" &&
+      (user.id === latest.requesterId || user.id === latest.workerId)
+    ) {
       return data({ conflict: true }, { status: 409 });
     }
     throw error;
