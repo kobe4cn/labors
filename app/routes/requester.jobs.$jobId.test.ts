@@ -49,9 +49,10 @@ async function loadRoutes() {
 function getDetailLoaderArgs(
   jobId: string,
   headers: Record<string, string> = {},
+  url = `http://x/requester/jobs/${jobId}`,
 ): Route.LoaderArgs {
   return {
-    request: new Request(`http://x/requester/jobs/${jobId}`, { headers }),
+    request: new Request(url, { headers }),
     params: { jobId },
     context: {},
   } as Route.LoaderArgs;
@@ -133,7 +134,28 @@ async function seedEvidenceSubmitted(marketplace: Marketplace) {
   return { job, assignment };
 }
 
-/** action 的参数（POST 本路由；默认同站 Origin，写法同 worker 端）。 */
+/**
+ * requester-1 的单推进到有待批准 Variation（#601）：worker-1 抢单、签到
+ * （带定位）后提出追加 NZ$25 的 Variation。审批只在 Check-in 之后、
+ * 提交完工之前进行（Core 的 ensureVariationRespondable）。
+ */
+async function seedPendingVariation(marketplace: Marketplace) {
+  await seedWorkerRouteUsers(workerRouteState.repo!);
+  const job = await seedOpenJob(workerRouteState.repo!);
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [new Uint8Array([1])],
+    location: CHECK_IN_LOCATION,
+  });
+  const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
+    amount: 2500,
+    note: { text: "Stairs", lang: "en" },
+  });
+  return { job, assignment: proposed };
+}
+
+/** action 的参数（POST 本路由；默认同站 Origin，写法同 worker 端）。
+ * #401 起 intent 必填：验收显式带 intent=accept。 */
 function acceptActionArgs(
   jobId: string,
   headers: Record<string, string> = {},
@@ -142,6 +164,7 @@ function acceptActionArgs(
     request: new Request(`http://x/requester/jobs/${jobId}`, {
       method: "post",
       headers: { Origin: "http://x", ...headers },
+      body: new URLSearchParams({ intent: "accept" }),
     }),
     params: { jobId },
     context: {},
@@ -183,6 +206,42 @@ describe("/requester/jobs/:jobId loader：角色门禁", () => {
 
     const caught = await catchThrown(() =>
       requesterJobDetail.loader(getDetailLoaderArgs("job-1", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // #601：Operator 两种权限档位对本页都是 403（requireRole 在 loader 最前，
+  // 与权限无关），页面请求与 .data 请求走同一个 loader。
+  it("Operator 登录（普通运营）：403", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await workerRouteState.repo!.createUser({
+      id: "operator-2",
+      phone: "+64210000005",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "operator-2");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(getDetailLoaderArgs("job-1", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+  ])(".data 请求：$label 登录同样 403", async ({ id }) => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), id);
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs("job-1", { Cookie: cookie }, "http://x/requester/jobs/job-1.data"),
+      ),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
@@ -1054,6 +1113,362 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
     expect(result.init.status).toBe(409);
     expect(await assignmentStatus(grabbed.id)).toBe("grabbed");
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+});
+
+describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", () => {
+  /** 直读仓库里该 Assignment 最后一条 Variation 的状态。 */
+  async function latestVariationStatus(assignmentId: string) {
+    const found = await workerRouteState.repo!.getAssignment(assignmentId);
+    return found!.variations.at(-1)?.status;
+  }
+
+  it("批准：302 回本页，Variation 变 approved，补付进 SECURED、追加 Service Fee 记账、网关扣追加总额", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await latestVariationStatus(assignment.id)).toBe("approved");
+    // general-repair 快照 500bps+30：追加 2500 的 Service Fee 只收比例
+    // 部分 125（#18 的决定），网关一笔扣 2625。
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memo: "Variation",
+          amount: 2500,
+        }),
+        expect.objectContaining({
+          memo: "Variation Service Fee",
+          amount: 125,
+        }),
+      ]),
+    );
+    expect(workerRouteState.gateway!.charges).toEqual([
+      { requesterId: "requester-1", amount: 2625 },
+    ]);
+  });
+
+  it("拒绝：302 回本页，Variation 变 rejected，不扣款、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rejectVariation" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await latestVariationStatus(assignment.id)).toBe("rejected");
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it.each(["approveVariation", "rejectVariation"] as const)(
+    "checkedIn 但没有待批准 Variation 时提交（intent=%s）：409（conflict + intent），不扣款、不记账",
+    async (intent) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const grabbed = await marketplace.grab("worker-1", job.id);
+      await marketplace.checkIn("worker-1", grabbed.id, {
+        beforePhotos: [new Uint8Array([1])],
+        location: CHECK_IN_LOCATION,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const ledgerBefore = (await jobLedger(job.id)).length;
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent }, { Cookie: cookie }),
+      )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe(intent);
+      expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+      expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    },
+  );
+
+  it.each(["approveVariation", "rejectVariation"] as const)(
+    "已回应过后再次提交（intent=%s）：409，不扣款、不记账",
+    async (intent) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const { job, assignment } = await seedPendingVariation(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      await requesterJobDetail.action(
+        formActionArgs(job.id, { intent }, { Cookie: cookie }),
+      );
+      const chargesBefore = workerRouteState.gateway!.charges.length;
+      const ledgerBefore = (await jobLedger(job.id)).length;
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent }, { Cookie: cookie }),
+      )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe(intent);
+      expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    },
+  );
+
+  it.each(["approveVariation", "rejectVariation"] as const)(
+    "open 还没有 Assignment 时提交（intent=%s）：409（conflict + intent），不动数据",
+    async (intent) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await publishMyJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const chargesBefore = workerRouteState.gateway!.charges.length;
+      const ledgerBefore = (await jobLedger(job.id)).length;
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent }, { Cookie: cookie }),
+      )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe(intent);
+      expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+        "open",
+      );
+      expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    },
+  );
+
+  it("满 2 小时未回应、推进还没跑到时批准：409（视为已拒绝），不扣款、不记账（#529）", async () => {
+    // 路由按 new Date() 判断是否超时（生产时钟同源）：系统时间与 fake
+    // clock 同步拨动，登录也在同一时间线上。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2027-01-10T08:00:00Z"));
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      workerRouteState.clock!.set(new Date("2027-01-10T08:00:00Z"));
+      const { job, assignment } = await seedPendingVariation(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      workerRouteState.clock!.advance(3 * 60 * 60 * 1000);
+      vi.setSystemTime(workerRouteState.clock!.now());
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+      )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data).toEqual({ conflict: true, intent: "approveVariation" });
+      expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("网关扣款失败（仍可回应）：错误原样抛出，Variation 仍 pending，不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    workerRouteState.gateway!.failNextCharge();
+
+    await expect(
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+      ),
+    ).rejects.toThrow(Error);
+
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("网关不可用时批准：503，不扣款、不记账", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    workerRouteState.paymentAvailable = false;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "approveVariation" }, {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(503);
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("网关不可用时拒绝：仍成功（拒绝不扣款、不查网关）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    workerRouteState.paymentAvailable = false;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "rejectVariation" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await latestVariationStatus(assignment.id)).toBe("rejected");
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+  });
+
+  it("缺失 intent（空 urlencoded 表单）：400，不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action({
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+          body: new URLSearchParams(),
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("缺失 intent（无 content-type 的空 POST）：400", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action({
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+    { id: "operator-2", label: "Operator（普通运营）" },
+  ])(
+    "$label 提交 intent=approveVariation / rejectVariation（页面与 .data 请求）：403，不扣款、不记账",
+    async ({ id }) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const { job } = await seedPendingVariation(marketplace);
+      // seedWorkerRouteUsers 只建 finance 档的 operator-1：general 档的
+      // operator-2 在这里补（requireRole 与权限无关，两种档位都是 403）。
+      if (id === "operator-2") {
+        await workerRouteState.repo!.createUser({
+          id: "operator-2",
+          phone: "+64210000005",
+          role: "operator",
+          operatorPermission: "general",
+        });
+      }
+      const cookie = await commitLogin(new Request("http://x/"), id);
+      const ledgerBefore = (await jobLedger(job.id)).length;
+
+      for (const intent of ["approveVariation", "rejectVariation"] as const) {
+        for (const url of [
+          `http://x/requester/jobs/${job.id}`,
+          `http://x/requester/jobs/${job.id}.data`,
+        ]) {
+          const caught = await catchThrown(() =>
+            requesterJobDetail.action(
+              formActionArgs(job.id, { intent }, { Cookie: cookie }, url),
+            ),
+          );
+          expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        }
+      }
+
+      expect(
+        (await workerRouteState.repo!.getAssignment(
+          (await workerRouteState.repo!.listAssignments())[0].id,
+        ))!.variations.at(-1)?.status,
+      ).toBe("pending");
+      expect(workerRouteState.gateway!.charges).toEqual([]);
+      expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    },
+  );
+
+  it("别人的单（intent=approveVariation）：抛出 404，响应不带该单内容、不动数据", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedPendingVariation(marketplace);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(theirs.id, { intent: "approveVariation" }, {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+    expect(
+      (await workerRouteState.repo!.listAssignments()).find(
+        (a) => a.jobId === theirs.id,
+      ),
+    ).toBeUndefined();
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
   });
 });
 

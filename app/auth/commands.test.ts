@@ -250,6 +250,16 @@ const FORBIDDEN_CELLS: Array<{
       }),
   },
   {
+    command: "approveVariation",
+    roles: ["worker", "operator"],
+    call: (c) => c.approveVariation("assignment-1"),
+  },
+  {
+    command: "rejectVariation",
+    roles: ["worker", "operator"],
+    call: (c) => c.rejectVariation("assignment-1"),
+  },
+  {
     command: "rateRequester",
     roles: ["requester", "operator"],
     call: (c) => c.rateRequester("assignment-1", 4),
@@ -640,6 +650,75 @@ describe("命令门面的角色收口", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.variations).toEqual([]);
     expect(stored?.status).toBe("checkedIn");
+  });
+
+  it("approveVariation：Requester 自己能批准（提出 → 批准，扣款一笔、账本两笔）（#401）", async () => {
+    const { repo, marketplace, payments } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    const chargesBefore = payments.charges.length;
+
+    const approved = await requester.approveVariation(assignment.id);
+
+    // 批准不动 Assignment 状态（仍是 checkedIn，等 Worker 提交完工），
+    // 最后一条 Variation 变 approved。
+    expect(approved.status).toBe("checkedIn");
+    expect(approved.variations).toHaveLength(1);
+    expect(approved.variations[0]).toMatchObject({ status: "approved" });
+    // 扣款一笔：追加金额 5000 + 追加的 Service Fee 250（5%，不收固定
+    // 部分，#18 的决定）。
+    expect(payments.charges).toHaveLength(chargesBefore + 1);
+    expect(payments.charges.at(-1)).toEqual({
+      requesterId: "requester-1",
+      amount: 5250,
+    });
+    // 账本两笔：Variation 进 SECURED、Variation Service Fee 进 FEE。
+    const memos = (await repo.listLedgerEntries()).map((e) => e.memo);
+    expect(memos.filter((m) => m === "Variation")).toHaveLength(1);
+    expect(memos.filter((m) => m === "Variation Service Fee")).toHaveLength(1);
+  });
+
+  it("rejectVariation：Requester 自己能拒绝（提出 → 拒绝，不扣款、不记账）（#401）", async () => {
+    const { repo, marketplace, payments } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    const chargesBefore = payments.charges.length;
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejected = await requester.rejectVariation(assignment.id);
+
+    expect(rejected.status).toBe("checkedIn");
+    expect(rejected.variations).toHaveLength(1);
+    expect(rejected.variations[0]).toMatchObject({ status: "rejected" });
+    // 拒绝不动钱：不扣款、不记账（ADR 0004：Grab 之后 Service Fee 不退）。
+    expect(payments.charges).toHaveLength(chargesBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
   it("rateRequester：Worker 在自己 accepted 的单上给 Requester 评分，落一行、状态不变（#587）", async () => {
@@ -2662,6 +2741,72 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       average: 5,
       count: 1,
     });
+  });
+
+  it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {
+    const { repo, marketplace, payments, a, b, userB, org } =
+      await orgWithMemberB();
+    async function pendingVariation() {
+      const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+      const assignment = await marketplace.grab("worker-1", job.id);
+      await marketplace.checkIn("worker-1", assignment.id, {
+        beforePhotos: ["before-photo-bytes"],
+      });
+      await marketplace.proposeVariation("worker-1", assignment.id, {
+        amount: 2000,
+        note: { text: "Extra panel.", lang: "en" },
+      });
+      return assignment;
+    }
+    /** 回应后走完验收，腾出 worker-1 的时间窗给下一张单。 */
+    async function finish(assignmentId: string) {
+      await marketplace.submitCompletionEvidence("worker-1", assignmentId, {
+        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        note: { text: "Done.", lang: "en" },
+      });
+      await a.accept(assignmentId, { onBehalfOf: org.id });
+    }
+
+    const first = await pendingVariation();
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester，Core 拒绝
+    //（同 accept，抛普通 Error；页面按 user.id 过滤，组织单进不来），
+    // 不扣款。
+    const chargesAtStart = payments.charges.length;
+    await expect(b.approveVariation(first.id)).rejects.toThrow();
+    expect(payments.charges).toHaveLength(chargesAtStart);
+    const approved = await b.approveVariation(first.id, { onBehalfOf: org.id });
+    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
+    await finish(first.id);
+
+    const second = await pendingVariation();
+    const rejected = await a.rejectVariation(second.id, { onBehalfOf: org.id });
+    expect(rejected.variations.at(-1)).toMatchObject({ status: "rejected" });
+    await finish(second.id);
+
+    const third = await pendingVariation();
+    await a.removeOrganizationMember(org.id, userB.id);
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace);
+    const chargesBefore = payments.charges.length;
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    await expectForbidden("被移除的 B 以 org 名义批准", () =>
+      b.approveVariation(third.id, { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 B 以 org 名义拒绝", () =>
+      b.rejectVariation(third.id, { onBehalfOf: org.id }),
+    );
+    await expectForbidden("非 Member 以 org 名义批准", () =>
+      c.approveVariation(third.id, { onBehalfOf: org.id }),
+    );
+    expect(payments.charges).toHaveLength(chargesBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(
+      (await repo.getAssignment(third.id))!.variations.at(-1),
+    ).toMatchObject({ status: "pending" });
   });
 
   it("A 移除 B 后，B 再以 Organization 名义发布 / 验收 / 打回一律 403，不落库、不扣款（AC1）", async () => {
