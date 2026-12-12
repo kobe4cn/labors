@@ -619,6 +619,16 @@ describe("/worker/credentials action：提交申请", () => {
     expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
     expect(photoState.store!.puts).toHaveLength(0);
   });
+
+  it("照片存储故障等非 Core 拒绝的错误：原样抛出，不吞成 400、不写记录", async () => {
+    const { action, commitLogin } = await loadPage();
+    const cookie = await workerCookie(commitLogin);
+    const boom = new Error("photo store down");
+    vi.spyOn(photoState.store!, "put").mockRejectedValueOnce(boom);
+
+    await expect(action(actionArgs(applyForm(), { Cookie: cookie }))).rejects.toBe(boom);
+    expect(await workerRouteState.repo!.listWorkerCredentials("worker-1")).toEqual([]);
+  });
 });
 
 describe("/worker/credentials 组件：逐项错误提示（#621）", () => {

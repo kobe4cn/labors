@@ -31,7 +31,7 @@ export default {
     "As printed on the licence, e.g. EW 123456.",
   "worker.credentials.form.photo": "ID photo",
   "worker.credentials.form.photoHelp":
-    "One clear photo of the document (JPG or PNG).",
+    "One clear photo of the document (JPG, PNG, WebP or HEIC).",
   "worker.credentials.form.submit": "Submit application",
   "worker.credentials.form.submitting": "Submitting…",
   // 提交失败的逐项错误文案（#621）：只描述问题，不带提交值（隐私数据）。

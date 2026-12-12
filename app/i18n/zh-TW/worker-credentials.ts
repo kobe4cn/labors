@@ -29,7 +29,7 @@ const zhTW: Record<keyof typeof enWorkerCredentials, string> = {
   "worker.credentials.form.licenceNumber": "執照號",
   "worker.credentials.form.licenceNumberHelp": "執照上的編號，如 EW 123456。",
   "worker.credentials.form.photo": "證件照片",
-  "worker.credentials.form.photoHelp": "一張清晰的照片（JPG 或 PNG）。",
+  "worker.credentials.form.photoHelp": "一張清晰的照片（JPG、PNG、WebP 或 HEIC）。",
   "worker.credentials.form.submit": "提交申請",
   "worker.credentials.form.submitting": "提交中…",
   // 提交失敗的逐項錯誤文案（#621）：只描述問題，不帶提交值（隱私資料）。
