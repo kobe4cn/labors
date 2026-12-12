@@ -41,10 +41,15 @@ export async function pushNewJob(
         jobId: job.id,
       });
       sent += 1;
-    } catch {
+    } catch (error) {
       // 单个 Worker 失败（写库、短信渠道）不拖垮整轮推送：到期推进
-      // 同一约定（一条失败不拖垮其他规则）。下次不会重复推：抢到
+      // 同一约定（一条失败不拖垮其他规则，记日志）。下次不会重复推：抢到
       // 名额即已落库，publish 失败的这 Worker 对本 Job 不再重试。
+      // 日志只写 id 与错误类型：message 可能带手机号等隐私。
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(
+        `newJobAvailable push failed for job ${job.id} worker ${profile.userId}: ${errorName}`,
+      );
     }
   }
   return sent;

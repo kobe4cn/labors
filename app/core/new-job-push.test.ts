@@ -6,8 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { localDayKey } from "../i18n/datetime";
 import { FakeClock, FakeNotifier, InMemoryRepository } from "./fakes";
-import type { NotificationEvent, Notifier } from "./ports";
-import type { Job, WorkerProfile } from "./ports";
+import type { Job, NotificationEvent, Notifier, WorkerProfile } from "./ports";
 import { pushNewJob } from "./new-job-push";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
