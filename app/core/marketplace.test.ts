@@ -41,6 +41,9 @@ import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import { MAX_PHOTOS } from "./photo-limits";
 import { DEFAULT_TIER_RULES } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
+import { computeOpenPhases } from "./open-phase";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
+import type { JobOpenPhase, OpenPhaseConfig } from "./ports/open-phase";
 import type {
   Category,
   Job,
@@ -50,6 +53,8 @@ import type {
   PaymentGateway,
   PhotoStore,
   SmsSender,
+  TierRule,
+  WorkerProfile,
 } from "./ports";
 import { CategoryNotFoundError } from "./ports";
 import {
@@ -762,6 +767,365 @@ describe("publishJob", () => {
       categoryId: id,
     });
     expect(job.category).toEqual(snapshotOf(category));
+  });
+});
+
+describe("publishJob 开放阶段（#741）", () => {
+  // 候选 Worker 的基准资料（照 worker-visibility.test.ts 的 baseProfile）：
+  // 家在 Mount Eden / Auckland，离基准 Job 的 Ōtāhuhu 约 10.51 km，半径 15
+  // 在 Service Area 内、半径 10 在外；categoryIds 带 publishInput 的
+  // test-zero-fee，Job 不要求 Equipment，空列表即满足。
+  function candidateProfile(
+    overrides: Partial<WorkerProfile> = {},
+  ): WorkerProfile {
+    return {
+      userId: "w-cand",
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: [ZERO_FEE_CATEGORY_ID],
+      equipment: [],
+      ...overrides,
+    };
+  }
+
+  /** 基准 Job：publishInput 加 Ōtāhuhu 地址，候选可见性按它判定（ADR 0009）。 */
+  function candidateJobInput(): PublishJobInput {
+    return {
+      ...publishInput("r1"),
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    };
+  }
+
+  // 四档门槛归零、senior / certified 要求 Credential 的规则（写法照
+  // 「并发上限按 tier_rules 即时生效」#482 的 saveTierRules 用例）：
+  // 持有效 Credential 的 Worker 判到 certified（senior / certified 都算
+  // Priority 候选），没有 Credential 的最高 skilled，不会跟着变候选。
+  // 改过规则的用例在 finally 恢复默认。
+  function credentialGatedTierRules(): TierRule[] {
+    return DEFAULT_TIER_RULES.map((rule) => ({
+      ...rule,
+      minCompletedJobs: 0,
+      minAverageRating: null,
+      requiresCredential: rule.tier === "senior" || rule.tier === "certified",
+    }));
+  }
+
+  /** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
+  async function grantCertifiedCredential(
+    repo: InMemoryRepository,
+    workerId: string,
+    id: string,
+  ): Promise<void> {
+    await repo.createWorkerCredential({
+      id,
+      workerId,
+      typeId: "electrician",
+      licenceNumber: `EW-${id}`,
+      photoRef: `photo-${id}`,
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+  }
+
+  // 期望值统一按 computeOpenPhases（#736）算：发布时刻 NOW、Time Window
+  // 开始 12-09 08:00——24 小时 lead，40 分钟的阶段不触发压缩。
+  function expectedPhase(
+    config: OpenPhaseConfig,
+    hasFavoriteCandidates: boolean,
+    hasPriorityCandidates: boolean,
+  ): JobOpenPhase {
+    return computeOpenPhases({
+      publishedAt: NOW,
+      timeWindowStart: validTimeWindow().start,
+      config,
+      hasFavoriteCandidates,
+      hasPriorityCandidates,
+    });
+  }
+
+  it("两类候选都有：记录等于 computeOpenPhases 按当时（默认）配置算出的结果——favorite 30 分钟、顺接 Priority 10 分钟", async () => {
+    const { repo, marketplace } = await setup();
+    // r1 的 favorite：可见（半径 15 > 10.51 km）。
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+    try {
+      // w-senior：可见 + 有效 Credential，判到 certified。
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+      await grantCertifiedCredential(repo, "w-senior", "wc-741-a");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      const phase = await repo.getJobOpenPhase(job.id);
+      expect(phase).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, true),
+      );
+      // 绝对时刻锚定（#15 的默认口径）：NOW 起算，不压缩。
+      expect(phase?.favoriteUntil).toEqual(
+        new Date(NOW.getTime() + 30 * 60_000),
+      );
+      expect(phase?.priorityUntil).toEqual(
+        new Date(NOW.getTime() + 40 * 60_000),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("Operator 改配置后，新发布的 Job 用新值，已发布的不变", async () => {
+    const { repo, marketplace } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+      await grantCertifiedCredential(repo, "w-senior", "wc-741-b");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const before = await marketplace.publishJob(candidateJobInput());
+
+      const newConfig = { favoriteMinutes: 45, priorityMinutes: 20 };
+      await repo.saveOpenPhaseConfig(newConfig);
+      const after = await marketplace.publishJob(candidateJobInput());
+
+      // 新 Job 按发布当时的配置算：45 + 20 = 65 分钟 < 24 小时 lead，不压缩。
+      const phase = await repo.getJobOpenPhase(after.id);
+      expect(phase).toEqual(expectedPhase(newConfig, true, true));
+      expect(phase?.favoriteUntil).toEqual(
+        new Date(NOW.getTime() + 45 * 60_000),
+      );
+      expect(phase?.priorityUntil).toEqual(
+        new Date(NOW.getTime() + 65 * 60_000),
+      );
+      // 已发布的 Job 不跟着配置变：仍是默认配置算出的记录。
+      expect(await repo.getJobOpenPhase(before.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, true),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+      await repo.saveOpenPhaseConfig({ ...DEFAULT_OPEN_PHASE_CONFIG });
+    }
+  });
+
+  it("只有 Priority 候选：Favorite 专属期被跳过，Priority Window 顺接发布时刻", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      // 没人被 r1 标 favorite：专属期跳过。
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+      await grantCertifiedCredential(repo, "w-senior", "wc-741-c");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      const phase = await repo.getJobOpenPhase(job.id);
+      expect(phase).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+      expect(phase?.favoriteUntil).toEqual(new Date(NOW.getTime()));
+      expect(phase?.priorityUntil).toEqual(
+        new Date(NOW.getTime() + 10 * 60_000),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("两类候选都没有：两段都为 0，发布即公开", async () => {
+    const { repo, marketplace } = await setup();
+    const job = await marketplace.publishJob(candidateJobInput());
+
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase).toEqual(
+      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+    );
+    expect(phase).toEqual({
+      favoriteUntil: new Date(NOW.getTime()),
+      priorityUntil: new Date(NOW.getTime()),
+    });
+  });
+
+  it("Favorite 不在 Service Area 内：不算候选，两段都为 0", async () => {
+    const { repo, marketplace } = await setup();
+    // 半径 10 < 10.51 km：Mount Eden 看不到 Ōtāhuhu 的 Job（ADR 0009）。
+    await repo.saveWorkerProfile(
+      candidateProfile({ userId: "w-far", radiusKm: 10 }),
+    );
+    await repo.setRequesterMark("r1", "w-far", "favorite");
+
+    const job = await marketplace.publishJob(candidateJobInput());
+
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(
+      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+    );
+  });
+
+  it("可见的 certified Worker 被 owner 标 block：不算 Priority 候选，block 标记也不算 Favorite", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-blocked" }));
+      await grantCertifiedCredential(repo, "w-blocked", "wc-741-d");
+      await repo.setRequesterMark("r1", "w-blocked", "block");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("算或写开放阶段出错：发布照常完成（创建 PaymentIntent、付款转 open），只是没有阶段记录（#742 按直接公开处理）", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const saveJobOpenPhase = repo.saveJobOpenPhase.bind(repo);
+    repo.saveJobOpenPhase = () => Promise.reject(new Error("db down"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      expect(payments.paymentIntents).toMatchObject([{ jobId: job.id }]);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.getJobOpenPhase(job.id)).toBeUndefined();
+      // 日志只有 jobId 与错误名。
+      expect(errors).toHaveBeenCalledWith(
+        `open phase for new job ${job.id}: Error`,
+      );
+    } finally {
+      errors.mockRestore();
+      repo.saveJobOpenPhase = saveJobOpenPhase;
+    }
+  });
+
+  it("Credential 已过期的 Worker 判不到 certified：不算 Priority 候选", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-expired" }));
+      await repo.createWorkerCredential({
+        id: "wc-741-x",
+        workerId: "w-expired",
+        typeId: "electrician",
+        licenceNumber: "EW-x",
+        photoRef: "photo-x",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() - 1),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("certified Worker 不在 Service Area 内：不算 Priority 候选", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      // 半径 10 < 10.51 km：看不到这张 Job（ADR 0009）。
+      await repo.saveWorkerProfile(
+        candidateProfile({ userId: "w-far-cert", radiusKm: 10 }),
+      );
+      await grantCertifiedCredential(repo, "w-far-cert", "wc-741-f");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("Tier 档位：senior 算 Priority 候选，skilled 不算", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      await repo.saveWorkerProfile(candidateProfile({ userId: "w-tier" }));
+      // 只有 certified 要求 Credential：没有 Credential 的 Worker 判到 senior。
+      const seniorReachable = DEFAULT_TIER_RULES.map((rule) => ({
+        ...rule,
+        minCompletedJobs: 0,
+        minAverageRating: null,
+        requiresCredential: rule.tier === "certified",
+      }));
+      await repo.saveTierRules(seniorReachable);
+      const asSenior = await marketplace.publishJob(candidateJobInput());
+      expect(await repo.getJobOpenPhase(asSenior.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+
+      // senior 也要求 Credential：同一个人只到 skilled。
+      await repo.saveTierRules(credentialGatedTierRules());
+      const asSkilled = await marketplace.publishJob(candidateJobInput());
+      expect(await repo.getJobOpenPhase(asSkilled.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("Time Window 开始前不足两段时长：按发布处传入的 Time Window 开始时刻压缩", async () => {
+    const { repo, marketplace } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+    // 开始在发布后 1 小时 20 分钟，结束远在之后：只有用 start 才会压缩。
+    const start = new Date(NOW.getTime() + 80 * 60_000);
+    const end = new Date(NOW.getTime() + 24 * 3600_000);
+    const job = await marketplace.publishJob({
+      ...candidateJobInput(),
+      timeWindow: { start, end },
+    });
+
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase).toEqual(
+      computeOpenPhases({
+        publishedAt: NOW,
+        timeWindowStart: start,
+        config: DEFAULT_OPEN_PHASE_CONFIG,
+        hasFavoriteCandidates: true,
+        hasPriorityCandidates: false,
+      }),
+    );
+    expect(phase).not.toEqual(
+      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false),
+    );
+  });
+
+  it("Requester 自己有匹配资料且判到 certified：不算候选", async () => {
+    const { repo, marketplace } = await setup();
+    try {
+      // r1 自己的资料：可见（半径 15）、有有效 Credential 判到 certified。
+      // 照 pushNewJob 的口径，Job 的 Requester 不算候选（哪怕资料匹配）。
+      await repo.saveWorkerProfile(candidateProfile({ userId: "r1" }));
+      await grantCertifiedCredential(repo, "r1", "wc-741-e");
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, false),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 });
 
