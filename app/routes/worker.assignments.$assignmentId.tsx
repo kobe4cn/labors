@@ -358,9 +358,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     const score = scores.length === 1 ? scores[0] : undefined;
     if (typeof score !== "string" || !/^[1-5]$/.test(score)) {
       return data(
-          { fieldErrors: { score: "invalid" as const } },
-          { status: 400 },
-        );
+        { fieldErrors: { score: "invalid" as const } },
+        { status: 400 },
+      );
     }
     try {
       await commands.rateRequester(params.assignmentId, Number(score));
