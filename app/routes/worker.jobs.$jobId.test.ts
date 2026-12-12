@@ -385,6 +385,54 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(result.myAssignmentId).toBe(null);
     expect(result.taken).toBe(true);
   });
+
+  // #501：详情页要列出这张单要求哪些 Credential。loader 下发
+  // { id, name }：名称按界面语言取（zh-TW 回落 zh-CN，写法同
+  // operator.credentials.tsx 的 typeName），只带类型 id 和名称，不带
+  // Worker 的执照号之类信息。en / zh-CN 各测一次；police-vetting 两
+  // 种语言同名，不能拿它区分语言（区分用 electrician）。
+  it("Job 要求 Credential：逐项下发 { id, name }，名称按界面语言取（en / zh-CN，#501）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.updateJob({
+      ...job,
+      requiredCredentials: ["electrician", "police-vetting"],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const { serializeLangCookie } = await import("../i18n/lang.server");
+
+    const en = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { requiredCredentials: Array<{ id: string; name: string }> };
+    expect(en.requiredCredentials).toEqual([
+      { id: "electrician", name: "Licensed Electrician" },
+      { id: "police-vetting", name: "Police Vetting" },
+    ]);
+
+    const zh = (await detail.loader(
+      detailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as { requiredCredentials: Array<{ id: string; name: string }> };
+    expect(zh.requiredCredentials).toEqual([
+      { id: "electrician", name: "持牌电工" },
+      { id: "police-vetting", name: "Police Vetting" },
+    ]);
+  });
+
+  it("Job 不要求 Credential（含没有该键的旧 Job）：requiredCredentials 是空数组（#501）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { requiredCredentials: unknown[] };
+
+    expect(result.requiredCredentials).toEqual([]);
+  });
 });
 
 describe("/worker/jobs 可见性（#387，ADR 0009）", () => {
@@ -654,6 +702,111 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const jobs = await workerRouteState.repo!.listJobs();
     expect(jobs.find((row) => row.id === second.id)?.status).toBe("open");
     expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
+  });
+
+  // #501（#14 验收标准 3）：缺 Credential 的拒绝要说明缺哪一项。action
+  // 返回 409 + grabRejected: credentialMissing + missing（类型 id），页面
+  // 用 loader 的 id→name 映射转成名称。seedOpenJob 不收
+  // requiredCredentials，seed 后用 updateJob 补上。
+  it("缺少 Job 所需 Credential 被拦（#501）：页面请求与 .data 请求都返回 409、grabRejected: credentialMissing 和 missing，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.updateJob({
+      ...job,
+      requiredCredentials: ["electrician"],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }),
+      actionDataArgs(job.id, cookie),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string; missing: string[] };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("credentialMissing");
+      expect(result.data.missing).toEqual(["electrician"]);
+    }
+    // 拒绝不留副作用：Job 仍 open、没有 Assignment（#624 的保证）。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
+  it("Job 发布后类型被停用：要求仍保留，missing 带该 id，loader 的 requiredCredentials 仍有它的名称（#501）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.updateJob({
+      ...job,
+      requiredCredentials: ["gasfitter"],
+    });
+    // 停用只是不再接受新申请（#493）：Job 上的要求不被拆掉。
+    const gasfitter = await workerRouteState.repo!.getCredentialType(
+      "gasfitter",
+    );
+    await workerRouteState.repo!.saveCredentialType({
+      ...gasfitter!,
+      active: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await detail.action(
+      actionArgs(job.id, { Cookie: cookie }),
+    )) as {
+      data: { grabRejected: string; missing: string[] };
+      init: ResponseInit;
+    };
+    expect(result.init.status).toBe(409);
+    expect(result.data.grabRejected).toBe("credentialMissing");
+    expect(result.data.missing).toEqual(["gasfitter"]);
+
+    const loaded = (await detail.loader(
+      detailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { requiredCredentials: Array<{ id: string; name: string }> };
+    expect(loaded.requiredCredentials).toEqual([
+      { id: "gasfitter", name: "Licensed Gasfitter" },
+    ]);
+  });
+
+  it("持有已核验、未过期的 Credential：正常抢单，302 到 Assignment（#501）", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.updateJob({
+      ...job,
+      requiredCredentials: ["electrician"],
+    });
+    // verified 且未过期（marketplace 的 clock 定在 2027-01-10T08:00Z，
+    // resetWorkerRouteState）；写法照 app/core/marketplace.test.ts。
+    await workerRouteState.repo!.createWorkerCredential({
+      id: "wc-electrician",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EL-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date("2027-06-01T00:00:00Z"),
+      reviewedBy: "operator-1",
+      reviewedAt: new Date("2026-12-01T00:00:00Z"),
+      submittedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await detail.action(actionArgs(job.id, { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(
+      /^\/worker\/assignments\//,
+    );
+    const assignments = await workerRouteState.repo!.listAssignments();
+    expect(assignments).toHaveLength(1);
+    expect(assignments[0].workerId).toBe("worker-1");
   });
 
   it("grab 抛普通错误且 Job 仍 open：不被吞成 409，原样抛出（#483）", async () => {
