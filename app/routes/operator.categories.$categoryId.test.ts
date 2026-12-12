@@ -618,6 +618,166 @@ describe("/operator/categories/:categoryId action：非法参数", () => {
   });
 });
 
+/**
+ * 接单所需 Credential（#719）：编辑页下拉的服务端接线。合法保存 /
+ * 清空走 parseRequiredCredential；非法值 400、固定文案、不带回输入原文、
+ * 不保存其他参数；当前值引用的类型已停用时原样提交放行（decided
+ * 第 2 条）；缺字段保留旧值由上面「保存参数保留已有的
+ * requiredCredential」用例继续验证（decided 第 1 条）。
+ */
+describe("/operator/categories/:categoryId action：接单所需 Credential（#719）", () => {
+  it("保存新值：302，getCategory 读回新值", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm({ requiredCredential: "police-vetting" }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getCategory("plumbing"))!.requiredCredential).toBe(
+      "police-vetting",
+    );
+  });
+
+  it("选「不要求」保存：302，读回对象上没有 requiredCredential 键", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm({ requiredCredential: "" }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const saved = await state.repo!.getCategory("plumbing");
+    expect(saved).not.toHaveProperty("requiredCredential");
+    // 其他参数照常保存。
+    expect(saved!.callOutFee).toBe(9000);
+  });
+
+  it("未知 id：400，库里不变，响应不含输入原文", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+
+    const result = (await route.action(
+      actionArgs("plumbing", editForm({ requiredCredential: "no-such-type" }), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { requiredCredentialError?: boolean };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.requiredCredentialError).toBe(true);
+    expect(JSON.stringify(result.data)).not.toContain("no-such-type");
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  });
+
+  it("已停用类型的 id：400，库里不变，响应不含输入原文", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    // 停用 gasfitter：它不是 plumbing 的当前值（plumber），提交它没有
+    // decided 第 2 条的例外，必须 400。
+    const gasfitter = (await state.repo!.getCredentialType("gasfitter"))!;
+    await state.repo!.saveCredentialType({ ...gasfitter, active: false });
+    const before = await state.repo!.getCategory("plumbing");
+
+    const result = (await route.action(
+      actionArgs("plumbing", editForm({ requiredCredential: "gasfitter" }), {
+        Cookie: cookie,
+      }),
+    )) as {
+      data: { requiredCredentialError?: boolean };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.requiredCredentialError).toBe(true);
+    expect(JSON.stringify(result.data)).not.toContain("gasfitter");
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  });
+
+  it("同名字段提交多个值（合法值打头）：400，库里不变", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const before = await state.repo!.getCategory("plumbing");
+    const form = editForm();
+    form.append("requiredCredential", "plumber");
+    form.append("requiredCredential", "police-vetting");
+
+    const result = (await route.action(
+      actionArgs("plumbing", form, { Cookie: cookie }),
+    )) as { init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(await state.repo!.getCategory("plumbing")).toEqual(before);
+  });
+
+  it("当前值引用的类型已停用、原样提交：放行（decided 第 2 条）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const plumber = (await state.repo!.getCredentialType("plumber"))!;
+    await state.repo!.saveCredentialType({ ...plumber, active: false });
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm({ requiredCredential: "plumber" }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    expect((await state.repo!.getCategory("plumbing"))!.requiredCredential).toBe(
+      "plumber",
+    );
+  });
+
+  it("改值后：已发布 Job 的 requiredCredentials 与 category 快照不变，之后新发布的 Job 用新值", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const marketplace = marketplaceFor(state.repo!);
+    const publish = () =>
+      marketplace.publishJob({
+        requesterId: "requester-1",
+        title: "Leaky tap",
+        description: { text: "Fix the tap", lang: "en" },
+        price: 12000,
+        categoryId: "plumbing",
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+      });
+    // 改值前发布：预置的 plumber 并进 Job（#717）。
+    const before = await publish();
+
+    const response = (await route.action(
+      actionArgs("plumbing", editForm({ requiredCredential: "police-vetting" }), {
+        Cookie: cookie,
+      }),
+    )) as Response;
+    expect(response.status).toBe(302);
+
+    const oldJob = await state.repo!.getJob(before.id);
+    expect(oldJob!.requiredCredentials).toEqual(["plumber"]);
+    expect(oldJob!.category!.requiredCredential).toBe("plumber");
+
+    const after = await publish();
+    expect(after.requiredCredentials).toEqual(["police-vetting"]);
+    expect(after.category!.requiredCredential).toBe("police-vetting");
+  });
+});
+
 describe("/operator/categories/:categoryId action：畸形请求体（#326）", () => {
   it("Content-Type: application/json：400（不是 500），库里不变", async () => {
     const { route, commitLogin } = await loadRoute();
@@ -658,6 +818,48 @@ describe("/operator/categories/:categoryId loader", () => {
       feeFixed: "0.30",
       evidenceType: "before-after",
     });
+  });
+
+  it("返回 credentialTypes（启用中的，按 sortOrder）与当前值（#719）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+
+    const data = (await route.loader(loaderArgs("plumbing", { Cookie: cookie }))) as {
+      credentialTypes: { id: string; name: string; active: boolean }[];
+      requiredCredential: string;
+    };
+
+    // 预置的五个类型全部启用（#492 的列出顺序）。
+    expect(data.credentialTypes).toEqual([
+      { id: "electrician", name: "Licensed Electrician", active: true },
+      { id: "plumber", name: "Licensed Plumber", active: true },
+      { id: "gasfitter", name: "Licensed Gasfitter", active: true },
+      { id: "police-vetting", name: "Police Vetting", active: true },
+      { id: "public-liability", name: "Public Liability Insurance", active: true },
+    ]);
+    // 预置 plumbing → plumber（GLOSSARY「Category」）。
+    expect(data.requiredCredential).toBe("plumber");
+  });
+
+  it("当前值引用的类型已停用：仍列出（active: false，decided 第 2 条）", async () => {
+    const { route, commitLogin } = await loadRoute();
+    const cookie = await loginOperator(commitLogin, "general");
+    const plumber = (await state.repo!.getCredentialType("plumber"))!;
+    await state.repo!.saveCredentialType({ ...plumber, active: false });
+
+    const data = (await route.loader(loaderArgs("plumbing", { Cookie: cookie }))) as {
+      credentialTypes: { id: string; active: boolean }[];
+      requiredCredential: string;
+    };
+
+    expect(data.credentialTypes).toEqual([
+      { id: "electrician", name: "Licensed Electrician", active: true },
+      { id: "plumber", name: "Licensed Plumber", active: false },
+      { id: "gasfitter", name: "Licensed Gasfitter", active: true },
+      { id: "police-vetting", name: "Police Vetting", active: true },
+      { id: "public-liability", name: "Public Liability Insurance", active: true },
+    ]);
+    expect(data.requiredCredential).toBe("plumber");
   });
 
   it("带 Price Guide 的 Category：两端转成表单串", async () => {
