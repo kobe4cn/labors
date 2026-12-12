@@ -819,6 +819,42 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(await repo.listLedgerEntries()).toEqual(after);
   });
 
+  it.each([
+    { kind: "payWorker" as const },
+    { kind: "refundRequester" as const },
+  ])(
+    "Rework 完成后另一路才提交的资金类裁决（$kind）不能确认：confirmVerdict 重查 Assignment 仍在 disputed，账本、留痕与败诉事件都不动（#778 验收时序）",
+    async ({ kind }) => {
+      const ctx = await disputedCtx();
+      const { disputes, store, repo, clock } = ctx;
+
+      // #778 验收评论点名的时序：A 读到 disputed，Rework 先完成留痕并把
+      // Assignment 退回 rejected，A 的 submitVerdict 才写成功——store 层只看
+      // verdictKind 为空（#659 票面要求），不看 Assignment，所以会成功
+      await disputes.orderRework("operator-1", ctx.assignmentId);
+      const submitted = await store.submitVerdict(ctx.assignmentId, {
+        verdictKind: kind,
+        submittedBy: "operator-2",
+        submittedAt: clock.now(),
+      });
+      expect(submitted?.verdictKind).toBe(kind);
+
+      // 财务确认必须重查 Assignment：已不在 disputed 就挡下，账本分录一条
+      // 不多（ADR 0004：资金留在 SECURED）
+      await expect(
+        disputes.confirmVerdict("operator-finance", ctx.assignmentId),
+      ).rejects.toThrow(DisputeStateError);
+      expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+      // 确认与结案留痕都没有，败诉事件（#437 全退 Requester）也不记
+      const record = await disputes.get(ctx.assignmentId);
+      assertDefined(record);
+      expect(record.confirmedAt).toBeUndefined();
+      expect(record.resolvedAt).toBeUndefined();
+      expect(await store.lossEventsForWorker("w1")).toEqual([]);
+    },
+  );
+
   it("Rework 后用 Dispute 前读到的 rejected 旧快照条件写入：返回 undefined，disputedAt 与状态不变（#659 review：ABA）", async () => {
     const ctx = await rejectedCtx();
     const { disputes, repo, marketplace, clock } = ctx;
@@ -917,6 +953,16 @@ describe("Disputes 门面（createDisputes，#423）", () => {
 
     // escalate 本身不动钱：提交裁决也不记账（确认才写账本）
     expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // 财务确认照常成功（#660）：confirmVerdict 的守卫只看 Assignment 仍在
+    // disputed，不看 reworkOrderedAt——这条记录 reworkOrderedAt 已设，守卫
+    // 若误看它，escalate 之后就永远结不了案
+    clock.advance(60_000);
+    const confirmed = await disputes.confirmVerdict("operator-finance", ctx.assignmentId);
+    expect(confirmed.resolvedAt).toBeDefined();
+    expect((await repo.listLedgerEntries()).length).toBeGreaterThan(
+      LEDGER_AFTER_PUBLISH,
+    );
   });
 
   it("两次 escalate 并发：只成功一次，另一次抛 DisputeStateError，状态是 disputed（#549 审查）", async () => {

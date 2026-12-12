@@ -5,8 +5,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import { InMemoryDisputeStore } from "./dispute";
-import { InMemoryRepository } from "./fakes";
+import { createDisputes, InMemoryDisputeStore } from "./dispute";
+import { FakeClock, InMemoryPhotoStore, InMemoryRepository } from "./fakes";
 import type { Assignment, NewJob } from "./ports";
 import {
   isLocationExpired,
@@ -285,6 +285,45 @@ describe("purgeExpiredLocations", () => {
 
     expect(await purgeExpiredLocations({ repo, disputes }, NOW)).toBe(0);
     expect(await repo.getAssignment(unresolved.id)).toEqual(unresolved);
+  });
+
+  it("Rework 裁决不算结案（不写 resolvedAt）：满 90 天后定位仍不清（#548 审查补充）", async () => {
+    const repo = new InMemoryRepository();
+    const disputes = new InMemoryDisputeStore();
+    const reworked = await assignmentWithLocations(
+      repo,
+      1,
+      undefined,
+      { checkIn: true, evidence: true },
+      "disputed",
+    );
+    await disputes.create({
+      assignmentId: reworked.id,
+      jobId: reworked.jobId,
+      photoRefs: [],
+    });
+    await createDisputes({
+      clock: new FakeClock(NOW),
+      repo,
+      store: disputes,
+      photos: new InMemoryPhotoStore(),
+    }).orderRework("operator-1", reworked.id);
+
+    // Rework 立即生效：Assignment 退回 rejected，但不写 resolvedAt（不算
+    // 结案）——若被当成结案，返工期间新采集的定位会按旧 resolvedAt 被
+    // 提前清掉
+    const record = await disputes.get(reworked.id);
+    expect(record?.resolvedAt).toBeUndefined();
+    const stored = await repo.getAssignment(reworked.id);
+    expect(stored?.status).toBe("rejected");
+
+    expect(
+      await purgeExpiredLocations(
+        { repo, disputes },
+        new Date(NOW.getTime() + LOCATION_RETENTION_MS + 1),
+      ),
+    ).toBe(0);
+    expect(await repo.getAssignment(reworked.id)).toEqual(stored);
   });
 
   it("同一个 Assignment 同时满足 Acceptance 和 Dispute 条件只算一条", async () => {

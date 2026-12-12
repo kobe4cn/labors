@@ -811,6 +811,16 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       if (job === undefined || assignment === undefined) {
         throw new DisputeStateError(assignmentId, "job or assignment not found");
       }
+      // 重查 Assignment 仍在 disputed（#778 验收时序）：Rework 完成转移后
+      // 另一路才写成功的裁决不能确认（守卫必须在 confirmWithEntries 之前，
+      // 否则账本已写入）。严格并发窗口（读检查和确认之间 Assignment 才被
+      // 退回）在 #785 另票收窄
+      if (assignment.status !== "disputed") {
+        throw new DisputeStateError(
+          assignmentId,
+          `assignment in status ${assignment.status}, not disputed`,
+        );
+      }
       const at = clock.now();
       const entries = disputeSettlementEntries({
         kind: record.verdictKind,

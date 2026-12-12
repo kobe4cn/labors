@@ -5,6 +5,7 @@
 // 三个测试文件不各抄一份（写法源自 app/routes/requester.jobs.new.test.ts）。
 import {
   FakeClock,
+  FakeNotifier,
   FakePaymentGateway,
   InMemoryRepository,
 } from "../core/fakes";
@@ -28,6 +29,10 @@ export const workerRouteState = {
   // Dispute 记录 store（#587）：marketplace 的 rateAssignment 与
   // getServerDisputes 共用同一个（与生产同构），与 repo 同轮重置。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // 站内通知渠道（#654）：getServerNotifier 的 mock 从这里取——通知页
+  // 测试往里 publish 造数据，marketplace 命令发的通知也落在这里；与
+  // repo 同轮重建，用例之间不串数据。
+  notifier: undefined as FakeNotifier | undefined,
 };
 
 /** beforeEach 用：换一套干净的 repo / 时钟 / 网关。 */
@@ -39,6 +44,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.paymentAvailable = true;
   workerRouteState.disputes = undefined;
   workerRouteState.disputeStore = undefined;
+  workerRouteState.notifier = new FakeNotifier();
 }
 
 /** repository.server 的 mock 工厂（各测试文件的 vi.mock 里包一层）。 */
@@ -68,7 +74,8 @@ export async function workerRouteMarketplaceModule() {
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
         payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
-        notifier: new FakeNotifier(),
+        // 共享实例（#654）：通知页测试要读 marketplace 命令发的通知。
+        notifier: (workerRouteState.notifier ??= new FakeNotifier()),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
         // #587：rateAssignment 读 Dispute 记录判断 disputed 的单是否
@@ -78,6 +85,10 @@ export async function workerRouteMarketplaceModule() {
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
+    // 通知页（#654）从这里拿通知渠道：与 marketplace 共享同一个实例，
+    // 造数据（publish）和页面读取（listFor / unreadCount / markRead）同源。
+    getServerNotifier: () =>
+      (workerRouteState.notifier ??= new FakeNotifier()),
     // #426 起 Worker 详情路由的 commandsFor 传 disputes（地址按 Dispute
     // 结案裁剪）；与生产同构：单例、与 marketplace 共享 clock、repo 和
     // Dispute store（#587）。#657 起 recordRaise 上传说明照片，mock 里

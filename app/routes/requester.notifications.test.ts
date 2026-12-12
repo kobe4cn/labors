@@ -1,0 +1,635 @@
+// /requester/notifications 的 loader / action 契约（#654，站内通知 4b）：
+// loader 未登录 302 到 /login、Worker / Operator 403（页面与 .data 请求
+// 都测）；列表只按登录用户的 id 查（别人的通知不出现），未读数只算
+// 本人的；文案在服务端按用户语言算好（en / zh-CN / zh-TW 共用模块直
+// 测），只含 Job 或 Assignment 编号。action：跨站 POST 403 且不动数据；
+// 别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名 id 重复
+// + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
+// 已读并按跳转表 redirect（jobGrabbed / evidenceSubmitted → Job 详情，
+// chatMessage 查到 jobId → Job 详情、查不到 → 回本页，「—」格与
+// newJobAvailable → 回本页）。mock 夹具复用 app/test/worker-routes.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createElement, type ComponentType } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoutesStub } from "react-router";
+
+import type { FakeNotifier } from "../core/fakes";
+import type { NotificationEvent, User } from "../core/ports";
+import type { Route } from "./+types/requester.notifications";
+import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  catchThrown,
+  resetWorkerRouteState,
+  seedOpenJob,
+  seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
+  workerRouteRepositoryModule,
+  workerRouteState,
+} from "../test/worker-routes";
+
+vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+beforeEach(() => {
+  resetWorkerRouteState();
+});
+
+async function loadNotifications() {
+  vi.resetModules();
+  const route = await import("./requester.notifications");
+  const { commitLogin } = await import("../auth/session.server");
+  const { getServerNotifier } = await import("../core/marketplace.server");
+  return {
+    loader: route.loader,
+    action: route.action,
+    Page: route.default,
+    commitLogin,
+    notifier: getServerNotifier() as FakeNotifier,
+  };
+}
+
+function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+  return {
+    request: new Request("http://x/requester/notifications", { headers }),
+    params: {},
+    context: {},
+  } as Route.LoaderArgs;
+}
+
+/** action 的 args：POST 到本页，Origin 默认同站（跨站用例另传外站 Origin）。 */
+function actionArgs(
+  fd: FormData,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request("http://x/requester/notifications", {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: fd,
+    }),
+    params: {},
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 给 userId publish 一条事件，返回新通知的 id（FakeNotifier 的自增 id）。 */
+async function publish(
+  notifier: FakeNotifier,
+  userId: string,
+  event: NotificationEvent,
+): Promise<string> {
+  await notifier.publish(userId, event);
+  return notifier.items[notifier.items.length - 1].id;
+}
+
+/** 只带 id 的表单（页面里每条通知的 Form）。 */
+function idForm(id: unknown): FormData {
+  const fd = new FormData();
+  fd.set("id", id as string);
+  return fd;
+}
+
+describe("/requester/notifications loader：角色门禁", () => {
+  it("未登录：302 到 /login，Location 带回跳地址", async () => {
+    const { loader } = await loadNotifications();
+
+    const caught = await catchThrown(() => loader(loaderArgs()));
+
+    expect(caught).toBeInstanceOf(Response);
+    const response = caught as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toMatch(/^\/login/);
+    expect(response.headers.get("Location")).toContain(
+      encodeURIComponent("/requester/notifications"),
+    );
+  });
+
+  it("Worker 登录：403", async () => {
+    const { loader, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Operator 登录：同样 403", async () => {
+    const { loader, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+
+    const caught = await catchThrown(() => loader(loaderArgs({ Cookie: cookie })));
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it("Worker / Operator 用 .data 请求：同样 403", async () => {
+    const { loader, commitLogin } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+
+    for (const userId of ["worker-1", "operator-1"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const args = {
+        request: new Request("http://x/requester/notifications.data", {
+          headers: { Cookie: cookie },
+        }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs;
+
+      const caught = await catchThrown(() => loader(args));
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+  });
+});
+
+describe("/requester/notifications loader：只看到自己的通知", () => {
+  it("两个用户各几条：只返回本人的条目和未读数，已读的 read=true", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "evidenceSubmitted",
+      jobId: "job-b",
+      assignmentId: "asg-b",
+    });
+    await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-w",
+    });
+    // 自己的第一条标成已读：行里 read=true，未读数只剩 1。
+    expect(await notifier.markRead("requester-1", mine)).toBe(true);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string; read: boolean }>;
+      unread: number;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(["2", "1"]);
+    expect(data.unread).toBe(1);
+    expect(data.rows[1].read).toBe(true);
+    expect(data.rows[0].read).toBe(false);
+    // 别人的通知（正文、编号）不出现。
+    expect(JSON.stringify(data)).not.toContain("asg-w");
+  });
+
+  it("超过第一页条数（20）时只取最新 20 条，新的在前", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    for (let i = 1; i <= 22; i += 1) {
+      await publish(notifier, "requester-1", {
+        kind: "jobGrabbed",
+        jobId: `job-${i}`,
+      });
+    }
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string }>;
+    };
+
+    expect(data.rows).toHaveLength(20);
+    expect(data.rows[0].id).toBe("22");
+    expect(data.rows[19].id).toBe("3");
+  });
+
+  it("没有通知：空列表、未读数 0", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-w",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+      unread: number;
+    };
+
+    expect(data.rows).toEqual([]);
+    expect(data.unread).toBe(0);
+  });
+
+  it("文案按用户语言渲染（users.lang=zh-CN 的 Requester 看到中文）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-zh",
+      phone: "+64219900001",
+      role: "requester",
+      lang: "zh-CN",
+    });
+    await publish(notifier, "requester-zh", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-zh");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ text: string }>;
+    };
+
+    expect(data.rows[0].text).toBe("你的工单 job-a 已被抢单。");
+  });
+});
+
+describe("loadNotificationsPage：4 种事件的三语文案", () => {
+  /** 共用 loader 直测（绕过 getLang，zh-TW 经路由已不可达：存量值按
+   * zh-CN 显示，#678），文案只含 Job 或 Assignment 编号。 */
+  async function textsOf(lang: "en" | "zh-CN" | "zh-TW") {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-1",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "evidenceSubmitted",
+      jobId: "job-2",
+      assignmentId: "asg-2",
+    });
+    await publish(notifier, "requester-1", {
+      kind: "jobAccepted",
+      jobId: "job-3",
+      assignmentId: "asg-3",
+      auto: false,
+    });
+    await publish(notifier, "requester-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-4",
+    });
+    const data = await loadNotificationsPage(user, lang);
+    // 新的在前：倒过来对应 publish 顺序。
+    return data.rows.map((row) => row.text).reverse();
+  }
+
+  it("en：模板只插编号", async () => {
+    expect(await textsOf("en")).toEqual([
+      "Your job job-1 has been grabbed.",
+      "Completion evidence has been submitted for job job-2.",
+      "Assignment asg-3 has been accepted.",
+      "New chat message on assignment asg-4.",
+    ]);
+  });
+
+  it("zh-CN：模板只插编号", async () => {
+    expect(await textsOf("zh-CN")).toEqual([
+      "你的工单 job-1 已被抢单。",
+      "工单 job-2 已提交完工凭证。",
+      "工单 asg-3 已验收。",
+      "工单 asg-4 有新的聊天消息。",
+    ]);
+  });
+
+  it("zh-TW：模板只插编号", async () => {
+    expect(await textsOf("zh-TW")).toEqual([
+      "你的工單 job-1 已被搶單。",
+      "工單 job-2 已提交完工憑證。",
+      "工單 asg-3 已驗收。",
+      "工單 asg-4 有新的聊天訊息。",
+    ]);
+  });
+
+  it("文案不含电话、地址或聊天内容（事件里根本没有，模板也不插）", async () => {
+    const texts = await textsOf("en");
+    for (const text of texts) {
+      expect(text).not.toContain("+64");
+      expect(text).not.toContain("Main Street");
+      expect(text).not.toContain("hello");
+    }
+  });
+});
+
+describe("/requester/notifications action：门禁", () => {
+  it("未登录：302 到 /login", async () => {
+    const { action } = await loadNotifications();
+
+    const caught = await catchThrown(() => action(actionArgs(idForm("1"))));
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+  });
+
+  it("Worker 登录：403 且不标记已读", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm(mine), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await notifier.unreadCount("requester-1")).toBe(1);
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，不标记已读（#226）", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(idForm(mine), { Cookie: cookie, Origin: "https://evil.example" }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await notifier.unreadCount("requester-1")).toBe(1);
+  });
+});
+
+describe("/requester/notifications action：归属检查（一律 404 且不改数据）", () => {
+  it("别人的通知：404，对方那条仍未读", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const theirs = await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-w",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm(theirs), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("worker-1")).toBe(1);
+  });
+
+  it("不存在的 id：404，响应与别人的通知完全一样", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm("no-such-id"), { Cookie: cookie })),
+    );
+
+    // data(null)：与上一条同一个响应形状，不泄露「这条通知存在」。
+    expect(caught).toEqual(expect.objectContaining({ data: null, init: { status: 404 } }));
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it.each(allMaliciousStrings)("恶意 id（%s）：404 且不改数据", async ({ value }) => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 自己有一条未读：证明挡下的是 id 校验，不是「没有通知」。
+    await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // 非法 id 必须在碰库之前挡掉（isPlausibleId）：PG 版拿到含 \0 的
+    // 串会抛错变 500，所以 findFor / markRead 一次都不能被调用。
+    const findFor = vi.spyOn(notifier, "findFor");
+    const markRead = vi.spyOn(notifier, "markRead");
+    const caught = await catchThrown(() =>
+      action(actionArgs(idForm(value), { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("requester-1")).toBe(1);
+    expect(findFor).not.toHaveBeenCalled();
+    expect(markRead).not.toHaveBeenCalled();
+  });
+
+  it("同名 id 追加两次（数组形态）：404 且不改数据", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const fd = new FormData();
+    fd.append("id", mine);
+    fd.append("id", mine);
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(fd, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("requester-1")).toBe(1);
+  });
+
+  it("File 值的 id：404 且不改数据", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      action(
+        actionArgs(idForm(new File(["x"], "oops.txt")), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await notifier.unreadCount("requester-1")).toBe(1);
+  });
+});
+
+describe("/requester/notifications action：标记已读并跳转", () => {
+  it("jobGrabbed：标记已读，302 到 /requester/jobs/:jobId", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result).toBeInstanceOf(Response);
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-a");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("evidenceSubmitted：302 到 /requester/jobs/:jobId", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "evidenceSubmitted",
+      jobId: "job-b",
+      assignmentId: "asg-b",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-b");
+  });
+
+  it("jobPaymentFailed（#692 新增的 kind）：列表渲染出带 jobId 的文案，点击 302 到 /requester/jobs/:jobId", async () => {
+    const { loader, action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobPaymentFailed",
+      jobId: "job-pf",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string }>;
+    };
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0].text).toBe("Payment for job job-pf failed.");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-pf");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("chatMessage：查到 Assignment 的 jobId，302 到 /requester/jobs/:jobId", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const assignment = await workerRouteState.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-10T09:00:00Z"),
+    );
+    expect(assignment).toBeDefined();
+    const mine = await publish(notifier, "requester-1", {
+      kind: "chatMessage",
+      assignmentId: assignment!.id,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+  });
+
+  it("chatMessage：查不到 Assignment（已删除等），302 回本通知页", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "chatMessage",
+      assignmentId: "gone-away",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+
+    expect(result.headers.get("Location")).toBe("/requester/notifications");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("jobAccepted 与 newJobAvailable（Requester 没有目的地）：302 回本通知页，仍标记已读", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await publish(notifier, "requester-1", {
+      kind: "jobAccepted",
+      jobId: "job-c",
+      assignmentId: "asg-c",
+      auto: true,
+    });
+    const pushed = await publish(notifier, "requester-1", {
+      kind: "newJobAvailable",
+      jobId: "job-d",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const id of [accepted, pushed]) {
+      const result = await action(actionArgs(idForm(id), { Cookie: cookie }));
+      expect(result.headers.get("Location")).toBe("/requester/notifications");
+    }
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+});
+
+describe("/requester/notifications 页面组件", () => {
+  function renderNotificationsPage(
+    Page: ComponentType,
+    hydration: {
+      lang: string;
+      rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
+      unread: number;
+    },
+  ): string {
+    const Stub = createRoutesStub([
+      {
+        id: "page",
+        path: "/requester/notifications",
+        Component: Page,
+      },
+    ]);
+    return renderToStaticMarkup(
+      createElement(Stub, {
+        initialEntries: ["/requester/notifications"],
+        hydrationData: { loaderData: { page: hydration } },
+      }),
+    );
+  }
+
+  it("每条通知是 POST 表单：未读带 data-unread，已读不带；页头有未读数", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage(Page, {
+      lang: "zh-CN",
+      rows: [
+        { id: "2", text: "工单 job-b 已提交完工凭证。", read: false, createdAt: "12 Jan 2027, 9:00 am" },
+        { id: "1", text: "你的工单 job-a 已被抢单。", read: true, createdAt: "11 Jan 2027, 9:00 am" },
+      ],
+      unread: 1,
+    });
+
+    expect(html).toContain("未读：1");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(2);
+    expect(html).toContain('data-unread="true"');
+    // 只有未读那条带 data-unread。
+    expect(html.match(/data-unread/g)).toHaveLength(1);
+    expect(html).toContain('name="id"');
+    expect(html).toContain('value="2"');
+    expect(html).toContain("工单 job-b 已提交完工凭证。");
+  });
+
+  it("没有通知时显示空状态", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage(Page, {
+      lang: "en",
+      rows: [],
+      unread: 0,
+    });
+
+    expect(html).toContain("No notifications");
+    expect(html).toContain("Unread: 0");
+  });
+});
