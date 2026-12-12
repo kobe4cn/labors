@@ -7,7 +7,9 @@
 // + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
 // 已读并按跳转表 redirect（jobGrabbed / evidenceSubmitted → Job 详情，
 // chatMessage 查到 jobId → Job 详情、查不到 → 回本页，「—」格与
-// newJobAvailable → 回本页）。mock 夹具复用 app/test/worker-routes.ts。
+// newJobAvailable → 回本页）。#655（通知页翻页）：满 20 条且还有更早的
+// 时给 olderHref（?before=<第 20 条 id>）；非法游标一律回落第一页。
+// mock 夹具复用 app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -48,9 +50,12 @@ async function loadNotifications() {
   };
 }
 
-function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+function loaderArgs(
+  headers: Record<string, string> = {},
+  url: string = "http://x/requester/notifications",
+): Route.LoaderArgs {
   return {
-    request: new Request("http://x/requester/notifications", { headers }),
+    request: new Request(url, { headers }),
     params: {},
     context: {},
   } as Route.LoaderArgs;
@@ -240,6 +245,172 @@ describe("/requester/notifications loader：只看到自己的通知", () => {
   });
 });
 
+describe("/requester/notifications loader：翻页（before 游标，#655）", () => {
+  /** 给 requester-1 造 count 条通知，返回按发布顺序的 id 数组。 */
+  async function seedNotifications(notifier: FakeNotifier, count: number) {
+    const ids: string[] = [];
+    for (let i = 1; i <= count; i += 1) {
+      ids.push(
+        await publish(notifier, "requester-1", {
+          kind: "jobGrabbed",
+          jobId: `job-${i}`,
+        }),
+      );
+    }
+    return ids;
+  }
+
+  it("25 条：第一页显示最新 20 条，olderHref 指向本页最后一条", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(
+      Array.from({ length: 20 }, (_, i) => String(25 - i)),
+    );
+    expect(data.olderHref).toBe("?before=6");
+  });
+
+  it("用 olderHref 取第二页：剩下 5 条、没有更早的链接，未读数不随翻页变化", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(
+      loaderArgs(
+        { Cookie: cookie },
+        "http://x/requester/notifications?before=6",
+      ),
+    )) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+      unread: number;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(["5", "4", "3", "2", "1"]);
+    expect(data.olderHref).toBeNull();
+    // 未读数始终是全部通知的未读数，不随翻页变化。
+    expect(data.unread).toBe(25);
+  });
+
+  it("正好 20 条：第一页不显示「更早的通知」链接", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 20);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+    };
+
+    expect(data.rows).toHaveLength(20);
+    expect(data.rows[19].id).toBe("1");
+    expect(data.olderHref).toBeNull();
+  });
+
+  it.each(allMaliciousStrings)(
+    "恶意 before（%s）：回落第一页，listFor 收到 before=undefined",
+    async ({ value }) => {
+      const { loader, commitLogin, notifier } = await loadNotifications();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await seedNotifications(notifier, 25);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      // encodeURIComponent 让原始字节原样往返（%00 等），URL 解析层
+      // 不会替我们挡掉这些输入。
+      const listFor = vi.spyOn(notifier, "listFor");
+
+      // loader 正常返回（= 200）而不是抛错；列表与第一页相同。
+      const data = (await loader(
+        loaderArgs(
+          { Cookie: cookie },
+          `http://x/requester/notifications?before=${encodeURIComponent(value)}`,
+        ),
+      )) as {
+        rows: Array<{ id: string }>;
+        olderHref: string | null;
+        unread: number;
+      };
+
+      expect(data.rows.map((row) => row.id)).toEqual(
+        Array.from({ length: 20 }, (_, i) => String(25 - i)),
+      );
+      expect(data.olderHref).toBe("?before=6");
+      expect(data.unread).toBe(25);
+      // 非法游标必须在碰库之前回落（isPlausibleId）：fake 遇到非法游标
+      // 只返回 []，这条断言保证「回落第一页」不是 fake 恰好这么实现；
+      // PG 里含 \0 的串会抛编码错误变 500，before 必须是 undefined。
+      expect(listFor).toHaveBeenCalledTimes(1);
+      expect(listFor).toHaveBeenCalledWith("requester-1", {
+        limit: 21,
+        before: undefined,
+      });
+    },
+  );
+
+  it("before 重复出现两次（同一个合法值）：回落第一页", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const listFor = vi.spyOn(notifier, "listFor");
+
+    const data = (await loader(
+      loaderArgs(
+        { Cookie: cookie },
+        "http://x/requester/notifications?before=6&before=6",
+      ),
+    )) as {
+      rows: Array<{ id: string }>;
+      olderHref: string | null;
+    };
+
+    expect(data.rows.map((row) => row.id)).toEqual(
+      Array.from({ length: 20 }, (_, i) => String(25 - i)),
+    );
+    expect(data.olderHref).toBe("?before=6");
+    expect(listFor).toHaveBeenCalledWith("requester-1", {
+      limit: 21,
+      before: undefined,
+    });
+  });
+
+  it("before 是别人的通知 id 或不存在的 id：列表为空，不泄露别人的通知", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedNotifications(notifier, 25);
+    // 第 26 条是 worker-1 的：id 形状合法但只能当本人的游标用。
+    await publish(notifier, "worker-1", {
+      kind: "chatMessage",
+      assignmentId: "asg-w",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const before of ["26", "999999"]) {
+      const data = (await loader(
+        loaderArgs(
+          { Cookie: cookie },
+          `http://x/requester/notifications?before=${before}`,
+        ),
+      )) as {
+        rows: unknown[];
+        olderHref: string | null;
+      };
+
+      expect(data.rows).toEqual([]);
+      expect(data.olderHref).toBeNull();
+      expect(JSON.stringify(data)).not.toContain("asg-w");
+    }
+  });
+});
+
 describe("loadNotificationsPage：4 种事件的双语文案", () => {
   /** 共用 loader 直测（绕过 getLang；存量 zh-TW 经 resolveStoredLang
    * 按 zh-CN 显示，#678），文案只含 Job 或 Assignment 编号。 */
@@ -276,7 +447,11 @@ describe("loadNotificationsPage：4 种事件的双语文案", () => {
       kind: "chatMessage",
       assignmentId: "asg-4",
     });
-    const data = await loadNotificationsPage(user, lang);
+    const data = await loadNotificationsPage(
+      user,
+      lang,
+      new URL("http://x/requester/notifications"),
+    );
     // 新的在前：倒过来对应 publish 顺序。
     return data.rows.map((row) => row.text).reverse();
   }
@@ -574,6 +749,7 @@ describe("/requester/notifications 页面组件", () => {
       lang: string;
       rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
       unread: number;
+      olderHref: string | null;
     },
   ): string {
     const Stub = createRoutesStub([
@@ -600,6 +776,7 @@ describe("/requester/notifications 页面组件", () => {
         { id: "1", text: "你的工单 job-a 已被抢单。", read: true, createdAt: "11 Jan 2027, 9:00 am" },
       ],
       unread: 1,
+      olderHref: null,
     });
 
     expect(html).toContain("未读：1");
@@ -618,9 +795,42 @@ describe("/requester/notifications 页面组件", () => {
       lang: "en",
       rows: [],
       unread: 0,
+      olderHref: null,
     });
 
     expect(html).toContain("No notifications");
     expect(html).toContain("Unread: 0");
+  });
+
+  it("olderHref 非空时渲染「更早的通知」链接，为空时不渲染（#655）", async () => {
+    const { Page } = await loadNotifications();
+    const rows = [
+      { id: "2", text: "Your job job-b has been grabbed.", read: false, createdAt: "12 Jan 2027, 9:00 am" },
+    ];
+
+    const withLink = renderNotificationsPage(Page, {
+      lang: "en",
+      rows,
+      unread: 1,
+      olderHref: "?before=6",
+    });
+    expect(withLink).toContain("Older notifications");
+    expect(withLink).toContain('href="/requester/notifications?before=6"');
+
+    const zhWithLink = renderNotificationsPage(Page, {
+      lang: "zh-CN",
+      rows,
+      unread: 1,
+      olderHref: "?before=6",
+    });
+    expect(zhWithLink).toContain("更早的通知");
+
+    const withoutLink = renderNotificationsPage(Page, {
+      lang: "en",
+      rows,
+      unread: 1,
+      olderHref: null,
+    });
+    expect(withoutLink).not.toContain("Older notifications");
   });
 });

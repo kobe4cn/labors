@@ -1,10 +1,11 @@
 // formatTimeWindow（#142）：时间窗口按新西兰本地时区（Pacific/Auckland）
 // 展示；夏令时 NZDT（UTC+13）与标准时 NZST（UTC+12）各一例，跨日一例，
 // 同一天只写一次日期。formatDateTime（#301）：单个时刻的展示，选项与
-// formatTimeWindow 一致，各测一例，含跨 UTC 日界。
+// formatTimeWindow 一致，各测一例，含跨 UTC 日界。formatDayKey（#730）：
+// dayKey（无时刻）的展示，按 UTC 构造、UTC 格式化，不换算本地时区。
 import { describe, expect, it } from "vitest";
 
-import { formatDateTime, formatTimeWindow } from "./datetime";
+import { formatDateTime, formatDayKey, formatTimeWindow } from "./datetime";
 
 describe("formatTimeWindow（en）", () => {
   it("夏令时 NZDT（UTC+13）：1 月的窗口按 +13 换算", () => {
@@ -104,5 +105,26 @@ describe("formatDateTime（zh-CN）", () => {
 
     expect(midnight).toBe("2027年1月9日 00:00");
     expect(evening).toBe("2027年1月8日 21:30");
+  });
+});
+
+describe("formatDayKey（en）", () => {
+  it("dayKey 按原样展示日期，不换算时区", () => {
+    expect(formatDayKey("2027-03-12", "en")).toBe("12 Mar 2027");
+  });
+
+  it("月底与年底都不差一天", () => {
+    // 按 Pacific/Auckland 换算会把 31 Dec 挪到 30 / 1 Jan，按 UTC 不会。
+    expect(formatDayKey("2027-12-31", "en")).toBe("31 Dec 2027");
+  });
+});
+
+describe("formatDayKey（zh-CN）", () => {
+  it("dayKey 用年月日展示", () => {
+    expect(formatDayKey("2027-03-12", "zh-CN")).toBe("2027年3月12日");
+  });
+
+  it("闰年 2 月 29 日不差一天", () => {
+    expect(formatDayKey("2028-02-29", "zh-CN")).toBe("2028年2月29日");
   });
 });

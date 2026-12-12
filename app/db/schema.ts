@@ -85,6 +85,8 @@ export const categories = pgTable(
     active: boolean("active").notNull().default(true),
     /** 按语言存的名称（ADR 0008，#182 方案 B）：预置 15 行为 NULL，继续用 i18n 字典。 */
     names: jsonb("names").$type<Record<string, string>>(),
+    /** 接单所需的 Credential 类型 id（#183）：NULL 表示无门槛；只加列不回填（#716）。 */
+    requiredCredential: text("required_credential"),
   },
   // 存储层兜底（#198）：evidence_type 只允许两种取值，写法照 system_state。
   (table) => [
