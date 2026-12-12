@@ -1336,12 +1336,23 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
   it.each([
     { id: "worker-1", label: "Worker" },
     { id: "operator-1", label: "Operator（财务）" },
+    { id: "operator-2", label: "Operator（普通运营）" },
   ])(
     "$label 提交 intent=approveVariation / rejectVariation（页面与 .data 请求）：403，不扣款、不记账",
     async ({ id }) => {
       const { requesterJobDetail, commitLogin, marketplace } =
         await loadRoutes();
       const { job } = await seedPendingVariation(marketplace);
+      // seedWorkerRouteUsers 只建 finance 档的 operator-1：general 档的
+      // operator-2 在这里补（requireRole 与权限无关，两种档位都是 403）。
+      if (id === "operator-2") {
+        await workerRouteState.repo!.createUser({
+          id: "operator-2",
+          phone: "+64210000005",
+          role: "operator",
+          operatorPermission: "general",
+        });
+      }
       const cookie = await commitLogin(new Request("http://x/"), id);
       const ledgerBefore = (await jobLedger(job.id)).length;
 
