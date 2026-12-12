@@ -267,6 +267,7 @@ describePg("clearAssignmentLocations 8 列置 NULL（PG 专属）", () => {
       rejections: 0,
       variations: 0,
       variationPending: false,
+      disputed: false,
     });
     if (saved === undefined) {
       throw new Error("前置 transitionAssignment 意外返回 undefined");
@@ -552,12 +553,14 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
         rejections: 0,
         variations: 0,
         variationPending: false,
+        disputed: false,
       }),
       repo.transitionAssignment(advance(2), {
         status: "grabbed",
         rejections: 0,
         variations: 0,
         variationPending: false,
+        disputed: false,
       }),
     ]);
     const winner = results.find((r) => r !== undefined);
@@ -1304,6 +1307,7 @@ describePg("transitionAssignmentWithEntries 事务回滚（#99）", () => {
       rejections: 0,
       variations: 0,
       variationPending: false,
+      disputed: false,
     });
 
     const accepted: Assignment = {
@@ -1321,6 +1325,7 @@ describePg("transitionAssignmentWithEntries 事务回滚（#99）", () => {
           rejections: 0,
           variations: 0,
           variationPending: false,
+          disputed: false,
         },
         [
           {
@@ -1345,6 +1350,7 @@ describePg("transitionAssignmentWithEntries 事务回滚（#99）", () => {
         rejections: 0,
         variations: 0,
         variationPending: false,
+        disputed: false,
       },
       [acceptanceEntry(job.id)],
     );

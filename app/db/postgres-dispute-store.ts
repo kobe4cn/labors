@@ -7,6 +7,7 @@ import {
   DisputeAlreadyExistsError,
   type DisputeLossEvent,
   type DisputeRecord,
+  type DisputeReworkOrder,
   type DisputeStore,
   type DisputeVerdictConfirmation,
   type DisputeVerdictSubmission,
@@ -123,6 +124,31 @@ export class PostgresDisputeStore implements DisputeStore {
       .where(
         and(
           eq(schema.disputes.assignmentId, assignmentId),
+          isNull(schema.disputes.verdictKind),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  async orderRework(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<DisputeRecord | undefined> {
+    if (!isPlausibleId(assignmentId)) return undefined;
+    // 前置：还没下过 Rework（rework_ordered_at 为空，同一个 Dispute 只能
+    // 一次）且没提交过任何裁决（verdict_kind 为空）。并发下第二个
+    // UPDATE 被行锁挡住，放行后重新判前置条件得 0 行，返回 undefined
+    const rows = await this.db
+      .update(schema.disputes)
+      .set({
+        reworkOrderedBy: order.reworkOrderedBy,
+        reworkOrderedAt: order.reworkOrderedAt,
+      })
+      .where(
+        and(
+          eq(schema.disputes.assignmentId, assignmentId),
+          isNull(schema.disputes.reworkOrderedAt),
           isNull(schema.disputes.verdictKind),
         ),
       )

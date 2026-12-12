@@ -157,6 +157,83 @@ export function disputeStoreContract(
       expect(created.verdictKind).toBeUndefined();
     });
 
+    it("orderRework：没下过且没提交过裁决时写入留痕，其余字段不变（#548 验收标准 2）", async () => {
+      const created = await store.create(newRecord("assignment-1"));
+      const next = await store.orderRework("assignment-1", {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      expect(next).toEqual({
+        ...created,
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      expect(await store.get("assignment-1")).toEqual(next);
+    });
+
+    it("orderRework：已有 Rework、已提交裁决或记录不存在时返回 undefined，不改动（#548 验收标准 2）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.orderRework("assignment-1", {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      // 同一个 Dispute 只能 Rework 一次（换一个 Operator 也不行）
+      expect(
+        await store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
+        "operator-1",
+      );
+
+      // 已提交过资金类裁决（终局方向已定）：不能再下 Rework
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(
+        await store.orderRework("assignment-2", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+      expect((await store.get("assignment-2"))?.reworkOrderedAt).toBeUndefined();
+
+      // 记录不存在
+      expect(
+        await store.orderRework("assignment-3", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeUndefined();
+    });
+
+    it("并发两次 orderRework：恰好一次成功，留痕只有一份（#548 验收标准 2）", async () => {
+      await store.create(newRecord("assignment-1"));
+      const results = await Promise.allSettled([
+        store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+        store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ]);
+      expect(
+        results.filter((r) => r.status === "fulfilled" && r.value !== undefined),
+      ).toHaveLength(1);
+      expect(results.filter((r) => r.status === "rejected")).toHaveLength(0);
+      // 留痕只有一份，落在先到的那个 Operator 名下
+      const record = await store.get("assignment-1");
+      expect(["operator-1", "operator-2"]).toContain(record?.reworkOrderedBy);
+      expect(record?.reworkOrderedAt).toEqual(SUBMITTED_AT);
+    });
+
     it("confirmWithEntries：已提交且未确认时写确认留痕并原子追加账本分录", async () => {
       await store.create(newRecord("assignment-1"));
       await store.submitVerdict("assignment-1", {

@@ -137,6 +137,15 @@ export interface AssignmentPrecondition {
   variations: number;
   /** 快照里最后一条 Variation 是否 pending（variations 为空时 false）。 */
   variationPending: boolean;
+  /**
+   * 快照里 disputedAt 是否已设（#659 review：ABA）。Rework 裁决把
+   * Assignment 从 disputed 送回 rejected、rejections 条数不变，只多了
+   * disputedAt；不比这一项，Dispute 前读到的 rejected 旧快照还能推进
+   * （再发起一次 Dispute，违反「至多一次 Dispute」），或整体覆盖把
+   * disputedAt 清空。放在端口层而不是只给 raiseDispute / autoDisputeDue
+   * 加条件，所有拿旧快照的条件写入都一并挡住。
+   */
+  disputed: boolean;
 }
 
 /**
