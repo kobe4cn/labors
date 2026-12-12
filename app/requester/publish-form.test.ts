@@ -71,12 +71,15 @@ describe("parsePublishForm：合法输入", () => {
       ok: true,
       // 一项 Equipment 都没勾（#383）：input 与结果层都是空数组。
       requiredEquipment: [],
+      // 一项 Credential 都没勾（#500）：同上，空数组。
+      requiredCredentials: [],
       input: {
         title: "Garden tidy-up",
         description: "Mow the lawn and trim the edges.",
         price: 15000,
         categoryId: "plumbing",
         requiredEquipment: [],
+        requiredCredentials: [],
         address: {
           street: "1 Main St",
           suburb: "Ōtāhuhu",
@@ -1021,12 +1024,14 @@ describe("parsePublishForm：送货字段（#597）", () => {
     expect(result).toEqual({
       ok: true,
       requiredEquipment: [],
+      requiredCredentials: [],
       input: {
         title: "Garden tidy-up",
         description: "Mow the lawn and trim the edges.",
         price: 15000,
         categoryId: "delivery",
         requiredEquipment: [],
+        requiredCredentials: [],
         address: {
           street: "1 Main St",
           suburb: "Ōtāhuhu",
@@ -1468,6 +1473,136 @@ describe("parsePublishForm：requiredEquipment 多选（#383）", () => {
     if (!result.ok) {
       expect(result.errors.requiredEquipment).toBe("equipmentInvalid");
       expect(result.requiredEquipment).toEqual([value]);
+    }
+  }
+});
+
+// #500：requiredCredentials 多选。表单层只判「是字符串且不重复」——
+// 类型是否存在 / 启用、格式是否合法由 Core 在扣款前查库拒绝
+//（credentialInvalid），表单层不查库、不做进程内缓存（Web 服务多实例）；
+// 一项都不勾（FormData 里没有这个键）是合法输入，得到 []（传给 Core
+// 会在 Job 上省略这个键）。
+describe("parsePublishForm：requiredCredentials 多选（#500）", () => {
+  it("勾 electrician 和 police-vetting：input.requiredCredentials 值和顺序都对", () => {
+    const form = validForm();
+    form.append("requiredCredentials", "electrician");
+    form.append("requiredCredentials", "police-vetting");
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.requiredCredentials).toEqual([
+        "electrician",
+        "police-vetting",
+      ]);
+      // 结果层带回同一份勾选值（ok 和失败都带），方便调用方回填。
+      expect(result.requiredCredentials).toEqual([
+        "electrician",
+        "police-vetting",
+      ]);
+    }
+  });
+
+  it("一项都不勾：input.requiredCredentials 是 []（[] 传给 Core 会省略这个键）", () => {
+    const result = parsePublishForm(validForm());
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.requiredCredentials).toEqual([]);
+    }
+  });
+
+  it.each([
+    { label: "同一项提交两次（electrician, electrician）", values: ["electrician", "electrician"] },
+    {
+      label: "合法值重复（electrician, police-vetting, electrician）",
+      values: ["electrician", "police-vetting", "electrician"],
+    },
+  ])("$label：重复值 → credentialInvalid（表单层拒绝，Core 的 400 兜不住重复）", ({ values }) => {
+    const form = validForm();
+    for (const value of values) {
+      form.append("requiredCredentials", value);
+    }
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredCredentials).toBe("credentialInvalid");
+      expect(result.requiredCredentials).toEqual(values);
+    }
+  });
+
+  it("File（非字符串条目）：credentialInvalid，结果层不含 File（不能悄悄当成一项都不选发布成功）", () => {
+    const form = validForm();
+    form.append("requiredCredentials", "electrician");
+    form.append("requiredCredentials", new File(["x"], "oops.txt"));
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.requiredCredentials).toBe("credentialInvalid");
+      // 回填通道只收字符串条目（File 复选不了任何框）。
+      expect(result.requiredCredentials).toEqual(["electrician"]);
+    }
+  });
+
+  // 字符串类恶意输入：表单层不查白名单（类型存在 / 启用只交给 Core 查库
+  // 判断），这里只保证不崩、原样带给 Core——最终 400 的断言在
+  // app/routes/requester.jobs.new.test.ts。每个类别一个 it.each（共用
+  // 用例集的约定）。
+  it.each(controlChars)(
+    "requiredCredentials 是控制字符（$label）→ 表单层放行（Core 拒）",
+    ({ value }) => {
+      expectPassesToCore(value);
+    },
+  );
+
+  it.each(slashBackslash)(
+    "requiredCredentials 是斜杠 / 反斜杠（$label）→ 表单层放行（Core 拒）",
+    ({ value }) => {
+      expectPassesToCore(value);
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "requiredCredentials 是协议 / @ 形态（$label）→ 表单层放行（Core 拒）",
+    ({ value }) => {
+      expectPassesToCore(value);
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "requiredCredentials 是非 ASCII 近形字符（$label）→ 表单层放行（Core 拒）",
+    ({ value }) => {
+      expectPassesToCore(value);
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "requiredCredentials 是空串 / 超长串（$label）→ 表单层放行（Core 拒）",
+    ({ value }) => {
+      expectPassesToCore(value);
+    },
+  );
+
+  // 单独代理字符进 FormData 时会被换成 U+FFFD，不比对回填值与原串。
+  it.each(invisibleAndBidi)(
+    "requiredCredentials 是不可见 / 双向控制字符（$label）→ 表单层放行（Core 拒）",
+    ({ value }) => {
+      const form = validForm();
+      form.append("requiredCredentials", value);
+      const result = parsePublishForm(form);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.input.requiredCredentials).toHaveLength(1);
+      }
+    },
+  );
+
+  function expectPassesToCore(value: string) {
+    const form = validForm();
+    form.append("requiredCredentials", value);
+    const result = parsePublishForm(form);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.input.requiredCredentials).toEqual([value]);
+      expect(result.requiredCredentials).toEqual([value]);
     }
   }
 });

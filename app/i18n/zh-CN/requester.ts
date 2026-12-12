@@ -47,6 +47,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.field.pickupReference": "提货单号",
   "requester.postJob.field.cargoSize": "货物尺寸",
   "requester.postJob.field.cargoWeightKg": "重量（kg）",
+  // 所需 Credential（#500）：类型名来自数据库（ADR 0008），只有标签与
+  // 说明走字典。
+  "requester.postJob.field.requiredCredentials": "所需资质",
+  "requester.postJob.field.requiredCredentials.help":
+    "只有持有全部所选资质的工人才能抢这一单；不选则所有工人都可以抢。",
   "requester.postJob.submit": "确认并付款",
   "requester.postJob.testPayment.title": "测试支付",
   "requester.postJob.testPayment.body": "测试支付，不会真实扣款。",
@@ -74,6 +79,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Core 拒绝发布的 Equipment 错误（#381）；不回显用户输入。
   "requester.postJob.error.equipmentInvalid":
     "请从列表里选择所需装备（轿车、Ute、厢式货车或拖车）。",
+  // 表单 400 与 Core 拒绝共用的 requiredCredentials 错误（#500）；不回显
+  // 用户输入。
+  "requester.postJob.error.credentialInvalid": "请从列表里选择资质。",
   // 送货字段的两个错误码（#474/#597）；提货单号与送达地址是隐私数据，
   // 文案不回显输入值。
   "requester.postJob.error.deliveryFieldMissing": "请填写这一项。",
