@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { AdvanceScheduler } from "./advance-scheduler.server";
-import { parseAdvanceIntervalMs, startScheduler } from "./scheduler.server";
+import { createServerPool } from "./db/repository.server";
+import { describePg, pgTestUrl } from "./db/test-db";
+import {
+  checkDatabase,
+  parseAdvanceIntervalMs,
+  startScheduler,
+} from "./scheduler.server";
 import {
   controlChars,
   emptyAndLong,
@@ -11,9 +17,10 @@ import {
 } from "./test/malicious-inputs";
 
 // 调度进程入口（#662）纯函数部分的单元测试：间隔变量解析规则 + startScheduler
-// 的启动日志与按间隔触发。CLI 入口（scheduler-cli.ts）有顶层副作用不进测试，
-// 由「手工验证」覆盖；定时行为复用 #559 的 createAdvanceScheduler，这里只测
-// 接线（启动日志、启动即跑、传参）。
+// 的启动日志与按间隔触发 + checkDatabase（#788）的启动连库检查。CLI 入口
+// （scheduler-cli.ts）有顶层副作用不进测试，由「手工验证」覆盖；定时行为
+// 复用 #559 的 createAdvanceScheduler，这里只测接线（启动日志、启动即跑、
+// 传参）。
 
 /** 断言解析抛错，且错误信息含变量名、不回显原值。 */
 function expectRejectedInterval(raw: unknown, echoed: string) {
@@ -164,5 +171,65 @@ describe("startScheduler", () => {
     await vi.advanceTimersByTimeAsync(180000);
     expect(advance).not.toHaveBeenCalled();
     expect(scheduler.isRunning()).toBe(false);
+  });
+});
+
+describe("checkDatabase", () => {
+  /** 把 log 的调用拼成一段文本，供「不含连接串和密码」断言用。 */
+  function loggedText(log: ReturnType<typeof vi.fn>): string {
+    return log.mock.calls.map((call) => call.map(String).join(" ")).join("\n");
+  }
+
+  // 沙箱里的 PG 可能是 trust 认证，密码错误也能连上，所以失败的用例不能
+  // 只靠它——这条不依赖 PG：端口 1 上没有服务，连接被立刻拒绝。
+  it("连不上数据库（端口拒绝）：返回 false，日志不含连接串和密码", async () => {
+    const url = "postgres://u:p@127.0.0.1:1/x";
+    const pool = createServerPool(url);
+    const log = vi.fn();
+    try {
+      await expect(checkDatabase(pool, log)).resolves.toBe(false);
+      const logged = loggedText(log);
+      expect(logged).toContain("连库检查失败");
+      // 连接串含密码：日志里不能出现整串，也不能单独漏出密码（p@…）。
+      expect(logged).not.toContain(url);
+      expect(logged).not.toContain("p@");
+    } finally {
+      await pool.end();
+    }
+  });
+
+  describePg("checkDatabase（有 PostgreSQL 时）", () => {
+    it("连接成功：返回 true，不记日志", async () => {
+      const pool = createServerPool(pgTestUrl()!);
+      try {
+        const log = vi.fn();
+        await expect(checkDatabase(pool, log)).resolves.toBe(true);
+        expect(log).not.toHaveBeenCalled();
+      } finally {
+        await pool.end();
+      }
+    });
+
+    it("密码错误：返回 false，日志不含连接串和密码", async () => {
+      const url = pgTestUrl()!;
+      const wrong = new URL(url);
+      wrong.password = "wrong";
+      const pool = createServerPool(wrong.toString());
+      const log = vi.fn();
+      try {
+        await expect(checkDatabase(pool, log)).resolves.toBe(false);
+        const logged = loggedText(log);
+        expect(logged).toContain("连库检查失败");
+        // pg 认证失败的 message 带用户名、不带密码，但这里只断言日志：
+        // 不能出现整条连接串，也不能单独漏出真密码。
+        expect(logged).not.toContain(url);
+        const password = new URL(url).password;
+        if (password) {
+          expect(logged).not.toContain(password);
+        }
+      } finally {
+        await pool.end();
+      }
+    });
   });
 });
