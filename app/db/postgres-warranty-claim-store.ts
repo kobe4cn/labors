@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -102,6 +102,9 @@ function repairFromRow(row: WarrantyRepairRow): WarrantyRepair {
   if (row.submittedAt !== null) repair.submittedAt = row.submittedAt;
   if (row.completedAt !== null) repair.completedAt = row.completedAt;
   if (row.endedAt !== null) repair.endedAt = row.endedAt;
+  if (row.recoveryEscalatedAt !== null) {
+    repair.recoveryEscalatedAt = row.recoveryEscalatedAt;
+  }
   return repair;
 }
 
@@ -505,6 +508,54 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
       .where(inArray(schema.warrantyRepairs.status, [...statuses]))
       .orderBy(schema.warrantyRepairs.seq);
     return rows.map(repairFromRow);
+  }
+
+  async listEscalatableRepairs(): Promise<
+    Array<{ repair: WarrantyRepair; originalWorkerId: string }>
+  > {
+    // 原 Worker 只在 Claim 上（返修单的 worker_id 是被指派的新 Worker），
+    // inner join 顺带把 Claim 已不存在的返修单排除掉。
+    const rows = await this.db
+      .select({
+        repair: schema.warrantyRepairs,
+        originalWorkerId: schema.warrantyClaims.workerId,
+      })
+      .from(schema.warrantyRepairs)
+      .innerJoin(
+        schema.warrantyClaims,
+        eq(schema.warrantyRepairs.claimId, schema.warrantyClaims.id),
+      )
+      .where(
+        and(
+          eq(schema.warrantyRepairs.status, "completed"),
+          isNull(schema.warrantyRepairs.recoveryEscalatedAt),
+        ),
+      )
+      .orderBy(schema.warrantyRepairs.seq);
+    return rows.map((row) => ({
+      repair: repairFromRow(row.repair),
+      originalWorkerId: row.originalWorkerId,
+    }));
+  }
+
+  async markRepairRecoveryEscalated(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    if (!isPlausibleId(repairId)) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyRepairs)
+      .set({ recoveryEscalatedAt: at })
+      .where(
+        and(
+          eq(schema.warrantyRepairs.id, repairId),
+          // 前置条件防并发重复标记（写法同 submitRepair）
+          eq(schema.warrantyRepairs.status, "completed"),
+          isNull(schema.warrantyRepairs.recoveryEscalatedAt),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
   }
 
   async findOpenByAssignment(

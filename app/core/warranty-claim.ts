@@ -100,6 +100,12 @@ export interface WarrantyRepair {
   completedAt?: Date;
   /** 超时 / 取消（#758）的时刻；进行中与 completed 的返修单没有。 */
   endedAt?: Date;
+  /**
+   * 另派返修产生的 Recovery 满 90 天未扣回的升级时刻（#759，#460
+   * 决定 Q2 = A）：升级标记记在返修单上、交 Operator 核销或催收
+   *（#162），Claim 仍是 closed、不新增状态流转；未升级为空。
+   */
+  recoveryEscalatedAt?: Date;
 }
 
 /** 待持久化的返修单，id 由存储分配。 */
@@ -226,6 +232,24 @@ export interface WarrantyClaimStore {
   listRepairsByStatuses(
     statuses: readonly WarrantyRepairStatus[],
   ): Promise<WarrantyRepair[]>;
+  /**
+   * 列出可升级的返修单（#759）：completed 且 recoveryEscalatedAt 为空，
+   * 按指派顺序返回。originalWorkerId 取 **Claim 的 workerId**（返修单
+   * 自己的 workerId 是被指派的新 Worker，欠款记在原 Worker 头上）；
+   * Claim 已不存在（理论上不该出现）的返修单不返回。
+   */
+  listEscalatableRepairs(): Promise<
+    Array<{ repair: WarrantyRepair; originalWorkerId: string }>
+  >;
+  /**
+   * 条件升级（#759）：只有该 id 的返修单当前是 completed 且
+   * recoveryEscalatedAt 为空才写上升级时刻、返回新值；已升级、未完成
+   * 或 id 不存在时返回 undefined，什么都不写。
+   */
+  markRepairRecoveryEscalated(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined>;
   /** 该 Assignment 下未结的 Claim；没有时 undefined。 */
   findOpenByAssignment(assignmentId: string): Promise<WarrantyClaim | undefined>;
   /** 按状态列出 Claim，按插入顺序返回。 */
@@ -523,6 +547,50 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
       .map(copyRepair);
   }
 
+  async listEscalatableRepairs(): Promise<
+    Array<{ repair: WarrantyRepair; originalWorkerId: string }>
+  > {
+    const result: Array<{ repair: WarrantyRepair; originalWorkerId: string }> =
+      [];
+    for (const repair of this.repairs) {
+      if (
+        repair.status !== "completed" ||
+        repair.recoveryEscalatedAt !== undefined
+      ) {
+        continue;
+      }
+      // 原 Worker 只在 Claim 上（返修单的 workerId 是新 Worker），对齐
+      // PG 适配器的 inner join：Claim 已不存在的返修单不返回。
+      const claim = this.claims.find(
+        (candidate) => candidate.id === repair.claimId,
+      );
+      if (claim === undefined) {
+        continue;
+      }
+      result.push({
+        repair: copyRepair(repair),
+        originalWorkerId: claim.workerId,
+      });
+    }
+    return result;
+  }
+
+  async markRepairRecoveryEscalated(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    const found = this.repairs.find((repair) => repair.id === repairId);
+    if (
+      found === undefined ||
+      found.status !== "completed" ||
+      found.recoveryEscalatedAt !== undefined
+    ) {
+      return undefined;
+    }
+    found.recoveryEscalatedAt = new Date(at);
+    return copyRepair(found);
+  }
+
   async findOpenByAssignment(
     assignmentId: string,
   ): Promise<WarrantyClaim | undefined> {
@@ -565,6 +633,9 @@ function copyRepair(repair: WarrantyRepair): WarrantyRepair {
       ? {}
       : { completedAt: new Date(repair.completedAt) }),
     ...(repair.endedAt === undefined ? {} : { endedAt: new Date(repair.endedAt) }),
+    ...(repair.recoveryEscalatedAt === undefined
+      ? {}
+      : { recoveryEscalatedAt: new Date(repair.recoveryEscalatedAt) }),
   };
 }
 
