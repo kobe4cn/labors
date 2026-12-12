@@ -3,7 +3,7 @@
 // Marketplace 用内存 fake 组装，夹具写法同 app/core/marketplace.test.ts。
 // #250 的 PostgreSQL 用例（非法 id 不冒成 PG 原始错误）按 #129 守卫放在
 // app/db/postgres-repository.test.ts。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   FakeClock,
@@ -372,6 +372,13 @@ const FORBIDDEN_CELLS: Array<{
     roles: ["requester", "operator"],
     call: (c) => c.getJobContact("job-1"),
   },
+  {
+    // job-1 不存在：去掉角色检查后命令返回 undefined 不抛错，
+    // 这条才会变红（守得住 denyIfNot 在最前）。
+    command: "getJobRequesterRating",
+    roles: ["requester", "operator"],
+    call: (c) => c.getJobRequesterRating("job-1"),
+  },
 ];
 
 describe("命令门面的角色收口", () => {
@@ -656,6 +663,85 @@ describe("命令门面的角色收口", () => {
       average: null,
       count: 0,
     });
+  });
+
+  // #592：Worker 查可见 Job 的 Requester 评分汇总。评分直接落仓库造数
+  //（fake 只按 assignmentId + raterSide 去重，不校验 Assignment 存在），
+  // 命令只做角色、可见性和聚合透传。
+  it("getJobRequesterRating：可见 Job 返回 Requester 的 { average, count }，键只有这两个；无评分 { average: null, count: 0 }（#592）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+
+    // 无评分：{ average: null, count: 0 }，键只有 average / count。
+    const empty = await worker.getJobRequesterRating(job.id);
+    expect(Object.keys(empty ?? {}).sort()).toEqual(["average", "count"]);
+    expect(empty).toEqual({ average: null, count: 0 });
+
+    // 两条评分（不同 Assignment）：平均 4.5、count 2。
+    await repo.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 4,
+      createdAt: NOW,
+    });
+    await repo.saveRating({
+      assignmentId: "a-2",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "requester-1",
+      score: 5,
+      createdAt: NOW,
+    });
+    await expect(worker.getJobRequesterRating(job.id)).resolves.toEqual({
+      average: 4.5,
+      count: 2,
+    });
+  });
+
+  it("getJobRequesterRating：Organization 名下的 Job 返回该 Organization 的聚合评分（#592）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    // requesterId 直接给 orgId（ADR 0007：Organization 名下的 Job
+    // requesterId 就是 orgId，不用 publishedBy），评分也记在 orgId 名下。
+    const job = await marketplace.publishJob({
+      requesterId: "org-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await repo.saveRating({
+      assignmentId: "a-1",
+      raterSide: "worker",
+      raterId: "worker-2",
+      rateeId: "org-1",
+      score: 4,
+      createdAt: NOW,
+    });
+    await expect(worker.getJobRequesterRating(job.id)).resolves.toEqual({
+      average: 4,
+      count: 1,
+    });
+  });
+
+  it("getJobRequesterRating：Job 不可见或不存在 → undefined，不查评分（#592）", async () => {
+    const { repo, marketplace } = setup();
+    // 没存 Worker 资料：对所有 Job 不可见（#387）。
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    const summary = vi.spyOn(repo, "ratingSummaryFor");
+
+    await expect(
+      worker.getJobRequesterRating(job.id),
+    ).resolves.toBeUndefined();
+    await expect(
+      worker.getJobRequesterRating("job-does-not-exist"),
+    ).resolves.toBeUndefined();
+    // 不可见与不存在都不进评分查询，不泄露 Job 存不存在。
+    expect(summary).not.toHaveBeenCalled();
   });
 
   it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {

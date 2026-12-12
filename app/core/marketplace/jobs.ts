@@ -254,6 +254,15 @@ export interface JobCommands {
    */
   getJobContactPhone(jobId: string): Promise<string | undefined>;
   /**
+   * 被评方的评分聚合（#592，展示输入；Tier 计算用的是 Worker 侧的
+   * workerTierStats）：直接透传 repo.ratingSummaryFor，可见性与角色
+   * 收口在命令层（getJobRequesterRating）做，Core 不做四舍五入。
+   */
+  ratingSummaryFor(rateeId: string): Promise<{
+    average: number | null;
+    count: number;
+  }>;
+  /**
    * Worker 资料（#378）：可见性过滤的输入（#387 在命令层用，
    * isJobVisibleToWorker）。没存过时返回 undefined（= 对所有 Job 不可见）。
    */
@@ -418,6 +427,10 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         return undefined;
       }
       return user.phone;
+    },
+
+    ratingSummaryFor(rateeId) {
+      return repo.ratingSummaryFor(rateeId);
     },
 
     getWorkerProfile(workerId) {
