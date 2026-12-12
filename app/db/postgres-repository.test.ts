@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { Pool } from "pg";
 import {
   afterAll,
@@ -188,6 +189,33 @@ describePg("迁移", () => {
       },
     ]);
     // 全表清空不触发行级触发器，清回测试数据。
+    await truncateAll(pool);
+  });
+
+  it("迁移 0032：users.lang 旧值 zh-TW 改成 zh-CN，其余值不动（#584）", async () => {
+    // 存量 zh-TW 用户按简体显示：迁移只改写这一个值（#584 用户决定）。
+    // zh-CN / en / NULL 的行必须原样保留，不能整列覆盖。
+    await pool.query(
+      `INSERT INTO users (id, phone, role, lang, created_at) VALUES
+         ('migration-lang-tw', '+64219999001', 'worker', 'zh-TW', now()),
+         ('migration-lang-cn', '+64219999002', 'worker', 'zh-CN', now()),
+         ('migration-lang-en', '+64219999003', 'worker', 'en', now()),
+         ('migration-lang-null', '+64219999004', 'worker', NULL, now())`,
+    );
+    // beforeAll 的 runMigrations 已经跑过一遍这条迁移；这里对插入的
+    // 存量行重放同一句，同时证明它幂等、不依赖只跑一次的顺序。
+    await pool.query(
+      readFileSync("drizzle/0032_users_lang_zh_tw_to_zh_cn.sql", "utf8"),
+    );
+    const result = await pool.query<{ id: string; lang: string | null }>(
+      "SELECT id, lang FROM users WHERE id LIKE 'migration-lang-%' ORDER BY id",
+    );
+    expect(result.rows).toEqual([
+      { id: "migration-lang-cn", lang: "zh-CN" },
+      { id: "migration-lang-en", lang: "en" },
+      { id: "migration-lang-null", lang: null },
+      { id: "migration-lang-tw", lang: "zh-CN" },
+    ]);
     await truncateAll(pool);
   });
 });
@@ -527,6 +555,59 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
       const claimed = await pending;
       expect(claimed?.workerId).toBe("worker-1");
       expect((await repo.getJob(held.id))?.status).toBe("grabbed");
+    } finally {
+      if (!released) {
+        await holder.query("ROLLBACK");
+      }
+      holder.release();
+    }
+  });
+
+  it("claimJobPush 带 dailyLimit 时先拿按 Worker 的 advisory xact lock 再计数（#648）：锁被别的事务占着时阻塞、不同 Worker 不受影响，锁释放后照常完成", async () => {
+    // 双 int 键 (JOB_PUSH_LOCK_NAMESPACE, hashtext(workerId))：与 claimJob
+    // 的单参数 hashtext(workerId)（#479）处在不同键空间。这里用另一条
+    // 连接确定性地占住这把锁，断言 claimJobPush 真的在等它——去掉实现
+    // 里的 pg_advisory_xact_lock 这条就变红（写法同上一条 #479 用例）。
+    const worker = await repo.createUser({
+      phone: "+64211234567",
+      role: "worker",
+    });
+    const other = await repo.createUser({
+      phone: "+64211234568",
+      role: "worker",
+    });
+    const held = await repo.saveJob(openJob("锁内被测的推送"));
+    const otherJob = await repo.saveJob(openJob("另一名 Worker 的推送"));
+    const claim = (jobId: string, workerId: string) =>
+      repo.claimJobPush({
+        jobId,
+        workerId,
+        dayKey: "2026-01-05",
+        sentAt: GRAB_AT,
+        dailyLimit: 5,
+      });
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      // JOB_PUSH_LOCK_NAMESPACE = 0x5055_5348（postgres-repository.ts）。
+      await holder.query("SELECT pg_advisory_xact_lock($1, hashtext($2))", [
+        0x50555348,
+        worker.id,
+      ]);
+
+      let settled = false;
+      const pending = claim(held.id, worker.id).finally(() => {
+        settled = true;
+      });
+      // 不同 Worker 的锁键不同，不被这把锁挡住
+      expect(await claim(otherJob.id, other.id)).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+
+      await holder.query("ROLLBACK");
+      released = true;
+      expect(await pending).toBe(true);
     } finally {
       if (!released) {
         await holder.query("ROLLBACK");
