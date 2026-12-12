@@ -384,10 +384,13 @@ export async function action({ request, params }: Route.ActionArgs) {
         { status: 400 },
       );
     }
-    // assignmentId 不从表单里取（写法同 accept 分支）：服务端按 jobId 找
-    // 本单 Assignment。没有 Assignment 的单不可能已验收，按冲突处理而
-    // 不是 404（能走到这里的通常是状态已被别处推进）。
-    const assignment = assignments.find((a) => a.jobId === job.id);
+    // assignmentId 不从表单里取（写法同 accept 分支）：服务端按 jobId 取
+    // 本单在用的 Assignment（跳过 Abandonment 的旧记录，#775）。没有
+    // Assignment 的单不可能已验收，按冲突处理而不是 404（能走到这里的
+    // 通常是状态已被别处推进）。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
     if (assignment === undefined) {
       return data({ conflict: true, intent: "rate" as const }, { status: 409 });
     }
@@ -420,10 +423,13 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   // 批准 / 拒绝待批准的 Variation（#601）：UI 在 5b 票里做，先收服务端。
   if (intent === "approveVariation" || intent === "rejectVariation") {
-    // assignmentId 同 accept 不从表单里取：按 jobId 找本单 Assignment。
-    // 没有 Assignment 的单不可能有待批准 Variation，按冲突处理而不是
-    // 404（能走到这里的通常是状态已被别处推进）。
-    const assignment = assignments.find((a) => a.jobId === job.id);
+    // assignmentId 同 accept 不从表单里取：按 jobId 取本单在用的
+    // Assignment（跳过 Abandonment 的旧记录，#775）。没有 Assignment 的
+    // 单不可能有待批准 Variation，按冲突处理而不是 404（能走到这里的
+    // 通常是状态已被别处推进）。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
     if (assignment === undefined) {
       return data({ conflict: true, intent }, { status: 409 });
     }
@@ -465,10 +471,13 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
   // 显式 intent=accept（#239、#601 起必填）。
-  // assignmentId 不从表单里取：服务端按 jobId 找本单 Assignment
-  //（assignments.job_id 唯一，最多一条）。没有 Assignment 的单不可能处于
-  // 待验收，按冲突处理而不是 404（能走到这里的通常是状态已被别处推进）。
-  const assignment = assignments.find((a) => a.jobId === job.id);
+  // assignmentId 不从表单里取：服务端按 jobId 取本单在用的那条
+  // Assignment（跳过 Abandonment 的旧记录，#629 之后一张 Job 可能有多
+  // 条）。没有 Assignment 的单不可能处于待验收，按冲突处理而不是 404
+  //（能走到这里的通常是状态已被别处推进）。
+  const assignment = assignments.find(
+    (a) => a.jobId === job.id && a.abandonedAt === undefined,
+  );
   if (assignment === undefined) {
     return data({ conflict: true }, { status: 409 });
   }

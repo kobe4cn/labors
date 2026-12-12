@@ -154,6 +154,45 @@ async function seedPendingVariation(marketplace: Marketplace) {
   return { job, assignment: proposed };
 }
 
+/**
+ * requester-1 的单被 worker-1 抢到后放弃（Time Window 开始前，Job 回
+ * open）、worker-2 重新 Grab（#775）：一张 Job 从此有两条 Assignment，
+ * 被放弃的旧记录排在前面（listAssignments 按插入顺序）。返回
+ * `{ job, abandoned, assignment }`，assignment 是 worker-2 的在用记录。
+ */
+async function seedAbandonedAndRegrabbed(marketplace: Marketplace) {
+  await seedWorkerRouteUsers(workerRouteState.repo!);
+  const job = await seedOpenJob(workerRouteState.repo!);
+  const abandoned = await marketplace.grab("worker-1", job.id);
+  await marketplace.abandon("worker-1", abandoned.id);
+  const assignment = await marketplace.grab("worker-2", job.id);
+  return { job, abandoned, assignment };
+}
+
+/**
+ * #775 的前提推进：放弃后重新 Grab 的单由 worker-2 推进到待验收
+ *（写法同 seedEvidenceSubmitted，换 worker-2 与多出的放弃步骤）。
+ */
+async function seedRegrabbedEvidenceSubmitted(marketplace: Marketplace) {
+  const { job, abandoned, assignment } = await seedAbandonedAndRegrabbed(
+    marketplace,
+  );
+  await marketplace.checkIn("worker-2", assignment.id, {
+    beforePhotos: [new Uint8Array([1])],
+    location: CHECK_IN_LOCATION,
+  });
+  const submitted = await marketplace.submitCompletionEvidence(
+    "worker-2",
+    assignment.id,
+    {
+      photos: [new Uint8Array([2]), new Uint8Array([3])],
+      note: { text: "All done.", lang: "en" },
+      location: EVIDENCE_LOCATION,
+    },
+  );
+  return { job, abandoned, assignment: submitted };
+}
+
 /** action 的参数（POST 本路由；默认同站 Origin，写法同 worker 端）。
  * #401 起 intent 必填：验收显式带 intent=accept。 */
 function acceptActionArgs(
@@ -289,6 +328,53 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
     )) as { status: string };
 
     expect(data.status).toBe("grabbed");
+  });
+
+  // #775：被放弃的旧记录不参与取数——放弃后没人重新 Grab 时状态回
+  // Job 的 open；重新 Grab 后取在用新记录的 grabbed。
+  it("原 Worker 放弃后回 open，别的 Worker 重新 Grab 后显示 grabbed（#775）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const abandoned = await marketplace.grab("worker-1", job.id);
+    await marketplace.abandon("worker-1", abandoned.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const afterAbandon = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string };
+    expect(afterAbandon.status).toBe("open");
+
+    await marketplace.grab("worker-2", job.id);
+    const afterRegrab = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string };
+    expect(afterRegrab.status).toBe("grabbed");
+  });
+
+  // #775：loader 自己取的 Assignment 也必须是在用新记录——status 来自
+  // requesterJobRows，不能证明这一点；验收区只在取到 worker-2 的
+  // evidenceSubmitted 记录时才下发（误取旧 withdrawn 记录则为 null）。
+  it("放弃后重新 Grab 并提交凭证：验收区取自新 Assignment（worker-2 的凭证）（#775）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedRegrabbedEvidenceSubmitted(
+      marketplace,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      acceptance: { evidencePhotoSrcs: string[]; noteText: string } | null;
+    };
+
+    expect(data.status).toBe("evidenceSubmitted");
+    expect(data.acceptance).not.toBeNull();
+    expect(data.acceptance!.evidencePhotoSrcs).toEqual(
+      assignment.evidence!.photoRefs.map((ref) => `/photos/${ref}`),
+    );
+    expect(data.acceptance!.noteText).toBe("All done.");
   });
 });
 
@@ -522,6 +608,28 @@ describe("/requester/jobs/:jobId action：确认验收（#239）", () => {
       to: "PAYABLE:worker-1",
       amount: 12000,
     });
+  });
+
+  // #775：原 Worker 放弃、worker-2 重新 Grab 后，accept 作用于在用的
+  // 新记录——改前的 find 不过滤旧记录，必命中排在前面的 withdrawn 那
+  // 条而返回 409。
+  it("放弃后重新 Grab 的单确认验收：新 Assignment 推进到 accepted，旧记录仍 withdrawn（#775）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, abandoned, assignment } = await seedRegrabbedEvidenceSubmitted(
+      marketplace,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      acceptActionArgs(job.id, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await assignmentStatus(assignment.id)).toBe("accepted");
+    expect(await assignmentStatus(abandoned.id)).toBe("withdrawn");
   });
 
   it("重复验收：返回 409（conflict），不回显 Core 的英文 message", async () => {
@@ -1441,6 +1549,33 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     ]);
   });
 
+  // #775：原 Worker 放弃、worker-2 重新 Grab 后，审批作用于在用的新
+  // 记录——改前的 find 不过滤旧记录，必命中排在前面的 withdrawn 那条
+  // 而返回 409。
+  it("放弃后重新 Grab 的单批准 Variation：新 Assignment 的 Variation 变 approved（#775）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedAbandonedAndRegrabbed(marketplace);
+    const checkedIn = await marketplace.checkIn("worker-2", assignment.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: CHECK_IN_LOCATION,
+    });
+    await marketplace.proposeVariation("worker-2", checkedIn.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect(await latestVariationStatus(checkedIn.id)).toBe("approved");
+  });
+
   it.each(["approveVariation", "rejectVariation"] as const)(
     "页面过期（带回的 variationIndex 不是当前最后一条）：%s 返回 409，不扣款、不记账、新那条仍待批准",
     async (intent) => {
@@ -2138,6 +2273,40 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
     expect(await workerRatingSummary()).toEqual({ average: 4, count: 1 });
     // 评分不动单子状态。
     expect(await assignmentStatus(assignment.id)).toBe("accepted");
+  });
+
+  // #775：原 Worker 放弃、worker-2 重新 Grab 并验收后，评分记到在用
+  // 新记录的 worker-2 名下——改前的 find 不过滤旧记录，必命中排在前
+  // 面的 withdrawn 那条而返回 409。
+  it("放弃后重新 Grab 的单评分：302 回本页，评分落在新 Assignment 的 worker-2 名下（#775）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedRegrabbedEvidenceSubmitted(
+      marketplace,
+    );
+    await marketplace.accept("requester-1", assignment.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "rate", score: "4" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    const stored = await workerRouteState.repo!.getRating(
+      assignment.id,
+      "requester",
+    );
+    expect(stored).toMatchObject({
+      score: 4,
+      raterId: "requester-1",
+      rateeId: "worker-2",
+    });
   });
 
   it("没有 Assignment 的 Job 提交评分：409（conflict），不写库", async () => {
