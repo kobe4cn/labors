@@ -279,6 +279,18 @@ export interface AssignmentRepository {
     count: number;
   }>;
   /**
+   * 读某一方对某张 Assignment 的评分（#588，页面显示「已评分」用）：
+   * 已评分返回该条 Rating（含 raterId / rateeId，给页面只下发 score），
+   * 未评分、Assignment 不存在、另一方评过而这方没评都返回 undefined。
+   * id 形状不过 isPlausibleId 或 raterSide 不过 isRatingSide（大小写
+   * 不同、带空格、非字符串等）同样返回 undefined、不抛错，PG 侧不
+   * 发查询（口径同 getAssignment / ratingSummaryFor）。
+   */
+  getRating(
+    assignmentId: string,
+    raterSide: RatingSide,
+  ): Promise<Rating | undefined>;
+  /**
    * 列出四档 Tier 规则（#481），按档位从低到高。默认值由迁移写入
    * （与 app/core/tier.ts 的 DEFAULT_TIER_RULES 一致），Operator 之后
    * 可在配置页改（后续子票）。

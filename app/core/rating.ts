@@ -180,3 +180,12 @@ export async function rateAssignment(
     throw error;
   }
 }
+
+/**
+ * 判断是否合法的评分方（#588）：只接受严格等于 "worker" / "requester"
+ * 的值——大小写不同、带空格、空串、非字符串一律 false。getRating 的
+ * 两个实现共用：不过的按「无评分」返回 undefined，PG 不发查询。
+ */
+export function isRatingSide(v: unknown): v is RatingSide {
+  return v === "worker" || v === "requester";
+}
