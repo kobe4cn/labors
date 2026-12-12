@@ -33,6 +33,7 @@ import {
   rejectVariation,
   proposeVariation,
   runE2ePayout,
+  seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
 } from "./support/flow";
@@ -602,6 +603,39 @@ test.describe.serial("主链路", () => {
     await expect(card).toContainText("No ratings yet");
     // 卡片是整卡链接，不带抢单按钮（抢单只在详情页底部操作栏）。
     await expect(card.getByRole("button")).toHaveCount(0);
+  });
+
+  // Organization 名义发布的 Job（#748，票面 Browser check）：可抢列表与
+  // 详情显示 Organization 名称和它的整体评分，不显示发布的 Member。夹具
+  // 造 Organization（requester-1 当 admin Member）并以 orgId 发布；这张单
+  // 没人抢，一直留在列表里，后面的列表断言都按 href / title 定位，不受
+  // 影响。有评分的展示走路由与渲染测试（夹具没有评分）。
+  test("worker-1 可抢列表与详情：Organization 单显示名称与评分，个人单没有名称行（#748）", async () => {
+    const organization = await seedE2eOrganization();
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E organization job",
+    );
+
+    const page = workerPage!;
+    await page.goto("/worker/jobs");
+
+    // Organization 单的卡片：名称行 + 评分行（夹具没有评分，「暂无评分」）。
+    const orgCard = page.locator(`a[href="/worker/jobs/${orgJob.id}"]`);
+    await expect(orgCard).toBeVisible();
+    await expect(orgCard).toContainText("E2E Organization Ltd");
+    await expect(orgCard).toContainText("No ratings yet");
+    // 个人 Requester（requester-1）的卡片没有名称行：场里唯一的名称就是
+    // Organization 名，卡片不含它即没有名称行。
+    const personalCard = page.locator(`a[href="/worker/jobs/${jobId}"]`);
+    await expect(personalCard).toContainText("E2E main flow job");
+    await expect(personalCard).not.toContainText("E2E Organization Ltd");
+
+    // 详情：名称与评分行都在；页面不出现 Member（requester-1）的电话。
+    await page.goto(`/worker/jobs/${orgJob.id}`);
+    await expect(page.getByText("E2E Organization Ltd")).toBeVisible();
+    await expect(page.getByText("No ratings yet")).toBeVisible();
+    expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
   test("worker-1 抢单：详情点 Grab this job，跳到 Assignment 详情", async () => {
