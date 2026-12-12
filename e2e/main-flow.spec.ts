@@ -835,6 +835,50 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #501：Job 要求 Credential 而 Worker 没有——Grab 前详情页就列出所
+  // 需项，点 Grab 被 409 + credentialMissing 拦下，alert 逐项给名称并附
+  // 去 /worker/credentials 申请的链接。worker-2 整场没有 Credential，
+  // 正好当「缺」的一方；「持有有效 Credential 后抢单成功」造已核验
+  // Credential 要写库夹具，走路由测试（worker.jobs.$jobId.test.ts）。
+  test("worker-2 缺所需 Credential 抢单被拒：alert 列名称并给申请链接（#501）", async () => {
+    const page = worker2Page!;
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E credential job",
+      undefined,
+      ["electrician"],
+    );
+
+    await page.goto(`/worker/jobs/${job.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Required credentials", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Licensed Electrician")).toBeVisible();
+
+    await page.getByRole("button", { name: "Grab this job" }).click();
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText(
+      "You don't have the credentials this job requires:",
+    );
+    await expect(alert).toContainText("Licensed Electrician");
+    const applyLink = alert.getByRole("link", {
+      name: "Apply for credentials",
+    });
+    await expect(applyLink).toHaveAttribute("href", "/worker/credentials");
+
+    // 拦下不是被抢走：刷新后这张单仍可抢（不是 taken）。
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeVisible();
+    // 票面 Browser check 最后一步：这张单仍在 /worker/jobs 可抢列表里。
+    // 用卡片链接的 href 定位（与上面列表断言一致），再核对标题。
+    await page.goto("/worker/jobs");
+    const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+    await expect(card).toBeVisible();
+    await expect(card).toContainText("E2E credential job");
+  });
+
   test("requester-1 打开 /worker/jobs：403 错误页", async () => {
     const page = requesterPage!;
     const response = await page.goto("/worker/jobs");
@@ -2267,6 +2311,65 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No credentials yet")).toHaveCount(0);
     // 提交成功后页面仍不显示证件照片（照片只给 Operator 看，#14 决定 4）。
     await expect(page.locator("img")).toHaveCount(0);
+  });
+
+  // #621（Credential 4b/11，票面 Browser check）：申请表单的逐项错误
+  // 提示与提交成功后清空。顺着上一步（#620）的状态做：worker-2 刚成功
+  // 提交了一条电工申请。
+  test("Worker 资质页：表单逐项错误与提交成功后清空（#621）", async () => {
+    const page = worker2Page!;
+    const type = page.getByLabel("Credential type");
+    const licence = page.getByLabel("Licence number", { exact: true });
+    const photo = page.getByLabel("ID photo");
+
+    // 上一步刚成功提交：表单已清空（#621 验收标准 2），可以直接再提交。
+    await expect(licence).toHaveValue("");
+    await expect(photo).toHaveValue("");
+
+    // 同一类型再提交：duplicatePending 的表单级错误（role="alert"），
+    // 校验失败不清空，执照号保留用户输入，列表仍只有一条电工记录。
+    await type.selectOption("electrician");
+    await licence.fill("EW 654321");
+    await photo.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page.getByRole("button", { name: "Submit application" }).click();
+    await expect(page.getByRole("alert")).toContainText(
+      "You already have an application of this type under review",
+    );
+    await expect(licence).toHaveValue("EW 654321");
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Electrician" }),
+    ).toHaveCount(1);
+
+    // 非法执照号（EW/123，斜杠不在白名单）：licenceInvalid 显示在执照号
+    // 字段下（不再有表单级 role="alert"），输入保留，列表不变。
+    await type.selectOption("plumber");
+    await licence.fill("EW/123");
+    await photo.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await page.getByRole("button", { name: "Submit application" }).click();
+    await expect(
+      page.getByText("letters, numbers, spaces and hyphens"),
+    ).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(licence).toHaveValue("EW/123");
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Plumber" }),
+    ).toHaveCount(0);
+
+    // 照片不是图片（.txt 绕过 accept 限制，setInputFiles 不受 accept 约束）：
+    // photoNotImage 显示在照片字段下，列表不变。
+    await licence.fill("PL 1");
+    await photo.setInputFiles({
+      name: "notes.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("not an image"),
+    });
+    await page.getByRole("button", { name: "Submit application" }).click();
+    await expect(
+      page.getByText("must be a JPG, PNG, WebP or HEIC image"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Licensed Plumber" }),
+    ).toHaveCount(0);
   });
 
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});

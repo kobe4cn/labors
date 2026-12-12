@@ -5,10 +5,13 @@
 // 记录），按白名单只下发 id、类型名称、状态、到期日（localDayKey）与
 // 执照号——photoRef 是隐私数据，绝不下发（照片只给 Operator 看，#14
 // 决定 4）；表单选项只列启用的类型。action 先挡跨站 POST（throw 给
-// root ErrorBoundary，#226）再读表单；照片缺失挡 400，Core 的
-// CredentialApplyRejectedError 统一回 400 + 通用错误码（逐项错误文案
-// 在下一张子票）——错误不带执照号原文（隐私数据不进 actionData）。
+// root ErrorBoundary，#226）再读表单；表单字段经 parseCredentialForm
+// 逐项校验（#621）：照片类的拒绝在调 Core 之前（「不是图片类型」Core
+// 不拒、照片会先存进去），Core 的 CredentialApplyRejectedError 按 code
+// 落到对应字段（typeId / 表单级）——错误一律 400 + 错误码，不带执照号
+// 原文（隐私数据不进 actionData）。
 // 导航入口由 #502 接上，本文件不改外壳。
+import { useEffect, useRef } from "react";
 import {
   data,
   Form,
@@ -28,7 +31,10 @@ import {
 } from "../core/credential";
 import type { CredentialType } from "../core/ports";
 import { getServerRepository } from "../db/repository.server";
-import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
+import {
+  parseCredentialForm,
+  type CredentialFormErrors,
+} from "../worker/credential-form";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { t, type Lang } from "../i18n";
@@ -126,33 +132,40 @@ export async function action({ request }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "worker");
   const form = await readFormData(request);
-  // 没有照片（缺字段、字符串、空文件）挡 400：照片是申请的必填项。
-  const photoEntry = form.get("photo");
-  // 单张上限同完工凭证（MAX_PHOTO_BYTES，10 MB）：超了 400、不存照片。
-  if (
-    !(photoEntry instanceof File) ||
-    photoEntry.size === 0 ||
-    photoEntry.size > MAX_PHOTO_BYTES
-  ) {
-    return data({ error: "rejected" as const }, { status: 400 });
+  // 逐项校验（#621）：照片类的拒绝（缺失 / 超大 / 非图片）必须在调
+  // Core 之前——「不是图片类型」Core 不拒、照片会先存进去。失败 400，
+  // 错误只带错误码，不回显执照号、不带照片（隐私数据不进 actionData）。
+  const parsed = await parseCredentialForm(form);
+  if (!parsed.ok) {
+    return data({ errors: parsed.errors }, { status: 400 });
   }
-  const photo = {
-    data: new Uint8Array(await photoEntry.arrayBuffer()),
-    // 客户端 File.type 直通的未校验输入：白名单由 Core 的
-    // safePhotoContentType 在 put 前处理（#319），路由不过滤。
-    contentType: photoEntry.type,
-  };
   try {
     await applyForCredential(
       { repo: getServerRepository(), photos: getServerPhotoStore(), clock },
       user.id,
-      { typeId: form.get("typeId"), licenceNumber: form.get("licenceNumber"), photo },
+      parsed.value,
     );
   } catch (error) {
-    // 执照号 / 类型不合规、重复 pending：统一 400 + 通用错误码，逐项
-    // 错误文案在下一张子票。其他错误照常抛。
+    // Core 的拒绝（执照号 / 类型 / 重复 pending）按 code 落到对应字段，
+    // 都回 400；其他错误照常抛。vi.resetModules 会让 instanceof 失效，
+    // 继续用 isCredentialApplyRejectedError 判断（写法同 #620）。
     if (isCredentialApplyRejectedError(error)) {
-      return data({ error: "rejected" as const }, { status: 400 });
+      const errors: CredentialFormErrors = {};
+      switch (error.code) {
+        case "invalid-licence-number":
+          errors.licenceNumber = "licenceInvalid";
+          break;
+        case "unknown-type":
+          errors.typeId = "typeUnknown";
+          break;
+        case "inactive-type":
+          errors.typeId = "typeInactive";
+          break;
+        case "duplicate-pending":
+          errors.form = "duplicatePending";
+          break;
+      }
+      return data({ errors }, { status: 400 });
     }
     throw error;
   }
@@ -194,7 +207,29 @@ export default function WorkerCredentialsPage() {
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
-  const failed = actionData !== undefined;
+  // #621：action 失败回逐项错误码（只码不带值），映射到字段下的文案；
+  // form 级错误（重复 pending）不属于任何一个字段，单独在表单级提示。
+  const errors = actionData?.errors ?? {};
+  const fieldError = (
+    code: CredentialFormErrors[keyof CredentialFormErrors],
+  ): string | undefined =>
+    code === undefined ? undefined : t(lang, `worker.credentials.error.${code}`);
+  // 提交成功（redirect 回本页、actionData 为空）后清空表单，方便连续
+  // 申请下一种类型；失败（400 带错误）不清空——本页 actionData 不带
+  // 执照号（隐私），清掉就没法回填了，保留用户已填的内容。只在
+  // POST 导航回到 idle 的边沿 reset，挂载与普通浏览不触发（写法同
+  // operator.credential-types，但不照抄那边的 <Form key> 递增：换 key
+  // 会把失败时用户填的内容也清掉）。
+  const formRef = useRef<HTMLFormElement>(null);
+  const posting =
+    navigation.state !== "idle" && navigation.formMethod === "POST";
+  const wasPostingRef = useRef(false);
+  useEffect(() => {
+    if (wasPostingRef.current && navigation.state === "idle" && actionData === undefined) {
+      formRef.current?.reset();
+    }
+    wasPostingRef.current = posting;
+  }, [posting, actionData]);
   // 到期提醒（票面）：提醒期的记录在页面顶部逐条列出。
   const reminders = rows.filter((row) => row.state === "expiringSoon");
 
@@ -261,9 +296,17 @@ export default function WorkerCredentialsPage() {
       {/* 申请表单：证件照片是隐私数据，本页不回显（照片只给 Operator 看）。 */}
       <Card>
         <CardTitle>{t(lang, "worker.credentials.form.title")}</CardTitle>
-        <Form method="post" encType="multipart/form-data" className="mt-4">
+        <Form
+          method="post"
+          encType="multipart/form-data"
+          className="mt-4"
+          ref={formRef}
+        >
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={t(lang, "worker.credentials.form.type")}>
+            <Field
+              label={t(lang, "worker.credentials.form.type")}
+              error={fieldError(errors.typeId)}
+            >
               {(control) => (
                 <Select name="typeId" required {...control}>
                   <option value="">
@@ -280,6 +323,7 @@ export default function WorkerCredentialsPage() {
             <Field
               label={t(lang, "worker.credentials.form.licenceNumber")}
               help={t(lang, "worker.credentials.form.licenceNumberHelp")}
+              error={fieldError(errors.licenceNumber)}
             >
               {(control) => (
                 <Input
@@ -293,15 +337,25 @@ export default function WorkerCredentialsPage() {
             <Field
               label={t(lang, "worker.credentials.form.photo")}
               help={t(lang, "worker.credentials.form.photoHelp")}
+              error={fieldError(errors.photo)}
             >
               {(control) => (
-                <Input {...control} type="file" name="photo" accept="image/*" required />
+                <Input
+                  {...control}
+                  type="file"
+                  name="photo"
+                  // 与服务端 safePhotoContentType 白名单一致（#319）：只
+                  // 许白名单里的图片类型；绕过 accept 的请求体由 action 挡。
+                  accept="image/jpeg,image/png,image/webp,image/heic,image/heif"
+                  required
+                />
               )}
             </Field>
           </div>
-          {failed && (
+          {/* 表单级错误（重复 pending）：不属于单个字段，不与字段错误重复。 */}
+          {errors.form !== undefined && (
             <p role="alert" className="mt-4 text-sm text-destructive">
-              {t(lang, "worker.credentials.error.rejected")}
+              {fieldError(errors.form)}
             </p>
           )}
           <div className="mt-4">

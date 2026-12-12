@@ -29,11 +29,18 @@ const zhTW: Record<keyof typeof enWorkerCredentials, string> = {
   "worker.credentials.form.licenceNumber": "執照號",
   "worker.credentials.form.licenceNumberHelp": "執照上的編號，如 EW 123456。",
   "worker.credentials.form.photo": "證件照片",
-  "worker.credentials.form.photoHelp": "一張清晰的照片（JPG 或 PNG）。",
+  "worker.credentials.form.photoHelp": "一張清晰的照片（JPG、PNG、WebP 或 HEIC）。",
   "worker.credentials.form.submit": "提交申請",
   "worker.credentials.form.submitting": "提交中…",
-  // 通用提交失敗（逐項錯誤文案在下一張子票）：不帶提交值（隱私資料）。
-  "worker.credentials.error.rejected": "申請未通過校驗，請檢查後重試。",
+  // 提交失敗的逐項錯誤文案（#621）：只描述問題，不帶提交值（隱私資料）。
+  "worker.credentials.error.licenceInvalid":
+    "執照號只能含字母、數字、空格和連字號，最長 64 個字元。",
+  "worker.credentials.error.typeUnknown": "請選擇資質類型。",
+  "worker.credentials.error.typeInactive": "該資質類型已停止接受申請。",
+  "worker.credentials.error.photoMissing": "請上傳證件照片。",
+  "worker.credentials.error.photoTooLarge": "照片不能超過 10 MB。",
+  "worker.credentials.error.photoNotImage": "檔案必須是 JPG、PNG、WebP 或 HEIC 圖片。",
+  "worker.credentials.error.duplicatePending": "該類型的申請正在審核中，請等待審核結果。",
 };
 
 export default zhTW;

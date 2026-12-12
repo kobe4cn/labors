@@ -13,6 +13,8 @@
 // parsePrice 的判定；取消走二次确认弹窗（写明退款两行金额），成功后
 // 显示退款金额区。加价依赖网关（未接入时前后端都拦），降价与取消
 // 只记账，生产也能用。
+// #601 加批准 / 拒绝待批准 Variation 的 action（intent=approveVariation /
+// rejectVariation）：只做服务端，Variation 区块与按钮在 #401 拆 2/2。
 import { useState } from "react";
 import {
   data,
@@ -36,6 +38,7 @@ import {
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { isRatingRejectedError } from "../core/rating";
+import { hasPendingVariation, isVariationExpired } from "../core/variation";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -184,9 +187,17 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-/** action 认识的 intent（#394，#590 加 rate）：缺省（null）按 accept——
- * 验收的 POST 由 useSubmit(null) 发出，不带任何字段。 */
-const KNOWN_INTENTS = new Set(["accept", "changePrice", "cancel", "rate"]);
+/** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
+ * rejectVariation）：必填——缺失（null）或未知都 400。验收的 POST 由
+ * useSubmit({ intent: "accept" }) 显式发出。 */
+const KNOWN_INTENTS = new Set([
+  "accept",
+  "changePrice",
+  "cancel",
+  "rate",
+  "approveVariation",
+  "rejectVariation",
+]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
  * 网关未接入不能加价）。集中成一个类型，action 的返回与组件的回显共用。 */
@@ -223,19 +234,17 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (requesterJobRows(user.id, [job], assignments, ledger)[0] === undefined) {
     throw data(null, { status: 404 });
   }
-  // intent 分发（#394）：三种 intent 共用上面的同源校验、角色与归属门。
-  // 验收的 POST 没有请求体也没有 content-type，直接 formData() 会抛
+  // intent 分发（#394、#590、#601）：六种 intent 共用上面的同源校验、角色与
+  // 归属门。没有 content-type 的空 POST 直接 formData() 会抛
   // TypeError：无 content-type 当空表单；有 content-type 的畸形请求体由
-  // readFormData 统一收口成 400（#326）。
+  // readFormData 统一收口成 400（#326）。#601 起 intent 必填：缺失
+  //（空表单 / 空 POST）与未知、非字符串一样 400。
   const form =
     request.headers.get("content-type") === null
       ? new FormData()
       : await readFormData(request);
   const intent = form.get("intent");
-  if (
-    intent !== null &&
-    (typeof intent !== "string" || !KNOWN_INTENTS.has(intent))
-  ) {
+  if (typeof intent !== "string" || !KNOWN_INTENTS.has(intent)) {
     throw data(null, { status: 400 });
   }
   const commands = commandsFor(user, getServerMarketplace());
@@ -334,7 +343,43 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
-  // intent 缺省或显式 accept（#239）。
+  // 批准 / 拒绝待批准的 Variation（#601）：UI 在 5b 票里做，先收服务端。
+  if (intent === "approveVariation" || intent === "rejectVariation") {
+    // assignmentId 同 accept 不从表单里取：按 jobId 找本单 Assignment。
+    // 没有 Assignment 的单不可能有待批准 Variation，按冲突处理而不是
+    // 404（能走到这里的通常是状态已被别处推进）。
+    const assignment = assignments.find((a) => a.jobId === job.id);
+    if (assignment === undefined) {
+      return data({ conflict: true, intent }, { status: 409 });
+    }
+    // 批准要向网关补付追加金额：网关未接入（生产）时在调命令前拦下
+    //（同 changePrice 加价的思路），Core 的 charge 会抛错冒成 500。
+    // 拒绝不扣款，不查网关。
+    if (intent === "approveVariation" && !isPaymentGatewayAvailable()) {
+      throw data(null, { status: 503 });
+    }
+    try {
+      await commands[intent](assignment.id);
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // Core 抛普通 Error（同 accept）：重读 Assignment，已不是带待批准
+      // Variation 的 checkedIn → 409 + 字典文案；满 2 小时已视为拒绝、
+      // 推进还没跑到的（Core 在扣款前拒批准，#529）同样是状态已变 →
+      // 409（生产时钟就是 new Date()，见 marketplace.server.ts）；仍可
+      // 回应（如网关扣款失败）→ 原样抛出。
+      const latest = await repo.getAssignment(assignment.id);
+      if (
+        latest === undefined ||
+        latest.status !== "checkedIn" ||
+        !hasPendingVariation(latest) ||
+        isVariationExpired(latest, new Date())
+      ) {
+        return data({ conflict: true, intent }, { status: 409 });
+      }
+      throw error;
+    }
+  }
+  // 显式 intent=accept（#239、#601 起必填）。
   // assignmentId 不从表单里取：服务端按 jobId 找本单 Assignment
   //（assignments.job_id 唯一，最多一条）。没有 Assignment 的单不可能处于
   // 待验收，按冲突处理而不是 404（能走到这里的通常是状态已被别处推进）。
@@ -700,8 +745,9 @@ export default function RequesterJobDetailPage() {
             onConfirm={() =>
               // action 要显式给 "."（提交到本路由）：target 传 null 时
               // getFormSubmissionInfo 解析不出 action，导航目标是 null、
-              // POST 根本不发（e2e 实测）。
-              submit(null, { method: "post", action: "." })
+              // POST 根本不发（e2e 实测）。#601 起 intent 必填：验收
+              // 显式带 intent=accept。
+              submit({ intent: "accept" }, { method: "post", action: "." })
             }
           >
             <p>
