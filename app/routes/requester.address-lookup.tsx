@@ -15,9 +15,13 @@ import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 
 // 地址片段指向用户家里的位置：与照片同款缓存策略（照 app/routes/photos.tsx），
-// 查询结果只给当前会话，不进共享缓存。
+// 查询结果只给当前会话，不进共享缓存。直接 POST 资源路由时 React Router
+// 不走 headers() 导出（只有 .data 请求经过它），所以 action 的每个 data()
+// 都自带 NO_STORE；headers() 保留给 .data 路径。
+const NO_STORE = { "Cache-Control": "private, no-store" };
+
 export function headers() {
-  return { "Cache-Control": "private, no-store" };
+  return NO_STORE;
 }
 
 // q 的字符白名单（本票 sandcastle:decided 评论，选项 A）：ASCII 字母数字、
@@ -71,34 +75,34 @@ export async function action({ request }: Route.ActionArgs) {
     // 恶意输入与普通打错字行为一致，不泄露校验细节。
     const query = parseLookupQuery(form.get("q"));
     if (query === undefined) {
-      return data({ status: "ok", suggestions: [] }, { status: 200 });
+      return data({ status: "ok", suggestions: [] }, { status: 200, headers: NO_STORE });
     }
     const result = await lookup.suggest(query);
     if (!result.ok) {
-      return data({ status: "unavailable" }, { status: 200 });
+      return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
     }
     return data(
       { status: "ok", suggestions: result.suggestions },
-      { status: 200 },
+      { status: 200, headers: NO_STORE },
     );
   }
   if (intent === "resolve") {
     // 无效 id 同样按「映射不到」处理（200）：页面退回手动输入。
     const id = parseLookupId(form.get("id"));
     if (id === undefined) {
-      return data({ status: "unmatched" }, { status: 200 });
+      return data({ status: "unmatched" }, { status: 200, headers: NO_STORE });
     }
     const result = await lookup.details(id);
     // port 约定不抛错、不区分未知 id 与服务不可用，按不可用处理。
     if (!result.ok) {
-      return data({ status: "unavailable" }, { status: 200 });
+      return data({ status: "unavailable" }, { status: 200, headers: NO_STORE });
     }
     // nz-suburbs 的数据约 234KB 且模块加载即建索引：动态 import，不在
     // 模块顶层引入（先例 app/routes/requester.jobs.new.tsx 的 lookupSuburb）。
     const { resolveSuburb } = await import("../core/nz-suburbs");
     const mapped = resolveSuburb(result.address.suburb, result.address.city);
     if (mapped === undefined) {
-      return data({ status: "unmatched" }, { status: 200 });
+      return data({ status: "unmatched" }, { status: 200, headers: NO_STORE });
     }
     return data(
       {
@@ -110,8 +114,8 @@ export async function action({ request }: Route.ActionArgs) {
           postcode: result.address.postcode,
         },
       },
-      { status: 200 },
+      { status: 200, headers: NO_STORE },
     );
   }
-  return data({ status: "invalid" }, { status: 400 });
+  return data({ status: "invalid" }, { status: 400, headers: NO_STORE });
 }

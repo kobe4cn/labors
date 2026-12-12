@@ -326,6 +326,46 @@ describe("/requester/address-lookup action：resolve", () => {
   });
 });
 
+describe("/requester/address-lookup action：Cache-Control", () => {
+  // 直接 POST 资源路由时 React Router 不走 headers() 导出，只有 .data
+  // 请求经过它：action 的每个 data() 都要自带 no-store。
+  it("suggest ok / unavailable、resolve ok / unmatched 的 init.headers 都带 private, no-store", async () => {
+    const { route, cookie } = await loginRequester();
+    const call = async (fields: Record<string, string>) =>
+      (await route.action(
+        actionArgs(lookupForm(fields), { Cookie: cookie }),
+      )) as unknown as ActionResult;
+    const cacheControl = (result: ActionResult) =>
+      new Headers(result.init.headers).get("Cache-Control");
+
+    state.lookup = mountWellingtonFixture();
+    const suggestOk = await call({ intent: "suggest", q: "Queen" });
+    const resolveOk = await call({ intent: "resolve", id: "pxid-1" });
+    state.lookup.setUnavailable();
+    const suggestUnavailable = await call({ intent: "suggest", q: "Queen" });
+
+    expect(suggestOk.data).toMatchObject({ status: "ok" });
+    expect(suggestUnavailable.data).toEqual({ status: "unavailable" });
+    expect(resolveOk.data).toMatchObject({ status: "ok" });
+    for (const result of [suggestOk, suggestUnavailable, resolveOk]) {
+      expect(cacheControl(result)).toBe("private, no-store");
+    }
+
+    // resolve unmatched：用 LINZ 表查不到的 suburb。
+    state.lookup = new FakeAddressLookup([], {
+      "pxid-x": {
+        street: "1 Nowhere St",
+        suburb: "Nowhere",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+    const unmatched = await call({ intent: "resolve", id: "pxid-x" });
+    expect(unmatched.data).toEqual({ status: "unmatched" });
+    expect(cacheControl(unmatched)).toBe("private, no-store");
+  });
+});
+
 describe("/requester/address-lookup action：服务不可用", () => {
   it("suggest 与 resolve 都返回 {status:\"unavailable\"}（200）", async () => {
     const { route, cookie } = await loginRequester();
