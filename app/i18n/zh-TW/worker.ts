@@ -24,6 +24,10 @@ const zhTW: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.warranty": "質保",
   "worker.jobDetail.warrantyDaysUnit": "天",
   "worker.jobDetail.noWarranty": "無質保",
+  // Requester 評分（#593）：數字由組件拚（寫法同 warrantyDaysUnit）。
+  "worker.jobDetail.requesterRating": "發布方評分",
+  "worker.jobDetail.ratingCountUnit": "條評分",
+  "worker.jobDetail.noRating": "暫無評分",
   // Grab 被平台限制攔下的原因（#483）；Tier／時間窗口沿用既有譯名，
   // 不帶具體上限數值（t 不支援插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":

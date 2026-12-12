@@ -22,6 +22,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.warranty": "质保",
   "worker.jobDetail.warrantyDaysUnit": "天",
   "worker.jobDetail.noWarranty": "无质保",
+  // Requester 评分（#593）：数字由组件拼（写法同 warrantyDaysUnit）。
+  "worker.jobDetail.requesterRating": "发布方评分",
+  "worker.jobDetail.ratingCountUnit": "条评分",
+  "worker.jobDetail.noRating": "暂无评分",
   // Grab 被平台限制拦下的原因（#483）；Tier／时间窗口沿用既有译名，
   // 不带具体上限数值（t 不支持插值）。
   "worker.jobDetail.grabRejected.timeWindowOverlap":

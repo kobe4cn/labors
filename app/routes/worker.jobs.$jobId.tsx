@@ -31,6 +31,7 @@ import {
 } from "../core/marketplace.server";
 import { t, type Lang, type MessageKey } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
+import { formatRating } from "../i18n/rating-format";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -50,15 +51,24 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const marketplace = getServerMarketplace();
-  // disputes 接进 getJob（#426）：Dispute 结案后地址只剩 Suburb 和城市。
-  const job = await commandsFor(
+  // disputes 接进 commandsFor（#426）：Dispute 结案后地址只剩 Suburb 和
+  // 城市。getJobRequesterRating（#593）也走同一份 commands：可见性判定
+  // 与 getJob 共用，不在路由里直接调 ratingSummaryFor。
+  const commands = commandsFor(
     user,
     marketplace,
     undefined,
     undefined,
     getServerDisputes(),
-  ).getJob(params.jobId);
+  );
+  const job = await commands.getJob(params.jobId);
   if (job === undefined) {
+    throw data(null, { status: 404 });
+  }
+  // Requester 的评分聚合（#593）：无评分时 { average: null, count: 0 }；
+  // undefined 与 Job 不可见同义，沿用上面的 404，不另造分支。
+  const requesterRating = await commands.getJobRequesterRating(params.jobId);
+  if (requesterRating === undefined) {
     throw data(null, { status: 404 });
   }
   // 本单 Worker 的入口（#578）：抢到这张单的就是当前 Worker 时，下发本单
@@ -87,6 +97,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
     warrantyDays: job.category?.warrantyDays ?? null,
+    // 逐字段写（conventions）：只下发聚合，不带评分人 id 或单条评分。
+    requesterRating: {
+      average: requesterRating.average,
+      count: requesterRating.count,
+    },
   };
 }
 
@@ -167,6 +182,7 @@ export default function WorkerJobDetailPage() {
     addressSuburb,
     addressCity,
     warrantyDays,
+    requesterRating,
   } = useLoaderData<typeof loader>();
   // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
   // 抢走，按钮变禁用；grabRejected（#483）＝Grab 被平台限制拦下，按钮
@@ -236,6 +252,26 @@ export default function WorkerJobDetailPage() {
         {/* 描述按原文显示（用户内容保存原文与原文语言，#5 的 TranslatedText 后补）。 */}
         <p className="mt-1 whitespace-pre-line text-sm">{description.text}</p>
       </section>
+      {/* Requester 评分（#593）：Grab 前展示聚合值——平均分一位小数
+          （formatRating 收 number，null 先挡掉）+ 条数；无评分整句显示
+          「暂无评分」。数字与单位分开渲染（t 不支持插值，写法同 warranty，
+          括号用 common.punct 的语言内标点）。 */}
+      <p className="text-sm text-muted-foreground">
+        {t(lang, "worker.jobDetail.requesterRating")}
+        {requesterRating.average !== null ? (
+          <span className="ml-2 text-foreground tabular-nums">
+            {formatRating(requesterRating.average, lang)}
+            {t(lang, "common.punct.openParen")}
+            {requesterRating.count}{" "}
+            {t(lang, "worker.jobDetail.ratingCountUnit")}
+            {t(lang, "common.punct.closeParen")}
+          </span>
+        ) : (
+          <span className="ml-2 text-foreground">
+            {t(lang, "worker.jobDetail.noRating")}
+          </span>
+        )}
+      </p>
       {/* 底部固定操作栏（MASTER.md 第 5 节）：sticky 在外壳内容区的滚动
           容器底部贴住，整宽 ≥48px 的 accent 按钮——全站唯一的 accent。 */}
       <div className="sticky bottom-0 -mx-4 -mb-4 mt-auto border-t border-border bg-background px-4 py-3">
