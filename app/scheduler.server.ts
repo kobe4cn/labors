@@ -86,3 +86,23 @@ export async function checkDatabase(
     return false;
   }
 }
+
+/**
+ * 调度进程启动的分支逻辑（#788）：先连库检查，失败时关连接池、返回退出码 1、
+ * 不启动定时器；成功时启动定时器、返回 undefined（进程常驻）。依赖全部注入，
+ * scheduler-cli.ts 只负责把真实的连接池、关池函数和 startScheduler 传进来，
+ * 并把返回值写进 process.exitCode——这样「失败时退出码为 1、关池、不起定时器」
+ * 有测试守着，而不只靠手工验证。
+ */
+export async function bootScheduler(deps: {
+  check: () => Promise<boolean>;
+  close: () => Promise<void>;
+  start: () => void;
+}): Promise<number | undefined> {
+  if (!(await deps.check())) {
+    await deps.close();
+    return 1;
+  }
+  deps.start();
+  return undefined;
+}
