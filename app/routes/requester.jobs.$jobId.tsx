@@ -54,6 +54,7 @@ import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
+import { requesterDisputeView } from "../requester/dispute-status";
 import { requesterJobRows } from "../requester/job-rows";
 import {
   parsePrice,
@@ -252,6 +253,21 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         entry.to === "FEE",
     )
     .reduce((sum, entry) => sum + entry.amount, 0);
+  // Dispute 裁决状态（#824）：只对有 Assignment 的单读记录（Disputes
+  // 以 assignmentId 为主键），与已读到的账本一起交给纯函数。只下发算好
+  // 的种类和退款 cents（不带 Date、不带整条记录，loader 数据要过 JSON
+  // 序列化）；none（没有可显示的裁决信息）与没有 Assignment 一样是 null。
+  const disputeRecord =
+    assignment === undefined
+      ? undefined
+      : await getServerDisputes().get(assignment.id);
+  const disputeView =
+    assignment === undefined
+      ? null
+      : requesterDisputeView(assignment, disputeRecord, ledger);
+  const dispute = disputeView !== null && disputeView.kind !== "none"
+    ? disputeView
+    : null;
   return {
     lang,
     title: row.title,
@@ -271,6 +287,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     variationServiceFeeCents,
     acceptance,
     myRating,
+    dispute,
     canEdit: row.status === "open",
     paymentAvailable: isPaymentGatewayAvailable(),
     refund,
@@ -606,6 +623,7 @@ export default function RequesterJobDetailPage() {
     variationServiceFeeCents,
     acceptance,
     myRating,
+    dispute,
     canEdit,
     paymentAvailable,
     refund,
@@ -680,9 +698,9 @@ export default function RequesterJobDetailPage() {
       ? t(lang, `worker.assignment.rating.error.${actionData.fieldErrors.score}`)
       : undefined;
 
-  // 409 的冲突文案按 intent 区分（#591、#602）：rate 是评分专用的
-  //（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation 的各自一条，
-  // accept（无 intent）与改价 / 取消沿用各自文案。
+  // 409 的冲突文案按 intent 区分（#591、#602、#824）：rate 是评分专用的
+  //（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、escalate 的
+  // 各自一条，accept（无 intent）与改价 / 取消沿用各自文案。
   // 不用嵌套三元，这里先算好再渲染。
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
@@ -690,6 +708,8 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.acceptance.conflict");
     } else if (actionData.intent === "rate") {
       conflictText = t(lang, "requester.jobDetail.rating.conflict");
+    } else if (actionData.intent === "escalate") {
+      conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (
       actionData.intent === "approveVariation" ||
       actionData.intent === "rejectVariation"
@@ -697,6 +717,28 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.variation.conflict");
     } else {
       conflictText = t(lang, "requester.jobDetail.editConflict");
+    }
+  }
+
+  // 结案的裁决文案（#824）：三种结果各一条；带金额的两条用前后缀键拼
+  //（t 不支持插值，写法同验收的 payPrefix）。不用嵌套三元，先算好。
+  let resolvedText: string | undefined = undefined;
+  if (dispute?.kind === "resolved") {
+    if (dispute.verdictKind === "payWorker") {
+      resolvedText = t(lang, "requester.jobDetail.dispute.resolved.payWorker");
+    } else if (dispute.verdictKind === "refundRequester") {
+      resolvedText =
+        t(
+          lang,
+          "requester.jobDetail.dispute.resolved.refundRequesterPrefix",
+        ) +
+        formatNzd(dispute.refundCents, lang) +
+        t(lang, "requester.jobDetail.dispute.resolved.refundRequesterSuffix");
+    } else {
+      resolvedText =
+        t(lang, "requester.jobDetail.dispute.resolved.splitPrefix") +
+        formatNzd(dispute.refundCents, lang) +
+        t(lang, "requester.jobDetail.dispute.resolved.splitSuffix");
     }
   }
 
@@ -960,6 +1002,35 @@ export default function RequesterJobDetailPage() {
           {conflictText}
         </p>
       )}
+      {/* 裁决状态卡（#824）：三种要显示的状态（等待裁决 / 已要求返工 /
+          已结案）之外不渲染——reworkSubmitted 时操作在下方验收区（确认
+          / 交 Operator 终裁）。结案（resolved）后 Assignment 仍停在
+          disputed，但页面不再有任何能改变裁决的表单。金额用前后缀键拼
+          （ADR 0004：与 Service Fee 分开展示、全退写明不退）。 */}
+      {dispute !== null && dispute.kind !== "reworkSubmitted" && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.dispute.title")}
+          </h2>
+          <div className="mt-3 text-sm text-foreground">
+            {dispute.kind === "awaitingOperator" && (
+              <p>{t(lang, "requester.jobDetail.dispute.awaitingOperator")}</p>
+            )}
+            {dispute.kind === "reworkOrdered" && (
+              <p>{t(lang, "requester.jobDetail.dispute.reworkOrdered")}</p>
+            )}
+            {resolvedText !== undefined && (
+              <p>
+                {t(lang, "requester.jobDetail.dispute.resolvedPrefix")}
+                {resolvedText}
+                <span className="block text-muted-foreground">
+                  {t(lang, "requester.jobDetail.dispute.final")}
+                </span>
+              </p>
+            )}
+          </div>
+        </Card>
+      )}
       {/* 验收区（#239）只在待验收时渲染；已验收后（含 accept 成功重定向
           回来）整块消失，状态徽章换成「已验收」。 */}
       {acceptance !== null && (
@@ -1024,13 +1095,29 @@ export default function RequesterJobDetailPage() {
               </div>
             </section>
             {/* primary 不用 accent：accent 只给 Worker 抢单（MASTER.md 第 4 节）。 */}
-            <div>
+            <div className="flex flex-wrap items-center gap-3">
               <Button
                 variant="primary"
                 onClick={() => setConfirmOpen(true)}
               >
                 {t(lang, "requester.jobDetail.acceptance.submit")}
               </Button>
+              {/* Rework 后 Worker 再交证据（#824）：这里只剩「确认」和
+                  「交 Operator 终裁」两个操作。escalate 不动钱，直接 POST
+                  （隐藏字段 intent），不需要二次确认弹窗；只在
+                  reworkSubmitted 渲染，等待裁决 / 结案后随验收区一起消失。 */}
+              {dispute?.kind === "reworkSubmitted" && (
+                <Form method="post">
+                  <input type="hidden" name="intent" value="escalate" />
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    disabled={busy}
+                  >
+                    {t(lang, "requester.jobDetail.dispute.escalate")}
+                  </Button>
+                </Form>
+              )}
             </div>
           </div>
           {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额；onConfirm 只是

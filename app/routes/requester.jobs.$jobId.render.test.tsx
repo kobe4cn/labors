@@ -44,7 +44,21 @@ const DETAIL_BASE = {
   approvedVariationCents: 0,
   variationServiceFeeCents: 0,
   publishServiceFeeCents: 900,
+  // #824 loader 新增：裁决状态（没有可显示的裁决信息时 null）。
+  dispute: null as DisputeView | null,
 };
+
+/** #824 loader 下发的裁决状态（app/requester/dispute-status.ts 的视图；
+ * loader 已把 none 归一成 null）。 */
+type DisputeView =
+  | { kind: "awaitingOperator" }
+  | { kind: "reworkOrdered" }
+  | { kind: "reworkSubmitted" }
+  | {
+      kind: "resolved";
+      verdictKind: "payWorker" | "refundRequester" | "split";
+      refundCents: number;
+    };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
  * Check-in 照片 2 张 + 完工照片 2 张）。 */
@@ -67,7 +81,7 @@ const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
  * 改价的 400 带字段错误码与原样回传的输入，评分的只有字段错误码。 */
 type DetailActionData =
   | { conflict: true }
-  | { conflict: true; intent: "changePrice" | "cancel" | "rate" }
+  | { conflict: true; intent: "changePrice" | "cancel" | "rate" | "escalate" }
   | {
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
@@ -683,5 +697,206 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html).not.toContain(">批准</button>");
     expect(html).not.toContain(">拒绝</button>");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () => {
+  it("awaitingOperator：显示「等待 Operator 裁决」，页面上没有任何 intent 表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      dispute: { kind: "awaitingOperator" },
+    });
+
+    expect(html).toContain("Dispute");
+    expect(html).toContain("Waiting for the Operator&#x27;s decision");
+    // 结案或等待裁决期间：没有「确认」「交 Operator 终裁」或其他能改变
+    // 裁决的按钮或表单（全页不出现 intent 字段）。
+    expect(html).not.toContain('name="intent"');
+    expect(html).not.toContain("Confirm acceptance");
+    expect(html).not.toContain("Refer to the Operator");
+  });
+
+  it("reworkOrdered：显示「已要求 Worker 返工」，没有 intent 表单", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "rejected",
+      canEdit: false,
+      dispute: { kind: "reworkOrdered" },
+    });
+
+    expect(html).toContain("The worker has been asked to redo the job");
+    expect(html).not.toContain('name="intent"');
+  });
+
+  it("resolved 全付 Worker：裁决文案 + 「裁决为终局」，金额为 0 不显示退款", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      dispute: {
+        kind: "resolved",
+        verdictKind: "payWorker",
+        refundCents: 0,
+      },
+    });
+
+    expect(html).toContain("Decision confirmed: ");
+    expect(html).toContain("the full amount goes to the worker.");
+    expect(html).toContain("This decision is final.");
+    expect(html).not.toContain("NZ$0.00");
+    expect(html).not.toContain('name="intent"');
+  });
+
+  it("resolved 全退：显示退款金额并写明 Service Fee 不退、裁决为终局", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      dispute: {
+        kind: "resolved",
+        verdictKind: "refundRequester",
+        refundCents: 12000,
+      },
+    });
+
+    expect(html).toContain("Decision confirmed: ");
+    expect(html).toContain(
+      "the full amount was refunded to you (NZ$120.00, Service Fee not refunded).",
+    );
+    expect(html).toContain("This decision is final.");
+    expect(html).not.toContain('name="intent"');
+  });
+
+  it("resolved 拆分：显示退给 Requester 的份额", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "disputed",
+      canEdit: false,
+      dispute: { kind: "resolved", verdictKind: "split", refundCents: 7200 },
+    });
+
+    expect(html).toContain(
+      "the amount was split (refunded to you NZ$72.00).",
+    );
+    expect(html).toContain("This decision is final.");
+    expect(html).not.toContain('name="intent"');
+  });
+
+  it("reworkSubmitted：验收区只有「确认」和「交 Operator 终裁」两个操作，不渲染状态卡", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "evidenceSubmitted",
+      canEdit: false,
+      acceptance: ACCEPTANCE,
+      dispute: { kind: "reworkSubmitted" },
+    });
+
+    expect(html).toContain("Confirm acceptance");
+    // 交 Operator 终裁是带隐藏字段 intent=escalate 的表单按钮。
+    expect(html).toContain('name="intent" value="escalate"');
+    expect(html).toContain(">Refer to the Operator</button>");
+    // 只有这两个操作：全页 intent 只出现 escalate 一个。
+    expect(html.match(/name="intent"/g)).toHaveLength(1);
+    // 等待裁决的文案不出现（状态卡不渲染）。
+    expect(html).not.toContain("Waiting for the Operator");
+    // 连卡片标题也没有：不能渲染只有「Dispute」标题的空卡（#944 验收补测）。
+    expect(html).not.toMatch(/>Dispute<\/h\d>/);
+  });
+
+  it("dispute 为 null（普通单）：不渲染状态卡", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "evidenceSubmitted",
+      canEdit: false,
+      acceptance: ACCEPTANCE,
+    });
+
+    expect(html).not.toContain("Waiting for the Operator");
+    expect(html).not.toContain("Decision confirmed");
+    expect(html).not.toContain("Refer to the Operator");
+  });
+
+  it("escalate 的 409（conflict + intent=escalate）：显示 escalateConflict 文案，不是改价的 editConflict", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "evidenceSubmitted",
+        canEdit: false,
+        acceptance: ACCEPTANCE,
+        dispute: { kind: "reworkSubmitted" },
+      },
+      "en",
+      { conflict: true, intent: "escalate" },
+    );
+
+    expect(html).toContain(
+      "This job can no longer be escalated here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("can&#x27;t be changed or cancelled here");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", () => {
+  it("等待裁决 / 已要求返工 / 全退结案：三种中文文案都在，结案写明平台服务费不退与终局", () => {
+    const awaiting = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        dispute: { kind: "awaitingOperator" },
+      },
+      "zh-CN",
+    );
+    expect(awaiting).toContain("争议裁决");
+    expect(awaiting).toContain("等待 Operator 裁决");
+    expect(awaiting).not.toContain('name="intent"');
+
+    const rework = renderDetail(
+      {
+        ...DETAIL,
+        status: "rejected",
+        canEdit: false,
+        dispute: { kind: "reworkOrdered" },
+      },
+      "zh-CN",
+    );
+    expect(rework).toContain("已要求 Worker 返工");
+
+    const refunded = renderDetail(
+      {
+        ...DETAIL,
+        status: "disputed",
+        canEdit: false,
+        dispute: {
+          kind: "resolved",
+          verdictKind: "refundRequester",
+          refundCents: 12000,
+        },
+      },
+      "zh-CN",
+    );
+    expect(refunded).toContain("裁决已确认：");
+    expect(refunded).toContain("全额退给你（NZ$120.00，平台服务费不退）。");
+    expect(refunded).toContain("裁决为终局");
+  });
+
+  it("reworkSubmitted：验收区「确认验收」与「交 Operator 终裁」两个中文按钮", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "evidenceSubmitted",
+        canEdit: false,
+        acceptance: ACCEPTANCE,
+        dispute: { kind: "reworkSubmitted" },
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("确认验收");
+    expect(html).toContain('name="intent" value="escalate"');
+    expect(html).toContain(">交 Operator 终裁</button>");
+    expect(html.match(/name="intent"/g)).toHaveLength(1);
   });
 });

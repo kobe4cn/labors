@@ -25,6 +25,7 @@ import {
   checkIn,
   grab,
   grabAndCheckIn,
+  orderRework,
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
@@ -132,6 +133,8 @@ test.describe.serial("主链路", () => {
   let assignmentId = "";
   /** Dispute 支线的第二张 Job id（与第一张分开，accept 与 dispute 互斥）。 */
   let disputeJobId = "";
+  /** Dispute 支线的 Assignment id（#824 的 Rework 支线夹具要用）。 */
+  let disputeAssignmentId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -2781,6 +2784,7 @@ test.describe.serial("主链路", () => {
     const job = await publishE2eJob("requester-1", "E2E dispute job");
     disputeJobId = job.id;
     const assignment = await grabAndCheckIn("worker-1", disputeJobId);
+    disputeAssignmentId = assignment.id;
     await submitEvidence("worker-1", assignment.id);
 
     await rejectOnce("requester-1", assignment.id);
@@ -2790,6 +2794,62 @@ test.describe.serial("主链路", () => {
     await submitEvidence("worker-1", assignment.id);
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "In dispute");
+  });
+
+  // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
+  // 记录，Requester 详情页显示「等待 Operator 裁决」；等待裁决期间页面
+  // 上没有「确认」也没有「交 Operator 终裁」（h2 的 accessible 名用
+  // exact：h1 里也有 "dispute" 字样）。
+  test("Dispute 详情页：显示等待 Operator 裁决，没有确认 / 终裁操作（#824）", async () => {
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${disputeJobId}`);
+
+    await expect(
+      page.getByRole("heading", { name: "Dispute", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Waiting for the Operator's decision"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Refer to the Operator" }),
+    ).toHaveCount(0);
+  });
+
+  // #824（票面 Browser check 2）：Operator 下 Rework、Worker 重交证据后，
+  // 详情页只剩「确认」和「交 Operator 终裁」两个操作；点终裁后显示
+  // 等待 Operator 裁决，两个按钮都消失。
+  test("Rework 后重交证据：确认 / 交 Operator 终裁两个操作，终裁后按钮消失（#824）", async () => {
+    // disputed 单由 Operator 下 Rework（夹具直调命令）→ Worker 重交证据
+    // 回到待验收（reworkSubmitted）。
+    await orderRework("operator-1", disputeAssignmentId);
+    await submitEvidence("worker-1", disputeAssignmentId);
+
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${disputeJobId}`);
+    await expect(
+      page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toBeVisible();
+    const escalate = page.getByRole("button", {
+      name: "Refer to the Operator",
+    });
+    await expect(escalate).toBeVisible();
+
+    await escalate.click();
+
+    // 提交后 302 回本页重读 loader：显示等待 Operator 裁决，两个按钮都
+    // 消失（验收区随状态一起消失）。
+    await expect(
+      page.getByText("Waiting for the Operator's decision"),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Confirm acceptance" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Refer to the Operator" }),
+    ).toHaveCount(0);
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});

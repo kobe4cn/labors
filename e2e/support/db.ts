@@ -14,8 +14,10 @@ import {
 } from "../../app/core/fakes";
 import { withInstantPayment } from "../../app/core/fakes/instant-payment";
 import { createMarketplace } from "../../app/core/marketplace";
+import { createDisputes } from "../../app/core/dispute";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
 import { PostgresRepository } from "../../app/db/postgres-repository";
+import { PostgresDisputeStore } from "../../app/db/postgres-dispute-store";
 
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) {
@@ -46,4 +48,18 @@ export function marketplace() {
       sms: new FakeSmsSender(),
     }),
   );
+}
+
+/**
+ * 组装走真实命令的 Disputes 门面（#824 的 Rework 支线夹具用）：依赖注入
+ * 与 marketplace() 同一套（repo、真实墙钟、同一个照片目录），store 用
+ * PostgresDisputeStore——与服务端 getServerDisputes 同一个表。
+ */
+export function disputes() {
+  return createDisputes({
+    clock: { now: () => new Date() },
+    repo,
+    store: new PostgresDisputeStore(pool),
+    photos: new DiskPhotoStore(process.env.PHOTO_DIR ?? ".data/photos"),
+  });
 }
