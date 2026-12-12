@@ -49,9 +49,10 @@ async function loadRoutes() {
 function getDetailLoaderArgs(
   jobId: string,
   headers: Record<string, string> = {},
+  url = `http://x/requester/jobs/${jobId}`,
 ): Route.LoaderArgs {
   return {
-    request: new Request(`http://x/requester/jobs/${jobId}`, { headers }),
+    request: new Request(url, { headers }),
     params: { jobId },
     context: {},
   } as Route.LoaderArgs;
@@ -133,7 +134,28 @@ async function seedEvidenceSubmitted(marketplace: Marketplace) {
   return { job, assignment };
 }
 
-/** action 的参数（POST 本路由；默认同站 Origin，写法同 worker 端）。 */
+/**
+ * requester-1 的单推进到有待批准 Variation（#601）：worker-1 抢单、签到
+ * （带定位）后提出追加 NZ$25 的 Variation。审批只在 Check-in 之后、
+ * 提交完工之前进行（Core 的 ensureVariationRespondable）。
+ */
+async function seedPendingVariation(marketplace: Marketplace) {
+  await seedWorkerRouteUsers(workerRouteState.repo!);
+  const job = await seedOpenJob(workerRouteState.repo!);
+  const grabbed = await marketplace.grab("worker-1", job.id);
+  const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [new Uint8Array([1])],
+    location: CHECK_IN_LOCATION,
+  });
+  const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
+    amount: 2500,
+    note: { text: "Stairs", lang: "en" },
+  });
+  return { job, assignment: proposed };
+}
+
+/** action 的参数（POST 本路由；默认同站 Origin，写法同 worker 端）。
+ * #401 起 intent 必填：验收显式带 intent=accept。 */
 function acceptActionArgs(
   jobId: string,
   headers: Record<string, string> = {},
@@ -142,6 +164,7 @@ function acceptActionArgs(
     request: new Request(`http://x/requester/jobs/${jobId}`, {
       method: "post",
       headers: { Origin: "http://x", ...headers },
+      body: new URLSearchParams({ intent: "accept" }),
     }),
     params: { jobId },
     context: {},
@@ -183,6 +206,42 @@ describe("/requester/jobs/:jobId loader：角色门禁", () => {
 
     const caught = await catchThrown(() =>
       requesterJobDetail.loader(getDetailLoaderArgs("job-1", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // #601：Operator 两种权限档位对本页都是 403（requireRole 在 loader 最前，
+  // 与权限无关），页面请求与 .data 请求走同一个 loader。
+  it("Operator 登录（普通运营）：403", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await workerRouteState.repo!.createUser({
+      id: "operator-2",
+      phone: "+64210000005",
+      role: "operator",
+      operatorPermission: "general",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "operator-2");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(getDetailLoaderArgs("job-1", { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+  ])(".data 请求：$label 登录同样 403", async ({ id }) => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), id);
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs("job-1", { Cookie: cookie }, "http://x/requester/jobs/job-1.data"),
+      ),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);

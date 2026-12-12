@@ -7,6 +7,8 @@
 //   Organization 名义，#389）/ reject（可选以 Organization 名义）/
 //   rateWorker（#590，给自己已可评 Assignment 的 Worker 打 1–5 分，可选
 //   以 Organization 名义）/
+//   approveVariation / rejectVariation（#401，批准 / 拒绝自己单上待批准
+//   的 Variation，可选以 Organization 名义）/
 //   raiseWarrantyClaim（可选以 Organization 名义）/
 //   confirmWarrantyRepair（可选以 Organization 名义）/
 //   registerOrganization / addOrganizationMember /
@@ -174,6 +176,24 @@ export interface Commands {
   reject(
     assignmentId: string,
     input: RejectInput,
+    opts?: OnBehalfOfOpts,
+  ): Promise<Assignment>;
+  /**
+   * Requester 批准自己单上待批准的 Variation（#401）：补付追加金额与
+   * 追加的 Service Fee（onBehalfOf 时以 Organization 名义，Assignment
+   * 存的 requesterId 是 orgId，ADR 0007）。状态不对 / 没有待批准项由
+   * Core 抛普通 Error（同 accept）。
+   */
+  approveVariation(
+    assignmentId: string,
+    opts?: OnBehalfOfOpts,
+  ): Promise<Assignment>;
+  /**
+   * Requester 拒绝自己单上待批准的 Variation（#401）：不扣款、不记账
+   * （onBehalfOf 语义同上）。
+   */
+  rejectVariation(
+    assignmentId: string,
     opts?: OnBehalfOfOpts,
   ): Promise<Assignment>;
   /** Worker 按一口价 Grab。 */
@@ -580,6 +600,20 @@ export function commandsFor(
         await requesterIdFor(opts),
         assignmentId,
         input,
+      );
+    },
+    async approveVariation(assignmentId, opts) {
+      denyIfNot("requester");
+      return marketplace.approveVariation(
+        await requesterIdFor(opts),
+        assignmentId,
+      );
+    },
+    async rejectVariation(assignmentId, opts) {
+      denyIfNot("requester");
+      return marketplace.rejectVariation(
+        await requesterIdFor(opts),
+        assignmentId,
       );
     },
     async grab(jobId) {

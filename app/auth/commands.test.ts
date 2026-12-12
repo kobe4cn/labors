@@ -250,6 +250,16 @@ const FORBIDDEN_CELLS: Array<{
       }),
   },
   {
+    command: "approveVariation",
+    roles: ["worker", "operator"],
+    call: (c) => c.approveVariation("assignment-1"),
+  },
+  {
+    command: "rejectVariation",
+    roles: ["worker", "operator"],
+    call: (c) => c.rejectVariation("assignment-1"),
+  },
+  {
     command: "rateRequester",
     roles: ["requester", "operator"],
     call: (c) => c.rateRequester("assignment-1", 4),
@@ -640,6 +650,75 @@ describe("命令门面的角色收口", () => {
     const stored = await marketplace.getAssignment(assignment.id);
     expect(stored?.variations).toEqual([]);
     expect(stored?.status).toBe("checkedIn");
+  });
+
+  it("approveVariation：Requester 自己能批准（提出 → 批准，扣款一笔、账本两笔）（#401）", async () => {
+    const { repo, marketplace, payments } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    const chargesBefore = payments.charges.length;
+
+    const approved = await requester.approveVariation(assignment.id);
+
+    // 批准不动 Assignment 状态（仍是 checkedIn，等 Worker 提交完工），
+    // 最后一条 Variation 变 approved。
+    expect(approved.status).toBe("checkedIn");
+    expect(approved.variations).toHaveLength(1);
+    expect(approved.variations[0]).toMatchObject({ status: "approved" });
+    // 扣款一笔：追加金额 5000 + 追加的 Service Fee 250（5%，不收固定
+    // 部分，#18 的决定）。
+    expect(payments.charges).toHaveLength(chargesBefore + 1);
+    expect(payments.charges.at(-1)).toEqual({
+      requesterId: "requester-1",
+      amount: 5250,
+    });
+    // 账本两笔：Variation 进 SECURED、Variation Service Fee 进 FEE。
+    const memos = (await repo.listLedgerEntries()).map((e) => e.memo);
+    expect(memos.filter((m) => m === "Variation")).toHaveLength(1);
+    expect(memos.filter((m) => m === "Variation Service Fee")).toHaveLength(1);
+  });
+
+  it("rejectVariation：Requester 自己能拒绝（提出 → 拒绝，不扣款、不记账）（#401）", async () => {
+    const { repo, marketplace, payments } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    const chargesBefore = payments.charges.length;
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+    const rejected = await requester.rejectVariation(assignment.id);
+
+    expect(rejected.status).toBe("checkedIn");
+    expect(rejected.variations).toHaveLength(1);
+    expect(rejected.variations[0]).toMatchObject({ status: "rejected" });
+    // 拒绝不动钱：不扣款、不记账（ADR 0004：Grab 之后 Service Fee 不退）。
+    expect(payments.charges).toHaveLength(chargesBefore);
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
   });
 
   it("rateRequester：Worker 在自己 accepted 的单上给 Requester 评分，落一行、状态不变（#587）", async () => {
