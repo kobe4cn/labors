@@ -1197,8 +1197,18 @@ test.describe.serial("主链路", () => {
 
       // 点最后一张卡片的 <Link>（整卡是链接）；导航栏 / TabBar 的项是
       // 普通 <a>，点了会整页刷新，复现不了本票要修的行为。
+      // 打标记证明走的是客户端导航：点击若落在 hydration 之前会整页加载，
+      // 新文档 scrollTop 天然是 0，去掉归零也会假通过（#988 验收补测）。
+      await page.evaluate(() => {
+        (window as { __spa160?: number }).__spa160 = 1;
+      });
       await page.locator('a[href^="/worker/jobs/"]').last().click();
       await expect(page).toHaveURL(/\/worker\/jobs\/[^/]+$/);
+      expect(
+        await page.evaluate(
+          () => (window as { __spa160?: number }).__spa160,
+        ),
+      ).toBe(1);
       // 等详情页渲染出来，再确认这一页内容区真的能滚（否则 scrollTop
       // 会被浏览器夹到 0，归零断言测不到东西）。
       await expect(
