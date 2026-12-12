@@ -19,7 +19,6 @@ const zhCN: Record<keyof typeof enWorkerCredentials, string> = {
   // 列表列名
   "worker.credentials.column.licenceNumber": "执照号",
   "worker.credentials.column.expiresOn": "到期日",
-  "worker.credentials.column.submittedAt": "提交时间",
   // 到期提醒（#14：只做站内提醒，30 天窗口）：{type} / {date} 由页面替换。
   "worker.credentials.reminderTitle": "即将到期",
   "worker.credentials.reminder": "你的{type}将于{date}到期，请及时提交新的申请。",

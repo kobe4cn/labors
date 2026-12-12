@@ -68,8 +68,10 @@ function credentialTypeName(
 ): string {
   const nonEmpty = (value: unknown): string | undefined =>
     typeof value === "string" && value !== "" ? value : undefined;
+  // names 只有 en 与 zh-CN：zh-CN、zh-TW 都取 zh-CN。
+  const preferred = lang === "en" ? names?.en : names?.["zh-CN"];
   return (
-    nonEmpty(names === undefined ? undefined : lang === "en" ? names.en : names["zh-CN"]) ??
+    nonEmpty(preferred) ??
     nonEmpty(names?.["zh-CN"]) ??
     nonEmpty(names?.en) ??
     typeId
