@@ -326,6 +326,56 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("Car", { exact: true })).toBeVisible();
   });
 
+  // #598：送货字段组只在 Category 选 Delivery 时渲染（条件渲染而非 CSS
+  // 隐藏——改选别的 Category 后请求体里不能带这组字段）。生产构建没有
+  // 支付网关，UI 发布 / 确认步骤走不到（下面的 test.fixme），这里看渲染
+  // 与双语；400 回填与确认步骤的断言由路由测试与浏览器验收覆盖。
+  test("发布页：选 Delivery 出现送货字段与地址小标题，改选 Plumbing 消失（#598）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+
+    const category = page.getByLabel("Category");
+    await category.selectOption("delivery");
+    await expect(page.getByText("Pick-up address")).toBeVisible();
+    await expect(page.getByText("Drop-off address")).toBeVisible();
+    for (const label of [
+      "Drop-off street address",
+      "Drop-off suburb",
+      "Drop-off city",
+      "Drop-off postcode",
+      "Pickup reference",
+      "Size",
+      "Weight (kg)",
+    ]) {
+      await expect(page.getByLabel(label, { exact: true })).toBeVisible();
+    }
+
+    // 改选 Plumbing：字段组与两个小标题都消失，取货地址四字段照常。
+    await category.selectOption("plumbing");
+    await expect(page.getByText("Pick-up address")).toHaveCount(0);
+    await expect(page.getByText("Drop-off address")).toHaveCount(0);
+    for (const name of [
+      "dropoffStreet",
+      "pickupReference",
+      "cargoSize",
+      "cargoWeightKg",
+    ]) {
+      await expect(page.locator(`input[name="${name}"]`)).toHaveCount(0);
+    }
+    await expect(page.getByLabel("Street address")).toBeVisible();
+
+    // zh-CN：小标题与送货字段是中文（下拉 label 也换了，改按 name 选）。
+    await switchLang(page, "zh-CN", "/requester/jobs/new");
+    await page.locator('select[name="categoryId"]').selectOption("delivery");
+    await expect(page.getByText("取货地址")).toBeVisible();
+    await expect(page.getByText("送达地址")).toBeVisible();
+    await expect(page.getByLabel("提货单号")).toBeVisible();
+    await expect(page.getByLabel("货物尺寸")).toBeVisible();
+
+    // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+    await switchLang(page, "en", "/requester/jobs/new");
+  });
+
   test.fixme("在发布页填表发布（发布需要在线支付网关，尚未开票）", async () => {});
 
   test("夹具发布 Job：列表页表格里 Job price 与 Service Fee 各一列", async () => {
