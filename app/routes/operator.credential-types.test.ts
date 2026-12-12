@@ -393,14 +393,17 @@ describe("/operator/credential-types action：门禁", () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
-    const response = (await route.action(
-      actionArgs(newForm(), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(newForm(), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
 
-    expect(response.status).toBe(403);
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
     expect(await state.repo!.getCredentialType("test-first-aid")).toBeUndefined();
   });
 
@@ -438,14 +441,17 @@ describe("/operator/credential-types action：门禁", () => {
     const { route, commitLogin } = await loadRoute();
     const cookie = await loginOperator(commitLogin, "general");
 
-    const response = (await route.action(
-      actionArgs(toggleForm("electrician", "deactivate"), {
-        Cookie: cookie,
-        Origin: "https://evil.example",
-      }),
-    )) as Response;
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(toggleForm("electrician", "deactivate"), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
 
-    expect(response.status).toBe(403);
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
     expect(
       (await state.repo!.getCredentialType("electrician"))!.active,
     ).toBe(true);

@@ -5,8 +5,9 @@
 // 存在）；Operator 只读（sendChatMessage 在命令层 denyIfNot，403）。
 // Assignment 已 accepted 后只读：loader 下发 canSend=false 不渲染发送
 // 表单，表单渲染期间状态被推进的竞态由 action 收口成 409。
-// 正文只显示原文（译文由 #28 负责）、只经 React 默认转义渲染（JSX 文本
-// 节点）；不做轮询定时器（多实例约束），刷新页面才看到新消息。
+// 正文按阅读者语言带译文（#806 的 TranslatedText；同语言、没配翻译服务、
+// 翻译失败都只显示原文）、只经 React 默认转义渲染（JSX 文本节点）；
+// 不做轮询定时器（多实例约束），刷新页面才看到新消息。
 // 入口链接（Worker 单详情、Requester Job 详情）不在本票范围。
 import {
   Form,
@@ -29,11 +30,13 @@ import { rejectCrossSitePost } from "../http.server";
 import { t, userNameKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { getServerContentTranslator } from "../translate/translator.server";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Textarea } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import { TranslatedText } from "../ui/translated-text";
 import {
   operatorNavItems,
   requesterNavItems,
@@ -67,9 +70,18 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // requesterId（Organization 名下的 Job 那是 orgId，Member 会看不到发送框）。
   const readOnly = assignment?.status === "accepted";
   const isParty = assignment !== undefined && user.role !== "operator";
-  // 下发前串行化：时间在服务端格式化（组件不格式化 Date）、正文按原文
-  // 下发（用户内容保存原文与原文语言，#5）、senderId 只以角色标签和
-  // mine 标记的形式出现（不下发对方 / 自己的用户 id）。
+  // 按阅读者语言逐条取译文：逐条串行（for…of + await，不用 Promise.all）——
+  // getOrCreate 在事务里占着连接调 Google，并发会把连接池占满（#806 的
+  // decided 评论）。同语言、没配 Key（只 warn 一次）、翻译失败都返回
+  // undefined，页面照常只显示原文。
+  const translateContent = getServerContentTranslator();
+  const translated: Array<string | undefined> = [];
+  for (const message of messages) {
+    translated.push(await translateContent(message.body, lang));
+  }
+  // 下发前串行化：时间在服务端格式化（组件不格式化 Date）、正文带按阅读者
+  // 语言取的译文（原文始终下发，用户内容保存原文与原文语言，#5）、senderId
+  // 只以角色标签和 mine 标记的形式出现（不下发对方 / 自己的用户 id）。
   return {
     lang,
     role: user.role,
@@ -78,9 +90,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     isFinance: user.operatorPermission === "finance",
     canSend: isParty && !readOnly,
     readOnly,
-    messages: messages.map((message) => ({
+    messages: messages.map((message, index) => ({
       id: message.id,
       text: message.body.text,
+      translated: translated[index],
       // 按 workerId 判：Organization 名下的 Job，Requester 侧的发送者是
       // Member 本人（senderId 不等于 orgId），不能按 requesterId 判。
       senderRole:
@@ -170,7 +183,9 @@ export default function AssignmentChatPage() {
         description={t(lang, "chat.description")}
       />
       {/* 消息列表：正文是 JSX 文本节点（React 默认转义），whitespace-pre-line
-          保留发送时的换行；自己的消息靠右、对方的靠左。 */}
+          （在 TranslatedText 里）保留发送时的换行；自己的消息靠右、对方
+          的靠左。气泡容器用 div：有译文时里面要放 <details>，p 装不下
+          （解析器会拆开 p 导致水合报错）。 */}
       {messages.length === 0 ? (
         <Card>
           <EmptyState
@@ -193,9 +208,13 @@ export default function AssignmentChatPage() {
                   </span>
                   <span className="tabular-nums">{message.sentAtText}</span>
                 </p>
-                <p className="max-w-[80%] rounded-control bg-muted px-3 py-2 text-sm whitespace-pre-line">
-                  {message.text}
-                </p>
+                <div className="max-w-[80%] rounded-control bg-muted px-3 py-2 text-sm">
+                  <TranslatedText
+                    lang={lang}
+                    original={message.text}
+                    translated={message.translated}
+                  />
+                </div>
               </li>
             ))}
           </ul>

@@ -1,5 +1,8 @@
-// Operator 应用外壳（MASTER.md 第 6 节，PC）：左侧 240px 侧栏可折叠到 64px 只显示图标，
+// Operator 应用外壳（MASTER.md 第 6 节）：左侧 240px 侧栏可折叠到 64px 只显示图标，
 // 顶栏显示当前 Operator 名字与权限标签。权限只是展示传入的文字，判断不在这层（红线）。
+// 窄屏（< 1024px，#813）：侧栏默认不占位，点顶栏 ☰ 以完整 w-60 浮层展开，点导航项
+// 或遮罩后收起；显隐全靠 max-lg: 前缀的 CSS 类，不在 JS 里读宽度（SSR 水合一致），
+// lg: 下桌面布局与原先完全一样。
 // 外壳不 import 字典，文案与 aria-label 由页面传入。
 import { useState } from "react";
 
@@ -34,29 +37,67 @@ export function OperatorShell({
   children: React.ReactNode;
 }) {
   const [isCollapsed, setIsCollapsed] = useState(collapsed);
+  const [mobileOpen, setMobileOpen] = useState(false);
+  // 浮层里的侧栏固定完整展开（w-60 带文字），不受桌面折叠影响；桌面折叠
+  // 中打开浮层时，文字只给 max-lg（lg:hidden），lg 下仍保持只剩图标。
+  const showText = !isCollapsed || mobileOpen;
+  const textMobileOnlyClass = isCollapsed && mobileOpen ? "lg:hidden" : "";
 
   return (
     <div className="flex h-full bg-background text-foreground">
+      {mobileOpen && (
+        // 遮罩与 drawer 的 backdrop 同色（bg-foreground/45，MASTER.md 第 7 节）；
+        // 纯装饰不加文案键，lg 下不渲染浮层自然也点不到它。
+        <div
+          aria-hidden="true"
+          onClick={() => setMobileOpen(false)}
+          className="fixed inset-0 z-30 bg-foreground/45 lg:hidden"
+        />
+      )}
       <aside
         className={[
           "flex flex-none flex-col border-r border-border bg-card py-4",
+          // 窄屏浮层：固定在左侧、完整 240px；默认 hidden 不占位。
+          // lg 下这些类都不生效，桌面布局不变。
+          "max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-60 max-lg:shadow-lg",
+          mobileOpen ? "" : "max-lg:hidden",
           isCollapsed ? "w-16" : "w-60",
-        ].join(" ")}
+        ]
+          .filter(Boolean)
+          .join(" ")}
       >
         <div
           className={[
             "flex items-center gap-2 pb-5",
-            isCollapsed ? "justify-center px-2" : "px-4",
+            isCollapsed
+              ? "justify-center px-2 max-lg:justify-start max-lg:px-4"
+              : "px-4",
           ].join(" ")}
         >
           <span className="flex h-7 w-7 flex-none items-center justify-center rounded-control bg-primary text-sm font-bold text-on-primary">
             {BRAND_INITIAL}
           </span>
-          {!isCollapsed && (
+          {showText && (
             <>
-              <span className="text-lg font-bold">Labors</span>
+              <span
+                className={[
+                  "text-lg font-bold",
+                  textMobileOnlyClass,
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              >
+                Labors
+              </span>
               {badgeLabel !== undefined && (
-                <span className="rounded-sm bg-muted px-1.5 py-0.5 text-xs font-semibold text-muted-foreground">
+                <span
+                  className={[
+                    "rounded-sm bg-muted px-1.5 py-0.5 text-xs font-semibold text-muted-foreground",
+                    textMobileOnlyClass,
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                >
                   {badgeLabel}
                 </span>
               )}
@@ -65,6 +106,9 @@ export function OperatorShell({
         </div>
         <nav
           aria-label={navLabel}
+          // 事件委托：NavItemControl 渲染普通 <a>（无 onClick prop），
+          // 挂在 nav 上让点任意导航项都收起窄屏浮层。
+          onClick={() => setMobileOpen(false)}
           className="flex flex-col gap-2 px-2"
         >
           {nav.map((item) => {
@@ -79,7 +123,9 @@ export function OperatorShell({
                 title={isCollapsed ? item.label : undefined}
                 className={[
                   "flex min-h-11 cursor-pointer items-center gap-2.5 rounded-control px-2.5 text-sm font-medium",
-                  isCollapsed ? "justify-center" : "",
+                  isCollapsed
+                    ? "justify-center max-lg:justify-start"
+                    : "",
                   active
                     ? "bg-info-soft font-semibold text-primary"
                     : "text-muted-foreground",
@@ -88,8 +134,17 @@ export function OperatorShell({
                   .join(" ")}
               >
                 <item.icon size={20} />
-                {!isCollapsed && (
-                  <span className="truncate">{item.label}</span>
+                {showText && (
+                  <span
+                    className={[
+                      "truncate",
+                      textMobileOnlyClass,
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
+                  >
+                    {item.label}
+                  </span>
                 )}
               </NavItemControl>
             );
@@ -98,12 +153,23 @@ export function OperatorShell({
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 flex-none items-center gap-3 border-b border-border bg-card px-4 md:px-6">
+          {/* 窄屏 ☰：切 mobileOpen 浮层；宽屏 ☰：保持 w-60 / w-16 切换。
+              各管一套 state，不需要在 JS 里判断宽度。 */}
+          <button
+            type="button"
+            onClick={() => setMobileOpen((value) => !value)}
+            aria-label={mobileOpen ? collapseLabel : expandLabel}
+            aria-expanded={mobileOpen}
+            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-control text-muted-foreground hover:bg-muted lg:hidden"
+          >
+            <Menu size={20} />
+          </button>
           <button
             type="button"
             onClick={() => setIsCollapsed((value) => !value)}
             aria-label={isCollapsed ? expandLabel : collapseLabel}
             aria-expanded={!isCollapsed}
-            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-control text-muted-foreground hover:bg-muted"
+            className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-control text-muted-foreground hover:bg-muted max-lg:hidden"
           >
             <Menu size={20} />
           </button>
