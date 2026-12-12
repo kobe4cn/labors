@@ -97,9 +97,11 @@ describe("OperatorShell", () => {
 
   it("collapsed 时侧栏是 w-16、只剩图标，文字转为 aria-label 与 title，折叠按钮变为展开", () => {
     const html = renderShell(true);
+    const aside = html.match(/<aside[^>]*>/)![0];
 
-    expect(html).toContain("w-16");
-    expect(html).not.toContain("w-60");
+    expect(aside).toContain("w-16");
+    // 桌面宽度 64px：不带 max-lg: 前缀的 w-60 不出现（浮层的 max-lg:w-60 不算）。
+    expect(aside).not.toMatch(/(^|\s)w-60(?=\s|")/);
     expect(html).toContain('aria-label="Payouts &amp; reconciliation"');
     expect(html).toContain('title="Payouts &amp; reconciliation"');
     expect(html).toContain('aria-label="Expand sidebar"');
@@ -109,5 +111,35 @@ describe("OperatorShell", () => {
     expect(renderShell()).toContain(
       'aria-label="Operator main navigation"',
     );
+  });
+
+  it("窄屏侧栏默认收起：aside 带 max-lg:hidden，窄屏 ☰ aria-expanded=false，遮罩不渲染（#813）", () => {
+    const html = renderShell();
+    const aside = html.match(/<aside[^>]*>/)![0];
+
+    // SSR 初值：窄屏（< 1024px）下不占位（max-lg:hidden），浮层定位类
+    // 常驻；lg 下这些类不生效，桌面布局不变。
+    expect(aside).toContain("max-lg:hidden");
+    expect(aside).toContain("max-lg:fixed");
+    // 窄屏 ☰（" lg:hidden"，max-lg:hidden 不含空格开头）：切 mobileOpen，
+    // 初值收起；宽屏 ☰（max-lg:hidden）保持原有折叠切换。
+    const buttons = html.match(/<button[^>]*>/g) ?? [];
+    const mobileToggle = buttons.find((tag) => tag.includes(" lg:hidden"));
+    expect(mobileToggle).toBeDefined();
+    expect(mobileToggle!).toContain('aria-expanded="false"');
+    const desktopToggle = buttons.find((tag) =>
+      tag.includes("max-lg:hidden"),
+    );
+    expect(desktopToggle).toBeDefined();
+    expect(desktopToggle!).toContain('aria-expanded="true"');
+    // 遮罩只在 mobileOpen 时渲染（bg-foreground/45 同 drawer 的 backdrop）。
+    expect(html).not.toContain("bg-foreground/45");
+  });
+
+  it("collapsed 时窄屏浮层仍是完整 w-60：aside 同 时带 w-16 与 max-lg:w-60（#813）", () => {
+    const aside = renderShell(true).match(/<aside[^>]*>/)![0];
+
+    expect(aside).toContain("w-16");
+    expect(aside).toContain("max-lg:w-60");
   });
 });

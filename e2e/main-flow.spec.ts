@@ -920,6 +920,20 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No messages yet")).toHaveCount(0);
     // 发送成功后输入框清空，避免重复发送。
     await expect(page.getByPlaceholder("Type a message")).toHaveValue("");
+
+    // 内容翻译（#806，票面 Browser check 1-2）：Worker 切到简体中文再发一条
+    // 中文消息（原文语言取发送者界面语言 zh-CN），下一个用例由英文界面的
+    // Requester 打开，验证没配 Key 时只显示中文原文。
+    await switchLang(page, "zh-CN", `/assignments/${assignmentId}/chat`);
+    await page.getByPlaceholder("输入消息").fill("你好，明天见");
+    await page.getByRole("button", { name: "发送" }).click();
+    await expect(
+      page.locator("li").filter({ hasText: "你好，明天见" }),
+    ).toHaveCount(1);
+    await expect(page.getByPlaceholder("输入消息")).toHaveValue("");
+    // 切回英文，不把语言偏好漏给后面的用例。
+    await switchLang(page, "en", `/assignments/${assignmentId}/chat`);
+    await expect(page.getByPlaceholder("Type a message")).toBeVisible();
   });
 
   test("requester-1 打开同一聊天页：看到 worker 的消息并回复（#105）", async () => {
@@ -928,6 +942,12 @@ test.describe.serial("主链路", () => {
 
     // Requester 外壳下同一份列表：worker 刚发的消息在，靠角色标签区分。
     await expect(page.getByText("Hello from worker")).toBeVisible();
+    // 内容翻译（#806）：worker 用中文（zh-CN）发的消息，英文界面的
+    // Requester 打开时语言不同、会走翻译；E2E 没配 GOOGLE_TRANSLATE_API_KEY，
+    // 正文只显示中文原文——不出现「机器翻译」标记和「查看原文」入口。
+    await expect(page.getByText("你好，明天见")).toBeVisible();
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await expect(page.getByText("Show original")).toHaveCount(0);
 
     const body = page.getByPlaceholder("Type a message");
     await body.fill("Hi from requester");
@@ -1321,6 +1341,56 @@ test.describe.serial("主链路", () => {
         await repo.saveTierRules(initialRules.map((rule) => ({ ...rule })));
       } catch (error) {
         console.error(`恢复 tier_rules 失败：${String(error)}`);
+      }
+    }
+  });
+
+  // #813（票面 Browser check）：Operator 外壳窄屏（< 1024px）侧栏默认
+  // 收起，点顶栏 ☰ 以完整 240px 浮层展开，点遮罩或导航项后收起。
+  // operator-2 在上面 Tier 用例里已登录（发码 60 秒限频，整场只登录一次），
+  // 这里直接复用会话；不改任何配置，只切视口并在收场恢复原值。
+  test("Operator 窄屏：侧栏默认隐藏，点 ☰ 展开浮层，点导航项或遮罩后收起（#813）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.goto("/operator/tiers");
+      const nav = page.getByRole("navigation", {
+        name: "Operator main navigation",
+      });
+      // 默认收起：侧栏不占位（max-lg:hidden）。
+      await expect(nav).toBeHidden();
+
+      // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
+      // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
+      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      await expect(nav).toBeVisible();
+      const box = await nav.boundingBox();
+      expect(box).not.toBeNull();
+      // 完整 240px（boundingBox 在 390px 视口下有 ±1px 的亚像素舍入，
+      // 不用 toBeCloseTo(240, 0)；断言重点是没缩成 64px 图标条）。
+      expect(box!.width).toBeGreaterThan(230);
+      await expect(nav.getByRole("link", { name: "Settings" })).toBeVisible();
+      const mask = page.locator("div.fixed.inset-0");
+      await expect(mask).toBeVisible();
+
+      // 点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层盖住，
+      // hit-target 检查过不去，点右侧未被盖住的区域（x=320）。
+      await mask.click({ position: { x: 320, y: 400 } });
+      await expect(nav).toBeHidden();
+
+      // 再展开，点导航项（Settings → /operator/categories）：跳到对应
+      // 页面，浮层收起（整页导航后 mobileOpen 回到初值）。
+      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      await expect(nav).toBeVisible();
+      await nav.getByRole("link", { name: "Settings" }).click();
+      await expect(page).toHaveURL(/\/operator\/categories$/);
+      await expect(nav).toBeHidden();
+    } finally {
+      // playwright.config.ts 只配了 Desktop Chrome：用完改回原视口，
+      // 免得影响后面的用例。
+      if (original) {
+        await page.setViewportSize(original);
       }
     }
   });
