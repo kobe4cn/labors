@@ -2851,6 +2851,20 @@ describePg("PostgresNotifier（#538）", () => {
     expect(await b.unreadCount("u1")).toBe(0);
   });
 
+  it("jobPaymentFailed 事件写进 PG 并按 kind 读回（#692，#518 验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", { kind: "jobPaymentFailed", jobId: "job-1" });
+
+    const written = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(written).toEqual({
+      id: expect.any(String),
+      userId: "u1",
+      event: { kind: "jobPaymentFailed", jobId: "job-1" },
+      createdAt: NOTIFY_NOW,
+      readAt: null,
+    });
+  });
+
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
     const notifier = new PostgresNotifier(pool);
     await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });

@@ -23,7 +23,7 @@ import type {
 } from "../ports";
 import { callOutFeeFor } from "../variation";
 import type { MarketplaceContext } from "./context";
-import { preconditionOf } from "./shared";
+import { preconditionOf, recipientsFor } from "./shared";
 
 /** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
@@ -369,10 +369,29 @@ export interface JobCommands {
     jobId: string,
     newPrice: Cents,
   ): Promise<Job>;
+  /**
+   * 支付成功结算（#692，#517 / #523 的决定 Q1=A：先落库、webhook 推进）：
+   * 只对 pendingPayment 的 Job 生效——按付款记录（getJobPayment）的
+   * price / fee 记 Secured Amount 与 Service Fee 两笔分录，同一事务里
+   * 把 Job 转 open。金额只取付款记录，不用网关或 webhook 回传的值。
+   * Job 已结算过（open、paymentFailed）或不存在时什么都不做（幂等，
+   * webhook 重放不重复记账）。pendingPayment 却没有付款记录属于数据
+   * 异常：记一条日志（只写 jobId）后抛错拒绝结算，Job 不变。
+   */
+  confirmJobPayment(jobId: string): Promise<void>;
+  /**
+   * 支付失败结算（#692）：把 pendingPayment 的 Job 转 paymentFailed、
+   * 不记账（#517：Job 不发布，资金没动）。只有这次真的转移了状态才
+   * 通知 Requester 一方（个人发本人，Organization 的 Job 发经办
+   * Member，见 recipientsFor）：重复调用不重复通知。通知写入失败只记
+   * 日志、不抛错（#536 同款口径）。幂等：对已结算或不存在的 Job 是
+   * no-op。
+   */
+  failJobPayment(jobId: string): Promise<void>;
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
-  const { clock, repo, payments } = ctx;
+  const { clock, repo, payments, notifier } = ctx;
 
   return {
     async publishJob(input) {
@@ -748,6 +767,70 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         throw new Error(`job ${jobId} is no longer open`);
       }
       return changed;
+    },
+
+    async confirmJobPayment(jobId) {
+      const job = await repo.getJob(jobId);
+      // 已结算过（open、paymentFailed）或不存在的 Job：什么都不做，
+      // webhook 重放不会重复记账。
+      if (job?.status !== "pendingPayment") {
+        return;
+      }
+      // 必须先拦「pendingPayment 却没有付款记录」的数据异常再结算：
+      // settleJobPayment 本身不查付款记录（没记录也会转状态并返回
+      // true），直接调会把没付过钱的 Job 放进 open。
+      const payment = await repo.getJobPayment(jobId);
+      if (payment === undefined) {
+        // 日志只写 jobId：不写请求方、金额等数据
+        console.error(`job ${jobId} awaiting payment has no payment record`);
+        throw new Error(`job ${jobId} awaiting payment has no payment record`);
+      }
+      // 金额只取付款记录（落库时定下的 price / fee），不用网关或
+      // webhook 回传的金额；状态转移与记账在 settleJobPayment 的同一
+      // 事务里，记账抛错时一起回滚。
+      const at = clock.now();
+      await repo.settleJobPayment(jobId, "succeeded", [
+        {
+          at,
+          from: `REQUESTER:${job.requesterId}`,
+          to: `SECURED:${jobId}`,
+          amount: payment.price,
+          jobId,
+          memo: "Secured Amount",
+        },
+        {
+          at,
+          from: `REQUESTER:${job.requesterId}`,
+          to: "FEE",
+          amount: payment.fee,
+          jobId,
+          memo: "Service Fee",
+        },
+      ]);
+    },
+
+    async failJobPayment(jobId) {
+      // 是否通知只看 settleJobPayment 的返回值（本次是否真的转移了
+      // 状态），不看事前读到的状态：并发与重复调用都不会重复通知。
+      const moved = await repo.settleJobPayment(jobId, "failed", []);
+      if (!moved) {
+        return;
+      }
+      const job = await repo.getJob(jobId);
+      if (job === undefined) {
+        return;
+      }
+      // 通知在结算落地之后发：每个收件人单独兜住，一个失败不挡其他
+      // 收件人、也不拖垮结算结果（#536，口径同 evidenceSubmitted）。
+      // 日志只写 jobId 与错误名，不写个人数据。
+      for (const userId of await recipientsFor(ctx, job.requesterId, jobId)) {
+        try {
+          await notifier.publish(userId, { kind: "jobPaymentFailed", jobId });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(`notification jobPaymentFailed ${jobId}: ${errorName}`);
+        }
+      }
     },
   };
 }
