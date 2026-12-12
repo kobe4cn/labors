@@ -7,6 +7,7 @@ import {
   nextAfterRejection,
   validateRejection,
 } from "../acceptance";
+import { callOutSettlementEntries } from "../call-out-settlement";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents } from "../money";
@@ -456,30 +457,13 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         await repo.listLedgerEntries(),
       );
       const callOut = Math.min(callOutFeeFor(job, current), securedNet);
-      const refund = securedNet - callOut;
-      // 0 元的账目不写（#18 的决定，同拒绝）：Call-out Fee 前提不满足
-      // 时只有 Refund；价格 ≤ Call-out Fee 时只有 Call-out Fee。
-      const entries: NewLedgerEntry[] = [];
-      if (callOut > 0) {
-        entries.push({
-          at: now,
-          from: `SECURED:${job.id}`,
-          to: `PAYABLE:${workerId}`,
-          amount: assertCents(callOut),
-          jobId: job.id,
-          memo: "Call-out Fee",
-        });
-      }
-      if (refund > 0) {
-        entries.push({
-          at: now,
-          from: `SECURED:${job.id}`,
-          to: `REQUESTER:${current.requesterId}`,
-          amount: assertCents(refund),
-          jobId: job.id,
-          memo: "Refund",
-        });
-      }
+      const entries = callOutSettlementEntries(
+        job,
+        current,
+        securedNet,
+        now,
+        callOut,
+      );
       // 超时还没被推进的 pending 在同一次转移里先改成 rejected
       //（decided）：条件更新按读到的快照（preconditionOf 带
       // variationPending），与并发的批准 / 拒绝 / 提交完工互斥。

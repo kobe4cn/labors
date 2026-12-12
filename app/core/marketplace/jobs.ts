@@ -1,5 +1,6 @@
 // Job 发布、查询、Grab 前改价与取消的命令（#466 从 marketplace.ts 拆出）。
 
+import { callOutSettlementEntries } from "../call-out-settlement";
 import { serviceFeeFor, snapshotOf } from "../category";
 import { normalizeDeliveryFields, type DeliveryFields } from "../delivery-job";
 import {
@@ -20,7 +21,9 @@ import type {
   TimeWindow,
   WorkerProfile,
 } from "../ports";
+import { callOutFeeFor } from "../variation";
 import type { MarketplaceContext } from "./context";
+import { preconditionOf } from "./shared";
 
 /** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。 */
 export type PublishJobRejectedCode =
@@ -338,12 +341,19 @@ export interface JobCommands {
   /** Worker 看到的公开 Grab 列表：所有仍为 open 的 Job，不按时间过滤。 */
   listOpenJobs(): Promise<Job[]>;
   /**
-   * 该 Job 的 Requester 在 Grab 前取消（#389）：Job 变为 cancelled，
-   * 已托管的 Job 价格与 Service Fee 按账本净额整单退给 Requester
-   * （ADR 0004 边界 1 的补充：Grab 前未成交不属于 Worker 履约情况）。
+   * 该 Job 的 Requester 取消（#389 Grab 前、#19 Grab 后）：Job 变为
+   * cancelled。Grab 前（#389）已托管的 Job 价格与 Service Fee 按账本
+   * 净额整单退给 Requester（ADR 0004 边界 1 的补充：Grab 前未成交
+   * 不属于 Worker 履约情况）。Grab 后（#19）：Assignment 转
+   * withdrawn、不写 abandonedAt（区别于 #629 的放弃回 open）；
+   * Check-in 前 Job 价格全额退、Check-in 后先按 callOutFeeFor 付
+   * Call-out Fee 给 Worker（#18 / #402 的规则，封顶托管净额），余额
+   * 退 Requester；Service Fee 一律不退（ADR 0004：以 Grab 为界）。
+   * 金额都按账本净额算（批准过 Variation 后会大于 job.price）。
    * 退款在支付网关接入（#24）前只记账、不调网关（#11 人的决定）。
-   * 已 Grab / 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有
-   * 一方成功。Grab 后的取消不在 Core（#19）。
+   * 已取消 / 不存在 / 别人的 Job、已提交凭证（evidenceSubmitted）及
+   * 之后的 Assignment 状态抛错；与 Grab、完工提交等并发时只有一方
+   * 成功。
    */
   cancelJob(requesterId: string, jobId: string): Promise<Job>;
   /**
@@ -526,7 +536,67 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (job === undefined) {
         throw new Error(`job ${jobId} not found`);
       }
-      if (job.requesterId !== requesterId || job.status !== "open") {
+      if (job.requesterId !== requesterId) {
+        throw new Error(
+          `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
+        );
+      }
+      if (job.status === "grabbed") {
+        // Grab 后取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
+        //（区别于 #629 的放弃回 open），Job 转 cancelled。getAssignmentForJob
+        // 是 AssignmentCommands 的方法、这里调不到，而且它的 find 可能命中
+        // 已放弃的那条，所以自己从 listAssignments 里过滤。
+        const active = (await repo.listAssignments()).find(
+          (candidate) =>
+            candidate.jobId === job.id && candidate.abandonedAt === undefined,
+        );
+        if (
+          active === undefined ||
+          (active.status !== "grabbed" && active.status !== "checkedIn")
+        ) {
+          throw new Error(
+            `job ${jobId} cannot be cancelled by requester ${requesterId}: assignment in status ${
+              active === undefined ? "missing" : active.status
+            }`,
+          );
+        }
+        // 金额从账本净额算（netForJob），不按 job.price、也不做
+        // assertSecuredMatchesPrice：批准过 Variation 后托管净额会大于
+        // job.price，Call-out Fee 与余额都按净额拆（同 #402）。别用
+        // refundEntriesForJob——它会退 FEE，Grab 后 Service Fee 一律
+        // 不退（ADR 0004）。
+        const { securedNet } = netForJob(
+          job.id,
+          await repo.listLedgerEntries(),
+        );
+        const callOutFee =
+          active.status === "checkedIn"
+            ? Math.min(callOutFeeFor(job, active), securedNet)
+            : 0;
+        const entries = callOutSettlementEntries(
+          job,
+          active,
+          securedNet,
+          clock.now(),
+          callOutFee,
+        );
+        // Assignment 条件更新（preconditionOf 带 variationPending）+
+        // Job 离开 grabbed + 记账在同一个事务（#629 的方法）：与完工
+        // 提交、Variation 批准 / 拒绝并发时只有一方成功。
+        const next = await repo.transitionAssignmentAndJobWithEntries(
+          { ...active, status: "withdrawn" },
+          preconditionOf(active.status, active),
+          "cancelled",
+          entries,
+        );
+        if (next === undefined) {
+          throw new Error(
+            `job ${jobId} cannot be cancelled by requester ${requesterId}: concurrent state change`,
+          );
+        }
+        return { ...job, status: "cancelled" };
+      }
+      if (job.status !== "open") {
         throw new Error(
           `job ${jobId} in status ${job.status} cannot be cancelled by requester ${requesterId}`,
         );

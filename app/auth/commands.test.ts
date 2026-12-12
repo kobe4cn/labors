@@ -3020,6 +3020,37 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   });
 
+  it("以 Organization 名义取消已被 Grab 的 Job（#632）：Member B 带 onBehalfOf 能取消，Job 转 cancelled、Assignment 转 withdrawn、Job 价格退给 Organization；个人身份被拒", async () => {
+    const { repo, marketplace, b, org } = await orgWithMemberB();
+    const job = await b.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await marketplace.grab("worker-1", job.id);
+
+    // B 不带 onBehalfOf：个人身份不是这张 Job 的 Requester（orgId），
+    // Core 拒绝（抛普通 Error，同批准 / 拒绝 Variation）
+    await expect(b.cancelJob(job.id)).rejects.toThrow();
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+
+    const cancelled = await b.cancelJob(job.id, { onBehalfOf: org.id });
+
+    expect(cancelled).toEqual({ ...job, status: "cancelled" });
+    expect((await repo.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    // Grab 后 Check-in 前取消：只有一笔 Refund，退给 Organization
+    //（Job 的 requesterId 就是 orgId），Service Fee 不退
+    const refunds = (await repo.listLedgerEntries()).filter((e) =>
+      e.memo.startsWith("Refund"),
+    );
+    expect(refunds).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: `REQUESTER:${org.id}`,
+        amount: 10_000,
+        jobId: job.id,
+      }),
+    ]);
+  });
+
   it("以 Organization 名义批准 / 拒绝 Variation（#601）：Member B 能批准、能拒绝；个人身份被拒；被移除的 Member、非 Member 带 onBehalfOf → 403，不扣款、不记账", async () => {
     const { repo, marketplace, payments, a, b, userB, org } =
       await orgWithMemberB();

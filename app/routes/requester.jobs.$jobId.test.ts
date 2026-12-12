@@ -1319,20 +1319,29 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
   });
 
-  it("已被 Grab：伪造 POST 返回 409，Assignment 状态不动、不记账", async () => {
+  it("已被 Grab：伪造 POST 照常取消（#632）——302 跳回详情，Job 转 cancelled、Assignment 转 withdrawn，只退 Job 价格（Service Fee 不退）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     const ledgerBefore = (await jobLedger(job.id)).length;
 
-    const result = (await requesterJobDetail.action(
+    const result = await requesterJobDetail.action(
       formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
-    )) as { data: { conflict: boolean }; init: ResponseInit };
+    );
 
-    expect(result.init.status).toBe(409);
-    expect(await assignmentStatus(grabbed.id)).toBe("grabbed");
-    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
+    expect(await assignmentStatus(grabbed.id)).toBe("withdrawn");
+    // 只追加一笔 Refund（Job 价格 12_000），Service Fee 不退
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore + 1);
+    expect((await jobLedger(job.id)).at(-1)).toEqual({
+      memo: "Refund",
+      amount: 12_000,
+    });
   });
 });
 
