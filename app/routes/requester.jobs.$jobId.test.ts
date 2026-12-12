@@ -1452,7 +1452,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     expect(data.refund).toEqual({ jobPriceCents: 11000, serviceFeeCents: 580 });
   });
 
-  it("Grab 后取消：loader 状态显示 cancelled、refund 为 null（#782，正确的退款显示由后续子票做）", async () => {
+  it("Grab 后取消：loader 状态显示 cancelled、refund 为 null、postGrabCancel 按账本下发（#782、#893）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     await marketplace.grab("worker-1", job.id);
@@ -1464,12 +1464,72 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; refund: unknown };
+    )) as {
+      status: string;
+      refund: unknown;
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+        serviceFeeCents: number;
+      } | null;
+    };
 
     expect(data.status).toBe("cancelled");
     // 不能按 job.price 显示整笔退回：Grab 后 Service Fee 不退（ADR 0004），
-    // 按 Grab 前算法算出来的金额是错的，暂不显示。
+    // 按 Grab 前算法算出来的金额是错的，退款区不下发（#782）。
     expect(data.refund).toBeNull();
+    // 取消金额卡（#893）：金额全部取自账本——没 Check-in 就取消时
+    // Call-out Fee 为 0（账本不写这笔分录），退回整笔托管净额 12000，
+    // Service Fee 取账本 FEE 净额 630（发布时收的）。
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 12000,
+      callOutFeeCents: 0,
+      serviceFeeCents: 630,
+    });
+  });
+
+  it("Check-in 在窗口内带定位后取消：postGrabCancel 的 Call-out Fee 大于 0，退回加 Call-out Fee 等于托管净额（#893）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 把时钟推进到时间窗内（2027-01-11T20:30Z）再带定位签到：签到时间
+    // 落在 [start, end] 且带定位才拿得到 Call-out Fee（callOutFeeFor），
+    // 写法照 worker.assignments.$assignmentId.test.ts 的
+    // seedSecuredCheckedInAssignment({ checkInInWindowWithLocation })。
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 25,
+        capturedAt: workerRouteState.clock!.now(),
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+        serviceFeeCents: number;
+      } | null;
+    };
+
+    // general-repair 的 Call-out Fee 4000（上限 job.price 12000），
+    // 余额 8000 退回：退回 + Call-out Fee = 托管净额，Service Fee 630 不退。
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 8000,
+      callOutFeeCents: 4000,
+      serviceFeeCents: 630,
+    });
+    expect(data.postGrabCancel!.callOutFeeCents).toBeGreaterThan(0);
   });
 
   it("Abandonment 回 open 后再取消：按 Grab 前处理，refund 照常下发（已放弃的 Assignment 不算，#782）", async () => {
@@ -1500,11 +1560,14 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     )) as {
       status: string;
       refund: { jobPriceCents: number; serviceFeeCents: number } | null;
+      postGrabCancel: unknown;
     };
 
     expect(data.status).toBe("cancelled");
     expect(data.refund).not.toBeNull();
     expect(data.refund?.jobPriceCents).toBe(12000);
+    // 已放弃的 Assignment 不算「Grab 后取消」：没有取消金额卡（#893）。
+    expect(data.postGrabCancel).toBeNull();
   });
 });
 
