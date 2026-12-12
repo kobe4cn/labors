@@ -625,3 +625,110 @@ describe("Job 过期规则的服务端组装（#393）", () => {
     expect((await first.getJob(job.id))?.status).toBe("expired");
   });
 });
+
+describe("新 Job 推送规则的服务端组装（#826）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // 匹配的 Worker：资料照 new-job-push-rule.test.ts 的 baseProfile
+  // （Mount Eden → Ōtāhuhu 约 10.5 km、半径 15），Category 换成本票发布
+  // 用的 general-repair；Job 不要求设备，equipment 留空。
+  async function createMatchingWorker() {
+    const worker = await state.repo!.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.saveWorkerProfile({
+      userId: worker.id,
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: [],
+    });
+    return worker;
+  }
+
+  // #393 的 publishOpenJob 不带地址，不会匹配任何 Worker：这里发布带
+  // 地址的 Job。start 离发布 25 小时：推进时刻早于 start（过期规则不
+  // 动它），也早于 start-24h（过期前 24 小时的加价提醒不触发），站内
+  // 通知里只会有新 Job 推送。
+  async function publishOpenJobWithAddress(marketplace: Marketplace) {
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    return marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-11T09:00:00.000Z"),
+        end: new Date("2026-12-11T12:00:00.000Z"),
+      },
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+  }
+
+  it("生产的 dueRules 注入了 newJobPushRule：publishJob 不同步推，advanceToNow 后匹配的 Worker 收到 newJobAvailable；与 createMarketplace 共用同一个 SmsNotifier", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    // 规则与 createMarketplace 的 notifier: 共用同一个 SmsNotifier：
+    // 加上推送规则后整个组装仍只构造一次。
+    expect(state.smsNotifierDeps).toHaveLength(1);
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    const worker = await createMatchingWorker();
+    const job = await publishOpenJobWithAddress(marketplace);
+    expect(job.status).toBe("open");
+
+    // 推送不在发布请求里同步执行（#649 的决定）：此时还没有任何通知。
+    expect(notifier.items).toEqual([]);
+
+    vi.setSystemTime(new Date("2026-12-10T08:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: worker.id, event: { kind: "newJobAvailable", jobId: job.id } },
+    ]);
+  });
+
+  it("推送规则排在 Job 过期规则之后：同一轮里 Time Window 已开始的 open Job 先 expired，不推给匹配的 Worker（#943 验收补测）", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const notifier = state.notifiers[0];
+    if (notifier === undefined) {
+      throw new Error("组装后应已创建 Notifier 单例");
+    }
+
+    const worker = await createMatchingWorker();
+    const job = await publishOpenJobWithAddress(marketplace);
+
+    // 第一次推进就已过了 start：过期规则先把 Job 标成 expired，
+    // 推送规则只认 open，这一轮不能把它推出去。
+    vi.setSystemTime(new Date("2026-12-11T09:30:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(notifier.items.filter((n) => n.userId === worker.id)).toEqual([]);
+  });
+});

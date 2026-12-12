@@ -17,9 +17,8 @@ import { isInQuietHours } from "./quiet-hours";
 import { isJobVisibleToWorker } from "./worker-visibility";
 
 /**
- * Worker 没设每日上限时的平台默认：暂时不设限（#650 只有 Worker
- * 偏好，还没有平台级配置）。#826 接入生产调度时换成配置值，命名
- * 已对齐，后合并的一方直接复用。
+ * Worker 没设每日上限时的平台默认：不设限（#650 只有 Worker 偏好，
+ * 还没有平台级配置）。
  */
 export const NEW_JOB_PUSH_DAILY_LIMIT = Number.POSITIVE_INFINITY;
 
