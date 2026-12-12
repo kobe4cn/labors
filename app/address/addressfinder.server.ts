@@ -1,0 +1,156 @@
+import type {
+  AddressDetails,
+  AddressLookup,
+  AddressSuggestion,
+} from "../core/ports";
+
+/**
+ * AddressFinder NZ 的 Address API 生产适配器（#828，ADR 0011）。
+ *
+ * - 认证只有查询参数一种方式（key / secret 跟着 URL 走），因此任何
+ *   报错都不能带 URL：适配器不抛错，上游超时（AbortError /
+ *   TimeoutError）、网络错误、非 2xx、返回 JSON 结构不对一律
+ *   { ok: false }，发布页退回手动输入（#441 人的决定）。
+ * - Key / Secret 放在工厂函数的闭包里：实例没有对应属性，
+ *   util.inspect、JSON.stringify 和测试断言的 diff 都打印不出值。
+ * - 地址是隐私数据（PROJECT.md 红线）：不打日志，query 和返回内容
+ *   都不输出。
+ * - 构造时不读 env，密钥由调用方传入（接线在 address-lookup.server.ts，
+ *   先例：app/payments/stripe-gateway.server.ts 的 createStripeGateway）。
+ * - 不在进程内缓存候选、不限流：Web 服务多实例部署，跨请求状态
+ *   不能放在进程里。
+ */
+
+const AUTOCOMPLETE_URL =
+  "https://api.addressfinder.nz/api/nz/address/autocomplete";
+const METADATA_URL =
+  "https://api.addressfinder.nz/api/nz/address/metadata";
+
+const DEFAULT_TIMEOUT_MS = 3000;
+
+export interface AddressFinderOptions {
+  key: string;
+  secret: string;
+  /** 注入的 fetch（测试用），默认全局 fetch。只用到「URL 字符串 + init」。 */
+  fetch?: (input: string, init: RequestInit) => Promise<Response>;
+  /** 请求超时，默认 3000：联想是打字时的辅助，慢了不如没有。 */
+  timeoutMs?: number;
+}
+
+export function createAddressFinderLookup(
+  options: AddressFinderOptions,
+): AddressLookup {
+  const key = options.key;
+  const secret = options.secret;
+  // 包一层箭头函数：全局 fetch 解绑了 this 再调用，某些运行时会拒绝。
+  const fetchImpl =
+    options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  // 请求上游并解析 JSON：失败（含上游错误体）不读、不带出，统一 undefined。
+  async function callUpstream(
+    endpoint: string,
+    params: Record<string, string>,
+  ): Promise<unknown> {
+    const search = new URLSearchParams({
+      ...params,
+      format: "json",
+      key,
+      secret,
+    });
+    try {
+      const response = await fetchImpl(`${endpoint}?${search}`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        // 错误体可能回显请求内容（含查询参数里的凭据），不读它。
+        await response.body?.cancel();
+        return undefined;
+      }
+      return await response.json();
+    } catch {
+      // 超时（AbortError / TimeoutError）和网络错误的 message 可能带
+      // 整个 URL（Key / Secret 在查询参数里），原错误不带出。
+      return undefined;
+    }
+  }
+
+  return {
+    async suggest(query: string) {
+      if (query.trim().length === 0) {
+        // 空白查询不打上游：不为空输入花配额，也不把垃圾发出去。
+        return { ok: true as const, suggestions: [] };
+      }
+      const suggestions = completionsOf(
+        await callUpstream(AUTOCOMPLETE_URL, { q: query }),
+      );
+      return suggestions === undefined
+        ? { ok: false as const }
+        : { ok: true as const, suggestions };
+    },
+
+    async details(id: string) {
+      const pxid = id.trim();
+      if (pxid.length === 0) {
+        return { ok: false as const };
+      }
+      const address = addressDetailsOf(
+        await callUpstream(METADATA_URL, { pxid }),
+      );
+      return address === undefined
+        ? { ok: false as const }
+        : { ok: true as const, address };
+    },
+  };
+}
+
+/**
+ * 从 autocomplete 响应体取候选：[{ a, pxid }] → [{ id, label }]。
+ * 形状不对（含任一条目缺字段或字段类型不对）整体放弃，返回 undefined。
+ */
+function completionsOf(body: unknown): AddressSuggestion[] | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const completions = (body as { completions?: unknown }).completions;
+  if (!Array.isArray(completions)) return undefined;
+  const suggestions: AddressSuggestion[] = [];
+  for (const completion of completions) {
+    if (typeof completion !== "object" || completion === null) {
+      return undefined;
+    }
+    const label = (completion as { a?: unknown }).a;
+    const id = (completion as { pxid?: unknown }).pxid;
+    if (typeof label !== "string" || label.length === 0) return undefined;
+    if (typeof id !== "string" || id.length === 0) return undefined;
+    suggestions.push({ id, label });
+  }
+  return suggestions;
+}
+
+/**
+ * 从 metadata 响应体取地址详情。上游没有单独的街道字段，街道部分取
+ * 完整地址 a 的第一个逗号前段（如「1 Bayswater Lane, Bayswater,
+ * Auckland 0620」→「1 Bayswater Lane」）；分不出街道（a 缺失、不是
+ * 字符串、没有逗号、前段空白）返回 undefined。suburb / city /
+ * postcode 缺失按空串（乡村地址常见），映射 LINZ 规范名时自然查不到。
+ */
+function addressDetailsOf(body: unknown): AddressDetails | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const fullAddress = (body as { a?: unknown }).a;
+  if (typeof fullAddress !== "string") return undefined;
+  const commaIndex = fullAddress.indexOf(",");
+  if (commaIndex < 1) return undefined;
+  const street = fullAddress.slice(0, commaIndex).trim();
+  if (street.length === 0) return undefined;
+  return {
+    street,
+    suburb: stringFieldOrEmpty(body, "suburb"),
+    city: stringFieldOrEmpty(body, "city"),
+    postcode: stringFieldOrEmpty(body, "postcode"),
+  };
+}
+
+/** 读一个可选的字符串字段：缺失或类型不对按空串。 */
+function stringFieldOrEmpty(body: object, field: string): string {
+  const value = (body as Record<string, unknown>)[field];
+  return typeof value === "string" ? value : "";
+}
