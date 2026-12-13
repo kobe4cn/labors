@@ -1943,6 +1943,65 @@ describe("/requester/jobs/new loader", () => {
     expect(data.prefill).toBeUndefined();
   });
 
+  it("重复的 from 参数（不存在的 id 在前、本人的单在后）：不预填", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-1");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${randomUUID()}&from=${source.id}`),
+    );
+
+    expect(data.prefill).toBeUndefined();
+  });
+
+  // 归属只认 requesterId === user.id：Organization 名义发布的单
+  // requesterId 是 orgId（ADR 0007），Member 与管理员都不是本人，
+  // 一律不预填（详情页也不给他们「重新发布」链接）。
+  it("Organization 的 Member 与管理员用 ?from=该 Organization 的单：不预填", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000006",
+      role: "requester",
+    });
+    // requester-1 建 Organization 成为管理员，requester-2 是普通 Member。
+    const org = await state.repo!.createOrganizationWithAdmin(
+      {
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    await state.repo!.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const source = await saveSourceJob(org.id);
+
+    for (const userId of ["requester-1", "requester-2"]) {
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+
+      const data = await route.loader(
+        loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+      );
+
+      expect(data.prefill).toBeUndefined();
+    }
+  });
+
   it.each(controlChars)("?from=$label：不预填，不抛错", async ({ value }) => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({

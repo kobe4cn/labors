@@ -1148,4 +1148,20 @@ describe("/requester/jobs/new 渲染：重新发布预填（#637）", () => {
     expect(html).not.toContain("Mow the lawn");
     expect(html).toContain('name="title"');
   });
+
+  it("prefill 与 400 回填的 actionData.values 同时存在：输入框取 values（含空串）", () => {
+    const html = renderNewJob(
+      true,
+      "en",
+      { errors: {}, values: { title: "", price: "88" } },
+      { prefill: PREFILL },
+    );
+
+    // values 里 title 是空串：用户清空后提交，回填空串、不退回 prefill。
+    expect(inputTag(html, "title")).toContain('value=""');
+    expect(inputTag(html, "title")).not.toContain('value="Garden tidy-up"');
+    // values 里 price 是另一个值：取 values、不取 prefill。
+    expect(inputTag(html, "price")).toContain('value="88"');
+    expect(inputTag(html, "price")).not.toContain('value="120.00"');
+  });
 });

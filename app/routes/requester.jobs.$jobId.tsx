@@ -1467,7 +1467,7 @@ export default function RequesterJobDetailPage() {
           预填原内容，日期 / 时段重新选）；开工后 Abandonment 过期的另外
           提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。开工前
           放弃、之后没人抢而过期的单只显示链接。Organization Member 代看
-          的单两者都不显示（loader 的 canRepublish 已挡）。 */}
+          的单不显示链接（loader 的 canRepublish 已挡），退款提示照常显示。 */}
       {(canRepublish || abandonedAfterStart) && (
         <Card>
           {abandonedAfterStart && (

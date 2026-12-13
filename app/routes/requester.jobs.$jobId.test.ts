@@ -518,6 +518,68 @@ describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
     expect(data.abandonedAfterStart).toBe(true);
   });
 
+  it("恰好在 timeWindow.start 时刻放弃：abandonedAfterStart 为 true（边界含等号）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 前进整 36 小时：时钟正好停在 Time Window 开始（2027-01-11T20:00Z）。
+    workerRouteState.clock!.advance(36 * HOUR_MS);
+    expect(workerRouteState.clock!.now().getTime()).toBe(
+      job.timeWindow.start.getTime(),
+    );
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; abandonedAfterStart: boolean };
+
+    expect(data.status).toBe("expired");
+    expect(data.abandonedAfterStart).toBe(true);
+  });
+
+  it("另一张单开工后被放弃：本单（没有 Assignment、到点过期）abandonedAfterStart 仍为 false", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    const job = await seedOpenJob(repo);
+    const other = await seedOpenJob(repo);
+    // 另一张单：开工后放弃，直接 expired，留下 withdrawn + abandonedAt
+    // >= start 的 Assignment（与本单同一 Time Window）。
+    const grabbed = await marketplace.grab("worker-2", other.id);
+    workerRouteState.clock!.advance(36 * HOUR_MS + 60_000);
+    await marketplace.abandon("worker-2", grabbed.id);
+    // 本单没人抢，按 jobExpiryRule 的同一份条件推到 expired（写法同下
+    // 一个用例）。
+    const current = await repo.getJob(job.id);
+    expect(current?.status).toBe("open");
+    await repo.transitionOpenJobWithEntries(
+      { ...current!, status: "expired" },
+      { status: "open", price: current!.price },
+      [],
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const otherData = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(other.id, { Cookie: cookie }),
+    )) as { status: string; abandonedAfterStart: boolean };
+    expect(otherData.status).toBe("expired");
+    expect(otherData.abandonedAfterStart).toBe(true);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      canRepublish: boolean;
+      abandonedAfterStart: boolean;
+    };
+
+    expect(data.status).toBe("expired");
+    expect(data.canRepublish).toBe(true);
+    expect(data.abandonedAfterStart).toBe(false);
+  });
+
   it("开工前放弃、之后没人抢、到点过期：只显示链接（abandonedAfterStart false）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
