@@ -240,6 +240,9 @@ describe("/login action：发码时短信发送失败（#900）", () => {
     expect(logged).not.toContain(e164Phone);
     expect(logged).not.toContain(codeMatch[1]);
     expect(logged).not.toContain(message);
+    // 锁住「只打错误名」本身：Error 的 message / stack 不可枚举，上面的
+    // JSON.stringify 序列化不出来，打整个 error 或拼 message 都会漏网（#1006 审查）。
+    expect(errorSpy.mock.calls).toEqual([["login requestCode: SmsSendError"]]);
   });
 
   it("失败后挑战保留：同号码 60 秒内重发得到 400 too_soon，不放宽重发限制", async () => {

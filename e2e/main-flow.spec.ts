@@ -225,12 +225,14 @@ test.describe.serial("主链路", () => {
     await page.getByRole("button", { name: "Send code" }).click();
     await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
     // 断言拦截确实按住了发码 POST：否则上面的加载态断言只是在赌网络延迟。
-    expect(heldPosts).toBe(1);
+    // route handler 由请求暂停事件异步触发，可能晚于加载态断言，用 poll 等它。
+    await expect.poll(() => heldPosts).toBe(1);
     releaseSend();
-    // AWS 侧失败最坏要等约 10 秒（连接超时 3 秒 × 2 次尝试），放宽这条断言。
+    // AWS 侧失败最坏要等约 10 秒（连接超时 3 秒 × 2 次尝试）：这条断言放宽到
+    // 15 秒（整个测试默认 30 秒上限，断言超时不能吃掉后面登录的时间）。
     await expect(
       page.getByText("Failed to send the text message. Please try again in a minute."),
-    ).toBeVisible({ timeout: 30_000 });
+    ).toBeVisible({ timeout: 15_000 });
     await page.unroute(loginPost);
 
     await login(page, REQUESTER_PHONE, "/requester/jobs");
