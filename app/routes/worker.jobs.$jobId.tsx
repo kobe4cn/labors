@@ -30,6 +30,7 @@ import {
   type GrabRejectedCode,
 } from "../core/marketplace";
 import { parseExpectedPriceCents } from "../core/expected-price";
+import { readFormData } from "../form.server";
 import {
   getServerDisputes,
   getServerMarketplace,
@@ -191,9 +192,14 @@ export async function action({ request, params }: Route.ActionArgs) {
   // 期望价格（#855，#751 之三）：表单带页面展示价格的整数分。缺失或
   // 非法 400（不回显输入、不写库），解析成 number 型 Cents 再传——Core
   // 用严格的 !== 比价（#961），传字符串会永远 priceChanged。
-  const expectedPrice = parseExpectedPriceCents(
-    (await request.formData()).get("expectedPrice"),
-  );
+  // 读表单走共用的 readFormData（#326）：畸形 multipart / JSON 等收口成
+  // 400；没有 content-type 的空 POST 直接 formData() 会抛 TypeError，当
+  // 空表单处理（同 requester.jobs.$jobId），落到下面缺字段的 400。
+  const form =
+    request.headers.get("content-type") === null
+      ? new FormData()
+      : await readFormData(request);
+  const expectedPrice = parseExpectedPriceCents(form.get("expectedPrice"));
   if (expectedPrice === null) {
     return data({ invalidExpectedPrice: true }, { status: 400 });
   }

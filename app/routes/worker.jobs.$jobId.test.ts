@@ -1187,6 +1187,52 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     await expectPriceRejected();
   });
 
+  // #855 review：请求体本身读不出来时也是 400 不是 500。畸形 multipart
+  // 由 readFormData 收口成抛出的 400；不带 body、不带 Content-Type 的空
+  // POST 当空表单，落到 invalidExpectedPrice 的 400。页面与 .data 都测。
+  async function expectBodyRejected(
+    init: { headers?: Record<string, string>; body?: string },
+  ): Promise<void> {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(`http://x/worker/jobs/${job.id}${suffix}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie, ...init.headers },
+          body: init.body,
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs;
+      let status: number | undefined;
+      try {
+        const result = (await detail.action(args)) as { init?: ResponseInit };
+        status = result.init?.status;
+      } catch (error) {
+        status = (error as { init?: ResponseInit }).init?.status;
+      }
+      expect(status).toBe(400);
+    }
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  }
+
+  it("multipart 的 boundary 与请求体不符：400（不是 500），Job 仍 open、无 Assignment（#855）", async () => {
+    await expectBodyRejected({
+      headers: { "Content-Type": "multipart/form-data; boundary=x" },
+      body: '--BBB\r\nContent-Disposition: form-data; name="expectedPrice"\r\n\r\n12000\r\n--BBB--\r\n',
+    });
+  });
+
+  it("不带 body、不带 Content-Type 的空 POST：400（不是 500），Job 仍 open、无 Assignment（#855）", async () => {
+    await expectBodyRejected({});
+  });
+
   it("Job 发布后类型被停用：要求仍保留，missing 带该 id，loader 的 requiredCredentials 仍有它的名称（#501）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
