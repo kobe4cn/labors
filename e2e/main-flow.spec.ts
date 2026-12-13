@@ -3383,11 +3383,6 @@ test.describe.serial("主链路", () => {
     page,
   }) => {
     await login(page, "+64210000005", "/operator/jobs");
-    // 自备一张单（同 #301 的 timeline job），让 worker-1 抢掉：详情页的
-    // 「当前接单工人」小节只在已有 Assignment 时渲染。标题链接按名点进
-    // 详情，不依赖夹具此前发布的单还在列表首位。
-    const zhJob = await publishE2eJob("requester-1", "E2E operator jobs zh-CN");
-    await grab("worker-1", zhJob.id);
     await switchLang(page, "zh-CN", "/operator/jobs");
     await expect(
       page.getByRole("columnheader", { name: "工单价格" }),
@@ -3402,8 +3397,10 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await expect(page.getByRole("columnheader", { name: "Worker" })).toHaveCount(0);
 
-    // 点进详情：工人小节标题（CardTitle 的 h2）与价格标签都是中文。
-    await page.getByRole("link", { name: zhJob.title }).click();
+    // 详情页：用主链路那张单（此刻 worker-1 抢着、还是 grabbed，见下一条
+    // #301），「当前接单工人」小节只在已有 Assignment 时渲染。不另发单：
+    // 多一张没结的单会改掉后面 Worker 收入页写死的锁定中金额（#686）。
+    await page.goto(`/operator/jobs/${jobId}`);
     await expect(
       page.getByRole("heading", { name: "当前接单工人" }),
     ).toBeVisible();

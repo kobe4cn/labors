@@ -92,6 +92,13 @@ describe("/operator/jobs 渲染（zh-CN）", () => {
     expect(html.match(/>工人</g)).toHaveLength(2);
   });
 
+  it("价格列表头是「工单价格」（#1170）", () => {
+    const html = renderJobs(ROWS, "zh-CN");
+
+    expect(html).toContain(">工单价格<");
+    expect(html).not.toContain("Job 价格");
+  });
+
   it("Category 列表头保留英文 Category（zh-CN 惯例：术语表专有词）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
