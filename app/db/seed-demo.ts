@@ -308,7 +308,8 @@ export async function seedDemo(
   if (isProduction()) {
     throw new Error("生产环境禁止运行演示数据脚本：会写入虚构的 Job 和账本");
   }
-  for (const id of [REQUESTER, WORKER_1, WORKER_2]) {
+  // operator-1：runPayout 的执行人（payouts.operator_id 无外键，缺了不会报错）
+  for (const id of [REQUESTER, WORKER_1, WORKER_2, "operator-1"]) {
     if ((await repo.getUser(id)) === undefined) {
       throw new Error(`缺少种子账号 ${id}：请先运行 npm run db:seed`);
     }

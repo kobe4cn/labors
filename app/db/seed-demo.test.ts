@@ -111,6 +111,33 @@ describe("seedDemo", () => {
     expect(w2.payable).toBe(0);
     expect(w2.paidTotal).toBe(0);
     expect(w2.payouts).toEqual([]);
+
+    // 时间线自洽（#911 验收补）：Payout 晚于 worker-1 其他单进 PAYABLE
+    // 的时刻，早于 afterPayout 单的证据与 Acceptance——否则收入页上
+    // 「已打款」会早于它付掉的那笔，或新单的 Acceptance 早于 Payout。
+    const [payout] = await repo.listPayouts();
+    const jobs = await repo.listJobs();
+    const moving = jobs.find(
+      (job) => job.title === "Move packed boxes to a storage unit",
+    );
+    expect(moving).toBeDefined();
+    const payableEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.to === "PAYABLE:worker-1",
+    );
+    const before = payableEntries.filter((entry) => entry.jobId !== moving!.id);
+    const after = payableEntries.filter((entry) => entry.jobId === moving!.id);
+    expect(before.length).toBeGreaterThan(0);
+    expect(after).toHaveLength(1);
+    for (const entry of before) {
+      expect(entry.at.getTime()).toBeLessThan(payout.at.getTime());
+    }
+    expect(after[0].at.getTime()).toBeGreaterThan(payout.at.getTime());
+    const movingAssignment = (await repo.listAssignments()).find(
+      (assignment) => assignment.jobId === moving!.id,
+    );
+    expect(movingAssignment?.acceptedAt?.getTime()).toBeGreaterThan(
+      payout.at.getTime(),
+    );
   });
 
   it("重复执行时跳过，不重复造 Job", async () => {
