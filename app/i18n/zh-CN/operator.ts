@@ -149,7 +149,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.tiers.field.minAverageRatingHelp": "留空表示该档不看平均分。",
   "operator.tiers.error.invalid": "输入不合法。",
   "operator.tiers.error.outOfRange": "超出允许的范围。",
-  "operator.tiers.error.newcomerLocked": "newcomer 是兜底档，不能设门槛。",
+  "operator.tiers.error.newcomerLocked": "新人是兜底 Tier，不能设门槛。",
   "operator.tiers.error.notMonotonic": "高一档的门槛不能低于低一档。",
   // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；批次抽屉在后续子票。
   // 2/3（#375）加执行按钮、确认弹窗与网关未接入提示。
