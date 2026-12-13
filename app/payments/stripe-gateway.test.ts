@@ -222,6 +222,30 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       });
     });
 
+    it("在线付款（不带 customer）的请求形状：只开卡（不开 automatic_payment_methods，Klarna 等跳转式付款方式不出现），不 confirm（#1012）", async () => {
+      const create = vi
+        .spyOn(paymentIntentProto(), "create")
+        .mockResolvedValue({
+          ...declinedIntent("requires_payment_method"),
+        } as unknown as Awaited<
+          ReturnType<Stripe.PaymentIntentResource["create"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await gateway.createPaymentIntent({ jobId, amount: 5_000 });
+
+      expect(create).toHaveBeenCalledTimes(1);
+      const [params, options] = create.mock.calls[0];
+      expect(params).toEqual({
+        amount: 5_000,
+        currency: "nzd",
+        transfer_group: jobId,
+        metadata: { jobId },
+        allowed_payment_method_types: ["card"],
+      });
+      expect(options).toEqual({ idempotencyKey: jobId });
+    });
+
     it("StripeCardError 带 PaymentIntent：转 requires_payment_method + declineCode，不抛", async () => {
       stubCreate(
         cardError({
