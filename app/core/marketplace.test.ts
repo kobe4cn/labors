@@ -1890,6 +1890,64 @@ describe("publishJob 的送货字段（#474，#12）", () => {
     expect(await repo.listJobs()).toEqual([]);
   });
 
+  // 逐项格式非法（#1061，非法值取自 delivery-job.test.ts）：与缺字段
+  // 同样在扣款前拒绝——不扣款、不建 PaymentIntent、不写 Job、不记账。
+  it.each([
+    {
+      label: "Pickup Reference 带斜杠（白名单外）",
+      field: "pickupReference",
+      make: () => deliveryInput({ ...FULL_DELIVERY, pickupReference: "PM/1" }),
+    },
+    {
+      label: "Pickup Reference 非字符串",
+      field: "pickupReference",
+      make: () => deliveryInput({ ...FULL_DELIVERY, pickupReference: 42 }),
+    },
+    {
+      label: "货物尺寸带控制字符",
+      field: "cargoSize",
+      make: () =>
+        deliveryInput({ ...FULL_DELIVERY, cargoSize: "secret\u0007cargo" }),
+    },
+    {
+      label: "货物重量 0（下限外）",
+      field: "cargoWeightKg",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: 0 }),
+    },
+    {
+      label: "货物重量科学计数字符串",
+      field: "cargoWeightKg",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: "1e3" }),
+    },
+    {
+      label: "送达地址邮编 3 位",
+      field: "dropoffAddress",
+      make: () =>
+        deliveryInput({
+          ...FULL_DELIVERY,
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "101",
+          },
+        }),
+    },
+  ])("$label：抛 deliveryFieldInvalid，不扣款、不建单", async ({ field, make }) => {
+    const { repo, payments, marketplace } = await setup();
+    const rejected = marketplace.publishJob(make());
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field,
+      code: "deliveryFieldInvalid",
+    });
+
+    expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
   it("别的 Category（plumbing）传了 delivery：不报错也不保存", async () => {
     const { repo, marketplace } = await setup();
 
