@@ -3211,6 +3211,8 @@ describe("Warranty Claim 命令（#356）", () => {
       claimId: raised.id,
       status: "cancelled",
       endedAt: NOW,
+      // 取消人 = 会话里的财务 Operator（#884）
+      cancelledBy: "operator-1",
     });
     expect(await warrantyStore.getRepairByClaim(raised.id)).toEqual(cancelled);
     // 指派前是 refused：退回 refused，重新进 listPending 由财务再选
