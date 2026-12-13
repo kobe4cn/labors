@@ -68,8 +68,8 @@
 //   那一单仍可见，#738 的决定）；Requester / Operator 不受影响。
 //   Favorite 专属期内其他 Worker 同口径（#742，判定在 marketplace 的
 //   openPhaseAccessFor，mark 查询与 Block 共用）：非 Favorite 看不到、
-//   grab 404；Priority Window 内的 waiting 本票仍可见、可 Grab（拒绝
-//   在 #743）；本单 Worker 例外同样适用。
+//   grab 404；Priority Window 内的 waiting 仍可见（列表 / 详情不藏），
+//   但 Grab 被拒 openPhase（#1049）；本单 Worker 例外同样适用。
 //   getJobContact 只有 Worker 能调（#508）：
 //   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
@@ -138,6 +138,7 @@ import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { jobViewFor } from "../core/job-view";
 import {
+  GrabRejectedError,
   isPaymentLimitExceededError,
   RequesterMarkWorkerNotFoundError,
   type Marketplace,
@@ -875,7 +876,7 @@ export function commandsFor(
       const mark = await markOf(job.requesterId);
       // 先 Block 再阶段（#742）：hidden（Favorite 专属期内的非
       // Favorite）与 Block 同样按不存在滤掉；waiting（Priority
-      // Window）本票仍可见，Grab 的拒绝在 #743。
+      // Window）仍可见，Grab 在下面的 grab 命令里拒绝（#1049）。
       if (
         mark !== "block" &&
         (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind !==
@@ -1071,15 +1072,17 @@ export function commandsFor(
       // Block 门禁（#874）与开放阶段（#742）同口径：被该 Job 的 Requester
       // 标为 Block、或处在 Favorite 专属期内的非 Favorite，都按不存在
       // 处理（ADR 0009，不泄露被 Block / 还没轮到）。同样放在
-      // marketplace.grab 之前拒绝，Job 状态才不变。waiting（Priority
-      // Window）本票不挡，拒绝留给 #743。
+      // marketplace.grab 之前拒绝，Job 状态才不变。Priority Window 内
+      // Tier 不够（waiting）的 Worker 看得到这张单（列表 / 详情不藏），
+      // 但 Grab 被拒 openPhase（#1049）：先到先得的席位留给高等级
+      // Worker，Job 同样不被写。
       const mark = await marketplace.requesterMarkFor(job.requesterId, user.id);
-      if (
-        mark === "block" ||
-        (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind ===
-          "hidden"
-      ) {
+      const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
+      if (mark === "block" || access.kind === "hidden") {
         throw data(null, { status: 404 });
+      }
+      if (access.kind === "waiting") {
+        throw new GrabRejectedError("openPhase");
       }
       return marketplace.grab(user.id, jobId, {
         expectedPrice: opts?.expectedPrice,
