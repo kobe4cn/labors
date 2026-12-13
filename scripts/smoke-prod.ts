@@ -575,6 +575,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/requester/jobs",
       "/requester/jobs/new",
       `/requester/jobs/${job.id}`,
+      // 个人 Requester 的付款页（#1011）：smoke 的 Job 发布即 open，
+      // Requester 得 302 回详情、别人得 404，都不会泄露。
+      `/requester/jobs/${job.id}/pay`,
       // Requester 的通知列表页（#654）。
       "/requester/notifications",
       // Requester 的地址查询资源路由（#829）：无页面，只收 POST。
@@ -826,6 +829,8 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
       { path: "/operator/categories/%00", session: operatorSession, expectedPost: 404 },
       { path: "/worker/jobs/%00", session: workerSession, expectedPost: 404 },
       { path: "/requester/jobs/%00", session: requesterSession, expectedPost: 405 },
+      // 个人 Requester 的付款页（#1011）：没有 action，POST 由框架回 405。
+      { path: "/requester/jobs/%00/pay", session: requesterSession, expectedPost: 405 },
       { path: "/worker/assignments/%00", session: workerSession, expectedPost: 405 },
       // Operator Job 详情（#706）：没有 action，POST 由框架回 405。
       { path: "/operator/jobs/%00", session: operatorSession, expectedPost: 405 },
