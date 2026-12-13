@@ -4,6 +4,8 @@
 // 这三个状态映射到 requester.status.* 的新文案，其余状态沿用
 // common.status.*——那部分说法（已签到、已提交完工凭证……）不是 Worker
 // 视角，Worker / Operator / 时间线也在用同一批 key，不要改字典本身。
+// 送货类的 Check-in 就是取货（GLOSSARY「Check-in」）：checkedIn 换成
+// common.status.pickedUp（#958 拆 3），与 Worker 详情页（#1060）一致。
 import type { MessageKey } from "../i18n";
 import type { BadgeStatus } from "../ui/status-badge";
 
@@ -17,7 +19,14 @@ const REQUESTER_VIEW_KEYS: Partial<Record<BadgeStatus, MessageKey>> = {
 };
 
 /** Requester 侧状态徽章用的文案键；只有 Requester 的页面用它，
- *  Worker / Operator 路由继续直接取 common.status.*。 */
-export function requesterStatusKey(status: BadgeStatus): MessageKey {
+ *  Worker / Operator 路由继续直接取 common.status.*。isDelivery 是
+ *  送货类 Job（按 Category 快照判断）：送货类的 checkedIn 用取货文案。 */
+export function requesterStatusKey(
+  status: BadgeStatus,
+  isDelivery: boolean,
+): MessageKey {
+  if (isDelivery && status === "checkedIn") {
+    return "common.status.pickedUp";
+  }
   return REQUESTER_VIEW_KEYS[status] ?? `common.status.${status}`;
 }

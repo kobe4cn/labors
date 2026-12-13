@@ -243,6 +243,36 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     expect(await repo.listLedgerEntries()).toEqual([]);
   });
 
+  // recordAdditionalBonus 的记账失败回滚（#1017）：注入钩子不在 port 上，
+  // 契约测不了（写法同上面的 settleJobPayment），PG 侧在
+  // app/db/postgres-repository.test.ts 用真实故障各测各的。
+  it("failNextLedgerAppend：Bonus 记录与账本条目都不留", async () => {
+    const repo = new InMemoryRepository();
+    repo.failNextLedgerAppend();
+    await expect(
+      repo.recordAdditionalBonus({
+        workerId: "worker-1",
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: "operator-1",
+        at: new Date("2026-01-05T08:00:00.000Z"),
+      }),
+    ).rejects.toThrow(/ledger append failed/);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
+
+    // 重试（故障一次后钩子自动复位）：两边一起落库，只记一次
+    await repo.recordAdditionalBonus({
+      workerId: "worker-1",
+      amount: 4_500,
+      reason: "Tier: senior, weekly reward",
+      operatorId: "operator-1",
+      at: new Date("2026-01-05T08:00:00.000Z"),
+    });
+    expect(await repo.listLedgerEntries()).toHaveLength(1);
+    expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+  });
+
   // #859：recoverFailedJobPayment 与 settle 同款手工回滚——账本写入
   // 注入失败时 Job、付款记录、账本三样一起恢复原样。
   it("failNextLedgerAppend：recover 回滚——Job 回到 paymentFailed、付款记录回到 failed、账本没多；重试只记一次", async () => {

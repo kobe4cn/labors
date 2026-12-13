@@ -285,7 +285,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     title: job.title,
     translatedTitle,
     status: assignment.status,
-    timeline: assignmentTimeline(assignment, lang),
+    timeline: assignmentTimeline(assignment, lang, isDelivery),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
     // 定位，全部共用同一个 checkInLocation；都没有时为 []。
@@ -969,7 +969,13 @@ export default function WorkerAssignmentPage() {
             {translatedTitle ?? title}
             <StatusBadge
               status={status}
-              label={t(lang, `common.status.${status}`)}
+              // 送货类的 Check-in 是取货（#1060）：徽章只显示当前状态，
+              // 所以只有 checkedIn 这一档换文案，其余状态照旧。
+              label={
+                isDelivery && status === "checkedIn"
+                  ? t(lang, "common.status.pickedUp")
+                  : t(lang, `common.status.${status}`)
+              }
             />
           </span>
         }

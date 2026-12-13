@@ -1121,6 +1121,32 @@ test.describe.serial("主链路", () => {
       `Your job ${jobTitle} has been grabbed.`,
     );
 
+    // #1056：通知列表显示 Job 标题，不出现 jobId 或 UUID 形态的回落
+    // 编号（标题取不到才回落，#1052）。同名词汇不外溢：断言限定在
+    // main ul 里（别的 Requester 也发了同名 Job，:845 附近）。
+    const listText = (await page.locator("main ul").textContent()) ?? "";
+    expect(listText).not.toContain(jobId);
+    expect(listText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+
+    // #1056（票面 Browser check）：通知页 1280 与 390 宽各截一张
+    //（标题可见、无 UUID）。截图只能放在这条用例里：之后的用例会
+    // 插入 25 条回落编号的通知（job-older-*），翻页用例还依赖「只剩
+    // 1 条已读通知」（:1143）。
+    await page.screenshot({
+      path: "test-results/requester-1056-notifications-1280.png",
+    });
+    const requesterViewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.screenshot({
+        path: "test-results/requester-1056-notifications-390.png",
+      });
+    } finally {
+      if (requesterViewport) {
+        await page.setViewportSize(requesterViewport);
+      }
+    }
+
     // 点通知：action 标记已读后 302 到 Job 详情。
     await unread.click();
     await expect(page).toHaveURL(`/requester/jobs/${jobId}`);
@@ -1329,6 +1355,15 @@ test.describe.serial("主链路", () => {
   // 标记已读并跳 Assignment 详情；布局 loader 重跑，角标消失。
   test("worker-1 顶栏铃铛：未读角标，点通知标记已读后角标消失（#836）", async () => {
     const page = workerPage!;
+    // #1056：直插一条已读的 newJobAvailable（requester-1 那张 Job），
+    // Worker 通知页因此有一条带 Job 标题的通知（现有那条 chatMessage
+    // 仍是 Assignment 编号，#1052 刻意保留）。必须已读：本用例的未读
+    // 断言（铃铛 1、[data-unread] 计数 1）都依赖未读只有 chatMessage。
+    await pool.query(
+      `insert into notifications (id, user_id, kind, params, created_at, read_at)
+       values ($1, 'worker-1', 'newJobAvailable', $2::jsonb, now(), now())`,
+      [crypto.randomUUID(), JSON.stringify({ jobId })],
+    );
     await page.goto("/worker/jobs");
 
     const bell = page.getByRole("link", { name: "Notifications (1 unread)" });
@@ -1340,6 +1375,21 @@ test.describe.serial("主链路", () => {
     await bell.click();
     await expect(page).toHaveURL("/worker/notifications");
 
+    // #1056：newJobAvailable 那一行插 Job 标题，不出现 jobId 或 UUID
+    // 形态的回落编号。「无 UUID」只对这一行断言：chatMessage 那行仍是
+    // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
+    // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
+    const newJobRow = page.locator("ul li").filter({
+      hasText: `New job ${jobTitle} is available to grab.`,
+    });
+    await expect(newJobRow).toBeVisible();
+    const newJobRowText = (await newJobRow.textContent()) ?? "";
+    expect(newJobRowText).not.toContain(jobId);
+    expect(newJobRowText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+    await page.screenshot({
+      path: "test-results/worker-1056-notifications-1280.png",
+    });
+
     // #1051（票面 Browser check）：390 宽下通知页——顶栏标题用通知页
     // 自己的标题（不再是 Jobs），底栏一项都不高亮（底栏四项里没有通知）。
     // 用 header h1 锚定外壳顶栏标题：通知页自己的 PageHeader 也是 h1
@@ -1349,8 +1399,13 @@ test.describe.serial("主链路", () => {
     try {
       await expect(page.locator("header h1")).toHaveText("Notifications");
       await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
+      // #1056：带标题的那一行在 390 宽下同样可见。
+      await expect(newJobRow).toBeVisible();
       await page.screenshot({
         path: "test-results/worker-1051-notifications-390.png",
+      });
+      await page.screenshot({
+        path: "test-results/worker-1056-notifications-390.png",
       });
     } finally {
       if (originalViewport) {
@@ -1903,6 +1958,38 @@ test.describe.serial("主链路", () => {
       await expect(newcomerMax).toHaveValue("0");
       await page.goto("/operator/tiers");
       await expect(newcomerMax).toHaveValue("10");
+
+      // #1159：newcomer 门槛字段（并发上限之外的三列）报专用文案，不再
+      // 是 outOfRange 的「超出允许范围」。
+      const newcomerMin = page.getByLabel("Newcomer — Min. completed Jobs");
+      await newcomerMin.fill("5");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText(
+          "Newcomer is the fallback tier and cannot have requirements.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText("This value is outside the allowed range."),
+      ).toHaveCount(0);
+
+      // 清回 0、勾 newcomer 的 Credential：仍只有这一条锁定错，skilled
+      // 那一行不再连带报单调性错误。
+      await newcomerMin.fill("0");
+      await page.getByLabel("Newcomer — Credential required").check();
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText(
+          "Newcomer is the fallback tier and cannot have requirements.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText(
+          "A higher tier must not set a lower threshold than the tier below.",
+        ),
+      ).toHaveCount(0);
+      await page.goto("/operator/tiers");
+      await expect(newcomerMin).toHaveValue("0");
     } finally {
       // 恢复失败不能把 try 里原本的失败信息顶掉（测试本身的失败更该被
       // 看见），只记日志不抛；写回的仍是开场读到的 initialRules（不是
@@ -1942,6 +2029,50 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Jobs" }),
     ).not.toHaveAttribute("aria-current", "page");
+  });
+
+  // #1059（票面 Browser check）：/operator/jobs 的表格/卡片切换点从 md 提到
+  // xl（1280px）——1024 宽（有侧栏）表格放不下，改显卡片；1280 起恢复表格。
+  // operator-2 复用上面的登录会话。表格和卡片各渲染一份同样的链接，断言
+  // 按容器（table / ul）区分才不撞 strict mode。
+  test("Operator Job 列表：1024 宽用卡片列表，1280 宽用表格（#1059）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 1024, height: 768 });
+    try {
+      await page.goto("/operator/jobs");
+      // 1024 宽：表格不显示，卡片列表里有这张单的标题链接。
+      await expect(page.locator("table")).toBeHidden();
+      await expect(
+        page.locator(`ul a[href="/operator/jobs/${jobId}"]`),
+      ).toBeVisible();
+
+      // 1280 宽：表格显示、七个表头齐全，卡片列表不显示。
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(page.locator("table")).toBeVisible();
+      for (const name of [
+        "Title",
+        "Category",
+        "Location",
+        "Time Window",
+        "Job price",
+        "Status",
+        "Worker",
+      ]) {
+        await expect(
+          page
+            .locator("table")
+            .getByRole("columnheader", { name, exact: true }),
+        ).toBeVisible();
+      }
+      await expect(
+        page.locator(`ul a[href="/operator/jobs/${jobId}"]`),
+      ).toBeHidden();
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
   });
 
   // #706（票面 Browser check）：运营后台 Job 详情页。operator-2 复用上面
@@ -2318,11 +2449,46 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByAltText("Photo at pickup", { exact: true }),
     ).toHaveCount(1);
-    await expect(page.getByText("Picked up")).toHaveText(
+    // #1060：取货后状态徽章与时间线第 2 个节点也是取货文案。徽章用
+    // h1 里的嵌套 span 定位（时间线节点的 label、照片卡的时间标签
+    // 文字也含「Picked up」，getByText 会撞 strict mode）。
+    await expect(page.locator("h1 span span")).toHaveText("Picked up");
+    await expect(items.nth(1)).toContainText("Picked up");
+    await expect(
+      page.locator('h3:has-text("Photo at pickup") + p'),
+    ).toHaveText(
       /^Picked up\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
+
+    // #1063：列表页（/worker/assignments）同一单的徽章也换取货文案。
+    // 定位收窄到该卡片——整卡是一个链接（标题与徽章都在 a 里），按
+    // 标题找链接再在卡内断言，不用全页 getByText("Picked up")。
+    await page.goto("/worker/assignments");
+    const deliveryCard = page.getByRole("link", {
+      name: /E2E delivery pickup job/,
+    });
+    await expect(deliveryCard).toContainText("Picked up");
+    // 中文界面徽章是「已取货」。断言完切回英文，不把语言偏好漏给
+    // 后面的步骤（同 #362 的写法）。
+    await switchLang(page, "zh-CN", "/worker/assignments");
+    await expect(deliveryCard).toContainText("已取货");
+    await switchLang(page, "en", "/worker/assignments");
+
+    // #1062：Requester 侧（列表 + 详情）送货类 checkedIn 的徽章也是取货
+    // 文案（Requester 侧没有时间线，只有徽章）。列表里限定在该单的表格
+    // 行内断言，避开同页其他单的徽章；详情页复用 expectJobStatus（h1 内
+    // exact 定位）。
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    await expect(
+      requester
+        .getByRole("row")
+        .filter({ hasText: "E2E delivery pickup job" })
+        .getByText("Picked up", { exact: true }),
+    ).toBeVisible();
+    await expectJobStatus(requester, deliveryJob.id, "Picked up");
   });
 
   // 400 后重交不带旧定位（#320 验收 2，review 意见 1）：同一个完工表单

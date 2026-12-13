@@ -160,6 +160,8 @@ export default {
     "Leave blank if this tier does not look at the average rating.",
   "operator.tiers.error.invalid": "Enter a valid value.",
   "operator.tiers.error.outOfRange": "This value is outside the allowed range.",
+  "operator.tiers.error.newcomerLocked":
+    "Newcomer is the fallback tier and cannot have requirements.",
   "operator.tiers.error.notMonotonic":
     "A higher tier must not set a lower threshold than the tier below.",
   // Payout page 1/3 (#374): stat cards, history table and the finance gate;

@@ -15,6 +15,7 @@ import type {
   PaymentIntentInfo,
   RefundInput,
 } from "../core/ports";
+import { isPlausibleId } from "../core/ids";
 
 /** 端口定义的状态子集（见 ports/payments.ts），SDK 状态先过这一关再用。 */
 const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<
@@ -106,6 +107,29 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
 
     async getPaymentIntent(id: string): Promise<PaymentIntentInfo> {
       return toPaymentIntentInfo(await stripe.paymentIntents.retrieve(id));
+    },
+
+    async findSucceededPaymentIntentByJob(
+      jobId: string,
+    ): Promise<PaymentIntentInfo | undefined> {
+      // jobId 要拼进 Search 查询串：形状先过 isPlausibleId
+      // （[A-Za-z0-9_-]{1,128}，同仓库读路径的关卡），引号、反斜杠、
+      // 控制字符进不了查询语句。id 来自仓库（randomUUID），挡的是数据
+      // 异常与查询注入；非法形状抛错而不是静默返回 undefined——静默会把
+      // 本该让人看到的单伪装成「网关上没有」。
+      if (!isPlausibleId(jobId)) {
+        throw new Error(
+          "findSucceededPaymentIntentByJob: implausible job id",
+        );
+      }
+      // 用 Search 而不是 list：list 不支持按 metadata 过滤。Search 数据
+      // 可查有约 1 分钟延迟（端口注释写明只用于超时兜底）。成功状态取回
+      // 来自行筛，不放进查询串——免得依赖 Search 对 status 字段的支持。
+      const page = await stripe.paymentIntents.search({
+        query: `metadata['jobId']:'${jobId}'`,
+      });
+      const intent = page.data.find((item) => item.status === "succeeded");
+      return intent === undefined ? undefined : toPaymentIntentInfo(intent);
     },
 
     async refund(input: RefundInput): Promise<{ reference: string }> {

@@ -22,6 +22,8 @@ const DETAIL_BASE = {
   translatedTitle: undefined as string | undefined,
   translatedDescription: undefined as string | undefined,
   status: "open" as BadgeStatus,
+  // 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。
+  isDelivery: false,
   timeWindowText: "9 Jan 2027, 9:00 am – 11:00 am",
   jobPriceCents: 12000,
   serviceFeeCents: 900,
@@ -258,6 +260,30 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
 
     expect(html).toContain("Worker assigned");
     expect(html).not.toContain(">Grabbed</span>");
+  });
+
+  it("送货类 checkedIn 的徽章是「Picked up」，不再是签到文案（#958 拆 3）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      isDelivery: true,
+      canEdit: false,
+    });
+
+    expect(html).toContain("Picked up");
+    expect(html).not.toContain(">Checked in</span>");
+  });
+
+  it("非送货类 checkedIn 的徽章仍是签到文案「Checked in」（#958 拆 3）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      isDelivery: false,
+      canEdit: false,
+    });
+
+    expect(html).toContain("Checked in");
+    expect(html).not.toContain("Picked up");
   });
 });
 
