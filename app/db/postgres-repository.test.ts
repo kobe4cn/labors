@@ -16,7 +16,7 @@ import { getServerMarketplace } from "../core/marketplace.server";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
-import { DEFAULT_TIER_RULES } from "../core/tier";
+import { DEFAULT_TIER_RULES, TIERS } from "../core/tier";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
@@ -558,6 +558,20 @@ describePg("tier_rules 预置（迁移写入）", () => {
     await truncateAll(pool);
     const repo = new PostgresRepository(pool);
     expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
+  });
+
+  it("newcomer 行挪到物理顺序末尾后，读出仍按 TIERS 从低到高", async () => {
+    // PG 的 UPDATE 总是写新元组并追加到表尾（同值也不例外）：自赋值把
+    // newcomer 挪到物理顺序最后，逻辑值不变、不需要还原。listTierRules
+    // 的排序在代码里按 TIERS 做（tier 是 text 主键，靠 PG 返回顺序只会
+    // 得到码点序），这里锁住「物理顺序不决定读出顺序」。
+    await pool.query(
+      "update tier_rules set min_completed_jobs = min_completed_jobs, min_average_rating = min_average_rating, requires_credential = requires_credential, max_concurrent_assignments = max_concurrent_assignments where tier = 'newcomer'",
+    );
+    const repo = new PostgresRepository(pool);
+    expect((await repo.listTierRules()).map((rule) => rule.tier)).toEqual([
+      ...TIERS,
+    ]);
   });
 });
 

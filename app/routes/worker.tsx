@@ -1,12 +1,14 @@
 // Worker 区的布局路由（#235）：loader 挡住未登录与非 Worker，组件渲染
 // WorkerShell 并把页面放进 <Outlet/>。导航照 MASTER.md 第 6 节（结构同
-// app/routes/dev.ui.tsx 的 workerNav）：三项都有页面、都是链接（#797 隐藏了
-// 没有页面的收入项）。当前项与顶栏标题由 pathname 前缀判断
+// app/routes/dev.ui.tsx 的 workerNav）：四项（jobs、assignments、earnings、
+// me）都有页面、都是链接（收入项随 #910 恢复）。当前项与顶栏标题由
+// pathname 前缀判断
 //（workerShellState，#797）：/worker/assignments 与 /worker/assignments/:id
 // 在路由表里是本布局下的平级兄弟（不是父子），高亮只能按前缀；页头标题按
 // 栏目切换——assignments 显示「我的工单」，/worker/me 显示设置页标题，
 // /worker/credentials（#761 的入口在「我的」页）显示本页标题（#762），
-// 其余（含 jobs 列表与详情）显示可抢工单列表的标题；页面自己的标题仍走
+// /worker/earnings 显示「收入」（与底栏共用导航键，#910），其余（含 jobs
+// 列表与详情）显示可抢工单列表的标题；页面自己的标题仍走
 // 各自的 PageHeader。#836 起顶栏右侧挂通知铃铛（未读数角标），loader 每次
 // 导航都查一次未读数（一条 count 查询，不拉列表、不在进程里缓存——多实例）。
 import { Outlet, useLoaderData, useLocation } from "react-router";
@@ -29,7 +31,7 @@ export async function loader({ request }: Route.LoaderArgs) {
 
 /** 底栏当前项与页头标题键：布局组件和测试共用同一份判定（#797）。 */
 export type WorkerShellState = {
-  activeKey: "jobs" | "assignments" | "me";
+  activeKey: "jobs" | "assignments" | "earnings" | "me";
   titleKey: MessageKey;
 };
 
@@ -37,8 +39,10 @@ export type WorkerShellState = {
  * pathname → 当前项与标题键：/worker/me 先判，避免被兜底的「抢单」盖掉；
  * /worker/credentials 从「我的」页进入（#761），归「我的」项但顶栏显示
  * 本页标题（#762）；/worker/assignments 前缀（列表与详情）归「我的工单」，
- * 标题与底栏共用 common.nav.worker.assignments；其余（含详情页之外的
- * worker 区页面）都归「抢单」。
+ * 标题与底栏共用 common.nav.worker.assignments；/worker/earnings 归
+ * 「收入」，标题与底栏共用 common.nav.worker.earnings（#910，放在兜底
+ * 之前，否则会落到「抢单」）；其余（含详情页之外的 worker 区页面）都归
+ * 「抢单」。
  */
 export function workerShellState(pathname: string): WorkerShellState {
   if (pathname.startsWith("/worker/me")) {
@@ -51,6 +55,12 @@ export function workerShellState(pathname: string): WorkerShellState {
     return {
       activeKey: "assignments",
       titleKey: "common.nav.worker.assignments",
+    };
+  }
+  if (pathname.startsWith("/worker/earnings")) {
+    return {
+      activeKey: "earnings",
+      titleKey: "common.nav.worker.earnings",
     };
   }
   return { activeKey: "jobs", titleKey: "worker.shell.title" };

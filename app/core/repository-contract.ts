@@ -3039,6 +3039,21 @@ export function repositoryContract(
       expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
     });
 
+    it("listTierRules 读回的数组和元素改了不影响已存数据（都是副本）", async () => {
+      // 第一次读回：改数组结构（pop，抓 fake 直接返回内部数组的变异）
+      // 和元素字段（抓共享元素引用的变异）。
+      const rules = await repo.listTierRules();
+      rules.pop();
+      rules[0]!.minCompletedJobs = 99;
+      rules[0]!.minAverageRating = 1;
+      rules[0]!.requiresCredential = true;
+      // 第二次读回再改一个字段：重新读取仍是默认四行，说明数组与元素
+      // 都是副本。
+      const again = await repo.listTierRules();
+      again[0]!.maxConcurrentAssignments = 99;
+      expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
+    });
+
     it("saveTierRules 整体替换：乱序传入也按档位从低到高读回新规则", async () => {
       try {
         const updated: TierRule[] = DEFAULT_TIER_RULES.map((rule) =>

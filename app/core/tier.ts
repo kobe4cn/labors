@@ -60,8 +60,8 @@ export const DEFAULT_TIER_RULES: readonly TierRule[] = [
 
 /**
  * Tier 规则输入非法（saveTierRules 的调用方用它判断）：四档缺失或
- * 重复、数值类型或范围不对、高一档门槛低于低一档。文案固定，不拼
- * 提交的值。
+ * 重复、数值类型或范围不对、高一档门槛低于低一档（含 Credential
+ * 要求从有降为无）、newcomer 设了门槛。文案固定，不拼提交的值。
  */
 export class TierRulesInvalidError extends Error {
   constructor() {
@@ -79,8 +79,11 @@ export class TierRulesInvalidError extends Error {
  * minAverageRating 是 null 或 1–5 的一位小数（列是 numeric(2,1)，两位
  * 小数在 PG 会被静默四舍五入、内存 fake 原样存，两边会分叉，校验层
  * 直接挡掉）；高一档的完成单数、平均分门槛都不能低于低一档——低一档
- * 设了平均分门槛而高一档是 null 同样算降低（null 是「不设门槛」）。
- * 非法输入抛 TierRulesInvalidError，不返回部分结果。
+ * 设了平均分门槛而高一档是 null 同样算降低（null 是「不设门槛」）；
+ * requiresCredential 也单调不减（低一档要求 Credential 而高一档不要求
+ * 是降低门槛）；newcomer 是兜底档（tierOf 一档都不满足时按它），门槛
+ * 必须全空：完成单数 0、不设平均分、不要求 Credential。非法输入抛
+ * TierRulesInvalidError，不返回部分结果。
  */
 export function validateTierRules(input: unknown): TierRule[] {
   if (!Array.isArray(input) || input.length !== TIERS.length) {
@@ -133,9 +136,9 @@ export function validateTierRules(input: unknown): TierRule[] {
     }
     return rule;
   });
-  // 完成单数、平均分门槛单调不减：null 只能出现在低一档也没设门槛时
-  //（低设高不设是降低门槛，拒绝），相等允许（certified 与 senior 的
-  // 默认完成单数同为 50）。
+  // 完成单数、平均分、Credential 要求都单调不减：null 只能出现在低一档
+  // 也没设门槛时（低设高不设是降低门槛，拒绝），相等允许（certified 与
+  // senior 的默认完成单数同为 50）。
   for (let i = 1; i < sorted.length; i += 1) {
     const lower = sorted[i - 1]!;
     const higher = sorted[i]!;
@@ -150,6 +153,19 @@ export function validateTierRules(input: unknown): TierRule[] {
         throw new TierRulesInvalidError();
       }
     }
+    if (lower.requiresCredential && !higher.requiresCredential) {
+      throw new TierRulesInvalidError();
+    }
+  }
+  // newcomer 是兜底档（tierOf 一档都不满足时按它），门槛必须全空：
+  // 设了门槛会出现没有任何 Worker 满足、也没有兜底可退的配置。
+  const newcomer = sorted[0]!;
+  if (
+    newcomer.minCompletedJobs !== 0 ||
+    newcomer.minAverageRating !== null ||
+    newcomer.requiresCredential
+  ) {
+    throw new TierRulesInvalidError();
   }
   return sorted;
 }

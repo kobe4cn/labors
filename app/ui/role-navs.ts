@@ -12,10 +12,12 @@ import {
   Settings,
   ShieldCheck,
   User,
+  Wallet,
 } from "./icons";
 import type { NavItem } from "./nav";
 
-/** Worker 底部标签栏的三项：都有页面、都是链接（#797 隐藏了没有页面的收入项）。 */
+/** Worker 底部标签栏的四项：都有页面、都是链接（收入项随 #910 恢复，
+ * #797 隐藏期间曾是三项）。 */
 export function workerNavItems(lang: Lang): NavItem[] {
   return [
     {
@@ -29,6 +31,12 @@ export function workerNavItems(lang: Lang): NavItem[] {
       label: t(lang, "common.nav.worker.assignments"),
       icon: ClipboardList,
       to: "/worker/assignments",
+    },
+    {
+      key: "earnings",
+      label: t(lang, "common.nav.worker.earnings"),
+      icon: Wallet,
+      to: "/worker/earnings",
     },
     {
       key: "me",
