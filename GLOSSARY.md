@@ -33,7 +33,7 @@ _Avoid_: Labor、工人、师傅、Provider、Contractor
 _Avoid_: Admin、客服、Staff
 
 **Credential**:
-Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、持牌燃气工、Police Vetting。Job 可以要求其中零到多项：缺少其中任一项有效（已核验且未过期）Credential 的 Worker 在可抢列表里看不到该 Job，直接打开详情仍可见，Grab 被拒；这一点与 Equipment 不同，缺 Equipment 时连详情也看不到。
+Worker 经平台核验的资质或背景认证，如持牌电工、持牌水管工、持牌燃气工、Police Vetting。Job 可以要求其中零到多项：缺少其中任一项有效（已核验且未过期）Credential 的 Worker 在可抢列表里看不到该 Job，直接打开详情仍可见，Grab 被拒，也收不到该 Job 的新单推送；这一点与 Equipment 不同，缺 Equipment 时连详情也看不到。
 _Avoid_: Certificate、License（作为统称时）、Badge
 
 **Tier**:

@@ -335,6 +335,168 @@ describe("pushNewJob", () => {
     expect(byWorker.get(unlimited.id)).toBe(NEW_JOB_PUSH_DAILY_LIMIT);
   });
 
+  // ---- #881：推送与可抢列表、Grab 同口径，缺所需 Credential 的 Worker 不推 ----
+
+  it.each([
+    ["没有对应记录", "none"],
+    ["记录在 pending 状态", "pending"],
+    ["记录被 rejected", "rejected"],
+    ["记录已过期", "expired"],
+  ] as const)(
+    "缺少所需 Credential（%s）的 Worker 不收推送：claimJobPush 不被调用，持有效 Credential 的 Worker 照常收到（#881）",
+    async (_label, credentialState) => {
+      const repo = new InMemoryRepository();
+      const missing = await repo.createUser({
+        phone: "+64210000001",
+        role: "worker",
+      });
+      const valid = await repo.createUser({
+        phone: "+64210000002",
+        role: "worker",
+      });
+      await repo.saveWorkerProfile(baseProfile({ userId: missing.id }));
+      await repo.saveWorkerProfile(baseProfile({ userId: valid.id }));
+      if (credentialState !== "none") {
+        await repo.createWorkerCredential({
+          id: "wc-missing",
+          workerId: missing.id,
+          typeId: "plumber",
+          licenceNumber: "PL-1",
+          photoRef: "photo-1",
+          status: credentialState === "expired" ? "verified" : credentialState,
+          ...(credentialState === "expired"
+            ? { expiresAt: new Date(NOW.getTime() - 24 * 3600_000) }
+            : {}),
+          ...(credentialState === "rejected"
+            ? { reviewedBy: "operator-1", reviewedAt: NOW }
+            : {}),
+          submittedAt: NOW,
+        });
+      }
+      // 对照组：持有效 plumber 的 Worker 照常收到。
+      await repo.createWorkerCredential({
+        id: "wc-valid",
+        workerId: valid.id,
+        typeId: "plumber",
+        licenceNumber: "PL-2",
+        photoRef: "photo-2",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+      const original = repo.claimJobPush.bind(repo);
+      const claimedFor: string[] = [];
+      repo.claimJobPush = async (input) => {
+        claimedFor.push(input.workerId);
+        return original(input);
+      };
+      const notifier = new FakeNotifier();
+      const clock = new FakeClock(NOW);
+
+      const sent = await pushNewJob(
+        { repo, notifier, clock },
+        baseJob({ requiredCredentials: ["plumber"] }),
+      );
+
+      expect(sent).toBe(1);
+      expect(notifier.items.map((n) => n.userId)).toEqual([valid.id]);
+      // 缺资质和免打扰一样：连推送名额都不抢、不写推送记录。
+      expect(claimedFor).toEqual([valid.id]);
+    },
+  );
+
+  it("Job 要求两项、Worker 只有一项有效：收不到推送（#881）", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    await repo.createWorkerCredential({
+      id: "wc-plumber",
+      workerId: worker.id,
+      typeId: "plumber",
+      licenceNumber: "PL-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock },
+      baseJob({ requiredCredentials: ["gasfitter", "plumber"] }),
+    );
+
+    expect(sent).toBe(0);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("不要求 Credential 的 Job：没有任何 Credential 的 Worker 照常收到（推送范围不变，#881）", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    const sent = await pushNewJob({ repo, notifier, clock }, baseJob());
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([worker.id]);
+  });
+
+  it("有效集合每次推送现查、不缓存（#881）：补上有效 Credential 后，同一 Worker 对同要求的新 Job 收到推送", async () => {
+    const repo = new InMemoryRepository();
+    const worker = await repo.createUser({
+      phone: "+64210000001",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    expect(
+      await pushNewJob(
+        { repo, notifier, clock },
+        baseJob({ requiredCredentials: ["plumber"] }),
+      ),
+    ).toBe(0);
+
+    // 不换时钟、不重建 repo：中间补一张有效凭证，下一次推送就能收到，
+    // 说明有效集合没有缓存。
+    await repo.createWorkerCredential({
+      id: "wc-plumber",
+      workerId: worker.id,
+      typeId: "plumber",
+      licenceNumber: "PL-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+
+    expect(
+      await pushNewJob(
+        { repo, notifier, clock },
+        baseJob({ id: "job-2", requiredCredentials: ["plumber"] }),
+      ),
+    ).toBe(1);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: "job-2" },
+    ]);
+  });
+
   it("claimJobPush 抛错时也只跳过该 Worker，其他人照常收到", async () => {
     const repo = new InMemoryRepository();
     const worker1 = await repo.createUser({

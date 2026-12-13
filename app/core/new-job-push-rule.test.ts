@@ -85,6 +85,21 @@ async function workerWithProfile(
 ) {
   const user = await repo.createUser({ phone, role: "worker" });
   await repo.saveWorkerProfile(baseProfile({ userId: user.id, ...overrides }));
+  // 本文件发布的是 plumbing Job，预置 Category 要求 plumber（#717），
+  // 而推送与可抢列表同口径（#881）：每个 Worker 预置一张有效 plumber
+  // 凭证（字段写法照 job-expiry.test.ts），否则推送用例全被资质过滤挡掉。
+  await repo.createWorkerCredential({
+    id: `wc-plumber-${user.id}`,
+    workerId: user.id,
+    typeId: "plumber",
+    licenceNumber: `PL-${phone.slice(-4)}`,
+    photoRef: "photo-1",
+    status: "verified",
+    expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: NOW,
+    submittedAt: NOW,
+  });
   return user;
 }
 
@@ -155,21 +170,8 @@ describe("newJobPushRule（advanceToNow 注入 dueRules）", () => {
 
   it("已 Grab 的 Job 不推", async () => {
     const { repo, marketplace, pushNotifier, sms } = await setup();
+    // workerWithProfile 预置了有效 plumber 凭证（#717 的 Grab 门禁）。
     const worker = await workerWithProfile(repo, "+64210000002");
-    // plumbing 预置要求 plumber（#717）：给 Worker 造一张有效凭证才能 Grab
-    // （造法照 job-expiry.test.ts「已 Grab 的 Job 不动」）。
-    await repo.createWorkerCredential({
-      id: "wc-plumber",
-      workerId: worker.id,
-      typeId: "plumber",
-      licenceNumber: "PL-1",
-      photoRef: "photo-1",
-      status: "verified",
-      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
-      reviewedBy: "operator-1",
-      reviewedAt: NOW,
-      submittedAt: NOW,
-    });
     const job = await marketplace.publishJob(publishInput("r1"));
     await marketplace.grab(worker.id, job.id);
 
