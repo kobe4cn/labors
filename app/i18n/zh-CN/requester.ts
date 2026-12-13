@@ -163,6 +163,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给 Worker）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
+  // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
+  "requester.jobDetail.cancelJob.stale":
+    "打开页面后 Worker 的状态有变化，取消的金额可能不同。请查看更新后的金额再确认。",
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费

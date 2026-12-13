@@ -338,6 +338,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // checkedIn（Grab 后）都可取消；预估金额只在前者之外的两种状态下发。
     canCancel: cancelGrabbed || row.status === "open",
     cancelCheckedIn,
+    // 确认块按这个阶段算的金额（#784 审查）：提交时带回，action 发现
+    // 阶段已变（如打开页面后 Worker 才 Check-in）就 409 重读，不按旧
+    // 金额确认新结算。
+    cancelPhase: cancelGrabbed || row.status === "open" ? row.status : null,
     cancelCallOutFeeCents,
     cancelRefundCents,
     paymentAvailable: isPaymentGatewayAvailable(),
@@ -381,6 +385,16 @@ function editConflictData(intent: "changePrice" | "cancel") {
   return data({ conflict: true, intent }, { status: 409 });
 }
 
+/** 取消确认块的金额是按页面加载时的阶段算的（#784 审查）：提交时阶段
+ * 已变（open → grabbed、grabbed → checkedIn 等），金额可能已不同，409
+ * 让页面重读（shouldRevalidate），Requester 看到新金额后再确认。 */
+function cancelStaleData() {
+  return data(
+    { conflict: true, intent: "cancelStale" as const },
+    { status: 409 },
+  );
+}
+
 /** escalate 撞上状态变化的 409（conflict + intent，不回显 Core 的英文
  * message；组件按 intent 区分文案）。accept 的 409 不带 intent——组件
  * 靠这个区分 accept，不要给它加。 */
@@ -406,7 +420,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (job === undefined) {
     throw data(null, { status: 404 });
   }
-  if (requesterJobRows(user.id, [job], assignments, ledger)[0] === undefined) {
+  const row = requesterJobRows(user.id, [job], assignments, ledger)[0];
+  if (row === undefined) {
     throw data(null, { status: 404 });
   }
   // intent 分发（#394、#590、#601、#431 拆 1/2）：七种 intent 共用上面的
@@ -467,6 +482,12 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
   if (intent === "cancel") {
+    // 页面带回确认时的阶段：和当前不一致就不取消（#784 审查）。不带
+    //（非页面调用方）时按当前状态结算，Core 自己判断能否取消。
+    const expectedPhase = form.get("cancelPhase");
+    if (expectedPhase !== null && expectedPhase !== row.status) {
+      return cancelStaleData();
+    }
     try {
       // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
       // Grab 前后都能取消（#784）：入口见 loader 的 canCancel，Core 的
@@ -699,6 +720,7 @@ export default function RequesterJobDetailPage() {
     canEdit,
     canCancel,
     cancelCheckedIn,
+    cancelPhase,
     cancelCallOutFeeCents,
     cancelRefundCents,
     paymentAvailable,
@@ -785,6 +807,8 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.acceptance.conflict");
     } else if (actionData.intent === "rate") {
       conflictText = t(lang, "requester.jobDetail.rating.conflict");
+    } else if (actionData.intent === "cancelStale") {
+      conflictText = t(lang, "requester.jobDetail.cancelJob.stale");
     } else if (actionData.intent === "escalate") {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
     } else if (
@@ -1049,6 +1073,9 @@ export default function RequesterJobDetailPage() {
               onConfirm={() => {
                 const formData = new FormData();
                 formData.set("intent", "cancel");
+                if (cancelPhase !== null) {
+                  formData.set("cancelPhase", cancelPhase);
+                }
                 submit(formData, { method: "post", action: "." });
               }}
             >

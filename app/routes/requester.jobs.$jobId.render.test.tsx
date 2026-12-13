@@ -588,7 +588,9 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     });
 
     // 改价入口仍然只在 open（验收标准 1）。
-    expect(html).toContain("Cancel job");
+    // 入口按钮 + 关着的确认块的确认按钮各一次：只断言 toContain 证明
+    // 不了入口按钮在（确认块也有这几个字，#784 审查）。
+    expect(html.match(/>Cancel job</g)).toHaveLength(2);
     expect(html).not.toContain("New job price");
     expect(html).not.toContain("Update price");
     expect(html).not.toContain('name="intent" value="changePrice"');
@@ -618,7 +620,9 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       cancelRefundCents: 8000,
     });
 
-    expect(html).toContain("Cancel job");
+    // 入口按钮 + 关着的确认块的确认按钮各一次：只断言 toContain 证明
+    // 不了入口按钮在（确认块也有这几个字，#784 审查）。
+    expect(html.match(/>Cancel job</g)).toHaveLength(2);
     expect(html).not.toContain("New job price");
     expect(html).not.toContain('name="intent" value="changePrice"');
     // Check-in 后三行：Call-out Fee 付给 Worker、退回余额、Service Fee

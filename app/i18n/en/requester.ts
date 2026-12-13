@@ -188,6 +188,9 @@ export default {
   "requester.jobDetail.postGrabCancel.serviceFeeKept":
     "Service Fee (not refunded)",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
+  // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
+  "requester.jobDetail.cancelJob.stale":
+    "The worker's status has changed since you opened this page, so the amounts may be different. Check the updated amounts and confirm again.",
   "requester.jobDetail.editConflict":
     "This job's status has changed, so it can't be changed or cancelled here. Refresh to see the latest status.",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加 Service Fee
