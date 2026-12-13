@@ -1919,6 +1919,50 @@ test.describe.serial("主链路", () => {
     ).not.toHaveAttribute("aria-current", "page");
   });
 
+  // #1059（票面 Browser check）：/operator/jobs 的表格/卡片切换点从 md 提到
+  // xl（1280px）——1024 宽（有侧栏）表格放不下，改显卡片；1280 起恢复表格。
+  // operator-2 复用上面的登录会话。表格和卡片各渲染一份同样的链接，断言
+  // 按容器（table / ul）区分才不撞 strict mode。
+  test("Operator Job 列表：1024 宽用卡片列表，1280 宽用表格（#1059）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 1024, height: 768 });
+    try {
+      await page.goto("/operator/jobs");
+      // 1024 宽：表格不显示，卡片列表里有这张单的标题链接。
+      await expect(page.locator("table")).toBeHidden();
+      await expect(
+        page.locator(`ul a[href="/operator/jobs/${jobId}"]`),
+      ).toBeVisible();
+
+      // 1280 宽：表格显示、七个表头齐全，卡片列表不显示。
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await expect(page.locator("table")).toBeVisible();
+      for (const name of [
+        "Title",
+        "Category",
+        "Location",
+        "Time Window",
+        "Job price",
+        "Status",
+        "Worker",
+      ]) {
+        await expect(
+          page
+            .locator("table")
+            .getByRole("columnheader", { name, exact: true }),
+        ).toBeVisible();
+      }
+      await expect(
+        page.locator(`ul a[href="/operator/jobs/${jobId}"]`),
+      ).toBeHidden();
+    } finally {
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
   // #706（票面 Browser check）：运营后台 Job 详情页。operator-2 复用上面
   // 的登录会话（发码 60 秒限频，整场只登录一次）。夹具主链路单此时已被
   // worker-1 抢走、还没 Check-in：下单人电话是 requester-1 的，Worker
