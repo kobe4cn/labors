@@ -7278,6 +7278,10 @@ describe("Variation 提出（#18）", () => {
 
         await marketplace.withdrawAfterRejectedVariation("w1", assignment.id);
 
+        // 转的是 cancelled，不是停在 grabbed（后者同样不在 open 列表里）
+        expect((await marketplace.getJob(assignment.jobId))?.status).toBe(
+          "cancelled",
+        );
         // 不重新开放：open 列表里只剩别的 Job
         expect((await marketplace.listOpenJobs()).map((j) => j.id)).toEqual([
           other.id,

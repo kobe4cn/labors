@@ -2363,6 +2363,24 @@ export function repositoryContract(
       expect((await repo.getJob(current.jobId))?.status).toBe("grabbed");
       expect(await repo.listLedgerEntries()).toEqual([]);
 
+      // 只有 Job 不是 grabbed（Assignment 前置完全吻合）：三处同样不动。
+      // 单独守住 Job 条件——上面那段是 Assignment 条件不符，删掉 Job 的
+      // grabbed 检查也测不出来。
+      const job = (await repo.getJob(current.jobId))!;
+      await repo.updateJob({ ...job, status: "open" });
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          pre,
+          "cancelled",
+          entries,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(current.id)).toEqual(current);
+      expect((await repo.getJob(current.jobId))?.status).toBe("open");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      await repo.updateJob({ ...job, status: "grabbed" });
+
       // 成功：Assignment 变 withdrawn（最后一条带 withdrawnAt、没有
       // abandonedAt）、Job 转 cancelled（不回 open）、两笔账按顺序一起落
       expect(
