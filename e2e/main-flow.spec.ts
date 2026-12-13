@@ -246,8 +246,21 @@ test.describe.serial("主链路", () => {
 
     await expect(page).toHaveURL(/\/requester\/jobs$/);
     await expect(page.getByRole("heading", { name: "My jobs" })).toBeVisible();
+    // #1163：副标题涵盖 Organization 其他 Member 发的单（列表从 #985 起就
+    // 列出组织单），不再写「Everything you have posted」。
+    await expect(
+      page.getByText(
+        "Jobs you and your Organizations have posted, newest first.",
+      ),
+    ).toBeVisible();
     // 空状态必须排在夹具发布之前：发布后列表不再为空。
     await expect(page.getByText("No jobs yet")).toBeVisible();
+    // #1163：zh-CN 的副标题同样涵盖组织单；看完切回 en，不影响后续测试。
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    await expect(
+      page.getByText("你和所在 Organization 发布的工单，最新的在最前面。"),
+    ).toBeVisible();
+    await switchLang(page, "en", "/requester/jobs");
   });
 
   // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
