@@ -83,6 +83,27 @@ describe("Field 帮助文字与错误", () => {
     expect(html).toContain("text-destructive");
   });
 
+  // #983：错误文字带 aria-live="polite"（读屏播报字段错误；不用
+  // role="alert"，那是留给打断性提示的，见 MASTER.md 第 7 节）。
+  it("有 error 时错误文字带 aria-live=polite；无 error 时不渲染该节点", () => {
+    const html = renderField(
+      <Field label="Suburb" error="Choose a suburb.">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+
+    const errorNode = html.match(/<p id="[^"]*error[^"]*"[^>]*>/)?.[0];
+    expect(errorNode).toBeDefined();
+    expect(errorNode).toContain('aria-live="polite"');
+
+    const noErrorHtml = renderField(
+      <Field label="Suburb">
+        {(control) => <Input {...control} />}
+      </Field>,
+    );
+    expect(noErrorHtml).not.toMatch(/id="[^"]*error[^"]*"/);
+  });
+
   it("无 error 时没有 aria-invalid", () => {
     const html = renderField(
       <Field label="Job title">

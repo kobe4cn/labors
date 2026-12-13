@@ -22,6 +22,7 @@ import {
   parseDeliveryFields,
   parsePrice,
   parsePublishForm,
+  visiblePriceError,
   type DeliveryField,
   type PublishField,
 } from "./publish-form";
@@ -155,6 +156,34 @@ describe("parsePrice：价格纯函数", () => {
     ["abc", "invalidPrice"],
   ])("parsePrice(%j) → %s", (raw, code) => {
     expect(parsePrice(raw)).toEqual({ error: code });
+  });
+});
+
+// #982：价格错误的显示时机。invalidPrice / priceNotPositive 在输入过程
+// 会经过（"150."、"0.5" 先经过 "0"），失焦前不提示，避免闪烁；
+// priceTooHigh 超限提示仍即时显示。
+describe("visiblePriceError：价格错误的显示时机", () => {
+  it.each([
+    // 输入中的中间态：未失焦不提示。
+    ["150.", false],
+    ["0", false],
+    ["0.5", false],
+    // 空串（还没输入）不判定。
+    ["", false],
+    ["", true],
+  ])("visiblePriceError(%j, touched=%s) → undefined", (raw, touched) => {
+    expect(visiblePriceError(raw, touched)).toBeUndefined();
+  });
+
+  it.each([
+    // 失焦后：中间态照常判定。
+    ["150.", true, "invalidPrice"],
+    ["0", true, "priceNotPositive"],
+    // 超限即时提示，不用等失焦。
+    ["1000000.01", false, "priceTooHigh"],
+    ["1000000.01", true, "priceTooHigh"],
+  ])("visiblePriceError(%j, touched=%s) → %s", (raw, touched, code) => {
+    expect(visiblePriceError(raw, touched)).toBe(code);
   });
 });
 

@@ -91,7 +91,10 @@ export default {
   "requester.postJob.error.invalidPostcode":
     "Enter a valid 4-digit postcode, e.g. 1062.",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
-  "requester.postJob.error.startInPast": "The start time must not be in the past.",
+  // #983：错误挂在开始时间字段，但日期同样可能是错因，文案引导用户看
+  // 整个 Time Window。
+  "requester.postJob.error.startInPast":
+    "The start date and time must not be in the past.",
   "requester.postJob.error.startTooFar":
     "The start time must be within 60 days of posting.",
   "requester.postJob.error.endNotAfterStart":
