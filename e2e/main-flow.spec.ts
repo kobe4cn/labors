@@ -1121,6 +1121,13 @@ test.describe.serial("主链路", () => {
       ),
     ).toBeVisible();
     await expect(page.getByLabel("Display name")).toHaveValue("");
+    // 外壳是 Worker 的：Worker 导航里有「Earnings」入口（Requester /
+    // Operator 外壳都没有）。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Worker main navigation" })
+        .getByRole("link", { name: "Earnings" }),
+    ).toBeVisible();
   });
 
   // Worker 侧（#235，票面 Browser check）：可抢列表 → 详情抢单 → Assignment
@@ -4046,6 +4053,12 @@ test.describe.serial("主链路", () => {
       ),
     ).toBeVisible();
     await expect(page.getByLabel("Display name")).toHaveValue("");
+    // 外壳是 Operator 的：侧栏有「Credential review」入口。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Credential review" }),
+    ).toBeVisible();
   });
 
   // #375（执行打款）：e2e 服务跑在生产模式，支付网关未接入（#235 决定
