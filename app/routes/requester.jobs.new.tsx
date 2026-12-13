@@ -877,7 +877,8 @@ export default function RequesterNewJobPage() {
                         // 先失焦把下拉关掉，click 落空（#1071 部分 3）。
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => selectSuggestion(suggestion)}
-                        className="w-full px-3 py-2 text-left text-sm hover:bg-muted"
+                        // 方向键高亮要看得见（#1071 验收补）：与 hover 同色。
+                        className={`w-full px-3 py-2 text-left text-sm hover:bg-muted ${index === activeIndex ? "bg-muted" : ""}`}
                       >
                         {suggestion.label}
                       </button>
