@@ -182,17 +182,19 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
   // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
   it("Worker / Requester 用 .data 请求：同样 403，响应里没有姓名（#1031）", async () => {
     const { route } = await loadRoute();
-    // 门禁在 Job 查询之前，Job 不存在也不影响 403。
+    // 用真实存在、已被 worker-1 抢到的 Job：放行时详情里会有两人的姓名，
+    // 这里的「不含姓名」断言才有意义（下单人本人与当前 Worker 也一样 403）。
+    const job = await seedJob();
     await state.repo!.createUser({
       id: "worker-1",
       phone: "+64210000002",
       role: "worker",
     });
-    await state.repo!.createUser({
-      id: "requester-1",
-      phone: "+64210000001",
-      role: "requester",
-    });
+    await state.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-02T00:00:00Z"),
+    );
     await state.repo!.updateUserDisplayName("worker-1", "保密姓名乙");
     await state.repo!.updateUserDisplayName("requester-1", "保密姓名甲");
     const { commitLogin } = await import("../auth/session.server");
@@ -200,7 +202,13 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
     for (const userId of ["worker-1", "requester-1"]) {
       const cookie = await commitLogin(new Request("http://x/"), userId);
       const caught = await catchThrown(() =>
-        route.loader(loaderArgs("job-1", { Cookie: cookie }, "http://x/operator/jobs/job-1.data")),
+        route.loader(
+          loaderArgs(
+            job.id,
+            { Cookie: cookie },
+            `http://x/operator/jobs/${job.id}.data`,
+          ),
+        ),
       );
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
@@ -359,7 +367,11 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
     });
     await repo.updateUserDisplayName("worker-1", "Hemi Jones");
     await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
-    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
+    );
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
 
@@ -376,7 +388,11 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
       phone: "+64210000002",
       role: "worker",
     });
-    await state.repo!.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    await state.repo!.claimJob(
+      job.id,
+      "worker-1",
+      new Date("2027-01-02T00:00:00Z"),
+    );
     const cookie = await loginGeneral();
 
     const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
