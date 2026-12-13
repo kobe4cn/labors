@@ -43,10 +43,12 @@ import {
 import { workerPayableOnAcceptance } from "../core/payable";
 import { isRatable, isRatingRejectedError } from "../core/rating";
 import {
+  callOutFeeFor,
   hasPendingVariation,
   isVariationExpired,
   variationServiceFee,
 } from "../core/variation";
+import { netForJob } from "../core/job-refund";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
@@ -207,6 +209,31 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           serviceFeeCents: row.serviceFeeCents,
         }
       : null;
+  // Grab 后取消的预估金额（#784）：只在 Assignment 处于 grabbed /
+  // checkedIn 时下发（row.status 就是未放弃 Assignment 的状态），open
+  // 时确认块照旧用 Job 价格 / Service Fee 两行，金额为 null。算法必须与
+  // Core 的 cancelJob（Grab 后分支）一致：托管净额按账本算（批准过
+  // Variation 的单净额大于 job.price，不能按价格推算），Call-out Fee 只
+  // 在已 Check-in 时可能非零（callOutFeeFor：签到带定位且时刻落在时间窗
+  // 内，内部已按 job.price 封顶），再按托管净额封顶；余额退回。不要复用
+  // postGrabCancel——那是取消之后从账本分录汇总的结果，不能当取消前的
+  // 预估。
+  const cancelGrabbed = row.status === "grabbed" || row.status === "checkedIn";
+  const cancelCheckedIn = row.status === "checkedIn";
+  const cancelSecuredNet = cancelGrabbed
+    ? netForJob(job.id, ledger).securedNet
+    : null;
+  const cancelCallOutFeeCents =
+    cancelGrabbed && assignment !== undefined && cancelSecuredNet !== null
+      ? Math.min(
+          cancelCheckedIn ? callOutFeeFor(job, assignment) : 0,
+          cancelSecuredNet,
+        )
+      : null;
+  const cancelRefundCents =
+    cancelSecuredNet !== null && cancelCallOutFeeCents !== null
+      ? cancelSecuredNet - cancelCallOutFeeCents
+      : null;
   // Variation 展示数据（#602）：全部从 repo / ledger 现算，不留进程内
   // 状态（多实例部署）。只下发展示需要的字段；超时判定与 action 同源
   // 用 new Date()（生产时钟，见 marketplace.server.ts）。
@@ -307,6 +334,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canRate,
     dispute,
     canEdit: row.status === "open",
+    // 取消入口（#784）：open（Grab 前）与 Assignment 处于 grabbed /
+    // checkedIn（Grab 后）都可取消；预估金额只在前者之外的两种状态下发。
+    canCancel: cancelGrabbed || row.status === "open",
+    cancelCheckedIn,
+    cancelCallOutFeeCents,
+    cancelRefundCents,
     paymentAvailable: isPaymentGatewayAvailable(),
     refund,
     postGrabCancel,
@@ -436,11 +469,30 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (intent === "cancel") {
     try {
       // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
+      // Grab 前后都能取消（#784）：入口见 loader 的 canCancel，Core 的
+      // cancelJob 自己按 Job / Assignment 状态分派。
       await commands.cancelJob(job.id);
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
-      const latest = await repo.getJob(job.id);
-      if (latest !== undefined && latest.status !== "open") {
+      // Core 抛的都是普通 Error（状态不可取消、并发落败一样），不能匹配
+      // message：重读 Job 和未放弃的 Assignment，按与 canCancel 相同的
+      // 口径判断已经不能取消才 409（evidenceSubmitted 时 Job 仍是
+      // grabbed，只看 Job 状态会把别的错误也吞成 409，#784）；仍可取消
+      //（如下游其他故障）→ 原样抛出。
+      const [latestJob, latestAssignments] = await Promise.all([
+        repo.getJob(job.id),
+        repo.listAssignments(),
+      ]);
+      const latestActive = latestAssignments.find(
+        (a) => a.jobId === job.id && a.abandonedAt === undefined,
+      );
+      const stillCancellable =
+        latestJob !== undefined &&
+        (latestJob.status === "open" ||
+          (latestJob.status === "grabbed" &&
+            (latestActive?.status === "grabbed" ||
+              latestActive?.status === "checkedIn")));
+      if (!stillCancellable) {
         return editConflictData("cancel");
       }
       throw error;
@@ -645,6 +697,10 @@ export default function RequesterJobDetailPage() {
     canRate,
     dispute,
     canEdit,
+    canCancel,
+    cancelCheckedIn,
+    cancelCallOutFeeCents,
+    cancelRefundCents,
     paymentAvailable,
     refund,
     postGrabCancel,
@@ -927,81 +983,136 @@ export default function RequesterJobDetailPage() {
           </p>
         </Card>
       )}
-      {/* 改价 / 取消入口（#394）只对 open 的单显示；被 Grab、取消后整块
-          消失（loader 重读后 canEdit 变 false）。 */}
-      {canEdit && (
+      {/* 改价 / 取消入口（#394 改价只对 open；#784 起取消在 Assignment
+          处于 grabbed / checkedIn 时也显示，canCancel）：改价表单消失后
+          取消入口和确认块仍在（evidenceSubmitted 及之后两者都消失）。 */}
+      {(canEdit || canCancel) && (
         <Card>
           <h2 className="text-base font-semibold">
             {t(lang, "requester.jobDetail.manage.title")}
           </h2>
           <div className="mt-3 flex flex-col gap-4">
-            <Form
-              method="post"
-              className="flex flex-col gap-4 sm:flex-row sm:items-start"
-            >
-              <input type="hidden" name="intent" value="changePrice" />
-              <div className="flex-1">
-                <Field
-                  label={t(lang, "requester.jobDetail.changePrice.label")}
-                  error={priceErrorText}
+            {canEdit && (
+              <Form
+                method="post"
+                className="flex flex-col gap-4 sm:flex-row sm:items-start"
+              >
+                <input type="hidden" name="intent" value="changePrice" />
+                <div className="flex-1">
+                  <Field
+                    label={t(lang, "requester.jobDetail.changePrice.label")}
+                    error={priceErrorText}
+                  >
+                    {(control) => (
+                      <MoneyInput
+                        {...control}
+                        name="price"
+                        value={price}
+                        onChange={(event) => setPrice(event.target.value)}
+                      />
+                    )}
+                  </Field>
+                </div>
+                {/* secondary：改价不是主操作（MASTER.md 第 4 节的 accent 只给
+                    Worker 抢单，页面的 primary 已是「确认验收」场景）。 */}
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  disabled={priceSubmitDisabled}
                 >
-                  {(control) => (
-                    <MoneyInput
-                      {...control}
-                      name="price"
-                      value={price}
-                      onChange={(event) => setPrice(event.target.value)}
-                    />
-                  )}
-                </Field>
+                  {t(lang, "requester.jobDetail.changePrice.submit")}
+                </Button>
+              </Form>
+            )}
+            {canCancel && (
+              <div>
+                <Button
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => setCancelOpen(true)}
+                >
+                  {t(lang, "requester.jobDetail.cancelJob.submit")}
+                </Button>
               </div>
-              {/* secondary：改价不是主操作（MASTER.md 第 4 节的 accent 只给
-                  Worker 抢单，页面的 primary 已是「确认验收」场景）。 */}
-              <Button
-                type="submit"
-                variant="secondary"
-                disabled={priceSubmitDisabled}
-              >
-                {t(lang, "requester.jobDetail.changePrice.submit")}
-              </Button>
-            </Form>
-            <div>
-              <Button
-                variant="destructive"
-                disabled={busy}
-                onClick={() => setCancelOpen(true)}
-              >
-                {t(lang, "requester.jobDetail.cancelJob.submit")}
-              </Button>
-            </div>
+            )}
           </div>
-          {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明退款两行金额；
-              POST 用 useSubmit 提交到本路由（action "."，同验收的理由）。 */}
-          <ConfirmDialog
-            open={cancelOpen}
-            onOpenChange={setCancelOpen}
-            tone="destructive"
-            title={t(lang, "requester.jobDetail.cancelJob.confirmTitle")}
-            confirmLabel={t(lang, "requester.jobDetail.cancelJob.submit")}
-            cancelLabel={t(lang, "common.ui.cancel")}
-            onConfirm={() => {
-              const formData = new FormData();
-              formData.set("intent", "cancel");
-              submit(formData, { method: "post", action: "." });
-            }}
-          >
-            <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
-            <div className="mt-2 flex flex-col gap-1">
-              <div className="flex items-baseline justify-between gap-4">
-                <span>{priceLabels.jobPrice}</span>
-                <Money cents={jobPriceCents} lang={lang} />
-              </div>
-              <div className="flex items-baseline justify-between gap-4">
-                <span>{priceLabels.serviceFee}</span>
-                <Money cents={serviceFeeCents} lang={lang} />
-              </div>
-            </div>
-          </ConfirmDialog>
+          {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额；POST 用
+              useSubmit 提交到本路由（action "."，同验收的理由）。 */}
+          {canCancel && (
+            <ConfirmDialog
+              open={cancelOpen}
+              onOpenChange={setCancelOpen}
+              tone="destructive"
+              title={t(lang, "requester.jobDetail.cancelJob.confirmTitle")}
+              confirmLabel={t(lang, "requester.jobDetail.cancelJob.submit")}
+              cancelLabel={t(lang, "common.ui.cancel")}
+              onConfirm={() => {
+                const formData = new FormData();
+                formData.set("intent", "cancel");
+                submit(formData, { method: "post", action: "." });
+              }}
+            >
+              {/* Grab 后（#784）：按 Check-in 前后写明资金后果，金额行复用
+                  取消后金额卡的标签（取消结算卡，#893）——确认时看到的行
+                  就是取消后页面上的行；Service Fee 不退（ADR 0004）。Call-out
+                  Fee 为 0（没签到 / 签到没带定位）时不出该行，同结算卡。 */}
+              {cancelCallOutFeeCents !== null && cancelRefundCents !== null ? (
+                <>
+                  <p>
+                    {t(
+                      lang,
+                      cancelCheckedIn
+                        ? "requester.jobDetail.cancelJob.afterCheckInBody"
+                        : "requester.jobDetail.cancelJob.afterGrabBody",
+                    )}
+                  </p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    {cancelCallOutFeeCents > 0 && (
+                      <div className="flex items-baseline justify-between gap-4">
+                        <span>
+                          {t(
+                            lang,
+                            "requester.jobDetail.postGrabCancel.callOutFee",
+                          )}
+                        </span>
+                        <Money cents={cancelCallOutFeeCents} lang={lang} />
+                      </div>
+                    )}
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span>
+                        {t(lang, "requester.jobDetail.postGrabCancel.refund")}
+                      </span>
+                      <Money cents={cancelRefundCents} lang={lang} />
+                    </div>
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span>
+                        {t(
+                          lang,
+                          "requester.jobDetail.postGrabCancel.serviceFeeKept",
+                        )}
+                      </span>
+                      <Money cents={serviceFeeCents} lang={lang} />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                /* open（Grab 前，#394）：照旧退款两行金额。 */
+                <>
+                  <p>{t(lang, "requester.jobDetail.cancelJob.refundBody")}</p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span>{priceLabels.jobPrice}</span>
+                      <Money cents={jobPriceCents} lang={lang} />
+                    </div>
+                    <div className="flex items-baseline justify-between gap-4">
+                      <span>{priceLabels.serviceFee}</span>
+                      <Money cents={serviceFeeCents} lang={lang} />
+                    </div>
+                  </div>
+                </>
+              )}
+            </ConfirmDialog>
+          )}
         </Card>
       )}
       {/* 取消成功（302 回本页、loader 重读）后显示退款金额：Job 价格与

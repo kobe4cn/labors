@@ -147,6 +147,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
+  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
+  // 标签（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
+  "requester.jobDetail.cancelJob.afterGrabBody":
+    "Worker 还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
+  "requester.jobDetail.cancelJob.afterCheckInBody":
+    "Worker 已签到，取消将支付本次上门的 Call-out Fee 给 Worker、退回余额，平台服务费不退：",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」

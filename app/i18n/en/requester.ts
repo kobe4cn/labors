@@ -169,6 +169,14 @@ export default {
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.refundBody":
     "Cancelling will refund what you paid for this job:",
+  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
+  // 标签（与取消后的金额卡一致）——Check-in 前退还 + Service Fee 不退
+  // 两行，Check-in 后 Call-out Fee 付给 Worker、退回余额、Service Fee
+  // 不退三行（ADR 0004：Service Fee 一律不退，分行展示不加合计）。
+  "requester.jobDetail.cancelJob.afterGrabBody":
+    "The worker hasn't checked in yet. Cancelling will refund the job price held for this job; the Service Fee is not refunded:",
+  "requester.jobDetail.cancelJob.afterCheckInBody":
+    "The worker has checked in. Cancelling will pay the Call-out Fee for the visit to the worker and refund the rest; the Service Fee is not refunded:",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "Refunded",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
