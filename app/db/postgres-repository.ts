@@ -804,6 +804,7 @@ export class PostgresRepository implements Repository {
     workerId: string,
     at: Date,
     limits?: { maxConcurrent: number },
+    expectedPrice?: Cents,
   ): Promise<Assignment | undefined> {
     return this.db.transaction(async (tx) => {
       // 同一 Worker 的 Grab 串行化（#479）：事务级 advisory lock，事务
@@ -814,16 +815,30 @@ export class PostgresRepository implements Repository {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${workerId}))`);
       // 先读目标 Job：不存在或已不是 open 直接返回 undefined（语义同
       // 下面的条件 UPDATE 抢空），同时拿重叠检查要用的 Time Window。
+      // #854 起加 price 并锁 Job 行（FOR UPDATE）：改价事务持锁未提交
+      // 时 claimJob 在这里阻塞，提交后读到新价格报 priceChanged——
+      // 改价插不进「读到价格」和「占单」之间。锁排在 advisory lock
+      // 之后，改价走 transitionOpenJobWithEntries（不拿 advisory lock），
+      // 不会形成锁环。
       const target = await tx
         .select({
           requesterId: schema.jobs.requesterId,
+          price: schema.jobs.price,
           timeWindowStart: schema.jobs.timeWindowStart,
           timeWindowEnd: schema.jobs.timeWindowEnd,
         })
         .from(schema.jobs)
-        .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.status, "open")));
+        .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.status, "open")))
+        .for("update");
       if (target.length === 0) {
         return undefined;
+      }
+      // #854：Worker 看到的价格（expectedPrice）与当前 price 不等时
+      // 拒绝（code priceChanged），在事务内抛错回滚、不建 Assignment，
+      // Job 保持 open。顺序在 open 检查之后（已被抢走的 Job 照旧返回
+      // undefined）、重叠检查之前，与内存 fake 一致（契约用例锁定）。
+      if (expectedPrice !== undefined && target[0].price !== expectedPrice) {
+        throw new GrabRejectedError("priceChanged");
       }
       // #479：该 Worker 有进行中 Assignment 的 Time Window 与这张重叠
       //（半开区间 [start, end)，首尾相接不算）就拒绝，抛错让整个事务
@@ -876,11 +891,21 @@ export class PostgresRepository implements Repository {
         }
       }
       // 条件 UPDATE 抢占：只有仍为 open 才置为 grabbed，
-      // 并发的第二次会更新 0 行而失败（ADR 0005）。
+      // 并发的第二次会更新 0 行而失败（ADR 0005）。#854 起传了
+      // expectedPrice 时再加一条 price 条件兜底（写法同下面的
+      // transitionOpenJobWithEntries，防改价与抢占的并发覆盖）。
       const grabbed = await tx
         .update(schema.jobs)
         .set({ status: "grabbed" })
-        .where(and(eq(schema.jobs.id, jobId), eq(schema.jobs.status, "open")))
+        .where(
+          and(
+            eq(schema.jobs.id, jobId),
+            eq(schema.jobs.status, "open"),
+            ...(expectedPrice !== undefined
+              ? [eq(schema.jobs.price, expectedPrice)]
+              : []),
+          ),
+        )
         .returning({ requesterId: schema.jobs.requesterId });
       if (grabbed.length === 0) {
         return undefined;
