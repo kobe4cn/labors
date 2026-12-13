@@ -159,6 +159,63 @@ describe("jobExpiryRule（advanceToNow 注入 dueRules）", () => {
     expect(await marketplace.getLedger()).toHaveLength(2);
   });
 
+  it("#777 决定 A：开始前 Abandonment 回到 open 的 Job 到点过期：Service Fee 随 Job 价格照退、Worker 与平台都不留钱", async () => {
+    const { clock, repo, marketplace } = await setup();
+    // publishInput 发到 plumbing：预置要求 plumber（#717），先给 w1 造一张有效的
+    await repo.createWorkerCredential({
+      id: "wc-plumber-abandoned",
+      workerId: "w1",
+      typeId: "plumber",
+      licenceNumber: "PL-ABANDONED",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const assignment = await marketplace.grab("w1", job.id);
+
+    // 放弃发生在窗口开始前：clock 还停在 NOW（12-08 08:00Z）
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+
+    clock.set(START);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    // 发布两笔 + 过期退款恰好两笔（Job 价格 10_000、Service Fee 530）
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(4);
+    expect(entries[2]).toMatchObject({
+      at: START,
+      from: `SECURED:${job.id}`,
+      to: "REQUESTER:r1",
+      amount: 10_000,
+      jobId: job.id,
+      memo: "Refund Secured Amount",
+    });
+    expect(entries[3]).toMatchObject({
+      at: START,
+      from: "FEE",
+      to: "REQUESTER:r1",
+      amount: 530,
+      jobId: job.id,
+      memo: "Refund Service Fee",
+    });
+    // 整单退干净：托管、Service Fee、Requester 余额归零，Worker 不留钱
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+    expect(after.get("PAYABLE:w1") ?? 0).toBe(0);
+    expect(after.get("PAIDOUT:w1") ?? 0).toBe(0);
+  });
+
   it("已取消的 Job 不动：取消时退过款，过期规则不再追加", async () => {
     const { clock, marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
