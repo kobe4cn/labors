@@ -40,7 +40,8 @@
 //   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
 //   立即退回返工、不动钱）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
-//   listPayouts / getLedger / guaranteeWarrantyClaim（#331，Guarantee
+//   listPayouts / getLedger / grantAdditionalBonus（#1018，发放即写
+//   账本）/ guaranteeWarrantyClaim（#331，Guarantee
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
 //   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
@@ -118,6 +119,11 @@
 //   Organization 错误也在这层映射成 4xx（见 organizationErrorResponse）。
 import { data } from "react-router";
 
+import {
+  type AdditionalBonus,
+  AdditionalBonusWorkerNotFoundError,
+  isAdditionalBonusInputError,
+} from "../core/additional-bonus";
 import { assignmentViewFor } from "../core/assignment-view";
 import {
   ChatAccessError,
@@ -484,6 +490,16 @@ export interface Commands {
   listWorkerMarks(opts?: OnBehalfOfOpts): Promise<RequesterMark[]>;
   /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
+  /**
+   * 财务 Operator（ADR 0006）发放 Additional Bonus（#1018）：操作者
+   * 记录为会话用户，不接 operatorId 参数。workerId / amount / reason
+   * 的业务校验在 core：目标不是 Worker 账号 404、金额或原因不合法 400。
+   */
+  grantAdditionalBonus(
+    workerId: string,
+    amount: string,
+    reason: string,
+  ): Promise<AdditionalBonus>;
   /** Operator 推进到期规则。 */
   advanceToNow(): Promise<void>;
   /** 财务 Operator（ADR 0006）查已发生的 Payout。 */
@@ -633,6 +649,21 @@ function isRequesterMarkKind(value: unknown): value is RequesterMarkKind {
 function requesterMarkErrorResponse(error: unknown): unknown {
   if (error instanceof RequesterMarkWorkerNotFoundError) {
     return data(null, { status: 404 });
+  }
+  throw error;
+}
+
+/**
+ * core 的 Additional Bonus 错误映射成 HTTP 状态（#1018）：目标不是
+ * Worker 账号（不存在、形状不对、角色不符）404；金额或原因不合法
+ * 400。其余错误原样抛出（写法同 requesterMarkErrorResponse）。
+ */
+function additionalBonusErrorResponse(error: unknown): unknown {
+  if (error instanceof AdditionalBonusWorkerNotFoundError) {
+    return data(null, { status: 404 });
+  }
+  if (isAdditionalBonusInputError(error)) {
+    return data(null, { status: 400 });
   }
   throw error;
 }
@@ -1307,6 +1338,21 @@ export function commandsFor(
     async runPayout() {
       denyIfNotFinance();
       return marketplace.runPayout(user.id);
+    },
+    async grantAdditionalBonus(workerId, amount, reason) {
+      // 只有财务能发（ADR 0006）：发放即写账本，归财务。403 抛出不
+      // return；operatorId 取会话用户，调用方夹带不进来。
+      denyIfNotFinance();
+      try {
+        return await marketplace.grantAdditionalBonus(
+          user.id,
+          workerId,
+          amount,
+          reason,
+        );
+      } catch (error) {
+        throw additionalBonusErrorResponse(error);
+      }
     },
     async advanceToNow() {
       denyIfNot("operator");

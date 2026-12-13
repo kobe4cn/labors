@@ -143,6 +143,8 @@ test.describe.serial("主链路", () => {
   let disputeAssignmentId = "";
   /** requester-1 的 no-warranty open Job id（#739 拉黑过滤的断言用）。 */
   let noWarrantyJobId = "";
+  /** 别的 Requester（OTHER_REQUESTER_PHONE）发的 Job id（#637 ?from= 反例用）。 */
+  let otherRequesterJobId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -858,12 +860,62 @@ test.describe.serial("主链路", () => {
       role: "requester",
     });
     const otherJob = await publishE2eJob(other.id);
+    otherRequesterJobId = otherJob.id;
     const foreign = await page.goto(`/requester/jobs/${otherJob.id}`);
     expect(foreign?.status()).toBe(404);
     await expect(
       page.getByRole("heading", { name: "Page not found" }),
     ).toBeVisible();
     await expect(page.getByText("E2E main flow job")).toHaveCount(0);
+  });
+
+  // #637 Browser check 第 2、3 步：发布页 ?from= 预填。预填只看
+  // job.requesterId === user.id，不需要 Job 过期、也不提交表单，所以夹具
+  // 发一张 requester-1 的 open 单即可。第 1 步（开工后放弃过期的详情页
+  // 提示与「重新发布」链接）不在这里：夹具时间窗从明天起，推不到开工后
+  //（同 #631 的限制），由 app/routes/requester.jobs.$jobId.test.ts 的
+  // loader 用例与 requester.jobs.$jobId.render.test.tsx 的 render 用例覆盖。
+  test("发布页 ?from=：本人的单预填，不存在的 id 与别人的单不预填（#637）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E republish source job");
+    const tomorrowNz = (() => {
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    })();
+
+    // (a) 本人的单：标题、描述、价格、地址四字段与原单一致，日期仍是默认的明天。
+    await page.goto(`/requester/jobs/new?from=${job.id}`);
+    const title = page.getByLabel("Job title");
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("E2E republish source job");
+    await expect(page.getByLabel("Description")).toHaveValue(
+      "Job published by the e2e main-flow fixture.",
+    );
+    await expect(page.getByLabel("Job price")).toHaveValue("120.00");
+    await expect(page.getByLabel("Street address")).toHaveValue(
+      "1 Smoke Test Lane",
+    );
+    await expect(page.getByLabel("Suburb")).toHaveValue("Mount Wellington");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
+    await expect(page.getByLabel("Postcode")).toHaveValue("1060");
+    await expect(page.getByLabel("Date", { exact: true })).toHaveValue(
+      tomorrowNz,
+    );
+
+    // (b) 不存在的 id：页面正常渲染（200），标题输入框为空。
+    const missing = await page.goto("/requester/jobs/new?from=not-a-real-id");
+    expect(missing?.status()).toBe(200);
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("");
+
+    // (c) 别的 Requester 的单（上面 404 用例发的）：同样不预填。
+    expect(otherRequesterJobId).not.toBe("");
+    const foreign = await page.goto(
+      `/requester/jobs/new?from=${otherRequesterJobId}`,
+    );
+    expect(foreign?.status()).toBe(200);
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("");
   });
 
   // Organization 名义的 Job（#767 拆 2+3，票面 Browser check）：admin
@@ -3374,6 +3426,47 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1170：Operator Job 列表 / 详情 zh-CN 术语统一——「Job 价格」→「工单
+  // 价格」、「Worker」→「工人」、详情页「当前接单工人」。同上一条：走真实
+  // /lang action 切语言，断言完切回英文，不把语言偏好漏给后面的步骤。
+  // 表格在 xl（1280）起显示（#1059），桌面视口 1280 宽正好是表格；表头按
+  // 元素断言（#1101），不整页搜「Job / Worker」（工单标题是英文用户内容）。
+  test("Operator Job 列表 / 详情：zh-CN 显示「工单价格」「工人」「当前接单工人」", async ({
+    page,
+  }) => {
+    await login(page, "+64210000005", "/operator/jobs");
+    await switchLang(page, "zh-CN", "/operator/jobs");
+    await expect(
+      page.getByRole("columnheader", { name: "工单价格" }),
+    ).toBeVisible();
+    await expect(page.getByRole("columnheader", { name: "工人" })).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "Category" }),
+    ).toBeVisible();
+    // 旧文案的表头不再出现（只在表头范围里否定，标题列是用户内容不受影响）。
+    await expect(
+      page.getByRole("columnheader", { name: "Job 价格" }),
+    ).toHaveCount(0);
+    await expect(page.getByRole("columnheader", { name: "Worker" })).toHaveCount(0);
+
+    // 详情页：用主链路那张单（此刻 worker-1 抢着、还是 grabbed，见下一条
+    // #301），「当前接单工人」小节只在已有 Assignment 时渲染。不另发单：
+    // 多一张没结的单会改掉后面 Worker 收入页写死的锁定中金额（#686）。
+    await page.goto(`/operator/jobs/${jobId}`);
+    await expect(
+      page.getByRole("heading", { name: "当前接单工人" }),
+    ).toBeVisible();
+    await expect(page.getByText("工单价格", { exact: true })).toBeVisible();
+
+    await switchLang(page, "en", "/operator/jobs");
+    await expect(
+      page.getByRole("columnheader", { name: "Worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "Job price" }),
+    ).toBeVisible();
+  });
+
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
   // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
@@ -3958,6 +4051,46 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toHaveCount(0);
+  });
+
+  // #1169（票面 Browser check）：Operator 主体与评分字典的 zh-CN 术语
+  // 统一。operator-1（finance，#376 用例末已登录，发码 60 秒限频不再
+  // 登录）切 zh-CN：payouts 统计卡「待打款工人」、历史表头「工人数」，
+  // 页面上不再有单独的「Worker」字典文案；tiers 页描述是含「工人 Tier」
+  // 的新句子（不再有「档位」）；侧栏 aria-label 是「运营主导航」。放在
+  // #376 之后：历史里有行、表头可见，待打款已清零。看完切回 en，不把
+  // 语言偏好漏给后面的 #814 用例。
+  test("Operator 页 zh-CN：字典不再混英文术语，「档位」改回 Tier（#1169）", async () => {
+    const page = operatorPage!;
+    await switchLang(page, "zh-CN", "/operator/payouts");
+
+    const cards = page.locator("div.grid > div");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(1)).toContainText("待打款工人");
+
+    const historySection = page.locator("section", {
+      has: page.getByRole("heading", { name: "打款历史" }),
+    });
+    await expect(
+      historySection.getByRole("columnheader", { name: "工人数" }),
+    ).toBeVisible();
+    // 旧文案「待打款 Worker」「Worker 数」不再出现（种子账号显示名
+    // Worker 1 是用户内容，不整页搜 Worker）。
+    await expect(page.getByText("待打款 Worker")).toHaveCount(0);
+    await expect(page.getByText("Worker 数")).toHaveCount(0);
+
+    await page.goto("/operator/tiers");
+    // 正面断言整句新描述：档位改回 Tier 后旧句子不会再现。
+    await expect(
+      page.getByText("设置四个工人 Tier 各自的晋升条件与并发接单上限。"),
+    ).toBeVisible();
+    await expect(page.getByText("档位")).toHaveCount(0);
+
+    await expect(
+      page.getByRole("navigation", { name: "运营主导航" }),
+    ).toBeVisible();
+
+    await switchLang(page, "en", "/operator/tiers");
   });
 
   // #814（票面 Browser check）：payouts 页 390 窄屏。operator-1（finance）

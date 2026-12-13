@@ -157,6 +157,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const assignment = assignments.find(
     (a) => a.jobId === job.id && a.abandonedAt === undefined,
   );
+  // 重新发布（#637）：只有本人的单且已过期才给链接——发布页只在
+  // requesterId === user.id 时按 ?from= 预填，Organization Member 代看的
+  // 单不显示链接，点了只会看到空表单。提示只在开工后 Abandonment 过期
+  // 时显示：withdrawn + abandonedAt 有值还要 >= timeWindow.start——开工
+  // 前放弃的 Assignment 也是 withdrawn + abandonedAt（#631），Job 回到
+  // open、之后没人抢而过期的单没有「Service Fee 不退」一说，只显示
+  // 链接。assignments 已由 loadRequesterJobAccess 带出，不另查库。
+  const canRepublish =
+    job.status === "expired" && access.onBehalfOf === undefined;
+  const abandonedAfterStart = assignments.some(
+    (a) =>
+      a.jobId === job.id &&
+      a.status === "withdrawn" &&
+      a.abandonedAt !== undefined &&
+      a.abandonedAt >= job.timeWindow.start,
+  );
   // 内容翻译（#807）：标题 / 描述 / 完工说明按阅读者语言取译文，逐个
   // 串行 await（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，
   // 并发会占满连接池）。同语言、没配 Key、翻译失败都返回 undefined，
@@ -432,6 +448,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     paymentAvailable: isPaymentGatewayAvailable(),
     refund,
     postGrabCancel,
+    // 重新发布（#637）：链接 href 要 job.id，从 loader 下发（组件不用
+    // useParams，渲染数据统一走 loader）。
+    jobId: job.id,
+    canRepublish,
+    abandonedAfterStart,
   };
 }
 
@@ -925,6 +946,9 @@ export default function RequesterJobDetailPage() {
     paymentAvailable,
     refund,
     postGrabCancel,
+    jobId,
+    canRepublish,
+    abandonedAfterStart,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1437,6 +1461,31 @@ export default function RequesterJobDetailPage() {
               <Money cents={postGrabCancel.serviceFeeCents} lang={lang} />
             </div>
           </div>
+        </Card>
+      )}
+      {/* 重新发布（#637）：过期单给「重新发布」链接（发布页按 ?from=
+          预填原内容，日期 / 时段重新选）；开工后 Abandonment 过期的另外
+          提示退款说明（工单价格与 Service Fee 分开写，ADR 0004）。开工前
+          放弃、之后没人抢而过期的单只显示链接。Organization Member 代看
+          的单不显示链接（loader 的 canRepublish 已挡），退款提示照常显示。 */}
+      {(canRepublish || abandonedAfterStart) && (
+        <Card>
+          {abandonedAfterStart && (
+            <p className="text-sm text-muted-foreground">
+              {t(lang, "requester.jobDetail.republish.hint")}
+            </p>
+          )}
+          {canRepublish && (
+            <div className={abandonedAfterStart ? "mt-3" : undefined}>
+              <Button
+                as="link"
+                variant="secondary"
+                to={`/requester/jobs/new?from=${jobId}`}
+              >
+                {t(lang, "requester.jobDetail.republish.link")}
+              </Button>
+            </div>
+          )}
         </Card>
       )}
       {/* 409 的冲突文案放在操作区外：409 时会强制重读 loader，状态已被别处

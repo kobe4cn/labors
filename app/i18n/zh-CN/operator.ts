@@ -4,11 +4,11 @@
 import enOperator from "../en/operator";
 
 const zhCN: Record<keyof typeof enOperator, string> = {
-  "operator.shell.navLabel": "Operator 主导航",
+  "operator.shell.navLabel": "运营主导航",
   "operator.user.operator-2": "运营 2",
   "operator.categories.metaTitle": "Category · Labors",
   "operator.categories.title": "Category",
-  "operator.categories.description": "平台维护的 Job Category，按列表顺序展示。",
+  "operator.categories.description": "平台维护的工单 Category，按列表顺序展示。",
   "operator.categories.column.name": "Category",
   "operator.categories.column.callOutFee": "Call-out Fee",
   "operator.categories.column.minPhotos": "最少照片",
@@ -23,7 +23,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // Category 编辑页（#180）
   "operator.categoryEdit.metaTitle": "编辑 Category · Labors",
   "operator.categoryEdit.description":
-    "修改只影响之后发布的 Job；已发布的 Job 仍按发布时保存的参数计算。",
+    "修改只影响之后发布的工单；已发布的工单仍按发布时保存的参数计算。",
   "operator.categoryEdit.section.parameters": "参数",
   "operator.categoryEdit.field.callOutFee": "Call-out Fee",
   "operator.categoryEdit.field.minPhotos": "最少照片",
@@ -39,7 +39,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   // 停用 / 重新启用（#337）：停用后不能用于发布新 Job，已有 Job 不受影响。
   "operator.categoryEdit.section.status": "状态",
   "operator.categoryEdit.statusHelp":
-    "停用后不能再选该 Category 发布新 Job；已发布的 Job 不受影响。",
+    "停用后不能再选该 Category 发布新工单；已发布的工单不受影响。",
   "operator.categoryEdit.deactivate": "停用",
   "operator.categoryEdit.activate": "启用",
   "operator.categoryEdit.error.invalid": "输入不合法。",
@@ -56,7 +56,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.categoryNew.metaTitle": "新增 Category · Labors",
   "operator.categoryNew.title": "新增 Category",
   "operator.categoryNew.description":
-    "新建的 Category 立即启用并排在现有 Category 最后，发布 Job 时马上可以选中。",
+    "新建的 Category 立即启用并排在现有 Category 最后，发布工单时马上可以选中。",
   "operator.categoryNew.section.identity": "标识",
   "operator.categoryNew.field.id": "Key（id）",
   "operator.categoryNew.field.idHelp":
@@ -78,7 +78,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentialTypes.metaTitle": "资质类型 · Labors",
   "operator.credentialTypes.title": "资质类型",
   "operator.credentialTypes.description":
-    "维护 Worker 可以持有的资质类型；停用只是不再被新使用，不会删除。",
+    "维护工人可以持有的资质类型；停用只是不再被新使用，不会删除。",
   "operator.credentialTypes.column.id": "Key（id）",
   "operator.credentialTypes.column.nameEn": "名称（英文）",
   "operator.credentialTypes.column.nameZhCn": "名称（简体中文）",
@@ -108,9 +108,9 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.credentials.metaTitle": "资质审核 · Labors",
   "operator.credentials.title": "资质审核",
   "operator.credentials.description":
-    "Worker 提交的待审核资质申请，按提交时间从早到晚排。",
+    "工人提交的待审核资质申请，按提交时间从早到晚排。",
   "operator.credentials.typesLink": "资质类型",
-  "operator.credentials.column.worker": "Worker",
+  "operator.credentials.column.worker": "工人",
   "operator.credentials.column.type": "资质",
   "operator.credentials.column.licence": "执照号",
   "operator.credentials.column.submittedAt": "提交时间",
@@ -136,7 +136,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.tiers.metaTitle": "Tier 规则 · Labors",
   "operator.tiers.title": "Tier 规则",
   "operator.tiers.description":
-    "设置四个 Worker 档位各自的晋升条件与并发 Assignment 上限。",
+    "设置四个工人 Tier 各自的晋升条件与并发接单上限。",
   "operator.tiers.navLink": "Tier 规则",
   "operator.tiers.tier.newcomer": "新人",
   "operator.tiers.tier.skilled": "熟练",
@@ -156,16 +156,16 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.metaTitle": "打款与对账 · Labors",
   "operator.payouts.title": "打款与对账",
   "operator.payouts.description":
-    "把所有已验收、未打款的 Job 价格一次打给对应 Worker。",
+    "把所有已验收、未打款的工单价格一次打给对应工人。",
   "operator.payouts.testMode": "测试打款",
   "operator.payouts.stat.payableTotal": "待打款总额",
-  "operator.payouts.stat.workerCount": "待打款 Worker",
+  "operator.payouts.stat.workerCount": "待打款工人",
   "operator.payouts.stat.lastPayoutAt": "上次打款",
   "operator.payouts.placeholder": "—",
   "operator.payouts.history.title": "打款历史",
   "operator.payouts.column.time": "时间",
   "operator.payouts.column.runBy": "执行人",
-  "operator.payouts.column.workers": "Worker 数",
+  "operator.payouts.column.workers": "工人数",
   "operator.payouts.column.total": "总金额",
   "operator.payouts.empty": "还没有打款记录",
   "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
@@ -176,7 +176,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.runLoading": "打款中…",
   "operator.payouts.nothingToPay": "还没有待打款余额。",
   "operator.payouts.confirm.title": "确认打款",
-  "operator.payouts.confirm.workers": "打款 Worker：",
+  "operator.payouts.confirm.workers": "打款工人：",
   "operator.payouts.confirm.payableTotal": "应付总额：",
   "operator.payouts.confirm.recoveredTotal": "扣回 Recovery：",
   "operator.payouts.confirm.payPrefix": "实付总额：",
