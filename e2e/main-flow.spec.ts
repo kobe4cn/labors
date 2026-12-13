@@ -1842,7 +1842,11 @@ test.describe.serial("主链路", () => {
 
       // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
       // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
-      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      // ☰ 的 aria-label 随 mobileOpen 在 Expand / Collapse 文案间切换
+      //（#813 起就是如此），所以按「已收起」状态的名字定义 locator，
+      // 只在浮层收起后复用它（断言焦点回到 ☰、再次展开，#1057）。
+      const expandButton = page.getByRole("button", { name: "Expand sidebar" });
+      await expandButton.click();
       await expect(nav).toBeVisible();
       const box = await nav.boundingBox();
       expect(box).not.toBeNull();
@@ -1853,14 +1857,26 @@ test.describe.serial("主链路", () => {
       const mask = page.locator("div.fixed.inset-0");
       await expect(mask).toBeVisible();
 
-      // 点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层盖住，
-      // hit-target 检查过不去，点右侧未被盖住的区域（x=320）。
+      // #1058：打开后焦点落在浮层里第一个导航项上（键盘用户不用 Tab
+      // 走过整页才能到导航）；按 Esc 关闭后浮层隐藏，焦点还给 ☰。
+      await expect(nav.getByRole("link").first()).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(nav).toBeHidden();
+      await expect(expandButton).toBeFocused();
+
+      // 再展开，点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层
+      // 盖住，hit-target 检查过不去，点右侧未被盖住的区域（x=320）；
+      // 关闭后焦点同样回到 ☰（#1058）。
+      await expandButton.click();
+      await expect(nav).toBeVisible();
       await mask.click({ position: { x: 320, y: 400 } });
       await expect(nav).toBeHidden();
+      await expect(expandButton).toBeFocused();
 
       // 再展开，点导航项（Settings → /operator/categories）：跳到对应
-      // 页面，浮层收起（整页导航后 mobileOpen 回到初值）。
-      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      // 页面，浮层收起（整页导航后 mobileOpen 回到初值；整页跳转页面
+      // 重载，不要求焦点回到 ☰，#1058）。
+      await expandButton.click();
       await expect(nav).toBeVisible();
       await nav.getByRole("link", { name: "Settings" }).click();
       await expect(page).toHaveURL(/\/operator\/categories$/);
@@ -4072,7 +4088,7 @@ test.describe.serial("主链路", () => {
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
   // 言；用 worker-2 抢单，不占 worker-1 的并发名额（写法同上一条中文
   // 内容用例）。
-  test("Operator Job 列表：全部 / 待确认 / 进行中筛选（#839）", async () => {
+  test("Operator Job 列表：全部 / 可抢 / 进行中筛选（#839）", async () => {
     const page = operatorPage!;
     const openJob = await publishE2eJob(
       "requester-1",
@@ -4113,7 +4129,7 @@ test.describe.serial("主链路", () => {
     await expect(openRow).toContainText("Not assigned");
     await expect(goingRow).toContainText("Assigned");
 
-    // 筛选 Open：只剩待确认的单（checkedIn 的那张不在），链接带
+    // 筛选 Open：只剩可抢的单（checkedIn 的那张不在），链接带
     // aria-current。
     await page
       .getByRole("navigation", { name: "Filter by status" })
