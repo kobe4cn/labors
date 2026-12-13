@@ -83,7 +83,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 ## 领域与文档
 
-- 动手前读 `GLOSSARY.md`，再读和改动相关的 ADR（`docs/adr/0001`–`0005`，没有索引文件，按文件名挑）。注意 ADR 0002 的 Retention 部分已被 ADR 0004 取代。
+- 动手前读 `GLOSSARY.md`，再读和改动相关的 ADR（`docs/adr/`，没有索引文件，按文件名挑）。注意 ADR 0002 的 Retention 部分已被 ADR 0004 取代。
 - 改动与某条 ADR 冲突时，在 PR 里明确写出冲突的 ADR 编号，不要悄悄绕过（约定见 `docs/agents/domain.md`）。
 - 引入新的领域概念时先查 `GLOSSARY.md`；术语表里没有的，在 PR 里说明，不要自造近义词。
 - 涉及资金、合规的背景见 `docs/research/`。
