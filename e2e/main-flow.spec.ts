@@ -879,6 +879,28 @@ test.describe.serial("主链路", () => {
       page.getByText("E2E Organization Ltd", { exact: true }),
     ).toBeVisible();
 
+    // #986 剩余：同一详情页的 zh-CN 视角。标题与组织名是用户内容
+    // （不随语言变），按钮换成中文；Organization 标签 en / zh-CN 都是
+    // 「Organization」，不能用它区分语言，改断言「更新价格」。
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E org detail job" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("E2E Organization Ltd", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "更新价格" }),
+    ).toBeVisible();
+
+    // 切回 en，不把语言偏好漏给后面的步骤。先用英文按钮断言确认页面
+    // 已经是英文再往下改价：后面的 getByLabel / getByRole 都按英文文案
+    // 找元素（写法同 #362 发布页那段）。
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("button", { name: "Update price" }),
+    ).toBeVisible();
+
     // 改价到 NZ$110（onBehalfOf 生效）：价格明细按新价更新。
     await page.getByLabel("New job price").fill("110");
     await page.getByRole("button", { name: "Update price" }).click();
