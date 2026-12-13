@@ -884,23 +884,26 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
       ]);
 
       let settled = false;
-      const pending = repo
+      // 拒绝处理器必须在创建时就挂上：claimJob 可能在 COMMIT 的响应回到
+      // 测试之前就 reject，晚挂会被 Vitest 记成未处理的拒绝而整轮失败。
+      const outcome = repo
         .claimJob(job.id, "worker-1", GRAB_AT, undefined, job.price)
         .finally(() => {
           settled = true;
-        });
+        })
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(settled).toBe(false);
       expect((await repo.getJob(job.id))?.status).toBe("open");
 
       await holder.query("COMMIT");
       released = true;
-      const rejection = await pending.then(
-        (value) => {
-          throw new Error(`claimJob 意外成功：${value?.id}`);
-        },
-        (error: unknown) => error,
-      );
+      const rejection = await outcome;
       expect(isGrabRejectedError(rejection)).toBe(true);
       if (isGrabRejectedError(rejection)) {
         expect(rejection.code).toBe("priceChanged");
@@ -1940,26 +1943,32 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(payoutResult.status).toBe("fulfilled");
 
     const entries = await repoA.listLedgerEntries();
+    const sumInto = (from: string) =>
+      entries
+        .filter(
+          (entry) =>
+            entry.from === from && entry.to === `RECOVERY:${worker.id}`,
+        )
+        .reduce((total, entry) => total + entry.amount, 0);
     // 扣回：PAYABLE:<w> → RECOVERY:<w>；核销：WRITEOFF → RECOVERY:<w>
-    let deducted = 0;
-    for (const entry of entries) {
-      if (
-        (entry.from === `PAYABLE:${worker.id}` ||
-          entry.from === "WRITEOFF") &&
-        entry.to === `RECOVERY:${worker.id}`
-      ) {
-        deducted += entry.amount;
-      }
+    const payoutDeducted = sumInto(`PAYABLE:${worker.id}`);
+    const writtenOff = sumInto("WRITEOFF");
+    const actions = await repoA.listRecoveryActions();
+    // 两种顺序都合法，各自精确断言（谁先拿到锁取决于调度）：
+    // - 先核销后 Payout：核销 10_000、扣回 0；账本 +2（核销 + 实付）。
+    // - 先 Payout 后核销：扣回 floor(10_000 × 50%) = 5_000，核销 10_000 >
+    //   剩余 5_000 被拒；账本 +2（扣回 + 实付）。
+    // 两者之和都不超过欠款。
+    if (actions.length === 1) {
+      expect(writtenOff).toBe(10_000);
+      expect(payoutDeducted).toBe(0);
+    } else {
+      expect(actions).toHaveLength(0);
+      expect(writtenOff).toBe(0);
+      expect(payoutDeducted).toBe(5_000);
     }
-    // 两种顺序：先核销后 Payout → 扣回 0、核销 10_000；先 Payout 后核销
-    // → 扣回 5_000、核销被拒（10_000 > 剩余 5_000）。合计都不超欠款。
-    expect(deducted).toBeLessThanOrEqual(10_000);
-    expect(await repoA.listRecoveryActions()).toHaveLength(
-      deducted === 10_000 ? 1 : 0,
-    );
-    // 账本长度：种子 2 条 + Payout 的实付 1 条 +（有扣回时）扣回 1 条
-    // +（核销成功时）核销 1 条
-    expect(entries.length).toBe(ledgerBefore + (deducted === 10_000 ? 2 : 3));
+    expect(writtenOff + payoutDeducted).toBeLessThanOrEqual(10_000);
+    expect(entries.length).toBe(ledgerBefore + 2);
   });
 
   it("两池并发 advanceToNow（Promise.all）：到期规则对同一时间点只执行一次", async () => {
