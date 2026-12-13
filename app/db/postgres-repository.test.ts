@@ -144,6 +144,7 @@ describePg("迁移", () => {
         "open_phase_config",
         "job_open_phases",
         "requester_worker_marks",
+        "additional_bonuses",
       ]),
     );
   });
@@ -201,6 +202,54 @@ describePg("迁移", () => {
       },
     ]);
     // 全表清空不触发行级触发器，清回测试数据。
+    await truncateAll(pool);
+  });
+
+  // additional_bonuses 的只追加触发器与金额 CHECK（#1017，触发器在
+  // 迁移 0046 里手写，不进 snapshot，只能靠用例锁住）。
+  it("additional_bonuses 只允许插入：改写与移除都被拒绝；amount ≤ 0 被 CHECK 拒", async () => {
+    // worker_id / operator_id 有 users 外键，先插两行用户
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at) VALUES
+         ('bonus-migration-worker', '+64219991001', 'worker', now()),
+         ('bonus-migration-operator', '+64219991002', 'operator', now())`,
+    );
+    await pool.query(
+      `INSERT INTO additional_bonuses (id, worker_id, amount, reason, operator_id, created_at)
+       VALUES ('bonus-migration-check', 'bonus-migration-worker', 500, 'migration check', 'bonus-migration-operator', now())`,
+    );
+    await expect(
+      pool.query(
+        "UPDATE additional_bonuses SET amount = 600 WHERE id = 'bonus-migration-check'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query("DELETE FROM additional_bonuses WHERE id = 'bonus-migration-check'"),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，行原样保留；amount ≤ 0 进不了表
+    const after = await pool.query(
+      "SELECT id, amount FROM additional_bonuses WHERE id = 'bonus-migration-check'",
+    );
+    expect(after.rows).toEqual([{ id: "bonus-migration-check", amount: "500" }]);
+    await expect(
+      pool.query(
+        `INSERT INTO additional_bonuses (id, worker_id, amount, reason, operator_id, created_at)
+         VALUES ('bonus-zero', 'bonus-migration-worker', 0, 'x', 'bonus-migration-operator', now())`,
+      ),
+    ).rejects.toThrow(/additional_bonuses_amount_check/);
+    await expect(
+      pool.query(
+        `INSERT INTO additional_bonuses (id, worker_id, amount, reason, operator_id, created_at)
+         VALUES ('bonus-negative', 'bonus-migration-worker', -1, 'x', 'bonus-migration-operator', now())`,
+      ),
+    ).rejects.toThrow(/additional_bonuses_amount_check/);
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS n FROM additional_bonuses WHERE id IN ('bonus-zero', 'bonus-negative')",
+        )
+      ).rows[0].n,
+    ).toBe(0);
     await truncateAll(pool);
   });
 
@@ -1990,6 +2039,98 @@ describePg("settleJobPayment 事务回滚（#517）", () => {
     expect((await repo.getJob(job.id))?.status).toBe("open");
     expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
     expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
+// recordAdditionalBonus 的失败回滚（#1017）：真实故障分两处注入——①
+// bonus INSERT 本身失败（金额超出 bigint，写法同 settleJobPayment 的
+// #517 用例）；②账本 INSERT 失败（临时给 ledger_entries 加 CHECK 拒绝
+// BONUS 账户）。注入手段不在 port 上，契约测不了，fake 侧在
+// app/core/fakes.test.ts 用 failNextLedgerAppend 各测各的。
+describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let workerId: string;
+  let operatorId: string;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    const worker = await repo.createUser({
+      phone: "+64219992001",
+      role: "worker",
+    });
+    const operator = await repo.createUser({
+      phone: "+64219992002",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    workerId = worker.id;
+    operatorId = operator.id;
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function newBonus() {
+    return {
+      workerId,
+      amount: 4_500,
+      reason: "Tier: senior, weekly reward",
+      operatorId,
+      at: new Date("2026-01-05T08:00:00.000Z"),
+    };
+  }
+
+  async function bonusRowCount(): Promise<number> {
+    const result = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM additional_bonuses",
+    );
+    return result.rows[0].n;
+  }
+
+  it("① bonus INSERT 失败（workerId 不存在，外键拒绝）：账本也没有条目", async () => {
+    // 账本没有指向 users 的外键，只有 bonus 那一步会失败：不管实现里两步
+    // 谁先谁后，只要不在同一事务里，账本就会留下一条孤儿条目。
+    await expect(
+      repo.recordAdditionalBonus({ ...newBonus(), workerId: "no-such-worker" }),
+    ).rejects.toThrow(/additional_bonuses/);
+    expect(await bonusRowCount()).toBe(0);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+  });
+
+  it("② 账本 INSERT 失败：additional_bonuses 也没有行", async () => {
+    // 临时约束只挡 BONUS 账户（NOT VALID：不校验既有行），finally 里
+    // 恢复，进程中途被杀也不能让测试库一直缺约束。
+    await pool.query(
+      `ALTER TABLE ledger_entries ADD CONSTRAINT tmp_no_bonus
+       CHECK (from_account <> 'BONUS') NOT VALID`,
+    );
+    try {
+      // 报错信息是 drizzle 包装的「Failed query: insert into "ledger_entries"
+      // …」（约束名在 cause 里，写法同 #517 用例按表名匹配）：失败落在
+      // 第二步账本 INSERT 上。
+      await expect(repo.recordAdditionalBonus(newBonus())).rejects.toThrow(
+        /ledger_entries/,
+      );
+      expect(await bonusRowCount()).toBe(0);
+      expect(await repo.listLedgerEntries()).toEqual([]);
+    } finally {
+      await pool.query(`ALTER TABLE ledger_entries DROP CONSTRAINT tmp_no_bonus`);
+    }
+
+    // 约束恢复后重试：两边一起落库，只记一次
+    const { bonus, entry } = await repo.recordAdditionalBonus(newBonus());
+    expect(await bonusRowCount()).toBe(1);
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toEqual([entry]);
+    expect(entry.memo).toBe(`additional-bonus:${bonus.id}`);
   });
 });
 
