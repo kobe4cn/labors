@@ -276,7 +276,7 @@ describe("/requester/address-lookup action：resolve", () => {
     expect(state.lookup!.detailsIds).toEqual(["pxid-1"]);
   });
 
-  it("suburb 为空（乡村地址）：{status:\"unmatched\"}，不回上游原名", async () => {
+  it("suburb 为空（乡村地址）：unmatched 带上游街道和邮编，suburb / city 不回上游原名", async () => {
     const { route, cookie } = await loginRequester();
     state.lookup = new FakeAddressLookup(
       [{ id: "pxid-rural", label: "123 Rural Rd, Whanganui 4471" }],
@@ -297,17 +297,28 @@ describe("/requester/address-lookup action：resolve", () => {
     )) as unknown as ActionResult;
 
     expect(result.init.status).toBe(200);
-    expect(result.data).toEqual({ status: "unmatched" });
+    // #969 部分 2（原 #955）：unmatched 也带 street / postcode 给页面
+    // 回填街道和邮编；suburb / city 的键和上游原值都不出现在响应里
+    // （查不到的 suburb 填进表单会发布出 Service Area 外的 Job，ADR 0009）。
+    expect(result.data).toEqual({
+      status: "unmatched",
+      street: "123 Rural Rd",
+      postcode: "4471",
+    });
+    expect(result.data).not.toHaveProperty("suburb");
+    expect(result.data).not.toHaveProperty("city");
+    expect(JSON.stringify(result.data)).not.toContain("Whanganui");
     expect(state.lookup!.detailsIds).toEqual(["pxid-rural"]);
   });
 
-  it("suburb 在 LINZ 表查不到：{status:\"unmatched\"}，不回上游原名", async () => {
+  it("suburb 在 LINZ 表查不到：unmatched 带上游街道和邮编，suburb / city 不回上游原名", async () => {
     const { route, cookie } = await loginRequester();
+    // street 与 suburb / city 原名不共用字面，序列化断言才查得出泄漏。
     state.lookup = new FakeAddressLookup(
-      [{ id: "pxid-x", label: "1 Nowhere St, Auckland 1062" }],
+      [{ id: "pxid-x", label: "1 Unmapped St, Nowhere, Auckland 1062" }],
       {
         "pxid-x": {
-          street: "1 Nowhere St",
+          street: "1 Unmapped St",
           suburb: "Nowhere",
           city: "Auckland",
           postcode: "1062",
@@ -322,7 +333,15 @@ describe("/requester/address-lookup action：resolve", () => {
     )) as unknown as ActionResult;
 
     expect(result.init.status).toBe(200);
-    expect(result.data).toEqual({ status: "unmatched" });
+    expect(result.data).toEqual({
+      status: "unmatched",
+      street: "1 Unmapped St",
+      postcode: "1062",
+    });
+    expect(result.data).not.toHaveProperty("suburb");
+    expect(result.data).not.toHaveProperty("city");
+    expect(JSON.stringify(result.data)).not.toContain("Nowhere");
+    expect(JSON.stringify(result.data)).not.toContain("Auckland");
   });
 });
 
@@ -361,7 +380,12 @@ describe("/requester/address-lookup action：Cache-Control", () => {
       },
     });
     const unmatched = await call({ intent: "resolve", id: "pxid-x" });
-    expect(unmatched.data).toEqual({ status: "unmatched" });
+    // #969 部分 2：unmatched 也带 street / postcode。
+    expect(unmatched.data).toEqual({
+      status: "unmatched",
+      street: "1 Nowhere St",
+      postcode: "1062",
+    });
     expect(cacheControl(unmatched)).toBe("private, no-store");
   });
 });
