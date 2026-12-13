@@ -133,6 +133,15 @@ beforeEach(() => {
 });
 
 describe("/account loader：三个角色都能进，姓名只发给本人", () => {
+  // 各角色外壳独有的导航 href（以 app/ui/role-navs.ts 为准）：Worker 底栏
+  // 「我的」、Requester 发布项、Operator 侧栏资质审核。外壳选错时本角色
+  // 标志缺失、别的角色标志出现，用例变红。
+  const SHELL_MARKS = {
+    worker: 'href="/worker/me"',
+    requester: 'href="/requester/jobs/new"',
+    operator: 'href="/operator/credentials"',
+  } as const;
+
   it.each([
     ["worker-1", "worker"],
     ["requester-1", "requester"],
@@ -151,6 +160,12 @@ describe("/account loader：三个角色都能进，姓名只发给本人", () =
     const html = renderPage(Page, data);
     expect(html).toContain('name="displayName"');
     expect(html).toContain(`value="${OLD_NAME}"`);
+
+    // 外壳是本角色的：本角色导航标志在，另外两个角色的标志都不在。
+    for (const [shellRole, mark] of Object.entries(SHELL_MARKS)) {
+      if (shellRole === role) expect(html).toContain(mark);
+      else expect(html).not.toContain(mark);
+    }
   });
 
   it("姓名为空（列为 NULL）：displayName 是空串，输入框为空", async () => {
