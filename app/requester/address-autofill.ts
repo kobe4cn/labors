@@ -52,7 +52,7 @@ function isAddressDetails(value: unknown): value is AddressDetails {
  * - `{status:"ok", address}`：返回四个字段的新值（suburb / city 已是 #829
  *   映射过的 LINZ 中心点表规范名）；
  * - `{status:"unmatched", street?, postcode?}`：只返回街道 / 邮编两个字
- *   段的新值（没带或非空串的不返回），suburb / 城市留给手动填写；带
+ *   段的新值（没带、空串或非字符串的不返回），suburb / 城市留给手动填写；带
  *   hintKey——页面显示「没能自动识别 suburb，请手动填写」（#969 部分
  *   2，原 #955：unmatched 完全不回填的收窄取消了）；
  * - 其余（unavailable、invalid、结构不对、非对象）：不改字段也不提示，
