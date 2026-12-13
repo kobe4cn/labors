@@ -127,6 +127,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.assignment.variation.error.note.required": "请填写追加内容说明。",
   "worker.assignment.variation.error.note.invalidCharacters": "说明里有无法保存的字符。",
   "worker.assignment.variation.error.note.tooLong": "说明最多 1000 字。",
+  "worker.assignment.variation.error.note.englishUnavailable":
+    "暂时无法生成英文版本，请稍后重试。",
   // Worker 放弃这单（#631 Abandonment 6/9）：确认对话框按时间分档的
   // Reliability 扣减文案（afterStart 档要写明 Job 会过期）。
   "worker.assignment.abandon.submit": "放弃这单",
