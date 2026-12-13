@@ -101,6 +101,11 @@ export interface WarrantyRepair {
   /** 超时 / 取消（#758）的时刻；进行中与 completed 的返修单没有。 */
   endedAt?: Date;
   /**
+   * 取消返修单的财务 Operator id（#884）；超时结束的返修单没有这一键
+   *（不是 null / undefined 的键），进行中同样没有。
+   */
+  cancelledBy?: string;
+  /**
    * 另派返修产生的 Recovery 满 90 天未扣回的升级时刻（#759，#460
    * 决定 Q2 = A）：升级标记记在返修单上、交 Operator 核销或催收
    *（#162），Claim 仍是 closed、不新增状态流转；未升级为空。
@@ -222,11 +227,16 @@ export interface WarrantyClaimStore {
    * 不在 assigned、Claim 不在 reassigned、id 不存在）返回 undefined，
    * 什么都不写。不记账：返修费只在占用里消失（不进
    * ACTIVE_WARRANTY_REPAIR_STATUSES），不产生退款或追偿。
+   *
+   * 第 4 个参数是取消人 id（#884），只在 `to === "cancelled"` 时写入
+   * `cancelledBy`；超时路径（timedOut）不传，传了也忽略——超时是规则
+   * 推进、没有人操作。
    */
   releaseRepair(
     repairId: string,
     to: "timedOut" | "cancelled",
     at: Date,
+    cancelledBy?: string,
   ): Promise<WarrantyRepair | undefined>;
   /** 按状态列出返修单，按指派顺序返回（超时规则用）。 */
   listRepairsByStatuses(
@@ -520,6 +530,7 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     repairId: string,
     to: "timedOut" | "cancelled",
     at: Date,
+    cancelledBy?: string,
   ): Promise<WarrantyRepair | undefined> {
     // 检查与写入之间不能有 await（同 completeRepair）：返回修单、改 Claim
     // 是一次原子写入，纯内存不会失败，也不需要回滚路径。
@@ -533,6 +544,10 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     }
     repair.status = to;
     repair.endedAt = new Date(at);
+    // 只有人操作的取消才写取消人（#884）：timedOut 不写这个键，传了也忽略
+    if (to === "cancelled" && cancelledBy !== undefined) {
+      repair.cancelledBy = cancelledBy;
+    }
     // 退回状态由 closedAt 推导（decided）：refused 不写 closedAt，退回后
     // 仍不写；timedOut 保留原来的超时时刻，不覆盖。
     claim.status = claim.closedAt === undefined ? "refused" : "timedOut";
@@ -925,7 +940,8 @@ export interface WarrantyClaims {
    * Q1 = A）：返修单 assigned → cancelled（写 endedAt）、Claim 退回指派
    * 前的 refused / timedOut（按 closedAt 推导），不记账、不退款。只有
    * `assigned` 能取消——`submitted` 的返修单已干完活等 Requester 确认，
-   * 取消会牵扯给新 Worker 付钱，不在范围。返回取消后的返修单。
+   * 取消会牵扯给新 Worker 付钱，不在范围。取消人 id 记到返修单的
+   * `cancelledBy`（#884）。返回取消后的返修单。
    */
   cancelRepair(operatorId: string, claimId: string): Promise<WarrantyRepair>;
   /** refused / timedOut 的 Claim，留给 #331 / #332 的 Operator 处理。 */
@@ -1269,7 +1285,6 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
       // 与 assignRepair 同一套读法：Operator 不是当事人，只按 id 读，
       // 不存在时同样用 AccessError 拒（不向调用方暴露 id 是否存在）。
       // operatorId 只用于留痕（操作者身份由 commands 层的会话保证）。
-      void operatorId;
       const claim = await store.get(claimId);
       if (claim === undefined) {
         throw new WarrantyClaimAccessError("claim", claimId);
@@ -1290,6 +1305,7 @@ export function createWarrantyClaims(deps: WarrantyClaimsDeps): WarrantyClaims {
         repair.id,
         "cancelled",
         clock.now(),
+        operatorId,
       );
       if (released === undefined) {
         throw new WarrantyClaimStateError(

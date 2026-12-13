@@ -1294,6 +1294,8 @@ describe("另派返修单的 5 个工作日超时（#758）", () => {
     expect(repair?.status).toBe("timedOut");
     expect(repair?.endedAt).toEqual(REPAIR_DUE);
     expect(repair?.id).toBe(repairBefore?.id);
+    // 超时是规则推进、没有人操作：不写取消人（#884）
+    expect(repair?.cancelledBy).toBeUndefined();
     // 指派前是 refused：退回 refused，closedAt 本来就没有、也不写
     const claim = await ctx.store.get(ctx.raised.id);
     expect(claim?.status).toBe("refused");
@@ -1445,6 +1447,30 @@ describe("财务取消另派返修单（#758）", () => {
     expect(claim?.closedAt).toBeUndefined();
     expect(await ctx.repo.listLedgerEntries()).toEqual(ledgerBefore);
     expect(await ctx.claims.listPending()).toEqual([claim]);
+  });
+
+  it("取消记录操作人（#884）：cancelledBy 是 cancelRepair 的 operatorId，再派新单后旧单保留、新单没有", async () => {
+    const ctx = await assignedRepairCtx(FEE);
+
+    const cancelled = await ctx.claims.cancelRepair(
+      "operator-finance-1",
+      ctx.raised.id,
+    );
+
+    expect(cancelled.cancelledBy).toBe("operator-finance-1");
+    expect(await ctx.store.getRepairByClaim(ctx.raised.id)).toEqual(cancelled);
+
+    // 同一 Claim 再派（旧单已取消、不再占用额度）：新单没有取消人，
+    // 旧单（cancelled）上的取消人不被覆盖
+    ctx.clock.advance(60_000);
+    await ctx.claims.assignRepair("operator-1", ctx.raised.id, "w2", FEE);
+    expect(
+      (await ctx.store.getRepairByClaim(ctx.raised.id))?.cancelledBy,
+    ).toBeUndefined();
+    const oldOnes = await ctx.store.listRepairsByStatuses(["cancelled"]);
+    expect(oldOnes.map((one) => one.cancelledBy)).toEqual([
+      "operator-finance-1",
+    ]);
   });
 
   it("指派前 timedOut 的 Claim：取消退回 timedOut，closedAt 保留原超时时刻（验收 2）", async () => {

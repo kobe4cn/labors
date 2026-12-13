@@ -1,0 +1,1 @@
+ALTER TABLE "warranty_repairs" ADD COLUMN "cancelled_by" text;
