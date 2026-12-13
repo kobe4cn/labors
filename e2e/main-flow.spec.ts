@@ -961,6 +961,7 @@ test.describe.serial("主链路", () => {
       .getByRole("table")
       .getByRole("row")
       .filter({ hasText: "E2E main flow job" });
+    await expect(personalRow).toHaveCount(1);
     await expect(personalRow).not.toContainText("E2E Requester Org Ltd");
 
     // 手机卡片：卡片列表在桌面视口被 md:hidden 收起来，文本断言不要求
@@ -973,6 +974,7 @@ test.describe.serial("主链路", () => {
     const personalCard = cards.locator("li", {
       hasText: "E2E main flow job",
     });
+    await expect(personalCard).toHaveCount(1);
     await expect(personalCard).not.toContainText("E2E Requester Org Ltd");
   });
 

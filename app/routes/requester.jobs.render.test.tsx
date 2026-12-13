@@ -177,11 +177,11 @@ describe("/requester/jobs 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
   });
 
-  it("Organization 列表头显示「组织」，Organization 名称照常显示（#985）", () => {
+  it("Organization 列表头在 zh-CN 保留英文专有词，Organization 名称照常显示（#985）", () => {
     const html = renderJobs(ORG_ROWS, "zh-CN");
 
-    // 译名照 design-system/labors/MASTER.md 第 6 节（「切换组织」）。
-    expect(html).toContain("组织");
+    // Organization 按术语表当专有词，与 Operator 端一致；按表头单元格断言。
+    expect(html).toMatch(/<th[^>]*>Organization<\/th>/);
     expect(html.match(/Kiwi Builders Ltd/g)).toHaveLength(2);
   });
 
