@@ -792,10 +792,11 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 不收 contentType（#138 的既有行为，本票不改）。ADR 0004：打回不
       // 动账本，只有 Acceptance 时才把钱从 SECURED 转到 PAYABLE。
       const lang = await getLang(request);
-      await commands.reject(assignment.id, {
-        reason: { text: parsed.reason, lang },
-        photos: parsed.photos,
-      });
+      await commands.reject(
+        assignment.id,
+        { reason: { text: parsed.reason, lang }, photos: parsed.photos },
+        { onBehalfOf },
+      );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛普通 Error（同 accept）：照片上传耗时期间状态可能已被推进

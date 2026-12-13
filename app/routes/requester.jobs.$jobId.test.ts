@@ -5250,6 +5250,28 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     expect(entries.some((e) => e.memo === "Acceptance")).toBe(true);
   });
 
+  it("Member 打回：302 回本页，Assignment 进入 rejected、rejections 记 1 条（onBehalfOf，#768 合进来后补接）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const org = await seedOrgUsers();
+    const { job, assignment } = await seedEvidenceSubmitted(
+      marketplace,
+      org.id,
+    );
+    const cookie = await memberCookie(commitLogin);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    const stored = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(stored?.status).toBe("rejected");
+    expect(stored?.rejections).toHaveLength(1);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
   it("Member 评分：302 回本页，评分记到该 Assignment 的 Worker 名下（raterId 是 orgId）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
     const org = await seedOrgUsers();
