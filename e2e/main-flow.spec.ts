@@ -3951,9 +3951,10 @@ test.describe.serial("主链路", () => {
     await expect(
       historySection.getByRole("columnheader", { name: "工人数" }),
     ).toBeVisible();
-    // 字典里不再有单独的「Worker」文案（种子账号显示名 Worker 1 是用户
-    // 内容，用 exact 排除）。
-    await expect(page.getByText("Worker", { exact: true })).toHaveCount(0);
+    // 旧文案「待打款 Worker」「Worker 数」不再出现（种子账号显示名
+    // Worker 1 是用户内容，不整页搜 Worker）。
+    await expect(page.getByText("待打款 Worker")).toHaveCount(0);
+    await expect(page.getByText("Worker 数")).toHaveCount(0);
 
     await page.goto("/operator/tiers");
     // 正面断言整句新描述：档位改回 Tier 后旧句子不会再现。
