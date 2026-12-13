@@ -6,7 +6,9 @@
 // 日志、缺配置组装即报错），Service Fee 按 Job 的 Category
 // 快照费率算。#1010 起支付网关也在这里接线：生产配了
 // STRIPE_SECRET_KEY 用 Stripe 适配器（ADR 0010），没配用不可用桩，
-// 开发用 Fake。
+// 开发用 Fake（开发配了 key 也是 Fake 加 withInstantPayment）。生产的
+// 收款开关（isPaymentCollectionAvailable）要求 STRIPE_SECRET_KEY 和
+// STRIPE_PUBLISHABLE_KEY 两个都配；去掉首尾空白后为空的值当没配。
 // #356：Warranty Claim 的 Postgres store 与 5 个工作日超时规则也在这里
 // 接线；#423：Dispute 的 Postgres store 与 Disputes 门面同样在这里接线
 // （命令层在 #424）；#393：#391 的 Job 过期规则注入 dueRules，
@@ -46,7 +48,8 @@ import {
  * 调用时才读 STRIPE_*（写法同 payments.stripe.webhook 的
  * readWebhookSecret）：Vite dev 不把非 VITE_ 变量放进 process.env，先补读
  * .env；不在模块顶层读——`npm run build` 会静态执行路由模块，而这里是
- * 被 marketplace 组装懒加载进来的。空串当没配（与 !secret 的判断一致）。
+ * 被 marketplace 组装懒加载进来的。值先去掉首尾空白（.env 或密钥管理
+ * 里常带末尾换行），去掉后为空当没配；返回去掉空白后的值。
  */
 function readStripeEnv(
   name: "STRIPE_SECRET_KEY" | "STRIPE_PUBLISHABLE_KEY",
@@ -54,11 +57,11 @@ function readStripeEnv(
   if (process.env[name] === undefined && existsSync(".env")) {
     process.loadEnvFile(".env");
   }
-  const value = process.env[name];
-  return value === "" ? undefined : value;
+  const value = process.env[name]?.trim();
+  return value === undefined || value === "" ? undefined : value;
 }
 
-/** 付款页（后续子票）要下发给浏览器的 Stripe 公钥；空串当没配。 */
+/** 付款页（后续子票）要下发给浏览器的 Stripe 公钥；全空白当没配。 */
 export function readStripePublishableKey(): string | undefined {
   return readStripeEnv("STRIPE_PUBLISHABLE_KEY");
 }
@@ -67,7 +70,7 @@ let paymentGatewaySingleton: PaymentGateway | undefined;
 
 /**
  * 支付网关的服务端单例（#1010 接线，ADR 0010）：生产配了
- * STRIPE_SECRET_KEY 用 Stripe 适配器（只实现收款三方法），没配（含空串）
+ * STRIPE_SECRET_KEY 用 Stripe 适配器（只实现收款三方法），没配（含全空白）
  * 保持惰性的不可用桩（#235、#49 人的决定 A1——组装 Marketplace 不抛错，
  * grab 等不动钱的命令在生产可用，但动钱的方法一旦被调用就抛「支付网关
  * 尚未接入」；静默回退到 fake 会把动钱的路径跑在假网关上）；开发用
@@ -265,7 +268,7 @@ export function isPaymentGatewayAvailable(): boolean {
 /**
  * 收款（发布 Job 时创建 PaymentIntent）是否可用（#1010）：开发恒可用
  * （Fake 网关加 withInstantPayment），生产要求 STRIPE_SECRET_KEY 和
- * STRIPE_PUBLISHABLE_KEY 都配了（任一个是空串都算没配——secret 缺了
+ * STRIPE_PUBLISHABLE_KEY 都配了（任一个全空白都算没配——secret 缺了
  * 网关是不可用桩，publishable 缺了付款页（后续子票）没法初始化
  * Payment Element）。发布页路由据此决定 publish 走不走 503。
  */
