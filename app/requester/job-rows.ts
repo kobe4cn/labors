@@ -11,6 +11,9 @@ export interface RequesterJobRow {
   id: string;
   title: string;
   status: BadgeStatus;
+  /** 送货类 Job（按 Category 快照判断）：送货类的 Check-in 是取货，
+   *  checkedIn 的徽章换取货文案（#958 拆 3）。 */
+  isDelivery: boolean;
   timeWindow: TimeWindow;
   jobPriceCents: Cents;
   serviceFeeCents: Cents;
@@ -53,6 +56,9 @@ export function requesterJobRows(
         job.status === "cancelled"
           ? "cancelled"
           : (assignment?.status ?? job.status),
+      // 与 Worker 详情页同一判断（worker.assignments.$assignmentId）；
+      // 迁移前的旧 Job 没有 category 键，按非送货处理。
+      isDelivery: job.category?.categoryId === "delivery",
       timeWindow: job.timeWindow,
       jobPriceCents: job.price,
       serviceFeeCents: serviceFeeCentsFor(job.id, ledger),
