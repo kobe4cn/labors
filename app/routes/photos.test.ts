@@ -14,17 +14,26 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/photos";
 
+import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
 import {
   controlChars,
   emptyAndLong,
+  fullWidthDigits,
+  invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
+  nonStrings,
   protocolAndAt,
   slashBackslash,
 } from "../test/malicious-inputs";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
+  // #658：Dispute 授权分支用的 store，mock 的 getServerDisputes 与测试
+  // 共用同一个——测试直接调 store.recordRaise 造带照片的记录（不走
+  // 门面：门面版会上传照片、要求 Assignment 已 disputed）。
+  disputeStore: undefined as InMemoryDisputeStore | undefined,
 }));
 
 vi.mock("../db/repository.server", async () => {
@@ -32,6 +41,29 @@ vi.mock("../db/repository.server", async () => {
   return {
     getServerRepository: () => (state.repo ??= new InMemoryRepository()),
     closeServerRepository: async () => {},
+  };
+});
+
+// marketplace.server 拉进 Postgres 连接池、SMS、Stripe 等依赖，mock 成
+// 只提供 getServerDisputes：内存 fake 组装（与生产同构：单例、与
+// marketplace 共用 repo），写法同 app/test/worker-routes.ts。store 懒建
+// 挂到 state——vi.mock 工厂的结果跨 resetModules 缓存，不能在工厂体里
+// 建；由 getServerDisputes() 首次调用建，beforeEach 清掉即与 repo 同轮
+// 换新。
+vi.mock("../core/marketplace.server", async () => {
+  const { createDisputes } = await import("../core/dispute");
+  const { InMemoryDisputeStore } = await import("../core/dispute");
+  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  return {
+    getServerDisputes: () => {
+      const repo = state.repo!;
+      return createDisputes({
+        clock: new FakeClock(new Date()),
+        repo,
+        store: (state.disputeStore ??= new InMemoryDisputeStore(repo)),
+        photos: new InMemoryPhotoStore(),
+      });
+    },
   };
 });
 
@@ -59,11 +91,15 @@ async function loadRoutes() {
   const photos = await import("./photos");
   const { commitLogin } = await import("../auth/session.server");
   const photoStore = await import("../photos/photo-store.server");
+  // 取被 mock 的 marketplace.server（photos loader 的 Dispute 分支用同一
+  // 份单例）：seedDisputePhoto 先调它把 Dispute store 物化出来。
+  const marketplace = await import("../core/marketplace.server");
   return {
     loader: photos.loader,
     commitLogin,
     getServerPhotoStore: photoStore.getServerPhotoStore,
     closeServerPhotoStore: photoStore.closeServerPhotoStore,
+    getServerDisputes: marketplace.getServerDisputes,
   };
 }
 
@@ -100,13 +136,34 @@ async function catchStatus(
   cookie?: string,
   urlSuffix = "",
 ): Promise<number | undefined> {
+  return catchStatusFor(used, loadPhoto(ref, cookie, urlSuffix));
+}
+
+async function catchStatusFor(
+  used: Routes,
+  args: Route.LoaderArgs,
+): Promise<number | undefined> {
   let caught: unknown;
   try {
-    await used.loader(loadPhoto(ref, cookie, urlSuffix));
+    await used.loader(args);
   } catch (error) {
     caught = error;
   }
   return (caught as { init?: ResponseInit } | undefined)?.init?.status;
+}
+
+/**
+ * nonStrings 用：loader 真正读的是 params.ref，ref 不必进 URL（非字符串
+ * 也编不进合法 URL），用占位路径、params 塞原值，看 loader 挡不挡。
+ */
+function loadPhotoParam(value: unknown, cookie?: string): Route.LoaderArgs {
+  return {
+    request: new Request("http://x/photos/param", {
+      headers: cookie === undefined ? {} : { Cookie: cookie },
+    }),
+    params: { ref: value as string },
+    context: {},
+  } as Route.LoaderArgs;
 }
 
 // 测试账号（手机号与 seed.ts 的编号错开）：requester-1 × worker-1 是
@@ -205,6 +262,8 @@ async function seedAssignment(photoRefs: {
 
 beforeEach(async () => {
   state.repo = new InMemoryRepository();
+  // store 与 repo 同轮重置：旧 store 持有旧 repo 的记录数组。
+  state.disputeStore = undefined;
   for (const user of TEST_USERS) {
     await state.repo.createUser(user);
   }
@@ -715,7 +774,171 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
   );
 });
 
+// Dispute 说明照片（#658）：ref 只在 disputes.photoRefs 里、任何
+// Assignment 都不引用的照片，按 Dispute 记录对应 Assignment 的可见性
+// 放行——本单 Worker、本单 Requester、Operator（两档）能读，别的
+// Worker、别的 Requester 与「不存在」相同的 404。可见性判断与
+// Assignment 照片同一份 canViewAssignment。Credential 证件照片的授权
+// 见上面的 describe，三套授权互不影响。
+describe("/photos/:ref loader：Dispute 说明照片", () => {
+  const DISPUTE_VIEWERS = [
+    { viewerLabel: "本单 Worker（发起人）", userId: "worker-1" },
+    { viewerLabel: "本单 Requester", userId: "requester-1" },
+    { viewerLabel: "Operator general", userId: "operator-general" },
+    { viewerLabel: "Operator finance", userId: "operator-finance" },
+  ] as const;
+
+  /** 两类非当事人：照片不在任何 Assignment 里，只能走 Dispute 分支。 */
+  const NON_PARTIES = [
+    { viewerLabel: "别的 Worker", userId: "worker-2" },
+    { viewerLabel: "别的 Requester", userId: "requester-2" },
+  ] as const;
+
+  /**
+   * worker-1 在自己的 Assignment（requester-1 × worker-1）的 Dispute
+   * 记录里引用一张照片：照片字节写进真实存储，photoRefs 只出现在
+   * Dispute 记录里。用 store 层的 recordRaise 造记录（门面版会上传
+   * 照片、要求 Assignment 已 disputed）。
+   */
+  async function seedDisputePhoto(): Promise<{
+    ref: string;
+    bytes: Uint8Array;
+  }> {
+    const bytes = new Uint8Array([171, 172, 173]);
+    const ref = await routes!.getServerPhotoStore().put(bytes, "image/png");
+    // 先物化 Dispute store（与 loader 用同一份单例），再造记录。
+    routes!.getServerDisputes();
+    await seedAssignment({});
+    const assignment = (await state.repo!
+      .listAssignments())
+      .find((a) => a.requesterId === "requester-1" && a.workerId === "worker-1");
+    if (assignment === undefined) {
+      throw new Error("seedDisputePhoto: assignment not seeded");
+    }
+    await state.disputeStore!.recordRaise(assignment.id, {
+      jobId: assignment.jobId,
+      raisedBy: "worker-1",
+      statement: { text: "Carpet was not cleaned.", lang: "en" },
+      photoRefs: [ref],
+    });
+    return { ref, bytes };
+  }
+
+  it.each(DISPUTE_VIEWERS)(
+    "$viewerLabel 读 Dispute 说明照片：200、原字节和 contentType（#658）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref, bytes } = await seedDisputePhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(ref, cookie));
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each(DISPUTE_VIEWERS)(
+    "$viewerLabel 用 .data 请求读 Dispute 说明照片：同样 200（门禁不能只挡页面）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref } = await seedDisputePhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      const response = await routes.loader(loadPhoto(ref, cookie, ".data"));
+
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it.each(NON_PARTIES)(
+    "$viewerLabel 用已知 Dispute 照片 ref：404，与「不存在」不可区分；存储的 get 没被调用",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref } = await seedDisputePhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      // 与「不存在」不可区分：对同一用户，已知 ref 与随机 ref 都是 404。
+      expect(await catchStatus(routes, randomUUID(), cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(NON_PARTIES)(
+    "$viewerLabel 用 .data 请求已知 Dispute 照片 ref：同样 404（与「不存在」不可区分）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const { ref } = await seedDisputePhoto();
+      const cookie = await routes.commitLogin(
+        new Request("http://x/"),
+        userId,
+      );
+
+      expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+    },
+  );
+
+  it.each(DISPUTE_VIEWERS)(
+    "$viewerLabel：Dispute 记录命中但它指向的 Assignment 不存在：404，存储的 get 没被调用（#658 审查）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const ref = await routes
+        .getServerPhotoStore()
+        .put(new Uint8Array([7, 8, 9]), "image/png");
+      // 内存 store 没有外键：直接给一个不存在的 Assignment 写 Dispute 记录。
+      routes.getServerDisputes();
+      await state.disputeStore!.recordRaise("assignment-missing", {
+        jobId: "job-missing",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: [ref],
+      });
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("未登录用已知 Dispute 照片 ref：302 到 /login", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const { ref } = await seedDisputePhoto();
+
+    let caught: unknown;
+    try {
+      await routes.loader(loadPhoto(ref));
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(/^\/login/);
+  });
+});
+
 describe("/photos/:ref loader × 恶意 ref 用例集", () => {
+  let findSpy: ReturnType<typeof vi.spyOn> | undefined;
+
   /**
    * 当事人已登录、Assignment 已引用照片：挡在 ref 校验和授权之间，
    * 校验一旦放行就会去读存储（spy 兜住）。
@@ -732,6 +955,10 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       "worker-1",
     );
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+    // ref 校验必须先于 Dispute 查询（#658 审查）：恶意 ref 不能传到
+    // findByPhotoRef。先物化 Dispute store，再 spy。
+    routes.getServerDisputes();
+    findSpy = vi.spyOn(state.disputeStore!, "findByPhotoRef");
     return { cookie, getSpy };
   }
 
@@ -742,6 +969,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   ) {
     expect(await catchStatus(routes!, value, cookie)).toBe(404);
     expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   }
 
   it.each(controlChars)("$label：404 且不读存储", async ({ value }) => {
@@ -767,6 +995,47 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   it.each(emptyAndLong)("$label：404 且不读存储", async ({ value }) => {
     const { cookie, getSpy } = await setupPartySession();
     await expectRejected(cookie, getSpy, value);
+  });
+
+  // #658 补齐的类别：全角数字、不可见与双向控制字符、不可见格式字符、
+  // 非字符串（loader 拿到的 params.ref 类型只当 unknown 用）。这四类
+  // 走 loadPhotoParam：ref 塞进 params 而不是 URL——单独代理字符编不进
+  // 合法 URL（encodeURIComponent 抛 URIError），而 loader 真正读的是
+  // params.ref。
+  it.each(fullWidthDigits)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    expect(await catchStatusFor(routes!, loadPhotoParam(value, cookie))).toBe(
+      404,
+    );
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(invisibleAndBidi)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    expect(await catchStatusFor(routes!, loadPhotoParam(value, cookie))).toBe(
+      404,
+    );
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(invisibleFormatting)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    expect(await catchStatusFor(routes!, loadPhotoParam(value, cookie))).toBe(
+      404,
+    );
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(nonStrings)("$label：404 且不读存储", async ({ value }) => {
+    const { cookie, getSpy } = await setupPartySession();
+    expect(
+      await catchStatusFor(routes!, loadPhotoParam(value, cookie)),
+    ).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   });
 });
 
