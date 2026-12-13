@@ -1028,6 +1028,51 @@ export class PostgresRepository implements Repository {
     });
   }
 
+  async recoverFailedJobPayment(
+    jobId: string,
+    paymentIntentId: string,
+    entries: NewLedgerEntry[],
+  ): Promise<boolean> {
+    // 同 getJob（#325）：非法形状按「不存在」处理，不碰数据库。
+    if (!isPlausibleId(jobId)) return false;
+    // 一个事务（同一连接）里完成 Job 的条件更新、付款记录与账本追加
+    //（写法同 settleJobPayment）：记账写入失败时整个事务回滚，Job
+    // 仍是 paymentFailed，可从原状态重做。条件里带 intent 一致
+    //（#519 决定 A）：jobs 的行锁同时挡住并发 recover；与
+    // settleJobPayment(succeeded) 并发（webhook 乱序）时，READ
+    // COMMITTED 下后拿到锁的一方条件重估后更新 0 行、返回 false，
+    // 由调用方（confirmJobPayment）补调本方法恢复。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(schema.jobs)
+        .set({ status: "open" })
+        .where(
+          and(
+            eq(schema.jobs.id, jobId),
+            eq(schema.jobs.status, "paymentFailed"),
+            sql`exists (select 1 from ${schema.jobPayments} where ${schema.jobPayments.jobId} = ${jobId} and ${schema.jobPayments.paymentIntentId} = ${paymentIntentId})`,
+          ),
+        )
+        .returning({ id: schema.jobs.id });
+      if (rows.length === 0) {
+        return false;
+      }
+      await tx
+        .update(schema.jobPayments)
+        .set({ status: "succeeded" })
+        .where(
+          and(
+            eq(schema.jobPayments.jobId, jobId),
+            eq(schema.jobPayments.status, "failed"),
+          ),
+        );
+      if (entries.length > 0) {
+        await tx.insert(schema.ledgerEntries).values(entries.map(ledgerValues));
+      }
+      return true;
+    });
+  }
+
   async getAssignment(id: string): Promise<Assignment | undefined> {
     // 同 getJob（#325）。
     if (!isPlausibleId(id)) return undefined;

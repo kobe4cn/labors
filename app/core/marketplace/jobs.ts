@@ -409,8 +409,17 @@ export interface JobCommands {
    * Job 已结算过（open、paymentFailed）或不存在时什么都不做（幂等，
    * webhook 重放不重复记账）。pendingPayment 却没有付款记录属于数据
    * 异常：记一条日志（只写 jobId）后抛错拒绝结算，Job 不变。
+   *
+   * 不传 paymentIntentId 时行为如上（#859 之前的样子）。传了
+   * （#519 决定 A）：必须与付款记录的 paymentIntentId 一致才推进；
+   * 不一致（含没有付款记录、记录还没有 intent）时只记一行日志
+   * （只写 jobId）、不抛错、什么都不动。一致时先走上面的 settle
+   * （pendingPayment → open）；settle 没够着（webhook 乱序，failed
+   * 先到、Job 已是 paymentFailed）时把它转回 open、付款记录转
+   * succeeded 并补记同样的两笔账（recoverFailedJobPayment），成功后
+   * 给 Requester 补发一条 jobPaymentSucceeded 通知（#858）。
    */
-  confirmJobPayment(jobId: string): Promise<void>;
+  confirmJobPayment(jobId: string, paymentIntentId?: string): Promise<void>;
   /**
    * 支付失败结算（#692）：把 pendingPayment 的 Job 转 paymentFailed、
    * 不记账（#517：Job 不发布，资金没动）。只有这次真的转移了状态才
@@ -418,8 +427,12 @@ export interface JobCommands {
    * Member，见 recipientsFor）：重复调用不重复通知。通知写入失败只记
    * 日志、不抛错（#536 同款口径）。幂等：对已结算或不存在的 Job 是
    * no-op。
+   *
+   * 传了 paymentIntentId（#859，#519 决定 A）：先与付款记录核对，
+   * 不一致（含没有记录或记录还没有 intent）时只记一行日志（只写
+   * jobId）后返回、不推进；一致或不传时行为如上。
    */
-  failJobPayment(jobId: string): Promise<void>;
+  failJobPayment(jobId: string, paymentIntentId?: string): Promise<void>;
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
@@ -870,18 +883,33 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return changed;
     },
 
-    async confirmJobPayment(jobId) {
+    async confirmJobPayment(jobId, paymentIntentId) {
       const job = await repo.getJob(jobId);
-      // 已结算过（open、paymentFailed）或不存在的 Job：什么都不做，
-      // webhook 重放不会重复记账。
-      if (job?.status !== "pendingPayment") {
+      // 不存在的 Job：什么都不做（settle / recover 的条件更新对不存
+      // 在的 id 也是 0 行）。
+      if (job === undefined) {
         return;
       }
-      // 必须先拦「pendingPayment 却没有付款记录」的数据异常再结算：
-      // settleJobPayment 本身不查付款记录（没记录也会转状态并返回
-      // true），直接调会把没付过钱的 Job 放进 open。
       const payment = await repo.getJobPayment(jobId);
-      if (payment === undefined) {
+      if (paymentIntentId !== undefined) {
+        // 传了 intent（#519 决定 A）：付款记录不存在、还没有 intent
+        // 或不一致时不推进——webhook 回传的 intent 对不上本单，属于
+        // 别的单的事件。只记一行日志（只写 jobId），不抛错。
+        if (
+          payment === undefined ||
+          payment.paymentIntentId !== paymentIntentId
+        ) {
+          console.error(`confirmJobPayment intent mismatch ${jobId}`);
+          return;
+        }
+      } else if (job.status !== "pendingPayment") {
+        // 不传 intent 的现行为：已结算过（open、paymentFailed）的 Job
+        // 什么都不做，webhook 重放不会重复记账。
+        return;
+      } else if (payment === undefined) {
+        // 必须先拦「pendingPayment 却没有付款记录」的数据异常再结算：
+        // settleJobPayment 本身不查付款记录（没记录也会转状态并返回
+        // true），直接调会把没付过钱的 Job 放进 open。
         // 日志只写 jobId：不写请求方、金额等数据
         console.error(`job ${jobId} awaiting payment has no payment record`);
         throw new Error(`job ${jobId} awaiting payment has no payment record`);
@@ -890,7 +918,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // webhook 回传的金额；状态转移与记账在 settleJobPayment 的同一
       // 事务里，记账抛错时一起回滚。
       const at = clock.now();
-      await repo.settleJobPayment(jobId, "succeeded", [
+      const entries: NewLedgerEntry[] = [
         {
           at,
           from: `REQUESTER:${job.requesterId}`,
@@ -907,10 +935,54 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           jobId,
           memo: "Service Fee",
         },
-      ]);
+      ];
+      const settled = await repo.settleJobPayment(jobId, "succeeded", entries);
+      if (paymentIntentId === undefined || settled) {
+        return;
+      }
+      // settle 没够着 pendingPayment：传了 intent 时可能是 webhook
+      // 乱序（failed 先到、Job 已是 paymentFailed）——按 #519 决定 A
+      // 转回 open、付款记录转 succeeded 并补记账。靠条件转移的返回值
+      // 而不是事前读到的状态决定补调（并发时后到的一方在这里补上），
+      // 没够着（已 open 的重放、别的状态）时 recover 返回 false。
+      const recovered = await repo.recoverFailedJobPayment(
+        jobId,
+        paymentIntentId,
+        entries,
+      );
+      if (!recovered) {
+        return;
+      }
+      // 恢复成功：给 Requester 补发「支付已成功」（#858 的通知类型，
+      // 本方法是第一个发送点）。写法同 failJobPayment 的
+      // jobPaymentFailed：通知在结算落地之后发，每个收件人单独兜
+      // 住，日志只写 jobId 与错误名，不写个人数据。
+      for (const userId of await recipientsFor(ctx, job.requesterId, jobId)) {
+        try {
+          await notifier.publish(userId, {
+            kind: "jobPaymentSucceeded",
+            jobId,
+          });
+        } catch (error) {
+          const errorName = error instanceof Error ? error.name : typeof error;
+          console.error(
+            `notification jobPaymentSucceeded ${jobId}: ${errorName}`,
+          );
+        }
+      }
     },
 
-    async failJobPayment(jobId) {
+    async failJobPayment(jobId, paymentIntentId) {
+      // 传了 intent（#859，#519 决定 A）：先与付款记录核对，不一致
+      //（含没有记录或记录还没有 intent）只记一行日志（只写 jobId）后
+      // 返回，不推进。
+      if (paymentIntentId !== undefined) {
+        const payment = await repo.getJobPayment(jobId);
+        if (payment?.paymentIntentId !== paymentIntentId) {
+          console.error(`failJobPayment intent mismatch ${jobId}`);
+          return;
+        }
+      }
       // 是否通知只看 settleJobPayment 的返回值（本次是否真的转移了
       // 状态），不看事前读到的状态：并发与重复调用都不会重复通知。
       const moved = await repo.settleJobPayment(jobId, "failed", []);
