@@ -1108,6 +1108,15 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await expect(page.getByText("Unread: 0")).toBeVisible();
 
+    // #994：第二页点一条没有目标页的通知（newJobAvailable，Requester
+    // 无目的地）：302 回本页且原样保留 ?before= 游标（URL 与点击前完全
+    // 相同），仍显示第二页的 6 条，不弹回第一页。
+    const secondPageUrl = page.url();
+    await page.locator("main li").first().click();
+    await expect(page).toHaveURL(secondPageUrl);
+    await expect(page.locator("main li")).toHaveCount(6);
+    await expect(page.getByText("Unread: 0")).toBeVisible();
+
     // 非法游标（NUL）：回落第一页，返回 200（页面正常渲染 20 条）。
     const response = await page.goto("/requester/notifications?before=%00");
     expect(response?.status()).toBe(200);

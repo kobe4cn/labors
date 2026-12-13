@@ -10,7 +10,8 @@
 // chatMessage 查到 jobId → Job 详情、查不到 → 回本页，「—」格与
 // newJobAvailable → 回本页）。#655（通知页翻页）：满 20 条且还有更早的
 // 时给 olderHref（?before=<第 20 条 id>）；非法游标一律回落第一页。
-// mock 夹具复用 app/test/worker-routes.ts。
+// #994：翻页中点没有目标页的通知，302 回本页且保留 before；恶意 /
+// 重复 before 回落不带参数的通知页。mock 夹具复用 app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -19,7 +20,14 @@ import { createRoutesStub } from "react-router";
 import type { FakeNotifier } from "../core/fakes";
 import type { NotificationEvent, User } from "../core/ports";
 import type { Route } from "./+types/requester.notifications";
-import { allMaliciousStrings } from "../test/malicious-inputs";
+import {
+  allMaliciousStrings,
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -92,6 +100,13 @@ async function publish(
 function idForm(id: unknown): FormData {
   const fd = new FormData();
   fd.set("id", id as string);
+  return fd;
+}
+
+/** 翻页中的表单：id 之外再带一个 before（#994 的 hidden 字段）。 */
+function idBeforeForm(id: unknown, before: FormDataEntryValue): FormData {
+  const fd = idForm(id);
+  fd.set("before", before as string);
   return fd;
 }
 
@@ -917,6 +932,143 @@ describe("/requester/notifications action：标记已读并跳转", () => {
   });
 });
 
+describe("/requester/notifications action：翻页中点通知回本页保留 before（#994）", () => {
+  it("chatMessage 查不到 Assignment：表单带 before 时 302 严格回 ?before=<值>", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "chatMessage",
+      assignmentId: "gone-away",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(
+      actionArgs(idBeforeForm(mine, "6"), { Cookie: cookie }),
+    );
+
+    expect(result.headers.get("Location")).toBe(
+      "/requester/notifications?before=6",
+    );
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  });
+
+  it("jobAccepted / newJobAvailable：表单带 before 时 302 严格回 ?before=<值>，不带时回不带参数的通知页", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const accepted = await publish(notifier, "requester-1", {
+      kind: "jobAccepted",
+      jobId: "job-c",
+      assignmentId: "asg-c",
+      auto: true,
+    });
+    const pushed = await publish(notifier, "requester-1", {
+      kind: "newJobAvailable",
+      jobId: "job-d",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    for (const id of [accepted, pushed]) {
+      const result = await action(
+        actionArgs(idBeforeForm(id, "6"), { Cookie: cookie }),
+      );
+      expect(result.headers.get("Location")).toBe(
+        "/requester/notifications?before=6",
+      );
+      const plain = await action(actionArgs(idForm(id), { Cookie: cookie }));
+      expect(plain.headers.get("Location")).toBe("/requester/notifications");
+    }
+  });
+
+  it("有目标页的通知（jobGrabbed）：带 before 也不拼，302 仍到 Job 详情", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "jobGrabbed",
+      jobId: "job-a",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(
+      actionArgs(idBeforeForm(mine, "6"), { Cookie: cookie }),
+    );
+
+    expect(result.headers.get("Location")).toBe("/requester/jobs/job-a");
+  });
+
+  /**
+   * 恶意 before 的共同断言：302 回不带参数的通知页（Location 严格相等，
+   * 值不会被 encodeURIComponent 后拼进去），已读标记照常生效——before
+   * 只决定跳回哪，不影响 action 的副作用语义。
+   */
+  async function expectMaliciousBeforeFallsBack(value: string): Promise<void> {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "newJobAvailable",
+      jobId: "job-d",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await action(
+      actionArgs(idBeforeForm(mine, value), { Cookie: cookie }),
+    );
+
+    expect(result.headers.get("Location")).toBe("/requester/notifications");
+    expect(await notifier.unreadCount("requester-1")).toBe(0);
+  }
+
+  it.each(controlChars)(
+    "恶意 before·控制字符（%s）：302 回不带参数的通知页",
+    async ({ value }) => {
+      await expectMaliciousBeforeFallsBack(value);
+    },
+  );
+
+  it.each(slashBackslash)(
+    "恶意 before·反斜杠与斜杠（%s）：302 回不带参数的通知页",
+    async ({ value }) => {
+      await expectMaliciousBeforeFallsBack(value);
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "恶意 before·协议与 @（%s）：302 回不带参数的通知页",
+    async ({ value }) => {
+      await expectMaliciousBeforeFallsBack(value);
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "恶意 before·非 ASCII 近形字符（%s）：302 回不带参数的通知页",
+    async ({ value }) => {
+      await expectMaliciousBeforeFallsBack(value);
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "恶意 before·空串与超长串（%s）：302 回不带参数的通知页",
+    async ({ value }) => {
+      await expectMaliciousBeforeFallsBack(value);
+    },
+  );
+
+  it("before 出现两个合法值：回落不带参数的通知页", async () => {
+    const { action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const mine = await publish(notifier, "requester-1", {
+      kind: "newJobAvailable",
+      jobId: "job-d",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const fd = idBeforeForm(mine, "6");
+    fd.append("before", "6");
+
+    const result = await action(actionArgs(fd, { Cookie: cookie }));
+
+    expect(result.headers.get("Location")).toBe("/requester/notifications");
+  });
+});
+
 describe("/requester/notifications 页面组件", () => {
   function renderNotificationsPage(
     Page: ComponentType,
@@ -925,6 +1077,7 @@ describe("/requester/notifications 页面组件", () => {
       rows: Array<{ id: string; text: string; read: boolean; createdAt: string }>;
       unread: number;
       olderHref: string | null;
+      before: string | null;
     },
   ): string {
     const Stub = createRoutesStub([
@@ -952,6 +1105,7 @@ describe("/requester/notifications 页面组件", () => {
       ],
       unread: 1,
       olderHref: null,
+      before: null,
     });
 
     expect(html).toContain("未读：1");
@@ -971,6 +1125,7 @@ describe("/requester/notifications 页面组件", () => {
       rows: [],
       unread: 0,
       olderHref: null,
+      before: null,
     });
 
     expect(html).toContain("No notifications");
@@ -988,6 +1143,7 @@ describe("/requester/notifications 页面组件", () => {
       rows,
       unread: 1,
       olderHref: "?before=6",
+      before: null,
     });
     expect(withLink).toContain("Older notifications");
     expect(withLink).toContain('href="/requester/notifications?before=6"');
@@ -997,6 +1153,7 @@ describe("/requester/notifications 页面组件", () => {
       rows,
       unread: 1,
       olderHref: "?before=6",
+      before: null,
     });
     expect(zhWithLink).toContain("更早的通知");
 
@@ -1005,8 +1162,39 @@ describe("/requester/notifications 页面组件", () => {
       rows,
       unread: 1,
       olderHref: null,
+      before: null,
     });
     expect(withoutLink).not.toContain("Older notifications");
+  });
+
+  it("before 有值时每个 Form 带隐藏 before 字段，null 时不带（#994）", async () => {
+    const { Page } = await loadNotifications();
+    const rows = [
+      { id: "2", text: "Your job job-b has been grabbed.", read: false, createdAt: "12 Jan 2027, 9:00 am" },
+      { id: "1", text: "New job in Delivery.", read: true, createdAt: "11 Jan 2027, 9:00 am" },
+    ];
+
+    const withBefore = renderNotificationsPage(Page, {
+      lang: "en",
+      rows,
+      unread: 1,
+      olderHref: "?before=6",
+      before: "6",
+    });
+    expect(
+      withBefore.match(/<input type="hidden" name="before"/g),
+    ).toHaveLength(2);
+    expect(withBefore).toContain('name="before"');
+    expect(withBefore).toContain('value="6"');
+
+    const withoutBefore = renderNotificationsPage(Page, {
+      lang: "en",
+      rows,
+      unread: 1,
+      olderHref: null,
+      before: null,
+    });
+    expect(withoutBefore).not.toContain('name="before"');
   });
 
   it("rows 为空且 olderHref 非空（整页坏行，#846）：显示空状态，也渲染「更早的通知」链接", async () => {
@@ -1016,6 +1204,7 @@ describe("/requester/notifications 页面组件", () => {
       rows: [],
       unread: 0,
       olderHref: "?before=x",
+      before: null,
     });
 
     expect(html).toContain("No notifications");
