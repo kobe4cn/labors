@@ -6,6 +6,8 @@
 // assignmentId 之外的参数）不下发，电话、地址、聊天正文本来就不在
 // 事件里（#27 的红线）。#1052：带 jobId 的文案插 Job 标题，一页只查
 // 一次 getJobTitles（不在进程里缓存——多实例部署），取不到时回落编号。
+// #994：翻页游标 before 的解析（parseBefore）供 loader（查询串）与
+// action（表单字段）共用；点通知落回本页时保留游标，翻页位置不丢。
 import { data, redirect } from "react-router";
 
 import { isPlausibleId } from "../core/ids";
@@ -36,6 +38,12 @@ export interface NotificationsPageData {
   lang: Lang;
   rows: NotificationRow[];
   unread: number;
+  /**
+   * 校验后的当前页游标（URL ?before= 的值，非法 / 缺省为 null）：
+   * 页面把它放进每条通知的 Form（hidden before），action 收到后跳回
+   * 本页时原样保留，翻页位置不丢（#994）。
+   */
+  before: string | null;
   /**
    * 还有更早的通知时下一页的地址（?before=<nextCursor>），没有更早的
    * 通知时为 null。nextCursor 由 listPageFor 按**原始行**判断（#539），
@@ -100,6 +108,23 @@ export function notificationsPagePath(role: NotificationRole): string {
 }
 
 /**
+ * 翻页游标 before 的解析（loader 的查询串与 action 的表单字段共用，
+ * #994）：恰好 1 个值且形状合法（isPlausibleId：控制字符、斜杠、非
+ * ASCII 近形字符、空串、超长串、File 都过不了）才返回它，否则 null
+ * （= 第一页）。同名参数出现两次按非法处理，写法同 action 里的
+ * getAll("id")。值会进 302 的 Location 头，调用方拼 URL 前必须经过
+ * 这一关，拼时另加 encodeURIComponent。
+ */
+export function parseBefore(
+  values: readonly (FormDataEntryValue | string)[],
+): string | null {
+  if (values.length !== 1 || !isPlausibleId(values[0])) {
+    return null;
+  }
+  return values[0];
+}
+
+/**
  * 通知页的 loader 共用体：取一页（NOTIFICATION_PAGE_SIZE 条，?before=
  * 游标之前的）和未读数（全部通知的未读数，不随翻页变化）。读路径
  * 永远只按 user.id 查（Notifier 的归属检查在 listPageFor /
@@ -112,12 +137,7 @@ export async function loadNotificationsPage(
   lang: Lang,
   url: URL,
 ): Promise<NotificationsPageData> {
-  // 恰好 1 个值、形状合法（isPlausibleId：控制字符、斜杠、非 ASCII
-  // 近形字符、空串、超长串都过不了）才当游标，否则当没有游标。写法
-  // 同下面 action 里 getAll("id")：同名参数出现两次按非法处理。
-  const all = url.searchParams.getAll("before");
-  const before =
-    all.length === 1 && isPlausibleId(all[0]) ? all[0] : undefined;
+  const before = parseBefore(url.searchParams.getAll("before")) ?? undefined;
   const notifier = getServerNotifier();
   // listPageFor 内部自己多取 1 条原始行判断「还有更早的通知」并给出
   // nextCursor（#539）：PG 版会跳过坏行（记日志），一页坏行时 items
@@ -152,6 +172,7 @@ export async function loadNotificationsPage(
   return {
     lang,
     unread,
+    before: before ?? null,
     rows: rows.map((notification) => ({
       id: notification.id,
       text: textFor(notification.event, lang, titles),
@@ -172,7 +193,9 @@ export async function loadNotificationsPage(
  * 的结果判断。id 先过 isPlausibleId 形状检查再碰库——含 \0 的串传进
  * PostgreSQL 会抛编码错误变成 500；同名 id 出现两次（数组）与 File
  * 都在「长度不是 1 / 形状不过」这一步挡下。跳转地址只由服务端按
- * 事件算出，不接受用户传入的地址。
+ * 事件算出，不接受用户传入的地址；唯一例外是落回本页时的翻页游标
+ * before（#994）：先过 parseBefore 校验再 encodeURIComponent 拼进
+ * Location，非法值回落第一页。
  */
 export async function markReadAndRedirect(
   user: User,
@@ -185,6 +208,10 @@ export async function markReadAndRedirect(
   if (all.length !== 1 || !isPlausibleId(all[0])) {
     throw data(null, { status: 404 });
   }
+  // 跳转表有目的地时 before 无用（不拼）；表单里的 before 只在落回
+  // 本页时决定回哪一页（#994）。放这里解析而不是开头：id 校验 / 归属
+  // 检查失败走 404，用不到它。非法值只回落第一页，不 404。
+  const before = parseBefore(formData.getAll("before"));
   const id = all[0];
   const notifier = getServerNotifier();
   const notification = await notifier.findFor(user.id, id);
@@ -203,8 +230,15 @@ export async function markReadAndRedirect(
   ) {
     jobIdOfAssignment = await resolveJobId(notification.event.assignmentId);
   }
+  const href = notificationHref(role, notification.event, jobIdOfAssignment);
+  if (href !== null) {
+    return redirect(href);
+  }
+  // 没有目的地：回本通知页，翻页中（表单带合法 before）保留游标。
+  // before 已过 parseBefore 校验，encodeURIComponent 只处理保留字。
   return redirect(
-    notificationHref(role, notification.event, jobIdOfAssignment) ??
-      notificationsPagePath(role),
+    before === null
+      ? notificationsPagePath(role)
+      : `${notificationsPagePath(role)}?before=${encodeURIComponent(before)}`,
   );
 }

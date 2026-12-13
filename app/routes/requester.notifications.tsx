@@ -54,13 +54,15 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function RequesterNotificationsPage() {
-  const { lang, rows, unread, olderHref } = useLoaderData<typeof loader>();
+  const { lang, rows, unread, olderHref, before } =
+    useLoaderData<typeof loader>();
   return (
     <NotificationList
       lang={lang}
       rows={rows}
       unread={unread}
       olderHref={olderHref}
+      before={before}
     />
   );
 }
