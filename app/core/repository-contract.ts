@@ -916,6 +916,118 @@ export function repositoryContract(
       ).toBeDefined();
     });
 
+    // #854：比价移进 claimJob 原子段（#961 起 Grab 带 Worker 看到的
+    // expectedPrice）。以下用例覆盖：一致照常占单、不一致拒绝且不改动、
+    // 不传不受影响、与重叠同时成立时先报 priceChanged、降价竞争。
+    it("claimJob 传 expectedPrice：与当前价格一致照常建 Assignment；不传时行为不变；已不是 open 仍返回 undefined（#854）", async () => {
+      // 一致：照常占单
+      const exact = await repo.saveJob(newJob(1));
+      const claimed = await repo.claimJob(
+        exact.id,
+        "worker-1",
+        GRABBED_AT,
+        undefined,
+        exact.price,
+      );
+      expect(claimed?.status).toBe("grabbed");
+      expect((await repo.getJob(exact.id))?.status).toBe("grabbed");
+
+      // 不传：改过价也照常占单（与 #961 之前的行为一致）
+      const unpriced = await repo.saveJob(newJob(3));
+      const repriced = await repo.transitionOpenJobWithEntries(
+        { ...unpriced, price: 20_000 },
+        { status: "open", price: unpriced.price },
+        [],
+      );
+      expect(repriced).toBeDefined();
+      expect(
+        await repo.claimJob(unpriced.id, "worker-2", GRABBED_AT),
+      ).toBeDefined();
+      expect((await repo.getJob(unpriced.id))?.status).toBe("grabbed");
+
+      // 已被抢走的 Job 用旧价格 claim：仍返回 undefined，不报 priceChanged
+      const taken = await repo.saveJob(newJob(5));
+      const lowered = await repo.transitionOpenJobWithEntries(
+        { ...taken, price: 5_000 },
+        { status: "open", price: taken.price },
+        [],
+      );
+      expect(lowered).toBeDefined();
+      await claimOrFail(repo, taken.id, "worker-3");
+      expect(
+        await repo.claimJob(taken.id, "worker-1", GRABBED_AT, undefined, taken.price),
+      ).toBeUndefined();
+    });
+
+    it("claimJob 传 expectedPrice 与当前价格不一致：抛 GrabRejectedError(priceChanged)，Job 仍 open、无 Assignment（#854）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT, undefined, 9_999)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("priceChanged");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toEqual([]);
+    });
+
+    it("价格不一致与 Time Window 重叠同时成立：先报 priceChanged（#854，两个实现检查顺序一致）", async () => {
+      const held = await repo.saveJob(newJobWithWindow(1, 9, 12));
+      await claimOrFail(repo, held.id, "worker-1");
+
+      // [10,14) 与已持有的 [9,12) 重叠，且传错的期望价格
+      const both = await repo.saveJob(newJobWithWindow(3, 10, 14));
+      const rejection = await repo
+        .claimJob(both.id, "worker-1", GRABBED_AT, undefined, 9_997)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("priceChanged");
+      }
+      expect((await repo.getJob(both.id))?.status).toBe("open");
+      expect(await repo.listAssignments()).toHaveLength(1);
+    });
+
+    // #961 审查提出的竞争：比价通过之后、占单之前降价。移进原子段后
+    // 锁定「先降价、再传旧价 claimJob」：必须拒绝且不能按新价占单。
+    it("比价后、占单前降价（先降价到 P'，再传旧价 claimJob）：抛 priceChanged，Job 仍 open、价格是 P'、无 Assignment（#854）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const dropped = await repo.transitionOpenJobWithEntries(
+        { ...job, price: 4_000 },
+        { status: "open", price: job.price },
+        [],
+      );
+      expect(dropped).toBeDefined();
+
+      const rejection = await repo
+        .claimJob(job.id, "worker-1", GRABBED_AT, undefined, job.price)
+        .then(
+          (value) => {
+            throw new Error(`claimJob 意外成功：${value?.id}`);
+          },
+          (error: unknown) => error,
+        );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("priceChanged");
+      }
+      const after = await repo.getJob(job.id);
+      expect(after?.status).toBe("open");
+      expect(after?.price).toBe(4_000);
+      expect(await repo.listAssignments()).toEqual([]);
+    });
+
     it("同一 Worker 并发 claimJob 两张重叠单（Promise.all）只成功一张，另一张抛 GrabRejectedError 且 Job 仍 open（#479）", async () => {
       // 两张互相重叠的单（[9,12) 与 [10,14)）：哪张先落地不定，但同一
       // Worker 只能拿到一张（不能假定 Promise.all 里第一个请求获胜）

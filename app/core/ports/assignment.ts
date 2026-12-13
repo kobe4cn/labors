@@ -244,6 +244,11 @@ export interface AssignmentRepository {
    * Assignment 数 >= maxConcurrent 时抛 GrabRejectedError（code
    * concurrencyLimit），同样在原子段里检查、抛错回滚；不传就不限
    * 并发。两个检查的顺序固定为先重叠、再并发上限（契约用例锁定）。
+   * #854 起可选传 expectedPrice（Worker 看到的价格）：与 Job 当前
+   * price 不等时抛 GrabRejectedError（code priceChanged），抛错回滚、
+   * Job 保持 open、不建 Assignment——改价插不进「读到价格」和「占单」
+   * 之间。检查也在原子段里，顺序固定为 open → priceChanged → 重叠
+   * → 并发上限（契约用例锁定）；不传就不比价。
    * #6 的 PostgreSQL 适配器用带条件的 UPDATE 实现同一语义。
    */
   claimJob(
@@ -251,6 +256,7 @@ export interface AssignmentRepository {
     workerId: string,
     at: Date,
     limits?: { maxConcurrent: number },
+    expectedPrice?: Cents,
   ): Promise<Assignment | undefined>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**

@@ -49,7 +49,7 @@ import {
 import type { PublishJobRejectedField } from "../core/marketplace/jobs";
 import {
   getServerMarketplace,
-  isPaymentGatewayAvailable,
+  isPaymentCollectionAvailable,
 } from "../core/marketplace.server";
 import type { ServiceFeeRate } from "../core/ports";
 import type { AddressSuggestion } from "../core/ports/address-lookup";
@@ -143,7 +143,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   );
   return {
     lang,
-    paymentsAvailable: isPaymentGatewayAvailable(),
+    paymentsAvailable: isPaymentCollectionAvailable(),
     addressAutocomplete: getServerAddressLookup() !== unavailableAddressLookup,
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
     openPhaseConfig,
@@ -167,11 +167,11 @@ export async function action({ request }: Route.ActionArgs) {
   // 确认步骤）、edit（返回修改价格）以及字段缺失 / 被篡改的 intent 都走
   // 不扣款的路径——恶意或过期的表单最多拿到确认视图，不会动钱。
   const wantsPublish = form.get("intent") === "publish";
-  // 真实网关接入前生产环境没有支付入口：publish 给明确的 503，不碰库也
-  // 不扣款（否则 getServerMarketplace 会因 fake 网关抛错变无提示的 500）。
-  // review / edit 不动钱，不受支付开关影响（确认步骤的付款按钮由组件按
-  // paymentsAvailable 隐藏）。
-  if (wantsPublish && !isPaymentGatewayAvailable()) {
+  // #1010：生产配齐两个 Stripe 密钥才开收款（isPaymentCollectionAvailable），
+  // 没配时 publish 给明确的 503，不碰库也不扣款（网关是不可用桩，放行
+  // 会变无提示的 500）。review / edit 不动钱，不受收款开关影响（确认
+  // 步骤的付款按钮由组件按 paymentsAvailable 隐藏）。
+  if (wantsPublish && !isPaymentCollectionAvailable()) {
     return data({ paymentsUnavailable: true }, { status: 503 });
   }
   const parsed = parsePublishForm(form);

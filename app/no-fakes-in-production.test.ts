@@ -106,7 +106,7 @@ const FAKES_ALLOWED = new Map<string, { names: string[] | "*"; reason: string }>
     {
       names: ["FakePaymentGateway", "withInstantPayment"],
       reason:
-        "开发模式下的测试支付（FakePaymentGateway；生产环境组装已直接报错，等 Stripe 接入 ADR 0010 后从名单删掉）与 Fake 网关下模拟支付 webhook（withInstantPayment，#693：只在非生产分支包）；等 Stripe 接入、开发模式改用 Stripe 测试环境后从名单删掉",
+        "开发模式下的测试支付（FakePaymentGateway；#1010 起生产环境不用 Fake——配了 STRIPE_SECRET_KEY 用 Stripe 适配器、没配用不可用桩）与 Fake 网关下模拟支付 webhook（withInstantPayment，#693：只在 Fake 网关那一支包）；开发模式改用 Stripe 测试环境后从名单删掉",
     },
   ],
   [

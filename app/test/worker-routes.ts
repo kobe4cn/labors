@@ -30,6 +30,7 @@ import type {
   Job,
   JobStatus,
   Organization,
+  PhotoStore,
   Translator,
 } from "../core/ports";
 
@@ -56,6 +57,11 @@ export const workerRouteState = {
   // 测试往里 publish 造数据，marketplace 命令发的通知也落在这里；与
   // repo 同轮重建，用例之间不串数据。
   notifier: undefined as FakeNotifier | undefined,
+  // marketplace 的照片仓库（#990）：设了就传给 createMarketplace——要核对
+  // 存进去的字节、或用替身在 put 期间推进状态的用例自己设；默认
+  // undefined，沿用每次 getServerMarketplace 新建 InMemoryPhotoStore 的
+  // 旧行为（照片 ref 编号不受影响）。
+  photos: undefined as PhotoStore | undefined,
   // 内容翻译（#806 / #808）：translator / cache 从这里取，组装出的
   // translateContent 也 memo 在这——与生产同构（懒加载单例，同一轮内
   // 多次 loader 调用共用同一份缓存）。默认 RecordingTranslator（多数
@@ -79,6 +85,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.disputeStore = undefined;
   workerRouteState.disputesStub = undefined;
   workerRouteState.notifier = new FakeNotifier();
+  workerRouteState.photos = undefined;
   workerRouteState.translation.translator = new RecordingTranslator();
   workerRouteState.translation.cache = new InMemoryTranslationCache();
   workerRouteState.translation.content = undefined;
@@ -132,7 +139,7 @@ export async function workerRouteMarketplaceModule() {
         payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
         // 共享实例（#654）：通知页测试要读 marketplace 命令发的通知。
         notifier: (workerRouteState.notifier ??= new FakeNotifier()),
-        photos: new InMemoryPhotoStore(),
+        photos: workerRouteState.photos ?? new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
         // #587：rateAssignment 读 Dispute 记录判断 disputed 的单是否
         // 结案；与 getServerDisputes 共用同一个 store（与生产同构）。
