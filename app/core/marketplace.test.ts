@@ -3390,26 +3390,26 @@ describe("Abandonment（#631）", () => {
   });
 });
 
-describe("getReliability（#897）", () => {
-  /**
-   * 败诉事件桩（#437 的 DisputeLossEvent 形状）：只给 w1，按条数在
-   * NOW 生成；真流程（confirmVerdict 记败诉）的写法见 dispute.test.ts，
-   * 本票不必走真流程。get 兜成「查不到记录」。
-   */
-  function lossEventsStub(count: number): MarketplaceDeps["disputes"] {
-    return {
-      get: async () => undefined,
-      lossEventsForWorker: async (workerId) =>
-        workerId === "w1"
-          ? Array.from({ length: count }, (_, i) => ({
-              workerId,
-              assignmentId: `disputed-${i}`,
-              at: NOW,
-            }))
-          : [],
-    };
-  }
+/**
+ * 败诉事件桩（#437 的 DisputeLossEvent 形状）：只给 w1，按条数在
+ * NOW 生成；真流程（confirmVerdict 记败诉）的写法见 dispute.test.ts，
+ * 读它的用例不必走真流程。get 兜成「查不到记录」。
+ */
+function lossEventsStub(count: number): MarketplaceDeps["disputes"] {
+  return {
+    get: async () => undefined,
+    lossEventsForWorker: async (workerId) =>
+      workerId === "w1"
+        ? Array.from({ length: count }, (_, i) => ({
+            workerId,
+            assignmentId: `disputed-${i}`,
+            at: NOW,
+          }))
+        : [],
+  };
+}
 
+describe("getReliability（#897）", () => {
   it("无事件：100 分、无扣分记录、无 grabBlock；没注入 Dispute 存储时按「没有败诉事件」处理，不抛错", async () => {
     const { marketplace } = await setup();
 
@@ -3580,6 +3580,133 @@ describe("getReliability（#897）", () => {
       factors: [],
       grabBlock: undefined,
     });
+  });
+});
+
+describe("grab 按 Reliability 拦截（#898）", () => {
+  it("暂停期内 Grab 被拒（suspended）：7 天内同刻放弃 3 次 → 85 分但仍暂停，Job 仍 open、无新 Assignment；推过暂停期后又能抢", async () => {
+    const { marketplace, repo, clock } = await setup();
+    // 三张默认窗口（12-09 08:00Z 开始）的 Job 都在 NOW 放弃（开工前恰
+    // 24 小时 → light）。必须同一时刻放弃：分散放弃时最早一次滑出 7 天
+    // 窗口会提前解除暂停。放弃后 Job 回 open，再 Grab 下一张不与已放弃
+    // 的记录重叠。
+    for (let i = 0; i < 3; i += 1) {
+      const job = await marketplace.publishJob(publishInput("r1"));
+      const assignment = await marketplace.grab("w1", job.id);
+      await marketplace.abandon("w1", assignment.id);
+    }
+    // 被抢的目标单事先发好，时间窗晚于暂停到期（NOW + 7 天 = 12-15
+    // 08:00Z）：advance 之后 publishJob 不接受过去的开工时间。
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-16T08:00:00.000Z"),
+        end: new Date("2026-12-16T12:00:00.000Z"),
+      },
+    });
+
+    const rejection = await marketplace.grab("w1", target.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("suspended");
+    }
+    // 拒绝不留副作用：Job 仍 open，目标单没有 Assignment（库里只有三条
+    // 被放弃的记录）。
+    expect((await marketplace.getJob(target.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
+
+    // 暂停到最近一次放弃后满 7 天：推过 12-15 08:00Z 后 Grab 成功
+    //（3 × light = 85 分仍高于低分线，只挡暂停）。
+    clock.advance(7 * 24 * 3600_000 + 60_000);
+    expect((await marketplace.grab("w1", target.id)).status).toBe("grabbed");
+  });
+
+  it("分数低于 minScoreToGrab 被拒（reliabilityLow）：开工后放弃 2 次降到 40 分，Job 仍 open、无新 Assignment", async () => {
+    const { marketplace, repo, clock } = await setup();
+    // 第一张默认窗口（12-09 08:00Z）：推到开始后放弃（afterStart −30）。
+    const first = await marketplace.publishJob(publishInput("r1"));
+    const firstAssignment = await marketplace.grab("w1", first.id);
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await marketplace.abandon("w1", firstAssignment.id);
+    // 第二张窗口 12-10：同样开始后放弃（afterStart −30 → 40 分，两次
+    // 不足 3 次不触发暂停）。
+    const second = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-10T08:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+    const secondAssignment = await marketplace.grab("w1", second.id);
+    clock.set(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.abandon("w1", secondAssignment.id);
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-11T08:00:00.000Z"),
+        end: new Date("2026-12-11T12:00:00.000Z"),
+      },
+    });
+
+    const rejection = await marketplace.grab("w1", target.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("reliabilityLow");
+    }
+    expect((await marketplace.getJob(target.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === target.id),
+    ).toHaveLength(0);
+  });
+
+  it("Dispute 败诉 3 次降到 40 分：Grab 抛 reliabilityLow（Abandonment 记录之外的第二条路径）", async () => {
+    const { marketplace, repo, notifier } = await setup({
+      disputes: lossEventsStub(3),
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    notifier.items.length = 0;
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("reliabilityLow");
+    }
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toHaveLength(0);
+    // 被拒不发通知（同 credentialMissing，#898 验收补）。
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("Job 已被别人抢走时不查 Reliability：低分 Worker 照旧得到「已被抢走」，不是 grabRejected（#898 验收补）", async () => {
+    const { marketplace } = await setup({ disputes: lossEventsStub(3) });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.grab("w2", job.id);
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(false);
+    expect(String(rejection)).toMatch(/no longer open/);
   });
 });
 

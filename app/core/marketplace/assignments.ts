@@ -37,12 +37,15 @@ import { preconditionOf, recipientsFor } from "./shared";
 
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
- * 并发上限、#624 缺少 Job 要求的 Credential。
+ * 并发上限、#624 缺少 Job 要求的 Credential、#898 的 Reliability
+ * 暂停期与低分。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
   | "concurrencyLimit"
-  | "credentialMissing";
+  | "credentialMissing"
+  | "suspended"
+  | "reliabilityLow";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -51,15 +54,20 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "worker reached their tier's concurrent assignment limit",
   credentialMissing:
     "worker lacks a credential the job requires",
+  suspended:
+    "worker is suspended from grabbing after repeated abandonments",
+  reliabilityLow:
+    "worker's reliability score is below the minimum to grab",
 };
 
 /**
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
  * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限）：
  * 检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、没有新
- * Assignment。#624 的 credentialMissing 在原子段外先查（见 grab），
- * missing 带 Job 上缺少的 Credential 类型 id、顺序与 Job 一致。界面
- * 提示在 #483；调用方用 isGrabRejectedError 判断，不要匹配错误文案。
+ * Assignment。#624 的 credentialMissing 与 #898 的 suspended /
+ * reliabilityLow 在原子段外先查（见 grab），missing 带 Job 上缺少的
+ * Credential 类型 id、顺序与 Job 一致。界面提示在 #483；调用方用
+ * isGrabRejectedError 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
   readonly code: GrabRejectedCode;
@@ -117,7 +125,9 @@ export interface AssignmentCommands {
    * （code timeWindowOverlap，#479）；进行中 Assignment 数达到其 Tier
    * 的并发上限时抛 GrabRejectedError（code concurrencyLimit，#482）；
    * 缺少 Job 要求的 Credential 时抛 GrabRejectedError（code
-   * credentialMissing，#624，missing 带缺的类型 id）。三者 Job 都保持
+   * credentialMissing，#624，missing 带缺的类型 id）；Reliability 暂停
+   * 期内或分数低于 minScoreToGrab 时抛 GrabRejectedError（code
+   * suspended / reliabilityLow，#898，suspended 优先）。四者 Job 都保持
    * open。界面提示在 #483。
    */
   grab(workerId: string, jobId: string): Promise<Assignment>;
@@ -238,16 +248,59 @@ export interface AssignmentCommands {
    * Assignment（按对应 Job 的 timeWindow.start 用 abandonmentSeverity
    * 分档）加 Dispute 败诉事件（lossEventsForWorker，#437）。只读查询、
    * 不缓存（多实例约束）：每次按 clock.now() 现算，恢复靠 90 天窗口
-   * 与暂停到期在读取时自动生效（#19 的决定：不起定时任务）。不拦
-   * Grab——拦截在 #898，Worker 页面展示在 #635。必须按 abandonedAt
-   * 筛、不能按 status：免责退出（#402）和 Grab 后取消（#19）也是
-   * withdrawn、不写 abandonedAt。
+   * 与暂停到期在读取时自动生效（#19 的决定：不起定时任务）。grabBlock
+   * 有值时 grab 拒绝（#898）；Worker 页面展示在 #635。必须按
+   * abandonedAt 筛、不能按 status：免责退出（#402）和 Grab 后取消
+   * （#19）也是 withdrawn、不写 abandonedAt。
    */
   getReliability(workerId: string): Promise<ReliabilityAssessment>;
 }
 
 export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCommands {
   const { clock, repo, notifier, photos } = ctx;
+
+  /**
+   * 读该 Worker 截至当前时刻的 Reliability（#897 的 getReliability 与
+   * #898 grab 的拦截共用）：只读查询，每次现算、不缓存（多实例约束）。
+   * Abandonment 一侧必须按 abandonedAt 筛（接口注释）：免责退出与
+   * Grab 后取消也是 withdrawn、不写 abandonedAt。
+   */
+  async function reliabilityOf(workerId: string): Promise<ReliabilityAssessment> {
+    const events: ReliabilityEvent[] = [];
+    for (const assignment of await repo.listAssignments()) {
+      if (
+        assignment.workerId !== workerId ||
+        assignment.abandonedAt === undefined
+      ) {
+        continue;
+      }
+      // 分档要按对应 Job 的 timeWindow.start；Job 读不到（防御性，
+      // 正常不会发生）无从分档，跳过该条而不是抛错。
+      const job = await repo.getJob(assignment.jobId);
+      if (job === undefined) {
+        continue;
+      }
+      events.push({
+        kind: "abandonment",
+        severity: abandonmentSeverity(
+          assignment.abandonedAt,
+          job.timeWindow.start,
+        ),
+        at: assignment.abandonedAt,
+        assignmentId: assignment.id,
+      });
+    }
+    // Dispute 败诉一侧（#437）：没注入 Dispute 存储时 context 已兜底
+    // 成空列表，这里不用再判。
+    for (const loss of await ctx.disputes.lossEventsForWorker(workerId)) {
+      events.push({
+        kind: "disputeLoss",
+        at: loss.at,
+        assignmentId: loss.assignmentId,
+      });
+    }
+    return reliabilityFor(events, clock.now());
+  }
 
   return {
     async grab(workerId, jobId) {
@@ -267,6 +320,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         const missing = missingCredentials(requiredJob.requiredCredentials, valid);
         if (missing.length > 0) {
           throw new GrabRejectedError("credentialMissing", missing);
+        }
+      }
+      // #898：Reliability 暂停期内或分数低于 minScoreToGrab 时拒绝。
+      // 与 Credential 一样在原子段外判：Reliability 只由历史事件决定
+      //（ADR 0005：只有计数进原子段），读到什么就是什么，不与占单互斥。
+      // 被拒不留任何写入、不发通知；suspended 优先于 reliabilityLow
+      //（reliabilityFor 的口径）。Job 不是 open 时不查，照旧交给
+      // claimJob 报「已被抢走」。
+      if (requiredJob !== undefined && requiredJob.status === "open") {
+        const { grabBlock } = await reliabilityOf(workerId);
+        if (grabBlock !== undefined) {
+          throw new GrabRejectedError(grabBlock);
         }
       }
       // #482：按 Worker 当前 Tier 的并发上限拦截。Tier 与规则在原子段
@@ -415,42 +480,8 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
     async getReliability(workerId) {
       // 只读查询，每次现算（#897）：不缓存、不写库（多实例约束）。
-      // Abandonment 一侧必须按 abandonedAt 筛（接口注释）：免责退出与
-      // Grab 后取消也是 withdrawn、不写 abandonedAt。
-      const events: ReliabilityEvent[] = [];
-      for (const assignment of await repo.listAssignments()) {
-        if (
-          assignment.workerId !== workerId ||
-          assignment.abandonedAt === undefined
-        ) {
-          continue;
-        }
-        // 分档要按对应 Job 的 timeWindow.start；Job 读不到（防御性，
-        // 正常不会发生）无从分档，跳过该条而不是抛错。
-        const job = await repo.getJob(assignment.jobId);
-        if (job === undefined) {
-          continue;
-        }
-        events.push({
-          kind: "abandonment",
-          severity: abandonmentSeverity(
-            assignment.abandonedAt,
-            job.timeWindow.start,
-          ),
-          at: assignment.abandonedAt,
-          assignmentId: assignment.id,
-        });
-      }
-      // Dispute 败诉一侧（#437）：没注入 Dispute 存储时 context 已兜底
-      // 成空列表，这里不用再判。
-      for (const loss of await ctx.disputes.lossEventsForWorker(workerId)) {
-        events.push({
-          kind: "disputeLoss",
-          at: loss.at,
-          assignmentId: loss.assignmentId,
-        });
-      }
-      return reliabilityFor(events, clock.now());
+      // 计算与 grab 的拦截共用 reliabilityOf（#898）。
+      return reliabilityOf(workerId);
     },
 
     async proposeVariation(workerId, assignmentId, input) {
