@@ -74,10 +74,10 @@ describe("/operator/jobs 渲染（zh-CN）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
     // 三个筛选按钮（operator.jobs.filter.*）。「可抢」同时出现在 open 行
-    // 的状态徽章里（common.status.open），所以只断言存在 + 旧词消失。
-    expect(html).toContain("全部");
-    expect(html).toContain("可抢");
-    expect(html).toContain("进行中");
+    // 的状态徽章里（common.status.open），按链接 href 锁定筛选按钮本身。
+    expect(html).toMatch(/href="\/operator\/jobs"[^>]*>全部<\/a>/);
+    expect(html).toMatch(/href="\/operator\/jobs\?status=open"[^>]*>可抢<\/a>/);
+    expect(html).toMatch(/href="\/operator\/jobs\?status=inProgress"[^>]*>进行中<\/a>/);
     // 旧的筛选按钮文案「待确认」整个页面都不再出现。
     expect(html).not.toContain("待确认");
   });
@@ -101,8 +101,8 @@ describe("/operator/jobs 渲染（en）", () => {
   it("en 文案不变：Open / Worker / Category（#1057）", () => {
     const html = renderJobs(ROWS);
 
-    // 筛选按钮之一（operator.jobs.filter.open）。
-    expect(html).toContain("Open");
+    // 筛选按钮（operator.jobs.filter.open）；状态徽章也叫 Open，按 href 锁定按钮。
+    expect(html).toMatch(/href="\/operator\/jobs\?status=open"[^>]*>Open<\/a>/);
     // 表头（operator.jobs.column.worker / .category）。
     expect(html).toContain(">Worker</th>");
     expect(html).toContain(">Category</th>");
