@@ -3177,6 +3177,57 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     });
   });
 
+  it("Block 只挡标记人自己的 Job，标记写在会话用户名下：requester-1 的 Block 不影响 requester-2 的 Job，requester-2 的 unmark 删不掉 requester-1 的标记（#874）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const other = commandsAs(marketplace, "requester", "requester-2");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const blockedJob = await openJob(marketplace, true);
+    const otherJob = await marketplace.publishJob({
+      requesterId: "requester-2",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+
+    await requester.markWorker("worker-1", "block");
+    // 写在会话用户名下，不写到别人名下
+    await expect(repo.listRequesterMarks("requester-1")).resolves.toMatchObject(
+      [{ workerId: "worker-1", kind: "block" }],
+    );
+    await expect(repo.listRequesterMarks("requester-2")).resolves.toEqual([]);
+
+    // 混合列表里只滤掉 requester-1 的单
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([
+      { id: otherJob.id },
+    ]);
+    await expect(
+      worker.listOpenJobsWithRequesterRating(),
+    ).resolves.toHaveLength(1);
+    await expect(worker.getJob(otherJob.id)).resolves.toMatchObject({
+      id: otherJob.id,
+    });
+    await expect(worker.getJob(blockedJob.id)).resolves.toBeUndefined();
+
+    // requester-2 的 unmark 只动自己名下（本来就没有），requester-1 的 Block 还在
+    await other.unmarkWorker("worker-1");
+    await expect(
+      repo.getRequesterMark("requester-1", "worker-1"),
+    ).resolves.toBe("block");
+    // requester-2 自己标 Favorite 也只写到 requester-2 名下
+    await other.markWorker("worker-1", "favorite");
+    await expect(
+      repo.getRequesterMark("requester-2", "worker-1"),
+    ).resolves.toBe("favorite");
+    await expect(
+      repo.getRequesterMark("requester-1", "worker-1"),
+    ).resolves.toBe("block");
+
+    const assignment = await worker.grab(otherJob.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
   it("Block 过滤按 job.requesterId 查标记（与 owner 同口径）：直接写仓储的 Organization 标记挡住 orgId 名下的 Job（#874，ADR 0007）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");
