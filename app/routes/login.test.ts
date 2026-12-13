@@ -56,13 +56,24 @@ function lastCode(sms: FakeSmsSender): string {
 }
 
 // body 收宽到 BodyInit：除了表单，还要能发畸形请求体的原始字节（#326）。
+// POST 默认带同站 Origin：#1067 起无 Origin/Referer 的 POST 会被 403，
+// 正常路径的用例不该撞上它；noOrigin 供「只带外站 Referer」的用例去掉
+// 它（headers 展开只能覆盖不能删除）。
 function postForm<T>(
   path: string,
   body: BodyInit,
   headers: Record<string, string> = {},
+  options: { noOrigin?: boolean } = {},
 ): T {
+  const base: Record<string, string> = options.noOrigin
+    ? {}
+    : { Origin: "http://x" };
   return {
-    request: new Request(`http://x${path}`, { method: "POST", body, headers }),
+    request: new Request(`http://x${path}`, {
+      method: "POST",
+      body,
+      headers: { ...base, ...headers },
+    }),
     params: {},
     context: {},
   } as T;
@@ -721,6 +732,23 @@ describe("跨站防护（Origin / Referer 校验）", () => {
         "/login",
         new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
         { Referer: "https://evil.example/page" },
+        { noOrigin: true },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(403);
+    expect(state.sms!.sent).toEqual([]);
+  });
+
+  it("两个来源头都没有、也没有 Sec-Fetch-Site: same-origin：request 403 且不发短信（#1067）", async () => {
+    const { login } = await loadRoutes();
+
+    const result = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        {},
+        { noOrigin: true },
       ),
     )) as Response;
 

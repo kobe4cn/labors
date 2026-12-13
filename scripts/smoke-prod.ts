@@ -349,13 +349,25 @@ function postForm(
   });
 }
 
-/** 一条 POST /logout 的「4xx 且无 Set-Cookie」断言（跨站 / Origin:null / 外站 Referer 共用）。 */
-async function checkRejected(label: string, port: number, headers: Record<string, string>) {
+/** 一条 POST /logout 的「4xx 且无 Set-Cookie」断言（跨站 / Origin:null /
+ * 外站 Referer / 不带任何来源头共用，#1067 起无来源头也会被拒）。 */
+// exact：框架必然放行、只会由 rejectCrossSitePost 拦下的请求传 403，
+// 区分「被谁拦下」；其余只断言 4xx（可能先被框架 CSRF 挡下）。
+async function checkRejected(
+  label: string,
+  port: number,
+  headers: Record<string, string>,
+  exact?: number,
+) {
   const result = await postForm(port, "/logout", headers);
+  const statusOk =
+    exact === undefined
+      ? result.status >= 400 && result.status < 500
+      : result.status === exact;
   check(
     label,
-    result.status >= 400 && result.status < 500 && result.setCookies.length === 0,
-    `期望 4xx 且没有 Set-Cookie，实际 ${result.status}，Set-Cookie ${JSON.stringify(result.setCookies)}`,
+    statusOk && result.setCookies.length === 0,
+    `期望 ${exact ?? "4xx"} 且没有 Set-Cookie，实际 ${result.status}，Set-Cookie ${JSON.stringify(result.setCookies)}`,
   );
 }
 
@@ -819,8 +831,9 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
         dataRes.status < 500,
         `期望 404，实际 ${dataRes.status}`,
       );
-      // POST 必须带同站 Origin：不带会先被框架 CSRF 检查以 400 挡下，
-      // 测不到业务层的 id 处理。
+      // POST 必须带同站 Origin：不带会被 action 里的 rejectCrossSitePost
+      // 以 403 挡下（框架 CSRF 检查对缺 Origin 的请求放行），测不到业务
+      // 层的 id 处理。
       const post = await postForm(port, path, { Cookie: session, Origin: APP_ORIGIN });
       check(
         `POST ${path} → ${expectedPost}`,
@@ -918,6 +931,14 @@ async function main(): Promise<void> {
   await checkRejected("只带外站 Referer 的 POST /logout → 4xx 且没有 Set-Cookie", port, {
     Referer: `${EVIL_ORIGIN}/attack`,
   });
+  // #1067：无 Origin、无 Referer、无 Sec-Fetch-Site 的 POST 拿不到同源
+  // 证据，由 rejectCrossSitePost 以 403 挡下（框架 CSRF 对缺 Origin 放行）。
+  await checkRejected(
+    "不带任何来源头的 POST /logout → 403 且没有 Set-Cookie",
+    port,
+    {},
+    403,
+  );
 
   // 同站 POST /login 用 intent=verify 加错误验证码：随机号码在库里没有验证码
   // 记录，业务上得到 no_challenge 的 400。不走 intent=request——配了假
@@ -1056,7 +1077,8 @@ async function main(): Promise<void> {
   // multipart、以及 application/json 的请求体，都会让 request.formData()
   // 抛 TypeError；会读表单的 action 共用 readFormData 把解析失败收口成
   // 400（#326），发生在碰库 / 发短信之前，这段不依赖数据库。POST 带
-  // 同站 Origin：不带会先被框架 CSRF 检查挡下，测不到 formData 解析。
+  // 同站 Origin：不带会被 rejectCrossSitePost 以 403 挡下（框架 CSRF
+  // 检查对缺 Origin 的请求放行），测不到 formData 解析。
   const malformedBodies = [
     {
       label: "multipart 声明的 boundary 与请求体不符",
