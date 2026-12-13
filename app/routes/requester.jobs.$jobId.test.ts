@@ -489,6 +489,136 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
   });
 });
 
+/**
+ * 重新发布（#637）的两种过期起点：开工后 Abandonment（withdrawn +
+ * abandonedAt >= timeWindow.start，Job 直接 expired）与开工前放弃后
+ * 没人抢、到点过期（abandonedAt < start，jobExpiryRule 推进）。写法照
+ * #775 的用例（seedWorkerRouteUsers + seedOpenJob + marketplace 命令）。
+ * Time Window 开始是 2027-01-11T20:00Z，假时钟起点 2027-01-10T08:00Z，
+ * 前进 36 小时到开始。
+ */
+describe("/requester/jobs/:jobId loader：重新发布（#637）", () => {
+  const HOUR_MS = 3_600_000;
+
+  it("开工后放弃、Job 过期：canRepublish 与 abandonedAfterStart 都为 true", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    workerRouteState.clock!.advance(36 * HOUR_MS + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+
+    expect(data.status).toBe("expired");
+    expect(data.canRepublish).toBe(true);
+    expect(data.abandonedAfterStart).toBe(true);
+  });
+
+  it("开工前放弃、之后没人抢、到点过期：只显示链接（abandonedAfterStart false）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // Time Window 开始前放弃：Job 回 open（#631），账上托管原样保留。
+    await marketplace.abandon("worker-1", grabbed.id);
+    workerRouteState.clock!.advance(36 * HOUR_MS + 60_000);
+    // 到点过期是 advanceToNow 里注入的 jobExpiryRule（#391）干的：
+    // worker-routes 的测试 Marketplace 不注入 dueRules，这里按规则的
+    // 同一份条件写（transitionOpenJobWithEntries）把单推到 expired，
+    // 造出「开工前放弃、之后没人抢而过期」的状态（规则本身的行为在
+    // job-expiry.test.ts 覆盖，loader 只读状态与 Assignment）。
+    const current = await workerRouteState.repo!.getJob(job.id);
+    expect(current?.status).toBe("open");
+    await workerRouteState.repo!.transitionOpenJobWithEntries(
+      { ...current!, status: "expired" },
+      { status: "open", price: current!.price },
+      [],
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+
+    expect(data.status).toBe("expired");
+    expect(data.canRepublish).toBe(true);
+    expect(data.abandonedAfterStart).toBe(false);
+  });
+
+  it("open 的单：两者都 false", async () => {
+    const { requesterJobDetail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { status: string; canRepublish: boolean; abandonedAfterStart: boolean };
+
+    expect(data.status).toBe("open");
+    expect(data.canRepublish).toBe(false);
+    expect(data.abandonedAfterStart).toBe(false);
+  });
+
+  it("Organization Member 代看过期单：canRepublish false（链接不显示）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "requester-2",
+      role: "member",
+    });
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    workerRouteState.clock!.advance(36 * HOUR_MS + 60_000);
+    await marketplace.abandon("worker-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-2");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      canRepublish: boolean;
+      abandonedAfterStart: boolean;
+      organizationName: string | null;
+    };
+
+    // Member 代看（onBehalfOf）：单本身是 expired，但链接不下发。
+    expect(data.status).toBe("expired");
+    expect(data.organizationName).not.toBeNull();
+    expect(data.canRepublish).toBe(false);
+    expect(data.abandonedAfterStart).toBe(true);
+  });
+});
+
 describe("/requester/jobs/:jobId loader：404", () => {
   it("别人的单：404，抛出的值里不含该单标题", async () => {
     const { requesterJobDetail, commitLogin } = await loadRoutes();

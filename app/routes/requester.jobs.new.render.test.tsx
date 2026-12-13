@@ -25,6 +25,8 @@ const LOADER_DATA = {
   // #830：默认关闭（开发 / CI 不配 ADDRESSFINDER_*），开启的用例走
   // loaderOverrides。
   addressAutocomplete: false,
+  // #637：重新发布预填（?from=本人的单时 loader 下发），没有就 undefined。
+  prefill: undefined,
   defaults: { date: "2027-01-15", start: "09:00", end: "11:00" },
   openPhaseConfig: { favoriteMinutes: 30, priorityMinutes: 10 },
   now: "2027-01-13T21:00:00.000Z",
@@ -1082,5 +1084,68 @@ describe("/requester/jobs/new 渲染：所需 Credential（#500）", () => {
     expect(
       html.match(/name="requiredCredentials"/g) ?? [],
     ).toHaveLength(0);
+  });
+});
+
+// 重新发布预填（#637）：prefill 只进内容字段（标题 / 描述 / Category /
+// 价格 / 地址四字段），日期 / 时段仍用 defaults；没有 prefill（别的单、
+// 不存在的 id、恶意形状——loader 静默不预填）时输入框为空。输入框的值
+// 按元素断言：先定位到带 name 的标签、断言唯一，再查它的 value，不在
+// 整段 HTML 里搜字（#1101）。
+describe("/requester/jobs/new 渲染：重新发布预填（#637）", () => {
+  const PREFILL = {
+    title: "Garden tidy-up",
+    description: "Mow the lawn",
+    categoryId: "plumbing",
+    price: "120.00",
+    addressStreet: "12 Main Street",
+    addressSuburb: "Mt Wellington",
+    addressCity: "Auckland",
+    addressPostcode: "1060",
+  };
+
+  function inputTag(html: string, name: string): string {
+    const matches = html.match(
+      new RegExp(`<input[^>]*name="${name}"[^>]*>`, "g"),
+    );
+    expect(matches).toHaveLength(1);
+    return matches![0];
+  }
+
+  it("prefill：内容字段带原 Job 的值，日期 / 时段仍是 defaults", () => {
+    const html = renderNewJob(true, "en", undefined, { prefill: PREFILL });
+
+    expect(inputTag(html, "title")).toContain('value="Garden tidy-up"');
+    expect(inputTag(html, "price")).toContain('value="120.00"');
+    expect(inputTag(html, "addressStreet")).toContain(
+      'value="12 Main Street"',
+    );
+    expect(inputTag(html, "addressSuburb")).toContain(
+      'value="Mt Wellington"',
+    );
+    expect(inputTag(html, "addressCity")).toContain('value="Auckland"');
+    expect(inputTag(html, "addressPostcode")).toContain('value="1060"');
+    // 描述是 textarea：预填值作为子内容渲染。
+    const description = html.match(
+      /<textarea[^>]*name="description"[^>]*>([^]*)<\/textarea>/,
+    );
+    expect(description).not.toBeNull();
+    expect(description![1]).toContain("Mow the lawn");
+    // Category 下拉选中预填项。
+    const category = html.match(/<option[^>]*value="plumbing"[^>]*>/)?.[0];
+    expect(category).toBeDefined();
+    expect(category).toContain("selected");
+    // 日期 / 时段不预填，仍是 defaults。
+    expect(inputTag(html, "date")).toContain('value="2027-01-15"');
+    expect(inputTag(html, "start")).toContain('value="09:00"');
+  });
+
+  it("没有 prefill：输入框为空，页面照常渲染（不泄露原 Job 内容）", () => {
+    const html = renderNewJob(true, "en", undefined, { prefill: undefined });
+
+    expect(inputTag(html, "title")).not.toContain('value="Garden tidy-up"');
+    expect(inputTag(html, "price")).not.toContain('value="120.00"');
+    expect(html).not.toContain("Mow the lawn");
+    expect(html).toContain('name="title"');
   });
 });

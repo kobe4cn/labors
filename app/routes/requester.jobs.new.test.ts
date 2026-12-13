@@ -5,9 +5,12 @@
 // app/routes/requester.jobs.$jobId.test.ts 与 app/routes/login.test.ts。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { randomUUID } from "node:crypto";
+
 import type { Route } from "./+types/requester.jobs.new";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
+import type { CategorySnapshot } from "../core/ports/category";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { FakeClock, FakePaymentGateway, InMemoryRepository } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
@@ -1705,9 +1708,12 @@ describe("/requester/jobs/new action：送货字段（#598）", () => {
 });
 
 describe("/requester/jobs/new loader", () => {
-  function loaderArgs(headers: Record<string, string> = {}): Route.LoaderArgs {
+  function loaderArgs(
+    headers: Record<string, string> = {},
+    search = "",
+  ): Route.LoaderArgs {
     return {
-      request: new Request("http://x/requester/jobs/new", { headers }),
+      request: new Request(`http://x/requester/jobs/new${search}`, { headers }),
       context: {},
     } as Route.LoaderArgs;
   }
@@ -1751,6 +1757,148 @@ describe("/requester/jobs/new loader", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
+  // 重新发布预填（#637）：?from=<jobId> 只在 Job 属于当前 Requester 时
+  // 下发 prefill（title / description / Category / 价格 / 地址四字段，
+  // 只放这些字符串、不整个下发 Job）；日期和时段仍用 defaults。别人的
+  // 单、不存在的 id、重复参数、恶意形状都静默不预填，页面照常 200。
+  function snapshotOf(categoryId: string): CategorySnapshot {
+    const category = PRESET_CATEGORIES.find((c) => c.id === categoryId)!;
+    return { ...category, categoryId: category.id };
+  }
+
+  function saveSourceJob(requesterId: string) {
+    return state.repo!.saveJob({
+      requesterId,
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      status: "expired",
+      publishedAt: new Date("2027-01-10T08:00:00Z"),
+      addressStreet: "12 Main Street",
+      addressSuburb: "Mt Wellington",
+      addressCity: "Auckland",
+      addressPostcode: "1060",
+      category: snapshotOf("plumbing"),
+    });
+  }
+
+  it("?from=本人的单：prefill 预填内容字段，日期 / 时段仍是 defaults", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-1");
+    // 假时钟在 commitLogin 之前开（会话 exp 按 Date.now() 判）：
+    // 2027-01-10T08:00:00Z 是 NZ 2027-01-10 21:00，defaults.date 应是
+    // 2027-01-11，而不是来源单的时间窗。
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2027-01-10T08:00:00.000Z"));
+    try {
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = await route.loader(
+        loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+      );
+
+      expect(data.prefill).toEqual({
+        title: "Garden tidy-up",
+        description: "Mow the lawn",
+        categoryId: "plumbing",
+        price: "120.00",
+        addressStreet: "12 Main Street",
+        addressSuburb: "Mt Wellington",
+        addressCity: "Auckland",
+        addressPostcode: "1060",
+      });
+      expect(data.defaults).toEqual({
+        date: "2027-01-11",
+        start: "09:00",
+        end: "11:00",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("?from=别人的单：200 且不预填（不泄露别人的 Job 内容）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000006",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-2");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+
+    expect(data.prefill).toBeUndefined();
+  });
+
+  it("?from=不存在的 id：200 且不预填", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${randomUUID()}`),
+    );
+
+    expect(data.prefill).toBeUndefined();
+  });
+
+  it("重复的 from 参数（两个合法 id）：不预填", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-1");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs(
+        { Cookie: cookie },
+        `?from=${source.id}&from=${randomUUID()}`,
+      ),
+    );
+
+    expect(data.prefill).toBeUndefined();
+  });
+
+  it.each(controlChars)("?from=$label：不预填，不抛错", async ({ value }) => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const search = `?${new URLSearchParams([["from", value]])}`;
+    const data = await route.loader(loaderArgs({ Cookie: cookie }, search));
+
+    expect(data.prefill).toBeUndefined();
   });
 
   it("loader 下发 paymentsAvailable（#1010 跟随收款开关）：dev true；生产没配 Stripe 密钥 false；生产配齐两个密钥 true", async () => {
