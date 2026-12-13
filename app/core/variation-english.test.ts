@@ -3,13 +3,13 @@
 // 这里只测纯函数的分流：原文是 en 跳过翻译；非英文拿不到非空译文
 // （没配 Key、Translator 抛错、返回 undefined / 空串 / 纯空白）统一
 // { ok: false }。core 命令层的拒绝在 marketplace.test.ts（#18）。
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { InMemoryTranslationCache, RecordingTranslator } from "./fakes/translation";
 import { createContentTranslator } from "./translation";
 import { resolveVariationNoteEn } from "./variation-english";
 import type { TranslateContent } from "./translation";
-import type { LocalizedText } from "./ports";
+import type { LocalizedText, Translator } from "./ports";
 
 const zhNote: LocalizedText = {
   text: "需要搬到三楼，加价",
@@ -55,7 +55,22 @@ describe("resolveVariationNoteEn", () => {
     expect(result).toEqual({ ok: false });
   });
 
-  it("Translator 抛错（超时 / 超额 / Key 无效都归这里）：{ ok: false }", async () => {
+  it("Translator 抛错（经 createContentTranslator，Key 无效 / 超额等）：{ ok: false }", async () => {
+    const throwing: Translator = {
+      translate: () => Promise.reject(new Error("invalid key")),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const result = await resolveVariationNoteEn(
+      zhNote,
+      createContentTranslator(throwing, new InMemoryTranslationCache()),
+    );
+
+    expect(result).toEqual({ ok: false });
+    warn.mockRestore();
+  });
+
+  it("TranslateContent 本身抛错（超时 / 超额 / Key 无效都归这里）：{ ok: false }", async () => {
     const failing: TranslateContent = () =>
       new Promise((_resolve, reject) =>
         reject(new Error("translation unavailable")),

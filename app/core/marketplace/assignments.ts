@@ -531,14 +531,13 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 非空 noteEn——它是审批与展示时有约束力的版本，拿不到就拒绝
       // 提交而不是降级存原文。只校验非空（trim 后），不套说明的长度
       // 上限与控制字符规则：那是翻译服务的输出，不是自由输入。
-      const englishNote =
-        input.note.lang === "en"
-          ? undefined
-          : typeof input.noteEn === "string"
-            ? input.noteEn.trim()
-            : undefined;
-      if (input.note.lang !== "en" && !englishNote) {
-        throw new VariationRejectedError("englishVersionUnavailable");
+      let englishNote: string | undefined;
+      if (input.note.lang !== "en") {
+        englishNote =
+          typeof input.noteEn === "string" ? input.noteEn.trim() : "";
+        if (englishNote === "") {
+          throw new VariationRejectedError("englishVersionUnavailable");
+        }
       }
       const now = clock.now();
       // 不动状态、不记账：追加一条 pending 的 Variation。审批
