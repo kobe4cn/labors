@@ -203,6 +203,19 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
     "这一单已无法在这里交 Operator 终裁，刷新后查看最新状态。",
+  // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
+  //「Block」，不用「黑名单」「熟人」）：未标记时两个按钮；已标记时显示
+  // 当前状态和「取消」（互斥，后写覆盖，UI 只有一个状态）。不带 Worker
+  // 名字。
+  "requester.jobDetail.workerMark.title": "这位 Worker",
+  "requester.jobDetail.workerMark.markFavorite": "收藏这位 Worker",
+  "requester.jobDetail.workerMark.markBlock": "拉黑这位 Worker",
+  "requester.jobDetail.workerMark.markedFavorite": "已收藏",
+  "requester.jobDetail.workerMark.markedBlock": "已拉黑",
+  "requester.jobDetail.workerMark.unmark": "取消",
+  // 标记 / 取消撞上 Assignment 变化（如 Abandonment 后回 open）的 409。
+  "requester.jobDetail.workerMark.conflict":
+    "这位 Worker 已无法在这里标记，刷新后查看最新状态。",
 };
 
 export default zhCN;
