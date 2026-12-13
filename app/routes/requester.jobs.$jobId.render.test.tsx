@@ -675,7 +675,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，zh-CN）", () => {
       { ...DETAIL, status: "accepted", canEdit: false, canRate: true },
       "zh-CN",
     );
-    expect(formHtml).toContain("给 Worker 评分");
+    expect(formHtml).toContain("给工人评分");
     expect(formHtml).toContain("提交评分");
 
     const ratedHtml = renderDetail(
