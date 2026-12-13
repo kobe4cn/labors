@@ -12,6 +12,7 @@ import Stripe from "stripe";
 
 import type {
   CreatePaymentIntentInput,
+  GatewayIntentStatus,
   PaymentGateway,
   PaymentIntentInfo,
   PaymentMethodSummary,
@@ -21,9 +22,7 @@ import type {
 import { isPlausibleId } from "../core/ids";
 
 /** 端口定义的状态子集（见 ports/payments.ts），SDK 状态先过这一关再用。 */
-const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<
-  PaymentIntentInfo["status"]
->([
+const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<GatewayIntentStatus>([
   "requires_payment_method",
   "requires_confirmation",
   "requires_action",
@@ -32,7 +31,7 @@ const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<
   "canceled",
 ]);
 
-function isPortStatus(status: string): status is PaymentIntentInfo["status"] {
+function isPortStatus(status: string): status is GatewayIntentStatus {
   return PAYMENT_INTENT_STATUSES.has(status);
 }
 

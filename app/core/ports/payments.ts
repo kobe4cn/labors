@@ -27,6 +27,19 @@ export interface RefundInput {
 }
 
 /**
+ * 网关意图（PaymentIntent / SetupIntent）的状态：Stripe 状态里与本平台
+ * 流程相关的子集（不含手动 capture 的 requires_capture）。Stripe 两边
+ * 状态同名同义，两个接口共用这一份定义，Fake 使用同一套值。
+ */
+export type GatewayIntentStatus =
+  | "requires_payment_method"
+  | "requires_confirmation"
+  | "requires_action"
+  | "processing"
+  | "succeeded"
+  | "canceled";
+
+/**
  * PaymentIntent 的对外信息。status 是 Stripe PaymentIntent 状态里
  * 与本平台流程相关的子集（不含手动 capture 的 requires_capture），
  * Fake 使用同一套值。
@@ -35,13 +48,7 @@ export interface PaymentIntentInfo {
   id: string;
   jobId: string;
   amount: Cents;
-  status:
-    | "requires_payment_method"
-    | "requires_confirmation"
-    | "requires_action"
-    | "processing"
-    | "succeeded"
-    | "canceled";
+  status: GatewayIntentStatus;
   /** 客户端确认用；离线扣款（off_session）不需要，为 null。 */
   clientSecret: string | null;
   /**
@@ -61,13 +68,7 @@ export interface SetupIntentInfo {
   /** 客户端（Stripe Elements）确认绑定付款方式用。 */
   clientSecret: string;
   customerId: string;
-  status:
-    | "requires_payment_method"
-    | "requires_confirmation"
-    | "requires_action"
-    | "processing"
-    | "succeeded"
-    | "canceled";
+  status: GatewayIntentStatus;
   /** 绑定完成（succeeded）后有值：挂到 Customer 上的付款方式 id。 */
   paymentMethodId?: string;
 }
