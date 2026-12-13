@@ -418,6 +418,25 @@ const FORBIDDEN_CELLS: Array<{
       ),
   },
   {
+    command: "setOrganizationMemberPaymentLimit",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.setOrganizationMemberPaymentLimit(
+        "00000000-0000-0000-0000-000000000000",
+        "requester-1",
+        "50000",
+      ),
+  },
+  {
+    command: "revokeOrganizationMemberPaymentLimit",
+    roles: ["worker", "operator"],
+    call: (c) =>
+      c.revokeOrganizationMemberPaymentLimit(
+        "00000000-0000-0000-0000-000000000000",
+        "requester-1",
+      ),
+  },
+  {
     command: "listOrganizationJobs",
     roles: ["worker", "operator"],
     call: (c) => c.listOrganizationJobs("00000000-0000-0000-0000-000000000000"),
@@ -4557,6 +4576,13 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("两参调用移除成员", () =>
       plain.removeOrganizationMember(org.id, userB.id),
     );
+    // #865：付款方式授权同样只有带 Organizations 门面才有。
+    await expectForbidden("两参调用设付款上限", () =>
+      plain.setOrganizationMemberPaymentLimit(org.id, userB.id, "50000"),
+    );
+    await expectForbidden("两参调用撤销付款上限", () =>
+      plain.revokeOrganizationMemberPaymentLimit(org.id, userB.id),
+    );
   });
 
   it("组织管理命令的 core 错误映射：校验 400、角色 / 管理员 403、查无 404、冲突 409（#185 选 A）", async () => {
@@ -4619,6 +4645,62 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
   });
 
+  it("付款方式授权命令（#865，ADR 0010）：非法上限 / 目标是管理员 400、非管理员 403、非成员 404；成功路径设 → 改 → 撤销后读值生效", async () => {
+    const { repo, a, b, userB, org } = await orgWithMemberB();
+
+    // 普通 Member（非管理员）设上限 / 撤销 → 403（权限在最前）。
+    await expectStatus("非管理员设上限", 403, () =>
+      b.setOrganizationMemberPaymentLimit(org.id, userB.id, "50000"),
+    );
+    await expectStatus("非管理员撤销上限", 403, () =>
+      b.revokeOrganizationMemberPaymentLimit(org.id, userB.id),
+    );
+
+    // 表单值不可信：非法上限 → 400，先校验后写入。
+    await expectStatus("上限非法（小数串）", 400, () =>
+      a.setOrganizationMemberPaymentLimit(org.id, userB.id, "1.5"),
+    );
+    await expectStatus("上限非法（number）", 400, () =>
+      a.setOrganizationMemberPaymentLimit(org.id, userB.id, 42),
+    );
+
+    // 目标是管理员（本人）→ 400：管理员不受上限约束（#865 的决定 A）。
+    await expectStatus("目标是管理员本人", 400, () =>
+      a.setOrganizationMemberPaymentLimit(org.id, "requester-1", "50000"),
+    );
+
+    // 目标不是 Member → 404（设与撤销都一样）。
+    await expectStatus("目标不是 Member", 404, () =>
+      a.setOrganizationMemberPaymentLimit(org.id, "requester-999", "50000"),
+    );
+    await expectStatus("撤销目标不是 Member", 404, () =>
+      a.revokeOrganizationMemberPaymentLimit(org.id, "requester-999"),
+    );
+
+    // 被拒的调用都没写：B 仍无上限键。
+    const rejected = await repo.getOrganizationMember(org.id, userB.id);
+    expect("paymentLimitCents" in rejected!).toBe(false);
+
+    // 成功路径：设 → 读值；改 → 新值；撤销 → 键消失（AC3）。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "500000");
+    expect(await repo.getOrganizationMember(org.id, userB.id)).toEqual({
+      orgId: org.id,
+      userId: userB.id,
+      role: "member",
+      paymentLimitCents: 500_000,
+    });
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "600000");
+    expect(await repo.getOrganizationMember(org.id, userB.id)).toEqual({
+      orgId: org.id,
+      userId: userB.id,
+      role: "member",
+      paymentLimitCents: 600_000,
+    });
+    await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
+    const revoked = await repo.getOrganizationMember(org.id, userB.id);
+    expect("paymentLimitCents" in revoked!).toBe(false);
+  });
+
   it("命令层的 id 校验：NUL 和非字符串各一条走完整路径，一律 403、不落库、不扣款（AC3）", async () => {
     const { repo, marketplace, payments, organizations } = setup();
     const a = commandsFor(USERS.requester, marketplace, organizations);
@@ -4660,6 +4742,22 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
     await expectForbidden("userId 非字符串（数组）移成员", () =>
       a.removeOrganizationMember(org.id, ["requester-1"] as unknown as string),
+    );
+    await expectForbidden("orgId 含 NUL 设付款上限", () =>
+      a.setOrganizationMemberPaymentLimit("a\u0000b", "requester-1", "50000"),
+    );
+    await expectForbidden("userId 非字符串（数组）设付款上限", () =>
+      a.setOrganizationMemberPaymentLimit(
+        org.id,
+        ["requester-1"] as unknown as string,
+        "50000",
+      ),
+    );
+    await expectForbidden("orgId 含 NUL 撤销付款上限", () =>
+      a.revokeOrganizationMemberPaymentLimit("a\u0000b", "requester-1"),
+    );
+    await expectForbidden("userId 含 NUL 撤销付款上限", () =>
+      a.revokeOrganizationMemberPaymentLimit(org.id, "requester-\u00001"),
     );
     // 被挡下的调用没有副作用：没发布 Job、没扣款。
     expect(await repo.listJobs()).toHaveLength(0);

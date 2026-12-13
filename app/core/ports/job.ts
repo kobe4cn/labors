@@ -196,4 +196,21 @@ export interface JobRepository {
     outcome: "succeeded" | "failed",
     entries: NewLedgerEntry[],
   ): Promise<boolean>;
+  /**
+   * 乱序恢复（#859，#519 决定 A）：webhook 乱序——failed 先到、
+   * succeeded 后到——时把 paymentFailed 的 Job 转回 open。只有该
+   * Job 是 paymentFailed、付款记录存在且 paymentIntentId 等于传入
+   * 值时才生效：同一事务里 Job 转 open、付款记录转 succeeded 并
+   * 追加 entries，返回 true。其他情况（不是 paymentFailed、没有
+   * 付款记录、intent 不一致、id 不存在）返回 false、什么都不写，
+   * 所以重放没有副作用。settleJobPayment 的签名和语义不变（它只认
+   * pendingPayment、不查 intent），两个条件转移互补，由调用方按
+   * 返回值依次尝试。记账写入失败时整个事务回滚，Job 仍是
+   * paymentFailed，可从原状态重做。
+   */
+  recoverFailedJobPayment(
+    jobId: string,
+    paymentIntentId: string,
+    entries: NewLedgerEntry[],
+  ): Promise<boolean>;
 }
