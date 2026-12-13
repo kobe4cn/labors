@@ -222,6 +222,12 @@ export default {
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee (paid to worker)",
   "requester.jobDetail.postGrabCancel.serviceFeeKept":
     "Service Fee (not refunded)",
+  // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
+  // ?from= 预填发布页）。提示里 Job 价格与 Service Fee 分开写、不合并
+  // 成一个金额（ADR 0004）。
+  "requester.jobDetail.republish.hint":
+    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.",
+  "requester.jobDetail.republish.link": "Re-publish this job",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":
