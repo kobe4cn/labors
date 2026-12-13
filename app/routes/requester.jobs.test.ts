@@ -339,11 +339,19 @@ describe("/requester/jobs loader：Organization 名下的 Job（#985）", () => 
     // requester-1 是 adminOrg 的 admin、memberOrg 的 member，与
     // outsiderOrg 无关；三个组织各发一单。
     const adminOrg = await state.repo!.createOrganizationWithAdmin(
-      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      {
+        name: "Kiwi Builders Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date(),
+      },
       "requester-1",
     );
     const memberOrg = await state.repo!.createOrganizationWithAdmin(
-      { name: "Alpha Fencing Ltd", nzbn: "9429035681279", createdAt: new Date() },
+      {
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date(),
+      },
       "requester-2",
     );
     await state.repo!.addOrganizationMember({
@@ -352,7 +360,11 @@ describe("/requester/jobs loader：Organization 名下的 Job（#985）", () => 
       role: "member",
     });
     const outsiderOrg = await state.repo!.createOrganizationWithAdmin(
-      { name: "Nobody Inside Ltd", nzbn: "9429035681280", createdAt: new Date() },
+      {
+        name: "Nobody Inside Ltd",
+        nzbn: "9429035681280",
+        createdAt: new Date(),
+      },
       "requester-2",
     );
     const adminJob = await saveOrgJob(
