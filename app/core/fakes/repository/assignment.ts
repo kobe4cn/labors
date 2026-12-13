@@ -384,7 +384,23 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
       (assignment) =>
         assignment.workerId === workerId && assignment.status === "accepted",
     ).length;
-    const { average, count } = await this.ratingSummaryFor(workerId);
-    return { completedJobs, averageRating: average, ratingCount: count };
+    // #977：Tier 统计只算 Requester 给 Worker 的分（raterSide =
+    // "requester"），不复用 ratingSummaryFor（那边不分 side）。无评分时
+    // average 为 null、计数为 0，口径同 ratingSummaryFor。
+    const scores = this.ratings
+      .filter(
+        (rating) =>
+          rating.rateeId === workerId && rating.raterSide === "requester",
+      )
+      .map((rating) => rating.score);
+    if (scores.length === 0) {
+      return { completedJobs, averageRating: null, ratingCount: 0 };
+    }
+    const sum = scores.reduce((total, score) => total + score, 0);
+    return {
+      completedJobs,
+      averageRating: sum / scores.length,
+      ratingCount: scores.length,
+    };
   }
 }

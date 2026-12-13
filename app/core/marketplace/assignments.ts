@@ -682,8 +682,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
     rateAssignment(input) {
       // 转调 core（#587）：规则全在 app/core/rating.ts，这里只补上
-      // Marketplace 组装层的 Dispute 记录读取（ctx.disputes）。
-      return coreRateAssignment(repo, ctx.disputes, input);
+      // Marketplace 组装层的 Dispute 记录读取（ctx.disputes）与评分
+      // 时间（ctx.clock，#977）。
+      return coreRateAssignment(repo, ctx.disputes, clock, input);
     },
 
     getRating(assignmentId, raterSide) {

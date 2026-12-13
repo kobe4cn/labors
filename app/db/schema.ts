@@ -476,7 +476,8 @@ export const ratings = pgTable(
       table.assignmentId,
       table.raterSide,
     ),
-    // ratingSummaryFor 按被评方聚合（Tier 计算的输入）
+    // 按被评方聚合：ratingSummaryFor（不分 side）与 workerTierStats
+    // （只算 raterSide = requester，Tier 计算的输入，#977）都走这个索引
     index("ratings_ratee_id_idx").on(table.rateeId),
   ],
 );

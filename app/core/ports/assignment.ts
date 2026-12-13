@@ -209,8 +209,8 @@ export interface TierRule {
 
 /**
  * Worker 的 Tier 输入统计（#481）：completedJobs 是 status 为 accepted
- * 的 Assignment 数，评分聚合与 ratingSummaryFor 同源（被评方是 Worker，
- * 聚合到的是 raterSide = "requester" 的评分；同源的前提见该方法注释）。
+ * 的 Assignment 数；平均分与条数只统计 raterSide = "requester" 的评分
+ * （Requester 给 Worker 的分，#977 起不再与 ratingSummaryFor 同源）。
  */
 export interface WorkerTierStats {
   completedJobs: number;
@@ -324,10 +324,10 @@ export interface AssignmentRepository {
    * 写明，人已决定不改签名，见 #711 的 Decisions）：rateeId 的命名
    * 空间按角色互斥——Requester / Organization id 与 Worker id 不重叠，
    * 一个 rateeId 只可能是其中一种角色，聚合到的必然是评给该角色的分。
-   * 也不能在聚合里写死 raterSide = "worker"：Worker 侧的 Tier 统计
-   * （workerTierStats）复用本方法，要的是 raterSide = "requester" 的
-   * 评分（Requester 给 Worker 打的分）。以后若出现同一用户既当
-   * Requester 又当 Worker，须加 side 参数显式区分（届时另开票）。
+   * Worker 侧的 Tier 统计（workerTierStats）#977 起不复用本方法、自行
+   * 只统计 raterSide = "requester" 的评分，本方法继续服务页面的评分
+   * 汇总。以后若出现同一用户既当 Requester 又当 Worker，须加 side
+   * 参数显式区分（届时另开票）。
    */
   ratingSummaryFor(rateeId: string): Promise<{
     average: number | null;
@@ -359,8 +359,9 @@ export interface AssignmentRepository {
   saveTierRules(rules: TierRule[]): Promise<void>;
   /**
    * Worker 的 Tier 输入统计（#481）：只数 status 为 accepted 的
-   * Assignment；评分聚合与 ratingSummaryFor 同源。id 形状不对（含 NUL
-   * 会让 PG 抛错的串）按零统计返回，不抛错（同 ratingSummaryFor）。
+   * Assignment；平均分与条数只统计 raterSide = "requester" 的评分
+   * （Requester 给 Worker 的分，#977）。id 形状不对（含 NUL 会让 PG
+   * 抛错的串）按零统计返回，不抛错（同 ratingSummaryFor）。
    */
   workerTierStats(workerId: string): Promise<WorkerTierStats>;
 }

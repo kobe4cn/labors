@@ -141,6 +141,9 @@ export default {
     "The note contains characters that can't be saved.",
   "worker.assignment.variation.error.note.tooLong":
     "The note must be 1000 characters or fewer.",
+  // 拿不到英文译文时拒绝提交（#932，#809 决定 A）的说明字段提示。
+  "worker.assignment.variation.error.note.englishUnavailable":
+    "The English version could not be created right now. Please try again later.",
   // Worker 放弃这单（#631 Abandonment 6/9）：确认对话框按时间分档的
   // Reliability 扣减文案（afterStart 档要写明 Job 会过期）。
   "worker.assignment.abandon.submit": "Abandon this assignment",
