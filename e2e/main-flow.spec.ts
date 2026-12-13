@@ -312,8 +312,17 @@ test.describe.serial("主链路", () => {
           response.request().method() === "POST" &&
           response.request().url().endsWith("/account.data"),
       );
+    // 保存成功后重定向回 /account，还会再 GET 一次 loader 重验证；输入框按
+    // 「姓名」换 key 重挂，重验证落地前接着 fill 的值会被重挂冲掉。所以成功
+    // 的保存要连这次 GET 一起等完再往下走。
+    const accountRevalidate = () =>
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === "GET" &&
+          new URL(response.request().url()).pathname === "/account.data",
+      );
     await nameInput.fill("Aroha Smith");
-    const saving = accountPost();
+    const saving = Promise.all([accountPost(), accountRevalidate()]);
     await saveButton.click();
     await saving;
     await expect(page).toHaveURL(/\/account$/);
@@ -324,7 +333,7 @@ test.describe.serial("主链路", () => {
     // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。清空后输入框
     // 的 DOM 值本来就是空串，断言恒真，更要等 POST 返回确认打没打空。
     await page.getByLabel("Display name").fill("");
-    const clearing = accountPost();
+    const clearing = Promise.all([accountPost(), accountRevalidate()]);
     await page.getByRole("button", { name: "Save" }).click();
     await clearing;
     await expect(page.getByLabel("Display name")).toHaveValue("");

@@ -216,6 +216,24 @@ describe("/account action：保存与清空", () => {
     expect(data.displayName).toBe("Ngāire Wilson");
   });
 
+  it("表单夹带别人的 userId 等多余字段：只改会话本人，别人的姓名不变", async () => {
+    const { action, commitLogin } = await loadRoute();
+    await seedUser("requester-1", "requester");
+    await seedWithName("worker-1", "worker");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const fd = nameForm("Ngāire Wilson");
+    fd.set("userId", "worker-1");
+    fd.set("id", "worker-1");
+
+    const response = await action(actionArgs(fd, { Cookie: cookie }));
+
+    expect((response as Response).status).toBe(302);
+    expect((await state.repo!.getUser("requester-1"))?.displayName).toBe(
+      "Ngāire Wilson",
+    );
+    expect((await state.repo!.getUser("worker-1"))?.displayName).toBe(OLD_NAME);
+  });
+
   it.each([
     ["空串", ""],
     ["不含控制字符的纯空格", "   "],
