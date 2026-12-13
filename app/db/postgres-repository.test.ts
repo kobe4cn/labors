@@ -2075,9 +2075,11 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
     return result.rows[0].n;
   }
 
-  it("① bonus INSERT 失败（金额超出 bigint）：账本也没有条目", async () => {
+  it("① bonus INSERT 失败（workerId 不存在，外键拒绝）：账本也没有条目", async () => {
+    // 账本没有指向 users 的外键，只有 bonus 那一步会失败：不管实现里两步
+    // 谁先谁后，只要不在同一事务里，账本就会留下一条孤儿条目。
     await expect(
-      repo.recordAdditionalBonus({ ...newBonus(), amount: 10_000_000_000_000_000_000 }),
+      repo.recordAdditionalBonus({ ...newBonus(), workerId: "no-such-worker" }),
     ).rejects.toThrow(/additional_bonuses/);
     expect(await bonusRowCount()).toBe(0);
     expect(await repo.listLedgerEntries()).toEqual([]);
