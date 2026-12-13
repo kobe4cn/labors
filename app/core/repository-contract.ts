@@ -2568,6 +2568,16 @@ export function repositoryContract(
       ).toBe(false);
       expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
 
+      // Job 已是 paymentFailed、记录有 intent，但传入的 intent 不同：
+      // 只有「比值」才能挡住（#1000 验收补：此前只要求记录里有 intent
+      // 的变异在 Fake 与 PG 都能存活）。
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_859_other", entries),
+      ).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
+      expect((await repo.getJobPayment(job.id))?.status).toBe("failed");
+
       // 付款记录没有 intent（webhook 先到、setJobPaymentIntent 还没写）
       const noIntent = await awaitingPaymentJob(repo, 2);
       expect(
