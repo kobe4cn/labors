@@ -27,12 +27,18 @@ async function loadRoute() {
 }
 
 // body 收宽到 BodyInit：除了表单，还要能发畸形请求体的原始字节（#326）。
+// 默认带同站 Origin：#1067 起无 Origin/Referer 的 POST 会被 403，正常路径
+// 的用例不该撞上它。
 function postForm(
   body: BodyInit,
   headers: Record<string, string> = {},
 ): Route.ActionArgs {
   return {
-    request: new Request("http://x/lang", { method: "POST", body, headers }),
+    request: new Request("http://x/lang", {
+      method: "POST",
+      body,
+      headers: { Origin: "http://x", ...headers },
+    }),
     params: {},
     context: {},
   } as Route.ActionArgs;

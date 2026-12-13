@@ -2,8 +2,9 @@
 // 查询资源路由，没有页面组件。POST 两种 intent（#441 人的决定：地址不进
 // URL 和访问日志）：suggest 按片段查候选；resolve 按候选 id 取详情并把
 // suburb / city 映射成 LINZ 中心点表的规范名（ADR 0009），映射不到返回
-// unmatched、不回上游原名（页面退回手动输入，别把查不到的 suburb 填进
-// 表单发布出 Service Area 外的 Job）。服务不可用或没配 Key 返回
+// unmatched + 上游给的街道和邮编（#969 部分 2，原 #955；suburb / city
+// 仍不回上游原名——查不到的 suburb 填进表单会发布出 Service Area
+// 外的 Job，留给手动填）。服务不可用或没配 Key 返回
 // unavailable（200）：补全是增强，不能把发布页拖成 500。地址是隐私数据：
 // 不写日志、响应不进共享缓存。
 import { data } from "react-router";
@@ -104,7 +105,17 @@ export async function action({ request }: Route.ActionArgs) {
     const { resolveSuburb } = await import("../core/nz-suburbs");
     const mapped = resolveSuburb(result.address.suburb, result.address.city);
     if (mapped === undefined) {
-      return data({ status: "unmatched" }, { status: 200, headers: NO_STORE });
+      // #969 部分 2（原 #955）：映射不到也把上游给的街道和邮编带回去，
+      // 页面拿去回填（suburb / city 留给手动填）。street / postcode 为空串
+      // 时照样带：过滤空值在页面侧 applyResolvedAddress 做，路由不判断。
+      return data(
+        {
+          status: "unmatched",
+          street: result.address.street,
+          postcode: result.address.postcode,
+        },
+        { status: 200, headers: NO_STORE },
+      );
     }
     return data(
       {
