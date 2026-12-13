@@ -1202,6 +1202,25 @@ test.describe.serial("主链路", () => {
 
     await bell.click();
     await expect(page).toHaveURL("/worker/notifications");
+
+    // #1051（票面 Browser check）：390 宽下通知页——顶栏标题用通知页
+    // 自己的标题（不再是 Jobs），底栏一项都不高亮（底栏四项里没有通知）。
+    // 用 header h1 锚定外壳顶栏标题：通知页自己的 PageHeader 也是 h1
+    // "Notifications"，但不在 <header> 里。
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await expect(page.locator("header h1")).toHaveText("Notifications");
+      await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
+      await page.screenshot({
+        path: "test-results/worker-1051-notifications-390.png",
+      });
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
+
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await unread.click();

@@ -829,19 +829,31 @@ export class PostgresRepository implements Repository {
       //（半开区间 [start, end)，首尾相接不算）就拒绝，抛错让整个事务
       // 回滚，Job 保持 open。advisory lock 之后才查：并发抢两张重叠单
       // 时第二个事务等锁，拿到时能看到第一个刚提交的 Assignment。
-      const overlapping = await tx
-        .select({ id: schema.assignments.id })
-        .from(schema.assignments)
-        .innerJoin(schema.jobs, eq(schema.jobs.id, schema.assignments.jobId))
-        .where(
-          and(
-            eq(schema.assignments.workerId, workerId),
-            inArray(schema.assignments.status, [...IN_PROGRESS_STATUSES]),
-            lt(schema.jobs.timeWindowStart, target[0].timeWindowEnd),
-            gt(schema.jobs.timeWindowEnd, target[0].timeWindowStart),
-          ),
-        )
-        .limit(1);
+      // 零长度窗口 [s,s) 是空集，与任何窗口都不重叠（对齐 windowsOverlap，
+      // #979）：已持有的 Job 零长度不计数；目标 Job 自身零长度时干脆
+      // 不查，但下面的名额计数照常执行（零长度单仍占并发名额）。
+      const overlapping: { id: string }[] =
+        target[0].timeWindowStart >= target[0].timeWindowEnd
+          ? []
+          : await tx
+              .select({ id: schema.assignments.id })
+              .from(schema.assignments)
+              .innerJoin(
+                schema.jobs,
+                eq(schema.jobs.id, schema.assignments.jobId),
+              )
+              .where(
+                and(
+                  eq(schema.assignments.workerId, workerId),
+                  inArray(schema.assignments.status, [
+                    ...IN_PROGRESS_STATUSES,
+                  ]),
+                  lt(schema.jobs.timeWindowStart, schema.jobs.timeWindowEnd),
+                  lt(schema.jobs.timeWindowStart, target[0].timeWindowEnd),
+                  gt(schema.jobs.timeWindowEnd, target[0].timeWindowStart),
+                ),
+              )
+              .limit(1);
       if (overlapping.length > 0) {
         throw new GrabRejectedError("timeWindowOverlap");
       }
