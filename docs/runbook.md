@@ -72,9 +72,8 @@ npm run scheduler
   调度进程实际要读的是 `DATABASE_URL`（必需）和照片存储——4 个 `S3_*`
   全配走 S3 兼容存储，全不配时走 `PHOTO_DIR`，只配一部分会启动失败。
   短信同 Web：生产环境必须配齐 4 个 `AWS_SMS_*`（#796，见 `.env.example`），
-  缺任何一项时 Web 在第一次组装（第一次 POST /login 或第一次用到
-  marketplace 的请求）返回 500、日志只列缺的变量名，调度进程启动组装
-  marketplace 时即以退出码 1 退出。`SESSION_SECRET`、`APP_ORIGIN`
+  缺任何一项时 Web 服务启动即以非 0 退出码退出、日志只列缺的变量名，
+  调度进程启动组装 marketplace 时同样以退出码 1 退出。`SESSION_SECRET`、`APP_ORIGIN`
   调度进程不读，带上没关系。另加可选的
   `ADVANCE_INTERVAL_MS`（毫秒，默认 60000，只接受正整数、不超过
   2147483647，含义见 `.env.example` 的说明）：空串或非法值时启动失败、
