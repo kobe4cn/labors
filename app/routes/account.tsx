@@ -114,7 +114,12 @@ export default function AccountPage() {
               error={errorText}
             >
               {(control) => (
+                // 400 时输入框回到 loader 的旧值、不留在提交值上（ADR 0013
+                // 不回显姓名原文）：React Router 只在重定向后重置非受控
+                // 输入框，非重定向的 400 不重置，所以按「动作结果 + 当前
+                // 姓名」换 key 重挂，defaultValue 重新生效。
                 <Input
+                  key={`${actionData === undefined ? "fresh" : "rejected"}:${displayName}`}
                   {...control}
                   name="displayName"
                   type="text"
