@@ -2727,6 +2727,8 @@ describe("listOpenJobs / grab", () => {
   it("已被抢走的 Job 用旧价格 Grab：仍报「no longer open」，不报 priceChanged（#961）", async () => {
     const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
+    // 先改价再被抢：w1 手里的旧价确实与当前价不一致，才能测出「已被抢」优先于 priceChanged。
+    await marketplace.changeJobPrice("r1", job.id, 12_000);
     await marketplace.grab("w2", job.id);
 
     const rejection = await marketplace.grab("w1", job.id, {
