@@ -3458,6 +3458,101 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     });
   });
 
+  // #744：开放时刻只对 waiting 下发。命令层的口径是「键只在 waiting 行
+  // 存在」（路由层再转成 null），这里断言键的有无——只断言值会被路由
+  // 的 undefined → null 归一化盖住，区分不出 open 行多带了键。
+  it("开放时刻（#744）：waiting 的行带 opensAt = priorityUntil、getJobOpenPhase 回 { opensAt }；公开阶段 / Favorite / Tier 够 / 本单 Worker 都不带这个键；Requester 403；专属期内非 Favorite 看不到（#742 回归）", async () => {
+    const { repo, marketplace, clock } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const job = await openJob(marketplace, true);
+    // 专属期已过（边界算进入下一阶段）、Priority Window 剩 10 分钟：
+    // worker-1 是 newcomer（默认规则够不着 senior / certified）→ waiting。
+    const priorityUntil = new Date(NOW.getTime() + 10 * 60_000);
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil,
+    });
+
+    // waiting：行的 opensAt 键存在、值是 priorityUntil（Date 原样，不
+    // 换形）；详情命令回 { opensAt }，键只有这一个。
+    const rows = await worker.listOpenJobsWithRequesterRating();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.job.id).toBe(job.id);
+    expect(rows[0]?.opensAt).toEqual(priorityUntil);
+    await expect(worker.getJobOpenPhase(job.id)).resolves.toEqual({
+      opensAt: priorityUntil,
+    });
+
+    // Priority Window 内的 Favorite：可见但行不带 opensAt 键（键不存在，
+    // 不是 undefined 值），详情命令 undefined——不区分 Favorite 与 Tier
+    // 够，也不暴露设过 Favorite（#15 的顾虑）。
+    await requester.markWorker("worker-1", "favorite");
+    const favoriteRows = await worker.listOpenJobsWithRequesterRating();
+    expect(favoriteRows).toHaveLength(1);
+    expect("opensAt" in (favoriteRows[0] ?? {})).toBe(false);
+    await expect(worker.getJobOpenPhase(job.id)).resolves.toBeUndefined();
+    await requester.unmarkWorker("worker-1");
+
+    // Tier 够（skilled / senior 降到 0 单 / 无评分，阈值单调）：同样
+    // 可见、没有时刻；降档规则保留，本单 Worker 分支要用（窗口内抢）。
+    await repo.saveTierRules(
+      DEFAULT_TIER_RULES.map((rule) =>
+        rule.tier === "skilled" || rule.tier === "senior"
+          ? { ...rule, minCompletedJobs: 0, minAverageRating: null }
+          : rule,
+      ),
+    );
+    const tierRows = await worker.listOpenJobsWithRequesterRating();
+    expect(tierRows).toHaveLength(1);
+    expect("opensAt" in (tierRows[0] ?? {})).toBe(false);
+    await expect(worker.getJobOpenPhase(job.id)).resolves.toBeUndefined();
+
+    // 本单 Worker（#387 例外不走阶段判定）：窗口内也 undefined。
+    await worker.grab(job.id);
+    await expect(worker.listOpenJobsWithRequesterRating()).resolves.toEqual(
+      [],
+    );
+    await expect(worker.getJobOpenPhase(job.id)).resolves.toBeUndefined();
+
+    // 拨过 Priority Window（公开阶段）：行不带 opensAt 键，详情命令
+    // undefined。
+    clock.advance(10 * 60_000);
+    const openRows = await worker.listOpenJobsWithRequesterRating();
+    expect(openRows).toHaveLength(0); // 已被自己抢走，不在可抢列表
+    await expect(worker.getJobOpenPhase(job.id)).resolves.toBeUndefined();
+
+    // Requester 不能查（#744：Worker 的查询）。
+    await expectForbidden("requester getJobOpenPhase", () =>
+      requester.getJobOpenPhase(job.id),
+    );
+
+    // 专属期内非 Favorite（#742 回归，验收标准 1 前半句）：另一张专属
+    // 期内的单——该 owner 的 Favorite（worker-2）可见、无时刻；非
+    // Favorite（worker-1）列表为空、详情 undefined、开放时刻 undefined。
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    await requester.markWorker("worker-2", "favorite");
+    const job2 = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(job2.id, {
+      favoriteUntil: new Date(NOW.getTime() + 30 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 60 * 60_000),
+    });
+    const favorite = commandsAs(marketplace, "worker", "worker-2");
+    const favoriteRows2 = await favorite.listOpenJobsWithRequesterRating();
+    expect(favoriteRows2.map((row) => row.job.id)).toEqual([job2.id]);
+    expect("opensAt" in (favoriteRows2[0] ?? {})).toBe(false);
+    await expect(favorite.getJobOpenPhase(job2.id)).resolves.toBeUndefined();
+    const hidden = commandsAs(marketplace, "worker", "worker-1");
+    await expect(hidden.listOpenJobsWithRequesterRating()).resolves.toEqual(
+      [],
+    );
+    await expect(hidden.getJob(job2.id)).resolves.toBeUndefined();
+    await expect(hidden.getJobOpenPhase(job2.id)).resolves.toBeUndefined();
+  });
+
   it("Worker 在被 Block 之前已经接下的那一单，自己仍然看得到（#874，#738 的决定）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");

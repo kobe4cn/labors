@@ -6,7 +6,7 @@
 // 布局与页面两层一起挂进 stub，顺带验证外壳的导航接线。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import WorkerLayout from "./worker";
 import WorkerJobsPage from "./worker.jobs";
@@ -25,6 +25,8 @@ const ROWS: Array<{
   addressCity: string | null;
   organizationName: string | null;
   requesterRating: { average: number | null; count: number };
+  /** Priority Window 的开放时刻（#744）：可抢是 null。 */
+  opensAt: string | null;
   /** 标题按阅读者语言的译文（#808）：没有译文时没有这个键。 */
   translatedTitle?: string;
 }> = [
@@ -38,6 +40,7 @@ const ROWS: Array<{
     addressCity: "Auckland",
     organizationName: null,
     requesterRating: { average: 4, count: 1 },
+    opensAt: null,
   },
   {
     id: "job-2",
@@ -49,6 +52,7 @@ const ROWS: Array<{
     addressCity: "Auckland",
     organizationName: null,
     requesterRating: { average: null, count: 0 },
+    opensAt: null,
   },
 ];
 
@@ -146,6 +150,50 @@ describe("/worker/jobs 渲染（en）", () => {
     expect(html).not.toContain("<form");
     expect(html).not.toContain("Grab this job");
     expect(html).not.toContain("<button");
+  });
+});
+
+// #744：Priority Window 内 Tier 不够的行带「X 分钟后开放」。分钟数渲染
+// 时现算（loader 只下发 opensAt），renderToStaticMarkup 跑在系统时刻上，
+// 先用 fake timers 把 Date 钉住再断言文案。
+describe("/worker/jobs 渲染：开放阶段（#744）", () => {
+  // opensAt = 09:00Z、现在 08:50Z：剩 10 分钟整 → 10。
+  const OPENS_AT = "2027-01-10T09:00:00.000Z";
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("opensAt 非空的行显示 Opens in 10 min，恰好一次；opensAt 为 null 的行不显示", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderJobs([{ ...ROWS[0], opensAt: OPENS_AT }, ROWS[1]]);
+
+    // 先断言卡片本身在（定位得到），再断言提示存在且恰好一次。
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/Opens in 10 min/g)).toHaveLength(1);
+    // 另一张可抢的行没有提示：切出 job-2 的卡片段再否定（整页含第一张
+    // 卡的提示，不能整页否定；否定断言前先确认卡片存在）。
+    expect(html).toContain("House cleaning");
+    const secondCard = html.slice(html.indexOf('href="/worker/jobs/job-2"'));
+    expect(secondCard).not.toContain("Opens in");
+  });
+
+  it("剩余不足 1 分钟向上取整为 1（剩 30 秒 → Opens in 1 min）", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:59:30.000Z"));
+    const html = renderJobs([{ ...ROWS[0], opensAt: OPENS_AT }]);
+
+    expect(html.match(/Opens in 1 min/g)).toHaveLength(1);
+  });
+
+  it("zh-CN：显示「10 分钟后开放」，恰好一次", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderJobs([{ ...ROWS[0], opensAt: OPENS_AT }], "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/10 分钟后开放/g)).toHaveLength(1);
   });
 });
 
