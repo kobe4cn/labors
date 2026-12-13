@@ -71,6 +71,7 @@ import {
   shouldSkipNextSuggest,
   type ResolvedAddressFields,
 } from "../requester/address-autofill";
+import { AddressSuggestionList } from "../requester/address-suggestion-list";
 import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
@@ -856,40 +857,18 @@ export default function RequesterNewJobPage() {
               </Field>
               {/* 候选下拉（#830）：容器常驻（补全开启时）便于 SSR 断言与样式
                   稳定，没候选或晚到响应被 shouldShowSuggestions 挡掉时
-                  display:none；按钮一律 type="button"，不能触发主表单提交。
-                  #1071 部分 3：listbox / option 语义 + 高亮跟随
-                  aria-activedescendant。 */}
+                  display:none；listbox / option 语义与高亮在
+                  AddressSuggestionList（#1157：候选项里不再嵌套 button）。
+                  #1071 部分 3：高亮跟随 aria-activedescendant。 */}
               {addressAutocomplete && (
-                <ul
-                  id={suggestionsListId}
-                  role="listbox"
-                  aria-label={t(
-                    lang,
-                    "requester.postJob.address.suggestionsLabel",
-                  )}
-                  className={`flex flex-col overflow-hidden rounded-control border border-input bg-card ${suggestionsOpen ? "" : "hidden"}`}
-                >
-                  {suggestions.map((suggestion, index) => (
-                    <li
-                      key={suggestion.id}
-                      id={`${suggestionsListId}-option-${index}`}
-                      role="option"
-                      aria-selected={index === activeIndex}
-                    >
-                      <button
-                        type="button"
-                        // mousedown 先于 blur：不 preventDefault 的话输入框
-                        // 先失焦把下拉关掉，click 落空（#1071 部分 3）。
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => selectSuggestion(suggestion)}
-                        // 方向键高亮要看得见（#1071 验收补）：与 hover 同色。
-                        className={`w-full px-3 py-2 text-left text-sm hover:bg-muted ${index === activeIndex ? "bg-muted" : ""}`}
-                      >
-                        {suggestion.label}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                <AddressSuggestionList
+                  listId={suggestionsListId}
+                  suggestions={suggestions}
+                  activeIndex={activeIndex}
+                  open={suggestionsOpen}
+                  onSelect={selectSuggestion}
+                  label={t(lang, "requester.postJob.address.suggestionsLabel")}
+                />
               )}
               {/* resolve 映射不到 LINZ 规范名时只提示、不拦发布（#969 部分
                   2，原 #955：unmatched 回填上游给的街道和邮编，suburb /

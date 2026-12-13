@@ -139,7 +139,7 @@ Requester 在 Assignment 期间撤销 Job；Worker 已 Check-in 时需支付 Cal
 _Avoid_: 撤单、Refund request
 
 **Abandonment**:
-Worker 抢单后放弃 Assignment，扣减该 Worker 的 Reliability；发生在 Time Window 开始前则 Job 重新回到可抢状态，开始后则 Job 过期并退还全部 Job 价格（Service Fee 不退）。
+Worker 抢单后放弃 Assignment，扣减该 Worker 的 Reliability；发生在 Time Window 开始前则 Job 重新回到可抢状态（之后若无人再 Grab 就被取消或过期，Job 价格和 Service Fee 照退），开始后则 Job 过期并退还全部 Job 价格（Service Fee 不退）。
 _Avoid_: 弃单、Worker cancellation、No-show（仅指未到场时）
 
 ### 资金
@@ -185,5 +185,5 @@ Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured
 _Avoid_: 上门费、Visit fee、Cancellation fee
 
 **Service Fee**:
-平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退（ADR 0004）。
+平台在 Requester 付款时在 Job 价格之外单独收取的费用，用于覆盖支付成本、Guarantee、Additional Bonus 和平台抽成，不影响 Worker 的到手价格。以 Grab 为界：Grab 前 Job 过期或取消时随 Job 价格一起退还，Grab 前改价时按新价格重算、多退少补；Grab 之后一律不退，但因 Time Window 开始前 Abandonment 回到可抢状态的 Job，在无人再 Grab 的情况下被取消或过期时照退（ADR 0004）。
 _Avoid_: 佣金、Commission、手续费、Platform fee

@@ -17,6 +17,10 @@ import {
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type {
+  NewRecoveryAction,
+  RecoveryAction,
+} from "../core/recovery-actions";
+import type {
   Assignment,
   AssignmentPrecondition,
   Category,
@@ -114,6 +118,7 @@ type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
 type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
+type RecoveryActionRow = typeof schema.recoveryActions.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -396,6 +401,18 @@ function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
     reason: row.reason,
     operatorId: row.operatorId,
     at: row.createdAt,
+  };
+}
+
+function recoveryActionFromRow(row: RecoveryActionRow): RecoveryAction {
+  return {
+    id: row.id,
+    workerId: row.workerId,
+    kind: row.kind,
+    amount: row.amount,
+    reason: row.reason,
+    operatorId: row.operatorId,
+    at: row.at,
   };
 }
 
@@ -1566,6 +1583,44 @@ export class PostgresRepository implements Repository {
         createdAt: new Date(),
       })
       .onConflictDoNothing();
+  }
+
+  async recordRecoveryAction(
+    action: NewRecoveryAction,
+    entry?: NewLedgerEntry,
+  ): Promise<RecoveryAction> {
+    // 处理记录与账本条目在同一个数据库事务里落库（ADR 0012；安全与部署
+    // 约定：不能记录落了而账没记，或反过来）。任一步失败整体回滚——
+    // 调用方在 Payout 的 advisory lock 里调用，这里不需要再拿锁。催收中
+    // 不传 entry、只落记录。
+    return this.db.transaction(async (tx) => {
+      if (entry !== undefined) {
+        await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      }
+      const rows = await tx
+        .insert(schema.recoveryActions)
+        .values({
+          id: crypto.randomUUID(),
+          workerId: action.workerId,
+          kind: action.kind,
+          amount: action.amount,
+          reason: action.reason,
+          operatorId: action.operatorId,
+          at: action.at,
+        })
+        .returning();
+      return recoveryActionFromRow(rows[0]);
+    });
+  }
+
+  async listRecoveryActions(): Promise<RecoveryAction[]> {
+    // 排序不靠 SQL 语义：按 seq 排（与内存 fake 的插入顺序一致，写法同
+    // listLedgerEntries）。
+    const rows = await this.db
+      .select()
+      .from(schema.recoveryActions)
+      .orderBy(schema.recoveryActions.seq);
+    return rows.map(recoveryActionFromRow);
   }
 
   async savePayout(payout: Omit<Payout, "id">): Promise<Payout> {
