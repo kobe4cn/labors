@@ -68,7 +68,7 @@ import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { getServerContentTranslator } from "../translate/translator.server";
-import { TranslatedText } from "../ui/translated-text";
+import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
@@ -589,7 +589,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 空体 409（data(null, {status}) 是 DataWithResponseInit 不是
     // Response，读 init.status，写法同 assignments.$assignmentId.chat），
     // 其余原样抛。成功后跳回列表并带 ?abandoned=1：原 Worker 再开本页
-    // 会 404（Job 回 open 后不再享受本单 Worker 例外），不能回本页。
+    // 返回 200，显示 Withdrawn，没有放弃入口（#905，PR #914 验收时
+    // 实测）。
     if (!allowsIntent("abandon", assignment, new Date())) {
       return data({ conflict: true }, { status: 409 });
     }
@@ -933,16 +934,20 @@ export default function WorkerAssignmentPage() {
         }
       />
       {/* 标题的原文（#807）：本页不显示 Job 描述，没有描述区的
-          <details> 可收；有标题译文时在 PageHeader 下方单独放一个展开区
-          （代拍板，见 #807 的 decided 评论）。 */}
-      {translatedTitle !== undefined && (
-        <details>
-          <summary className="cursor-pointer text-xs text-muted-foreground underline">
-            {t(lang, "common.translation.showOriginal")}
-          </summary>
-          <p className="mt-1 whitespace-pre-line text-sm">{title}</p>
-        </details>
-      )}
+          <details> 可收；有标题译文时在 PageHeader 下方单独放标记加
+          展开区（代拍板，见 #807 的 decided 评论），结构与 TranslatedText
+          一致（#929 补标记）。空串译文按无译文处理（同 TranslatedText）。 */}
+      {translatedTitle ? (
+        <div className="flex flex-col gap-1">
+          <MachineTranslatedMark lang={lang} />
+          <details>
+            <summary className="cursor-pointer text-xs text-muted-foreground underline">
+              {t(lang, "common.translation.showOriginal")}
+            </summary>
+            <p className="mt-1 whitespace-pre-line text-sm">{title}</p>
+          </details>
+        </div>
+      ) : null}
       {/* 设计稿「Assignment 详情」：顶部 Timeline（PageHeader 之后、
           时间窗口 Card 之前）。 */}
       <Card>

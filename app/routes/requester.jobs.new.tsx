@@ -50,6 +50,7 @@ import type { AddressSuggestion } from "../core/ports/address-lookup";
 import type { OpenPhaseConfig } from "../core/ports/open-phase";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { categoryDisplayName, t, type Lang } from "../i18n";
 import { formatDateTime, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -324,8 +325,7 @@ export default function RequesterNewJobPage() {
   // 步骤（review）与返回修改（values，200）的并集，先确认是对象再 in 收窄：
   // 历史上 action 返回过裸 Response / 非对象值，in 对它们抛 TypeError 会把
   // 页面变成 500（#226）。
-  const isObjectActionData =
-    typeof actionData === "object" && actionData !== null;
+  const formResult = formResultOf(actionData);
   // 400 的 values 与 edit 步骤的 edit 都回填表单（同一形状，两个入口）。
   // 送货字段（#598）是 Partial：readPublishFormValues 只在 delivery 类
   // 读取，别的 Category 回填里没有这组键。
@@ -333,35 +333,38 @@ export default function RequesterNewJobPage() {
     | (Record<PublishField, string> &
         Partial<Record<DeliveryField, string>>)
     | undefined;
-  if (isObjectActionData && "values" in actionData) {
-    values = actionData.values;
-  } else if (isObjectActionData && "edit" in actionData) {
-    values = actionData.edit;
+  if (formResult !== undefined && "values" in formResult) {
+    values = formResult.values;
+  } else if (formResult !== undefined && "edit" in formResult) {
+    values = formResult.edit;
   }
   // 确认步骤（#395）：review 存在时渲染确认视图替代表单。outOfArea（#382）
   // 只在确认步骤有：静态渲染的旧 actionData 可能缺这个键，按 false 处理。
-  const review = isObjectActionData && "review" in actionData ? actionData.review : undefined;
+  const review =
+    formResult !== undefined && "review" in formResult
+      ? formResult.review
+      : undefined;
   const outOfArea =
-    isObjectActionData && "review" in actionData
-      ? actionData.outOfArea === true
+    formResult !== undefined && "review" in formResult
+      ? formResult.outOfArea === true
       : false;
   // requiredEquipment 多选（#383）的勾选值走单独通道（不进 values）：
   // 400 回填、edit 返回修改、review 确认步骤都带；静态渲染的旧
   // actionData 可能缺这个键或不是数组，按没有勾选处理。
   const checkedEquipment: string[] =
-    isObjectActionData &&
-    "requiredEquipment" in actionData &&
-    Array.isArray(actionData.requiredEquipment)
-      ? actionData.requiredEquipment.filter(
+    formResult !== undefined &&
+    "requiredEquipment" in formResult &&
+    Array.isArray(formResult.requiredEquipment)
+      ? formResult.requiredEquipment.filter(
           (value): value is string => typeof value === "string",
         )
       : [];
   // requiredCredentials 多选（#500）走同一条通道，写法同上。
   const checkedCredentials: string[] =
-    isObjectActionData &&
-    "requiredCredentials" in actionData &&
-    Array.isArray(actionData.requiredCredentials)
-      ? actionData.requiredCredentials.filter(
+    formResult !== undefined &&
+    "requiredCredentials" in formResult &&
+    Array.isArray(formResult.requiredCredentials)
+      ? formResult.requiredCredentials.filter(
           (value): value is string => typeof value === "string",
         )
       : [];
@@ -377,8 +380,8 @@ export default function RequesterNewJobPage() {
     // categoryId 的 required / categoryRequired（#316 Core 必填兜底）用
     // category 字段自己的文案（#305）。
     const code: PublishErrorCode | PublishJobRejectedCode | undefined =
-      isObjectActionData && "errors" in actionData
-        ? actionData.errors[field]
+      formResult !== undefined && "errors" in formResult
+        ? formResult.errors[field]
         : undefined;
     if (code === undefined) {
       return undefined;

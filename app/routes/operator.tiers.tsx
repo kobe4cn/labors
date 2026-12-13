@@ -13,6 +13,7 @@ import type { Tier, TierRule } from "../core/ports";
 import { TIERS } from "../core/tier";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -90,11 +91,8 @@ export default function OperatorTiersPage() {
   const rows = [...rules].sort(
     (a, b) => TIERS.indexOf(a.tier) - TIERS.indexOf(b.tier),
   );
-  // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
-  const formResult =
-    typeof actionData === "object" && actionData !== null
-      ? actionData
-      : undefined;
+  // actionData 经 formResultOf 只认对象：非对象值（如 ""）当作没有。
+  const formResult = formResultOf(actionData);
   const errors = formResult?.errors ?? {};
   const errorFor = (key: TierFieldKey): string | undefined => {
     const code = errors[key];

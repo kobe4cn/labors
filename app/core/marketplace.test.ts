@@ -3939,6 +3939,60 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     ).rejects.toThrow(/cannot be changed/);
   });
 
+  it("加价超过单张付款上限：扣款之前拒绝，不 charge、不记账、价格不变（#867）", async () => {
+    const { marketplace, payments } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+    const ledgerBefore = await marketplace.getLedger();
+
+    // 新价 20_000 的 Service Fee = 1030，新总额 21_030：上限 21_029
+    // 超 1 分也要拒（发布同口径：价格 + Service Fee）。
+    await expect(
+      marketplace.changeJobPrice("r1", job.id, 20_000, 21_029),
+    ).rejects.toThrow(PaymentLimitExceededError);
+
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore.length);
+    expect(payments.charges).toEqual([]);
+  });
+
+  it("加价恰好等于单张付款上限：照常改价（含边界值本身，#867）", async () => {
+    const { marketplace, payments } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    const changed = await marketplace.changeJobPrice(
+      "r1",
+      job.id,
+      20_000,
+      21_030,
+    );
+
+    expect(changed.price).toBe(20_000);
+    // 价差 10_000 + Service Fee 差额 500
+    expect(payments.charges).toEqual([
+      { requesterId: "r1", amount: 10_500 },
+    ]);
+  });
+
+  it("降价不受单张付款上限约束：上限比现价还小也照降（#867）", async () => {
+    const { marketplace, payments } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+    });
+
+    const changed = await marketplace.changeJobPrice("r1", job.id, 6_000, 1);
+
+    expect(changed.price).toBe(6_000);
+    // 降价不调网关（#24 前只记账）
+    expect(payments.charges).toEqual([]);
+  });
+
   it("改价与 Grab 并发（Promise.all）：状态与账本一致，改价不会覆盖已 Grab 的 Job", async () => {
     const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
@@ -5956,6 +6010,88 @@ describe("Variation 提出（#18）", () => {
       expect(payments.charges).toEqual([
         { requesterId: "r1", amount: 2_500 },
       ]);
+    });
+
+    it("单张付款上限：累计总额（Job 价格 + Service Fee + 本笔追加费）超过上限在扣款之前拒绝，不扣款、不记账、仍 pending；恰好等于上限放行（#867）", async () => {
+      const { marketplace, payments, assignment } =
+        await pendingVariationOn("plumbing");
+      const ledgerBefore = await marketplace.getLedger();
+
+      // 累计总额 = Job 价格 + Service Fee（10_000 + 530）+ 本笔追加
+      //（2_500 + 125）= 13_155：上限 13_154 超 1 分也要拒。
+      await expect(
+        marketplace.approveVariation("r1", assignment.id, 13_154),
+      ).rejects.toThrow(PaymentLimitExceededError);
+
+      expect(payments.charges).toEqual([]);
+      expect(await marketplace.getLedger()).toHaveLength(ledgerBefore.length);
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations.at(-1),
+      ).toMatchObject({ status: "pending" });
+
+      // 恰好等于上限（13_155）放行：扣款一笔收追加金额 + 追加费。
+      const next = await marketplace.approveVariation(
+        "r1",
+        assignment.id,
+        13_155,
+      );
+      expect(next.variations.at(-1)).toMatchObject({ status: "approved" });
+      expect(payments.charges).toEqual([
+        { requesterId: "r1", amount: 2_625 },
+      ]);
+    });
+
+    it("累计总额只算已批准与本笔：已拒绝的不算、已批准的逐笔累加（#867）", async () => {
+      const { marketplace, payments, assignment } =
+        await pendingVariationOn("plumbing");
+
+      // 第一笔被拒绝：不进累计。
+      await marketplace.rejectVariation("r1", assignment.id);
+      // 第二笔：累计 = 10_530 + 本笔 2_625 = 13_155。若被拒的那笔
+      // 也算（15_780），这个上限就批不下来——证明 rejected 不计入。
+      const second = await marketplace.proposeVariation(
+        "w1",
+        assignment.id,
+        variationInput(),
+      );
+      const secondApproved = await marketplace.approveVariation(
+        "r1",
+        second.id,
+        13_155,
+      );
+      expect(secondApproved.variations.at(-1)).toMatchObject({
+        status: "approved",
+      });
+
+      // 第三笔：累计 = 10_530 + 已批准 2_625 + 本笔 2_625 = 15_780。
+      // 上限 13_155 若已批准不累加就能批下来——必须拒绝，证明逐笔累加。
+      const third = await marketplace.proposeVariation(
+        "w1",
+        second.id,
+        variationInput(),
+      );
+      await expect(
+        marketplace.approveVariation("r1", third.id, 13_155),
+      ).rejects.toThrow(PaymentLimitExceededError);
+      // 上限 15_779：比正确累计少 1，比漏算已批准那笔追加费的结果
+      //（10_530 + 2_500 + 2_625 = 15_655）多——已批准 Variation 的追加
+      // 费也必须计入，才会拒绝（#867 验收补）。
+      await expect(
+        marketplace.approveVariation("r1", third.id, 15_779),
+      ).rejects.toThrow(PaymentLimitExceededError);
+      expect(payments.charges).toHaveLength(1);
+      expect(
+        (await marketplace.getAssignment(third.id))?.variations.at(-1),
+      ).toMatchObject({ status: "pending" });
+
+      // 上限提到恰好等于累计总额（15_780）放行。
+      const approved = await marketplace.approveVariation(
+        "r1",
+        third.id,
+        15_780,
+      );
+      expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
+      expect(payments.charges).toHaveLength(2);
     });
 
     it("批准后提交完工并 Acceptance：Worker 应付 = Job 价格 + 已批准金额，SECURED 归零", async () => {
