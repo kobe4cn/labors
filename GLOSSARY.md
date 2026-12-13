@@ -90,6 +90,10 @@ _Avoid_: 报价、Quote、Estimate
 Worker 以 Job 上的一口价认领这个 Job 的动作，先到先得，不议价。
 _Avoid_: 接单、抢单、Bid、Apply
 
+**Auto-Grab Rule**:
+Worker 设置的自动抢单条件（工作内容、地区、最低价格、可接单时段、每天上限、两单间隔）；Job 在某个开放阶段留给手动 Grab 的时间过后仍可抢时，系统按这些条件替符合的 Worker Grab。
+_Avoid_: 自动接单、Auto-Bid、托管抢单
+
 **Priority Window**:
 Job 发布后只对高等级 Worker 可见、可抢的一段时间。
 _Avoid_: Early access、VIP 时段

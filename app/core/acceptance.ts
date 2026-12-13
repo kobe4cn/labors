@@ -129,6 +129,17 @@ export function validateRejection(input: unknown): void {
 }
 
 /**
+ * 这次打回会不会直接开 Dispute（#990）：已经打回过一次（rejections 至少
+ * 一条）的 Assignment 再打回不再是 Rework，而是进 Dispute 由 Operator
+ * 裁决。nextAfterRejection 与 Requester 详情页的第二轮文案共用这一判定。
+ */
+export function rejectionOpensDispute(
+  current: Pick<Assignment, "rejections">,
+): boolean {
+  return current.rejections.length >= 1;
+}
+
+/**
  * 打回后的下一个状态（#102）：第一次打回 → rejected（Rework，Worker 可
  * 重交 Completion Evidence）；第二次打回 → disputed（每个 Assignment 至
  * 多一次 Dispute，GLOSSARY）。按已有 rejections 条数判断，不按当前状态。
@@ -139,7 +150,7 @@ export function nextAfterRejection(
   now: Date,
 ): Assignment {
   const rejections = [...current.rejections, rejection];
-  if (current.rejections.length >= 1) {
+  if (rejectionOpensDispute(current)) {
     return { ...current, status: "disputed", disputedAt: now, rejections };
   }
   return { ...current, status: "rejected", rejections };

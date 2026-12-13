@@ -315,6 +315,15 @@ export const warrantyClaims = pgTable(
     }),
     /** Requester 确认关闭或超时的时刻；refused 时为 NULL（结束即 respondedAt）。 */
     closedAt: timestamp("closed_at", { withTimezone: true, mode: "date" }),
+    /**
+     * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
+     * 滞留规则写上，之后不再进入扫描范围（只新增列，不回填）；未结清
+     * 为 NULL。
+     */
+    recoverySettledAt: timestamp("recovery_settled_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
   },
   (table) => [
     index("warranty_claims_assignment_id_idx").on(table.assignmentId),
@@ -362,6 +371,15 @@ export const warrantyRepairs = pgTable(
      * 未升级为 NULL。
      */
     recoveryEscalatedAt: timestamp("recovery_escalated_at", {
+      withTimezone: true,
+      mode: "date",
+    }),
+    /**
+     * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
+     * 滞留规则写上，之后不再进入扫描范围（只新增列，不回填）；未结清
+     * 为 NULL。
+     */
+    recoverySettledAt: timestamp("recovery_settled_at", {
       withTimezone: true,
       mode: "date",
     }),

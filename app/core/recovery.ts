@@ -10,7 +10,9 @@
 //   decided 评论），起点是该科目上最近一条账的时刻。#759 起第二类
 //   滞留对象：另派返修产生的 Recovery 记在返修单上
 //  （recoveryEscalatedAt），Claim 仍是 closed、不新增状态流转
-//  （#460 决定 Q2 = A）。
+//  （#460 决定 Q2 = A）。#1023 起余额 ≥ 0（已扣清）的 Worker 名下
+//   在扫描范围的单写 recoverySettledAt（已结清），之后不再被本规则
+//   全量扫描。
 // ADR 0004 边界 3：Guarantee 由平台资金赔付，不从 Worker 未结的
 // PAYABLE: 预扣，也不延后支付 Job 价格——扣回只发生在 Payout 时。
 import { balances, type LedgerEntry } from "./ledger";
@@ -65,15 +67,18 @@ export function outstandingRecovery(
  * Claim 仍是 closed、不新增状态流转（#460 决定 Q2 = A）。两类欠款同一
  * 科目、按 Worker 汇总：同一 Worker 的 Claim 和返修单在同一次判断里
  * 一起标。标记只加状态 / 时间戳；标过后 Payout 仍继续扣，扣回也不把
- * 状态改回去。每条 Claim / 返修单独 try/catch：一条失败不拖垮其他
- *（安全与部署约定）；日志只写 id 与错误类型，不打 description。
+ * 状态改回去。#1023 起：余额 ≥ 0（已扣清）的 Worker，给他名下仍在
+ * 扫描范围的单写 recoverySettledAt，之后这些单不再进入候选列表；结清
+ * 后又欠新款时只有新单被扫描。每条 Claim / 返修单独 try/catch：一条
+ * 失败不拖垮其他（安全与部署约定）；日志只写 id 与错误类型，不打
+ * description。
  */
 export function recoveryStaleRule(deps: {
   repo: Repository;
   store: WarrantyClaimStore;
 }): (now: Date) => Promise<void> {
   return async (now: Date) => {
-    const claims = await deps.store.listByStatuses(["guaranteed"]);
+    const claims = await deps.store.listEscalatableClaims();
     const escalatableRepairs = await deps.store.listEscalatableRepairs();
     // 按 Worker 汇总两类滞留对象（欠款按 Worker 计，不按单）
     const byWorker = new Map<
@@ -102,9 +107,35 @@ export function recoveryStaleRule(deps: {
     const accountBalances = balances(entries);
     for (const [workerId, group] of byWorker) {
       const account = `RECOVERY:${workerId}`;
-      // 负余额才是未结欠款（ledger.ts 科目约定）；扣清的 Worker 不标
+      // 负余额才是未结欠款（ledger.ts 科目约定）；余额 ≥ 0 说明该 Worker
+      // 名下的欠款都已扣清（guaranteed / completed 的单在入账的同一个
+      // 事务里写，#1023）：给仍在扫描范围的单写上结清时刻，之后不再
+      // 进入候选列表，扣清过的单不被全量重复扫描。
       const outstanding = -(accountBalances.get(account) ?? 0);
       if (outstanding <= 0) {
+        for (const claim of group.claims) {
+          try {
+            // 前置条件（仍是 guaranteed 且未结清）由 markClaimRecoverySettled
+            // 自带，防并发推进时重复写或覆盖
+            await deps.store.markClaimRecoverySettled(claim.id, now);
+          } catch (error) {
+            const errorName = error instanceof Error ? error.name : typeof error;
+            console.error(
+              `recovery settlement failed for claim ${claim.id}: ${errorName}`,
+            );
+          }
+        }
+        for (const { repair } of group.repairs) {
+          try {
+            // 前置条件（结清时刻为空）由 markRepairRecoverySettled 自带
+            await deps.store.markRepairRecoverySettled(repair.id, now);
+          } catch (error) {
+            const errorName = error instanceof Error ? error.name : typeof error;
+            console.error(
+              `recovery settlement failed for repair ${repair.id}: ${errorName}`,
+            );
+          }
+        }
         continue;
       }
       let lastEventAt: Date | undefined;

@@ -1,6 +1,7 @@
 // 内存 Repository 的 Assignment 部分（原子 Grab、条件推进）（#466 从 fakes.ts 拆出）。
 
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
+import type { Cents } from "../../money";
 import { IN_PROGRESS_STATUSES, windowsOverlap } from "../../grab-limits";
 import { GrabRejectedError } from "../../marketplace/assignments";
 import { isPlausibleId } from "../../ids";
@@ -137,10 +138,18 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
     workerId: string,
     at: Date,
     limits?: { maxConcurrent: number },
+    expectedPrice?: Cents,
   ): Promise<Assignment | undefined> {
     const job = this.jobs.get(jobId);
     if (job === undefined || job.status !== "open") {
       return undefined;
+    }
+    // #854：Worker 看到的价格（expectedPrice）与当前 price 不等时拒绝
+    //（code priceChanged），改价插不进「读到价格」和「占单」之间。比价
+    // 在 open 检查之后（已被抢走的 Job 照旧返回 undefined）、重叠检查
+    // 之前，与 PG 适配器的顺序一致；同样在同步段里，不 await。
+    if (expectedPrice !== undefined && job.price !== expectedPrice) {
+      throw new GrabRejectedError("priceChanged");
     }
     // #479：与该 Worker 进行中 Assignment 的 Time Window 重叠时拒绝；
     // #482：同一轮循环数出进行中数量，达到 limits.maxConcurrent 也拒绝

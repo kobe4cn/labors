@@ -1,0 +1,2 @@
+ALTER TABLE "warranty_claims" ADD COLUMN "recovery_settled_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "warranty_repairs" ADD COLUMN "recovery_settled_at" timestamp with time zone;

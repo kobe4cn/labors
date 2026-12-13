@@ -734,6 +734,57 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     }
   });
 
+  it("claimJob 读 Job 时锁行（#854）：改价事务持锁未提交时阻塞，提交后按新价比对抛 priceChanged，Job 仍 open、无 Assignment", async () => {
+    // #961 审查提出的竞争：Worker 按价格 P 去 Grab，期间 Requester 把
+    // 价格降到 P'。用另一条连接确定性地占住 Job 行（改价事务持锁不提
+    // 交），断言 claimJob 真的在等它——提交后必须按新价 P' 比对而拒绝，
+    // 不能按旧价 P（Worker 看到的价）占单。去掉实现里读 Job 的
+    // .for("update") 这条就变红：claimJob 会返回 undefined（条件 UPDATE
+    // 的 price 兜底抢空）而不是 priceChanged。
+    const job = await repo.saveJob(openJob("改价竞争的单"));
+    const holder = await pool.connect();
+    let released = false;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("UPDATE jobs SET price = $1 WHERE id = $2", [
+        4_000,
+        job.id,
+      ]);
+
+      let settled = false;
+      const pending = repo
+        .claimJob(job.id, "worker-1", GRAB_AT, undefined, job.price)
+        .finally(() => {
+          settled = true;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(settled).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      await holder.query("COMMIT");
+      released = true;
+      const rejection = await pending.then(
+        (value) => {
+          throw new Error(`claimJob 意外成功：${value?.id}`);
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("priceChanged");
+      }
+      const after = await repo.getJob(job.id);
+      expect(after?.status).toBe("open");
+      expect(after?.price).toBe(4_000);
+      expect(await repo.listAssignments()).toEqual([]);
+    } finally {
+      if (!released) {
+        await holder.query("ROLLBACK");
+      }
+      holder.release();
+    }
+  });
+
   it("claimJobPush 带 dailyLimit 时先拿按 Worker 的 advisory xact lock 再计数（#648）：锁被别的事务占着时阻塞、不同 Worker 不受影响，锁释放后照常完成", async () => {
     // 双 int 键 (JOB_PUSH_LOCK_NAMESPACE, hashtext(workerId))：与 claimJob
     // 的单参数 hashtext(workerId)（#479）处在不同键空间。这里用另一条

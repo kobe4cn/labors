@@ -138,6 +138,28 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
     "这一单当前无法在这里验收，刷新后查看最新状态。",
+  // 验收卡里的打回表单（#768，GLOSSARY「Rework」：返工，不用「返修」）：
+  // 理由 + 多选照片，提交后 Assignment 进入返工（Worker 重做后再交完工
+  // 凭证）。照片错误文案与 Worker 完工表单共用 worker.assignment.error.photo.*。
+  "requester.jobDetail.reject.title": "不满意？打回并要求返工",
+  "requester.jobDetail.reject.reasonLabel": "打回理由",
+  "requester.jobDetail.reject.photoLabel": "问题的照片",
+  "requester.jobDetail.reject.submit": "打回并要求返工",
+  // 第二轮（#990）：再提交会直接进 Dispute，不是返工。术语：Dispute
+  // 保留英文，Operator 写「运营」。
+  "requester.jobDetail.reject.disputeTitle": "提交 Dispute",
+  "requester.jobDetail.reject.disputeHint":
+    "这单已经打回返工过一次。再次提交会转为 Dispute，由运营裁决，裁决前不会放款。",
+  "requester.jobDetail.reject.disputeSubmit": "提交 Dispute",
+  // 打回撞上状态变化（已验收 / 已进过 Dispute）的 409 文案。
+  "requester.jobDetail.reject.conflict":
+    "这一单当前无法在这里打回，刷新后查看最新状态。",
+  // 理由的字段错误码（parseStrictText 的三种）。
+  "requester.jobDetail.reject.error.reason.required": "请填写打回理由。",
+  "requester.jobDetail.reject.error.reason.invalidCharacters":
+    "打回理由不能包含制表符、换行等控制字符。",
+  "requester.jobDetail.reject.error.reason.tooLong":
+    "打回理由不能超过 500 字。",
   // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
   "requester.jobDetail.manage.title": "改价或取消",
   "requester.jobDetail.changePrice.label": "新的工单价格",
