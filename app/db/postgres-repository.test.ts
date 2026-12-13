@@ -149,6 +149,7 @@ describePg("迁移", () => {
         "job_open_phases",
         "requester_worker_marks",
         "additional_bonuses",
+        "recovery_actions",
       ]),
     );
   });
@@ -254,6 +255,64 @@ describePg("迁移", () => {
         )
       ).rows[0].n,
     ).toBe(0);
+    await truncateAll(pool);
+  });
+
+  // recovery_actions 的只追加触发器与 kind / 金额 CHECK（#1024，触发器在
+  // 迁移 0047 里手写，不进 snapshot，只能靠用例锁住）。
+  it("recovery_actions 只允许插入：改写与移除都被拒绝；kind 与金额由 CHECK 兜底", async () => {
+    // worker_id / operator_id 有 users 外键，先插两行用户
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at) VALUES
+         ('recovery-migration-worker', '+64219992001', 'worker', now()),
+         ('recovery-migration-operator', '+64219992002', 'operator', now())`,
+    );
+    const insert = (id: string, kind: string, amount: number | null) =>
+      pool.query(
+        `INSERT INTO recovery_actions (id, worker_id, kind, amount, reason, operator_id, at)
+         VALUES ($1, 'recovery-migration-worker', $2, $3, 'migration check', 'recovery-migration-operator', now())`,
+        [id, kind, amount],
+      );
+    // 合法组合：催收中不带金额、核销带正金额
+    await insert("recovery-collecting", "collecting", null);
+    await insert("recovery-write-off", "write_off", 500);
+    await expect(
+      pool.query(
+        "UPDATE recovery_actions SET amount = 600 WHERE id = 'recovery-write-off'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query(
+        "DELETE FROM recovery_actions WHERE id = 'recovery-write-off'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，行原样保留
+    const after = await pool.query(
+      "SELECT id, kind, amount FROM recovery_actions ORDER BY id",
+    );
+    expect(after.rows).toEqual([
+      { id: "recovery-collecting", kind: "collecting", amount: null },
+      { id: "recovery-write-off", kind: "write_off", amount: "500" },
+    ]);
+    // 核销 / 收回缺金额或金额 ≤ 0、催收中带金额都进不了表
+    await expect(
+      insert("recovery-write-off-null", "write_off", null),
+    ).rejects.toThrow(/recovery_actions_amount_check/);
+    await expect(
+      insert("recovery-collection-zero", "collection", 0),
+    ).rejects.toThrow(/recovery_actions_amount_check/);
+    await expect(
+      insert("recovery-collecting-amount", "collecting", 500),
+    ).rejects.toThrow(/recovery_actions_amount_check/);
+    // 非法 kind 同时违反两条 CHECK（金额 CHECK 只认三种 kind），PG 报
+    // 哪一条取决于检查顺序，这里只锁「被拒」
+    await expect(insert("recovery-bad-kind", "refund", 500)).rejects.toThrow(
+      /recovery_actions_(kind|amount)_check/,
+    );
+    expect(
+      (await pool.query("SELECT count(*)::int AS n FROM recovery_actions"))
+        .rows[0].n,
+    ).toBe(2);
     await truncateAll(pool);
   });
 

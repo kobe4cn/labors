@@ -48,12 +48,13 @@ export function recoveryActionLedgerEntry(
   return {
     at: action.at,
     from:
-      action.kind === "write_off"
-        ? WRITEOFF_ACCOUNT
-        : EXTERNAL_RECEIPT_ACCOUNT,
+      action.kind === "write_off" ? WRITEOFF_ACCOUNT : EXTERNAL_RECEIPT_ACCOUNT,
     to: `RECOVERY:${action.workerId}`,
     amount: action.amount,
-    memo: action.kind === "write_off" ? "Recovery write-off" : "Recovery collection",
+    memo:
+      action.kind === "write_off"
+        ? "Recovery write-off"
+        : "Recovery collection",
   };
 }
 
@@ -84,10 +85,7 @@ export class RecoveryActionError extends Error {
  */
 export function parseRecoveryReason(input: unknown): string {
   if (typeof input !== "string") {
-    throw new RecoveryActionError(
-      "invalid_reason",
-      "reason must be a string",
-    );
+    throw new RecoveryActionError("invalid_reason", "reason must be a string");
   }
   if (input.length === 0 || input.trim().length === 0) {
     throw new RecoveryActionError(

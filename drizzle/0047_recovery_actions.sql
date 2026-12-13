@@ -9,7 +9,7 @@ CREATE TABLE "recovery_actions" (
 	"at" timestamp with time zone NOT NULL,
 	CONSTRAINT "recovery_actions_seq_unique" UNIQUE("seq"),
 	CONSTRAINT "recovery_actions_kind_check" CHECK ("recovery_actions"."kind" in ('write_off', 'collection', 'collecting')),
-	CONSTRAINT "recovery_actions_amount_check" CHECK (("recovery_actions"."kind" = 'collecting' and "recovery_actions"."amount" is null) or ("recovery_actions"."kind" in ('write_off', 'collection') and "recovery_actions"."amount" > 0))
+	CONSTRAINT "recovery_actions_amount_check" CHECK (("recovery_actions"."kind" = 'collecting' and "recovery_actions"."amount" is null) or ("recovery_actions"."kind" in ('write_off', 'collection') and "recovery_actions"."amount" is not null and "recovery_actions"."amount" > 0))
 );
 --> statement-breakpoint
 ALTER TABLE "recovery_actions" ADD CONSTRAINT "recovery_actions_worker_id_users_id_fk" FOREIGN KEY ("worker_id") REFERENCES "public"."users"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint

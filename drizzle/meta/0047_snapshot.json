@@ -1,5 +1,5 @@
 {
-  "id": "ac1b30bd-bdf3-4dba-9b99-9b684b20de80",
+  "id": "1e88bf5e-7872-4bbc-a746-c569bfb641cf",
   "prevId": "40440a78-63ec-4fde-8ddb-6ba5b278be00",
   "version": "7",
   "dialect": "postgresql",
@@ -1886,7 +1886,7 @@
         },
         "recovery_actions_amount_check": {
           "name": "recovery_actions_amount_check",
-          "value": "(\"recovery_actions\".\"kind\" = 'collecting' and \"recovery_actions\".\"amount\" is null) or (\"recovery_actions\".\"kind\" in ('write_off', 'collection') and \"recovery_actions\".\"amount\" > 0)"
+          "value": "(\"recovery_actions\".\"kind\" = 'collecting' and \"recovery_actions\".\"amount\" is null) or (\"recovery_actions\".\"kind\" in ('write_off', 'collection') and \"recovery_actions\".\"amount\" is not null and \"recovery_actions\".\"amount\" > 0)"
         }
       },
       "isRLSEnabled": false

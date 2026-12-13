@@ -66,8 +66,11 @@ async function seedOutstanding(
 
 describe("processRecovery", () => {
   it("核销：记 WRITEOFF → RECOVERY:<workerId>（金额 = 处理金额），同时留一条处理记录；处理完余额为 0", async () => {
-    const { repo, recovery } = setup();
+    const { clock, repo, recovery } = setup();
     await seedOutstanding(repo, "worker-1", 10_000);
+    // 时钟先走一段，证明 at 取的是处理当下的 clock.now()
+    clock.advance(5 * 60_000);
+    const processedAt = clock.now();
 
     const action = await recovery.processRecovery({
       workerId: "worker-1",
@@ -83,13 +86,16 @@ describe("processRecovery", () => {
       amount: 10_000,
       reason: REASON,
       operatorId: "operator-1",
+      at: processedAt,
     });
     const entries = await repo.listLedgerEntries();
     expect(entries).toHaveLength(2);
     expect(entries[1]).toMatchObject({
+      at: processedAt,
       from: WRITEOFF_ACCOUNT,
       to: "RECOVERY:worker-1",
       amount: 10_000,
+      memo: "Recovery write-off",
     });
     expect(entries[1].jobId).toBeUndefined();
     expect(await repo.listRecoveryActions()).toHaveLength(1);
@@ -97,15 +103,18 @@ describe("processRecovery", () => {
     expect((await repo.listRecoveryActions())[0]).toMatchObject({
       kind: "write_off",
       operatorId: "operator-1",
+      at: processedAt,
     });
-    expect(outstandingRecovery(await repo.listLedgerEntries(), "worker-1")).toBe(
-      0,
-    );
+    expect(
+      outstandingRecovery(await repo.listLedgerEntries(), "worker-1"),
+    ).toBe(0);
   });
 
   it("收回：记 EXTERNAL_RECEIPT → RECOVERY:<workerId>，处理记录与账本条目一一对应", async () => {
-    const { repo, recovery } = setup();
+    const { clock, repo, recovery } = setup();
     await seedOutstanding(repo, "worker-1", 10_000);
+    clock.advance(5 * 60_000);
+    const processedAt = clock.now();
 
     const action = await recovery.processRecovery({
       workerId: "worker-1",
@@ -116,11 +125,14 @@ describe("processRecovery", () => {
     });
 
     expect(action.amount).toBe(4_050);
+    expect(action.at).toEqual(processedAt);
     const entries = await repo.listLedgerEntries();
     expect(entries[1]).toMatchObject({
+      at: processedAt,
       from: EXTERNAL_RECEIPT_ACCOUNT,
       to: "RECOVERY:worker-1",
       amount: 4_050,
+      memo: "Recovery collection",
     });
   });
 
@@ -135,9 +147,9 @@ describe("processRecovery", () => {
       reason: REASON,
       operatorId: "operator-1",
     });
-    expect(outstandingRecovery(await repo.listLedgerEntries(), "worker-1")).toBe(
-      6_000,
-    );
+    expect(
+      outstandingRecovery(await repo.listLedgerEntries(), "worker-1"),
+    ).toBe(6_000);
 
     await recovery.processRecovery({
       workerId: "worker-1",
@@ -146,15 +158,17 @@ describe("processRecovery", () => {
       reason: REASON,
       operatorId: "operator-1",
     });
-    expect(outstandingRecovery(await repo.listLedgerEntries(), "worker-1")).toBe(
-      0,
-    );
+    expect(
+      outstandingRecovery(await repo.listLedgerEntries(), "worker-1"),
+    ).toBe(0);
     expect(await repo.listRecoveryActions()).toHaveLength(2);
   });
 
   it("催收中：只写处理记录（amount 为空、带原因与操作人），不记账", async () => {
-    const { repo, recovery } = setup();
+    const { clock, repo, recovery } = setup();
     await seedOutstanding(repo, "worker-1", 10_000);
+    clock.advance(5 * 60_000);
+    const processedAt = clock.now();
 
     const action = await recovery.processRecovery({
       workerId: "worker-1",
@@ -169,6 +183,7 @@ describe("processRecovery", () => {
       kind: "collecting",
       amount: null,
       operatorId: "operator-2",
+      at: processedAt,
     });
     // 只多了处理记录，账本没有新条目
     expect(await repo.listLedgerEntries()).toHaveLength(1);
@@ -437,7 +452,7 @@ describe("processRecovery", () => {
     expect(await repo.listLedgerEntries()).toHaveLength(1);
   });
 
-  it("原因：空 / 只有空白 / 超过 500 字 / 含控制字符 / 非字符串都拒绝（invalid_reason）", async () => {
+  it("原因：空 / 只有空白 / 超过 500 字 / 非字符串都拒绝（invalid_reason）", async () => {
     const { repo, recovery } = setup();
     await seedOutstanding(repo, "worker-1", 10_000);
 
@@ -446,8 +461,6 @@ describe("processRecovery", () => {
       " ",
       " \t ",
       "a".repeat(501),
-      "含 NUL\u0000 的原因",
-      "多行\n原因",
       null,
       undefined,
       42,
@@ -475,6 +488,26 @@ describe("processRecovery", () => {
     ).resolves.toMatchObject({ kind: "write_off" });
     expect(await repo.listRecoveryActions()).toHaveLength(1);
   });
+
+  // 控制字符夹在非空原因中间，过了空白关，只能倒在控制字符关上
+  it.each(controlChars)(
+    "原因 × 控制字符（$label）：invalid_reason，不写库",
+    async ({ value }) => {
+      const { repo, recovery } = setup();
+      await seedOutstanding(repo, "worker-1", 10_000);
+      await expect(
+        recovery.processRecovery({
+          workerId: "worker-1",
+          kind: "write_off",
+          amount: "100",
+          reason: `Worker left${value}NZ`,
+          operatorId: "operator-1",
+        }),
+      ).rejects.toMatchObject({ code: "invalid_reason" });
+      expect(await repo.listRecoveryActions()).toHaveLength(0);
+      expect(await repo.listLedgerEntries()).toHaveLength(1);
+    },
+  );
 
   it("操作人为空串：拒绝（不写记录、不记账）", async () => {
     const { repo, recovery } = setup();
@@ -524,9 +557,9 @@ describe("processRecovery", () => {
     expect(rejected[0].reason).toMatchObject({ code: "no_outstanding" });
     expect(await repo.listLedgerEntries()).toHaveLength(2);
     expect(await repo.listRecoveryActions()).toHaveLength(1);
-    expect(outstandingRecovery(await repo.listLedgerEntries(), "worker-1")).toBe(
-      0,
-    );
+    expect(
+      outstandingRecovery(await repo.listLedgerEntries(), "worker-1"),
+    ).toBe(0);
   });
 });
 

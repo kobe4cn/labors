@@ -612,7 +612,7 @@ export const recoveryActions = pgTable(
     ),
     check(
       "recovery_actions_amount_check",
-      sql`(${table.kind} = 'collecting' and ${table.amount} is null) or (${table.kind} in ('write_off', 'collection') and ${table.amount} > 0)`,
+      sql`(${table.kind} = 'collecting' and ${table.amount} is null) or (${table.kind} in ('write_off', 'collection') and ${table.amount} is not null and ${table.amount} > 0)`,
     ),
   ],
 );
