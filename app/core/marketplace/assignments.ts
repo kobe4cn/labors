@@ -23,7 +23,7 @@ import {
   type ReliabilityAssessment,
   type ReliabilityEvent,
 } from "../reliability";
-import { tierForWorker } from "../tier";
+import { DEFAULT_TIER_RULES, tierForWorker } from "../tier";
 import {
   hasPendingVariation,
   isVariationExpired,
@@ -344,22 +344,28 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
       // Tier 按 Grab 时刻的 Credential 有效性判（#491，clock.now()），
       // 规则从仓库实时读（saveTierRules 改过立即生效），不写死默认值。
-      // validateTierRules 保证四档齐全，找不到只是防御性兜底：不设限。
-      const [assessment, rules] = await Promise.all([
-        tierForWorker(repo, workerId, clock.now()),
-        repo.listTierRules(),
-      ]);
-      const rule = rules.find((item) => item.tier === assessment.tier);
+      // #978：tierForWorker 只读一次 listTierRules，顺带带回当前档的
+      // 规则。saveTierRules 的 validateTierRules 保证四档齐全，缺档只
+      // 可能是数据异常：退回 DEFAULT_TIER_RULES 里同档的默认上限（不让
+      // 配置缺失变成不设限，Worker 也不会被降档），并记一条固定文案日志
+      //（只带档名，不含 Worker id / 手机号等个人数据）。
+      const assessment = await tierForWorker(repo, workerId, clock.now());
+      const maxConcurrent =
+        assessment.rule?.maxConcurrentAssignments ??
+        (DEFAULT_TIER_RULES.find((item) => item.tier === assessment.tier) ??
+          DEFAULT_TIER_RULES[0]).maxConcurrentAssignments;
+      if (assessment.rule === undefined) {
+        console.error(
+          `tier rule missing for ${assessment.tier}, falling back to default limit`,
+        );
+      }
       // claimJob 在原子段里做完 Time Window 重叠检查、并发上限检查与
       // 占单：重叠抛 GrabRejectedError（code timeWindowOverlap，#479）、
       // 超限抛 code concurrencyLimit（#482），都原样冒出，Job 保持
       // open；已不 open 时返回 undefined。
-      const assignment = await repo.claimJob(
-        jobId,
-        workerId,
-        clock.now(),
-        rule === undefined ? undefined : { maxConcurrent: rule.maxConcurrentAssignments },
-      );
+      const assignment = await repo.claimJob(jobId, workerId, clock.now(), {
+        maxConcurrent,
+      });
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
