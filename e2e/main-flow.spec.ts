@@ -4757,4 +4757,81 @@ test.describe.serial("主链路", () => {
     await requester.goto("/worker/earnings");
     await expect(requester.getByText("403")).toBeVisible();
   });
+
+  // #1049（票面 Browser check 的沉淀）：Priority Window 内 Tier 不够
+  //（waiting）的 Worker 详情页仍可见，抢单被命令层拦下（openPhase，
+  // 409），按钮不撤；持有效 Credential 的 certified Worker 同一时刻能
+  // 抢走。造数：门槛归零 + senior / certified 要求 Credential（写法照
+  // #742 的 zeroBars），worker-1 现建一条一年后到期的 verified
+  // electrician（#497 走 UI 核验的那条单跑 -g 时不一定存在）；夹具发布
+  // 时库里没有 favorite、也没有 senior / certified 候选，两段都会被跳过
+  //（#736 的规则），所以阶段记录发布后直接写库拨进 Priority Window。
+  // 收尾恢复 tier_rules 起场快照（run.ts 的 cleanup 也会恢复一次）。
+  // Category 用 delivery：#384 已把 worker-1 的 Category 改成只剩第一项
+  //（delivery，半径 15km），general-repair 的单对它不可见（#387，详情页
+  // 404）；Mount Wellington 仍在 15km 内，worker-2 是种子的全部 Category。
+  test("worker-2 Priority Window 内抢单被拒：alert 显示 openPhase 文案，certified 的 worker-1 同一时刻能抢（#1049）", async () => {
+    const originalRules = (await repo.listTierRules()).map((rule) => ({
+      ...rule,
+    }));
+    try {
+      await repo.saveTierRules(
+        originalRules.map((rule) => ({
+          ...rule,
+          minCompletedJobs: 0,
+          minAverageRating: null,
+          requiresCredential:
+            rule.tier === "senior" || rule.tier === "certified",
+        })),
+      );
+      await repo.createWorkerCredential({
+        id: "cred-e2e-open-phase",
+        workerId: "worker-1",
+        typeId: "electrician",
+        licenceNumber: "EW-E2E-1049",
+        photoRef: "photo-e2e-open-phase",
+        status: "verified",
+        expiresAt: new Date(Date.now() + 365 * 24 * 3_600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: new Date(),
+        submittedAt: new Date(),
+      });
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E priority window job",
+        "delivery",
+      );
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(Date.now() - 60_000),
+        priorityUntil: new Date(Date.now() + 10 * 60_000),
+      });
+
+      // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
+      await login(worker2Page!, WORKER2_PHONE, "/worker/jobs");
+      await worker2Page!.goto(`/worker/jobs/${job.id}`);
+      const grabButton = worker2Page!.getByRole("button", {
+        name: "Grab this job",
+      });
+      await expect(grabButton).toBeVisible();
+      await grabButton.click();
+      const alert = worker2Page!.getByRole("alert");
+      await expect(alert).toContainText(
+        "This job is open to higher-tier workers first. Try again shortly.",
+      );
+      // Job 仍 open：拦截不撤入口（写法同 #898 那条）。
+      await expect(grabButton).toBeEnabled();
+
+      // certified 的 worker-1 同一时刻能抢：302 到 Assignment 详情。
+      await login(workerPage!, WORKER_PHONE, "/worker/jobs");
+      await workerPage!.goto(`/worker/jobs/${job.id}`);
+      await workerPage!
+        .getByRole("button", { name: "Grab this job" })
+        .click();
+      await expect(workerPage!).toHaveURL(
+        /\/worker\/assignments\/[0-9a-f-]+$/,
+      );
+    } finally {
+      await repo.saveTierRules(originalRules);
+    }
+  });
 });
