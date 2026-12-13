@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizePhone } from "../auth/otp";
 import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
 import { InMemoryRepository } from "../core/fakes";
+import { parseDisplayName } from "../core/display-name";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import {
   isValidGstNumber,
@@ -188,6 +189,61 @@ describe("isValidOrganizationName × 恶意输入用例集", () => {
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isValidOrganizationName(value)).toBe(false);
   });
+});
+
+describe("parseDisplayName × 恶意输入用例集", () => {
+  // 账号姓名（#1029，ADR 0013）：字符规则与 Organization 名称同一套
+  // （不可见 / 控制字符在 trim 之前的原串上查），差别只在 trim 后为
+  // 空串是合法的清空（返回 { value: null }，不含控制字符的纯空格）。
+  it.each(controlChars)("$label：一律 error: invalidCharacters", ({ value }) => {
+    expect(parseDisplayName(value)).toEqual({ error: "invalidCharacters" });
+  });
+
+  it.each(invisibleAndBidi)("$label：一律 error: invalidCharacters", ({ value }) => {
+    expect(parseDisplayName(value)).toEqual({ error: "invalidCharacters" });
+  });
+
+  // 与 Organization 名称一致：软连字符、不可见算符、谚文填充、行 /
+  // 段分隔符、位置非法的零宽连接符一律拒绝（夹在中间也不放行）。
+  it.each(invisibleFormatting)("$label：一律 error: invalidCharacters", ({ value }) => {
+    expect(parseDisplayName(value)).toEqual({ error: "invalidCharacters" });
+  });
+
+  it.each(nonStrings)("$label：一律 error: invalid，不抛错", ({ value }) => {
+    expect(parseDisplayName(value)).toEqual({ error: "invalid" });
+  });
+
+  // 清空语义：空串与不含控制字符的纯空格 → { value: null }。注意共用
+  // 用例集的「只有空白」是 " \t "：TAB 属于 NAME_INVISIBLE，trim 之前
+  // 就拦下（与 Credential 类型名称的 validateName 同一顺序），所以那
+  // 条归上面的 invalidCharacters，不在这里。
+  it.each(emptyAndLong.filter(({ label }) => label === "空串"))(
+    "$label：返回 { value: null }（清空）",
+    ({ value }) => {
+      expect(parseDisplayName(value)).toEqual({ value: null });
+    },
+  );
+
+  it("不含控制字符的纯空格：返回 { value: null }（清空）", () => {
+    expect(parseDisplayName("   ")).toEqual({ value: null });
+  });
+
+  it.each(emptyAndLong.filter(({ label }) => label.includes("超长串")))(
+    "$label：error: tooLong",
+    ({ value }) => {
+      expect(parseDisplayName(value)).toEqual({ error: "tooLong" });
+    },
+  );
+
+  // 姓名是纯文本展示（React 转义后的文本，不当链接、路径或跳转地址
+  // 用）：斜杠、反斜杠、协议与 @、全角近形字符一律作为文本放行，
+  // 值等于 trim 后的输入（与 Organization 名称的规则一致）。
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "$label：作为纯文本放行",
+    ({ value }) => {
+      expect(parseDisplayName(value)).toEqual({ value: value.trim() });
+    },
+  );
 });
 
 describe("parseStrictText × 恶意输入用例集", () => {

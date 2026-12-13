@@ -3859,6 +3859,37 @@ export function repositoryContract(
       ).rejects.toThrow(/not found/);
     });
 
+    it("updateUserDisplayName 写入与清空；用户不存在抛 not found，错误信息不带姓名", async () => {
+      const saved = await repo.createUser({
+        phone: "+64211234567",
+        role: "worker",
+      });
+      await repo.updateUserDisplayName(saved.id, "张三");
+      expect(await repo.getUser(saved.id)).toEqual({
+        ...saved,
+        displayName: "张三",
+      });
+
+      // 清空（null）：读回不带 displayName 键，与未填过的账号同一形状。
+      await repo.updateUserDisplayName(saved.id, null);
+      expect(await repo.getUser(saved.id)).toEqual(saved);
+
+      await expect(
+        repo.updateUserDisplayName("missing", "张三"),
+      ).rejects.toThrow(/updateUserDisplayName.*not found/);
+      await expect(
+        repo.updateUserDisplayName("missing", null),
+      ).rejects.toThrow(/updateUserDisplayName.*not found/);
+      // not found 的错误信息只带 id，不带姓名（ADR 0013：错误信息不输出姓名）。
+      await repo
+        .updateUserDisplayName("missing", "张三")
+        .catch((e: unknown) => {
+          expect(String((e as Error).message)).not.toContain("张三");
+        });
+      // not found 时不产生副作用：姓名没被写进任何已有账号。
+      expect(await repo.getUser(saved.id)).toEqual(saved);
+    });
+
     it("bumpSessionVersion 带期望版本的条件自增：匹配才加 1，不匹配或用户不存在时静默不变", async () => {
       const saved = await repo.createUser({
         phone: "+64211234567",

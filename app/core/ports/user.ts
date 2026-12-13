@@ -78,6 +78,12 @@ export interface User {
   role: UserRole;
   /** 界面语言；注册时未选则为空，用默认英文。 */
   lang?: Lang;
+  /**
+   * 账号姓名（ADR 0013）：选填，注册不收集、已有账号不回填。
+   * 列为 NULL 时读回不带这个键（与 lang 同一形状）；日志与错误
+   * 信息不输出姓名。
+   */
+  displayName?: string;
   /** 会话版本号（#113）：登录时写进会话，退出时加 1 作废该用户所有会话。 */
   sessionVersion: number;
   /**
@@ -111,6 +117,12 @@ export interface UserRepository {
   getUserByPhone(phone: string): Promise<User | undefined>;
   /** 更新界面语言；用户不存在时抛错。 */
   updateUserLang(id: string, lang: Lang): Promise<void>;
+  /**
+   * 更新账号姓名（ADR 0013）：传 null 清空。值先经 app/core/display-name.ts
+   * 的 parseDisplayName 校验，仓库只负责写。用户不存在时抛错；错误
+   * 信息只带 id，不带姓名。
+   */
+  updateUserDisplayName(id: string, displayName: string | null): Promise<void>;
   /**
    * 会话版本号加 1（#113）：作废该用户已签出的所有会话 cookie。
    * 带期望版本的条件更新（必须是单条原子 UPDATE，不能先读后写，
