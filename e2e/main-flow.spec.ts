@@ -2201,6 +2201,27 @@ test.describe.serial("主链路", () => {
     await expect(workerCard.getByText("Newcomer")).toBeVisible();
     await expect(workerCard.getByText("Grabbed")).toBeVisible();
 
+    // #1031（票面 Browser check）：名字一栏。没写姓名时回落 userNameKey
+    // 的种子文案；写上姓名后显示真实姓名（ADR 0013：姓名只对 Operator
+    // 和本人可见，本页是唯一入口）。#1030 的 /account 还没合并，姓名由
+    // 测试进程经 Repository 直写；收场清回 NULL（try/finally 兜住断言
+    // 失败），后面的 payouts / credentials 用例仍断言「Worker 1」。
+    const requesterCard = page.locator("div.bg-card", {
+      has: page.getByRole("heading", { name: "Requester" }),
+    });
+    await expect(requesterCard.getByText("Requester 1")).toBeVisible();
+    await expect(workerCard.getByText("Worker 1")).toBeVisible();
+    await repo.updateUserDisplayName("requester-1", "Aroha Smith");
+    await repo.updateUserDisplayName("worker-1", "Hemi Jones");
+    try {
+      await page.reload();
+      await expect(requesterCard.getByText("Aroha Smith")).toBeVisible();
+      await expect(workerCard.getByText("Hemi Jones")).toBeVisible();
+    } finally {
+      await repo.updateUserDisplayName("requester-1", null);
+      await repo.updateUserDisplayName("worker-1", null);
+    }
+
     // 不存在的 Job id：404 错误页（写法同 Requester 详情用例）。
     const missing = await page.goto("/operator/jobs/does-not-exist");
     expect(missing?.status()).toBe(404);
