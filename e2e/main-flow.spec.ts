@@ -2410,7 +2410,8 @@ test.describe.serial("主链路", () => {
   // （时间窗从明天起 → 距开工 ≥24 小时，轻度档）+ 夹具抢，UI 上打开
   // Assignment 详情点「放弃这单」→ 确认框显示轻度扣减文案 → 确认后 302
   // 到 /worker/assignments?abandoned=1 出现「已放弃」提示、这单不在
-  // 进行中；Job 回 open，worker-2 的详情页按钮恢复 Grab this job。
+  // 进行中；再开旧详情页返回 200 显示 Withdrawn、时间线只有 Grabbed
+  // done（#905）；Job 回 open，worker-2 的详情页按钮恢复 Grab this job。
   // #635 起另看「我的」页：Reliability 卡片记下这条轻度扣减。
   // 重度 / 最重两档与「开工后放弃会过期并退款」由路由测试覆盖（夹具
   // 的时间窗无法推进到开工后）。
@@ -2435,7 +2436,7 @@ test.describe.serial("主链路", () => {
     await expect(dialog).not.toContainText("will expire");
 
     // 2. 确认：提交 intent=abandon，302 到 /worker/assignments?abandoned=1，
-    //    顶部出现「已放弃」提示（此后再开旧详情页会 404，所以停在列表）。
+    //    顶部出现「已放弃」提示（旧详情页的验证在下面第 4 步）。
     await dialog
       .getByRole("button", { name: "Abandon this assignment" })
       .click();
@@ -2457,7 +2458,28 @@ test.describe.serial("主链路", () => {
       ),
     ).toHaveCount(0);
 
-    // 4. Job 回 open：worker-2 的可抢详情页按钮恢复 Grab this job
+    // 4. （#905）原 Worker 再开旧详情页返回 200：状态是 Withdrawn、没有
+    //    放弃入口；时间线只有 Grabbed 是 done（签到从没发生过，Checked
+    //    in 不是 done），也没有 current 步。
+    await page.goto(`/worker/assignments/${abandonAssignment.id}`);
+    await expect(page.getByText("Withdrawn", { exact: true })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Abandon this assignment" }),
+    ).toHaveCount(0);
+    const steps = page.locator("ol li");
+    await expect(steps).toHaveCount(5);
+    await expect(steps.nth(0)).toContainText("Grabbed");
+    await expect(steps.nth(0).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(steps.nth(1)).toContainText("Checked in");
+    await expect(steps.nth(1)).not.toHaveAttribute("aria-current");
+    await expect(page.locator("ol li svg.text-success")).toHaveCount(1);
+    await expect(page.locator("ol li svg.text-muted-foreground")).toHaveCount(
+      4,
+    );
+
+    // 5. Job 回 open：worker-2 的可抢详情页按钮恢复 Grab this job
     //    （放弃前是禁用的 Already grabbed）。
     const other = worker2Page!;
     await other.goto(`/worker/jobs/${abandonJob.id}`);
@@ -2465,7 +2487,7 @@ test.describe.serial("主链路", () => {
       other.getByRole("button", { name: "Grab this job" }),
     ).toBeEnabled();
 
-    // 5. （#635）放弃的扣分进「我的」页：/worker/me 的 Reliability 卡片
+    // 6. （#635）放弃的扣分进「我的」页：/worker/me 的 Reliability 卡片
     //    显示 95 分（100 − 轻度 5）、阈值 60、一条轻度放弃 −5（日期是
     //    新西兰当天），且无暂停 / 过低提示。暂停与低分两态由路由测试
     //    覆盖（要连弃三单 / 败诉事件，主链路造不出来）。

@@ -8,6 +8,16 @@
 // 解析器拆开、水合报错）。
 import { t, type Lang } from "../i18n";
 
+/** 「机器翻译」标记（#929，#28 拆）：TranslatedText 内部使用，标题位等
+ *  不方便用整个 TranslatedText 的地方单独复用，保证全站标记样式一致。 */
+export function MachineTranslatedMark({ lang }: { lang: Lang }) {
+  return (
+    <span className="text-xs text-muted-foreground">
+      {t(lang, "common.translation.machineTranslated")}
+    </span>
+  );
+}
+
 export function TranslatedText({
   lang,
   original,
@@ -32,9 +42,7 @@ export function TranslatedText({
   return (
     <div className="flex flex-col gap-1">
       <p className="whitespace-pre-line">{translated ?? original}</p>
-      <span className="text-xs text-muted-foreground">
-        {t(lang, "common.translation.machineTranslated")}
-      </span>
+      <MachineTranslatedMark lang={lang} />
       <details>
         <summary className="cursor-pointer text-xs text-muted-foreground underline">
           {t(lang, "common.translation.showOriginal")}

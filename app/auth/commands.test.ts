@@ -48,7 +48,12 @@ import {
   emptyAndLong,
   nonStrings,
 } from "../test/malicious-inputs";
-import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
+import {
+  commandsFor,
+  type Commands,
+  type OnBehalfOfOpts,
+  type PublishJobCommand,
+} from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -4964,6 +4969,145 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       { jobId: job.id, amount: 10_530 },
     ]);
     expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
+  });
+
+  it("已授权的 Member 以 Organization 名义加价：新总额（新价 + 按新价重算的 Service Fee）超本人上限 400、恰好等于上限放行；上限用操作人的（B 400、发布人 A 同价放行）、每次实时读取、夹带的 paymentLimitCents 被覆盖；个人名义不受影响（#867 AC1、AC3）", async () => {
+    const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
+    // 管理员 A 发布（不受限），B 的上限偏小：general-repair 预置
+    // 5% + $0.30，10_000 的总额 10_530；加价到 12_000 → 新总额
+    // 12_630（12_000 + 630）。
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12629");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    await expectStatus("B 加价超本人上限 1 分", 400, () =>
+      b.changeJobPrice(job.id, 12_000, {
+        onBehalfOf: org.id,
+        // 运行时夹带更大的上限也越不过授权值：命令层只认成员表。
+        paymentLimitCents: 999_999_999,
+      } as unknown as OnBehalfOfOpts),
+    );
+    // 失败无副作用：不扣款、不记账、价格不变。
+    expect(payments.charges).toEqual([]);
+    expect((await marketplace.getLedger())).toHaveLength(ledgerBefore);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+
+    // 管理员 A 加到同一个价：不受上限约束，照常放行（操作人的上限，
+    // 不是发布人的——这张单本来就是 A 发布的）。
+    const changed = await a.changeJobPrice(job.id, 12_000, {
+      onBehalfOf: org.id,
+    });
+    expect(changed.price).toBe(12_000);
+    // 价差 2_000 + Service Fee 差额 100，扣的是 Organization。
+    expect(payments.charges).toEqual([
+      { requesterId: org.id, amount: 2_100 },
+    ]);
+    expect((await marketplace.getLedger())).toHaveLength(ledgerBefore + 2);
+
+    // 降价不检查上限（#867 决定）：上限比现价还小也照降。
+    const lowered = await b.changeJobPrice(job.id, 6_000, {
+      onBehalfOf: org.id,
+    });
+    expect(lowered.price).toBe(6_000);
+    expect(payments.charges).toHaveLength(1);
+
+    // 上限每次实时读成员表：A 把 B 的上限提到恰好等于新总额
+    //（12_000 + 630 = 12_630）后，B 加价放行。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12630");
+    const raised = await b.changeJobPrice(job.id, 12_000, {
+      onBehalfOf: org.id,
+    });
+    expect(raised.price).toBe(12_000);
+
+    // 个人名义（不带 onBehalfOf）不受上限影响：B 自己的个人单，
+    // 上限再小也照常加价。
+    const personal = await b.publishJob(publishInput());
+    const personalRaised = await b.changeJobPrice(personal.id, 20_000);
+    expect(personalRaised.price).toBe(20_000);
+    expect(personalRaised.requesterId).toBe("requester-2");
+  });
+
+  it("已授权的 Member 以 Organization 名义批准 Variation：累计总额超本人上限 400、恰好等于上限放行、已批准的逐笔累加；发布人 A 批同样的不受限（#867 AC2、AC3）", async () => {
+    const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.proposeVariation("worker-1", assignment.id, {
+      amount: 2000,
+      note: { text: "Extra panel.", lang: "en" },
+    });
+    // 累计总额 = 10_530 + 本笔（2_000 + 100）= 12_630。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12629");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    await expectStatus("B 批准超本人上限 1 分", 400, () =>
+      b.approveVariation(assignment.id, {
+        onBehalfOf: org.id,
+        // 运行时夹带更大的上限也越不过授权值：命令层只认成员表。
+        paymentLimitCents: 999_999_999,
+      } as unknown as OnBehalfOfOpts),
+    );
+    // 失败无副作用：不扣款、不记账、Variation 仍是待批准。
+    expect(payments.charges).toEqual([]);
+    expect((await marketplace.getLedger())).toHaveLength(ledgerBefore);
+    expect(
+      (await marketplace.getAssignment(assignment.id))?.variations.at(-1),
+    ).toMatchObject({ status: "pending" });
+
+    // 恰好等于上限（12_630）放行：扣款一笔收 2_000 + 100。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "12630");
+    const approved = await b.approveVariation(assignment.id, {
+      onBehalfOf: org.id,
+    });
+    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
+    expect(payments.charges).toEqual([
+      { requesterId: org.id, amount: 2_100 },
+    ]);
+
+    // 第二笔：累计 = 10_530 + 已批准 2_100 + 本笔 2_100 = 14_730，
+    // 超 B 的 12_630 → 400；发布人 A（管理员，不受限）批同样的放行。
+    await marketplace.proposeVariation("worker-1", assignment.id, {
+      amount: 2000,
+      note: { text: "Another panel.", lang: "en" },
+    });
+    await expectStatus("B 批准第二笔超累计上限", 400, () =>
+      b.approveVariation(assignment.id, { onBehalfOf: org.id }),
+    );
+    expect(payments.charges).toHaveLength(1);
+    const second = await a.approveVariation(assignment.id, {
+      onBehalfOf: org.id,
+    });
+    expect(second.variations.at(-1)).toMatchObject({ status: "approved" });
+    expect(payments.charges).toHaveLength(2);
+  });
+
+  it("已知缺口（#1038）：未授权的普通 Member 以 Organization 名义加价 / 批准 Variation 不受上限约束，保持 #866 之前的现状", async () => {
+    const { marketplace, a, b, userB, org } = await orgWithMemberB();
+    // 撤销 B 的授权（键消失，ADR 0010）：宽松模式返回 undefined，
+    // 加价与批准都不设限——发布仍是 403（#866），这两个命令保持现状，
+    // 要不要收紧由 #1038 决定。
+    await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+
+    const raised = await b.changeJobPrice(job.id, 12_000, {
+      onBehalfOf: org.id,
+    });
+    expect(raised.price).toBe(12_000);
+
+    const assignment = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.proposeVariation("worker-1", assignment.id, {
+      amount: 2000,
+      note: { text: "Extra panel.", lang: "en" },
+    });
+    const approved = await b.approveVariation(assignment.id, {
+      onBehalfOf: org.id,
+    });
+    expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
   });
 
   it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {

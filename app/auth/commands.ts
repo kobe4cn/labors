@@ -218,7 +218,10 @@ export interface Commands {
   /**
    * Requester 在 Grab 前修改自己 Job 的价格（#390）：加价补付、降价退
    * 差额，Service Fee 按新价重算；onBehalfOf 时以 Organization 名义
-   * （Job 存的 requesterId 是 orgId，ADR 0007）。
+   * （Job 存的 requesterId 是 orgId，ADR 0007），加价按**操作者本人**
+   * 的单张上限检查：新总额（新价 + 按新价重算的 Service Fee）超上限
+   * 400，不扣款、不记账、价格不变；恰好等于上限放行，降价不检查
+   * （#867）。
    */
   changeJobPrice(
     jobId: string,
@@ -242,8 +245,11 @@ export interface Commands {
   /**
    * Requester 批准自己单上待批准的 Variation（#401）：补付追加金额与
    * 追加的 Service Fee（onBehalfOf 时以 Organization 名义，Assignment
-   * 存的 requesterId 是 orgId，ADR 0007）。状态不对 / 没有待批准项由
-   * Core 抛普通 Error（同 accept）。
+   * 存的 requesterId 是 orgId，ADR 0007）。onBehalfOf 时按**操作者
+   * 本人**的单张上限检查累计总额（Job 价格 + Service Fee + 每笔已批准
+   * Variation 及其追加费 + 本次追加费）：超上限 400，不扣款、不记账、
+   * Variation 仍是待批准；恰好等于上限放行（#867）。状态不对 / 没有
+   * 待批准项由 Core 抛普通 Error（同 accept）。
    */
   approveVariation(
     assignmentId: string,
@@ -723,6 +729,39 @@ export function commandsFor(
   }
 
   /**
+   * 操作者以 Organization 名义动钱时的单张付款上限（#866，ADR 0010；
+   * #867 起加价与批准 Variation 共用）：成员行实时查库（orgIdIfMember
+   * 刚查过成员关系，这里补角色与上限；两次查询之间被移除 →
+   * 两种模式都 403）。管理员不限额（set 端就不许给管理员设上限）；已授权
+   * 的 Member 返回本人上限——每次现查，输入里夹带的值到不了 core。
+   * 发布走严格模式（strict）：未授权的普通 Member → 403，
+   * 判断在调 marketplace 之前，不落库、不创建 PaymentIntent、不扣款。
+   * 改价 / 批准 Variation 走宽松模式：未授权的普通 Member 也返回
+   * undefined，保持 #866 之前的现状（怎么收紧由 #1038 决定）；非成员
+   * 两种模式都进不来（orgIdIfMember 403）。
+   */
+  async function paymentLimitFor(
+    onBehalfOf: string,
+    strict: boolean,
+  ): Promise<Cents | undefined> {
+    const member = await denyIfNoOrganizations().getMember(
+      onBehalfOf,
+      user.id,
+    );
+    // 两次查询之间被移出 Organization：两种模式都 403（#867 验收补：
+    // 宽松模式原先在这里返回 undefined，会不设限直接扣款）。
+    if (member === undefined) throw data(null, { status: 403 });
+    if (
+      strict &&
+      member.role === "member" &&
+      !Object.hasOwn(member, "paymentLimitCents")
+    ) {
+      throw data(null, { status: 403 });
+    }
+    return member.paymentLimitCents;
+  }
+
+  /**
    * 按查看者取出可见的 Job 及其 Assignment（getJob 的可见性判定，
    * getJobRequesterRating #592 起共用）。可见性来源是三张票：#387
    * （Worker 查 Job 按 Service Area / Category / 装备过滤，本单
@@ -899,24 +938,12 @@ export function commandsFor(
     async publishJob(input) {
       denyIfNot("requester");
       const requesterId = await requesterIdFor(input);
-      // Member 使用 Organization 付款方式的授权（#866，ADR 0010）：成员
-      // 行实时查库（requesterIdFor 刚查过成员关系，这里补角色与上限；
-      // 两次查询之间被移除 → undefined，同样 403）。管理员不受限；
-      // 普通 Member 没有 paymentLimitCents 键（未授权）→ 403。判断在
-      // 调 marketplace 之前：不落库、不创建 PaymentIntent、不扣款。
-      let paymentLimitCents: Cents | undefined;
-      if (input.onBehalfOf !== undefined) {
-        const orgs = denyIfNoOrganizations();
-        const member = await orgs.getMember(input.onBehalfOf, user.id);
-        if (
-          member === undefined ||
-          (member.role === "member" &&
-            !Object.hasOwn(member, "paymentLimitCents"))
-        ) {
-          throw data(null, { status: 403 });
-        }
-        paymentLimitCents = member.paymentLimitCents;
-      }
+      // Member 使用 Organization 付款方式的授权（#866，ADR 0010）：
+      // 严格模式——未授权或成员行没了 403，管理员不限额。
+      const paymentLimitCents =
+        input.onBehalfOf === undefined
+          ? undefined
+          : await paymentLimitFor(input.onBehalfOf, true);
       // requesterId / publishedBy / paymentLimitCents 以会话与成员关系
       // 为准：放在展开之后，输入里夹带的值（含个人发布时夹带的
       // publishedBy）一律被覆盖（publishedBy / paymentLimitCents 为
@@ -944,11 +971,28 @@ export function commandsFor(
     },
     async changeJobPrice(jobId, newPrice, opts) {
       denyIfNot("requester");
-      return marketplace.changeJobPrice(
-        await requesterIdFor(opts),
-        jobId,
-        newPrice,
-      );
+      const requesterId = await requesterIdFor(opts);
+      // 加价受操作者的单张上限约束（#867）：宽松模式取上限，个人名义
+      // 不检查。
+      const paymentLimitCents =
+        opts?.onBehalfOf === undefined
+          ? undefined
+          : await paymentLimitFor(opts.onBehalfOf, false);
+      try {
+        return await marketplace.changeJobPrice(
+          requesterId,
+          jobId,
+          newPrice,
+          paymentLimitCents,
+        );
+      } catch (error) {
+        // 超过本人上限（#867）：金额是操作者自己填的（不是权限问题），
+        // core 拒绝时映射 400；其余错误原样抛出。
+        if (isPaymentLimitExceededError(error)) {
+          throw data(null, { status: 400 });
+        }
+        throw error;
+      }
     },
     async cancelJob(jobId, opts) {
       denyIfNot("requester");
@@ -964,10 +1008,27 @@ export function commandsFor(
     },
     async approveVariation(assignmentId, opts) {
       denyIfNot("requester");
-      return marketplace.approveVariation(
-        await requesterIdFor(opts),
-        assignmentId,
-      );
+      const requesterId = await requesterIdFor(opts);
+      // 批准受操作者的单张上限约束（#867，累计总额）：宽松模式取上限，
+      // 个人名义不检查。
+      const paymentLimitCents =
+        opts?.onBehalfOf === undefined
+          ? undefined
+          : await paymentLimitFor(opts.onBehalfOf, false);
+      try {
+        return await marketplace.approveVariation(
+          requesterId,
+          assignmentId,
+          paymentLimitCents,
+        );
+      } catch (error) {
+        // 超过本人上限（#867）：core 拒绝时映射 400（同 changeJobPrice），
+        // 其余错误原样抛出。
+        if (isPaymentLimitExceededError(error)) {
+          throw data(null, { status: 400 });
+        }
+        throw error;
+      }
     },
     async rejectVariation(assignmentId, opts) {
       denyIfNot("requester");

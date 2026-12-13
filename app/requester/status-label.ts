@@ -1,6 +1,6 @@
 // Requester 状态徽章的文案键映射（#159）：Requester 在「我的工单」列表与
 // 详情页看到的状态不能照搬 Worker 视角的说法（open 是「可抢 / Open」、
-// grabbed 是「已抢单 / Grabbed」、withdrawn 是「已免责退出」）。这里把
+// grabbed 是「已抢单 / Grabbed」、withdrawn 是「已退出」）。这里把
 // 这三个状态映射到 requester.status.* 的新文案，其余状态沿用
 // common.status.*——那部分说法（已签到、已提交完工凭证……）不是 Worker
 // 视角，Worker / Operator / 时间线也在用同一批 key，不要改字典本身。

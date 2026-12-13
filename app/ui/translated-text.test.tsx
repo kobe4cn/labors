@@ -5,7 +5,20 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { TranslatedText } from "./translated-text";
+import { MachineTranslatedMark, TranslatedText } from "./translated-text";
+
+describe("MachineTranslatedMark", () => {
+  it("单独输出标记：样式与文案和 TranslatedText 里一致，en / zh-CN 走各自字典", () => {
+    const en = renderToStaticMarkup(<MachineTranslatedMark lang="en" />);
+    expect(en).toContain("Machine translated");
+    expect(en).toContain('class="text-xs text-muted-foreground"');
+
+    const zhCn = renderToStaticMarkup(<MachineTranslatedMark lang="zh-CN" />);
+    expect(zhCn).toContain("机器翻译");
+    // 文案来自对应语言的字典，不是两套混着渲染。
+    expect(zhCn).not.toContain("Machine translated");
+  });
+});
 
 describe("TranslatedText", () => {
   it("有译文：显示译文和机器翻译标记，details 收起原文，summary 是查看原文", () => {

@@ -8,9 +8,10 @@ import {
   validateRejection,
 } from "../acceptance";
 import { callOutSettlementEntries } from "../call-out-settlement";
+import { serviceFeeFor } from "../category";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
-import { assertCents } from "../money";
+import { assertCents, type Cents } from "../money";
 import type { Assignment, LocalizedText } from "../ports";
 import {
   callOutFeeFor,
@@ -22,6 +23,7 @@ import {
 } from "../variation";
 import { VariationRejectedError } from "../variation-rejected";
 import type { MarketplaceContext } from "./context";
+import { PaymentLimitExceededError } from "./jobs";
 import {
   completeAcceptance,
   preconditionOf,
@@ -53,10 +55,17 @@ export interface AcceptanceCommands {
    * Category 快照的旧 Job（费率无从取）都在扣款之前抛错：不扣款、
    * 不记账。2 小时未回应由 advanceToNow 的 autoRejectVariationDue
    * 视为拒绝（#400 拆 2/2）。
+   *
+   * paymentLimitCents（#867，ADR 0010）：累计总额（Job 价格 +
+   * Service Fee + 每笔已批准 Variation 及其追加费 + 本次追加费）
+   * 超过上限时抛 PaymentLimitExceededError（扣款之前：不 charge、
+   * 不记账、Variation 保持待批准），恰好等于上限放行。缺省（个人
+   * Requester / 管理员 / 未授权 Member）不检查。
    */
   approveVariation(
     requesterId: string,
     assignmentId: string,
+    paymentLimitCents?: Cents,
   ): Promise<Assignment>;
   /**
    * 该 Job 的 Requester 拒绝待批准的 Variation（#400 拆 1/2）：不扣款、
@@ -337,7 +346,7 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
       return next;
     },
 
-    async approveVariation(requesterId, assignmentId) {
+    async approveVariation(requesterId, assignmentId, paymentLimitCents) {
       const current = await repo.getAssignment(assignmentId);
       ensureVariationRespondable(current, assignmentId, requesterId);
       // 满 2 小时未回应已视为拒绝（#529），即使推进还没跑到也不能再批准：
@@ -376,6 +385,26 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         throw new VariationRejectedError("cumulativeCapExceeded");
       }
       const fee = variationServiceFee(amount, job.category.serviceFeeRate);
+      // Member 的单张付款上限（#867，ADR 0010）：比累计总额——Job 价格
+      // + Service Fee + 除本笔外每笔已批准 Variation 及其追加费 + 本笔
+      // 追加费。已拒绝的不算（钱没花），仍 pending 的旧账也不算（方案
+      // A 的累计算法，人的决定见 #867：只算本次的话连批几笔就能绕过
+      // 上限）。恰好等于上限放行；超限在扣款之前抛：不 charge、不
+      // 记账、Variation 保持待批准。
+      if (paymentLimitCents !== undefined) {
+        const rate = job.category.serviceFeeRate;
+        let total = job.price + serviceFeeFor(job.price, rate) + amount + fee;
+        for (const variation of current.variations.slice(0, -1)) {
+          if (variation.status === "approved") {
+            total +=
+              variation.amount +
+              variationServiceFee(variation.amount, rate);
+          }
+        }
+        if (total > paymentLimitCents) {
+          throw new PaymentLimitExceededError();
+        }
+      }
       const at = clock.now();
       // 两笔一次原子写入（transitionAssignmentWithEntries 的同一事务）：
       // 补付进 SECURED:<jobId>，追加的 Service Fee 进 FEE
