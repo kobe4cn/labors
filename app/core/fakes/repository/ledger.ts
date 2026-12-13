@@ -1,5 +1,10 @@
 // 内存 Repository 的账本部分与账本写入失败钩子，是各聚合层的基类（#466 从 fakes.ts 拆出）。
 
+import {
+  additionalBonusLedgerEntry,
+  type AdditionalBonus,
+  type NewAdditionalBonus,
+} from "../../additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { GatewayRefundRecord, LedgerRepository } from "../../ports";
 
@@ -69,6 +74,33 @@ export class InMemoryLedgerStore implements LedgerRepository {
 
   async listLedgerEntries(): Promise<LedgerEntry[]> {
     return [...this.ledger];
+  }
+
+  /** 已落的 Additional Bonus（additional_bonuses 的内存版）。 */
+  protected readonly additionalBonuses: AdditionalBonus[] = [];
+
+  /**
+   * 同一「事务」写一条 Bonus 记录和一条账本条目（#1017）：先暂存、过
+   * 失败钩子，都通过后才提交——中途抛错时两边都不留，对齐 PG 侧同一
+   * 个事务的语义（写法同 appendLedgerEntries）。
+   */
+  async recordAdditionalBonus(
+    input: NewAdditionalBonus,
+  ): Promise<{ bonus: AdditionalBonus; entry: LedgerEntry }> {
+    const bonus: AdditionalBonus = { ...input, id: crypto.randomUUID() };
+    const entry: LedgerEntry = {
+      ...additionalBonusLedgerEntry(bonus),
+      id: crypto.randomUUID(),
+    };
+    this.maybeFailLedgerAppend();
+    this.additionalBonuses.push(bonus);
+    this.ledger.push(entry);
+    return { bonus, entry };
+  }
+
+  /** 只给测试用，不进 port（port 上没有按需读审计表的接口）。 */
+  async listAdditionalBonuses(): Promise<AdditionalBonus[]> {
+    return [...this.additionalBonuses];
   }
 
   /** 已发出的网关退款（gateway_refunds 的内存版），key 是分录 id。 */

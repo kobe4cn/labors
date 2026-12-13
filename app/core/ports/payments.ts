@@ -1,4 +1,5 @@
-// 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法）。
+// 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法；#1033 加
+// 按 Job 找已扣款意图的兜底查询）。
 
 import type { Cents } from "../money";
 
@@ -58,6 +59,18 @@ export interface PaymentGateway {
   ): Promise<PaymentIntentInfo>;
 
   getPaymentIntent(id: string): Promise<PaymentIntentInfo>;
+
+  /**
+   * 按 metadata.jobId 找该 Job 名下已扣款成功（succeeded）的
+   * PaymentIntent；没有（从未创建、或还没有一条成功）返回 undefined。
+   * 给待付款超时对账的兜底用（#1033）：succeeded webhook 比
+   * setJobPaymentIntent 落库先到时，付款记录上还没有 intent id，靠它把
+   * 已扣款的意图找回来补记。真实实现走 Stripe Search API，数据可查有
+   * 约 1 分钟延迟——只用于超时兜底，不用于读后即写的强一致流程。
+   */
+  findSucceededPaymentIntentByJob(
+    jobId: string,
+  ): Promise<PaymentIntentInfo | undefined>;
 
   /** 按给定金额部分退款；同一 idempotencyKey 重放不重复退款。 */
   refund(input: RefundInput): Promise<{ reference: string }>;

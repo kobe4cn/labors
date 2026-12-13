@@ -387,6 +387,27 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
     expect(result.timeline[1].time).toBeUndefined();
   });
 
+  // #1060：送货单第 2 个节点是步骤名，任何状态（这里 grabbed，第 2 个
+  // 节点还是 current）都用取货文案；非送货对照是上面那条用例。
+  it("送货单：Timeline 第 2 个节点是「Picked up」，其余节点不变", async () => {
+    const { loader, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment({ delivery: true });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Picked up",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+    ]);
+  });
+
   it("checkedIn：前两步 done 带时间、已提交完工凭证 current", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -855,6 +876,40 @@ describe("/worker/assignments/:assignmentId 页面：送货信息与取货（#69
     expect(html).not.toContain("Photo at pickup");
     expect(html).toContain("Check in");
     expect(html).toContain("Photo before starting");
+  });
+
+  // #1060：状态徽章只在 checkedIn 这一档换文案。不传 pickedUpAt /
+  // beforePhotos（renderPage 的 timeline 也是 []）——页面上「Picked up」
+  // 只可能来自徽章，避免与取货时间的文案键（同为 "Picked up"）混同。
+  it("送货单 checkedIn：状态徽章显示「Picked up」，不出现「Checked in」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      ...DELIVERY_HYDRATION,
+      status: "checkedIn",
+    });
+
+    expect(html).toContain("Picked up");
+    expect(html).not.toContain("Checked in");
+  });
+
+  it("zh-CN 的送货单 checkedIn：状态徽章显示「已取货」，不出现「已签到」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      ...DELIVERY_HYDRATION,
+      status: "checkedIn",
+      lang: "zh-CN",
+    });
+
+    expect(html).toContain("已取货");
+    expect(html).not.toContain("已签到");
+  });
+
+  it("非送货单 checkedIn：状态徽章仍是「Checked in」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "checkedIn", lang: "en" });
+
+    expect(html).toContain("Checked in");
+    expect(html).not.toContain("Picked up");
   });
 });
 

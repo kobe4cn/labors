@@ -81,9 +81,9 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
     ["withdrawn", ["done", "done", "upcoming", "upcoming", "upcoming"]],
   ] as const)("%s", (status, expected) => {
     // done 步带时间、current / upcoming 不带：按 state 序列同步断言时间
-    // 有无，两条断言不会对不上。
+    // 有无，两条断言不会对不上。非送货单（isDelivery=false）。
     const expectedTimes = expected.map((state) => state === "done");
-    const items = assignmentTimeline(assignmentIn(status), "en");
+    const items = assignmentTimeline(assignmentIn(status), "en", false);
 
     expect(states(items)).toEqual(expected);
     expect(times(items)).toEqual(expectedTimes);
@@ -95,7 +95,7 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
     const a = assignmentIn("disputed");
     delete a.evidence;
 
-    const items = assignmentTimeline(a, "en");
+    const items = assignmentTimeline(a, "en", false);
 
     expect(states(items)).toEqual([
       "done",
@@ -114,7 +114,7 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
     delete a.checkedInAt;
     a.abandonedAt = T_CHECK_IN;
 
-    const items = assignmentTimeline(a, "en");
+    const items = assignmentTimeline(a, "en", false);
 
     expect(states(items)).toEqual([
       "done",
@@ -129,8 +129,8 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
 });
 
 describe("assignmentTimeline：标签与格式化串", () => {
-  it("5 个节点的标签按状态字典取（zh-CN）", () => {
-    const items = assignmentTimeline(assignmentIn("grabbed"), "zh-CN");
+  it("非送货单：5 个节点的标签按状态字典取（zh-CN）", () => {
+    const items = assignmentTimeline(assignmentIn("grabbed"), "zh-CN", false);
 
     expect(items.map((item) => item.label)).toEqual([
       "已抢单",
@@ -141,8 +141,33 @@ describe("assignmentTimeline：标签与格式化串", () => {
     ]);
   });
 
+  // #1060（decided，选项 A）：送货单第 2 个节点是步骤名，任何状态
+  //（含 upcoming / current）都用取货文案，不按状态切换。
+  it("送货单：第 2 个节点任何状态都是取货文案，其余节点不变（en）", () => {
+    // grabbed：第 2 个节点是 current（还没取货）。
+    const grabbed = assignmentTimeline(assignmentIn("grabbed"), "en", true);
+    expect(grabbed.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Picked up",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+    ]);
+    // accepted：第 2 个节点已 done（取货完成）。
+    const accepted = assignmentTimeline(assignmentIn("accepted"), "en", true);
+    expect(accepted[1].label).toBe("Picked up");
+  });
+
+  it("送货单：zh-CN 第 2 个节点是「已取货」，非送货单仍是「已签到」", () => {
+    const delivery = assignmentTimeline(assignmentIn("grabbed"), "zh-CN", true);
+    expect(delivery[1].label).toBe("已取货");
+    // 非送货对照：同状态同语言只有第 2 个节点不同。
+    const plain = assignmentTimeline(assignmentIn("grabbed"), "zh-CN", false);
+    expect(plain[1].label).toBe("已签到");
+  });
+
   it("accepted 的四个 done 时间：en 按奥克兰本地（NZDT +13）", () => {
-    const items = assignmentTimeline(assignmentIn("accepted"), "en");
+    const items = assignmentTimeline(assignmentIn("accepted"), "en", false);
 
     expect(items.map((item) => item.time)).toEqual([
       "9 Jan 2027, 9:00 am",
@@ -154,7 +179,7 @@ describe("assignmentTimeline：标签与格式化串", () => {
   });
 
   it("checkedIn 的两个 done 时间：zh-CN 用年月日 + 24 小时制", () => {
-    const items = assignmentTimeline(assignmentIn("checkedIn"), "zh-CN");
+    const items = assignmentTimeline(assignmentIn("checkedIn"), "zh-CN", false);
 
     expect(items.map((item) => item.time)).toEqual([
       "2027年1月9日 09:00",
