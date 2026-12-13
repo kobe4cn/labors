@@ -130,6 +130,54 @@ describe("i18n 字典", () => {
     );
   });
 
+  // #1169：Operator 主体与评分字典的 zh-CN 译名逐条钉住——改回英文或错成
+  // 别的中文都会红（多数页面的 render 测试不断言这些描述）。
+  it("Operator 主体与评分的 zh-CN 译名（#1169）", () => {
+    const expected: [MessageKey, string][] = [
+      ["operator.shell.navLabel", "运营主导航"],
+      [
+        "operator.categories.description",
+        "平台维护的工单 Category，按列表顺序展示。",
+      ],
+      [
+        "operator.categoryEdit.description",
+        "修改只影响之后发布的工单；已发布的工单仍按发布时保存的参数计算。",
+      ],
+      [
+        "operator.categoryEdit.statusHelp",
+        "停用后不能再选该 Category 发布新工单；已发布的工单不受影响。",
+      ],
+      [
+        "operator.categoryNew.description",
+        "新建的 Category 立即启用并排在现有 Category 最后，发布工单时马上可以选中。",
+      ],
+      [
+        "operator.credentialTypes.description",
+        "维护工人可以持有的资质类型；停用只是不再被新使用，不会删除。",
+      ],
+      [
+        "operator.credentials.description",
+        "工人提交的待审核资质申请，按提交时间从早到晚排。",
+      ],
+      ["operator.credentials.column.worker", "工人"],
+      [
+        "operator.tiers.description",
+        "设置四个工人 Tier 各自的晋升条件与并发接单上限。",
+      ],
+      [
+        "operator.payouts.description",
+        "把所有已验收、未打款的工单价格一次打给对应工人。",
+      ],
+      ["operator.payouts.stat.workerCount", "待打款工人"],
+      ["operator.payouts.column.workers", "工人数"],
+      ["operator.payouts.confirm.workers", "打款工人："],
+      ["requester.jobDetail.rating.title", "给工人评分"],
+    ];
+    for (const [key, value] of expected) {
+      expect(t("zh-CN", key), key).toBe(value);
+    }
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
