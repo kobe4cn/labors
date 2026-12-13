@@ -14,6 +14,7 @@ import { netForJob, refundEntriesForJob } from "../job-refund";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
+import { opsAlert } from "../ops-alert";
 import type {
   CategorySnapshot,
   CredentialType,
@@ -26,85 +27,17 @@ import type {
 import { callOutFeeFor } from "../variation";
 import type { MarketplaceContext } from "./context";
 import { preconditionOf, recipientsFor } from "./shared";
+import { PublishJobRejectedError } from "../publish-job-rejected";
 
-/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。 */
-export type PublishJobRejectedCode =
-  | "startInPast"
-  | "startTooFar"
-  | "endNotAfterStart"
-  | "categoryRequired"
-  | "categoryUnavailable"
-  | "equipmentInvalid"
-  | "credentialInvalid"
-  | "deliveryFieldMissing"
-  | "deliveryFieldInvalid";
-
-/**
- * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
- * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
- * #474 的两个送货 code 不区分到具体字段（field 单独带），文案同样
- * 不带用户输入原文。
- */
-const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
-  startInPast: "time window start must not be in the past",
-  startTooFar: "time window start must not be later than 60 days after publish",
-  endNotAfterStart: "time window start must be before end",
-  categoryRequired: "categoryId is required",
-  categoryUnavailable: "category must be an existing active category",
-  equipmentInvalid:
-    "requiredEquipment must be an array of known equipment ids",
-  credentialInvalid:
-    "requiredCredentials must be an array of active credential type ids",
-  deliveryFieldMissing:
-    "delivery jobs must provide pickup address, dropoff address, pickup reference, cargo size and cargo weight",
-  deliveryFieldInvalid: "delivery field is invalid",
-};
-
-/** PublishJobRejectedError 的 field 取值（#474 抽成别名，属性与构造参数共用一份）。 */
-export type PublishJobRejectedField =
-  | "start"
-  | "end"
-  | "categoryId"
-  | "requiredEquipment"
-  | "requiredCredentials"
-  | "address"
-  | "dropoffAddress"
-  | "pickupReference"
-  | "cargoSize"
-  | "cargoWeightKg";
-
-/**
- * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category）：抛给
- * 调用方带字段与错误码，HTTP 层据此返回 400 并回填表单。调用方用
- * instanceof 判断，不要匹配错误文案。规则与检查顺序不变（都在
- * 落库之前，不建单、不创建 PaymentIntent）。
- */
-export class PublishJobRejectedError extends Error {
-  readonly field: PublishJobRejectedField;
-  readonly code: PublishJobRejectedCode;
-
-  constructor(field: PublishJobRejectedField, code: PublishJobRejectedCode) {
-    super(PUBLISH_REJECT_MESSAGES[code]);
-    this.name = "PublishJobRejectedError";
-    this.field = field;
-    this.code = code;
-  }
-}
-
-/**
- * 判断是否 publishJob 的拒绝错误：优先 instanceof；路由测试的
- * vi.resetModules() 会让 mock 里的 Core 与路由模块各持一份
- * marketplace.ts 实例（class 不是同一个），instanceof 失效时按
- * name 兜底——构造函数保证带 field / code，且 name 全仓唯一。
- */
-export function isPublishJobRejectedError(
-  error: unknown,
-): error is PublishJobRejectedError {
-  if (error instanceof PublishJobRejectedError) {
-    return true;
-  }
-  return error instanceof Error && error.name === "PublishJobRejectedError";
-}
+// #1061：错误类型挪到 ../publish-job-rejected（拆掉与 delivery-job 的
+// 循环引用），原路径的导出保持可用——桶文件 marketplace.ts 与发布表单、
+// 路由的既有 import 不用改。
+export {
+  isPublishJobRejectedError,
+  PublishJobRejectedError,
+  type PublishJobRejectedCode,
+  type PublishJobRejectedField,
+} from "../publish-job-rejected";
 
 /**
  * publishJob 因「Organization 实际要付的总额（Job 价格 + Service Fee）
@@ -958,12 +891,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (paymentIntentId !== undefined) {
         // 传了 intent（#519 决定 A）：付款记录不存在、还没有 intent
         // 或不一致时不推进——webhook 回传的 intent 对不上本单，属于
-        // 别的单的事件。只记一行日志（只写 jobId），不抛错。
+        // 别的单的事件。发运营告警（#1034，B1），由人工对账退款。
         if (
           payment === undefined ||
           payment.paymentIntentId !== paymentIntentId
         ) {
-          console.error(`confirmJobPayment intent mismatch ${jobId}`);
+          opsAlert("payment-intent-mismatch", {
+            jobId,
+            intentId: paymentIntentId,
+            callback: "succeeded",
+          });
           return;
         }
       } else if (job.status !== "pendingPayment") {
@@ -1038,12 +975,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     async failJobPayment(jobId, paymentIntentId) {
       // 传了 intent（#859，#519 决定 A）：先与付款记录核对，不一致
-      //（含没有记录或记录还没有 intent）只记一行日志（只写 jobId）后
-      // 返回，不推进。
+      //（含没有记录或记录还没有 intent）发运营告警（#1034，B1）后返
+      // 回，不推进。callback=failed：钱没扣，不需要退款对账。
       if (paymentIntentId !== undefined) {
         const payment = await repo.getJobPayment(jobId);
         if (payment?.paymentIntentId !== paymentIntentId) {
-          console.error(`failJobPayment intent mismatch ${jobId}`);
+          opsAlert("payment-intent-mismatch", {
+            jobId,
+            intentId: paymentIntentId,
+            callback: "failed",
+          });
           return;
         }
       }

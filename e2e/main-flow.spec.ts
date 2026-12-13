@@ -879,6 +879,28 @@ test.describe.serial("主链路", () => {
       page.getByText("E2E Organization Ltd", { exact: true }),
     ).toBeVisible();
 
+    // #986 剩余：同一详情页的 zh-CN 视角。标题与组织名是用户内容
+    // （不随语言变），按钮换成中文；Organization 标签 en / zh-CN 都是
+    // 「Organization」，不能用它区分语言，改断言「更新价格」。
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E org detail job" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("E2E Organization Ltd", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "更新价格" }),
+    ).toBeVisible();
+
+    // 切回 en，不把语言偏好漏给后面的步骤。先用英文按钮断言确认页面
+    // 已经是英文再往下改价：后面的 getByLabel / getByRole 都按英文文案
+    // 找元素（写法同 #362 发布页那段）。
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("button", { name: "Update price" }),
+    ).toBeVisible();
+
     // 改价到 NZ$110（onBehalfOf 生效）：价格明细按新价更新。
     await page.getByLabel("New job price").fill("110");
     await page.getByRole("button", { name: "Update price" }).click();
@@ -1958,6 +1980,38 @@ test.describe.serial("主链路", () => {
       await expect(newcomerMax).toHaveValue("0");
       await page.goto("/operator/tiers");
       await expect(newcomerMax).toHaveValue("10");
+
+      // #1159：newcomer 门槛字段（并发上限之外的三列）报专用文案，不再
+      // 是 outOfRange 的「超出允许范围」。
+      const newcomerMin = page.getByLabel("Newcomer — Min. completed Jobs");
+      await newcomerMin.fill("5");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText(
+          "Newcomer is the fallback tier and cannot have requirements.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText("This value is outside the allowed range."),
+      ).toHaveCount(0);
+
+      // 清回 0、勾 newcomer 的 Credential：仍只有这一条锁定错，skilled
+      // 那一行不再连带报单调性错误。
+      await newcomerMin.fill("0");
+      await page.getByLabel("Newcomer — Credential required").check();
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText(
+          "Newcomer is the fallback tier and cannot have requirements.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText(
+          "A higher tier must not set a lower threshold than the tier below.",
+        ),
+      ).toHaveCount(0);
+      await page.goto("/operator/tiers");
+      await expect(newcomerMin).toHaveValue("0");
     } finally {
       // 恢复失败不能把 try 里原本的失败信息顶掉（测试本身的失败更该被
       // 看见），只记日志不抛；写回的仍是开场读到的 initialRules（不是
@@ -2931,6 +2985,21 @@ test.describe.serial("主链路", () => {
     await expect(
       reliabilityCard.getByText("can't grab new jobs"),
     ).toHaveCount(0);
+
+    // 7. （#1160）同一页的 Tier 卡片：当前档 Newcomer，并发上限是
+    //    run.ts 放宽后的 10 不是默认 3——上限按 tierForWorker 顺带带回
+    //    的当前档规则算（#1160 起「我的」页只读一次 Tier 规则），丢了
+    //    规则会回落默认 3，这条断言就红。行定位写法同 #489 用例的 stat。
+    const tierCard = page
+      .getByRole("heading", { level: 2, name: "Tier", exact: true })
+      .locator("xpath=..");
+    const stat = (label: string) =>
+      tierCard
+        .getByText(label, { exact: true })
+        .locator("xpath=..")
+        .locator("dd");
+    await expect(stat("Current tier")).toHaveText("Newcomer");
+    await expect(stat("Concurrent job limit")).toHaveText("10");
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营

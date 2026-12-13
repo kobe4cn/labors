@@ -6,7 +6,10 @@
 
 import { NAME_INVISIBLE } from "./display-name";
 import { normalizeJobAddress, type JobAddress } from "./job-address";
-import { PublishJobRejectedError } from "./marketplace/jobs";
+import {
+  PublishJobRejectedError,
+  type PublishJobRejectedField,
+} from "./publish-job-rejected";
 
 /** 规范化后的送货字段：形状与 Job 上的 7 个送货列一致（扁平）。 */
 export interface DeliveryFields {
@@ -42,12 +45,19 @@ export const CARGO_WEIGHT_STRING = /^[0-9]{1,5}$/;
 /** C0 控制字符（U+0000–U+001F）和 DEL（U+007F）。导出给发布表单共用（#597）。 */
 export const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
-/** 缺字段（undefined / null / 空串）与格式非法各用一个错误码（#474）。 */
-function missing(field: "dropoffAddress" | "pickupReference" | "cargoSize" | "cargoWeightKg"): never {
+/** 缺字段（undefined / null / 空串）与格式非法各用一个错误码（#474）。
+ *  field 的取值从 PublishJobRejectedField 总联合里取送货子集（#1061）：
+ *  新增送货字段时联合一扩这里的类型就跟着报错，不用两头同步。 */
+type DeliveryRejectedField = Extract<
+  PublishJobRejectedField,
+  "dropoffAddress" | "pickupReference" | "cargoSize" | "cargoWeightKg"
+>;
+
+function missing(field: DeliveryRejectedField): never {
   throw new PublishJobRejectedError(field, "deliveryFieldMissing");
 }
 
-function invalid(field: "dropoffAddress" | "pickupReference" | "cargoSize" | "cargoWeightKg"): never {
+function invalid(field: DeliveryRejectedField): never {
   throw new PublishJobRejectedError(field, "deliveryFieldInvalid");
 }
 

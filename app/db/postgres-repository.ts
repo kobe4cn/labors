@@ -9,6 +9,11 @@ import { TIERS, validateTierRules } from "../core/tier";
 import { GrabRejectedError } from "../core/marketplace/assignments";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import { isRatingSide } from "../core/rating";
+import {
+  additionalBonusLedgerEntry,
+  type AdditionalBonus,
+  type NewAdditionalBonus,
+} from "../core/additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type {
@@ -108,6 +113,7 @@ type TierRuleRow = typeof schema.tierRules.$inferSelect;
 type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
 type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
+type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -380,6 +386,17 @@ function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
   };
   if (row.jobId !== null) entry.jobId = row.jobId;
   return entry;
+}
+
+function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
+  return {
+    id: row.id,
+    workerId: row.workerId,
+    amount: row.amount,
+    reason: row.reason,
+    operatorId: row.operatorId,
+    at: row.createdAt,
+  };
 }
 
 /**
@@ -1491,6 +1508,33 @@ export class PostgresRepository implements Repository {
       .values(ledgerValues(entry))
       .returning();
     return ledgerEntryFromRow(rows[0]);
+  }
+
+  async recordAdditionalBonus(
+    input: NewAdditionalBonus,
+  ): Promise<{ bonus: AdditionalBonus; entry: LedgerEntry }> {
+    // Bonus 记录与账本条目在同一个数据库事务里落库（安全与部署约定：
+    // 不能审计表落了记录而账本没记，或反过来；#1017）。账本条目由记录
+    // id 派生（additionalBonusLedgerEntry），所以先插记录、拿 id 再记账。
+    return this.db.transaction(async (tx) => {
+      const bonusRows = await tx
+        .insert(schema.additionalBonuses)
+        .values({
+          id: crypto.randomUUID(),
+          workerId: input.workerId,
+          amount: input.amount,
+          reason: input.reason,
+          operatorId: input.operatorId,
+          createdAt: input.at,
+        })
+        .returning();
+      const bonus = additionalBonusFromRow(bonusRows[0]);
+      const entryRows = await tx
+        .insert(schema.ledgerEntries)
+        .values(ledgerValues(additionalBonusLedgerEntry(bonus)))
+        .returning();
+      return { bonus, entry: ledgerEntryFromRow(entryRows[0]) };
+    });
   }
 
   async listLedgerEntries(): Promise<LedgerEntry[]> {

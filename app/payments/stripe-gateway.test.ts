@@ -14,7 +14,7 @@
 //    真实适配器接进内存 marketplace，恶意输入必须在校验阶段拒绝、一次
 //    都不碰网关。同样没配密钥时跳过；校验先行时不会发任何网络请求。
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Stripe from "stripe";
 
 import type { PublishJobInput } from "../core/marketplace";
@@ -52,6 +52,89 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
     await expect(gateway.payout("worker-1", 1_000)).rejects.toThrow(
       /Stripe 适配器不支持 payout/,
     );
+  });
+
+  // findSucceededPaymentIntentByJob 把 jobId 拼进 Search 查询串
+  // （#1033 的兜底查询）：形状先过 isPlausibleId，恶意/异常值直接抛错、
+  // 不发网络请求。jobId 本来自仓库（randomUUID），挡的是数据异常与
+  // 查询注入；去掉这道检查这些值就会进查询语句（红）。
+  it.each([
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+    ...nonStrings,
+  ])("$label：形状非法的 jobId 拒绝且不发 Search 请求", async ({ value }) => {
+    const gateway = createStripeGateway("sk_test_构造不调用 API");
+    await expect(
+      gateway.findSucceededPaymentIntentByJob(value as string),
+    ).rejects.toThrow("findSucceededPaymentIntentByJob: implausible job id");
+  });
+
+  // 合法 jobId 的查询形状与结果筛选（#1033 审查补测）：在 SDK 的
+  // PaymentIntent 资源原型上给 search 打桩，不发网络请求。锁住三件事：
+  // 查询串按 metadata.jobId 精确匹配、只返回 succeeded 的那条、一条
+  // succeeded 都没有时返回 undefined。
+  describe("findSucceededPaymentIntentByJob（离线打桩 Search）", () => {
+    const jobId = "job-1033_ok";
+    function intent(id: string, status: Stripe.PaymentIntent.Status) {
+      return {
+        id,
+        status,
+        amount: 10_530,
+        metadata: { jobId },
+        client_secret: null,
+      } as unknown as Stripe.PaymentIntent;
+    }
+    function stubSearch(data: Stripe.PaymentIntent[]) {
+      const proto = Object.getPrototypeOf(
+        new Stripe("sk_test_构造不调用 API").paymentIntents,
+      ) as Stripe.PaymentIntentResource;
+      return vi
+        .spyOn(proto, "search")
+        .mockResolvedValue({ data } as unknown as Awaited<
+          ReturnType<Stripe.PaymentIntentResource["search"]>
+        >);
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("查询串是 metadata['jobId']:'<jobId>'，结果里只取 succeeded 的那条", async () => {
+      const search = stubSearch([
+        intent("pi_failed", "requires_payment_method"),
+        intent("pi_ok", "succeeded"),
+        intent("pi_processing", "processing"),
+      ]);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const found = await gateway.findSucceededPaymentIntentByJob(jobId);
+
+      expect(search).toHaveBeenCalledTimes(1);
+      expect(search.mock.calls[0][0]).toEqual({
+        query: `metadata['jobId']:'${jobId}'`,
+      });
+      expect(found).toMatchObject({
+        id: "pi_ok",
+        jobId,
+        amount: 10_530,
+        status: "succeeded",
+      });
+    });
+
+    it("没有 succeeded 的意图：返回 undefined", async () => {
+      stubSearch([
+        intent("pi_failed", "requires_payment_method"),
+        intent("pi_canceled", "canceled"),
+      ]);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.findSucceededPaymentIntentByJob(jobId)).toBe(
+        undefined,
+      );
+    });
   });
 });
 

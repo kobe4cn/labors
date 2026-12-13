@@ -2269,6 +2269,151 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toHaveLength(1);
     });
 
+    /**
+     * 契约用例共用的前置（#963）：checkedIn、最后一条 Variation 被拒的
+     * Assignment（免责退出 withdrawAfterRejectedVariation 读到的形状），
+     * 外加 Call-out Fee / Refund 两笔记账。前置条件带 variations 条数
+     * 与 pending 标志，覆盖 PG 的 jsonb 条件。
+     */
+    async function checkedInWithRejectedVariation(
+      repo: Repository,
+    ): Promise<{
+      current: Assignment;
+      entries: NewLedgerEntry[];
+      pre: AssignmentPrecondition;
+    }> {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+      const at = new Date("2026-01-05T10:00:00.000Z");
+      const current: Assignment = {
+        ...claimed,
+        status: "checkedIn",
+        checkedInAt: new Date("2026-01-05T09:00:00.000Z"),
+        beforePhotoRef: "photo-1",
+        variations: [
+          {
+            amount: 2_500,
+            status: "rejected",
+            note: { text: "Stairs involved", lang: "en" },
+            proposedAt: new Date("2026-01-05T09:30:00.000Z"),
+            respondedAt: at,
+          },
+        ],
+      };
+      expect(
+        await repo.transitionAssignment(
+          current,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(current);
+      const entries: NewLedgerEntry[] = [
+        {
+          at,
+          from: `SECURED:${job.id}`,
+          to: `PAYABLE:worker-1`,
+          amount: 4_000,
+          jobId: job.id,
+          memo: "Call-out Fee",
+        },
+        {
+          at,
+          from: `SECURED:${job.id}`,
+          to: `REQUESTER:requester-1`,
+          amount: job.price - 4_000,
+          jobId: job.id,
+          memo: "Refund",
+        },
+      ];
+      return {
+        current,
+        entries,
+        pre: {
+          status: "checkedIn",
+          rejections: 0,
+          variations: 1,
+          variationPending: false,
+          disputed: false,
+        },
+      };
+    }
+
+    it("transitionAssignmentAndJobWithEntries 免责退出形状（jobTo=cancelled）：前置不符或 Job 不是 grabbed 时 Assignment / Job / 账本都不动；成功时 Assignment 变 withdrawn、Job 变 cancelled、两笔账一起落（#963）", async () => {
+      const { current, entries, pre } = await checkedInWithRejectedVariation(
+        repo,
+      );
+      const withdrawn: Assignment = {
+        ...current,
+        status: "withdrawn",
+        variations: [
+          { ...current.variations[0], withdrawnAt: entries[0].at },
+        ],
+      };
+
+      // 前置不符（variationPending 说的还是 pending，实际已 rejected）：
+      // 三处都不动——Assignment 不变、Job 仍 grabbed、一笔账不落
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          { ...pre, variationPending: true },
+          "cancelled",
+          entries,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(current.id)).toEqual(current);
+      expect((await repo.getJob(current.jobId))?.status).toBe("grabbed");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+
+      // 只有 Job 不是 grabbed（Assignment 前置完全吻合）：三处同样不动。
+      // 单独守住 Job 条件——上面那段是 Assignment 条件不符，删掉 Job 的
+      // grabbed 检查也测不出来。
+      const job = (await repo.getJob(current.jobId))!;
+      await repo.updateJob({ ...job, status: "open" });
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          pre,
+          "cancelled",
+          entries,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(current.id)).toEqual(current);
+      expect((await repo.getJob(current.jobId))?.status).toBe("open");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      await repo.updateJob({ ...job, status: "grabbed" });
+
+      // 成功：Assignment 变 withdrawn（最后一条带 withdrawnAt、没有
+      // abandonedAt）、Job 转 cancelled（不回 open）、两笔账按顺序一起落
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          pre,
+          "cancelled",
+          entries,
+        ),
+      ).toEqual(withdrawn);
+      const read = await repo.getAssignment(current.id);
+      expect(read).toEqual(withdrawn);
+      expect((await repo.getJob(current.jobId))?.status).toBe("cancelled");
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+
+      // Job 已不是 grabbed（cancelled 是终态）：再调一次（并发的第二次
+      // 退出）三处都不动、不重复记账
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          pre,
+          "cancelled",
+          entries,
+        ),
+      ).toBeUndefined();
+      expect(await repo.getAssignment(current.id)).toEqual(withdrawn);
+      expect((await repo.getJob(current.jobId))?.status).toBe("cancelled");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
     it("transitionAssignmentAndJobWithEntries 并发两次（Promise.all）只有一次成功：Assignment 只推进一次、Job 只转一次、账本只有一条（#629）", async () => {
       const { claimed, entry } = await grabbedForAbandonment(repo);
       const later = new Date(entry.at.getTime() + 60_000);
@@ -3372,6 +3517,48 @@ export function repositoryContract(
       } satisfies NewLedgerEntry);
 
       expect(await repo.listLedgerEntries()).toEqual([withJob, withoutJob]);
+    });
+
+    // #1017：Additional Bonus 记录与账本条目同一事务写入。fake 不查
+    // 外键、PG 查，所以先建 worker 和 operator 两个用户；失败回滚不在
+    // 契约里测（注入手段两边不同），fake 在 app/core/fakes.test.ts、
+    // PG 在 app/db/postgres-repository.test.ts 各测各的。
+    it("recordAdditionalBonus 分配 id；账本多一条 BONUS → PAYABLE:<workerId>（无 jobId，memo 含记录 id）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234501",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234502",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+
+      const { bonus, entry } = await repo.recordAdditionalBonus({
+        workerId: worker.id,
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      });
+      expect(typeof bonus.id).toBe("string");
+      expect(bonus).toEqual({
+        id: bonus.id,
+        workerId: worker.id,
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      });
+
+      const entries = await repo.listLedgerEntries();
+      expect(entries).toEqual([entry]);
+      expect(entry.from).toBe("BONUS");
+      expect(entry.to).toBe(`PAYABLE:${worker.id}`);
+      expect(entry.amount).toBe(4_500);
+      expect(entry.jobId).toBeUndefined();
+      expect(entry.memo).toContain(bonus.id);
+      expect(entry.at).toEqual(PUBLISHED_AT);
     });
 
     it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {
