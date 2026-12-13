@@ -28,6 +28,7 @@ import { Client, Pool } from "pg";
 import { runMigrations } from "../app/db/migrate";
 import { seed } from "../app/db/seed";
 import { DEFAULT_TIER_RULES } from "../app/core/tier";
+import type { TierRule } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
@@ -276,6 +277,10 @@ async function main(): Promise<number> {
   await admin.connect();
   let databaseUrl: string;
   let createdDb: string | undefined;
+  // 复用库的 tier_rules 起场快照：在后面放宽 newcomer 并发上限之前取，
+  // cleanup 按它恢复（库里可能有非默认的自定义规则）；放宽前就失败时
+  // 一直是 undefined，cleanup 退回 DEFAULT_TIER_RULES。
+  let tierRulesSnapshot: TierRule[] | undefined;
   try {
     await admin.query(`CREATE DATABASE ${dbName}`);
     databaseUrl = withDatabase(adminUrl, dbName);
@@ -328,15 +333,23 @@ async function main(): Promise<number> {
         await drop.end().catch(() => {});
       }
     } else {
-      // 复用库：seed 后放宽过 newcomer 并发上限（#482 决定 A），恢复
-      // 默认规则，不带放宽值留给下一次（临时库走上面的 DROP，不用恢复）。
+      // 复用库：seed 后放宽过 newcomer 并发上限（#482 决定 A），收场恢复
+      // 起场放宽前的快照（tier_rules 在 PRESERVED_TABLES 里，清表不清它，
+      // 库里可能有复用方留下的自定义规则，写回默认会覆盖掉）；没取到
+      // 快照（放宽前就失败）才退回默认（临时库走上面的 DROP，不用恢复）。
       // 主 pool 可能已 end，另开一个短命连接池。
       const restore = new Pool({ connectionString: adminUrl });
       try {
-        await new PostgresRepository(restore).saveTierRules([
-          ...DEFAULT_TIER_RULES,
-        ]);
-        console.log("已恢复 tier_rules 默认并发上限");
+        await new PostgresRepository(restore).saveTierRules(
+          tierRulesSnapshot
+            ? tierRulesSnapshot.map((rule) => ({ ...rule }))
+            : [...DEFAULT_TIER_RULES],
+        );
+        console.log(
+          tierRulesSnapshot
+            ? "已按起场快照恢复 tier_rules"
+            : "未取到快照，已写回默认 tier_rules",
+        );
       } catch (error) {
         console.error(`恢复 tier_rules 失败：${String(error)}`);
       } finally {
@@ -365,11 +378,15 @@ async function main(): Promise<number> {
     await runMigrations(pool);
     const seedRepo = new PostgresRepository(pool);
     await seed(seedRepo);
+    // 放宽前先拍快照（必须在 runMigrations 之后：迁移才建出四档默认行；
+    // seed 不写 tier_rules，前后取都一样），复用库的 cleanup 按它恢复，
+    // 没取到才写回默认。
+    tierRulesSnapshot = await seedRepo.listTierRules();
     // 放宽 newcomer 的并发上限（#482 决定 A，见 #482 的 sandcastle:decided
     // 评论）：main-flow 里 worker-1 同时进行中的单最多 5 张，默认上限 3
     // 会在中途抛 concurrencyLimit。只放宽 e2e 编排这一份库；复用库
     //（tier_rules 在 PRESERVED_TABLES 里，清表不清它）在 cleanup 恢复
-    // 默认，临时库会被 DROP 不用恢复。
+    // 起场快照（没取到才写默认），临时库会被 DROP 不用恢复。
     await seedRepo.saveTierRules(
       DEFAULT_TIER_RULES.map((rule) =>
         rule.tier === "newcomer"

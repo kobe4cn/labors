@@ -34,7 +34,7 @@ import {
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { createOrganizations } from "../core/organization";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
-import type { Job, User, UserRole } from "../core/ports";
+import type { Assignment, Job, User, UserRole } from "../core/ports";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import {
   createWarrantyClaims,
@@ -243,6 +243,30 @@ async function acceptedAssignment(marketplace: Marketplace) {
     note: { text: "Fridge moved.", lang: "en" },
   });
   return marketplace.accept("requester-1", assignment.id);
+}
+
+/** 评分造数（#975：saveRating 要求 assignmentId 指向真实 Assignment，
+ * 与 PG 外键一致）：另发一张单并让 worker-2 直接走仓库层 Grab——不经
+ * 命令门面，不需要 worker-2 的资料与可见性，不传 limits 也不限并发。
+ * 单被 claim 后是 grabbed、不出现在可抢列表里。同一用例内多次调用时
+ * timeWindow 必须互不重叠（#479 同 Worker 重叠占单会被 claimJob 拒）。 */
+async function claimedForRating(
+  repo: InMemoryRepository,
+  marketplace: Marketplace,
+  requesterId: string,
+  timeWindow: { start: Date; end: Date },
+): Promise<Assignment> {
+  const job = await marketplace.publishJob({
+    requesterId,
+    ...publishInput(),
+    address: ADDRESS,
+    timeWindow,
+  });
+  const claimed = await repo.claimJob(job.id, "worker-2", NOW);
+  if (claimed === undefined) {
+    throw new Error(`claimJob(${job.id}, worker-2) 意外返回 undefined`);
+  }
+  return claimed;
 }
 
 /** worker-1 的单走真实命令推进到第一次打回（#657 raiseDispute 用 input
@@ -1246,8 +1270,8 @@ describe("命令门面的角色收口", () => {
   });
 
   // #592：Worker 查可见 Job 的 Requester 评分汇总。评分直接落仓库造数
-  //（fake 只按 assignmentId + raterSide 去重，不校验 Assignment 存在），
-  // 命令只做角色、可见性和聚合透传。
+  //（Assignment 用 claimedForRating 真实建出来），命令只做角色、可见性
+  // 和聚合透传。
   it("getJobRequesterRating：可见 Job 返回 Requester 的 { average, count }，键只有这两个；无评分 { average: null, count: 0 }（#592）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
@@ -1259,9 +1283,17 @@ describe("命令门面的角色收口", () => {
     expect(Object.keys(empty ?? {}).sort()).toEqual(["average", "count"]);
     expect(empty).toEqual({ average: null, count: 0 });
 
-    // 两条评分（不同 Assignment）：平均 4.5、count 2。
+    // 两条评分（不同 Assignment，时间窗错开）：平均 4.5、count 2。
+    const first = await claimedForRating(repo, marketplace, "requester-1", {
+      start: new Date("2026-12-09T13:00:00.000Z"),
+      end: new Date("2026-12-09T17:00:00.000Z"),
+    });
+    const second = await claimedForRating(repo, marketplace, "requester-1", {
+      start: new Date("2026-12-09T18:00:00.000Z"),
+      end: new Date("2026-12-09T22:00:00.000Z"),
+    });
     await repo.saveRating({
-      assignmentId: "a-1",
+      assignmentId: first.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",
@@ -1269,7 +1301,7 @@ describe("命令门面的角色收口", () => {
       createdAt: NOW,
     });
     await repo.saveRating({
-      assignmentId: "a-2",
+      assignmentId: second.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",
@@ -1293,8 +1325,13 @@ describe("命令门面的角色收口", () => {
       ...publishInput(),
       address: ADDRESS,
     });
+    // 评分的 Assignment 也从 org-1 名下的单 claim 来，保持语义一致。
+    const assignment = await claimedForRating(repo, marketplace, "org-1", {
+      start: new Date("2026-12-09T13:00:00.000Z"),
+      end: new Date("2026-12-09T17:00:00.000Z"),
+    });
     await repo.saveRating({
-      assignmentId: "a-1",
+      assignmentId: assignment.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "org-1",
@@ -1337,8 +1374,17 @@ describe("命令门面的角色收口", () => {
       const published = await openJob(marketplace, true);
       const job = await repo.updateJob({ ...published, status });
       // 先存一条评分：若可见性漏了状态过滤，会返回聚合而不是 undefined。
+      const assignment = await claimedForRating(
+        repo,
+        marketplace,
+        "requester-1",
+        {
+          start: new Date("2026-12-09T13:00:00.000Z"),
+          end: new Date("2026-12-09T17:00:00.000Z"),
+        },
+      );
       await repo.saveRating({
-        assignmentId: "a-1",
+        assignmentId: assignment.id,
         raterSide: "worker",
         raterId: "worker-2",
         rateeId: "requester-1",
@@ -1367,8 +1413,13 @@ describe("命令门面的角色收口", () => {
       suburb: "Riccarton",
       city: "Christchurch",
     });
+    // 被测单已被 worker-1 Grab：评分的 Assignment 用 worker-2 另种一张。
+    const assignment = await claimedForRating(repo, marketplace, "requester-1", {
+      start: new Date("2026-12-09T13:00:00.000Z"),
+      end: new Date("2026-12-09T17:00:00.000Z"),
+    });
     await repo.saveRating({
-      assignmentId: "a-1",
+      assignmentId: assignment.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",
@@ -1402,9 +1453,18 @@ describe("命令门面的角色收口", () => {
     ]);
     expect(empty[0].requesterRating).toEqual({ average: null, count: 0 });
 
-    // 两条评分（不同 Assignment）：平均 4.5、count 2。
+    // 两条评分（不同 Assignment，时间窗错开）：平均 4.5、count 2。
+    // 为评分另发的单 claim 后是 grabbed，不进下面的可抢列表断言。
+    const first = await claimedForRating(repo, marketplace, "requester-1", {
+      start: new Date("2026-12-09T13:00:00.000Z"),
+      end: new Date("2026-12-09T17:00:00.000Z"),
+    });
+    const second = await claimedForRating(repo, marketplace, "requester-1", {
+      start: new Date("2026-12-09T18:00:00.000Z"),
+      end: new Date("2026-12-09T22:00:00.000Z"),
+    });
     await repo.saveRating({
-      assignmentId: "a-1",
+      assignmentId: first.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",
@@ -1412,7 +1472,7 @@ describe("命令门面的角色收口", () => {
       createdAt: NOW,
     });
     await repo.saveRating({
-      assignmentId: "a-2",
+      assignmentId: second.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",
@@ -1456,8 +1516,13 @@ describe("命令门面的角色收口", () => {
       ...publishInput(),
       address: ADDRESS,
     });
+    // 评分的 Assignment 也从 org-1 名下的单 claim 来，保持语义一致。
+    const assignment = await claimedForRating(repo, marketplace, "org-1", {
+      start: new Date("2026-12-09T13:00:00.000Z"),
+      end: new Date("2026-12-09T17:00:00.000Z"),
+    });
     await repo.saveRating({
-      assignmentId: "a-1",
+      assignmentId: assignment.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "org-1",

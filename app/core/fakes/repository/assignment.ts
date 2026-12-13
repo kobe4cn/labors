@@ -317,6 +317,13 @@ export class InMemoryAssignmentStore extends InMemoryJobStore implements Assignm
   }
 
   async saveRating(rating: NewRating): Promise<Rating> {
+    // assignmentId 必须指向已存在的 Assignment，与 PG 的外键
+    // ratings_assignment_id_assignments_id_fk 行为一致（#975）。
+    if (!this.assignments.some((a) => a.id === rating.assignmentId)) {
+      throw new Error(
+        `saveRating: assignment ${rating.assignmentId} not found`,
+      );
+    }
     // 重复判断与写入都在同步段（同 claimJob 的约定）：同一方并发提交
     // 两次时，第二次才看得到第一次的评分（#480）。
     const duplicate = this.ratings.some(

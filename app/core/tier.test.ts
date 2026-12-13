@@ -40,6 +40,17 @@ describe("tierOf（条件全部满足的最高一档）", () => {
     ).toBe("skilled");
   });
 
+  it("平均分卡在 skilled 门槛：差 0.1 分不升（3.9 分是 newcomer），刚好 4.0 升 skilled", () => {
+    expect(
+      tierOf(stats({ completedJobs: 10, averageRating: 3.9 }), RULES, false)
+        .tier,
+    ).toBe("newcomer");
+    expect(
+      tierOf(stats({ completedJobs: 10, averageRating: 4.0 }), RULES, false)
+        .tier,
+    ).toBe("skilled");
+  });
+
   it("平均分卡线：4.4 分停在 skilled，刚好 4.5 升 senior", () => {
     expect(
       tierOf(stats({ completedJobs: 50, averageRating: 4.4 }), RULES, false)
