@@ -9,10 +9,9 @@
 // worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
 // Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
-// Requester 端的确认验收也走 UI；打回（Requester 详情页的打回按钮）
-// 自 #1094 起也走 UI（真实用例）。仍在夹具推进的：Payout 的执行由夹具
-// 代做（#376：
-// 生产页面没有执行按钮），打款页统计与历史行抽屉有真实断言。
+// Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
+// 按钮）也走 UI）。Payout 的执行由夹具代做（#376：生产页面没有执行
+// 按钮），打款页统计与历史行抽屉有真实断言。
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -3764,12 +3763,7 @@ test.describe.serial("主链路", () => {
     const assignment = await grabAndCheckIn("worker-1", job.id);
     await submitEvidence("worker-1", assignment.id);
 
-    await page.goto(`/requester/jobs/${job.id}`);
-    await expect(
-      page
-        .getByRole("heading", { level: 1 })
-        .getByText("Evidence submitted", { exact: true }),
-    ).toBeVisible();
+    await expectJobStatus(page, job.id, "Evidence submitted");
 
     await page
       .getByLabel("Reason for the rejection")
