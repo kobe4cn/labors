@@ -8,7 +8,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizePhone } from "../auth/otp";
 import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
 import { InMemoryRepository } from "../core/fakes";
-import { parseDisplayName } from "../core/display-name";
+import {
+  parseDisplayName,
+  type ParsedDisplayName,
+} from "../core/display-name";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import {
   isValidGstNumber,
@@ -213,27 +216,27 @@ describe("parseDisplayName × 恶意输入用例集", () => {
     expect(parseDisplayName(value)).toEqual({ error: "invalid" });
   });
 
-  // 清空语义：空串与不含控制字符的纯空格 → { value: null }。注意共用
-  // 用例集的「只有空白」是 " \t "：TAB 属于 NAME_INVISIBLE，trim 之前
-  // 就拦下（与 Credential 类型名称的 validateName 同一顺序），所以那
-  // 条归上面的 invalidCharacters，不在这里。
-  it.each(emptyAndLong.filter(({ label }) => label === "空串"))(
-    "$label：返回 { value: null }（清空）",
-    ({ value }) => {
-      expect(parseDisplayName(value)).toEqual({ value: null });
-    },
-  );
+  // emptyAndLong 每条按 label 写死预期；新增用例而没在这里写预期时测试
+  // 直接失败，不会被悄悄漏掉。
+  const emptyAndLongExpected: Record<string, ParsedDisplayName> = {
+    // 清空语义：空串 → { value: null }。
+    空串: { value: null },
+    // decided 评论选项 A：共用用例集的「只有空白」是 " \t "，TAB 属于
+    // NAME_INVISIBLE，在 trim 之前就被拦下（与 Credential 类型名称的
+    // validateName 同一顺序），所以是 invalidCharacters 而不是清空。
+    只有空白: { error: "invalidCharacters" },
+    "超长串（10k 字符）": { error: "tooLong" },
+  };
+
+  it.each(emptyAndLong)("$label：按 label 写死的预期", ({ label, value }) => {
+    const expected = emptyAndLongExpected[label];
+    expect(expected).toBeDefined();
+    expect(parseDisplayName(value)).toEqual(expected);
+  });
 
   it("不含控制字符的纯空格：返回 { value: null }（清空）", () => {
     expect(parseDisplayName("   ")).toEqual({ value: null });
   });
-
-  it.each(emptyAndLong.filter(({ label }) => label.includes("超长串")))(
-    "$label：error: tooLong",
-    ({ value }) => {
-      expect(parseDisplayName(value)).toEqual({ error: "tooLong" });
-    },
-  );
 
   // 姓名是纯文本展示（React 转义后的文本，不当链接、路径或跳转地址
   // 用）：斜杠、反斜杠、协议与 @、全角近形字符一律作为文本放行，
