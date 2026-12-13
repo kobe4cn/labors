@@ -7,8 +7,7 @@
 
 import { isPlausibleUserId } from "../ids";
 import { openPhaseAccess, type OpenPhaseAccess } from "../open-phase-access";
-import type { Repository } from "../ports";
-import type { Job } from "../ports";
+import type { Job, Repository } from "../ports";
 import type { RequesterMark, RequesterMarkKind } from "../ports/open-phase";
 import { tierForWorker } from "../tier";
 import type { MarketplaceContext } from "./context";
@@ -118,7 +117,8 @@ export function createRequesterMarkCommands(
       return repo.getRequesterMark(ownerId, workerId);
     },
     async openPhaseAccessFor(job, workerId, mark) {
-      const [phase, now] = [await repo.getJobOpenPhase(job.id), ctx.clock.now()];
+      const phase = await repo.getJobOpenPhase(job.id);
+      const now = ctx.clock.now();
       if (phase === undefined) {
         return { kind: "open" };
       }
