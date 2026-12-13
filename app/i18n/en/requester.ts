@@ -289,7 +289,15 @@ export default {
     "This worker can no longer be marked here. Refresh to see the latest status.",
   // 个人 Requester 的付款页（#1011，#520 拆）：三行金额的标签复用术语键
   // （common.term.*、common.price.total，同详情页的 priceLabels）。
+  // #1012 起 Payment Element 与提示也走字典（提交按钮 / 提交中 / 通用
+  // 错误 / 暂时无法付款）。
   "requester.pay.metaTitle": "Pay for this job · Labors",
   "requester.pay.title": "Pay for this job",
   "requester.pay.description": "Check the amounts below before you pay.",
+  "requester.pay.submit": "Pay now",
+  "requester.pay.submitting": "Processing payment…",
+  "requester.pay.error":
+    "The payment could not be completed. Check your details and try again.",
+  "requester.pay.unavailable":
+    "Online payment is temporarily unavailable. Please try again later.",
 } as const;
