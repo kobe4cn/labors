@@ -1654,6 +1654,15 @@ export function warrantyClaimStoreContract(
         { claimId: other.id, workerId: "worker-x", ...otherEvent },
       ]);
 
+      // 返回的是副本：调用方改返回值（含就地改 Date）不污染存储
+      const returned = await store.recoveryEventsForWorker("worker-1");
+      returned[0].cause = "timedOut";
+      returned[0].at.setTime(0);
+      expect(await store.recoveryEventsForWorker("worker-1")).toEqual([
+        { claimId: first.id, workerId: "worker-1", ...firstEvent },
+        { claimId: second.id, workerId: "worker-1", ...secondEvent },
+      ]);
+
       // 非法形状的 id：不碰存储，直接空数组（写法同 get 的同类用例）
       expect(await store.recoveryEventsForWorker("a\0b")).toEqual([]);
       expect(await store.recoveryEventsForWorker("../x")).toEqual([]);
