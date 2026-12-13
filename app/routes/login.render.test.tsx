@@ -1,17 +1,43 @@
 // /login 渲染测试：选角色状态有小标题（字典 auth.role.title），#74 review 意见。
+// #900 补：短信发送失败提示（action 返回 sms_failed）和发码按钮的加载状态。
+// createRoutesStub 的初始渲染只有 idle 的 navigation，加载状态靠 mock
+// useNavigation 切出 submitting（其余导出原样保留，只覆盖这一个 hook）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { Lang } from "../i18n";
 import Login from "./login";
 
-function renderWithActionData(actionData: unknown) {
+const navigationState = vi.hoisted(() => ({
+  state: "idle" as "idle" | "submitting",
+  formData: undefined as FormData | undefined,
+}));
+
+vi.mock("react-router", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react-router")>();
+  return {
+    ...actual,
+    // 组件只读 state / formData；提交中的 location 等字段用不到，不给。
+    useNavigation: () => ({
+      state: navigationState.state,
+      formData: navigationState.formData,
+    }),
+  };
+});
+
+beforeEach(() => {
+  navigationState.state = "idle";
+  navigationState.formData = undefined;
+});
+
+function renderWithActionData(actionData: unknown, lang: Lang = "en") {
   const Stub = createRoutesStub([{ id: "login", path: "/login", Component: Login }]);
   return renderToStaticMarkup(
     <Stub
       initialEntries={["/login"]}
       hydrationData={{
-        loaderData: { login: { lang: "en" } },
+        loaderData: { login: { lang } },
         actionData: { login: actionData },
       }}
     />,
@@ -58,5 +84,74 @@ describe("/login 渲染", () => {
     expect(html).toContain("Send code");
     expect(html).not.toContain("Choose your role");
     expect(html).not.toContain("Enter the 6-digit code sent to");
+  });
+});
+
+describe("/login 渲染：短信发送失败提示（#900）", () => {
+  it("action 返回 sms_failed：手机号步骤显示发送失败提示（en）", () => {
+    const html = renderWithActionData({
+      step: "phone",
+      redirectTo: "/",
+      error: "sms_failed",
+    });
+
+    expect(html).toContain(
+      "Failed to send the text message. Please try again in a minute.",
+    );
+  });
+
+  it("action 返回 sms_failed：手机号步骤显示中文提示（zh-CN）", () => {
+    const html = renderWithActionData(
+      { step: "phone", redirectTo: "/", error: "sms_failed" },
+      "zh-CN",
+    );
+
+    expect(html).toContain("短信发送失败，请稍后再试。");
+  });
+});
+
+describe("/login 渲染：发码按钮加载状态（#900）", () => {
+  function submitIntent(intent: string) {
+    navigationState.state = "submitting";
+    const formData = new FormData();
+    formData.set("intent", intent);
+    navigationState.formData = formData;
+  }
+
+  it("request 提交期间：按钮禁用、带 spinner，文字换成 Sending（en）", () => {
+    submitIntent("request");
+
+    const html = renderWithActionData(undefined);
+
+    expect(html).toMatch(/<button[^>]* disabled/);
+    expect(html).toContain("animate-spin");
+    expect(html).toContain("Sending…");
+    expect(html).not.toContain("Send code");
+  });
+
+  it("request 提交期间：zh-CN 按钮文字换成「发送中」", () => {
+    submitIntent("request");
+
+    const html = renderWithActionData(undefined, "zh-CN");
+
+    expect(html).toMatch(/<button[^>]* disabled/);
+    expect(html).toContain("发送中…");
+    expect(html).not.toContain("获取验证码");
+  });
+
+  it("提交的是 verify（intent 不是 request）：发码按钮不进加载状态", () => {
+    submitIntent("verify");
+
+    const html = renderWithActionData(undefined);
+
+    expect(html).not.toMatch(/<button[^>]* disabled/);
+    expect(html).toContain("Send code");
+  });
+
+  it("非提交期间：按钮可点击，显示常规文案", () => {
+    const html = renderWithActionData(undefined);
+
+    expect(html).not.toMatch(/<button[^>]* disabled/);
+    expect(html).toContain("Send code");
   });
 });

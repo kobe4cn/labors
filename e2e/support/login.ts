@@ -35,7 +35,7 @@ export async function login(
 
   await page.goto("/login");
   const origin = new URL(page.url()).origin;
-  // 现建原生表单提交：不点 UI（生产构建下发码一步必然 500），只让浏览器
+  // 现建原生表单提交：不点 UI（生产构建下发码一步必然失败，#900 起返回 503），只让浏览器
   // 走真实的 verify action 与同源校验（表单 POST 自带本站 Origin）。
   await page.evaluate(
     ({ phone, code, redirectTo }) => {

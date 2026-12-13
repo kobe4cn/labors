@@ -201,6 +201,40 @@ test.describe.serial("主链路", () => {
     await page.goto("/requester/jobs");
     await expect(page).toHaveURL(/\/login\?redirectTo=%2Frequester%2Fjobs$/);
 
+    // #900：发码 UI 的加载状态与短信失败提示。先拦住发码的 POST 断言加载态，
+    // 放行后走真实 action——生产构建 + 假 AWS 凭据（e2e/run.ts）发码必然
+    // 失败，正好覆盖 503 sms_failed 提示这条路径。号码用不在 seed / 夹具里
+    // 的临时号：失败的挑战也会落库占住 60 秒限频，不能动后面 helper 要用的
+    // REQUESTER_PHONE。
+    await page.getByLabel("Mobile number").fill("021 999 0000");
+    let releaseSend!: () => void;
+    const held = new Promise<void>((resolve) => (releaseSend = resolve));
+    // 客户端提交走 React Router 单次请求，POST 发往 /login.data?redirectTo=…；
+    // 无 JS 时才是 /login?redirectTo=…。两种都匹配，handler 里只拦 POST。
+    const loginPost = /\/login(?:\.data)?(?:\?|$)/;
+    let heldPosts = 0;
+    await page.route(loginPost, async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      heldPosts += 1;
+      await held;
+      await route.continue();
+    });
+    await page.getByRole("button", { name: "Send code" }).click();
+    await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
+    // 断言拦截确实按住了发码 POST：否则上面的加载态断言只是在赌网络延迟。
+    // route handler 由请求暂停事件异步触发，可能晚于加载态断言，用 poll 等它。
+    await expect.poll(() => heldPosts).toBe(1);
+    releaseSend();
+    // AWS 侧失败最坏要等约 10 秒（连接超时 3 秒 × 2 次尝试）：这条断言放宽到
+    // 15 秒（整个测试默认 30 秒上限，断言超时不能吃掉后面登录的时间）。
+    await expect(
+      page.getByText("Failed to send the text message. Please try again in a minute."),
+    ).toBeVisible({ timeout: 15_000 });
+    await page.unroute(loginPost);
+
     await login(page, REQUESTER_PHONE, "/requester/jobs");
 
     await expect(page).toHaveURL(/\/requester\/jobs$/);
