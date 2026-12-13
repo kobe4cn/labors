@@ -307,6 +307,30 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toContain("已被抢走");
   });
 
+  // #1049：Priority Window 内 Tier 不够被拒（waiting 的 Worker 仍看得
+  // 到详情，按钮不撤）。文案在 workerOpenPhase namespace。
+  it("openPhase（en）：显示 Priority Window 文案，按钮仍可点（不是 Already grabbed）", () => {
+    const html = renderDetail(DETAIL, "en", { grabRejected: "openPhase" });
+
+    expect(html).toContain(
+      "This job is open to higher-tier workers first. Try again shortly.",
+    );
+    expect(html).toContain('role="alert"');
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("Already grabbed");
+  });
+
+  it("openPhase（zh-CN）：显示只对高等级 Worker 开放的文案，按钮仍可点", () => {
+    const html = renderDetail(DETAIL, "zh-CN", { grabRejected: "openPhase" });
+
+    expect(html).toContain("这张 Job 目前只对高等级 Worker 开放，请稍后再试。");
+    expect(html).toContain('role="alert"');
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("已被抢走");
+  });
+
   it("credentialMissing（zh-CN）：alert 列出缺少项的名称并带去申请的链接，按钮仍可点（#501）", () => {
     const html = renderDetail(
       {

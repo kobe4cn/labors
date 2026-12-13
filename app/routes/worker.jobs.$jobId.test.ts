@@ -969,6 +969,38 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(await workerRouteState.repo!.listAssignments()).toHaveLength(1);
   });
 
+  // #1049（#743 拆 1/2）：Priority Window 内 Tier 不够（waiting）的
+  // Worker 看得到详情，但 Grab 被命令层拦下（openPhase）。阶段记录直接
+  // 写：夹具时钟 2027-01-10T08:00Z，favoriteUntil 已过、priorityUntil
+  // 在 1 小时后，正处 Priority Window；worker-1 是 newcomer（默认规则
+  // 下 senior / certified 都够不着），openPhaseAccessFor 判 waiting。
+  it("Priority Window 内 Tier 不够被拦（#1049）：页面请求与 .data 请求都返回 409 和 grabRejected: openPhase，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await workerRouteState.repo!.saveJobOpenPhase(job.id, {
+      favoriteUntil: new Date("2027-01-10T07:00:00Z"),
+      priorityUntil: new Date("2027-01-10T09:00:00Z"),
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }),
+      actionDataArgs(job.id, cookie),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("openPhase");
+    }
+    // 拒绝不留副作用：Job 仍 open、没有 Assignment（#1049 的保证）。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  });
+
   // #501（#14 验收标准 3）：缺 Credential 的拒绝要说明缺哪一项。action
   // 返回 409 + grabRejected: credentialMissing + missing（类型 id），页面
   // 用 loader 的 id→name 映射转成名称。seedOpenJob 不收

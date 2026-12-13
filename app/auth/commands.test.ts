@@ -32,6 +32,7 @@ import {
   type Marketplace,
 } from "../core/marketplace";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import { createOrganizations } from "../core/organization";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import type { Assignment, Job, User, UserRole } from "../core/ports";
@@ -3335,7 +3336,7 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     expect((await repo.getJob(job.id))?.status).toBe("open");
   });
 
-  it("Priority Window 内（#742）：非 Favorite、没有 Priority 资格的 Worker 仍看得到、仍能 Grab（waiting 的拒绝留给 #743）（#742 验收补）", async () => {
+  it("Priority Window 内（#742）：非 Favorite、没有 Priority 资格的 Worker 仍看得到，Grab 被拒 openPhase（#1049）（#742 验收补）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-2", "+64210000003");
     await saveWorkerProfileFixture(repo, "worker-2");
@@ -3351,10 +3352,110 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
       marketplace.openPhaseAccessFor(job, "worker-2", undefined),
     ).resolves.toMatchObject({ kind: "waiting" });
 
+    // 列表 / 详情仍可见（waiting 不隐藏，逐级放开 #15 的决定），但 Grab
+    // 被命令层拦下（#1049）：Job 不被写、仍 open、没有新 Assignment。
     await expect(other.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
     await expect(other.getJob(job.id)).resolves.toMatchObject({ id: job.id });
-    const assignment = await other.grab(job.id);
-    expect(assignment.status).toBe("grabbed");
+    const rejection = await other.grab(job.id).then(
+      () => {
+        throw new Error("expected the priority-window grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("openPhase");
+    }
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("Priority Window 内（#1049）：senior Worker 与该 owner 的 Favorite 同一时刻能 Grab；拨过 Priority Window 后原先被拒的 Worker Grab 成功", async () => {
+    const { repo, marketplace, clock } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    await createWorker(repo, "worker-3", "+64210000099");
+    await saveWorkerProfileFixture(repo, "worker-3");
+    // 门槛归零、senior / certified 都要求 Credential（写法照
+    // app/core/marketplace.test.ts #742 的 zeroBars 第一轮）：持有效
+    // Credential 的 worker-1 判到 certified（Priority 资格），没有的
+    // worker-2 / worker-3 最高 skilled，Priority Window 内判 waiting。
+    const zeroBars = (requiresCredential: boolean) =>
+      DEFAULT_TIER_RULES.map((rule) => ({
+        ...rule,
+        minCompletedJobs: 0,
+        minAverageRating: null,
+        requiresCredential:
+          requiresCredential && (rule.tier === "senior" || rule.tier === "certified"),
+      }));
+    await repo.saveTierRules(zeroBars(true));
+    await repo.createWorkerCredential({
+      id: "wc-1049-a",
+      workerId: "worker-1",
+      typeId: "electrician",
+      licenceNumber: "EW-1049-a",
+      photoRef: "photo-1049-a",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    await requester.markWorker("worker-3", "favorite");
+    const senior = commandsAs(marketplace, "worker", "worker-1");
+    const other = commandsAs(marketplace, "worker", "worker-2");
+    const favorite = commandsAs(marketplace, "worker", "worker-3");
+    const job = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+
+    // 同一时刻：senior（有 Priority 资格）与该 owner 的 Favorite 都能
+    // 直接 Grab 成功——各拿一张同配置的单验证，互不挤占。
+    const seniorJob = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(seniorJob.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    const favoriteJob = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(favoriteJob.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    await expect(senior.grab(seniorJob.id)).resolves.toMatchObject({
+      status: "grabbed",
+    });
+    await expect(favorite.grab(favoriteJob.id)).resolves.toMatchObject({
+      status: "grabbed",
+    });
+
+    // waiting 的 worker-2 对第三张单被拒（#1049）：Job 仍 open、无新
+    // Assignment。
+    const rejection = await other.grab(job.id).then(
+      () => {
+        throw new Error("expected the priority-window grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("openPhase");
+    }
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+    ).toEqual([]);
+
+    // 拨过 Priority Window（NOW + 10 分钟 = priorityUntil）：边界算进入
+    // 下一阶段，原先被拒的 worker-2 Grab 成功。
+    clock.advance(10 * 60_000);
+    await expect(other.grab(job.id)).resolves.toMatchObject({
+      status: "grabbed",
+    });
   });
 
   it("Worker 在被 Block 之前已经接下的那一单，自己仍然看得到（#874，#738 的决定）", async () => {

@@ -55,6 +55,10 @@ const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   suspended: "worker.jobDetail.grabRejected.suspended",
   reliabilityLow: "worker.jobDetail.grabRejected.reliabilityLow",
   priceChanged: "worker.jobDetail.grabRejected.priceChanged",
+  // Priority Window 内 Tier 不够（#1049）：waiting 的 Worker 看得到这张
+  // 单，文案放在 workerOpenPhase namespace（#743 的 Worker 侧开放阶段
+  // 文案都进这里，含 #744 要用的 opensInMinutes）。
+  openPhase: "workerOpenPhase.grabRejected",
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {
