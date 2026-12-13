@@ -108,7 +108,9 @@ function signedEvent(event: Record<string, unknown>): {
   body: string;
   signature: string;
 } {
-  const body = JSON.stringify(event);
+  // 带缩进：真实的 Stripe 请求体是缩进格式，先 parse 再重新序列化
+  // 会改变字节、验签失败——用缩进体锁住「必须用原始字节验签」。
+  const body = JSON.stringify(event, null, 2);
   return {
     body,
     signature: Stripe.webhooks.generateTestHeaderString({
@@ -261,6 +263,45 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
     },
   );
+
+  it.each([
+    ["payment_intent.succeeded"],
+    ["payment_intent.payment_failed"],
+  ])(
+    "%s 但 PaymentIntent 不是付款记录上的那个（pi_other）：200，Job 仍 pendingPayment、账本空",
+    async (type) => {
+      const route = await loadRoute();
+      const jobId = await seedAwaitingPaymentJob("pi_860");
+
+      const { body, signature } = signedEvent(
+        intentEvent(type, jobId, "pi_other"),
+      );
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["payment_intent.succeeded"],
+    ["payment_intent.payment_failed"],
+  ])(
+    "%s 推进时仓储出错：action 抛错（框架回 500，Stripe 重投），不吞成 200 或 400",
+    async (type) => {
+      const route = await loadRoute();
+      const jobId = await seedAwaitingPaymentJob();
+      vi.spyOn(state.repo!, "getJobPayment").mockRejectedValue(
+        new Error("数据库连接断开"),
+      );
+
+      const { body, signature } = signedEvent(intentEvent(type, jobId));
+      await expect(callAction(route, body, signature)).rejects.toThrow(
+        "数据库连接断开",
+      );
+    },
+  );
 });
 
 describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
@@ -306,6 +347,39 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
       timestamp: Math.floor(Date.now() / 1000) - 301,
     });
     const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(400);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+
+  it("STRIPE_WEBHOOK_SECRET 是空串：同样 503（不是 400），Job 仍 pendingPayment", async () => {
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "");
+    const route = await loadRoute();
+    const jobId = await seedAwaitingPaymentJob();
+
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(503);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+  });
+
+  it("请求体被篡改（签名对原体有效，发出去的是改过事件类型的体）：400，Job 仍 pendingPayment", async () => {
+    const route = await loadRoute();
+    const jobId = await seedAwaitingPaymentJob();
+
+    const { signature } = signedEvent(
+      intentEvent("payment_intent.payment_failed", jobId),
+    );
+    const tampered = JSON.stringify(
+      intentEvent("payment_intent.succeeded", jobId),
+      null,
+      2,
+    );
+    const response = await callAction(route, tampered, signature);
 
     expect(response.status).toBe(400);
     expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
