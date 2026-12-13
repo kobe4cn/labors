@@ -17,6 +17,12 @@ import type {
 import { checkCapturedAt } from "../photo-capture-time";
 import { validateCompletionPhotos } from "../photo-limits";
 import { rateAssignment as coreRateAssignment, type RateAssignmentInput } from "../rating";
+import {
+  abandonmentSeverity,
+  reliabilityFor,
+  type ReliabilityAssessment,
+  type ReliabilityEvent,
+} from "../reliability";
 import { tierForWorker } from "../tier";
 import {
   hasPendingVariation,
@@ -226,6 +232,18 @@ export interface AssignmentCommands {
    * 通知不在本票范围（接入前生产代码走不到这里）。
    */
   abandon(workerId: string, assignmentId: string): Promise<Assignment>;
+  /**
+   * 读该 Worker 截至当前时刻的 Reliability（#897，GLOSSARY
+   * 「Reliability」）：输入两类——该 Worker 所有 abandonedAt 有值的
+   * Assignment（按对应 Job 的 timeWindow.start 用 abandonmentSeverity
+   * 分档）加 Dispute 败诉事件（lossEventsForWorker，#437）。只读查询、
+   * 不缓存（多实例约束）：每次按 clock.now() 现算，恢复靠 90 天窗口
+   * 与暂停到期在读取时自动生效（#19 的决定：不起定时任务）。不拦
+   * Grab——拦截在 #898，Worker 页面展示在 #635。必须按 abandonedAt
+   * 筛、不能按 status：免责退出（#402）和 Grab 后取消（#19）也是
+   * withdrawn、不写 abandonedAt。
+   */
+  getReliability(workerId: string): Promise<ReliabilityAssessment>;
 }
 
 export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCommands {
@@ -393,6 +411,46 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         throw new Error(`assignment ${assignmentId} is no longer abandonable`);
       }
       return next;
+    },
+
+    async getReliability(workerId) {
+      // 只读查询，每次现算（#897）：不缓存、不写库（多实例约束）。
+      // Abandonment 一侧必须按 abandonedAt 筛（接口注释）：免责退出与
+      // Grab 后取消也是 withdrawn、不写 abandonedAt。
+      const events: ReliabilityEvent[] = [];
+      for (const assignment of await repo.listAssignments()) {
+        if (
+          assignment.workerId !== workerId ||
+          assignment.abandonedAt === undefined
+        ) {
+          continue;
+        }
+        // 分档要按对应 Job 的 timeWindow.start；Job 读不到（防御性，
+        // 正常不会发生）无从分档，跳过该条而不是抛错。
+        const job = await repo.getJob(assignment.jobId);
+        if (job === undefined) {
+          continue;
+        }
+        events.push({
+          kind: "abandonment",
+          severity: abandonmentSeverity(
+            assignment.abandonedAt,
+            job.timeWindow.start,
+          ),
+          at: assignment.abandonedAt,
+          assignmentId: assignment.id,
+        });
+      }
+      // Dispute 败诉一侧（#437）：没注入 Dispute 存储时 context 已兜底
+      // 成空列表，这里不用再判。
+      for (const loss of await ctx.disputes.lossEventsForWorker(workerId)) {
+        events.push({
+          kind: "disputeLoss",
+          at: loss.at,
+          assignmentId: loss.assignmentId,
+        });
+      }
+      return reliabilityFor(events, clock.now());
     },
 
     async proposeVariation(workerId, assignmentId, input) {
