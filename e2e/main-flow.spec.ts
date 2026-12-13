@@ -2443,6 +2443,20 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", "/worker/assignments");
     await expect(deliveryCard).toContainText("已取货");
     await switchLang(page, "en", "/worker/assignments");
+
+    // #1062：Requester 侧（列表 + 详情）送货类 checkedIn 的徽章也是取货
+    // 文案（Requester 侧没有时间线，只有徽章）。列表里限定在该单的表格
+    // 行内断言，避开同页其他单的徽章；详情页复用 expectJobStatus（h1 内
+    // exact 定位）。
+    const requester = requesterPage!;
+    await requester.goto("/requester/jobs");
+    await expect(
+      requester
+        .getByRole("row")
+        .filter({ hasText: "E2E delivery pickup job" })
+        .getByText("Picked up", { exact: true }),
+    ).toBeVisible();
+    await expectJobStatus(requester, deliveryJob.id, "Picked up");
   });
 
   // 400 后重交不带旧定位（#320 验收 2，review 意见 1）：同一个完工表单

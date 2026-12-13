@@ -16,6 +16,7 @@ const ROWS: Array<{
   id: string;
   title: string;
   status: BadgeStatus;
+  isDelivery: boolean;
   timeWindow: string;
   jobPriceCents: number;
   serviceFeeCents: number;
@@ -25,6 +26,7 @@ const ROWS: Array<{
     id: "job-1",
     title: "Garden tidy-up",
     status: "open",
+    isDelivery: false,
     timeWindow: "9 Jan 2027, 9:00 am – 11:00 am",
     jobPriceCents: 12000,
     serviceFeeCents: 900,
@@ -39,6 +41,7 @@ const ORG_ROWS: typeof ROWS = [
     id: "job-2",
     title: "Site cleanup",
     status: "open",
+    isDelivery: false,
     timeWindow: "10 Jan 2027, 9:00 am – 11:00 am",
     jobPriceCents: 45000,
     serviceFeeCents: 3375,
@@ -128,6 +131,31 @@ describe("/requester/jobs 渲染（en）", () => {
     expect(html).toContain("md:hidden");
     // 卡片列表是 ul，包在 md:hidden 的容器里。
     expect(html).toMatch(/<ul[^>]*class="[^"]*md:hidden/);
+  });
+
+  it("送货类 checkedIn 的徽章是「Picked up」，不再是签到文案（#958 拆 3）", () => {
+    const html = renderJobs([
+      { ...ROWS[0]!, status: "checkedIn", isDelivery: true },
+    ]);
+
+    // PC 表格一行 + 手机卡片一张，各一个徽章。
+    const badges = statusBadges(html);
+    expect(badges).toHaveLength(2);
+    for (const badge of badges) {
+      expect(badge).toContain("Picked up");
+      expect(badge).not.toContain("Checked in");
+    }
+  });
+
+  it("非送货类 checkedIn 的徽章仍是签到文案「Checked in」（#958 拆 3）", () => {
+    const html = renderJobs([
+      { ...ROWS[0]!, status: "checkedIn", isDelivery: false },
+    ]);
+
+    for (const badge of statusBadges(html)) {
+      expect(badge).toContain("Checked in");
+      expect(badge).not.toContain("Picked up");
+    }
   });
 
   it("其余状态沿用 common.status 的文字（evidenceSubmitted，#159）", () => {

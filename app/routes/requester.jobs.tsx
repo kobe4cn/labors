@@ -33,6 +33,8 @@ type JobRow = {
   id: string;
   title: string;
   status: BadgeStatus;
+  /** 送货类 Job：checkedIn 的徽章换取货文案（#958 拆 3）。 */
+  isDelivery: boolean;
   timeWindow: string;
   jobPriceCents: number;
   serviceFeeCents: number;
@@ -108,6 +110,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     id: row.id,
     title: row.title,
     status: row.status,
+    isDelivery: row.isDelivery,
     timeWindow: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
@@ -134,11 +137,12 @@ function TitleLink({ row }: { row: JobRow }) {
 
 function StatusBadgeFor({ row, lang }: { row: JobRow; lang: Lang }) {
   // Requester 视角的文案（#159）：open / grabbed / withdrawn 换成
-  // requester.status.*，其余沿用 common.status.*。
+  // requester.status.*，其余沿用 common.status.*；送货类的 checkedIn
+  // 换取货文案（#958 拆 3，与 Worker 详情页一致）。
   return (
     <StatusBadge
       status={row.status}
-      label={t(lang, requesterStatusKey(row.status))}
+      label={t(lang, requesterStatusKey(row.status, row.isDelivery))}
     />
   );
 }
