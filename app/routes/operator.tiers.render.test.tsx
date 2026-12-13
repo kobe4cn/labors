@@ -62,4 +62,16 @@ describe("/operator/tiers 渲染：actionData 防御（#226）", () => {
     expect(html).toMatch(/name="newcomer\.maxConcurrentAssignments"[^>]*value="0"|value="0"[^>]*name="newcomer\.maxConcurrentAssignments"/);
     expect(html).toContain("outside the allowed range");
   });
+
+  // #1159：newcomer 锁定错（门槛字段）走专用文案，与并发上限的
+  // outOfRange（并发上限不是门槛，newcomer 可以设）区分开。
+  it("newcomerLocked 时显示兜底档专用文案", () => {
+    const html = renderTiers({
+      errors: { "newcomer.requiresCredential": "newcomerLocked" },
+      values: { "newcomer.requiresCredential": "on" },
+    });
+
+    expect(html).toContain("Newcomer is the fallback tier");
+    expect(html).not.toContain("outside the allowed range");
+  });
 });

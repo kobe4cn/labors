@@ -2,10 +2,10 @@
 // 「我的工单」：进行中 / 已完成两个分段）：只列本人（workerId === user.id，
 // 不用 canViewAssignment——那会把 Operator 也放进来）的 Assignment，每项
 // 链接到详情页。行由纯函数 app/worker/assignment-list.ts 汇总，字段逐个
-// 下发（id / title / status，有译文时加 translatedTitle，#808）——
-// Assignment 的 evidence（照片 ref、备注、定位）等隐私字段与汇总用的
-// 中间字段 titleLang 都不下发。数据走 Repository 而非查询门面：门面按查看者
-// 裁剪地址，这里只需要标题，且要含全部状态（不只 open）。
+// 下发（id / title / status / isDelivery，有译文时加 translatedTitle，
+// #808）——Assignment 的 evidence（照片 ref、备注、定位）等隐私字段
+// 与汇总用的中间字段 titleLang 都不下发。数据走 Repository 而非查询门面：
+// 门面按查看者裁剪地址，这里只需要标题，且要含全部状态（不只 open）。
 // #334：PageHeader 下另有本人的未结 Recovery 余额提示（loader 只下发
 // recoveryOutstanding 一个数字，见 loader 注释）。
 import { Link, useLoaderData } from "react-router";
@@ -30,14 +30,16 @@ import {
 } from "../worker/assignment-list";
 
 /**
- * loader 下发给组件的行：id / title / status，有译文时再加 translatedTitle
- *（#808）——汇总行上的 titleLang（原文语言）翻完标题就没用了，组件
- * 用不到，不下发。
+ * loader 下发给组件的行：id / title / status / isDelivery，有译文时再加
+ * translatedTitle（#808）——汇总行上的 titleLang（原文语言）翻完标题
+ * 就没用了，组件用不到，不下发。
  */
 type AssignmentListRow = {
   id: string;
   title: string;
   status: AssignmentStatus;
+  /** 送货类（#1063）：徽章在 checkedIn 时换取货文案，纯展示用。 */
+  isDelivery: boolean;
   /**
    * 标题按阅读者语言的译文（#808）：同语言、没配翻译服务、翻译失败都
    * 返回 undefined，此时不写这个键，卡片照常显示原标题。
@@ -73,6 +75,7 @@ export async function loader({ request }: Route.LoaderArgs) {
         id: row.id,
         title: row.title,
         status: row.status,
+        isDelivery: row.isDelivery,
       };
       const translated = await translateContent(
         { text: row.title, lang: row.titleLang },
@@ -141,7 +144,13 @@ function Section({
                     <span className="shrink-0">
                       <StatusBadge
                         status={row.status}
-                        label={t(lang, `common.status.${row.status}`)}
+                        // 送货类的 Check-in 是取货（#1060）：徽章与详情页
+                        // 一致，只有 checkedIn 这一档换取货文案，其余照旧。
+                        label={
+                          row.isDelivery && row.status === "checkedIn"
+                            ? t(lang, "common.status.pickedUp")
+                            : t(lang, `common.status.${row.status}`)
+                        }
                       />
                     </span>
                   </div>

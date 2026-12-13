@@ -29,6 +29,8 @@ import {
   isGrabRejectedError,
   type GrabRejectedCode,
 } from "../core/marketplace";
+import { parseExpectedPriceCents } from "../core/expected-price";
+import { readFormData } from "../form.server";
 import {
   getServerDisputes,
   getServerMarketplace,
@@ -187,8 +189,22 @@ export async function action({ request, params }: Route.ActionArgs) {
   if ((await commands.getJob(params.jobId)) === undefined) {
     throw data(null, { status: 404 });
   }
+  // 期望价格（#855，#751 之三）：表单带页面展示价格的整数分。缺失或
+  // 非法 400（不回显输入、不写库），解析成 number 型 Cents 再传——Core
+  // 用严格的 !== 比价（#961），传字符串会永远 priceChanged。
+  // 读表单走共用的 readFormData（#326）：畸形 multipart / JSON 等收口成
+  // 400；没有 content-type 的空 POST 直接 formData() 会抛 TypeError，当
+  // 空表单处理（同 requester.jobs.$jobId），落到下面缺字段的 400。
+  const form =
+    request.headers.get("content-type") === null
+      ? new FormData()
+      : await readFormData(request);
+  const expectedPrice = parseExpectedPriceCents(form.get("expectedPrice"));
+  if (expectedPrice === null) {
+    return data({ invalidExpectedPrice: true }, { status: 400 });
+  }
   try {
-    const assignment = await commands.grab(params.jobId);
+    const assignment = await commands.grab(params.jobId, { expectedPrice });
     return redirect(`/worker/assignments/${assignment.id}`);
   } catch (error) {
     // Grab 限制的拒绝（#483）必须最先判断：抛 GrabRejectedError 时 Job
@@ -414,6 +430,7 @@ export default function WorkerJobDetailPage() {
           lang={lang}
           myAssignmentId={myAssignmentId}
           taken={taken}
+          priceCents={priceCents}
           grabRejected={grabRejected}
           missingCredentials={missingCredentials}
         />
@@ -432,12 +449,16 @@ function BottomAction({
   lang,
   myAssignmentId,
   taken,
+  priceCents,
   grabRejected,
   missingCredentials,
 }: {
   lang: Lang;
   myAssignmentId: string | null;
   taken: boolean;
+  /** 页面展示的 Job 价格（loader 下发）：hidden input 回传给 action 比价
+   * （#855），String(priceCents) 生成的一定是合法整数分形态。 */
+  priceCents: number;
   grabRejected: GrabRejectedCode | undefined;
   missingCredentials: { id: string; name: string }[] | undefined;
 }) {
@@ -496,6 +517,9 @@ function BottomAction({
         </Alert>
       )}
       <Form method="post">
+        {/* 期望价格（#855）：Worker 看到的价格随表单回传，action 与 Job
+            当前价格比价（Core 抛 priceChanged → 409 分支）。 */}
+        <input type="hidden" name="expectedPrice" value={String(priceCents)} />
         <Button type="submit" variant="accent" size="lg" className="w-full">
           {t(lang, "worker.jobDetail.grab")}
         </Button>

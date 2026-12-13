@@ -7920,10 +7920,10 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 
-  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记，错误只记一条日志且不带错误文本", async () => {
+  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记、推进时间已保存，错误只记一条日志且不带错误文本", async () => {
     // 从 Grab 起就用会失败的 Notifier：前面几步的通知也失败，所以
     // spy 装在提交凭证之后，只数自动 Acceptance 这一条日志
-    const { marketplace, clock, assignment } = await submittedAssignment({
+    const { marketplace, clock, repo, assignment } = await submittedAssignment({
       notifier: new PublishFailsNotifier(),
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -7937,6 +7937,9 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(
       (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
     ).toHaveLength(1);
+    // 通知失败不能拖垮收尾：同一轮推进的 saveSystemState 也执行了，
+    // 推进时间保存为本轮的 now（下次不再重复执行规则）
+    expect((await repo.getSystemState())?.lastAdvancedAt).toEqual(clock.now());
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
     expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(
@@ -9740,7 +9743,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     expect(notifier.items).toEqual([]);
   });
 
-  it("intent 不一致、或付款记录没有 intent：confirm / fail 都只记一行只含 jobId 的日志，状态、账本、通知都不变", async () => {
+  it("intent 不一致、或付款记录没有 intent：confirm / fail 都发一行 payment-intent-mismatch 运营告警（#1034），状态、账本、通知都不变", async () => {
     const { marketplace, repo, notifier } = await setup();
     const mismatch = await repo.saveJobAwaitingPayment(
       awaitingPaymentJob("r1"),
@@ -9760,12 +9763,18 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       expect((await marketplace.getJob(mismatch.id))?.status).toBe(
         "pendingPayment",
       );
+      // #1034：整行精确相等，callback 区分 succeeded（要人工对账退款）
+      // 与 failed（钱没扣）
       expect(error.mock.calls).toEqual([
-        [`confirmJobPayment intent mismatch ${mismatch.id}`],
-        [`failJobPayment intent mismatch ${mismatch.id}`],
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${mismatch.id} intentId=pi_859_other callback=succeeded`,
+        ],
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${mismatch.id} intentId=pi_859_other callback=failed`,
+        ],
       ]);
 
-      // 付款记录没有 intent（setJobPaymentIntent 还没写）：同样忽略
+      // 付款记录没有 intent（setJobPaymentIntent 还没写）：同样发告警
       const noIntent = await repo.saveJobAwaitingPayment(
         awaitingPaymentJob("r2"),
         { price: 10_000, fee: 500 },
@@ -9774,10 +9783,57 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       expect((await marketplace.getJob(noIntent.id))?.status).toBe(
         "pendingPayment",
       );
-      expect(error).toHaveBeenCalledTimes(3);
+      await marketplace.failJobPayment(noIntent.id, "pi_859_any");
+      expect((await marketplace.getJob(noIntent.id))?.status).toBe(
+        "pendingPayment",
+      );
       expect(error.mock.calls[2]).toEqual([
-        `confirmJobPayment intent mismatch ${noIntent.id}`,
+        `[ops-alert] payment-intent-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=succeeded`,
       ]);
+      expect(error.mock.calls[3]).toEqual([
+        `[ops-alert] payment-intent-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=failed`,
+      ]);
+
+      // 告警行只有 jobId、intentId、callback 三个字段（AC3）：requesterId
+      // 不出现；去掉 jobId / intentId 两个值后的骨架没有任何数字，金额
+      //（纯数字串）混不进去。
+      for (const [line] of error.mock.calls) {
+        expect(line).not.toContain("\n");
+        expect(line).not.toContain("r1");
+        expect(line).not.toContain("r2");
+        expect(
+          line.replaceAll(/jobId=[^ ]+/g, "").replaceAll(/intentId=[^ ]+/g, ""),
+        ).not.toMatch(/\d/);
+      }
+    } finally {
+      error.mockRestore();
+    }
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("没有付款记录：confirm / fail 带 intent 同样只发运营告警，不推进、不抛错（#1034）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    // saveJob 不写付款记录：模拟发布时写付款记录失败留下的异常数据
+    //（Job 卡在 pendingPayment、记录丢了）
+    const job = await repo.saveJob({
+      ...awaitingPaymentJob("r3"),
+      status: "pendingPayment",
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.confirmJobPayment(job.id, "pi_1034_orphan");
+      await marketplace.failJobPayment(job.id, "pi_1034_orphan");
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${job.id} intentId=pi_1034_orphan callback=succeeded`,
+        ],
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${job.id} intentId=pi_1034_orphan callback=failed`,
+        ],
+      ]);
+      expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
     } finally {
       error.mockRestore();
     }

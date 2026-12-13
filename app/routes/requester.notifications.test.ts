@@ -33,6 +33,7 @@ import {
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  snapshotOfPreset,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
@@ -650,6 +651,54 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
       ]);
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it("标题之外的地址字段不进通知文案（#27 / #1056）", async () => {
+    const { textsOf } = await setup();
+    // 一张同时带 address 与 dropoff 的 Job（dropoff 取值照 #689 的用例，
+    // 覆盖 street / suburb / postcode / pickupReference），对它把 6 种带
+    // jobId 的事件各发一条；第二次 textsOf 传空数组，只换语言不另发。
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        delivery: {
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "1011",
+          },
+          pickupReference: "PM-48213",
+          cargoSize: "12 lengths of 4.8 m timber",
+          cargoWeightKg: 180,
+        },
+      },
+    );
+    const events: NotificationEvent[] = [
+      { kind: "jobGrabbed", jobId: job.id },
+      { kind: "newJobAvailable", jobId: job.id },
+      { kind: "evidenceSubmitted", jobId: job.id, assignmentId: "asg-1" },
+      { kind: "jobAccepted", jobId: job.id, assignmentId: "asg-1", auto: false },
+      { kind: "jobPaymentFailed", jobId: job.id },
+      { kind: "jobPaymentSucceeded", jobId: job.id },
+    ];
+    const textsPerLang = [await textsOf(events), await textsOf([], "zh-CN")];
+    for (const texts of textsPerLang) {
+      // 空列表会让不含断言白白通过，先钉住就是 6 条。
+      expect(texts).toHaveLength(6);
+      for (const text of texts) {
+        expect(text).toContain("Garden tidy-up");
+        // address 与 dropoff 的特征值都不出现（Auckland 不当特征串，
+        // 容易在别处误命中）；Job 上没有电话，电话只在 users 表。
+        expect(text).not.toContain("+64");
+        expect(text).not.toContain("Main Street");
+        expect(text).not.toContain("Mt Wellington");
+        expect(text).not.toContain("1060");
+        expect(text).not.toContain("Ponsonby");
+        expect(text).not.toContain("PM-48213");
+      }
     }
   });
 });

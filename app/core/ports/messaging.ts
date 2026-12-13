@@ -18,6 +18,48 @@ export type NotificationEvent =
   | { kind: "jobPaymentFailed"; jobId: string }
   | { kind: "jobPaymentSucceeded"; jobId: string };
 
+/**
+ * 按 kind 白名单只留该 kind 声明的字段（#1053）：publish 的入参类型
+ * 虽是 NotificationEvent，但调用方可能塞进多余字段（电话、地址一类，
+ * #27 的红线）。写入侧（Fake 与 PostgreSQL 的 publish）先过本函数，
+ * 和读回时的校验（PostgresNotifier 的 eventFromRow）对称：多余字段
+ * 不落库。NotificationEvent 新增 kind 时这里的穷举 switch 会编译报错。
+ */
+export function pickNotificationEvent(
+  event: NotificationEvent,
+): NotificationEvent {
+  switch (event.kind) {
+    case "jobGrabbed":
+      return { kind: event.kind, jobId: event.jobId };
+    case "newJobAvailable":
+      return { kind: event.kind, jobId: event.jobId };
+    case "evidenceSubmitted":
+      return {
+        kind: event.kind,
+        jobId: event.jobId,
+        assignmentId: event.assignmentId,
+      };
+    case "jobAccepted":
+      return {
+        kind: event.kind,
+        jobId: event.jobId,
+        assignmentId: event.assignmentId,
+        auto: event.auto,
+      };
+    case "chatMessage":
+      return { kind: event.kind, assignmentId: event.assignmentId };
+    case "jobPaymentFailed":
+      return { kind: event.kind, jobId: event.jobId };
+    case "jobPaymentSucceeded":
+      return { kind: event.kind, jobId: event.jobId };
+    default: {
+      // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。
+      const exhaustive: never = event;
+      return exhaustive;
+    }
+  }
+}
+
 /** 通知箱里的一条通知（#536）。 */
 export interface Notification {
   id: string;

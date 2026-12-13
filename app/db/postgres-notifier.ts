@@ -8,7 +8,10 @@ import type {
   NotificationPage,
   Notifier,
 } from "../core/ports";
-import { assertNotificationPageLimit } from "../core/ports";
+import {
+  assertNotificationPageLimit,
+  pickNotificationEvent,
+} from "../core/ports";
 import * as schema from "./schema";
 
 /**
@@ -123,7 +126,9 @@ export class PostgresNotifier implements Notifier {
   }
 
   async publish(userId: string, event: NotificationEvent): Promise<void> {
-    const { kind, ...params } = event;
+    // 写入前按 kind 白名单挑字段（#1053）：多余字段不落库，和读回时的
+    // eventFromRow 校验对称。
+    const { kind, ...params } = pickNotificationEvent(event);
     await this.db.insert(schema.notifications).values({
       id: crypto.randomUUID(),
       userId,
