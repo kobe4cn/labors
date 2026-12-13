@@ -1,4 +1,4 @@
-// Stripe 适配器的契约测试（#515）。分两组：
+// Stripe 适配器的契约测试（#515）。分三组：
 //
 // 1. 不需要密钥的用例（不支持的方法抛错）——CI 里照常跑。
 // 2. sandbox 契约（paymentGatewayContract + Stripe 特有断言）——vitest
@@ -10,11 +10,31 @@
 //    没配密钥时整组跳过而不是失败（#23 验收 1）：CI 不配 Stripe 密钥。
 //    契约的 jobId / idempotencyKey 每次运行随机生成，不会撞上 Stripe
 //    24 小时的幂等键缓存。
+// 3. publishJob 的输入校验先于 createPaymentIntent（#525，#23 验收 11）：
+//    真实适配器接进内存 marketplace，恶意输入必须在校验阶段拒绝、一次
+//    都不碰网关。同样没配密钥时跳过；校验先行时不会发任何网络请求。
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import Stripe from "stripe";
 
+import type { PublishJobInput } from "../core/marketplace";
+import { createMarketplace } from "../core/marketplace";
 import { paymentGatewayContract } from "../core/payment-gateway-contract";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakeSmsSender,
+  InMemoryPhotoStore,
+  InMemoryRepository,
+} from "../core/fakes";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import { createStripeGateway } from "./stripe-gateway.server";
 
 const secretKey = process.env.STRIPE_SECRET_KEY;
@@ -119,3 +139,147 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
     expect(charge.amount_refunded).toBe(2_000);
   });
 });
+
+// publishJob 的全部输入校验都在创建 PaymentIntent 之前（#525，#23 验收
+// 11）：真实 Stripe 适配器接进 InMemoryRepository 组装的 marketplace，
+// createPaymentIntent 外面包一层计数 spy——被调到就直接抛错，既计了数，
+// 又保证校验失守时也不会真的往 Stripe 发请求（sk_test_ 也是真账号）。
+// 载体字段沿用核心用例（#525 决定 1）：categoryId 与 address.postcode。
+describe.skipIf(!secretKey?.startsWith("sk_test_"))(
+  "publishJob 的输入校验先于 Stripe createPaymentIntent（#525）",
+  () => {
+    const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+    async function assemble() {
+      const repo = new InMemoryRepository();
+      const gateway = createStripeGateway(secretKey!);
+      const createPaymentIntent = vi
+        .spyOn(gateway, "createPaymentIntent")
+        .mockImplementation(() => {
+          throw new Error(
+            "createPaymentIntent 不该被调用：输入校验必须先拒绝（#525）",
+          );
+        });
+      const marketplace = createMarketplace({
+        clock: new FakeClock(NOW),
+        repo,
+        payments: gateway,
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      });
+      return { repo, createPaymentIntent, marketplace };
+    }
+
+    function baseInput(): PublishJobInput {
+      return {
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        // 预置 Category（InMemoryRepository 构造时自带）
+        categoryId: "plumbing",
+        timeWindow: {
+          start: new Date("2026-12-09T08:00:00.000Z"),
+          end: new Date("2026-12-09T12:00:00.000Z"),
+        },
+      };
+    }
+
+    /**
+     * 喂未校验的 categoryId（写法同 app/core/marketplace.test.ts）：经
+     * { categoryId?: unknown } 超类型视图原样写入，值在类型上不再受限。
+     */
+    function withUntrustedCategoryId(
+      input: PublishJobInput,
+      categoryId: unknown,
+    ): PublishJobInput {
+      (input as { categoryId?: unknown }).categoryId = categoryId;
+      return input;
+    }
+
+    async function expectRejectedBeforeIntent(input: PublishJobInput) {
+      const { repo, createPaymentIntent, marketplace } = await assemble();
+      await expect(marketplace.publishJob(input)).rejects.toThrow();
+      expect(createPaymentIntent).not.toHaveBeenCalled();
+      expect(await repo.listJobs()).toEqual([]);
+    }
+
+    describe("categoryId × 恶意输入用例集", () => {
+      // nonStrings 里的 undefined 表示「没传 categoryId」（#316 的
+      // categoryRequired），不在格式非法的 it.each 里。
+      const nonStringCases = nonStrings.filter(
+        (testCase) => testCase.value !== undefined,
+      );
+
+      it.each(controlChars)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(
+          withUntrustedCategoryId(baseInput(), value),
+        ),
+      );
+
+      it.each(slashBackslash)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(
+          withUntrustedCategoryId(baseInput(), value),
+        ),
+      );
+
+      it.each(protocolAndAt)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(
+          withUntrustedCategoryId(baseInput(), value),
+        ),
+      );
+
+      it.each(nonAsciiLookalikes)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(
+          withUntrustedCategoryId(baseInput(), value),
+        ),
+      );
+
+      it.each(emptyAndLong)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(
+          withUntrustedCategoryId(baseInput(), value),
+        ),
+      );
+
+      it.each(nonStringCases)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(
+          withUntrustedCategoryId(baseInput(), value),
+        ),
+      );
+    });
+
+    describe("address.postcode × 恶意输入用例集", () => {
+      function withPostcode(postcode: unknown): PublishJobInput {
+        return {
+          ...baseInput(),
+          address: { street: "1 Main St", suburb: "Ōtāhuhu", city: "Auckland", postcode },
+        };
+      }
+
+      it.each(controlChars)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(withPostcode(value)),
+      );
+
+      it.each(slashBackslash)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(withPostcode(value)),
+      );
+
+      it.each(protocolAndAt)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(withPostcode(value)),
+      );
+
+      it.each(nonAsciiLookalikes)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(withPostcode(value)),
+      );
+
+      it.each(emptyAndLong)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(withPostcode(value)),
+      );
+
+      it.each(nonStrings)("$label：拒绝且不建 PaymentIntent", ({ value }) =>
+        expectRejectedBeforeIntent(withPostcode(value)),
+      );
+    });
+  },
+);
