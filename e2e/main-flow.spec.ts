@@ -21,6 +21,7 @@ import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
 import { login } from "./support/login";
 import {
+  abandon,
   approveVariationE2e,
   checkIn,
   grab,
@@ -4008,6 +4009,42 @@ test.describe.serial("主链路", () => {
     await page.goto("/operator/jobs?status=bogus");
     await expect(openRow).toBeVisible();
     await expect(goingRow).toBeVisible();
+  });
+
+  // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
+  // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
+  // 都在此前完成），新发的单也不进前面用例的列表与统计断言。worker-2
+  // 此前没有放弃记录（worker-1 只在 #631 放弃过一次），连造三次「抢了
+  // 就放弃」（时间窗在明天，light 档）即触发 7 天内 3 次的暂停；再发第
+  // 4 张，点 Grab 被 409 + suspended 拦下，原位显示 role=alert 的原因提
+  // 示，Job 仍 open、按钮保持可点（写法同 #483 的 timeWindowOverlap）。
+  test("worker-2 Reliability 暂停：三次放弃后抢单被拒，alert 显示原因（#898）", async () => {
+    for (let i = 1; i <= 3; i++) {
+      const job = await publishE2eJob("requester-1", `E2E abandon job ${i}`);
+      const assignment = await grab("worker-2", job.id);
+      await abandon("worker-2", assignment.id);
+    }
+
+    const blocked = await publishE2eJob("requester-1", "E2E blocked grab job");
+    const page = worker2Page!;
+    await page.goto(`/worker/jobs/${blocked.id}`);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeVisible();
+    await grabButton.click();
+
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText(
+      "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+    );
+    await expect(grabButton).toBeEnabled();
+    await expect(
+      page.getByRole("button", { name: "Already grabbed" }),
+    ).toHaveCount(0);
+    // 拦下不等于被抢走：刷新后这张单仍可抢（不是 taken）。
+    await page.reload();
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeVisible();
   });
 
   test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
