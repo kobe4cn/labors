@@ -69,7 +69,7 @@ describe("i18n 字典", () => {
       "This job is open to higher-tier workers first. Try again shortly.",
     );
     expect(t("zh-CN", "workerOpenPhase.grabRejected")).toBe(
-      "这张 Job 目前只对高等级 Worker 开放，请稍后再试。",
+      "这张工单目前只对更高 Tier 的工人开放，请稍后再试。",
     );
     // opensInMinutes 本票不使用（#744 的列表 / 详情展示用）：占位符
     // 丢了 split 拼接就会缺数，两语都断言带 {minutes}。

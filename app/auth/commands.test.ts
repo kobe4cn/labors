@@ -3370,7 +3370,7 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     expect(await repo.listAssignments()).toEqual([]);
   });
 
-  it("Priority Window 内（#1049）：senior Worker 与该 owner 的 Favorite 同一时刻能 Grab；拨过 Priority Window 后原先被拒的 Worker Grab 成功", async () => {
+  it("Priority Window 内（#1049）：certified Worker 与该 owner 的 Favorite 同一时刻能 Grab；拨过 Priority Window 后原先被拒的 Worker Grab 成功", async () => {
     const { repo, marketplace, clock } = setup();
     await createWorker(repo, "worker-1", "+64210000002");
     await saveWorkerProfileFixture(repo, "worker-1");

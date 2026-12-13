@@ -876,7 +876,7 @@ export function commandsFor(
       const mark = await markOf(job.requesterId);
       // 先 Block 再阶段（#742）：hidden（Favorite 专属期内的非
       // Favorite）与 Block 同样按不存在滤掉；waiting（Priority
-      // Window）本票仍可见，Grab 的拒绝在 #743。
+      // Window）仍可见，Grab 在下面的 grab 命令里拒绝（#1049）。
       if (
         mark !== "block" &&
         (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind !==

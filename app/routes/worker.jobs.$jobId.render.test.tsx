@@ -321,10 +321,12 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toContain("Already grabbed");
   });
 
-  it("openPhase（zh-CN）：显示只对高等级 Worker 开放的文案，按钮仍可点", () => {
+  it("openPhase（zh-CN）：显示只对更高 Tier 工人开放的文案，按钮仍可点", () => {
     const html = renderDetail(DETAIL, "zh-CN", { grabRejected: "openPhase" });
 
-    expect(html).toContain("这张 Job 目前只对高等级 Worker 开放，请稍后再试。");
+    expect(html).toContain(
+      "这张工单目前只对更高 Tier 的工人开放，请稍后再试。",
+    );
     expect(html).toContain('role="alert"');
     expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
     expect(html).not.toMatch(/<button[^>]*disabled/);
