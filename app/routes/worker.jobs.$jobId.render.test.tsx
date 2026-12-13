@@ -338,6 +338,49 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toContain("已被抢走");
   });
 
+  // #855：价格变了再提交旧价格 → 409 priceChanged，shouldRevalidate
+  // 重跑 loader，页面显示「价格已变更」提示与新价格（SSR 渲染不跑
+  // loader，「新价格」通过把 DETAIL 的 priceCents 设成 15000 体现）。
+  it("priceChanged（en）：alert 提示价格已变更，价格显示为新价格，按钮仍可点（#855）", () => {
+    const html = renderDetail({ ...DETAIL, priceCents: 15000 }, "en", {
+      grabRejected: "priceChanged",
+    });
+
+    expect(html).toContain(
+      "The price has changed. Please review the new price before grabbing.",
+    );
+    expect(html).toContain('role="alert"');
+    // 到手金额已是重读后的新价格，不再是打开页面时的 $120.00。
+    expect(html).toContain("NZ$150.00");
+    expect(html).not.toContain("NZ$120.00");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("priceChanged（zh-CN）：显示「价格已变更，请确认新价格后再抢。」，价格显示新价格（#855）", () => {
+    const html = renderDetail({ ...DETAIL, priceCents: 15000 }, "zh-CN", {
+      grabRejected: "priceChanged",
+    });
+
+    expect(html).toContain("价格已变更，请确认新价格后再抢。");
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("NZ$150.00");
+    expect(html).not.toContain("NZ$120.00");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("已被抢走");
+  });
+
+  // #855：抢单表单带上页面展示的价格（hidden input），action 据此比价。
+  it("抢单 form 里有 name=expectedPrice 的 hidden input，值等于页面展示价格（#855）", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).toContain(
+      '<input type="hidden" name="expectedPrice" value="12000"/>',
+    );
+  });
+
   // #898：Reliability 暂停 / 低分的拒绝。文案不带分数与暂停到期日
   //（t 不支持插值，错误也不携带 suspendedUntil）。
   it("suspended（en）：显示暂停文案，按钮仍可点（不是 Already grabbed）", () => {
