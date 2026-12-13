@@ -1,7 +1,8 @@
 // Stripe 适配器（ADR 0010：separate charges and transfers，平台是收款方，
-// 不用 on_behalf_of，也不用 transfer_data；#515）。只实现收款三方法，
-// 不接进 app/core/marketplace.server.ts——生产环境收款入口仍不可用，
-// 接线由 #23 的第 6 张子票做。
+// 不用 on_behalf_of，也不用 transfer_data；#515）。只实现收款三方法。
+// #1010 起由 app/core/marketplace.server.ts 接线：生产配了
+// STRIPE_SECRET_KEY 时用本适配器，收款开关另要求 STRIPE_PUBLISHABLE_KEY
+// 也配了；开发仍用 Fake。
 //
 // charge（改价、加价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，
 // 调用直接抛错，不做任何替代实现。

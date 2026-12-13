@@ -25,6 +25,9 @@ const state = vi.hoisted(() => ({
   // 网关提到共享 state：断言「生产配置下不扣款」要读 charges（打回 3）。
   gateway: undefined as FakePaymentGateway | undefined,
   production: false,
+  // #1010：收款开关（isPaymentCollectionAvailable 的替身值）。生产语义由
+  // 用例自己组合——「生产 + 没配 Stripe 密钥」要把两个都置上。
+  collectionAvailable: true,
   // Core 拒绝发布的注入口（#598 送货字段映射测试）：表单层比 Core 严，
   // 真实路径造不出「表单放过、Core 拒」的送货输入，置值后 publishJob
   // 直接抛这个错误。
@@ -51,14 +54,19 @@ vi.mock("../core/marketplace.server", async () => {
   } = await import("../core/fakes");
   return {
     getServerMarketplace: () => {
-      const marketplace = withInstantPayment(createMarketplace({
+      const assembled = createMarketplace({
         clock: (state.clock ??= new FakeClock(new Date("2027-01-10T08:00:00.000Z"))),
         repo: (state.repo ??= new InMemoryRepository()),
         payments: (state.gateway ??= new FakePaymentGateway()),
         notifier: new FakeNotifier(),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
-      }));
+      });
+      // #1010：生产分支不包 withInstantPayment（真实网关由 webhook 推进），
+      // 模拟「生产 + 配了密钥」的用例里 Job 才会停在 pendingPayment。
+      const marketplace = state.production
+        ? assembled
+        : withInstantPayment(assembled);
       if (state.rejectPublish !== undefined) {
         marketplace.publishJob = async () => {
           throw state.rejectPublish;
@@ -66,8 +74,9 @@ vi.mock("../core/marketplace.server", async () => {
       }
       return marketplace;
     },
-    // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
-    isPaymentGatewayAvailable: () => !state.production,
+    // 真实实现按「非生产，或两个 Stripe 密钥都配了」判断（#1010）；测试里
+    // 由 state 驱动，生产语义由用例自己组合。
+    isPaymentCollectionAvailable: () => state.collectionAvailable,
   };
 });
 
@@ -131,6 +140,7 @@ beforeEach(() => {
   state.clock = new FakeClock(new Date("2027-01-10T08:00:00.000Z"));
   state.gateway = new FakePaymentGateway();
   state.production = false;
+  state.collectionAvailable = true;
   state.rejectPublish = undefined;
   // loader 会调 getServerAddressLookup()（#830）：两个变量留 undefined 时
   // 真模块会从宿主机 .env 读值，开发机只配一个凭据就会让本文件的 loader
@@ -586,7 +596,7 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
-  it("支付网关不可用（生产配置）POST：503，不写库、不扣款、不记账", async () => {
+  it("收款不可用（生产没配 Stripe 密钥）POST：503，不写库、不扣款、不记账", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -595,6 +605,7 @@ describe("/requester/jobs/new action：门禁", () => {
     });
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     state.production = true;
+    state.collectionAvailable = false;
 
     const result = (await route.action(
       actionArgs(validForm(), { Cookie: cookie }),
@@ -605,6 +616,35 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
     expect(state.gateway!.charges).toEqual([]);
+  });
+
+  it("生产配齐两个 Stripe 密钥（收款可用，#1010）：publish 不再 503，302 跳详情，Job 停在 pendingPayment、已建 PaymentIntent", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 模拟「生产 + 两个密钥都配了」：mock 的 marketplace 此时不再包
+    // withInstantPayment（真实网关由 webhook 推进），Job 停在
+    // pendingPayment 等付款页（后续子票）。
+    state.production = true;
+    state.collectionAvailable = true;
+
+    const response = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const [job] = await state.repo!.listJobs();
+    expect(job.status).toBe("pendingPayment");
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    // 收款走 createPaymentIntent（#694），不走 charge；确认由 webhook 做，
+    // 这里没记账。
+    expect(state.gateway!.paymentIntents).toHaveLength(1);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 });
 
@@ -751,9 +791,10 @@ describe("/requester/jobs/new action：确认步骤两步走（#395）", () => {
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 
-  it("intent=review + 生产配置（支付网关不可用）：确认步骤照常返回（review 不扣款不走支付），publish 仍 503", async () => {
+  it("intent=review + 收款不可用（生产没配 Stripe 密钥）：确认步骤照常返回（review 不扣款不走支付），publish 仍 503", async () => {
     const { route, cookie } = await loginRequester();
     state.production = true;
+    state.collectionAvailable = false;
 
     const review = (await route.action(
       actionArgs(reviewForm("review"), { Cookie: cookie }),
@@ -1657,7 +1698,7 @@ describe("/requester/jobs/new loader", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
   });
 
-  it("loader 下发 paymentsAvailable：dev 配置 true，生产配置 false", async () => {
+  it("loader 下发 paymentsAvailable（#1010 跟随收款开关）：dev true；生产没配 Stripe 密钥 false；生产配齐两个密钥 true", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -1670,8 +1711,13 @@ describe("/requester/jobs/new loader", () => {
     expect(dev.paymentsAvailable).toBe(true);
 
     state.production = true;
-    const prod = await route.loader(loaderArgs({ Cookie: cookie }));
-    expect(prod.paymentsAvailable).toBe(false);
+    state.collectionAvailable = false;
+    const prodWithoutKeys = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(prodWithoutKeys.paymentsAvailable).toBe(false);
+
+    state.collectionAvailable = true;
+    const prodWithKeys = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(prodWithKeys.paymentsAvailable).toBe(true);
   });
 
   it("loader 下发 categories：只含启用的、按 sortOrder 排、第一项 delivery；zh-CN 时名称是中文（#305）", async () => {

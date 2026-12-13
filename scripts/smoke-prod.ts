@@ -28,6 +28,10 @@
 // （multipart 缺 boundary、application/json）得到 400（readFormData
 // 收口，#326）。
 //
+// 发布页收款分支断言（#1010，#520 从 #169 转来）：服务配假 Stripe 密钥
+// （收款可用），requester 会话 POST 发布页带不存在的 categoryId 得到
+// 400（不是 503 / 500）、错误落在 categoryId 字段、库里不新增 Job。
+//
 // 不需要数据库也能跑：没有 DATABASE_URL 时 /login 的 POST 得到 500（来自
 // 「未设置 DATABASE_URL」，短信配置用假 AWS_SMS_* 配齐、启动时的校验已
 // 通过），跳过地址泄露、%00 id 两个带库的检查，仍断言 500 错误页与畸形
@@ -221,6 +225,12 @@ class ProdServer {
           // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
           ADDRESSFINDER_KEY: "",
           ADDRESSFINDER_SECRET: "",
+          // Stripe 密钥配假值（#1010 验收）：不能留 undefined——marketplace.server
+          // 的 readStripeEnv 在缺键时会读本地 .env；配了假值生产发布页才走
+          // 收款分支（不再 503）。假密钥只会被 [8/8] 的 400 用例碰到，那条
+          // 在 Core 的 Category 校验就被拒，不会真连 Stripe。
+          STRIPE_SECRET_KEY: "sk_test_smoke_fake",
+          STRIPE_PUBLISHABLE_KEY: "pk_test_smoke_fake",
           ...envOverrides,
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -517,8 +527,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       equipment: [...EQUIPMENT_IDS],
     });
 
-    // 生产构建下页面发码会真连 AWS（假凭据被拒）打出错误，发布页 action
-    // 也 503，所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）；
+    // 生产构建下页面发码会真连 AWS（假凭据被拒）打出错误；发布页 action
+    // #1010 起配了 Stripe 密钥不再 503、但会真连 Stripe（假密钥被拒），
+    // 所以发布与发码都直调 core（fake 网关，与服务端共用同一个库）；
     // #693：withInstantPayment 在 Fake 网关下模拟支付 webhook。
     const marketplace = withInstantPayment(
       createMarketplace({
@@ -876,7 +887,7 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
-    // [3/7] 里 /login 在没有 DATABASE_URL 的环境打出 500，也在日志里。
+    // [3/8] 里 /login 在没有 DATABASE_URL 的环境打出 500，也在日志里。
     check(
       "服务端日志不回显 %00 的参数值",
       !server.hasLogged("\x00") &&
@@ -890,17 +901,95 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
   }
 }
 
+/**
+ * 发布页收款分支的 400 用例（#1010 验收 3，#520 从 #169 转来）：生产服务
+ * 配了假的 Stripe 密钥（spawnServer，收款可用、发布不再 503），以
+ * requester 会话 POST 发布页（intent=publish、不存在的 categoryId），
+ * 断言 400（不是 503 / 500）、错误落在 categoryId 字段、库里不新增
+ * Job。Category 校验先于 saveJobAwaitingPayment 和 createPaymentIntent
+ * （app/core/marketplace/jobs.ts），这条用例不会真连 Stripe。没有
+ * DATABASE_URL 时跳过（同 checkAddressLeak 的写法）。
+ */
+async function checkPublishUnknownCategory(port: number): Promise<void> {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) {
+    console.log("  （没有 DATABASE_URL：跳过发布页 400 检查）");
+    return;
+  }
+  const pool = new Pool({ connectionString: databaseUrl });
+  try {
+    // 同 checkMalformedIds：先补迁移再建号，不用 seed()（生产环境会抛错），
+    // 手机号随机生成（60 秒内同一号码只发一次码）。
+    await runMigrations(pool);
+    const repo = new PostgresRepository(pool);
+    const randomPhone = () => `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
+    const requester = await repo.createUser({
+      phone: randomPhone(),
+      role: "requester",
+    });
+    const session = await loginAs(port, repo, requester);
+    if (session === undefined) {
+      return;
+    }
+    const jobsOfRequester = async (): Promise<number> =>
+      (await repo.listJobs()).filter((job) => job.requesterId === requester.id)
+        .length;
+    const before = await jobsOfRequester();
+    // 必填字段带齐、时间窗口在未来（+7 天，避免时区解释成过去），
+    // categoryId 用不存在的值：表单层不校验 Category 是否存在，Core 的
+    // loadCategorySnapshot 拒绝（categoryUnavailable）。
+    const date = new Date(Date.now() + 7 * 24 * 3600 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const body = new URLSearchParams({
+      intent: "publish",
+      title: "Smoke publish check",
+      description: "Should be rejected before saving.",
+      price: "150",
+      date,
+      start: "09:00",
+      end: "11:00",
+      categoryId: "no-such-category",
+      addressStreet: "1 Main St",
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+      addressPostcode: "1062",
+    }).toString();
+    const publish = await postForm(
+      port,
+      "/requester/jobs/new",
+      {
+        Cookie: session,
+        Origin: APP_ORIGIN,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+    );
+    const after = await jobsOfRequester();
+    check(
+      "生产配假 Stripe 密钥：POST 发布页（intent=publish、未知 categoryId）→ 400、错误落在 categoryId、库里不新增 Job",
+      publish.status === 400 &&
+        publish.body.includes("Please choose an available category.") &&
+        after === before,
+      `期望 400 与 categoryId 的错误文案（英文默认语言）、该 requester 的 Job 数不变（前 ${before} 后 ${after}），`
+        + `实际 ${publish.status}，正文片段：${publish.body.slice(0, 300)}`,
+    );
+  } finally {
+    await pool.end();
+  }
+}
+
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/7] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/8] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/7] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/8] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -909,7 +998,7 @@ async function main(): Promise<void> {
       + "这种产物配上运行时设置的 APP_ORIGIN 会让同站 POST /login 被框架 CSRF 检查以 400 拒绝",
   );
 
-  console.log(`[3/7] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(`[3/8] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -1106,7 +1195,7 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log('[4/7] APP_ORIGIN 为空串的服务');
+  console.log('[4/8] APP_ORIGIN 为空串的服务');
   const emptyPort = await freePort();
   const empty = await ProdServer.start('server(APP_ORIGIN="")', emptyPort, "");
   const logoutNoAppOrigin = await postForm(emptyPort, "/logout", { Origin: APP_ORIGIN });
@@ -1121,7 +1210,7 @@ async function main(): Promise<void> {
     empty.log(),
   );
 
-  console.log('[5/7] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
+  console.log('[5/8] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
   const missingSmsPort = await freePort();
   const missingSms = await ProdServer.startExpectingExit(
     'server(AWS_SMS_SECRET_ACCESS_KEY="")',
@@ -1151,11 +1240,14 @@ async function main(): Promise<void> {
     missingSms.log(),
   );
 
-  console.log("[6/7] 地址泄露检查（#203，Grab 前后各一遍）");
+  console.log("[6/8] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);
 
-  console.log("[7/7] %00 id 检查（#281 的验收 4）");
+  console.log("[7/8] %00 id 检查（#281 的验收 4）");
   await checkMalformedIds(port, normal);
+
+  console.log("[8/8] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
+  await checkPublishUnknownCategory(port);
 }
 
 try {
