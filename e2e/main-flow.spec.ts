@@ -135,6 +135,8 @@ test.describe.serial("主链路", () => {
   let disputeJobId = "";
   /** Dispute 支线的 Assignment id（#824 的 Rework 支线夹具要用）。 */
   let disputeAssignmentId = "";
+  /** requester-1 的 no-warranty open Job id（#739 拉黑过滤的断言用）。 */
+  let noWarrantyJobId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -1178,6 +1180,7 @@ test.describe.serial("主链路", () => {
       "E2E no-warranty job",
       "delivery",
     );
+    noWarrantyJobId = noWarrantyJob.id;
     await page.goto(`/worker/jobs/${noWarrantyJob.id}`);
 
     await expect(page.getByText("No warranty", { exact: true })).toBeVisible();
@@ -1192,6 +1195,50 @@ test.describe.serial("主链路", () => {
     // Grab 前不下发 Pickup Reference 与送达街道（restricted 字段）。
     await expect(page.getByText("PM-48213")).toHaveCount(0);
     await expect(page.getByText("128 Ponsonby Road")).toHaveCount(0);
+  });
+
+  // #739（票面 Browser check）：主单已被 worker-1 接，requester-1 的
+  // 详情页出现标记卡——未标记时「收藏 / 拉黑」两个按钮。点拉黑后显示
+  // 「Blocked」+ Remove、两个标记按钮消失；#874 的过滤让 worker-1 的
+  // 可抢列表里 requester-1 的其他 open Job（上一条的 no-warranty 单）按
+  // 不存在处理，别的 Requester 的同名单不受影响。点 Remove 后按钮回来、
+  // no-warranty 单重新可见——整场结束时标记清零，不影响后面 worker-1
+  // 接 requester-1 单的步骤（标 Block 也不动这张已接下的单，#874 设计）。
+  test("requester-1 详情页拉黑接单的 Worker：显示已拉黑与取消，worker 可抢列表按 Block 过滤（#739）", async () => {
+    const page = requesterPage!;
+    await page.goto(`/requester/jobs/${jobId}`);
+
+    const favorite = page.getByRole("button", { name: "Favorite this worker" });
+    const block = page.getByRole("button", { name: "Block this worker" });
+    await expect(favorite).toBeVisible();
+    await expect(block).toBeVisible();
+
+    await block.click();
+    // 302 回详情：已拉黑状态 + Remove，两个标记按钮消失。
+    await expect(page.getByText("Blocked", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Remove" })).toBeVisible();
+    await expect(favorite).toHaveCount(0);
+    await expect(block).toHaveCount(0);
+
+    // worker-1 的可抢列表（#874）：requester-1 的 no-warranty 单消失，
+    // 别的 Requester 的同名单（E2E main flow job）还在。
+    const workerList = workerPage!;
+    await workerList.goto("/worker/jobs");
+    await expect(
+      workerList.locator(`a[href="/worker/jobs/${noWarrantyJobId}"]`),
+    ).toHaveCount(0);
+    await expect(workerList.getByText("E2E main flow job")).toBeVisible();
+
+    // 点 Remove：两个标记按钮回来、Blocked 状态消失，可抢列表恢复。
+    await page.getByRole("button", { name: "Remove" }).click();
+    await expect(favorite).toBeVisible();
+    await expect(block).toBeVisible();
+    await expect(page.getByText("Blocked", { exact: true })).toHaveCount(0);
+
+    await workerList.goto("/worker/jobs");
+    await expect(
+      workerList.locator(`a[href="/worker/jobs/${noWarrantyJobId}"]`),
+    ).toBeVisible();
   });
 
   // 我的工单列表（#300，票面 Browser check）：刚抢的单在「进行中」，

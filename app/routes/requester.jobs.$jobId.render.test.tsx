@@ -48,6 +48,12 @@ const DETAIL_BASE = {
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
   // 未结案 / 只提交裁决等其他状态是 false。
   canRate: false,
+  // #739 loader 新增：有未放弃 Assignment 时才能标记接单的 Worker；
+  // workerMark 是当前标记（互斥，后写覆盖），未标记是 null。
+  canMarkWorker: false,
+  workerMark: null as "favorite" | "block" | null,
+  // 页面过期防护：本单 Assignment 条数，标记表单原样带回。
+  markWorkerSeq: 1,
   // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
   // 发布时的 Service Fee 没有追加时与 serviceFeeCents 相同）。
   variation: null as {
@@ -93,9 +99,10 @@ type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
 
 const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
 
-/** action 返回的数据形状（#394 / #591 / #602）：accept 的 409 不带
- * intent，改价 / 取消 / 评分 / 批准拒绝 Variation 的各带自己的 intent；
- * 改价的 400 带字段错误码与原样回传的输入，评分的只有字段错误码。 */
+/** action 返回的数据形状（#394 / #591 / #602 / #739）：accept 的 409 不带
+ * intent，改价 / 取消 / 评分 / 批准拒绝 Variation / 标记 Worker 的各带
+ * 自己的 intent；改价的 400 带字段错误码与原样回传的输入，评分的只有
+ * 字段错误码。 */
 type DetailActionData =
   | { conflict: true }
   | { conflict: true; intent: "changePrice" | "cancel" | "rate" | "escalate" }
@@ -103,6 +110,7 @@ type DetailActionData =
       conflict: true;
       intent: "approveVariation" | "rejectVariation";
     }
+  | { conflict: true; intent: "markWorker" | "unmarkWorker" }
   | { fieldErrors: { price: string }; priceValue: string }
   | { fieldErrors: { score: string } };
 
@@ -1262,5 +1270,102 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     expect(html).toContain('name="intent" value="escalate"');
     expect(html).toContain(">交 Operator 终裁</button>");
     expect(html.match(/name="intent"/g)).toHaveLength(1);
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，en）", () => {
+  const GRABBED: DetailData = {
+    ...DETAIL,
+    status: "grabbed",
+    canEdit: false,
+    canMarkWorker: true,
+  };
+
+  it("没有 Assignment（canMarkWorker false）：不渲染标记卡，也没有标记表单", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(html).not.toContain("This worker");
+    expect(html).not.toContain('name="intent" value="markWorker"');
+    expect(html).not.toContain('name="intent" value="unmarkWorker"');
+    expect(html).not.toContain('name="kind"');
+  });
+
+  it("有 Assignment 未标记：「收藏」「拉黑」两个按钮各带 hidden intent 与 kind", () => {
+    const html = renderDetail(GRABBED);
+
+    expect(html).toContain("Favorite this worker");
+    expect(html).toContain("Block this worker");
+    expect(html.match(/name="intent" value="markWorker"/g)).toHaveLength(2);
+    expect(html.match(/name="kind" value="favorite"/g)).toHaveLength(1);
+    expect(html.match(/name="kind" value="block"/g)).toHaveLength(1);
+    // 未标记：没有「取消」表单，也不显示已标记状态。
+    expect(html).not.toContain('name="intent" value="unmarkWorker"');
+    expect(html).not.toContain("Favorited");
+    expect(html).not.toContain("Blocked");
+  });
+
+  it("标记表单带回 markWorkerSeq（页面过期防护）：未标记两个表单、已标记的「取消」表单都带", () => {
+    const unmarked = renderDetail({ ...GRABBED, markWorkerSeq: 2 });
+    expect(unmarked.match(/name="markWorkerSeq" value="2"/g)).toHaveLength(2);
+    const blocked = renderDetail({
+      ...GRABBED,
+      workerMark: "block",
+      markWorkerSeq: 2,
+    });
+    expect(blocked.match(/name="markWorkerSeq" value="2"/g)).toHaveLength(1);
+  });
+
+  it("已拉黑：显示「已拉黑」和「取消」，两个标记按钮消失", () => {
+    const html = renderDetail({ ...GRABBED, workerMark: "block" });
+
+    expect(html).toContain("Blocked");
+    expect(html).toContain(">Remove</button>");
+    expect(html.match(/name="intent" value="unmarkWorker"/g)).toHaveLength(1);
+    expect(html).not.toContain('name="intent" value="markWorker"');
+    expect(html).not.toContain("Favorite this worker");
+    expect(html).not.toContain("Block this worker");
+  });
+
+  it("已收藏：显示「已收藏」和「取消」，两个标记按钮消失", () => {
+    const html = renderDetail({ ...GRABBED, workerMark: "favorite" });
+
+    expect(html).toContain("Favorited");
+    expect(html).toContain(">Remove</button>");
+    expect(html.match(/name="intent" value="unmarkWorker"/g)).toHaveLength(1);
+    expect(html).not.toContain('name="intent" value="markWorker"');
+  });
+
+  it("标记的 409（conflict + intent=markWorker）：显示标记冲突文案，不是改价的", () => {
+    const html = renderDetail(GRABBED, "en", {
+      conflict: true,
+      intent: "markWorker",
+    });
+
+    expect(html).toContain(
+      "This worker can no longer be marked here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("can&#x27;t be changed or cancelled here");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，zh-CN）", () => {
+  it("未标记：两个中文按钮；已拉黑：「已拉黑」与「取消」，标记按钮消失", () => {
+    const GRABBED = {
+      ...DETAIL,
+      status: "grabbed" as BadgeStatus,
+      canEdit: false,
+      canMarkWorker: true,
+    };
+    const unmarked = renderDetail(GRABBED, "zh-CN");
+
+    expect(unmarked).toContain("收藏这位 Worker");
+    expect(unmarked).toContain("拉黑这位 Worker");
+
+    const blocked = renderDetail({ ...GRABBED, workerMark: "block" }, "zh-CN");
+
+    expect(blocked).toContain("已拉黑");
+    expect(blocked).toContain(">取消</button>");
+    expect(blocked).not.toContain("收藏这位 Worker");
+    expect(blocked).not.toContain("拉黑这位 Worker");
   });
 });
