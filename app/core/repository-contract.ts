@@ -195,6 +195,43 @@ export function repositoryContract(
       },
     );
 
+    // 通知页取标题（#1052）：一页通知只查一次 getJobTitles，不存在的
+    //（Job 已删除等脏数据）与形状非法的 id 按不存在处理，调用方拿不到
+    // 就回落显示编号，不能因此 500。
+    it("getJobTitles：结果只含存在的 Job 的 id→title；不存在的、形状非法的、重复的 id 不在结果里也不抛错", async () => {
+      const first = await repo.saveJob(newJob(11));
+      const second = await repo.saveJob(newJob(12));
+      const titles = await repo.getJobTitles([
+        first.id,
+        "missing-job",
+        "\u0000bad id",
+        first.id,
+        second.id,
+      ]);
+      expect(titles).toEqual(
+        new Map([
+          [first.id, "Job 11"],
+          [second.id, "Job 12"],
+        ]),
+      );
+    });
+
+    it("getJobTitles：空数组返回空 Map", async () => {
+      const titles = await repo.getJobTitles([]);
+      expect(titles.size).toBe(0);
+    });
+
+    // 同 getJob 的口径（#325）：通知 params 是库里的 jsonb，坏行可以带
+    // 任意串进来（e2e 翻页用例就直插过任意 jobId），形状非法的按
+    // 「不存在」处理，不能让通知页 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getJobTitles 返回空 Map，不抛错",
+      async ({ value }) => {
+        const titles = await repo.getJobTitles([value]);
+        expect(titles.size).toBe(0);
+      },
+    );
+
     it("saveJob 带 category 快照（含 Price Guide）原样读回；updateJob 覆盖后快照仍在", async () => {
       const snapshot: CategorySnapshot = {
         categoryId: "plumbing",

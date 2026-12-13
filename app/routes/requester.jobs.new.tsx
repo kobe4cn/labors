@@ -70,6 +70,7 @@ import {
   readPublishFormValues,
   readRequiredCredentials,
   readRequiredEquipment,
+  visiblePriceError,
   type DeliveryField,
   type PublishErrorCode,
   type PublishErrorField,
@@ -402,6 +403,9 @@ export default function RequesterNewJobPage() {
   // #305），服务端发布时按同一快照费率计费。Category 选中值也存 state：
   // 400 回填后保持用户选的那项。
   const [price, setPrice] = useState(fieldValue("price"));
+  // #982：invalidPrice / priceNotPositive 失焦后才提示，priceTouched 记录
+  // 价格框是否失焦过（初值 / 400 回填都算未失焦，中间态不闪错）。
+  const [priceTouched, setPriceTouched] = useState(false);
   const [categoryId, setCategoryId] = useState(fieldValue("categoryId"));
   // Time Window 的 date / start（#736）：受控才能让右栏的预计公开时间随
   // 输入实时变（非受控读不到当前值）；初值仍走 fieldValue，400 回填与
@@ -490,10 +494,9 @@ export default function RequesterNewJobPage() {
   // 不提示。得到错误码时金额按解析失败处理：汇总卡不照常显示超限金额。
   const parsedPrice =
     price.trim() === "" ? undefined : parsePrice(price);
-  const clientPriceError =
-    parsedPrice !== undefined && "error" in parsedPrice
-      ? parsedPrice.error
-      : undefined;
+  // #982：invalidPrice / priceNotPositive 是输入过程会经过的中间态，只在
+  // 失焦后显示（visiblePriceError）；priceTooHigh 仍即时显示。
+  const clientPriceError = visiblePriceError(price, priceTouched);
   const priceCents =
     parsedPrice !== undefined && "cents" in parsedPrice
       ? parsedPrice.cents
@@ -1003,6 +1006,7 @@ export default function RequesterNewJobPage() {
                     name="price"
                     value={price}
                     onChange={(event) => setPrice(event.target.value)}
+                    onBlur={() => setPriceTouched(true)}
                   />
                 )}
               </Field>

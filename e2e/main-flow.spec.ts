@@ -130,6 +130,8 @@ test.describe.serial("主链路", () => {
   let operatorPage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
+  /** 同一张 Job 的标题：通知文案插标题（#1052），取不到才回落编号。 */
+  let jobTitle = "";
   /** worker-1 在 UI 上抢第一张 Job 得到的 Assignment id（#235）。 */
   let assignmentId = "";
   /** Dispute 支线的第二张 Job id（与第一张分开，accept 与 dispute 互斥）。 */
@@ -310,11 +312,60 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await expect(page.getByText("NZ$1,000,000.00").first()).toBeVisible();
 
-    // 价格 0：提交前就提示（不再出 0 元单，服务端另有一道）。
+    // 价格 0：失焦后提示（#982：未失焦是输入中间态，不闪错；服务端
+    // 另有一道）。
     await price.fill("0");
     await expect(
       page.getByText("The job price must be more than NZ$0."),
+    ).toHaveCount(0);
+    await price.blur();
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
     ).toBeVisible();
+  });
+
+  // #984（#48 / #228 评审遗留）：提交价格 0 拿到服务端错误后改对价格，旧的
+  // 服务端价格错误要消失（组件里「输入等于 400 回填值才显示」的隐藏逻辑
+  // 此前没有测试会因它失败，这条 e2e 补锁）。生产构建没有支付网关、页面
+  // 没有提交按钮，用 requestSubmit() 走不带 intent 的提交：parsePublishForm
+  // 失败返回 400 的 errors / values，不撞 503。
+  test("发布页：改价后服务端旧价格错误消失（#984）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    // 填齐价格外的必填字段（时间窗用 loader 的默认值），价格填 0。选
+    // plumbing（非送货类）避免送货字段组的 label 干扰。
+    await page.getByLabel("Job title").fill("Price error e2e");
+    await page.getByLabel("Description").fill("Fill everything except price.");
+    await page.getByLabel("Category").selectOption("plumbing");
+    await page.getByLabel("Street address").fill("1 Main St");
+    await page.getByLabel("Suburb").fill("Ōtāhuhu");
+    await page.getByLabel("City").fill("Auckland");
+    await page.getByLabel("Postcode").fill("1062");
+    await page.getByLabel("Job price").fill("0");
+
+    // 框架的数据请求带 .data 后缀（/requester/jobs/new.data），两种都认。
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(400);
+
+    // 输入与 400 回填值相同（还没改过）：服务端的价格错误显示。
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toBeVisible();
+
+    // 改成合法价格 150：输入不再等于回填值，服务端旧错误隐藏；150 也
+    // 合法，失焦后客户端同样没有价格错误（#982），两种来源都断言不到。
+    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Job price").blur();
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toHaveCount(0);
   });
 
   // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建
@@ -562,6 +613,7 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1");
     jobId = job.id;
+    jobTitle = job.title;
 
     await page.goto("/requester/jobs");
     // 表格（PC）与卡片（手机）同时在 DOM 里：断言限定在表格的行内，
@@ -944,13 +996,13 @@ test.describe.serial("主链路", () => {
     await bell.click();
     await expect(page).toHaveURL("/requester/notifications");
 
-    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案只含 Job 编号
-    //（#27：不含电话、地址）。
+    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案插 Job 标题
+    //（#1052；#27：不含电话、地址）。
     await expect(page.getByText("Unread: 1")).toBeVisible();
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await expect(unread).toContainText(
-      `Your job ${jobId} has been grabbed.`,
+      `Your job ${jobTitle} has been grabbed.`,
     );
 
     // 点通知：action 标记已读后 302 到 Job 详情。
@@ -969,7 +1021,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
-      page.getByText(`Your job ${jobId} has been grabbed.`),
+      page.getByText(`Your job ${jobTitle} has been grabbed.`),
     ).toBeVisible();
   });
 
@@ -1809,7 +1861,11 @@ test.describe.serial("主链路", () => {
 
       // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
       // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
-      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      // ☰ 的 aria-label 随 mobileOpen 在 Expand / Collapse 文案间切换
+      //（#813 起就是如此），所以按「已收起」状态的名字定义 locator，
+      // 只在浮层收起后复用它（断言焦点回到 ☰、再次展开，#1057）。
+      const expandButton = page.getByRole("button", { name: "Expand sidebar" });
+      await expandButton.click();
       await expect(nav).toBeVisible();
       const box = await nav.boundingBox();
       expect(box).not.toBeNull();
@@ -1820,14 +1876,26 @@ test.describe.serial("主链路", () => {
       const mask = page.locator("div.fixed.inset-0");
       await expect(mask).toBeVisible();
 
-      // 点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层盖住，
-      // hit-target 检查过不去，点右侧未被盖住的区域（x=320）。
+      // #1058：打开后焦点落在浮层里第一个导航项上（键盘用户不用 Tab
+      // 走过整页才能到导航）；按 Esc 关闭后浮层隐藏，焦点还给 ☰。
+      await expect(nav.getByRole("link").first()).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(nav).toBeHidden();
+      await expect(expandButton).toBeFocused();
+
+      // 再展开，点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层
+      // 盖住，hit-target 检查过不去，点右侧未被盖住的区域（x=320）；
+      // 关闭后焦点同样回到 ☰（#1058）。
+      await expandButton.click();
+      await expect(nav).toBeVisible();
       await mask.click({ position: { x: 320, y: 400 } });
       await expect(nav).toBeHidden();
+      await expect(expandButton).toBeFocused();
 
       // 再展开，点导航项（Settings → /operator/categories）：跳到对应
-      // 页面，浮层收起（整页导航后 mobileOpen 回到初值）。
-      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      // 页面，浮层收起（整页导航后 mobileOpen 回到初值；整页跳转页面
+      // 重载，不要求焦点回到 ☰，#1058）。
+      await expandButton.click();
       await expect(nav).toBeVisible();
       await nav.getByRole("link", { name: "Settings" }).click();
       await expect(page).toHaveURL(/\/operator\/categories$/);
@@ -4039,7 +4107,7 @@ test.describe.serial("主链路", () => {
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
   // 言；用 worker-2 抢单，不占 worker-1 的并发名额（写法同上一条中文
   // 内容用例）。
-  test("Operator Job 列表：全部 / 待确认 / 进行中筛选（#839）", async () => {
+  test("Operator Job 列表：全部 / 可抢 / 进行中筛选（#839）", async () => {
     const page = operatorPage!;
     const openJob = await publishE2eJob(
       "requester-1",
@@ -4080,7 +4148,7 @@ test.describe.serial("主链路", () => {
     await expect(openRow).toContainText("Not assigned");
     await expect(goingRow).toContainText("Assigned");
 
-    // 筛选 Open：只剩待确认的单（checkedIn 的那张不在），链接带
+    // 筛选 Open：只剩可抢的单（checkedIn 的那张不在），链接带
     // aria-current。
     await page
       .getByRole("navigation", { name: "Filter by status" })

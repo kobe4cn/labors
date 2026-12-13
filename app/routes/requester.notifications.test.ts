@@ -2,7 +2,8 @@
 // loader 未登录 302 到 /login、Worker / Operator 403（页面与 .data 请求
 // 都测）；列表只按登录用户的 id 查（别人的通知不出现），未读数只算
 // 本人的；文案在服务端按用户语言算好（en / zh-CN 共用模块直
-// 测），只含 Job 或 Assignment 编号。action：跨站 POST 403 且不动数据；
+// 测），带 jobId 的事件插 Job 标题（#1052：取不到回落编号），
+// chatMessage 只插 Assignment 编号。action：跨站 POST 403 且不动数据；
 // 别人的通知 / 不存在的 id / 恶意 id（allMaliciousStrings + 同名 id 重复
 // + File）一律 404 且不改任何数据（对方的未读数不变）；自己的通知标记
 // 已读并按跳转表 redirect（jobGrabbed / evidenceSubmitted → Job 详情，
@@ -413,7 +414,8 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
 
 describe("loadNotificationsPage：5 种事件的双语文案", () => {
   /** 共用 loader 直测（绕过 getLang；存量 zh-TW 经 resolveStoredLang
-   * 按 zh-CN 显示，#678），文案只含 Job 或 Assignment 编号。 */
+   * 按 zh-CN 显示，#678）。jobId 在库里不存在（#1052 取不到标题回落
+   * 编号），chatMessage 只插 Assignment 编号。 */
   async function textsOf(lang: "en" | "zh-CN") {
     vi.resetModules();
     const { loadNotificationsPage } = await import(
@@ -460,21 +462,21 @@ describe("loadNotificationsPage：5 种事件的双语文案", () => {
     return data.rows.map((row) => row.text).reverse();
   }
 
-  it("en：模板只插编号", async () => {
+  it("en：模板插标题，取不到回落编号", async () => {
     expect(await textsOf("en")).toEqual([
       "Your job job-1 has been grabbed.",
       "Completion evidence has been submitted for job job-2.",
-      "Assignment asg-3 has been accepted.",
+      "Job job-3 has been accepted.",
       "New chat message on assignment asg-4.",
       "Payment for job job-5 succeeded.",
     ]);
   });
 
-  it("zh-CN：模板只插编号", async () => {
+  it("zh-CN：模板插标题，取不到回落编号", async () => {
     expect(await textsOf("zh-CN")).toEqual([
       "你的工单 job-1 已被抢单。",
       "工单 job-2 已提交完工凭证。",
-      "工单 asg-3 已验收。",
+      "工单 job-3 已验收。",
       "工单 asg-4 有新的聊天消息。",
       "工单 job-5 支付已成功。",
     ]);
@@ -486,6 +488,132 @@ describe("loadNotificationsPage：5 种事件的双语文案", () => {
       expect(text).not.toContain("+64");
       expect(text).not.toContain("Main Street");
       expect(text).not.toContain("hello");
+    }
+  });
+});
+
+describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052）", () => {
+  /** 共用直测：先在 repo 造真实 Job（seedOpenJob 标题 "Garden tidy-up"），
+   * 再 publish 带 jobId 的通知；repo 走 workerRouteState（loader 里
+   * getServerRepository 的 mock 同一个实例）。 */
+  async function setup() {
+    vi.resetModules();
+    const { loadNotificationsPage } = await import(
+      "../notifications/notifications-page.server"
+    );
+    const { getServerNotifier } = await import("../core/marketplace.server");
+    const notifier = getServerNotifier() as FakeNotifier;
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const user: User = {
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+      sessionVersion: 0,
+      createdAt: new Date(),
+    };
+    return {
+      loadNotificationsPage,
+      notifier,
+      job,
+      /** publish 一条事件并取整页文案（新的在前，与 publish 顺序相反）。 */
+      textsOf: async (
+        events: NotificationEvent[],
+        lang: "en" | "zh-CN" = "en",
+      ): Promise<string[]> => {
+        for (const event of events) {
+          await notifier.publish(user.id, event);
+        }
+        const data = await loadNotificationsPage(
+          user,
+          lang,
+          new URL("http://x/requester/notifications"),
+        );
+        return data.rows.map((row) => row.text).reverse();
+      },
+    };
+  }
+
+  it("en：带 jobId 的 4 种事件都插 Job 标题，不出现 jobId", async () => {
+    const { job, textsOf } = await setup();
+    expect(
+      await textsOf([
+        { kind: "jobGrabbed", jobId: job.id },
+        {
+          kind: "evidenceSubmitted",
+          jobId: job.id,
+          assignmentId: "asg-1",
+        },
+        { kind: "jobAccepted", jobId: job.id, assignmentId: "asg-1", auto: false },
+        { kind: "jobPaymentSucceeded", jobId: job.id },
+      ]),
+    ).toEqual([
+      "Your job Garden tidy-up has been grabbed.",
+      "Completion evidence has been submitted for job Garden tidy-up.",
+      "Job Garden tidy-up has been accepted.",
+      "Payment for job Garden tidy-up succeeded.",
+    ]);
+  });
+
+  it("zh-CN：带 jobId 的通知插 Job 标题，chatMessage 仍插 Assignment 编号", async () => {
+    const { job, textsOf } = await setup();
+    expect(
+      await textsOf(
+        [
+          { kind: "jobGrabbed", jobId: job.id },
+          { kind: "chatMessage", assignmentId: "asg-2" },
+        ],
+        "zh-CN",
+      ),
+    ).toEqual(["你的工单 Garden tidy-up 已被抢单。", "工单 asg-2 有新的聊天消息。"]);
+  });
+
+  it("一页多条不同 jobId 的通知只调一次 getJobTitles（不是 N+1）", async () => {
+    const { notifier, job, textsOf } = await setup();
+    const second = await seedOpenJob(workerRouteState.repo!, undefined, { slot: 1 });
+    const third = await seedOpenJob(workerRouteState.repo!, undefined, { slot: 2 });
+    const spy = vi.spyOn(workerRouteState.repo!, "getJobTitles");
+    try {
+      await textsOf([
+        { kind: "jobGrabbed", jobId: job.id },
+        { kind: "jobGrabbed", jobId: second.id },
+        { kind: "jobPaymentFailed", jobId: third.id },
+      ]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      // 传给 getJobTitles 的是去重后的本页 jobId。
+      expect(spy.mock.calls[0][0]).toEqual(
+        expect.arrayContaining([job.id, second.id, third.id]),
+      );
+      expect(spy.mock.calls[0][0]).toHaveLength(3);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(notifier.items).toHaveLength(3);
+  });
+
+  it("取不到标题的 jobId（Job 不存在）与取到的混在一页：前者回落编号，页面不 500", async () => {
+    const { job, textsOf } = await setup();
+    expect(
+      await textsOf([
+        { kind: "jobGrabbed", jobId: "missing-job" },
+        { kind: "jobGrabbed", jobId: job.id },
+      ]),
+    ).toEqual([
+      "Your job missing-job has been grabbed.",
+      "Your job Garden tidy-up has been grabbed.",
+    ]);
+  });
+
+  it("getJobTitles 抛错（查库失败）：整页回落编号，loader 照常返回", async () => {
+    const { job, textsOf } = await setup();
+    const spy = vi
+      .spyOn(workerRouteState.repo!, "getJobTitles")
+      .mockRejectedValue(new Error("db down"));
+    try {
+      expect(await textsOf([{ kind: "jobGrabbed", jobId: job.id }])).toEqual([
+        "Your job " + job.id + " has been grabbed.",
+      ]);
+    } finally {
+      spy.mockRestore();
     }
   });
 });

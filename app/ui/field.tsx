@@ -63,7 +63,13 @@ export function Field({
         </p>
       )}
       {error && (
-        <p id={errorId} className="mt-1.5 text-[13px] text-destructive">
+        // aria-live=polite：读屏播报字段错误（#983）。不用 role="alert"，
+        // 那是打断性提示（MASTER.md 第 7 节，见 ./alert.tsx）。
+        <p
+          id={errorId}
+          aria-live="polite"
+          className="mt-1.5 text-[13px] text-destructive"
+        >
           {error}
         </p>
       )}
