@@ -467,23 +467,37 @@ export default function RequesterNewJobPage() {
     setSuggestions(parseSuggestions(suggestData));
   }, [suggestData]);
   // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
-  // 表的规范名）；unmatched 时不动字段、显示提示（applyResolvedAddress 的
-  // 防御见该模块注释）。
+  // 表的规范名）；unmatched（#969 部分 2，原 #955）时只写上游给的街道和
+  // 邮编，suburb / 城市保持用户已填的值、留给手动填，并挂「没能自动识别」
+  // 提示；unavailable / 结构不对时不动字段也不提示（applyResolvedAddress
+  // 的防御见该模块注释）。带 fields 时逐字段 set：没带的键不动。
   const resolveData = resolveFetcher.data;
   useEffect(() => {
     if (resolveData === undefined) return;
     const applied = applyResolvedAddress(resolveData);
-    if (applied.fields !== undefined) {
-      setAddressStreet(applied.fields.addressStreet);
-      setAddressSuburb(applied.fields.addressSuburb);
-      setAddressCity(applied.fields.addressCity);
-      setAddressPostcode(applied.fields.addressPostcode);
-      setSuggestions([]);
-      setUnmatchedHint(false);
-      skipNextSuggestRef.current = true;
-    } else {
+    const fields = applied.fields;
+    if (fields === undefined) {
       setUnmatchedHint(applied.hintKey !== undefined);
+      return;
     }
+    if (fields.addressStreet !== undefined) {
+      setAddressStreet(fields.addressStreet);
+      // 回填的街道会触发上面的 suggest effect（拿完整地址再查一轮候选，
+      // 下拉刚关上又弹出来）：跳过紧随其后的那一次。新值与当前值相同时
+      // ref 卡在 true、吞掉下一次输入的既有问题由后续子票统一修。
+      skipNextSuggestRef.current = true;
+    }
+    if (fields.addressSuburb !== undefined) {
+      setAddressSuburb(fields.addressSuburb);
+    }
+    if (fields.addressCity !== undefined) {
+      setAddressCity(fields.addressCity);
+    }
+    if (fields.addressPostcode !== undefined) {
+      setAddressPostcode(fields.addressPostcode);
+    }
+    setSuggestions([]);
+    setUnmatchedHint(applied.hintKey !== undefined);
   }, [resolveData]);
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
@@ -743,8 +757,9 @@ export default function RequesterNewJobPage() {
                   ))}
                 </ul>
               )}
-              {/* resolve 映射不到 LINZ 规范名时只提示、不拦发布（#830 收窄：
-                  unmatched 不回填任何字段，回填街道和邮编去了 #955）。 */}
+              {/* resolve 映射不到 LINZ 规范名时只提示、不拦发布（#969 部分
+                  2，原 #955：unmatched 回填上游给的街道和邮编，suburb /
+                  city 留给手动填）。 */}
               {addressAutocomplete && unmatchedHint && (
                 <p className="text-[13px] text-muted-foreground">
                   {t(lang, "requester.postJob.address.unmatched")}
