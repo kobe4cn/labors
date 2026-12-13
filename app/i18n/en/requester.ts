@@ -5,7 +5,10 @@ export default {
   "requester.shell.mobileNavLabel": "Requester mobile navigation",
   "requester.jobs.metaTitle": "My jobs · Labors",
   "requester.jobs.title": "My jobs",
-  "requester.jobs.description": "Everything you have posted, newest first.",
+  // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
+  // 只说「你发布的」：#1163 改成涵盖组织单的说法。
+  "requester.jobs.description":
+    "Jobs you and your Organizations have posted, newest first.",
   "requester.jobs.column.title": "Title",
   "requester.jobs.column.status": "Status",
   // Organization 名下的 Job 的名称列（#985，ADR 0007）。zh-CN 译名照
@@ -278,4 +281,9 @@ export default {
   // 标记 / 取消撞上 Assignment 变化（如 Abandonment 后回 open）的 409。
   "requester.jobDetail.workerMark.conflict":
     "This worker can no longer be marked here. Refresh to see the latest status.",
+  // 个人 Requester 的付款页（#1011，#520 拆）：三行金额的标签复用术语键
+  // （common.term.*、common.price.total，同详情页的 priceLabels）。
+  "requester.pay.metaTitle": "Pay for this job · Labors",
+  "requester.pay.title": "Pay for this job",
+  "requester.pay.description": "Check the amounts below before you pay.",
 } as const;

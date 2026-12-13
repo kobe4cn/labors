@@ -246,8 +246,21 @@ test.describe.serial("主链路", () => {
 
     await expect(page).toHaveURL(/\/requester\/jobs$/);
     await expect(page.getByRole("heading", { name: "My jobs" })).toBeVisible();
+    // #1163：副标题涵盖 Organization 其他 Member 发的单（列表从 #985 起就
+    // 列出组织单），不再写「Everything you have posted」。
+    await expect(
+      page.getByText(
+        "Jobs you and your Organizations have posted, newest first.",
+      ),
+    ).toBeVisible();
     // 空状态必须排在夹具发布之前：发布后列表不再为空。
     await expect(page.getByText("No jobs yet")).toBeVisible();
+    // #1163：zh-CN 的副标题同样涵盖组织单；看完切回 en，不影响后续测试。
+    await switchLang(page, "zh-CN", "/requester/jobs");
+    await expect(
+      page.getByText("你和所在 Organization 发布的工单，最新的在最前面。"),
+    ).toBeVisible();
+    await switchLang(page, "en", "/requester/jobs");
   });
 
   // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
@@ -877,6 +890,28 @@ test.describe.serial("主链路", () => {
     // Organization 名一行：标签 + 组织名（span 单独成元素，直接断言它）。
     await expect(
       page.getByText("E2E Organization Ltd", { exact: true }),
+    ).toBeVisible();
+
+    // #986 剩余：同一详情页的 zh-CN 视角。标题与组织名是用户内容
+    // （不随语言变），按钮换成中文；Organization 标签 en / zh-CN 都是
+    // 「Organization」，不能用它区分语言，改断言「更新价格」。
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("heading", { name: "E2E org detail job" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("E2E Organization Ltd", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "更新价格" }),
+    ).toBeVisible();
+
+    // 切回 en，不把语言偏好漏给后面的步骤。先用英文按钮断言确认页面
+    // 已经是英文再往下改价：后面的 getByLabel / getByRole 都按英文文案
+    // 找元素（写法同 #362 发布页那段）。
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByRole("button", { name: "Update price" }),
     ).toBeVisible();
 
     // 改价到 NZ$110（onBehalfOf 生效）：价格明细按新价更新。
@@ -2963,6 +2998,21 @@ test.describe.serial("主链路", () => {
     await expect(
       reliabilityCard.getByText("can't grab new jobs"),
     ).toHaveCount(0);
+
+    // 7. （#1160）同一页的 Tier 卡片：当前档 Newcomer，并发上限是
+    //    run.ts 放宽后的 10 不是默认 3——上限按 tierForWorker 顺带带回
+    //    的当前档规则算（#1160 起「我的」页只读一次 Tier 规则），丢了
+    //    规则会回落默认 3，这条断言就红。行定位写法同 #489 用例的 stat。
+    const tierCard = page
+      .getByRole("heading", { level: 2, name: "Tier", exact: true })
+      .locator("xpath=..");
+    const stat = (label: string) =>
+      tierCard
+        .getByText(label, { exact: true })
+        .locator("xpath=..")
+        .locator("dd");
+    await expect(stat("Current tier")).toHaveText("Newcomer");
+    await expect(stat("Concurrent job limit")).toHaveText("10");
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营

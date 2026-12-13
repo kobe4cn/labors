@@ -181,10 +181,19 @@ async function seedAcceptedAssignment(marketplace: Marketplace) {
  * 把一张已抢的单推进到 disputed（造数步骤照 app/auth/commands.test.ts
  * 的 disputedWithAddress）：grab → checkIn → 完工凭证 → 打回 → Worker
  * 提起 Dispute。返回 disputed 的 Assignment。地址（#577）与评分（#849）
- * 两处 describe 共用。
+ * 两处 describe 共用。delivery 时带 delivery 快照与送货字段（送货单的
+ * Dispute 结案裁剪，#1061）：delivery 预置最少 1 张凭证照片，上面的
+ * 完工凭证已满足。
  */
-async function seedDisputedAssignment(marketplace: Marketplace) {
-  const open = await seedOpenJob(workerRouteState.repo!);
+async function seedDisputedAssignment(
+  marketplace: Marketplace,
+  options: { delivery?: boolean } = {},
+) {
+  const open = await seedOpenJob(
+    workerRouteState.repo!,
+    options.delivery ? snapshotOfPreset("delivery") : undefined,
+    options.delivery ? { delivery: DELIVERY_JOB_SEED } : {},
+  );
   const grabbed = await marketplace.grab("worker-1", open.id);
   await marketplace.checkIn("worker-1", grabbed.id, {
     beforePhotos: [new Uint8Array([1])],
@@ -990,6 +999,107 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
       expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
       expect(result.cargoWeightKg).toBe(180);
       // restricted 字段整个响应里都不出现（提货单号与送达街道是隐私数据）。
+      expect(JSON.stringify(result)).not.toContain("PM-48213");
+      expect(JSON.stringify(result)).not.toContain("Ponsonby");
+    }
+  });
+
+  it("withdrawn 的送货单：Pickup Reference 和送达地址不再下发（页面与 .data 请求都不含特征串），尺寸重量照旧", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      { delivery: DELIVERY_JOB_SEED },
+    );
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 5000,
+      note: { text: "Larger truck needed", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 对照：退出前（checkedIn、Variation 已被拒）Pickup Reference 仍
+    // 下发，证明下面的 null 来自退出，而不是造数缺字段。
+    const before = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as DeliveryData;
+    expect(before.pickupReference).toBe("PM-48213");
+
+    await marketplace.withdrawAfterRejectedVariation("worker-1", grabbed.id);
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${grabbed.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: grabbed.id },
+        context: {},
+      } as Route.LoaderArgs;
+      const result = (await loader(args)) as DeliveryData;
+
+      expect(result.isDelivery).toBe(true);
+      expect(result.pickupReference).toBeNull();
+      expect(result.dropoff).toEqual({
+        street: null,
+        suburb: null,
+        city: null,
+        postcode: null,
+      });
+      // 尺寸和重量是公开字段，退出后仍可见（#12 决定 5）。
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
+      expect(JSON.stringify(result)).not.toContain("PM-48213");
+      expect(JSON.stringify(result)).not.toContain("Ponsonby");
+    }
+  });
+
+  it("Dispute 已结案的送货单：Pickup Reference 和送达地址不再下发（页面与 .data 请求都不含特征串），尺寸重量照旧", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace, {
+      delivery: true,
+    });
+    // 结案用 core 门面直接造（现在没有 Operator 的 Dispute 页面）：
+    // disputes 单例与 marketplace 共用 repo / clock（worker-routes.ts），
+    // operator-1 是 finance。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const disputes = getServerDisputes();
+    await disputes.submitMoneyVerdict("operator-1", disputed.id, {
+      kind: "payWorker",
+    });
+    await disputes.confirmVerdict("operator-1", disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(
+          `http://x/worker/assignments/${disputed.id}${suffix}`,
+          { headers: { Cookie: cookie } },
+        ),
+        params: { assignmentId: disputed.id },
+        context: {},
+      } as Route.LoaderArgs;
+      const result = (await loader(args)) as DeliveryData & { status: string };
+
+      // Assignment 状态仍停在 disputed，裁剪以 Dispute 记录为准（#426）。
+      expect(result.status).toBe("disputed");
+      expect(result.isDelivery).toBe(true);
+      expect(result.pickupReference).toBeNull();
+      expect(result.dropoff).toEqual({
+        street: null,
+        suburb: null,
+        city: null,
+        postcode: null,
+      });
+      // 尺寸和重量是公开字段，结案后仍可见（#12 决定 5）。
+      expect(result.cargoSize).toBe("12 lengths of 4.8 m timber");
+      expect(result.cargoWeightKg).toBe(180);
       expect(JSON.stringify(result)).not.toContain("PM-48213");
       expect(JSON.stringify(result)).not.toContain("Ponsonby");
     }
@@ -2669,8 +2779,8 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
   });
 
   // #812（decided 选 A）：免责退出的并发窗口，同 evidence 的用例——
-  // Core 写库（transitionAssignmentWithEntries）前那条 pending 被调度
-  // 抢先写成 rejected，条件更新冲突抛普通 Error。conflictOrRethrow 按
+  // Core 写库（transitionAssignmentAndJobWithEntries）前那条 pending 被
+  // 调度抢先写成 rejected，条件更新冲突抛普通 Error。conflictOrRethrow 按
   // 快照对比判 409（重读后最后一条是 rejected，allowsIntent("withdraw")
   // 本来也放行，没有 before 判定就会把冲突冒成 500）。
   it("写库前那条 pending 被调度抢先写成 rejected（并发冲突）：409，状态不变、不记账、不冒 500（#812）", async () => {
@@ -2688,15 +2798,16 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
       await workerRouteState.repo!.listLedgerEntries()
     ).length;
     const repo = workerRouteState.repo!;
-    const original = repo.transitionAssignmentWithEntries.bind(repo);
+    const original =
+      repo.transitionAssignmentAndJobWithEntries.bind(repo);
     const rejectWrite = repo.transitionAssignment.bind(repo);
     // 只拦截 Core 的那一次转移 + 记账：先按 autoRejectVariationDue 的
     // 写法把超时的 pending 落成 rejected，再按 Core 的原参数调原方法
     // ——precondition 已不满足，返回 undefined，Core 抛冲突错误
     //（acceptance.ts 的 withdrawAfterRejectedVariation）。
     const spy = vi
-      .spyOn(repo, "transitionAssignmentWithEntries")
-      .mockImplementationOnce(async (next, expected, entries) => {
+      .spyOn(repo, "transitionAssignmentAndJobWithEntries")
+      .mockImplementationOnce(async (next, expected, jobTo, entries) => {
         const stored = await repo.getAssignment(next.id);
         expect(stored).toBeDefined();
         await rejectWrite(
@@ -2707,7 +2818,7 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
           ),
           preconditionOf("checkedIn", stored!),
         );
-        return original(next, expected, entries);
+        return original(next, expected, jobTo, entries);
       });
 
     const result = (await action(
@@ -2819,17 +2930,18 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
       const repo = workerRouteState.repo!;
       const entriesBefore = (await repo.listLedgerEntries()).length;
-      const original = repo.transitionAssignmentWithEntries.bind(repo);
+      const original =
+        repo.transitionAssignmentAndJobWithEntries.bind(repo);
       // 只拦截路由这次 Core 的转移 + 记账：先让竞争方（另一个标签页）
       // 走完整退出（嵌套调用是 spy 的第二次、不再被
       // mockImplementationOnce 拦截，走原方法），再按原参数调原方法
-      // ——precondition 已不满足（状态已是 withdrawn），返回 undefined，
-      // Core 抛冲突错误（acceptance.ts）。
+      // ——precondition 已不满足（状态已是 withdrawn、Job 已转
+      // cancelled），返回 undefined，Core 抛冲突错误（acceptance.ts）。
       const spy = vi
-        .spyOn(repo, "transitionAssignmentWithEntries")
-        .mockImplementationOnce(async (next, expected, entries) => {
+        .spyOn(repo, "transitionAssignmentAndJobWithEntries")
+        .mockImplementationOnce(async (next, expected, jobTo, entries) => {
           await marketplace.withdrawAfterRejectedVariation("worker-1", next.id);
-          return original(next, expected, entries);
+          return original(next, expected, jobTo, entries);
         });
 
       const result = (await action(

@@ -29,6 +29,11 @@ export default [
     // Requester 的通知列表页（#654，站内通知 4b）。
     route("requester/notifications", "routes/requester.notifications.tsx"),
   ]),
+  // 个人 Requester 的付款页（#1011，#520 拆）：登记在 Requester 布局之外——
+  // 布局 loader 的 requireRole(request, "requester") 会让 Worker / Operator
+  // 得 403，本页要求对非本人统一 404（不暴露 id 与状态）；布局外的页面
+  // 没有通知铃铛，这一点聊天页也一样，可以接受。
+  route("requester/jobs/:jobId/pay", "routes/requester.jobs.$jobId.pay.tsx"),
   // /operator 本身 302 到 /operator/categories：与 /requester 同理登记在
   // 布局之外，避免布局 loader（权限门禁）与页面 loader 的 redirect / 403
   // 竞争完成顺序（见上）。
