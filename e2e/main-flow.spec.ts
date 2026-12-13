@@ -4687,6 +4687,9 @@ test.describe.serial("主链路", () => {
   // 时库里没有 favorite、也没有 senior / certified 候选，两段都会被跳过
   //（#736 的规则），所以阶段记录发布后直接写库拨进 Priority Window。
   // 收尾恢复 tier_rules 起场快照（run.ts 的 cleanup 也会恢复一次）。
+  // Category 用 delivery：#384 已把 worker-1 的 Category 改成只剩第一项
+  //（delivery，半径 15km），general-repair 的单对它不可见（#387，详情页
+  // 404）；Mount Wellington 仍在 15km 内，worker-2 是种子的全部 Category。
   test("worker-2 Priority Window 内抢单被拒：alert 显示 openPhase 文案，certified 的 worker-1 同一时刻能抢（#1049）", async () => {
     const originalRules = (await repo.listTierRules()).map((rule) => ({
       ...rule,
@@ -4713,7 +4716,11 @@ test.describe.serial("主链路", () => {
         reviewedAt: new Date(),
         submittedAt: new Date(),
       });
-      const job = await publishE2eJob("requester-1", "E2E priority window job");
+      const job = await publishE2eJob(
+        "requester-1",
+        "E2E priority window job",
+        "delivery",
+      );
       await repo.saveJobOpenPhase(job.id, {
         favoriteUntil: new Date(Date.now() - 60_000),
         priorityUntil: new Date(Date.now() + 10 * 60_000),
