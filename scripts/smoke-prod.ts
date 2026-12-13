@@ -576,6 +576,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/credentials",
       // Worker 的通知列表页（#654）。
       "/worker/notifications",
+      // Worker 的收入页（#686 拆 1/3）。
+      "/worker/earnings",
       // Assignment 聊天页（#105）。
       "/assignments/x/chat",
       // Stripe webhook（#860）：只有 action 的资源路由，GET 返回 4xx、无 body。

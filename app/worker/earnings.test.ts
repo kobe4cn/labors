@@ -1,0 +1,271 @@
+// workerEarnings（#686 拆 1/3）：Worker 收入页的汇总口径——锁定中、待打款、
+// 未结 Recovery、已打款累计与本人 Payout 记录（倒序）。数据手写（写法照
+// app/core/payout-summary.test.ts），不走 Repository：这里测的是纯函数对
+// 账本快照 / Assignment 状态 / Payout 批次的汇总规则，不测存取。
+// 覆盖（验收 1 的六种情况）：没有任何数据；只有锁定中；Acceptance 后进入
+// 待打款；Payout 之后进入已打款累计、待打款清零；有 Recovery 扣回（余额与
+// 下一次扣回额与 planPayout 一致，没有欠款时为 0）；Dispute 未结案仍计入
+// 锁定中。另测：withdrawn 不计入、SECURED 为 0 的 disputed 不计入、扣回后
+// PAYABLE 为负按 0、payouts 倒序、别人的 Assignment / Payout 行不出现、
+// recovered 缺（老数据）或为 0 时不写这个键。
+import { describe, expect, it } from "vitest";
+
+import type { LedgerEntry } from "../core/ledger";
+import { planPayout } from "../core/payout-summary";
+import type { Assignment, AssignmentStatus } from "../core/ports";
+import type { Payout, PayoutLine } from "../core/ports";
+
+import { workerEarnings } from "./earnings";
+
+const NOW = new Date("2027-01-10T08:00:00Z");
+
+function entry(
+  from: string,
+  to: string,
+  amount: number,
+  at: Date = NOW,
+): LedgerEntry {
+  return { id: crypto.randomUUID(), at, from, to, amount, memo: "test" };
+}
+
+function assignment(
+  workerId: string,
+  jobId: string,
+  status: AssignmentStatus,
+): Assignment {
+  return {
+    id: `assignment:${workerId}:${jobId}:${status}`,
+    jobId,
+    workerId,
+    requesterId: "requester-1",
+    status,
+    grabbedAt: NOW,
+    variations: [],
+    rejections: [],
+  };
+}
+
+function line(workerId: string, amount: number, recovered?: number): PayoutLine {
+  return {
+    workerId,
+    amount,
+    ...(recovered === undefined ? {} : { recovered }),
+    reference: "ref-test",
+  };
+}
+
+function payout(
+  id: string,
+  at: Date,
+  lines: PayoutLine[],
+): Payout {
+  return { id, at, operatorId: "operator-1", lines };
+}
+
+describe("workerEarnings：验收 1 的六种情况", () => {
+  it("没有任何数据：全 0、没有 Payout 行", () => {
+    expect(workerEarnings("w1", [], [], [])).toEqual({
+      locked: 0,
+      payable: 0,
+      recoveryOutstanding: 0,
+      recoveryNextDeduction: 0,
+      paidTotal: 0,
+      payouts: [],
+    });
+  });
+
+  it("只有锁定中：进行中的单把 SECURED 余额算进 locked，其余为 0", () => {
+    const entries = [entry("REQUESTER:r1", "SECURED:job-1", 12_000)];
+    const assignments = [assignment("w1", "job-1", "grabbed")];
+
+    expect(workerEarnings("w1", assignments, entries, [])).toMatchObject({
+      locked: 12_000,
+      payable: 0,
+      paidTotal: 0,
+    });
+  });
+
+  it("Acceptance 后进入待打款：SECURED 全额转入 PAYABLE，locked 归 0", () => {
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 12_000),
+      entry("SECURED:job-1", "PAYABLE:w1", 12_000),
+    ];
+    const assignments = [assignment("w1", "job-1", "accepted")];
+
+    expect(workerEarnings("w1", assignments, entries, [])).toMatchObject({
+      locked: 0,
+      payable: 12_000,
+      paidTotal: 0,
+    });
+  });
+
+  it("Payout 之后进入已打款累计、待打款清零", () => {
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 12_000),
+      entry("SECURED:job-1", "PAYABLE:w1", 12_000),
+      entry("PAYABLE:w1", "PAIDOUT:w1", 12_000),
+    ];
+    const payouts = [payout("po-1", NOW, [line("w1", 12_000)])];
+
+    expect(
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, payouts),
+    ).toMatchObject({
+      payable: 0,
+      paidTotal: 12_000,
+      payouts: [{ id: "po-1", amount: 12_000 }],
+    });
+  });
+
+  it("有 Recovery 扣回：未结余额与下一次扣回额都与 planPayout 一致；没有欠款时都为 0", () => {
+    const entries = [
+      entry("SECURED:job-1", "PAYABLE:w1", 10_000),
+      // w1 欠 8_000：下次打款扣 min(8_000, floor(10_000 / 2)) = 5_000
+      entry("RECOVERY:w1", "GUARANTEE", 8_000),
+    ];
+    const planLine = planPayout(entries).lines.find((l) => l.workerId === "w1");
+
+    expect(planLine).toBeDefined();
+    expect(
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, []),
+    ).toMatchObject({
+      recoveryOutstanding: 8_000,
+      recoveryNextDeduction: planLine!.recovered,
+    });
+
+    // 没有欠款：两项都是 0（页面不渲染未结 Recovery 这一栏）
+    const noDebt = [entry("SECURED:job-1", "PAYABLE:w1", 10_000)];
+    expect(
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], noDebt, []),
+    ).toMatchObject({ recoveryOutstanding: 0, recoveryNextDeduction: 0 });
+  });
+
+  it("Dispute 未结案仍计入锁定中：disputed 的单取 SECURED 余额", () => {
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 9_000),
+      entry("REQUESTER:r1", "SECURED:job-2", 6_000),
+    ];
+    const assignments = [
+      assignment("w1", "job-1", "grabbed"),
+      assignment("w1", "job-2", "disputed"),
+    ];
+
+    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(15_000);
+  });
+});
+
+describe("workerEarnings：锁定中的排除项", () => {
+  it("withdrawn 的 Assignment 不计入锁定中（SECURED 留给这单后来的接单人）", () => {
+    const entries = [entry("REQUESTER:r1", "SECURED:job-1", 12_000)];
+    // w1 开始前放弃、w2 后来接了：同一笔 SECURED 被两条 Assignment 指到，
+    // 只数 w2 自己那条进行中的。
+    const assignments = [
+      assignment("w1", "job-1", "withdrawn"),
+      assignment("w2", "job-1", "grabbed"),
+    ];
+
+    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(0);
+    expect(workerEarnings("w2", assignments, entries, []).locked).toBe(12_000);
+  });
+
+  it("资金类裁决后 SECURED 为 0 的 disputed 不计入（只看状态会多算）", () => {
+    // 裁决退款：SECURED 已转出（GUARANTEE 先行赔付），余额为 0
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 12_000),
+      entry("SECURED:job-1", "GUARANTEE", 12_000),
+    ];
+    const assignments = [assignment("w1", "job-1", "disputed")];
+
+    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(0);
+  });
+
+  it("别人的进行中的单不进本人的 locked（按 workerId 过滤）", () => {
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 12_000),
+      entry("REQUESTER:r1", "SECURED:job-2", 5_000),
+    ];
+    const assignments = [
+      assignment("w1", "job-1", "grabbed"),
+      assignment("w2", "job-2", "checkedIn"),
+    ];
+
+    expect(workerEarnings("w1", assignments, entries, []).locked).toBe(12_000);
+    expect(workerEarnings("w2", assignments, entries, []).locked).toBe(5_000);
+  });
+});
+
+describe("workerEarnings：待打款与 Recovery 的边界", () => {
+  it("扣回后 PAYABLE 为负按 0（负余额是未结，不在待打款里）", () => {
+    const entries = [
+      entry("RECOVERY:w1", "GUARANTEE", 8_000),
+      // Recovery 扣回：PAYABLE 被转入 RECOVERY 后余额为负
+      entry("PAYABLE:w1", "RECOVERY:w1", 3_000),
+    ];
+
+    expect(
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, [])
+        .payable,
+    ).toBe(0);
+  });
+
+  it("本人的多张单合计：进行中的 SECURED 与待打款分别相加", () => {
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 12_000),
+      entry("REQUESTER:r1", "SECURED:job-2", 8_000),
+      entry("SECURED:job-2", "PAYABLE:w1", 8_000),
+    ];
+    const assignments = [
+      assignment("w1", "job-1", "checkedIn"),
+      assignment("w1", "job-2", "accepted"),
+    ];
+
+    expect(
+      workerEarnings("w1", assignments, entries, []),
+    ).toMatchObject({ locked: 12_000, payable: 8_000 });
+  });
+});
+
+describe("workerEarnings：Payout 记录", () => {
+  it("payouts 倒序：最新的在前（Repository 按写入序升序返回）", () => {
+    const payouts = [
+      payout("po-1", new Date("2027-01-03T08:00:00Z"), [line("w1", 5_000, 1_000)]),
+      payout("po-2", new Date("2027-01-10T08:00:00Z"), [line("w1", 6_000)]),
+    ];
+
+    const result = workerEarnings("w1", [], [], payouts);
+
+    expect(result.payouts.map((row) => row.id)).toEqual(["po-2", "po-1"]);
+    // 已打款累计 = 各次实付之和
+    expect(result.paidTotal).toBe(11_000);
+  });
+
+  it("另一个 Worker 的 Payout 行不出现；同一次批次里有本人和别人才只取本人那行", () => {
+    const payouts = [
+      payout("po-1", NOW, [line("w2", 7_000)]),
+      payout("po-2", new Date("2027-01-09T08:00:00Z"), [
+        line("w1", 6_000, 2_000),
+        line("w2", 9_000),
+      ]),
+    ];
+
+    const result = workerEarnings("w1", [], [], payouts);
+
+    expect(result.payouts).toEqual([
+      { id: "po-2", at: new Date("2027-01-09T08:00:00Z"), amount: 6_000, recovered: 2_000 },
+    ]);
+    expect(result.paidTotal).toBe(6_000);
+  });
+
+  it("recovered 缺（老数据）或为 0 时不写这个键", () => {
+    const payouts = [
+      payout("po-1", new Date("2027-01-03T08:00:00Z"), [line("w1", 5_000)]),
+      payout("po-2", new Date("2027-01-10T08:00:00Z"), [line("w1", 6_000, 0)]),
+    ];
+
+    const result = workerEarnings("w1", [], [], payouts);
+
+    expect(result.payouts).toHaveLength(2);
+    for (const row of result.payouts) {
+      expect("recovered" in row).toBe(false);
+    }
+  });
+});

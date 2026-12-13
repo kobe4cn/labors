@@ -244,4 +244,21 @@ export default {
   //（未续期的）过期时出现。
   "worker.me.credentialsLink": "My credentials",
   "worker.me.credentialsAttention": "Needs attention",
+  // 收入页（#686 拆 1/3）：汇总四个数与本人的 Payout 记录。Recovery
+  // 措辞参照 worker.assignments.recovery.*。
+  "worker.earnings.metaTitle": "Earnings · Labors",
+  "worker.earnings.title": "Earnings",
+  "worker.earnings.locked": "Locked in assignments",
+  "worker.earnings.payable": "Ready for payout",
+  "worker.earnings.recoveryOutstanding": "Outstanding Recovery",
+  "worker.earnings.paidTotal": "Total paid out",
+  "worker.earnings.recovery.title": "Outstanding Recovery balance",
+  "worker.earnings.recovery.next": "Your next payout will deduct:",
+  "worker.earnings.payouts.title": "Payout history",
+  "worker.earnings.payouts.column.date": "Date",
+  "worker.earnings.payouts.column.amount": "Amount paid",
+  "worker.earnings.payouts.column.recovered": "Recovered",
+  "worker.earnings.payouts.empty": "No payouts yet.",
+  "worker.earnings.payouts.emptyDescription":
+    "Each payout will appear here with its date and amount paid.",
 } as const;
