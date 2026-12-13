@@ -8,7 +8,7 @@ import type {
   SmsSender,
   Translator,
 } from "../ports";
-import { assertNotificationPageLimit } from "../ports";
+import { assertNotificationPageLimit, pickNotificationEvent } from "../ports";
 
 function copyNotification(notification: Notification): Notification {
   return {
@@ -39,7 +39,8 @@ export class FakeNotifier implements Notifier {
     this.items.push({
       id: String((this.nextId += 1)),
       userId,
-      event: { ...event },
+      // 写入侧按 kind 白名单挑字段（#1053），多余字段不进 items。
+      event: pickNotificationEvent(event),
       createdAt: this.now(),
       readAt: null,
     });
