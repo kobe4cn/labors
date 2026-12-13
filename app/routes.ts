@@ -87,6 +87,9 @@ export default [
     "assignments/:assignmentId/chat",
     "routes/assignments.$assignmentId.chat.tsx",
   ),
+  // Stripe webhook（#860，真实收款 5d/11）：Stripe 服务器调用的资源路由，
+  // 只有 action、没有页面（先例 healthz）；登记在兜底路由之前。
+  route("payments/stripe/webhook", "routes/payments.stripe.webhook.ts"),
   // 未匹配 URL 的兜底（#154）：splat 优先级最低，已登记路由不受影响；让未
   // 匹配 URL 也走 root loader（界面语言生效），loader 抛 404 冒泡到 root
   // ErrorBoundary 出正式错误页（app/routes/not-found.tsx）。
