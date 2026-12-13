@@ -242,6 +242,34 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     expect((await repo.getJobPayment(job.id))?.status).toBe("pending");
     expect(await repo.listLedgerEntries()).toEqual([]);
   });
+
+  // #859：recoverFailedJobPayment 与 settle 同款手工回滚——账本写入
+  // 注入失败时 Job、付款记录、账本三样一起恢复原样。
+  it("failNextLedgerAppend：recover 回滚——Job 回到 paymentFailed、付款记录回到 failed、账本没多；重试只记一次", async () => {
+    const repo = new InMemoryRepository();
+    const job = await repo.saveJobAwaitingPayment(awaitingPaymentJob(), {
+      price: 10_001,
+      fee: 530,
+    });
+    await repo.setJobPaymentIntent(job.id, "pi_859_recover");
+    expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+
+    repo.failNextLedgerAppend();
+    await expect(
+      repo.recoverFailedJobPayment(job.id, "pi_859_recover", secureEntries(job.id)),
+    ).rejects.toThrow(/ledger append failed/);
+    expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("failed");
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（故障一次后钩子自动复位）：三步一起落库，只记一次
+    expect(
+      await repo.recoverFailedJobPayment(job.id, "pi_859_recover", secureEntries(job.id)),
+    ).toBe(true);
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
 });
 
 // #629 审查补测：fake 的 transitionAssignmentAndJobWithEntries 在账本写入

@@ -234,4 +234,47 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     }
     return true;
   }
+
+  async recoverFailedJobPayment(
+    jobId: string,
+    paymentIntentId: string,
+    entries: NewLedgerEntry[],
+  ): Promise<boolean> {
+    const previous = this.jobs.get(jobId);
+    const previousPayment = this.jobPayments.get(jobId);
+    // 三项检查（paymentFailed、付款记录存在、intent 一致）全部同步
+    // 做，检查与写入之间不能 await（同 settleJobPayment）：并发的重放
+    // 会看到已推进的状态而返回 false，不重复记账。
+    if (
+      previous === undefined ||
+      previous.status !== "paymentFailed" ||
+      previousPayment === undefined ||
+      previousPayment.paymentIntentId !== paymentIntentId
+    ) {
+      return false;
+    }
+    // 同 PG 一个事务的语义：状态、付款记录先改，账本随后写，账本写入
+    // 抛错（测试用 failNextLedgerAppend 注入）时三样一起回滚。全程
+    // 同步，没有 await。
+    this.jobs.set(jobId, copyJob({ ...previous, status: "open" }));
+    this.jobPayments.set(
+      jobId,
+      copyJobPayment({ ...previousPayment, status: "succeeded" }),
+    );
+    const appended: LedgerEntry[] = [];
+    try {
+      for (const entry of entries) {
+        const saved: LedgerEntry = { ...entry, id: crypto.randomUUID() };
+        this.appendLedger(saved);
+        appended.push(saved);
+      }
+    } catch (error) {
+      this.jobs.set(jobId, previous);
+      this.jobPayments.set(jobId, previousPayment);
+      // 撤回本次已落的账目：方法全程同步，尾部这些就是本次写的
+      this.ledger.splice(this.ledger.length - appended.length, appended.length);
+      throw error;
+    }
+    return true;
+  }
 }

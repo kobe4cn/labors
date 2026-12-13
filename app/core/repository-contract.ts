@@ -2527,6 +2527,120 @@ export function repositoryContract(
       expect((await repo.getJob(open.id))?.status).toBe("open");
     });
 
+    it("recoverFailedJobPayment：intent 一致时 paymentFailed 转 open、付款记录转 succeeded 并记两笔账；重放返回 false 且不再记账（#859）", async () => {
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+      await repo.setJobPaymentIntent(job.id, "pi_859_recover");
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_859_recover", entries),
+      ).toBe(true);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(await repo.getJobPayment(job.id)).toMatchObject({
+        jobId: job.id,
+        paymentIntentId: "pi_859_recover",
+        status: "succeeded",
+      });
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // 重放（webhook 重投）：返回 false，什么都不写
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_859_recover", entries),
+      ).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+    });
+
+    it("recoverFailedJobPayment 条件不满足：intent 不一致、付款记录没有 intent、Job 不是 paymentFailed（含不存在）都返回 false 且什么都不写（#859）", async () => {
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+      await repo.setJobPaymentIntent(job.id, "pi_859_mine");
+
+      // intent 不一致：连 pendingPayment 都没推进
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_859_other", entries),
+      ).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
+
+      // intent 一致但 Job 不是 paymentFailed（还在 pendingPayment）
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_859_mine", entries),
+      ).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
+
+      // Job 已是 paymentFailed、记录有 intent，但传入的 intent 不同：
+      // 只有「比值」才能挡住（#1000 验收补：此前只要求记录里有 intent
+      // 的变异在 Fake 与 PG 都能存活）。
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_859_other", entries),
+      ).toBe(false);
+      expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
+      expect((await repo.getJobPayment(job.id))?.status).toBe("failed");
+
+      // 付款记录没有 intent（webhook 先到、setJobPaymentIntent 还没写）
+      const noIntent = await awaitingPaymentJob(repo, 2);
+      expect(
+        await repo.settleJobPayment(noIntent.job.id, "failed", []),
+      ).toBe(true);
+      expect(
+        await repo.recoverFailedJobPayment(
+          noIntent.job.id,
+          "pi_859_any",
+          noIntent.entries,
+        ),
+      ).toBe(false);
+      expect((await repo.getJob(noIntent.job.id))?.status).toBe("paymentFailed");
+
+      // id 不存在
+      expect(
+        await repo.recoverFailedJobPayment("missing", "pi_859_mine", entries),
+      ).toBe(false);
+
+      expect(await repo.listLedgerEntries()).toEqual([]);
+    });
+
+    it("同一 Job 并发 settle failed 与 succeeded+recover（webhook 乱序，#519 决定 A）：两种先后顺序 Job 都转 open、付款记录 succeeded、账本恰好两笔（#859）", async () => {
+      // 模拟 core 的调用顺序（confirmJobPayment 传一致 intent）：
+      // settle succeeded 没够着（返回 false）时补 recover。两种先后
+      // 顺序各跑一次，无论哪边先落，最终都是 open + 恰好两笔分录。
+      const confirmSucceeded = async (
+        jobId: string,
+        paymentIntentId: string,
+        entries: NewLedgerEntry[],
+      ) => {
+        if (!(await repo.settleJobPayment(jobId, "succeeded", entries))) {
+          await repo.recoverFailedJobPayment(jobId, paymentIntentId, entries);
+        }
+      };
+
+      // 顺序一：failed 先到（先落），succeeded 侧靠 recover 补上
+      const first = await awaitingPaymentJob(repo, 1);
+      await repo.setJobPaymentIntent(first.job.id, "pi_859_race1");
+      await Promise.all([
+        repo.settleJobPayment(first.job.id, "failed", []),
+        confirmSucceeded(first.job.id, "pi_859_race1", first.entries),
+      ]);
+      expect((await repo.getJob(first.job.id))?.status).toBe("open");
+      expect((await repo.getJobPayment(first.job.id))?.status).toBe(
+        "succeeded",
+      );
+      expect(await repo.listLedgerEntries()).toHaveLength(2);
+
+      // 顺序二：succeeded 先到，failed 侧条件没够着、什么都不写
+      const second = await awaitingPaymentJob(repo, 2);
+      await repo.setJobPaymentIntent(second.job.id, "pi_859_race2");
+      await Promise.all([
+        confirmSucceeded(second.job.id, "pi_859_race2", second.entries),
+        repo.settleJobPayment(second.job.id, "failed", []),
+      ]);
+      expect((await repo.getJob(second.job.id))?.status).toBe("open");
+      expect((await repo.getJobPayment(second.job.id))?.status).toBe(
+        "succeeded",
+      );
+      expect(await repo.listLedgerEntries()).toHaveLength(4);
+    });
+
     it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {
       const { job, refund } = await openJobWithRefunds(repo);
       const results = await Promise.all([
@@ -3569,6 +3683,102 @@ export function repositoryContract(
         role: "member",
       });
       expect("paymentLimitCents" in readded).toBe(false);
+    });
+
+    it("paymentLimitCents 的 list 键级形状：清空后 list 里也没有键；同 org 一人有上限一人没有的混合形状；同用户在两个 org 只改一个互不影响（#865）", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const admin = await repo.createUser({
+        phone: "+64211234582",
+        role: "requester",
+      });
+      const u1 = await repo.createUser({
+        phone: "+64211234583",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234584",
+        role: "requester",
+      });
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const otherOrg = await repo.createOrganization({
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u2.id,
+        role: "member",
+      });
+      // 同一用户 u1 也是另一个 org 的成员：上限是每个 (org, member)
+      // 一格，不是 Member 的属性。
+      await repo.addOrganizationMember({
+        orgId: otherOrg.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: otherOrg.id,
+        userId: u1.id,
+        role: "member",
+      });
+
+      // 只给 u1 设上限：list 返回混合形状——有键的行带值，没键的行
+      // 键不存在（toEqual 会忽略值为 undefined 的属性，键级形状只能
+      // 用 in 断言，#989 验收留下的缺口）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, 300_000),
+      ).toBe(true);
+      const listed = await repo.listOrganizationMembers(org.id);
+      expect(listed).toHaveLength(3);
+      const u1Row = listed.find((m) => m.userId === u1.id);
+      expect("paymentLimitCents" in u1Row!).toBe(true);
+      expect(u1Row!.paymentLimitCents).toBe(300_000);
+      for (const row of listed.filter((m) => m.userId !== u1.id)) {
+        expect("paymentLimitCents" in row).toBe(false);
+      }
+
+      // 只改 org：u1 在 otherOrg 的成员记录不受影响（键不存在）。
+      const inOtherOrg = await repo.getOrganizationMember(otherOrg.id, u1.id);
+      expect(inOtherOrg).toBeDefined();
+      expect("paymentLimitCents" in inOtherOrg!).toBe(false);
+
+      // 再给 u1 在 otherOrg 设一个不同的值，用来检验下面「只清 org」不会
+      // 波及 otherOrg（#999 验收补：跨 org 隔离此前只测了写、没测清空）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(
+          otherOrg.id,
+          u1.id,
+          700_000,
+        ),
+      ).toBe(true);
+
+      // 清空后：list 里同样没有这个键（不止 get 没有）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, null),
+      ).toBe(true);
+      for (const row of await repo.listOrganizationMembers(org.id)) {
+        expect("paymentLimitCents" in row).toBe(false);
+      }
+      // 只清了 org：u1 在 otherOrg 的上限原样保留。
+      expect(
+        (await repo.getOrganizationMember(otherOrg.id, u1.id))
+          ?.paymentLimitCents,
+      ).toBe(700_000);
     });
 
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
