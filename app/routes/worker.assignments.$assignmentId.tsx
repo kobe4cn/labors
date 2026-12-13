@@ -211,13 +211,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 只在 checkedIn 时下发：Check-in 后 Job 被 Requester 取消（#632）时
   // Assignment 转 withdrawn、最后一条 Variation 原样留在 pending（已失效），
   // 不能再显示「等待 Requester 批准」。与 Requester 页的判定一致。
-  let pendingVariation: { amount: string; note: string } | null = null;
+  let pendingVariation: {
+    amount: string;
+    note: string;
+    noteLang: string;
+    noteEn?: string;
+    translatedNote?: string;
+  } | null = null;
   if (assignment.status === "checkedIn" && hasPendingVariation(assignment)) {
     // hasPendingVariation 已保证最后一条存在且为 pending。
     const latest = assignment.variations[assignment.variations.length - 1];
     pendingVariation = {
       amount: formatNzd(latest.amount, lang),
       note: latest.note.text,
+      // 原文不是英文时带英文版本（#809 拆 3/3）：有约束力的版本，
+      // 页面主文字显示它并标注「以英文版本为准」。
+      noteLang: latest.note.lang,
+      ...(latest.noteEn === undefined ? {} : { noteEn: latest.noteEn }),
     };
   }
   // 最后一条 Variation 是否算作被拒（#403 拆 2/2 的展示前提）：与 action
@@ -256,6 +266,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.evidence === undefined
       ? undefined
       : await translateContent(assignment.evidence.note, lang);
+  // 待批准 Variation 说明的原文译文（#809 拆 3/3）：原文收进「原文」
+  // 展开区时按阅读者语言附译文。有英文版本且阅读者语言是 en 时不翻
+  // ——提出时缓存的译文基本等于 noteEn，展开后英文会出现两遍。没有
+  // noteEn 时照旧翻译（同语言自然返回 undefined）。串行 await（#806）。
+  if (
+    pendingVariation !== null &&
+    !(pendingVariation.noteEn !== undefined && lang === "en")
+  ) {
+    pendingVariation.translatedNote = await translateContent(
+      { text: pendingVariation.note, lang: pendingVariation.noteLang },
+      lang,
+    );
+  }
   return {
     lang,
     title: job.title,
@@ -1232,11 +1255,40 @@ export default function WorkerAssignmentPage() {
               {pendingVariation.amount}
             </span>
           </p>
-          {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
+          {/* 说明（#809 拆 3/3）：有英文版本（noteEn）时以英文为准——主
+              文字显示英文版本并标注，原文（含按阅读者语言的译文）收进
+              「原文」展开区；没有英文版本（原文是英文 / 旧数据）照旧用
+              TranslatedText（原文 + 译文）。TranslatedText 含块级元素和
+              <details>，不能放进 <p>。 */}
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.noteLabel")}
           </p>
-          <p className="whitespace-pre-line text-sm">{pendingVariation.note}</p>
+          <div className="text-sm">
+            {pendingVariation.noteEn !== undefined ? (
+              <div className="flex flex-col gap-1">
+                <p className="whitespace-pre-line">{pendingVariation.noteEn}</p>
+                <p className="text-xs text-muted-foreground">
+                  {t(lang, "common.translation.englishBinding")}
+                </p>
+                <details>
+                  <summary className="cursor-pointer text-xs text-muted-foreground underline">
+                    {t(lang, "common.translation.original")}
+                  </summary>
+                  <TranslatedText
+                    lang={lang}
+                    original={pendingVariation.note}
+                    translated={pendingVariation.translatedNote}
+                  />
+                </details>
+              </div>
+            ) : (
+              <TranslatedText
+                lang={lang}
+                original={pendingVariation.note}
+                translated={pendingVariation.translatedNote}
+              />
+            )}
+          </div>
           <p className="mt-3 text-[13px] text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.hint")}
           </p>
