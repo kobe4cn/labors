@@ -2318,7 +2318,14 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByAltText("Photo at pickup", { exact: true }),
     ).toHaveCount(1);
-    await expect(page.getByText("Picked up")).toHaveText(
+    // #1060：取货后状态徽章与时间线第 2 个节点也是取货文案。徽章用
+    // h1 里的嵌套 span 定位（时间线节点的 label、照片卡的时间标签
+    // 文字也含「Picked up」，getByText 会撞 strict mode）。
+    await expect(page.locator("h1 span span")).toHaveText("Picked up");
+    await expect(items.nth(1)).toContainText("Picked up");
+    await expect(
+      page.locator('h3:has-text("Photo at pickup") + p'),
+    ).toHaveText(
       /^Picked up\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
