@@ -159,6 +159,55 @@ export function disputeStoreContract(
       expect(await store.listAll()).toEqual([]);
     });
 
+    it("findByPhotoRef：命中引用该 ref 的记录，返回副本（#658）", async () => {
+      await store.recordRaise("assignment-1", {
+        jobId: "job-assignment-1",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: ["photo-1", "photo-2"],
+      });
+      await store.recordRaise("assignment-2", {
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-3"],
+      });
+
+      const found = await store.findByPhotoRef("photo-3");
+      expect(found).toEqual({
+        assignmentId: "assignment-2",
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-3"],
+      });
+      // 返回副本：调用方改动不影响存储（同 get）
+      found!.photoRefs.push("mutated");
+      expect(await store.get("assignment-2")).toEqual({
+        assignmentId: "assignment-2",
+        jobId: "job-assignment-2",
+        raisedBy: "worker-1",
+        statement: { text: "Stain is still there.", lang: "en" },
+        photoRefs: ["photo-3"],
+      });
+    });
+
+    it("findByPhotoRef：未命中与 ref 前缀都不命中，返回 undefined（#658）", async () => {
+      await store.recordRaise("assignment-1", {
+        jobId: "job-assignment-1",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: ["photo-1"],
+      });
+
+      // 未知 ref
+      expect(await store.findByPhotoRef("photo-missing")).toBeUndefined();
+      // 一条记录 ref 的前缀不算命中（逐条完整相等，不是子串匹配）
+      expect(await store.findByPhotoRef("photo")).toBeUndefined();
+      // 还没有任何记录引用时同样 undefined
+      expect(await store.findByPhotoRef("photo-1x")).toBeUndefined();
+    });
+
     it("submitVerdict：未提交过时写入裁决与提交留痕，其余字段不变", async () => {
       const created = await store.create(newRecord("assignment-1"));
       const next = await store.submitVerdict("assignment-1", {

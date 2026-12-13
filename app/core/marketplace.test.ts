@@ -3473,6 +3473,53 @@ describe("Abandonment（#631）", () => {
     expect(sumOfAll).toBe(0);
   });
 
+  it("#777 决定 A：开始前放弃回到 open 的 Job 再被 Requester 取消：Service Fee 随 Job 价格照退、Worker 与平台都不留钱", async () => {
+    const { marketplace, clock, job, assignment } =
+      await grabbedPlumbingAssignment();
+    // clock 停在 NOW（12-08 08:00Z），窗口开始是 12-09 08:00Z：默认即「开始前」。
+    clock.advance(60_000);
+    const abandonedAt = clock.now();
+
+    const abandoned = await marketplace.abandon("w1", assignment.id);
+    expect(abandoned).toMatchObject({ status: "withdrawn", abandonedAt });
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+
+    const cancelled = await marketplace.cancelJob("r1", job.id);
+
+    expect(cancelled).toMatchObject({ status: "cancelled" });
+    expect(await marketplace.getJob(job.id)).toMatchObject({
+      status: "cancelled",
+    });
+    // 发布两笔 + 退款恰好两笔（取消发生在放弃后的同一时钟时刻）
+    const entries = await marketplace.getLedger();
+    expect(entries).toHaveLength(4);
+    expect(entries.slice(2)).toEqual([
+      expect.objectContaining({
+        at: abandonedAt,
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 10_000,
+        jobId: job.id,
+        memo: "Refund Secured Amount",
+      }),
+      expect.objectContaining({
+        at: abandonedAt,
+        from: "FEE",
+        to: "REQUESTER:r1",
+        amount: 530,
+        jobId: job.id,
+        memo: "Refund Service Fee",
+      }),
+    ]);
+    // 整单退干净：托管、Service Fee、Requester 余额归零，Worker 不留钱
+    const after = balances(entries);
+    expect(after.get(`SECURED:${job.id}`)).toBe(0);
+    expect(after.get("FEE")).toBe(0);
+    expect(after.get("REQUESTER:r1")).toBe(0);
+    expect(after.get("PAYABLE:w1") ?? 0).toBe(0);
+    expect(after.get("PAIDOUT:w1") ?? 0).toBe(0);
+  });
+
   it("Check-in 后、窗口开始后放弃：Job 同样转 expired；待批准 Variation 不挡（#632 同款），退款按托管净额算、待批准的追加不退", async () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();

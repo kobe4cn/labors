@@ -38,7 +38,8 @@ import { preconditionOf, recipientsFor } from "./shared";
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
  * 并发上限、#624 缺少 Job 要求的 Credential、#898 的 Reliability
- * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）。
+ * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）、
+ * #1049 的 Priority Window 内 Tier 不够（由命令层判定抛出）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
@@ -46,7 +47,8 @@ export type GrabRejectedCode =
   | "credentialMissing"
   | "suspended"
   | "reliabilityLow"
-  | "priceChanged";
+  | "priceChanged"
+  | "openPhase";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -61,6 +63,8 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "worker's reliability score is below the minimum to grab",
   priceChanged:
     "job price changed since the worker viewed it",
+  openPhase:
+    "job is still in its priority window for higher-tier workers",
 };
 
 /**
@@ -135,7 +139,10 @@ export interface AssignmentCommands {
    * 且与 Job 当前价格不一致时抛 GrabRejectedError（code priceChanged，
    * #961，防改价竞争；#854 起比价移进 claimJob 的原子段，与重叠、并发
    * 上限同段，报在 Credential / Reliability 之后）。五者 Job 都保持
-   * open。界面提示在 #483。
+   * open。界面提示在 #483。#1049 的 openPhase（Priority Window 内
+   * Tier 不够、非该 owner 的 Favorite）不由本 core grab 抛：它在命令层
+   *（app/auth/commands.ts 的 grab）用 openPhaseAccessFor 判为 waiting
+   * 时抛，同样 Job 保持 open。
    */
   grab(
     workerId: string,
