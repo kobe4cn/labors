@@ -257,9 +257,15 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "这位 Worker 已无法在这里标记，刷新后查看最新状态。",
   // 个人 Requester 的付款页（#1011，#520 拆）：三行金额的标签复用术语键
   // （common.term.*、common.price.total，同详情页的 priceLabels）。
+  // #1012 起 Payment Element 与提示也走字典（提交按钮 / 提交中 / 通用
+  // 错误 / 暂时无法付款）。
   "requester.pay.metaTitle": "支付这一单 · Labors",
   "requester.pay.title": "支付这一单",
   "requester.pay.description": "付款前请核对以下金额。",
+  "requester.pay.submit": "立即支付",
+  "requester.pay.submitting": "正在处理付款…",
+  "requester.pay.error": "付款没有完成，请核对付款信息后重试。",
+  "requester.pay.unavailable": "在线支付暂时不可用，请稍后再试。",
 };
 
 export default zhCN;

@@ -42,6 +42,7 @@ import type {
 } from "../core/ports";
 import type {
   WarrantyClaimStatus,
+  WarrantyRecoveryEvent,
   WarrantyRepairStatus,
 } from "../core/warranty-claim";
 import type { RecoveryActionKind } from "../core/recovery-actions";
@@ -458,6 +459,34 @@ export const disputeLossEvents = pgTable(
   },
   // 按 Worker 查（Reliability 计算按 Worker 汇总），照 warranty_claims。
   (table) => [index("dispute_loss_events_worker_id_idx").on(table.workerId)],
+);
+
+/**
+ * Warranty Recovery 事件（#1046，GLOSSARY「Recovery」）：Guarantee 赔付
+ * （source = 'guarantee'）或另派返修经 Requester 确认（source =
+ * 'reassignedRepair'）产生 Recovery 的那一刻，与状态流转、账本分录在
+ * 同一次原子写入里记一条，供 Reliability 扣分（#19）按 worker_id 查。
+ * 赔付后 Claim 变 guaranteed、确认会覆盖 closed_at，事后读表分不清原来
+ * 是拒绝还是超时，所以 cause 只能由命令层在写入那一刻落（#335 decided；
+ * PG 的 UPDATE ... RETURNING 拿到的是新值，适配器不能自己推）。
+ * worker_id 是 Claim 的原 Worker；不设外键，事件只追加不回改。
+ */
+export const warrantyRecoveryEvents = pgTable(
+  "warranty_recovery_events",
+  {
+    seq: bigserial("seq", { mode: "number" }).primaryKey(),
+    claimId: text("claim_id").notNull(),
+    workerId: text("worker_id").notNull(),
+    cause: text("cause")
+      .$type<WarrantyRecoveryEvent["cause"]>()
+      .notNull(),
+    source: text("source")
+      .$type<WarrantyRecoveryEvent["source"]>()
+      .notNull(),
+    at: at("at"),
+  },
+  // 按 Worker 查（Reliability 扣分按 Worker 汇总），照 dispute_loss_events。
+  (table) => [index("warranty_recovery_events_worker_id_idx").on(table.workerId)],
 );
 
 /**
