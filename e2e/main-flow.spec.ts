@@ -1607,7 +1607,9 @@ test.describe.serial("主链路", () => {
   // run.ts 起场会把 newcomer 并发上限放宽到 10（#482 决定 A：主链路里
   // worker-1 同时进行中的单最多 5 张，默认 3 会中途撞 concurrencyLimit），
   // 所以开场看到的是 10 不是默认 3；收场把开场读到的规则原样写回去——
-  // 写回默认 3 会挡住后面步骤的抢单，恢复放宽值由 run.ts 的 cleanup 做。
+  // 写回默认 3 会挡住后面步骤的抢单，撤掉放宽由 run.ts 的 cleanup 做：
+  // 复用库写回起场放宽前的快照（库里可能有自定义规则，不一定是默认），
+  // 临时库直接 DROP，不用恢复。
   test("Operator 配置 Tier 规则：改完成单数保存生效、并发上限 0 被挡（#604）", async () => {
     const page = operatorPage!;
     const initialRules = await repo.listTierRules();
