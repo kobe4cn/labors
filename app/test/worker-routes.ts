@@ -11,7 +11,12 @@ import {
 } from "../core/fakes";
 import { withInstantPayment } from "../core/fakes/instant-payment";
 import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
-import { createDisputes, type Disputes, InMemoryDisputeStore } from "../core/dispute";
+import {
+  createDisputes,
+  type Disputes,
+  type DisputeStore,
+  InMemoryDisputeStore,
+} from "../core/dispute";
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
@@ -41,6 +46,11 @@ export const workerRouteState = {
   // Dispute 记录 store（#587）：marketplace 的 rateAssignment 与
   // getServerDisputes 共用同一个（与生产同构），与 repo 同轮重置。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
+  // marketplace 的 disputes 依赖桩（#635）：设了就代替 disputeStore 传给
+  // createMarketplace（getServerDisputes 不受影响，仍用完整 store）——
+  // 只需要固定 lossEventsForWorker 的返回时用，写法照
+  // app/core/marketplace.test.ts 的 lossEventsStub。
+  disputesStub: undefined as Pick<DisputeStore, "get" | "lossEventsForWorker"> | undefined,
   // 站内通知渠道（#654）：getServerNotifier 的 mock 从这里取——通知页
   // 测试往里 publish 造数据，marketplace 命令发的通知也落在这里；与
   // repo 同轮重建，用例之间不串数据。
@@ -66,6 +76,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.paymentAvailable = true;
   workerRouteState.disputes = undefined;
   workerRouteState.disputeStore = undefined;
+  workerRouteState.disputesStub = undefined;
   workerRouteState.notifier = new FakeNotifier();
   workerRouteState.translation.translator = new RecordingTranslator();
   workerRouteState.translation.cache = new InMemoryTranslationCache();
@@ -124,7 +135,9 @@ export async function workerRouteMarketplaceModule() {
         sms: new FakeSmsSender(),
         // #587：rateAssignment 读 Dispute 记录判断 disputed 的单是否
         // 结案；与 getServerDisputes 共用同一个 store（与生产同构）。
-        disputes: (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
+        // #635：disputesStub 设了就优先用它（固定败诉事件的用例）。
+        disputes: workerRouteState.disputesStub ??
+          (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
       }));
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。

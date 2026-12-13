@@ -198,6 +198,19 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.tier.minAverageRating": "平均分需达到",
   "worker.me.tier.requiresCredential": "需要平台核验的资质",
   "worker.me.tier.reachedTop": "已达最高档。",
+  // Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录；带日期的句子
+  // 按 Before 拆键（t 不支持插值，写法同 tier 的 jobsShort）。
+  "worker.me.reliability.section": "Reliability",
+  "worker.me.reliability.score": "Reliability 分数",
+  "worker.me.reliability.minScoreToGrab": "抢单要求的最低分数",
+  "worker.me.reliability.factors": "扣分记录",
+  "worker.me.reliability.empty": "暂无扣分记录。",
+  "worker.me.reliability.light": "轻度放弃",
+  "worker.me.reliability.heavy": "重度放弃",
+  "worker.me.reliability.afterStart": "开工后放弃",
+  "worker.me.reliability.disputeLoss": "争议败诉",
+  "worker.me.reliability.suspendedBefore": "暂停抢单至",
+  "worker.me.reliability.low": "Reliability 过低，暂时不能抢单。",
   // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或
   //（未续期的）过期时出现。
   "worker.me.credentialsLink": "我的资质",

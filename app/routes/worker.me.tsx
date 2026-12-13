@@ -11,6 +11,10 @@
 //（未续期的）过期时链接旁出现标记（credentialAttention 只下发布尔，
 // 记录本身是隐私数据不离开服务端）。
 // #651 起页尾多一张「短信推送」表单卡片：免打扰时段与每日短信上限。
+// #635 起 Tier 卡片后另有一张只读的 Reliability 卡片：分数、抢单阈值与
+// 逐条扣分记录（Abandonment 分档 / Dispute 败诉）、暂停或过低提示。数据
+// 来自 marketplace 的 getReliability（只读、每次现算），日期在 loader 按
+// 界面语言格式化，factors 剥掉 assignmentId 再下发（关联哪张单是隐私）。
 // 两张表单共用本 action，按表单里的 intent 键分开（不新增路由），各自
 // 的 400 / saved 结果也带 intent，互不打乱回显。saveWorkerProfile 是整行
 // 覆盖，两支都先 getWorkerProfile 读出已有资料再合并保存。
@@ -27,6 +31,11 @@ import type { Route } from "./+types/worker.me";
 import { requireRole } from "../auth/session.server";
 import { credentialAttention } from "../core/credential-attention";
 import { EQUIPMENT_IDS } from "../core/equipment";
+import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  RELIABILITY_CONFIG,
+  type AbandonmentSeverity,
+} from "../core/reliability";
 import type { WorkerProfile } from "../core/ports/worker-profile";
 import { tierForWorker } from "../core/tier";
 import { tierProgress, type TierProgress } from "../core/tier-progress";
@@ -34,7 +43,9 @@ import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { categoryDisplayName, t, type Lang } from "../i18n";
+import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
@@ -64,6 +75,27 @@ type ProfileValues = {
   dailySmsLimit: string;
 };
 
+/** loader 下发的 Reliability 卡片数据（#635）：日期已按界面语言格式化成
+ *  字符串，factors 已剥掉 assignmentId（关联哪张单是隐私，页面只需要
+ *  种类、日期与扣分），组件只做展示、不重算任何「现在」相关的判定。 */
+type ReliabilityView = {
+  score: number;
+  minScoreToGrab: number;
+  grabBlock: "suspended" | "reliabilityLow" | null;
+  suspendedUntil: string | null;
+  // 判别联合（同 core 的 ReliabilityFactor）：disputeLoss 没有 severity，
+  // 组件按 kind 收窄后取对应档位的文案键。
+  factors: Array<
+    | {
+        kind: "abandonment";
+        severity: AbandonmentSeverity;
+        at: string;
+        deduction: number;
+      }
+    | { kind: "disputeLoss"; at: string; deduction: number }
+  >;
+};
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -73,13 +105,14 @@ export async function loader({ request }: Route.LoaderArgs) {
   const now = new Date();
   // tierForWorker 内部也会读 listTierRules；并发上限要按当前档规则另算
   // （tierProgress），多读一份四行的配置表代价可忽略。
-  const [profile, categories, assessment, tierRules, credentials] =
+  const [profile, categories, assessment, tierRules, credentials, reliabilityAssessment] =
     await Promise.all([
       repo.getWorkerProfile(user.id),
       repo.listCategories(),
       tierForWorker(repo, user.id, now),
       repo.listTierRules(),
       repo.listWorkerCredentials(user.id),
+      getServerMarketplace().getReliability(user.id),
     ]);
   const values: ProfileValues = {
     homeSuburb: profile?.homeSuburb ?? "",
@@ -94,9 +127,40 @@ export async function loader({ request }: Route.LoaderArgs) {
         ? ""
         : String(profile.dailySmsLimit),
   };
+  // Reliability 卡片（#635）：判定全以 getReliability 的结果为准（它用
+  // marketplace 自己的 clock，与这里的 now 是两个时钟，路由不重算暂停 /
+  // 过低）；下发前序列化——日期按界面语言格式化，factors 剥掉
+  // assignmentId（隐私：页面只见种类、日期与扣分）。
+  const reliability: ReliabilityView = {
+    score: reliabilityAssessment.score,
+    minScoreToGrab: RELIABILITY_CONFIG.minScoreToGrab,
+    grabBlock: reliabilityAssessment.grabBlock ?? null,
+    suspendedUntil:
+      reliabilityAssessment.suspendedUntil === undefined
+        ? null
+        : formatDayKey(
+            localDayKey(reliabilityAssessment.suspendedUntil),
+            lang,
+          ),
+    factors: reliabilityAssessment.factors.map((factor) =>
+      factor.kind === "abandonment"
+        ? {
+            kind: "abandonment",
+            severity: factor.severity,
+            at: formatDayKey(localDayKey(factor.at), lang),
+            deduction: factor.deduction,
+          }
+        : {
+            kind: "disputeLoss",
+            at: formatDayKey(localDayKey(factor.at), lang),
+            deduction: factor.deduction,
+          },
+    ),
+  };
   return {
     lang,
     tier: tierProgress(assessment, tierRules),
+    reliability,
     // 只下发布尔：记录本身（photoRef、licenceNumber 是隐私数据）不离开
     // 服务端，标记的判定规则见 credentialAttention（#761）。
     credentialAttention: credentialAttention(credentials, now),
@@ -211,8 +275,14 @@ export function meta({ loaderData }: Route.MetaArgs) {
 export default function WorkerMePage() {
   // credentialAttention 在这里是 loader 下发的布尔（判定在服务端），
   // 改名避免遮蔽上面 import 的同名纯函数。
-  const { lang, tier, profile, categories, credentialAttention: attention } =
-    useLoaderData<typeof loader>();
+  const {
+    lang,
+    tier,
+    reliability,
+    profile,
+    categories,
+    credentialAttention: attention,
+  } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
@@ -291,8 +361,10 @@ export default function WorkerMePage() {
           </span>
         )}
       </div>
-      {/* Tier 卡片是只读展示，不进下面的表单（#489）。 */}
+      {/* Tier 卡片是只读展示，不进下面的表单（#489）；Reliability 卡片
+          同样只读（#635）。 */}
       <TierCard lang={lang} tier={tier} />
+      <ReliabilityCard lang={lang} reliability={reliability} />
       <Form method="post">
         <div className="flex flex-col gap-6">
           <Card>
@@ -575,6 +647,75 @@ function TierCard({ lang, tier }: { lang: Lang; tier: TierProgress }) {
             {next.requiresCredential && (
               <li>{t(lang, "worker.me.tier.requiresCredential")}</li>
             )}
+          </ul>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/**
+ * 只读的 Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录
+ * （Abandonment 分档 / Dispute 败诉，日期与扣分由 loader 下发）。暂停
+ * （带到期日）与过低提示按 grabBlock 显示、同一时间只显示一种（暂停
+ * 优先的判定在 core 的 reliabilityFor，路由不重算）；数字与文案分开
+ * 渲染（t 不支持插值，写法同 TierCard）。
+ */
+function ReliabilityCard({
+  lang,
+  reliability,
+}: {
+  lang: Lang;
+  reliability: ReliabilityView;
+}) {
+  return (
+    <Card>
+      <CardTitle>{t(lang, "worker.me.reliability.section")}</CardTitle>
+      <dl className="mt-4 grid gap-4 sm:grid-cols-2">
+        <TierStat
+          label={t(lang, "worker.me.reliability.score")}
+          value={String(reliability.score)}
+        />
+        <TierStat
+          label={t(lang, "worker.me.reliability.minScoreToGrab")}
+          value={String(reliability.minScoreToGrab)}
+        />
+      </dl>
+      {reliability.grabBlock === "suspended" &&
+        reliability.suspendedUntil !== null && (
+          <div className="mt-4">
+            <Alert tone="warning">
+              {t(lang, "worker.me.reliability.suspendedBefore")}{" "}
+              <span className="tabular-nums">
+                {reliability.suspendedUntil}
+              </span>
+            </Alert>
+          </div>
+        )}
+      {reliability.grabBlock === "reliabilityLow" && (
+        <div className="mt-4">
+          <Alert tone="warning">{t(lang, "worker.me.reliability.low")}</Alert>
+        </div>
+      )}
+      {reliability.factors.length === 0 ? (
+        <p className="mt-4 text-sm text-muted-foreground">
+          {t(lang, "worker.me.reliability.empty")}
+        </p>
+      ) : (
+        <div className="mt-4 border-t border-border pt-4">
+          <p className="text-sm font-medium">
+            {t(lang, "worker.me.reliability.factors")}
+          </p>
+          <ul className="mt-2 flex flex-col gap-1 text-sm text-muted-foreground">
+            {reliability.factors.map((factor, index) => (
+              <li key={index}>
+                {factor.kind === "abandonment"
+                  ? t(lang, `worker.me.reliability.${factor.severity}`)
+                  : t(lang, "worker.me.reliability.disputeLoss")}{" "}
+                · {factor.at} ·{" "}
+                <span className="tabular-nums">−{factor.deduction}</span>
+              </li>
+            ))}
           </ul>
         </div>
       )}

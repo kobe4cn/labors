@@ -220,6 +220,20 @@ export default {
   "worker.me.tier.minAverageRating": "Your average rating needs to reach",
   "worker.me.tier.requiresCredential": "A platform-verified Credential is required",
   "worker.me.tier.reachedTop": "You've reached the highest tier.",
+  // Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录；带日期的句子
+  // 按 Before 拆键（t 不支持插值，写法同 tier 的 jobsShort）。
+  "worker.me.reliability.section": "Reliability",
+  "worker.me.reliability.score": "Reliability score",
+  "worker.me.reliability.minScoreToGrab": "Minimum score to grab",
+  "worker.me.reliability.factors": "Deductions",
+  "worker.me.reliability.empty": "No deductions yet.",
+  "worker.me.reliability.light": "Light abandonment",
+  "worker.me.reliability.heavy": "Heavy abandonment",
+  "worker.me.reliability.afterStart": "Abandonment after the start",
+  "worker.me.reliability.disputeLoss": "Dispute lost",
+  "worker.me.reliability.suspendedBefore": "You can't grab new jobs until",
+  "worker.me.reliability.low":
+    "Your Reliability score is too low to grab jobs.",
   // 「我的 Credential」链接与提醒标记（#761）：标记在有记录处于提醒期或
   //（未续期的）过期时出现。
   "worker.me.credentialsLink": "My credentials",
