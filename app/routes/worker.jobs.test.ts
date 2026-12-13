@@ -16,6 +16,7 @@ import { RecordingTranslator } from "../core/fakes/translation";
 import {
   catchThrown,
   resetWorkerRouteState,
+  seedClaimedAssignment,
   seedOpenJob,
   seedOrganization,
   seedWorkerRouteUsers,
@@ -170,8 +171,11 @@ describe("/worker/jobs loader：可抢列表", () => {
     // 两张单都是 requester-1 发布（slot 错开时间窗）。
     await seedOpenJob(workerRouteState.repo!);
     await seedOpenJob(workerRouteState.repo!, undefined, { slot: 1 });
+    // 评分挂在真实 Assignment 上（#975）：第三张单让 worker-2 Grab，
+    // claim 后是 grabbed、不出现在下面的可抢列表断言里。
+    const assignment = await seedClaimedAssignment(workerRouteState.repo!, 2);
     await workerRouteState.repo!.saveRating({
-      assignmentId: "a-1",
+      assignmentId: assignment.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",

@@ -25,6 +25,7 @@ import {
 } from "../core/fakes/translation";
 import type { TranslateContent } from "../core/translation";
 import type {
+  Assignment,
   CategorySnapshot,
   Job,
   JobStatus,
@@ -305,6 +306,29 @@ export async function seedOpenJob(
       ? {}
       : normalizeDeliveryFields("delivery", options.delivery)),
   });
+}
+
+/**
+ * 造一条已 Grab 的 Assignment 供评分造数用（#975：saveRating 要求
+ * assignmentId 指向真实存在的 Assignment，与 PG 外键一致）：另种一张
+ * 可抢的单（slot 错开时间窗）并让 worker-2 直接走仓库层 Grab，不经
+ * marketplace 的 Grab 校验（不需要 worker-2 的资料与可见性）。单被
+ * claim 后状态是 grabbed，不会出现在可抢列表里。
+ */
+export async function seedClaimedAssignment(
+  repo: InMemoryRepository,
+  slot: number,
+): Promise<Assignment> {
+  const job = await seedOpenJob(repo, undefined, { slot });
+  const claimed = await repo.claimJob(
+    job.id,
+    "worker-2",
+    new Date("2027-01-10T09:00:00Z"),
+  );
+  if (claimed === undefined) {
+    throw new Error(`claimJob(${job.id}, worker-2) 意外返回 undefined`);
+  }
+  return claimed;
 }
 
 /** loader / action 抛出的重定向与 403 / 404 捕下来，返回抛出的值。 */
