@@ -7,6 +7,7 @@ import {
 } from "../../additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
 import type { GatewayRefundRecord, LedgerRepository } from "../../ports";
+import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
 /** 账本层（InMemoryRepository 继承链的最底层，#466）。 */
 export class InMemoryLedgerStore implements LedgerRepository {
@@ -101,6 +102,31 @@ export class InMemoryLedgerStore implements LedgerRepository {
   /** 只给测试用，不进 port（port 上没有按需读审计表的接口）。 */
   async listAdditionalBonuses(): Promise<AdditionalBonus[]> {
     return [...this.additionalBonuses];
+  }
+
+  /** 已落的 Recovery 处理记录（recovery_actions 的内存版）。 */
+  protected readonly recoveryActions: RecoveryAction[] = [];
+
+  /**
+   * 同一「事务」写一条 Recovery 处理记录和（核销 / 收回时的）一条账本
+   * 条目（#1024，ADR 0012）：账本走 appendLedger 过失败钩子，抛错时
+   * 处理记录也不留；账本落了之后才 push 处理记录（写法同
+   * recordAdditionalBonus）。催收中不传 entry、只落记录。
+   */
+  async recordRecoveryAction(
+    action: NewRecoveryAction,
+    entry?: NewLedgerEntry,
+  ): Promise<RecoveryAction> {
+    const saved: RecoveryAction = { ...action, id: crypto.randomUUID() };
+    if (entry !== undefined) {
+      this.appendLedger({ ...entry, id: crypto.randomUUID() });
+    }
+    this.recoveryActions.push(saved);
+    return saved;
+  }
+
+  async listRecoveryActions(): Promise<RecoveryAction[]> {
+    return [...this.recoveryActions];
   }
 
   /** 已发出的网关退款（gateway_refunds 的内存版），key 是分录 id。 */
