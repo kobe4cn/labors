@@ -78,15 +78,15 @@ export interface AcceptanceCommands {
   ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 在最后一条 Variation 被拒（含超时视为拒绝）
-   * 后免责退出（#402）：Assignment → withdrawn（终态），不扣
-   * Reliability、不写任何处罚记录、不改 Job 状态（保持 grabbed）、
-   * 不调 payments、不发通知。Call-out Fee 前提是 Worker 在 Time
-   * Window 内带定位 Check-in 过（判定在 callOutFeeFor），从 Secured
-   * Amount 的账本净额里付（上限 Job 价格），余额全额退回 Requester
-   * ——两笔都只记账，网关退款在 #24。Service Fee 不退（ADR 0004）。
-   * 越权（非本人的 Worker、Requester）、状态不是 checkedIn、最后一条
-   * 不是 rejected（pending 且未超时、approved、没有 Variation）都在
-   * 记账之前抛错：不记账、不转移。
+   * 后免责退出（#402）：Assignment → withdrawn（终态），Job 在同一事务
+   * 里 → cancelled（终态，不重新开放，#963），不扣
+   * Reliability、不写任何处罚记录、不调 payments、不发通知。Call-out
+   * Fee 前提是 Worker 在 Time Window 内带定位 Check-in 过（判定在
+   * callOutFeeFor），从 Secured Amount 的账本净额里付（上限 Job 价格），
+   * 余额全额退回 Requester——两笔都只记账，网关退款在 #24。Service Fee
+   * 不退（ADR 0004）。越权（非本人的 Worker、Requester）、状态不是
+   * checkedIn、最后一条不是 rejected（pending 且未超时、approved、没有
+   * Variation）都在记账之前抛错：不记账、不转移。
    */
   withdrawAfterRejectedVariation(
     workerId: string,
@@ -504,11 +504,13 @@ export function createAcceptanceCommands(ctx: MarketplaceContext): AcceptanceCom
         ...variations[variations.length - 1],
         withdrawnAt: now,
       };
-      // 转移与两笔记账在同一个事务里（transitionAssignmentWithEntries）：
-      // 不会留下「已退出但没记账」。
-      const next = await repo.transitionAssignmentWithEntries(
+      // 转移、Job 转 cancelled 与两笔记账在同一个事务里
+      //（transitionAssignmentAndJobWithEntries）：不会留下「已退出但
+      // 没记账」，也不会「Assignment 退出、Job 还停在 grabbed」。
+      const next = await repo.transitionAssignmentAndJobWithEntries(
         { ...responded, status: "withdrawn", variations },
         preconditionOf("checkedIn", current),
+        "cancelled",
         entries,
       );
       if (next === undefined) {

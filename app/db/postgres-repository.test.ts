@@ -3968,6 +3968,8 @@ describePg("withdrawAfterRejectedVariation 并发（两个连接，#815）", () 
     expect((await repoA.getAssignment(assignment.id))?.status).toBe(
       "withdrawn",
     );
+    // Job 也只转一次（#963）：cancelled 是终值
+    expect((await repoA.getJob(job.id))?.status).toBe("cancelled");
     // 只多一套：窗口内带定位签到过，Call-out Fee（general-repair 快照
     // 4_000）与 Refund（10_000 − 4_000）各恰好一笔，不是空的「≤1」断言。
     const added = (await repoA.listLedgerEntries()).slice(ledgerBefore);
