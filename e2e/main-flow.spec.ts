@@ -310,11 +310,60 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await expect(page.getByText("NZ$1,000,000.00").first()).toBeVisible();
 
-    // 价格 0：提交前就提示（不再出 0 元单，服务端另有一道）。
+    // 价格 0：失焦后提示（#982：未失焦是输入中间态，不闪错；服务端
+    // 另有一道）。
     await price.fill("0");
     await expect(
       page.getByText("The job price must be more than NZ$0."),
+    ).toHaveCount(0);
+    await price.blur();
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
     ).toBeVisible();
+  });
+
+  // #984（#48 / #228 评审遗留）：提交价格 0 拿到服务端错误后改对价格，旧的
+  // 服务端价格错误要消失（组件里「输入等于 400 回填值才显示」的隐藏逻辑
+  // 此前没有测试会因它失败，这条 e2e 补锁）。生产构建没有支付网关、页面
+  // 没有提交按钮，用 requestSubmit() 走不带 intent 的提交：parsePublishForm
+  // 失败返回 400 的 errors / values，不撞 503。
+  test("发布页：改价后服务端旧价格错误消失（#984）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    // 填齐价格外的必填字段（时间窗用 loader 的默认值），价格填 0。选
+    // plumbing（非送货类）避免送货字段组的 label 干扰。
+    await page.getByLabel("Job title").fill("Price error e2e");
+    await page.getByLabel("Description").fill("Fill everything except price.");
+    await page.getByLabel("Category").selectOption("plumbing");
+    await page.getByLabel("Street address").fill("1 Main St");
+    await page.getByLabel("Suburb").fill("Ōtāhuhu");
+    await page.getByLabel("City").fill("Auckland");
+    await page.getByLabel("Postcode").fill("1062");
+    await page.getByLabel("Job price").fill("0");
+
+    // 框架的数据请求带 .data 后缀（/requester/jobs/new.data），两种都认。
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(400);
+
+    // 输入与 400 回填值相同（还没改过）：服务端的价格错误显示。
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toBeVisible();
+
+    // 改成合法价格 150：输入不再等于回填值，服务端旧错误隐藏；150 也
+    // 合法，失焦后客户端同样没有价格错误（#982），两种来源都断言不到。
+    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Job price").blur();
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toHaveCount(0);
   });
 
   // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建
@@ -3566,16 +3615,16 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("Home suburb")).toBeVisible();
   });
 
-  // #797（外壳导航 1/3）：收入没有页面，底栏入口先隐藏——只剩 Jobs /
-  // Assignments / Me 三项链接、没有禁用项；页头标题按栏目切换：
-  //「我的工单」页显示 Assignments（与底栏当前项一致），可抢列表仍是 Jobs。
-  test("Worker 外壳导航：底栏三项无禁用项，页头标题按栏目切换（#797）", async () => {
+  // 外壳导航 1/3（#797 起底栏不留禁用项；#910 恢复收入入口）：底栏 Jobs /
+  // Assignments / Earnings / Me 四项链接、没有禁用项；页头标题按栏目
+  // 切换：「我的工单」页显示 Assignments（与底栏当前项一致），收入页
+  // 顶栏显示 Earnings 且底栏当前项是收入。
+  test("Worker 外壳导航：底栏四项无禁用项，页头标题按栏目切换（#910）", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
 
     const nav = page.locator("nav[aria-label]");
-    await expect(nav.getByRole("link")).toHaveCount(3);
-    await expect(nav.getByText("Earnings")).toHaveCount(0);
+    await expect(nav.getByRole("link")).toHaveCount(4);
     await expect(nav.locator("[aria-disabled]")).toHaveCount(0);
 
     await page.goto("/worker/assignments");
@@ -3583,6 +3632,13 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Assignments", exact: true }),
     ).toHaveAttribute("aria-current", "page");
+
+    // #910：从底栏「Earnings」进收入页，URL、当前项与页头标题都对上。
+    const earnings = nav.getByRole("link", { name: "Earnings", exact: true });
+    await earnings.click();
+    await expect(page).toHaveURL(/\/worker\/earnings$/);
+    await expect(earnings).toHaveAttribute("aria-current", "page");
+    await expect(page.locator("header h1")).toHaveText("Earnings");
   });
 
   // #798（外壳导航 2/3）：Assignment 详情的返回按钮改成返回「我的工单」
@@ -4134,8 +4190,9 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页按 URL 直开
-  //（导航入口是 #910）。跑到这里主链路的钱况：worker-1 第一张 Job 已验收
+  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#910 起可从
+  // 底栏「Earnings」进入，仍按 URL 直开验证页面本身）。跑到这里主链路
+  // 的钱况：worker-1 第一张 Job 已验收
   // 且 #376 已执行 Payout（实付 10766、扣回 1234 全部还清欠款）；名下还
   // 挂着七张没结的单——race / forms / delivery / stale / timeline 五张
   // 进行中、dispute 一张 disputed、variation 一张 checkedIn 且加价 5000，
@@ -4147,9 +4204,10 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto("/worker/earnings");
 
+    // #910 起外壳顶栏的 h1 也是本页标题：顶栏与页面 PageHeader 各一个。
     await expect(
-      page.getByRole("heading", { name: "Earnings", exact: true }),
-    ).toBeVisible();
+      page.getByRole("heading", { level: 1, name: "Earnings" }),
+    ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
     // disputed 的单仍在锁定中；欠款已被 #376 的 Payout 扣清：没有
     // 「未结 Recovery」这一项。
@@ -4174,9 +4232,10 @@ test.describe.serial("主链路", () => {
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;
     await worker2.goto("/worker/earnings");
+    // 同上：顶栏与页内各一个 Earnings h1。
     await expect(
-      worker2.getByRole("heading", { name: "Earnings", exact: true }),
-    ).toBeVisible();
+      worker2.getByRole("heading", { level: 1, name: "Earnings" }),
+    ).toHaveCount(2);
     const worker2Cards = worker2.locator("div.grid > div");
     await expect(worker2Cards).toHaveCount(3);
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");

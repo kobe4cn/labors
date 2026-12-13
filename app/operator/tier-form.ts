@@ -195,9 +195,10 @@ export function parseTierRulesForm(form: FormData): TierFormResult {
     }
   }
 
-  // 第二遍：档位间单调性。完成单数、平均分随档位单调不减，错误落在
-  // 高一档的字段上，且只在两档该字段各自合法时才判；并发上限是权益
-  // 不是门槛，不参与。平均分 null 只能出现在低一档也没设门槛时。
+  // 第二遍：档位间单调性。完成单数、平均分、Credential 要求随档位单调
+  // 不减，错误落在高一档的字段上，且只在两档该字段各自合法时才判；并发
+  // 上限是权益不是门槛，不参与。平均分 null 只能出现在低一档也没设门槛
+  // 时；Credential 从「要求」降为「不要求」也是降低门槛。
   for (let i = 1; i < TIERS.length; i += 1) {
     const lower = TIERS[i - 1]!;
     const higher = TIERS[i]!;
@@ -220,6 +221,36 @@ export function parseTierRulesForm(form: FormData): TierFormResult {
     ) {
       errors[`${higher}.minAverageRating`] = "notMonotonic";
     }
+    const lowerCredential = parsed[lower].requiresCredential;
+    const higherCredential = parsed[higher].requiresCredential;
+    if (
+      lowerCredential !== undefined &&
+      higherCredential !== undefined &&
+      lowerCredential &&
+      !higherCredential
+    ) {
+      errors[`${higher}.requiresCredential`] = "notMonotonic";
+    }
+  }
+
+  // newcomer 是兜底档（一档都不满足时按它），门槛必须全空：错误落
+  // outOfRange——值在全局范围内合法，只是不允许出现在这一档。checkbox
+  // 解析成 false 就有值，不用判 undefined。
+  const newcomer = parsed.newcomer;
+  if (
+    newcomer.minCompletedJobs !== undefined &&
+    newcomer.minCompletedJobs !== 0
+  ) {
+    errors["newcomer.minCompletedJobs"] = "outOfRange";
+  }
+  if (
+    newcomer.minAverageRating !== undefined &&
+    newcomer.minAverageRating !== null
+  ) {
+    errors["newcomer.minAverageRating"] = "outOfRange";
+  }
+  if (newcomer.requiresCredential) {
+    errors["newcomer.requiresCredential"] = "outOfRange";
   }
 
   if (Object.keys(errors).length > 0) {

@@ -348,6 +348,27 @@ export function parsePrice(
   return { cents };
 }
 
+/**
+ * 发布页价格错误的显示时机（#982）：判定复用 parsePrice（同一口径），
+ * 只决定「现在显不显示」。invalidPrice / priceNotPositive 是输入过程会
+ * 经过的中间态（"150."、"0.5" 先经过 "0"），未失焦不显示，避免输入
+ * 时闪烁；priceTooHigh（超限）不是合法输入的中间态，仍即时显示。输入
+ * trim 后为空时不判定（与页面原有行为一致）。
+ */
+export function visiblePriceError(
+  raw: string,
+  touched: boolean,
+): PublishErrorCode | undefined {
+  const parsed = raw.trim() === "" ? undefined : parsePrice(raw);
+  if (parsed === undefined || "cents" in parsed) {
+    return undefined;
+  }
+  if (parsed.error === "priceTooHigh") {
+    return parsed.error;
+  }
+  return touched ? parsed.error : undefined;
+}
+
 /** 送达地址文本字段：表单字段名 → input.delivery.dropoff 的键（#597）。 */
 const DROPOFF_TEXT_PARTS = [
   ["dropoffStreet", "street"],
