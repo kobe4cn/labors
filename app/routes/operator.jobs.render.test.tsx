@@ -3,6 +3,8 @@
 // 术语表专有词保留英文。en 侧断言三个词都没被顺带改掉。写法照
 // app/routes/requester.jobs.render.test.tsx（createRoutesStub + hydrationData），
 // 布局与页面两层一起挂进 stub，顺带验证外壳的导航接线。
+// #1059：表格/卡片切换断点改 xl（1280px）——1024 宽（有侧栏）时表格
+// 放不下，改显卡片；其他 Operator 页面不动。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
@@ -106,5 +108,19 @@ describe("/operator/jobs 渲染（en）", () => {
     // 表头（operator.jobs.column.worker / .category）。
     expect(html).toContain(">Worker</th>");
     expect(html).toContain(">Category</th>");
+  });
+});
+
+describe("/operator/jobs 渲染（表格/卡片切换断点，#1059）", () => {
+  it("小于 1280（含 1024 宽有侧栏）用卡片列表，xl（1280）起才显示表格", () => {
+    const html = renderJobs(ROWS);
+
+    // 表格容器 hidden xl:block；卡片列表 xl:hidden。
+    expect(html).toContain("hidden xl:block");
+    expect(html).toMatch(/<ul[^>]*class="[^"]*xl:hidden/);
+    // 防新旧前缀并存：页面里不再出现 md 前缀的切换 class（外壳只有
+    // md:px-6 / md:p-6 这类间距类，不会误伤）。
+    expect(html).not.toContain("md:hidden");
+    expect(html).not.toContain("md:block");
   });
 });

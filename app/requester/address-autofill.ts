@@ -141,11 +141,15 @@ export function parseSuggestions(result: unknown): AddressSuggestion[] {
  * 的，响应回来时街道可能已经删短（<3）或继续输入过——晚到的结果不再把
  * 下拉弹出来，只有「当前街道 trim 后 ≥3 且仍等于发起那次查询的 query」
  * 才显示。query 为 undefined（选中候选后把记录失效）同样不显示。
+ * #1098 拆 1（#1155）：新一轮 suggest 在途（inFlight）时下拉收起，不再
+ * 展开显示上一轮的旧候选；响应回来、fetcher 回到 idle 后按上面的规则。
  */
 export function shouldShowSuggestions(
   currentStreet: string,
   submittedQuery: string | undefined,
+  inFlight: boolean,
 ): boolean {
+  if (inFlight) return false;
   const query = currentStreet.trim();
   return query.length >= 3 && query === submittedQuery;
 }

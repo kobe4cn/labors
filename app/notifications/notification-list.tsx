@@ -28,12 +28,18 @@ export function NotificationList({
   rows,
   unread,
   olderHref,
+  before,
 }: {
   lang: Lang;
   rows: NotificationListRow[];
   unread: number;
   /** 还有更早的通知时的下一页地址（loader 算好），没有时为 null。 */
   olderHref: string | null;
+  /**
+   * 当前页的翻页游标（loader 校验后的 ?before= 值，第一页为 null）：
+   * 放进每条通知的 Form，点没有目标页的通知落回本页时保留它（#994）。
+   */
+  before?: string | null;
 }) {
   return (
     <div className="flex flex-col gap-6">
@@ -58,6 +64,11 @@ export function NotificationList({
               <li key={row.id}>
                 <Form method="post">
                   <input type="hidden" name="id" value={row.id} />
+                  {/* 翻页中多带当前游标：action 落回本页时保留 ?before=
+                      （#994）。值来自 loader 校验后的 URL，不是自由输入。 */}
+                  {before !== null && before !== undefined ? (
+                    <input type="hidden" name="before" value={before} />
+                  ) : null}
                   {/* 整条通知是提交按钮（min-h-11 ≥ 44px）；未读的用
                       primary 左边框 + 加粗 + 圆点区分，不只靠颜色。 */}
                   <button

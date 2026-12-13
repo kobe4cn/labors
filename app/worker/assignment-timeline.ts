@@ -1,6 +1,9 @@
 // Worker 的 Assignment 详情 Timeline（#301，design-system/labors/pages/
 // worker.md「Assignment 详情」）：5 个节点按已抢单 → 已签到 → 已提交完工
 // 凭证 → 已验收 → 已打款，从 Assignment 的状态与各步发生时刻推出来。
+// 送货类的第 2 个节点是取货（Check-in 在取货点发生，#1060）：任何状态
+// 都用「Picked up / 已取货」（decided，选项 A——节点是步骤名，同一张
+// 单前后一致），由调用方传 isDelivery。
 // 放 app/worker/ 的理由同 assignment-list.ts（ADR 0005：core 保持领域
 // 核心，页面展示逻辑是展示层关注点）。
 // done 节点带发生时刻，在服务端就格式化成串——组件里不格式化 Date
@@ -59,6 +62,7 @@ function stepTimes(assignment: Assignment): Array<Date | undefined> {
 export function assignmentTimeline(
   assignment: Assignment,
   lang: Lang,
+  isDelivery: boolean,
 ): TimelineItem[] {
   const { done, current } = STATUS_STEPS[assignment.status];
   // 签到前 Abandonment 进入的 withdrawn（#631）没有 checkedInAt：签到
@@ -74,7 +78,11 @@ export function assignmentTimeline(
     else if (index === current) state = "current";
     const time = index < doneSteps ? times[index] : undefined;
     return {
-      label: t(lang, key),
+      // 第 2 个节点（index 1）是 Check-in：送货类换成取货文案。
+      label: t(
+        lang,
+        isDelivery && index === 1 ? "common.status.pickedUp" : key,
+      ),
       state,
       time: time ? formatDateTime(time, lang) : undefined,
     };

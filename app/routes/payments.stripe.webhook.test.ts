@@ -3,7 +3,15 @@
 // Job 才会停在 pendingPayment 等 webhook 推进），签名用 SDK 的
 // generateTestHeaderString 造，不需要 Stripe 密钥。写法照
 // app/routes/requester.jobs.new.test.ts 与 app/routes/logout.test.ts。
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from "vitest";
 import Stripe from "stripe";
 
 import type { Route } from "./+types/payments.stripe.webhook";
@@ -152,7 +160,25 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.restoreAllMocks();
 });
+
+/**
+ * 验签失败的告警断言（#1032）：console.error 恰好调一次、只打一行
+ * `[ops-alert] stripe-webhook-signature-invalid`；leaked 里列出不能出现
+ * 在这一行里的内容——签名头和事件体的字段（体里可能有账单地址、邮箱，
+ * #860 Watch out）。将来要给这条告警加字段时，这些断言先红，提醒别把
+ * 不可信内容放进去。
+ */
+function expectSignatureAlert(alert: Mock, leaked: readonly string[]): void {
+  expect(alert).toHaveBeenCalledTimes(1);
+  const line = alert.mock.calls[0].join(" ");
+  expect(line).toBe("[ops-alert] stripe-webhook-signature-invalid");
+  expect(line).not.toContain("\n");
+  for (const piece of leaked) {
+    expect(line).not.toContain(piece);
+  }
+}
 
 describe("POST /payments/stripe/webhook：验签通过的事件", () => {
   it("succeeded：Job 转 open、按付款记录记两笔账（Secured Amount + Service Fee）", async () => {
@@ -305,9 +331,13 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
 });
 
 describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
-  it("错签名（别的 secret 签）：400，Job 仍 pendingPayment、账本空", async () => {
+  it("错签名（别的 secret 签）：400，Job 仍 pendingPayment、账本空，打一行 [ops-alert]", async () => {
     const route = await loadRoute();
     const jobId = await seedAwaitingPaymentJob();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+    // 原来的 console.warn 已去掉（#1032），换成 [ops-alert] 的
+    // console.error——阈值告警交给日志平台按前缀做。
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 
     const body = JSON.stringify(intentEvent("payment_intent.succeeded", jobId));
     const signature = Stripe.webhooks.generateTestHeaderString({
@@ -320,11 +350,19 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
     expect(response.status).toBe(400);
     expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expectSignatureAlert(alert, [
+      signature,
+      jobId,
+      "pi_860",
+      "payment_intent",
+    ]);
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it("缺 stripe-signature 头：400，Job 仍 pendingPayment", async () => {
+  it("缺 stripe-signature 头：400，Job 仍 pendingPayment，打一行 [ops-alert]", async () => {
     const route = await loadRoute();
     const jobId = await seedAwaitingPaymentJob();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const response = await callAction(
       route,
@@ -334,11 +372,13 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
 
     expect(response.status).toBe(400);
     expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+    expectSignatureAlert(alert, [jobId, "pi_860", "payment_intent"]);
   });
 
-  it("时间戳过期（超过默认 tolerance 300 秒）：400，Job 仍 pendingPayment", async () => {
+  it("时间戳过期（超过默认 tolerance 300 秒）：400，Job 仍 pendingPayment，打一行 [ops-alert]", async () => {
     const route = await loadRoute();
     const jobId = await seedAwaitingPaymentJob();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const body = JSON.stringify(intentEvent("payment_intent.succeeded", jobId));
     const signature = Stripe.webhooks.generateTestHeaderString({
@@ -351,6 +391,12 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
     expect(response.status).toBe(400);
     expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expectSignatureAlert(alert, [
+      signature,
+      jobId,
+      "pi_860",
+      "payment_intent",
+    ]);
   });
 
   it("STRIPE_WEBHOOK_SECRET 是空串：同样 503（不是 400），Job 仍 pendingPayment", async () => {
@@ -365,6 +411,43 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
 
     expect(response.status).toBe(503);
     expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+  });
+
+  it.each([
+    { label: "尾部带换行", secret: `${WEBHOOK_SECRET}\n` },
+    { label: "首尾带空格和 TAB", secret: ` \t${WEBHOOK_SECRET}\t ` },
+    { label: "尾部带 CRLF", secret: `${WEBHOOK_SECRET}\r\n` },
+  ])(
+    "STRIPE_WEBHOOK_SECRET $label：用去掉空白的 secret 签名的请求照常验签通过，200 并推进",
+    async ({ secret }) => {
+      vi.stubEnv("STRIPE_WEBHOOK_SECRET", secret);
+      const route = await loadRoute();
+      const jobId = await seedAwaitingPaymentJob();
+
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.succeeded", jobId),
+      );
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("open");
+      expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+    },
+  );
+
+  it("STRIPE_WEBHOOK_SECRET 只有空白（空格、TAB、换行）：trim 后是空串，同样 503（不是 400）", async () => {
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", " \t\n ");
+    const route = await loadRoute();
+    const jobId = await seedAwaitingPaymentJob();
+
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId),
+    );
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(503);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 
   it("请求体被篡改（签名对原体有效，发出去的是改过事件类型的体）：400，Job 仍 pendingPayment", async () => {

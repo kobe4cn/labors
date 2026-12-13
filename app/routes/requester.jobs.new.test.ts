@@ -244,6 +244,9 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(result.init.status).toBe(400);
     expect(result.data.errors[field]).toBe(code);
     expect(state.gateway!.charges).toEqual([]);
+    // 发布扣款走 PaymentIntent（#694），charges 恒为空；要证明「扣款前
+    // 拒绝」必须断言 paymentIntents 也为空（#525）。
+    expect(state.gateway!.paymentIntents).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -262,6 +265,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(result.data.errors.price).toBe("priceNotPositive");
     expect(result.data.values.price).toBe("0");
     expect(state.gateway!.charges).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -286,6 +290,7 @@ describe("/requester/jobs/new action：金额精度、上限与控制字符在�
     expect(result.data.errors.title).toBe("invalidCharacters");
     expect(result.data.values.title).toBe("\uFFFD");
     expect(state.gateway!.charges).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
@@ -676,6 +681,56 @@ describe("/requester/jobs/new action：畸形请求体（#326）", () => {
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
     expect(state.gateway!.charges).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
+  });
+
+  // #525 / #23 评论第 1 项：坏 multipart 也要 400（不是 500）且不扣款、
+  // 不建 Job——readFormData 把 request.formData() 的解析失败收口成 400，
+  // 两种坏法（boundary 与请求体不符、请求体截断缺结尾 --boundary--）
+  // 都在解析阶段抛 TypeError，走不到 parsePublishForm，更到不了
+  // publishJob / createPaymentIntent。
+  it("multipart 的 boundary 与请求体不符：400（不是 500），不建单、不扣款、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          '--BBB\r\nContent-Disposition: form-data; name="title"\r\n\r\nGarden tidy-up\r\n--BBB--\r\n',
+          {
+            Cookie: cookie,
+            "Content-Type": "multipart/form-data; boundary=AAA",
+          },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
+  });
+
+  it("multipart 请求体截断（缺结尾 --boundary--）：400（不是 500），不建单、不扣款、不记账", async () => {
+    const { route, cookie } = await loginRequester();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          '--AAA\r\nContent-Disposition: form-data; name="title"\r\n\r\nGarden tidy-up\r\n',
+          {
+            Cookie: cookie,
+            "Content-Type": "multipart/form-data; boundary=AAA",
+          },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.gateway!.charges).toEqual([]);
+    expect(state.gateway!.paymentIntents).toEqual([]);
   });
 });
 

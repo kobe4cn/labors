@@ -1433,6 +1433,60 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
   });
 });
 
+describe("publishJob 的 address.postcode × 恶意输入用例集（#525）", () => {
+  // 地址其余三个字段合法，只把 postcode 换成恶意值：normalizeJobAddress
+  //（app/core/job-address.ts）在落库前、创建 PaymentIntent 前拒绝，抛普通
+  // Error（文案只写字段名和问题类别，不含输入值），不要求
+  // PublishJobRejectedError。address 的四个字段在 PublishJobInput 里就是
+  // unknown（HTTP 表单直通），恶意值原样传入，不做 String() 强转。
+  // instantPayment: false（发布走 PaymentIntent，测的就是扣款前拒绝，
+  // 不要 withInstantPayment 包装）。
+  async function expectRejectedWithoutSideEffects(postcode: unknown) {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const rejected = marketplace.publishJob({
+      ...publishInput("r1"),
+      address: { street: "1 Main St", suburb: "Ōtāhuhu", city: "Auckland", postcode },
+    });
+
+    // 断言错误来自 postcode 校验本身，而不是别的前置条件碰巧先抛错。
+    await expect(rejected).rejects.toThrow(/^address\.postcode /);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  }
+
+  // 控制字符：单独的 TAB/LF/CR 先被 trim 成空串报「must not be empty」，
+  // NUL/VT/FF/DEL 与夹在中间的形态过控制字符检查，同一批断言。
+  it.each(controlChars)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 斜杠 / 反斜杠、协议与 @、非 ASCII 近形字符、空串与超长串：都过不了
+  // 「恰好 4 位 ASCII 数字」的邮编检查。
+  it.each(slashBackslash)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(protocolAndAt)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(nonAsciiLookalikes)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(emptyAndLong)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 非字符串（含只有一个合法值的数组）不能靠强转放行；Symbol 走
+  // typeof 关卡拒绝，不进字符串模板。
+  it.each(nonStrings)("$label：拒绝且无副作用，不抛 TypeError", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+});
+
 describe("publishJob 的 requiredEquipment（#381）", () => {
   /**
    * 喂未校验的 requiredEquipment（#381 恶意输入用例集）：经
@@ -7863,10 +7917,10 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(entries.filter((e) => e.memo === "Acceptance")).toHaveLength(1);
   });
 
-  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记，错误只记一条日志且不带错误文本", async () => {
+  it("通知写入失败不影响自动 Acceptance：Assignment 照常验收、账照记、推进时间已保存，错误只记一条日志且不带错误文本", async () => {
     // 从 Grab 起就用会失败的 Notifier：前面几步的通知也失败，所以
     // spy 装在提交凭证之后，只数自动 Acceptance 这一条日志
-    const { marketplace, clock, assignment } = await submittedAssignment({
+    const { marketplace, clock, repo, assignment } = await submittedAssignment({
       notifier: new PublishFailsNotifier(),
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -7880,6 +7934,9 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     expect(
       (await marketplace.getLedger()).filter((e) => e.memo === "Acceptance"),
     ).toHaveLength(1);
+    // 通知失败不能拖垮收尾：同一轮推进的 saveSystemState 也执行了，
+    // 推进时间保存为本轮的 now（下次不再重复执行规则）
+    expect((await repo.getSystemState())?.lastAdvancedAt).toEqual(clock.now());
     expect(error).toHaveBeenCalledTimes(1);
     // 日志只有 kind 和 id，没有错误 message
     expect(error.mock.calls.flat().map(String).join(" ")).not.toContain(

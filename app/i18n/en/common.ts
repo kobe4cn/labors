@@ -39,6 +39,9 @@ export default {
   "common.status.open": "Open",
   "common.status.grabbed": "Grabbed",
   "common.status.checkedIn": "Checked in",
+  // 送货类的 Check-in 文案（Worker 详情页时间线 / 徽章用，#1060）：
+  // 非送货类仍用 checkedIn。
+  "common.status.pickedUp": "Picked up",
   "common.status.evidenceSubmitted": "Evidence submitted",
   "common.status.accepted": "Accepted",
   "common.status.paidOut": "Paid out",
