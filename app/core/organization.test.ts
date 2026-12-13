@@ -411,6 +411,14 @@ describe("setMemberPaymentLimit / revokeMemberPaymentLimit（#865，ADR 0010）"
     await registerOrg(otherAdmin, "Other Ltd");
     const target = await requester(5);
     await orgs.addMember(owner, organization.id, "+64210000005");
+    // 目标先有一个上限：被拒的设置 / 撤销若「先写后抛」，原值就会变
+    //（#999 验收补：原先目标没有上限，撤销被拒测不出写入）。
+    await orgs.setMemberPaymentLimit(
+      owner,
+      organization.id,
+      target.id,
+      "70000",
+    );
 
     for (const actor of [member, outsider, otherAdmin]) {
       await expect(
@@ -420,12 +428,12 @@ describe("setMemberPaymentLimit / revokeMemberPaymentLimit（#865，ADR 0010）"
         orgs.revokeMemberPaymentLimit(actor, organization.id, target.id),
       ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
     }
-    // 没有任何写入：目标的成员记录不带上限键。
+    // 没有任何写入：目标的上限仍是原值。
     const targetMember = await repo.getOrganizationMember(
       organization.id,
       target.id,
     );
-    expect("paymentLimitCents" in targetMember!).toBe(false);
+    expect(targetMember?.paymentLimitCents).toBe(70_000);
 
     // 权限检查在最前：非管理员拿非法值只能得到 403（不暴露校验细节）。
     await expect(
@@ -551,6 +559,32 @@ describe("setMemberPaymentLimit / revokeMemberPaymentLimit（#865，ADR 0010）"
       role: "member",
     });
     expect("paymentLimitCents" in readded!).toBe(false);
+  });
+
+  it("读到成员行之后目标被并发移除（仓库写入返回 false）：设置和撤销都抛 OrganizationMemberNotFoundError（404）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    // 模拟门面读完成员行后、写入前，目标已被另一个请求移除：仓库条件
+    // 更新匹配 0 行（#999 验收补：此前删掉 !written 分支测试照过）。
+    const racingRepo: Repository = Object.create(repo, {
+      setOrganizationMemberPaymentLimit: { value: async () => false },
+    });
+    const racingOrgs = createOrganizations({
+      repo: racingRepo,
+      clock: new FakeClock(NOW),
+    });
+    await expect(
+      racingOrgs.setMemberPaymentLimit(
+        owner,
+        organization.id,
+        member.id,
+        "50000",
+      ),
+    ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
+    await expect(
+      racingOrgs.revokeMemberPaymentLimit(owner, organization.id, member.id),
+    ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
   });
 });
 

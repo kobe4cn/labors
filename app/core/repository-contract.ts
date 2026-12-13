@@ -3643,6 +3643,16 @@ export function repositoryContract(
       expect(inOtherOrg).toBeDefined();
       expect("paymentLimitCents" in inOtherOrg!).toBe(false);
 
+      // 再给 u1 在 otherOrg 设一个不同的值，用来检验下面「只清 org」不会
+      // 波及 otherOrg（#999 验收补：跨 org 隔离此前只测了写、没测清空）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(
+          otherOrg.id,
+          u1.id,
+          700_000,
+        ),
+      ).toBe(true);
+
       // 清空后：list 里同样没有这个键（不止 get 没有）。
       expect(
         await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, null),
@@ -3650,6 +3660,11 @@ export function repositoryContract(
       for (const row of await repo.listOrganizationMembers(org.id)) {
         expect("paymentLimitCents" in row).toBe(false);
       }
+      // 只清了 org：u1 在 otherOrg 的上限原样保留。
+      expect(
+        (await repo.getOrganizationMember(otherOrg.id, u1.id))
+          ?.paymentLimitCents,
+      ).toBe(700_000);
     });
 
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
