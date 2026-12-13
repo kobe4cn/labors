@@ -19,7 +19,12 @@ const appDir = fileURLToPath(new URL("./", import.meta.url));
 
 // 确实不需要同源检查的路由：按相对路径精确匹配（不做前缀匹配，免得新路由被顺带放过）。
 // 新增豁免必须在这里写明理由。
-const SAME_ORIGIN_EXEMPT = new Map<string, string>([]);
+const SAME_ORIGIN_EXEMPT = new Map<string, string>([
+  [
+    "routes/payments.stripe.webhook.ts",
+    "Stripe webhook（#860）：由 Stripe 服务器调用，不是浏览器表单，用 STRIPE_WEBHOOK_SECRET 的签名验证代替同源校验",
+  ],
+]);
 
 // 允许直接读 Job 的路由（#203）：requester 自己的页面——本人发布的单
 // 本来就看得到全部字段，不经过 jobViewFor 裁剪；Worker 的 Assignment 列表

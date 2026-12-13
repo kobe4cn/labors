@@ -1,0 +1,76 @@
+// POST /payments/stripe/webhook（#860，真实收款 5d/11）：Stripe 服务器
+// 调用的 webhook，只有 action、没有页面（先例 routes/healthz.ts）。
+// 本地联调：stripe listen --forward-to localhost:5173/payments/stripe/webhook
+//（CLI 打印的 whsec_... 写进 .env 的 STRIPE_WEBHOOK_SECRET）。
+// 不做同源检查（conventions.test.ts 的 SAME_ORIGIN_EXEMPT 登记了理由）：
+// 调用方是 Stripe 服务器，不是浏览器，身份靠签名验证。
+//
+// 幂等不在这层做：confirmJobPayment / failJobPayment 靠 Job 状态的
+// 条件转移挡住重放（#859），不另建事件表。未知事件、找不到 Job 的
+// 事件一律 200 忽略——返回错误只会让 Stripe 无意义地重投。
+import { existsSync } from "node:fs";
+
+import { getServerMarketplace } from "../core/marketplace.server";
+import {
+  isStripeSignatureError,
+  parseStripeEvent,
+} from "../payments/stripe-webhook.server";
+import type { Route } from "./+types/payments.stripe.webhook";
+
+/**
+ * 调用时才读 STRIPE_WEBHOOK_SECRET（写法同 readAppOrigin）：Vite dev
+ * 不把非 VITE_ 变量放进 process.env，先补读 .env；不在模块顶层读——
+ * `npm run build` 会静态执行路由模块。
+ */
+function readWebhookSecret(): string | undefined {
+  if (
+    process.env.STRIPE_WEBHOOK_SECRET === undefined &&
+    existsSync(".env")
+  ) {
+    process.loadEnvFile(".env");
+  }
+  return process.env.STRIPE_WEBHOOK_SECRET;
+}
+
+export async function action({
+  request,
+}: Route.ActionArgs): Promise<Response> {
+  // 未配置先于验签返回 503（#23 验收 10）：SDK 遇到空 secret 抛的也是
+  // 验签错，先验签会把配置缺失伪装成 400。
+  const secret = readWebhookSecret();
+  if (!secret) {
+    return new Response(null, { status: 503 });
+  }
+  // 签名覆盖的是原始字节：先 text() 拿原始请求体再验签，不能先
+  // JSON.parse，也不能 readFormData（会消费并重组请求体）。
+  const rawBody = await request.text();
+  const signature = request.headers.get("stripe-signature");
+  try {
+    const event = parseStripeEvent(rawBody, signature, secret);
+    switch (event.kind) {
+      case "succeeded":
+        await getServerMarketplace().confirmJobPayment(
+          event.jobId,
+          event.paymentIntentId,
+        );
+        break;
+      case "failed":
+        await getServerMarketplace().failJobPayment(
+          event.jobId,
+          event.paymentIntentId,
+        );
+        break;
+      case "ignored":
+        break;
+    }
+    return new Response(null, { status: 200 });
+  } catch (error) {
+    if (isStripeSignatureError(error)) {
+      // 日志不写事件体和签名头：体里可能有账单地址、邮箱（#860 Watch out）。
+      console.warn("[stripe-webhook] 签名校验失败，已拒绝");
+      return new Response(null, { status: 400 });
+    }
+    // 数据库等其他错误不 catch：500 让 Stripe 按它的重试策略重投。
+    throw error;
+  }
+}

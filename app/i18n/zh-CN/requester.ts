@@ -147,6 +147,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
   "requester.jobDetail.cancelJob.refundBody": "取消后将退还这一单已支付的金额：",
+  // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
+  // 标签（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
+  "requester.jobDetail.cancelJob.afterGrabBody":
+    "Worker 还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
+  "requester.jobDetail.cancelJob.afterCheckInBody":
+    "Worker 已签到，取消将支付本次上门的 Call-out Fee 给 Worker、退回余额，平台服务费不退：",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
@@ -157,6 +163,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给 Worker）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
+  // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
+  "requester.jobDetail.cancelJob.stale":
+    "打开页面后 Worker 的状态有变化，取消的金额可能不同。请查看更新后的金额再确认。",
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费

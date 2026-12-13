@@ -1378,7 +1378,7 @@ async function expectInvalidPriceRejected(
 }
 
 describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () => {
-  it("open：canEdit true、paymentAvailable true、refund null", async () => {
+  it("open：canEdit true、canCancel true、预估金额 null（确认块照旧用价格明细）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -1387,16 +1387,27 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
     )) as {
       canEdit: boolean;
+      canCancel: boolean;
+      cancelCheckedIn: boolean;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
       paymentAvailable: boolean;
       refund: unknown;
     };
 
     expect(data.canEdit).toBe(true);
+    // open（Grab 前）也可以取消（#784 起取消入口不只 open）。
+    expect(data.canCancel).toBe(true);
+    // 预估金额只在 grabbed / checkedIn 下发（#784）：open 时确认块
+    // 照旧用 Job 价格 / Service Fee 两行。
+    expect(data.cancelCheckedIn).toBe(false);
+    expect(data.cancelCallOutFeeCents).toBeNull();
+    expect(data.cancelRefundCents).toBeNull();
     expect(data.paymentAvailable).toBe(true);
     expect(data.refund).toBeNull();
   });
 
-  it("已被 Grab：canEdit false（改价 / 取消入口不显示）", async () => {
+  it("已被 Grab：canEdit false（改价入口不显示）、canCancel true，预估退整笔托管净额（#784）", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const job = await publishMyJob(marketplace);
     await marketplace.grab("worker-1", job.id);
@@ -1404,9 +1415,77 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 
     const data = (await requesterJobDetail.loader(
       getDetailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { canEdit: boolean };
+    )) as {
+      canEdit: boolean;
+      canCancel: boolean;
+      cancelCheckedIn: boolean;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
+    };
 
     expect(data.canEdit).toBe(false);
+    expect(data.canCancel).toBe(true);
+    // 没 Check-in：Call-out Fee 为 0，退整笔托管净额（= job.price 12000）。
+    expect(data.cancelCheckedIn).toBe(false);
+    expect(data.cancelCallOutFeeCents).toBe(0);
+    expect(data.cancelRefundCents).toBe(12000);
+  });
+
+  it("checkedIn（窗口内带定位签到）：预估 Call-out Fee 4000、退回 8000，与实际取消结果一致（#784）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 推进时钟到时间窗内再带定位签到（写法同 #893 的 postGrabCancel
+    // 用例）：签到时刻落在 [start, end] 且带定位才拿得到 Call-out Fee。
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 25,
+        capturedAt: workerRouteState.clock!.now(),
+      },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      canEdit: boolean;
+      canCancel: boolean;
+      cancelCheckedIn: boolean;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
+    };
+
+    expect(data.canEdit).toBe(false);
+    expect(data.canCancel).toBe(true);
+    expect(data.cancelCheckedIn).toBe(true);
+    // general-repair 的 Call-out Fee 4000（上限 job.price 12000），
+    // 余额 8000 退回：算法必须与 Core 的 cancelJob 一致。
+    expect(data.cancelCallOutFeeCents).toBe(4000);
+    expect(data.cancelRefundCents).toBe(8000);
+
+    // 预估与实际取消的结果一致：提交后 postGrabCancel 按账本算出的
+    // 两个金额就是确认块里预估的那两个（loader 的预估不能另起算法）。
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+      } | null;
+    };
+    expect(after.postGrabCancel).toEqual({
+      refundCents: data.cancelRefundCents,
+      callOutFeeCents: data.cancelCallOutFeeCents,
+      serviceFeeCents: 630,
+    });
   });
 
   it("网关不可用：paymentAvailable false（加价入口隐藏，action 也会拒）", async () => {
@@ -2140,6 +2219,291 @@ describe("/requester/jobs/:jobId action：取消（#394）", () => {
       amount: 12_000,
     });
   });
+
+  it("evidenceSubmitted：POST intent=cancel 得 409（conflict + intent），不是 500、不动账（#784）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    )) as {
+      data: { conflict: boolean; intent?: string };
+      init: ResponseInit;
+    };
+
+    // evidenceSubmitted 已不能取消（canCancel 只到 checkedIn）：冲突提示
+    // 而不是把 Core 的错冒成 500；Job 仍 grabbed、Assignment 仍
+    // evidenceSubmitted、账本不动。
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(result.data.intent).toBe("cancel");
+    expect(JSON.stringify(result)).not.toContain("cannot");
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "grabbed",
+    );
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("Grab 后取消时其他错误不被吞成 409：cancelJob 抛错且状态仍可取消 → 原样抛出（#784）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    // 让 Core 的 cancelJob 在写入前抛一个与状态无关的错（存储故障一类）：
+    // 路由与测试共用 workerRouteState.repo，包住取消要写的那个方法。
+    // Assignment 仍是 grabbed——重读后仍可取消，不能把这种错吞成 409
+    //（去掉「重读后仍可取消才 409」的判断，本用例会红：旧逻辑对 Grab
+    // 后的任何错误都返回 409）。
+    const repo = workerRouteState.repo!;
+    const original = repo.transitionAssignmentAndJobWithEntries.bind(repo);
+    repo.transitionAssignmentAndJobWithEntries = async () => {
+      throw new Error("storage exploded");
+    };
+    try {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+        ),
+      );
+      expect((caught as Error).message).toBe("storage exploded");
+    } finally {
+      repo.transitionAssignmentAndJobWithEntries = original;
+    }
+    // 状态没被动过：Job 仍 grabbed、Assignment 仍 grabbed、账本不动。
+    expect((await repo.getJob(job.id))!.status).toBe("grabbed");
+    expect(await assignmentStatus(grabbed.id)).toBe("grabbed");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+});
+
+describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查）", () => {
+  /** 推进时钟到时间窗内、带定位签到：Call-out Fee 4000（写法同上面
+   * checkedIn 预估用例）。 */
+  async function checkInInWindow(
+    marketplace: Marketplace,
+    assignmentId: string,
+  ) {
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    await marketplace.checkIn("worker-1", assignmentId, {
+      beforePhotos: [new Uint8Array([1])],
+      location: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 25,
+        capturedAt: workerRouteState.clock!.now(),
+      },
+    });
+  }
+
+  async function cancelPhaseOf(
+    requesterJobDetail: Awaited<
+      ReturnType<typeof loadRoutes>
+    >["requesterJobDetail"],
+    jobId: string,
+    cookie: string,
+  ) {
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(jobId, { Cookie: cookie }),
+    )) as { canCancel: boolean; cancelPhase: string | null };
+    return data;
+  }
+
+  it("loader 下发 cancelPhase：open → open、grabbed → grabbed、checkedIn → checkedIn", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    expect(
+      await cancelPhaseOf(requesterJobDetail, job.id, cookie),
+    ).toMatchObject({
+      canCancel: true,
+      cancelPhase: "open",
+    });
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    expect(
+      (await cancelPhaseOf(requesterJobDetail, job.id, cookie)).cancelPhase,
+    ).toBe("grabbed");
+    await checkInInWindow(marketplace, grabbed.id);
+    expect(
+      (await cancelPhaseOf(requesterJobDetail, job.id, cookie)).cancelPhase,
+    ).toBe("checkedIn");
+  });
+
+  it("evidenceSubmitted：canCancel false、cancelPhase null（不多放取消入口）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    expect(
+      await cancelPhaseOf(requesterJobDetail, job.id, cookie),
+    ).toMatchObject({
+      canCancel: false,
+      cancelPhase: null,
+    });
+  });
+
+  it("cancelled：canCancel false、cancelPhase null", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.cancelJob("requester-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    expect(
+      await cancelPhaseOf(requesterJobDetail, job.id, cookie),
+    ).toMatchObject({
+      canCancel: false,
+      cancelPhase: null,
+    });
+  });
+
+  it("打开页面时还没签到、提交前 Worker 已签到：409 cancelStale，不取消、不付 Call-out Fee；重读后按新阶段确认才取消", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const seen = await cancelPhaseOf(requesterJobDetail, job.id, cookie);
+    expect(seen.cancelPhase).toBe("grabbed");
+
+    await checkInInWindow(marketplace, grabbed.id);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const stale = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: seen.cancelPhase! },
+        { Cookie: cookie },
+      ),
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+    expect(stale.init.status).toBe(409);
+    expect(stale.data).toEqual({ conflict: true, intent: "cancelStale" });
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "grabbed",
+    );
+    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+
+    const fresh = await cancelPhaseOf(requesterJobDetail, job.id, cookie);
+    expect(fresh.cancelPhase).toBe("checkedIn");
+    const done = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: fresh.cancelPhase! },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(done.status).toBe(302);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+  });
+
+  it("打开页面时还是 open、提交前已被 Grab：409 cancelStale，Job 仍 grabbed、账本不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    await marketplace.grab("worker-1", job.id);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const stale = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "open" },
+        { Cookie: cookie },
+      ),
+    )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+    expect(stale.init.status).toBe(409);
+    expect(stale.data.intent).toBe("cancelStale");
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "grabbed",
+    );
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("批准过 Variation 后：预估退款 + Call-out Fee = 托管净额（价格 + 追加），且与实际取消结果一致", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // 走 publishMyJob（发布时扣款进 SECURED）：seedPendingVariation 的
+    // Job 是直写仓库的，托管里只有追加的那笔。
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await checkInInWindow(marketplace, grabbed.id);
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      cancelPhase: string | null;
+      cancelCallOutFeeCents: number | null;
+      cancelRefundCents: number | null;
+    };
+    expect(data.cancelPhase).toBe("checkedIn");
+    // 托管净额 = 12000 + 追加 2500，不能按 job.price 推算。
+    expect(data.cancelRefundCents! + data.cancelCallOutFeeCents!).toBe(14500);
+
+    const done = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "checkedIn" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(done.status).toBe(302);
+    const after = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: { refundCents: number; callOutFeeCents: number } | null;
+    };
+    expect(after.postGrabCancel).toMatchObject({
+      refundCents: data.cancelRefundCents,
+      callOutFeeCents: data.cancelCallOutFeeCents,
+    });
+  });
+
+  it.each(["open", "checkedIn"] as const)(
+    "%s 时取消遇到与状态无关的错误：原样抛出，不吞成 409",
+    async (phase) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await publishMyJob(marketplace);
+      if (phase === "checkedIn") {
+        const grabbed = await marketplace.grab("worker-1", job.id);
+        await checkInInWindow(marketplace, grabbed.id);
+      }
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const repo = workerRouteState.repo!;
+      // 两条取消路径的写库方法都包住：Grab 前走 transitionOpenJobWithEntries，
+      // Grab 后走 transitionAssignmentAndJobWithEntries。
+      const originals = {
+        a: repo.transitionAssignmentAndJobWithEntries.bind(repo),
+        j: repo.transitionOpenJobWithEntries.bind(repo),
+      };
+      const explode = async () => {
+        throw new Error("storage exploded");
+      };
+      repo.transitionAssignmentAndJobWithEntries = explode;
+      repo.transitionOpenJobWithEntries = explode;
+      try {
+        const caught = await catchThrown(() =>
+          requesterJobDetail.action(
+            formActionArgs(
+              job.id,
+              { intent: "cancel", cancelPhase: phase },
+              { Cookie: cookie },
+            ),
+          ),
+        );
+        expect((caught as Error).message).toBe("storage exploded");
+      } finally {
+        repo.transitionAssignmentAndJobWithEntries = originals.a;
+        repo.transitionOpenJobWithEntries = originals.j;
+      }
+    },
+  );
 });
 
 describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", () => {
@@ -2746,6 +3110,117 @@ describe("/requester/jobs/:jobId action：改价 / 取消的门禁（#394）", (
     expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
     expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
     expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  // Grab 后取消（#784）的门禁：与上面 open 单的用例同口径，但 Job 已被
+  // Grab——挡住的不只是「整单退款」，还有 Grab 后取消的另两种资金后果
+  //（只退 Job 价格、付 Call-out Fee），断言连 Assignment 都不动。
+
+  /** requester-1 的单推进到 grabbed（#784 门禁用例的共同起点）。 */
+  async function grabbedMyJob(marketplace: Marketplace) {
+    const job = await publishMyJob(marketplace);
+    const assignment = await marketplace.grab("worker-1", job.id);
+    return { job, assignment };
+  }
+
+  it("已被 Grab：Worker 提交 intent=cancel（页面与 .data 请求）：403，状态、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await grabbedMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    for (const url of [
+      `http://x/requester/jobs/${job.id}`,
+      `http://x/requester/jobs/${job.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }, url),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "grabbed",
+    );
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("已被 Grab：Operator 提交 intent=cancel（页面与 .data 请求）：403，状态、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await grabbedMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "operator-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    for (const url of [
+      `http://x/requester/jobs/${job.id}`,
+      `http://x/requester/jobs/${job.id}.data`,
+    ]) {
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }, url),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    }
+
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "grabbed",
+    );
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  it("已被 Grab：别人的单（intent=cancel，页面请求）：抛出 404，状态、Assignment、账本都不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    const assignment = await marketplace.grab("worker-1", theirs.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+    const ledgerBefore = (await jobLedger(theirs.id)).length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(theirs.id, { intent: "cancel" }, { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+    expect((await workerRouteState.repo!.getJob(theirs.id))!.status).toBe(
+      "grabbed",
+    );
+    expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+    expect(await jobLedger(theirs.id)).toHaveLength(ledgerBefore);
   });
 });
 

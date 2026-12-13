@@ -27,6 +27,13 @@ const DETAIL_BASE = {
   serviceFeeCents: 900,
   // #394 loader 新增：open 时才有改价 / 取消入口；退款区只在 cancelled。
   canEdit: true,
+  // #784 loader 新增：取消入口在 open 与 Assignment 处于 grabbed /
+  // checkedIn 时显示；预估金额（Call-out Fee / 退回）只在 grabbed /
+  // checkedIn 下发，open 时确认块照旧用价格明细两行。
+  canCancel: true,
+  cancelCheckedIn: false,
+  cancelCallOutFeeCents: null as number | null,
+  cancelRefundCents: null as number | null,
   paymentAvailable: true,
   refund: null as { jobPriceCents: number; serviceFeeCents: number } | null,
   // #893 loader 新增：Grab 后取消的金额卡（只有未放弃 Assignment 的
@@ -323,6 +330,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     ...DETAIL,
     status: "evidenceSubmitted",
     canEdit: false,
+    canCancel: false,
     acceptance: ACCEPTANCE,
   };
 
@@ -353,7 +361,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
-    const html = renderDetail({ ...DETAIL, status: "accepted", canEdit: false });
+    const html = renderDetail({ ...DETAIL, status: "accepted", canEdit: false, canCancel: false });
 
     expect(html).not.toContain("Confirm acceptance");
     expect(html).not.toContain("Before start");
@@ -375,7 +383,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     // 真实流程：409 时 shouldRevalidate 强制重读，状态已不是待验收，
     // 验收区消失；冲突文案不能跟着验收区一起消失。
     const html = renderDetail(
-      { ...DETAIL, status: "accepted", canEdit: false },
+      { ...DETAIL, status: "accepted", canEdit: false, canCancel: false },
       "en",
       { conflict: true },
     );
@@ -393,6 +401,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
       ...DETAIL,
       status: "accepted",
       canEdit: false,
+      canCancel: false,
       canRate: true,
     });
 
@@ -413,6 +422,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
       ...DETAIL,
       status: "accepted",
       canEdit: false,
+      canCancel: false,
       canRate: true,
       myRating: 4,
     });
@@ -430,6 +440,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
       ...DETAIL,
       status: "evidenceSubmitted",
       canEdit: false,
+      canCancel: false,
       acceptance: ACCEPTANCE,
     });
 
@@ -445,6 +456,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
       ...DETAIL,
       status: "disputed",
       canEdit: false,
+      canCancel: false,
     });
 
     expect(html).not.toContain("Rate the worker");
@@ -455,7 +467,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
 
   it("评分的 409（conflict + intent=rate）：显示评分冲突文案，不显示验收 / 改价的", () => {
     const html = renderDetail(
-      { ...DETAIL, status: "accepted", canEdit: false },
+      { ...DETAIL, status: "accepted", canEdit: false, canCancel: false },
       "en",
       { conflict: true, intent: "rate" },
     );
@@ -508,6 +520,7 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，zh-CN）", () => {
         ...DETAIL,
         status: "accepted",
         canEdit: false,
+        canCancel: false,
         canRate: true,
         myRating: 5,
       },
@@ -525,6 +538,7 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
         ...DETAIL,
         status: "evidenceSubmitted",
         canEdit: false,
+        canCancel: false,
         acceptance: ACCEPTANCE,
       },
       "zh-CN",
@@ -546,6 +560,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     ...DETAIL,
     status: "cancelled",
     canEdit: false,
+    canCancel: false,
     refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
   };
 
@@ -559,6 +574,66 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     // 改价走 Form POST：hidden intent + 受控初值（当前价）。
     expect(html).toContain('name="intent" value="changePrice"');
     expect(html).toContain('name="price" value="120.00"');
+  });
+
+  it("grabbed：只有取消入口、没有改价表单；确认块是 Check-in 前文案（退还 + Service Fee 不退，#784）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "grabbed",
+      canEdit: false,
+      canCancel: true,
+      cancelCheckedIn: false,
+      cancelCallOutFeeCents: 0,
+      cancelRefundCents: 12000,
+    });
+
+    // 改价入口仍然只在 open（验收标准 1）。
+    // 入口按钮 + 关着的确认块的确认按钮各一次：只断言 toContain 证明
+    // 不了入口按钮在（确认块也有这几个字，#784 审查）。
+    expect(html.match(/>Cancel job</g)).toHaveLength(2);
+    expect(html).not.toContain("New job price");
+    expect(html).not.toContain("Update price");
+    expect(html).not.toContain('name="intent" value="changePrice"');
+    // 确认块（弹窗关闭也在 DOM 里）：Check-in 前两行——退还 Job 价格、
+    // Service Fee 不退；Call-out Fee 为 0 不出该行（同取消后的金额卡）。
+    // （撇号在 HTML 里被转义成 &#x27;，断言取不带撇号的后半句。）
+    expect(html).toContain(
+      "Cancelling will refund the job price held for this job",
+    );
+    expect(html).toContain("the Service Fee is not refunded:");
+    expect(html).toContain("Job price refunded");
+    expect(html).toContain("Service Fee (not refunded)");
+    expect(html).not.toContain("Call-out Fee");
+    // NZ$120.00 两次：价格明细行 + 确认块的退还行。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
+  });
+
+  it("checkedIn：取消入口在；确认块出现 Call-out Fee 与退回余额（三行，#784）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "checkedIn",
+      canEdit: false,
+      canCancel: true,
+      cancelCheckedIn: true,
+      cancelCallOutFeeCents: 4000,
+      cancelRefundCents: 8000,
+    });
+
+    // 入口按钮 + 关着的确认块的确认按钮各一次：只断言 toContain 证明
+    // 不了入口按钮在（确认块也有这几个字，#784 审查）。
+    expect(html.match(/>Cancel job</g)).toHaveLength(2);
+    expect(html).not.toContain("New job price");
+    expect(html).not.toContain('name="intent" value="changePrice"');
+    // Check-in 后三行：Call-out Fee 付给 Worker、退回余额、Service Fee
+    // 不退（ADR 0004：分行展示，不加合计行）。
+    expect(html).toContain("The worker has checked in. Cancelling will pay");
+    expect(html).toContain("Call-out Fee (paid to worker)");
+    expect(html).toContain("NZ$40.00");
+    expect(html).toContain("Job price refunded");
+    expect(html).toContain("NZ$80.00");
+    expect(html).toContain("Service Fee (not refunded)");
+    expect(html).toContain("NZ$9.00");
   });
 
   it("已取消：不渲染改价表单与取消入口，徽章换成 Cancelled", () => {
@@ -591,6 +666,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       ...DETAIL,
       status: "cancelled",
       canEdit: false,
+      canCancel: false,
       postGrabCancel: {
         refundCents: 2000,
         callOutFeeCents: 8000,
@@ -621,6 +697,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       ...DETAIL,
       status: "cancelled",
       canEdit: false,
+      canCancel: false,
       postGrabCancel: {
         refundCents: 12000,
         callOutFeeCents: 0,
@@ -672,12 +749,38 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("取消工单");
   });
 
+  it("checkedIn：只有取消入口；确认块三行金额的中文文案（#784）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: true,
+        cancelCheckedIn: true,
+        cancelCallOutFeeCents: 4000,
+        cancelRefundCents: 8000,
+      },
+      "zh-CN",
+    );
+
+    expect(html).toContain("取消工单");
+    expect(html).not.toContain("新的工单价格");
+    // Check-in 后：支付 Call-out Fee、退回余额、平台服务费不退。
+    expect(html).toContain("Worker 已签到，取消将支付本次上门的 Call-out Fee");
+    expect(html).toContain("Call-out Fee（付给 Worker）");
+    expect(html).toContain("NZ$40.00");
+    expect(html).toContain("退回工单价格");
+    expect(html).toContain("NZ$80.00");
+    expect(html).toContain("平台服务费（不退）");
+  });
+
   it("已取消：退款区的中文标题与两行金额", () => {
     const html = renderDetail(
       {
         ...DETAIL,
         status: "cancelled",
         canEdit: false,
+        canCancel: false,
         refund: { jobPriceCents: 12000, serviceFeeCents: 630 },
       },
       "zh-CN",
@@ -703,6 +806,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
         ...DETAIL,
         status: "cancelled",
         canEdit: false,
+        canCancel: false,
         postGrabCancel: {
           refundCents: 2000,
           callOutFeeCents: 8000,
@@ -730,6 +834,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     ...DETAIL,
     status: "checkedIn",
     canEdit: false,
+    canCancel: false,
     variationActionable: true,
     variation: { amount: 2500, noteText: "Stairs", status: "pending" },
     variationIndex: 2,
@@ -789,6 +894,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
       ...DETAIL,
       status: "checkedIn",
       canEdit: false,
+      canCancel: false,
       variation: { amount: 2500, noteText: "Stairs", status: "approved" },
       approvedVariationCents: 2500,
       variationServiceFeeCents: 125,
@@ -822,6 +928,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
       ...DETAIL,
       status: "cancelled",
       canEdit: false,
+      canCancel: false,
       variation: { amount: 2500, noteText: "Stairs", status: "approved" },
       approvedVariationCents: 2500,
       variationServiceFeeCents: 125,
@@ -854,6 +961,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
       ...DETAIL,
       status: "checkedIn",
       canEdit: false,
+      canCancel: false,
       variation: { amount: 2500, noteText: "Stairs", status: "rejected" },
     });
 
@@ -885,6 +993,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
         ...DETAIL,
         status: "checkedIn",
         canEdit: false,
+        canCancel: false,
         variationActionable: true,
         variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "pending" },
         pendingVariationFeeCents: 125,
@@ -908,6 +1017,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
         ...DETAIL,
         status: "checkedIn",
         canEdit: false,
+        canCancel: false,
         variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "approved" },
         approvedVariationCents: 2500,
         variationServiceFeeCents: 125,
@@ -929,6 +1039,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
         ...DETAIL,
         status: "checkedIn",
         canEdit: false,
+        canCancel: false,
         variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "rejected" },
       },
       "zh-CN",
@@ -947,6 +1058,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "disputed",
       canEdit: false,
+      canCancel: false,
       dispute: { kind: "awaitingOperator" },
     });
 
@@ -964,6 +1076,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "rejected",
       canEdit: false,
+      canCancel: false,
       dispute: { kind: "reworkOrdered" },
     });
 
@@ -976,6 +1089,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "disputed",
       canEdit: false,
+      canCancel: false,
       dispute: {
         kind: "resolved",
         verdictKind: "payWorker",
@@ -995,6 +1109,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "disputed",
       canEdit: false,
+      canCancel: false,
       dispute: {
         kind: "resolved",
         verdictKind: "refundRequester",
@@ -1015,6 +1130,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "disputed",
       canEdit: false,
+      canCancel: false,
       dispute: { kind: "resolved", verdictKind: "split", refundCents: 7200 },
     });
 
@@ -1030,6 +1146,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "evidenceSubmitted",
       canEdit: false,
+      canCancel: false,
       acceptance: ACCEPTANCE,
       dispute: { kind: "reworkSubmitted" },
     });
@@ -1051,6 +1168,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
       ...DETAIL,
       status: "evidenceSubmitted",
       canEdit: false,
+      canCancel: false,
       acceptance: ACCEPTANCE,
     });
 
@@ -1065,6 +1183,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
         ...DETAIL,
         status: "evidenceSubmitted",
         canEdit: false,
+        canCancel: false,
         acceptance: ACCEPTANCE,
         dispute: { kind: "reworkSubmitted" },
       },
@@ -1086,6 +1205,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
         ...DETAIL,
         status: "disputed",
         canEdit: false,
+        canCancel: false,
         dispute: { kind: "awaitingOperator" },
       },
       "zh-CN",
@@ -1099,6 +1219,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
         ...DETAIL,
         status: "rejected",
         canEdit: false,
+        canCancel: false,
         dispute: { kind: "reworkOrdered" },
       },
       "zh-CN",
@@ -1110,6 +1231,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
         ...DETAIL,
         status: "disputed",
         canEdit: false,
+        canCancel: false,
         dispute: {
           kind: "resolved",
           verdictKind: "refundRequester",
@@ -1129,6 +1251,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
         ...DETAIL,
         status: "evidenceSubmitted",
         canEdit: false,
+        canCancel: false,
         acceptance: ACCEPTANCE,
         dispute: { kind: "reworkSubmitted" },
       },

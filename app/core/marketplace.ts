@@ -20,6 +20,10 @@ import {
 import { createDisputeCommands, type DisputeCommands } from "./marketplace/disputes";
 import { createJobCommands, type JobCommands } from "./marketplace/jobs";
 import { createPayoutCommands, type PayoutCommands } from "./marketplace/payouts";
+import {
+  createRequesterMarkCommands,
+  type RequesterMarkCommands,
+} from "./marketplace/requester-marks";
 
 export type { MarketplaceDeps, PhotoUpload } from "./marketplace/context";
 export type {
@@ -37,6 +41,7 @@ export {
   type PublishJobRejectedCode,
 } from "./marketplace/jobs";
 export { isNothingToPayError, NothingToPayError } from "./marketplace/payouts";
+export { RequesterMarkWorkerNotFoundError } from "./marketplace/requester-marks";
 export type {
   AcceptanceCommands,
   AdvanceCommands,
@@ -44,6 +49,7 @@ export type {
   DisputeCommands,
   JobCommands,
   PayoutCommands,
+  RequesterMarkCommands,
 };
 
 /** Marketplace Core 的全部命令：各业务模块命令接口的组合（#466）。 */
@@ -53,7 +59,8 @@ export interface Marketplace
     AcceptanceCommands,
     DisputeCommands,
     AdvanceCommands,
-    PayoutCommands {}
+    PayoutCommands,
+    RequesterMarkCommands {}
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   const ctx = createMarketplaceContext(deps);
@@ -64,5 +71,6 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     ...createDisputeCommands(ctx),
     ...createAdvanceCommands(ctx),
     ...createPayoutCommands(ctx),
+    ...createRequesterMarkCommands(ctx),
   };
 }
