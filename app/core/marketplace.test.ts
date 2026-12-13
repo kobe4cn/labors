@@ -4403,54 +4403,60 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const { repo, marketplace, clock } = await setup();
     await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
     await grantCertifiedCredential(repo, "w-senior", "wc-745-a");
-    await repo.saveTierRules(credentialGatedTierRules());
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
 
-    const job = await marketplace.publishJob(candidateJobInput());
-    // 发布时的阶段：只有 Priority 候选（没有 Favorite），Priority Window
-    // 顺接发布时刻。
-    expect(await repo.getJobOpenPhase(job.id)).toEqual(
-      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
-    );
+      const job = await marketplace.publishJob(candidateJobInput());
+      // 发布时的阶段：只有 Priority 候选（没有 Favorite），Priority Window
+      // 顺接发布时刻。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
 
-    clock.advance(60_000);
-    await marketplace.changeJobPrice("r1", job.id, 20_000);
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
 
-    // 重开以改价时刻（NOW + 1 分钟）为起点，Favorite 专属期不再有。
-    expect(await repo.getJobOpenPhase(job.id)).toEqual({
-      favoriteUntil: new Date(NOW.getTime() + 60_000),
-      priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
-    });
-    // 改价本身照旧成功（Job 仍 open、价格已更新）。
-    expect((await marketplace.getJob(job.id))?.status).toBe("open");
-    expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
+      // 重开以改价时刻（NOW + 1 分钟）为起点，Favorite 专属期不再有。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+      });
+      // 改价本身照旧成功（Job 仍 open、价格已更新）。
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
 
-    await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 
   it("连续两次加价：每次都重开，第二次以第二次的改价时刻为准", async () => {
     const { repo, marketplace, clock } = await setup();
     await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
     await grantCertifiedCredential(repo, "w-senior", "wc-745-b");
-    await repo.saveTierRules(credentialGatedTierRules());
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
 
-    const job = await marketplace.publishJob(candidateJobInput());
+      const job = await marketplace.publishJob(candidateJobInput());
 
-    clock.advance(60_000);
-    await marketplace.changeJobPrice("r1", job.id, 15_000);
-    expect(await repo.getJobOpenPhase(job.id)).toEqual({
-      favoriteUntil: new Date(NOW.getTime() + 60_000),
-      priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
-    });
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 15_000);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+      });
 
-    clock.advance(60_000);
-    await marketplace.changeJobPrice("r1", job.id, 20_000);
-    // 第二次重开覆盖第一次的记录：起点是第二次的改价时刻（NOW + 2 分钟）。
-    expect(await repo.getJobOpenPhase(job.id)).toEqual({
-      favoriteUntil: new Date(NOW.getTime() + 2 * 60_000),
-      priorityUntil: new Date(NOW.getTime() + 2 * 60_000 + 10 * 60_000),
-    });
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+      // 第二次重开覆盖第一次的记录：起点是第二次的改价时刻（NOW + 2 分钟）。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 2 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 2 * 60_000 + 10 * 60_000),
+      });
 
-    await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 
   it("没有 Priority 候选时重开不出 Priority Window（priorityUntil = 改价时刻）；原来的 Favorite 专属期被提前结束（票面决定）", async () => {
@@ -4481,42 +4487,45 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const { repo, marketplace, clock } = await setup();
     await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
     await grantCertifiedCredential(repo, "w-senior", "wc-745-c");
-    await repo.saveTierRules(credentialGatedTierRules());
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
 
-    // Time Window 开始距改价时刻 64 分钟：可用 4 分钟 < Priority 10 分钟，
-    // Priority Window 压缩到 4 分钟（截止 = 开始前 1 小时 = NOW + 5 分钟）。
-    const tight = await marketplace.publishJob({
-      ...candidateJobInput(),
-      timeWindow: {
-        start: new Date(NOW.getTime() + 65 * 60_000),
-        end: new Date(NOW.getTime() + 4 * 3600_000),
-      },
-    });
-    clock.advance(60_000);
-    const repriceAt = new Date(NOW.getTime() + 60_000);
-    await marketplace.changeJobPrice("r1", tight.id, 20_000);
-    expect(await repo.getJobOpenPhase(tight.id)).toEqual({
-      favoriteUntil: repriceAt,
-      priorityUntil: new Date(repriceAt.getTime() + 4 * 60_000),
-    });
+      // Time Window 开始距改价时刻 64 分钟：可用 4 分钟 < Priority 10 分钟，
+      // Priority Window 压缩到 4 分钟（截止 = 开始前 1 小时 = NOW + 5 分钟）。
+      const tight = await marketplace.publishJob({
+        ...candidateJobInput(),
+        timeWindow: {
+          start: new Date(NOW.getTime() + 65 * 60_000),
+          end: new Date(NOW.getTime() + 4 * 3600_000),
+        },
+      });
+      clock.advance(60_000);
+      const repriceAt = new Date(NOW.getTime() + 60_000);
+      await marketplace.changeJobPrice("r1", tight.id, 20_000);
+      expect(await repo.getJobOpenPhase(tight.id)).toEqual({
+        favoriteUntil: repriceAt,
+        priorityUntil: new Date(repriceAt.getTime() + 4 * 60_000),
+      });
 
-    // 开始距改价时刻不足 1 小时：两段都是 0，直接公开。
-    const tooClose = await marketplace.publishJob({
-      ...candidateJobInput(),
-      timeWindow: {
-        start: new Date(NOW.getTime() + 100 * 60_000),
-        end: new Date(NOW.getTime() + 5 * 3600_000),
-      },
-    });
-    clock.advance(45 * 60_000);
-    const lateRepriceAt = new Date(NOW.getTime() + 46 * 60_000);
-    await marketplace.changeJobPrice("r1", tooClose.id, 25_000);
-    expect(await repo.getJobOpenPhase(tooClose.id)).toEqual({
-      favoriteUntil: lateRepriceAt,
-      priorityUntil: lateRepriceAt,
-    });
+      // 开始距改价时刻不足 1 小时：两段都是 0，直接公开。
+      const tooClose = await marketplace.publishJob({
+        ...candidateJobInput(),
+        timeWindow: {
+          start: new Date(NOW.getTime() + 100 * 60_000),
+          end: new Date(NOW.getTime() + 5 * 3600_000),
+        },
+      });
+      clock.advance(45 * 60_000);
+      const lateRepriceAt = new Date(NOW.getTime() + 46 * 60_000);
+      await marketplace.changeJobPrice("r1", tooClose.id, 25_000);
+      expect(await repo.getJobOpenPhase(tooClose.id)).toEqual({
+        favoriteUntil: lateRepriceAt,
+        priorityUntil: lateRepriceAt,
+      });
 
-    await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 
   it("降价：阶段记录不变", async () => {
@@ -4543,24 +4552,27 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     const { repo, marketplace, payments } = await setup();
     await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
     await grantCertifiedCredential(repo, "w-senior", "wc-745-d");
-    await repo.saveTierRules(credentialGatedTierRules());
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
 
-    const job = await marketplace.publishJob(candidateJobInput());
-    const before = await repo.getJobOpenPhase(job.id);
-    assert(before !== undefined);
+      const job = await marketplace.publishJob(candidateJobInput());
+      const before = await repo.getJobOpenPhase(job.id);
+      assert(before !== undefined);
 
-    payments.failNextCharge();
-    await expect(
-      marketplace.changeJobPrice("r1", job.id, 20_000),
-    ).rejects.toThrow(/charge failed/);
+      payments.failNextCharge();
+      await expect(
+        marketplace.changeJobPrice("r1", job.id, 20_000),
+      ).rejects.toThrow(/charge failed/);
 
-    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
-    expect(await repo.getJobOpenPhase(job.id)).toEqual(before);
-    expect(await repo.getJobOpenPhase(job.id)).toEqual(
-      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
-    );
+      expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(before);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
 
-    await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 });
 

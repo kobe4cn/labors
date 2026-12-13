@@ -3120,6 +3120,38 @@ async function createWorker(
   await repo.createUser({ id, phone, role: "worker" });
 }
 
+/**
+ * 门槛归零、senior / certified 要求 Credential 的 tier 规则：持有效
+ * Credential 的 Worker 判到 certified（Priority 资格），没有的最高
+ * skilled。#1049 的 Priority Window 用例与开放阶段全链路（#15）共用；
+ * 改过规则的用例在 finally 恢复默认。
+ */
+const zeroBars = (requiresCredential: boolean) =>
+  DEFAULT_TIER_RULES.map((rule) => ({
+    ...rule,
+    minCompletedJobs: 0,
+    minAverageRating: null,
+    requiresCredential:
+      requiresCredential &&
+      (rule.tier === "senior" || rule.tier === "certified"),
+  }));
+
+/** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
+function createWorkerCredential(workerId: string, id: string) {
+  return {
+    id,
+    workerId,
+    typeId: "electrician",
+    licenceNumber: `EW-${id}`,
+    photoRef: `photo-${id}`,
+    status: "verified" as const,
+    expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: NOW,
+    submittedAt: NOW,
+  };
+}
+
 describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
 
   it("markWorker / unmarkWorker / listWorkerMarks：标记、按 workerId 升序返回、后写覆盖、取消；owner 固定是会话用户（#874）", async () => {
@@ -3384,27 +3416,10 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     // app/core/marketplace.test.ts #742 的 zeroBars 第一轮）：持有效
     // Credential 的 worker-1 判到 certified（Priority 资格），没有的
     // worker-2 / worker-3 最高 skilled，Priority Window 内判 waiting。
-    const zeroBars = (requiresCredential: boolean) =>
-      DEFAULT_TIER_RULES.map((rule) => ({
-        ...rule,
-        minCompletedJobs: 0,
-        minAverageRating: null,
-        requiresCredential:
-          requiresCredential && (rule.tier === "senior" || rule.tier === "certified"),
-      }));
     await repo.saveTierRules(zeroBars(true));
-    await repo.createWorkerCredential({
-      id: "wc-1049-a",
-      workerId: "worker-1",
-      typeId: "electrician",
-      licenceNumber: "EW-1049-a",
-      photoRef: "photo-1049-a",
-      status: "verified",
-      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
-      reviewedBy: "operator-1",
-      reviewedAt: NOW,
-      submittedAt: NOW,
-    });
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-1049-a"),
+    );
     const requester = commandsFor(USERS.requester, marketplace);
     await requester.markWorker("worker-3", "favorite");
     const senior = commandsAs(marketplace, "worker", "worker-1");
@@ -3610,38 +3625,6 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
 });
 
 describe("开放阶段全链路（#15）：一条假时钟走完各阶段与加价重开", () => {
-  /**
-   * 门槛归零、senior / certified 要求 Credential 的规则（写法照
-   * 「Priority Window 内（#1049）」）：持有效 Credential 的 Worker 判到
-   * certified（senior / certified 都算 Priority 资格），没有的最高
-   * skilled / newcomer。改过规则的用例在 finally 恢复默认。
-   */
-  const zeroBars = (requiresCredential: boolean) =>
-    DEFAULT_TIER_RULES.map((rule) => ({
-      ...rule,
-      minCompletedJobs: 0,
-      minAverageRating: null,
-      requiresCredential:
-        requiresCredential &&
-        (rule.tier === "senior" || rule.tier === "certified"),
-    }));
-
-  /** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
-  function createWorkerCredential(workerId: string, id: string) {
-    return {
-      id,
-      workerId,
-      typeId: "electrician",
-      licenceNumber: `EW-${id}`,
-      photoRef: `photo-${id}`,
-      status: "verified" as const,
-      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
-      reviewedBy: "operator-1",
-      reviewedAt: NOW,
-      submittedAt: NOW,
-    };
-  }
-
   it("Favorite 专属期（非 Favorite 看不到）→ Priority Window（newcomer 看得到但 Grab 被拒 openPhase）→ 公开（都能 Grab），一条假时钟走完", async () => {
     const { repo, marketplace, clock } = setup();
     // worker-1：持有效 Credential → certified（Priority 资格）；worker-2：
