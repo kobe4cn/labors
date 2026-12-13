@@ -3,6 +3,7 @@
 import type { AdditionalBonus, NewAdditionalBonus } from "../additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
+import type { NewRecoveryAction, RecoveryAction } from "../recovery-actions";
 
 /** 已对 PaymentIntent 发出的网关退款（gateway_refunds，#862）。 */
 export interface GatewayRefundRecord {
@@ -30,4 +31,15 @@ export interface LedgerRepository {
   recordAdditionalBonus(
     bonus: NewAdditionalBonus,
   ): Promise<{ bonus: AdditionalBonus; entry: LedgerEntry }>;
+  /**
+   * 同一事务写一条 recovery_actions 处理记录和（核销 / 收回时的）一条
+   * 账本条目（ADR 0012，#1024）：任一步失败两者都不留。催收中
+   * （collecting）不记账，不传 entry。
+   */
+  recordRecoveryAction(
+    action: NewRecoveryAction,
+    entry?: NewLedgerEntry,
+  ): Promise<RecoveryAction>;
+  /** 已落的 Recovery 处理记录，按写入顺序（recovery_actions.seq）。 */
+  listRecoveryActions(): Promise<RecoveryAction[]>;
 }
