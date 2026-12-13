@@ -4445,17 +4445,25 @@ export function repositoryContract(
       });
 
       // 还没有 Customer id：拒绝写，读取对象没有 paymentMethod 键。
-      expect(
-        await repo.setOrganizationPaymentMethod(org.id, "pm_123"),
-      ).toBe(false);
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
+        false,
+      );
       const before = await repo.getOrganization(org.id);
       expect(before).toBeDefined();
       expect("paymentMethod" in before!).toBe(false);
 
-      // 绑定：getOrganization 读到 customerId + paymentMethodId。
+      // 只有 Customer、从没绑过付款方式：仍没有 paymentMethod 键（两列
+      // 都有值才有）；此时解绑（null）返回 true，键依旧不存在。
       expect(await repo.setOrganizationStripeCustomer(org.id, "cus_123")).toBe(
         true,
       );
+      const customerOnly = await repo.getOrganization(org.id);
+      expect("paymentMethod" in customerOnly!).toBe(false);
+      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      const stillNone = await repo.getOrganization(org.id);
+      expect("paymentMethod" in stillNone!).toBe(false);
+
+      // 绑定：getOrganization 读到 customerId + paymentMethodId。
       expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
         true,
       );
