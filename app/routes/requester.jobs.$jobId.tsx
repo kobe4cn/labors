@@ -74,7 +74,7 @@ import { getLang } from "../i18n/lang.server";
 import { postGrabCancelAmounts } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
-import { requesterJobRows } from "../requester/job-rows";
+import { loadRequesterJobAccess } from "../requester/job-access";
 import { requesterStatusKey } from "../requester/status-label";
 import {
   parsePrice,
@@ -129,19 +129,22 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
   const lang = await getLang(request);
   const repo = getServerRepository();
-  const [job, assignments, ledger] = await Promise.all([
-    repo.getJob(params.jobId),
-    repo.listAssignments(),
-    repo.listLedgerEntries(),
-  ]);
-  // requesterJobRows 只保留 requesterId 相符的 Job：jobId 不存在与不是本人
-  // 的单在这里都得不到行，走同一个 404（不区分两者，响应不带该单内容）。
-  const row = job
-    ? requesterJobRows(user.id, [job], assignments, ledger)[0]
-    : undefined;
-  if (row === undefined || job === undefined) {
+  // 归属门（#767 拆 2+3）：本人的单放行；Organization 名下的单实时查
+  // 成员关系（admin / member 都放行，ADR 0007）；其余——别人的个人单、
+  // 非成员、被移出者、不存在的 id——都得不到行，走同一个 404（不区分
+  // 两者，响应不带该单内容）。行 / 账本等由门一并带出，门后不再重查。
+  const access = await loadRequesterJobAccess(repo, user, params.jobId);
+  if (access === undefined) {
     throw data(null, { status: 404 });
   }
+  const { job, row, assignments, ledger } = access;
+  // Organization 名（页头时间窗卡里显示，#767 拆 2+3）：只有以 Organization
+  // 名义放行（onBehalfOf）时才查；查不到（org 行被删）回落 null，页面
+  // 不显示这一行。本人的单不下发 Organization 信息。
+  const organizationName =
+    access.onBehalfOf === undefined
+      ? null
+      : ((await repo.getOrganization(access.onBehalfOf))?.name ?? null);
   // 验收数据（#239）在 404 门之后取：照片 / 定位 / 完工说明只给本单
   // Requester。其余状态为 null，页面不渲染验收区、不显示确认按钮。
   // assignmentId 不下发：accept 由 action 在服务端按 jobId 找。#629 之后
@@ -390,6 +393,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     translatedTitle,
     description: job.description,
     translatedDescription,
+    organizationName,
     status: row.status,
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
@@ -496,19 +500,14 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "requester");
   const repo = getServerRepository();
-  const [job, assignments, ledger] = await Promise.all([
-    repo.getJob(params.jobId),
-    repo.listAssignments(),
-    repo.listLedgerEntries(),
-  ]);
-  // 与 loader 同一个 404 门：别人的单与不存在的 id 同响应（不带该单内容）。
-  if (job === undefined) {
+  // 与 loader 同一个归属门（#767 拆 2+3）：本人的单放行；Organization
+  // 名下的单实时查成员关系放行并带 onBehalfOf；非成员、被移出者与不存在
+  // 的 id 同一个 404（不带该单内容）。
+  const access = await loadRequesterJobAccess(repo, user, params.jobId);
+  if (access === undefined) {
     throw data(null, { status: 404 });
   }
-  const row = requesterJobRows(user.id, [job], assignments, ledger)[0];
-  if (row === undefined) {
-    throw data(null, { status: 404 });
-  }
+  const { job, row, onBehalfOf, assignments, ledger } = access;
   // intent 分发（#394、#590、#601、#431 拆 1/2）：七种 intent 共用上面的
   // 同源校验、角色与归属门。没有 content-type 的空 POST 直接 formData() 会抛
   // TypeError：无 content-type 当空表单；有 content-type 的畸形请求体由
@@ -883,6 +882,7 @@ export default function RequesterJobDetailPage() {
     description,
     translatedTitle,
     translatedDescription,
+    organizationName,
     status,
     timeWindowText,
     jobPriceCents,
@@ -1077,7 +1077,9 @@ export default function RequesterJobDetailPage() {
         }
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
-          免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。 */}
+          免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。
+          Organization 名义的单加一行 Organization 名（#767 拆 2+3）：
+          Member 打开时能看到单子归属的组织；本人的单不下发这行。 */}
       <Card>
         <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}
@@ -1085,6 +1087,12 @@ export default function RequesterJobDetailPage() {
             {timeWindowText}
           </span>
         </p>
+        {organizationName !== null && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "requester.jobDetail.organizationLabel")}
+            <span className="ml-2 text-foreground">{organizationName}</span>
+          </p>
+        )}
       </Card>
       <Card>
         <h2 className="text-base font-semibold">

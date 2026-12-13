@@ -147,6 +147,9 @@ export default {
   "requester.jobDetail.metaTitle": "Job details · Labors",
   "requester.jobDetail.descriptionTitle": "Description",
   "requester.jobDetail.backToList": "Back to my jobs",
+  // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
+  // Organization 当专有词，en / zh-CN 写法一致。
+  "requester.jobDetail.organizationLabel": "Organization",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "Review and accept",
   "requester.jobDetail.acceptance.before": "Before start",
