@@ -9,6 +9,7 @@ const zhCN: Record<keyof typeof enAuth, string> = {
   "auth.phone.label": "手机号",
   "auth.phone.help": "新西兰手机号，如 021 000 0002",
   "auth.requestCode.submit": "获取验证码",
+  "auth.requestCode.sending": "发送中…",
   "auth.code.title": "输入验证码",
   "auth.code.sentTo": "输入发到以下手机号的 6 位验证码",
   "auth.code.devHint": "开发环境：验证码打印在服务器日志里（grep \"[sms]\"）。",
@@ -25,6 +26,7 @@ const zhCN: Record<keyof typeof enAuth, string> = {
   "auth.error.too_many_attempts": "尝试次数过多，请重新获取验证码。",
   "auth.error.wrong_code": "验证码不对，请检查后重试。",
   "auth.error.role_not_allowed": "这个角色不能自助注册。",
+  "auth.error.sms_failed": "短信发送失败，请稍后再试。",
 };
 
 export default zhCN;

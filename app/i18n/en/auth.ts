@@ -8,6 +8,7 @@ export default {
   "auth.phone.label": "Mobile number",
   "auth.phone.help": "New Zealand mobile, e.g. 021 000 0002",
   "auth.requestCode.submit": "Send code",
+  "auth.requestCode.sending": "Sending…",
   "auth.code.title": "Enter verification code",
   "auth.code.sentTo": "Enter the 6-digit code sent to",
   "auth.code.devHint":
@@ -29,4 +30,6 @@ export default {
     "Too many attempts. Request a new code.",
   "auth.error.wrong_code": "That code is incorrect. Check it and try again.",
   "auth.error.role_not_allowed": "This role cannot be self-registered.",
+  "auth.error.sms_failed":
+    "Failed to send the text message. Please try again in a minute.",
 };
