@@ -157,6 +157,23 @@ export default {
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
     "This job can no longer be accepted here. Refresh to see the latest status.",
+  // 验收卡里的打回表单（#768，GLOSSARY「Rework」）：理由 + 多选照片，
+  // 提交后 Assignment 进入 Rework（Worker 重做后再交完工凭证）。照片
+  // 错误文案与 Worker 完工表单共用 worker.assignment.error.photo.*。
+  "requester.jobDetail.reject.title": "Not satisfied? Reject and ask for rework",
+  "requester.jobDetail.reject.reasonLabel": "Reason for the rejection",
+  "requester.jobDetail.reject.photoLabel": "Photos of the issue",
+  "requester.jobDetail.reject.submit": "Reject and request rework",
+  // 打回撞上状态变化（已验收 / 已进过 Dispute）的 409 文案。
+  "requester.jobDetail.reject.conflict":
+    "This job can no longer be rejected here. Refresh to see the latest status.",
+  // 理由的字段错误码（parseStrictText 的三种）。
+  "requester.jobDetail.reject.error.reason.required":
+    "Enter a reason for the rejection.",
+  "requester.jobDetail.reject.error.reason.invalidCharacters":
+    "The reason can't contain control characters such as tabs or line breaks.",
+  "requester.jobDetail.reject.error.reason.tooLong":
+    "The reason must be 500 characters or fewer.",
   // Grab 前的改价与取消（#394）：入口只对 open 的单显示。
   "requester.jobDetail.manage.title": "Change price or cancel",
   "requester.jobDetail.changePrice.label": "New job price",

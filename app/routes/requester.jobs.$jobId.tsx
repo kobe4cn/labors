@@ -22,6 +22,10 @@
 // 有未放弃 Assignment 时显示标记卡（未标记两个按钮、已标记显示当前
 // 状态和「取消」，Favorite 与 Block 互斥）；目标 Worker 由服务端按本单
 // Assignment 取，表单不提交 workerId。
+// #768（拆 1+2）加打回：待验收的 Assignment 在验收卡里可填理由、附
+// 照片打回（intent=reject，multipart），状态进入 Rework（rejected）；Core
+// 的每条校验在表单层先挡成 400 字段错误，状态不对 409（conflict +
+// intent），文案 en / zh-CN。
 import { useState } from "react";
 import {
   data,
@@ -39,6 +43,7 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { GeoFix } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import {
   getServerDisputes,
   getServerMarketplace,
@@ -62,6 +67,7 @@ import { formatNzd } from "../i18n/money";
 import { getLang } from "../i18n/lang.server";
 import { postGrabCancelAmounts } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
+import { parseRejectForm } from "../requester/reject-form";
 import { requesterJobRows } from "../requester/job-rows";
 import { requesterStatusKey } from "../requester/status-label";
 import {
@@ -73,7 +79,7 @@ import { TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
-import { Field } from "../ui/field";
+import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
@@ -175,6 +181,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             job.price,
             assignment.variations,
           ),
+          // 打回表单（#768）只对没进过 Dispute 的待验收单显示：
+          // reworkSubmitted（disputedAt 已设）的单只剩确认 / 终裁（#824）。
+          canReject: assignment.disputedAt === undefined,
         }
       : null;
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
@@ -383,8 +392,8 @@ export function meta({ loaderData }: Route.MetaArgs) {
 
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
  * rejectVariation，#431 拆 1/2 加 escalate，#739 加 markWorker /
- * unmarkWorker）：必填——缺失（null）或未知都 400。验收的 POST 由
- * useSubmit({ intent: "accept" }) 显式发出。 */
+ * unmarkWorker，#768 加 reject）：必填——缺失（null）或未知都 400。验收
+ * 的 POST 由 useSubmit({ intent: "accept" }) 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
@@ -395,6 +404,7 @@ const KNOWN_INTENTS = new Set([
   "escalate",
   "markWorker",
   "unmarkWorker",
+  "reject",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
@@ -426,6 +436,12 @@ function cancelStaleData() {
  * 靠这个区分 accept，不要给它加。 */
 function escalateConflictData() {
   return data({ conflict: true, intent: "escalate" as const }, { status: 409 });
+}
+
+/** 打回撞上状态变化（已验收 / 已进过 Dispute / 状态被别处推进）的 409
+ * （#768；形状同 escalate：conflict + intent，不回显 Core 的英文 message）。 */
+function rejectConflictData() {
+  return data({ conflict: true, intent: "reject" as const }, { status: 409 });
 }
 
 export async function action({ request, params }: Route.ActionArgs) {
@@ -680,6 +696,58 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  if (intent === "reject") {
+    // 打回（#768）：待验收的 Assignment 填理由、附照片 → Rework（状态值
+    // rejected）。assignmentId 同 accept 不从表单里取：服务端按 jobId 取
+    // 本单在用的那条 Assignment（跳过 Abandonment 的旧记录，#775）。
+    // 409 先按快照预判（没有 Assignment / 不是 evidenceSubmitted /
+    // disputedAt 已设——进过 Dispute 的单再次打回会直接进第二次 Dispute，
+    // Core 在 ensureRejectable 里挡），预判命中时不读照片字节（multipart
+    // 体可能很大）。
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
+    if (
+      assignment === undefined ||
+      assignment.status !== "evidenceSubmitted" ||
+      assignment.disputedAt !== undefined
+    ) {
+      return rejectConflictData();
+    }
+    // 表单层先挡住 Core 的每条校验（validateRejection 抛普通 Error，下面
+    // 的冲突处理会把非冲突错误原样重抛成 500）。400 只带固定错误码：不
+    // 回显理由或照片（可能含隐私内容），也不把表单内容写进日志。
+    const parsed = await parseRejectForm(form);
+    if (!parsed.ok) {
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    try {
+      // 理由记原文与原文语言（LocalizedText，#5）：lang 取当前界面语言
+      // （同 worker 端 evidence 表单的取法）。照片只给字节：Core 的 reject
+      // 不收 contentType（#138 的既有行为，本票不改）。ADR 0004：打回不
+      // 动账本，只有 Acceptance 时才把钱从 SECURED 转到 PAYABLE。
+      const lang = await getLang(request);
+      await commands.reject(assignment.id, {
+        reason: { text: parsed.reason, lang },
+        photos: parsed.photos,
+      });
+      return redirect(`/requester/jobs/${params.jobId}`);
+    } catch (error) {
+      // Core 抛普通 Error（同 accept）：照片上传耗时期间状态可能已被推进
+      //（如 72 小时自动 Acceptance）。重读 Assignment，确实不可再打回 →
+      // 409；仍可打回（如表单层漏挡、被 validateRejection 拒）→ 原样抛出，
+      // 不吞成 409。
+      const latest = await repo.getAssignment(assignment.id);
+      if (
+        latest === undefined ||
+        latest.status !== "evidenceSubmitted" ||
+        latest.disputedAt !== undefined
+      ) {
+        return rejectConflictData();
+      }
+      throw error;
+    }
+  }
   // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
   // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
   // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
@@ -858,10 +926,32 @@ export default function RequesterJobDetailPage() {
       ? t(lang, `worker.assignment.rating.error.${actionData.fieldErrors.score}`)
       : undefined;
 
-  // 409 的冲突文案按 intent 区分（#591、#602、#824）：rate 是评分专用的
-  //（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、escalate 的
-  // 各自一条，accept（无 intent）与改价 / 取消沿用各自文案。
-  // 不用嵌套三元，这里先算好再渲染。
+  // 打回表单（#768）的字段错误：fieldErrors 是本页各表单的联合（键不
+  // 重叠），按 reason / photo 键收窄（运行时语义同直接访问，写法同
+  // scoreError）。照片错误码与 Worker 完工表单同一套（collectPhotos），
+  // 文案共用 worker.assignment.error.photo.*，不重复定义。
+  const rejectReasonError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "reason" in actionData.fieldErrors &&
+    actionData.fieldErrors.reason !== undefined
+      ? t(
+          lang,
+          `requester.jobDetail.reject.error.reason.${actionData.fieldErrors.reason}`,
+        )
+      : undefined;
+  const rejectPhotoError =
+    actionData !== undefined &&
+    "fieldErrors" in actionData &&
+    "photo" in actionData.fieldErrors &&
+    actionData.fieldErrors.photo !== undefined
+      ? t(lang, `worker.assignment.error.photo.${actionData.fieldErrors.photo}`)
+      : undefined;
+
+  // 409 的冲突文案按 intent 区分（#591、#602、#824、#768）：rate 是评分
+  // 专用的（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、
+  // escalate、reject 的各自一条，accept（无 intent）与改价 / 取消沿用各自
+  // 文案。不用嵌套三元，这里先算好再渲染。
   let conflictText: string | undefined = undefined;
   if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
@@ -872,6 +962,8 @@ export default function RequesterJobDetailPage() {
       conflictText = t(lang, "requester.jobDetail.cancelJob.stale");
     } else if (actionData.intent === "escalate") {
       conflictText = t(lang, "requester.jobDetail.dispute.escalateConflict");
+    } else if (actionData.intent === "reject") {
+      conflictText = t(lang, "requester.jobDetail.reject.conflict");
     } else if (
       actionData.intent === "approveVariation" ||
       actionData.intent === "rejectVariation"
@@ -1390,6 +1482,60 @@ export default function RequesterJobDetailPage() {
                 </Form>
               )}
             </div>
+            {/* 打回表单（#768）：理由 + 多选照片，multipart 提交到
+                intent=reject（文件输入必须放在 multipart 表单里，否则
+                action 读不到照片）。canReject 为假（reworkSubmitted 等
+                disputedAt 已设的单）不渲染，只剩确认 / 终裁（#824）。400 后
+                浏览器不保留已选文件，理由也不回填（不回显可能含隐私的
+                提交值，写法同 Worker 完工表单）；字段错误就地上屏（Field
+                的 error → aria-invalid）。提交按钮 secondary：确认验收才是
+                primary（design-system/labors/pages/requester.md「待验收时」）。 */}
+            {acceptance.canReject && (
+              <Form
+                method="post"
+                encType="multipart/form-data"
+                className="flex flex-col gap-4 border-t border-border pt-5"
+              >
+                <input type="hidden" name="intent" value="reject" />
+                <h3 className="text-sm font-medium">
+                  {t(lang, "requester.jobDetail.reject.title")}
+                </h3>
+                <Field
+                  label={t(lang, "requester.jobDetail.reject.reasonLabel")}
+                  error={rejectReasonError}
+                >
+                  {(control) => (
+                    <Textarea
+                      name="reason"
+                      required
+                      maxLength={MAX_REJECTION_REASON_LENGTH}
+                      rows={3}
+                      {...control}
+                    />
+                  )}
+                </Field>
+                <Field
+                  label={t(lang, "requester.jobDetail.reject.photoLabel")}
+                  error={rejectPhotoError}
+                >
+                  {(control) => (
+                    <Input
+                      type="file"
+                      name="photos"
+                      accept="image/*"
+                      multiple
+                      required
+                      {...control}
+                    />
+                  )}
+                </Field>
+                <div>
+                  <Button type="submit" variant="secondary" disabled={busy}>
+                    {t(lang, "requester.jobDetail.reject.submit")}
+                  </Button>
+                </div>
+              </Form>
+            )}
           </div>
           {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明金额；onConfirm 只是
               回调，POST 用 useSubmit 提交到本路由。 */}
