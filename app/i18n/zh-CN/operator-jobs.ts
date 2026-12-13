@@ -10,7 +10,8 @@ const zhCN: Record<keyof typeof enOperatorJobs, string> = {
   "operator.jobs.description": "平台全部工单，最新的在最前面，供人工核对。",
   "operator.jobs.filterLabel": "按状态筛选",
   "operator.jobs.filter.all": "全部",
-  "operator.jobs.filter.open": "待确认",
+  // open 筛选按钮与状态徽章（common.status.open）同词「可抢」（#1057）。
+  "operator.jobs.filter.open": "可抢",
   "operator.jobs.filter.inProgress": "进行中",
   "operator.jobs.column.title": "标题",
   "operator.jobs.column.category": "Category",
@@ -18,7 +19,8 @@ const zhCN: Record<keyof typeof enOperatorJobs, string> = {
   "operator.jobs.column.timeWindow": "时间窗",
   "operator.jobs.column.price": "Job 价格",
   "operator.jobs.column.status": "状态",
-  "operator.jobs.column.worker": "接单 Worker",
+  // Worker 是术语表专有词，列表头不与中文拼接（同 credentials 列，#1057）。
+  "operator.jobs.column.worker": "Worker",
   "operator.jobs.worker.assigned": "已接单",
   "operator.jobs.worker.none": "未接单",
   "operator.jobs.noCategory": "无 Category",

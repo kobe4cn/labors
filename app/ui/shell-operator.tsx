@@ -3,8 +3,10 @@
 // 窄屏（< 1024px，#813）：侧栏默认不占位，点顶栏 ☰ 以完整 w-60 浮层展开，点导航项
 // 或遮罩后收起；显隐全靠 max-lg: 前缀的 CSS 类，不在 JS 里读宽度（SSR 水合一致），
 // lg: 下桌面布局与原先完全一样。
+// 键盘可达（#1058）：浮层打开时焦点进第一个导航项、Esc 关闭，Esc / 遮罩关闭后
+// 焦点还给窄屏 ☰。点导航项是整页跳转，页面重载后不要求焦点回到 ☰。
 // 外壳不 import 字典，文案与 aria-label 由页面传入。
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { BRAND_INITIAL } from "./brand";
 import { Menu, User } from "./icons";
@@ -38,6 +40,31 @@ export function OperatorShell({
 }) {
   const [isCollapsed, setIsCollapsed] = useState(collapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
+  // 窄屏 ☰ 与浮层导航的 ref：打开时把焦点移进导航，关闭时还给 ☰。
+  const mobileMenuButtonRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  // 只在 mobileOpen 从 true 变 false 时还焦点；首次渲染（false）不抢焦点。
+  const wasMobileOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (mobileOpen) {
+      wasMobileOpenRef.current = true;
+      // 焦点进浮层：给第一个导航项。NavItemControl 有 to 才渲染 <a>，
+      // 无 to 的项是禁用 span（不可聚焦），querySelector 自然跳过。
+      navRef.current?.querySelector<HTMLElement>("a[href]")?.focus();
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (event.key === "Escape") {
+          setMobileOpen(false);
+        }
+      };
+      document.addEventListener("keydown", onKeyDown);
+      return () => document.removeEventListener("keydown", onKeyDown);
+    }
+    if (wasMobileOpenRef.current) {
+      mobileMenuButtonRef.current?.focus();
+      wasMobileOpenRef.current = false;
+    }
+  }, [mobileOpen]);
   // 浮层里的侧栏固定完整展开（w-60 带文字），不受桌面折叠影响；桌面折叠
   // 中打开浮层时，文字只给 max-lg（lg:hidden），lg 下仍保持只剩图标。
   const showText = !isCollapsed || mobileOpen;
@@ -105,6 +132,7 @@ export function OperatorShell({
           )}
         </div>
         <nav
+          ref={navRef}
           aria-label={navLabel}
           // 事件委托：NavItemControl 渲染普通 <a>（无 onClick prop），
           // 挂在 nav 上让点任意导航项都收起窄屏浮层。
@@ -157,6 +185,7 @@ export function OperatorShell({
               各管一套 state，不需要在 JS 里判断宽度。 */}
           <button
             type="button"
+            ref={mobileMenuButtonRef}
             onClick={() => setMobileOpen((value) => !value)}
             aria-label={mobileOpen ? collapseLabel : expandLabel}
             aria-expanded={mobileOpen}
