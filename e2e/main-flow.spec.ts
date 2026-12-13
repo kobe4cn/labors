@@ -893,9 +893,9 @@ test.describe.serial("主链路", () => {
       page.getByRole("button", { name: "更新价格" }),
     ).toBeVisible();
 
-    // 切回 en，不把语言偏好漏给后面的步骤。switchLang 只提交表单、
-    // 不等跳转：用英文按钮断言等页面稳定，否则下面的 fill 会被这次
-    // 跳转打断（写法同 #362 发布页那段）。
+    // 切回 en，不把语言偏好漏给后面的步骤。先用英文按钮断言确认页面
+    // 已经是英文再往下改价：后面的 getByLabel / getByRole 都按英文文案
+    // 找元素（写法同 #362 发布页那段）。
     await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
     await expect(
       page.getByRole("button", { name: "Update price" }),
