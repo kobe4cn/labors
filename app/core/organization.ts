@@ -222,6 +222,15 @@ export interface Organizations {
   /** 实时查成员关系（ADR 0007：每次查库，不缓存）。 */
   isMember(orgId: string, userId: string): Promise<boolean>;
   /**
+   * 实时取成员行（含角色与付款上限，#866）：命令层以 Organization
+   * 名义发布时判断 Member 是否获授权用（ADR 0007：每次查库，不缓存；
+   * ADR 0010：paymentLimitCents 键不存在 = 未授权）。
+   */
+  getMember(
+    orgId: string,
+    userId: string,
+  ): Promise<OrganizationMember | undefined>;
+  /**
    * Organization 名下的全部 Job（#186，ADR 0007）：所有 Member 发布的
    * （requesterId = orgId），不含 Member 以个人名义发布的。成员校验不
    * 在 core（放命令层），这里不做权限判断。
@@ -381,6 +390,10 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
 
     async isMember(orgId, userId) {
       return (await repo.getOrganizationMember(orgId, userId)) !== undefined;
+    },
+
+    async getMember(orgId, userId) {
+      return repo.getOrganizationMember(orgId, userId);
     },
 
     async listJobRows(orgId) {

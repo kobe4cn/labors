@@ -2,9 +2,10 @@
 // HTTPS + react-router-serve 只监听 HTTP」的生产部署，验证同源与 CSRF：
 //   1. 带测试用 APP_ORIGIN=https://app.example 构建（公网 host 写进产物
 //      的 allowedActionOrigins）；
-//   2. NODE_ENV=production 在随机空闲端口起三个服务：APP_ORIGIN 正常的、
-//      显式设为空串的、AWS_SMS_* 缺一项的；服务都配假 AWS_SMS_* 凭据
-//      （#796 生产组装要求配齐），CI 不需要真实 AWS 凭据，也不会真发短信；
+//   2. NODE_ENV=production 在随机空闲端口起两个正常服务：APP_ORIGIN 正常
+//      的、显式设为空串的；另验证 AWS_SMS_* 缺一项的服务启动即退出
+//      （#901）；服务都配假 AWS_SMS_* 凭据（#796 生产要求配齐），CI 不
+//      需要真实 AWS 凭据，也不会真发短信；
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
 //
@@ -28,10 +29,11 @@
 // 收口，#326）。
 //
 // 不需要数据库也能跑：没有 DATABASE_URL 时 /login 的 POST 得到 500（来自
-// 「未设置 DATABASE_URL」，短信组装用假 AWS_SMS_* 已配齐、不再挡在前面），
-// 跳过地址泄露、%00 id 两个带库的检查，仍断言 500 错误页与畸形请求体 400。
-// AWS_SMS_* 缺配置的服务（第 5 步）不依赖数据库：组装先取短信配置再取
-// Repository，缺配置的错误第一个报出。
+// 「未设置 DATABASE_URL」，短信配置用假 AWS_SMS_* 配齐、启动时的校验已
+// 通过），跳过地址泄露、%00 id 两个带库的检查，仍断言 500 错误页与畸形
+// 请求体 400。
+// AWS_SMS_* 缺配置的服务（第 5 步）不依赖数据库：启动时就校验短信配置，
+// 缺配置直接拒绝启动。
 //
 // 环境变量的「不设」必须用显式空串模拟：http.server.ts 等模块只在变量为
 // undefined 时才 loadEnvFile(".env")，宿主机 .env 不能混进子进程。请求用
@@ -154,6 +156,11 @@ class ProdServer {
   private readonly child: ChildProcess;
   private output = "";
   private exited = false;
+  // stdio 关闭（close 事件）：exit 先于 stdout/stderr 读完触发，要读退出前
+  // 打的日志得等到 close。
+  private closed = false;
+  /** 进程退出码（exit 事件的 code）：还在跑是 null，被信号杀死也是 null。 */
+  exitCode: number | null = null;
 
   private constructor(
     readonly name: string,
@@ -170,23 +177,26 @@ class ProdServer {
         this.output += chunk;
       });
     }
-    child.on("exit", () => {
+    child.on("exit", (code) => {
       this.exited = true;
+      this.exitCode = code;
+    });
+    child.on("close", () => {
+      this.closed = true;
     });
   }
 
-  static async start(
-    name: string,
+  // 显式构造子进程 env：「不设」用空串占位（变量为 undefined 时那些模块
+  // 才会去读宿主机 .env），受控变量逐一赋值，其余按当前环境原样传。
+  // AWS_SMS_* 给假值（#796）：生产要求 4 个全配，假凭据让启动校验通过、
+  // CI 不需要真实 AWS 凭据，也不会真发出短信；缺配置的服务用
+  // envOverrides 把个别变量显式改回空串。
+  private static spawnServer(
     port: number,
     appOrigin: string,
-    envOverrides: Record<string, string> = {},
-  ): Promise<ProdServer> {
-    // 显式构造子进程 env：「不设」用空串占位（变量为 undefined 时那些模块
-    // 才会去读宿主机 .env），受控变量逐一赋值，其余按当前环境原样传。
-    // AWS_SMS_* 给假值（#796）：生产组装要求 4 个全配，假凭据让组装通过、
-    // CI 不需要真实 AWS 凭据，也不会真发出短信；缺配置的服务用
-    // envOverrides 把个别变量显式改回空串。
-    const child = spawn(
+    envOverrides: Record<string, string>,
+  ): ChildProcess {
+    return spawn(
       process.execPath,
       [
         join(ROOT, "node_modules", "@react-router", "serve", "bin.cjs"),
@@ -216,6 +226,15 @@ class ProdServer {
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
+  }
+
+  static async start(
+    name: string,
+    port: number,
+    appOrigin: string,
+    envOverrides: Record<string, string> = {},
+  ): Promise<ProdServer> {
+    const child = ProdServer.spawnServer(port, appOrigin, envOverrides);
     const server = new ProdServer(name, child);
     servers.push(server);
     for (let i = 0; i < 120; i++) {
@@ -228,6 +247,29 @@ class ProdServer {
       await sleep(250);
     }
     throw new Error(`${name} 30 秒内未就绪，服务端日志：\n${server.output}`);
+  }
+
+  /** 起一个预期启动即退出的服务（#901 缺配置）：轮询到进程退出且日志读完才返回。 */
+  static async startExpectingExit(
+    name: string,
+    port: number,
+    appOrigin: string,
+    envOverrides: Record<string, string> = {},
+  ): Promise<ProdServer> {
+    const child = ProdServer.spawnServer(port, appOrigin, envOverrides);
+    const server = new ProdServer(name, child);
+    // 也要登记：万一没退出（配置校验失效），收尾的 stop 才关得掉它、失败时
+    // 才打印它的日志。
+    servers.push(server);
+    for (let i = 0; i < 120; i++) {
+      if (server.closed) {
+        return server;
+      }
+      await sleep(250);
+    }
+    throw new Error(
+      `${name} 30 秒内未退出（缺配置应启动即退出），服务端日志：\n${server.output}`,
+    );
   }
 
   /** 服务端 stdout/stderr 里是否已出现指定文字。 */
@@ -898,7 +940,7 @@ async function main(): Promise<void> {
     );
   } else {
     check(
-      "同站 POST /login → 500（未设置 DATABASE_URL；假 AWS_SMS_* 已配齐，短信组装不再挡在前面）",
+      "同站 POST /login → 500（未设置 DATABASE_URL；假 AWS_SMS_* 已配齐，启动时的短信配置校验已通过）",
       login.status === 500,
       `期望 500，实际 ${login.status}，响应体开头 ${JSON.stringify(login.body.slice(0, 300))}`,
     );
@@ -1055,31 +1097,26 @@ async function main(): Promise<void> {
     empty.log(),
   );
 
-  console.log('[5/7] AWS 短信缺一项配置的服务（#796：缺配置第一次组装即报错）');
+  console.log('[5/7] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
   const missingSmsPort = await freePort();
-  const missingSms = await ProdServer.start(
+  const missingSms = await ProdServer.startExpectingExit(
     'server(AWS_SMS_SECRET_ACCESS_KEY="")',
     missingSmsPort,
     APP_ORIGIN,
-    // 其余三项用 start 里的假值，只把密钥显式改回空串（不能删掉：
+    // 其余三项用 spawnServer 里的假值，只把密钥显式改回空串（不能删掉：
     // 变量为 undefined 时会去读宿主机 .env）。
     { AWS_SMS_SECRET_ACCESS_KEY: "" },
   );
-  const missingSmsPhone = `+6421${String(randomInt(10_000_000)).padStart(7, "0")}`;
-  const loginMissingSms = await postForm(
-    missingSmsPort,
-    "/login",
-    { Origin: APP_ORIGIN, "Content-Type": "application/x-www-form-urlencoded" },
-    `intent=request&phone=${encodeURIComponent(missingSmsPhone)}`,
+  check(
+    "AWS_SMS_* 缺一项时 Web 服务启动即退出（退出码非 0，#901）",
+    missingSms.exitCode !== null && missingSms.exitCode !== 0,
+    `期望非 0 退出码，实际 ${missingSms.exitCode}`,
   );
   check(
-    'AWS_SMS_* 缺一项时同站 POST /login → 5xx（第一次组装即失败，不需要真发短信）',
-    loginMissingSms.status >= 500,
-    `期望 5xx，实际 ${loginMissingSms.status}，响应体开头 ${JSON.stringify(loginMissingSms.body.slice(0, 300))}`,
-  );
-  check(
-    "该服务的日志里出现「AWS_SMS_SECRET_ACCESS_KEY」（缺的变量名）",
-    missingSms.hasLogged("AWS_SMS_SECRET_ACCESS_KEY"),
+    // 两种错误文案末尾都会列出全部 4 个变量名，只匹配变量名抓不住缺项
+    // 判断错；要匹配「缺：<变量名>。」这一段。
+    "该服务的日志里出现「缺：AWS_SMS_SECRET_ACCESS_KEY。」（只列缺的变量名）",
+    missingSms.hasLogged("缺：AWS_SMS_SECRET_ACCESS_KEY。"),
     missingSms.log(),
   );
   check(

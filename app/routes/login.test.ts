@@ -91,6 +91,8 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  // 还原本文件里对 console / fake 短信发送的 spy，不跨用例泄漏静默实现。
+  vi.restoreAllMocks();
 });
 
 describe("/login action：老号码登录", () => {
@@ -187,6 +189,111 @@ describe("/login action：老号码登录", () => {
       redirectTo: "/",
       error: "too_soon",
     });
+  });
+});
+
+describe("/login action：发码时短信发送失败（#900）", () => {
+  // loadRoutes 里 vi.resetModules 会重跑模块图：SmsSendError 必须在
+  // resetModules 之后动态 import，和路由拿到同一个类对象，instanceof 才成立。
+  async function loadSmsSendError() {
+    return (await import("../sms/aws-sms-sender")).SmsSendError;
+  }
+
+  // FakeSmsSender 没有失败开关，用 spy 让 sendSms 拒绝；spy 的入参里有
+  // E.164 号码和含验证码的短信原文，正好当日志断言的敏感数据样本。
+  it("SmsSendError：503 + error: sms_failed，日志只打错误名（不含号码和验证码）", async () => {
+    const { login } = await loadRoutes();
+    const SmsSendError = await loadSmsSendError();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const sendSpy = vi
+      .spyOn(state.sms!, "sendSms")
+      .mockRejectedValue(new SmsSendError("ThrottlingException", 429));
+
+    const failed = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      ),
+    );
+
+    expect(failed.init!.status).toBe(503);
+    expect(failed.data).toEqual({
+      step: "phone",
+      redirectTo: "/",
+      error: "sms_failed",
+    });
+
+    const [e164Phone, message] = sendSpy.mock.calls[0] as [string, string];
+    const codeMatch = message.match(/(\d{6})/);
+    if (!codeMatch) {
+      throw new Error("短信里找不到 6 位验证码");
+    }
+    const logged = errorSpy.mock.calls
+      .flat()
+      .map((part) => (typeof part === "string" ? part : JSON.stringify(part)))
+      .join("\n");
+    // 只有错误名：手机号（原样 / E.164）、验证码、短信原文都不能出现。
+    expect(logged).toContain("SmsSendError");
+    expect(logged).not.toContain(WORKER_PHONE);
+    expect(logged).not.toContain(e164Phone);
+    expect(logged).not.toContain(codeMatch[1]);
+    expect(logged).not.toContain(message);
+    // 锁住「只打错误名」本身：Error 的 message / stack 不可枚举，上面的
+    // JSON.stringify 序列化不出来，打整个 error 或拼 message 都会漏网（#1006 审查）。
+    expect(errorSpy.mock.calls).toEqual([["login requestCode: SmsSendError"]]);
+  });
+
+  it("失败后挑战保留：同号码 60 秒内重发得到 400 too_soon，不放宽重发限制", async () => {
+    const { login } = await loadRoutes();
+    const SmsSendError = await loadSmsSendError();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(state.sms!, "sendSms").mockRejectedValue(
+      new SmsSendError("InternalServerException", 500),
+    );
+    await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+      ),
+    );
+
+    const resend = dataOf(
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      ),
+    );
+
+    expect(resend.init!.status).toBe(400);
+    expect(resend.data).toEqual({
+      step: "phone",
+      redirectTo: "/",
+      error: "too_soon",
+    });
+  });
+
+  it("其他异常不转 503：照常抛出，交给 handleError 脱敏", async () => {
+    const { login } = await loadRoutes();
+    vi.spyOn(state.sms!, "sendSms").mockRejectedValue(new Error("db down"));
+
+    let caught: unknown;
+    try {
+      await login.action(
+        postForm<LoginRoute.ActionArgs>(
+          "/login",
+          new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        ),
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe("db down");
   });
 });
 

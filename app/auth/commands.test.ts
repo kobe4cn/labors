@@ -33,7 +33,9 @@ import {
 } from "../core/marketplace";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { createOrganizations } from "../core/organization";
+import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import type { Job, User, UserRole } from "../core/ports";
+import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import {
   createWarrantyClaims,
   InMemoryWarrantyClaimStore,
@@ -4502,7 +4504,11 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   }
 
-  /** 注册一个组织（A = requester-1 是管理员），把 B 建为用户并加为 Member。 */
+  /**
+   * 注册一个组织（A = requester-1 是管理员），把 B 建为用户、加为
+   * Member 并授权用 Organization 付款方式（#866 起以 org 名义发布要
+   * 授权）：上限给到最大值，B 发布任意合法金额的现有用例不受影响。
+   */
   async function orgWithMemberB() {
     const {
       repo,
@@ -4528,6 +4534,11 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       nzbn: "1234567890123",
     });
     await a.addOrganizationMember(org.id, userB.phone);
+    await a.setOrganizationMemberPaymentLimit(
+      org.id,
+      userB.id,
+      String(MAX_PAYMENT_LIMIT_CENTS),
+    );
     const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
     return {
       repo,
@@ -4789,6 +4800,65 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
   });
 
+  it("未授权的 Member 以 Organization 名义发布 403：不落库、网关没有 PaymentIntent；管理员 A 没设上限照常发布任意合法金额（#866 AC1）", async () => {
+    const { repo, payments, a, b, userB, org } = await orgWithMemberB();
+    // 撤销 B 的授权（键消失，ADR 0010）：普通 Member 回到未授权状态。
+    await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
+
+    const jobsBefore = (await repo.listJobs()).length;
+    await expectForbidden("未授权的 B 以 org 名义发布", () =>
+      b.publishJob({ ...publishInput(), onBehalfOf: org.id }),
+    );
+    // 不产生任何副作用：Job 数不变、网关一个意图都没有。
+    expect((await repo.listJobs()).length).toBe(jobsBefore);
+    expect(payments.paymentIntents).toEqual([]);
+
+    // 管理员 A 没有（也不能有）上限键，照常以 org 名义发布大额单：
+    // 价格 900_000 + general-repair 的 Service Fee（5% + $0.30）一笔收全。
+    const job = await a.publishJob({
+      ...publishInput(),
+      price: 900_000,
+      onBehalfOf: org.id,
+    });
+    expect(job.requesterId).toBe(org.id);
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 945_030 },
+    ]);
+    expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
+  });
+
+  it("已授权的 Member 发布：价格 + Service Fee 超上限 400、恰好等于上限放行；上限比的是 core 算出的总额，输入夹带的 paymentLimitCents 被覆盖（#866 AC2）", async () => {
+    const { repo, payments, a, b, userB, org } = await orgWithMemberB();
+    // general-repair 预置 5% + $0.30：价格 10_000 → 总额 10_530。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10529");
+
+    const jobsBefore = (await repo.listJobs()).length;
+    await expectStatus("超上限 1 分", 400, () =>
+      b.publishJob({
+        ...publishInput(),
+        onBehalfOf: org.id,
+        // 夹带更大的上限也不能越过授权值：命令层显式覆盖。
+        paymentLimitCents: 999_999_999,
+      } as unknown as PublishJobCommand),
+    );
+    expect((await repo.listJobs()).length).toBe(jobsBefore);
+    expect(payments.paymentIntents).toEqual([]);
+
+    // 恰好等于上限：放行（含边界值本身）。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10530");
+    const job = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      // 反向夹带更小的上限同样无效。
+      paymentLimitCents: 1,
+    } as unknown as PublishJobCommand);
+    expect(job.requesterId).toBe(org.id);
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
+    expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
+  });
+
   it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {
     const { repo, marketplace, organizations, disputes, b, userB, org } =
       await orgWithMemberB();
@@ -4991,9 +5061,12 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       a.revokeOrganizationMemberPaymentLimit(org.id, "requester-999"),
     );
 
-    // 被拒的调用都没写：B 仍无上限键。
+    // 被拒的调用都没写：B 的上限仍是 orgWithMemberB 预设的最大值
+    //（#866 起该 helper 给 B 授权，被拒的设 / 撤销都不改这个值）。
     const rejected = await repo.getOrganizationMember(org.id, userB.id);
-    expect("paymentLimitCents" in rejected!).toBe(false);
+    expect(rejected).toMatchObject({
+      paymentLimitCents: MAX_PAYMENT_LIMIT_CENTS,
+    });
 
     // 成功路径：设 → 读值；改 → 新值；撤销 → 键消失（AC3）。
     await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "500000");
@@ -5044,6 +5117,14 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       a.reject("assignment-1", rejectInput, {
         onBehalfOf: {} as unknown as string,
       }),
+    );
+    // #740：标记命令的 onBehalfOf 走同一形状校验（403 在 core 之前，
+    // 目标 Worker 是否存在根本不查）。
+    await expectForbidden("onBehalfOf 含 NUL 标记 Worker", () =>
+      a.markWorker("worker-1", "block", { onBehalfOf: "a\u0000b" }),
+    );
+    await expectForbidden("onBehalfOf 非字符串（数字）列标记", () =>
+      a.listWorkerMarks({ onBehalfOf: 42 as unknown as string }),
     );
     await expectForbidden("orgId 含 NUL 加成员", () =>
       a.addOrganizationMember("a\u0000b", "+64210000001"),
@@ -5257,6 +5338,192 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       street: "2/15 Queen St",
       postcode: "1062",
       phone: "+64210000001",
+    });
+  });
+
+  it("Member 以 Organization 名义标 Block：该 Organization 名下发布的 Job 对被标 Worker 按不存在处理（列表空、getJob undefined、grab 404 且 Job 仍 open），另一个 Worker 不受影响（AC1）", async () => {
+    const { repo, marketplace, a, b, org } = await orgWithMemberB();
+    for (const [id, phone] of [
+      ["worker-1", "+64210000002"],
+      ["worker-2", "+64210000003"],
+    ] as const) {
+      await repo.createUser({ id, phone, role: "worker" });
+      // 可见性要资料（#387）；两个 Worker 都用同一份基准资料。
+      await saveWorkerProfileFixture(repo, id);
+    }
+    const worker1 = commandsAs(marketplace, "worker", "worker-1");
+    const worker2 = commandsAs(marketplace, "worker", "worker-2");
+
+    // 管理员 A 以组织名义标 Block：落库的 owner 是 orgId（不是 A 本人）。
+    await a.markWorker("worker-1", "block", { onBehalfOf: org.id });
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([
+      {
+        ownerId: org.id,
+        workerId: "worker-1",
+        kind: "block",
+        createdAt: expect.any(Date),
+      },
+    ]);
+
+    // Member B（另一个 Member）以组织名义发布：Job 的 requesterId 是
+    // orgId，被 Block 的 worker-1 与「Job 不存在」同口径（ADR 0009），
+    // grab 在 marketplace 之前被拒、Job 仍 open、没有 Assignment。
+    const job = await b.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    await expect(worker1.listOpenJobs()).resolves.toEqual([]);
+    await expect(worker1.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("被 Block 的 Worker grab", 404, () =>
+      worker1.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+
+    // Block 只作用于被标的人：worker-2 照常看得到、能 Grab。
+    await expect(worker2.listOpenJobs()).resolves.toMatchObject([
+      { id: job.id },
+    ]);
+    expect((await worker2.grab(job.id)).status).toBe("grabbed");
+  });
+
+  it("markWorker / unmarkWorker / listWorkerMarks 接受 onBehalfOf：任何能以组织名义发布的 Member 都能管理组织的标记（决定 A）；非 Member、被移除的 Member、两参门面一律 403 且不写库（AC2）", async () => {
+    const {
+      repo,
+      marketplace,
+      organizations,
+      warrantyClaims,
+      a,
+      b,
+      userB,
+      org,
+    } = await orgWithMemberB();
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+
+    // 管理员 A 标 Favorite，普通 Member B 能看到、能覆盖、能取消：
+    // owner 全程是 orgId，组织的标记对全体 Member 共享一份。
+    await a.markWorker("worker-1", "favorite", { onBehalfOf: org.id });
+    await expect(
+      b.listWorkerMarks({ onBehalfOf: org.id }),
+    ).resolves.toMatchObject([
+      { ownerId: org.id, workerId: "worker-1", kind: "favorite" },
+    ]);
+    await b.markWorker("worker-1", "block", { onBehalfOf: org.id });
+    await expect(
+      b.listWorkerMarks({ onBehalfOf: org.id }),
+    ).resolves.toMatchObject([{ ownerId: org.id, kind: "block" }]);
+    await b.unmarkWorker("worker-1", { onBehalfOf: org.id });
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual([]);
+
+    // 不带 opts 时 owner 仍是会话用户：个人标记与组织标记分开存
+    //（合并是被否掉的选项 C），互不作用也互不可见。
+    await a.markWorker("worker-1", "favorite");
+    await b.markWorker("worker-1", "block");
+    await expect(a.listWorkerMarks()).resolves.toMatchObject([
+      { ownerId: "requester-1", kind: "favorite" },
+    ]);
+    await expect(b.listWorkerMarks()).resolves.toMatchObject([
+      { ownerId: "requester-2", kind: "block" },
+    ]);
+    expect((await repo.listRequesterMarks(org.id)).length).toBe(0);
+
+    // 403 基线：A 再以组织名义标一条，后面的拒绝都不能动它。
+    await a.markWorker("worker-1", "block", { onBehalfOf: org.id });
+    const baseline = await repo.listRequesterMarks(org.id);
+
+    // 校验顺序：kind 白名单（400）在成员关系（403）之前；403 在 core
+    // 的 Worker 校验（404）之前——「非 Member + 不存在的 Worker」是 403。
+    const userC = await repo.createUser({
+      id: "requester-3",
+      phone: "+64210000012",
+      role: "requester",
+    });
+    const c = commandsFor(userC, marketplace, organizations, warrantyClaims);
+    await expectStatus("非 Member + 非法 kind", 400, () =>
+      c.markWorker("worker-1", "bogus", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("非 Member + 不存在的 Worker", () =>
+      c.markWorker("worker-x", "favorite", { onBehalfOf: org.id }),
+    );
+
+    // 非 Member（接了 Organizations 的三参门面）三个命令都 403。
+    await expectForbidden("非 Member markWorker", () =>
+      c.markWorker("worker-1", "favorite", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("非 Member unmarkWorker", () =>
+      c.unmarkWorker("worker-1", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("非 Member listWorkerMarks", () =>
+      c.listWorkerMarks({ onBehalfOf: org.id }),
+    );
+
+    // 未接 Organizations 的两参 commandsFor（#9 的决定）：一律 403。
+    const plain = commandsFor(userC, marketplace);
+    await expectForbidden("两参门面 markWorker", () =>
+      plain.markWorker("worker-1", "favorite", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("两参门面 listWorkerMarks", () =>
+      plain.listWorkerMarks({ onBehalfOf: org.id }),
+    );
+    await expectForbidden("两参门面 unmarkWorker", () =>
+      plain.unmarkWorker("worker-1", { onBehalfOf: org.id }),
+    );
+
+    // 被移除的 Member：成员关系实时查库，立即被拒（ADR 0007）。
+    await a.removeOrganizationMember(org.id, userB.id);
+    await expectForbidden("被移除的 Member markWorker", () =>
+      b.markWorker("worker-1", "favorite", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 Member unmarkWorker", () =>
+      b.unmarkWorker("worker-1", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 Member listWorkerMarks", () =>
+      b.listWorkerMarks({ onBehalfOf: org.id }),
+    );
+
+    // 拒绝一律不写库：组织的标记保持基线。
+    await expect(repo.listRequesterMarks(org.id)).resolves.toEqual(baseline);
+  });
+
+  it("Organization 名义的 Favorite 参与该 Organization 发布 Job 的 Favorite 专属期：标过 Favorite 的有专属期，没标的没有（AC3）", async () => {
+    const { repo, marketplace, a, b, org } = await orgWithMemberB();
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    // Favorite 候选要「这张 Job 对 TA 可见」（#741 的口径）：资料常驻
+    // Ōtāhuhu、半径 50，Job 带 ADDRESS；时刻锚定写法同 #741 的用例。
+    await saveWorkerProfileFixture(repo, "worker-1");
+
+    // 对照组：组织没有 Favorite 标记，B 以组织名义发布的 Job 没有
+    // 专属期（favoriteUntil 等于发布时刻 NOW）。
+    const control = await b.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    await expect(repo.getJobOpenPhase(control.id)).resolves.toMatchObject({
+      favoriteUntil: new Date(NOW.getTime()),
+    });
+
+    // A 以组织名义标 Favorite（owner 是 orgId）后 B 再发布：这次有
+    // 专属期——按默认配置顺延 favoriteMinutes（favorite 30 分钟）。
+    await a.markWorker("worker-1", "favorite", { onBehalfOf: org.id });
+    const job = await b.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    await expect(repo.getJobOpenPhase(job.id)).resolves.toMatchObject({
+      favoriteUntil: new Date(
+        NOW.getTime() + DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes * 60_000,
+      ),
     });
   });
 });

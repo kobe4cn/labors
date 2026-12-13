@@ -4,7 +4,7 @@
 // 站内页面（#75：目标全程随查询参数 / 表单隐藏域携带，过 safeRedirectTo，
 // 外站一律回落 /）。界面语言读 lang cookie（#76 的机制；登录页只有未登录
 // 用户看得到，不走 users.lang）。
-import { Form, Link, data, redirect, useActionData, useLoaderData } from "react-router";
+import { Form, Link, data, redirect, useActionData, useLoaderData, useNavigation } from "react-router";
 import type { Route } from "./+types/login";
 
 import type { OtpService } from "../auth/otp-service";
@@ -19,16 +19,15 @@ import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { getLang } from "../i18n/lang.server";
 import { t, type Lang, type MessageKey } from "../i18n";
+import { SmsSendError } from "../sms/aws-sms-sender";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Field, Input } from "../ui/field";
 
 // 发码 / 验码的失败原因（从 OtpService 的返回类型里抽，接口变化时这里跟着变）。
-type RequestFailReason = Extract<
-  Awaited<ReturnType<OtpService["requestCode"]>>,
-  { ok: false }
->["reason"];
+type RequestCodeResult = Awaited<ReturnType<OtpService["requestCode"]>>;
+type RequestFailReason = Extract<RequestCodeResult, { ok: false }>["reason"];
 type VerifyFailReason = Exclude<
   Extract<Awaited<ReturnType<OtpService["verifyCode"]>>, { ok: false }>["reason"],
   "role_required"
@@ -43,10 +42,15 @@ interface ActionData {
   code?: string;
   /** 已过 safeRedirectTo 的站内跳转目标，随每步表单隐藏域带回。 */
   redirectTo: string;
-  error?: RequestFailReason | VerifyFailReason;
+  // sms_failed 只在路由层产生（OtpService 遇到发送失败是抛 SmsSendError，
+  // 不放进返回值），其余原因沿用 OtpService 的失败原因。
+  error?: RequestFailReason | VerifyFailReason | "sms_failed";
 }
 
-const ERROR_KEYS: Record<RequestFailReason | VerifyFailReason, MessageKey> = {
+const ERROR_KEYS: Record<
+  RequestFailReason | VerifyFailReason | "sms_failed",
+  MessageKey
+> = {
   invalid_phone: "auth.error.invalid_phone",
   too_soon: "auth.error.too_soon",
   no_challenge: "auth.error.no_challenge",
@@ -54,6 +58,7 @@ const ERROR_KEYS: Record<RequestFailReason | VerifyFailReason, MessageKey> = {
   too_many_attempts: "auth.error.too_many_attempts",
   wrong_code: "auth.error.wrong_code",
   role_not_allowed: "auth.error.role_not_allowed",
+  sms_failed: "auth.error.sms_failed",
 };
 
 // 自助注册只给这两个角色；operator 只能由种子脚本建（#7 的决定）。
@@ -95,7 +100,23 @@ export async function action({ request }: Route.ActionArgs) {
 
   if (intent === "request") {
     const phone = formString(form, "phone");
-    const result = await otp.requestCode(phone);
+    let result: RequestCodeResult;
+    try {
+      result = await otp.requestCode(phone);
+    } catch (error) {
+      // 只把短信发送失败（凭据错 / 限流 / 超时，AwsSmsSender 归一到
+      // SmsSendError）转成可理解的 503；挑战已落库、60 秒重发限制不变
+      //（#671 的决定）。日志只打错误名，不打 message 或整个 error 对象；
+      // 其他异常（组装、配置、数据库）照常抛给 handleError 脱敏，不吞成 503。
+      if (error instanceof SmsSendError) {
+        console.error(`login requestCode: ${error.name}`);
+        return data<ActionData>(
+          { step: "phone", redirectTo, error: "sms_failed" },
+          { status: 503 },
+        );
+      }
+      throw error;
+    }
     if (result.ok) {
       return data<ActionData>({ step: "code", phone, redirectTo });
     }
@@ -146,6 +167,13 @@ function PhoneStep({
   redirectTo: string;
   error?: ActionData["error"];
 }) {
+  // 发码在短信服务的同步路径上，最坏要等约 10 秒（2 次尝试 × 5 秒）：
+  // 提交期间按钮进加载状态。只认 intent=request 的提交，验码的提交
+  // 不影响这一步的按钮。
+  const navigation = useNavigation();
+  const sending =
+    navigation.state === "submitting" &&
+    navigation.formData?.get("intent") === "request";
   return (
     <Form method="post" className="flex flex-col gap-4">
       <input type="hidden" name="intent" value="request" />
@@ -167,8 +195,14 @@ function PhoneStep({
           />
         )}
       </Field>
-      <Button type="submit">
-        {t(lang, "auth.requestCode.submit")}
+      <Button
+        type="submit"
+        loading={sending}
+        loadingLabel={t(lang, "auth.requestCode.sending")}
+      >
+        {sending
+          ? t(lang, "auth.requestCode.sending")
+          : t(lang, "auth.requestCode.submit")}
       </Button>
     </Form>
   );
