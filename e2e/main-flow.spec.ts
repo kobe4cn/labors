@@ -130,6 +130,8 @@ test.describe.serial("主链路", () => {
   let operatorPage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
+  /** 同一张 Job 的标题：通知文案插标题（#1052），取不到才回落编号。 */
+  let jobTitle = "";
   /** worker-1 在 UI 上抢第一张 Job 得到的 Assignment id（#235）。 */
   let assignmentId = "";
   /** Dispute 支线的第二张 Job id（与第一张分开，accept 与 dispute 互斥）。 */
@@ -562,6 +564,7 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1");
     jobId = job.id;
+    jobTitle = job.title;
 
     await page.goto("/requester/jobs");
     // 表格（PC）与卡片（手机）同时在 DOM 里：断言限定在表格的行内，
@@ -944,13 +947,13 @@ test.describe.serial("主链路", () => {
     await bell.click();
     await expect(page).toHaveURL("/requester/notifications");
 
-    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案只含 Job 编号
-    //（#27：不含电话、地址）。
+    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案插 Job 标题
+    //（#1052；#27：不含电话、地址）。
     await expect(page.getByText("Unread: 1")).toBeVisible();
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await expect(unread).toContainText(
-      `Your job ${jobId} has been grabbed.`,
+      `Your job ${jobTitle} has been grabbed.`,
     );
 
     // 点通知：action 标记已读后 302 到 Job 详情。
@@ -969,7 +972,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
-      page.getByText(`Your job ${jobId} has been grabbed.`),
+      page.getByText(`Your job ${jobTitle} has been grabbed.`),
     ).toBeVisible();
   });
 

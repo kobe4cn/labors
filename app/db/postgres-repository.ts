@@ -672,6 +672,24 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : jobFromRow(rows[0]);
   }
 
+  async getJobTitles(ids: readonly string[]): Promise<Map<string, string>> {
+    // 形状非法的 id 先滤掉（同 getJob，#325）再去重；过滤后为空直接返回
+    // 空 Map，不发 SQL（写法同 clearAssignmentLocations：inArray 空数组
+    // 生成不了合法的 IN 列表）。单条 SELECT，一次调用最多一条 SQL。
+    const plausible = [...new Set(ids.filter(isPlausibleId))];
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    // 只取 id 与 title 两列（#1052）：地址等 restricted 字段不读进内存，
+    // 也不按 requesterId 过滤（Organization 的 Job requesterId 是 orgId，
+    // ADR 0007）。
+    const rows = await this.db
+      .select({ id: schema.jobs.id, title: schema.jobs.title })
+      .from(schema.jobs)
+      .where(inArray(schema.jobs.id, plausible));
+    return new Map(rows.map((row) => [row.id, row.title]));
+  }
+
   async listJobs(): Promise<Job[]> {
     // seq 是插入序号（bigserial），对齐 fake 的「保存顺序即列表顺序」。
     const rows = await this.db.select().from(schema.jobs).orderBy(schema.jobs.seq);

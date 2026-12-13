@@ -4,12 +4,14 @@
 // 接受用户传入的 userId；下发给页面的每条只有 { id, text, read,
 // createdAt }——文案在服务端按事件算好，event 原文（含 jobId /
 // assignmentId 之外的参数）不下发，电话、地址、聊天正文本来就不在
-// 事件里（#27 的红线）。
+// 事件里（#27 的红线）。#1052：带 jobId 的文案插 Job 标题，一页只查
+// 一次 getJobTitles（不在进程里缓存——多实例部署），取不到时回落编号。
 import { data, redirect } from "react-router";
 
 import { isPlausibleId } from "../core/ids";
 import { getServerNotifier } from "../core/marketplace.server";
 import type { NotificationEvent, User } from "../core/ports";
+import { getServerRepository } from "../db/repository.server";
 import { t, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import {
@@ -43,22 +45,49 @@ export interface NotificationsPageData {
 }
 
 /**
- * 文案里插的编号（票面：文案只含 Job 或 Assignment 编号）：跳到哪一侧
- * 就用哪一侧的编号——jobGrabbed / newJobAvailable / evidenceSubmitted
- * 是 Requester 视角（jobId），jobAccepted / chatMessage 是 Assignment
- * 视角（assignmentId）。穷尽 switch，新 kind 漏写时 typecheck 报错。
+ * 事件里取 Job 标题用的 jobId（#1052）：带 jobId 的 6 种事件返回
+ * event.jobId，chatMessage 只带 assignmentId、返回 undefined。穷尽
+ * switch，新 kind 漏写时 typecheck 报错。
  */
-function idForText(event: NotificationEvent): string {
+function jobIdForTitle(event: NotificationEvent): string | undefined {
   switch (event.kind) {
     case "jobGrabbed":
     case "newJobAvailable":
     case "evidenceSubmitted":
+    case "jobAccepted":
     case "jobPaymentFailed":
     case "jobPaymentSucceeded":
       return event.jobId;
-    case "jobAccepted":
     case "chatMessage":
-      return event.assignmentId;
+      return undefined;
+  }
+}
+
+/**
+ * 一条通知的文案：带 jobId 的事件插 Job 标题（titles 里取不到时回落
+ * 编号——Job 已删除等脏数据、取标题的查询失败都不能让整页 500）；
+ * chatMessage 只带 assignmentId，插 Assignment 编号。穷尽 switch。
+ */
+function textFor(
+  event: NotificationEvent,
+  lang: Lang,
+  titles: ReadonlyMap<string, string>,
+): string {
+  // 字典文案不支持下划线插值：占位符在服务端替换（split/join，值里的
+  // $ 等字符不会被当作替换模式，写法同 worker.credentials）。
+  const template = t(lang, notificationTextKey(event));
+  switch (event.kind) {
+    case "jobGrabbed":
+    case "newJobAvailable":
+    case "evidenceSubmitted":
+    case "jobAccepted":
+    case "jobPaymentFailed":
+    case "jobPaymentSucceeded":
+      return template
+        .split("{title}")
+        .join(titles.get(event.jobId) ?? event.jobId);
+    case "chatMessage":
+      return template.split("{id}").join(event.assignmentId);
   }
 }
 
@@ -102,16 +131,31 @@ export async function loadNotificationsPage(
   // 坏行（记日志）导致一页可能不满 limit，坏行多时会漏显示「更早」
   // 链接（可接受，#539），不会多显示。
   const lastRow = rows[rows.length - 1];
+  // #1052：本页去重后的 jobId 只查一次标题（不是每条一个 getJob 的
+  // N+1）。getJobTitles 抛错（查库失败）时整页回落编号，不 500；日志
+  // 不带 id（不泄露哪个 Job 被谁关注）和错误文本（可能带连接信息）。
+  const jobIds = [
+    ...new Set(
+      rows.flatMap((notification) => {
+        const jobId = jobIdForTitle(notification.event);
+        return jobId === undefined ? [] : [jobId];
+      }),
+    ),
+  ];
+  let titles: ReadonlyMap<string, string> = new Map();
+  if (jobIds.length > 0) {
+    try {
+      titles = await getServerRepository().getJobTitles(jobIds);
+    } catch {
+      console.warn("[notifications] 取 Job 标题失败，本页文案回落编号");
+    }
+  }
   return {
     lang,
     unread,
     rows: rows.map((notification) => ({
       id: notification.id,
-      // 字典文案不支持下划线插值：占位符在服务端替换（split/join，
-      // 值里的 $ 等字符不会被当作替换模式，写法同 worker.credentials）。
-      text: t(lang, notificationTextKey(notification.event))
-        .split("{id}")
-        .join(idForText(notification.event)),
+      text: textFor(notification.event, lang, titles),
       read: notification.readAt !== null,
       createdAt: formatDateTime(notification.createdAt, lang),
     })),
