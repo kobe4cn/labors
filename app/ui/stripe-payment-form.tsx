@@ -41,7 +41,11 @@ export function StripePaymentForm({
   // 不发请求）；promise 传给 Elements，客户端 resolve 后自动接上。
   const [stripePromise] = useState(() => loadStripe(publishableKey));
   return (
-    <Elements stripe={stripePromise} options={{ clientSecret }}>
+    <Elements
+      stripe={stripePromise}
+      // Stripe 表单文案跟应用语言走，不跟浏览器语言（Stripe 的简体中文是 zh）
+      options={{ clientSecret, locale: lang === "zh-CN" ? "zh" : "en" }}
+    >
       <PaymentFormInner returnUrl={returnUrl} lang={lang} />
     </Elements>
   );

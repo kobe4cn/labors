@@ -67,6 +67,10 @@ describe("StripePaymentForm", () => {
     );
 
     expect(html).toContain(submit);
+    // Stripe 表单文案跟应用语言（不跟浏览器语言）
+    expect(html).toContain(
+      `&quot;locale&quot;:&quot;${lang === "zh-CN" ? "zh" : "en"}&quot;`,
+    );
   });
 
   describe("confirmStripePayment", () => {
