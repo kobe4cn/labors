@@ -3432,7 +3432,7 @@ function renderPage(
 }
 
 describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", () => {
-  it("标题有译文：PageHeader 显示译文，下方「Show original」展开是原标题", async () => {
+  it("标题有译文：PageHeader 显示译文，下方「Show original」展开是原标题，带机器翻译标记", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
@@ -3442,6 +3442,7 @@ describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", ()
     });
 
     expect(html).toContain("Garden tidy-up");
+    expect(html).toContain("Machine translated");
     expect(html).toContain("Show original");
     expect(html).toContain("花园整理");
     // 原标题在 details 展开区（summary 之后）。
@@ -3450,7 +3451,7 @@ describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", ()
     );
   });
 
-  it("标题没有译文：显示原标题，无「Show original」展开区", async () => {
+  it("标题没有译文：显示原标题，无标记、无「Show original」展开区", async () => {
     const { Page } = await loadAssignment();
     const html = renderPage(Page, {
       status: "grabbed",
@@ -3459,6 +3460,39 @@ describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", ()
     });
 
     expect(html).toContain("花园整理");
+    expect(html).not.toContain("Machine translated");
+    expect(html).not.toContain("Show original");
+  });
+
+  it("标题译文是空串：按没有译文处理，不显示标记和展开区", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "en",
+      title: "Garden tidy-up",
+      translatedTitle: "",
+    });
+
+    // 标题位 `translatedTitle ?? title` 不回落空串是全站标题位的
+    // 统一写法（worker.jobs / requester.jobs 同），不在本票范围。
+    expect(html).not.toContain("Machine translated");
+    expect(html).not.toContain("Show original");
+  });
+
+  it("zh-CN：标题有译文时标记与 summary 用中文字典文案", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "grabbed",
+      lang: "zh-CN",
+      title: "Garden tidy-up",
+      translatedTitle: "花园整理",
+    });
+
+    expect(html).toContain("花园整理");
+    expect(html).toContain("机器翻译");
+    expect(html).toContain("查看原文");
+    // 文案来自中文字典，不是两套混着渲染。
+    expect(html).not.toContain("Machine translated");
     expect(html).not.toContain("Show original");
   });
 
