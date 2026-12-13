@@ -63,6 +63,7 @@ export function NavItemControl({
  * 底部标签栏（Worker 与 Requester 手机版共用骨架，MASTER.md 第 6 节）：
  * 图标在上、文字在下，各项平分宽度（#797：项数随实现进度增减，
  * 用 auto-cols-fr 均分，不再写死列数）；className 用来追加响应式显隐（如 md:hidden）。
+ * activeKey 为 null 时一项都不高亮（当前页不在底栏里，如通知页 #1051）。
  */
 export function TabBar({
   items,
@@ -71,7 +72,7 @@ export function TabBar({
   className = "",
 }: {
   items: NavItem[];
-  activeKey: string;
+  activeKey: string | null;
   label: string;
   className?: string;
 }) {

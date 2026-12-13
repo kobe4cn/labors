@@ -1,10 +1,11 @@
 // Worker 外壳渲染测试（#301 验收标准 2、#385 验收标准 1/2、#797 验收标准
-// 1/2、#836 顶栏通知铃铛、#910 收入项恢复）：底部导航「我的工单」链接到
-// /worker/assignments；
+// 1/2、#836 顶栏通知铃铛、#910 收入项恢复、#1051 通知页）：底部导航
+// 「我的工单」链接到 /worker/assignments；
 // /worker/assignments 与 /worker/assignments/:id 都高亮「我的工单」且页头标题
 // 切到「我的工单」，/worker/jobs* 高亮「抢单」、标题是 Jobs／可抢工单，
 // /worker/me 高亮「我的」且顶栏标题切换，/worker/earnings 高亮「收入」、
-// 顶栏显示「收入」（#910）。路由表里 worker/assignments 与
+// 顶栏显示「收入」（#910），/worker/notifications 顶栏是通知页标题、底栏
+// 一项都不高亮（#1051）。路由表里 worker/assignments 与
 // worker/assignments/:id 是布局下的平级兄弟（不是父子），高亮只能按
 // pathname 前缀判断（判定抽成 worker.tsx 的 workerShellState 纯函数，
 // 一并直测）。写法照 app/routes/operator.render.test.tsx（createRoutesStub +
@@ -62,6 +63,12 @@ function renderLayout(
         {
           id: "routes/worker.earnings",
           path: "earnings",
+          Component: () => null,
+        },
+        // #1051：通知页也在布局下，stub 里要能匹配到 /worker/notifications。
+        {
+          id: "routes/worker.notifications",
+          path: "notifications",
           Component: () => null,
         },
       ],
@@ -136,6 +143,18 @@ describe("/worker 外壳渲染：底部导航高亮（zh-CN）", () => {
     expect(html).not.toMatch(currentLink("/worker/assignments"));
     expect(html).toMatch(/<h1[^>]*>收入<\/h1>/);
   });
+
+  it("/worker/notifications：底栏没有任何一项带 aria-current，顶栏是「通知」（#1051）", () => {
+    const html = renderLayout("zh-CN", "/worker/notifications");
+
+    // 底栏四项里没有通知这一项，所以一项都不高亮。
+    expect(html).not.toContain('aria-current="page"');
+    expect(html).not.toMatch(currentLink("/worker/jobs"));
+    expect(html).not.toMatch(currentLink("/worker/assignments"));
+    expect(html).not.toMatch(currentLink("/worker/earnings"));
+    expect(html).not.toMatch(currentLink("/worker/me"));
+    expect(html).toMatch(/<h1[^>]*>通知<\/h1>/);
+  });
 });
 
 describe("/worker 外壳渲染：底部导航（en）", () => {
@@ -161,6 +180,7 @@ describe.each([
   ["en", "/worker/assignments/a1", "Assignments"],
   ["en", "/worker/credentials", "My credentials"],
   ["en", "/worker/earnings", "Earnings"],
+  ["en", "/worker/notifications", "Notifications"],
   ["en", "/worker/jobs", "Jobs"],
   ["en", "/worker/jobs/j1", "Jobs"],
   ["zh-CN", "/worker/assignments", "我的工单"],
@@ -238,12 +258,15 @@ describe("workerShellState：pathname → 当前项与标题键（#797）", () =
     });
   });
 
+  it("/worker/notifications 归通知页：activeKey 为 null（底栏没有这项），标题是通知页标题（#1051）", () => {
+    expect(workerShellState("/worker/notifications")).toEqual({
+      activeKey: null,
+      titleKey: "common.ui.notifications",
+    });
+  });
+
   it("其余（含 /worker/jobs、/worker/jobs/j1 与未列出的页面）归「抢单」", () => {
-    for (const pathname of [
-      "/worker/jobs",
-      "/worker/jobs/j1",
-      "/worker/notifications",
-    ]) {
+    for (const pathname of ["/worker/jobs", "/worker/jobs/j1"]) {
       expect(workerShellState(pathname)).toEqual({
         activeKey: "jobs",
         titleKey: "worker.shell.title",

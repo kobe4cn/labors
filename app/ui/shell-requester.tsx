@@ -51,8 +51,9 @@ export function RequesterShell({
   nav: NavItem[];
   /** 手机底部标签栏（md: 以上隐藏）。 */
   mobileNav: NavItem[];
-  /** 两套导航共用一个 activeKey，页面给对应项配相同的 key。 */
-  activeKey: string;
+  /** 两套导航共用一个 activeKey，页面给对应项配相同的 key。
+   *  null 表示一项都不高亮（当前页不在导航里，如通知页 #1051）。 */
+  activeKey: string | null;
   postJobLabel: string;
   /** 发布页路由；有值时顶栏「发布工单」渲染为链接（142）。 */
   postJobTo?: string;

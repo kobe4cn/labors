@@ -7,7 +7,8 @@
 // 在路由表里是本布局下的平级兄弟（不是父子），高亮只能按前缀；页头标题按
 // 栏目切换——assignments 显示「我的工单」，/worker/me 显示设置页标题，
 // /worker/credentials（#761 的入口在「我的」页）显示本页标题（#762），
-// /worker/earnings 显示「收入」（与底栏共用导航键，#910），其余（含 jobs
+// /worker/earnings 显示「收入」（与底栏共用导航键，#910），/worker/
+// notifications 显示通知页标题、底栏一项都不高亮（#1051），其余（含 jobs
 // 列表与详情）显示可抢工单列表的标题；页面自己的标题仍走
 // 各自的 PageHeader。#836 起顶栏右侧挂通知铃铛（未读数角标），loader 每次
 // 导航都查一次未读数（一条 count 查询，不拉列表、不在进程里缓存——多实例）。
@@ -29,9 +30,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   return { lang, unreadCount };
 }
 
-/** 底栏当前项与页头标题键：布局组件和测试共用同一份判定（#797）。 */
+/** 底栏当前项与页头标题键：布局组件和测试共用同一份判定（#797）。
+ *  activeKey 为 null 表示底栏一项都不高亮（页面不在底栏四项里，#1051）。 */
 export type WorkerShellState = {
-  activeKey: "jobs" | "assignments" | "earnings" | "me";
+  activeKey: "jobs" | "assignments" | "earnings" | "me" | null;
   titleKey: MessageKey;
 };
 
@@ -41,8 +43,10 @@ export type WorkerShellState = {
  * 本页标题（#762）；/worker/assignments 前缀（列表与详情）归「我的工单」，
  * 标题与底栏共用 common.nav.worker.assignments；/worker/earnings 归
  * 「收入」，标题与底栏共用 common.nav.worker.earnings（#910，放在兜底
- * 之前，否则会落到「抢单」）；其余（含详情页之外的 worker 区页面）都归
- * 「抢单」。
+ * 之前，否则会落到「抢单」）；/worker/notifications 归通知页：底栏没有
+ * 通知这项，activeKey 为 null（放在兜底之前，否则会落到「抢单」，#1051），
+ * 顶栏标题用通知页自己的 common.ui.notifications；其余（含详情页之外的
+ * worker 区页面）都归「抢单」。
  */
 export function workerShellState(pathname: string): WorkerShellState {
   if (pathname.startsWith("/worker/me")) {
@@ -62,6 +66,9 @@ export function workerShellState(pathname: string): WorkerShellState {
       activeKey: "earnings",
       titleKey: "common.nav.worker.earnings",
     };
+  }
+  if (pathname.startsWith("/worker/notifications")) {
+    return { activeKey: null, titleKey: "common.ui.notifications" };
   }
   return { activeKey: "jobs", titleKey: "worker.shell.title" };
 }
