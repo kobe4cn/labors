@@ -62,6 +62,11 @@ export interface WarrantyClaim {
    * refused 的结束时刻就是 respondedAt，不重复记。
    */
   closedAt?: Date;
+  /**
+   * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
+   * 滞留规则写上，之后不再进入扫描范围；未结清为空。
+   */
+  recoverySettledAt?: Date;
 }
 
 /** 待持久化的 Claim，id 由存储分配。 */
@@ -111,6 +116,11 @@ export interface WarrantyRepair {
    *（#162），Claim 仍是 closed、不新增状态流转；未升级为空。
    */
   recoveryEscalatedAt?: Date;
+  /**
+   * Recovery 已结清的时刻（#1023）：该 Worker 的 RECOVERY 余额 ≥ 0 时由
+   * 滞留规则写上，之后不再进入扫描范围；未结清为空。
+   */
+  recoverySettledAt?: Date;
 }
 
 /** 待持久化的返修单，id 由存储分配。 */
@@ -244,9 +254,10 @@ export interface WarrantyClaimStore {
   ): Promise<WarrantyRepair[]>;
   /**
    * 列出可升级的返修单（#759）：completed 且 recoveryEscalatedAt 为空，
-   * 按指派顺序返回。originalWorkerId 取 **Claim 的 workerId**（返修单
-   * 自己的 workerId 是被指派的新 Worker，欠款记在原 Worker 头上）；
-   * Claim 已不存在（理论上不该出现）的返修单不返回。
+   * 按 #1023 起已结清（recoverySettledAt 有值）的也不列，按指派顺序
+   * 返回。originalWorkerId 取 **Claim 的 workerId**（返修单自己的
+   * workerId 是被指派的新 Worker，欠款记在原 Worker 头上）；Claim 已
+   * 不存在（理论上不该出现）的返修单不返回。
    */
   listEscalatableRepairs(): Promise<
     Array<{ repair: WarrantyRepair; originalWorkerId: string }>
@@ -257,6 +268,30 @@ export interface WarrantyClaimStore {
    * 或 id 不存在时返回 undefined，什么都不写。
    */
   markRepairRecoveryEscalated(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined>;
+  /**
+   * 列出滞留规则要扫描的 Claim（#1023）：status 是 guaranteed 且
+   * recoverySettledAt 为空，按插入顺序返回。已结清的不再返回，避免每
+   * 次 advance 全量扫描只增不减。
+   */
+  listEscalatableClaims(): Promise<WarrantyClaim[]>;
+  /**
+   * 条件结清（#1023）：只有该 id 的 Claim 当前是 guaranteed 且
+   * recoverySettledAt 为空才写上结清时刻、返回新值；已结清、已离开
+   * guaranteed（含已升级）或 id 不存在时返回 undefined，什么都不写。
+   */
+  markClaimRecoverySettled(
+    claimId: string,
+    at: Date,
+  ): Promise<WarrantyClaim | undefined>;
+  /**
+   * 条件结清（#1023）：只有该 id 的返修单 recoverySettledAt 为空才写上
+   * 结清时刻、返回新值；已结清或 id 不存在时返回 undefined，什么都不
+   * 写。completed 是终态（不会离开），不需要再比状态。
+   */
+  markRepairRecoverySettled(
     repairId: string,
     at: Date,
   ): Promise<WarrantyRepair | undefined>;
@@ -570,7 +605,8 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     for (const repair of this.repairs) {
       if (
         repair.status !== "completed" ||
-        repair.recoveryEscalatedAt !== undefined
+        repair.recoveryEscalatedAt !== undefined ||
+        repair.recoverySettledAt !== undefined
       ) {
         continue;
       }
@@ -606,6 +642,44 @@ export class InMemoryWarrantyClaimStore implements WarrantyClaimStore {
     return copyRepair(found);
   }
 
+  async listEscalatableClaims(): Promise<WarrantyClaim[]> {
+    return this.claims
+      .filter(
+        (claim) =>
+          claim.status === "guaranteed" && claim.recoverySettledAt === undefined,
+      )
+      .map(copyClaim);
+  }
+
+  async markClaimRecoverySettled(
+    claimId: string,
+    at: Date,
+  ): Promise<WarrantyClaim | undefined> {
+    const found = this.claims.find((claim) => claim.id === claimId);
+    if (
+      found === undefined ||
+      found.status !== "guaranteed" ||
+      found.recoverySettledAt !== undefined
+    ) {
+      return undefined;
+    }
+    found.recoverySettledAt = new Date(at);
+    return copyClaim(found);
+  }
+
+  async markRepairRecoverySettled(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    const found = this.repairs.find((repair) => repair.id === repairId);
+    // 不比状态：completed 是终态，滞留规则的候选里也只有 completed
+    if (found === undefined || found.recoverySettledAt !== undefined) {
+      return undefined;
+    }
+    found.recoverySettledAt = new Date(at);
+    return copyRepair(found);
+  }
+
   async findOpenByAssignment(
     assignmentId: string,
   ): Promise<WarrantyClaim | undefined> {
@@ -634,6 +708,9 @@ function copyClaim(claim: WarrantyClaim): WarrantyClaim {
       ? {}
       : { repairSubmittedAt: new Date(claim.repairSubmittedAt) }),
     ...(claim.closedAt === undefined ? {} : { closedAt: new Date(claim.closedAt) }),
+    ...(claim.recoverySettledAt === undefined
+      ? {}
+      : { recoverySettledAt: new Date(claim.recoverySettledAt) }),
   };
 }
 
@@ -651,6 +728,9 @@ function copyRepair(repair: WarrantyRepair): WarrantyRepair {
     ...(repair.recoveryEscalatedAt === undefined
       ? {}
       : { recoveryEscalatedAt: new Date(repair.recoveryEscalatedAt) }),
+    ...(repair.recoverySettledAt === undefined
+      ? {}
+      : { recoverySettledAt: new Date(repair.recoverySettledAt) }),
   };
 }
 
