@@ -6229,6 +6229,77 @@ describe("Variation 提出（#18）", () => {
           LEDGER_AFTER_PUBLISH,
         );
       });
+
+      // #815（AC3①）：前置检查通过、条件转移却失败——读完快照到落库之间
+      // 竞争方（如提交完工）先把状态推走，Core 抛「已不再满足」而不是
+      // 半途记账。写法照路由测试 #812 的并发拦截，但断言落在 Core。
+      it("条件转移失败（竞争方先动过）：抛「已不再满足」，竞争方的写入保留、这次退出不记账（#815）", async () => {
+        const { marketplace, repo, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.rejectVariation("r1", assignment.id);
+        const ledgerBefore = (await repo.listLedgerEntries()).length;
+        const original = repo.transitionAssignmentWithEntries.bind(repo);
+        // 只拦截 Core 的那一次转移 + 记账：竞争方（提交完工）先把状态推
+        // 到 evidenceSubmitted，再按 Core 的原参数调原方法——precondition
+        // 已不满足，返回 undefined，Core 抛「已不再满足」。
+        const spy = vi
+          .spyOn(repo, "transitionAssignmentWithEntries")
+          .mockImplementationOnce(async (next, expected, entries) => {
+            await marketplace.submitCompletionEvidence("w1", next.id, {
+              photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+              note: { text: "Fridge moved.", lang: "en" },
+            });
+            return original(next, expected, entries);
+          });
+
+        await expect(
+          marketplace.withdrawAfterRejectedVariation("w1", assignment.id),
+        ).rejects.toThrow(
+          /no longer checkedIn with a rejected variation/,
+        );
+
+        // 完工提交走 transitionAssignment（不是 WithEntries），被拦的
+        // 只有 Core 退出这一次。
+        expect(spy).toHaveBeenCalledTimes(1);
+        // 竞争方的写入保留：状态 evidenceSubmitted、那条没写 withdrawnAt；
+        // 这次的退出没落地，账本一笔不多。
+        const after = await repo.getAssignment(assignment.id);
+        expect(after?.status).toBe("evidenceSubmitted");
+        expect(after?.variations[0]?.withdrawnAt).toBeUndefined();
+        expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+      });
+
+      // #815（AC3②）：并发二次退出（双击 / 两个实例）只成功一次、只记
+      // 一次账。写法照「并发两次放弃」（abandon）的用例：内存仓库的
+      // 条件更新是同步的，两次调用经 Core 中间的 await 交错——都过了
+      // 前置检查，先落库的赢，后到的条件更新按旧快照匹配 0 行。
+      it("并发两次退出（Promise.allSettled）：恰好一个成功，只记一套账（Call-out Fee / Refund 各一笔）（#815）", async () => {
+        const { marketplace, repo, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.rejectVariation("r1", assignment.id);
+        const ledgerBefore = (await repo.listLedgerEntries()).length;
+
+        const results = await Promise.allSettled([
+          marketplace.withdrawAfterRejectedVariation("w1", assignment.id),
+          marketplace.withdrawAfterRejectedVariation("w1", assignment.id),
+        ]);
+
+        expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+        expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
+        expect((await repo.getAssignment(assignment.id))?.status).toBe(
+          "withdrawn",
+        );
+        // 窗口内带定位签到过，两笔都该有（金额：Call-out Fee 4_000、
+        // Refund 10_000 − 4_000），且各只有一笔——不是空的「≤1」断言。
+        const added = (await repo.listLedgerEntries()).slice(ledgerBefore);
+        expect(
+          added.filter((e) => e.memo === "Call-out Fee"),
+        ).toEqual([expect.objectContaining({ amount: 4_000 })]);
+        expect(added.filter((e) => e.memo === "Refund")).toEqual([
+          expect.objectContaining({ amount: 6_000 }),
+        ]);
+        expect(added).toHaveLength(2);
+      });
     });
   });
 });
