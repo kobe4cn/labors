@@ -1450,7 +1450,8 @@ describe("publishJob 的 address.postcode × 恶意输入用例集（#525）", (
       address: { street: "1 Main St", suburb: "Ōtāhuhu", city: "Auckland", postcode },
     });
 
-    await expect(rejected).rejects.toThrow();
+    // 断言错误来自 postcode 校验本身，而不是别的前置条件碰巧先抛错。
+    await expect(rejected).rejects.toThrow(/^address\.postcode /);
     expect(payments.paymentIntents).toEqual([]);
     expect(await repo.listJobs()).toEqual([]);
   }
