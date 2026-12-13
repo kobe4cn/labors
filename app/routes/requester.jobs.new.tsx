@@ -546,12 +546,17 @@ export default function RequesterNewJobPage() {
   // 下拉显隐（#1071 部分 1）：不能只看有没有候选——晚到的 suggest 响应
   // 回来时街道可能已删短（<3）或已选中候选，用 shouldShowSuggestions
   // （当前街道 trim 后 ≥3 且等于发起查询的 query）挡掉；键盘导航
-  // （#1071 部分 3）也用同一条件。ref 只在事件 / 定时器回调里写，渲染
-  // 读它只为挡晚到的响应。
+  // （#1071 部分 3）也用同一条件。#1098 拆 1（#1155）：新一轮 suggest 在途
+  // （fetcher 非 idle）时下拉收起，不显示上一轮的旧候选。ref 只在事件 /
+  // 定时器回调里写，渲染读它只为挡晚到的响应。
   const suggestionsListId = useId();
   const suggestionsOpen =
     suggestions.length > 0 &&
-    shouldShowSuggestions(addressStreet, lastSuggestQueryRef.current);
+    shouldShowSuggestions(
+      addressStreet,
+      lastSuggestQueryRef.current,
+      suggestFetcher.state !== "idle",
+    );
   // 用户主动关闭下拉（选中候选、Esc、失焦）：清空候选并让 query 记录
   // 失效——在途的 suggest 返回后 shouldShowSuggestions 不成立，下拉不再
   // 弹出来（#1071 部分 1、3）。suggest / resolve 返回的 effect 不调它，
