@@ -125,24 +125,30 @@ describe("/requester/jobs/new 渲染：actionData 防御（#226）", () => {
 
 // #228：价格越界的客户端提示。useState 初值取自 values.price，静态渲染
 // 就能看到提交前的提示（输入改动后的优先级变化由浏览器验收覆盖）。
+// #982：invalidPrice / priceNotPositive 改成失焦后才显示（初值算未失焦），
+// 静态渲染只能看到 priceTooHigh 与 400 回填的服务端错误。
 describe("/requester/jobs/new 渲染：客户端价格边界提示", () => {
   it.each([
     {
       label: "超上限 1000000.01",
       price: "1000000.01",
+      // 超限提示即时显示（不是合法输入的中间态）。
+      errors: {},
       message: "Enter a job price of NZ$1,000,000 or less.",
       // 汇总卡按无效输入处理：不显示超限金额（错误文案里是不带分的
       // NZ$1,000,000，用带分的金额断言，避免误判）。
       notShown: "NZ$1,000,000.01",
     },
     {
-      label: "价格 0",
+      label: "价格 0（400 回填）",
       price: "0",
+      // priceNotPositive 失焦后才提示，静态渲染（未失焦）走服务端错误。
+      errors: { price: "priceNotPositive" },
       message: "The job price must be more than NZ$0.",
       notShown: null,
     },
-  ])("$label：提交前价格字段旁出现提示", ({ price, message, notShown }) => {
-    const html = renderNewJob(true, "en", { errors: {}, values: { price } });
+  ])("$label：提交前价格字段旁出现提示", ({ price, errors, message, notShown }) => {
+    const html = renderNewJob(true, "en", { errors, values: { price } });
 
     expect(html).toContain(message);
     // 汇总卡按无效输入处理（与解析失败时一致）：金额回落 NZ$0.00。
@@ -150,6 +156,18 @@ describe("/requester/jobs/new 渲染：客户端价格边界提示", () => {
     if (notShown !== null) {
       expect(html).not.toContain(notShown);
     }
+  });
+
+  // #982：输入中的中间态（未失焦）不闪 invalidPrice / priceNotPositive。
+  it.each([
+    { label: "150.（小数点后还没输数字）", price: "150." },
+    { label: "0（0.5 先经过 0）", price: "0" },
+    { label: "0.5（输完小数）", price: "0.5" },
+  ])("$label：未失焦不出现价格错误提示", ({ price }) => {
+    const html = renderNewJob(true, "en", { errors: {}, values: { price } });
+
+    expect(html).not.toContain("Enter a valid amount");
+    expect(html).not.toContain("must be more than NZ$0");
   });
 
   it.each([
@@ -171,6 +189,34 @@ describe("/requester/jobs/new 渲染：客户端价格边界提示", () => {
     });
 
     expect(html).toContain("NZ$1,000,000.00");
+  });
+});
+
+// #983：startInPast 文案改成「开始日期和时间」（错误虽然挂在开始时间
+// 字段下，但日期同样可能是错因，文案要引导用户去看整个 Time Window）。
+// zh-TW 字典已在 #679 删除，只测 en 和 zh-CN。写法照地址四字段的 400
+// 回填用例（错误码 → 文案经组件的 errorText）。
+describe("/requester/jobs/new 渲染：startInPast 文案（#983）", () => {
+  it("en：显示 The start date and time must not be in the past.", () => {
+    const html = renderNewJob(true, "en", {
+      errors: { start: "startInPast" },
+      values: { date: "2027-01-10", start: "09:00" },
+    });
+
+    expect(html).toContain(
+      "The start date and time must not be in the past.",
+    );
+    expect(html).not.toContain("The start time must not be in the past.");
+  });
+
+  it("zh-CN：显示「开始日期和时间不能早于现在。」", () => {
+    const html = renderNewJob(true, "zh-CN", {
+      errors: { start: "startInPast" },
+      values: { date: "2027-01-10", start: "09:00" },
+    });
+
+    expect(html).toContain("开始日期和时间不能早于现在。");
+    expect(html).not.toContain("开始时间不能早于现在。");
   });
 });
 

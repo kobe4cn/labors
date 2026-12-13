@@ -310,11 +310,60 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await expect(page.getByText("NZ$1,000,000.00").first()).toBeVisible();
 
-    // 价格 0：提交前就提示（不再出 0 元单，服务端另有一道）。
+    // 价格 0：失焦后提示（#982：未失焦是输入中间态，不闪错；服务端
+    // 另有一道）。
     await price.fill("0");
     await expect(
       page.getByText("The job price must be more than NZ$0."),
+    ).toHaveCount(0);
+    await price.blur();
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
     ).toBeVisible();
+  });
+
+  // #984（#48 / #228 评审遗留）：提交价格 0 拿到服务端错误后改对价格，旧的
+  // 服务端价格错误要消失（组件里「输入等于 400 回填值才显示」的隐藏逻辑
+  // 此前没有测试会因它失败，这条 e2e 补锁）。生产构建没有支付网关、页面
+  // 没有提交按钮，用 requestSubmit() 走不带 intent 的提交：parsePublishForm
+  // 失败返回 400 的 errors / values，不撞 503。
+  test("发布页：改价后服务端旧价格错误消失（#984）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs/new");
+    // 填齐价格外的必填字段（时间窗用 loader 的默认值），价格填 0。选
+    // plumbing（非送货类）避免送货字段组的 label 干扰。
+    await page.getByLabel("Job title").fill("Price error e2e");
+    await page.getByLabel("Description").fill("Fill everything except price.");
+    await page.getByLabel("Category").selectOption("plumbing");
+    await page.getByLabel("Street address").fill("1 Main St");
+    await page.getByLabel("Suburb").fill("Ōtāhuhu");
+    await page.getByLabel("City").fill("Auckland");
+    await page.getByLabel("Postcode").fill("1062");
+    await page.getByLabel("Job price").fill("0");
+
+    // 框架的数据请求带 .data 后缀（/requester/jobs/new.data），两种都认。
+    const submitted = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname.startsWith("/requester/jobs/new"),
+    );
+    await page
+      .locator('form:has(input[name="price"])')
+      .evaluate((form) => (form as HTMLFormElement).requestSubmit());
+    expect((await submitted).status()).toBe(400);
+
+    // 输入与 400 回填值相同（还没改过）：服务端的价格错误显示。
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toBeVisible();
+
+    // 改成合法价格 150：输入不再等于回填值，服务端旧错误隐藏；150 也
+    // 合法，失焦后客户端同样没有价格错误（#982），两种来源都断言不到。
+    await page.getByLabel("Job price").fill("150");
+    await page.getByLabel("Job price").blur();
+    await expect(
+      page.getByText("The job price must be more than NZ$0."),
+    ).toHaveCount(0);
   });
 
   // #305：Category 选择器与按所选费率算的合计卡（不依赖支付入口，生产构建

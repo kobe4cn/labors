@@ -82,7 +82,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 地址 postcode 的格式错误（#382）；不回显用户输入。
   "requester.postJob.error.invalidPostcode": "请输入 4 位数字的邮编，如 1062。",
   // Core 拒绝发布的时间窗口错误（#225）：规则在 Core，文案在这里。
-  "requester.postJob.error.startInPast": "开始时间不能早于现在。",
+  // #983：错误挂在开始时间字段，但日期同样可能是错因，文案引导用户看
+  // 整个 Time Window。
+  "requester.postJob.error.startInPast": "开始日期和时间不能早于现在。",
   "requester.postJob.error.startTooFar": "开始时间不能晚于发布后 60 天。",
   "requester.postJob.error.endNotAfterStart": "结束时间必须晚于开始时间。",
   // Core 拒绝发布的 Category 错误（#265）：路由暂不传 categoryId，文案先备好（#178 用）。
