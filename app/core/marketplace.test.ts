@@ -3316,21 +3316,29 @@ describe("getReliability（#897）", () => {
     ]);
   });
 
-  it("只算该 Worker 自己的记录：w2 开工后放弃，w1 仍 100 分，w2 自己扣 30", async () => {
-    const ctx = await setup();
+  it("只算该 Worker 自己的记录：w2 开工后放弃、w1 败诉 1 次，各扣各的（w1 80 分只有败诉，w2 70 分只有放弃）", async () => {
+    // 败诉桩只给 w1：查 w2 时必须按 w2 查败诉事件，不能串到 w1 的
+    const ctx = await setup({ disputes: lossEventsStub(1) });
     const job = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment = await ctx.marketplace.grab("w2", job.id);
     ctx.clock.set(new Date("2026-12-09T09:00:00.000Z"));
     await ctx.marketplace.abandon("w2", assignment.id);
 
     await expect(ctx.marketplace.getReliability("w1")).resolves.toEqual({
-      score: 100,
-      factors: [],
+      score: 80,
+      factors: [
+        {
+          kind: "disputeLoss",
+          at: NOW,
+          deduction: 20,
+          assignmentId: "disputed-0",
+        },
+      ],
       grabBlock: undefined,
     });
-    await expect(
-      ctx.marketplace.getReliability("w2"),
-    ).resolves.toMatchObject({ score: 70, grabBlock: undefined });
+    const w2 = await ctx.marketplace.getReliability("w2");
+    expect(w2).toMatchObject({ score: 70, grabBlock: undefined });
+    expect(w2.factors.map((factor) => factor.kind)).toEqual(["abandonment"]);
   });
 
   it("免责退出（#402）不算 Abandonment：withdrawn 但没写 abandonedAt 的记录不计入", async () => {
