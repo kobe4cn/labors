@@ -246,6 +246,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 标记 / 取消撞上 Assignment 变化（如 Abandonment 后回 open）的 409。
   "requester.jobDetail.workerMark.conflict":
     "这位 Worker 已无法在这里标记，刷新后查看最新状态。",
+  // 个人 Requester 的付款页（#1011，#520 拆）：三行金额的标签复用术语键
+  // （common.term.*、common.price.total，同详情页的 priceLabels）。
+  "requester.pay.metaTitle": "支付这一单 · Labors",
+  "requester.pay.title": "支付这一单",
+  "requester.pay.description": "付款前请核对以下金额。",
 };
 
 export default zhCN;
