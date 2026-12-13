@@ -18,6 +18,10 @@
 // 时显示追加金额、说明与批准要付的追加 Service Fee（单独一行），批准后
 // 价格区把发布时的 Service Fee 与追加部分分开展示（ADR 0004 第 4 条，
 // 不合并成一个数），拒绝后显示「已拒绝」。
+// #739 加收藏 / 拉黑接单的 Worker（intent=markWorker / unmarkWorker）：
+// 有未放弃 Assignment 时显示标记卡（未标记两个按钮、已标记显示当前
+// 状态和「取消」，Favorite 与 Block 互斥）；目标 Worker 由服务端按本单
+// Assignment 取，表单不提交 workerId。
 import { useState } from "react";
 import {
   data,
@@ -305,6 +309,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const myRating = canRate
     ? ((await repo.getRating(assignment.id, "requester"))?.score ?? null)
     : null;
+  // 对接单 Worker 的 Favorite / Block 标记（#739）：有未放弃 Assignment 的
+  // 单才有这张卡（canMarkWorker，布尔开关 + 可空值的写法同 canRate /
+  // myRating），Grab 后取消的单（Assignment withdrawn 但未放弃）也算。
+  // 标记每次请求现查、不缓存（多实例部署）；不下发 workerId 或其他
+  // Worker 信息，owner 是会话用户（个人名义，Organization 归 #740）。
+  const canMarkWorker = assignment !== undefined;
+  const workerMark =
+    assignment === undefined
+      ? null
+      : ((await repo.getRequesterMark(user.id, assignment.workerId)) ?? null);
   const disputeView =
     assignment === undefined
       ? null
@@ -332,6 +346,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     acceptance,
     myRating,
     canRate,
+    canMarkWorker,
+    workerMark,
     dispute,
     canEdit: row.status === "open",
     // 取消入口（#784）：open（Grab 前）与 Assignment 处于 grabbed /
@@ -359,8 +375,9 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 /** action 认识的 intent（#394，#590 加 rate，#601 加 approveVariation /
- * rejectVariation，#431 拆 1/2 加 escalate）：必填——缺失（null）或未知都
- * 400。验收的 POST 由 useSubmit({ intent: "accept" }) 显式发出。 */
+ * rejectVariation，#431 拆 1/2 加 escalate，#739 加 markWorker /
+ * unmarkWorker）：必填——缺失（null）或未知都 400。验收的 POST 由
+ * useSubmit({ intent: "accept" }) 显式发出。 */
 const KNOWN_INTENTS = new Set([
   "accept",
   "changePrice",
@@ -369,6 +386,8 @@ const KNOWN_INTENTS = new Set([
   "approveVariation",
   "rejectVariation",
   "escalate",
+  "markWorker",
+  "unmarkWorker",
 ]);
 
 /** 改价的字段错误码：parsePrice 的三种之外，本页自有的两个（等于原价、
@@ -654,6 +673,27 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw error;
     }
   }
+  // 收藏 / 拉黑接单的 Worker（#739）：目标 Worker 取自服务端读到的本单
+  // 在用的 Assignment（写法同 rate 分支），表单不提交 workerId——夹带的
+  // 字段被忽略。kind 用 getAll 取（挡重复字段与 File，写法同 rate 的
+  // score），原样传给命令层由它的白名单抛 400（路由不重复校验）；
+  // 目标不是 Worker 账号已由命令层映射成 404，这里不接。
+  if (intent === "markWorker" || intent === "unmarkWorker") {
+    const assignment = assignments.find(
+      (a) => a.jobId === job.id && a.abandonedAt === undefined,
+    );
+    if (assignment === undefined) {
+      return data({ conflict: true, intent }, { status: 409 });
+    }
+    if (intent === "markWorker") {
+      const kinds = form.getAll("kind");
+      const kind = kinds.length === 1 ? kinds[0] : undefined;
+      await commands.markWorker(assignment.workerId, kind);
+    } else {
+      await commands.unmarkWorker(assignment.workerId);
+    }
+    return redirect(`/requester/jobs/${params.jobId}`);
+  }
   // 显式 intent=accept（#239、#601 起必填）。
   // assignmentId 不从表单里取：服务端按 jobId 取本单在用的那条
   // Assignment（跳过 Abandonment 的旧记录，#629 之后一张 Job 可能有多
@@ -716,6 +756,8 @@ export default function RequesterJobDetailPage() {
     acceptance,
     myRating,
     canRate,
+    canMarkWorker,
+    workerMark,
     dispute,
     canEdit,
     canCancel,
@@ -816,6 +858,11 @@ export default function RequesterJobDetailPage() {
       actionData.intent === "rejectVariation"
     ) {
       conflictText = t(lang, "requester.jobDetail.variation.conflict");
+    } else if (
+      actionData.intent === "markWorker" ||
+      actionData.intent === "unmarkWorker"
+    ) {
+      conflictText = t(lang, "requester.jobDetail.workerMark.conflict");
     } else {
       conflictText = t(lang, "requester.jobDetail.editConflict");
     }
@@ -1420,6 +1467,54 @@ export default function RequesterJobDetailPage() {
             {t(lang, "worker.assignment.rating.rated")}
             <span className="ml-2 text-foreground tabular-nums">{myRating}</span>
           </p>
+        </Card>
+      )}
+      {/* 对接单 Worker 的 Favorite / Block 标记（#739）：有未放弃
+          Assignment 时显示（含 Grab 后取消的单，Assignment withdrawn 但
+          未放弃，与评分分支同口径）。Favorite 与 Block 互斥（后写覆盖），
+          未标记时给两个按钮、已标记时只显示当前状态和「取消」；标 Block
+          不影响这张已接下的单（#874 的设计）。文案不带 Worker 名字
+          （User 没有姓名字段，loader 也不下发 Worker 信息）。 */}
+      {canMarkWorker && (
+        <Card>
+          <h2 className="text-base font-semibold">
+            {t(lang, "requester.jobDetail.workerMark.title")}
+          </h2>
+          {workerMark === null ? (
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Form method="post">
+                <input type="hidden" name="intent" value="markWorker" />
+                <input type="hidden" name="kind" value="favorite" />
+                <Button type="submit" variant="secondary" disabled={busy}>
+                  {t(lang, "requester.jobDetail.workerMark.markFavorite")}
+                </Button>
+              </Form>
+              <Form method="post">
+                <input type="hidden" name="intent" value="markWorker" />
+                <input type="hidden" name="kind" value="block" />
+                <Button type="submit" variant="secondary" disabled={busy}>
+                  {t(lang, "requester.jobDetail.workerMark.markBlock")}
+                </Button>
+              </Form>
+            </div>
+          ) : (
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <p className="text-sm text-muted-foreground">
+                {t(
+                  lang,
+                  workerMark === "favorite"
+                    ? "requester.jobDetail.workerMark.markedFavorite"
+                    : "requester.jobDetail.workerMark.markedBlock",
+                )}
+              </p>
+              <Form method="post">
+                <input type="hidden" name="intent" value="unmarkWorker" />
+                <Button type="submit" variant="secondary" disabled={busy}>
+                  {t(lang, "requester.jobDetail.workerMark.unmark")}
+                </Button>
+              </Form>
+            </div>
+          )}
         </Card>
       )}
     </div>

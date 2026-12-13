@@ -3786,3 +3786,330 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
     expect(await workerRatingSummary()).toEqual({ average: null, count: 0 });
   });
 });
+
+describe("/requester/jobs/:jobId loader：Favorite / Block 标记（#739）", () => {
+  it("open（没有 Assignment）：canMarkWorker false、workerMark null，不下发任何 workerId", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canMarkWorker: boolean; workerMark: string | null };
+
+    expect(data.canMarkWorker).toBe(false);
+    expect(data.workerMark).toBeNull();
+    // 页面不下发 Worker 信息（#739 Watch out）：workerId 不出现在返回里。
+    expect(JSON.stringify(data)).not.toContain("worker-1");
+  });
+
+  it("有 Assignment 未标记：canMarkWorker true、workerMark null，不下发 workerId", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { canMarkWorker: boolean; workerMark: string | null };
+
+    expect(data.canMarkWorker).toBe(true);
+    expect(data.workerMark).toBeNull();
+    expect(JSON.stringify(data)).not.toContain("worker-1");
+  });
+
+  it("已标记：workerMark 是 favorite；换成 block 后重读是 block（互斥，每次现查）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const load = () =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      ) as Promise<{ canMarkWorker: boolean; workerMark: string | null }>;
+
+    await workerRouteState
+      .repo!.setRequesterMark("requester-1", "worker-1", "favorite");
+    expect((await load()).workerMark).toBe("favorite");
+
+    // 后写覆盖 kind（#874 的互斥语义）：标记不缓存，重读就是新值。
+    await workerRouteState
+      .repo!.setRequesterMark("requester-1", "worker-1", "block");
+    expect((await load()).workerMark).toBe("block");
+  });
+});
+
+describe("/requester/jobs/:jobId action：markWorker / unmarkWorker（#739）", () => {
+  /** requester-1 发布、worker-1 接下的单（有未放弃 Assignment）。 */
+  async function seedGrabbedJob(marketplace: Marketplace): Promise<Job> {
+    const job = await publishMyJob(marketplace);
+    await marketplace.grab("worker-1", job.id);
+    return job;
+  }
+
+  /** requester-1 名下当前标记（没有时 undefined）。 */
+  async function myMark(): Promise<string | undefined> {
+    return workerRouteState.repo!.getRequesterMark("requester-1", "worker-1");
+  }
+
+  it.each(["favorite", "block"] as const)(
+    "标记 %s：302 重定向、标记落在接单的 worker-1 上",
+    async (kind) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await seedGrabbedJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "markWorker", kind },
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as Response).status).toBe(302);
+      expect((result as Response).headers.get("location")).toBe(
+        `/requester/jobs/${job.id}`,
+      );
+      expect(await myMark()).toBe(kind);
+    },
+  );
+
+  it("block 覆盖 favorite（互斥，后写覆盖 kind），unmark 后标记消失", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await seedGrabbedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const post = (fields: Record<string, string>) =>
+      requesterJobDetail.action(
+        formActionArgs(job.id, fields, { Cookie: cookie }),
+      );
+
+    await post({ intent: "markWorker", kind: "favorite" });
+    await post({ intent: "markWorker", kind: "block" });
+    expect(await myMark()).toBe("block");
+
+    const unmarked = await post({ intent: "unmarkWorker" });
+    expect((unmarked as Response).status).toBe(302);
+    expect(await myMark()).toBeUndefined();
+  });
+
+  it("没有标记时 unmark：302（no-op），不写库", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await seedGrabbedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "unmarkWorker" }, { Cookie: cookie }),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await myMark()).toBeUndefined();
+  });
+
+  it.each(["BLOCK", "", "ban", " block"] as const)(
+    "未知 kind %s：400，不写库（命令层白名单）",
+    async (kind) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await seedGrabbedJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const caught = await catchThrown(() =>
+        requesterJobDetail.action(
+          formActionArgs(
+            job.id,
+            { intent: "markWorker", kind },
+            { Cookie: cookie },
+          ),
+        ),
+      );
+
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(await myMark()).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["缺 kind 字段", (fd: FormData) => fd],
+    [
+      "重复 kind 字段",
+      (fd: FormData) => {
+        // 先放一个合法值再追加第二个：getAll 拿到两个，必须拒（不能
+        // 静默取第一个，否则 kind=favorite&kind=block 会绕过）。
+        fd.append("kind", "favorite");
+        fd.append("kind", "block");
+        return fd;
+      },
+    ],
+    [
+      "kind 是 File",
+      (fd: FormData) => {
+        fd.append(
+          "kind",
+          new File([new Uint8Array([1])], "kind.bin", {
+            type: "application/octet-stream",
+          }),
+        );
+        return fd;
+      },
+    ],
+  ] as const)("非字符串形态（%s）：400，不写库", async (_, tamper) => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await seedGrabbedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    // formActionArgs 的请求体是 URLSearchParams，发不出重复字段和
+    // File，这里自己拼 FormData（写法同评分的 tamper 用例）。
+    const fd = new FormData();
+    fd.append("intent", "markWorker");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action({
+        request: new Request(`http://x/requester/jobs/${job.id}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie },
+          body: tamper(fd),
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(await myMark()).toBeUndefined();
+  });
+
+  it("表单夹带 workerId=worker-2：被忽略，标记仍落在接单的 worker-1 上", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await seedGrabbedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "markWorker", kind: "block", workerId: "worker-2" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    expect(await myMark()).toBe("block");
+    expect(
+      await workerRouteState.repo!.getRequesterMark("requester-1", "worker-2"),
+    ).toBeUndefined();
+  });
+
+  it.each([
+    { id: "worker-1", label: "Worker" },
+    { id: "operator-1", label: "Operator（财务）" },
+    { id: "operator-2", label: "Operator（普通运营）" },
+  ])(
+    "$label 提交 markWorker / unmarkWorker（页面与 .data 请求）：403，不写库",
+    async ({ id }) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await seedGrabbedJob(marketplace);
+      // seedWorkerRouteUsers 只建 finance 档的 operator-1：general 档的
+      // operator-2 在这里补（requireRole 与权限无关，两种档位都是 403）。
+      if (id === "operator-2") {
+        await workerRouteState.repo!.createUser({
+          id: "operator-2",
+          phone: "+64210000005",
+          role: "operator",
+          operatorPermission: "general",
+        });
+      }
+      const cookie = await commitLogin(new Request("http://x/"), id);
+
+      for (const fields of [
+        { intent: "markWorker", kind: "favorite" },
+        { intent: "unmarkWorker" },
+      ] as Record<string, string>[]) {
+        for (const url of [
+          `http://x/requester/jobs/${job.id}`,
+          `http://x/requester/jobs/${job.id}.data`,
+        ]) {
+          const caught = await catchThrown(() =>
+            requesterJobDetail.action(
+              formActionArgs(job.id, { ...fields }, { Cookie: cookie }, url),
+            ),
+          );
+          expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+        }
+      }
+
+      expect(await myMark()).toBeUndefined();
+    },
+  );
+
+  it("别人的单（intent=markWorker）：抛出 404，响应不带该单内容、不写库", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    // 登录用的 requester-1 与接单的 worker-1（publishMyJob 的用户集）。
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await workerRouteState.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const theirs = await marketplace.publishJob({
+      requesterId: "requester-2",
+      title: "Someone else's job",
+      description: { text: "Not yours", lang: "en" },
+      price: 9000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    await marketplace.grab("worker-1", theirs.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          theirs.id,
+          { intent: "markWorker", kind: "block" },
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(JSON.stringify(caught)).not.toContain("Someone else's job");
+    expect(await myMark()).toBeUndefined();
+  });
+
+  it.each(["markWorker", "unmarkWorker"] as const)(
+    "没有 Assignment 的 Job（open）提交 %s：409（conflict + intent），不写库",
+    async (intent) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const job = await publishMyJob(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          intent === "markWorker"
+            ? { intent, kind: "favorite" }
+            : { intent },
+          { Cookie: cookie },
+        ),
+      )) as { data: { conflict: boolean; intent?: string }; init: ResponseInit };
+
+      expect(result.init.status).toBe(409);
+      expect(result.data.conflict).toBe(true);
+      expect(result.data.intent).toBe(intent);
+      expect(await myMark()).toBeUndefined();
+    },
+  );
+});

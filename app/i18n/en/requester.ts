@@ -234,4 +234,16 @@ export default {
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
     "This job can no longer be escalated here. Refresh to see the latest status.",
+  // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
+  //「Block」）：未标记时两个按钮；已标记时显示当前状态和「取消」
+  //（互斥，后写覆盖，UI 只有一个状态）。不带 Worker 名字。
+  "requester.jobDetail.workerMark.title": "This worker",
+  "requester.jobDetail.workerMark.markFavorite": "Favorite this worker",
+  "requester.jobDetail.workerMark.markBlock": "Block this worker",
+  "requester.jobDetail.workerMark.markedFavorite": "Favorited",
+  "requester.jobDetail.workerMark.markedBlock": "Blocked",
+  "requester.jobDetail.workerMark.unmark": "Remove",
+  // 标记 / 取消撞上 Assignment 变化（如 Abandonment 后回 open）的 409。
+  "requester.jobDetail.workerMark.conflict":
+    "This worker can no longer be marked here. Refresh to see the latest status.",
 } as const;
