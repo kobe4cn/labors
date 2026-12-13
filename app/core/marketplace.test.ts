@@ -2673,8 +2673,8 @@ describe("listOpenJobs / grab", () => {
   );
 
   // #961：Grab 可带期望价格（Worker 看到的价）防改价竞争：不一致时拒
-  // 绝（code priceChanged），比对在原子段外、与 credentialMissing 同
-  // 一段（移进 claimJob 在 #854）。
+  // 绝（code priceChanged）。#854 起比对移进 claimJob 的原子段，这些
+  // 用例断言不变，验证移进去以后行为照旧。
   it("expectedPrice 与 Job 当前价格一致：Grab 照常成功（#961）", async () => {
     const { marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1"));
