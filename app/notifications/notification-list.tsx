@@ -86,14 +86,17 @@ export function NotificationList({
               </li>
             ))}
           </ul>
-          {olderHref !== null ? (
-            /* 翻页游标只在 URL 里；链接与整行按钮同宽（MD 的 44px 高）。 */
-            <Button as="link" variant="secondary" to={olderHref}>
-              {t(lang, "notifications.ui.older")}
-            </Button>
-          ) : null}
         </div>
       )}
+      {/* 「更早的通知」在空状态（整页坏行，#846）下也要渲染：olderHref
+          由 nextCursor 生成，与 rows 是否为空无关。间距交给外层容器的
+          gap。 */}
+      {olderHref !== null ? (
+        /* 翻页游标只在 URL 里；链接与整行按钮同宽（MD 的 44px 高）。 */
+        <Button as="link" variant="secondary" to={olderHref}>
+          {t(lang, "notifications.ui.older")}
+        </Button>
+      ) : null}
     </div>
   );
 }

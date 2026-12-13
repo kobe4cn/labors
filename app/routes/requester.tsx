@@ -32,12 +32,18 @@ export default function RequesterLayout() {
   // PC 顶栏与手机底栏是同一组入口的两套摆法（共用 helper 见
   // app/ui/role-navs.ts）。当前项按页面切换（#799）：发布页高亮发布项，
   // 其余 Requester 页面高亮「我的工单」。发布页用精确匹配——不能比前缀，
-  // /requester/jobs/:jobId 也以 /requester/jobs 开头。
+  // /requester/jobs/:jobId 也以 /requester/jobs 开头。通知页不在两套导航
+  // 的任何一项里，一项都不高亮（activeKey 为 null，#1051）。
   const { nav, mobileNav } = requesterNavItems(lang);
-  const activeKey =
-    pathname.replace(/\/+$/, "") === "/requester/jobs/new"
-      ? "postJob"
-      : "myJobs";
+  const path = pathname.replace(/\/+$/, "");
+  let activeKey: string | null;
+  if (path === "/requester/jobs/new") {
+    activeKey = "postJob";
+  } else if (path.startsWith("/requester/notifications")) {
+    activeKey = null;
+  } else {
+    activeKey = "myJobs";
+  }
 
   // 铃铛的 aria-label：有未读时带数（占位符替换照 worker.tsx 的写法），
   // 没有时复用 common.ui.notifications，不在字典里另写一份。

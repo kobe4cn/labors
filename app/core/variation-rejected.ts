@@ -4,8 +4,8 @@
 // proposeVariation 在写库前抛出。#931 起多一种拒绝：说明原文不是英文、
 // 又没有非空的英文译文 noteEn 时，抛 englishVersionUnavailable（有约束力
 // 的版本拿不到，#809 决定 A）。错误码固定、不拼任何提交值——金额
-// 与说明是用户内容，错误响应与日志都不得回显。Worker 页面的提示
-// （目前经 conflictOrRethrow 变 500）在 #530 拆出的页面票处理。
+// 与说明是用户内容，错误响应与日志都不得回显。Worker 路由把两种码
+// 都收口成 400 字段错误（#644、#932）。
 
 /** Variation 提出被拒的错误码（GLOSSARY：Variation）。 */
 export type VariationRejectedCode =

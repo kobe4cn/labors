@@ -34,6 +34,7 @@ import {
   rejectOnce,
   rejectVariation,
   proposeVariation,
+  proposeVariationWithNoteEn,
   runE2ePayout,
   seedE2eOrganization,
   submitE2eCredential,
@@ -130,6 +131,8 @@ test.describe.serial("主链路", () => {
   let operatorPage: Page | undefined;
   /** 夹具发布的 Job id：serial 的用例之间共享。 */
   let jobId = "";
+  /** 同一张 Job 的标题：通知文案插标题（#1052），取不到才回落编号。 */
+  let jobTitle = "";
   /** worker-1 在 UI 上抢第一张 Job 得到的 Assignment id（#235）。 */
   let assignmentId = "";
   /** Dispute 支线的第二张 Job id（与第一张分开，accept 与 dispute 互斥）。 */
@@ -611,6 +614,7 @@ test.describe.serial("主链路", () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1");
     jobId = job.id;
+    jobTitle = job.title;
 
     await page.goto("/requester/jobs");
     // 表格（PC）与卡片（手机）同时在 DOM 里：断言限定在表格的行内，
@@ -926,6 +930,55 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
+  // #985（#767 拆 1/3，票面 Browser check）：requester-1 是 Organization 的
+  // admin Member，「我的工单」列表里也出现 Organization 名下的 Job，同一行
+  // 标出 Organization 名；个人单那一行不标。夹具另造一个 Organization
+  //（requester-1 当 admin Member）并以 orgId 发布，名字与 #748 那个不同，
+  // 断言互不串行。这张单没人抢，一直留在两边的列表里，后续断言都按
+  // 标题定位，不受影响。
+  test("requester-1 我的工单：Organization 的 Job 在列表里并标名称，个人单不标（#985）", async () => {
+    const organization = await seedE2eOrganization("E2E Requester Org Ltd");
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E requester org job",
+    );
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+
+    // PC 表格：Organization 的 Job 一行里标题链接与名称同在。
+    const orgRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E requester org job" });
+    await expect(orgRow).toBeVisible();
+    await expect(orgRow).toContainText("E2E Requester Org Ltd");
+    await expect(
+      orgRow.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
+    ).toBeVisible();
+
+    // 个人单那一行不标名称（表头不算：按行过滤后断言）。
+    const personalRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E main flow job" });
+    await expect(personalRow).toHaveCount(1);
+    await expect(personalRow).not.toContainText("E2E Requester Org Ltd");
+
+    // 手机卡片：卡片列表在桌面视口被 md:hidden 收起来，文本断言不要求
+    // 可见（写法同上面外壳导航的 mobileNav 计数）。
+    const cards = page.locator('ul[class*="md:hidden"]');
+    const orgCard = cards.locator("li", {
+      hasText: "E2E requester org job",
+    });
+    await expect(orgCard).toContainText("E2E Requester Org Ltd");
+    const personalCard = cards.locator("li", {
+      hasText: "E2E main flow job",
+    });
+    await expect(personalCard).toHaveCount(1);
+    await expect(personalCard).not.toContainText("E2E Requester Org Ltd");
+  });
+
   test("worker-1 抢单：详情点 Grab this job，跳到 Assignment 详情", async () => {
     const page = workerPage!;
     await page.goto(`/worker/jobs/${jobId}`);
@@ -993,13 +1046,13 @@ test.describe.serial("主链路", () => {
     await bell.click();
     await expect(page).toHaveURL("/requester/notifications");
 
-    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案只含 Job 编号
-    //（#27：不含电话、地址）。
+    // 页头未读数 1；唯一未读条目是 jobGrabbed，文案插 Job 标题
+    //（#1052；#27：不含电话、地址）。
     await expect(page.getByText("Unread: 1")).toBeVisible();
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await expect(unread).toContainText(
-      `Your job ${jobId} has been grabbed.`,
+      `Your job ${jobTitle} has been grabbed.`,
     );
 
     // 点通知：action 标记已读后 302 到 Job 详情。
@@ -1018,7 +1071,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
-      page.getByText(`Your job ${jobId} has been grabbed.`),
+      page.getByText(`Your job ${jobTitle} has been grabbed.`),
     ).toBeVisible();
   });
 
@@ -1199,6 +1252,25 @@ test.describe.serial("主链路", () => {
 
     await bell.click();
     await expect(page).toHaveURL("/worker/notifications");
+
+    // #1051（票面 Browser check）：390 宽下通知页——顶栏标题用通知页
+    // 自己的标题（不再是 Jobs），底栏一项都不高亮（底栏四项里没有通知）。
+    // 用 header h1 锚定外壳顶栏标题：通知页自己的 PageHeader 也是 h1
+    // "Notifications"，但不在 <header> 里。
+    const originalViewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await expect(page.locator("header h1")).toHaveText("Notifications");
+      await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
+      await page.screenshot({
+        path: "test-results/worker-1051-notifications-390.png",
+      });
+    } finally {
+      if (originalViewport) {
+        await page.setViewportSize(originalViewport);
+      }
+    }
+
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await unread.click();
@@ -1839,7 +1911,11 @@ test.describe.serial("主链路", () => {
 
       // 点窄屏 ☰（lg:hidden 那个；宽屏 ☰ 在 390px 下 display:none 不参与
       // 匹配）：浮层从左侧展开，完整 240px 带文字，后面有半透明遮罩。
-      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      // ☰ 的 aria-label 随 mobileOpen 在 Expand / Collapse 文案间切换
+      //（#813 起就是如此），所以按「已收起」状态的名字定义 locator，
+      // 只在浮层收起后复用它（断言焦点回到 ☰、再次展开，#1057）。
+      const expandButton = page.getByRole("button", { name: "Expand sidebar" });
+      await expandButton.click();
       await expect(nav).toBeVisible();
       const box = await nav.boundingBox();
       expect(box).not.toBeNull();
@@ -1850,14 +1926,26 @@ test.describe.serial("主链路", () => {
       const mask = page.locator("div.fixed.inset-0");
       await expect(mask).toBeVisible();
 
-      // 点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层盖住，
-      // hit-target 检查过不去，点右侧未被盖住的区域（x=320）。
+      // #1058：打开后焦点落在浮层里第一个导航项上（键盘用户不用 Tab
+      // 走过整页才能到导航）；按 Esc 关闭后浮层隐藏，焦点还给 ☰。
+      await expect(nav.getByRole("link").first()).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(nav).toBeHidden();
+      await expect(expandButton).toBeFocused();
+
+      // 再展开，点遮罩：浮层收起。遮罩中心（x≈195）被 z-40 的侧栏浮层
+      // 盖住，hit-target 检查过不去，点右侧未被盖住的区域（x=320）；
+      // 关闭后焦点同样回到 ☰（#1058）。
+      await expandButton.click();
+      await expect(nav).toBeVisible();
       await mask.click({ position: { x: 320, y: 400 } });
       await expect(nav).toBeHidden();
+      await expect(expandButton).toBeFocused();
 
       // 再展开，点导航项（Settings → /operator/categories）：跳到对应
-      // 页面，浮层收起（整页导航后 mobileOpen 回到初值）。
-      await page.getByRole("button", { name: "Expand sidebar" }).click();
+      // 页面，浮层收起（整页导航后 mobileOpen 回到初值；整页跳转页面
+      // 重载，不要求焦点回到 ☰，#1058）。
+      await expandButton.click();
       await expect(nav).toBeVisible();
       await nav.getByRole("link", { name: "Settings" }).click();
       await expect(page).toHaveURL(/\/operator\/categories$/);
@@ -2368,6 +2456,45 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
+
+    // 7. 原文是 zh-CN、带英文版本的 Variation（#809 拆 3/3）：e2e 没配
+    //    翻译服务，UI 上用中文提出会被 #932 拒（拿不到英文版本），由
+    //    测试进程直调真实 proposeVariation 显式带 noteEn。两页都以英文
+    //    为准：主文字是英文版本、带「The English version is binding.」
+    //    标注，中文原文收进「Original」展开区（en 阅读者不翻原文，没有
+    //    「Machine translated」，英文不重复出现）。
+    await proposeVariationWithNoteEn("worker-1", variationAssignment.id, {
+      amount: 30,
+      note: "需要把沙发搬上三楼。",
+      noteEn: "Carry the sofa up to the third floor.",
+    });
+    await page.goto(`/worker/assignments/${variationAssignment.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Carry the sofa up to the third floor."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("The English version is binding.", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await page.getByText("Original", { exact: true }).click();
+    await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(
+      requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("Carry the sofa up to the third floor."),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("The English version is binding.", { exact: true }),
+    ).toBeVisible();
+    await expect(requester.getByText("Machine translated")).toHaveCount(0);
+    await requester.getByText("Original", { exact: true }).click();
+    await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
   });
 
   // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立
@@ -4069,7 +4196,7 @@ test.describe.serial("主链路", () => {
   // 次），直接复用会话。放最后：新发的单不进前面用例的列表与统计断
   // 言；用 worker-2 抢单，不占 worker-1 的并发名额（写法同上一条中文
   // 内容用例）。
-  test("Operator Job 列表：全部 / 待确认 / 进行中筛选（#839）", async () => {
+  test("Operator Job 列表：全部 / 可抢 / 进行中筛选（#839）", async () => {
     const page = operatorPage!;
     const openJob = await publishE2eJob(
       "requester-1",
@@ -4110,7 +4237,7 @@ test.describe.serial("主链路", () => {
     await expect(openRow).toContainText("Not assigned");
     await expect(goingRow).toContainText("Assigned");
 
-    // 筛选 Open：只剩待确认的单（checkedIn 的那张不在），链接带
+    // 筛选 Open：只剩可抢的单（checkedIn 的那张不在），链接带
     // aria-current。
     await page
       .getByRole("navigation", { name: "Filter by status" })

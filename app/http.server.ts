@@ -3,8 +3,14 @@
 // 种进受害者浏览器（login CSRF），跨站 POST /logout 也会无条件点掉会话。
 // 所以会写或清会话 cookie 的 action 开头都要过这道检查，跨站请求在这里
 // 就挡下（403），不触发短信、不碰 cookie。
-// 规则：Origin 存在就必须等于本站 origin；没有 Origin（部分浏览器、curl）
-// 时用 Referer 的 origin 判断；两个头都没有才放行（无法证明跨站）。
+// 规则（#1067 起「拿不到同源证据就拒绝」，#513 选 A）：
+// 1. Origin 存在：必须等于本站 origin，null 或无法解析一律 403，不回退
+//    看 Referer；
+// 2. 没有 Origin、有 Referer：Referer 的 origin 必须等于本站 origin，
+//    无法解析一律 403；
+// 3. 两个头都没有：只有 Sec-Fetch-Site: same-origin（浏览器明确声明
+//    同源）才放行，否则 403。Sec-Fetch-Site 只用来放行，不单独用它拦截。
+// 现代浏览器的同源请求行为不变（都带 Origin）。
 //
 // 本站 origin 的规范来源是环境变量 APP_ORIGIN（#74 review 第 2 轮）：生产
 // 用 react-router-serve 只监听 HTTP、也不信任代理头，request.url 永远是
@@ -47,15 +53,23 @@ export function readAppOrigin(): string | undefined {
 
 export function rejectCrossSitePost(request: Request): Response | undefined {
   const siteOrigin = readAppOrigin() ?? new URL(request.url).origin;
-  const header = request.headers.get("Origin") ?? request.headers.get("Referer");
-  if (header === null) {
-    return undefined;
+  // 头是否存在用 !== null 判断：空串 Origin 是「存在但无法解析」，照样 403。
+  for (const header of [request.headers.get("Origin"), request.headers.get("Referer")]) {
+    if (header === null) {
+      continue;
+    }
+    let origin: string | null = null;
+    try {
+      origin = new URL(header).origin;
+    } catch {
+      // 解析不了的头（例如 Origin: null）证明不了同站，按跨站处理；
+      // Origin 无效时不回退看 Referer，Referer 无效时不看 Sec-Fetch-Site。
+    }
+    return origin === siteOrigin ? undefined : new Response(null, { status: 403 });
   }
-  let origin: string | null = null;
-  try {
-    origin = new URL(header).origin;
-  } catch {
-    // 解析不了的头（例如 Origin: null）证明不了同站，按跨站处理。
-  }
-  return origin === siteOrigin ? undefined : new Response(null, { status: 403 });
+  // 两个头都没有：只有浏览器明确声明同源才放行；其余（curl、恶意脚本、
+  // 老浏览器）拿不到同源证据，一律 403。
+  return request.headers.get("Sec-Fetch-Site") === "same-origin"
+    ? undefined
+    : new Response(null, { status: 403 });
 }

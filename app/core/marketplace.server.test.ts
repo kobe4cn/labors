@@ -120,6 +120,12 @@ vi.mock("./sms-notifier", () => ({
       return this.inner.listFor(...args);
     }
 
+    listPageFor(
+      ...args: Parameters<SmsNotifierDeps["inner"]["listPageFor"]>
+    ) {
+      return this.inner.listPageFor(...args);
+    }
+
     findFor(...args: Parameters<SmsNotifierDeps["inner"]["findFor"]>) {
       return this.inner.findFor(...args);
     }

@@ -31,9 +31,9 @@ paymentGatewayContract("FakePaymentGateway", async () => {
   return { gateway, succeed: (id) => gateway.succeed(id) };
 });
 
-// Notifier 同理（app/core/notifier-contract.ts，#536）：目前只有内存版
-// FakeNotifier（生产也暂用它，持久化是后续票）；PostgreSQL 版落地时在
-// app/db/postgres-repository.test.ts 里跑同一套契约。
+// Notifier 同理（app/core/notifier-contract.ts，#536）：FakeNotifier 与
+// PostgreSQL 适配器跑同一套契约（PG 侧在
+// app/db/postgres-repository.test.ts，#538）。
 notifierContract("FakeNotifier", async () => ({
   notifier: new FakeNotifier(),
   reset: async () => {},

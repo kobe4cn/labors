@@ -18,6 +18,7 @@ import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
+  seedOpenJob,
   seedWorkerRouteUsers,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
@@ -176,6 +177,32 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
     // 别人的通知（编号）不出现。
     expect(JSON.stringify(data)).not.toContain("job-r");
   });
+
+  it("newJobAvailable / jobAccepted 显示 Job 标题，不出现 jobId（#1052）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: job.id,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "jobAccepted",
+      jobId: job.id,
+      assignmentId: "asg-a",
+      auto: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ text: string }>;
+    };
+
+    // 新的在前；worker-1 没设语言偏好：默认英文文案。
+    expect(data.rows[0].text).toBe("Job Garden tidy-up has been accepted.");
+    expect(data.rows[1].text).toBe("New job Garden tidy-up is available to grab.");
+    expect(JSON.stringify(data)).not.toContain(job.id);
+  });
 });
 
 describe("/worker/notifications loader：翻页（before 游标，#655）", () => {
@@ -245,14 +272,35 @@ describe("/worker/notifications loader：翻页（before 游标，#655）", () =
     expect(data.olderHref).toBeNull();
   });
 
+  it("整页坏行（#539）：items 为空、nextCursor 非空时 rows 为空、olderHref 非空", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // 21 条原始行全是坏行：PG 版 listPageFor 跳过坏行后 items 为空，
+    // 但 nextCursor 仍指向第 20 行（坏行 id），翻页不能断（#846 审查
+    // 补充）。notifier 与 getServerNotifier 是同一个实例。
+    vi.spyOn(notifier, "listPageFor").mockResolvedValue({
+      items: [],
+      nextCursor: "x",
+    });
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+      olderHref: string | null;
+    };
+
+    expect(data.rows).toEqual([]);
+    expect(data.olderHref).toBe("?before=x");
+  });
+
   it.each(allMaliciousStrings)(
-    "恶意 before（%s）：回落第一页，listFor 收到 before=undefined",
+    "恶意 before（%s）：回落第一页，listPageFor 收到 before=undefined",
     async ({ value }) => {
       const { loader, commitLogin, notifier } = await loadNotifications();
       await seedWorkerRouteUsers(workerRouteState.repo!);
       await seedNotifications(notifier, 25);
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
-      const listFor = vi.spyOn(notifier, "listFor");
+      const listPageFor = vi.spyOn(notifier, "listPageFor");
 
       const data = (await loader(
         loaderArgs(
@@ -272,9 +320,9 @@ describe("/worker/notifications loader：翻页（before 游标，#655）", () =
       expect(data.unread).toBe(25);
       // 非法游标必须在碰库之前回落：PG 里含 \0 的串会抛编码错误变
       // 500，before 必须是 undefined。
-      expect(listFor).toHaveBeenCalledTimes(1);
-      expect(listFor).toHaveBeenCalledWith("worker-1", {
-        limit: 21,
+      expect(listPageFor).toHaveBeenCalledTimes(1);
+      expect(listPageFor).toHaveBeenCalledWith("worker-1", {
+        limit: 20,
         before: undefined,
       });
     },
@@ -285,7 +333,7 @@ describe("/worker/notifications loader：翻页（before 游标，#655）", () =
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedNotifications(notifier, 25);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
-    const listFor = vi.spyOn(notifier, "listFor");
+    const listPageFor = vi.spyOn(notifier, "listPageFor");
 
     const data = (await loader(
       loaderArgs(
@@ -301,8 +349,8 @@ describe("/worker/notifications loader：翻页（before 游标，#655）", () =
       Array.from({ length: 20 }, (_, i) => String(25 - i)),
     );
     expect(data.olderHref).toBe("?before=6");
-    expect(listFor).toHaveBeenCalledWith("worker-1", {
-      limit: 21,
+    expect(listPageFor).toHaveBeenCalledWith("worker-1", {
+      limit: 20,
       before: undefined,
     });
   });

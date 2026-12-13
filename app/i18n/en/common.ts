@@ -85,6 +85,10 @@ export default {
   // 内容翻译（#806，#28 拆）：TranslatedText 的标记与展开原文入口。
   "common.translation.machineTranslated": "Machine translated",
   "common.translation.showOriginal": "Show original",
+  // #809 拆 3/3：带英文版本的 Variation（说明原文不是英文）以英文为
+  // 准的标注，与收起原文的外层展开区标题。
+  "common.translation.englishBinding": "The English version is binding.",
+  "common.translation.original": "Original",
   "common.devUi.section.layout": "Layout",
   "common.devUi.section.timeline": "Timeline",
   "common.devUi.section.table": "Data table",

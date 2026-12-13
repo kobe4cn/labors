@@ -10,6 +10,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobs.description": "你发布的所有工单，最新的在最前面。",
   "requester.jobs.column.title": "标题",
   "requester.jobs.column.status": "状态",
+  // Organization 名下的 Job 的名称列（#985，ADR 0007）：Organization 按术语表
+  // 当专有词保留英文，与 zh-CN/operator-job-detail.ts、operator-jobs.ts 一致。
+  "requester.jobs.column.organization": "Organization",
   "requester.jobs.empty.title": "还没有工单",
   "requester.jobs.empty.description": "发布第一单，工人就可以抢单。",
   // Requester 视角的状态文案（#159）：与 en/requester.ts 同一批 key，

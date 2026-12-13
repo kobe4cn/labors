@@ -201,6 +201,22 @@ describe("SmsNotifier（#647）", () => {
     ).toEqual([{ kind: "newJobAvailable", jobId: "job-1" }]);
     expect(await h.notifier.unreadCount("u1")).toBe(2);
 
+    // listPageFor 也原样转发（#992）：limit 1 有下页时给 nextCursor，
+    // 用它翻到更早的那条
+    const head = await h.notifier.listPageFor("u1", { limit: 1 });
+    expect(head.items.map((n) => n.event)).toEqual([
+      { kind: "jobGrabbed", jobId: "job-2" },
+    ]);
+    expect(head.nextCursor).toBe(latest.id);
+    const tail = await h.notifier.listPageFor("u1", {
+      limit: 1,
+      before: head.nextCursor ?? undefined,
+    });
+    expect(tail.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: "job-1" },
+    ]);
+    expect(tail.nextCursor).toBeNull();
+
     const newer = (await h.notifier.listFor("u1", { limit: 1 }))[0];
     expect(await h.notifier.markRead("u1", newer.id)).toBe(true);
     expect(await h.notifier.unreadCount("u1")).toBe(1);

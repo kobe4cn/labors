@@ -23,7 +23,7 @@ import {
   type ReliabilityAssessment,
   type ReliabilityEvent,
 } from "../reliability";
-import { tierForWorker } from "../tier";
+import { DEFAULT_TIER_RULES, tierForWorker } from "../tier";
 import {
   hasPendingVariation,
   isVariationExpired,
@@ -38,14 +38,15 @@ import { preconditionOf, recipientsFor } from "./shared";
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
  * 并发上限、#624 缺少 Job 要求的 Credential、#898 的 Reliability
- * 暂停期与低分。
+ * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
   | "concurrencyLimit"
   | "credentialMissing"
   | "suspended"
-  | "reliabilityLow";
+  | "reliabilityLow"
+  | "priceChanged";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -58,16 +59,18 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "worker is suspended from grabbing after repeated abandonments",
   reliabilityLow:
     "worker's reliability score is below the minimum to grab",
+  priceChanged:
+    "job price changed since the worker viewed it",
 };
 
 /**
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
  * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限）：
  * 检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、没有新
- * Assignment。#624 的 credentialMissing 与 #898 的 suspended /
- * reliabilityLow 在原子段外先查（见 grab），missing 带 Job 上缺少的
- * Credential 类型 id、顺序与 Job 一致。界面提示在 #483；调用方用
- * isGrabRejectedError 判断，不要匹配错误文案。
+ * Assignment。#624 的 credentialMissing、#898 的 suspended /
+ * reliabilityLow 与 #961 的 priceChanged 在原子段外先查（见 grab），
+ * missing 带 Job 上缺少的 Credential 类型 id、顺序与 Job 一致。界面
+ * 提示在 #483；调用方用 isGrabRejectedError 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
   readonly code: GrabRejectedCode;
@@ -127,10 +130,15 @@ export interface AssignmentCommands {
    * 缺少 Job 要求的 Credential 时抛 GrabRejectedError（code
    * credentialMissing，#624，missing 带缺的类型 id）；Reliability 暂停
    * 期内或分数低于 minScoreToGrab 时抛 GrabRejectedError（code
-   * suspended / reliabilityLow，#898，suspended 优先）。四者 Job 都保持
-   * open。界面提示在 #483。
+   * suspended / reliabilityLow，#898，suspended 优先）；带 expectedPrice
+   * 且与 Job 当前价格不一致时抛 GrabRejectedError（code priceChanged，
+   * #961，防改价竞争）。五者 Job 都保持 open。界面提示在 #483。
    */
-  grab(workerId: string, jobId: string): Promise<Assignment>;
+  grab(
+    workerId: string,
+    jobId: string,
+    opts?: { expectedPrice?: Cents },
+  ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
    * 张，#408）：grabbed → checkedIn。0 张抛
@@ -308,14 +316,29 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   }
 
   return {
-    async grab(workerId, jobId) {
+    async grab(workerId, jobId, opts) {
+      // #961：Worker 看到的价格（expectedPrice）与 Job 当前价格不一致
+      // 时拒绝（code priceChanged）。比对在原子段外、与下面的
+      // Credential / Reliability 检查同段（移进 claimJob 在 #854）。
+      // 只在 Job 存在且 open 时比，否则已抢走的 Job 照旧报「no longer
+      // open」；同时触发多个原因时 priceChanged 最先报。被拒不占单、
+      // 不写任何东西、不发通知。Core 不校验 expectedPrice 本身合法
+      //（400 校验在 #855）。
+      const requiredJob = await repo.getJob(jobId);
+      if (
+        opts?.expectedPrice !== undefined &&
+        requiredJob !== undefined &&
+        requiredJob.status === "open" &&
+        requiredJob.price !== opts.expectedPrice
+      ) {
+        throw new GrabRejectedError("priceChanged");
+      }
       // #624：Job 要求的每一项 Credential 都必须是该 Worker 当前有效的
       //（verified 且未过期，clock.now()）。与 #482 的 Tier 一样在原子段
       // 外判：Credential 恰好在 Grab 瞬间过期的竞争可以接受（#14 决定），
       // Job 不存在或不是 open 时不查，照旧交给 claimJob 报错。被拒不留
       // 任何写入、不发通知，missing 的顺序与 Job 的 requiredCredentials
       // 一致（具体列出缺哪几项给用户看在 #501）。
-      const requiredJob = await repo.getJob(jobId);
       if (
         requiredJob !== undefined &&
         requiredJob.status === "open" &&
@@ -344,22 +367,28 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
       // Tier 按 Grab 时刻的 Credential 有效性判（#491，clock.now()），
       // 规则从仓库实时读（saveTierRules 改过立即生效），不写死默认值。
-      // validateTierRules 保证四档齐全，找不到只是防御性兜底：不设限。
-      const [assessment, rules] = await Promise.all([
-        tierForWorker(repo, workerId, clock.now()),
-        repo.listTierRules(),
-      ]);
-      const rule = rules.find((item) => item.tier === assessment.tier);
+      // #978：tierForWorker 只读一次 listTierRules，顺带带回当前档的
+      // 规则。saveTierRules 的 validateTierRules 保证四档齐全，缺档只
+      // 可能是数据异常：退回 DEFAULT_TIER_RULES 里同档的默认上限（不让
+      // 配置缺失变成不设限，Worker 也不会被降档），并记一条固定文案日志
+      //（只带档名，不含 Worker id / 手机号等个人数据）。
+      const assessment = await tierForWorker(repo, workerId, clock.now());
+      const maxConcurrent =
+        assessment.rule?.maxConcurrentAssignments ??
+        (DEFAULT_TIER_RULES.find((item) => item.tier === assessment.tier) ??
+          DEFAULT_TIER_RULES[0]).maxConcurrentAssignments;
+      if (assessment.rule === undefined) {
+        console.error(
+          `tier rule missing for ${assessment.tier}, falling back to default limit`,
+        );
+      }
       // claimJob 在原子段里做完 Time Window 重叠检查、并发上限检查与
       // 占单：重叠抛 GrabRejectedError（code timeWindowOverlap，#479）、
       // 超限抛 code concurrencyLimit（#482），都原样冒出，Job 保持
       // open；已不 open 时返回 undefined。
-      const assignment = await repo.claimJob(
-        jobId,
-        workerId,
-        clock.now(),
-        rule === undefined ? undefined : { maxConcurrent: rule.maxConcurrentAssignments },
-      );
+      const assignment = await repo.claimJob(jobId, workerId, clock.now(), {
+        maxConcurrent,
+      });
       if (assignment === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
@@ -682,8 +711,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
 
     rateAssignment(input) {
       // 转调 core（#587）：规则全在 app/core/rating.ts，这里只补上
-      // Marketplace 组装层的 Dispute 记录读取（ctx.disputes）。
-      return coreRateAssignment(repo, ctx.disputes, input);
+      // Marketplace 组装层的 Dispute 记录读取（ctx.disputes）与评分
+      // 时间（ctx.clock，#977）。
+      return coreRateAssignment(repo, ctx.disputes, clock, input);
     },
 
     getRating(assignmentId, raterSide) {

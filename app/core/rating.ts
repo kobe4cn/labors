@@ -10,6 +10,7 @@ import type { DisputeRecord, DisputeStore } from "./dispute";
 import type {
   Assignment,
   AssignmentRepository,
+  Clock,
   NewRating,
   Rating,
   RatingSide,
@@ -130,11 +131,13 @@ export function isRatable(
  * 评分被拒（仓库的唯一约束兜底，并发下也只成功一次）。分数先过
  * parseRatingScore。被评方：Worker 方评时记到 Assignment 的
  * requesterId（Organization 名下的 Job 就是 orgId）名下，Requester
- * 方评时记到 workerId 名下。
+ * 方评时记到 workerId 名下。评分时间走注入的 Clock（#977），测试里
+ * 用 FakeClock 固定，不读系统时间。
  */
 export async function rateAssignment(
   repo: AssignmentRepository,
   disputes: Pick<DisputeStore, "get">,
+  clock: Pick<Clock, "now">,
   input: RateAssignmentInput,
 ): Promise<Rating> {
   const score = parseRatingScore(input.score);
@@ -166,7 +169,7 @@ export async function rateAssignment(
     raterId: input.raterId,
     rateeId,
     score,
-    createdAt: new Date(),
+    createdAt: clock.now(),
   };
   try {
     return await repo.saveRating(rating);

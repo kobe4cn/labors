@@ -63,6 +63,7 @@ import {
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
+import { resolveVariationNoteEn } from "../core/variation-english";
 import { t } from "../i18n";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -75,6 +76,7 @@ import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
+import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
@@ -210,13 +212,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 只在 checkedIn 时下发：Check-in 后 Job 被 Requester 取消（#632）时
   // Assignment 转 withdrawn、最后一条 Variation 原样留在 pending（已失效），
   // 不能再显示「等待 Requester 批准」。与 Requester 页的判定一致。
-  let pendingVariation: { amount: string; note: string } | null = null;
+  let pendingVariation: {
+    amount: string;
+    note: string;
+    noteLang: string;
+    noteEn?: string;
+    translatedNote?: string;
+  } | null = null;
   if (assignment.status === "checkedIn" && hasPendingVariation(assignment)) {
     // hasPendingVariation 已保证最后一条存在且为 pending。
     const latest = assignment.variations[assignment.variations.length - 1];
     pendingVariation = {
       amount: formatNzd(latest.amount, lang),
       note: latest.note.text,
+      // 原文不是英文时带英文版本（#809 拆 3/3）：有约束力的版本，
+      // 页面主文字显示它并标注「以英文版本为准」。
+      noteLang: latest.note.lang,
+      ...(latest.noteEn === undefined ? {} : { noteEn: latest.noteEn }),
     };
   }
   // 最后一条 Variation 是否算作被拒（#403 拆 2/2 的展示前提）：与 action
@@ -255,6 +267,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.evidence === undefined
       ? undefined
       : await translateContent(assignment.evidence.note, lang);
+  // 待批准 Variation 说明的原文译文（#809 拆 3/3）：原文收进「原文」
+  // 展开区时按阅读者语言附译文。有英文版本且阅读者语言是 en 时不翻
+  // ——提出时缓存的译文基本等于 noteEn，展开后英文会出现两遍。没有
+  // noteEn 时照旧翻译（同语言自然返回 undefined）。串行 await（#806）。
+  if (
+    pendingVariation !== null &&
+    !(pendingVariation.noteEn !== undefined && lang === "en")
+  ) {
+    pendingVariation.translatedNote = await translateContent(
+      { text: pendingVariation.note, lang: pendingVariation.noteLang },
+      lang,
+    );
+  }
   return {
     lang,
     title: job.title,
@@ -423,41 +448,45 @@ function evidenceRejected(error: unknown) {
 
 /**
  * Variation 表单的字段错误（#644）：金额码在表单层的三个价格码之外
- * 多一个 Core 的 cumulativeCapExceeded（#642）。不改 variation-form
+ * 多一个 Core 的 cumulativeCapExceeded（#642），说明码多一个拿不到
+ * 英文译文的 englishUnavailable（#932）。不改 variation-form
  * 的导出类型（并行票在改它），路由里局部放宽；字段保持可选，否则
  * actionData 联合形状被收窄、渲染处 `"variationNote" in fieldErrors`
- * 之后取值报类型错。金额码只认这一个 Core 码：其余 VariationRejectedCode
- * （#931 的 englishVersionUnavailable）没有对应的字典文案，页面的
- * 映射与文案在 #932。
+ * 之后取值报类型错。
  */
 type RouteVariationFieldErrors = Omit<
   VariationFieldErrors,
-  "variationAmount"
+  "variationAmount" | "variationNote"
 > & {
   variationAmount?:
     | VariationFieldErrors["variationAmount"]
     | "cumulativeCapExceeded";
+  variationNote?:
+    | VariationFieldErrors["variationNote"]
+    | "englishUnavailable";
 };
 
 /**
- * Core 拒绝 Variation 提出（累计上限，#642 的规则）：400 金额字段
- * 错误，形状与表单校验错误一致（组件按同一 key 渲染字典文案）。必须
- * 在 conflictOrRethrow 之前判断——超限时单子仍是 checkedIn 且无待批准，
- * allowsIntent 放行后会原样重抛成 500。其他 Core 拒绝码（#931）返回
- * undefined 交给 conflictOrRethrow：中间态预期 500，页面文案在 #932。
+ * Core 拒绝 Variation 提出（累计上限 #642、英文版本 #931）：400 对应
+ * 字段错误，形状与表单校验错误一致（组件按同一 key 渲染字典文案）。
+ * 必须在 conflictOrRethrow 之前判断——被拒时单子仍是 checkedIn 且无
+ * 待批准，allowsIntent 放行后会原样重抛成 500。
  */
 function variationRejected(error: unknown) {
-  if (
-    !isVariationRejectedError(error) ||
-    error.code !== "cumulativeCapExceeded"
-  ) {
+  if (!isVariationRejectedError(error)) {
     return undefined;
   }
-  // 显式标 RouteVariationFieldErrors：内联字面量会把 variationNote 收窄
-  // 掉（写法同上 evidenceRejected 的注释）。
-  const fieldErrors: RouteVariationFieldErrors = {
-    variationAmount: error.code,
-  };
+  // 显式标 RouteVariationFieldErrors：内联字面量会把可选键收窄掉
+  // （写法同上 evidenceRejected 的注释）。
+  const fieldErrors: RouteVariationFieldErrors = {};
+  if (error.code === "cumulativeCapExceeded") {
+    fieldErrors.variationAmount = error.code;
+  } else {
+    // englishVersionUnavailable：路由已在调 core 之前用
+    // resolveVariationNoteEn 挡掉拿不到译文的情况，这里是 core 的
+    // 兜底（译文到了 core 一侧被判空），同样 400 说明字段，不冒 500。
+    fieldErrors.variationNote = "englishUnavailable";
+  }
   return data({ fieldErrors }, { status: 400 });
 }
 
@@ -538,15 +567,32 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (!parsed.ok) {
       return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
     }
+    // 英文版本（#932，规则 #809 决定 A）：说明原文不是英文时先拿英文
+    // 译文，连同原文交给 core；拿不到译文就拒绝提交（不降级存原文），
+    // 400 说明字段错误，不调 core、不动状态。单独 await 在表单校验之后、
+    // core 之前，不与其他翻译并发（#806：译文缓存的事务占连接）。
+    const noteEn = await resolveVariationNoteEn(
+      parsed.note,
+      getServerContentTranslator(),
+    );
+    if (!noteEn.ok) {
+      // 错误响应只带固定错误码，不回显说明内容（用户内容不进响应）。
+      return data(
+        { fieldErrors: { variationNote: "englishUnavailable" as const } },
+        { status: 400 },
+      );
+    }
     try {
       await commands.proposeVariation(params.assignmentId, {
         amount: parsed.amount,
         note: parsed.note,
+        ...(noteEn.noteEn === undefined ? {} : { noteEn: noteEn.noteEn }),
       });
       return redirect(`/worker/assignments/${params.assignmentId}`);
     } catch (error) {
-      // 累计超限（#644）先收口成 400 金额字段错误（不动钱、不上传
-      // 照片，Core 在写库前拒绝），其余照旧按状态判 409 或重抛。
+      // 累计超限（#644）、core 兜底的英文版本缺失（#932）先收口成 400
+      // 字段错误（不动钱、不上传照片，Core 在写库前拒绝），其余照旧按
+      // 状态判 409 或重抛。
       return (
         variationRejected(error) ??
         conflictOrRethrow(
@@ -1210,11 +1256,16 @@ export default function WorkerAssignmentPage() {
               {pendingVariation.amount}
             </span>
           </p>
-          {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
+          {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.noteLabel")}
           </p>
-          <p className="whitespace-pre-line text-sm">{pendingVariation.note}</p>
+          <VariationNoteText
+            lang={lang}
+            original={pendingVariation.note}
+            noteEn={pendingVariation.noteEn}
+            translated={pendingVariation.translatedNote}
+          />
           <p className="mt-3 text-[13px] text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.hint")}
           </p>

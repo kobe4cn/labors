@@ -672,6 +672,24 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : jobFromRow(rows[0]);
   }
 
+  async getJobTitles(ids: readonly string[]): Promise<Map<string, string>> {
+    // 形状非法的 id 先滤掉（同 getJob，#325）再去重；过滤后为空直接返回
+    // 空 Map，不发 SQL（写法同 clearAssignmentLocations：inArray 空数组
+    // 生成不了合法的 IN 列表）。单条 SELECT，一次调用最多一条 SQL。
+    const plausible = [...new Set(ids.filter(isPlausibleId))];
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    // 只取 id 与 title 两列（#1052）：地址等 restricted 字段不读进内存，
+    // 也不按 requesterId 过滤（Organization 的 Job requesterId 是 orgId，
+    // ADR 0007）。
+    const rows = await this.db
+      .select({ id: schema.jobs.id, title: schema.jobs.title })
+      .from(schema.jobs)
+      .where(inArray(schema.jobs.id, plausible));
+    return new Map(rows.map((row) => [row.id, row.title]));
+  }
+
   async listJobs(): Promise<Job[]> {
     // seq 是插入序号（bigserial），对齐 fake 的「保存顺序即列表顺序」。
     const rows = await this.db.select().from(schema.jobs).orderBy(schema.jobs.seq);
@@ -811,19 +829,31 @@ export class PostgresRepository implements Repository {
       //（半开区间 [start, end)，首尾相接不算）就拒绝，抛错让整个事务
       // 回滚，Job 保持 open。advisory lock 之后才查：并发抢两张重叠单
       // 时第二个事务等锁，拿到时能看到第一个刚提交的 Assignment。
-      const overlapping = await tx
-        .select({ id: schema.assignments.id })
-        .from(schema.assignments)
-        .innerJoin(schema.jobs, eq(schema.jobs.id, schema.assignments.jobId))
-        .where(
-          and(
-            eq(schema.assignments.workerId, workerId),
-            inArray(schema.assignments.status, [...IN_PROGRESS_STATUSES]),
-            lt(schema.jobs.timeWindowStart, target[0].timeWindowEnd),
-            gt(schema.jobs.timeWindowEnd, target[0].timeWindowStart),
-          ),
-        )
-        .limit(1);
+      // 零长度窗口 [s,s) 是空集，与任何窗口都不重叠（对齐 windowsOverlap，
+      // #979）：已持有的 Job 零长度不计数；目标 Job 自身零长度时干脆
+      // 不查，但下面的名额计数照常执行（零长度单仍占并发名额）。
+      const overlapping: { id: string }[] =
+        target[0].timeWindowStart >= target[0].timeWindowEnd
+          ? []
+          : await tx
+              .select({ id: schema.assignments.id })
+              .from(schema.assignments)
+              .innerJoin(
+                schema.jobs,
+                eq(schema.jobs.id, schema.assignments.jobId),
+              )
+              .where(
+                and(
+                  eq(schema.assignments.workerId, workerId),
+                  inArray(schema.assignments.status, [
+                    ...IN_PROGRESS_STATUSES,
+                  ]),
+                  lt(schema.jobs.timeWindowStart, schema.jobs.timeWindowEnd),
+                  lt(schema.jobs.timeWindowStart, target[0].timeWindowEnd),
+                  gt(schema.jobs.timeWindowEnd, target[0].timeWindowStart),
+                ),
+              )
+              .limit(1);
       if (overlapping.length > 0) {
         throw new GrabRejectedError("timeWindowOverlap");
       }
@@ -1406,11 +1436,27 @@ export class PostgresRepository implements Repository {
           eq(schema.assignments.status, "accepted"),
         ),
       );
-    const { average, count } = await this.ratingSummaryFor(workerId);
+    // #977：Tier 统计只算 Requester 给 Worker 的分（raterSide =
+    // "requester"），不复用 ratingSummaryFor（那边不分 side）。avg 返回
+    // numeric 字符串、count 返回 bigint 字符串，都转 number（写法同
+    // ratingSummaryFor）。
+    const ratings = await this.db
+      .select({
+        average: sql<string | null>`avg(${schema.ratings.score})`,
+        count: sql<string>`count(*)`,
+      })
+      .from(schema.ratings)
+      .where(
+        and(
+          eq(schema.ratings.rateeId, workerId),
+          eq(schema.ratings.raterSide, "requester"),
+        ),
+      );
     return {
       completedJobs: Number(rows[0].completed),
-      averageRating: average,
-      ratingCount: count,
+      averageRating:
+        ratings[0].average === null ? null : Number(ratings[0].average),
+      ratingCount: Number(ratings[0].count),
     };
   }
 

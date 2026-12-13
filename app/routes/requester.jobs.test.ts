@@ -150,6 +150,142 @@ describe("/requester/jobs loader：角色门禁", () => {
   });
 });
 
+describe("/requester/jobs loader：Organization 名下的 Job（#985）", () => {
+  /** requester-1 登录态 + 一张个人 Job，返回个人 Job 的 id。 */
+  async function loginWithPersonalJob() {
+    const { requesterJobs, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const mine = await state.repo!.saveJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    return { requesterJobs, cookie, mine };
+  }
+
+  /** Organization 名下的一张 Job（Organization 单的 requesterId 是 orgId）。 */
+  async function saveOrgJob(orgId: string, publishedAt: Date) {
+    return state.repo!.saveJob({
+      requesterId: orgId,
+      title: "Site cleanup",
+      description: { text: "Clear the site", lang: "en" },
+      price: 45000,
+      timeWindow: {
+        start: new Date("2027-01-09T20:00:00Z"),
+        end: new Date("2027-01-09T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt,
+    });
+  }
+
+  it("Member（admin）：Organization 的 Job 也在列表里并带 organizationName；个人 Job 的 organizationName 是 null", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    const organization = await state.repo!.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-1",
+    );
+    // Organization 的单发布得更晚：合并后排在个人单前面（publishedAt 倒序）。
+    const orgJob = await saveOrgJob(
+      organization.id,
+      new Date("2027-01-02T00:00:00Z"),
+    );
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<{
+        id: string;
+        title: string;
+        organizationName: string | null;
+      }>;
+    };
+
+    expect(data.rows).toHaveLength(2);
+    expect(data.rows[0]).toMatchObject({
+      id: orgJob.id,
+      title: "Site cleanup",
+      organizationName: "Kiwi Builders Ltd",
+    });
+    expect(data.rows[1]).toMatchObject({
+      id: mine.id,
+      organizationName: null,
+    });
+  });
+
+  it("非 Member：列表里不出现该 Organization 的 Job", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    // admin 是 requester-2，requester-1 不是成员。
+    const organization = await state.repo!.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-2",
+    );
+    await saveOrgJob(organization.id, new Date("2027-01-02T00:00:00Z"));
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }> };
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.id).toBe(mine.id);
+  });
+
+  it("被移出 Organization 后：列表里不再出现该 Organization 的 Job", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const organization = await state.repo!.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-2",
+    );
+    await state.repo!.addOrganizationMember({
+      orgId: organization.id,
+      userId: "requester-1",
+      role: "member",
+    });
+    await saveOrgJob(organization.id, new Date("2027-01-02T00:00:00Z"));
+
+    // 移出前能看到；removeOrganizationMember 后同一个请求路径下不再出现
+    //（成员关系每次实时查库，ADR 0007）。
+    const before = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }> };
+    expect(before.rows).toHaveLength(2);
+
+    const removal = await state.repo!.removeOrganizationMember(
+      organization.id,
+      "requester-1",
+    );
+    expect(removal).toBe("removed");
+
+    const after = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }> };
+    expect(after.rows).toHaveLength(1);
+    expect(after.rows[0]!.id).toBe(mine.id);
+  });
+});
+
 describe("/requester loader：入口 302 到 /requester/jobs", () => {
   function getIndexLoaderArgs(
     headers: Record<string, string> = {},

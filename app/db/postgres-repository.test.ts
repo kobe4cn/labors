@@ -12,6 +12,7 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
@@ -259,6 +260,49 @@ describePg("PostgresRepository 契约", () => {
     repo: new PostgresRepository(pool),
     reset: () => truncateAll(pool),
   }));
+});
+
+// getJobTitles 的 SQL 形状（#1052）：契约只看结果，这里 spy 连接池证明
+// 「一次调用最多一条 SQL、空数组一条都不发」——通知页按它保证一页只
+// 查一次、不是 N+1。
+describePg("getJobTitles SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组不发 SQL；两张 Job 一次调用只发一条 SQL", async () => {
+    const first = await repo.saveJob(openJob("标题查询甲"));
+    const second = await repo.saveJob(openJob("标题查询乙"));
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect((await repo.getJobTitles([])).size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+      const titles = await repo.getJobTitles([
+        first.id,
+        second.id,
+        "missing-job",
+      ]);
+      expect(titles.get(first.id)).toBe("标题查询甲");
+      expect(titles.get(second.id)).toBe("标题查询乙");
+      expect(titles.size).toBe(2);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
 });
 
 // clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
@@ -911,6 +955,152 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
       "SELECT count(*)::text AS count FROM users WHERE phone = '+64211234567'",
     );
     expect(rows[0].count).toBe("1");
+  });
+
+  // #979：当天 09:00Z 起按小时取 Time Window（openJob 固定 [9,12)，
+  // 下面两条并发用例要别的组合）。
+  const windowFrom = (startHour: number, endHour: number) => {
+    const at = (hour: number) =>
+      new Date(
+        new Date("2026-01-05T09:00:00.000Z").getTime() + (hour - 9) * 3_600_000,
+      );
+    return { start: at(startHour), end: at(endHour) };
+  };
+
+  type ClaimOutcome =
+    | { ok: true; value: Assignment | undefined }
+    | { ok: false; error: unknown };
+
+  /**
+   * 真正并发的两次 claimJob（#979）：Promise.all 的并发在 PG 上常常不
+   * 交错（第二个事务新建连接时第一个已提交），这里用一条持 assignments
+   * ACCESS EXCLUSIVE 表锁的连接当屏障。claimJob 的第一条语句是
+   * advisory lock（不碰任何表，已核对），重叠查询才读 assignments：
+   * 先到的同 Worker 事务（T1）卡在表锁上（wait_event = 'relation'），
+   * 后到的（T2）卡在 T1 的 advisory lock 上（'advisory'）。轮询
+   * pg_stat_activity 确认两个都卡住后再 ROLLBACK 同时放行：T1 提交后
+   * T2 才拿得到锁、看得到 T1 刚提交的 Assignment，必然一成一败。
+   * 去掉 claimJob 里的 pg_advisory_xact_lock 时两个事务都只被表锁
+   * 挡住，放行后同时查到「无进行中 Assignment」，都成功，用例变红。
+   */
+  async function concurrentClaimsBehindBarrier(
+    claimA: () => Promise<Assignment | undefined>,
+    claimB: () => Promise<Assignment | undefined>,
+  ): Promise<ClaimOutcome[]> {
+    // 预热连接池（写法同 #247 的并发移除用例）：两个 claim、屏障连接
+    // 和轮询查询都要连接，冷启动建连接的耗时会把并发错开成串行。
+    await Promise.all(
+      Array.from({ length: 6 }, () => pool.query("select 1")),
+    );
+    const settle = (claim: Promise<Assignment | undefined>) =>
+      claim.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+    const barrier = await pool.connect();
+    let released = false;
+    try {
+      await barrier.query("BEGIN");
+      await barrier.query("LOCK TABLE assignments IN ACCESS EXCLUSIVE MODE");
+      // 屏障自己的 pid（pg_backend_pid 的既有写法）在轮询里排除掉。
+      const barrierPid = (
+        await barrier.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const outcomes = [settle(claimA()), settle(claimB())];
+      // 两个事务都卡在锁上才算「同时放行」：只数本库等锁的会话（排除
+      // 屏障自己的 pid），不看 wait_event——有 advisory lock 时是一个
+      // relation 加一个 advisory，去掉后是两个 relation，两种情况都要
+      // 放行，让后面的「一成一败」断言自己去分对错（回归时红在业务
+      // 断言上，不红在对实现细节的猜测上）。
+      await vi.waitFor(async () => {
+        const { rows } = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [barrierPid],
+        );
+        expect(rows[0].n).toBe(2);
+      }, { timeout: 5_000 });
+      await barrier.query("ROLLBACK");
+      released = true;
+      return await Promise.all(outcomes);
+    } finally {
+      if (!released) {
+        await barrier.query("ROLLBACK").catch(() => {});
+      }
+      barrier.release();
+    }
+  }
+
+  it("同一 Worker 并发抢两张重叠单（屏障确认两个事务都卡住后同时放行，#479/#979）：恰好一成一败，被拒的是 timeWindowOverlap 且 Job 仍 open", async () => {
+    const a = await repo.saveJob({
+      ...openJob("并发重叠 A"),
+      timeWindow: windowFrom(9, 12),
+    });
+    const b = await repo.saveJob({
+      ...openJob("并发重叠 B"),
+      timeWindow: windowFrom(10, 14),
+    });
+
+    const results = await concurrentClaimsBehindBarrier(
+      () => repo.claimJob(a.id, "worker-1", GRAB_AT),
+      () => repo.claimJob(b.id, "worker-1", GRAB_AT),
+    );
+
+    const succeeded = results.filter((r) => r.ok);
+    const rejected = results.filter((r) => !r.ok);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+    if (isGrabRejectedError(rejected[0].error)) {
+      expect(rejected[0].error.code).toBe("timeWindowOverlap");
+    }
+    // 哪张先落地不定，但成功的那张 grabbed、被拒的那张仍 open
+    const after = await Promise.all([repo.getJob(a.id), repo.getJob(b.id)]);
+    expect(after.filter((j) => j?.status === "grabbed")).toHaveLength(1);
+    expect(after.filter((j) => j?.status === "open")).toHaveLength(1);
+    expect(await repo.listAssignments()).toHaveLength(1);
+  });
+
+  it("只剩 1 个名额时同一 Worker 并发抢两张不重叠单（屏障确认两个事务都卡住后同时放行，#482/#979）：恰好一成一败，被拒的是 concurrencyLimit 且 Job 仍 open", async () => {
+    const limits = { maxConcurrent: 2 };
+    // 已有 1 张进行中（[9,10)），只剩 1 个名额；a、b（[10,11) 与
+    // [11,12)）互不重叠、也不与已有的重叠。
+    const held = await repo.saveJob({
+      ...openJob("已持有的进行中单"),
+      timeWindow: windowFrom(9, 10),
+    });
+    expect(
+      await repo.claimJob(held.id, "worker-1", GRAB_AT, limits),
+    ).toBeDefined();
+    const a = await repo.saveJob({
+      ...openJob("并发不重叠 A"),
+      timeWindow: windowFrom(10, 11),
+    });
+    const b = await repo.saveJob({
+      ...openJob("并发不重叠 B"),
+      timeWindow: windowFrom(11, 12),
+    });
+
+    const results = await concurrentClaimsBehindBarrier(
+      () => repo.claimJob(a.id, "worker-1", GRAB_AT, limits),
+      () => repo.claimJob(b.id, "worker-1", GRAB_AT, limits),
+    );
+
+    const succeeded = results.filter((r) => r.ok);
+    const rejected = results.filter((r) => !r.ok);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+    if (isGrabRejectedError(rejected[0].error)) {
+      expect(rejected[0].error.code).toBe("concurrencyLimit");
+    }
+    const after = await Promise.all([repo.getJob(a.id), repo.getJob(b.id)]);
+    expect(after.filter((j) => j?.status === "grabbed")).toHaveLength(1);
+    expect(after.filter((j) => j?.status === "open")).toHaveLength(1);
+    // 已持有的 1 张 + 成功的那张
+    expect(await repo.listAssignments()).toHaveLength(2);
   });
 });
 
@@ -3342,6 +3532,81 @@ describePg("PostgresNotifier（#538）", () => {
       expect(error.mock.calls).toEqual([
         ["notification row n-bad-params: badParams"],
       ]);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("listPageFor 一页混有多条坏行：items 少于 limit 但 nextCursor 仍指向本页原始窗口的最后一行（坏行），翻页拿得到后面的好行（#992）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    // seq 从旧到新：job-1、job-2（好）、n-bad-a、n-bad-b（坏）、job-3（好）。
+    // limit 3 的原始窗口（新的在前）= job-3、n-bad-b、n-bad-a，两条是坏行：
+    // 按解析后的条数判断会以为没有下一页，后面的好行就再也翻不到了。
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-2" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-bad-a', 'u1', 'jobGrabbed', '{}'::jsonb, now())`,
+    );
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-bad-b', 'u1', 'jobGrabbed', '{}'::jsonb, now())`,
+    );
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-3" });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const page1 = await notifier.listPageFor("u1", { limit: 3 });
+      expect(page1.items.map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-3" },
+      ]);
+      // 游标是第 3 条原始行（坏行 n-bad-a）的 id：不是 null（按解析后
+      // 条数判断的错法）、不是解析后的最后一条（job-3）、也不是第 4 条
+      // 原始行（job-2，before 严格小于会把 job-2 漏掉）。
+      expect(page1.nextCursor).toBe("n-bad-a");
+
+      const page2 = await notifier.listPageFor("u1", {
+        limit: 3,
+        before: page1.nextCursor ?? undefined,
+      });
+      expect(page2.items.map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-2" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+      expect(page2.nextCursor).toBeNull();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("listPageFor 一个窗口 21 条原始行全是坏行：第一页 items 为空但 nextCursor 仍指向本页原始窗口最后一行，翻页拿得到后面的好行（#992）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    // 先落 2 条好行（seq 更小），再批量插 21 条坏行（g 越大 seq 越大、
+    // 越新）：第一页 limit 20 的原始行窗口 n-bad-21 … n-bad-2 全是坏行，
+    // items 为空——但库里还有更早的好行，nextCursor 不能是 null。
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(`
+      INSERT INTO notifications (id, user_id, kind, params, created_at)
+      SELECT 'n-bad-' || g, 'u1', 'jobGrabbed', '{}'::jsonb, now()
+      FROM generate_series(1, 21) AS g
+    `);
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const page1 = await notifier.listPageFor("u1", { limit: 20 });
+      expect(page1.items).toEqual([]);
+      // 第 20 条原始行是 n-bad-2（新的在前，21 条坏行里第二旧的那条）；
+      // 错取第 21 条（n-bad-1）当游标会把那一行永久漏掉。
+      expect(page1.nextCursor).toBe("n-bad-2");
+
+      const page2 = await notifier.listPageFor("u1", {
+        limit: 20,
+        before: page1.nextCursor ?? undefined,
+      });
+      expect(page2.items.map((n) => n.event)).toEqual([
+        { kind: "chatMessage", assignmentId: "a-1" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+      expect(page2.nextCursor).toBeNull();
     } finally {
       error.mockRestore();
     }

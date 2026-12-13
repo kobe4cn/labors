@@ -195,6 +195,43 @@ export function repositoryContract(
       },
     );
 
+    // 通知页取标题（#1052）：一页通知只查一次 getJobTitles，不存在的
+    //（Job 已删除等脏数据）与形状非法的 id 按不存在处理，调用方拿不到
+    // 就回落显示编号，不能因此 500。
+    it("getJobTitles：结果只含存在的 Job 的 id→title；不存在的、形状非法的、重复的 id 不在结果里也不抛错", async () => {
+      const first = await repo.saveJob(newJob(11));
+      const second = await repo.saveJob(newJob(12));
+      const titles = await repo.getJobTitles([
+        first.id,
+        "missing-job",
+        "\u0000bad id",
+        first.id,
+        second.id,
+      ]);
+      expect(titles).toEqual(
+        new Map([
+          [first.id, "Job 11"],
+          [second.id, "Job 12"],
+        ]),
+      );
+    });
+
+    it("getJobTitles：空数组返回空 Map", async () => {
+      const titles = await repo.getJobTitles([]);
+      expect(titles.size).toBe(0);
+    });
+
+    // 同 getJob 的口径（#325）：通知 params 是库里的 jsonb，坏行可以带
+    // 任意串进来（e2e 翻页用例就直插过任意 jobId），形状非法的按
+    // 「不存在」处理，不能让通知页 500。
+    it.each(controlChars)(
+      "非法形状的 id（$label）：getJobTitles 返回空 Map，不抛错",
+      async ({ value }) => {
+        const titles = await repo.getJobTitles([value]);
+        expect(titles.size).toBe(0);
+      },
+    );
+
     it("saveJob 带 category 快照（含 Price Guide）原样读回；updateJob 覆盖后快照仍在", async () => {
       const snapshot: CategorySnapshot = {
         categoryId: "plumbing",
@@ -906,6 +943,34 @@ export function repositoryContract(
       expect((await repo.getJob(succeeded[0].job.id))?.status).toBe("grabbed");
       expect((await repo.getJob(rejected[0].job.id))?.status).toBe("open");
       expect(await repo.listAssignments()).toHaveLength(1);
+    });
+
+    // #979：零长度窗口 [s,s) 是空集，与任何窗口都不重叠（windowsOverlap
+    // 的语义）：两个方向各钉一条——目标是零长度单、已有的是零长度单。
+    // 发布路径会拒绝零长度窗口，但仓库层不设防（jobs 表无 CHECK），
+    // 契约要保证两个实现都按空集处理。
+    it("Worker 持有 [9,12) 时能抢零长度单 [10,10)（#979）：零长度目标不与任何窗口重叠", async () => {
+      const held = await repo.saveJob(newJobWithWindow(1, 9, 12));
+      await claimOrFail(repo, held.id, "worker-1");
+
+      const zero = await repo.saveJob(newJobWithWindow(3, 10, 10));
+      expect(
+        await repo.claimJob(zero.id, "worker-1", GRABBED_AT),
+      ).toBeDefined();
+      expect((await repo.getJob(zero.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toHaveLength(2);
+    });
+
+    it("Worker 持有零长度单 [10,10) 时能抢 [9,12)（#979）：已有的零长度 Assignment 不拦新单", async () => {
+      const zero = await repo.saveJob(newJobWithWindow(1, 10, 10));
+      await claimOrFail(repo, zero.id, "worker-1");
+
+      const wide = await repo.saveJob(newJobWithWindow(3, 9, 12));
+      expect(
+        await repo.claimJob(wide.id, "worker-1", GRABBED_AT),
+      ).toBeDefined();
+      expect((await repo.getJob(wide.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toHaveLength(2);
     });
 
     it("claimJob 传 limits：进行中 Assignment 数达到 maxConcurrent 时抛 GrabRejectedError(concurrencyLimit)，Job 仍 open、无新 Assignment；重叠检查优先；accepted 不计数（#482）", async () => {
@@ -3049,7 +3114,7 @@ export function repositoryContract(
       expect(await repo.listTierRules()).toEqual(before);
     });
 
-    it("workerTierStats 只数 accepted 的 Assignment；评分聚合与 ratingSummaryFor 同源", async () => {
+    it("workerTierStats 只数 accepted 的 Assignment", async () => {
       const first = await acceptedAssignment(repo, 1);
       const second = await acceptedAssignment(repo, 2);
       // 仍 grabbed 的不算完成单数
@@ -3083,6 +3148,81 @@ export function repositoryContract(
         completedJobs: 0,
         averageRating: null,
         ratingCount: 0,
+      });
+    });
+
+    // #977：Tier 统计只算 Requester 给 Worker 的分。同一用户（这里
+    // worker-1）作为 Requester 发单、被 Worker 评到的 raterSide =
+    // "worker" 评分不进 workerTierStats；ratingSummaryFor 行为不变、
+    // 照计这一条（两个聚合口径不同）。
+    it("workerTierStats 不计 raterSide = worker 的评分；ratingSummaryFor 仍照计", async () => {
+      const first = await acceptedAssignment(repo, 1);
+      const second = await acceptedAssignment(repo, 2);
+      for (const [assignment, score] of [
+        [first, 4],
+        [second, 5],
+      ] as const) {
+        await repo.saveRating({
+          assignmentId: assignment.id,
+          raterSide: "requester",
+          raterId: "requester-1",
+          rateeId: "worker-1",
+          score,
+          createdAt: PUBLISHED_AT,
+        });
+      }
+      // worker-1 作为 Requester 发单、worker-2 完成到 accepted（辅助
+      // 函数 acceptedAssignment 写死了 worker-1 抢单，这里手写推进）
+      const job = await repo.saveJob({ ...newJob(4), requesterId: "worker-1" });
+      const claimed = await claimOrFail(repo, job.id, "worker-2");
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          accepted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(accepted);
+      await repo.saveRating({
+        assignmentId: accepted.id,
+        raterSide: "worker",
+        raterId: "worker-2",
+        rateeId: "worker-1",
+        score: 1,
+        createdAt: PUBLISHED_AT,
+      });
+      // 与加这条评分之前相同（上一用例的 4.5 / 2），completedJobs 也不变
+      expect(await repo.workerTierStats("worker-1")).toEqual({
+        completedJobs: 2,
+        averageRating: 4.5,
+        ratingCount: 2,
+      });
+      // ratingSummaryFor 行为不变：不分 side，多计这一条（4、5、1 平均）
+      expect(await repo.ratingSummaryFor("worker-1")).toEqual({
+        average: (4 + 5 + 1) / 3,
+        count: 3,
+      });
+      // 边界：只收到过 raterSide = worker 评分的被评方（requester-1）——
+      // workerTierStats 是零统计，ratingSummaryFor 照常计入。
+      await repo.saveRating({
+        assignmentId: first.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 3,
+        createdAt: PUBLISHED_AT,
+      });
+      expect(await repo.workerTierStats("requester-1")).toEqual({
+        completedJobs: 0,
+        averageRating: null,
+        ratingCount: 0,
+      });
+      expect(await repo.ratingSummaryFor("requester-1")).toEqual({
+        average: 3,
+        count: 1,
       });
     });
 

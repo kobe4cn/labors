@@ -73,6 +73,13 @@ interface DemoJob {
   /** Time Window 开始距发布时刻，以及持续时长。 */
   startAfterPublish: number;
   duration: number;
+  /**
+   * Payout 之后才走 Acceptance 的演示单（#911）：seedDemo 先跑完没有
+   * 标记的单、触发一次 Payout，再跑这些单——worker-1 的收入页于是同时
+   * 有锁定中、待打款和 Payout 记录。证据与 Acceptance 的时刻也放在
+   * Payout 之后（runDemoJob），页面上不会出现 Acceptance 早于 Payout。
+   */
+  afterPayout?: true;
 }
 
 const en = (text: string): LocalizedText => ({ text, lang: "en" });
@@ -226,6 +233,31 @@ export const DEMO_JOBS: DemoJob[] = [
     duration: 2 * HOUR,
   },
   {
+    // #911：Acceptance 放在 Payout 之后的演示单——sofa 先被打款成
+    // 「已打款累计」，这单再给 worker-1 留下一笔「待打款」。moving 不需要
+    // Credential；Time Window 放在过去且不与 worker-1 的 plumbing（约
+    // now−2d）、gardening（约 now+1d）重叠，sofa Acceptance 之后才 Grab，
+    // 不超 newcomer 的并发上限。
+    title: "Move packed boxes to a storage unit",
+    description: en(
+      "About 20 sealed boxes, ground floor to ground floor. Trolley needed.",
+    ),
+    price: 14000,
+    categoryId: "moving",
+    stage: "accepted",
+    worker: WORKER_1,
+    afterPayout: true,
+    address: {
+      street: "8 Mentor Avenue",
+      suburb: "New Lynn",
+      city: "Auckland",
+      postcode: "0600",
+    },
+    publishedOffset: -6 * DAY,
+    startAfterPublish: 2 * DAY,
+    duration: 3 * HOUR,
+  },
+  {
     title: "Steam-clean lounge carpet",
     description: en(
       "Lounge carpet about 25 m². Wine stain near the fireplace.",
@@ -276,7 +308,8 @@ export async function seedDemo(
   if (isProduction()) {
     throw new Error("生产环境禁止运行演示数据脚本：会写入虚构的 Job 和账本");
   }
-  for (const id of [REQUESTER, WORKER_1, WORKER_2]) {
+  // operator-1：runPayout 的执行人（payouts.operator_id 无外键，缺了不会报错）
+  for (const id of [REQUESTER, WORKER_1, WORKER_2, "operator-1"]) {
     if ((await repo.getUser(id)) === undefined) {
       throw new Error(`缺少种子账号 ${id}：请先运行 npm run db:seed`);
     }
@@ -320,7 +353,19 @@ export async function seedDemo(
     sms: new FakeSmsSender(),
   }));
 
+  // #911：分三段——先跑完没有标记的单（sofa 走到 Acceptance，PAYABLE 有
+  // 余额；worker-1 的进行中数量也降回 2，新单才抢得进来），触发一次
+  // Payout 留下「已打款累计」，再跑 afterPayout 的单把新的 Secured
+  // Amount 转成「待打款」。Payout.at（now−15min）早于这些单的证据与
+  // Acceptance（now−10min / now−5min）。
   for (const demo of DEMO_JOBS) {
+    if (demo.afterPayout) continue;
+    await runDemoJob(marketplace, clock, now, demo);
+  }
+  clock.set(new Date(now.getTime() - 15 * 60 * 1000));
+  await marketplace.runPayout("operator-1");
+  for (const demo of DEMO_JOBS) {
+    if (!demo.afterPayout) continue;
     await runDemoJob(marketplace, clock, now, demo);
   }
   return { created: DEMO_JOBS.length, skipped: false };
@@ -380,14 +425,20 @@ async function runDemoJob(
   const evidenceAt = (minutesAgo: number) =>
     clock.set(new Date(now.getTime() - minutesAgo * 60 * 1000));
 
-  evidenceAt(demo.stage === "accepted" ? 40 : 30);
+  // afterPayout 的单：证据与 Acceptance 都放在 Payout（now−15min）之后，
+  // 否则收入页上 Acceptance 早于 Payout 记录，前后矛盾。
+  if (demo.stage === "accepted") {
+    evidenceAt(demo.afterPayout ? 10 : 40);
+  } else {
+    evidenceAt(30);
+  }
   await marketplace.submitCompletionEvidence(worker, assignment.id, {
     photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
     note: en("All done, photos attached."),
   });
 
   if (demo.stage === "accepted") {
-    evidenceAt(20);
+    evidenceAt(demo.afterPayout ? 5 : 20);
     await marketplace.accept(REQUESTER, assignment.id);
     return;
   }

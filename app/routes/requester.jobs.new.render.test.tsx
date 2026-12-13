@@ -569,7 +569,15 @@ describe("/requester/jobs/new 渲染：预计公开时间与自动验收告知�
 
 // #382 验收标准 2：地址字段渲染成表单输入，400 的 values 回显到对应
 // 字段、错误提示落在字段下（错误码 → 文案的映射走组件的 errorText）。
+// #1069 部分 1（#969 拆 1/5，原 #1069）：补四个地址框的回显断言（400
+// 回填、「返回修改价格」）与补全开启时街道框的 autoComplete="off"。
 describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
+  /** 截取某个 name 的第一个 input 标签，断言 value / maxLength 等属性；
+   * 属性输出顺序由 React 决定，不写死顺序（写法同送货字段 describe）。 */
+  function inputTag(html: string, name: string): string {
+    return html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? "";
+  }
+
   it("渲染四个地址输入框（name 与 maxLength）", () => {
     const html = renderNewJob(true);
 
@@ -578,16 +586,14 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).toContain('name="addressCity"');
     expect(html).toContain('name="addressPostcode"');
     // maxLength 只是体验提示（street / suburb / city 与 core 共用同一
-    // 上限；postcode 输入收 4 位）；属性输出顺序由 React 决定，不写死顺序。
-    const inputTag = (name: string): string =>
-      html.match(new RegExp(`<input[^>]*name="${name}"[^>]*>`))?.[0] ?? "";
-    expect(inputTag("addressStreet")).toContain('maxLength="200"');
-    expect(inputTag("addressSuburb")).toContain('maxLength="200"');
-    expect(inputTag("addressCity")).toContain('maxLength="200"');
-    expect(inputTag("addressPostcode")).toContain('maxLength="4"');
+    // 上限；postcode 输入收 4 位）。
+    expect(inputTag(html, "addressStreet")).toContain('maxLength="200"');
+    expect(inputTag(html, "addressSuburb")).toContain('maxLength="200"');
+    expect(inputTag(html, "addressCity")).toContain('maxLength="200"');
+    expect(inputTag(html, "addressPostcode")).toContain('maxLength="4"');
   });
 
-  it("400 回填：地址值回显到对应字段，invalidPostcode 错误落在 postcode 字段下", () => {
+  it("400 回填：四个地址值都回显到对应字段，invalidPostcode 错误落在 postcode 字段下", () => {
     const html = renderNewJob(true, "en", {
       errors: { addressPostcode: "invalidPostcode" },
       values: {
@@ -598,10 +604,39 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
       },
     });
 
-    // values 原样回显（trim 在服务端发布时才做）。
-    expect(html).toContain('value="  1 Main St  "');
-    expect(html).toContain('value="12a4"');
+    // values 原样回显（trim 在服务端发布时才做）：四个地址框都回显
+    // （#1069 部分 1，拆票前只断言了街道和邮编）。
+    expect(inputTag(html, "addressStreet")).toContain('value="  1 Main St  "');
+    expect(inputTag(html, "addressSuburb")).toContain('value="Ōtāhuhu"');
+    expect(inputTag(html, "addressCity")).toContain('value="Auckland"');
+    expect(inputTag(html, "addressPostcode")).toContain('value="12a4"');
     expect(html).toContain("Enter a valid 4-digit postcode");
+  });
+
+  // 「返回修改价格」（Change price）后 action 返回 200 {edit: values}
+  // （#395）：表单视图渲染回来，values 与 400 回填同一条路进四个地址框
+  // 的初值（#1069 部分 1 之前这条路径没有渲染用例）。
+  it("「返回修改价格」（edit）：四个地址框回显 edit 值", () => {
+    const html = renderNewJob(true, "en", {
+      edit: {
+        title: "Garden tidy-up",
+        description: "Mow the lawn.",
+        price: "30",
+        date: "2027-01-15",
+        start: "09:00",
+        end: "11:00",
+        categoryId: "plumbing",
+        addressStreet: "2 Queen St",
+        addressSuburb: "Otahuhu",
+        addressCity: "Auckland",
+        addressPostcode: "1062",
+      },
+    });
+
+    expect(inputTag(html, "addressStreet")).toContain('value="2 Queen St"');
+    expect(inputTag(html, "addressSuburb")).toContain('value="Otahuhu"');
+    expect(inputTag(html, "addressCity")).toContain('value="Auckland"');
+    expect(inputTag(html, "addressPostcode")).toContain('value="1062"');
   });
 
   it("zh-CN：postcode 格式错误显示中文文案", () => {
@@ -635,6 +670,21 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).toContain('name="addressPostcode"');
   });
 
+  // #1069 部分 1：补全开启时街道框关掉浏览器原生自动填充（两层候选叠在
+  // 一起会互相挡，属性名按 SSR 输出的大小写断言）；关闭时不渲染该属性
+  // （undefined 的属性不输出）。
+  it("补全开启：街道框带 autoComplete=\"off\"；关闭：不带", () => {
+    const enabled = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: true,
+    });
+    expect(inputTag(enabled, "addressStreet")).toContain('autoComplete="off"');
+
+    const disabled = renderNewJob(true);
+    expect(inputTag(disabled, "addressStreet")).not.toContain(
+      'autoComplete="off"',
+    );
+  });
+
   it("zh-CN：隐私说明与下拉 aria-label 是中文（#830）", () => {
     const html = renderNewJob(true, "zh-CN", undefined, {
       addressAutocomplete: true,
@@ -642,6 +692,52 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
 
     expect(html).toContain("发送给 AddressFinder");
     expect(html).toContain('aria-label="候选地址"');
+  });
+
+  // #1071 部分 3（原 #1073，#969 拆 5/5）：补全开启时街道框是 combobox
+  // 语义（role / aria-expanded / aria-controls 指向候选列表），列表是
+  // listbox；unmatched 提示用常驻的 role="status" 容器（条件挂载的 live
+  // region 读屏常常不播报）。SSR 是 idle 态：无候选、无高亮，
+  // aria-expanded="false"、无 aria-activedescendant。
+  it("补全开启：街道框是 combobox，aria-controls 指向 role=listbox 的候选列表", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: true,
+    });
+
+    const street = inputTag(html, "addressStreet");
+    expect(street).toContain('role="combobox"');
+    expect(street).toContain('aria-expanded="false"');
+    expect(street).toContain('aria-autocomplete="list"');
+    // 无高亮项：不输出 aria-activedescendant（undefined 的属性不输出）。
+    expect(street).not.toContain("aria-activedescendant");
+
+    const listbox = html.match(/<ul[^>]*role="listbox"[^>]*>/)?.[0] ?? "";
+    expect(listbox).not.toBe("");
+    expect(listbox).toContain('aria-label="Address suggestions"');
+    const controls = street.match(/aria-controls="([^"]*)"/)?.[1];
+    const listId = listbox.match(/id="([^"]*)"/)?.[1];
+    expect(controls).toBeDefined();
+    expect(controls).toBe(listId);
+  });
+
+  it("补全开启：unmatched 提示是常驻的 role=status 容器（idle 态为空）", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: true,
+    });
+
+    expect(html).toContain('role="status"');
+    // idle 态没有 unmatched 结果：容器在、内容为空（不出现提示文案）。
+    // 文案含撇号，SSR 会转义成 &#x27;，只比对不含撇号的片段。
+    expect(html).not.toContain("recognise the suburb automatically");
+  });
+
+  it("补全关闭：街道框没有 combobox 语义，也没有 role=status 容器", () => {
+    const html = renderNewJob(true);
+
+    expect(inputTag(html, "addressStreet")).not.toContain('role="combobox"');
+    expect(html).not.toContain('role="combobox"');
+    expect(html).not.toContain('role="status"');
+    expect(html).not.toContain('role="listbox"');
   });
 });
 

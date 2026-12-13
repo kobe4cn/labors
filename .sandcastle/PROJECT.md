@@ -46,6 +46,13 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - 生产里走不到的路径（例如支付网关未接入时发布直接 503），在 PR 的 Browser check 里写明「生产走不到、截图来自开发服务」，并在对应 issue 记一条接入后补 `smoke:prod` 的后续项（如 #169）。
 - 正式代码（`app/`、`scripts/` 的非测试源码）不能引用 `core/fakes`：替身只给测试用，由 `app/no-fakes-in-production.test.ts` 守住，允许名单和理由写在该测试里。
 - 找相似用例：`Glob` 搜 `app/**/*.test.*`；没有时按上面的约定新建。
+- 断言要能失败（验收时反复补过）：
+  - 否定断言（`not.toContainText`、`not.toContain` 这类「不包含」）之前，先断言目标存在且唯一（如 `toHaveCount(1)`），否则定位不到时断言会空过（#1101）。
+  - 界面文案、表头、徽章按元素断言（如 `<th>`、`getByRole`），不要在整段 HTML 里 `toContain` 搜字，别处碰巧出现同样的词时漏渲染也不会变红（#1101）。
+  - 票面每条验收标准都要有对应的断言；验收标准里写了「不发通知」「账本不变」「没有 Assignment」「顺序」「时间先后」这类条件的，逐条断言，不要只断言主结果（#1090、#1099）。
+  - 断言日志或错误信息时，比对完整的固定文案和调用次数，不要只断言「被调用过」（#1096）。
+- 查库次数：loader、action 和列表接口的查库次数不能随全表数据量（全平台 Job、用户、Organization 的数量）增长；需要按用户查关联数据时，在 Repository 加一个一次查出的方法（InMemory 与 PG 同时实现、进契约测试），不要对全表候选逐个查（#1101）。准备阶段写实现指引时同样按这条自查。
+- 出 PR 前：自审或审查提出的问题里，凡是属于「测试强度」（断言可能空过、漏了验收标准对应的断言、断言过弱）、「和本文件规范不符」或「和 GLOSSARY / 译名表不一致」的，即使标为非阻断也在本票里改掉再出 PR，不要只写进 PR 说明。确实不在本票范围的，在 PR 说明里写明理由。
 
 ## 编码规范
 
@@ -66,7 +73,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 这一小节的规则票面上不一定写，但每张票都要遵守；审核时把违反这一节的问题当阻断，不当「以后再说」。
 
 - **部署方式**：生产环境跑 `react-router-serve`（只监听 HTTP），HTTPS 在前面的反向代理终止。因此服务端看到的 `request.url` 永远是 `http://...`，不能拿它当本站来源；也不要读 `X-Forwarded-*` 头或开 trust proxy（可被伪造）。本站的规范来源用环境变量 `APP_ORIGIN`（形如 `https://host`，不带路径）：生产环境必须设置且格式合法，否则抛错；开发和测试里没设时回退到 `new URL(request.url).origin`。公网 host 同时要加进 `react-router.config.ts` 的 `allowedActionOrigins`，否则框架自己的 CSRF 检查会先返回 400。
-- **改状态的 POST 要校验同源**：登录、登出以及之后所有会写数据、发短信、动钱的 action，开头用共用的同源检查（比 Origin，没有 Origin 时比 Referer，与 `APP_ORIGIN` 对照），跨站返回 403，且不能产生副作用（不发短信、不写或清 cookie、不写库）。不要以为 SameSite=Lax 能挡住跨站 POST 的副作用。
+- **改状态的 POST 要校验同源**：登录、登出以及之后所有会写数据、发短信、动钱的 action，开头用共用的同源检查 `rejectCrossSitePost`（与 `APP_ORIGIN` 对照：有 Origin 就比 Origin，`null` 或解析不了直接 403、不回退看 Referer；没有 Origin 时比 Referer；两个头都没有时只认 `Sec-Fetch-Site: same-origin`，否则 403，即拿不到同源证据就拒绝，#1067），跨站返回 403，且不能产生副作用（不发短信、不写或清 cookie、不写库）。不要以为 SameSite=Lax 能挡住跨站 POST 的副作用。
 - **判断生产环境只用 `isProduction()`**（`import.meta.env.PROD` 或 `NODE_ENV=production`，调用时再读，不在模块加载时读）。不要各处自己写 `process.env.NODE_ENV === ...`。
 - **生产环境缺配置就失败**：密钥（如 `SESSION_SECRET`）、`APP_ORIGIN`、外部服务凭据在生产环境缺失或等于开发回退值时直接抛错，不能静默回退。开发用的替身（打印短信的 ConsoleSmsSender、fake 存储等）在生产环境调用时要抛错，不能把验证码、个人信息打进日志。
 - **安全检查自己负责，不靠框架兜底**：我们自己的校验放行、只是被框架或运行时碰巧挡下（例如 React Router 的 redirect 拒绝外站、Headers.set 拒绝非法字符），算没挡住，按阻断处理。
@@ -82,7 +89,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **权限判断在 Core 门面和命令层自己做**：命令层或 Core 门面的每个写操作，自己核对调用者是不是这张单的当事人（本单 Requester / 本单 Worker / Organization 授权的 Member / 有对应权限的 Operator）和对象状态，不依赖路由层已经检查过。别人的单返回 404（不暴露是否存在）或 403，要有越权用例：换一个同角色的其他用户调用同一命令被拒，且没有副作用。来源：#787 的验收（Dispute 门面没有自检本单 Worker 与状态）。
 - **新测试要能抓住改坏**：每条新增或修改的测试，作者要能说出它锁住的是哪一种改坏；涉及钱、权限、状态机的测试，审核时至少挑一处实现故意改坏（删掉校验、翻转条件、去掉 409 分支），确认测试会变红，并在审核结论里写明改了哪里、哪条测试变红。只断言正例、改坏后仍然全绿的测试不算覆盖，按阻断处理。e2e 断言要排除假通过：断言等页面真正完成跳转或水合之后再查，金额等文本断言只匹配可见元素，计数类断言用 `expect.poll` 而不是一次性读取。来源：最近约 190 个流水线 PR 里，约 65 个在验收时只补了测试，主要是这一类问题。
 
-这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；缺 `AWS_SMS_*` 时 Web 启动即退出），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
+这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx，不带任何来源头返回 403，均无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；缺 `AWS_SMS_*` 时 Web 启动即退出），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
 
 ## 领域与文档
 
@@ -107,7 +114,13 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 - prep 判断票是否涉及登录、会话、权限门禁、跨站防护（CSRF、XSS、响应头加固）、凭证、支付、打款、账本或费用计算；涉及就给票打 `sandcastle:human-merge` 标签（`gh issue edit <n> --add-label sandcastle:human-merge`），拆票时每张子票分别判断。这类改动常写在普通页面路由里，`protectedPaths` 拦不住；带这个标签的票全部通过后也只留 PR，等人合并。
 
-- Web 服务必须支持多实例（人已决定，2026-12-11）：同一份代码会以多个实例跑在负载均衡后面，将来 Requester、Worker、Operator 也可能分开部署。所以 Web 进程里不能保存跨请求的业务状态（进程内 Map / 数组 / 计数器、限流、锁、订阅列表）、不能把文件写到本地磁盘给后续请求读（照片走 S3）、不能启动定时器或后台任务。需要互斥用数据库锁（`exclusive` / advisory lock），需要定时执行的规则放进独立调度进程（`npm run scheduler`，#560）。审查时发现违反这条的写法按阻断处理。
+- Web 服务必须支持多实例（人已决定，2026-12-11）：同一份代码会以多个实例跑在负载均衡后面，将来 Requester、Worker、Operator 也可能分开部署。所以 Web 进程里不能保存跨请求的业务状态（进程内 Map / 数组 / 计数器、限流、锁、订阅列表；推送连接的例外见下）、不能把文件写到本地磁盘给后续请求读（照片走 S3）、不能启动定时器或后台任务。需要互斥用数据库锁（`exclusive` / advisory lock），需要定时执行的规则放进独立调度进程（`npm run scheduler`，#560）。审查时发现违反这条的写法按阻断处理。
+  - 唯一例外是推送连接（人已决定，2026-12-13）：只适用于「只发变化信号」的 SSE 接口（目前只有 Worker 抢单列表，#1108）；要推带业务数据的事件，或者别的推送形式，要先请人决定。允许的范围逐条列出，超出的按阻断处理：
+    - 登记：Web 进程可以在内存里登记本实例当前开着的 SSE 连接，登记里只放连接句柄和身份（userId）。不缓存 Category、Service Area、开放阶段等可见性条件，不在服务端按 Job 过滤。事件只是变化信号，不带 Job id、价格、地址等业务数据，谁能看到什么仍由 loader 判断。
+    - 清理：连接的 `close`、`error` 和请求 `abort` 都要删除登记，同时清掉这条连接的心跳定时器和事件监听。登记不是事实来源，丢了不影响正确性，页面重连后重新加载数据就能补齐。
+    - LISTEN：每个 Web 实例最多保持一条 PostgreSQL `LISTEN` 连接，用独立的 `pg.Client`，不从业务连接池里借。跨实例的事件只能经 `NOTIFY` 传递，不能假设发事件和收事件的是同一个实例。`NOTIFY` 要在业务事务里发（PG 提交后才投递），或者在提交之后发，不能在提交前发。LISTEN 连接断开后要重连；重连成功后，给本实例所有 SSE 连接发一次变化信号，补上断开期间漏掉的事件。
+    - 定时器：只允许两种。一是每条 SSE 连接自己的心跳定时器，连接关闭时必须 clear；二是 LISTEN 连接的重连退避定时器。服务端不许有别的定时器，包括服务端防抖和定期扫描登记；防抖在浏览器端做。
+    - 退出：实例退出时主动关闭所有 SSE 连接和 LISTEN 连接，浏览器靠自动重连和重新加载补齐。
 
 ## 合并冲突
 

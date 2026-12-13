@@ -1,8 +1,9 @@
 // Requester 外壳渲染测试（#797 验收标准 1、#799 验收标准 1、#837 顶栏通知
-// 铃铛）：没有页面的导航入口先隐藏——PC 顶栏不再出现收藏的工人 / 账单，
-// 手机底栏不再出现收藏 / 我的；有页面的入口（我的工单、发布）都是链接、
-// 没有禁用项；当前项（aria-current="page"）随页面切换：发布页高亮发布项
-//（#799），其余 Requester 页面高亮「我的工单」。#837 起顶栏有通知铃铛：
+// 铃铛、#1051 通知页不高亮）：没有页面的导航入口先隐藏——PC 顶栏不再出现
+// 收藏的工人 / 账单，手机底栏不再出现收藏 / 我的；有页面的入口（我的工单、
+// 发布）都是链接、没有禁用项；当前项（aria-current="page"）随页面切换：
+// 发布页高亮发布项（#799），其余 Requester 页面高亮「我的工单」；通知页
+// 两套导航一项都不高亮（#1051）。#837 起顶栏有通知铃铛：
 // 有未读时角标带数、aria-label 带数，没有未读时两者都不带。写法照
 // app/routes/worker.render.test.tsx（createRoutesStub + hydrationData），
 // 布局挂进 stub、子路由留空壳。
@@ -34,6 +35,12 @@ function renderLayout(
         {
           id: "routes/requester.jobs.$jobId",
           path: "jobs/:jobId",
+          Component: () => null,
+        },
+        // #1051：通知页也在布局下，stub 里要能匹配到 /requester/notifications。
+        {
+          id: "routes/requester.notifications",
+          path: "notifications",
           Component: () => null,
         },
       ],
@@ -110,6 +117,15 @@ describe("/requester 外壳渲染：导航高亮按当前页面切换（#799）"
 
     expect(html.match(/aria-current="page"/g)).toHaveLength(2);
     expect(html.match(currentLink("/requester/jobs"))).toHaveLength(2);
+    expect(html).not.toMatch(currentLink("/requester/jobs/new"));
+  });
+
+  it("/requester/notifications：PC 顶栏与手机底栏一项都不带 aria-current（#1051）", () => {
+    const html = renderLayout("en", "/requester/notifications");
+
+    // 通知页不在两套导航的任何一项里，一项都不高亮。
+    expect(html).not.toContain('aria-current="page"');
+    expect(html).not.toMatch(currentLink("/requester/jobs"));
     expect(html).not.toMatch(currentLink("/requester/jobs/new"));
   });
 });
