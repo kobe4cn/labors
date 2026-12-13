@@ -4607,6 +4607,9 @@ function gatedPayments() {
     refund(input) {
       return inner.refund(input);
     },
+    findSucceededPaymentIntentByJob(jobId) {
+      return inner.findSucceededPaymentIntentByJob(jobId);
+    },
   };
   return {
     payments,
@@ -9322,6 +9325,8 @@ describe("advanceToNow / runPayout", () => {
         // 其余方法照旧走 underlying（本用例只关心 payout 中途失败）
         createPaymentIntent: (input) => underlying.createPaymentIntent(input),
         getPaymentIntent: (id) => underlying.getPaymentIntent(id),
+        findSucceededPaymentIntentByJob: (jobId) =>
+          underlying.findSucceededPaymentIntentByJob(jobId),
         refund: (input) => underlying.refund(input),
         payout: (workerId, amount) => {
           payoutCalls += 1;
