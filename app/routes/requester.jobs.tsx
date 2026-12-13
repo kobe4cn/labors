@@ -74,25 +74,33 @@ export async function loader({ request }: Route.LoaderArgs) {
     )
   ).filter((org): org is Organization => org !== undefined);
   // 个人行与各 Organization 的行合并后按 publishedAt 倒序（比较写法同
-  // app/requester/job-rows.ts：同秒按 id 稳定排序）。
-  const publishedAtById = new Map(
-    jobs.map((job) => [job.id, job.publishedAt] as const),
-  );
+  // app/requester/job-rows.ts：同秒按 id 稳定排序）。合并前从 jobs 取出
+  // publishedAt 带在每一项上，取不到的项过滤掉。
+  const jobsById = new Map(jobs.map((job) => [job.id, job] as const));
+  const withPublishedAt = (
+    rows: ReturnType<typeof requesterJobRows>,
+    organizationName: string | null,
+  ) =>
+    rows.flatMap((row) => {
+      const job = jobsById.get(row.id);
+      return job === undefined
+        ? []
+        : [{ row, organizationName, publishedAt: job.publishedAt }];
+    });
   const merged = [
-    ...requesterJobRows(user.id, jobs, assignments, ledger).map((row) => ({
-      row,
-      organizationName: null as string | null,
-    })),
+    ...withPublishedAt(
+      requesterJobRows(user.id, jobs, assignments, ledger),
+      null,
+    ),
     ...memberOrganizations.flatMap((org) =>
-      requesterJobRows(org.id, jobs, assignments, ledger).map((row) => ({
-        row,
-        organizationName: org.name,
-      })),
+      withPublishedAt(
+        requesterJobRows(org.id, jobs, assignments, ledger),
+        org.name,
+      ),
     ),
   ].sort(
     (a, b) =>
-      publishedAtById.get(b.row.id)!.getTime() -
-        publishedAtById.get(a.row.id)!.getTime() ||
+      b.publishedAt.getTime() - a.publishedAt.getTime() ||
       a.row.id.localeCompare(b.row.id),
   );
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
