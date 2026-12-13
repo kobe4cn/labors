@@ -6,6 +6,7 @@ import type { Lang } from "../i18n";
 import type {
   Notification,
   NotificationEvent,
+  NotificationPage,
   Notifier,
   SmsSender,
   User,
@@ -64,6 +65,13 @@ export class SmsNotifier implements Notifier {
     page: { limit: number; before?: string },
   ): Promise<Notification[]> {
     return this.deps.inner.listFor(userId, page);
+  }
+
+  async listPageFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<NotificationPage> {
+    return this.deps.inner.listPageFor(userId, page);
   }
 
   async findFor(

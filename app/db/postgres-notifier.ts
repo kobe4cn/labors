@@ -2,7 +2,12 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
-import type { Notification, NotificationEvent, Notifier } from "../core/ports";
+import type {
+  Notification,
+  NotificationEvent,
+  NotificationPage,
+  Notifier,
+} from "../core/ports";
 import { assertNotificationPageLimit } from "../core/ports";
 import * as schema from "./schema";
 
@@ -11,7 +16,8 @@ import * as schema from "./schema";
  * 事件拆成 kind 和 params 两列存，读回时按 kind 挑回字段拼成事件；
  * 坏行（字段不对或 kind 认不出）不编造半截事件，跳过这一行并记一条
  * 日志，不拖垮整个列表（#653）。行为对齐 FakeNotifier：listFor 按
- * seq 倒序（新的在前），支持 limit 与 before 游标分页（#653）。不在
+ * seq 倒序（新的在前），支持 limit 与 before 游标分页（#653）；翻页版
+ * listPageFor 的 nextCursor 按原始行窗口算，坏行不吞掉游标（#992）。不在
  * 进程里缓存通知——多实例部署（安全与部署约定），每次读写都走
  * 数据库。
  */
@@ -132,14 +138,52 @@ export class PostgresNotifier implements Notifier {
     page: { limit: number; before?: string },
   ): Promise<Notification[]> {
     assertNotificationPageLimit(page.limit);
+    return notificationsFromRows(
+      await this.rawRows(userId, page.before, page.limit),
+    );
+  }
+
+  async listPageFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<NotificationPage> {
+    // 入口只校验调用方传进来的 limit；limit+1 只是内部判断「还有没有
+    // 更早」的探测行数，不走校验（limit=100 时 101 不该抛 RangeError）。
+    assertNotificationPageLimit(page.limit);
+    // 查 limit+1 条原始行（坏行也算）：原始行数大于 limit 时 nextCursor
+    // 取本页原始窗口的最后一行（第 limit 行，可能是坏行——rawRows 的
+    // before 子查询按 id 找 seq，坏行也能当游标，#992）；不能取第
+    // limit+1 行，before 是严格小于，用它会把那一行漏掉。items 是前
+    // limit 条原始行里能解析的那些，坏行被跳过后 items 可能少于 limit，
+    // 但不代表没有下一页。
+    const rows = await this.rawRows(userId, page.before, page.limit + 1);
+    if (rows.length <= page.limit) {
+      return { items: notificationsFromRows(rows), nextCursor: null };
+    }
+    return {
+      items: notificationsFromRows(rows.slice(0, page.limit)),
+      nextCursor: rows[page.limit - 1].id,
+    };
+  }
+
+  /**
+   * 查原始行（不解析，坏行也在内）：本人 notification 新的在前、最多
+   * n 条、before 之前（严格更早）。listFor 传 n=limit，listPageFor 传
+   * n=limit+1（探测还有没有更早的）。
+   */
+  private async rawRows(
+    userId: string,
+    before: string | undefined,
+    n: number,
+  ): Promise<NotificationRow[]> {
     // before 的 seq 要从本人的通知里找（user_id = $userId）：别人的 id
     // 或不存在时子查询为 NULL，比较结果为 NULL，一行都不会返回——不能
     // 退化成「忽略 before 返回首页」，否则别人的通知会被当游标用。
     const beforeSeq =
-      page.before === undefined
+      before === undefined
         ? undefined
-        : sql`(select ${schema.notifications.seq} from ${schema.notifications} where ${schema.notifications.id} = ${page.before} and ${schema.notifications.userId} = ${userId})`;
-    const rows = await this.db
+        : sql`(select ${schema.notifications.seq} from ${schema.notifications} where ${schema.notifications.id} = ${before} and ${schema.notifications.userId} = ${userId})`;
+    return this.db
       .select()
       .from(schema.notifications)
       .where(
@@ -151,8 +195,7 @@ export class PostgresNotifier implements Notifier {
             ),
       )
       .orderBy(desc(schema.notifications.seq))
-      .limit(page.limit);
-    return notificationsFromRows(rows);
+      .limit(n);
   }
 
   async findFor(userId: string, id: string): Promise<Notification | undefined> {

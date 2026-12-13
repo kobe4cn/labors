@@ -69,6 +69,12 @@ class NotifierFailingFor implements Notifier {
   ) {
     return this.inner.listFor(userId, page);
   }
+  listPageFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ) {
+    return this.inner.listPageFor(userId, page);
+  }
   unreadCount(userId: string) {
     return this.inner.unreadCount(userId);
   }

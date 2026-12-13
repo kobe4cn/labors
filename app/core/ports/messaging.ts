@@ -47,6 +47,15 @@ export function assertNotificationPageLimit(limit: number): void {
   }
 }
 
+/**
+ * listPageFor 的一页（#539 方案 a）：items 是能解析的通知；nextCursor
+ * 是翻下一页的游标（传回 page.before），没有更早的原始行时为 null。
+ */
+export type NotificationPage = {
+  items: Notification[];
+  nextCursor: string | null;
+};
+
 /** 通知渠道（站内信 / 邮件 / 推送的具体实现在外围）。 */
 export interface Notifier {
   /** 发一条结构化通知事件。 */
@@ -63,6 +72,19 @@ export interface Notifier {
     userId: string,
     page: { limit: number; before?: string },
   ): Promise<Notification[]>;
+  /**
+   * listFor 的翻页版（#539 方案 a）：多返回一个 nextCursor。内部按
+   * limit+1 条**原始行**判断还有没有更早的（PostgreSQL 的坏行也算）：
+   * 原始行数大于 limit 时 nextCursor 取本页原始窗口的最后一行（第
+   * limit 行，可能是坏行的 id），否则为 null；不能取第 limit+1 行——
+   * before 是严格小于，用它会把那一行漏掉。items 是前 limit 条原始行
+   * 里能解析的那些，所以 items 少于 limit 不代表没有下一页。before 与
+   * limit 的校验、游标找不到时的行为都和 listFor 一致（返回空页）。
+   */
+  listPageFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<NotificationPage>;
   /** 该用户的未读数。 */
   unreadCount(userId: string): Promise<number>;
   /**

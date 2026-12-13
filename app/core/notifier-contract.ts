@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { Notifier } from "./ports";
+import type { Notification, Notifier } from "./ports";
 import { MAX_NOTIFICATION_PAGE_LIMIT } from "./ports";
 
 /**
@@ -239,6 +239,60 @@ export function notifierContract(
           (n) => n.id === u1Item.id,
         )?.readAt,
       ).toBeNull();
+    });
+
+    it("listPageFor 翻页：25 条时第一页 20 条且 nextCursor 非空，翻第二页 5 条且 nextCursor 为 null；正好 20 条时 nextCursor 为 null（#992）", async () => {
+      const jobIds = (items: Notification[]) =>
+        items.map((n) => (n.event.kind === "jobGrabbed" ? n.event.jobId : ""));
+
+      for (let i = 1; i <= 25; i += 1) {
+        await notifier.publish("u1", { kind: "jobGrabbed", jobId: `job-${i}` });
+      }
+
+      // 新的在前：第一页是 job-25 … job-6，游标是本页最后一条（job-6）
+      const page1 = await notifier.listPageFor("u1", { limit: 20 });
+      expect(jobIds(page1.items)).toEqual(
+        Array.from({ length: 20 }, (_, i) => `job-${25 - i}`),
+      );
+      expect(page1.nextCursor).toBe(page1.items[19].id);
+
+      // 用 nextCursor 翻第二页：拿到剩下的 5 条，没有更早的了
+      const page2 = await notifier.listPageFor("u1", {
+        limit: 20,
+        before: page1.nextCursor ?? undefined,
+      });
+      expect(jobIds(page2.items)).toEqual([
+        "job-5",
+        "job-4",
+        "job-3",
+        "job-2",
+        "job-1",
+      ]);
+      expect(page2.nextCursor).toBeNull();
+
+      // 正好 20 条：没有第 21 条原始行，nextCursor 为 null
+      for (let i = 1; i <= 20; i += 1) {
+        await notifier.publish("u2", { kind: "chatMessage", assignmentId: `a-${i}` });
+      }
+      const exact = await notifier.listPageFor("u2", { limit: 20 });
+      expect(exact.items).toHaveLength(20);
+      expect(exact.nextCursor).toBeNull();
+    });
+
+    it("listPageFor 的 before 是别人的或不存在的通知 id：返回空列表和 null 游标，不把别人的通知漏出来（#992）", async () => {
+      // u1 的通知先发（seq 更小）、u2 的后发：如果实现只比 seq 不比
+      // user_id，u1 的行会落进「比 u2 的游标更早」的范围里被漏出来。
+      await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+      await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+      await notifier.publish("u2", { kind: "jobGrabbed", jobId: "job-2" });
+      const otherItem = (await notifier.listFor("u2", { limit: 50 }))[0];
+
+      expect(
+        await notifier.listPageFor("u1", { limit: 50, before: otherItem.id }),
+      ).toEqual({ items: [], nextCursor: null });
+      expect(
+        await notifier.listPageFor("u1", { limit: 50, before: "no-such-id" }),
+      ).toEqual({ items: [], nextCursor: null });
     });
   });
 }
