@@ -1,8 +1,9 @@
 // requesterJobRows 的业务规则（#142）：别人的 Job 被过滤；有 Assignment 时
 // 用其状态；Service Fee 取账本的 FEE 条目，不按任何费率算出来的值时也照
-// 账本显示；最新的排在最前面。
+// 账本显示；最新的排在最前面；isDelivery 按 Category 快照判断（#958 拆 3）。
 import { describe, expect, it } from "vitest";
 
+import { PRESET_CATEGORIES, snapshotOf } from "../core/category";
 import type { Assignment, Job } from "../core/ports";
 import { requesterJobRows } from "./job-rows";
 
@@ -65,6 +66,31 @@ describe("requesterJobRows", () => {
       "evidenceSubmitted",
     );
     expect(rows.find((row) => row.id === "job-2")?.status).toBe("open");
+  });
+
+  it("isDelivery 按 Category 快照判断：delivery 为真，其他类与旧单为假（#958 拆 3）", () => {
+    // 与 Worker 详情页同一判断（job.category?.categoryId === "delivery"）；
+    // 迁移前的旧 Job 没有 category 键，按非送货处理。
+    const deliveryCategory = snapshotOf(
+      PRESET_CATEGORIES.find((c) => c.id === "delivery")!,
+    );
+    const otherCategory = snapshotOf(
+      PRESET_CATEGORIES.find((c) => c.id === "moving")!,
+    );
+    const rows = requesterJobRows(
+      "requester-1",
+      [
+        job({ id: "job-1", category: deliveryCategory }),
+        job({ id: "job-2", category: otherCategory }),
+        job({ id: "job-3" }),
+      ],
+      [],
+      [],
+    );
+
+    expect(rows.find((row) => row.id === "job-1")?.isDelivery).toBe(true);
+    expect(rows.find((row) => row.id === "job-2")?.isDelivery).toBe(false);
+    expect(rows.find((row) => row.id === "job-3")?.isDelivery).toBe(false);
   });
 
   it("Job cancelled 且 Assignment withdrawn（Grab 后取消，#632）：状态显示 cancelled", () => {
