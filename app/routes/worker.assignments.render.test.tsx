@@ -4,6 +4,8 @@
 // Recovery 提示只在金额 > 0 时出现（金额用 Money 格式化成 NZ$）。
 // #631 6/9：放弃成功（?abandoned=1 → loader 下发 abandoned）时的
 // 成功提示 Alert 只在该值为 true 时出现。
+// #1063：送货类 checkedIn 的徽章是「Picked up / 已取货」（送货类的
+// Check-in 就是取货），非送货类仍按状态字典「Checked in / 已签到」。
 // 写法照 app/routes/
 // worker.jobs.render.test.tsx（createRoutesStub + 两层 hydrationData +
 // renderToStaticMarkup 查串），布局与页面两层一起挂进 stub。
@@ -16,11 +18,13 @@ import WorkerAssignmentsPage from "./worker.assignments";
 import type { Lang } from "../i18n";
 
 // 与 worker.assignments.tsx loader 下发的行结构一致（titleLang 不下发，
-// 有译文时多一个 translatedTitle，#808）。
+// 有译文时多一个 translatedTitle，#808；isDelivery 可选——旧夹具不带，
+// 视同非送货）。路由下发行要求 isDelivery: boolean，这里放宽给夹具用。
 type Row = {
   id: string;
   title: string;
   status: string;
+  isDelivery?: boolean;
   translatedTitle?: string;
 };
 
@@ -128,6 +132,47 @@ describe("/worker/assignments 渲染（zh-CN）", () => {
     expect(html).toContain("已抢单");
     expect(html).toContain("已验收");
     expect(html).toContain("House cleaning");
+  });
+});
+
+describe("/worker/assignments checkedIn 徽章的取货文案（#1063）", () => {
+  // 同为 checkedIn 的两张卡：送货类徽章换取货文案，非送货类照旧。
+  // 旧夹具不带 isDelivery，视同非送货。
+  const CHECKED_IN: Row[] = [
+    { id: "a-1", title: "Timber delivery", status: "checkedIn", isDelivery: true },
+    { id: "a-2", title: "Garden tidy-up", status: "checkedIn" },
+  ];
+
+  // 卡片里标题在前、徽章在后，两张卡按序渲染：徽章文案落在哪张卡里
+  // 用位置断言（同前「进行中的单出现在 In progress 组」的写法）。
+  it("送货类 checkedIn 的徽章是 Picked up，非送货类仍是 Checked in（en）", () => {
+    const html = renderAssignments(CHECKED_IN, []);
+
+    const deliveryAt = html.indexOf("Timber delivery");
+    const gardenAt = html.indexOf("Garden tidy-up");
+    const pickedUpAt = html.indexOf("Picked up");
+    const checkedInAt = html.indexOf("Checked in");
+    expect(deliveryAt).toBeGreaterThan(-1);
+    expect(gardenAt).toBeGreaterThan(deliveryAt);
+    // 送货卡的徽章在自己标题之后、下一张卡之前。
+    expect(pickedUpAt).toBeGreaterThan(deliveryAt);
+    expect(pickedUpAt).toBeLessThan(gardenAt);
+    // 非送货卡的徽章在自己标题之后。
+    expect(checkedInAt).toBeGreaterThan(gardenAt);
+  });
+
+  it("送货类 checkedIn 的徽章是已取货，非送货类仍是已签到（zh-CN）", () => {
+    const html = renderAssignments(CHECKED_IN, [], "zh-CN");
+
+    const deliveryAt = html.indexOf("Timber delivery");
+    const gardenAt = html.indexOf("Garden tidy-up");
+    const pickedUpAt = html.indexOf("已取货");
+    const checkedInAt = html.indexOf("已签到");
+    expect(deliveryAt).toBeGreaterThan(-1);
+    expect(gardenAt).toBeGreaterThan(deliveryAt);
+    expect(pickedUpAt).toBeGreaterThan(deliveryAt);
+    expect(pickedUpAt).toBeLessThan(gardenAt);
+    expect(checkedInAt).toBeGreaterThan(gardenAt);
   });
 });
 

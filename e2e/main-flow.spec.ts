@@ -2430,6 +2430,20 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(items.nth(2)).toHaveAttribute("aria-current", "step");
 
+    // #1063：列表页（/worker/assignments）同一单的徽章也换取货文案。
+    // 定位收窄到该卡片——整卡是一个链接（标题与徽章都在 a 里），按
+    // 标题找链接再在卡内断言，不用全页 getByText("Picked up")。
+    await page.goto("/worker/assignments");
+    const deliveryCard = page.getByRole("link", {
+      name: /E2E delivery pickup job/,
+    });
+    await expect(deliveryCard).toContainText("Picked up");
+    // 中文界面徽章是「已取货」。断言完切回英文，不把语言偏好漏给
+    // 后面的步骤（同 #362 的写法）。
+    await switchLang(page, "zh-CN", "/worker/assignments");
+    await expect(deliveryCard).toContainText("已取货");
+    await switchLang(page, "en", "/worker/assignments");
+
     // #1062：Requester 侧（列表 + 详情）送货类 checkedIn 的徽章也是取货
     // 文案（Requester 侧没有时间线，只有徽章）。列表里限定在该单的表格
     // 行内断言，避开同页其他单的徽章；详情页复用 expectJobStatus（h1 内
