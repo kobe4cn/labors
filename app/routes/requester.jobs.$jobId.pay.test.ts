@@ -53,6 +53,7 @@ function payLoaderArgs(
 async function seedAwaitingPaymentJob(
   repo: InMemoryRepository,
   requesterId = "requester-1",
+  fee: number = serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE),
 ) {
   return repo.saveJobAwaitingPayment(
     {
@@ -70,7 +71,7 @@ async function seedAwaitingPaymentJob(
     },
     // 费率用预置 general-repair 的初始费率（5% + $0.30）：$120 → $6.30，
     // 与 serviceFeeFor(DEFAULT_SERVICE_FEE_RATE) 一致，断言快照没被改动。
-    { price: 12_000, fee: serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE) },
+    { price: 12_000, fee },
   );
 }
 
@@ -89,10 +90,16 @@ beforeEach(() => {
 });
 
 describe("/requester/jobs/:jobId/pay loader：本人", () => {
-  it("返回付款记录的 price / fee，fee 等于按默认费率算出的 Service Fee", async () => {
+  it("返回付款记录的 price / fee 快照，不按当前费率重算", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     await seedWorkerRouteUsers(workerRouteState.repo!);
-    const job = await seedAwaitingPaymentJob(workerRouteState.repo!);
+    // 付款记录的 fee 故意和默认费率算出的 630 不同（模拟发布后 Category
+    // 费率改过）：页面必须展示快照里的 999，而不是现算。
+    const job = await seedAwaitingPaymentJob(
+      workerRouteState.repo!,
+      "requester-1",
+      999,
+    );
     await workerRouteState.repo!.setJobPaymentIntent(job.id, "pi_1011");
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
@@ -105,10 +112,8 @@ describe("/requester/jobs/:jobId/pay loader：本人", () => {
     };
 
     expect(loaded.jobPriceCents).toBe(12_000);
-    expect(loaded.serviceFeeCents).toBe(630);
-    expect(loaded.serviceFeeCents).toBe(
-      serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE),
-    );
+    expect(loaded.serviceFeeCents).toBe(999);
+    expect(serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE)).not.toBe(999);
   });
 });
 
@@ -157,6 +162,44 @@ describe("/requester/jobs/:jobId/pay loader：门禁（404）", () => {
       expect(JSON.stringify(caught)).not.toContain("12000");
     }
   });
+
+  it.each([
+    { id: "requester-2", status: "open" as const },
+    { id: "requester-2", status: "paymentFailed" as const },
+    { id: "worker-1", status: "open" as const },
+    { id: "operator-1", status: "paymentFailed" as const },
+  ])(
+    "$id 打开 requester-1 的 $status 单：仍是 404，不是 302（门禁先于状态跳转）",
+    async ({ id, status }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await workerRouteState.repo!.createUser({
+        id: "requester-2",
+        phone: "+64210000009",
+        role: "requester",
+      });
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        status,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), id);
+
+      for (const suffix of ["", ".data"]) {
+        const caught = await catchThrown(() =>
+          pay.loader(
+            payLoaderArgs(
+              job.id,
+              { Cookie: cookie },
+              `http://x/requester/jobs/${job.id}/pay${suffix}`,
+            ),
+          ),
+        );
+
+        // 302 回详情会让外人从跳转结果探出这张单不在待付款。
+        expect(caught).not.toBeInstanceOf(Response);
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+      }
+    },
+  );
 
   it("不存在的 jobId：同样 404（jobs.id 是 text，任意字符串只是查不到）", async () => {
     const { pay, commitLogin } = await loadPayRoute();
