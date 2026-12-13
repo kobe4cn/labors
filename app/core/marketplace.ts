@@ -35,7 +35,9 @@ export {
 } from "./marketplace/assignments";
 export {
   CATEGORY_ID,
+  isPaymentLimitExceededError,
   isPublishJobRejectedError,
+  PaymentLimitExceededError,
   PublishJobRejectedError,
   type PublishJobInput,
   type PublishJobRejectedCode,

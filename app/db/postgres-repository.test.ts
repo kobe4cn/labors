@@ -13,6 +13,7 @@ import {
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { getServerMarketplace } from "../core/marketplace.server";
+import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
 import { DEFAULT_TIER_RULES } from "../core/tier";
@@ -2462,6 +2463,13 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       nzbn: "1234567890123",
     });
     await a.addOrganizationMember(org.id, userB.phone);
+    // #866 起普通 Member 以 org 名义发布要管理员先授权（ADR 0010），
+    // 否则 403；上限给最大值，本用例只验 PG 仓库的落库路径。
+    await a.setOrganizationMemberPaymentLimit(
+      org.id,
+      userB.id,
+      String(MAX_PAYMENT_LIMIT_CENTS),
+    );
     const b = commandsFor(userB, marketplace, organizations);
 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
