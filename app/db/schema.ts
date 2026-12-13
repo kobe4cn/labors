@@ -549,7 +549,7 @@ export const ledgerEntries = pgTable("ledger_entries", {
   id: text("id").primaryKey(),
   seq: bigserial("seq", { mode: "number" }).notNull().unique(),
   at: at("at"),
-  /** 账户名（`REQUESTER:<id>`、`SECURED:<jobId>`、`FEE`、`PAYABLE:<id>`、`PAIDOUT:<id>`），见 app/core/ledger.ts。 */
+  /** 账户名（`REQUESTER:<id>`、`SECURED:<jobId>`、`FEE`、`PAYABLE:<id>`、`PAIDOUT:<id>`、`BONUS`），见 app/core/ledger.ts。 */
   fromAccount: text("from_account").notNull(),
   toAccount: text("to_account").notNull(),
   amount: cents("amount"),
@@ -582,6 +582,31 @@ export const payouts = pgTable("payouts", {
   operatorId: text("operator_id").notNull(),
   lines: jsonb("lines").$type<PayoutLine[]>().notNull(),
 });
+
+/**
+ * Additional Bonus 审计记录（#1017，GLOSSARY「Additional Bonus」）：平台用
+ * 自有资金发给 Worker 的奖励，不属于任何 Job 价格，所以不挂 jobId。只
+ * 追加：UPDATE / DELETE 由迁移 0046 的触发器拒绝（写法同 ledger_entries）。
+ */
+export const additionalBonuses = pgTable(
+  "additional_bonuses",
+  {
+    id: text("id").primaryKey(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    amount: cents("amount"),
+    /** Operator 写明的发放原因（自由文本，不进日志）。 */
+    reason: text("reason").notNull(),
+    operatorId: text("operator_id")
+      .notNull()
+      .references(() => users.id),
+    createdAt: at("created_at"),
+  },
+  // 存储层兜底（#216）：金额为正由 core 校验（后续票），这里防绕过
+  // core 直接写库。
+  (table) => [check("additional_bonuses_amount_check", sql`${table.amount} > 0`)],
+);
 
 export const systemState = pgTable(
   "system_state",

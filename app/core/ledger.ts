@@ -18,6 +18,8 @@ import type { Cents } from "./money";
  * - `RECOVERY:<workerId>`：Worker 欠平台的 Recovery（#331），负余额为
  *   未结；余额 = -balances(...).get(`RECOVERY:<workerId>`)，不从
  *   `PAYABLE:` 预扣，扣回（#333）时另记 `PAYABLE:<w>` → `RECOVERY:<w>`
+ * - `BONUS`：平台发给 Worker 的 Additional Bonus 来源账户（#1017，
+ *   平台专户，与 `FEE` 分开；出资不挂任何 Job）
  *
  * 账本只追加：Repository 不提供 update / delete。
  */
