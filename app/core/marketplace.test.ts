@@ -5,7 +5,7 @@ import {
   REMINDER_BEFORE_MS,
   REWORK_WINDOW_MS,
 } from "./acceptance";
-import type { PublishJobInput } from "./marketplace";
+import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
 import {
   DEFAULT_SERVICE_FEE_RATE,
   PRESET_CATEGORIES,
@@ -79,6 +79,12 @@ const ZERO_FEE_CATEGORY_ID = "test-zero-fee";
 
 interface SetupOptions {
   dueRules?: Array<(now: Date) => Promise<void>>;
+  /**
+   * 注入 Dispute 记录读取的桩（#587 rateAssignment 判结案、#897
+   * getReliability 读败诉事件）：缺省按「查不到记录、没有败诉事件」
+   * 处理（context 的兜底），不抛错。
+   */
+  disputes?: MarketplaceDeps["disputes"];
   /** 覆盖支付网关（如让某一次 payout 失败）；断言用调用方自建的实例。 */
   payments?: PaymentGateway;
   /** 覆盖照片存储（如让某一次 put 卡住）；断言用调用方自建的实例。 */
@@ -119,6 +125,7 @@ async function setup(options?: SetupOptions) {
     photos: options?.photos ?? photos,
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],
+    disputes: options?.disputes,
   });
   // #693：默认包 withInstantPayment（Fake 网关下模拟支付 webhook）：
   // publishJob（#694）落 pendingPayment 并创建 PaymentIntent，包装里的
@@ -3163,6 +3170,191 @@ describe("Abandonment（#631）", () => {
     );
     expect(refunds).toHaveLength(1);
     expect(refunds[0]?.amount).toBe(10_000);
+  });
+});
+
+describe("getReliability（#897）", () => {
+  /**
+   * 败诉事件桩（#437 的 DisputeLossEvent 形状）：只给 w1，按条数在
+   * NOW 生成；真流程（confirmVerdict 记败诉）的写法见 dispute.test.ts，
+   * 本票不必走真流程。get 兜成「查不到记录」。
+   */
+  function lossEventsStub(count: number): MarketplaceDeps["disputes"] {
+    return {
+      get: async () => undefined,
+      lossEventsForWorker: async (workerId) =>
+        workerId === "w1"
+          ? Array.from({ length: count }, (_, i) => ({
+              workerId,
+              assignmentId: `disputed-${i}`,
+              at: NOW,
+            }))
+          : [],
+    };
+  }
+
+  it("无事件：100 分、无扣分记录、无 grabBlock；没注入 Dispute 存储时按「没有败诉事件」处理，不抛错", async () => {
+    const { marketplace } = await setup();
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment).toEqual({
+      score: 100,
+      factors: [],
+      grabBlock: undefined,
+    });
+  });
+
+  it("开工后放弃 2 次：按对应 Job 的 timeWindow.start 分到 afterStart 档，各扣 30，分数 40、grabBlock reliabilityLow", async () => {
+    const { marketplace, clock, assignment: first } = await grabbedAssignment();
+    // 默认窗口 12-09 08:00Z 开始，clock 停在 NOW（开始前恰 24 小时）；
+    // 推到开始后放弃第一次。
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    const firstAbandonedAt = clock.now();
+    await marketplace.abandon("w1", first.id);
+    // 第二张窗口更晚的 Job（发布时 start 不得在过去）：同样开始后放弃。
+    const secondJob = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-10T08:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+    const second = await marketplace.grab("w1", secondJob.id);
+    clock.set(new Date("2026-12-10T09:00:00.000Z"));
+    const secondAbandonedAt = clock.now();
+    await marketplace.abandon("w1", second.id);
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(40);
+    expect(assessment.grabBlock).toBe("reliabilityLow");
+    expect(assessment.suspendedUntil).toBeUndefined();
+    expect(assessment.factors).toEqual([
+      {
+        kind: "abandonment",
+        severity: "afterStart",
+        at: firstAbandonedAt,
+        deduction: 30,
+        assignmentId: first.id,
+      },
+      {
+        kind: "abandonment",
+        severity: "afterStart",
+        at: secondAbandonedAt,
+        deduction: 30,
+        assignmentId: second.id,
+      },
+    ]);
+  });
+
+  it("7 天内放弃 3 次（开工前恰 24 小时，light）：暂停到最近一次后满 7 天，grabBlock suspended 优先于分数", async () => {
+    const { marketplace, clock } = await setup();
+    // 三张窗口相同（12-09 08:00Z 开始）的 Job，都在 NOW 放弃（开工前
+    // 恰 24 小时 → light）：放弃后 Job 回 open、Assignment 转
+    // withdrawn，再 Grab 下一张不与已放弃的记录重叠。
+    const abandoned: { id: string; at: Date }[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const job = await marketplace.publishJob(publishInput("r1"));
+      const assignment = await marketplace.grab("w1", job.id);
+      const at = clock.now();
+      await marketplace.abandon("w1", assignment.id);
+      abandoned.push({ id: assignment.id, at });
+    }
+
+    const assessment = await marketplace.getReliability("w1");
+
+    // 3 × light(5)：分数 85 没到低分线，但 7 天内 3 次照样暂停
+    expect(assessment.score).toBe(85);
+    expect(assessment.grabBlock).toBe("suspended");
+    expect(assessment.suspendedUntil).toEqual(
+      new Date(NOW.getTime() + 7 * 24 * 3600_000),
+    );
+    expect(assessment.factors).toEqual(
+      abandoned.map(({ id, at }) => ({
+        kind: "abandonment",
+        severity: "light",
+        at,
+        deduction: 5,
+        assignmentId: id,
+      })),
+    );
+  });
+
+  it("Dispute 败诉计入：2 次降到 60 还不拦，3 次降到 40 拦 reliabilityLow", async () => {
+    const two = await setup({ disputes: lossEventsStub(2) });
+    const twoLosses = await two.marketplace.getReliability("w1");
+    expect(twoLosses.score).toBe(60);
+    expect(twoLosses.grabBlock).toBeUndefined();
+    expect(twoLosses.factors).toHaveLength(2);
+
+    const three = await setup({ disputes: lossEventsStub(3) });
+    const threeLosses = await three.marketplace.getReliability("w1");
+    expect(threeLosses.score).toBe(40);
+    expect(threeLosses.grabBlock).toBe("reliabilityLow");
+    expect(threeLosses.factors).toEqual([
+      { kind: "disputeLoss", at: NOW, deduction: 20, assignmentId: "disputed-0" },
+      { kind: "disputeLoss", at: NOW, deduction: 20, assignmentId: "disputed-1" },
+      { kind: "disputeLoss", at: NOW, deduction: 20, assignmentId: "disputed-2" },
+    ]);
+  });
+
+  it("两类事件合并：开工后放弃 1 次（-30）加败诉 1 次（-20）= 50 分，拦 reliabilityLow", async () => {
+    const { marketplace, clock, assignment } = await grabbedAssignment({
+      disputes: lossEventsStub(1),
+    });
+    clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await marketplace.abandon("w1", assignment.id);
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(50);
+    expect(assessment.grabBlock).toBe("reliabilityLow");
+    expect(assessment.factors.map((factor) => factor.kind)).toEqual([
+      "abandonment",
+      "disputeLoss",
+    ]);
+  });
+
+  it("只算该 Worker 自己的记录：w2 开工后放弃，w1 仍 100 分，w2 自己扣 30", async () => {
+    const ctx = await setup();
+    const job = await ctx.marketplace.publishJob(publishInput("r1"));
+    const assignment = await ctx.marketplace.grab("w2", job.id);
+    ctx.clock.set(new Date("2026-12-09T09:00:00.000Z"));
+    await ctx.marketplace.abandon("w2", assignment.id);
+
+    await expect(ctx.marketplace.getReliability("w1")).resolves.toEqual({
+      score: 100,
+      factors: [],
+      grabBlock: undefined,
+    });
+    await expect(
+      ctx.marketplace.getReliability("w2"),
+    ).resolves.toMatchObject({ score: 70, grabBlock: undefined });
+  });
+
+  it("免责退出（#402）不算 Abandonment：withdrawn 但没写 abandonedAt 的记录不计入", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    await marketplace.rejectVariation("r1", assignment.id);
+    await marketplace.withdrawAfterRejectedVariation("w1", assignment.id);
+    // 免责退出同是 withdrawn 但不写 abandonedAt（getAssignmentForJob 的
+    // 用例同款场景）：按 status 筛会把它错算成 Abandonment。
+    const withdrawn = await marketplace.getAssignment(assignment.id);
+    expect(withdrawn).toMatchObject({ status: "withdrawn" });
+    expect(withdrawn?.abandonedAt).toBeUndefined();
+
+    await expect(marketplace.getReliability("w1")).resolves.toEqual({
+      score: 100,
+      factors: [],
+      grabBlock: undefined,
+    });
   });
 });
 
