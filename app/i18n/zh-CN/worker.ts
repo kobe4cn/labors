@@ -42,6 +42,12 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
     "你没有这张单要求的资质",
+  // Reliability 拦截（#898）：不带分数与暂停到期日（t 不支持插值，
+  // 错误也不携带 suspendedUntil；详情看「我的」页的 Reliability 卡片）。
+  "worker.jobDetail.grabRejected.suspended":
+    "你近期多次放弃工单，暂时不能抢单。",
+  "worker.jobDetail.grabRejected.reliabilityLow":
+    "你的 Reliability 分数过低，暂时不能抢单。",
   "worker.jobDetail.applyCredentials": "去申请资质",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",
