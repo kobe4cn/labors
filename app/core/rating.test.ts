@@ -128,9 +128,9 @@ async function expectRejected(promise: Promise<unknown>, code: string) {
 
 describe("rateAssignment", () => {
   it("Assignment 不存在：notFound", async () => {
-    const { repo, disputes } = await setup();
+    const { repo, disputes, clock } = await setup();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: "missing",
@@ -141,9 +141,9 @@ describe("rateAssignment", () => {
   });
 
   it("还不是 accepted（evidenceSubmitted）：notAccepted", async () => {
-    const { repo, disputes, assignment } = await submittedCtx();
+    const { repo, disputes, clock, assignment } = await submittedCtx();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -154,9 +154,9 @@ describe("rateAssignment", () => {
   });
 
   it("第三方 id 评 worker 方：notParty", async () => {
-    const { repo, disputes, assignment } = await acceptedCtx();
+    const { repo, disputes, clock, assignment } = await acceptedCtx();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "someone-else",
         side: "worker",
         assignmentId: assignment.id,
@@ -167,9 +167,9 @@ describe("rateAssignment", () => {
   });
 
   it("Worker 冒充 requester 方（拿 workerId 评 requester 侧）：notParty", async () => {
-    const { repo, disputes, assignment } = await acceptedCtx();
+    const { repo, disputes, clock, assignment } = await acceptedCtx();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: assignment.workerId,
         side: "requester",
         assignmentId: assignment.id,
@@ -180,9 +180,9 @@ describe("rateAssignment", () => {
   });
 
   it("分数非法：invalidScore，且不产生评分", async () => {
-    const { repo, disputes, assignment } = await acceptedCtx();
+    const { repo, disputes, clock, assignment } = await acceptedCtx();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -197,8 +197,8 @@ describe("rateAssignment", () => {
   });
 
   it("两方各评一次都成功：被评方互为对方，分数与双方身份存对", async () => {
-    const { repo, disputes, assignment } = await acceptedCtx();
-    const byWorker = await rateAssignment(repo, disputes, {
+    const { repo, disputes, clock, assignment } = await acceptedCtx();
+    const byWorker = await rateAssignment(repo, disputes, clock, {
       raterId: "w1",
       side: "worker",
       assignmentId: assignment.id,
@@ -212,7 +212,7 @@ describe("rateAssignment", () => {
       score: 4,
     });
 
-    const byRequester = await rateAssignment(repo, disputes, {
+    const byRequester = await rateAssignment(repo, disputes, clock, {
       raterId: "r1",
       side: "requester",
       assignmentId: assignment.id,
@@ -236,16 +236,32 @@ describe("rateAssignment", () => {
     });
   });
 
+  it("评分时间走注入的 Clock：保存的 createdAt 等于 clock.now()", async () => {
+    const { repo, disputes, clock, assignment } = await acceptedCtx();
+    // 拨到与 T0、与真实当前时刻都不同的时间：断言值来自 Clock 而不是
+    // 内部的 new Date()（#977）。
+    const ratingTime = new Date("2026-12-12T09:30:00.000Z");
+    clock.set(ratingTime);
+    const rating = await rateAssignment(repo, disputes, clock, {
+      raterId: "w1",
+      side: "worker",
+      assignmentId: assignment.id,
+      score: 4,
+    });
+    expect(rating.createdAt).toEqual(clock.now());
+    expect(rating.createdAt).toEqual(ratingTime);
+  });
+
   it("同一方第二次评分：alreadyRated，另一方不受影响仍可评", async () => {
-    const { repo, disputes, assignment } = await acceptedCtx();
-    await rateAssignment(repo, disputes, {
+    const { repo, disputes, clock, assignment } = await acceptedCtx();
+    await rateAssignment(repo, disputes, clock, {
       raterId: "w1",
       side: "worker",
       assignmentId: assignment.id,
       score: 4,
     });
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -255,7 +271,7 @@ describe("rateAssignment", () => {
     );
     // 改分数重试同样拒绝：提交后不能改
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -268,7 +284,7 @@ describe("rateAssignment", () => {
       count: 1,
     });
 
-    const byRequester = await rateAssignment(repo, disputes, {
+    const byRequester = await rateAssignment(repo, disputes, clock, {
       raterId: "r1",
       side: "requester",
       assignmentId: assignment.id,
@@ -280,9 +296,9 @@ describe("rateAssignment", () => {
 
 describe("rateAssignment（Dispute，#582）", () => {
   it("disputed 但还没有 Dispute 记录：notAccepted", async () => {
-    const { repo, disputes, assignment } = await disputedCtx();
+    const { repo, disputes, clock, assignment } = await disputedCtx();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -293,13 +309,13 @@ describe("rateAssignment（Dispute，#582）", () => {
   });
 
   it("disputed 且已提交裁决、未财务确认：notAccepted", async () => {
-    const { repo, disputes, assignment } = await disputedCtx();
+    const { repo, disputes, clock, assignment } = await disputedCtx();
     const submitted = await disputes.submitMoneyVerdict("operator-1", assignment.id, {
       kind: "payWorker",
     });
     expect(submitted.resolvedAt).toBeUndefined();
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "w1",
         side: "worker",
         assignmentId: assignment.id,
@@ -321,7 +337,7 @@ describe("rateAssignment（Dispute，#582）", () => {
     );
     expect(confirmed.resolvedAt).toBeDefined();
 
-    const byWorker = await rateAssignment(repo, disputes, {
+    const byWorker = await rateAssignment(repo, disputes, clock, {
       raterId: "w1",
       side: "worker",
       assignmentId: assignment.id,
@@ -335,7 +351,7 @@ describe("rateAssignment（Dispute，#582）", () => {
       score: 3,
     });
 
-    const byRequester = await rateAssignment(repo, disputes, {
+    const byRequester = await rateAssignment(repo, disputes, clock, {
       raterId: "r1",
       side: "requester",
       assignmentId: assignment.id,
@@ -366,14 +382,14 @@ describe("rateAssignment（Dispute，#582）", () => {
     });
     clock.advance(60_000);
     await disputes.confirmVerdict("operator-finance", assignment.id);
-    await rateAssignment(repo, disputes, {
+    await rateAssignment(repo, disputes, clock, {
       raterId: "r1",
       side: "requester",
       assignmentId: assignment.id,
       score: 2,
     });
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "r1",
         side: "requester",
         assignmentId: assignment.id,
@@ -392,7 +408,7 @@ describe("rateAssignment（Dispute，#582）", () => {
     clock.advance(60_000);
     await disputes.confirmVerdict("operator-finance", assignment.id);
     await expectRejected(
-      rateAssignment(repo, disputes, {
+      rateAssignment(repo, disputes, clock, {
         raterId: "someone-else",
         side: "worker",
         assignmentId: assignment.id,
@@ -425,6 +441,23 @@ describe("marketplace 组装接线（#587）", () => {
       average: 4,
       count: 1,
     });
+  });
+
+  it("marketplace.rateAssignment 把组装层的 Clock 传给 core：createdAt 等于 clock.now()（#977）", async () => {
+    const { marketplace, clock, assignment } = await acceptedCtx();
+    // 拨到与 T0、与真实当前时刻都不同的时间：组装层若改传系统时钟或
+    // 内部 new Date()，createdAt 就对不上。
+    const ratingTime = new Date("2026-12-12T10:45:00.000Z");
+    clock.set(ratingTime);
+
+    const rating = await marketplace.rateAssignment({
+      raterId: "w1",
+      side: "worker",
+      assignmentId: assignment.id,
+      score: 4,
+    });
+
+    expect(rating.createdAt).toEqual(ratingTime);
   });
 
   it("marketplace.getRating 读回该方评分；另一方没评返回 undefined（#588）", async () => {

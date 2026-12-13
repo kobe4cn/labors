@@ -1436,11 +1436,27 @@ export class PostgresRepository implements Repository {
           eq(schema.assignments.status, "accepted"),
         ),
       );
-    const { average, count } = await this.ratingSummaryFor(workerId);
+    // #977：Tier 统计只算 Requester 给 Worker 的分（raterSide =
+    // "requester"），不复用 ratingSummaryFor（那边不分 side）。avg 返回
+    // numeric 字符串、count 返回 bigint 字符串，都转 number（写法同
+    // ratingSummaryFor）。
+    const ratings = await this.db
+      .select({
+        average: sql<string | null>`avg(${schema.ratings.score})`,
+        count: sql<string>`count(*)`,
+      })
+      .from(schema.ratings)
+      .where(
+        and(
+          eq(schema.ratings.rateeId, workerId),
+          eq(schema.ratings.raterSide, "requester"),
+        ),
+      );
     return {
       completedJobs: Number(rows[0].completed),
-      averageRating: average,
-      ratingCount: count,
+      averageRating:
+        ratings[0].average === null ? null : Number(ratings[0].average),
+      ratingCount: Number(ratings[0].count),
     };
   }
 
