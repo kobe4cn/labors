@@ -67,6 +67,9 @@ export default {
   // 已提交内容的展示区
   "worker.assignment.beforePhoto.title": "Photo before starting",
   "worker.assignment.submittedEvidence.title": "Submitted evidence",
+  // 最近一次打回（#1173）：Requester 打回后 Worker 详情页的原因卡片
+  "worker.assignment.lastRejection.title": "Rejection reason",
+  "worker.assignment.lastRejection.photoAlt": "Rejection photo",
   // 定位（#40）：只在采集成功时提交；拿不到时照常提交
   "worker.assignment.location.hint":
     "We'll try to capture your location when you submit. If it's unavailable, the submission still goes through.",

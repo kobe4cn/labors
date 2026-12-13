@@ -145,6 +145,10 @@ test.describe.serial("主链路", () => {
   let noWarrantyJobId = "";
   /** 别的 Requester（OTHER_REQUESTER_PHONE）发的 Job id（#637 ?from= 反例用）。 */
   let otherRequesterJobId = "";
+  // 打回 UI 用例留下的 rejected 单（#1173 的打回原因卡片复用它，不再另
+  // 造单：rejected 的 SECURED 金额仍计入收入页 Locked in，多造一张单会
+  // 改坏 #686 收入页用例的金额断言）。
+  let rejectUiAssignmentId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -4011,6 +4015,37 @@ test.describe.serial("主链路", () => {
     // 徽章），再确认 Job 状态是 Rejected。
     await expect(rejectButton).toHaveCount(0);
     await expectJobStatus(page, job.id, "Rejected");
+    // 留给 #1173 的打回原因卡片用例复用（见 rejectUiAssignmentId 注释）。
+    rejectUiAssignmentId = assignment.id;
+  });
+
+  // 打回原因卡片（#1173）：被打回的单，Worker 在 Assignment 详情页看到
+  // 最近一次打回的原因与照片。复用上一条打回 UI 用例（#768）留下的
+  // rejected 单（不另造单：rejected 的 SECURED 金额仍计入收入页 Locked
+  // in，多一张单会改坏 #686 收入页用例的金额断言）。e2e 没配翻译服务
+  //（#28 的回落），原因只显示原文；译文展示由路由测试的 mock translator
+  // 覆盖。照片上传走 UI 表单，具体显示验证照旧用 naturalWidth 断言。
+  test("打回原因卡片：Worker 详情页显示最近一次打回的原因与照片（#1173）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/assignments/${rejectUiAssignmentId}`);
+
+    // 卡片标题 + 原因原文（按元素断言：h3 是卡片标题，译文回落原文；
+    // 原因是 #768 用例在打回表单里填的 "The tap still leaks."）。
+    const cardTitle = page.getByRole("heading", { name: "Rejection reason" });
+    await expect(cardTitle).toBeVisible();
+    await expect(
+      page.getByText("The tap still leaks.", { exact: true }),
+    ).toBeVisible();
+
+    // 打回照片真实渲染（alt 唯一：只有打回照片用「Rejection photo」）：
+    // 先断言存在且唯一，再等它解码完成（naturalWidth > 0）。
+    const rejectionPhoto = page.locator("img[alt='Rejection photo']");
+    await expect(rejectionPhoto).toHaveCount(1);
+    await expect
+      .poll(() =>
+        rejectionPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
   });
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
