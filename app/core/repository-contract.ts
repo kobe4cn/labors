@@ -2688,7 +2688,18 @@ export function repositoryContract(
       return accepted;
     }
 
-    it("ratingSummaryFor 无评分时返回 { average: null, count: 0 }，键只有这两个", async () => {
+    it("ratingSummaryFor 完全不存评分时返回 { average: null, count: 0 }，键只有这两个", async () => {
+      // 一条评分都不存：任意 ratee（含不存在的 id）都是无评分形状
+      const summary = await repo.ratingSummaryFor("requester-1");
+      expect(Object.keys(summary).sort()).toEqual(["average", "count"]);
+      expect(summary).toEqual({ average: null, count: 0 });
+      expect(await repo.ratingSummaryFor("missing")).toEqual({
+        average: null,
+        count: 0,
+      });
+    });
+
+    it("存评分后 ratingSummaryFor 只聚合被评方本人", async () => {
       const assignment = await acceptedAssignment(repo, 1);
       await repo.saveRating({
         assignmentId: assignment.id,
@@ -2783,6 +2794,23 @@ export function repositoryContract(
         average: 4,
         count: 1,
       });
+    });
+
+    // #975：assignmentId 必须指向已存在的 Assignment（PG 侧由外键
+    // ratings_assignment_id_assignments_id_fk 保证，23503 原样抛出），
+    // 所以只断言抛错、不断言错误类型；拒绝后不落下任何评分。
+    it("saveRating 对不存在的 assignmentId 拒绝；ratingSummaryFor 仍是无评分", async () => {
+      await expect(
+        repo.saveRating({
+          assignmentId: "missing",
+          raterSide: "worker",
+          raterId: "worker-1",
+          rateeId: "requester-1",
+          score: 4,
+          createdAt: PUBLISHED_AT,
+        }),
+      ).rejects.toThrow();
+      expect((await repo.ratingSummaryFor("requester-1")).count).toBe(0);
     });
 
     it("getRating 已评分时读回该方整条 Rating；未评、另一方评过而这方没评、Assignment 不存在都返回 undefined", async () => {

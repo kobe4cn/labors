@@ -26,6 +26,7 @@ import {
   catchThrown,
   resetWorkerRouteState,
   saveWorkerProfileFixture,
+  seedClaimedAssignment,
   seedOpenJob,
   seedOrganization,
   seedWorkerRouteUsers,
@@ -386,8 +387,10 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const job = await seedOpenJob(workerRouteState.repo!);
+    // 评分挂在真实 Assignment 上（#975）：另种一张单让 worker-2 Grab。
+    const assignment = await seedClaimedAssignment(workerRouteState.repo!, 1);
     await workerRouteState.repo!.saveRating({
-      assignmentId: "a-1",
+      assignmentId: assignment.id,
       raterSide: "worker",
       raterId: "worker-2",
       rateeId: "requester-1",
