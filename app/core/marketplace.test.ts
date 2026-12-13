@@ -1890,6 +1890,64 @@ describe("publishJob 的送货字段（#474，#12）", () => {
     expect(await repo.listJobs()).toEqual([]);
   });
 
+  // 逐项格式非法（#1061，非法值取自 delivery-job.test.ts）：与缺字段
+  // 同样在扣款前拒绝——不扣款、不建 PaymentIntent、不写 Job、不记账。
+  it.each([
+    {
+      label: "Pickup Reference 带斜杠（白名单外）",
+      field: "pickupReference",
+      make: () => deliveryInput({ ...FULL_DELIVERY, pickupReference: "PM/1" }),
+    },
+    {
+      label: "Pickup Reference 非字符串",
+      field: "pickupReference",
+      make: () => deliveryInput({ ...FULL_DELIVERY, pickupReference: 42 }),
+    },
+    {
+      label: "货物尺寸带控制字符",
+      field: "cargoSize",
+      make: () =>
+        deliveryInput({ ...FULL_DELIVERY, cargoSize: "secret\u0007cargo" }),
+    },
+    {
+      label: "货物重量 0（下限外）",
+      field: "cargoWeightKg",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: 0 }),
+    },
+    {
+      label: "货物重量科学计数字符串",
+      field: "cargoWeightKg",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: "1e3" }),
+    },
+    {
+      label: "送达地址邮编 3 位",
+      field: "dropoffAddress",
+      make: () =>
+        deliveryInput({
+          ...FULL_DELIVERY,
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "101",
+          },
+        }),
+    },
+  ])("$label：抛 deliveryFieldInvalid，不扣款、不建单", async ({ field, make }) => {
+    const { repo, payments, marketplace } = await setup();
+    const rejected = marketplace.publishJob(make());
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field,
+      code: "deliveryFieldInvalid",
+    });
+
+    expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
   it("别的 Category（plumbing）传了 delivery：不报错也不保存", async () => {
     const { repo, marketplace } = await setup();
 
@@ -4607,6 +4665,9 @@ function gatedPayments() {
     refund(input) {
       return inner.refund(input);
     },
+    findSucceededPaymentIntentByJob(jobId) {
+      return inner.findSucceededPaymentIntentByJob(jobId);
+    },
   };
   return {
     payments,
@@ -6932,8 +6993,8 @@ describe("Variation 提出（#18）", () => {
           assignment.id,
         );
 
-        // 退出只改 Assignment：状态 withdrawn、最后一条（被拒那笔）
-        // 带 withdrawnAt；Job 状态不动（保持 grabbed）
+        // 退出改 Assignment（状态 withdrawn、最后一条（被拒那笔）带
+        // withdrawnAt）与 Job（同一事务里转 cancelled，不重新开放，#963）
         expect(next.status).toBe("withdrawn");
         expect(next.variations).toHaveLength(2);
         expect(next.variations[0]).toMatchObject({ status: "approved" });
@@ -6941,7 +7002,7 @@ describe("Variation 提出（#18）", () => {
           status: "rejected",
           withdrawnAt,
         });
-        expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+        expect((await marketplace.getJob(job.id))?.status).toBe("cancelled");
 
         // 金额从账本净额算（netForJob）：发布 10_000 + 批准追加 2_500
         // = 12_500；Call-out Fee = min(4_000, 12_500)，Refund = 8_500
@@ -7058,8 +7119,14 @@ describe("Variation 提出（#18）", () => {
         expect(
           assignmentsAfter.filter((a) => a.id !== assignment.id),
         ).toEqual(assignmentsBefore.filter((a) => a.id !== assignment.id));
-        // Job 不动
-        expect(await repo.listJobs()).toEqual(jobsBefore);
+        // Job 只有这一条的 status 变成 cancelled（#963），别的都不动
+        const jobsAfter = await repo.listJobs();
+        expect(
+          jobsAfter.filter((j) => j.id === assignment.jobId).map((j) => j.status),
+        ).toEqual(["cancelled"]);
+        expect(jobsAfter.filter((j) => j.id !== assignment.jobId)).toEqual(
+          jobsBefore.filter((j) => j.id !== assignment.jobId),
+        );
         // 账本只多 Call-out Fee 与 Refund 两笔：不多写任何别的账目
         const ledgerAfter = await repo.listLedgerEntries();
         expect(ledgerAfter.slice(0, ledgerBefore.length)).toEqual(
@@ -7187,18 +7254,18 @@ describe("Variation 提出（#18）", () => {
           await inWindowCheckedInWithVariation();
         await marketplace.rejectVariation("r1", assignment.id);
         const ledgerBefore = (await repo.listLedgerEntries()).length;
-        const original = repo.transitionAssignmentWithEntries.bind(repo);
+        const original = repo.transitionAssignmentAndJobWithEntries.bind(repo);
         // 只拦截 Core 的那一次转移 + 记账：竞争方（提交完工）先把状态推
         // 到 evidenceSubmitted，再按 Core 的原参数调原方法——precondition
         // 已不满足，返回 undefined，Core 抛「已不再满足」。
         const spy = vi
-          .spyOn(repo, "transitionAssignmentWithEntries")
-          .mockImplementationOnce(async (next, expected, entries) => {
+          .spyOn(repo, "transitionAssignmentAndJobWithEntries")
+          .mockImplementationOnce(async (next, expected, jobTo, entries) => {
             await marketplace.submitCompletionEvidence("w1", next.id, {
               photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
               note: { text: "Fridge moved.", lang: "en" },
             });
-            return original(next, expected, entries);
+            return original(next, expected, jobTo, entries);
           });
 
         await expect(
@@ -7207,14 +7274,15 @@ describe("Variation 提出（#18）", () => {
           /no longer checkedIn with a rejected variation/,
         );
 
-        // 完工提交走 transitionAssignment（不是 WithEntries），被拦的
+        // 完工提交走 transitionAssignment（不是 And+WithEntries），被拦的
         // 只有 Core 退出这一次。
         expect(spy).toHaveBeenCalledTimes(1);
         // 竞争方的写入保留：状态 evidenceSubmitted、那条没写 withdrawnAt；
-        // 这次的退出没落地，账本一笔不多。
+        // 这次的退出没落地，Job 不转 cancelled，账本一笔不多。
         const after = await repo.getAssignment(assignment.id);
         expect(after?.status).toBe("evidenceSubmitted");
         expect(after?.variations[0]?.withdrawnAt).toBeUndefined();
+        expect((await repo.getJob(assignment.jobId))?.status).toBe("grabbed");
         expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
       });
 
@@ -7248,6 +7316,43 @@ describe("Variation 提出（#18）", () => {
           expect.objectContaining({ amount: 6_000 }),
         ]);
         expect(added).toHaveLength(2);
+        // Job 也只转一次（#963）：cancelled 是终值，两次退出不会写出
+        // 别的状态
+        expect((await repo.getJob(assignment.jobId))?.status).toBe("cancelled");
+      });
+
+      // #963：免责退出把 Job 转 cancelled（终态、不重新开放），写法照
+      // cancelJob 的「取消后该 Job 不再出现在 listOpenJobs，也不能再被
+      // Grab」。
+      it("免责退出后该 Job 不再出现在 listOpenJobs，也不能再被 Grab（#963）", async () => {
+        const { marketplace, assignment } =
+          await inWindowCheckedInWithVariation();
+        await marketplace.rejectVariation("r1", assignment.id);
+        // 时钟已被签到推进到 12-09 09:00：对照 Job 用之后的窗口
+        const other = await marketplace.publishJob({
+          ...publishInput("r1"),
+          timeWindow: {
+            start: new Date("2026-12-10T08:00:00.000Z"),
+            end: new Date("2026-12-10T12:00:00.000Z"),
+          },
+        });
+
+        await marketplace.withdrawAfterRejectedVariation("w1", assignment.id);
+
+        // 转的是 cancelled，不是停在 grabbed（后者同样不在 open 列表里）
+        expect((await marketplace.getJob(assignment.jobId))?.status).toBe(
+          "cancelled",
+        );
+        // 不重新开放：open 列表里只剩别的 Job
+        expect((await marketplace.listOpenJobs()).map((j) => j.id)).toEqual([
+          other.id,
+        ]);
+        await expect(
+          marketplace.grab("w1", assignment.jobId),
+        ).rejects.toThrow(/no longer open/);
+        // 别的 Job 不受影响，照常 Grab
+        const grabbed = await marketplace.grab("w1", other.id);
+        expect(grabbed.jobId).toBe(other.id);
       });
     });
   });
@@ -9322,6 +9427,8 @@ describe("advanceToNow / runPayout", () => {
         // 其余方法照旧走 underlying（本用例只关心 payout 中途失败）
         createPaymentIntent: (input) => underlying.createPaymentIntent(input),
         getPaymentIntent: (id) => underlying.getPaymentIntent(id),
+        findSucceededPaymentIntentByJob: (jobId) =>
+          underlying.findSucceededPaymentIntentByJob(jobId),
         refund: (input) => underlying.refund(input),
         payout: (workerId, amount) => {
           payoutCalls += 1;
