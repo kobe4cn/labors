@@ -1,6 +1,6 @@
 // 两个通知页（/requester/notifications、/worker/notifications）共用的
 // loader / action 逻辑（#654，站内通知 4b；#655 翻页）。
-// 列表只按登录用户的 id 查（listFor / unreadCount 都收 userId），不
+// 列表只按登录用户的 id 查（listPageFor / unreadCount 都收 userId），不
 // 接受用户传入的 userId；下发给页面的每条只有 { id, text, read,
 // createdAt }——文案在服务端按事件算好，event 原文（含 jobId /
 // assignmentId 之外的参数）不下发，电话、地址、聊天正文本来就不在
@@ -20,7 +20,7 @@ import {
   type NotificationRole,
 } from "./notification-link";
 
-/** 第一页条数（票面：最新 20 条，翻页由后续子票做）。 */
+/** 一页条数（票面：每页 20 条，#655）。 */
 export const NOTIFICATION_PAGE_SIZE = 20;
 
 /** loader 下发给页面的行：文案与时间都在服务端算好。 */
@@ -37,8 +37,9 @@ export interface NotificationsPageData {
   rows: NotificationRow[];
   unread: number;
   /**
-   * 还有更早的通知时下一页的地址（?before=<本页最后一条的 id>），
-   * 没有更早的通知（或本页为空）时为 null。游标只放在 URL 里，
+   * 还有更早的通知时下一页的地址（?before=<nextCursor>），没有更早的
+   * 通知时为 null。nextCursor 由 listPageFor 按**原始行**判断（#539），
+   * 所以本页为空（整页坏行）时也可能非空。游标只放在 URL 里，
    * 不进进程内状态（多实例部署）。
    */
   olderHref: string | null;
@@ -101,9 +102,10 @@ export function notificationsPagePath(role: NotificationRole): string {
 /**
  * 通知页的 loader 共用体：取一页（NOTIFICATION_PAGE_SIZE 条，?before=
  * 游标之前的）和未读数（全部通知的未读数，不随翻页变化）。读路径
- * 永远只按 user.id 查（Notifier 的归属检查在 listFor / unreadCount
- * 里）；?before= 是唯一的外部输入，非法（形状不过 / 重复参数）时回落
- * 第一页而不是报错——GET 列表页不该因为一个链接参数 500。
+ * 永远只按 user.id 查（Notifier 的归属检查在 listPageFor /
+ * unreadCount 里）；?before= 是唯一的外部输入，非法（形状不过 /
+ * 重复参数）时回落第一页而不是报错——GET 列表页不该因为一个链接
+ * 参数 500。
  */
 export async function loadNotificationsPage(
   user: User,
@@ -117,20 +119,17 @@ export async function loadNotificationsPage(
   const before =
     all.length === 1 && isPlausibleId(all[0]) ? all[0] : undefined;
   const notifier = getServerNotifier();
-  // 多取 1 条只用来判断「还有更早的通知」，页面只显示前 20 条。
-  const [notifications, unread] = await Promise.all([
-    notifier.listFor(user.id, {
-      limit: NOTIFICATION_PAGE_SIZE + 1,
+  // listPageFor 内部自己多取 1 条原始行判断「还有更早的通知」并给出
+  // nextCursor（#539）：PG 版会跳过坏行（记日志），一页坏行时 items
+  // 不满 limit 甚至为空，但 nextCursor 仍指向更早的原始行，翻页不断。
+  const [page, unread] = await Promise.all([
+    notifier.listPageFor(user.id, {
+      limit: NOTIFICATION_PAGE_SIZE,
       before,
     }),
     notifier.unreadCount(user.id),
   ]);
-  const hasOlder = notifications.length > NOTIFICATION_PAGE_SIZE;
-  const rows = notifications.slice(0, NOTIFICATION_PAGE_SIZE);
-  // 「有没有更早」按本次取到的原始条数是否超过 20 判断：PG 版会跳过
-  // 坏行（记日志）导致一页可能不满 limit，坏行多时会漏显示「更早」
-  // 链接（可接受，#539），不会多显示。
-  const lastRow = rows[rows.length - 1];
+  const rows = page.items;
   // #1052：本页去重后的 jobId 只查一次标题（不是每条一个 getJob 的
   // N+1）。getJobTitles 抛错（查库失败）时整页回落编号，不 500；日志
   // 不带 id（不泄露哪个 Job 被谁关注）和错误文本（可能带连接信息）。
@@ -160,9 +159,9 @@ export async function loadNotificationsPage(
       createdAt: formatDateTime(notification.createdAt, lang),
     })),
     olderHref:
-      hasOlder && lastRow !== undefined
-        ? `?before=${encodeURIComponent(lastRow.id)}`
-        : null,
+      page.nextCursor === null
+        ? null
+        : `?before=${encodeURIComponent(page.nextCursor)}`,
   };
 }
 

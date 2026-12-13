@@ -1,8 +1,7 @@
 // 英文字典，通知列表页（#654，站内通知 4b）：/requester/notifications 与
 // /worker/notifications 共用。带 jobId 的事件文案插 Job 标题（#1052：取不到
 // 标题时由服务端回落插编号），chatMessage 只插 Assignment 编号；不含电话、
-// 地址、聊天正文（#27 的红线）。notifications.ui.older 本票不用，
-// 翻页子票（列表「更早的通知」入口）会用，先一并备齐三语。
+// 地址、聊天正文（#27 的红线）。
 // notifications.bell.labelWithCount（#836）是 Worker 顶栏铃铛的 aria-label；
 // 没有未读时复用 common.ui.notifications，不另写一份。
 const en = {
