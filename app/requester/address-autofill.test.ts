@@ -299,7 +299,7 @@ describe("shouldShowSuggestions", () => {
     expect(shouldShowSuggestions("1 Main Street", "1 Main St")).toBe(false);
   });
 
-  it("query 为 undefined（选中候选后让 ref 失效）：不显示", () => {
+  it("query 为 undefined（选中候选、Esc、失焦后让 ref 失效）：不显示——在途的 suggest 晚到也不弹", () => {
     expect(shouldShowSuggestions("1 Main St", undefined)).toBe(false);
   });
 });

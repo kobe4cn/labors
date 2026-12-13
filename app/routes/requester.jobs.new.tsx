@@ -552,16 +552,19 @@ export default function RequesterNewJobPage() {
   const suggestionsOpen =
     suggestions.length > 0 &&
     shouldShowSuggestions(addressStreet, lastSuggestQueryRef.current);
+  // 用户主动关闭下拉（选中候选、Esc、失焦）：清空候选并让 query 记录
+  // 失效——在途的 suggest 返回后 shouldShowSuggestions 不成立，下拉不再
+  // 弹出来（#1071 部分 1、3）。suggest / resolve 返回的 effect 不调它，
+  // 只清候选：resolve 晚到时不能把用户新一轮输入记下的 query 清掉。
   const closeSuggestions = () => {
     setSuggestions([]);
     setActiveIndex(-1);
+    lastSuggestQueryRef.current = undefined;
   };
-  // 选中候选（点击或 Enter）：清空候选并让 query 记录失效——在途的
-  // suggest 返回后 shouldShowSuggestions 不成立，下拉不再弹出来
-  // （#1071 部分 1）；同时存四个字段的快照供 resolve 返回时比对。
+  // 选中候选（点击或 Enter）：关闭下拉（含 query 失效），同时存四个字段
+  // 的快照供 resolve 返回时比对（#1071 部分 2）。
   const selectSuggestion = (suggestion: AddressSuggestion) => {
     closeSuggestions();
-    lastSuggestQueryRef.current = undefined;
     resolveSnapshotRef.current = {
       addressStreet,
       addressSuburb,
@@ -578,6 +581,12 @@ export default function RequesterNewJobPage() {
   // 行为（不吞提交）；Esc 关闭。onBlur 关闭即「点外面关闭」，不加
   // document 级监听器。
   const onStreetKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    // Esc 不看下拉是否已打开：防抖已发出、响应未回时按 Esc，也要让 query
+    // 失效，晚到的响应不再把下拉弹出来。
+    if (event.key === "Escape") {
+      closeSuggestions();
+      return;
+    }
     if (!suggestionsOpen) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       // 光标别跟着方向键跳到输入首尾。
@@ -591,8 +600,6 @@ export default function RequesterNewJobPage() {
         event.preventDefault();
         selectSuggestion(suggestion);
       }
-    } else if (event.key === "Escape") {
-      closeSuggestions();
     }
   };
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
