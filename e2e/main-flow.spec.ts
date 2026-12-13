@@ -2165,23 +2165,27 @@ test.describe.serial("主链路", () => {
     //    e2e 服务是生产构建、没有支付网关，「Approve」不渲染（loader 的
     //    paymentAvailable），只渲染「Reject」；价格区仍是发布时的两行。
     const requester = requesterPage!;
+    // #784 起取消确认框（未打开的 <dialog>）也渲染退款 / Service Fee 金额，
+    // 金额断言只认页面上可见的那一份。
+    const shown = (amount: string) =>
+      requester.getByText(amount).filter({ visible: true });
     await requester.goto(`/requester/jobs/${variationJob.id}`);
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
     ).toBeVisible();
-    await expect(requester.getByText("NZ$50.00")).toBeVisible();
+    await expect(shown("NZ$50.00")).toBeVisible();
     await expect(
       requester.getByText("Need to replace the tap washer."),
     ).toBeVisible();
-    await expect(requester.getByText("NZ$2.50")).toBeVisible();
+    await expect(shown("NZ$2.50")).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Reject" }),
     ).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Approve" }),
     ).toHaveCount(0);
-    await expect(requester.getByText("NZ$120.00")).toBeVisible();
-    await expect(requester.getByText("NZ$6.30")).toBeVisible();
+    await expect(shown("NZ$120.00")).toBeVisible();
+    await expect(shown("NZ$6.30")).toBeVisible();
 
     // 5. 批准（#602）：UI 按钮要网关，由测试进程直调真实
     //    approveVariation（同 runE2ePayout 的先例），断言批准后的展示：
@@ -2193,10 +2197,10 @@ test.describe.serial("主链路", () => {
     await expect(
       requester.getByText("Approved additional amount"),
     ).toBeVisible();
-    await expect(requester.getByText("NZ$50.00")).toBeVisible();
-    await expect(requester.getByText("NZ$2.50")).toBeVisible();
-    await expect(requester.getByText("NZ$120.00")).toBeVisible();
-    await expect(requester.getByText("NZ$6.30")).toBeVisible();
+    await expect(shown("NZ$50.00")).toBeVisible();
+    await expect(shown("NZ$2.50")).toBeVisible();
+    await expect(shown("NZ$120.00")).toBeVisible();
+    await expect(shown("NZ$6.30")).toBeVisible();
     await expect(
       requester.getByRole("heading", { name: "Variation from the worker" }),
     ).toHaveCount(0);
@@ -2219,18 +2223,18 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
 
     await requester.goto(`/requester/jobs/${variationJob.id}`);
-    await expect(requester.getByText("NZ$20.00")).toBeVisible();
-    await expect(requester.getByText("NZ$1.00")).toBeVisible();
+    await expect(shown("NZ$20.00")).toBeVisible();
+    await expect(shown("NZ$1.00")).toBeVisible();
     await requester.getByRole("button", { name: "Reject" }).click();
     await expect(requester.getByText("Rejected")).toBeVisible();
     await expect(
       requester.getByRole("button", { name: "Reject" }),
     ).toHaveCount(0);
-    await expect(requester.getByText("NZ$20.00")).toHaveCount(1);
-    await expect(requester.getByText("NZ$1.00")).toHaveCount(0);
-    await expect(requester.getByText("NZ$50.00")).toBeVisible();
-    await expect(requester.getByText("NZ$2.50")).toBeVisible();
-    await expect(requester.getByText("NZ$6.30")).toBeVisible();
+    await expect(shown("NZ$20.00")).toHaveCount(1);
+    await expect(shown("NZ$1.00")).toHaveCount(0);
+    await expect(shown("NZ$50.00")).toBeVisible();
+    await expect(shown("NZ$2.50")).toBeVisible();
+    await expect(shown("NZ$6.30")).toBeVisible();
   });
 
   // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立
