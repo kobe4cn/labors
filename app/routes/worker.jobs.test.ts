@@ -13,6 +13,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Route } from "./+types/worker.jobs";
 import type { Route as IndexRoute } from "./+types/worker.index";
 import { RecordingTranslator } from "../core/fakes/translation";
+import type { Job } from "../core/ports";
+import { DEFAULT_TIER_RULES } from "../core/tier";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -414,6 +416,177 @@ describe("/worker/jobs loader：标题译文（#808）", () => {
     expect(result.rows[0].title).toBe("Garden tidy-up");
     expect(result.rows[0].translatedTitle).toBeUndefined();
     warn.mockRestore();
+  });
+});
+
+// #744：Priority Window 内 Tier 不够的 Worker 看得到这张 Job，行带
+// 「X 分钟后开放」用的开放时刻（opensAt，= priorityUntil 的 ISO）；可抢
+// （Favorite / Tier 够 / 公开阶段）与专属期内的非 Favorite（hidden，
+// #742 已实现的口径在这里做回归）不带时刻。loader 只多下发这一个时刻，
+// 不含 Favorite 名单、阶段配置（favoriteUntil / exclusiveUntil 不进数据，
+// 也不区分「是 Favorite」和「Tier 够」）。
+describe("/worker/jobs loader：开放阶段（#744）", () => {
+  // 夹具时钟 2027-01-10T08:00Z：专属期已过、Priority Window 到 09:00Z，
+  // worker-1 是 newcomer（默认规则够不着 senior / certified）→ waiting。
+  const FAVORITE_UNTIL = "2027-01-10T07:00:00.000Z";
+  const PRIORITY_UNTIL = "2027-01-10T09:00:00.000Z";
+
+  /** 种一张正处 Priority Window 的 Job（waiting 的口径照 #1049 用例）。 */
+  async function seedPriorityWindowJob(slot = 0): Promise<Job> {
+    const job = await seedOpenJob(workerRouteState.repo!, undefined, { slot });
+    await workerRouteState.repo!.saveJobOpenPhase(job.id, {
+      favoriteUntil: new Date(FAVORITE_UNTIL),
+      priorityUntil: new Date(PRIORITY_UNTIL),
+    });
+    return job;
+  }
+
+  it("Priority Window 内 Tier 不够：行带 opensAt = priorityUntil（ISO），页面请求与 .data 请求同价", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedPriorityWindowJob();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of ["http://x/worker/jobs", "http://x/worker/jobs.data"]) {
+      const result = await loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs);
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0].id).toBe(job.id);
+      expect(result.rows[0].opensAt).toBe(PRIORITY_UNTIL);
+    }
+  });
+
+  it("同一列表里 waiting 与 open 的行键集合相同，只差 opensAt 的值；不下发 Favorite 名单与阶段配置特征串", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const waiting = await seedPriorityWindowJob(0);
+    // 第二张不带阶段记录（旧 Job 口径）：可抢。
+    const open = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 1,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      jobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(result.rows.map((row) => row.id)).toEqual([
+      waiting.id,
+      open.id,
+    ]);
+    const [waitingRow, openRow] = result.rows;
+    expect(waitingRow.opensAt).toBe(PRIORITY_UNTIL);
+    expect(openRow.opensAt).toBe(null);
+    // 键集合完全一致（opensAt 两边都有，只是值不同）——页面 / 调用方
+    // 无法从键的有无推断这张单是不是 Favorite 专属。
+    expect(Object.keys(waitingRow).sort()).toEqual(
+      Object.keys(openRow).sort(),
+    );
+    // Favorite 名单与阶段配置（#744 验收标准 3）：两种键都不进 loader
+    // 数据（键不在行里 + JSON 序列化串里没有特征串）。
+    const text = JSON.stringify(result);
+    expect(text).not.toContain("favorite");
+    expect(text).not.toContain("priorityUntil");
+    expect(text).not.toContain("exclusiveUntil");
+  });
+
+  it("拨过 priorityUntil 后（公开阶段）：同一张单的行 opensAt 变 null（页面请求与 .data 请求同价）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedPriorityWindowJob();
+    workerRouteState.clock!.advance(61 * 60_000); // 08:00 → 09:01，已公开
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const url of ["http://x/worker/jobs", "http://x/worker/jobs.data"]) {
+      const result = await loader({
+        request: new Request(url, { headers: { Cookie: cookie } }),
+        params: {},
+        context: {},
+      } as Route.LoaderArgs);
+      expect(result.rows).toHaveLength(1);
+      expect(result.rows[0].id).toBe(job.id);
+      expect(result.rows[0].opensAt).toBe(null);
+    }
+  });
+
+  it("Priority Window 内该 owner 的 Favorite：可见但 opensAt 是 null（不区分 Favorite 与 Tier 够）", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedPriorityWindowJob();
+    await workerRouteState.repo!.setRequesterMark(
+      "requester-1",
+      "worker-1",
+      "favorite",
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(result.rows.map((row) => row.id)).toEqual([job.id]);
+    expect(result.rows[0].opensAt).toBe(null);
+  });
+
+  it("Priority Window 内 Tier 够（senior）：可见但 opensAt 是 null", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedPriorityWindowJob();
+    // 把 skilled / senior 档都降到 0 单 / 无评分要求（阈值要单调，
+    // tier.ts 的 validateTierRules）：worker-1（0 单）按「条件全部满足
+    // 的最高一档」评到 senior（tierOf 的口径），有 Priority 资格。
+    await workerRouteState.repo!.saveTierRules(
+      DEFAULT_TIER_RULES.map((rule) =>
+        rule.tier === "skilled" || rule.tier === "senior"
+          ? { ...rule, minCompletedJobs: 0, minAverageRating: null }
+          : rule,
+      ),
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(jobsLoaderArgs({ Cookie: cookie }))) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(result.rows.map((row) => row.id)).toEqual([job.id]);
+    expect(result.rows[0].opensAt).toBe(null);
+  });
+
+  it("Favorite 专属期内的非 Favorite（hidden）：列表不含该 Job（#742 回归）；该单的 Favorite 仍可见", async () => {
+    const { loader, commitLogin } = await loadJobs();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    // 专属期到 08:30（时钟 08:00 还没过），Priority 到 09:00。
+    await workerRouteState.repo!.saveJobOpenPhase(job.id, {
+      favoriteUntil: new Date("2027-01-10T08:30:00.000Z"),
+      priorityUntil: new Date(PRIORITY_UNTIL),
+    });
+    const other = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const hidden = (await loader(
+      jobsLoaderArgs({ Cookie: other }),
+    )) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(hidden.rows.map((row) => row.id)).not.toContain(job.id);
+    expect(hidden.rows).toHaveLength(0);
+
+    await workerRouteState.repo!.setRequesterMark(
+      "requester-1",
+      "worker-1",
+      "favorite",
+    );
+    const favorite = await commitLogin(new Request("http://x/"), "worker-1");
+    const visible = (await loader(
+      jobsLoaderArgs({ Cookie: favorite }),
+    )) as {
+      rows: Array<Record<string, unknown>>;
+    };
+    expect(visible.rows.map((row) => row.id)).toEqual([job.id]);
+    // 专属期内的 Favorite 是 open（逐级放开），没有开放时刻。
+    expect(visible.rows[0].opensAt).toBe(null);
   });
 });
 

@@ -48,3 +48,13 @@ export function openPhaseAccess(
   }
   return { kind: "open" };
 }
+
+/**
+ * 到 opensAt 的剩余分钟数（#744）：向上取整、最小 1——剩余不足 1 分钟
+ * （含整 1 分钟）都显示「1 分钟后开放」，避免出现「0 分钟后」的怪文案。
+ * 页面渲染时用当前时刻现算（loader 只下发 opensAt），服务端与浏览器跨
+ * 分钟边界最多差 1，属于可接受误差。
+ */
+export function minutesUntilOpen(opensAt: Date, now: Date): number {
+  return Math.max(1, Math.ceil((opensAt.getTime() - now.getTime()) / 60_000));
+}

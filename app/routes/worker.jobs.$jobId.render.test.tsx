@@ -7,7 +7,7 @@
 // 文案同字，zh 的 taken 断言不能用 not.toContain("抢单")。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import WorkerLayout from "./worker";
 import WorkerJobDetailPage from "./worker.jobs.$jobId";
@@ -41,6 +41,8 @@ const DETAIL = {
   // 货物尺寸与重量（#689）：loader 总会下发，非送货类 Job 两个都是 null。
   cargoSize: null as string | null,
   cargoWeightKg: null as number | null,
+  // Priority Window 的开放时刻（#744）：loader 总会下发，可抢是 null。
+  opensAt: null as string | null,
 };
 
 const DELIVERY = {
@@ -498,5 +500,71 @@ describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html).toContain("查看我的工单");
     expect(html).not.toContain("已被抢走");
     expect(html).not.toContain("<form");
+  });
+});
+
+// #744：Priority Window 内 Tier 不够（opensAt 非 null）→ 提示「X 分钟
+// 后开放」（与列表卡片同一条文案）+ 禁用的抢单按钮（无 form，正常到
+// 不了 action；409 openPhase 只是兜底）。opensAt 为 null 时不显示提示、
+// 抢单按钮照常（可点、有 form），不区分 Favorite 与 Tier 够。
+describe("/worker/jobs/:jobId 渲染：开放阶段（#744）", () => {
+  // opensAt = 09:00Z、现在 08:50Z：剩 10 分钟整 → 10。分钟数渲染时
+  // 现算，renderToStaticMarkup 跑在系统时刻上，先钉住 Date 再断言。
+  const OPENS_AT = "2027-01-10T09:00:00.000Z";
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("waiting（en）：显示 Opens in 10 min 恰好一次，抢单按钮禁用、无 form", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail({ ...DETAIL, opensAt: OPENS_AT }, "en");
+
+    // 页面本身在（标题渲染），提示恰好一次；按钮禁用且不是「已被抢走」。
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/Opens in 10 min/g)).toHaveLength(1);
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("Already grabbed");
+  });
+
+  it("waiting（zh-CN）：显示「10 分钟后开放」恰好一次，抢单按钮禁用、无 form", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail({ ...DETAIL, opensAt: OPENS_AT }, "zh-CN");
+
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/10 分钟后开放/g)).toHaveLength(1);
+    expect(html.match(/<button[^>]*disabled/g)).toHaveLength(1);
+    expect(html).not.toContain("<form");
+    expect(html).not.toContain("已被抢走");
+  });
+
+  it("已被抢走但仍在 Priority Window（taken 且 opensAt 非 null）：taken 优先，只显示「Already grabbed」、没有 Opens in", () => {
+    // 票面 Watch out：别人在窗口内抢走后 Job 不再 open，窗口可能还没
+    // 结束；BottomAction 里 taken 要先于 waiting 提示。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail(
+      { ...DETAIL, taken: true, status: "grabbed", opensAt: OPENS_AT },
+      "en",
+    );
+
+    expect(html.match(/Already grabbed/g)).toHaveLength(1);
+    expect(html).not.toContain("Opens in");
+  });
+
+  it("可抢（opensAt null）：没有提示，抢单按钮可点（有 form）", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail(DETAIL, "en");
+
+    // 先确认页面与按钮在，再否定提示文案整串不出现。
+    expect(html).toContain("Garden tidy-up");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("Opens in");
+    expect(html).not.toContain("分钟后开放");
   });
 });
