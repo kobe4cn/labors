@@ -1120,6 +1120,32 @@ test.describe.serial("主链路", () => {
       `Your job ${jobTitle} has been grabbed.`,
     );
 
+    // #1056：通知列表显示 Job 标题，不出现 jobId 或 UUID 形态的回落
+    // 编号（标题取不到才回落，#1052）。同名词汇不外溢：断言限定在
+    // main ul 里（别的 Requester 也发了同名 Job，:845 附近）。
+    const listText = (await page.locator("main ul").textContent()) ?? "";
+    expect(listText).not.toContain(jobId);
+    expect(listText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+
+    // #1056（票面 Browser check）：通知页 1280 与 390 宽各截一张
+    //（标题可见、无 UUID）。截图只能放在这条用例里：之后的用例会
+    // 插入 25 条回落编号的通知（job-older-*），翻页用例还依赖「只剩
+    // 1 条已读通知」（:1143）。
+    await page.screenshot({
+      path: "test-results/requester-1056-notifications-1280.png",
+    });
+    const requesterViewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    try {
+      await page.screenshot({
+        path: "test-results/requester-1056-notifications-390.png",
+      });
+    } finally {
+      if (requesterViewport) {
+        await page.setViewportSize(requesterViewport);
+      }
+    }
+
     // 点通知：action 标记已读后 302 到 Job 详情。
     await unread.click();
     await expect(page).toHaveURL(`/requester/jobs/${jobId}`);
@@ -1328,6 +1354,15 @@ test.describe.serial("主链路", () => {
   // 标记已读并跳 Assignment 详情；布局 loader 重跑，角标消失。
   test("worker-1 顶栏铃铛：未读角标，点通知标记已读后角标消失（#836）", async () => {
     const page = workerPage!;
+    // #1056：直插一条已读的 newJobAvailable（requester-1 那张 Job），
+    // Worker 通知页因此有一条带 Job 标题的通知（现有那条 chatMessage
+    // 仍是 Assignment 编号，#1052 刻意保留）。必须已读：本用例的未读
+    // 断言（铃铛 1、[data-unread] 计数 1）都依赖未读只有 chatMessage。
+    await pool.query(
+      `insert into notifications (id, user_id, kind, params, created_at, read_at)
+       values ($1, 'worker-1', 'newJobAvailable', $2::jsonb, now(), now())`,
+      [crypto.randomUUID(), JSON.stringify({ jobId })],
+    );
     await page.goto("/worker/jobs");
 
     const bell = page.getByRole("link", { name: "Notifications (1 unread)" });
@@ -1339,6 +1374,21 @@ test.describe.serial("主链路", () => {
     await bell.click();
     await expect(page).toHaveURL("/worker/notifications");
 
+    // #1056：newJobAvailable 那一行插 Job 标题，不出现 jobId 或 UUID
+    // 形态的回落编号。「无 UUID」只对这一行断言：chatMessage 那行仍是
+    // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
+    // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
+    const newJobRow = page.locator("ul li").filter({
+      hasText: `New job ${jobTitle} is available to grab.`,
+    });
+    await expect(newJobRow).toBeVisible();
+    const newJobRowText = (await newJobRow.textContent()) ?? "";
+    expect(newJobRowText).not.toContain(jobId);
+    expect(newJobRowText).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+    await page.screenshot({
+      path: "test-results/worker-1056-notifications-1280.png",
+    });
+
     // #1051（票面 Browser check）：390 宽下通知页——顶栏标题用通知页
     // 自己的标题（不再是 Jobs），底栏一项都不高亮（底栏四项里没有通知）。
     // 用 header h1 锚定外壳顶栏标题：通知页自己的 PageHeader 也是 h1
@@ -1348,8 +1398,13 @@ test.describe.serial("主链路", () => {
     try {
       await expect(page.locator("header h1")).toHaveText("Notifications");
       await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
+      // #1056：带标题的那一行在 390 宽下同样可见。
+      await expect(newJobRow).toBeVisible();
       await page.screenshot({
         path: "test-results/worker-1051-notifications-390.png",
+      });
+      await page.screenshot({
+        path: "test-results/worker-1056-notifications-390.png",
       });
     } finally {
       if (originalViewport) {
