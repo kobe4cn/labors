@@ -148,6 +148,14 @@ export interface JobRepository {
   /** job.category 有值且其 categoryId 不存在时抛 CategoryNotFoundError。 */
   saveJob(job: NewJob): Promise<Job>;
   getJob(id: string): Promise<Job | undefined>;
+  /**
+   * 按 id 批量取 Job 标题（#1052，通知页一页只查一次）：存在的 id 返回
+   * id→title；不存在的、形状非法的 id 不在结果里也不抛错（调用方回落
+   * 显示编号）。只给展示层取标题用：不按 requesterId 过滤（Organization
+   * 名义发布的 Job requesterId 是 orgId，ADR 0007），也不返回地址等
+   * restricted 字段。
+   */
+  getJobTitles(ids: readonly string[]): Promise<Map<string, string>>;
   listJobs(): Promise<Job[]>;
   /** 用传入的 Job 整体覆盖同 id 的记录；Job 不存在时抛错。 */
   updateJob(job: Job): Promise<Job>;

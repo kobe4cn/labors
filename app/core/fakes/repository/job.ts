@@ -139,6 +139,18 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return job === undefined ? undefined : copyJob(job);
   }
 
+  async getJobTitles(ids: readonly string[]): Promise<Map<string, string>> {
+    // 契约（#1052）：查不到的 id（含形状非法的）不在结果里、不抛错。
+    const titles = new Map<string, string>();
+    for (const id of ids) {
+      const job = this.jobs.get(id);
+      if (job !== undefined) {
+        titles.set(id, job.title);
+      }
+    }
+    return titles;
+  }
+
   async listJobs(): Promise<Job[]> {
     return [...this.jobs.values()].map(copyJob);
   }

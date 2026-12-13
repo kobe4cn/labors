@@ -261,6 +261,49 @@ describePg("PostgresRepository 契约", () => {
   }));
 });
 
+// getJobTitles 的 SQL 形状（#1052）：契约只看结果，这里 spy 连接池证明
+// 「一次调用最多一条 SQL、空数组一条都不发」——通知页按它保证一页只
+// 查一次、不是 N+1。
+describePg("getJobTitles SQL 次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("空数组不发 SQL；两张 Job 一次调用只发一条 SQL", async () => {
+    const first = await repo.saveJob(openJob("标题查询甲"));
+    const second = await repo.saveJob(openJob("标题查询乙"));
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect((await repo.getJobTitles([])).size).toBe(0);
+      expect(query).not.toHaveBeenCalled();
+      const titles = await repo.getJobTitles([
+        first.id,
+        second.id,
+        "missing-job",
+      ]);
+      expect(titles.get(first.id)).toBe("标题查询甲");
+      expect(titles.get(second.id)).toBe("标题查询乙");
+      expect(titles.size).toBe(2);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
 // clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
 // assignmentFromRow 是「四列全非 NULL 才算有定位」，只清一部分列时读回
 // 也显示未提供定位、契约用例看不出来，这里用原始 SQL 直接查列。

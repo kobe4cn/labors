@@ -18,6 +18,7 @@ import { allMaliciousStrings } from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
+  seedOpenJob,
   seedWorkerRouteUsers,
   workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
@@ -175,6 +176,32 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
     expect(data.rows[0].text).toBe("New job job-b is available to grab.");
     // 别人的通知（编号）不出现。
     expect(JSON.stringify(data)).not.toContain("job-r");
+  });
+
+  it("newJobAvailable / jobAccepted 显示 Job 标题，不出现 jobId（#1052）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-1", {
+      kind: "newJobAvailable",
+      jobId: job.id,
+    });
+    await publish(notifier, "worker-1", {
+      kind: "jobAccepted",
+      jobId: job.id,
+      assignmentId: "asg-a",
+      auto: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ text: string }>;
+    };
+
+    // 新的在前；worker-1 没设语言偏好：默认英文文案。
+    expect(data.rows[0].text).toBe("Job Garden tidy-up has been accepted.");
+    expect(data.rows[1].text).toBe("New job Garden tidy-up is available to grab.");
+    expect(JSON.stringify(data)).not.toContain(job.id);
   });
 });
 
