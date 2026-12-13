@@ -1024,8 +1024,8 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     for (const args of [
-      actionArgs(job.id, { Cookie: cookie }),
-      actionDataArgs(job.id, cookie),
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(job.id, cookie, GRAB_FORM),
     ]) {
       const result = (await detail.action(args)) as {
         data: { grabRejected: string };
