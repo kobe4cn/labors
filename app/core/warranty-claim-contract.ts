@@ -4,6 +4,7 @@ import type { LedgerEntry, NewLedgerEntry } from "./ledger";
 import type {
   GuaranteeCap,
   NewWarrantyClaim,
+  NewWarrantyRecoveryEvent,
   NewWarrantyRepair,
   WarrantyClaimStore,
 } from "./warranty-claim";
@@ -1464,6 +1465,199 @@ export function warrantyClaimStoreContract(
         (await store.listByStatuses(["timedOut", "open"])).map((c) => c.id),
       ).toEqual([first.id, second.id]);
       expect(await store.listByStatuses(["closed", "refused"])).toEqual([]);
+    });
+
+    // ---- Recovery 事件（#1046）----
+
+    /** 造一张已 refused 的 Claim（#1046 用例的公共起点，写法同上文用例）。 */
+    async function refusedClaimForEvents(assignmentId: string) {
+      const saved = await store.insert(newClaim(assignmentId));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      return saved;
+    }
+
+    it("transitionWithEntries 带 recoveryEvent（#1046）：流转成功时同一次原子写入落一条事件（workerId 取 Claim 自己的），前置不满足时不落", async () => {
+      const saved = await refusedClaimForEvents("assignment-1");
+      const event: NewWarrantyRecoveryEvent = {
+        cause: "refused",
+        source: "guarantee",
+        at: COMPLETED_AT,
+      };
+
+      const next = await store.transitionWithEntries(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        [],
+        undefined,
+        event,
+      );
+      expect(next?.status).toBe("guaranteed");
+      expect(await store.recoveryEventsForWorker("worker-1")).toEqual([
+        { claimId: saved.id, workerId: "worker-1", ...event },
+      ]);
+
+      // 前置不满足（还在 open）：返回 undefined，不落事件
+      const other = await store.insert(newClaim("assignment-2"));
+      expect(
+        await store.transitionWithEntries(
+          other.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [],
+          undefined,
+          event,
+        ),
+      ).toBeUndefined();
+      expect(await store.recoveryEventsForWorker("worker-1")).toHaveLength(1);
+    });
+
+    it("transitionWithEntries 带 recoveryEvent：超 cap 抛 GuaranteeAmountError 时事件也不落，状态与账本都不动（#1046 验收标准 1）", async () => {
+      const saved = await refusedClaimForEvents("assignment-1");
+
+      await expect(
+        store.transitionWithEntries(
+          saved.id,
+          ["refused", "timedOut"],
+          { status: "guaranteed" },
+          [
+            {
+              at: COMPLETED_AT,
+              from: "GUARANTEE",
+              to: "REQUESTER:requester-1",
+              amount: 5_000,
+              jobId: "job-assignment-1",
+              memo: `Guarantee ${saved.id}`,
+            },
+          ],
+          { jobId: "job-assignment-1", limit: 0 },
+          { cause: "refused", source: "guarantee", at: COMPLETED_AT },
+        ),
+      ).rejects.toThrow(GuaranteeAmountError);
+
+      expect((await store.get(saved.id))?.status).toBe("refused");
+      expect(await store.recoveryEventsForWorker("worker-1")).toEqual([]);
+    });
+
+    it("completeRepair 带 recoveryEvent（#1046）：确认成功时同一次原子写入落一条事件，返修单未提交（返回 undefined）时不落", async () => {
+      const saved = await refusedClaimForEvents("assignment-1");
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, "job-assignment-1", 5_000),
+        { jobId: "job-assignment-1", limit: 10_000 },
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+      await store.submitRepair(repair!.id, SUBMITTED_AT);
+      const event: NewWarrantyRecoveryEvent = {
+        cause: "timedOut",
+        source: "reassignedRepair",
+        at: COMPLETED_AT,
+      };
+
+      const closed = await store.completeRepair(
+        saved.id,
+        { status: "closed", closedAt: COMPLETED_AT },
+        [],
+        event,
+      );
+      expect(closed?.status).toBe("closed");
+      expect(await store.recoveryEventsForWorker("worker-1")).toEqual([
+        { claimId: saved.id, workerId: "worker-1", ...event },
+      ]);
+
+      // 返修单未提交（仍 assigned）：确认返回 undefined，不落事件
+      const unsubmitted = await refusedClaimForEvents("assignment-2");
+      await store.assignRepair(
+        unsubmitted.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(unsubmitted.id, "job-assignment-2", 5_000),
+        { jobId: "job-assignment-2", limit: 10_000 },
+      );
+      expect(
+        await store.completeRepair(
+          unsubmitted.id,
+          { status: "closed", closedAt: COMPLETED_AT },
+          [],
+          event,
+        ),
+      ).toBeUndefined();
+      expect(await store.recoveryEventsForWorker("worker-1")).toHaveLength(1);
+    });
+
+    it("recoveryEventsForWorker（#1046 验收标准 3）：按写入顺序返回该 Worker 的全部事件，不含其他 Worker 的；非法形状的 id 返回空数组", async () => {
+      // 先落一条，证明空数组不是「没数据」
+      const first = await refusedClaimForEvents("assignment-1");
+      const firstEvent: NewWarrantyRecoveryEvent = {
+        cause: "refused",
+        source: "guarantee",
+        at: COMPLETED_AT,
+      };
+      await store.transitionWithEntries(
+        first.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        [],
+        undefined,
+        firstEvent,
+      );
+
+      // 夹一条别的 Worker 的：newClaim 的 workerId 固定 worker-1，覆盖成 worker-x
+      const other = await store.insert({
+        ...newClaim("assignment-2"),
+        workerId: "worker-x",
+      });
+      await store.transition(other.id, ["open"], {
+        status: "timedOut",
+        closedAt: RAISED_AT,
+      });
+      const otherEvent: NewWarrantyRecoveryEvent = {
+        cause: "timedOut",
+        source: "guarantee",
+        at: COMPLETED_AT,
+      };
+      await store.transitionWithEntries(
+        other.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        [],
+        undefined,
+        otherEvent,
+      );
+
+      const second = await refusedClaimForEvents("assignment-3");
+      const secondEvent: NewWarrantyRecoveryEvent = {
+        cause: "refused",
+        source: "reassignedRepair",
+        at: COMPLETED_AT,
+      };
+      await store.transitionWithEntries(
+        second.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+        [],
+        undefined,
+        secondEvent,
+      );
+
+      // 按写入顺序（other 的事件不混入）
+      expect(await store.recoveryEventsForWorker("worker-1")).toEqual([
+        { claimId: first.id, workerId: "worker-1", ...firstEvent },
+        { claimId: second.id, workerId: "worker-1", ...secondEvent },
+      ]);
+      expect(await store.recoveryEventsForWorker("worker-x")).toEqual([
+        { claimId: other.id, workerId: "worker-x", ...otherEvent },
+      ]);
+
+      // 非法形状的 id：不碰存储，直接空数组（写法同 get 的同类用例）
+      expect(await store.recoveryEventsForWorker("a\0b")).toEqual([]);
+      expect(await store.recoveryEventsForWorker("../x")).toEqual([]);
+      expect(await store.recoveryEventsForWorker("x".repeat(500))).toEqual([]);
     });
   });
 }
