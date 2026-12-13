@@ -3517,8 +3517,11 @@ describe("grab 按 Reliability 拦截（#898）", () => {
   });
 
   it("Dispute 败诉 3 次降到 40 分：Grab 抛 reliabilityLow（Abandonment 记录之外的第二条路径）", async () => {
-    const { marketplace, repo } = await setup({ disputes: lossEventsStub(3) });
+    const { marketplace, repo, notifier } = await setup({
+      disputes: lossEventsStub(3),
+    });
     const job = await marketplace.publishJob(publishInput("r1"));
+    notifier.items.length = 0;
 
     const rejection = await marketplace.grab("w1", job.id).then(
       () => {
@@ -3532,6 +3535,23 @@ describe("grab 按 Reliability 拦截（#898）", () => {
     }
     expect((await marketplace.getJob(job.id))?.status).toBe("open");
     expect(await repo.listAssignments()).toHaveLength(0);
+    // 被拒不发通知（同 credentialMissing，#898 验收补）。
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("Job 已被别人抢走时不查 Reliability：低分 Worker 照旧得到「已被抢走」，不是 grabRejected（#898 验收补）", async () => {
+    const { marketplace } = await setup({ disputes: lossEventsStub(3) });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.grab("w2", job.id);
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(false);
+    expect(String(rejection)).toMatch(/no longer open/);
   });
 });
 
