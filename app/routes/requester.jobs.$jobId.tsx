@@ -315,6 +315,12 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 标记每次请求现查、不缓存（多实例部署）；不下发 workerId 或其他
   // Worker 信息，owner 是会话用户（个人名义，Organization 归 #740）。
   const canMarkWorker = assignment !== undefined;
+  // 页面过期防护（PROJECT.md「防页面过期」）：页面不显示是哪位 Worker，
+  // 原 Worker 放弃、别人重新接单后，旧页面上的按钮会落到新接单的人身上。
+  // 表单带回本单 Assignment 的条数（每次 Grab 新增一条，放弃的旧记录
+  // 保留），action 比对不一致就 409；条数不暴露 Worker 身份，写法同
+  // variationIndex。
+  const markWorkerSeq = assignments.filter((a) => a.jobId === job.id).length;
   const workerMark =
     assignment === undefined
       ? null
@@ -348,6 +354,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canRate,
     canMarkWorker,
     workerMark,
+    markWorkerSeq,
     dispute,
     canEdit: row.status === "open",
     // 取消入口（#784）：open（Grab 前）与 Assignment 处于 grabbed /
@@ -685,6 +692,17 @@ export async function action({ request, params }: Route.ActionArgs) {
     if (assignment === undefined) {
       return data({ conflict: true, intent }, { status: 409 });
     }
+    // 页面带回的 Assignment 条数与当前不符：页面打开后换了接单的人，
+    // 按冲突处理，不标到页面上没看到的 Worker 身上。不带时沿用原契约
+    //（同 variationIndex）。
+    const markWorkerSeq = form.get("markWorkerSeq");
+    if (
+      markWorkerSeq !== null &&
+      markWorkerSeq !==
+        String(assignments.filter((a) => a.jobId === job.id).length)
+    ) {
+      return data({ conflict: true, intent }, { status: 409 });
+    }
     if (intent === "markWorker") {
       const kinds = form.getAll("kind");
       const kind = kinds.length === 1 ? kinds[0] : undefined;
@@ -758,6 +776,7 @@ export default function RequesterJobDetailPage() {
     canRate,
     canMarkWorker,
     workerMark,
+    markWorkerSeq,
     dispute,
     canEdit,
     canCancel,
@@ -1484,6 +1503,11 @@ export default function RequesterJobDetailPage() {
             <div className="mt-3 flex flex-wrap gap-2">
               <Form method="post">
                 <input type="hidden" name="intent" value="markWorker" />
+                <input
+                  type="hidden"
+                  name="markWorkerSeq"
+                  value={markWorkerSeq}
+                />
                 <input type="hidden" name="kind" value="favorite" />
                 <Button type="submit" variant="secondary" disabled={busy}>
                   {t(lang, "requester.jobDetail.workerMark.markFavorite")}
@@ -1491,6 +1515,11 @@ export default function RequesterJobDetailPage() {
               </Form>
               <Form method="post">
                 <input type="hidden" name="intent" value="markWorker" />
+                <input
+                  type="hidden"
+                  name="markWorkerSeq"
+                  value={markWorkerSeq}
+                />
                 <input type="hidden" name="kind" value="block" />
                 <Button type="submit" variant="secondary" disabled={busy}>
                   {t(lang, "requester.jobDetail.workerMark.markBlock")}
@@ -1509,6 +1538,11 @@ export default function RequesterJobDetailPage() {
               </p>
               <Form method="post">
                 <input type="hidden" name="intent" value="unmarkWorker" />
+                <input
+                  type="hidden"
+                  name="markWorkerSeq"
+                  value={markWorkerSeq}
+                />
                 <Button type="submit" variant="secondary" disabled={busy}>
                   {t(lang, "requester.jobDetail.workerMark.unmark")}
                 </Button>

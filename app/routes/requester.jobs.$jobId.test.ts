@@ -4113,3 +4113,83 @@ describe("/requester/jobs/:jobId action：markWorker / unmarkWorker（#739）", 
     },
   );
 });
+
+describe("/requester/jobs/:jobId markWorker / unmarkWorker：页面过期防护（#739 验收）", () => {
+  it("loader 下发本单 Assignment 条数 markWorkerSeq：放弃后别人重新接单，条数从 1 变 2", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const load = () =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      ) as Promise<{ markWorkerSeq: number }>;
+
+    const first = await marketplace.grab("worker-1", job.id);
+    expect((await load()).markWorkerSeq).toBe(1);
+    await marketplace.abandon("worker-1", first.id);
+    await marketplace.grab("worker-2", job.id);
+    expect((await load()).markWorkerSeq).toBe(2);
+  });
+
+  it.each([
+    ["markWorker", { kind: "block" }],
+    ["unmarkWorker", {}],
+  ] as const)(
+    "页面打开后换了接单的人（带回的 markWorkerSeq 过期）：%s 返回 409，新旧 Worker 的标记都不变",
+    async (intent, extra) => {
+      const { requesterJobDetail, commitLogin, marketplace } =
+        await loadRoutes();
+      const { job } = await seedAbandonedAndRegrabbed(marketplace);
+      const repo = workerRouteState.repo!;
+      // unmark 的基线：新接单的 worker-2 已被收藏，过期的「取消」不能删掉它。
+      if (intent === "unmarkWorker") {
+        await repo.setRequesterMark("requester-1", "worker-2", "favorite");
+      }
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const result = await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent, markWorkerSeq: "1", ...extra },
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+      expect((result as { data?: unknown }).data).toMatchObject({
+        conflict: true,
+        intent,
+      });
+      expect(await repo.getRequesterMark("requester-1", "worker-1")).toBe(
+        undefined,
+      );
+      expect(await repo.getRequesterMark("requester-1", "worker-2")).toBe(
+        intent === "unmarkWorker" ? "favorite" : undefined,
+      );
+    },
+  );
+
+  it("带回的 markWorkerSeq 与当前相符：照常标到当前接单的 worker-2（302）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedAbandonedAndRegrabbed(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "markWorker", kind: "block", markWorkerSeq: "2" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as Response).status).toBe(302);
+    const repo = workerRouteState.repo!;
+    expect(await repo.getRequesterMark("requester-1", "worker-2")).toBe(
+      "block",
+    );
+    expect(
+      await repo.getRequesterMark("requester-1", "worker-1"),
+    ).toBeUndefined();
+  });
+});

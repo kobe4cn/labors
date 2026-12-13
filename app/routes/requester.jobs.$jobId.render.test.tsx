@@ -52,6 +52,8 @@ const DETAIL_BASE = {
   // workerMark 是当前标记（互斥，后写覆盖），未标记是 null。
   canMarkWorker: false,
   workerMark: null as "favorite" | "block" | null,
+  // 页面过期防护：本单 Assignment 条数，标记表单原样带回。
+  markWorkerSeq: 1,
   // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
   // 发布时的 Service Fee 没有追加时与 serviceFeeCents 相同）。
   variation: null as {
@@ -1300,6 +1302,17 @@ describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，en）", () =
     expect(html).not.toContain('name="intent" value="unmarkWorker"');
     expect(html).not.toContain("Favorited");
     expect(html).not.toContain("Blocked");
+  });
+
+  it("标记表单带回 markWorkerSeq（页面过期防护）：未标记两个表单、已标记的「取消」表单都带", () => {
+    const unmarked = renderDetail({ ...GRABBED, markWorkerSeq: 2 });
+    expect(unmarked.match(/name="markWorkerSeq" value="2"/g)).toHaveLength(2);
+    const blocked = renderDetail({
+      ...GRABBED,
+      workerMark: "block",
+      markWorkerSeq: 2,
+    });
+    expect(blocked.match(/name="markWorkerSeq" value="2"/g)).toHaveLength(1);
   });
 
   it("已拉黑：显示「已拉黑」和「取消」，两个标记按钮消失", () => {
