@@ -53,6 +53,24 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       /Stripe 适配器不支持 payout/,
     );
   });
+
+  // findSucceededPaymentIntentByJob 把 jobId 拼进 Search 查询串
+  // （#1033 的兜底查询）：形状先过 isPlausibleId，恶意/异常值直接抛错、
+  // 不发网络请求。jobId 本来自仓库（randomUUID），挡的是数据异常与
+  // 查询注入；去掉这道检查这些值就会进查询语句（红）。
+  it.each([
+    ...controlChars,
+    ...slashBackslash,
+    ...protocolAndAt,
+    ...nonAsciiLookalikes,
+    ...emptyAndLong,
+    ...nonStrings,
+  ])("$label：形状非法的 jobId 拒绝且不发 Search 请求", async ({ value }) => {
+    const gateway = createStripeGateway("sk_test_构造不调用 API");
+    await expect(
+      gateway.findSucceededPaymentIntentByJob(value as string),
+    ).rejects.toThrow("findSucceededPaymentIntentByJob: implausible job id");
+  });
 });
 
 // 只拿测试密钥跑：live 密钥（sk_live_）一律跳过，避免契约测试动真钱

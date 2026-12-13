@@ -85,7 +85,11 @@ function opsAlertLines(spy: { mock: { calls: unknown[][] } }): string[] {
     .filter((line) => line.startsWith("[ops-alert]"));
 }
 
-function noIntentJob(status: "no-record" | "record-without-intent") {
+/** 手动落一张 pendingPayment 的 Job：start 可选（默认 EARLY_START）。 */
+function noIntentJob(
+  status: "no-record" | "record-without-intent",
+  start: Date = EARLY_START,
+) {
   return async (repo: Repo) => {
     const job = {
       requesterId: "r1",
@@ -93,8 +97,8 @@ function noIntentJob(status: "no-record" | "record-without-intent") {
       description: { text: "Fridge move", lang: "en" },
       price: 10_000,
       timeWindow: {
-        start: EARLY_START,
-        end: new Date("2026-12-09T00:00:00.000Z"),
+        start,
+        end: new Date(start.getTime() + 4 * 3600_000),
       },
       status: "pendingPayment" as const,
       publishedAt: NOW,
@@ -267,17 +271,28 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
   });
 
   it.each([
-    { label: "没有付款记录", save: noIntentJob("no-record") },
+    {
+      label: "没有付款记录",
+      save: noIntentJob("no-record"),
+      // 记录都没有就没法补记 intent：不去网关按 Job 找
+      findByJobCalled: false,
+    },
     {
       label: "付款记录还没有 PaymentIntent id",
       save: noIntentJob("record-without-intent"),
+      // 会按 Job 查一次网关（找已扣款的意图），网关上也没有 → undefined
+      findByJobCalled: true,
     },
   ])(
-    "$label：不查网关、不改状态，记一行 payment-reconcile-no-intent",
-    async ({ save }) => {
+    "$label：不查意图详情、不改状态，记一行 payment-reconcile-no-intent",
+    async ({ save, findByJobCalled }) => {
       const { clock, repo, payments, marketplace } = await setup();
       const job = await save(repo);
       const getSpy = vi.spyOn(payments, "getPaymentIntent");
+      const findByJob = vi.spyOn(
+        payments,
+        "findSucceededPaymentIntentByJob",
+      );
       const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
       clock.set(EARLY_START);
@@ -285,10 +300,100 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
 
       expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
       expect(getSpy).not.toHaveBeenCalled();
+      expect(findByJob).toHaveBeenCalledTimes(findByJobCalled ? 1 : 0);
       expect(await repo.listLedgerEntries()).toEqual([]);
       expect(opsAlertLines(alert)).toEqual([
         `[ops-alert] payment-reconcile-no-intent jobId=${job.id}`,
       ]);
     },
   );
+
+  // #1034 审查发现的竞态（#1033 上 2026-12-13 的评论）：带 customer 的
+  // off_session 扣款在创建意图时同步完成，succeeded webhook 可能比
+  // setJobPaymentIntent 落库先到——webhook 对不上记录只告警返回 200，
+  // Stripe 不再重投。超时后本规则要按 Job 把已扣款的意图找回来。
+  it("付款记录还没落到 intent、网关上该 Job 的意图已 succeeded（webhook 先到的竞态）：补记 intent、转 open、记两笔账、不打告警", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    // LATE_START：截止时间是发布 + 24h（早于 Time Window），确认成
+    // open 后不被同一轮的过期规则接手
+    const job = await noIntentJob("record-without-intent", LATE_START)(repo);
+    // 竞态的终态：网关已创建并扣款成功，库里的付款记录还没有 intent id
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_530,
+    });
+    await payments.succeed(intent.id);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(PUBLISH_PLUS_24H);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    // 补记：付款记录从此带上 intent id，后续 webhook 重放也对得上
+    expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBe(
+      intent.id,
+    );
+    expect(
+      (await repo.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      ["REQUESTER:r1", `SECURED:${job.id}`, 10_000, "Secured Amount"],
+      ["REQUESTER:r1", "FEE", 530, "Service Fee"],
+    ]);
+    expect(opsAlertLines(alert)).toEqual([]);
+  });
+
+  it("网关按 Job 找回的意图不属于本单（metadata.jobId 对不上）：不补记、不推进，记一行 payment-reconcile-no-intent", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const job = await noIntentJob("record-without-intent", LATE_START)(repo);
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_530,
+    });
+    await payments.succeed(intent.id);
+    // 查询实现漏水（返回了别的单的意图）：规则要自己核对 jobId
+    vi.spyOn(payments, "findSucceededPaymentIntentByJob").mockResolvedValue({
+      ...intent,
+      jobId: "job-not-this-one",
+    });
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(PUBLISH_PLUS_24H);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(opsAlertLines(alert)).toEqual([
+      `[ops-alert] payment-reconcile-no-intent jobId=${job.id}`,
+    ]);
+  });
+
+  it("付款记录无 intent、按 Job 查网关抛错（生产没配 Stripe 密钥时即如此）：记 payment-reconcile-error，同一轮其他单照常处理", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const broken = await noIntentJob("record-without-intent", LATE_START)(repo);
+    // 健康单：有 intent 且已扣款，同一轮照常确认
+    const healthy = await marketplace.publishJob(
+      publishInput("r2", LATE_START),
+    );
+    await payments.succeed(intentFor(payments, healthy.id).id);
+    vi.spyOn(
+      payments,
+      "findSucceededPaymentIntentByJob",
+    ).mockRejectedValueOnce(new TypeError("search unavailable"));
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(PUBLISH_PLUS_24H);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(broken.id))?.status).toBe("pendingPayment");
+    expect((await marketplace.getJob(healthy.id))?.status).toBe("open");
+    expect(opsAlertLines(alert)).toEqual([
+      `[ops-alert] payment-reconcile-error jobId=${broken.id} error=TypeError`,
+    ]);
+  });
 });

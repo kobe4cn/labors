@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { PaymentGateway } from "./ports";
+import type { PaymentGateway, PaymentIntentInfo } from "./ports";
 
 /**
  * PaymentGateway 契约用例（写法照 photoStoreContract，#78 / ADR 0005 的
@@ -89,6 +89,33 @@ export function paymentGatewayContract(
       expect(after.id).toBe(intent.id);
       expect(after.jobId).toBe(jobId);
       expect(after.amount).toBe(8_000);
+    });
+
+    // #1033 的兜底对账查询：付款记录还没落到 intent id 时按 Job 找回
+    // 已扣款的意图。Stripe 走 Search API，数据可查有约 1 分钟延迟——
+    // succeed 后轮询等它可查；Fake 立即可见，第一轮就返回不会真等。
+    it("findSucceededPaymentIntentByJob：意图未成功时 undefined，succeed 后按 Job 找回同一条", async () => {
+      const jobId = `job-${crypto.randomUUID()}`;
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 6_000,
+      });
+
+      expect(await gateway.findSucceededPaymentIntentByJob(jobId)).toBeUndefined();
+
+      await succeed(intent.id);
+
+      let found: PaymentIntentInfo | undefined;
+      for (let attempt = 0; attempt < 30 && found === undefined; attempt++) {
+        found = await gateway.findSucceededPaymentIntentByJob(jobId);
+        if (found === undefined) {
+          await new Promise((resolve) => setTimeout(resolve, 3_000));
+        }
+      }
+      expect(found?.id).toBe(intent.id);
+      expect(found?.jobId).toBe(jobId);
+      expect(found?.amount).toBe(6_000);
+      expect(found?.status).toBe("succeeded");
     });
 
     it("refund 部分退款返回 reference；同一幂等键重放返回同一 reference，不同键是另一笔", async () => {

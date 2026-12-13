@@ -343,6 +343,7 @@ describe("getServerMarketplace", () => {
       charge: notUsed,
       payout: notUsed,
       getPaymentIntent: notUsed,
+      findSucceededPaymentIntentByJob: notUsed,
       refund: notUsed,
       createPaymentIntent: async (input) => {
         intents.push(input);
@@ -1005,6 +1006,7 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
         return { ...intent };
       },
       getPaymentIntent: async () => ({ ...intent }),
+      findSucceededPaymentIntentByJob: notUsed,
     };
     const { getServerMarketplace } = await import("./marketplace.server");
     const marketplace = getServerMarketplace();

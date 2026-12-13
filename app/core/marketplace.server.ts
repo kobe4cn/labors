@@ -105,6 +105,7 @@ function buildServerPaymentGateway(): PaymentGateway {
       payout: unavailable,
       createPaymentIntent: unavailable,
       getPaymentIntent: unavailable,
+      findSucceededPaymentIntentByJob: unavailable,
       refund: unavailable,
     };
   }

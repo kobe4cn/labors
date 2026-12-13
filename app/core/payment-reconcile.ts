@@ -5,7 +5,10 @@
 // 单也是）或 canceled 走 failJobPayment（转 paymentFailed、不记账）。
 // 作为 payments.stripe.webhook 的兜底对账，不直接判失败：其余状态
 // （processing、requires_action、requires_confirmation、requires_capture）
-// 不是终态，不动、下一轮再查。超时时长是
+// 不是终态，不动、下一轮再查。付款记录还没有 intent id 时（succeeded
+// webhook 比 setJobPaymentIntent 落库先到的竞态，#1034 审查发现），按
+// Job 向网关找已扣款的意图，找得到且对得上本单就补记再推进。
+// 超时时长是
 // min(Time Window 开始, 进入待付款 + 24h)：进入待付款的时间用
 // job.publishedAt（Job 落库即待付款），不用 JobPayment.createdAt——PG 与
 // Fake 写的都是 new Date()，不走注入时钟，测不出边界。
@@ -58,8 +61,25 @@ export function paymentReconcileRule(deps: {
         const payment = await deps.repo.getJobPayment(job.id);
         const intentId = payment?.paymentIntentId;
         if (intentId === undefined) {
-          // 付款记录不存在或还没拿到 intent：对不了账也不瞎猜，不改
-          // 状态，告警交给人看。整行只有 jobId，不含金额与个人数据。
+          // #1034 审查发现的竞态（#1033 上 2026-12-13 的评论）：带
+          // customer 的 off_session 扣款在创建意图时同步完成，succeeded
+          // webhook 可能比 setJobPaymentIntent 落库先到——webhook 对不上
+          // 记录只告警返回 200，Stripe 不再重投，单会一直停在这里。
+          // 按 jobId 把已扣款的意图找回来：补记 intent 再 confirm，不把
+          // 这笔正常付款当成「对不上」。找回的意图 metadata.jobId 必须
+          // 对得上本单（查询实现漏水时不推进别人的单）。
+          if (payment !== undefined) {
+            const found =
+              await deps.payments.findSucceededPaymentIntentByJob(job.id);
+            if (found !== undefined && found.jobId === job.id) {
+              await deps.repo.setJobPaymentIntent(job.id, found.id);
+              await deps.settle().confirmJobPayment(job.id, found.id);
+              continue;
+            }
+          }
+          // 网关上也没有已扣款的意图（没付过款，或查询抛错——抛错走
+          // 下面的 catch 记 payment-reconcile-error）：对不了账也不瞎猜，
+          // 不改状态，告警交给人看。整行只有 jobId，不含金额与个人数据。
           opsAlert("payment-reconcile-no-intent", { jobId: job.id });
           continue;
         }
