@@ -877,6 +877,29 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (changed === undefined) {
         throw new Error(`job ${jobId} is no longer open`);
       }
+      // 加价重开 Priority Window（#745）：每次加价都重开一次（#15 的
+      // 决定），按改价时刻重新起算、只开 Priority Window（算与存的口径
+      // 同发布时，见 open-phase-candidates）。降价（及价格不变、上面已
+      // 抛错）不写，阶段记录保持原样。写在改价事务成功之后、不进事务：
+      // 扣款失败在上面 charge 就抛出，不会留下新阶段；这里出错时钱已
+      // 扣、价已改，抛错会让调用方误以为改价失败，所以只记日志不抛
+      // （口径同 publishJob），没有阶段记录的 Job 按直接公开处理。
+      // 动态 import 的原因同 publishJob：本模块打进前端包，候选判定
+      // 连带 nz-suburbs 大表不能静态引入。
+      if (price > job.price) {
+        try {
+          const { openPhaseForReprice } = await import(
+            "./open-phase-candidates"
+          );
+          const phase = await openPhaseForReprice(repo, job, now);
+          await repo.saveJobOpenPhase(job.id, phase);
+        } catch (phaseError) {
+          // 日志只写 jobId 与错误名，不写个人数据（口径同 publishJob）。
+          const errorName =
+            phaseError instanceof Error ? phaseError.name : typeof phaseError;
+          console.error(`open phase for repriced job ${job.id}: ${errorName}`);
+        }
+      }
       return changed;
     },
 

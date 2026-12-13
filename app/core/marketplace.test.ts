@@ -5,6 +5,10 @@ import {
   REMINDER_BEFORE_MS,
   REWORK_WINDOW_MS,
 } from "./acceptance";
+import {
+  AdditionalBonusInputError,
+  AdditionalBonusWorkerNotFoundError,
+} from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
 import {
   DEFAULT_SERVICE_FEE_RATE,
@@ -55,6 +59,7 @@ import type {
   PhotoStore,
   SmsSender,
   TierRule,
+  UserRole,
   WorkerProfile,
 } from "./ports";
 import { CategoryNotFoundError } from "./ports";
@@ -839,88 +844,89 @@ describe("publishJob", () => {
   });
 });
 
+// 候选 Worker 的基准资料（照 worker-visibility.test.ts 的 baseProfile）：
+// 家在 Mount Eden / Auckland，离基准 Job 的 Ōtāhuhu 约 10.51 km，半径 15
+// 在 Service Area 内、半径 10 在外；categoryIds 带 publishInput 的
+// test-zero-fee，Job 不要求 Equipment，空列表即满足。
+// （#745 起提到模块层：publishJob 开放阶段与 changeJobPrice 重开共用。）
+function candidateProfile(
+  overrides: Partial<WorkerProfile> = {},
+): WorkerProfile {
+  return {
+    userId: "w-cand",
+    homeSuburb: "Mount Eden",
+    homeCity: "Auckland",
+    radiusKm: 15,
+    categoryIds: [ZERO_FEE_CATEGORY_ID],
+    equipment: [],
+    ...overrides,
+  };
+}
+
+/** 基准 Job：publishInput 加 Ōtāhuhu 地址，候选可见性按它判定（ADR 0009）。 */
+function candidateJobInput(): PublishJobInput {
+  return {
+    ...publishInput("r1"),
+    address: {
+      street: "2/15 Queen St",
+      suburb: "Ōtāhuhu",
+      city: "Auckland",
+      postcode: "1062",
+    },
+  };
+}
+
+// 四档门槛归零、senior / certified 要求 Credential 的规则（写法照
+// 「并发上限按 tier_rules 即时生效」#482 的 saveTierRules 用例）：
+// 持有效 Credential 的 Worker 判到 certified（senior / certified 都算
+// Priority 候选），没有 Credential 的最高 skilled，不会跟着变候选。
+// 改过规则的用例在 finally 恢复默认。
+function credentialGatedTierRules(): TierRule[] {
+  return DEFAULT_TIER_RULES.map((rule) => ({
+    ...rule,
+    minCompletedJobs: 0,
+    minAverageRating: null,
+    requiresCredential: rule.tier === "senior" || rule.tier === "certified",
+  }));
+}
+
+/** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
+async function grantCertifiedCredential(
+  repo: InMemoryRepository,
+  workerId: string,
+  id: string,
+): Promise<void> {
+  await repo.createWorkerCredential({
+    id,
+    workerId,
+    typeId: "electrician",
+    licenceNumber: `EW-${id}`,
+    photoRef: `photo-${id}`,
+    status: "verified",
+    expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: NOW,
+    submittedAt: NOW,
+  });
+}
+
+// 期望值统一按 computeOpenPhases（#736）算：发布时刻 NOW、Time Window
+// 开始 12-09 08:00——24 小时 lead，40 分钟的阶段不触发压缩。
+function expectedPhase(
+  config: OpenPhaseConfig,
+  hasFavoriteCandidates: boolean,
+  hasPriorityCandidates: boolean,
+): JobOpenPhase {
+  return computeOpenPhases({
+    publishedAt: NOW,
+    timeWindowStart: validTimeWindow().start,
+    config,
+    hasFavoriteCandidates,
+    hasPriorityCandidates,
+  });
+}
+
 describe("publishJob 开放阶段（#741）", () => {
-  // 候选 Worker 的基准资料（照 worker-visibility.test.ts 的 baseProfile）：
-  // 家在 Mount Eden / Auckland，离基准 Job 的 Ōtāhuhu 约 10.51 km，半径 15
-  // 在 Service Area 内、半径 10 在外；categoryIds 带 publishInput 的
-  // test-zero-fee，Job 不要求 Equipment，空列表即满足。
-  function candidateProfile(
-    overrides: Partial<WorkerProfile> = {},
-  ): WorkerProfile {
-    return {
-      userId: "w-cand",
-      homeSuburb: "Mount Eden",
-      homeCity: "Auckland",
-      radiusKm: 15,
-      categoryIds: [ZERO_FEE_CATEGORY_ID],
-      equipment: [],
-      ...overrides,
-    };
-  }
-
-  /** 基准 Job：publishInput 加 Ōtāhuhu 地址，候选可见性按它判定（ADR 0009）。 */
-  function candidateJobInput(): PublishJobInput {
-    return {
-      ...publishInput("r1"),
-      address: {
-        street: "2/15 Queen St",
-        suburb: "Ōtāhuhu",
-        city: "Auckland",
-        postcode: "1062",
-      },
-    };
-  }
-
-  // 四档门槛归零、senior / certified 要求 Credential 的规则（写法照
-  // 「并发上限按 tier_rules 即时生效」#482 的 saveTierRules 用例）：
-  // 持有效 Credential 的 Worker 判到 certified（senior / certified 都算
-  // Priority 候选），没有 Credential 的最高 skilled，不会跟着变候选。
-  // 改过规则的用例在 finally 恢复默认。
-  function credentialGatedTierRules(): TierRule[] {
-    return DEFAULT_TIER_RULES.map((rule) => ({
-      ...rule,
-      minCompletedJobs: 0,
-      minAverageRating: null,
-      requiresCredential: rule.tier === "senior" || rule.tier === "certified",
-    }));
-  }
-
-  /** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
-  async function grantCertifiedCredential(
-    repo: InMemoryRepository,
-    workerId: string,
-    id: string,
-  ): Promise<void> {
-    await repo.createWorkerCredential({
-      id,
-      workerId,
-      typeId: "electrician",
-      licenceNumber: `EW-${id}`,
-      photoRef: `photo-${id}`,
-      status: "verified",
-      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
-      reviewedBy: "operator-1",
-      reviewedAt: NOW,
-      submittedAt: NOW,
-    });
-  }
-
-  // 期望值统一按 computeOpenPhases（#736）算：发布时刻 NOW、Time Window
-  // 开始 12-09 08:00——24 小时 lead，40 分钟的阶段不触发压缩。
-  function expectedPhase(
-    config: OpenPhaseConfig,
-    hasFavoriteCandidates: boolean,
-    hasPriorityCandidates: boolean,
-  ): JobOpenPhase {
-    return computeOpenPhases({
-      publishedAt: NOW,
-      timeWindowStart: validTimeWindow().start,
-      config,
-      hasFavoriteCandidates,
-      hasPriorityCandidates,
-    });
-  }
-
   it("两类候选都有：记录等于 computeOpenPhases 按当时（默认）配置算出的结果——favorite 30 分钟、顺接 Priority 10 分钟", async () => {
     const { repo, marketplace } = await setup();
     // r1 的 favorite：可见（半径 15 > 10.51 km）。
@@ -4392,6 +4398,184 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
     expect(await marketplace.getLedger()).toHaveLength(2);
     // 校验在扣款前；发布也只创建 PaymentIntent 不 charge，非法输入没有扣款
     expect(payments.charges).toHaveLength(0);
+  });
+
+  // 加价重开 Priority Window（#745）：以下用例都用 candidateJobInput
+  // （带 Ōtāhuhu 地址）让候选 Worker 可见；改过 tier 规则的在 finally
+  // 恢复。NOW 是 2026-12-08T08:00Z，Time Window 从 12-09 08:00 开始，
+  // 24 小时 lead，阶段不触发压缩。
+  it("加价重开：以改价时刻重新起算，只开 Priority Window（有 Priority 候选时 favoriteUntil = 改价时刻、priorityUntil = 改价时刻 + 10 分钟）", async () => {
+    const { repo, marketplace, clock } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+    await grantCertifiedCredential(repo, "w-senior", "wc-745-a");
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+      // 发布时的阶段：只有 Priority 候选（没有 Favorite），Priority Window
+      // 顺接发布时刻。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+      // 重开以改价时刻（NOW + 1 分钟）为起点，Favorite 专属期不再有。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+      });
+      // 改价本身照旧成功（Job 仍 open、价格已更新）。
+      expect((await marketplace.getJob(job.id))?.status).toBe("open");
+      expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("连续两次加价：每次都重开，第二次以第二次的改价时刻为准", async () => {
+    const { repo, marketplace, clock } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+    await grantCertifiedCredential(repo, "w-senior", "wc-745-b");
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 15_000);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 60_000),
+        priorityUntil: new Date(NOW.getTime() + 60_000 + 10 * 60_000),
+      });
+
+      clock.advance(60_000);
+      await marketplace.changeJobPrice("r1", job.id, 20_000);
+      // 第二次重开覆盖第一次的记录：起点是第二次的改价时刻（NOW + 2 分钟）。
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 2 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 2 * 60_000 + 10 * 60_000),
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("没有 Priority 候选时重开不出 Priority Window（priorityUntil = 改价时刻）；原来的 Favorite 专属期被提前结束（票面决定）", async () => {
+    const { repo, marketplace, clock } = await setup();
+    // 只有 Favorite 候选（默认规则下 newcomer Worker 不算 Priority 候选）。
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+
+    const job = await marketplace.publishJob(candidateJobInput());
+    // 发布时的阶段：Favorite 专属期 30 分钟，Priority 段跳过。
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(
+      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false),
+    );
+
+    clock.advance(60_000);
+    await marketplace.changeJobPrice("r1", job.id, 20_000);
+
+    // 重开只考虑 Priority Window：没有 Priority 候选时两段都是 0——
+    // favoriteUntil = 改价时刻（原专属期 NOW + 30 分钟还没到，被提前
+    // 结束），priorityUntil 也是改价时刻，Job 即刻对全体公开。
+    expect(await repo.getJobOpenPhase(job.id)).toEqual({
+      favoriteUntil: new Date(NOW.getTime() + 60_000),
+      priorityUntil: new Date(NOW.getTime() + 60_000),
+    });
+  });
+
+  it("重开的 Priority Window 同样压缩：离 Time Window 开始不足 10 分钟时缩到 lead − 1 小时，不足 1 小时直接公开", async () => {
+    const { repo, marketplace, clock } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+    await grantCertifiedCredential(repo, "w-senior", "wc-745-c");
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      // Time Window 开始距改价时刻 64 分钟：可用 4 分钟 < Priority 10 分钟，
+      // Priority Window 压缩到 4 分钟（截止 = 开始前 1 小时 = NOW + 5 分钟）。
+      const tight = await marketplace.publishJob({
+        ...candidateJobInput(),
+        timeWindow: {
+          start: new Date(NOW.getTime() + 65 * 60_000),
+          end: new Date(NOW.getTime() + 4 * 3600_000),
+        },
+      });
+      clock.advance(60_000);
+      const repriceAt = new Date(NOW.getTime() + 60_000);
+      await marketplace.changeJobPrice("r1", tight.id, 20_000);
+      expect(await repo.getJobOpenPhase(tight.id)).toEqual({
+        favoriteUntil: repriceAt,
+        priorityUntil: new Date(repriceAt.getTime() + 4 * 60_000),
+      });
+
+      // 开始距改价时刻不足 1 小时：两段都是 0，直接公开。
+      const tooClose = await marketplace.publishJob({
+        ...candidateJobInput(),
+        timeWindow: {
+          start: new Date(NOW.getTime() + 100 * 60_000),
+          end: new Date(NOW.getTime() + 5 * 3600_000),
+        },
+      });
+      clock.advance(45 * 60_000);
+      const lateRepriceAt = new Date(NOW.getTime() + 46 * 60_000);
+      await marketplace.changeJobPrice("r1", tooClose.id, 25_000);
+      expect(await repo.getJobOpenPhase(tooClose.id)).toEqual({
+        favoriteUntil: lateRepriceAt,
+        priorityUntil: lateRepriceAt,
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("降价：阶段记录不变", async () => {
+    const { repo, marketplace, clock } = await setup();
+    // 只有 Favorite 候选，让发布时的阶段非平凡（专属期还有 30 分钟）。
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-fav" }));
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+
+    const job = await marketplace.publishJob(candidateJobInput());
+    const before = await repo.getJobOpenPhase(job.id);
+    assert(before !== undefined);
+
+    clock.advance(60_000);
+    await marketplace.changeJobPrice("r1", job.id, 6_000);
+
+    // 降价不重开：仍是发布时那条（favoriteUntil 还在未来）。
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(before);
+    expect(await repo.getJobOpenPhase(job.id)).toEqual(
+      expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, true, false),
+    );
+  });
+
+  it("网关扣款失败：阶段记录不变（照「网关扣款失败：价格和账本都不动」写法）", async () => {
+    const { repo, marketplace, payments, clock } = await setup();
+    await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
+    await grantCertifiedCredential(repo, "w-senior", "wc-745-d");
+    try {
+      await repo.saveTierRules(credentialGatedTierRules());
+
+      const job = await marketplace.publishJob(candidateJobInput());
+      const before = await repo.getJobOpenPhase(job.id);
+      assert(before !== undefined);
+
+      // 拨一分钟：否则重开算出的阶段与发布时那条相同，阶段被错写也测不出
+      clock.advance(60_000);
+      payments.failNextCharge();
+      await expect(
+        marketplace.changeJobPrice("r1", job.id, 20_000),
+      ).rejects.toThrow(/charge failed/);
+
+      expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(before);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual(
+        expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
+      );
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 });
 
@@ -9548,6 +9732,202 @@ describe("advanceToNow / runPayout", () => {
     expect(payouts).toHaveLength(1);
     expect(payouts[0].lines.map((l) => l.amount)).toEqual([10_000]);
     expect(balances(await marketplace.getLedger()).get("PAYABLE:w1")).toBe(0);
+  });
+});
+
+describe("grantAdditionalBonus（#161）", () => {
+  /**
+   * grantAdditionalBonus 查库核对目标角色（fake 不查外键），用例先造
+   * 好账号；手机号各不相同（撞唯一约束会抛）。
+   */
+  async function createUser(
+    repo: InMemoryRepository,
+    id: string,
+    role: UserRole,
+  ) {
+    await repo.createUser({ id, phone: `+642199${id}`, role });
+  }
+
+  /** 与 runPayout 用例同一个夹具：账本追加一条 Worker 未结 Recovery。 */
+  async function oweRecovery(repo: InMemoryRepository, workerId: string) {
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: `RECOVERY:${workerId}`,
+      to: "GUARANTEE",
+      amount: 8_000,
+      memo: "Recovery for warranty claim (test fixture)",
+    });
+  }
+
+  it("发放成功：账本多一条 BONUS → PAYABLE:<workerId>（不带 jobId），operatorId 记录调用方；下一次 runPayout 把 Bonus 一起打出，只有 Bonus 没有 Job 应付也能打出", async () => {
+    const { marketplace, repo, payments } = await setup();
+    await createUser(repo, "w1", "worker");
+
+    const bonus = await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "25.50",
+      "周末加班",
+    );
+
+    expect(bonus).toMatchObject({
+      workerId: "w1",
+      amount: 2_550,
+      reason: "周末加班",
+      operatorId: "op-1",
+    });
+    const entries = await marketplace.getLedger();
+    // Bonus 这一条：平台专户 BONUS 出资，不挂 Job（ADR 0004 边界 2）
+    expect(entries.at(-1)).toMatchObject({
+      from: "BONUS",
+      to: "PAYABLE:w1",
+      amount: 2_550,
+    });
+    expect(entries.at(-1)?.jobId).toBeUndefined();
+
+    const payout = await marketplace.runPayout("op-2");
+
+    expect(payout.lines).toEqual([
+      { workerId: "w1", amount: 2_550, reference: "payout-1", recovered: 0 },
+    ]);
+    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 2_550 }]);
+  });
+
+  it("打完后再 runPayout：抛 NothingToPayError，批次与账本条数不变（Bonus 的 PAYABLE 已清零）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "25.50", "周末加班");
+    await marketplace.runPayout("op-1");
+    const ledgerCount = (await marketplace.getLedger()).length;
+
+    await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+
+    expect(await marketplace.listPayouts()).toHaveLength(1);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerCount);
+  });
+
+  it("Bonus 与同一 Worker 的 Job 应付合并成一行打出（批次金额 = 应付 + Bonus）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    // acceptedJob 在本 describe 外层不可见，这里用完整链路：发布价
+    // 10_000（零费率 Category），Acceptance 后 PAYABLE:w1 = 10_000。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 10_000,
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.accept("r1", assignment.id);
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+
+    const payout = await marketplace.runPayout("op-2");
+
+    expect(payout.lines).toEqual([
+      { workerId: "w1", amount: 12_000, reference: "payout-1", recovered: 0 },
+    ]);
+  });
+
+  it("Worker 有未结 Recovery 时 Bonus 照现有规则被扣（决定 3A）：扣减额 = min(未结, floor(应付 × 50%))", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    await oweRecovery(repo, "w1");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+
+    const payout = await marketplace.runPayout("op-2");
+
+    // 应付 2_000，扣 min(8_000, floor(2_000 / 2)) = 1_000
+    expect(payout.lines).toEqual([
+      {
+        workerId: "w1",
+        amount: 1_000,
+        reference: "payout-1",
+        recovered: 1_000,
+      },
+    ]);
+    // 扣回的账照常记：PAYABLE:w1 → RECOVERY:w1
+    expect(balances(await marketplace.getLedger()).get("RECOVERY:w1")).toBe(
+      -7_000,
+    );
+  });
+
+  it("金额不合格（0 / 负数 / 超上限 / 非十进制 / 非字符串）抛 AdditionalBonusInputError，账本与 Bonus 记录不变", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+    const bonusesBefore = await repo.listAdditionalBonuses();
+
+    for (const amount of ["0", "-1", "1000.01", "abc", "1e3", 42]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", "w1", amount, "加班"),
+      ).rejects.toBeInstanceOf(AdditionalBonusInputError);
+    }
+
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual(bonusesBefore);
+  });
+
+  it("原因不合格（空白 / 超长 / 含 NUL）抛 AdditionalBonusInputError 不写库；两端空白按 trim 后入库", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    for (const reason of ["", "   ", "あ".repeat(501), "加班\u0000"]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", reason),
+      ).rejects.toBeInstanceOf(AdditionalBonusInputError);
+    }
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
+
+    // 合法对照：原因 trim 后入库，TAB/LF/CR 保留
+    const bonus = await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "20.00",
+      "  周末加班\t第二行\n",
+    );
+    expect(bonus.reason).toBe("周末加班\t第二行");
+  });
+
+  it("workerId 形状不对 / 用户不存在 / 不是 worker（Requester、Operator）抛 AdditionalBonusWorkerNotFoundError，不写库", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "someone", "requester");
+    await createUser(repo, "op-9", "operator");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    // 形状不对的串（控制字符 / 斜杠 / 非字符串）在进仓库前按「形状
+    // 不对」拒：断言具体 reason（fake 查不到同样会报 not found，删掉
+    // 形状关卡这条会变红）
+    for (const workerId of ["w\u00001", "w1/..", 42]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+      ).rejects.toThrow(/invalid id shape/);
+    }
+    await expect(
+      marketplace.grantAdditionalBonus(
+        "op-1",
+        "no-such-worker",
+        "20.00",
+        "加班",
+      ),
+    ).rejects.toBeInstanceOf(AdditionalBonusWorkerNotFoundError);
+    // 角色不符：Requester / Operator 都不能收 Bonus
+    for (const workerId of ["someone", "op-9"]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+      ).rejects.toThrow(/has role/);
+    }
+
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
   });
 });
 

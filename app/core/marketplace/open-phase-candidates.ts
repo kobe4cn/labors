@@ -115,3 +115,39 @@ export async function openPhaseForNewJob(
     hasPriorityCandidates: hasPriority,
   });
 }
+
+/**
+ * 加价重开 Priority Window（#745）时的阶段计算：以改价时刻为起点重新
+ * 起算，但只开 Priority Window——Favorite 专属期不再有
+ * （hasFavoriteCandidates 固定 false，favoriteUntil 因此等于改价时刻，
+ * 原来的专属期没结束也提前结束，票面决定），Priority Window 按
+ * computeOpenPhases 照常压缩（离 Time Window 开始不足 1 小时直接公开，
+ * 不足 10 分钟缩到 lead − 1 小时）；没有 Priority 候选时 priorityUntil
+ * 也等于改价时刻（阶段即结束，重开不出窗口）。配置读改价当时的，每次读
+ * 库不缓存（多实例约束）。
+ */
+export async function openPhaseForReprice(
+  repo: Pick<
+    Repository,
+    | "getOpenPhaseConfig"
+    | "listWorkerProfiles"
+    | "listRequesterMarks"
+    | "listTierRules"
+    | "workerTierStats"
+    | "listWorkerCredentials"
+  >,
+  job: Job,
+  now: Date,
+): Promise<JobOpenPhase> {
+  const [config, hasPriority] = await Promise.all([
+    repo.getOpenPhaseConfig(),
+    hasPriorityCandidates(repo, job, now),
+  ]);
+  return computeOpenPhases({
+    publishedAt: now,
+    timeWindowStart: job.timeWindow.start,
+    config,
+    hasFavoriteCandidates: false,
+    hasPriorityCandidates: hasPriority,
+  });
+}

@@ -280,6 +280,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       lang,
     );
   }
+  // 最近一次打回（#1173）：rejections 非空时只取最后一条（Rework 重交
+  // 会再打回，Worker 要看的是最新意见）。原因按阅读者语言取译文，串行
+  // await（#806）；照片只下发 /photos/<ref> 的 src（同完工照片）。
+  // evidencePhotoRefs 是打回时完工照片的快照（#321），不是打回照片，
+  // 不下发；打回没有定位，页面照片不渲染水印文字层。
+  let lastRejection: {
+    reason: string;
+    reasonLang: string;
+    translatedReason?: string;
+    photos: Array<{ src: string }>;
+  } | null = null;
+  if (assignment.rejections.length > 0) {
+    const rejection = assignment.rejections[assignment.rejections.length - 1];
+    const translatedReason = await translateContent(rejection.reason, lang);
+    lastRejection = {
+      reason: rejection.reason.text,
+      reasonLang: rejection.reason.lang,
+      ...(translatedReason === undefined ? {} : { translatedReason }),
+      photos: rejection.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
+    };
+  }
   return {
     lang,
     title: job.title,
@@ -304,6 +325,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
             translatedNote,
             location: geoFixData(assignment.evidence.location),
           },
+    lastRejection,
     warrantyEndDate,
     myRating,
     canRate,
@@ -874,7 +896,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, beforePhotos, evidence, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1154,6 +1176,36 @@ export default function WorkerAssignmentPage() {
               original={evidence.note}
               translated={evidence.translatedNote}
             />
+          </div>
+        </Card>
+      )}
+      {/* 最近一次打回（#1173）：Requester 打回后 Worker 在这里看到原因
+          （原文 / 译文，TranslatedText）与打回照片；打回照片没有定位
+          （Rejection 不带 location），showNoLocation=false 时不渲染
+          文字层（同 Worker 自己的照片）。 */}
+      {lastRejection !== null && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.lastRejection.title")}
+          </h3>
+          <div className="mt-3 text-sm">
+            <TranslatedText
+              lang={lang}
+              original={lastRejection.reason}
+              translated={lastRejection.translatedReason}
+            />
+          </div>
+          <div className="mt-2 flex flex-col gap-2">
+            {lastRejection.photos.map((photo) => (
+              <PhotoWatermark
+                key={photo.src}
+                src={photo.src}
+                alt={t(lang, "worker.assignment.lastRejection.photoAlt")}
+                location={undefined}
+                lang={lang}
+                showNoLocation={false}
+              />
+            ))}
           </div>
         </Card>
       )}
