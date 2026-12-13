@@ -11,6 +11,7 @@
 import { existsSync } from "node:fs";
 
 import { getServerMarketplace } from "../core/marketplace.server";
+import { opsAlert } from "../core/ops-alert";
 import {
   isStripeSignatureError,
   parseStripeEvent,
@@ -29,7 +30,9 @@ function readWebhookSecret(): string | undefined {
   ) {
     process.loadEnvFile(".env");
   }
-  return process.env.STRIPE_WEBHOOK_SECRET;
+  // secret 常从 `stripe listen` 的输出或仪表盘复制进来，首尾容易带上
+  // 空白；签名比对对字节敏感，带空白等于每个请求都验签失败（#1032）。
+  return process.env.STRIPE_WEBHOOK_SECRET?.trim();
 }
 
 export async function action({
@@ -67,7 +70,8 @@ export async function action({
   } catch (error) {
     if (isStripeSignatureError(error)) {
       // 日志不写事件体和签名头：体里可能有账单地址、邮箱（#860 Watch out）。
-      console.warn("[stripe-webhook] 签名校验失败，已拒绝");
+      // 不在进程里计数（多实例），每失败一次打一行，阈值交给日志平台。
+      opsAlert("stripe-webhook-signature-invalid");
       return new Response(null, { status: 400 });
     }
     // 数据库等其他错误不 catch：500 让 Stripe 按它的重试策略重投。
