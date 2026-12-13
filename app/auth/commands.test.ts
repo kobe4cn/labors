@@ -739,6 +739,7 @@ describe("命令门面的角色收口", () => {
       expect(rejection.code).toBe("priceChanged");
     }
     expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
   });
 
   it("raiseDispute：Worker 在首次打回后自己能发起 Dispute", async () => {

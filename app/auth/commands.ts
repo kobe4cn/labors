@@ -1081,7 +1081,9 @@ export function commandsFor(
       ) {
         throw data(null, { status: 404 });
       }
-      return marketplace.grab(user.id, jobId, opts);
+      return marketplace.grab(user.id, jobId, {
+        expectedPrice: opts?.expectedPrice,
+      });
     },
     async checkIn(assignmentId, input) {
       denyIfNot("worker");
