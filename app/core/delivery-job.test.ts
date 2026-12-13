@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 
 import { normalizeDeliveryFields } from "./delivery-job";
-import { PublishJobRejectedError } from "./marketplace/jobs";
+import { PublishJobRejectedError } from "./publish-job-rejected";
 import {
   controlChars,
   emptyAndLong,

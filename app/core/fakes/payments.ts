@@ -120,6 +120,17 @@ export class FakePaymentGateway implements PaymentGateway {
     return { ...this.findIntent(id) };
   }
 
+  async findSucceededPaymentIntentByJob(
+    jobId: string,
+  ): Promise<PaymentIntentInfo | undefined> {
+    // 兜底对账（#1033）用。Fake 每个 Job 至多一条意图
+    //（createPaymentIntent 按 jobId 去重），没有成功的就 undefined。
+    const intent = this.paymentIntents.find(
+      (item) => item.jobId === jobId && item.status === "succeeded",
+    );
+    return intent === undefined ? undefined : { ...intent };
+  }
+
   /** 把收款意图标记为 succeeded（模拟付款成功）。 */
   async succeed(id: string): Promise<void> {
     this.setStatus(id, "succeeded");

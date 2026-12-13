@@ -7,7 +7,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.shell.mobileNavLabel": "Requester 手机导航",
   "requester.jobs.metaTitle": "我的工单 · Labors",
   "requester.jobs.title": "我的工单",
-  "requester.jobs.description": "你发布的所有工单，最新的在最前面。",
+  // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
+  // 只说「你发布的」：#1163 改成涵盖组织单的说法。Organization 按术语表当
+  // 专有词保留英文。
+  "requester.jobs.description": "你和所在 Organization 发布的工单，最新的在最前面。",
   "requester.jobs.column.title": "标题",
   "requester.jobs.column.status": "状态",
   // Organization 名下的 Job 的名称列（#985，ADR 0007）：Organization 按术语表
@@ -246,6 +249,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 标记 / 取消撞上 Assignment 变化（如 Abandonment 后回 open）的 409。
   "requester.jobDetail.workerMark.conflict":
     "这位 Worker 已无法在这里标记，刷新后查看最新状态。",
+  // 个人 Requester 的付款页（#1011，#520 拆）：三行金额的标签复用术语键
+  // （common.term.*、common.price.total，同详情页的 priceLabels）。
+  "requester.pay.metaTitle": "支付这一单 · Labors",
+  "requester.pay.title": "支付这一单",
+  "requester.pay.description": "付款前请核对以下金额。",
 };
 
 export default zhCN;
