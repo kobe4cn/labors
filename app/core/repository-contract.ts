@@ -3205,6 +3205,25 @@ export function repositoryContract(
         average: (4 + 5 + 1) / 3,
         count: 3,
       });
+      // 边界：只收到过 raterSide = worker 评分的被评方（requester-1）——
+      // workerTierStats 是零统计，ratingSummaryFor 照常计入。
+      await repo.saveRating({
+        assignmentId: first.id,
+        raterSide: "worker",
+        raterId: "worker-1",
+        rateeId: "requester-1",
+        score: 3,
+        createdAt: PUBLISHED_AT,
+      });
+      expect(await repo.workerTierStats("requester-1")).toEqual({
+        completedJobs: 0,
+        averageRating: null,
+        ratingCount: 0,
+      });
+      expect(await repo.ratingSummaryFor("requester-1")).toEqual({
+        average: 3,
+        count: 1,
+      });
     });
 
     // 调用方传来的 workerId 直接进仓库（同 ratingSummaryFor，#325）：

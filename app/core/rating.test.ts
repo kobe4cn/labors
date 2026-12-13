@@ -443,6 +443,23 @@ describe("marketplace 组装接线（#587）", () => {
     });
   });
 
+  it("marketplace.rateAssignment 把组装层的 Clock 传给 core：createdAt 等于 clock.now()（#977）", async () => {
+    const { marketplace, clock, assignment } = await acceptedCtx();
+    // 拨到与 T0、与真实当前时刻都不同的时间：组装层若改传系统时钟或
+    // 内部 new Date()，createdAt 就对不上。
+    const ratingTime = new Date("2026-12-12T10:45:00.000Z");
+    clock.set(ratingTime);
+
+    const rating = await marketplace.rateAssignment({
+      raterId: "w1",
+      side: "worker",
+      assignmentId: assignment.id,
+      score: 4,
+    });
+
+    expect(rating.createdAt).toEqual(ratingTime);
+  });
+
   it("marketplace.getRating 读回该方评分；另一方没评返回 undefined（#588）", async () => {
     const { marketplace, assignment } = await acceptedCtx();
 
