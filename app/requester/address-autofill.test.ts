@@ -278,29 +278,44 @@ describe("parseSuggestions", () => {
 
 // #1071 部分 1（原 #1071，#969 拆 3/5）：suggest 是防抖 + 在途的，响应回来
 // 时街道可能已经删短、或用户已选中候选——下拉显隐不能只看「有没有候选」，
-// 还要「当前街道仍等于发起那次查询的 query」。规则落在纯函数里（无 jsdom，
-// 时序测不了），页面只做胶水。
+// 还要「当前街道仍等于发起那次查询的 query」。#1098 拆 1（#1155）：新一轮
+// suggest 在途时下拉收起，不再展开显示上一轮的旧候选。规则落在纯函数里
+// （无 jsdom，时序测不了），页面只做胶水。
 describe("shouldShowSuggestions", () => {
   it("当前街道 trim 后 ≥3 且等于发起 query：显示", () => {
-    expect(shouldShowSuggestions("1 Main St", "1 Main St")).toBe(true);
+    expect(shouldShowSuggestions("1 Main St", "1 Main St", false)).toBe(true);
   });
 
   it("前后有空白：按 trim 后比较（发起的 query 本来就是 trim 后的）", () => {
-    expect(shouldShowSuggestions("  1 Main St  ", "1 Main St")).toBe(true);
+    expect(shouldShowSuggestions("  1 Main St  ", "1 Main St", false)).toBe(
+      true,
+    );
   });
 
   it("删到 3 个字符以下：不显示（晚到的 suggest 不把下拉弹出来）", () => {
-    expect(shouldShowSuggestions("1 M", "1 Main St")).toBe(false);
-    expect(shouldShowSuggestions("   ", "1 Main St")).toBe(false);
-    expect(shouldShowSuggestions("", "1 Main St")).toBe(false);
+    expect(shouldShowSuggestions("1 M", "1 Main St", false)).toBe(false);
+    expect(shouldShowSuggestions("   ", "1 Main St", false)).toBe(false);
+    expect(shouldShowSuggestions("", "1 Main St", false)).toBe(false);
   });
 
   it("≥3 但已不等于发起 query（用户继续输入）：不显示", () => {
-    expect(shouldShowSuggestions("1 Main Street", "1 Main St")).toBe(false);
+    expect(shouldShowSuggestions("1 Main Street", "1 Main St", false)).toBe(
+      false,
+    );
   });
 
   it("query 为 undefined（选中候选、Esc、失焦后让 ref 失效）：不显示——在途的 suggest 晚到也不弹", () => {
-    expect(shouldShowSuggestions("1 Main St", undefined)).toBe(false);
+    expect(shouldShowSuggestions("1 Main St", undefined, false)).toBe(false);
+  });
+
+  it("suggest 在途：不显示——即使街道仍等于发起的 query，也不显示上一轮的旧候选", () => {
+    expect(shouldShowSuggestions("1 Main St", "1 Main St", true)).toBe(false);
+  });
+
+  it("suggest 在途且街道已不等于发起 query：不显示", () => {
+    expect(shouldShowSuggestions("1 Main Street", "1 Main St", true)).toBe(
+      false,
+    );
   });
 });
 
