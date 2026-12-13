@@ -13,6 +13,9 @@
 //   以 Organization 名义）/
 //   raiseWarrantyClaim（可选以 Organization 名义）/
 //   confirmWarrantyRepair（可选以 Organization 名义）/
+//   markWorker / unmarkWorker / listWorkerMarks（#874，个人名义把
+//   Worker 加入 Favorite / Block 或取消标记、查自己的标记：owner 固定
+//   是本人，不接受 onBehalfOf；目标不是 Worker 账号 404、kind 非法 400）；
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
@@ -58,6 +61,10 @@
 //   例外不适用）。Worker 缺 Job 所需有效 Credential 时，该 Job 同样
 //   不出现在可抢列表（#718，口径与 #624 的 Grab 门槛一致）：但 getJob
 //   仍能取到（详情页直开可见），grab 照旧被拒（credentialMissing）。
+//   被 Requester 标为 Block 的 Worker 看不到 TA 的 Job（#874，ADR 0009：
+//   按不存在处理，不向 Worker 透露被 Block）：不出现在可抢列表、getJob /
+//   grab 与不存在同样 undefined / 404，本单 Worker 例外（自己已接下的
+//   那一单仍可见，#738 的决定）；Requester / Operator 不受影响。
 //   getJobContact 只有 Worker 能调（#508）：
 //   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
@@ -125,7 +132,11 @@ import { isValidOrgId, isPlausibleUserId } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { jobViewFor } from "../core/job-view";
-import type { Marketplace, PublishJobInput } from "../core/marketplace";
+import {
+  RequesterMarkWorkerNotFoundError,
+  type Marketplace,
+  type PublishJobInput,
+} from "../core/marketplace";
 import type { Organizations } from "../core/organization";
 import {
   LastOrganizationAdminError,
@@ -146,6 +157,10 @@ import type {
   UserRole,
 } from "../core/ports";
 import { OrganizationMemberExistsError } from "../core/ports";
+import type {
+  RequesterMark,
+  RequesterMarkKind,
+} from "../core/ports/open-phase";
 import type {
   WarrantyClaim,
   WarrantyClaims,
@@ -425,6 +440,24 @@ export interface Commands {
    * 见，成员关系每次实时查）。
    */
   listOrganizationJobs(orgId: string): Promise<RequesterJobRow[]>;
+  /**
+   * 个人 Requester 把 Worker 标为 Favorite 或 Block（#874）：owner 固定
+   * 是会话用户（个人名义，不接受 onBehalfOf——Organization 的标记谁能
+   * 管理见 #740），同一 (owner, worker) 后写覆盖（含 kind 改变）。
+   * kind 非法 400；目标不是 Worker 账号（不存在、形状不对、角色不符）
+   * 404；一律不写库。
+   */
+  markWorker(workerId: string, kind: unknown): Promise<void>;
+  /**
+   * 个人 Requester 取消对 Worker 的标记（#874）：没有标记时是 no-op；
+   * owner 与目标校验同 markWorker（404 不写库）。
+   */
+  unmarkWorker(workerId: string): Promise<void>;
+  /**
+   * 个人 Requester 名下的全部标记（#874）：按 workerId 升序（端口契约），
+   * 原样返回端口的 RequesterMark（含 ownerId、createdAt）。
+   */
+  listWorkerMarks(): Promise<RequesterMark[]>;
   /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
@@ -560,6 +593,26 @@ function isMoneyVerdictKind(value: unknown): value is MoneyVerdictKind {
   return MONEY_VERDICT_KINDS.some((kind) => kind === value);
 }
 
+/** 标记种类的白名单（#874）：仓库 CHECK 只收 favorite / block，乱写的
+ * 值会冒成数据库错误，命令层先做白名单校验（写法同上）。 */
+const REQUESTER_MARK_KINDS = ["favorite", "block"] as const;
+
+function isRequesterMarkKind(value: unknown): value is RequesterMarkKind {
+  return REQUESTER_MARK_KINDS.some((kind) => kind === value);
+}
+
+/**
+ * core 的标记错误映射成 HTTP 状态（#874）：目标不是 Worker 账号（不
+ * 存在、形状不对、角色不符）404。其余错误原样抛出（写法同
+ * organizationErrorResponse）。
+ */
+function requesterMarkErrorResponse(error: unknown): unknown {
+  if (error instanceof RequesterMarkWorkerNotFoundError) {
+    return data(null, { status: 404 });
+  }
+  throw error;
+}
+
 /** 待付款 / 支付失败的 Job 对 Worker 按不存在处理（#581，ADR 0009；
  * 状态由来见 ADR 0010）：不出现在可抢列表（listOpenJobs 只回 open），
  * getJob / grab 与 Job 不存在同样返回 undefined / 404，不泄露原因。
@@ -658,10 +711,12 @@ export function commandsFor(
 
   /**
    * 按查看者取出可见的 Job 及其 Assignment（getJob 的可见性判定，
-   * getJobRequesterRating #592 起共用）。可见性来源是两张票：#387
+   * getJobRequesterRating #592 起共用）。可见性来源是三张票：#387
    * （Worker 查 Job 按 Service Area / Category / 装备过滤，本单
    * Worker 例外——Grab 之后即使改了 Service Area 也能看到自己那张
-   * 单）和 #581（待付款 / 支付失败的 Job 对 Worker 按不存在处理）。
+   * 单）、#581（待付款 / 支付失败的 Job 对 Worker 按不存在处理）和
+   * #874（被该 Requester 标为 Block 的 Worker 看不到 TA 的 Job，
+   * 本单 Worker 例外同样适用）。
    * 不可见与不存在同样返回 undefined，不泄露原因（隐私：不能据此
    * 推断出 Job 地址与 Worker 常驻 suburb 的距离）。只做可见性，地址
    * 裁剪（jobViewFor）和 Dispute 结案裁剪留给各命令自己。
@@ -681,13 +736,16 @@ export function commandsFor(
     }
     const assignment = await marketplace.getAssignmentForJob(jobId);
     // 本单 Worker 例外（#387）：Grab 之后即使改了 Service Area 也能看到
-    // 自己那张单（worker.assignments.$assignmentId 依赖这一点）。
+    // 自己那张单（worker.assignments.$assignmentId 依赖这一点）。Block
+    // 只挡「别人的单」（#874，#738 的决定）：判断放在同一个 if 里，被
+    // 该 Requester 标为 Block 的 Worker 自己已接下的那一单不受影响。
     if (user.role === "worker" && assignment?.workerId !== user.id) {
-      const [profile, { isJobVisibleToWorker }] = await Promise.all([
+      const [profile, { isJobVisibleToWorker }, blocked] = await Promise.all([
         marketplace.getWorkerProfile(user.id),
         import("../core/worker-visibility"),
+        marketplace.isBlockedBy(job.requesterId, user.id),
       ]);
-      if (!isJobVisibleToWorker(profile, job)) {
+      if (blocked || !isJobVisibleToWorker(profile, job)) {
         return undefined;
       }
     }
@@ -699,7 +757,9 @@ export function commandsFor(
    * （#490 起两份可见性过滤合成一份）：按 Service Area / Category / 装备
    * 过滤（#387，ADR 0009），再滤掉缺 Job 所需有效 Credential 的 Job
    * （#718，口径与 #624 的 Grab 门槛一致：validCredentialTypeIdsFor +
-   * missingCredentials），之后用 jobViewFor 裁剪地址。Credential 过滤
+   * missingCredentials），再滤掉被该 Job 的 Requester 标 Block 的
+   * （#874：getJob / grab 同样挡，见各自实现），之后用 jobViewFor 裁剪
+   * 地址。Credential 过滤
    * 只在列表做，getJob / grab 预检不走这里（详情页直开仍可见，
    * grab 照旧 credentialMissing，#183 决定 4）。列表、Worker 资料、
    * 有效 Credential 集合都只查一次，两个命令不重复查。动态 import 的
@@ -722,12 +782,32 @@ export function commandsFor(
           : Promise.resolve(new Set<string>()),
         import("../core/credential-requirement"),
       ]);
-    return jobs
+    const visible = jobs
       .filter((job) => isJobVisibleToWorker(profile, job))
       .filter(
         (job) => missingCredentials(job.requiredCredentials, valid).length === 0,
-      )
-      .map((job) => jobViewFor(user, job, undefined));
+      );
+    // Block 过滤（#874，ADR 0009：被 Block 的 Requester 的 Job 按不存在
+    // 处理）：按 job.requesterId 查标记（与标记的 owner 同口径，ADR
+    // 0007——Organization 的标记写进来就自动对 Member 发布的 Job 生效）。
+    // 同一请求里每个 requesterId 只查一次：局部 Map 存进行中的 Promise；
+    // 不跨请求缓存（多实例约定，取消 Block 要立即生效）。
+    const blockedBy = new Map<string, Promise<boolean>>();
+    const isBlockedRequester = (requesterId: string): Promise<boolean> => {
+      let check = blockedBy.get(requesterId);
+      if (check === undefined) {
+        check = marketplace.isBlockedBy(requesterId, user.id);
+        blockedBy.set(requesterId, check);
+      }
+      return check;
+    };
+    const allowed: Job[] = [];
+    for (const job of visible) {
+      if (!(await isBlockedRequester(job.requesterId))) {
+        allowed.push(job);
+      }
+    }
+    return allowed.map((job) => jobViewFor(user, job, undefined));
   }
 
   /**
@@ -855,7 +935,11 @@ export function commandsFor(
       if (
         job === undefined ||
         hiddenFromWorker(job) ||
-        !isJobVisibleToWorker(profile, job)
+        !isJobVisibleToWorker(profile, job) ||
+        // Block 门禁（#874）：与列表 / 详情同口径，被该 Job 的 Requester
+        // 标为 Block 的 Worker 按不存在处理（ADR 0009，不泄露被 Block）。
+        // 放在 marketplace.grab 之前拒绝，Job 状态才不变。
+        (await marketplace.isBlockedBy(job.requesterId, user.id))
       ) {
         throw data(null, { status: 404 });
       }
@@ -1269,6 +1353,32 @@ export function commandsFor(
       denyIfNot("requester");
       const id = await orgIdIfMember(orgId);
       return denyIfNoOrganizations().listJobRows(id);
+    },
+    // #874：顺序——先角色、再 kind 白名单（都校验完才进 core，保证不
+    // 写库），core 里核对目标是 Worker 账号。owner 固定是会话用户
+    // （个人名义），不走 requesterIdFor。
+    async markWorker(workerId, kind) {
+      denyIfNot("requester");
+      if (!isRequesterMarkKind(kind)) {
+        throw data(null, { status: 400 });
+      }
+      try {
+        await marketplace.markWorker(user.id, workerId, kind);
+      } catch (error) {
+        throw requesterMarkErrorResponse(error);
+      }
+    },
+    async unmarkWorker(workerId) {
+      denyIfNot("requester");
+      try {
+        await marketplace.unmarkWorker(user.id, workerId);
+      } catch (error) {
+        throw requesterMarkErrorResponse(error);
+      }
+    },
+    async listWorkerMarks() {
+      denyIfNot("requester");
+      return marketplace.listWorkerMarks(user.id);
     },
     async listChatMessages(assignmentId) {
       // 所有角色都能调：能不能看在核心 canViewAssignment（不在这层按
