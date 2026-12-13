@@ -481,40 +481,80 @@ describe("parseTierRulesForm：档位间单调性", () => {
 
 describe("parseTierRulesForm：newcomer 锁定", () => {
   // newcomer 是兜底档（一档都不满足时按它），门槛必须全空：字段级错误
-  // 落 outOfRange——值本身在全局范围内合法，只是不允许出现在这一档。
-  it("newcomer 完成单数非 0：outOfRange 落在 newcomer 字段", () => {
+  // 落专用码 newcomerLocked（#1159）——值本身在全局范围内合法，只是
+  // 不允许出现在这一档；且锁定字段的根因就是它，不再连带报 skilled 的
+  // 单调性错误。
+  it("newcomer 完成单数非 0：newcomerLocked 落在 newcomer 字段", () => {
     const result = parseTierRulesForm(
       formWith({ "newcomer.minCompletedJobs": "5" }),
     );
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.errors["newcomer.minCompletedJobs"]).toBe("outOfRange");
-      // 5 ≤ skilled 的 10，不牵动单调性。
+      expect(result.errors["newcomer.minCompletedJobs"]).toBe("newcomerLocked");
+      // 5 ≤ skilled 的 10，本来也不牵动单调性。
       expect(result.errors["skilled.minCompletedJobs"]).toBeUndefined();
     }
   });
 
-  it("newcomer 平均分不留空：outOfRange 落在 newcomer 字段（值本身合法）", () => {
+  it("newcomer 完成单数高于 skilled：只报锁定错，skilled 不连带 notMonotonic", () => {
+    const result = parseTierRulesForm(
+      formWith({ "newcomer.minCompletedJobs": "20" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["newcomer.minCompletedJobs"]).toBe("newcomerLocked");
+      expect(result.errors["skilled.minCompletedJobs"]).toBeUndefined();
+    }
+  });
+
+  it("newcomer 平均分不留空：newcomerLocked 落在 newcomer 字段（值本身合法）", () => {
     const result = parseTierRulesForm(
       formWith({ "newcomer.minAverageRating": "3.5" }),
     );
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.errors["newcomer.minAverageRating"]).toBe("outOfRange");
+      expect(result.errors["newcomer.minAverageRating"]).toBe("newcomerLocked");
       expect(result.errors["skilled.minAverageRating"]).toBeUndefined();
     }
   });
 
-  it("newcomer 勾选 requiresCredential：outOfRange 落在 checkbox 字段", () => {
+  it("newcomer 平均分高于 skilled：只报锁定错，skilled 不连带 notMonotonic", () => {
+    const result = parseTierRulesForm(
+      formWith({ "newcomer.minAverageRating": "4.8" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["newcomer.minAverageRating"]).toBe("newcomerLocked");
+      expect(result.errors["skilled.minAverageRating"]).toBeUndefined();
+    }
+  });
+
+  it("newcomer 勾选 requiresCredential：newcomerLocked 落在 checkbox 字段", () => {
     const result = parseTierRulesForm(
       formWith({ "newcomer.requiresCredential": "on" }),
     );
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.errors["newcomer.requiresCredential"]).toBe("outOfRange");
-      // newcomer 要求而 skilled 不要求同时是下降：单调性错误一并报出，
-      // 但根因是同一个勾选，取消勾选后两条一起消失。
-      expect(result.errors["skilled.requiresCredential"]).toBe("notMonotonic");
+      expect(result.errors["newcomer.requiresCredential"]).toBe("newcomerLocked");
+      // 根因是同一个勾选，skilled 不再连带报 notMonotonic（#1159）。
+      expect(result.errors["skilled.requiresCredential"]).toBeUndefined();
+    }
+  });
+
+  it("newcomer 锁定不影响其他档位真正的单调性错误", () => {
+    // newcomer 完成单数 5 报锁定错的同时，skilled 勾 Credential 而
+    // senior 不勾：这一对与 newcomer 无关，照常报 notMonotonic。
+    const result = parseTierRulesForm(
+      formWith({
+        "newcomer.minCompletedJobs": "5",
+        "skilled.requiresCredential": "on",
+      }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["newcomer.minCompletedJobs"]).toBe("newcomerLocked");
+      expect(result.errors["senior.requiresCredential"]).toBe("notMonotonic");
+      expect(result.errors["skilled.requiresCredential"]).toBeUndefined();
     }
   });
 });

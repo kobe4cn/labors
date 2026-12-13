@@ -294,10 +294,11 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
     ["payment_intent.succeeded"],
     ["payment_intent.payment_failed"],
   ])(
-    "%s 但 PaymentIntent 不是付款记录上的那个（pi_other）：200，Job 仍 pendingPayment、账本空",
+    "%s 但 PaymentIntent 不是付款记录上的那个（pi_other）：200、一行 payment-intent-mismatch 运营告警（#1034），Job 仍 pendingPayment、账本空",
     async (type) => {
       const route = await loadRoute();
       const jobId = await seedAwaitingPaymentJob("pi_860");
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
       const { body, signature } = signedEvent(
         intentEvent(type, jobId, "pi_other"),
@@ -307,6 +308,14 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
       expect(response.status).toBe(200);
       expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      // #1034：对不上时发运营告警而不是普通日志，整行只有 jobId、
+      // intentId、callback 三个字段（写法同 expectSignatureAlert）
+      expect(alert).toHaveBeenCalledTimes(1);
+      expect(alert.mock.calls[0].join(" ")).toBe(
+        `[ops-alert] payment-intent-mismatch jobId=${jobId} intentId=pi_other callback=${
+          type === "payment_intent.succeeded" ? "succeeded" : "failed"
+        }`,
+      );
     },
   );
 

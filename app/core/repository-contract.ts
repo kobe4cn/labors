@@ -3519,6 +3519,48 @@ export function repositoryContract(
       expect(await repo.listLedgerEntries()).toEqual([withJob, withoutJob]);
     });
 
+    // #1017：Additional Bonus 记录与账本条目同一事务写入。fake 不查
+    // 外键、PG 查，所以先建 worker 和 operator 两个用户；失败回滚不在
+    // 契约里测（注入手段两边不同），fake 在 app/core/fakes.test.ts、
+    // PG 在 app/db/postgres-repository.test.ts 各测各的。
+    it("recordAdditionalBonus 分配 id；账本多一条 BONUS → PAYABLE:<workerId>（无 jobId，memo 含记录 id）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234501",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234502",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+
+      const { bonus, entry } = await repo.recordAdditionalBonus({
+        workerId: worker.id,
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      });
+      expect(typeof bonus.id).toBe("string");
+      expect(bonus).toEqual({
+        id: bonus.id,
+        workerId: worker.id,
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      });
+
+      const entries = await repo.listLedgerEntries();
+      expect(entries).toEqual([entry]);
+      expect(entry.from).toBe("BONUS");
+      expect(entry.to).toBe(`PAYABLE:${worker.id}`);
+      expect(entry.amount).toBe(4_500);
+      expect(entry.jobId).toBeUndefined();
+      expect(entry.memo).toContain(bonus.id);
+      expect(entry.at).toEqual(PUBLISHED_AT);
+    });
+
     it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {
       const entry = await repo.appendLedgerEntry({
         at: PUBLISHED_AT,

@@ -1890,6 +1890,64 @@ describe("publishJob 的送货字段（#474，#12）", () => {
     expect(await repo.listJobs()).toEqual([]);
   });
 
+  // 逐项格式非法（#1061，非法值取自 delivery-job.test.ts）：与缺字段
+  // 同样在扣款前拒绝——不扣款、不建 PaymentIntent、不写 Job、不记账。
+  it.each([
+    {
+      label: "Pickup Reference 带斜杠（白名单外）",
+      field: "pickupReference",
+      make: () => deliveryInput({ ...FULL_DELIVERY, pickupReference: "PM/1" }),
+    },
+    {
+      label: "Pickup Reference 非字符串",
+      field: "pickupReference",
+      make: () => deliveryInput({ ...FULL_DELIVERY, pickupReference: 42 }),
+    },
+    {
+      label: "货物尺寸带控制字符",
+      field: "cargoSize",
+      make: () =>
+        deliveryInput({ ...FULL_DELIVERY, cargoSize: "secret\u0007cargo" }),
+    },
+    {
+      label: "货物重量 0（下限外）",
+      field: "cargoWeightKg",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: 0 }),
+    },
+    {
+      label: "货物重量科学计数字符串",
+      field: "cargoWeightKg",
+      make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: "1e3" }),
+    },
+    {
+      label: "送达地址邮编 3 位",
+      field: "dropoffAddress",
+      make: () =>
+        deliveryInput({
+          ...FULL_DELIVERY,
+          dropoff: {
+            street: "128 Ponsonby Road",
+            suburb: "Ponsonby",
+            city: "Auckland",
+            postcode: "101",
+          },
+        }),
+    },
+  ])("$label：抛 deliveryFieldInvalid，不扣款、不建单", async ({ field, make }) => {
+    const { repo, payments, marketplace } = await setup();
+    const rejected = marketplace.publishJob(make());
+    await expect(rejected).rejects.toBeInstanceOf(PublishJobRejectedError);
+    await expect(rejected).rejects.toMatchObject({
+      field,
+      code: "deliveryFieldInvalid",
+    });
+
+    expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
   it("别的 Category（plumbing）传了 delivery：不报错也不保存", async () => {
     const { repo, marketplace } = await setup();
 
@@ -4606,6 +4664,9 @@ function gatedPayments() {
     },
     refund(input) {
       return inner.refund(input);
+    },
+    findSucceededPaymentIntentByJob(jobId) {
+      return inner.findSucceededPaymentIntentByJob(jobId);
     },
   };
   return {
@@ -9366,6 +9427,8 @@ describe("advanceToNow / runPayout", () => {
         // 其余方法照旧走 underlying（本用例只关心 payout 中途失败）
         createPaymentIntent: (input) => underlying.createPaymentIntent(input),
         getPaymentIntent: (id) => underlying.getPaymentIntent(id),
+        findSucceededPaymentIntentByJob: (jobId) =>
+          underlying.findSucceededPaymentIntentByJob(jobId),
         refund: (input) => underlying.refund(input),
         payout: (workerId, amount) => {
           payoutCalls += 1;
@@ -9782,7 +9845,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     expect(notifier.items).toEqual([]);
   });
 
-  it("intent 不一致、或付款记录没有 intent：confirm / fail 都只记一行只含 jobId 的日志，状态、账本、通知都不变", async () => {
+  it("intent 不一致、或付款记录没有 intent：confirm / fail 都发一行 payment-intent-mismatch 运营告警（#1034），状态、账本、通知都不变", async () => {
     const { marketplace, repo, notifier } = await setup();
     const mismatch = await repo.saveJobAwaitingPayment(
       awaitingPaymentJob("r1"),
@@ -9802,12 +9865,18 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       expect((await marketplace.getJob(mismatch.id))?.status).toBe(
         "pendingPayment",
       );
+      // #1034：整行精确相等，callback 区分 succeeded（要人工对账退款）
+      // 与 failed（钱没扣）
       expect(error.mock.calls).toEqual([
-        [`confirmJobPayment intent mismatch ${mismatch.id}`],
-        [`failJobPayment intent mismatch ${mismatch.id}`],
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${mismatch.id} intentId=pi_859_other callback=succeeded`,
+        ],
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${mismatch.id} intentId=pi_859_other callback=failed`,
+        ],
       ]);
 
-      // 付款记录没有 intent（setJobPaymentIntent 还没写）：同样忽略
+      // 付款记录没有 intent（setJobPaymentIntent 还没写）：同样发告警
       const noIntent = await repo.saveJobAwaitingPayment(
         awaitingPaymentJob("r2"),
         { price: 10_000, fee: 500 },
@@ -9816,10 +9885,57 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       expect((await marketplace.getJob(noIntent.id))?.status).toBe(
         "pendingPayment",
       );
-      expect(error).toHaveBeenCalledTimes(3);
+      await marketplace.failJobPayment(noIntent.id, "pi_859_any");
+      expect((await marketplace.getJob(noIntent.id))?.status).toBe(
+        "pendingPayment",
+      );
       expect(error.mock.calls[2]).toEqual([
-        `confirmJobPayment intent mismatch ${noIntent.id}`,
+        `[ops-alert] payment-intent-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=succeeded`,
       ]);
+      expect(error.mock.calls[3]).toEqual([
+        `[ops-alert] payment-intent-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=failed`,
+      ]);
+
+      // 告警行只有 jobId、intentId、callback 三个字段（AC3）：requesterId
+      // 不出现；去掉 jobId / intentId 两个值后的骨架没有任何数字，金额
+      //（纯数字串）混不进去。
+      for (const [line] of error.mock.calls) {
+        expect(line).not.toContain("\n");
+        expect(line).not.toContain("r1");
+        expect(line).not.toContain("r2");
+        expect(
+          line.replaceAll(/jobId=[^ ]+/g, "").replaceAll(/intentId=[^ ]+/g, ""),
+        ).not.toMatch(/\d/);
+      }
+    } finally {
+      error.mockRestore();
+    }
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("没有付款记录：confirm / fail 带 intent 同样只发运营告警，不推进、不抛错（#1034）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    // saveJob 不写付款记录：模拟发布时写付款记录失败留下的异常数据
+    //（Job 卡在 pendingPayment、记录丢了）
+    const job = await repo.saveJob({
+      ...awaitingPaymentJob("r3"),
+      status: "pendingPayment",
+    });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.confirmJobPayment(job.id, "pi_1034_orphan");
+      await marketplace.failJobPayment(job.id, "pi_1034_orphan");
+      expect(error.mock.calls).toEqual([
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${job.id} intentId=pi_1034_orphan callback=succeeded`,
+        ],
+        [
+          `[ops-alert] payment-intent-mismatch jobId=${job.id} intentId=pi_1034_orphan callback=failed`,
+        ],
+      ]);
+      expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
     } finally {
       error.mockRestore();
     }
