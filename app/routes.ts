@@ -79,6 +79,9 @@ export default [
     route("worker/credentials", "routes/worker.credentials.tsx"),
     // Worker 的通知列表页（#654，站内通知 4b）。
     route("worker/notifications", "routes/worker.notifications.tsx"),
+    // Worker 的收入页（#686 拆 1/3）：汇总四个数与本人的 Payout 记录；
+    // 导航入口与外壳页头由 #910 接上。
+    route("worker/earnings", "routes/worker.earnings.tsx"),
   ]),
   // Assignment 的聊天页（#105）：三个角色都能进（当事人收发、Operator 只
   // 读），门禁在页面自己的 loader（canViewAssignment），所以登记在三个
