@@ -998,6 +998,51 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
   });
 
+  // #898：Reliability 暂停期内（7 天内放弃 3 次）Grab 被 Core 拒绝，
+  // action 走既有 isGrabRejectedError 分支回 409 + grabRejected: suspended。
+  // 造数据用夹具 marketplace（getServerMarketplace，与 action 同一单例）：
+  // 夹具时钟 2027-01-10T08:00、seedOpenJob 默认 36h 后开工（放弃 → light）；
+  // slot 每档错开 3h，三张互不重叠。InMemoryDisputeStore 没有直接塞败诉
+  // 事件的方法，路由测试只用 Abandonment 造被拒（败诉路径由 Core 测试覆盖）。
+  it("Reliability 暂停期内被拦（#898）：页面请求与 .data 请求都返回 409 和 grabRejected: suspended，Job 仍 open、无新 Assignment", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    for (let slot = 0; slot < 3; slot += 1) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+      });
+      const assignment = await marketplace.grab("worker-1", job.id);
+      await marketplace.abandon("worker-1", assignment.id);
+    }
+    const target = await seedOpenJob(workerRouteState.repo!, undefined, {
+      slot: 3,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(target.id, { Cookie: cookie }),
+      actionDataArgs(target.id, cookie),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("suspended");
+    }
+    // 拒绝不留副作用：目标单仍 open、没有 Assignment（库里只有三条被
+    // 放弃的记录）。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === target.id)?.status).toBe("open");
+    expect(
+      (await workerRouteState.repo!.listAssignments()).filter(
+        (a) => a.jobId === target.id,
+      ),
+    ).toHaveLength(0);
+  });
+
   it("Job 发布后类型被停用：要求仍保留，missing 带该 id，loader 的 requiredCredentials 仍有它的名称（#501）", async () => {
     const { detail, commitLogin } = await loadRoutes();
     await seedWorkerRouteUsers(workerRouteState.repo!);

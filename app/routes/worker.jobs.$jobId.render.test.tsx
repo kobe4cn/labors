@@ -337,6 +337,34 @@ describe("/worker/jobs/:jobId 渲染：Grab 被平台限制拦下（action 409 g
     expect(html).not.toMatch(/<button[^>]*disabled/);
     expect(html).not.toContain("已被抢走");
   });
+
+  // #898：Reliability 暂停 / 低分的拒绝。文案不带分数与暂停到期日
+  //（t 不支持插值，错误也不携带 suspendedUntil）。
+  it("suspended（en）：显示暂停文案，按钮仍可点（不是 Already grabbed）", () => {
+    const html = renderDetail(DETAIL, "en", { grabRejected: "suspended" });
+
+    // renderToStaticMarkup 把撇号转义成 &#x27;，断言按转义后的原文比。
+    expect(html).toContain(
+      "You&#x27;ve abandoned jobs too many times recently, so you can&#x27;t grab jobs for a while.",
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Grab this job");
+    expect(html).not.toContain("Already grabbed");
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+  });
+
+  it("reliabilityLow（zh-CN）：显示低分文案，按钮仍可点（zh 导航与按钮同字「抢单」，不用 not.toContain 判别按钮）", () => {
+    const html = renderDetail(DETAIL, "zh-CN", {
+      grabRejected: "reliabilityLow",
+    });
+
+    expect(html).toContain("你的 Reliability 分数过低，暂时不能抢单。");
+    expect(html).toContain('role="alert"');
+    expect(html.match(/<form[^>]*method="post"/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button[^>]*disabled/);
+    expect(html).not.toContain("已被抢走");
+  });
 });
 
 describe("/worker/jobs/:jobId 渲染（zh-CN）", () => {
