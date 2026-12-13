@@ -1,5 +1,5 @@
 // /operator/jobs 渲染测试（#1057 部分 1）：zh-CN 的 open 筛选按钮与同一行
-// 状态徽章一致用「可抢」；Worker 列表头不再中英拼接；Category 按约定当
+// 状态徽章一致用「可抢」；工人列表头不再中英拼接；Category 按约定当
 // 术语表专有词保留英文。en 侧断言三个词都没被顺带改掉。写法照
 // app/routes/requester.jobs.render.test.tsx（createRoutesStub + hydrationData），
 // 布局与页面两层一起挂进 stub，顺带验证外壳的导航接线。
@@ -84,12 +84,12 @@ describe("/operator/jobs 渲染（zh-CN）", () => {
     expect(html).not.toContain("待确认");
   });
 
-  it("Worker 列表头是 Worker：不再与中文拼接（#1057）", () => {
+  it("工人列表头是「工人」：不再与中文拼接（#1057）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
     expect(html).not.toContain("接单 Worker");
-    // PC 表头一个 <th>、手机卡片标签一个 <span>，文本节点都恰好是 Worker。
-    expect(html.match(/>Worker</g)).toHaveLength(2);
+    // PC 表头一个 <th>、手机卡片标签一个 <span>，文本节点都恰好是工人。
+    expect(html.match(/>工人</g)).toHaveLength(2);
   });
 
   it("Category 列表头保留英文 Category（zh-CN 惯例：术语表专有词）", () => {
