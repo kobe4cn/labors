@@ -3157,6 +3157,91 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     expect(assignment.status).toBe("grabbed");
   });
 
+  it("Favorite 专属期（#742）：非 Favorite 的 Worker 看不到新发的 Job（列表 / 详情 / grab 同 Block 口径），拨过专属期后恢复可见、能 Grab", async () => {
+    const { repo, marketplace, clock } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const requester = commandsFor(USERS.requester, marketplace);
+    await requester.markWorker("worker-1", "favorite");
+    const favorite = commandsFor(USERS.worker, marketplace);
+    const other = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+
+    // 前置：发布时 worker-1 是可见的 Favorite 候选，专属期没被跳过
+    //（默认配置 30 分钟；两人都是 newcomer，Priority 没有候选）。
+    const phase = await repo.getJobOpenPhase(job.id);
+    expect(phase?.favoriteUntil).toEqual(new Date(NOW.getTime() + 30 * 60_000));
+
+    // 专属期内：该 owner 的 Favorite 照常可见（逐级放开，#15 的决定）。
+    await expect(favorite.listOpenJobs()).resolves.toMatchObject([
+      { id: job.id },
+    ]);
+    await expect(favorite.getJob(job.id)).resolves.toMatchObject({
+      id: job.id,
+    });
+
+    // 非 Favorite 的 Worker：不可见与不存在同口径（ADR 0009，沿用
+    // #874 的写法），grab 在 marketplace.grab 之前拒绝、Job 仍是 open。
+    await expect(other.listOpenJobs()).resolves.toEqual([]);
+    await expect(other.listOpenJobsWithRequesterRating()).resolves.toEqual([]);
+    await expect(other.getJob(job.id)).resolves.toBeUndefined();
+    await expect(other.getJobRequesterRating(job.id)).resolves.toBeUndefined();
+    await expectStatus("专属期内的非 Favorite grab", 404, () =>
+      other.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+
+    // 拨过专属期（NOW + 30 分钟 = favoriteUntil = priorityUntil）：
+    // 边界算进入下一阶段，非 Favorite 恢复可见、能 Grab。
+    clock.advance(30 * 60_000);
+    await expect(other.listOpenJobs()).resolves.toMatchObject([
+      { id: job.id },
+    ]);
+    const assignment = await other.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it("Favorite 专属期（#742）：该 owner 的 Favorite 能直接 Grab 新发的 Job", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    await requester.markWorker("worker-1", "favorite");
+    const favorite = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    expect((await repo.getJobOpenPhase(job.id))?.favoriteUntil).toEqual(
+      new Date(NOW.getTime() + 30 * 60_000),
+    );
+
+    const assignment = await favorite.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it("Block 优先于开放阶段（#742）：专属期内把 Favorite 改成 Block，同一个人立刻看不到（同一 owner 只有一种标记，#735）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    await requester.markWorker("worker-1", "favorite");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([
+      { id: job.id },
+    ]);
+
+    // 同一 (owner, worker) 后写覆盖：改成 Block 后先判 Block、不看阶段。
+    await requester.markWorker("worker-1", "block");
+    await expect(worker.listOpenJobs()).resolves.toEqual([]);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("被改标 Block 的 Favorite grab", 404, () =>
+      worker.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+  });
+
   it("Worker 在被 Block 之前已经接下的那一单，自己仍然看得到（#874，#738 的决定）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");

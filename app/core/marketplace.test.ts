@@ -1198,6 +1198,161 @@ describe("publishJob 开放阶段（#741）", () => {
   });
 });
 
+describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742）", () => {
+  // 阶段记录直接 saveJobOpenPhase 写死（30 / 40 分钟），不走发布时候选
+  // 判定：这里测的是读取侧（#742），发布侧在上面 #741 的 describe。
+  // Job 本身不需要真实候选：openPhaseAccessFor 只读 job.id 与标记。
+  async function jobWithPhase(
+    repo: InMemoryRepository,
+    marketplace: Marketplace,
+  ): Promise<Job> {
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+    });
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: new Date(NOW.getTime() + 30 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 40 * 60_000),
+    });
+    return job;
+  }
+
+  it("requesterMarkFor 直读标记：favorite / block / 无标记", async () => {
+    const { repo, marketplace } = await setup();
+    await repo.setRequesterMark("r1", "w-fav", "favorite");
+    await expect(marketplace.requesterMarkFor("r1", "w-fav")).resolves.toBe(
+      "favorite",
+    );
+    await expect(marketplace.requesterMarkFor("r1", "w-none")).resolves.toBe(
+      undefined,
+    );
+    await repo.setRequesterMark("r1", "w-fav", "block");
+    await expect(marketplace.requesterMarkFor("r1", "w-fav")).resolves.toBe(
+      "block",
+    );
+  });
+
+  it("专属期内：Favorite 是 open、其他人 hidden；无阶段记录的 Job 一律 open", async () => {
+    const { repo, clock, marketplace } = await setup();
+    const job = await jobWithPhase(repo, marketplace);
+    expect(clock.now()).toEqual(NOW);
+
+    await expect(
+      marketplace.openPhaseAccessFor(job, "w-fav", "favorite"),
+    ).resolves.toEqual({ kind: "open" });
+    await expect(
+      marketplace.openPhaseAccessFor(job, "w-other", undefined),
+    ).resolves.toEqual({ kind: "hidden" });
+
+    // 没有阶段记录（旧 Job、或 #741 的发布降级）：直接公开。
+    const legacy = await marketplace.publishJob(publishInput("r1"));
+    await expect(
+      marketplace.openPhaseAccessFor(legacy, "w-other", undefined),
+    ).resolves.toEqual({ kind: "open" });
+  });
+
+  it("专属期内判 hidden 不读 Tier（列表里每张 Job 都走这里，省 3 次库查）", async () => {
+    const { repo, marketplace } = await setup();
+    const job = await jobWithPhase(repo, marketplace);
+    const tierReads = [
+      vi.spyOn(repo, "listTierRules"),
+      vi.spyOn(repo, "workerTierStats"),
+      vi.spyOn(repo, "listWorkerCredentials"),
+    ];
+
+    await marketplace.openPhaseAccessFor(job, "w-other", undefined);
+    for (const read of tierReads) {
+      expect(read).not.toHaveBeenCalled();
+      read.mockRestore();
+    }
+  });
+
+  it("Priority Window 内：senior / certified 是 open、newcomer / skilled 是 waiting（opensAt = priorityUntil）、Favorite 不读 Tier 也是 open", async () => {
+    const { repo, clock, marketplace } = await setup();
+    const job = await jobWithPhase(repo, marketplace);
+    clock.advance(30 * 60_000); // favoriteUntil：边界算进入 Priority Window
+    const priorityUntil = new Date(NOW.getTime() + 40 * 60_000);
+    // 门槛归零的规则写法照上面 #741 的 describe（credentialGatedTierRules
+    // 与「senior 算候选」用例）：两轮规则分别把同一批人判到不同档位。
+    const zeroBars = (requiresCredential: (tier: TierRule["tier"]) => boolean) =>
+      DEFAULT_TIER_RULES.map((rule) => ({
+        ...rule,
+        minCompletedJobs: 0,
+        minAverageRating: null,
+        requiresCredential: requiresCredential(rule.tier),
+      }));
+    try {
+      // 第一轮：senior / certified 都要求 Credential——持有效 Credential
+      // 的 w-cert 判到 certified，没有的最高 skilled（newcomer 同理，
+      // 都不在 Priority 资格内）。
+      await repo.saveTierRules(
+        zeroBars((tier) => tier === "senior" || tier === "certified"),
+      );
+      await repo.createWorkerCredential({
+        id: "wc-742-a",
+        workerId: "w-cert",
+        typeId: "electrician",
+        licenceNumber: "EW-742-a",
+        photoRef: "photo-742-a",
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+
+      await expect(
+        marketplace.openPhaseAccessFor(job, "w-cert", undefined),
+      ).resolves.toEqual({ kind: "open" });
+      await expect(
+        marketplace.openPhaseAccessFor(job, "w-tier", undefined),
+      ).resolves.toEqual({ kind: "waiting", opensAt: priorityUntil });
+
+      // 第二轮：只有 certified 要求 Credential——没 Credential 的 w-tier
+      // 判到 senior，同样算 Priority 资格。
+      await repo.saveTierRules(zeroBars((tier) => tier === "certified"));
+      await expect(
+        marketplace.openPhaseAccessFor(job, "w-tier", undefined),
+      ).resolves.toEqual({ kind: "open" });
+
+      // Favorite 在 Priority Window 仍 open（#15 的决定：逐级放开），
+      // 且不读 Tier（isFavorite 直接放行）。
+      const tierStats = vi.spyOn(repo, "workerTierStats");
+      await expect(
+        marketplace.openPhaseAccessFor(job, "w-fav", "favorite"),
+      ).resolves.toEqual({ kind: "open" });
+      expect(tierStats).not.toHaveBeenCalled();
+      tierStats.mockRestore();
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("priorityUntil 之后（含边界）一律 open，不再读 Tier", async () => {
+    const { repo, clock, marketplace } = await setup();
+    const job = await jobWithPhase(repo, marketplace);
+    clock.advance(40 * 60_000); // priorityUntil：边界算已公开
+    const tierReads = [
+      vi.spyOn(repo, "listTierRules"),
+      vi.spyOn(repo, "workerTierStats"),
+      vi.spyOn(repo, "listWorkerCredentials"),
+    ];
+
+    await expect(
+      marketplace.openPhaseAccessFor(job, "w-other", undefined),
+    ).resolves.toEqual({ kind: "open" });
+    for (const read of tierReads) {
+      expect(read).not.toHaveBeenCalled();
+      read.mockRestore();
+    }
+  });
+});
+
 describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
   // nonStrings 里的 undefined 表示「没传 categoryId」：#316 起抛
   // categoryRequired（下面单独断言），不在 categoryUnavailable 的
