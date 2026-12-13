@@ -41,6 +41,9 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.open": "可抢",
   "common.status.grabbed": "已抢单",
   "common.status.checkedIn": "已签到",
+  // 送货类的 Check-in 文案（Worker 详情页时间线 / 徽章用，#1060）：
+  // 非送货类仍用 checkedIn。
+  "common.status.pickedUp": "已取货",
   "common.status.evidenceSubmitted": "已提交完工凭证",
   "common.status.accepted": "已验收",
   "common.status.paidOut": "已打款",
