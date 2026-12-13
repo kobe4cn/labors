@@ -240,8 +240,9 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.paidTotal).toBe(0);
     expect(result.recoveryOutstanding).toBe(0);
     expect(result.payouts).toEqual([]);
-    // 下发的整体序列化里没有另一个 Worker 的任何痕迹（id / 金额）
-    expect(JSON.stringify(result)).not.toContain("worker-1");
+    // 下发的整体序列化里没有 worker-1 那张批次的 id（#909 验收补：原先
+    // 断言不含 "worker-1"，但 loader 返回里本来就没有 Worker id，恒真）。
+    expect(JSON.stringify(result)).not.toContain(payout.id);
   });
 
   it("loader 只返回 workerEarnings 的返回对象加 lang，不下发账本条目或余额表", async () => {
