@@ -740,6 +740,22 @@ describe("跨站防护（Origin / Referer 校验）", () => {
     expect(state.sms!.sent).toEqual([]);
   });
 
+  it("两个来源头都没有、也没有 Sec-Fetch-Site: same-origin：request 403 且不发短信（#1067）", async () => {
+    const { login } = await loadRoutes();
+
+    const result = (await login.action(
+      postForm<LoginRoute.ActionArgs>(
+        "/login",
+        new URLSearchParams({ intent: "request", phone: WORKER_PHONE }),
+        {},
+        { noOrigin: true },
+      ),
+    )) as Response;
+
+    expect(result.status).toBe(403);
+    expect(state.sms!.sent).toEqual([]);
+  });
+
   it("logout：跨站 Origin 403 且不清 cookie 也不作废会话；同站 Origin 照常 302 清掉并作废", async () => {
     const { logout, getCurrentUser } = await loadRoutes();
     const saved = await state.repo!.createUser({

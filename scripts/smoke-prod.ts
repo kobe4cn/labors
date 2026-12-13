@@ -351,12 +351,23 @@ function postForm(
 
 /** 一条 POST /logout 的「4xx 且无 Set-Cookie」断言（跨站 / Origin:null /
  * 外站 Referer / 不带任何来源头共用，#1067 起无来源头也会被拒）。 */
-async function checkRejected(label: string, port: number, headers: Record<string, string>) {
+// exact：框架必然放行、只会由 rejectCrossSitePost 拦下的请求传 403，
+// 区分「被谁拦下」；其余只断言 4xx（可能先被框架 CSRF 挡下）。
+async function checkRejected(
+  label: string,
+  port: number,
+  headers: Record<string, string>,
+  exact?: number,
+) {
   const result = await postForm(port, "/logout", headers);
+  const statusOk =
+    exact === undefined
+      ? result.status >= 400 && result.status < 500
+      : result.status === exact;
   check(
     label,
-    result.status >= 400 && result.status < 500 && result.setCookies.length === 0,
-    `期望 4xx 且没有 Set-Cookie，实际 ${result.status}，Set-Cookie ${JSON.stringify(result.setCookies)}`,
+    statusOk && result.setCookies.length === 0,
+    `期望 ${exact ?? "4xx"} 且没有 Set-Cookie，实际 ${result.status}，Set-Cookie ${JSON.stringify(result.setCookies)}`,
   );
 }
 
@@ -922,7 +933,12 @@ async function main(): Promise<void> {
   });
   // #1067：无 Origin、无 Referer、无 Sec-Fetch-Site 的 POST 拿不到同源
   // 证据，由 rejectCrossSitePost 以 403 挡下（框架 CSRF 对缺 Origin 放行）。
-  await checkRejected("不带任何来源头的 POST /logout → 4xx 且没有 Set-Cookie", port, {});
+  await checkRejected(
+    "不带任何来源头的 POST /logout → 403 且没有 Set-Cookie",
+    port,
+    {},
+    403,
+  );
 
   // 同站 POST /login 用 intent=verify 加错误验证码：随机号码在库里没有验证码
   // 记录，业务上得到 no_challenge 的 400。不走 intent=request——配了假
