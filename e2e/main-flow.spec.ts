@@ -851,6 +851,71 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("E2E main flow job")).toHaveCount(0);
   });
 
+  // Organization 名义的 Job（#767 拆 2+3，票面 Browser check）：admin
+  // Member（requester-1）打开详情页能看到单子与 Organization 名，改价、
+  // 取消都以 onBehalfOf 生效；非成员打开同一个 URL 与不存在的 id 一样
+  // 404。非成员用现建 Requester（独占一个 context，用完即关）：共享的
+  // requester-1 是 admin Member，OTHER_REQUESTER_PHONE 已被上一个用例
+  // 用掉（手机号唯一）。
+  test("Organization 单详情：Member 打开并改价取消，非成员 404（#767）", async ({
+    browser,
+  }) => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization();
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E org detail job",
+    );
+
+    // admin Member 打开：标题、价格与 Organization 名都可见（不是 404）。
+    const response = await page.goto(`/requester/jobs/${orgJob.id}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "E2E org detail job" }),
+    ).toBeVisible();
+    // Organization 名一行：标签 + 组织名（span 单独成元素，直接断言它）。
+    await expect(
+      page.getByText("E2E Organization Ltd", { exact: true }),
+    ).toBeVisible();
+
+    // 改价到 NZ$110（onBehalfOf 生效）：价格明细按新价更新。
+    await page.getByLabel("New job price").fill("110");
+    await page.getByRole("button", { name: "Update price" }).click();
+    await expect(
+      page.getByText("Job price", { exact: true }).first().locator(".."),
+    ).toContainText("NZ$110.00");
+
+    // 取消（onBehalfOf 生效）：确认框出来后确认，等提交回合完成（退款卡
+    // 只在 loader 重读到 cancelled 后出现；过早 goto 会打断提交 POST，
+    // 写法同 #394 用例），再断言徽章。
+    await page.getByRole("button", { name: "Cancel job" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel job" }).click();
+    await expect(page.getByText("Refunded", { exact: true })).toBeVisible();
+    await expectJobStatus(page, orgJob.id, "Cancelled");
+
+    // 非成员：现建 Requester 打开同一个 URL，与不存在的 id 一样 404。
+    await repo.createUser({ phone: "+64210000097", role: "requester" });
+    const outsiderContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const outsiderPage = await outsiderContext.newPage();
+    try {
+      await login(outsiderPage, "+64210000097", "/");
+      const denied = await outsiderPage.goto(
+        `/requester/jobs/${orgJob.id}`,
+      );
+      expect(denied?.status()).toBe(404);
+      await expect(
+        outsiderPage.getByRole("heading", { name: "Page not found" }),
+      ).toBeVisible();
+      await expect(outsiderPage.getByText("E2E org detail job")).toHaveCount(0);
+    } finally {
+      await outsiderContext.close();
+    }
+  });
+
   test("worker-1 访问 /requester/jobs：403 错误页", async () => {
     const page = workerPage!;
     await login(page, WORKER_PHONE, "/");
@@ -1107,6 +1172,27 @@ test.describe.serial("主链路", () => {
       page.getByRole("link", { name: "Older notifications" }),
     ).toHaveCount(0);
     await expect(page.getByText("Unread: 0")).toBeVisible();
+
+    // #994：第二页点一条没有目标页的通知（newJobAvailable，Requester
+    // 无目的地）：302 回本页且原样保留 ?before= 游标（URL 与点击前完全
+    // 相同），仍显示第二页的 6 条，不弹回第一页。
+    // 点击前后 URL 相同，直接比 URL 会在 POST 完成前就通过；所以先把
+    // 第二页的一条（最早插入的 job-older-0）改回未读，点它后等
+    // 「Unread: 0」出现——说明 action 已处理、页面已重新取数——再比 URL。
+    const secondPageUrl = page.url();
+    await pool.query(
+      `update notifications set read_at = null
+       where user_id = 'requester-1' and params->>'jobId' = 'job-older-0'`,
+    );
+    await page.reload();
+    await expect(page.getByText("Unread: 1")).toBeVisible();
+    const unreadOnSecond = page.locator("main li [data-unread]");
+    await expect(unreadOnSecond).toHaveCount(1);
+    await unreadOnSecond.click();
+    await expect(page.getByText("Unread: 0")).toBeVisible();
+    await expect(page).toHaveURL(secondPageUrl);
+    await expect(page.locator("main li")).toHaveCount(6);
+    await expect(page.locator("[data-unread]")).toHaveCount(0);
 
     // 非法游标（NUL）：回落第一页，返回 200（页面正常渲染 20 条）。
     const response = await page.goto("/requester/notifications?before=%00");

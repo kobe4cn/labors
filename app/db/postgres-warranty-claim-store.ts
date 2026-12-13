@@ -68,6 +68,9 @@ function claimFromRow(row: WarrantyClaimRow): WarrantyClaim {
     claim.repairSubmittedAt = row.repairSubmittedAt;
   }
   if (row.closedAt !== null) claim.closedAt = row.closedAt;
+  if (row.recoverySettledAt !== null) {
+    claim.recoverySettledAt = row.recoverySettledAt;
+  }
   return claim;
 }
 
@@ -105,6 +108,9 @@ function repairFromRow(row: WarrantyRepairRow): WarrantyRepair {
   if (row.cancelledBy !== null) repair.cancelledBy = row.cancelledBy;
   if (row.recoveryEscalatedAt !== null) {
     repair.recoveryEscalatedAt = row.recoveryEscalatedAt;
+  }
+  if (row.recoverySettledAt !== null) {
+    repair.recoverySettledAt = row.recoverySettledAt;
   }
   return repair;
 }
@@ -539,6 +545,8 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
         and(
           eq(schema.warrantyRepairs.status, "completed"),
           isNull(schema.warrantyRepairs.recoveryEscalatedAt),
+          // 已结清的（#1023）不再进入升级候选
+          isNull(schema.warrantyRepairs.recoverySettledAt),
         ),
       )
       .orderBy(schema.warrantyRepairs.seq);
@@ -562,6 +570,61 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
           // 前置条件防并发重复标记（写法同 submitRepair）
           eq(schema.warrantyRepairs.status, "completed"),
           isNull(schema.warrantyRepairs.recoveryEscalatedAt),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : repairFromRow(rows[0]);
+  }
+
+  async listEscalatableClaims(): Promise<WarrantyClaim[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.warrantyClaims)
+      .where(
+        and(
+          eq(schema.warrantyClaims.status, "guaranteed"),
+          // 已结清的（#1023）不再扫描，候选列表只增不减的问题由此收口
+          isNull(schema.warrantyClaims.recoverySettledAt),
+        ),
+      )
+      .orderBy(schema.warrantyClaims.seq);
+    return rows.map(claimFromRow);
+  }
+
+  async markClaimRecoverySettled(
+    claimId: string,
+    at: Date,
+  ): Promise<WarrantyClaim | undefined> {
+    if (!isPlausibleId(claimId)) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyClaims)
+      .set({ recoverySettledAt: at })
+      .where(
+        and(
+          eq(schema.warrantyClaims.id, claimId),
+          // 前置条件（仍是 guaranteed 且未结清）防并发重复写 / 覆盖
+          eq(schema.warrantyClaims.status, "guaranteed"),
+          isNull(schema.warrantyClaims.recoverySettledAt),
+        ),
+      )
+      .returning();
+    return rows[0] === undefined ? undefined : claimFromRow(rows[0]);
+  }
+
+  async markRepairRecoverySettled(
+    repairId: string,
+    at: Date,
+  ): Promise<WarrantyRepair | undefined> {
+    if (!isPlausibleId(repairId)) return undefined;
+    const rows = await this.db
+      .update(schema.warrantyRepairs)
+      .set({ recoverySettledAt: at })
+      .where(
+        and(
+          eq(schema.warrantyRepairs.id, repairId),
+          // 不比状态：completed 是终态（滞留规则的候选里也只有 completed），
+          // 结清时刻为空就是全部前置条件
+          isNull(schema.warrantyRepairs.recoverySettledAt),
         ),
       )
       .returning();

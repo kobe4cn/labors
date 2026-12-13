@@ -37,6 +37,7 @@ const SUBMITTED_AT = new Date("2026-12-10T08:00:00.000Z");
 const COMPLETED_AT = new Date("2026-12-11T08:00:00.000Z");
 const RELEASED_AT = new Date("2026-12-12T08:00:00.000Z");
 const ESCALATED_AT = new Date("2026-12-13T08:00:00.000Z");
+const SETTLED_AT = new Date("2026-12-14T08:00:00.000Z");
 
 function newClaim(assignmentId: string): NewWarrantyClaim {
   return {
@@ -1199,6 +1200,24 @@ export function warrantyClaimStoreContract(
       return { claim, repairId: repair!.id };
     }
 
+    /**
+     * 造一张 guaranteed 的 Claim（#1023 结清规则的对象）：open → refused
+     * → guaranteed，只改状态、不写账（结清判定读账本，与这里无关）。
+     */
+    async function seedGuaranteedClaim(assignmentId: string) {
+      const claim = await store.insert(newClaim(assignmentId));
+      await store.transition(claim.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      const guaranteed = await store.transition(
+        claim.id,
+        ["refused", "timedOut"],
+        { status: "guaranteed" },
+      );
+      return guaranteed!;
+    }
+
     it("listEscalatableRepairs（#759）：只列 completed 且未升级的返修单，originalWorkerId 是 Claim 的 Worker（不是被指派的返修 Worker），按指派顺序", async () => {
       // assigned / submitted 的不算：另造两张进行中的
       const assignedClaim = await store.insert(newClaim("assignment-1"));
@@ -1296,6 +1315,119 @@ export function warrantyClaimStoreContract(
         await store.markRepairRecoveryEscalated(
           "00000000-0000-4000-8000-000000000000",
           ESCALATED_AT,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("listEscalatableClaims（#1023）：只列 guaranteed 且未结清的 Claim，按插入顺序；已升级 / 已结清 / 其他状态的不列", async () => {
+      const open = await store.insert(newClaim("assignment-1"));
+      const first = await seedGuaranteedClaim("assignment-2");
+      const second = await seedGuaranteedClaim("assignment-3");
+      // refused 的不是滞留对象
+      const refused = await store.insert(newClaim("assignment-4"));
+      await store.transition(refused.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+
+      expect((await store.listEscalatableClaims()).map((c) => c.id)).toEqual([
+        first.id,
+        second.id,
+      ]);
+
+      // 已结清的不再列出
+      expect(
+        await store.markClaimRecoverySettled(second.id, SETTLED_AT),
+      ).toBeDefined();
+      expect((await store.listEscalatableClaims()).map((c) => c.id)).toEqual([
+        first.id,
+      ]);
+
+      // 已升级（recoveryEscalated）的不再列出
+      await store.transition(first.id, ["guaranteed"], {
+        status: "recoveryEscalated",
+      });
+      expect(await store.listEscalatableClaims()).toEqual([]);
+
+      // open 不受影响：留给超时规则（listByStatuses 口径不变）
+      expect((await store.listByStatuses(["open"])).map((c) => c.id)).toEqual([
+        open.id,
+      ]);
+    });
+
+    it("markClaimRecoverySettled（#1023）：guaranteed 且未结清的写上 recoverySettledAt 并读回；已结清再标返回 undefined 且不覆盖，非 guaranteed / id 不存在返回 undefined", async () => {
+      const guaranteed = await seedGuaranteedClaim("assignment-1");
+
+      const settled = await store.markClaimRecoverySettled(
+        guaranteed.id,
+        SETTLED_AT,
+      );
+      expect(settled).toMatchObject({
+        id: guaranteed.id,
+        status: "guaranteed",
+        recoverySettledAt: SETTLED_AT,
+      });
+      expect(await store.get(guaranteed.id)).toEqual(settled);
+
+      // 已结清：不能重复写，时刻不覆盖
+      expect(
+        await store.markClaimRecoverySettled(guaranteed.id, ESCALATED_AT),
+      ).toBeUndefined();
+      expect(
+        (await store.get(guaranteed.id))?.recoverySettledAt,
+      ).toEqual(SETTLED_AT);
+
+      // 非 guaranteed 的不能写：refused 返回 undefined、不写字段
+      const refused = await store.insert(newClaim("assignment-2"));
+      await store.transition(refused.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      expect(
+        await store.markClaimRecoverySettled(refused.id, SETTLED_AT),
+      ).toBeUndefined();
+      expect(
+        (await store.get(refused.id))?.recoverySettledAt,
+      ).toBeUndefined();
+
+      // id 不存在
+      expect(
+        await store.markClaimRecoverySettled(
+          "00000000-0000-4000-8000-000000000000",
+          SETTLED_AT,
+        ),
+      ).toBeUndefined();
+    });
+
+    it("markRepairRecoverySettled（#1023）：completed 且未结清的写上 recoverySettledAt 并读回，不再列入 listEscalatableRepairs；已结清再标返回 undefined 且不覆盖，id 不存在返回 undefined", async () => {
+      const { claim, repairId } = await seedCompletedRepair("assignment-1", 5_000);
+
+      const settled = await store.markRepairRecoverySettled(
+        repairId,
+        SETTLED_AT,
+      );
+      expect(settled).toMatchObject({
+        id: repairId,
+        status: "completed",
+        recoverySettledAt: SETTLED_AT,
+      });
+      expect(await store.getRepairByClaim(claim.id)).toEqual(settled);
+      // 已结清的返修单不再进入升级候选
+      expect(await store.listEscalatableRepairs()).toEqual([]);
+
+      // 已结清：不能重复写，时刻不覆盖
+      expect(
+        await store.markRepairRecoverySettled(repairId, ESCALATED_AT),
+      ).toBeUndefined();
+      expect(
+        (await store.getRepairByClaim(claim.id))?.recoverySettledAt,
+      ).toEqual(SETTLED_AT);
+
+      // id 不存在
+      expect(
+        await store.markRepairRecoverySettled(
+          "00000000-0000-4000-8000-000000000000",
+          SETTLED_AT,
         ),
       ).toBeUndefined();
     });

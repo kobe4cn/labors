@@ -316,6 +316,13 @@
       "when": 1797120633116,
       "tag": "0044_warranty_repairs_cancelled_by",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1797152477520,
+      "tag": "0045_warranty_recovery_settled_at",
+      "breakpoints": true
     }
   ]
 }

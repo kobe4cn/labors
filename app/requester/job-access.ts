@@ -1,0 +1,69 @@
+// Requester Job 详情页（loader 与 action，#767 拆 2+3）共用的归属门
+//（ADR 0007）：本人（job.requesterId === user.id）直接放行；Organization
+// 名下的单（requesterId 是合法 orgId）实时查成员关系，admin / member 都
+// 放行并带 onBehalfOf（action 以 Organization 名义发命令）；其余——别人
+// 的个人单（user id 不是 orgId 形状）、非成员、被移出的 Member、不存在
+// 的 id——一律 undefined，调用方据此抛与「不存在的 id」同一个 404，不
+// 区分两者（响应不带该单内容）。成员关系每次现查、不缓存（多实例部署，
+// 被移出立即失效）。
+import { isValidOrgId } from "../core/ids";
+import type { LedgerEntry } from "../core/ledger";
+import type { Assignment, Job, Repository, User } from "../core/ports";
+import { requesterJobRows, type RequesterJobRow } from "./job-rows";
+
+/** 归属门放行的结果：row / assignments / ledger 供页面与 action 直接用
+ *（避免门后再查一遍）；onBehalfOf 只在 Organization 名义放行时存在。 */
+export interface RequesterJobAccess {
+  job: Job;
+  row: RequesterJobRow;
+  /** Organization 名义放行时的 orgId；本人单为 undefined。 */
+  onBehalfOf?: string;
+  assignments: readonly Assignment[];
+  ledger: readonly LedgerEntry[];
+}
+
+/**
+ * 查 jobId 对 user 的访问权：放行返回行数据；查不到返回 undefined
+ *（调用方抛 404）。id 形状与归属校验都在读出 Job 之后：repo.getJob
+ * 自己挡非法形状（按不存在返回 undefined，#325），这里不重复。
+ */
+export async function loadRequesterJobAccess(
+  repo: Repository,
+  user: Pick<User, "id">,
+  jobId: string,
+): Promise<RequesterJobAccess | undefined> {
+  const [job, assignments, ledger] = await Promise.all([
+    repo.getJob(jobId),
+    repo.listAssignments(),
+    repo.listLedgerEntries(),
+  ]);
+  if (job === undefined) {
+    return undefined;
+  }
+  let onBehalfOf: string | undefined = undefined;
+  if (job.requesterId !== user.id) {
+    // 不是本人的单：只有 Organization 名下的（requesterId 是合法 orgId
+    // 且当前用户此刻是它的 Member）才放行；别人的 user id 过不了
+    // isValidOrgId，在这里就挡下。
+    if (!isValidOrgId(job.requesterId)) {
+      return undefined;
+    }
+    const member = await repo.getOrganizationMember(job.requesterId, user.id);
+    if (member === undefined) {
+      return undefined;
+    }
+    onBehalfOf = job.requesterId;
+  }
+  // 行按实际的 requesterId（本人 user.id 或 orgId）生成：Organization
+  // 的单只有按 orgId 才查得到行。
+  const row = requesterJobRows(
+    onBehalfOf ?? user.id,
+    [job],
+    assignments,
+    ledger,
+  )[0];
+  if (row === undefined) {
+    return undefined;
+  }
+  return { job, row, onBehalfOf, assignments, ledger };
+}

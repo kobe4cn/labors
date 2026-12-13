@@ -28,7 +28,7 @@ export default defineProject({
   install: {
     // 沙箱建好后装依赖（容器是 linux，宿主机拷进来的原生包可能用不了）
     onSandboxReady: "npm ci",
-    copyToWorktree: ["node_modules"],
+    // 不再把宿主机 node_modules 拷进工作目录：npm ci 会先删掉它重装，拷贝白做，并发开工时还会偶尔超过 60 秒限时（CopyToWorktreeTimeoutError）
   },
 
   isolation: {

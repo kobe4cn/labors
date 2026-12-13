@@ -125,6 +125,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.backToList": "返回我的工单",
+  // Organization 名义的单在页头显示归属组织（#767 拆 2+3）：按术语表
+  // Organization 当专有词（写法同 zh-CN/operator-job-detail.ts）。
+  "requester.jobDetail.organizationLabel": "Organization",
   // 工单详情的验收区（#239）：只在待验收（evidenceSubmitted）时出现。
   "requester.jobDetail.acceptance.title": "对比照片并验收",
   "requester.jobDetail.acceptance.before": "开工前",

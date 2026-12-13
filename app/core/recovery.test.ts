@@ -250,6 +250,8 @@ describe("recoveryStaleRule", () => {
     await marketplace.advanceToNow();
 
     expect((await store.get(claim.id))?.status).toBe("guaranteed");
+    // 仍有欠款：不能标已结清（#1023），否则满 90 天后再也不会升级
+    expect((await store.get(claim.id))?.recoverySettledAt).toBeUndefined();
   });
 
   it("期间有过扣回（Payout）的不标：起点重置为最近一次扣回", async () => {
@@ -263,6 +265,8 @@ describe("recoveryStaleRule", () => {
     await marketplace.advanceToNow();
 
     expect((await store.get(claim.id))?.status).toBe("guaranteed");
+    // 部分扣回、仍欠 5_000：不能标已结清（#1023）
+    expect((await store.get(claim.id))?.recoverySettledAt).toBeUndefined();
   });
 
   it("欠款已扣清（RECOVERY 余额 ≥ 0）的不标", async () => {
@@ -326,6 +330,10 @@ describe("recoveryStaleRule", () => {
     expect(
       (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
     ).toBeUndefined();
+    // 仍有欠款：返修单也不能标已结清（#1023）
+    expect(
+      (await store.getRepairByClaim(claim.id))?.recoverySettledAt,
+    ).toBeUndefined();
     expect((await store.get(claim.id))?.status).toBe("closed");
   });
 
@@ -341,6 +349,111 @@ describe("recoveryStaleRule", () => {
     expect(
       (await store.getRepairByClaim(claim.id))?.recoveryEscalatedAt,
     ).toBeUndefined();
+  });
+
+  it("欠款已扣清：仍在扫描范围的 guaranteed Claim 写上结清时刻，第二次 advance 不再把它当候选（#1023 验收 1、2）", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    const claim = await store.insert(guaranteedClaim("w1", 1));
+    await oweRecovery(repo, "w1", 8_000);
+    await recoverSome(repo, "w1", 8_000, new Date(NOW.getTime() + 24 * 3600_000));
+
+    clock.set(new Date(NOW.getTime() + 2 * RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    const settledAt = clock.now();
+    const settled = await store.get(claim.id);
+    // 状态不动（仍 guaranteed），只是退出扫描范围
+    expect(settled?.status).toBe("guaranteed");
+    expect(settled?.recoverySettledAt).toEqual(settledAt);
+    expect(await store.listEscalatableClaims()).toEqual([]);
+  });
+
+  it("欠款已扣清：仍在扫描范围的 completed 返修单写上结清时刻，之后不再进入升级候选（#1023 验收 1、2）", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    const { claim } = await completedRepair(store, "w1", 1, 8_000);
+    // Payout 全额扣回：科目余额回到 0，没有未结欠款
+    await recoverSome(repo, "w1", 8_000, new Date(NOW.getTime() + 24 * 3600_000));
+
+    clock.set(new Date(NOW.getTime() + 2 * RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    const settledAt = clock.now();
+    const repair = await store.getRepairByClaim(claim.id);
+    expect(repair?.recoveryEscalatedAt).toBeUndefined();
+    expect(repair?.recoverySettledAt).toEqual(settledAt);
+    expect(await store.listEscalatableRepairs()).toEqual([]);
+  });
+
+  it("结清之后又欠新款：只有新的 Claim 和返修单被扫描升级，旧单保持已结清（#1023 验收 3）", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    // 第一轮：两张单（Claim + 返修单）欠 12_000，扣清后结清
+    const oldClaim = await store.insert(guaranteedClaim("w1", 1));
+    await oweRecovery(repo, "w1", 4_000);
+    const { claim: oldRepairClaim } = await completedRepair(store, "w1", 2, 8_000);
+    const settledAt = new Date(NOW.getTime() + 10 * 24 * 3600_000);
+    await recoverSome(repo, "w1", 12_000, settledAt);
+
+    clock.set(settledAt);
+    await marketplace.advanceToNow();
+
+    expect((await store.get(oldClaim.id))?.recoverySettledAt).toEqual(settledAt);
+    expect(
+      (await store.getRepairByClaim(oldRepairClaim.id))?.recoverySettledAt,
+    ).toEqual(settledAt);
+
+    // 第二轮：结清之后又欠新款，且距最近一次账满 90 天
+    const newDebtAt = new Date(NOW.getTime() + 20 * 24 * 3600_000);
+    const newClaim = await store.insert(guaranteedClaim("w1", 3));
+    await oweRecovery(repo, "w1", 5_000, newDebtAt);
+    const { claim: newRepairClaim } = await completedRepair(store, "w1", 4, 6_000);
+
+    clock.set(new Date(newDebtAt.getTime() + RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    // 只有新的单被升级
+    expect((await store.get(newClaim.id))?.status).toBe("recoveryEscalated");
+    expect(
+      (await store.getRepairByClaim(newRepairClaim.id))?.recoveryEscalatedAt,
+    ).toEqual(clock.now());
+    // 旧单保持已结清、不被重复处理
+    const oldClaimAfter = await store.get(oldClaim.id);
+    expect(oldClaimAfter?.status).toBe("guaranteed");
+    expect(oldClaimAfter?.recoverySettledAt).toEqual(settledAt);
+    const oldRepairAfter = await store.getRepairByClaim(oldRepairClaim.id);
+    expect(oldRepairAfter?.recoveryEscalatedAt).toBeUndefined();
+    expect(oldRepairAfter?.recoverySettledAt).toEqual(settledAt);
+  });
+
+  it("部分扣回、未满 90 天时 advance 不标已结清；满 90 天再 advance 照常升级（#1023：还欠钱绝不退出扫描）", async () => {
+    const { clock, repo, store, marketplace } = await setup();
+    const guaranteed = await store.insert(guaranteedClaim("w1", 1));
+    await oweRecovery(repo, "w1", 4_000);
+    const { claim: repairClaim } = await completedRepair(store, "w1", 2, 8_000);
+    // 欠 12_000，扣回 5_000：仍欠 7_000
+    const recoveredAt = new Date(NOW.getTime() + 10 * 24 * 3600_000);
+    await recoverSome(repo, "w1", 5_000, recoveredAt);
+
+    // 第一次 advance：距最近一次账未满 90 天
+    clock.set(new Date(recoveredAt.getTime() + RECOVERY_STALE_MS - 1));
+    await marketplace.advanceToNow();
+
+    const claimMid = await store.get(guaranteed.id);
+    expect(claimMid?.status).toBe("guaranteed");
+    expect(claimMid?.recoverySettledAt).toBeUndefined();
+    const repairMid = await store.getRepairByClaim(repairClaim.id);
+    expect(repairMid?.recoverySettledAt).toBeUndefined();
+    expect(repairMid?.recoveryEscalatedAt).toBeUndefined();
+
+    // 第二次 advance：满 90 天，两类都照常升级
+    clock.set(new Date(recoveredAt.getTime() + RECOVERY_STALE_MS));
+    await marketplace.advanceToNow();
+
+    const claimAfter = await store.get(guaranteed.id);
+    expect(claimAfter?.status).toBe("recoveryEscalated");
+    expect(claimAfter?.recoverySettledAt).toBeUndefined();
+    const repairAfter = await store.getRepairByClaim(repairClaim.id);
+    expect(repairAfter?.recoveryEscalatedAt).toEqual(clock.now());
+    expect(repairAfter?.recoverySettledAt).toBeUndefined();
   });
 
   it("同一 Worker 同时有 guaranteed Claim 和另派返修单：满 90 天时 Claim 标 recoveryEscalated、返修单写 recoveryEscalatedAt（验收 1）", async () => {
