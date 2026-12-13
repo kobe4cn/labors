@@ -561,18 +561,38 @@ describePg("tier_rules 预置（迁移写入）", () => {
     expect(await repo.listTierRules()).toEqual([...DEFAULT_TIER_RULES]);
   });
 
-  it("newcomer 行挪到物理顺序末尾后，读出仍按 TIERS 从低到高", async () => {
+  it("newcomer 行挪到物理顺序末尾后，读出仍按 TIERS 从低到高；结束后物理顺序复原", async () => {
     // PG 的 UPDATE 总是写新元组并追加到表尾（同值也不例外）：自赋值把
-    // newcomer 挪到物理顺序最后，逻辑值不变、不需要还原。listTierRules
-    // 的排序在代码里按 TIERS 做（tier 是 text 主键，靠 PG 返回顺序只会
-    // 得到码点序），这里锁住「物理顺序不决定读出顺序」。
-    await pool.query(
-      "update tier_rules set min_completed_jobs = min_completed_jobs, min_average_rating = min_average_rating, requires_credential = requires_credential, max_concurrent_assignments = max_concurrent_assignments where tier = 'newcomer'",
-    );
-    const repo = new PostgresRepository(pool);
-    expect((await repo.listTierRules()).map((rule) => rule.tier)).toEqual([
-      ...TIERS,
-    ]);
+    // newcomer 挪到物理顺序最后，逻辑值不变。listTierRules 的排序在代码
+    // 里按 TIERS 做（tier 是 text 主键，靠 PG 返回顺序只会得到码点序），
+    // 这里锁住「物理顺序不决定读出顺序」。
+    //
+    // 挪完要还原物理顺序：tier_rules 不进 truncateAll，迁移预置的四行
+    // 就是同 describe 里其他用例看到的初始状态。finally 里按开始前的
+    // 物理顺序对四行各做一次同值 UPDATE，行依次追加回表尾，物理顺序
+    // 复原（断言挪走 finally 里的还原会变红）。
+    const physicalTiers = async () =>
+      (await pool.query("select tier from tier_rules order by ctid")).rows.map(
+        (row: { tier: string }) => row.tier,
+      );
+    const sameValueUpdate = (tier: string) =>
+      pool.query(
+        "update tier_rules set min_completed_jobs = min_completed_jobs, min_average_rating = min_average_rating, requires_credential = requires_credential, max_concurrent_assignments = max_concurrent_assignments where tier = $1",
+        [tier],
+      );
+    const before = await physicalTiers();
+    try {
+      await sameValueUpdate("newcomer");
+      const repo = new PostgresRepository(pool);
+      expect((await repo.listTierRules()).map((rule) => rule.tier)).toEqual([
+        ...TIERS,
+      ]);
+    } finally {
+      for (const tier of before) {
+        await sameValueUpdate(tier);
+      }
+    }
+    expect(await physicalTiers()).toEqual(before);
   });
 });
 
