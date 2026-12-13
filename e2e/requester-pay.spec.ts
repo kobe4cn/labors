@@ -44,8 +44,9 @@ async function seedAwaitingPaymentJob() {
     { price: 12_000, fee: 630 },
   );
   // #1012 起 loader 要求付款记录已有 intent id 才往下走，否则 302 回详情；
-  // 门槛不配 Stripe 公钥（网关不被调用），id 用固定占位即可。
-  await repo.setJobPaymentIntent(job.id, "pi_e2e_pay");
+  // 门槛不配 Stripe 公钥（网关不被调用），id 用占位即可；intent id 全局
+  // 唯一（PaymentIntentConflictError），每张 Job 各用一个。
+  await repo.setJobPaymentIntent(job.id, `pi_e2e_pay_${job.id}`);
   return job;
 }
 
