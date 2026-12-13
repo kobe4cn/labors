@@ -2,6 +2,7 @@
 
 import type { DisputeStore } from "../dispute";
 import { safePhotoContentType } from "../photo-content-type";
+import type { WarrantyClaimStore } from "../warranty-claim";
 import type {
   Clock,
   Notifier,
@@ -37,6 +38,14 @@ export interface MarketplaceDeps {
    * 不受影响）。生产由 marketplace.server.ts 传 Postgres 适配器。
    */
   disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker">;
+  /**
+   * Recovery 事件的读取（#1047）：getReliability 与 grab 的 Reliability
+   * 拦截读该 Worker 拒绝返修 / 返修超时的事件。可选——缺省兜底成
+   * 「没有 Recovery 事件」，不抛错；只读查询，不参与写流程。生产由
+   * marketplace.server.ts 传 Postgres 适配器（与 Warranty Claim 流程
+   * 共用同一个 store 单例）。
+   */
+  recoveries?: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
 }
 
 /**
@@ -53,6 +62,8 @@ export interface MarketplaceContext {
   readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
   /** 见 MarketplaceDeps.disputes（#587、#897）：必填，缺省已在组装时兜底。 */
   readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker">;
+  /** 见 MarketplaceDeps.recoveries（#1047）：必填，缺省已在组装时兜底。 */
+  readonly recoveries: Pick<WarrantyClaimStore, "recoveryEventsForWorker">;
 }
 
 /** 与原 createMarketplace 开头的解构一致：只在创建时读一次 deps。 */
@@ -74,6 +85,12 @@ export function createMarketplaceContext(
         get: async () => undefined,
         // #897：没注入 Dispute 存储时按「没有败诉事件」处理，不抛错。
         lossEventsForWorker: async () => [],
+      },
+    recoveries:
+      deps.recoveries ?? {
+        // #1047：没注入 Recovery 存储时按「没有 Recovery 事件」处理，
+        // 不抛错（已有的 Reliability 行为不变）。
+        recoveryEventsForWorker: async () => [],
       },
   };
 }

@@ -1,10 +1,12 @@
 // Reliability 的核心计算（#630，GLOSSARY「Reliability」）：Worker 的履约
-// 可靠度由 Abandonment 和 Dispute 败诉记录决定，过低时限制 Grab，与 Tier
-// 相互独立。本模块只做默认配置（#19 决定评论第 2 条）与纯计算：不读
-// 存储、不存状态、不起定时器（多实例约束），恢复（扣分过 90 天窗口、
-// 暂停到期）都在读取时按传入的 now 重算。扣分是固定权重，不从 Job 价格
-// 或任何金额推导（ADR 0004 的边界）。后续子票用 dispute.ts 的
-// lossEventsForWorker 读出 Dispute 败诉事件后喂给 reliabilityFor。
+// 可靠度由 Abandonment、Dispute 败诉和 Recovery（拒绝返修 / 返修超时，
+// #1047）记录决定，过低时限制 Grab，与 Tier 相互独立。本模块只做默认
+// 配置（#19 决定评论第 2 条）与纯计算：不读存储、不存状态、不起定时器
+//（多实例约束），恢复（扣分过 90 天窗口、暂停到期）都在读取时按传入的
+// now 重算。扣分是固定权重，不从 Job 价格或任何金额推导（ADR 0004 的
+// 边界：Recovery 扣分只按事件计数，欠款金额不影响分数）。调用方用
+// dispute.ts 的 lossEventsForWorker 读出 Dispute 败诉事件、warranty-claim
+// 的 recoveryEventsForWorker 读出 Recovery 事件后喂给 reliabilityFor。
 
 /** Abandonment 按发生时间分三档：开工前 ≥24 小时、开工前 <24 小时、Time Window 开始后。 */
 export type AbandonmentSeverity = "light" | "heavy" | "afterStart";
@@ -17,6 +19,9 @@ export interface ReliabilityConfig {
     readonly heavy: number;
     readonly afterStart: number;
     readonly disputeLoss: number;
+    /** 拒绝返修（Recovery）：重于返修超时（#1047）。 */
+    readonly recoveryRefused: number;
+    readonly recoveryTimedOut: number;
   };
   readonly lookbackDays: number;
   readonly minScoreToGrab: number;
@@ -30,13 +35,20 @@ export interface ReliabilityConfig {
 /** 默认配置（#19 决定评论第 2 条）：本票只做命令层常量，后台配置页不在范围内。 */
 export const RELIABILITY_CONFIG: ReliabilityConfig = {
   initialScore: 100,
-  deductions: { light: 5, heavy: 15, afterStart: 30, disputeLoss: 20 },
+  deductions: {
+    light: 5,
+    heavy: 15,
+    afterStart: 30,
+    disputeLoss: 20,
+    recoveryRefused: 20,
+    recoveryTimedOut: 10,
+  },
   lookbackDays: 90,
   minScoreToGrab: 60,
   suspension: { count: 3, withinDays: 7, durationDays: 7 },
 };
 
-/** 计入 Reliability 的事件：Abandonment（带档位）或 Dispute 败诉。 */
+/** 计入 Reliability 的事件：Abandonment（带档位）、Dispute 败诉或 Recovery（拒绝返修 / 返修超时，#1047）。 */
 export type ReliabilityEvent =
   | {
       kind: "abandonment";
@@ -44,9 +56,10 @@ export type ReliabilityEvent =
       at: Date;
       assignmentId: string;
     }
-  | { kind: "disputeLoss"; at: Date; assignmentId: string };
+  | { kind: "disputeLoss"; at: Date; assignmentId: string }
+  | { kind: "recovery"; cause: "refused" | "timedOut"; at: Date; claimId: string };
 
-/** 一条扣分记录：哪个 Assignment 的什么事件、什么时候、扣了多少分。 */
+/** 一条扣分记录：哪个 Assignment / Warranty Claim 的什么事件、什么时候、扣了多少分。 */
 export type ReliabilityFactor =
   | {
       kind: "abandonment";
@@ -55,7 +68,14 @@ export type ReliabilityFactor =
       deduction: number;
       assignmentId: string;
     }
-  | { kind: "disputeLoss"; at: Date; deduction: number; assignmentId: string };
+  | { kind: "disputeLoss"; at: Date; deduction: number; assignmentId: string }
+  | {
+      kind: "recovery";
+      cause: "refused" | "timedOut";
+      at: Date;
+      deduction: number;
+      claimId: string;
+    };
 
 /** reliabilityFor 的结果：分数、逐条扣分记录、暂停到何时、Grab 受限原因。 */
 export interface ReliabilityAssessment {
@@ -84,13 +104,30 @@ export function abandonmentSeverity(
     : "heavy";
 }
 
+/** 按事件种类取扣分值：Recovery 拒绝返修重于返修超时（#1047）。 */
+function deductionFor(
+  event: ReliabilityEvent,
+  config: ReliabilityConfig,
+): number {
+  switch (event.kind) {
+    case "abandonment":
+      return config.deductions[event.severity];
+    case "disputeLoss":
+      return config.deductions.disputeLoss;
+    case "recovery":
+      return event.cause === "refused"
+        ? config.deductions.recoveryRefused
+        : config.deductions.recoveryTimedOut;
+  }
+}
+
 /**
  * 按事件列表算 Worker 截止 now 的 Reliability：只统计 now 前
  * lookbackDays 天之内的事件（过期的扣分自动恢复），分数最低到 0；最近
  * suspension.withinDays 天内 Abandonment 达到 suspension.count 次就暂停
  * 到最近一次后满 suspension.durationDays 天（到期自动恢复，Dispute 败诉
- * 不计入暂停）；暂停期内的 grabBlock 是 "suspended"，优先于低分的
- * "reliabilityLow"（分数低于 minScoreToGrab）。
+ * 与 Recovery 都不计入暂停）；暂停期内的 grabBlock 是 "suspended"，优先
+ * 于低分的 "reliabilityLow"（分数低于 minScoreToGrab）。
  */
 export function reliabilityFor(
   events: readonly ReliabilityEvent[],
@@ -104,31 +141,42 @@ export function reliabilityFor(
   let score = config.initialScore;
   const factors: ReliabilityFactor[] = [];
   for (const event of recent) {
-    const deduction =
-      event.kind === "disputeLoss"
-        ? config.deductions.disputeLoss
-        : config.deductions[event.severity];
+    // 按 kind 分派，不用「不是 X 就是 Y」的三元链：分支超过两类时三元
+    // 链会把新 kind 悄悄落进错误的分支（且不报类型错误）。
+    const deduction = deductionFor(event, config);
     score -= deduction;
-    factors.push(
-      event.kind === "abandonment"
-        ? {
-            kind: "abandonment",
-            severity: event.severity,
-            at: event.at,
-            deduction,
-            assignmentId: event.assignmentId,
-          }
-        : {
-            kind: "disputeLoss",
-            at: event.at,
-            deduction,
-            assignmentId: event.assignmentId,
-          },
-    );
+    switch (event.kind) {
+      case "abandonment":
+        factors.push({
+          kind: "abandonment",
+          severity: event.severity,
+          at: event.at,
+          deduction,
+          assignmentId: event.assignmentId,
+        });
+        break;
+      case "disputeLoss":
+        factors.push({
+          kind: "disputeLoss",
+          at: event.at,
+          deduction,
+          assignmentId: event.assignmentId,
+        });
+        break;
+      case "recovery":
+        factors.push({
+          kind: "recovery",
+          cause: event.cause,
+          at: event.at,
+          deduction,
+          claimId: event.claimId,
+        });
+        break;
+    }
   }
   score = Math.max(0, score);
 
-  // 暂停只看 Abandonment 事件（Dispute 败诉不触发）。达标时最近一次
+  // 暂停只看 Abandonment 事件（Dispute 败诉、Recovery 都不触发）。达标时最近一次
   // Abandonment 必然在窗口内，暂停到它之后满 durationDays 天。
   const suspensionCutoff = nowMs - config.suspension.withinDays * DAY_MS;
   const suspendableAt = recent

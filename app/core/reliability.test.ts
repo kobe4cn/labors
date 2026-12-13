@@ -31,6 +31,14 @@ function disputeLoss(at: Date, assignmentId = "d1"): ReliabilityEvent {
   return { kind: "disputeLoss", at, assignmentId };
 }
 
+function recovery(
+  cause: "refused" | "timedOut",
+  at: Date,
+  claimId = "wc1",
+): ReliabilityEvent {
+  return { kind: "recovery", cause, at, claimId };
+}
+
 describe("abandonmentSeverity（按发生时间分档）", () => {
   const start = new Date("2026-12-15T08:00:00.000Z");
 
@@ -85,6 +93,28 @@ describe("扣减", () => {
     expect(reliabilityFor([disputeLoss(ago(48))], NOW).score).toBe(80);
   });
 
+  it("Recovery 拒绝返修（refused）每次扣 20 分", () => {
+    expect(reliabilityFor([recovery("refused", ago(48))], NOW).score).toBe(80);
+  });
+
+  it("Recovery 返修超时（timedOut）每次扣 10 分", () => {
+    expect(reliabilityFor([recovery("timedOut", ago(48))], NOW).score).toBe(90);
+  });
+
+  it("拒绝返修扣得比返修超时重：同为 2 次时 refused 比 timedOut 多扣 20", () => {
+    const refused = reliabilityFor(
+      [recovery("refused", ago(48)), recovery("refused", ago(24))],
+      NOW,
+    );
+    const timedOut = reliabilityFor(
+      [recovery("timedOut", ago(48)), recovery("timedOut", ago(24))],
+      NOW,
+    );
+    expect(refused.score).toBe(60);
+    expect(timedOut.score).toBe(80);
+    expect(refused.score).toBeLessThan(timedOut.score);
+  });
+
   it("多种事件累计扣分", () => {
     const events = [
       abandonment("light", ago(24 * 30)),
@@ -116,6 +146,12 @@ describe("90 天窗口", () => {
   it("91 天前的事件不再扣分：回到 100 分、影响因素为空", () => {
     const result = reliabilityFor([abandonment("afterStart", ago(24 * 91))], NOW);
     expect(result).toEqual({ score: 100, factors: [] });
+  });
+
+  it("89 天前的 Recovery 事件仍在窗口内、照常扣分；91 天前的不扣", () => {
+    expect(reliabilityFor([recovery("refused", ago(24 * 89))], NOW).score).toBe(80);
+    const expired = reliabilityFor([recovery("refused", ago(24 * 91))], NOW);
+    expect(expired).toEqual({ score: 100, factors: [] });
   });
 });
 
@@ -166,6 +202,18 @@ describe("暂停与到期恢复", () => {
       disputeLoss(ago(24 * 2), "d3"),
     ];
     const result = reliabilityFor(events, NOW);
+    expect(result.grabBlock).toBe("reliabilityLow");
+    expect(result.suspendedUntil).toBeUndefined();
+  });
+
+  it("Recovery 不计入暂停：7 天内 3 次拒绝返修只按低分拦（reliabilityLow），不暂停", () => {
+    const events = [
+      recovery("refused", ago(24 * 2), "wc1"),
+      recovery("refused", ago(24 * 2), "wc2"),
+      recovery("refused", ago(24 * 2), "wc3"),
+    ];
+    const result = reliabilityFor(events, NOW);
+    expect(result.score).toBe(40);
     expect(result.grabBlock).toBe("reliabilityLow");
     expect(result.suspendedUntil).toBeUndefined();
   });
@@ -223,15 +271,28 @@ describe("配置覆盖默认值", () => {
     expect(result.grabBlock).toBe("suspended");
     expect(result.suspendedUntil).toEqual(new Date(ago(24 * 2).getTime() + 3 * 24 * HOUR));
   });
+
+  it("Recovery 扣分按传入的 config 计算：refused 扣 30、timedOut 扣 5", () => {
+    const recoveryConfig: ReliabilityConfig = {
+      ...config,
+      deductions: { ...RELIABILITY_CONFIG.deductions, recoveryRefused: 30, recoveryTimedOut: 5 },
+    };
+    expect(reliabilityFor([recovery("refused", ago(10))], NOW, recoveryConfig).score).toBe(70);
+    expect(reliabilityFor([recovery("timedOut", ago(10))], NOW, recoveryConfig).score).toBe(95);
+  });
 });
 
 describe("影响因素逐条列出每个事件", () => {
-  it("factors 按事件列出种类、档位、时间、扣分、assignmentId", () => {
+  it("factors 按事件列出种类、档位、时间、扣分、assignmentId / claimId", () => {
     const lightAt = ago(24 * 30);
     const lossAt = ago(24 * 10);
+    const refusedAt = ago(24 * 8);
+    const timedOutAt = ago(24 * 6);
     const events = [
       abandonment("light", lightAt, "a1"),
       disputeLoss(lossAt, "d1"),
+      recovery("refused", refusedAt, "wc1"),
+      recovery("timedOut", timedOutAt, "wc2"),
     ];
     expect(reliabilityFor(events, NOW).factors).toEqual([
       {
@@ -242,6 +303,20 @@ describe("影响因素逐条列出每个事件", () => {
         assignmentId: "a1",
       },
       { kind: "disputeLoss", at: lossAt, deduction: 20, assignmentId: "d1" },
+      {
+        kind: "recovery",
+        cause: "refused",
+        at: refusedAt,
+        deduction: 20,
+        claimId: "wc1",
+      },
+      {
+        kind: "recovery",
+        cause: "timedOut",
+        at: timedOutAt,
+        deduction: 10,
+        claimId: "wc2",
+      },
     ]);
   });
 
@@ -251,6 +326,9 @@ describe("影响因素逐条列出每个事件", () => {
       NOW,
     );
     expect(result.factors).toHaveLength(1);
-    expect(result.factors[0]?.assignmentId).toBe("a2");
+    expect(result.factors[0]).toMatchObject({
+      kind: "abandonment",
+      assignmentId: "a2",
+    });
   });
 });
