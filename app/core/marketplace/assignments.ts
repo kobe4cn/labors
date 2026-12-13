@@ -38,14 +38,15 @@ import { preconditionOf, recipientsFor } from "./shared";
 /**
  * Grab 因平台限制被拒的原因码：#479 的时间段重叠、#482 的按 Tier
  * 并发上限、#624 缺少 Job 要求的 Credential、#898 的 Reliability
- * 暂停期与低分。
+ * 暂停期与低分、#961 的 Job 价格已变（期望价格与当前价不一致）。
  */
 export type GrabRejectedCode =
   | "timeWindowOverlap"
   | "concurrencyLimit"
   | "credentialMissing"
   | "suspended"
-  | "reliabilityLow";
+  | "reliabilityLow"
+  | "priceChanged";
 
 const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
   timeWindowOverlap:
@@ -58,16 +59,18 @@ const GRAB_REJECT_MESSAGES: Record<GrabRejectedCode, string> = {
     "worker is suspended from grabbing after repeated abandonments",
   reliabilityLow:
     "worker's reliability score is below the minimum to grab",
+  priceChanged:
+    "job price changed since the worker viewed it",
 };
 
 /**
  * grab 因 Grab 限制被拒（#479：与该 Worker 进行中 Assignment 的 Time
  * Window 重叠；#482：进行中 Assignment 数达到其 Tier 的并发上限）：
  * 检查在 claimJob 的原子段里完成，抛出时 Job 保持 open、没有新
- * Assignment。#624 的 credentialMissing 与 #898 的 suspended /
- * reliabilityLow 在原子段外先查（见 grab），missing 带 Job 上缺少的
- * Credential 类型 id、顺序与 Job 一致。界面提示在 #483；调用方用
- * isGrabRejectedError 判断，不要匹配错误文案。
+ * Assignment。#624 的 credentialMissing、#898 的 suspended /
+ * reliabilityLow 与 #961 的 priceChanged 在原子段外先查（见 grab），
+ * missing 带 Job 上缺少的 Credential 类型 id、顺序与 Job 一致。界面
+ * 提示在 #483；调用方用 isGrabRejectedError 判断，不要匹配错误文案。
  */
 export class GrabRejectedError extends Error {
   readonly code: GrabRejectedCode;
@@ -127,10 +130,15 @@ export interface AssignmentCommands {
    * 缺少 Job 要求的 Credential 时抛 GrabRejectedError（code
    * credentialMissing，#624，missing 带缺的类型 id）；Reliability 暂停
    * 期内或分数低于 minScoreToGrab 时抛 GrabRejectedError（code
-   * suspended / reliabilityLow，#898，suspended 优先）。四者 Job 都保持
-   * open。界面提示在 #483。
+   * suspended / reliabilityLow，#898，suspended 优先）；带 expectedPrice
+   * 且与 Job 当前价格不一致时抛 GrabRejectedError（code priceChanged，
+   * #961，防改价竞争）。五者 Job 都保持 open。界面提示在 #483。
    */
-  grab(workerId: string, jobId: string): Promise<Assignment>;
+  grab(
+    workerId: string,
+    jobId: string,
+    opts?: { expectedPrice?: Cents },
+  ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
    * 张，#408）：grabbed → checkedIn。0 张抛
@@ -308,14 +316,29 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   }
 
   return {
-    async grab(workerId, jobId) {
+    async grab(workerId, jobId, opts) {
+      // #961：Worker 看到的价格（expectedPrice）与 Job 当前价格不一致
+      // 时拒绝（code priceChanged）。比对在原子段外、与下面的
+      // Credential / Reliability 检查同段（移进 claimJob 在 #854）。
+      // 只在 Job 存在且 open 时比，否则已抢走的 Job 照旧报「no longer
+      // open」；同时触发多个原因时 priceChanged 最先报。被拒不占单、
+      // 不写任何东西、不发通知。Core 不校验 expectedPrice 本身合法
+      //（400 校验在 #855）。
+      const requiredJob = await repo.getJob(jobId);
+      if (
+        opts?.expectedPrice !== undefined &&
+        requiredJob !== undefined &&
+        requiredJob.status === "open" &&
+        requiredJob.price !== opts.expectedPrice
+      ) {
+        throw new GrabRejectedError("priceChanged");
+      }
       // #624：Job 要求的每一项 Credential 都必须是该 Worker 当前有效的
       //（verified 且未过期，clock.now()）。与 #482 的 Tier 一样在原子段
       // 外判：Credential 恰好在 Grab 瞬间过期的竞争可以接受（#14 决定），
       // Job 不存在或不是 open 时不查，照旧交给 claimJob 报错。被拒不留
       // 任何写入、不发通知，missing 的顺序与 Job 的 requiredCredentials
       // 一致（具体列出缺哪几项给用户看在 #501）。
-      const requiredJob = await repo.getJob(jobId);
       if (
         requiredJob !== undefined &&
         requiredJob.status === "open" &&

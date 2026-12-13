@@ -51,7 +51,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // Grab 时 Job 价格已变（#853）：不带具体价格（t 不支持插值），
   // 引导 Worker 看清新价格再抢。
   "worker.jobDetail.grabRejected.priceChanged":
-    "价格已变更，请确认新价格后再抢",
+    "价格已变更，请确认新价格后再抢。",
   "worker.jobDetail.applyCredentials": "去申请资质",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "我的工单 · Labors",

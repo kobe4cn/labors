@@ -2671,6 +2671,77 @@ describe("listOpenJobs / grab", () => {
       expect(await repo.listAssignments()).toEqual([]);
     },
   );
+
+  // #961：Grab 可带期望价格（Worker 看到的价）防改价竞争：不一致时拒
+  // 绝（code priceChanged），比对在原子段外、与 credentialMissing 同
+  // 一段（移进 claimJob 在 #854）。
+  it("expectedPrice 与 Job 当前价格一致：Grab 照常成功（#961）", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const assignment = await marketplace.grab("w1", job.id, {
+      expectedPrice: 10_000,
+    });
+
+    expect(assignment.status).toBe("grabbed");
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("不传 expectedPrice：与现状一致，不受改价影响（#961）", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.changeJobPrice("r1", job.id, 12_000);
+
+    const assignment = await marketplace.grab("w1", job.id);
+
+    expect(assignment.status).toBe("grabbed");
+    expect((await marketplace.getJob(job.id))?.status).toBe("grabbed");
+  });
+
+  it("Requester 改价后用旧价格 Grab：抛 GrabRejectedError(priceChanged)，Job 仍 open、无 Assignment、账本前后相同、不发通知（#961）", async () => {
+    const { marketplace, repo, notifier } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.changeJobPrice("r1", job.id, 12_000);
+    // 改价本身会写账本（加价还 charge），基线在改价之后取。
+    const ledgerBefore = await marketplace.getLedger();
+    const notificationsBefore = notifier.items.length;
+
+    const rejection = await marketplace.grab("w1", job.id, {
+      expectedPrice: 10_000,
+    }).then(
+      () => {
+        throw new Error("expected the stale-price grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("priceChanged");
+    }
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual(ledgerBefore);
+    expect(notifier.items).toHaveLength(notificationsBefore);
+  });
+
+  it("已被抢走的 Job 用旧价格 Grab：仍报「no longer open」，不报 priceChanged（#961）", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    // 先改价再被抢：w1 手里的旧价确实与当前价不一致，才能测出「已被抢」优先于 priceChanged。
+    await marketplace.changeJobPrice("r1", job.id, 12_000);
+    await marketplace.grab("w2", job.id);
+
+    const rejection = await marketplace.grab("w1", job.id, {
+      expectedPrice: 10_000,
+    }).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(false);
+    expect(String(rejection)).toMatch(/no longer open/);
+  });
 });
 
 describe("getJobContactPhone（#508，Worker 资料与 Job 可见性）", () => {
