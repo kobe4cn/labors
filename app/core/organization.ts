@@ -1,6 +1,7 @@
 import { normalizePhone } from "../auth/otp";
 import { requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
+import { parsePaymentLimitCents } from "./payment-limit";
 import { OrganizationMemberExistsError } from "./ports";
 import type {
   Clock,
@@ -226,6 +227,25 @@ export interface Organizations {
    * 在 core（放命令层），这里不做权限判断。
    */
   listJobRows(orgId: string): Promise<RequesterJobRow[]>;
+  /**
+   * 管理员授权某个 Member 使用 Organization 的共享付款方式并设单张
+   * 上限（#865，ADR 0010）：raw 是表单值（不可信），非法一律
+   * OrganizationValidationError（400，不写库）；目标是该 org 的
+   * Member 才行（404），是管理员（含本人）不行（400，管理员不受上
+   * 限约束）。改上限就是再 set 一次（覆盖）。
+   */
+  setMemberPaymentLimit(
+    actor: User,
+    orgId: string,
+    userId: string,
+    raw: unknown,
+  ): Promise<void>;
+  /** 管理员撤销 Member 的付款方式授权（清空上限，键消失）。 */
+  revokeMemberPaymentLimit(
+    actor: User,
+    orgId: string,
+    userId: string,
+  ): Promise<void>;
 }
 
 export function createOrganizations(deps: OrganizationsDeps): Organizations {
@@ -302,6 +322,60 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       }
       if (result === "lastAdmin") {
         throw new LastOrganizationAdminError();
+      }
+    },
+
+    // #865（ADR 0010）：先查权限再校验输入——非管理员拿非法值只能得
+    // 到权限错（403），不暴露校验细节；非法输入在校验层就拦下，不会
+    // 到达仓库（CHECK 约束不是这里的兜底）。
+    async setMemberPaymentLimit(actor, orgId, userId, raw) {
+      await requireAdmin(actor, orgId);
+      const cents = parsePaymentLimitCents(raw);
+      if (cents === undefined) {
+        throw new OrganizationValidationError(
+          "member payment limit must be 1..MAX_PAYMENT_LIMIT_CENTS cents as a decimal string",
+        );
+      }
+      const target = await repo.getOrganizationMember(orgId, userId);
+      if (target === undefined) {
+        throw new OrganizationMemberNotFoundError();
+      }
+      // 管理员不受上限约束，对管理员设上限没有意义（#865 的决定 A）：
+      // 拒绝而不是留下看似生效、实际不生效的数据。
+      if (target.role === "admin") {
+        throw new OrganizationValidationError(
+          "member payment limit cannot be set for an admin",
+        );
+      }
+      const written = await repo.setOrganizationMemberPaymentLimit(
+        orgId,
+        userId,
+        cents,
+      );
+      if (!written) {
+        // 读到成员行之后目标被并发移除：按查无此成员处理。
+        throw new OrganizationMemberNotFoundError();
+      }
+    },
+
+    async revokeMemberPaymentLimit(actor, orgId, userId) {
+      await requireAdmin(actor, orgId);
+      const target = await repo.getOrganizationMember(orgId, userId);
+      if (target === undefined) {
+        throw new OrganizationMemberNotFoundError();
+      }
+      if (target.role === "admin") {
+        throw new OrganizationValidationError(
+          "member payment limit cannot be set for an admin",
+        );
+      }
+      const written = await repo.setOrganizationMemberPaymentLimit(
+        orgId,
+        userId,
+        null,
+      );
+      if (!written) {
+        throw new OrganizationMemberNotFoundError();
       }
     },
 
