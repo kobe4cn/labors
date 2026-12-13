@@ -4424,7 +4424,6 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       // 改价本身照旧成功（Job 仍 open、价格已更新）。
       expect((await marketplace.getJob(job.id))?.status).toBe("open");
       expect((await marketplace.getJob(job.id))?.price).toBe(20_000);
-
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
@@ -4453,7 +4452,6 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
         favoriteUntil: new Date(NOW.getTime() + 2 * 60_000),
         priorityUntil: new Date(NOW.getTime() + 2 * 60_000 + 10 * 60_000),
       });
-
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
@@ -4522,7 +4520,6 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
         favoriteUntil: lateRepriceAt,
         priorityUntil: lateRepriceAt,
       });
-
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
@@ -4549,7 +4546,7 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
   });
 
   it("网关扣款失败：阶段记录不变（照「网关扣款失败：价格和账本都不动」写法）", async () => {
-    const { repo, marketplace, payments } = await setup();
+    const { repo, marketplace, payments, clock } = await setup();
     await repo.saveWorkerProfile(candidateProfile({ userId: "w-senior" }));
     await grantCertifiedCredential(repo, "w-senior", "wc-745-d");
     try {
@@ -4559,6 +4556,8 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       const before = await repo.getJobOpenPhase(job.id);
       assert(before !== undefined);
 
+      // 拨一分钟：否则重开算出的阶段与发布时那条相同，阶段被错写也测不出
+      clock.advance(60_000);
       payments.failNextCharge();
       await expect(
         marketplace.changeJobPrice("r1", job.id, 20_000),
@@ -4569,7 +4568,6 @@ describe("changeJobPrice：Grab 前改价（#390）", () => {
       expect(await repo.getJobOpenPhase(job.id)).toEqual(
         expectedPhase(DEFAULT_OPEN_PHASE_CONFIG, false, true),
       );
-
     } finally {
       await repo.saveTierRules([...DEFAULT_TIER_RULES]);
     }
