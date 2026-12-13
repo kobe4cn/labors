@@ -64,6 +64,19 @@ describe("i18n 字典", () => {
     );
   });
 
+  it("Worker 侧开放阶段文案 openPhase 的中英文案（#1049），opensInMinutes 两语都保留 {minutes} 占位", () => {
+    expect(t("en", "workerOpenPhase.grabRejected")).toBe(
+      "This job is open to higher-tier workers first. Try again shortly.",
+    );
+    expect(t("zh-CN", "workerOpenPhase.grabRejected")).toBe(
+      "这张工单目前只对更高 Tier 的工人开放，请稍后再试。",
+    );
+    // opensInMinutes 本票不使用（#744 的列表 / 详情展示用）：占位符
+    // 丢了 split 拼接就会缺数，两语都断言带 {minutes}。
+    expect(t("en", "workerOpenPhase.opensInMinutes")).toContain("{minutes}");
+    expect(t("zh-CN", "workerOpenPhase.opensInMinutes")).toContain("{minutes}");
+  });
+
   // #1163：Requester「我的工单」副标题涵盖 Organization 其他 Member 发的单，
   // 不能再是「你发布的所有工单 / Everything you have posted」的说法。
   it("Requester 我的工单副标题涵盖组织单的中英文案（#1163）", () => {

@@ -44,6 +44,7 @@ import type {
   WarrantyClaimStatus,
   WarrantyRepairStatus,
 } from "../core/warranty-claim";
+import type { RecoveryActionKind } from "../core/recovery-actions";
 
 /**
  * Marketplace Core 实体的 PostgreSQL 表结构（ADR 0005：Drizzle 只出现在
@@ -575,6 +576,47 @@ export const gatewayRefunds = pgTable("gateway_refunds", {
   createdAt: at("created_at"),
 });
 
+/**
+ * Recovery 处理记录（#1024，ADR 0012）：财务 Operator 按 Worker 的
+ * `RECOVERY:<workerId>` 欠款余额做的核销（Write-off）/ 收回
+ * （Collection）/ 催收中（Collecting）标记。只追加：UPDATE / DELETE 由
+ * 迁移 0047 的触发器拒绝（写法同 ledger_entries）。核销 / 收回的账本
+ * 条目（WRITEOFF / EXTERNAL_RECEIPT → RECOVERY:<workerId>）与本表在
+ * 同一个事务里写入（recordRecoveryAction）；催收中只是标记，amount 为
+ * 空、不记账。
+ */
+export const recoveryActions = pgTable(
+  "recovery_actions",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    kind: text("kind").$type<RecoveryActionKind>().notNull(),
+    /** 催收中为空；核销 / 收回为正的处理金额（分），与欠款同币种同单位。 */
+    amount: bigint("amount", { mode: "number" }),
+    /** Operator 写明的处理原因（自由文本，不进日志）。 */
+    reason: text("reason").notNull(),
+    operatorId: text("operator_id")
+      .notNull()
+      .references(() => users.id),
+    at: at("at"),
+  },
+  // 存储层兜底（#216）：kind 与金额规则由 core 校验，这里防绕过 core
+  // 直接写库——催收中没有金额，核销 / 收回金额必须为正。
+  (table) => [
+    check(
+      "recovery_actions_kind_check",
+      sql`${table.kind} in ('write_off', 'collection', 'collecting')`,
+    ),
+    check(
+      "recovery_actions_amount_check",
+      sql`(${table.kind} = 'collecting' and ${table.amount} is null) or (${table.kind} in ('write_off', 'collection') and ${table.amount} is not null and ${table.amount} > 0)`,
+    ),
+  ],
+);
+
 export const payouts = pgTable("payouts", {
   id: text("id").primaryKey(),
   seq: bigserial("seq", { mode: "number" }).notNull().unique(),
@@ -625,6 +667,12 @@ export const users = pgTable("users", {
   phone: text("phone").notNull().unique(),
   role: text("role").$type<UserRole>().notNull(),
   lang: text("lang").$type<Lang>(),
+  /**
+   * 账号姓名（ADR 0013）：选填，可空列、无默认值。注册不收集，已有
+   * 账号不回填，只经 UserRepository.updateUserDisplayName 写入；
+   * NULL 表示未填写 / 已清空。日志与错误信息不输出姓名。
+   */
+  displayName: text("display_name"),
   /**
    * Operator 的运营权限（ADR 0006）：general=普通运营，finance=财务。
    * 只对 role=operator 的行有意义，由 Repository 写库前校验；只能由

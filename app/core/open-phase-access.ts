@@ -14,7 +14,7 @@ import type { JobOpenPhase } from "./ports/open-phase";
 export type OpenPhaseAccess =
   /** 专属期内的非 Favorite：按不存在处理（404 / 不出现在列表）。 */
   | { kind: "hidden" }
-  /** Priority Window 内无 Tier 的非 Favorite：本票仍可见、可 Grab，拒绝在 #743。 */
+  /** Priority Window 内无 Tier 的非 Favorite：仍可见，Grab 由命令层拒绝（409 openPhase，#1049）。 */
   | { kind: "waiting"; opensAt: Date }
   /** 可见、可 Grab（无阶段记录的旧 Job 也是）。 */
   | { kind: "open" };

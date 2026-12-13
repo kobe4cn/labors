@@ -17,6 +17,10 @@ import {
 import type { LedgerEntry, NewLedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import type {
+  NewRecoveryAction,
+  RecoveryAction,
+} from "../core/recovery-actions";
+import type {
   Assignment,
   AssignmentPrecondition,
   Category,
@@ -114,6 +118,7 @@ type OpenPhaseConfigRow = typeof schema.openPhaseConfig.$inferSelect;
 type JobOpenPhaseRow = typeof schema.jobOpenPhases.$inferSelect;
 type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
+type RecoveryActionRow = typeof schema.recoveryActions.$inferSelect;
 
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
@@ -399,6 +404,18 @@ function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
   };
 }
 
+function recoveryActionFromRow(row: RecoveryActionRow): RecoveryAction {
+  return {
+    id: row.id,
+    workerId: row.workerId,
+    kind: row.kind,
+    amount: row.amount,
+    reason: row.reason,
+    operatorId: row.operatorId,
+    at: row.at,
+  };
+}
+
 /**
  * ledger_entries 的列映射：appendLedgerEntry、transitionAssignmentWithEntry
  * 与本目录下各 Store 适配器的「条件更新 + 记账」事务共用（#423 起导出，
@@ -476,6 +493,10 @@ function userFromRow(row: UserRow): User {
   // getLang 的入口才不会拿到字典里已没有的语言（#679 审查）。
   if (row.lang !== null) {
     user.lang = (row.lang as string) === "zh-TW" ? "zh-CN" : row.lang;
+  }
+  // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
+  if (row.displayName !== null) {
+    user.displayName = row.displayName;
   }
   // fail-closed（#216）：$type 只是类型断言，库里可能存着白名单外的
   // 脏值（约束缺失期间写入的存量行）；只认白名单内的值，其余不放键、
@@ -1568,6 +1589,44 @@ export class PostgresRepository implements Repository {
       .onConflictDoNothing();
   }
 
+  async recordRecoveryAction(
+    action: NewRecoveryAction,
+    entry?: NewLedgerEntry,
+  ): Promise<RecoveryAction> {
+    // 处理记录与账本条目在同一个数据库事务里落库（ADR 0012；安全与部署
+    // 约定：不能记录落了而账没记，或反过来）。任一步失败整体回滚——
+    // 调用方在 Payout 的 advisory lock 里调用，这里不需要再拿锁。催收中
+    // 不传 entry、只落记录。
+    return this.db.transaction(async (tx) => {
+      if (entry !== undefined) {
+        await tx.insert(schema.ledgerEntries).values(ledgerValues(entry));
+      }
+      const rows = await tx
+        .insert(schema.recoveryActions)
+        .values({
+          id: crypto.randomUUID(),
+          workerId: action.workerId,
+          kind: action.kind,
+          amount: action.amount,
+          reason: action.reason,
+          operatorId: action.operatorId,
+          at: action.at,
+        })
+        .returning();
+      return recoveryActionFromRow(rows[0]);
+    });
+  }
+
+  async listRecoveryActions(): Promise<RecoveryAction[]> {
+    // 排序不靠 SQL 语义：按 seq 排（与内存 fake 的插入顺序一致，写法同
+    // listLedgerEntries）。
+    const rows = await this.db
+      .select()
+      .from(schema.recoveryActions)
+      .orderBy(schema.recoveryActions.seq);
+    return rows.map(recoveryActionFromRow);
+  }
+
   async savePayout(payout: Omit<Payout, "id">): Promise<Payout> {
     const rows = await this.db
       .insert(schema.payouts)
@@ -1857,6 +1916,21 @@ export class PostgresRepository implements Repository {
       .returning({ id: schema.users.id });
     if (rows.length === 0) {
       throw new Error(`updateUserLang: user ${id} not found`);
+    }
+  }
+
+  async updateUserDisplayName(
+    id: string,
+    displayName: string | null,
+  ): Promise<void> {
+    // 错误信息只带 id，不带姓名（ADR 0013）。
+    const rows = await this.db
+      .update(schema.users)
+      .set({ displayName })
+      .where(eq(schema.users.id, id))
+      .returning({ id: schema.users.id });
+    if (rows.length === 0) {
+      throw new Error(`updateUserDisplayName: user ${id} not found`);
     }
   }
 
