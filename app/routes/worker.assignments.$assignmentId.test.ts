@@ -1257,6 +1257,218 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
   });
 });
 
+describe("/worker/assignments/:assignmentId loader：最近一次打回（#1173）", () => {
+  /** worker-1 的单推进到 rejected（打回一次：理由 en、照片 1 张；
+   * 完工凭证 2 张照片，用来区分打回照片与 evidencePhotoRefs 快照）。 */
+  async function seedRejectedAssignment(marketplace: Marketplace) {
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+      photos: [new Uint8Array([1]), new Uint8Array([2])],
+      note: { text: "All done.", lang: "en" },
+    });
+    return marketplace.reject("requester-1", grabbed.id, {
+      reason: { text: "Not clean.", lang: "en" },
+      photos: [new Uint8Array([7, 7])],
+    });
+  }
+
+  it("被打回过：下发最后一条打回的原因（原文与原文语言）和打回照片，同语言不带译文", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(rejected.id, { Cookie: cookie }),
+    )) as {
+      lastRejection: {
+        reason: string;
+        reasonLang: string;
+        translatedReason?: string;
+        photos: Array<{ src: string }>;
+      } | null;
+    };
+
+    expect(result.lastRejection).not.toBeNull();
+    expect(result.lastRejection!.reason).toBe("Not clean.");
+    expect(result.lastRejection!.reasonLang).toBe("en");
+    // 只下发打回照片（1 张）：不是打回时的完工照片快照
+    // evidencePhotoRefs（2 张），Worker 页面看不到那批照片的这份快照。
+    expect(result.lastRejection!.photos).toHaveLength(1);
+    expect(result.lastRejection!.photos[0]!.src).toMatch(/^\/photos\//);
+    // 阅读者语言（默认 en）与原文相同：没有译文键（TranslatedText 只
+    // 显示原文）。
+    expect(result.lastRejection!.translatedReason).toBeUndefined();
+  });
+
+  it("打回两次（进入 disputed）：只下发最近一次（第二次）打回的原因和照片", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 第一次打回：理由 "Not clean."、照片 1 张（seedRejectedAssignment）。
+    const rejected = await seedRejectedAssignment(marketplace);
+    // Worker 返工重交完工凭证，Requester 第二次打回：理由与照片张数
+    // 都和第一次不同，第二次打回后进入 disputed。
+    await marketplace.submitCompletionEvidence("worker-1", rejected.id, {
+      photos: [new Uint8Array([3]), new Uint8Array([4])],
+      note: { text: "Redone.", lang: "en" },
+    });
+    const disputed = await marketplace.reject("requester-1", rejected.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8]), new Uint8Array([9, 9])],
+    });
+    expect(disputed.status).toBe("disputed");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as {
+      lastRejection: {
+        reason: string;
+        photos: Array<{ src: string }>;
+      } | null;
+    };
+
+    expect(result.lastRejection!.reason).toBe("Still dirty.");
+    expect(result.lastRejection!.photos).toHaveLength(2);
+  });
+
+  it("阅读者语言与原文不同：原因带译文，排在标题、完工说明的译文之后（串行 await，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await loader(
+      assignmentLoaderArgs(rejected.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { lastRejection: { translatedReason?: string } | null };
+
+    expect(result.lastRejection!.translatedReason).toBe("[zh-CN] Not clean.");
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "All done.", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+    ]);
+  });
+
+  it("没被打回（刚提交完工凭证）：不下发 lastRejection（null，页面不渲染卡片）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+    });
+    const assignment = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [new Uint8Array([1]), new Uint8Array([2])],
+        note: { text: "All done.", lang: "en" },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(assignment.id, { Cookie: cookie }),
+    )) as { lastRejection: unknown };
+
+    expect(result.lastRejection).toBeNull();
+  });
+
+  it("别的 Worker 访问被打回的单：404，响应不带打回原因", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      loader(assignmentLoaderArgs(rejected.id, { Cookie: cookie })),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    // 404 是 data(null, ...)：打回原因（用户内容）不该出现在响应里。
+    expect(JSON.stringify(caught)).not.toContain("Not clean.");
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：打回原因卡片（#1173）", () => {
+  const REJECTION_HYDRATION = {
+    reason: "Not clean.",
+    reasonLang: "en",
+    photos: [{ src: "/photos/reject-ref-1" }],
+  };
+
+  it("被打回：卡片显示标题、原因原文与打回照片（进 img 元素）；同语言无译文时没有机器翻译标记", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "rejected",
+      lang: "en",
+      lastRejection: { ...REJECTION_HYDRATION },
+    });
+
+    expect(html).toContain(">Rejection reason</h3>");
+    expect(html).toContain('<p class="whitespace-pre-line">Not clean.</p>');
+    expect(html).not.toContain("Machine translated");
+    // 照片元素断言：img 的 src 是 loader 下发的 /photos/:ref。
+    expect(html).toContain('<img src="/photos/reject-ref-1"');
+  });
+
+  it("有译文：显示译文与机器翻译标记，「Show original」展开区是原文", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "rejected",
+      lang: "en",
+      lastRejection: {
+        ...REJECTION_HYDRATION,
+        translatedReason: "[en] Not clean.（译文）",
+      },
+    });
+
+    expect(html).toContain(
+      '<p class="whitespace-pre-line">[en] Not clean.（译文）</p>',
+    );
+    expect(html).toContain("Machine translated");
+    expect(html).toContain(">Show original</summary>");
+    // 原文收进 details 展开区：位置在 summary 之后。
+    expect(html.indexOf(">Show original</summary>")).toBeLessThan(
+      html.indexOf('<p class="mt-1 whitespace-pre-line">Not clean.</p>'),
+    );
+  });
+
+  it("没被打回（lastRejection 为 null）：不渲染打回原因卡片", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "evidenceSubmitted",
+      lang: "en",
+      lastRejection: null,
+    });
+
+    expect(html).not.toContain(">Rejection reason</h3>");
+    expect(html).not.toContain("reject-ref-1");
+  });
+
+  it("zh-CN 阅读者：卡片标题是「打回理由」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "rejected",
+      lang: "zh-CN",
+      lastRejection: { ...REJECTION_HYDRATION },
+    });
+
+    expect(html).toContain(">打回理由</h3>");
+    expect(html).not.toContain(">Rejection reason</h3>");
+  });
+});
+
 describe("/worker/assignments/:assignmentId loader：404", () => {
   it("不存在的 assignmentId：404", async () => {
     const { loader, commitLogin } = await loadAssignment();
@@ -3729,6 +3941,13 @@ function renderPage(
       note: string;
       translatedNote?: string;
     } | null;
+    /** #1173 最近一次打回：被打回过时下发（null 不渲染卡片）。 */
+    lastRejection?: {
+      reason: string;
+      reasonLang: string;
+      translatedReason?: string;
+      photos: Array<{ src: string }>;
+    } | null;
     myRating?: number | null;
     /** #849 评分卡开关：accepted 由 loader 下发 true，disputed 只有
      * Dispute 已结案才是 true；缺省 false（不可评状态不渲染评分卡）。 */
@@ -3790,6 +4009,7 @@ function renderPage(
             canRate: hydration.canRate ?? false,
             beforePhotos: hydration.beforePhotos ?? [],
             evidence: hydration.evidence ?? null,
+            lastRejection: hydration.lastRejection ?? null,
             pendingVariation: hydration.pendingVariation ?? null,
             rejectedVariation: hydration.rejectedVariation ?? false,
             withdrawCallOutFee: hydration.withdrawCallOutFee ?? null,
