@@ -4427,8 +4427,14 @@ export function repositoryContract(
         nzbn: "9429035681280",
         createdAt: new Date("2026-01-07T08:00:00.000Z"),
       });
-      // u1 先进 first（admin，另留一个管理员保住 lastAdmin 底线）、
-      // 后进 second；u2 哪里都不加。加入顺序决定返回顺序。
+      // u1 先进 second、后进 first（admin，另留一个管理员保住 lastAdmin
+      // 底线）；u2 哪里都不加。加入顺序故意和组织创建顺序相反，按
+      // createdAt 或 org id 排序的实现会在这里变红。
+      await repo.addOrganizationMember({
+        orgId: second.id,
+        userId: u1.id,
+        role: "member",
+      });
       await repo.addOrganizationMember({
         orgId: first.id,
         userId: u1.id,
@@ -4439,17 +4445,12 @@ export function repositoryContract(
         userId: otherAdmin.id,
         role: "admin",
       });
-      await repo.addOrganizationMember({
-        orgId: second.id,
-        userId: u1.id,
-        role: "member",
-      });
 
       // 属于多个：按加入顺序返回完整 Organization（含名称，调用方不用
       // 再逐个 getOrganization）；u1 没加入 outsider，它不出现。
       expect(await repo.listOrganizationsForUser(u1.id)).toEqual([
-        first,
         second,
+        first,
       ]);
       // 组织已存在但 u2 不是任何组织的 Member：仍返回空数组。
       expect(await repo.listOrganizationsForUser(u2.id)).toEqual([]);
