@@ -3242,6 +3242,28 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     expect((await repo.getJob(job.id))?.status).toBe("open");
   });
 
+  it("Priority Window 内（#742）：非 Favorite、没有 Priority 资格的 Worker 仍看得到、仍能 Grab（waiting 的拒绝留给 #743）（#742 验收补）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const other = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+    // 直接写阶段记录：专属期已过（边界算进入下一阶段），处在 Priority
+    // Window 内；worker-2 是 newcomer，openPhaseAccess 判为 waiting。
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    await expect(
+      marketplace.openPhaseAccessFor(job, "worker-2", undefined),
+    ).resolves.toMatchObject({ kind: "waiting" });
+
+    await expect(other.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
+    await expect(other.getJob(job.id)).resolves.toMatchObject({ id: job.id });
+    const assignment = await other.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
   it("Worker 在被 Block 之前已经接下的那一单，自己仍然看得到（#874，#738 的决定）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-1", "+64210000002");
