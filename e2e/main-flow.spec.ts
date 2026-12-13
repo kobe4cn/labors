@@ -4094,5 +4094,63 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  test.fixme("Payout 视图：Worker 侧（尚未开票）", async () => {});
+  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页按 URL 直开
+  //（导航入口是 #910）。跑到这里主链路的钱况：worker-1 第一张 Job 已验收
+  // 且 #376 已执行 Payout（实付 10766、扣回 1234 全部还清欠款）；名下还
+  // 挂着七张没结的单——race / forms / delivery / stale / timeline 五张
+  // 进行中、dispute 一张 disputed、variation 一张 checkedIn 且加价 5000，
+  // 锁定中 = 12000×6 + 17000 = 89000；worker-2 是 overlap held（grabbed）
+  // 与中文 Job（evidenceSubmitted）两张锁定中，另有三张放弃的单
+  //（withdrawn，不计入），加上 #839 的 operator list going job（checkedIn）
+  // 一共三张，锁定中 = 36000。
+  test("Worker 收入页：四个数与本人 Payout 记录，别人的金额不出现（#686 拆 1/3）", async () => {
+    const page = workerPage!;
+    await page.goto("/worker/earnings");
+
+    await expect(
+      page.getByRole("heading", { name: "Earnings", exact: true }),
+    ).toBeVisible();
+    const cards = page.locator("div.grid > div");
+    // disputed 的单仍在锁定中；欠款已被 #376 的 Payout 扣清：没有
+    // 「未结 Recovery」这一项。
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(0)).toContainText("Locked in assignments");
+    await expect(cards.nth(0)).toContainText("NZ$890.00");
+    await expect(cards.nth(1)).toContainText("Ready for payout");
+    await expect(cards.nth(1)).toContainText("NZ$0.00");
+    await expect(cards.nth(2)).toContainText("Total paid out");
+    await expect(cards.nth(2)).toContainText("NZ$107.66");
+    await expect(page.getByText("Outstanding Recovery")).toHaveCount(0);
+
+    // Payout 记录：#376 那一批的一行，实付与扣回都显示。
+    const historySection = page.locator("section", {
+      has: page.getByRole("heading", { name: "Payout history" }),
+    });
+    const historyRow = historySection.locator("tbody tr");
+    await expect(historyRow).toHaveCount(1);
+    await expect(historyRow.first()).toContainText("NZ$107.66");
+    await expect(historyRow.first()).toContainText("NZ$12.34");
+
+    // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
+    const worker2 = worker2Page!;
+    await worker2.goto("/worker/earnings");
+    await expect(
+      worker2.getByRole("heading", { name: "Earnings", exact: true }),
+    ).toBeVisible();
+    const worker2Cards = worker2.locator("div.grid > div");
+    await expect(worker2Cards).toHaveCount(3);
+    await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
+    await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
+    await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
+    await expect(worker2.getByText("NZ$890.00")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
+    await expect(worker2.getByText("No payouts yet.")).toBeVisible();
+
+    // requester 打开 Worker 收入页：403（门禁的路由用例外，主链路也
+    // 照 #1512 的写法看一眼真实响应）。
+    const requester = requesterPage!;
+    await requester.goto("/worker/earnings");
+    await expect(requester.getByText("403")).toBeVisible();
+  });
 });
