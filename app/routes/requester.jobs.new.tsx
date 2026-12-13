@@ -75,6 +75,10 @@ import { AddressSuggestionList } from "../requester/address-suggestion-list";
 import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
 import {
+  parseRepublishFrom,
+  type RequesterJobPrefill,
+} from "../requester/republish-from";
+import {
   DELIVERY_FIELDS,
   PUBLISH_FIELDS,
   parsePrice,
@@ -99,7 +103,7 @@ import { PriceBreakdown } from "../ui/price-breakdown";
 
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
-  await requireRole(request, "requester");
+  const user = await requireRole(request, "requester");
   const lang = await getLang(request);
   // 下拉只列启用的 Category（#305）：listCategories 已按 sortOrder（同序
   // 按 id）升序返回；名称按界面语言从字典取。格式与可用性由服务端 Core
@@ -128,6 +132,46 @@ export async function loader({ request }: Route.LoaderArgs) {
       id: type.id,
       name: type.names[lang === "en" ? "en" : "zh-CN"],
     }));
+  // 重新发布预填（#637）：详情页「重新发布」链接带 ?from=<jobId>。from
+  // 是不可信输入（parseRepublishFrom 只认恰好一个、形状合法的 id）；读出
+  // Job 后还要比对归属，只有本人的单才预填——地址是 Requester 自己的
+  // 受限数据，别人的单、不存在的 id 一律静默不预填，页面照常 200，不
+  // 泄露 Job 是否存在。只下发 prefill 里的字符串、不整个下发 Job
+  //（JOB_IN_BRACES）；日期 / 时段不预填，仍用下面的 defaults。
+  const from = parseRepublishFrom(
+    new URL(request.url).searchParams.getAll("from"),
+  );
+  let prefill: RequesterJobPrefill | undefined = undefined;
+  if (from !== undefined) {
+    // 走门面读（conventions 的 DIRECT_JOB_READ 检查）：Requester 本人
+    // 视角 jobViewFor 原样返回完整 Job（含地址四字段），别人的单裁剪后
+    // requesterId 仍是 public、归属比对照常生效。
+    const source = await commandsFor(user, getServerMarketplace()).getJob(
+      from,
+    );
+    if (source !== undefined && source.requesterId === user.id) {
+      prefill = {
+        title: source.title,
+        description: source.description.text,
+        categoryId: source.category?.categoryId ?? "",
+        // Job 存 cents、表单收 dollars（parsePrice），换算与详情页改价
+        // 框同一份写法。
+        price: (source.price / 100).toFixed(2),
+        ...(source.addressStreet === undefined
+          ? {}
+          : { addressStreet: source.addressStreet }),
+        ...(source.addressSuburb === undefined
+          ? {}
+          : { addressSuburb: source.addressSuburb }),
+        ...(source.addressCity === undefined
+          ? {}
+          : { addressCity: source.addressCity }),
+        ...(source.addressPostcode === undefined
+          ? {}
+          : { addressPostcode: source.addressPostcode }),
+      };
+    }
+  }
   // #736：预计公开时间按开放阶段配置算，发布时刻用 loader 下发的 now
   //（ISO 字符串，不下发 Date 对象）——渲染时不再取当刻，SSR 与 hydration
   // 输出一致。defaults 的「明天」与 now 取同一时刻。
@@ -146,6 +190,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     lang,
     paymentsAvailable: isPaymentCollectionAvailable(),
     addressAutocomplete: getServerAddressLookup() !== unavailableAddressLookup,
+    prefill,
     defaults: { date: nzTomorrow(now), start: "09:00", end: "11:00" },
     openPhaseConfig,
     now: now.toISOString(),
@@ -322,6 +367,7 @@ export default function RequesterNewJobPage() {
   const {
     lang,
     defaults,
+    prefill,
     openPhaseConfig,
     now,
     paymentsAvailable,
@@ -381,10 +427,13 @@ export default function RequesterNewJobPage() {
           (value): value is string => typeof value === "string",
         )
       : [];
+  // 回填优先级（#637）：400 / 返回修改的 values 最高；其次重新发布的
+  // prefill（?from=本人的单，loader 已按归属裁剪）；最后默认值。date /
+  // start / end 不在 prefill 里，重新发布也要重新选时间。
   const fieldValue = (
     field: PublishField | DeliveryField,
     fallback = "",
-  ): string => values?.[field] ?? fallback;
+  ): string => values?.[field] ?? prefill?.[field] ?? fallback;
   const errorText = (
     field: PublishErrorField,
   ): string | undefined => {
