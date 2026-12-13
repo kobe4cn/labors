@@ -5,6 +5,10 @@ import {
   REMINDER_BEFORE_MS,
   REWORK_WINDOW_MS,
 } from "./acceptance";
+import {
+  AdditionalBonusInputError,
+  AdditionalBonusWorkerNotFoundError,
+} from "./additional-bonus";
 import type { MarketplaceDeps, PublishJobInput } from "./marketplace";
 import {
   DEFAULT_SERVICE_FEE_RATE,
@@ -55,6 +59,7 @@ import type {
   PhotoStore,
   SmsSender,
   TierRule,
+  UserRole,
   WorkerProfile,
 } from "./ports";
 import { CategoryNotFoundError } from "./ports";
@@ -9548,6 +9553,202 @@ describe("advanceToNow / runPayout", () => {
     expect(payouts).toHaveLength(1);
     expect(payouts[0].lines.map((l) => l.amount)).toEqual([10_000]);
     expect(balances(await marketplace.getLedger()).get("PAYABLE:w1")).toBe(0);
+  });
+});
+
+describe("grantAdditionalBonus（#161）", () => {
+  /**
+   * grantAdditionalBonus 查库核对目标角色（fake 不查外键），用例先造
+   * 好账号；手机号各不相同（撞唯一约束会抛）。
+   */
+  async function createUser(
+    repo: InMemoryRepository,
+    id: string,
+    role: UserRole,
+  ) {
+    await repo.createUser({ id, phone: `+642199${id}`, role });
+  }
+
+  /** 与 runPayout 用例同一个夹具：账本追加一条 Worker 未结 Recovery。 */
+  async function oweRecovery(repo: InMemoryRepository, workerId: string) {
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: `RECOVERY:${workerId}`,
+      to: "GUARANTEE",
+      amount: 8_000,
+      memo: "Recovery for warranty claim (test fixture)",
+    });
+  }
+
+  it("发放成功：账本多一条 BONUS → PAYABLE:<workerId>（不带 jobId），operatorId 记录调用方；下一次 runPayout 把 Bonus 一起打出，只有 Bonus 没有 Job 应付也能打出", async () => {
+    const { marketplace, repo, payments } = await setup();
+    await createUser(repo, "w1", "worker");
+
+    const bonus = await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "25.50",
+      "周末加班",
+    );
+
+    expect(bonus).toMatchObject({
+      workerId: "w1",
+      amount: 2_550,
+      reason: "周末加班",
+      operatorId: "op-1",
+    });
+    const entries = await marketplace.getLedger();
+    // Bonus 这一条：平台专户 BONUS 出资，不挂 Job（ADR 0004 边界 2）
+    expect(entries.at(-1)).toMatchObject({
+      from: "BONUS",
+      to: "PAYABLE:w1",
+      amount: 2_550,
+    });
+    expect(entries.at(-1)?.jobId).toBeUndefined();
+
+    const payout = await marketplace.runPayout("op-2");
+
+    expect(payout.lines).toEqual([
+      { workerId: "w1", amount: 2_550, reference: "payout-1", recovered: 0 },
+    ]);
+    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 2_550 }]);
+  });
+
+  it("打完后再 runPayout：抛 NothingToPayError，批次与账本条数不变（Bonus 的 PAYABLE 已清零）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "25.50", "周末加班");
+    await marketplace.runPayout("op-1");
+    const ledgerCount = (await marketplace.getLedger()).length;
+
+    await expect(marketplace.runPayout("op-1")).rejects.toBeInstanceOf(
+      NothingToPayError,
+    );
+
+    expect(await marketplace.listPayouts()).toHaveLength(1);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerCount);
+  });
+
+  it("Bonus 与同一 Worker 的 Job 应付合并成一行打出（批次金额 = 应付 + Bonus）", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    // acceptedJob 在本 describe 外层不可见，这里用完整链路：发布价
+    // 10_000（零费率 Category），Acceptance 后 PAYABLE:w1 = 10_000。
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      price: 10_000,
+    });
+    const assignment = await marketplace.grab("w1", job.id);
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.accept("r1", assignment.id);
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+
+    const payout = await marketplace.runPayout("op-2");
+
+    expect(payout.lines).toEqual([
+      { workerId: "w1", amount: 12_000, reference: "payout-1", recovered: 0 },
+    ]);
+  });
+
+  it("Worker 有未结 Recovery 时 Bonus 照现有规则被扣（决定 3A）：扣减额 = min(未结, floor(应付 × 50%))", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    await oweRecovery(repo, "w1");
+    await marketplace.grantAdditionalBonus("op-1", "w1", "20.00", "加班");
+
+    const payout = await marketplace.runPayout("op-2");
+
+    // 应付 2_000，扣 min(8_000, floor(2_000 / 2)) = 1_000
+    expect(payout.lines).toEqual([
+      {
+        workerId: "w1",
+        amount: 1_000,
+        reference: "payout-1",
+        recovered: 1_000,
+      },
+    ]);
+    // 扣回的账照常记：PAYABLE:w1 → RECOVERY:w1
+    expect(balances(await marketplace.getLedger()).get("RECOVERY:w1")).toBe(
+      -7_000,
+    );
+  });
+
+  it("金额不合格（0 / 负数 / 超上限 / 非十进制 / 非字符串）抛 AdditionalBonusInputError，账本与 Bonus 记录不变", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+    const bonusesBefore = await repo.listAdditionalBonuses();
+
+    for (const amount of ["0", "-1", "1000.01", "abc", "1e3", 42]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", "w1", amount, "加班"),
+      ).rejects.toBeInstanceOf(AdditionalBonusInputError);
+    }
+
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual(bonusesBefore);
+  });
+
+  it("原因不合格（空白 / 超长 / 含 NUL）抛 AdditionalBonusInputError 不写库；两端空白按 trim 后入库", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "w1", "worker");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    for (const reason of ["", "   ", "あ".repeat(501), "加班\u0000"]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", "w1", "20.00", reason),
+      ).rejects.toBeInstanceOf(AdditionalBonusInputError);
+    }
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
+
+    // 合法对照：原因 trim 后入库，TAB/LF/CR 保留
+    const bonus = await marketplace.grantAdditionalBonus(
+      "op-1",
+      "w1",
+      "20.00",
+      "  周末加班\t第二行\n",
+    );
+    expect(bonus.reason).toBe("周末加班\t第二行");
+  });
+
+  it("workerId 形状不对 / 用户不存在 / 不是 worker（Requester、Operator）抛 AdditionalBonusWorkerNotFoundError，不写库", async () => {
+    const { marketplace, repo } = await setup();
+    await createUser(repo, "someone", "requester");
+    await createUser(repo, "op-9", "operator");
+    const ledgerBefore = (await marketplace.getLedger()).length;
+
+    // 形状不对的串（控制字符 / 斜杠 / 非字符串）在进仓库前按「形状
+    // 不对」拒：断言具体 reason（fake 查不到同样会报 not found，删掉
+    // 形状关卡这条会变红）
+    for (const workerId of ["w\u00001", "w1/..", 42]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+      ).rejects.toThrow(/invalid id shape/);
+    }
+    await expect(
+      marketplace.grantAdditionalBonus(
+        "op-1",
+        "no-such-worker",
+        "20.00",
+        "加班",
+      ),
+    ).rejects.toBeInstanceOf(AdditionalBonusWorkerNotFoundError);
+    // 角色不符：Requester / Operator 都不能收 Bonus
+    for (const workerId of ["someone", "op-9"]) {
+      await expect(
+        marketplace.grantAdditionalBonus("op-1", workerId, "20.00", "加班"),
+      ).rejects.toThrow(/has role/);
+    }
+
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
   });
 });
 
