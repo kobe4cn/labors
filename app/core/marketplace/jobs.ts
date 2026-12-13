@@ -429,11 +429,18 @@ export interface JobCommands {
    * （ADR 0004 第 27 行补充：Grab 前改价按新价重算）。已 Grab /
    * 已取消 / 不存在 / 别人的 Job 抛错；与 Grab 并发时只有一方成功。
    * 没有 Category 快照的旧 Job 拒绝（费率无从取，人的决定）。
+   *
+   * paymentLimitCents（#867，ADR 0010）只约束加价：新价重算的
+   * 「价格 + Service Fee」总额超过上限时抛 PaymentLimitExceededError
+   * （扣款之前：不 charge、不记账、价格不动），恰好等于上限放行；
+   * 降价不受限。缺省（个人 Requester / 管理员 / 未授权 Member）
+   * 不检查。
    */
   changeJobPrice(
     requesterId: string,
     jobId: string,
     newPrice: Cents,
+    paymentLimitCents?: Cents,
   ): Promise<Job>;
   /**
    * 支付成功结算（#692，#517 / #523 的决定 Q1=A：先落库、webhook 推进）：
@@ -806,7 +813,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return cancelled;
     },
 
-    async changeJobPrice(requesterId, jobId, newPrice) {
+    async changeJobPrice(requesterId, jobId, newPrice, paymentLimitCents) {
       const job = await repo.getJob(jobId);
       if (job === undefined) {
         throw new Error(`job ${jobId} not found`);
@@ -840,6 +847,18 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // Service Fee 按快照费率对新价重算，差额对账本已收净额算（不是对
       // 旧价重算）：连续改价时每次只补差，不累积舍入误差。
       const newFee = serviceFeeFor(price, job.category.serviceFeeRate);
+      // Member 的单张付款上限（#867，ADR 0010）：只约束加价——降价花的
+      // 钱只会更少，即使管理员事后把上限调低，旧单也照样能降（人的
+      // 决定见 #867）。比的是按新价重算的「价格 + Service Fee」总额
+      // （与发布的口径一致），恰好等于上限放行。扣款之前抛：不
+      // charge、不记账、价格不动。
+      if (
+        paymentLimitCents !== undefined &&
+        price > job.price &&
+        price + newFee > paymentLimitCents
+      ) {
+        throw new PaymentLimitExceededError();
+      }
       // 同 cancelJob：账本在事务外读，托管净额必须等于读到的 job.price
       // （挡 A→B→A 的 ABA 与账本为空的 Job），否则按并发修改拒绝。
       const { securedNet, feeNet } = assertSecuredMatchesPrice(
