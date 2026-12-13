@@ -17,6 +17,13 @@ import type { PaymentGateway, PaymentIntentInfo } from "./ports";
  * - refund 按给定金额部分退款，同一 idempotencyKey 重放返回同一
  *   reference、不产生第二笔退款。
  *
+ * Organization 绑定付款方式的约定（#1122，ADR 0010）：
+ * - createCustomer 建 Customer，createSetupIntent 拿 clientSecret，
+ *   getSetupIntent 读回同一 Customer；
+ * - 绑定完成后 getPaymentMethodSummary 只回 type / brand / last4；
+ * - detachPaymentMethod 幂等，解绑后摘要仍可读（Stripe 侧仍可 retrieve），
+ *   但付款方式不能再用于扣款。
+ *
  * Stripe 账号的共享状态没法重置，且幂等键缓存 24 小时：jobId 与
  * idempotencyKey 每条用例随机生成，避免跨用例、跨运行互相污染。
  */
@@ -25,6 +32,11 @@ import type { PaymentGateway, PaymentIntentInfo } from "./ports";
 export interface PaymentGatewayHandle {
   gateway: PaymentGateway;
   succeed(id: string): Promise<void>;
+  /**
+   * 把 SetupIntent 推进到 succeeded 并挂上付款方式（#1122）：Fake 是
+   * 直接推状态，Stripe 侧用测试卡 confirm。
+   */
+  completeSetupIntent(id: string): Promise<void>;
 }
 
 export function paymentGatewayContract(
@@ -34,11 +46,13 @@ export function paymentGatewayContract(
   describe(name, () => {
     let gateway: PaymentGateway;
     let succeed: (id: string) => Promise<void>;
+    let completeSetupIntent: (id: string) => Promise<void>;
 
     beforeEach(async () => {
       const handle = await make();
       gateway = handle.gateway;
       succeed = handle.succeed;
+      completeSetupIntent = handle.completeSetupIntent;
     });
 
     it("createPaymentIntent 返回入参的 jobId 与金额，初始 requires_payment_method，clientSecret 以 id 开头；getPaymentIntent 读回同一条", async () => {
@@ -149,6 +163,72 @@ export function paymentGatewayContract(
         idempotencyKey: `refund-${crypto.randomUUID()}`,
       });
       expect(other.reference).not.toBe(first.reference);
+    });
+
+    // #1122：Organization 绑定付款方式（ADR 0010）。建 Customer → 建
+    // SetupIntent → 客户端确认 → 读摘要 → 解绑，Fake 与 Stripe 各跑一遍。
+    it("createCustomer 建归属，createSetupIntent 的 clientSecret 以 id 开头，getSetupIntent 读回同一 Customer", async () => {
+      const { customerId } = await gateway.createCustomer({
+        organizationId: `org-${crypto.randomUUID()}`,
+      });
+      expect(customerId).not.toBe("");
+
+      const setupIntent = await gateway.createSetupIntent(customerId);
+      expect(setupIntent.id).not.toBe("");
+      expect(setupIntent.clientSecret.startsWith(setupIntent.id)).toBe(true);
+      expect(setupIntent.status).toBe("requires_payment_method");
+
+      const read = await gateway.getSetupIntent(setupIntent.id);
+      expect(read.id).toBe(setupIntent.id);
+      expect(read.customerId).toBe(customerId);
+      expect(read.status).toBe("requires_payment_method");
+    });
+
+    it("SetupIntent 完成后挂上付款方式：getPaymentMethodSummary 只回 type / brand / last4", async () => {
+      const { customerId } = await gateway.createCustomer({
+        organizationId: `org-${crypto.randomUUID()}`,
+      });
+      const setupIntent = await gateway.createSetupIntent(customerId);
+
+      await completeSetupIntent(setupIntent.id);
+
+      const done = await gateway.getSetupIntent(setupIntent.id);
+      expect(done.status).toBe("succeeded");
+      expect(done.paymentMethodId).not.toBe("");
+      expect(done.paymentMethodId).not.toBeUndefined();
+
+      const summary = await gateway.getPaymentMethodSummary(
+        done.paymentMethodId!,
+      );
+      // 只挑品牌与末 4 位：完整 PaymentMethod 有账单地址、指纹等敏感
+      // 字段，一个都不许带出来（#1122）
+      expect(
+        Object.keys(summary).every((key) =>
+          ["type", "brand", "last4"].includes(key),
+        ),
+      ).toBe(true);
+      expect(summary.type === "card" || summary.type === "nz_bank_account").toBe(
+        true,
+      );
+      expect(summary.last4).toMatch(/^\d{4}$/);
+    });
+
+    it("detachPaymentMethod 解绑成功且幂等；摘要仍可读（Stripe 解绑后仍可 retrieve）", async () => {
+      const { customerId } = await gateway.createCustomer({
+        organizationId: `org-${crypto.randomUUID()}`,
+      });
+      const setupIntent = await gateway.createSetupIntent(customerId);
+      await completeSetupIntent(setupIntent.id);
+      const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
+
+      await gateway.detachPaymentMethod(paymentMethodId!);
+      // 幂等：解绑过的付款方式再解绑一次不抛错（Stripe 返回原样对象）
+      await gateway.detachPaymentMethod(paymentMethodId!);
+
+      const summary = await gateway.getPaymentMethodSummary(paymentMethodId!);
+      expect(summary.type === "card" || summary.type === "nz_bank_account").toBe(
+        true,
+      );
     });
   });
 }

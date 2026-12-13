@@ -1,5 +1,6 @@
 // 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法；#1033 加
-// 按 Job 找已扣款意图的兜底查询）。
+// 按 Job 找已扣款意图的兜底查询；#1122 加 Organization 绑定付款方式的
+// SetupIntent 操作与离线扣款结果，ADR 0010）。
 
 import type { Cents } from "../money";
 
@@ -43,6 +44,44 @@ export interface PaymentIntentInfo {
     | "canceled";
   /** 客户端确认用；离线扣款（off_session）不需要，为 null。 */
   clientSecret: string | null;
+  /**
+   * 离线扣款被发卡行拒绝时的错误码（只取 Stripe 的 decline_code，没有时
+   * 取 code，不取 message）。状态联合不新增「失败」值：被拒就是 Stripe
+   * 原样的 requires_payment_method + declineCode（#1122 决定 A）。
+   */
+  declineCode?: string;
+}
+
+/**
+ * SetupIntent 的对外信息。status 与 PaymentIntentInfo 取同一套相关子集
+ * （Stripe 两边状态同名同义），Fake 使用同一套值。
+ */
+export interface SetupIntentInfo {
+  id: string;
+  /** 客户端（Stripe Elements）确认绑定付款方式用。 */
+  clientSecret: string;
+  customerId: string;
+  status:
+    | "requires_payment_method"
+    | "requires_confirmation"
+    | "requires_action"
+    | "processing"
+    | "succeeded"
+    | "canceled";
+  /** 绑定完成（succeeded）后有值：挂到 Customer 上的付款方式 id。 */
+  paymentMethodId?: string;
+}
+
+/**
+ * 已保存付款方式的对外摘要：只有品牌与末 4 位。完整 PaymentMethod 带
+ * 账单地址、指纹等敏感字段，不出端口（#1122）。
+ */
+export interface PaymentMethodSummary {
+  type: "card" | "nz_bank_account";
+  /** 卡品牌（Stripe 的小写串，如 visa）；银行账户没有品牌。 */
+  brand?: string;
+  /** 卡号 / 银行账号的末 4 位。 */
+  last4: string;
 }
 
 /** 支付网关：真实实现涉及真实资金，红线外另票处理；Core 只面对接口。 */
@@ -74,4 +113,32 @@ export interface PaymentGateway {
 
   /** 按给定金额部分退款；同一 idempotencyKey 重放不重复退款。 */
   refund(input: RefundInput): Promise<{ reference: string }>;
+
+  /**
+   * 为 Organization 建网关侧的 Customer（ADR 0010：每个 Organization 一个
+   * Customer），网关侧 metadata 记 organizationId。去重由调用方负责：
+   * 本方法每次都建新的，Customer 是否已存在调用方自己查。
+   */
+  createCustomer(input: { organizationId: string }): Promise<{
+    customerId: string;
+  }>;
+
+  /**
+   * 给 Customer 建 SetupIntent（usage off_session，付款方式限卡与
+   * NZ BECS Direct Debit）：客户端凭 clientSecret 完成绑定授权，之后
+   * 平台才能用挂上的付款方式离线扣款（ADR 0010）。
+   */
+  createSetupIntent(customerId: string): Promise<SetupIntentInfo>;
+
+  /** 读 SetupIntent 的绑定进度：状态、归属 Customer、挂上的付款方式。 */
+  getSetupIntent(id: string): Promise<SetupIntentInfo>;
+
+  /** 读付款方式的对外摘要（品牌、末 4 位）；不透传敏感字段。 */
+  getPaymentMethodSummary(paymentMethodId: string): Promise<PaymentMethodSummary>;
+
+  /**
+   * 解绑付款方式（Organization 管理员解除绑定用，ADR 0010）。解绑后
+   * Stripe 侧仍可按 id 读到摘要，但不能再用于扣款。
+   */
+  detachPaymentMethod(paymentMethodId: string): Promise<void>;
 }

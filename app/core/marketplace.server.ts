@@ -107,6 +107,11 @@ function buildServerPaymentGateway(): PaymentGateway {
       getPaymentIntent: unavailable,
       findSucceededPaymentIntentByJob: unavailable,
       refund: unavailable,
+      createCustomer: unavailable,
+      createSetupIntent: unavailable,
+      getSetupIntent: unavailable,
+      getPaymentMethodSummary: unavailable,
+      detachPaymentMethod: unavailable,
     };
   }
   return new FakePaymentGateway();

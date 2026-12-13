@@ -4610,6 +4610,21 @@ function gatedPayments() {
     findSucceededPaymentIntentByJob(jobId) {
       return inner.findSucceededPaymentIntentByJob(jobId);
     },
+    createCustomer(input) {
+      return inner.createCustomer(input);
+    },
+    createSetupIntent(customerId) {
+      return inner.createSetupIntent(customerId);
+    },
+    getSetupIntent(id) {
+      return inner.getSetupIntent(id);
+    },
+    getPaymentMethodSummary(paymentMethodId) {
+      return inner.getPaymentMethodSummary(paymentMethodId);
+    },
+    detachPaymentMethod(paymentMethodId) {
+      return inner.detachPaymentMethod(paymentMethodId);
+    },
   };
   return {
     payments,
@@ -9328,6 +9343,14 @@ describe("advanceToNow / runPayout", () => {
         findSucceededPaymentIntentByJob: (jobId) =>
           underlying.findSucceededPaymentIntentByJob(jobId),
         refund: (input) => underlying.refund(input),
+        createCustomer: (input) => underlying.createCustomer(input),
+        createSetupIntent: (customerId) =>
+          underlying.createSetupIntent(customerId),
+        getSetupIntent: (id) => underlying.getSetupIntent(id),
+        getPaymentMethodSummary: (paymentMethodId) =>
+          underlying.getPaymentMethodSummary(paymentMethodId),
+        detachPaymentMethod: (paymentMethodId) =>
+          underlying.detachPaymentMethod(paymentMethodId),
         payout: (workerId, amount) => {
           payoutCalls += 1;
           if (payoutCalls === 2) {

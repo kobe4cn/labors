@@ -28,7 +28,11 @@ photoStoreContract("InMemoryPhotoStore", async () => ({
 // 配 STRIPE_SECRET_KEY 本地手动跑（#515）。
 paymentGatewayContract("FakePaymentGateway", async () => {
   const gateway = new FakePaymentGateway();
-  return { gateway, succeed: (id) => gateway.succeed(id) };
+  return {
+    gateway,
+    succeed: (id) => gateway.succeed(id),
+    completeSetupIntent: (id) => gateway.completeSetupIntent(id),
+  };
 });
 
 // Notifier 同理（app/core/notifier-contract.ts，#536）：FakeNotifier 与
@@ -154,6 +158,136 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
     await expect(gateway.getPaymentIntent("pi_unknown")).rejects.toThrow(
       /pi_unknown/,
     );
+  });
+
+  // #1122：离线扣款的结果以状态返回而不是抛错（ADR 0010「待付款」）。
+  // 网络错误才抛——failNextPaymentIntent 语义不变。
+  it("declineNextOffSessionPayment：离线扣款返回 requires_payment_method + declineCode 且不抛，只作用一次", async () => {
+    const gateway = new FakePaymentGateway();
+    gateway.declineNextOffSessionPayment("insufficient_funds");
+    const declined = await gateway.createPaymentIntent({
+      jobId: "job-1",
+      amount: 1_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(declined.status).toBe("requires_payment_method");
+    expect(declined.declineCode).toBe("insufficient_funds");
+    // 被拒的意图留在网关侧，getPaymentIntent 读回同一状态与错误码
+    const read = await gateway.getPaymentIntent(declined.id);
+    expect(read.status).toBe("requires_payment_method");
+    expect(read.declineCode).toBe("insufficient_funds");
+
+    // 旋钮只作用一次：下一次离线扣款回到正常 processing，无错误码
+    const second = await gateway.createPaymentIntent({
+      jobId: "job-2",
+      amount: 1_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(second.status).toBe("processing");
+    expect(second.declineCode).toBeUndefined();
+  });
+
+  it("requireActionNextOffSessionPayment：离线扣款返回 requires_action（发卡行要求验证）", async () => {
+    const gateway = new FakePaymentGateway();
+    gateway.requireActionNextOffSessionPayment();
+    const intent = await gateway.createPaymentIntent({
+      jobId: "job-1",
+      amount: 1_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(intent.status).toBe("requires_action");
+    expect(intent.declineCode).toBeUndefined();
+    // 只作用一次
+    const second = await gateway.createPaymentIntent({
+      jobId: "job-2",
+      amount: 1_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(second.status).toBe("processing");
+  });
+
+  it("离线扣款旋钮不碰不带 customer 的收款意图；failNextPaymentIntent 对离线扣款仍抛（网络错误照旧抛）", async () => {
+    const gateway = new FakePaymentGateway();
+    gateway.declineNextOffSessionPayment("insufficient_funds");
+    gateway.requireActionNextOffSessionPayment();
+    const intent = await gateway.createPaymentIntent({
+      jobId: "job-1",
+      amount: 1_000,
+    });
+    // 不带 customer：旋钮不消费，照旧 requires_payment_method
+    expect(intent.status).toBe("requires_payment_method");
+
+    gateway.failNextPaymentIntent();
+    await expect(
+      gateway.createPaymentIntent({
+        jobId: "job-2",
+        amount: 1_000,
+        customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+    expect(gateway.paymentIntents).toHaveLength(1);
+  });
+
+  it("completeSetupIntent 把 SetupIntent 推成 succeeded 并挂上付款方式；可自定义 type / brand / last4", async () => {
+    const gateway = new FakePaymentGateway();
+    const { customerId } = await gateway.createCustomer({
+      organizationId: "org-1",
+    });
+    const setupIntent = await gateway.createSetupIntent(customerId);
+    expect(setupIntent.clientSecret.startsWith(setupIntent.id)).toBe(true);
+
+    await gateway.completeSetupIntent(setupIntent.id);
+    const done = await gateway.getSetupIntent(setupIntent.id);
+    expect(done.status).toBe("succeeded");
+    expect(done.paymentMethodId).not.toBeUndefined();
+
+    // 默认挂测试卡
+    expect(await gateway.getPaymentMethodSummary(done.paymentMethodId!)).toEqual(
+      { type: "card", brand: "visa", last4: "4242" },
+    );
+
+    // 自定义 NZ BECS：无 brand，只有末 4 位
+    const bankIntent = await gateway.createSetupIntent(customerId);
+    await gateway.completeSetupIntent(bankIntent.id, {
+      type: "nz_bank_account",
+      last4: "0002",
+    });
+    const bank = await gateway.getSetupIntent(bankIntent.id);
+    expect(await gateway.getPaymentMethodSummary(bank.paymentMethodId!)).toEqual(
+      { type: "nz_bank_account", last4: "0002" },
+    );
+  });
+
+  it("绑定的未知对象抛错：Customer 不存在、SetupIntent / 付款方式未知", async () => {
+    const gateway = new FakePaymentGateway();
+    await expect(gateway.createSetupIntent("cus_unknown")).rejects.toThrow(
+      /cus_unknown/,
+    );
+    await expect(gateway.getSetupIntent("seti_unknown")).rejects.toThrow(
+      /seti_unknown/,
+    );
+    await expect(
+      gateway.getPaymentMethodSummary("pm_unknown"),
+    ).rejects.toThrow(/pm_unknown/);
+    await expect(gateway.detachPaymentMethod("pm_unknown")).rejects.toThrow(
+      /pm_unknown/,
+    );
+  });
+
+  it("detachPaymentMethod 解绑后摘要仍可读（与 Stripe 解绑后仍可 retrieve 一致）", async () => {
+    const gateway = new FakePaymentGateway();
+    const { customerId } = await gateway.createCustomer({
+      organizationId: "org-1",
+    });
+    const setupIntent = await gateway.createSetupIntent(customerId);
+    await gateway.completeSetupIntent(setupIntent.id);
+    const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
+
+    await gateway.detachPaymentMethod(paymentMethodId!);
+
+    const summary = await gateway.getPaymentMethodSummary(paymentMethodId!);
+    expect(summary.type).toBe("card");
+    expect(summary.last4).toBe("4242");
   });
 });
 

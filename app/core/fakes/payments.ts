@@ -1,4 +1,5 @@
-// 记录调用的假支付网关（#466 从 fakes.ts 拆出；#515 扩展收款三方法）。
+// 记录调用的假支付网关（#466 从 fakes.ts 拆出；#515 扩展收款三方法；
+// #1122 加绑定付款方式的 SetupIntent 操作与离线扣款结果旋钮）。
 
 import { randomUUID } from "node:crypto";
 
@@ -7,7 +8,9 @@ import type {
   CreatePaymentIntentInput,
   PaymentGateway,
   PaymentIntentInfo,
+  PaymentMethodSummary,
   RefundInput,
+  SetupIntentInfo,
 } from "../ports";
 
 export interface ChargeCall {
@@ -28,6 +31,15 @@ export interface RefundCall {
   reference: string;
 }
 
+/** Fake 里记下的绑定（#1122）：SetupIntent 与挂上的付款方式摘要。 */
+interface FakeSetupIntent {
+  id: string;
+  clientSecret: string;
+  customerId: string;
+  status: SetupIntentInfo["status"];
+  paymentMethodId?: string;
+}
+
 /**
  * 记录调用、可配置让下一次 charge / createPaymentIntent 失败的假支付网关。
  * 收款意图按 jobId 去重实现幂等，与 Stripe 的幂等键语义对齐：同键不同
@@ -38,8 +50,19 @@ export class FakePaymentGateway implements PaymentGateway {
   readonly payouts: PayoutCall[] = [];
   readonly paymentIntents: PaymentIntentInfo[] = [];
   readonly refunds: RefundCall[] = [];
+  /** customerId → organizationId（网关侧 metadata 的对应物）。 */
+  readonly customers = new Map<string, string>();
+  readonly setupIntents = new Map<string, FakeSetupIntent>();
+  /**
+   * 已知付款方式的摘要。解绑不从 Map 删除：Stripe 的 detach 之后
+   * 仍可按 id retrieve 到摘要，只是不能再用于扣款。
+   */
+  readonly paymentMethods = new Map<string, PaymentMethodSummary>();
   private shouldFailNextCharge = false;
   private shouldFailNextPaymentIntent = false;
+  /** #1122 的离线扣款旋钮：只作用于下一次带 customer 的创建。 */
+  private nextOffSessionDeclineCode: string | undefined;
+  private nextOffSessionRequiresAction = false;
   private nextReference = 1;
 
   /** 让下一次 charge 抛错，用于测失败路径。 */
@@ -50,6 +73,20 @@ export class FakePaymentGateway implements PaymentGateway {
   /** 让下一次 createPaymentIntent 抛错，用于测失败路径。 */
   failNextPaymentIntent(): void {
     this.shouldFailNextPaymentIntent = true;
+  }
+
+  /**
+   * 让下一次离线扣款（带 customer 的 createPaymentIntent）按发卡行
+   * 拒绝收场：状态 requires_payment_method + 给定错误码，不抛
+   * （#1122：被拒是业务结果，网络错误才抛）。只作用一次。
+   */
+  declineNextOffSessionPayment(code: string): void {
+    this.nextOffSessionDeclineCode = code;
+  }
+
+  /** 让下一次离线扣款停在 requires_action（发卡行要求验证）。只作用一次。 */
+  requireActionNextOffSessionPayment(): void {
+    this.nextOffSessionRequiresAction = true;
   }
 
   async charge(
@@ -96,14 +133,17 @@ export class FakePaymentGateway implements PaymentGateway {
     // 全局唯一（约束按这个语义建），fake 用随机后缀对齐（#694）。
     const id = `pi_fake_${randomUUID()}`;
     const intent: PaymentIntentInfo = input.customer
-      ? // 离线扣款已确认：停在 processing 模拟异步结算，测试用 succeed(id)
-        // 推进到 succeeded（ADR 0010：离线扣卡可能被要求验证、失败）
+      ? // 离线扣款已确认（off_session + confirm）。旋钮造被拒 / 要求
+        // 验证的结果（以状态返回，不抛，#1122）；否则停在 processing
+        // 模拟异步结算，测试用 succeed(id) 推进到 succeeded（ADR 0010：
+        // 离线扣卡可能被要求验证、失败）
         {
           id,
           jobId: input.jobId,
           amount: input.amount,
-          status: "processing",
+          status: this.takeOffSessionStatus(),
           clientSecret: null,
+          declineCode: this.takeOffSessionDeclineCode(),
         }
       : {
           id,
@@ -139,6 +179,81 @@ export class FakePaymentGateway implements PaymentGateway {
   /** 把收款意图标记为 canceled（模拟付款被取消 / 失败终态）。 */
   async fail(id: string): Promise<void> {
     this.setStatus(id, "canceled");
+  }
+
+  // #1122：Organization 绑定付款方式的端口（ADR 0010）。Fake 的 Map
+  // 只记归属与摘要，不做扣款校验——离线扣款能不能用某个付款方式由
+  // 调用方的业务规则（Member 权限、金额上限）决定，网关端口不重复管。
+
+  async createCustomer(input: {
+    organizationId: string;
+  }): Promise<{ customerId: string }> {
+    const customerId = `cus_fake_${randomUUID()}`;
+    this.customers.set(customerId, input.organizationId);
+    return { customerId };
+  }
+
+  async createSetupIntent(customerId: string): Promise<SetupIntentInfo> {
+    if (!this.customers.has(customerId)) {
+      throw new Error(`customer not found: ${customerId}`);
+    }
+    const id = `seti_fake_${randomUUID()}`;
+    const intent: FakeSetupIntent = {
+      id,
+      // 与 Stripe 同形：clientSecret 以 intent id 开头（契约用例断言）
+      clientSecret: `${id}_secret_fake`,
+      customerId,
+      status: "requires_payment_method",
+    };
+    this.setupIntents.set(id, intent);
+    return { ...intent };
+  }
+
+  async getSetupIntent(id: string): Promise<SetupIntentInfo> {
+    return { ...this.findSetupIntent(id) };
+  }
+
+  async getPaymentMethodSummary(
+    paymentMethodId: string,
+  ): Promise<PaymentMethodSummary> {
+    return { ...this.findPaymentMethod(paymentMethodId) };
+  }
+
+  async detachPaymentMethod(paymentMethodId: string): Promise<void> {
+    // 摘要留在 paymentMethods 里：Stripe 解绑后仍可 retrieve（见
+    // paymentMethods 的注释），只是不能再用于扣款
+    this.findPaymentMethod(paymentMethodId);
+  }
+
+  /**
+   * 把 SetupIntent 推成 succeeded 并挂上付款方式（模拟客户端完成绑定
+   * 授权）。付款方式默认是测试卡，可用参数换成 NZ BECS 等其他形状；
+   * 供契约用例和后续绑定票用。
+   */
+  async completeSetupIntent(
+    id: string,
+    paymentMethod?: Omit<PaymentMethodSummary, "brand"> & {
+      brand?: string;
+    },
+  ): Promise<void> {
+    const intent = this.findSetupIntent(id);
+    if (intent.paymentMethodId !== undefined) {
+      throw new Error(`setup intent ${id} already completed`);
+    }
+    const paymentMethodId = `pm_fake_${randomUUID()}`;
+    let summary: PaymentMethodSummary;
+    if (paymentMethod === undefined || paymentMethod.type === "card") {
+      summary = {
+        type: "card",
+        brand: paymentMethod?.brand ?? "visa",
+        last4: paymentMethod?.last4 ?? "4242",
+      };
+    } else {
+      summary = { type: "nz_bank_account", last4: paymentMethod.last4 };
+    }
+    this.paymentMethods.set(paymentMethodId, summary);
+    intent.status = "succeeded";
+    intent.paymentMethodId = paymentMethodId;
   }
 
   async refund(input: RefundInput): Promise<{ reference: string }> {
@@ -188,8 +303,43 @@ export class FakePaymentGateway implements PaymentGateway {
     return intent;
   }
 
+  private findSetupIntent(id: string): FakeSetupIntent {
+    const intent = this.setupIntents.get(id);
+    if (intent === undefined) {
+      throw new Error(`setup intent not found: ${id}`);
+    }
+    return intent;
+  }
+
+  private findPaymentMethod(id: string): PaymentMethodSummary {
+    const summary = this.paymentMethods.get(id);
+    if (summary === undefined) {
+      throw new Error(`payment method not found: ${id}`);
+    }
+    return summary;
+  }
+
   private setStatus(id: string, status: PaymentIntentInfo["status"]): void {
     const intent = this.findIntent(id);
     intent.status = status;
+  }
+
+  /** 下一次离线扣款的状态：被拒旋钮优先，其次要求验证，默认 processing。 */
+  private takeOffSessionStatus(): PaymentIntentInfo["status"] {
+    if (this.nextOffSessionDeclineCode !== undefined) {
+      return "requires_payment_method";
+    }
+    if (this.nextOffSessionRequiresAction) {
+      this.nextOffSessionRequiresAction = false;
+      return "requires_action";
+    }
+    return "processing";
+  }
+
+  /** 取走挂着的拒绝错误码（只作用一次）。 */
+  private takeOffSessionDeclineCode(): string | undefined {
+    const code = this.nextOffSessionDeclineCode;
+    this.nextOffSessionDeclineCode = undefined;
+    return code;
   }
 }
