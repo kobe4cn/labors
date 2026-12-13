@@ -21,7 +21,14 @@ import {
 } from "../core/fakes/translation";
 import type { Translator } from "../core/ports";
 import type { TranslateContent } from "../core/translation";
-import { controlChars } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  fullWidthDigits,
+  nonAsciiLookalikes,
+  protocolAndAt,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import {
   catchThrown,
   resetWorkerRouteState,
@@ -107,11 +114,15 @@ function jobsLoaderArgs(
 }
 
 /** 抢单 action 的 args：POST 到详情页自身；Origin 默认同站，noOrigin 供
- * 「只带外站 Referer」的用例去掉它（headers 只能覆盖不能删）。 */
+ * 「只带外站 Referer」的用例去掉它（headers 只能覆盖不能删）。#855 起
+ * 抢单表单带 expectedPrice（hidden input），要走到 grab 的用例都得传
+ * form，否则 400；form 不传时无 body（403 / 404 / 302 在读 body 前返回）。
+ * form 是 URLSearchParams 时显式带 urlencoded 的 Content-Type（FormData
+ * 由构造器带 multipart 边界，不能覆盖）。 */
 function actionArgs(
   jobId: string,
   headers: Record<string, string> = {},
-  options: { noOrigin?: boolean } = {},
+  options: { noOrigin?: boolean; form?: URLSearchParams | FormData } = {},
 ): Route.ActionArgs {
   const base: Record<string, string> = options.noOrigin
     ? {}
@@ -119,7 +130,14 @@ function actionArgs(
   return {
     request: new Request(`http://x/worker/jobs/${jobId}`, {
       method: "post",
-      headers: { ...base, ...headers },
+      headers: {
+        ...base,
+        ...(options.form instanceof URLSearchParams
+          ? { "Content-Type": "application/x-www-form-urlencoded" }
+          : {}),
+        ...headers,
+      },
+      body: options.form,
     }),
     params: { jobId },
     context: {},
@@ -127,17 +145,32 @@ function actionArgs(
 }
 
 /** .data 请求的抢单 action args（#483）：action 同样服务 .data 端点，
- * URL 带 .data 后缀，Origin / Cookie 与页面请求一致。 */
-function actionDataArgs(jobId: string, cookie: string): Route.ActionArgs {
+ * URL 带 .data 后缀，Origin / Cookie 与页面请求一致；form 同 actionArgs。 */
+function actionDataArgs(
+  jobId: string,
+  cookie: string,
+  form?: URLSearchParams | FormData,
+): Route.ActionArgs {
   return {
     request: new Request(`http://x/worker/jobs/${jobId}.data`, {
       method: "post",
-      headers: { Origin: "http://x", Cookie: cookie },
+      headers: {
+        Origin: "http://x",
+        Cookie: cookie,
+        ...(form instanceof URLSearchParams
+          ? { "Content-Type": "application/x-www-form-urlencoded" }
+          : {}),
+      },
+      body: form,
     }),
     params: { jobId },
     context: {},
   } as Route.ActionArgs;
 }
+
+/** #855：seedOpenJob 的价格固定 12000 分，抢单表单照页面 hidden input
+ * 的值带上 expectedPrice。 */
+const GRAB_FORM = new URLSearchParams({ expectedPrice: "12000" });
 
 /** 把 newcomer 档的并发上限改成 limit（#482 的 tier_rules 写法）：
  * resetWorkerRouteState 每个用例都新建 repo，改完不用恢复。 */
@@ -833,7 +866,9 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const server = await import("../core/marketplace.server");
     const spy = vi.spyOn(server, "getServerDisputes");
 
-    const result = await detail.action(actionArgs(job.id, { Cookie: cookie }));
+    const result = await detail.action(
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+    );
 
     expect(spy).toHaveBeenCalledTimes(1);
     expect(result).toBeInstanceOf(Response);
@@ -847,7 +882,9 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const job = await seedOpenJob(workerRouteState.repo!);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    const result = await detail.action(actionArgs(job.id, { Cookie: cookie }));
+    const result = await detail.action(
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+    );
 
     expect(result).toBeInstanceOf(Response);
     const response = result as Response;
@@ -876,7 +913,9 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie1 = await commitLogin(new Request("http://x/"), "worker-1");
     const cookie2 = await commitLogin(new Request("http://x/"), "worker-2");
 
-    await detail.action(actionArgs(job.id, { Cookie: cookie1 }));
+    await detail.action(
+      actionArgs(job.id, { Cookie: cookie1 }, { form: GRAB_FORM }),
+    );
 
     const rows = ((await list.loader(jobsLoaderArgs({ Cookie: cookie2 }))) as {
       rows: Array<{ id: string }>;
@@ -897,7 +936,7 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
     const result = (await detail.action(
-      actionArgs(job.id, { Cookie: cookie }),
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
     )) as {
       data: { taken: boolean };
       init: ResponseInit;
@@ -921,8 +960,8 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     for (const args of [
-      actionArgs(second.id, { Cookie: cookie }),
-      actionDataArgs(second.id, cookie),
+      actionArgs(second.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(second.id, cookie, GRAB_FORM),
     ]) {
       const result = (await detail.action(args)) as {
         data: { grabRejected: string };
@@ -954,8 +993,8 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     for (const args of [
-      actionArgs(second.id, { Cookie: cookie }),
-      actionDataArgs(second.id, cookie),
+      actionArgs(second.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(second.id, cookie, GRAB_FORM),
     ]) {
       const result = (await detail.action(args)) as {
         data: { grabRejected: string };
@@ -1016,8 +1055,8 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     for (const args of [
-      actionArgs(job.id, { Cookie: cookie }),
-      actionDataArgs(job.id, cookie),
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(job.id, cookie, GRAB_FORM),
     ]) {
       const result = (await detail.action(args)) as {
         data: { grabRejected: string; missing: string[] };
@@ -1057,8 +1096,8 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     for (const args of [
-      actionArgs(target.id, { Cookie: cookie }),
-      actionDataArgs(target.id, cookie),
+      actionArgs(target.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(target.id, cookie, GRAB_FORM),
     ]) {
       const result = (await detail.action(args)) as {
         data: { grabRejected: string };
@@ -1076,6 +1115,154 @@ describe("/worker/jobs/:jobId action：抢单", () => {
         (a) => a.jobId === target.id,
       ),
     ).toHaveLength(0);
+  });
+
+  // #855（#751 之三）：Worker 打开页面后价格变了再提交旧价格：Core 在
+  // 原子段里比价拒绝（#854），action 走既有 isGrabRejectedError 分支回
+  // 409 + grabRejected: priceChanged；409 触发 shouldRevalidate 重跑
+  // loader，页面显示新价格（渲染测试覆盖）。造「价格变了」用 updateJob
+  // 直接改内存替身（不要用 changeJobPrice：seedOpenJob 的 Job 没有账本
+  // 记录会报错）；比价在同步段里读同一 store，场景成立。
+  it("Job 价格变了再提交旧价格（#855）：页面请求与 .data 请求都返回 409 和 grabRejected: priceChanged，Job 仍 open、无新 Assignment、账本条目不变", async () => {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const ledgerBefore = await workerRouteState.repo!.listLedgerEntries();
+    await workerRouteState.repo!.updateJob({ ...job, price: 15000 });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+      actionDataArgs(job.id, cookie, GRAB_FORM),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { grabRejected: string };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(409);
+      expect(result.data.grabRejected).toBe("priceChanged");
+    }
+    // 拒绝不留副作用：Job 仍 open（价格是新值）、没有 Assignment、账本
+    // 条目不变（写法照 operator.payouts.test.ts 的前后对比）。
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+    expect(await workerRouteState.repo!.listLedgerEntries()).toEqual(
+      ledgerBefore,
+    );
+  });
+
+  // #855：缺失或非法的 expectedPrice 返回 400（不回显输入），Job 仍
+  // open、无 Assignment。每类挑一条代表值（穷举矩阵在
+  // app/core/expected-price.test.ts）；页面请求与 .data 请求同价。
+  // File 要走 multipart（URLSearchParams 会把它强转成字符串），helper
+  // 直接收 body。
+  async function expectPriceRejected(
+    body?: URLSearchParams | FormData,
+  ): Promise<void> {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // body 不传＝空表单（缺 expectedPrice 字段）。
+    const form = body ?? new URLSearchParams();
+
+    for (const args of [
+      actionArgs(job.id, { Cookie: cookie }, { form }),
+      actionDataArgs(job.id, cookie, form),
+    ]) {
+      const result = (await detail.action(args)) as {
+        data: { invalidExpectedPrice: boolean };
+        init: ResponseInit;
+      };
+      expect(result.init.status).toBe(400);
+      expect(result.data.invalidExpectedPrice).toBe(true);
+    }
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  }
+
+  it.each([
+    controlChars[0]!,
+    slashBackslash[0]!,
+    protocolAndAt[0]!,
+    nonAsciiLookalikes[0]!,
+    emptyAndLong[0]!,
+    fullWidthDigits[0]!,
+  ])("$label：expectedPrice 400，Job 仍 open、无 Assignment（#855）", async ({ value }) => {
+    await expectPriceRejected(
+      new URLSearchParams({ expectedPrice: value }),
+    );
+  });
+
+  it("非字符串值（File）：expectedPrice 400，Job 仍 open、无 Assignment（#855）", async () => {
+    const form = new FormData();
+    form.set("expectedPrice", new File(["12000"], "evil.txt"));
+    await expectPriceRejected(form);
+  });
+
+  it.each([
+    { label: "负数 -1", value: "-1" },
+    { label: "小数 120.00", value: "120.00" },
+    { label: "前导 + +12000", value: "+12000" },
+    { label: "科学计数法 1e4", value: "1e4" },
+    { label: "超出安全整数 9007199254740993", value: "9007199254740993" },
+    { label: "前导零 012000", value: "012000" },
+  ])("$label：expectedPrice 400，Job 仍 open、无 Assignment（#855）", async ({ value }) => {
+    await expectPriceRejected(
+      new URLSearchParams({ expectedPrice: value }),
+    );
+  });
+
+  it("缺 expectedPrice 字段：400，Job 仍 open、无 Assignment（#855）", async () => {
+    await expectPriceRejected();
+  });
+
+  // #855 review：请求体本身读不出来时也是 400 不是 500。畸形 multipart
+  // 由 readFormData 收口成抛出的 400；不带 body、不带 Content-Type 的空
+  // POST 当空表单，落到 invalidExpectedPrice 的 400。页面与 .data 都测。
+  async function expectBodyRejected(
+    init: { headers?: Record<string, string>; body?: string },
+  ): Promise<void> {
+    const { detail, commitLogin } = await loadRoutes();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    for (const suffix of ["", ".data"]) {
+      const args = {
+        request: new Request(`http://x/worker/jobs/${job.id}${suffix}`, {
+          method: "post",
+          headers: { Origin: "http://x", Cookie: cookie, ...init.headers },
+          body: init.body,
+        }),
+        params: { jobId: job.id },
+        context: {},
+      } as Route.ActionArgs;
+      let status: number | undefined;
+      try {
+        const result = (await detail.action(args)) as { init?: ResponseInit };
+        status = result.init?.status;
+      } catch (error) {
+        status = (error as { init?: ResponseInit }).init?.status;
+      }
+      expect(status).toBe(400);
+    }
+    const jobs = await workerRouteState.repo!.listJobs();
+    expect(jobs.find((row) => row.id === job.id)?.status).toBe("open");
+    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+  }
+
+  it("multipart 的 boundary 与请求体不符：400（不是 500），Job 仍 open、无 Assignment（#855）", async () => {
+    await expectBodyRejected({
+      headers: { "Content-Type": "multipart/form-data; boundary=x" },
+      body: '--BBB\r\nContent-Disposition: form-data; name="expectedPrice"\r\n\r\n12000\r\n--BBB--\r\n',
+    });
+  });
+
+  it("不带 body、不带 Content-Type 的空 POST：400（不是 500），Job 仍 open、无 Assignment（#855）", async () => {
+    await expectBodyRejected({});
   });
 
   it("Job 发布后类型被停用：要求仍保留，missing 带该 id，loader 的 requiredCredentials 仍有它的名称（#501）", async () => {
@@ -1097,7 +1284,7 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await detail.action(
-      actionArgs(job.id, { Cookie: cookie }),
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
     )) as {
       data: { grabRejected: string; missing: string[] };
       init: ResponseInit;
@@ -1138,7 +1325,9 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
-    const result = await detail.action(actionArgs(job.id, { Cookie: cookie }));
+    const result = await detail.action(
+      actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+    );
 
     expect(result).toBeInstanceOf(Response);
     const response = result as Response;
@@ -1170,7 +1359,9 @@ describe("/worker/jobs/:jobId action：抢单", () => {
 
     try {
       const caught = await catchThrown(() =>
-        detail.action(actionArgs(job.id, { Cookie: cookie })),
+        detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        ),
       );
       // 同一个 Error 冒出，没有被重读分支改写成 taken / grabRejected。
       expect(caught).toBe(boom);
@@ -1193,8 +1384,8 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     // claimJob 的检查与置位在同一同步段（ADR 0005），先到的赢；后到的
     // grab 抛普通 Error，action 重读 Job 后按「已被抢走」返回 409。
     const results = await Promise.all([
-      detail.action(actionArgs(job.id, { Cookie: cookie1 })),
-      detail.action(actionArgs(job.id, { Cookie: cookie2 })),
+      detail.action(actionArgs(job.id, { Cookie: cookie1 }, { form: GRAB_FORM })),
+      detail.action(actionArgs(job.id, { Cookie: cookie2 }, { form: GRAB_FORM })),
     ]);
     const statuses = results.map((result) =>
       result instanceof Response

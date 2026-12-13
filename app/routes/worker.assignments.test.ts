@@ -2,7 +2,8 @@
 // 未登录 302 到 /login、Requester / Operator 403（布局 loader 与页面
 // loader 并行跑，本页必须自己挡，app/routes.ts 注释；页面与 .data 请求
 // 都测）；只列本人的 Assignment 并按进行中 / 已完成分组，行字段逐个
-// 下发（id / title / status，不带 evidence 里的照片 ref、备注与定位），
+// 下发（id / title / status / isDelivery（#1063，送货类 checkedIn 的
+// 徽章换取货文案），不带 evidence 里的照片 ref、备注与定位），
 // 两组各自按 grabbedAt 倒序。#334：另下发本人的未结 Recovery 余额
 //（recoveryOutstanding，只这一个数字，不下发账本条目或余额表）。
 // #808：标题按阅读者语言带译文（translatedTitle；同语言 / 没配 Key /
@@ -18,6 +19,7 @@ import {
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  snapshotOfPreset,
   workerRouteRepositoryModule,
   workerRouteMarketplaceModule,
   workerRouteState,
@@ -143,7 +145,7 @@ describe("/worker/assignments loader：角色门禁", () => {
 });
 
 describe("/worker/assignments loader：本人的分组列表", () => {
-  it("worker-1：grabbed 在进行中、accepted 在已完成，行只有 id / title / status", async () => {
+  it("worker-1：grabbed 在进行中、accepted 在已完成，行只有 id / title / status / isDelivery", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignments();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const open = await seedOpenJob(workerRouteState.repo!);
@@ -164,8 +166,11 @@ describe("/worker/assignments loader：本人的分组列表", () => {
     expect(result.inProgress[0].id).not.toBe(acceptedId);
     expect(result.inProgress[0].title).toBe("Garden tidy-up");
     expect(result.inProgress[0].status).toBe("grabbed");
+    // 夹具默认 general-repair 类目：非送货单 isDelivery 是 false（#1063）。
+    expect(result.inProgress[0].isDelivery).toBe(false);
     expect(Object.keys(result.inProgress[0]).sort()).toEqual([
       "id",
+      "isDelivery",
       "status",
       "title",
     ]);
@@ -174,6 +179,34 @@ describe("/worker/assignments loader：本人的分组列表", () => {
     expect(result.completed[0].id).toBe(acceptedId);
     expect(result.completed[0].title).toBe("House cleaning");
     expect(result.completed[0].status).toBe("accepted");
+    expect(result.completed[0].isDelivery).toBe(false);
+  });
+
+  it("送货类 Job 的行带 isDelivery: true，非送货类 false（#1063）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignments();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // slot 1 错开时间窗（#479：重叠会被拦），两张都抢。
+    const garden = await seedOpenJob(workerRouteState.repo!);
+    const delivery = await seedOpenJob(
+      workerRouteState.repo!,
+      snapshotOfPreset("delivery"),
+      {
+        slot: 1,
+        content: { title: "Timber delivery", text: "x", lang: "en" },
+      },
+    );
+    await marketplace.grab("worker-1", garden.id);
+    await marketplace.grab("worker-1", delivery.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      inProgress: Array<{ title: string; isDelivery: boolean }>;
+    };
+
+    // grabbedAt 同一时刻（marketplace 时钟固定），不依赖排序，按标题取。
+    const byTitle = new Map(result.inProgress.map((row) => [row.title, row]));
+    expect(byTitle.get("Timber delivery")?.isDelivery).toBe(true);
+    expect(byTitle.get("Garden tidy-up")?.isDelivery).toBe(false);
   });
 
   it("worker-2：看不到 worker-1 的单，两组都为空", async () => {

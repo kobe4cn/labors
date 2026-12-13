@@ -399,6 +399,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     translatedDescription,
     organizationName,
     status: row.status,
+    // 送货类的 Check-in 是取货（#958 拆 3）：徽章文案用。
+    isDelivery: row.isDelivery,
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
@@ -896,6 +898,7 @@ export default function RequesterJobDetailPage() {
     translatedDescription,
     organizationName,
     status,
+    isDelivery,
     timeWindowText,
     jobPriceCents,
     serviceFeeCents,
@@ -1078,7 +1081,7 @@ export default function RequesterJobDetailPage() {
             {translatedTitle ?? title}
             <StatusBadge
               status={status}
-              label={t(lang, requesterStatusKey(status))}
+              label={t(lang, requesterStatusKey(status, isDelivery))}
             />
           </span>
         }

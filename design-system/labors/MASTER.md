@@ -89,7 +89,7 @@
 | PriceBreakdown | Job 价格与 Service Fee **分两行**，合计单独一行加粗（ADR 0004）。Worker 端只显示 Job 价格（他的到手金额）。 |
 | Timeline / Stepper | Assignment 进度：已抢单 → 已签到 → 已提交完工凭证 → 已验收 → 已打款，当前步高亮，带时间戳。 |
 | PhotoUploader / PhotoGrid | 拍照优先（`capture="environment"`），缩略图网格，开工前 / 完工后分组，支持前后对比查看。 |
-| DataTable（Operator） | 表头 sticky、行 hover、数字右对齐、空态、分页；手机宽度下转为卡片列表。 |
+| DataTable（Operator） | 表头 sticky、行 hover、数字右对齐、空态、分页；手机宽度下转为卡片列表。Job 列表页（`/operator/jobs`）例外：小于 1280px（xl）就转卡片。 |
 | Drawer / Dialog | Operator 详情用右侧抽屉；**涉及资金的操作必须二次确认弹窗**，写明金额与对象。 |
 | PageHeader | 标题 + 说明 + 右侧主操作。 |
 | EmptyState | 图标 + 一句话 + 下一步操作按钮。 |
@@ -116,7 +116,7 @@
 - 键盘可完成所有操作，焦点外框 2px `primary`、offset 2px，不能去掉。
 - 正文对比度 ≥ 4.5:1（上表 token 已满足）。
 - 异步操作 300ms 内给反馈（按钮 loading）；列表加载用骨架屏并预留高度（避免布局跳动）。
-- 表格在窄屏不出现整页横向滚动：Operator 表格容器内横滚，Requester 列表在手机上转卡片。
+- 表格在窄屏不出现整页横向滚动：Operator 表格容器内横滚，Requester 列表在手机上转卡片。Job 列表页（`/operator/jobs`）例外：小于 1280px（xl）就转卡片。
 - 不做无限滚动；列表用分页或「加载更多」。
 
 ## 10. 交付检查（每个改页面的票）
