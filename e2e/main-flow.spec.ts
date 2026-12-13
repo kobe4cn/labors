@@ -15,7 +15,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
-import { localDayKey } from "../app/i18n/datetime";
+import { formatDayKey, localDayKey } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
@@ -2363,6 +2363,7 @@ test.describe.serial("主链路", () => {
   // Assignment 详情点「放弃这单」→ 确认框显示轻度扣减文案 → 确认后 302
   // 到 /worker/assignments?abandoned=1 出现「已放弃」提示、这单不在
   // 进行中；Job 回 open，worker-2 的详情页按钮恢复 Grab this job。
+  // #635 起另看「我的」页：Reliability 卡片记下这条轻度扣减。
   // 重度 / 最重两档与「开工后放弃会过期并退款」由路由测试覆盖（夹具
   // 的时间窗无法推进到开工后）。
   test("Worker 在 Assignment 详情放弃这单：确认框按档位提示，成功后列表显示已放弃（#631 6/9）", async () => {
@@ -2415,6 +2416,28 @@ test.describe.serial("主链路", () => {
     await expect(
       other.getByRole("button", { name: "Grab this job" }),
     ).toBeEnabled();
+
+    // 5. （#635）放弃的扣分进「我的」页：/worker/me 的 Reliability 卡片
+    //    显示 95 分（100 − 轻度 5）、阈值 60、一条轻度放弃 −5（日期是
+    //    新西兰当天），且无暂停 / 过低提示。暂停与低分两态由路由测试
+    //    覆盖（要连弃三单 / 败诉事件，主链路造不出来）。
+    await page.goto("/worker/me");
+    const reliabilityCard = page
+      .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+      .locator("..");
+    await expect(reliabilityCard).toContainText("Reliability score");
+    await expect(reliabilityCard).toContainText("95");
+    await expect(reliabilityCard).toContainText("Minimum score to grab");
+    await expect(reliabilityCard).toContainText("60");
+    await expect(reliabilityCard).toContainText(
+      `Light abandonment · ${formatDayKey(localDayKey(new Date()), "en")} · −5`,
+    );
+    await expect(
+      reliabilityCard.getByText("too low to grab jobs"),
+    ).toHaveCount(0);
+    await expect(
+      reliabilityCard.getByText("can't grab new jobs"),
+    ).toHaveCount(0);
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
