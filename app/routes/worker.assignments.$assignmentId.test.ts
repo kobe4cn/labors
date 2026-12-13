@@ -57,6 +57,8 @@ import {
   workerRouteMarketplaceModule,
   workerRouteState,
 } from "../test/worker-routes";
+// zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
+import { serializeLangCookie } from "../i18n/lang.server";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -3142,13 +3144,81 @@ describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399�
 
     const result = (await loader(
       assignmentLoaderArgs(checkedIn.id, { Cookie: cookie }),
-    )) as { pendingVariation: { amount: string; note: string } };
+    )) as {
+      pendingVariation: {
+        amount: string;
+        note: string;
+        noteLang: string;
+        noteEn?: string;
+        translatedNote?: string;
+      };
+    };
 
-    // 金额在服务端格式化；说明按原文下发（用户内容保存原文，#5）。
+    // 金额在服务端格式化；说明按原文下发（用户内容保存原文，#5），
+    // 原文不是英文时一并下发英文版本与原文语言（#809 拆 3/3）。en
+    // 阅读者不翻原文：译文基本等于 noteEn，展开后英文会出现两遍。
     expect(result.pendingVariation).toEqual({
       amount: "NZ$50.00",
       note: "Tap replacement",
+      noteLang: "zh-CN",
+      noteEn: "Tap replacement",
     });
+    expect(result.pendingVariation!.translatedNote).toBeUndefined();
+  });
+
+  it("提出后（带 noteEn）：zh-CN 阅读者与原文同语言，translatedNote 为空（#809 拆 3/3）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "需要更换水龙头", lang: "zh-CN" },
+      noteEn: "Tap replacement needed",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}` }),
+    )) as {
+      pendingVariation: { noteEn?: string; translatedNote?: string };
+    };
+
+    // 原文就是阅读者语言：同语言不调翻译，译文自然为空。
+    expect(result.pendingVariation!.noteEn).toBe("Tap replacement needed");
+    expect(result.pendingVariation!.translatedNote).toBeUndefined();
+  });
+
+  it("提出后（原文英文、无 noteEn）：按阅读者语言附译文，不下发 noteEn（#809 拆 3/3）", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const checkedIn = await seedCheckedInAssignment(marketplace);
+    await marketplace.proposeVariation("worker-1", checkedIn.id, {
+      amount: 5000,
+      note: { text: "Tap replacement needed", lang: "en" },
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(checkedIn.id, { Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}` }),
+    )) as {
+      pendingVariation: {
+        amount: string;
+        note: string;
+        noteLang: string;
+        noteEn?: string;
+        translatedNote?: string;
+      };
+    };
+
+    // 没有 noteEn 的 Variation（原文英文 / 旧数据）照旧：原文加按
+    // 阅读者语言的译文，没有英文版本键。
+    expect(result.pendingVariation).toEqual({
+      amount: "NZ$50.00",
+      note: "Tap replacement needed",
+      noteLang: "en",
+      translatedNote: "[zh-CN] Tap replacement needed",
+    });
+    expect(result.pendingVariation!.noteEn).toBeUndefined();
   });
 
   it("Job 被 Requester 取消后（Assignment withdrawn、Variation 仍 pending）：pendingVariation 为 null（#632 review）", async () => {
@@ -3496,7 +3566,15 @@ function renderPage(
     /** #849 评分卡开关：accepted 由 loader 下发 true，disputed 只有
      * Dispute 已结案才是 true；缺省 false（不可评状态不渲染评分卡）。 */
     canRate?: boolean;
-    pendingVariation?: { amount: string; note: string } | null;
+    /** #809 拆 3/3：noteEn 是英文版本（原文非英文时才有），
+     * translatedNote 是原文按阅读者语言的译文（展开区用）。 */
+    pendingVariation?: {
+      amount: string;
+      note: string;
+      noteLang?: string;
+      noteEn?: string;
+      translatedNote?: string;
+    } | null;
     rejectedVariation?: boolean;
     withdrawCallOutFee?: string | null;
     abandonSeverity?: "light" | "heavy" | "afterStart" | null;
@@ -3739,6 +3817,70 @@ describe("/worker/assignments/:assignmentId 页面：Variation（#399）", () =>
     // 两张表单都不再显示（#399：待批准期间不能提交完工）。
     expect(html).not.toContain('name="variationAmount"');
     expect(html).not.toContain('name="photos"');
+  });
+
+  it("待批准（带 noteEn，en）：说明显示英文版本并标注以英文为准，原文收进「原文」展开区（#809 拆 3/3）", async () => {
+    const html = await renderVariationPage({
+      status: "checkedIn",
+      lang: "en",
+      pendingVariation: {
+        amount: "NZ$50.00",
+        note: "需要更换水龙头",
+        noteLang: "zh-CN",
+        noteEn: "Tap replacement needed",
+      },
+    });
+
+    // 主文字是英文版本，紧跟「以英文版本为准」标注。
+    expect(html).toContain("Tap replacement needed");
+    expect(html).toContain("The English version is binding.");
+    // 原文收进「原文」展开区（无译文时 TranslatedText 只渲染原文）。
+    expect(html).toContain("Original");
+    expect(html).toContain("需要更换水龙头");
+    // en 阅读者不翻原文：没有译文标记，英文也不重复出现。
+    expect(html).not.toContain("Machine translated");
+    expect(html.match(/Tap replacement needed/g)).toHaveLength(1);
+  });
+
+  it("待批准（带 noteEn，zh-CN）：标注「以英文版本为准」，展开「原文」可见中文原文（#809 拆 3/3）", async () => {
+    const html = await renderVariationPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      pendingVariation: {
+        amount: "NZ$50.00",
+        note: "需要更换水龙头",
+        noteLang: "zh-CN",
+        noteEn: "Tap replacement needed",
+      },
+    });
+
+    expect(html).toContain("Tap replacement needed");
+    expect(html).toContain("以英文版本为准");
+    // 原文（zh-CN）收进「原文」展开区；同语言没有译文标记。
+    expect(html).toContain("需要更换水龙头");
+    expect(html).not.toContain("机器翻译");
+    expect(html.match(/需要更换水龙头/g)).toHaveLength(1);
+  });
+
+  it("待批准（无 noteEn）：说明用 TranslatedText 显示译文与原文，不显示「以英文版本为准」（#809 拆 3/3）", async () => {
+    const html = await renderVariationPage({
+      status: "checkedIn",
+      lang: "zh-CN",
+      pendingVariation: {
+        amount: "NZ$50.00",
+        note: "Tap replacement needed",
+        noteLang: "en",
+        translatedNote: "[zh-CN] Tap replacement needed",
+      },
+    });
+
+    // 译文为主文字、标「机器翻译」，原文收进「查看原文」（#807 结构）。
+    expect(html).toContain("[zh-CN] Tap replacement needed");
+    expect(html).toContain("机器翻译");
+    expect(html).toContain("查看原文");
+    expect(html).toContain("Tap replacement needed");
+    // 没有 noteEn 的 Variation 不显示英文为准标注。
+    expect(html).not.toContain("以英文版本为准");
   });
 
   it("grabbed：不显示 Variation 表单（只有签到表单）", async () => {

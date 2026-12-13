@@ -56,9 +56,14 @@ const DETAIL_BASE = {
   markWorkerSeq: 1,
   // #602 loader 新增：Variation 展示数据（没有 Variation 时全为空；
   // 发布时的 Service Fee 没有追加时与 serviceFeeCents 相同）。
+  // #809 拆 3/3：noteEn 是英文版本（原文非英文时才有），translatedNote
+  // 是原文按阅读者语言的译文（「原文」展开区用）。
   variation: null as {
     amount: number;
     noteText: string;
+    noteLang?: string;
+    noteEn?: string;
+    translatedNote?: string;
     status: "pending" | "approved" | "rejected";
   } | null,
   variationIndex: null as number | null,
@@ -879,6 +884,50 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
   });
 
+  it("待批准（带 noteEn）：说明显示英文版本并标注以英文为准，原文收进「原文」展开区（#809 拆 3/3）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      variation: {
+        amount: 2500,
+        noteText: "需要额外搬运楼梯上的家具",
+        noteLang: "zh-CN",
+        noteEn: "Extra furniture carry up the stairs",
+        status: "pending",
+      },
+    });
+
+    // 主文字是英文版本，紧跟「以英文版本为准」标注。
+    expect(html).toContain("Extra furniture carry up the stairs");
+    expect(html).toContain("The English version is binding.");
+    // 原文收进「原文」展开区（无译文时 TranslatedText 只渲染原文）。
+    expect(html).toContain("Original");
+    expect(html).toContain("需要额外搬运楼梯上的家具");
+    // en 阅读者不翻原文：没有译文标记，英文也不重复出现。
+    expect(html).not.toContain("Machine translated");
+    expect(html.match(/Extra furniture carry up the stairs/g)).toHaveLength(1);
+  });
+
+  it("待批准（无 noteEn、有译文）：说明用 TranslatedText 显示译文与原文，不显示英文为准标注（#809 拆 3/3）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      variation: {
+        amount: 2500,
+        noteText: "需要额外搬运楼梯上的家具",
+        noteLang: "zh-CN",
+        translatedNote: "[en] 需要额外搬运楼梯上的家具",
+        status: "pending",
+      },
+    });
+
+    // 没有 noteEn 的 Variation（原文是英文 / 旧数据）照旧 #807 结构：
+    // 译文为主文字、标「机器翻译」，原文收进「Show original」。
+    expect(html).toContain("[en] 需要额外搬运楼梯上的家具");
+    expect(html).toContain("Machine translated");
+    expect(html).toContain("Show original");
+    expect(html).toContain("需要额外搬运楼梯上的家具");
+    expect(html).not.toContain("The English version is binding.");
+  });
+
   it("网关不可用（paymentAvailable false）：不渲染「批准」，「拒绝」仍在", () => {
     const html = renderDetail({ ...PENDING, paymentAvailable: false });
 
@@ -1017,6 +1066,63 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
     expect(html).toContain(">批准</button>");
     expect(html).toContain(">拒绝</button>");
+  });
+
+  it("待批准（带 noteEn）：标注「以英文版本为准」，展开「原文」可见中文原文（#809 拆 3/3）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variationActionable: true,
+        variation: {
+          amount: 2500,
+          noteText: "需要额外搬运楼梯上的家具",
+          noteLang: "zh-CN",
+          noteEn: "Extra furniture carry up the stairs",
+          status: "pending",
+        },
+        pendingVariationFeeCents: 125,
+      },
+      "zh-CN",
+    );
+
+    // 主文字是英文版本，紧跟「以英文版本为准」标注；原文（zh-CN）收进
+    // 「原文」展开区，同语言没有译文标记、原文只出现一次。
+    expect(html).toContain("Extra furniture carry up the stairs");
+    expect(html).toContain("以英文版本为准");
+    expect(html).toContain("需要额外搬运楼梯上的家具");
+    expect(html).not.toContain("机器翻译");
+    expect(html.match(/需要额外搬运楼梯上的家具/g)).toHaveLength(1);
+  });
+
+  it("待批准（无 noteEn、有译文）：说明用 TranslatedText，不显示「以英文版本为准」（#809 拆 3/3）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variationActionable: true,
+        variation: {
+          amount: 2500,
+          noteText: "Stairs",
+          noteLang: "en",
+          translatedNote: "[zh-CN] Stairs",
+          status: "pending",
+        },
+        pendingVariationFeeCents: 125,
+      },
+      "zh-CN",
+    );
+
+    // #807 结构照旧：译文为主文字、标「机器翻译」，原文收进「查看原文」。
+    expect(html).toContain("[zh-CN] Stairs");
+    expect(html).toContain("机器翻译");
+    expect(html).toContain("查看原文");
+    expect(html).toContain("Stairs");
+    expect(html).not.toContain("以英文版本为准");
   });
 
   it("已批准：中文两行标签分开，无按钮", () => {

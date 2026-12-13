@@ -276,6 +276,24 @@ export function proposeVariation(
 }
 
 /**
+ * Worker 提出原文是 zh-CN、带英文版本的待批准 Variation（#809 拆 3/3）：
+ * 直调真实 proposeVariation 并显式传 noteEn。e2e 没配翻译服务，UI 上用
+ * 中文提出会被 #932 拒（拿不到英文版本），两页「以英文为准」的展示由
+ * 这条支线覆盖（同 approveVariationE2e 的先例：测试进程直调、UI 只断言）。
+ */
+export function proposeVariationWithNoteEn(
+  workerId: string,
+  assignmentId: string,
+  input: { amount: number; note: string; noteEn: string },
+): Promise<Assignment> {
+  return marketplace().proposeVariation(workerId, assignmentId, {
+    amount: input.amount,
+    note: { text: input.note, lang: "zh-CN" },
+    noteEn: input.noteEn,
+  });
+}
+
+/**
  * Requester 拒绝待批准的 Variation（#403 拆 2/2）：拒绝不动钱、不要
  * 网关，Requester 详情页也有「Reject」按钮（#602）；Worker 视角的支线
  * 由测试进程直调，省一次换登录。

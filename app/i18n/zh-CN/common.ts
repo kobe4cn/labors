@@ -86,6 +86,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   // 内容翻译（#806，#28 拆）：TranslatedText 的标记与展开原文入口。
   "common.translation.machineTranslated": "机器翻译",
   "common.translation.showOriginal": "查看原文",
+  // #809 拆 3/3：带英文版本的 Variation（说明原文不是英文）以英文为
+  // 准的标注，与收起原文的外层展开区标题。
+  "common.translation.englishBinding": "以英文版本为准",
+  "common.translation.original": "原文",
   "common.devUi.section.layout": "布局",
   "common.devUi.section.timeline": "时间线",
   "common.devUi.section.table": "数据表",
