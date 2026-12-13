@@ -26,6 +26,9 @@
 // 照片打回（intent=reject，multipart），状态进入 Rework（rejected）；Core
 // 的每条校验在表单层先挡成 400 字段错误，状态不对 409（conflict +
 // intent），文案 en / zh-CN。
+// #990：已经打回过一次的单再提交会直接进 Dispute（nextAfterRejection），
+// 第二轮表单换成 Dispute 文案；表单带回页面加载时的打回条数，与当前
+// 值不一致 409（页面过期防护）。
 import { useState } from "react";
 import {
   data,
@@ -43,7 +46,10 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import type { GeoFix } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
-import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import {
+  MAX_REJECTION_REASON_LENGTH,
+  rejectionOpensDispute,
+} from "../core/acceptance";
 import {
   getServerDisputes,
   getServerMarketplace,
@@ -79,7 +85,7 @@ import { TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
-import { Field, Input, Textarea } from "../ui/field";
+import { Field, Input } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
@@ -184,6 +190,15 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           // 打回表单（#768）只对没进过 Dispute 的待验收单显示：
           // reworkSubmitted（disputedAt 已设）的单只剩确认 / 终裁（#824）。
           canReject: assignment.disputedAt === undefined,
+          // 第几轮（#990）：已经打回过一次的单再提交不是返工，而是直接
+          // 进 Dispute（nextAfterRejection），表单换成 Dispute 文案。
+          rejectionRound: rejectionOpensDispute(assignment)
+            ? ("dispute" as const)
+            : ("first" as const),
+          // 页面过期防护（#990）：打回表单原样带回页面加载时的打回条数，
+          // action 与当前值比对，不一致 409（页面上看到的是哪一轮就按哪
+          // 一轮提交，不按新状态直接执行）。
+          rejectionCount: assignment.rejections.length,
         }
       : null;
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
@@ -711,6 +726,18 @@ export async function action({ request, params }: Route.ActionArgs) {
       assignment === undefined ||
       assignment.status !== "evidenceSubmitted" ||
       assignment.disputedAt !== undefined
+    ) {
+      return rejectConflictData();
+    }
+    // 页面过期防护（#990）：表单带回页面加载时的打回条数。第一次打回是
+    // 返工、第二次直接进 Dispute（nextAfterRejection），页面上看到的是哪
+    // 一轮由条数决定；与当前值不一致（期间被打回又重交）、缺失或不是
+    // 数字串都按过期处理 → 409，同样不读照片字节。
+    const seenRejections = form.get("rejectionCount");
+    if (
+      typeof seenRejections !== "string" ||
+      !/^\d+$/.test(seenRejections) ||
+      Number(seenRejections) !== assignment.rejections.length
     ) {
       return rejectConflictData();
     }
@@ -1489,7 +1516,12 @@ export default function RequesterJobDetailPage() {
                 浏览器不保留已选文件，理由也不回填（不回显可能含隐私的
                 提交值，写法同 Worker 完工表单）；字段错误就地上屏（Field
                 的 error → aria-invalid）。提交按钮 secondary：确认验收才是
-                primary（design-system/labors/pages/requester.md「待验收时」）。 */}
+                primary（design-system/labors/pages/requester.md「待验收时」）。
+                #990：理由是单行文本（Core 拒绝换行），用单行 Input——
+                textarea 里回车会换行、提交即 400；已经打回过一次的单
+                （rejectionRound=dispute）再提交会直接进 Dispute，标题、说明
+                和按钮换成 Dispute 文案；隐藏的 rejectionCount 供 action 防
+                页面过期。 */}
             {acceptance.canReject && (
               <Form
                 method="post"
@@ -1497,19 +1529,30 @@ export default function RequesterJobDetailPage() {
                 className="flex flex-col gap-4 border-t border-border pt-5"
               >
                 <input type="hidden" name="intent" value="reject" />
+                <input
+                  type="hidden"
+                  name="rejectionCount"
+                  value={acceptance.rejectionCount}
+                />
                 <h3 className="text-sm font-medium">
-                  {t(lang, "requester.jobDetail.reject.title")}
+                  {acceptance.rejectionRound === "dispute"
+                    ? t(lang, "requester.jobDetail.reject.disputeTitle")
+                    : t(lang, "requester.jobDetail.reject.title")}
                 </h3>
+                {acceptance.rejectionRound === "dispute" && (
+                  <p className="text-sm text-muted-foreground">
+                    {t(lang, "requester.jobDetail.reject.disputeHint")}
+                  </p>
+                )}
                 <Field
                   label={t(lang, "requester.jobDetail.reject.reasonLabel")}
                   error={rejectReasonError}
                 >
                   {(control) => (
-                    <Textarea
+                    <Input
                       name="reason"
                       required
                       maxLength={MAX_REJECTION_REASON_LENGTH}
-                      rows={3}
                       {...control}
                     />
                   )}
@@ -1531,7 +1574,9 @@ export default function RequesterJobDetailPage() {
                 </Field>
                 <div>
                   <Button type="submit" variant="secondary" disabled={busy}>
-                    {t(lang, "requester.jobDetail.reject.submit")}
+                    {acceptance.rejectionRound === "dispute"
+                      ? t(lang, "requester.jobDetail.reject.disputeSubmit")
+                      : t(lang, "requester.jobDetail.reject.submit")}
                   </Button>
                 </div>
               </Form>

@@ -10,7 +10,12 @@ import { describe, expect, it } from "vitest";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
 import { MAX_PHOTOS } from "../core/photo-limits";
 import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
-import { controlChars, emptyAndLong } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  slashBackslash,
+} from "../test/malicious-inputs";
 import { parseRejectForm } from "./reject-form";
 
 /** 一张合法 jpg（与路由测试的照片夹具同一形状）。 */
@@ -76,9 +81,12 @@ describe("parseRejectForm × 恶意输入用例集（理由）", () => {
     expect(fieldErrors.reason).toBe("required");
   });
 
+  // 反斜杠、`//` 开头、全角 / 近形斜杠与中文在理由里是正常文本：照原样
+  // 放行（前两类取共用用例集，不在这里另抄一份）。
   it.each([
-    { label: "反斜杠与双斜杠", value: "a\\b //evil \\\\" },
-    { label: "全角斜杠与中文", value: "／没打扫干净／" },
+    ...slashBackslash,
+    ...nonAsciiLookalikes,
+    { label: "中文理由", value: "角落没打扫干净" },
   ])("$label：正常文本，照原样放行", async ({ value }) => {
     const parsed = await parseRejectForm(rejectForm(value));
     expect(parsed).toHaveProperty("ok", true);

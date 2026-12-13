@@ -142,6 +142,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.reject.reasonLabel": "打回理由",
   "requester.jobDetail.reject.photoLabel": "问题的照片",
   "requester.jobDetail.reject.submit": "打回并要求返工",
+  // 第二轮（#990）：再提交会直接进 Dispute，不是返工。术语：Dispute
+  // 保留英文，Operator 写「运营」。
+  "requester.jobDetail.reject.disputeTitle": "提交 Dispute",
+  "requester.jobDetail.reject.disputeHint":
+    "这单已经打回返工过一次。再次提交会转为 Dispute，由运营裁决，裁决前不会放款。",
+  "requester.jobDetail.reject.disputeSubmit": "提交 Dispute",
   // 打回撞上状态变化（已验收 / 已进过 Dispute）的 409 文案。
   "requester.jobDetail.reject.conflict":
     "这一单当前无法在这里打回，刷新后查看最新状态。",

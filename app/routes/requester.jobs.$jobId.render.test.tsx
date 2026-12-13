@@ -96,6 +96,10 @@ const ACCEPTANCE = {
   evidenceLocation: undefined,
   payableCents: 12000,
   canReject: true,
+  // #990：第几轮与页面加载时的打回条数（第一轮：first / 0；已经打回过
+  // 一次的单是 dispute / 1，再提交直接进 Dispute）。
+  rejectionRound: "first" as "first" | "dispute",
+  rejectionCount: 0,
 };
 
 type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
@@ -152,6 +156,21 @@ function renderDetail(
       }}
     />,
   );
+}
+
+/** 打回表单（#768，唯一的 multipart 表单）的 HTML 片段；没有时 undefined。 */
+function rejectFormHtml(html: string): string | undefined {
+  return html.match(
+    /<form[^>]*encType="multipart\/form-data"[^>]*>[\s\S]*?<\/form>/,
+  )?.[0];
+}
+
+/** 片段里某种元素（不含子元素）的文本列表：按元素断言文案，不做全页
+ *  子串匹配（#990）。 */
+function textsOf(html: string, tag: string): string[] {
+  return [
+    ...html.matchAll(new RegExp(`<${tag}(?:\\s[^>]*)?>([^<]*)</${tag}>`, "g")),
+  ].map((m) => m[1]);
 }
 
 /** 把 HTML 按 Card 开标签切段（app/ui/card.tsx 的 class 固定以
@@ -409,20 +428,60 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
 
   it("待验收（canReject）：验收卡里有打回表单（标题、理由框、多选照片、multipart 提交）（#768）", () => {
     const html = renderDetail(PENDING);
-
-    expect(html).toContain("Not satisfied? Reject and ask for rework");
     // multipart 表单 + 隐藏 intent=reject（文件输入必须放在 multipart
     // 表单里，action 才读得到照片）。
-    expect(html).toContain('encType="multipart/form-data"');
-    expect(html).toContain('name="intent" value="reject"');
-    // 理由：单行 textarea，长度上限 500（MAX_REJECTION_REASON_LENGTH）。
-    expect(html).toMatch(/<textarea[^>]*name="reason"[^>]*>/);
-    expect(html).toMatch(/<textarea[^>]*maxLength="500"/);
+    const form = rejectFormHtml(html);
+    expect(form).toBeDefined();
+
+    expect(textsOf(form!, "h3")).toEqual([
+      "Not satisfied? Reject and ask for rework",
+    ]);
+    expect(form).toContain('name="intent" value="reject"');
+    // 页面过期防护（#990）：带回页面加载时的打回条数。
+    expect(form).toMatch(
+      /<input type="hidden" name="rejectionCount" value="0"\/>/,
+    );
+    // 第一轮没有 Dispute 说明段。
+    expect(textsOf(form!, "p")).toEqual([]);
+    // 理由：单行 input（#990：textarea 里回车换行会被 400），长度上限
+    // 500（MAX_REJECTION_REASON_LENGTH）。
+    expect(form).not.toContain("<textarea");
+    const reasonInput = form!.match(/<input[^>]* name="reason"[^>]*\/>/)?.[0];
+    expect(reasonInput).toContain('maxLength="500"');
+    // 不带 type（默认 text 单行），也不是隐藏 / 文件控件。
+    expect(reasonInput).not.toContain("type=");
     // 照片：多选、只收图片（属性顺序与 JSX 不同，分开断言）。
-    expect(html).toMatch(/<input[^>]*type="file"[^>]*name="photos"/);
-    expect(html).toContain('multiple=""');
-    expect(html).toContain('accept="image/*"');
-    expect(html).toContain(">Reject and request rework</button>");
+    expect(form).toMatch(/<input[^>]*type="file"[^>]*name="photos"/);
+    expect(form).toContain('multiple=""');
+    expect(form).toContain('accept="image/*"');
+    expect(textsOf(form!, "label")).toEqual([
+      "Reason for the rejection",
+      "Photos of the issue",
+    ]);
+    expect(textsOf(form!, "button")).toEqual(["Reject and request rework"]);
+  });
+
+  it("第二轮（rejectionRound=dispute）：标题、说明与按钮都是 Dispute 文案，不再写返工（#990）", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        rejectionRound: "dispute",
+        rejectionCount: 1,
+      },
+    });
+    const form = rejectFormHtml(html);
+    expect(form).toBeDefined();
+
+    expect(textsOf(form!, "h3")).toEqual(["Dispute this work"]);
+    expect(textsOf(form!, "p")).toEqual([
+      "This job has already been sent back for rework once. Submitting again opens a Dispute and an Operator will decide. No payout is released until then.",
+    ]);
+    expect(textsOf(form!, "button")).toEqual(["Open a Dispute"]);
+    expect(form).toMatch(
+      /<input type="hidden" name="rejectionCount" value="1"\/>/,
+    );
+    expect(form).not.toContain("rework</button>");
   });
 
   it("打回的 400（reason tooLong）：理由字段下内联显示错误，理由框 aria-invalid、照片字段不带（#768）", () => {
@@ -437,7 +496,9 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     ).toBeGreaterThan(html.indexOf("Not satisfied? Reject and ask for rework"));
     // 只有理由框带 aria-invalid（照片字段没报错）。
     expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
-    expect(html.match(/<textarea[^>]*aria-invalid="true"/)).toBeTruthy();
+    expect(html.match(/<input[^>]* name="reason"[^>]*\/>/)?.[0]).toContain(
+      'aria-invalid="true"',
+    );
   });
 
   it("打回的 400（photo tooMany）：照片字段下内联显示共用文案，照片控件 aria-invalid（#768）", () => {
@@ -626,12 +687,36 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
 
   it("待验收（canReject）：打回表单的中文标签都在（#768）", () => {
     const html = renderDetail(PENDING_ZH, "zh-CN");
+    const form = rejectFormHtml(html);
+    expect(form).toBeDefined();
 
-    expect(html).toContain("不满意？打回并要求返工");
-    expect(html).toContain("打回理由");
-    expect(html).toContain("问题的照片");
-    expect(html).toContain(">打回并要求返工</button>");
-    expect(html).toContain('name="intent" value="reject"');
+    expect(textsOf(form!, "h3")).toEqual(["不满意？打回并要求返工"]);
+    expect(textsOf(form!, "label")).toEqual(["打回理由", "问题的照片"]);
+    expect(textsOf(form!, "button")).toEqual(["打回并要求返工"]);
+    expect(form).toContain('name="intent" value="reject"');
+  });
+
+  it("第二轮（rejectionRound=dispute）：中文标题、说明与按钮都是 Dispute 文案（#990）", () => {
+    const html = renderDetail(
+      {
+        ...PENDING_ZH,
+        acceptance: {
+          ...ACCEPTANCE,
+          rejectionRound: "dispute",
+          rejectionCount: 1,
+        },
+      },
+      "zh-CN",
+    );
+    const form = rejectFormHtml(html);
+    expect(form).toBeDefined();
+
+    expect(textsOf(form!, "h3")).toEqual(["提交 Dispute"]);
+    expect(textsOf(form!, "p")).toEqual([
+      "这单已经打回返工过一次。再次提交会转为 Dispute，由运营裁决，裁决前不会放款。",
+    ]);
+    expect(textsOf(form!, "button")).toEqual(["提交 Dispute"]);
+    expect(textsOf(form!, "label")).toEqual(["打回理由", "问题的照片"]);
   });
 
   it("打回的 400（reason required）：内联中文错误与 aria-invalid（#768）", () => {
@@ -639,7 +724,8 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       fieldErrors: { reason: "required" },
     });
 
-    expect(html).toContain("请填写打回理由。");
+    // 错误段在打回表单里（Field 的 aria-live 段），按元素断言。
+    expect(textsOf(rejectFormHtml(html)!, "p")).toEqual(["请填写打回理由。"]);
     expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
   });
 
@@ -648,7 +734,9 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       fieldErrors: { photo: "tooLarge" },
     });
 
-    expect(html).toContain("每张照片不超过 10 MB。");
+    expect(textsOf(rejectFormHtml(html)!, "p")).toEqual([
+      "每张照片不超过 10 MB。",
+    ]);
     expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
   });
 
@@ -658,7 +746,10 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
       intent: "reject",
     });
 
-    expect(html).toContain("这一单当前无法在这里打回，刷新后查看最新状态。");
+    // 冲突提示是 role="alert" 的段落。
+    expect(html).toMatch(
+      /<p role="alert"[^>]*>这一单当前无法在这里打回，刷新后查看最新状态。<\/p>/,
+    );
   });
 });
 
@@ -1372,7 +1463,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     expect(html).toContain("确认验收");
     expect(html).toContain('name="intent" value="escalate"');
     expect(html).toContain(">交 Operator 终裁</button>");
-    expect(html).not.toContain("不满意？");
+    expect(rejectFormHtml(html)).toBeUndefined();
     expect(html.match(/name="intent"/g)).toHaveLength(1);
   });
 });

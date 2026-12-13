@@ -164,6 +164,12 @@ export default {
   "requester.jobDetail.reject.reasonLabel": "Reason for the rejection",
   "requester.jobDetail.reject.photoLabel": "Photos of the issue",
   "requester.jobDetail.reject.submit": "Reject and request rework",
+  // 第二轮（#990）：已经打回过一次的单再提交会直接进 Dispute
+  //（nextAfterRejection，GLOSSARY「Dispute」），文案要讲清不是返工。
+  "requester.jobDetail.reject.disputeTitle": "Dispute this work",
+  "requester.jobDetail.reject.disputeHint":
+    "This job has already been sent back for rework once. Submitting again opens a Dispute and an Operator will decide. No payout is released until then.",
+  "requester.jobDetail.reject.disputeSubmit": "Open a Dispute",
   // 打回撞上状态变化（已验收 / 已进过 Dispute）的 409 文案。
   "requester.jobDetail.reject.conflict":
     "This job can no longer be rejected here. Refresh to see the latest status.",
