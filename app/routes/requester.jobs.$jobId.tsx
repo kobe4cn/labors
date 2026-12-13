@@ -53,6 +53,7 @@ import {
 import {
   getServerDisputes,
   getServerMarketplace,
+  getServerOrganizations,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
@@ -74,7 +75,7 @@ import { getLang } from "../i18n/lang.server";
 import { postGrabCancelAmounts } from "../requester/cancel-settlement";
 import { requesterDisputeView } from "../requester/dispute-status";
 import { parseRejectForm } from "../requester/reject-form";
-import { requesterJobRows } from "../requester/job-rows";
+import { loadRequesterJobAccess } from "../requester/job-access";
 import { requesterStatusKey } from "../requester/status-label";
 import {
   parsePrice,
@@ -129,19 +130,25 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireRole(request, "requester");
   const lang = await getLang(request);
   const repo = getServerRepository();
-  const [job, assignments, ledger] = await Promise.all([
-    repo.getJob(params.jobId),
-    repo.listAssignments(),
-    repo.listLedgerEntries(),
-  ]);
-  // requesterJobRows 只保留 requesterId 相符的 Job：jobId 不存在与不是本人
-  // 的单在这里都得不到行，走同一个 404（不区分两者，响应不带该单内容）。
-  const row = job
-    ? requesterJobRows(user.id, [job], assignments, ledger)[0]
-    : undefined;
-  if (row === undefined || job === undefined) {
+  // 归属门（#767 拆 2+3）：本人的单放行；Organization 名下的单实时查
+  // 成员关系（admin / member 都放行，ADR 0007）；其余——别人的个人单、
+  // 非成员、被移出者、不存在的 id——都得不到行，走同一个 404（不区分
+  // 两者，响应不带该单内容）。行 / 账本等由门一并带出，门后不再重查。
+  const access = await loadRequesterJobAccess(repo, user, params.jobId);
+  if (access === undefined) {
     throw data(null, { status: 404 });
   }
+  // job 单独取：{ job, ... } 解构会被 conventions.test.ts 误判成
+  // 整体下发 Job 的简写键（JOB_IN_BRACES 不区分对象字面量与解构）。
+  const { row, assignments, ledger } = access;
+  const job = access.job;
+  // Organization 名（页头时间窗卡里显示，#767 拆 2+3）：只有以 Organization
+  // 名义放行（onBehalfOf）时才查；查不到（org 行被删）回落 null，页面
+  // 不显示这一行。本人的单不下发 Organization 信息。
+  const organizationName =
+    access.onBehalfOf === undefined
+      ? null
+      : ((await repo.getOrganization(access.onBehalfOf))?.name ?? null);
   // 验收数据（#239）在 404 门之后取：照片 / 定位 / 完工说明只给本单
   // Requester。其余状态为 null，页面不渲染验收区、不显示确认按钮。
   // assignmentId 不下发：accept 由 action 在服务端按 jobId 找。#629 之后
@@ -390,6 +397,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     translatedTitle,
     description: job.description,
     translatedDescription,
+    organizationName,
     status: row.status,
     timeWindowText: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
@@ -496,19 +504,16 @@ export async function action({ request, params }: Route.ActionArgs) {
   }
   const user = await requireRole(request, "requester");
   const repo = getServerRepository();
-  const [job, assignments, ledger] = await Promise.all([
-    repo.getJob(params.jobId),
-    repo.listAssignments(),
-    repo.listLedgerEntries(),
-  ]);
-  // 与 loader 同一个 404 门：别人的单与不存在的 id 同响应（不带该单内容）。
-  if (job === undefined) {
+  // 与 loader 同一个归属门（#767 拆 2+3）：本人的单放行；Organization
+  // 名下的单实时查成员关系放行并带 onBehalfOf；非成员、被移出者与不存在
+  // 的 id 同一个 404（不带该单内容）。
+  const access = await loadRequesterJobAccess(repo, user, params.jobId);
+  if (access === undefined) {
     throw data(null, { status: 404 });
   }
-  const row = requesterJobRows(user.id, [job], assignments, ledger)[0];
-  if (row === undefined) {
-    throw data(null, { status: 404 });
-  }
+  // 同 loader：job 单独取，避免 { job, ... } 解构触发简写键约定检查。
+  const { row, onBehalfOf, assignments, ledger } = access;
+  const job = access.job;
   // intent 分发（#394、#590、#601、#431 拆 1/2）：七种 intent 共用上面的
   // 同源校验、角色与归属门。没有 content-type 的空 POST 直接 formData() 会抛
   // TypeError：无 content-type 当空表单；有 content-type 的畸形请求体由
@@ -523,11 +528,12 @@ export async function action({ request, params }: Route.ActionArgs) {
     throw data(null, { status: 400 });
   }
   // #431 拆 1/2 起 escalate 走 Disputes 门面（escalateDispute）：
-  // 不传时 commandsFor 对它一律 403。
+  // 不传时 commandsFor 对它一律 403；#767 拆 2+3 起 organizations 传
+  // getServerOrganizations（onBehalfOf 的成员关系由命令层实时查库）。
   const commands = commandsFor(
     user,
     getServerMarketplace(),
-    undefined,
+    getServerOrganizations(),
     undefined,
     getServerDisputes(),
   );
@@ -554,7 +560,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       return priceErrorData("priceIncreaseUnavailable", priceValue);
     }
     try {
-      await commands.changeJobPrice(job.id, parsed.cents);
+      // Organization 名下的单以 onBehalfOf 发到命令层（#767 拆 2+3）；
+      // 个人单它是 undefined，行为不变。
+      await commands.changeJobPrice(job.id, parsed.cents, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
@@ -576,8 +584,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     try {
       // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
       // Grab 前后都能取消（#784）：入口见 loader 的 canCancel，Core 的
-      // cancelJob 自己按 Job / Assignment 状态分派。
-      await commands.cancelJob(job.id);
+      // cancelJob 自己按 Job / Assignment 状态分派。onBehalfOf 同上。
+      await commands.cancelJob(job.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛的都是普通 Error（状态不可取消、并发落败一样），不能匹配
@@ -628,7 +636,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       return data({ conflict: true, intent: "rate" as const }, { status: 409 });
     }
     try {
-      await commands.rateWorker(assignment.id, Number(score));
+      // onBehalfOf 时命令层把 raterId 解析成 orgId（写库的 raterId 与
+      // Assignment 的 requesterId 一致），个人单 undefined 行为不变。
+      await commands.rateWorker(assignment.id, Number(score), { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Rating 被拒（app/core/rating.ts 的错误码）映射：查无此单 / 不是
@@ -683,7 +693,7 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw data(null, { status: 503 });
     }
     try {
-      await commands[intent](assignment.id);
+      await commands[intent](assignment.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛普通 Error（同 accept）：重读 Assignment，已不是带待批准
@@ -717,10 +727,10 @@ export async function action({ request, params }: Route.ActionArgs) {
       return escalateConflictData();
     }
     try {
-      // 归属由 Core 比对 requesterId（ADR 0007：本页只认 user.id，与
-      // accept 一致）；escalate 不动钱、不记账，escalatedAt /
-      // escalatedBy 留痕留给 Operator 终裁页的票。
-      await commands.escalateDispute(assignment.id);
+      // 归属由 Core 比对 requesterId（ADR 0007：onBehalfOf 时是 orgId）；
+      // escalate 不动钱、不记账，escalatedAt / escalatedBy 留痕留给
+      // Operator 终裁页的票。
+      await commands.escalateDispute(assignment.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后
@@ -782,10 +792,11 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 不收 contentType（#138 的既有行为，本票不改）。ADR 0004：打回不
       // 动账本，只有 Acceptance 时才把钱从 SECURED 转到 PAYABLE。
       const lang = await getLang(request);
-      await commands.reject(assignment.id, {
-        reason: { text: parsed.reason, lang },
-        photos: parsed.photos,
-      });
+      await commands.reject(
+        assignment.id,
+        { reason: { text: parsed.reason, lang }, photos: parsed.photos },
+        { onBehalfOf },
+      );
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛普通 Error（同 accept）：照片上传耗时期间状态可能已被推进
@@ -847,9 +858,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     return data({ conflict: true }, { status: 409 });
   }
   try {
-    // 归属由 Core 比对 requesterId；accept 只记一笔 SECURED→PAYABLE 账，
-    // 不调支付网关（ADR 0004）。
-    await commands.accept(assignment.id);
+    // 归属由 Core 比对 requesterId（onBehalfOf 时是 orgId）；accept 只记
+    // 一笔 SECURED→PAYABLE 账，不调支付网关（ADR 0004）。
+    await commands.accept(assignment.id, { onBehalfOf });
     return redirect(`/requester/jobs/${params.jobId}`);
   } catch (error) {
     // Core 拒绝抛的都是普通 Error（app/core/marketplace.ts），没有错误类
@@ -883,6 +894,7 @@ export default function RequesterJobDetailPage() {
     description,
     translatedTitle,
     translatedDescription,
+    organizationName,
     status,
     timeWindowText,
     jobPriceCents,
@@ -1077,7 +1089,9 @@ export default function RequesterJobDetailPage() {
         }
       />
       {/* 时间窗口单独成块（#159）：不再挂在「工单描述」标题下面，
-          免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。 */}
+          免得被当成描述的一部分；写法同 Worker 详情页的时间窗口 Card。
+          Organization 名义的单加一行 Organization 名（#767 拆 2+3）：
+          Member 打开时能看到单子归属的组织；本人的单不下发这行。 */}
       <Card>
         <p className="text-sm text-muted-foreground">
           {t(lang, "common.term.timeWindow")}
@@ -1085,6 +1099,12 @@ export default function RequesterJobDetailPage() {
             {timeWindowText}
           </span>
         </p>
+        {organizationName !== null && (
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "requester.jobDetail.organizationLabel")}
+            <span className="ml-2 text-foreground">{organizationName}</span>
+          </p>
+        )}
       </Card>
       <Card>
         <h2 className="text-base font-semibold">

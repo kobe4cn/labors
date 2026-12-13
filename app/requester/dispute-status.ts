@@ -35,7 +35,7 @@ const REFUND_MEMOS = new Set([
 export function requesterDisputeView(
   assignment: Assignment,
   record: DisputeRecord | undefined,
-  ledger: LedgerEntry[],
+  ledger: readonly LedgerEntry[],
 ): RequesterDisputeView {
   if (record?.resolvedAt !== undefined) {
     // resolvedAt 只由资金类裁决的财务确认写入（Rework 不结案），但
@@ -78,7 +78,7 @@ export function requesterDisputeView(
  * 退款分录（全退与拆分两种 memo）。Service Fee 不退、不产生分录。 */
 function requesterRefundCents(
   assignment: Assignment,
-  ledger: LedgerEntry[],
+  ledger: readonly LedgerEntry[],
 ): number {
   const to = `REQUESTER:${assignment.requesterId}`;
   return ledger

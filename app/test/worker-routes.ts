@@ -20,6 +20,10 @@ import {
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
+  createOrganizations,
+  type Organizations,
+} from "../core/organization";
+import {
   InMemoryTranslationCache,
   RecordingTranslator,
 } from "../core/fakes/translation";
@@ -45,6 +49,9 @@ export const workerRouteState = {
   paymentAvailable: true,
   // Disputes 单例（#426）：getServerDisputes 懒建在这，与 repo 同轮重置。
   disputes: undefined as Disputes | undefined,
+  // Organizations 单例（#767 拆 2+3）：getServerOrganizations 懒建在这，
+  // 与 repo 同轮重置——命令层 onBehalfOf 的成员关系实时查它（不缓存）。
+  organizations: undefined as Organizations | undefined,
   // Dispute 记录 store（#587）：marketplace 的 rateAssignment 与
   // getServerDisputes 共用同一个（与生产同构），与 repo 同轮重置。
   disputeStore: undefined as InMemoryDisputeStore | undefined,
@@ -82,6 +89,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.gateway = new FakePaymentGateway();
   workerRouteState.paymentAvailable = true;
   workerRouteState.disputes = undefined;
+  workerRouteState.organizations = undefined;
   workerRouteState.disputeStore = undefined;
   workerRouteState.disputesStub = undefined;
   workerRouteState.notifier = new FakeNotifier();
@@ -167,6 +175,16 @@ export async function workerRouteMarketplaceModule() {
         photos: new InMemoryPhotoStore(),
       }));
     },
+    // #767 拆 2+3：requester 详情页 action 的 commandsFor 传 organizations
+    //（onBehalfOf 实时查成员关系）；与生产同构：单例、与 marketplace
+    // 共享 clock 和 repo。
+    getServerOrganizations: () => {
+      const repo = (workerRouteState.repo ??= new InMemoryRepository());
+      return (workerRouteState.organizations ??= createOrganizations({
+        clock: (workerRouteState.clock ??= new FakeClock(new Date())),
+        repo,
+      }));
+    },
   };
 }
 
@@ -195,31 +213,28 @@ export async function saveWorkerProfileFixture(
 
 /** 四个测试账号：worker-1 / worker-2 / requester-1 / operator-1（财务）。
  * Worker 附带资料（#387）：命令层按可见性过滤，没资料的 Worker 什么
- * Job 都看不到，路由测试就没法测详情 / 抢单本身了。 */
+ * Job 都看不到，路由测试就没法测详情 / 抢单本身了。幂等：已存在的
+ * 账号跳过（#767 拆 2+3 的 Organization 用例先建账号再造单，推进夹具
+ * 内部还会再调一次，重复 create 会撞手机号唯一约束）。 */
 export async function seedWorkerRouteUsers(
   repo: InMemoryRepository,
 ): Promise<void> {
-  await repo.createUser({
-    id: "worker-1",
-    phone: "+64210000002",
-    role: "worker",
-  });
-  await repo.createUser({
-    id: "worker-2",
-    phone: "+64210000003",
-    role: "worker",
-  });
-  await repo.createUser({
-    id: "requester-1",
-    phone: "+64210000001",
-    role: "requester",
-  });
-  await repo.createUser({
-    id: "operator-1",
-    phone: "+64210000004",
-    role: "operator",
-    operatorPermission: "finance",
-  });
+  for (const input of [
+    { id: "worker-1", phone: "+64210000002", role: "worker" },
+    { id: "worker-2", phone: "+64210000003", role: "worker" },
+    { id: "requester-1", phone: "+64210000001", role: "requester" },
+    {
+      id: "operator-1",
+      phone: "+64210000004",
+      role: "operator",
+      operatorPermission: "finance",
+    },
+  ] as const) {
+    if (await repo.getUser(input.id)) {
+      continue;
+    }
+    await repo.createUser({ ...input });
+  }
   await saveWorkerProfileFixture(repo, "worker-1");
   await saveWorkerProfileFixture(repo, "worker-2");
 }
