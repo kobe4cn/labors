@@ -494,6 +494,10 @@ function userFromRow(row: UserRow): User {
   if (row.lang !== null) {
     user.lang = (row.lang as string) === "zh-TW" ? "zh-CN" : row.lang;
   }
+  // 可空列是 NULL 就不放键，与 fake 的返回形状一致（契约用 toEqual 比较）。
+  if (row.displayName !== null) {
+    user.displayName = row.displayName;
+  }
   // fail-closed（#216）：$type 只是类型断言，库里可能存着白名单外的
   // 脏值（约束缺失期间写入的存量行）；只认白名单内的值，其余不放键、
   // 不抛错——抛错会让这个用户的每个页面都 500，不放键按普通运营对待。
@@ -1912,6 +1916,21 @@ export class PostgresRepository implements Repository {
       .returning({ id: schema.users.id });
     if (rows.length === 0) {
       throw new Error(`updateUserLang: user ${id} not found`);
+    }
+  }
+
+  async updateUserDisplayName(
+    id: string,
+    displayName: string | null,
+  ): Promise<void> {
+    // 错误信息只带 id，不带姓名（ADR 0013）。
+    const rows = await this.db
+      .update(schema.users)
+      .set({ displayName })
+      .where(eq(schema.users.id, id))
+      .returning({ id: schema.users.id });
+    if (rows.length === 0) {
+      throw new Error(`updateUserDisplayName: user ${id} not found`);
     }
   }
 

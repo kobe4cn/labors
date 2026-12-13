@@ -45,6 +45,12 @@ const DETAIL_BASE = {
     callOutFeeCents: number;
     serviceFeeCents: number;
   } | null,
+  // #637 loader 新增：过期单的「重新发布」入口（jobId 拼 ?from= 的 href；
+  // canRepublish = expired 且是本人的单，Organization Member 代看是 false）；
+  // abandonedAfterStart = 开工后 Abandonment 过期（才显示退款提示）。
+  jobId: "job-1",
+  canRepublish: false,
+  abandonedAfterStart: false,
   // #591 loader 新增：本方（Requester）已打的分，未评是 null。
   myRating: null as number | null,
   // #850 loader 新增：Acceptance 通过或 Dispute 结案后可评（isRatable），
@@ -1694,5 +1700,95 @@ describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，zh-CN）", (
     expect(blocked).toContain(">取消</button>");
     expect(blocked).not.toContain("收藏这位 Worker");
     expect(blocked).not.toContain("拉黑这位 Worker");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
+  // 票面提示文案（requester.jobDetail.republish.hint，撇号转义后断言）。
+  const HINT_EN =
+    "The worker abandoned this job after the start time. The job price has been refunded; the Service Fee is not refunded. You can re-publish it with the same details.";
+
+  it("开工后 Abandonment 过期：显示退款提示和「Re-publish this job」链接，href 带 ?from=", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      abandonedAfterStart: true,
+    });
+
+    // 提示按 <p> 元素断言完整文案（#1101：不在整页里搜子串），且只有一处。
+    expect(textsOf(html, "p").filter((text) => text === HINT_EN)).toHaveLength(1);
+    // 链接按 <a> 的 href 与文字断言，且全页只有一个。
+    expect(html.match(/href="\/requester\/jobs\/new\?from=job-1"/g)).toHaveLength(1);
+    expect(textsOf(html, "a")).toContain("Re-publish this job");
+  });
+
+  it("开工前放弃、之后没人抢而过期：只有链接，没有退款提示", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: true,
+      abandonedAfterStart: false,
+    });
+
+    // 先断言链接存在（#1101：否定断言前目标要先存在）。
+    expect(html).toContain('href="/requester/jobs/new?from=job-1"');
+    expect(textsOf(html, "a")).toContain("Re-publish this job");
+    expect(textsOf(html, "p")).not.toContain(HINT_EN);
+    expect(html).not.toContain("Service Fee is not refunded");
+  });
+
+  it("Organization Member 代看的过期单（canRepublish false）：只有提示，没有链接", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "expired" as BadgeStatus,
+      canEdit: false,
+      canCancel: false,
+      canRepublish: false,
+      abandonedAfterStart: true,
+    });
+
+    // 提示还在（Member 也该知道钱退了），链接不能出现——发布页不预填，
+    // 点了只会看到空表单。
+    expect(textsOf(html, "p")).toContain(HINT_EN);
+    expect(html).not.toContain('href="/requester/jobs/new?from=job-1"');
+    expect(textsOf(html, "a")).not.toContain("Re-publish this job");
+  });
+
+  it("进行中的单（canRepublish / abandonedAfterStart 都 false）：提示和链接都不出现", () => {
+    const html = renderDetail(DETAIL);
+
+    expect(textsOf(html, "a")).not.toContain("Re-publish this job");
+    expect(html).not.toContain("/requester/jobs/new?from=");
+    expect(html).not.toContain("Service Fee is not refunded");
+  });
+});
+
+describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () => {
+  const HINT_ZH =
+    "Worker 在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布";
+
+  it("开工后 Abandonment 过期：中文提示与「重新发布」链接都在", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "expired" as BadgeStatus,
+        canEdit: false,
+        canCancel: false,
+        canRepublish: true,
+        abandonedAfterStart: true,
+      },
+      "zh-CN",
+    );
+
+    expect(textsOf(html, "p")).toContain(HINT_ZH);
+    expect(html).toContain('href="/requester/jobs/new?from=job-1"');
+    expect(textsOf(html, "a")).toContain("重新发布");
+    // 英文文案不出现（字典按语言取，不串）。
+    expect(html).not.toContain("Re-publish this job");
   });
 });
