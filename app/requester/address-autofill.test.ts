@@ -28,8 +28,60 @@ describe("applyResolvedAddress", () => {
     });
   });
 
-  it("unmatched：不改字段，返回提示 key（不回填街道和邮编的收窄去了 #955）", () => {
+  it("unmatched：回填上游给的街道和邮编（不带 suburb / city），带提示 key（#969 部分 2，原 #955）", () => {
+    expect(
+      applyResolvedAddress({
+        status: "unmatched",
+        street: "1 Unmapped St",
+        postcode: "1062",
+      }),
+    ).toEqual({
+      fields: { addressStreet: "1 Unmapped St", addressPostcode: "1062" },
+      hintKey: "requester.postJob.address.unmatched",
+    });
+    // 只带一个（上游只给得出一个）时只回填带的那个。
+    expect(
+      applyResolvedAddress({ status: "unmatched", postcode: "1062" }),
+    ).toEqual({
+      fields: { addressPostcode: "1062" },
+      hintKey: "requester.postJob.address.unmatched",
+    });
+    // 裸 unmatched（id 无效、没有上游数据）：没有字段可回填，仍提示。
     expect(applyResolvedAddress({ status: "unmatched" })).toEqual({
+      fields: {},
+      hintKey: "requester.postJob.address.unmatched",
+    });
+    // 防御：响应里带了 suburb / city（路由不会发）也不进 fields——
+    // 查不到的 suburb 填进表单会发布出 Service Area 外的 Job（ADR 0009）。
+    expect(
+      applyResolvedAddress({
+        status: "unmatched",
+        street: "1 Unmapped St",
+        suburb: "Nowhere",
+        city: "Auckland",
+        postcode: "1062",
+      }),
+    ).toEqual({
+      fields: { addressStreet: "1 Unmapped St", addressPostcode: "1062" },
+      hintKey: "requester.postJob.address.unmatched",
+    });
+  });
+
+  it("unmatched 但 street / postcode 空串、全空白或非字符串：不返回对应字段（不清用户已填的值），仍带提示 key", () => {
+    expect(
+      applyResolvedAddress({ status: "unmatched", street: "", postcode: "  " }),
+    ).toEqual({
+      fields: {},
+      hintKey: "requester.postJob.address.unmatched",
+    });
+    expect(
+      applyResolvedAddress({
+        status: "unmatched",
+        street: 42,
+        postcode: null,
+      }),
+    ).toEqual({
+      fields: {},
       hintKey: "requester.postJob.address.unmatched",
     });
   });
