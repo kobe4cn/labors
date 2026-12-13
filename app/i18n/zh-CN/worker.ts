@@ -67,6 +67,10 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 已提交内容的展示区
   "worker.assignment.beforePhoto.title": "开工前照片",
   "worker.assignment.submittedEvidence.title": "已提交的完工凭证",
+  // 最近一次打回（#1173）：Requester 打回后 Worker 详情页的原因卡片；
+  // 「打回理由」同 requester.jobDetail.reject.reasonLabel 的译名（#1115）
+  "worker.assignment.lastRejection.title": "打回理由",
+  "worker.assignment.lastRejection.photoAlt": "打回照片",
   // 定位（#40）：只在采集成功时提交；拿不到时照常提交
   "worker.assignment.location.hint":
     "提交时会尝试获取你的定位；拒绝或获取失败时将不带定位提交。",
