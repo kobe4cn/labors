@@ -14,7 +14,8 @@ export function WorkerShell({
   /** 顶栏标题（当前屏幕名）。 */
   title: string;
   nav: NavItem[];
-  activeKey: string;
+  /** null 表示底栏一项都不高亮（当前页不在底栏四项里，#1051）。 */
+  activeKey: string | null;
   navLabel: string;
   headerActions?: React.ReactNode;
   children: React.ReactNode;
