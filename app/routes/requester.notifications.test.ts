@@ -104,9 +104,9 @@ function idForm(id: unknown): FormData {
 }
 
 /** 翻页中的表单：id 之外再带一个 before（#994 的 hidden 字段）。 */
-function idBeforeForm(id: unknown, before: FormDataEntryValue): FormData {
+function idBeforeForm(id: unknown, before: string): FormData {
   const fd = idForm(id);
-  fd.set("before", before as string);
+  fd.set("before", before);
   return fd;
 }
 
