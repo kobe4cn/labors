@@ -3864,6 +3864,9 @@ export function repositoryContract(
         phone: "+64211234567",
         role: "worker",
       });
+      // 新建账号不带 displayName 键（toEqual 忽略值为 undefined 的键，
+      // 「不带键」要单独锁住）。
+      expect(await repo.getUser(saved.id)).not.toHaveProperty("displayName");
       await repo.updateUserDisplayName(saved.id, "张三");
       expect(await repo.getUser(saved.id)).toEqual({
         ...saved,
@@ -3873,6 +3876,7 @@ export function repositoryContract(
       // 清空（null）：读回不带 displayName 键，与未填过的账号同一形状。
       await repo.updateUserDisplayName(saved.id, null);
       expect(await repo.getUser(saved.id)).toEqual(saved);
+      expect(await repo.getUser(saved.id)).not.toHaveProperty("displayName");
 
       await expect(
         repo.updateUserDisplayName("missing", "张三"),
