@@ -122,3 +122,35 @@ describe("root loader：homePath 按角色指向本角色首页", () => {
     expect(getUser).not.toHaveBeenCalled();
   });
 });
+
+describe("root loader：loggedIn 布尔（#1030）", () => {
+  const expectedKeys = ["homePath", "lang", "loggedIn"].sort();
+
+  it("已登录：true；返回对象的键正好是 lang、homePath、loggedIn（不下发 user、姓名、手机号）", async () => {
+    const { root, commitLogin } = await loadRoot();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    await state.repo!.updateUserDisplayName("requester-1", "Aroha Smith");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await root.loader(getLoaderArgs({ Cookie: cookie }));
+
+    expect(data.loggedIn).toBe(true);
+    expect(Object.keys(data).sort()).toEqual(expectedKeys);
+    // 姓名只进 /account 自己的 loader，不进 root 的 hydration 数据。
+    expect(JSON.stringify(data)).not.toContain("Aroha Smith");
+    expect(JSON.stringify(data)).not.toContain("+64210000001");
+  });
+
+  it("未登录：false，键集合相同", async () => {
+    const { root } = await loadRoot();
+
+    const data = await root.loader(getLoaderArgs());
+
+    expect(data.loggedIn).toBe(false);
+    expect(Object.keys(data).sort()).toEqual(expectedKeys);
+  });
+});

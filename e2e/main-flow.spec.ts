@@ -205,6 +205,19 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // 账号页（#1030）：未登录没有入口、直接访问跳登录页。排在 Requester
+  // 登录之前——此刻 requesterPage 还没有会话 cookie。
+  test("账号页：未登录没有 Account 入口，直接访问跳登录页（#1030）", async () => {
+    const page = requesterPage!;
+    await page.goto("/");
+    // 语言切换条本身在（Switch 按钮可见），再断言没有 Account 链接。
+    await expect(page.getByRole("button", { name: "Switch" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
+
+    await page.goto("/account");
+    await expect(page).toHaveURL(/\/login\?redirectTo=%2Faccount$/);
+  });
+
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
     const page = requesterPage!;
     // 未登录：requireRole 跳 /login?redirectTo=%2Frequester%2Fjobs。
@@ -264,6 +277,50 @@ test.describe.serial("主链路", () => {
       page.getByText("你和所在 Organization 发布的工单，最新的在最前面。"),
     ).toBeVisible();
     await switchLang(page, "en", "/requester/jobs");
+  });
+
+  // 账号页（#1030，Requester）：顶部条出现 Account 入口；填写、清空姓名；
+  // 超长输入服务端报错且不回显原文。结束时姓名保持空，不影响后续用例。
+  test("账号页：Requester 填写、清空姓名，超长输入报错不回显（#1030）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    const accountLink = page.getByRole("link", { name: "Account" });
+    await expect(accountLink).toBeVisible();
+    await accountLink.click();
+    await expect(page).toHaveURL(/\/account$/);
+    await expect(
+      page.getByText(
+        "Your display name is optional and only visible to you and Operators.",
+      ),
+    ).toBeVisible();
+
+    const nameInput = page.getByLabel("Display name");
+    await expect(nameInput).toHaveValue("");
+
+    // 填写保存：回到 /account，输入框是新值，刷新后不变（验收标准 1）。
+    await nameInput.fill("Aroha Smith");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
+    await page.reload();
+    await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
+
+    // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。
+    await page.getByLabel("Display name").fill("");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(page.getByLabel("Display name")).toHaveValue("");
+
+    // 81 个字符（90 个 Zq）：报「太长」，页面不含提交的原文，姓名仍为空
+    //（验收标准 2 的不回显 + 不写库）。
+    const longName = "Zq".repeat(45);
+    await page.getByLabel("Display name").fill(longName);
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(
+      page.getByText("The name is limited to 80 characters."),
+    ).toBeVisible();
+    await expect(page.getByText(longName)).toHaveCount(0);
+    expect(await page.content()).not.toContain(longName);
+    await expect(page.getByLabel("Display name")).toHaveValue("");
   });
 
   // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
@@ -1030,6 +1087,19 @@ test.describe.serial("主链路", () => {
       headers: { Origin: origin },
     });
     expect(response.status()).toBe(403);
+  });
+
+  // 账号页（#1030，Worker）：三个角色共用一页，Worker 外壳也能打开，
+  // 姓名为空（种子账号没填，且 Requester 用例结束时已清空）。
+  test("账号页：Worker 外壳打开，姓名输入框为空（#1030）", async () => {
+    const page = workerPage!;
+    await page.goto("/account");
+    await expect(
+      page.getByText(
+        "Your display name is optional and only visible to you and Operators.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByLabel("Display name")).toHaveValue("");
   });
 
   // Worker 侧（#235，票面 Browser check）：可抢列表 → 详情抢单 → Assignment
@@ -3942,6 +4012,19 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Payout history" }),
     ).toBeVisible();
     await expect(page.getByText("No payouts yet.")).toBeVisible();
+  });
+
+  // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
+  // 打开同一页，看到自己的姓名表单（为空）。
+  test("账号页：Operator 外壳打开，姓名输入框为空（#1030）", async () => {
+    const page = operatorPage!;
+    await page.goto("/account");
+    await expect(
+      page.getByText(
+        "Your display name is optional and only visible to you and Operators.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByLabel("Display name")).toHaveValue("");
   });
 
   // #375（执行打款）：e2e 服务跑在生产模式，支付网关未接入（#235 决定
