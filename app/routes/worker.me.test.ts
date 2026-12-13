@@ -408,6 +408,22 @@ describe("/worker/me loader：Tier 与升级条件（#489）", () => {
     expect(result.tier.maxConcurrent).toBe(4);
     expect(result.tier.next).toMatchObject({ jobsShort: 2 });
   });
+
+  // #1160：tierForWorker 已顺带带回当前档规则（#978），loader 不再单独
+  // 读一次 listTierRules。
+  it("每次请求只读一次 Tier 规则（listTierRules 的 spy 计数为 1）（#1160）", async () => {
+    const { loader, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const reads = vi.spyOn(workerRouteState.repo!, "listTierRules");
+    try {
+      await loader(meLoaderArgs({ Cookie: cookie }));
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally {
+      reads.mockRestore();
+    }
+  });
 });
 
 describe("/worker/me loader：Reliability 卡片（#635）", () => {

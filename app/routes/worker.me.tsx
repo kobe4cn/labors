@@ -103,14 +103,13 @@ export async function loader({ request }: Route.LoaderArgs) {
   const repo = getServerRepository();
   // credentialAttention 与 tier 的读数用同一个 now（#761）。
   const now = new Date();
-  // tierForWorker 内部也会读 listTierRules；并发上限要按当前档规则另算
-  // （tierProgress），多读一份四行的配置表代价可忽略。
-  const [profile, categories, assessment, tierRules, credentials, reliabilityAssessment] =
+  // #1160：tierForWorker 已顺带带回当前档的规则（#978），本页不再单独
+  // 读一次 listTierRules。
+  const [profile, categories, assessment, credentials, reliabilityAssessment] =
     await Promise.all([
       repo.getWorkerProfile(user.id),
       repo.listCategories(),
       tierForWorker(repo, user.id, now),
-      repo.listTierRules(),
       repo.listWorkerCredentials(user.id),
       getServerMarketplace().getReliability(user.id),
     ]);
@@ -159,7 +158,9 @@ export async function loader({ request }: Route.LoaderArgs) {
   };
   return {
     lang,
-    tier: tierProgress(assessment, tierRules),
+    // tierProgress 只按当前档规则取并发上限，传 tierForWorker 带回的
+    // 这一条即可；仓库缺当前档时传空数组，由它兜底 DEFAULT_TIER_RULES。
+    tier: tierProgress(assessment, assessment.rule ? [assessment.rule] : []),
     reliability,
     // 只下发布尔：记录本身（photoRef、licenceNumber 是隐私数据）不离开
     // 服务端，标记的判定规则见 credentialAttention（#761）。
