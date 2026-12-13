@@ -894,6 +894,30 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
     },
   );
 
+  it.each(DISPUTE_VIEWERS)(
+    "$viewerLabel：Dispute 记录命中但它指向的 Assignment 不存在：404，存储的 get 没被调用（#658 审查）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const ref = await routes
+        .getServerPhotoStore()
+        .put(new Uint8Array([7, 8, 9]), "image/png");
+      // 内存 store 没有外键：直接给一个不存在的 Assignment 写 Dispute 记录。
+      routes.getServerDisputes();
+      await state.disputeStore!.recordRaise("assignment-missing", {
+        jobId: "job-missing",
+        raisedBy: "worker-1",
+        statement: { text: "Carpet was not cleaned.", lang: "en" },
+        photoRefs: [ref],
+      });
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+      const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      expect(getSpy).not.toHaveBeenCalled();
+    },
+  );
+
   it("未登录用已知 Dispute 照片 ref：302 到 /login", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
@@ -913,6 +937,8 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
 });
 
 describe("/photos/:ref loader × 恶意 ref 用例集", () => {
+  let findSpy: ReturnType<typeof vi.spyOn> | undefined;
+
   /**
    * 当事人已登录、Assignment 已引用照片：挡在 ref 校验和授权之间，
    * 校验一旦放行就会去读存储（spy 兜住）。
@@ -929,6 +955,10 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       "worker-1",
     );
     const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+    // ref 校验必须先于 Dispute 查询（#658 审查）：恶意 ref 不能传到
+    // findByPhotoRef。先物化 Dispute store，再 spy。
+    routes.getServerDisputes();
+    findSpy = vi.spyOn(state.disputeStore!, "findByPhotoRef");
     return { cookie, getSpy };
   }
 
@@ -939,6 +969,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
   ) {
     expect(await catchStatus(routes!, value, cookie)).toBe(404);
     expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   }
 
   it.each(controlChars)("$label：404 且不读存储", async ({ value }) => {
@@ -977,6 +1008,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       404,
     );
     expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   });
 
   it.each(invisibleAndBidi)("$label：404 且不读存储", async ({ value }) => {
@@ -985,6 +1017,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       404,
     );
     expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   });
 
   it.each(invisibleFormatting)("$label：404 且不读存储", async ({ value }) => {
@@ -993,6 +1026,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       404,
     );
     expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   });
 
   it.each(nonStrings)("$label：404 且不读存储", async ({ value }) => {
@@ -1001,6 +1035,7 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
       await catchStatusFor(routes!, loadPhotoParam(value, cookie)),
     ).toBe(404);
     expect(getSpy).not.toHaveBeenCalled();
+    expect(findSpy).not.toHaveBeenCalled();
   });
 });
 
