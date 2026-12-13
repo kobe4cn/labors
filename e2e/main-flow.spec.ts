@@ -209,14 +209,23 @@ test.describe.serial("主链路", () => {
     await page.getByLabel("Mobile number").fill("021 999 0000");
     let releaseSend!: () => void;
     const held = new Promise<void>((resolve) => (releaseSend = resolve));
-    // 表单 POST 到当前地址（带 ?redirectTo= 查询串），用正则匹配含查询串的 /login。
-    const loginPost = /\/login(?:\?|$)/;
+    // 客户端提交走 React Router 单次请求，POST 发往 /login.data?redirectTo=…；
+    // 无 JS 时才是 /login?redirectTo=…。两种都匹配，handler 里只拦 POST。
+    const loginPost = /\/login(?:\.data)?(?:\?|$)/;
+    let heldPosts = 0;
     await page.route(loginPost, async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      heldPosts += 1;
       await held;
       await route.continue();
     });
     await page.getByRole("button", { name: "Send code" }).click();
     await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
+    // 断言拦截确实按住了发码 POST：否则上面的加载态断言只是在赌网络延迟。
+    expect(heldPosts).toBe(1);
     releaseSend();
     // AWS 侧失败最坏要等约 10 秒（连接超时 3 秒 × 2 次尝试），放宽这条断言。
     await expect(
