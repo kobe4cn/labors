@@ -3109,16 +3109,50 @@ describe("命令门面的角色收口", () => {
   );
 });
 
+/** 建一个 Worker 账号（setup 的 InMemoryRepository 里没有用户，
+ * 不先 createUser 的话 markWorker 一律 404）。
+ * （#745 起提到模块层：Favorite / Block 与开放阶段全链路共用。） */
+async function createWorker(
+  repo: InMemoryRepository,
+  id: string,
+  phone: string,
+) {
+  await repo.createUser({ id, phone, role: "worker" });
+}
+
+/**
+ * 门槛归零、senior / certified 要求 Credential 的 tier 规则：持有效
+ * Credential 的 Worker 判到 certified（Priority 资格），没有的最高
+ * skilled。#1049 的 Priority Window 用例与开放阶段全链路（#15）共用；
+ * 改过规则的用例在 finally 恢复默认。
+ */
+const zeroBars = (requiresCredential: boolean) =>
+  DEFAULT_TIER_RULES.map((rule) => ({
+    ...rule,
+    minCompletedJobs: 0,
+    minAverageRating: null,
+    requiresCredential:
+      requiresCredential &&
+      (rule.tier === "senior" || rule.tier === "certified"),
+  }));
+
+/** 给 Worker 一条有效（未过期）的 verified Credential：判到 certified。 */
+function createWorkerCredential(workerId: string, id: string) {
+  return {
+    id,
+    workerId,
+    typeId: "electrician",
+    licenceNumber: `EW-${id}`,
+    photoRef: `photo-${id}`,
+    status: "verified" as const,
+    expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
+    reviewedBy: "operator-1",
+    reviewedAt: NOW,
+    submittedAt: NOW,
+  };
+}
+
 describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
-  /** 建一个 Worker 账号（setup 的 InMemoryRepository 里没有用户，
-   * 不先 createUser 的话 markWorker 一律 404）。 */
-  async function createWorker(
-    repo: InMemoryRepository,
-    id: string,
-    phone: string,
-  ) {
-    await repo.createUser({ id, phone, role: "worker" });
-  }
 
   it("markWorker / unmarkWorker / listWorkerMarks：标记、按 workerId 升序返回、后写覆盖、取消；owner 固定是会话用户（#874）", async () => {
     const { repo, marketplace } = setup();
@@ -3382,27 +3416,10 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     // app/core/marketplace.test.ts #742 的 zeroBars 第一轮）：持有效
     // Credential 的 worker-1 判到 certified（Priority 资格），没有的
     // worker-2 / worker-3 最高 skilled，Priority Window 内判 waiting。
-    const zeroBars = (requiresCredential: boolean) =>
-      DEFAULT_TIER_RULES.map((rule) => ({
-        ...rule,
-        minCompletedJobs: 0,
-        minAverageRating: null,
-        requiresCredential:
-          requiresCredential && (rule.tier === "senior" || rule.tier === "certified"),
-      }));
     await repo.saveTierRules(zeroBars(true));
-    await repo.createWorkerCredential({
-      id: "wc-1049-a",
-      workerId: "worker-1",
-      typeId: "electrician",
-      licenceNumber: "EW-1049-a",
-      photoRef: "photo-1049-a",
-      status: "verified",
-      expiresAt: new Date(NOW.getTime() + 24 * 3600_000),
-      reviewedBy: "operator-1",
-      reviewedAt: NOW,
-      submittedAt: NOW,
-    });
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-1049-a"),
+    );
     const requester = commandsFor(USERS.requester, marketplace);
     await requester.markWorker("worker-3", "favorite");
     const senior = commandsAs(marketplace, "worker", "worker-1");
@@ -3699,6 +3716,198 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
       requester.markWorker("worker-1", kind),
     );
     await expect(repo.listRequesterMarks("requester-1")).resolves.toEqual([]);
+  });
+});
+
+describe("开放阶段全链路（#15）：一条假时钟走完各阶段与加价重开", () => {
+  it("Favorite 专属期（非 Favorite 看不到）→ Priority Window（newcomer 看得到但 Grab 被拒 openPhase）→ 公开（都能 Grab），一条假时钟走完", async () => {
+    const { repo, marketplace, clock } = setup();
+    // worker-1：持有效 Credential → certified（Priority 资格）；worker-2：
+    // newcomer（Priority Window 内 waiting）；worker-3：requester-1 的
+    // Favorite。资料照 saveWorkerProfileFixture（Ōtāhuhu、半径 50，
+    // openJob 的地址在 Service Area 内）。
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    await createWorker(repo, "worker-3", "+64210000099");
+    await saveWorkerProfileFixture(repo, "worker-3");
+    try {
+      await repo.saveTierRules(zeroBars(true));
+      await repo.createWorkerCredential(
+        createWorkerCredential("worker-1", "wc-15-a"),
+      );
+      const requester = commandsFor(USERS.requester, marketplace);
+      await requester.markWorker("worker-3", "favorite");
+      const senior = commandsAs(marketplace, "worker", "worker-1");
+      const newcomer = commandsAs(marketplace, "worker", "worker-2");
+      const favorite = commandsAs(marketplace, "worker", "worker-3");
+
+      // 发布：Favorite 与 Priority 候选都有（favorite 标记 + certified），
+      // 两段都不跳过；Time Window 12-09 08:00 距发布 24 小时，不压缩。
+      // 期望值锚定默认配置（favorite 30 分钟 + Priority 10 分钟）。
+      const job = await openJob(marketplace, true);
+      expect(await repo.getJobOpenPhase(job.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 30 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 40 * 60_000),
+      });
+      // senior 用同一配置的另一张单在 Priority Window 里验证 Grab（各拿
+      // 一张，互不挤占），本张留给全链路走完。
+      const seniorJob = await openJob(marketplace, true);
+
+      // Favorite 专属期（NOW）：非 Favorite（senior / newcomer）看不到，
+      // Favorite 看得到；newcomer 直接 Grab 按不存在处理（404）。
+      await expect(newcomer.listOpenJobs()).resolves.not.toContainEqual(
+        expect.objectContaining({ id: job.id }),
+      );
+      await expect(senior.listOpenJobs()).resolves.not.toContainEqual(
+        expect.objectContaining({ id: job.id }),
+      );
+      await expect(favorite.listOpenJobs()).resolves.toContainEqual(
+        expect.objectContaining({ id: job.id }),
+      );
+      await expectStatus("专属期内 newcomer grab", 404, () =>
+        newcomer.grab(job.id),
+      );
+
+      // Priority Window（NOW + 30 分钟，边界算进入）：newcomer 看得到但
+      // Grab 被拒 openPhase，Job 仍 open、没有新 Assignment；senior 能
+      // Grab（NOW 发布的 seniorJob 也在自己的 Priority Window 里）。
+      clock.advance(30 * 60_000);
+      await expect(newcomer.listOpenJobs()).resolves.toContainEqual(
+        expect.objectContaining({ id: job.id }),
+      );
+      await expect(senior.grab(seniorJob.id)).resolves.toMatchObject({
+        status: "grabbed",
+      });
+      const rejection = await newcomer.grab(job.id).then(
+        () => {
+          throw new Error("expected the priority-window grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("openPhase");
+      }
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+      ).toEqual([]);
+
+      // 公开（NOW + 40 分钟 = priorityUntil，边界算公开）：原先被拒的
+      // newcomer Grab 成功。
+      clock.advance(10 * 60_000);
+      await expect(newcomer.grab(job.id)).resolves.toMatchObject({
+        status: "grabbed",
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("阶段跳过：发布时没有 Favorite、没有 senior（默认规则下 newcomer 不算），两段都是 0，newcomer 不拨时钟即可见并能 Grab", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const newcomer = commandsAs(marketplace, "worker", "worker-2");
+
+    const job = await openJob(marketplace, true);
+
+    expect(await repo.getJobOpenPhase(job.id)).toEqual({
+      favoriteUntil: NOW,
+      priorityUntil: NOW,
+    });
+    await expect(newcomer.listOpenJobs()).resolves.toContainEqual(
+      expect.objectContaining({ id: job.id }),
+    );
+    await expect(newcomer.grab(job.id)).resolves.toMatchObject({
+      status: "grabbed",
+    });
+  });
+
+  it("加价重开 Priority Window：公开后 Requester 加价，newcomer 重新只看得到、Grab 被拒 openPhase（Job 仍 open、没有新 Assignment），certified 能 Grab；拨过新截止时刻后 newcomer 也能 Grab", async () => {
+    const { repo, marketplace, clock } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    try {
+      await repo.saveTierRules(zeroBars(true));
+      await repo.createWorkerCredential(
+        createWorkerCredential("worker-1", "wc-15-b"),
+      );
+      const requester = commandsFor(USERS.requester, marketplace);
+      const senior = commandsAs(marketplace, "worker", "worker-1");
+      const newcomer = commandsAs(marketplace, "worker", "worker-2");
+
+      // 发布（有 certified 候选、没有 Favorite）：Priority Window 顺接
+      // 发布时刻 10 分钟。
+      const jobA = await openJob(marketplace, true);
+      expect(await repo.getJobOpenPhase(jobA.id)).toEqual({
+        favoriteUntil: NOW,
+        priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+      });
+
+      // 拨过原 Priority Window（NOW + 10 分钟）：Job 公开，newcomer 可见
+      //（这一步不 Grab，留给重开后被拒）。
+      clock.advance(10 * 60_000);
+      await expect(newcomer.listOpenJobs()).resolves.toContainEqual(
+        expect.objectContaining({ id: jobA.id }),
+      );
+
+      // 公开后加价：重开以改价时刻（NOW + 10 分钟）起算，只开 Priority
+      // Window（10 分钟）；价格更新、Job 仍 open。
+      await requester.changeJobPrice(jobA.id, 20_000);
+      expect(await repo.getJobOpenPhase(jobA.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 10 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 20 * 60_000),
+      });
+      expect((await repo.getJob(jobA.id))?.price).toBe(20_000);
+      expect((await repo.getJob(jobA.id))?.status).toBe("open");
+
+      // 重开期间：newcomer 看得到（waiting 不藏）但 Grab 被拒 openPhase，
+      // Job 仍 open、没有新 Assignment；certified 的 senior 能 Grab。
+      await expect(newcomer.listOpenJobs()).resolves.toContainEqual(
+        expect.objectContaining({ id: jobA.id }),
+      );
+      const rejection = await newcomer.grab(jobA.id).then(
+        () => {
+          throw new Error("expected the reopened-window grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("openPhase");
+      }
+      expect((await repo.getJob(jobA.id))?.status).toBe("open");
+      expect(
+        (await repo.listAssignments()).filter((a) => a.jobId === jobA.id),
+      ).toEqual([]);
+      await expect(senior.grab(jobA.id)).resolves.toMatchObject({
+        status: "grabbed",
+      });
+
+      // 另起一张 Job：发布后 5 分钟再加价，重写出真正「新的」截止时刻
+      //（priorityUntil = 改价时刻 + 10 分钟 = NOW + 25 分钟）。
+      const jobB = await openJob(marketplace, true);
+      clock.advance(5 * 60_000);
+      await requester.changeJobPrice(jobB.id, 20_000);
+      expect(await repo.getJobOpenPhase(jobB.id)).toEqual({
+        favoriteUntil: new Date(NOW.getTime() + 15 * 60_000),
+        priorityUntil: new Date(NOW.getTime() + 25 * 60_000),
+      });
+
+      // 拨过新的 priorityUntil（NOW + 25 分钟，边界算公开）：newcomer 能
+      // Grab。
+      clock.advance(10 * 60_000);
+      await expect(newcomer.grab(jobB.id)).resolves.toMatchObject({
+        status: "grabbed",
+      });
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
   });
 });
 

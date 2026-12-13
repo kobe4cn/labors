@@ -746,6 +746,73 @@ describe("Guarantee 退款（Operator 处理 refused / timedOut，#331）", () =
       guaranteePaidForJob(await ctx.repo.listLedgerEntries(), ctx.raised.jobId),
     ).toBe(CAP);
   });
+
+  it("赔付成功：同一写入里记一条 Recovery 事件（cause = 赔付前状态 refused、source guarantee、at = 赔付时刻），记在原 Worker 头上（#1046 验收标准 1）", async () => {
+    const ctx = await refusedClaim();
+    ctx.clock.advance(120_000);
+    const at = ctx.clock.now();
+
+    const guaranteed = await ctx.claims.guarantee("operator-1", ctx.raised.id, AMOUNT);
+    expect(guaranteed.status).toBe("guaranteed");
+
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([
+      {
+        claimId: ctx.raised.id,
+        workerId: "w1",
+        cause: "refused",
+        source: "guarantee",
+        at,
+      },
+    ]);
+    // 被指派的新 Worker（本例不存在返修）之外，别的 Worker 没有事件
+    expect(await ctx.store.recoveryEventsForWorker("w2")).toEqual([]);
+  });
+
+  it("timedOut 的 Claim 赔付：事件 cause 是 timedOut——赔付不写时间列且 closedAt 保留超时时刻，事后读表推不出，只能写入那一刻落（#1046）", async () => {
+    const { clock, marketplace, claims, store } = await setup();
+    const assignmentId = await acceptOne(marketplace);
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    clock.set(TIMEOUT_DUE);
+    await marketplace.advanceToNow();
+    const at = clock.now();
+
+    await claims.guarantee("operator-1", raised.id, AMOUNT);
+
+    expect(await store.recoveryEventsForWorker("w1")).toEqual([
+      {
+        claimId: raised.id,
+        workerId: "w1",
+        cause: "timedOut",
+        source: "guarantee",
+        at,
+      },
+    ]);
+  });
+
+  it("赔付被拒（超上限、状态不符、写账失败）：不留任何 Recovery 事件（#1046 验收标准 1）", async () => {
+    // 超上限 1 分：GuaranteeAmountError，状态与账本不动
+    const overCap = await refusedClaim();
+    await expect(
+      overCap.claims.guarantee("operator-1", overCap.raised.id, "100.01"),
+    ).rejects.toThrow(GuaranteeAmountError);
+    expect(await overCap.store.recoveryEventsForWorker("w1")).toEqual([]);
+
+    // 状态前置不满足（还在 open）：WarrantyClaimStateError
+    const open = await acceptedCtx();
+    const raised = await open.claims.raise("r1", open.assignmentId, DESCRIPTION);
+    await expect(
+      open.claims.guarantee("operator-1", raised.id, AMOUNT),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(await open.store.recoveryEventsForWorker("w1")).toEqual([]);
+
+    // 写账失败：状态回滚，事件也不留
+    const failed = await refusedClaim();
+    failed.repo.failNextLedgerAppend();
+    await expect(
+      failed.claims.guarantee("operator-1", failed.raised.id, AMOUNT),
+    ).rejects.toThrow(/ledger append failed/);
+    expect(await failed.store.recoveryEventsForWorker("w1")).toEqual([]);
+  });
 });
 
 describe("返修指派（财务 Operator 另派 Worker，#458）", () => {
@@ -1269,6 +1336,77 @@ describe("另派返修的提交与确认（#459）", () => {
     const entries = await ctx.repo.listLedgerEntries();
     const payable = entries.filter((entry) => entry.to === "PAYABLE:w2");
     expect(payable.map((entry) => entry.amount)).toEqual([FEE_CENTS]);
+  });
+
+  it("确认另派返修成功：同一写入里记一条 Recovery 事件（source reassignedRepair），refused 的 Claim cause 是 refused，记在原 Worker 而非新 Worker 头上（#1046 验收标准 2）", async () => {
+    const ctx = await assignedRepairCtx();
+    await ctx.claims.submitAssignedRepair("w2", ctx.raised.id);
+    ctx.clock.advance(60_000);
+    const at = ctx.clock.now();
+
+    const closed = await ctx.claims.confirm("r1", ctx.raised.id);
+    expect(closed.status).toBe("closed");
+
+    expect(await ctx.store.recoveryEventsForWorker("w1")).toEqual([
+      {
+        claimId: ctx.raised.id,
+        workerId: "w1",
+        cause: "refused",
+        source: "reassignedRepair",
+        at,
+      },
+    ]);
+    // 返修费记在被指派的新 Worker 的 PAYABLE，Recovery 在原 Worker 头上
+    expect(await ctx.store.recoveryEventsForWorker("w2")).toEqual([]);
+  });
+
+  it("timedOut → 另派 → 确认：事件 cause 是 timedOut——确认会把 closedAt 覆盖成确认时刻，cause 只能由确认前的 Claim 推出（#1046 验收标准 2）", async () => {
+    const { clock, marketplace, claims, store, repo } = await setup();
+    const assignmentId = await acceptOne(marketplace);
+    const raised = await claims.raise("r1", assignmentId, DESCRIPTION);
+    clock.set(TIMEOUT_DUE);
+    await marketplace.advanceToNow();
+    // 指派前 closedAt 是超时时刻；确认后 Claim 的 closedAt 被覆盖
+    expect((await store.get(raised.id))?.closedAt).toEqual(TIMEOUT_DUE);
+
+    // 被指派者必须是真实存在的 worker 账号（写法同上文 timedOut 用例）
+    await repo.createUser({
+      id: "w2",
+      phone: "+64211234502",
+      role: "worker",
+    });
+    await claims.assignRepair("operator-1", raised.id, "w2", FEE);
+    await claims.submitAssignedRepair("w2", raised.id);
+    const at = clock.now();
+    const closed = await claims.confirm("r1", raised.id);
+    expect(closed.closedAt).toEqual(clock.now());
+
+    expect(await store.recoveryEventsForWorker("w1")).toEqual([
+      {
+        claimId: raised.id,
+        workerId: "w1",
+        cause: "timedOut",
+        source: "reassignedRepair",
+        at,
+      },
+    ]);
+  });
+
+  it("确认失败（返修单未提交就确认、写账失败）：不留任何 Recovery 事件（#1046 验收标准 2）", async () => {
+    // 返修单未提交（仍 assigned）：WarrantyClaimStateError
+    const unsubmitted = await assignedRepairCtx();
+    await expect(
+      unsubmitted.claims.confirm("r1", unsubmitted.raised.id),
+    ).rejects.toThrow(WarrantyClaimStateError);
+    expect(await unsubmitted.store.recoveryEventsForWorker("w1")).toEqual([]);
+
+    // 写账失败在第二条：状态全部回滚，事件也不留
+    const failed = await submittedRepairCtx();
+    failed.repo.failNextLedgerAppend(1);
+    await expect(failed.claims.confirm("r1", failed.raised.id)).rejects.toThrow(
+      /ledger append failed/,
+    );
+    expect(await failed.store.recoveryEventsForWorker("w1")).toEqual([]);
   });
 });
 

@@ -626,7 +626,7 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
-  it("生产配齐两个 Stripe 密钥（收款可用，#1010）：publish 不再 503，302 跳详情，Job 停在 pendingPayment、已建 PaymentIntent", async () => {
+  it("生产配齐两个 Stripe 密钥（收款可用，#1010）：publish 不再 503，302 跳付款页（#1012），Job 停在 pendingPayment、已建 PaymentIntent", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -636,7 +636,7 @@ describe("/requester/jobs/new action：门禁", () => {
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     // 模拟「生产 + 两个密钥都配了」：mock 的 marketplace 此时不再包
     // withInstantPayment（真实网关由 webhook 推进），Job 停在
-    // pendingPayment 等付款页（后续子票）。
+    // pendingPayment，个人发布直接进付款页（#1012）。
     state.production = true;
     state.collectionAvailable = true;
 
@@ -647,7 +647,11 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(response.status).toBe(302);
     const [job] = await state.repo!.listJobs();
     expect(job.status).toBe("pendingPayment");
-    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    // 个人发布（publishedBy 为空）停在 pendingPayment：跳付款页，不是详情。
+    expect(job.publishedBy).toBeUndefined();
+    expect(response.headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}/pay`,
+    );
     // 收款走 createPaymentIntent（#694），不走 charge；确认由 webhook 做，
     // 这里没记账。
     expect(state.gateway!.paymentIntents).toHaveLength(1);

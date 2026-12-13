@@ -45,6 +45,7 @@ import { repositoryContract } from "../core/repository-contract";
 import { createChat } from "../core/chat";
 import { commandsFor, type PublishJobCommand } from "../auth/commands";
 import { createOrganizations } from "../core/organization";
+import { JOB_OPENED_CHANNEL } from "./job-events";
 import { isUniqueViolationOn, PostgresRepository } from "./postgres-repository";
 import { PostgresChatStore } from "./postgres-chat-store";
 import { PostgresTranslationCache } from "./postgres-translation-cache";
@@ -83,6 +84,7 @@ import { loader as categoriesLoader } from "../routes/operator.categories";
 import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
 import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
+import { allMaliciousStrings } from "../test/malicious-inputs";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
 const OTP_NOW = new Date("2026-01-05T08:00:00.000Z");
@@ -414,6 +416,102 @@ describePg("getJobTitles SQL 次数（PG 专属）", () => {
     } finally {
       query.mockRestore();
     }
+  });
+});
+
+// listOrganizationsForUser 的 SQL 形状（#1162）：契约只看结果，这里 spy
+// 连接池证明「userId 形状不对在查库前就返回空数组、合法调用只发一条
+// SQL」——「我的工单」loader 按它保证不是 N+1，含 NUL 的串也不会冒成
+// PG 的 invalid byte sequence 500。
+describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it.each(allMaliciousStrings)(
+    "形状不对的 userId（$label）返回 []，pool.query 一次都没调",
+    async ({ value }) => {
+      const query = vi.spyOn(pool, "query");
+      try {
+        await expect(
+          repo.listOrganizationsForUser(value),
+        ).resolves.toEqual([]);
+        expect(query).not.toHaveBeenCalled();
+      } finally {
+        query.mockRestore();
+      }
+    },
+  );
+
+  it("用户在两个 Organization 时一次调用只发一条 SQL，按加入顺序", async () => {
+    const admin = await repo.createUser({
+      phone: "+64211234588",
+      role: "requester",
+    });
+    const member = await repo.createUser({
+      phone: "+64211234589",
+      role: "requester",
+    });
+    for (const name of ["形状查询甲", "形状查询乙"]) {
+      const org = await repo.createOrganization({
+        name,
+        nzbn: "9429035681281",
+        createdAt: new Date("2026-01-08T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: member.id,
+        role: "member",
+      });
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      const orgs = await repo.listOrganizationsForUser(member.id);
+      expect(orgs.map((o) => o.name)).toEqual(["形状查询甲", "形状查询乙"]);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  // 守卫是 isPlausibleUserId 不是 isValidOrgId：种子账号 id 形如
+  // requester-1，不是 UUID，换成只认 UUID 的守卫会让这类用户永远查出 []。
+  it("非 UUID 形状的 userId（requester-1 一类）照样查出所在 Organization", async () => {
+    const user = await repo.createUser({
+      id: "requester-org-1162",
+      phone: "+64211234590",
+      role: "requester",
+    });
+    const org = await repo.createOrganization({
+      name: "非UUID用户组织",
+      nzbn: "9429035681281",
+      createdAt: new Date("2026-01-08T08:00:00.000Z"),
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: user.id,
+      role: "admin",
+    });
+    const orgs = await repo.listOrganizationsForUser(user.id);
+    expect(orgs.map((o) => o.id)).toEqual([org.id]);
   });
 });
 
@@ -2250,6 +2348,402 @@ describePg("settleJobPayment 事务回滚（#517）", () => {
     expect((await repo.getJob(job.id))?.status).toBe("open");
     expect((await repo.getJobPayment(job.id))?.status).toBe("succeeded");
     expect(await repo.listLedgerEntries()).toHaveLength(2);
+  });
+});
+
+// Job 进入可抢状态（open）时的 NOTIFY（#1107 拆 1/3）：另开一条
+// LISTEN 连接收集 job_opened，断言提交之后才投递、payload 是 jobId。
+// 负面用例都在同一窗口里补一个正面事件（收到另一张 Job 的通知），
+// 证明监听在场——「没收到」不是 LISTEN 没挂上导致的空过。
+describePg("Job 进入 open 时 NOTIFY（#1107）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function secureEntries(jobId: string): NewLedgerEntry[] {
+    const at = new Date("2026-01-03T08:00:00.000Z");
+    return [
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: `SECURED:${jobId}`,
+        amount: 10_000,
+        jobId,
+        memo: "Secure Job price",
+      },
+      {
+        at,
+        from: "REQUESTER:requester-1",
+        to: "FEE",
+        amount: 530,
+        jobId,
+        memo: "Service Fee",
+      },
+    ];
+  }
+
+  /** 另开一条连接 LISTEN job_opened，返回收集到的 jobId 列表。必须挂
+   * on("error")：不挂的话连接错误变成未处理事件，会让进程退出。 */
+  async function startListening(): Promise<{
+    jobIds: string[];
+    stop: () => Promise<void>;
+  }> {
+    const client = new Client({ connectionString: pgTestUrl() });
+    const jobIds: string[] = [];
+    client.on("error", () => {});
+    await client.connect();
+    await client.query(`LISTEN ${JOB_OPENED_CHANNEL}`);
+    client.on("notification", (message) => {
+      if (message.channel === JOB_OPENED_CHANNEL) {
+        jobIds.push(message.payload ?? "");
+      }
+    });
+    return { jobIds, stop: () => client.end() };
+  }
+
+  it("settleJobPayment(succeeded) 提交后发 NOTIFY，payload 是 jobId", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJobAwaitingPayment(openJob("付款成功通知"), {
+        price: 10_000,
+        fee: 530,
+      });
+      expect(
+        await repo.settleJobPayment(job.id, "succeeded", secureEntries(job.id)),
+      ).toBe(true);
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("settleJobPayment(failed) 落成 paymentFailed，不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const failedJob = await repo.saveJobAwaitingPayment(
+        openJob("付款失败不通知"),
+        { price: 10_000, fee: 530 },
+      );
+      expect(await repo.settleJobPayment(failedJob.id, "failed", [])).toBe(
+        true,
+      );
+      expect((await repo.getJob(failedJob.id))?.status).toBe("paymentFailed");
+
+      // 同一窗口的正面事件照常到达：监听在场，failed 确实没发
+      const okJob = await repo.saveJobAwaitingPayment(openJob("付款成功对照"), {
+        price: 10_000,
+        fee: 530,
+      });
+      await repo.settleJobPayment(
+        okJob.id,
+        "succeeded",
+        secureEntries(okJob.id),
+      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([okJob.id]));
+      expect(listener.jobIds).not.toContain(failedJob.id);
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("#517 记账失败整个事务回滚：收不到 NOTIFY，提交成功的重试只发一条", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJobAwaitingPayment(openJob("回滚不通知"), {
+        price: 10_000,
+        fee: 530,
+      });
+      // amount 超出 bigint：INSERT 在事务内真实失败，UPDATE 一起回滚
+      await expect(
+        repo.settleJobPayment(job.id, "succeeded", [
+          { ...secureEntries(job.id)[0], amount: 10_000_000_000_000_000_000 },
+        ]),
+      ).rejects.toThrow(/ledger_entries/);
+      expect((await repo.getJob(job.id))?.status).toBe("pendingPayment");
+
+      // 重试成功：只有这一次（提交之后）的通知
+      expect(
+        await repo.settleJobPayment(job.id, "succeeded", secureEntries(job.id)),
+      ).toBe(true);
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("webhook 乱序恢复 recoverFailedJobPayment 成功后发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJobAwaitingPayment(openJob("乱序恢复通知"), {
+        price: 10_000,
+        fee: 530,
+      });
+      await repo.setJobPaymentIntent(job.id, "pi_notify_recover");
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      expect(
+        await repo.recoverFailedJobPayment(
+          job.id,
+          "pi_notify_recover",
+          secureEntries(job.id),
+        ),
+      ).toBe(true);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("开工前放弃、Job 回到 open 时发 NOTIFY（推送规则不再推的单也要这条）", async () => {
+    const listener = await startListening();
+    try {
+      const job = await repo.saveJob(openJob("放弃回到 open 通知"));
+      const claimed = await repo.claimJob(job.id, "worker-1", GRAB_AT);
+      assert(claimed !== undefined);
+      const moved = await repo.transitionAssignmentAndJobWithEntries(
+        { ...claimed, status: "withdrawn", abandonedAt: GRAB_AT },
+        {
+          status: "grabbed",
+          rejections: 0,
+          variations: 0,
+          variationPending: false,
+          disputed: false,
+        },
+        "open",
+        [],
+      );
+      expect(moved?.status).toBe("withdrawn");
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([job.id]));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("放弃后 Job 转 expired / cancelled 时不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      const precondition = {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      } as const;
+      // 开工后放弃：Job → expired
+      const expiredJob = await repo.saveJob(openJob("放弃转过期不通知"));
+      const expiredClaim = await repo.claimJob(
+        expiredJob.id,
+        "worker-1",
+        GRAB_AT,
+      );
+      assert(expiredClaim !== undefined);
+      const expired = await repo.transitionAssignmentAndJobWithEntries(
+        { ...expiredClaim, status: "withdrawn", abandonedAt: GRAB_AT },
+        precondition,
+        "expired",
+        [],
+      );
+      expect(expired?.status).toBe("withdrawn");
+      expect((await repo.getJob(expiredJob.id))?.status).toBe("expired");
+
+      // 取消已 Grab 的 Job：Job → cancelled
+      const cancelledJob = await repo.saveJob(openJob("取消不通知"));
+      const cancelledClaim = await repo.claimJob(
+        cancelledJob.id,
+        "worker-2",
+        GRAB_AT,
+      );
+      assert(cancelledClaim !== undefined);
+      const cancelled = await repo.transitionAssignmentAndJobWithEntries(
+        { ...cancelledClaim, status: "withdrawn" },
+        precondition,
+        "cancelled",
+        [],
+      );
+      expect(cancelled?.status).toBe("withdrawn");
+      expect((await repo.getJob(cancelledJob.id))?.status).toBe("cancelled");
+
+      // 正面事件锚在同一窗口：回到 open 的转移照常通知
+      const openJobRow = await repo.saveJob(openJob("放弃回到 open 对照"));
+      const openClaim = await repo.claimJob(openJobRow.id, "worker-3", GRAB_AT);
+      assert(openClaim !== undefined);
+      await repo.transitionAssignmentAndJobWithEntries(
+        { ...openClaim, status: "withdrawn", abandonedAt: GRAB_AT },
+        precondition,
+        "open",
+        [],
+      );
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([openJobRow.id]));
+      expect(listener.jobIds).not.toContain(expiredJob.id);
+      expect(listener.jobIds).not.toContain(cancelledJob.id);
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("没落成 open（重复结算 false / 恢复 false / Assignment 条件不符）都不发 NOTIFY", async () => {
+    const listener = await startListening();
+    try {
+      // webhook 重投：第二次 settle 更新 0 行返回 false，只有第一次的通知
+      const settled = await repo.saveJobAwaitingPayment(openJob("重投不重发"), {
+        price: 10_000,
+        fee: 530,
+      });
+      await repo.setJobPaymentIntent(settled.id, "pi_notify_dup");
+      expect(
+        await repo.settleJobPayment(
+          settled.id,
+          "succeeded",
+          secureEntries(settled.id),
+        ),
+      ).toBe(true);
+      await vi.waitFor(() => expect(listener.jobIds).toEqual([settled.id]));
+      expect(
+        await repo.settleJobPayment(
+          settled.id,
+          "succeeded",
+          secureEntries(settled.id),
+        ),
+      ).toBe(false);
+
+      // Job 已是 open（不是 paymentFailed）：恢复返回 false
+      expect(
+        await repo.recoverFailedJobPayment(
+          settled.id,
+          "pi_notify_dup",
+          secureEntries(settled.id),
+        ),
+      ).toBe(false);
+
+      // Assignment 前置条件不符（rejections 对不上）：整体回滚返回 undefined
+      const grabbedJob = await repo.saveJob(openJob("条件不符不通知"));
+      const claim = await repo.claimJob(grabbedJob.id, "worker-1", GRAB_AT);
+      assert(claim !== undefined);
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          { ...claim, status: "withdrawn", abandonedAt: GRAB_AT },
+          {
+            status: "grabbed",
+            rejections: 1,
+            variations: 0,
+            variationPending: false,
+            disputed: false,
+          },
+          "open",
+          [],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(grabbedJob.id))?.status).toBe("grabbed");
+
+      // Job 已不是 grabbed（先转 expired，不发）：再转 open 时 Job 条件
+      // 不符，事务内 return undefined（不走 Assignment 的哨兵错误）
+      const precondition = {
+        status: "grabbed",
+        rejections: 0,
+        variations: 0,
+        variationPending: false,
+        disputed: false,
+      } as const;
+      const expiredJob = await repo.saveJob(openJob("已过期再转不通知"));
+      const expiredClaim = await repo.claimJob(
+        expiredJob.id,
+        "worker-2",
+        GRAB_AT,
+      );
+      assert(expiredClaim !== undefined);
+      const withdrawn = {
+        ...expiredClaim,
+        status: "withdrawn",
+        abandonedAt: GRAB_AT,
+      } as const;
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          precondition,
+          "expired",
+          [],
+        ),
+      ).toBeDefined();
+      expect(
+        await repo.transitionAssignmentAndJobWithEntries(
+          withdrawn,
+          precondition,
+          "open",
+          [],
+        ),
+      ).toBeUndefined();
+      expect((await repo.getJob(expiredJob.id))?.status).toBe("expired");
+
+      // 正面锚点：它到了，说明前面三步若发过也早该到了
+      const anchor = await repo.saveJobAwaitingPayment(openJob("锚点"), {
+        price: 10_000,
+        fee: 530,
+      });
+      await repo.settleJobPayment(
+        anchor.id,
+        "succeeded",
+        secureEntries(anchor.id),
+      );
+      await vi.waitFor(() =>
+        expect(listener.jobIds).toEqual([settled.id, anchor.id]),
+      );
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("pg_notify 失败只记日志：settle 仍返回 true、Job 照常 open", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    // drizzle 的事务走从池里借出的 client，不经过 pool.query：这个
+    // spy 只拦得住 notifyJobOpened 的 pg_notify。
+    const original = pool.query.bind(pool);
+    const querySpy = vi.spyOn(pool, "query");
+    querySpy.mockImplementation(async (text: unknown, values?: unknown[]) => {
+      if (typeof text === "string" && text.includes("pg_notify")) {
+        const failure = new Error("pg_notify 不可用");
+        failure.name = "PgNotifyDown";
+        throw failure;
+      }
+      return original(text as string, values as unknown[]);
+    });
+    try {
+      const job = await repo.saveJobAwaitingPayment(openJob("通知失败照常"), {
+        price: 10_000,
+        fee: 530,
+      });
+      expect(
+        await repo.settleJobPayment(job.id, "succeeded", secureEntries(job.id)),
+      ).toBe(true);
+      expect((await repo.getJob(job.id))?.status).toBe("open");
+
+      // 日志只写 jobId 和错误名（完整文案 + 恰一次），pg_notify 恰好
+      // 被拦一次（业务事务的 SQL 没有被这个 spy 拦下）
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledWith(
+        `notify job_opened failed (jobId=${job.id}): PgNotifyDown`,
+      );
+      const notified = querySpy.mock.calls.filter(
+        (call) => typeof call[0] === "string" && call[0].includes("pg_notify"),
+      );
+      expect(notified).toHaveLength(1);
+    } finally {
+      querySpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });
 

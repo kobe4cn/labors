@@ -44,6 +44,9 @@ export const workerRouteState = {
   clock: undefined as FakeClock | undefined,
   // 网关提到共享 state：需要断言「跨站 POST 不扣款」时读 charges。
   gateway: undefined as FakePaymentGateway | undefined,
+  // Stripe 公钥开关（#1012）：付款页 loader 的 readStripePublishableKey
+  // 从这取。默认 undefined（没配），要下发 client secret 的用例自己设。
+  stripePublishableKey: undefined as string | undefined,
   // 支付网关可用性（#394）：requester 详情页的加价入口按它显隐
   //（真实实现是 !isProduction()），测试里由用例驱动；默认可用。
   paymentAvailable: true,
@@ -87,6 +90,7 @@ export function resetWorkerRouteState(): void {
   // 时钟取明天开始的窗口附近：publishJob / grab 的校验都要求时间窗不早于现在。
   workerRouteState.clock = new FakeClock(new Date("2027-01-10T08:00:00Z"));
   workerRouteState.gateway = new FakePaymentGateway();
+  workerRouteState.stripePublishableKey = undefined;
   workerRouteState.paymentAvailable = true;
   workerRouteState.disputes = undefined;
   workerRouteState.organizations = undefined;
@@ -158,6 +162,11 @@ export async function workerRouteMarketplaceModule() {
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
     isPaymentGatewayAvailable: () => workerRouteState.paymentAvailable,
+    // #1012 付款页 loader 的两个入口：公钥由用例设（默认没配，loader
+    // 不该再调网关）；网关共享同一份 Fake（charges / paymentIntents 可断言）。
+    readStripePublishableKey: () => workerRouteState.stripePublishableKey,
+    getServerPaymentGateway: () =>
+      (workerRouteState.gateway ??= new FakePaymentGateway()),
     // 通知页（#654）从这里拿通知渠道：与 marketplace 共享同一个实例，
     // 造数据（publish）和页面读取（listFor / unreadCount / markRead）同源。
     getServerNotifier: () =>

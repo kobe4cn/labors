@@ -27,7 +27,7 @@ async function seedAwaitingPaymentJob() {
     throw new Error("PRESET_CATEGORIES 里没有 general-repair");
   }
   const start = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  return repo.saveJobAwaitingPayment(
+  const job = await repo.saveJobAwaitingPayment(
     {
       requesterId: "requester-1",
       title: "E2E pay page job",
@@ -43,9 +43,14 @@ async function seedAwaitingPaymentJob() {
     },
     { price: 12_000, fee: 630 },
   );
+  // #1012 起 loader 要求付款记录已有 intent id 才往下走，否则 302 回详情；
+  // 门槛不配 Stripe 公钥（网关不被调用），id 用占位即可；intent id 全局
+  // 唯一（PaymentIntentConflictError），每张 Job 各用一个。
+  await repo.setJobPaymentIntent(job.id, `pi_e2e_pay_${job.id}`);
+  return job;
 }
 
-test("本人打开：Job 价格、Service Fee、合计三行分开", async ({ page }) => {
+test("本人打开：Job 价格、Service Fee、合计三行分开，没配 Stripe 显示暂时无法付款（#1012）", async ({ page }) => {
   const job = await seedAwaitingPaymentJob();
   await login(page, REQUESTER_PHONE, `/requester/jobs/${job.id}/pay`);
 
@@ -62,6 +67,14 @@ test("本人打开：Job 价格、Service Fee、合计三行分开", async ({ pa
   await expect(page.getByText("Total due").locator("..")).toContainText(
     "NZ$126.30",
   );
+  // 门槛不配 Stripe 公钥：显示「暂时无法付款」提示，不渲染付款控件
+  // （Payment Element 只在公钥与 client secret 齐了才出现，#1012）。
+  await expect(
+    page.getByText("Online payment is temporarily unavailable"),
+  ).toBeVisible();
+  // 否定断言前先确认按钮定位在页面上唯一缺失：表单没渲染，Pay now
+  // 按钮一个都不该有。
+  await expect(page.getByRole("button", { name: "Pay now" })).toHaveCount(0);
 });
 
 test("Worker 打开同一地址：404", async ({ page }) => {

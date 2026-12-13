@@ -69,6 +69,7 @@ import type {
   RequesterMark,
   RequesterMarkKind,
 } from "../core/ports/open-phase";
+import { JOB_OPENED_CHANNEL } from "./job-events";
 import * as schema from "./schema";
 
 /**
@@ -1095,7 +1096,7 @@ export class PostgresRepository implements Repository {
     // 回滚，Job 仍是 pendingPayment，可从原状态重做。条件只认
     // pendingPayment 且只改 status（不用 jobColumns 整行覆盖），重复
     // 结算（webhook 重投）更新 0 行、返回 false，没有副作用。
-    return this.db.transaction(async (tx) => {
+    const settled = await this.db.transaction(async (tx) => {
       const rows = await tx
         .update(schema.jobs)
         .set({ status: outcome === "succeeded" ? "open" : "paymentFailed" })
@@ -1119,6 +1120,12 @@ export class PostgresRepository implements Repository {
       }
       return true;
     });
+    // NOTIFY 在事务提交之后才发（#1107）：failed 落成 paymentFailed
+    // 不是 open 不发；事务回滚（抛错）时也收不到。
+    if (settled && outcome === "succeeded") {
+      await this.notifyJobOpened(jobId);
+    }
+    return settled;
   }
 
   async recoverFailedJobPayment(
@@ -1135,7 +1142,7 @@ export class PostgresRepository implements Repository {
     // settleJobPayment(succeeded) 并发（webhook 乱序）时，READ
     // COMMITTED 下后拿到锁的一方条件重估后更新 0 行、返回 false，
     // 由调用方（confirmJobPayment）补调本方法恢复。
-    return this.db.transaction(async (tx) => {
+    const recovered = await this.db.transaction(async (tx) => {
       const rows = await tx
         .update(schema.jobs)
         .set({ status: "open" })
@@ -1164,6 +1171,11 @@ export class PostgresRepository implements Repository {
       }
       return true;
     });
+    // NOTIFY 在事务提交之后才发（#1107）；恢复失败（0 行或回滚）不发。
+    if (recovered) {
+      await this.notifyJobOpened(jobId);
+    }
+    return recovered;
   }
 
   async getAssignment(id: string): Promise<Assignment | undefined> {
@@ -1219,8 +1231,9 @@ export class PostgresRepository implements Repository {
     // Assignment 条件不符时 Job 已被改，事务回调里直接 return
     // undefined 不会回滚它——必须抛哨兵错误让事务回滚，在外面转回
     // undefined。
+    let moved: Assignment | undefined;
     try {
-      return await this.db.transaction(async (tx) => {
+      moved = await this.db.transaction(async (tx) => {
         const jobs = await tx
           .update(schema.jobs)
           .set({ status: jobTo })
@@ -1252,6 +1265,33 @@ export class PostgresRepository implements Repository {
         return undefined;
       }
       throw error;
+    }
+    // NOTIFY 在事务提交之后才发（#1107）：只发 Job 真的离开 grabbed
+    // 的转移，#1153 之后 jobTo 还可能是 expired / cancelled，这两种
+    // 不发；条件不符回滚（moved 为 undefined）更不发。
+    if (moved !== undefined && jobTo === "open") {
+      await this.notifyJobOpened(next.jobId);
+    }
+    return moved;
+  }
+
+  /**
+   * Job 进入可抢状态（open）后的 NOTIFY（#1107 拆 1/3）。channel 与
+   * payload（jobId）见 ./job-events。只在事务提交之后由调用方触发：
+   * 选提交后用独立的 pool 连接发、不放进业务事务（#1107 的 decided
+   * 评论）——pg_notify 一出错会中止整个付款事务，还得再包 savepoint。
+   * 通知只是 #1108 SSE 的变化信号，发不出去不能影响发布或付款确认的
+   * 结果，失败只记 jobId 和错误名，不带其他内容。
+   */
+  private async notifyJobOpened(jobId: string): Promise<void> {
+    try {
+      await this.pool.query("select pg_notify($1, $2)", [
+        JOB_OPENED_CHANNEL,
+        jobId,
+      ]);
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "unknown";
+      console.error(`notify job_opened failed (jobId=${jobId}): ${name}`);
     }
   }
 
@@ -1885,6 +1925,26 @@ export class PostgresRepository implements Repository {
       .where(eq(schema.organizationMembers.orgId, orgId))
       .orderBy(schema.organizationMembers.seq);
     return rows.map(organizationMemberFromRow);
+  }
+
+  async listOrganizationsForUser(userId: string): Promise<Organization[]> {
+    // userId 形状先挡（同 getUser：含 NUL / 斜杠的串会让 PG 抛原始错误），
+    // 不对就按「不属于任何 Organization」返回空数组；不用更严的
+    // isValidOrgId——用户 id 不一定是 UUID（种子账号是 requester-1 一类）。
+    if (!isPlausibleUserId(userId)) return [];
+    // 一条 SQL 连名称一起带回（#1162），调用方不用再逐个 getOrganization；
+    // 按成员行的 seq 排序，对齐 fake 的「按加入顺序返回」。成员关系每次
+    // 实时查（ADR 0007），调用方不得缓存结果。
+    const rows = await this.db
+      .select({ organization: schema.organizations })
+      .from(schema.organizationMembers)
+      .innerJoin(
+        schema.organizations,
+        eq(schema.organizations.id, schema.organizationMembers.orgId),
+      )
+      .where(eq(schema.organizationMembers.userId, userId))
+      .orderBy(schema.organizationMembers.seq);
+    return rows.map((row) => organizationFromRow(row.organization));
   }
 
   async setOrganizationMemberPaymentLimit(
