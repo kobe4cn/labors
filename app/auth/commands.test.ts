@@ -41,7 +41,11 @@ import {
 } from "../core/warranty-claim";
 import { requesterJobRows } from "../requester/job-rows";
 import { saveWorkerProfileFixture } from "../test/worker-routes";
-import { emptyAndLong, nonStrings } from "../test/malicious-inputs";
+import {
+  controlChars,
+  emptyAndLong,
+  nonStrings,
+} from "../test/malicious-inputs";
 import { commandsFor, type Commands, type PublishJobCommand } from "./commands";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
@@ -535,6 +539,25 @@ const FORBIDDEN_CELLS: Array<{
     command: "listOpenJobsWithRequesterRating",
     roles: ["requester", "operator"],
     call: (c) => c.listOpenJobsWithRequesterRating(),
+  },
+  {
+    // worker-1 不存在：去掉角色检查后命令返回 404（不是 403），
+    // 这条才会变红（守得住 denyIfNot 在最前，与 getJobAddress 同款）。
+    command: "markWorker",
+    roles: ["worker", "operator"],
+    call: (c) => c.markWorker("worker-1", "favorite"),
+  },
+  {
+    // 同上：worker-1 不存在时去掉角色检查是 404，403 只能来自角色检查。
+    command: "unmarkWorker",
+    roles: ["worker", "operator"],
+    call: (c) => c.unmarkWorker("worker-1"),
+  },
+  {
+    // 空列表照常 resolve（不抛错）：403 只能来自角色检查。
+    command: "listWorkerMarks",
+    roles: ["worker", "operator"],
+    call: (c) => c.listWorkerMarks(),
   },
 ];
 
@@ -2988,6 +3011,246 @@ describe("命令门面的角色收口", () => {
       });
     },
   );
+});
+
+describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
+  /** 建一个 Worker 账号（setup 的 InMemoryRepository 里没有用户，
+   * 不先 createUser 的话 markWorker 一律 404）。 */
+  async function createWorker(
+    repo: InMemoryRepository,
+    id: string,
+    phone: string,
+  ) {
+    await repo.createUser({ id, phone, role: "worker" });
+  }
+
+  it("markWorker / unmarkWorker / listWorkerMarks：标记、按 workerId 升序返回、后写覆盖、取消；owner 固定是会话用户（#874）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await createWorker(repo, "worker-2", "+64210000099");
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    await expect(requester.listWorkerMarks()).resolves.toEqual([]);
+    await requester.markWorker("worker-2", "block");
+    await requester.markWorker("worker-1", "favorite");
+    await expect(requester.listWorkerMarks()).resolves.toEqual([
+      {
+        ownerId: "requester-1",
+        workerId: "worker-1",
+        kind: "favorite",
+        createdAt: expect.any(Date),
+      },
+      {
+        ownerId: "requester-1",
+        workerId: "worker-2",
+        kind: "block",
+        createdAt: expect.any(Date),
+      },
+    ]);
+
+    // 同一 (owner, worker) 后写覆盖：kind 改变也是覆盖，不新增一条。
+    await requester.markWorker("worker-2", "favorite");
+    await expect(requester.listWorkerMarks()).resolves.toMatchObject([
+      { workerId: "worker-1", kind: "favorite" },
+      { workerId: "worker-2", kind: "favorite" },
+    ]);
+
+    await requester.unmarkWorker("worker-1");
+    await expect(requester.listWorkerMarks()).resolves.toMatchObject([
+      { workerId: "worker-2" },
+    ]);
+
+    // owner 固定是会话用户（不接受 onBehalfOf）：别的 Requester 看不到。
+    const other = commandsAs(marketplace, "requester", "requester-2");
+    await expect(other.listWorkerMarks()).resolves.toEqual([]);
+  });
+
+  it.each([
+    ...controlChars,
+    ...emptyAndLong,
+    ...nonStrings,
+  ])("markWorker / unmarkWorker：workerId 形状不对（$label）→ 404 且不写库（#874）", async ({ value }) => {
+    const { repo, marketplace } = setup();
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    await expectStatus("markWorker 形状不对的 id", 404, () =>
+      requester.markWorker(value as string, "favorite"),
+    );
+    await expectStatus("unmarkWorker 形状不对的 id", 404, () =>
+      requester.unmarkWorker(value as string),
+    );
+    await expect(repo.listRequesterMarks("requester-1")).resolves.toEqual([]);
+  });
+
+  it("markWorker / unmarkWorker：workerId 不存在、是 Requester、是 Operator → 404 且不写库（#874）", async () => {
+    const { repo, marketplace } = setup();
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000088",
+      role: "requester",
+    });
+    await repo.createUser({
+      id: "operator-9",
+      phone: "+64210000089",
+      role: "operator",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    await expectStatus("不存在的 id", 404, () =>
+      requester.markWorker("worker-x", "favorite"),
+    );
+    await expectStatus("Requester 的 id", 404, () =>
+      requester.markWorker("requester-2", "block"),
+    );
+    await expectStatus("Operator 的 id", 404, () =>
+      requester.markWorker("operator-9", "favorite"),
+    );
+    await expectStatus("unmarkWorker 对 Requester 的 id", 404, () =>
+      requester.unmarkWorker("requester-2"),
+    );
+    await expect(repo.listRequesterMarks("requester-1")).resolves.toEqual([]);
+  });
+
+  it("Requester 标 Block 后：该 Requester 的 Job 从可抢列表消失、getJob / getJobRequesterRating undefined、grab 404 且 Job 仍 open；改 Favorite 或取消标记后恢复可见（#874）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+
+    // 前置：没标记时对这名 Worker 可见（#387 的口径都满足）。
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
+    await expect(
+      worker.listOpenJobsWithRequesterRating(),
+    ).resolves.toHaveLength(1);
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({ id: job.id });
+    await expect(worker.getJobRequesterRating(job.id)).resolves.toEqual({
+      average: null,
+      count: 0,
+    });
+
+    await requester.markWorker("worker-1", "block");
+
+    // 不可见与不存在同口径（ADR 0009）：列表过滤、getJob / 评分 undefined、
+    // grab 404 且状态不变（在 marketplace.grab 之前拒绝）。
+    await expect(worker.listOpenJobs()).resolves.toEqual([]);
+    await expect(worker.listOpenJobsWithRequesterRating()).resolves.toEqual([]);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expect(worker.getJobRequesterRating(job.id)).resolves.toBeUndefined();
+    await expectStatus("被 Block 的 Worker grab", 404, () =>
+      worker.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+
+    // 改成 Favorite：Job 恢复可见（favorite 不挡）。
+    await requester.markWorker("worker-1", "favorite");
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
+
+    // 再标 Block 后取消标记：同样恢复可见，并且这次能 Grab 成功。
+    await requester.markWorker("worker-1", "block");
+    await requester.unmarkWorker("worker-1");
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it("Worker 在被 Block 之前已经接下的那一单，自己仍然看得到（#874，#738 的决定）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+
+    await requester.markWorker("worker-1", "block");
+
+    // 本单 Worker 例外：已接下的单不受 Block 影响（照 #387 的 Service
+    // Area 例外同款写法断言 getJob 仍可见，地址完整下发）。
+    await expect(worker.getJob(job.id)).resolves.toMatchObject({
+      id: job.id,
+      status: "grabbed",
+      addressStreet: "2/15 Queen St",
+      addressPostcode: "1062",
+    });
+  });
+
+  it("Block 过滤按 job.requesterId 查标记（与 owner 同口径）：直接写仓储的 Organization 标记挡住 orgId 名下的 Job（#874，ADR 0007）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    // requesterId 直接给 orgId（照 #186 的用例）：Member 以 Organization
+    // 名义发布的 Job，requesterId 也是这个 orgId。
+    const job = await marketplace.publishJob({
+      requesterId: "org-1",
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    await expect(worker.listOpenJobs()).resolves.toMatchObject([{ id: job.id }]);
+
+    // Organization 名义的标记（谁能管理见 #740）直接写仓储：写进来就
+    // 自动对所有 Member 发布的 Job 生效——过滤按 job.requesterId 查，
+    // 不按发布人。
+    await repo.setRequesterMark("org-1", "worker-1", "block");
+
+    await expect(worker.listOpenJobs()).resolves.toEqual([]);
+    await expect(
+      worker.listOpenJobsWithRequesterRating(),
+    ).resolves.toEqual([]);
+    await expect(worker.getJob(job.id)).resolves.toBeUndefined();
+    await expectStatus("被组织 Block 的 Worker grab", 404, () =>
+      worker.grab(job.id),
+    );
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+  });
+
+  it("同一次可抢列表请求里，每个 requesterId 的 Block 标记只查一次（#874）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    await openJob(marketplace, true);
+    await marketplace.publishJob({
+      requesterId: "requester-1",
+      ...publishInput(),
+      address: ADDRESS,
+      timeWindow: {
+        start: new Date("2026-12-10T08:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+    await requester.markWorker("worker-1", "block");
+
+    const spy = vi.spyOn(repo, "getRequesterMark");
+    await expect(
+      worker.listOpenJobsWithRequesterRating(),
+    ).resolves.toEqual([]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith("requester-1", "worker-1");
+  });
+
+  it.each([
+    ["别的词", "ban"],
+    ["空串", ""],
+    ["大写", "Favorite"],
+    ["带空格", " block"],
+    ["数字", 42],
+    ["null", null],
+    ["对象", {}],
+  ])("markWorker：kind 不合法（%s）→ 400 且不写库（#874）", async (_label, kind) => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    const requester = commandsFor(USERS.requester, marketplace);
+
+    await expectStatus("kind 不合法", 400, () =>
+      requester.markWorker("worker-1", kind),
+    );
+    await expect(repo.listRequesterMarks("requester-1")).resolves.toEqual([]);
+  });
 });
 
 describe("Warranty Claim 命令（#356）", () => {
