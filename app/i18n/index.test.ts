@@ -60,7 +60,7 @@ describe("i18n 字典", () => {
       "The price has changed. Please review the new price before grabbing.",
     );
     expect(t("zh-CN", "worker.jobDetail.grabRejected.priceChanged")).toBe(
-      "价格已变更，请确认新价格后再抢",
+      "价格已变更，请确认新价格后再抢。",
     );
   });
 

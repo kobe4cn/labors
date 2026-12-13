@@ -719,6 +719,28 @@ describe("命令门面的角色收口", () => {
     expect(submitted.status).toBe("evidenceSubmitted");
   });
 
+  it("grab 带 expectedPrice 透传给 Core：改价后用旧价格 Grab 抛 priceChanged，Job 仍 open（#961）", async () => {
+    const { repo, marketplace } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    await marketplace.changeJobPrice("requester-1", job.id, 12_000);
+
+    const rejection = await worker
+      .grab(job.id, { expectedPrice: 10_000 })
+      .then(
+        () => {
+          throw new Error("expected the stale-price grab to be rejected");
+        },
+        (error: unknown) => error,
+      );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("priceChanged");
+    }
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+  });
+
   it("raiseDispute：Worker 在首次打回后自己能发起 Dispute", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");

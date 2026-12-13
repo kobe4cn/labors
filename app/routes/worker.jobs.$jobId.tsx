@@ -54,6 +54,7 @@ const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   credentialMissing: "worker.jobDetail.grabRejected.credentialMissing",
   suspended: "worker.jobDetail.grabRejected.suspended",
   reliabilityLow: "worker.jobDetail.grabRejected.reliabilityLow",
+  priceChanged: "worker.jobDetail.grabRejected.priceChanged",
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {
