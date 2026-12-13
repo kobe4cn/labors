@@ -143,7 +143,12 @@ export async function loader({ request }: Route.LoaderArgs) {
   );
   let prefill: RequesterJobPrefill | undefined = undefined;
   if (from !== undefined) {
-    const source = await getServerRepository().getJob(from);
+    // 走门面读（conventions 的 DIRECT_JOB_READ 检查）：Requester 本人
+    // 视角 jobViewFor 原样返回完整 Job（含地址四字段），别人的单裁剪后
+    // requesterId 仍是 public、归属比对照常生效。
+    const source = await commandsFor(user, getServerMarketplace()).getJob(
+      from,
+    );
     if (source !== undefined && source.requesterId === user.id) {
       prefill = {
         title: source.title,
