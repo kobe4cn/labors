@@ -187,17 +187,38 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     },
   );
 
-  it("processing：保持 pendingPayment、不记账、不打告警，下一轮再查", async () => {
+  it.each(["processing", "requires_action", "requires_confirmation"] as const)(
+    "%s：保持 pendingPayment、不记账、不打告警，下一轮再查",
+    async (status) => {
+      const { clock, repo, payments, marketplace } = await setup();
+      const job = await marketplace.publishJob(publishInput("r1", EARLY_START));
+      intentFor(payments, job.id).status = status;
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      clock.set(EARLY_START);
+      await marketplace.advanceToNow();
+
+      expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+      expect(await repo.listLedgerEntries()).toEqual([]);
+      expect(opsAlertLines(alert)).toEqual([]);
+    },
+  );
+
+  it("paymentFailed 的单不在扫描范围内：网关上意图已 succeeded 也不碰（恢复走 webhook，#519 决定 A）", async () => {
     const { clock, repo, payments, marketplace } = await setup();
     const job = await marketplace.publishJob(publishInput("r1", EARLY_START));
-    intentFor(payments, job.id).status = "processing";
+    const intent = intentFor(payments, job.id);
+    await marketplace.failJobPayment(job.id, intent.id);
+    await payments.succeed(intent.id);
+    const lookups = vi.spyOn(payments, "getPaymentIntent");
     const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
     clock.set(EARLY_START);
     await marketplace.advanceToNow();
 
-    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
     expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(lookups).not.toHaveBeenCalled();
     expect(opsAlertLines(alert)).toEqual([]);
   });
 
@@ -370,6 +391,28 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
     expect(await repo.listLedgerEntries()).toEqual([]);
     expect(opsAlertLines(alert)).toEqual([
       `[ops-alert] payment-reconcile-no-intent jobId=${job.id}`,
+    ]);
+  });
+
+  it("按 Job 找回的意图金额对不上付款记录（Job 价格 + Service Fee）：不补记、不推进，记一行 payment-reconcile-amount-mismatch", async () => {
+    const { clock, repo, payments, marketplace } = await setup();
+    const job = await noIntentJob("record-without-intent", LATE_START)(repo);
+    // 付款记录是 10_000 + 530，网关上这笔只扣了 10_000
+    const intent = await payments.createPaymentIntent({
+      jobId: job.id,
+      amount: 10_000,
+    });
+    await payments.succeed(intent.id);
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    clock.set(PUBLISH_PLUS_24H);
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+    expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBeUndefined();
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(opsAlertLines(alert)).toEqual([
+      `[ops-alert] payment-reconcile-amount-mismatch jobId=${job.id}`,
     ]);
   });
 
