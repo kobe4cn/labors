@@ -8,8 +8,8 @@ export default {
   "requester.jobs.description": "Everything you have posted, newest first.",
   "requester.jobs.column.title": "Title",
   "requester.jobs.column.status": "Status",
-  // Organization 名下的 Job 的名称列（#985，ADR 0007）：领域术语不走
-  // 译名表（同 operator.jobDetail.field.organization）。
+  // Organization 名下的 Job 的名称列（#985，ADR 0007）。zh-CN 译名照
+  // design-system/labors/MASTER.md 第 6 节译作「组织」。
   "requester.jobs.column.organization": "Organization",
   "requester.jobs.empty.title": "No jobs yet",
   "requester.jobs.empty.description":

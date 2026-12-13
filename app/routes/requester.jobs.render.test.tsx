@@ -177,6 +177,14 @@ describe("/requester/jobs 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
   });
 
+  it("Organization 列表头显示「组织」，Organization 名称照常显示（#985）", () => {
+    const html = renderJobs(ORG_ROWS, "zh-CN");
+
+    // 译名照 design-system/labors/MASTER.md 第 6 节（「切换组织」）。
+    expect(html).toContain("组织");
+    expect(html.match(/Kiwi Builders Ltd/g)).toHaveLength(2);
+  });
+
   it("open 的徽章是「等待接单」，不是「可抢」（#159）", () => {
     const html = renderJobs(ROWS, "zh-CN");
 
