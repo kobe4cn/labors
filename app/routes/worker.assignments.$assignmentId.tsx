@@ -76,6 +76,7 @@ import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
+import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
@@ -211,13 +212,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 只在 checkedIn 时下发：Check-in 后 Job 被 Requester 取消（#632）时
   // Assignment 转 withdrawn、最后一条 Variation 原样留在 pending（已失效），
   // 不能再显示「等待 Requester 批准」。与 Requester 页的判定一致。
-  let pendingVariation: { amount: string; note: string } | null = null;
+  let pendingVariation: {
+    amount: string;
+    note: string;
+    noteLang: string;
+    noteEn?: string;
+    translatedNote?: string;
+  } | null = null;
   if (assignment.status === "checkedIn" && hasPendingVariation(assignment)) {
     // hasPendingVariation 已保证最后一条存在且为 pending。
     const latest = assignment.variations[assignment.variations.length - 1];
     pendingVariation = {
       amount: formatNzd(latest.amount, lang),
       note: latest.note.text,
+      // 原文不是英文时带英文版本（#809 拆 3/3）：有约束力的版本，
+      // 页面主文字显示它并标注「以英文版本为准」。
+      noteLang: latest.note.lang,
+      ...(latest.noteEn === undefined ? {} : { noteEn: latest.noteEn }),
     };
   }
   // 最后一条 Variation 是否算作被拒（#403 拆 2/2 的展示前提）：与 action
@@ -256,6 +267,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.evidence === undefined
       ? undefined
       : await translateContent(assignment.evidence.note, lang);
+  // 待批准 Variation 说明的原文译文（#809 拆 3/3）：原文收进「原文」
+  // 展开区时按阅读者语言附译文。有英文版本且阅读者语言是 en 时不翻
+  // ——提出时缓存的译文基本等于 noteEn，展开后英文会出现两遍。没有
+  // noteEn 时照旧翻译（同语言自然返回 undefined）。串行 await（#806）。
+  if (
+    pendingVariation !== null &&
+    !(pendingVariation.noteEn !== undefined && lang === "en")
+  ) {
+    pendingVariation.translatedNote = await translateContent(
+      { text: pendingVariation.note, lang: pendingVariation.noteLang },
+      lang,
+    );
+  }
   return {
     lang,
     title: job.title,
@@ -1232,11 +1256,16 @@ export default function WorkerAssignmentPage() {
               {pendingVariation.amount}
             </span>
           </p>
-          {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
+          {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.noteLabel")}
           </p>
-          <p className="whitespace-pre-line text-sm">{pendingVariation.note}</p>
+          <VariationNoteText
+            lang={lang}
+            original={pendingVariation.note}
+            noteEn={pendingVariation.noteEn}
+            translated={pendingVariation.translatedNote}
+          />
           <p className="mt-3 text-[13px] text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.hint")}
           </p>

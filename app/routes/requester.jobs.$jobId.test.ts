@@ -44,6 +44,8 @@ import {
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+// zh-CN 阅读者的 lang cookie（值是签名的，不能手拼 lang=zh-CN）。
+import { serializeLangCookie } from "../i18n/lang.server";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
@@ -1651,9 +1653,16 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
 });
 
 describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () => {
-  /** loader 下发的 Variation 展示字段（#602）。 */
+  /** loader 下发的 Variation 展示字段（#602；#809 拆 3/3 补英文版本）。 */
   type VariationLoaderData = {
-    variation: { amount: number; noteText: string; status: string } | null;
+    variation: {
+      amount: number;
+      noteText: string;
+      noteLang: string;
+      noteEn?: string;
+      translatedNote?: string;
+      status: string;
+    } | null;
     variationIndex: number | null;
     variationActionable: boolean;
     pendingVariationFeeCents: number | null;
@@ -1683,6 +1692,29 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     return { job, assignment: proposed };
   }
 
+  /**
+   * #809 拆 3/3：原文非英文、带英文版本的待批准 Variation（worker-1
+   * 抢单、签到后提出）。走发布路径建单，与上面的种子同构。
+   */
+  async function seedPendingVariationWithNoteEn(marketplace: Marketplace) {
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [new Uint8Array([1])],
+      location: CHECK_IN_LOCATION,
+    });
+    const proposed = await marketplace.proposeVariation(
+      "worker-1",
+      checkedIn.id,
+      {
+        amount: 2500,
+        note: { text: "需要额外搬运楼梯上的家具", lang: "zh-CN" },
+        noteEn: "Extra furniture carry up the stairs",
+      },
+    );
+    return { job, assignment: proposed };
+  }
+
   it("待批准：下发最后一条（金额 / 说明 / 状态），可回应，追加 Service Fee 只收比例部分", async () => {
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job } = await seedPendingVariationOnPublishedJob(marketplace);
@@ -1695,6 +1727,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.variation).toEqual({
       amount: 2500,
       noteText: "Stairs",
+      noteLang: "en",
       status: "pending",
     });
     // 第一条：序号 0，批准 / 拒绝表单带回给 action 比对（#602 验收）。
@@ -1708,6 +1741,66 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.variationServiceFeeCents).toBe(0);
     expect(data.publishServiceFeeCents).toBe(630);
     expect(data.serviceFeeCents).toBe(630);
+  });
+
+  it("待批准（原文非英文、带 noteEn）：下发英文版本；en 阅读者不翻原文（#809 拆 3/3）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariationWithNoteEn(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as VariationLoaderData;
+
+    // 英文版本与原文（含语言）下发；en 阅读者不翻原文：提出时缓存的
+    // 译文基本等于 noteEn，展开后英文会出现两遍（#809 拆 3/3 代拍板）。
+    expect(data.variation).toEqual({
+      amount: 2500,
+      noteText: "需要额外搬运楼梯上的家具",
+      noteLang: "zh-CN",
+      noteEn: "Extra furniture carry up the stairs",
+      status: "pending",
+    });
+    expect(data.variation!.translatedNote).toBeUndefined();
+  });
+
+  it("待批准（带 noteEn）：zh-CN 阅读者与原文同语言，translatedNote 为空（#809 拆 3/3）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariationWithNoteEn(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as VariationLoaderData;
+
+    // 原文就是阅读者语言：同语言不调翻译，译文自然为空。
+    expect(data.variation!.noteEn).toBe("Extra furniture carry up the stairs");
+    expect(data.variation!.translatedNote).toBeUndefined();
+  });
+
+  it("待批准（原文英文、无 noteEn）：zh-CN 阅读者拿到原文译文，不下发 noteEn（#809 拆 3/3）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job } = await seedPendingVariationOnPublishedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, {
+        Cookie: `${cookie}; ${await serializeLangCookie("zh-CN")}`,
+      }),
+    )) as VariationLoaderData;
+
+    // 没有 noteEn 的 Variation（原文英文 / 旧数据）照旧：原文加按
+    // 阅读者语言的译文，没有英文版本键。
+    expect(data.variation).toEqual({
+      amount: 2500,
+      noteText: "Stairs",
+      noteLang: "en",
+      translatedNote: "[zh-CN] Stairs",
+      status: "pending",
+    });
+    expect(data.variation!.noteEn).toBeUndefined();
   });
 
   it("批准后：publishServiceFeeCents 不变，追加金额与追加 Service Fee 分开下发（ADR 0004）", async () => {
@@ -1725,6 +1818,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.variation).toEqual({
       amount: 2500,
       noteText: "Stairs",
+      noteLang: "en",
       status: "approved",
     });
     expect(data.variationActionable).toBe(false);
@@ -1753,6 +1847,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     expect(data.variation).toEqual({
       amount: 2500,
       noteText: "Stairs",
+      noteLang: "en",
       status: "rejected",
     });
     expect(data.variationActionable).toBe(false);
