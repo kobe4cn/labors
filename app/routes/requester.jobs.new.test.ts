@@ -1828,6 +1828,63 @@ describe("/requester/jobs/new loader", () => {
     }
   });
 
+  it("带 prefill 的表单提交：多出一个新 id 的 Job，内容同 prefill，原 Job 字段不变（验收标准 3）", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const source = await saveSourceJob("requester-1");
+    const before = structuredClone(await state.repo!.getJob(source.id));
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const data = await route.loader(
+      loaderArgs({ Cookie: cookie }, `?from=${source.id}`),
+    );
+    const prefill = data.prefill!;
+    expect(prefill).toBeDefined();
+
+    // 照发布页：prefill 的字段 + 重新选的日期 / 时段，显式 publish。
+    const form = new FormData();
+    for (const [field, value] of Object.entries(prefill)) {
+      if (value !== undefined) form.set(field, value);
+    }
+    form.set("date", "2027-01-15");
+    form.set("start", "09:00");
+    form.set("end", "11:00");
+    form.set("intent", "publish");
+
+    const response = (await route.action(
+      actionArgs(form, { Cookie: cookie }),
+    )) as Response;
+
+    expect(response.status).toBe(302);
+    const jobs = await state.repo!.listJobs();
+    expect(jobs).toHaveLength(2);
+    const created = jobs.find((j) => j.id !== source.id);
+    expect(created).toBeDefined();
+    expect(created!.id).not.toBe(source.id);
+    expect((response.headers.get("Location") ?? "").split("/").pop()).toBe(
+      created!.id,
+    );
+    expect(created!.title).toBe(prefill.title);
+    expect(created!.description.text).toBe(prefill.description);
+    expect(created!.category?.categoryId).toBe(prefill.categoryId);
+    expect((created!.price / 100).toFixed(2)).toBe(prefill.price);
+    expect(created!.addressStreet).toBe(prefill.addressStreet);
+    expect(created!.addressSuburb).toBe(prefill.addressSuburb);
+    expect(created!.addressCity).toBe(prefill.addressCity);
+    expect(created!.addressPostcode).toBe(prefill.addressPostcode);
+
+    const after = await state.repo!.getJob(source.id);
+    expect(after!.status).toBe("expired");
+    expect(after!.status).toBe(before!.status);
+    expect(after!.title).toBe(before!.title);
+    expect(after!.price).toBe(before!.price);
+    expect(after!.timeWindow).toEqual(before!.timeWindow);
+  });
+
   it("?from=别人的单：200 且不预填（不泄露别人的 Job 内容）", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
