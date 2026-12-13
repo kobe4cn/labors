@@ -2972,7 +2972,10 @@ test.describe.serial("主链路", () => {
       .getByRole("heading", { level: 2, name: "Tier", exact: true })
       .locator("xpath=..");
     const stat = (label: string) =>
-      tierCard.getByText(label, { exact: true }).locator("xpath=..").locator("dd");
+      tierCard
+        .getByText(label, { exact: true })
+        .locator("xpath=..")
+        .locator("dd");
     await expect(stat("Current tier")).toHaveText("Newcomer");
     await expect(stat("Concurrent job limit")).toHaveText("10");
   });
