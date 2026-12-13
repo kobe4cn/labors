@@ -37,7 +37,7 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import type { GeoFix } from "../core/ports";
+import type { GeoFix, VariationStatus } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import {
   getServerDisputes,
@@ -249,7 +249,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     noteLang: string;
     noteEn?: string;
     translatedNote?: string;
-    status: "pending" | "approved" | "rejected";
+    status: VariationStatus;
   } | null =
     latestVariation === null
       ? null
