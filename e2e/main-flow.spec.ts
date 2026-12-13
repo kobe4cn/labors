@@ -296,25 +296,46 @@ test.describe.serial("主链路", () => {
 
     const nameInput = page.getByLabel("Display name");
     await expect(nameInput).toHaveValue("");
+    // 客户端导航刚落定时个别受信点击会打空（实测打空时 click 正常返回、
+    // 页面无任何反应也无报错）：等保存按钮稳定可点再提交。
+    const saveButton = page.getByRole("button", { name: "Save" });
+    await expect(saveButton).toBeEnabled();
 
     // 填写保存：回到 /account，输入框是新值，刷新后不变（验收标准 1）。
+    // click 只保证事件发出、不保证请求完成，而提交前后输入框的 DOM 值
+    // 一样（成功后是 loader 重验证给回的旧值，打空时是刚填的值），所以
+    // 每次保存都要等到 POST 真正返回再断言——打空会在这里明确超时失败，
+    // 而不是静默假成功。
+    const accountPost = () =>
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.request().url().endsWith("/account.data"),
+      );
     await nameInput.fill("Aroha Smith");
-    await page.getByRole("button", { name: "Save" }).click();
+    const saving = accountPost();
+    await saveButton.click();
+    await saving;
     await expect(page).toHaveURL(/\/account$/);
     await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
     await page.reload();
     await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
 
-    // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。
+    // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。清空后输入框
+    // 的 DOM 值本来就是空串，断言恒真，更要等 POST 返回确认打没打空。
     await page.getByLabel("Display name").fill("");
+    const clearing = accountPost();
     await page.getByRole("button", { name: "Save" }).click();
+    await clearing;
     await expect(page.getByLabel("Display name")).toHaveValue("");
 
     // 81 个字符（90 个 Zq）：报「太长」，页面不含提交的原文，姓名仍为空
     //（验收标准 2 的不回显 + 不写库）。
     const longName = "Zq".repeat(45);
     await page.getByLabel("Display name").fill(longName);
+    const rejecting = accountPost();
     await page.getByRole("button", { name: "Save" }).click();
+    await rejecting;
     await expect(
       page.getByText("The name is limited to 80 characters."),
     ).toBeVisible();
