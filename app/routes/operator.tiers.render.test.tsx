@@ -38,7 +38,10 @@ function renderTiers(actionData?: unknown): string {
 
 describe("/operator/tiers 渲染：actionData 防御（#226）", () => {
   // action 曾 return 裸 403 Response，空 body 被解析成 "" 交给组件，
-  // 取 values[...] 就抛 TypeError。去掉组件里的 typeof 判断这里会变红。
+  // 取 values[...] 就抛 TypeError。组件经 formResultOf（app/form-result.ts）
+  // 只认对象："" / null 一律按没有 action 数据渲染、回填当前规则。去掉
+  // 收窄后读取处全是可选链，这组用例不会变红，判断本身由 formResultOf
+  // 的单测锁住。
   it.each([
     { label: "空字符串", actionData: "" },
     { label: "null", actionData: null },

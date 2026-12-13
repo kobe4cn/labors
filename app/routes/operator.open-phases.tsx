@@ -10,6 +10,7 @@ import type { Route } from "./+types/operator.open-phases";
 import { requireOperator } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
+import { formResultOf } from "../form-result";
 import { rejectCrossSitePost } from "../http.server";
 import { t } from "../i18n";
 import type { Lang } from "../i18n";
@@ -67,11 +68,8 @@ export default function OperatorOpenPhasesPage() {
     navigation.state === "submitting" && navigation.formMethod === "POST";
 
   // 400（errors + values）时回填用户输入；首次进入回填 loader 的当前配置。
-  // actionData 只认对象：非对象值（如裸 Response 解析出的 ""）当作没有。
-  const formResult =
-    typeof actionData === "object" && actionData !== null
-      ? actionData
-      : undefined;
+  // actionData 经 formResultOf 只认对象：非对象值（如 ""）当作没有。
+  const formResult = formResultOf(actionData);
   const errors = formResult?.errors ?? {};
   const errorFor = (field: OpenPhaseField): string | undefined => {
     const code = errors[field];
