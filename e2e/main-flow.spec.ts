@@ -930,6 +930,55 @@ test.describe.serial("主链路", () => {
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
   });
 
+  // #985（#767 拆 1/3，票面 Browser check）：requester-1 是 Organization 的
+  // admin Member，「我的工单」列表里也出现 Organization 名下的 Job，同一行
+  // 标出 Organization 名；个人单那一行不标。夹具另造一个 Organization
+  //（requester-1 当 admin Member）并以 orgId 发布，名字与 #748 那个不同，
+  // 断言互不串行。这张单没人抢，一直留在两边的列表里，后续断言都按
+  // 标题定位，不受影响。
+  test("requester-1 我的工单：Organization 的 Job 在列表里并标名称，个人单不标（#985）", async () => {
+    const organization = await seedE2eOrganization("E2E Requester Org Ltd");
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E requester org job",
+    );
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+
+    // PC 表格：Organization 的 Job 一行里标题链接与名称同在。
+    const orgRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E requester org job" });
+    await expect(orgRow).toBeVisible();
+    await expect(orgRow).toContainText("E2E Requester Org Ltd");
+    await expect(
+      orgRow.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
+    ).toBeVisible();
+
+    // 个人单那一行不标名称（表头不算：按行过滤后断言）。
+    const personalRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E main flow job" });
+    await expect(personalRow).toHaveCount(1);
+    await expect(personalRow).not.toContainText("E2E Requester Org Ltd");
+
+    // 手机卡片：卡片列表在桌面视口被 md:hidden 收起来，文本断言不要求
+    // 可见（写法同上面外壳导航的 mobileNav 计数）。
+    const cards = page.locator('ul[class*="md:hidden"]');
+    const orgCard = cards.locator("li", {
+      hasText: "E2E requester org job",
+    });
+    await expect(orgCard).toContainText("E2E Requester Org Ltd");
+    const personalCard = cards.locator("li", {
+      hasText: "E2E main flow job",
+    });
+    await expect(personalCard).toHaveCount(1);
+    await expect(personalCard).not.toContainText("E2E Requester Org Ltd");
+  });
+
   test("worker-1 抢单：详情点 Grab this job，跳到 Assignment 详情", async () => {
     const page = workerPage!;
     await page.goto(`/worker/jobs/${jobId}`);

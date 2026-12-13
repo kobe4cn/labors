@@ -3537,6 +3537,81 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  it("listPageFor 一页混有多条坏行：items 少于 limit 但 nextCursor 仍指向本页原始窗口的最后一行（坏行），翻页拿得到后面的好行（#992）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    // seq 从旧到新：job-1、job-2（好）、n-bad-a、n-bad-b（坏）、job-3（好）。
+    // limit 3 的原始窗口（新的在前）= job-3、n-bad-b、n-bad-a，两条是坏行：
+    // 按解析后的条数判断会以为没有下一页，后面的好行就再也翻不到了。
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-2" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-bad-a', 'u1', 'jobGrabbed', '{}'::jsonb, now())`,
+    );
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-bad-b', 'u1', 'jobGrabbed', '{}'::jsonb, now())`,
+    );
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-3" });
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const page1 = await notifier.listPageFor("u1", { limit: 3 });
+      expect(page1.items.map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-3" },
+      ]);
+      // 游标是第 3 条原始行（坏行 n-bad-a）的 id：不是 null（按解析后
+      // 条数判断的错法）、不是解析后的最后一条（job-3）、也不是第 4 条
+      // 原始行（job-2，before 严格小于会把 job-2 漏掉）。
+      expect(page1.nextCursor).toBe("n-bad-a");
+
+      const page2 = await notifier.listPageFor("u1", {
+        limit: 3,
+        before: page1.nextCursor ?? undefined,
+      });
+      expect(page2.items.map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-2" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+      expect(page2.nextCursor).toBeNull();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it("listPageFor 一个窗口 21 条原始行全是坏行：第一页 items 为空但 nextCursor 仍指向本页原始窗口最后一行，翻页拿得到后面的好行（#992）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    // 先落 2 条好行（seq 更小），再批量插 21 条坏行（g 越大 seq 越大、
+    // 越新）：第一页 limit 20 的原始行窗口 n-bad-21 … n-bad-2 全是坏行，
+    // items 为空——但库里还有更早的好行，nextCursor 不能是 null。
+    await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(`
+      INSERT INTO notifications (id, user_id, kind, params, created_at)
+      SELECT 'n-bad-' || g, 'u1', 'jobGrabbed', '{}'::jsonb, now()
+      FROM generate_series(1, 21) AS g
+    `);
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const page1 = await notifier.listPageFor("u1", { limit: 20 });
+      expect(page1.items).toEqual([]);
+      // 第 20 条原始行是 n-bad-2（新的在前，21 条坏行里第二旧的那条）；
+      // 错取第 21 条（n-bad-1）当游标会把那一行永久漏掉。
+      expect(page1.nextCursor).toBe("n-bad-2");
+
+      const page2 = await notifier.listPageFor("u1", {
+        limit: 20,
+        before: page1.nextCursor ?? undefined,
+      });
+      expect(page2.items.map((n) => n.event)).toEqual([
+        { kind: "chatMessage", assignmentId: "a-1" },
+        { kind: "jobGrabbed", jobId: "job-1" },
+      ]);
+      expect(page2.nextCursor).toBeNull();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("findFor 碰上坏行：同样记一条日志并返回 undefined（#653）", async () => {
     await pool.query(
       `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES ('n-unknown', 'u2', 'futureKind', '{}'::jsonb, now())`,

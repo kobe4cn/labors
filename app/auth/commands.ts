@@ -263,8 +263,12 @@ export interface Commands {
     assignmentId: string,
     opts?: OnBehalfOfOpts,
   ): Promise<Assignment>;
-  /** Worker 按一口价 Grab。 */
-  grab(jobId: string): Promise<Assignment>;
+  /**
+   * Worker 按一口价 Grab。expectedPrice 是 Worker 看到的价格（#961）：
+   * 与 Job 当前价格不一致时 Core 抛 GrabRejectedError(priceChanged)，
+   * 不传则不比价；400 校验在 #855。
+   */
+  grab(jobId: string, opts?: { expectedPrice?: Cents }): Promise<Assignment>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
   checkIn(assignmentId: string, input: CheckInInput): Promise<Assignment>;
   /** Worker 提交 Completion Evidence。 */
@@ -1046,7 +1050,7 @@ export function commandsFor(
         assignmentId,
       );
     },
-    async grab(jobId) {
+    async grab(jobId, opts) {
       denyIfNot("worker");
       // 可见性门禁（#387，ADR 0009）：不可见的 Job 当不存在（404），必须
       // 在 marketplace.grab 之前拒绝，Job 状态才不变。isJobVisibleToWorker
@@ -1077,7 +1081,9 @@ export function commandsFor(
       ) {
         throw data(null, { status: 404 });
       }
-      return marketplace.grab(user.id, jobId);
+      return marketplace.grab(user.id, jobId, {
+        expectedPrice: opts?.expectedPrice,
+      });
     },
     async checkIn(assignmentId, input) {
       denyIfNot("worker");
