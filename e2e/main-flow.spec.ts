@@ -34,6 +34,7 @@ import {
   rejectOnce,
   rejectVariation,
   proposeVariation,
+  proposeVariationWithNoteEn,
   runE2ePayout,
   seedE2eOrganization,
   submitE2eCredential,
@@ -2406,6 +2407,45 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
+
+    // 7. 原文是 zh-CN、带英文版本的 Variation（#809 拆 3/3）：e2e 没配
+    //    翻译服务，UI 上用中文提出会被 #932 拒（拿不到英文版本），由
+    //    测试进程直调真实 proposeVariation 显式带 noteEn。两页都以英文
+    //    为准：主文字是英文版本、带「The English version is binding.」
+    //    标注，中文原文收进「Original」展开区（en 阅读者不翻原文，没有
+    //    「Machine translated」，英文不重复出现）。
+    await proposeVariationWithNoteEn("worker-1", variationAssignment.id, {
+      amount: 30,
+      note: "需要把沙发搬上三楼。",
+      noteEn: "Carry the sofa up to the third floor.",
+    });
+    await page.goto(`/worker/assignments/${variationAssignment.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Carry the sofa up to the third floor."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("The English version is binding.", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await page.getByText("Original", { exact: true }).click();
+    await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(
+      requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("Carry the sofa up to the third floor."),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("The English version is binding.", { exact: true }),
+    ).toBeVisible();
+    await expect(requester.getByText("Machine translated")).toHaveCount(0);
+    await requester.getByText("Original", { exact: true }).click();
+    await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
   });
 
   // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立
