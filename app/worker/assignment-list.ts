@@ -18,7 +18,7 @@ export interface WorkerAssignmentRow {
 }
 
 /**
- * 状态归到哪个分段：Accepted（已验收）与 Withdrawn（已免责退出，#398）
+ * 状态归到哪个分段：Accepted（已验收）与 Withdrawn（已退出，#398）
  * 算已完成；其余（grabbed / checkedIn / evidenceSubmitted / rejected /
  * disputed）都还在履约中。
  */

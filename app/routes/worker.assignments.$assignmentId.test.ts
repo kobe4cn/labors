@@ -3691,16 +3691,16 @@ describe("/worker/assignments/:assignmentId 页面：被拒 Variation 与免责�
     expect(html).not.toContain('name="variationAmount"');
   });
 
-  it("withdrawn 终态：退出按钮与完工凭证表单都不出现，徽标是「已免责退出」", async () => {
+  it("withdrawn 终态：退出按钮与完工凭证表单都不出现，徽标是「已退出」（不写「免责」：withdrawn 也来自 Abandonment，#905 验收）", async () => {
     const html = await renderRejectedPage({
       status: "withdrawn",
       lang: "zh-CN",
     });
 
-    expect(html).toContain("已免责退出");
+    expect(html).toContain("已退出");
+    expect(html).not.toContain("已免责退出");
     expect(html).not.toContain('value="withdraw"');
-    // 退出按钮不在（状态徽标的「已免责退出」不含裸的「免责退出」文本
-    // 节点，按钮渲染形如 >免责退出<）。
+    // 退出按钮不在（按钮渲染形如 >免责退出<）。
     expect(html).not.toContain(">免责退出<");
     expect(html).not.toContain('name="photos"');
     expect(html).not.toContain('name="variationAmount"');
