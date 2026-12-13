@@ -945,6 +945,34 @@ export function repositoryContract(
       expect(await repo.listAssignments()).toHaveLength(1);
     });
 
+    // #979：零长度窗口 [s,s) 是空集，与任何窗口都不重叠（windowsOverlap
+    // 的语义）：两个方向各钉一条——目标是零长度单、已有的是零长度单。
+    // 发布路径会拒绝零长度窗口，但仓库层不设防（jobs 表无 CHECK），
+    // 契约要保证两个实现都按空集处理。
+    it("Worker 持有 [9,12) 时能抢零长度单 [10,10)（#979）：零长度目标不与任何窗口重叠", async () => {
+      const held = await repo.saveJob(newJobWithWindow(1, 9, 12));
+      await claimOrFail(repo, held.id, "worker-1");
+
+      const zero = await repo.saveJob(newJobWithWindow(3, 10, 10));
+      expect(
+        await repo.claimJob(zero.id, "worker-1", GRABBED_AT),
+      ).toBeDefined();
+      expect((await repo.getJob(zero.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toHaveLength(2);
+    });
+
+    it("Worker 持有零长度单 [10,10) 时能抢 [9,12)（#979）：已有的零长度 Assignment 不拦新单", async () => {
+      const zero = await repo.saveJob(newJobWithWindow(1, 10, 10));
+      await claimOrFail(repo, zero.id, "worker-1");
+
+      const wide = await repo.saveJob(newJobWithWindow(3, 9, 12));
+      expect(
+        await repo.claimJob(wide.id, "worker-1", GRABBED_AT),
+      ).toBeDefined();
+      expect((await repo.getJob(wide.id))?.status).toBe("grabbed");
+      expect(await repo.listAssignments()).toHaveLength(2);
+    });
+
     it("claimJob 传 limits：进行中 Assignment 数达到 maxConcurrent 时抛 GrabRejectedError(concurrencyLimit)，Job 仍 open、无新 Assignment；重叠检查优先；accepted 不计数（#482）", async () => {
       const limits = { maxConcurrent: 2 };
       // 时段依次首尾相接，互不重叠：[9,10) [10,11) [11,12) [9,11)

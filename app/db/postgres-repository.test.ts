@@ -12,6 +12,7 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
@@ -954,6 +955,152 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
       "SELECT count(*)::text AS count FROM users WHERE phone = '+64211234567'",
     );
     expect(rows[0].count).toBe("1");
+  });
+
+  // #979：当天 09:00Z 起按小时取 Time Window（openJob 固定 [9,12)，
+  // 下面两条并发用例要别的组合）。
+  const windowFrom = (startHour: number, endHour: number) => {
+    const at = (hour: number) =>
+      new Date(
+        new Date("2026-01-05T09:00:00.000Z").getTime() + (hour - 9) * 3_600_000,
+      );
+    return { start: at(startHour), end: at(endHour) };
+  };
+
+  type ClaimOutcome =
+    | { ok: true; value: Assignment | undefined }
+    | { ok: false; error: unknown };
+
+  /**
+   * 真正并发的两次 claimJob（#979）：Promise.all 的并发在 PG 上常常不
+   * 交错（第二个事务新建连接时第一个已提交），这里用一条持 assignments
+   * ACCESS EXCLUSIVE 表锁的连接当屏障。claimJob 的第一条语句是
+   * advisory lock（不碰任何表，已核对），重叠查询才读 assignments：
+   * 先到的同 Worker 事务（T1）卡在表锁上（wait_event = 'relation'），
+   * 后到的（T2）卡在 T1 的 advisory lock 上（'advisory'）。轮询
+   * pg_stat_activity 确认两个都卡住后再 ROLLBACK 同时放行：T1 提交后
+   * T2 才拿得到锁、看得到 T1 刚提交的 Assignment，必然一成一败。
+   * 去掉 claimJob 里的 pg_advisory_xact_lock 时两个事务都只被表锁
+   * 挡住，放行后同时查到「无进行中 Assignment」，都成功，用例变红。
+   */
+  async function concurrentClaimsBehindBarrier(
+    claimA: () => Promise<Assignment | undefined>,
+    claimB: () => Promise<Assignment | undefined>,
+  ): Promise<ClaimOutcome[]> {
+    // 预热连接池（写法同 #247 的并发移除用例）：两个 claim、屏障连接
+    // 和轮询查询都要连接，冷启动建连接的耗时会把并发错开成串行。
+    await Promise.all(
+      Array.from({ length: 6 }, () => pool.query("select 1")),
+    );
+    const settle = (claim: Promise<Assignment | undefined>) =>
+      claim.then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+    const barrier = await pool.connect();
+    let released = false;
+    try {
+      await barrier.query("BEGIN");
+      await barrier.query("LOCK TABLE assignments IN ACCESS EXCLUSIVE MODE");
+      // 屏障自己的 pid（pg_backend_pid 的既有写法）在轮询里排除掉。
+      const barrierPid = (
+        await barrier.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")
+      ).rows[0].pid;
+      const outcomes = [settle(claimA()), settle(claimB())];
+      // 两个事务都卡在锁上才算「同时放行」：只数本库等锁的会话（排除
+      // 屏障自己的 pid），不看 wait_event——有 advisory lock 时是一个
+      // relation 加一个 advisory，去掉后是两个 relation，两种情况都要
+      // 放行，让后面的「一成一败」断言自己去分对错（回归时红在业务
+      // 断言上，不红在对实现细节的猜测上）。
+      await vi.waitFor(async () => {
+        const { rows } = await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND wait_event_type = 'Lock'`,
+          [barrierPid],
+        );
+        expect(rows[0].n).toBe(2);
+      }, { timeout: 5_000 });
+      await barrier.query("ROLLBACK");
+      released = true;
+      return await Promise.all(outcomes);
+    } finally {
+      if (!released) {
+        await barrier.query("ROLLBACK").catch(() => {});
+      }
+      barrier.release();
+    }
+  }
+
+  it("同一 Worker 并发抢两张重叠单（屏障确认两个事务都卡住后同时放行，#479/#979）：恰好一成一败，被拒的是 timeWindowOverlap 且 Job 仍 open", async () => {
+    const a = await repo.saveJob({
+      ...openJob("并发重叠 A"),
+      timeWindow: windowFrom(9, 12),
+    });
+    const b = await repo.saveJob({
+      ...openJob("并发重叠 B"),
+      timeWindow: windowFrom(10, 14),
+    });
+
+    const results = await concurrentClaimsBehindBarrier(
+      () => repo.claimJob(a.id, "worker-1", GRAB_AT),
+      () => repo.claimJob(b.id, "worker-1", GRAB_AT),
+    );
+
+    const succeeded = results.filter((r) => r.ok);
+    const rejected = results.filter((r) => !r.ok);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+    if (isGrabRejectedError(rejected[0].error)) {
+      expect(rejected[0].error.code).toBe("timeWindowOverlap");
+    }
+    // 哪张先落地不定，但成功的那张 grabbed、被拒的那张仍 open
+    const after = await Promise.all([repo.getJob(a.id), repo.getJob(b.id)]);
+    expect(after.filter((j) => j?.status === "grabbed")).toHaveLength(1);
+    expect(after.filter((j) => j?.status === "open")).toHaveLength(1);
+    expect(await repo.listAssignments()).toHaveLength(1);
+  });
+
+  it("只剩 1 个名额时同一 Worker 并发抢两张不重叠单（屏障确认两个事务都卡住后同时放行，#482/#979）：恰好一成一败，被拒的是 concurrencyLimit 且 Job 仍 open", async () => {
+    const limits = { maxConcurrent: 2 };
+    // 已有 1 张进行中（[9,10)），只剩 1 个名额；a、b（[10,11) 与
+    // [11,12)）互不重叠、也不与已有的重叠。
+    const held = await repo.saveJob({
+      ...openJob("已持有的进行中单"),
+      timeWindow: windowFrom(9, 10),
+    });
+    expect(
+      await repo.claimJob(held.id, "worker-1", GRAB_AT, limits),
+    ).toBeDefined();
+    const a = await repo.saveJob({
+      ...openJob("并发不重叠 A"),
+      timeWindow: windowFrom(10, 11),
+    });
+    const b = await repo.saveJob({
+      ...openJob("并发不重叠 B"),
+      timeWindow: windowFrom(11, 12),
+    });
+
+    const results = await concurrentClaimsBehindBarrier(
+      () => repo.claimJob(a.id, "worker-1", GRAB_AT, limits),
+      () => repo.claimJob(b.id, "worker-1", GRAB_AT, limits),
+    );
+
+    const succeeded = results.filter((r) => r.ok);
+    const rejected = results.filter((r) => !r.ok);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+    if (isGrabRejectedError(rejected[0].error)) {
+      expect(rejected[0].error.code).toBe("concurrencyLimit");
+    }
+    const after = await Promise.all([repo.getJob(a.id), repo.getJob(b.id)]);
+    expect(after.filter((j) => j?.status === "grabbed")).toHaveLength(1);
+    expect(after.filter((j) => j?.status === "open")).toHaveLength(1);
+    // 已持有的 1 张 + 成功的那张
+    expect(await repo.listAssignments()).toHaveLength(2);
   });
 });
 
