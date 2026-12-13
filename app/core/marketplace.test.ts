@@ -1433,6 +1433,60 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
   });
 });
 
+describe("publishJob 的 address.postcode × 恶意输入用例集（#525）", () => {
+  // 地址其余三个字段合法，只把 postcode 换成恶意值：normalizeJobAddress
+  //（app/core/job-address.ts）在落库前、创建 PaymentIntent 前拒绝，抛普通
+  // Error（文案只写字段名和问题类别，不含输入值），不要求
+  // PublishJobRejectedError。address 的四个字段在 PublishJobInput 里就是
+  // unknown（HTTP 表单直通），恶意值原样传入，不做 String() 强转。
+  // instantPayment: false（发布走 PaymentIntent，测的就是扣款前拒绝，
+  // 不要 withInstantPayment 包装）。
+  async function expectRejectedWithoutSideEffects(postcode: unknown) {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const rejected = marketplace.publishJob({
+      ...publishInput("r1"),
+      address: { street: "1 Main St", suburb: "Ōtāhuhu", city: "Auckland", postcode },
+    });
+
+    // 断言错误来自 postcode 校验本身，而不是别的前置条件碰巧先抛错。
+    await expect(rejected).rejects.toThrow(/^address\.postcode /);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  }
+
+  // 控制字符：单独的 TAB/LF/CR 先被 trim 成空串报「must not be empty」，
+  // NUL/VT/FF/DEL 与夹在中间的形态过控制字符检查，同一批断言。
+  it.each(controlChars)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 斜杠 / 反斜杠、协议与 @、非 ASCII 近形字符、空串与超长串：都过不了
+  // 「恰好 4 位 ASCII 数字」的邮编检查。
+  it.each(slashBackslash)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(protocolAndAt)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(nonAsciiLookalikes)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  it.each(emptyAndLong)("$label：拒绝且无副作用", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+
+  // 非字符串（含只有一个合法值的数组）不能靠强转放行；Symbol 走
+  // typeof 关卡拒绝，不进字符串模板。
+  it.each(nonStrings)("$label：拒绝且无副作用，不抛 TypeError", ({ value }) =>
+    expectRejectedWithoutSideEffects(value),
+  );
+});
+
 describe("publishJob 的 requiredEquipment（#381）", () => {
   /**
    * 喂未校验的 requiredEquipment（#381 恶意输入用例集）：经
