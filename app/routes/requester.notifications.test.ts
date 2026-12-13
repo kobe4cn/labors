@@ -317,8 +317,29 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
     expect(data.olderHref).toBeNull();
   });
 
+  it("整页坏行（#539）：items 为空、nextCursor 非空时 rows 为空、olderHref 非空", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    // 21 条原始行全是坏行：PG 版 listPageFor 跳过坏行后 items 为空，
+    // 但 nextCursor 仍指向第 20 行（坏行 id），翻页不能断（#846 审查
+    // 补充）。notifier 与 getServerNotifier 是同一个实例。
+    vi.spyOn(notifier, "listPageFor").mockResolvedValue({
+      items: [],
+      nextCursor: "x",
+    });
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: unknown[];
+      olderHref: string | null;
+    };
+
+    expect(data.rows).toEqual([]);
+    expect(data.olderHref).toBe("?before=x");
+  });
+
   it.each(allMaliciousStrings)(
-    "恶意 before（%s）：回落第一页，listFor 收到 before=undefined",
+    "恶意 before（%s）：回落第一页，listPageFor 收到 before=undefined",
     async ({ value }) => {
       const { loader, commitLogin, notifier } = await loadNotifications();
       await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -326,7 +347,7 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
       // encodeURIComponent 让原始字节原样往返（%00 等），URL 解析层
       // 不会替我们挡掉这些输入。
-      const listFor = vi.spyOn(notifier, "listFor");
+      const listPageFor = vi.spyOn(notifier, "listPageFor");
 
       // loader 正常返回（= 200）而不是抛错；列表与第一页相同。
       const data = (await loader(
@@ -348,9 +369,9 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
       // 非法游标必须在碰库之前回落（isPlausibleId）：fake 遇到非法游标
       // 只返回 []，这条断言保证「回落第一页」不是 fake 恰好这么实现；
       // PG 里含 \0 的串会抛编码错误变 500，before 必须是 undefined。
-      expect(listFor).toHaveBeenCalledTimes(1);
-      expect(listFor).toHaveBeenCalledWith("requester-1", {
-        limit: 21,
+      expect(listPageFor).toHaveBeenCalledTimes(1);
+      expect(listPageFor).toHaveBeenCalledWith("requester-1", {
+        limit: 20,
         before: undefined,
       });
     },
@@ -361,7 +382,7 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await seedNotifications(notifier, 25);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
-    const listFor = vi.spyOn(notifier, "listFor");
+    const listPageFor = vi.spyOn(notifier, "listPageFor");
 
     const data = (await loader(
       loaderArgs(
@@ -377,8 +398,8 @@ describe("/requester/notifications loader：翻页（before 游标，#655）", (
       Array.from({ length: 20 }, (_, i) => String(25 - i)),
     );
     expect(data.olderHref).toBe("?before=6");
-    expect(listFor).toHaveBeenCalledWith("requester-1", {
-      limit: 21,
+    expect(listPageFor).toHaveBeenCalledWith("requester-1", {
+      limit: 20,
       before: undefined,
     });
   });
@@ -986,5 +1007,19 @@ describe("/requester/notifications 页面组件", () => {
       olderHref: null,
     });
     expect(withoutLink).not.toContain("Older notifications");
+  });
+
+  it("rows 为空且 olderHref 非空（整页坏行，#846）：显示空状态，也渲染「更早的通知」链接", async () => {
+    const { Page } = await loadNotifications();
+    const html = renderNotificationsPage(Page, {
+      lang: "en",
+      rows: [],
+      unread: 0,
+      olderHref: "?before=x",
+    });
+
+    expect(html).toContain("No notifications");
+    expect(html).toContain("Older notifications");
+    expect(html).toContain('href="/requester/notifications?before=x"');
   });
 });
