@@ -4088,6 +4088,46 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #1169（票面 Browser check）：Operator 主体与评分字典的 zh-CN 术语
+  // 统一。operator-1（finance，#376 用例末已登录，发码 60 秒限频不再
+  // 登录）切 zh-CN：payouts 统计卡「待打款工人」、历史表头「工人数」，
+  // 页面上不再有单独的「Worker」字典文案；tiers 页描述是含「工人 Tier」
+  // 的新句子（不再有「档位」）；侧栏 aria-label 是「运营主导航」。放在
+  // #376 之后：历史里有行、表头可见，待打款已清零。看完切回 en，不把
+  // 语言偏好漏给后面的 #814 用例。
+  test("Operator 页 zh-CN：字典不再混英文术语，「档位」改回 Tier（#1169）", async () => {
+    const page = operatorPage!;
+    await switchLang(page, "zh-CN", "/operator/payouts");
+
+    const cards = page.locator("div.grid > div");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(1)).toContainText("待打款工人");
+
+    const historySection = page.locator("section", {
+      has: page.getByRole("heading", { name: "打款历史" }),
+    });
+    await expect(
+      historySection.getByRole("columnheader", { name: "工人数" }),
+    ).toBeVisible();
+    // 旧文案「待打款 Worker」「Worker 数」不再出现（种子账号显示名
+    // Worker 1 是用户内容，不整页搜 Worker）。
+    await expect(page.getByText("待打款 Worker")).toHaveCount(0);
+    await expect(page.getByText("Worker 数")).toHaveCount(0);
+
+    await page.goto("/operator/tiers");
+    // 正面断言整句新描述：档位改回 Tier 后旧句子不会再现。
+    await expect(
+      page.getByText("设置四个工人 Tier 各自的晋升条件与并发接单上限。"),
+    ).toBeVisible();
+    await expect(page.getByText("档位")).toHaveCount(0);
+
+    await expect(
+      page.getByRole("navigation", { name: "运营主导航" }),
+    ).toBeVisible();
+
+    await switchLang(page, "en", "/operator/tiers");
+  });
+
   // #814（票面 Browser check）：payouts 页 390 窄屏。operator-1（finance）
   // 在 #376 用例末已登录（发码 60 秒限频，不再登录），历史里已有 #376 造的
   // payout 行。断言与 #813 用例的 tiers 相同：main 与 root 外包层都不横向

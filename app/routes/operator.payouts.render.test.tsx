@@ -173,7 +173,7 @@ describe("打款页：zh-CN 文案", () => {
     expect(html).toContain("打款与对账");
     expect(html).toContain("测试打款");
     expect(html).toContain("待打款总额");
-    expect(html).toContain("待打款 Worker");
+    expect(html).toContain("待打款工人");
     expect(html).toContain("上次打款");
     expect(html).toContain("打款历史");
     expect(html).toContain("还没有打款记录");
@@ -219,7 +219,7 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
 
     expect(html).toMatch(/<button[^>]*type="button"[^>]*>.*?执行打款</s);
     expect(html).toContain("确认打款 NZ$1,550.00");
-    expect(html).toMatch(/打款 Worker：[^<]*<span[^>]*>2<\/span>/);
+    expect(html).toMatch(/打款工人：[^<]*<span[^>]*>2<\/span>/);
     expect(html).toMatch(/实付总额：[^<]*<span[^>]*>NZ\$1,550\.00<\/span>/);
   });
 

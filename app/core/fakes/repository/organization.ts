@@ -129,6 +129,19 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
       .map(copyOrganizationMember);
   }
 
+  async listOrganizationsForUser(userId: string): Promise<Organization[]> {
+    // organizationMembers 的 Map 按插入序遍历，对齐 PG 的 ORDER BY seq。
+    const orgIds = [...this.organizationMembers.values()]
+      .filter((m) => m.userId === userId)
+      .map((m) => m.orgId);
+    return orgIds.flatMap((orgId) => {
+      const organization = this.organizations.get(orgId);
+      // 成员行外键指向 organizations（应用里没有删组织的路径），实际
+      // 不会丢；get 不到时跳过而不是给 undefined 混进数组。
+      return organization === undefined ? [] : [copyOrganization(organization)];
+    });
+  }
+
   async setOrganizationMemberPaymentLimit(
     orgId: string,
     userId: string,

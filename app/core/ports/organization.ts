@@ -88,6 +88,12 @@ export interface OrganizationRepository {
   /** 该 org 的全部成员，按加入顺序。 */
   listOrganizationMembers(orgId: string): Promise<OrganizationMember[]>;
   /**
+   * 该用户所属的全部 Organization，按加入顺序（#1162）：一条查询连
+   * 名称一起带回，调用方不用再逐个 getOrganization。成员关系每次实时
+   * 查（ADR 0007），调用方不得缓存结果。
+   */
+  listOrganizationsForUser(userId: string): Promise<Organization[]>;
+  /**
    * 写入或清空 Member 使用 Organization 付款方式的单张上限（#864，
    * ADR 0010）：limit 为 null 清空（未授权）。返回 true=已写入或清空；
    * false=目标不是该 Organization 的成员，未写任何行。limit 为 0 或
