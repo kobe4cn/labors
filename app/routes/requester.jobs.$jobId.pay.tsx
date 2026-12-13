@@ -1,11 +1,14 @@
-// 个人 Requester 的付款页（#1011，#520 拆）：/requester/jobs/:jobId/pay。
+// 个人 Requester 的付款页（#1011、#1012，#520 拆）：/requester/jobs/:jobId/pay。
 // 三行列出 Job 价格、Service Fee、合计（ADR 0004 价格透明）；金额取付款
 // 记录（job_payments）落库时按 Category 快照费率算好的 price / fee，本页
 // 不重算。门禁在本路由自己的 loader：只有该 Job 的 Requester 本人能打开
 // （Job 不存在、别人的单、Organization 名义的单、非 Requester 角色一律
 // 同一个 404），门禁在状态判断之前——先 404 再 redirect，别人就不能从
-// 跳转结果探出 Job 的状态。本票不放 Payment Element、不改发布后的跳转
-// （下一张子票）。
+// 跳转结果探出 Job 的状态。#1012 起内嵌 Stripe Payment Element（ADR 0010）：
+// loader 只下发付款要素（publishable key 与 client secret），确认走
+// stripe.confirmPayment，回跳 return_url；Job 状态不在这里推进，由
+// webhook（#860）结算。client secret 只经 loader 下发给本人页面：不落库、
+// 不打日志、不进错误信息。
 import { data, redirect, useLoaderData } from "react-router";
 
 import type { Route } from "./+types/requester.jobs.$jobId.pay";
@@ -14,11 +17,17 @@ import { requireUser } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { t } from "../i18n";
 import { getLang } from "../i18n/lang.server";
+import {
+  getServerPaymentGateway,
+  readStripePublishableKey,
+} from "../core/marketplace.server";
+import { readAppOrigin } from "../http.server";
 import { Card } from "../ui/card";
 import { PageHeader } from "../ui/page-header";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { requesterNavItems } from "../ui/role-navs";
 import { RequesterShell } from "../ui/shell-requester";
+import { StripePaymentForm } from "../ui/stripe-payment-form";
 
 export async function loader({ request, params }: Route.LoaderArgs) {
   const user = await requireUser(request);
@@ -44,10 +53,41 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (payment === undefined) {
     throw redirect(`/requester/jobs/${job.id}`);
   }
+  // 付款记录不是 pending 或还没补 intent id（#1011 审查：webhook 乱序
+  // 到达时付款记录会先于 Job 推进）都回详情页，不把用过的 client
+  // secret 再发一遍。
+  if (payment.status !== "pending" || payment.paymentIntentId === undefined) {
+    throw redirect(`/requester/jobs/${job.id}`);
+  }
+  // 先查公钥再调网关：生产没配 STRIPE_SECRET_KEY 时网关是不可用桩，
+  // getPaymentIntent 一调就抛，页面会 500（#1012 Watch out）。
+  const publishableKey = readStripePublishableKey();
+  if (publishableKey === undefined) {
+    return {
+      lang,
+      jobPriceCents: payment.price,
+      serviceFeeCents: payment.fee,
+      publishableKey: undefined,
+      clientSecret: undefined,
+      returnUrl: undefined,
+    };
+  }
+  const intent = await getServerPaymentGateway().getPaymentIntent(
+    payment.paymentIntentId,
+  );
+  // 离线扣款形态的 intent 没有 client secret（Member 以 Organization
+  // 名义发布时才建，个人页走不到，防御性兜底）：同样不渲染付款控件。
+  const clientSecret = intent.clientSecret ?? undefined;
+  // confirm 成功后 Stripe 整页回跳到 return_url：必须用 APP_ORIGIN 拼
+  // 绝对地址（生产 request.url 是反代后的 http，不能当本站来源）。
+  const returnUrl = `${readAppOrigin() ?? new URL(request.url).origin}/requester/jobs/${job.id}`;
   return {
     lang,
     jobPriceCents: payment.price,
     serviceFeeCents: payment.fee,
+    publishableKey,
+    clientSecret,
+    returnUrl,
   };
 }
 
@@ -60,7 +100,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 }
 
 export default function RequesterJobPayPage() {
-  const { lang, jobPriceCents, serviceFeeCents } =
+  const { lang, jobPriceCents, serviceFeeCents, publishableKey, clientSecret, returnUrl } =
     useLoaderData<typeof loader>();
   // Job 价格 / Service Fee 用术语键、合计用价格键（同详情页的 priceLabels
   // 与 dev.ui 的用法），不为本页另写一套标签。
@@ -74,6 +114,12 @@ export default function RequesterJobPayPage() {
   // Operator 会得 403，本页要求 404），自己挂 RequesterShell（写法同
   // 聊天页的 Requester 分支）；布局外的页面没有通知铃铛，可以接受。
   const { nav, mobileNav } = requesterNavItems(lang);
+  // 付款要素齐了才渲染 Payment Element；缺公钥 / 缺 client secret 时只
+  // 显示提示（生产没配 Stripe、或网关上的 intent 没有 client secret）。
+  const paymentReady =
+    publishableKey !== undefined &&
+    clientSecret !== undefined &&
+    returnUrl !== undefined;
   return (
     <RequesterShell
       nav={nav}
@@ -91,7 +137,6 @@ export default function RequesterJobPayPage() {
           description={t(lang, "requester.pay.description")}
         />
         <Card>
-          {/* Payment Element 由下一张子票接入（#520 拆），本票只有金额。 */}
           <PriceBreakdown
             audience="requester"
             jobPriceCents={jobPriceCents}
@@ -99,6 +144,18 @@ export default function RequesterJobPayPage() {
             labels={priceLabels}
             lang={lang}
           />
+          {paymentReady ? (
+            <StripePaymentForm
+              publishableKey={publishableKey}
+              clientSecret={clientSecret}
+              returnUrl={returnUrl}
+              lang={lang}
+            />
+          ) : (
+            <p className="mt-4 text-sm text-muted-foreground">
+              {t(lang, "requester.pay.unavailable")}
+            </p>
+          )}
         </Card>
       </div>
     </RequesterShell>

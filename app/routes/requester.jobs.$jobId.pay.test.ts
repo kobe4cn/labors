@@ -1,16 +1,21 @@
-// /requester/jobs/:jobId/pay 的 loader 契约（#1011，#520 拆）：个人
+// /requester/jobs/:jobId/pay 的 loader 契约（#1011、#1012，#520 拆）：个人
 // Requester 的付款页，分 Job 价格、Service Fee、合计三行展示。门禁只有
 // 该 Job 的 Requester 本人能过（Job 不存在、别人的单、Organization 名义
 // 的单、非 Requester 角色一律同一个 404，不暴露 id 与状态）；门禁过了
-// 才看状态——非 pendingPayment 与没有付款记录都 302 回 Job 详情，顺序
-// 反了会让外人从跳转结果探出 Job 状态。金额取付款记录的 price / fee
-// 快照（发布时按 Category 费率算好，#23 验收 3），不在本页重算。
-// repository.server 换内存 fake，夹具复用 app/test/worker-routes.ts；
-// 不调 marketplace（也就不 mock marketplace.server）。
+// 才看状态——非 pendingPayment、没有付款记录、付款记录不是 pending 或
+// 还没补 intent id 都 302 回 Job 详情（#1011 审查追加：webhook 先到时
+// 付款记录会先于 Job 推进，succeeded / failed 的单不能把 client secret
+// 再发一遍），顺序反了会让外人从跳转结果探出 Job 状态。金额取付款记录
+// 的 price / fee 快照（发布时按 Category 费率算好，#23 验收 3），不在本页
+// 重算。没配 Stripe 公钥时不下发 client secret、也不调网关（生产没配
+// SECRET_KEY 时网关是不可用桩，调了会 500），页面显示「暂时无法付款」。
+// repository.server / marketplace.server 换内存 fake，夹具复用
+// app/test/worker-routes.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_SERVICE_FEE_RATE, serviceFeeFor } from "../core/category";
-import type { InMemoryRepository } from "../core/fakes";
+import { InMemoryRepository } from "../core/fakes";
+import type { JobPaymentStatus } from "../core/ports/job";
 import type { Route } from "./+types/requester.jobs.$jobId.pay";
 import {
   catchThrown,
@@ -20,10 +25,41 @@ import {
   seedWorkerRouteUsers,
   snapshotOfPreset,
   workerRouteRepositoryModule,
+  workerRouteMarketplaceModule,
   workerRouteState,
 } from "../test/worker-routes";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
+
+/**
+ * 只补一个测试口：改付款记录状态、不动 Job（真实流程里 webhook 推进
+ * 付款记录与 Job 是一个事务，但乱序到达时付款记录可能先变——#1011 审查
+ * 的场景）。写法同 app/auth/otp-service.test.ts 的 RaceWindowRepository。
+ */
+class PayRouteRepository extends InMemoryRepository {
+  async setJobPaymentStatus(jobId: string, status: JobPaymentStatus): Promise<void> {
+    const payment = this.jobPayments.get(jobId);
+    if (payment !== undefined) {
+      this.jobPayments.set(jobId, { ...payment, status });
+    }
+  }
+}
+
+/** 建一张 pendingPayment 的单并在 Fake 网关上建真实 intent，把 intent id
+ * 补进付款记录（Fake 的 getPaymentIntent 查不到 id 会抛，#1012）。 */
+async function seedAwaitingPaymentWithIntent(
+  repo: InMemoryRepository,
+  requesterId = "requester-1",
+) {
+  const job = await seedAwaitingPaymentJob(repo, requesterId);
+  const intent = await workerRouteState.gateway!.createPaymentIntent({
+    jobId: job.id,
+    amount: 12_000,
+  });
+  await repo.setJobPaymentIntent(job.id, intent.id);
+  return { job, intent };
+}
 
 async function loadPayRoute() {
   vi.resetModules();
@@ -100,7 +136,13 @@ describe("/requester/jobs/:jobId/pay loader：本人", () => {
       "requester-1",
       999,
     );
-    await workerRouteState.repo!.setJobPaymentIntent(job.id, "pi_1011");
+    // intent id 必须是网关上真实存在的（#1012）：没配公钥时 loader 不调
+    // 网关，这条用例不触网；配了公钥的用例见下一组。
+    const intent = await workerRouteState.gateway!.createPaymentIntent({
+      jobId: job.id,
+      amount: 12_000,
+    });
+    await workerRouteState.repo!.setJobPaymentIntent(job.id, intent.id);
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const loaded = (await pay.loader(
@@ -109,11 +151,155 @@ describe("/requester/jobs/:jobId/pay loader：本人", () => {
       lang: string;
       jobPriceCents: number;
       serviceFeeCents: number;
+      publishableKey?: string;
+      clientSecret?: string;
     };
 
     expect(loaded.jobPriceCents).toBe(12_000);
     expect(loaded.serviceFeeCents).toBe(999);
     expect(serviceFeeFor(12_000, DEFAULT_SERVICE_FEE_RATE)).not.toBe(999);
+    // 没配公钥：不下发付款要素（页面显示「暂时无法付款」）。
+    expect(loaded.publishableKey).toBeUndefined();
+    expect(loaded.clientSecret).toBeUndefined();
+  });
+});
+
+describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
+  it("配了公钥：下发 publishableKey 与网关返回的 clientSecret，returnUrl 是绝对地址", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_1012";
+    const { job, intent } = await seedAwaitingPaymentWithIntent(
+      workerRouteState.repo!,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      publishableKey?: string;
+      clientSecret?: string;
+      returnUrl?: string;
+    };
+
+    expect(loaded.publishableKey).toBe("pk_test_1012");
+    expect(loaded.clientSecret).toBe(intent.clientSecret);
+    // APP_ORIGIN 没配（dev / 测试）：回退到请求的 origin。
+    expect(loaded.returnUrl).toBe(`http://x/requester/jobs/${job.id}`);
+  });
+
+  it("配了 APP_ORIGIN：returnUrl 以它为本站来源，不带 .data 后缀", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_1012";
+    const { job } = await seedAwaitingPaymentWithIntent(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    vi.stubEnv("APP_ORIGIN", "https://labors.example");
+
+    try {
+      const loaded = (await pay.loader(
+        payLoaderArgs(
+          job.id,
+          { Cookie: cookie },
+          `http://internal/requester/jobs/${job.id}/pay`,
+        ),
+      )) as { returnUrl?: string };
+
+      expect(loaded.returnUrl).toBe(`https://labors.example/requester/jobs/${job.id}`);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("没配公钥：不调网关（生产没配 SECRET_KEY 时网关是不可用桩，调了会 500）", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { job } = await seedAwaitingPaymentWithIntent(workerRouteState.repo!);
+    const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { clientSecret?: string };
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(loaded.clientSecret).toBeUndefined();
+  });
+
+  it("网关的 intent 没有 clientSecret（离线扣款形态）：同样不下发", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_1012";
+    const job = await seedAwaitingPaymentJob(workerRouteState.repo!);
+    // 离线扣款（带 customer）建的 intent clientSecret 是 null。
+    const intent = await workerRouteState.gateway!.createPaymentIntent({
+      jobId: job.id,
+      amount: 12_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(intent.clientSecret).toBeNull();
+    await workerRouteState.repo!.setJobPaymentIntent(job.id, intent.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const loaded = (await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }),
+    )) as { clientSecret?: string };
+
+    expect(loaded.clientSecret).toBeUndefined();
+  });
+});
+
+describe("/requester/jobs/:jobId/pay loader：付款记录非 pending（302 回详情，#1011 审查）", () => {
+  it.each([
+    { status: "succeeded" as const, label: "succeeded（webhook 先到）" },
+    { status: "failed" as const, label: "failed" },
+  ])(
+    "Job 还在 pendingPayment、付款记录已 $label：302 回详情，不下发 client secret",
+    async ({ status }) => {
+      const { pay, commitLogin } = await loadPayRoute();
+      // 先换 repo 再种账号：登录与 Job 都要落在这份上。
+      const repo = new PayRouteRepository();
+      workerRouteState.repo = repo;
+      await seedWorkerRouteUsers(repo);
+      workerRouteState.stripePublishableKey = "pk_test_1012";
+      const { job } = await seedAwaitingPaymentWithIntent(repo);
+      // 只改付款记录、不动 Job：loader 必须靠付款记录挡，Job 的
+      // pendingPayment 检查挡不住这种乱序。
+      await repo.setJobPaymentStatus(job.id, status);
+      const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const caught = await catchThrown(() =>
+        pay.loader(payLoaderArgs(job.id, { Cookie: cookie })),
+      );
+
+      expect(caught).toBeInstanceOf(Response);
+      expect((caught as Response).status).toBe(302);
+      expect((caught as Response).headers.get("Location")).toBe(
+        `/requester/jobs/${job.id}`,
+      );
+      expect(spy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("付款记录还是 pending 但没补 intent id：302 回详情", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_1012";
+    const job = await seedAwaitingPaymentJob(workerRouteState.repo!);
+    const spy = vi.spyOn(workerRouteState.gateway!, "getPaymentIntent");
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    const caught = await catchThrown(() =>
+      pay.loader(payLoaderArgs(job.id, { Cookie: cookie })),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}`,
+    );
+    expect(spy).not.toHaveBeenCalled();
   });
 });
 
