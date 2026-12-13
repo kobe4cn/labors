@@ -2,6 +2,8 @@
 // 搬进 core）：Category 与 Credential 类型的名称共用同一条规则——
 // 「同一种校验全仓只有一份」。规则本身见 NAME_INVISIBLE 的注释。
 
+import { INVISIBLE_FORMATTING } from "./invisible-chars";
+
 /** 名称长度上限（按 trim 后的长度算）。 */
 export const MAX_NAME_LENGTH = 80;
 
@@ -13,3 +15,52 @@ export const MAX_NAME_LENGTH = 80;
  */
 export const NAME_INVISIBLE =
   /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
+
+/**
+ * 不可见格式字符（软连字符、不可见算符、谚文 / 初声填充、行 / 段
+ * 分隔符）：与 Organization 名称、发布表单同一份共享常量拼出
+ * （app/core/invisible-chars.ts）。
+ */
+const INVISIBLE_FORMATTING_RE = new RegExp(`[${INVISIBLE_FORMATTING}]`);
+
+/**
+ * parseDisplayName 的结果：合法时 value 是 trim 后的姓名，null 表示
+ * 清空；非法时 error 只带错误码，不带原始输入（ADR 0013：日志 /
+ * 错误信息不输出姓名）。
+ */
+export type ParsedDisplayName =
+  | { value: string | null }
+  | { error: "invalidCharacters" | "tooLong" | "invalid" };
+
+/**
+ * 账号姓名（ADR 0013，#1029）的校验：字符规则照 Organization 名称
+ * （app/core/organization.ts 的 organizationNameRejection），常量共用
+ * NAME_INVISIBLE 与 invisible-chars.ts，与 Credential 类型名称
+ * （credential-type.ts 的 validateName）一样在 trim 之前的原串上查
+ * ——trim 会把首尾的 TAB、BOM 当空白去掉，先 trim 再查就漏了。
+ * 和 Organization 名称唯一的差别：姓名选填，trim 后为空串是合法的
+ * 清空，返回 { value: null }（不含控制字符的纯空格；TAB 一类控制
+ * 字符仍拒）。其余同规则：非 ASCII（毛利语长音、中文、emoji）、
+ * 斜杠、@、全角近形字符都作为纯文本放行——姓名只做 React 转义后
+ * 的文本展示，不当链接、路径或跳转地址用。
+ */
+export function parseDisplayName(v: unknown): ParsedDisplayName {
+  if (typeof v !== "string") {
+    return { error: "invalid" };
+  }
+  if (NAME_INVISIBLE.test(v) || INVISIBLE_FORMATTING_RE.test(v)) {
+    return { error: "invalidCharacters" };
+  }
+  // 单独的高 / 低代理字符（PG 会静默存成 U+FFFD）；成对的（emoji）合法。
+  if (!v.isWellFormed()) {
+    return { error: "invalidCharacters" };
+  }
+  const trimmed = v.trim();
+  if (trimmed === "") {
+    return { value: null };
+  }
+  if (trimmed.length > MAX_NAME_LENGTH) {
+    return { error: "tooLong" };
+  }
+  return { value: trimmed };
+}

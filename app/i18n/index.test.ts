@@ -64,6 +64,61 @@ describe("i18n 字典", () => {
     );
   });
 
+  it("Worker 侧开放阶段文案 openPhase 的中英文案（#1049），opensInMinutes 两语都保留 {minutes} 占位", () => {
+    expect(t("en", "workerOpenPhase.grabRejected")).toBe(
+      "This job is open to higher-tier workers first. Try again shortly.",
+    );
+    expect(t("zh-CN", "workerOpenPhase.grabRejected")).toBe(
+      "这张工单目前只对更高 Tier 的工人开放，请稍后再试。",
+    );
+    // opensInMinutes 本票不使用（#744 的列表 / 详情展示用）：占位符
+    // 丢了 split 拼接就会缺数，两语都断言带 {minutes}。
+    expect(t("en", "workerOpenPhase.opensInMinutes")).toContain("{minutes}");
+    expect(t("zh-CN", "workerOpenPhase.opensInMinutes")).toContain("{minutes}");
+  });
+
+  // #1115 拆 3/5（#1170）：Operator Job 列表 / 详情与开放阶段三个字典的
+  // zh-CN 值改用既定译名（工单 / 发单方 / 工人），不再出现英文常用术语。
+  // 键前缀恰好框住这三份字典（operator.payouts 等仍在等后续拆票，不在
+  // 这里检查）；Category、Favorite、Priority Window 等保留的专有词不匹配。
+  it("Operator Job 列表 / 详情与开放阶段的 zh-CN 值不含 Job / Worker / Requester（#1170）", () => {
+    const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
+      key.startsWith("operator.jobs.") ||
+      key.startsWith("operator.jobDetail.") ||
+      key.startsWith("operator.openPhases."),
+    );
+    expect(scoped.length).toBeGreaterThan(0);
+    for (const [key, message] of scoped) {
+      expect(message, `${key} 仍含英文术语`).not.toMatch(/Job|Worker|Requester/);
+    }
+  });
+
+  // #1170：上一条只挡英文残留，这里钉住译名本身（错成别的中文也会红），
+  // 并守住保留英文的 Favorite / Priority Window。
+  it("Operator Job 列表 / 详情与开放阶段的 zh-CN 译名（#1170）", () => {
+    expect(t("zh-CN", "operator.jobs.column.price")).toBe("工单价格");
+    expect(t("zh-CN", "operator.jobs.column.worker")).toBe("工人");
+    expect(t("zh-CN", "operator.jobDetail.section.worker")).toBe(
+      "当前接单工人",
+    );
+    expect(t("zh-CN", "operator.jobDetail.field.price")).toBe("工单价格");
+    expect(t("zh-CN", "operator.openPhases.description")).toBe(
+      "设置新发布的工单先只对该发单方收藏的工人开放多久、再只对高等级工人开放多久，之后才对所有人公开。",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.favoriteHelp")).toBe(
+      "工单发布后的这段时间内，只有该发单方收藏的工人可以抢单。",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.priorityHelp")).toBe(
+      "Favorite 专属期过后的这段时间内，只有高等级工人可以抢单。",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.favorite")).toBe(
+      "Favorite 专属期（分钟）",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.priority")).toBe(
+      "Priority Window（分钟）",
+    );
+  });
+
   // #1163：Requester「我的工单」副标题涵盖 Organization 其他 Member 发的单，
   // 不能再是「你发布的所有工单 / Everything you have posted」的说法。
   it("Requester 我的工单副标题涵盖组织单的中英文案（#1163）", () => {
@@ -73,6 +128,54 @@ describe("i18n 字典", () => {
     expect(t("zh-CN", "requester.jobs.description")).toBe(
       "你和所在 Organization 发布的工单，最新的在最前面。",
     );
+  });
+
+  // #1169：Operator 主体与评分字典的 zh-CN 译名逐条钉住——改回英文或错成
+  // 别的中文都会红（多数页面的 render 测试不断言这些描述）。
+  it("Operator 主体与评分的 zh-CN 译名（#1169）", () => {
+    const expected: [MessageKey, string][] = [
+      ["operator.shell.navLabel", "运营主导航"],
+      [
+        "operator.categories.description",
+        "平台维护的工单 Category，按列表顺序展示。",
+      ],
+      [
+        "operator.categoryEdit.description",
+        "修改只影响之后发布的工单；已发布的工单仍按发布时保存的参数计算。",
+      ],
+      [
+        "operator.categoryEdit.statusHelp",
+        "停用后不能再选该 Category 发布新工单；已发布的工单不受影响。",
+      ],
+      [
+        "operator.categoryNew.description",
+        "新建的 Category 立即启用并排在现有 Category 最后，发布工单时马上可以选中。",
+      ],
+      [
+        "operator.credentialTypes.description",
+        "维护工人可以持有的资质类型；停用只是不再被新使用，不会删除。",
+      ],
+      [
+        "operator.credentials.description",
+        "工人提交的待审核资质申请，按提交时间从早到晚排。",
+      ],
+      ["operator.credentials.column.worker", "工人"],
+      [
+        "operator.tiers.description",
+        "设置四个工人 Tier 各自的晋升条件与并发接单上限。",
+      ],
+      [
+        "operator.payouts.description",
+        "把所有已验收、未打款的工单价格一次打给对应工人。",
+      ],
+      ["operator.payouts.stat.workerCount", "待打款工人"],
+      ["operator.payouts.column.workers", "工人数"],
+      ["operator.payouts.confirm.workers", "打款工人："],
+      ["requester.jobDetail.rating.title", "给工人评分"],
+    ];
+    for (const [key, value] of expected) {
+      expect(t("zh-CN", key), key).toBe(value);
+    }
   });
 
   it("默认语言是英文", () => {

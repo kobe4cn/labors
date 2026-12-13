@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -67,6 +67,20 @@ export class PostgresDisputeStore implements DisputeStore {
       .select()
       .from(schema.disputes)
       .where(eq(schema.disputes.assignmentId, assignmentId));
+    return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
+  }
+
+  // photo_refs 是 jsonb（不是 text[]），不能用 = ANY；@> jsonb_build_array
+  // 做包含判断（jsonb 数组包含 = 元素完整相等，与内存实现逐条相等一致）。
+  // ref 走参数绑定，不拼字符串。每个请求固定 1 次查询（#236）。
+  async findByPhotoRef(ref: string): Promise<DisputeRecord | undefined> {
+    const rows = await this.db
+      .select()
+      .from(schema.disputes)
+      .where(
+        sql`${schema.disputes.photoRefs} @> jsonb_build_array(${ref}::text)`,
+      )
+      .limit(1);
     return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
   }
 
