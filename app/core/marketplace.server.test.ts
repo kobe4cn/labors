@@ -12,7 +12,11 @@ import type { InMemoryDisputeStore } from "./dispute";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
 import { preconditionOf } from "./marketplace/shared";
 import type { Marketplace } from "./marketplace";
-import type { CreatePaymentIntentInput, PaymentGateway } from "./ports";
+import type {
+  CreatePaymentIntentInput,
+  PaymentGateway,
+  PaymentIntentInfo,
+} from "./ports";
 import type { SmsNotifierDeps } from "./sms-notifier";
 import type { WarrantyClaimStore } from "./warranty-claim";
 
@@ -963,6 +967,94 @@ describe("Job 过期规则的服务端组装（#393）", () => {
 
     expect(await refunds()).toHaveLength(2);
     expect((await first.getJob(job.id))?.status).toBe("expired");
+  });
+});
+
+describe("待付款超时对账规则的服务端组装（#1033）", () => {
+  // serverClock 读系统时间，同 #393：只 fake Date 推时间。
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("生产的 dueRules 注入了 paymentReconcileRule 且排在 jobExpiryRule 之前：Time Window 已开始、网关显示 succeeded 的超时单，同一轮 advanceToNow 先确认成 open（记两笔托管账）、再被过期规则转 expired 并整单退款", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    state.production = true;
+    stubFakeSmsEnv();
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    // 网关替身（写法同 #1010 的收款用例）：createPaymentIntent 记下
+    // 意图，getPaymentIntent 返回这块可变状态——对账规则查到的就是它。
+    // refund 没接进生产 dueRules（refundDispatchRule 未接线），不会调。
+    const intent: PaymentIntentInfo = {
+      id: "pi_test_fake_1033",
+      jobId: "",
+      amount: 0,
+      status: "requires_payment_method",
+      clientSecret: "pi_test_fake_1033_secret_fake",
+    };
+    const notUsed = (): Promise<never> =>
+      Promise.reject(new Error("本用例不应调用"));
+    state.stripeStub = {
+      charge: notUsed,
+      payout: notUsed,
+      refund: notUsed,
+      createPaymentIntent: async (input: CreatePaymentIntentInput) => {
+        intent.jobId = input.jobId;
+        intent.amount = input.amount;
+        return { ...intent };
+      },
+      getPaymentIntent: async () => ({ ...intent }),
+    };
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await marketplace.publishJob({
+      requesterId: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 15_000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-10T09:00:00.000Z"),
+        end: new Date("2026-12-10T12:00:00.000Z"),
+      },
+    });
+    // 生产分支不包 withInstantPayment：Job 停在 pendingPayment 等对账
+    expect(job.status).toBe("pendingPayment");
+    expect(state.instantWraps).toHaveLength(0);
+
+    // 网关侧其实付成功了（webhook 丢了），推过 Time Window 开始
+    intent.status = "succeeded";
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    // 对账规则先确认成 open 并记账，同一轮排后面的 jobExpiryRule 按
+    // Time Window 已开始把它转 expired 并整单退款（15000 的 Service Fee
+    // 是 780，general-repair）。规则没接进来的话单会卡在 pendingPayment。
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(
+      (await state.repo!.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      ["REQUESTER:requester-1", `SECURED:${job.id}`, 15_000, "Secured Amount"],
+      ["REQUESTER:requester-1", "FEE", 780, "Service Fee"],
+      [
+        `SECURED:${job.id}`,
+        "REQUESTER:requester-1",
+        15_000,
+        "Refund Secured Amount",
+      ],
+      ["FEE", "REQUESTER:requester-1", 780, "Refund Service Fee"],
+    ]);
   });
 });
 
