@@ -1,5 +1,6 @@
 // Stripe 适配器（ADR 0010：separate charges and transfers，平台是收款方，
-// 不用 on_behalf_of，也不用 transfer_data；#515）。只实现收款三方法。
+// 不用 on_behalf_of，也不用 transfer_data；#515 收款三方法；#1122 加
+// Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果）。
 // #1010 起由 app/core/marketplace.server.ts 接线：生产配了
 // STRIPE_SECRET_KEY 时用本适配器，收款开关另要求 STRIPE_PUBLISHABLE_KEY
 // 也配了；开发仍用 Fake。
@@ -11,16 +12,17 @@ import Stripe from "stripe";
 
 import type {
   CreatePaymentIntentInput,
+  GatewayIntentStatus,
   PaymentGateway,
   PaymentIntentInfo,
+  PaymentMethodSummary,
   RefundInput,
+  SetupIntentInfo,
 } from "../core/ports";
 import { isPlausibleId } from "../core/ids";
 
 /** 端口定义的状态子集（见 ports/payments.ts），SDK 状态先过这一关再用。 */
-const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<
-  PaymentIntentInfo["status"]
->([
+const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<GatewayIntentStatus>([
   "requires_payment_method",
   "requires_confirmation",
   "requires_action",
@@ -29,8 +31,129 @@ const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<
   "canceled",
 ]);
 
-function isPortStatus(status: string): status is PaymentIntentInfo["status"] {
+function isPortStatus(status: string): status is GatewayIntentStatus {
   return PAYMENT_INTENT_STATUSES.has(status);
+}
+
+/**
+ * SetupIntent 与 PaymentIntent 的状态同名同义（端口取同一套相关子集，
+ * 见 ports/payments.ts），复用同一个集合。
+ */
+function toSetupIntentInfo(intent: Stripe.SetupIntent): SetupIntentInfo {
+  const status = intent.status;
+  if (!isPortStatus(status)) {
+    throw new Error(`unexpected SetupIntent status: ${status}`);
+  }
+  // clientSecret / customer 是本端口用法下必有：SetupIntent 由本适配器
+  // 带 customer 创建，缺了说明不是本平台创建的，读不出就抛错，不编造
+  if (typeof intent.client_secret !== "string" || intent.client_secret === "") {
+    throw new Error(`SetupIntent ${intent.id} has no client_secret`);
+  }
+  if (typeof intent.customer !== "string") {
+    throw new Error(`SetupIntent ${intent.id} has no customer`);
+  }
+  const { payment_method: paymentMethod } = intent;
+  return {
+    id: intent.id,
+    clientSecret: intent.client_secret,
+    customerId: intent.customer,
+    status,
+    // 没 expand 时是 id 字符串；succeeded 之前为 null
+    ...(typeof paymentMethod === "string" ? { paymentMethodId: paymentMethod } : {}),
+  };
+}
+
+/**
+ * 付款方式转对外摘要：只挑品牌与末 4 位，完整 PaymentMethod 带账单
+ * 地址、指纹等敏感字段，不出端口（#1122）。本平台只绑卡与
+ * NZ BECS Direct Debit（ADR 0010），别的类型读不出摘要就抛错。
+ */
+function toPaymentMethodSummary(
+  paymentMethod: Stripe.PaymentMethod,
+): PaymentMethodSummary {
+  if (paymentMethod.type === "card") {
+    const { card } = paymentMethod;
+    if (card == null) {
+      throw new Error(`PaymentMethod ${paymentMethod.id} has no card details`);
+    }
+    return { type: "card", brand: card.brand, last4: card.last4 };
+  }
+  if (paymentMethod.type === "nz_bank_account") {
+    const { nz_bank_account: bank } = paymentMethod;
+    if (bank == null) {
+      throw new Error(
+        `PaymentMethod ${paymentMethod.id} has no nz_bank_account details`,
+      );
+    }
+    return { type: "nz_bank_account", last4: bank.last4 };
+  }
+  throw new Error(
+    `unsupported payment method type: ${String(paymentMethod.type)}`,
+  );
+}
+
+/**
+ * 错误码取法（#1122）：decline_code，没有时取 code，不取 message。
+ * SDK 把缺 decline_code 的卡错误归一成空串，两种「没有」都要落到 code；
+ * 两者都没有时返回 undefined。抛出的 StripeCardError 与意图上的
+ * last_payment_error 共用这一条规则。
+ */
+function declineCodeOf(error: {
+  decline_code?: string | null;
+  code?: string | null;
+}): string | undefined {
+  return error.decline_code || error.code || undefined;
+}
+
+/**
+ * 发卡行要求验证的错误码。依据 Stripe 文档「Charge a saved card
+ * off-session」与 sandbox 实跑（#1122 审查）：off_session + confirm 的
+ * 扣款被要求 3DS 验证时，Stripe 不会让意图停在 requires_action，而是
+ * 回 402 StripeCardError，code 与 decline_code 都是
+ * authentication_required，错误上带的 PaymentIntent 状态是
+ * requires_payment_method（与普通被拒同一状态）。只有靠这个码才能把
+ * 「要求验证」与「被拒」分开。
+ */
+const AUTHENTICATION_REQUIRED = "authentication_required";
+
+function isAuthenticationRequired(
+  error: Stripe.errors.StripeCardError,
+): boolean {
+  return (
+    error.code === AUTHENTICATION_REQUIRED ||
+    error.decline_code === AUTHENTICATION_REQUIRED
+  );
+}
+
+/**
+ * 离线扣款被发卡行拒绝是业务结果，不是异常（#1122 决定 A）：从
+ * StripeCardError 提取错误码（decline_code，没有时取 code，不取
+ * message）交回状态，并标出是否「要求验证」。错误上没带 PaymentIntent
+ * （如构造不出对象）时返回 undefined，调用方照旧抛。
+ */
+function declinedIntentFromCardError(error: unknown):
+  | {
+      intent: Stripe.PaymentIntent;
+      declineCode: string;
+      authenticationRequired: boolean;
+    }
+  | undefined {
+  if (!(error instanceof Stripe.errors.StripeCardError)) {
+    return undefined;
+  }
+  const { payment_intent: paymentIntent } = error;
+  if (!paymentIntent || typeof paymentIntent === "string") {
+    return undefined;
+  }
+  const declineCode = declineCodeOf(error);
+  if (declineCode === undefined) {
+    return undefined;
+  }
+  return {
+    intent: paymentIntent,
+    declineCode,
+    authenticationRequired: isAuthenticationRequired(error),
+  };
 }
 
 /**
@@ -50,12 +173,17 @@ function toPaymentIntentInfo(intent: Stripe.PaymentIntent): PaymentIntentInfo {
   if (!isPortStatus(status)) {
     throw new Error(`unexpected PaymentIntent status: ${status}`);
   }
+  // 读回时也带上最近一次付款错误的码，与 Fake 一致（审查意见）
+  const declineCode = intent.last_payment_error
+    ? declineCodeOf(intent.last_payment_error)
+    : undefined;
   return {
     id: intent.id,
     jobId,
     amount: intent.amount,
     status,
     clientSecret: intent.client_secret ?? null,
+    ...(declineCode !== undefined ? { declineCode } : {}),
   };
 }
 
@@ -90,19 +218,49 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
         automatic_payment_methods: { enabled: true },
       };
       if (input.customer) {
-        // Organization 共享付款方式的离线扣款（ADR 0010）
+        // Organization 共享付款方式的离线扣款（ADR 0010）。换掉
+        // automatic_payment_methods：它开着时 confirm 必须带 return_url，
+        // 离线扣款没有回跳页
         params.customer = input.customer.customerId;
         params.payment_method = input.customer.paymentMethodId;
         params.off_session = true;
         params.confirm = true;
+        delete params.automatic_payment_methods;
+        // 与绑定时一致：卡与 NZ BECS Direct Debit（本 SDK 的 API 版本里
+        // 限制付款方式的参数叫 allowed_payment_method_types）
+        params.allowed_payment_method_types = ["card", "nz_bank_account"];
       }
-      const intent = await stripe.paymentIntents.create(params, {
-        // 幂等键就是 jobId：同一个 Job 重复创建返回同一个 PaymentIntent。
-        // Stripe 幂等键缓存 24 小时，之后同键会真的重建，调用方不能
-        // 依赖它做更长期的去重
-        idempotencyKey: input.jobId,
-      });
-      return toPaymentIntentInfo(intent);
+      try {
+        const intent = await stripe.paymentIntents.create(params, {
+          // 幂等键就是 jobId：同一个 Job 重复创建返回同一个 PaymentIntent。
+          // Stripe 幂等键缓存 24 小时，之后同键会真的重建，调用方不能
+          // 依赖它做更长期的去重
+          idempotencyKey: input.jobId,
+        });
+        return toPaymentIntentInfo(intent);
+      } catch (error) {
+        // 被拒转状态不抛（#1122）：off_session 确认失败时 Stripe 在
+        // StripeCardError 上带被拒后的 PaymentIntent，状态总是
+        // requires_payment_method。网络错误等非卡错误照旧抛
+        const declined = declinedIntentFromCardError(error);
+        if (declined === undefined) {
+          throw error;
+        }
+        const info = {
+          ...toPaymentIntentInfo(declined.intent),
+          declineCode: declined.declineCode,
+        };
+        // 要求验证归一成端口的 requires_action（见 AUTHENTICATION_
+        // REQUIRED 的注释）：Stripe 原样返回的 requires_payment_method
+        // 分不出「被拒」与「要求验证」。只归一本次创建的返回值，
+        // getPaymentIntent 读回的仍是 Stripe 上的真实状态
+        // （requires_payment_method + declineCode authentication_required），
+        // 待付款超时对账按它判失败，不会永远停在「待验证」
+        if (declined.authenticationRequired) {
+          return { ...info, status: "requires_action" };
+        }
+        return info;
+      }
     },
 
     async getPaymentIntent(id: string): Promise<PaymentIntentInfo> {
@@ -141,6 +299,46 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
         { idempotencyKey: input.idempotencyKey },
       );
       return { reference: refund.id };
+    },
+
+    // #1122：Organization 绑定付款方式（ADR 0010）。每个 Organization
+    // 一个 Customer，去重由调用方负责；metadata 记 organizationId 备查。
+    async createCustomer(input: {
+      organizationId: string;
+    }): Promise<{ customerId: string }> {
+      const customer = await stripe.customers.create({
+        metadata: { organizationId: input.organizationId },
+      });
+      return { customerId: customer.id };
+    },
+
+    async createSetupIntent(customerId: string): Promise<SetupIntentInfo> {
+      const intent = await stripe.setupIntents.create({
+        customer: customerId,
+        // 绑定的目的就是取得离线扣款授权（ADR 0010）
+        usage: "off_session",
+        // 平台只绑卡与 NZ BECS Direct Debit；Stripe 里 NZ BECS 的类型
+        // 是 nz_bank_account，不是 au_becs_debit（本 SDK 的 API 版本里
+        // 限制付款方式的参数叫 allowed_payment_method_types）
+        allowed_payment_method_types: ["card", "nz_bank_account"],
+      });
+      return toSetupIntentInfo(intent);
+    },
+
+    async getSetupIntent(id: string): Promise<SetupIntentInfo> {
+      return toSetupIntentInfo(await stripe.setupIntents.retrieve(id));
+    },
+
+    async getPaymentMethodSummary(
+      paymentMethodId: string,
+    ): Promise<PaymentMethodSummary> {
+      return toPaymentMethodSummary(
+        await stripe.paymentMethods.retrieve(paymentMethodId),
+      );
+    },
+
+    async detachPaymentMethod(paymentMethodId: string): Promise<void> {
+      await stripe.paymentMethods.detach(paymentMethodId);
     },
   };
 }
