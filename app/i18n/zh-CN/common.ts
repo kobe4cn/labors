@@ -48,7 +48,7 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.expired": "已过期",
   "common.status.rejected": "已拒绝",
   "common.status.disputed": "争议中",
-  "common.status.withdrawn": "已免责退出",
+  "common.status.withdrawn": "已退出",
   "common.status.pendingPayment": "待付款",
   "common.status.paymentFailed": "支付失败",
   // 价格
