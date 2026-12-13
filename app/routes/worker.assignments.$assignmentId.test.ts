@@ -3004,6 +3004,7 @@ describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399�
     await marketplace.proposeVariation("worker-1", checkedIn.id, {
       amount: 5000,
       note: { text: "Tap replacement", lang: "zh-CN" },
+      noteEn: "Tap replacement",
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -3025,7 +3026,11 @@ describe("/worker/assignments/:assignmentId loader：待批准 Variation（#399�
     const proposed = await marketplace.proposeVariation(
       "worker-1",
       checkedIn.id,
-      { amount: 5000, note: { text: "Tap replacement", lang: "zh-CN" } },
+      {
+        amount: 5000,
+        note: { text: "Tap replacement", lang: "zh-CN" },
+        noteEn: "Tap replacement",
+      },
     );
     // Check-in 后取消（#632）只把 Assignment 转 withdrawn、不动 variations：
     // 直接造出取消后的状态

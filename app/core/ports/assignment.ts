@@ -43,6 +43,12 @@ export interface Variation {
   status: VariationStatus;
   note: LocalizedText;
   proposedAt: Date;
+  /**
+   * 原文不是英文时的英文译文（#809、#931）：有约束力的版本，
+   * 提出（proposeVariation）时就写入，审批与后续读取都以它为准；
+   * 原文是英文时无此键。
+   */
+  noteEn?: string;
   /** 批准 / 拒绝的时刻；仍为 pending 时无此键。 */
   respondedAt?: Date;
   /**

@@ -1,15 +1,20 @@
 // Variation 提出被拒的错误类（#642，规则定于 #530）：同一 Assignment
 // 已批准 + 待批准 + 本笔的追加金额（只算 Job 价格部分，不含 Service
 // Fee——ADR 0004 价格分列）超过该 Job 的 Job 价格时，由 Core 命令
-// proposeVariation 在写库前抛出。错误码固定、不拼任何提交值——金额
+// proposeVariation 在写库前抛出。#931 起多一种拒绝：说明原文不是英文、
+// 又没有非空的英文译文 noteEn 时，抛 englishVersionUnavailable（有约束力
+// 的版本拿不到，#809 决定 A）。错误码固定、不拼任何提交值——金额
 // 与说明是用户内容，错误响应与日志都不得回显。Worker 页面的提示
 // （目前经 conflictOrRethrow 变 500）在 #530 拆出的页面票处理。
 
 /** Variation 提出被拒的错误码（GLOSSARY：Variation）。 */
-export type VariationRejectedCode = "cumulativeCapExceeded";
+export type VariationRejectedCode =
+  | "cumulativeCapExceeded"
+  | "englishVersionUnavailable";
 
 const VARIATION_REJECT_MESSAGES: Record<VariationRejectedCode, string> = {
   cumulativeCapExceeded: "cumulative variation amount exceeds the job price",
+  englishVersionUnavailable: "english version of the note is unavailable",
 };
 
 /**
