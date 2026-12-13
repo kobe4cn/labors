@@ -380,12 +380,17 @@ describe("/account action 400：不回显提交的姓名原文（ADR 0013）", (
   });
 
   it("渲染出的错误提示存在且唯一，页面不含提交串", async () => {
-    const { loader, Page, commitLogin } = await loadRoute();
+    const { loader, action, Page, commitLogin } = await loadRoute();
     await seedWithName("worker-1", "worker");
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
     const loaderData = await loader(loaderArgs({ Cookie: cookie }));
+    // 用 action 真实返回的载荷渲染：action 若把提交值塞进 400 载荷、页面
+    // 又拿它回填，这里会变红。
+    const result = (await action(
+      actionArgs(nameForm(submitted), { Cookie: cookie }),
+    )) as ActionData;
 
-    const html = renderPage(Page, loaderData, { error: "tooLong" });
+    const html = renderPage(Page, loaderData, result.data);
 
     // 错误提示存在且唯一（按字典固定文案计数，不在整页里碰运气）。
     expect(html).toContain("aria-live=\"polite\"");
