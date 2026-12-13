@@ -3383,9 +3383,11 @@ test.describe.serial("主链路", () => {
     page,
   }) => {
     await login(page, "+64210000005", "/operator/jobs");
-    // 自备一张单（同 #301 的 timeline job）：标题链接按名点进详情，
-    // 不依赖夹具此前发布的单还在列表首位。
+    // 自备一张单（同 #301 的 timeline job），让 worker-1 抢掉：详情页的
+    // 「当前接单工人」小节只在已有 Assignment 时渲染。标题链接按名点进
+    // 详情，不依赖夹具此前发布的单还在列表首位。
     const zhJob = await publishE2eJob("requester-1", "E2E operator jobs zh-CN");
+    await grab("worker-1", zhJob.id);
     await switchLang(page, "zh-CN", "/operator/jobs");
     await expect(
       page.getByRole("columnheader", { name: "工单价格" }),
