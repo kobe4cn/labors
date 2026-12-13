@@ -3550,16 +3550,16 @@ test.describe.serial("主链路", () => {
     await expect(page.getByLabel("Home suburb")).toBeVisible();
   });
 
-  // #797（外壳导航 1/3）：收入没有页面，底栏入口先隐藏——只剩 Jobs /
-  // Assignments / Me 三项链接、没有禁用项；页头标题按栏目切换：
-  //「我的工单」页显示 Assignments（与底栏当前项一致），可抢列表仍是 Jobs。
-  test("Worker 外壳导航：底栏三项无禁用项，页头标题按栏目切换（#797）", async () => {
+  // 外壳导航 1/3（#797 起底栏不留禁用项；#910 恢复收入入口）：底栏 Jobs /
+  // Assignments / Earnings / Me 四项链接、没有禁用项；页头标题按栏目
+  // 切换：「我的工单」页显示 Assignments（与底栏当前项一致），收入页
+  // 顶栏显示 Earnings 且底栏当前项是收入。
+  test("Worker 外壳导航：底栏四项无禁用项，页头标题按栏目切换（#910）", async () => {
     const page = workerPage!;
     await page.goto("/worker/jobs");
 
     const nav = page.locator("nav[aria-label]");
-    await expect(nav.getByRole("link")).toHaveCount(3);
-    await expect(nav.getByText("Earnings")).toHaveCount(0);
+    await expect(nav.getByRole("link")).toHaveCount(4);
     await expect(nav.locator("[aria-disabled]")).toHaveCount(0);
 
     await page.goto("/worker/assignments");
@@ -3567,6 +3567,13 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Assignments", exact: true }),
     ).toHaveAttribute("aria-current", "page");
+
+    // #910：从底栏「Earnings」进收入页，URL、当前项与页头标题都对上。
+    const earnings = nav.getByRole("link", { name: "Earnings", exact: true });
+    await earnings.click();
+    await expect(page).toHaveURL(/\/worker\/earnings$/);
+    await expect(earnings).toHaveAttribute("aria-current", "page");
+    await expect(page.locator("header h1")).toHaveText("Earnings");
   });
 
   // #798（外壳导航 2/3）：Assignment 详情的返回按钮改成返回「我的工单」
@@ -4118,8 +4125,9 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页按 URL 直开
-  //（导航入口是 #910）。跑到这里主链路的钱况：worker-1 第一张 Job 已验收
+  // #686 拆 1/3（票面 Browser check 的沉淀）：Worker 收入页（#910 起可从
+  // 底栏「Earnings」进入，仍按 URL 直开验证页面本身）。跑到这里主链路
+  // 的钱况：worker-1 第一张 Job 已验收
   // 且 #376 已执行 Payout（实付 10766、扣回 1234 全部还清欠款）；名下还
   // 挂着七张没结的单——race / forms / delivery / stale / timeline 五张
   // 进行中、dispute 一张 disputed、variation 一张 checkedIn 且加价 5000，
@@ -4131,9 +4139,10 @@ test.describe.serial("主链路", () => {
     const page = workerPage!;
     await page.goto("/worker/earnings");
 
+    // #910 起外壳顶栏的 h1 也是本页标题：顶栏与页面 PageHeader 各一个。
     await expect(
-      page.getByRole("heading", { name: "Earnings", exact: true }),
-    ).toBeVisible();
+      page.getByRole("heading", { level: 1, name: "Earnings" }),
+    ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
     // disputed 的单仍在锁定中；欠款已被 #376 的 Payout 扣清：没有
     // 「未结 Recovery」这一项。
@@ -4158,9 +4167,10 @@ test.describe.serial("主链路", () => {
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;
     await worker2.goto("/worker/earnings");
+    // 同上：顶栏与页内各一个 Earnings h1。
     await expect(
-      worker2.getByRole("heading", { name: "Earnings", exact: true }),
-    ).toBeVisible();
+      worker2.getByRole("heading", { level: 1, name: "Earnings" }),
+    ).toHaveCount(2);
     const worker2Cards = worker2.locator("div.grid > div");
     await expect(worker2Cards).toHaveCount(3);
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");

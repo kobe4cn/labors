@@ -3,8 +3,7 @@
 // app/worker/earnings.ts 的纯函数里，loader 只取数（listAssignments /
 // listLedgerEntries / listPayouts）并只下发它的返回对象加 lang——账本
 // 条目、余额表、批次的 reference / operatorId 都不下发（金额是敏感数
-// 据，也不写日志）。本票不做导航入口与外壳页头（#910），直接 URL 访问；
-// 多实例约定：不缓存，每次请求现算。
+// 据，也不写日志）。多实例约定：不缓存，每次请求现算。
 import { useLoaderData } from "react-router";
 import type { Route } from "./+types/worker.earnings";
 
