@@ -423,23 +423,32 @@ describe("parseAdditionalBonusAmount × 恶意输入用例集", () => {
     );
   });
 
-  it.each(slashBackslash)("$label：抛 AdditionalBonusInputError", ({ value }) => {
-    expect(() => parseAdditionalBonusAmount(value)).toThrow(
-      AdditionalBonusInputError,
-    );
-  });
+  it.each(slashBackslash)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
 
-  it.each(protocolAndAt)("$label：抛 AdditionalBonusInputError", ({ value }) => {
-    expect(() => parseAdditionalBonusAmount(value)).toThrow(
-      AdditionalBonusInputError,
-    );
-  });
+  it.each(protocolAndAt)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
 
-  it.each(nonAsciiLookalikes)("$label：抛 AdditionalBonusInputError", ({ value }) => {
-    expect(() => parseAdditionalBonusAmount(value)).toThrow(
-      AdditionalBonusInputError,
-    );
-  });
+  it.each(nonAsciiLookalikes)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
 
   it.each(emptyAndLong)("$label：抛 AdditionalBonusInputError", ({ value }) => {
     expect(() => parseAdditionalBonusAmount(value)).toThrow(
@@ -447,13 +456,14 @@ describe("parseAdditionalBonusAmount × 恶意输入用例集", () => {
     );
   });
 
-  it.each(nonStrings)("$label：抛 AdditionalBonusInputError，不抛 TypeError", ({
-    value,
-  }) => {
-    expect(() => parseAdditionalBonusAmount(value)).toThrow(
-      AdditionalBonusInputError,
-    );
-  });
+  it.each(nonStrings)(
+    "$label：抛 AdditionalBonusInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
 
   it("边界：0 与负数拒绝，上限恰好放行，超出拒绝；错误带 code amount", () => {
     let caught: unknown;
@@ -518,18 +528,19 @@ describe("validateAdditionalBonusReason × 恶意输入用例集", () => {
     );
   });
 
-  it.each(nonStrings)("$label：抛 AdditionalBonusInputError，不抛 TypeError", ({
-    value,
-  }) => {
-    expect(() => validateAdditionalBonusReason(value)).toThrow(
-      AdditionalBonusInputError,
-    );
-  });
+  it.each(nonStrings)(
+    "$label：抛 AdditionalBonusInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => validateAdditionalBonusReason(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
 
   it("501 字抛错、500 字放行；TAB/LF/CR 原样保留在返回值里（两端空白 trim）", () => {
-    expect(() =>
-      validateAdditionalBonusReason("あ".repeat(501)),
-    ).toThrow(AdditionalBonusInputError);
+    expect(() => validateAdditionalBonusReason("あ".repeat(501))).toThrow(
+      AdditionalBonusInputError,
+    );
     expect(validateAdditionalBonusReason("あ".repeat(500))).toHaveLength(500);
     const withNewlines = "第一行\n第二行\t缩进\r\n";
     // 首尾空白（含结尾的 CRLF）按入库口径 trim，中间的 TAB/LF/CR 保留

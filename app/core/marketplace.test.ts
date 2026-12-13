@@ -9666,12 +9666,17 @@ describe("grantAdditionalBonus（#161）", () => {
 
     // 应付 2_000，扣 min(8_000, floor(2_000 / 2)) = 1_000
     expect(payout.lines).toEqual([
-      { workerId: "w1", amount: 1_000, reference: "payout-1", recovered: 1_000 },
+      {
+        workerId: "w1",
+        amount: 1_000,
+        reference: "payout-1",
+        recovered: 1_000,
+      },
     ]);
     // 扣回的账照常记：PAYABLE:w1 → RECOVERY:w1
-    expect(
-      balances(await marketplace.getLedger()).get("RECOVERY:w1"),
-    ).toBe(-7_000);
+    expect(balances(await marketplace.getLedger()).get("RECOVERY:w1")).toBe(
+      -7_000,
+    );
   });
 
   it("金额不合格（0 / 负数 / 超上限 / 非十进制 / 非字符串）抛 AdditionalBonusInputError，账本与 Bonus 记录不变", async () => {
@@ -9728,7 +9733,12 @@ describe("grantAdditionalBonus（#161）", () => {
       ).rejects.toThrow(/invalid id shape/);
     }
     await expect(
-      marketplace.grantAdditionalBonus("op-1", "no-such-worker", "20.00", "加班"),
+      marketplace.grantAdditionalBonus(
+        "op-1",
+        "no-such-worker",
+        "20.00",
+        "加班",
+      ),
     ).rejects.toBeInstanceOf(AdditionalBonusWorkerNotFoundError);
     // 角色不符：Requester / Operator 都不能收 Bonus
     for (const workerId of ["someone", "op-9"]) {

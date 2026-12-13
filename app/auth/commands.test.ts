@@ -5929,9 +5929,8 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
     ] as const;
     for (const [label, user] of denied) {
       const commands = commandsFor(user, marketplace);
-      await expectForbidden(
-        `${label} 发放 Additional Bonus`,
-        () => commands.grantAdditionalBonus("worker-1", "10.00", "加班"),
+      await expectForbidden(`${label} 发放 Additional Bonus`, () =>
+        commands.grantAdditionalBonus("worker-1", "10.00", "加班"),
       );
     }
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
@@ -5951,25 +5950,14 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
       marketplace,
     );
 
-    await expectStatus(
-      "workerId 指向 Requester 得 404",
-      404,
-      () =>
-        financeOperator.grantAdditionalBonus(
-          USERS.requester.id,
-          "10.00",
-          "加班",
-        ),
+    await expectStatus("workerId 指向 Requester 得 404", 404, () =>
+      financeOperator.grantAdditionalBonus(USERS.requester.id, "10.00", "加班"),
     );
-    await expectStatus(
-      "金额为 0 得 400",
-      400,
-      () => financeOperator.grantAdditionalBonus("worker-1", "0", "加班"),
+    await expectStatus("金额为 0 得 400", 400, () =>
+      financeOperator.grantAdditionalBonus("worker-1", "0", "加班"),
     );
-    await expectStatus(
-      "原因只有空白得 400",
-      400,
-      () => financeOperator.grantAdditionalBonus("worker-1", "10.00", "  "),
+    await expectStatus("原因只有空白得 400", 400, () =>
+      financeOperator.grantAdditionalBonus("worker-1", "10.00", "  "),
     );
     // 404 / 400 都不写 Bonus 记录
     expect(await repo.listAdditionalBonuses()).toEqual([]);

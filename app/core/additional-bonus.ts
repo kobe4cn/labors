@@ -85,9 +85,7 @@ export function isAdditionalBonusInputError(
   if (error instanceof AdditionalBonusInputError) {
     return true;
   }
-  return (
-    error instanceof Error && error.name === "AdditionalBonusInputError"
-  );
+  return error instanceof Error && error.name === "AdditionalBonusInputError";
 }
 
 /**
@@ -117,8 +115,7 @@ export function parseAdditionalBonusAmount(input: unknown): Cents {
  * 不能比表单严），其余 C0 与 DEL 拒绝——NUL 进 PostgreSQL 会
  * invalid byte sequence 500。
  */
-const REASON_CONTROL_CHARS =
-  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const REASON_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 
 /**
  * 校验 Operator 填写的发放原因（外部输入，#1018）：trim 后非空、
@@ -148,4 +145,3 @@ export function validateAdditionalBonusReason(input: unknown): string {
   }
   return text;
 }
-
