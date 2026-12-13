@@ -541,6 +541,20 @@ describe("/worker/jobs/:jobId 渲染：开放阶段（#744）", () => {
     expect(html).not.toContain("已被抢走");
   });
 
+  it("已被抢走但仍在 Priority Window（taken 且 opensAt 非 null）：taken 优先，只显示「Already grabbed」、没有 Opens in", () => {
+    // 票面 Watch out：别人在窗口内抢走后 Job 不再 open，窗口可能还没
+    // 结束；BottomAction 里 taken 要先于 waiting 提示。
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
+    const html = renderDetail(
+      { ...DETAIL, taken: true, status: "grabbed", opensAt: OPENS_AT },
+      "en",
+    );
+
+    expect(html.match(/Already grabbed/g)).toHaveLength(1);
+    expect(html).not.toContain("Opens in");
+  });
+
   it("可抢（opensAt null）：没有提示，抢单按钮可点（有 form）", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2027-01-10T08:50:00.000Z"));
