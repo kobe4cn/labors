@@ -66,6 +66,10 @@
 //   按不存在处理，不向 Worker 透露被 Block）：不出现在可抢列表、getJob /
 //   grab 与不存在同样 undefined / 404，本单 Worker 例外（自己已接下的
 //   那一单仍可见，#738 的决定）；Requester / Operator 不受影响。
+//   Favorite 专属期内其他 Worker 同口径（#742，判定在 marketplace 的
+//   openPhaseAccessFor，mark 查询与 Block 共用）：非 Favorite 看不到、
+//   grab 404；Priority Window 内的 waiting 本票仍可见、可 Grab（拒绝
+//   在 #743）；本单 Worker 例外同样适用。
 //   getJobContact 只有 Worker 能调（#508）：
 //   本单 Worker 在 Acceptance 前、Dispute 未结案时拿到地址与联系电话
 //   （电话按 #10 人的决定取 publishedBy / requester 用户），其余情况
@@ -747,14 +751,23 @@ export function commandsFor(
     // 本单 Worker 例外（#387）：Grab 之后即使改了 Service Area 也能看到
     // 自己那张单（worker.assignments.$assignmentId 依赖这一点）。Block
     // 只挡「别人的单」（#874，#738 的决定）：判断放在同一个 if 里，被
-    // 该 Requester 标为 Block 的 Worker 自己已接下的那一单不受影响。
+    // 该 Requester 标为 Block 的 Worker 自己已接下的那一单不受影响
+    //（Favorite 专属期同理，#742：已接下的单不走阶段判定）。
     if (user.role === "worker" && assignment?.workerId !== user.id) {
-      const [profile, { isJobVisibleToWorker }, blocked] = await Promise.all([
+      const [profile, { isJobVisibleToWorker }, mark] = await Promise.all([
         marketplace.getWorkerProfile(user.id),
         import("../core/worker-visibility"),
-        marketplace.isBlockedBy(job.requesterId, user.id),
+        marketplace.requesterMarkFor(job.requesterId, user.id),
       ]);
-      if (blocked || !isJobVisibleToWorker(profile, job)) {
+      // 先 Block 再阶段（#742）：block 同 #874 按不存在处理；剩下的交
+      // 给开放阶段判定，hidden（Favorite 专属期内的非 Favorite）与
+      // Block 同样 undefined，waiting（Priority Window）本票仍可见。
+      if (
+        mark === "block" ||
+        !isJobVisibleToWorker(profile, job) ||
+        (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind ===
+          "hidden"
+      ) {
         return undefined;
       }
     }
@@ -799,20 +812,32 @@ export function commandsFor(
     // Block 过滤（#874，ADR 0009：被 Block 的 Requester 的 Job 按不存在
     // 处理）：按 job.requesterId 查标记（与标记的 owner 同口径，ADR
     // 0007——Organization 的标记写进来就自动对 Member 发布的 Job 生效）。
-    // 同一请求里每个 requesterId 只查一次：局部 Map 存进行中的 Promise；
-    // 不跨请求缓存（多实例约定，取消 Block 要立即生效）。
-    const blockedBy = new Map<string, Promise<boolean>>();
-    const isBlockedRequester = (requesterId: string): Promise<boolean> => {
-      let check = blockedBy.get(requesterId);
-      if (check === undefined) {
-        check = marketplace.isBlockedBy(requesterId, user.id);
-        blockedBy.set(requesterId, check);
+    // #742 起同一次查询还要喂开放阶段判定（favorite / block / 无标记），
+    // 所以缓存的是标记本身。同一请求里每个 requesterId 只查一次：局部
+    // Map 存进行中的 Promise；不跨请求缓存（多实例约定，取消 Block 要
+    // 立即生效）。
+    const marks = new Map<string, Promise<RequesterMarkKind | undefined>>();
+    const markOf = (
+      requesterId: string,
+    ): Promise<RequesterMarkKind | undefined> => {
+      let mark = marks.get(requesterId);
+      if (mark === undefined) {
+        mark = marketplace.requesterMarkFor(requesterId, user.id);
+        marks.set(requesterId, mark);
       }
-      return check;
+      return mark;
     };
     const allowed: Job[] = [];
     for (const job of visible) {
-      if (!(await isBlockedRequester(job.requesterId))) {
+      const mark = await markOf(job.requesterId);
+      // 先 Block 再阶段（#742）：hidden（Favorite 专属期内的非
+      // Favorite）与 Block 同样按不存在滤掉；waiting（Priority
+      // Window）本票仍可见，Grab 的拒绝在 #743。
+      if (
+        mark !== "block" &&
+        (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind !==
+          "hidden"
+      ) {
         allowed.push(job);
       }
     }
@@ -974,11 +999,20 @@ export function commandsFor(
       if (
         job === undefined ||
         hiddenFromWorker(job) ||
-        !isJobVisibleToWorker(profile, job) ||
-        // Block 门禁（#874）：与列表 / 详情同口径，被该 Job 的 Requester
-        // 标为 Block 的 Worker 按不存在处理（ADR 0009，不泄露被 Block）。
-        // 放在 marketplace.grab 之前拒绝，Job 状态才不变。
-        (await marketplace.isBlockedBy(job.requesterId, user.id))
+        !isJobVisibleToWorker(profile, job)
+      ) {
+        throw data(null, { status: 404 });
+      }
+      // Block 门禁（#874）与开放阶段（#742）同口径：被该 Job 的 Requester
+      // 标为 Block、或处在 Favorite 专属期内的非 Favorite，都按不存在
+      // 处理（ADR 0009，不泄露被 Block / 还没轮到）。同样放在
+      // marketplace.grab 之前拒绝，Job 状态才不变。waiting（Priority
+      // Window）本票不挡，拒绝留给 #743。
+      const mark = await marketplace.requesterMarkFor(job.requesterId, user.id);
+      if (
+        mark === "block" ||
+        (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind ===
+          "hidden"
       ) {
         throw data(null, { status: 404 });
       }

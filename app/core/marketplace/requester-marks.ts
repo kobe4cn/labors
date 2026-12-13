@@ -2,10 +2,14 @@
 // 「Favorite」「Block」）。存储与端口在 #735（requester_worker_marks），
 // 本模块是命令层：目标是 Worker 账号才写库，不满足不写（fake 的
 // setRequesterMark 不查外键，PG 会报 23503，所以必须先 getUser）。
+// #742 起还挂开放阶段的读取侧判定（openPhaseAccessFor）：命令层拿不到
+// repo 和 clock，所以放在 Marketplace 这里（mark 查询与 Block 判定共用）。
 
 import { isPlausibleUserId } from "../ids";
-import type { Repository } from "../ports";
+import { openPhaseAccess, type OpenPhaseAccess } from "../open-phase-access";
+import type { Job, Repository } from "../ports";
 import type { RequesterMark, RequesterMarkKind } from "../ports/open-phase";
+import { tierForWorker } from "../tier";
 import type { MarketplaceContext } from "./context";
 
 /**
@@ -66,10 +70,30 @@ export interface RequesterMarkCommands {
   /** ownerId 名下的全部标记，按 workerId 升序（端口契约，#873），不再排序。 */
   listWorkerMarks(ownerId: string): Promise<RequesterMark[]>;
   /**
-   * worker 是否被 ownerId 标了 Block（#874 的可见性过滤用）：
-   * (ownerId, workerId) 精确匹配，favorite 与无标记都算未挡。
+   * worker 被 ownerId 标的标记（#742）：把 favorite / block / 无标记
+   * 区分开——命令层先判 block、再把剩下的连同阶段一起交给
+   * openPhaseAccessFor（Favorite 专属期判定要知道是不是 favorite），
+   * getRequesterMark 直转。
    */
-  isBlockedBy(ownerId: string, workerId: string): Promise<boolean>;
+  requesterMarkFor(
+    ownerId: string,
+    workerId: string,
+  ): Promise<RequesterMarkKind | undefined>;
+  /**
+   * worker 在这张 Job 的开放阶段里处于什么位置（#742）：读
+   * job_open_phases（没有记录按直接公开处理，#742 的约定），按当前
+   * 时刻折算成 hidden / waiting / open（openPhaseAccess）。mark 是
+   * owner（job.requesterId 同口径，ADR 0007）名下的标记，调用方一次
+   * 查出后 Block 判定与这里共用，不再单独查库。Tier 只在 Priority
+   * Window 内、mark 不是 favorite 时才读（tierForWorker 每次 3 次库
+   * 查，可抢列表里每张 Job 都要走这里）；senior / certified 算有
+   * Priority 资格。
+   */
+  openPhaseAccessFor(
+    job: Job,
+    workerId: string,
+    mark: RequesterMarkKind | undefined,
+  ): Promise<OpenPhaseAccess>;
 }
 
 export function createRequesterMarkCommands(
@@ -89,8 +113,29 @@ export function createRequesterMarkCommands(
     listWorkerMarks(ownerId) {
       return repo.listRequesterMarks(ownerId);
     },
-    async isBlockedBy(ownerId, workerId) {
-      return (await repo.getRequesterMark(ownerId, workerId)) === "block";
+    requesterMarkFor(ownerId, workerId) {
+      return repo.getRequesterMark(ownerId, workerId);
+    },
+    async openPhaseAccessFor(job, workerId, mark) {
+      const phase = await repo.getJobOpenPhase(job.id);
+      const now = ctx.clock.now();
+      if (phase === undefined) {
+        return { kind: "open" };
+      }
+      // Tier 只在 Priority Window 内、非 Favorite 时参与判定：其余时段
+      // 传 false 即可（openPhaseAccess 不会看它），省掉 tierForWorker 的
+      // 3 次库查——可抢列表里每张 Job 都要走这里。
+      const inPriorityWindow =
+        now >= phase.favoriteUntil && now < phase.priorityUntil;
+      let tierAllowsPriority = false;
+      if (inPriorityWindow && mark !== "favorite") {
+        const { tier } = await tierForWorker(repo, workerId, now);
+        tierAllowsPriority = tier === "senior" || tier === "certified";
+      }
+      return openPhaseAccess(phase, now, {
+        isFavorite: mark === "favorite",
+        tierAllowsPriority,
+      });
     },
   };
 }
