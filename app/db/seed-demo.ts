@@ -426,9 +426,11 @@ async function runDemoJob(
 
   // afterPayout 的单：证据与 Acceptance 都放在 Payout（now−15min）之后，
   // 否则收入页上 Acceptance 早于 Payout 记录，前后矛盾。
-  evidenceAt(
-    demo.stage === "accepted" ? (demo.afterPayout ? 10 : 40) : 30,
-  );
+  if (demo.stage === "accepted") {
+    evidenceAt(demo.afterPayout ? 10 : 40);
+  } else {
+    evidenceAt(30);
+  }
   await marketplace.submitCompletionEvidence(worker, assignment.id, {
     photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
     note: en("All done, photos attached."),
