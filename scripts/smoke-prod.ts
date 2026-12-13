@@ -156,6 +156,9 @@ class ProdServer {
   private readonly child: ChildProcess;
   private output = "";
   private exited = false;
+  // stdio 关闭（close 事件）：exit 先于 stdout/stderr 读完触发，要读退出前
+  // 打的日志得等到 close。
+  private closed = false;
   /** 进程退出码（exit 事件的 code）：还在跑是 null，被信号杀死也是 null。 */
   exitCode: number | null = null;
 
@@ -177,6 +180,9 @@ class ProdServer {
     child.on("exit", (code) => {
       this.exited = true;
       this.exitCode = code;
+    });
+    child.on("close", () => {
+      this.closed = true;
     });
   }
 
@@ -243,7 +249,7 @@ class ProdServer {
     throw new Error(`${name} 30 秒内未就绪，服务端日志：\n${server.output}`);
   }
 
-  /** 起一个预期启动即退出的服务（#901 缺配置）：轮询直到进程退出才返回。 */
+  /** 起一个预期启动即退出的服务（#901 缺配置）：轮询到进程退出且日志读完才返回。 */
   static async startExpectingExit(
     name: string,
     port: number,
@@ -256,7 +262,7 @@ class ProdServer {
     // 才打印它的日志。
     servers.push(server);
     for (let i = 0; i < 120; i++) {
-      if (server.exited) {
+      if (server.closed) {
         return server;
       }
       await sleep(250);
