@@ -17,10 +17,10 @@ const zhCN: Record<keyof typeof enOperatorJobs, string> = {
   "operator.jobs.column.category": "Category",
   "operator.jobs.column.location": "地点",
   "operator.jobs.column.timeWindow": "时间窗",
-  "operator.jobs.column.price": "Job 价格",
+  "operator.jobs.column.price": "工单价格",
   "operator.jobs.column.status": "状态",
-  // Worker 是术语表专有词，列表头不与中文拼接（同 credentials 列，#1057）。
-  "operator.jobs.column.worker": "Worker",
+  // 列表头就是一个词「工人」，不与中文拼接（同 credentials 列，#1057）。
+  "operator.jobs.column.worker": "工人",
   "operator.jobs.worker.assigned": "已接单",
   "operator.jobs.worker.none": "未接单",
   "operator.jobs.noCategory": "无 Category",

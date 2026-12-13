@@ -77,6 +77,48 @@ describe("i18n 字典", () => {
     expect(t("zh-CN", "workerOpenPhase.opensInMinutes")).toContain("{minutes}");
   });
 
+  // #1115 拆 3/5（#1170）：Operator Job 列表 / 详情与开放阶段三个字典的
+  // zh-CN 值改用既定译名（工单 / 发单方 / 工人），不再出现英文常用术语。
+  // 键前缀恰好框住这三份字典（operator.payouts 等仍在等后续拆票，不在
+  // 这里检查）；Category、Favorite、Priority Window 等保留的专有词不匹配。
+  it("Operator Job 列表 / 详情与开放阶段的 zh-CN 值不含 Job / Worker / Requester（#1170）", () => {
+    const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
+      key.startsWith("operator.jobs.") ||
+      key.startsWith("operator.jobDetail.") ||
+      key.startsWith("operator.openPhases."),
+    );
+    expect(scoped.length).toBeGreaterThan(0);
+    for (const [key, message] of scoped) {
+      expect(message, `${key} 仍含英文术语`).not.toMatch(/Job|Worker|Requester/);
+    }
+  });
+
+  // #1170：上一条只挡英文残留，这里钉住译名本身（错成别的中文也会红），
+  // 并守住保留英文的 Favorite / Priority Window。
+  it("Operator Job 列表 / 详情与开放阶段的 zh-CN 译名（#1170）", () => {
+    expect(t("zh-CN", "operator.jobs.column.price")).toBe("工单价格");
+    expect(t("zh-CN", "operator.jobs.column.worker")).toBe("工人");
+    expect(t("zh-CN", "operator.jobDetail.section.worker")).toBe(
+      "当前接单工人",
+    );
+    expect(t("zh-CN", "operator.jobDetail.field.price")).toBe("工单价格");
+    expect(t("zh-CN", "operator.openPhases.description")).toBe(
+      "设置新发布的工单先只对该发单方收藏的工人开放多久、再只对高等级工人开放多久，之后才对所有人公开。",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.favoriteHelp")).toBe(
+      "工单发布后的这段时间内，只有该发单方收藏的工人可以抢单。",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.priorityHelp")).toBe(
+      "Favorite 专属期过后的这段时间内，只有高等级工人可以抢单。",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.favorite")).toBe(
+      "Favorite 专属期（分钟）",
+    );
+    expect(t("zh-CN", "operator.openPhases.field.priority")).toBe(
+      "Priority Window（分钟）",
+    );
+  });
+
   // #1163：Requester「我的工单」副标题涵盖 Organization 其他 Member 发的单，
   // 不能再是「你发布的所有工单 / Everything you have posted」的说法。
   it("Requester 我的工单副标题涵盖组织单的中英文案（#1163）", () => {

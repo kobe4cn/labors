@@ -3426,6 +3426,47 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1170：Operator Job 列表 / 详情 zh-CN 术语统一——「Job 价格」→「工单
+  // 价格」、「Worker」→「工人」、详情页「当前接单工人」。同上一条：走真实
+  // /lang action 切语言，断言完切回英文，不把语言偏好漏给后面的步骤。
+  // 表格在 xl（1280）起显示（#1059），桌面视口 1280 宽正好是表格；表头按
+  // 元素断言（#1101），不整页搜「Job / Worker」（工单标题是英文用户内容）。
+  test("Operator Job 列表 / 详情：zh-CN 显示「工单价格」「工人」「当前接单工人」", async ({
+    page,
+  }) => {
+    await login(page, "+64210000005", "/operator/jobs");
+    await switchLang(page, "zh-CN", "/operator/jobs");
+    await expect(
+      page.getByRole("columnheader", { name: "工单价格" }),
+    ).toBeVisible();
+    await expect(page.getByRole("columnheader", { name: "工人" })).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "Category" }),
+    ).toBeVisible();
+    // 旧文案的表头不再出现（只在表头范围里否定，标题列是用户内容不受影响）。
+    await expect(
+      page.getByRole("columnheader", { name: "Job 价格" }),
+    ).toHaveCount(0);
+    await expect(page.getByRole("columnheader", { name: "Worker" })).toHaveCount(0);
+
+    // 详情页：用主链路那张单（此刻 worker-1 抢着、还是 grabbed，见下一条
+    // #301），「当前接单工人」小节只在已有 Assignment 时渲染。不另发单：
+    // 多一张没结的单会改掉后面 Worker 收入页写死的锁定中金额（#686）。
+    await page.goto(`/operator/jobs/${jobId}`);
+    await expect(
+      page.getByRole("heading", { name: "当前接单工人" }),
+    ).toBeVisible();
+    await expect(page.getByText("工单价格", { exact: true })).toBeVisible();
+
+    await switchLang(page, "en", "/operator/jobs");
+    await expect(
+      page.getByRole("columnheader", { name: "Worker" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("columnheader", { name: "Job price" }),
+    ).toBeVisible();
+  });
+
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
   // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
