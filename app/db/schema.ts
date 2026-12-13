@@ -781,6 +781,17 @@ export const organizations = pgTable("organizations", {
   nzbn: text("nzbn").notNull(),
   /** GST 号：可空，8–9 位数字。 */
   gstNumber: text("gst_number"),
+  /**
+   * Stripe Customer id（#1120，ADR 0010）：每个 Organization 一个网关侧
+   * Customer。只存 id（cus_…），不存卡号、银行账号；掩码信息每次从网关
+   * 取。null 表示还没建过 Customer。
+   */
+  stripeCustomerId: text("stripe_customer_id"),
+  /**
+   * 已绑定的付款方式 id（#1120，ADR 0010）。只存 id（pm_…）。null 表示
+   * 没有绑定（或已解绑）；要写本列必须先有 stripeCustomerId。
+   */
+  stripePaymentMethodId: text("stripe_payment_method_id"),
   createdAt: at("created_at"),
 },
 // 存储层兜底（#248）：格式与 core 的 isValidNzbn / isValidGstNumber 一致。
