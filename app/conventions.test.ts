@@ -35,6 +35,10 @@ const JOB_READ_EXEMPT = new Map<string, string>([
   ["routes/requester.jobs.tsx", "requester 自己的页面：列表 loader 直接 repo.listJobs()"],
   ["routes/requester.jobs.$jobId.tsx", "requester 自己的页面：详情 loader 直接 repo.getJob()"],
   [
+    "routes/requester.jobs.$jobId.pay.tsx",
+    "requester 自己的付款页（#1011）：loader 只取 requesterId 对本人做 404 门禁，标题 / 描述 / 地址等 Job 字段一律不下发（页面只展示付款记录的金额）",
+  ],
+  [
     "routes/worker.assignments.tsx",
     "Worker 自己的 Assignment 列表（#300）：门面没有「全部状态 Job」的查询，只取标题且逐字段下发",
   ],

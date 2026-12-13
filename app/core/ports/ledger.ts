@@ -1,5 +1,6 @@
 // 账本的持久化端口 LedgerRepository（#466 从 ports.ts 拆出；条目类型在 ../ledger.ts）。
 
+import type { AdditionalBonus, NewAdditionalBonus } from "../additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 
@@ -22,4 +23,11 @@ export interface LedgerRepository {
   listGatewayRefundEntryIds(): Promise<Set<string>>;
   /** 落一条网关退款记录；同一 ledgerEntryId 重复落幂等，不报错。 */
   recordGatewayRefund(record: GatewayRefundRecord): Promise<void>;
+  /**
+   * 同一事务写一条 additional_bonuses 记录和一条账本条目
+   * `BONUS → PAYABLE:<workerId>`（#1017）：任一步失败两者都不留。
+   */
+  recordAdditionalBonus(
+    bonus: NewAdditionalBonus,
+  ): Promise<{ bonus: AdditionalBonus; entry: LedgerEntry }>;
 }

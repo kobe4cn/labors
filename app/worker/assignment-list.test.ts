@@ -1,18 +1,24 @@
 // Worker「我的工单」列表的分组纯函数（#300）：grabbed / checkedIn /
 // evidenceSubmitted / rejected / disputed 算进行中，accepted 算已完成；
 // 只留本人的 Assignment，标题按 jobId 从 jobs 里取（取不到跳过），
-// 按 grabbedAt 倒序（最新抢的在最前）。
+// 按 grabbedAt 倒序（最新抢的在最前）。#1063：行带 isDelivery（送货类
+// 的 Check-in 是取货，徽章文案不同，见路由层）。
 import { describe, expect, it } from "vitest";
 
 import type {
   Assignment,
   AssignmentStatus,
+  CategorySnapshot,
   Job,
 } from "../core/ports";
 import { isInProgress, workerAssignmentRows } from "./assignment-list";
 
-/** 一张标题固定的 Job（其他字段列表函数用不到，给个最小形状）。 */
-function job(id: string, title: string): Job {
+/**
+ * 一张标题固定的 Job（其他字段列表函数用不到，给个最小形状）。
+ * category 不传时不写键（非送货单）；快照值照预置 delivery 类目
+ * （app/core/category.ts 的 preset）。
+ */
+function job(id: string, title: string, category?: CategorySnapshot): Job {
   return {
     id,
     requesterId: "requester-1",
@@ -25,8 +31,19 @@ function job(id: string, title: string): Job {
     },
     status: "open",
     publishedAt: new Date("2027-01-10T08:00:00Z"),
+    ...(category === undefined ? {} : { category }),
   };
 }
+
+/** 预置 delivery 类目的快照（#1063 的送货判定只看 categoryId）。 */
+const DELIVERY_CATEGORY: CategorySnapshot = {
+  categoryId: "delivery",
+  callOutFee: 4_000,
+  minPhotos: 2,
+  warrantyDays: 0,
+  serviceFeeRate: { bps: 500, fixed: 30 },
+  evidenceType: "pickup-delivery",
+};
 
 /** worker-1 的 Assignment：grabbedAt 由调用方指定（排序断言用）。 */
 function assignment(
@@ -99,13 +116,45 @@ describe("workerAssignmentRows：按状态分组", () => {
       title: "Job 1",
       titleLang: "en",
       status: "grabbed",
+      isDelivery: false,
     });
     expect(rows.completed[0]).toEqual({
       id: "a-6",
       title: "Job 6",
       titleLang: "en",
       status: "accepted",
+      isDelivery: false,
     });
+  });
+});
+
+describe("workerAssignmentRows：送货判定（#1063）", () => {
+  // 同一时刻创建，排除排序干扰，只看 isDelivery。
+  const at = new Date("2027-01-11T08:00:00Z");
+
+  it("送货类 Job 的行带 isDelivery: true，非送货类与没类目的都 false", () => {
+    const jobs = [
+      job("job-d", "Delivery job", DELIVERY_CATEGORY),
+      job("job-g", "Garden job", {
+        ...DELIVERY_CATEGORY,
+        categoryId: "gardening",
+        evidenceType: "before-after",
+      }),
+      job("job-x", "No category job"),
+    ];
+    const assignments = [
+      assignment("a-1", "job-d", "checkedIn", at),
+      assignment("a-2", "job-g", "checkedIn", at),
+      assignment("a-3", "job-x", "checkedIn", at),
+    ];
+
+    const rows = workerAssignmentRows("worker-1", jobs, assignments);
+
+    expect(rows.inProgress.map((row) => [row.id, row.isDelivery])).toEqual([
+      ["a-1", true],
+      ["a-2", false],
+      ["a-3", false],
+    ]);
   });
 });
 

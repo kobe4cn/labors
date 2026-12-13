@@ -11,7 +11,7 @@ import type { GeoFix, LocalizedText } from "./common";
  * → accepted（Acceptance）；
  * rejected / evidenceSubmitted → disputed（Dispute，等 Operator 裁决，见 #22）；
  * checkedIn →（最后一条 Variation 被拒绝后）withdrawn，终态（#402 的
- * withdrawAfterRejectedVariation：免责退出）；
+ * withdrawAfterRejectedVariation：免责退出，Job 同时转 cancelled，#963）；
  * grabbed / checkedIn →（Abandonment，Worker 放弃履约）withdrawn +
  * abandonedAt，终态（#631 的 abandon，见 AssignmentCommands）。
  */
@@ -299,7 +299,9 @@ export interface AssignmentRepository {
    * 状态。Abandonment 走它把 Assignment 置为 withdrawn + abandonedAt：
    * Time Window 开始前 Job 回 open（此后别的 Worker 可再 Grab，靠
    * 部分唯一索引 assignments_job_id_active_unique 兜底），开始后
-   * jobTo 为 expired、退 Secured Amount 净额（含已批准的 Variation）的账本分录一并落库；PostgreSQL 适配器
+   * jobTo 为 expired、退 Secured Amount 净额（含已批准的 Variation）的账本分录一并落库；免责退出
+   * （withdrawAfterRejectedVariation，#963）也走它，jobTo 传
+   * "cancelled"：Job 不重新开放、直接终态；PostgreSQL 适配器
    * 用一个事务（同一连接）实现，fake 在同步段里完成。
    */
   transitionAssignmentAndJobWithEntries(
