@@ -490,6 +490,28 @@ describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => 
       query.mockRestore();
     }
   });
+
+  // 守卫是 isPlausibleUserId 不是 isValidOrgId：种子账号 id 形如
+  // requester-1，不是 UUID，换成只认 UUID 的守卫会让这类用户永远查出 []。
+  it("非 UUID 形状的 userId（requester-1 一类）照样查出所在 Organization", async () => {
+    const user = await repo.createUser({
+      id: "requester-org-1162",
+      phone: "+64211234590",
+      role: "requester",
+    });
+    const org = await repo.createOrganization({
+      name: "非UUID用户组织",
+      nzbn: "9429035681281",
+      createdAt: new Date("2026-01-08T08:00:00.000Z"),
+    });
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: user.id,
+      role: "admin",
+    });
+    const orgs = await repo.listOrganizationsForUser(user.id);
+    expect(orgs.map((o) => o.id)).toEqual([org.id]);
+  });
 });
 
 // clearAssignmentLocations 的 8 列必须全部置 NULL（#462）：读回路径
