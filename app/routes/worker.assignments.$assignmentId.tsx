@@ -76,6 +76,7 @@ import { ConfirmDialog } from "../ui/dialog";
 import { Field, Input, Textarea } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
+import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
@@ -1255,40 +1256,16 @@ export default function WorkerAssignmentPage() {
               {pendingVariation.amount}
             </span>
           </p>
-          {/* 说明（#809 拆 3/3）：有英文版本（noteEn）时以英文为准——主
-              文字显示英文版本并标注，原文（含按阅读者语言的译文）收进
-              「原文」展开区；没有英文版本（原文是英文 / 旧数据）照旧用
-              TranslatedText（原文 + 译文）。TranslatedText 含块级元素和
-              <details>，不能放进 <p>。 */}
+          {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
           <p className="mt-2 text-sm text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.noteLabel")}
           </p>
-          <div className="text-sm">
-            {pendingVariation.noteEn !== undefined ? (
-              <div className="flex flex-col gap-1">
-                <p className="whitespace-pre-line">{pendingVariation.noteEn}</p>
-                <p className="text-xs text-muted-foreground">
-                  {t(lang, "common.translation.englishBinding")}
-                </p>
-                <details>
-                  <summary className="cursor-pointer text-xs text-muted-foreground underline">
-                    {t(lang, "common.translation.original")}
-                  </summary>
-                  <TranslatedText
-                    lang={lang}
-                    original={pendingVariation.note}
-                    translated={pendingVariation.translatedNote}
-                  />
-                </details>
-              </div>
-            ) : (
-              <TranslatedText
-                lang={lang}
-                original={pendingVariation.note}
-                translated={pendingVariation.translatedNote}
-              />
-            )}
-          </div>
+          <VariationNoteText
+            lang={lang}
+            original={pendingVariation.note}
+            noteEn={pendingVariation.noteEn}
+            translated={pendingVariation.translatedNote}
+          />
           <p className="mt-3 text-[13px] text-muted-foreground">
             {t(lang, "worker.assignment.variation.pending.hint")}
           </p>

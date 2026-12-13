@@ -77,6 +77,7 @@ import { Field } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
+import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { StatusBadge } from "../ui/status-badge";
@@ -1040,40 +1041,16 @@ export default function RequesterJobDetailPage() {
               </span>
               <Money cents={variation.amount} lang={lang} />
             </div>
-            {/* 说明（#809 拆 3/3）：有英文版本（noteEn）时以英文为准——
-                主文字显示英文版本并标注，原文（含按阅读者语言的译文）收
-                进「原文」展开区；没有英文版本（原文是英文 / 旧数据）照旧
-                用 TranslatedText（原文 + 译文）。TranslatedText 含块级元素
-                和 <details>，不能放进 <p>。 */}
+            {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
             <p className="mt-2 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.variation.noteLabel")}
             </p>
-            <div className="text-sm">
-              {variation.noteEn !== undefined ? (
-                <div className="flex flex-col gap-1">
-                  <p className="whitespace-pre-line">{variation.noteEn}</p>
-                  <p className="text-xs text-muted-foreground">
-                    {t(lang, "common.translation.englishBinding")}
-                  </p>
-                  <details>
-                    <summary className="cursor-pointer text-xs text-muted-foreground underline">
-                      {t(lang, "common.translation.original")}
-                    </summary>
-                    <TranslatedText
-                      lang={lang}
-                      original={variation.noteText}
-                      translated={variation.translatedNote}
-                    />
-                  </details>
-                </div>
-              ) : (
-                <TranslatedText
-                  lang={lang}
-                  original={variation.noteText}
-                  translated={variation.translatedNote}
-                />
-              )}
-            </div>
+            <VariationNoteText
+              lang={lang}
+              original={variation.noteText}
+              noteEn={variation.noteEn}
+              translated={variation.translatedNote}
+            />
             {pendingVariationFeeCents !== null && (
               <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">
