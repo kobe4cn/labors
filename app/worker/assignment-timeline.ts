@@ -29,8 +29,9 @@ const STEP_LABEL_KEYS = [
  * checkedIn 与 rejected 都是前两步 done、第三步 current，差别只在
  * rejected 的凭证步不该带时间（见上）；evidenceSubmitted 与 disputed
  * 的差别也只在 disputed 的凭证可能根本没交过。withdrawn 是另一个终态
- * （Check-in 后免责退出），同 accepted 一样没有 current；退出时刻只
- * 记在最后一条 Variation 上（Assignment 本身没有字段），时间线不新增节点。
+ * （两个来源：签到前 Abandonment、签到后放弃 / 免责退出），同 accepted
+ * 一样没有 current；签到后放弃 / 免责退出的时刻只记在最后一条 Variation
+ * 上（Assignment 本身没有字段），时间线不新增节点。
  */
 const STATUS_STEPS: Record<
   AssignmentStatus,
@@ -60,12 +61,18 @@ export function assignmentTimeline(
   lang: Lang,
 ): TimelineItem[] {
   const { done, current } = STATUS_STEPS[assignment.status];
+  // 签到前 Abandonment 进入的 withdrawn（#631）没有 checkedInAt：签到
+  // 从没发生过，只有第一步 done。判定用 checkedInAt 而不是 abandonedAt
+  //（签到后放弃也有 abandonedAt，那种情况维持前两步 done）。
+  const preCheckInWithdrawn =
+    assignment.status === "withdrawn" && assignment.checkedInAt === undefined;
+  const doneSteps = preCheckInWithdrawn ? 1 : done;
   const times = stepTimes(assignment);
   return STEP_LABEL_KEYS.map((key, index) => {
     let state: TimelineItem["state"] = "upcoming";
-    if (index < done) state = "done";
+    if (index < doneSteps) state = "done";
     else if (index === current) state = "current";
-    const time = index < done ? times[index] : undefined;
+    const time = index < doneSteps ? times[index] : undefined;
     return {
       label: t(lang, key),
       state,
