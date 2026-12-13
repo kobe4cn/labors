@@ -55,6 +55,15 @@ describe("i18n 字典", () => {
     expect(t("zh-CN", "common.term.grab")).toBe("抢单");
   });
 
+  it("Grab 拒绝文案 priceChanged 的中英文案（#853）", () => {
+    expect(t("en", "worker.jobDetail.grabRejected.priceChanged")).toBe(
+      "The price has changed. Please review the new price before grabbing.",
+    );
+    expect(t("zh-CN", "worker.jobDetail.grabRejected.priceChanged")).toBe(
+      "价格已变更，请确认新价格后再抢",
+    );
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
