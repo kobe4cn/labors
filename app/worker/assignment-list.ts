@@ -1,8 +1,9 @@
 // Worker「我的工单」列表的行数据（#300，design-system/labors/pages/
 // worker.md「我的工单」：进行中 / 已完成两个分段）：从 Repository 的
 // jobs / assignments 汇总。放 app/worker/ 而非 core（ADR 0005：core 保持
-// 领域核心；页面汇总逻辑是展示层关注点）。行只带 id / title / status——
-// Assignment 里的 evidence（照片 ref、备注、定位）等隐私字段不下发。
+// 领域核心；页面汇总逻辑是展示层关注点）。行只带 id / title / status /
+// isDelivery——Assignment 里的 evidence（照片 ref、备注、定位）等
+// 隐私字段不下发。
 import type { Assignment, AssignmentStatus, Job } from "../core/ports";
 
 /** 列表页的一行（只带展示需要的字段）。 */
@@ -15,6 +16,12 @@ export interface WorkerAssignmentRow {
    */
   titleLang: string;
   status: AssignmentStatus;
+  /**
+   * 是否送货类（#1063）：按 job.category?.categoryId === "delivery"
+   *（#12 决定 1）。送货类的 Check-in 是取货，路由层徽章文案不同；
+   * 非送货与没类目的 Job 都算 false。
+   */
+  isDelivery: boolean;
 }
 
 /**
@@ -37,7 +44,15 @@ export function workerAssignmentRows(
   assignments: Assignment[],
 ): { inProgress: WorkerAssignmentRow[]; completed: WorkerAssignmentRow[] } {
   const titleByJobId = new Map(
-    jobs.map((job) => [job.id, { title: job.title, lang: job.description.lang }]),
+    jobs.map((job) => [
+      job.id,
+      {
+        title: job.title,
+        lang: job.description.lang,
+        // 送货判定（#1063）：一并存进 Map，建行时取。
+        isDelivery: job.category?.categoryId === "delivery",
+      },
+    ]),
   );
   const mine = assignments
     .filter((a) => a.workerId === workerId)
@@ -55,6 +70,7 @@ export function workerAssignmentRows(
       title: entry.title,
       titleLang: entry.lang,
       status: a.status,
+      isDelivery: entry.isDelivery,
     };
     if (isInProgress(a.status)) {
       inProgress.push(row);

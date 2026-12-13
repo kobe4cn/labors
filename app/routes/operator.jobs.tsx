@@ -175,8 +175,10 @@ export default function OperatorJobsPage() {
           </Link>
         ))}
       </nav>
-      {/* PC 表格（md: 以上）；手机不渲染表格，转成下面的卡片列表。 */}
-      <div className="hidden md:block">
+      {/* PC 表格（xl: 1280px 以上）；小于 1280（含 1024 宽有侧栏）不渲染
+          表格，转成下面的卡片列表。#1059：这一页例外用 xl，其余 Operator
+          页面仍按 lg。 */}
+      <div className="hidden xl:block">
         <DataTable
           columns={columns}
           rows={rows}
@@ -184,7 +186,7 @@ export default function OperatorJobsPage() {
           empty={t(lang, "operator.jobs.empty")}
         />
       </div>
-      <ul className="flex flex-col gap-3 md:hidden">
+      <ul className="flex flex-col gap-3 xl:hidden">
         {rows.length === 0 && (
           <li className="text-sm text-muted-foreground">
             {t(lang, "operator.jobs.empty")}

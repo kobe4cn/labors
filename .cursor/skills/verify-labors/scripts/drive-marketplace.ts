@@ -6,6 +6,7 @@ import {
   FakePaymentGateway,
 } from "../../../../app/core/fakes.ts";
 import { createMarketplace } from "../../../../app/core/marketplace";
+import { withInstantPayment } from "../../../../app/core/fakes/instant-payment.ts";
 import { PostgresRepository } from "../../../../app/db/postgres-repository";
 import { DiskPhotoStore } from "../../../../app/photos/disk-photo-store";
 import { assertConnectedDatabase, assertVerifyDatabaseUrl } from "./guard.ts";
@@ -25,14 +26,19 @@ const notifier = new FakeNotifier();
 // The product does not define a Service Fee rate (ADR 0004). This drive injects 10%
 // so the two ledger lines can be checked. It is not a rate stored by the app.
 const serviceFeePolicy = (price: number) => Math.floor(price * 0.1);
-const marketplace = createMarketplace({
-  clock: { now: () => new Date() },
-  repo,
-  payments,
-  notifier,
-  photos: new DiskPhotoStore(photoDir),
-  serviceFeePolicy,
-});
+// #694 起 publishJob 只落 pendingPayment、等支付网关确认；本进程用
+// FakePaymentGateway，包 withInstantPayment 让发布后立即确认转 open。
+// 本脚本不在 app/、scripts/ 下，可以引用 core/fakes。
+const marketplace = withInstantPayment(
+  createMarketplace({
+    clock: { now: () => new Date() },
+    repo,
+    payments,
+    notifier,
+    photos: new DiskPhotoStore(photoDir),
+    serviceFeePolicy,
+  }),
+);
 
 const requesterId = "requester-verify";
 const workerId = "worker-verify";
@@ -114,13 +120,16 @@ try {
   if (payments.payouts.length !== 0) {
     throw new Error("payout was called");
   }
+  // 通知是结构化事件（#536）：只有一条，发给 Requester，深等于
+  // { kind: "jobGrabbed", jobId }（不带 workerId 一类的多余字段）
+  const notification = notifier.items[0];
   if (
-    notifier.notifications.length !== 1 ||
-    notifier.notifications[0].userId !== requesterId ||
-    notifier.notifications[0].message !==
-      `worker ${workerId} grabbed job ${job.id}`
+    notifier.items.length !== 1 ||
+    notification.userId !== requesterId ||
+    JSON.stringify(notification.event) !==
+      JSON.stringify({ kind: "jobGrabbed", jobId: job.id })
   ) {
-    throw new Error(`notifications ${JSON.stringify(notifier.notifications)}`);
+    throw new Error(`notifications ${JSON.stringify(notifier.items)}`);
   }
 
   const evidence = {
@@ -132,7 +141,7 @@ try {
     secondGrab,
     charge: payments.charges[0],
     payouts: payments.payouts,
-    notification: notifier.notifications,
+    notification: notifier.items,
     ledger: ledger
       .filter((entry) => entry.jobId === job.id)
       .map((entry) => ({
