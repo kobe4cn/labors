@@ -153,7 +153,7 @@ _Avoid_: 尾款、质保金、Warranty fee、Holdback
 _Avoid_: 保险、Insurance、Warranty、赔付金
 
 **Additional Bonus**:
-平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，不属于任何 Job 价格的一部分。
+平台用自有资金、按周期或 Tier 自主发给履约良好的 Worker 的奖励，也可以由财务 Operator 写明原因后单笔手动发放；不属于任何 Job 价格的一部分，不挂任何 Job。
 _Avoid_: 尾款、返还、Tip、Incentive（作为统称时）
 
 **Payout**:
@@ -163,6 +163,18 @@ _Avoid_: 提现、Withdrawal、Settlement、结算
 **Recovery**:
 Guarantee 赔付后，平台从该 Worker 以后的 Payout 中分次扣回赔付金额的过程。
 _Avoid_: 罚款、Penalty、Chargeback、扣款
+
+**Write-off**:
+财务 Operator 认定某 Worker 的 Recovery 欠款收不回来，把其中全部或部分金额转为平台损失；核销掉的金额不再从以后的 Payout 中扣回。
+_Avoid_: 坏账处理、免除、豁免、Forgive
+
+**Collection**:
+Worker 在平台外（如银行转账）把 Recovery 欠款还给平台后，由财务 Operator 人工登记到账，冲减该 Worker 的欠款余额。
+_Avoid_: 还款、回款、Repayment
+
+**Collecting**:
+财务 Operator 对某 Worker 的 Recovery 欠款正在催收的标记，只是状态，不产生记账。
+_Avoid_: 催款中、逾期
 
 **Call-out Fee**:
 Worker 已 Check-in 后，因 Requester 取消或拒绝 Variation 而从 Secured Amount 中付给 Worker 的固定上门费，金额按 Category 设定且不超过 Job 价格，余额退回 Requester。

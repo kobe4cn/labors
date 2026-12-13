@@ -536,6 +536,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/worker/notifications",
       // Assignment 聊天页（#105）。
       "/assignments/x/chat",
+      // Stripe webhook（#860）：只有 action 的资源路由，GET 返回 4xx、无 body。
+      "/payments/stripe/webhook",
       "/no-such-page",
     ];
     const routeConfig = await readFile(join(ROOT, "app", "routes.ts"), "utf8");
