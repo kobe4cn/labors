@@ -732,9 +732,9 @@ export function commandsFor(
    * 操作者以 Organization 名义动钱时的单张付款上限（#866，ADR 0010；
    * #867 起加价与批准 Variation 共用）：成员行实时查库（orgIdIfMember
    * 刚查过成员关系，这里补角色与上限；两次查询之间被移除 →
-   * undefined）。管理员不限额（set 端就不许给管理员设上限）；已授权
+   * 两种模式都 403）。管理员不限额（set 端就不许给管理员设上限）；已授权
    * 的 Member 返回本人上限——每次现查，输入里夹带的值到不了 core。
-   * 发布走严格模式（strict）：成员行没了或未授权的普通 Member → 403，
+   * 发布走严格模式（strict）：未授权的普通 Member → 403，
    * 判断在调 marketplace 之前，不落库、不创建 PaymentIntent、不扣款。
    * 改价 / 批准 Variation 走宽松模式：未授权的普通 Member 也返回
    * undefined，保持 #866 之前的现状（怎么收紧由 #1038 决定）；非成员
@@ -748,15 +748,17 @@ export function commandsFor(
       onBehalfOf,
       user.id,
     );
+    // 两次查询之间被移出 Organization：两种模式都 403（#867 验收补：
+    // 宽松模式原先在这里返回 undefined，会不设限直接扣款）。
+    if (member === undefined) throw data(null, { status: 403 });
     if (
       strict &&
-      (member === undefined ||
-        (member.role === "member" &&
-          !Object.hasOwn(member, "paymentLimitCents")))
+      member.role === "member" &&
+      !Object.hasOwn(member, "paymentLimitCents")
     ) {
       throw data(null, { status: 403 });
     }
-    return member?.paymentLimitCents;
+    return member.paymentLimitCents;
   }
 
   /**

@@ -5875,6 +5875,12 @@ describe("Variation 提出（#18）", () => {
       await expect(
         marketplace.approveVariation("r1", third.id, 13_155),
       ).rejects.toThrow(PaymentLimitExceededError);
+      // 上限 15_779：比正确累计少 1，比漏算已批准那笔追加费的结果
+      //（10_530 + 2_500 + 2_625 = 15_655）多——已批准 Variation 的追加
+      // 费也必须计入，才会拒绝（#867 验收补）。
+      await expect(
+        marketplace.approveVariation("r1", third.id, 15_779),
+      ).rejects.toThrow(PaymentLimitExceededError);
       expect(payments.charges).toHaveLength(1);
       expect(
         (await marketplace.getAssignment(third.id))?.variations.at(-1),
