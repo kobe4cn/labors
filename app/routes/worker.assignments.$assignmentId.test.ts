@@ -1305,6 +1305,37 @@ describe("/worker/assignments/:assignmentId loader：最近一次打回（#1173�
     expect(result.lastRejection!.translatedReason).toBeUndefined();
   });
 
+  it("打回两次（进入 disputed）：只下发最近一次（第二次）打回的原因和照片", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 第一次打回：理由 "Not clean."、照片 1 张（seedRejectedAssignment）。
+    const rejected = await seedRejectedAssignment(marketplace);
+    // Worker 返工重交完工凭证，Requester 第二次打回：理由与照片张数
+    // 都和第一次不同，第二次打回后进入 disputed。
+    await marketplace.submitCompletionEvidence("worker-1", rejected.id, {
+      photos: [new Uint8Array([3]), new Uint8Array([4])],
+      note: { text: "Redone.", lang: "en" },
+    });
+    const disputed = await marketplace.reject("requester-1", rejected.id, {
+      reason: { text: "Still dirty.", lang: "en" },
+      photos: [new Uint8Array([8, 8]), new Uint8Array([9, 9])],
+    });
+    expect(disputed.status).toBe("disputed");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as {
+      lastRejection: {
+        reason: string;
+        photos: Array<{ src: string }>;
+      } | null;
+    };
+
+    expect(result.lastRejection!.reason).toBe("Still dirty.");
+    expect(result.lastRejection!.photos).toHaveLength(2);
+  });
+
   it("阅读者语言与原文不同：原因带译文，排在标题、完工说明的译文之后（串行 await，#806）", async () => {
     const translator = new RecordingTranslator();
     mockTranslation.translator = translator;
