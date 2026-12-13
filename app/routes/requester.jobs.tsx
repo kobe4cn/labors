@@ -1,10 +1,12 @@
 // 「我的工单」列表（142，design-system/labors/pages/requester.md 第 1 节）：
-// PC 用表格、手机用卡片，只列当前 Requester 自己的 Job；Job 价格与 Service Fee
-// 分两列 / 两行展示、不合成总价（ADR 0004）。行数据由纯函数
-// app/requester/job-rows.ts 从 Repository 的列表数据汇总，Service Fee 取账本
-// 里实际收的金额（不按当前费率重算）。标题列链接到详情页（下一张子票，
-// 暂时 404 可接受）。范围收窄（#48 的 decided 评论）：顶部分段、待验收徽标
-// 与 Worker 列本票不做。
+// PC 用表格、手机用卡片，列当前 Requester 自己的 Job，加上用户作为
+// Member（含 admin）所属 Organization 名下的 Job 并标 Organization 名
+//（#985，ADR 0007）；Job 价格与 Service Fee 分两列 / 两行展示、不合成
+// 总价（ADR 0004）。行数据由纯函数 app/requester/job-rows.ts 从
+// Repository 的列表数据汇总，Service Fee 取账本里实际收的金额（不按
+// 当前费率重算）。标题列链接到详情页（下一张子票，暂时 404 可接受）。
+// 范围收窄（#48 的 decided 评论）：顶部分段、待验收徽标与 Worker 列
+// 本票不做。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/requester.jobs";
 
@@ -23,6 +25,8 @@ import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
 import { requesterJobRows } from "../requester/job-rows";
 import { requesterStatusKey } from "../requester/status-label";
+import { isValidOrgId } from "../core/ids";
+import type { Organization } from "../core/ports";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
 type JobRow = {
@@ -32,6 +36,8 @@ type JobRow = {
   timeWindow: string;
   jobPriceCents: number;
   serviceFeeCents: number;
+  /** Organization 名下的 Job 标 Organization 名；个人 Job 是 null。 */
+  organizationName: string | null;
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
@@ -43,15 +49,61 @@ export async function loader({ request }: Route.LoaderArgs) {
     repo.listAssignments(),
     repo.listLedgerEntries(),
   ]);
-  const rows = requesterJobRows(user.id, jobs, assignments, ledger);
+  // Organization 名下的 Job（#985，ADR 0007）：requesterId 是 orgId 的单，
+  // 用户是其 Member 时也列进来。成员关系每次请求实时查库，不缓存（多实例
+  // 部署，Web 进程不保存跨请求状态）；不是成员的 Organization 静默不显示
+  //（不走 commands.listOrganizationJobs，它对非成员抛 403）。仍然内存过滤、
+  // 不加 SQL 查询（#48 的决定评论）。
+  const orgIds = [
+    ...new Set(
+      jobs
+        .map((job) => job.requesterId)
+        .filter(
+          (requesterId) => requesterId !== user.id && isValidOrgId(requesterId),
+        ),
+    ),
+  ];
+  const memberOrganizations = (
+    await Promise.all(
+      orgIds.map(async (orgId) => {
+        const member = await repo.getOrganizationMember(orgId, user.id);
+        return member === undefined
+          ? undefined
+          : await repo.getOrganization(orgId);
+      }),
+    )
+  ).filter((org): org is Organization => org !== undefined);
+  // 个人行与各 Organization 的行合并后按 publishedAt 倒序（比较写法同
+  // app/requester/job-rows.ts：同秒按 id 稳定排序）。
+  const publishedAtById = new Map(
+    jobs.map((job) => [job.id, job.publishedAt] as const),
+  );
+  const merged = [
+    ...requesterJobRows(user.id, jobs, assignments, ledger).map((row) => ({
+      row,
+      organizationName: null as string | null,
+    })),
+    ...memberOrganizations.flatMap((org) =>
+      requesterJobRows(org.id, jobs, assignments, ledger).map((row) => ({
+        row,
+        organizationName: org.name,
+      })),
+    ),
+  ].sort(
+    (a, b) =>
+      publishedAtById.get(b.row.id)!.getTime() -
+        publishedAtById.get(a.row.id)!.getTime() ||
+      a.row.id.localeCompare(b.row.id),
+  );
   // loader 数据要过 JSON 序列化：时间窗口在服务端格式化成展示串再下发。
-  const serialized: JobRow[] = rows.map((row) => ({
+  const serialized: JobRow[] = merged.map(({ row, organizationName }) => ({
     id: row.id,
     title: row.title,
     status: row.status,
     timeWindow: formatTimeWindow(row.timeWindow, lang),
     jobPriceCents: row.jobPriceCents,
     serviceFeeCents: row.serviceFeeCents,
+    organizationName,
   }));
   return { lang, rows: serialized };
 }
@@ -129,6 +181,16 @@ export default function RequesterJobsPage() {
       align: "right",
       render: (row) => <Money cents={row.serviceFeeCents} lang={lang} />,
     },
+    {
+      // Organization 名下的 Job 标名称（#985，ADR 0007）；个人 Job 的
+      // 这一格空着，不显示占位文字。
+      key: "organization",
+      header: t(lang, "requester.jobs.column.organization"),
+      render: (row) =>
+        row.organizationName === null ? null : (
+          <span>{row.organizationName}</span>
+        ),
+    },
   ];
 
   return (
@@ -159,6 +221,16 @@ export default function RequesterJobsPage() {
                   <p className="mt-1 text-sm tabular-nums text-muted-foreground">
                     {row.timeWindow}
                   </p>
+                  {/* Organization 名称（#985，ADR 0007）：Organization 名下
+                      的单显示名称，个人单是 null、整行不渲染。名称是用户
+                      内容原样显示，不加文案键（企业名不走译名表）。 */}
+                  {row.organizationName !== null && (
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      <span className="text-foreground">
+                        {row.organizationName}
+                      </span>
+                    </p>
+                  )}
                   <div className="mt-2 text-sm">
                     {amountRows(row).map(({ key, label, cents }) => (
                       <div
