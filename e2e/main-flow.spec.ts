@@ -5052,9 +5052,9 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("403")).toBeVisible();
   });
 
-  // #1049（票面 Browser check 的沉淀）：Priority Window 内 Tier 不够
-  //（waiting）的 Worker 详情页仍可见，抢单被命令层拦下（openPhase，
-  // 409），按钮不撤；持有效 Credential 的 certified Worker 同一时刻能
+  // #1049 / #744（票面 Browser check 的沉淀）：Priority Window 内 Tier
+  // 不够（waiting）的 Worker 列表卡片与详情页都显示「X 分钟后开放」，
+  // 详情页 Grab 按钮禁用；拨过 priorityUntil 后提示消失、按钮可用。持有效 Credential 的 certified Worker 同一时刻能
   // 抢走。造数：门槛归零 + senior / certified 要求 Credential（写法照
   // #742 的 zeroBars），worker-1 现建一条一年后到期的 verified
   // electrician（#497 走 UI 核验的那条单跑 -g 时不一定存在）；夹具发布
@@ -5064,7 +5064,7 @@ test.describe.serial("主链路", () => {
   // Category 用 delivery：#384 已把 worker-1 的 Category 改成只剩第一项
   //（delivery，半径 15km），general-repair 的单对它不可见（#387，详情页
   // 404）；Mount Wellington 仍在 15km 内，worker-2 是种子的全部 Category。
-  test("worker-2 Priority Window 内抢单被拒：alert 显示 openPhase 文案，certified 的 worker-1 同一时刻能抢（#1049）", async () => {
+  test("worker-2 Priority Window 内显示「Opens in X min」且不能抢、窗口结束后可抢，certified 的 worker-1 同一时刻能抢（#1049 #744）", async () => {
     const originalRules = (await repo.listTierRules()).map((rule) => ({
       ...rule,
     }));
@@ -5101,19 +5101,42 @@ test.describe.serial("主链路", () => {
       });
 
       // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
-      await login(worker2Page!, WORKER2_PHONE, "/worker/jobs");
-      await worker2Page!.goto(`/worker/jobs/${job.id}`);
-      const grabButton = worker2Page!.getByRole("button", {
-        name: "Grab this job",
+      const page = worker2Page!;
+      await login(page, WORKER2_PHONE, "/worker/jobs");
+
+      // #744：列表卡片显示「X 分钟后开放」。卡片按本 Job 的链接定位
+      //（复用库时可能留着同名旧单）；剩余分钟向上取整，跨分钟边界时
+      // 可能是 9，正则两种都放行。
+      await page.goto("/worker/jobs");
+      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(card).toBeVisible();
+      await expect(card).toContainText(/Opens in (9|10) min/);
+
+      // 详情页：同一条提示，Grab 按钮禁用（409 openPhase 的兜底由
+      // 路由测试覆盖，e2e 不点禁用的按钮）。
+      await page.goto(`/worker/jobs/${job.id}`);
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      const opensHint = page.getByText(/Opens in \d+ min/);
+      await expect(opensHint).toBeVisible();
+      await expect(opensHint).toHaveText(/Opens in (9|10) min/);
+      await expect(grabButton).toBeDisabled();
+
+      // 把 priorityUntil 拨到过去再刷新：Priority Window 结束，按钮
+      // 可用、提示消失（先正例再否定断言）。
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(Date.now() - 120_000),
+        priorityUntil: new Date(Date.now() - 60_000),
       });
-      await expect(grabButton).toBeVisible();
-      await grabButton.click();
-      const alert = worker2Page!.getByRole("alert");
-      await expect(alert).toContainText(
-        "This job is open to higher-tier workers first. Try again shortly.",
-      );
-      // Job 仍 open：拦截不撤入口（写法同 #898 那条）。
+      await page.reload();
       await expect(grabButton).toBeEnabled();
+      await expect(opensHint).toHaveCount(0);
+
+      // 拨回 Priority Window：worker-1（certified）照样能抢，Tier 够
+      // 不受影响。
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(Date.now() - 60_000),
+        priorityUntil: new Date(Date.now() + 10 * 60_000),
+      });
 
       // certified 的 worker-1 同一时刻能抢：302 到 Assignment 详情。
       await login(workerPage!, WORKER_PHONE, "/worker/jobs");

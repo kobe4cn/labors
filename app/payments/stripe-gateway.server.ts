@@ -215,17 +215,20 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
         // 分账在打款侧用 transfer 解决，不走 transfer_data
         transfer_group: input.jobId,
         metadata: { jobId: input.jobId },
-        automatic_payment_methods: { enabled: true },
+        // 在线付款（#1012 付款页）只开卡：Apple Pay / Google Pay 走卡这一
+        // 类型，确认不整页跳转；automatic_payment_methods 会带出 Klarna 等
+        // 跳转式付款方式，回跳 URL 带 payment_intent_client_secret 进访问
+        // 日志（票面 Watch out 2）
+        allowed_payment_method_types: ["card"],
       };
       if (input.customer) {
-        // Organization 共享付款方式的离线扣款（ADR 0010）。换掉
+        // Organization 共享付款方式的离线扣款（ADR 0010），不开
         // automatic_payment_methods：它开着时 confirm 必须带 return_url，
         // 离线扣款没有回跳页
         params.customer = input.customer.customerId;
         params.payment_method = input.customer.paymentMethodId;
         params.off_session = true;
         params.confirm = true;
-        delete params.automatic_payment_methods;
         // 与绑定时一致：卡与 NZ BECS Direct Debit（本 SDK 的 API 版本里
         // 限制付款方式的参数叫 allowed_payment_method_types）
         params.allowed_payment_method_types = ["card", "nz_bank_account"];

@@ -13,6 +13,7 @@ import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
 import { getServerRepository } from "../db/repository.server";
 import { getServerMarketplace } from "../core/marketplace.server";
+import { minutesUntilOpen } from "../core/open-phase-access";
 import { t } from "../i18n";
 import { formatTimeWindow } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
@@ -40,6 +41,13 @@ type OpenJobRow = {
   organizationName: string | null;
   /** Requester 的评分聚合（#490）：键只有 average / count，无评分 null + 0。 */
   requesterRating: { average: number | null; count: number };
+  /**
+   * Priority Window 内 Tier 不够时的开放时刻（#744，ISO 字符串，卡片
+   * 显示「X 分钟后开放」）：可抢（含 Favorite / Tier 够 / 公开阶段）是
+   * null。只下发时刻，分钟数在渲染时现算；不下发 Favorite 名单或
+   * 阶段配置。
+   */
+  opensAt: string | null;
   /**
    * 标题按阅读者语言的译文（#808）：同语言、没配翻译服务、翻译失败都
    * 返回 undefined，此时不写这个键，卡片照常显示原标题。
@@ -95,6 +103,9 @@ export async function loader({ request }: Route.LoaderArgs) {
       average: entry.requesterRating.average,
       count: entry.requesterRating.count,
     },
+    // waiting 行带开放时刻（#744），其余行 null：ISO 下发（loader 数据
+    // 要过 JSON 序列化），分钟数留给组件渲染时现算。
+    opensAt: entry.opensAt === undefined ? null : entry.opensAt.toISOString(),
   }));
   // 标题按阅读者语言带译文（#808）：原文语言沿用描述的语言（与 #807
   // 详情页一致，代拍板）。逐条串行（for…of + await，不用 Promise.all）——
@@ -157,6 +168,24 @@ export default function WorkerJobsPage() {
                   {location && <span>{location}</span>}
                   <span className="tabular-nums">{row.timeWindowText}</span>
                 </p>
+                {/* Priority Window（#744）：Tier 不够的 Worker 可见但还
+                    不能抢，卡片带「X 分钟后开放」。分钟数渲染时现算
+                    （loader 只下发 opensAt，#744 的 decided 评论），
+                    suppressHydrationWarning 兜跨分钟边界的 ±1 差异。 */}
+                {row.opensAt !== null && (
+                  <p
+                    suppressHydrationWarning
+                    className="mt-1 text-sm text-muted-foreground"
+                  >
+                    {t(lang, "workerOpenPhase.opensInMinutes")
+                      .split("{minutes}")
+                      .join(
+                        String(
+                          minutesUntilOpen(new Date(row.opensAt), new Date()),
+                        ),
+                      )}
+                  </p>
+                )}
                 {/* Organization 名称（#748，ADR 0007）：Organization 名义
                     发布的单显示名称、不显示发布的 Member；个人单
                     organizationName 是 null，整行不渲染。名称是用户内容

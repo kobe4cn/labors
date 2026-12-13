@@ -290,6 +290,13 @@ export async function action({ request }: Route.ActionArgs) {
       // 严），只有 delivery 类才有这个键，Core 扣款前再 normalize 一遍。
       delivery: parsed.input.delivery,
     });
+    // 个人发布（publishedBy 为空）停在了 pendingPayment（生产配齐 Stripe
+    // 密钥、等 webhook 确认）：直接进付款页（#1012）。dev 下 instant 付款
+    // 已经是 open、Organization 名义的单（本路由不传 onBehalfOf，实际走
+    // 不到）都仍回详情页。
+    if (job.status === "pendingPayment" && job.publishedBy === undefined) {
+      return redirect(`/requester/jobs/${job.id}/pay`);
+    }
     return redirect(`/requester/jobs/${job.id}`);
   } catch (error) {
     // Core 因时间窗口不合规（#225）、Category 不可用（#305：不存在 /
