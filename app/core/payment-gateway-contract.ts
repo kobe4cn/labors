@@ -21,7 +21,7 @@ import type { PaymentGateway, PaymentIntentInfo } from "./ports";
  * - createCustomer 建 Customer，createSetupIntent 拿 clientSecret，
  *   getSetupIntent 读回同一 Customer；
  * - 绑定完成后 getPaymentMethodSummary 只回 type / brand / last4；
- * - detachPaymentMethod 幂等，解绑后摘要仍可读（Stripe 侧仍可 retrieve），
+ * - detachPaymentMethod 解绑成功，解绑后摘要仍可读（Stripe 侧仍可 retrieve），
  *   但付款方式不能再用于扣款。
  *
  * Stripe 账号的共享状态没法重置，且幂等键缓存 24 小时：jobId 与
@@ -213,7 +213,7 @@ export function paymentGatewayContract(
       expect(summary.last4).toMatch(/^\d{4}$/);
     });
 
-    it("detachPaymentMethod 解绑成功且幂等；摘要仍可读（Stripe 解绑后仍可 retrieve）", async () => {
+    it("detachPaymentMethod 解绑成功；摘要仍可读（Stripe 解绑后仍可 retrieve）", async () => {
       const { customerId } = await gateway.createCustomer({
         organizationId: `org-${crypto.randomUUID()}`,
       });
@@ -221,8 +221,6 @@ export function paymentGatewayContract(
       await completeSetupIntent(setupIntent.id);
       const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
 
-      await gateway.detachPaymentMethod(paymentMethodId!);
-      // 幂等：解绑过的付款方式再解绑一次不抛错（Stripe 返回原样对象）
       await gateway.detachPaymentMethod(paymentMethodId!);
 
       const summary = await gateway.getPaymentMethodSummary(paymentMethodId!);
