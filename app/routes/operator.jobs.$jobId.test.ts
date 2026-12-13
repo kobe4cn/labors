@@ -140,25 +140,31 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
     expect(response.headers.get("Location")).toMatch(/^\/login\?redirectTo=/);
   });
 
-  it("Worker 登录：403", async () => {
+  it("Worker 登录：403，响应里没有姓名（#1031）", async () => {
     const { route } = await loadRoute();
     const job = await seedJob();
+    await state.repo!.updateUserDisplayName("requester-1", "保密姓名甲");
     const cookie = await createUserAndLogin(
       "worker-1",
       "+64210000002",
       "worker",
     );
+    await state.repo!.updateUserDisplayName("worker-1", "保密姓名乙");
 
     const caught = await catchThrown(() =>
       route.loader(loaderArgs(job.id, { Cookie: cookie })),
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    // 403 的正文（data 与 init）不得带出任何账号姓名。
+    expect(JSON.stringify(caught)).not.toContain("保密姓名甲");
+    expect(JSON.stringify(caught)).not.toContain("保密姓名乙");
   });
 
-  it("Requester 登录：同样 403", async () => {
+  it("Requester 登录：同样 403，响应里没有姓名（#1031）", async () => {
     const { route } = await loadRoute();
     const job = await seedJob();
+    await state.repo!.updateUserDisplayName("requester-1", "保密姓名甲");
     const cookie = await createUserAndLogin(
       "requester-2",
       "+64210000009",
@@ -170,10 +176,11 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(JSON.stringify(caught)).not.toContain("保密姓名甲");
   });
 
   // 单页路由的 .data 请求与页面请求走同一个 loader，门禁不能只挡页面。
-  it("Worker / Requester 用 .data 请求：同样 403", async () => {
+  it("Worker / Requester 用 .data 请求：同样 403，响应里没有姓名（#1031）", async () => {
     const { route } = await loadRoute();
     // 门禁在 Job 查询之前，Job 不存在也不影响 403。
     await state.repo!.createUser({
@@ -186,6 +193,8 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
       phone: "+64210000001",
       role: "requester",
     });
+    await state.repo!.updateUserDisplayName("worker-1", "保密姓名乙");
+    await state.repo!.updateUserDisplayName("requester-1", "保密姓名甲");
     const { commitLogin } = await import("../auth/session.server");
 
     for (const userId of ["worker-1", "requester-1"]) {
@@ -195,6 +204,8 @@ describe("/operator/jobs/:jobId loader：权限门禁", () => {
       );
 
       expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      expect(JSON.stringify(caught)).not.toContain("保密姓名甲");
+      expect(JSON.stringify(caught)).not.toContain("保密姓名乙");
     }
   });
 
@@ -310,5 +321,94 @@ describe("/operator/jobs/:jobId loader：详情逐字段下发", () => {
 
     expect(data.placedByPhone).toBe("+64219999999");
     expect(data.organizationName).toBe("Acme Ltd");
+  });
+
+  // #1031：有姓名时下发真实姓名（ADR 0013：姓名只对 Operator 和本人可见）。
+  it("下单人和 Worker 有姓名：general Operator 拿到真实姓名（#1031）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    const job = await seedJob();
+    await repo.updateUserDisplayName("requester-1", "Aroha Smith");
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.updateUserDisplayName("worker-1", "Hemi Jones");
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByName).toBe("Aroha Smith");
+    expect(data.worker?.name).toBe("Hemi Jones");
+    // user id 与电话照旧下发。
+    expect(data.worker?.phone).toBe("+64210000002");
+    expect(data.placedByPhone).toBe("+64210000001");
+  });
+
+  it("下单人和 Worker 有姓名：finance Operator 同样拿到（#1031）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    const job = await seedJob();
+    await repo.updateUserDisplayName("requester-1", "Aroha Smith");
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.updateUserDisplayName("worker-1", "Hemi Jones");
+    await repo.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const cookie = await createOperator("operator-1", "+64210000004", "finance");
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByName).toBe("Aroha Smith");
+    expect(data.worker?.name).toBe("Hemi Jones");
+  });
+
+  // #1031：没有姓名时回落 userNameKey 的文案；种子账号断言完整字符串。
+  it("种子账号没有姓名：回落 Requester 1 / Worker 1（#1031）", async () => {
+    const { route } = await loadRoute();
+    const job = await seedJob();
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await state.repo!.claimJob(job.id, "worker-1", new Date("2027-01-02T00:00:00Z"));
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByName).toBe("Requester 1");
+    expect(data.worker?.name).toBe("Worker 1");
+  });
+
+  it("非种子账号没有姓名：回落 Unknown user（#1031）", async () => {
+    const { route } = await loadRoute();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "requester-zzz",
+      phone: "+64218889999",
+      role: "requester",
+    });
+    const job = await repo.saveJob({
+      requesterId: "requester-zzz",
+      title: "Garden tidy-up",
+      description: { text: "Trim the hedge", lang: "en" },
+      price: 12000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-01T00:00:00Z"),
+    });
+    const cookie = await loginGeneral();
+
+    const data = await route.loader(loaderArgs(job.id, { Cookie: cookie }));
+
+    expect(data.placedByName).toBe("Unknown user");
   });
 });
