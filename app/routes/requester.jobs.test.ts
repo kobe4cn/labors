@@ -284,6 +284,139 @@ describe("/requester/jobs loader：Organization 名下的 Job（#985）", () => 
     expect(after.rows).toHaveLength(1);
     expect(after.rows[0]!.id).toBe(mine.id);
   });
+
+  it("成员关系一次查出：getOrganizationMember 一次都不调，listOrganizationsForUser 恰好一次；别人的个人 Job（UUID 形状 id）不出现（#1164）", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    // 生产环境的用户 id 是 UUID；种子账号的 requester-1 形状过不了旧代码
+    // 的 isValidOrgId 过滤，必须造 UUID 形状的发单人才能证明成员关系的
+    // 查库次数不随他们的数量增长（去掉本票改动时此用例变红）。
+    const strangerJobs: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const stranger = await state.repo!.createUser({
+        phone: `+6421100000${i}`,
+        role: "requester",
+      });
+      const job = await state.repo!.saveJob({
+        requesterId: stranger.id,
+        title: "Stranger's job",
+        description: { text: "Not mine", lang: "en" },
+        price: 9000,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-03T00:00:00Z"),
+      });
+      strangerJobs.push(job.id);
+    }
+
+    const memberSpy = vi.spyOn(state.repo!, "getOrganizationMember");
+    const listSpy = vi.spyOn(state.repo!, "listOrganizationsForUser");
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }> };
+
+    // 先断言自己的单在、行数正确，再做否定断言（避免空过）。
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows.map((row) => row.id)).toEqual([mine.id]);
+    for (const id of strangerJobs) {
+      expect(data.rows.some((row) => row.id === id)).toBe(false);
+    }
+    expect(memberSpy).toHaveBeenCalledTimes(0);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).toHaveBeenCalledWith("requester-1");
+  });
+
+  it("身份组合①：同属两个 Organization（一个 admin 一个 member）时两个组织的 Job 都在且名称一一对应，第三个组织的 Job 不出现（#1164）", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    await state.repo!.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    // requester-1 是 adminOrg 的 admin、memberOrg 的 member，与
+    // outsiderOrg 无关；三个组织各发一单。
+    const adminOrg = await state.repo!.createOrganizationWithAdmin(
+      { name: "Kiwi Builders Ltd", nzbn: "9429035681278", createdAt: new Date() },
+      "requester-1",
+    );
+    const memberOrg = await state.repo!.createOrganizationWithAdmin(
+      { name: "Alpha Fencing Ltd", nzbn: "9429035681279", createdAt: new Date() },
+      "requester-2",
+    );
+    await state.repo!.addOrganizationMember({
+      orgId: memberOrg.id,
+      userId: "requester-1",
+      role: "member",
+    });
+    const outsiderOrg = await state.repo!.createOrganizationWithAdmin(
+      { name: "Nobody Inside Ltd", nzbn: "9429035681280", createdAt: new Date() },
+      "requester-2",
+    );
+    const adminJob = await saveOrgJob(
+      adminOrg.id,
+      new Date("2027-01-02T00:00:00Z"),
+    );
+    const memberJob = await saveOrgJob(
+      memberOrg.id,
+      new Date("2027-01-03T00:00:00Z"),
+    );
+    const outsiderJob = await saveOrgJob(
+      outsiderOrg.id,
+      new Date("2027-01-04T00:00:00Z"),
+    );
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as {
+      rows: Array<{ id: string; organizationName: string | null }>;
+    };
+
+    // publishedAt 倒序：memberJob（01-03）、adminJob（01-02）、个人单
+    //（01-01）；outsiderOrg 的单完全不出现。
+    expect(data.rows.map((row) => row.id)).toEqual([
+      memberJob.id,
+      adminJob.id,
+      mine.id,
+    ]);
+    // 组织名与各单所属组织一一对应，不张冠李戴；个人单是 null。
+    const nameOf = (id: string) =>
+      data.rows.find((row) => row.id === id)!.organizationName;
+    expect(nameOf(adminJob.id)).toBe("Kiwi Builders Ltd");
+    expect(nameOf(memberJob.id)).toBe("Alpha Fencing Ltd");
+    expect(nameOf(mine.id)).toBeNull();
+    expect(data.rows.some((row) => row.id === outsiderJob.id)).toBe(false);
+  });
+
+  it("身份组合②：别人的个人 Job（UUID 形状 id）不出现（#1164）", async () => {
+    const { requesterJobs, cookie, mine } = await loginWithPersonalJob();
+    const stranger = await state.repo!.createUser({
+      phone: "+64210000019",
+      role: "requester",
+    });
+    const strangerJob = await state.repo!.saveJob({
+      requesterId: stranger.id,
+      title: "Stranger's job",
+      description: { text: "Not mine", lang: "en" },
+      price: 9000,
+      timeWindow: {
+        start: new Date("2027-01-08T20:00:00Z"),
+        end: new Date("2027-01-08T22:00:00Z"),
+      },
+      status: "open",
+      publishedAt: new Date("2027-01-03T00:00:00Z"),
+    });
+
+    const data = (await requesterJobs.loader(
+      getJobsLoaderArgs({ Cookie: cookie }),
+    )) as { rows: Array<{ id: string }> };
+
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]!.id).toBe(mine.id);
+    expect(data.rows.some((row) => row.id === strangerJob.id)).toBe(false);
+  });
 });
 
 describe("/requester loader：入口 302 到 /requester/jobs", () => {
