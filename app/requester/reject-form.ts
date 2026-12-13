@@ -36,23 +36,17 @@ export async function parseRejectForm(
     typeof reasonRaw === "string" ? reasonRaw : "",
     MAX_REJECTION_REASON_LENGTH,
   );
-  let reason: string | undefined;
   if ("error" in reasonParsed) {
     fieldErrors.reason = reasonParsed.error;
-  } else {
-    reason = reasonParsed.text;
   }
-  let photoFiles: File[] | undefined;
   if ("error" in photos) {
     fieldErrors.photo = photos.error;
-  } else {
-    photoFiles = photos.files;
   }
-  if (Object.keys(fieldErrors).length > 0) {
+  if ("error" in reasonParsed || "error" in photos) {
     return { ok: false, fieldErrors };
   }
   const loaded = await Promise.all(
-    photoFiles!.map(async (file) => (await photoBytes(file)).data),
+    photos.files.map(async (file) => (await photoBytes(file)).data),
   );
-  return { ok: true, reason: reason!, photos: loaded };
+  return { ok: true, reason: reasonParsed.text, photos: loaded };
 }
