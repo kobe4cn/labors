@@ -14,7 +14,13 @@ vi.mock("@stripe/stripe-js", () => ({
 }));
 
 vi.mock("@stripe/react-stripe-js", () => ({
-  Elements: ({ children, options }: { children: ReactNode; options: unknown }) =>
+  Elements: ({
+    children,
+    options,
+  }: {
+    children: ReactNode;
+    options: unknown;
+  }) =>
     createElement(
       "div",
       // options 序列化进 DOM 才能静态断言（clientSecret 下发给了 Elements）。
@@ -26,7 +32,7 @@ vi.mock("@stripe/react-stripe-js", () => ({
   useElements: () => ({}),
 }));
 
-import { StripePaymentForm } from "./stripe-payment-form";
+import { StripePaymentForm, confirmStripePayment } from "./stripe-payment-form";
 import { t } from "../i18n";
 
 const mockLoadStripe = vi.mocked(loadStripe);
@@ -61,5 +67,47 @@ describe("StripePaymentForm", () => {
     );
 
     expect(html).toContain(submit);
+  });
+
+  describe("confirmStripePayment", () => {
+    const elements = { _fakeElements: true } as never;
+
+    it("不整页跳转、return_url 原样传给 Stripe（回跳 URL 不带 client secret 进访问日志）", async () => {
+      const confirmPayment = vi.fn(() =>
+        Promise.resolve({ paymentIntent: { status: "succeeded" } }),
+      );
+
+      const result = await confirmStripePayment(
+        { confirmPayment } as never,
+        elements,
+        "https://labors.example/requester/jobs/j1",
+      );
+
+      expect(confirmPayment).toHaveBeenCalledWith({
+        elements,
+        confirmParams: {
+          return_url: "https://labors.example/requester/jobs/j1",
+        },
+        redirect: "if_required",
+      });
+      expect(result).toEqual({ ok: true });
+    });
+
+    it("Stripe 返回错误时带回它的文案", async () => {
+      const confirmPayment = vi.fn(() =>
+        Promise.resolve({ error: { message: "Your card was declined." } }),
+      );
+
+      const result = await confirmStripePayment(
+        { confirmPayment } as never,
+        elements,
+        "https://labors.example/requester/jobs/j1",
+      );
+
+      expect(result).toEqual({
+        ok: false,
+        message: "Your card was declined.",
+      });
+    });
   });
 });
