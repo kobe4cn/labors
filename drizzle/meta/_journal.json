@@ -330,6 +330,13 @@
       "when": 1797154470943,
       "tag": "0046_additional_bonuses",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1797189217379,
+      "tag": "0047_certain_frog_thor",
+      "breakpoints": true
     }
   ]
 }

@@ -13,6 +13,9 @@ import {
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
 import { isGrabRejectedError } from "../core/marketplace/assignments";
+import { createMarketplaceContext } from "../core/marketplace/context";
+import { createRecoveryActionCommands } from "../core/marketplace/recovery-actions";
+import { RecoveryActionError } from "../core/recovery-actions";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
@@ -21,6 +24,7 @@ import { DEFAULT_TIER_RULES, TIERS } from "../core/tier";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
 import { createOtpService } from "../auth/otp-service";
 import { balances, type NewLedgerEntry } from "../core/ledger";
+import { outstandingRecovery } from "../core/recovery";
 import {
   FakeClock,
   FakeNotifier,
@@ -1760,6 +1764,145 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore + 1);
   });
 
+  // #1024：处理与扣回拿同一把 advisory lock（exclusive("payout")），锁内
+  // 重读余额再判断——并发下不会多处理，Payout 扣回和核销加起来不超过欠款。
+  function recoveryCommands(repo: Repository) {
+    return createRecoveryActionCommands(
+      createMarketplaceContext({
+        clock,
+        repo,
+        payments,
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
+    );
+  }
+
+  /** 直接种一笔 Guarantee 赔付的欠款（RECOVERY:<w> → GUARANTEE，负余额）。 */
+  async function seedRecoveryDebt(repo: Repository, workerId: string, amount: number) {
+    await repo.appendLedgerEntry({
+      at: new Date(NOW.getTime() - 24 * 60 * 60_000),
+      from: `RECOVERY:${workerId}`,
+      to: "GUARANTEE",
+      amount,
+      memo: "Guarantee refund recovery",
+    });
+  }
+
+  it("两池并发各核销 100 元欠款（Promise.allSettled）：只有一路成功，账本只多一条、记录只有一条", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const worker = await repoA.createUser({
+      phone: "+64219993011",
+      role: "worker",
+    });
+    const operator = await repoA.createUser({
+      phone: "+64219993012",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    await seedRecoveryDebt(repoA, worker.id, 10_000);
+    const ledgerBefore = (await repoA.listLedgerEntries()).length;
+
+    const recA = recoveryCommands(repoA);
+    const recB = recoveryCommands(new PostgresRepository(poolB));
+    const results = await Promise.allSettled([
+      recA.processRecovery({
+        workerId: worker.id,
+        kind: "write_off",
+        amount: "100",
+        reason: "Worker left NZ; debt uncollectable",
+        operatorId: operator.id,
+      }),
+      recB.processRecovery({
+        workerId: worker.id,
+        kind: "collection",
+        amount: "100",
+        reason: "Bank transfer received outside the platform",
+        operatorId: operator.id,
+      }),
+    ]);
+
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    // 后到者在锁内重读余额为 0 → no_outstanding
+    expect(rejected[0].reason).toBeInstanceOf(RecoveryActionError);
+    expect((rejected[0].reason as RecoveryActionError).code).toBe(
+      "no_outstanding",
+    );
+    // 账本只多一条（先到者的核销 / 收回），处理记录只有一条
+    expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore + 1);
+    expect(await repoA.listRecoveryActions()).toHaveLength(1);
+    expect(outstandingRecovery(await repoA.listLedgerEntries(), worker.id)).toBe(
+      0,
+    );
+  });
+
+  it("一池 processRecovery、一池 runPayout 并发：Payout 扣回 + 核销/收回合计不超过欠款", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const worker = await repoA.createUser({
+      phone: "+64219993013",
+      role: "worker",
+    });
+    const operator = await repoA.createUser({
+      phone: "+64219993014",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    // 欠款 100 元；PAYABLE 余额 100 元（应付），两种先后顺序都合法
+    await seedRecoveryDebt(repoA, worker.id, 10_000);
+    await repoA.appendLedgerEntry({
+      at: NOW,
+      from: "REQUESTER:requester-src",
+      to: `PAYABLE:${worker.id}`,
+      amount: 10_000,
+      memo: "Acceptance",
+    });
+    const ledgerBefore = (await repoA.listLedgerEntries()).length;
+
+    const recA = recoveryCommands(repoA);
+    const marketB = marketplace(new PostgresRepository(poolB));
+    const [, payoutResult] = await Promise.allSettled([
+      recA.processRecovery({
+        workerId: worker.id,
+        kind: "write_off",
+        amount: "100",
+        reason: "Worker left NZ; debt uncollectable",
+        operatorId: operator.id,
+      }),
+      marketB.runPayout("op-2"),
+    ]);
+
+    // Payout 必成功（应付始终 ≥ 0）；核销可能因后到余额 0 被拒
+    expect(payoutResult.status).toBe("fulfilled");
+
+    const entries = await repoA.listLedgerEntries();
+    // 扣回：PAYABLE:<w> → RECOVERY:<w>；核销：WRITEOFF → RECOVERY:<w>
+    let deducted = 0;
+    for (const entry of entries) {
+      if (
+        (entry.from === `PAYABLE:${worker.id}` ||
+          entry.from === "WRITEOFF") &&
+        entry.to === `RECOVERY:${worker.id}`
+      ) {
+        deducted += entry.amount;
+      }
+    }
+    // 两种顺序：先核销后 Payout → 扣回 0、核销 10_000；先 Payout 后核销
+    // → 扣回 5_000、核销被拒（10_000 > 剩余 5_000）。合计都不超欠款。
+    expect(deducted).toBeLessThanOrEqual(10_000);
+    expect(await repoA.listRecoveryActions()).toHaveLength(
+      deducted === 10_000 ? 1 : 0,
+    );
+    // 账本长度：种子 2 条 + Payout 的实付 1 条 +（有扣回时）扣回 1 条
+    // +（核销成功时）核销 1 条
+    expect(entries.length).toBe(ledgerBefore + (deducted === 10_000 ? 2 : 3));
+  });
+
   it("两池并发 advanceToNow（Promise.all）：到期规则对同一时间点只执行一次", async () => {
     let calls = 0;
     const rule = async (_now: Date) => {
@@ -2131,6 +2274,122 @@ describePg("recordAdditionalBonus 事务回滚（#1017）", () => {
     const entries = await repo.listLedgerEntries();
     expect(entries).toEqual([entry]);
     expect(entry.memo).toBe(`additional-bonus:${bonus.id}`);
+  });
+});
+
+// recordRecoveryAction 的失败回滚（#1024，ADR 0012）：处理记录与账本
+// 条目必须同一事务。真实故障两处注入——①账本 INSERT 失败（amount 超出
+// bigint，写法同 settleJobPayment 的 #517 用例）；②处理记录 INSERT 失败
+// （workerId 不存在，外键拒绝）。注入手段不在 port 上，契约测不了，
+// fake 侧在 app/core/fakes.test.ts 用 failNextLedgerAppend 各测各的。
+describePg("recordRecoveryAction 事务回滚（#1024）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let workerId: string;
+  let operatorId: string;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    const worker = await repo.createUser({
+      phone: "+64219993001",
+      role: "worker",
+    });
+    const operator = await repo.createUser({
+      phone: "+64219993002",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    workerId = worker.id;
+    operatorId = operator.id;
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  function newAction() {
+    return {
+      workerId,
+      kind: "write_off",
+      amount: 4_500,
+      reason: "Worker left NZ; debt uncollectable",
+      operatorId,
+      at: new Date("2026-01-05T08:00:00.000Z"),
+    } as const;
+  }
+
+  async function actionRowCount(): Promise<number> {
+    const result = await pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM recovery_actions",
+    );
+    return result.rows[0].n;
+  }
+
+  it("① 账本 INSERT 失败（amount 超出 bigint）：处理记录也没有", async () => {
+    const action = newAction();
+    await expect(
+      repo.recordRecoveryAction(
+        { ...action, amount: 10_000_000_000_000_000_000 },
+        {
+          at: action.at,
+          from: "WRITEOFF",
+          to: `RECOVERY:${workerId}`,
+          amount: 10_000_000_000_000_000_000,
+          memo: "Recovery write-off",
+        },
+      ),
+    ).rejects.toThrow(/ledger_entries/);
+
+    expect(await actionRowCount()).toBe(0);
+    expect(await repo.listRecoveryActions()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+  });
+
+  it("② 处理记录 INSERT 失败（workerId 不存在，外键拒绝）：账本也没有条目", async () => {
+    const action = newAction();
+    // 账本没有指向 users 的外键，只有处理记录那一步会失败：只要两步
+    // 不在同一事务里，账本就会留下一条孤儿条目。
+    await expect(
+      repo.recordRecoveryAction(
+        { ...action, workerId: "no-such-worker" },
+        {
+          at: action.at,
+          from: "WRITEOFF",
+          to: "RECOVERY:no-such-worker",
+          amount: 4_500,
+          memo: "Recovery write-off",
+        },
+      ),
+    ).rejects.toThrow(/recovery_actions/);
+
+    expect(await actionRowCount()).toBe(0);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+  });
+
+  it("重试（两步都合法）：一起落库，账本条目在前、处理记录按 seq 可读回", async () => {
+    const action = newAction();
+    const saved = await repo.recordRecoveryAction(action, {
+      at: action.at,
+      from: "WRITEOFF",
+      to: `RECOVERY:${workerId}`,
+      amount: 4_500,
+      memo: "Recovery write-off",
+    });
+    expect(await actionRowCount()).toBe(1);
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      from: "WRITEOFF",
+      to: `RECOVERY:${workerId}`,
+      amount: 4_500,
+    });
+    expect(await repo.listRecoveryActions()).toEqual([saved]);
   });
 });
 

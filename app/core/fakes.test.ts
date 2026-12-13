@@ -8,6 +8,7 @@ import { notifierContract } from "./notifier-contract";
 import { paymentGatewayContract } from "./payment-gateway-contract";
 import { photoStoreContract } from "./photo-store-contract";
 import { repositoryContract } from "./repository-contract";
+import { recoveryActionLedgerEntry } from "./recovery-actions";
 
 // ADR 0005：内存 fake 也跑同一套契约（app/core/repository-contract.ts），
 // 保证它与 PostgreSQL 适配器行为一致；业务规则测试继续用 fake。
@@ -271,6 +272,58 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     });
     expect(await repo.listLedgerEntries()).toHaveLength(1);
     expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+  });
+
+  // recordRecoveryAction 的记账失败回滚（#1024）：注入钩子不在 port 上，
+  // 契约测不了（写法同上面的 recordAdditionalBonus），PG 侧在
+  // app/db/postgres-repository.test.ts 用真实故障各测各的。
+  it("failNextLedgerAppend：Recovery 处理记录与账本条目都不留", async () => {
+    const repo = new InMemoryRepository();
+    repo.failNextLedgerAppend();
+    await expect(
+      repo.recordRecoveryAction(
+        {
+          workerId: "worker-1",
+          kind: "write_off",
+          amount: 4_500,
+          reason: "Worker left NZ; debt uncollectable",
+          operatorId: "operator-1",
+          at: new Date("2026-01-05T08:00:00.000Z"),
+        },
+        recoveryActionLedgerEntry({
+          workerId: "worker-1",
+          kind: "write_off",
+          amount: 4_500,
+          reason: "Worker left NZ; debt uncollectable",
+          operatorId: "operator-1",
+          at: new Date("2026-01-05T08:00:00.000Z"),
+        }),
+      ),
+    ).rejects.toThrow(/ledger append failed/);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+    expect(await repo.listRecoveryActions()).toEqual([]);
+
+    // 重试（故障一次后钩子自动复位）：两边一起落库，只记一次
+    await repo.recordRecoveryAction(
+      {
+        workerId: "worker-1",
+        kind: "write_off",
+        amount: 4_500,
+        reason: "Worker left NZ; debt uncollectable",
+        operatorId: "operator-1",
+        at: new Date("2026-01-05T08:00:00.000Z"),
+      },
+      recoveryActionLedgerEntry({
+        workerId: "worker-1",
+        kind: "write_off",
+        amount: 4_500,
+        reason: "Worker left NZ; debt uncollectable",
+        operatorId: "operator-1",
+        at: new Date("2026-01-05T08:00:00.000Z"),
+      }),
+    );
+    expect(await repo.listLedgerEntries()).toHaveLength(1);
+    expect(await repo.listRecoveryActions()).toHaveLength(1);
   });
 
   // #859：recoverFailedJobPayment 与 settle 同款手工回滚——账本写入

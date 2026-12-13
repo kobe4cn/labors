@@ -14,6 +14,10 @@ import type { NewLedgerEntry } from "./ledger";
 import { isGrabRejectedError } from "./marketplace/assignments";
 import { preconditionOf } from "./marketplace/shared";
 import {
+  recoveryActionLedgerEntry,
+  type NewRecoveryAction,
+} from "./recovery-actions";
+import {
   CategoryNotFoundError,
   DuplicatePendingCredentialError,
   OperatorPermissionNotAllowedError,
@@ -3444,6 +3448,98 @@ export function repositoryContract(
       expect(await repo.listGatewayRefundEntryIds()).toEqual(
         new Set([entry.id]),
       );
+    });
+
+    // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、
+    // PG 查，所以先建 worker 和 operator 两个用户（写法同上面的
+    // recordAdditionalBonus）；失败回滚不在契约里测（注入手段两边不同），
+    // fake 在 app/core/fakes.test.ts、PG 在 app/db/postgres-repository.test.ts
+    // 各测各的。
+    it("recordRecoveryAction 分配 id；核销记 WRITEOFF → RECOVERY:<workerId>、收回记 EXTERNAL_RECEIPT → RECOVERY:<workerId>，listRecoveryActions 按写入顺序返回", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234511",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234512",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+
+      const writeOff = {
+        workerId: worker.id,
+        kind: "write_off",
+        amount: 4_500,
+        reason: "Worker left NZ; debt uncollectable",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      } satisfies NewRecoveryAction;
+      const savedWriteOff = await repo.recordRecoveryAction(
+        writeOff,
+        recoveryActionLedgerEntry(writeOff),
+      );
+      expect(typeof savedWriteOff.id).toBe("string");
+      expect(savedWriteOff).toEqual({ ...writeOff, id: savedWriteOff.id });
+
+      const collection = {
+        workerId: worker.id,
+        kind: "collection",
+        amount: 500,
+        reason: "Bank transfer received outside the platform",
+        operatorId: operator.id,
+        at: new Date(PUBLISHED_AT.getTime() + 1_000),
+      } satisfies NewRecoveryAction;
+      const savedCollection = await repo.recordRecoveryAction(
+        collection,
+        recoveryActionLedgerEntry(collection),
+      );
+
+      // 处理记录按写入顺序返回
+      expect(await repo.listRecoveryActions()).toEqual([
+        savedWriteOff,
+        savedCollection,
+      ]);
+
+      // 账本条目：核销 WRITEOFF、收回 EXTERNAL_RECEIPT，都进该 Worker 的
+      // RECOVERY 科目，不带 jobId，金额就是处理金额
+      const entries = await repo.listLedgerEntries();
+      expect(entries).toHaveLength(2);
+      expect(entries[0]).toMatchObject({
+        from: "WRITEOFF",
+        to: `RECOVERY:${worker.id}`,
+        amount: 4_500,
+      });
+      expect(entries[0].jobId).toBeUndefined();
+      expect(entries[1]).toMatchObject({
+        from: "EXTERNAL_RECEIPT",
+        to: `RECOVERY:${worker.id}`,
+        amount: 500,
+      });
+      expect(entries[1].jobId).toBeUndefined();
+    });
+
+    it("recordRecoveryAction 催收中只写处理记录（amount 为空），账本没有新条目", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234513",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234514",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+
+      const action = await repo.recordRecoveryAction({
+        workerId: worker.id,
+        kind: "collecting",
+        amount: null,
+        reason: "Payment plan agreed, awaiting bank transfer",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      });
+      expect(action.amount).toBeNull();
+      expect(await repo.listRecoveryActions()).toEqual([action]);
+      expect(await repo.listLedgerEntries()).toEqual([]);
     });
 
     it("savePayout 分配 id；listPayouts 按插入顺序返回", async () => {
