@@ -12,6 +12,7 @@ function copyUser(user: User): User {
   return {
     ...user,
     ...(user.lang === undefined ? {} : { lang: user.lang }),
+    ...(user.displayName === undefined ? {} : { displayName: user.displayName }),
     createdAt: new Date(user.createdAt),
   };
 }
@@ -71,6 +72,26 @@ export class InMemoryUserStore extends InMemorySystemStateStore implements UserR
       throw new Error(`updateUserLang: user ${id} not found`);
     }
     this.users.set(id, copyUser({ ...user, lang }));
+  }
+
+  async updateUserDisplayName(
+    id: string,
+    displayName: string | null,
+  ): Promise<void> {
+    const user = this.users.get(id);
+    if (user === undefined) {
+      // 错误信息只带 id，不带姓名（ADR 0013）。
+      throw new Error(`updateUserDisplayName: user ${id} not found`);
+    }
+    // 清空（null）时删键：读回不带 displayName 键，与「NULL 不放键」
+    // 的 PG 读回形状一致（契约用 toEqual 比较）。
+    const next: User = { ...user };
+    if (displayName === null) {
+      delete next.displayName;
+    } else {
+      next.displayName = displayName;
+    }
+    this.users.set(id, copyUser(next));
   }
 
   async bumpSessionVersion(id: string, expectedVersion: number): Promise<void> {

@@ -195,6 +195,12 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.postGrabCancel.refund": "退回工单价格",
   "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给 Worker）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
+  // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
+  // ?from= 预填发布页）。提示里工单价格与平台服务费分开写、不合并成一
+  // 个金额（ADR 0004）。
+  "requester.jobDetail.republish.hint":
+    "Worker 在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
+  "requester.jobDetail.republish.link": "重新发布",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":

@@ -668,6 +668,12 @@ export const users = pgTable("users", {
   role: text("role").$type<UserRole>().notNull(),
   lang: text("lang").$type<Lang>(),
   /**
+   * 账号姓名（ADR 0013）：选填，可空列、无默认值。注册不收集，已有
+   * 账号不回填，只经 UserRepository.updateUserDisplayName 写入；
+   * NULL 表示未填写 / 已清空。日志与错误信息不输出姓名。
+   */
+  displayName: text("display_name"),
+  /**
    * Operator 的运营权限（ADR 0006）：general=普通运营，finance=财务。
    * 只对 role=operator 的行有意义，由 Repository 写库前校验；只能由
    * 种子 / 内部脚本设置，没有界面授予入口。NULL 时按普通运营对待。

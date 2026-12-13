@@ -143,6 +143,8 @@ test.describe.serial("主链路", () => {
   let disputeAssignmentId = "";
   /** requester-1 的 no-warranty open Job id（#739 拉黑过滤的断言用）。 */
   let noWarrantyJobId = "";
+  /** 别的 Requester（OTHER_REQUESTER_PHONE）发的 Job id（#637 ?from= 反例用）。 */
+  let otherRequesterJobId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -858,12 +860,62 @@ test.describe.serial("主链路", () => {
       role: "requester",
     });
     const otherJob = await publishE2eJob(other.id);
+    otherRequesterJobId = otherJob.id;
     const foreign = await page.goto(`/requester/jobs/${otherJob.id}`);
     expect(foreign?.status()).toBe(404);
     await expect(
       page.getByRole("heading", { name: "Page not found" }),
     ).toBeVisible();
     await expect(page.getByText("E2E main flow job")).toHaveCount(0);
+  });
+
+  // #637 Browser check 第 2、3 步：发布页 ?from= 预填。预填只看
+  // job.requesterId === user.id，不需要 Job 过期、也不提交表单，所以夹具
+  // 发一张 requester-1 的 open 单即可。第 1 步（开工后放弃过期的详情页
+  // 提示与「重新发布」链接）不在这里：夹具时间窗从明天起，推不到开工后
+  //（同 #631 的限制），由 app/routes/requester.jobs.$jobId.test.ts 的
+  // loader 用例与 requester.jobs.$jobId.render.test.tsx 的 render 用例覆盖。
+  test("发布页 ?from=：本人的单预填，不存在的 id 与别人的单不预填（#637）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E republish source job");
+    const tomorrowNz = (() => {
+      const [y, m, d] = localDayKey(new Date()).split("-").map(Number);
+      return new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    })();
+
+    // (a) 本人的单：标题、描述、价格、地址四字段与原单一致，日期仍是默认的明天。
+    await page.goto(`/requester/jobs/new?from=${job.id}`);
+    const title = page.getByLabel("Job title");
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("E2E republish source job");
+    await expect(page.getByLabel("Description")).toHaveValue(
+      "Job published by the e2e main-flow fixture.",
+    );
+    await expect(page.getByLabel("Job price")).toHaveValue("120.00");
+    await expect(page.getByLabel("Street address")).toHaveValue(
+      "1 Smoke Test Lane",
+    );
+    await expect(page.getByLabel("Suburb")).toHaveValue("Mount Wellington");
+    await expect(page.getByLabel("City")).toHaveValue("Auckland");
+    await expect(page.getByLabel("Postcode")).toHaveValue("1060");
+    await expect(page.getByLabel("Date", { exact: true })).toHaveValue(
+      tomorrowNz,
+    );
+
+    // (b) 不存在的 id：页面正常渲染（200），标题输入框为空。
+    const missing = await page.goto("/requester/jobs/new?from=not-a-real-id");
+    expect(missing?.status()).toBe(200);
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("");
+
+    // (c) 别的 Requester 的单（上面 404 用例发的）：同样不预填。
+    expect(otherRequesterJobId).not.toBe("");
+    const foreign = await page.goto(
+      `/requester/jobs/new?from=${otherRequesterJobId}`,
+    );
+    expect(foreign?.status()).toBe(200);
+    await expect(title).toBeVisible();
+    await expect(title).toHaveValue("");
   });
 
   // Organization 名义的 Job（#767 拆 2+3，票面 Browser check）：admin
