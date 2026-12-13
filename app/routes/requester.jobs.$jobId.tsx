@@ -53,6 +53,7 @@ import {
 import {
   getServerDisputes,
   getServerMarketplace,
+  getServerOrganizations,
   isPaymentGatewayAvailable,
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
@@ -522,11 +523,12 @@ export async function action({ request, params }: Route.ActionArgs) {
     throw data(null, { status: 400 });
   }
   // #431 拆 1/2 起 escalate 走 Disputes 门面（escalateDispute）：
-  // 不传时 commandsFor 对它一律 403。
+  // 不传时 commandsFor 对它一律 403；#767 拆 2+3 起 organizations 传
+  // getServerOrganizations（onBehalfOf 的成员关系由命令层实时查库）。
   const commands = commandsFor(
     user,
     getServerMarketplace(),
-    undefined,
+    getServerOrganizations(),
     undefined,
     getServerDisputes(),
   );
@@ -553,7 +555,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       return priceErrorData("priceIncreaseUnavailable", priceValue);
     }
     try {
-      await commands.changeJobPrice(job.id, parsed.cents);
+      // Organization 名下的单以 onBehalfOf 发到命令层（#767 拆 2+3）；
+      // 个人单它是 undefined，行为不变。
+      await commands.changeJobPrice(job.id, parsed.cents, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 同 accept 的写法：Core 抛普通 Error，重读 Job 状态已不是 open →
@@ -575,8 +579,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     try {
       // 整单退款只在 Core 里记账（#11 人的决定；网关退款留给 #24）。
       // Grab 前后都能取消（#784）：入口见 loader 的 canCancel，Core 的
-      // cancelJob 自己按 Job / Assignment 状态分派。
-      await commands.cancelJob(job.id);
+      // cancelJob 自己按 Job / Assignment 状态分派。onBehalfOf 同上。
+      await commands.cancelJob(job.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛的都是普通 Error（状态不可取消、并发落败一样），不能匹配
@@ -627,7 +631,9 @@ export async function action({ request, params }: Route.ActionArgs) {
       return data({ conflict: true, intent: "rate" as const }, { status: 409 });
     }
     try {
-      await commands.rateWorker(assignment.id, Number(score));
+      // onBehalfOf 时命令层把 raterId 解析成 orgId（写库的 raterId 与
+      // Assignment 的 requesterId 一致），个人单 undefined 行为不变。
+      await commands.rateWorker(assignment.id, Number(score), { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Rating 被拒（app/core/rating.ts 的错误码）映射：查无此单 / 不是
@@ -682,7 +688,7 @@ export async function action({ request, params }: Route.ActionArgs) {
       throw data(null, { status: 503 });
     }
     try {
-      await commands[intent](assignment.id);
+      await commands[intent](assignment.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // Core 抛普通 Error（同 accept）：重读 Assignment，已不是带待批准
@@ -716,10 +722,10 @@ export async function action({ request, params }: Route.ActionArgs) {
       return escalateConflictData();
     }
     try {
-      // 归属由 Core 比对 requesterId（ADR 0007：本页只认 user.id，与
-      // accept 一致）；escalate 不动钱、不记账，escalatedAt /
-      // escalatedBy 留痕留给 Operator 终裁页的票。
-      await commands.escalateDispute(assignment.id);
+      // 归属由 Core 比对 requesterId（ADR 0007：onBehalfOf 时是 orgId）；
+      // escalate 不动钱、不记账，escalatedAt / escalatedBy 留痕留给
+      // Operator 终裁页的票。
+      await commands.escalateDispute(assignment.id, { onBehalfOf });
       return redirect(`/requester/jobs/${params.jobId}`);
     } catch (error) {
       // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后
@@ -846,9 +852,9 @@ export async function action({ request, params }: Route.ActionArgs) {
     return data({ conflict: true }, { status: 409 });
   }
   try {
-    // 归属由 Core 比对 requesterId；accept 只记一笔 SECURED→PAYABLE 账，
-    // 不调支付网关（ADR 0004）。
-    await commands.accept(assignment.id);
+    // 归属由 Core 比对 requesterId（onBehalfOf 时是 orgId）；accept 只记
+    // 一笔 SECURED→PAYABLE 账，不调支付网关（ADR 0004）。
+    await commands.accept(assignment.id, { onBehalfOf });
     return redirect(`/requester/jobs/${params.jobId}`);
   } catch (error) {
     // Core 拒绝抛的都是普通 Error（app/core/marketplace.ts），没有错误类

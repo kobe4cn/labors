@@ -5095,3 +5095,322 @@ describe("/requester/jobs/:jobId markWorker / unmarkWorker：页面过期防护�
     ).toBeUndefined();
   });
 });
+
+/**
+ * Organization 名义的 Job 的操作放行（#767 拆 2+3 部分 2）：Member
+ *（requester-2，普通成员）在详情页的各操作以 { onBehalfOf: orgId } 发到
+ * 命令层并写库；非成员与被移出者下一次打开或提交都得 404、不写库
+ *（成员关系实时查，ADR 0007）。markWorker / unmarkWorker 保持个人名义
+ *（归 #740），不在本 describe。
+ */
+describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBehalfOf 操作，#767 拆 2+3）", () => {
+  /** 造 Organization（requester-1 当 admin）与 requester-2；member 为 false
+   * 时不把 requester-2 加进去（非成员用例）。 */
+  async function seedOrgUsers(member = true) {
+    const repo = workerRouteState.repo!;
+    await seedWorkerRouteUsers(repo);
+    await repo.createUser({
+      id: "requester-2",
+      phone: "+64210000009",
+      role: "requester",
+    });
+    const org = await seedOrganization(repo);
+    if (member) {
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: "requester-2",
+        role: "member",
+      });
+    }
+    return org;
+  }
+
+  /** Organization 名义的 open Job（Member 的改价 / 取消用例）：走
+   * marketplace 发布（写法同 publishMyJob），发布完成扣款与 SECURED /
+   * FEE 记账——seedOpenJob 直接 saveJob 两者皆缺，改价 / 取消会被
+   * assertSecuredMatchesPrice 拒，不能当正例。 */
+  async function seedOrgOpenJob(
+    marketplace: Marketplace,
+    member = true,
+  ) {
+    const org = await seedOrgUsers(member);
+    const job = await marketplace.publishJob({
+      requesterId: org.id,
+      publishedBy: "requester-1",
+      title: "Garden tidy-up",
+      description: { text: "Mow the lawn", lang: "en" },
+      price: 12000,
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2027-01-11T20:00:00Z"),
+        end: new Date("2027-01-11T22:00:00Z"),
+      },
+      address: {
+        street: "12 Main Street",
+        suburb: "Mt Wellington",
+        city: "Auckland",
+        postcode: "1060",
+      },
+    });
+    return { org, job };
+  }
+
+  /** Member（requester-2）的会话 cookie（commitLogin 从 loadRoutes 解构）。 */
+  async function memberCookie(
+    commitLogin: (
+      request: Request,
+      userId: string,
+    ) => Promise<string>,
+  ) {
+    return commitLogin(new Request("http://x/"), "requester-2");
+  }
+
+  it("Member 改价：302 回本页，价格更新、账本记两笔退款差额（onBehalfOf）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgOpenJob(marketplace);
+    const cookie = await memberCookie(commitLogin);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "changePrice", price: "110.00" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}`,
+    );
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(11000);
+    // 降价两笔退款差额（写法同本人的降价用例）：Job 价格差额 1000 +
+    // Service Fee 差额 50。
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memo: "Refund Secured Amount",
+          amount: 1000,
+        }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 50 }),
+      ]),
+    );
+  });
+
+  it("Member 取消：302 回本页，Job 变 cancelled、账本记整单退款（onBehalfOf）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgOpenJob(marketplace);
+    const cookie = await memberCookie(commitLogin);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "cancel" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect((result as Response).headers.get("Location")).toBe(
+      `/requester/jobs/${job.id}`,
+    );
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+    // open 单取消记整单两笔退款（Job 价格 + Service Fee）。
+    expect(await jobLedger(job.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          memo: "Refund Secured Amount",
+          amount: 12000,
+        }),
+        expect.objectContaining({ memo: "Refund Service Fee", amount: 630 }),
+      ]),
+    );
+    expect((await jobLedger(job.id)).length).toBe(ledgerBefore + 2);
+  });
+
+  it("Member 确认验收：302 回本页，Assignment 推进 accepted、账本记 Acceptance（onBehalfOf）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const org = await seedOrgUsers();
+    const { job, assignment } = await seedEvidenceSubmitted(
+      marketplace,
+      org.id,
+    );
+    const cookie = await memberCookie(commitLogin);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "accept" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("accepted");
+    const entries = await jobLedger(job.id);
+    expect(entries.length).toBeGreaterThan(ledgerBefore);
+    expect(entries.some((e) => e.memo === "Acceptance")).toBe(true);
+  });
+
+  it("Member 评分：302 回本页，评分记到该 Assignment 的 Worker 名下（raterId 是 orgId）", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const org = await seedOrgUsers();
+    const { job, assignment } = await seedAcceptedJob(marketplace, org.id);
+    const cookie = await memberCookie(commitLogin);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "rate", score: "5" },
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    const stored = await workerRouteState.repo!.getRating(
+      assignment.id,
+      "requester",
+    );
+    // onBehalfOf 的名义是 orgId（ADR 0007：Organization 名下的 Job 存的
+    // requesterId 就是 orgId，评分的 raterId 与它一致）。
+    expect(stored).toMatchObject({
+      score: 5,
+      raterId: org.id,
+      rateeId: "worker-1",
+    });
+  });
+
+  it.each(["approveVariation", "rejectVariation"] as const)(
+    "Member %s：302 回本页，Variation 状态更新（onBehalfOf）",
+    async (intent) => {
+      const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+      const org = await seedOrgUsers();
+      const { job, assignment } = await seedPendingVariation(
+        marketplace,
+        org.id,
+      );
+      const cookie = await memberCookie(commitLogin);
+      // 生产外网关可用（fake 网关）：批准走扣款路径。网关不可用的拦截
+      // 与本人单共用，不在本 describe 重复。
+      const chargesBefore = workerRouteState.gateway!.charges.length;
+
+      const result = await requesterJobDetail.action(
+        formActionArgs(job.id, { intent }, { Cookie: cookie }),
+      );
+
+      expect(result).toBeInstanceOf(Response);
+      expect((result as Response).status).toBe(302);
+      const latest = await workerRouteState.repo!.getAssignment(assignment.id);
+      expect(latest!.variations.at(-1)!.status).toBe(
+        intent === "approveVariation" ? "approved" : "rejected",
+      );
+      if (intent === "approveVariation") {
+        // 批准扣追加总额（Job 差额 2500 + 追加 Service Fee 125）。
+        expect(workerRouteState.gateway!.charges.length).toBe(
+          chargesBefore + 1,
+        );
+      }
+    },
+  );
+
+  it("Member 交 Operator 终裁：302 回本页，Assignment 回 disputed（onBehalfOf）", async () => {
+    const { requesterJobDetail, marketplace, disputes, commitLogin } = await loadRoutes();
+    const org = await seedOrgUsers();
+    const { job, assignment } = await seedReworkSubmitted(
+      marketplace,
+      disputes,
+      org.id,
+    );
+    const cookie = await memberCookie(commitLogin);
+
+    const result = await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "escalate" }, { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+  });
+
+  it("非成员提交（intent=changePrice）：404，不写库、不扣款", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { job } = await seedOrgOpenJob(marketplace, false);
+    const cookie = await memberCookie(commitLogin);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const chargesBefore = workerRouteState.gateway!.charges.length;
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
+  });
+
+  // 成员关系实时查（ADR 0007）：被移出后下一次打开或提交都 404、不写库。
+  it("Member 被移出后：loader 与 action（页面与 .data）都 404，不写库", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { org, job } = await seedOrgOpenJob(marketplace);
+    const cookie = await memberCookie(commitLogin);
+    // 发布时已记的 SECURED / FEE 账是基线：移出后的提交不能再多一笔。
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    // 移出前 Member 能打开（对照：不是登录或路由本身的问题）。
+    const before = await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    );
+    expect((before as { organizationName: string | null }).organizationName).toBe(
+      org.name,
+    );
+
+    const removal = await workerRouteState.repo!.removeOrganizationMember(
+      org.id,
+      "requester-2",
+    );
+    expect(removal).toBe("removed");
+
+    const loaderCaught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      ),
+    );
+    const loaderDataCaught = await catchThrown(() =>
+      requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }, `http://x/requester/jobs/${job.id}.data`),
+      ),
+    );
+    expect((loaderCaught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect((loaderDataCaught as { init?: ResponseInit }).init?.status).toBe(404);
+
+    const actionCaught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+        ),
+      ),
+    );
+    const actionDataCaught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}.data`,
+        ),
+      ),
+    );
+    expect((actionCaught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect((actionDataCaught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+});
