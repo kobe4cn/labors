@@ -13,8 +13,8 @@ CREATE TABLE "tier_rules" (
 -- 四档 Tier 的默认规则（#481）：数值必须与代码常量 DEFAULT_TIER_RULES
 -- （app/core/tier.ts）完全一致；Tier 是条件全部满足的最高一档（newcomer
 -- 恒满足），Operator 之后可在配置页改（后续子票）。与 categories 一样
--- 是迁移写入的配置，不进 truncateAll，重放迁移按 tier 主键不重复插入
---（迁移只跑一次）。
+-- 是迁移写入的配置，不进 truncateAll；迁移器保证本文件只跑一次，
+-- INSERT 没有 ON CONFLICT，重放会撞 tier 主键直接报错（不会重复插入）。
 INSERT INTO "tier_rules" ("tier", "min_completed_jobs", "min_average_rating", "requires_credential", "max_concurrent_assignments") VALUES
 	('newcomer', 0, NULL, false, 3),
 	('skilled', 10, 4.0, false, 5),
