@@ -226,6 +226,25 @@ describe("/requester/jobs/:jobId/pay loader：付款要素（#1012）", () => {
     expect(loaded.clientSecret).toBeUndefined();
   });
 
+  it("网关查不到 intent（网关故障 / dev 重启后 Fake 不认识历史单）：不 500，按不可付款显示", async () => {
+    const { pay, commitLogin } = await loadPayRoute();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    workerRouteState.stripePublishableKey = "pk_test_1012";
+    const { job } = await seedAwaitingPaymentWithIntent(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    vi.spyOn(workerRouteState.gateway!, "getPaymentIntent").mockRejectedValue(
+      new Error("gateway down"),
+    );
+
+    const loaded = await pay.loader(
+      payLoaderArgs(job.id, { Cookie: cookie }),
+    ) as { publishableKey?: string; clientSecret?: string };
+
+    // 网关故障降级为「暂时无法付款」，页面还能看到金额；不抛 500。
+    expect(loaded.publishableKey).toBe("pk_test_1012");
+    expect(loaded.clientSecret).toBeUndefined();
+  });
+
   it("网关的 intent 没有 clientSecret（离线扣款形态）：同样不下发", async () => {
     const { pay, commitLogin } = await loadPayRoute();
     await seedWorkerRouteUsers(workerRouteState.repo!);

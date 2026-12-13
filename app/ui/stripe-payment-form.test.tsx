@@ -3,7 +3,7 @@
 // 组件内（不能是模块顶层）、Elements 的 options 带 clientSecret、提交按钮
 // 与 PaymentElement 都渲染、文案走字典。confirmPayment 的提交路径要真
 // 浏览器（e2e / Browser check 覆盖），静态渲染测不了事件。
-import { createElement } from "react";
+import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 // 被 vi.mock 拦下：loadStripe 是 mock 函数，类型上仍按包的类型导出。
@@ -14,7 +14,7 @@ vi.mock("@stripe/stripe-js", () => ({
 }));
 
 vi.mock("@stripe/react-stripe-js", () => ({
-  Elements: ({ children, options }: { children: unknown; options: unknown }) =>
+  Elements: ({ children, options }: { children: ReactNode; options: unknown }) =>
     createElement(
       "div",
       // options 序列化进 DOM 才能静态断言（clientSecret 下发给了 Elements）。

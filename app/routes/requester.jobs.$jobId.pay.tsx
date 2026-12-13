@@ -72,12 +72,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       returnUrl: undefined,
     };
   }
-  const intent = await getServerPaymentGateway().getPaymentIntent(
-    payment.paymentIntentId,
-  );
-  // 离线扣款形态的 intent 没有 client secret（Member 以 Organization
-  // 名义发布时才建，个人页走不到，防御性兜底）：同样不渲染付款控件。
-  const clientSecret = intent.clientSecret ?? undefined;
+  // 网关查不到（Stripe 短暂故障；dev 重启后 Fake 不认识别的进程建的
+  // intent）降级为「暂时无法付款」，不 500：金额还能看，重试刷新即可；
+  // 状态与扣款由 webhook 和对账规则兜底（#860、#1033），不在这里推进。
+  let clientSecret: string | undefined;
+  try {
+    const intent = await getServerPaymentGateway().getPaymentIntent(
+      payment.paymentIntentId,
+    );
+    // 离线扣款形态的 intent 没有 client secret（Member 以 Organization
+    // 名义发布时才建，个人页走不到，防御性兜底）：同样不渲染付款控件。
+    clientSecret = intent.clientSecret ?? undefined;
+  } catch {
+    clientSecret = undefined;
+  }
   // confirm 成功后 Stripe 整页回跳到 return_url：必须用 APP_ORIGIN 拼
   // 绝对地址（生产 request.url 是反代后的 http，不能当本站来源）。
   const returnUrl = `${readAppOrigin() ?? new URL(request.url).origin}/requester/jobs/${job.id}`;
