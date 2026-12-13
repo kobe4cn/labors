@@ -693,6 +693,51 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(html).toContain("发送给 AddressFinder");
     expect(html).toContain('aria-label="候选地址"');
   });
+
+  // #1071 部分 3（原 #1073，#969 拆 5/5）：补全开启时街道框是 combobox
+  // 语义（role / aria-expanded / aria-controls 指向候选列表），列表是
+  // listbox；unmatched 提示用常驻的 role="status" 容器（条件挂载的 live
+  // region 读屏常常不播报）。SSR 是 idle 态：无候选、无高亮，
+  // aria-expanded="false"、无 aria-activedescendant。
+  it("补全开启：街道框是 combobox，aria-controls 指向 role=listbox 的候选列表", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: true,
+    });
+
+    const street = inputTag(html, "addressStreet");
+    expect(street).toContain('role="combobox"');
+    expect(street).toContain('aria-expanded="false"');
+    expect(street).toContain('aria-autocomplete="list"');
+    // 无高亮项：不输出 aria-activedescendant（undefined 的属性不输出）。
+    expect(street).not.toContain("aria-activedescendant");
+
+    const listbox = html.match(/<ul[^>]*role="listbox"[^>]*>/)?.[0] ?? "";
+    expect(listbox).not.toBe("");
+    expect(listbox).toContain('aria-label="Address suggestions"');
+    const controls = street.match(/aria-controls="([^"]*)"/)?.[1];
+    const listId = listbox.match(/id="([^"]*)"/)?.[1];
+    expect(controls).toBeDefined();
+    expect(controls).toBe(listId);
+  });
+
+  it("补全开启：unmatched 提示是常驻的 role=status 容器（idle 态为空）", () => {
+    const html = renderNewJob(true, "en", undefined, {
+      addressAutocomplete: true,
+    });
+
+    expect(html).toContain('role="status"');
+    // idle 态没有 unmatched 结果：容器在、内容为空（不出现提示文案）。
+    expect(html).not.toContain("We couldn't recognise the suburb automatically");
+  });
+
+  it("补全关闭：街道框没有 combobox 语义，也没有 role=status 容器", () => {
+    const html = renderNewJob(true);
+
+    expect(inputTag(html, "addressStreet")).not.toContain('role="combobox"');
+    expect(html).not.toContain('role="combobox"');
+    expect(html).not.toContain('role="status"');
+    expect(html).not.toContain('role="listbox"');
+  });
 });
 
 // #383：所需 Equipment 多选。四个复选框按 EQUIPMENT_IDS 渲染、显示名走

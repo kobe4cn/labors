@@ -13,7 +13,13 @@
 // 所需 Credential（#500）：启用中的类型多选（loader 从 credential_types
 // 读，名称按界面语言，ADR 0008），表单层只判字符串与判重，类型存在 /
 // 启用由 Core 扣款前查库拒绝；确认步骤同样带 hidden 字段。
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
 import {
   Form,
   data,
@@ -58,7 +64,12 @@ import { formatNzd } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import {
   applyResolvedAddress,
+  mergeResolved,
+  nextActiveIndex,
   parseSuggestions,
+  shouldShowSuggestions,
+  shouldSkipNextSuggest,
+  type ResolvedAddressFields,
 } from "../requester/address-autofill";
 import { expectedPublicAt } from "../requester/expected-public-at";
 import { priceGuideHint, type PriceGuideRange } from "../requester/price-guide";
@@ -432,9 +443,21 @@ export default function RequesterNewJobPage() {
   const resolveFetcher = useFetcher<typeof lookupAction>();
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
   const [unmatchedHint, setUnmatchedHint] = useState(false);
+  // combobox 高亮项（#1071 部分 3）：-1 表示无高亮；候选刷新、重新输入、
+  // 选中、Esc、失焦时重置。
+  const [activeIndex, setActiveIndex] = useState(-1);
   // 选中候选后 resolve 会改写 addressStreet，别让 suggest 效应立刻拿完整
   // 地址再查一轮候选（下拉刚关上又弹出来）：跳过紧随其后的那一次。
   const skipNextSuggestRef = useRef(false);
+  // 发起 suggest 时的 query（#1071 部分 1）：suggest 响应不回带 q，fetcher
+  // 加载完也拿不到，只能自己记。晚到的响应回来时，渲染层用「当前街道仍
+  // 等于这个 query」决定下拉要不要弹（shouldShowSuggestions）。
+  const lastSuggestQueryRef = useRef<string | undefined>(undefined);
+  // 点击候选时四个地址字段的快照（#1071 部分 2）：resolve 返回时与当前值
+  // 比对（mergeResolved），用户手改过任一字段就整组不回填、不提示。
+  const resolveSnapshotRef = useRef<ResolvedAddressFields | undefined>(
+    undefined,
+  );
   // 输入 3 个以上字符（trim 后）防抖约 300ms 才查候选；更短不发请求、清空
   // 候选。setTimeout 在浏览器端组件里跑，不受多实例部署约束。
   useEffect(() => {
@@ -446,9 +469,13 @@ export default function RequesterNewJobPage() {
     const query = addressStreet.trim();
     if (query.length < 3) {
       setSuggestions([]);
+      setActiveIndex(-1);
       return;
     }
     const timer = setTimeout(() => {
+      // 提交时才记 query：防抖期间用户继续输入的话，记的应该是真正发出去
+      // 的那一次。
+      lastSuggestQueryRef.current = query;
       suggestFetcher.submit(
         { intent: "suggest", q: query },
         { method: "post", action: "/requester/address-lookup" },
@@ -460,32 +487,48 @@ export default function RequesterNewJobPage() {
     // 一个 router 实例，不会过期）。
   }, [addressStreet, addressAutocomplete]);
   // suggest 返回：unavailable / 结构不对时 parseSuggestions 给空数组——
-  // 下拉隐藏、不报错，表单照常手动输入（#830 验收标准 2）。
+  // 下拉隐藏、不报错，表单照常手动输入（#830 验收标准 2）。晚到的响应
+  // 仍会 set 候选，但下拉弹不弹由渲染层的 shouldShowSuggestions 挡
+  // （#1071 部分 1：街道删短或已选中候选后不弹）。
   const suggestData = suggestFetcher.data;
   useEffect(() => {
     if (suggestData === undefined) return;
     setSuggestions(parseSuggestions(suggestData));
+    setActiveIndex(-1);
   }, [suggestData]);
   // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
   // 表的规范名）；unmatched（#969 部分 2，原 #955）时只写上游给的街道和
   // 邮编，suburb / 城市保持用户已填的值、留给手动填，并挂「没能自动识别」
   // 提示；unavailable / 结构不对时不动字段也不提示（applyResolvedAddress
-  // 的防御见该模块注释）。带 fields 时逐字段 set：没带的键不动。
+  // 的防御见该模块注释）。回填前先与点击时的快照比对（#1071 部分 2，
+  // 原 #1072）：返回前用户手改过任一地址框就整组放弃、也不提示，不覆盖
+  // 手改的字段。
   const resolveData = resolveFetcher.data;
   useEffect(() => {
     if (resolveData === undefined) return;
+    const snapshot = resolveSnapshotRef.current;
+    if (snapshot === undefined) return;
     const applied = applyResolvedAddress(resolveData);
-    const fields = applied.fields;
-    if (fields === undefined) {
-      setUnmatchedHint(applied.hintKey !== undefined);
-      return;
-    }
+    const { fields, showHint } = mergeResolved(
+      snapshot,
+      {
+        addressStreet,
+        addressSuburb,
+        addressCity,
+        addressPostcode,
+      },
+      applied,
+    );
     if (fields.addressStreet !== undefined) {
-      setAddressStreet(fields.addressStreet);
       // 回填的街道会触发上面的 suggest effect（拿完整地址再查一轮候选，
-      // 下拉刚关上又弹出来）：跳过紧随其后的那一次。新值与当前值相同时
-      // ref 卡在 true、吞掉下一次输入的既有问题由后续子票统一修。
-      skipNextSuggestRef.current = true;
+      // 下拉刚关上又弹出来）：跳过紧随其后的那一次。只有值真的变了才置：
+      // 值相同时 React 不重跑 effect，无脑置 true 会让 ref 卡住、吞掉用户
+      // 下一次输入的候选查询（#1071 部分 1）。
+      skipNextSuggestRef.current = shouldSkipNextSuggest(
+        addressStreet,
+        fields.addressStreet,
+      );
+      setAddressStreet(fields.addressStreet);
     }
     if (fields.addressSuburb !== undefined) {
       setAddressSuburb(fields.addressSuburb);
@@ -497,8 +540,61 @@ export default function RequesterNewJobPage() {
       setAddressPostcode(fields.addressPostcode);
     }
     setSuggestions([]);
-    setUnmatchedHint(applied.hintKey !== undefined);
+    setActiveIndex(-1);
+    setUnmatchedHint(showHint);
   }, [resolveData]);
+  // 下拉显隐（#1071 部分 1）：不能只看有没有候选——晚到的 suggest 响应
+  // 回来时街道可能已删短（<3）或已选中候选，用 shouldShowSuggestions
+  // （当前街道 trim 后 ≥3 且等于发起查询的 query）挡掉；键盘导航
+  // （#1071 部分 3）也用同一条件。ref 只在事件 / 定时器回调里写，渲染
+  // 读它只为挡晚到的响应。
+  const suggestionsListId = useId();
+  const suggestionsOpen =
+    suggestions.length > 0 &&
+    shouldShowSuggestions(addressStreet, lastSuggestQueryRef.current);
+  const closeSuggestions = () => {
+    setSuggestions([]);
+    setActiveIndex(-1);
+  };
+  // 选中候选（点击或 Enter）：清空候选并让 query 记录失效——在途的
+  // suggest 返回后 shouldShowSuggestions 不成立，下拉不再弹出来
+  // （#1071 部分 1）；同时存四个字段的快照供 resolve 返回时比对。
+  const selectSuggestion = (suggestion: AddressSuggestion) => {
+    closeSuggestions();
+    lastSuggestQueryRef.current = undefined;
+    resolveSnapshotRef.current = {
+      addressStreet,
+      addressSuburb,
+      addressCity,
+      addressPostcode,
+    };
+    resolveFetcher.submit(
+      { intent: "resolve", id: suggestion.id },
+      { method: "post", action: "/requester/address-lookup" },
+    );
+  };
+  // combobox 键盘（#1071 部分 3）：方向键循环移动高亮（nextActiveIndex），
+  // Enter 选中高亮项——只有真有高亮项才 preventDefault，没有时让表单照常
+  // 行为（不吞提交）；Esc 关闭。onBlur 关闭即「点外面关闭」，不加
+  // document 级监听器。
+  const onStreetKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (!suggestionsOpen) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      // 光标别跟着方向键跳到输入首尾。
+      event.preventDefault();
+      setActiveIndex((index) =>
+        nextActiveIndex(event.key, index, suggestions.length),
+      );
+    } else if (event.key === "Enter") {
+      const suggestion = suggestions[activeIndex];
+      if (suggestion !== undefined) {
+        event.preventDefault();
+        selectSuggestion(suggestion);
+      }
+    } else if (event.key === "Escape") {
+      closeSuggestions();
+    }
+  };
   // 送货类（#598，#12 的决定 1）：Category 受控值是 delivery 时才渲染
   // 送货字段组（条件渲染，不用 CSS 隐藏——改选别的 Category 后请求体里
   // 不能再带这些字段）。判断不 trim，与 parsePublishForm / Core 同一口径。
@@ -718,37 +814,62 @@ export default function RequesterNewJobPage() {
                     value={addressStreet}
                     onChange={(event) => {
                       setAddressStreet(event.target.value);
-                      // 用户重新输入后旧的「没能自动识别」提示不再挂着。
+                      // 用户重新输入后旧的「没能自动识别」提示不再挂着，
+                      // 高亮也作废（候选列表马上会被新的查询替换）。
                       setUnmatchedHint(false);
+                      setActiveIndex(-1);
                     }}
+                    {...(addressAutocomplete
+                      ? {
+                          // combobox 语义（#1071 部分 3）：aria 属性与 control
+                          // 的 id / aria-describedby / aria-invalid 不冲突，
+                          // 放在 {...control} 之后合进来。补全关闭时一个
+                          // 都不加。
+                          role: "combobox" as const,
+                          "aria-expanded": suggestionsOpen,
+                          "aria-controls": suggestionsListId,
+                          "aria-autocomplete": "list" as const,
+                          "aria-activedescendant":
+                            activeIndex >= 0
+                              ? `${suggestionsListId}-option-${activeIndex}`
+                              : undefined,
+                          onKeyDown: onStreetKeyDown,
+                          // 失焦（含点外面）关闭；候选的 onMouseDown 有
+                          // preventDefault，点候选不会先触发这里。
+                          onBlur: closeSuggestions,
+                        }
+                      : {})}
                   />
                 )}
               </Field>
               {/* 候选下拉（#830）：容器常驻（补全开启时）便于 SSR 断言与样式
-                  稳定，没候选时 display:none；按钮一律 type="button"，不能
-                  触发主表单提交。 */}
+                  稳定，没候选或晚到响应被 shouldShowSuggestions 挡掉时
+                  display:none；按钮一律 type="button"，不能触发主表单提交。
+                  #1071 部分 3：listbox / option 语义 + 高亮跟随
+                  aria-activedescendant。 */}
               {addressAutocomplete && (
                 <ul
+                  id={suggestionsListId}
+                  role="listbox"
                   aria-label={t(
                     lang,
                     "requester.postJob.address.suggestionsLabel",
                   )}
-                  className={`flex flex-col overflow-hidden rounded-control border border-input bg-card ${suggestions.length === 0 ? "hidden" : ""}`}
+                  className={`flex flex-col overflow-hidden rounded-control border border-input bg-card ${suggestionsOpen ? "" : "hidden"}`}
                 >
-                  {suggestions.map((suggestion) => (
-                    <li key={suggestion.id}>
+                  {suggestions.map((suggestion, index) => (
+                    <li
+                      key={suggestion.id}
+                      id={`${suggestionsListId}-option-${index}`}
+                      role="option"
+                      aria-selected={index === activeIndex}
+                    >
                       <button
                         type="button"
-                        onClick={() => {
-                          setSuggestions([]);
-                          resolveFetcher.submit(
-                            { intent: "resolve", id: suggestion.id },
-                            {
-                              method: "post",
-                              action: "/requester/address-lookup",
-                            },
-                          );
-                        }}
+                        // mousedown 先于 blur：不 preventDefault 的话输入框
+                        // 先失焦把下拉关掉，click 落空（#1071 部分 3）。
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => selectSuggestion(suggestion)}
                         className="w-full px-3 py-2 text-left text-sm hover:bg-muted"
                       >
                         {suggestion.label}
@@ -759,10 +880,13 @@ export default function RequesterNewJobPage() {
               )}
               {/* resolve 映射不到 LINZ 规范名时只提示、不拦发布（#969 部分
                   2，原 #955：unmatched 回填上游给的街道和邮编，suburb /
-                  city 留给手动填）。 */}
-              {addressAutocomplete && unmatchedHint && (
-                <p className="text-[13px] text-muted-foreground">
-                  {t(lang, "requester.postJob.address.unmatched")}
+                  city 留给手动填）。#1071 部分 3：role=status 容器常驻、
+                  只切换文字——条件挂载的 live region 读屏常常不播报。 */}
+              {addressAutocomplete && (
+                <p role="status" className="text-[13px] text-muted-foreground">
+                  {unmatchedHint
+                    ? t(lang, "requester.postJob.address.unmatched")
+                    : ""}
                 </p>
               )}
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">
