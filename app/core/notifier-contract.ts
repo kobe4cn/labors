@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { Notification, Notifier } from "./ports";
+import type { Notification, NotificationEvent, Notifier } from "./ports";
 import { MAX_NOTIFICATION_PAGE_LIMIT } from "./ports";
 
 /**
@@ -61,6 +61,23 @@ export function notifierContract(
       ]);
       expect((await notifier.listFor("u2", { limit: 50 })).map((n) => n.event)).toEqual([
         { kind: "jobGrabbed", jobId: "job-2" },
+      ]);
+    });
+
+    it("publish 带多余字段的事件：按 kind 白名单只留声明的字段，读回不含多余字段（#1053）", async () => {
+      // publish 的参数类型是 NotificationEvent，但调用方可能带多余字段
+      // （#27 的红线：电话、地址不能进通知）。写入侧与读回校验对称：
+      // 落库前只留该 kind 声明的字段，多余的不落库。
+      const event = {
+        kind: "jobGrabbed",
+        jobId: "job-1",
+        phone: "0210000002",
+        street: "12 Kelvin Grove",
+      } as NotificationEvent;
+      await notifier.publish("u1", event);
+
+      expect((await notifier.listFor("u1", { limit: 50 })).map((n) => n.event)).toEqual([
+        { kind: "jobGrabbed", jobId: "job-1" },
       ]);
     });
 
