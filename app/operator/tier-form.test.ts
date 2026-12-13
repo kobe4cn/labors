@@ -216,12 +216,14 @@ describe("parseTierRulesForm：requiresCredential checkbox", () => {
   });
 
   it("勾选（恰好一个 \"on\"）按 true 解析", () => {
+    // senior 勾选后与 certified（默认勾选）同为 true：Credential 要求
+    // 单调不减，勾 skilled 会低于 senior 而被判 notMonotonic。
     const result = parseTierRulesForm(
-      formWith({ "skilled.requiresCredential": "on" }),
+      formWith({ "senior.requiresCredential": "on" }),
     );
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.rules[1]!.requiresCredential).toBe(true);
+      expect(result.rules[2]!.requiresCredential).toBe(true);
     }
   });
 
@@ -347,9 +349,10 @@ describe("parseTierRulesForm：范围边界", () => {
   );
 
   it("平均分 1 与 5（边界）合法，0 / 5.1 / 0.5 落 outOfRange", () => {
-    // 下界 1 只能落在 newcomer 上测（高一档填 1 会先撞单调性）。
+    // 下界 1 落在 skilled 上测：newcomer 的平均分必须留空（锁定），
+    // senior / certified 填 1 又会低于高一档的门槛。
     expect(
-      parseTierRulesForm(formWith({ "newcomer.minAverageRating": "1" })).ok,
+      parseTierRulesForm(formWith({ "skilled.minAverageRating": "1" })).ok,
     ).toBe(true);
     expect(
       parseTierRulesForm(formWith({ "certified.minAverageRating": "5" })).ok,
@@ -357,13 +360,13 @@ describe("parseTierRulesForm：范围边界", () => {
 
     for (const value of ["0", "5.1", "0.5"]) {
       const result = parseTierRulesForm(
-        formWith({ "newcomer.minAverageRating": value }),
+        formWith({ "skilled.minAverageRating": value }),
       );
       expect(result.ok, value).toBe(false);
       if (!result.ok) {
-        // 范围错落在被灌的字段（newcomer），不牵动别的字段。
-        expect(result.errors["newcomer.minAverageRating"], value).toBe("outOfRange");
-        expect(result.errors["skilled.minAverageRating"], value).toBeUndefined();
+        // 范围错落在被灌的字段（skilled），不牵动别的字段。
+        expect(result.errors["skilled.minAverageRating"], value).toBe("outOfRange");
+        expect(result.errors["senior.minAverageRating"], value).toBeUndefined();
       }
     }
   });
@@ -409,8 +412,9 @@ describe("parseTierRulesForm：档位间单调性", () => {
   });
 
   it("低一档不设平均分、高一档设了：合法", () => {
+    // newcomer 的平均分必须留空（锁定），「设了门槛的最低一档」用 skilled。
     expect(
-      parseTierRulesForm(formWith({ "newcomer.minAverageRating": "3.5" })).ok,
+      parseTierRulesForm(formWith({ "skilled.minAverageRating": "3.5" })).ok,
     ).toBe(true);
   });
 
@@ -441,6 +445,18 @@ describe("parseTierRulesForm：档位间单调性", () => {
     ).toBe(true);
   });
 
+  it("高一档取消 Credential 要求而低一档要求：notMonotonic 落在高一档字段", () => {
+    // 默认只有 certified 勾选；把 skilled 勾上后 senior（未勾）低于它。
+    const result = parseTierRulesForm(
+      formWith({ "skilled.requiresCredential": "on" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["senior.requiresCredential"]).toBe("notMonotonic");
+      expect(result.errors["skilled.requiresCredential"]).toBeUndefined();
+    }
+  });
+
   it("低一档字段本身非法时不判单调：错误只落在非法字段", () => {
     // skilled 非法时 (skilled, senior) 这一对跳过，senior 的 1 不再触发
     // notMonotonic；(senior, certified) 两档各自合法且 1 ≤ 50。
@@ -460,6 +476,46 @@ describe("parseTierRulesForm：档位间单调性", () => {
         formWith({ "certified.maxConcurrentAssignments": "1" }),
       ).ok,
     ).toBe(true);
+  });
+});
+
+describe("parseTierRulesForm：newcomer 锁定", () => {
+  // newcomer 是兜底档（一档都不满足时按它），门槛必须全空：字段级错误
+  // 落 outOfRange——值本身在全局范围内合法，只是不允许出现在这一档。
+  it("newcomer 完成单数非 0：outOfRange 落在 newcomer 字段", () => {
+    const result = parseTierRulesForm(
+      formWith({ "newcomer.minCompletedJobs": "5" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["newcomer.minCompletedJobs"]).toBe("outOfRange");
+      // 5 ≤ skilled 的 10，不牵动单调性。
+      expect(result.errors["skilled.minCompletedJobs"]).toBeUndefined();
+    }
+  });
+
+  it("newcomer 平均分不留空：outOfRange 落在 newcomer 字段（值本身合法）", () => {
+    const result = parseTierRulesForm(
+      formWith({ "newcomer.minAverageRating": "3.5" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["newcomer.minAverageRating"]).toBe("outOfRange");
+      expect(result.errors["skilled.minAverageRating"]).toBeUndefined();
+    }
+  });
+
+  it("newcomer 勾选 requiresCredential：outOfRange 落在 checkbox 字段", () => {
+    const result = parseTierRulesForm(
+      formWith({ "newcomer.requiresCredential": "on" }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors["newcomer.requiresCredential"]).toBe("outOfRange");
+      // newcomer 要求而 skilled 不要求同时是下降：单调性错误一并报出，
+      // 但根因是同一个勾选，取消勾选后两条一起消失。
+      expect(result.errors["skilled.requiresCredential"]).toBe("notMonotonic");
+    }
   });
 });
 

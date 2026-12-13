@@ -122,8 +122,21 @@ describe("validateTierRules（非法规则一律拒绝）", () => {
     ["高一档完成单数门槛低于低一档", withRule(RULES, "senior", { minCompletedJobs: 9 })],
     ["高一档平均分门槛低于低一档", withRule(RULES, "senior", { minAverageRating: 3.9 })],
     ["低一档有平均分门槛、高一档取消（null）", withRule(RULES, "senior", { minAverageRating: null })],
+    ["高一档 requiresCredential 降为 false 而低一档为 true", withRule(RULES, "skilled", { requiresCredential: true })],
+    ["newcomer 完成单数门槛非 0", withRule(RULES, "newcomer", { minCompletedJobs: 1 })],
+    ["newcomer 平均分门槛非 null", withRule(RULES, "newcomer", { minAverageRating: 3.5 })],
+    ["newcomer 要求 Credential", withRule(RULES, "newcomer", { requiresCredential: true })],
   ])("%s：抛错", (_label, input) => {
     expect(() => validateTierRules(input)).toThrow(TierRulesInvalidError);
+  });
+
+  it("requiresCredential 单调不减：低一档要求、高一档也要求，仍通过", () => {
+    // 默认只有 certified 要求；把 skilled、senior 也提上来是抬高门槛，
+    // 不降，合法。
+    const lifted = RULES.map((rule) =>
+      rule.tier === "newcomer" ? rule : { ...rule, requiresCredential: true },
+    );
+    expect(validateTierRules(lifted)).toEqual(lifted);
   });
 
   it("非数组输入（null、对象、字符串）抛错", () => {
