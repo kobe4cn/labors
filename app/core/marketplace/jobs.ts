@@ -14,6 +14,7 @@ import { netForJob, refundEntriesForJob } from "../job-refund";
 import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
+import { opsAlert } from "../ops-alert";
 import type {
   CategorySnapshot,
   CredentialType,
@@ -958,12 +959,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       if (paymentIntentId !== undefined) {
         // 传了 intent（#519 决定 A）：付款记录不存在、还没有 intent
         // 或不一致时不推进——webhook 回传的 intent 对不上本单，属于
-        // 别的单的事件。只记一行日志（只写 jobId），不抛错。
+        // 别的单的事件。发运营告警（#1034，B1），由人工对账退款。
         if (
           payment === undefined ||
           payment.paymentIntentId !== paymentIntentId
         ) {
-          console.error(`confirmJobPayment intent mismatch ${jobId}`);
+          opsAlert("payment-intent-mismatch", {
+            jobId,
+            intentId: paymentIntentId,
+            callback: "succeeded",
+          });
           return;
         }
       } else if (job.status !== "pendingPayment") {
@@ -1038,12 +1043,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
 
     async failJobPayment(jobId, paymentIntentId) {
       // 传了 intent（#859，#519 决定 A）：先与付款记录核对，不一致
-      //（含没有记录或记录还没有 intent）只记一行日志（只写 jobId）后
-      // 返回，不推进。
+      //（含没有记录或记录还没有 intent）发运营告警（#1034，B1）后返
+      // 回，不推进。callback=failed：钱没扣，不需要退款对账。
       if (paymentIntentId !== undefined) {
         const payment = await repo.getJobPayment(jobId);
         if (payment?.paymentIntentId !== paymentIntentId) {
-          console.error(`failJobPayment intent mismatch ${jobId}`);
+          opsAlert("payment-intent-mismatch", {
+            jobId,
+            intentId: paymentIntentId,
+            callback: "failed",
+          });
           return;
         }
       }
