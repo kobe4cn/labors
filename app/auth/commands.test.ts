@@ -5470,11 +5470,20 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("两参门面 listWorkerMarks", () =>
       plain.listWorkerMarks({ onBehalfOf: org.id }),
     );
+    await expectForbidden("两参门面 unmarkWorker", () =>
+      plain.unmarkWorker("worker-1", { onBehalfOf: org.id }),
+    );
 
     // 被移除的 Member：成员关系实时查库，立即被拒（ADR 0007）。
     await a.removeOrganizationMember(org.id, userB.id);
     await expectForbidden("被移除的 Member markWorker", () =>
       b.markWorker("worker-1", "favorite", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 Member unmarkWorker", () =>
+      b.unmarkWorker("worker-1", { onBehalfOf: org.id }),
+    );
+    await expectForbidden("被移除的 Member listWorkerMarks", () =>
+      b.listWorkerMarks({ onBehalfOf: org.id }),
     );
 
     // 拒绝一律不写库：组织的标记保持基线。
