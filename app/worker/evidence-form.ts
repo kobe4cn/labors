@@ -185,7 +185,7 @@ function parseLocation(fd: FormData, now: Date): LocationResult {
   }
 }
 
-type PhotoResult =
+export type PhotoResult =
   | { error: "required" | "invalid" | "tooMany" | "tooLarge" }
   | { files: File[] };
 
@@ -195,7 +195,7 @@ type PhotoResult =
  * maxCount 张 → tooMany；单张超过 MAX_PHOTO_BYTES → tooLarge。通过后
  * 由调用方读字节（要 await，这里只做结构判定）。
  */
-function collectPhotos(
+export function collectPhotos(
   fd: FormData,
   name: "photo" | "photos",
   maxCount: number,
@@ -221,7 +221,7 @@ function collectPhotos(
   return { files };
 }
 
-async function photoBytes(file: File): Promise<{
+export async function photoBytes(file: File): Promise<{
   data: Uint8Array;
   contentType: string;
 }> {
