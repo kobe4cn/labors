@@ -240,6 +240,8 @@ describe("tierForWorker", () => {
     expect(await tierForWorker(repo, "worker-1", NOW)).toEqual({
       tier: "senior",
       stats: { completedJobs: 50, averageRating: 4.5, ratingCount: 60 },
+      // #978：顺带带回当前档的规则，Grab 不再单独读一次 listTierRules
+      rule: RULES.find((rule) => rule.tier === "senior"),
       next: {
         tier: "certified",
         minCompletedJobs: 50,
@@ -256,6 +258,7 @@ describe("tierForWorker", () => {
     expect(await tierForWorker(repo, "worker-1", NOW)).toEqual({
       tier: "certified",
       stats: { completedJobs: 50, averageRating: 4.5, ratingCount: 60 },
+      rule: RULES.find((rule) => rule.tier === "certified"),
     });
   });
 

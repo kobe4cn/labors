@@ -3,6 +3,7 @@
 import type {
   Notification,
   NotificationEvent,
+  NotificationPage,
   Notifier,
   SmsSender,
   Translator,
@@ -61,6 +62,34 @@ export class FakeNotifier implements Notifier {
       return own.slice(cursor + 1, cursor + 1 + page.limit).map(copyNotification);
     }
     return own.slice(0, page.limit).map(copyNotification);
+  }
+
+  async listPageFor(
+    userId: string,
+    page: { limit: number; before?: string },
+  ): Promise<NotificationPage> {
+    assertNotificationPageLimit(page.limit);
+    const own = this.items.filter((n) => n.userId === userId).reverse();
+    let after = 0;
+    if (page.before !== undefined) {
+      // 游标找不到（别人的或不存在）时返回空页，与 listFor 一致。
+      const cursor = own.findIndex((n) => n.id === page.before);
+      if (cursor === -1) {
+        return { items: [], nextCursor: null };
+      }
+      after = cursor + 1;
+    }
+    // 切出 limit+1 条原始窗口：有第 limit+1 条说明还有更早的，nextCursor
+    // 取第 limit 条的 id（本页最后一条），不取第 limit+1 条——before 是
+    // 严格小于，用它会把那一行漏掉（接口注释，#992）。
+    const window = own.slice(after, after + page.limit + 1);
+    if (window.length <= page.limit) {
+      return { items: window.map(copyNotification), nextCursor: null };
+    }
+    return {
+      items: window.slice(0, page.limit).map(copyNotification),
+      nextCursor: window[page.limit - 1].id,
+    };
   }
 
   async findFor(

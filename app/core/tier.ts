@@ -259,6 +259,10 @@ export function tierOf(
  * 类型过滤——已停用类型下已核验、未过期的记录照常有效（#14 的决定）。
  * Credential 记录里的 licenceNumber、photoRef 是隐私数据，这里只折叠成
  * 布尔值，不进返回值。多实例部署下不缓存，每次调用现读。
+ * #978：顺带返回当前档的规则（rule），调用方（如 Grab 的并发上限）不用
+ * 再单独读一次 listTierRules；仓库里缺当前档时为 undefined，由调用方
+ * 决定兜底。规则缺失不影响判档：tierOf 的 newcomer 兜底与排序不要求
+ * 四档齐全。
  */
 export async function tierForWorker(
   repo: Pick<
@@ -267,7 +271,7 @@ export async function tierForWorker(
   >,
   workerId: string,
   now: Date,
-): Promise<TierAssessment> {
+): Promise<TierAssessment & { rule: TierRule | undefined }> {
   const [rules, stats, credentials] = await Promise.all([
     repo.listTierRules(),
     repo.workerTierStats(workerId),
@@ -276,5 +280,6 @@ export async function tierForWorker(
   const hasCredential = credentials.some((credential) =>
     isCredentialValid(credential, now),
   );
-  return tierOf(stats, rules, hasCredential);
+  const assessment = tierOf(stats, rules, hasCredential);
+  return { ...assessment, rule: rules.find((item) => item.tier === assessment.tier) };
 }
