@@ -1958,6 +1958,38 @@ test.describe.serial("主链路", () => {
       await expect(newcomerMax).toHaveValue("0");
       await page.goto("/operator/tiers");
       await expect(newcomerMax).toHaveValue("10");
+
+      // #1159：newcomer 门槛字段（并发上限之外的三列）报专用文案，不再
+      // 是 outOfRange 的「超出允许范围」。
+      const newcomerMin = page.getByLabel("Newcomer — Min. completed Jobs");
+      await newcomerMin.fill("5");
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText(
+          "Newcomer is the fallback tier and cannot have requirements.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText("This value is outside the allowed range."),
+      ).toHaveCount(0);
+
+      // 清回 0、勾 newcomer 的 Credential：仍只有这一条锁定错，skilled
+      // 那一行不再连带报单调性错误。
+      await newcomerMin.fill("0");
+      await page.getByLabel("Newcomer — Credential required").check();
+      await page.getByRole("button", { name: "Save changes" }).click();
+      await expect(
+        page.getByText(
+          "Newcomer is the fallback tier and cannot have requirements.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByText(
+          "A higher tier must not set a lower threshold than the tier below.",
+        ),
+      ).toHaveCount(0);
+      await page.goto("/operator/tiers");
+      await expect(newcomerMin).toHaveValue("0");
     } finally {
       // 恢复失败不能把 try 里原本的失败信息顶掉（测试本身的失败更该被
       // 看见），只记日志不抛；写回的仍是开场读到的 initialRules（不是
