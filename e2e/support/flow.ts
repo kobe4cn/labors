@@ -191,6 +191,16 @@ export function grab(workerId: string, jobId: string): Promise<Assignment> {
   return marketplace().grab(workerId, jobId);
 }
 
+/** Worker 放弃履约（Abandonment，#631）：grabbed / checkedIn → withdrawn
+ *  并写 abandonedAt；开工前放弃 Job 回 open、扣 Reliability（#898 的
+ *  暂停用例靠它连造三次放弃）。 */
+export function abandon(
+  workerId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().abandon(workerId, assignmentId);
+}
+
 /** Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
 export function checkIn(
   workerId: string,

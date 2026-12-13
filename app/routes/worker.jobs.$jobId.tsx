@@ -8,7 +8,8 @@
 // 读后的 taken 都渲染同一个禁用态；但本单 Worker（抢到这张单的就是当前
 // 查看者，#578）看到的不是「已被抢走」，而是去自己的 Assignment 详情的
 // 入口。Grab 被平台限制拦下（#483：Time
-// Window 重叠 / Tier 并发上限）时 Job 仍 open：按钮保持可用，上方用
+// Window 重叠 / Tier 并发上限；#501：缺 Credential；#898：Reliability
+// 暂停 / 低分）时 Job 仍 open：按钮保持可用，上方用
 // Alert 显示拦截原因，action 以 409 + grabRejected 原因码返回。
 import {
   Form,
@@ -45,11 +46,14 @@ import { Money } from "../ui/money";
 import { StatusBadge } from "../ui/status-badge";
 
 /** 拦截原因码 → 界面文案键（#483）：文案不带具体上限数值（t 不支持
- *  插值，错误也不携带 limit）。 */
+ *  插值，错误也不携带 limit）。#898 的 suspended / reliabilityLow 同样
+ *  不带分数与暂停到期日（详情在「我的」页的 Reliability 卡片）。 */
 const GRAB_REJECTED_MESSAGE_KEYS: Record<GrabRejectedCode, MessageKey> = {
   timeWindowOverlap: "worker.jobDetail.grabRejected.timeWindowOverlap",
   concurrencyLimit: "worker.jobDetail.grabRejected.concurrencyLimit",
   credentialMissing: "worker.jobDetail.grabRejected.credentialMissing",
+  suspended: "worker.jobDetail.grabRejected.suspended",
+  reliabilityLow: "worker.jobDetail.grabRejected.reliabilityLow",
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {

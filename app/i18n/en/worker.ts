@@ -42,6 +42,12 @@ export default {
   // 缺少项的名称，再跟「去申请」链接。
   "worker.jobDetail.grabRejected.credentialMissing":
     "You don't have the credentials this job requires",
+  // Reliability 拦截（#898）：不带分数与暂停到期日（t 不支持插值，
+  // 错误也不携带 suspendedUntil；详情看「我的」页的 Reliability 卡片）。
+  "worker.jobDetail.grabRejected.suspended":
+    "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
+  "worker.jobDetail.grabRejected.reliabilityLow":
+    "Your Reliability score is too low to grab jobs right now.",
   "worker.jobDetail.applyCredentials": "Apply for credentials",
   // Assignment 详情（#235 最小版：标题 + 状态 + 时间窗口）
   "worker.assignment.metaTitle": "Assignment · Labors",
