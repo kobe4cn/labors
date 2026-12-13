@@ -9,9 +9,9 @@
 // worker-2 看「Already grabbed」→ requester 打开 worker 区 403。
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
 // Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
-// Requester 端的确认验收也走 UI）。仍在夹具推进、UI 步骤留 test.fixme 的：
-// 打回（Requester 详情页的打回按钮）。Payout 的执行由夹具代做（#376：
-// 生产页面没有执行按钮），打款页统计与历史行抽屉有真实断言。
+// Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
+// 按钮）也走 UI）。Payout 的执行由夹具代做（#376：生产页面没有执行
+// 按钮），打款页统计与历史行抽屉有真实断言。
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
@@ -3709,6 +3709,10 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Refer to the Operator" }),
     ).toHaveCount(0);
+    // disputed 单也没有打回表单（canReject 为假，#1094）。
+    await expect(
+      page.getByRole("button", { name: "Reject and request rework" }),
+    ).toHaveCount(0);
   });
 
   // #824（票面 Browser check 2）：Operator 下 Rework、Worker 重交证据后，
@@ -3729,6 +3733,10 @@ test.describe.serial("主链路", () => {
       name: "Refer to the Operator",
     });
     await expect(escalate).toBeVisible();
+    // reworkSubmitted 也没有打回表单（canReject 为假，#1094）。
+    await expect(
+      page.getByRole("button", { name: "Reject and request rework" }),
+    ).toHaveCount(0);
 
     await escalate.click();
 
@@ -3745,7 +3753,35 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
-  test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
+  // Requester 详情页的打回 UI（#1094，#768 落地的表单）：独立第三张
+  // Job 用夹具推进到待验收（evidenceSubmitted），Requester 在页面填理由、
+  // 附一张照片提交 → Assignment 进 Rework（Job 状态 Rejected），提交后
+  // 302 回本页，打回表单随验收区一起消失。
+  test("第三张 Job：Requester 在详情页填理由附照片打回，状态变 Rejected、表单消失（#768）", async () => {
+    const page = requesterPage!;
+    const job = await publishE2eJob("requester-1", "E2E reject UI job");
+    const assignment = await grabAndCheckIn("worker-1", job.id);
+    await submitEvidence("worker-1", assignment.id);
+
+    await expectJobStatus(page, job.id, "Evidence submitted");
+
+    await page
+      .getByLabel("Reason for the rejection")
+      .fill("The tap still leaks.");
+    await page
+      .locator('input[name="photos"]')
+      .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    const rejectButton = page.getByRole("button", {
+      name: "Reject and request rework",
+    });
+    await expect(rejectButton).toBeVisible();
+    await rejectButton.click();
+
+    // 提交后 302 回本页重读 loader：先等表单消失（避免抢在跳转前断言
+    // 徽章），再确认 Job 状态是 Rejected。
+    await expect(rejectButton).toHaveCount(0);
+    await expectJobStatus(page, job.id, "Rejected");
+  });
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
@@ -4632,9 +4668,10 @@ test.describe.serial("主链路", () => {
   // 底栏「Earnings」进入，仍按 URL 直开验证页面本身）。跑到这里主链路
   // 的钱况：worker-1 第一张 Job 已验收
   // 且 #376 已执行 Payout（实付 10766、扣回 1234 全部还清欠款）；名下还
-  // 挂着七张没结的单——race / forms / delivery / stale / timeline 五张
-  // 进行中、dispute 一张 disputed、variation 一张 checkedIn 且加价 5000，
-  // 锁定中 = 12000×6 + 17000 = 89000；worker-2 是 overlap held（grabbed）
+  // 挂着八张没结的单——race / forms / delivery / stale / timeline 五张
+  // 进行中、dispute 一张 disputed、variation 一张 checkedIn 且加价 5000、
+  // reject UI 一张 rejected（#1094，rejected 仍占锁定中），锁定中 =
+  // 12000×7 + 17000 = 101000；worker-2 是 overlap held（grabbed）
   // 与中文 Job（evidenceSubmitted）两张锁定中，另有三张放弃的单
   //（withdrawn，不计入），加上 #839 的 operator list going job（checkedIn）
   // 一共三张，锁定中 = 36000。
@@ -4651,7 +4688,7 @@ test.describe.serial("主链路", () => {
     // 「未结 Recovery」这一项。
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
-    await expect(cards.nth(0)).toContainText("NZ$890.00");
+    await expect(cards.nth(0)).toContainText("NZ$1,010.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
     await expect(cards.nth(2)).toContainText("Total paid out");
@@ -4679,7 +4716,7 @@ test.describe.serial("主链路", () => {
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
     await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
     await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
-    await expect(worker2.getByText("NZ$890.00")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$1,010.00")).toHaveCount(0);
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();
