@@ -6,7 +6,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 代码已走出 create-react-router 模板阶段，现有能力：
 
-- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。短信服务商还没接：开发环境把验证码打到日志，生产环境调用 `ConsoleSmsSender` 会抛错。
+- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。生产走 AWS 短信，4 个 `AWS_SMS_*` 必须配齐（开发环境未配置时打印到日志）。
 - cookie 会话（`app/auth/session.server.ts`）：cookie 名 `labors_session`，用 `SESSION_SECRET` 签名，跳转地址走 `safeRedirectTo`；改状态 POST 的同源校验在 `app/http.server.ts`。
 - 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
 - 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
@@ -79,7 +79,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **到期推进里单条失败不拖垮其他规则**：`advanceToNow` 一类的到期处理，每条规则、每个对象单独兜住异常（记日志），一条失败（如短信发不出去）不能让其他到期规则不执行或整轮回滚。
 - **条件更新要防 ABA**：按「读出来的状态」做条件更新时，条件里要带上能区分同一状态两次出现的字段（如 Assignment 的打回次数、会话版本号），不能只比状态值。
 
-这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；有数据库时 ConsoleSmsSender 生产抛错），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
+这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；缺 `AWS_SMS_*` 时 Web 启动即退出），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
 
 ## 领域与文档
 
