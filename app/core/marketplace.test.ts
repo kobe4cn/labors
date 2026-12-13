@@ -2085,23 +2085,29 @@ describe("listOpenJobs / grab", () => {
       timeWindow: windowAt(22, 26),
     });
 
-    const [first, second] = await Promise.all([
-      capture(marketplace.grab("w1", a.id)),
-      capture(marketplace.grab("w1", b.id)),
-    ]);
+    const results = await Promise.all(
+      [a, b].map((job) =>
+        marketplace
+          .grab("w1", job.id)
+          .then(
+            (value) => ({ job, ok: true as const, value }),
+            (error: unknown) => ({ job, ok: false as const, error }),
+          ),
+      ),
+    );
 
-    if (!first.ok || second.ok) {
-      throw new Error("expected exactly one of the overlapping grabs to succeed");
-    }
-    expect(first.value.workerId).toBe("w1");
-    expect(isGrabRejectedError(second.error)).toBe(true);
-    if (isGrabRejectedError(second.error)) {
-      expect(second.error.code).toBe("timeWindowOverlap");
+    const succeeded = results.filter((r) => r.ok);
+    const rejected = results.filter((r) => !r.ok);
+    expect(succeeded).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(succeeded[0].value.workerId).toBe("w1");
+    expect(isGrabRejectedError(rejected[0].error)).toBe(true);
+    if (isGrabRejectedError(rejected[0].error)) {
+      expect(rejected[0].error.code).toBe("timeWindowOverlap");
     }
     // 被拒的那张 Job 仍是 open，Worker 手里只有一张 Assignment
-    const rejectedJob = second.error !== undefined && first.value.jobId === a.id ? b : a;
-    expect((await marketplace.getJob(rejectedJob.id))?.status).toBe("open");
-    expect((await marketplace.getJob(first.value.jobId))?.status).toBe("grabbed");
+    expect((await marketplace.getJob(rejected[0].job.id))?.status).toBe("open");
+    expect((await marketplace.getJob(succeeded[0].job.id))?.status).toBe("grabbed");
   });
 
   // #624（#499 拆 2/2）：Job 的 requiredCredentials 每一项都必须是该
