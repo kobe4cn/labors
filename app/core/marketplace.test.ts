@@ -2625,16 +2625,11 @@ describe("listOpenJobs / grab", () => {
       }
       // 拒绝不留副作用：Job 仍 open
       expect((await marketplace.getJob(jobs[3].id))?.status).toBe("open");
-      // 4 次 Grab 每次都缺档，各记一条固定文案，只带档名
-      const logged = error.mock.calls.map(([message]) => String(message));
-      expect(logged).toHaveLength(4);
-      for (const message of logged) {
-        expect(message).toBe(
-          "tier rule missing for newcomer, falling back to default limit",
-        );
-      }
-      expect(logged.join(" ")).not.toContain("w1");
-      expect(logged.join(" ")).not.toContain("021");
+      // 4 次 Grab 每次都缺档，各记一条固定文案，只带档名；整组调用参数
+      // 全等比对，额外参数（如 Worker id）也会让断言失败（#978 验收补）
+      const fixed =
+        "tier rule missing for newcomer, falling back to default limit";
+      expect(error.mock.calls).toEqual([[fixed], [fixed], [fixed], [fixed]]);
     } finally {
       reads.mockRestore();
       error.mockRestore();
