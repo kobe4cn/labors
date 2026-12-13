@@ -4147,8 +4147,8 @@ test.describe.serial("主链路", () => {
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();
 
-    // requester 打开 Worker 收入页：403（门禁的路由用例外，主链路也
-    // 照 #1512 的写法看一眼真实响应）。
+    // requester 打开 Worker 收入页：403（门禁另有路由用例，主链路再看一眼
+    // 真实响应）。
     const requester = requesterPage!;
     await requester.goto("/worker/earnings");
     await expect(requester.getByText("403")).toBeVisible();
