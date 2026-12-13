@@ -6,7 +6,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 
 代码已走出 create-react-router 模板阶段，现有能力：
 
-- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。短信服务商还没接：开发环境把验证码打到日志，生产环境调用 `ConsoleSmsSender` 会抛错。
+- 手机号验证码登录（`app/auth/otp*.ts`，路由 `login`、`logout`）。生产走 AWS 短信，4 个 `AWS_SMS_*` 必须配齐（开发环境未配置时打印到日志）。
 - cookie 会话（`app/auth/session.server.ts`）：cookie 名 `labors_session`，用 `SESSION_SECRET` 签名，跳转地址走 `safeRedirectTo`；改状态 POST 的同源校验在 `app/http.server.ts`。
 - 账号与角色：`requireUser` / `requireRole`，各角色命令走 `app/auth/commands.ts` 的 `commandsFor`；测试账号由 `app/db/seed.ts` 建。
 - 照片存储（`app/photos/photo-store.server.ts`）：4 个 `S3_*` 全配时用 S3 兼容存储，全不配时存本地磁盘 `PHOTO_DIR`（默认 `.data/photos`），对外路由 `photos/:ref`。
@@ -82,7 +82,7 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 - **权限判断在 Core 门面和命令层自己做**：命令层或 Core 门面的每个写操作，自己核对调用者是不是这张单的当事人（本单 Requester / 本单 Worker / Organization 授权的 Member / 有对应权限的 Operator）和对象状态，不依赖路由层已经检查过。别人的单返回 404（不暴露是否存在）或 403，要有越权用例：换一个同角色的其他用户调用同一命令被拒，且没有副作用。来源：#787 的验收（Dispute 门面没有自检本单 Worker 与状态）。
 - **新测试要能抓住改坏**：每条新增或修改的测试，作者要能说出它锁住的是哪一种改坏；涉及钱、权限、状态机的测试，审核时至少挑一处实现故意改坏（删掉校验、翻转条件、去掉 409 分支），确认测试会变红，并在审核结论里写明改了哪里、哪条测试变红。只断言正例、改坏后仍然全绿的测试不算覆盖，按阻断处理。e2e 断言要排除假通过：断言等页面真正完成跳转或水合之后再查，金额等文本断言只匹配可见元素，计数类断言用 `expect.poll` 而不是一次性读取。来源：最近约 190 个流水线 PR 里，约 65 个在验收时只补了测试，主要是这一类问题。
 
-这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；有数据库时 ConsoleSmsSender 生产抛错），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
+这一节里能机器检查的条目由 `npm run smoke:prod`（gate 的最后一步，CI 里在 e2e 之前）和约定测试 `app/conventions.test.ts`（随 `npm test` 运行）自动检查，按条目对应：「部署方式 / APP_ORIGIN」——smoke:prod（构建产物里的 allowedActionOrigins、反向代理请求头下同站请求通过、APP_ORIGIN 为空时 5xx）；「改状态的 POST 要校验同源」——smoke:prod（跨站 Origin、`Origin: null`、外站 Referer 返回 4xx 且无 Set-Cookie）加 conventions.test.ts（导出 action 的路由都调 `rejectCrossSitePost`）；「判断生产环境只用 `isProduction()`」——conventions.test.ts（`process.env.NODE_ENV` 只出现在 `app/env.server.ts`）；「生产环境缺配置就失败」——smoke:prod 只覆盖一部分（APP_ORIGIN；缺 `AWS_SMS_*` 时 Web 启动即退出），SESSION_SECRET 没有覆盖；「验证要覆盖生产模式」——smoke:prod 就是这条的自动化。
 
 ## 领域与文档
 

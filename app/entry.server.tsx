@@ -8,6 +8,16 @@ import type { RenderToPipeableStreamOptions } from "react-dom/server";
 import { renderToPipeableStream } from "react-dom/server";
 
 import { formatErrorForLog } from "./db/db-error-log";
+import { isProduction } from "./env.server";
+import { getServerSmsSender } from "./sms/sms-sender.server";
+
+// #901：生产环境启动时就校验短信配置（4 个 AWS_SMS_*），缺任何一项直接
+// 拒绝启动——react-router-serve 加载 build 时这里抛错、进程以退出码 1
+// 退出，而不是等第一次 POST /login 组装时才报 500。不保存跨请求状态、
+// 不开定时器；单例本来就要建，只是建得早了。这是有意的启动校验，是
+// PROJECT.md「判断生产环境只用 isProduction()（不在模块加载时读）」的
+// 例外：目的不是缓存环境判断，而是让进程在加载时就失败。
+if (isProduction()) getServerSmsSender();
 
 export const streamTimeout = 5_000;
 
