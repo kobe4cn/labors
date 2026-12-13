@@ -575,10 +575,15 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     const html = renderDetail(CANCELLED);
 
     expect(html).toContain("Refunded");
-    // Job 价格在价格明细与退款区各一次；Service Fee 净额 630 只在退款区
-    //（明细行的 900 是取消前的旧净额，退款行是账本里实际退的）。
-    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    // 已取消不渲染价格明细（#783 的决定），Job 价格只在退款区出现一次；
+    // Service Fee 净额 630 也只在退款区（退回的净额，不是取消前的 900）。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+    // 不渲染 PriceBreakdown：没有「Total due」合计，也没有明细行
+    //（旧净额 NZ$9.00 与合计 NZ$129.00 都不应出现）。
+    expect(html).not.toContain("Total due");
+    expect(html).not.toContain("NZ$9.00");
+    expect(html).not.toContain("NZ$129.00");
   });
 
   it("Grab 后取消：金额卡三行分开显示，没有 Total due 也没有退款区（#893，ADR 0004）", () => {
@@ -682,8 +687,14 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("已取消");
     expect(html).toContain("工单价格");
     expect(html).toContain("平台服务费");
-    expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
+    // 已取消不渲染价格明细（#783 的决定），Job 价格只在退款区出现一次。
+    expect(html.match(/NZ\$120\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
+    // 「工单价格」「平台服务费」由退款卡提供；不渲染 PriceBreakdown：
+    // 没有「合计应付」，也没有旧净额 NZ$9.00 与合计 NZ$129.00。
+    expect(html).not.toContain("合计应付");
+    expect(html).not.toContain("NZ$9.00");
+    expect(html).not.toContain("NZ$129.00");
   });
 
   it("Grab 后取消：金额卡的中文标题与三行金额，没有「合计应付」（#893）", () => {

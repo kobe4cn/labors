@@ -809,12 +809,14 @@ export default function RequesterJobDetailPage() {
           />
         </div>
       </Card>
-      {/* Grab 后取消（#893）：不再显示带「合计应付」的 PriceBreakdown，
-          金额改由下面的取消金额卡按账本分行列出（#636 的决定）；已批准
-          Variation 一节仍照常显示。两者都没有时整张卡不渲染。 */}
-      {(postGrabCancel === null || approvedVariationCents > 0) && (
+      {/* 已取消的单一律不渲染带「合计应付」的 PriceBreakdown（#783 的
+          决定）：Grab 后取消（#893）金额由取消金额卡按账本分行列出，
+          Grab 前取消只看下面的退款区（取消后服务费取账本净额会是 0，
+          「合计应付」对不上退款金额）；已批准 Variation 一节仍照常显示。
+          两者都没有时整张卡不渲染。 */}
+      {(status !== "cancelled" || approvedVariationCents > 0) && (
         <Card>
-          {postGrabCancel === null && (
+          {status !== "cancelled" && (
             <PriceBreakdown
               audience="requester"
               jobPriceCents={jobPriceCents}
