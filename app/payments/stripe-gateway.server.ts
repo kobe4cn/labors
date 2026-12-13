@@ -94,6 +94,19 @@ function toPaymentMethodSummary(
 }
 
 /**
+ * 错误码取法（#1122）：decline_code，没有时取 code，不取 message。
+ * SDK 把缺 decline_code 的卡错误归一成空串，两种「没有」都要落到 code；
+ * 两者都没有时返回 undefined。抛出的 StripeCardError 与意图上的
+ * last_payment_error 共用这一条规则。
+ */
+function declineCodeOf(error: {
+  decline_code?: string | null;
+  code?: string | null;
+}): string | undefined {
+  return error.decline_code || error.code || undefined;
+}
+
+/**
  * 离线扣款被发卡行拒绝是业务结果，不是异常（#1122 决定 A）：从
  * StripeCardError 提取错误码（decline_code，没有时取 code，不取
  * message）交回状态。错误上没带 PaymentIntent（如构造不出对象）时返回
@@ -109,8 +122,7 @@ function declinedIntentFromCardError(
   if (!paymentIntent || typeof paymentIntent === "string") {
     return undefined;
   }
-  // SDK 把缺 decline_code 的卡错误归一成空串，两种「没有」都要落到 code
-  const declineCode = error.decline_code || error.code;
+  const declineCode = declineCodeOf(error);
   if (declineCode === undefined) {
     return undefined;
   }
@@ -134,12 +146,17 @@ function toPaymentIntentInfo(intent: Stripe.PaymentIntent): PaymentIntentInfo {
   if (!isPortStatus(status)) {
     throw new Error(`unexpected PaymentIntent status: ${status}`);
   }
+  // 读回时也带上最近一次付款错误的码，与 Fake 一致（审查意见）
+  const declineCode = intent.last_payment_error
+    ? declineCodeOf(intent.last_payment_error)
+    : undefined;
   return {
     id: intent.id,
     jobId,
     amount: intent.amount,
     status,
     clientSecret: intent.client_secret ?? null,
+    ...(declineCode !== undefined ? { declineCode } : {}),
   };
 }
 

@@ -241,6 +241,62 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       );
     });
   });
+
+  // 审查意见：Fake 的 getPaymentIntent 读回 declineCode，Stripe 也要从
+  // last_payment_error 按同一规则（decline_code，没有时取 code，不取
+  // message）读出来，否则业务代码按它判断被拒时 Fake 绿、生产拿不到。
+  describe("getPaymentIntent 读回 declineCode（离线打桩）", () => {
+    const jobId = "job-1122_read_back";
+    function stubRetrieve(lastPaymentError: unknown) {
+      const proto = Object.getPrototypeOf(
+        new Stripe("sk_test_构造不调用 API").paymentIntents,
+      ) as Stripe.PaymentIntentResource;
+      return vi.spyOn(proto, "retrieve").mockResolvedValue({
+        id: "pi_read_1122",
+        status: "requires_payment_method",
+        amount: 5_000,
+        metadata: { jobId },
+        client_secret: null,
+        last_payment_error: lastPaymentError,
+      } as unknown as Awaited<ReturnType<Stripe.PaymentIntentResource["retrieve"]>>);
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("last_payment_error 带 decline_code：取 decline_code", async () => {
+      stubRetrieve({
+        decline_code: "insufficient_funds",
+        code: "card_declined",
+        message: "Your card has insufficient funds.",
+      });
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const read = await gateway.getPaymentIntent("pi_read_1122");
+
+      expect(read.declineCode).toBe("insufficient_funds");
+    });
+
+    it("last_payment_error 没有 decline_code：回落到 code", async () => {
+      stubRetrieve({ code: "card_declined", message: "Your card was declined." });
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const read = await gateway.getPaymentIntent("pi_read_1122");
+
+      expect(read.declineCode).toBe("card_declined");
+    });
+
+    it("没有 last_payment_error：declineCode 为 undefined", async () => {
+      stubRetrieve(null);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const read = await gateway.getPaymentIntent("pi_read_1122");
+
+      expect(read.declineCode).toBeUndefined();
+      expect("declineCode" in read).toBe(false);
+    });
+  });
 });
 
 // 只拿测试密钥跑：live 密钥（sk_live_）一律跳过，避免契约测试动真钱
