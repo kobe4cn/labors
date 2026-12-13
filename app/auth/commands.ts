@@ -13,9 +13,10 @@
 //   以 Organization 名义）/
 //   raiseWarrantyClaim（可选以 Organization 名义）/
 //   confirmWarrantyRepair（可选以 Organization 名义）/
-//   markWorker / unmarkWorker / listWorkerMarks（#874，个人名义把
-//   Worker 加入 Favorite / Block 或取消标记、查自己的标记：owner 固定
-//   是本人，不接受 onBehalfOf；目标不是 Worker 账号 404、kind 非法 400）；
+//   markWorker / unmarkWorker / listWorkerMarks（#874，把 Worker 加入
+//   Favorite / Block 或取消标记、查 owner 名下的标记；#740 起可选以
+//   Organization 名义——凡是能以该组织名义发布 Job 的 Member 都能管理
+//   其标记，决定 A；目标不是 Worker 账号 404、kind 非法 400）；
 //   registerOrganization / addOrganizationMember /
 //   removeOrganizationMember / listOrganizationJobs（Organization 名下的
 //   全部 Job）；worker → grab / checkIn / submitCompletionEvidence /
@@ -442,23 +443,30 @@ export interface Commands {
    */
   listOrganizationJobs(orgId: string): Promise<RequesterJobRow[]>;
   /**
-   * 个人 Requester 把 Worker 标为 Favorite 或 Block（#874）：owner 固定
-   * 是会话用户（个人名义，不接受 onBehalfOf——Organization 的标记谁能
-   * 管理见 #740），同一 (owner, worker) 后写覆盖（含 kind 改变）。
+   * Requester 把 Worker 标为 Favorite 或 Block（#874；#740 起可选以
+   * Organization 名义——凡是能以该组织名义发布 Job 的 Member 都能管理
+   * 组织的标记，成员关系实时查库）：owner 是会话用户（个人名义）或
+   * onBehalfOf 的 orgId，同一 (owner, worker) 后写覆盖（含 kind 改变）。
    * kind 非法 400；目标不是 Worker 账号（不存在、形状不对、角色不符）
    * 404；一律不写库。
    */
-  markWorker(workerId: string, kind: unknown): Promise<void>;
+  markWorker(
+    workerId: string,
+    kind: unknown,
+    opts?: OnBehalfOfOpts,
+  ): Promise<void>;
   /**
-   * 个人 Requester 取消对 Worker 的标记（#874）：没有标记时是 no-op；
-   * owner 与目标校验同 markWorker（404 不写库）。
+   * Requester 取消对 Worker 的标记（#874；#740 起可选以 Organization
+   * 名义，权限同 markWorker）：没有标记时是 no-op；owner 与目标校验同
+   * markWorker（404 不写库）。
    */
-  unmarkWorker(workerId: string): Promise<void>;
+  unmarkWorker(workerId: string, opts?: OnBehalfOfOpts): Promise<void>;
   /**
-   * 个人 Requester 名下的全部标记（#874）：按 workerId 升序（端口契约），
-   * 原样返回端口的 RequesterMark（含 ownerId、createdAt）。
+   * owner 名下的全部标记（#874 个人名义；#740 起可选以 Organization
+   * 名义，权限同 markWorker）：按 workerId 升序（端口契约），原样返回
+   * 端口的 RequesterMark（含 ownerId、createdAt）。
    */
-  listWorkerMarks(): Promise<RequesterMark[]>;
+  listWorkerMarks(opts?: OnBehalfOfOpts): Promise<RequesterMark[]>;
   /** 财务 Operator（ADR 0006）触发 Payout，操作者记录为会话用户。 */
   runPayout(): Promise<Payout>;
   /** Operator 推进到期规则。 */
@@ -1385,31 +1393,36 @@ export function commandsFor(
       const id = await orgIdIfMember(orgId);
       return denyIfNoOrganizations().listJobRows(id);
     },
-    // #874：顺序——先角色、再 kind 白名单（都校验完才进 core，保证不
-    // 写库），core 里核对目标是 Worker 账号。owner 固定是会话用户
-    // （个人名义），不走 requesterIdFor。
-    async markWorker(workerId, kind) {
+    // #874 / #740：顺序——先角色、再 kind 白名单、再成员关系
+    // （requesterIdFor 实时查库，403 在进 core 之前，保证不写库），
+    // core 里核对目标是 Worker 账号。owner 是会话用户（个人名义）或
+    // onBehalfOf 解析出的 orgId（组织的标记对全体 Member 共享一份，
+    // #740 决定 A；个人与组织的标记分开存，不合并）。
+    async markWorker(workerId, kind, opts) {
       denyIfNot("requester");
       if (!isRequesterMarkKind(kind)) {
         throw data(null, { status: 400 });
       }
+      const ownerId = await requesterIdFor(opts);
       try {
-        await marketplace.markWorker(user.id, workerId, kind);
+        await marketplace.markWorker(ownerId, workerId, kind);
       } catch (error) {
         throw requesterMarkErrorResponse(error);
       }
     },
-    async unmarkWorker(workerId) {
+    async unmarkWorker(workerId, opts) {
       denyIfNot("requester");
+      const ownerId = await requesterIdFor(opts);
       try {
-        await marketplace.unmarkWorker(user.id, workerId);
+        await marketplace.unmarkWorker(ownerId, workerId);
       } catch (error) {
         throw requesterMarkErrorResponse(error);
       }
     },
-    async listWorkerMarks() {
+    async listWorkerMarks(opts) {
       denyIfNot("requester");
-      return marketplace.listWorkerMarks(user.id);
+      const ownerId = await requesterIdFor(opts);
+      return marketplace.listWorkerMarks(ownerId);
     },
     async listChatMessages(assignmentId) {
       // 所有角色都能调：能不能看在核心 canViewAssignment（不在这层按
