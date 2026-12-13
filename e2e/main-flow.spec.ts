@@ -653,6 +653,9 @@ test.describe.serial("主链路", () => {
       .locator("..");
     await expect(refundCard).toContainText("NZ$110.00");
     await expect(refundCard).toContainText("NZ$5.80");
+    // 已取消的单一律不渲染 PriceBreakdown（#894，#783 的决定）：
+    // 没有「Total due」合计（取消后服务费取账本净额会是 0，对不上）。
+    await expect(page.getByText("Total due")).toHaveCount(0);
     await expect(page.getByLabel("New job price")).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Cancel job" }),

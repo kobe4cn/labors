@@ -309,6 +309,13 @@
       "when": 1797115068386,
       "tag": "0043_organization_member_payment_limit",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1797120633116,
+      "tag": "0044_warranty_repairs_cancelled_by",
+      "breakpoints": true
     }
   ]
 }

@@ -933,6 +933,88 @@ export function warrantyClaimStoreContract(
       expect(await handle.ledger()).toEqual(before);
     });
 
+    it("releaseRepair（#884）：cancelled 传取消人时返修单记录 cancelledBy（返回值与读回一致），再派新单后旧单保留取消人", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+
+      const cancelled = await store.releaseRepair(
+        repair!.id,
+        "cancelled",
+        RELEASED_AT,
+        "operator-finance-1",
+      );
+
+      expect(cancelled).toEqual({
+        ...repair,
+        status: "cancelled",
+        endedAt: RELEASED_AT,
+        cancelledBy: "operator-finance-1",
+      });
+      expect(await store.getRepairByClaim(saved.id)).toEqual(cancelled);
+
+      // 同一 Claim 再派：新单没有取消人，旧单（cancelled）保留取消人
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      expect(
+        (await store.getRepairByClaim(saved.id))?.cancelledBy,
+      ).toBeUndefined();
+      const oldOnes = await store.listRepairsByStatuses(["cancelled"]);
+      expect(oldOnes.map((one) => one.cancelledBy)).toEqual([
+        "operator-finance-1",
+      ]);
+    });
+
+    it("releaseRepair（#884）：timedOut 即使传了取消人也不写 cancelledBy", async () => {
+      const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
+      const saved = await store.insert(newClaim("assignment-1"));
+      await store.transition(saved.id, ["open"], {
+        status: "refused",
+        respondedAt: RAISED_AT,
+      });
+      await store.assignRepair(
+        saved.id,
+        ["refused", "timedOut"],
+        { status: "reassigned" },
+        newRepair(saved.id, cap.jobId, 5_000),
+        cap,
+      );
+      const repair = await store.getRepairByClaim(saved.id);
+
+      const timedOut = await store.releaseRepair(
+        repair!.id,
+        "timedOut",
+        RELEASED_AT,
+        // 超时不是人操作的：即便调用方传了取消人也必须忽略
+        "operator-finance-1",
+      );
+
+      expect(timedOut).toEqual({
+        ...repair,
+        status: "timedOut",
+        endedAt: RELEASED_AT,
+      });
+      // 键本身不能出现（null / undefined 都会污染 toEqual 之外的可观测形状）
+      expect(Object.hasOwn(timedOut!, "cancelledBy")).toBe(false);
+      expect(await store.getRepairByClaim(saved.id)).toEqual(timedOut);
+    });
+
     it("releaseRepair：指派前 timedOut 的 Claim 退回 timedOut，closedAt 保留原超时时刻", async () => {
       const cap: GuaranteeCap = { jobId: "job-assignment-1", limit: 10_000 };
       const saved = await store.insert(newClaim("assignment-1"));

@@ -102,6 +102,7 @@ function repairFromRow(row: WarrantyRepairRow): WarrantyRepair {
   if (row.submittedAt !== null) repair.submittedAt = row.submittedAt;
   if (row.completedAt !== null) repair.completedAt = row.completedAt;
   if (row.endedAt !== null) repair.endedAt = row.endedAt;
+  if (row.cancelledBy !== null) repair.cancelledBy = row.cancelledBy;
   if (row.recoveryEscalatedAt !== null) {
     repair.recoveryEscalatedAt = row.recoveryEscalatedAt;
   }
@@ -435,6 +436,7 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
     repairId: string,
     to: "timedOut" | "cancelled",
     at: Date,
+    cancelledBy?: string,
   ): Promise<WarrantyRepair | undefined> {
     if (!isPlausibleId(repairId)) return undefined;
     // 事务骨架照 completeRepair：Assignment 行**无条件**先锁——释放会把
@@ -459,9 +461,17 @@ export class PostgresWarrantyClaimStore implements WarrantyClaimStore {
           .from(schema.assignments)
           .where(eq(schema.assignments.id, claimRows[0].assignmentId))
           .for("update");
+        // 取消才写取消人（#884），与状态、endedAt 同一条 UPDATE 保持
+        // 原子；timedOut 不碰这一列（保持 NULL）。
+        const repairSet: {
+          status: "timedOut" | "cancelled";
+          endedAt: Date;
+          cancelledBy?: string | null;
+        } = { status: to, endedAt: at };
+        if (to === "cancelled") repairSet.cancelledBy = cancelledBy ?? null;
         const repairUpdated = await tx
           .update(schema.warrantyRepairs)
-          .set({ status: to, endedAt: at })
+          .set(repairSet)
           .where(
             and(
               eq(schema.warrantyRepairs.id, repairId),
