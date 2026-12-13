@@ -727,7 +727,8 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
 
     expect(html).toContain('role="status"');
     // idle 态没有 unmatched 结果：容器在、内容为空（不出现提示文案）。
-    expect(html).not.toContain("We couldn't recognise the suburb automatically");
+    // 文案含撇号，SSR 会转义成 &#x27;，只比对不含撇号的片段。
+    expect(html).not.toContain("recognise the suburb automatically");
   });
 
   it("补全关闭：街道框没有 combobox 语义，也没有 role=status 容器", () => {
