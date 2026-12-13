@@ -30,12 +30,13 @@ export interface MarketplaceDeps {
   dueRules?: Array<(now: Date) => Promise<void>>;
   /**
    * Dispute 记录的读取（#587）：rateAssignment 判断 disputed 的单是否
-   * 结案要读它。可选——缺省兜底成「永远查不到记录」，disputed 的单一
-   * 律视为未结案、不可评（fail-closed，口径同 #576 getJobContact：缺
-   * 依赖就拒绝，不跳过检查；accepted 的单不读它，不受影响）。生产由
-   * marketplace.server.ts 传 Postgres 适配器。
+   * 结案要读它；getReliability 读该 Worker 的败诉事件（#897）。可
+   * 选——缺省兜底成「永远查不到记录、没有败诉事件」，disputed 的单
+   * 一律视为未结案、不可评（fail-closed，口径同 #576
+   * getJobContact：缺依赖就拒绝，不跳过检查；accepted 的单不读它，
+   * 不受影响）。生产由 marketplace.server.ts 传 Postgres 适配器。
    */
-  disputes?: Pick<DisputeStore, "get">;
+  disputes?: Pick<DisputeStore, "get" | "lossEventsForWorker">;
 }
 
 /**
@@ -50,8 +51,8 @@ export interface MarketplaceContext {
   readonly sms: SmsSender;
   readonly photos: PhotoStore;
   readonly dueRules: ReadonlyArray<(now: Date) => Promise<void>>;
-  /** 见 MarketplaceDeps.disputes（#587）：必填，缺省已在组装时兜底。 */
-  readonly disputes: Pick<DisputeStore, "get">;
+  /** 见 MarketplaceDeps.disputes（#587、#897）：必填，缺省已在组装时兜底。 */
+  readonly disputes: Pick<DisputeStore, "get" | "lossEventsForWorker">;
 }
 
 /** 与原 createMarketplace 开头的解构一致：只在创建时读一次 deps。 */
@@ -68,7 +69,12 @@ export function createMarketplaceContext(
     sms,
     photos,
     dueRules,
-    disputes: deps.disputes ?? { get: async () => undefined },
+    disputes:
+      deps.disputes ?? {
+        get: async () => undefined,
+        // #897：没注入 Dispute 存储时按「没有败诉事件」处理，不抛错。
+        lossEventsForWorker: async () => [],
+      },
   };
 }
 
