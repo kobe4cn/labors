@@ -2963,6 +2963,18 @@ test.describe.serial("主链路", () => {
     await expect(
       reliabilityCard.getByText("can't grab new jobs"),
     ).toHaveCount(0);
+
+    // 7. （#1160）同一页的 Tier 卡片：当前档 Newcomer，并发上限是
+    //    run.ts 放宽后的 10 不是默认 3——上限按 tierForWorker 顺带带回
+    //    的当前档规则算（#1160 起「我的」页只读一次 Tier 规则），丢了
+    //    规则会回落默认 3，这条断言就红。行定位写法同 #489 用例的 stat。
+    const tierCard = page
+      .getByRole("heading", { level: 2, name: "Tier", exact: true })
+      .locator("xpath=..");
+    const stat = (label: string) =>
+      tierCard.getByText(label, { exact: true }).locator("xpath=..").locator("dd");
+    await expect(stat("Current tier")).toHaveText("Newcomer");
+    await expect(stat("Concurrent job limit")).toHaveText("10");
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营
