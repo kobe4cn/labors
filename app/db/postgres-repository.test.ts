@@ -83,6 +83,7 @@ import { loader as categoriesLoader } from "../routes/operator.categories";
 import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
 import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
+import { allMaliciousStrings } from "../test/malicious-inputs";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
 const OTP_NOW = new Date("2026-01-05T08:00:00.000Z");
@@ -410,6 +411,80 @@ describePg("getJobTitles SQL 次数（PG 专属）", () => {
       expect(titles.get(first.id)).toBe("标题查询甲");
       expect(titles.get(second.id)).toBe("标题查询乙");
       expect(titles.size).toBe(2);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+});
+
+// listOrganizationsForUser 的 SQL 形状（#1162）：契约只看结果，这里 spy
+// 连接池证明「userId 形状不对在查库前就返回空数组、合法调用只发一条
+// SQL」——「我的工单」loader 按它保证不是 N+1，含 NUL 的串也不会冒成
+// PG 的 invalid byte sequence 500。
+describePg("listOrganizationsForUser SQL 形状与次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it.each(allMaliciousStrings)(
+    "形状不对的 userId（$label）返回 []，pool.query 一次都没调",
+    async ({ value }) => {
+      const query = vi.spyOn(pool, "query");
+      try {
+        await expect(
+          repo.listOrganizationsForUser(value),
+        ).resolves.toEqual([]);
+        expect(query).not.toHaveBeenCalled();
+      } finally {
+        query.mockRestore();
+      }
+    },
+  );
+
+  it("用户在两个 Organization 时一次调用只发一条 SQL，按加入顺序", async () => {
+    const admin = await repo.createUser({
+      phone: "+64211234588",
+      role: "requester",
+    });
+    const member = await repo.createUser({
+      phone: "+64211234589",
+      role: "requester",
+    });
+    for (const name of ["形状查询甲", "形状查询乙"]) {
+      const org = await repo.createOrganization({
+        name,
+        nzbn: "9429035681281",
+        createdAt: new Date("2026-01-08T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: member.id,
+        role: "member",
+      });
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      const orgs = await repo.listOrganizationsForUser(member.id);
+      expect(orgs.map((o) => o.name)).toEqual(["形状查询甲", "形状查询乙"]);
       expect(query).toHaveBeenCalledTimes(1);
     } finally {
       query.mockRestore();

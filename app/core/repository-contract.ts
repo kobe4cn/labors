@@ -4394,6 +4394,73 @@ export function repositoryContract(
       ).toBe(700_000);
     });
 
+    it("listOrganizationsForUser 按加入顺序返回所属的全部 Organization；不属于的不出现，被移出后不再列出（#1162）", async () => {
+      // userId 有外键（#248）：先建好真实用户。
+      const otherAdmin = await repo.createUser({
+        phone: "+64211234585",
+        role: "requester",
+      });
+      const u1 = await repo.createUser({
+        phone: "+64211234586",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234587",
+        role: "requester",
+      });
+
+      // 没有组织：任何组织都不存在时返回空数组。
+      expect(await repo.listOrganizationsForUser(u1.id)).toEqual([]);
+
+      const first = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const second = await repo.createOrganization({
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-06T08:00:00.000Z"),
+      });
+      const outsider = await repo.createOrganization({
+        name: "Nobody Inside Ltd",
+        nzbn: "9429035681280",
+        createdAt: new Date("2026-01-07T08:00:00.000Z"),
+      });
+      // u1 先进 first（admin，另留一个管理员保住 lastAdmin 底线）、
+      // 后进 second；u2 哪里都不加。加入顺序决定返回顺序。
+      await repo.addOrganizationMember({
+        orgId: first.id,
+        userId: u1.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: first.id,
+        userId: otherAdmin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: second.id,
+        userId: u1.id,
+        role: "member",
+      });
+
+      // 属于多个：按加入顺序返回完整 Organization（含名称，调用方不用
+      // 再逐个 getOrganization）；u1 没加入 outsider，它不出现。
+      expect(await repo.listOrganizationsForUser(u1.id)).toEqual([
+        first,
+        second,
+      ]);
+      // 组织已存在但 u2 不是任何组织的 Member：仍返回空数组。
+      expect(await repo.listOrganizationsForUser(u2.id)).toEqual([]);
+
+      // 被移出（还留着另一个 admin，能删掉）：不再列出。
+      expect(
+        await repo.removeOrganizationMember(first.id, u1.id),
+      ).toBe("removed");
+      expect(await repo.listOrganizationsForUser(u1.id)).toEqual([second]);
+    });
+
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
       const first: OtpChallenge = {
         phone: "+64211234567",
