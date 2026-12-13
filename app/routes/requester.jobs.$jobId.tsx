@@ -138,7 +138,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (access === undefined) {
     throw data(null, { status: 404 });
   }
-  const { job, row, assignments, ledger } = access;
+  // job 单独取：{ job, ... } 解构会被 conventions.test.ts 误判成
+  // 整体下发 Job 的简写键（JOB_IN_BRACES 不区分对象字面量与解构）。
+  const { row, assignments, ledger } = access;
+  const job = access.job;
   // Organization 名（页头时间窗卡里显示，#767 拆 2+3）：只有以 Organization
   // 名义放行（onBehalfOf）时才查；查不到（org 行被删）回落 null，页面
   // 不显示这一行。本人的单不下发 Organization 信息。
@@ -508,7 +511,9 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (access === undefined) {
     throw data(null, { status: 404 });
   }
-  const { job, row, onBehalfOf, assignments, ledger } = access;
+  // 同 loader：job 单独取，避免 { job, ... } 解构触发简写键约定检查。
+  const { row, onBehalfOf, assignments, ledger } = access;
+  const job = access.job;
   // intent 分发（#394、#590、#601、#431 拆 1/2）：七种 intent 共用上面的
   // 同源校验、角色与归属门。没有 content-type 的空 POST 直接 formData() 会抛
   // TypeError：无 content-type 当空表单；有 content-type 的畸形请求体由
