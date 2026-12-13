@@ -5542,6 +5542,77 @@ describe("Variation 提出（#18）", () => {
     expect(await repo.getAssignment(assignment.id)).toEqual(next);
   });
 
+  it("非英文说明带 noteEn：追加的 Variation 带上有约束力的英文版本（#931）", async () => {
+    const { marketplace, clock, assignment } = await checkedInAssignment();
+    clock.advance(90 * 1000);
+    const proposedAt = clock.now();
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "  需要搬到三楼，加价  ", lang: "zh-CN" },
+      noteEn: "  Needs a third-floor move, extra charge  ",
+    });
+
+    // 说明照旧 trim 后保留原文；英文版本同样 trim，仅校验非空、
+    // 不套说明的长度上限与控制字符规则（那是翻译服务的输出）。
+    expect(next.variations).toEqual([
+      {
+        amount: 2_500,
+        status: "pending",
+        note: { text: "需要搬到三楼，加价", lang: "zh-CN" },
+        noteEn: "Needs a third-floor move, extra charge",
+        proposedAt,
+      },
+    ]);
+  });
+
+  it.each([
+    { label: "没带 noteEn", noteEn: undefined },
+    { label: "noteEn 是非字符串", noteEn: 42 },
+    { label: "noteEn 只有空白", noteEn: "   " },
+  ])(
+    "非英文说明、$label：抛 englishVersionUnavailable，不写入（#931）",
+    async ({ noteEn }) => {
+      const { marketplace, assignment } = await checkedInAssignment();
+      const input: { amount: number; note: LocalizedText; noteEn?: unknown } = {
+        amount: 2_500,
+        note: { text: "需要搬到三楼，加价", lang: "zh-CN" },
+      };
+      if (noteEn !== undefined) {
+        input.noteEn = noteEn;
+      }
+
+      const rejected = marketplace.proposeVariation(
+        "w1",
+        assignment.id,
+        input as Parameters<typeof marketplace.proposeVariation>[2],
+      );
+      await expect(rejected).rejects.toBeInstanceOf(VariationRejectedError);
+      await expect(rejected).rejects.toMatchObject({
+        code: "englishVersionUnavailable",
+      });
+      expect(
+        (await marketplace.getAssignment(assignment.id))?.variations,
+      ).toEqual([]);
+    },
+  );
+
+  it("英文说明：即使输入带了 noteEn 也不写入这个键（#931）", async () => {
+    const { marketplace, assignment } = await checkedInAssignment();
+
+    const next = await marketplace.proposeVariation("w1", assignment.id, {
+      ...variationInput(),
+      noteEn: "should be dropped",
+    });
+
+    expect(next.variations).toHaveLength(1);
+    expect(next.variations[0]).not.toHaveProperty("noteEn");
+    expect(next.variations[0].note).toEqual({
+      text: "Stairs involved, needs a second mover",
+      lang: "en",
+    });
+  });
+
   it("不是该 Assignment 的 Worker 来提被拒：状态不变、不写入", async () => {
     const { marketplace, assignment } = await checkedInAssignment();
     await expect(

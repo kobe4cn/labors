@@ -18,6 +18,15 @@ describe("VariationRejectedError", () => {
     expect(error.message).toMatch(/\S/);
     expect(error.message).not.toMatch(/\d/);
   });
+
+  it("englishVersionUnavailable（#931）：守卫认出，文案固定、不带说明内容", () => {
+    const error = new VariationRejectedError("englishVersionUnavailable");
+    expect(isVariationRejectedError(error)).toBe(true);
+    expect(error.code).toBe("englishVersionUnavailable");
+    // 说明是用户内容：错误文案必须固定，不拼任何提交值
+    expect(error.message).toMatch(/\S/);
+    expect(error.message).not.toMatch(/[一-鿿]/);
+  });
 });
 
 describe("isVariationRejectedError：instanceof 失效时按 name 兜底", () => {

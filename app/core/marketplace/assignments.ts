@@ -161,15 +161,20 @@ export interface AssignmentCommands {
    * Job 的 Job 价格——#530 的决定，超限抛
    * VariationRejectedError("cumulativeCapExceeded")）与说明，追加为
    * variations 里最后一条 pending。金额与说明在写库前经
-   * validateVariationInput 校验，不合规不写入。未超时的 pending
-   * Variation 期间不能提交完工（见 submitCompletionEvidence；超时还没
-   * 被 advanceToNow 推进的在同一次转移里视为拒绝）；审批（批准 /
-   * 拒绝 / 超时视为拒绝）见 approveVariation / rejectVariation。
+   * validateVariationInput 校验，不合规不写入。#931 起（#809 决定 A）
+   * 说明原文不是英文时必须带非空 noteEn（英文译文，有约束力的版本），
+   * 缺失或只有空白抛 VariationRejectedError("englishVersionUnavailable")；
+   * 原文是英文时不写 noteEn（即使输入里带了）。译文要不要调用翻译、
+   * 拿不到译文怎么办，由调用方经 resolveVariationNoteEn 先行处理。
+   * 未超时的 pending Variation 期间不能提交完工（见
+   * submitCompletionEvidence；超时还没被 advanceToNow 推进的在同一
+   * 次转移里视为拒绝）；审批（批准 / 拒绝 / 超时视为拒绝）见
+   * approveVariation / rejectVariation。
    */
   proposeVariation(
     workerId: string,
     assignmentId: string,
-    input: { amount: Cents; note: LocalizedText },
+    input: { amount: Cents; note: LocalizedText; noteEn?: string },
   ): Promise<Assignment>;
   /**
    * Worker 提交 Completion Evidence：checkedIn → evidenceSubmitted。照片
@@ -522,6 +527,19 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       if (variationCapExceeded(job.price, current.variations, validated.amount)) {
         throw new VariationRejectedError("cumulativeCapExceeded");
       }
+      // 英文版本（#809 决定 A，#931）：说明原文不是英文时必须带上
+      // 非空 noteEn——它是审批与展示时有约束力的版本，拿不到就拒绝
+      // 提交而不是降级存原文。只校验非空（trim 后），不套说明的长度
+      // 上限与控制字符规则：那是翻译服务的输出，不是自由输入。
+      const englishNote =
+        input.note.lang === "en"
+          ? undefined
+          : typeof input.noteEn === "string"
+            ? input.noteEn.trim()
+            : undefined;
+      if (input.note.lang !== "en" && !englishNote) {
+        throw new VariationRejectedError("englishVersionUnavailable");
+      }
       const now = clock.now();
       // 不动状态、不记账：追加一条 pending 的 Variation。审批
       // （approveVariation）才会把金额补进 SECURED。条件更新带 variations 条数与 pending
@@ -535,6 +553,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
               amount: validated.amount,
               status: "pending",
               note: { text: validated.note, lang: input.note.lang },
+              ...(englishNote === undefined
+                ? {}
+                : { noteEn: englishNote }),
               proposedAt: now,
             },
           ],

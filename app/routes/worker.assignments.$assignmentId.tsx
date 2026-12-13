@@ -46,7 +46,6 @@ import {
 } from "../core/evidence-rejected";
 import {
   isVariationRejectedError,
-  type VariationRejectedCode,
 } from "../core/variation-rejected";
 import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
@@ -427,23 +426,31 @@ function evidenceRejected(error: unknown) {
  * 多一个 Core 的 cumulativeCapExceeded（#642）。不改 variation-form
  * 的导出类型（并行票在改它），路由里局部放宽；字段保持可选，否则
  * actionData 联合形状被收窄、渲染处 `"variationNote" in fieldErrors`
- * 之后取值报类型错。
+ * 之后取值报类型错。金额码只认这一个 Core 码：其余 VariationRejectedCode
+ * （#931 的 englishVersionUnavailable）没有对应的字典文案，页面的
+ * 映射与文案在 #932。
  */
 type RouteVariationFieldErrors = Omit<
   VariationFieldErrors,
   "variationAmount"
 > & {
-  variationAmount?: VariationFieldErrors["variationAmount"] | VariationRejectedCode;
+  variationAmount?:
+    | VariationFieldErrors["variationAmount"]
+    | "cumulativeCapExceeded";
 };
 
 /**
  * Core 拒绝 Variation 提出（累计上限，#642 的规则）：400 金额字段
  * 错误，形状与表单校验错误一致（组件按同一 key 渲染字典文案）。必须
  * 在 conflictOrRethrow 之前判断——超限时单子仍是 checkedIn 且无待批准，
- * allowsIntent 放行后会原样重抛成 500。
+ * allowsIntent 放行后会原样重抛成 500。其他 Core 拒绝码（#931）返回
+ * undefined 交给 conflictOrRethrow：中间态预期 500，页面文案在 #932。
  */
 function variationRejected(error: unknown) {
-  if (!isVariationRejectedError(error)) {
+  if (
+    !isVariationRejectedError(error) ||
+    error.code !== "cumulativeCapExceeded"
+  ) {
     return undefined;
   }
   // 显式标 RouteVariationFieldErrors：内联字面量会把 variationNote 收窄
