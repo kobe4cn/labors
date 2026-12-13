@@ -84,7 +84,13 @@ export class FakePaymentGateway implements PaymentGateway {
     this.nextOffSessionDeclineCode = code;
   }
 
-  /** 让下一次离线扣款停在 requires_action（发卡行要求验证）。只作用一次。 */
+  /**
+   * 让下一次离线扣款被发卡行要求验证。与 Stripe 适配器同形：创建返回
+   * requires_action + declineCode "authentication_required"，
+   * getPaymentIntent 读回网关上的真实状态 requires_payment_method + 同一
+   * 错误码。只作用一次；与 declineNextOffSessionPayment 同时设置时被拒
+   * 优先，一次扣款把两个旋钮都清掉。
+   */
   requireActionNextOffSessionPayment(): void {
     this.nextOffSessionRequiresAction = true;
   }
@@ -125,7 +131,9 @@ export class FakePaymentGateway implements PaymentGateway {
           `payment intent for job ${input.jobId} already exists with amount ${existing.amount}, got ${input.amount}`,
         );
       }
-      return { ...existing };
+      // 幂等重放：Stripe 原样重放第一次的结果（含被拒的 402 错误），
+      // 适配器再按同一规则归一，所以要求验证的重放也回 requires_action
+      return input.customer ? offSessionView(existing) : { ...existing };
     }
     // 意图 id 不走 nextReference 自增：e2e / seed-demo 每次组装都 new 一个
     // 本类，跨实例的自增会从头数，同一个库里第二次发布就撞
@@ -141,9 +149,8 @@ export class FakePaymentGateway implements PaymentGateway {
           id,
           jobId: input.jobId,
           amount: input.amount,
-          status: this.takeOffSessionStatus(),
           clientSecret: null,
-          declineCode: this.takeOffSessionDeclineCode(),
+          ...this.takeOffSessionOutcome(),
         }
       : {
           id,
@@ -153,7 +160,7 @@ export class FakePaymentGateway implements PaymentGateway {
           clientSecret: `${id}_secret_fake`,
         };
     this.paymentIntents.push(intent);
-    return { ...intent };
+    return input.customer ? offSessionView(intent) : { ...intent };
   }
 
   async getPaymentIntent(id: string): Promise<PaymentIntentInfo> {
@@ -324,22 +331,45 @@ export class FakePaymentGateway implements PaymentGateway {
     intent.status = status;
   }
 
-  /** 下一次离线扣款的状态：被拒旋钮优先，其次要求验证，默认 processing。 */
-  private takeOffSessionStatus(): PaymentIntentInfo["status"] {
-    if (this.nextOffSessionDeclineCode !== undefined) {
-      return "requires_payment_method";
-    }
-    if (this.nextOffSessionRequiresAction) {
-      this.nextOffSessionRequiresAction = false;
-      return "requires_action";
-    }
-    return "processing";
-  }
-
-  /** 取走挂着的拒绝错误码（只作用一次）。 */
-  private takeOffSessionDeclineCode(): string | undefined {
-    const code = this.nextOffSessionDeclineCode;
+  /**
+   * 取走两个离线扣款旋钮并给出网关上记下的结果：被拒优先，其次要求
+   * 验证，默认 processing。两个旋钮一次清掉，不泄漏到下一次扣款；没有
+   * 错误码时不写 declineCode 键（与 Stripe 适配器一致）。
+   */
+  private takeOffSessionOutcome(): Pick<
+    PaymentIntentInfo,
+    "status" | "declineCode"
+  > {
+    const declineCode = this.nextOffSessionDeclineCode;
+    const requiresAction = this.nextOffSessionRequiresAction;
     this.nextOffSessionDeclineCode = undefined;
-    return code;
+    this.nextOffSessionRequiresAction = false;
+    if (declineCode !== undefined) {
+      return { status: "requires_payment_method", declineCode };
+    }
+    if (requiresAction) {
+      return {
+        status: "requires_payment_method",
+        declineCode: AUTHENTICATION_REQUIRED,
+      };
+    }
+    return { status: "processing" };
   }
+}
+
+/** 发卡行要求验证的错误码（与 Stripe 的 code / decline_code 同值）。 */
+const AUTHENTICATION_REQUIRED = "authentication_required";
+
+/**
+ * 离线扣款创建的返回值：网关上记的是 requires_payment_method +
+ * authentication_required 时归一成 requires_action（同 Stripe 适配器）。
+ */
+function offSessionView(intent: PaymentIntentInfo): PaymentIntentInfo {
+  if (
+    intent.status === "requires_payment_method" &&
+    intent.declineCode === AUTHENTICATION_REQUIRED
+  ) {
+    return { ...intent, status: "requires_action" };
+  }
+  return { ...intent };
 }

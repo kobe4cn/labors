@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import type { PaymentGateway, PaymentIntentInfo } from "./ports";
+import type {
+  PaymentGateway,
+  PaymentIntentInfo,
+  SavedPaymentMethod,
+} from "./ports";
 
 /**
  * PaymentGateway 契约用例（写法照 photoStoreContract，#78 / ADR 0005 的
@@ -21,8 +25,12 @@ import type { PaymentGateway, PaymentIntentInfo } from "./ports";
  * - createCustomer 建 Customer，createSetupIntent 拿 clientSecret，
  *   getSetupIntent 读回同一 Customer；
  * - 绑定完成后 getPaymentMethodSummary 只回 type / brand / last4；
- * - detachPaymentMethod 解绑成功，解绑后摘要仍可读（Stripe 侧仍可 retrieve），
- *   但付款方式不能再用于扣款。
+ * - detachPaymentMethod 解绑成功，解绑后摘要仍可读（Stripe 侧仍可 retrieve）；
+ * - 带 customer 的 createPaymentIntent（离线扣款）被拒不抛：返回
+ *   requires_payment_method + declineCode；发卡行要求验证返回
+ *   requires_action + declineCode authentication_required。同 jobId 重放
+ *   拿到同一结果；getPaymentIntent 读回网关上的真实状态（两种都是
+ *   requires_payment_method + 同一 declineCode）。
  *
  * Stripe 账号的共享状态没法重置，且幂等键缓存 24 小时：jobId 与
  * idempotencyKey 每条用例随机生成，避免跨用例、跨运行互相污染。
@@ -37,6 +45,18 @@ export interface PaymentGatewayHandle {
    * 直接推状态，Stripe 侧用测试卡 confirm。
    */
   completeSetupIntent(id: string): Promise<void>;
+  /**
+   * 备好一个已绑定的付款方式，下一次用它离线扣款会被发卡行拒绝，错误码
+   * generic_decline（#1122）：Fake 用 declineNextOffSessionPayment 旋钮，
+   * Stripe 用绑卡成功、扣款被拒的测试卡。
+   */
+  savedPaymentMethodThatDeclines(): Promise<SavedPaymentMethod>;
+  /**
+   * 备好一个已绑定的付款方式，下一次用它离线扣款时发卡行要求验证
+   * （#1122）：Fake 用 requireActionNextOffSessionPayment 旋钮，Stripe 用
+   * 总是要求验证的测试卡。
+   */
+  savedPaymentMethodRequiringAuthentication(): Promise<SavedPaymentMethod>;
 }
 
 export function paymentGatewayContract(
@@ -47,9 +67,10 @@ export function paymentGatewayContract(
     let gateway: PaymentGateway;
     let succeed: (id: string) => Promise<void>;
     let completeSetupIntent: (id: string) => Promise<void>;
+    let handle: PaymentGatewayHandle;
 
     beforeEach(async () => {
-      const handle = await make();
+      handle = await make();
       gateway = handle.gateway;
       succeed = handle.succeed;
       completeSetupIntent = handle.completeSetupIntent;
@@ -227,6 +248,67 @@ export function paymentGatewayContract(
       expect(summary.type === "card" || summary.type === "nz_bank_account").toBe(
         true,
       );
+    });
+
+    // #1122：离线扣款的结果以状态返回而不是抛错（ADR 0010「待付款」）。
+    // 同一 jobId 重放走幂等，拿到同一个结果（不改幂等键）。
+    it("离线扣款被拒不抛：requires_payment_method + declineCode；重放同结果，getPaymentIntent 读回同状态与错误码", async () => {
+      const customer = await handle.savedPaymentMethodThatDeclines();
+      const jobId = `job-${crypto.randomUUID()}`;
+
+      const declined = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+        customer,
+      });
+
+      expect(declined.jobId).toBe(jobId);
+      expect(declined.amount).toBe(5_000);
+      expect(declined.status).toBe("requires_payment_method");
+      expect(declined.declineCode).toBe("generic_decline");
+
+      const replay = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+        customer,
+      });
+      expect(replay.id).toBe(declined.id);
+      expect(replay.status).toBe("requires_payment_method");
+      expect(replay.declineCode).toBe("generic_decline");
+
+      const read = await gateway.getPaymentIntent(declined.id);
+      expect(read.status).toBe("requires_payment_method");
+      expect(read.declineCode).toBe("generic_decline");
+    });
+
+    it("离线扣款要求验证不抛：requires_action + declineCode authentication_required；重放同结果，getPaymentIntent 读回 requires_payment_method", async () => {
+      const customer = await handle.savedPaymentMethodRequiringAuthentication();
+      const jobId = `job-${crypto.randomUUID()}`;
+
+      const intent = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+        customer,
+      });
+
+      expect(intent.jobId).toBe(jobId);
+      expect(intent.status).toBe("requires_action");
+      expect(intent.declineCode).toBe("authentication_required");
+
+      const replay = await gateway.createPaymentIntent({
+        jobId,
+        amount: 5_000,
+        customer,
+      });
+      expect(replay.id).toBe(intent.id);
+      expect(replay.status).toBe("requires_action");
+      expect(replay.declineCode).toBe("authentication_required");
+
+      // 网关上的真实状态：Stripe 离线扣款要求验证时意图停在
+      // requires_payment_method，错误码留在 last_payment_error
+      const read = await gateway.getPaymentIntent(intent.id);
+      expect(read.status).toBe("requires_payment_method");
+      expect(read.declineCode).toBe("authentication_required");
     });
   });
 }

@@ -28,10 +28,31 @@ photoStoreContract("InMemoryPhotoStore", async () => ({
 // 配 STRIPE_SECRET_KEY 本地手动跑（#515）。
 paymentGatewayContract("FakePaymentGateway", async () => {
   const gateway = new FakePaymentGateway();
+  // 离线扣款的被拒 / 要求验证（#1122）：Fake 走正常绑定拿到付款方式，
+  // 再拨一次性旋钮；被拒码取 Stripe 测试卡实跑的 generic_decline
+  async function bindCard() {
+    const { customerId } = await gateway.createCustomer({
+      organizationId: `org-${crypto.randomUUID()}`,
+    });
+    const setupIntent = await gateway.createSetupIntent(customerId);
+    await gateway.completeSetupIntent(setupIntent.id);
+    const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
+    return { customerId, paymentMethodId: paymentMethodId! };
+  }
   return {
     gateway,
     succeed: (id) => gateway.succeed(id),
     completeSetupIntent: (id) => gateway.completeSetupIntent(id),
+    savedPaymentMethodThatDeclines: async () => {
+      const saved = await bindCard();
+      gateway.declineNextOffSessionPayment("generic_decline");
+      return saved;
+    },
+    savedPaymentMethodRequiringAuthentication: async () => {
+      const saved = await bindCard();
+      gateway.requireActionNextOffSessionPayment();
+      return saved;
+    },
   };
 });
 
@@ -184,7 +205,8 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
       customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
     });
     expect(second.status).toBe("processing");
-    expect(second.declineCode).toBeUndefined();
+    // 没有错误码时不写 declineCode 键（与 Stripe 适配器一致）
+    expect("declineCode" in second).toBe(false);
   });
 
   it("requireActionNextOffSessionPayment：离线扣款返回 requires_action（发卡行要求验证）", async () => {
@@ -195,8 +217,13 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
       amount: 1_000,
       customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
     });
+    // 与 Stripe 适配器同形：创建回 requires_action，错误码
+    // authentication_required；读回网关上的真实状态
     expect(intent.status).toBe("requires_action");
-    expect(intent.declineCode).toBeUndefined();
+    expect(intent.declineCode).toBe("authentication_required");
+    const read = await gateway.getPaymentIntent(intent.id);
+    expect(read.status).toBe("requires_payment_method");
+    expect(read.declineCode).toBe("authentication_required");
     // 只作用一次
     const second = await gateway.createPaymentIntent({
       jobId: "job-2",
@@ -204,6 +231,29 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
       customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
     });
     expect(second.status).toBe("processing");
+    expect("declineCode" in second).toBe(false);
+  });
+
+  it("两个离线扣款旋钮同时设置：被拒优先，一次扣款把两个都清掉", async () => {
+    const gateway = new FakePaymentGateway();
+    gateway.declineNextOffSessionPayment("insufficient_funds");
+    gateway.requireActionNextOffSessionPayment();
+    const first = await gateway.createPaymentIntent({
+      jobId: "job-1",
+      amount: 1_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(first.status).toBe("requires_payment_method");
+    expect(first.declineCode).toBe("insufficient_funds");
+
+    // 要求验证的旋钮也被这一次清掉，不泄漏到下一次
+    const second = await gateway.createPaymentIntent({
+      jobId: "job-2",
+      amount: 1_000,
+      customer: { customerId: "cus_1", paymentMethodId: "pm_1" },
+    });
+    expect(second.status).toBe("processing");
+    expect("declineCode" in second).toBe(false);
   });
 
   it("离线扣款旋钮不碰不带 customer 的收款意图；failNextPaymentIntent 对离线扣款仍抛（网络错误照旧抛）", async () => {

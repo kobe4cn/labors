@@ -106,14 +106,38 @@ function declineCodeOf(error: {
 }
 
 /**
+ * 发卡行要求验证的错误码。依据 Stripe 文档「Charge a saved card
+ * off-session」与 sandbox 实跑（#1122 审查）：off_session + confirm 的
+ * 扣款被要求 3DS 验证时，Stripe 不会让意图停在 requires_action，而是
+ * 回 402 StripeCardError，code 与 decline_code 都是
+ * authentication_required，错误上带的 PaymentIntent 状态是
+ * requires_payment_method（与普通被拒同一状态）。只有靠这个码才能把
+ * 「要求验证」与「被拒」分开。
+ */
+const AUTHENTICATION_REQUIRED = "authentication_required";
+
+function isAuthenticationRequired(
+  error: Stripe.errors.StripeCardError,
+): boolean {
+  return (
+    error.code === AUTHENTICATION_REQUIRED ||
+    error.decline_code === AUTHENTICATION_REQUIRED
+  );
+}
+
+/**
  * 离线扣款被发卡行拒绝是业务结果，不是异常（#1122 决定 A）：从
  * StripeCardError 提取错误码（decline_code，没有时取 code，不取
- * message）交回状态。错误上没带 PaymentIntent（如构造不出对象）时返回
- * undefined，调用方照旧抛。
+ * message）交回状态，并标出是否「要求验证」。错误上没带 PaymentIntent
+ * （如构造不出对象）时返回 undefined，调用方照旧抛。
  */
-function declinedIntentFromCardError(
-  error: unknown,
-): { intent: Stripe.PaymentIntent; declineCode: string } | undefined {
+function declinedIntentFromCardError(error: unknown):
+  | {
+      intent: Stripe.PaymentIntent;
+      declineCode: string;
+      authenticationRequired: boolean;
+    }
+  | undefined {
   if (!(error instanceof Stripe.errors.StripeCardError)) {
     return undefined;
   }
@@ -125,7 +149,11 @@ function declinedIntentFromCardError(
   if (declineCode === undefined) {
     return undefined;
   }
-  return { intent: paymentIntent, declineCode };
+  return {
+    intent: paymentIntent,
+    declineCode,
+    authenticationRequired: isAuthenticationRequired(error),
+  };
 }
 
 /**
@@ -212,16 +240,26 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
         return toPaymentIntentInfo(intent);
       } catch (error) {
         // 被拒转状态不抛（#1122）：off_session 确认失败时 Stripe 在
-        // StripeCardError 上带被拒后的 PaymentIntent（requires_payment_
-        // method 或 requires_action）。网络错误等非卡错误照旧抛
+        // StripeCardError 上带被拒后的 PaymentIntent，状态总是
+        // requires_payment_method。网络错误等非卡错误照旧抛
         const declined = declinedIntentFromCardError(error);
         if (declined === undefined) {
           throw error;
         }
-        return {
+        const info = {
           ...toPaymentIntentInfo(declined.intent),
           declineCode: declined.declineCode,
         };
+        // 要求验证归一成端口的 requires_action（见 AUTHENTICATION_
+        // REQUIRED 的注释）：Stripe 原样返回的 requires_payment_method
+        // 分不出「被拒」与「要求验证」。只归一本次创建的返回值，
+        // getPaymentIntent 读回的仍是 Stripe 上的真实状态
+        // （requires_payment_method + declineCode authentication_required），
+        // 待付款超时对账按它判失败，不会永远停在「待验证」
+        if (declined.authenticationRequired) {
+          return { ...info, status: "requires_action" };
+        }
+        return info;
       }
     },
 

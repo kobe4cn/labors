@@ -55,6 +55,10 @@ export interface PaymentIntentInfo {
    * 离线扣款被发卡行拒绝时的错误码（只取 Stripe 的 decline_code，没有时
    * 取 code，不取 message）。状态联合不新增「失败」值：被拒就是 Stripe
    * 原样的 requires_payment_method + declineCode（#1122 决定 A）。
+   * 发卡行要求验证时，带 customer 的 createPaymentIntent 返回
+   * requires_action + declineCode "authentication_required"；之后
+   * getPaymentIntent 读回的是网关上的真实状态 requires_payment_method
+   * + 同一个 declineCode（Stripe 离线扣款要求验证时意图就停在这个状态）。
    */
   declineCode?: string;
 }

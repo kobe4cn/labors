@@ -137,9 +137,9 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
     });
   });
 
-  // #1122：离线扣款被拒转状态的分支，离线打桩锁住（sandbox 的真实
-  // 被拒用例在下面 skipIf 那组，本地配密钥才跑）。SDK 的资源方法在
-  // 原型上，给 create 打桩不发网络请求。
+  // #1122：离线扣款的请求形状与被拒转状态的分支，离线打桩锁住（sandbox
+  // 的真实被拒用例在契约里，本地配密钥才跑）。SDK 的资源方法在原型上，
+  // 给 create 打桩不发网络请求。
   describe("createPaymentIntent 离线扣款（离线打桩）", () => {
     const jobId = "job-1122_off_session";
     function declinedIntent(status: Stripe.PaymentIntent.Status) {
@@ -151,11 +151,15 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
         client_secret: "pi_declined_1122_secret_x",
       } as unknown as Stripe.PaymentIntent;
     }
-    function stubCreate(errorToThrow: unknown) {
-      const proto = Object.getPrototypeOf(
+    function paymentIntentProto() {
+      return Object.getPrototypeOf(
         new Stripe("sk_test_构造不调用 API").paymentIntents,
       ) as Stripe.PaymentIntentResource;
-      return vi.spyOn(proto, "create").mockRejectedValue(errorToThrow);
+    }
+    function stubCreate(errorToThrow: unknown) {
+      return vi
+        .spyOn(paymentIntentProto(), "create")
+        .mockRejectedValue(errorToThrow);
     }
     function cardError(raw: {
       decline_code?: string;
@@ -180,8 +184,46 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       });
     }
 
+    it("请求形状：customer、payment_method、金额、NZD、metadata.jobId、off_session + confirm，幂等键是 jobId", async () => {
+      const create = vi
+        .spyOn(paymentIntentProto(), "create")
+        .mockResolvedValue({
+          ...declinedIntent("processing"),
+          client_secret: null,
+        } as unknown as Awaited<
+          ReturnType<Stripe.PaymentIntentResource["create"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const intent = await chargeOffline(gateway);
+
+      expect(create).toHaveBeenCalledTimes(1);
+      const [params, options] = create.mock.calls[0];
+      expect(params).toEqual({
+        amount: 5_000,
+        currency: "nzd",
+        transfer_group: jobId,
+        metadata: { jobId },
+        customer: "cus_1",
+        payment_method: "pm_1",
+        off_session: true,
+        confirm: true,
+        // 没有 automatic_payment_methods（它开着时 confirm 要 return_url），
+        // 付款方式限卡与 NZ BECS
+        allowed_payment_method_types: ["card", "nz_bank_account"],
+      });
+      expect(options).toEqual({ idempotencyKey: jobId });
+      expect(intent).toEqual({
+        id: "pi_declined_1122",
+        jobId,
+        amount: 5_000,
+        status: "processing",
+        clientSecret: null,
+      });
+    });
+
     it("StripeCardError 带 PaymentIntent：转 requires_payment_method + declineCode，不抛", async () => {
-      const create = stubCreate(
+      stubCreate(
         cardError({
           decline_code: "insufficient_funds",
           code: "card_declined",
@@ -192,22 +234,15 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
 
       const declined = await chargeOffline(gateway);
 
-      // 离线扣款的请求形状：off_session + confirm，没有自动付款方式
-      //（它要求 return_url），付款方式限卡与 NZ BECS
-      expect(create).toHaveBeenCalledTimes(1);
-      const params = create.mock.calls[0][0];
-      expect(params.off_session).toBe(true);
-      expect(params.confirm).toBe(true);
-      expect(params.allowed_payment_method_types).toEqual([
-        "card",
-        "nz_bank_account",
-      ]);
-      expect(params.automatic_payment_methods).toBeUndefined();
-
-      expect(declined.status).toBe("requires_payment_method");
-      expect(declined.declineCode).toBe("insufficient_funds");
-      // 错误码取 decline_code，不取 message
-      expect(declined.declineCode).not.toContain("declined.");
+      // 错误码取 decline_code，不取 code、不取 message
+      expect(declined).toEqual({
+        id: "pi_declined_1122",
+        jobId,
+        amount: 5_000,
+        status: "requires_payment_method",
+        clientSecret: "pi_declined_1122_secret_x",
+        declineCode: "insufficient_funds",
+      });
     });
 
     it("SDK 把缺 decline_code 的卡错误归一成空串时回落到 code", async () => {
@@ -225,11 +260,58 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       expect(declined.declineCode).toBe("card_declined");
     });
 
+    // Stripe 离线扣款要求验证时的真实形状（sandbox 实跑）：402
+    // StripeCardError，code 与 decline_code 都是 authentication_required，
+    // 带的 PaymentIntent 是 requires_payment_method。适配器归一成
+    // requires_action，否则生产永远拿不到「要求验证」
+    it("authentication_required 的卡错误：归一成 requires_action，declineCode 仍是 authentication_required", async () => {
+      stubCreate(
+        cardError({
+          decline_code: "authentication_required",
+          code: "authentication_required",
+          payment_intent: declinedIntent("requires_payment_method"),
+        }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const intent = await chargeOffline(gateway);
+
+      expect(intent.status).toBe("requires_action");
+      expect(intent.declineCode).toBe("authentication_required");
+    });
+
+    it("只有 code 是 authentication_required（decline_code 缺）也归一成 requires_action", async () => {
+      stubCreate(
+        cardError({
+          code: "authentication_required",
+          payment_intent: declinedIntent("requires_payment_method"),
+        }),
+      );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const intent = await chargeOffline(gateway);
+
+      expect(intent.status).toBe("requires_action");
+      expect(intent.declineCode).toBe("authentication_required");
+    });
+
     it("非卡错误照旧抛：网络错误不吞", async () => {
       stubCreate(new Error("network error"));
       const gateway = createStripeGateway("sk_test_构造不调用 API");
 
       await expect(chargeOffline(gateway)).rejects.toThrow(/network error/);
+    });
+
+    it("非卡错误即使带 PaymentIntent 也照旧抛（如 StripeInvalidRequestError）", async () => {
+      const error = new Stripe.errors.StripeInvalidRequestError({
+        message: "Invalid request.",
+        code: "parameter_invalid",
+        payment_intent: declinedIntent("requires_payment_method"),
+      });
+      stubCreate(error);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await expect(chargeOffline(gateway)).rejects.toBe(error);
     });
 
     it("卡错误但错误上没带 PaymentIntent：照旧抛（编造不出意图信息）", async () => {
@@ -239,6 +321,142 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       await expect(chargeOffline(gateway)).rejects.toThrow(
         "Your card was declined.",
       );
+    });
+  });
+
+  // #1122：绑定付款方式的请求形状与摘要裁剪，离线打桩锁住（sandbox 只
+  // 看得到结果，看不到请求参数）。
+  describe("绑定付款方式（离线打桩）", () => {
+    function protoOf<T extends object>(resource: T): T {
+      return Object.getPrototypeOf(resource) as T;
+    }
+    const sdk = new Stripe("sk_test_构造不调用 API");
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("createCustomer：metadata 记 organizationId，返回 Customer id", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.customers), "create")
+        .mockResolvedValue({ id: "cus_1122" } as unknown as Awaited<
+          ReturnType<Stripe.CustomerResource["create"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const result = await gateway.createCustomer({
+        organizationId: "org-1122",
+      });
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).toEqual({
+        metadata: { organizationId: "org-1122" },
+      });
+      expect(result).toEqual({ customerId: "cus_1122" });
+    });
+
+    it("createSetupIntent：customer、usage off_session、付款方式限卡与 NZ BECS", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.setupIntents), "create")
+        .mockResolvedValue({
+          id: "seti_1122",
+          status: "requires_payment_method",
+          client_secret: "seti_1122_secret_x",
+          customer: "cus_1122",
+          payment_method: null,
+        } as unknown as Awaited<
+          ReturnType<Stripe.SetupIntentResource["create"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const intent = await gateway.createSetupIntent("cus_1122");
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0]).toEqual({
+        customer: "cus_1122",
+        usage: "off_session",
+        allowed_payment_method_types: ["card", "nz_bank_account"],
+      });
+      expect(intent).toEqual({
+        id: "seti_1122",
+        clientSecret: "seti_1122_secret_x",
+        customerId: "cus_1122",
+        status: "requires_payment_method",
+      });
+    });
+
+    it("getPaymentMethodSummary（卡）：完整 PaymentMethod 只挑 type / brand / last4", async () => {
+      const retrieve = vi
+        .spyOn(protoOf(sdk.paymentMethods), "retrieve")
+        .mockResolvedValue({
+          id: "pm_1122",
+          object: "payment_method",
+          type: "card",
+          customer: "cus_1122",
+          billing_details: {
+            name: "Jane Doe",
+            email: "jane@example.com",
+            phone: "+64211234567",
+            address: { line1: "1 Queen St", city: "Auckland" },
+          },
+          card: {
+            brand: "visa",
+            last4: "4242",
+            exp_month: 12,
+            exp_year: 2030,
+            fingerprint: "fp_secret",
+            country: "NZ",
+            funding: "credit",
+          },
+          metadata: { organizationId: "org-1122" },
+        } as unknown as Awaited<
+          ReturnType<Stripe.PaymentMethodResource["retrieve"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const summary = await gateway.getPaymentMethodSummary("pm_1122");
+
+      expect(retrieve.mock.calls[0][0]).toBe("pm_1122");
+      expect(summary).toEqual({ type: "card", brand: "visa", last4: "4242" });
+    });
+
+    it("getPaymentMethodSummary（NZ BECS）：只有 type / last4，不带银行与账号其余字段", async () => {
+      vi.spyOn(protoOf(sdk.paymentMethods), "retrieve").mockResolvedValue({
+        id: "pm_bank_1122",
+        object: "payment_method",
+        type: "nz_bank_account",
+        billing_details: { name: "Jane Doe", email: "jane@example.com" },
+        nz_bank_account: {
+          bank_code: "11",
+          bank_name: "ANZ",
+          branch_code: "1111",
+          last4: "0002",
+          suffix: "00",
+          account_holder_name: "Jane Doe",
+        },
+      } as unknown as Awaited<
+        ReturnType<Stripe.PaymentMethodResource["retrieve"]>
+      >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      expect(await gateway.getPaymentMethodSummary("pm_bank_1122")).toEqual({
+        type: "nz_bank_account",
+        last4: "0002",
+      });
+    });
+
+    it("detachPaymentMethod：调 paymentMethods.detach 解绑给定付款方式", async () => {
+      const detach = vi
+        .spyOn(protoOf(sdk.paymentMethods), "detach")
+        .mockResolvedValue({ id: "pm_1122" } as unknown as Awaited<
+          ReturnType<Stripe.PaymentMethodResource["detach"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      await gateway.detachPaymentMethod("pm_1122");
+
+      expect(detach).toHaveBeenCalledTimes(1);
+      expect(detach.mock.calls[0][0]).toBe("pm_1122");
     });
   });
 
@@ -324,6 +542,41 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
         payment_method: "pm_card_visa",
       });
     },
+    // #1122 离线扣款结果用的测试卡（Stripe 文档的内置测试付款方式，
+    // 2026-12 sandbox 实跑核实）：
+    // - pm_card_chargeCustomerFail（4000 0000 0000 0341）：SetupIntent
+    //   绑卡成功，之后扣款 402 card_declined / generic_decline。
+    //   pm_card_chargeDeclined 不行：绑卡时就被拒
+    savedPaymentMethodThatDeclines: async () => {
+      const gateway = createStripeGateway(secretKey!);
+      const { customerId } = await gateway.createCustomer({
+        organizationId: `org-${crypto.randomUUID()}`,
+      });
+      const setupIntent = await gateway.createSetupIntent(customerId);
+      await stripe().setupIntents.confirm(setupIntent.id, {
+        payment_method: "pm_card_chargeCustomerFail",
+      });
+      const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
+      if (paymentMethodId === undefined) {
+        throw new Error("绑定的 SetupIntent 应已挂上付款方式");
+      }
+      return { customerId, paymentMethodId };
+    },
+    // - pm_card_authenticationRequired（4000 0027 6000 3184）：任何扣款都
+    //   要求 3DS，离线扣款 402 authentication_required。用它走 SetupIntent
+    //   会停在 requires_action（API 完不成 3DS），所以直接 attach 到
+    //   Customer——模拟「绑定时已验证，之后发卡行仍要求验证」
+    savedPaymentMethodRequiringAuthentication: async () => {
+      const gateway = createStripeGateway(secretKey!);
+      const { customerId } = await gateway.createCustomer({
+        organizationId: `org-${crypto.randomUUID()}`,
+      });
+      const paymentMethod = await stripe().paymentMethods.attach(
+        "pm_card_authenticationRequired",
+        { customer: customerId },
+      );
+      return { customerId, paymentMethodId: paymentMethod.id };
+    },
   }));
 
   // Stripe 特有的结构断言（#23 验收 7）：端口看不到这些字段，
@@ -388,66 +641,6 @@ describe.skipIf(!secretKey?.startsWith("sk_test_"))("StripePaymentGateway（sand
     }
     const charge = await stripe().charges.retrieve(raw.latest_charge);
     expect(charge.amount_refunded).toBe(2_000);
-  });
-
-  // #1122：离线扣款的结果以状态返回而不是抛错（被拒 → requires_
-  // payment_method + declineCode，要求验证 → requires_action）。
-  // 测试卡来自 Stripe 文档的内置卡号：
-  // - pm_card_chargeDeclined：通用被拒，decline_code 是 card_declined
-  // - pm_card_authenticationRequired：发卡行要求验证（3DS），离线扣款
-  //   没法完成验证，停在 requires_action
-  async function bindTestCard(testPaymentMethod: string) {
-    const gateway = createStripeGateway(secretKey!);
-    const { customerId } = await gateway.createCustomer({
-      organizationId: `org-${crypto.randomUUID()}`,
-    });
-    const setupIntent = await gateway.createSetupIntent(customerId);
-    await stripe().setupIntents.confirm(setupIntent.id, {
-      payment_method: testPaymentMethod,
-    });
-    const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
-    if (paymentMethodId === undefined) {
-      throw new Error("绑定的 SetupIntent 应已挂上付款方式");
-    }
-    return { gateway, customerId, paymentMethodId };
-  }
-
-  it("离线扣款被拒转状态：requires_payment_method + declineCode，不抛", async () => {
-    const { gateway, customerId, paymentMethodId } =
-      await bindTestCard("pm_card_chargeDeclined");
-
-    const declined = await gateway.createPaymentIntent({
-      jobId: `job-${crypto.randomUUID()}`,
-      amount: 5_000,
-      customer: { customerId, paymentMethodId },
-    });
-
-    // 不抛就是走对了分支；状态与错误码来自被拒后的 PaymentIntent
-    expect(declined.status).toBe("requires_payment_method");
-    expect(declined.declineCode).toBe("card_declined");
-    // 同一 jobId 幂等重放拿到同一个被拒结果（不改幂等键）
-    const replay = await gateway.createPaymentIntent({
-      jobId: declined.jobId,
-      amount: 5_000,
-      customer: { customerId, paymentMethodId },
-    });
-    expect(replay.id).toBe(declined.id);
-    expect(replay.status).toBe("requires_payment_method");
-    expect(replay.declineCode).toBe("card_declined");
-  });
-
-  it("离线扣款要求验证转状态：requires_action", async () => {
-    const { gateway, customerId, paymentMethodId } =
-      await bindTestCard("pm_card_authenticationRequired");
-
-    const intent = await gateway.createPaymentIntent({
-      jobId: `job-${crypto.randomUUID()}`,
-      amount: 5_000,
-      customer: { customerId, paymentMethodId },
-    });
-
-    expect(intent.status).toBe("requires_action");
-    expect(intent.declineCode).toBe("authentication_required");
   });
 });
 
