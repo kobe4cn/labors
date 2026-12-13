@@ -64,6 +64,17 @@ describe("i18n 字典", () => {
     );
   });
 
+  // #1163：Requester「我的工单」副标题涵盖 Organization 其他 Member 发的单，
+  // 不能再是「你发布的所有工单 / Everything you have posted」的说法。
+  it("Requester 我的工单副标题涵盖组织单的中英文案（#1163）", () => {
+    expect(t("en", "requester.jobs.description")).toBe(
+      "Jobs you and your Organizations have posted, newest first.",
+    );
+    expect(t("zh-CN", "requester.jobs.description")).toBe(
+      "你和所在 Organization 发布的工单，最新的在最前面。",
+    );
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });

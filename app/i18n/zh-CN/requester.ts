@@ -7,7 +7,10 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.shell.mobileNavLabel": "Requester 手机导航",
   "requester.jobs.metaTitle": "我的工单 · Labors",
   "requester.jobs.title": "我的工单",
-  "requester.jobs.description": "你发布的所有工单，最新的在最前面。",
+  // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
+  // 只说「你发布的」：#1163 改成涵盖组织单的说法。Organization 按术语表当
+  // 专有词保留英文。
+  "requester.jobs.description": "你和所在 Organization 发布的工单，最新的在最前面。",
   "requester.jobs.column.title": "标题",
   "requester.jobs.column.status": "状态",
   // Organization 名下的 Job 的名称列（#985，ADR 0007）：Organization 按术语表

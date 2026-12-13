@@ -5,7 +5,10 @@ export default {
   "requester.shell.mobileNavLabel": "Requester mobile navigation",
   "requester.jobs.metaTitle": "My jobs · Labors",
   "requester.jobs.title": "My jobs",
-  "requester.jobs.description": "Everything you have posted, newest first.",
+  // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
+  // 只说「你发布的」：#1163 改成涵盖组织单的说法。
+  "requester.jobs.description":
+    "Jobs you and your Organizations have posted, newest first.",
   "requester.jobs.column.title": "Title",
   "requester.jobs.column.status": "Status",
   // Organization 名下的 Job 的名称列（#985，ADR 0007）。zh-CN 译名照
