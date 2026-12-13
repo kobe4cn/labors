@@ -25,6 +25,8 @@ import type { Translator } from "../core/ports";
 import { RatingAlreadyExistsError } from "../core/ports";
 import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import type { Route } from "./+types/requester.jobs.$jobId";
 import {
   controlChars,
@@ -1290,6 +1292,338 @@ describe("/requester/jobs/:jobId action：交 Operator 终裁（#431 拆 1/2）"
     expect(
       await workerRouteState.repo!.getAssignment(assignment.id),
     ).toEqual(assignmentBefore);
+  });
+});
+
+/** multipart POST 的 action 参数（打回 #768 的 intent=reject）：body 是
+ * FormData、照片走 File（写法同 worker.assignments.$assignmentId.test.ts
+ * 的 assignmentActionArgs；上面的 formActionArgs 是 urlencoded 版）。 */
+function multipartActionArgs(
+  jobId: string,
+  fd: FormData,
+  headers: Record<string, string> = {},
+): Route.ActionArgs {
+  return {
+    request: new Request(`http://x/requester/jobs/${jobId}`, {
+      method: "post",
+      headers: { Origin: "http://x", ...headers },
+      body: fd,
+    }),
+    params: { jobId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+/** 一张合法 jpg（与 worker 端路由测试的照片夹具同一形状）。 */
+function rejectPhoto(
+  bytes: Uint8Array<ArrayBuffer> = new Uint8Array([7, 7]),
+): File {
+  return new File([bytes], "a.jpg", { type: "image/jpeg" });
+}
+
+/** 打回表单：默认一张照片 + 指定理由（reason 传 null 表示不写该字段；
+ * photoCount = 0 且 extra 为真时只留调用方自己 append 的照片字段）。 */
+function rejectForm(
+  reason: string | File | null = "Corner not cleaned",
+  photoCount = 1,
+): FormData {
+  const fd = new FormData();
+  fd.append("intent", "reject");
+  if (reason !== null) {
+    fd.append("reason", reason);
+  }
+  for (let i = 0; i < photoCount; i += 1) {
+    fd.append("photos", rejectPhoto());
+  }
+  return fd;
+}
+
+describe("/requester/jobs/:jobId action：打回（#768）", () => {
+  /** 公共推进 + 登录，返回 action 调用所需的一切。 */
+  async function seedForReject() {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedEvidenceSubmitted(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    return {
+      requesterJobDetail,
+      commitLogin,
+      marketplace,
+      disputes,
+      job,
+      assignment,
+      cookie,
+    };
+  }
+
+  /** 直读仓库里这条 Assignment 的打回记录（失败路径断言「没写进去」用）。 */
+  async function rejectionCount(assignmentId: string): Promise<number> {
+    const found = await workerRouteState.repo!.getAssignment(assignmentId);
+    return found?.rejections.length ?? 0;
+  }
+
+  it("打回：302 回本页，Assignment 进入 rejected，理由与照片 ref 落进 rejections，不动账（ADR 0004）", async () => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    const response = result as Response;
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe(`/requester/jobs/${job.id}`);
+    const stored = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(stored?.status).toBe("rejected");
+    expect(stored?.disputedAt).toBeUndefined();
+    // lang 取当前界面语言（未设偏好的 requester 默认 en）。
+    expect(stored?.rejections).toHaveLength(1);
+    expect(stored?.rejections[0].reason).toEqual({
+      text: "Corner not cleaned",
+      lang: "en",
+    });
+    expect(stored?.rejections[0].photoRefs).toHaveLength(1);
+    expect(stored?.rejections[0].rejectedAt).toBeDefined();
+    // 打回不动账本：钱只在 Acceptance 时从 SECURED 转 PAYABLE。
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
+  // 理由是自由文本：反斜杠、`//` 开头、全角字符和中文都是正常输入，
+  // 照原文保存（同 marketplace.test.ts 的打回用例）。
+  it("理由里的反斜杠、双斜杠、全角字符与中文：照原样存进 rejections[].reason.text", async () => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+    const reason = "a\\b //evil ＼没打扫干净／";
+
+    await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(reason), { Cookie: cookie }),
+    );
+
+    const stored = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(stored?.status).toBe("rejected");
+    expect(stored?.rejections[0].reason).toEqual({ text: reason, lang: "en" });
+  });
+
+  // 表单不提交 assignmentId（服务端按 jobId 取在用的 Assignment）：夹带
+  // 伪造字段不改变作用对象。
+  it("表单夹带 assignmentId 字段：被忽略，仍作用于本单在用的 Assignment", async () => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+    const fd = rejectForm();
+    fd.append("assignmentId", "someone-elses-assignment");
+
+    await requesterJobDetail.action(
+      multipartActionArgs(job.id, fd, { Cookie: cookie }),
+    );
+
+    expect(await assignmentStatus(assignment.id)).toBe("rejected");
+  });
+
+  // 照片四类错误码（collectPhotos，与 Worker 完工表单同一套）。400 不调
+  // Core：状态停在 evidenceSubmitted、rejections 为空。
+  it.each([
+    {
+      label: `超过 MAX_PHOTOS（11 张）`,
+      build: () => rejectForm("Redo please", 11),
+      code: "tooMany",
+    },
+    {
+      label: "0 张（没有 photos 字段）",
+      build: () => rejectForm("Redo please", 0),
+      code: "required",
+    },
+    {
+      label: "单张超过 MAX_PHOTO_BYTES",
+      build: () => {
+        const fd = rejectForm("Redo please", 0);
+        fd.append(
+          "photos",
+          rejectPhoto(new Uint8Array(MAX_PHOTO_BYTES + 1)),
+        );
+        return fd;
+      },
+      code: "tooLarge",
+    },
+    {
+      label: "条目是字符串（篡改的请求体）",
+      build: () => {
+        const fd = rejectForm("Redo please", 0);
+        fd.append("photos", "not-a-file");
+        return fd;
+      },
+      code: "invalid",
+    },
+  ])("照片 $label：400 photo $code，不调 Core（状态不推进、rejections 空）", async ({ build, code }) => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, build(), { Cookie: cookie }),
+    )) as {
+      data: { fieldErrors: { photo: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.photo).toBe(code);
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await rejectionCount(assignment.id)).toBe(0);
+  });
+
+  // 理由逐类（矩阵全量在 app/requester/reject-form.test.ts；这里每类取
+  // 代表值，断言走完整 action 不冒 500、不调 Core）。控制字符夹在正常
+  // 文本中间（单独的 TAB/LF/CR 会被判空成 required，另由空白用例覆盖）。
+  it.each([
+    ...["\t", "\n", "\r", "\u0000", "\u007F"].map((value) => ({
+      label: "控制字符",
+      value: `a${value}b`,
+      code: "invalidCharacters",
+    })),
+    { label: "空串", value: "", code: "required" },
+    { label: "只有空白", value: " \t ", code: "required" },
+    {
+      label: `超过 ${MAX_REJECTION_REASON_LENGTH} 字`,
+      value: "a".repeat(MAX_REJECTION_REASON_LENGTH + 1),
+      code: "tooLong",
+    },
+  ])("理由是$label：400 reason $code，不调 Core（状态不推进、rejections 空）", async ({ value, code }) => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(value), { Cookie: cookie }),
+    )) as {
+      data: { fieldErrors: { reason: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.reason).toBe(code);
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await rejectionCount(assignment.id)).toBe(0);
+  });
+
+  it.each([
+    { label: "reason 是 File（篡改的请求体）", build: () => rejectForm(new File([new Uint8Array([9])], "r.txt")) },
+    { label: "reason 缺失", build: () => rejectForm(null) },
+  ])("$label：400 reason required，不调 Core", async ({ build }) => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, build(), { Cookie: cookie }),
+    )) as {
+      data: { fieldErrors: { reason: string } };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.reason).toBe("required");
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await rejectionCount(assignment.id)).toBe(0);
+  });
+
+  it("已验收后再打回：409（conflict + intent=reject），不回显 Core 的英文 message", async () => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+    await requesterJobDetail.action(
+      acceptActionArgs(job.id, { Cookie: cookie }),
+    );
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+    )) as unknown as {
+      data: { conflict: boolean; intent: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true, intent: "reject" });
+    expect(JSON.stringify(result)).not.toContain("cannot");
+    expect(await assignmentStatus(assignment.id)).toBe("accepted");
+    expect(await rejectionCount(assignment.id)).toBe(0);
+  });
+
+  // reworkSubmitted 虽然也是 evidenceSubmitted，但 disputedAt 已设：再打回
+  // 会直接进第二次 Dispute，Core 在 ensureRejectable 挡，这里预判 409。
+  it("Rework 后再交证据（disputedAt 已设）：409，不再写新的打回记录", async () => {
+    const { requesterJobDetail, commitLogin, marketplace, disputes } =
+      await loadRoutes();
+    const { job, assignment } = await seedReworkSubmitted(
+      marketplace,
+      disputes,
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const before = await rejectionCount(assignment.id);
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+    )) as unknown as {
+      data: { conflict: boolean; intent: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true, intent: "reject" });
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await rejectionCount(assignment.id)).toBe(before);
+  });
+
+  it("等待裁决（disputed）：409，状态不动", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedDisputedJob(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const before = await rejectionCount(assignment.id);
+
+    const result = (await requesterJobDetail.action(
+      multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+    )) as unknown as {
+      data: { conflict: boolean; intent: string };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toEqual({ conflict: true, intent: "reject" });
+    expect(await assignmentStatus(assignment.id)).toBe("disputed");
+    expect(await rejectionCount(assignment.id)).toBe(before);
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，状态不推进、不写打回记录", async () => {
+    const { requesterJobDetail, job, assignment, cookie } =
+      await seedForReject();
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        multipartActionArgs(job.id, rejectForm(), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await rejectionCount(assignment.id)).toBe(0);
+  });
+
+  it("Worker 提交 intent=reject：403，状态不推进", async () => {
+    const { requesterJobDetail, job, assignment, commitLogin } =
+      await seedForReject();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        multipartActionArgs(job.id, rejectForm(), { Cookie: cookie }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect(await assignmentStatus(assignment.id)).toBe("evidenceSubmitted");
+    expect(await rejectionCount(assignment.id)).toBe(0);
   });
 });
 

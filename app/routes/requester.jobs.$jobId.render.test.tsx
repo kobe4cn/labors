@@ -84,7 +84,9 @@ type DisputeView =
     };
 
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
- * Check-in 照片 2 张 + 完工照片 2 张）。 */
+ * Check-in 照片 2 张 + 完工照片 2 张）。#768 的 canReject 默认 true
+ * （disputedAt 未设的普通待验收单）；reworkSubmitted 一类 disputedAt
+ * 已设的单由用例覆写成 false（同 loader 的下发）。 */
 const ACCEPTANCE = {
   beforePhotoSrcs: ["/photos/before-1", "/photos/before-2"],
   checkInLocation: undefined,
@@ -93,16 +95,17 @@ const ACCEPTANCE = {
   translatedNoteText: undefined as string | undefined,
   evidenceLocation: undefined,
   payableCents: 12000,
+  canReject: true,
 };
 
 type DetailData = typeof DETAIL_BASE & { acceptance: typeof ACCEPTANCE | null };
 
 const DETAIL: DetailData = { ...DETAIL_BASE, acceptance: null };
 
-/** action 返回的数据形状（#394 / #591 / #602 / #739）：accept 的 409 不带
- * intent，改价 / 取消 / 评分 / 批准拒绝 Variation / 标记 Worker 的各带
- * 自己的 intent；改价的 400 带字段错误码与原样回传的输入，评分的只有
- * 字段错误码。 */
+/** action 返回的数据形状（#394 / #591 / #602 / #739 / #768）：accept 的
+ * 409 不带 intent，改价 / 取消 / 评分 / 批准拒绝 Variation / 标记 Worker /
+ * 打回的各带自己的 intent；改价的 400 带字段错误码与原样回传的输入，
+ * 评分 / 打回的只有字段错误码。 */
 type DetailActionData =
   | { conflict: true }
   | { conflict: true; intent: "changePrice" | "cancel" | "rate" | "escalate" }
@@ -111,8 +114,10 @@ type DetailActionData =
       intent: "approveVariation" | "rejectVariation";
     }
   | { conflict: true; intent: "markWorker" | "unmarkWorker" }
+  | { conflict: true; intent: "reject" }
   | { fieldErrors: { price: string }; priceValue: string }
-  | { fieldErrors: { score: string } };
+  | { fieldErrors: { score: string } }
+  | { fieldErrors: { reason?: string; photo?: string } };
 
 function renderDetail(
   loaderData: DetailData,
@@ -401,6 +406,64 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     );
     expect(html).not.toContain("Confirm acceptance");
   });
+
+  it("待验收（canReject）：验收卡里有打回表单（标题、理由框、多选照片、multipart 提交）（#768）", () => {
+    const html = renderDetail(PENDING);
+
+    expect(html).toContain("Not satisfied? Reject and ask for rework");
+    // multipart 表单 + 隐藏 intent=reject（文件输入必须放在 multipart
+    // 表单里，action 才读得到照片）。
+    expect(html).toContain('encType="multipart/form-data"');
+    expect(html).toContain('name="intent" value="reject"');
+    // 理由：单行 textarea，长度上限 500（MAX_REJECTION_REASON_LENGTH）。
+    expect(html).toMatch(/<textarea[^>]*name="reason"[^>]*>/);
+    expect(html).toMatch(/<textarea[^>]*maxLength="500"/);
+    // 照片：多选、只收图片（属性顺序与 JSX 不同，分开断言）。
+    expect(html).toMatch(/<input[^>]*type="file"[^>]*name="photos"/);
+    expect(html).toContain('multiple=""');
+    expect(html).toContain('accept="image/*"');
+    expect(html).toContain(">Reject and request rework</button>");
+  });
+
+  it("打回的 400（reason tooLong）：理由字段下内联显示错误，理由框 aria-invalid、照片字段不带（#768）", () => {
+    const html = renderDetail(PENDING, "en", {
+      fieldErrors: { reason: "tooLong" },
+    });
+
+    expect(html).toContain("The reason must be 500 characters or fewer.");
+    // 错误出现在打回表单里（标题之后）。
+    expect(
+      html.indexOf("The reason must be 500 characters or fewer."),
+    ).toBeGreaterThan(html.indexOf("Not satisfied? Reject and ask for rework"));
+    // 只有理由框带 aria-invalid（照片字段没报错）。
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+    expect(html.match(/<textarea[^>]*aria-invalid="true"/)).toBeTruthy();
+  });
+
+  it("打回的 400（photo tooMany）：照片字段下内联显示共用文案，照片控件 aria-invalid（#768）", () => {
+    const html = renderDetail(PENDING, "en", {
+      fieldErrors: { photo: "tooMany" },
+    });
+
+    // 照片错误码与 Worker 完工表复用同一组键（worker.assignment.error.photo.*）。
+    expect(html).toContain("At most 10 photos.");
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+    expect(
+      html.match(/<input[^>]*type="file"[^>]*aria-invalid="true"/),
+    ).toBeTruthy();
+  });
+
+  it("打回的 409（conflict + intent=reject）：显示打回专用冲突文案，不是 accept 的（#768）", () => {
+    const html = renderDetail(PENDING, "en", {
+      conflict: true,
+      intent: "reject",
+    });
+
+    expect(html).toContain(
+      "This job can no longer be rejected here. Refresh to see the latest status.",
+    );
+    expect(html).not.toContain("can no longer be accepted here");
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：评分卡（#591，en）", () => {
@@ -540,17 +603,16 @@ describe("/requester/jobs/:jobId 渲染：评分卡（#591，zh-CN）", () => {
 });
 
 describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
+  const PENDING_ZH: DetailData = {
+    ...DETAIL,
+    status: "evidenceSubmitted",
+    canEdit: false,
+    canCancel: false,
+    acceptance: ACCEPTANCE,
+  };
+
   it("待验收：中文文案、「未提供定位」与确认按钮都在", () => {
-    const html = renderDetail(
-      {
-        ...DETAIL,
-        status: "evidenceSubmitted",
-        canEdit: false,
-        canCancel: false,
-        acceptance: ACCEPTANCE,
-      },
-      "zh-CN",
-    );
+    const html = renderDetail(PENDING_ZH, "zh-CN");
 
     expect(html).toContain("对比照片并验收");
     expect(html).toContain("开工前");
@@ -560,6 +622,43 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     expect(html).toContain("All done.");
     // 四张照片各一条（2 张 Check-in + 2 张完工，#407）。
     expect(html.match(/未提供定位/g)).toHaveLength(4);
+  });
+
+  it("待验收（canReject）：打回表单的中文标签都在（#768）", () => {
+    const html = renderDetail(PENDING_ZH, "zh-CN");
+
+    expect(html).toContain("不满意？打回并要求返工");
+    expect(html).toContain("打回理由");
+    expect(html).toContain("问题的照片");
+    expect(html).toContain(">打回并要求返工</button>");
+    expect(html).toContain('name="intent" value="reject"');
+  });
+
+  it("打回的 400（reason required）：内联中文错误与 aria-invalid（#768）", () => {
+    const html = renderDetail(PENDING_ZH, "zh-CN", {
+      fieldErrors: { reason: "required" },
+    });
+
+    expect(html).toContain("请填写打回理由。");
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+  });
+
+  it("打回的 400（photo tooLarge）：照片字段下的共用中文文案（#768）", () => {
+    const html = renderDetail(PENDING_ZH, "zh-CN", {
+      fieldErrors: { photo: "tooLarge" },
+    });
+
+    expect(html).toContain("每张照片不超过 10 MB。");
+    expect(html.match(/aria-invalid="true"/g)).toHaveLength(1);
+  });
+
+  it("打回的 409（conflict + intent=reject）：打回专用的中文冲突文案（#768）", () => {
+    const html = renderDetail(PENDING_ZH, "zh-CN", {
+      conflict: true,
+      intent: "reject",
+    });
+
+    expect(html).toContain("这一单当前无法在这里打回，刷新后查看最新状态。");
   });
 });
 
@@ -1149,13 +1248,15 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     expect(html).not.toContain('name="intent"');
   });
 
-  it("reworkSubmitted：验收区只有「确认」和「交 Operator 终裁」两个操作，不渲染状态卡", () => {
+  it("reworkSubmitted：验收区只有「确认」和「交 Operator 终裁」两个操作，不渲染打回表单与状态卡（#768）", () => {
     const html = renderDetail({
       ...DETAIL,
       status: "evidenceSubmitted",
       canEdit: false,
       canCancel: false,
-      acceptance: ACCEPTANCE,
+      // disputedAt 已设（loader 下发 canReject: false）：不再显示打回
+      // 表单，只剩确认 / 终裁（#824）。
+      acceptance: { ...ACCEPTANCE, canReject: false },
       dispute: { kind: "reworkSubmitted" },
     });
 
@@ -1163,6 +1264,8 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
     // 交 Operator 终裁是带隐藏字段 intent=escalate 的表单按钮。
     expect(html).toContain('name="intent" value="escalate"');
     expect(html).toContain(">Refer to the Operator</button>");
+    // 不渲染打回表单：连标题都不出现。
+    expect(html).not.toContain("Not satisfied?");
     // 只有这两个操作：全页 intent 只出现 escalate 一个。
     expect(html.match(/name="intent"/g)).toHaveLength(1);
     // 等待裁决的文案不出现（状态卡不渲染）。
@@ -1192,7 +1295,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，en）", () =>
         status: "evidenceSubmitted",
         canEdit: false,
         canCancel: false,
-        acceptance: ACCEPTANCE,
+        acceptance: { ...ACCEPTANCE, canReject: false },
         dispute: { kind: "reworkSubmitted" },
       },
       "en",
@@ -1253,14 +1356,14 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     expect(refunded).toContain("裁决为终局");
   });
 
-  it("reworkSubmitted：验收区「确认验收」与「交 Operator 终裁」两个中文按钮", () => {
+  it("reworkSubmitted：验收区「确认验收」与「交 Operator 终裁」两个中文按钮，没有打回表单（#768）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
         status: "evidenceSubmitted",
         canEdit: false,
         canCancel: false,
-        acceptance: ACCEPTANCE,
+        acceptance: { ...ACCEPTANCE, canReject: false },
         dispute: { kind: "reworkSubmitted" },
       },
       "zh-CN",
@@ -1269,6 +1372,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     expect(html).toContain("确认验收");
     expect(html).toContain('name="intent" value="escalate"');
     expect(html).toContain(">交 Operator 终裁</button>");
+    expect(html).not.toContain("不满意？");
     expect(html.match(/name="intent"/g)).toHaveLength(1);
   });
 });
