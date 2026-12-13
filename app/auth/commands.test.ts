@@ -33,6 +33,7 @@ import {
 } from "../core/marketplace";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { createOrganizations } from "../core/organization";
+import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import type { Job, User, UserRole } from "../core/ports";
 import {
   createWarrantyClaims,
@@ -4502,7 +4503,11 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   }
 
-  /** 注册一个组织（A = requester-1 是管理员），把 B 建为用户并加为 Member。 */
+  /**
+   * 注册一个组织（A = requester-1 是管理员），把 B 建为用户、加为
+   * Member 并授权用 Organization 付款方式（#866 起以 org 名义发布要
+   * 授权）：上限给到最大值，B 发布任意合法金额的现有用例不受影响。
+   */
   async function orgWithMemberB() {
     const {
       repo,
@@ -4528,6 +4533,11 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       nzbn: "1234567890123",
     });
     await a.addOrganizationMember(org.id, userB.phone);
+    await a.setOrganizationMemberPaymentLimit(
+      org.id,
+      userB.id,
+      String(MAX_PAYMENT_LIMIT_CENTS),
+    );
     const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
     return {
       repo,
@@ -4789,6 +4799,65 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     );
   });
 
+  it("未授权的 Member 以 Organization 名义发布 403：不落库、网关没有 PaymentIntent；管理员 A 没设上限照常发布任意合法金额（#866 AC1）", async () => {
+    const { repo, payments, a, b, userB, org } = await orgWithMemberB();
+    // 撤销 B 的授权（键消失，ADR 0010）：普通 Member 回到未授权状态。
+    await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
+
+    const jobsBefore = (await repo.listJobs()).length;
+    await expectForbidden("未授权的 B 以 org 名义发布", () =>
+      b.publishJob({ ...publishInput(), onBehalfOf: org.id }),
+    );
+    // 不产生任何副作用：Job 数不变、网关一个意图都没有。
+    expect((await repo.listJobs()).length).toBe(jobsBefore);
+    expect(payments.paymentIntents).toEqual([]);
+
+    // 管理员 A 没有（也不能有）上限键，照常以 org 名义发布大额单：
+    // 价格 900_000 + general-repair 的 Service Fee（5% + $0.30）一笔收全。
+    const job = await a.publishJob({
+      ...publishInput(),
+      price: 900_000,
+      onBehalfOf: org.id,
+    });
+    expect(job.requesterId).toBe(org.id);
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 945_030 },
+    ]);
+    expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
+  });
+
+  it("已授权的 Member 发布：价格 + Service Fee 超上限 400、恰好等于上限放行；上限比的是 core 算出的总额，输入夹带的 paymentLimitCents 被覆盖（#866 AC2）", async () => {
+    const { repo, payments, a, b, userB, org } = await orgWithMemberB();
+    // general-repair 预置 5% + $0.30：价格 10_000 → 总额 10_530。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10529");
+
+    const jobsBefore = (await repo.listJobs()).length;
+    await expectStatus("超上限 1 分", 400, () =>
+      b.publishJob({
+        ...publishInput(),
+        onBehalfOf: org.id,
+        // 夹带更大的上限也不能越过授权值：命令层显式覆盖。
+        paymentLimitCents: 999_999_999,
+      } as unknown as PublishJobCommand),
+    );
+    expect((await repo.listJobs()).length).toBe(jobsBefore);
+    expect(payments.paymentIntents).toEqual([]);
+
+    // 恰好等于上限：放行（含边界值本身）。
+    await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "10530");
+    const job = await b.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+      // 反向夹带更小的上限同样无效。
+      paymentLimitCents: 1,
+    } as unknown as PublishJobCommand);
+    expect(job.requesterId).toBe(org.id);
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
+    expect((await repo.listJobs()).length).toBe(jobsBefore + 1);
+  });
+
   it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {
     const { repo, marketplace, organizations, disputes, b, userB, org } =
       await orgWithMemberB();
@@ -4991,9 +5060,12 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       a.revokeOrganizationMemberPaymentLimit(org.id, "requester-999"),
     );
 
-    // 被拒的调用都没写：B 仍无上限键。
+    // 被拒的调用都没写：B 的上限仍是 orgWithMemberB 预设的最大值
+    //（#866 起该 helper 给 B 授权，被拒的设 / 撤销都不改这个值）。
     const rejected = await repo.getOrganizationMember(org.id, userB.id);
-    expect("paymentLimitCents" in rejected!).toBe(false);
+    expect(rejected).toMatchObject({
+      paymentLimitCents: MAX_PAYMENT_LIMIT_CENTS,
+    });
 
     // 成功路径：设 → 读值；改 → 新值；撤销 → 键消失（AC3）。
     await a.setOrganizationMemberPaymentLimit(org.id, userB.id, "500000");

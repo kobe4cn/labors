@@ -15,7 +15,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
-import { localDayKey } from "../app/i18n/datetime";
+import { formatDayKey, localDayKey } from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
@@ -200,6 +200,40 @@ test.describe.serial("主链路", () => {
     // 未登录：requireRole 跳 /login?redirectTo=%2Frequester%2Fjobs。
     await page.goto("/requester/jobs");
     await expect(page).toHaveURL(/\/login\?redirectTo=%2Frequester%2Fjobs$/);
+
+    // #900：发码 UI 的加载状态与短信失败提示。先拦住发码的 POST 断言加载态，
+    // 放行后走真实 action——生产构建 + 假 AWS 凭据（e2e/run.ts）发码必然
+    // 失败，正好覆盖 503 sms_failed 提示这条路径。号码用不在 seed / 夹具里
+    // 的临时号：失败的挑战也会落库占住 60 秒限频，不能动后面 helper 要用的
+    // REQUESTER_PHONE。
+    await page.getByLabel("Mobile number").fill("021 999 0000");
+    let releaseSend!: () => void;
+    const held = new Promise<void>((resolve) => (releaseSend = resolve));
+    // 客户端提交走 React Router 单次请求，POST 发往 /login.data?redirectTo=…；
+    // 无 JS 时才是 /login?redirectTo=…。两种都匹配，handler 里只拦 POST。
+    const loginPost = /\/login(?:\.data)?(?:\?|$)/;
+    let heldPosts = 0;
+    await page.route(loginPost, async (route) => {
+      if (route.request().method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      heldPosts += 1;
+      await held;
+      await route.continue();
+    });
+    await page.getByRole("button", { name: "Send code" }).click();
+    await expect(page.getByRole("button", { name: "Sending…" })).toBeDisabled();
+    // 断言拦截确实按住了发码 POST：否则上面的加载态断言只是在赌网络延迟。
+    // route handler 由请求暂停事件异步触发，可能晚于加载态断言，用 poll 等它。
+    await expect.poll(() => heldPosts).toBe(1);
+    releaseSend();
+    // AWS 侧失败最坏要等约 10 秒（连接超时 3 秒 × 2 次尝试）：这条断言放宽到
+    // 15 秒（整个测试默认 30 秒上限，断言超时不能吃掉后面登录的时间）。
+    await expect(
+      page.getByText("Failed to send the text message. Please try again in a minute."),
+    ).toBeVisible({ timeout: 15_000 });
+    await page.unroute(loginPost);
 
     await login(page, REQUESTER_PHONE, "/requester/jobs");
 
@@ -2329,6 +2363,7 @@ test.describe.serial("主链路", () => {
   // Assignment 详情点「放弃这单」→ 确认框显示轻度扣减文案 → 确认后 302
   // 到 /worker/assignments?abandoned=1 出现「已放弃」提示、这单不在
   // 进行中；Job 回 open，worker-2 的详情页按钮恢复 Grab this job。
+  // #635 起另看「我的」页：Reliability 卡片记下这条轻度扣减。
   // 重度 / 最重两档与「开工后放弃会过期并退款」由路由测试覆盖（夹具
   // 的时间窗无法推进到开工后）。
   test("Worker 在 Assignment 详情放弃这单：确认框按档位提示，成功后列表显示已放弃（#631 6/9）", async () => {
@@ -2381,6 +2416,28 @@ test.describe.serial("主链路", () => {
     await expect(
       other.getByRole("button", { name: "Grab this job" }),
     ).toBeEnabled();
+
+    // 5. （#635）放弃的扣分进「我的」页：/worker/me 的 Reliability 卡片
+    //    显示 95 分（100 − 轻度 5）、阈值 60、一条轻度放弃 −5（日期是
+    //    新西兰当天），且无暂停 / 过低提示。暂停与低分两态由路由测试
+    //    覆盖（要连弃三单 / 败诉事件，主链路造不出来）。
+    await page.goto("/worker/me");
+    const reliabilityCard = page
+      .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+      .locator("..");
+    await expect(reliabilityCard).toContainText("Reliability score");
+    await expect(reliabilityCard).toContainText("95");
+    await expect(reliabilityCard).toContainText("Minimum score to grab");
+    await expect(reliabilityCard).toContainText("60");
+    await expect(reliabilityCard).toContainText(
+      `Light abandonment · ${formatDayKey(localDayKey(new Date()), "en")} · −5`,
+    );
+    await expect(
+      reliabilityCard.getByText("too low to grab jobs"),
+    ).toHaveCount(0);
+    await expect(
+      reliabilityCard.getByText("can't grab new jobs"),
+    ).toHaveCount(0);
   });
 
   // 运营后台停用 / 重新启用 Category（#337，票面 Browser check）：普通运营

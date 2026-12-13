@@ -106,6 +106,33 @@ export function isPublishJobRejectedError(
   return error instanceof Error && error.name === "PublishJobRejectedError";
 }
 
+/**
+ * publishJob 因「Organization 实际要付的总额（Job 价格 + Service Fee）
+ * 超过 Member 的单张付款上限」拒绝发布（#866，ADR 0010）：HTTP 层映射
+ * 400，不落库、不创建 PaymentIntent。与 PublishJobRejectedError 分开：
+ * 那个按字段回填表单，这个没有对应字段（上限来自授权，不是表单输入）。
+ */
+export class PaymentLimitExceededError extends Error {
+  constructor() {
+    super("job price plus service fee exceeds the payment limit");
+    this.name = "PaymentLimitExceededError";
+  }
+}
+
+/**
+ * 判断是否单张付款上限拒绝：instanceof 失效时按 name 兜底，理由与
+ * isPublishJobRejectedError 相同（路由测试 vi.resetModules() 会让两边
+ * 各持一份 marketplace.ts 实例），name 全仓唯一。
+ */
+export function isPaymentLimitExceededError(
+  error: unknown,
+): error is PaymentLimitExceededError {
+  if (error instanceof PaymentLimitExceededError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PaymentLimitExceededError";
+}
+
 export interface PublishJobInput {
   requesterId: string;
   /**
@@ -159,6 +186,13 @@ export interface PublishJobInput {
    * 表单直通）。
    */
   delivery?: unknown;
+  /**
+   * 以 Organization 名义发布的 Member 的单张付款上限（#866，ADR
+   * 0010）：只由命令层按实时查到的成员授权填，调用方传不进来（命令
+   * 门面 Omit 后显式覆盖）。undefined = 不限（个人发布与管理员）。
+   * 超限在落库前拒绝。
+   */
+  paymentLimitCents?: Cents;
 }
 
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
@@ -515,6 +549,17 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           throw new PublishJobRejectedError("address", "deliveryFieldMissing");
         }
         delivery = normalizeDeliveryFields(input.categoryId, input.delivery);
+      }
+
+      // Member 的单张付款上限（#866，ADR 0010）：比的是这里算出的
+      // 「Job 价格 + Service Fee」总额（与 PaymentIntent 的金额同一口径），
+      // 不是调用方传进来的任何金额；等于上限放行。放在所有字段校验
+      // 之后、落库之前——超限不产生任何副作用。
+      if (
+        input.paymentLimitCents !== undefined &&
+        price + fee > input.paymentLimitCents
+      ) {
+        throw new PaymentLimitExceededError();
       }
 
       // 先落库后创建 PaymentIntent（#23 的决定 Q1，#517）：Job 与

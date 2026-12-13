@@ -133,6 +133,7 @@ import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 import { jobViewFor } from "../core/job-view";
 import {
+  isPaymentLimitExceededError,
   RequesterMarkWorkerNotFoundError,
   type Marketplace,
   type PublishJobInput,
@@ -169,13 +170,13 @@ import type {
 import type { RequesterJobRow } from "../requester/job-rows";
 
 /**
- * 发布命令不含 requesterId / publishedBy：操作者取自会话、发布者由
- * 成员关系决定，调用方不能指定。onBehalfOf 是要以其名义发布的
- * Organization id，缺省 = 个人名义。
+ * 发布命令不含 requesterId / publishedBy / paymentLimitCents：操作者
+ * 取自会话、发布者与付款上限由成员关系决定，调用方不能指定。
+ * onBehalfOf 是要以其名义发布的 Organization id，缺省 = 个人名义。
  */
 export type PublishJobCommand = Omit<
   PublishJobInput,
-  "requesterId" | "publishedBy"
+  "requesterId" | "publishedBy" | "paymentLimitCents"
 > & { onBehalfOf?: string };
 type CheckInInput = Parameters<Marketplace["checkIn"]>[2];
 type EvidenceInput = Parameters<Marketplace["submitCompletionEvidence"]>[2];
@@ -865,14 +866,44 @@ export function commandsFor(
     async publishJob(input) {
       denyIfNot("requester");
       const requesterId = await requesterIdFor(input);
-      // requesterId / publishedBy 以会话与成员关系为准：放在展开之后，
-      // 输入里夹带的值（含个人发布时夹带的 publishedBy）一律被覆盖
-      // （publishedBy: undefined 时 marketplace 不写这个键）。
-      return marketplace.publishJob({
-        ...input,
-        requesterId,
-        publishedBy: input.onBehalfOf === undefined ? undefined : user.id,
-      });
+      // Member 使用 Organization 付款方式的授权（#866，ADR 0010）：成员
+      // 行实时查库（requesterIdFor 刚查过成员关系，这里补角色与上限；
+      // 两次查询之间被移除 → undefined，同样 403）。管理员不受限；
+      // 普通 Member 没有 paymentLimitCents 键（未授权）→ 403。判断在
+      // 调 marketplace 之前：不落库、不创建 PaymentIntent、不扣款。
+      let paymentLimitCents: Cents | undefined;
+      if (input.onBehalfOf !== undefined) {
+        const orgs = denyIfNoOrganizations();
+        const member = await orgs.getMember(input.onBehalfOf, user.id);
+        if (
+          member === undefined ||
+          (member.role === "member" &&
+            !Object.hasOwn(member, "paymentLimitCents"))
+        ) {
+          throw data(null, { status: 403 });
+        }
+        paymentLimitCents = member.paymentLimitCents;
+      }
+      // requesterId / publishedBy / paymentLimitCents 以会话与成员关系
+      // 为准：放在展开之后，输入里夹带的值（含个人发布时夹带的
+      // publishedBy）一律被覆盖（publishedBy / paymentLimitCents 为
+      // undefined 时 marketplace 不写 / 不设限）。
+      try {
+        return await marketplace.publishJob({
+          ...input,
+          requesterId,
+          publishedBy: input.onBehalfOf === undefined ? undefined : user.id,
+          paymentLimitCents,
+        });
+      } catch (error) {
+        // 超过单张上限（#866）：金额是发布者自己填的（不是权限问题），
+        // core 按「价格 + Service Fee」总额拒绝时映射 400；其余错误
+        // 原样抛出（含 PublishJobRejectedError，路由按字段回填表单）。
+        if (isPaymentLimitExceededError(error)) {
+          throw data(null, { status: 400 });
+        }
+        throw error;
+      }
     },
     async accept(assignmentId, opts) {
       denyIfNot("requester");

@@ -22,11 +22,15 @@ import {
   resetWorkerRouteState,
   seedOpenJob,
   seedWorkerRouteUsers,
+  workerRouteMarketplaceModule,
   workerRouteRepositoryModule,
   workerRouteState,
 } from "../test/worker-routes";
+import { formatDayKey, localDayKey } from "../i18n/datetime";
 
 vi.mock("../db/repository.server", () => workerRouteRepositoryModule());
+// #635：loader 读 Reliability 走 marketplace（getReliability）。
+vi.mock("../core/marketplace.server", () => workerRouteMarketplaceModule());
 
 beforeEach(() => {
   resetWorkerRouteState();
@@ -163,6 +167,19 @@ type LoaderTier = {
     ratingMet: boolean;
     requiresCredential: boolean;
   };
+};
+
+/** loader 下发的 reliability 形状（#635，服务端序列化后：日期已格式化、
+ *  factors 已剥掉 assignmentId；disputeLoss 没有 severity 键）。 */
+type LoaderReliability = {
+  score: number;
+  minScoreToGrab: number;
+  grabBlock: "suspended" | "reliabilityLow" | null;
+  suspendedUntil: string | null;
+  factors: Array<
+    | { kind: string; severity: string; at: string; deduction: number }
+    | { kind: string; at: string; deduction: number }
+  >;
 };
 
 describe("/worker/me：权限门禁", () => {
@@ -390,6 +407,159 @@ describe("/worker/me loader：Tier 与升级条件（#489）", () => {
 
     expect(result.tier.maxConcurrent).toBe(4);
     expect(result.tier.next).toMatchObject({ jobsShort: 2 });
+  });
+});
+
+describe("/worker/me loader：Reliability 卡片（#635）", () => {
+  /** 假时钟的 T0（放弃发生在 T0）与暂停到期（T0 + 7 天）的展示串。 */
+  const T0_DAY = formatDayKey(localDayKey(T0), "en");
+  const SUSPENDED_DAY = formatDayKey(
+    localDayKey(new Date(T0.getTime() + 7 * DAY_MS)),
+    "en",
+  );
+
+  /** 三次轻度放弃（窗口开始前 ≥24 小时，FakeClock 停在 T0）：触发 7 天
+   * 暂停；返回被放弃的 assignmentId（隐私断言用）。 */
+  async function seedThreeLightAbandonments(): Promise<string[]> {
+    const { getServerMarketplace } = await import("../core/marketplace.server");
+    const marketplace = getServerMarketplace();
+    const assignmentIds: string[] = [];
+    for (const slot of [0, 1, 2]) {
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        slot,
+      });
+      const grabbed = await marketplace.grab("worker-1", job.id);
+      await marketplace.abandon("worker-1", grabbed.id);
+      assignmentIds.push(grabbed.id);
+    }
+    return assignmentIds;
+  }
+
+  it("种子 worker-1：100 分、阈值 60、空列表显示空状态文案，无暂停 / 过低提示", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    expect(result.reliability).toEqual({
+      score: 100,
+      minScoreToGrab: 60,
+      grabBlock: null,
+      suspendedUntil: null,
+      factors: [],
+    });
+
+    const html = renderMe(Page, result);
+    expect(html).toContain("No deductions yet.");
+    expect(html).not.toContain("grab new jobs until");
+    expect(html).not.toContain("too low to grab jobs");
+  });
+
+  it("三次轻度放弃：85 分、暂停提示带到期日、三条轻度扣分记录，不显示过低", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const assignmentIds = await seedThreeLightAbandonments();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    expect(result.reliability.score).toBe(85);
+    expect(result.reliability.grabBlock).toBe("suspended");
+    expect(result.reliability.suspendedUntil).toBe(SUSPENDED_DAY);
+    expect(result.reliability.factors).toEqual([
+      { kind: "abandonment", severity: "light", at: T0_DAY, deduction: 5 },
+      { kind: "abandonment", severity: "light", at: T0_DAY, deduction: 5 },
+      { kind: "abandonment", severity: "light", at: T0_DAY, deduction: 5 },
+    ]);
+
+    const html = renderMe(Page, result);
+    expect(html).toContain("grab new jobs until");
+    expect(html).toContain(SUSPENDED_DAY);
+    expect(html).toContain("Light abandonment");
+    expect(html).not.toContain("too low to grab jobs");
+
+    // 隐私（验收标准 2）：卡片只下发本人的分数与扣分，不出现关联的
+    // assignmentId、Job 地址或 Requester。
+    for (const id of assignmentIds) {
+      expect(JSON.stringify(result)).not.toContain(id);
+      expect(html).not.toContain(id);
+    }
+    expect(JSON.stringify(result)).not.toContain("12 Main Street");
+    expect(JSON.stringify(result)).not.toContain("Mt Wellington");
+    expect(JSON.stringify(result)).not.toContain("requester-1");
+  });
+
+  it("三条 Dispute 败诉（桩）：40 分、过低提示、不显示暂停", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // 败诉事件桩（写法照 app/core/marketplace.test.ts 的 lossEventsStub）：
+    // 只给 worker-1 三条，at 都在 T0。
+    workerRouteState.disputesStub = {
+      get: async () => undefined,
+      lossEventsForWorker: async (workerId) =>
+        workerId === "worker-1"
+          ? Array.from({ length: 3 }, (_, i) => ({
+              workerId,
+              assignmentId: `disputed-${i}`,
+              at: T0,
+            }))
+          : [],
+    };
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    expect(result.reliability.score).toBe(40);
+    expect(result.reliability.grabBlock).toBe("reliabilityLow");
+    expect(result.reliability.suspendedUntil).toBeNull();
+    expect(result.reliability.factors).toEqual([
+      { kind: "disputeLoss", at: T0_DAY, deduction: 20 },
+      { kind: "disputeLoss", at: T0_DAY, deduction: 20 },
+      { kind: "disputeLoss", at: T0_DAY, deduction: 20 },
+    ]);
+
+    const html = renderMe(Page, result);
+    expect(html).toContain("too low to grab jobs");
+    expect(html).toContain("Dispute lost");
+    expect(html).not.toContain("grab new jobs until");
+    // 隐私：败诉事件的 assignmentId 不进下发数据与页面。
+    expect(JSON.stringify(result.reliability)).not.toContain("disputed-0");
+    expect(html).not.toContain("disputed-0");
+  });
+
+  it("中文界面：卡片与提示文案走字典，日期按 zh-CN 格式化", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedThreeLightAbandonments();
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      lang: string;
+      reliability: LoaderReliability;
+    };
+
+    expect(result.lang).toBe("zh-CN");
+    expect(result.reliability.suspendedUntil).toBe(
+      formatDayKey(
+        localDayKey(new Date(T0.getTime() + 7 * DAY_MS)),
+        "zh-CN",
+      ),
+    );
+
+    const html = renderMe(Page, result);
+    expect(html).toContain("暂停抢单至");
+    expect(html).toContain("轻度放弃");
+    expect(html).toContain("扣分记录");
+    // 有扣分记录时不显示空状态文案。
+    expect(html).not.toContain("暂无扣分记录。");
   });
 });
 

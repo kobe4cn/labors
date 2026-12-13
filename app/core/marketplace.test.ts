@@ -32,6 +32,7 @@ import {
   createMarketplace,
   isGrabRejectedError,
   NothingToPayError,
+  PaymentLimitExceededError,
   PublishJobRejectedError,
 } from "./marketplace";
 import { planPayout } from "./payout-summary";
@@ -404,6 +405,67 @@ describe("publishJob", () => {
     // 上限 NZ$1,000,000 + plumbing 预置 Service Fee（5% + $0.30）：一笔收全。
     expect(payments.paymentIntents).toMatchObject([
       { jobId: job.id, amount: 105_000_030 },
+    ]);
+  });
+
+  it("单张付款上限：价格 + Service Fee 超过上限在落库前拒绝，不写库、不创建 PaymentIntent（#866）", async () => {
+    const { repo, payments, marketplace } = await setup();
+
+    // 价格 10_000 + plumbing 预置 Service Fee（5% + $0.30）= 10_530，
+    // 上限 10_529：超 1 分也要拒。
+    await expect(
+      marketplace.publishJob({
+        requesterId: "r1",
+        title: "Move a fridge",
+        description: { text: "Fridge move", lang: "en" },
+        price: 10_000,
+        categoryId: "plumbing",
+        timeWindow: validTimeWindow(),
+        paymentLimitCents: 10_529,
+      }),
+    ).rejects.toThrow(PaymentLimitExceededError);
+
+    expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  it("单张付款上限恰好等于价格 + Service Fee：照常发布（含边界值本身，#866）", async () => {
+    const { payments, marketplace } = await setup();
+
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      categoryId: "plumbing",
+      timeWindow: validTimeWindow(),
+      paymentLimitCents: 10_530,
+    });
+
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
+    ]);
+  });
+
+  it("不带单张付款上限（undefined）：不限额，顶格价格照常发布（#866）", async () => {
+    const { payments, marketplace } = await setup();
+
+    const job = await marketplace.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      categoryId: "plumbing",
+      timeWindow: validTimeWindow(),
+      paymentLimitCents: undefined,
+    });
+
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toMatchObject([
+      { jobId: job.id, amount: 10_530 },
     ]);
   });
 
