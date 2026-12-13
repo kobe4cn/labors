@@ -19,6 +19,7 @@ const ROWS: Array<{
   timeWindow: string;
   jobPriceCents: number;
   serviceFeeCents: number;
+  organizationName: string | null;
 }> = [
   {
     id: "job-1",
@@ -27,6 +28,21 @@ const ROWS: Array<{
     timeWindow: "9 Jan 2027, 9:00 am – 11:00 am",
     jobPriceCents: 12000,
     serviceFeeCents: 900,
+    organizationName: null,
+  },
+];
+
+// Organization 名下的 Job 的行（#985）：organizationName 带 Organization 名。
+const ORG_ROWS: typeof ROWS = [
+  ROWS[0]!,
+  {
+    id: "job-2",
+    title: "Site cleanup",
+    status: "open",
+    timeWindow: "10 Jan 2027, 9:00 am – 11:00 am",
+    jobPriceCents: 45000,
+    serviceFeeCents: 3375,
+    organizationName: "Kiwi Builders Ltd",
   },
 ];
 
@@ -130,6 +146,25 @@ describe("/requester/jobs 渲染（en）", () => {
   });
 });
 
+describe("/requester/jobs 渲染：Organization 名下的 Job（#985）", () => {
+  it("Organization 的行在表格单元格与手机卡片里都显示名称；个人行不显示", () => {
+    const html = renderJobs(ORG_ROWS);
+
+    // 表头有 Organization 列（requester.jobs.column.organization）。
+    expect(html).toContain("Organization");
+    // 名称是用户内容原样显示：表格一格 + 手机卡片一行，各一次。
+    expect(html.match(/Kiwi Builders Ltd/g)).toHaveLength(2);
+    // 个人行（Garden tidy-up）没有占位文字（如「Personal」）。
+    expect(html).not.toContain("Personal");
+  });
+
+  it("个人 Job 单独渲染时没有 Organization 名称行", () => {
+    const html = renderJobs(ROWS);
+
+    expect(html).not.toContain("Kiwi Builders Ltd");
+  });
+});
+
 describe("/requester/jobs 渲染（zh-CN）", () => {
   it("中文表头与金额分开显示", () => {
     const html = renderJobs(ROWS, "zh-CN");
@@ -140,6 +175,14 @@ describe("/requester/jobs 渲染（zh-CN）", () => {
     expect(html).toContain("我的工单");
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
+  });
+
+  it("Organization 列表头在 zh-CN 保留英文专有词，Organization 名称照常显示（#985）", () => {
+    const html = renderJobs(ORG_ROWS, "zh-CN");
+
+    // Organization 按术语表当专有词，与 Operator 端一致；按表头单元格断言。
+    expect(html).toMatch(/<th[^>]*>Organization<\/th>/);
+    expect(html.match(/Kiwi Builders Ltd/g)).toHaveLength(2);
   });
 
   it("open 的徽章是「等待接单」，不是「可抢」（#159）", () => {
