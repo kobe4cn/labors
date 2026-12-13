@@ -6176,3 +6176,100 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     });
   });
 });
+
+describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => {
+  /** grantAdditionalBonus 进 core 前查库核对目标角色，先造好账号。 */
+  async function createWorker(repo: InMemoryRepository, id: string) {
+    await repo.createUser({ id, phone: `+642199${id}`, role: "worker" });
+  }
+
+  it("财务发放成功：operatorId 是会话用户 id，账本多一条 BONUS → PAYABLE:<workerId>", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1");
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+
+    const bonus = await financeOperator.grantAdditionalBonus(
+      "worker-1",
+      "10.00",
+      "加班",
+    );
+
+    // 命令层不接 operatorId 参数：操作者记录为会话用户
+    expect(bonus.operatorId).toBe(USERS.operator.id);
+    const entries = await repo.listLedgerEntries();
+    expect(entries.at(-1)).toMatchObject({
+      from: "BONUS",
+      to: "PAYABLE:worker-1",
+      amount: 1_000,
+    });
+  });
+
+  it("general、未设权限与脏权限、Worker、Requester 一律 403，账本与 Bonus 记录不变", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1");
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    // 财务先成功发一笔当基准，被拒的调用不得多记任何一笔
+    await financeOperator.grantAdditionalBonus("worker-1", "10.00", "加班");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const bonusesBefore = await repo.listAdditionalBonuses();
+
+    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
+    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
+    const denied = [
+      ["general", { ...USERS.operator, operatorPermission: "general" }],
+      ["未设权限", USERS.operator],
+      ["null", { ...USERS.operator, operatorPermission: null as never }],
+      [
+        "大小写不同",
+        { ...USERS.operator, operatorPermission: "Finance" as never },
+      ],
+      [
+        "带空格",
+        { ...USERS.operator, operatorPermission: " finance " as never },
+      ],
+      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
+      ["Worker", USERS.worker],
+      ["Requester", USERS.requester],
+    ] as const;
+    for (const [label, user] of denied) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden(`${label} 发放 Additional Bonus`, () =>
+        commands.grantAdditionalBonus("worker-1", "10.00", "加班"),
+      );
+    }
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(await repo.listAdditionalBonuses()).toEqual(bonusesBefore);
+  });
+
+  it("workerId 指向 Requester 映射 404、金额不合格映射 400，都不写库", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1");
+    await repo.createUser({
+      id: USERS.requester.id,
+      phone: USERS.requester.phone,
+      role: "requester",
+    });
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+
+    await expectStatus("workerId 指向 Requester 得 404", 404, () =>
+      financeOperator.grantAdditionalBonus(USERS.requester.id, "10.00", "加班"),
+    );
+    await expectStatus("金额为 0 得 400", 400, () =>
+      financeOperator.grantAdditionalBonus("worker-1", "0", "加班"),
+    );
+    await expectStatus("原因只有空白得 400", 400, () =>
+      financeOperator.grantAdditionalBonus("worker-1", "10.00", "  "),
+    );
+    // 404 / 400 都不写 Bonus 记录
+    expect(await repo.listAdditionalBonuses()).toEqual([]);
+  });
+});

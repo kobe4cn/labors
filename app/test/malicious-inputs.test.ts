@@ -6,6 +6,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { normalizePhone } from "../auth/otp";
+import {
+  AdditionalBonusInputError,
+  isAdditionalBonusInputError,
+  MAX_ADDITIONAL_BONUS_CENTS,
+  parseAdditionalBonusAmount,
+  validateAdditionalBonusReason,
+} from "../core/additional-bonus";
 import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
 import { InMemoryRepository } from "../core/fakes";
 import {
@@ -461,5 +468,154 @@ describe("isInQuietHours × 恶意输入用例集", () => {
     // 删掉白名单校验这些用例会变红。
     expect(isInQuietHours(now, value, "23:00")).toBe(false);
     expect(isInQuietHours(now, "07:00", value)).toBe(false);
+  });
+});
+
+describe("parseAdditionalBonusAmount × 恶意输入用例集", () => {
+  // Additional Bonus 发放金额（#1018）：Operator 填写的「元」十进制
+  // 字符串，0 < 金额 ≤ 上限（NZ$1,000）。解析复用 parseGuaranteeAmount
+  //（warranty-claim.ts），错误换发 AdditionalBonusInputError——金额
+  // 对所有恶意类别一律校验失败，不回落安全值（发钱没有安全默认值）。
+  it.each(controlChars)("$label：抛 AdditionalBonusInputError", ({ value }) => {
+    expect(() => parseAdditionalBonusAmount(value)).toThrow(
+      AdditionalBonusInputError,
+    );
+  });
+
+  it.each(slashBackslash)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "$label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(emptyAndLong)("$label：抛 AdditionalBonusInputError", ({ value }) => {
+    expect(() => parseAdditionalBonusAmount(value)).toThrow(
+      AdditionalBonusInputError,
+    );
+  });
+
+  it.each(nonStrings)(
+    "$label：抛 AdditionalBonusInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => parseAdditionalBonusAmount(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it("边界：0 与负数拒绝，上限恰好放行，超出拒绝；错误带 code amount", () => {
+    let caught: unknown;
+    try {
+      parseAdditionalBonusAmount("0");
+    } catch (error) {
+      caught = error;
+    }
+    expect(isAdditionalBonusInputError(caught)).toBe(true);
+    expect((caught as AdditionalBonusInputError).code).toBe("amount");
+    expect(() => parseAdditionalBonusAmount("-1")).toThrow(
+      AdditionalBonusInputError,
+    );
+    expect(parseAdditionalBonusAmount("1000.00")).toBe(
+      MAX_ADDITIONAL_BONUS_CENTS,
+    );
+    expect(() => parseAdditionalBonusAmount("1000.01")).toThrow(
+      AdditionalBonusInputError,
+    );
+    // trim 后解析：两端空白容忍，值按入库口径去空白
+    expect(parseAdditionalBonusAmount(" 25.50 ")).toBe(2550);
+  });
+});
+
+describe("validateAdditionalBonusReason × 恶意输入用例集", () => {
+  // 发放原因（#1018）：自由文本，规则与表单层 parseFreeText 同向（core
+  // 不能比表单严）：trim 后非空、≤ 500、不含 TAB/LF/CR 以外的控制字符。
+  // TAB/LF/CR 是表单层保留的缩进与换行，只含它们的可见文本合法、原样
+  // 保留（trim 后入库）；用例按同一口径拆成「拒」与「放行」两组。
+  const REASON_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+  const legalFreeText = (value: string) =>
+    value.trim() !== "" && !REASON_CONTROL.test(value.trim());
+
+  it.each(controlChars.filter(({ value }) => !legalFreeText(value)))(
+    "控制字符 $label：抛 AdditionalBonusInputError",
+    ({ value }) => {
+      expect(() => validateAdditionalBonusReason(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it.each(controlChars.filter(({ value }) => legalFreeText(value)))(
+    "控制字符 $label：TAB/LF/CR 保留，trim 后原样放行",
+    ({ value }) => {
+      expect(validateAdditionalBonusReason(value)).toBe(value.trim());
+    },
+  );
+
+  // 反斜杠 / 斜杠 / 协议 / @ / 全角近形字符都是可见文本：原因是自由
+  // 文本，不是地址或标识符，一律放行且不被改写。
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "$label：放行且原样保留（trim 后）",
+    ({ value }) => {
+      expect(validateAdditionalBonusReason(value)).toBe(value.trim());
+    },
+  );
+
+  it.each(emptyAndLong)("$label：抛 AdditionalBonusInputError", ({ value }) => {
+    expect(() => validateAdditionalBonusReason(value)).toThrow(
+      AdditionalBonusInputError,
+    );
+  });
+
+  it.each(nonStrings)(
+    "$label：抛 AdditionalBonusInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => validateAdditionalBonusReason(value)).toThrow(
+        AdditionalBonusInputError,
+      );
+    },
+  );
+
+  it("501 字抛错、500 字放行；TAB/LF/CR 原样保留在返回值里（两端空白 trim）", () => {
+    expect(() => validateAdditionalBonusReason("あ".repeat(501))).toThrow(
+      AdditionalBonusInputError,
+    );
+    expect(validateAdditionalBonusReason("あ".repeat(500))).toHaveLength(500);
+    const withNewlines = "第一行\n第二行\t缩进\r\n";
+    // 首尾空白（含结尾的 CRLF）按入库口径 trim，中间的 TAB/LF/CR 保留
+    expect(validateAdditionalBonusReason(withNewlines)).toBe(
+      "第一行\n第二行\t缩进",
+    );
+  });
+
+  it("错误带 code reason，供路由映射 400", () => {
+    let caught: unknown;
+    try {
+      validateAdditionalBonusReason("");
+    } catch (error) {
+      caught = error;
+    }
+    expect(isAdditionalBonusInputError(caught)).toBe(true);
+    expect((caught as AdditionalBonusInputError).code).toBe("reason");
   });
 });

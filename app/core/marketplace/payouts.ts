@@ -1,5 +1,12 @@
 // 账本查询与 Operator 触发的 Payout 命令（#466 从 marketplace.ts 拆出）。
 
+import {
+  AdditionalBonusWorkerNotFoundError,
+  type AdditionalBonus,
+  parseAdditionalBonusAmount,
+  validateAdditionalBonusReason,
+} from "../additional-bonus";
+import { isPlausibleUserId } from "../ids";
 import type { LedgerEntry } from "../ledger";
 import { planPayout } from "../payout-summary";
 import type { Payout, PayoutLine } from "../ports";
@@ -20,10 +27,12 @@ export class NothingToPayError extends Error {
 /**
  * 判断是否 NothingToPayError：优先 instanceof；路由测试的
  * vi.resetModules() 会让 mock 里的 marketplace 与路由模块各持一份
- * marketplace.ts 实例（class 不是同一个），instanceof 失效时按 name 兜底
- *（name 全仓唯一，写法同 isEvidenceRejectedError）。
+ * marketplace.ts 实例（class 不是同一个），instanceof 失效时按 name
+ * 兜底（name 全仓唯一，写法同 isEvidenceRejectedError）。
  */
-export function isNothingToPayError(error: unknown): error is NothingToPayError {
+export function isNothingToPayError(
+  error: unknown,
+): error is NothingToPayError {
   if (error instanceof NothingToPayError) {
     return true;
   }
@@ -41,6 +50,22 @@ export interface PayoutCommands {
   runPayout(operatorId: string): Promise<Payout>;
   /** 已发生的 Payout 记录（时间、Operator、每位 Worker 的金额）。 */
   listPayouts(): Promise<Payout[]>;
+  /**
+   * 发放 Additional Bonus（#161 / #1018）：平台自有资金（BONUS 账户）
+   * 记一条 `BONUS → PAYABLE:<workerId>`（不带 jobId，ADR 0004 边界 2），
+   * 现有 planPayout / executePayout 不改就会在下一次 Payout 一起打出，
+   * 照现有规则被 Recovery 扣（#161 决定 3A）。目标必须是 Worker 账号
+   *（否则 AdditionalBonusWorkerNotFoundError）；金额 0 < x ≤ 单笔上限、
+   * 原因非空且不含控制字符（否则 AdditionalBonusInputError）；校验
+   * 不过不写记录不记账。调用方是不是财务 Operator 由命令层把关
+   *（ADR 0006），core 不重复判断角色。
+   */
+  grantAdditionalBonus(
+    operatorId: string,
+    workerId: unknown,
+    amount: unknown,
+    reason: unknown,
+  ): Promise<AdditionalBonus>;
 }
 
 /**
@@ -110,6 +135,44 @@ export function createPayoutCommands(ctx: MarketplaceContext): PayoutCommands {
 
     listPayouts() {
       return repo.listPayouts();
+    },
+
+    async grantAdditionalBonus(operatorId, workerId, amount, reason) {
+      if (operatorId === "") {
+        throw new Error("operator id must not be empty");
+      }
+      // 目标必须是 Worker 账号：形状先挡（isPlausibleUserId，含 NUL /
+      // 斜杠 / 非 ASCII 近形 / 超长的串绝不能进仓库），再查库核对角色。
+      // fake 的 recordAdditionalBonus 不查外键，PG 才会拒——core 先挡住，
+      // 两个适配器只经这条校验过的路走，行为不再依赖各自的底层约束
+      //（#1017 PR review 留下的事项）。先校验完全部输入再写库：任何
+      // 一项不合格都不留部分副作用。
+      if (!isPlausibleUserId(workerId)) {
+        throw new AdditionalBonusWorkerNotFoundError(
+          workerId,
+          "invalid id shape",
+        );
+      }
+      const target = await repo.getUser(workerId);
+      if (target === undefined) {
+        throw new AdditionalBonusWorkerNotFoundError(workerId, "not found");
+      }
+      if (target.role !== "worker") {
+        throw new AdditionalBonusWorkerNotFoundError(
+          workerId,
+          `has role ${target.role}`,
+        );
+      }
+      const cents = parseAdditionalBonusAmount(amount);
+      const text = validateAdditionalBonusReason(reason);
+      const { bonus } = await repo.recordAdditionalBonus({
+        workerId,
+        amount: cents,
+        reason: text,
+        operatorId,
+        at: ctx.clock.now(),
+      });
+      return bonus;
     },
   };
 }

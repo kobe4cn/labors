@@ -145,6 +145,10 @@ test.describe.serial("主链路", () => {
   let noWarrantyJobId = "";
   /** 别的 Requester（OTHER_REQUESTER_PHONE）发的 Job id（#637 ?from= 反例用）。 */
   let otherRequesterJobId = "";
+  // 打回 UI 用例留下的 rejected 单（#1173 的打回原因卡片复用它，不再另
+  // 造单：rejected 的 SECURED 金额仍计入收入页 Locked in，多造一张单会
+  // 改坏 #686 收入页用例的金额断言）。
+  let rejectUiAssignmentId = "";
 
   test.beforeAll(async ({ browser }) => {
     // 手建 context 要自己给 baseURL（config 的 use 只作用于默认 context）。
@@ -3904,6 +3908,37 @@ test.describe.serial("主链路", () => {
     // 徽章），再确认 Job 状态是 Rejected。
     await expect(rejectButton).toHaveCount(0);
     await expectJobStatus(page, job.id, "Rejected");
+    // 留给 #1173 的打回原因卡片用例复用（见 rejectUiAssignmentId 注释）。
+    rejectUiAssignmentId = assignment.id;
+  });
+
+  // 打回原因卡片（#1173）：被打回的单，Worker 在 Assignment 详情页看到
+  // 最近一次打回的原因与照片。复用上一条打回 UI 用例（#768）留下的
+  // rejected 单（不另造单：rejected 的 SECURED 金额仍计入收入页 Locked
+  // in，多一张单会改坏 #686 收入页用例的金额断言）。e2e 没配翻译服务
+  //（#28 的回落），原因只显示原文；译文展示由路由测试的 mock translator
+  // 覆盖。照片上传走 UI 表单，具体显示验证照旧用 naturalWidth 断言。
+  test("打回原因卡片：Worker 详情页显示最近一次打回的原因与照片（#1173）", async () => {
+    const page = workerPage!;
+    await page.goto(`/worker/assignments/${rejectUiAssignmentId}`);
+
+    // 卡片标题 + 原因原文（按元素断言：h3 是卡片标题，译文回落原文；
+    // 原因是 #768 用例在打回表单里填的 "The tap still leaks."）。
+    const cardTitle = page.getByRole("heading", { name: "Rejection reason" });
+    await expect(cardTitle).toBeVisible();
+    await expect(
+      page.getByText("The tap still leaks.", { exact: true }),
+    ).toBeVisible();
+
+    // 打回照片真实渲染（alt 唯一：只有打回照片用「Rejection photo」）：
+    // 先断言存在且唯一，再等它解码完成（naturalWidth > 0）。
+    const rejectionPhoto = page.locator("img[alt='Rejection photo']");
+    await expect(rejectionPhoto).toHaveCount(1);
+    await expect
+      .poll(() =>
+        rejectionPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
   });
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
@@ -4051,6 +4086,46 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toHaveCount(0);
+  });
+
+  // #1169（票面 Browser check）：Operator 主体与评分字典的 zh-CN 术语
+  // 统一。operator-1（finance，#376 用例末已登录，发码 60 秒限频不再
+  // 登录）切 zh-CN：payouts 统计卡「待打款工人」、历史表头「工人数」，
+  // 页面上不再有单独的「Worker」字典文案；tiers 页描述是含「工人 Tier」
+  // 的新句子（不再有「档位」）；侧栏 aria-label 是「运营主导航」。放在
+  // #376 之后：历史里有行、表头可见，待打款已清零。看完切回 en，不把
+  // 语言偏好漏给后面的 #814 用例。
+  test("Operator 页 zh-CN：字典不再混英文术语，「档位」改回 Tier（#1169）", async () => {
+    const page = operatorPage!;
+    await switchLang(page, "zh-CN", "/operator/payouts");
+
+    const cards = page.locator("div.grid > div");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.nth(1)).toContainText("待打款工人");
+
+    const historySection = page.locator("section", {
+      has: page.getByRole("heading", { name: "打款历史" }),
+    });
+    await expect(
+      historySection.getByRole("columnheader", { name: "工人数" }),
+    ).toBeVisible();
+    // 旧文案「待打款 Worker」「Worker 数」不再出现（种子账号显示名
+    // Worker 1 是用户内容，不整页搜 Worker）。
+    await expect(page.getByText("待打款 Worker")).toHaveCount(0);
+    await expect(page.getByText("Worker 数")).toHaveCount(0);
+
+    await page.goto("/operator/tiers");
+    // 正面断言整句新描述：档位改回 Tier 后旧句子不会再现。
+    await expect(
+      page.getByText("设置四个工人 Tier 各自的晋升条件与并发接单上限。"),
+    ).toBeVisible();
+    await expect(page.getByText("档位")).toHaveCount(0);
+
+    await expect(
+      page.getByRole("navigation", { name: "运营主导航" }),
+    ).toBeVisible();
+
+    await switchLang(page, "en", "/operator/tiers");
   });
 
   // #814（票面 Browser check）：payouts 页 390 窄屏。operator-1（finance）
