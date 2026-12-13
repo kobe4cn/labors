@@ -3114,7 +3114,7 @@ export function repositoryContract(
       expect(await repo.listTierRules()).toEqual(before);
     });
 
-    it("workerTierStats 只数 accepted 的 Assignment；评分聚合与 ratingSummaryFor 同源", async () => {
+    it("workerTierStats 只数 accepted 的 Assignment", async () => {
       const first = await acceptedAssignment(repo, 1);
       const second = await acceptedAssignment(repo, 2);
       // 仍 grabbed 的不算完成单数
@@ -3148,6 +3148,62 @@ export function repositoryContract(
         completedJobs: 0,
         averageRating: null,
         ratingCount: 0,
+      });
+    });
+
+    // #977：Tier 统计只算 Requester 给 Worker 的分。同一用户（这里
+    // worker-1）作为 Requester 发单、被 Worker 评到的 raterSide =
+    // "worker" 评分不进 workerTierStats；ratingSummaryFor 行为不变、
+    // 照计这一条（两个聚合口径不同）。
+    it("workerTierStats 不计 raterSide = worker 的评分；ratingSummaryFor 仍照计", async () => {
+      const first = await acceptedAssignment(repo, 1);
+      const second = await acceptedAssignment(repo, 2);
+      for (const [assignment, score] of [
+        [first, 4],
+        [second, 5],
+      ] as const) {
+        await repo.saveRating({
+          assignmentId: assignment.id,
+          raterSide: "requester",
+          raterId: "requester-1",
+          rateeId: "worker-1",
+          score,
+          createdAt: PUBLISHED_AT,
+        });
+      }
+      // worker-1 作为 Requester 发单、worker-2 完成到 accepted（辅助
+      // 函数 acceptedAssignment 写死了 worker-1 抢单，这里手写推进）
+      const job = await repo.saveJob({ ...newJob(4), requesterId: "worker-1" });
+      const claimed = await claimOrFail(repo, job.id, "worker-2");
+      const accepted: Assignment = {
+        ...claimed,
+        status: "accepted",
+        acceptedAt: new Date("2026-01-05T12:00:00.000Z"),
+      };
+      expect(
+        await repo.transitionAssignment(
+          accepted,
+          preWithoutVariations("grabbed", 0),
+        ),
+      ).toEqual(accepted);
+      await repo.saveRating({
+        assignmentId: accepted.id,
+        raterSide: "worker",
+        raterId: "worker-2",
+        rateeId: "worker-1",
+        score: 1,
+        createdAt: PUBLISHED_AT,
+      });
+      // 与加这条评分之前相同（上一用例的 4.5 / 2），completedJobs 也不变
+      expect(await repo.workerTierStats("worker-1")).toEqual({
+        completedJobs: 2,
+        averageRating: 4.5,
+        ratingCount: 2,
+      });
+      // ratingSummaryFor 行为不变：不分 side，多计这一条（4、5、1 平均）
+      expect(await repo.ratingSummaryFor("worker-1")).toEqual({
+        average: (4 + 5 + 1) / 3,
+        count: 3,
       });
     });
 
