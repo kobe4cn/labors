@@ -37,7 +37,7 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import type { GeoFix } from "../core/ports";
+import type { GeoFix, VariationStatus } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import {
   getServerDisputes,
@@ -77,6 +77,7 @@ import { Field } from "../ui/field";
 import { MoneyInput } from "../ui/money-input";
 import { Money } from "../ui/money";
 import { PageHeader } from "../ui/page-header";
+import { VariationNoteText } from "../ui/variation-note-text";
 import { PhotoWatermark } from "../ui/photo-watermark";
 import { PriceBreakdown } from "../ui/price-breakdown";
 import { StatusBadge } from "../ui/status-badge";
@@ -242,19 +243,32 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 状态（多实例部署）。只下发展示需要的字段；超时判定与 action 同源
   // 用 new Date()（生产时钟，见 marketplace.server.ts）。
   const latestVariation = assignment?.variations.at(-1) ?? null;
-  const variation =
+  const variation: {
+    amount: number;
+    noteText: string;
+    noteLang: string;
+    noteEn?: string;
+    translatedNote?: string;
+    status: VariationStatus;
+  } | null =
     latestVariation === null
       ? null
       : {
           amount: latestVariation.amount,
           noteText: latestVariation.note.text,
+          // 原文不是英文时带英文版本（#809 拆 3/3）：有约束力的版本，
+          // 待批准卡片的主文字显示它并标注「以英文版本为准」。
+          noteLang: latestVariation.note.lang,
+          ...(latestVariation.noteEn === undefined
+            ? {}
+            : { noteEn: latestVariation.noteEn }),
           // 满 2 小时的 pending 按规则视为拒绝；调度推进前库里仍是
           // pending，这里按「已拒绝」展示，免得页面什么都不显示（#602 验收）。
           status:
             latestVariation.status === "pending" &&
             assignment !== undefined &&
             isVariationExpired(assignment, new Date())
-              ? ("rejected" as const)
+              ? "rejected"
               : latestVariation.status,
         };
   // 页面上这条 Variation 的序号（#602 验收）：批准 / 拒绝表单带回，
@@ -266,6 +280,20 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment.status === "checkedIn" &&
     hasPendingVariation(assignment) &&
     !isVariationExpired(assignment, new Date());
+  // 待批准 Variation 说明的原文译文（#809 拆 3/3）：只在待批准卡片会
+  // 显示说明时才翻译。有英文版本且阅读者语言是 en 时不翻——提出时缓存
+  // 的译文基本等于 noteEn，展开后英文会出现两遍；没有 noteEn 时照旧
+  // （同语言自然返回 undefined）。串行 await（#806 的决定）。
+  if (
+    variationActionable &&
+    variation !== null &&
+    !(variation.noteEn !== undefined && lang === "en")
+  ) {
+    variation.translatedNote = await translateContent(
+      { text: variation.noteText, lang: variation.noteLang },
+      lang,
+    );
+  }
   // 没有 Category 快照的旧单算不出追加 Service Fee（批准也必然失败）：
   // null，页面只渲染「拒绝」。
   const pendingVariationFeeCents =
@@ -1013,11 +1041,16 @@ export default function RequesterJobDetailPage() {
               </span>
               <Money cents={variation.amount} lang={lang} />
             </div>
-            {/* 说明按原文显示（用户内容保存原文与原文语言，#5）。 */}
+            {/* 说明（#809 拆 3/3）：有英文版本时以英文为准，见 VariationNoteText。 */}
             <p className="mt-2 text-sm text-muted-foreground">
               {t(lang, "requester.jobDetail.variation.noteLabel")}
             </p>
-            <p className="whitespace-pre-line text-sm">{variation.noteText}</p>
+            <VariationNoteText
+              lang={lang}
+              original={variation.noteText}
+              noteEn={variation.noteEn}
+              translated={variation.translatedNote}
+            />
             {pendingVariationFeeCents !== null && (
               <div className="mt-2 flex items-baseline justify-between gap-4 py-1.5">
                 <span className="text-muted-foreground">

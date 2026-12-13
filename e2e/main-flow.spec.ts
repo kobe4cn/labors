@@ -34,6 +34,7 @@ import {
   rejectOnce,
   rejectVariation,
   proposeVariation,
+  proposeVariationWithNoteEn,
   runE2ePayout,
   seedE2eOrganization,
   submitE2eCredential,
@@ -927,6 +928,55 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("E2E Organization Ltd")).toBeVisible();
     await expect(page.getByText("No ratings yet")).toBeVisible();
     expect(await page.content()).not.toContain(REQUESTER_PHONE);
+  });
+
+  // #985（#767 拆 1/3，票面 Browser check）：requester-1 是 Organization 的
+  // admin Member，「我的工单」列表里也出现 Organization 名下的 Job，同一行
+  // 标出 Organization 名；个人单那一行不标。夹具另造一个 Organization
+  //（requester-1 当 admin Member）并以 orgId 发布，名字与 #748 那个不同，
+  // 断言互不串行。这张单没人抢，一直留在两边的列表里，后续断言都按
+  // 标题定位，不受影响。
+  test("requester-1 我的工单：Organization 的 Job 在列表里并标名称，个人单不标（#985）", async () => {
+    const organization = await seedE2eOrganization("E2E Requester Org Ltd");
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E requester org job",
+    );
+
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+
+    // PC 表格：Organization 的 Job 一行里标题链接与名称同在。
+    const orgRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E requester org job" });
+    await expect(orgRow).toBeVisible();
+    await expect(orgRow).toContainText("E2E Requester Org Ltd");
+    await expect(
+      orgRow.locator(`a[href="/requester/jobs/${orgJob.id}"]`),
+    ).toBeVisible();
+
+    // 个人单那一行不标名称（表头不算：按行过滤后断言）。
+    const personalRow = page
+      .getByRole("table")
+      .getByRole("row")
+      .filter({ hasText: "E2E main flow job" });
+    await expect(personalRow).toHaveCount(1);
+    await expect(personalRow).not.toContainText("E2E Requester Org Ltd");
+
+    // 手机卡片：卡片列表在桌面视口被 md:hidden 收起来，文本断言不要求
+    // 可见（写法同上面外壳导航的 mobileNav 计数）。
+    const cards = page.locator('ul[class*="md:hidden"]');
+    const orgCard = cards.locator("li", {
+      hasText: "E2E requester org job",
+    });
+    await expect(orgCard).toContainText("E2E Requester Org Ltd");
+    const personalCard = cards.locator("li", {
+      hasText: "E2E main flow job",
+    });
+    await expect(personalCard).toHaveCount(1);
+    await expect(personalCard).not.toContainText("E2E Requester Org Ltd");
   });
 
   test("worker-1 抢单：详情点 Grab this job，跳到 Assignment 详情", async () => {
@@ -2406,6 +2456,45 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$50.00")).toBeVisible();
     await expect(shown("NZ$2.50")).toBeVisible();
     await expect(shown("NZ$6.30")).toBeVisible();
+
+    // 7. 原文是 zh-CN、带英文版本的 Variation（#809 拆 3/3）：e2e 没配
+    //    翻译服务，UI 上用中文提出会被 #932 拒（拿不到英文版本），由
+    //    测试进程直调真实 proposeVariation 显式带 noteEn。两页都以英文
+    //    为准：主文字是英文版本、带「The English version is binding.」
+    //    标注，中文原文收进「Original」展开区（en 阅读者不翻原文，没有
+    //    「Machine translated」，英文不重复出现）。
+    await proposeVariationWithNoteEn("worker-1", variationAssignment.id, {
+      amount: 30,
+      note: "需要把沙发搬上三楼。",
+      noteEn: "Carry the sofa up to the third floor.",
+    });
+    await page.goto(`/worker/assignments/${variationAssignment.id}`);
+    await expect(
+      page.getByRole("heading", { name: "Variation awaiting approval" }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Carry the sofa up to the third floor."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("The English version is binding.", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Machine translated")).toHaveCount(0);
+    await page.getByText("Original", { exact: true }).click();
+    await expect(page.getByText("需要把沙发搬上三楼。")).toBeVisible();
+
+    await requester.goto(`/requester/jobs/${variationJob.id}`);
+    await expect(
+      requester.getByRole("heading", { name: "Variation from the worker" }),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("Carry the sofa up to the third floor."),
+    ).toBeVisible();
+    await expect(
+      requester.getByText("The English version is binding.", { exact: true }),
+    ).toBeVisible();
+    await expect(requester.getByText("Machine translated")).toHaveCount(0);
+    await requester.getByText("Original", { exact: true }).click();
+    await expect(requester.getByText("需要把沙发搬上三楼。")).toBeVisible();
   });
 
   // Variation 被拒绝 → 免责退出（#403 拆 2/2，票面 Browser check）：独立
