@@ -23,6 +23,7 @@ import { login } from "./support/login";
 import {
   abandon,
   approveVariationE2e,
+  changeE2eJobPrice,
   checkIn,
   grab,
   grabAndCheckIn,
@@ -1634,6 +1635,30 @@ test.describe.serial("主链路", () => {
     await expect(taken).toBeVisible();
     await expect(taken).toBeDisabled();
     await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
+  });
+
+  test("worker-2 抢单时价格已变：出现 priceChanged 提示并显示新价，留在详情页、按钮仍可点（#855）", async () => {
+    // 先打开详情（页面上是旧价 $120.00 和带旧价的 hidden input），再由
+    // 夹具代 requester-1 改价到 $150.00，worker-2 才点按钮：action 以
+    // 409 + priceChanged 拦下，409 时 shouldRevalidate 重跑 loader，价格
+    // 原位换成新价。
+    const page = worker2Page!;
+    const priceJob = await publishE2eJob("requester-1", "E2E price change job");
+    await page.goto(`/worker/jobs/${priceJob.id}`);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeVisible();
+    await expect(page.getByText("$120.00").first()).toBeVisible();
+
+    await changeE2eJobPrice("requester-1", priceJob.id, 15000);
+    await grabButton.click();
+
+    await expect(page.getByRole("alert")).toContainText(
+      "The price has changed. Please review the new price before grabbing.",
+    );
+    await expect(page.getByText("$150.00").first()).toBeVisible();
+    await expect(page.getByText("$120.00")).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`/worker/jobs/${priceJob.id}$`));
+    await expect(grabButton).toBeEnabled();
   });
 
   test("worker-2 抢时间窗重叠的单：按钮上方出现拦截原因，按钮仍可点（#483）", async () => {

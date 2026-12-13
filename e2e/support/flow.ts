@@ -15,6 +15,7 @@ import type {
   WorkerCredential,
 } from "../../app/core/ports";
 
+import { assertCents } from "../../app/core/money";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
 import { disputes, marketplace, repo } from "./db";
 
@@ -183,6 +184,21 @@ export function seedE2eOrganization(
       createdAt: new Date(),
     },
     "requester-1",
+  );
+}
+
+/** Requester 在 Grab 前改价（#855 的 priceChanged 用例）：走真实
+ *  changeJobPrice（加价经 fake 网关补付、账本补记），不直接写 jobs 表。
+ *  newPriceCents 是整数分。 */
+export function changeE2eJobPrice(
+  requesterId: string,
+  jobId: string,
+  newPriceCents: number,
+): Promise<Job> {
+  return marketplace().changeJobPrice(
+    requesterId,
+    jobId,
+    assertCents(newPriceCents),
   );
 }
 
