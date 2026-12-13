@@ -404,6 +404,22 @@ export interface Commands {
   /** 管理员移除 Member（不能移除最后一个管理员）。 */
   removeOrganizationMember(orgId: string, userId: string): Promise<void>;
   /**
+   * 管理员授权 Member 使用 Organization 的共享付款方式并设单张上限
+   *（#865，ADR 0010）：limitCents 是表单值（不可信字符串），非法
+   * 400；目标是管理员 400（管理员不受上限约束）；目标不是 Member
+   * 404；非管理员 403，一律不写。
+   */
+  setOrganizationMemberPaymentLimit(
+    orgId: string,
+    userId: string,
+    limitCents: unknown,
+  ): Promise<void>;
+  /** 管理员撤销 Member 的付款方式授权（清空上限，键消失）。 */
+  revokeOrganizationMemberPaymentLimit(
+    orgId: string,
+    userId: string,
+  ): Promise<void>;
+  /**
    * Member（含管理员）列出 Organization 名下的全部 Job——所有 Member
    * 发布的，不含个人名义发布的（#186，ADR 0007：列表对全体 Member 可
    * 见，成员关系每次实时查）。
@@ -1216,6 +1232,33 @@ export function commandsFor(
       const orgs = denyIfNoOrganizations();
       try {
         await orgs.removeMember(user, orgId, userId);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    // #865（ADR 0010）：顺序同 removeOrganizationMember——先角色、再
+    // id 形状、再门面（core 校验上限值与目标角色），非法 id 按不存在
+    // 处理（403），含 NUL 的串绝不进 PostgreSQL。
+    async setOrganizationMemberPaymentLimit(orgId, userId, limitCents) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId) || !isPlausibleUserId(userId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        await orgs.setMemberPaymentLimit(user, orgId, userId, limitCents);
+      } catch (error) {
+        throw organizationErrorResponse(error);
+      }
+    },
+    async revokeOrganizationMemberPaymentLimit(orgId, userId) {
+      denyIfNot("requester");
+      if (!isValidOrgId(orgId) || !isPlausibleUserId(userId)) {
+        throw data(null, { status: 403 });
+      }
+      const orgs = denyIfNoOrganizations();
+      try {
+        await orgs.revokeMemberPaymentLimit(user, orgId, userId);
       } catch (error) {
         throw organizationErrorResponse(error);
       }

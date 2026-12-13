@@ -3571,6 +3571,102 @@ export function repositoryContract(
       expect("paymentLimitCents" in readded).toBe(false);
     });
 
+    it("paymentLimitCents 的 list 键级形状：清空后 list 里也没有键；同 org 一人有上限一人没有的混合形状；同用户在两个 org 只改一个互不影响（#865）", async () => {
+      // #248 起 organization_members 有外键：userId 先建好真实用户。
+      const admin = await repo.createUser({
+        phone: "+64211234582",
+        role: "requester",
+      });
+      const u1 = await repo.createUser({
+        phone: "+64211234583",
+        role: "requester",
+      });
+      const u2 = await repo.createUser({
+        phone: "+64211234584",
+        role: "requester",
+      });
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const otherOrg = await repo.createOrganization({
+        name: "Alpha Fencing Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u1.id,
+        role: "member",
+      });
+      await repo.addOrganizationMember({
+        orgId: org.id,
+        userId: u2.id,
+        role: "member",
+      });
+      // 同一用户 u1 也是另一个 org 的成员：上限是每个 (org, member)
+      // 一格，不是 Member 的属性。
+      await repo.addOrganizationMember({
+        orgId: otherOrg.id,
+        userId: admin.id,
+        role: "admin",
+      });
+      await repo.addOrganizationMember({
+        orgId: otherOrg.id,
+        userId: u1.id,
+        role: "member",
+      });
+
+      // 只给 u1 设上限：list 返回混合形状——有键的行带值，没键的行
+      // 键不存在（toEqual 会忽略值为 undefined 的属性，键级形状只能
+      // 用 in 断言，#989 验收留下的缺口）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, 300_000),
+      ).toBe(true);
+      const listed = await repo.listOrganizationMembers(org.id);
+      expect(listed).toHaveLength(3);
+      const u1Row = listed.find((m) => m.userId === u1.id);
+      expect("paymentLimitCents" in u1Row!).toBe(true);
+      expect(u1Row!.paymentLimitCents).toBe(300_000);
+      for (const row of listed.filter((m) => m.userId !== u1.id)) {
+        expect("paymentLimitCents" in row).toBe(false);
+      }
+
+      // 只改 org：u1 在 otherOrg 的成员记录不受影响（键不存在）。
+      const inOtherOrg = await repo.getOrganizationMember(otherOrg.id, u1.id);
+      expect(inOtherOrg).toBeDefined();
+      expect("paymentLimitCents" in inOtherOrg!).toBe(false);
+
+      // 再给 u1 在 otherOrg 设一个不同的值，用来检验下面「只清 org」不会
+      // 波及 otherOrg（#999 验收补：跨 org 隔离此前只测了写、没测清空）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(
+          otherOrg.id,
+          u1.id,
+          700_000,
+        ),
+      ).toBe(true);
+
+      // 清空后：list 里同样没有这个键（不止 get 没有）。
+      expect(
+        await repo.setOrganizationMemberPaymentLimit(org.id, u1.id, null),
+      ).toBe(true);
+      for (const row of await repo.listOrganizationMembers(org.id)) {
+        expect("paymentLimitCents" in row).toBe(false);
+      }
+      // 只清了 org：u1 在 otherOrg 的上限原样保留。
+      expect(
+        (await repo.getOrganizationMember(otherOrg.id, u1.id))
+          ?.paymentLimitCents,
+      ).toBe(700_000);
+    });
+
     it("saveOtpChallenge 新增后 getOtpChallenge 原样读回；同手机号再存是覆盖", async () => {
       const first: OtpChallenge = {
         phone: "+64211234567",
