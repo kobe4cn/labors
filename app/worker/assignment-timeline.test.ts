@@ -49,8 +49,8 @@ function assignmentIn(status: AssignmentStatus): Assignment {
     case "accepted":
       return { ...checkedIn, status, evidence, acceptedAt: T_ACCEPT };
     case "withdrawn":
-      // 免责退出只发生在 Check-in 之后（Variation 被拒，#398 只加状态；
-      // 退出时最后一条 Variation 已是 rejected，时间线不读它）。
+      // 签到后放弃 / 免责退出（Variation 被拒，#398 只加状态；退出时
+      // 最后一条 Variation 已是 rejected，时间线不读它）。
       return { ...checkedIn, status };
   }
 }
@@ -105,6 +105,26 @@ describe("assignmentTimeline：7 种状态的节点 state 与时间", () => {
       "upcoming",
     ]);
     expect(times(items)).toEqual([true, true, false, false, false]);
+  });
+
+  it("签到前放弃（withdrawn，没有 checkedInAt）：只有已抢单 done，没有 current", () => {
+    // #631 Abandonment：Worker 抢单后、签到前放弃，同样进入 withdrawn
+    //（abandonedAt 有值），但签到从没发生过，不能显示「已签到」。
+    const a = assignmentIn("withdrawn");
+    delete a.checkedInAt;
+    a.abandonedAt = T_CHECK_IN;
+
+    const items = assignmentTimeline(a, "en");
+
+    expect(states(items)).toEqual([
+      "done",
+      "upcoming",
+      "upcoming",
+      "upcoming",
+      "upcoming",
+    ]);
+    expect(times(items)).toEqual([true, false, false, false, false]);
+    expect(items.some((item) => item.state === "current")).toBe(false);
   });
 });
 

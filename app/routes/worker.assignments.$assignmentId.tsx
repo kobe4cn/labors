@@ -582,7 +582,8 @@ export async function action({ request, params }: Route.ActionArgs) {
     // 空体 409（data(null, {status}) 是 DataWithResponseInit 不是
     // Response，读 init.status，写法同 assignments.$assignmentId.chat），
     // 其余原样抛。成功后跳回列表并带 ?abandoned=1：原 Worker 再开本页
-    // 会 404（Job 回 open 后不再享受本单 Worker 例外），不能回本页。
+    // 返回 200，显示 Withdrawn，没有放弃入口（#905，PR #914 验收时
+    // 实测）。
     if (!allowsIntent("abandon", assignment, new Date())) {
       return data({ conflict: true }, { status: 409 });
     }
