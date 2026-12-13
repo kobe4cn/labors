@@ -1113,8 +1113,10 @@ async function main(): Promise<void> {
     `期望非 0 退出码，实际 ${missingSms.exitCode}`,
   );
   check(
-    "该服务的日志里出现「AWS_SMS_SECRET_ACCESS_KEY」（缺的变量名）",
-    missingSms.hasLogged("AWS_SMS_SECRET_ACCESS_KEY"),
+    // 两种错误文案末尾都会列出全部 4 个变量名，只匹配变量名抓不住缺项
+    // 判断错；要匹配「缺：<变量名>。」这一段。
+    "该服务的日志里出现「缺：AWS_SMS_SECRET_ACCESS_KEY。」（只列缺的变量名）",
+    missingSms.hasLogged("缺：AWS_SMS_SECRET_ACCESS_KEY。"),
     missingSms.log(),
   );
   check(

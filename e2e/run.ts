@@ -414,8 +414,9 @@ async function main(): Promise<number> {
       // AWS_SMS_* 给假值（#796）：生产要求 4 个全配，假凭据让启动时的配置
       // 校验通过（#901）、不需要真实 AWS。现在 Web 上唯一会发短信的路径是
       // 页面上发验证码（POST /login；pushNewJob 还没接到发布流程上）。真
-      // 走到发短信也只是被 AWS 拒绝——/login 的发码会 500（登录辅助绕开
-      // 发码直调 createOtpService，见 support/login.ts），不会真发出短信。
+      // 走到发短信也只是被 AWS 拒绝——/login 的发码返回 503 并提示（#900；
+      // 登录辅助绕开发码直调 createOtpService，见 support/login.ts），不会
+      // 真发出短信。
       AWS_SMS_REGION: "ap-southeast-2",
       AWS_SMS_ACCESS_KEY_ID: "e2e-fake",
       AWS_SMS_SECRET_ACCESS_KEY: "e2e-fake-secret",
