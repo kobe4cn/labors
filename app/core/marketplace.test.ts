@@ -2569,6 +2569,73 @@ describe("listOpenJobs / grab", () => {
     }
   });
 
+  // #978：tierForWorker 顺带带回当前档规则，一次 Grab 只读一次 Tier 规则。
+  it("一次 Grab 只读一次 Tier 规则（listTierRules 的 spy 计数为 1）（#978）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 10),
+    });
+    // publish 路径上 open-phase-candidates 也读 listTierRules，spy 装在
+    // publish 之后，只计 Grab 这一段。
+    const reads = vi.spyOn(repo, "listTierRules");
+    try {
+      await marketplace.grab("w1", job.id);
+      expect(reads).toHaveBeenCalledTimes(1);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  // #978：saveTierRules 先跑 validateTierRules，缺一档造不出来，只能
+  // mock 仓库返回；缺 newcomer 时 tierOf 仍判 newcomer，正好走兜底分支。
+  it("规则缺了当前档：退回默认上限并记日志——newcomer 档缺失时前 3 张不重叠单仍能抢，第 4 张被 concurrencyLimit 拒、Job 仍 open，日志是固定文案且不带 Worker 手机号 / id（#978）", async () => {
+    const { marketplace, repo } = await setup();
+    const jobs = [];
+    for (let i = 0; i < 4; i += 1) {
+      jobs.push(
+        await marketplace.publishJob({
+          ...publishInput(`r${i + 1}`),
+          timeWindow: windowAt(8 + i * 2, 10 + i * 2),
+        }),
+      );
+    }
+    const reads = vi.spyOn(repo, "listTierRules").mockResolvedValue(
+      DEFAULT_TIER_RULES.filter((rule) => rule.tier !== "newcomer").map(
+        (rule) => ({ ...rule }),
+      ),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 默认 newcomer 上限 3：兜底后前 3 张（互不重叠）都能抢
+      for (let i = 0; i < 3; i += 1) {
+        expect((await marketplace.grab("w1", jobs[i].id)).status).toBe(
+          "grabbed",
+        );
+      }
+      const rejection = await marketplace.grab("w1", jobs[3].id).then(
+        () => {
+          throw new Error("expected the grab to be rejected");
+        },
+        (caught: unknown) => caught,
+      );
+      expect(isGrabRejectedError(rejection)).toBe(true);
+      if (isGrabRejectedError(rejection)) {
+        expect(rejection.code).toBe("concurrencyLimit");
+      }
+      // 拒绝不留副作用：Job 仍 open
+      expect((await marketplace.getJob(jobs[3].id))?.status).toBe("open");
+      // 4 次 Grab 每次都缺档，各记一条固定文案，只带档名；整组调用参数
+      // 全等比对，额外参数（如 Worker id）也会让断言失败（#978 验收补）
+      const fixed =
+        "tier rule missing for newcomer, falling back to default limit";
+      expect(error.mock.calls).toEqual([[fixed], [fixed], [fixed], [fixed]]);
+    } finally {
+      reads.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   // #581：真实收款起这两种状态在发布链路出现（ADR 0010），核心层
   // listOpenJobs 只回 open、grab 只认 open，直接用 repo 存数据验证。
   it.each(["pendingPayment", "paymentFailed"] as const)(
