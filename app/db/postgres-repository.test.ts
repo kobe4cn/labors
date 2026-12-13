@@ -3531,6 +3531,126 @@ describePg("PostgresRepository abandoned_at 与部分唯一索引（#629）", ()
   });
 });
 
+// #815（AC3② 的 PG 侧）：免责退出的并发在真条件 UPDATE（事务内
+// updateAssignmentWhere，0 行返回 undefined）下也只成功一次、只记一次
+// 账——两个连接（独立连接池，模拟两个实例）同时退出同一个 Assignment，
+// 先提交的事务锁住行，后到的条件更新在新行版本上匹配 0 行，Core 抛
+// 「已不再满足」。写法照「两个进程」describePg（预热连接池，不假定
+// 排第一个的会赢）。
+describePg("withdrawAfterRejectedVariation 并发（两个连接，#815）", () => {
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+
+  let poolA: Pool;
+  let poolB: Pool;
+  let clock: FakeClock;
+
+  beforeAll(async () => {
+    poolA = new Pool({ connectionString: pgTestUrl() });
+    poolB = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(poolA);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(poolA);
+    // 预热两个池的连接：不预热的话 poolB 的第一条查询要先建连接，
+    // 落在另一方的写入之后，竞态会被连接延迟掩盖而不是被条件更新挡住。
+    await Promise.all([poolA.query("SELECT 1"), poolB.query("SELECT 1")]);
+    clock = new FakeClock(NOW);
+  });
+
+  afterAll(async () => {
+    await Promise.all([poolA.end(), poolB.end()]);
+  });
+
+  function marketplace(repo: Repository): Marketplace {
+    return withInstantPayment(createMarketplace({
+      clock,
+      repo,
+      payments: new FakePaymentGateway(),
+      notifier: new FakeNotifier(),
+      photos: new InMemoryPhotoStore(),
+      sms: new FakeSmsSender(),
+      dueRules: [],
+    }));
+  }
+
+  /** 发布 → 窗口内带定位签到（Call-out Fee 才非 0）→ 提出 → 被拒。 */
+  async function rejectedVariationAssignment(repo: Repository) {
+    const market = marketplace(repo);
+    const job = await market.publishJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      // 预置 id：PG 夹具不清空 categories（迁移写入预置）。
+      categoryId: "general-repair",
+      timeWindow: {
+        start: new Date("2026-12-09T08:00:00.000Z"),
+        end: new Date("2026-12-09T12:00:00.000Z"),
+      },
+    });
+    const assignment = await market.grab("w1", job.id);
+    const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
+    clock.set(checkedInAt);
+    await market.checkIn("w1", assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+      location: {
+        lat: -36.848461,
+        lng: 174.763331,
+        accuracyM: 12.6,
+        capturedAt: checkedInAt,
+      },
+    });
+    await market.proposeVariation("w1", assignment.id, {
+      amount: 2_500,
+      note: { text: "Tap replacement", lang: "en" },
+    });
+    await market.rejectVariation("r1", assignment.id);
+    return { job, assignment };
+  }
+
+  it("两个连接同时退出：恰好一个成功，状态 withdrawn、只记一套账（Call-out Fee / Refund 各一笔）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const { job, assignment } = await rejectedVariationAssignment(repoA);
+    const ledgerBefore = (await repoA.listLedgerEntries()).length;
+
+    const marketA = marketplace(repoA);
+    const marketB = marketplace(new PostgresRepository(poolB));
+    const results = await Promise.allSettled([
+      marketA.withdrawAfterRejectedVariation("w1", assignment.id),
+      marketB.withdrawAfterRejectedVariation("w1", assignment.id),
+    ]);
+
+    // 不假定排第一个的会赢：只断言恰好一成功一失败（失败方要么前置
+    // 检查已读不到 checkedIn、要么条件更新 0 行，都抛普通 Error）。
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((await repoA.getAssignment(assignment.id))?.status).toBe(
+      "withdrawn",
+    );
+    // 只多一套：窗口内带定位签到过，Call-out Fee（general-repair 快照
+    // 4_000）与 Refund（10_000 − 4_000）各恰好一笔，不是空的「≤1」断言。
+    const added = (await repoA.listLedgerEntries()).slice(ledgerBefore);
+    expect(added.filter((e) => e.memo === "Call-out Fee")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "PAYABLE:w1",
+        amount: 4_000,
+      }),
+    ]);
+    expect(added.filter((e) => e.memo === "Refund")).toEqual([
+      expect.objectContaining({
+        from: `SECURED:${job.id}`,
+        to: "REQUESTER:r1",
+        amount: 6_000,
+      }),
+    ]);
+    expect(added).toHaveLength(2);
+  });
+});
+
 // #339：users.operator_permission 为空值 / 脏值的 Operator 按 general 对待
 // （读回 fail-closed，见 postgres-repository.ts 的 userFromRow），Category
 // 两个路由（requireOperator 不传 permission）都放行且正常返回数据。用真
