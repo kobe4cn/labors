@@ -2779,8 +2779,8 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
   });
 
   // #812（decided 选 A）：免责退出的并发窗口，同 evidence 的用例——
-  // Core 写库（transitionAssignmentWithEntries）前那条 pending 被调度
-  // 抢先写成 rejected，条件更新冲突抛普通 Error。conflictOrRethrow 按
+  // Core 写库（transitionAssignmentAndJobWithEntries）前那条 pending 被
+  // 调度抢先写成 rejected，条件更新冲突抛普通 Error。conflictOrRethrow 按
   // 快照对比判 409（重读后最后一条是 rejected，allowsIntent("withdraw")
   // 本来也放行，没有 before 判定就会把冲突冒成 500）。
   it("写库前那条 pending 被调度抢先写成 rejected（并发冲突）：409，状态不变、不记账、不冒 500（#812）", async () => {
@@ -2798,15 +2798,16 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
       await workerRouteState.repo!.listLedgerEntries()
     ).length;
     const repo = workerRouteState.repo!;
-    const original = repo.transitionAssignmentWithEntries.bind(repo);
+    const original =
+      repo.transitionAssignmentAndJobWithEntries.bind(repo);
     const rejectWrite = repo.transitionAssignment.bind(repo);
     // 只拦截 Core 的那一次转移 + 记账：先按 autoRejectVariationDue 的
     // 写法把超时的 pending 落成 rejected，再按 Core 的原参数调原方法
     // ——precondition 已不满足，返回 undefined，Core 抛冲突错误
     //（acceptance.ts 的 withdrawAfterRejectedVariation）。
     const spy = vi
-      .spyOn(repo, "transitionAssignmentWithEntries")
-      .mockImplementationOnce(async (next, expected, entries) => {
+      .spyOn(repo, "transitionAssignmentAndJobWithEntries")
+      .mockImplementationOnce(async (next, expected, jobTo, entries) => {
         const stored = await repo.getAssignment(next.id);
         expect(stored).toBeDefined();
         await rejectWrite(
@@ -2817,7 +2818,7 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
           ),
           preconditionOf("checkedIn", stored!),
         );
-        return original(next, expected, entries);
+        return original(next, expected, jobTo, entries);
       });
 
     const result = (await action(
@@ -2929,17 +2930,18 @@ describe("/worker/assignments/:assignmentId action：免责退出（#403 拆 1/2
       const cookie = await commitLogin(new Request("http://x/"), "worker-1");
       const repo = workerRouteState.repo!;
       const entriesBefore = (await repo.listLedgerEntries()).length;
-      const original = repo.transitionAssignmentWithEntries.bind(repo);
+      const original =
+        repo.transitionAssignmentAndJobWithEntries.bind(repo);
       // 只拦截路由这次 Core 的转移 + 记账：先让竞争方（另一个标签页）
       // 走完整退出（嵌套调用是 spy 的第二次、不再被
       // mockImplementationOnce 拦截，走原方法），再按原参数调原方法
-      // ——precondition 已不满足（状态已是 withdrawn），返回 undefined，
-      // Core 抛冲突错误（acceptance.ts）。
+      // ——precondition 已不满足（状态已是 withdrawn、Job 已转
+      // cancelled），返回 undefined，Core 抛冲突错误（acceptance.ts）。
       const spy = vi
-        .spyOn(repo, "transitionAssignmentWithEntries")
-        .mockImplementationOnce(async (next, expected, entries) => {
+        .spyOn(repo, "transitionAssignmentAndJobWithEntries")
+        .mockImplementationOnce(async (next, expected, jobTo, entries) => {
           await marketplace.withdrawAfterRejectedVariation("worker-1", next.id);
-          return original(next, expected, entries);
+          return original(next, expected, jobTo, entries);
         });
 
       const result = (await action(
