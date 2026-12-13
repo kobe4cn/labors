@@ -1111,11 +1111,23 @@ test.describe.serial("主链路", () => {
     // #994：第二页点一条没有目标页的通知（newJobAvailable，Requester
     // 无目的地）：302 回本页且原样保留 ?before= 游标（URL 与点击前完全
     // 相同），仍显示第二页的 6 条，不弹回第一页。
+    // 点击前后 URL 相同，直接比 URL 会在 POST 完成前就通过；所以先把
+    // 第二页的一条（最早插入的 job-older-0）改回未读，点它后等
+    // 「Unread: 0」出现——说明 action 已处理、页面已重新取数——再比 URL。
     const secondPageUrl = page.url();
-    await page.locator("main li").first().click();
+    await pool.query(
+      `update notifications set read_at = null
+       where user_id = 'requester-1' and params->>'jobId' = 'job-older-0'`,
+    );
+    await page.reload();
+    await expect(page.getByText("Unread: 1")).toBeVisible();
+    const unreadOnSecond = page.locator("main li [data-unread]");
+    await expect(unreadOnSecond).toHaveCount(1);
+    await unreadOnSecond.click();
+    await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page).toHaveURL(secondPageUrl);
     await expect(page.locator("main li")).toHaveCount(6);
-    await expect(page.getByText("Unread: 0")).toBeVisible();
+    await expect(page.locator("[data-unread]")).toHaveCount(0);
 
     // 非法游标（NUL）：回落第一页，返回 200（页面正常渲染 20 条）。
     const response = await page.goto("/requester/notifications?before=%00");
