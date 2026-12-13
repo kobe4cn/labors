@@ -315,6 +315,12 @@ export interface DisputeStore {
   /** 全部记录，按插入顺序返回。 */
   listAll(): Promise<DisputeRecord[]>;
   /**
+   * 按 photoRefs 里的一个 ref 查记录（#658：/photos/:ref 的 Dispute
+   * 授权分支）：完整相等才算命中（不是子串匹配），命中返回副本，
+   * 没有（含 ref 是别的 ref 的前缀）返回 undefined。
+   */
+  findByPhotoRef(ref: string): Promise<DisputeRecord | undefined>;
+  /**
    * Worker 发起 Dispute 时补写说明与照片（#657）：没有记录就新建
    *（fields.jobId 只在这时用），有就补写 raisedBy、statement、
    * photoRefs，返回写后的记录。不做条件更新——命令层先经
@@ -403,6 +409,13 @@ export class InMemoryDisputeStore implements DisputeStore {
 
   async listAll(): Promise<DisputeRecord[]> {
     return this.records.map(copyDisputeRecord);
+  }
+
+  async findByPhotoRef(ref: string): Promise<DisputeRecord | undefined> {
+    const found = this.records.find((record) =>
+      record.photoRefs.includes(ref),
+    );
+    return found === undefined ? undefined : copyDisputeRecord(found);
   }
 
   async recordRaise(
@@ -564,6 +577,11 @@ export interface DisputesDeps {
 export interface Disputes {
   /** 读出该 Assignment 的 Dispute 记录；没有时 undefined。 */
   get(assignmentId: string): Promise<DisputeRecord | undefined>;
+  /**
+   * 按说明照片的 ref 查记录（#658：/photos/:ref 的 Dispute 授权分支）；
+   * 没有时 undefined。
+   */
+  findByPhotoRef(ref: string): Promise<DisputeRecord | undefined>;
   /** 没有记录就惰性新建（说明 / 照片的填写命令在后续票）。 */
   ensure(assignmentId: string): Promise<DisputeRecord>;
   /**
@@ -646,6 +664,10 @@ export function createDisputes(deps: DisputesDeps): Disputes {
   return {
     get(assignmentId) {
       return store.get(assignmentId);
+    },
+
+    findByPhotoRef(ref) {
+      return store.findByPhotoRef(ref);
     },
 
     ensure,

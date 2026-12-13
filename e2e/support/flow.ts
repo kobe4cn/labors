@@ -15,6 +15,7 @@ import type {
   WorkerCredential,
 } from "../../app/core/ports";
 
+import { commandsFor } from "../../app/auth/commands";
 import { assertCents } from "../../app/core/money";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
 import { disputes, marketplace, repo } from "./db";
@@ -337,6 +338,46 @@ export function runE2ePayout(operatorId: string): Promise<Payout> {
  */
 export function orderRework(operatorId: string, assignmentId: string) {
   return disputes().orderRework(operatorId, assignmentId);
+}
+
+/**
+ * Worker 带说明与一张照片发起 Dispute（#658 的 Dispute 照片门禁）：发起
+ * Dispute 的页面还没有，走真实的命令层 commandsFor(worker).raiseDispute
+ * ——与服务端同一套校验、同一个 PHOTO_DIR 上传、同一张 disputes 表。
+ * 前提同命令本身：单是 rejected、本人、没进过 Dispute。照片用 JPEG
+ * （带 contentType），/photos/:ref 回的 Content-Type 才有得比。返回
+ * disputes.photo_refs 里这张照片的 ref（只在 Dispute 记录里，任何
+ * Assignment 都不引用）。
+ */
+export async function raiseE2eDisputeWithPhoto(
+  workerId: string,
+  assignmentId: string,
+): Promise<string> {
+  const worker = await repo.getUser(workerId);
+  if (worker === undefined) {
+    throw new Error(`种子里没有 ${workerId}`);
+  }
+  const facade = disputes();
+  await commandsFor(
+    worker,
+    marketplace(),
+    undefined,
+    undefined,
+    facade,
+  ).raiseDispute(assignmentId, {
+    statement: en("The job was finished as described, see the photo."),
+    photos: [
+      {
+        data: Uint8Array.from(PLACEHOLDER_JPEG_PHOTO.buffer),
+        contentType: PLACEHOLDER_JPEG_PHOTO.mimeType,
+      },
+    ],
+  });
+  const ref = (await facade.get(assignmentId))?.photoRefs[0];
+  if (ref === undefined) {
+    throw new Error(`Dispute 记录里没有照片 ref：${assignmentId}`);
+  }
+  return ref;
 }
 
 /**

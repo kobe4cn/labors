@@ -32,6 +32,7 @@ import {
   PLACEHOLDER_PHOTO,
   publishE2eJob,
   publishE2eOverlappingJob,
+  raiseE2eDisputeWithPhoto,
   rejectOnce,
   rejectVariation,
   proposeVariation,
@@ -3753,6 +3754,35 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
   });
 
+  // #658：/photos/:ref 认得 Dispute 记录里的说明照片，按 Assignment 可见性
+  // 放行。第二张 Job 是两次打回自动进的 Dispute（没有记录），这里另开一张：
+  // 打回一次后 worker-1 带照片发起 Dispute（夹具走真实命令层），照片只在
+  // disputes.photo_refs 里，不被任何 Assignment 引用——去掉路由 Dispute
+  // 分支的可见性判断，worker-2 那条就会变红。本单 Requester、finance
+  // Operator、别的 Requester 由 app/routes/photos.test.ts 覆盖。
+  test("Dispute 说明照片：本单 Worker 与 general Operator 200，别的 Worker 404（#658）", async () => {
+    const job = await publishE2eJob("requester-1", "E2E dispute photo job");
+    const assignment = await grabAndCheckIn("worker-1", job.id);
+    await submitEvidence("worker-1", assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    const ref = await raiseE2eDisputeWithPhoto("worker-1", assignment.id);
+
+    const own = await workerPage!.request.get(`/photos/${ref}`);
+    expect(own.status()).toBe(200);
+    expect(own.headers()["content-type"]).toBe(PLACEHOLDER_JPEG_PHOTO.mimeType);
+
+    const operator = await operatorPage!.request.get(`/photos/${ref}`);
+    expect(operator.status()).toBe(200);
+    expect(operator.headers()["content-type"]).toBe(
+      PLACEHOLDER_JPEG_PHOTO.mimeType,
+    );
+
+    const outsider = await worker2Page!.request.get(`/photos/${ref}`);
+    expect(outsider.status()).toBe(404);
+  });
+
+  test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
+
   // Requester 详情页的打回 UI（#1094，#768 落地的表单）：独立第三张
   // Job 用夹具推进到待验收（evidenceSubmitted），Requester 在页面填理由、
   // 附一张照片提交 → Assignment 进 Rework（Job 状态 Rejected），提交后
@@ -4668,10 +4698,10 @@ test.describe.serial("主链路", () => {
   // 底栏「Earnings」进入，仍按 URL 直开验证页面本身）。跑到这里主链路
   // 的钱况：worker-1 第一张 Job 已验收
   // 且 #376 已执行 Payout（实付 10766、扣回 1234 全部还清欠款）；名下还
-  // 挂着八张没结的单——race / forms / delivery / stale / timeline 五张
-  // 进行中、dispute 一张 disputed、variation 一张 checkedIn 且加价 5000、
-  // reject UI 一张 rejected（#1094，rejected 仍占锁定中），锁定中 =
-  // 12000×7 + 17000 = 101000；worker-2 是 overlap held（grabbed）
+  // 挂着九张没结的单——race / forms / delivery / stale / timeline 五张
+  // 进行中、dispute 与 dispute photo（#658）两张 disputed、variation 一张
+  // checkedIn 且加价 5000、reject UI 一张 rejected（#1094，rejected 仍占锁定
+  // 中），锁定中 = 12000×8 + 17000 = 113000；worker-2 是 overlap held（grabbed）
   // 与中文 Job（evidenceSubmitted）两张锁定中，另有三张放弃的单
   //（withdrawn，不计入），加上 #839 的 operator list going job（checkedIn）
   // 一共三张，锁定中 = 36000。
@@ -4684,11 +4714,11 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { level: 1, name: "Earnings" }),
     ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
-    // disputed 的单仍在锁定中；欠款已被 #376 的 Payout 扣清：没有
-    // 「未结 Recovery」这一项。
+    // disputed 的单仍在锁定中（含 #658 带照片发起 Dispute 的那张
+    // NZ$120.00）；欠款已被 #376 的 Payout 扣清：没有「未结 Recovery」这一项。
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
-    await expect(cards.nth(0)).toContainText("NZ$1,010.00");
+    await expect(cards.nth(0)).toContainText("NZ$1,130.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
     await expect(cards.nth(2)).toContainText("Total paid out");
@@ -4716,7 +4746,7 @@ test.describe.serial("主链路", () => {
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
     await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
     await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
-    await expect(worker2.getByText("NZ$1,010.00")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$1,130.00")).toHaveCount(0);
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();
