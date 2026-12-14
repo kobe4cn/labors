@@ -340,6 +340,18 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
       );
     },
 
+    async getPaymentMethodCustomerId(
+      paymentMethodId: string,
+    ): Promise<string | undefined> {
+      // customer 未展开时是 id 串，展开时是对象，解绑后是 null（#1243）
+      const { customer } =
+        await stripe.paymentMethods.retrieve(paymentMethodId);
+      if (customer === null || customer === undefined) {
+        return undefined;
+      }
+      return typeof customer === "string" ? customer : customer.id;
+    },
+
     async detachPaymentMethod(paymentMethodId: string): Promise<void> {
       await stripe.paymentMethods.detach(paymentMethodId);
     },

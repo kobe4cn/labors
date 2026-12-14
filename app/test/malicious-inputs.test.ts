@@ -14,12 +14,17 @@ import {
   validateAdditionalBonusReason,
 } from "../core/additional-bonus";
 import { EQUIPMENT_IDS, isEquipmentId } from "../core/equipment";
-import { InMemoryRepository } from "../core/fakes";
+import { FakePaymentGateway, InMemoryRepository } from "../core/fakes";
 import {
   parseDisplayName,
   type ParsedDisplayName,
 } from "../core/display-name";
-import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
+import {
+  isPlausibleId,
+  isPlausibleSetupIntentId,
+  isPlausibleUserId,
+  isValidOrgId,
+} from "../core/ids";
 import {
   isValidGstNumber,
   isValidNzbn,
@@ -310,6 +315,48 @@ describe("isPlausibleId × 恶意输入用例集", () => {
 
   it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
     expect(isPlausibleId(value)).toBe(false);
+  });
+});
+
+describe("isPlausibleSetupIntentId × 恶意输入用例集", () => {
+  // SetupIntent id（#1243）：网关侧以 seti_ 前缀起（Fake 是
+  // seti_fake_<uuid>，字符集含连字符），命令层用它把非法
+  // setupIntentId 挡在网关之外。每个恶意输入类别一个 it.each，去掉任
+  // 一类检查对应的用例会变红。
+  it.each(controlChars)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleSetupIntentId(value)).toBe(false);
+  });
+
+  it.each(slashBackslash)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleSetupIntentId(value)).toBe(false);
+  });
+
+  it.each(protocolAndAt)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleSetupIntentId(value)).toBe(false);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleSetupIntentId(value)).toBe(false);
+  });
+
+  it.each(emptyAndLong)("$label：一律返回 false", ({ value }) => {
+    expect(isPlausibleSetupIntentId(value)).toBe(false);
+  });
+
+  it.each(nonStrings)("$label：一律返回 false，不抛错", ({ value }) => {
+    expect(isPlausibleSetupIntentId(value)).toBe(false);
+  });
+
+  it("合法形状：Fake 实际生成的 id（seti_fake_<uuid>，含连字符）与 seti_1Abc 返回 true", async () => {
+    const gateway = new FakePaymentGateway();
+    const { customerId } = await gateway.createCustomer({
+      organizationId: "org-1",
+    });
+    const { id } = await gateway.createSetupIntent(customerId);
+    expect(id).toContain("-");
+    expect(isPlausibleSetupIntentId(id)).toBe(true);
+    expect(isPlausibleSetupIntentId("seti_1Abc")).toBe(true);
+    expect(isPlausibleSetupIntentId("seti_")).toBe(false);
   });
 });
 
