@@ -1,12 +1,12 @@
-// 运营后台 Dispute 证据页的数据拼装（#1211，Dispute 7b/10）：把一条
-// Assignment 的历史——完工证据、每次打回（含打回时的完工照片快照）、
-// 全部 Variation、Dispute 说明与照片、聊天记录——拼成只读视图，供
-// /operator/disputes/:assignmentId。不做成 .server.ts：路由测试要注入
-// 内存替身。日期与金额保持原始值（Date / Cents），由路由 loader 按
-// 语言格式化（本模块不认识语言，写法同 app/operator/job-detail.ts）。
-// 下一张子票在这里加裁决状态区块，返回类型按区块扩展。
+// 运营后台 Dispute 证据页的数据拼装（#1211，Dispute 7b/10；#1212 加裁决
+// 状态区块）：把一条 Assignment 的历史——裁决状态、完工证据、每次打回
+// （含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、聊天
+// 记录——拼成只读视图，供 /operator/disputes/:assignmentId。不做成
+// .server.ts：路由测试要注入内存替身。日期与金额保持原始值（Date /
+// Cents），由路由 loader 按语言格式化（本模块不认识语言，写法同
+// app/operator/job-detail.ts）。
 import type { Chat } from "../core/chat";
-import type { Disputes } from "../core/dispute";
+import type { DisputeRecord, Disputes } from "../core/dispute";
 import type { Cents } from "../core/money";
 import type {
   Assignment,
@@ -71,12 +71,89 @@ export interface ChatMessageView {
   sentAt: Date;
 }
 
+/**
+ * 裁决状态（#1212）：这单的裁决走到哪一步。判定顺序见
+ * disputeRulingStatus。
+ */
+export type DisputeRulingStatus =
+  | "none"
+  | "pendingFinance"
+  | "resolved"
+  | "reworkOrdered";
+
+/**
+ * 裁决状态区块：状态名，以及三种有裁决的状态的提交人 / 确认人与时刻
+ * （人用 id，路由再按用户文案键翻译；none 时不带这几行，页面不渲染）。
+ * 已要求 Rework 的提交人 / 提交时间是打回的留痕（Rework 不写裁决字段，
+ * 不动钱）。
+ */
+export interface DisputeRulingView {
+  status: DisputeRulingStatus;
+  submittedBy?: string;
+  submittedAt?: Date;
+  confirmedBy?: string;
+  confirmedAt?: Date;
+}
+
+/**
+ * 按 Dispute 记录判断裁决状态，顺序固定——escalate 后 reworkOrderedBy/At
+ * 会一直保留，所以先判结案、再判资金类裁决、最后才看 Rework：
+ * `resolvedAt` 有值 → 已结案；`verdictKind` 有值且 `confirmedAt` 为空 →
+ * 待财务确认；`reworkOrderedAt` 有值且没有 `verdictKind` → 已要求
+ * Rework；其余（包括没有记录）→ 未裁决。`DisputeVerdictKind` 的类型和
+ * DB 约束都允许 "rework"，但代码从不写入，这里按字面归入资金类判断，
+ * 不另做特殊处理。
+ */
+export function disputeRulingStatus(
+  record: DisputeRecord | undefined,
+): DisputeRulingStatus {
+  if (record === undefined) {
+    return "none";
+  }
+  if (record.resolvedAt !== undefined) {
+    return "resolved";
+  }
+  if (record.verdictKind !== undefined && record.confirmedAt === undefined) {
+    return "pendingFinance";
+  }
+  if (
+    record.reworkOrderedAt !== undefined &&
+    record.verdictKind === undefined
+  ) {
+    return "reworkOrdered";
+  }
+  return "none";
+}
+
+/** 记录 → 裁决区块：none 不带人与时刻，其余按状态取对应的留痕字段。 */
+function rulingView(record: DisputeRecord | undefined): DisputeRulingView {
+  const status = disputeRulingStatus(record);
+  if (record === undefined || status === "none") {
+    return { status };
+  }
+  if (status === "reworkOrdered") {
+    return {
+      status,
+      submittedBy: record.reworkOrderedBy,
+      submittedAt: record.reworkOrderedAt,
+    };
+  }
+  return {
+    status,
+    submittedBy: record.submittedBy,
+    submittedAt: record.submittedAt,
+    confirmedBy: record.confirmedBy,
+    confirmedAt: record.confirmedAt,
+  };
+}
+
 /** 证据页的全部区块。Job 标题取不到时回落 jobId（脏数据不 500）。 */
 export interface DisputeEvidence {
   assignmentId: string;
   jobId: string;
   title: string;
   status: AssignmentStatus;
+  ruling: DisputeRulingView;
   evidence?: EvidenceView;
   rejections: RejectionView[];
   variations: VariationView[];
@@ -112,6 +189,7 @@ export async function loadDisputeEvidence(
     jobId: assignment.jobId,
     title: titles.get(assignment.jobId) ?? assignment.jobId,
     status: assignment.status,
+    ruling: rulingView(record),
     evidence:
       assignment.evidence === undefined
         ? undefined
