@@ -356,7 +356,7 @@ describe("/operator/disputes/:assignmentId loader：404", () => {
     [...controlChars, ...slashBackslash, ...emptyAndLong].map(
       ({ label, value }) => [label, value] as const,
     ),
-  )("非法 assignmentId（$label）：404 不是 500", async (_label, value) => {
+  )("非法 assignmentId（%s）：404 不是 500", async (_label, value) => {
     const { route } = await loadRoute();
     const cookie = await createOperator("operator-2", "+64210000005", "general");
 
