@@ -1412,6 +1412,56 @@ export function repositoryContract(
       expect(read?.evidence?.location?.accuracyM).toBe(0);
     });
 
+    it("evidence.photoCapturedAt 按下标原样读回，每一项都是 Date（#412）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const capturedAt = [
+        new Date("2026-01-05T11:30:00.000Z"),
+        new Date("2026-01-05T11:35:30.500Z"),
+      ];
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1", "photo-2"],
+          photoCapturedAt: capturedAt,
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      expect(
+        await repo.transitionAssignment(submitted, preWithoutVariations("grabbed", 0)),
+      ).toEqual(submitted);
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.evidence?.photoCapturedAt).toEqual(capturedAt);
+      // jsonb 读回来的拍摄时间要还原成 Date，不是 ISO 字符串
+      for (const at of read?.evidence?.photoCapturedAt ?? []) {
+        expect(at).toBeInstanceOf(Date);
+      }
+      expect(read?.evidence?.photoCapturedAt?.[0]).toEqual(capturedAt[0]);
+      expect(read?.evidence?.photoCapturedAt?.[1]).toEqual(capturedAt[1]);
+    });
+
+    it("旧数据 evidence 没有 photoCapturedAt 键：读回时也不多出这个键（#412）", async () => {
+      const job = await repo.saveJob(newJob(1));
+      const claimed = await claimOrFail(repo, job.id, "worker-1");
+
+      const submitted: Assignment = {
+        ...claimed,
+        status: "evidenceSubmitted",
+        evidence: {
+          photoRefs: ["photo-1", "photo-2"],
+          note: { text: "all done", lang: "en" },
+          submittedAt: new Date("2026-01-05T11:40:00.000Z"),
+        },
+      };
+      await repo.transitionAssignment(submitted, preWithoutVariations("grabbed", 0));
+      const read = await repo.getAssignment(claimed.id);
+      expect(read?.evidence).toBeDefined();
+      expect(read?.evidence).not.toHaveProperty("photoCapturedAt");
+    });
+
     it("clearAssignmentLocations 清掉两组定位，照片、状态、金额、acceptedAt 等其余字段原样读回（#462）", async () => {
       const job = await repo.saveJob(newJob(1));
       const claimed = await claimOrFail(repo, job.id, "worker-1");
