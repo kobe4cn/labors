@@ -174,6 +174,20 @@ describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
     }
   });
 
+  // 门禁排在 id 形状检查之前：非法形状的 id 对财务是 404，对非财务角色
+  // 必须还是 403，否则顺序调换后测试不会变红。
+  it.each([
+    ["路径穿越 ../1", "../1"],
+    ["全角字母", "ａ"],
+    ["空串", ""],
+  ])("id %s（形状非法）：非财务角色是 403，不是 404", async (_label, payoutId) => {
+    const cookie = await createOperator("operator-2", "+64210000005", "general");
+
+    for (const caught of await rejected(cookie, payoutId)) {
+      expect(statusOf(caught)).toBe(403);
+    }
+  });
+
   it("批次存在时：非财务角色仍然 403（不能凭 403 / 404 探测批次是否存在）", async () => {
     const { cookie: finance } = await createFinanceOperator();
     const payoutId = await runBatch(finance, [10_000]);
@@ -258,6 +272,19 @@ async function seedTwoLineBatch() {
 const CSV_HEADER =
   "Payee name,Account number,Amount,Particulars,Code,Reference";
 
+/**
+ * 读 CSV 响应的正文：按字节读再解码。Response.text() 和默认的 TextDecoder
+ * 都会按 spec 剥掉开头的 BOM，那样测不到文件有没有 BOM；ignoreBOM 的
+ * 意思是「保留 BOM」。返回字节和带 BOM 的正文。
+ */
+async function readCsv(response: Response) {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return {
+    bytes,
+    body: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes),
+  };
+}
+
 /** CSV 的行：去掉 BOM 后按 CRLF 切开，最后一个是空串（文件以 CRLF 结尾）。 */
 function csvRows(body: string): string[] {
   return body.slice(1).split("\r\n");
@@ -337,7 +364,7 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
   it("响应头：text/csv、附件文件名 payout-P<seq>.csv、不缓存", async () => {
     const { cookie, payoutCsv, payout } = await seedTwoLineBatch();
 
-    const response = (await payoutCsv.loader(csvArgs(payout.id, cookie))) as Response;
+    const response = await payoutCsv.loader(csvArgs(payout.id, cookie));
 
     expect(response.status).toBe(200);
     expect(response.headers.get("Content-Type")).toBe(
@@ -352,10 +379,12 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
   it("UTF-8 带 BOM，表头之后每行对应一批次行：户名、完整账号、两位小数金额、Labors、Payout、P<seq>-<行号>", async () => {
     const { cookie, payoutCsv, payout, batch } = await seedTwoLineBatch();
 
-    const body = await (
-      (await payoutCsv.loader(csvArgs(payout.id, cookie))) as Response
-    ).text();
+    const { bytes, body } = await readCsv(
+      await payoutCsv.loader(csvArgs(payout.id, cookie)),
+    );
 
+    // 文件开头是 UTF-8 BOM 的三个字节（Excel 靠它认出 UTF-8）。
+    expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
     expect(body.startsWith("﻿")).toBe(true);
     const rows = csvRows(body);
     expect(rows).toHaveLength(batch.lines.length + 2);
@@ -393,11 +422,10 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
       new Date("2026-12-08T09:00:00.000Z"),
     );
 
-    const rows = csvRows(
-      await (
-        (await payoutCsv.loader(csvArgs(payout.id, cookie))) as Response
-      ).text(),
+    const { body } = await readCsv(
+      await payoutCsv.loader(csvArgs(payout.id, cookie)),
     );
+    const rows = csvRows(body);
 
     expect(rows).toHaveLength(4);
     expect(rows[2]).toContain('"Li, Ming",12-3456-0000002-000,55.00,');
@@ -418,14 +446,12 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
       throw new Error("第二批没有建出来");
     }
 
-    const response = (await routes.payoutCsv.loader(
-      csvArgs(second.id, cookie),
-    )) as Response;
+    const response = await routes.payoutCsv.loader(csvArgs(second.id, cookie));
 
     expect(response.headers.get("Content-Disposition")).toBe(
       'attachment; filename="payout-P2.csv"',
     );
-    expect(csvRows(await response.text())).toEqual([
+    expect(csvRows((await readCsv(response)).body)).toEqual([
       CSV_HEADER,
       "Worker batch-worker-1,12-3456-0000001-000,70.00,Labors,Payout,P2-1",
       "",
@@ -440,10 +466,15 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
       lines: [{ workerId: "worker-1", amount: 1_000, reference: "payout-old" }],
     });
 
-    const body = await (
-      (await payoutCsv.loader(csvArgs(legacy.id, cookie))) as Response
-    ).text();
+    const { bytes, body } = await readCsv(
+      await payoutCsv.loader(csvArgs(legacy.id, cookie)),
+    );
 
+    expect([...bytes]).toEqual([
+      0xef, 0xbb, 0xbf,
+      ...[...CSV_HEADER].map((char) => char.charCodeAt(0)),
+      0x0d, 0x0a,
+    ]);
     expect(body).toBe(`﻿${CSV_HEADER}\r\n`);
   });
 });

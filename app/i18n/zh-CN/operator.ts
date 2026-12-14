@@ -168,6 +168,7 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.column.runBy": "执行人",
   "operator.payouts.column.workers": "工人数",
   "operator.payouts.column.total": "总金额",
+  "operator.payouts.column.batch": "批次",
   "operator.payouts.empty": "还没有打款记录",
   "operator.payouts.emptyDescription": "这里会列出每次打款的时间和金额。",
   // 执行打款（#375）：按钮、二次确认弹窗与 action 错误提示。弹窗和确认

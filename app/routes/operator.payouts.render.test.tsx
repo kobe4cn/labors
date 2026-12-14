@@ -33,6 +33,7 @@ const WITH_HISTORY: LoaderData = {
   rows: [
     {
       id: "payout-1",
+      seq: 2,
       at: "8 Dec 2026, 5:02 pm",
       operatorName: "Operator 1",
       workerCount: 2,
@@ -57,6 +58,7 @@ const WITH_HISTORY: LoaderData = {
     },
     {
       id: "payout-2",
+      seq: 1,
       at: "1 Dec 2026, 5:00 pm",
       operatorName: "Operator 2",
       workerCount: 1,
@@ -121,12 +123,13 @@ describe("打款页：统计卡", () => {
 });
 
 describe("打款页：历史表格", () => {
-  it("表头四列：时间、执行人、Worker 数、总金额；金额列右对齐", () => {
+  it("表头五列（按顺序）：时间、执行人、Worker 数、总金额、批次；金额列右对齐", () => {
     const html = renderPayouts(WITH_HISTORY);
 
-    for (const header of ["Time", "Run by", "Workers", "Total"]) {
-      expect(html).toContain(`>${header}</th>`);
-    }
+    // 按元素取全部表头再比顺序：整段 HTML 里搜字的话，列漏渲染也不会红。
+    expect(
+      [...html.matchAll(/<th\b[^>]*>(.*?)<\/th>/g)].map((match) => match[1]),
+    ).toEqual(["Time", "Run by", "Workers", "Total", "Batch"]);
     // 金额列的 th / td 都带 text-right tabular-nums（DataTable 的 align）
     expect(html.match(/<th [^>]*class="[^"]*text-right[^"]*"/g)).toHaveLength(
       2,
@@ -137,6 +140,27 @@ describe("打款页：历史表格", () => {
     expect(html).toContain(">NZ$111.50</span>");
     expect(html).toContain(">NZ$60.00</span>");
     expect(html).toContain(">Operator 2</td>");
+  });
+
+  // #1310：历史行末尾是批次链接 P<seq>，指向批次明细页。每行恰好一个，
+  // 文案是批次序号而不是 id（同明细页的 Reference 前缀）。
+  it("历史行带批次链接 P<seq>，href 是 /operator/payouts/<批次 id>（#1310）", () => {
+    const html = renderPayouts(WITH_HISTORY);
+
+    const links = [...html.matchAll(/<a [^>]*href="([^"]*)"[^>]*>(P\d+)<\/a>/g)];
+    expect(links.map((match) => [match[1], match[2]])).toEqual([
+      ["/operator/payouts/payout-1", "P2"],
+      ["/operator/payouts/payout-2", "P1"],
+    ]);
+    // 表头「批次」在最后一列
+    expect(html).toContain(">Batch</th></tr>");
+  });
+
+  it("zh-CN：批次列的表头是「批次」", () => {
+    const html = renderPayouts({ ...WITH_HISTORY, lang: "zh-CN" });
+
+    expect(html).toContain(">批次</th></tr>");
+    expect(html).not.toContain(">Batch</th>");
   });
 
   it("无记录时显示空状态「还没有打款记录」的英文文案", () => {

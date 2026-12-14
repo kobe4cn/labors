@@ -438,8 +438,17 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     //（jsonb lines 为空，#1308）：历史行按批次行显示 1 个 Worker、
     // 10_000，每行带状态「待转账」（#1309）。
     expect(data.rows).toHaveLength(2);
+    // 历史行的批次链接写 P<seq>（#1310）：seq 取 payout.seq，不是行号或 id。
+    const seqById = new Map(
+      (await state.repo!.listPayouts()).map((payout) => [payout.id, payout.seq]),
+    );
+    expect(data.rows[0]!.seq).toBe(seqById.get(data.rows[0]!.id));
+    expect(data.rows[1]!.seq).toBe(seqById.get(data.rows[1]!.id));
+    // 先建的批次序号小。
+    expect(data.rows[1]!.seq).toBeLessThan(data.rows[0]!.seq as number);
     expect(data.rows[0]).toEqual({
       id: data.rows[0]!.id,
+      seq: seqById.get(data.rows[0]!.id),
       at: formatDateTime(latest, "en"),
       operatorName: "Operator 1",
       workerCount: 1,
@@ -461,6 +470,7 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     // 转账状态的数据，组件显示「—」）。
     expect(data.rows[1]).toEqual({
       id: data.rows[1]!.id,
+      seq: seqById.get(data.rows[1]!.id),
       at: formatDateTime(earlier, "en"),
       operatorName: "Operator 2",
       workerCount: 2,
