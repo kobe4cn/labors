@@ -10,6 +10,7 @@ import type {
   PaymentGateway,
   PaymentMethodSummary,
   Repository,
+  SavedPaymentMethod,
   User,
 } from "./ports";
 import {
@@ -246,6 +247,15 @@ export interface Organizations {
     orgId: string,
     userId: string,
   ): Promise<OrganizationMember | undefined>;
+  /**
+   * 实时读 Organization 已保存的付款方式（#1125，ADR 0010）：命令层以
+   * Organization 名义发布 Job 时离线扣款用。每次查库、不缓存（多实例）；
+   * 还没绑定（或 Organization 不存在）时返回 undefined。只给命令层用，
+   * 不导出给页面、不做序列化——掩码信息走 getPaymentMethodSummary。
+   */
+  getSavedPaymentMethod(
+    orgId: string,
+  ): Promise<SavedPaymentMethod | undefined>;
   /**
    * Organization 名下的全部 Job（#186，ADR 0007）：所有 Member 发布的
    * （requesterId = orgId），不含 Member 以个人名义发布的。成员校验不
@@ -573,6 +583,12 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
 
     async getMember(orgId, userId) {
       return repo.getOrganizationMember(orgId, userId);
+    },
+
+    // #1125（ADR 0010）：只读库里的绑定（paymentMethod 两列都有值才带，
+    // #1120），不碰网关——扣款本身在 marketplace 的发布流程里做。
+    async getSavedPaymentMethod(orgId) {
+      return (await repo.getOrganization(orgId))?.paymentMethod;
     },
 
     async listJobRows(orgId) {

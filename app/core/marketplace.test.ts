@@ -312,6 +312,10 @@ describe("publishJob", () => {
     // 意图没建成，网关不留记录
     expect(payments.paymentIntents).toEqual([]);
     expect(payments.charges).toEqual([]);
+    // 个人付款不写失败原因（#523 拆票决定 4）
+    const failedPayment = await repo.getJobPayment(job.id);
+    assert(failedPayment !== undefined);
+    expect(failedPayment.failureReason).toBeUndefined();
     // jobPaymentFailed 通知由 failJobPayment 发（#518 验收 1）
     expect(
       notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
@@ -343,6 +347,152 @@ describe("publishJob", () => {
     expect(String(log.mock.calls[0][0])).toMatch(/^failJobPayment after gateway error .+: Error$/);
     // 钱没动：账本没有分录
     expect(await marketplace.getLedger()).toEqual([]);
+    log.mockRestore();
+  });
+
+  /** 离线扣款用的付款方式（#1125）：命令层从 Organization 读出来的形状。 */
+  const savedMethod = { customerId: "cus_test", paymentMethodId: "pm_test" };
+
+  it("离线扣款：网关按 Organization 的付款方式创建意图，Job 停在 pendingPayment，付款记录存下 customer（#1125）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const spy = vi.spyOn(payments, "createPaymentIntent");
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+    // mockRestore 会清调用记录，先取值再恢复
+    const gatewayInput = spy.mock.calls[0]?.[0];
+    spy.mockRestore();
+
+    // 网关收到的 customer 原样传过去（金额仍 = 价格 + Service Fee，
+    // 测试 Category 零费率 → 总额 = 价格）
+    expect(gatewayInput).toMatchObject({
+      jobId: job.id,
+      amount: 10_000,
+      customer: savedMethod,
+    });
+    // Fake 离线意图默认 processing：不在发布请求里结算，等 webhook 推进
+    expect(job.status).toBe("pendingPayment");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("pending");
+    // 发布那一刻用的付款方式存进付款记录（#523 拆票决定 3：重放读存值，
+    // 不读 Organization 当前的卡）
+    expect(payment.customer).toEqual(savedMethod);
+  });
+
+  it("离线扣款要求验证：先存 intent id 再转 paymentFailed，原因 requires_action，Requester 收到通知（#1125）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.requireActionNextOffSessionPayment();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+
+    // 返回重新读出的 Job：状态已是 paymentFailed（#523 本票决定 1 A）
+    expect(job.status).toBe("paymentFailed");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    // 钱没扣成：账本没有分录
+    expect(await marketplace.getLedger()).toEqual([]);
+    // intent id 先存进付款记录：带 intent 的 failJobPayment 才核对得上
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    expect(payment.paymentIntentId).toBe(payments.paymentIntents[0].id);
+    // 原因是白名单码，不是发卡行的原始 authentication_required
+    expect(payment.failureReason).toBe("requires_action");
+    // 通知由 failJobPayment 发（#518 验收 1）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("离线扣款被拒：原因记 card_declined，发卡行的原始 decline_code 不入库（#1125、#1245）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.declineNextOffSessionPayment("insufficient_funds");
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    // 只写白名单码：原始码 insufficient_funds 不落库
+    expect(payment.failureReason).toBe("card_declined");
+    expect(JSON.stringify(payment)).not.toContain("insufficient_funds");
+    expect(await marketplace.getLedger()).toEqual([]);
+  });
+
+  it("离线扣款网关抛错：原错误照样抛出，Job 转 paymentFailed、原因 gateway_error（#1125）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.failNextPaymentIntent();
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        customer: savedMethod,
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    expect(payment.failureReason).toBe("gateway_error");
+    // 付款记录存着本次要用的 customer / pm（#1125 验收）
+    expect(payment.customer).toEqual(savedMethod);
+    // 意图没建成，网关不留记录
+    expect(payments.paymentIntents).toEqual([]);
+  });
+
+  it("离线扣款存 intent id 失败：不判失败，Job 留在 pendingPayment，failJobPayment 不调用（#523 决定 1 (c)）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+    vi.spyOn(repo, "setJobPaymentIntent").mockRejectedValue(
+      new Error("setJobPaymentIntent failed"),
+    );
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+
+    // 发布不抛错：意图已建好，Job 留在待付款，调度重放（#1127）与
+    // webhook 兜底关联（#1126）负责找回
+    expect(job.status).toBe("pendingPayment");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("pending");
+    expect(payment.paymentIntentId).toBeUndefined();
+    expect(payment.customer).toEqual(savedMethod);
+    // failJobPayment 调用 0 次：没有 jobPaymentFailed 通知
+    expect(notifier.items).toEqual([]);
+    // 网关上的意图还在
+    expect(payments.paymentIntents).toHaveLength(1);
+    // 日志只写 jobId 与错误名
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(String(log.mock.calls[0][0])).toMatch(/^setJobPaymentIntent .+: Error$/);
     log.mockRestore();
   });
 

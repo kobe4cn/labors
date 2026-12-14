@@ -4242,6 +4242,10 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
       userB.id,
       String(MAX_PAYMENT_LIMIT_CENTS),
     );
+    // #1125 起以 org 名义发布要 Organization 已绑定付款方式（否则 409）：
+    // 先有 Customer 才能写付款方式（#1120 的仓库约束）。
+    await repo.setOrganizationStripeCustomer(org.id, "cus_pg_test");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_pg_test");
     const b = commandsFor(userB, marketplace, organizations);
 
     const job = await b.publishJob({ ...orgPublishInput(), onBehalfOf: org.id });
@@ -4255,6 +4259,10 @@ describePg("PostgreSQL：命令层的非法 id 不冒成 PG 原始错误（#250 
     await expect(repo.getJob(job.id)).resolves.toMatchObject({
       requesterId: org.id,
       publishedBy: "requester-2",
+    });
+    // 发布那一刻用的付款方式落进付款记录（#1125，重放 #1127 用）
+    await expect(repo.getJobPayment(job.id)).resolves.toMatchObject({
+      customer: { customerId: "cus_pg_test", paymentMethodId: "pm_pg_test" },
     });
   });
 });
