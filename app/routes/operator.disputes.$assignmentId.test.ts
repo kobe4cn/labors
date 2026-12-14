@@ -6,7 +6,8 @@
 // 而不是 500——必须先查 Assignment，查不到就返回，不能让 %00 进 chat
 // store。#1293 的 action：general / finance 都能提交资金类裁决，检查顺序
 // 固定（跨站 → 权限 → 表单 → core），拒绝路径一律不写库；提交只留痕、
-// 不动账本。区块内容的拼装口径在
+// 不动账本。#1294 加 intent=rework（要求 Rework，general / finance 都能
+// 下；每个 Dispute 只能一次，第二次 409）。区块内容的拼装口径在
 // app/operator/dispute-evidence.test.ts，这里只测路由接线。
 // mock 写法照 app/routes/operator.disputes.test.ts，chat 照
 // app/routes/assignments.$assignmentId.chat.test.ts，action 照
@@ -244,6 +245,27 @@ async function seedDisputedAssignment(): Promise<string> {
   return disputed!.id;
 }
 
+/**
+ * 把已下过 Rework（rejected）的 Assignment 用仓库条件更新送回 disputed，
+ * 与 Requester escalate 落库的结果相同（状态 disputed、沿用 disputedAt；
+ * escalate 的前置「返工重交」不在本路由范围）。#1293 审查引入。
+ */
+async function escalateBackToDisputed(assignmentId: string): Promise<void> {
+  const repo = state.repo!;
+  const reworked = (await repo.getAssignment(assignmentId))!;
+  const moved = await repo.transitionAssignment(
+    { ...reworked, status: "disputed" },
+    {
+      status: reworked.status,
+      rejections: reworked.rejections.length,
+      variations: reworked.variations.length,
+      variationPending: false,
+      disputed: reworked.disputedAt !== undefined,
+    },
+  );
+  expect(moved?.status).toBe("disputed");
+}
+
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.disputeStore = undefined;
@@ -343,8 +365,9 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     expect(data.evidence?.note).toBe("Redone as requested.");
     expect(data.rejections).toHaveLength(2);
     // 可提交状态（disputed 且未裁决）：表单下发，拆分基数是 Job 价格
-    //（没有 Variation）。
+    //（没有 Variation）；没下过 Rework，Rework 选项一起下发（#1294）。
     expect(data.canSubmitVerdict).toBe(true);
+    expect(data.canOrderRework).toBe(true);
     expect(data.splitBase).toBe(22_000);
   });
 
@@ -447,7 +470,10 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
 
     expect(data.ruling.status).toBe("reworkOrdered");
     expect(data.ruling.submittedBy).toBe("运营 1");
-    expect(data.ruling.submittedAt).toMatch(/2026年12月14日/);
+    // 留痕时间取真实时钟，不写死日期（跨过午夜会红）；只核对 zh-CN 格式。
+    expect(data.ruling.submittedAt).toMatch(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/,
+    );
     // 还没有确认值，loader 下发 null（「—」由页面补）。
     expect(data.ruling.confirmedBy).toBeNull();
     expect(data.ruling.confirmedAt).toBeNull();
@@ -725,28 +751,19 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
   // #1293 审查：Rework → 返工重交 → Requester escalate 回 disputed 后，
   // Dispute 记录仍带 reworkOrderedAt（escalate 不写记录）。页面必须按
   // 未裁决处理、出表单，且能提交终裁。escalate 的前置（返工重交）
-  // 不在本路由范围，这里用仓库条件更新把 Assignment 送回 disputed，
-  // 与 escalate 落库的结果相同（状态 disputed、沿用 disputedAt）。
-  it("Rework 后经 escalate 回到 disputed：表单照常下发，能提交终裁", async () => {
+  // 不在本路由范围，escalateBackToDisputed 用仓库条件更新得到同样的
+  // 落库结果。#1294：这时 canOrderRework 必须是 false——终裁只能裁
+  // 资金，Rework 已经下过一次。
+  it("Rework 后经 escalate 回到 disputed：表单照常下发，能提交终裁，但不能再下 Rework", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     const cookie = await generalCookie();
     const { getServerDisputes } = await import("../core/marketplace.server");
     await getServerDisputes().orderRework("operator-1", assignmentId);
-    const repo = state.repo!;
-    const reworked = (await repo.getAssignment(assignmentId))!;
-    expect(reworked.status).toBe("rejected");
-    const moved = await repo.transitionAssignment(
-      { ...reworked, status: "disputed" },
-      {
-        status: reworked.status,
-        rejections: reworked.rejections.length,
-        variations: reworked.variations.length,
-        variationPending: false,
-        disputed: reworked.disputedAt !== undefined,
-      },
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "rejected",
     );
-    expect(moved?.status).toBe("disputed");
+    await escalateBackToDisputed(assignmentId);
 
     const data = await route.loader(
       loaderArgs(assignmentId, { Cookie: cookie }),
@@ -754,8 +771,9 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(data.ruling.status).toBe("none");
     expect(data.ruling.reworkOrdered).toBe(true);
     expect(data.canSubmitVerdict).toBe(true);
+    expect(data.canOrderRework).toBe(false);
 
-    const ledgerBefore = await repo.listLedgerEntries();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
     const response = await route.action(
       actionArgs(assignmentId, verdictForm({ intent: "payWorker" }), {
         Cookie: cookie,
@@ -928,8 +946,9 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(await disputeRecord(assignmentId)).toBeUndefined();
   });
 
+  // rework 自 #1294 起是合法 intent（走 orderDisputeRework），不再算
+  // invalid_kind；这里只剩真正的白名单外值。
   it.each([
-    ["rework（DB 约束允许但不属三种资金类，路由层挡住不进 core 的转调）", "rework"],
     ["空串", ""],
     ["大小写变体", "PayWorker"],
   ])("intent 是 %s：400 invalid_kind，不写库", async (_label, intent) => {
@@ -952,9 +971,6 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     ).toBe("invalid_kind");
     await expectLedgerUnchanged(ledgerBefore);
     expect(await disputeRecord(assignmentId)).toBeUndefined();
-    // rework 尤其不能被转调成打回：Assignment 仍是 disputed。
-    const assignment = (await state.repo!.getAssignment(assignmentId))!;
-    expect(assignment.status).toBe("disputed");
   });
 
   it("缺 intent 字段、intent 重复键：同样 400 invalid_kind，不写库", async () => {
@@ -1051,6 +1067,8 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     await expectLedgerUnchanged(ledgerBefore);
   });
 
+  // #1294 起 intent=rework 也是要挡的写操作：Worker / Requester 直接
+  // POST 一样 403，且不能被转调成打回（Assignment 仍是 disputed）。
   it.each(
     (
       [
@@ -1058,11 +1076,13 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
         ["Requester", () => loginExisting("requester-1")],
       ] as Array<[string, () => Promise<string>]>
     ).flatMap(([label, login]) =>
-      [PAGE_URL, DATA_URL].map(
-        (url) => [label, url, login] as const,
+      [PAGE_URL, DATA_URL].flatMap((url) =>
+        (["payWorker", "rework"] as const).map(
+          (intent) => [label, url, intent, login] as const,
+        ),
       ),
     ),
-  )("%s POST %s：403，不写库", async (label, url, login) => {
+  )("%s POST %s（intent=%s）：403，不写库", async (label, url, intent, login) => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();
     const cookie = await login();
@@ -1072,7 +1092,7 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
       route.action(
         actionArgs(
           assignmentId,
-          verdictForm({ intent: "payWorker" }),
+          verdictForm({ intent, omitPercent: intent === "rework" }),
           { Cookie: cookie },
           { url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}` },
         ),
@@ -1082,6 +1102,8 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
     await expectLedgerUnchanged(ledgerBefore);
     expect(await disputeRecord(assignmentId)).toBeUndefined();
+    const assignment = (await state.repo!.getAssignment(assignmentId))!;
+    expect(assignment.status).toBe("disputed");
   });
 
   it("跨站 POST（外站 Origin）：抛出 403，不写库", async () => {
@@ -1157,5 +1179,120 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     );
 
     expect((caught as Response).status).toBe(403);
+  });
+
+  // —— 要求 Rework（#1294）：提交后 Assignment 立即退回返工（rejected），
+  // 不动钱、不算结案，每个 Dispute 只能下一次。门禁靠命令层与 core 的
+  // 状态检查（第二次 409 来自 core 的 DisputeStateError），不靠隐藏表单。
+  it("general 下 Rework：302 回本页，Assignment 变 rejected，留痕记提交人，账本不变", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "rework", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}`,
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const assignment = (await state.repo!.getAssignment(assignmentId))!;
+    expect(assignment.status).toBe("rejected");
+    const record = await disputeRecord(assignmentId);
+    expect(record?.reworkOrderedBy).toBe("operator-2");
+    expect(record?.reworkOrderedAt).toBeDefined();
+    // Rework 不写裁决字段：不算裁决，也不结案。
+    expect(record?.verdictKind).toBeUndefined();
+    expect(record?.resolvedAt).toBeUndefined();
+  });
+
+  it("finance 下 Rework：同样（#22 决定 2A：Rework 不动钱、不设财务门槛）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "rework", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "rejected",
+    );
+    expect((await disputeRecord(assignmentId))?.reworkOrderedBy).toBe(
+      "operator-1",
+    );
+  });
+
+  it("Rework 提交后 loader：状态 reworkOrdered、Assignment rejected，canOrderRework 关掉", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "rework", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+    expect(data.status).toBe("rejected");
+    expect(data.ruling.status).toBe("reworkOrdered");
+    expect(data.ruling.reworkOrdered).toBe(true);
+    expect(data.canSubmitVerdict).toBe(false);
+    expect(data.canOrderRework).toBe(false);
+  });
+
+  it("已下过 Rework、escalate 回 disputed 再 POST intent=rework：409，留痕与状态都不变", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const ordered = await getServerDisputes().orderRework(
+      "operator-1",
+      assignmentId,
+    );
+    await escalateBackToDisputed(assignmentId);
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "rework", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect((result as { data?: { error?: string } }).data?.error).toBe(
+      "conflict",
+    );
+    // 第一次的留痕原样：同一 Dispute 不落第二条 Rework 记录。
+    const record = await disputeRecord(assignmentId);
+    expect(record?.reworkOrderedAt).toEqual(ordered.reworkOrderedAt);
+    expect(record?.reworkOrderedBy).toBe("operator-1");
+    expect(record?.verdictKind).toBeUndefined();
+    // 也不动 Assignment 与账本。
+    expect((await state.repo!.getAssignment(assignmentId))!.status).toBe(
+      "disputed",
+    );
+    await expectLedgerUnchanged(ledgerBefore);
   });
 });

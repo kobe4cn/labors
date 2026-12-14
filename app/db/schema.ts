@@ -33,6 +33,7 @@ import type {
   OperatorPermission,
   OrganizationMemberRole,
   PayoutLine,
+  PayoutLineStatus,
   RatingSide,
   Rejection,
   Tier,
@@ -247,8 +248,8 @@ export const assignments = pgTable(
     beforePhotoRefs: text("before_photo_refs").array(),
     /**
      * Check-in 照片的拍摄时间（#412）：与 before_photo_refs 按下标
-     * 一一对应，可空数组列。本票只有存储，无写入命令（写入和隐私
-     * 裁剪随下一张票一起做）；旧单值列 before_photo_ref 没有拍摄时间。
+     * 一一对应，可空数组列。Check-in 时写入，非当事人按隐私裁剪看不到
+     * （#1277）；旧单值列 before_photo_ref 没有拍摄时间。
      */
     beforePhotoCapturedAt: timestamp("before_photo_captured_at", {
       withTimezone: true,
@@ -669,6 +670,58 @@ export const payouts = pgTable("payouts", {
   operatorId: text("operator_id").notNull(),
   lines: jsonb("lines").$type<PayoutLine[]>().notNull(),
 });
+
+/**
+ * Payout 批次行（#1307，GLOSSARY：Payout）：每位 Worker 一行，带转账
+ * 状态、建批那一刻的收款户名与账号快照、这一行覆盖的 PAYABLE 账本
+ * 条目 id。经 savePayoutWithLines 建批的批次明细在这里；payouts.jsonb
+ * 的 lines 只留旧批次，新批次写空数组。账号存快照：导出文件按建批
+ * 那一刻的账号，不随后续改绑付款方式变化（#24）。
+ */
+export const payoutLines = pgTable(
+  "payout_lines",
+  {
+    id: text("id").primaryKey(),
+    payoutId: text("payout_id")
+      .notNull()
+      .references(() => payouts.id),
+    lineNo: integer("line_no").notNull(),
+    workerId: text("worker_id")
+      .notNull()
+      .references(() => users.id),
+    amount: cents("amount"),
+    /** 本次扣回的未结 Recovery 扣减额（#333），没有扣回时 0。 */
+    recovered: bigint("recovered", { mode: "number" }).notNull().default(0),
+    status: text("status")
+      .$type<PayoutLineStatus>()
+      .notNull()
+      .default("pending"),
+    /** 建批那一刻的收款户名快照。 */
+    accountName: text("account_name").notNull(),
+    /** 建批那一刻的收款账号快照。 */
+    accountNumber: text("account_number").notNull(),
+    /** 这一行覆盖的 PAYABLE 账本条目 id。 */
+    payableEntryIds: jsonb("payable_entry_ids").$type<string[]>().notNull(),
+  },
+  (table) => [
+    unique("payout_lines_payout_id_line_no_unique").on(
+      table.payoutId,
+      table.lineNo,
+    ),
+    // 存储层兜底（#216）：状态取值由 core 校验，这里防绕过 core 直接写库。
+    check(
+      "payout_lines_status_check",
+      sql`${table.status} in ('pending', 'paid', 'failed')`,
+    ),
+    // 实付必须为正（零额的 Worker 不进批次）；扣回不为负。
+    check("payout_lines_amount_check", sql`${table.amount} > 0`),
+    check("payout_lines_recovered_check", sql`${table.recovered} >= 0`),
+    check(
+      "payout_lines_payable_entry_ids_check",
+      sql`jsonb_typeof(${table.payableEntryIds}) = 'array'`,
+    ),
+  ],
+);
 
 /**
  * Additional Bonus 审计记录（#1017，GLOSSARY「Additional Bonus」）：平台用

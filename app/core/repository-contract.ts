@@ -3212,6 +3212,87 @@ export function repositoryContract(
       });
     });
 
+    it("listPendingPaymentsWithoutIntent 只返回 pending、无 intent 且带 customer 的记录（#1127）", async () => {
+      const customerA: SavedPaymentMethod = {
+        customerId: "cus_1127_a",
+        paymentMethodId: "pm_1127_a",
+      };
+      const customerB: SavedPaymentMethod = {
+        customerId: "cus_1127_b",
+        paymentMethodId: "pm_1127_b",
+      };
+
+      // 空库返回空数组
+      expect(await repo.listPendingPaymentsWithoutIntent()).toEqual([]);
+
+      // 1. 符合条件：pending + 无 intent + 带 customer
+      const stuck = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_000,
+        fee: 530,
+        customer: customerA,
+      });
+
+      // 2. 不符合：已有 paymentIntentId
+      const hasIntent = await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_000,
+        fee: 530,
+        customer: customerB,
+      });
+      await repo.setJobPaymentIntent(hasIntent.id, "pi_1127_existing");
+
+      // 3. 不符合：无 customer（个人 Requester 在线付款）
+      await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_000,
+        fee: 530,
+      });
+
+      // 4. 不符合：已结算为 failed（即使无 intent 且带 customer）
+      const failed = await repo.saveJobAwaitingPayment(newJob(4), {
+        price: 10_000,
+        fee: 530,
+        customer: customerB,
+      });
+      await repo.settleJobPayment(failed.id, "failed", [], "gateway_error");
+
+      // 5. 不符合：已结算为 succeeded（即使无 intent 且带 customer）
+      const succeeded = await repo.saveJobAwaitingPayment(newJob(5), {
+        price: 10_000,
+        fee: 530,
+        customer: customerB,
+      });
+      await repo.settleJobPayment(succeeded.id, "succeeded", []);
+
+      // 6. 不符合：普通 saveJob（没有付款记录）
+      await repo.saveJob(newJob(6));
+
+      const listed = await repo.listPendingPaymentsWithoutIntent();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        jobId: stuck.id,
+        price: 10_000,
+        fee: 530,
+        status: "pending",
+        customer: customerA,
+      });
+      expect(listed[0]).not.toHaveProperty("paymentIntentId");
+      expect(listed[0].createdAt).toBeInstanceOf(Date);
+
+      // 返回的是副本：改动 customer 与 createdAt 不影响存储
+      expect(listed[0].customer).toEqual(customerA);
+      if (listed[0].customer !== undefined) {
+        listed[0].customer.paymentMethodId = "pm_mutated";
+      }
+      listed[0].createdAt.setFullYear(2000);
+      const reread = await repo.listPendingPaymentsWithoutIntent();
+      expect(reread).toHaveLength(1);
+      expect(reread[0].customer).toEqual(customerA);
+      expect(reread[0].createdAt.getFullYear()).not.toBe(2000);
+
+      // 补上 intent id 后不再返回
+      await repo.setJobPaymentIntent(stuck.id, "pi_1127_replayed");
+      expect(await repo.listPendingPaymentsWithoutIntent()).toEqual([]);
+    });
+
     it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {
       const { job, refund } = await openJobWithRefunds(repo);
       const results = await Promise.all([
@@ -4022,6 +4103,7 @@ export function repositoryContract(
         ],
       });
       expect(typeof first.id).toBe("string");
+      expect(typeof first.seq).toBe("number");
 
       const second = await repo.savePayout({
         at: new Date(PUBLISHED_AT.getTime() + 60_000),
@@ -4033,6 +4115,250 @@ export function repositoryContract(
       });
 
       expect(await repo.listPayouts()).toEqual([first, second]);
+      // seq 按建批顺序递增（savePayoutWithLines 共用同一序列）。
+      expect(second.seq).toBeGreaterThan(first.seq);
+    });
+
+    it("savePayoutWithLines 同一事务写批次与批次行：行号从 1 起、初始 pending、带账号快照与覆盖条目（#1307）", async () => {
+      // payout_lines 的 worker_id 带 FK：契约用真实用户（与催收处理记录同法）。
+      const workerA = await repo.createUser({
+        phone: "+64211234521",
+        role: "worker",
+      });
+      const workerB = await repo.createUser({
+        phone: "+64211234522",
+        role: "worker",
+      });
+
+      const { payout, lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: workerA.id,
+            amount: 12_345,
+            recovered: 234,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["entry-1", "entry-2"],
+          },
+          {
+            workerId: workerB.id,
+            amount: 5_000,
+            recovered: 0,
+            accountName: "B Rotorua",
+            accountNumber: "03-9876-5432109-00",
+            payableEntryIds: ["entry-3"],
+          },
+        ],
+        [],
+      );
+
+      expect(typeof payout.id).toBe("string");
+      expect(typeof payout.seq).toBe("number");
+      // 批次 jsonb lines 写空数组：明细在批次行里
+      expect(payout.lines).toEqual([]);
+
+      // 行号从 1 起按传入顺序分配，初始状态都是 pending
+      expect(
+        lines.map((line) => ({
+          id: line.id,
+          payoutId: line.payoutId,
+          lineNo: line.lineNo,
+          status: line.status,
+        })),
+      ).toEqual([
+        { id: lines[0].id, payoutId: payout.id, lineNo: 1, status: "pending" },
+        { id: lines[1].id, payoutId: payout.id, lineNo: 2, status: "pending" },
+      ]);
+      expect(lines[0]).toMatchObject({
+        workerId: workerA.id,
+        amount: 12_345,
+        recovered: 234,
+        accountName: "A Ngata",
+        accountNumber: "01-0123-4567890-12",
+        payableEntryIds: ["entry-1", "entry-2"],
+      });
+      expect(lines[1]).toMatchObject({
+        workerId: workerB.id,
+        amount: 5_000,
+        recovered: 0,
+        accountName: "B Rotorua",
+        accountNumber: "03-9876-5432109-00",
+        payableEntryIds: ["entry-3"],
+      });
+
+      // getPayoutBatch：批次和它的行；id 不存在时 undefined
+      expect(await repo.getPayoutBatch(payout.id)).toEqual({ payout, lines });
+      expect(await repo.getPayoutBatch("no-such-batch")).toBeUndefined();
+    });
+
+    it("listPayoutLines 按批次 seq、行号排序一次返回全部批次行（#1307）", async () => {
+      const workerA = await repo.createUser({
+        phone: "+64211234521",
+        role: "worker",
+      });
+      const workerB = await repo.createUser({
+        phone: "+64211234522",
+        role: "worker",
+      });
+
+      const first = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: workerA.id,
+            amount: 100,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["e1"],
+          },
+          {
+            workerId: workerB.id,
+            amount: 200,
+            recovered: 0,
+            accountName: "B Rotorua",
+            accountNumber: "03-9876-5432109-00",
+            payableEntryIds: [],
+          },
+        ],
+        [],
+      );
+      const second = await repo.savePayoutWithLines(
+        {
+          at: new Date(PUBLISHED_AT.getTime() + 60_000),
+          operatorId: "operator-1",
+        },
+        [
+          {
+            workerId: workerB.id,
+            amount: 300,
+            recovered: 25,
+            accountName: "B Rotorua",
+            accountNumber: "03-9876-5432109-00",
+            payableEntryIds: ["e2", "e3"],
+          },
+        ],
+        [],
+      );
+      expect(second.payout.seq).toBeGreaterThan(first.payout.seq);
+
+      // 全部批次行按批次 seq、行号排序；savePayout 的老批次不产生批次行
+      const legacy = await repo.savePayout({
+        at: new Date(PUBLISHED_AT.getTime() + 120_000),
+        operatorId: "operator-1",
+        lines: [{ workerId: workerA.id, amount: 1, reference: "legacy" }],
+      });
+      expect(await repo.listPayoutLines()).toEqual([
+        ...first.lines,
+        ...second.lines,
+      ]);
+      expect(await repo.getPayoutBatch(legacy.id)).toEqual({
+        payout: legacy,
+        lines: [],
+      });
+    });
+
+    it("savePayoutWithLines 行为空数组时建出没有行的批次（#1307）", async () => {
+      const { payout, lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [],
+        [],
+      );
+      expect(lines).toEqual([]);
+      expect(typeof payout.seq).toBe("number");
+      expect(await repo.getPayoutBatch(payout.id)).toEqual({
+        payout,
+        lines: [],
+      });
+      expect(await repo.listPayouts()).toEqual([payout]);
+      expect(await repo.listPayoutLines()).toEqual([]);
+    });
+
+    it("savePayoutWithLines 带 entries 时账本条目与批次一起落（#1307，#1308 PAYABLE→PAYOUT_PENDING 同事务）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234523",
+        role: "worker",
+      });
+      const entries: NewLedgerEntry[] = [
+        {
+          at: PUBLISHED_AT,
+          from: `PAYABLE:${worker.id}`,
+          to: `PAYOUT_PENDING:${worker.id}`,
+          amount: 12_345,
+          memo: "Payout batch pending",
+        },
+        {
+          at: PUBLISHED_AT,
+          from: `PAYABLE:${worker.id}`,
+          to: "RECOVERY",
+          amount: 234,
+          memo: "Recovery deduction",
+        },
+      ];
+
+      const { payout } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: worker.id,
+            amount: 12_345,
+            recovered: 234,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["entry-1"],
+          },
+        ],
+        entries,
+      );
+
+      expect(await repo.listPayouts()).toEqual([payout]);
+      // 条目按传入顺序落账，id 由仓库分配
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+    });
+
+    it("savePayoutWithLines 返回与读回的 payableEntryIds 改了不影响已存数据（两侧都是副本）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234524",
+        role: "worker",
+      });
+      const { payout, lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1" },
+        [
+          {
+            workerId: worker.id,
+            amount: 100,
+            recovered: 0,
+            accountName: "A Ngata",
+            accountNumber: "01-0123-4567890-12",
+            payableEntryIds: ["e1", "e2"],
+          },
+        ],
+        [],
+      );
+      const stored = async () =>
+        (await repo.getPayoutBatch(payout.id))?.lines[0].payableEntryIds;
+
+      // 改 savePayoutWithLines 返回行的数组
+      lines[0].payableEntryIds.push("from-save");
+      expect(await stored()).toEqual(["e1", "e2"]);
+
+      // 改 getPayoutBatch 读回行的数组
+      const batch = await repo.getPayoutBatch(payout.id);
+      batch?.lines[0].payableEntryIds.push("from-batch");
+      expect(await stored()).toEqual(["e1", "e2"]);
+
+      // 改 listPayoutLines 读回行的数组
+      const listed = await repo.listPayoutLines();
+      listed[0].payableEntryIds.splice(0);
+      expect(await stored()).toEqual(["e1", "e2"]);
+      expect((await repo.listPayoutLines())[0].payableEntryIds).toEqual([
+        "e1",
+        "e2",
+      ]);
     });
 
     it("getSystemState 未保存时为 undefined；saveSystemState 后读回最后保存的值", async () => {

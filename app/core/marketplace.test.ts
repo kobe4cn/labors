@@ -57,6 +57,7 @@ import type {
   LocalizedText,
   NewJob,
   Notifier,
+  NotificationEvent,
   PaymentGateway,
   PhotoStore,
   SmsSender,
@@ -172,6 +173,23 @@ async function setup(options?: SetupOptions) {
 class PublishFailsNotifier extends FakeNotifier {
   publish(): Promise<void> {
     return Promise.reject(new Error("notification channel down"));
+  }
+}
+
+/** 只对指定用户 publish 失败的 Notifier（多收件人时：一个失败不挡其他收件人）。 */
+class PublishFailsForNotifier extends FakeNotifier {
+  private readonly failingUserIds: ReadonlySet<string>;
+
+  constructor(failingUserIds: ReadonlySet<string>) {
+    super();
+    this.failingUserIds = failingUserIds;
+  }
+
+  async publish(userId: string, event: NotificationEvent): Promise<void> {
+    if (this.failingUserIds.has(userId)) {
+      throw new Error("notification channel down");
+    }
+    await super.publish(userId, event);
   }
 }
 
@@ -312,6 +330,10 @@ describe("publishJob", () => {
     // 意图没建成，网关不留记录
     expect(payments.paymentIntents).toEqual([]);
     expect(payments.charges).toEqual([]);
+    // 个人付款不写失败原因（#523 拆票决定 4）
+    const failedPayment = await repo.getJobPayment(job.id);
+    assert(failedPayment !== undefined);
+    expect(failedPayment.failureReason).toBeUndefined();
     // jobPaymentFailed 通知由 failJobPayment 发（#518 验收 1）
     expect(
       notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
@@ -343,6 +365,155 @@ describe("publishJob", () => {
     expect(String(log.mock.calls[0][0])).toMatch(/^failJobPayment after gateway error .+: Error$/);
     // 钱没动：账本没有分录
     expect(await marketplace.getLedger()).toEqual([]);
+    log.mockRestore();
+  });
+
+  /** 离线扣款用的付款方式（#1125）：命令层从 Organization 读出来的形状。 */
+  const savedMethod = { customerId: "cus_test", paymentMethodId: "pm_test" };
+
+  it("离线扣款：网关按 Organization 的付款方式创建意图，Job 停在 pendingPayment，付款记录存下 customer（#1125）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    const spy = vi.spyOn(payments, "createPaymentIntent");
+
+    // 用带 Service Fee 的 Category（plumbing 预置 5% + $0.30），
+    // 价格和总额不相等，金额断言才能区分「只扣价格」和「价格 + Fee」
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      categoryId: "plumbing",
+      customer: savedMethod,
+    });
+    // mockRestore 会清调用记录，先取值再恢复
+    const gatewayInput = spy.mock.calls[0]?.[0];
+    spy.mockRestore();
+
+    // 网关收到的 customer 原样传过去，金额 = 价格 + Service Fee：
+    // 10000 + 10000 × 5% + 30 = 10530
+    expect(gatewayInput).toMatchObject({
+      jobId: job.id,
+      amount: 10_530,
+      customer: savedMethod,
+    });
+    // Fake 离线意图默认 processing：不在发布请求里结算，等 webhook 推进
+    expect(job.status).toBe("pendingPayment");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("pending");
+    // 发布那一刻用的付款方式存进付款记录（#523 拆票决定 3：重放读存值，
+    // 不读 Organization 当前的卡）
+    expect(payment.customer).toEqual(savedMethod);
+  });
+
+  it("离线扣款要求验证：先存 intent id 再转 paymentFailed，原因 requires_action，Requester 收到通知（#1125）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.requireActionNextOffSessionPayment();
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+
+    // 返回重新读出的 Job：状态已是 paymentFailed（#523 本票决定 1 A）
+    expect(job.status).toBe("paymentFailed");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    // 钱没扣成：账本没有分录
+    expect(await marketplace.getLedger()).toEqual([]);
+    // intent id 先存进付款记录：带 intent 的 failJobPayment 才核对得上
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    expect(payment.paymentIntentId).toBe(payments.paymentIntents[0].id);
+    // 原因是白名单码，不是发卡行的原始 authentication_required
+    expect(payment.failureReason).toBe("requires_action");
+    // 通知由 failJobPayment 发（#518 验收 1）
+    expect(
+      notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "r1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ]);
+  });
+
+  it("离线扣款被拒：原因记 card_declined，发卡行的原始 decline_code 不入库（#1125、#1245）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.declineNextOffSessionPayment("insufficient_funds");
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    // 只写白名单码：原始码 insufficient_funds 不落库
+    expect(payment.failureReason).toBe("card_declined");
+    expect(JSON.stringify(payment)).not.toContain("insufficient_funds");
+    expect(await marketplace.getLedger()).toEqual([]);
+  });
+
+  it("离线扣款网关抛错：原错误照样抛出，Job 转 paymentFailed、原因 gateway_error（#1125）", async () => {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    payments.failNextPaymentIntent();
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput("r1"),
+        customer: savedMethod,
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    expect(payment.failureReason).toBe("gateway_error");
+    // 付款记录存着本次要用的 customer / pm（#1125 验收）
+    expect(payment.customer).toEqual(savedMethod);
+    // 意图没建成，网关不留记录
+    expect(payments.paymentIntents).toEqual([]);
+  });
+
+  it("离线扣款存 intent id 失败：不判失败，Job 留在 pendingPayment，failJobPayment 不调用（#523 决定 1 (c)）", async () => {
+    const { repo, payments, notifier, marketplace } = await setup({
+      instantPayment: false,
+    });
+    vi.spyOn(repo, "setJobPaymentIntent").mockRejectedValue(
+      new Error("setJobPaymentIntent failed"),
+    );
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      customer: savedMethod,
+    });
+
+    // 发布不抛错：意图已建好，Job 留在待付款，调度重放（#1127）与
+    // webhook 兜底关联（#1126）负责找回
+    expect(job.status).toBe("pendingPayment");
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("pending");
+    expect(payment.paymentIntentId).toBeUndefined();
+    expect(payment.customer).toEqual(savedMethod);
+    // failJobPayment 调用 0 次：没有 jobPaymentFailed 通知
+    expect(notifier.items).toEqual([]);
+    // 网关上的意图还在
+    expect(payments.paymentIntents).toHaveLength(1);
+    // 日志只写 jobId 与错误名
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(String(log.mock.calls[0][0])).toMatch(/^setJobPaymentIntent .+: Error$/);
     log.mockRestore();
   });
 
@@ -5970,6 +6141,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       isEvidenceRejectedError(rejected) ? rejected.code : undefined,
     ).toBe("capturedOutOfWindow");
     expect(photos.puts).toEqual([]);
+    // 被拒时不留写入：拍摄时间也不落库（核对在上传、推进状态之前）
+    expect((await marketplace.getAssignment(assignment.id))?.beforePhotoCapturedAt).toBeUndefined();
   });
 
   it("照片拍摄时间在两端边界放行（#409）", async () => {
@@ -6034,6 +6207,37 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const read = await marketplace.getAssignment(assignment.id);
     expect(read?.evidence?.photoCapturedAt).toEqual(expected);
     expect(read?.evidence?.photoRefs).toHaveLength(expected.length);
+  });
+
+  it("Check-in 照片拍摄时间随 ref 存进 Assignment：beforePhotoCapturedAt 与 beforePhotoRefs 按下标一一对应、每一项是 Date（#412）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    // 每张照片的拍摄时间都不同：按下标核对才抓得住错位。
+    // 没拨钟，有效期间是 [NOW − 10min, NOW + 10min]（#20 人工决定 Q2）
+    const first = new Date(NOW.getTime() + 60 * 1000);
+    const second = new Date(NOW.getTime() + 120 * 1000);
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [
+        { data: new Uint8Array([1]), capturedAt: first },
+        { data: new Uint8Array([2]), capturedAt: second },
+      ],
+    });
+
+    const expected = [first, second];
+    expect(checkedIn.beforePhotoCapturedAt).toEqual(expected);
+    // 长度与 beforePhotoRefs 一一对应
+    expect(checkedIn.beforePhotoCapturedAt).toHaveLength(
+      checkedIn.beforePhotoRefs?.length ?? -1,
+    );
+    for (const at of checkedIn.beforePhotoCapturedAt ?? []) {
+      expect(at).toBeInstanceOf(Date);
+    }
+    // 读回的与提交时写入的一致（InMemory 经 copyAssignment 深拷贝）
+    const read = await marketplace.getAssignment(assignment.id);
+    expect(read?.beforePhotoCapturedAt).toEqual(expected);
+    expect(read?.beforePhotoCapturedAt).toHaveLength(
+      read?.beforePhotoRefs?.length ?? -1,
+    );
   });
 
   it("Rework 重交：photoCapturedAt 随新 photoRefs 整体覆盖，长度与值都是新的（#412）", async () => {
@@ -10710,6 +10914,183 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
           n.userId === "admin2",
       ),
     ).toEqual([]);
+  });
+
+  /** 离线扣款用的付款方式：命令层从 Organization 读出来的形状，这里直接给。 */
+  const orgSavedMethod = { customerId: "cus_org", paymentMethodId: "pm_org" };
+
+  /**
+   * 通知整理成 (userId, event) 并按 userId 排序：收件人的先后不是约定，
+   * 谁收到、收到几条才是。整表比对，顺带锁住「别人一条都没收到」。
+   */
+  function sortedNotifications(notifier: FakeNotifier) {
+    return notifier.items
+      .map((n) => ({ userId: n.userId, event: n.event }))
+      .sort((a, b) => a.userId.localeCompare(b.userId));
+  }
+
+  it("离线扣卡要求验证（requires_action）：Job 不发布，经办 Member 和 Organization 全部管理员各收到一条 jobPaymentFailed，不发给 orgId（#524，ADR 0010）", async () => {
+    const { marketplace, repo, notifier, payments, org } =
+      await orgWithMembers({ instantPayment: false });
+    payments.requireActionNextOffSessionPayment();
+
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+      customer: orgSavedMethod,
+    });
+
+    // Job 不发布：不可抢、不在可抢列表、钱没动
+    expect(job.status).toBe("paymentFailed");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    await expect(marketplace.grab("w1", job.id)).rejects.toThrow(
+      /no longer open/,
+    );
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listAssignments()).toEqual([]);
+    const payment = await repo.getJobPayment(job.id);
+    assert(payment !== undefined);
+    expect(payment.status).toBe("failed");
+    expect(payment.failureReason).toBe("requires_action");
+
+    const failed = { kind: "jobPaymentFailed" as const, jobId: job.id };
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: failed },
+      { userId: "creator", event: failed },
+      { userId: "m1", event: failed },
+    ]);
+
+    // 重复调用（发布请求里已失败、webhook 又投一次）：状态不动，管理员
+    // 也不重复收到
+    await marketplace.failJobPayment(
+      job.id,
+      payment.paymentIntentId,
+      "requires_action",
+    );
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+    expect(notifier.items).toHaveLength(3);
+  });
+
+  it("离线扣卡要求验证、经办人本人就是管理员：只收到一条（经办 Member 与管理员去重）（#524）", async () => {
+    const { marketplace, notifier, payments, org } = await orgWithMembers({
+      instantPayment: false,
+    });
+    payments.requireActionNextOffSessionPayment();
+
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "admin2",
+      customer: orgSavedMethod,
+    });
+
+    expect(job.status).toBe("paymentFailed");
+    expect(sortedNotifications(notifier)).toEqual([
+      {
+        userId: "admin2",
+        event: { kind: "jobPaymentFailed", jobId: job.id },
+      },
+      {
+        userId: "creator",
+        event: { kind: "jobPaymentFailed", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("离线扣卡被拒（card_declined）：同一个调用点，只通知经办 Member，管理员收不到（#524：只有 requires_action 才通知管理员）", async () => {
+    const { marketplace, repo, notifier, payments, org } = await orgWithMembers({
+      instantPayment: false,
+    });
+    payments.declineNextOffSessionPayment("insufficient_funds");
+
+    const job = await marketplace.publishJob({
+      ...publishInput(org.id),
+      publishedBy: "m1",
+      customer: orgSavedMethod,
+    });
+
+    expect(job.status).toBe("paymentFailed");
+    expect((await repo.getJobPayment(job.id))?.failureReason).toBe(
+      "card_declined",
+    );
+    expect(sortedNotifications(notifier)).toEqual([
+      {
+        userId: "m1",
+        event: { kind: "jobPaymentFailed", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("离线扣卡网关抛错（gateway_error）：只通知经办 Member，管理员收不到（#524：只有 requires_action 才通知管理员）", async () => {
+    const { marketplace, repo, notifier, payments, org } = await orgWithMembers({
+      instantPayment: false,
+    });
+    payments.failNextPaymentIntent();
+
+    await expect(
+      marketplace.publishJob({
+        ...publishInput(org.id),
+        publishedBy: "m1",
+        customer: orgSavedMethod,
+      }),
+    ).rejects.toThrow(/createPaymentIntent failed/);
+
+    const [job] = await repo.listJobs();
+    assert(job !== undefined);
+    expect(job.status).toBe("paymentFailed");
+    expect((await repo.getJobPayment(job.id))?.failureReason).toBe(
+      "gateway_error",
+    );
+    expect(sortedNotifications(notifier)).toEqual([
+      {
+        userId: "m1",
+        event: { kind: "jobPaymentFailed", jobId: job.id },
+      },
+    ]);
+  });
+
+  it("发布人已被移除时要求验证：failJobPayment 发给全部管理员，每人一条（#524）", async () => {
+    const { marketplace, repo, notifier, org } = await orgWithMembers();
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+    expect(await repo.removeOrganizationMember(org.id, "m1")).toBe("removed");
+
+    await marketplace.failJobPayment(job.id, undefined, "requires_action");
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+    const failed = { kind: "jobPaymentFailed" as const, jobId: job.id };
+    expect(sortedNotifications(notifier)).toEqual([
+      { userId: "admin2", event: failed },
+      { userId: "creator", event: failed },
+    ]);
+  });
+
+  it("要求验证的通知有一个收件人发送失败：不挡其他收件人，状态照常推进，只记一条日志（jobId 与错误名，不含个人数据）（#524）", async () => {
+    const notifier = new PublishFailsForNotifier(new Set(["creator"]));
+    const { marketplace, repo, org } = await orgWithMembers({ notifier });
+    const job = await repo.saveJobAwaitingPayment(
+      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+      { price: 10_000, fee: 500 },
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await marketplace.failJobPayment(job.id, undefined, "requires_action");
+
+      expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification jobPaymentFailed ${job.id}: Error`,
+      );
+      const failed = { kind: "jobPaymentFailed" as const, jobId: job.id };
+      expect(sortedNotifications(notifier)).toEqual([
+        { userId: "admin2", event: failed },
+        { userId: "m1", event: failed },
+      ]);
+    } finally {
+      error.mockRestore();
+    }
   });
 
   it("通知发送失败不拖垮 failJobPayment：状态照常推进，只记一条日志（kind、jobId 与错误名，不含个人数据）", async () => {

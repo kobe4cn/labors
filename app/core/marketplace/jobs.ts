@@ -20,13 +20,15 @@ import type {
   CredentialType,
   Job,
   LocalizedText,
+  PaymentIntentInfo,
   Repository,
+  SavedPaymentMethod,
   TimeWindow,
   WorkerProfile,
 } from "../ports";
 import { callOutFeeFor } from "../variation";
 import type { MarketplaceContext } from "./context";
-import { preconditionOf, recipientsFor } from "./shared";
+import { adminsOf, preconditionOf, recipientsFor } from "./shared";
 import { PublishJobRejectedError } from "../publish-job-rejected";
 
 // #1061：错误类型挪到 ../publish-job-rejected（拆掉与 delivery-job 的
@@ -51,6 +53,19 @@ export class PaymentLimitExceededError extends Error {
     this.name = "PaymentLimitExceededError";
   }
 }
+
+/**
+ * 支付失败的原因码白名单（#1125，ADR 0010）：failJobPayment 只接受这
+ * 三个机器码，网关的原始 error.message 与发卡行的原始 declineCode 不
+ * 入库、不进日志。#524 通知管理员要用其中的 requires_action。
+ */
+export const PAYMENT_FAILURE_REASONS = [
+  "requires_action",
+  "card_declined",
+  "gateway_error",
+] as const;
+
+export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
 
 /**
  * 判断是否单张付款上限拒绝：instanceof 失效时按 name 兜底，理由与
@@ -126,6 +141,14 @@ export interface PublishJobInput {
    * 超限在落库前拒绝。
    */
   paymentLimitCents?: Cents;
+  /**
+   * 离线扣款用的已保存付款方式（#1125，ADR 0010）：只由命令层实时读
+   * Organization 的绑定填（Organizations.getSavedPaymentMethod），调用方
+   * 传不进来（命令门面 Omit 后显式覆盖）。带 customer 时按离线扣款创建
+   * PaymentIntent（off_session + confirm），Job 照常停在待付款等 webhook；
+   * 个人发布不带这个键。
+   */
+  customer?: SavedPaymentMethod;
 }
 
 /** 发布时刻与 Time Window 开始时间允许的最大间隔（GLOSSARY：Time Window）。 */
@@ -405,12 +428,51 @@ export interface JobCommands {
    * 传了 paymentIntentId（#859，#519 决定 A）：先与付款记录核对，
    * 不一致（含没有记录或记录还没有 intent）时只记一行日志（只写
    * jobId）后返回、不推进；一致或不传时行为如上。
+   *
+   * 传了 reason（#1125）：写入付款记录的 failureReason，只接受
+   * PAYMENT_FAILURE_REASONS 白名单里的机器码——网关的原始错误消息与
+   * 发卡行的原始 declineCode 不入库。不传时不写（undefined，个人付款
+   * 的行为不变）。
+   *
+   * reason 是 requires_action 时（#524，ADR 0010：发卡行要求验证，Job
+   * 不发布）：通知的收件人是经办 Member 加 Organization 的全部管理员
+   *（去重），个人 Requester 仍只发本人。其他 reason 的收件人不变。
    */
-  failJobPayment(jobId: string, paymentIntentId?: string): Promise<void>;
+  failJobPayment(
+    jobId: string,
+    paymentIntentId?: string,
+    reason?: PaymentFailureReason,
+  ): Promise<void>;
 }
 
 export function createJobCommands(ctx: MarketplaceContext): JobCommands {
   const { clock, repo, payments, notifier } = ctx;
+
+  /**
+   * 网关抛错后的结算（#694、#1125）：转 paymentFailed 与通知 Requester
+   * 都交给 failJobPayment（通知它自己发，这里不重复发）。它自己的报错
+   * 兜住，不能盖掉调用方的原错误——原错误由调用方在 await 之后自己抛。
+   * reason 只在离线扣款时给 gateway_error（#523 决定 4：个人付款的行为
+   * 不变，不写原因）；网关超时但意图实际已建好的情况由 webhook 兜底
+   * 关联（#1126）接住。
+   */
+  async function failAfterGatewayError(
+    jobId: string,
+    reason: PaymentFailureReason | undefined,
+  ): Promise<void> {
+    try {
+      await commands.failJobPayment(jobId, undefined, reason);
+    } catch (settleError) {
+      // 日志只写 jobId 与错误名，不写个人数据（口径同 failJobPayment）。
+      const errorName =
+        settleError instanceof Error
+          ? settleError.name
+          : typeof settleError;
+      console.error(
+        `failJobPayment after gateway error ${jobId}: ${errorName}`,
+      );
+    }
+  }
 
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
   // failJobPayment（比在 catch 里重抄一遍结算逻辑可靠）。
@@ -552,7 +614,13 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
                 cargoWeightKg: delivery.cargoWeightKg,
               }),
         },
-        { price, fee },
+        {
+          price,
+          fee,
+          // 离线扣款（#1125）：发布那一刻用的付款方式存进付款记录，调度
+          // 进程重放（#1127）用存下的值，不读 Organization 当前的卡。
+          ...(input.customer === undefined ? {} : { customer: input.customer }),
+        },
       );
 
       // 开放阶段（#741）：发布时按当时配置与「有没有符合条件的候选」
@@ -583,31 +651,80 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         console.error(`open phase for new job ${job.id}: ${errorName}`);
       }
 
+      if (input.customer === undefined) {
+        // 个人付款（#694）：行为不变——网关抛错、或存 intent id 时存储
+        // 出错（setJobPaymentIntent 也在 try 里），都转 paymentFailed 并
+        // 把原错误抛给调用方。
+        try {
+          const intent = await payments.createPaymentIntent({
+            jobId: job.id,
+            amount: price + fee,
+          });
+          await repo.setJobPaymentIntent(job.id, intent.id);
+        } catch (err) {
+          await failAfterGatewayError(job.id, undefined);
+          throw err;
+        }
+        return job;
+      }
+
+      // 离线扣款（#1125，ADR 0010）：off_session + confirm 由网关适配器
+      // 做。发卡行的两种拒绝以状态返回、不抛错（#1122），见下面的映射；
+      // processing / succeeded 等留在 pendingPayment，由 webhook 推进
+      // （网关同步成功也不在发布请求里结算）。
+      let intent: PaymentIntentInfo;
       try {
-        const intent = await payments.createPaymentIntent({
+        intent = await payments.createPaymentIntent({
           jobId: job.id,
           amount: price + fee,
+          customer: input.customer,
         });
+      } catch (err) {
+        // 网关抛错（#523 决定 5）：意图有没有建好不知道，照旧转
+        // paymentFailed、原因记 gateway_error；残留的意图由 webhook 按
+        // metadata.jobId 兜底关联（#1126）。原错误照旧抛出。
+        await failAfterGatewayError(job.id, "gateway_error");
+        throw err;
+      }
+
+      try {
         await repo.setJobPaymentIntent(job.id, intent.id);
       } catch (err) {
-        // 网关失败（#518），或存 intent id 时存储出错（setJobPaymentIntent
-        // 也在 try 里；这种情况网关上可能已有意图，见 #519 / #523 的边界
-        // 说明）：转 paymentFailed 与通知 Requester 都交给
-        // failJobPayment（通知它自己发，这里不重复发）。它自己的报错
-        // 兜住，不能盖掉原错误——调用方仍按「网关失败」处理。
+        // 意图已建好、只差 intent id（#523 决定 1 (c)）：不判失败、不调
+        // failJobPayment，Job 留在 pendingPayment——调度进程用付款记录
+        // 存下的 customer 重放补存（#1127），webhook 按 metadata.jobId
+        // 兜底关联（#1126）。日志只写 jobId 与错误名，不写个人数据。
+        const errorName = err instanceof Error ? err.name : typeof err;
+        console.error(`setJobPaymentIntent ${job.id}: ${errorName}`);
+        return job;
+      }
+
+      // 发卡行要求验证或拒绝：先存 intent id 再结算——带 intent 的
+      // failJobPayment 会先与付款记录核对，顺序反了只发运营告警就返回。
+      if (
+        intent.status === "requires_action" ||
+        intent.status === "requires_payment_method"
+      ) {
+        const reason: PaymentFailureReason =
+          intent.status === "requires_action"
+            ? "requires_action"
+            : "card_declined";
+        // 只记白名单码：intent.declineCode 是发卡行的原始码，不入库、
+        // 不进日志（#1245 验收）。结算报错兜住，不盖过下面的返回。
         try {
-          await commands.failJobPayment(job.id);
+          await commands.failJobPayment(job.id, intent.id, reason);
         } catch (settleError) {
-          // 日志只写 jobId 与错误名，不写个人数据（口径同 failJobPayment）。
           const errorName =
             settleError instanceof Error
               ? settleError.name
               : typeof settleError;
           console.error(
-            `failJobPayment after gateway error ${job.id}: ${errorName}`,
+            `failJobPayment after ${reason} ${job.id}: ${errorName}`,
           );
         }
-        throw err;
+        // 返回重新读出的 Job（#523 本票决定 1 A）：状态已是 paymentFailed，
+        // 调用方按状态展示，不用另定错误语义。
+        return (await repo.getJob(job.id)) ?? job;
       }
 
       return job;
@@ -996,7 +1113,7 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
     },
 
-    async failJobPayment(jobId, paymentIntentId) {
+    async failJobPayment(jobId, paymentIntentId, reason) {
       // 传了 intent（#859，#519 决定 A）：先与付款记录核对，不一致
       //（含没有记录或记录还没有 intent）发运营告警（#1034，B1）后返
       // 回，不推进。callback=failed：钱没扣，不需要退款对账。
@@ -1013,7 +1130,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
       // 是否通知只看 settleJobPayment 的返回值（本次是否真的转移了
       // 状态），不看事前读到的状态：并发与重复调用都不会重复通知。
-      const moved = await repo.settleJobPayment(jobId, "failed", []);
+      // reason 只进白名单里的机器码（#1125），settleJobPayment 只在
+      // 本次结算生效时写入付款记录。
+      const moved = await repo.settleJobPayment(jobId, "failed", [], reason);
       if (!moved) {
         return;
       }
@@ -1024,7 +1143,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 通知在结算落地之后发：每个收件人单独兜住，一个失败不挡其他
       // 收件人、也不拖垮结算结果（#536，口径同 evidenceSubmitted）。
       // 日志只写 jobId 与错误名，不写个人数据。
-      for (const userId of await recipientsFor(ctx, job.requesterId, jobId)) {
+      let recipients = await recipientsFor(ctx, job.requesterId, jobId);
+      // 发卡行要求验证（#524，ADR 0010）：验证要管理员回来做，所以
+      // Organization 的全部管理员也收，与经办 Member 去重。其他原因
+      // （被拒、网关出错）和不带 reason 的 webhook / 对账路径不扩收件人。
+      if (reason === "requires_action") {
+        recipients = [
+          ...new Set([...recipients, ...(await adminsOf(ctx, job.requesterId))]),
+        ];
+      }
+      for (const userId of recipients) {
         try {
           await notifier.publish(userId, { kind: "jobPaymentFailed", jobId });
         } catch (error) {

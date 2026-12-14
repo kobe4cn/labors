@@ -109,7 +109,7 @@ export interface Assignment {
   beforePhotoRefs?: string[];
   /**
    * #412：Check-in 照片的拍摄时间，与 beforePhotoRefs 按下标一一对应。
-   * 旧单值列 beforePhotoRef 没有拍摄时间；还没有写入命令时无此键。
+   * 旧单值列 beforePhotoRef 没有拍摄时间；Check-in 前无此键。
    */
   beforePhotoCapturedAt?: Date[];
   /** Check-in 时的浏览器定位（#165）：隐私数据，未提供时无此键。 */
