@@ -3829,6 +3829,131 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1172（zh-CN 术语统一 5/5，票面 Browser check）：Worker 抢单列表、
+  // Requester Job 详情、Operator Job 列表各截一张 zh-CN 图，确认没有英文
+  // 常用术语混写。复用 serial 块里已登录的三个 context（发码 60 秒限频，
+  // 不重新登录）；jobId 此刻还是 grabbed（#301 之后才验收），详情页正好
+  // 显示「已抢单」。否定断言按 #1101 限定在字典元素上并逐元素扫：导航、
+  // 顶栏标题、表头、状态徽章、术语标签——页面上的 Job 标题、描述、
+  // Organization 名是英文用户内容，不能整页搜「Job」。断言完各切回英文，
+  // 不把语言偏好漏给后面的步骤（同 #362 的写法）。
+  test("三页 zh-CN：常用术语译成中文、字典元素无英文混写（#1172）", async () => {
+    // 译名表「译成中文」栏的常用术语 + 旧译「档位」「争议」。
+    const banned = [
+      "Job",
+      "Worker",
+      "Requester",
+      "Operator",
+      "Assignment",
+      "Grab",
+      "档位",
+      "争议",
+    ];
+    // 逐元素逐词扫：scope 只装字典文案（正例锚点已先行断言存在）。
+    const sweep = async (label: string, scopes: Locator[]) => {
+      const elements = (await Promise.all(scopes.map((s) => s.all()))).flat();
+      expect(
+        elements.length,
+        `${label} 一个字典元素都没找到，断言会空过`,
+      ).toBeGreaterThan(0);
+      for (const el of elements) {
+        for (const term of banned) {
+          await expect(el, `${label} 的字典元素含 ${term}`).not.toContainText(
+            term,
+          );
+        }
+      }
+    };
+
+    // 1. worker-1 抢单列表：顶栏标题、主导航、卡片里的评分行都是字典文案。
+    const worker = workerPage!;
+    await switchLang(worker, "zh-CN", "/worker/jobs");
+    const workerNav = worker.getByRole("navigation", { name: "工人主导航" });
+    await expect(workerNav).toHaveCount(1);
+    const workerTitle = worker.locator("header h1");
+    await expect(workerTitle).toHaveText("可抢工单");
+    const ratingLines = worker.locator("p").filter({ hasText: "发单方评分" });
+    await expect(ratingLines.first()).toBeVisible();
+    await sweep("worker /worker/jobs", [workerNav, workerTitle, ratingLines]);
+    await worker.screenshot({
+      path: "test-results/worker-1172-jobs-zh-CN.png",
+    });
+    await switchLang(worker, "en", "/worker/jobs");
+    await expect(
+      worker.getByRole("navigation", { name: "Worker main navigation" }),
+    ).toHaveCount(1);
+
+    // 2. requester-1 的 Job 详情（grabbed）：状态徽章、时间窗口行、价格
+    //    拆分、「这位工人」小节；描述卡里是英文用户内容，不进扫描范围。
+    //    Requester 侧 grabbed 的徽章是 Requester 视角文案「已有工人接单」
+    //（#159，不是 Worker 视角的「已抢单」）。
+    const requester = requesterPage!;
+    await switchLang(requester, "zh-CN", `/requester/jobs/${jobId}`);
+    const requesterNav = requester.getByRole("navigation", {
+      name: "发单方主导航",
+    });
+    await expect(requesterNav).toHaveCount(1);
+    const badge = requester
+      .locator("h1")
+      .getByText("已有工人接单", { exact: true });
+    await expect(badge).toHaveCount(1);
+    const priceLabels = requester
+      .locator("span")
+      .filter({ hasText: /工单价格|平台服务费|合计应付/ });
+    await expect(
+      priceLabels.filter({ hasText: "工单价格" }).first(),
+    ).toBeVisible();
+    const timeWindowLine = requester
+      .locator("p")
+      .filter({ hasText: "时间窗口" });
+    await expect(timeWindowLine.first()).toBeVisible();
+    const workerMarkTitle = requester
+      .locator("h2")
+      .filter({ hasText: "这位工人" });
+    await expect(workerMarkTitle).toHaveCount(1);
+    await sweep("requester 详情", [
+      requesterNav,
+      badge,
+      timeWindowLine,
+      priceLabels,
+      workerMarkTitle,
+      requester.getByRole("button", { name: "收藏这位工人" }),
+      requester.getByRole("button", { name: "拉黑这位工人" }),
+    ]);
+    await requester.screenshot({
+      path: "test-results/requester-1172-job-detail-zh-CN.png",
+    });
+    await switchLang(requester, "en", `/requester/jobs/${jobId}`);
+    await expect(
+      requester.getByRole("navigation", { name: "Requester main navigation" }),
+    ).toHaveCount(1);
+
+    // 3. operator 的 Job 列表（1280 宽正好是表格，#1059）：侧栏导航与
+    //    表头按 <th> 逐个扫（#1101），不整页搜「Job」（标题列是用户内容）。
+    const operator = operatorPage!;
+    await switchLang(operator, "zh-CN", "/operator/jobs");
+    const operatorNav = operator.getByRole("navigation", {
+      name: "运营主导航",
+    });
+    await expect(operatorNav).toHaveCount(1);
+    await expect(
+      operator.getByRole("columnheader", { name: "工单价格" }),
+    ).toBeVisible();
+    await expect(
+      operator.getByRole("columnheader", { name: "工人" }),
+    ).toBeVisible();
+    const headers = operator.locator("th");
+    await expect(headers.first()).toBeVisible();
+    await sweep("operator /operator/jobs", [operatorNav, headers]);
+    await operator.screenshot({
+      path: "test-results/operator-1172-jobs-zh-CN.png",
+    });
+    await switchLang(operator, "en", "/operator/jobs");
+    await expect(
+      operator.getByRole("columnheader", { name: "Worker" }),
+    ).toBeVisible();
+  });
+
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
   // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
