@@ -1001,8 +1001,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
     expect(html).toContain("取消工单");
     expect(html).not.toContain("新的工单价格");
     // Check-in 后：支付 Call-out Fee、退回余额、平台服务费不退。
-    expect(html).toContain("Worker 已签到，取消将支付本次上门的 Call-out Fee");
-    expect(html).toContain("Call-out Fee（付给 Worker）");
+    expect(html).toContain("工人已签到，取消将支付本次上门的 Call-out Fee");
+    expect(html).toContain("Call-out Fee（付给工人）");
     expect(html).toContain("NZ$40.00");
     expect(html).toContain("退回工单价格");
     expect(html).toContain("NZ$80.00");
@@ -1053,7 +1053,7 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", ()
 
     expect(html).toContain("取消后的金额");
     expect(html).toContain("退回工单价格");
-    expect(html).toContain("Call-out Fee（付给 Worker）");
+    expect(html).toContain("Call-out Fee（付给工人）");
     expect(html).toContain("平台服务费（不退）");
     expect(html.match(/NZ\$20\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$80\.00/g)).toHaveLength(1);
@@ -1280,7 +1280,7 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
       "zh-CN",
     );
 
-    expect(html).toContain("Worker 提出的 Variation");
+    expect(html).toContain("工人提出的 Variation");
     expect(html).toContain("追加金额");
     expect(html).toContain("需要额外更换水龙头");
     expect(html).toContain("追加的平台服务费");
@@ -1550,8 +1550,10 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
       },
       "zh-CN",
     );
-    expect(awaiting).toContain("争议裁决");
-    expect(awaiting).toContain("等待 Operator 裁决");
+    expect(awaiting).toContain("Dispute 裁决");
+    expect(awaiting).toContain("等待运营裁决");
+    // 术语统一（#1168）：zh-CN 页面不再出现英文 Operator。
+    expect(awaiting).not.toContain("Operator");
     expect(awaiting).not.toContain('name="intent"');
 
     const rework = renderDetail(
@@ -1564,7 +1566,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
       },
       "zh-CN",
     );
-    expect(rework).toContain("已要求 Worker 返工");
+    expect(rework).toContain("已要求工人返工");
 
     const refunded = renderDetail(
       {
@@ -1585,7 +1587,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
     expect(refunded).toContain("裁决为终局");
   });
 
-  it("reworkSubmitted：验收区「确认验收」与「交 Operator 终裁」两个中文按钮，没有打回表单（#768）", () => {
+  it("reworkSubmitted：验收区「确认验收」与「交运营终裁」两个中文按钮，没有打回表单（#768）", () => {
     const html = renderDetail(
       {
         ...DETAIL,
@@ -1600,7 +1602,7 @@ describe("/requester/jobs/:jobId 渲染：裁决状态卡（#824，zh-CN）", ()
 
     expect(html).toContain("确认验收");
     expect(html).toContain('name="intent" value="escalate"');
-    expect(html).toContain(">交 Operator 终裁</button>");
+    expect(html).toContain(">交运营终裁</button>");
     expect(rejectFormHtml(html)).toBeUndefined();
     expect(html.match(/name="intent"/g)).toHaveLength(1);
   });
@@ -1691,15 +1693,15 @@ describe("/requester/jobs/:jobId 渲染：Worker 标记卡（#739，zh-CN）", (
     };
     const unmarked = renderDetail(GRABBED, "zh-CN");
 
-    expect(unmarked).toContain("收藏这位 Worker");
-    expect(unmarked).toContain("拉黑这位 Worker");
+    expect(unmarked).toContain("收藏这位工人");
+    expect(unmarked).toContain("拉黑这位工人");
 
     const blocked = renderDetail({ ...GRABBED, workerMark: "block" }, "zh-CN");
 
     expect(blocked).toContain("已拉黑");
     expect(blocked).toContain(">取消</button>");
-    expect(blocked).not.toContain("收藏这位 Worker");
-    expect(blocked).not.toContain("拉黑这位 Worker");
+    expect(blocked).not.toContain("收藏这位工人");
+    expect(blocked).not.toContain("拉黑这位工人");
   });
 });
 
@@ -1770,7 +1772,7 @@ describe("/requester/jobs/:jobId 渲染：重新发布（#637，en）", () => {
 
 describe("/requester/jobs/:jobId 渲染：重新发布（#637，zh-CN）", () => {
   const HINT_ZH =
-    "Worker 在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布";
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布";
 
   it("开工后 Abandonment 过期：中文提示与「重新发布」链接都在", () => {
     const html = renderDetail(

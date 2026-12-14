@@ -78,6 +78,20 @@ export class RecoveryActionError extends Error {
 }
 
 /**
+ * instanceof 之外再认 name：路由层与 core 在测试里可能落在两个模块
+ * 实例上（vi.resetModules），跨实例 instanceof 会失败（isNothingToPayError
+ * 同款写法，marketplace/payouts.ts）。
+ */
+export function isRecoveryActionError(
+  error: unknown,
+): error is RecoveryActionError {
+  if (error instanceof RecoveryActionError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "RecoveryActionError";
+}
+
+/**
  * 校验处理原因（外部输入）：非空、不超过 MAX_REJECTION_REASON_LENGTH、
  * 无控制字符的单行文本，失败抛 invalid_reason。写法对齐
  * validateRejection（acceptance.ts）——core 不 import app/form-text.ts

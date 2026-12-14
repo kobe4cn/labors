@@ -31,6 +31,10 @@ const state = vi.hoisted(() => ({
   // #1010：收款开关（isPaymentCollectionAvailable 的替身值）。生产语义由
   // 用例自己组合——「生产 + 没配 Stripe 密钥」要把两个都置上。
   collectionAvailable: true,
+  // #1181：paymentCollectionStatus 的 testMode 替身值；不设时跟
+  // collectionAvailable 走，生产 live（available true、testMode false）
+  // 用例要单独置 false。
+  collectionTestMode: undefined as boolean | undefined,
   // 发布路径收款检查（checkPaymentCollectionForPublish）的替身值；不设时
   // 跟 collectionAvailable 走。单独可设，才能断言 publish 用的是这一个
   // （#1179 验收：路由改回 isPaymentCollectionAvailable 会丢告警）。
@@ -84,13 +88,14 @@ vi.mock("../core/marketplace.server", async () => {
     // 真实实现按「非生产，或收款配置合格」判断（#1010、#1179）；测试里
     // 由 state 驱动，生产语义由用例自己组合。publish 路径用
     // checkPaymentCollectionForPublish（配错时真实现还会发运营告警），
-    // loader 用 isPaymentCollectionAvailable，两者共用同一替身值。
+    // loader 用 paymentCollectionStatus（#1181：available 之外还要
+    // testMode 决定「测试支付」提示），共用同一组替身值。
     isPaymentCollectionAvailable: () => state.collectionAvailable,
     checkPaymentCollectionForPublish: () =>
       state.publishCheckAvailable ?? state.collectionAvailable,
     paymentCollectionStatus: () => ({
       available: state.collectionAvailable,
-      testMode: state.collectionAvailable,
+      testMode: state.collectionTestMode ?? state.collectionAvailable,
     }),
   };
 });
@@ -2065,7 +2070,7 @@ describe("/requester/jobs/new loader", () => {
     expect(data.prefill).toBeUndefined();
   });
 
-  it("loader 下发 paymentsAvailable（#1010 跟随收款开关）：dev true；生产没配 Stripe 密钥 false；生产配齐两个密钥 true", async () => {
+  it("loader 下发 paymentsAvailable 与 testPaymentMode（#1010、#1181）：dev 两个都 true；生产没配都 false；生产放行测试密钥 两个都 true；生产 live true/false", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -2076,15 +2081,27 @@ describe("/requester/jobs/new loader", () => {
 
     const dev = await route.loader(loaderArgs({ Cookie: cookie }));
     expect(dev.paymentsAvailable).toBe(true);
+    // dev 恒为测试模式（Fake 网关即时确认、不扣款）。
+    expect(dev.testPaymentMode).toBe(true);
 
     state.production = true;
     state.collectionAvailable = false;
     const prodWithoutKeys = await route.loader(loaderArgs({ Cookie: cookie }));
     expect(prodWithoutKeys.paymentsAvailable).toBe(false);
+    expect(prodWithoutKeys.testPaymentMode).toBe(false);
 
+    // 生产 + 放行的测试密钥：收款可用且是测试模式。
     state.collectionAvailable = true;
-    const prodWithKeys = await route.loader(loaderArgs({ Cookie: cookie }));
-    expect(prodWithKeys.paymentsAvailable).toBe(true);
+    state.collectionTestMode = true;
+    const prodWithTestKeys = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(prodWithTestKeys.paymentsAvailable).toBe(true);
+    expect(prodWithTestKeys.testPaymentMode).toBe(true);
+
+    // 生产 + live 密钥：收款可用但不是测试模式——「测试支付」提示不显示。
+    state.collectionTestMode = false;
+    const prodLive = await route.loader(loaderArgs({ Cookie: cookie }));
+    expect(prodLive.paymentsAvailable).toBe(true);
+    expect(prodLive.testPaymentMode).toBe(false);
   });
 
   it("loader 下发 categories：只含启用的、按 sortOrder 排、第一项 delivery；zh-CN 时名称是中文（#305）", async () => {

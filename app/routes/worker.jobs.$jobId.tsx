@@ -7,10 +7,12 @@
 // 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
 // 读后的 taken 都渲染同一个禁用态；但本单 Worker（抢到这张单的就是当前
 // 查看者，#578）看到的不是「已被抢走」，而是去自己的 Assignment 详情的
-// 入口。Grab 被平台限制拦下（#483：Time
+// 入口。Grab 的平台限制（#483：Time
 // Window 重叠 / Tier 并发上限；#501：缺 Credential；#898：Reliability
-// 暂停 / 低分）时 Job 仍 open：按钮保持可用，上方用
-// Alert 显示拦截原因，action 以 409 + grabRejected 原因码返回。
+// 暂停 / 低分）由 loader 事先评估（#746）：多个原因按展示优先级只
+// 下发一个，按钮禁用、上方用 Alert 显示该原因；action 以 409 +
+// grabRejected 原因码返回的分支保留给 priceChanged / 竞争（页面
+// 打开之后才出现的变化）。
 import {
   Form,
   data,
@@ -106,6 +108,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     assignment !== undefined && assignment.workerId === user.id
       ? assignment.id
       : null;
+  // 不能 Grab 的原因事先评估（#746）：Job 仍 open 且查看者不是本单
+  // Worker 时，按 grab 同一口径逐项评估（credentialMissing /
+  // suspended / reliabilityLow / concurrencyLimit / timeWindowOverlap，
+  // 命令层再并入 openPhase），多个原因只下发优先级最高的一个。两个键
+  // 恒下发：无原因 null（页面渲染可点的抢单按钮）。只回原因码与缺的
+  // Credential 类型 id，不带分数、暂停到期日（#898 的口径）。每次
+  // 请求现算，不做进程内缓存（多实例约束）。
+  const grabBlocker =
+    job.status === "open" && myAssignmentId === null
+      ? await commands.grabBlockerFor(job.id)
+      : undefined;
   // 所需 Credential 的 { id, name }（#501）：类型名单每次请求现查，不做
   // 模块级缓存（多实例约束）。不按 active 过滤——Job 发布后类型被停用，
   // 这项要求仍保留、名称照常显示（#493：停用只是不再接受新申请）；名称
@@ -167,6 +180,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     // waiting 时是 ISO 时刻（#744），可抢 / 本单 Worker 一律 null：两种
     // 情况都不显示「X 分钟后开放」，不用别的值区分 Favorite 与 Tier 够。
     opensAt: openPhase === undefined ? null : openPhase.opensAt.toISOString(),
+    // 事先评估的唯一原因（#746）：码与缺的 Credential 类型 id；无原因
+    //（可抢 / 非 open / 本单 Worker）两个键都是 null。
+    grabBlocker: grabBlocker?.code ?? null,
+    missing: grabBlocker?.missing ?? null,
     // Organization 名义发布时的名称（#748）：个人 Requester 的单是 null
     //（页面不渲染名称行）。
     organizationName: organization?.name ?? null,
@@ -250,7 +267,8 @@ export async function action({ request, params }: Route.ActionArgs) {
 // taken）后页面还停在打开时的 open 状态，按钮仍可点、没有任何提示
 //（PR #292 评审阻断项）。409 时强制重读 loader，状态徽章与按钮都换成
 // 最新的 Job；Grab 被拦（409 grabRejected）也走这里，重读后 Job 仍
-// open、按钮保持可用。
+// open——loader 事先评估仍有原因时按钮禁用并显示那一个原因（#746），
+// 没有原因（竞争后到、priceChanged）按钮保持可用。
 export function shouldRevalidate({
   actionStatus,
   defaultShouldRevalidate,
@@ -282,21 +300,26 @@ export default function WorkerJobDetailPage() {
     organizationName,
     requiredCredentials,
     opensAt,
+    grabBlocker,
+    missing,
   } = useLoaderData<typeof loader>();
   // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
-  // 抢走，按钮变禁用；grabRejected（#483）＝Grab 被平台限制拦下，按钮
-  // 保持可用、上方显示原因提示。credentialMissing 再多带 missing（缺少
-  // 项的类型 id，#501）。
+  // 抢走，按钮变禁用；grabRejected（#483）＝页面打开后才出现的拒绝
+  //（priceChanged / 竞争），按钮保持可用、上方显示原因提示。
+  // credentialMissing 再多带 missing（缺少项的类型 id，#501）。
   const actionData = useActionData<typeof action>();
   const taken = loaderTaken || (actionData !== undefined && "taken" in actionData);
   const grabRejected =
     actionData !== undefined && "grabRejected" in actionData
       ? actionData.grabRejected
       : undefined;
+  // 缺少项的类型 id：action 的 409 带了 missing（#501）就用它，否则用
+  // loader 事先评估的 missing（#746）——两个来源只在各自分支渲染，
+  // 名称映射共用同一份。
   const missingIds =
     actionData !== undefined && "missing" in actionData
       ? actionData.missing
-      : undefined;
+      : missing;
   // alert 里逐项列名称（#501）：id→name 用 loader 的所需清单映射（含停用
   // 类型），查不到的类型回落显示 id 本身。
   const nameOfCredential = new Map(
@@ -446,6 +469,7 @@ export default function WorkerJobDetailPage() {
           taken={taken}
           opensAt={opensAt}
           priceCents={priceCents}
+          grabBlocker={grabBlocker}
           grabRejected={grabRejected}
           missingCredentials={missingCredentials}
         />
@@ -458,17 +482,22 @@ export default function WorkerJobDetailPage() {
  *  Worker（#578）→ 去 Assignment 详情的入口——优先于 taken（含
  *  actionData 的 409），primary 不用 accent（MASTER.md 把 accent 留给
  *  Grab）；被别人抢走 → 禁用的「已被抢走」（被抢走的 Job 可能还在
- *  Priority Window 内，taken 先于 waiting 提示）；Priority Window 内
- *  Tier 不够（#744，opensAt 非 null）→ 禁用的抢单按钮 + 「X 分钟后
- *  开放」（与列表卡片同一条文案）；open → 抢单（Grab 被平台限制拦下
- *  时 Job 仍 open，原因提示放在按钮上方）。credentialMissing 时提示
- *  逐项列出缺少的 Credential 名称，并给出去申请的链接（#501）。 */
+ *  Priority Window 内，taken 先于 waiting 提示）；loader 事先评估出
+ *  不能 Grab 的原因（#746，openPhase 除外——落回下一分支的「X 分钟
+ *  后开放」）→ 禁用的抢单按钮 + 唯一的原因提示，不渲染可提交的
+ *  form；Priority Window 内 Tier 不够（#744，opensAt 非 null）→
+ *  禁用的抢单按钮 + 「X 分钟后开放」（与列表卡片同一条文案）；open
+ *  → 抢单（页面打开后才出现的拒绝走 action 的 409 grabRejected：
+ *  priceChanged / 竞争，按钮保持可用、原因提示放按钮上方）。
+ *  credentialMissing 的提示逐项列出缺少的 Credential 名称，并给出去
+ *  申请的链接（#501）。 */
 function BottomAction({
   lang,
   myAssignmentId,
   taken,
   opensAt,
   priceCents,
+  grabBlocker,
   grabRejected,
   missingCredentials,
 }: {
@@ -481,6 +510,9 @@ function BottomAction({
   /** 页面展示的 Job 价格（loader 下发）：hidden input 回传给 action 比价
    * （#855），String(priceCents) 生成的一定是合法整数分形态。 */
   priceCents: number;
+  /** loader 事先评估出的唯一原因（#746）；无原因 null。openPhase 不在
+   * 这里拦（由 opensAt 分支的「X 分钟后开放」表达）。 */
+  grabBlocker: GrabRejectedCode | null;
   grabRejected: GrabRejectedCode | undefined;
   missingCredentials: { id: string; name: string }[] | undefined;
 }) {
@@ -502,6 +534,28 @@ function BottomAction({
       <Button variant="accent" size="lg" disabled className="w-full">
         {t(lang, "worker.jobDetail.taken")}
       </Button>
+    );
+  }
+  // 事先评估（#746）：服务端已确认这名 Worker 现在不能 Grab，按钮禁用
+  // 并显示那一个原因，不再渲染可提交的 form（AC：按钮不可用 + 只显示
+  // 一个原因）。openPhase 除外——它由下面的 opensAt 分支表达（#1049：
+  // waiting 的文案是「X 分钟后开放」，不是拒绝）。
+  const preEvaluated =
+    grabBlocker !== null && grabBlocker !== "openPhase"
+      ? grabBlocker
+      : undefined;
+  if (preEvaluated !== undefined) {
+    return (
+      <div className="flex flex-col gap-3">
+        <GrabRejectedAlert
+          lang={lang}
+          code={preEvaluated}
+          missingCredentials={missingCredentials}
+        />
+        <Button variant="accent" size="lg" disabled className="w-full">
+          {t(lang, "worker.jobDetail.grab")}
+        </Button>
+      </div>
     );
   }
   // Priority Window（#744）：还没到能抢的时候，按钮禁用、提示与列表
@@ -529,37 +583,16 @@ function BottomAction({
   }
   return (
     <div className="flex flex-col gap-3">
-      {/* Grab 被平台限制拦下（#483）：Job 仍 open，按钮保持可用，原因
-          提示放在按钮上方（Alert 自带 role="alert"）。credentialMissing
-          （#501）逐项列出缺少的名称，再给一个去 /worker/credentials
-          申请的链接；名称由页面从 loader 的清单映射好传进来。 */}
+      {/* 页面打开后才出现的拒绝（#483）：Job 仍 open，按钮保持可用，原因
+          提示放在按钮上方（Alert 自带 role="alert"）。loader 事先评估
+          的分支（#746）上面已经 return，走到这里 grabBlocker 是 null 或
+          openPhase。 */}
       {grabRejected !== undefined && (
-        <Alert tone="warning">
-          {grabRejected === "credentialMissing" &&
-          missingCredentials !== undefined ? (
-            <>
-              <p>
-                {t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])}
-                {t(lang, "common.punct.colon")}
-              </p>
-              <ul className="mt-1 list-disc pl-4">
-                {missingCredentials.map((credential) => (
-                  <li key={credential.id}>{credential.name}</li>
-                ))}
-              </ul>
-              <Button
-                as="link"
-                to="/worker/credentials"
-                variant="secondary"
-                className="mt-2"
-              >
-                {t(lang, "worker.jobDetail.applyCredentials")}
-              </Button>
-            </>
-          ) : (
-            t(lang, GRAB_REJECTED_MESSAGE_KEYS[grabRejected])
-          )}
-        </Alert>
+        <GrabRejectedAlert
+          lang={lang}
+          code={grabRejected}
+          missingCredentials={missingCredentials}
+        />
       )}
       <Form method="post">
         {/* 期望价格（#855）：Worker 看到的价格随表单回传，action 与 Job
@@ -570,5 +603,48 @@ function BottomAction({
         </Button>
       </Form>
     </div>
+  );
+}
+
+/** Grab 被拦的原因提示（#483 / #501 / #746）：warning Alert（自带
+ *  role="alert"），credentialMissing 逐项列出缺少的 Credential 名称
+ *  并给出去 /worker/credentials 申请的链接（#501），其余码显示单条
+ *  文案。loader 事先评估（按钮禁用，#746）与 action 的 409（按钮保持
+ *  可用）两处共用；名称由页面从 loader 的清单映射好传进来。 */
+function GrabRejectedAlert({
+  lang,
+  code,
+  missingCredentials,
+}: {
+  lang: Lang;
+  code: GrabRejectedCode;
+  missingCredentials: { id: string; name: string }[] | undefined;
+}) {
+  return (
+    <Alert tone="warning">
+      {code === "credentialMissing" && missingCredentials !== undefined ? (
+        <>
+          <p>
+            {t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])}
+            {t(lang, "common.punct.colon")}
+          </p>
+          <ul className="mt-1 list-disc pl-4">
+            {missingCredentials.map((credential) => (
+              <li key={credential.id}>{credential.name}</li>
+            ))}
+          </ul>
+          <Button
+            as="link"
+            to="/worker/credentials"
+            variant="secondary"
+            className="mt-2"
+          >
+            {t(lang, "worker.jobDetail.applyCredentials")}
+          </Button>
+        </>
+      ) : (
+        t(lang, GRAB_REJECTED_MESSAGE_KEYS[code])
+      )}
+    </Alert>
   );
 }

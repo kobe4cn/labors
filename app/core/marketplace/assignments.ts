@@ -5,6 +5,9 @@ import { missingCredentials } from "../credential-requirement";
 import { validateCompletionNote } from "../completion-note";
 import { EvidenceRejectedError } from "../evidence-rejected";
 import { normalizeGeoFix } from "../geo-fix";
+// InMemory 与 PostgreSQL 两个仓库实现共用的 Grab 限制纯函数（#479 起）：
+// grabBlockersFor 的时间窗比对与「进行中」口径用同一份，保证两边判定一致。
+import { IN_PROGRESS_STATUSES, windowsOverlap } from "../grab-limits";
 import { netForJob } from "../job-refund";
 import type { NewLedgerEntry } from "../ledger";
 import { assertCents, type Cents } from "../money";
@@ -23,7 +26,7 @@ import {
   type ReliabilityAssessment,
   type ReliabilityEvent,
 } from "../reliability";
-import { DEFAULT_TIER_RULES, tierForWorker } from "../tier";
+import { DEFAULT_TIER_RULES, tierForWorkerOnce, type TierMemo } from "../tier";
 import {
   hasPendingVariation,
   isVariationExpired,
@@ -148,12 +151,14 @@ export interface AssignmentCommands {
    * open。界面提示在 #483。#1049 的 openPhase（Priority Window 内
    * Tier 不够、非该 owner 的 Favorite）不由本 core grab 抛：它在命令层
    *（app/auth/commands.ts 的 grab）用 openPhaseAccessFor 判为 waiting
-   * 时抛，同样 Job 保持 open。
+   * 时抛，同样 Job 保持 open。opts.tierMemo（#1050）是命令层传入的
+   * 请求内 Tier 缓存格：命令层开放阶段判定已算过 Tier 时这里复用，
+   * 一次 Grab 整个请求只算一次；不传时现算，行为不变。
    */
   grab(
     workerId: string,
     jobId: string,
-    opts?: { expectedPrice?: Cents },
+    opts?: { expectedPrice?: Cents; tierMemo?: TierMemo },
   ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
@@ -289,20 +294,48 @@ export interface AssignmentCommands {
    * （#19）也是 withdrawn、不写 abandonedAt。
    */
   getReliability(workerId: string): Promise<ReliabilityAssessment>;
+  /**
+   * 事先评估该 Worker 现在不能 Grab 该 Job 的全部原因（#746）：逐项与
+   * grab 的判定同口径——credentialMissing 带 missing（缺的类型 id，顺序
+   * 与 Job 的 requiredCredentials 一致）、suspended / reliabilityLow 复用
+   * Reliability 计算的 grabBlock、按当前 Tier 的并发上限、与进行中
+   * Assignment 的时间窗重叠。不含 openPhase（Priority Window 由命令层
+   * 加，#1049）与 priceChanged（提交时比价，#961）。codes 按
+   * GRAB_BLOCKER_PRIORITY 的顺序排（app/core/grab-eligibility.ts，多个
+   * 原因只显示哪个由 primaryGrabBlocker 取，这里负责收集全）。只读查询、
+   * 不缓存（多实例约束）：每次按 clock.now() 现算，响应只带原因码与缺的
+   * Credential 类型 id，不带分数、暂停到期日、事件详情。Job 不存在或不
+   * 是 open 时返回空数组——Job 本来就抢不了，谈不上「不能 Grab 的原因」
+   *（grab 照旧交给 claimJob 报错）。评估顺序与 claimJob 原子段内部的
+   * 判定顺序不同是有意的（展示优先级 ≠ 占单原子段的先后），不要为了一致
+   * 去改 claimJob（有契约用例锁定）。opts.tierMemo（#1050）是命令层
+   * 传入的请求内 Tier 缓存格：同一请求里开放阶段判定已算过 Tier 时这里
+   * 复用；不传时现算，行为不变。
+   */
+  grabBlockersFor(
+    workerId: string,
+    jobId: string,
+    opts?: { tierMemo?: TierMemo },
+  ): Promise<{ codes: GrabRejectedCode[]; missing?: string[] }>;
 }
 
 export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCommands {
   const { clock, repo, notifier, photos } = ctx;
 
   /**
-   * 读该 Worker 截至当前时刻的 Reliability（#897 的 getReliability 与
-   * #898 grab 的拦截共用）：只读查询，每次现算、不缓存（多实例约束）。
-   * Abandonment 一侧必须按 abandonedAt 筛（接口注释）：免责退出与
-   * Grab 后取消也是 withdrawn、不写 abandonedAt。
+   * 读该 Worker 截至当前时刻的 Reliability（#897 的 getReliability、
+   * #898 grab 的拦截与 #746 grabBlockersFor 共用）：只读查询，每次现算、
+   * 不缓存（多实例约束）。Abandonment 一侧必须按 abandonedAt 筛（接口
+   * 注释）：免责退出与 Grab 后取消也是 withdrawn、不写 abandonedAt。
+   * prefetchedAssignments 传入调用方已取的全量列表（#746：与并发上限 /
+   * 时间窗评估共用一次 listAssignments，不重复全量读）。
    */
-  async function reliabilityOf(workerId: string): Promise<ReliabilityAssessment> {
+  async function reliabilityOf(
+    workerId: string,
+    prefetchedAssignments?: Assignment[],
+  ): Promise<ReliabilityAssessment> {
     const events: ReliabilityEvent[] = [];
-    for (const assignment of await repo.listAssignments()) {
+    for (const assignment of prefetchedAssignments ?? (await repo.listAssignments())) {
       if (
         assignment.workerId !== workerId ||
         assignment.abandonedAt === undefined
@@ -349,6 +382,100 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
     return reliabilityFor(events, clock.now());
   }
 
+  /**
+   * Worker 当前 Tier 的并发上限（#482，grab 与 grabBlockersFor 共用）：
+   * tierForWorker 只读一次 listTierRules，顺带带回当前档的规则。
+   * tierMemo（#1050）传入命令层局部新建的请求内缓存格时，同一请求里的
+   * 多次评估（grabBlockersFor + grab）共用一次判定。saveTierRules 的
+   * validateTierRules 保证四档齐全，缺档只可能是数据异常：退回
+   * DEFAULT_TIER_RULES 里同档的默认上限（不让配置缺失变成不设限，
+   * Worker 也不会被降档），并记一条固定文案日志（只带档名，不含
+   * Worker id / 手机号等个人数据）。
+   */
+  async function maxConcurrentFor(
+    workerId: string,
+    tierMemo?: TierMemo,
+  ): Promise<number> {
+    const assessment = await tierForWorkerOnce(repo, workerId, clock.now(), tierMemo);
+    if (assessment.rule === undefined) {
+      console.error(
+        `tier rule missing for ${assessment.tier}, falling back to default limit`,
+      );
+    }
+    return (
+      assessment.rule?.maxConcurrentAssignments ??
+      (DEFAULT_TIER_RULES.find((item) => item.tier === assessment.tier) ??
+        DEFAULT_TIER_RULES[0]).maxConcurrentAssignments
+    );
+  }
+
+  /**
+   * grabBlockersFor 的逐项评估（#746）：credentialMissing → suspended /
+   * reliabilityLow → concurrencyLimit → timeWindowOverlap，按
+   * GRAB_BLOCKER_PRIORITY 的顺序推入。一次 listAssignments 供 Reliability
+   * 与「进行中」计数 / 时间窗比对共用（查库次数只随该 Worker 自己的
+   * Assignment 增长，不对全表 Job 逐个查）。
+   */
+  async function grabBlockersOf(
+    workerId: string,
+    jobId: string,
+    tierMemo?: TierMemo,
+  ): Promise<{ codes: GrabRejectedCode[]; missing?: string[] }> {
+    const job = await repo.getJob(jobId);
+    // Job 不存在或不是 open：grab 照旧交给 claimJob 报错（不存在 /
+    // 已被抢走），这里没有「事先可知的原因」可报。
+    if (job === undefined || job.status !== "open") {
+      return { codes: [] };
+    }
+    const codes: GrabRejectedCode[] = [];
+    let missing: string[] | undefined;
+    // credentialMissing（#624）：与 grab 的原子段外判定同口径——要求非空
+    // 才查、missing 顺序与 Job 的 requiredCredentials 一致。Credential
+    // 恰在评估与提交之间过期的竞争可以接受（#14 决定）。
+    if ((job.requiredCredentials?.length ?? 0) > 0) {
+      const valid = await validCredentialTypeIdsFor(repo, workerId, clock.now());
+      const notHeld = missingCredentials(job.requiredCredentials, valid);
+      if (notHeld.length > 0) {
+        codes.push("credentialMissing");
+        missing = notHeld;
+      }
+    }
+    // 一次全量读：Reliability 的 Abandonment 分档与下面「进行中」的
+    // 并发 / 时间窗评估共用（#746 的查库次数约束）。
+    const assignments = await repo.listAssignments();
+    // suspended / reliabilityLow（#898）：复用 reliabilityOf 的计算，
+    // 预取的列表传进去，不再第二次全量读。suspended 优先（reliabilityFor
+    // 的口径），grabBlock 有值即二者取一。
+    const { grabBlock } = await reliabilityOf(workerId, assignments);
+    if (grabBlock !== undefined) {
+      codes.push(grabBlock);
+    }
+    // concurrencyLimit（#482）：该 Worker 进行中 Assignment 数达到其
+    // 当前 Tier 的上限。上限取法与 grab 同一 helper（缺档回落同口径）。
+    const inProgress = assignments.filter(
+      (assignment) =>
+        assignment.workerId === workerId &&
+        IN_PROGRESS_STATUSES.includes(assignment.status),
+    );
+    if (inProgress.length >= (await maxConcurrentFor(workerId, tierMemo))) {
+      codes.push("concurrencyLimit");
+    }
+    // timeWindowOverlap（#479）：对该 Worker 每条进行中 Assignment 读对应
+    // Job 的时间窗与目标 Job 比对；Job 读不到（防御性，正常不会发生）
+    // 无从比对，跳过该条而不是抛错。命中一条即可，不用列全。
+    for (const assignment of inProgress) {
+      const held = await repo.getJob(assignment.jobId);
+      if (held === undefined) {
+        continue;
+      }
+      if (windowsOverlap(held.timeWindow, job.timeWindow)) {
+        codes.push("timeWindowOverlap");
+        break;
+      }
+    }
+    return missing === undefined ? { codes } : { codes, missing };
+  }
+
   return {
     async grab(workerId, jobId, opts) {
       // Job 快照只给下面的 Credential / Reliability 检查用；#961 的
@@ -390,21 +517,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
       // Tier 按 Grab 时刻的 Credential 有效性判（#491，clock.now()），
       // 规则从仓库实时读（saveTierRules 改过立即生效），不写死默认值。
-      // #978：tierForWorker 只读一次 listTierRules，顺带带回当前档的
-      // 规则。saveTierRules 的 validateTierRules 保证四档齐全，缺档只
-      // 可能是数据异常：退回 DEFAULT_TIER_RULES 里同档的默认上限（不让
-      // 配置缺失变成不设限，Worker 也不会被降档），并记一条固定文案日志
-      //（只带档名，不含 Worker id / 手机号等个人数据）。
-      const assessment = await tierForWorker(repo, workerId, clock.now());
-      const maxConcurrent =
-        assessment.rule?.maxConcurrentAssignments ??
-        (DEFAULT_TIER_RULES.find((item) => item.tier === assessment.tier) ??
-          DEFAULT_TIER_RULES[0]).maxConcurrentAssignments;
-      if (assessment.rule === undefined) {
-        console.error(
-          `tier rule missing for ${assessment.tier}, falling back to default limit`,
-        );
-      }
+      // tierMemo（#1050）：命令层局部新建的请求内缓存格，命令层开放
+      // 阶段判定 / grabBlockersFor 已算过 Tier 时这里复用。
+      const maxConcurrent = await maxConcurrentFor(workerId, opts?.tierMemo);
       // claimJob 在原子段里做完 expectedPrice 比价、Time Window 重叠
       // 检查、并发上限检查与占单：比价抛 GrabRejectedError（code
       // priceChanged，#961/#854，Worker 看到的价格与当前不等）、重叠抛
@@ -544,6 +659,12 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只读查询，每次现算（#897）：不缓存、不写库（多实例约束）。
       // 计算与 grab 的拦截共用 reliabilityOf（#898）。
       return reliabilityOf(workerId);
+    },
+
+    async grabBlockersFor(workerId, jobId, opts) {
+      // 只读评估（#746）：不缓存、不写库、不发通知（多实例约束）。
+      // tierMemo 只活在一个请求里（#1050），不跨请求。
+      return grabBlockersOf(workerId, jobId, opts?.tierMemo);
     },
 
     async proposeVariation(workerId, assignmentId, input) {
