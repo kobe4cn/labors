@@ -714,4 +714,296 @@ describe("pushNewJob", () => {
     );
     expect(claimedFor.sort()).toEqual([favorite.id, newcomer.id].sort());
   });
+
+  // ---- #875：被该 Job 的 requesterId 标为 Block 的 Worker 不推（GLOSSARY
+  // 「Block」：被拉黑的 Worker 看不到该 Requester 的任何 Job）。标记的
+  // owner 与 job.requesterId 同口径（ADR 0007：userId 或 orgId）。被跳过
+  // 的 Worker 不抢名额、不写推送记录；标记每次推送现查，取消 Block 后
+  // 下一张 Job 照常推 ----
+
+  /** 包一层 claimJobPush，记下抢过推送名额的 Worker（写法同 #881 用例）。 */
+  function recordClaims(repo: InMemoryRepository): string[] {
+    const claimedFor: string[] = [];
+    const original = repo.claimJobPush.bind(repo);
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return original(input);
+    };
+    return claimedFor;
+  }
+
+  it("个人 Requester 标为 Block 的 Worker 收不到推送：claimJobPush 不被调用，其他匹配 Worker 照常收到（#875）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const blocked = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const other = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: blocked.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: other.id }));
+    await repo.setRequesterMark(requester.id, blocked.id, "block");
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+    // 没有阶段记录：开放阶段判断对所有匹配 Worker 放行，只能靠 Block 拦。
+    const job = baseJob({ requesterId: requester.id });
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(NOW) },
+      job,
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other.id]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: job.id },
+    ]);
+    // 被 Block 的 Worker 连推送名额都不抢、不写推送记录（同免打扰 #16）。
+    expect(claimedFor).toEqual([other.id]);
+  });
+
+  it("以 Organization 名义发布（requesterId 是 orgId）：组织名义的 Block 同样跳过，被别的 owner 拉黑的不受影响（#875）", async () => {
+    const repo = new InMemoryRepository();
+    // 组织 id 直接给：pushNewJob 只拿 job.requesterId 查标记，不查组织本身。
+    const orgId = "org-1";
+    const otherOwner = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const blocked = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const other = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: blocked.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: other.id }));
+    await repo.setRequesterMark(orgId, blocked.id, "block");
+    // 对照：other 被别的 owner 拉黑，但组织没拉黑他——标记只按这张 Job
+    // 的 requesterId 查，他照常收到。
+    await repo.setRequesterMark(otherOwner.id, other.id, "block");
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+    const job = baseJob({ requesterId: orgId });
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(NOW) },
+      job,
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other.id]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: job.id },
+    ]);
+    expect(claimedFor).toEqual([other.id]);
+  });
+
+  it("取消 Block 后，下一张 Job 能正常推给他：标记每次推送现查、不缓存（#875）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const worker = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    await repo.setRequesterMark(requester.id, worker.id, "block");
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+    const deps = { repo, notifier, clock: new FakeClock(NOW) };
+
+    // 还在 Block 中：收不到，也不抢名额。
+    expect(
+      await pushNewJob(deps, baseJob({ requesterId: requester.id })),
+    ).toBe(0);
+    expect(notifier.items).toEqual([]);
+    expect(claimedFor).toEqual([]);
+
+    await repo.removeRequesterMark(requester.id, worker.id);
+
+    // 同一个 repo、不拨时钟：标记没有缓存，下一张 Job 照常推。
+    expect(
+      await pushNewJob(
+        deps,
+        baseJob({ id: "job-2", requesterId: requester.id }),
+      ),
+    ).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([worker.id]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: "job-2" },
+    ]);
+    expect(claimedFor).toEqual([worker.id]);
+  });
+
+  it("没有阶段记录时标为 Favorite 的 Worker 照常收到：只有 Block 才跳过（#875）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const favorite = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const plain = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    const blocked = await repo.createUser({
+      phone: "+64210000004",
+      role: "worker",
+    });
+    for (const worker of [favorite, plain, blocked]) {
+      await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    }
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    await repo.setRequesterMark(requester.id, blocked.id, "block");
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock: new FakeClock(NOW) },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(2);
+    // listWorkerProfiles 的顺序契约上不保证，按集合断言（#826 同款写法）。
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual(
+      [favorite.id, plain.id].sort(),
+    );
+    expect(claimedFor.sort()).toEqual([favorite.id, plain.id].sort());
+    // 被标 Favorite 的确实收到了这张 Job 的一条推送。
+    expect(
+      notifier.items.filter((n) => n.userId === favorite.id).map((n) => n.event),
+    ).toEqual([{ kind: "newJobAvailable", jobId: "job-1" }]);
+  });
+
+  it("Block 判断在查库之前：Priority Window 内被 Block 的 Worker 不推，也不查 Credential 和 Tier（#875）", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const blocked = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const other = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: blocked.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: other.id }));
+    // 两人都持有效 plumber、都是 senior：不看 Block 的话两人都能收到。
+    for (const [index, worker] of [blocked, other].entries()) {
+      await repo.createWorkerCredential({
+        id: `wc-${worker.id}`,
+        workerId: worker.id,
+        typeId: "plumber",
+        licenceNumber: `PL-${index}`,
+        photoRef: `photo-${index}`,
+        status: "verified",
+        expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+        reviewedBy: "operator-1",
+        reviewedAt: NOW,
+        submittedAt: NOW,
+      });
+    }
+    const credentialQueried: string[] = [];
+    const originalCredentials = repo.listWorkerCredentials.bind(repo);
+    repo.listWorkerCredentials = async (workerId) => {
+      credentialQueried.push(workerId);
+      return originalCredentials(workerId);
+    };
+    const tierQueried: string[] = [];
+    repo.workerTierStats = async (workerId) => {
+      tierQueried.push(workerId);
+      return statsFor(50, 4.5);
+    };
+    await repo.setRequesterMark(requester.id, blocked.id, "block");
+    await repo.saveJobOpenPhase("job-1", basePhase());
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+    // 推送时刻 = favoriteUntil：Priority Window 内非 Favorite 要查 Tier
+    // 才知道有没有资格。
+    const clock = new FakeClock(new Date(NOW.getTime() + 30 * 60_000));
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock },
+      baseJob({
+        requesterId: requester.id,
+        requiredCredentials: ["plumber"],
+      }),
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other.id]);
+    expect(claimedFor).toEqual([other.id]);
+    // 对照组确实被查过，下面两句「被 Block 者没查」不是空过。
+    expect(credentialQueried).toContain(other.id);
+    expect(tierQueried).toContain(other.id);
+    expect(credentialQueried.filter((id) => id === blocked.id)).toEqual([]);
+    expect(tierQueried.filter((id) => id === blocked.id)).toEqual([]);
+  });
+
+  // ---- #875：「Requester 本人不推」对齐以 Organization 名义发布（ADR
+  // 0007：Job 归组织，另记发布的 Member）----
+
+  it("组织 Job 的 publishedBy（发布的 Member）同时有匹配的 Worker 资料：收不到这张 Job 的推送，其他 Worker 照常收到；换一个 Member 发布的 Job 他照常收到（#875）", async () => {
+    const repo = new InMemoryRepository();
+    // 组织 id 直接给：pushNewJob 只拿 job.requesterId 查标记，不查组织本身。
+    const orgId = "org-1";
+    // 发布的 Member（理论上的边界情况）：同时有匹配的 Worker 资料。
+    const publisher = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const other = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: publisher.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: other.id }));
+    const claimedFor = recordClaims(repo);
+    const notifier = new FakeNotifier();
+    const deps = { repo, notifier, clock: new FakeClock(NOW) };
+    const job = baseJob({ requesterId: orgId, publishedBy: publisher.id });
+
+    const sent = await pushNewJob(deps, job);
+
+    // requesterId 是 orgId，只比它拦不住发布的 Member。
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([other.id]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: job.id },
+    ]);
+    expect(claimedFor).toEqual([other.id]);
+
+    // 只跳过本人发布的那张 Job：同一个组织换一个 Member 发布，他作为
+    // Worker 照常收到。
+    expect(
+      await pushNewJob(
+        deps,
+        baseJob({ id: "job-2", requesterId: orgId, publishedBy: "member-2" }),
+      ),
+    ).toBe(2);
+    expect(notifier.items).toHaveLength(3);
+    expect(claimedFor.sort()).toEqual([other.id, other.id, publisher.id].sort());
+    expect(
+      notifier.items
+        .filter((n) => n.userId === publisher.id)
+        .map((n) => n.event),
+    ).toEqual([{ kind: "newJobAvailable", jobId: "job-2" }]);
+  });
 });
