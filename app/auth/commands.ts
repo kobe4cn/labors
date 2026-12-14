@@ -35,7 +35,9 @@
 //   只要地址四字段，不查电话）/ getJobRequesterRating（#592，可见
 //   Job 的 Requester 评分汇总 { average, count }）/
 //   listOpenJobsWithRequesterRating（#490，可抢列表逐张带 Requester
-//   评分聚合，按 requesterId 去重查询）；operator → advanceToNow / submitDisputeVerdict
+//   评分聚合，按 requesterId 去重查询；#744 起 waiting 行带 opensAt）/
+//   getJobOpenPhase（#744，waiting 的可见 Job 回开放时刻 priorityUntil，
+//   其余 undefined）；operator → advanceToNow / submitDisputeVerdict
 //   （#424，资金类裁决的提交，两种 Operator 权限都能调，#22 决定 2A）/
 //   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
 //   立即退回返工、不动钱）；
@@ -174,6 +176,9 @@ import type {
   RequesterMark,
   RequesterMarkKind,
 } from "../core/ports/open-phase";
+// OpenPhaseAccess 是类型（hidden / waiting / open，#742）：判定在
+// marketplace.openPhaseAccessFor，这里只复用返回值的类型。
+import type { OpenPhaseAccess } from "../core/open-phase-access";
 import type {
   WarrantyClaim,
   WarrantyClaims,
@@ -556,13 +561,28 @@ export interface Commands {
    * （同 getJobRequesterRating），无评分 { average: null, count: 0 }。
    * 同一 Requester 名下多张单只查一次评分（请求内去重，按 requesterId
    * 聚合——Organization 名下 Job 的 requesterId 是 orgId，ADR 0007）。
+   * #744 起只在「Priority Window 内 Tier 不够」（waiting）的行带
+   * opensAt（= priorityUntil，页面显示「X 分钟后开放」）；可见性判定
+   * 顺路算出的结果复用，不新增查询——open（含 Favorite / Tier 够 /
+   * 公开阶段）的行没有这个键。
    */
   listOpenJobsWithRequesterRating(): Promise<
     Array<{
       job: Job;
       requesterRating: { average: number | null; count: number };
+      /** waiting 时的开放时刻（= priorityUntil）；其他行不写这个键。 */
+      opensAt?: Date;
     }>
   >;
+  /**
+   * Worker 查一张可见 Job 的开放时刻（#744，详情页的「X 分钟后开放」）：
+   * 只在「Priority Window 内 Tier 不够」（waiting）时返回
+   * `{ opensAt }`（= priorityUntil）；不可见与不存在同样 undefined
+   * （可见性判定与 getJob 共用 visibleJobAndAssignment，不泄露
+   * Job 存不存在），可抢（open）与本单 Worker（不走阶段判定，#387
+   * 例外）也 undefined。只回时刻，不带 Favorite 名单、阶段配置等。
+   */
+  getJobOpenPhase(jobId: string): Promise<{ opensAt: Date } | undefined>;
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**
    * Assignment 的聊天消息（#105）：所有角色可调，能不能看由核心
@@ -808,10 +828,22 @@ export function commandsFor(
    * 不可见与不存在同样返回 undefined，不泄露原因（隐私：不能据此
    * 推断出 Job 地址与 Worker 常驻 suburb 的距离）。只做可见性，地址
    * 裁剪（jobViewFor）和 Dispute 结案裁剪留给各命令自己。
+   * #744 起把开放阶段判定（#742）的结果一起带出：非 Worker 角色、
+   * 本单 Worker（不走阶段判定）是 undefined，其余是
+   * openPhaseAccessFor 的返回——waiting 时调用方才知道开放时刻，不
+   * 用再查一次阶段记录。阶段查询仍在 Block / Service Area 过滤之后
+   *（被挡的 Job 不查阶段，维持省库查的口径）。
    */
   async function visibleJobAndAssignment(
     jobId: string,
-  ): Promise<{ job: Job; assignment: Assignment | undefined } | undefined> {
+  ): Promise<
+    | {
+        job: Job;
+        assignment: Assignment | undefined;
+        access: OpenPhaseAccess | undefined;
+      }
+    | undefined
+  > {
     const job = await marketplace.getJob(jobId);
     if (job === undefined) {
       return undefined;
@@ -828,6 +860,7 @@ export function commandsFor(
     // 只挡「别人的单」（#874，#738 的决定）：判断放在同一个 if 里，被
     // 该 Requester 标为 Block 的 Worker 自己已接下的那一单不受影响
     //（Favorite 专属期同理，#742：已接下的单不走阶段判定）。
+    let access: OpenPhaseAccess | undefined;
     if (user.role === "worker" && assignment?.workerId !== user.id) {
       const [profile, { isJobVisibleToWorker }, mark] = await Promise.all([
         marketplace.getWorkerProfile(user.id),
@@ -837,16 +870,15 @@ export function commandsFor(
       // 先 Block 再阶段（#742）：block 同 #874 按不存在处理；剩下的交
       // 给开放阶段判定，hidden（Favorite 专属期内的非 Favorite）与
       // Block 同样 undefined，waiting（Priority Window）本票仍可见。
-      if (
-        mark === "block" ||
-        !isJobVisibleToWorker(profile, job) ||
-        (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind ===
-          "hidden"
-      ) {
+      if (mark === "block" || !isJobVisibleToWorker(profile, job)) {
+        return undefined;
+      }
+      access = await marketplace.openPhaseAccessFor(job, user.id, mark);
+      if (access.kind === "hidden") {
         return undefined;
       }
     }
-    return { job, assignment };
+    return { job, assignment, access };
   }
 
   /**
@@ -862,9 +894,13 @@ export function commandsFor(
    * 有效 Credential 集合都只查一次，两个命令不重复查。动态 import 的
    * 原因同 grab（worker-visibility 带 nz-suburbs 大表；
    * credential-requirement 顺路同写法）。没有任何 Job 带 Credential
-   * 要求时跳过有效集合的查询（绝大多数请求，省一次库查）。
+   * 要求时跳过有效集合的查询（绝大多数请求，省一次库查）。#744 起把
+   * 开放阶段判定（#742）的结果一起带出，waiting 行的开放时刻由
+   * listOpenJobsWithRequesterRating 透出，这里不额外查阶段记录。
    */
-  async function visibleOpenJobsForWorker(): Promise<Job[]> {
+  async function visibleOpenJobsForWorker(): Promise<
+    Array<{ job: Job; access: OpenPhaseAccess }>
+  > {
     const jobs = await marketplace.listOpenJobs();
     const credentialRequired = jobs.some(
       (job) => (job.requiredCredentials?.length ?? 0) > 0,
@@ -902,21 +938,27 @@ export function commandsFor(
       }
       return mark;
     };
-    const allowed: Job[] = [];
+    const allowed: Array<{ job: Job; access: OpenPhaseAccess }> = [];
     for (const job of visible) {
       const mark = await markOf(job.requesterId);
-      // 先 Block 再阶段（#742）：hidden（Favorite 专属期内的非
-      // Favorite）与 Block 同样按不存在滤掉；waiting（Priority
-      // Window）仍可见，Grab 在下面的 grab 命令里拒绝（#1049）。
-      if (
-        mark !== "block" &&
-        (await marketplace.openPhaseAccessFor(job, user.id, mark)).kind !==
-          "hidden"
-      ) {
-        allowed.push(job);
+      // 先 Block 再阶段（#742）：block 直接滤掉（不查阶段记录，省一次
+      // 库查）；hidden（Favorite 专属期内的非 Favorite）同样按不存在
+      // 滤掉；waiting（Priority Window）仍可见，Grab 在下面的 grab 命令
+      // 里拒绝（#1049）。#744 起判定结果留给调用方
+      //（listOpenJobsWithRequesterRating 用 waiting 行的 opensAt），
+      // 列表不再为提示单独查阶段记录。
+      if (mark === "block") {
+        continue;
+      }
+      const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
+      if (access.kind !== "hidden") {
+        allowed.push({ job, access });
       }
     }
-    return allowed.map((job) => jobViewFor(user, job, undefined));
+    return allowed.map((row) => ({
+      job: jobViewFor(user, row.job, undefined),
+      access: row.access,
+    }));
   }
 
   /**
@@ -1432,13 +1474,16 @@ export function commandsFor(
         const jobs = await marketplace.listOpenJobs();
         return jobs.map((job) => jobViewFor(user, job, undefined));
       }
-      return visibleOpenJobsForWorker();
+      // Worker 分支：只要 Job，开放阶段判定（#744 带出的 access）丢掉。
+      const rows = await visibleOpenJobsForWorker();
+      return rows.map((row) => row.job);
     },
     async listOpenJobsWithRequesterRating() {
       // 只有 Worker 能调（#490）：requester / operator 403。可见性过滤
       // 与 listOpenJobs 共用 visibleOpenJobsForWorker（列表不查两次）。
       denyIfNot("worker");
-      const jobs = await visibleOpenJobsForWorker();
+      const rows = await visibleOpenJobsForWorker();
+      const jobs = rows.map((row) => row.job);
       // 同一 Requester 名下的多张单只查一次评分：请求内的局部 Map 回填
       // （多实例部署，Web 进程不存跨请求状态，不做模块级缓存）。
       const summaries = new Map<
@@ -1455,17 +1500,38 @@ export function commandsFor(
           },
         ),
       );
-      return jobs.map((job) => {
+      return rows.map((row) => {
+        const { job, access } = row;
         // Map 按 jobs 的 requesterId 集合填满，必命中；回退值只是让类型
         // 收窄（不写非空断言），不会真的走到。
         const summary =
           summaries.get(job.requesterId) ?? { average: null, count: 0 };
         // 键只有 average / count，逐字段写：不把 raterId 或单条评分带出去。
+        // opensAt 只在 waiting 行写（#744）：open（含 Favorite / Tier
+        // 够 / 公开阶段）不写这个键——不区分「是 Favorite」和「Tier 够」，
+        // 也不暴露 Requester 设过 Favorite（#15 的顾虑）。
         return {
           job,
           requesterRating: { average: summary.average, count: summary.count },
+          ...(access.kind === "waiting" ? { opensAt: access.opensAt } : {}),
         };
       });
+    },
+    async getJobOpenPhase(jobId) {
+      // 只有 Worker 能查（#744）：requester / operator 403。
+      denyIfNot("worker");
+      // 可见性判定与 getJob 共用 visibleJobAndAssignment：不可见与不存
+      // 在同样 undefined，不泄露 Job 存不存在。
+      const visible = await visibleJobAndAssignment(jobId);
+      if (visible === undefined) {
+        return undefined;
+      }
+      // 本单 Worker 不走阶段判定（#387 例外，access 是 undefined），
+      // 可抢（open）也没有「X 分钟后开放」——两种情况都不回时刻。
+      const { access } = visible;
+      return access !== undefined && access.kind === "waiting"
+        ? { opensAt: access.opensAt }
+        : undefined;
     },
     async getAssignment(id) {
       const assignment = await marketplace.getAssignment(id);

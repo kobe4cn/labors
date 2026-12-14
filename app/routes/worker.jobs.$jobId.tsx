@@ -30,6 +30,7 @@ import {
   type GrabRejectedCode,
 } from "../core/marketplace";
 import { parseExpectedPriceCents } from "../core/expected-price";
+import { minutesUntilOpen } from "../core/open-phase-access";
 import { readFormData } from "../form.server";
 import {
   getServerDisputes,
@@ -88,6 +89,11 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   if (requesterRating === undefined) {
     throw data(null, { status: 404 });
   }
+  // 开放时刻（#744）：Priority Window 内 Tier 不够（waiting）时是
+  // priorityUntil，页面据此显示「X 分钟后开放」并禁用 Grab 按钮；
+  // 可抢 / 本单 Worker / 不可见都 undefined。只下发时刻，Favorite
+  // 名单与阶段配置不进 loader 数据（分钟数渲染时现算）。
+  const openPhase = await commands.getJobOpenPhase(params.jobId);
   // 本单 Worker 的入口（#578）：抢到这张单的就是当前 Worker 时，下发本单
   // Assignment 的 id，页面显示去「我的工单」的入口而不是「已被抢走」。只
   // 下发 id 这个字符串，不展开 Assignment、不调 getJobContact（详情页自己
@@ -158,6 +164,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       average: requesterRating.average,
       count: requesterRating.count,
     },
+    // waiting 时是 ISO 时刻（#744），可抢 / 本单 Worker 一律 null：两种
+    // 情况都不显示「X 分钟后开放」，不用别的值区分 Favorite 与 Tier 够。
+    opensAt: openPhase === undefined ? null : openPhase.opensAt.toISOString(),
     // Organization 名义发布时的名称（#748）：个人 Requester 的单是 null
     //（页面不渲染名称行）。
     organizationName: organization?.name ?? null,
@@ -272,6 +281,7 @@ export default function WorkerJobDetailPage() {
     requesterRating,
     organizationName,
     requiredCredentials,
+    opensAt,
   } = useLoaderData<typeof loader>();
   // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
   // 抢走，按钮变禁用；grabRejected（#483）＝Grab 被平台限制拦下，按钮
@@ -434,6 +444,7 @@ export default function WorkerJobDetailPage() {
           lang={lang}
           myAssignmentId={myAssignmentId}
           taken={taken}
+          opensAt={opensAt}
           priceCents={priceCents}
           grabRejected={grabRejected}
           missingCredentials={missingCredentials}
@@ -443,16 +454,20 @@ export default function WorkerJobDetailPage() {
   );
 }
 
-/** 底部操作栏的主操作，三支按优先级（if/else，不写嵌套三元）：本单
+/** 底部操作栏的主操作，按优先级（if/else，不写嵌套三元）：本单
  *  Worker（#578）→ 去 Assignment 详情的入口——优先于 taken（含
  *  actionData 的 409），primary 不用 accent（MASTER.md 把 accent 留给
- *  Grab）；被别人抢走 → 禁用的「已被抢走」；open → 抢单（Grab 被
- *  平台限制拦下时 Job 仍 open，原因提示放在按钮上方）。credentialMissing
- *  时提示逐项列出缺少的 Credential 名称，并给出去申请的链接（#501）。 */
+ *  Grab）；被别人抢走 → 禁用的「已被抢走」（被抢走的 Job 可能还在
+ *  Priority Window 内，taken 先于 waiting 提示）；Priority Window 内
+ *  Tier 不够（#744，opensAt 非 null）→ 禁用的抢单按钮 + 「X 分钟后
+ *  开放」（与列表卡片同一条文案）；open → 抢单（Grab 被平台限制拦下
+ *  时 Job 仍 open，原因提示放在按钮上方）。credentialMissing 时提示
+ *  逐项列出缺少的 Credential 名称，并给出去申请的链接（#501）。 */
 function BottomAction({
   lang,
   myAssignmentId,
   taken,
+  opensAt,
   priceCents,
   grabRejected,
   missingCredentials,
@@ -460,6 +475,9 @@ function BottomAction({
   lang: Lang;
   myAssignmentId: string | null;
   taken: boolean;
+  /** Priority Window 内 Tier 不够时的开放时刻（#744，ISO）；可抢 /
+   * 本单 Worker 是 null。 */
+  opensAt: string | null;
   /** 页面展示的 Job 价格（loader 下发）：hidden input 回传给 action 比价
    * （#855），String(priceCents) 生成的一定是合法整数分形态。 */
   priceCents: number;
@@ -484,6 +502,29 @@ function BottomAction({
       <Button variant="accent" size="lg" disabled className="w-full">
         {t(lang, "worker.jobDetail.taken")}
       </Button>
+    );
+  }
+  // Priority Window（#744）：还没到能抢的时候，按钮禁用、提示与列表
+  // 卡片同一条。分钟数渲染时现算（loader 只下发 opensAt，#744 的
+  // decided 评论），suppressHydrationWarning 兜跨分钟边界的 ±1 差异；
+  // 409 openPhase 的兜底仍是 action 的拒绝分支（按钮禁用后正常到不了）。
+  if (opensAt !== null) {
+    return (
+      <div className="flex flex-col gap-3">
+        <p
+          suppressHydrationWarning
+          className="text-sm text-muted-foreground"
+        >
+          {t(lang, "workerOpenPhase.opensInMinutes")
+            .split("{minutes}")
+            .join(
+              String(minutesUntilOpen(new Date(opensAt), new Date())),
+            )}
+        </p>
+        <Button variant="accent" size="lg" disabled className="w-full">
+          {t(lang, "worker.jobDetail.grab")}
+        </Button>
+      </div>
     );
   }
   return (

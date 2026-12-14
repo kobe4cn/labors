@@ -209,6 +209,19 @@ test.describe.serial("主链路", () => {
     );
   });
 
+  // 账号页（#1030）：未登录没有入口、直接访问跳登录页。排在 Requester
+  // 登录之前——此刻 requesterPage 还没有会话 cookie。
+  test("账号页：未登录没有 Account 入口，直接访问跳登录页（#1030）", async () => {
+    const page = requesterPage!;
+    await page.goto("/");
+    // 语言切换条本身在（Switch 按钮可见），再断言没有 Account 链接。
+    await expect(page.getByRole("button", { name: "Switch" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Account" })).toHaveCount(0);
+
+    await page.goto("/account");
+    await expect(page).toHaveURL(/\/login\?redirectTo=%2Faccount$/);
+  });
+
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
     const page = requesterPage!;
     // 未登录：requireRole 跳 /login?redirectTo=%2Frequester%2Fjobs。
@@ -268,6 +281,80 @@ test.describe.serial("主链路", () => {
       page.getByText("你和所在 Organization 发布的工单，最新的在最前面。"),
     ).toBeVisible();
     await switchLang(page, "en", "/requester/jobs");
+  });
+
+  // 账号页（#1030，Requester）：顶部条出现 Account 入口；填写、清空姓名；
+  // 超长输入服务端报错且不回显原文。结束时姓名保持空，不影响后续用例。
+  test("账号页：Requester 填写、清空姓名，超长输入报错不回显（#1030）", async () => {
+    const page = requesterPage!;
+    await page.goto("/requester/jobs");
+    const accountLink = page.getByRole("link", { name: "Account" });
+    await expect(accountLink).toBeVisible();
+    await accountLink.click();
+    await expect(page).toHaveURL(/\/account$/);
+    await expect(
+      page.getByText(
+        "Your display name is optional and only visible to you and Operators.",
+      ),
+    ).toBeVisible();
+
+    const nameInput = page.getByLabel("Display name");
+    await expect(nameInput).toHaveValue("");
+    // 客户端导航刚落定时个别受信点击会打空（实测打空时 click 正常返回、
+    // 页面无任何反应也无报错）：等保存按钮稳定可点再提交。
+    const saveButton = page.getByRole("button", { name: "Save" });
+    await expect(saveButton).toBeEnabled();
+
+    // 填写保存：回到 /account，输入框是新值，刷新后不变（验收标准 1）。
+    // click 只保证事件发出、不保证请求完成，而提交前后输入框的 DOM 值
+    // 一样（成功后是 loader 重验证给回的旧值，打空时是刚填的值），所以
+    // 每次保存都要等到 POST 真正返回再断言——打空会在这里明确超时失败，
+    // 而不是静默假成功。
+    const accountPost = () =>
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.request().url().endsWith("/account.data"),
+      );
+    // 保存成功后重定向回 /account，还会再 GET 一次 loader 重验证；输入框按
+    // 「姓名」换 key 重挂，重验证落地前接着 fill 的值会被重挂冲掉。所以成功
+    // 的保存要连这次 GET 一起等完再往下走。
+    const accountRevalidate = () =>
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === "GET" &&
+          new URL(response.request().url()).pathname === "/account.data",
+      );
+    await nameInput.fill("Aroha Smith");
+    const saving = Promise.all([accountPost(), accountRevalidate()]);
+    await saveButton.click();
+    await saving;
+    await expect(page).toHaveURL(/\/account$/);
+    await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
+    await page.reload();
+    await expect(page.getByLabel("Display name")).toHaveValue("Aroha Smith");
+
+    // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。清空后输入框
+    // 的 DOM 值本来就是空串，断言恒真，更要等 POST 返回确认打没打空。
+    await page.getByLabel("Display name").fill("");
+    const clearing = Promise.all([accountPost(), accountRevalidate()]);
+    await page.getByRole("button", { name: "Save" }).click();
+    await clearing;
+    await expect(page.getByLabel("Display name")).toHaveValue("");
+
+    // 81 个字符（90 个 Zq）：报「太长」，页面不含提交的原文，姓名仍为空
+    //（验收标准 2 的不回显 + 不写库）。
+    const longName = "Zq".repeat(45);
+    await page.getByLabel("Display name").fill(longName);
+    const rejecting = accountPost();
+    await page.getByRole("button", { name: "Save" }).click();
+    await rejecting;
+    await expect(
+      page.getByText("The name is limited to 80 characters."),
+    ).toBeVisible();
+    await expect(page.getByText(longName)).toHaveCount(0);
+    expect(await page.content()).not.toContain(longName);
+    await expect(page.getByLabel("Display name")).toHaveValue("");
   });
 
   // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
@@ -1034,6 +1121,26 @@ test.describe.serial("主链路", () => {
       headers: { Origin: origin },
     });
     expect(response.status()).toBe(403);
+  });
+
+  // 账号页（#1030，Worker）：三个角色共用一页，Worker 外壳也能打开，
+  // 姓名为空（种子账号没填，且 Requester 用例结束时已清空）。
+  test("账号页：Worker 外壳打开，姓名输入框为空（#1030）", async () => {
+    const page = workerPage!;
+    await page.goto("/account");
+    await expect(
+      page.getByText(
+        "Your display name is optional and only visible to you and Operators.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByLabel("Display name")).toHaveValue("");
+    // 外壳是 Worker 的：Worker 导航里有「Earnings」入口（Requester /
+    // Operator 外壳都没有）。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Worker main navigation" })
+        .getByRole("link", { name: "Earnings" }),
+    ).toBeVisible();
   });
 
   // Worker 侧（#235，票面 Browser check）：可抢列表 → 详情抢单 → Assignment
@@ -4000,6 +4107,25 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("No payouts yet.")).toBeVisible();
   });
 
+  // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
+  // 打开同一页，看到自己的姓名表单（为空）。
+  test("账号页：Operator 外壳打开，姓名输入框为空（#1030）", async () => {
+    const page = operatorPage!;
+    await page.goto("/account");
+    await expect(
+      page.getByText(
+        "Your display name is optional and only visible to you and Operators.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByLabel("Display name")).toHaveValue("");
+    // 外壳是 Operator 的：侧栏有「Credential review」入口。
+    await expect(
+      page
+        .getByRole("navigation", { name: "Operator main navigation" })
+        .getByRole("link", { name: "Credential review" }),
+    ).toBeVisible();
+  });
+
   // #375（执行打款）：e2e 服务跑在生产模式，支付网关未接入（#235 决定
   // A1：fake 网关不进生产，也不为 e2e 开假开关），所以这里只测未接入
   // 路径：按钮隐藏 + 网关提示；直接 POST 被 503 挡在写库之前。可点的
@@ -4947,9 +5073,9 @@ test.describe.serial("主链路", () => {
     await expect(requester.getByText("403")).toBeVisible();
   });
 
-  // #1049（票面 Browser check 的沉淀）：Priority Window 内 Tier 不够
-  //（waiting）的 Worker 详情页仍可见，抢单被命令层拦下（openPhase，
-  // 409），按钮不撤；持有效 Credential 的 certified Worker 同一时刻能
+  // #1049 / #744（票面 Browser check 的沉淀）：Priority Window 内 Tier
+  // 不够（waiting）的 Worker 列表卡片与详情页都显示「X 分钟后开放」，
+  // 详情页 Grab 按钮禁用；拨过 priorityUntil 后提示消失、按钮可用。持有效 Credential 的 certified Worker 同一时刻能
   // 抢走。造数：门槛归零 + senior / certified 要求 Credential（写法照
   // #742 的 zeroBars），worker-1 现建一条一年后到期的 verified
   // electrician（#497 走 UI 核验的那条单跑 -g 时不一定存在）；夹具发布
@@ -4959,7 +5085,7 @@ test.describe.serial("主链路", () => {
   // Category 用 delivery：#384 已把 worker-1 的 Category 改成只剩第一项
   //（delivery，半径 15km），general-repair 的单对它不可见（#387，详情页
   // 404）；Mount Wellington 仍在 15km 内，worker-2 是种子的全部 Category。
-  test("worker-2 Priority Window 内抢单被拒：alert 显示 openPhase 文案，certified 的 worker-1 同一时刻能抢（#1049）", async () => {
+  test("worker-2 Priority Window 内显示「Opens in X min」且不能抢、窗口结束后可抢，certified 的 worker-1 同一时刻能抢（#1049 #744）", async () => {
     const originalRules = (await repo.listTierRules()).map((rule) => ({
       ...rule,
     }));
@@ -4996,19 +5122,42 @@ test.describe.serial("主链路", () => {
       });
 
       // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
-      await login(worker2Page!, WORKER2_PHONE, "/worker/jobs");
-      await worker2Page!.goto(`/worker/jobs/${job.id}`);
-      const grabButton = worker2Page!.getByRole("button", {
-        name: "Grab this job",
+      const page = worker2Page!;
+      await login(page, WORKER2_PHONE, "/worker/jobs");
+
+      // #744：列表卡片显示「X 分钟后开放」。卡片按本 Job 的链接定位
+      //（复用库时可能留着同名旧单）；剩余分钟向上取整，跨分钟边界时
+      // 可能是 9，正则两种都放行。
+      await page.goto("/worker/jobs");
+      const card = page.locator(`a[href="/worker/jobs/${job.id}"]`);
+      await expect(card).toBeVisible();
+      await expect(card).toContainText(/Opens in (9|10) min/);
+
+      // 详情页：同一条提示，Grab 按钮禁用（409 openPhase 的兜底由
+      // 路由测试覆盖，e2e 不点禁用的按钮）。
+      await page.goto(`/worker/jobs/${job.id}`);
+      const grabButton = page.getByRole("button", { name: "Grab this job" });
+      const opensHint = page.getByText(/Opens in \d+ min/);
+      await expect(opensHint).toBeVisible();
+      await expect(opensHint).toHaveText(/Opens in (9|10) min/);
+      await expect(grabButton).toBeDisabled();
+
+      // 把 priorityUntil 拨到过去再刷新：Priority Window 结束，按钮
+      // 可用、提示消失（先正例再否定断言）。
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(Date.now() - 120_000),
+        priorityUntil: new Date(Date.now() - 60_000),
       });
-      await expect(grabButton).toBeVisible();
-      await grabButton.click();
-      const alert = worker2Page!.getByRole("alert");
-      await expect(alert).toContainText(
-        "This job is open to higher-tier workers first. Try again shortly.",
-      );
-      // Job 仍 open：拦截不撤入口（写法同 #898 那条）。
+      await page.reload();
       await expect(grabButton).toBeEnabled();
+      await expect(opensHint).toHaveCount(0);
+
+      // 拨回 Priority Window：worker-1（certified）照样能抢，Tier 够
+      // 不受影响。
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: new Date(Date.now() - 60_000),
+        priorityUntil: new Date(Date.now() + 10 * 60_000),
+      });
 
       // certified 的 worker-1 同一时刻能抢：302 到 Assignment 详情。
       await login(workerPage!, WORKER_PHONE, "/worker/jobs");
