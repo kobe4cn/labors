@@ -88,8 +88,8 @@ describe("parseStripeEvent：事件类型映射", () => {
 });
 
 describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / 离线（#1227）", () => {
-  it.each([undefined, null])(
-    "payment_intent.payment_failed 不带 customer（%p，在线付款页）→ ignored：单次被拒不判失败，交给待付款超时对账（#1033）",
+  it.each([undefined, null, "", { id: "cus_x" }, 42])(
+    "payment_intent.payment_failed 不带 customer 字符串 id（%p，在线付款页）→ ignored：单次被拒不判失败，交给待付款超时对账（#1033）",
     (customer) => {
       const { body, signature } = signedEvent(
         intentEvent("payment_intent.payment_failed", { customer }),
