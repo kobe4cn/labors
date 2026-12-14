@@ -8,6 +8,7 @@
 // UI 由 #235 / #238 / #239 补，落地后这里的推进函数逐步退役。
 import type {
   Assignment,
+  GeoFix,
   Job,
   LocalizedText,
   Organization,
@@ -117,6 +118,26 @@ export function publishE2eOverlappingJob(
   );
 }
 
+/**
+ * 发布一张 Time Window 现在就开着的单（#1065 的免责退出支线）：start 取
+ * 3 秒后（publishJob 拒绝 start 早于现在，留 3 秒余量给发布请求本身），
+ * end 再过 8 小时。免责退出要 Call-out Fee 就得在 [start, end] 内带定位
+ * Check-in（callOutFeeFor），而 e2e 的时钟是真实墙钟，所以窗口必须把
+ * 「现在」包进去。调用方要用 expect.poll 等 Date.now() 越过 start 再
+ * Check-in（见 main-flow.spec.ts 的免责退出用例）；其余字段同
+ * publishE2eJob。
+ */
+export function publishE2eJobWithOpenWindow(
+  requesterId: string,
+  title: string,
+): Promise<Job> {
+  const start = new Date(Date.now() + 3 * 1000);
+  return publishMainFlowJob(requesterId, title, "general-repair", {
+    start,
+    end: new Date(start.getTime() + 8 * 60 * 60 * 1000),
+  });
+}
+
 /** publishE2eJob / publishE2eOverlappingJob 共用的发布载荷：除时间窗外
  *  字段固定，各字段的约束见 publishE2eJob 的注释。requiredCredentials
  *  （#501）只在给了时才带上，不传则 Job 上没有这个键（Core 的
@@ -218,14 +239,18 @@ export function abandon(
   return marketplace().abandon(workerId, assignmentId);
 }
 
-/** Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。 */
+/** Worker 到场 Check-in（附 Before Photo）：grabbed → checkedIn。location
+ *  给设备定位（#1065 的免责退出支线要靠它拿 Call-out Fee），不传同「未
+ *  提供定位」——callOutFeeFor 按 0 算。 */
 export function checkIn(
   workerId: string,
   assignmentId: string,
+  location?: GeoFix,
 ): Promise<Assignment> {
   return marketplace().checkIn(workerId, assignmentId, {
     // 照片带拍摄时间（#666）：e2e 用真实墙钟，取当前时刻在核对窗口内
     beforePhotos: [{ data: PLACEHOLDER_PNG, capturedAt: new Date() }],
+    ...(location !== undefined ? { location } : {}),
   });
 }
 
@@ -324,6 +349,23 @@ export function rejectVariation(
   assignmentId: string,
 ): Promise<Assignment> {
   return marketplace().rejectVariation(requesterId, assignmentId);
+}
+
+/**
+ * Worker 免责退出（#1065 的 e2e 支线）：最后一个 Variation 被拒后
+ * withdrawn，Job 同事务转 cancelled（#963 起）。退出把 Call-out Fee
+ * 结给 Worker（窗口内带定位 Check-in 过才有）并退回余款，账本由
+ * callOutSettlement 落库；退出页还没落地，走测试进程直调（写法同
+ * rejectVariation：Worker 视角的支线由夹具代做，省一次换登录）。
+ */
+export function withdrawAfterRejectedVariation(
+  workerId: string,
+  assignmentId: string,
+): Promise<Assignment> {
+  return marketplace().withdrawAfterRejectedVariation(
+    workerId,
+    assignmentId,
+  );
 }
 
 /**

@@ -2656,6 +2656,104 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // 已放弃的 Assignment 不算「Grab 后取消」：没有取消金额卡（#893）。
     expect(data.postGrabCancel).toBeNull();
   });
+
+  it("免责退出（withdrawAfterRejectedVariation）后：Job 按 cancelled 显示，取消金额卡三项等于账本（#1065，#963）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    // 把时钟推进到时间窗内（2027-01-11T20:30Z）再带定位签到：签到时间
+    // 落在 [start, end] 且带定位才拿得到 Call-out Fee（写法同上一条 #893）。
+    workerRouteState.clock!.advance(36.5 * 3600_000);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+      location: {
+        lat: -36.8485,
+        lng: 174.7633,
+        accuracyM: 25,
+        capturedAt: workerRouteState.clock!.now(),
+      },
+    });
+    // 免责退出的前提：最后一条 Variation 已被拒（提出再拒绝）。
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 2500,
+      note: { text: "Stairs", lang: "en" },
+    });
+    await marketplace.rejectVariation("requester-1", grabbed.id);
+    const withdrawn = await marketplace.withdrawAfterRejectedVariation(
+      "worker-1",
+      grabbed.id,
+    );
+    expect(withdrawn.status).toBe("withdrawn");
+
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      status: string;
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+        serviceFeeCents: number;
+      } | null;
+    };
+
+    // #963 起免责退出的 Job 同事务转 cancelled：详情页按已取消显示。
+    expect(data.status).toBe("cancelled");
+    // 取消金额卡三项逐项对账本：Refund 与 Call-out Fee 按 memo 合计，
+    // Service Fee 是 FEE 账户净额（发布时 630；被拒的 Variation 不记账）。
+    const ledger = await jobLedger(job.id);
+    const refundFromLedger = ledger
+      .filter((e) => e.memo === "Refund")
+      .reduce((sum, e) => sum + e.amount, 0);
+    const callOutFromLedger = ledger
+      .filter((e) => e.memo === "Call-out Fee")
+      .reduce((sum, e) => sum + e.amount, 0);
+    expect(refundFromLedger).toBeGreaterThan(0);
+    expect(callOutFromLedger).toBeGreaterThan(0);
+    // FEE 净额（to FEE 加、from FEE 减），与 row.serviceFeeCents 同源。
+    const jobEntries = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).filter((e) => e.jobId === job.id);
+    const feeNet =
+      jobEntries
+        .filter((e) => e.to === "FEE")
+        .reduce((sum, e) => sum + e.amount, 0) -
+      jobEntries
+        .filter((e) => e.from === "FEE")
+        .reduce((sum, e) => sum + e.amount, 0);
+    expect(feeNet).toBeGreaterThan(0);
+    expect(data.postGrabCancel).toEqual({
+      refundCents: refundFromLedger,
+      callOutFeeCents: callOutFromLedger,
+      serviceFeeCents: feeNet,
+    });
+    // 具体金额锚定（general-repair：Call-out Fee 4000，余额 8000 退回）。
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 8000,
+      callOutFeeCents: 4000,
+      serviceFeeCents: 630,
+    });
+
+    // 不下发 Worker 的联系方式：整个 loader 数据里没有 worker-1 的电话。
+    expect(JSON.stringify(data)).not.toContain("+64210000002");
+
+    // 对免责退出过的 Job 再调 cancelJob：Core 报错，路由按「已不能取消」
+    // 409（conflict + intent=cancel），不再产生任何账本写入（#1064 review）。
+    const ledgerCountBefore = ledger.length;
+    const again = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "cancelled" },
+        { Cookie: cookie },
+      ),
+    )) as { init: ResponseInit; data: { conflict: boolean; intent?: string } };
+    expect(again.init.status).toBe(409);
+    expect(again.data).toEqual({ conflict: true, intent: "cancel" });
+    expect(await jobLedger(job.id)).toHaveLength(ledgerCountBefore);
+    expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
+      "cancelled",
+    );
+  });
 });
 
 describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () => {
@@ -3566,6 +3664,70 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
       refundCents: data.cancelRefundCents,
       callOutFeeCents: data.cancelCallOutFeeCents,
     });
+  });
+
+  it("已批准 Variation（2510）后在 Grab 后取消：postGrabCancel 三项精确等于账本（#1065，ADR 0004）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const job = await publishMyJob(marketplace);
+    const grabbed = await marketplace.grab("worker-1", job.id);
+    await checkInInWindow(marketplace, grabbed.id);
+    // 2510 在 12000 的单上合法（#642 累计上限是 Job 价格）。
+    await marketplace.proposeVariation("worker-1", grabbed.id, {
+      amount: 2510,
+      note: { text: "Extra trips", lang: "en" },
+    });
+    await marketplace.approveVariation("requester-1", grabbed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const cancelled = (await requesterJobDetail.action(
+      formActionArgs(
+        job.id,
+        { intent: "cancel", cancelPhase: "checkedIn" },
+        { Cookie: cookie },
+      ),
+    )) as Response;
+    expect(cancelled.status).toBe(302);
+
+    const data = (await requesterJobDetail.loader(
+      getDetailLoaderArgs(job.id, { Cookie: cookie }),
+    )) as {
+      postGrabCancel: {
+        refundCents: number;
+        callOutFeeCents: number;
+        serviceFeeCents: number;
+      } | null;
+    };
+
+    // 托管净额 = 12000 + 2510（FEE 不进 SECURED）：Call-out Fee 4000，
+    // 余额 10510 退回；Service Fee = 发布时 630 + 追加 2510×5%（126）=
+    // 756，是 FEE 账户净额（to FEE 加、from FEE 减，同 job-rows 的
+    // 口径），Grab 后一律不退（ADR 0004）。三项用 toEqual 精确断言，
+    // 多退或少退一分都变红。
+    const entries = await workerRouteState.repo!.listLedgerEntries();
+    const feeNet = entries
+      .filter((e) => e.jobId === job.id && e.to === "FEE")
+      .reduce((sum, e) => sum + e.amount, 0) -
+      entries
+        .filter((e) => e.jobId === job.id && e.from === "FEE")
+        .reduce((sum, e) => sum + e.amount, 0);
+    expect(data.postGrabCancel).toEqual({
+      refundCents: 10510,
+      callOutFeeCents: 4000,
+      serviceFeeCents: 756,
+    });
+    expect(
+      data.postGrabCancel!.refundCents + data.postGrabCancel!.callOutFeeCents,
+    ).toBe(14510);
+    // 退回 + Call-out Fee 等于托管净额（转入 SECURED:<jobId> 的合计），且大于
+    // job.price：批准过 Variation 的单不能按价格推算。
+    const securedIn = entries
+      .filter((e) => e.jobId === job.id && e.to === `SECURED:${job.id}`)
+      .reduce((sum, e) => sum + e.amount, 0);
+    expect(
+      data.postGrabCancel!.refundCents + data.postGrabCancel!.callOutFeeCents,
+    ).toBe(securedIn);
+    expect(securedIn).toBeGreaterThan(job.price);
+    expect(data.postGrabCancel!.serviceFeeCents).toBe(feeNet);
+    expect(feeNet).toBe(756);
   });
 
   it.each(["open", "checkedIn"] as const)(

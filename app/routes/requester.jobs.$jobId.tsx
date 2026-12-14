@@ -249,8 +249,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
         }
       : null;
   // Grab 后取消的金额卡（#893）：有未放弃的 Assignment 且 Job 已取消
-  //（#402 免责退出后 Job 仍是 grabbed，不会进来；Abandonment 回 open 的
-  // 也不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
+  //（#963 起免责退出的单 Job 同样是 cancelled，自动进来；Abandonment
+  // 回 open 的不算）。金额全部取自账本——批准过 Variation 的单托管净额大于
   // job.price，不能按价格推算；Service Fee 用 row.serviceFeeCents（账本
   // FEE 净额，含追加部分），Grab 后一律不退（ADR 0004）。只下发金额
   // 数字（loader 数据要过 JSON 序列化）。

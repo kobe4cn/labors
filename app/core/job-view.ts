@@ -2,7 +2,8 @@
 // - Operator、本单 Requester：完整地址；
 // - 本单 Worker：Acceptance（acceptedAt 已设置）、Dispute 结案
 //   （dispute.resolvedAt 已设置，#426）或免责退出（withdrawn，#402）
-//   前完整（要去干活），之后只剩 Suburb 和城市；
+//   前完整（要去干活），之后只剩 Suburb 和城市。免责退出的单 Job 也
+//   已转 cancelled（#963），但判定只看 Assignment，不看 Job 状态；
 // - 其他所有人（含别的 Worker、别的 Requester）：只剩 Suburb 和城市。
 // 纯函数：不改入参，裁剪是删键（不是赋 undefined），让调用方用
 // hasProperty 就能判断字段是否可见。
@@ -76,8 +77,8 @@ export function jobViewFor(
   // 本单 Worker 在 Acceptance 前、Dispute 未结案（#426）、未免责退出
   // （#402 / #616）时拿完整地址：结案 = 资金类裁决经财务确认（resolvedAt
   // 已设）；Rework 与 escalate 后仍没有 resolvedAt，不影响。免责退出后
-  // Assignment 停在 withdrawn（Job 状态不变，仍 grabbed），完整地址与
-  // 电话一并收回。
+  // Assignment 停在 withdrawn、Job 同事务转 cancelled（#963），完整地址
+  // 与电话一并收回；判定仍按 Assignment 的 status，不看 Job 状态。
   if (
     assignment?.workerId === viewer.id &&
     assignment.status !== "withdrawn" &&

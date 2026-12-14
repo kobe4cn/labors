@@ -947,6 +947,69 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
     expect(html.match(/NZ\$6\.30/g)).toHaveLength(1);
   });
 
+  it("Grab 后取消：「Job price refunded」与退回金额在同一行里，不混入 Call-out Fee（#1065 拆 2，ADR 0004）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      // loader 用例里「已批准 Variation 后 Grab 后取消」的金额（#1065）：
+      // 退回 10510、Call-out Fee 4000、不退的 Service Fee 756。
+      postGrabCancel: {
+        refundCents: 10510,
+        callOutFeeCents: 4000,
+        serviceFeeCents: 756,
+      },
+    });
+
+    // 金额卡的每一行是一个 flex 行 div：按行断言标签与金额同处一行
+    //（整页 toContain 只能证明「出现过」，对调两行金额时抓不住）。
+    const card = cardContents(html).find((segment) =>
+      segment.includes("Amounts after cancelling"),
+    );
+    expect(card).toBeDefined();
+    const rows =
+      card!.match(/<div class="flex items-baseline[^"]*">[\s\S]*?<\/div>/g) ??
+      [];
+    const refundRow = rows.find((row) => row.includes("Job price refunded"));
+    expect(refundRow).toBeDefined();
+    expect(refundRow).toContain("NZ$105.10");
+    expect(refundRow).not.toContain("NZ$40.00");
+    expect(refundRow).not.toContain("NZ$7.56");
+    const callOutRow = rows.find((row) => row.includes("Call-out Fee"));
+    expect(callOutRow).toBeDefined();
+    expect(callOutRow).toContain("NZ$40.00");
+    expect(callOutRow).not.toContain("NZ$105.10");
+  });
+
+  it("已取消且没有已批准 Variation：不渲染 PriceBreakdown 卡，页面上没有空卡（#1065 拆 2，#894）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "cancelled",
+      canEdit: false,
+      canCancel: false,
+      approvedVariationCents: 0,
+      postGrabCancel: {
+        refundCents: 10510,
+        callOutFeeCents: 4000,
+        serviceFeeCents: 756,
+      },
+    });
+
+    // 价格明细卡不渲染（#783 的决定）：没有「合计应付」。
+    expect(html).not.toContain("Total due");
+    // 整卡条件（status !== "cancelled" || approvedVariationCents > 0）
+    // 改成恒真时会多渲染出一张空卡（内层两个条件都不成立）：每张
+    // Card 的开标签后面都必须紧跟内容，不能是直接闭合的空 div。
+    const cards = cardContents(html);
+    expect(cards.length).toBeGreaterThan(0);
+    for (const card of cards) {
+      expect(card.slice(card.indexOf(">") + 1).startsWith("</div>")).toBe(
+        false,
+      );
+    }
+  });
+
   it("改价 / 取消的 409（conflict + intent）：显示 editConflict 文案而不是验收的", () => {
     const html = renderDetail(DETAIL, "en", { conflict: true, intent: "cancel" });
 

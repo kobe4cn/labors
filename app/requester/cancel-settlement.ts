@@ -3,8 +3,11 @@
 // （app/core/call-out-settlement.ts）写的两种分录；Abandonment 写的
 // "Refund Secured Amount (Abandonment)" 与 Grab 前退款的
 // "Refund Secured Amount" / "Refund Service Fee" 都不会匹配进来，所以
-// 调用方必须先确认这是「Grab 后被取消」（本单还有未放弃的 Assignment）
-// 再用本函数——#402 免责退出后 Job 仍是 grabbed，不走这里。
+// 调用方必须先确认这是「Grab 后被取消」（本单还有未放弃的
+// Assignment）再用本函数。免责退出（#963 起 Job 在同一事务里也转
+// cancelled，Assignment 停在 withdrawn）与 Requester 的 Grab 后取消
+// 满足同一前提，都走这里，账本里写的都是 callOutSettlement 的两种
+// 分录。
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
 
