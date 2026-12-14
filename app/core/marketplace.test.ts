@@ -91,6 +91,12 @@ interface SetupOptions {
    * 处理（context 的兜底），不抛错。
    */
   disputes?: MarketplaceDeps["disputes"];
+  /**
+   * 注入 Recovery 事件读取的桩（#1047 getReliability 与 grab 的
+   * Reliability 拦截读该 Worker 的拒绝返修 / 返修超时事件）：缺省按
+   * 「没有 Recovery 事件」处理（context 的兜底），不抛错。
+   */
+  recoveries?: MarketplaceDeps["recoveries"];
   /** 覆盖支付网关（如让某一次 payout 失败）；断言用调用方自建的实例。 */
   payments?: PaymentGateway;
   /** 覆盖照片存储（如让某一次 put 卡住）；断言用调用方自建的实例。 */
@@ -132,6 +138,7 @@ async function setup(options?: SetupOptions) {
     sms: options?.sms ?? sms,
     dueRules: options?.dueRules ?? [],
     disputes: options?.disputes,
+    recoveries: options?.recoveries,
   });
   // #693：默认包 withInstantPayment（Fake 网关下模拟支付 webhook）：
   // publishJob（#694）落 pendingPayment 并创建 PaymentIntent，包装里的
@@ -3718,6 +3725,30 @@ function lossEventsStub(count: number): MarketplaceDeps["disputes"] {
   };
 }
 
+/**
+ * Recovery 事件桩（#1046 的 WarrantyRecoveryEvent 形状，#1047 计入
+ * Reliability）：只给 w1，按传入的原因序列在 NOW 生成；真流程
+ *（guarantee / completeRepair 落事件）的写法见 warranty-claim.test.ts，
+ * 读它的用例不必走真流程。
+ */
+function recoveriesStub(
+  causes: ReadonlyArray<"refused" | "timedOut">,
+): MarketplaceDeps["recoveries"] {
+  return {
+    recoveryEventsForWorker: async (workerId) =>
+      workerId === "w1"
+        ? causes.map((cause, i) => ({
+            workerId,
+            claimId: `wc-${i}`,
+            cause,
+            // 两种 cause 都可能出自 guarantee 流程（#1046），桩统一用它。
+            source: "guarantee" as const,
+            at: NOW,
+          }))
+        : [],
+  };
+}
+
 describe("getReliability（#897）", () => {
   it("无事件：100 分、无扣分记录、无 grabBlock；没注入 Dispute 存储时按「没有败诉事件」处理，不抛错", async () => {
     const { marketplace } = await setup();
@@ -3840,6 +3871,28 @@ describe("getReliability（#897）", () => {
       "abandonment",
       "disputeLoss",
     ]);
+  });
+
+  it("Recovery 计入（#1047）：refused 2 次（各 -20）+ timedOut 1 次（-10）= 50 分拦 reliabilityLow，扣分记录带 claimId、不计入暂停", async () => {
+    const { marketplace } = await setup({
+      recoveries: recoveriesStub(["refused", "refused", "timedOut"]),
+    });
+
+    const assessment = await marketplace.getReliability("w1");
+
+    expect(assessment.score).toBe(50);
+    expect(assessment.grabBlock).toBe("reliabilityLow");
+    expect(assessment.suspendedUntil).toBeUndefined();
+    expect(assessment.factors).toEqual([
+      { kind: "recovery", cause: "refused", at: NOW, deduction: 20, claimId: "wc-0" },
+      { kind: "recovery", cause: "refused", at: NOW, deduction: 20, claimId: "wc-1" },
+      { kind: "recovery", cause: "timedOut", at: NOW, deduction: 10, claimId: "wc-2" },
+    ]);
+    // 只算该 Worker 自己的事件：w2 没有记录，仍是满分。
+    await expect(marketplace.getReliability("w2")).resolves.toMatchObject({
+      score: 100,
+      grabBlock: undefined,
+    });
   });
 
   it("只算该 Worker 自己的记录：w2 开工后放弃、w1 败诉 1 次，各扣各的（w1 80 分只有败诉，w2 70 分只有放弃）", async () => {
@@ -4001,6 +4054,53 @@ describe("grab 按 Reliability 拦截（#898）", () => {
     expect(await repo.listAssignments()).toHaveLength(0);
     // 被拒不发通知（同 credentialMissing，#898 验收补）。
     expect(notifier.items).toEqual([]);
+  });
+
+  it("Recovery 扣分也拦 Grab（#1047）：refused 2 次 + timedOut 1 次 = 50 分 → reliabilityLow，Job 仍 open、无 Assignment、不发通知", async () => {
+    const { marketplace, repo, notifier } = await setup({
+      recoveries: recoveriesStub(["refused", "refused", "timedOut"]),
+    });
+    const job = await marketplace.publishJob(publishInput("r1"));
+    notifier.items.length = 0;
+
+    const rejection = await marketplace.grab("w1", job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("reliabilityLow");
+    }
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter((a) => a.jobId === job.id),
+    ).toHaveLength(0);
+    expect(notifier.items).toEqual([]);
+  });
+
+  it("有未结 Recovery 欠款（RECOVERY:w1 有余额）但 Reliability 不低：Grab 照常成功（欠款本身不限 Grab，#1047）", async () => {
+    const { marketplace, repo } = await setup({
+      recoveries: recoveriesStub(["refused"]),
+    });
+    // 欠款账（#1046 的 guarantee 流程会写的形状）：RECOVERY:w1 →
+    // GUARANTEE。此时尚未结清，RECOVERY:w1 余额为负（欠着平台）。
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: "RECOVERY:w1",
+      to: "GUARANTEE",
+      amount: 10_000,
+      memo: "Recovery for warranty claim (test fixture)",
+    });
+    const entries = await repo.listLedgerEntries();
+    expect(balances(entries).get("RECOVERY:w1")).toBeLessThan(0);
+
+    // Reliability 只扣一次（-20，90 分）：欠款不拦 Grab。
+    const job = await marketplace.publishJob(publishInput("r1"));
+    const assignment = await marketplace.grab("w1", job.id);
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.workerId).toBe("w1");
   });
 
   it("Job 已被别人抢走时不查 Reliability：低分 Worker 照旧得到「已被抢走」，不是 grabRejected（#898 验收补）", async () => {

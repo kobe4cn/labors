@@ -1,6 +1,7 @@
 // Organization 领域类型、错误与 OrganizationRepository（#466 从 ports.ts 拆出）。
 
 import type { Cents } from "../money";
+import type { SavedPaymentMethod } from "./payments";
 
 /** Organization 成员的角色（#184，ADR 0007）：创建者是 admin，可以有多个。 */
 export type OrganizationMemberRole = "admin" | "member";
@@ -13,6 +14,13 @@ export interface Organization {
   nzbn: string;
   /** GST 号：可空，8–9 位数字。 */
   gstNumber?: string;
+  /**
+   * 已绑定的付款方式（#1120，ADR 0010）：Organization 在网关侧的
+   * Customer 与挂着的付款方式 id。键不存在表示没有 Customer 或还没绑定
+   * 付款方式；两列都有值时才有这个键。只含 id，不含品牌、末 4 位等
+   * 掩码信息——那些每次从网关取。
+   */
+  paymentMethod?: SavedPaymentMethod;
   createdAt: Date;
 }
 
@@ -104,5 +112,25 @@ export interface OrganizationRepository {
     orgId: string,
     userId: string,
     limit: Cents | null,
+  ): Promise<boolean>;
+  /**
+   * 记录 Organization 的 Stripe Customer id（#1120，ADR 0010）：只在
+   * 当前为空或相同时写入，返回是否写入——已有不同值时拒绝（false 且
+   * 原值不变），Customer 一经绑定不换。Customer 是否已存在（网关侧）
+   * 由调用方查，本方法只管落库。
+   */
+  setOrganizationStripeCustomer(
+    orgId: string,
+    customerId: string,
+  ): Promise<boolean>;
+  /**
+   * 写入或解绑（null）已绑定的付款方式 id（#1120，ADR 0010）：单条
+   * 条件 UPDATE。该 Organization 还没有 Customer id 时拒绝写（false，
+   * 不落任何改动）——付款方式必须挂在 Customer 上。解绑 null 只清
+   * payment_method，不动 Customer。
+   */
+  setOrganizationPaymentMethod(
+    orgId: string,
+    paymentMethodId: string | null,
   ): Promise<boolean>;
 }

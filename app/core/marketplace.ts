@@ -21,6 +21,11 @@ import { createDisputeCommands, type DisputeCommands } from "./marketplace/dispu
 import { createJobCommands, type JobCommands } from "./marketplace/jobs";
 import { createPayoutCommands, type PayoutCommands } from "./marketplace/payouts";
 import {
+  createRecoveryActionCommands,
+  type RecoveryCommands,
+  type RecoverySummary,
+} from "./marketplace/recovery-actions";
+import {
   createRequesterMarkCommands,
   type RequesterMarkCommands,
 } from "./marketplace/requester-marks";
@@ -51,6 +56,8 @@ export type {
   DisputeCommands,
   JobCommands,
   PayoutCommands,
+  RecoveryCommands,
+  RecoverySummary,
   RequesterMarkCommands,
 };
 
@@ -62,6 +69,7 @@ export interface Marketplace
     DisputeCommands,
     AdvanceCommands,
     PayoutCommands,
+    RecoveryCommands,
     RequesterMarkCommands {}
 
 export function createMarketplace(deps: MarketplaceDeps): Marketplace {
@@ -73,6 +81,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     ...createDisputeCommands(ctx),
     ...createAdvanceCommands(ctx),
     ...createPayoutCommands(ctx),
+    ...createRecoveryActionCommands(ctx),
     ...createRequesterMarkCommands(ctx),
   };
 }
