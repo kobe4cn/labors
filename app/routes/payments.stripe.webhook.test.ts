@@ -30,6 +30,9 @@ const WEBHOOK_SECRET = "whsec_路由测试";
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
   clock: undefined as FakeClock | undefined,
+  // 断言「发没发通知」要拿到 mock 里现建的 FakeNotifier 实例，放进
+  // state 才读得到；beforeEach 重置，避免用例间串记录。
+  notifier: undefined as FakeNotifier | undefined,
 }));
 
 vi.mock("node:fs", async (importOriginal) => ({
@@ -57,7 +60,7 @@ vi.mock("../core/marketplace.server", async () => {
         )),
         repo: (state.repo ??= new InMemoryRepository()),
         payments: new FakePaymentGateway(),
-        notifier: new FakeNotifier(),
+        notifier: (state.notifier ??= new FakeNotifier()),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
       }),
@@ -98,17 +101,33 @@ async function seedAwaitingPaymentJob(
   return job.id;
 }
 
-/** 一个 PaymentIntent 事件体（构造原始字节与签名用）。 */
+/** 一个 PaymentIntent 事件体（构造原始字节与签名用；customer 缺省不带 = 在线）。 */
 function intentEvent(
   type: string,
   jobId: string,
   paymentIntentId = "pi_860",
+  customer?: string,
 ): Record<string, unknown> {
+  const object: Record<string, unknown> = {
+    id: paymentIntentId,
+    metadata: { jobId },
+  };
+  if (customer !== undefined) {
+    object.customer = customer;
+  }
   return {
     id: "evt_860",
     type,
-    data: { object: { id: paymentIntentId, metadata: { jobId } } },
+    data: { object },
   };
+}
+
+/** 读 mock 里现建的 notifier（没建说明该用例根本没触发 mock，先红）。 */
+function notifiedNotifier(): FakeNotifier {
+  // 不用 instanceof：loadRoute 每次 resetModules，mock 里动态 import 的
+  // fakes 是另一份模块实例，类标识不同。
+  expect(state.notifier).toBeDefined();
+  return state.notifier!;
 }
 
 /** 对事件体签名，返回可重复投递的原始字节 + 签名头（重放复用同一份）。 */
@@ -155,6 +174,7 @@ async function callAction(
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = undefined;
+  state.notifier = undefined;
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET);
 });
 
@@ -221,25 +241,59 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
   });
 
   it.each(["payment_intent.payment_failed", "payment_intent.canceled"])(
-    "%s：Job 转 paymentFailed、不记账",
+    "%s 带 customer（离线 off_session 扣款）：Job 转 paymentFailed、不记账、发一条 jobPaymentFailed 通知",
     async (type) => {
       const route = await loadRoute();
       const jobId = await seedAwaitingPaymentJob();
 
-      const { body, signature } = signedEvent(intentEvent(type, jobId));
+      const { body, signature } = signedEvent(
+        intentEvent(type, jobId, "pi_860", "cus_x"),
+      );
       const response = await callAction(route, body, signature);
 
       expect(response.status).toBe(200);
       expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      // 离线扣款页面上没人重试，要立刻失败并通知（#1227）；顺带锁住
+      // 「恰好一条」，让上面的通知断言在行为改动时会变红。
+      expect(notifiedNotifier().items).toHaveLength(1);
     },
   );
 
-  it("乱序恢复（#519 决定 A）：failed 先到、succeeded 后到，Job 转回 open、记两笔账", async () => {
+  it("在线付款单次被拒（payment_failed 无 customer）：200、Job 仍 pendingPayment、不记账、不发通知；随后同一 intent 的 succeeded 到达，Job 转 open、账本只记一次（#1227）", async () => {
     const route = await loadRoute();
     const jobId = await seedAwaitingPaymentJob();
 
     const failed = signedEvent(intentEvent("payment_intent.payment_failed", jobId));
+    const response = await callAction(route, failed.body, failed.signature);
+
+    expect(response.status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    // ignored 路径不碰任何命令，notifier 可能根本没被现建；不为空即发过
+    // 通知（离线用例对规模恰一条的断言保证这条能变红）。
+    expect(state.notifier?.items ?? []).toEqual([]);
+
+    // 发单方留在付款页重试并付成功：恢复逻辑不额外写代码——ignored
+    // 不碰 Job，confirmJobPayment 从 pendingPayment 正常转移。
+    const succeeded = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId),
+    );
+    const retry = await callAction(route, succeeded.body, succeeded.signature);
+
+    expect(retry.status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("open");
+    // Secured Amount + Service Fee 两笔，证明账本只记一次。
+    expect(await state.repo!.listLedgerEntries()).toHaveLength(2);
+  });
+
+  it("乱序恢复（#519 决定 A，离线带 customer）：failed 先到、succeeded 后到，Job 转回 open、记两笔账", async () => {
+    const route = await loadRoute();
+    const jobId = await seedAwaitingPaymentJob();
+
+    const failed = signedEvent(
+      intentEvent("payment_intent.payment_failed", jobId, "pi_860", "cus_x"),
+    );
     await callAction(route, failed.body, failed.signature);
     expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
 
@@ -301,7 +355,7 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
       const alert = vi.spyOn(console, "error").mockImplementation(() => {});
 
       const { body, signature } = signedEvent(
-        intentEvent(type, jobId, "pi_other"),
+        intentEvent(type, jobId, "pi_other", "cus_x"),
       );
       const response = await callAction(route, body, signature);
 
@@ -331,7 +385,9 @@ describe("POST /payments/stripe/webhook：验签通过的事件", () => {
         new Error("数据库连接断开"),
       );
 
-      const { body, signature } = signedEvent(intentEvent(type, jobId));
+      const { body, signature } = signedEvent(
+        intentEvent(type, jobId, "pi_860", "cus_x"),
+      );
       await expect(callAction(route, body, signature)).rejects.toThrow(
         "数据库连接断开",
       );
