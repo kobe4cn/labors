@@ -530,4 +530,188 @@ describe("pushNewJob", () => {
     expect(sent).toBe(1);
     expect(notifier.items.map((n) => n.userId)).toEqual([worker2.id]);
   });
+
+  // ---- #652 拆 1/3：首轮推送只推推送时刻所处开放阶段里有资格 Grab 的
+  // Worker（口径与可抢列表 / Grab 的 openPhaseAccessFor 一致，只有 open
+  // 才推；hidden、waiting 都不推，且不抢名额、不写推送记录）----
+
+  /** 基准阶段：NOW 发布，专属期到 NOW+30 分钟、Priority 到 NOW+40。 */
+  function basePhase() {
+    return {
+      favoriteUntil: new Date(NOW.getTime() + 30 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 40 * 60_000),
+    };
+  }
+
+  /** 高 Tier 工人的统计（默认规则下 senior / certified 门槛：50 单、
+   * 4.5 分）；stats 逐档由 caller 指定，没指定的是 newcomer。 */
+  function statsFor(
+    completedJobs: number,
+    averageRating: number | null,
+  ): { completedJobs: number; averageRating: number | null; ratingCount: number } {
+    return { completedJobs, averageRating, ratingCount: completedJobs * 2 };
+  }
+
+  it("Favorite 专属期内只推 Requester 的 Favorite：非 Favorite 收不到，claimJobPush 也不被调用", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const favorite = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const outsider = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: favorite.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: outsider.id }));
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    await repo.saveJobOpenPhase("job-1", basePhase());
+    const original = repo.claimJobPush.bind(repo);
+    const claimedFor: string[] = [];
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return original(input);
+    };
+    const notifier = new FakeNotifier();
+    const clock = new FakeClock(NOW);
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(1);
+    expect(notifier.items.map((n) => n.userId)).toEqual([favorite.id]);
+    expect(notifier.items.map((n) => n.event)).toEqual([
+      { kind: "newJobAvailable", jobId: "job-1" },
+    ]);
+    // 被跳过的 Worker 连推送名额都不抢、不写推送记录（同免打扰 #16）。
+    expect(claimedFor).toEqual([favorite.id]);
+  });
+
+  it("Priority Window 内推 Favorite 与 senior / certified：newcomer / skilled 收不到，claimJobPush 也不被调用", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const favorite = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const senior = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    const certified = await repo.createUser({
+      phone: "+64210000004",
+      role: "worker",
+    });
+    const skilled = await repo.createUser({
+      phone: "+64210000005",
+      role: "worker",
+    });
+    const newcomer = await repo.createUser({
+      phone: "+64210000006",
+      role: "worker",
+    });
+    for (const worker of [favorite, senior, certified, skilled, newcomer]) {
+      await repo.saveWorkerProfile(baseProfile({ userId: worker.id }));
+    }
+    // 默认规则下：50 单 4.5 分是 senior，再加有效 Credential 是
+    // certified，10 单 4.0 分是 skilled，没统计的是 newcomer。
+    const originalStats = repo.workerTierStats.bind(repo);
+    repo.workerTierStats = async (workerId) => {
+      if (workerId === senior.id) return statsFor(50, 4.5);
+      if (workerId === certified.id) return statsFor(50, 4.5);
+      if (workerId === skilled.id) return statsFor(10, 4.0);
+      return originalStats(workerId);
+    };
+    await repo.createWorkerCredential({
+      id: "wc-certified",
+      workerId: certified.id,
+      typeId: "plumber",
+      licenceNumber: "PL-1",
+      photoRef: "photo-1",
+      status: "verified",
+      expiresAt: new Date(NOW.getTime() + 90 * 24 * 3600_000),
+      reviewedBy: "operator-1",
+      reviewedAt: NOW,
+      submittedAt: NOW,
+    });
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    await repo.saveJobOpenPhase("job-1", basePhase());
+    const original = repo.claimJobPush.bind(repo);
+    const claimedFor: string[] = [];
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return original(input);
+    };
+    const notifier = new FakeNotifier();
+    // 推送时刻 = favoriteUntil（边界算进入 Priority Window）：首轮推送
+    // 可能发生在发布之后、专属期已过的时刻，按推送时刻判断。
+    const clock = new FakeClock(new Date(NOW.getTime() + 30 * 60_000));
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(3);
+    expect(notifier.items).toHaveLength(3);
+    // listWorkerProfiles 的顺序契约上不保证，按集合断言（#826 同款写法）。
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual(
+      [favorite.id, senior.id, certified.id].sort(),
+    );
+    expect(claimedFor.sort()).toEqual(
+      [favorite.id, senior.id, certified.id].sort(),
+    );
+    // 没收到的两人确实一条都没有。
+    expect(notifier.items.filter((n) => n.userId === skilled.id)).toHaveLength(0);
+    expect(notifier.items.filter((n) => n.userId === newcomer.id)).toHaveLength(0);
+  });
+
+  it("已到公开阶段（过了 priorityUntil）或没有阶段记录：所有匹配 Worker 都收到", async () => {
+    const repo = new InMemoryRepository();
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const favorite = await repo.createUser({
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const newcomer = await repo.createUser({
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await repo.saveWorkerProfile(baseProfile({ userId: favorite.id }));
+    await repo.saveWorkerProfile(baseProfile({ userId: newcomer.id }));
+    await repo.setRequesterMark(requester.id, favorite.id, "favorite");
+    await repo.saveJobOpenPhase("job-1", basePhase());
+    const original = repo.claimJobPush.bind(repo);
+    const claimedFor: string[] = [];
+    repo.claimJobPush = async (input) => {
+      claimedFor.push(input.workerId);
+      return original(input);
+    };
+    const notifier = new FakeNotifier();
+    // 推送时刻 = priorityUntil（边界算公开）：Favorite 标记不再影响范围。
+    const clock = new FakeClock(new Date(NOW.getTime() + 40 * 60_000));
+
+    const sent = await pushNewJob(
+      { repo, notifier, clock },
+      baseJob({ requesterId: requester.id }),
+    );
+
+    expect(sent).toBe(2);
+    expect(notifier.items.map((n) => n.userId).sort()).toEqual(
+      [favorite.id, newcomer.id].sort(),
+    );
+    expect(claimedFor.sort()).toEqual([favorite.id, newcomer.id].sort());
+  });
 });
