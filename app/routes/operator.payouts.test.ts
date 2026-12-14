@@ -88,10 +88,13 @@ function payoutsLoaderArgs(
 }
 
 /** action 的请求参数：POST，Origin 默认同站；noOrigin 供「只带外站
- *  Referer」的用例去掉它（headers 展开只能覆盖不能删除）。 */
+ *  Referer」的用例去掉它（headers 展开只能覆盖不能删除）。body 可选
+ * （#1223）：带请求体时 Content-Type 由 Request 构造器按 body 类型自动
+ * 设置（URLSearchParams → urlencoded、FormData → multipart、字符串 →
+ * text/plain），不带时保持现状——既有打款用例的 POST 无请求体。 */
 function actionArgs(
   headers: Record<string, string> = {},
-  options: { url?: string; noOrigin?: boolean } = {},
+  options: { url?: string; noOrigin?: boolean; body?: BodyInit } = {},
 ): Route.ActionArgs {
   const base: Record<string, string> = options.noOrigin
     ? {}
@@ -100,9 +103,31 @@ function actionArgs(
     request: new Request(options.url ?? "http://x/operator/payouts", {
       method: "post",
       headers: { ...base, ...headers },
+      ...(options.body === undefined ? {} : { body: options.body }),
     }),
     context: {},
   } as Route.ActionArgs;
+}
+
+/** 发放 Additional Bonus 的表单体（#1223）：intent + 三个字段，默认全
+ *  合法；fields 里的键用 undefined 表示从表单里去掉（缺失字段的用例）。 */
+function bonusBody(
+  fields: Record<string, string | undefined> = {},
+): URLSearchParams {
+  const body = new URLSearchParams({
+    intent: "grantBonus",
+    workerId: "worker-1",
+    amount: "25.00",
+    reason: "Weekend overtime",
+  });
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined) {
+      body.delete(key);
+    } else {
+      body.set(key, value);
+    }
+  }
+  return body;
 }
 
 /** 把 loader / action 抛出的重定向 / 403 捕下来。 */
@@ -880,5 +905,268 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     expect(
       pendingPayables(await state.repo!.listLedgerEntries()).total,
     ).toBe(0);
+  });
+});
+
+describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => {
+  /** 发放目标 worker-1（seed 的固定 id；这里逐用例自建，不依赖 seed）。 */
+  async function createWorker(): Promise<void> {
+    await state.repo!.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+  }
+
+  async function loginFinance(): Promise<string> {
+    return createOperator("operator-1", "+64210000004", "finance");
+  }
+
+  it("finance Operator 发放成功：账本多一条 BONUS → PAYABLE:worker-1（2500 分），payouts 不动", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: bonusBody() }),
+    )) as { data: unknown; init?: ResponseInit };
+
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toEqual({ intent: "grantBonus", granted: true });
+    const ledger = await state.repo!.listLedgerEntries();
+    expect(ledger).toHaveLength(ledgerBefore + 1);
+    expect(ledger.at(-1)).toMatchObject({
+      from: "BONUS",
+      to: "PAYABLE:worker-1",
+      amount: 2_500,
+      memo: expect.stringMatching(/^additional-bonus:/),
+    });
+    // Bonus 只记账不落 Payout 批次：要等下一次 runPayout 才随 PAYABLE 打出。
+    expect(await state.repo!.listPayouts()).toEqual([]);
+  });
+
+  it("生产环境（网关不可用）：grantBonus 仍成功；不带 intent 的 POST 仍走打款分支拿 503（#235 决定 A1）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    state.production = true;
+
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }, { body: bonusBody() }),
+    )) as { data: unknown; init?: ResponseInit };
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toEqual({ intent: "grantBonus", granted: true });
+    expect(
+      (await state.repo!.listLedgerEntries()).filter(
+        (entry) => entry.from === "BONUS",
+      ),
+    ).toHaveLength(1);
+
+    // 同一环境下不带请求体的 POST（确认弹窗的形状）不被当成 grantBonus：
+    // 仍然撞网关检查拿 503、不写库。
+    await withoutWrite(async () => {
+      const payoutResult = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(payoutResult.init.status).toBe(503);
+      expect(payoutResult.data.error).toBe("paymentsUnavailable");
+    });
+  });
+
+  it("application/json 请求体带 intent=grantBonus：不读 intent，生产环境仍 503（decided 选项 A）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    state.production = true;
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs(
+          { Cookie: cookie, "Content-Type": "application/json" },
+          { body: JSON.stringify({ intent: "grantBonus" }) },
+        ),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(503);
+      expect(result.data.error).toBe("paymentsUnavailable");
+    });
+  });
+
+  it("text/plain 请求体带 intent=grantBonus：不按表单读（formData() 会抛），仍走打款分支（生产 503）", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    state.production = true;
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs(
+          { Cookie: cookie },
+          { body: "intent=grantBonus&workerId=worker-1&amount=25.00&reason=Overtime" },
+        ),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(503);
+      expect(result.data.error).toBe("paymentsUnavailable");
+    });
+  });
+
+  it.each([
+    ["金额 0", { amount: "0" }, "amount"],
+    ["金额不是十进制数", { amount: "abc" }, "amount"],
+    ["金额超单笔上限", { amount: "1000.01" }, "amount"],
+    ["金额是科学计数法", { amount: "1e3" }, "amount"],
+    ["金额超过两位小数", { amount: "25.005" }, "amount"],
+    ["金额为负", { amount: "-5" }, "amount"],
+    ["金额带正号", { amount: "+5" }, "amount"],
+    ["金额含控制字符", { amount: "25.00\u0000" }, "amount"],
+    ["金额缺失", { amount: undefined }, "amount"],
+    ["原因空串", { reason: "" }, "reason"],
+    ["原因只有空白", { reason: "   " }, "reason"],
+    ["原因含 NUL", { reason: "ok\u0000" }, "reason"],
+    ["原因缺失", { reason: undefined }, "reason"],
+  ])("%s：400 + error %s，不写库", async (_label, fields, code) => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: bonusBody(fields) }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({ intent: "grantBonus", error: code });
+    });
+  });
+
+  it.each([
+    ["不存在的 id", bonusBody({ workerId: "ghost" })],
+    ["指向 Requester 账号", bonusBody({ workerId: "requester-1" })],
+  ])("workerId %s：404 + error workerNotFound，不写库", async (_label, body) => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(404);
+      expect(result.data).toEqual({
+        intent: "grantBonus",
+        error: "workerNotFound",
+      });
+    });
+  });
+
+  it("workerId 是 File（非字符串）：400 + error workerNotFound，不写库", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const form = new FormData();
+    form.set("intent", "grantBonus");
+    form.set("workerId", new File(["x"], "x.txt"));
+    form.set("amount", "25.00");
+    form.set("reason", "Weekend overtime");
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body: form }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toEqual({
+        intent: "grantBonus",
+        error: "workerNotFound",
+      });
+    });
+  });
+
+  it.each([
+    ["未知 intent", bonusBody({ intent: "grant-bonus" })],
+    ["intent 空串", bonusBody({ intent: "" })],
+  ])("%s：400 不写库（无提示体）", async (_label, body) => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toBeNull();
+    });
+  });
+
+  it("重复 intent：400 不写库", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+    const body = bonusBody();
+    body.append("intent", "grantBonus");
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }, { body }),
+      )) as { data: unknown; init: ResponseInit };
+      expect(result.init.status).toBe(400);
+      expect(result.data).toBeNull();
+    });
+  });
+
+  it("跨站 POST 带 grantBonus 表单：同样 403，不写库", async () => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await loginFinance();
+    await createWorker();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(
+          actionArgs(
+            { Cookie: cookie, Origin: "https://evil.example" },
+            { body: bonusBody() },
+          ),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
+  const deniedLogins: Array<[string, () => Promise<string>]> = [
+    ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    [
+      "general Operator",
+      () => createOperator("operator-2", "+64210000005", "general"),
+    ],
+    [
+      "未设权限的 Operator",
+      () => createOperator("operator-none", "+64219941099"),
+    ],
+  ];
+
+  it.each(
+    deniedLogins.flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, login, url] as const),
+    ),
+  )("%s 用 %s 提交 grantBonus：403，不写库", async (_label, login, url) => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await login();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorPayouts.action(
+          actionArgs({ Cookie: cookie }, { url, body: bonusBody() }),
+        ),
+      );
+      expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    });
   });
 });
