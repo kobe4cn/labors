@@ -7,6 +7,8 @@ import type {
   Clock,
   Organization,
   OrganizationMember,
+  PaymentGateway,
+  PaymentMethodSummary,
   Repository,
   User,
 } from "./ports";
@@ -196,6 +198,8 @@ function validateOrganizationName(v: unknown): string {
 export interface OrganizationsDeps {
   repo: Repository;
   clock: Clock;
+  /** 绑定付款方式的网关操作（#1242，ADR 0010）：建 Customer、SetupIntent、读掩码。 */
+  payments: PaymentGateway;
 }
 
 export interface Organizations {
@@ -255,10 +259,28 @@ export interface Organizations {
     orgId: string,
     userId: string,
   ): Promise<void>;
+  /**
+   * 管理员发起绑定付款方式（#1242，ADR 0010）：还没有 Stripe Customer
+   * 时先在网关建一个并用条件写存下（并发下别人先写成功时重读，用已存
+   * 的那个），然后建 SetupIntent，返回客户端确认绑定用的 clientSecret。
+   * clientSecret 只在返回值里，不落库、不缓存。
+   */
+  startPaymentMethodSetup(
+    actor: User,
+    orgId: string,
+  ): Promise<{ clientSecret: string }>;
+  /**
+   * 管理员读已绑定付款方式的掩码信息（#1242，ADR 0010）：品牌与末
+   * 4 位每次从网关取，不落库、不缓存（多实例）。还没绑定时返回 null。
+   */
+  getPaymentMethodSummary(
+    actor: User,
+    orgId: string,
+  ): Promise<PaymentMethodSummary | null>;
 }
 
 export function createOrganizations(deps: OrganizationsDeps): Organizations {
-  const { repo, clock } = deps;
+  const { repo, clock, payments } = deps;
 
   /** 操作者必须是该 Organization 的管理员（ADR 0007：实时查，不缓存）。 */
   async function requireAdmin(actor: User, orgId: string): Promise<void> {
@@ -386,6 +408,46 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       if (!written) {
         throw new OrganizationMemberNotFoundError();
       }
+    },
+
+    // #1242（ADR 0010）：权限判断在最前，被拒时网关零调用——不存在
+    // 的 org 查不到成员行，同样在这里就抛。
+    async startPaymentMethodSetup(actor, orgId) {
+      await requireAdmin(actor, orgId);
+      let customerId = await repo.getOrganizationStripeCustomerId(orgId);
+      if (customerId === undefined) {
+        const { customerId: created } = await payments.createCustomer({
+          organizationId: orgId,
+        });
+        // 条件写：已有不同值（并发下别的管理员先写了）返回 false，
+        // 重读用已存的那个——Customer 一经绑定不换（#1120）。
+        if (await repo.setOrganizationStripeCustomer(orgId, created)) {
+          customerId = created;
+        } else {
+          customerId = await repo.getOrganizationStripeCustomerId(orgId);
+        }
+        // 重读仍为 undefined：org 被并发删除，没有 Customer 就不该建
+        // SetupIntent。竞争留下的孤儿 Customer 在网关侧可接受。
+        if (customerId === undefined) {
+          throw new OrganizationAdminRequiredError();
+        }
+      }
+      const intent = await payments.createSetupIntent(customerId);
+      // clientSecret 只在返回值里，不落库、不缓存（多实例约束）。
+      return { clientSecret: intent.clientSecret };
+    },
+
+    async getPaymentMethodSummary(actor, orgId) {
+      await requireAdmin(actor, orgId);
+      // paymentMethod 要 Customer 与付款方式两列都有值才带（#1120）：
+      // 键不存在就是还没绑定，返回 null 而不是去网关查。
+      const organization = await repo.getOrganization(orgId);
+      const paymentMethodId = organization?.paymentMethod?.paymentMethodId;
+      if (paymentMethodId === undefined) {
+        return null;
+      }
+      // 掩码信息每次实时从网关取，不落库、不缓存。
+      return payments.getPaymentMethodSummary(paymentMethodId);
     },
 
     async isMember(orgId, userId) {

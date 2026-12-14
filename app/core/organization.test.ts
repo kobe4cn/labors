@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { FakeClock, InMemoryRepository } from "./fakes";
+import { FakeClock, FakePaymentGateway, InMemoryRepository } from "./fakes";
 import {
   createOrganizations,
   isValidGstNumber,
@@ -26,11 +26,13 @@ const NOW = new Date("2026-12-01T09:00:00.000Z");
 const NZBN = "1234567890123";
 
 let repo: Repository;
+let gateway: FakePaymentGateway;
 let orgs: ReturnType<typeof createOrganizations>;
 
 beforeEach(() => {
   repo = new InMemoryRepository();
-  orgs = createOrganizations({ repo, clock: new FakeClock(NOW) });
+  gateway = new FakePaymentGateway();
+  orgs = createOrganizations({ repo, clock: new FakeClock(NOW), payments: gateway });
 });
 
 /** 建一个 requester（手机号每次唯一，fake 每条用例都是新仓库）。 */
@@ -573,6 +575,7 @@ describe("setMemberPaymentLimit / revokeMemberPaymentLimit（#865，ADR 0010）"
     const racingOrgs = createOrganizations({
       repo: racingRepo,
       clock: new FakeClock(NOW),
+      payments: new FakePaymentGateway(),
     });
     await expect(
       racingOrgs.setMemberPaymentLimit(
@@ -585,6 +588,171 @@ describe("setMemberPaymentLimit / revokeMemberPaymentLimit（#865，ADR 0010）"
     await expect(
       racingOrgs.revokeMemberPaymentLimit(owner, organization.id, member.id),
     ).rejects.toBeInstanceOf(OrganizationMemberNotFoundError);
+  });
+});
+
+describe("startPaymentMethodSetup / getPaymentMethodSummary（#1242，ADR 0010）", () => {
+  it("管理员发起绑定：建 Customer 并条件写落库，返回 clientSecret；再发起（含第二个管理员）复用同一个 Customer", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    // 第二个管理员（只能经仓库直接建：core 的 addMember 只加普通 Member）。
+    const coAdmin = await requester(2);
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: coAdmin.id,
+      role: "admin",
+    });
+
+    const first = await orgs.startPaymentMethodSetup(owner, organization.id);
+    expect(first.clientSecret).toMatch(/^seti_fake_/);
+    expect(gateway.customers.get([...gateway.customers.keys()][0])).toBe(
+      organization.id,
+    );
+    expect(
+      await repo.getOrganizationStripeCustomerId(organization.id),
+    ).toBeDefined();
+
+    // 第二个管理员发起不再建 Customer：SetupIntent 新建一个，仍挂在
+    // 同一个 Customer 上。
+    const second = await orgs.startPaymentMethodSetup(coAdmin, organization.id);
+    expect(gateway.customers.size).toBe(1);
+    expect(gateway.setupIntents.size).toBe(2);
+    expect(second.clientSecret).not.toBe(first.clientSecret);
+    for (const intent of gateway.setupIntents.values()) {
+      expect(intent.customerId).toBe(
+        await repo.getOrganizationStripeCustomerId(organization.id),
+      );
+    }
+  });
+
+  it("Member、非成员、不存在的 org 抛 OrganizationAdminRequiredError，网关一次都没被调用（customers / setupIntents 都是空）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const member = await requester(2);
+    await orgs.addMember(owner, organization.id, "+64210000002");
+    const outsider = await requester(3);
+    const unknownOrgId = "00000000-0000-0000-0000-000000000000";
+
+    for (const [actor, orgId] of [
+      [member, organization.id],
+      [outsider, organization.id],
+      [owner, unknownOrgId],
+    ] as const) {
+      await expect(
+        orgs.startPaymentMethodSetup(actor, orgId),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+      await expect(
+        orgs.getPaymentMethodSummary(actor, orgId),
+      ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    }
+    expect(gateway.customers.size).toBe(0);
+    expect(gateway.setupIntents.size).toBe(0);
+    // 没走到网关，也没有落任何 Customer。
+    expect(
+      await repo.getOrganizationStripeCustomerId(organization.id),
+    ).toBeUndefined();
+  });
+
+  it("并发：条件写失败（别的管理员先写了）时重读已存的 Customer，SetupIntent 挂在已存 Customer 上", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    // 并发的另一个请求已经建好 Customer 并落库（网关侧也要有：Fake 的
+    // createSetupIntent 查不到 customerId 会抛）。
+    const raced = await gateway.createCustomer({
+      organizationId: organization.id,
+    });
+    await repo.setOrganizationStripeCustomer(organization.id, raced.customerId);
+
+    // 模拟本请求的读—写—重读与并发交叠：第一次读到 undefined、条件写
+    // 失败、重读才看到已存的 Customer。
+    let reads = 0;
+    const racingRepo: Repository = Object.create(repo, {
+      setOrganizationStripeCustomer: { value: async () => false },
+      getOrganizationStripeCustomerId: {
+        value: async (orgId: string) => {
+          reads += 1;
+          return reads === 1
+            ? undefined
+            : repo.getOrganizationStripeCustomerId(orgId);
+        },
+      },
+    });
+    const racingOrgs = createOrganizations({
+      repo: racingRepo,
+      clock: new FakeClock(NOW),
+      payments: gateway,
+    });
+
+    const result = await racingOrgs.startPaymentMethodSetup(
+      owner,
+      organization.id,
+    );
+    expect(result.clientSecret).toMatch(/^seti_fake_/);
+    expect(reads).toBe(2);
+    // SetupIntent 挂在已存（先写成功）的 Customer 上，库里的 Customer
+    // 没被覆盖；本请求早先建的孤儿 Customer 留在网关侧（可接受）。
+    expect([...gateway.setupIntents.values()][0].customerId).toBe(
+      raced.customerId,
+    );
+    expect(await repo.getOrganizationStripeCustomerId(organization.id)).toBe(
+      raced.customerId,
+    );
+    expect(gateway.customers.size).toBe(2);
+    expect(gateway.setupIntents.size).toBe(1);
+  });
+
+  it("条件写失败且重读仍为 undefined（org 被并发删除）：抛 OrganizationAdminRequiredError，不建 SetupIntent", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const racingRepo: Repository = Object.create(repo, {
+      setOrganizationStripeCustomer: { value: async () => false },
+      getOrganizationStripeCustomerId: { value: async () => undefined },
+    });
+    const racingOrgs = createOrganizations({
+      repo: racingRepo,
+      clock: new FakeClock(NOW),
+      payments: gateway,
+    });
+    await expect(
+      racingOrgs.startPaymentMethodSetup(owner, organization.id),
+    ).rejects.toBeInstanceOf(OrganizationAdminRequiredError);
+    expect(gateway.setupIntents.size).toBe(0);
+  });
+
+  it("没绑定时 summary 返回 null；绑定后只返回网关给的 type / brand / last4 三个键", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await expect(
+      orgs.getPaymentMethodSummary(owner, organization.id),
+    ).resolves.toBeNull();
+
+    await orgs.startPaymentMethodSetup(owner, organization.id);
+    const intentId = [...gateway.setupIntents.keys()][0];
+    await gateway.completeSetupIntent(intentId, {
+      type: "card",
+      brand: "visa",
+      last4: "4242",
+    });
+    await repo.setOrganizationPaymentMethod(
+      organization.id,
+      gateway.setupIntents.get(intentId)!.paymentMethodId!,
+    );
+
+    const summary = await orgs.getPaymentMethodSummary(owner, organization.id);
+    expect(summary).toEqual({ type: "card", brand: "visa", last4: "4242" });
+    expect(Object.keys(summary!)).toEqual(["type", "brand", "last4"]);
+  });
+
+  it("nz_bank_account 没有品牌：summary 不带 brand 键", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await orgs.startPaymentMethodSetup(owner, organization.id);
+    const intentId = [...gateway.setupIntents.keys()][0];
+    await gateway.completeSetupIntent(intentId, {
+      type: "nz_bank_account",
+      last4: "0000",
+    });
+    await repo.setOrganizationPaymentMethod(
+      organization.id,
+      gateway.setupIntents.get(intentId)!.paymentMethodId!,
+    );
+    const summary = await orgs.getPaymentMethodSummary(owner, organization.id);
+    expect(summary).toEqual({ type: "nz_bank_account", last4: "0000" });
+    expect("brand" in summary!).toBe(false);
   });
 });
 
