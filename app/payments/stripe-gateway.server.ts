@@ -1,6 +1,7 @@
 // Stripe 适配器（ADR 0010：separate charges and transfers，平台是收款方，
 // 不用 on_behalf_of，也不用 transfer_data；#515 收款三方法；#1122 加
-// Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果）。
+// Organization 绑定付款方式的 SetupIntent 操作与离线扣款结果；#1317 加
+// Customer 幂等键与 SetupIntent 不存在的错误分类）。
 // #1010 起由 app/core/marketplace.server.ts 接线：生产配了
 // STRIPE_SECRET_KEY 时用本适配器，收款开关另要求 STRIPE_PUBLISHABLE_KEY
 // 也配了；开发仍用 Fake。
@@ -10,6 +11,8 @@
 
 import Stripe from "stripe";
 
+import { isPlausibleId } from "../core/ids";
+import { SetupIntentNotFoundError } from "../core/ports";
 import type {
   CreatePaymentIntentInput,
   GatewayIntentStatus,
@@ -19,7 +22,6 @@ import type {
   RefundInput,
   SetupIntentInfo,
 } from "../core/ports";
-import { isPlausibleId } from "../core/ids";
 
 /** 端口定义的状态子集（见 ports/payments.ts），SDK 状态先过这一关再用。 */
 const PAYMENT_INTENT_STATUSES: ReadonlySet<string> = new Set<GatewayIntentStatus>([
@@ -309,9 +311,18 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
     async createCustomer(input: {
       organizationId: string;
     }): Promise<{ customerId: string }> {
-      const customer = await stripe.customers.create({
-        metadata: { organizationId: input.organizationId },
-      });
+      const customer = await stripe.customers.create(
+        {
+          metadata: { organizationId: input.organizationId },
+        },
+        {
+          // 幂等键按 Organization 固定（#1317）：两个管理员同时发起绑定，
+          // 两边都还没看到 Customer，带同一个键的第二个请求拿到的是同一
+          // 个 Customer，不再各建一个、留一个空的。Stripe 的幂等键只缓存
+          // 24 小时，长期去重仍由调用方查库负责。
+          idempotencyKey: `org-customer:${input.organizationId}`,
+        },
+      );
       return { customerId: customer.id };
     },
 
@@ -329,7 +340,24 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
     },
 
     async getSetupIntent(id: string): Promise<SetupIntentInfo> {
-      return toSetupIntentInfo(await stripe.setupIntents.retrieve(id));
+      let setupIntent: Stripe.SetupIntent;
+      try {
+        setupIntent = await stripe.setupIntents.retrieve(id);
+      } catch (error) {
+        // resource_missing 是 Stripe 明确回答「没有这个 SetupIntent」
+        // （#1317）：归到端口的 SetupIntentNotFoundError，调用方按「调用
+        // 方给错了 id」处理。只认这一种——鉴权、限流、网络故障、别的
+        // 参数错都原样抛，不然网关出故障会被报成 400。新错误的 message
+        // 不带 id：Stripe 的原始文案带，会跟着路由层的日志走。
+        if (
+          error instanceof Stripe.errors.StripeInvalidRequestError &&
+          error.code === "resource_missing"
+        ) {
+          throw new SetupIntentNotFoundError();
+        }
+        throw error;
+      }
+      return toSetupIntentInfo(setupIntent);
     },
 
     async getPaymentMethodSummary(

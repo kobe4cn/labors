@@ -33,8 +33,9 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.ruling.confirmedBy": "确认人",
   "operator.disputeEvidence.ruling.confirmedAt": "确认时间",
   "operator.disputeEvidence.ruling.empty": "—",
-  // 资金类裁决表单（#1293）：普通运营与财务都能提交，财务确认在后续
-  // 子票。百分比是 Worker 份额，最多两位小数。
+  // 裁决表单（#1293 资金类；#1294 要求 Rework；#1295 财务确认）：普通
+  // 运营与财务都能提交，只有财务能确认资金类裁决。百分比是 Worker 份额，
+  // 最多两位小数。
   "operator.disputeEvidence.ruling.verdict": "裁决内容",
   "operator.disputeEvidence.ruling.workerShare": "工人份额",
   "operator.disputeEvidence.ruling.reworkHint":
@@ -60,6 +61,14 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
     "工人份额请填大于 0、小于 100 的百分比，最多两位小数。",
   "operator.disputeEvidence.form.error.conflict":
     "这单 Dispute 已有裁决、或已不在 Dispute 中，请刷新页面查看最新状态。",
+  "operator.disputeEvidence.confirm.submit": "确认裁决",
+  "operator.disputeEvidence.confirm.title": "确认裁决",
+  "operator.disputeEvidence.confirm.verdict": "裁决内容：",
+  "operator.disputeEvidence.confirm.saving": "确认中",
+  "operator.disputeEvidence.confirm.button": "确认结案",
+  "operator.disputeEvidence.confirm.object": "工单：",
+  "operator.disputeEvidence.confirm.hint":
+    "确认后会按这条裁决写账本并结案，不可撤销。",
   "operator.disputeEvidence.variationStatus.pending": "待批准",
   "operator.disputeEvidence.variationStatus.approved": "已批准",
   "operator.disputeEvidence.variationStatus.rejected": "已拒绝",

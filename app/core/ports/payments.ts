@@ -1,6 +1,7 @@
 // 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法；#1033 加
 // 按 Job 找已扣款意图的兜底查询；#1122 加 Organization 绑定付款方式的
-// SetupIntent 操作与离线扣款结果，ADR 0010）。
+// SetupIntent 操作与离线扣款结果，ADR 0010；#1317 加 SetupIntent 不存在
+// 的错误类型）。
 
 import type { Cents } from "../money";
 
@@ -122,7 +123,10 @@ export interface PaymentGateway {
   /**
    * 为 Organization 建网关侧的 Customer（ADR 0010：每个 Organization 一个
    * Customer），网关侧 metadata 记 organizationId。去重由调用方负责：
-   * 本方法每次都建新的，Customer 是否已存在调用方自己查。
+   * Customer 是否已存在调用方自己查，不能靠本方法。真实适配器带按
+   * Organization 固定的幂等键 `org-customer:${organizationId}`（#1317），
+   * 并发 / 重试时网关回同一个 Customer；幂等键有时效（Stripe 24 小时），
+   * 只用来少留空 Customer，不是长期的去重。
    */
   createCustomer(input: { organizationId: string }): Promise<{
     customerId: string;
@@ -135,7 +139,11 @@ export interface PaymentGateway {
    */
   createSetupIntent(customerId: string): Promise<SetupIntentInfo>;
 
-  /** 读 SetupIntent 的绑定进度：状态、归属 Customer、挂上的付款方式。 */
+  /**
+   * 读 SetupIntent 的绑定进度：状态、归属 Customer、挂上的付款方式。
+   * id 在网关上不存在时抛 SetupIntentNotFoundError；网关自己的故障
+   * （网络、鉴权等）照旧原样抛，不归成「不存在」。
+   */
   getSetupIntent(id: string): Promise<SetupIntentInfo>;
 
   /** 读付款方式的对外摘要（品牌、末 4 位）；不透传敏感字段。 */
@@ -156,4 +164,18 @@ export interface PaymentGateway {
    * Stripe 侧仍可按 id 读到摘要，但不能再用于扣款。
    */
   detachPaymentMethod(paymentMethodId: string): Promise<void>;
+}
+
+/**
+ * getSetupIntent 要读的 SetupIntent 在网关上不存在（#1317）。只有网关
+ * 明确回答「没有这一条」才抛它；网络故障、鉴权失败这些网关自己的故障
+ * 照旧原样抛，好让调用方把「调用方给错了 id」和「网关出故障」分开
+ * （前者是 400，后者不是）。message 不带 id：路由层会把错误记进日志。
+ * 内存版与真实适配器共用，调用方用 instanceof 判断。
+ */
+export class SetupIntentNotFoundError extends Error {
+  constructor() {
+    super("getSetupIntent: setup intent not found");
+    this.name = "SetupIntentNotFoundError";
+  }
 }

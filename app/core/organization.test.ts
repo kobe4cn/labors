@@ -1007,6 +1007,68 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     expect(detach).not.toHaveBeenCalled();
   });
 
+  // #1317：格式合法、但网关上没有的 SetupIntent id——命令层的形状校验
+  // 挡不下它，以前网关的错误一路冒成 500。现在与其余门槛一样拒绝：
+  // 什么都不写，也不 detach 在用的付款方式。
+  it("不存在的 SetupIntent：抛 PaymentMethodSetupRejectedError，Organization 前后相同，不写付款方式、不 detach（#1317）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const before = await repo.getOrganization(organization.id);
+    const attach = vi.spyOn(repo, "setOrganizationPaymentMethod");
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const getPaymentMethodCustomerId = vi.spyOn(
+      gateway,
+      "getPaymentMethodCustomerId",
+    );
+    const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+    const missingId = "seti_1317_no_such_intent";
+    expect(gateway.setupIntents.has(missingId)).toBe(false);
+
+    const error: unknown = await orgs
+      .confirmPaymentMethodSetup(owner, organization.id, missingId)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(PaymentMethodSetupRejectedError);
+    // 文案只说类别，不带 SetupIntent id（路由层会记日志）。
+    expect((error as Error).message).toBe(
+      "confirmPaymentMethodSetup: setup intent not found",
+    );
+    // Organization 行前后相同：Customer 与在用的付款方式都没动。
+    expect(await repo.getOrganization(organization.id)).toEqual(before);
+    expect(gateway.setupIntents.size).toBe(1);
+    // 不 attach、不 detach：网关只被问了这一次 getSetupIntent。
+    expect(getSetupIntent).toHaveBeenCalledTimes(1);
+    expect(getSetupIntent).toHaveBeenCalledWith(missingId);
+    expect(attach).toHaveBeenCalledTimes(0);
+    expect(detach).toHaveBeenCalledTimes(0);
+    expect(getPaymentMethodCustomerId).toHaveBeenCalledTimes(0);
+  });
+
+  // #1317：网关自己的故障不是「调用方给错了 id」，必须原样冒出——
+  // 吞成 PaymentMethodSetupRejectedError 的话，命令层会把 Stripe 故障
+  // 报成 400。
+  it("网关读 SetupIntent 出别的错（网络故障等）：同一个错误原样冒出，不转成 PaymentMethodSetupRejectedError，什么都不写（#1317）", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const before = await repo.getOrganization(organization.id);
+    const attach = vi.spyOn(repo, "setOrganizationPaymentMethod");
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+    const gatewayError = new Error("stripe unreachable");
+    vi.spyOn(gateway, "getSetupIntent").mockRejectedValueOnce(gatewayError);
+
+    const error: unknown = await orgs
+      .confirmPaymentMethodSetup(owner, organization.id, first.intentId)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBe(gatewayError);
+    expect(error).not.toBeInstanceOf(PaymentMethodSetupRejectedError);
+    expect(await repo.getOrganization(organization.id)).toEqual(before);
+    expect(attach).toHaveBeenCalledTimes(0);
+    expect(detach).toHaveBeenCalledTimes(0);
+  });
+
   it("status 不是 succeeded 时即使已挂付款方式也拒（真实 Stripe 的 processing / requires_action 可能带 payment_method）", async () => {
     const { owner, organization } = await ownerWithOrg();
     const first = await completedSetup(owner, organization.id);

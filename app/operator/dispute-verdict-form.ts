@@ -3,12 +3,14 @@
 // 百分比输入的解析（parseWorkerPercent）、拆分预览的金额拆法
 //（splitPreview）、表单是否可提交（canSubmitVerdict）、能否要求
 // Rework（canOrderRework）、是否处于「Rework 后交 Operator 终裁」
-//（escalatedAfterRework）。不 import *.server：客户端预览与服务端共用
-// 同一条解析与拆法，页面预览和确认时落账本（app/core/dispute.ts 的
-// disputeSettlementEntries）不出现两套算法。路由接线与权限门禁在
+//（escalatedAfterRework）；#1295 加已提交裁决的资金去向
+//（rulingSettlement，财务确认入口与弹窗展示的金额）。不 import *.server：
+// 客户端预览与服务端共用同一条解析与拆法，页面预览和确认时落账本
+//（app/core/dispute.ts 的 disputeSettlementEntries）不出现两套算法。路由接线与权限门禁在
 // app/routes/operator.disputes.$assignmentId.tsx。
 import { parseWorkerBps } from "../core/dispute";
 import { parseNzdToCents } from "../i18n/money";
+import type { DisputeVerdictKind } from "../core/dispute";
 import type { AssignmentStatus } from "../core/ports";
 import type { DisputeRulingStatus } from "./dispute-evidence";
 
@@ -46,6 +48,34 @@ export function splitPreview(
 ): { workerCents: number; requesterCents: number } {
   const workerCents = Math.floor((baseCents * bps) / 10_000);
   return { workerCents, requesterCents: baseCents - workerCents };
+}
+
+/**
+ * 已提交的资金类裁决确认后钱怎么分（#1295 财务确认入口与确认弹窗的
+ * 两行金额）：与确认时落账本的 disputeSettlementEntries 同一条算法——
+ * 全付 / 全退不拆分，拆分走 splitPreview。只做展示：财务点确认后 core
+ * 仍按当时的最新状态重算并落账本。非资金类（"rework"）或拆分缺比例
+ * 时返回 undefined——算不出金额就不出确认入口，不让财务在看不到金额
+ * 的情况下写账本。
+ */
+export function rulingSettlement(
+  kind: DisputeVerdictKind,
+  workerBps: number | null,
+  baseCents: number,
+): { workerCents: number; requesterCents: number } | undefined {
+  switch (kind) {
+    case "payWorker":
+      return { workerCents: baseCents, requesterCents: 0 };
+    case "refundRequester":
+      return { workerCents: 0, requesterCents: baseCents };
+    case "split":
+      if (workerBps === null) {
+        return undefined;
+      }
+      return splitPreview(baseCents, workerBps);
+    default:
+      return undefined;
+  }
 }
 
 /**
