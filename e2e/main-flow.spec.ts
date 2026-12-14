@@ -5731,4 +5731,180 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(0);
     await switchLang(page, "en", "/worker/me");
   });
+
+  // #1117 / #1177（票面 Browser check 的沉淀）：工人一侧的打回体验。
+  // Requester 在详情页 UI 表单打回（不能用 rejectOnce：夹具经 db.ts 的
+  // marketplace() 走 FakeNotifier，不写 evidenceRejected 通知，工人通知页
+  // 看不到；UI 打回的写法照 #768 用例）。Worker 通知页出现这条通知，点开
+  // 直达 Assignment 详情（notification-link 的 evidenceRejected 分支），
+  // 看到打回理由、打回照片与时间线「被打回」节点；390 宽 en / zh-CN 各
+  // 截一张浏览器验收图。重交后再走一次 UI 表单（已打回过一次的单表单
+  // 换成 Dispute 文案，#990），单子直接进 Dispute，时间线多一个「已转交
+  // 运营裁决」。
+  // 放在最后：本票给 worker-1 新增一张没结的单（rejected → disputed 仍占
+  // 收入页锁定中），排在 #686 收入页用例（写死锁定金额）之后才不改坏它。
+  // Category 用 delivery：#384 用例已把 worker-1 的可见 Category 改成只剩
+  // delivery（半径 15km），默认类目的单它抢不到；送货单的时间线只是第 2
+  // 个节点换成「Picked up」，打回节点同样插在凭证步之前，节点数与普通单
+  // 一致（#1174）。时间线排序与「已拒绝 / 被打回」用词统一不在本票做
+  //（#1259），截图里两处用词并存是已知现象。
+  test("打回的工人侧：通知直达详情、打回理由与照片、时间线，390 宽 en/zh 截图（#1177）", async () => {
+    const title = "E2E worker rejection job";
+    const job = await publishE2eJob("requester-1", title, "delivery");
+    const assignment = await grabAndCheckIn("worker-1", job.id);
+    await submitEvidence("worker-1", assignment.id);
+
+    // Requester 在详情页 UI 打回（写法照 #768 用例）：填理由、附一张
+    // 照片、点打回按钮；提交后 302 回本页，先等表单消失再断徽章。
+    const requester = requesterPage!;
+    await expectJobStatus(requester, job.id, "Evidence submitted");
+    const reason = "The deck boards are still loose, please redo them.";
+    await requester.getByLabel("Reason for the rejection").fill(reason);
+    await requester
+      .locator('input[name="photos"]')
+      .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    const rejectButton = requester.getByRole("button", {
+      name: "Reject and request rework",
+    });
+    await expect(rejectButton).toBeVisible();
+    await rejectButton.click();
+    await expect(rejectButton).toHaveCount(0);
+    await expectJobStatus(requester, job.id, "Rejected");
+
+    // 工人通知页：这条打回通知（en 文案带标题，引号写法即 #1184）。
+    // worker-1 名下已有 #768 用例留下的打回通知，按本单标题精确过滤。
+    const worker = workerPage!;
+    await worker.goto("/worker/notifications");
+    const rejectedRow = worker.locator("ul li").filter({
+      hasText: `Completion evidence for job "${title}" was rejected. Please rework the job.`,
+    });
+    await expect(rejectedRow).toHaveCount(1);
+    await rejectedRow.getByRole("button").click();
+    // 点开直达 Assignment 详情（先标记已读再 303 跳转）。
+    await expect(worker).toHaveURL(`/worker/assignments/${assignment.id}`);
+
+    // 详情页：打回理由卡片 + 打回照片真加载 + 时间线 6 个节点，「被打回」
+    // 插在凭证步之前、带时间（写法照 #1173 / #1174 用例）。
+    await expect(
+      worker.getByRole("heading", { name: "Rejection reason" }),
+    ).toBeVisible();
+    await expect(worker.getByText(reason, { exact: true })).toBeVisible();
+    const rejectionPhoto = worker.locator("img[alt='Rejection photo']");
+    await expect(rejectionPhoto).toHaveCount(1);
+    await expect
+      .poll(() =>
+        rejectionPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    const items = worker.locator("ol li");
+    await expect(items).toHaveCount(6);
+    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+
+    // 390 宽截图（#1177 票面 Browser check）。整页截图照 #1182 的
+    // fullScreenshot：body 是 h-dvh、内容在内层滚动容器里滚，截图前把
+    // 视口拉高「最大溢出量」，让打回卡片与时间线都在图里。
+    async function fullScreenshot(path: string) {
+      const original = worker.viewportSize();
+      const height = await worker.evaluate(() => {
+        let overflow = 0;
+        for (const el of document.querySelectorAll("*")) {
+          overflow = Math.max(overflow, el.scrollHeight - el.clientHeight);
+        }
+        return Math.ceil(window.innerHeight + overflow);
+      });
+      await worker.setViewportSize({
+        width: original?.width ?? 390,
+        height: Math.max(height, original?.height ?? 0),
+      });
+      try {
+        await worker.screenshot({ path, fullPage: true });
+      } finally {
+        if (original) {
+          await worker.setViewportSize(original);
+        }
+      }
+    }
+    const originalViewport = worker.viewportSize();
+    await worker.setViewportSize({ width: 390, height: 844 });
+    try {
+      await fullScreenshot("test-results/worker-1177-rejection-390-en.png");
+
+      // zh-CN：打回理由、打回照片与「被打回」节点（e2e 没配翻译服务，
+      // 理由原文照显，写法同 #1173 注释）；断言完截一张。
+      await switchLang(worker, "zh-CN", `/worker/assignments/${assignment.id}`);
+      await expect(
+        worker.getByRole("heading", { name: "打回理由" }),
+      ).toBeVisible();
+      await expect(worker.getByText(reason, { exact: true })).toBeVisible();
+      const zhPhoto = worker.locator("img[alt='打回照片']");
+      await expect(zhPhoto).toHaveCount(1);
+      await expect
+        .poll(() =>
+          zhPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+        )
+        .toBeGreaterThan(0);
+      await expect(items).toHaveCount(6);
+      await expect(items.nth(2)).toContainText("被打回");
+      await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+        /^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}$/,
+      );
+      await fullScreenshot("test-results/worker-1177-rejection-390-zh-CN.png");
+
+      // 截完切回 en，不把语言偏好漏给后面的用例（写法同 #1148 用例）。
+      await switchLang(worker, "en", `/worker/assignments/${assignment.id}`);
+      await expect(
+        worker.getByRole("heading", { name: "Rejection reason" }),
+      ).toBeVisible();
+    } finally {
+      if (originalViewport) {
+        await worker.setViewportSize(originalViewport);
+      }
+    }
+
+    // 第二次打回：rejected 状态下重交就是重交凭证（夹具），再走一次
+    // UI 表单——按钮换成「Open a Dispute」（#990），提交后直接进 Dispute。
+    await submitEvidence("worker-1", assignment.id);
+    await expectJobStatus(requester, job.id, "Evidence submitted");
+    const disputeButton = requester.getByRole("button", {
+      name: "Open a Dispute",
+    });
+    await expect(disputeButton).toBeVisible();
+    await requester
+      .getByLabel("Reason for the rejection")
+      .fill("The rework is still not done, open a Dispute.");
+    await requester
+      .locator('input[name="photos"]')
+      .setInputFiles([PLACEHOLDER_JPEG_PHOTO]);
+    await disputeButton.click();
+    await expect(disputeButton).toHaveCount(0);
+    await expectJobStatus(requester, job.id, "In dispute");
+
+    // 工人通知页第二条通知：第二次打回带 disputed 标记，文案换成
+    // Dispute 版（en notifications.ts 的 evidenceRejectedDisputed）。
+    await worker.goto("/worker/notifications");
+    await expect(
+      worker.locator("ul li").filter({
+        hasText: `Completion evidence for job "${title}" was rejected and opened as a Dispute; an Operator will decide.`,
+      }),
+    ).toHaveCount(1);
+
+    // 时间线 7 个节点：第 4 个是「已转交运营裁决」，done 带时间；en 与
+    // zh-CN 各断一次（验收标准写的是中文标签）。
+    await worker.goto(`/worker/assignments/${assignment.id}`);
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(3)).toContainText(
+      "Referred to Operator for a decision",
+    );
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await switchLang(worker, "zh-CN", `/worker/assignments/${assignment.id}`);
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(3)).toContainText("已转交运营裁决");
+    await switchLang(worker, "en", `/worker/assignments/${assignment.id}`);
+    await expect(items.nth(2)).toContainText("Sent back");
+  });
 });
