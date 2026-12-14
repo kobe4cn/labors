@@ -5,6 +5,9 @@
 // lg: 下桌面布局与原先完全一样。
 // 键盘可达（#1058）：浮层打开时焦点进第一个导航项、Esc 关闭，Esc / 遮罩关闭后
 // 焦点还给窄屏 ☰。点导航项是整页跳转，页面重载后不要求焦点回到 ☰。
+// 焦点陷阱（#1150）：浮层打开期间主区域整列 inert，Tab / Shift+Tab 由 keydown
+// 在导航链接首尾手动循环——inert 挡不住 root 里的语言切换器，只加 inert 做不到
+// 「循环」。1280（lg）下窄屏 ☰ 不渲染浮层，桌面布局不受影响。
 // 外壳不 import 字典，文案与 aria-label 由页面传入。
 import { useEffect, useRef, useState } from "react";
 
@@ -55,6 +58,27 @@ export function OperatorShell({
       const onKeyDown = (event: KeyboardEvent) => {
         if (event.key === "Escape") {
           setMobileOpen(false);
+          return;
+        }
+        if (event.key !== "Tab") return;
+        // 焦点陷阱（#1150）：焦点在最后一个链接（或不在 nav 内）时 Tab
+        // 回到第一个，在第一个链接（或不在 nav 内）时 Shift+Tab 到最后
+        // 一个。只有一个链接时首尾是同一个元素，等于停在原地。
+        const links = navRef.current?.querySelectorAll<HTMLElement>("a[href]");
+        if (!links || links.length === 0) return;
+        const first = links[0];
+        const last = links[links.length - 1];
+        const current = document.activeElement;
+        const inNav =
+          current !== null &&
+          navRef.current?.contains(current) === true &&
+          current instanceof HTMLElement;
+        const atEdge = event.shiftKey
+          ? !inNav || current === first
+          : !inNav || current === last;
+        if (atEdge) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
         }
       };
       document.addEventListener("keydown", onKeyDown);
@@ -179,7 +203,10 @@ export function OperatorShell({
           })}
         </nav>
       </aside>
-      <div className="flex min-w-0 flex-1 flex-col">
+      {/* 浮层打开期间整列（header + main）inert：Tab / 点按都进不去，
+          焦点只能留在浮层导航里（#1150）。☰ 一并禁用没有影响：打开期间
+          它本来就被 z-30 的遮罩盖住；关闭时先摘 inert、effect 再 focus ☰。 */}
+      <div className="flex min-w-0 flex-1 flex-col" inert={mobileOpen}>
         <header className="flex h-14 flex-none items-center gap-3 border-b border-border bg-card px-4 md:px-6">
           {/* 窄屏 ☰：切 mobileOpen 浮层；宽屏 ☰：保持 w-60 / w-16 切换。
               各管一套 state，不需要在 JS 里判断宽度。 */}
