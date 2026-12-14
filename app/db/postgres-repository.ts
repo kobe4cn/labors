@@ -133,6 +133,16 @@ type RequesterMarkRow = typeof schema.requesterWorkerMarks.$inferSelect;
 type AdditionalBonusRow = typeof schema.additionalBonuses.$inferSelect;
 type RecoveryActionRow = typeof schema.recoveryActions.$inferSelect;
 
+/**
+ * 批量按 id 查之前的整理（getJobTitles / getJobPayments 共用，#1409）：
+ * 形状非法的 id 先滤掉（同 getJob，#325——含 NUL 的串 PG 直接抛错）再去
+ * 重。返回空数组时调用方直接返回空 Map、不发 SQL（inArray 空数组生成
+ * 不了合法的 IN 列表）。
+ */
+function plausibleIds(ids: readonly string[]): string[] {
+  return [...new Set(ids.filter(isPlausibleId))];
+}
+
 function jobFromRow(row: JobRow): Job {
   const job: Job = {
     id: row.id,
@@ -180,6 +190,10 @@ function jobFromRow(row: JobRow): Job {
   // 新 Job 短信推送已执行的时间（#825）；没推过不放键。
   if (row.newJobPushedAt !== null) {
     job.newJobPushedAt = row.newJobPushedAt;
+  }
+  // 支付失败的单被隐藏的时间（#1409）；没隐藏不放键。
+  if (row.hiddenAt !== null) {
+    job.hiddenAt = row.hiddenAt;
   }
   return job;
 }
@@ -475,6 +489,8 @@ export function ledgerValues(entry: NewLedgerEntry) {
 /**
  * jobs 表的列映射（不含 id）：saveJob 的 insert、updateJob 与
  * transitionOpenJobWithEntries 的条件 update 共用，三处不会漂移。
+ * 不含 hidden_at：这一列只由 hideFailedJob 条件写入，整体写入碰不到它、
+ * 保留已存的值（#1409）。
  */
 function jobColumns(job: NewJob | Job) {
   return {
@@ -855,10 +871,8 @@ export class PostgresRepository implements Repository {
   }
 
   async getJobTitles(ids: readonly string[]): Promise<Map<string, string>> {
-    // 形状非法的 id 先滤掉（同 getJob，#325）再去重；过滤后为空直接返回
-    // 空 Map，不发 SQL（写法同 clearAssignmentLocations：inArray 空数组
-    // 生成不了合法的 IN 列表）。单条 SELECT，一次调用最多一条 SQL。
-    const plausible = [...new Set(ids.filter(isPlausibleId))];
+    // 非法 id 的整理见 plausibleIds；单条 SELECT，一次调用最多一条 SQL。
+    const plausible = plausibleIds(ids);
     if (plausible.length === 0) {
       return new Map();
     }
@@ -1236,6 +1250,23 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : jobPaymentFromRow(rows[0]);
   }
 
+  async getJobPayments(
+    jobIds: readonly string[],
+  ): Promise<Map<string, JobPayment>> {
+    // 同 getJobTitles（#1052）：单条 SELECT，一次调用最多一条 SQL——
+    // Requester 列表按它保证一页只查一次。不存在的 id 查不到就是没有，
+    // 重复的 id 由 Map 去重。
+    const plausible = plausibleIds(jobIds);
+    if (plausible.length === 0) {
+      return new Map();
+    }
+    const rows = await this.db
+      .select()
+      .from(schema.jobPayments)
+      .where(inArray(schema.jobPayments.jobId, plausible));
+    return new Map(rows.map((row) => [row.jobId, jobPaymentFromRow(row)]));
+  }
+
   async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
     // 只查卡住的离线扣款记录（#1127）：不带时间过滤，超过 24 小时的记录
     // 由重放规则自己分流告警；结果集只含未落 intent 的 pending 行，不随
@@ -1353,6 +1384,27 @@ export class PostgresRepository implements Repository {
       await this.notifyJobOpened(jobId);
     }
     return recovered;
+  }
+
+  async hideFailedJob(jobId: string, at: Date): Promise<boolean> {
+    // 同 getJob（#325）：非法形状按「不存在」处理，不碰数据库。
+    if (!isPlausibleId(jobId)) return false;
+    // 一条条件 UPDATE，returning 有行才算本次生效（写法同
+    // settleJobPayment 的条件更新；只改一列、不涉及账本，所以不用事务）。
+    // 并发的两次隐藏里，后拿到行锁的那次条件重估后更新 0 行、返回
+    // false，不会把已存的时间改写成别的值。
+    const rows = await this.db
+      .update(schema.jobs)
+      .set({ hiddenAt: at })
+      .where(
+        and(
+          eq(schema.jobs.id, jobId),
+          eq(schema.jobs.status, "paymentFailed"),
+          isNull(schema.jobs.hiddenAt),
+        ),
+      )
+      .returning({ id: schema.jobs.id });
+    return rows.length > 0;
   }
 
   async getAssignment(id: string): Promise<Assignment | undefined> {

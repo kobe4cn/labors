@@ -103,6 +103,14 @@ export interface Job {
    * 写入（entries 为空），不用 updateJob——那会冲掉并发的 Grab / 取消。
    */
   newJobPushedAt?: Date;
+  /**
+   * 支付失败的单被 Requester 隐藏的时间（#1409，#695 决定 Q2=A）：缺键 /
+   * NULL = 没隐藏。只对 paymentFailed 的单有意义，只经 hideFailedJob
+   * 条件写入——updateJob 等整体覆盖不碰这一列，保留已存的值。单经
+   * recoverFailedJobPayment 转回 open 后不清，所以读的一方先看 status；
+   * 按状态隐藏的列表过滤在调用方做（#695 后续子票）。
+   */
+  hiddenAt?: Date;
 }
 
 /** 待持久化的 Job，id 由 Repository 分配。 */
@@ -207,6 +215,25 @@ export interface JobRepository {
   setJobPaymentIntent(jobId: string, paymentIntentId: string): Promise<void>;
   /** 付款记录；该 Job 没落过库（或没走待付款流程）时返回 undefined。 */
   getJobPayment(jobId: string): Promise<JobPayment | undefined>;
+  /**
+   * 按 id 批量取付款记录（#1409，Requester 列表用，免得逐张调
+   * getJobPayment）：结果只含有付款记录的 Job（走了待付款流程的），
+   * key 是 jobId，记录与 getJobPayment 读回的同形状；不存在的、形状
+   * 非法的、重复的 id 不进结果也不抛错；传空数组时不查库，直接返回
+   * 空 Map。
+   */
+  getJobPayments(jobIds: readonly string[]): Promise<Map<string, JobPayment>>;
+  /**
+   * 让 Requester 隐藏支付失败的单（#1409，#695 决定 Q2=A：支付失败的
+   * 单只读、Requester 可以隐藏它）。只有该 Job 是 paymentFailed 且还没
+   * 隐藏时写入 hiddenAt 并返回 true；已隐藏的、状态不是 paymentFailed
+   * 的、id 不存在（含形状非法）的都返回 false，什么都不写。隐藏只是
+   * 打标记：Job 与付款记录都保留，晚到的成功 webhook 仍经
+   * recoverFailedJobPayment 把单转回 open（hiddenAt 不清，之后按 status
+   * 判断的列表过滤会让它重新出现）。按状态隐藏的列表过滤在调用方做
+   *（#695 后续子票）。
+   */
+  hideFailedJob(jobId: string, at: Date): Promise<boolean>;
   /**
    * 列出所有待补存 Payment Intent id 的离线扣款记录（#1127）：只返回
    * status = pending、paymentIntentId 为空且 customer 有值的记录。不带

@@ -421,6 +421,13 @@
       "when": 1797281432194,
       "tag": "0059_payout_line_results_line_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1797284721426,
+      "tag": "0060_jobs_hidden_at",
+      "breakpoints": true
     }
   ]
 }
