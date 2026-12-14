@@ -379,6 +379,13 @@
       "when": 1797238103476,
       "tag": "0053_assignments_before_photo_captured_at",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1797241261372,
+      "tag": "0054_closed_eternals",
+      "breakpoints": true
     }
   ]
 }

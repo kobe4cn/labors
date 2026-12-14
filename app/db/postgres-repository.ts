@@ -33,6 +33,7 @@ import type {
   Job,
   JobPayment,
   NewJob,
+  NewPayoutBatchLine,
   NewRating,
   Organization,
   OrganizationMember,
@@ -40,6 +41,7 @@ import type {
   OtpChallenge,
   OperatorPermission,
   Payout,
+  PayoutBatchLine,
   Rating,
   RatingSide,
   Rejection,
@@ -109,6 +111,7 @@ type CredentialTypeRow = typeof schema.credentialTypes.$inferSelect;
 type AssignmentRow = typeof schema.assignments.$inferSelect;
 type LedgerRow = typeof schema.ledgerEntries.$inferSelect;
 type PayoutRow = typeof schema.payouts.$inferSelect;
+type PayoutLineRow = typeof schema.payoutLines.$inferSelect;
 type UserRow = typeof schema.users.$inferSelect;
 type OrganizationRow = typeof schema.organizations.$inferSelect;
 type OrganizationMemberRow = typeof schema.organizationMembers.$inferSelect;
@@ -502,9 +505,25 @@ function jobColumns(job: NewJob | Job) {
 function payoutFromRow(row: PayoutRow): Payout {
   return {
     id: row.id,
+    seq: row.seq,
     at: row.at,
     operatorId: row.operatorId,
     lines: row.lines,
+  };
+}
+
+function payoutLineFromRow(row: PayoutLineRow): PayoutBatchLine {
+  return {
+    id: row.id,
+    payoutId: row.payoutId,
+    lineNo: row.lineNo,
+    workerId: row.workerId,
+    amount: row.amount,
+    recovered: row.recovered,
+    status: row.status,
+    accountName: row.accountName,
+    accountNumber: row.accountNumber,
+    payableEntryIds: row.payableEntryIds,
   };
 }
 
@@ -1736,7 +1755,7 @@ export class PostgresRepository implements Repository {
     return rows.map(recoveryActionFromRow);
   }
 
-  async savePayout(payout: Omit<Payout, "id">): Promise<Payout> {
+  async savePayout(payout: Omit<Payout, "id" | "seq">): Promise<Payout> {
     const rows = await this.db
       .insert(schema.payouts)
       .values({
@@ -1747,6 +1766,78 @@ export class PostgresRepository implements Repository {
       })
       .returning();
     return payoutFromRow(rows[0]);
+  }
+
+  async savePayoutWithLines(
+    payout: Omit<Payout, "id" | "seq">,
+    lines: NewPayoutBatchLine[],
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] }> {
+    // 批次与批次行在同一个事务里（#1307）：任何一行写失败（如 FK 对
+    // 不上的 worker）整批回滚，不留只有批次的半批。
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .insert(schema.payouts)
+        .values({
+          id: crypto.randomUUID(),
+          at: payout.at,
+          operatorId: payout.operatorId,
+          // 明细在批次行里（payout_lines），jsonb lines 写空数组。
+          lines: [],
+        })
+        .returning();
+      const saved = payoutFromRow(rows[0]);
+      const lineRows = await tx
+        .insert(schema.payoutLines)
+        .values(
+          lines.map((line, index) => ({
+            id: crypto.randomUUID(),
+            payoutId: saved.id,
+            lineNo: index + 1,
+            workerId: line.workerId,
+            amount: line.amount,
+            recovered: line.recovered,
+            status: "pending" as const,
+            accountName: line.accountName,
+            accountNumber: line.accountNumber,
+            payableEntryIds: line.payableEntryIds,
+          })),
+        )
+        .returning();
+      return { payout: saved, lines: lineRows.map(payoutLineFromRow) };
+    });
+  }
+
+  async listPayoutLines(): Promise<PayoutBatchLine[]> {
+    // 一次查出全部批次行（常数查库次数），按批次 seq、行号排序。
+    const rows = await this.db
+      .select({ line: schema.payoutLines })
+      .from(schema.payoutLines)
+      .innerJoin(schema.payouts, eq(schema.payoutLines.payoutId, schema.payouts.id))
+      .orderBy(schema.payouts.seq, schema.payoutLines.lineNo);
+    return rows.map((row) => payoutLineFromRow(row.line));
+  }
+
+  async getPayoutBatch(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined> {
+    // 两条固定查询（常数查库次数）：先批次，行按行号排序。
+    const payoutRows = await this.db
+      .select()
+      .from(schema.payouts)
+      .where(eq(schema.payouts.id, id));
+    const payoutRow = payoutRows[0];
+    if (payoutRow === undefined) {
+      return undefined;
+    }
+    const lineRows = await this.db
+      .select()
+      .from(schema.payoutLines)
+      .where(eq(schema.payoutLines.payoutId, id))
+      .orderBy(schema.payoutLines.lineNo);
+    return {
+      payout: payoutFromRow(payoutRow),
+      lines: lineRows.map(payoutLineFromRow),
+    };
   }
 
   async listPayouts(): Promise<Payout[]> {
