@@ -8520,7 +8520,7 @@ describe("reject：Requester 打回完工（#102）", () => {
 
     clock.advance(minute);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed.", lang: "en" },
     });
 
@@ -8573,7 +8573,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     // checkedIn 跳步打回：409，一条不发
     const ctx = await grabbedAssignment();
     await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await expect(
       ctx.marketplace.reject("r1", ctx.assignment.id, rejectInput()),
