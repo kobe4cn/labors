@@ -4172,6 +4172,21 @@ export function repositoryContract(
       });
     });
 
+    it("savePayoutWithLines 行为空数组时建出没有行的批次（#1307）", async () => {
+      const { payout, lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: "operator-1", lines: [] },
+        [],
+      );
+      expect(lines).toEqual([]);
+      expect(typeof payout.seq).toBe("number");
+      expect(await repo.getPayoutBatch(payout.id)).toEqual({
+        payout,
+        lines: [],
+      });
+      expect(await repo.listPayouts()).toEqual([payout]);
+      expect(await repo.listPayoutLines()).toEqual([]);
+    });
+
     it("getSystemState 未保存时为 undefined；saveSystemState 后读回最后保存的值", async () => {
       expect(await repo.getSystemState()).toBeUndefined();
 

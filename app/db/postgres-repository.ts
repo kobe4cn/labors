@@ -1786,6 +1786,9 @@ export class PostgresRepository implements Repository {
         })
         .returning();
       const saved = payoutFromRow(rows[0]);
+      // 空批（这一轮没有可付的 Worker）与 InMemory 一致：建出没有行的
+      // 批次。drizzle 的 values([]) 会直接抛错，所以跳过行的 insert。
+      if (lines.length === 0) return { payout: saved, lines: [] };
       const lineRows = await tx
         .insert(schema.payoutLines)
         .values(
