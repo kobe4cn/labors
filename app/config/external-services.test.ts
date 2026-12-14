@@ -24,6 +24,13 @@ const LIVE_SECRET_MESSAGE =
 const LIVE_PUBLISHABLE_MESSAGE =
   "非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
   "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。";
+// #1451：地址变量的文案（与 app/config/api-base-url.ts 的校验函数逐字对应，
+// 判定在那里；这里写死，不从实现 import）。
+const STRIPE_API_BASE_MESSAGE =
+  "STRIPE_API_BASE 必须是 https:// 地址或本机 http 地址" +
+  "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
+/** 地址变量的标记值：出现在判定结果里就算泄漏。 */
+const API_BASE_MARKER = "api-base-marker-1451.example";
 // #1380：银行账号加密密钥的三条文案（与 crypto 模块逐字对应，判定在那里）。
 const KEYS_SPEC =
   "应为逗号分隔的 <版本>:<32 字节 base64>，第一项是当前加密用的密钥，其余项只用于解密";
@@ -265,6 +272,108 @@ describe("生产环境校验银行账号加密密钥 BANK_ACCOUNT_ENCRYPTION_KEY
   );
 });
 
+// #1451：地址变量 STRIPE_API_BASE。开发和生产都查（规则表里两种环境各一条，
+// 共用同一份判定和文案）：配了但不合规，两种环境都拒绝启动。两种环境的
+// 判定结果一起做等值比较——删掉任何一条规则，[非生产, 生产] 里对应的位置
+// 就变绿、比较变红。
+describe("STRIPE_API_BASE：开发和生产都要求合法的地址（#1451）", () => {
+  const REJECTED = { ok: false, errors: [STRIPE_API_BASE_MESSAGE] };
+  const BOTH_REJECTED = [REJECTED, REJECTED];
+  const BOTH_OK = [OK, OK];
+
+  /** 同一个值在 [非生产, 生产] 各判一次。 */
+  function evaluateInBoth(value: string | undefined) {
+    return [
+      evaluate(false, { STRIPE_API_BASE: value }),
+      evaluate(true, productionEnv({ STRIPE_API_BASE: value })),
+    ];
+  }
+
+  it.each([
+    ["非本机的 http 地址", `http://${API_BASE_MARKER}`],
+    ["本机地址但主机多了一段（不是回环地址）", `http://127.0.0.1.${API_BASE_MARKER}`],
+    ["带路径", `https://${API_BASE_MARKER}/v1`],
+    ["带查询", `https://${API_BASE_MARKER}?x=1`],
+    ["带片段", `https://${API_BASE_MARKER}#frag`],
+    ["带 userinfo", `https://user@${API_BASE_MARKER}`],
+    ["空的 userinfo", `https://@${API_BASE_MARKER}`],
+    ["其他协议", "ftp://api.stripe.com"],
+    ["协议相对", `//${API_BASE_MARKER}`],
+    ["只有一个斜杠", `https:/${API_BASE_MARKER}`],
+    ["大写协议", `HTTPS://${API_BASE_MARKER}`],
+    // 下面三类是 URL 解析器自己会「修好」的形态：不先整串拒绝，
+    // 解析出来就是一个合法地址。
+    ["夹着控制字符（TAB）", "https://api\t.stripe.com"],
+    ["夹着控制字符（NUL）", "https://api.stripe.com\u0000"],
+    ["非 ASCII 近形字符（全角斜杠）", "https://api.stripe.com／"],
+    ["非 ASCII 近形字符（除号斜杠）", "https://api.stripe.com∕"],
+    ["反斜杠", "https:\\\\api.stripe.com"],
+    ["超长串", "a".repeat(10_000)],
+  ])("不合规的值（%s）：非生产、生产都拒绝，报错只点名变量、不回显值", (_label, value) => {
+    const verdicts = evaluateInBoth(value);
+
+    expect(verdicts).toEqual(BOTH_REJECTED);
+    expect(JSON.stringify(verdicts)).not.toContain(API_BASE_MARKER);
+  });
+
+  // 没配、空串放行；只有空白也放行，是因为 configured() 先把它当成没配
+  // （运行时读 STRIPE_API_BASE 同样先去首尾空白）。parseApiBaseUrl 自身对
+  // 只有空白的串是抛错的，那条路径在 app/config/api-base-url.test.ts 里
+  // 单独断言。
+  it.each([
+    ["没配", undefined],
+    ["空串", ""],
+    ["只有空格", "   "],
+    ["只有 TAB / 换行", "\t\n"],
+    ["只有全角空格", "　"],
+  ])("%s：按没配算，非生产、生产都放行", (_label, value) => {
+    expect(evaluateInBoth(value)).toEqual(BOTH_OK);
+  });
+
+  it.each([
+    ["https", "https://api.stripe.com"],
+    ["https 带端口", "https://api.stripe.com:8443"],
+    ["本机 127.0.0.1", "http://127.0.0.1:4010"],
+    ["本机 localhost", "http://localhost:4010"],
+    ["首尾带空格 / 换行（先去掉再用）", " https://api.stripe.com \n"],
+    ["首尾带 TAB（先去掉再用）", "\thttps://api.stripe.com\t"],
+  ])("合法值（%s）：非生产、生产都放行", (_label, value) => {
+    expect(evaluateInBoth(value)).toEqual(BOTH_OK);
+  });
+
+  // 共用恶意输入用例集：除空串和只有空白（按没配算）外一律拒绝，报错数
+  // 组与固定文案完全相等——值一旦被回显就变红。
+  it.each(allMaliciousStrings.map((c) => [c.label, c.value] as const))(
+    "非生产、生产 + STRIPE_API_BASE=%s",
+    (_label, value) => {
+      const expected = value.trim() === "" ? BOTH_OK : BOTH_REJECTED;
+
+      expect(evaluateInBoth(value)).toEqual(expected);
+    },
+  );
+
+  it("同一条报错在 assertExternalServices 抛出的错误里逐字不变、不带值", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: productionEnv({ STRIPE_API_BASE: `http://${API_BASE_MARKER}` }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      `外部服务配置校验不通过，拒绝启动：\n- ${STRIPE_API_BASE_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain(API_BASE_MARKER);
+  });
+});
+
 describe("报错不回显变量值（共用恶意输入用例集，#119）", () => {
   // 报错数组必须与规则表里的固定文案完全相等：值被回显（控制字符、
   // 反斜杠、外站地址、近形字符……）都会让等值比较变红。
@@ -368,39 +477,121 @@ describe("assertExternalServices", () => {
     );
     expect(caught.message).not.toContain(SWITCH_VALUE);
   });
+
+  // #1451：地址规则在规则表的最后。和其他规则同时违规时整条报错逐字比较，
+  // 两条都在、顺序固定——删掉任何一条规则、或换了个位置都变红。
+  it("生产同时设了支付替身开关、不合规的地址、又没配银行密钥：三条报错都列出，地址的在规则表后面、银行密钥前面", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: true,
+        env: productionEnv({
+          PAYMENT_GATEWAY: SWITCH_VALUE,
+          STRIPE_API_BASE: `http://${API_BASE_MARKER}`,
+          BANK_ACCOUNT_ENCRYPTION_KEYS: "",
+        }),
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${PAYMENT_FAKE_SWITCH_MESSAGE}\n` +
+        `- ${STRIPE_API_BASE_MESSAGE}\n` +
+        `- ${KEYS_MISSING_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain(SWITCH_VALUE);
+    expect(caught.message).not.toContain(API_BASE_MARKER);
+  });
+
+  it("非生产同时配了 Stripe 正式 key 和不合规的地址：三条报错都列出，地址的排在两个 key 后面", () => {
+    let caught: unknown;
+    try {
+      assertExternalServices({
+        production: false,
+        env: {
+          STRIPE_SECRET_KEY: LIVE_SECRET_VALUE,
+          STRIPE_PUBLISHABLE_KEY: LIVE_PUBLISHABLE_VALUE,
+          STRIPE_API_BASE: `http://${API_BASE_MARKER}`,
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (!(caught instanceof Error)) {
+      throw new Error("期望 assertExternalServices 抛出 Error");
+    }
+
+    expect(caught.message).toBe(
+      "外部服务配置校验不通过，拒绝启动：\n" +
+        `- ${LIVE_SECRET_MESSAGE}\n` +
+        `- ${LIVE_PUBLISHABLE_MESSAGE}\n` +
+        `- ${STRIPE_API_BASE_MESSAGE}`,
+    );
+    expect(caught.message).not.toContain("secret-marker-value");
+    expect(caught.message).not.toContain("publishable-marker-value");
+    expect(caught.message).not.toContain(API_BASE_MARKER);
+  });
 });
 
 // 本文件被 vite.config.ts 引用，而 Vite 8 对配置文件里不带扩展名的相对导入
 // 会打兼容性警告（#1352 为此开了 allowImportingTsExtensions）。所以密钥规则
-// 单独放在只 import node 内置模块的文件里，本文件引用它时带 .ts 扩展名。
-// 改回从 bank-account-crypto.server 引用（或密钥规则文件开始 import env、
-// ids 等）时单测照样全绿，警告只出现在 typecheck / dev 的输出里——在这里守住。
-describe("vite.config.ts 的引用链：相对导入带扩展名（#1352、#1380）", () => {
-  /** 文件里全部 import / re-export 的来源路径（行首的 import / export … from "…"）。 */
-  function importSources(path: URL): string[] {
-    const source = readFileSync(path, "utf8");
+// （#1380）和地址校验（#1451）各自单独放在只依赖 node 内置模块（后者连
+// import 都没有）的文件里，本文件引用它们时带 .ts 扩展名。改回从
+// bank-account-crypto.server 引用（或这两个文件开始 import env、ids 等）时
+// 单测照样全绿，警告只出现在 typecheck / dev 的输出里——在这里守住。
+describe("vite.config.ts 的引用链：相对导入带扩展名（#1352、#1380、#1451）", () => {
+  /** 源码里全部 import / re-export 的来源路径（行首的 import / export … from "…"，以及不带 from 的副作用 import）。 */
+  function importSources(source: string): string[] {
     return [
-      ...source.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
-    ].map((match) => match[1] ?? "");
+      ...source.matchAll(
+        /^(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']|^import\s+["']([^"']+)["']/gm,
+      ),
+    ].map((match) => match[1] ?? match[2] ?? "");
   }
 
-  it("external-services.ts 引用密钥规则文件时带 .ts 扩展名，其余相对导入也都带", () => {
-    const sources = importSources(new URL("./external-services.ts", import.meta.url));
-    // 先断言找得到这一条 import，否则正则失效时空过。
+  function read(path: string): string {
+    return readFileSync(new URL(path, import.meta.url), "utf8");
+  }
+
+  it("importSources 找得出三种导入的来源（下面两条用例靠它；正则失效时这里先变红）", () => {
+    expect(
+      importSources(
+        [
+          'import a from "node:a";',
+          'import {\n  b,\n} from "./b.ts";',
+          'export { c } from "./c";',
+          'import "./d";',
+          'const from = "not-an-import";',
+          "",
+        ].join("\n"),
+      ),
+    ).toEqual(["node:a", "./b.ts", "./c", "./d"]);
+  });
+
+  it("external-services.ts 引用密钥规则文件、地址校验文件时带 .ts 扩展名，其余相对导入也都带", () => {
+    const sources = importSources(read("./external-services.ts"));
+    // 先断言找得到这两条 import，否则正则失效时空过。
     expect(sources).toContain("../worker/bank-account-encryption-keys.ts");
+    expect(sources).toContain("./api-base-url.ts");
     for (const path of sources.filter((source) => source.startsWith("."))) {
       expect(path, "引用链上的相对导入要带 .ts 扩展名").toMatch(/\.ts$/);
     }
   });
 
-  it("密钥规则文件只 import node 内置模块，不引用仓库里的其他模块", () => {
-    const sources = importSources(
-      new URL("../worker/bank-account-encryption-keys.ts", import.meta.url),
-    );
-    // 先断言找得到 import，否则正则失效时空过。
-    expect(sources.length).toBeGreaterThan(0);
-    for (const path of sources) {
-      expect(path).toMatch(/^node:/);
+  it.each([
+    ["密钥规则文件", "../worker/bank-account-encryption-keys.ts"],
+    ["地址校验文件", "./api-base-url.ts"],
+  ])("%s只 import node 内置模块，不引用仓库里的其他模块", (_label, path) => {
+    const sources = importSources(read(path));
+    for (const source of sources) {
+      expect(source).toMatch(/^node:/);
     }
   });
 });
