@@ -149,9 +149,13 @@ import {
   GrabRejectedError,
   isPaymentLimitExceededError,
   RequesterMarkWorkerNotFoundError,
+  type GrabRejectedCode,
   type Marketplace,
   type PublishJobInput,
 } from "../core/marketplace";
+// #746：多个不能 Grab 的原因只显示一个——展示优先级的取舍在纯函数里，
+// 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
+import { primaryGrabBlocker } from "../core/grab-eligibility";
 import type { Organizations } from "../core/organization";
 import {
   LastOrganizationAdminError,
@@ -281,6 +285,21 @@ export interface Commands {
    * 不传则不比价；400 校验在 #855。
    */
   grab(jobId: string, opts?: { expectedPrice?: Cents }): Promise<Assignment>;
+  /**
+   * Worker 打开 Job 详情时事先评估不能 Grab 的唯一原因（#746）：可见性
+   * 门禁与 grab 同口径（不可见的 Job → 404，与不存在一致，ADR 0009）；
+   * Job 已不是 open 返回 undefined——没有「事先可知的原因」可显示。
+   * 多个原因按展示优先级取一个（primaryGrabBlocker，#746），
+   * credentialMissing 带 missing（缺的类型 id，顺序与 Job 的
+   * requiredCredentials 一致）。openPhase（Priority Window 内 Tier 不够，
+   * #1049）由命令层并入同一张优先级表：其余原因优先级都更高，waiting
+   * 的 Worker 缺 Credential 时显示的是 Credential 而不是「X 分钟后开放」。
+   * 只读评估，不产生任何写入、不发通知；每次请求现算，不缓存（多实例
+   * 约束）。
+   */
+  grabBlockerFor(
+    jobId: string,
+  ): Promise<{ code: GrabRejectedCode; missing?: string[] } | undefined>;
   /** Worker 到场 Check-in（附 Before Photo）。 */
   checkIn(assignmentId: string, input: CheckInInput): Promise<Assignment>;
   /** Worker 提交 Completion Evidence。 */
@@ -882,6 +901,42 @@ export function commandsFor(
   }
 
   /**
+   * grab 与 grabBlockerFor（#746）共用的可见性门禁（#387 / #874 / #742，
+   * 原是 grab 内联的一段，抽出来保证两条命令口径一致）：不可见的 Job
+   * 抛 404，与不存在同口径（ADR 0009），必须在对 Job 做任何事之前拒绝，
+   * Job 状态才不变。isJobVisibleToWorker 在函数里动态 import：静态
+   * import 会把约 234KB 的 nz-suburbs 中心点表带进客户端 bundle（先例见
+   * requester.jobs.new.tsx 的 loader）。Block 门禁（#874）与开放阶段
+   *（#742）同口径：被该 Job 的 Requester 标为 Block、或处在 Favorite
+   * 专属期内的非 Favorite，都按不存在处理（不泄露被 Block / 还没轮到）。
+   * 返回 Job 快照与 openPhaseAccessFor 的结果；waiting（Priority Window
+   * 内 Tier 不够）的 Worker 看得到这张单，由调用方决定抛 openPhase 还是
+   * 并入优先级表。
+   */
+  async function visibleJobForGrab(
+    jobId: string,
+  ): Promise<{ job: Job; access: OpenPhaseAccess }> {
+    const [job, profile, { isJobVisibleToWorker }] = await Promise.all([
+      marketplace.getJob(jobId),
+      marketplace.getWorkerProfile(user.id),
+      import("../core/worker-visibility"),
+    ]);
+    if (
+      job === undefined ||
+      hiddenFromWorker(job) ||
+      !isJobVisibleToWorker(profile, job)
+    ) {
+      throw data(null, { status: 404 });
+    }
+    const mark = await marketplace.requesterMarkFor(job.requesterId, user.id);
+    const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
+    if (mark === "block" || access.kind === "hidden") {
+      throw data(null, { status: 404 });
+    }
+    return { job, access };
+  }
+
+  /**
    * listOpenJobs / listOpenJobsWithRequesterRating 共用的 Worker 分支
    * （#490 起两份可见性过滤合成一份）：按 Service Area / Category / 装备
    * 过滤（#387，ADR 0009），再滤掉缺 Job 所需有效 Credential 的 Job
@@ -1126,40 +1181,51 @@ export function commandsFor(
     },
     async grab(jobId, opts) {
       denyIfNot("worker");
-      // 可见性门禁（#387，ADR 0009）：不可见的 Job 当不存在（404），必须
-      // 在 marketplace.grab 之前拒绝，Job 状态才不变。isJobVisibleToWorker
-      // 在函数里动态 import：静态 import 会把约 234KB 的 nz-suburbs 中心点
-      // 表带进客户端 bundle（先例见 requester.jobs.new.tsx 的 loader）。
-      const [job, profile, { isJobVisibleToWorker }] = await Promise.all([
-        marketplace.getJob(jobId),
-        marketplace.getWorkerProfile(user.id),
-        import("../core/worker-visibility"),
-      ]);
-      if (
-        job === undefined ||
-        hiddenFromWorker(job) ||
-        !isJobVisibleToWorker(profile, job)
-      ) {
-        throw data(null, { status: 404 });
-      }
-      // Block 门禁（#874）与开放阶段（#742）同口径：被该 Job 的 Requester
-      // 标为 Block、或处在 Favorite 专属期内的非 Favorite，都按不存在
-      // 处理（ADR 0009，不泄露被 Block / 还没轮到）。同样放在
-      // marketplace.grab 之前拒绝，Job 状态才不变。Priority Window 内
-      // Tier 不够（waiting）的 Worker 看得到这张单（列表 / 详情不藏），
-      // 但 Grab 被拒 openPhase（#1049）：先到先得的席位留给高等级
-      // Worker，Job 同样不被写。
-      const mark = await marketplace.requesterMarkFor(job.requesterId, user.id);
-      const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
-      if (mark === "block" || access.kind === "hidden") {
-        throw data(null, { status: 404 });
-      }
+      const { job, access } = await visibleJobForGrab(jobId);
+      // #746（票上 decided 评论的方案 A）：404 门禁之后先跑和详情页
+      // grabBlockerFor 同一套事先评估，多个原因按展示优先级取唯一一个
+      // 抛 409（AC3：页面显示的原因 = POST 返回的码）；没有原因再调
+      // marketplace.grab——它仍是权威判定，竞争下仍可能拒 priceChanged /
+      // overlap / concurrencyLimit。claimJob 原子段内部的判定顺序不动
+      //（有契约用例锁定，与展示优先级不同是有意的）。
+      const blockers = await marketplace.grabBlockersFor(user.id, jobId);
       if (access.kind === "waiting") {
-        throw new GrabRejectedError("openPhase");
+        // #1049：Priority Window 内 Tier 不够（waiting）的 Worker 看得到
+        // 这张单，Grab 被拒 openPhase；原因码并入同一张优先级表取唯一
+        // 一个——其余原因优先级都更高，同时成立时显示那个。
+        blockers.codes.push("openPhase");
+      }
+      const primary = primaryGrabBlocker(blockers.codes);
+      if (primary !== undefined) {
+        throw new GrabRejectedError(primary, blockers.missing);
       }
       return marketplace.grab(user.id, jobId, {
         expectedPrice: opts?.expectedPrice,
       });
+    },
+
+    async grabBlockerFor(jobId) {
+      denyIfNot("worker");
+      const { job, access } = await visibleJobForGrab(jobId);
+      // Job 已不是 open：没有「不能 Grab 的原因」可言（详情页对非 open
+      // 的 Job 不显示 Grab 按钮），undefined 即无原因。评估也省了。
+      if (job.status !== "open") {
+        return undefined;
+      }
+      const blockers = await marketplace.grabBlockersFor(user.id, jobId);
+      const codes = [...blockers.codes];
+      if (access.kind === "waiting") {
+        codes.push("openPhase");
+      }
+      const primary = primaryGrabBlocker(codes);
+      // credentialMissing 是最高优先级：primary 是它时 missing 必有值，
+      // 其余码不带 missing。
+      return primary === undefined
+        ? undefined
+        : {
+            code: primary,
+            ...(blockers.missing === undefined ? {} : { missing: blockers.missing }),
+          };
     },
     async checkIn(assignmentId, input) {
       denyIfNot("worker");

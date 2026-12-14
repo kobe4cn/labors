@@ -337,6 +337,11 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.grab("job-1"),
   },
   {
+    command: "grabBlockerFor",
+    roles: ["requester", "operator"],
+    call: (c) => c.grabBlockerFor("job-1"),
+  },
+  {
     command: "checkIn",
     roles: ["requester", "operator"],
     call: (c) => c.checkIn("assignment-1", { beforePhotos: ["x"] }),
@@ -3716,6 +3721,138 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
       requester.markWorker("worker-1", kind),
     );
     await expect(repo.listRequesterMarks("requester-1")).resolves.toEqual([]);
+  });
+});
+
+// #746：Worker 打开 Job 详情时事先评估不能 Grab 的唯一原因，与 grab
+// 的直接 POST 同一套判定（AC3：页面显示的原因 = POST 返回的 409 码）。
+// 展示优先级的取舍在 grab-eligibility.ts（独立测试）；这里锁命令层的
+// 接法——openPhase 由命令层并入同一张优先级表。
+describe("grabBlockerFor 与 grab 的事先评估（#746）", () => {
+  /** 造一张正处 Priority Window 且要求 electrician 的 open Job：等待
+   * （openPhase）与缺 Credential（credentialMissing）两个原因同时成立。 */
+  async function seedWaitingJobMissingCredential() {
+    const { repo, marketplace, clock } = setup();
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const job = await openJob(marketplace, true);
+    // 阶段记录直接写（写法照 #1049 的 openPhase 用例）：专属期已过
+    //（边界算进入下一阶段），处在 Priority Window 内；worker-2 是
+    // newcomer（默认规则够不着 senior / certified）→ waiting。
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: clock.now(),
+      priorityUntil: new Date(clock.now().getTime() + 10 * 60_000),
+    });
+    // Job 要求 Credential：worker-2 没有任何有效 Credential，缺项成立。
+    await repo.updateJob({ ...job, requiredCredentials: ["electrician"] });
+    return { repo, marketplace, job, worker: commandsAs(marketplace, "worker", "worker-2") };
+  }
+
+  it("Priority Window 等待中且缺 Credential：grabBlockerFor 返回 credentialMissing（优先级高于 openPhase），missing 带缺的类型", async () => {
+    const { repo, job, worker } = await seedWaitingJobMissingCredential();
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "credentialMissing",
+      missing: ["electrician"],
+    });
+    // 只读评估：Job 仍 open、没有 Assignment。
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("同场景直接 grab（AC3）：也拒 credentialMissing 而不是 openPhase——多个原因只返回优先级最高的一个，Job 仍 open、没有 Assignment", async () => {
+    const { repo, job, worker } = await seedWaitingJobMissingCredential();
+
+    const rejection = await worker.grab(job.id).then(
+      () => {
+        throw new Error("expected the grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("credentialMissing");
+      expect(rejection.missing).toEqual(["electrician"]);
+    }
+    // 拒绝不留副作用：Job 不被写、没有 Assignment。
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("waiting 只有 openPhase 一个原因：grabBlockerFor 返回 openPhase，grab 同样拒 openPhase（#1049 行为不变）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const worker = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toEqual({
+      code: "openPhase",
+    });
+    const rejection = await worker.grab(job.id).then(
+      () => {
+        throw new Error("expected the priority-window grab to be rejected");
+      },
+      (error: unknown) => error,
+    );
+    expect(isGrabRejectedError(rejection)).toBe(true);
+    if (isGrabRejectedError(rejection)) {
+      expect(rejection.code).toBe("openPhase");
+    }
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("可抢、没有原因：grabBlockerFor 返回 undefined，grab 照常成功", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    const job = await openJob(marketplace, true);
+
+    await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+
+    const assignment = await worker.grab(job.id);
+    expect(assignment.status).toBe("grabbed");
+    expect(assignment.jobId).toBe(job.id);
+  });
+
+  it("Job 已不是 open：grabBlockerFor 返回 undefined（被抢走的单没有「不能 Grab 的原因」可显示）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const worker2 = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+    await marketplace.grab("worker-1", job.id);
+
+    await expect(worker2.grabBlockerFor(job.id)).resolves.toBeUndefined();
+  });
+
+  it("不可见的 Job（Favorite 专属期内的非 Favorite）：grabBlockerFor 404，与 grab 同口径（不泄露存在性）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-2", "+64210000003");
+    await saveWorkerProfileFixture(repo, "worker-2");
+    const worker = commandsAs(marketplace, "worker", "worker-2");
+    const job = await openJob(marketplace, true);
+    // 阶段记录直接写：worker-2 不是 Favorite 候选，publishJob 会跳过
+    // 专属期（没有记录按直接公开处理）；要测 hidden 必须自己种一条。
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: new Date(NOW.getTime() + 30 * 60_000),
+      priorityUntil: new Date(NOW.getTime() + 60 * 60_000),
+    });
+
+    await expectStatus("专属期内的非 Favorite grabBlockerFor", 404, () =>
+      worker.grabBlockerFor(job.id),
+    );
+    await expectStatus("专属期内的非 Favorite grab", 404, () =>
+      worker.grab(job.id),
+    );
   });
 });
 
