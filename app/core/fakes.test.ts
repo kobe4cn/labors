@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { AdditionalBonusDuplicateError } from "./additional-bonus";
 import type { NewLedgerEntry } from "./ledger";
 import { FakeNotifier } from "./fakes/messaging";
 import { FakePaymentGateway } from "./fakes/payments";
@@ -456,6 +457,40 @@ describe("InMemoryRepository settleJobPayment 写账失败回滚（#517）", () 
     });
     expect(await repo.listLedgerEntries()).toHaveLength(1);
     expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+  });
+
+  // 幂等键查重（#1222）：契约测不了 Bonus 记录条数（port 上没有读取
+  // 接口），这里用 fake 专用的 listAdditionalBonuses 断言；PG 侧在
+  // app/db/postgres-repository.test.ts 用 bonusRowCount 做同样断言。
+  it("recordAdditionalBonus 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError；不带键互不冲突", async () => {
+    const repo = new InMemoryRepository();
+    const base = {
+      workerId: "worker-1",
+      amount: 4_500,
+      reason: "Tier: senior, weekly reward",
+      operatorId: "operator-1",
+      at: new Date("2026-01-05T08:00:00.000Z"),
+      idempotencyKey: "bonus-2026-W51-worker",
+    };
+
+    await repo.recordAdditionalBonus(base);
+    await expect(
+      repo.recordAdditionalBonus(base),
+    ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
+    expect(await repo.listAdditionalBonuses()).toHaveLength(1);
+    expect(await repo.listLedgerEntries()).toHaveLength(1);
+
+    // 不带键（undefined / null）互不冲突，各记一笔；不带键的记录不出现
+    // idempotencyKey 属性（与 PG 行映射一致，契约的 toEqual 依赖它）
+    await repo.recordAdditionalBonus({ ...base, idempotencyKey: undefined });
+    await repo.recordAdditionalBonus({ ...base, idempotencyKey: null });
+    const bonuses = await repo.listAdditionalBonuses();
+    expect(bonuses).toHaveLength(3);
+    // 只有带键的第一条有属性
+    expect(bonuses.slice(1).map((b) => "idempotencyKey" in b)).toEqual([
+      false,
+      false,
+    ]);
   });
 
   // recordRecoveryAction 的记账失败回滚（#1024）：注入钩子不在 port 上，
