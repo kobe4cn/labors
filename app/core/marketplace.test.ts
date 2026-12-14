@@ -21,6 +21,10 @@ import { MAX_CARGO_SIZE_LENGTH } from "./delivery-job";
 import { balances } from "./ledger";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_TITLE_LENGTH,
+} from "./text-fields";
+import {
   FakeClock,
   FakeNotifier,
   FakePaymentGateway,
@@ -36,6 +40,7 @@ import {
   CATEGORY_ID,
   createMarketplace,
   isGrabRejectedError,
+  isPublishJobRejectedError,
   NothingToPayError,
   PaymentLimitExceededError,
   PublishJobRejectedError,
@@ -72,10 +77,13 @@ import {
   allMaliciousStrings,
   controlChars,
   emptyAndLong,
+  invisibleAndBidi,
+  invisibleFormatting,
   nonAsciiLookalikes,
   nonStrings,
   protocolAndAt,
   slashBackslash,
+  type MaliciousCase,
 } from "../test/malicious-inputs";
 import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 
@@ -1648,6 +1656,255 @@ describe("publishJob 的 categoryId × 恶意输入用例集（#265）", () => {
     expect(await repo.listJobs()).toEqual([]);
     expect(getCategory).not.toHaveBeenCalled();
   });
+});
+
+describe("publishJob 的 title / description.text × 恶意输入用例集（#1131）", () => {
+  // 字符判定只有一份：表单层 app/form-text.ts 的 parseStrictText /
+  // parseFreeText 下沉到 app/core/text-fields.ts，publishJob 在查
+  // Category、落库、创建 PaymentIntent 之前用同一份规则兜底——绕过路由
+  // 直接调命令（将来的 API、调度进程、Operator 代发）时，控制字符、双向
+  // 控制符、零宽字符进不了库。
+  type TextField = "title" | "description";
+
+  /** 两个文本字段各自的规则与长度上限：标题单行（strict），描述自由文本（free）。 */
+  const TEXT_FIELDS: readonly {
+    field: TextField;
+    rule: "strict" | "free";
+    maxLength: number;
+  }[] = [
+    { field: "title", rule: "strict", maxLength: MAX_TITLE_LENGTH },
+    { field: "description", rule: "free", maxLength: MAX_DESCRIPTION_LENGTH },
+  ];
+
+  /** publishJob 对文本字段的拒绝码：与表单层 TextErrorCode 同名同义。 */
+  const TEXT_REJECT_CODES: readonly string[] = [
+    "required",
+    "invalidCharacters",
+    "tooLong",
+  ];
+
+  /**
+   * 把未校验的值写进 title 或 description.text：经超类型视图原样写入
+   *（与 withUntrustedCategoryId 同款，类型上不再受限），测 Core 的运行时
+   * 校验本身，不做 String() 强转。
+   */
+  function withUntrustedText(
+    input: PublishJobInput,
+    field: TextField,
+    value: unknown,
+  ): PublishJobInput {
+    if (field === "title") {
+      (input as { title?: unknown }).title = value;
+    } else {
+      (input as { description: { text?: unknown } }).description.text = value;
+    }
+    return input;
+  }
+
+  function textOf(
+    job: Pick<Job, "title" | "description">,
+    field: TextField,
+  ): string {
+    return field === "title" ? job.title : job.description.text;
+  }
+
+  /**
+   * free 规则照常放行的控制字符用例（#320：描述保留 TAB / LF / CR 作
+   * 缩进与换行）：除了这三种之外没有别的控制字符，且去掉它们后正文
+   * 非空。单独的 \t / \n / \r trim 后是空串，不算在内（照常报 required）。
+   */
+  function keptByFreeText(value: string): boolean {
+    const rest = value.replace(/[\t\n\r]/g, "");
+    return (
+      rest.trim() !== "" &&
+      !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(rest)
+    );
+  }
+
+  /**
+   * 断言 publishJob 因文本字段拒绝，且没有任何副作用；传 expected 时再
+   * 核对错误码与文案。instantPayment: false：测的就是扣款前拒绝，发布
+   * 走 PaymentIntent，不要 withInstantPayment 包装（同 address.postcode
+   * 的用例集）。
+   */
+  async function expectRejectedWithoutSideEffects(
+    field: TextField,
+    value: unknown,
+    expected?: { code: string; message: string },
+  ): Promise<void> {
+    const { repo, payments, marketplace } = await setup({
+      instantPayment: false,
+    });
+    // 字符判定在查 Category 之前：被拒的输入连库都不读。
+    const getCategory = vi.spyOn(repo, "getCategory");
+    const rejected = marketplace.publishJob(
+      withUntrustedText({ ...publishInput("r1") }, field, value),
+    );
+
+    const error = await rejected.then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    if (!isPublishJobRejectedError(error)) {
+      throw new Error(`expected PublishJobRejectedError, got ${String(error)}`);
+    }
+    expect(error.field).toBe(field);
+    if (expected === undefined) {
+      expect(TEXT_REJECT_CODES).toContain(error.code);
+    } else {
+      expect(error.code).toBe(expected.code);
+      expect(error.message).toBe(expected.message);
+    }
+
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+    expect(getCategory).not.toHaveBeenCalled();
+  }
+
+  /** 断言照常发布（创建 PaymentIntent、落库），该字段落库值是 storedText，另一个文本字段不受影响。 */
+  async function expectPublishedAs(
+    field: TextField,
+    value: string,
+    storedText: string,
+  ): Promise<void> {
+    const { repo, payments, marketplace } = await setup();
+    // lang 用非默认的 zh-CN，落库时被改写成别的语言能被看出来
+    const base = publishInput("r1");
+    const job = await marketplace.publishJob(
+      withUntrustedText(
+        { ...base, description: { ...base.description, lang: "zh-CN" } },
+        field,
+        value,
+      ),
+    );
+
+    expect(job.status).toBe("open");
+    expect(payments.paymentIntents).toHaveLength(1);
+    expect(await repo.listJobs()).toHaveLength(1);
+    const saved = await repo.getJob(job.id);
+    assert(saved !== undefined);
+    expect(textOf(saved, field)).toBe(storedText);
+    const other: TextField = field === "title" ? "description" : "title";
+    expect(textOf(saved, other)).toBe(textOf(publishInput("r1"), other));
+    // description 的 lang 原样保留（只换 text）。
+    expect(saved.description.lang).toBe("zh-CN");
+  }
+
+  for (const { field, rule, maxLength } of TEXT_FIELDS) {
+    const isTitle = rule === "strict";
+    describe(`${field}（${isTitle ? "单行文本，strict 规则" : "自由文本，free 规则"}）`, () => {
+      // 控制字符：标题走 strict，全部拒绝。描述走 free，TAB / LF / CR 是
+      // 缩进与换行、允许保留（#320）——只含这三种且正文非空的条目
+      //（"/<LF>/evil.com"、"021<TAB>0000001" 一类）描述会照常发布，不在
+      // 拒绝的 it.each 里，下面单独断言放行。
+      const rejectedControlChars = controlChars.filter(
+        (testCase) => isTitle || !keptByFreeText(testCase.value),
+      );
+      const keptControlChars = controlChars.filter((testCase) =>
+        keptByFreeText(testCase.value),
+      );
+
+      it.each(rejectedControlChars)("$label：拒绝且无副作用", ({ value }) =>
+        expectRejectedWithoutSideEffects(field, value),
+      );
+
+      if (!isTitle) {
+        it("controlChars 里有夹着 TAB / LF / CR 的条目（下面的放行断言不是空集）", () => {
+          expect(keptControlChars.length).toBeGreaterThan(0);
+        });
+        it.each(keptControlChars)(
+          "$label：描述保留 TAB / LF / CR，照常发布并原样落库",
+          ({ value }) => expectPublishedAs(field, value, value),
+        );
+      }
+
+      it.each(emptyAndLong)("$label：拒绝且无副作用", ({ value }) =>
+        expectRejectedWithoutSideEffects(field, value),
+      );
+
+      // 非字符串（含只有一个合法值的数组、undefined）不能靠强转成字符串
+      // 放行；Symbol 走 typeof 关卡拒绝，不抛 TypeError。
+      it.each(nonStrings)("$label：拒绝且无副作用，不抛 TypeError", ({ value }) =>
+        expectRejectedWithoutSideEffects(field, value),
+      );
+
+      // 不可见 / 双向控制字符与单独代理字符：只剩不可见字符时按 required
+      //（#289），其余 invalidCharacters。例外是开头的 U+FEFF：JS trim 把它
+      // 当空白去掉，判定在 trim 之后（#310 决定 3a），照常发布、落库值是
+      // Acme（下面单独断言）。
+      const bidiKept = invisibleAndBidi.filter((testCase) =>
+        testCase.label.includes("BOM"),
+      );
+      it.each(
+        invisibleAndBidi.filter(
+          (testCase) => !testCase.label.includes("BOM"),
+        ),
+      )("$label：拒绝且无副作用", ({ value }) =>
+        expectRejectedWithoutSideEffects(field, value),
+      );
+
+      it.each(invisibleFormatting)("$label：拒绝且无副作用", ({ value }) =>
+        expectRejectedWithoutSideEffects(field, value),
+      );
+
+      // 斜杠 / 反斜杠、协议与 @：标题 / 描述是纯文本，不做 URL 解析，
+      // 照常发布并原样落库。
+      const plainTextCases: readonly MaliciousCase<string>[] = [
+        ...slashBackslash,
+        ...protocolAndAt,
+      ];
+      it.each(plainTextCases)("$label：作为纯文本放行", ({ value }) =>
+        expectPublishedAs(field, value, value),
+      );
+
+      it("普通非 ASCII 文本（中文、毛利语长音字母）照常发布并原样落库", () =>
+        expectPublishedAs(
+          field,
+          "搬一台冰箱下楼，Kia ora Ōtāhuhu Ngāti Whātua",
+          "搬一台冰箱下楼，Kia ora Ōtāhuhu Ngāti Whātua",
+        ),
+      );
+
+      it("落库用 trim 后的值：首尾空白不进库", () =>
+        expectPublishedAs(field, " \t Move a fridge \n ", "Move a fridge"),
+      );
+
+      it("开头的 U+FEFF 被 trim 去掉（#310 决定 3a）：照常发布，落库值是 Acme", () => {
+        const bom = bidiKept[0];
+        assert(bom !== undefined);
+        return expectPublishedAs(field, bom.value, "Acme");
+      });
+
+      it(`恰好 ${maxLength} 字符：通过`, () =>
+        expectPublishedAs(field, "a".repeat(maxLength), "a".repeat(maxLength)),
+      );
+
+      // 每个输入只报一个错误码（required → invalidCharacters → tooLong），
+      // 文案是固定英文、不带输入原文。
+      it.each([
+        { label: "空串", value: "", code: "required", message: "text field is required" },
+        { label: "只有空白", value: " \t ", code: "required", message: "text field is required" },
+        {
+          label: "NUL 夹在正文里",
+          value: "a\u0000b",
+          code: "invalidCharacters",
+          message: "text field contains invalid characters",
+        },
+        {
+          label: `${maxLength + 1} 字符`,
+          value: "a".repeat(maxLength + 1),
+          code: "tooLong",
+          message: "text field is too long",
+        },
+      ])("$label：抛 $code，文案是固定英文、不带输入原文", (testCase) =>
+        expectRejectedWithoutSideEffects(field, testCase.value, {
+          code: testCase.code,
+          message: testCase.message,
+        }),
+      );
+    });
+  }
 });
 
 describe("publishJob 的 address.postcode × 恶意输入用例集（#525）", () => {

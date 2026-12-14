@@ -32,6 +32,12 @@ import { callOutFeeFor } from "../variation";
 import type { MarketplaceContext } from "./context";
 import { adminsOf, preconditionOf, recipientsFor } from "./shared";
 import { PublishJobRejectedError } from "../publish-job-rejected";
+import {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_TITLE_LENGTH,
+  parseFreeText,
+  parseStrictText,
+} from "../text-fields";
 
 // #1061：错误类型挪到 ../publish-job-rejected（拆掉与 delivery-job 的
 // 循环引用），原路径的导出保持可用——桶文件 marketplace.ts 与发布表单、
@@ -104,8 +110,17 @@ export interface PublishJobInput {
    * 个人发布不带这个键。
    */
   publishedBy?: string;
+  /**
+   * 标题：未校验的外部输入（HTTP 表单直通），由 parseStrictText 在查
+   * Category、落库前校验（#1131），非法即拒绝、不产生副作用；落库用
+   * trim 后的值。
+   */
   title: string;
-  /** 用户内容：保存原文和原文语言。 */
+  /**
+   * 用户内容：保存原文和原文语言。text 是未校验的外部输入，由
+   * parseFreeText 在落库前校验（#1131，保留 TAB / LF / CR），落库用
+   * trim 后的 text、lang 原样。
+   */
   description: LocalizedText;
   /** Job 价格（Worker 到手），不含 Service Fee。 */
   price: Cents;
@@ -664,6 +679,26 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           `job price must not exceed ${MAX_JOB_PRICE_CENTS} cents (NZ$1,000,000)`,
         );
       }
+      // title / description.text 的字符判定（#1131）：与表单层同一份规则
+      //（parseStrictText / parseFreeText）。路由路径下表单层已经挡过一
+      // 道，这里兜住绕过表单直接调命令的调用方（将来的 API、调度进程、
+      // Operator 代发）——NUL 等进 PostgreSQL 会直接报错，控制字符、双向
+      // 控制符、零宽字符则肉眼审查不出来。放在查 Category 之前，非法时
+      // 不产生副作用；落库用判定后的值（trim 过），与表单层一致。
+      const parsedTitle = parseStrictText(input.title, MAX_TITLE_LENGTH);
+      if ("error" in parsedTitle) {
+        throw new PublishJobRejectedError("title", parsedTitle.error);
+      }
+      const parsedDescription = parseFreeText(
+        input.description.text,
+        MAX_DESCRIPTION_LENGTH,
+      );
+      if ("error" in parsedDescription) {
+        throw new PublishJobRejectedError(
+          "description",
+          parsedDescription.error,
+        );
+      }
       // Category（#265 起必填，#316）：保存该 Category 的参数快照，Service Fee
       // 按快照费率算，之后 Category 怎么改都不影响这张 Job。校验在落库前，
       // 非法时不产生副作用。
@@ -753,8 +788,8 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
           ...(input.publishedBy === undefined
             ? {}
             : { publishedBy: input.publishedBy }),
-          title: input.title,
-          description: input.description,
+          title: parsedTitle.text,
+          description: { ...input.description, text: parsedDescription.text },
           price,
           timeWindow: input.timeWindow,
           // saveJobAwaitingPayment 固定落 pendingPayment、不看这里的

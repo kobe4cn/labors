@@ -30,6 +30,10 @@ import {
   type JobAddress,
 } from "../core/job-address";
 import { MAX_JOB_PRICE_CENTS, type Cents } from "../core/money";
+import {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_TITLE_LENGTH,
+} from "../core/text-fields";
 import { parseNzdToCents } from "../i18n/money";
 import { nzLocalToUtc } from "../i18n/nz-time";
 import { parseFreeText, parseStrictText } from "../form-text";
@@ -184,10 +188,12 @@ const DATE_FORMAT = /^\d{4}-\d{2}-\d{2}$/;
 // 同一种校验全仓只有一份（#597 起两边不漂移）。
 
 
-// 长度按 JS 字符串长度（UTF-16 码元）计：emoji 等增补平面字符算 2。
-// 前端加 maxLength 只是体验提示，边界在服务端这里。
-export const MAX_TITLE_LENGTH = 120;
-export const MAX_DESCRIPTION_LENGTH = 2000;
+// 标题 / 描述的长度上限在 core/text-fields.ts（#1131：表单解析与 Core
+// 的 publishJob 用同一对上限），这里再导出，既有的 import 保持可用。
+export {
+  MAX_DESCRIPTION_LENGTH,
+  MAX_TITLE_LENGTH,
+} from "../core/text-fields";
 /** 价格原值（未 trim）的长度上限：金额正则只看形状，超长串（"0"×30+"1"）只能靠长度拦。 */
 export const MAX_PRICE_INPUT_LENGTH = 20;
 

@@ -94,8 +94,10 @@ export function isRecoveryActionError(
 /**
  * 校验处理原因（外部输入）：非空、不超过 MAX_REJECTION_REASON_LENGTH、
  * 无控制字符的单行文本，失败抛 invalid_reason。写法对齐
- * validateRejection（acceptance.ts）——core 不 import app/form-text.ts
- * （依赖方向见 invisible-chars.ts），长度上限与打回理由共用同一常量。
+ * validateRejection（acceptance.ts）——保留自己的判定，不复用
+ * app/core/text-fields.ts 的 parseStrictText（报错形式不同：那边按字段
+ * 返回 required → invalidCharacters → tooLong，这里只抛 invalid_reason；
+ * 合并不在 #1131 的范围），长度上限与打回理由共用同一常量。
  */
 export function parseRecoveryReason(input: unknown): string {
   if (typeof input !== "string") {

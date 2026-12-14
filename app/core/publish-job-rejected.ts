@@ -1,8 +1,13 @@
 // publishJob 的拒绝错误（#1061 从 marketplace/jobs.ts 挪出）：jobs 与
 // delivery-job 原先互相引用（jobs 校验送货字段要用错误类，delivery-job
 // 要抛它），错误类型本身不依赖任何一方，落在这里让两边单向引用它。
+import type { TextErrorCode } from "./text-fields";
 
-/** publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。 */
+/**
+ * publishJob 拒绝发布的错误码（#225 时间窗口、#265 Category、#381 Equipment、#474 送货字段、#499 Credential），HTTP 层映射到字段旁展示。
+ * #1131 的 title / description 沿用表单层的 TextErrorCode（required /
+ * invalidCharacters / tooLong，同名同义），路由按同一组文案展示。
+ */
 export type PublishJobRejectedCode =
   | "startInPast"
   | "startTooFar"
@@ -12,13 +17,15 @@ export type PublishJobRejectedCode =
   | "equipmentInvalid"
   | "credentialInvalid"
   | "deliveryFieldMissing"
-  | "deliveryFieldInvalid";
+  | "deliveryFieldInvalid"
+  | TextErrorCode;
 
 /**
  * 各错误码保持原来的英文 message（#225 不改文案，只加结构化信息；
  * #265 的 categoryUnavailable 与 #381 的 equipmentInvalid 不带用户输入原文）。
  * #474 的两个送货 code 不区分到具体字段（field 单独带），文案同样
- * 不带用户输入原文。
+ * 不带用户输入原文。#1131 的三个文本 code 同理：field 单独带，文案不含
+ * 用户输入原文。
  */
 const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   startInPast: "time window start must not be in the past",
@@ -33,13 +40,21 @@ const PUBLISH_REJECT_MESSAGES: Record<PublishJobRejectedCode, string> = {
   deliveryFieldMissing:
     "delivery jobs must provide pickup address, dropoff address, pickup reference, cargo size and cargo weight",
   deliveryFieldInvalid: "delivery field is invalid",
+  required: "text field is required",
+  invalidCharacters: "text field contains invalid characters",
+  tooLong: "text field is too long",
 };
 
-/** PublishJobRejectedError 的 field 取值（#474 抽成别名，属性与构造参数共用一份）。 */
+/**
+ * PublishJobRejectedError 的 field 取值（#474 抽成别名，属性与构造参数共用一份）。
+ * #1131 加 title / description：与表单字段名一致，路由的 coreFieldToFormField 原样映射。
+ */
 export type PublishJobRejectedField =
   | "start"
   | "end"
   | "categoryId"
+  | "title"
+  | "description"
   | "requiredEquipment"
   | "requiredCredentials"
   | "address"
@@ -49,10 +64,10 @@ export type PublishJobRejectedField =
   | "cargoWeightKg";
 
 /**
- * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category）：抛给
- * 调用方带字段与错误码，HTTP 层据此返回 400 并回填表单。调用方用
- * instanceof 判断，不要匹配错误文案。规则与检查顺序不变（都在
- * 落库之前，不建单、不创建 PaymentIntent）。
+ * publishJob 因输入不合规拒绝发布（#225 时间窗口、#265 Category、#1131
+ * title / description 的字符）：抛给调用方带字段与错误码，HTTP 层据此
+ * 返回 400 并回填表单。调用方用 instanceof 判断，不要匹配错误文案。规则
+ * 与检查顺序不变（都在落库之前，不建单、不创建 PaymentIntent）。
  */
 export class PublishJobRejectedError extends Error {
   readonly field: PublishJobRejectedField;
