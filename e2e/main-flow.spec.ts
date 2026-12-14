@@ -35,6 +35,7 @@ import { login } from "./support/login";
 import {
   abandon,
   approveVariationE2e,
+  cancelE2eJob,
   changeE2eJobPrice,
   checkIn,
   grab,
@@ -2472,6 +2473,59 @@ test.describe.serial("主链路", () => {
     await expect(taken).toBeVisible();
     await expect(taken).toBeDisabled();
     await expect(page).toHaveURL(new RegExp(`/worker/jobs/${raceJob.id}$`));
+  });
+
+  // #1415（票面 Browser check 的沉淀）：Job 取消后 Worker 详情页不再显示
+  // 「已被抢走」，而是禁用的「无法抢单」。写法同上面的「抢单输给别人」：
+  // 先打开详情，再由夹具代 requester-1 取消，worker-2 才点按钮——action
+  // 重读后以 409 + unavailable 返回，shouldRevalidate 重读 loader，按钮
+  // 原位变禁用。之后直接打开（只走 loader）与 zh-CN 都是同一个禁用态。
+  test("worker-2 抢单时单已被取消：点按钮后原位变禁用的 No longer available（不是 Already grabbed），zh-CN 是「已无法抢单」（#1415）", async () => {
+    const page = worker2Page!;
+    const cancelledJob = await publishE2eJob(
+      "requester-1",
+      "E2E cancelled job",
+    );
+    const detailPath = `/worker/jobs/${cancelledJob.id}`;
+    // 底部固定操作栏：主操作栏里只有一个按钮，否定断言前先断言这一点。
+    const bottomBarButtons = page
+      .locator("div.sticky.bottom-0")
+      .getByRole("button");
+    await page.goto(detailPath);
+    const grabButton = page.getByRole("button", { name: "Grab this job" });
+    await expect(grabButton).toBeVisible();
+
+    await cancelE2eJob("requester-1", cancelledJob.id);
+    await grabButton.click();
+
+    const unavailable = page.getByRole("button", {
+      name: "No longer available",
+    });
+    await expect(unavailable).toBeVisible();
+    await expect(unavailable).toBeDisabled();
+    await expect(bottomBarButtons).toHaveCount(1);
+    await expect(
+      page.getByRole("button", { name: "Already grabbed" }),
+    ).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`${detailPath}$`));
+
+    // 直接打开已取消的单（只走 loader）：同一个禁用态。
+    await page.goto(detailPath);
+    await expect(bottomBarButtons).toHaveCount(1);
+    await expect(bottomBarButtons).toHaveAccessibleName("No longer available");
+    await expect(bottomBarButtons).toBeDisabled();
+
+    // zh-CN：文案是「已无法抢单」，没有「已被抢走」。断言完切回英文，不把
+    // 语言偏好漏给后面的步骤（写法同 #572 的语言切换）。
+    await switchLang(page, "zh-CN", detailPath);
+    await expect(bottomBarButtons).toHaveCount(1);
+    await expect(bottomBarButtons).toHaveAccessibleName("已无法抢单");
+    await expect(bottomBarButtons).toBeDisabled();
+    await expect(
+      page.getByRole("button", { name: "已被抢走" }),
+    ).toHaveCount(0);
+    await switchLang(page, "en", detailPath);
+    await expect(bottomBarButtons).toHaveAccessibleName("No longer available");
   });
 
   test("worker-2 抢单时价格已变：出现 priceChanged 提示并显示新价，留在详情页、按钮仍可点（#855）", async () => {
