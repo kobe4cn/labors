@@ -8103,9 +8103,10 @@ describe("reject：Requester 打回完工（#102）", () => {
 
   it("并发（ABA）：照片上传慢的打回基于最新数据落地，不覆盖期间发生的打回与重交", async () => {
     const gate = gatedPhotoStore();
-    const { marketplace, clock, assignment } = await submittedAssignment({
-      photos: gate.store,
-    });
+    const { marketplace, clock, assignment, notifier } =
+      await submittedAssignment({
+        photos: gate.store,
+      });
     const minute = 60 * 1000;
 
     // 请求 A：读到的还是重交前的 current，武装后的第一次 put 卡在闸门上
@@ -8154,6 +8155,13 @@ describe("reject：Requester 打回完工（#102）", () => {
     expect(stored?.evidence?.note.text).toBe("Fixed after rework.");
     expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+    // #1176：A 读到的 current 还没有打回记录，但落地结果是 disputed——
+    // 通知的 disputed 必须按落库结果算，B 是 false、A 是 true
+    expect(
+      notifier.items
+        .filter((n) => n.event.kind === "evidenceRejected")
+        .map((n) => (n.event as { disputed: boolean }).disputed),
+    ).toEqual([false, true]);
   });
 
   it("打回成功给工人发一条 evidenceRejected：只发本单工人一次，事件带 jobId、assignmentId，第一次 disputed 为 false（#1176）", async () => {
@@ -8173,7 +8181,8 @@ describe("reject：Requester 打回完工（#102）", () => {
         (n) => n.userId === "r1" && n.event.kind === "evidenceRejected",
       ),
     ).toHaveLength(0);
-    // 事件逐字段核对：没有打回原因一类多余字段（#27 的红线）
+    // 事件逐字段核对。挡住「打回原因进事件」（#27 的红线）的是 tsc 的多余
+    // 属性检查与 notifier 按 kind 挑字段的白名单，不是这条断言
     expect(rejectedEvents[0].event).toEqual({
       kind: "evidenceRejected",
       jobId: assignment.jobId,
@@ -8252,6 +8261,19 @@ describe("reject：Requester 打回完工（#102）", () => {
     ).rejects.toThrow(/cannot be rejected/);
     expect(
       ctx.notifier.items.filter((n) => n.event.kind === "evidenceRejected"),
+    ).toHaveLength(0);
+  });
+
+  it("并发里条件更新落空的那次打回不发 evidenceRejected（#1176）", async () => {
+    const { marketplace, repo, notifier, assignment } =
+      await submittedAssignment();
+    // 模拟另一个请求抢先改了状态：条件更新落空返回 undefined
+    vi.spyOn(repo, "transitionAssignment").mockResolvedValueOnce(undefined);
+    await expect(
+      marketplace.reject("r1", assignment.id, rejectInput()),
+    ).rejects.toThrow(/no longer evidenceSubmitted/);
+    expect(
+      notifier.items.filter((n) => n.event.kind === "evidenceRejected"),
     ).toHaveLength(0);
   });
 
