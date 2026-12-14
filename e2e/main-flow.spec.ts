@@ -41,6 +41,7 @@ import {
   seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
+  submitMoneyVerdict,
   withdrawAfterRejectedVariation,
 } from "./support/flow";
 
@@ -4744,6 +4745,12 @@ test.describe.serial("主链路", () => {
       rulingCard.getByRole("button", { name: "Submit ruling" }),
     ).toHaveCount(0);
     await expect(rulingCard.getByRole("radio")).toHaveCount(0);
+    // #1295：裁决待财务确认时，general Operator 看不到财务确认按钮（先断言
+    // 裁决区块存在且唯一，避免定位空过）。
+    await expect(rulingCard).toHaveCount(1);
+    await expect(
+      rulingCard.getByRole("button", { name: "Confirm ruling" }),
+    ).toHaveCount(0);
   });
 
   // #658：/photos/:ref 认得 Dispute 记录里的说明照片，按 Assignment 可见性
@@ -6628,5 +6635,66 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
+  });
+
+  // #1295（票面 Browser check）：证据页财务确认裁决。另建 Worker 与新单
+  // 并排在 describe 最后：不能确认上面的 disputeAssignmentId，也不能用
+  // worker-1，否则会影响前面 Payout、收入页与 Reliability 的金额和分数断言。
+  // 前面的 #760 用例（5346 行）把 operatorPage 切回了 operator-2（general），
+  // 这里先切回 operator-1（finance；4886 行登录已消费原验证码，不撞限频）。
+  test("证据页财务确认：finance 弹窗确认后已结案（#1295）", async () => {
+    const page = operatorPage!;
+    const disputeWorker = await repo.createUser({
+      phone: "+64210000094",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E finance confirm dispute job",
+    );
+    const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+
+    await login(page, "+64210000004", `/operator/disputes/${assignment.id}`);
+
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(rulingCard).toHaveCount(1);
+    await expect(
+      rulingCard.getByText("Pending finance confirmation"),
+    ).toBeVisible();
+
+    const confirmTrigger = rulingCard.getByRole("button", {
+      name: "Confirm ruling",
+    });
+    await expect(confirmTrigger).toHaveCount(1);
+    await confirmTrigger.click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("E2E finance confirm dispute job");
+    await expect(dialog).toContainText("Pay worker in full");
+    await expect(dialog).toContainText("NZ$120.00");
+    await expect(dialog).toContainText("NZ$0.00");
+    await dialog.getByRole("button", { name: "Confirm and resolve" }).click();
+
+    await expect(
+      rulingCard.getByText("Resolved", { exact: true }),
+    ).toBeVisible();
+    const confirmedByRow = rulingCard
+      .locator("dt", { hasText: /^Confirmed by$/ })
+      .locator("..");
+    await expect(confirmedByRow).toHaveCount(1);
+    await expect(confirmedByRow.locator("dd")).toHaveText("Operator 1");
+    await expect(
+      rulingCard.getByRole("button", { name: "Confirm ruling" }),
+    ).toHaveCount(0);
   });
 });

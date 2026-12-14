@@ -473,8 +473,7 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
 
     expect(data.ruling.status).toBe("reworkOrdered");
     expect(data.ruling.submittedBy).toBe("运营 1");
-    // 时间按 zh-CN 格式化（「年月日 时:分」）。不写死日历日期：留痕用的是
-    // 调用时的当前时间，写死的话过了零点就红（#1295 顺手改）。
+    // 留痕时间取真实时钟，不写死日期（跨过午夜会红）；只核对 zh-CN 格式。
     expect(data.ruling.submittedAt).toMatch(
       /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/,
     );
