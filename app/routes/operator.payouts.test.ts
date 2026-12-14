@@ -7,70 +7,35 @@
 // state.production 只驱动替身的 isPaymentGatewayAvailable，留作回归网。
 // loader 的预览（previewPayout：能入批的 Worker + 缺银行账户的 Worker）、
 // 历史行按批次行统计与行状态也在这里测（#1309，ADR 0015）。
-// repository.server / marketplace.server 换成内存 fake（写法同
-// app/test/worker-routes.ts，本文件单独持有 state）。
+// repository.server / marketplace.server 换成内存 fake，夹具（mock 工厂、共享
+// state、账号 / 批次数据）在 app/test/payout-routes.ts，批次明细页的测试共用。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.payouts";
-import type { Marketplace } from "../core/marketplace";
+// 夹具要排在其余模块前面 import：vi.mock 提升到文件最前面，下面的
+// lang.server → session.server → repository.server 一 import 就会触发
+// mock 工厂，那时夹具必须已经初始化（写法同 worker 路由测试）。
 import {
-  FakeClock,
-  FakePaymentGateway,
-  InMemoryRepository,
-} from "../core/fakes";
-import { withInstantPayment } from "../core/fakes/instant-payment";
-import { PRESET_CATEGORIES } from "../core/category";
+  acceptedJob,
+  bankedWorker,
+  catchThrown,
+  createOperator,
+  createUserAndLogin,
+  dirtyOperatorPermission,
+  DIRTY_PERMISSIONS,
+  PAYOUT_ROUTE_NOW as NOW,
+  payoutRouteMarketplaceModule,
+  payoutRouteRepositoryModule,
+  payoutRouteState as state,
+  resetPayoutRouteState,
+} from "../test/payout-routes";
 import { balances } from "../core/ledger";
 import { pendingPayables } from "../core/payout-summary";
 import { formatDateTime } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
-import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 
-const state = vi.hoisted(() => ({
-  repo: undefined as InMemoryRepository | undefined,
-  clock: undefined as FakeClock | undefined,
-  // 网关提到共享 state：网关中途失败的用例用 spy 注入 reject。
-  gateway: undefined as FakePaymentGateway | undefined,
-  // 网关可用性由 state 驱动：loader / action 的网关分支用例切换它。
-  production: false,
-}));
-
-vi.mock("../db/repository.server", async () => {
-  const { InMemoryRepository } = await import("../core/fakes");
-  return {
-    getServerRepository: () => (state.repo ??= new InMemoryRepository()),
-    closeServerRepository: async () => {},
-  };
-});
-
-vi.mock("../core/marketplace.server", async () => {
-  const { createMarketplace } = await import("../core/marketplace");
-  const {
-    FakeNotifier,
-    FakePaymentGateway,
-    FakeSmsSender,
-    InMemoryPhotoStore,
-    InMemoryRepository,
-  } = await import("../core/fakes");
-  return {
-    getServerMarketplace: () =>
-      withInstantPayment(createMarketplace({
-        clock: (state.clock ??= new FakeClock(new Date())),
-        repo: (state.repo ??= new InMemoryRepository()),
-        payments: (state.gateway ??= new FakePaymentGateway()),
-        notifier: new FakeNotifier(),
-        photos: new InMemoryPhotoStore(),
-        sms: new FakeSmsSender(),
-      })),
-    // 真实实现是 !isProduction()（fake 网关不许进生产）；测试里由 state 驱动。
-    isPaymentGatewayAvailable: () => !state.production,
-  };
-});
-
-/** 零费率测试 Category（写法同 app/core/marketplace.test.ts 的 setup）。 */
-const ZERO_FEE_CATEGORY_ID = "test-zero-fee";
-
-const NOW = new Date("2026-12-08T08:00:00.000Z");
+vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
 
 async function loadRoutes() {
   vi.resetModules();
@@ -134,17 +99,6 @@ function bonusBody(
   return body;
 }
 
-/** 把 loader / action 抛出的重定向 / 403 捕下来。 */
-async function catchThrown(fn: () => Promise<unknown>) {
-  let caught: unknown;
-  try {
-    await fn();
-  } catch (error) {
-    caught = error;
-  }
-  return caught;
-}
-
 /** 拒绝路径的写库回归网：跑完一次调用，payouts 与 ledger 都没写
  *  （防回归成先写库后判权限 / 先转账后拒绝）。 */
 async function withoutWrite(fn: () => Promise<unknown>) {
@@ -158,82 +112,7 @@ async function withoutWrite(fn: () => Promise<unknown>) {
 const PAGE_URL = "http://x/operator/payouts";
 const DATA_URL = "http://x/operator/payouts.data";
 
-/** 建一个非 Operator 账号并登录，返回 Cookie。 */
-async function createUserAndLogin(
-  id: string,
-  phone: string,
-  role: "worker" | "requester",
-): Promise<string> {
-  await state.repo!.createUser({ id, phone, role });
-  const { commitLogin } = await import("../auth/session.server");
-  return commitLogin(new Request("http://x/"), id);
-}
-
-/** 给 Worker 建账号并存银行账户：runPayout 只给有银行账户的 Worker 建批
- *  （#1308，ADR 0015），要走真 runPayout 的用例先调它。 */
-async function bankedWorker(workerId: string, phone: string) {
-  await state.repo!.createUser({ id: workerId, phone, role: "worker" });
-  await saveWorkerBankAccountFixture(state.repo!, workerId);
-}
-
-/** 建一个 Operator 账号（权限按入参，undefined = 不设权限列）。 */
-async function createOperator(
-  id: string,
-  phone: string,
-  operatorPermission?: "general" | "finance",
-): Promise<string> {
-  await state.repo!.createUser({
-    id,
-    phone,
-    role: "operator",
-    ...(operatorPermission === undefined ? {} : { operatorPermission }),
-  });
-  const { commitLogin } = await import("../auth/session.server");
-  return commitLogin(new Request("http://x/"), id);
-}
-
-/** 权限列的脏值与空值：大小写不同、带空白、未知值、null。 */
-const DIRTY_PERMISSIONS: ReadonlyArray<readonly [string, string | null]> = [
-  ["\"Finance\"（大小写不对）", "Finance"],
-  ["\" finance \"（带空白）", " finance "],
-  ["\"admin\"（非法值）", "admin"],
-  ["null（空值）", null],
-];
-
-/** 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
- *  不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏
- *  数据）。requireOperator 必须严格比较 "finance"，大小写 / 空白 /
- *  其他值 / null 都按最小权限处理。 */
-function dirtyOperatorPermission(
-  repo: InMemoryRepository,
-  permission: string | null,
-) {
-  const getUser = repo.getUser.bind(repo);
-  vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
-    const user = await getUser(id);
-    return user === undefined
-      ? user
-      : { ...user, operatorPermission: permission as never };
-  });
-}
-
-beforeEach(() => {
-  state.repo = new InMemoryRepository();
-  state.clock = new FakeClock(NOW);
-  state.gateway = new FakePaymentGateway();
-  state.production = false;
-  const generalRepair = PRESET_CATEGORIES.find(
-    (category) => category.id === "general-repair",
-  );
-  if (generalRepair === undefined) {
-    throw new Error("preset category general-repair is required");
-  }
-  void state.repo.saveCategory({
-    ...generalRepair,
-    id: ZERO_FEE_CATEGORY_ID,
-    serviceFeeRate: { bps: 0, fixed: 0 },
-  });
-});
+beforeEach(resetPayoutRouteState);
 
 describe("/operator/payouts loader：财务门禁", () => {
   it("未登录：302 到 /login?redirectTo=%2Foperator%2Fpayouts", async () => {
@@ -395,45 +274,6 @@ describe("/operator/payouts loader：财务门禁", () => {
     expect(data.missingBankAccount).toEqual([]);
   });
 });
-
-/**
- * 测试照片统一带拍摄时间（#666）：取 state 时钟的当前时刻，一定在
- * [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内；故意越界的用例
- * 自带对象形式，不走这里。
- */
-const withCapture = (data: Uint8Array | string) => ({
-  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
-  capturedAt: state.clock!.now(),
-});
-
-/** 在共享的 fake marketplace 上把一单从发布推进到 Acceptance。 */
-async function acceptedJob(
-  marketplace: Marketplace,
-  workerId = "w1",
-  price = 10_000,
-) {
-  const job = await marketplace.publishJob({
-    requesterId: "r1",
-    title: "Move a fridge",
-    description: { text: "Fridge move", lang: "en" },
-    price,
-    categoryId: ZERO_FEE_CATEGORY_ID,
-    timeWindow: {
-      start: new Date("2026-12-09T08:00:00.000Z"),
-      end: new Date("2026-12-09T12:00:00.000Z"),
-    },
-  });
-  const assignment = await marketplace.grab(workerId, job.id);
-  await marketplace.checkIn(workerId, assignment.id, {
-    beforePhotos: [withCapture("before-photo-bytes")],
-  });
-  await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-    photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
-    note: { text: "Fridge moved.", lang: "en" },
-  });
-  await marketplace.accept("r1", assignment.id);
-}
-
 describe("/operator/payouts loader：统计卡与历史表格", () => {
   it("推进一单到验收：待打款总额与 Worker 数等于 PAYABLE 正余额合计与个数；无 Payout 时上次打款为占位、rows 为空", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
