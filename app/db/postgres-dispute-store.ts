@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -6,6 +6,7 @@ import type { NewLedgerEntry } from "../core/ledger";
 import {
   type BadFaithFlagEvent,
   type BadFaithFlagFields,
+  type BadFaithFlagRevocation,
   DisputeAlreadyExistsError,
   type DisputeLossEvent,
   type DisputeRaiseFields,
@@ -335,6 +336,33 @@ export class PostgresDisputeStore implements DisputeStore {
       assignmentId: row.assignmentId,
       at: row.at,
     }));
+  }
+
+  async revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean> {
+    // 含 NUL 的 id 会让 PG 抛错：形状不合法按「不在标记状态」返回，不碰库
+    if (!isPlausibleId(revocation.requesterId)) return false;
+    // 先拿该 Requester 的事务级锁再「读最后一条事件、是 flag 才插 revoke」
+    // （写法参照 postgres-repository.ts 的 exclusive）：并发的两次撤销、
+    // 撤销与打标记都排成先后，不会读到旧状态后把后来打的标记一并撤掉。
+    return this.db.transaction(async (tx) => {
+      await lockFlagEventsOf(tx, revocation.requesterId);
+      const last = await tx
+        .select({ action: schema.badFaithFlagEvents.action })
+        .from(schema.badFaithFlagEvents)
+        .where(eq(schema.badFaithFlagEvents.requesterId, revocation.requesterId))
+        .orderBy(desc(schema.badFaithFlagEvents.seq))
+        .limit(1);
+      if (last[0]?.action !== "flag") return false;
+      await tx.insert(schema.badFaithFlagEvents).values({
+        requesterId: revocation.requesterId,
+        action: "revoke",
+        assignmentId: null,
+        operatorId: revocation.operatorId,
+        reason: revocation.reason,
+        at: revocation.at,
+      });
+      return true;
+    });
   }
 
   async badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]> {

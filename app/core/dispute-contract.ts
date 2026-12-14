@@ -27,6 +27,10 @@ const SUBMITTED_AT = new Date("2026-12-11T08:00:00.000Z");
 const CONFIRMED_AT = new Date("2026-12-11T09:00:00.000Z");
 /** Operator 打 Bad-faith 标记时写明的理由（#1322）。 */
 const FLAG_REASON = "Repeatedly raises disputes to dodge payment";
+/** Operator 撤销 Bad-faith 标记时写明的理由（#1322）。 */
+const REVOKE_REASON = "Evidence shows the dispute was legitimate";
+const REVOKED_AT = new Date("2026-12-11T10:00:00.000Z");
+const RESUBMITTED_AT = new Date("2026-12-11T11:00:00.000Z");
 
 function newRecord(assignmentId: string): DisputeRecord {
   return {
@@ -717,5 +721,178 @@ export function disputeStoreContract(
       expect(await store.badFaithFlagEventsFor("requester-1")).toHaveLength(1);
     });
 
+    /** operator-2 撤销 requester-1 的标记。 */
+    const revokeFlag = (requesterId = "requester-1") =>
+      store.revokeBadFaithFlag({
+        requesterId,
+        operatorId: "operator-2",
+        reason: REVOKE_REASON,
+        at: REVOKED_AT,
+      });
+
+    it("revokeBadFaithFlag：当前处于标记状态时写入一条 revoke 事件并返回 true，原 flag 事件保留（#1322 验收标准 3）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await submitVerdictWithFlag("assignment-1");
+
+      await expect(revokeFlag()).resolves.toBe(true);
+
+      // 撤销是追加一条事件，不是改写或删除原来的 flag 事件；撤销不针对某一单
+      const events = await store.badFaithFlagEventsFor("requester-1");
+      expect(events).toEqual([
+        {
+          seq: expect.any(Number),
+          requesterId: "requester-1",
+          action: "flag",
+          assignmentId: "assignment-1",
+          operatorId: "operator-1",
+          reason: FLAG_REASON,
+          at: SUBMITTED_AT,
+        },
+        {
+          seq: expect.any(Number),
+          requesterId: "requester-1",
+          action: "revoke",
+          assignmentId: null,
+          operatorId: "operator-2",
+          reason: REVOKE_REASON,
+          at: REVOKED_AT,
+        },
+      ]);
+      expect(events[1]!.seq).toBeGreaterThan(events[0]!.seq);
+    });
+
+    it("revokeBadFaithFlag：不在标记状态（从未标记 / 已撤销过）返回 false，不写事件（#1322 验收标准 3）", async () => {
+      // 从未标记
+      await expect(revokeFlag()).resolves.toBe(false);
+      expect(await store.badFaithFlagEventsFor("requester-1")).toEqual([]);
+
+      // 标记 → 撤销成功一次
+      await store.create(newRecord("assignment-1"));
+      await submitVerdictWithFlag("assignment-1");
+      await expect(revokeFlag()).resolves.toBe(true);
+      let events = await store.badFaithFlagEventsFor("requester-1");
+      expect(events.map((event) => event.action)).toEqual(["flag", "revoke"]);
+
+      // 已撤销过：再撤销返回 false，仍然只有一条 revoke 事件
+      await expect(revokeFlag()).resolves.toBe(false);
+      events = await store.badFaithFlagEventsFor("requester-1");
+      expect(events.map((event) => event.action)).toEqual(["flag", "revoke"]);
+      expect(events).toHaveLength(2);
+
+      // 再打一次标记后又能撤销：是否标记中只看最后一条事件
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict(
+        "assignment-2",
+        {
+          verdictKind: "refundRequester",
+          submittedBy: "operator-3",
+          submittedAt: RESUBMITTED_AT,
+        },
+        { requesterId: "requester-1", reason: FLAG_REASON },
+      );
+      await expect(revokeFlag()).resolves.toBe(true);
+      events = await store.badFaithFlagEventsFor("requester-1");
+      expect(events.map((event) => event.action)).toEqual([
+        "flag",
+        "revoke",
+        "flag",
+        "revoke",
+      ]);
+    });
+
+    it("revokeBadFaithFlag：被标记的是别的 Requester 时返回 false，两边的记录都不变", async () => {
+      // requester-2 被标记（assignment-2），requester-1 没有
+      await store.create(newRecord("assignment-2"));
+      await store.submitVerdict(
+        "assignment-2",
+        {
+          verdictKind: "payWorker",
+          submittedBy: "operator-1",
+          submittedAt: SUBMITTED_AT,
+        },
+        { requesterId: "requester-2", reason: FLAG_REASON },
+      );
+      expect(await store.badFaithFlagEventsFor("requester-2")).toHaveLength(1);
+
+      await expect(revokeFlag("requester-1")).resolves.toBe(false);
+      expect(await store.badFaithFlagEventsFor("requester-1")).toEqual([]);
+      // requester-2 仍是标记中：只有那一条 flag，没有被别人的撤销影响
+      expect(await store.badFaithFlagEventsFor("requester-2")).toEqual([
+        expect.objectContaining({ action: "flag", assignmentId: "assignment-2" }),
+      ]);
+
+      // requester-2 自己的撤销照常成功
+      await expect(revokeFlag("requester-2")).resolves.toBe(true);
+      expect(
+        (await store.badFaithFlagEventsFor("requester-2")).map((event) => event.action),
+      ).toEqual(["flag", "revoke"]);
+    });
+
+    it("revokeBadFaithFlag：requesterId 形状不合法（含 NUL、斜杠、超长）返回 false，不抛错", async () => {
+      for (const bad of ["a\0b", "../x", "x".repeat(500)]) {
+        await expect(revokeFlag(bad)).resolves.toBe(false);
+      }
+    });
+
+    it("并发两次 revokeBadFaithFlag：恰好一次成功，只有一条 revoke 事件（#1322 验收标准 3）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await submitVerdictWithFlag("assignment-1");
+
+      const results = await Promise.all([
+        store.revokeBadFaithFlag({
+          requesterId: "requester-1",
+          operatorId: "operator-2",
+          reason: REVOKE_REASON,
+          at: REVOKED_AT,
+        }),
+        store.revokeBadFaithFlag({
+          requesterId: "requester-1",
+          operatorId: "operator-3",
+          reason: REVOKE_REASON,
+          at: REVOKED_AT,
+        }),
+      ]);
+      expect(results.filter((ok) => ok)).toHaveLength(1);
+
+      const events = await store.badFaithFlagEventsFor("requester-1");
+      expect(events).toHaveLength(2);
+      expect(events.map((event) => event.action)).toEqual(["flag", "revoke"]);
+      // 留下的是成功那一次的操作人
+      expect(["operator-2", "operator-3"]).toContain(events[1]!.operatorId);
+    });
+
+    it("badFaithFlagEventsFor 按发生顺序升序返回该 Requester 的全部事件（标记与撤销交错），别的 Requester 的不混入（#1322 验收标准 3）", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.create(newRecord("assignment-2"));
+      // requester-1：标记 → 撤销；之后 requester-2 在另一单上被标记
+      await submitVerdictWithFlag("assignment-1");
+      await revokeFlag();
+      await store.submitVerdict(
+        "assignment-2",
+        {
+          verdictKind: "split",
+          workerBps: 4_000,
+          submittedBy: "operator-3",
+          submittedAt: RESUBMITTED_AT,
+        },
+        { requesterId: "requester-2", reason: FLAG_REASON },
+      );
+
+      const first = await store.badFaithFlagEventsFor("requester-1");
+      expect(first.map((event) => [event.action, event.assignmentId])).toEqual([
+        ["flag", "assignment-1"],
+        ["revoke", null],
+      ]);
+      expect(first[1]!.seq).toBeGreaterThan(first[0]!.seq);
+      // requester-2 只看到自己的那一条，requester-1 的标记与撤销都不混入
+      expect(await store.badFaithFlagEventsFor("requester-2")).toEqual([
+        expect.objectContaining({
+          action: "flag",
+          assignmentId: "assignment-2",
+          operatorId: "operator-3",
+          at: RESUBMITTED_AT,
+        }),
+      ]);
+    });
   });
 }

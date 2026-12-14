@@ -1,3 +1,4 @@
+import { MAX_REJECTION_REASON_LENGTH } from "./acceptance";
 import type { NewLedgerEntry } from "./ledger";
 import type { Cents } from "./money";
 import { workerPayableOnAcceptance } from "./payable";
@@ -256,6 +257,49 @@ export interface BadFaithFlagFields {
   reason: string;
 }
 
+/**
+ * 撤销要写的事件（#438 拆 1/3）：对象、操作人、理由与时刻。撤销不针对
+ * 某一单，没有 assignmentId（事件里为 null）。
+ */
+export interface BadFaithFlagRevocation {
+  requesterId: string;
+  operatorId: string;
+  reason: string;
+  at: Date;
+}
+
+/**
+ * 校验 Bad-faith 标记 / 撤销的理由（外部输入；GLOSSARY「Bad-faith
+ * Flag」：打标记须写明理由）：非空、不超过 500 字符、不含 C0 控制字符与
+ * DEL 的单行文本，失败抛 DisputeVerdictError（本模块的输入不合法只有这
+ * 一种错）。规则与 parseRecoveryReason 一致——理由是审计记录，照原文
+ * 保存，不 trim、不做 CRLF 规范化，所以 TAB / LF / CR 也拒（表单层的
+ * parseFreeText 会留这三个，core 不能 import app/form-text.ts，依赖方向
+ * 见 invisible-chars.ts）；NUL 进 PostgreSQL 的 text 会直接抛错。长度
+ * 上限与打回理由共用同一常量。
+ */
+export function parseBadFaithReason(input: unknown): string {
+  if (typeof input !== "string") {
+    throw new DisputeVerdictError("bad-faith reason must be a string");
+  }
+  if (input.trim().length === 0) {
+    throw new DisputeVerdictError(
+      "bad-faith reason must not be empty or blank",
+    );
+  }
+  if (input.length > MAX_REJECTION_REASON_LENGTH) {
+    throw new DisputeVerdictError(
+      `bad-faith reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+    );
+  }
+  if (/[\u0000-\u001f\u007f]/.test(input)) {
+    throw new DisputeVerdictError(
+      "bad-faith reason must not contain control characters",
+    );
+  }
+  return input;
+}
+
 /** 同一 Assignment 已有 Dispute 记录：每个 Assignment 至多一条（GLOSSARY）。 */
 export class DisputeAlreadyExistsError extends Error {
   constructor(assignmentId: string) {
@@ -489,6 +533,14 @@ export interface DisputeStore {
    * 读该 Requester 的全部 Bad-faith Flag 事件，按发生顺序升序（#438
    * 拆 1/3）；id 形状不合法时返回空数组，不碰存储。
    */
+  /**
+   * 撤销该 Requester 的 Bad-faith 标记（#438 拆 1/3）：只有他当前处于
+   * 标记状态（最后一条事件是 flag）时才追加一条 revoke 事件并返回 true。
+   * 从未标记、已撤销过（含并发下同时撤销，恰好一次成功）时返回 false，
+   * 什么都不写；id 形状不合法（isPlausibleId 不过）时同样返回 false，
+   * 不碰存储。
+   */
+  revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean>;
   badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]>;
 }
 
@@ -686,6 +738,33 @@ export class InMemoryDisputeStore implements DisputeStore {
       .map(copyDisputeLossEvent);
   }
 
+  async revokeBadFaithFlag(revocation: BadFaithFlagRevocation): Promise<boolean> {
+    if (!isPlausibleId(revocation.requesterId)) {
+      return false;
+    }
+    // 是否标记中只看这个 Requester 的最后一条事件；本方法没有 await，
+    // 「读最后一条再写」不会被并发的打标记或撤销插队（对应 PG 的按
+    // Requester 事务级 advisory lock）
+    const last = [...this.flagEvents]
+      .reverse()
+      .find((event) => event.requesterId === revocation.requesterId);
+    if (last === undefined || last.action !== "flag") {
+      return false;
+    }
+    this.flagEvents.push(
+      copyBadFaithFlagEvent({
+        seq: this.nextFlagSeq++,
+        requesterId: revocation.requesterId,
+        action: "revoke",
+        assignmentId: null,
+        operatorId: revocation.operatorId,
+        reason: revocation.reason,
+        at: revocation.at,
+      }),
+    );
+    return true;
+  }
+
   async badFaithFlagEventsFor(requesterId: string): Promise<BadFaithFlagEvent[]> {
     if (!isPlausibleId(requesterId)) {
       return [];
@@ -768,11 +847,24 @@ export interface Disputes {
     assignmentId: string,
     parsed: { statement: LocalizedText; photos: PhotoUpload[] },
   ): Promise<DisputeRecord>;
-  /** Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。 */
+  /**
+   * Operator 提交资金类裁决（payWorker / refundRequester / split）：Assignment 必须是 disputed。
+   *
+   * badFaith（#438 拆 1/3，GLOSSARY「Bad-faith Flag」）：带了就在裁决提交
+   * 的同一步里给本单 Requester 打 Bad-faith 标记，理由写明（reason 是外部
+   * 输入，这里校验）。对象取该 Assignment 的 requesterId——Dispute 由
+   * Worker 发起、被标记的是这单的 Requester，Organization 名下的单就是
+   * orgId（ADR 0007）。裁决被拒（已裁决、状态不对、并发第二次）或理由
+   * 不合法时标记也不写，不留任何写入。Rework 裁决不接标记。
+   */
   submitMoneyVerdict(
     operatorId: string,
     assignmentId: string,
-    verdict: { kind: MoneyVerdictKind; workerBps?: unknown },
+    verdict: {
+      kind: MoneyVerdictKind;
+      workerBps?: unknown;
+      badFaith?: { reason: unknown };
+    },
   ): Promise<DisputeRecord>;
   /**
    * Operator 下 Rework 裁决（#548，#22 决定 2A）：立即生效——Assignment
@@ -884,6 +976,14 @@ export function createDisputes(deps: DisputesDeps): Disputes {
       // 校验全部完成（纯函数）后才碰存储：被挡下时不留任何写入
       const workerBps =
         verdict.kind === "split" ? parseWorkerBps(verdict.workerBps) : undefined;
+      // 理由的校验也在碰存储之前：晚于 ensure 的话，被挡下时已经多出一条
+      // 空的 Dispute 记录。badFaith 在运行时可能不是对象（命令层把表单
+      // 载荷透传进来），用 ?. 取 reason、交给 parseBadFaithReason 拒掉，
+      // 不在这里抛 TypeError。
+      const badFaithReason =
+        verdict.badFaith === undefined
+          ? undefined
+          : parseBadFaithReason(verdict.badFaith?.reason);
       const assignment = await repo.getAssignment(assignmentId);
       if (assignment === undefined) {
         throw new DisputeStateError(assignmentId, "assignment not found");
@@ -894,13 +994,25 @@ export function createDisputes(deps: DisputesDeps): Disputes {
           `assignment in status ${assignment.status}, not disputed`,
         );
       }
+      let flag: BadFaithFlagFields | undefined;
+      if (badFaithReason !== undefined) {
+        // 对象取已经读出的 Assignment 上的 requesterId，不多查库。形状不
+        // 合法（含 NUL）时 fail-closed 拒绝：不拿它去拿锁、写事件。
+        if (!isPlausibleId(assignment.requesterId)) {
+          throw new DisputeStateError(
+            assignmentId,
+            "requester id is not plausible for a bad-faith flag",
+          );
+        }
+        flag = { requesterId: assignment.requesterId, reason: badFaithReason };
+      }
       await ensure(assignmentId);
       const next = await store.submitVerdict(assignmentId, {
         verdictKind: verdict.kind,
         workerBps,
         submittedBy: operatorId,
         submittedAt: clock.now(),
-      });
+      }, flag);
       if (next === undefined) {
         // 已提交过（终局），含并发下同时提交
         throw new DisputeStateError(

@@ -47,6 +47,10 @@ import {
 } from "../worker/bank-account";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
+  DisputeVerdictError,
+  parseBadFaithReason,
+} from "../core/dispute";
+import {
   GuaranteeAmountError,
   parseGuaranteeAmount,
 } from "../core/warranty-claim";
@@ -882,5 +886,56 @@ describe("parseBankReference × 恶意输入用例集", () => {
     expect((caught as PayoutResultInputError).code).toBe(
       "invalid_bank_reference",
     );
+  });
+});
+
+describe("parseBadFaithReason × 恶意输入用例集", () => {
+  // Bad-faith 标记 / 撤销的理由（#1322，#438 拆 1/3）：Operator 写的单行
+  // 自由文本，是审计记录。规则与 parseRecoveryReason 一致、比表单层的
+  // parseFreeText 严：非字符串、空、只有空白、超过 500 字符、含任何 C0
+  // 控制字符（TAB / LF / CR 也不留）或 DEL 一律拒绝——理由照原文保存，
+  // 不 trim、不做换行规范化；NUL 进 PostgreSQL 的 text 会直接抛错。
+  it.each(controlChars)("$label：抛 DisputeVerdictError", ({ value }) => {
+    expect(() => parseBadFaithReason(value)).toThrow(DisputeVerdictError);
+  });
+
+  // 反斜杠 / 斜杠 / 协议 / @ / 非 ASCII 近形字符都是可见文本：理由是
+  // 自由文本，不当地址或标识符用，一律放行且原样保留、不被改写。
+  it.each(slashBackslash)("$label：放行且原样保留", ({ value }) => {
+    expect(parseBadFaithReason(value)).toBe(value);
+  });
+
+  it.each(protocolAndAt)("$label：放行且原样保留", ({ value }) => {
+    expect(parseBadFaithReason(value)).toBe(value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：放行且原样保留", ({ value }) => {
+    expect(parseBadFaithReason(value)).toBe(value);
+  });
+
+  it.each(emptyAndLong)("$label：抛 DisputeVerdictError", ({ value }) => {
+    expect(() => parseBadFaithReason(value)).toThrow(DisputeVerdictError);
+  });
+
+  it.each(nonStrings)(
+    "$label：抛 DisputeVerdictError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => parseBadFaithReason(value)).toThrow(DisputeVerdictError);
+    },
+  );
+
+  it("501 字符拒绝、500 字符放行；两端的空白照原样保留（不 trim），夹在文字中间的控制字符照样拒", () => {
+    expect(() => parseBadFaithReason("あ".repeat(501))).toThrow(
+      DisputeVerdictError,
+    );
+    expect(parseBadFaithReason("あ".repeat(500))).toHaveLength(500);
+    // 理由是审计记录：入库口径不做 trim，两端空白也是 Operator 写的原文
+    expect(parseBadFaithReason("  Dodges payment on purpose ／  ")).toBe(
+      "  Dodges payment on purpose ／  ",
+    );
+    // 空白检查用 trim()：只有空白才拒，不能把「两端有空白的正常理由」也拒了
+    for (const blank of ["", " ", "   ", "　", "\n", " \t "]) {
+      expect(() => parseBadFaithReason(blank)).toThrow(DisputeVerdictError);
+    }
   });
 });
