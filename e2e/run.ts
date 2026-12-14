@@ -450,6 +450,11 @@ async function main(): Promise<number> {
       STRIPE_PUBLISHABLE_KEY: "",
       STRIPE_WEBHOOK_SECRET: "",
       STRIPE_ALLOW_TEST_KEYS: "",
+      // PAYMENT_GATEWAY 显式置空（#1352，#1302 的 D1）：它是只给 Vitest 的
+      // 支付替身开关（由 vite.config.ts 的 test.env 设），e2e 起的是生产
+      // 服务，设了任何非空值都拒绝启动。置空后不受跑 e2e 的 shell 里有没有
+      // 导出它的影响。
+      PAYMENT_GATEWAY: "",
     });
     console.log(`生产服务就绪：${appOrigin}`);
 

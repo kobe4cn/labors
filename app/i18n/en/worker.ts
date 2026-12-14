@@ -205,6 +205,9 @@ export default {
     "The amount was split (you get ",
   "worker.assignment.dispute.status.resolved.splitSuffix": ").",
   "worker.assignment.dispute.status.final": "This decision is final.",
+  // 卡里的 Dispute 说明小标题（#1330）：Worker 自己发起 Dispute 时写的
+  // 说明，按阅读者语言显示译文（「机器翻译」「查看原文」用 common）。
+  "worker.assignment.dispute.status.statementTitle": "Your dispute statement",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",

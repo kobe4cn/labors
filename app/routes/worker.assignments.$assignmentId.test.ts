@@ -4569,6 +4569,9 @@ function renderPage(
       | { kind: "rework" }
       | { kind: "resolved"; verdict: string; workerAmount: string }
       | null;
+    /** #1330 Worker 自己写的 Dispute 说明：记录带本人写的说明时下发
+     *（原文 + 可选译文）；缺省 null（裁决卡里不显示这一块）。 */
+    disputeStatement?: { text: string; translated?: string } | null;
     /** #809 拆 3/3：noteEn 是英文版本（原文非英文时才有），
      * translatedNote 是原文按阅读者语言的译文（展开区用）。 */
     pendingVariation?: {
@@ -4648,6 +4651,8 @@ function renderPage(
             // #1214 裁决状态卡（进过 Dispute 才下发；缺省 null，旧用例
             // 不渲染裁决卡）。
             disputeView: hydration.disputeView ?? null,
+            // #1330 裁决卡里的 Dispute 说明（本人写过才下发；缺省 null）。
+            disputeStatement: hydration.disputeStatement ?? null,
           },
         },
         actionData: { page: hydration.actionData },
@@ -6261,17 +6266,270 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
     expect(result.canRaiseDispute).toBe(false);
   });
 
-  it("本单 Worker：数据里先有 disputeView，再断言不含记录原文与 Operator 的 id", async () => {
+  // Dispute 说明（#1330，#1315 决定 B）：裁决状态卡显示 Worker 自己写的
+  // 说明。造数照 action 用例的写法：门面 raiseDispute 不写记录，说明由
+  // 门面的 recordRaise 写入（照片 0 张）；它要求单子还在 disputed，所以
+  // 先写说明、再裁决。
+  const OWN_STATEMENT = "Hedges were not trimmed.";
+
+  async function recordOwnStatement(assignmentId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().recordRaise("worker-1", assignmentId, {
+      statement: { text: OWN_STATEMENT, lang: "en" },
+      photos: [],
+    });
+  }
+
+  it.each([
+    ["awaiting", "disputed", { kind: "awaiting" }],
+    ["rework", "rejected", { kind: "rework" }],
+    [
+      "resolved",
+      "disputed",
+      {
+        kind: "resolved",
+        verdict: "payWorker",
+        workerAmount: "NZ$120.00",
+      },
+    ],
+  ] as const)(
+    "本人写了说明（en 阅读者）：%s 状态也下发 disputeStatement，只有原文、没有译文键",
+    async (kind, status, view) => {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const disputed = await seedDisputedAssignment(marketplace);
+      await recordOwnStatement(disputed.id);
+      if (kind === "rework") {
+        const { getServerDisputes } = await import(
+          "../core/marketplace.server"
+        );
+        await getServerDisputes().orderRework("operator-1", disputed.id);
+      } else if (kind === "resolved") {
+        await verdictDispute(disputed.id, { confirm: true });
+      }
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await loader(
+        assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+      )) as { status: string; disputeView: unknown; disputeStatement: unknown };
+
+      expect(result.status).toBe(status);
+      expect(result.disputeView).toEqual(view);
+      // toStrictEqual：译文缺省时不留 translated 键（键存在且值为
+      // undefined 也算不一致），写法同 #810。
+      expect(result.disputeStatement).toStrictEqual({ text: OWN_STATEMENT });
+    },
+  );
+
+  it("zh-CN 阅读者：说明带译文，翻译调用排在打回原因之后（串行 await，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const disputed = await seedDisputedAssignment(marketplace);
-    // 记录带上说明原文（照 action 用例的写法）与财务确认留痕，覆盖
-    // raisedBy / statement / submittedBy / confirmedBy 四个敏感键。
-    const { getServerDisputes } = await import("../core/marketplace.server");
-    await getServerDisputes().recordRaise("worker-1", disputed.id, {
-      statement: { text: "Hedges were not trimmed.", lang: "en" },
-      photos: [],
+    await recordOwnStatement(disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { disputeStatement: unknown };
+
+    expect(result.disputeStatement).toEqual({
+      text: OWN_STATEMENT,
+      translated: "[zh-CN] Hedges were not trimmed.",
     });
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "All done.", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+      { text: OWN_STATEMENT, toLang: "zh-CN" },
+    ]);
+  });
+
+  // 翻译失败的回落（#1331，#1315 决定 B）：Translator 抛错时说明照常
+  // 下发原文、不留译文键，页面照常 200。阅读者必须是 zh-CN：同语言
+  //（en 读 en）直接返回、不调 Translator，断言会恒真。
+  it("Translator 抛错（zh-CN 阅读者）：页面照常 200，说明只下发原文、没有译文键；标题、完工说明、打回原因、说明各 warn 一次", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 其余日志通道也不能带说明正文（#1395 验收）：只 spy 不吞，真报错照样可见。
+    const otherLogs = (["error", "info", "log"] as const).map((method) =>
+      vi.spyOn(console, method),
+    );
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    try {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const disputed = await seedDisputedAssignment(marketplace);
+      await recordOwnStatement(disputed.id);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const langCookie = await serializeLangCookie("zh-CN");
+
+      // translateContent 把翻译失败收口成 undefined，loader 不往外抛
+      //（loader 正常返回即页面 200）。
+      const result = (await loader(
+        assignmentLoaderArgs(disputed.id, {
+          Cookie: `${cookie}; ${langCookie}`,
+        }),
+      )) as {
+        disputeView: unknown;
+        disputeStatement: unknown;
+        translatedTitle?: string;
+        evidence: { translatedNote?: string } | null;
+        lastRejection: { translatedReason?: string } | null;
+      };
+
+      expect(result.disputeView).toEqual({ kind: "awaiting" });
+      // toStrictEqual：译文缺省时不留 translated 键，写法同 #810。
+      expect(result.disputeStatement).toStrictEqual({ text: OWN_STATEMENT });
+      expect(result.translatedTitle).toBeUndefined();
+      expect(result.evidence!.translatedNote).toBeUndefined();
+      expect(result.lastRejection!.translatedReason).toBeUndefined();
+      // warn 每次失败都打、只打一行：四段内容各一次，文案只有错误类型
+      //（不带正文和错误 message）。
+      expect(warn).toHaveBeenCalledTimes(4);
+      for (const nth of [1, 2, 3, 4]) {
+        expect(warn).toHaveBeenNthCalledWith(
+          nth,
+          "内容翻译失败，显示原文（Error）",
+        );
+      }
+      for (const spy of [warn, ...otherLogs]) {
+        expect(JSON.stringify(spy.mock.calls)).not.toContain(OWN_STATEMENT);
+      }
+    } finally {
+      // 没有全局 restoreMocks：spy 自己还原，不漏到后面的用例。
+      warn.mockRestore();
+      for (const spy of otherLogs) spy.mockRestore();
+    }
+  });
+
+  // 串行 await 的锁定（#1331，#1330 验收的后续）：上面按 calls 顺序断言，
+  // 分不出「先把打回原因和说明的翻译都发出去、再挨个 await」。替身另记
+  // 同时在跑的请求数的最大值（能测出并发，见
+  // app/core/fakes/translation.test.ts），四段内容都要翻译时它恒为 1。
+  it("标题、完工说明、打回原因、Dispute 说明都要翻译：同时在跑的翻译请求最多 1 个（串行 await，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await recordOwnStatement(disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { disputeStatement: unknown };
+
+    // 先确认四段内容都真的去翻了（计数才有意义），再断言没有并发。
+    expect(result.disputeStatement).toEqual({
+      text: OWN_STATEMENT,
+      translated: "[zh-CN] Hedges were not trimmed.",
+    });
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "All done.", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+      { text: OWN_STATEMENT, toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+
+  // 不是本人写的、来源不明的说明不下发：raisedBy 不是本人、记录没有
+  // raisedBy 时用 store 层造（门面的 recordRaise 会先校验本单 Worker）。
+  const OTHER_STATEMENT = "Someone else raised this dispute.";
+
+  it.each([
+    ["raisedBy 不是本人", "anotherWorker"],
+    ["记录没有 raisedBy、只有说明", "noRaisedBy"],
+    ["记录有 raisedBy、没有说明", "noStatement"],
+    ["没有记录", "noRecord"],
+    ["第二次打回自动进 Dispute", "secondRejection"],
+  ] as const)(
+    "不下发说明（%s）：disputeStatement 为 null，zh-CN 阅读者也不去翻",
+    async (_case, variant) => {
+      const translator = new RecordingTranslator();
+      mockTranslation.translator = translator;
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      let assignmentId: string;
+      if (variant === "secondRejection") {
+        assignmentId = (await seedDisputedBySecondRejection(marketplace)).id;
+      } else {
+        const disputed = await seedDisputedAssignment(marketplace);
+        assignmentId = disputed.id;
+        const othersStatement = {
+          text: OTHER_STATEMENT,
+          lang: "en",
+        } as const;
+        if (variant === "anotherWorker") {
+          await workerRouteState.disputeStore!.recordRaise(assignmentId, {
+            jobId: disputed.jobId,
+            raisedBy: "worker-2",
+            statement: othersStatement,
+            photoRefs: [],
+          });
+        } else if (variant === "noRaisedBy") {
+          await workerRouteState.disputeStore!.create({
+            assignmentId,
+            jobId: disputed.jobId,
+            statement: othersStatement,
+            photoRefs: [],
+          });
+        } else if (variant === "noStatement") {
+          await workerRouteState.disputeStore!.create({
+            assignmentId,
+            jobId: disputed.jobId,
+            raisedBy: "worker-1",
+            photoRefs: [],
+          });
+        }
+      }
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const langCookie = await serializeLangCookie("zh-CN");
+
+      const result = (await loader(
+        assignmentLoaderArgs(assignmentId, {
+          Cookie: `${cookie}; ${langCookie}`,
+        }),
+      )) as { disputeView: unknown; disputeStatement: unknown };
+
+      // 先确认单子确实进了 Dispute（裁决卡会显示），再断言没有说明。
+      expect(result.disputeView).toEqual({ kind: "awaiting" });
+      expect(result.disputeStatement).toBeNull();
+      // 别人写的、来源不明的说明：不进响应，也不产生翻译调用。
+      expect(JSON.stringify(result)).not.toContain("Someone else raised");
+      expect(translator.calls.map((call) => call.text)).not.toContain(
+        OTHER_STATEMENT,
+      );
+      // 没有可下发的说明时一次都不为说明去翻（#1330 验收）：调用恰好是
+      // 标题、完工说明、打回原因三条，不多出一条空串之类的翻译。
+      expect(translator.calls).toEqual(
+        (variant === "secondRejection"
+          ? ["Garden tidy-up", "Redone.", "Still not right."]
+          : ["Garden tidy-up", "All done.", "Not clean."]
+        ).map((text) => ({ text, toLang: "zh-CN" })),
+      );
+    },
+  );
+
+  it("本单 Worker：数据里先有 disputeView 与自己写的说明，再断言不含 Operator 的 id 与记录的其余字段", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    // 记录带上说明原文（照 action 用例的写法）与财务确认留痕：说明是
+    // 本人写的，由本票（#1330）下发原文；raisedBy / submittedBy /
+    // confirmedBy / photoRefs 仍不出 loader。
+    await recordOwnStatement(disputed.id);
     await verdictDispute(disputed.id, { confirm: true });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
@@ -6284,6 +6542,8 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
       verdict: "payWorker",
       workerAmount: "NZ$120.00",
     });
+    // 说明只下发原文 text：toStrictEqual 锁住形状——不带 lang 等别的键。
+    expect(result.disputeStatement).toStrictEqual({ text: OWN_STATEMENT });
     const json = JSON.stringify(result);
     for (const secret of [
       "operator-1",
@@ -6291,9 +6551,7 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
       "confirmedBy",
       "reworkOrderedBy",
       "raisedBy",
-      "statement",
       "photoRefs",
-      "Hedges were not trimmed",
     ]) {
       expect(json, `响应不应含 ${secret}`).not.toContain(secret);
     }
@@ -6510,6 +6768,177 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
     expect(
       headingsWith(html, "Waiting for the Operator&#x27;s decision"),
     ).toBe(0);
+  });
+
+  // Dispute 说明（#1330，#1315 决定 B）：裁决状态卡里显示 Worker 自己写的
+  // 说明，译文与原文展开走 TranslatedText。小标题、译文、原文都按元素
+  // 断言恰好一次（#1101：不在整页 HTML 里搜词）。
+  const STATEMENT = "Hedges were not trimmed.";
+
+  /** 从指定文案的 h3 起到下一个 h3（或页面末尾）的片段：这张卡及其后
+   *  到下一张卡之前的内容，卡内断言用。 */
+  function cardFrom(html: string, heading: string): string {
+    const start = html.indexOf(`>${heading}</h3>`);
+    expect(start, `找不到卡标题 ${heading}`).toBeGreaterThan(-1);
+    const rest = html.slice(start);
+    const next = rest.indexOf("<h3", 1);
+    return next === -1 ? rest : rest.slice(0, next);
+  }
+
+  /** 小标题 <p> 的个数（文案随界面语言变；两段文案都没有正则元字符）。 */
+  function statementTitles(html: string, title: string): number {
+    return (
+      html.match(
+        new RegExp(`<p class="text-sm text-muted-foreground">${title}</p>`, "g"),
+      ) ?? []
+    ).length;
+  }
+
+  /** 一段文字在 HTML 里的位置：找不到时断言失败（indexOf 找不到返回
+   *  -1，直接比大小会空过，#1101）。 */
+  function positionOf(html: string, text: string): number {
+    const index = html.indexOf(text);
+    expect(index, `找不到文字 ${text}`).toBeGreaterThan(-1);
+    return index;
+  }
+
+  it.each([
+    ["awaiting", "disputed", "Waiting for the Operator&#x27;s decision"],
+    ["rework", "rejected", "Rework ordered"],
+    ["resolved", "disputed", "Decision confirmed"],
+  ] as const)(
+    "有说明、没有译文（en）：%s 状态卡里小标题「Your dispute statement」与说明原文各恰好一次，没有机器翻译标记",
+    async (kind, status, heading) => {
+      const html = await renderDisputeStatusPage({
+        status,
+        lang: "en",
+        disputeView:
+          kind === "resolved"
+            ? { kind: "resolved", verdict: "payWorker", workerAmount: "NZ$120.00" }
+            : { kind },
+        disputeStatement: { text: STATEMENT },
+      });
+
+      // 先断言状态卡存在且唯一，再在卡内断言说明块（#1101）。
+      expect(headingsWith(html, heading)).toBe(1);
+      const card = cardFrom(html, heading);
+      expect(statementTitles(card, "Your dispute statement")).toBe(1);
+      expect(
+        card.match(/<p class="whitespace-pre-line">Hedges were not trimmed\.<\/p>/g),
+      ).toHaveLength(1);
+      // 整页只有这一处小标题与这一处原文。
+      expect(statementTitles(html, "Your dispute statement")).toBe(1);
+      // 没有译文：不出现「机器翻译」标记和「查看原文」入口。
+      expect(html.match(/>Machine translated</g) ?? []).toHaveLength(0);
+      expect(html.match(/>Show original</g) ?? []).toHaveLength(0);
+    },
+  );
+
+  it("有译文（zh-CN）：小标题「你提交的 Dispute 说明」一次，卡里显示译文、带「机器翻译」标记，原文收进展开区", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: {
+        kind: "resolved",
+        verdict: "payWorker",
+        workerAmount: "NZ$120.00",
+      },
+      disputeStatement: { text: STATEMENT, translated: "树篱没有修剪。" },
+    });
+
+    expect(headingsWith(html, "裁决已确认")).toBe(1);
+    const card = cardFrom(html, "裁决已确认");
+    expect(statementTitles(card, "你提交的 Dispute 说明")).toBe(1);
+    // 顺序：已确认结果在前，说明块（小标题 → 译文）在后。
+    const result = positionOf(card, "全额付给你。");
+    const title = positionOf(card, "你提交的 Dispute 说明");
+    const translated = positionOf(card, "树篱没有修剪。");
+    expect(result).toBeLessThan(title);
+    expect(title).toBeLessThan(translated);
+    // 译文按元素一次；标记与「查看原文」入口各一次。
+    expect(
+      card.match(/<p class="whitespace-pre-line">树篱没有修剪。<\/p>/g),
+    ).toHaveLength(1);
+    expect(card.match(/>机器翻译</g) ?? []).toHaveLength(1);
+    expect(card.match(/>查看原文</g) ?? []).toHaveLength(1);
+    // 原文仍在 <details> 里一次（收起时浏览器折叠，SSR 输出齐全）。
+    expect(
+      card.match(/<p class="mt-1 whitespace-pre-line">Hedges were not trimmed\.<\/p>/g),
+    ).toHaveLength(1);
+  });
+
+  it("多行说明（#1328 交来）：落在带 whitespace-pre-line 的元素里，换行符保留（原文与译文都是）", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: { kind: "awaiting" },
+      disputeStatement: {
+        text: "Line one\nLine two",
+        translated: "[zh-CN] Line one\nLine two",
+      },
+    });
+
+    const card = cardFrom(html, "等待运营裁决");
+    expect(statementTitles(card, "你提交的 Dispute 说明")).toBe(1);
+    // 译文：一个 <p> 里保留 \n（不会被拆成两个元素或并成一行）。
+    expect(
+      card.match(/<p class="whitespace-pre-line">\[zh-CN\] Line one\nLine two<\/p>/g),
+    ).toHaveLength(1);
+    // 原文（展开区）同样保留换行。
+    expect(
+      card.match(/<p class="mt-1 whitespace-pre-line">Line one\nLine two<\/p>/g),
+    ).toHaveLength(1);
+    // 页面里没有把换行改成 <br> 或并成一行的版本。
+    expect(card).not.toContain("Line oneLine two");
+    expect(card).not.toContain("Line one<br");
+  });
+
+  it("说明里带 HTML（#1330 验收）：原文与译文都按文本转义输出，不生成标签", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: { kind: "awaiting" },
+      disputeStatement: {
+        text: "<script>alert(1)</script><b>bold</b>",
+        translated: '<img src=x onerror="alert(2)">',
+      },
+    });
+
+    const card = cardFrom(html, "等待运营裁决");
+    expect(statementTitles(card, "你提交的 Dispute 说明")).toBe(1);
+    expect(card).toContain(
+      "&lt;script&gt;alert(1)&lt;/script&gt;&lt;b&gt;bold&lt;/b&gt;",
+    );
+    expect(card).toContain("&lt;img src=x onerror=");
+    expect(card).not.toContain("<script>");
+    expect(card).not.toContain("<b>bold");
+    expect(card).not.toContain("<img src=x");
+  });
+
+  it("没有说明（disputeStatement 为 null）：状态卡恰好一张，卡里没有小标题", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "en",
+      disputeView: { kind: "awaiting" },
+    });
+
+    // 先断言目标存在且唯一，再断言它不带说明块（#1101）。
+    expect(
+      headingsWith(html, "Waiting for the Operator&#x27;s decision"),
+    ).toBe(1);
+    expect(statementTitles(html, "Your dispute statement")).toBe(0);
+    expect(html.match(/>Machine translated</g) ?? []).toHaveLength(0);
+  });
+
+  it("没有说明（zh-CN）：同样没有小标题", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "rejected",
+      lang: "zh-CN",
+      disputeView: { kind: "rework" },
+    });
+
+    expect(headingsWith(html, "已要求返工")).toBe(1);
+    expect(statementTitles(html, "你提交的 Dispute 说明")).toBe(0);
   });
 });
 

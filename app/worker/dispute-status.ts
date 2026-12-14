@@ -1,10 +1,12 @@
 // Worker 工单详情页的 Dispute 裁决状态视图（#1214，#430 拆 2/2）：纯函数
 // 从 Assignment、Dispute 记录与 Job 价格算出页面要显示的状态种类与
 // Worker 份额，loader 只下发算好的结果（金额在路由层 formatNzd 成串再
-// 下发；整条记录不下发——raisedBy、statement、Operator 的 id 都不出
-// loader）。判定顺序不能换：资金类裁决经财务确认后 Assignment 仍停在
-// disputed（#22 决定 2A），结案只能看记录的 resolvedAt（GLOSSARY
-// 「Dispute」：裁决为终局），所以 resolved 必须排在 status 判断之前。
+// 下发；整条记录不下发——raisedBy、photoRefs、Operator 的 id 都不出
+// loader。记录里的说明 statement 不进这个视图：Worker 自己写的那一份由
+// 路由另成一个键下发，#1330）。判定顺序不能换：资金类裁决经财务确认后
+// Assignment 仍停在 disputed（#22 决定 2A），结案只能看记录的
+// resolvedAt（GLOSSARY「Dispute」：裁决为终局），所以 resolved 必须排在
+// status 判断之前。
 import { disputeSettlementEntries } from "../core/dispute";
 import type { DisputeRecord, MoneyVerdictKind } from "../core/dispute";
 import type { Assignment, Job } from "../core/ports";
@@ -24,7 +26,8 @@ export type WorkerDisputeView =
     };
 
 /** loader 下发给页面的形状：resolved 的金额已在服务端 formatNzd 成串
- *  （组件不格式化；无 Date、无记录原文，写法同 pendingVariation）。 */
+ *  （组件不格式化；无 Date，除算好的金额外不带记录里的别的字段，写法同
+ *  pendingVariation）。 */
 export type WorkerDisputeViewData =
   | { readonly kind: "awaiting" }
   | { readonly kind: "rework" }

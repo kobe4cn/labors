@@ -152,12 +152,13 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.tiers.error.newcomerLocked": "新人是兜底 Tier，不能设门槛。",
   "operator.tiers.error.notMonotonic": "高一档的门槛不能低于低一档。",
   // 打款页 1/3（#374）：统计卡、历史表格与财务门禁；批次抽屉在后续子票。
-  // 2/3（#375）加执行按钮、确认弹窗与网关未接入提示。
+  // 2/3（#375）加执行按钮与确认弹窗。5/10（#1309，ADR 0015）去掉网关未接入
+  // 提示和「测试打款」徽章：生产环境也能执行打款、生成「待转账」批次，
+  // 缺银行账户的 Worker 单独列出。
   "operator.payouts.metaTitle": "打款与对账 · Labors",
   "operator.payouts.title": "打款与对账",
   "operator.payouts.description":
     "把所有已验收、未打款的工单价格一次打给对应工人。",
-  "operator.payouts.testMode": "测试打款",
   "operator.payouts.stat.payableTotal": "待打款总额",
   "operator.payouts.stat.workerCount": "待打款工人",
   "operator.payouts.stat.lastPayoutAt": "上次打款",
@@ -181,11 +182,11 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.confirm.recoveredTotal": "扣回 Recovery：",
   "operator.payouts.confirm.payPrefix": "实付总额：",
   "operator.payouts.confirm.buttonPrefix": "确认打款 ",
-  "operator.payouts.paymentsUnavailable.title": "打款暂未开放",
-  "operator.payouts.paymentsUnavailable.body":
-    "支付网关尚未接入，暂不能执行打款。",
-  "operator.payouts.error.paymentsUnavailable":
-    "支付网关不可用，本次打款未执行。",
+  // 有应付但没有银行账户的 Worker（ADR 0015）：不进本次批次，也不计入
+  // 上面的数字；页面只列名字。
+  "operator.payouts.missingBankAccount.title": "缺银行账户",
+  "operator.payouts.missingBankAccount.description":
+    "这些工人有待打款余额，但没有填写银行账户，不计入本次打款；补填后随下一次打款一起转出。",
   "operator.payouts.error.nothingToPay":
     "当前没有待打款余额，可能已有人完成了本次打款，请刷新查看最新批次。",
   "operator.payouts.error.payoutFailed": "打款失败，请查看日志后重试。",
@@ -196,6 +197,12 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.drawer.column.paid": "实付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "实付合计",
+  // 批次行的转账状态（#1307）：财务登记结果（#1311）前是「待转账」；
+  // #1307 之前的批次没有状态，显示「—」。
+  "operator.payouts.lineStatus.header": "状态",
+  "operator.payouts.lineStatus.pending": "待转账",
+  "operator.payouts.lineStatus.paid": "已转账",
+  "operator.payouts.lineStatus.failed": "失败",
   // 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：财务 Operator 用
   // 平台自有资金单笔手动发放（ADR 0006），不属于任何工单价格（ADR 0004
   // 边界 2）。Worker id 用文本框输入（#161 decided，没有工人列表接口）；

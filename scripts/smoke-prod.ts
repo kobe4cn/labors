@@ -4,8 +4,9 @@
 //      的 allowedActionOrigins）；
 //   2. NODE_ENV=production 在随机空闲端口起两个正常服务：APP_ORIGIN 正常
 //      的、显式设为空串的；另验证 AWS_SMS_* 缺一项的服务启动即退出
-//      （#901）；服务都配假 AWS_SMS_* 凭据（#796 生产要求配齐），CI 不
-//      需要真实 AWS 凭据，也不会真发短信；
+//      （#901），生产设了支付替身开关 PAYMENT_GATEWAY 的服务同样启动即
+//      退出（#1352）；服务都配假 AWS_SMS_* 凭据（#796 生产要求配齐），CI
+//      不需要真实 AWS 凭据，也不会真发短信；
 //   3. 用 Host: app.example、X-Forwarded-Proto: https、Origin 头模拟代理
 //      转发来的浏览器请求（服务端不信任 X-Forwarded-*，这里只为还原场景）。
 //
@@ -79,6 +80,8 @@ const EVIL_ORIGIN = "https://evil.example";
 const HOST_HEADER = "app.example";
 /** 写死的测试密钥：不能等于 secret.server.ts 的开发回退值（生产会拒绝）。 */
 const SMOKE_SESSION_SECRET = "smoke-prod-test-session-secret";
+/** [6/10] 给生产服务设的支付替身开关的值：带标记，断言日志不回显它。 */
+const SMOKE_FAKE_GATEWAY_MARKER = "smoke-payment-gateway-marker";
 
 const failures: string[] = [];
 const servers: ProdServer[] = [];
@@ -229,14 +232,18 @@ class ProdServer {
           // marketplace.server 的 readStripeEnv 在缺键时会读本地 .env；
           // 配了假值（sk_test_/pk_test_ 测试密钥）生产发布要能走收款分支，
           // 必须同时给 STRIPE_ALLOW_TEST_KEYS=true 显式放行测试密钥并配
-          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[8/9] / [9/9]
-          // 期望 400 的用例全挂。假密钥只会被 [8/9] / [9/9] 的 400 用例
+          // STRIPE_WEBHOOK_SECRET，否则 #1179 起发布会 503，[9/10] / [10/10]
+          // 期望 400 的用例全挂。假密钥只会被 [9/10] / [10/10] 的 400 用例
           // 碰到，两条分别在 Core 的 Category 校验和表单层的字符校验就被
           // 拒，不会真连 Stripe。
           STRIPE_SECRET_KEY: "sk_test_smoke_fake",
           STRIPE_PUBLISHABLE_KEY: "pk_test_smoke_fake",
           STRIPE_ALLOW_TEST_KEYS: "true",
           STRIPE_WEBHOOK_SECRET: "whsec_smoke_fake",
+          // PAYMENT_GATEWAY 显式置空（#1352，#1302 的 D1）：它是只给 Vitest 的
+          // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
+          // 开发者 shell 里有没有导出它的影响；[6/10] 用 envOverrides 显式设。
+          PAYMENT_GATEWAY: "",
           ...envOverrides,
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -912,7 +919,7 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
     // 断言放在所有请求之后：hasLogged 查的是启动以来的全部输出。%00 被
     // isPlausibleId 挡下、查库都发生不了，这些回显都不该出现；#327 后 PG
     // 错误日志也只输出 SQLSTATE 等结构化字段。不断言「没有任何错误日志」：
-    // [3/9] 里 /login 在没有 DATABASE_URL 的环境打出 500，也在日志里。
+    // [3/10] 里 /login 在没有 DATABASE_URL 的环境打出 500，也在日志里。
     check(
       "服务端日志不回显 %00 的参数值",
       !server.hasLogged("\x00") &&
@@ -1098,14 +1105,14 @@ async function checkPublishInvalidCharacters(port: number): Promise<void> {
 async function main(): Promise<void> {
   const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-  console.log("[1/9] npm run build（APP_ORIGIN=https://app.example）");
+  console.log("[1/10] npm run build（APP_ORIGIN=https://app.example）");
   const build = await run("npm", ["run", "build"], { ...process.env, APP_ORIGIN });
   if (!build.ok) {
     failures.push(`构建失败（退出码非 0）：\n${build.output}`);
     return;
   }
 
-  console.log("[2/9] 检查构建产物的 allowedActionOrigins");
+  console.log("[2/10] 检查构建产物的 allowedActionOrigins");
   const bundle = await readFile(join(ROOT, "build", "server", "index.js"), "utf8");
   check(
     "构建产物导出的 allowedActionOrigins 包含 app.example",
@@ -1114,7 +1121,7 @@ async function main(): Promise<void> {
       + "这种产物配上运行时设置的 APP_ORIGIN 会让同站 POST /login 被框架 CSRF 检查以 400 拒绝",
   );
 
-  console.log(`[3/9] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
+  console.log(`[3/10] APP_ORIGIN 正常的服务（${hasDatabase ? "带 DATABASE_URL" : "没有 DATABASE_URL"}）`);
   const port = await freePort();
   const normal = await ProdServer.start("server(APP_ORIGIN=https://app.example)", port, APP_ORIGIN);
 
@@ -1311,7 +1318,7 @@ async function main(): Promise<void> {
     }
   }
 
-  console.log('[4/9] APP_ORIGIN 为空串的服务');
+  console.log('[4/10] APP_ORIGIN 为空串的服务');
   const emptyPort = await freePort();
   const empty = await ProdServer.start('server(APP_ORIGIN="")', emptyPort, "");
   const logoutNoAppOrigin = await postForm(emptyPort, "/logout", { Origin: APP_ORIGIN });
@@ -1326,7 +1333,7 @@ async function main(): Promise<void> {
     empty.log(),
   );
 
-  console.log('[5/9] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
+  console.log('[5/10] AWS 短信缺一项配置的服务（#901：缺配置启动即退出）');
   const missingSmsPort = await freePort();
   const missingSms = await ProdServer.startExpectingExit(
     'server(AWS_SMS_SECRET_ACCESS_KEY="")',
@@ -1356,16 +1363,41 @@ async function main(): Promise<void> {
     missingSms.log(),
   );
 
-  console.log("[6/9] 地址泄露检查（#203，Grab 前后各一遍）");
+  console.log("[6/10] 生产设了支付替身开关的服务（#1352：设了 PAYMENT_GATEWAY 启动即退出）");
+  const fakeGatewayPort = await freePort();
+  const fakeGateway = await ProdServer.startExpectingExit(
+    `server(PAYMENT_GATEWAY="${SMOKE_FAKE_GATEWAY_MARKER}")`,
+    fakeGatewayPort,
+    APP_ORIGIN,
+    // 其余配置都是能正常启动的假值，只多设支付替身开关。
+    { PAYMENT_GATEWAY: SMOKE_FAKE_GATEWAY_MARKER },
+  );
+  check(
+    "生产设了 PAYMENT_GATEWAY 时 Web 服务启动即退出（退出码非 0，#1352）",
+    fakeGateway.exitCode !== null && fakeGateway.exitCode !== 0,
+    `期望非 0 退出码，实际 ${fakeGateway.exitCode}`,
+  );
+  check(
+    "该服务的日志里点名 PAYMENT_GATEWAY",
+    fakeGateway.hasLogged("生产环境不允许设置 PAYMENT_GATEWAY"),
+    fakeGateway.log(),
+  );
+  check(
+    "日志不含开关的值",
+    !fakeGateway.hasLogged(SMOKE_FAKE_GATEWAY_MARKER),
+    fakeGateway.log(),
+  );
+
+  console.log("[7/10] 地址泄露检查（#203，Grab 前后各一遍）");
   await checkAddressLeak(port);
 
-  console.log("[7/9] %00 id 检查（#281 的验收 4）");
+  console.log("[8/10] %00 id 检查（#281 的验收 4）");
   await checkMalformedIds(port, normal);
 
-  console.log("[8/9] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
+  console.log("[9/10] 发布页 400 检查（#1010：生产配了假 Stripe 密钥）");
   await checkPublishUnknownCategory(port);
 
-  console.log("[9/9] 发布页字符校验检查（#525：%FF / RLO / ZWSP）");
+  console.log("[10/10] 发布页字符校验检查（#525：%FF / RLO / ZWSP）");
   await checkPublishInvalidCharacters(port);
 }
 

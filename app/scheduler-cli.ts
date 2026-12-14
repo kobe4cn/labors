@@ -6,7 +6,9 @@
 // scheduler.server.ts（测试只测那份）。
 //
 // 需要的环境变量：DATABASE_URL 与照片存储（S3_* 或 PHOTO_DIR）；不需要
-// SESSION_SECRET、APP_ORIGIN。运行中收到 SIGTERM / SIGINT 时优雅退出
+// SESSION_SECRET、APP_ORIGIN。启动第一步是外部服务配置的统一判定（#1352，
+// 规则在 app/config/external-services.ts）：不通过就打印点名变量的错误、
+// 退出码 1，此时还没连库、没起定时器。运行中收到 SIGTERM / SIGINT 时优雅退出
 // （#789）：createShutdown 先停 LISTEN 连接（独立 Client，不在
 // closeServerRepository 关的池里）、停表、等在飞的一轮（最多 25 秒）、
 // 关连接池后 exit(0)，超时则记一行日志后 exit(1)；连库检查或首次 LISTEN
@@ -15,9 +17,12 @@
 //
 // 一律相对路径 import：本文件由 vite.scheduler.config.ts 以 SSR 入口打包
 // （tsconfigPaths 已开，但入口保持相对路径更直观）。
+import { assertExternalServices } from "./config/external-services";
+import { startupEnv } from "./config/startup-env.server";
 import { getServerMarketplace } from "./core/marketplace.server";
 import { createPgListener } from "./db/pg-listener";
 import { closeServerRepository, getServerPool } from "./db/repository.server";
+import { isProduction } from "./env.server";
 import {
   bootSchedulerWithListener,
   checkDatabase,
@@ -25,6 +30,10 @@ import {
 } from "./scheduler.server";
 
 async function main(): Promise<void> {
+  // 外部服务配置的统一启动判定（#1352）放在最前面：不通过时由文件末尾的
+  // catch 打印错误信息（只含变量名，不含值）、退出码 1，此时还没有任何
+  // 副作用。判定不缓存，每次进程启动现算。
+  assertExternalServices({ production: isProduction(), env: startupEnv() });
   const intervalMs = parseAdvanceIntervalMs(process.env.ADVANCE_INTERVAL_MS);
   // 启动前先组装一次 marketplace（读 DATABASE_URL、照片存储等配置）：配置
   // 缺失时立即以退出码 1 失败，让容器重启或告警，而不是常驻后每轮只记错误

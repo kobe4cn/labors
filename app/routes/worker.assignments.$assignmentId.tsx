@@ -53,7 +53,7 @@ import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { capturedAtByRef } from "../core/photo-captured-at";
 import { abandonmentSeverity } from "../core/reliability";
-import type { Assignment, GeoFix } from "../core/ports";
+import type { Assignment, GeoFix, LocalizedText } from "../core/ports";
 import {
   getServerDisputes,
   getServerMarketplace,
@@ -211,11 +211,17 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 共用这次读取，不读两次；没进过的不读。
   // 裁决状态（#1214）：判定用 disputedAt 不是 status——Rework 后单子回到
   // rejected、disputedAt 保留（GLOSSARY「Dispute」：每个 Assignment 至多
-  // 一次），这时也要显示「已要求返工」。记录不下发：raisedBy、statement、
-  // Operator 的 id 都不出 loader，页面只拿算好的 disputeView（金额已在
-  // 服务端 formatNzd 成串）。
+  // 一次），这时也要显示「已要求返工」。记录整体不下发：raisedBy、
+  // photoRefs、Operator 的 id 都不出 loader，页面只拿算好的 disputeView
+  //（金额已在服务端 formatNzd 成串）。
   let canRate = isRatable(assignment);
   let disputeView: WorkerDisputeViewData | null = null;
+  // Worker 自己写的 Dispute 说明（#1330，#1315 决定 B）：裁决状态卡里按
+  // 阅读者语言显示译文、原文可展开。只认发起 Dispute 的就是本人
+  //（raisedBy === user.id）且记录带说明的；第二次打回自动进的 Dispute
+  // 没有记录、照片上传失败时记录里没有说明，都是 undefined（页面不显示
+  // 这一块）。整条记录不下发，译文在下面与别的用户内容一起串行取。
+  let ownStatement: LocalizedText | undefined = undefined;
   if (assignment.disputedAt !== undefined) {
     const dispute = await disputes.get(assignment.id);
     canRate = isRatable(assignment, dispute);
@@ -228,6 +234,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       };
     } else if (view !== null) {
       disputeView = view;
+    }
+    if (dispute?.raisedBy === user.id && dispute.statement !== undefined) {
+      ownStatement = dispute.statement;
     }
   }
   // 发起 Dispute 的入口（#1213）：只在 rejected 且从未进过 Dispute
@@ -340,6 +349,19 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       photos: rejection.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
     };
   }
+  // Worker 自己写的 Dispute 说明（#1330）：按阅读者语言取译文，排在打回
+  // 原因之后串行 await（#806）；没有说明时不调翻译。只下发原文 text 与
+  // 译文，译文缺省时不留键（写法同 #810）。
+  let disputeStatement: { text: string; translated?: string } | null = null;
+  if (ownStatement !== undefined) {
+    const translatedStatement = await translateContent(ownStatement, lang);
+    disputeStatement = {
+      text: ownStatement.text,
+      ...(translatedStatement === undefined
+        ? {}
+        : { translated: translatedStatement }),
+    };
+  }
   const byRef = capturedAtByRef(assignment);
   return {
     lang,
@@ -385,6 +407,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     canRate,
     canRaiseDispute,
     disputeView,
+    disputeStatement,
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
@@ -1014,7 +1037,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, disputeStatement, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1448,14 +1471,19 @@ export default function WorkerAssignmentPage() {
       )}
       {/* 裁决状态卡（#1214）：Worker 视角的 Dispute 状态，与上面的发起卡
           天然互斥（发起卡要求 disputedAt 为空，本卡要求有 disputedAt）。
-          loader 只下发算好的 disputeView（金额已格式化成串），记录原文
-          （statement / raisedBy）与 Operator 的 id 都不出 loader。
+          loader 只下发算好的 disputeView（金额已格式化成串），不整条下发
+          记录：raisedBy、photoRefs 与 Operator 的 id 都不出 loader。
           rework 时返工凭证表单（status === "rejected" 的 evidence 表单）
-          照常显示，打回卡也不隐藏（Rework 不新增打回条目，#548）。 */}
+          照常显示，打回卡也不隐藏（Rework 不新增打回条目，#548）。
+          卡内在结果文案之后显示 Worker 自己写的 Dispute 说明
+          （#1330，#1315 决定 B）：awaiting / rework / resolved 都显示，
+          loader 只在发起人是本人且有说明时下发（否则 null，不渲染）。
+          TranslatedText 自带 whitespace-pre-line，换行保留；根节点是块级
+          元素，外层用 div。 */}
       {disputeView !== null && (
         <Card>
           <h3 className="text-base font-semibold">{disputeHeading}</h3>
-          <div className="mt-3 text-sm text-foreground">
+          <div className="mt-3 flex flex-col gap-3 text-sm text-foreground">
             {disputeView.kind === "resolved" && (
               <p>
                 {resolvedText}
@@ -1463,6 +1491,18 @@ export default function WorkerAssignmentPage() {
                   {t(lang, "worker.assignment.dispute.status.final")}
                 </span>
               </p>
+            )}
+            {disputeStatement !== null && (
+              <div className="flex flex-col gap-1">
+                <p className="text-sm text-muted-foreground">
+                  {t(lang, "worker.assignment.dispute.status.statementTitle")}
+                </p>
+                <TranslatedText
+                  lang={lang}
+                  original={disputeStatement.text}
+                  translated={disputeStatement.translated}
+                />
+              </div>
             )}
           </div>
         </Card>

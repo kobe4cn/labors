@@ -10,7 +10,7 @@
 // #232 起 Worker / Requester 的后续动作由 support/flow 夹具代做（Worker 端
 // Check-in / Evidence 的 UI 已由 #320 落地、有自己的真实用例；#239 起
 // Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
-// 按钮）也走 UI）。Payout 的执行由夹具代做（#376：生产页面没有执行
+// 按钮）也走 UI）。Payout 也走 UI（#1309）：财务二次确认后执行（#375 的执行
 // 按钮），打款页统计与历史行抽屉有真实断言。
 import {
   expect,
@@ -47,7 +47,6 @@ import {
   rejectVariation,
   proposeVariation,
   proposeVariationWithNoteEn,
-  runE2ePayout,
   seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
@@ -3536,7 +3535,7 @@ test.describe.serial("主链路", () => {
     await expect(shown("NZ$6.30")).toBeVisible();
 
     // 5. 批准（#602）：UI 按钮要网关，由测试进程直调真实
-    //    approveVariation（同 runE2ePayout 的先例），断言批准后的展示：
+    //    approveVariation（support/flow 夹具的通行做法），断言批准后的展示：
     //    Job 价格 NZ$120.00、发布时 Service Fee NZ$6.30、已批准的追加
     //    金额 NZ$50.00、追加的 Service Fee NZ$2.50 四行分开，没有合并成
     //    一个数（ADR 0004 第 4 条）；待批准卡与按钮都消失。
@@ -5271,9 +5270,11 @@ test.describe.serial("主链路", () => {
 
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
-  //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），统计卡
-  // 数值由此断言；执行打款按钮已加（#375）、生产网关未接入时隐藏；
-  // 批次抽屉与夹具执行的 Payout 在 #376 的用例里。
+  //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），但
+  // worker-1 还没有银行账户：没有银行账户的 Worker 不入批（#1309，
+  // ADR 0015），统计卡只算入批的行，此刻是 0；worker-1 单列在「缺银行
+  // 账户」提示里，Run payout 不可用。页面执行的 Payout 与批次抽屉在
+  // #376 的用例里。
   test("Payout 页：general Operator 403，finance 看到统计卡与空历史（#374）", async () => {
     const page = operatorPage!;
     // operator-2（general，前面 Category 用例已登录）：403 错误页。
@@ -5283,13 +5284,15 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "You don't have access to this page" }),
     ).toBeVisible();
 
-    // operator-1（finance）：只读视图。h1 的可访问名含「Test payout」
-    // 徽章，在 h1 里按文本取标题部分。
+    // operator-1（finance）。h1 的可访问名就是标题：「测试打款」徽章已删
+    //（#1309，Run payout 在生产环境也建真实的批次）。
     await login(page, "+64210000004", "/operator/payouts");
     await expect(
-      page
-        .getByRole("heading", { level: 1 })
-        .getByText("Payouts & reconciliation"),
+      page.getByRole("heading", {
+        level: 1,
+        name: "Payouts & reconciliation",
+        exact: true,
+      }),
     ).toBeVisible();
     // #1292（票面验收 1）：finance 的侧栏同样有 Dispute 入口；当前页是
     // Payouts，Dispute 项不高亮。
@@ -5302,16 +5305,27 @@ test.describe.serial("主链路", () => {
     await expect(
       financeNav.getByRole("link", { name: "Dispute", exact: true }),
     ).not.toHaveAttribute("aria-current", "page");
-    await expect(page.getByText("Test payout")).toBeVisible();
-
-    // 三张统计卡：待打款总额 NZ$120.00、待打款 Worker 1、上次打款占位。
+    // 三张统计卡只算入批的行（有银行账户的 Worker）：worker-1 此刻不在
+    // 其中，待打款 NZ$0.00、Worker 0；上次打款占位。数值按卡片里的第二个
+    //<p> 取，不按文本找 0 / 1。
     const cards = page.locator("div.grid > div");
     await expect(cards).toHaveCount(3);
-    await expect(cards.nth(0)).toContainText("NZ$120.00");
-    await expect(cards.nth(1)).toContainText("1");
-    await expect(cards.nth(2)).toContainText("—");
+    await expect(cards.nth(0).locator("p").nth(1)).toHaveText("NZ$0.00");
+    await expect(cards.nth(1).locator("p").nth(1)).toHaveText("0");
+    await expect(cards.nth(2).locator("p").nth(1)).toHaveText("—");
 
-    // 历史表格空状态（生产网关未接，也跑不了真的 Payout）。
+    // 有应付、没有银行账户的 Worker 单列在提示里：worker-1 一人（第一张
+    // Job 的应付还留在 PAYABLE），Run payout 不可用。
+    const missing = page
+      .getByRole("alert")
+      .filter({ hasText: "Missing bank account" });
+    await expect(missing).toHaveCount(1);
+    await expect(missing.getByRole("listitem")).toHaveText(["Worker 1"]);
+    const runButton = page.getByRole("button", { name: "Run payout" });
+    await expect(runButton).toBeVisible();
+    await expect(runButton).toBeDisabled();
+
+    // 历史表格空状态（第一笔 Payout 到 #376 的用例才执行）。
     await expect(
       page.getByRole("heading", { name: "Payout history" }),
     ).toBeVisible();
@@ -5432,49 +5446,67 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
-  // #375（执行打款）：e2e 服务跑在生产模式，支付网关未接入（#235 决定
-  // A1：fake 网关不进生产，也不为 e2e 开假开关），所以这里只测未接入
-  // 路径：按钮隐藏 + 网关提示；直接 POST 被 503 挡在写库之前。可点的
-  // 二次确认流程走不到生产，由 Browser check 在开发服务上覆盖。
-  test("Payout 页：网关未接入时无执行按钮，POST 503 且不写库（#375）", async () => {
+  // #376（历史行抽屉 + 页面执行的 Payout；原 #375 的执行打款并到这里）：
+  // #1309 起生产构建也渲染「Run payout」，且不再因支付网关未接入而 503
+  //（ADR 0015：只给有银行账户的 Worker 建「待转账」批次、账本记
+  // PAYOUT_PENDING，不调网关），所以打款走真实的页面流程：二次确认弹窗
+  // 写明 Worker 数与实付，确认后 POST 建批。此前主链路只有第一张 Job
+  //（12000 分）被验收，worker-1 带 #334 用例记下的 1234 分 Recovery：批次
+  // 行里 worker-1 的「实付 + 扣回」= Job 价格，证明验收不扣 Retention
+  //（ADR 0004）、扣回只在 Payout 时发生。worker-1 的银行账户由测试进程
+  // 直接写库（账号合法、虚构；页面填写走 #1306 的用例）。
+  test("Payout 页：Run payout 二次确认后生成待转账批次，历史行与抽屉按批次行显示（#375、#376、#1308、#1309）", async () => {
     const page = operatorPage!;
-    // operator-1（finance，#374 用例末已登录）。
+    // operator-1（finance，#374 用例末已登录；发码 60 秒限频，不再登录）。
+    await repo.saveWorkerBankAccount(
+      {
+        userId: "worker-1",
+        accountName: "Worker 1",
+        accountNumber: "12-3456-0000001-000",
+      },
+      new Date(),
+    );
+
+    // 有了银行账户：「缺银行账户」提示消失，Run payout 可用。
     await page.goto("/operator/payouts");
     await expect(
-      page.getByRole("button", { name: "Run payout" }),
+      page
+        .getByRole("alert")
+        .filter({ hasText: "Missing bank account" }),
     ).toHaveCount(0);
-    await expect(page.getByText("Payouts not available yet")).toBeVisible();
+    const runButton = page.getByRole("button", { name: "Run payout" });
+    await expect(runButton).toBeEnabled();
 
-    // 直接 POST（与 UI 提交同形，带同源 Origin）：503，payouts 与账本都不写。
+    // 二次确认弹窗（#375 人工决定 2）：Worker 数、应付与扣回分开列，实付
+    // 是两者之差，确认按钮也写实付。
     const payoutsBefore = await repo.listPayouts();
-    const ledgerBefore = (await repo.listLedgerEntries()).length;
-    const origin = new URL(page.url()).origin;
-    const response = await page.request.post("/operator/payouts", {
-      headers: { Origin: origin },
-    });
-    expect(response.status()).toBe(503);
-    expect(await repo.listPayouts()).toEqual(payoutsBefore);
-    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
-  });
+    await runButton.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByText("Workers to pay: 1")).toBeVisible();
+    await expect(dialog.getByText("Payable: NZ$120.00")).toBeVisible();
+    await expect(dialog.getByText("Recovery deducted: -NZ$12.34")).toBeVisible();
+    await expect(dialog.getByText("Actual payout: NZ$107.66")).toBeVisible();
+    await dialog
+      .getByRole("button", { name: "Confirm payout NZ$107.66" })
+      .click();
 
-  // #376（历史行抽屉 + 夹具执行的 Payout）：生产构建没有「执行打款」
-  // 按钮（#235 决定 A1：fake 网关不进生产），打款由夹具直调 runPayout
-  //（真实账本 / 批次落库）。此前主链路只有第一张 Job（12000 分）被验收，
-  // worker-1 带 #334 用例记下的 1234 分 Recovery：批次行里 worker-1 的
-  //「实付 + 扣回」= Job 价格，证明验收不扣 Retention（ADR 0004）、扣回
-  // 只在 Payout 时发生。
-  // #1308 起 runPayout 不调网关，只给有银行账户的 Worker 建「待转账」
-  // 批次、账本记 PAYOUT_PENDING（ADR 0015）：金额按批次行断言（查库）。
-  // 历史行和抽屉还读旧批次的 jsonb lines，按批次行显示由 #1309 做，在
-  // 那之前新批次的历史行是 0 个 Worker（过渡态），这里只断言抽屉开合。
-  test("Payout 页：执行一次打款后生成待转账批次，历史行抽屉可开合（#376、#1308）", async () => {
-    const page = operatorPage!;
-    // operator-1（finance，#375 用例前已登录；发码 60 秒限频，不再登录）。
-    const payout = await runE2ePayout("operator-1");
+    // 等提交回合完成（历史表格在 loader 重读到新批次后才出现），再查库；
+    // 这里过早 goto 会打断还没发出的提交 POST（同 Cancel job 用例）。
+    await expect(page.getByText("No payouts yet.")).toHaveCount(0);
+
+    // 恰好新建一批，由页面上点确认的 operator-1 执行。
+    const created = (await repo.listPayouts()).filter(
+      (payout) => !payoutsBefore.some((before) => before.id === payout.id),
+    );
+    expect(created).toHaveLength(1);
+    const payout = created[0]!;
+    expect(payout.operatorId).toBe("operator-1");
 
     // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
     // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
-    // PAIDOUT（财务登记转账后才转入，#1311）。
+    // PAIDOUT（财务登记转账后才转入，#1311）。批次行带完整账号快照——
+    // 下面「页面不含账号」的断言以它为对照。
     const lines = (await repo.listPayoutLines()).filter(
       (line) => line.payoutId === payout.id,
     );
@@ -5484,6 +5516,7 @@ test.describe.serial("主链路", () => {
       status: "pending",
       amount: 10_766,
       recovered: 1_234,
+      accountNumber: "12-3456-0000001-000",
     });
     const workerEntries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.to === "PAIDOUT:worker-1" || entry.to === "PAYOUT_PENDING:worker-1",
@@ -5499,13 +5532,15 @@ test.describe.serial("主链路", () => {
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("NZ$0.00");
 
-    // 历史表格新增本次批次的一行；点开后抽屉能开能关（抽屉里也有
-    // 表格，行定位限定在历史小节内）。
+    // 历史表格新增本次批次的一行：按批次行显示 1 个 Worker，合计 = 实付。
+    // 点开后抽屉能开能关（抽屉里也有表格，行定位限定在历史小节内）。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
     const historyRow = historySection.locator("tbody tr").first();
     await expect(historyRow).toBeVisible();
+    await expect(historyRow.getByRole("cell").nth(2)).toHaveText("1");
+    await expect(historyRow.getByRole("cell").nth(3)).toHaveText("NZ$107.66");
     await historyRow.click();
 
     const drawer = page.getByRole("dialog");
@@ -5513,6 +5548,19 @@ test.describe.serial("主链路", () => {
     await expect(
       drawer.getByRole("heading", { name: "Payout detail" }),
     ).toBeVisible();
+
+    // worker-1 一行按批次行显示（#1309）：实付、扣回、状态「待转账」。
+    const workerRow = drawer.getByRole("row").filter({ hasText: "Worker 1" });
+    await expect(workerRow).toHaveCount(1);
+    await expect(workerRow.getByRole("cell")).toHaveText([
+      "Worker 1",
+      "NZ$107.66",
+      "NZ$12.34",
+      "Pending transfer",
+    ]);
+    // 批次行带完整银行账号快照，打款页不下发（#1310、#1313 才用）：整页
+    // 不含账号的数字段。
+    expect(await page.content()).not.toContain("0000001");
 
     // Esc 关抽屉；再点开用关闭按钮关。
     await page.keyboard.press("Escape");
@@ -5553,10 +5601,9 @@ test.describe.serial("主链路", () => {
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
 
-    // 生产构建（网关未接入）不渲染执行按钮（#235 决定 A1）。
-    await expect(
-      page.getByRole("button", { name: "Run payout" }),
-    ).toHaveCount(0);
+    // 生产构建也渲染执行按钮（#1309，不再看网关）；应付已清零，此刻不可用。
+    await expect(runButton).toBeVisible();
+    await expect(runButton).toBeDisabled();
   });
 
   // 免责退出（#1065，#403 拆 2/2 的支线、#963 起 Job 同事务转
@@ -6084,8 +6131,8 @@ test.describe.serial("主链路", () => {
     const mask = page.getByText("12-••••-•••••67-00", { exact: true });
 
     // 起点：单跑（-g 过滤）时种子没有银行账户，卡片显示「未填写」；
-    // 跑完整主链路时，前面的 Payout 用例已经由 runE2ePayout 给 worker-1
-    // 存过一份账户（#1308，掩码 …01-000），卡片显示「已保存」。两种起点
+    // 跑完整主链路时，前面的 Payout 用例已经在本页给 worker-1 存过一份
+    // 账户（#1309，掩码 …01-000），卡片显示「已保存」。两种起点
     // 都不含本用例要保存的掩码。
     await expect(
       page
@@ -6793,6 +6840,66 @@ test.describe.serial("主链路", () => {
     );
     await expect(
       page.getByRole("heading", { level: 2, name: "Dispute statement" }),
+    ).toBeVisible();
+  });
+
+  // #1330（票面 Browser check）：Worker 详情页的裁决状态卡里显示 Worker
+  // 自己写的 Dispute 说明。排在 #1213 / #810 之后：复用同一条 Dispute
+  //（worker-2 发起、说明是英文原文）；此刻单子未裁决，裁决卡是「等待运营
+  // 裁决」。只读页面不加状态。E2E 没配翻译 Key：zh-CN 阅读者看到的也是
+  // 英文原文，不出现「机器翻译」标记（配 Key 的分支由路由 / 渲染测试覆
+  // 盖）。断言完切回 en，不把语言偏好漏给后面的用例（#898 按英文断言）。
+  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和原文，无 Key 时没有机器翻译标记（#1330）", async () => {
+    const statement =
+      "The work was finished as described; the marks were there before.";
+    const page = worker2Page!;
+
+    // en：小标题与说明原文都在裁决卡里（卡 = 标题的父元素），各一次。
+    await page.goto(`/worker/assignments/${raiseDisputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { name: "Waiting for the Operator's decision" }),
+    ).toBeVisible();
+    const enCard = page
+      .getByRole("heading", { name: "Waiting for the Operator's decision" })
+      .locator("..");
+    await expect(
+      enCard.getByText("Your dispute statement", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      enCard.getByText(statement, { exact: true }),
+    ).toBeVisible();
+    await expect(enCard.getByText("Machine translated")).toHaveCount(0);
+
+    // zh-CN：小标题换成中文，说明原文照常显示，没有「机器翻译」与
+    // 「查看原文」（没有译文）。
+    await switchLang(
+      page,
+      "zh-CN",
+      `/worker/assignments/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { name: "等待运营裁决" }),
+    ).toBeVisible();
+    const zhCard = page
+      .getByRole("heading", { name: "等待运营裁决" })
+      .locator("..");
+    await expect(
+      zhCard.getByText("你提交的 Dispute 说明", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      zhCard.getByText(statement, { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText("机器翻译")).toHaveCount(0);
+    await expect(zhCard.getByText("查看原文")).toHaveCount(0);
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(
+      page,
+      "en",
+      `/worker/assignments/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByText("Your dispute statement", { exact: true }),
     ).toBeVisible();
   });
 

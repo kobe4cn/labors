@@ -1,0 +1,110 @@
+// 外部服务配置的统一启动判定（#1352，#1302 拆 1/11）：「环境 × 环境变量」
+// 能不能启动，只在这里判。纯函数——是否生产、环境变量都由调用方传进来，
+// 模块顶层不读 env，也不缓存判定结果（conventions：NODE_ENV 只在
+// env.server.ts 读；Web 服务多实例，进程里不保存跨请求状态）。
+//
+// 启动挂点，判定失败即进程起不来：生产 Web 在 app/entry.server.tsx 加载时，
+// 调度进程在 app/scheduler-cli.ts 的 main 里，vite dev server 在
+// vite.config.ts 的 configureServer 里。各外部服务的子票往 RULES 里加本
+// 服务的规则（缺 key、错 key 等），不要在别处另写启动校验（#1302 第 5 条
+// 「适配器选择收口到一处」）。
+//
+// 目前的规则（#1302 的决定）：
+// - Q1：PAYMENT_GATEWAY 是只给自动化测试（Vitest，由 vite.config.ts 的
+//   test.env 统一设）用的支付替身开关，生产环境设了任何非空值都拒绝启动。
+// - D2：开发和生产的差别只在 key——非生产环境遇到 Stripe 正式 key
+//   （STRIPE_SECRET_KEY 以 sk_live_ 开头、STRIPE_PUBLISHABLE_KEY 以
+//   pk_live_ 开头）拒绝启动，和 #1118「生产拒绝测试密钥」对称。
+//
+// 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
+
+export type ExternalServicesInput = {
+  /** 是否生产环境：调用方用 isProduction() 判好传进来。 */
+  production: boolean;
+  /** 环境变量（生产取 process.env；vite dev 取 loadEnv 的结果）。 */
+  env: Record<string, string | undefined>;
+};
+
+export type ExternalServicesVerdict =
+  | { ok: true }
+  | { ok: false; errors: string[] };
+
+type Scope = "production" | "development";
+
+interface Rule {
+  /** 只在这个环境检查。 */
+  scope: Scope;
+  /** 出问题的变量：从这里取值，报错文案也点名它。 */
+  variable: string;
+  /** 拒绝启动的条件；入参已归一（见 configured）。 */
+  violated: (value: string | undefined) => boolean;
+  /** 固定文案：只写变量名和规则，不拼接变量的值。 */
+  message: string;
+}
+
+function isSet(value: string | undefined): boolean {
+  return value !== undefined;
+}
+
+/** 值以 prefix 开头即拒绝（没配不算）。 */
+function hasPrefix(prefix: string) {
+  return (value: string | undefined): boolean =>
+    value !== undefined && value.startsWith(prefix);
+}
+
+const RULES: readonly Rule[] = [
+  {
+    scope: "production",
+    variable: "PAYMENT_GATEWAY",
+    violated: isSet,
+    message:
+      "生产环境不允许设置 PAYMENT_GATEWAY：它是只给自动化测试（Vitest）用的支付替身开关，" +
+      "设了任何非空值都拒绝启动。",
+  },
+  {
+    scope: "development",
+    variable: "STRIPE_SECRET_KEY",
+    violated: hasPrefix("sk_live_"),
+    message:
+      "非生产环境不允许 STRIPE_SECRET_KEY 以 sk_live_ 开头：" +
+      "开发环境只能用 Stripe 测试 key（sk_test_ 前缀），正式 key 只能用在生产环境。",
+  },
+  {
+    scope: "development",
+    variable: "STRIPE_PUBLISHABLE_KEY",
+    violated: hasPrefix("pk_live_"),
+    message:
+      "非生产环境不允许 STRIPE_PUBLISHABLE_KEY 以 pk_live_ 开头：" +
+      "开发环境只能用 Stripe 测试 key（pk_test_ 前缀），正式 key 只能用在生产环境。",
+  },
+];
+
+/** 空串和只有空白按「没配」算；其余去掉首尾空白后使用。 */
+function configured(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  return value.trim() || undefined;
+}
+
+export function evaluateExternalServices(
+  input: ExternalServicesInput,
+): ExternalServicesVerdict {
+  const { production, env } = input;
+  const scope: Scope = production ? "production" : "development";
+  const errors: string[] = [];
+  for (const rule of RULES) {
+    if (rule.scope !== scope) continue;
+    if (rule.violated(configured(env[rule.variable]))) {
+      errors.push(rule.message);
+    }
+  }
+  return errors.length === 0 ? { ok: true } : { ok: false, errors };
+}
+
+/** 判定不通过就抛错，让启动挂点所在的进程起不来；错误信息逐行列出全部问题。 */
+export function assertExternalServices(input: ExternalServicesInput): void {
+  const verdict = evaluateExternalServices(input);
+  if (verdict.ok) return;
+  throw new Error(
+    `外部服务配置校验不通过，拒绝启动：\n${verdict.errors.map((error) => `- ${error}`).join("\n")}`,
+  );
+}
