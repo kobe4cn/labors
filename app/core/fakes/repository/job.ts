@@ -248,7 +248,12 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     // 同 PostgreSQL 一个事务的语义：状态先改、账本随后写，账本写入
     // 抛错（测试用 failNextLedgerAppend 注入）时状态与已落的账目一起
     // 回滚，两步要么都落、要么都不落。全程同步，没有 await。
-    this.jobs.set(next.id, copyJob(next));
+    // hiddenAt 沿用已存的值（同 updateJob，见 withStoredHiddenAt，#1409）。
+    const stored = copyJob({
+      ...withStoredHiddenAt(next, previous),
+      id: next.id,
+    });
+    this.jobs.set(next.id, stored);
     const appended: LedgerEntry[] = [];
     try {
       for (const entry of entries) {
@@ -262,7 +267,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       this.ledger.splice(this.ledger.length - appended.length, appended.length);
       throw error;
     }
-    return copyJob(next);
+    return copyJob(stored);
   }
 
   async settleJobPayment(

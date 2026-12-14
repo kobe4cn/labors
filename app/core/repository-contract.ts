@@ -3353,6 +3353,37 @@ export function repositoryContract(
       });
     });
 
+    it("已隐藏、recover 回 open 的单经 transitionOpenJobWithEntries 用隐藏前的旧副本取消：hiddenAt 保留不清", async () => {
+      // 整体覆盖不碰 hiddenAt（同 updateJob）：PG 的 jobColumns 不含这一列，
+      // 传入 Job 里的 hiddenAt（这里是没有这个键的旧副本）不采信。
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+      await repo.setJobPaymentIntent(job.id, "pi_1409_transition");
+      expect(await repo.settleJobPayment(job.id, "failed", [])).toBe(true);
+      const stale = await repo.getJob(job.id);
+      if (stale === undefined) throw new Error("job missing");
+      expect(stale).not.toHaveProperty("hiddenAt");
+      const hiddenAt = new Date("2026-01-06T08:00:00.000Z");
+      expect(await repo.hideFailedJob(job.id, hiddenAt)).toBe(true);
+      expect(
+        await repo.recoverFailedJobPayment(
+          job.id,
+          "pi_1409_transition",
+          entries,
+        ),
+      ).toBe(true);
+
+      const cancelled = await repo.transitionOpenJobWithEntries(
+        { ...stale, status: "cancelled" },
+        { status: "open", price: stale.price },
+        [],
+      );
+      expect(cancelled).toMatchObject({ status: "cancelled", hiddenAt });
+      expect(await repo.getJob(job.id)).toMatchObject({
+        status: "cancelled",
+        hiddenAt,
+      });
+    });
+
     it("hideFailedJob：id 不存在返回 false，不抛错，别的 Job 不受影响", async () => {
       const failed = await failedPaymentJob(repo, 1);
       const at = new Date("2026-01-06T08:00:00.000Z");
