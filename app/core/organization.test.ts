@@ -848,10 +848,16 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     // 首次绑定不是替换：没有旧付款方式，不调 detach。
     expect(detach).not.toHaveBeenCalled();
 
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
     const second = await completedSetup(owner, organization.id);
     await orgs.confirmPaymentMethodSetup(owner, organization.id, second.intentId);
     expect(detach).toHaveBeenCalledTimes(1);
     expect(detach).toHaveBeenCalledWith(first.paymentMethodId);
+    // 顺序：先写库，后 detach。
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.invocationCallOrder[0]).toBeLessThan(
+      detach.mock.invocationCallOrder[0],
+    );
 
     // 重复确认同一个 SetupIntent（新旧相同）：不再 detach。
     detach.mockClear();
@@ -1007,7 +1013,14 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     const first = await completedSetup(owner, organization.id);
     await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
 
+    const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
     await orgs.removePaymentMethod(owner, organization.id);
+    // 顺序：先把付款方式写成 null，后 detach。
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(organization.id, null);
+    expect(write.mock.invocationCallOrder[0]).toBeLessThan(
+      detach.mock.invocationCallOrder[0],
+    );
     expect(
       (await repo.getOrganization(organization.id))?.paymentMethod,
     ).toBeUndefined();
