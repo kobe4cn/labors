@@ -9,7 +9,7 @@ import { isPlausibleUserId } from "../ids";
 import { openPhaseAccess, type OpenPhaseAccess } from "../open-phase-access";
 import type { Job, Repository } from "../ports";
 import type { RequesterMark, RequesterMarkKind } from "../ports/open-phase";
-import { tierForWorker } from "../tier";
+import { tierForWorkerOnce, type TierMemo } from "../tier";
 import type { MarketplaceContext } from "./context";
 
 /**
@@ -87,12 +87,15 @@ export interface RequesterMarkCommands {
    * 查出后 Block 判定与这里共用，不再单独查库。Tier 只在 Priority
    * Window 内、mark 不是 favorite 时才读（tierForWorker 每次 3 次库
    * 查，可抢列表里每张 Job 都要走这里）；senior / certified 算有
-   * Priority 资格。
+   * Priority 资格。tierMemo（#1050）是调用方命令函数局部新建的请求内
+   * 缓存格：同一个请求里多张 Job 共用，Tier 整个请求最多算一次；不传
+   * 时每次现算，行为不变。
    */
   openPhaseAccessFor(
     job: Job,
     workerId: string,
     mark: RequesterMarkKind | undefined,
+    tierMemo?: TierMemo,
   ): Promise<OpenPhaseAccess>;
 }
 
@@ -116,7 +119,7 @@ export function createRequesterMarkCommands(
     requesterMarkFor(ownerId, workerId) {
       return repo.getRequesterMark(ownerId, workerId);
     },
-    async openPhaseAccessFor(job, workerId, mark) {
+    async openPhaseAccessFor(job, workerId, mark, tierMemo) {
       const phase = await repo.getJobOpenPhase(job.id);
       const now = ctx.clock.now();
       if (phase === undefined) {
@@ -124,12 +127,13 @@ export function createRequesterMarkCommands(
       }
       // Tier 只在 Priority Window 内、非 Favorite 时参与判定：其余时段
       // 传 false 即可（openPhaseAccess 不会看它），省掉 tierForWorker 的
-      // 3 次库查——可抢列表里每张 Job 都要走这里。
+      // 3 次库查——可抢列表里每张 Job 都要走这里。tierMemo 让同一个
+      // 请求里多张 Job 共用一次判定（#1050）。
       const inPriorityWindow =
         now >= phase.favoriteUntil && now < phase.priorityUntil;
       let tierAllowsPriority = false;
       if (inPriorityWindow && mark !== "favorite") {
-        const { tier } = await tierForWorker(repo, workerId, now);
+        const { tier } = await tierForWorkerOnce(repo, workerId, now, tierMemo);
         tierAllowsPriority = tier === "senior" || tier === "certified";
       }
       return openPhaseAccess(phase, now, {

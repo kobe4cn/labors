@@ -44,7 +44,7 @@ import { isEvidenceRejectedError } from "./evidence-rejected";
 import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
 import { MAX_PHOTOS } from "./photo-limits";
-import { DEFAULT_TIER_RULES } from "./tier";
+import { DEFAULT_TIER_RULES, tierForWorker, type TierMemo } from "./tier";
 import { VARIATION_RESPONSE_WINDOW_MS } from "./variation";
 import { computeOpenPhases } from "./open-phase";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
@@ -1262,8 +1262,20 @@ describe("开放阶段访问判定 openPhaseAccessFor / requesterMarkFor（#742�
       marketplace.openPhaseAccessFor(job, "w-other", undefined),
     ).resolves.toEqual({ kind: "hidden" });
 
-    // 没有阶段记录（旧 Job、或 #741 的发布降级）：直接公开。
-    const legacy = await marketplace.publishJob(publishInput("r1"));
+    // 没有阶段记录的 Job（旧 Job）：直接公开。saveJob 直建、不经
+    // publishJob——发布路径现在会写阶段记录（#741），直建才是真正没有
+    // 阶段记录（仓储上没有 createJob，#1050 更正注释）。
+    const legacy = await repo.saveJob({
+      requesterId: "r1",
+      title: "Move a fridge",
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      timeWindow: validTimeWindow(),
+      status: "open",
+      publishedAt: NOW,
+    });
+    // 先锁前提：确实没有阶段记录（publishJob 建不出这个形状）。
+    await expect(repo.getJobOpenPhase(legacy.id)).resolves.toBeUndefined();
     await expect(
       marketplace.openPhaseAccessFor(legacy, "w-other", undefined),
     ).resolves.toEqual({ kind: "open" });
@@ -2709,6 +2721,54 @@ describe("listOpenJobs / grab", () => {
       expect(reads).toHaveBeenCalledTimes(1);
     } finally {
       reads.mockRestore();
+    }
+  });
+
+  // #1050：tierMemo 是请求内的 Tier 缓存格——命令层传入已填的格子时，
+  // core grab 的并发上限复用它，不再读 Tier（tierForWorker 是 ESM 函数
+  // 导入不能直接 spy，用 workerTierStats 计数；写法照上面 #978 那条）。
+  it("传入已填的 tierMemo 时 grab 不再读 Tier（#1050）：并发上限复用请求内的判定", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 10),
+    });
+    // 预先把判定装进格子（这一步的读取发生在 spy 之前）。
+    const memo: TierMemo = {
+      current: tierForWorker(repo, "w1", NOW),
+    };
+    const stats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(
+        marketplace.grab("w1", job.id, { tierMemo: memo }),
+      ).resolves.toMatchObject({ status: "grabbed" });
+      expect(stats).not.toHaveBeenCalled();
+    } finally {
+      stats.mockRestore();
+    }
+  });
+
+  // 空格子（命令层还没算过 Tier）：core grab 自己算一次并填进格子，
+  // 不能把空格当作「已算过」跳过并发上限的判定。
+  it("传入空的 tierMemo 时 grab 自己算 Tier 并填进格子（#1050）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 10),
+    });
+    const memo: TierMemo = {};
+    const stats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(
+        marketplace.grab("w1", job.id, { tierMemo: memo }),
+      ).resolves.toMatchObject({ status: "grabbed" });
+      expect(stats).toHaveBeenCalledTimes(1);
+      expect(memo.current).toBeDefined();
+      await expect(memo.current).resolves.toMatchObject({
+        tier: "newcomer",
+      });
+    } finally {
+      stats.mockRestore();
     }
   });
 
