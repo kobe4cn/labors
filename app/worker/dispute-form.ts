@@ -51,7 +51,7 @@ export async function parseDisputeForm(
     // required = 一张都没选：Dispute 的照片是辅证，0 张合法（#657）。
     fieldErrors.disputePhoto = photos.error;
   }
-  if ("error" in statementParsed || Object.keys(fieldErrors).length > 0) {
+  if ("error" in statementParsed || fieldErrors.disputePhoto !== undefined) {
     return { ok: false, fieldErrors };
   }
   const files = "error" in photos ? [] : photos.files;
@@ -60,7 +60,7 @@ export async function parseDisputeForm(
     value: {
       statement: { text: statementParsed.text, lang },
       photos: await Promise.all(
-        files.map(async (file) => ({ ...(await photoBytes(file)) })),
+        files.map((file) => photoBytes(file)),
       ),
     },
   };

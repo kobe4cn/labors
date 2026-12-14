@@ -63,6 +63,7 @@ import {
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { warrantyEndsAt } from "../core/warranty";
+import { MAX_CLAIM_DESCRIPTION_LENGTH } from "../core/warranty-claim";
 import { resolveVariationNoteEn } from "../core/variation-english";
 import { t } from "../i18n";
 import { formatDateTime, formatTimeWindow } from "../i18n/datetime";
@@ -1330,7 +1331,12 @@ export default function WorkerAssignmentPage() {
               error={disputeStatementError}
             >
               {(control) => (
-                <Textarea name="statement" required maxLength={500} {...control} />
+                <Textarea
+                  name="statement"
+                  required
+                  maxLength={MAX_CLAIM_DESCRIPTION_LENGTH}
+                  {...control}
+                />
               )}
             </Field>
             <Field
