@@ -3,11 +3,12 @@
 // 显示需求描述原文、完整地址（送货类含送达地址）、时间窗、价格、下单人
 // 电话（Organization 名下的 Job 显示下单 Member 的电话并标出 Organization
 // 名称），以及当前 Worker 的电话、Tier、Assignment 状态；电话渲染成
-// tel: 链接。名字用 userNameKey（#612 的 decided 评论：User 没有 name
-// 字段，非预置用户显示 unknown 是已知限制）。只读页面，不加 action。
+// tel: 链接。名字一栏显示账号姓名，没有姓名时回落 userNameKey（#1031；
+// ADR 0013：姓名只对 Operator 和本人可见，所以真实姓名只在本 loader
+// 下发，其余页面的 userNameKey 不改）。只读页面，不加 action。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
-// 下单 / 接单电话只在本 loader 下发（不进共享 loader 或命令），
+// 下单 / 接单电话与姓名只在本 loader 下发（不进共享 loader 或命令），
 // loadOperatorJobDetail 在 app/operator/job-detail.ts，路由文件不直接
 // repo.getJob（#203 的 JOB_READ_EXEMPT 不用加）。
 import { data, Link, useLoaderData } from "react-router";
@@ -52,7 +53,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     detail.worker === undefined
       ? null
       : {
-          name: t(lang, userNameKey(detail.worker.userId)),
+          name:
+            detail.worker.displayName ??
+            t(lang, userNameKey(detail.worker.userId)),
           phone: detail.worker.phone,
           tierKey: `operator.tiers.tier.${detail.worker.tier}`,
           assignmentStatus: detail.worker.assignmentStatus,
@@ -66,7 +69,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeWindow: formatTimeWindow(detail.timeWindow, lang),
     price: formatNzd(detail.price, lang),
     status: detail.status,
-    placedByName: t(lang, userNameKey(detail.placedBy.userId)),
+    placedByName:
+      detail.placedBy.displayName ??
+      t(lang, userNameKey(detail.placedBy.userId)),
     placedByPhone: detail.placedBy.phone,
     organizationName: detail.placedBy.organizationName ?? null,
     // 没有当前 Worker 时为 null：组件整块不渲染 Worker 区块。
