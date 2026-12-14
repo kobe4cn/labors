@@ -27,6 +27,7 @@ Keep this session light: never read source files in full here. All exploration g
 - **≤3 acceptance criteria, ≤4 `Change` lines, and has `## Implementation guide`**: it's ready, unless the guide was written before its blockers landed or leaves a decision open ("如果 #x 决定…"). Spot-check two `file:line` references in the guide with `grep -n`. If they're stale, or either condition applies, refresh the guide (step 3) without splitting. Otherwise stop and say it's ready.
 - **≤3 acceptance criteria, no guide**: add a guide (steps 3 and 5) without splitting. If the report shows more than 4 existing files to change, split instead.
 - **More than 3 acceptance criteria, or more than 4 existing files to change**: split it and give each child a guide (steps 3–6).
+- **Merged ticket** (body has `## 部分 N（原 #x）` sections): judge it against the merged-ticket limit in `ticket-sizing.md` (≤5 acceptance criteria, ≤6 `Change` lines), not the single-ticket limit. Within that limit, refresh guides if stale but don't split it back.
 
 ## 3. Explore
 
@@ -58,7 +59,7 @@ Replace `<项目说明文件>` with the project notes' paths. Add questions spec
 
 ## 4. Draw the slices
 
-From the report, split the ticket into vertical slices. Each slice has ≤3 acceptance criteria, changes ≤4 existing files, and adds about ≤800 lines including tests. Every original acceptance criterion must land in exactly one child. Order the slices by their dependencies.
+From the report, split the ticket into vertical slices. Each slice has ≤3 acceptance criteria, changes ≤4 existing files, and adds about ≤800 lines including tests. Every original acceptance criterion must land in exactly one child. Order the slices by their dependencies. Then apply the lower bound in `ticket-sizing.md`: fold screenshot-only, test-only, doc-only and one-or-two-line slices into the slice they belong to, and merge adjacent slices that fit the merged-ticket limit.
 
 ## 5. Write each guide
 
