@@ -170,14 +170,19 @@ Requester 发布 Job 得到 503（页面上是「在线支付尚未开放」）�
 
 `reason=` 的取值与处理：
 
-- `test-key`：生产配了测试密钥且没放行。给 `var` 指向的密钥换成
-  live，或确认是预发布联调、临时设置 `STRIPE_ALLOW_TEST_KEYS=true`。
-- `mode-mismatch`：secret 与 publishable 一 live 一 test。网关按
-  `STRIPE_SECRET_KEY` 的模式走，把另一个换成同模式的密钥。
+- `test-key`：生产配了测试密钥且没放行。`var` 固定显示
+  `STRIPE_SECRET_KEY`，但走到这一步时两个密钥都是 test（模式不一致
+  会先报 `mode-mismatch`），所以 secret 和 publishable **都**换成 live；
+  只换 secret 下一次会变成 `mode-mismatch`。预发布联调则改为临时设置
+  `STRIPE_ALLOW_TEST_KEYS=true`。
+- `mode-mismatch`：secret 与 publishable 一 live 一 test（`var` 同样
+  固定显示 `STRIPE_SECRET_KEY`）。生产上把 test 的那个换成 live，两个
+  都用 live；不要把 live 的换成 test，否则接着会被 `test-key` 拒。
 - `unknown-key-format`：`var` 指向的密钥前缀既非 live 也非 test
   （占位符、受限密钥 `rk_live_` 等）。换成正确前缀的密钥。
 
 处理步骤：按原因在配置源里换/补正确的密钥 → 重新部署或重启 Web 实例
-（配置是调用时读的，不用等定时任务）→ 让 Requester 重新发布一次确认
+（开关判定是调用时读的，但网关是进程内单例、创建后不再换密钥，只改环境
+变量不重启会出现「判定已放行、网关仍用旧 secret」；不用等定时任务）→ 让 Requester 重新发布一次确认
 恢复。告警按行计数聚合：偶发一两行通常是单个请求，持续出现说明配置
 没修对。
