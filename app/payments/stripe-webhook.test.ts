@@ -30,21 +30,24 @@ function signedEvent(
   };
 }
 
-/** 一个 PaymentIntent 事件体（metadata / id 可覆盖成缺失形态）。 */
+/** 一个 PaymentIntent 事件体（metadata / id / customer 可覆盖成缺失形态）。 */
 function intentEvent(
   type: string,
-  overrides: { metadata?: unknown; id?: unknown } = {},
+  overrides: { metadata?: unknown; id?: unknown; customer?: unknown } = {},
 ): Record<string, unknown> {
+  const object: Record<string, unknown> = {
+    id: "id" in overrides ? overrides.id : "pi_860",
+    metadata:
+      "metadata" in overrides ? overrides.metadata : { jobId: "job-860" },
+  };
+  // undefined 会被 JSON.stringify 丢掉，正好是「customer 缺失」的形态。
+  if ("customer" in overrides) {
+    object.customer = overrides.customer;
+  }
   return {
     id: "evt_860",
     type,
-    data: {
-      object: {
-        id: "id" in overrides ? overrides.id : "pi_860",
-        metadata:
-          "metadata" in overrides ? overrides.metadata : { jobId: "job-860" },
-      },
-    },
+    data: { object },
   };
 }
 
@@ -59,9 +62,11 @@ describe("parseStripeEvent：事件类型映射", () => {
   });
 
   it.each(["payment_intent.payment_failed", "payment_intent.canceled"])(
-    "%s → failed",
+    "%s 带 customer → failed（离线 off_session 扣款，ADR 0010）",
     (type) => {
-      const { body, signature } = signedEvent(intentEvent(type));
+      const { body, signature } = signedEvent(
+        intentEvent(type, { customer: "cus_x" }),
+      );
       expect(parseStripeEvent(body, signature, SECRET)).toEqual({
         kind: "failed",
         jobId: "job-860",
@@ -80,6 +85,47 @@ describe("parseStripeEvent：事件类型映射", () => {
     const { body, signature } = signedEvent(intentEvent(type));
     expect(parseStripeEvent(body, signature, SECRET)).toEqual({ kind: "ignored" });
   });
+});
+
+describe("parseStripeEvent：payment_failed 按有无 customer 区分在线 / 离线（#1227）", () => {
+  it.each([undefined, null, "", { id: "cus_x" }, 42])(
+    "payment_intent.payment_failed 不带 customer 字符串 id（%p，在线付款页）→ ignored：单次被拒不判失败，交给待付款超时对账（#1033）",
+    (customer) => {
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.payment_failed", { customer }),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind: "ignored",
+      });
+    },
+  );
+
+  it("payment_intent.payment_failed 带 customer → failed（离线扣款页面上没人重试，立刻失败）", () => {
+    const { body, signature } = signedEvent(
+      intentEvent("payment_intent.payment_failed", { customer: "cus_x" }),
+    );
+    expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+      kind: "failed",
+      jobId: "job-860",
+      paymentIntentId: "pi_860",
+    });
+  });
+
+  it.each([undefined, "cus_x"])(
+    "payment_intent.canceled customer 是 %p → failed（intent 已取消，等不到成功，不区分在线 / 离线）",
+    (customer) => {
+      const overrides =
+        customer === undefined ? {} : { customer };
+      const { body, signature } = signedEvent(
+        intentEvent("payment_intent.canceled", overrides),
+      );
+      expect(parseStripeEvent(body, signature, SECRET)).toEqual({
+        kind: "failed",
+        jobId: "job-860",
+        paymentIntentId: "pi_860",
+      });
+    },
+  );
 });
 
 describe("parseStripeEvent：metadata.jobId 与 PaymentIntent id 的判型", () => {
