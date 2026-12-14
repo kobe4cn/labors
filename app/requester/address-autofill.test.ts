@@ -117,7 +117,7 @@ describe("applyResolvedAddress", () => {
     expect(applyResolvedAddress({ status: "ok", address: "1 Main St" })).toEqual({});
   });
 
-  it("ok 但字段是空串、全空白或非字符串：整组拒收（不清用户已填的值）但挂提示（#969 拆 4/5，原 #1072）", () => {
+  it("ok 但字段是空串、全空白或非字符串：整组拒收（不清用户已填的值）但挂 incomplete 提示（#1156，原 #1072 / #969 拆 4/5）", () => {
     expect(
       applyResolvedAddress({
         status: "ok",
@@ -128,7 +128,7 @@ describe("applyResolvedAddress", () => {
           postcode: "1011",
         },
       }),
-    ).toEqual({ hintKey: "requester.postJob.address.unmatched" });
+    ).toEqual({ hintKey: "requester.postJob.address.incomplete" });
     expect(
       applyResolvedAddress({
         status: "ok",
@@ -139,7 +139,7 @@ describe("applyResolvedAddress", () => {
           postcode: "1011",
         },
       }),
-    ).toEqual({ hintKey: "requester.postJob.address.unmatched" });
+    ).toEqual({ hintKey: "requester.postJob.address.incomplete" });
     // postcode 得是字符串（"1011"），数字不认——同样只提示不回填。
     expect(
       applyResolvedAddress({
@@ -151,10 +151,10 @@ describe("applyResolvedAddress", () => {
           postcode: 1011,
         },
       }),
-    ).toEqual({ hintKey: "requester.postJob.address.unmatched" });
+    ).toEqual({ hintKey: "requester.postJob.address.incomplete" });
     // 上游一个字段都没给（如 postcode 为空导致整组缺字段）：不再静默。
     expect(applyResolvedAddress({ status: "ok", address: {} })).toEqual({
-      hintKey: "requester.postJob.address.unmatched",
+      hintKey: "requester.postJob.address.incomplete",
     });
   });
 });
@@ -171,7 +171,7 @@ describe("mergeResolved", () => {
     addressPostcode: "",
   };
 
-  it("快照与当前一致：原样采用 applied 的字段和提示", () => {
+  it("快照与当前一致：原样采用 applied 的字段和提示键", () => {
     expect(
       mergeResolved(snapshot, snapshot, {
         fields: {
@@ -188,9 +188,9 @@ describe("mergeResolved", () => {
         addressCity: "Auckland",
         addressPostcode: "1011",
       },
-      showHint: false,
+      hintKey: undefined,
     });
-    // unmatched 带提示：照常显示。
+    // unmatched 带提示：透传 unmatched 键。
     expect(
       mergeResolved(snapshot, snapshot, {
         fields: { addressPostcode: "1062" },
@@ -198,12 +198,21 @@ describe("mergeResolved", () => {
       }),
     ).toEqual({
       fields: { addressPostcode: "1062" },
-      showHint: true,
+      hintKey: "requester.postJob.address.unmatched",
+    });
+    // ok 但缺字段带 incomplete 提示：同样透传（#1156）。
+    expect(
+      mergeResolved(snapshot, snapshot, {
+        hintKey: "requester.postJob.address.incomplete",
+      }),
+    ).toEqual({
+      fields: {},
+      hintKey: "requester.postJob.address.incomplete",
     });
     // applied 没有字段也没有提示（unavailable）：照旧什么都不做。
     expect(mergeResolved(snapshot, snapshot, {})).toEqual({
       fields: {},
-      showHint: false,
+      hintKey: undefined,
     });
   });
 
@@ -220,7 +229,7 @@ describe("mergeResolved", () => {
             addressPostcode: "1011",
           },
         }),
-      ).toEqual({ fields: {}, showHint: false });
+      ).toEqual({ fields: {}, hintKey: undefined });
     },
   );
 
@@ -231,7 +240,16 @@ describe("mergeResolved", () => {
         fields: { addressPostcode: "1062" },
         hintKey: "requester.postJob.address.unmatched",
       }),
-    ).toEqual({ fields: {}, showHint: false });
+    ).toEqual({ fields: {}, hintKey: undefined });
+  });
+
+  it("ok 缺字段（incomplete）且有字段改过：不显示提示", () => {
+    const current = { ...snapshot, addressPostcode: "手改过的邮编" };
+    expect(
+      mergeResolved(snapshot, current, {
+        hintKey: "requester.postJob.address.incomplete",
+      }),
+    ).toEqual({ fields: {}, hintKey: undefined });
   });
 });
 

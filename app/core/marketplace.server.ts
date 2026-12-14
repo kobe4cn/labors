@@ -181,6 +181,10 @@ export function getServerMarketplace(): Marketplace {
     // 与 getServerDisputes 共享同一个 Postgres store 单例（函数声明提升，
     // 定义在下方）。
     disputes: getServerDisputeStore(),
+    // #1047：getReliability 与 grab 的 Reliability 拦截读该 Worker 的
+    // Recovery 事件；与 Warranty Claim 流程共用同一个 Postgres store
+    // 单例。
+    recoveries: getServerWarrantyClaimStore(),
     // #355 的 5 个工作日超时规则注入生产（#356）、#758 的另派返修单
     // 5 个工作日超时规则、#333 的 Recovery 90 天
     // 滞留规则、#1033 的待付款超时对账规则、#391 的 Job 过期规则
