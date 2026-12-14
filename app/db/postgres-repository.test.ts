@@ -1423,9 +1423,7 @@ describePg("PostgresRepository 并发（ADR 0005 条件 UPDATE）", () => {
     expect(mixed.filter((written) => written)).toHaveLength(1);
     expect(await boundTo()).toBe(mixed[0] ? undefined : "pm_c");
     // Customer 两种结果下都原样保留。
-    expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
-      "cus_1318",
-    );
+    expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe("cus_1318");
   });
 
   it("并发移除管理员（预热连接池，5 个 admin、10 轮 Promise.all）：每轮恰好 4 个 removed、1 个 lastAdmin，剩一个 admin（#184、#247）", async () => {

@@ -5268,9 +5268,9 @@ export function repositoryContract(
 
       // ③ 绑上付款方式再解绑：Customer id 原样保留，getOrganization 的键
       // 集合回到写入前的样子（读方法不改变 Organization 形状）。
-      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123", null)).toBe(
-        true,
-      );
+      expect(
+        await repo.setOrganizationPaymentMethod(org.id, "pm_123", null),
+      ).toBe(true);
       expect(
         (await repo.getOrganization(org.id))?.paymentMethod,
       ).toMatchObject({ customerId: "cus_123", paymentMethodId: "pm_123" });

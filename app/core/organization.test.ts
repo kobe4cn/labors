@@ -991,7 +991,11 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
   it("并发替换、写库条件不满足：抛 PaymentMethodSetupRejectedError，库保持并发方写入的值，旧 pm 不 detach，本次新 pm detach 1 次（#1318）", async () => {
     const { owner, organization } = await ownerWithOrg();
     const first = await completedSetup(owner, organization.id);
-    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
     const stale = await repo.getOrganization(organization.id);
     expect(stale?.paymentMethod?.paymentMethodId).toBe(first.paymentMethodId);
     // 并发方确认的是另一条 SetupIntent；本次要确认的是第三条。
@@ -1065,7 +1069,12 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
       last4: "0002",
     });
     expect(other.paymentMethodId).not.toBe(mine.paymentMethodId);
-    concurrentWriteBeforeRead(organization.id, other.paymentMethodId, null, stale);
+    concurrentWriteBeforeRead(
+      organization.id,
+      other.paymentMethodId,
+      null,
+      stale,
+    );
     const detach = vi.spyOn(gateway, "detachPaymentMethod");
     const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
 
@@ -1098,7 +1107,11 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
   it("并发方写入的正是本次同一个新 pm（两人确认同一 SetupIntent）：抛 PaymentMethodSetupRejectedError，但 detach 0 次，在用的 pm 仍挂在 Customer 上（#1318）", async () => {
     const { owner, organization } = await ownerWithOrg();
     const first = await completedSetup(owner, organization.id);
-    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
     const stale = await repo.getOrganization(organization.id);
     const second = await completedSetup(owner, organization.id);
     concurrentWriteBeforeRead(
@@ -1130,7 +1143,11 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
   it("并发冲突时 detach 本次新 pm 失败：只记一条日志（orgId + 错误名），照样抛 PaymentMethodSetupRejectedError，库保持并发方的值（#1318）", async () => {
     const { owner, organization } = await ownerWithOrg();
     const first = await completedSetup(owner, organization.id);
-    await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
     const stale = await repo.getOrganization(organization.id);
     const other = await completedSetup(owner, organization.id, {
       type: "card",
@@ -1390,7 +1407,11 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     // 顺序：先把付款方式写成 null，后 detach。
     expect(write).toHaveBeenCalledTimes(1);
     // 解绑同样带读到的旧值作条件（#1318）。
-    expect(write).toHaveBeenCalledWith(organization.id, null, first.paymentMethodId);
+    expect(write).toHaveBeenCalledWith(
+      organization.id,
+      null,
+      first.paymentMethodId,
+    );
     expect(write.mock.invocationCallOrder[0]).toBeLessThan(
       detach.mock.invocationCallOrder[0],
     );

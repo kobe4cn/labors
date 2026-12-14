@@ -6929,9 +6929,10 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(serialized).not.toContain("cus_");
     // 库里是并发方写入的值，它仍挂在 Customer 上、没被解绑。
     const customerId = await repo.getOrganizationStripeCustomerId(org.id);
-    expect(
-      (await repo.getOrganization(org.id))?.paymentMethod,
-    ).toEqual({ customerId, paymentMethodId: other.paymentMethodId });
+    expect((await repo.getOrganization(org.id))?.paymentMethod).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
     expect(
       await payments.getPaymentMethodCustomerId(other.paymentMethodId),
     ).toBe(customerId);
