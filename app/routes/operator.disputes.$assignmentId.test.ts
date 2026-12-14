@@ -361,6 +361,39 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     expect(data.chat[0].sentAt).toMatch(/2026年12月14日/);
   });
 
+  // 裁决状态区块（#1212）：人名经 userNameKey 翻译、时间按 zh-CN 格式化，
+  // 没有的确认值下发 null（页面显示「—」），返回值里没有 Date。
+  it("zh-CN Operator：Rework 留痕进 ruling，人名按文案键翻译、时间按 zh-CN 格式化", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "operator-zh",
+      phone: "+64219941097",
+      role: "operator",
+      operatorPermission: "general",
+      lang: "zh-CN",
+    });
+    const cookie = await loginExisting("operator-zh");
+    // 走真实命令下 Rework（#1211 的夹具同款）：记录写 reworkOrderedBy/At，
+    // Assignment 转 rejected——区块照常显示，不受状态影响。
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", assignmentId);
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.ruling.status).toBe("reworkOrdered");
+    expect(data.ruling.submittedBy).toBe("运营 1");
+    expect(data.ruling.submittedAt).toMatch(/2026年12月14日/);
+    // 还没有确认值，loader 下发 null（「—」由页面补）。
+    expect(data.ruling.confirmedBy).toBeNull();
+    expect(data.ruling.confirmedAt).toBeNull();
+    // loader 返回值不能含 Date：Date 会被序列化成 ISO 串（2026-12-14T…）。
+    expect(JSON.stringify(data)).not.toMatch(/\d{4}-\d{2}-\d{2}T\d{2}:/);
+  });
+
   it("finance Operator：同样放行（非资金功能不区分权限，ADR 0006）", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();

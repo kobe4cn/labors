@@ -293,13 +293,15 @@ let organizationsSingleton: Organizations | undefined;
  * 服务端的 Organizations 单例（#767 拆 2+3）：命令层 commandsFor 的第 3
  * 个参数从这里拿，onBehalfOf 的成员关系由它实时查库（ADR 0007，不缓存
  * ——多实例部署下 Web 进程不能存跨请求的成员状态）。单例只持有 repo /
- * clock 两个无状态依赖，懒加载写法同 getServerDisputes。
+ * clock / payments 三个无状态依赖（#1242：支付网关与 getServerMarketplace
+ * 共用同一个），懒加载写法同 getServerDisputes。
  */
 export function getServerOrganizations(): Organizations {
   if (organizationsSingleton === undefined) {
     organizationsSingleton = createOrganizations({
       clock: serverClock,
       repo: getServerRepository(),
+      payments: getServerPaymentGateway(),
     });
   }
   return organizationsSingleton;

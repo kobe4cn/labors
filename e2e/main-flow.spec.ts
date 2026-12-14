@@ -2269,8 +2269,8 @@ test.describe.serial("主链路", () => {
   });
 
   // #1171（zh-CN 术语统一 4/5）：Operator 侧栏的「争议」清出字典。
-  // 「Dispute」入口只在外壳预览页 /dev/ui（common.nav.operator.disputes
-  // 只被它使用，真实侧栏没有这个导航项），这里断言 zh-CN 侧栏照常渲染、
+  // 「Dispute」入口自 #1292 起也在真实侧栏（common.nav.operator.disputes
+  // 的 zh-CN 值仍是 "Dispute"），这里断言 zh-CN 侧栏照常渲染、
   // 不再有「争议」；单跑（-g 过滤）时上一步的登录被跳过，落在 /login 才
   // 补登录。断言完切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
   test("Operator 侧栏 zh-CN：导航照常渲染，不再有「争议」（#1171）", async () => {
@@ -4404,6 +4404,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: "Disputes" }),
     ).toBeVisible();
+    // #1292（票面验收 2）：打开 Dispute 列表页时侧栏当前项是 Dispute
+    // 入口（general 也显示，#22 决定 2A），不再是 config 的 Settings。
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    // 否定断言先锚定存在且唯一（#1101），再断言它不是当前项。
+    await expect(
+      nav.getByRole("link", { name: "Settings", exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Settings", exact: true }),
+    ).not.toHaveAttribute("aria-current", "page");
     const table = page.locator("table");
     await expect(
       table.getByRole("columnheader", { name: "Job", exact: true }),
@@ -4435,6 +4453,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("heading", { level: 1, name: "E2E dispute job" }),
     ).toBeVisible();
+
+    // #1292（票面验收 2）：证据页 /operator/disputes/<assignmentId> 下
+    // 侧栏当前项仍是 Dispute 入口，不再回落到 config 的 Settings。
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Settings", exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Settings", exact: true }),
+    ).not.toHaveAttribute("aria-current", "page");
 
     // 完工证据：说明原文 + 恰好 2 张照片；照片按 alt（= 区块标题）定位。
     await expect(
@@ -4475,9 +4511,24 @@ test.describe.serial("主链路", () => {
       page.getByText("No messages in this assignment."),
     ).toBeVisible();
 
+    // #1212：裁决状态区块（只读）。这一单还没有 Dispute 记录：未裁决，
+    // 区块里没有提交 / 确认留痕行。
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(
+      page.getByRole("heading", { name: "Ruling status" }),
+    ).toBeVisible();
+    await expect(rulingCard.getByText("Not ruled")).toBeVisible();
+    await expect(rulingCard.getByText("Submitted by")).toHaveCount(0);
+    await expect(rulingCard.getByText("Confirmed by")).toHaveCount(0);
+
     // zh-CN：区块标题与空态变中文，Dispute / Variation 保留英文；
     // 断言完切回 en，不把语言偏好漏给后面的用例。
     await switchLang(page, "zh-CN", `/operator/disputes/${disputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { level: 2, name: "裁决状态" }),
+    ).toBeVisible();
     await expect(
       page.getByRole("heading", { level: 2, name: "完工凭证" }),
     ).toBeVisible();
@@ -4551,6 +4602,23 @@ test.describe.serial("主链路", () => {
     // disputed 单由 Operator 下 Rework（夹具直调命令）→ Worker 重交证据
     // 回到待验收（reworkSubmitted）。
     await orderRework("operator-1", disputeAssignmentId);
+
+    // #1212：Rework 留痕后证据页的裁决状态区块显示已要求 Rework，提交人
+    // 是打回人 Operator 1，确认人、确认时间都还是「—」（重交证据不改变
+    // Dispute 记录，区块只读）。
+    const operatorEvidence = operatorPage!;
+    await operatorEvidence.goto(`/operator/disputes/${disputeAssignmentId}`);
+    const rulingCard = operatorEvidence
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(
+      operatorEvidence.getByRole("heading", { name: "Ruling status" }),
+    ).toBeVisible();
+    await expect(rulingCard.getByText("Rework ordered")).toBeVisible();
+    await expect(rulingCard.getByText("Submitted by")).toBeVisible();
+    await expect(rulingCard.getByText("Operator 1")).toBeVisible();
+    await expect(rulingCard.getByText("—", { exact: true })).toHaveCount(2);
+
     await submitEvidence("worker-1", disputeAssignmentId);
 
     const page = requesterPage!;
@@ -4704,6 +4772,11 @@ test.describe.serial("主链路", () => {
     await expect(
       nav.getByRole("link", { name: "Credential review" }),
     ).toHaveCount(1);
+    // #1292（票面验收 1）：Dispute 入口两档权限都显示（general 在这里
+    // 顺带断言；finance 在 #374 的 Payout 用例里断言）。
+    await expect(
+      nav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveCount(1);
     await expect(
       nav.getByRole("link", { name: "Recovery", exact: true }),
     ).toHaveCount(0);
@@ -4737,6 +4810,17 @@ test.describe.serial("主链路", () => {
         .getByRole("heading", { level: 1 })
         .getByText("Payouts & reconciliation"),
     ).toBeVisible();
+    // #1292（票面验收 1）：finance 的侧栏同样有 Dispute 入口；当前页是
+    // Payouts，Dispute 项不高亮。
+    const financeNav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      financeNav.getByRole("link", { name: "Dispute", exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      financeNav.getByRole("link", { name: "Dispute", exact: true }),
+    ).not.toHaveAttribute("aria-current", "page");
     await expect(page.getByText("Test payout")).toBeVisible();
 
     // 三张统计卡：待打款总额 NZ$120.00、待打款 Worker 1、上次打款占位。

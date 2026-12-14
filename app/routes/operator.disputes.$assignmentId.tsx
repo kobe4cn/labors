@@ -1,8 +1,10 @@
-// /operator/disputes/:assignmentId（#1211，Dispute 7b/10）：运营后台的
-// 只读 Dispute 证据页，展示这单 Assignment 的历史——完工证据、每次打回
-// （含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、聊天
-// 记录（时间顺序，空时显示空态）。历史区块只有本页：Dispute 说明与聊天
-// 显示原文，译文接入在 #810。裁决状态区块在下一张子票。数据拼装在
+// /operator/disputes/:assignmentId（#1211，Dispute 7b/10；#1212 加裁决
+// 状态区块）：运营后台的只读 Dispute 证据页，展示这单 Assignment 的
+// 裁决状态——未裁决 / 待财务确认 / 已结案 / 已要求 Rework，有裁决的三种
+// 状态带提交人与确认人——以及历史：完工证据、每次打回（含打回时的完工
+// 照片快照）、全部 Variation、Dispute 说明与照片、聊天记录（时间顺序，
+// 空时显示空态）。历史区块只有本页：Dispute 说明与聊天显示原文，译文
+// 接入在 #810。裁决表单在 #429。数据拼装在
 // app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行（Operator
 // 已在 photos 路由的授权分支里）。只读页面：不导出 action。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
@@ -20,12 +22,22 @@ import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadDisputeEvidence } from "../operator/dispute-evidence";
+import type { DisputeRulingStatus } from "../operator/dispute-evidence";
 import { Card, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 
 type PhotoView = { src: string };
+
+/** loader 下发给组件的裁决状态区块（人名与时间已在服务端拼好）。 */
+type RulingRow = {
+  status: DisputeRulingStatus;
+  submittedBy: string | null;
+  submittedAt: string | null;
+  confirmedBy: string | null;
+  confirmedAt: string | null;
+};
 
 /** loader 下发给组件的一次打回（日期已格式化成串，不下发 Date）。 */
 type RejectionRow = {
@@ -73,11 +85,23 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // 数据，本页没有按照片拆分的定位可下发）。
   const photosOf = (refs: string[]): PhotoView[] =>
     refs.map((ref) => ({ src: `/photos/${ref}` }));
+  // 裁决区块里没有的人 / 时间下发 null（页面显示「—」或不渲染）。
+  const personName = (id: string | undefined): string | null =>
+    id === undefined ? null : t(lang, userNameKey(id));
+  const formattedAt = (at: Date | undefined): string | null =>
+    at === undefined ? null : formatDateTime(at, lang);
   return {
     lang,
     assignmentId: evidence.assignmentId,
     title: evidence.title,
     status: evidence.status,
+    ruling: {
+      status: evidence.ruling.status,
+      submittedBy: personName(evidence.ruling.submittedBy),
+      submittedAt: formattedAt(evidence.ruling.submittedAt),
+      confirmedBy: personName(evidence.ruling.confirmedBy),
+      confirmedAt: formattedAt(evidence.ruling.confirmedAt),
+    },
     evidence:
       evidence.evidence === undefined
         ? null
@@ -159,18 +183,39 @@ function VariationStatusLabel({ label }: { label: string }) {
   );
 }
 
+/** 裁决区块的一行 <dt>/<dd>：值已由调用方补好空位，时间列对齐用 tabular-nums。 */
+function RulingDetail({
+  label,
+  value,
+  time = false,
+}: {
+  label: string;
+  value: string;
+  time?: boolean;
+}) {
+  return (
+    <div className="flex gap-3">
+      <dt className="shrink-0 text-muted-foreground">{label}</dt>
+      <dd className={time ? "tabular-nums" : undefined}>{value}</dd>
+    </div>
+  );
+}
+
 export default function OperatorDisputeEvidencePage() {
   const {
     lang,
     assignmentId,
     title,
     status,
+    ruling,
     evidence,
     rejections,
     variations,
     dispute,
     chat,
   } = useLoaderData<typeof loader>();
+  // 确认还没有的值显示「—」（裁决区块共用一个空位文案）。
+  const empty = t(lang, "operator.disputeEvidence.ruling.empty");
 
   return (
     <div className="flex flex-col gap-6">
@@ -194,6 +239,40 @@ export default function OperatorDisputeEvidencePage() {
         />
         <span className="text-xs text-muted-foreground">{assignmentId}</span>
       </div>
+
+      {/* 裁决状态区块（#1212，只读）：状态名；有裁决的三种状态带提交 /
+          确认留痕，还没有的值显示「—」。未裁决时记录里没有留痕，不渲染
+          这些行。裁决表单在 #429。 */}
+      <Card>
+        <CardTitle>{t(lang, "operator.disputeEvidence.section.ruling")}</CardTitle>
+        <div className="mt-2 flex flex-col gap-2">
+          <p className="text-sm font-medium">
+            {t(lang, `operator.disputeEvidence.ruling.status.${ruling.status}`)}
+          </p>
+          {ruling.status !== "none" && (
+            <dl className="flex flex-col gap-1 text-sm">
+              <RulingDetail
+                label={t(lang, "operator.disputeEvidence.ruling.submittedBy")}
+                value={ruling.submittedBy ?? empty}
+              />
+              <RulingDetail
+                label={t(lang, "operator.disputeEvidence.ruling.submittedAt")}
+                value={ruling.submittedAt ?? empty}
+                time
+              />
+              <RulingDetail
+                label={t(lang, "operator.disputeEvidence.ruling.confirmedBy")}
+                value={ruling.confirmedBy ?? empty}
+              />
+              <RulingDetail
+                label={t(lang, "operator.disputeEvidence.ruling.confirmedAt")}
+                value={ruling.confirmedAt ?? empty}
+                time
+              />
+            </dl>
+          )}
+        </div>
+      </Card>
 
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.evidence")}</CardTitle>

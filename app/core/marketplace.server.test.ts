@@ -1496,3 +1496,69 @@ describe("新 Job 推送规则的服务端组装（#826）", () => {
     expect(notifier.items.filter((n) => n.userId === worker.id)).toEqual([]);
   });
 });
+
+describe("getServerOrganizations", () => {
+  it("非生产：与 getServerMarketplace 共用同一个支付网关（#1242）——发起绑定落在同一份 Fake 上；单例复用；未绑定时 summary 是 null", async () => {
+    const {
+      getServerMarketplace,
+      getServerOrganizations,
+      getServerPaymentGateway,
+    } = await import("./marketplace.server");
+    getServerMarketplace();
+    const orgs = getServerOrganizations();
+    expect(getServerOrganizations()).toBe(orgs);
+
+    const owner = await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const org = await orgs.register(owner, {
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    const started = await orgs.startPaymentMethodSetup(owner, org.id);
+    expect(started.clientSecret).toMatch(/^seti_fake_/);
+
+    // Organizations 拿到的网关与 marketplace 的单例是同一个：建出的
+    // Customer 落在 getServerPaymentGateway() 这一份 Fake 上，落库的
+    // id 也与它一致。若接了另一个网关实例，这里会查不到。
+    // resetModules 后 ./fakes 会重新求值：FakePaymentGateway 要从同一份
+    // 模块图里取，instanceof 才成立（同时把类型收窄到 Fake 才能读 customers）。
+    const { FakePaymentGateway } = await import("./fakes");
+    const gateway = getServerPaymentGateway();
+    if (!(gateway instanceof FakePaymentGateway)) {
+      throw new Error("非生产应注入 FakePaymentGateway");
+    }
+    expect(gateway.customers.size).toBe(1);
+    expect([...gateway.customers.values()][0]).toBe(org.id);
+    expect(await state.repo!.getOrganizationStripeCustomerId(org.id)).toBe(
+      [...gateway.customers.keys()][0],
+    );
+    await expect(
+      orgs.getPaymentMethodSummary(owner, org.id),
+    ).resolves.toBeNull();
+  });
+
+  it("生产没配 Stripe：组装不抛（网关是惰性桩），发起绑定才抛「支付网关尚未接入」；summary 未绑定仍返回 null（#1242）", async () => {
+    state.production = true;
+    stubFakeSmsEnv();
+    const { getServerOrganizations } = await import("./marketplace.server");
+    const orgs = getServerOrganizations();
+    const owner = await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const org = await orgs.register(owner, {
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    await expect(
+      orgs.startPaymentMethodSetup(owner, org.id),
+    ).rejects.toThrow(/支付网关尚未接入/);
+    await expect(
+      orgs.getPaymentMethodSummary(owner, org.id),
+    ).resolves.toBeNull();
+  });
+});
