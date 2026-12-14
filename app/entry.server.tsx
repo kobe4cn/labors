@@ -7,10 +7,10 @@ import { isbot } from "isbot";
 import type { RenderToPipeableStreamOptions } from "react-dom/server";
 import { renderToPipeableStream } from "react-dom/server";
 
+import { assertExternalServices } from "./config/external-services";
 import { formatErrorForLog } from "./db/db-error-log";
 import { isProduction } from "./env.server";
 import { getServerSmsSender } from "./sms/sms-sender.server";
-import { assertExternalServices } from "./config/external-services";
 
 // #1352、#901：生产环境启动时就做两道配置校验，不通过直接拒绝启动——
 // react-router-serve 加载 build 时这里抛错、进程以退出码 1 退出，而不是等
