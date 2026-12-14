@@ -1,0 +1,239 @@
+// app/operator/disputes.ts 的行拼装规则（#1210，Dispute 7a/10）：列出
+// 待处理的两类——disputed 且未结案（没有记录，或记录的 resolvedAt 为
+// 空）、有 Rework 裁决还没结案（reworkOrderedAt 有值，resolvedAt 与
+// acceptedAt 都为空、状态不是 withdrawn）。已结案的不列：资金类裁决经
+// 财务确认后 Assignment 仍停在 disputed、只有 resolvedAt 有值。标题取
+// 不到时回落 jobId。listDisputeRows 用计数替身测查库次数固定。
+import { describe, expect, it } from "vitest";
+
+import type { DisputeRecord } from "../core/dispute";
+import type { Assignment, AssignmentStatus } from "../core/ports";
+import {
+  listDisputeRows,
+  selectDisputeRows,
+} from "./disputes";
+
+/** 造一条最简 Assignment；未给的字段不出现（与存储读回一致）。 */
+function assignment(
+  id: string,
+  overrides: Partial<Assignment> = {},
+): Assignment {
+  return {
+    id,
+    jobId: `job-${id}`,
+    workerId: "worker-1",
+    requesterId: "requester-1",
+    status: "disputed",
+    grabbedAt: new Date("2026-12-01T00:00:00Z"),
+    variations: [],
+    rejections: [],
+    ...overrides,
+  };
+}
+
+/** 造一条最简 Dispute 记录（ensure 惰性新建的形状）。 */
+function record(
+  assignmentId: string,
+  overrides: Partial<DisputeRecord> = {},
+): DisputeRecord {
+  return {
+    assignmentId,
+    jobId: `job-${assignmentId}`,
+    photoRefs: [],
+    ...overrides,
+  };
+}
+
+const RESOLVED = new Date("2026-12-10T00:00:00Z");
+const REWORKED = new Date("2026-12-09T00:00:00Z");
+
+describe("selectDisputeRows：在列表里的三种", () => {
+  it("disputed 且没有 Dispute 记录（第二次打回自动进 disputed）", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1")],
+      [],
+      new Map(),
+    );
+
+    expect(rows).toEqual([
+      { assignmentId: "asg-1", jobId: "job-asg-1", title: "job-asg-1", status: "disputed" },
+    ]);
+  });
+
+  it("disputed 且有记录但 resolvedAt 为空（已提交裁决、待财务确认）", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1")],
+      [record("asg-1", { verdictKind: "refundRequester" })],
+      new Map(),
+    );
+
+    expect(rows.map((row) => row.assignmentId)).toEqual(["asg-1"]);
+  });
+
+  it("Rework 后未结案：rejected 等返工、evidenceSubmitted 等验收、escalate 回到 disputed 都列出", () => {
+    const rows = selectDisputeRows(
+      [
+        assignment("asg-rejected", { status: "rejected" }),
+        assignment("asg-evidence", { status: "evidenceSubmitted" }),
+        assignment("asg-escalated"),
+      ],
+      [
+        record("asg-rejected", { reworkOrderedAt: REWORKED }),
+        record("asg-evidence", { reworkOrderedAt: REWORKED }),
+        record("asg-escalated", { reworkOrderedAt: REWORKED }),
+      ],
+      new Map(),
+    );
+
+    // 三种状态各一行，顺序跟 assignments 一致。
+    expect(rows.map((row) => [row.assignmentId, row.status])).toEqual([
+      ["asg-rejected", "rejected"],
+      ["asg-evidence", "evidenceSubmitted"],
+      ["asg-escalated", "disputed"],
+    ]);
+  });
+
+  it("escalate 回到 disputed（disputed + reworkOrderedAt 同时满足两条）：只出现一次", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1")],
+      [record("asg-1", { reworkOrderedAt: REWORKED })],
+      new Map(),
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.assignmentId).toBe("asg-1");
+  });
+
+  it("标题缺失时回落 jobId；有标题用 titles 里的", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1", { jobId: "job-x" }), assignment("asg-2", { jobId: "job-y" })],
+      [],
+      new Map([["job-y", "Water-blast exterior walls"]]),
+    );
+
+    expect(rows.map((row) => [row.jobId, row.title])).toEqual([
+      ["job-x", "job-x"],
+      ["job-y", "Water-blast exterior walls"],
+    ]);
+  });
+});
+
+describe("selectDisputeRows：不在列表里的几种", () => {
+  it("disputed 但 resolvedAt 有值：资金裁决已财务确认，结案", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1")],
+      [record("asg-1", { resolvedAt: RESOLVED })],
+      new Map(),
+    );
+
+    expect(rows).toEqual([]);
+  });
+
+  it.each(
+    [
+      ["已 accepted（返工后 Requester 验收）", { status: "accepted" as AssignmentStatus, acceptedAt: RESOLVED }],
+      ["withdrawn（免责退出）", { status: "withdrawn" as AssignmentStatus }],
+    ],
+  )("Rework 后%s：不列", (_label, overrides) => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1", overrides)],
+      [record("asg-1", { reworkOrderedAt: REWORKED })],
+      new Map(),
+    );
+
+    expect(rows).toEqual([]);
+  });
+
+  it("有记录但没 Rework、Assignment 也不是 disputed（ensure 建出的空记录）：不列", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1", { status: "evidenceSubmitted" })],
+      [record("asg-1")],
+      new Map(),
+    );
+
+    expect(rows).toEqual([]);
+  });
+
+  it("没进 disputed 的普通 Assignment（rejected / accepted）也没有记录：不列", () => {
+    const rows = selectDisputeRows(
+      [
+        assignment("asg-rejected", { status: "rejected" }),
+        assignment("asg-accepted", { status: "accepted", acceptedAt: RESOLVED }),
+      ],
+      [],
+      new Map(),
+    );
+
+    expect(rows).toEqual([]);
+  });
+});
+
+/** 计数替身：只数每个依赖被调几次。 */
+function countingDeps(assignments: Assignment[], records: DisputeRecord[]) {
+  const calls = { listAssignments: 0, getJobTitles: 0, listAll: 0 };
+  return {
+    calls,
+    repo: {
+      async listAssignments() {
+        calls.listAssignments += 1;
+        return assignments;
+      },
+      async getJobTitles(ids: readonly string[]) {
+        calls.getJobTitles += 1;
+        return new Map(ids.map((id) => [id, `title-${id}`]));
+      },
+    },
+    disputes: {
+      async listAll() {
+        calls.listAll += 1;
+        return records;
+      },
+    },
+  };
+}
+
+describe("listDisputeRows：查库次数固定", () => {
+  const ASSIGNS = [
+    assignment("asg-1"),
+    assignment("asg-2", { status: "rejected" }),
+    assignment("asg-3", { status: "evidenceSubmitted" }),
+  ];
+
+  it("listAssignments / listAll 各 1 次、getJobTitles 1 次（只查选中行）", async () => {
+    const { calls, repo, disputes } = countingDeps(ASSIGNS, [
+      record("asg-1", { reworkOrderedAt: REWORKED }),
+    ]);
+
+    const rows = await listDisputeRows(repo, disputes);
+
+    expect(calls).toEqual({ listAssignments: 1, getJobTitles: 1, listAll: 1 });
+    expect(rows).toEqual([
+      { assignmentId: "asg-1", jobId: "job-asg-1", title: "title-job-asg-1", status: "disputed" },
+    ]);
+  });
+
+  it("数据量变大：次数不变", async () => {
+    const many = Array.from({ length: 50 }, (_, i) => assignment(`asg-${i}`));
+    const records = many.map((a) => record(a.id));
+    const { calls, repo, disputes } = countingDeps(
+      [...ASSIGNS, ...many],
+      records,
+    );
+
+    await listDisputeRows(repo, disputes);
+
+    expect(calls).toEqual({ listAssignments: 1, getJobTitles: 1, listAll: 1 });
+  });
+
+  it("没有待处理行时不调 getJobTitles", async () => {
+    const { calls, repo, disputes } = countingDeps(
+      [assignment("asg-1", { status: "accepted", acceptedAt: RESOLVED })],
+      [],
+    );
+
+    const rows = await listDisputeRows(repo, disputes);
+
+    expect(rows).toEqual([]);
+    expect(calls).toEqual({ listAssignments: 1, getJobTitles: 0, listAll: 1 });
+  });
+});
