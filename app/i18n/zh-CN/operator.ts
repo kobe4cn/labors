@@ -196,6 +196,43 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.drawer.column.paid": "实付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "实付合计",
+  // Recovery 处理页（#1026，ADR 0012）：有未结欠款的工人一行一条；
+  // 核销 / 收回 / 催收中对应 RecoveryActionKind，译名按 ADR 0012。
+  // 抽屉里每种处理各一个表单。"Recovery" 保留英文（同 worker.ts）。
+  "operator.recoveries.metaTitle": "Recovery 处理 · Labors",
+  "operator.recoveries.title": "Recovery 处理",
+  "operator.recoveries.description":
+    "有未结 Recovery 欠款的工人，以及每笔欠款最近一次的处理记录。",
+  "operator.recoveries.column.worker": "工人",
+  "operator.recoveries.column.outstanding": "未结欠款",
+  "operator.recoveries.column.latest": "最新处理",
+  "operator.recoveries.column.actions": "操作",
+  "operator.recoveries.placeholder": "—",
+  "operator.recoveries.empty": "没有未结的 Recovery 欠款。",
+  "operator.recoveries.emptyDescription": "工人被记了 Recovery 欠款后会出现在这里。",
+  "operator.recoveries.kind.write_off": "核销",
+  "operator.recoveries.kind.collection": "收回",
+  "operator.recoveries.kind.collecting": "催收中",
+  "operator.recoveries.action": "处理",
+  "operator.recoveries.drawer.title": "处理欠款",
+  "operator.recoveries.drawer.outstanding": "未结欠款：",
+  "operator.recoveries.form.amount": "金额",
+  "operator.recoveries.form.reason": "原因",
+  "operator.recoveries.form.writeOff": "核销",
+  "operator.recoveries.form.collection": "登记收回",
+  "operator.recoveries.form.collecting": "标为催收中",
+  "operator.recoveries.form.saving": "保存中…",
+  "operator.recoveries.form.reasonRequired": "请填写原因。",
+  "operator.recoveries.form.reasonInvalidCharacters": "原因包含不允许的字符。",
+  "operator.recoveries.form.reasonTooLong": "原因过长。",
+  "operator.recoveries.error.invalid_amount": "请输入大于零的金额（元），如 20.00。",
+  "operator.recoveries.error.invalid_reason": "请填写原因。",
+  "operator.recoveries.error.exceeds_outstanding":
+    "金额超过未结欠款，请刷新后按最新余额填写。",
+  "operator.recoveries.error.no_outstanding":
+    "该工人目前没有未结欠款，请刷新列表。",
+  "operator.recoveries.error.invalid_worker": "没有这个工人的欠款记录，请刷新列表。",
+  "operator.recoveries.error.invalid_kind": "未知的处理类型，请刷新后重试。",
   // 侧栏品牌旁的小标签（#573）：外壳只展示传入的文字。
   "operator.shell.badge": "运营",
 };

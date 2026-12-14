@@ -594,6 +594,8 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/categories/x",
       "/operator/categories/new",
       "/operator/payouts",
+      // Recovery 处理页（#1026）：财务门禁，地址泄露检查一并挡非财务。
+      "/operator/recoveries",
       "/operator/credential-types",
       "/operator/credentials",
       "/operator/tiers",
