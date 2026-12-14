@@ -798,6 +798,77 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     return coAdmin;
   }
 
+  // #1243 审查：Stripe 的 SetupIntent 在付款方式解绑后仍是 succeeded。
+  // 重放被替换掉的旧 SetupIntent 必须被拒，库里保持在用的付款方式，
+  // 网关一次 detach 都不发。
+  it("重放已被替换的旧 SetupIntent：拒绝，库仍是新的付款方式，不解绑任何付款方式", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
+    const second = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      second.intentId,
+    );
+    expect(gateway.setupIntents.get(first.intentId)!.status).toBe("succeeded");
+    const detach = vi.spyOn(gateway, "detachPaymentMethod");
+
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod
+        ?.paymentMethodId,
+    ).toBe(second.paymentMethodId);
+    expect(detach).not.toHaveBeenCalled();
+  });
+
+  it("解绑后重放原 SetupIntent：拒绝，仍是未绑定", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    const first = await completedSetup(owner, organization.id);
+    await orgs.confirmPaymentMethodSetup(
+      owner,
+      organization.id,
+      first.intentId,
+    );
+    await orgs.removePaymentMethod(owner, organization.id);
+
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toBeUndefined();
+  });
+
+  // #1243 审查（变异 M3 漏网）：succeeded 却没挂付款方式时拒绝且不写库。
+  it("SetupIntent 是 succeeded 但没挂付款方式：拒绝，不写库", async () => {
+    const { owner, organization } = await ownerWithOrg();
+    await orgs.startPaymentMethodSetup(owner, organization.id);
+    const intentId = [...gateway.setupIntents.keys()].at(-1)!;
+    const intent = await gateway.getSetupIntent(intentId);
+    vi.spyOn(gateway, "getSetupIntent").mockResolvedValueOnce({
+      ...intent,
+      status: "succeeded",
+      paymentMethodId: undefined,
+    });
+
+    await expect(
+      orgs.confirmPaymentMethodSetup(owner, organization.id, intentId),
+    ).rejects.toBeInstanceOf(PaymentMethodSetupRejectedError);
+
+    expect(
+      (await repo.getOrganization(organization.id))?.paymentMethod,
+    ).toBeUndefined();
+  });
+
   it("任一管理员都能确认绑定：写入库后 summary 读得到掩码；另一个管理员也能替换", async () => {
     const { owner, organization } = await ownerWithOrg();
     const coAdmin = await addCoAdmin(organization.id);

@@ -5274,6 +5274,9 @@ function gatedPayments() {
     getPaymentMethodSummary(paymentMethodId) {
       return inner.getPaymentMethodSummary(paymentMethodId);
     },
+    getPaymentMethodCustomerId(paymentMethodId) {
+      return inner.getPaymentMethodCustomerId(paymentMethodId);
+    },
     detachPaymentMethod(paymentMethodId) {
       return inner.detachPaymentMethod(paymentMethodId);
     },
@@ -10268,6 +10271,8 @@ describe("advanceToNow / runPayout", () => {
         getSetupIntent: (id) => underlying.getSetupIntent(id),
         getPaymentMethodSummary: (paymentMethodId) =>
           underlying.getPaymentMethodSummary(paymentMethodId),
+        getPaymentMethodCustomerId: (paymentMethodId) =>
+          underlying.getPaymentMethodCustomerId(paymentMethodId),
         detachPaymentMethod: (paymentMethodId) =>
           underlying.detachPaymentMethod(paymentMethodId),
         payout: (workerId, amount) => {

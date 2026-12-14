@@ -351,6 +351,7 @@ describe("getServerMarketplace", () => {
       createSetupIntent: notUsed,
       getSetupIntent: notUsed,
       getPaymentMethodSummary: notUsed,
+      getPaymentMethodCustomerId: notUsed,
       detachPaymentMethod: notUsed,
       createPaymentIntent: async (input) => {
         intents.push(input);
@@ -1336,6 +1337,7 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
       createSetupIntent: notUsed,
       getSetupIntent: notUsed,
       getPaymentMethodSummary: notUsed,
+      getPaymentMethodCustomerId: notUsed,
       detachPaymentMethod: notUsed,
     };
     const { getServerMarketplace } = await import("./marketplace.server");

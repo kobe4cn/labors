@@ -469,6 +469,28 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       });
     });
 
+    // #1243：customer 未展开是 id 串、展开是对象、解绑后是 null
+    it.each([
+      ["id 串", "cus_1243", "cus_1243"],
+      ["展开的对象", { id: "cus_1243" }, "cus_1243"],
+      ["null（已解绑）", null, undefined],
+    ])(
+      "getPaymentMethodCustomerId：customer 为%s时读回 %s",
+      async (_label, customer, expected) => {
+        const retrieve = vi
+          .spyOn(protoOf(sdk.paymentMethods), "retrieve")
+          .mockResolvedValue({ id: "pm_1243", customer } as unknown as Awaited<
+            ReturnType<Stripe.PaymentMethodResource["retrieve"]>
+          >);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        expect(await gateway.getPaymentMethodCustomerId("pm_1243")).toBe(
+          expected,
+        );
+        expect(retrieve.mock.calls[0][0]).toBe("pm_1243");
+      },
+    );
+
     it("detachPaymentMethod：调 paymentMethods.detach 解绑给定付款方式", async () => {
       const detach = vi
         .spyOn(protoOf(sdk.paymentMethods), "detach")

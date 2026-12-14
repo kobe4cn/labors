@@ -26,6 +26,8 @@ import type {
  *   getSetupIntent 读回同一 Customer；
  * - 绑定完成后 getPaymentMethodSummary 只回 type / brand / last4；
  * - detachPaymentMethod 解绑成功，解绑后摘要仍可读（Stripe 侧仍可 retrieve）；
+ * - getPaymentMethodCustomerId 绑定后读回所属 Customer，解绑后为 undefined
+ *   （#1243：SetupIntent 解绑后仍是 succeeded，靠它判断付款方式还能不能用）；
  * - 带 customer 的 createPaymentIntent（离线扣款）被拒不抛：返回
  *   requires_payment_method + declineCode；发卡行要求验证返回
  *   requires_action + declineCode authentication_required。同 jobId 重放
@@ -234,7 +236,7 @@ export function paymentGatewayContract(
       expect(summary.last4).toMatch(/^\d{4}$/);
     });
 
-    it("detachPaymentMethod 解绑成功；摘要仍可读（Stripe 解绑后仍可 retrieve）", async () => {
+    it("detachPaymentMethod 解绑成功；摘要仍可读（Stripe 解绑后仍可 retrieve），所属 Customer 变为 undefined，SetupIntent 仍是 succeeded", async () => {
       const { customerId } = await gateway.createCustomer({
         organizationId: `org-${crypto.randomUUID()}`,
       });
@@ -242,8 +244,18 @@ export function paymentGatewayContract(
       await completeSetupIntent(setupIntent.id);
       const { paymentMethodId } = await gateway.getSetupIntent(setupIntent.id);
 
+      expect(await gateway.getPaymentMethodCustomerId(paymentMethodId!)).toBe(
+        customerId,
+      );
+
       await gateway.detachPaymentMethod(paymentMethodId!);
 
+      expect(
+        await gateway.getPaymentMethodCustomerId(paymentMethodId!),
+      ).toBeUndefined();
+      expect((await gateway.getSetupIntent(setupIntent.id)).status).toBe(
+        "succeeded",
+      );
       const summary = await gateway.getPaymentMethodSummary(paymentMethodId!);
       expect(summary.type === "card" || summary.type === "nz_bank_account").toBe(
         true,

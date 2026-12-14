@@ -511,6 +511,18 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
           "setup intent has no payment method attached",
         );
       }
+      // 付款方式必须仍挂在本 Organization 的 Customer 上：Stripe 的
+      // SetupIntent 在付款方式解绑后仍是 succeeded，重放旧的 SetupIntent
+      // 会把已解绑（不能再离线扣款）的付款方式写回、再把在用的解绑掉
+      //（#1243 审查）。
+      if (
+        (await payments.getPaymentMethodCustomerId(newPaymentMethodId)) !==
+        customerId
+      ) {
+        throw new PaymentMethodSetupRejectedError(
+          "payment method is no longer attached to this customer",
+        );
+      }
       const previousPaymentMethodId =
         (await repo.getOrganization(orgId))?.paymentMethod?.paymentMethodId;
       // 先写库再 detach：detach 失败只记日志（Stripe 适配器的报错文案
