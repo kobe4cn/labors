@@ -146,7 +146,7 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.nav.operator.overview": "概览",
   "common.nav.operator.jobs": "工单",
   "common.nav.operator.assignments": "履约",
-  "common.nav.operator.disputes": "争议",
+  "common.nav.operator.disputes": "Dispute",
   "common.nav.operator.credentials": "资质审核",
   "common.nav.operator.payouts": "打款与对账",
   "common.nav.operator.recoveries": "Recovery 处理",

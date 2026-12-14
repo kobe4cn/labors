@@ -10,6 +10,7 @@ import { GrabRejectedError } from "../core/marketplace/assignments";
 import { isPlausibleId, isPlausibleUserId, isValidOrgId } from "../core/ids";
 import { isRatingSide } from "../core/rating";
 import {
+  AdditionalBonusDuplicateError,
   additionalBonusLedgerEntry,
   type AdditionalBonus,
   type NewAdditionalBonus,
@@ -407,7 +408,7 @@ function ledgerEntryFromRow(row: LedgerRow): LedgerEntry {
 }
 
 function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
-  return {
+  const bonus: AdditionalBonus = {
     id: row.id,
     workerId: row.workerId,
     amount: row.amount,
@@ -415,6 +416,10 @@ function additionalBonusFromRow(row: AdditionalBonusRow): AdditionalBonus {
     operatorId: row.operatorId,
     at: row.createdAt,
   };
+  // 列可空：null 时省略属性，与 fake 的不带键记录一致（契约的
+  // toEqual 忽略 undefined 不忽略 null，写法同 ledgerEntryFromRow）。
+  if (row.idempotencyKey !== null) bonus.idempotencyKey = row.idempotencyKey;
+  return bonus;
 }
 
 function recoveryActionFromRow(row: RecoveryActionRow): RecoveryAction {
@@ -1613,25 +1618,40 @@ export class PostgresRepository implements Repository {
     // Bonus 记录与账本条目在同一个数据库事务里落库（安全与部署约定：
     // 不能审计表落了记录而账本没记，或反过来；#1017）。账本条目由记录
     // id 派生（additionalBonusLedgerEntry），所以先插记录、拿 id 再记账。
-    return this.db.transaction(async (tx) => {
-      const bonusRows = await tx
-        .insert(schema.additionalBonuses)
-        .values({
-          id: crypto.randomUUID(),
-          workerId: input.workerId,
-          amount: input.amount,
-          reason: input.reason,
-          operatorId: input.operatorId,
-          createdAt: input.at,
-        })
-        .returning();
-      const bonus = additionalBonusFromRow(bonusRows[0]);
-      const entryRows = await tx
-        .insert(schema.ledgerEntries)
-        .values(ledgerValues(additionalBonusLedgerEntry(bonus)))
-        .returning();
-      return { bonus, entry: ledgerEntryFromRow(entryRows[0]) };
-    });
+    // 幂等键冲突（#1222）靠唯一索引兜底（多实例下先查后存挡不住并发），
+    // 在事务外接住转成业务错误，第二笔整体回滚——必须 return await，
+    // 直接 return transaction(...) 的话 catch 抓不到。
+    try {
+      return await this.db.transaction(async (tx) => {
+        const bonusRows = await tx
+          .insert(schema.additionalBonuses)
+          .values({
+            id: crypto.randomUUID(),
+            workerId: input.workerId,
+            amount: input.amount,
+            reason: input.reason,
+            operatorId: input.operatorId,
+            createdAt: input.at,
+            idempotencyKey: input.idempotencyKey ?? null,
+          })
+          .returning();
+        const bonus = additionalBonusFromRow(bonusRows[0]);
+        const entryRows = await tx
+          .insert(schema.ledgerEntries)
+          .values(ledgerValues(additionalBonusLedgerEntry(bonus)))
+          .returning();
+        return { bonus, entry: ledgerEntryFromRow(entryRows[0]) };
+      });
+    } catch (error) {
+      // 唯一索引只在键非空时才可能撞（PG 唯一索引允许多个 NULL）。
+      if (
+        input.idempotencyKey != null &&
+        isUniqueViolationOn(error, "additional_bonuses_idempotency_key_unique")
+      ) {
+        throw new AdditionalBonusDuplicateError(input.idempotencyKey);
+      }
+      throw error;
+    }
   }
 
   async listLedgerEntries(): Promise<LedgerEntry[]> {

@@ -1,0 +1,2 @@
+ALTER TABLE "additional_bonuses" ADD COLUMN "idempotency_key" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "additional_bonuses_idempotency_key_unique" ON "additional_bonuses" USING btree ("idempotency_key");
