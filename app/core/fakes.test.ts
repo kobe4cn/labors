@@ -67,9 +67,8 @@ notifierContract("FakeNotifier", async () => ({
   reset: async () => {},
 }));
 
-// paymentVerificationRequired（#1449）先只锁 Fake 的写入侧白名单：它的 PG
-// 读回（eventFromRow）由后续子票补，现在进共享契约会让 PG 侧变红；读回
-// 补上后把这条挪进 notifierContract（写法同 evidenceRejected 那条）。
+// paymentVerificationRequired（#1449）：这里只锁 Fake 的写入侧白名单；PG
+// 侧的写入与读回（eventFromRow）在 app/db/postgres-repository.test.ts。
 describe("FakeNotifier：paymentVerificationRequired 的写入侧白名单（#1449）", () => {
   it("带多余字段只留 kind、jobId、orgId：Organization 名称、电话不进通知（#27）", async () => {
     const notifier = new FakeNotifier();
