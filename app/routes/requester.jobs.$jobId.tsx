@@ -6,7 +6,9 @@
 // #239 加验收：待验收（evidenceSubmitted）
 // 时显示开工前 / 完工后照片对比（#407：Check-in 照片两列合并，照片区
 // sm 以上左右两栏并排、窄屏上下排；PhotoWatermark 叠加水印，照片没有
-// 定位时按 #49 决定 4 对 Requester 显示「未提供定位」）、完工说明与「确认
+// 定位时按 #49 决定 4 对 Requester 显示「未提供定位」；#412 起照片带
+// 拍摄时间时显示「拍摄时间 · 未提供定位」，旧数据没有拍摄时间的仍只
+// 显示「未提供定位」）、完工说明与「确认
 // 验收」按钮；确认走二次确认弹窗，写明将向 Worker 支付的金额（ADR 0004：
 // Job 价格 + 已批准 Variation，不扣 Retention）。发布页付款成功后跳到这里。
 // #394 加 Grab 前的改价与取消：open 时显示入口，改价与发布页共用
@@ -44,8 +46,9 @@ import type { Route } from "./+types/requester.jobs.$jobId";
 
 import { commandsFor } from "../auth/commands";
 import { requireRole } from "../auth/session.server";
-import type { GeoFix, VariationStatus } from "../core/ports";
+import type { Assignment, GeoFix, VariationStatus } from "../core/ports";
 import { beforePhotoRefsOf } from "../core/before-photos";
+import { capturedAtByRef } from "../core/photo-captured-at";
 import {
   MAX_REJECTION_REASON_LENGTH,
   rejectionOpensDispute,
@@ -123,6 +126,36 @@ function toGeoFix(
     return undefined;
   }
   return { ...serialized, capturedAt: new Date(serialized.capturedAt) };
+}
+
+/** 照片 src → 拍摄时间的 ISO 字符串（#412）：Check-in 照片（两列合并）
+ * 和完工照片里带拍摄时间的那些，旧数据没有拍摄时间的照片不放键。
+ * 配对在 capturedAtByRef 里按新列自己的下标做，这里只拿合并后的 ref
+ * 列表逐个查表（合并列表把旧单值列排在最前，不能拿它的下标配对）。 */
+function photoCapturedAtData(assignment: Assignment): Record<string, string> {
+  const capturedAt = capturedAtByRef(assignment);
+  const refs = [
+    ...beforePhotoRefsOf(assignment),
+    ...(assignment.evidence?.photoRefs ?? []),
+  ];
+  const data: Record<string, string> = {};
+  for (const ref of refs) {
+    const at = capturedAt.get(ref);
+    if (at !== undefined) {
+      data[`/photos/${ref}`] = at.toISOString();
+    }
+  }
+  return data;
+}
+
+/** 组件侧还原某张照片的拍摄时间（PhotoWatermark 要 Date）；旧数据
+ * 没有拍摄时间时为 undefined。 */
+function toCapturedAt(
+  photoCapturedAt: Record<string, string>,
+  src: string,
+): Date | undefined {
+  const iso = photoCapturedAt[src];
+  return iso === undefined ? undefined : new Date(iso);
 }
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -205,6 +238,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
           noteText: assignment.evidence.note.text,
           translatedNoteText,
           evidenceLocation: geoFixData(assignment.evidence.location),
+          // 照片自己的拍摄时间（#412）：没有定位时水印显示在「未提供
+          // 定位」前面；有定位时仍以定位里的采集时间为准。
+          photoCapturedAt: photoCapturedAtData(assignment),
           // ADR 0004：Worker 应得 = Job 价格 + 已批准 Variation，不扣
           // Retention，也不和 Service Fee 合并展示。
           payableCents: workerPayableOnAcceptance(
@@ -1591,6 +1627,10 @@ export default function RequesterJobDetailPage() {
                         lang={lang}
                         // 没有定位时对 Requester 显示「未提供定位」（#49 决定 4）。
                         showNoLocation={true}
+                        capturedAt={toCapturedAt(
+                          acceptance.photoCapturedAt,
+                          src,
+                        )}
                       />
                     ))}
                   </div>
@@ -1609,6 +1649,10 @@ export default function RequesterJobDetailPage() {
                       location={toGeoFix(acceptance.evidenceLocation)}
                       lang={lang}
                       showNoLocation={true}
+                      capturedAt={toCapturedAt(
+                        acceptance.photoCapturedAt,
+                        src,
+                      )}
                     />
                   ))}
                 </div>
