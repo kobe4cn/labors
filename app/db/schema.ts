@@ -247,8 +247,8 @@ export const assignments = pgTable(
     beforePhotoRefs: text("before_photo_refs").array(),
     /**
      * Check-in 照片的拍摄时间（#412）：与 before_photo_refs 按下标
-     * 一一对应，可空数组列。本票只有存储，无写入命令（写入和隐私
-     * 裁剪随下一张票一起做）；旧单值列 before_photo_ref 没有拍摄时间。
+     * 一一对应，可空数组列。Check-in 时写入，非当事人按隐私裁剪看不到
+     * （#1277）；旧单值列 before_photo_ref 没有拍摄时间。
      */
     beforePhotoCapturedAt: timestamp("before_photo_captured_at", {
       withTimezone: true,
