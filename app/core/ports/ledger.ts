@@ -16,14 +16,42 @@ export interface GatewayRefundRecord {
   reference: string;
 }
 
+/**
+ * 退款分录超出 PaymentIntent 可退余额、没退出去的差额
+ * （gateway_refund_shortfalls，#1036）：终止状态，等人工处理，不重试。
+ * 没有网关 reference——这部分根本没调网关。
+ */
+export interface GatewayRefundShortfallRecord {
+  /** 幂等键就是分录 id：一条退款分录最多一条差额记录。 */
+  ledgerEntryId: string;
+  jobId: string;
+  paymentIntentId: string;
+  /** 退款分录金额（含 Service Fee，与网关退款口径一致）。 */
+  entryAmount: Cents;
+  /** 这次实际退出去的金额（封顶到可退余额之后）。 */
+  refundedAmount: Cents;
+  /** 没退出去的差额：entryAmount - refundedAmount。 */
+  shortfall: Cents;
+}
+
 /** 账本只追加（#466 从 Repository 拆出）。 */
 export interface LedgerRepository {
   appendLedgerEntry(entry: NewLedgerEntry): Promise<LedgerEntry>;
   listLedgerEntries(): Promise<LedgerEntry[]>;
-  /** 已发出网关退款的分录 id 集合（gateway_refunds 的幂等账）。 */
+  /**
+   * 已发出网关退款或已记差额的分录 id 集合（gateway_refunds 与
+   * gateway_refund_shortfalls 两张表的并集）：退款派发靠它跳过已处理的分录。
+   */
   listGatewayRefundEntryIds(): Promise<Set<string>>;
+  /**
+   * 全部已发出的网关退款记录，调用方按 paymentIntentId 自行汇总出
+   * 已退金额（#1036）。顺序不作约定；差额记录不在其中。
+   */
+  listGatewayRefunds(): Promise<GatewayRefundRecord[]>;
   /** 落一条网关退款记录；同一 ledgerEntryId 重复落幂等，不报错。 */
   recordGatewayRefund(record: GatewayRefundRecord): Promise<void>;
+  /** 落一条退款差额记录；同一 ledgerEntryId 重复落幂等，不报错。 */
+  recordGatewayRefundShortfall(record: GatewayRefundShortfallRecord): Promise<void>;
   /**
    * 同一事务写一条 additional_bonuses 记录和一条账本条目
    * `BONUS → PAYABLE:<workerId>`（#1017）：任一步失败两者都不留。

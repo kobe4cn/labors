@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
 
@@ -31,6 +31,7 @@ import type {
   CreateCredentialTypeResult,
   CredentialType,
   GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
   Job,
   JobPayment,
   NewJob,
@@ -1800,10 +1801,37 @@ export class PostgresRepository implements Repository {
   }
 
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
-    const rows = await this.db
+    // 两张表各查一次再合并：差额记录与退款记录都可能单独存在（#1036）
+    const refunded = await this.db
       .select({ ledgerEntryId: schema.gatewayRefunds.ledgerEntryId })
       .from(schema.gatewayRefunds);
-    return new Set(rows.map((row) => row.ledgerEntryId));
+    const shortfalls = await this.db
+      .select({
+        ledgerEntryId: schema.gatewayRefundShortfalls.ledgerEntryId,
+      })
+      .from(schema.gatewayRefundShortfalls);
+    return new Set(
+      [...refunded, ...shortfalls].map((row) => row.ledgerEntryId),
+    );
+  }
+
+  async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
+    const rows = await this.db
+      .select()
+      .from(schema.gatewayRefunds)
+      // 顺序不是契约的一部分（端口注释写明），这里只保证结果稳定：
+      // created_at 精度到毫秒，同一毫秒的记录按主键排
+      .orderBy(
+        asc(schema.gatewayRefunds.createdAt),
+        asc(schema.gatewayRefunds.ledgerEntryId),
+      );
+    return rows.map((row) => ({
+      ledgerEntryId: row.ledgerEntryId,
+      jobId: row.jobId,
+      paymentIntentId: row.paymentIntentId,
+      amount: row.amount,
+      reference: row.reference,
+    }));
   }
 
   async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
@@ -1817,6 +1845,25 @@ export class PostgresRepository implements Repository {
         paymentIntentId: record.paymentIntentId,
         amount: record.amount,
         reference: record.reference,
+        createdAt: new Date(),
+      })
+      .onConflictDoNothing();
+  }
+
+  async recordGatewayRefundShortfall(
+    record: GatewayRefundShortfallRecord,
+  ): Promise<void> {
+    // 同一 ledgerEntryId 重复写幂等（onConflictDoNothing 保留第一次），
+    // 对齐内存 fake 的 Map 写入语义
+    await this.db
+      .insert(schema.gatewayRefundShortfalls)
+      .values({
+        ledgerEntryId: record.ledgerEntryId,
+        jobId: record.jobId,
+        paymentIntentId: record.paymentIntentId,
+        entryAmount: record.entryAmount,
+        refundedAmount: record.refundedAmount,
+        shortfall: record.shortfall,
         createdAt: new Date(),
       })
       .onConflictDoNothing();

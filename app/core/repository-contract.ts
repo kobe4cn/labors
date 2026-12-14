@@ -4004,6 +4004,138 @@ export function repositoryContract(
       );
     });
 
+    // #1036：退款分录超出 PaymentIntent 可退余额、没退出去的那部分记进
+    // gateway_refund_shortfalls（终止状态，等人工处理）。它不是退款，所以
+    // 分录要进「已处理」集合（下一轮不再重试），但不能出现在已退记录里。
+    it("只有差额记录：id 出现在 listGatewayRefundEntryIds，listGatewayRefunds 为空；同一 id 重复写不报错、不重复", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      expect((await repo.listGatewayRefundEntryIds()).size).toBe(0);
+
+      const shortfall = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        entryAmount: 12_345,
+        refundedAmount: 10_000,
+        shortfall: 2_345,
+      };
+      await repo.recordGatewayRefundShortfall(shortfall);
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id]),
+      );
+      expect(await repo.listGatewayRefunds()).toEqual([]);
+
+      // 幂等：同一分录重复写差额不报错，集合里仍只有这一个 id
+      await repo.recordGatewayRefundShortfall(shortfall);
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id]),
+      );
+    });
+
+    // #1036：退款封顶到 PaymentIntent 可退余额之前，要先按 PaymentIntent
+    // 汇总出已经退了多少，所以要能读出 gateway_refunds 的全部记录。
+    it("只有退款记录：listGatewayRefunds 精确等于写入的记录，集合只有这些 id", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 12_345,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      expect(await repo.listGatewayRefunds()).toEqual([]);
+
+      const record = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        reference: "refund-1",
+      };
+      await repo.recordGatewayRefund(record);
+      expect(await repo.listGatewayRefunds()).toEqual([record]);
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id]),
+      );
+
+      // 同一分录重复落、金额和 reference 不同：保留第一次。按 PaymentIntent
+      // 汇总已退金额（7a-4）依赖这一点，覆盖写会把已退金额算错。
+      await repo.recordGatewayRefund({
+        ...record,
+        amount: 1,
+        reference: "refund-1-retry",
+      });
+      expect(await repo.listGatewayRefunds()).toEqual([record]);
+
+      // 多条记录全部读出（不是只读第一条），每条的字段原样带回
+      const other = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-2",
+        to: "REQUESTER:requester-1",
+        amount: 7_000,
+        jobId: "job-2",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const otherRecord = {
+        ledgerEntryId: other.id,
+        jobId: "job-2",
+        paymentIntentId: "pi_test_2",
+        amount: 7_000,
+        reference: "refund-2",
+      };
+      await repo.recordGatewayRefund(otherRecord);
+
+      // 端口不约定顺序：先断言条数，再逐条比对
+      const listed = await repo.listGatewayRefunds();
+      expect(listed).toHaveLength(2);
+      expect(listed).toContainEqual(record);
+      expect(listed).toContainEqual(otherRecord);
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id, other.id]),
+      );
+    });
+
+    // #1036：一条分录封顶后退出去一部分（退款记录），剩下的记成差额。
+    // 两张表都指向这条分录，集合里只能算一个，已退金额也不能丢。
+    it("同一分录在两张表里都有：集合里只有这一个 id，已退记录仍只有这条退款", async () => {
+      const entry = await repo.appendLedgerEntry({
+        at: PUBLISHED_AT,
+        from: "SECURED:job-1",
+        to: "REQUESTER:requester-1",
+        amount: 15_000,
+        jobId: "job-1",
+        memo: "Refund Secured Amount",
+      } satisfies NewLedgerEntry);
+      const record = {
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        amount: 12_345,
+        reference: "refund-1",
+      };
+      await repo.recordGatewayRefund(record);
+      await repo.recordGatewayRefundShortfall({
+        ledgerEntryId: entry.id,
+        jobId: "job-1",
+        paymentIntentId: "pi_test_1",
+        entryAmount: 15_000,
+        refundedAmount: 12_345,
+        shortfall: 2_655,
+      });
+
+      expect(await repo.listGatewayRefundEntryIds()).toEqual(
+        new Set([entry.id]),
+      );
+      expect(await repo.listGatewayRefunds()).toEqual([record]);
+    });
+
     // #1024：Recovery 处理记录与账本条目同一事务写入。fake 不查外键、
     // PG 查，所以先建 worker 和 operator 两个用户（写法同上面的
     // recordAdditionalBonus）；失败回滚不在契约里测（注入手段两边不同），

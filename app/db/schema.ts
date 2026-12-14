@@ -660,6 +660,30 @@ export const gatewayRefunds = pgTable("gateway_refunds", {
 });
 
 /**
+ * 退款差额（#1036）：退款分录超出 PaymentIntent 可退余额、没退出去的
+ * 部分。终止状态，等人工处理，不重试——退款派发规则靠幂等键
+ * ledger_entry_id（主键，外键指向 ledger_entries，写法同 gateway_refunds）
+ * 跳过这条分录。单独一张表而不往 gateway_refunds 加列：这部分根本没调
+ * 网关、没有 reference，而 gateway_refunds.reference 是 NOT NULL。
+ * shortfall = entry_amount - refunded_amount。
+ */
+export const gatewayRefundShortfalls = pgTable("gateway_refund_shortfalls", {
+  /** 主键就是 ledger_entry_id：一条退款分录最多一条差额记录。 */
+  ledgerEntryId: text("ledger_entry_id")
+    .primaryKey()
+    .references(() => ledgerEntries.id),
+  jobId: text("job_id").notNull(),
+  paymentIntentId: text("payment_intent_id").notNull(),
+  /** 退款分录金额（含 Service Fee，与网关退款口径一致）。 */
+  entryAmount: cents("entry_amount"),
+  /** 这次实际退出去的金额（封顶到可退余额之后）。 */
+  refundedAmount: cents("refunded_amount"),
+  /** 没退出去的差额。 */
+  shortfall: cents("shortfall"),
+  createdAt: at("created_at"),
+});
+
+/**
  * Recovery 处理记录（#1024，ADR 0012）：财务 Operator 按 Worker 的
  * `RECOVERY:<workerId>` 欠款余额做的核销（Write-off）/ 收回
  * （Collection）/ 催收中（Collecting）标记。只追加：UPDATE / DELETE 由

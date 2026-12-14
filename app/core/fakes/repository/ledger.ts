@@ -7,7 +7,11 @@ import {
   type NewAdditionalBonus,
 } from "../../additional-bonus";
 import type { LedgerEntry, NewLedgerEntry } from "../../ledger";
-import type { GatewayRefundRecord, LedgerRepository } from "../../ports";
+import type {
+  GatewayRefundRecord,
+  GatewayRefundShortfallRecord,
+  LedgerRepository,
+} from "../../ports";
 import type { NewRecoveryAction, RecoveryAction } from "../../recovery-actions";
 
 /** 账本层（InMemoryRepository 继承链的最底层，#466）。 */
@@ -155,7 +159,14 @@ export class InMemoryLedgerStore implements LedgerRepository {
   protected readonly gatewayRefunds = new Map<string, GatewayRefundRecord>();
 
   async listGatewayRefundEntryIds(): Promise<Set<string>> {
-    return new Set(this.gatewayRefunds.keys());
+    return new Set([
+      ...this.gatewayRefunds.keys(),
+      ...this.gatewayRefundShortfalls.keys(),
+    ]);
+  }
+
+  async listGatewayRefunds(): Promise<GatewayRefundRecord[]> {
+    return [...this.gatewayRefunds.values()];
   }
 
   async recordGatewayRefund(record: GatewayRefundRecord): Promise<void> {
@@ -163,6 +174,22 @@ export class InMemoryLedgerStore implements LedgerRepository {
     // ON CONFLICT DO NOTHING 一致
     if (!this.gatewayRefunds.has(record.ledgerEntryId)) {
       this.gatewayRefunds.set(record.ledgerEntryId, record);
+    }
+  }
+
+  /** 退款差额记录（gateway_refund_shortfalls 的内存版），key 是分录 id。 */
+  protected readonly gatewayRefundShortfalls = new Map<
+    string,
+    GatewayRefundShortfallRecord
+  >();
+
+  async recordGatewayRefundShortfall(
+    record: GatewayRefundShortfallRecord,
+  ): Promise<void> {
+    // 同一分录重复写差额幂等：保留第一次的记录，与 PG 的
+    // ON CONFLICT DO NOTHING 一致
+    if (!this.gatewayRefundShortfalls.has(record.ledgerEntryId)) {
+      this.gatewayRefundShortfalls.set(record.ledgerEntryId, record);
     }
   }
 }
