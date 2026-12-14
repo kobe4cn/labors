@@ -59,7 +59,7 @@ Replace `<项目说明文件>` with the project notes' paths. Add questions spec
 
 ## 4. Draw the slices
 
-From the report, split the ticket into vertical slices. Each slice has ≤3 acceptance criteria, changes ≤4 existing files, and adds about ≤800 lines including tests. Every original acceptance criterion must land in exactly one child. Order the slices by their dependencies. Then apply the lower bound in `ticket-sizing.md`: fold screenshot-only, test-only, doc-only and one-or-two-line slices into the slice they belong to, and merge adjacent slices that fit the merged-ticket limit.
+From the report, split the ticket into vertical slices. Each slice has ≤3 acceptance criteria, changes ≤4 existing files, and adds about ≤800 lines including tests. Every original acceptance criterion must land in exactly one child. Order the slices by their dependencies. Every slice names the user-reachable entry it hangs off (or the sibling that wires it), and the last slice is a walkthrough ticket per the "用户能走通" section of `ticket-sizing.md`. Then apply the lower bound in `ticket-sizing.md`: fold screenshot-only, test-only, doc-only and one-or-two-line slices into the slice they belong to, and merge adjacent slices that fit the merged-ticket limit.
 
 ## 5. Write each guide
 
