@@ -1,7 +1,8 @@
 // 调度进程健康检查（#790，父票 #567/#560）的纯函数部分：解析
 // ADVANCE_STALE_AFTER_MS 阈值变量、按 system_state.last_advanced_at 距今
 // 判定调度进程是否还在推进。CLI（scheduler-health-cli.ts，npm run
-// scheduler:health）和下一张票的 Web /healthz 路由都复用这里。
+// scheduler:health）和 Web 的 /healthz 路由（app/routes/healthz.ts，#791）
+// 都复用这里。
 //
 // 注意：本模块会被 app/routes/ 引用，不能 import scheduler.server
 // （conventions.test.ts 禁止 Web 入口引用调度器），也不能起 setInterval；
@@ -42,9 +43,13 @@ export interface AdvanceHealth {
 }
 
 /**
- * 判定调度进程是否健康：lastAdvancedAt 距 now 超过 staleAfterMs（或从未
- * 推进）就不健康。正好等于阈值算健康。lagSeconds 按毫秒差向下取整；
- * lastAdvancedAt 是调度机器的时钟，读的机器时钟慢时差可能为负，钳到 0。
+ * 判定调度进程是否健康：从未推进，或 lastAdvancedAt 与 now 的距离超过
+ * staleAfterMs，就不健康；落后、超前两个方向都比，正好等于阈值算健康。
+ * 超前也要比（#895）：lastAdvancedAt 比当前时间晚很多，是调度机器的时钟
+ * 走快后被校回——此后每轮 advanceToNow 都抛 clock moved backwards，
+ * last_advanced_at 停在那个未来值上不再更新，推进其实是停的。只小幅超前
+ * （两台机器的时钟差）仍算健康。
+ * lagSeconds 按毫秒差向下取整；超前时钳到 0，不出现负数。
  */
 export function checkAdvanceHealth(
   lastAdvancedAt: Date | undefined,
@@ -54,10 +59,11 @@ export function checkAdvanceHealth(
   if (lastAdvancedAt === undefined) {
     return { ok: false, lagSeconds: null };
   }
-  const lagMs = Math.max(now.getTime() - lastAdvancedAt.getTime(), 0);
+  // ok 用没钳过的带符号差判：钳到 0 之后就看不出时钟超前超过阈值。
+  const diffMs = now.getTime() - lastAdvancedAt.getTime();
   return {
-    ok: lagMs <= staleAfterMs,
-    lagSeconds: Math.floor(lagMs / 1000),
+    ok: diffMs <= staleAfterMs && diffMs >= -staleAfterMs,
+    lagSeconds: Math.floor(Math.max(diffMs, 0) / 1000),
   };
 }
 

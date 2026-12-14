@@ -106,8 +106,7 @@ npm run scheduler
 ## 调度进程健康检查（#790）
 
 调度进程是单副本常驻进程，挂了不会有请求失败来暴露——用下面这条命令
-检查它是否还在推进（Web 的 `/healthz` 复用同一判定，是 #567 的下一张
-子票）：
+检查它是否还在推进（Web 的 `/healthz` 复用同一判定，见本节最后一条）：
 
 ```sh
 npm run scheduler:health
@@ -118,14 +117,29 @@ npm run scheduler:health
   只读 `DATABASE_URL`（必需）和可选的 `ADVANCE_STALE_AFTER_MS`，不需要
   照片存储、`SESSION_SECRET`、`APP_ORIGIN`。跑完即退出，适合当部署平台
   的容器健康检查 / 存活探针，不影响调度进程本身。
-- **退出码**：0 = 健康（`system_state.last_advanced_at` 距今不超过
-  阈值）；1 = 不健康（超过阈值、从未推进、连不上库或
-  `ADVANCE_STALE_AFTER_MS` 非法）。stdout 打一行
-  「距上次推进 N 秒 / 阈值 M 秒」（从未推进时是「从未推进 / 阈值 M 秒」），
-  不含业务数据；失败原因打在 stderr。
+- **判定**：`system_state.last_advanced_at` 距今不超过阈值就健康，正好
+  等于阈值算健康；落后、超前两个方向都比。
+  - 落后超过阈值：调度进程没在推进（停了，或每轮都失败，见下面
+    「告警建议」）。
+  - 时钟超前超过阈值也算不健康（#895）：`last_advanced_at` 比当前时间
+    还晚，通常是调度机器的时钟走快后被校回。之后每轮推进都抛
+    `clock moved backwards`（调度进程日志里是
+    `[advance] 定时推进失败：…`），`last_advanced_at` 停在那个未来值上
+    不更新，要等真实时间追上才恢复——期间推进是停的。小幅超前（机器
+    之间的时钟差）仍算健康。
+- **退出码**：0 = 健康；1 = 不健康（落后或超前超过阈值、从未推进、连不上
+  库或 `ADVANCE_STALE_AFTER_MS` 非法）。stdout 打一行
+  「距上次推进 N 秒 / 阈值 M 秒」（从未推进时是
+  「从未推进 / 阈值 M 秒」），不含业务数据；失败原因打在 stderr。
+  **以退出码为准**：秒数向下取整，落后超过阈值 1 毫秒时显示的仍是
+  「距上次推进 600 秒 / 阈值 600 秒」，时钟超前超过阈值时显示
+  「距上次推进 0 秒 / 阈值 600 秒」——单看文字都像健康。
 - **阈值变量**：`ADVANCE_STALE_AFTER_MS`，毫秒、正整数，不设时默认
   600000（10 分钟）。建议不低于 `ADVANCE_INTERVAL_MS` 的 2 倍——阈值
   比间隔还小的话，一轮正常耗时（或一次短暂卡顿）就会误报。
+  **留空串算非法**（只有不设才用默认值）：写成 `ADVANCE_STALE_AFTER_MS=`
+  （compose 的 `environment:` 里留空值就会出现）时健康检查一直报不健康，
+  CLI 每次退出码 1、`/healthz` 每次 500；要用默认值就把这一项整行删掉。
 - **告警建议**：
   - 单次退出码 1 先不动作：一轮推进慢、数据库抖动都会造成瞬时超阈，
     连续 2–3 次退出码 1 再告警或重启，避免抖动告警风暴。
@@ -133,6 +147,20 @@ npm run scheduler:health
     正常的，接入告警时把「部署后前几分钟」考虑进去。
   - 调度进程每轮全失败时 `last_advanced_at` 不更新（只在整轮成功后写），
     这条检查能发现「进程活着但每轮都报错」的状态，别只盯进程存活。
+  - 退出码 1 且显示「距上次推进 0 秒」是时钟超前超过阈值：到调度进程
+    日志里找 `clock moved backwards`。
+- **Web `/healthz`**（#791）：不需要登录，响应带
+  `Cache-Control: no-store`；响应体是 JSON，只有 `ok` 和
+  `advanceLagSeconds` 两个键（例如
+  `{"ok":true,"advanceLagSeconds":12}`），不含业务数据。
+  - 推进落后超过阈值、时钟超前超过阈值、从未推进：都是 **200 且
+    `ok:false`**（`advanceLagSeconds` 依次是落后的秒数、0、null）。有意
+    不回 503——Web 自己是好的，别让负载均衡把 Web 实例摘掉；监控要看
+    响应体的 `ok`，不能只看状态码。
+  - 连不上库，或读 `system_state` 超过 2 秒（例如迁移期间表被锁住）：
+    503，响应体 `{"ok":false,"advanceLagSeconds":null}`，原因只打在 Web
+    日志里（`[healthz] 读取 system_state 失败：…`）。
+  - `ADVANCE_STALE_AFTER_MS` 非法（含空串）：500，是配置错误。
 
 ## Stripe 收款配置（#1180）
 
