@@ -578,6 +578,20 @@ describe("/operator/recoveries action：门禁", () => {
     });
   });
 
+  it("未登录 + 外站 Origin 的 POST：403 而不是 302（跨站检查在权限之前）", async () => {
+    const { operatorRecoveries } = await loadRoutes();
+    await seedDebt();
+
+    await withoutWrite(async () => {
+      const caught = await catchThrown(() =>
+        operatorRecoveries.action(
+          actionArgs(recoveryForm(), { Origin: "https://evil.example" }),
+        ),
+      );
+      expect((caught as Response).status).toBe(403);
+    });
+  });
+
   it("不带任何来源头的 POST：403，不写库", async () => {
     const { operatorRecoveries } = await loadRoutes();
     await seedDebt();
@@ -803,6 +817,47 @@ describe("/operator/recoveries action：金额", () => {
   });
 });
 
+describe("/operator/recoveries action：兜底错误码与金额原样传递", () => {
+  it.each(["", "   "])(
+    "workerId 为 %j：400 invalid_worker，不写库（不出 5xx）",
+    async (workerId) => {
+      const { operatorRecoveries } = await loadRoutes();
+      await seedDebt();
+      const cookie = await financeCookie();
+
+      await withoutWrite(async () => {
+        const result = (await operatorRecoveries.action(
+          actionArgs(recoveryForm({ workerId }), { Cookie: cookie }),
+        )) as ActionData;
+        expect(result.init?.status).toBe(400);
+        expect(result.data).toEqual({ error: "invalid_worker" });
+      });
+    },
+  );
+
+  // 路由层把「元」字符串原样交给 core，不先换算再取整：超过两位小数、
+  // 科学计数法都由 core 拒为 invalid_amount。
+  it.each(["20.005", "1e3"])(
+    "金额 %j：400 invalid_amount，不写库",
+    async (amount) => {
+      const { operatorRecoveries } = await loadRoutes();
+      await seedDebt();
+      const cookie = await financeCookie();
+
+      await withoutWrite(async () => {
+        const result = (await operatorRecoveries.action(
+          actionArgs(recoveryForm({ amount }), { Cookie: cookie }),
+        )) as ActionData;
+        expect(result.init?.status).toBe(400);
+        expect(result.data).toEqual({
+          error: "invalid_amount",
+          field: "amount",
+        });
+      });
+    },
+  );
+});
+
 describe("/operator/recoveries action：核销 / 收回 / 催收中", () => {
   it("核销 NZ$20：余额从 NZ$50 减到 NZ$30，最新处理是这一次核销", async () => {
     const { operatorRecoveries } = await loadRoutes();
@@ -830,6 +885,11 @@ describe("/operator/recoveries action：核销 / 收回 / 催收中", () => {
     expect(await state.repo!.listLedgerEntries()).toHaveLength(
       ledgerBefore + 1,
     );
+    expect((await state.repo!.listLedgerEntries()).at(-1)).toMatchObject({
+      from: "WRITEOFF",
+      to: "RECOVERY:worker-1",
+      amount: 2_000,
+    });
     const actions = await state.repo!.listRecoveryActions();
     expect(actions).toHaveLength(1);
     expect(actions[0]!.operatorId).toBe("operator-1");
@@ -844,6 +904,21 @@ describe("/operator/recoveries action：核销 / 收回 / 催收中", () => {
       actionArgs(recoveryForm({ intent: "collection" }), { Cookie: cookie }),
     )) as ActionData;
     expect(first.data).toBeNull();
+    // 收回不是核销（ADR 0012）：最新处理是 collection，账本记的是平台外
+    // 收款 EXTERNAL_RECEIPT → RECOVERY，不是 WRITEOFF。
+    const afterFirst = await operatorRecoveries.loader(
+      recoveriesLoaderArgs({ Cookie: cookie }),
+    );
+    expect(afterFirst.rows[0]!.outstanding).toBe(3_000);
+    expect(afterFirst.rows[0]!.latest).toMatchObject({
+      kind: "collection",
+      amount: 2_000,
+    });
+    expect((await state.repo!.listLedgerEntries()).at(-1)).toMatchObject({
+      from: "EXTERNAL_RECEIPT",
+      to: "RECOVERY:worker-1",
+      amount: 2_000,
+    });
     // 再收回剩余 30：列表清空
     const result = (await operatorRecoveries.action(
       actionArgs(recoveryForm({ amount: "30.00", intent: "collection" }), {
@@ -864,8 +939,10 @@ describe("/operator/recoveries action：核销 / 收回 / 催收中", () => {
     const cookie = await financeCookie();
 
     // 带 amount 字段提交（页面上没有这个输入框，带了也被忽略）。
+    const form = collectingForm();
+    form.set("amount", "20.00");
     const result = (await operatorRecoveries.action(
-      actionArgs(collectingForm(), { Cookie: cookie }),
+      actionArgs(form, { Cookie: cookie }),
     )) as ActionData;
     expect(result.data).toBeNull();
 
