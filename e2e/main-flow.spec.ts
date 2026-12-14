@@ -113,6 +113,60 @@ async function expectPaymentMethodPageForbidden(page: Page, path: string) {
   expect(dataResponse.status()).toBe(403);
 }
 
+/**
+ * #1297：Operator 证据页的照片网格缩略图。照片 <img> 的 alt 是区块标题
+ *（alt），包住它的链接的可访问名也来自这个 alt。断言：图片与链接各
+ * count 个；第 i 个链接的 href 是第 i 张图的原图地址（/photos/<ref>），
+ * 并且在新标签页打开（看完不丢证据页的滚动位置）。调用方保证 page 已
+ * 登录 Operator、停在证据页、界面语言是英文。
+ */
+async function expectThumbnailLinks(page: Page, alt: string, count: number) {
+  const images = page.getByRole("img", { name: alt, exact: true });
+  const links = page.getByRole("link", { name: alt, exact: true });
+  await expect(images).toHaveCount(count);
+  await expect(links).toHaveCount(count);
+  for (let index = 0; index < count; index += 1) {
+    const src = await images.nth(index).getAttribute("src");
+    if (src === null || !src.startsWith("/photos/")) {
+      throw new Error(
+        `「${alt}」第 ${index + 1} 张照片的 src 不是原图地址：${src}`,
+      );
+    }
+    await expect(links.nth(index)).toHaveAttribute("href", src);
+    await expect(links.nth(index)).toHaveAttribute("target", "_blank");
+  }
+}
+
+/**
+ * #1297：缩略图并排成网格、是方形（不再一张一行的大图）。alt 这一组
+ * 照片都是方形，前两张顶边对齐、第二张在右边——调用方只对同一个照片
+ * 组里有两张以上的区块调用（不同打回各是一组，不能跨组比）。
+ */
+async function expectThumbnailGrid(page: Page, alt: string) {
+  const layout = await page
+    .getByRole("img", { name: alt, exact: true })
+    .evaluateAll((imgs) => {
+      const rects = imgs.map((img) => img.getBoundingClientRect());
+      const [first, second] = rects;
+      if (first === undefined || second === undefined) {
+        return null;
+      }
+      return {
+        square: rects.every(
+          (rect) => Math.abs(rect.width - rect.height) < 1,
+        ),
+        sideBySide:
+          second.left > first.left && Math.abs(second.top - first.top) < 1,
+      };
+    });
+  // 至少两张才谈得上「并排」：定位不到就报错，不让断言空过（#1101）。
+  if (layout === null) {
+    throw new Error(`「${alt}」照片不足两张，无法断言并排`);
+  }
+  expect(layout.square).toBe(true);
+  expect(layout.sideBySide).toBe(true);
+}
+
 /** 文件 input 里当前各文件的 lastModified 串（#555 的比对基准）。 */
 function fileInputLastModified(page: Page, selector: string) {
   return page.locator(selector).evaluate((input) =>
@@ -4573,8 +4627,9 @@ test.describe.serial("主链路", () => {
   // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
   // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
   // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
-  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。operator-2
-  // 复用上面 Category 用例的登录会话。
+  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。#1297：三组
+  // 照片都是指向原图的网格缩略图（带 Dispute 照片的点开看原图在 #658
+  // 的用例里）。operator-2 复用上面 Category 用例的登录会话。
   test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、三个空态（#1211）", async () => {
     const page = operatorPage!;
     await page.goto(`/operator/disputes/${disputeAssignmentId}`);
@@ -4622,6 +4677,19 @@ test.describe.serial("主链路", () => {
         name: "Completion photos at the time of this rejection",
       }),
     ).toHaveCount(4);
+
+    // #1297：照片是网格缩略图——每张 <img> 包在指向原图的链接里（链接
+    // 的可访问名来自图片 alt），链接在新标签页打开；完工证据的 2 张方形
+    // 缩略图并排（不再一张一行）。打回照片分属两次打回、每组一张，不跨
+    // 组比并排。
+    await expectThumbnailLinks(page, "Completion evidence", 2);
+    await expectThumbnailLinks(page, "Rework", 2);
+    await expectThumbnailLinks(
+      page,
+      "Completion photos at the time of this rejection",
+      4,
+    );
+    await expectThumbnailGrid(page, "Completion evidence");
 
     // 有数据的三个区块不显示空态；没有数据的三个显示空态。
     await expect(
@@ -4885,7 +4953,8 @@ test.describe.serial("主链路", () => {
   // 打回一次后 worker-1 带照片发起 Dispute（夹具走真实命令层），照片只在
   // disputes.photo_refs 里，不被任何 Assignment 引用——去掉路由 Dispute
   // 分支的可见性判断，worker-2 那条就会变红。本单 Requester、finance
-  // Operator、别的 Requester 由 app/routes/photos.test.ts 覆盖。
+  // Operator、别的 Requester 由 app/routes/photos.test.ts 覆盖。#1297 起
+  // 同一张照片在 Operator 证据页上按网格缩略图点开看原图，也在这里断言。
   test("Dispute 说明照片：本单 Worker 与 general Operator 200，别的 Worker 404（#658）", async () => {
     const job = await publishE2eJob("requester-1", "E2E dispute photo job");
     const assignment = await grabAndCheckIn("worker-1", job.id);
@@ -4905,6 +4974,34 @@ test.describe.serial("主链路", () => {
 
     const outsider = await worker2Page!.request.get(`/photos/${ref}`);
     expect(outsider.status()).toBe(404);
+
+    // #1297（票面 Browser check）：Dispute 照片在 Operator 证据页上是指向
+    // 原图的缩略图（链接可访问名 = Dispute 说明区块标题，href 就是上面
+    // 200 的那个地址）；点开在新标签页打开原图并解码成功，证据页自己
+    // 留在原处（不丢滚动位置）。
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${assignment.id}`);
+    await expectThumbnailLinks(page, "Dispute statement", 1);
+    const thumbnail = page.getByRole("link", {
+      name: "Dispute statement",
+      exact: true,
+    });
+    await expect(thumbnail).toHaveAttribute("href", `/photos/${ref}`);
+    const opened = page.waitForEvent("popup");
+    await thumbnail.click();
+    const original = await opened;
+    await original.waitForLoadState("load");
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    expect(original.url()).toBe(`${origin}/photos/${ref}`);
+    await expect
+      .poll(() =>
+        original
+          .locator("img")
+          .evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    expect(page.url()).toBe(`${origin}/operator/disputes/${assignment.id}`);
+    await original.close();
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});

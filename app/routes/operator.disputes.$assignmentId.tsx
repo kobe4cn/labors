@@ -7,7 +7,8 @@
 // 态）。历史区块只有本页：Dispute 说明与聊天按阅读者语言显示译文
 //（#810），原文始终可展开查看。数据拼装在
 // app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行（Operator
-// 已在 photos 路由的授权分支里）。
+// 已在 photos 路由的授权分支里），全页统一按网格缩略图显示、点开新
+// 标签页看原图（#1297）。
 // 可提交状态（disputed 且未裁决）时裁决区块里有裁决表单：资金类裁决
 //（全付 Worker / 全退 Requester / 按比例拆分）加「要求 Rework」（没下过
 // 才显示，提交后 Assignment 立即退回返工）。提交只留痕、不动账本，两档
@@ -681,20 +682,31 @@ function UserText({ text }: { text: string }) {
   return <p className="whitespace-pre-line text-sm">{text}</p>;
 }
 
-/** 照片列表：src 已是 /photos/<ref>；alt 用区块标题（同 Worker 详情页）。 */
+/**
+ * 照片网格缩略图（#1297）：src 已是 /photos/<ref>（原图，路由只有原图，
+ * 缩略图靠 CSS 缩小）；alt 用区块标题（同 Worker 详情页）。每张缩略图是
+ * 指向原图的普通 <a>，新标签页打开，看完不丢本页滚动位置。不能用
+ * <Link>：/photos/ 不是页面路由，会被当成客户端导航去取 .data。
+ */
 function PhotoList({ photos, alt }: { photos: PhotoView[]; alt: string }) {
   if (photos.length === 0) {
     return null;
   }
   return (
-    <div className="mt-2 flex flex-col gap-2">
+    <div className="mt-2 grid grid-cols-[repeat(auto-fill,minmax(8rem,1fr))] gap-2">
       {photos.map((photo) => (
-        <img
+        <a
           key={photo.src}
-          src={photo.src}
-          alt={alt}
-          className="max-w-sm rounded-control border border-border"
-        />
+          href={photo.src}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <img
+            src={photo.src}
+            alt={alt}
+            className="aspect-square w-full object-cover rounded-control border border-border"
+          />
+        </a>
       ))}
     </div>
   );
