@@ -5,19 +5,19 @@
 // notifications.bell.labelWithCount（#836）是 Worker 顶栏铃铛的 aria-label；
 // 没有未读时复用 common.ui.notifications，不另写一份。
 const en = {
-  "notifications.event.jobGrabbed": "Your job \"{title}\" has been grabbed.",
-  "notifications.event.newJobAvailable": "New job \"{title}\" is available to grab.",
+  "notifications.event.jobGrabbed": 'Your job "{title}" has been grabbed.',
+  "notifications.event.newJobAvailable":
+    'New job "{title}" is available to grab.',
   "notifications.event.evidenceSubmitted":
-    "Completion evidence has been submitted for job \"{title}\".",
+    'Completion evidence has been submitted for job "{title}".',
   "notifications.event.evidenceRejected":
-    "Completion evidence for job \"{title}\" was rejected. Please rework the job.",
+    'Completion evidence for job "{title}" was rejected. Please rework the job.',
   "notifications.event.evidenceRejectedDisputed":
-    "Completion evidence for job \"{title}\" was rejected and opened as a Dispute; an Operator will decide.",
-  "notifications.event.jobPaymentFailed":
-    "Payment for job \"{title}\" failed.",
+    'Completion evidence for job "{title}" was rejected and opened as a Dispute; an Operator will decide.',
+  "notifications.event.jobPaymentFailed": 'Payment for job "{title}" failed.',
   "notifications.event.jobPaymentSucceeded":
-    "Payment for job \"{title}\" succeeded.",
-  "notifications.event.jobAccepted": "Job \"{title}\" has been accepted.",
+    'Payment for job "{title}" succeeded.',
+  "notifications.event.jobAccepted": 'Job "{title}" has been accepted.',
   "notifications.event.chatMessage":
     "New chat message on assignment {id}.",
   "notifications.unread": "Unread: {count}",
