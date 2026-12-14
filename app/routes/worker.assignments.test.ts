@@ -17,6 +17,7 @@ import { RecordingTranslator } from "../core/fakes/translation";
 import {
   catchThrown,
   resetWorkerRouteState,
+  saveWorkerBankAccountFixture,
   seedOpenJob,
   seedWorkerRouteUsers,
   snapshotOfPreset,
@@ -347,13 +348,18 @@ describe("/worker/assignments loader：未结 Recovery 余额（#334）", () => 
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await oweRecovery("worker-1", 8_000);
     await seedAcceptedAssignment(marketplace, "House cleaning");
-    const payout = await marketplace.runPayout("operator-1");
-    // 扣减额 = min(8_000, floor(12_000 / 2)) = 6_000（#333）；实付 6_000
-    expect(payout.lines).toHaveLength(1);
-    expect(payout.lines[0]).toMatchObject({
+    // runPayout 只给有银行账户的 Worker 建批（#1308，ADR 0015）。
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
+    await marketplace.runPayout("operator-1");
+    // 扣减额 = min(8_000, floor(12_000 / 2)) = 6_000（#333）；实付 6_000。
+    // 新批次的明细在批次行里（jsonb lines 为空）。
+    const lines = await workerRouteState.repo!.listPayoutLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
       workerId: "worker-1",
       amount: 6_000,
       recovered: 6_000,
+      status: "pending",
     });
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 

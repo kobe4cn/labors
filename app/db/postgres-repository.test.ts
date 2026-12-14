@@ -91,6 +91,7 @@ import { describePg, pgTestUrl, truncateAll } from "./test-db";
 import { createPgListener } from "./pg-listener";
 import type { ListenerTimers } from "./pg-listener";
 import { allMaliciousStrings } from "../test/malicious-inputs";
+import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
 const OTP_NOW = new Date("2026-01-05T08:00:00.000Z");
@@ -2170,10 +2171,14 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     return job;
   }
 
-  it("两池并发 runPayout（Promise.allSettled）只转一次账、只多 1 条批次，另一次抛 NothingToPayError 不写批次（#375）", async () => {
+  it("两池并发 runPayout（Promise.allSettled）只记一次账、只多 1 条批次，另一次抛 NothingToPayError 不写批次（#375）", async () => {
     const repoA = new PostgresRepository(poolA);
     const marketA = marketplace(repoA);
     const marketB = marketplace(new PostgresRepository(poolB));
+    // runPayout 只给有银行账户的 Worker 建批（#1308）：payout_lines.worker_id
+    // 外键到 users，先建用户再存账户。
+    await repoA.createUser({ id: "w1", phone: "+64219993015", role: "worker" });
+    await saveWorkerBankAccountFixture(repoA, "w1");
     await acceptedJob(marketA, "r1", "w1");
     const ledgerBefore = (await repoA.listLedgerEntries()).length;
 
@@ -2182,7 +2187,8 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       marketB.runPayout("op-2"),
     ]);
 
-    expect(payments.payouts).toEqual([{ workerId: "w1", amount: 10_000 }]);
+    // 建批不调支付网关（#24、ADR 0015）
+    expect(payments.payouts).toEqual([]);
     // 一次拿到全部应付，另一次没有应付；不依赖哪次先拿到锁
     const fulfilled = results.filter((r) => r.status === "fulfilled");
     const rejected = results.filter((r) => r.status === "rejected");
@@ -2193,7 +2199,16 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     );
     const payouts = await repoA.listPayouts();
     expect(payouts).toHaveLength(1);
-    expect(payouts[0]!.lines.map((l) => l.amount)).toEqual([10_000]);
+    // 新批次的 jsonb lines 为空，明细在批次行（待转账）。
+    expect(payouts[0]!.lines).toEqual([]);
+    expect(
+      (await repoA.listPayoutLines()).map((line) => [
+        line.workerId,
+        line.amount,
+        line.recovered,
+        line.status,
+      ]),
+    ).toEqual([["w1", 10_000, 0, "pending"]]);
     expect(await repoA.listLedgerEntries()).toHaveLength(ledgerBefore + 1);
   });
 
@@ -2281,6 +2296,15 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
       phone: "+64219993013",
       role: "worker",
     });
+    // 没有银行账户的 Worker 不进批次，runPayout 会抛 NothingToPayError（#1308）
+    await repoA.saveWorkerBankAccount(
+      {
+        userId: worker.id,
+        accountName: "Worker",
+        accountNumber: "12-3456-0000123-000",
+      },
+      NOW,
+    );
     const operator = await repoA.createUser({
       phone: "+64219993014",
       role: "operator",
