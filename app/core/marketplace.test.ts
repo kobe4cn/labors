@@ -1769,8 +1769,14 @@ describe("publishJob 的 title / description.text × 恶意输入用例集（#11
     storedText: string,
   ): Promise<void> {
     const { repo, payments, marketplace } = await setup();
+    // lang 用非默认的 zh-CN，落库时被改写成别的语言能被看出来
+    const base = publishInput("r1");
     const job = await marketplace.publishJob(
-      withUntrustedText({ ...publishInput("r1") }, field, value),
+      withUntrustedText(
+        { ...base, description: { ...base.description, lang: "zh-CN" } },
+        field,
+        value,
+      ),
     );
 
     expect(job.status).toBe("open");
@@ -1782,7 +1788,7 @@ describe("publishJob 的 title / description.text × 恶意输入用例集（#11
     const other: TextField = field === "title" ? "description" : "title";
     expect(textOf(saved, other)).toBe(textOf(publishInput("r1"), other));
     // description 的 lang 原样保留（只换 text）。
-    expect(saved.description.lang).toBe("en");
+    expect(saved.description.lang).toBe("zh-CN");
   }
 
   for (const { field, rule, maxLength } of TEXT_FIELDS) {
