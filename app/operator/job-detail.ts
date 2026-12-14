@@ -1,7 +1,8 @@
 // 运营后台 Job 详情的数据拼装（#706，运营人工核对 2/3）：从 Repository
-// 逐字段拼出只读详情，供运营打电话人工核对。电话是隐私数据：只进本模块
-// 的返回值（Operator 详情 loader 用），不放进任何共享 loader 或命令，也
-// 不做模块级缓存（Web 多实例约定）。
+// 逐字段拼出只读详情，供运营打电话人工核对。电话与账号姓名（ADR 0013，
+// #1031：姓名只对 Operator 和本人可见）是隐私数据：只进本模块的返回值
+// （Operator 详情 loader 用），不放进任何共享 loader 或命令，也不做
+// 模块级缓存（Web 多实例约定）。
 import type {
   Assignment,
   AssignmentStatus,
@@ -68,6 +69,8 @@ export interface OperatorJobPlacedBy {
   userId: string;
   /** 用户表里的手机号；用户记录缺失（脏数据）时为空串，页面显示占位。 */
   phone: string;
+  /** 账号姓名（ADR 0013，#1031）：只对 Operator 下发；没有姓名时没有该键。 */
+  displayName?: string;
   /** Organization 名称；个人发布的 Job 没有该键。 */
   organizationName?: string;
 }
@@ -76,6 +79,8 @@ export interface OperatorJobPlacedBy {
 export interface OperatorJobWorker {
   userId: string;
   phone: string;
+  /** 账号姓名（ADR 0013，#1031）：只对 Operator 下发；没有姓名时没有该键。 */
+  displayName?: string;
   tier: Tier;
   assignmentStatus: AssignmentStatus;
 }
@@ -120,12 +125,19 @@ export async function loadOperatorJobDetail(
       : repo.getOrganization(job.requesterId),
   ]);
   const assignment = currentAssignment(jobId, assignments);
+  const workerUser =
+    assignment === undefined
+      ? undefined
+      : await repo.getUser(assignment.workerId);
   const worker =
     assignment === undefined
       ? undefined
       : {
           userId: assignment.workerId,
-          phone: (await repo.getUser(assignment.workerId))?.phone ?? "",
+          phone: workerUser?.phone ?? "",
+          ...(workerUser?.displayName === undefined
+            ? {}
+            : { displayName: workerUser.displayName }),
           tier: (await tierForWorker(repo, assignment.workerId, now)).tier,
           assignmentStatus: assignment.status,
         };
@@ -152,6 +164,9 @@ export async function loadOperatorJobDetail(
     placedBy: {
       userId: placedById,
       phone: placedByUser?.phone ?? "",
+      ...(placedByUser?.displayName === undefined
+        ? {}
+        : { displayName: placedByUser.displayName }),
       ...(organization === undefined ? {} : { organizationName: organization.name }),
     },
     ...(worker === undefined ? {} : { worker }),

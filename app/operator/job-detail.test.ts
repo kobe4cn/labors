@@ -193,6 +193,72 @@ describe("loadOperatorJobDetail", () => {
     });
   });
 
+  // #1031：姓名只下发给 Operator（ADR 0013），写在 detail 里由路由回落。
+  it("下单人和 Worker 都有姓名：displayName 带真实姓名（#1031）", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await repo.updateUserDisplayName("requester-1", "Aroha Smith");
+    await grabJob(repo, job.id);
+    await repo.updateUserDisplayName("worker-1", "Hemi Jones");
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+
+    expect(detail?.placedBy.displayName).toBe("Aroha Smith");
+    expect(detail?.worker?.displayName).toBe("Hemi Jones");
+    expect(detail?.worker?.phone).toBe("+64210000002");
+  });
+
+  // #1031：没有姓名时不带 displayName 键（写法同 organizationName），
+  // 路由据此回落到 userNameKey 的文案。
+  it("下单人和 Worker 都没有姓名：不带 displayName 键（#1031）", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo);
+    await grabJob(repo, job.id);
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+
+    expect(detail?.placedBy).not.toHaveProperty("displayName");
+    expect(detail?.worker).not.toHaveProperty("displayName");
+    expect(detail?.placedBy.phone).toBe("+64210000001");
+    expect(detail?.worker?.phone).toBe("+64210000002");
+  });
+
+  // #1031：Organization 名下的 Job，姓名是下单 Member（publishedBy）的，
+  // 不是 orgId 的（orgId 查不到用户，Organization 名称照旧单独下发）。
+  it("Organization 名下的 Job：displayName 是下单 Member 的（#1031）", async () => {
+    const repo = new InMemoryRepository();
+    await repo.createUser({
+      id: "member-1",
+      phone: "+64219999999",
+      role: "requester",
+    });
+    const org = await repo.createOrganizationWithAdmin(
+      { name: "Acme Ltd", nzbn: "1234567890123", createdAt: NOW },
+      "member-1",
+    );
+    await repo.updateUserDisplayName("member-1", "Mia Chen");
+    const job = await seedJob(repo, {
+      requesterId: org.id,
+      publishedBy: "member-1",
+    });
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+
+    expect(detail?.placedBy.displayName).toBe("Mia Chen");
+    expect(detail?.placedBy.organizationName).toBe("Acme Ltd");
+  });
+
+  // Watch out：用户记录缺失（脏数据）不能抛错，电话回落空串、姓名回落。
+  it("用户记录缺失（脏数据）：电话空串、不带 displayName、不抛错（#1031）", async () => {
+    const repo = new InMemoryRepository();
+    const job = await seedJob(repo, { requesterId: "ghost-user" });
+
+    const detail = await loadOperatorJobDetail(repo, job.id, NOW);
+
+    expect(detail?.placedBy).toEqual({ userId: "ghost-user", phone: "" });
+    expect(detail?.placedBy).not.toHaveProperty("displayName");
+  });
+
   // 验收标准 3：已撤回接单（withdrawn）的 Worker 不出现在「当前 Worker」。
   it("Worker 已 withdrawn（#402 免责退出，无 abandonedAt）：不出现 Worker 区块", async () => {
     const repo = new InMemoryRepository();
