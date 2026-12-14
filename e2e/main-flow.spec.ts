@@ -1096,6 +1096,65 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 组织工单的照片对 Member 放行（#1182，票面 Browser check）：admin
+  // Member（requester-1）打开 evidenceSubmitted 的组织工单详情页，验收块
+  // 的开工前照片与完工照片经 /photos/:ref 真取回来（不是撕图占位，
+  // naturalWidth > 0），en / zh-CN 各截一张。非成员与被移出后的 404 由
+  // app/routes/photos.test.ts 覆盖（requester-1 是唯一 admin，移不出去）。
+  test("组织工单详情：Member 的开工前与完工照片能加载（#1182）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Photo Org Ltd");
+    const orgJob = await publishE2eJob(organization.id, "E2E org photo job");
+    const assignment = await grabAndCheckIn("worker-1", orgJob.id);
+    await submitEvidence("worker-1", assignment.id);
+
+    const response = await page.goto(`/requester/jobs/${orgJob.id}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "E2E org photo job" }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Evidence submitted", { exact: true }),
+    ).toBeVisible();
+
+    // 照片数量按夹具（checkIn 1 张开工前、submitEvidence 2 张完工）逐张
+    // 等解码完成：src 是 /photos/:ref 且 naturalWidth > 0（照片路由对
+    // Member 放行的端到端证明）。
+    async function expectPhotosLoaded(locator: Locator, count: number) {
+      await expect(locator).toHaveCount(count);
+      for (const photo of await locator.all()) {
+        await expect(photo).toBeVisible();
+        await expect(photo).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+        await expect
+          .poll(() =>
+            photo.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+          )
+          .toBeGreaterThan(0);
+      }
+    }
+    await expectPhotosLoaded(page.getByAltText("Before start"), 1);
+    await expectPhotosLoaded(page.getByAltText("After completion"), 2);
+    await page.screenshot({
+      path: "test-results/requester-1182-org-photos-en.png",
+    });
+
+    // zh-CN 视角：同一页照片 alt 换成中文，同样真加载。
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expectPhotosLoaded(page.getByAltText("开工前"), 1);
+    await expectPhotosLoaded(page.getByAltText("完工后"), 2);
+    await page.screenshot({
+      path: "test-results/requester-1182-org-photos-zh-CN.png",
+    });
+
+    // 切回 en，不把语言偏好漏给后面的步骤（写法同 #767 用例）。
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByAltText("Before start", { exact: true }),
+    ).toHaveCount(1);
+  });
+
   test("worker-1 访问 /requester/jobs：403 错误页", async () => {
     const page = workerPage!;
     await login(page, WORKER_PHONE, "/");
