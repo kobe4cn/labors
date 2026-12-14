@@ -1,15 +1,19 @@
-// 短信渠道的组合 Notifier（#647）：包住任意 Notifier 实现，站内通知照常
-// 写入；遇到需要短信的事件（目前只有 newJobAvailable）时再按收件人语言
-// 发一条固定文案的短信。挑选哪些 Worker 收新 Job 短信不在本模块（后续
-// 子票）。无进程内状态（多实例部署，安全与部署约定）。
+// 短信渠道的组合 Notifier（#647、#1178）：包住任意 Notifier 实现，站内通知
+// 照常写入；遇到需要短信的事件（newJobAvailable 与 evidenceRejected）时
+// 再按收件人语言发一条固定文案的短信。挑选哪些 Worker 收新 Job 短信不在
+// 本模块（pushNewJob 已按免打扰与每日上限筛过）；打回短信在这层按收件人
+// 的偏好筛选（#1178 方案 C）。无进程内状态：免打扰时段内直接丢弃，不排队、
+// 不起定时器补发（多实例部署，安全与部署约定）。
 import type { Lang } from "../i18n";
+import { isInQuietHours } from "./quiet-hours";
 import type {
+  Clock,
   Notification,
   NotificationEvent,
   NotificationPage,
   Notifier,
+  Repository,
   SmsSender,
-  User,
 } from "./ports";
 
 /**
@@ -22,12 +26,24 @@ const NEW_JOB_SMS: Record<Lang, string> = {
   "zh-CN": "有新的工单可以抢啦，打开 Labors 查看详情。",
 };
 
+/**
+ * 打回短信（#1178）：第一次打回和转 Dispute 的第二次打回共用一条中性
+ * 文案——只说被打回，不说「请返工」，因为进 Dispute 的那次要等运营裁决。
+ * 同样不带链接、Job 标题、打回原因、地址、电话。
+ */
+const EVIDENCE_REJECTED_SMS: Record<Lang, string> = {
+  en: "Your completion evidence was rejected. Open Labors to check details.",
+  "zh-CN": "你提交的完工凭证已被打回，打开 Labors 查看详情。",
+};
+
 export interface SmsNotifierDeps {
   /** 站内通知渠道（生产是 PostgresNotifier，#538）。 */
   inner: Notifier;
   sms: SmsSender;
-  /** 只用到 getUser：收件人手机号与界面语言从这里查。 */
-  users: { getUser(id: string): Promise<User | undefined> };
+  /** 只用到 getUser 与 getWorkerProfile：收件人手机号、界面语言与短信偏好从这里查。 */
+  users: Pick<Repository, "getUser" | "getWorkerProfile">;
+  /** 判定免打扰时段用的当前时刻（打回短信）。 */
+  clock: Clock;
 }
 
 export class SmsNotifier implements Notifier {
@@ -41,7 +57,7 @@ export class SmsNotifier implements Notifier {
     // 站内通知是主路径，先写；短信只是叠加渠道，任何一步失败都不能
     // 让 publish 抛错、拖垮调用方（发通知的命令本身已经成功）。
     await this.deps.inner.publish(userId, event);
-    if (event.kind !== "newJobAvailable") {
+    if (event.kind !== "newJobAvailable" && event.kind !== "evidenceRejected") {
       return;
     }
     try {
@@ -49,14 +65,36 @@ export class SmsNotifier implements Notifier {
       if (user === undefined || user.phone === "") {
         return;
       }
-      await this.deps.sms.sendSms(user.phone, NEW_JOB_SMS[user.lang ?? "en"]);
+      let message = NEW_JOB_SMS[user.lang ?? "en"];
+      if (event.kind === "evidenceRejected") {
+        const profile = await this.deps.users.getWorkerProfile(userId);
+        // 方案 C（#1178 人的决定）：免打扰时段内直接丢弃、不补发；每日上限
+        // 为 0 时不发。缺键表示不限，所以必须比 === 0；没有 profile 时照发。
+        // 不计入、不占用每日次数（不碰 claimJobPush）。newJobAvailable 不走
+        // 这里：pushNewJob 已筛过，推送循环里逐个 Worker 多查一次资料会随
+        // Worker 数增长。
+        if (
+          profile?.dailySmsLimit === 0 ||
+          isInQuietHours(
+            this.deps.clock.now(),
+            profile?.quietStart,
+            profile?.quietEnd,
+          )
+        ) {
+          return;
+        }
+        message = EVIDENCE_REJECTED_SMS[user.lang ?? "en"];
+      }
+      await this.deps.sms.sendSms(user.phone, message);
     } catch (error) {
       // 日志只写错误类型，不打 error.message、不打手机号：短信渠道的
       // 错误文本常带收件号码（写法对齐 marketplace/shared.ts 的口径）。
       const errorName = error instanceof Error ? error.name : typeof error;
-      console.error(
-        `newJobAvailable sms failed for job ${event.jobId}: ${errorName}`,
-      );
+      const target =
+        event.kind === "evidenceRejected"
+          ? `assignment ${event.assignmentId}`
+          : `job ${event.jobId}`;
+      console.error(`${event.kind} sms failed for ${target}: ${errorName}`);
     }
   }
 

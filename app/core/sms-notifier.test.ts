@@ -1,24 +1,51 @@
-// 短信渠道的组合 Notifier（#647）：newJobAvailable 事件站内照常写入、
-// 再按收件人语言发固定文案的短信；其他事件只走站内；短信侧任何失败
-// （用户不存在、手机号为空、渠道抛错）不拖垮站内通知。
+// 短信渠道的组合 Notifier（#647、#1178）：newJobAvailable 与 evidenceRejected
+// 事件站内照常写入、再按收件人语言发固定文案的短信（evidenceRejected 遵守
+// 免打扰时段与 dailySmsLimit === 0，不计入每日次数）；其他事件只走站内；
+// 短信侧任何失败（用户不存在、手机号为空、读偏好/时钟/渠道抛错）不拖垮站内通知。
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { FakeNotifier, FakeSmsSender, InMemoryRepository } from "./fakes";
-import type { SmsSender } from "./ports";
+import { localDayKey } from "../i18n/datetime";
+import { findTermHits } from "../i18n/terms";
+import {
+  FakeClock,
+  FakeNotifier,
+  FakeSmsSender,
+  InMemoryRepository,
+} from "./fakes";
+import type { SmsSender, WorkerProfile } from "./ports";
 import { SmsNotifier } from "./sms-notifier";
 
-// 固定文案的预期值：不带链接，不含 Job 标题、地址、电话（#16 人的决定）。
+// 固定文案的预期值：不带链接，不含 Job 标题、打回原因、地址、电话（#16 / #1178）。
 const EN = "A new job is available to grab. Open Labors to check details.";
 const ZH_CN = "有新的工单可以抢啦，打开 Labors 查看详情。";
+const EVIDENCE_REJECTED_EN =
+  "Your completion evidence was rejected. Open Labors to check details.";
+const EVIDENCE_REJECTED_ZH_CN = "你提交的完工凭证已被打回，打开 Labors 查看详情。";
+
+// 2026-12-08T08:00:00Z = Pacific/Auckland 21:00（夏令时 UTC+13，照 new-job-push.test.ts）。
+const NOW = new Date("2026-12-08T08:00:00.000Z");
 
 const PHONE = "+64210000002";
 
-function make() {
+function baseProfile(overrides: Partial<WorkerProfile> = {}): WorkerProfile {
+  return {
+    userId: "worker-1",
+    homeSuburb: "Mount Eden",
+    homeCity: "Auckland",
+    radiusKm: 15,
+    categoryIds: ["plumbing"],
+    equipment: ["ute", "trailer", "car"],
+    ...overrides,
+  };
+}
+
+function make(now: Date = NOW) {
   const inner = new FakeNotifier();
   const sms = new FakeSmsSender();
   const repo = new InMemoryRepository();
-  const notifier = new SmsNotifier({ inner, sms, users: repo });
-  return { inner, sms, repo, notifier };
+  const clock = new FakeClock(now);
+  const notifier = new SmsNotifier({ inner, sms, users: repo, clock });
+  return { inner, sms, repo, clock, notifier };
 }
 
 describe("SmsNotifier（#647）", () => {
@@ -84,6 +111,358 @@ describe("SmsNotifier（#647）", () => {
       expect(h.sms.sent[0].message).toBe(EN);
       expect(h.sms.sent[0].message).not.toContain("job-secret-title-and-address");
       expect(h.sms.sent[0].message).not.toContain(PHONE);
+    });
+
+    it("不重复校验 WorkerProfile（免打扰与上限由 pushNewJob 筛选，#1178）", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      // 即使资料设了免打扰（命中 21:00）且每日上限为 0，newJobAvailable 也不再拦截
+      await h.repo.saveWorkerProfile(
+        baseProfile({
+          userId: "worker-1",
+          quietStart: "21:00",
+          quietEnd: "23:00",
+          dailySmsLimit: 0,
+        }),
+      );
+      const getProfile = vi.spyOn(h.repo, "getWorkerProfile");
+
+      await h.notifier.publish("worker-1", {
+        kind: "newJobAvailable",
+        jobId: "job-1",
+      });
+
+      expect(h.sms.sent).toEqual([{ phone: PHONE, message: EN }]);
+      expect(getProfile).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("evidenceRejected：站内 + 按偏好发短信（#1178）", () => {
+    it.each([
+      ["en", false, EVIDENCE_REJECTED_EN],
+      ["en", true, EVIDENCE_REJECTED_EN],
+      ["zh-CN", false, EVIDENCE_REJECTED_ZH_CN],
+      ["zh-CN", true, EVIDENCE_REJECTED_ZH_CN],
+    ] as const)(
+      "用户语言 %s、disputed=%s、没有 profile：只给该工人发一条固定文案短信，内层收到同一事件",
+      async (lang, disputed, message) => {
+        const h = make();
+        await h.repo.createUser({
+          id: "requester-1",
+          phone: "+64210000001",
+          role: "requester",
+          lang,
+        });
+        await h.repo.createUser({
+          id: "worker-1",
+          phone: PHONE,
+          role: "worker",
+          lang,
+        });
+        await h.repo.createUser({
+          id: "worker-2",
+          phone: "+64210000003",
+          role: "worker",
+          lang,
+        });
+
+        await h.notifier.publish("worker-1", {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-1",
+          disputed,
+        });
+
+        expect(h.sms.sent).toEqual([{ phone: PHONE, message }]);
+        expect(
+          h.inner.items.map((n) => ({ userId: n.userId, event: n.event })),
+        ).toEqual([
+          {
+            userId: "worker-1",
+            event: {
+              kind: "evidenceRejected",
+              jobId: "job-1",
+              assignmentId: "a-1",
+              disputed,
+            },
+          },
+        ]);
+      },
+    );
+
+    it("lang 未设置：缺省英文文案", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+      });
+
+      await h.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: false,
+      });
+
+      expect(h.sms.sent).toEqual([
+        { phone: PHONE, message: EVIDENCE_REJECTED_EN },
+      ]);
+    });
+
+    it("正文是固定文案：不含 jobId / assignmentId / 原因 / 地址 / 电话，zh-CN 遵守 #1115 译名表", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-en",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.createUser({
+        id: "worker-zh",
+        phone: "+64210000003",
+        role: "worker",
+        lang: "zh-CN",
+      });
+
+      await h.notifier.publish("worker-en", {
+        kind: "evidenceRejected",
+        jobId: "job-secret-address",
+        assignmentId: "asg-secret-reason",
+        disputed: false,
+      });
+      await h.notifier.publish("worker-zh", {
+        kind: "evidenceRejected",
+        jobId: "job-secret-address",
+        assignmentId: "asg-secret-reason",
+        disputed: true,
+      });
+
+      expect(h.sms.sent.map((sent) => sent.message)).toEqual([
+        EVIDENCE_REJECTED_EN,
+        EVIDENCE_REJECTED_ZH_CN,
+      ]);
+      for (const msg of h.sms.sent.map((sent) => sent.message)) {
+        expect(msg).not.toContain("job-secret-address");
+        expect(msg).not.toContain("asg-secret-reason");
+        expect(msg).not.toContain(PHONE);
+        expect(msg).not.toContain("+64210000003");
+        expect(msg).not.toMatch(/https?:\/\//i);
+      }
+      // terms.test.ts 只扫 i18n 字典，扫不到这里的常量：补扫 zh-CN 短信
+      expect(findTermHits({ sms: EVIDENCE_REJECTED_ZH_CN })).toEqual([]);
+    });
+
+    it("有 profile 但没设免打扰和每日上限：照发短信", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.saveWorkerProfile(baseProfile({ userId: "worker-1" }));
+
+      await h.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: false,
+      });
+
+      expect(h.sms.sent).toEqual([
+        { phone: PHONE, message: EVIDENCE_REJECTED_EN },
+      ]);
+      expect(h.inner.items).toHaveLength(1);
+    });
+
+    it("免打扰时段内不发短信且出时段后不补发，站内通知照发；时段外照发（含跨午夜与 [start, end) 边界）", async () => {
+      // 同日免打扰：NOW 是 Auckland 21:00，命中 21:00–23:00 开始边界
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.saveWorkerProfile(
+        baseProfile({
+          userId: "worker-1",
+          quietStart: "21:00",
+          quietEnd: "23:00",
+        }),
+      );
+
+      await h.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: false,
+      });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items).toHaveLength(1);
+      // 推进时钟离开免打扰时段（到 00:00），不会自动补发
+      h.clock.advance(3 * 3_600_000);
+      expect(h.sms.sent).toEqual([]);
+
+      // 跨午夜免打扰 22:00–07:00
+      const h2 = make();
+      await h2.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h2.repo.saveWorkerProfile(
+        baseProfile({
+          userId: "worker-1",
+          quietStart: "22:00",
+          quietEnd: "07:00",
+        }),
+      );
+
+      // 21:00：时段外，照发
+      await h2.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: false,
+      });
+      expect(h2.sms.sent).toHaveLength(1);
+
+      // 22:00：开始边界，含头，不发
+      h2.clock.advance(1 * 3_600_000);
+      await h2.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-2",
+        assignmentId: "a-2",
+        disputed: false,
+      });
+      expect(h2.sms.sent).toHaveLength(1);
+
+      // 06:59：跨午夜后仍在时段内，不发
+      h2.clock.advance(8 * 3_600_000 + 59 * 60_000);
+      await h2.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-3",
+        assignmentId: "a-3",
+        disputed: false,
+      });
+      expect(h2.sms.sent).toHaveLength(1);
+
+      // 07:00：结束边界，不含尾，照发
+      h2.clock.advance(60_000);
+      await h2.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-4",
+        assignmentId: "a-4",
+        disputed: true,
+      });
+      expect(h2.sms.sent).toHaveLength(2);
+      expect(h2.inner.items).toHaveLength(4);
+    });
+
+    it("dailySmsLimit 为 0 时不发短信，站内通知照发，且不调用 claimJobPush", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.saveWorkerProfile(
+        baseProfile({ userId: "worker-1", dailySmsLimit: 0 }),
+      );
+      const originalClaim = h.repo.claimJobPush.bind(h.repo);
+      let claimCalls = 0;
+      h.repo.claimJobPush = async (input) => {
+        claimCalls += 1;
+        return originalClaim(input);
+      };
+
+      await h.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: false,
+      });
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items.map((n) => n.event)).toEqual([
+        {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-1",
+          disputed: false,
+        },
+      ]);
+      expect(claimCalls).toBe(0);
+    });
+
+    it("dailySmsLimit 为正数（如 1）时照发、不计入也不占用每日次数，且不调用 claimJobPush", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+        lang: "en",
+      });
+      await h.repo.saveWorkerProfile(
+        baseProfile({ userId: "worker-1", dailySmsLimit: 1 }),
+      );
+      const originalClaim = h.repo.claimJobPush.bind(h.repo);
+      let claimCalls = 0;
+      h.repo.claimJobPush = async (input) => {
+        claimCalls += 1;
+        return originalClaim(input);
+      };
+
+      // 先发一次打回短信：照发，且不调 claimJobPush
+      await h.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: false,
+      });
+      expect(h.sms.sent).toHaveLength(1);
+      expect(claimCalls).toBe(0);
+
+      // 每日 1 次的新单推送配额未被占用：仍能抢占 1 次，第 2 次满额被拒
+      const dayKey = localDayKey(NOW);
+      expect(
+        await originalClaim({
+          jobId: "job-push-1",
+          workerId: "worker-1",
+          dayKey,
+          sentAt: NOW,
+          dailyLimit: 1,
+        }),
+      ).toBe(true);
+      expect(
+        await originalClaim({
+          jobId: "job-push-2",
+          workerId: "worker-1",
+          dayKey,
+          sentAt: NOW,
+          dailyLimit: 1,
+        }),
+      ).toBe(false);
+
+      // 每日新单推送已满额时，打回短信仍照发且不调用 claimJobPush
+      await h.notifier.publish("worker-1", {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: true,
+      });
+      expect(h.sms.sent).toHaveLength(2);
+      expect(claimCalls).toBe(0);
     });
   });
 
@@ -165,7 +544,12 @@ describe("SmsNotifier（#647）", () => {
           throw new Error(`gateway rejected ${PHONE}`);
         },
       };
-      const notifier = new SmsNotifier({ inner: h.inner, sms, users: h.repo });
+      const notifier = new SmsNotifier({
+        inner: h.inner,
+        sms,
+        users: h.repo,
+        clock: h.clock,
+      });
 
       await expect(
         notifier.publish("worker-1", { kind: "newJobAvailable", jobId: "job-1" }),
@@ -175,9 +559,135 @@ describe("SmsNotifier（#647）", () => {
         { kind: "newJobAvailable", jobId: "job-1" },
       ]);
       expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0]).toEqual([
+        "newJobAvailable sms failed for job job-1: Error",
+      ]);
       const logged = JSON.stringify(error.mock.calls);
       expect(logged).not.toContain(PHONE);
-      expect(logged).toContain("Error");
+    });
+
+    it("evidenceRejected 手机号为空 / 用户不存在：跳过短信，publish 不抛错，站内通知仍写入", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-empty",
+        phone: "",
+        role: "worker",
+      });
+
+      await expect(
+        h.notifier.publish("worker-empty", {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-1",
+          disputed: false,
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        h.notifier.publish("worker-nobody", {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-2",
+          disputed: true,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items).toHaveLength(2);
+    });
+
+    it("evidenceRejected sendSms 抛错：publish 不抛错，站内照常写入，日志只写 kind、assignmentId 与错误名", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+      });
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const sms: SmsSender = {
+        sendSms: async () => {
+          throw new Error(`gateway rejected ${PHONE}`);
+        },
+      };
+      const notifier = new SmsNotifier({
+        inner: h.inner,
+        sms,
+        users: h.repo,
+        clock: h.clock,
+      });
+
+      await expect(
+        notifier.publish("worker-1", {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-1",
+          disputed: false,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(h.inner.items.map((n) => n.event)).toEqual([
+        {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-1",
+          disputed: false,
+        },
+      ]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0]).toEqual([
+        "evidenceRejected sms failed for assignment a-1: Error",
+      ]);
+      expect(JSON.stringify(error.mock.calls)).not.toContain(PHONE);
+    });
+
+    it("evidenceRejected 读 profile 或时钟抛错：publish 不抛错，站内照常写入，不发短信", async () => {
+      const h = make();
+      await h.repo.createUser({
+        id: "worker-1",
+        phone: PHONE,
+        role: "worker",
+      });
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.spyOn(h.repo, "getWorkerProfile").mockRejectedValueOnce(
+        new Error(`db leak ${PHONE}`),
+      );
+
+      await expect(
+        h.notifier.publish("worker-1", {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-profile",
+          disputed: false,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items).toHaveLength(1);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0]).toEqual([
+        "evidenceRejected sms failed for assignment a-profile: Error",
+      ]);
+      expect(JSON.stringify(error.mock.calls)).not.toContain(PHONE);
+
+      vi.spyOn(h.clock, "now").mockImplementationOnce(() => {
+        throw new RangeError(`clock leak ${PHONE}`);
+      });
+
+      await expect(
+        h.notifier.publish("worker-1", {
+          kind: "evidenceRejected",
+          jobId: "job-1",
+          assignmentId: "a-clock",
+          disputed: true,
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(h.sms.sent).toEqual([]);
+      expect(h.inner.items).toHaveLength(2);
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls[1]).toEqual([
+        "evidenceRejected sms failed for assignment a-clock: RangeError",
+      ]);
+      expect(JSON.stringify(error.mock.calls)).not.toContain(PHONE);
     });
   });
 

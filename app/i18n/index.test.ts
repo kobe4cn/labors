@@ -308,6 +308,17 @@ describe("i18n 字典", () => {
     }
   });
 
+  // #1178：Worker 设置页短信说明补一句——打回返工通知也会发短信，但在免打扰
+  // 时段内或每日上限为 0 时不发（中英文对齐，zh-CN 遵守 #1115 译名表）。
+  it("worker.me.sms.description 在 en / zh-CN 下说明打回通知受免打扰与上限为 0 约束（#1178）", () => {
+    expect(t("en", "worker.me.sms.description")).toBe(
+      "We'll text you when a new job matches you. Set quiet hours (24-hour HH:MM, e.g. 22:00) and a daily cap; leave everything empty for no limits. Rework notices are texted too, except during quiet hours or when your daily cap is 0.",
+    );
+    expect(t("zh-CN", "worker.me.sms.description")).toBe(
+      "有匹配你的新工单时我们会发短信通知。可设置免打扰时段（24 小时制 HH:MM，如 22:00）和每日短信上限，全部留空表示不限。打回返工通知也会发短信，但在免打扰时段内或每日上限为 0 时不发。",
+    );
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });

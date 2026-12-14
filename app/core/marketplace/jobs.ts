@@ -28,7 +28,7 @@ import type {
 } from "../ports";
 import { callOutFeeFor } from "../variation";
 import type { MarketplaceContext } from "./context";
-import { preconditionOf, recipientsFor } from "./shared";
+import { adminsOf, preconditionOf, recipientsFor } from "./shared";
 import { PublishJobRejectedError } from "../publish-job-rejected";
 
 // #1061：错误类型挪到 ../publish-job-rejected（拆掉与 delivery-job 的
@@ -433,6 +433,10 @@ export interface JobCommands {
    * PAYMENT_FAILURE_REASONS 白名单里的机器码——网关的原始错误消息与
    * 发卡行的原始 declineCode 不入库。不传时不写（undefined，个人付款
    * 的行为不变）。
+   *
+   * reason 是 requires_action 时（#524，ADR 0010：发卡行要求验证，Job
+   * 不发布）：通知的收件人是经办 Member 加 Organization 的全部管理员
+   *（去重），个人 Requester 仍只发本人。其他 reason 的收件人不变。
    */
   failJobPayment(
     jobId: string,
@@ -1139,7 +1143,16 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       // 通知在结算落地之后发：每个收件人单独兜住，一个失败不挡其他
       // 收件人、也不拖垮结算结果（#536，口径同 evidenceSubmitted）。
       // 日志只写 jobId 与错误名，不写个人数据。
-      for (const userId of await recipientsFor(ctx, job.requesterId, jobId)) {
+      let recipients = await recipientsFor(ctx, job.requesterId, jobId);
+      // 发卡行要求验证（#524，ADR 0010）：验证要管理员回来做，所以
+      // Organization 的全部管理员也收，与经办 Member 去重。其他原因
+      // （被拒、网关出错）和不带 reason 的 webhook / 对账路径不扩收件人。
+      if (reason === "requires_action") {
+        recipients = [
+          ...new Set([...recipients, ...(await adminsOf(ctx, job.requesterId))]),
+        ];
+      }
+      for (const userId of recipients) {
         try {
           await notifier.publish(userId, { kind: "jobPaymentFailed", jobId });
         } catch (error) {

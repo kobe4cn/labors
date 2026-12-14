@@ -26,6 +26,7 @@ const state = vi.hoisted(() => ({
   poolCalls: 0,
   repoCalls: 0,
   marketplaceSms: [] as unknown[],
+  marketplaceClock: [] as unknown[],
   stores: [] as WarrantyClaimStore[],
   notifiers: [] as FakeNotifier[],
   smsNotifierDeps: [] as SmsNotifierDeps[],
@@ -183,6 +184,7 @@ vi.mock("./marketplace", async (importOriginal) => {
     ...actual,
     createMarketplace: (deps: Parameters<typeof actual.createMarketplace>[0]) => {
       state.marketplaceSms.push(deps.sms);
+      state.marketplaceClock.push(deps.clock);
       return actual.createMarketplace(deps);
     },
   };
@@ -205,6 +207,7 @@ beforeEach(() => {
   state.poolCalls = 0;
   state.repoCalls = 0;
   state.marketplaceSms = [];
+  state.marketplaceClock = [];
   state.stores = [];
   state.notifiers = [];
   state.smsNotifierDeps = [];
@@ -1206,6 +1209,9 @@ describe("通知的服务端组装（#538）", () => {
     expect(deps.users).toBe(state.repo);
     // #796：短信出口来自 getServerSmsSender（同一个实例，一条短信出口）。
     expect(deps.sms).toBe(getServerSmsSender());
+    // #1178：SmsNotifier 与 createMarketplace 共用同一份 serverClock。
+    expect(state.marketplaceClock).toHaveLength(1);
+    expect(deps.clock).toBe(state.marketplaceClock[0]);
     // createMarketplace 的 sms（Requester 侧提醒短信）也是同一个出口。
     expect(state.marketplaceSms).toHaveLength(1);
     expect(state.marketplaceSms[0]).toBe(getServerSmsSender());
@@ -1389,6 +1395,187 @@ describe("待付款超时对账规则的服务端组装（#1033）", () => {
       ],
       ["FEE", "REQUESTER:requester-1", 780, "Refund Service Fee"],
     ]);
+  });
+});
+
+describe("离线扣款 PaymentIntent 重放补存规则的服务端组装（#1127）", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("生产的 dueRules 注入了 paymentIntentReplayRule 且排在 paymentReconcileRule 之前：卡在 pendingPayment 无 intent 的离线单，同一轮先重放补存 id、再由对账走 getPaymentIntent 确认并由过期规则退款", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    state.production = true;
+    stubFakeSmsEnv();
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+
+    const savedCustomer = {
+      customerId: "cus_1127_server",
+      paymentMethodId: "pm_1127_server",
+    };
+    const createCalls: CreatePaymentIntentInput[] = [];
+    const intent: PaymentIntentInfo = {
+      id: "pi_test_fake_1127",
+      jobId: "",
+      amount: 15_780,
+      status: "succeeded",
+      clientSecret: null,
+    };
+    const notUsed = (): Promise<never> =>
+      Promise.reject(new Error("本用例不应调用"));
+    state.stripeStub = {
+      charge: notUsed,
+      payout: notUsed,
+      refund: notUsed,
+      createPaymentIntent: async (input: CreatePaymentIntentInput) => {
+        createCalls.push(input);
+        intent.jobId = input.jobId;
+        intent.amount = input.amount;
+        return { ...intent };
+      },
+      getPaymentIntent: async (id: string) => {
+        expect(id).toBe(intent.id);
+        return { ...intent };
+      },
+      // 若重放规则未接入或排在对账规则之后，对账会触发 Search API 并在这里抛错变红
+      findSucceededPaymentIntentByJob: notUsed,
+      createCustomer: notUsed,
+      createSetupIntent: notUsed,
+      getSetupIntent: notUsed,
+      getPaymentMethodSummary: notUsed,
+      getPaymentMethodCustomerId: notUsed,
+      detachPaymentMethod: notUsed,
+    };
+
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    // 模拟发布时网关已建意图、但 setJobPaymentIntent 没落库的付款记录
+    const job = await state.repo!.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 15_000,
+        timeWindow: {
+          start: new Date("2026-12-10T09:00:00.000Z"),
+          end: new Date("2026-12-10T12:00:00.000Z"),
+        },
+        status: "pendingPayment",
+        publishedAt: new Date("2026-12-10T08:00:00.000Z"),
+      },
+      { price: 15_000, fee: 780, customer: savedCustomer },
+    );
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect(createCalls).toEqual([
+      {
+        jobId: job.id,
+        amount: 15_780,
+        customer: savedCustomer,
+      },
+    ]);
+    expect((await state.repo!.getJobPayment(job.id))?.paymentIntentId).toBe(
+      intent.id,
+    );
+    expect((await marketplace.getJob(job.id))?.status).toBe("expired");
+    expect(
+      (await state.repo!.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      ["REQUESTER:requester-1", `SECURED:${job.id}`, 15_000, "Secured Amount"],
+      ["REQUESTER:requester-1", "FEE", 780, "Service Fee"],
+      [
+        `SECURED:${job.id}`,
+        "REQUESTER:requester-1",
+        15_000,
+        "Refund Secured Amount",
+      ],
+      ["FEE", "REQUESTER:requester-1", 780, "Refund Service Fee"],
+    ]);
+  });
+
+  it("服务端组装的 paymentIntentReplayRule 补存后遇到 requires_action：经 settle 调 failJobPayment，Job 转 paymentFailed 并记 reason", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T08:00:00.000Z"));
+    state.production = true;
+    stubFakeSmsEnv();
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+
+    const savedCustomer = {
+      customerId: "cus_1127_action",
+      paymentMethodId: "pm_1127_action",
+    };
+    const notUsed = (): Promise<never> =>
+      Promise.reject(new Error("本用例不应调用"));
+    state.stripeStub = {
+      charge: notUsed,
+      payout: notUsed,
+      refund: notUsed,
+      createPaymentIntent: async (input: CreatePaymentIntentInput) => ({
+        id: "pi_test_fake_1127_action",
+        jobId: input.jobId,
+        amount: input.amount,
+        status: "requires_action",
+        clientSecret: null,
+        declineCode: "authentication_required",
+      }),
+      getPaymentIntent: notUsed,
+      findSucceededPaymentIntentByJob: notUsed,
+      createCustomer: notUsed,
+      createSetupIntent: notUsed,
+      getSetupIntent: notUsed,
+      getPaymentMethodSummary: notUsed,
+      getPaymentMethodCustomerId: notUsed,
+      detachPaymentMethod: notUsed,
+    };
+
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await state.repo!.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Garden tidy-up",
+        description: { text: "Mow the lawn", lang: "en" },
+        price: 15_000,
+        timeWindow: {
+          start: new Date("2026-12-13T09:00:00.000Z"),
+          end: new Date("2026-12-13T12:00:00.000Z"),
+        },
+        status: "pendingPayment",
+        publishedAt: new Date("2026-12-10T08:00:00.000Z"),
+      },
+      { price: 15_000, fee: 780, customer: savedCustomer },
+    );
+
+    vi.setSystemTime(new Date("2026-12-10T09:00:00.000Z"));
+    await marketplace.advanceToNow();
+
+    expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+    expect(await state.repo!.getJobPayment(job.id)).toMatchObject({
+      paymentIntentId: "pi_test_fake_1127_action",
+      status: "failed",
+      failureReason: "requires_action",
+    });
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
   });
 });
 

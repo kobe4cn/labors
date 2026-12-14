@@ -40,6 +40,13 @@ export const ACCOUNTS: SeedAccount[] = [
   },
 ];
 
+// 演示 Organization（#1316）：开发与浏览器验收用，requester-1 作为管理员。
+// NZBN 仅要求 13 位数字格式（不向外部核验），名字避开 e2e 夹具里的组织名。
+const DEMO_ORGANIZATION = {
+  name: "Demo Organization Ltd",
+  nzbn: "9429000000001",
+} as const;
+
 export async function seed(
   repo: Repository,
   accounts: SeedAccount[] = ACCOUNTS,
@@ -90,6 +97,29 @@ export async function seed(
         categoryIds: PRESET_CATEGORIES.map((category) => category.id),
         equipment: [...EQUIPMENT_IDS],
       });
+    }
+  }
+  // 演示 Organization（#1316）：只在本次种子包含 requester-1 时幂等建立，
+  // 避免自定义账号子集调用 seed() 时写入无关组织或触发 users 外键错误。
+  if (normalized.some((account) => account.id === "requester-1")) {
+    const existingOrgs = await repo.listOrganizationsForUser("requester-1");
+    let demoOrg = existingOrgs[0];
+    if (demoOrg === undefined) {
+      demoOrg = await repo.createOrganizationWithAdmin(
+        {
+          name: DEMO_ORGANIZATION.name,
+          nzbn: DEMO_ORGANIZATION.nzbn,
+          createdAt: new Date(),
+        },
+        "requester-1",
+      );
+      console.log(
+        `已创建演示 Organization：${demoOrg.name}（付款方式页：/requester/organizations/${demoOrg.id}/payment-method）`,
+      );
+    } else {
+      console.log(
+        `演示 Organization 已存在，跳过：${demoOrg.name}（付款方式页：/requester/organizations/${demoOrg.id}/payment-method）`,
+      );
     }
   }
 }

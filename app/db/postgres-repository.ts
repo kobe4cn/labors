@@ -1202,6 +1202,24 @@ export class PostgresRepository implements Repository {
     return rows.length === 0 ? undefined : jobPaymentFromRow(rows[0]);
   }
 
+  async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
+    // 只查卡住的离线扣款记录（#1127）：不带时间过滤，超过 24 小时的记录
+    // 由重放规则自己分流告警；结果集只含未落 intent 的 pending 行，不随
+    // 全表增长。customer_id 与 payment_method_id 都要非空，避免半空数据。
+    const rows = await this.db
+      .select()
+      .from(schema.jobPayments)
+      .where(
+        and(
+          eq(schema.jobPayments.status, "pending"),
+          isNull(schema.jobPayments.paymentIntentId),
+          isNotNull(schema.jobPayments.customerId),
+          isNotNull(schema.jobPayments.paymentMethodId),
+        ),
+      );
+    return rows.map(jobPaymentFromRow);
+  }
+
   async settleJobPayment(
     jobId: string,
     outcome: "succeeded" | "failed",

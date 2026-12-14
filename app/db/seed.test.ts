@@ -55,6 +55,20 @@ async function expectWorkerProfilesSeeded(repo: InMemoryRepository) {
   await expect(repo.getWorkerProfile("operator-1")).resolves.toBeUndefined();
 }
 
+/** 断言演示 Organization 已建且 requester-1 是唯一的 admin（#1316）。 */
+async function expectDemoOrganizationSeeded(repo: InMemoryRepository) {
+  const orgs = await repo.listOrganizationsForUser("requester-1");
+  expect(orgs).toHaveLength(1);
+  expect(orgs[0].nzbn).toMatch(/^[0-9]{13}$/);
+  const member = await repo.getOrganizationMember(orgs[0].id, "requester-1");
+  expect(member).toEqual({
+    orgId: orgs[0].id,
+    userId: "requester-1",
+    role: "admin",
+  });
+  return orgs[0];
+}
+
 describe("seed", () => {
   it("生产构建（PROD=true）下抛错说明原因，且不写任何账号", async () => {
     vi.stubEnv("PROD", true);
@@ -65,6 +79,7 @@ describe("seed", () => {
 
     await expectSeededNothing(repo);
     expect(createUser).not.toHaveBeenCalled();
+    expect(await repo.listOrganizationsForUser("requester-1")).toEqual([]);
   });
 
   it("生产模式（NODE_ENV=production）下也抛错，且不写任何账号", async () => {
@@ -76,19 +91,42 @@ describe("seed", () => {
 
     await expectSeededNothing(repo);
     expect(createUser).not.toHaveBeenCalled();
+    expect(await repo.listOrganizationsForUser("requester-1")).toEqual([]);
   });
 
-  it("开发 / 测试环境下建出 5 个账号，Worker 带资料，重复执行幂等（#387）", async () => {
+  it("开发 / 测试环境下建出 5 个账号，Worker 带资料，requester-1 为唯一演示 Organization 的 admin，重复执行幂等（#387 / #1316）", async () => {
     const repo = new InMemoryRepository();
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 
-    await seed(repo);
-    await expectAccountsSeeded(repo);
-    await expectWorkerProfilesSeeded(repo);
+    try {
+      await seed(repo);
+      await expectAccountsSeeded(repo);
+      await expectWorkerProfilesSeeded(repo);
+      const firstOrg = await expectDemoOrganizationSeeded(repo);
+      const expectedPath = `/requester/organizations/${firstOrg.id}/payment-method`;
+      expect(
+        logSpy.mock.calls.some(([msg]) =>
+          String(msg).includes(expectedPath),
+        ),
+      ).toBe(true);
 
-    // 第二遍按 id 跳过，不报错、不重复建；资料覆盖写、仍是一份。
-    await seed(repo);
-    await expectAccountsSeeded(repo);
-    await expectWorkerProfilesSeeded(repo);
+      logSpy.mockClear();
+
+      // 第二遍按 id 跳过，不报错、不重复建；资料覆盖写、仍是一份；
+      // 演示 Organization 仍只有一个且为同一个 id，日志仍输出页面路径。
+      await seed(repo);
+      await expectAccountsSeeded(repo);
+      await expectWorkerProfilesSeeded(repo);
+      const secondOrg = await expectDemoOrganizationSeeded(repo);
+      expect(secondOrg.id).toBe(firstOrg.id);
+      expect(
+        logSpy.mock.calls.some(([msg]) =>
+          String(msg).includes(expectedPath),
+        ),
+      ).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 
   it("号码经过 normalizePhone 后再写库：本地写法写成 E.164（#114）", async () => {
@@ -99,8 +137,9 @@ describe("seed", () => {
     // 与发码 / 验码同一套规范化：同一个号码的写法不同也只有一个账号。
     const user = await repo.getUser("extra-1");
     expect(user?.phone).toBe("+64210000009");
-    // 只建传入的账号，不夹带默认账号。
+    // 只建传入的账号，不夹带默认账号，也不建演示 Organization。
     expect(await repo.getUser("requester-1")).toBeUndefined();
+    expect(await repo.listOrganizationsForUser("requester-1")).toEqual([]);
   });
 
   it("不合法的手机号抛错退出，且在任何写入之前失败（#114）", async () => {
