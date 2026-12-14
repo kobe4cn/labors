@@ -1,0 +1,269 @@
+// 建批的纯函数（#1308，ADR 0015）：打款计划按银行账户拆开；按可入批的
+// 计划行生成「待转账」批次行与账本条目。数据手写（写法照
+// app/core/payout-summary.test.ts），不走 Repository：读账本、查银行账户、
+// 建批在 executePayout 里做（app/core/marketplace.test.ts）。
+import { describe, expect, it } from "vitest";
+
+import { balances, type LedgerEntry } from "./ledger";
+import type { PayoutBatchLine, WorkerBankAccount } from "./ports";
+import { planPayout } from "./payout-summary";
+import { coveredPayableEntryIds, draftPayoutBatch, splitPayoutPlan } from "./payout-batch";
+
+const NOW = new Date("2026-12-14T08:00:00Z");
+
+function entry(
+  from: string,
+  to: string,
+  amount: number,
+  id: string,
+): LedgerEntry {
+  return { id, at: NOW, from, to, amount, memo: "test" };
+}
+
+function account(
+  userId: string,
+  suffix: string,
+): WorkerBankAccount {
+  return {
+    userId,
+    accountName: `Name ${suffix}`,
+    accountNumber: `12-3456-0000${suffix}-000`,
+    updatedAt: NOW,
+  };
+}
+
+function batchLine(
+  workerId: string,
+  status: PayoutBatchLine["status"],
+  payableEntryIds: string[],
+): PayoutBatchLine {
+  return {
+    id: `line-${workerId}-${status}`,
+    payoutId: "po-old",
+    lineNo: 1,
+    workerId,
+    amount: 100,
+    recovered: 0,
+    status,
+    accountName: "Old Name",
+    accountNumber: "00-0000-0000000-000",
+    payableEntryIds,
+  };
+}
+
+/** w1、w2 各有一笔 10_000 应付的账本。 */
+const LEDGER = [
+  entry("SECURED:job-1", "PAYABLE:w1", 10_000, "e-w1-job"),
+  entry("SECURED:job-2", "PAYABLE:w2", 10_000, "e-w2-job"),
+];
+
+describe("splitPayoutPlan：有银行账户的 Worker 进批次，没有的跳过", () => {
+  it("有账户的 Worker 留在 lines（金额照计划），没有账户的进 missingBankAccount", () => {
+    const plan = planPayout(LEDGER);
+
+    const split = splitPayoutPlan(plan, [account("w2", "02")]);
+
+    expect(split.lines.map((line) => line.workerId)).toEqual(["w2"]);
+    expect(split.lines[0]).toMatchObject({
+      payable: 10_000,
+      recovered: 0,
+      amount: 10_000,
+    });
+    expect(split.missingBankAccount).toEqual(["w1"]);
+  });
+
+  it("顺序同计划（按 workerId 排序），不随银行账户的查询顺序变化", () => {
+    const plan = planPayout(LEDGER);
+
+    const split = splitPayoutPlan(plan, [
+      account("w2", "02"),
+      account("w1", "01"),
+    ]);
+
+    expect(split.lines.map((line) => line.workerId)).toEqual(["w1", "w2"]);
+    expect(split.missingBankAccount).toEqual([]);
+  });
+
+  it("所有应付 Worker 都没有银行账户：lines 为空，missingBankAccount 列出全部", () => {
+    const plan = planPayout(LEDGER);
+
+    expect(splitPayoutPlan(plan, [])).toEqual({
+      lines: [],
+      missingBankAccount: ["w1", "w2"],
+    });
+  });
+
+  it("空计划：两边都是空数组", () => {
+    expect(splitPayoutPlan(planPayout([]), [account("w1", "01")])).toEqual({
+      lines: [],
+      missingBankAccount: [],
+    });
+  });
+});
+
+describe("coveredPayableEntryIds：pending / paid 行的条目算已覆盖，failed 行的不算", () => {
+  it("pending 与 paid 行的条目进集合；failed 行的条目可以再次入批", () => {
+    const covered = coveredPayableEntryIds([
+      batchLine("w1", "pending", ["e-pending"]),
+      batchLine("w2", "paid", ["e-paid", "e-shared"]),
+      batchLine("w3", "failed", ["e-failed"]),
+    ]);
+
+    expect([...covered].sort()).toEqual(["e-paid", "e-pending", "e-shared"]);
+  });
+
+  it("没有批次行时是空集合", () => {
+    expect(coveredPayableEntryIds([]).size).toBe(0);
+  });
+});
+
+describe("draftPayoutBatch：批次行与账本条目", () => {
+  it("每位 Worker 一行：金额是净额，户名与账号取自银行账户作快照，payableEntryIds 是本人全部 PAYABLE 入账条目", () => {
+    const accounts = [account("w1", "01"), account("w2", "02")];
+    const ledger = [
+      ...LEDGER,
+      entry("BONUS", "PAYABLE:w1", 2_550, "e-w1-bonus"),
+      // 转出的条目不算入账（应付余额随之减少）；别人的入账不串行
+      entry("PAYABLE:w1", "RECOVERY:w1", 500, "e-w1-out"),
+      entry("SECURED:job-3", "PAYABLE:q1", 7_000, "e-q1-job"),
+    ];
+
+    const draft = draftPayoutBatch({
+      at: NOW,
+      planLines: splitPayoutPlan(planPayout(ledger), accounts).lines,
+      accounts,
+      ledgerEntries: ledger,
+      existingLines: [],
+    });
+
+    expect(draft.lines).toEqual([
+      {
+        workerId: "w1",
+        // 10_000 + 2_550 − 500；没有未结 Recovery（RECOVERY 余额为正），不扣回
+        amount: 12_050,
+        recovered: 0,
+        accountName: "Name 01",
+        accountNumber: "12-3456-000001-000",
+        payableEntryIds: ["e-w1-job", "e-w1-bonus"],
+      },
+      {
+        workerId: "w2",
+        amount: 10_000,
+        recovered: 0,
+        accountName: "Name 02",
+        accountNumber: "12-3456-000002-000",
+        payableEntryIds: ["e-w2-job"],
+      },
+    ]);
+  });
+
+  it("账本：扣回额 > 0 时先记 PAYABLE → RECOVERY（memo Recovery），再记 PAYABLE → PAYOUT_PENDING（净额）；没有扣回只记一条", () => {
+    const accounts = [account("w1", "01"), account("w2", "02")];
+    const ledger = [
+      ...LEDGER,
+      // w1 欠 8_000：扣 min(8_000, floor(10_000 / 2)) = 5_000，实付 5_000
+      entry("RECOVERY:w1", "GUARANTEE", 8_000, "e-w1-debt"),
+    ];
+
+    const draft = draftPayoutBatch({
+      at: NOW,
+      planLines: splitPayoutPlan(planPayout(ledger), accounts).lines,
+      accounts,
+      ledgerEntries: ledger,
+      existingLines: [],
+    });
+
+    expect(draft.entries).toEqual([
+      {
+        at: NOW,
+        from: "PAYABLE:w1",
+        to: "RECOVERY:w1",
+        amount: 5_000,
+        memo: "Recovery",
+      },
+      {
+        at: NOW,
+        from: "PAYABLE:w1",
+        to: "PAYOUT_PENDING:w1",
+        amount: 5_000,
+        memo: "Payout",
+      },
+      {
+        at: NOW,
+        from: "PAYABLE:w2",
+        to: "PAYOUT_PENDING:w2",
+        amount: 10_000,
+        memo: "Payout",
+      },
+    ]);
+    // 记完账：PAYABLE 清零、净额进 PAYOUT_PENDING、PAIDOUT 不动；复式账本
+    // 所有账户余额之和仍为 0（新条目的 id 由 Repository 分配，这里补上）。
+    const saved = draft.entries.map((entry, index) => ({
+      ...entry,
+      id: `new-${index}`,
+    }));
+    const after = balances([...ledger, ...saved]);
+    expect(after.get("PAYABLE:w1")).toBe(0);
+    expect(after.get("PAYOUT_PENDING:w1")).toBe(5_000);
+    expect(after.get("PAYOUT_PENDING:w2")).toBe(10_000);
+    expect(after.get("RECOVERY:w1")).toBe(-3_000);
+    expect(after.get("PAIDOUT:w1")).toBeUndefined();
+    expect(after.get("PAIDOUT:w2")).toBeUndefined();
+    let sum = 0;
+    for (const amount of after.values()) {
+      sum += amount;
+    }
+    expect(sum).toBe(0);
+  });
+
+  it("同一 PAYABLE 条目不进两批：已在 pending / paid 行里的条目去掉，failed 行的条目保留", () => {
+    const accounts = [account("w1", "01"), account("w2", "02"), account("w3", "03")];
+    const ledger = [
+      entry("SECURED:job-1", "PAYABLE:w1", 10_000, "e-w1-old"),
+      // failed 行退回 PAYABLE（#1311）：原条目还在，连同退回的那条一起再入批
+      entry("SECURED:job-2", "PAYABLE:w2", 10_000, "e-w2-old"),
+      entry("PAYOUT_PENDING:w2", "PAYABLE:w2", 9_000, "e-w2-returned"),
+      entry("SECURED:job-3", "PAYABLE:w3", 10_000, "e-w3-old"),
+      entry("SECURED:job-4", "PAYABLE:w3", 3_000, "e-w3-new"),
+    ];
+
+    const draft = draftPayoutBatch({
+      at: NOW,
+      planLines: splitPayoutPlan(planPayout(ledger), accounts).lines,
+      accounts,
+      ledgerEntries: ledger,
+      existingLines: [
+        batchLine("w1", "paid", ["e-w1-old"]),
+        batchLine("w2", "failed", ["e-w2-old"]),
+        batchLine("w3", "pending", ["e-w3-old"]),
+      ],
+    });
+
+    expect(draft.lines.map((line) => [line.workerId, line.payableEntryIds])).toEqual([
+      ["w1", []],
+      ["w2", ["e-w2-old", "e-w2-returned"]],
+      ["w3", ["e-w3-new"]],
+    ]);
+  });
+
+  it("没有银行账户的 Worker 不产生批次行，也不记账", () => {
+    const draft = draftPayoutBatch({
+      at: NOW,
+      planLines: splitPayoutPlan(planPayout(LEDGER), [account("w2", "02")]).lines,
+      accounts: [account("w2", "02")],
+      ledgerEntries: LEDGER,
+      existingLines: [],
+    });
+
+    expect(draft.lines.map((line) => line.workerId)).toEqual(["w2"]);
+    expect(draft.entries).toEqual([
+      {
+        at: NOW,
+        from: "PAYABLE:w2",
+        to: "PAYOUT_PENDING:w2",
+        amount: 10_000,
+        memo: "Payout",
+      },
+    ]);
+  });
+});
