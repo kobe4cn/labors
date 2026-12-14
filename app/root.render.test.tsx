@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub, UNSAFE_ErrorResponseImpl } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import App, { ErrorBoundary } from "./root";
+import App, { ErrorBoundary, Layout } from "./root";
 import type { Lang } from "./i18n";
 
 /** 渲染 root 的 ErrorBoundary；lang 省略时模拟 root loader 自己失败（拿不到语言）。 */
@@ -269,5 +269,44 @@ describe("ErrorBoundary：生产模式不泄露错误详情", () => {
     expect(html).toContain("Something went wrong");
     expect(html).not.toContain("secret-detail");
     expect(html).not.toContain("    at ");
+  });
+});
+
+// 语言切换条的账号页入口（#1030）：正常渲染走 Layout（App 只是 <Outlet/>，
+// 直接渲染不经过 Layout）+ root loaderData。错误页拿不到 loader 数据时
+// loggedIn 按 false 处理，不出现链接。
+function renderApp(loaderData: {
+  lang: Lang;
+  homePath?: string;
+  loggedIn: boolean;
+}): string {
+  const Page = () => (
+    <Layout>
+      <App />
+    </Layout>
+  );
+  const Stub = createRoutesStub([{ id: "root", path: "/", Component: Page }]);
+  return renderToStaticMarkup(
+    <Stub
+      initialEntries={["/"]}
+      hydrationData={{ loaderData: { root: loaderData } }}
+    />,
+  );
+}
+
+describe("语言切换条：账号页入口（#1030）", () => {
+  it("已登录：出现指向 /account 的链接（每条文案只出现一次）", () => {
+    const html = renderApp({ lang: "en", homePath: "/", loggedIn: true });
+
+    expect(html.split('href="/account"').length).toBe(2);
+    expect(html).toContain("Account");
+  });
+
+  it("未登录：语言切换条还在（Switch 按钮在），但没有 /account 链接", () => {
+    const html = renderApp({ lang: "en", homePath: "/", loggedIn: false });
+
+    // 先断言切换条本身渲染了，再断言没有入口——定位不到时 not 断言会空过。
+    expect(html).toContain(">Switch<");
+    expect(html).not.toContain('href="/account"');
   });
 });
