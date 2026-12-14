@@ -15,10 +15,12 @@ import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
 import { opsAlert } from "../ops-alert";
+import { PaymentIntentConflictError } from "../ports";
 import type {
   CategorySnapshot,
   CredentialType,
   Job,
+  JobPayment,
   LocalizedText,
   PaymentIntentInfo,
   Repository,
@@ -66,6 +68,19 @@ export const PAYMENT_FAILURE_REASONS = [
 ] as const;
 
 export type PaymentFailureReason = (typeof PAYMENT_FAILURE_REASONS)[number];
+
+/**
+ * 网关 webhook 事件带回的扣款金额与币种（#1126，#523 决定 1 (c)）：
+ * 只用来在付款记录没有 intent 时把事件关联到本单，不用来记账（记账
+ * 只取付款记录的 price / fee）。两项都可缺省——事件里没有、或类型不
+ * 对时省略，缺了就按不符处理。
+ */
+export interface ChargedAmount {
+  /** 事件里的金额，最小货币单位（新西兰分），与付款记录的 price + fee 同单位。 */
+  amount?: number;
+  /** 事件里的币种码；本平台只收新西兰元，只认小写 nzd。 */
+  currency?: string;
+}
 
 /**
  * 判断是否单张付款上限拒绝：instanceof 失效时按 name 兜底，理由与
@@ -415,8 +430,22 @@ export interface JobCommands {
    * 先到、Job 已是 paymentFailed）时把它转回 open、付款记录转
    * succeeded 并补记同样的两笔账（recoverFailedJobPayment），成功后
    * 给 Requester 补发一条 jobPaymentSucceeded 通知（#858）。
+   *
+   * charged（#1126，#523 决定 1 (c)）：webhook 事件带回的金额与币种，
+   * 只在「传了 intent、付款记录存在、记录还没有 intent」时用——上面
+   * 的核对只在这一种情况上放宽（离线扣款时 intent id 存库失败，Job
+   * 留在 pendingPayment，#1125）。Job 在 pendingPayment、金额等于付款
+   * 记录的 price + fee、币种是 nzd 时先补写 intent id，再按上面的流程
+   * 推进；任一不符（含没带金额或币种）时不推进，只记一行
+   * payment-fallback-mismatch（只写 jobId）。补写时记录已被别的 intent
+   * 占用，按「已有别的 intent」处理（payment-intent-mismatch）。Job 已
+   * 是 paymentFailed 时也按状态不符处理，留给 #1126 拆 2/2。
    */
-  confirmJobPayment(jobId: string, paymentIntentId?: string): Promise<void>;
+  confirmJobPayment(
+    jobId: string,
+    paymentIntentId?: string,
+    charged?: ChargedAmount,
+  ): Promise<void>;
   /**
    * 支付失败结算（#692）：把 pendingPayment 的 Job 转 paymentFailed、
    * 不记账（#517：Job 不发布，资金没动）。只有这次真的转移了状态才
@@ -437,11 +466,19 @@ export interface JobCommands {
    * reason 是 requires_action 时（#524，ADR 0010：发卡行要求验证，Job
    * 不发布）：通知的收件人是经办 Member 加 Organization 的全部管理员
    *（去重），个人 Requester 仍只发本人。其他 reason 的收件人不变。
+   *
+   * charged（#1126）：webhook 事件带回的金额与币种，用法与口径同
+   * confirmJobPayment——付款记录还没有 intent 时，Job 在 pendingPayment、
+   * 金额等于付款记录的 price + fee、币种是 nzd 才补写 intent 并推进，
+   * 任一不符只记一行 payment-fallback-mismatch（只写 jobId）、不推进。
+   * 没有传 intent 时不用。webhook 调用时 reason 传 undefined（事件的
+   * 失败原因不入库，原因码留给调度重放写）。
    */
   failJobPayment(
     jobId: string,
     paymentIntentId?: string,
     reason?: PaymentFailureReason,
+    charged?: ChargedAmount,
   ): Promise<void>;
 }
 
@@ -472,6 +509,66 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
         `failJobPayment after gateway error ${jobId}: ${errorName}`,
       );
     }
+  }
+
+  /**
+   * 传了 intent 时核对本单的付款记录（#519 决定 A）：记录上的 intent
+   * 与事件的一致才推进。记录还没有 intent 时按事件带回的金额币种
+   * 兜底关联（#1126，#523 决定 1 (c)）：离线扣款时 intent id 存库
+   * 失败、Job 留在 pendingPayment，webhook 只能靠 metadata.jobId 找到
+   * 本单，所以再核对 Job 状态、金额（付款记录的 price + fee）和币
+   * 种，都对上才补写 intent——核对放宽的只有「记录没有 intent」这
+   * 一种情况，金额不符时不能只凭 metadata.jobId 就确认收款。
+   *
+   * 返回核对通过的付款记录（就是传入的那条）；返回 undefined 表示已记
+   * 过一行日志，调用方直接返回、什么都不动。兜底不符的那行只写
+   * jobId：不写 intent id、金额、币种和事件体（事件体是不可信输入）。
+   */
+  async function paymentIntentMatches(
+    jobId: string,
+    payment: JobPayment | undefined,
+    paymentIntentId: string,
+    charged: ChargedAmount | undefined,
+    callback: "succeeded" | "failed",
+  ): Promise<JobPayment | undefined> {
+    const mismatch = () =>
+      opsAlert("payment-intent-mismatch", {
+        jobId,
+        intentId: paymentIntentId,
+        callback,
+      });
+    if (payment?.paymentIntentId === paymentIntentId) {
+      return payment;
+    }
+    if (payment === undefined || payment.paymentIntentId !== undefined) {
+      // 付款记录不存在、或已持有别的 intent：webhook 回传的 intent
+      // 对不上本单，属于别的单的事件。发运营告警（#1034，B1），由
+      // 人工对账退款。
+      mismatch();
+      return undefined;
+    }
+    // Job 状态在这里重读、不用调用方先前读到的：要贴近补写的那一刻。
+    const job = await repo.getJob(jobId);
+    if (
+      job?.status !== "pendingPayment" ||
+      charged?.amount !== payment.price + payment.fee ||
+      charged?.currency !== "nzd"
+    ) {
+      opsAlert("payment-fallback-mismatch", { jobId });
+      return undefined;
+    }
+    try {
+      await repo.setJobPaymentIntent(jobId, paymentIntentId);
+    } catch (error) {
+      // 读出记录之后别的写入方抢先存了 intent：按「已有别的 intent」
+      // 处理。别的错误（数据库等）照常抛出，由调用方的调用方重试。
+      if (!(error instanceof PaymentIntentConflictError)) {
+        throw error;
+      }
+      mismatch();
+      return undefined;
+    }
+    return payment;
   }
 
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
@@ -1020,27 +1117,26 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       return changed;
     },
 
-    async confirmJobPayment(jobId, paymentIntentId) {
+    async confirmJobPayment(jobId, paymentIntentId, charged) {
       const job = await repo.getJob(jobId);
       // 不存在的 Job：什么都不做（settle / recover 的条件更新对不存
       // 在的 id 也是 0 行）。
       if (job === undefined) {
         return;
       }
-      const payment = await repo.getJobPayment(jobId);
+      const stored = await repo.getJobPayment(jobId);
+      let payment = stored;
       if (paymentIntentId !== undefined) {
-        // 传了 intent（#519 决定 A）：付款记录不存在、还没有 intent
-        // 或不一致时不推进——webhook 回传的 intent 对不上本单，属于
-        // 别的单的事件。发运营告警（#1034，B1），由人工对账退款。
-        if (
-          payment === undefined ||
-          payment.paymentIntentId !== paymentIntentId
-        ) {
-          opsAlert("payment-intent-mismatch", {
-            jobId,
-            intentId: paymentIntentId,
-            callback: "succeeded",
-          });
+        // 传了 intent（#519 决定 A；记录没有 intent 时 #1126 兜底）：
+        // 对不上时已记过一行日志，不推进。
+        payment = await paymentIntentMatches(
+          jobId,
+          stored,
+          paymentIntentId,
+          charged,
+          "succeeded",
+        );
+        if (payment === undefined) {
           return;
         }
       } else if (job.status !== "pendingPayment") {
@@ -1113,18 +1209,20 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
     },
 
-    async failJobPayment(jobId, paymentIntentId, reason) {
-      // 传了 intent（#859，#519 决定 A）：先与付款记录核对，不一致
-      //（含没有记录或记录还没有 intent）发运营告警（#1034，B1）后返
+    async failJobPayment(jobId, paymentIntentId, reason, charged) {
+      // 传了 intent（#859，#519 决定 A；记录没有 intent 时 #1126 兜
+      // 底）：先与付款记录核对，对不上时发运营告警（#1034，B1）后返
       // 回，不推进。callback=failed：钱没扣，不需要退款对账。
       if (paymentIntentId !== undefined) {
         const payment = await repo.getJobPayment(jobId);
-        if (payment?.paymentIntentId !== paymentIntentId) {
-          opsAlert("payment-intent-mismatch", {
-            jobId,
-            intentId: paymentIntentId,
-            callback: "failed",
-          });
+        const matched = await paymentIntentMatches(
+          jobId,
+          payment,
+          paymentIntentId,
+          charged,
+          "failed",
+        );
+        if (matched === undefined) {
           return;
         }
       }

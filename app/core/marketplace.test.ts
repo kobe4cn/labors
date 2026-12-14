@@ -11592,7 +11592,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     expect(notifier.items).toEqual([]);
   });
 
-  it("intent 不一致、或付款记录没有 intent：confirm / fail 都发一行 payment-intent-mismatch 运营告警（#1034），状态、账本、通知都不变", async () => {
+  it("intent 不一致：confirm / fail 都发一行 payment-intent-mismatch 运营告警（#1034）；付款记录没有 intent、又没带金额币种：发一行 payment-fallback-mismatch（#1126）——状态、账本、通知都不变", async () => {
     const { marketplace, repo, notifier } = await setup();
     const mismatch = await repo.saveJobAwaitingPayment(
       awaitingPaymentJob("r1"),
@@ -11623,7 +11623,9 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         ],
       ]);
 
-      // 付款记录没有 intent（setJobPaymentIntent 还没写）：同样发告警
+      // 付款记录没有 intent（setJobPaymentIntent 还没写）、也没带金额
+      // 币种：进不了兜底关联（#1126），发 payment-fallback-mismatch——
+      // 整行只有 jobId，不写 intent id。同样不推进。
       const noIntent = await repo.saveJobAwaitingPayment(
         awaitingPaymentJob("r2"),
         { price: 10_000, fee: 500 },
@@ -11637,11 +11639,13 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         "pendingPayment",
       );
       expect(error.mock.calls[2]).toEqual([
-        `[ops-alert] payment-intent-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=succeeded`,
+        `[ops-alert] payment-fallback-mismatch jobId=${noIntent.id}`,
       ]);
       expect(error.mock.calls[3]).toEqual([
-        `[ops-alert] payment-intent-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=failed`,
+        `[ops-alert] payment-fallback-mismatch jobId=${noIntent.id}`,
       ]);
+      // 记录上仍然没有 intent：不符时不补写
+      expect((await repo.getJobPayment(noIntent.id))?.paymentIntentId).toBeUndefined();
 
       // 告警行只有 jobId、intentId、callback 三个字段（AC3）：requesterId
       // 不出现；去掉 jobId / intentId 两个值后的骨架没有任何数字，金额
@@ -11659,6 +11663,305 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
     }
     expect(await marketplace.getLedger()).toEqual([]);
     expect(notifier.items).toEqual([]);
+  });
+
+  // #1126（#523 决定 1 (c)）：付款记录没有 intent（离线扣款时 intent id
+  // 存库失败，Job 留在 pendingPayment）时，webhook 按 metadata.jobId 找到
+  // 本单，再核对状态、金额、币种；都对上才补写 intent、按原流程推进。
+  describe("付款记录没有 intent：按事件金额币种兜底关联（#1126）", () => {
+    /** price 10_000、fee 500（应付 10_500）的待付款 Job，付款记录不带 intent。 */
+    async function jobWithoutIntent(
+      repo: InMemoryRepository,
+      requesterId = "r1",
+    ): Promise<string> {
+      const job = await repo.saveJobAwaitingPayment(
+        awaitingPaymentJob(requesterId),
+        { price: 10_000, fee: 500 },
+      );
+      expect((await repo.getJobPayment(job.id))?.paymentIntentId).toBeUndefined();
+      return job.id;
+    }
+
+    /** 事件带回的金额币种：与上面那张 Job 的 price + fee 一致。 */
+    const CHARGED = { amount: 10_500, currency: "nzd" };
+
+    function ledgerRows(marketplace: Marketplace) {
+      return marketplace.getLedger().then((entries) =>
+        entries.map((e) => [e.from, e.to, e.amount, e.memo]),
+      );
+    }
+
+    it("confirm 带上与付款记录一致的金额币种：先补写 intent，再转 open、按付款记录记两笔账；正常确认不发通知", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const jobId = await jobWithoutIntent(repo);
+      const setIntent = vi.spyOn(repo, "setJobPaymentIntent");
+      const settle = vi.spyOn(repo, "settleJobPayment");
+      try {
+        await marketplace.confirmJobPayment(jobId, "pi_1126", CHARGED);
+
+        expect(setIntent).toHaveBeenCalledTimes(1);
+        expect(setIntent).toHaveBeenCalledWith(jobId, "pi_1126");
+        // 「先补写 intent，再按原流程推进」：结算发生在补写之后
+        expect(settle).toHaveBeenCalledTimes(1);
+        expect(setIntent.mock.invocationCallOrder[0]).toBeLessThan(
+          settle.mock.invocationCallOrder[0]!,
+        );
+        expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBe(
+          "pi_1126",
+        );
+        expect((await repo.getJobPayment(jobId))?.status).toBe("succeeded");
+        expect((await marketplace.getJob(jobId))?.status).toBe("open");
+        // 金额仍只取付款记录的 price / fee，不取事件带回的金额
+        expect(await ledgerRows(marketplace)).toEqual([
+          ["REQUESTER:r1", `SECURED:${jobId}`, 10_000, "Secured Amount"],
+          ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+        ]);
+        expect(notifier.items).toEqual([]);
+      } finally {
+        setIntent.mockRestore();
+        settle.mockRestore();
+      }
+    });
+
+    it("fail 带上与付款记录一致的金额币种：先补写 intent，再转 paymentFailed、不记账、发一条 jobPaymentFailed 通知", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const jobId = await jobWithoutIntent(repo);
+      const setIntent = vi.spyOn(repo, "setJobPaymentIntent");
+      const settle = vi.spyOn(repo, "settleJobPayment");
+      try {
+        await marketplace.failJobPayment(jobId, "pi_1126", undefined, CHARGED);
+
+        expect(setIntent).toHaveBeenCalledTimes(1);
+        expect(setIntent).toHaveBeenCalledWith(jobId, "pi_1126");
+        expect(settle).toHaveBeenCalledTimes(1);
+        expect(setIntent.mock.invocationCallOrder[0]).toBeLessThan(
+          settle.mock.invocationCallOrder[0]!,
+        );
+        expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBe(
+          "pi_1126",
+        );
+        expect((await repo.getJobPayment(jobId))?.status).toBe("failed");
+        expect((await marketplace.getJob(jobId))?.status).toBe("paymentFailed");
+        expect(await ledgerRows(marketplace)).toEqual([]);
+        expect(
+          notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+        ).toEqual([
+          { userId: "r1", event: { kind: "jobPaymentFailed", jobId } },
+        ]);
+      } finally {
+        setIntent.mockRestore();
+        settle.mockRestore();
+      }
+    });
+
+    it.each([
+      { label: "金额比价格 + Service Fee 少 1 分", jobStatus: "pendingPayment", charged: { amount: 10_499, currency: "nzd" } },
+      { label: "金额比价格 + Service Fee 多 1 分", jobStatus: "pendingPayment", charged: { amount: 10_501, currency: "nzd" } },
+      { label: "金额只等于 Job 价格、没算 Service Fee", jobStatus: "pendingPayment", charged: { amount: 10_000, currency: "nzd" } },
+      { label: "金额只等于 Service Fee", jobStatus: "pendingPayment", charged: { amount: 500, currency: "nzd" } },
+      { label: "金额是 0", jobStatus: "pendingPayment", charged: { amount: 0, currency: "nzd" } },
+      { label: "币种不是 nzd", jobStatus: "pendingPayment", charged: { amount: 10_500, currency: "aud" } },
+      { label: "币种是大写 NZD", jobStatus: "pendingPayment", charged: { amount: 10_500, currency: "NZD" } },
+      { label: "没带金额", jobStatus: "pendingPayment", charged: { currency: "nzd" } },
+      { label: "没带币种", jobStatus: "pendingPayment", charged: { amount: 10_500 } },
+      { label: "传了空对象", jobStatus: "pendingPayment", charged: {} },
+      { label: "没传 charged", jobStatus: "pendingPayment", charged: undefined },
+      { label: "Job 已是 open", jobStatus: "open", charged: { amount: 10_500, currency: "nzd" } },
+      { label: "Job 已是 paymentFailed（留给 #1126 拆 2/2）", jobStatus: "paymentFailed", charged: { amount: 10_500, currency: "nzd" } },
+    ])(
+      "$label：confirm / fail 都不推进、各发一行 payment-fallback-mismatch（整行只有 jobId），不补写 intent，账本、通知不变",
+      async ({ jobStatus, charged }) => {
+        const { marketplace, repo, notifier } = await setup();
+        const jobId = await jobWithoutIntent(repo);
+        if (jobStatus !== "pendingPayment") {
+          // 绕过命令层直接改状态：造出「记录没有 intent、Job 已不在
+          // pendingPayment」的数据形状
+          await repo.settleJobPayment(
+            jobId,
+            jobStatus === "open" ? "succeeded" : "failed",
+            [],
+          );
+        }
+
+        const error = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          await marketplace.confirmJobPayment(jobId, "pi_1126", charged);
+          expect((await marketplace.getJob(jobId))?.status).toBe(jobStatus);
+          await marketplace.failJobPayment(jobId, "pi_1126", undefined, charged);
+          expect((await marketplace.getJob(jobId))?.status).toBe(jobStatus);
+          // 整行精确相等：只有 jobId，不写 intent id、金额、币种
+          expect(error.mock.calls).toEqual([
+            [`[ops-alert] payment-fallback-mismatch jobId=${jobId}`],
+            [`[ops-alert] payment-fallback-mismatch jobId=${jobId}`],
+          ]);
+        } finally {
+          error.mockRestore();
+        }
+        expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
+        expect(await ledgerRows(marketplace)).toEqual([]);
+        expect(notifier.items).toEqual([]);
+      },
+    );
+
+    it("付款记录已有别的 intent：金额币种都对也不兜底，仍是 payment-intent-mismatch，不推进、不改动记录上的 intent", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const jobId = await jobWithoutIntent(repo);
+      await repo.setJobPaymentIntent(jobId, "pi_first");
+
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(jobId, "pi_late", CHARGED);
+        expect((await marketplace.getJob(jobId))?.status).toBe("pendingPayment");
+        await marketplace.failJobPayment(jobId, "pi_late", undefined, CHARGED);
+        expect((await marketplace.getJob(jobId))?.status).toBe("pendingPayment");
+        // 保持 #1034 的告警：整行只有 jobId、intentId、callback
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${jobId} intentId=pi_late callback=succeeded`,
+          ],
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${jobId} intentId=pi_late callback=failed`,
+          ],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+      expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBe("pi_first");
+      expect(await ledgerRows(marketplace)).toEqual([]);
+      expect(notifier.items).toEqual([]);
+    });
+
+    it("补写 intent 时被别的 intent 抢先（setJobPaymentIntent 抛 PaymentIntentConflictError）：按「已有别的 intent」处理——payment-intent-mismatch、不推进、不抛错", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const jobId = await jobWithoutIntent(repo);
+      // 模拟竞态：命令层读到的是还没有 intent 的记录，读完之后别的写入
+      // 方先存了自己的 intent。真正的冲突由仓储抛出，不 mock 抛错。
+      const readPayment = repo.getJobPayment.bind(repo);
+      const getJobPayment = vi
+        .spyOn(repo, "getJobPayment")
+        .mockImplementation(async (id) => {
+          const payment = await readPayment(id);
+          return payment === undefined
+            ? undefined
+            : { ...payment, paymentIntentId: undefined };
+        });
+      await repo.setJobPaymentIntent(jobId, "pi_first");
+      const setIntent = vi.spyOn(repo, "setJobPaymentIntent");
+
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(jobId, "pi_late", CHARGED);
+        expect((await marketplace.getJob(jobId))?.status).toBe("pendingPayment");
+        await marketplace.failJobPayment(jobId, "pi_late", undefined, CHARGED);
+        expect((await marketplace.getJob(jobId))?.status).toBe("pendingPayment");
+        expect(setIntent.mock.calls).toEqual([[jobId, "pi_late"], [jobId, "pi_late"]]);
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${jobId} intentId=pi_late callback=succeeded`,
+          ],
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${jobId} intentId=pi_late callback=failed`,
+          ],
+        ]);
+      } finally {
+        error.mockRestore();
+        setIntent.mockRestore();
+        getJobPayment.mockRestore();
+      }
+      // 先写入的 intent 原样保留；钱没动、没通知
+      expect((await repo.getJobPayment(jobId))?.paymentIntentId).toBe("pi_first");
+      expect(await ledgerRows(marketplace)).toEqual([]);
+      expect(notifier.items).toEqual([]);
+    });
+
+    it("补写 intent 时仓储抛别的错误（数据库断开）：原样冒出去让 Stripe 重投，不伪装成不符、不推进", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const jobId = await jobWithoutIntent(repo);
+      const setIntent = vi
+        .spyOn(repo, "setJobPaymentIntent")
+        .mockRejectedValue(new Error("数据库连接断开"));
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await expect(
+          marketplace.confirmJobPayment(jobId, "pi_1126", CHARGED),
+        ).rejects.toThrow("数据库连接断开");
+        await expect(
+          marketplace.failJobPayment(jobId, "pi_1126", undefined, CHARGED),
+        ).rejects.toThrow("数据库连接断开");
+        expect(error.mock.calls).toEqual([]);
+      } finally {
+        error.mockRestore();
+        setIntent.mockRestore();
+      }
+      expect((await marketplace.getJob(jobId))?.status).toBe("pendingPayment");
+      expect(await ledgerRows(marketplace)).toEqual([]);
+      expect(notifier.items).toEqual([]);
+    });
+
+    it("没有付款记录：金额币种都对也不兜底（兜底的前提是记录存在），仍是 payment-intent-mismatch", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      // saveJob 不写付款记录
+      const job = await repo.saveJob({
+        ...(await awaitingPaymentJob("r1")),
+        status: "pendingPayment",
+      });
+
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.confirmJobPayment(job.id, "pi_1126", CHARGED);
+        await marketplace.failJobPayment(job.id, "pi_1126", undefined, CHARGED);
+        expect(error.mock.calls).toEqual([
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${job.id} intentId=pi_1126 callback=succeeded`,
+          ],
+          [
+            `[ops-alert] payment-intent-mismatch jobId=${job.id} intentId=pi_1126 callback=failed`,
+          ],
+        ]);
+      } finally {
+        error.mockRestore();
+      }
+      expect((await marketplace.getJob(job.id))?.status).toBe("pendingPayment");
+      expect(await marketplace.getLedger()).toEqual([]);
+      expect(notifier.items).toEqual([]);
+    });
+
+    it("记录已有同一个 intent：核对以 intent 为准，金额币种不符、没带 charged 都照常推进", async () => {
+      const { marketplace, repo } = await setup();
+      const jobId = await jobWithoutIntent(repo);
+      await repo.setJobPaymentIntent(jobId, "pi_mine");
+
+      await marketplace.confirmJobPayment(jobId, "pi_mine", { amount: 1, currency: "aud" });
+      await marketplace.failJobPayment(jobId, "pi_mine", undefined, { amount: 1, currency: "aud" });
+
+      expect((await marketplace.getJob(jobId))?.status).toBe("open");
+      expect(await marketplace.getLedger()).toHaveLength(2);
+    });
+
+    it("同一个兜底调用重复两次：第二次记录上已是同一个 intent，走原逻辑幂等——账本仍只有两笔，失败通知只发一次", async () => {
+      const { marketplace, repo, notifier } = await setup();
+      const paid = await jobWithoutIntent(repo, "r1");
+      await marketplace.confirmJobPayment(paid, "pi_1126_paid", CHARGED);
+      await marketplace.confirmJobPayment(paid, "pi_1126_paid", CHARGED);
+      expect((await marketplace.getJob(paid))?.status).toBe("open");
+      expect(await ledgerRows(marketplace)).toEqual([
+        ["REQUESTER:r1", `SECURED:${paid}`, 10_000, "Secured Amount"],
+        ["REQUESTER:r1", "FEE", 500, "Service Fee"],
+      ]);
+
+      const failed = await jobWithoutIntent(repo, "r2");
+      // intent id 换一个：同一个 intent 不能挂两张单（仓储会判冲突）
+      await marketplace.failJobPayment(failed, "pi_1126_failed", undefined, CHARGED);
+      await marketplace.failJobPayment(failed, "pi_1126_failed", undefined, CHARGED);
+      expect((await marketplace.getJob(failed))?.status).toBe("paymentFailed");
+      // 两张单合起来账本仍只有上面那两笔（失败不记账）
+      expect(await marketplace.getLedger()).toHaveLength(2);
+      expect(
+        notifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+      ).toEqual([
+        { userId: "r2", event: { kind: "jobPaymentFailed", jobId: failed } },
+      ]);
+    });
   });
 
   it("没有付款记录：confirm / fail 带 intent 同样只发运营告警，不推进、不抛错（#1034）", async () => {
