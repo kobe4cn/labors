@@ -5777,6 +5777,94 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", "/worker/me");
   });
 
+  // #1306（/worker/me 收款银行账户卡片，ADR 0015）：第三张独立表单。
+  // 填户名和账号保存后，卡片只显示户名和掩码、账号输入框清空，整页
+  //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的
+  // 数字段；位数不对时出现格式错误、掩码不变；换账号覆盖旧的；zh-CN
+  // 有对应文案。种子数据没有银行账户，主链路和单跑（-g 过滤）起点
+  // 一致。
+  test("Worker 设置页：收款银行账户卡片保存后只回显掩码，完整账号不进页面（#1306）", async () => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
+    await login(page, WORKER_PHONE, "/worker/me");
+    await page.goto("/worker/me");
+
+    // 卡片从自己的标题圈出来。
+    const heading = page.getByRole("heading", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
+    const form = heading.locator("xpath=ancestor::form");
+    const accountName = form.getByLabel("Account name", { exact: true });
+    const accountNumber = form.getByLabel("Bank account number", {
+      exact: true,
+    });
+    const bankSave = form.getByRole("button", { name: "Save", exact: true });
+    const mask = page.getByText("12-••••-•••••67-00", { exact: true });
+
+    // 种子没有银行账户：卡片显示「未填写」。
+    await expect(page.getByText("No bank account yet.")).toBeVisible();
+    await expect(mask).toHaveCount(0);
+    await expect(accountNumber).toHaveValue("");
+
+    // 填户名和账号保存：出现保存提示、户名和掩码（各一处），账号
+    // 输入框清空。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-3456-7654367-00");
+    await bankSave.click();
+    await expect(page.getByText("Bank account saved.")).toBeVisible();
+    await expect(mask).toHaveCount(1);
+    await expect(
+      heading.locator("xpath=..").getByText("Test Worker", { exact: true }),
+    ).toBeVisible();
+    await expect(accountNumber).toHaveValue("");
+    // 完整账号的数字段不进页面：上面的可见断言等到 action 完成并重新
+    // 加载之后才读整页源码（含序列化的 loaderData / actionData）。
+    expect(await page.content()).not.toContain("7654367");
+
+    // 刷新后仍是掩码，输入框为空（库里没有原始输入）。
+    await page.reload();
+    await expect(mask).toHaveCount(1);
+    await expect(accountNumber).toHaveValue("");
+    expect(await page.content()).not.toContain("7654367");
+
+    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框是空
+    // 的（已存的户名只显示在上方的「已保存」里，不回填），要先重新填。
+    await expect(accountName).toHaveValue("");
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-3456-765");
+    await bankSave.click();
+    await expect(
+      form.getByText(
+        "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+      ),
+    ).toBeVisible();
+    // 户名是合法的：这张表单只报账号格式这一处错。
+    await expect(
+      form.getByText("Enter the account name (1–50 characters)."),
+    ).toHaveCount(0);
+    await expect(mask).toHaveCount(1);
+    await page.reload();
+    await expect(mask).toHaveCount(1);
+
+    // 换一个账号保存：覆盖旧的（2 位后缀规范成 3 位）。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("06-0901-1234567-02");
+    await bankSave.click();
+    await expect(
+      page.getByText("06-••••-•••••67-02", { exact: true }),
+    ).toBeVisible();
+    await expect(mask).toHaveCount(0);
+
+    // zh-CN：卡片标题显示中文。看完切回 en：后面的用例（#761 等）还在
+    // 断言英文文案，lang cookie 是 context 级的。
+    await switchLang(page, "zh-CN", "/worker/me");
+    await expect(
+      page.getByRole("heading", { name: "收款银行账户", exact: true }),
+    ).toBeVisible();
+    await switchLang(page, "en", "/worker/me");
+  });
+
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
   // 标记）：/worker/me 的 PageHeader 下有「My credentials」链接。主链路
   // 跑到这里 #497 已给 worker-1 造了一条一年后到期的 verified

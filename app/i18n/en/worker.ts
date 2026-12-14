@@ -262,6 +262,21 @@ export default {
     "Set both the quiet hours start and end, or leave both empty.",
   "worker.me.error.profileRequired":
     "Fill in your service area, categories and equipment above before setting text alerts.",
+  // 收款银行账户卡片（#1306，ADR 0015）：Payout 打到的新西兰银行账户，
+  // 保存后页面只回显掩码。示例账号用全 0，页面上不会出现真实数字段。
+  // 错误码来自 app/worker/bank-account.ts 的两个校验，由 action 按字段回。
+  "worker.me.bank.section": "Bank account for payouts",
+  "worker.me.bank.description":
+    "Your Payout is transferred to this New Zealand bank account. Enter the account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000. After you save, only part of the number is shown.",
+  "worker.me.bank.field.accountName": "Account name",
+  "worker.me.bank.field.accountNumber": "Bank account number",
+  "worker.me.bank.current": "Currently saved",
+  "worker.me.bank.none": "No bank account yet.",
+  "worker.me.bank.save": "Save",
+  "worker.me.bank.saved": "Bank account saved.",
+  "worker.me.error.invalidBankAccount":
+    "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+  "worker.me.error.invalidAccountName": "Enter the account name (1–50 characters).",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定；数字由组件拼
   //（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "Tier",

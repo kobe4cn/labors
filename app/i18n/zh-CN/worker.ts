@@ -234,6 +234,19 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.me.error.pairRequired": "免打扰的开始和结束要同时填写，或同时留空。",
   "worker.me.error.profileRequired":
     "请先在上方填好接单范围、类目和设备，再设置短信推送。",
+  // 收款银行账户卡片（#1306，ADR 0015）：Payout → 打款；示例账号用全 0。
+  "worker.me.bank.section": "收款银行账户",
+  "worker.me.bank.description":
+    "打款会转到这个新西兰银行账户。账号按 BB-bbbb-AAAAAAA-SSS 的格式填写，例如 00-0000-0000000-000。保存后页面只显示部分账号。",
+  "worker.me.bank.field.accountName": "收款户名",
+  "worker.me.bank.field.accountNumber": "银行账号",
+  "worker.me.bank.current": "已保存的账户",
+  "worker.me.bank.none": "尚未填写银行账户。",
+  "worker.me.bank.save": "保存",
+  "worker.me.bank.saved": "银行账户已保存。",
+  "worker.me.error.invalidBankAccount":
+    "请按 BB-bbbb-AAAAAAA-SSS 的格式填写银行账号，例如 00-0000-0000000-000（只用数字）。",
+  "worker.me.error.invalidAccountName": "请填写收款户名（1–50 个字符）。",
   // Tier 卡片（#489）：四档名称沿用 #481 的约定（新人、熟练、资深、认证）；
   // 数字由组件拼（t 不支持插值，写法同 warranty 的「文案 + 数值」）。
   "worker.me.tier.section": "等级",
