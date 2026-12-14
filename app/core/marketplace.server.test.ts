@@ -238,13 +238,15 @@ function stubFakeSmsEnv(): void {
   vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "test-pool");
 }
 
-// #1010：网关与收款开关读 STRIPE_*。两个 key 都 stub 成空串（写法同
+// #1010：网关与收款开关读 STRIPE_*。四个变量都 stub 成空串（写法同
 // stubEmptySmsEnv）——留 undefined 的话真模块会 loadEnvFile 读宿主机
 // .env，开发者本地配过 key 就会让「生产没配」的用例翻车。要配的用例
 // 自己再 stub 成假值。
 function stubStripeEnv(): void {
   vi.stubEnv("STRIPE_SECRET_KEY", "");
   vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "");
+  vi.stubEnv("STRIPE_WEBHOOK_SECRET", "");
+  vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "");
 }
 
 describe("getServerMarketplace", () => {
@@ -455,14 +457,17 @@ describe("getServerMarketplace", () => {
   it("#1010：生产的 Stripe 密钥带末尾换行——传给 createStripeGateway 与下发的公钥都是去掉空白后的值", async () => {
     state.production = true;
     stubFakeSmsEnv();
-    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake\n");
-    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", " pk_test_fake\r\n");
+    // #1179 起生产收款开关还按前缀判模式，用 live 前缀（回调密钥配上，
+    // 否则开关仍关）。
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake\n");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", " pk_live_fake\r\n");
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     const mod = await import("./marketplace.server");
 
     mod.getServerPaymentGateway();
 
-    expect(state.stripeKeys).toEqual(["sk_test_fake"]);
-    expect(mod.readStripePublishableKey()).toBe("pk_test_fake");
+    expect(state.stripeKeys).toEqual(["sk_live_fake"]);
+    expect(mod.readStripePublishableKey()).toBe("pk_live_fake");
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
   });
 
@@ -713,26 +718,202 @@ describe("isPaymentGatewayAvailable（打回 3：动钱入口的开关）", () =
 });
 
 describe("isPaymentCollectionAvailable（#1010：收款开关，与动钱开关分开）", () => {
-  it("dev true；生产没配 false；只配一个或空串 false；两个都配 true", async () => {
+  it("dev true；生产没配 false；只配一个或空串 false；生产配齐（live 前缀 + 回调密钥，#1179）true", async () => {
     const mod = await import("./marketplace.server");
-    // dev（beforeEach 已把两个 key stub 成空串）。
+    // dev（beforeEach 已把四个变量 stub 成空串）。
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
 
     state.production = true;
     // 生产没配（空串当没配）。
     expect(mod.isPaymentCollectionAvailable()).toBe(false);
     // 只配 secret key。
-    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
     expect(mod.isPaymentCollectionAvailable()).toBe(false);
     // 只配 publishable key（另一个改回空串）。
     vi.stubEnv("STRIPE_SECRET_KEY", "");
-    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
     expect(mod.isPaymentCollectionAvailable()).toBe(false);
-    // 两个都配。
-    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    // 两个都配但没配回调密钥：还是 false（#1179：回调推不动会卡在
+    // pendingPayment）。
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    // 配齐回调密钥（live 前缀）：true。
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
     expect(mod.isPaymentCollectionAvailable()).toBe(true);
     // 收款可用不代表动钱可用（#520 的 decided 决定）。
     expect(mod.isPaymentGatewayAvailable()).toBe(false);
+  });
+
+  it("#1179：生产测试密钥默认拒绝（sk_test / pk_test、模式不一致都不开），STRIPE_ALLOW_TEST_KEYS 严格等于 \"true\" 才放行", async () => {
+    const mod = await import("./marketplace.server");
+    state.production = true;
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    // 测试密钥、没放行：false。
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    // 放行开关的值不是严格 "true"（"1"、"TRUE"、空串）都不放行。
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "1");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "TRUE");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    // 放行：严格等于 "true"（readStripeEnv 先去首尾空白，带空白的
+    // " true " 也在内）。
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "true");
+    expect(mod.isPaymentCollectionAvailable()).toBe(true);
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", " true ");
+    expect(mod.isPaymentCollectionAvailable()).toBe(true);
+
+    // 模式不一致（live + test）放行开关也救不了。
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+  });
+
+  it("#1179：生产回调密钥空串、只有空白都算没配——开关关", async () => {
+    const mod = await import("./marketplace.server");
+    state.production = true;
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "  \n\t ");
+    expect(mod.isPaymentCollectionAvailable()).toBe(false);
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    expect(mod.isPaymentCollectionAvailable()).toBe(true);
+  });
+});
+
+describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关，配错时告警）", () => {
+  // 告警走 opsAlert（console.error 一行 [ops-alert]）。spy 并 mock 掉，
+  // 断言完整固定文案与调用次数（#1096：不只断言「被调用过」）。
+  function spyOpsAlert() {
+    return vi.spyOn(console, "error").mockImplementation(() => {});
+  }
+
+  it("生产 + 测试密钥：false 且恰好发一次告警，文案是变量名 + 原因，不含密钥值", async () => {
+    const mod = await import("./marketplace.server");
+    state.production = true;
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    const alert = spyOpsAlert();
+
+    expect(mod.checkPaymentCollectionForPublish()).toBe(false);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toBe(
+      "[ops-alert] stripe-collection-disabled var=STRIPE_SECRET_KEY reason=test-key",
+    );
+  });
+
+  it("生产 + 模式不一致（两个方向）：false，恰好一次告警 reason=mode-mismatch，不含密钥值", async () => {
+    const mod = await import("./marketplace.server");
+    state.production = true;
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    const alert = spyOpsAlert();
+
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    expect(mod.checkPaymentCollectionForPublish()).toBe(false);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toBe(
+      "[ops-alert] stripe-collection-disabled var=STRIPE_SECRET_KEY reason=mode-mismatch",
+    );
+
+    alert.mockClear();
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
+    expect(mod.checkPaymentCollectionForPublish()).toBe(false);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toBe(
+      "[ops-alert] stripe-collection-disabled var=STRIPE_SECRET_KEY reason=mode-mismatch",
+    );
+  });
+
+  it("生产 + 未知前缀：false，恰好一次告警 reason=unknown-key-format，不含密钥值", async () => {
+    const mod = await import("./marketplace.server");
+    state.production = true;
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_staging_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
+    const alert = spyOpsAlert();
+
+    expect(mod.checkPaymentCollectionForPublish()).toBe(false);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(alert.mock.calls[0][0]).toBe(
+      "[ops-alert] stripe-collection-disabled var=STRIPE_SECRET_KEY reason=unknown-key-format",
+    );
+  });
+
+  it("缺密钥、缺回调密钥：false 但不发告警（只是没配全，#1179）", async () => {
+    const mod = await import("./marketplace.server");
+    state.production = true;
+    const alert = spyOpsAlert();
+
+    // 没配密钥。
+    expect(mod.checkPaymentCollectionForPublish()).toBe(false);
+    expect(alert).not.toHaveBeenCalled();
+    // 配了密钥（测试密钥 + 放行）但缺回调密钥。
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "true");
+    expect(mod.checkPaymentCollectionForPublish()).toBe(false);
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("dev 不告警；生产配齐（放行的测试密钥 + 回调密钥）：true 且不发告警", async () => {
+    const mod = await import("./marketplace.server");
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "true");
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    const alert = spyOpsAlert();
+
+    // dev（state.production 默认 false）。
+    expect(mod.checkPaymentCollectionForPublish()).toBe(true);
+    expect(alert).not.toHaveBeenCalled();
+
+    state.production = true;
+    expect(mod.checkPaymentCollectionForPublish()).toBe(true);
+    expect(alert).not.toHaveBeenCalled();
+  });
+});
+
+describe("paymentCollectionStatus（#1179：开关的完整状态，给 #1118 提示票）", () => {
+  it("dev {available:true, testMode:true}；生产配齐 live 为 {true, false}；放行测试密钥为 {true, true}；不可用为 {false, false}，全程不告警", async () => {
+    const mod = await import("./marketplace.server");
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // dev（beforeEach 已把变量 stub 成空串）。
+    expect(mod.paymentCollectionStatus()).toEqual({
+      available: true,
+      testMode: true,
+    });
+
+    state.production = true;
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_live_fake");
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", "whsec_fake");
+    expect(mod.paymentCollectionStatus()).toEqual({
+      available: true,
+      testMode: false,
+    });
+
+    vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_fake");
+    vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "pk_test_fake");
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "true");
+    expect(mod.paymentCollectionStatus()).toEqual({
+      available: true,
+      testMode: true,
+    });
+
+    // 不可用（没放行的测试密钥）：available false，不发告警。
+    vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "");
+    expect(mod.paymentCollectionStatus()).toEqual({
+      available: false,
+      testMode: false,
+    });
+    expect(alert).not.toHaveBeenCalled();
   });
 });
 

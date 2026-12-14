@@ -7,8 +7,11 @@
 // 快照费率算。#1010 起支付网关也在这里接线：生产配了
 // STRIPE_SECRET_KEY 用 Stripe 适配器（ADR 0010），没配用不可用桩，
 // 开发用 Fake（开发配了 key 也是 Fake 加 withInstantPayment）。生产的
-// 收款开关（isPaymentCollectionAvailable）要求 STRIPE_SECRET_KEY 和
-// STRIPE_PUBLISHABLE_KEY 两个都配；去掉首尾空白后为空的值当没配。
+// 收款开关（isPaymentCollectionAvailable）按
+// app/payments/stripe-config 的 evaluateStripeCollection 判定：两个密钥
+// 都配、前缀模式一致、测试密钥要 STRIPE_ALLOW_TEST_KEYS=true 显式放行、
+// 还要配了 STRIPE_WEBHOOK_SECRET；去掉首尾空白后为空的值当没配。配错
+// （测试密钥、模式不一致、未知前缀）时发布入口发一次运营告警。
 // #356：Warranty Claim 的 Postgres store 与 5 个工作日超时规则也在这里
 // 接线；#423：Dispute 的 Postgres store 与 Disputes 门面同样在这里接线
 // （命令层在 #424）；#393：#391 的 Job 过期规则注入 dueRules，
@@ -25,6 +28,7 @@ import { PostgresDisputeStore } from "../db/postgres-dispute-store";
 import { PostgresNotifier } from "../db/postgres-notifier";
 import { getServerPool, getServerRepository } from "../db/repository.server";
 import { isProduction } from "../env.server";
+import { evaluateStripeCollection } from "../payments/stripe-config";
 import { createStripeGateway } from "../payments/stripe-gateway.server";
 import { getServerPhotoStore } from "../photos/photo-store.server";
 import { getServerSmsSender } from "../sms/sms-sender.server";
@@ -37,6 +41,7 @@ import { paymentReconcileRule } from "./payment-reconcile";
 import { createMarketplace, type Marketplace } from "./marketplace";
 import { newJobPushRule } from "./new-job-push-rule";
 import { createOrganizations, type Organizations } from "./organization";
+import { opsAlert } from "./ops-alert";
 import { recoveryStaleRule } from "./recovery";
 import { SmsNotifier } from "./sms-notifier";
 import {
@@ -55,7 +60,11 @@ import {
  * 里常带末尾换行），去掉后为空当没配；返回去掉空白后的值。
  */
 function readStripeEnv(
-  name: "STRIPE_SECRET_KEY" | "STRIPE_PUBLISHABLE_KEY",
+  name:
+    | "STRIPE_SECRET_KEY"
+    | "STRIPE_PUBLISHABLE_KEY"
+    | "STRIPE_WEBHOOK_SECRET"
+    | "STRIPE_ALLOW_TEST_KEYS",
 ): string | undefined {
   if (process.env[name] === undefined && existsSync(".env")) {
     process.loadEnvFile(".env");
@@ -217,8 +226,9 @@ export function getServerMarketplace(): Marketplace {
   });
   // #693：只在 Fake 网关（开发那一支）包 withInstantPayment 模拟支付
   // webhook，发布后立即确认。生产那一支不包（#1010 起也含配了 Stripe
-  // 密钥的情况）——真实网关下由 payments.stripe.webhook 推进；没配密钥
-  // 时发布入口已按 isPaymentCollectionAvailable 返回 503，不会走到这里。
+  // 密钥的情况）——真实网关下由 payments.stripe.webhook 推进；收款配置
+  // 不合格（含没配密钥）时发布入口已按 checkPaymentCollectionForPublish
+  // 返回 503，不会走到这里。
   singleton =
     payments instanceof FakePaymentGateway
       ? withInstantPayment(assembled)
@@ -308,18 +318,78 @@ export function isPaymentGatewayAvailable(): boolean {
 }
 
 /**
- * 收款（发布 Job 时创建 PaymentIntent）是否可用（#1010）：开发恒可用
- * （Fake 网关加 withInstantPayment），生产要求 STRIPE_SECRET_KEY 和
- * STRIPE_PUBLISHABLE_KEY 都配了（任一个全空白都算没配——secret 缺了
- * 网关是不可用桩，publishable 缺了付款页（后续子票）没法初始化
- * Payment Element）。发布页路由据此决定 publish 走不走 503。
+ * 生产语义的收款配置判定：读齐 4 个 STRIPE_*（去掉首尾空白，空串当没配）
+ * 交给 evaluateStripeCollection。放行开关只认严格等于 "true"（"1"、
+ * "TRUE"、空白都不放行，#1118 人的拍板）。
+ */
+function evaluateProductionCollection() {
+  return evaluateStripeCollection({
+    secret: readStripeEnv("STRIPE_SECRET_KEY"),
+    publishable: readStripeEnv("STRIPE_PUBLISHABLE_KEY"),
+    webhookSecret: readStripeEnv("STRIPE_WEBHOOK_SECRET"),
+    allowTestKeys: readStripeEnv("STRIPE_ALLOW_TEST_KEYS") === "true",
+  });
+}
+
+/**
+ * 收款（发布 Job 时创建 PaymentIntent）是否可用（#1010；#1179 起生产
+ * 语义按 evaluateStripeCollection 判定）：开发恒可用（Fake 网关加
+ * withInstantPayment），生产要求两个密钥都配、前缀模式一致、测试密钥要
+ * STRIPE_ALLOW_TEST_KEYS=true 显式放行、还要配了 STRIPE_WEBHOOK_SECRET。
+ * 发布页 loader 据此决定确认步骤要不要藏付款按钮；publish 走不走 503
+ * 用 checkPaymentCollectionForPublish（告警只在发布路径发）。
  */
 export function isPaymentCollectionAvailable(): boolean {
   if (!isProduction()) {
     return true;
   }
-  return (
-    readStripeEnv("STRIPE_SECRET_KEY") !== undefined &&
-    readStripePublishableKey() !== undefined
-  );
+  return evaluateProductionCollection().available;
+}
+
+/**
+ * 收款开关的完整状态（#1118 拆出的提示票用）：available 之外带
+ * testMode（放行测试密钥时 true）。不发告警——打开页面不是配错的
+ * 事件源，告警只在 checkPaymentCollectionForPublish 发。
+ */
+export function paymentCollectionStatus(): {
+  available: boolean;
+  testMode: boolean;
+} {
+  if (!isProduction()) {
+    return { available: true, testMode: true };
+  }
+  const result = evaluateProductionCollection();
+  return result.available
+    ? { available: true, testMode: result.testMode }
+    : { available: false, testMode: false };
+}
+
+/**
+ * 发布 action 用的收款开关（#1179）：与 isPaymentCollectionAvailable 同一
+ * 判定，但「配错了」（测试密钥、模式不一致、未知前缀）时发一次
+ * stripe-collection-disabled 运营告警——只写变量名和原因，绝不写密钥。
+ * 每次被拒的发布请求恰好发一次：只放在发布路径的这一处，loader /
+ * isPaymentCollectionAvailable / paymentCollectionStatus 都不发（每次
+ * 打开页面都告警）；不用进程内变量去重（多实例约束，同一事件交给日志
+ * 平台按行数聚合）。缺密钥、缺回调密钥只是没配全，不发告警。
+ */
+export function checkPaymentCollectionForPublish(): boolean {
+  if (!isProduction()) {
+    return true;
+  }
+  const result = evaluateProductionCollection();
+  if (result.available) {
+    return true;
+  }
+  if (
+    result.reason === "test-key" ||
+    result.reason === "mode-mismatch" ||
+    result.reason === "unknown-key-format"
+  ) {
+    opsAlert("stripe-collection-disabled", {
+      var: result.variable ?? "STRIPE_SECRET_KEY",
+      reason: result.reason,
+    });
+  }
+  return false;
 }
