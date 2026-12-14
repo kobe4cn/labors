@@ -707,8 +707,8 @@ test.describe.serial("主链路", () => {
     );
 
     // zh-CN：发布页「发布工单」高亮（看完切回 en，不把语言偏好漏给后面）。
-    // 导航的 aria-label 也随语言变（「Requester 主导航」），这段用 header nav
-    // 定位，不按可访问名找。
+    // 导航的 aria-label 也随语言变（#1168 起是「发单方主导航」），这段用
+    // header nav 定位，不按可访问名找。
     await switchLang(page, "zh-CN", "/requester/jobs/new");
     await expect(
       page.locator("header nav").getByRole("link", { name: "发布工单" }),
@@ -3970,6 +3970,25 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Reject and request rework" }),
     ).toHaveCount(0);
+  });
+
+  // #1168（票面 Browser check）：同一张 disputed 单切 zh-CN 后，裁决卡
+  // 是「Dispute 裁决 / 等待运营裁决」，状态徽章「Dispute 中」，整页不出现
+  // 英文 Worker / Operator（断言完切回 en，不把语言偏好漏给后面）。
+  test("Dispute 详情页（zh-CN）：Dispute 裁决、等待运营裁决、徽章 Dispute 中（#1168）", async () => {
+    const page = requesterPage!;
+    await switchLang(page, "zh-CN", `/requester/jobs/${disputeJobId}`);
+
+    await expect(
+      page.getByRole("heading", { name: "Dispute 裁决" }),
+    ).toBeVisible();
+    await expect(page.getByText("等待运营裁决")).toBeVisible();
+    await expect(page.getByText("Dispute 中")).toBeVisible();
+    const body = await page.locator("body").innerText();
+    expect(body).not.toContain("Operator");
+    expect(body).not.toContain("Worker");
+
+    await switchLang(page, "en", `/requester/jobs/${disputeJobId}`);
   });
 
   // #824（票面 Browser check 2）：Operator 下 Rework、Worker 重交证据后，
