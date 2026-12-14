@@ -119,6 +119,14 @@ describe("i18n 字典", () => {
     );
   });
 
+  // #1026：Recovery 三种处理类型的 zh-CN 译名钉死（ADR 0012 的
+  // 核销 / 收回 / 催收中，"Recovery" 保留英文不译）。
+  it("Recovery 处理页三种处理类型的 zh-CN 译名（#1026）", () => {
+    expect(t("zh-CN", "operator.recoveries.kind.write_off")).toBe("核销");
+    expect(t("zh-CN", "operator.recoveries.kind.collection")).toBe("收回");
+    expect(t("zh-CN", "operator.recoveries.kind.collecting")).toBe("催收中");
+  });
+
   // #1163：Requester「我的工单」副标题涵盖 Organization 其他 Member 发的单，
   // 不能再是「你发布的所有工单 / Everything you have posted」的说法。
   it("Requester 我的工单副标题涵盖组织单的中英文案（#1163）", () => {
