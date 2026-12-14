@@ -1136,17 +1136,37 @@ test.describe.serial("主链路", () => {
     }
     await expectPhotosLoaded(page.getByAltText("Before start"), 1);
     await expectPhotosLoaded(page.getByAltText("After completion"), 2);
-    await page.screenshot({
-      path: "test-results/requester-1182-org-photos-en.png",
-    });
+    // 整页截图：body 是 h-dvh、内容在内层滚动容器（main）里滚，单靠
+    // fullPage 只截到视口高。截图前把视口临时拉高「最大溢出量」，让标题、
+    // 状态徽章、验收区块与两组照片都在图里，截完恢复。
+    async function fullScreenshot(path: string) {
+      const original = page.viewportSize();
+      const height = await page.evaluate(() => {
+        let overflow = 0;
+        for (const el of document.querySelectorAll("*")) {
+          overflow = Math.max(overflow, el.scrollHeight - el.clientHeight);
+        }
+        return Math.ceil(window.innerHeight + overflow);
+      });
+      await page.setViewportSize({
+        width: original?.width ?? 1280,
+        height: Math.max(height, original?.height ?? 0),
+      });
+      try {
+        await page.screenshot({ path, fullPage: true });
+      } finally {
+        if (original) {
+          await page.setViewportSize(original);
+        }
+      }
+    }
+    await fullScreenshot("test-results/requester-1182-org-photos-en.png");
 
     // zh-CN 视角：同一页照片 alt 换成中文，同样真加载。
     await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
     await expectPhotosLoaded(page.getByAltText("开工前"), 1);
     await expectPhotosLoaded(page.getByAltText("完工后"), 2);
-    await page.screenshot({
-      path: "test-results/requester-1182-org-photos-zh-CN.png",
-    });
+    await fullScreenshot("test-results/requester-1182-org-photos-zh-CN.png");
 
     // 切回 en，不把语言偏好漏给后面的步骤（写法同 #767 用例）。
     await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
