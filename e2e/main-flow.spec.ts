@@ -5791,7 +5791,10 @@ test.describe.serial("主链路", () => {
     await expect(accountNumber).toHaveValue("");
     expect(await page.content()).not.toContain("7654367");
 
-    // 位数不对：字段下出现格式错误，掩码不变，不写库。
+    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框是空
+    // 的（已存的户名只显示在上方的「已保存」里，不回填），要先重新填。
+    await expect(accountName).toHaveValue("");
+    await accountName.fill("Test Worker");
     await accountNumber.fill("12-3456-765");
     await bankSave.click();
     await expect(
@@ -5799,11 +5802,16 @@ test.describe.serial("主链路", () => {
         "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
       ),
     ).toBeVisible();
+    // 户名是合法的：这张表单只报账号格式这一处错。
+    await expect(
+      form.getByText("Enter the account name (1–50 characters)."),
+    ).toHaveCount(0);
     await expect(mask).toHaveCount(1);
     await page.reload();
     await expect(mask).toHaveCount(1);
 
     // 换一个账号保存：覆盖旧的（2 位后缀规范成 3 位）。
+    await accountName.fill("Test Worker");
     await accountNumber.fill("06-0901-1234567-02");
     await bankSave.click();
     await expect(
