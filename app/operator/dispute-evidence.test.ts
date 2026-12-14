@@ -7,11 +7,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createChat, InMemoryChatStore } from "../core/chat";
-import { createDisputes, InMemoryDisputeStore } from "../core/dispute";
+import {
+  createDisputes,
+  InMemoryDisputeStore,
+  type DisputeRecord,
+} from "../core/dispute";
 import { FakeClock, FakeNotifier, InMemoryPhotoStore } from "../core/fakes";
 import { InMemoryRepository } from "../core/fakes/repository/in-memory-repository";
 import type { Assignment, LocalizedText } from "../core/ports";
-import { loadDisputeEvidence } from "./dispute-evidence";
+import { disputeRulingStatus, loadDisputeEvidence } from "./dispute-evidence";
 
 const NOW = new Date("2026-12-14T03:00:00Z");
 
@@ -277,6 +281,8 @@ describe("loadDisputeEvidence", () => {
       withoutRecord.id,
     );
     expect(noRecord!.dispute).toBeUndefined();
+    // 没有记录也是未裁决。
+    expect(noRecord!.ruling.status).toBe("none");
 
     // ensure 惰性建出的空记录：没有发起人、没有说明、没有照片。
     await disputes.ensure(withEmptyRecord.id);
@@ -286,6 +292,7 @@ describe("loadDisputeEvidence", () => {
       withEmptyRecord.id,
     );
     expect(emptyRecord!.dispute).toBeUndefined();
+    expect(emptyRecord!.ruling.status).toBe("none");
   });
 
   it("Dispute 记录有说明：下发说明原文与照片 refs", async () => {
@@ -307,6 +314,28 @@ describe("loadDisputeEvidence", () => {
       statement: "Carpet was wet before I arrived, see photos.",
       photos: record.photoRefs,
     });
+    // 有记录但还没有裁决 / 打回：裁决状态未裁决。
+    expect(result!.ruling.status).toBe("none");
+  });
+
+  it("已要求 Rework：ruling 下发打回人与时刻，确认人与确认时刻为空", async () => {
+    const assignment = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes } = await depsFor();
+    // 走真实命令下 Rework（立即生效、不动钱，只写 reworkOrderedBy/At）。
+    await disputes.orderRework("operator-2", assignment.id);
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.ruling.status).toBe("reworkOrdered");
+    // Rework 的留痕映射到提交人 / 提交时间；还没有裁决，确认行是空。
+    expect(result!.ruling.submittedBy).toBe("operator-2");
+    expect(result!.ruling.submittedAt).toEqual(NOW);
+    expect(result!.ruling.confirmedBy).toBeUndefined();
+    expect(result!.ruling.confirmedAt).toBeUndefined();
   });
 
   it("Job 标题查不到（脏数据）：回落 jobId，不抛错", async () => {
@@ -321,5 +350,74 @@ describe("loadDisputeEvidence", () => {
     );
 
     expect(result!.title).toBe(assignment.jobId);
+  });
+});
+
+describe("disputeRulingStatus", () => {
+  // 最少字段的可构造记录（photoRefs 必填），其余按用例补。
+  function record(fields: Partial<DisputeRecord> = {}): DisputeRecord {
+    return { assignmentId: "asg-1", jobId: "job-1", photoRefs: [], ...fields };
+  }
+
+  it("没有记录、或只有基本字段的空记录：未裁决（none）", () => {
+    expect(disputeRulingStatus(undefined)).toBe("none");
+    expect(disputeRulingStatus(record())).toBe("none");
+    expect(
+      disputeRulingStatus(record({ raisedBy: "requester-1" })),
+    ).toBe("none");
+  });
+
+  it("resolvedAt 有值：已结案，即使字段出自更早的 Rework", () => {
+    expect(
+      disputeRulingStatus(
+        record({
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
+          verdictKind: "split",
+          submittedBy: "operator-1",
+          submittedAt: new Date("2026-12-13T23:00:00Z"),
+          confirmedBy: "operator-1",
+          confirmedAt: new Date("2026-12-14T01:00:00Z"),
+          resolvedAt: new Date("2026-12-14T01:00:00Z"),
+        }),
+      ),
+    ).toBe("resolved");
+  });
+
+  it("verdictKind 有值且 confirmedAt 为空：待财务确认", () => {
+    expect(
+      disputeRulingStatus(
+        record({
+          verdictKind: "payWorker",
+          submittedBy: "operator-2",
+          submittedAt: new Date("2026-12-13T23:30:00Z"),
+        }),
+      ),
+    ).toBe("pendingFinance");
+  });
+
+  it("reworkOrderedAt 有值且没有 verdictKind：已要求 Rework", () => {
+    expect(
+      disputeRulingStatus(
+        record({
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
+        }),
+      ),
+    ).toBe("reworkOrdered");
+  });
+
+  it("Rework 后又提交资金类裁决（reworkOrderedAt 与 verdictKind 都在、confirmedAt 空）：按资金类裁决判", () => {
+    expect(
+      disputeRulingStatus(
+        record({
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
+          verdictKind: "split",
+          submittedBy: "operator-1",
+          submittedAt: new Date("2026-12-13T23:00:00Z"),
+        }),
+      ),
+    ).toBe("pendingFinance");
   });
 });
