@@ -267,10 +267,12 @@ export interface AssignmentCommands {
   abandon(workerId: string, assignmentId: string): Promise<Assignment>;
   /**
    * 读该 Worker 截至当前时刻的 Reliability（#897，GLOSSARY
-   * 「Reliability」）：输入两类——该 Worker 所有 abandonedAt 有值的
+   * 「Reliability」）：输入三类——该 Worker 所有 abandonedAt 有值的
    * Assignment（按对应 Job 的 timeWindow.start 用 abandonmentSeverity
-   * 分档）加 Dispute 败诉事件（lossEventsForWorker，#437）。只读查询、
-   * 不缓存（多实例约束）：每次按 clock.now() 现算，恢复靠 90 天窗口
+   * 分档）、Dispute 败诉事件（lossEventsForWorker，#437）加 Recovery
+   * 事件（recoveryEventsForWorker，拒绝返修重于返修超时，#1047）。
+   * 只读查询、不缓存（多实例约束）：每次按 clock.now() 现算，恢复靠
+   * 90 天窗口
    * 与暂停到期在读取时自动生效（#19 的决定：不起定时任务）。grabBlock
    * 有值时 grab 拒绝（#898）；Worker 页面展示在 #635。必须按
    * abandonedAt 筛、不能按 status：免责退出（#402）和 Grab 后取消
@@ -320,6 +322,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         kind: "disputeLoss",
         at: loss.at,
         assignmentId: loss.assignmentId,
+      });
+    }
+    // Recovery 一侧（#1047）：拒绝返修重于返修超时，扣分值在
+    // reliabilityFor 里按 config 取；欠款余额（RECOVERY:<workerId>）不
+    // 在这里读——有欠款本身不限制 Grab，只有事件扣出来的低分才拦。
+    const recoveryEvents = await ctx.recoveries.recoveryEventsForWorker(workerId);
+    for (const recovery of recoveryEvents) {
+      events.push({
+        kind: "recovery",
+        cause: recovery.cause,
+        at: recovery.at,
+        claimId: recovery.claimId,
       });
     }
     return reliabilityFor(events, clock.now());

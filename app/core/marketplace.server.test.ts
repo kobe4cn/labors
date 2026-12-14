@@ -652,6 +652,53 @@ describe("getServerMarketplace", () => {
       score: 5,
     });
   });
+
+  it("#1047：recoveries 接的是组装的 store 单例——产生的 Recovery 事件计入 getReliability（组装漏接时 context 兜底成空列表，本用例变红）", async () => {
+    const { getServerMarketplace } = await import("./marketplace.server");
+    const marketplace = getServerMarketplace();
+    const store = state.stores.at(-1);
+    if (store === undefined) {
+      throw new Error("组装后应已创建 WarrantyClaimStore 单例");
+    }
+
+    // 照 guarantee 流程的形状造数（warranty-claim.ts：refused / timedOut
+    // 的 Claim 赔付转 guaranteed 的同一次写入里落 Recovery 事件）：不走
+    // 完整 guarantee 命令，这里只守住 store 单例接进了 Reliability。
+    const claim = await store.insert({
+      assignmentId: "assignment-recovery-1",
+      jobId: "job-recovery-1",
+      requesterId: "requester-1",
+      workerId: "worker-1",
+      description: { text: "Tap is leaking.", lang: "en" },
+      status: "refused",
+      raisedAt: new Date(),
+    });
+    const guaranteed = await store.transitionWithEntries(
+      claim.id,
+      ["refused"],
+      { status: "guaranteed" },
+      [],
+      undefined,
+      { cause: "refused", source: "guarantee", at: new Date() },
+    );
+    if (guaranteed === undefined) {
+      throw new Error("transitionWithEntries 应成功");
+    }
+
+    // refused 扣 20：100 → 80 分，扣分记录带 claimId、kind 是 recovery。
+    const assessment = await marketplace.getReliability("worker-1");
+    expect(assessment.score).toBe(80);
+    expect(assessment.grabBlock).toBeUndefined();
+    expect(assessment.factors).toEqual([
+      {
+        kind: "recovery",
+        cause: "refused",
+        at: expect.any(Date),
+        deduction: 20,
+        claimId: claim.id,
+      },
+    ]);
+  });
 });
 
 describe("isPaymentGatewayAvailable（打回 3：动钱入口的开关）", () => {

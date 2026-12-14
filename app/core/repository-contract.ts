@@ -4394,6 +4394,117 @@ export function repositoryContract(
       ).toBe(700_000);
     });
 
+    it("setOrganizationStripeCustomer 首次写入 true；相同值再写 true；不同值 false 且原值不变；org 不存在返回 false 不写", async () => {
+      // #1120：Customer 一经绑定不换，已有不同值时拒绝（不先读后写，
+      // ADR 0005 条件 UPDATE：stripe_customer_id IS NULL 或等于新值才写）。
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+
+      // 首次写入：读取对象不带 paymentMethod（还没有付款方式）。
+      expect(await repo.setOrganizationStripeCustomer(org.id, "cus_123")).toBe(
+        true,
+      );
+      const saved = await repo.getOrganization(org.id);
+      expect(saved).toBeDefined();
+      expect("paymentMethod" in saved!).toBe(false);
+
+      // 相同值再写：仍写（幂等），返回 true。
+      expect(await repo.setOrganizationStripeCustomer(org.id, "cus_123")).toBe(
+        true,
+      );
+
+      // 不同值：拒绝（false），原值不变——绑上付款方式后读到的还是
+      // 原 Customer id（customer 列只有这一条读出路径）。
+      expect(await repo.setOrganizationStripeCustomer(org.id, "cus_456")).toBe(
+        false,
+      );
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
+        true,
+      );
+      expect(await repo.getOrganization(org.id)).toMatchObject({
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_123" },
+      });
+
+      // 不存在的 orgId：返回 false，不写任何行（该行不存在，读不到）。
+      expect(
+        await repo.setOrganizationStripeCustomer("missing", "cus_789"),
+      ).toBe(false);
+      expect(await repo.getOrganization("missing")).toBeUndefined();
+    });
+
+    it("setOrganizationPaymentMethod 没有 customer 时拒绝；绑定后 getOrganization 带 paymentMethod；null 解绑后键消失；org 不存在返回 false", async () => {
+      // #1120（ADR 0010）：付款方式必须挂在 Customer 上；解绑只清
+      // payment_method，不动 Customer。
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+
+      // 还没有 Customer id：拒绝写，读取对象没有 paymentMethod 键。
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
+        false,
+      );
+      const before = await repo.getOrganization(org.id);
+      expect(before).toBeDefined();
+      expect("paymentMethod" in before!).toBe(false);
+
+      // 只有 Customer、从没绑过付款方式：仍没有 paymentMethod 键（两列
+      // 都有值才有）；此时解绑（null）返回 true，键依旧不存在。
+      expect(await repo.setOrganizationStripeCustomer(org.id, "cus_123")).toBe(
+        true,
+      );
+      const customerOnly = await repo.getOrganization(org.id);
+      expect("paymentMethod" in customerOnly!).toBe(false);
+      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      const stillNone = await repo.getOrganization(org.id);
+      expect("paymentMethod" in stillNone!).toBe(false);
+
+      // 绑定：getOrganization 读到 customerId + paymentMethodId。
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
+        true,
+      );
+      expect(await repo.getOrganization(org.id)).toEqual({
+        id: org.id,
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_123" },
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+
+      // 换绑另一个 id（Customer 已在）：写入并读回新值。
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_456")).toBe(
+        true,
+      );
+      expect(await repo.getOrganization(org.id)).toMatchObject({
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_456" },
+      });
+
+      // 解绑（null）：返回 true，paymentMethod 键消失；Customer 原样保留，
+      // 之后可以重新绑定。
+      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      const unbound = await repo.getOrganization(org.id);
+      expect(unbound).toBeDefined();
+      expect("paymentMethod" in unbound!).toBe(false);
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_789")).toBe(
+        true,
+      );
+      expect(await repo.getOrganization(org.id)).toMatchObject({
+        paymentMethod: { customerId: "cus_123", paymentMethodId: "pm_789" },
+      });
+
+      // 不存在的 orgId：两个方法都返回 false，不写任何行。
+      expect(await repo.setOrganizationPaymentMethod("missing", "pm_000")).toBe(
+        false,
+      );
+      expect(await repo.setOrganizationPaymentMethod("missing", null)).toBe(
+        false,
+      );
+    });
+
     it("listOrganizationsForUser 按加入顺序返回所属的全部 Organization；不属于的不出现，被移出后不再列出（#1162）", async () => {
       // userId 有外键（#248）：先建好真实用户。
       const otherAdmin = await repo.createUser({
