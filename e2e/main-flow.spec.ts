@@ -295,6 +295,24 @@ function recordedCapturedAt(page: Page): Promise<string[][]> {
   );
 }
 
+/** 账号页的保存请求（客户端 <Form> 提交，POST 发往 /account.data）。 */
+function accountPost(page: Page) {
+  return page.waitForResponse(
+    (response) =>
+      response.request().method() === "POST" &&
+      response.request().url().endsWith("/account.data"),
+  );
+}
+
+/** 账号页的 loader 重验证请求（保存后重定向回 /account 时框架发的 GET）。 */
+function accountRevalidate(page: Page) {
+  return page.waitForResponse(
+    (response) =>
+      response.request().method() === "GET" &&
+      new URL(response.request().url()).pathname === "/account.data",
+  );
+}
+
 test.describe.serial("主链路", () => {
   let requesterPage: Page | undefined;
   let workerPage: Page | undefined;
@@ -536,23 +554,12 @@ test.describe.serial("主链路", () => {
     // 一样（成功后是 loader 重验证给回的旧值，打空时是刚填的值），所以
     // 每次保存都要等到 POST 真正返回再断言——打空会在这里明确超时失败，
     // 而不是静默假成功。
-    const accountPost = () =>
-      page.waitForResponse(
-        (response) =>
-          response.request().method() === "POST" &&
-          response.request().url().endsWith("/account.data"),
-      );
+    //
     // 保存成功后重定向回 /account，还会再 GET 一次 loader 重验证；输入框按
     // 「姓名」换 key 重挂，重验证落地前接着 fill 的值会被重挂冲掉。所以成功
     // 的保存要连这次 GET 一起等完再往下走。
-    const accountRevalidate = () =>
-      page.waitForResponse(
-        (response) =>
-          response.request().method() === "GET" &&
-          new URL(response.request().url()).pathname === "/account.data",
-      );
     await nameInput.fill("Aroha Smith");
-    const saving = Promise.all([accountPost(), accountRevalidate()]);
+    const saving = Promise.all([accountPost(page), accountRevalidate(page)]);
     await saveButton.click();
     await saving;
     await expect(page).toHaveURL(/\/account$/);
@@ -563,7 +570,7 @@ test.describe.serial("主链路", () => {
     // 清空保存：输入框回到空（库里变回 NULL，验收标准 1）。清空后输入框
     // 的 DOM 值本来就是空串，断言恒真，更要等 POST 返回确认打没打空。
     await page.getByLabel("Display name").fill("");
-    const clearing = Promise.all([accountPost(), accountRevalidate()]);
+    const clearing = Promise.all([accountPost(page), accountRevalidate(page)]);
     await page.getByRole("button", { name: "Save" }).click();
     await clearing;
     await expect(page.getByLabel("Display name")).toHaveValue("");
@@ -572,7 +579,7 @@ test.describe.serial("主链路", () => {
     //（验收标准 2 的不回显 + 不写库）。
     const longName = "Zq".repeat(45);
     await page.getByLabel("Display name").fill(longName);
-    const rejecting = accountPost();
+    const rejecting = accountPost(page);
     await page.getByRole("button", { name: "Save" }).click();
     await rejecting;
     await expect(
@@ -581,6 +588,86 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText(longName)).toHaveCount(0);
     expect(await page.content()).not.toContain(longName);
     await expect(page.getByLabel("Display name")).toHaveValue("");
+  });
+
+  // 语言下拉跟上 root loader 返回的 lang（#1208）：下拉是非受控 select，
+  // defaultValue 只在挂载时取一次。同一个文档里 root loader 重新校验出另一种
+  // 语言时（zh-CN 用户在新浏览器登录、或提交任意表单之后），文案和
+  // <html lang> 都换了，下拉却停在挂载时的值，一点「切换」就退回旧语言。
+  // 复现要点有两个：root 不重挂载（打标记证明全程是同一个文档）；lang 的
+  // 变化不经过下拉自己的表单（直接改 users.lang）。触发重新校验用提交账号页
+  // 的表单（姓名留空，不改数据）：action 之后所有 loader 都重验证；只换路径
+  // 的 <Link>（下面点 Account 进账号页那一下）不会重验证 root loader。
+  // 沿用前面用例留下的登录态（发码有 60 秒限频，同一账号不重复登录），所以
+  // 单独跑要带上登录用例：npm run e2e -- -g "Requester 登录|1208"。
+  test("语言下拉跟得上 users.lang：客户端提交后与 html lang 一致，未提交前可改，点「切换」写回偏好（#1208）", async () => {
+    const page = requesterPage!;
+    // 下拉在 root 的语言切换条上，全页只有一个 #lang。
+    const langSelect = page.locator("#lang");
+    const html = page.locator("html");
+    // networkidle 等 JS 加载完、hydration 结束：没水合时点 <Link> 是整页
+    // 加载，下面打在文档上的标记会丢，就复现不了。
+    await page.goto("/requester/jobs", { waitUntil: "networkidle" });
+    await expect(langSelect).toHaveCount(1);
+    await expect(html).toHaveAttribute("lang", "en");
+    await expect(langSelect).toHaveValue("en");
+
+    // 打标记证明 root 没重挂载（写法同 #160）：标记还在 = 还是同一个文档。
+    await page.evaluate(() => {
+      (window as { __spa1208?: number }).__spa1208 = 1;
+    });
+    const sameDocument = () =>
+      page.evaluate(
+        () => (window as { __spa1208?: number }).__spa1208 === 1,
+      );
+    await page.getByRole("link", { name: "Account" }).click();
+    await expect(page).toHaveURL(/\/account$/);
+    // 这一下被 React Router 接管（没有整页跳转）才说明 hydration 已完成，
+    // 后面那次提交才走客户端 <Form>。
+    expect(await sameDocument()).toBe(true);
+
+    try {
+      await repo.updateUserLang("requester-1", "zh-CN");
+      // 姓名留空提交，不改数据，只为让 loader 重新校验；等到 POST 和随后的
+      // 重验证都返回再断言（同上一个用例）。
+      await expect(page.getByLabel("Display name")).toHaveValue("");
+      const saveButton = page.getByRole("button", { name: "Save" });
+      await expect(saveButton).toBeEnabled();
+      const saving = Promise.all([accountPost(page), accountRevalidate(page)]);
+      await saveButton.click();
+      await saving;
+
+      // 页面已是中文（切换条的标签也换了），下拉跟着是 zh-CN（验收标准 1）。
+      await expect(html).toHaveAttribute("lang", "zh-CN");
+      expect(await sameDocument()).toBe(true);
+      await expect(page.locator('label[for="lang"]')).toHaveText("语言");
+      await expect(langSelect).toHaveValue("zh-CN");
+
+      // 选了别的语言、还没点「切换」：下拉显示所选值，页面语言不变（验收标准 2）。
+      await langSelect.selectOption("en");
+      await expect(langSelect).toHaveValue("en");
+      await expect(html).toHaveAttribute("lang", "zh-CN");
+
+      // 点「切换」：偏好写回 users.lang，跳回原页 /account，页面回到英文。
+      await page.getByRole("button", { name: "切换", exact: true }).click();
+      await expect(html).toHaveAttribute("lang", "en");
+      await expect(page).toHaveURL(/\/account$/);
+      await expect(langSelect).toHaveValue("en");
+      expect(await sameDocument()).toBe(true);
+      const saved = await pool.query(
+        "select lang from users where id = $1",
+        ["requester-1"],
+      );
+      expect(saved.rows).toEqual([{ lang: "en" }]);
+      // 不给后面的用例留中文：lang cookie 写回的是 en，不是 zh-CN。
+      const langCookies = (await page.context().cookies()).filter(
+        (cookie) => cookie.name === "lang",
+      );
+      expect(langCookies.map((cookie) => cookie.value)).toEqual(["en"]);
+    } finally {
+      // 用例中途失败也把偏好改回去，后面的串行用例按英文断言。
+      await repo.updateUserLang("requester-1", "en");
+    }
   });
 
   // #829：Requester 地址查询资源路由（无可见页面，发布页的补全交互在 #441
