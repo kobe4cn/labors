@@ -17,6 +17,8 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   "worker.jobDetail.requiredCredentials": "所需资质",
   "worker.jobDetail.grab": "抢单",
   "worker.jobDetail.taken": "已被抢走",
+  // 已取消 / 已过期的 Job（#1415）：不是被别人抢走，是这张单没法再抢。
+  "worker.jobDetail.unavailable": "已无法抢单",
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
   "worker.jobDetail.viewMyAssignment": "查看我的工单",
   "worker.jobDetail.backToList": "返回抢单",

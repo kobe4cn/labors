@@ -231,6 +231,8 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
     expect(result.timeWindowText).toBe("12 Jan 2027, 9:00 am – 11:00 am");
     expect(result.status).toBe("open");
     expect(result.taken).toBe(false);
+    // #1415：open 时既不是「已被抢走」也不是「无法抢单」。
+    expect(result.unavailable).toBe(false);
     expect(result.addressSuburb).toBe("Mt Wellington");
     expect(result.addressCity).toBe("Auckland");
     // Grab 前的地址裁剪（#164）：street / postcode 不在 loader 数据里。
@@ -526,11 +528,45 @@ describe("/worker/jobs/:jobId loader：详情字段", () => {
 
     const result = (await detail.loader(
       detailLoaderArgs(job.id, { Cookie: cookie }),
-    )) as { status: string; taken: boolean };
+    )) as { status: string; taken: boolean; unavailable: boolean };
 
     expect(result.status).toBe("grabbed");
     expect(result.taken).toBe(true);
+    expect(result.unavailable).toBe(false);
   });
+
+  // #1415：取消 / 过期的单不是「已被抢走」。taken 只在 grabbed 时为 true，
+  // 这两种状态改下发 unavailable（按钮渲染成「无法抢单」的数据来源）。
+  it.each(["cancelled", "expired"] as const)(
+    "%s 的单，worker-1 打开：taken false、unavailable true（页面请求与 .data 请求同价，#1415）",
+    async (status) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        status,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      // .data 请求走同一个 loader：URL 带后缀，params 仍是真实的 jobId。
+      for (const url of [
+        `http://x/worker/jobs/${job.id}`,
+        `http://x/worker/jobs/${job.id}.data`,
+      ]) {
+        const result = (await detail.loader({
+          request: new Request(url, { headers: { Cookie: cookie } }),
+          params: { jobId: job.id },
+          context: {},
+        } as Route.LoaderArgs)) as {
+          status: string;
+          taken: boolean;
+          unavailable: boolean;
+        };
+        expect(result.status).toBe(status);
+        expect(result.taken).toBe(false);
+        expect(result.unavailable).toBe(true);
+      }
+    },
+  );
 
   // #578：本单 Worker 打开自己抢到的 Job 详情不该看到「已被抢走」，
   // loader 下发 myAssignmentId 供页面渲染去 Assignment 详情的入口。
@@ -1219,7 +1255,39 @@ describe("/worker/jobs/:jobId action：抢单", () => {
 
     expect(result.init.status).toBe(409);
     expect(result.data.taken).toBe(true);
+    // #1415：taken 与 unavailable 互斥——被抢走的 409 不带 unavailable。
+    expect(result.data).toEqual({ taken: true });
   });
+
+  // #1415：取消 / 过期的单不是「被抢走」——Core 的 grab 对一切非 open 的
+  // 单抛同一个普通 Error，action 重读后按状态分流：grabbed 才是 taken，
+  // 这两种是 unavailable。
+  it.each(["cancelled", "expired"] as const)(
+    "%s 的单再抢单：页面请求与 .data 请求都返回 409 和 unavailable: true（不是 taken），不产生 Assignment、Job 状态不变",
+    async (status) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const job = await seedOpenJob(workerRouteState.repo!, undefined, {
+        status,
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const results = (await Promise.all([
+        detail.action(
+          actionArgs(job.id, { Cookie: cookie }, { form: GRAB_FORM }),
+        ),
+        detail.action(actionDataArgs(job.id, cookie, GRAB_FORM)),
+      ])) as Array<{ data: Record<string, unknown>; init: ResponseInit }>;
+
+      for (const result of results) {
+        expect(result.init.status).toBe(409);
+        expect(result.data).toEqual({ unavailable: true });
+        expect("taken" in result.data).toBe(false);
+      }
+      expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+      expect((await workerRouteState.repo!.getJob(job.id))?.status).toBe(status);
+    },
+  );
 
   it("Time Window 与进行中工单重叠被拦（#483）：页面请求与 .data 请求都返回 409 和 grabRejected: timeWindowOverlap，Job 仍 open、无新 Assignment", async () => {
     const { detail, commitLogin } = await loadRoutes();
@@ -1736,19 +1804,45 @@ describe("/worker/jobs/:jobId action：抢单", () => {
     expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
   });
 
-  it("Requester 登录 POST：403，不产生 Assignment", async () => {
-    const { detail, commitLogin } = await loadRoutes();
-    await seedWorkerRouteUsers(workerRouteState.repo!);
-    const job = await seedOpenJob(workerRouteState.repo!);
-    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+  // 路由层门禁（#1415）：只有 Worker 能 POST 抢单，requireRole 在读表单、
+  // 进任何命令之前。三个账号都故意不带 form：去掉路由层的 requireRole 后
+  // Requester / Operator 读得到这张单，会落到缺 expectedPrice 的 400
+  //（返回值，不是抛出），这组用例变红；带上 form 的话会由命令层的
+  // denyIfNot 兜住，测不出路由层这一道。operator-2（普通运营）在用例里
+  // 自己建：seedWorkerRouteUsers 只建 operator-1（finance）。
+  it.each([
+    ["requester-1", "Requester"],
+    ["operator-1", "Operator（finance）"],
+    ["operator-2", "Operator（general）"],
+  ] as const)(
+    "%s 登录 POST（%s）：页面请求与 .data 请求都抛出 403，不产生 Assignment",
+    async (userId, roleLabel) => {
+      const { detail, commitLogin } = await loadRoutes();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      await workerRouteState.repo!.createUser({
+        id: "operator-2",
+        phone: "+64210000005",
+        role: "operator",
+        operatorPermission: "general",
+      });
+      const job = await seedOpenJob(workerRouteState.repo!);
+      const cookie = await commitLogin(new Request("http://x/"), userId);
 
-    const caught = await catchThrown(() =>
-      detail.action(actionArgs(job.id, { Cookie: cookie })),
-    );
-
-    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
-    expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
-  });
+      for (const post of [
+        () => detail.action(actionArgs(job.id, { Cookie: cookie })),
+        () => detail.action(actionDataArgs(job.id, cookie)),
+      ]) {
+        const caught = (await catchThrown(post)) as {
+          data: unknown;
+          init?: ResponseInit;
+        };
+        expect(caught.init?.status).toBe(403);
+        // 是路由层抛出的空 403，不是缺 expectedPrice 的 400。
+        expect(caught.data).toBe(null);
+      }
+      expect(await workerRouteState.repo!.listAssignments()).toEqual([]);
+    },
+  );
 
   it("不存在的 jobId POST：404", async () => {
     const { detail, commitLogin } = await loadRoutes();

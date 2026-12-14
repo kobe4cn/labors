@@ -28,7 +28,10 @@ import { PriceBreakdown } from "../ui/price-breakdown";
 import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
 
-// 8 个状态全摆出来，顺序按 Assignment 流转（MASTER.md 第 8 节）。
+// 11 个状态全摆出来，顺序按流转（MASTER.md 第 8 节）：accepted 之后是
+// 打款结果（paidOut / pendingPayment / paymentFailed），再是取消 / 过期 /
+// 被打回。后三种 Job 侧状态（expired、pendingPayment、paymentFailed）
+// 是 #1415 补的。
 const BADGE_STATUSES: BadgeStatus[] = [
   "open",
   "grabbed",
@@ -36,7 +39,10 @@ const BADGE_STATUSES: BadgeStatus[] = [
   "evidenceSubmitted",
   "accepted",
   "paidOut",
+  "pendingPayment",
+  "paymentFailed",
   "cancelled",
+  "expired",
   "rejected",
 ];
 

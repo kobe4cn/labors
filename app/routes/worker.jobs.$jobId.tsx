@@ -5,9 +5,10 @@
 // 底部固定操作栏里唯一的 accent 按钮
 // 「抢单」（MASTER.md：accent 只给抢单，整宽 48px）。被抢走后（别人先抢
 // 或并发后到）按钮原位变禁用的「已被抢走」——action 的 409 + loader 重
-// 读后的 taken 都渲染同一个禁用态；但本单 Worker（抢到这张单的就是当前
-// 查看者，#578）看到的不是「已被抢走」，而是去自己的 Assignment 详情的
-// 入口。Grab 的平台限制（#483：Time
+// 读后的 taken 都渲染同一个禁用态；Job 已取消 / 过期（#1415）同理，
+// 渲染禁用的「已无法抢单」（unavailable），不当成「已被抢走」；但本单
+// Worker（抢到这张单的就是当前查看者，#578）看到的不是「已被抢走」，
+// 而是去自己的 Assignment 详情的入口。Grab 的平台限制（#483：Time
 // Window 重叠 / Tier 并发上限；#501：缺 Credential；#898：Reliability
 // 暂停 / 低分）由 loader 事先评估（#746）：多个原因按展示优先级只
 // 下发一个，按钮禁用、上方用 Alert 显示该原因；action 以 409 +
@@ -162,7 +163,10 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     priceCents: job.price,
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     status: job.status,
-    taken: job.status !== "open",
+    // #1415：只有 grabbed 才是「已被抢走」；取消 / 过期的单是「无法
+    // 抢单」（unavailable），两个键恒下发、互斥——open 时都是 false。
+    taken: job.status === "grabbed",
+    unavailable: job.status === "cancelled" || job.status === "expired",
     myAssignmentId,
     addressSuburb: job.addressSuburb ?? null,
     addressCity: job.addressCity ?? null,
@@ -252,12 +256,17 @@ export async function action({ request, params }: Route.ActionArgs) {
       }
       return data({ grabRejected: error.code }, { status: 409 });
     }
-    // Core 对「已被人抢走」抛普通 Error（app/core/marketplace.ts 的 grab），
-    // 没有错误类可以判断：catch 后重读 Job，status 已不是 open 就按已被
-    // 抢走返回 409 + taken；其余错误原样抛出。不按消息字符串匹配。
+    // Core 对「Job 已不是 open」抛普通 Error（app/core/marketplace/
+    // assignments.ts 的 grab），没有错误类可以判断：catch 后重读 Job，
+    // 按最新状态分流（#1415）——grabbed 是被别人抢走，409 + taken；
+    // cancelled / expired 是这张单没法再抢，409 + unavailable；其余
+    //（Job 仍 open，或读不到）原样抛出。不按消息字符串匹配。
     const latest = await commands.getJob(params.jobId);
-    if (latest !== undefined && latest.status !== "open") {
+    if (latest?.status === "grabbed") {
       return data({ taken: true }, { status: 409 });
+    }
+    if (latest?.status === "cancelled" || latest?.status === "expired") {
+      return data({ unavailable: true }, { status: 409 });
     }
     throw error;
   }
@@ -290,6 +299,7 @@ export default function WorkerJobDetailPage() {
     timeWindowText,
     status,
     taken: loaderTaken,
+    unavailable: loaderUnavailable,
     myAssignmentId,
     addressSuburb,
     addressCity,
@@ -303,12 +313,16 @@ export default function WorkerJobDetailPage() {
     grabBlocker,
     missing,
   } = useLoaderData<typeof loader>();
-  // action 的 409 有两种形态，分开读（联合类型用 in 收窄）：taken＝已被
-  // 抢走，按钮变禁用；grabRejected（#483）＝页面打开后才出现的拒绝
+  // action 的 409 有三种形态，分开读（联合类型用 in 收窄）：taken＝已被
+  // 抢走、unavailable（#1415）＝Job 已取消 / 过期，这两种按钮都变禁用
+  //（文案不同）；grabRejected（#483）＝页面打开后才出现的拒绝
   //（priceChanged / 竞争），按钮保持可用、上方显示原因提示。
   // credentialMissing 再多带 missing（缺少项的类型 id，#501）。
   const actionData = useActionData<typeof action>();
   const taken = loaderTaken || (actionData !== undefined && "taken" in actionData);
+  const unavailable =
+    loaderUnavailable ||
+    (actionData !== undefined && "unavailable" in actionData);
   const grabRejected =
     actionData !== undefined && "grabRejected" in actionData
       ? actionData.grabRejected
@@ -467,6 +481,7 @@ export default function WorkerJobDetailPage() {
           lang={lang}
           myAssignmentId={myAssignmentId}
           taken={taken}
+          unavailable={unavailable}
           opensAt={opensAt}
           priceCents={priceCents}
           grabBlocker={grabBlocker}
@@ -479,12 +494,13 @@ export default function WorkerJobDetailPage() {
 }
 
 /** 底部操作栏的主操作，按优先级（if/else，不写嵌套三元）：本单
- *  Worker（#578）→ 去 Assignment 详情的入口——优先于 taken（含
- *  actionData 的 409），primary 不用 accent（MASTER.md 把 accent 留给
- *  Grab）；被别人抢走 → 禁用的「已被抢走」（被抢走的 Job 可能还在
- *  Priority Window 内，taken 先于 waiting 提示）；loader 事先评估出
- *  不能 Grab 的原因（#746，openPhase 除外——落回下一分支的「X 分钟
- *  后开放」）→ 禁用的抢单按钮 + 唯一的原因提示，不渲染可提交的
+ *  Worker（#578）→ 去 Assignment 详情的入口——优先于 taken /
+ *  unavailable（含 actionData 的 409），primary 不用 accent（MASTER.md
+ *  把 accent 留给 Grab）；被别人抢走 → 禁用的「已被抢走」（被抢走的
+ *  Job 可能还在 Priority Window 内，taken 先于 waiting 提示）；Job 已
+ *  取消 / 过期（#1415）→ 禁用的「已无法抢单」（不是被谁抢走）；loader
+ *  事先评估出不能 Grab 的原因（#746，openPhase 除外——落回下一分支的
+ *  「X 分钟后开放」）→ 禁用的抢单按钮 + 唯一的原因提示，不渲染可提交的
  *  form；Priority Window 内 Tier 不够（#744，opensAt 非 null）→
  *  禁用的抢单按钮 + 「X 分钟后开放」（与列表卡片同一条文案）；open
  *  → 抢单（页面打开后才出现的拒绝走 action 的 409 grabRejected：
@@ -495,6 +511,7 @@ function BottomAction({
   lang,
   myAssignmentId,
   taken,
+  unavailable,
   opensAt,
   priceCents,
   grabBlocker,
@@ -504,6 +521,8 @@ function BottomAction({
   lang: Lang;
   myAssignmentId: string | null;
   taken: boolean;
+  /** Job 已取消 / 过期（#1415）：与 taken 互斥，同样是禁用按钮。 */
+  unavailable: boolean;
   /** Priority Window 内 Tier 不够时的开放时刻（#744，ISO）；可抢 /
    * 本单 Worker 是 null。 */
   opensAt: string | null;
@@ -533,6 +552,13 @@ function BottomAction({
     return (
       <Button variant="accent" size="lg" disabled className="w-full">
         {t(lang, "worker.jobDetail.taken")}
+      </Button>
+    );
+  }
+  if (unavailable) {
+    return (
+      <Button variant="accent" size="lg" disabled className="w-full">
+        {t(lang, "worker.jobDetail.unavailable")}
       </Button>
     );
   }
