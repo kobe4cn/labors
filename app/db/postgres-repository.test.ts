@@ -3800,6 +3800,173 @@ describePg("recordRecoveryAction 事务回滚（#1024）", () => {
   });
 });
 
+// recordPayoutLineResult 的三步（条件 UPDATE 改行状态 → 插账本 → 插登记）
+// 在同一个事务里（ADR 0015）：后两步任一步失败，行不能停在已登记的状
+// 态上。走 core 时入参先被校验、operatorId 来自会话，写库失败只能直接
+// 调仓库层造出来（写法同 recordRecoveryAction 事务回滚）。
+describePg("recordPayoutLineResult 事务回滚（#1393）", () => {
+  const AT = new Date("2026-12-14T08:00:00.000Z");
+  let pool: Pool;
+  let repo: PostgresRepository;
+  let workerId: string;
+  let operatorId: string;
+  let lineId: string;
+  /** 建批时记的 PAYOUT_PENDING 条目：登记失败前后账本应与它完全相同。 */
+  let entriesBefore: Awaited<ReturnType<PostgresRepository["listLedgerEntries"]>>;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    const worker = await repo.createUser({
+      phone: "+64219993031",
+      role: "worker",
+    });
+    const operator = await repo.createUser({
+      phone: "+64219993032",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    workerId = worker.id;
+    operatorId = operator.id;
+    const { lines } = await repo.savePayoutWithLines(
+      { at: AT, operatorId },
+      [
+        {
+          workerId,
+          amount: 9_000,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-12",
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [
+        {
+          at: AT,
+          from: `PAYABLE:${workerId}`,
+          to: `PAYOUT_PENDING:${workerId}`,
+          amount: 9_000,
+          memo: "Payout pending",
+        },
+      ],
+    );
+    lineId = lines[0]!.id;
+    entriesBefore = await repo.listLedgerEntries();
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  /** 已转账的登记，账目同 core 的 resultEntries：一条 PAYOUT_PENDING → PAIDOUT。 */
+  function paidResult() {
+    return {
+      payoutLineId: lineId,
+      outcome: "paid",
+      bankReference: "TRF-1",
+      operatorId,
+      at: AT,
+    } as const;
+  }
+
+  function paidEntry(amount: number): NewLedgerEntry {
+    return {
+      at: AT,
+      from: `PAYOUT_PENDING:${workerId}`,
+      to: `PAIDOUT:${workerId}`,
+      amount,
+      memo: "Payout paid",
+    };
+  }
+
+  /** 失败之后什么都没留下：行仍待登记，账本与登记表与建批时一样。 */
+  async function expectNothingWritten(): Promise<void> {
+    expect(await repo.listPayoutLines()).toEqual([
+      expect.objectContaining({ id: lineId, status: "pending" }),
+    ]);
+    expect(await repo.listLedgerEntries()).toEqual(entriesBefore);
+    expect(await repo.listPayoutLineResults()).toEqual([]);
+    // 另按原生 SQL 数行数：读回方法漏掉的行（如孤儿账本条目）也藏不住。
+    const counts = await pool.query(
+      `SELECT (SELECT count(*)::int FROM payout_line_results) AS results,
+              (SELECT count(*)::int FROM ledger_entries) AS entries`,
+    );
+    expect(counts.rows[0]).toEqual({
+      results: 0,
+      entries: entriesBefore.length,
+    });
+  }
+
+  it("① 账本 INSERT 失败（amount 超出 bigint）：行仍是 pending，登记表没有行、账本没有新条目", async () => {
+    // 2 ** 63 刚好超出 bigint 上限，PostgreSQL 报 22003（数值越界）。
+    await expect(
+      repo.recordPayoutLineResult(paidResult(), [paidEntry(2 ** 63)]),
+    ).rejects.toMatchObject({ name: "RedactedDbError", code: "22003" });
+
+    await expectNothingWritten();
+  });
+
+  it("② 登记 INSERT 失败（operatorId 不存在，外键拒绝）：行仍是 pending，账本没有新条目、登记表没有行", async () => {
+    // 账本没有指向 users 的外键：走到登记那一步时，改行状态与插账本都
+    // 已执行，只靠整个事务回滚才不留半截。
+    await expect(
+      repo.recordPayoutLineResult(
+        { ...paidResult(), operatorId: "no-such-operator" },
+        [paidEntry(9_000)],
+      ),
+    ).rejects.toMatchObject({
+      name: "RedactedDbError",
+      code: "23503",
+      constraint: "payout_line_results_operator_id_users_id_fk",
+    });
+
+    await expectNothingWritten();
+  });
+
+  it("③ 改正入参后重试：行状态、账目、登记一起落库", async () => {
+    // 两种失败各来一次（同 ① ②）：回滚后行仍是 pending，重试时条件更新放行。
+    await expect(
+      repo.recordPayoutLineResult(paidResult(), [paidEntry(2 ** 63)]),
+    ).rejects.toMatchObject({ code: "22003" });
+    await expect(
+      repo.recordPayoutLineResult(
+        { ...paidResult(), operatorId: "no-such-operator" },
+        [paidEntry(9_000)],
+      ),
+    ).rejects.toMatchObject({ code: "23503" });
+    await expectNothingWritten();
+
+    const saved = await repo.recordPayoutLineResult(paidResult(), [
+      paidEntry(9_000),
+    ]);
+    expect(saved).toMatchObject({
+      payoutLineId: lineId,
+      outcome: "paid",
+      bankReference: "TRF-1",
+      operatorId,
+      at: AT,
+    });
+    expect(await repo.listPayoutLines()).toEqual([
+      expect.objectContaining({ id: lineId, status: "paid" }),
+    ]);
+    const entries = await repo.listLedgerEntries();
+    expect(entries).toEqual([
+      ...entriesBefore,
+      expect.objectContaining({
+        from: `PAYOUT_PENDING:${workerId}`,
+        to: `PAIDOUT:${workerId}`,
+        amount: 9_000,
+      }),
+    ]);
+    expect(await repo.listPayoutLineResults()).toEqual([saved]);
+  });
+});
+
 describePg("服务端 Repository 单例重启", () => {
   beforeAll(async () => {
     // 只为建表，跑完就关：单例会自己另建池，不共用这里的连接。
