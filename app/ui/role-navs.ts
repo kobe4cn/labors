@@ -10,6 +10,7 @@ import {
   ClipboardList,
   Plus,
   Receipt,
+  Scale,
   Settings,
   ShieldCheck,
   User,
@@ -92,9 +93,9 @@ export function requesterNavItems(lang: Lang): {
 
 /**
  * Operator 侧栏：顺序照 app/routes/dev.ui.tsx 的 operatorNav（jobs、
- * credentials、payouts 在 config 之前）；Jobs（#840）与资质审核
- * （credentials）两档 Operator 都显示，财务专属入口（Payouts 与
- * Recovery，#375、#1027）只对 finance 显示，权限判断
+ * credentials、disputes、payouts 在 config 之前）；Jobs（#840）、资质审核
+ * （credentials）与 Dispute（#1292）两档 Operator 都显示，财务专属入口
+ * （Payouts 与 Recovery，#375、#1027）只对 finance 显示，权限判断
  * （user.operatorPermission === "finance"，未设按 general，ADR 0006）
  * 由调用方做完再把 isFinance 传进来。
  */
@@ -111,6 +112,12 @@ export function operatorNavItems(lang: Lang, isFinance: boolean): NavItem[] {
     label: t(lang, "common.nav.operator.credentials"),
     icon: ShieldCheck,
     to: "/operator/credentials",
+  });
+  nav.push({
+    key: "disputes",
+    label: t(lang, "common.nav.operator.disputes"),
+    icon: Scale,
+    to: "/operator/disputes",
   });
   if (isFinance) {
     nav.push({
