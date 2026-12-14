@@ -48,6 +48,9 @@ export default {
   "common.status.cancelled": "Cancelled",
   "common.status.expired": "Expired",
   "common.status.rejected": "Rejected",
+  // Timeline 的额外节点（#1174）：打回与第二次打回直接转 Dispute。
+  "common.status.rejectedByRequester": "Sent back",
+  "common.status.handedToOperator": "Referred to Operator for a decision",
   "common.status.disputed": "In dispute",
   "common.status.withdrawn": "Withdrawn",
   "common.status.pendingPayment": "Awaiting payment",
