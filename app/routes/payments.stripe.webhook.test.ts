@@ -637,10 +637,13 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
       expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
       expect(state.notifier?.items ?? []).toEqual([]);
-      // 整行精确相等：只有 jobId，不写 intent id、金额、币种（写法同 #1034 的用例）
+      // 整行精确相等：jobId、intentId 与 callback（succeeded 表示钱已扣、
+      // 运营要退款），不写金额、币种（写法同 #1034 的用例）
       expect(alert).toHaveBeenCalledTimes(1);
       expect(alert.mock.calls[0].join(" ")).toBe(
-        `[ops-alert] payment-fallback-mismatch jobId=${jobId}`,
+        `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1126 callback=${
+          type === "payment_intent.succeeded" ? "succeeded" : "failed"
+        }`,
       );
     },
   );
@@ -666,7 +669,7 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
       expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
       expect(alert).toHaveBeenCalledTimes(1);
       expect(alert.mock.calls[0].join(" ")).toBe(
-        `[ops-alert] payment-fallback-mismatch jobId=${jobId}`,
+        `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1126 callback=succeeded`,
       );
     },
   );

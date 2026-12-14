@@ -437,7 +437,7 @@ export interface JobCommands {
    * 留在 pendingPayment，#1125）。Job 在 pendingPayment、金额等于付款
    * 记录的 price + fee、币种是 nzd 时先补写 intent id，再按上面的流程
    * 推进；任一不符（含没带金额或币种）时不推进，只记一行
-   * payment-fallback-mismatch（只写 jobId）。补写时记录已被别的 intent
+   * payment-fallback-mismatch（写 jobId、intentId、callback）。补写时记录已被别的 intent
    * 占用，按「已有别的 intent」处理（payment-intent-mismatch）。Job 已
    * 是 paymentFailed 时也按状态不符处理，留给 #1126 拆 2/2。
    */
@@ -470,7 +470,7 @@ export interface JobCommands {
    * charged（#1126）：webhook 事件带回的金额与币种，用法与口径同
    * confirmJobPayment——付款记录还没有 intent 时，Job 在 pendingPayment、
    * 金额等于付款记录的 price + fee、币种是 nzd 才补写 intent 并推进，
-   * 任一不符只记一行 payment-fallback-mismatch（只写 jobId）、不推进。
+   * 任一不符只记一行 payment-fallback-mismatch（写 jobId、intentId、callback）、不推进。
    * 没有传 intent 时不用。webhook 调用时 reason 传 undefined（事件的
    * 失败原因不入库，原因码留给调度重放写）。
    */
@@ -521,8 +521,9 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
    * 一种情况，金额不符时不能只凭 metadata.jobId 就确认收款。
    *
    * 返回核对通过的付款记录（就是传入的那条）；返回 undefined 表示已记
-   * 过一行日志，调用方直接返回、什么都不动。兜底不符的那行只写
-   * jobId：不写 intent id、金额、币种和事件体（事件体是不可信输入）。
+   * 过一行日志，调用方直接返回、什么都不动。兜底不符的那行写 jobId、
+   * intentId 与 callback（运营凭此判断是否要退款），不写金额、币种和
+   * 事件体其余部分（事件体是不可信输入）。
    */
   async function paymentIntentMatches(
     jobId: string,
@@ -554,7 +555,14 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       charged?.amount !== payment.price + payment.fee ||
       charged?.currency !== "nzd"
     ) {
-      opsAlert("payment-fallback-mismatch", { jobId });
+      // 带上 intentId 与 callback（#1340 验收）：succeeded 表示钱已扣，
+      // 运营要凭这两项找到那笔 PaymentIntent 人工退款；failed 不用退。
+      // 两者都来自验过签的事件，不写金额、币种和事件体其余部分。
+      opsAlert("payment-fallback-mismatch", {
+        jobId,
+        intentId: paymentIntentId,
+        callback,
+      });
       return undefined;
     }
     try {

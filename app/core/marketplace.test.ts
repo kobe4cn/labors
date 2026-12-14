@@ -11625,7 +11625,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
 
       // 付款记录没有 intent（setJobPaymentIntent 还没写）、也没带金额
       // 币种：进不了兜底关联（#1126），发 payment-fallback-mismatch——
-      // 整行只有 jobId，不写 intent id。同样不推进。
+      // 整行写 jobId、intentId 与 callback（运营凭此判断是否退款）。同样不推进。
       const noIntent = await repo.saveJobAwaitingPayment(
         awaitingPaymentJob("r2"),
         { price: 10_000, fee: 500 },
@@ -11639,10 +11639,10 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
         "pendingPayment",
       );
       expect(error.mock.calls[2]).toEqual([
-        `[ops-alert] payment-fallback-mismatch jobId=${noIntent.id}`,
+        `[ops-alert] payment-fallback-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=succeeded`,
       ]);
       expect(error.mock.calls[3]).toEqual([
-        `[ops-alert] payment-fallback-mismatch jobId=${noIntent.id}`,
+        `[ops-alert] payment-fallback-mismatch jobId=${noIntent.id} intentId=pi_859_any callback=failed`,
       ]);
       // 记录上仍然没有 intent：不符时不补写
       expect((await repo.getJobPayment(noIntent.id))?.paymentIntentId).toBeUndefined();
@@ -11769,7 +11769,7 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
       { label: "Job 已是 open", jobStatus: "open", charged: { amount: 10_500, currency: "nzd" } },
       { label: "Job 已是 paymentFailed（留给 #1126 拆 2/2）", jobStatus: "paymentFailed", charged: { amount: 10_500, currency: "nzd" } },
     ])(
-      "$label：confirm / fail 都不推进、各发一行 payment-fallback-mismatch（整行只有 jobId），不补写 intent，账本、通知不变",
+      "$label：confirm / fail 都不推进、各发一行 payment-fallback-mismatch（jobId、intentId、callback），不补写 intent，账本、通知不变",
       async ({ jobStatus, charged }) => {
         const { marketplace, repo, notifier } = await setup();
         const jobId = await jobWithoutIntent(repo);
@@ -11789,10 +11789,15 @@ describe("confirm / fail 核对 paymentIntentId，乱序时 paymentFailed 转回
           expect((await marketplace.getJob(jobId))?.status).toBe(jobStatus);
           await marketplace.failJobPayment(jobId, "pi_1126", undefined, charged);
           expect((await marketplace.getJob(jobId))?.status).toBe(jobStatus);
-          // 整行精确相等：只有 jobId，不写 intent id、金额、币种
+          // 整行精确相等：jobId、intentId 与 callback（succeeded 表示钱已扣、
+          // 运营要退款；failed 不用），不写金额、币种
           expect(error.mock.calls).toEqual([
-            [`[ops-alert] payment-fallback-mismatch jobId=${jobId}`],
-            [`[ops-alert] payment-fallback-mismatch jobId=${jobId}`],
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1126 callback=succeeded`,
+            ],
+            [
+              `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=pi_1126 callback=failed`,
+            ],
           ]);
         } finally {
           error.mockRestore();
