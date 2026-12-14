@@ -472,7 +472,7 @@ describePg("迁移", () => {
     await truncateAll(pool);
   });
 
-  // gateway_refund_shortfalls 的表结构（#1036，迁移 0057 由 drizzle-kit 按
+  // gateway_refund_shortfalls 的表结构（#1036，迁移 0058 由 drizzle-kit 按
   // schema 生成）：这里锁住落到库里的约束——主键是指向 ledger_entries 的
   // 外键、金额列是 bigint 且 NOT NULL；重复写靠主键 + ON CONFLICT DO
   // NOTHING 幂等并保留第一次。契约用例只能从端口看出「不报错、不重复」，
