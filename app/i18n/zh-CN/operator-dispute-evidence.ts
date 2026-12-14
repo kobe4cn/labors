@@ -1,0 +1,31 @@
+// 简体中文字典，运营后台 Dispute 证据页的键（operator.disputeEvidence.*），
+// 与 en/operator-dispute-evidence.ts 的键集合一致（Record<keyof typeof
+// enOperatorDisputeEvidence, string> 强制齐全）。术语按译名约定：Dispute、
+// Variation 保留英文；「打回 / 返工」同 requester.jobDetail.reject.* 的
+// 译名（#1115）；「完工凭证」同 worker.assignment.evidence.*（说明文字
+// 叫「完工说明」）。Assignment 状态名复用 common.status.*。
+import enOperatorDisputeEvidence from "../en/operator-dispute-evidence";
+
+const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
+  "operator.disputeEvidence.metaTitle": "Dispute 证据 · Labors",
+  "operator.disputeEvidence.title": "Dispute 证据",
+  "operator.disputeEvidence.description":
+    "这单工单裁决所需的只读历史：完工证据、打回、Variation、Dispute 说明与聊天。",
+  "operator.disputeEvidence.backToList": "返回 Dispute 列表",
+  "operator.disputeEvidence.section.evidence": "完工证据",
+  "operator.disputeEvidence.section.rework": "打回",
+  "operator.disputeEvidence.section.variations": "Variation",
+  "operator.disputeEvidence.section.dispute": "Dispute 说明",
+  "operator.disputeEvidence.section.chat": "聊天记录",
+  "operator.disputeEvidence.empty.evidence": "还没有提交完工证据。",
+  "operator.disputeEvidence.empty.rework": "这单没有被打回过。",
+  "operator.disputeEvidence.empty.variations": "这单没有提出过 Variation。",
+  "operator.disputeEvidence.empty.dispute": "还没有 Dispute 记录或说明。",
+  "operator.disputeEvidence.empty.chat": "这单还没有聊天消息。",
+  "operator.disputeEvidence.rework.evidencePhotos": "打回时的完工照片",
+  "operator.disputeEvidence.variationStatus.pending": "待批准",
+  "operator.disputeEvidence.variationStatus.approved": "已批准",
+  "operator.disputeEvidence.variationStatus.rejected": "已拒绝",
+};
+
+export default zhCN;

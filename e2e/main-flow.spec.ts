@@ -4208,6 +4208,81 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
   });
 
+  // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
+  // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
+  // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
+  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。operator-2
+  // 复用上面 Category 用例的登录会话。
+  test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、三个空态（#1211）", async () => {
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${disputeAssignmentId}`);
+
+    await expect(
+      page.getByRole("heading", { level: 1, name: "E2E dispute job" }),
+    ).toBeVisible();
+
+    // 完工证据：说明原文 + 恰好 2 张照片；照片按 alt（= 区块标题）定位。
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Completion evidence" }),
+    ).toBeVisible();
+    await expect(page.getByText("All done, photos attached.")).toBeVisible();
+    await expect(
+      page.getByRole("img", { name: "Completion evidence" }),
+    ).toHaveCount(2);
+
+    // 两次打回：理由各一次；打回照片共 2 张；旧完工照片快照共 4 张
+    //（每条打回 2 张，#321）。
+    const rejections = page.getByText(
+      "Part of the job is not finished as described, please redo it.",
+    );
+    await expect(rejections).toHaveCount(2);
+    await expect(page.getByRole("img", { name: "Rework", exact: true })).toHaveCount(2);
+    await expect(
+      page.getByRole("img", {
+        name: "Completion photos at the time of this rejection",
+      }),
+    ).toHaveCount(4);
+
+    // 有数据的三个区块不显示空态；没有数据的三个显示空态。
+    await expect(
+      page.getByText("No completion evidence submitted yet."),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("This assignment has never been sent back."),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("No variations on this assignment."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No dispute record or statement yet."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No messages in this assignment."),
+    ).toBeVisible();
+
+    // zh-CN：区块标题与空态变中文，Dispute / Variation 保留英文；
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(page, "zh-CN", `/operator/disputes/${disputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { level: 2, name: "完工证据" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "打回", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Variation" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Dispute 说明" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "聊天记录" }),
+    ).toBeVisible();
+    await expect(page.getByText("还没有 Dispute 记录或说明。")).toBeVisible();
+
+    await switchLang(page, "en", `/operator/disputes/${disputeAssignmentId}`);
+  });
+
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
   // 记录，Requester 详情页显示「等待 Operator 裁决」；等待裁决期间页面
   // 上没有「确认」也没有「交 Operator 终裁」（h2 的 accessible 名用

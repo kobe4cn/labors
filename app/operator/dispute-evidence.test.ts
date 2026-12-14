@@ -1,0 +1,324 @@
+// app/operator/dispute-evidence.ts 的拼装规则（#1211，Dispute 7b/10）：
+// Assignment 不存在时返回 undefined 且不查 Dispute 与聊天（%00 一类的
+// id 不能进 chat store）；返工重交后旧完工照片在打回的 evidencePhotoRefs
+// 里；Variation 全部列出（金额与状态）；聊天按存储顺序（即时间顺序）
+// 返回；没有 Dispute 记录、或记录还没有说明，dispute 都是 undefined。
+// 路由接线与权限门禁在 app/routes/operator.disputes.$assignmentId.test.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { createChat, InMemoryChatStore } from "../core/chat";
+import { createDisputes, InMemoryDisputeStore } from "../core/dispute";
+import { FakeClock, FakeNotifier, InMemoryPhotoStore } from "../core/fakes";
+import { InMemoryRepository } from "../core/fakes/repository/in-memory-repository";
+import type { Assignment, LocalizedText } from "../core/ports";
+import { loadDisputeEvidence } from "./dispute-evidence";
+
+const NOW = new Date("2026-12-14T03:00:00Z");
+
+/** 原文即英文的最简 LocalizedText。 */
+function en(text: string): LocalizedText {
+  return { text, lang: "en" };
+}
+
+let repo: InMemoryRepository;
+/** 同一测试里造多条 Assignment 时手机号不能撞（createUser 唯一约束）。 */
+let seedSeq = 0;
+
+beforeEach(() => {
+  repo = new InMemoryRepository();
+  seedSeq = 0;
+});
+
+/** 造 requester-1 / worker-1 / Job，Grab 出一条 Assignment 再按 overrides 改写。 */
+async function seedAssignment(
+  overrides: Partial<Assignment> = {},
+): Promise<Assignment> {
+  seedSeq += 1;
+  const requester = seedSeq === 1 ? "requester-1" : `requester-dup-${seedSeq}`;
+  const worker = seedSeq === 1 ? "worker-1" : `worker-dup-${seedSeq}`;
+  await repo.createUser({ id: requester, phone: `+6421${String(seedSeq).padStart(8, "0")}`, role: "requester" });
+  await repo.createUser({ id: worker, phone: `+6422${String(seedSeq).padStart(8, "0")}`, role: "worker" });
+  const job = await repo.saveJob({
+    requesterId: "requester-1",
+    title: "Steam-clean lounge carpet",
+    description: en("Lounge carpet about 25 m²."),
+    price: 22000,
+    timeWindow: {
+      start: new Date("2026-12-13T20:00:00Z"),
+      end: new Date("2026-12-13T22:00:00Z"),
+    },
+    status: "open",
+    publishedAt: new Date("2026-12-06T00:00:00Z"),
+  });
+  const grabbed = await repo.claimJob(job.id, worker, new Date("2026-12-13T19:00:00Z"));
+  const assignment = await repo.transitionAssignment(
+    {
+      ...grabbed!,
+      ...overrides,
+    },
+    // 前置条件照 app/routes/operator.disputes.test.ts 的形状。
+    {
+      status: "grabbed",
+      rejections: 0,
+      variations: 0,
+      variationPending: false,
+      disputed: false,
+    },
+  );
+  return assignment!;
+}
+
+/** 组装与生产同构的三个依赖（内存替身），返回它们与 viewer。 */
+async function depsFor() {
+  await repo.createUser({ id: "operator-2", phone: "+64210000005", role: "operator" });
+  const viewer = (await repo.getUser("operator-2"))!;
+  const clock = new FakeClock(NOW);
+  const chat = createChat({
+    clock,
+    repo,
+    store: new InMemoryChatStore(),
+    notifier: new FakeNotifier(),
+  });
+  const disputes = createDisputes({
+    clock,
+    repo,
+    store: new InMemoryDisputeStore(repo),
+    photos: new InMemoryPhotoStore(),
+  });
+  return { viewer, chat, disputes };
+}
+
+describe("loadDisputeEvidence", () => {
+  it("Assignment 不存在：返回 undefined，且不调用 chat.list 与 disputes.get", async () => {
+    const { viewer, chat, disputes } = await depsFor();
+    const chatSpy = vi.spyOn(chat, "list");
+    const disputesSpy = vi.spyOn(disputes, "get");
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      "no-such-assignment",
+    );
+
+    expect(result).toBeUndefined();
+    expect(chatSpy).not.toHaveBeenCalled();
+    expect(disputesSpy).not.toHaveBeenCalled();
+  });
+
+  it("完工证据与两次打回：当前证据是重交后的，旧照片在打回的 evidencePhotoRefs 里", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      disputedAt: new Date("2026-12-13T23:00:00Z"),
+      evidence: {
+        photoRefs: ["redone-1", "redone-2"],
+        note: en("Redone as requested."),
+        submittedAt: new Date("2026-12-13T22:45:00Z"),
+      },
+      rejections: [
+        {
+          reason: en("Part of the job is not finished as described, please redo it."),
+          photoRefs: ["reject-1"],
+          // 打回时的第一版完工照片快照（#321）。
+          evidencePhotoRefs: ["first-1", "first-2"],
+          rejectedAt: new Date("2026-12-13T21:30:00Z"),
+        },
+        {
+          reason: en("Still not right after the redo."),
+          photoRefs: ["reject-2"],
+          rejectedAt: new Date("2026-12-13T22:55:00Z"),
+        },
+      ],
+    });
+    const { viewer, chat, disputes } = await depsFor();
+    const titlesSpy = vi.spyOn(repo, "getJobTitles");
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result).toBeDefined();
+    expect(result!.title).toBe("Steam-clean lounge carpet");
+    expect(result!.status).toBe("disputed");
+    // 当前完工证据是重交后的那一版（旧照片不在这里）。
+    expect(result!.evidence).toEqual({
+      photos: ["redone-1", "redone-2"],
+      note: "Redone as requested.",
+      submittedAt: new Date("2026-12-13T22:45:00Z"),
+    });
+    // 两次打回按存储顺序；旧照片快照原样带出，没有快照的打回是空数组。
+    expect(result!.rejections).toHaveLength(2);
+    expect(result!.rejections[0]).toEqual({
+      reason: "Part of the job is not finished as described, please redo it.",
+      photos: ["reject-1"],
+      evidencePhotos: ["first-1", "first-2"],
+      rejectedAt: new Date("2026-12-13T21:30:00Z"),
+    });
+    expect(result!.rejections[1]).toEqual({
+      reason: "Still not right after the redo.",
+      photos: ["reject-2"],
+      evidencePhotos: [],
+      rejectedAt: new Date("2026-12-13T22:55:00Z"),
+    });
+    // 标题一次查全（查库次数不随数据量增长，#1101）。
+    expect(titlesSpy).toHaveBeenCalledTimes(1);
+    expect(titlesSpy).toHaveBeenCalledWith([assignment.jobId]);
+  });
+
+  it("Variation 全部列出：金额、状态、说明与提出时刻都带出", async () => {
+    const assignment = await seedAssignment({
+      status: "checkedIn",
+      variations: [
+        {
+          amount: 5000,
+          status: "approved",
+          note: en("Extra dehumidifier needed."),
+          proposedAt: new Date("2026-12-13T20:10:00Z"),
+          respondedAt: new Date("2026-12-13T20:40:00Z"),
+        },
+        {
+          amount: 3000,
+          status: "pending",
+          note: en("One more room than described."),
+          proposedAt: new Date("2026-12-13T21:00:00Z"),
+        },
+      ],
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.variations).toEqual([
+      {
+        amount: 5000,
+        status: "approved",
+        note: "Extra dehumidifier needed.",
+        proposedAt: new Date("2026-12-13T20:10:00Z"),
+      },
+      {
+        amount: 3000,
+        status: "pending",
+        note: "One more room than described.",
+        proposedAt: new Date("2026-12-13T21:00:00Z"),
+      },
+    ]);
+  });
+
+  it("聊天按存储顺序（时间顺序）返回，正文是原文", async () => {
+    const assignment = await seedAssignment();
+    const { viewer, disputes } = await depsFor();
+    const store = new InMemoryChatStore();
+    const chat = createChat({
+      clock: new FakeClock(NOW),
+      repo,
+      store,
+      notifier: new FakeNotifier(),
+    });
+    await store.append({
+      assignmentId: assignment.id,
+      senderId: "worker-1",
+      body: en("On my way."),
+      sentAt: new Date("2026-12-13T19:05:00Z"),
+    });
+    await store.append({
+      assignmentId: assignment.id,
+      senderId: "requester-1",
+      body: en("Gate code is 1234."),
+      sentAt: new Date("2026-12-13T19:06:00Z"),
+    });
+    // 直接往同一个 store 追加：视作更晚的一条。
+    await store.append({
+      assignmentId: assignment.id,
+      senderId: "worker-1",
+      body: en("Done, photos attached."),
+      sentAt: new Date("2026-12-13T22:40:00Z"),
+    });
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.chat.map((m) => [m.senderId, m.body])).toEqual([
+      ["worker-1", "On my way."],
+      ["requester-1", "Gate code is 1234."],
+      ["worker-1", "Done, photos attached."],
+    ]);
+    expect(result!.chat[0].sentAt).toEqual(new Date("2026-12-13T19:05:00Z"));
+  });
+
+  it("没有消息的 Assignment：chat 是空数组", async () => {
+    const assignment = await seedAssignment();
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.chat).toEqual([]);
+  });
+
+  it("没有 Dispute 记录、或记录还没有说明：dispute 都是 undefined", async () => {
+    const withoutRecord = await seedAssignment({ status: "disputed" });
+    const withEmptyRecord = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const noRecord = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      withoutRecord.id,
+    );
+    expect(noRecord!.dispute).toBeUndefined();
+
+    // ensure 惰性建出的空记录：没有发起人、没有说明、没有照片。
+    await disputes.ensure(withEmptyRecord.id);
+    const emptyRecord = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      withEmptyRecord.id,
+    );
+    expect(emptyRecord!.dispute).toBeUndefined();
+  });
+
+  it("Dispute 记录有说明：下发说明原文与照片 refs", async () => {
+    const assignment = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes } = await depsFor();
+    await disputes.recordRaise("worker-1", assignment.id, {
+      statement: en("Carpet was wet before I arrived, see photos."),
+      photos: [],
+    });
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.dispute).toEqual({
+      statement: "Carpet was wet before I arrived, see photos.",
+      photos: [],
+    });
+  });
+
+  it("Job 标题查不到（脏数据）：回落 jobId，不抛错", async () => {
+    // jobId 指向不存在的 Job：getJobTitles 的 Map 里没有它。
+    const assignment = await seedAssignment({ jobId: "job-gone" });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.title).toBe(assignment.jobId);
+  });
+});
