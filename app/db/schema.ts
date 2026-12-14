@@ -481,7 +481,7 @@ export const disputeLossEvents = pgTable(
 
 /**
  * Bad-faith Flag 事件（#438 拆 1/3，GLOSSARY「Bad-faith Flag」）：Operator
- * 打标记、撤销各一条的审计记录，只插入不回改（只插入触发器在迁移 0056
+ * 打标记、撤销各一条的审计记录，只插入不回改（只插入触发器在迁移 0057
  * 里手写，写法同 recovery_actions 的 0047）。Requester 当前是否被标记看
  * 他最后一条事件，不另存状态列。requester_id / operator_id /
  * assignment_id 都不设外键：Organization 名下的单 requester_id 是 orgId、

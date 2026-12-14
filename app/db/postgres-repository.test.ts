@@ -163,6 +163,7 @@ describePg("迁移", () => {
         "requester_worker_marks",
         "additional_bonuses",
         "recovery_actions",
+        "bad_faith_flag_events",
       ]),
     );
   });
@@ -417,6 +418,54 @@ describePg("迁移", () => {
     expect(
       (await pool.query("SELECT id, outcome FROM payout_line_results")).rows,
     ).toEqual([{ id: "plr-paid", outcome: "paid" }]);
+    await truncateAll(pool);
+  });
+
+  // bad_faith_flag_events 的只追加触发器与 action CHECK（#1322，触发器在
+  // 迁移 0057 里手写，不进 snapshot，只能靠用例锁住）。不设外键：
+  // requester_id 可能是 orgId（ADR 0007），operator_id / assignment_id 同理。
+  it("bad_faith_flag_events 只允许插入：改写与移除都被拒绝；action 与 NOT NULL 由 CHECK 兜底", async () => {
+    const insert = (sql: string) =>
+      pool.query(
+        `INSERT INTO bad_faith_flag_events
+           (requester_id, action, assignment_id, operator_id, reason, at)
+         VALUES ${sql}`,
+      );
+    // 合法组合：打标记（带来源 Assignment）与撤销（不针对某一单）
+    await insert("('org-1', 'flag', 'assignment-1', 'operator-1', 'Dodges payment', now())");
+    await insert("('org-1', 'revoke', NULL, 'operator-2', 'Dispute was legitimate', now())");
+    await expect(
+      pool.query(
+        "UPDATE bad_faith_flag_events SET reason = 'rewritten' WHERE action = 'flag'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query("DELETE FROM bad_faith_flag_events WHERE action = 'revoke'"),
+    ).rejects.toThrow(/append-only/);
+    // 触发器拒的是整条语句，两行原样保留
+    const after = await pool.query(
+      "SELECT seq, requester_id, action, assignment_id, operator_id, reason FROM bad_faith_flag_events ORDER BY seq",
+    );
+    expect(after.rows).toEqual([
+      { seq: "1", requester_id: "org-1", action: "flag", assignment_id: "assignment-1", operator_id: "operator-1", reason: "Dodges payment" },
+      { seq: "2", requester_id: "org-1", action: "revoke", assignment_id: null, operator_id: "operator-2", reason: "Dispute was legitimate" },
+    ]);
+    // action 只认 flag / revoke
+    await expect(
+      insert("('org-1', 'ban', NULL, 'operator-1', 'x', now())"),
+    ).rejects.toThrow(/bad_faith_flag_events_action_check/);
+    // 对象、操作人、理由、时刻都不能为空（23502）
+    for (const badRow of [
+      "(NULL, 'flag', NULL, 'operator-1', 'x', now())",
+      "('org-1', 'flag', NULL, NULL, 'x', now())",
+      "('org-1', 'flag', NULL, 'operator-1', NULL, now())",
+      "('org-1', 'flag', NULL, 'operator-1', 'x', NULL)",
+    ]) {
+      await expect(insert(badRow)).rejects.toMatchObject({ code: "23502" });
+    }
+    expect(
+      (await pool.query("SELECT count(*)::int AS n FROM bad_faith_flag_events")).rows[0].n,
+    ).toBe(2);
     await truncateAll(pool);
   });
 
@@ -6012,6 +6061,72 @@ describePg("PostgresDisputeStore（#423）", () => {
     } finally {
       await poolB.end();
     }
+  });
+
+  // ---- Bad-faith Flag（#1322，#438 拆 1/3）：PG 专属 ----
+  const FLAG_REASON = "Raised the dispute only to dodge payment";
+  const REVOKE_REASON = "Evidence shows the dispute was legitimate";
+  const REVOKED_AT = new Date("2026-12-11T10:00:00.000Z");
+
+  /** 备一行 Assignment、建 Dispute 记录并带标记提交裁决：requesterId 之后处于标记状态。 */
+  async function flagOf(suffix: string, requesterId: string): Promise<void> {
+    const assignmentId = `assignment-${suffix}`;
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       VALUES ($1, $2, 'worker-1', $3, 'disputed', $4)`,
+      [assignmentId, `job-${suffix}`, requesterId, DISPUTE_NOW],
+    );
+    await store.create({ assignmentId, jobId: `job-${suffix}`, photoRefs: [] });
+    const submitted = await store.submitVerdict(
+      assignmentId,
+      { verdictKind: "payWorker", submittedBy: "operator-1", submittedAt: DISPUTE_NOW },
+      { requesterId, reason: FLAG_REASON },
+    );
+    expect(submitted?.verdictKind).toBe("payWorker");
+  }
+
+  it("并发两次 revokeBadFaithFlag（两个连接、多轮）：每轮恰好一次成功，事件都是 [flag, revoke]（#1322 验收标准 3）", async () => {
+    const poolB = new Pool({ connectionString: pgTestUrl() });
+    try {
+      const storeB = new PostgresDisputeStore(poolB);
+      // 每轮换一个 Requester 才能反复打标记；多跑几轮，两个连接读到同一
+      // 个「最后一条是 flag」的窗口每轮都要被 advisory lock 挡住
+      for (let round = 1; round <= 8; round++) {
+        const requesterId = `requester-concurrent-${round}`;
+        await flagOf(`concurrent-${round}`, requesterId);
+        const results = await Promise.allSettled([
+          store.revokeBadFaithFlag({ requesterId, operatorId: "operator-2", reason: REVOKE_REASON, at: REVOKED_AT }),
+          storeB.revokeBadFaithFlag({ requesterId, operatorId: "operator-3", reason: REVOKE_REASON, at: REVOKED_AT }),
+        ]);
+        // 输的那一次不抛错：拿到锁后读到「最后一条已是 revoke」，返回 false
+        const outcomes = results.map((r) => (r.status === "fulfilled" ? r.value : r.reason));
+        expect([...outcomes].sort(), `第 ${round} 轮`).toEqual([false, true]);
+        const events = await store.badFaithFlagEventsFor(requesterId);
+        expect(events.map((event) => event.action), `第 ${round} 轮`).toEqual(["flag", "revoke"]);
+      }
+      // 表里只有这 8 个 Requester 的 16 条事件
+      expect((await pool.query("SELECT count(*)::int AS n FROM bad_faith_flag_events")).rows[0].n).toBe(16);
+    } finally {
+      await poolB.end();
+    }
+  });
+
+  it("revokeBadFaithFlag：requesterId 含 NUL 返回 false、不发 SQL、表里没有行（不冒成 PG 原始错误）", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(
+        await store.revokeBadFaithFlag({
+          requesterId: "bad\u0000id",
+          operatorId: "operator-2",
+          reason: REVOKE_REASON,
+          at: REVOKED_AT,
+        }),
+      ).toBe(false);
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+    expect((await pool.query("SELECT count(*)::int AS n FROM bad_faith_flag_events")).rows[0].n).toBe(0);
   });
 });
 
