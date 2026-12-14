@@ -17,16 +17,21 @@ export interface ResolvedAddressFields {
   addressPostcode: string;
 }
 
+/** 补全提示的 i18n 键（#1156）：unmatched 与 ok 缺字段各有各的文案。 */
+export type AddressHintKey =
+  | "requester.postJob.address.unmatched"
+  | "requester.postJob.address.incomplete";
+
 /**
  * applyResolvedAddress 的返回：带 fields 时逐字段写进地址框（ok 且结构
  * 合法时是全部四个；unmatched 只带街道 / 邮编，见下）；带 hintKey 时街道
- * 框下显示「没能自动识别」（unmatched，以及 ok 但字段空 / 缺——#1071
- * 部分 2 起，填不进去至少不再静默）；其余（unavailable、invalid、非对象）
- * 两者都没有——不改字段也不提示。
+ * 框下按键显示提示（unmatched→「没能自动识别」，ok 但字段空 / 缺→
+ * 「没能自动补全」，#1071 部分 2 起不再静默）；其余（unavailable、
+ * invalid、非对象）两者都没有——不改字段也不提示。
  */
 export interface ResolvedAddressResult {
   fields?: Partial<ResolvedAddressFields>;
-  hintKey?: "requester.postJob.address.unmatched";
+  hintKey?: AddressHintKey;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -58,7 +63,8 @@ function isAddressDetails(value: unknown): value is AddressDetails {
  *   hintKey——页面显示「没能自动识别 suburb，请手动填写」（#969 部分
  *   2，原 #955：unmatched 完全不回填的收窄取消了）；
  * - ok 但 address 的字段空串 / 全空白 / 非字符串（如上游 postcode 为空）：
- *   整组拒收（不清用户已填的值）但带 hintKey（#1071 部分 2，原 #1072）；
+ *   整组拒收（不清用户已填的值）但带 incomplete 的 hintKey（#1156，原
+ *   #1072：与 unmatched 共用一条「没能识别」文案，用户不知道字段没补全）；
  * - 其余（unavailable、invalid、address 不是对象）：不改字段也不提示，
  *   页面退回手动输入。
  */
@@ -82,9 +88,9 @@ export function applyResolvedAddress(result: unknown): ResolvedAddressResult {
   if (!isRecord(address)) return {};
   if (!isAddressDetails(address)) {
     // ok 但任一字段空串 / 全空白 / 非字符串（如上游 postcode 为空）：整组
-    // 拒收——填空值进表单会清掉用户已输入的内容；但不再静默不回填，至少
-    // 挂 unmatched 提示让用户手动补（#1071 部分 2，原 #1072）。
-    return { hintKey: "requester.postJob.address.unmatched" };
+    // 拒收——填空值进表单会清掉用户已输入的内容；但不再静默不回填，挂
+    // incomplete 提示让用户手动补缺的字段（#1156，原 #1072）。
+    return { hintKey: "requester.postJob.address.incomplete" };
   }
   return {
     fields: {
@@ -97,25 +103,25 @@ export function applyResolvedAddress(result: unknown): ResolvedAddressResult {
 }
 
 /**
- * resolve 返回时决定回填哪些字段、要不要挂提示（#1071 部分 2，原 #1072）：
+ * resolve 返回时决定回填哪些字段、挂哪条提示（#1071 部分 2，原 #1072）：
  * 点击候选时页面把四个地址字段存成快照，返回时与当前值比对——任一字段
- * 被用户改过就整组放弃回填（fields 为空）且不显示提示（不覆盖手改字段、
- * 也不对着已被改走的表单挂 unmatched）；全部未改时原样采用 applied 的
- * 字段和提示。比对用全等：受控 input 的每次击键都换出新字符串，空格
+ * 被用户改过就整组放弃回填（fields 为空）且不带提示键（不覆盖手改字段、
+ * 也不对着已被改走的表单挂提示）；全部未改时原样采用 applied 的字段和
+ * 提示键。比对用全等：受控 input 的每次击键都换出新字符串，空格
  * 一致但内容不同的值不该被当成「没改过」。
  */
 export function mergeResolved(
   snapshot: ResolvedAddressFields,
   current: ResolvedAddressFields,
   applied: ResolvedAddressResult,
-): { fields: Partial<ResolvedAddressFields>; showHint: boolean } {
+): { fields: Partial<ResolvedAddressFields>; hintKey?: AddressHintKey } {
   const unchanged = (
     Object.keys(snapshot) as (keyof ResolvedAddressFields)[]
   ).every((field) => snapshot[field] === current[field]);
-  if (!unchanged) return { fields: {}, showHint: false };
+  if (!unchanged) return { fields: {} };
   return {
     fields: applied.fields ?? {},
-    showHint: applied.hintKey !== undefined,
+    hintKey: applied.hintKey,
   };
 }
 

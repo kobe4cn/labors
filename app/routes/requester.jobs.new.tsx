@@ -69,6 +69,7 @@ import {
   parseSuggestions,
   shouldShowSuggestions,
   shouldSkipNextSuggest,
+  type AddressHintKey,
   type ResolvedAddressFields,
 } from "../requester/address-autofill";
 import { AddressSuggestionList } from "../requester/address-suggestion-list";
@@ -499,7 +500,11 @@ export default function RequesterNewJobPage() {
   const suggestFetcher = useFetcher<typeof lookupAction>();
   const resolveFetcher = useFetcher<typeof lookupAction>();
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
-  const [unmatchedHint, setUnmatchedHint] = useState(false);
+  // 地址补全提示键（#1156）：unmatched 与 ok 缺字段各有文案，undefined 是
+  // 不提示。存键而不是布尔——渲染时按键取 t()。
+  const [addressHintKey, setAddressHintKey] = useState<
+    AddressHintKey | undefined
+  >(undefined);
   // combobox 高亮项（#1071 部分 3）：-1 表示无高亮；候选刷新、重新输入、
   // 选中、Esc、失焦时重置。
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -556,7 +561,8 @@ export default function RequesterNewJobPage() {
   // resolve 返回：ok 时把四个字段写进 state（suburb / 城市已是 LINZ 中心点
   // 表的规范名）；unmatched（#969 部分 2，原 #955）时只写上游给的街道和
   // 邮编，suburb / 城市保持用户已填的值、留给手动填，并挂「没能自动识别」
-  // 提示；unavailable / 结构不对时不动字段也不提示（applyResolvedAddress
+  // 提示；ok 但缺字段（#1156）整组拒收、挂「没能自动补全」提示；
+  // unavailable / 结构不对时不动字段也不提示（applyResolvedAddress
   // 的防御见该模块注释）。回填前先与点击时的快照比对（#1071 部分 2，
   // 原 #1072）：返回前用户手改过任一地址框就整组放弃、也不提示，不覆盖
   // 手改的字段。
@@ -566,7 +572,7 @@ export default function RequesterNewJobPage() {
     const snapshot = resolveSnapshotRef.current;
     if (snapshot === undefined) return;
     const applied = applyResolvedAddress(resolveData);
-    const { fields, showHint } = mergeResolved(
+    const { fields, hintKey } = mergeResolved(
       snapshot,
       {
         addressStreet,
@@ -598,7 +604,8 @@ export default function RequesterNewJobPage() {
     }
     setSuggestions([]);
     setActiveIndex(-1);
-    setUnmatchedHint(showHint);
+    // hintKey 为 undefined（unavailable / 整组放弃）就是清掉提示。
+    setAddressHintKey(hintKey);
   }, [resolveData]);
   // 下拉显隐（#1071 部分 1）：不能只看有没有候选——晚到的 suggest 响应
   // 回来时街道可能已删短（<3）或已选中候选，用 shouldShowSuggestions
@@ -883,9 +890,10 @@ export default function RequesterNewJobPage() {
                     value={addressStreet}
                     onChange={(event) => {
                       setAddressStreet(event.target.value);
-                      // 用户重新输入后旧的「没能自动识别」提示不再挂着，
-                      // 高亮也作废（候选列表马上会被新的查询替换）。
-                      setUnmatchedHint(false);
+                      // 用户重新输入后旧的补全提示（unmatched / 缺字段）
+                      // 不再挂着，高亮也作废（候选列表马上会被新的查询
+                      // 替换）。
+                      setAddressHintKey(undefined);
                       setActiveIndex(-1);
                     }}
                     {...(addressAutocomplete
@@ -926,15 +934,14 @@ export default function RequesterNewJobPage() {
                   label={t(lang, "requester.postJob.address.suggestionsLabel")}
                 />
               )}
-              {/* resolve 映射不到 LINZ 规范名时只提示、不拦发布（#969 部分
-                  2，原 #955：unmatched 回填上游给的街道和邮编，suburb /
-                  city 留给手动填）。#1071 部分 3：role=status 容器常驻、
-                  只切换文字——条件挂载的 live region 读屏常常不播报。 */}
+              {/* resolve 映射不到 LINZ 规范名或补全缺字段时只提示、不拦发布
+                  （#969 部分 2，原 #955：unmatched 回填上游给的街道和邮编，
+                  suburb / city 留给手动填；#1156：缺字段挂 incomplete 的
+                  文案）。#1071 部分 3：role=status 容器常驻、只切换文字
+                  ——条件挂载的 live region 读屏常常不播报。 */}
               {addressAutocomplete && (
                 <p role="status" className="text-[13px] text-muted-foreground">
-                  {unmatchedHint
-                    ? t(lang, "requester.postJob.address.unmatched")
-                    : ""}
+                  {addressHintKey ? t(lang, addressHintKey) : ""}
                 </p>
               )}
               <div className="grid gap-4 sm:grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))]">

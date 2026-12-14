@@ -25,8 +25,6 @@ import { StatusBadge, type BadgeStatus } from "../ui/status-badge";
 import { ClipboardList } from "../ui/icons";
 import { requesterJobRows } from "../requester/job-rows";
 import { requesterStatusKey } from "../requester/status-label";
-import { isValidOrgId } from "../core/ids";
-import type { Organization } from "../core/ports";
 
 /** loader 下发给组件的行（timeWindow 已在服务端格式化成展示串）。 */
 type JobRow = {
@@ -53,28 +51,11 @@ export async function loader({ request }: Route.LoaderArgs) {
   ]);
   // Organization 名下的 Job（#985，ADR 0007）：requesterId 是 orgId 的单，
   // 用户是其 Member 时也列进来。成员关系每次请求实时查库，不缓存（多实例
-  // 部署，Web 进程不保存跨请求状态）；不是成员的 Organization 静默不显示
-  //（不走 commands.listOrganizationJobs，它对非成员抛 403）。仍然内存过滤、
-  // 不加 SQL 查询（#48 的决定评论）。
-  const orgIds = [
-    ...new Set(
-      jobs
-        .map((job) => job.requesterId)
-        .filter(
-          (requesterId) => requesterId !== user.id && isValidOrgId(requesterId),
-        ),
-    ),
-  ];
-  const memberOrganizations = (
-    await Promise.all(
-      orgIds.map(async (orgId) => {
-        const member = await repo.getOrganizationMember(orgId, user.id);
-        return member === undefined
-          ? undefined
-          : await repo.getOrganization(orgId);
-      }),
-    )
-  ).filter((org): org is Organization => org !== undefined);
+  // 部署，Web 进程不保存跨请求状态），且一次 listOrganizationsForUser 查出
+  // 全部所属 Organization，查库次数不随 Job / Requester 的数量增长（#1164）；
+  // 不是成员的 Organization 静默不显示（不走 commands.listOrganizationJobs，
+  // 它对非成员抛 403）。仍然内存过滤、不加 SQL 查询（#48 的决定评论）。
+  const memberOrganizations = await repo.listOrganizationsForUser(user.id);
   // 个人行与各 Organization 的行合并后按 publishedAt 倒序（比较写法同
   // app/requester/job-rows.ts：同秒按 id 稳定排序）。合并前从 jobs 取出
   // publishedAt 带在每一项上，取不到的项过滤掉。

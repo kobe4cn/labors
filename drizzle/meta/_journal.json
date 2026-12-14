@@ -351,6 +351,13 @@
       "when": 1797199635798,
       "tag": "0049_lowly_tombstone",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1797205364858,
+      "tag": "0050_organization_stripe_ids",
+      "breakpoints": true
     }
   ]
 }
