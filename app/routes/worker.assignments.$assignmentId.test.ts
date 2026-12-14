@@ -1248,9 +1248,7 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
     // getJob 的在用记录口径跳过 abandonedAt 有值的记录（#892），裁剪
     // 走「非本单 Worker」分支；Assignment 状态直接查 repo 断言，不从
     // loader 返回值里读。
-    const abandoned = await workerRouteState.repo!.getAssignment(
-      assignment.id,
-    );
+    const abandoned = await workerRouteState.repo!.getAssignment(assignment.id);
     expect(abandoned).toMatchObject({ status: "withdrawn" });
     expect(abandoned!.abandonedAt).toEqual(workerRouteState.clock!.now());
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe("open");
@@ -1301,9 +1299,7 @@ describe("/worker/assignments/:assignmentId loader：送货信息（#690）", ()
     // grabbed 状态取消（#19）：Assignment 转 withdrawn、不写 abandonedAt
     // （区别于放弃回 open），Job 转 cancelled、不回 open。
     await marketplace.cancelJob("requester-1", job.id);
-    const withdrawn = await workerRouteState.repo!.getAssignment(
-      assignment.id,
-    );
+    const withdrawn = await workerRouteState.repo!.getAssignment(assignment.id);
     expect(withdrawn).toMatchObject({ status: "withdrawn" });
     expect(withdrawn!.abandonedAt).toBeUndefined();
     expect((await workerRouteState.repo!.getJob(job.id))!.status).toBe(
