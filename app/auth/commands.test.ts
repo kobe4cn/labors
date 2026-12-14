@@ -3395,6 +3395,34 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     expect((await repo.getJob(job.id))?.status).toBe("open");
   });
 
+  it("Block 优先于开放阶段（#1050）：被 Block 的 Worker 列表与 Grab 都不读阶段记录（先 Block 再阶段）", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(USERS.worker, marketplace);
+    const job = await openJob(marketplace, true);
+    await requester.markWorker("worker-1", "block");
+
+    // spy 装在 markWorker 之后（标记写入不读阶段记录）；getRequesterMark
+    // 用来立靶子：请求确实走到了 Block 判定，否定断言不是空过。
+    const markSpy = vi.spyOn(repo, "getRequesterMark");
+    const phaseSpy = vi.spyOn(repo, "getJobOpenPhase");
+
+    // 列表：被 Block 的 Requester 的 Job 按不存在处理（#874），且不查
+    // 阶段记录。
+    await expect(worker.listOpenJobs()).resolves.toEqual([]);
+    expect(markSpy).toHaveBeenCalled();
+    expect(phaseSpy).not.toHaveBeenCalled();
+
+    // Grab：同样先判 Block（404），也不查阶段记录——404 且阶段查询一次
+    // 没发生，说明拒绝来自 Block 判定而不是 hidden。
+    await expectStatus("被 Block 的 grab", 404, () => worker.grab(job.id));
+    expect(phaseSpy).not.toHaveBeenCalled();
+    expect((await repo.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
   it("Priority Window 内（#742）：非 Favorite、没有 Priority 资格的 Worker 仍看得到，Grab 被拒 openPhase（#1049）（#742 验收补）", async () => {
     const { repo, marketplace } = setup();
     await createWorker(repo, "worker-2", "+64210000003");
@@ -3498,6 +3526,125 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     await expect(other.grab(job.id)).resolves.toMatchObject({
       status: "grabbed",
     });
+  });
+
+  it("同一请求里 Tier 只算一次（#1050）：可抢列表里 3 张 Priority Window 内的 Job 也只读一次 workerTierStats，不在窗口的 Job 不读", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // Tier 够格（写法照上面 #1049 的用例）：certified，Priority Window
+    // 内的 Job 判 open 而不是 waiting。
+    await repo.saveTierRules(zeroBars(true));
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-1050-a"),
+    );
+    const inWindowIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const job = await openJob(marketplace, true);
+      // 阶段记录直接写（写法照 #1049 的用例）：专属期已过（边界算进入
+      // 下一阶段），正处 Priority Window 内。
+      await repo.saveJobOpenPhase(job.id, {
+        favoriteUntil: NOW,
+        priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+      });
+      inWindowIds.push(job.id);
+    }
+    // 不在窗口的 Job：阶段已过（边界算公开），不触发 Tier 计算。
+    const pastJob = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(pastJob.id, {
+      favoriteUntil: NOW,
+      priorityUntil: NOW,
+    });
+
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    // spy 装在发布与写阶段之后：发布时候选判定也会读 Tier（#1049 口径）。
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+    try {
+      const rows = await worker.listOpenJobs();
+      expect(rows).toHaveLength(4);
+      expect(rows.map((row) => row.id)).toEqual(
+        expect.arrayContaining([...inWindowIds, pastJob.id]),
+      );
+      // 3 张在窗口的 Job 共用同一个请求内的缓存格：Tier 整个请求只算
+      // 一次；不在窗口的那张不参与。
+      expect(tierStats).toHaveBeenCalledTimes(1);
+    } finally {
+      tierStats.mockRestore();
+    }
+  });
+
+  it("同一请求里不在 Priority Window 的 Job 不触发 Tier 计算（#1050）：列表只有这类 Job 时 workerTierStats 一次都不读", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    const job = await openJob(marketplace, true);
+    // 阶段已过（边界算公开）：openPhaseAccessFor 在读 Tier 之前就放行。
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: NOW,
+    });
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(worker.listOpenJobs()).resolves.toMatchObject([
+        { id: job.id },
+      ]);
+      expect(tierStats).not.toHaveBeenCalled();
+    } finally {
+      tierStats.mockRestore();
+    }
+  });
+
+  it("Priority Window 内的 Grab（#1050）：开放阶段判定、事先评估与 core grab 共用缓存格，workerTierStats 只读一次", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.saveTierRules(zeroBars(true));
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-1050-b"),
+    );
+    const job = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    // spy 装在发布与写阶段之后，只计 Grab 这一段。
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(worker.grab(job.id)).resolves.toMatchObject({
+        status: "grabbed",
+      });
+      // 命令层开放阶段判定算过一次后，grabBlockersFor 与 core grab 的
+      // 并发上限都复用同一个请求内的判定。
+      expect(tierStats).toHaveBeenCalledTimes(1);
+      expect((await repo.getJob(job.id))?.status).toBe("grabbed");
+    } finally {
+      tierStats.mockRestore();
+    }
+  });
+
+  it("详情页 grabBlockerFor 在 Priority Window 内（#1050）：开放阶段判定与事先评估共用缓存格，workerTierStats 只读一次", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.saveTierRules(zeroBars(true));
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-1050-d"),
+    );
+    const job = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+      expect(tierStats).toHaveBeenCalledTimes(1);
+    } finally {
+      tierStats.mockRestore();
+    }
   });
 
   // #744：开放时刻只对 waiting 下发。命令层的口径是「键只在 waiting 行
@@ -6463,6 +6610,60 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
         NOW.getTime() + DEFAULT_OPEN_PHASE_CONFIG.favoriteMinutes * 60_000,
       ),
     });
+  });
+
+  it("以 Organization 名义标的 Favorite 在专属期内能 Grab、非 Favorite 拿到 404（#1050）", async () => {
+    const { repo, marketplace, a, b, org } = await orgWithMemberB();
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.createUser({
+      id: "worker-2",
+      phone: "+64210000003",
+      role: "worker",
+    });
+    await saveWorkerProfileFixture(repo, "worker-2");
+    // A 以组织名义标 Favorite（owner 是 orgId，ADR 0007）。
+    await a.markWorker("worker-1", "favorite", { onBehalfOf: org.id });
+    // 两张同配置的组织 Job：各验一边，互不挤占（写法照 #1049 的用例）。
+    const favoriteJob = await b.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    const otherJob = await b.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+      onBehalfOf: org.id,
+    });
+    // 先锁前提：两张单都正处组织专属期内（favoriteUntil 在未来）。
+    for (const saved of [favoriteJob, otherJob]) {
+      const phase = await repo.getJobOpenPhase(saved.id);
+      expect(phase?.favoriteUntil.getTime()).toBeGreaterThan(NOW.getTime());
+    }
+
+    // 该 Organization 的 Favorite：专属期内直接 Grab 成功。
+    const favorite = commandsAs(marketplace, "worker", "worker-1");
+    await expect(favorite.grab(favoriteJob.id)).resolves.toMatchObject({
+      status: "grabbed",
+    });
+    expect((await repo.getJob(favoriteJob.id))?.status).toBe("grabbed");
+
+    // 非 Favorite 的 worker-2：专属期内 hidden，按不存在处理（ADR 0009
+    // 不透露没轮到），Job 保持 open、没有新 Assignment。
+    const other = commandsAs(marketplace, "worker", "worker-2");
+    await expectStatus("Organization 专属期内的非 Favorite grab", 404, () =>
+      other.grab(otherJob.id),
+    );
+    expect((await repo.getJob(otherJob.id))?.status).toBe("open");
+    expect(
+      (await repo.listAssignments()).filter(
+        (item) => item.jobId === otherJob.id,
+      ),
+    ).toEqual([]);
   });
 });
 

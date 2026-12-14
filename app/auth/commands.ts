@@ -186,6 +186,9 @@ import type {
 // OpenPhaseAccess 是类型（hidden / waiting / open，#742）：判定在
 // marketplace.openPhaseAccessFor，这里只复用返回值的类型。
 import type { OpenPhaseAccess } from "../core/open-phase-access";
+// TierMemo 是请求内的 Tier 缓存格类型（#1050）：格子由命令函数局部
+// 新建，判定仍走 marketplace（tierForWorkerOnce）。
+import type { TierMemo } from "../core/tier";
 // RecoveryAction 是已落库的处理记录（ADR 0012，#1024）：命令门面只
 // 复用它的类型，错误类型 RecoveryActionError 原样抛给调用方，不在这层转 403。
 import type { RecoveryAction } from "../core/recovery-actions";
@@ -937,12 +940,17 @@ export function commandsFor(
    * requester.jobs.new.tsx 的 loader）。Block 门禁（#874）与开放阶段
    *（#742）同口径：被该 Job 的 Requester 标为 Block、或处在 Favorite
    * 专属期内的非 Favorite，都按不存在处理（不泄露被 Block / 还没轮到）。
-   * 返回 Job 快照与 openPhaseAccessFor 的结果；waiting（Priority Window
-   * 内 Tier 不够）的 Worker 看得到这张单，由调用方决定抛 openPhase 还是
-   * 并入优先级表。
+   * 先 Block 再阶段（#1050，#742 的口径）：被 Block 的 Worker 不查阶段
+   * 记录，404 直接来自 Block 判定。返回 Job 快照与 openPhaseAccessFor
+   * 的结果；waiting（Priority Window 内 Tier 不够）的 Worker 看得到
+   * 这张单，由调用方决定抛 openPhase 还是并入优先级表。tierMemo 是
+   * 调用方命令函数局部新建的请求内缓存格（#1050）：Grab 请求里开放
+   * 阶段判定、grabBlockersFor 与 core grab 共用，Tier 整个请求最多算
+   * 一次；grabBlockerFor（详情页）同样传，不传时现算、行为不变。
    */
   async function visibleJobForGrab(
     jobId: string,
+    tierMemo?: TierMemo,
   ): Promise<{ job: Job; access: OpenPhaseAccess }> {
     const [job, profile, { isJobVisibleToWorker }] = await Promise.all([
       marketplace.getJob(jobId),
@@ -957,8 +965,18 @@ export function commandsFor(
       throw data(null, { status: 404 });
     }
     const mark = await marketplace.requesterMarkFor(job.requesterId, user.id);
-    const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
-    if (mark === "block" || access.kind === "hidden") {
+    // 先 Block 再阶段（#1050）：block 与 hidden 同样 404（不区分原因），
+    // 但 Block 判定在阶段查询之前——被 Block 的 Worker 不读阶段记录。
+    if (mark === "block") {
+      throw data(null, { status: 404 });
+    }
+    const access = await marketplace.openPhaseAccessFor(
+      job,
+      user.id,
+      mark,
+      tierMemo,
+    );
+    if (access.kind === "hidden") {
       throw data(null, { status: 404 });
     }
     return { job, access };
@@ -984,6 +1002,10 @@ export function commandsFor(
   async function visibleOpenJobsForWorker(): Promise<
     Array<{ job: Job; access: OpenPhaseAccess }>
   > {
+    // 请求内的 Tier 缓存格（#1050）：列表里不管有几张处于 Priority
+    // Window 的非 Favorite Job，Tier 整个请求最多算一次；格子是函数
+    // 局部变量，不跨请求（多实例约束，规则 / Credential 改动立即生效）。
+    const tierMemo: TierMemo = {};
     const jobs = await marketplace.listOpenJobs();
     const credentialRequired = jobs.some(
       (job) => (job.requiredCredentials?.length ?? 0) > 0,
@@ -1033,7 +1055,12 @@ export function commandsFor(
       if (mark === "block") {
         continue;
       }
-      const access = await marketplace.openPhaseAccessFor(job, user.id, mark);
+      const access = await marketplace.openPhaseAccessFor(
+        job,
+        user.id,
+        mark,
+        tierMemo,
+      );
       if (access.kind !== "hidden") {
         allowed.push({ job, access });
       }
@@ -1209,14 +1236,20 @@ export function commandsFor(
     },
     async grab(jobId, opts) {
       denyIfNot("worker");
-      const { job, access } = await visibleJobForGrab(jobId);
+      // 请求内的 Tier 缓存格（#1050）：开放阶段判定（visibleJobForGrab）、
+      // grabBlockersFor 与 core grab 的并发上限共用，一次 Grab 整个请求
+      // 只算一次 Tier；格子是函数局部变量，不跨请求（多实例约束）。
+      const tierMemo: TierMemo = {};
+      const { job, access } = await visibleJobForGrab(jobId, tierMemo);
       // #746（票上 decided 评论的方案 A）：404 门禁之后先跑和详情页
       // grabBlockerFor 同一套事先评估，多个原因按展示优先级取唯一一个
       // 抛 409（AC3：页面显示的原因 = POST 返回的码）；没有原因再调
       // marketplace.grab——它仍是权威判定，竞争下仍可能拒 priceChanged /
       // overlap / concurrencyLimit。claimJob 原子段内部的判定顺序不动
       //（有契约用例锁定，与展示优先级不同是有意的）。
-      const blockers = await marketplace.grabBlockersFor(user.id, jobId);
+      const blockers = await marketplace.grabBlockersFor(user.id, jobId, {
+        tierMemo,
+      });
       if (access.kind === "waiting") {
         // #1049：Priority Window 内 Tier 不够（waiting）的 Worker 看得到
         // 这张单，Grab 被拒 openPhase；原因码并入同一张优先级表取唯一
@@ -1229,18 +1262,24 @@ export function commandsFor(
       }
       return marketplace.grab(user.id, jobId, {
         expectedPrice: opts?.expectedPrice,
+        tierMemo,
       });
     },
 
     async grabBlockerFor(jobId) {
       denyIfNot("worker");
-      const { job, access } = await visibleJobForGrab(jobId);
+      // 同 grab 的请求内缓存格（#1050）：详情页一次请求里开放阶段判定
+      // 与 grabBlockersFor 共用一次 Tier 判定。
+      const tierMemo: TierMemo = {};
+      const { job, access } = await visibleJobForGrab(jobId, tierMemo);
       // Job 已不是 open：没有「不能 Grab 的原因」可言（详情页对非 open
       // 的 Job 不显示 Grab 按钮），undefined 即无原因。评估也省了。
       if (job.status !== "open") {
         return undefined;
       }
-      const blockers = await marketplace.grabBlockersFor(user.id, jobId);
+      const blockers = await marketplace.grabBlockersFor(user.id, jobId, {
+        tierMemo,
+      });
       const codes = [...blockers.codes];
       if (access.kind === "waiting") {
         codes.push("openPhase");

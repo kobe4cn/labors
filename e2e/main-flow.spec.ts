@@ -4153,6 +4153,19 @@ test.describe.serial("主链路", () => {
       .toBeGreaterThan(0);
   });
 
+  // #1026（票面 Browser check）：Recovery 处理页 /operator/recoveries 的
+  // 财务门禁。operator-2（general，前面 Category 用例已登录）：403 错误页。
+  // finance 的完整处理流程在 #374 用例之后（operator-1 已登录、worker-1
+  // 的 NZ$12.34 欠款还在，#376 的 Payout 才把它扣掉）。
+  test("Recovery 页：general Operator 403（#1026）", async () => {
+    const page = operatorPage!;
+    const response = await page.goto("/operator/recoveries");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+  });
+
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
   //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），统计卡
@@ -4189,6 +4202,81 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Payout history" }),
     ).toBeVisible();
     await expect(page.getByText("No payouts yet.")).toBeVisible();
+  });
+
+  // #1026（票面 Browser check）：Recovery 处理页的完整处理流程。夹具给
+  // worker-2 造 NZ$50.00 欠款（worker-1 的 NZ$12.34 是 #334 造的，此刻
+  // 还在，正好当对照行；#376 的 Payout 才把它扣掉）。核销 → 催收中 →
+  // 收回，每步看行上余额与最新处理；全额收回后 worker-2 的行消失，
+  // worker-1 的行还在（页面不是空状态）。夹具把 worker-2 的欠款全额
+  // 清掉，不影响 #376 的 Payout 断言。
+  test("Recovery 页：finance 核销 / 催收中 / 收回，全额后行消失（#1026）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#374 用例末已登录）。
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "RECOVERY:worker-2",
+      to: "GUARANTEE",
+      amount: 5000,
+      memo: "Recovery for operator recoveries page (e2e fixture)",
+    });
+
+    await page.goto("/operator/recoveries");
+    // worker-2 的行：欠款 NZ$50.00，最新处理是「—」（没有处理记录）。
+    const row = page.getByRole("row", { name: /Worker 2/ });
+    await expect(row).toBeVisible();
+    await expect(row.getByText("NZ$50.00")).toBeVisible();
+    await expect(row).not.toContainText("Collecting");
+
+    // 核销 20.00：抽屉里填金额与原因 → 提交 → 抽屉关，行余额变
+    // NZ$30.00，最新处理显示 Write-off NZ$20.00 与原因。
+    await row.getByRole("button", { name: "Handle" }).click();
+    const drawer = page.getByRole("dialog");
+    await expect(drawer).toBeVisible();
+    const writeOffForm = drawer.locator("form", {
+      has: page.getByRole("button", { name: "Write off" }),
+    });
+    await writeOffForm.getByLabel("Amount").fill("20.00");
+    await writeOffForm.getByLabel("Reason").fill("Negotiated settlement");
+    await writeOffForm.getByRole("button", { name: "Write off" }).click();
+    await expect(drawer).toBeHidden();
+    await expect(row.getByText("NZ$30.00")).toBeVisible();
+    await expect(row.getByText("Write-off")).toBeVisible();
+    await expect(row.getByText("NZ$20.00")).toBeVisible();
+    await expect(row.getByText("Negotiated settlement")).toBeVisible();
+
+    // 催收中：只标状态不记金额（抽屉里没有金额输入框），余额不变
+    //（NZ$30.00），最新处理变 Collecting 与原因。
+    await row.getByRole("button", { name: "Handle" }).click();
+    const collectingForm = drawer.locator("form", {
+      has: page.getByRole("button", { name: "Mark as collecting" }),
+    });
+    await expect(collectingForm.getByLabel("Amount")).toHaveCount(0);
+    await collectingForm.getByLabel("Reason").fill("Reminder letter sent");
+    await collectingForm
+      .getByRole("button", { name: "Mark as collecting" })
+      .click();
+    await expect(drawer).toBeHidden();
+    await expect(row.getByText("NZ$30.00")).toBeVisible();
+    await expect(row.getByText("Collecting")).toBeVisible();
+    await expect(row.getByText("Reminder letter sent")).toBeVisible();
+
+    // 收回 30.00：全额后 worker-2 的行消失（先断言它还在再断消失）；
+    // worker-1 的行（NZ$12.34）还在，页面不是空状态。
+    await row.getByRole("button", { name: "Handle" }).click();
+    const collectionForm = drawer.locator("form", {
+      has: page.getByRole("button", { name: "Record collection" }),
+    });
+    await collectionForm.getByLabel("Amount").fill("30.00");
+    await collectionForm.getByLabel("Reason").fill("Paid in cash");
+    await collectionForm
+      .getByRole("button", { name: "Record collection" })
+      .click();
+    await expect(drawer).toBeHidden();
+    await expect(row).toHaveCount(0);
+    await expect(
+      page.getByRole("row", { name: /Worker 1/ }).getByText("NZ$12.34"),
+    ).toBeVisible();
   });
 
   // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
