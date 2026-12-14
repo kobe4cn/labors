@@ -287,6 +287,7 @@ const INVALID_INPUTS: Array<{
   { name: "流水号带双向控制符 RLO", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: "TRF\u202e123", operatorId: OPERATOR }) },
   { name: "流水号带零宽空格", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: "TRF\u200b123", operatorId: OPERATOR }) },
   { name: "流水号开头是 BOM", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: "\ufeffTRF-123", operatorId: OPERATOR }) },
+  { name: "流水号带替换字符 U+FFFD（编码损坏的痕迹）", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: "TRF\ufffd123", operatorId: OPERATOR }) },
   { name: "流水号带单独代理字符", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: "TRF-\ud800123", operatorId: OPERATOR }) },
   { name: "流水号 null", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: null, operatorId: OPERATOR }) },
   { name: "流水号是数字", code: "invalid_bank_reference", input: (lineId) => ({ lineId, outcome: "paid", bankReference: 42, operatorId: OPERATOR }) },
