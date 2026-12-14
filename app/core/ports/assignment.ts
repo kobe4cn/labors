@@ -63,6 +63,12 @@ export interface Variation {
 /** Worker 提交的完工证据（GLOSSARY：Completion Evidence）。 */
 export interface CompletionEvidence {
   photoRefs: string[];
+  /**
+   * 每张完工照片的拍摄时间（#412）：与 photoRefs 按下标一一对应，
+   * 提交时已通过 checkCapturedAt 核对（#409）。旧数据没有这个键，
+   * 读路径要容忍 undefined。
+   */
+  photoCapturedAt?: Date[];
   note: LocalizedText;
   submittedAt: Date;
   /** 提交时的浏览器定位（#165）：未提供时无此键。 */

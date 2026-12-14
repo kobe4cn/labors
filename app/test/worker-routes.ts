@@ -201,6 +201,7 @@ export async function workerRouteMarketplaceModule() {
       return (workerRouteState.organizations ??= createOrganizations({
         clock: (workerRouteState.clock ??= new FakeClock(new Date())),
         repo,
+        payments: (workerRouteState.gateway ??= new FakePaymentGateway()),
       }));
     },
   };

@@ -84,6 +84,10 @@ import { StatusBadge } from "../ui/status-badge";
 import { Timeline } from "../ui/timeline";
 import { assignmentTimeline } from "../worker/assignment-timeline";
 import {
+  workerDisputeView,
+  type WorkerDisputeViewData,
+} from "../worker/dispute-status";
+import {
   parseCheckInForm,
   parseEvidenceForm,
   type EvidenceFieldErrors,
@@ -198,13 +202,29 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       ? warrantyEndsAt(assignment.acceptedAt, job.category?.warrantyDays)
       : null;
   // 可评状态（#849）：accepted，或 disputed 且 Dispute 已结案——判定复用
-  // Core 的 isRatable，路由不另写口径。disputed 时读 Dispute 记录（get
-  // 返回 Promise，必须 await）；只提交裁决、财务未确认的 resolvedAt 未设，
-  // 不可评。其余状态不读 Dispute。
+  // Core 的 isRatable，路由不另写口径。进过 Dispute（disputedAt 有值）就
+  // 读一次记录（get 返回 Promise，必须 await），评分判定与下面的裁决视图
+  // 共用这次读取，不读两次；没进过的不读。
+  // 裁决状态（#1214）：判定用 disputedAt 不是 status——Rework 后单子回到
+  // rejected、disputedAt 保留（GLOSSARY「Dispute」：每个 Assignment 至多
+  // 一次），这时也要显示「已要求返工」。记录不下发：raisedBy、statement、
+  // Operator 的 id 都不出 loader，页面只拿算好的 disputeView（金额已在
+  // 服务端 formatNzd 成串）。
   let canRate = isRatable(assignment);
-  if (assignment.status === "disputed") {
+  let disputeView: WorkerDisputeViewData | null = null;
+  if (assignment.disputedAt !== undefined) {
     const dispute = await disputes.get(assignment.id);
     canRate = isRatable(assignment, dispute);
+    const view = workerDisputeView(assignment, dispute, job);
+    if (view?.kind === "resolved") {
+      disputeView = {
+        kind: "resolved",
+        verdict: view.verdict,
+        workerAmount: formatNzd(view.workerAmountCents, lang),
+      };
+    } else if (view !== null) {
+      disputeView = view;
+    }
   }
   // 发起 Dispute 的入口（#1213）：只在 rejected 且从未进过 Dispute
   //（disputedAt === undefined）时下发 true——Rework 裁决退回返工的单
@@ -345,6 +365,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     myRating,
     canRate,
     canRaiseDispute,
+    disputeView,
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
@@ -974,7 +995,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, disputeView, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -1079,6 +1100,42 @@ export default function WorkerAssignmentPage() {
           `worker.assignment.dispute.raise.error.photo.${fieldErrors.disputePhoto}`,
         )
       : undefined;
+  // 裁决状态卡（#1214）的标题与已确认结果文案：不用嵌套三元，先算好
+  //（写法同 requester 详情的 resolvedText）。拆分金额 loader 已格式化成
+  // 串，这里只拼前后缀。
+  let disputeHeading: string | undefined = undefined;
+  let resolvedText: string | undefined = undefined;
+  if (disputeView !== null) {
+    if (disputeView.kind === "awaiting") {
+      disputeHeading = t(
+        lang,
+        "worker.assignment.dispute.status.title.awaiting",
+      );
+    } else if (disputeView.kind === "rework") {
+      disputeHeading = t(lang, "worker.assignment.dispute.status.title.rework");
+    } else {
+      disputeHeading = t(
+        lang,
+        "worker.assignment.dispute.status.title.resolved",
+      );
+      if (disputeView.verdict === "payWorker") {
+        resolvedText = t(
+          lang,
+          "worker.assignment.dispute.status.resolved.payWorker",
+        );
+      } else if (disputeView.verdict === "refundRequester") {
+        resolvedText = t(
+          lang,
+          "worker.assignment.dispute.status.resolved.refundRequester",
+        );
+      } else {
+        resolvedText =
+          t(lang, "worker.assignment.dispute.status.resolved.splitPrefix") +
+          disputeView.workerAmount +
+          t(lang, "worker.assignment.dispute.status.resolved.splitSuffix");
+      }
+    }
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -1359,6 +1416,27 @@ export default function WorkerAssignmentPage() {
               </Button>
             </div>
           </Form>
+        </Card>
+      )}
+      {/* 裁决状态卡（#1214）：Worker 视角的 Dispute 状态，与上面的发起卡
+          天然互斥（发起卡要求 disputedAt 为空，本卡要求有 disputedAt）。
+          loader 只下发算好的 disputeView（金额已格式化成串），记录原文
+          （statement / raisedBy）与 Operator 的 id 都不出 loader。
+          rework 时返工凭证表单（status === "rejected" 的 evidence 表单）
+          照常显示，打回卡也不隐藏（Rework 不新增打回条目，#548）。 */}
+      {disputeView !== null && (
+        <Card>
+          <h3 className="text-base font-semibold">{disputeHeading}</h3>
+          <div className="mt-3 text-sm text-foreground">
+            {disputeView.kind === "resolved" && (
+              <p>
+                {resolvedText}
+                <span className="block text-muted-foreground">
+                  {t(lang, "worker.assignment.dispute.status.final")}
+                </span>
+              </p>
+            )}
+          </div>
         </Card>
       )}
       {/* 到场签到（#320）；送货类单这是取货（#690，GLOSSARY「Check-in」）：
