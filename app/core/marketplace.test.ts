@@ -2748,6 +2748,30 @@ describe("listOpenJobs / grab", () => {
     }
   });
 
+  // 空格子（命令层还没算过 Tier）：core grab 自己算一次并填进格子，
+  // 不能把空格当作「已算过」跳过并发上限的判定。
+  it("传入空的 tierMemo 时 grab 自己算 Tier 并填进格子（#1050）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 10),
+    });
+    const memo: TierMemo = {};
+    const stats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(
+        marketplace.grab("w1", job.id, { tierMemo: memo }),
+      ).resolves.toMatchObject({ status: "grabbed" });
+      expect(stats).toHaveBeenCalledTimes(1);
+      expect(memo.current).toBeDefined();
+      await expect(memo.current).resolves.toMatchObject({
+        tier: "newcomer",
+      });
+    } finally {
+      stats.mockRestore();
+    }
+  });
+
   // #978：saveTierRules 先跑 validateTierRules，缺一档造不出来，只能
   // mock 仓库返回；缺 newcomer 时 tierOf 仍判 newcomer，正好走兜底分支。
   it("规则缺了当前档：退回默认上限并记日志——newcomer 档缺失时前 3 张不重叠单仍能抢，第 4 张被 concurrencyLimit 拒、Job 仍 open，日志是固定文案且不带 Worker 手机号 / id（#978）", async () => {

@@ -3624,6 +3624,29 @@ describe("Requester 对 Worker 的 Favorite / Block 标记（#874）", () => {
     }
   });
 
+  it("详情页 grabBlockerFor 在 Priority Window 内（#1050）：开放阶段判定与事先评估共用缓存格，workerTierStats 只读一次", async () => {
+    const { repo, marketplace } = setup();
+    await createWorker(repo, "worker-1", "+64210000002");
+    await saveWorkerProfileFixture(repo, "worker-1");
+    await repo.saveTierRules(zeroBars(true));
+    await repo.createWorkerCredential(
+      createWorkerCredential("worker-1", "wc-1050-d"),
+    );
+    const job = await openJob(marketplace, true);
+    await repo.saveJobOpenPhase(job.id, {
+      favoriteUntil: NOW,
+      priorityUntil: new Date(NOW.getTime() + 10 * 60_000),
+    });
+    const worker = commandsAs(marketplace, "worker", "worker-1");
+    const tierStats = vi.spyOn(repo, "workerTierStats");
+    try {
+      await expect(worker.grabBlockerFor(job.id)).resolves.toBeUndefined();
+      expect(tierStats).toHaveBeenCalledTimes(1);
+    } finally {
+      tierStats.mockRestore();
+    }
+  });
+
   // #744：开放时刻只对 waiting 下发。命令层的口径是「键只在 waiting 行
   // 存在」（路由层再转成 null），这里断言键的有无——只断言值会被路由
   // 的 undefined → null 归一化盖住，区分不出 open 行多带了键。

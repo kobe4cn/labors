@@ -293,6 +293,8 @@ export async function tierForWorker(
  * 请求里的并发调用共用同一次查询；格子由命令函数局部新建，不跨请求、
  * 不放模块级或进程级变量（多实例约束：规则 / Credential 改动要立即
  * 生效）。判档按第一次调用时的时刻算，同一请求内不再重算。
+ * 一个格子只对应一个 Worker：格子里不记 workerId，复用时也不核对，
+ * 把同一个格子传给两个 Worker 会静默用错 Tier。
  */
 export type TierMemo = {
   current?: Promise<TierAssessment & { rule: TierRule | undefined }>;
