@@ -42,13 +42,13 @@ describe("evaluateStripeCollection", () => {
   });
 
   it("前缀既非 live 也非 test（sk_、pk_ 都算）：unknown-key-format，variable 指向坏的那个（secret 先查）", () => {
-    expect(evaluateStripeCollection({ ...base, secret: "sk_hello_world" })).toEqual(
-      {
-        available: false,
-        reason: "unknown-key-format",
-        variable: "STRIPE_SECRET_KEY",
-      },
-    );
+    expect(
+      evaluateStripeCollection({ ...base, secret: "sk_hello_world" }),
+    ).toEqual({
+      available: false,
+      reason: "unknown-key-format",
+      variable: "STRIPE_SECRET_KEY",
+    });
     expect(
       evaluateStripeCollection({ ...base, publishable: "pk-hello" }),
     ).toEqual({
@@ -78,13 +78,13 @@ describe("evaluateStripeCollection", () => {
       reason: "mode-mismatch",
       variable: "STRIPE_SECRET_KEY",
     });
-    expect(evaluateStripeCollection({ ...base, secret: "sk_test_test" })).toEqual(
-      {
-        available: false,
-        reason: "mode-mismatch",
-        variable: "STRIPE_SECRET_KEY",
-      },
-    );
+    expect(
+      evaluateStripeCollection({ ...base, secret: "sk_test_test" }),
+    ).toEqual({
+      available: false,
+      reason: "mode-mismatch",
+      variable: "STRIPE_SECRET_KEY",
+    });
   });
 
   it("都是测试密钥、没放行：test-key，variable 报 STRIPE_SECRET_KEY（含 pk_test 的一对）", () => {
@@ -113,13 +113,13 @@ describe("evaluateStripeCollection", () => {
   });
 
   it("缺回调密钥（undefined）：missing-webhook-secret，live 与放行的测试密钥两个方向都挡", () => {
-    expect(evaluateStripeCollection({ ...base, webhookSecret: undefined })).toEqual(
-      {
-        available: false,
-        reason: "missing-webhook-secret",
-        variable: "STRIPE_WEBHOOK_SECRET",
-      },
-    );
+    expect(
+      evaluateStripeCollection({ ...base, webhookSecret: undefined }),
+    ).toEqual({
+      available: false,
+      reason: "missing-webhook-secret",
+      variable: "STRIPE_WEBHOOK_SECRET",
+    });
     expect(
       evaluateStripeCollection({
         ...base,

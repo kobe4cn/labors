@@ -877,6 +877,13 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
     expect(mod.checkPaymentCollectionForPublish()).toBe(true);
     expect(alert).not.toHaveBeenCalled();
   });
+  it("dev 且 Stripe 变量全空：true 且不发告警（开发环境走 Fake 网关，不要求配 Stripe）", async () => {
+    const mod = await import("./marketplace.server");
+    // beforeEach 已把 4 个 STRIPE_* stub 成空串；state.production 默认 false。
+    const alert = spyOpsAlert();
+    expect(mod.checkPaymentCollectionForPublish()).toBe(true);
+    expect(alert).not.toHaveBeenCalled();
+  });
 });
 
 describe("paymentCollectionStatus（#1179：开关的完整状态，给 #1118 提示票）", () => {

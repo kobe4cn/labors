@@ -18,9 +18,7 @@
  */
 
 export type StripeKeyName =
-  | "STRIPE_SECRET_KEY"
-  | "STRIPE_PUBLISHABLE_KEY"
-  | "STRIPE_WEBHOOK_SECRET";
+  "STRIPE_SECRET_KEY" | "STRIPE_PUBLISHABLE_KEY" | "STRIPE_WEBHOOK_SECRET";
 
 export type StripeCollectionEnv = {
   /** STRIPE_SECRET_KEY；undefined 当没配（调用方已 trim、空串已归一）。 */
@@ -102,7 +100,11 @@ export function evaluateStripeCollection(
     };
   }
   if (secretMode === "test" && !allowTestKeys) {
-    return { available: false, reason: "test-key", variable: "STRIPE_SECRET_KEY" };
+    return {
+      available: false,
+      reason: "test-key",
+      variable: "STRIPE_SECRET_KEY",
+    };
   }
   if (webhookSecret === undefined) {
     return {
