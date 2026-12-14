@@ -12,11 +12,14 @@ import {
 
 import type { Marketplace } from "../core/marketplace";
 import { createMarketplace, NothingToPayError } from "../core/marketplace";
+import type { PublishJobInput } from "../core/marketplace/jobs";
 import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { createMarketplaceContext } from "../core/marketplace/context";
 import { createRecoveryActionCommands } from "../core/marketplace/recovery-actions";
 import { RecoveryActionError } from "../core/recovery-actions";
 import { getServerMarketplace } from "../core/marketplace.server";
+import { createAdvanceScheduler } from "../advance-scheduler.server";
+import { newJobPushRule } from "../core/new-job-push-rule";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import { PRESET_CATEGORIES } from "../core/category";
 import { PRESET_CREDENTIAL_TYPES } from "../core/credential-type";
@@ -84,6 +87,7 @@ import { loader as categoriesLoader } from "../routes/operator.categories";
 import { loader as categoryLoader } from "../routes/operator.categories.$categoryId";
 import { loader as categoryNewLoader } from "../routes/operator.categories.new";
 import { describePg, pgTestUrl, truncateAll } from "./test-db";
+import { createPgListener } from "./pg-listener";
 import { allMaliciousStrings } from "../test/malicious-inputs";
 
 const GRAB_AT = new Date("2026-01-05T08:30:00.000Z");
@@ -3306,6 +3310,315 @@ describePg("exclusive 锁连接被服务端断开（#373）", () => {
       capture.restore();
       errorSpy.mockRestore();
       await victimPool.end();
+    }
+  });
+});
+
+// #1167（#1107 拆 3/3）：调度进程 LISTEN job_opened。用真实 PG 验证
+// NOTIFY → LISTEN → trigger 一轮推进 → newJobPushRule 推送的全链路：
+// 发布后秒级推送（不用等定时扫描）、断线（pg_terminate_backend）自动
+// 重连并补跑、stop 之后不再重连。调度器用 createAdvanceScheduler 且
+// intervalMs: 0（start 不开定时器）：测试里收到推送就只能来自 NOTIFY
+// 触发的轮次，「不用等定时扫描」由此得证。时钟用 FakeClock：advanceToNow
+// 时钟不动时幂等返回（advance.ts），每次期望推送之前都要先拨动时钟。
+describePg("调度进程 LISTEN 新 Job 通知（#1167）", () => {
+  let pool: Pool;
+  let admin: Pool;
+  let repo: PostgresRepository;
+  let clock: FakeClock;
+  let pushNotifier: FakeNotifier;
+
+  // Auckland 周日 21:00（照 new-job-push-rule.test.ts）：baseProfile 不设
+  // 免打扰时段，这个时刻照推；Time Window 离 NOW 48 小时，不会触发过期
+  // 规则。Category 用 general-repair（预置、不要求 Credential）。
+  const NOW = new Date("2026-12-08T08:00:00.000Z");
+  const START = new Date("2026-12-10T08:00:00.000Z");
+  const END = new Date("2026-12-10T12:00:00.000Z");
+
+  beforeAll(async () => {
+    const testUrl = pgTestUrl();
+    if (!testUrl) {
+      throw new Error("DATABASE_URL 未设置");
+    }
+    pool = new Pool({ connectionString: testUrl });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+    // 管理池只用来发 NOTIFY、查 pg_stat_activity、执行 pg_terminate_backend。
+    admin = new Pool({ connectionString: testUrl });
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+    clock = new FakeClock(NOW);
+    pushNotifier = new FakeNotifier();
+  });
+
+  afterAll(async () => {
+    await Promise.all([pool.end(), admin.end()]);
+  });
+
+  /** 给连接串加 application_name：用 pg_stat_activity 按名字圈出 listener
+      自己的那条连接（写法同 #373 的同名 helper）。 */
+  function withApplicationName(app: string): string {
+    const url = pgTestUrl();
+    if (!url) {
+      throw new Error("DATABASE_URL 未设置");
+    }
+    return (
+      url +
+      (url.includes("?") ? "&" : "?") +
+      "application_name=" +
+      encodeURIComponent(app)
+    );
+  }
+
+  /** listener 当前在库里的连接数（重连会换 pid，只按 application_name 数）。 */
+  async function countListenerConnections(app: string): Promise<number> {
+    const { rows } = await admin.query<{ n: string }>(
+      "SELECT count(*)::text AS n FROM pg_stat_activity WHERE application_name = $1",
+      [app],
+    );
+    return Number(rows[0]?.n ?? "0");
+  }
+
+  /** 新 Job 推送规则要的 Worker 资料（照 new-job-push-rule.test.ts 的
+      baseProfile：Mount Eden → Ōtāhuhu 约 10.51 km，三项过滤全匹配）。
+      不设 quietStart / quietEnd，NOW 时刻不落免打扰时段。 */
+  async function workerWithProfile(phone: string): Promise<User> {
+    const user = await repo.createUser({ phone, role: "worker" });
+    await repo.saveWorkerProfile({
+      userId: user.id,
+      homeSuburb: "Mount Eden",
+      homeCity: "Auckland",
+      radiusKm: 15,
+      categoryIds: ["general-repair"],
+      equipment: ["ute", "trailer", "car"],
+    });
+    return user;
+  }
+
+  function publishInput(requesterId: string, title: string): PublishJobInput {
+    return {
+      requesterId,
+      title,
+      description: { text: "Fridge move", lang: "en" },
+      price: 10_000,
+      // 预置 Category（truncateAll 不清 categories），不要求 Credential。
+      categoryId: "general-repair",
+      timeWindow: { start: START, end: END },
+      address: {
+        street: "2/15 Queen St",
+        suburb: "Ōtāhuhu",
+        city: "Auckland",
+        postcode: "1062",
+      },
+      requiredEquipment: ["ute", "trailer"],
+    };
+  }
+
+  /** 组装 marketplace：withInstantPayment 让发布立即确认成 open（进
+      NOTIFY 的路径与生产 Fake 网关一致），dueRules 只注入 newJobPushRule，
+      推送落 pushNotifier（站内通知），与推进用的通知渠道分开。 */
+  function buildMarketplace(): Marketplace {
+    return withInstantPayment(
+      createMarketplace({
+        clock,
+        repo,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+        dueRules: [
+          newJobPushRule({ repo, notifier: pushNotifier, clock }),
+        ],
+      }),
+    );
+  }
+
+  function listen(opts: {
+    app: string;
+    onNotify: () => void;
+    retryMs?: number;
+    logs?: string[];
+  }) {
+    return createPgListener({
+      connectionString: withApplicationName(opts.app),
+      channel: JOB_OPENED_CHANNEL,
+      onNotify: opts.onNotify,
+      retryMs: opts.retryMs,
+      log: (line) => {
+        opts.logs?.push(line);
+        // 不让断线日志混进 Vitest 报告（disableConsoleIntercept）。
+      },
+    });
+  }
+
+  it("收到 NOTIFY 就调 onNotify，一条一次", async () => {
+    const onNotify = vi.fn();
+    const listener = listen({ app: `pg-listener-dispatch-${process.pid}`, onNotify });
+    try {
+      await listener.ready;
+      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "job-1"]);
+      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "job-2"]);
+      await vi.waitFor(() => expect(onNotify).toHaveBeenCalledTimes(2));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("onNotify 抛错只记日志，不拖垮监听，后续通知照常分发", async () => {
+    let calls = 0;
+    const logs: string[] = [];
+    const listener = listen({
+      app: `pg-listener-throw-${process.pid}`,
+      onNotify: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("boom");
+      },
+      logs,
+    });
+    try {
+      await listener.ready;
+      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "j1"]);
+      await vi.waitFor(() => expect(calls).toBe(1));
+      expect(logs.join("\n")).toContain("onNotify 调用抛错");
+      // 第二条照常分发
+      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "j2"]);
+      await vi.waitFor(() => expect(calls).toBe(2));
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("stop 之后连接关闭且不再重连，NOTIFY 不再分发", async () => {
+    const onNotify = vi.fn();
+    const app = `pg-listener-stop-${process.pid}`;
+    const listener = listen({ app, onNotify, retryMs: 20 });
+    try {
+      await listener.ready;
+      await vi.waitFor(async () => {
+        expect(await countListenerConnections(app)).toBe(1);
+      });
+      await listener.stop();
+      await vi.waitFor(async () => {
+        expect(await countListenerConnections(app)).toBe(0);
+      });
+      await admin.query("SELECT pg_notify($1, $2)", [JOB_OPENED_CHANNEL, "after-stop"]);
+      // 实现若错误地去重连，retryMs=20 的退避会在几百毫秒内露出新连接
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(await countListenerConnections(app)).toBe(0);
+      expect(onNotify).not.toHaveBeenCalled();
+      // 幂等：再 stop 一次不抛错
+      await listener.stop();
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("发布后 NOTIFY 触发一轮推进，Worker 秒级收到推送；发布本身不同步推送，一个 Job 只推一轮", async () => {
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const worker = await workerWithProfile("+64210000002");
+    const market = buildMarketplace();
+    const scheduler = createAdvanceScheduler({
+      advance: () => market.advanceToNow(),
+      intervalMs: 0,
+    });
+    const onNotify = vi.fn(() => scheduler.trigger());
+    const listener = listen({ app: `pg-listener-ac1-${process.pid}`, onNotify });
+    try {
+      await listener.ready;
+      // 预跑一轮：把 system_state 推进到当前时刻，之后时钟不动的轮次
+      // 幂等返回（advance.ts）
+      clock.advance(1000);
+      await market.advanceToNow();
+      // 先拨动时钟再发布：NOTIFY 触发的那轮会看到新时刻，执行推送规则
+      clock.advance(60_000);
+      const job = await market.publishJob(publishInput(requester.id, "Move a fridge"));
+      // 发布同步返回时收件箱为空：推送不在发布请求里执行（#649 的决定），
+      // NOTIFY 触发的轮次还要多趟查库才可能推送，赶在 publishJob 返回前
+      // 完成不了，这个断言是确定的。
+      expect(pushNotifier.items).toHaveLength(0);
+      await vi.waitFor(() => expect(pushNotifier.items).toHaveLength(1));
+      expect(
+        pushNotifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+      ).toEqual([{ userId: worker.id, event: { kind: "newJobAvailable", jobId: job.id } }]);
+      // 只推一轮：trigger 再来一轮，Job 已标 newJobPushedAt，不重推
+      clock.advance(60_000);
+      scheduler.trigger();
+      await scheduler.stop();
+      expect(pushNotifier.items).toHaveLength(1);
+    } finally {
+      await listener.stop();
+    }
+  });
+
+  it("连接被 pg_terminate_backend 断开：断开期间发布的 Job 由重连后的补跑推送，重连后再发布靠 NOTIFY 推送", async () => {
+    const requester = await repo.createUser({
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const worker = await workerWithProfile("+64210000002");
+    const market = buildMarketplace();
+    const scheduler = createAdvanceScheduler({
+      advance: () => market.advanceToNow(),
+      intervalMs: 0,
+    });
+    const app = `pg-listener-ac2-${process.pid}`;
+    const onNotify = vi.fn(() => scheduler.trigger());
+    const logs: string[] = [];
+    // 退避 250ms：发布赶在重连之前完成，job1 的 NOTIFY 确定发到了没有
+    // 监听的 channel 上，推送只能来自重连后的补跑。
+    const listener = listen({ app, onNotify, retryMs: 250, logs });
+    try {
+      await listener.ready;
+      // 先跑一轮把 system_state 推进到当前时刻：之后的轮次时钟不动就
+      // 幂等返回，推送只能来自「时钟被拨动后的那一轮」
+      clock.advance(1000);
+      await market.advanceToNow();
+      // 断开前拨动时钟：重连补跑的那轮会看到新时刻，执行推送规则
+      clock.advance(60_000);
+      const { rows } = await admin.query<{ pid: number }>(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = $1",
+        [app],
+      );
+      expect(rows).toHaveLength(1);
+      await admin.query("SELECT pg_terminate_backend($1)", [rows[0].pid]);
+      // 断开期间发布：NOTIFY 丢了
+      const job1 = await market.publishJob(publishInput(requester.id, "Fridge move"));
+      // 重连成功（同一 application_name 的连接回来了），补跑推送 job1
+      await vi.waitFor(async () => {
+        expect(await countListenerConnections(app)).toBe(1);
+      });
+      await vi.waitFor(() => expect(pushNotifier.items).toHaveLength(1));
+      expect(
+        pushNotifier.items.map((n) => ({ userId: n.userId, event: n.event })),
+      ).toEqual([{ userId: worker.id, event: { kind: "newJobAvailable", jobId: job1.id } }]);
+      // 断线有日志且不带连接串（脱敏约束）
+      expect(logs.join("\n")).toContain("重连成功");
+      for (const line of logs) {
+        expect(line).not.toContain(withApplicationName(app));
+      }
+
+      // (b) 重连后再发布一张新 Job：NOTIFY → trigger → 推送照常工作
+      clock.advance(60_000);
+      const job2 = await market.publishJob(publishInput(requester.id, "Second fridge"));
+      await vi.waitFor(() => expect(pushNotifier.items).toHaveLength(2));
+      expect(pushNotifier.items[1]?.event).toMatchObject({
+        kind: "newJobAvailable",
+        jobId: job2.id,
+      });
+      // 每个 Job 只推一轮：job1 只有一条
+      expect(
+        pushNotifier.items.filter(
+          (n) => n.event.kind === "newJobAvailable" && n.event.jobId === job1.id,
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await listener.stop();
+      await scheduler.stop();
     }
   });
 });
