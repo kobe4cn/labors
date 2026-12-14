@@ -5,8 +5,9 @@
 // 日志。定位按 #40 人工确认：结构非法整单拒绝（400）；拿不到定位时前端
 // 压根不提交 location.*（或提交空串，视同未提供），照常走完。拍摄时间
 // photoCapturedAt（#555）同是客户端可伪造的输入：解析层只判形状，非法
-// 或个数不齐视同未提供，是否拒绝由 Core 的窗口核对（#409）判；拍摄时
-// 间不回显、不写日志（见 app/core/evidence-rejected.ts 文件头）。
+// 或个数不齐视同未提供，由 Core 判定——缺拍摄时间按 capturedAtMissing
+// 拒（#667）、越界按 capturedOutOfWindow 拒（#409）；拍摄时间不回显、
+// 不写日志（见 app/core/evidence-rejected.ts 文件头）。
 import { normalizeGeoFix } from "../core/geo-fix";
 import { MAX_PHOTOS } from "../core/photo-limits";
 import type { GeoFix, LocalizedText } from "../core/ports";
@@ -44,7 +45,8 @@ export interface EvidenceFieldErrors {
 /**
  * 表单解析出的照片（#555）：字节与 contentType 直通，capturedAt 来自
  * 隐藏字段 photoCapturedAt（客户端 File.lastModified），可能缺省——
- * Core 只认 Date，其余按 outOfWindow 拒（#409）。
+ * 缺省按 capturedAtMissing 拒（#667），其余非 Date 值按 outOfWindow 拒
+ *（#409）。
  */
 export interface UploadedPhoto {
   data: Uint8Array;
@@ -90,7 +92,7 @@ const CAPTURED_AT_FORMAT = /^[0-9]{1,15}$/;
 /**
  * photoCapturedAt 隐藏字段（客户端 File.lastModified 的毫秒串）→ Date：
  * 形状不对（含全角数字、小数、负数、非字符串）一律 undefined，视同未提
- * 供拍摄时间——是否拒绝由 Core 的窗口核对（#409）判，解析层不因此 400。
+ * 供拍摄时间——Core 按 capturedAtMissing 拒（#667），解析层不因此 400。
  */
 export function parseCapturedAtField(raw: unknown): Date | undefined {
   if (typeof raw !== "string") {
@@ -236,7 +238,8 @@ export async function photoBytes(file: File): Promise<{
 /**
  * 非空文件 → Core 的照片输入：字节直通，photoCapturedAt 按序挂上
  * （#555）。隐藏字段的个数与非空文件对不上（客户端没生成 / 篡改）时
- * 整组不挂：仍视同未提供，交给 Core 判定，解析层不因此 400。
+ * 整组不挂：全部视同未提供，Core 按 capturedAtMissing 整单拒绝
+ *（#667），解析层不因此 400。
  */
 async function photoInputs(
   fd: FormData,

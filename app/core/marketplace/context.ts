@@ -109,9 +109,12 @@ export type PhotoUpload =
       contentType?: unknown;
       /**
        * 客户端 File.lastModified，未校验的外部输入，由 checkCapturedAt
-       * 核对（#409）：有效期间是 Grab 时刻到提交时刻 ±10 分钟，越界整单
-       * 拒绝。值可能是任何类型（字符串、数字……），不是 Date 就按
-       * outOfWindow 拒。
+       * 核对（#409）：有效期间是 Grab 时刻到提交时刻 ±10 分钟；签到 /
+       * 完工时缺拍摄时间（含 Uint8Array / string 原始形式）按
+       * capturedAtMissing 整单拒绝（#667），越界按 capturedOutOfWindow
+       * 整单拒绝。值可能是任何类型（字符串、数字……），不是 Date 就按
+       * outOfWindow 拒。打回照片与 Credential 的照片不经这个核对
+       * （credential.ts 也复用本类型），不是所有照片都必须带。
        */
       capturedAt?: unknown;
     };

@@ -90,8 +90,21 @@ const otherOrgAdmin: User = {
   createdAt: NOW,
 };
 
+/**
+ * 测试照片统一带拍摄时间（#666）：取提交那一刻的 clock.now()，一定在
+ * [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内。activeClock 由
+ * setup() 登记；故意越界的用例自带对象形式，不走这里。
+ */
+let activeClock: FakeClock = new FakeClock(NOW);
+const withCapture = (data: Uint8Array | string) => ({
+  // PhotoUpload 对象形式的 data 只能是 Uint8Array：字符串先编码成字节
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: activeClock.now(),
+});
+
 function setup() {
   const clock = new FakeClock(NOW);
+  activeClock = clock;
   const repo = new InMemoryRepository();
   const notifier = new FakeNotifier();
   const store = new InMemoryChatStore();
@@ -181,10 +194,10 @@ async function acceptedAssignment() {
   await ctx.chat.send(worker, ctx.assignment.id, "明天几点到？");
   await ctx.chat.send(requester, ctx.assignment.id, "9 点");
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-    beforePhotos: ["before-photo-bytes"],
+    beforePhotos: [withCapture("before-photo-bytes")],
   });
   await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
   });
   await ctx.marketplace.accept("r1", ctx.assignment.id);
@@ -435,6 +448,18 @@ describe("Organization 的 Member 参与 Assignment 聊天（#106）", () => {
     await expect(chat.list(otherRequester, assignment.id)).rejects.toThrow(
       ChatAccessError,
     );
+  });
+
+  it("Operator 对组织单能查看、不能发送（可见走 canViewAssignment 的同步规则，参与者不含 Operator）", async () => {
+    const { chat, assignment } = await orgGrabbedAssignment();
+    await chat.send(orgMemberM1, assignment.id, "组织单问一下时间");
+
+    const messages = await chat.list(operator, assignment.id);
+    expect(messages.map((m) => m.body.text)).toEqual(["组织单问一下时间"]);
+
+    await expect(
+      chat.send(operator, assignment.id, "运营插话"),
+    ).rejects.toThrow(ChatAccessError);
   });
 
   it("m1 被移除后立即被拒（成员关系实时查，不缓存），移除前的消息保留", async () => {

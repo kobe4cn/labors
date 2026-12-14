@@ -51,6 +51,16 @@ function loaderArgs(
 const PHOTO = new Uint8Array([1, 2, 3]);
 
 /**
+ * 测试照片统一带拍摄时间（#666）：取 workerRouteState 时钟的当前时刻，
+ * 一定在 [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内；故意越界的
+ * 用例自带对象形式，不走这里。
+ */
+const withCapture = (data: Uint8Array | string) => ({
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: workerRouteState.clock!.now(),
+});
+
+/**
  * 一张已托管付款的可抢 Job：seedOpenJob 只落库、不走支付流程（没有
  * REQUESTER → SECURED 的账），收入页的「锁定中」要靠这条托管账才有数，
  * 这里补上（写法同 oweRecovery 的直接记账）。
@@ -79,12 +89,12 @@ async function seedAcceptedAssignment(
   const jobId = await seedFundedJob(slot);
   const grabbed = await marketplace.grab("worker-1", jobId);
   const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [PHOTO],
+    beforePhotos: [withCapture(PHOTO)],
   });
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-1",
     checkedIn.id,
-    { photos: [PHOTO, PHOTO], note: { text: "All done", lang: "en" } },
+    { photos: [withCapture(PHOTO), withCapture(PHOTO)], note: { text: "All done", lang: "en" } },
   );
   const accepted = await marketplace.accept("requester-1", submitted.id);
   return accepted.id;

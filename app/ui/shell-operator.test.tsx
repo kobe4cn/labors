@@ -142,4 +142,13 @@ describe("OperatorShell", () => {
     expect(aside).toContain("w-16");
     expect(aside).toContain("max-lg:w-60");
   });
+
+  it("初始渲染列容器（header + main）不带 inert：浮层未打开时主区域可聚焦（#1150）", () => {
+    const html = renderShell();
+    // 先确认列容器存在，否定断言才不会空过；inert 误写成常量 true 时
+    // SSR 输出会出现 inert=""，这条就会红。
+    const column = html.match(/<div class="flex min-w-0 flex-1 flex-col"[^>]*>/);
+    expect(column).not.toBeNull();
+    expect(column![0]).not.toContain("inert");
+  });
 });

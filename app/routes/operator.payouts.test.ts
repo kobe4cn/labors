@@ -333,6 +333,16 @@ describe("/operator/payouts loader：财务门禁", () => {
   });
 });
 
+/**
+ * 测试照片统一带拍摄时间（#666）：取 state 时钟的当前时刻，一定在
+ * [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内；故意越界的用例
+ * 自带对象形式，不走这里。
+ */
+const withCapture = (data: Uint8Array | string) => ({
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: state.clock!.now(),
+});
+
 /** 在共享的 fake marketplace 上把一单从发布推进到 Acceptance。 */
 async function acceptedJob(
   marketplace: Marketplace,
@@ -352,10 +362,10 @@ async function acceptedJob(
   });
   const assignment = await marketplace.grab(workerId, job.id);
   await marketplace.checkIn(workerId, assignment.id, {
-    beforePhotos: ["before-photo-bytes"],
+    beforePhotos: [withCapture("before-photo-bytes")],
   });
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
   });
   await marketplace.accept("r1", assignment.id);

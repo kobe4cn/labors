@@ -418,7 +418,8 @@ async function runDemoJob(
     new Date(Math.min(start.getTime(), now.getTime() - 50 * 60 * 1000)),
   );
   await marketplace.checkIn(worker, assignment.id, {
-    beforePhotos: [PLACEHOLDER_PNG],
+    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
+    beforePhotos: [{ data: PLACEHOLDER_PNG, capturedAt: clock.now() }],
   });
   if (!reaches(demo.stage, "evidenceSubmitted")) return;
 
@@ -433,7 +434,10 @@ async function runDemoJob(
     evidenceAt(30);
   }
   await marketplace.submitCompletionEvidence(worker, assignment.id, {
-    photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
+    photos: [
+      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
+      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
+    ],
     note: en("All done, photos attached."),
   });
 
@@ -453,7 +457,10 @@ async function runDemoJob(
 
   evidenceAt(15);
   await marketplace.submitCompletionEvidence(worker, assignment.id, {
-    photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
+    photos: [
+      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
+      { data: PLACEHOLDER_PNG, capturedAt: clock.now() },
+    ],
     note: en("Redone as requested."),
   });
   evidenceAt(10);

@@ -86,8 +86,21 @@ function publishInput(requesterId: string): PublishJobInput {
   };
 }
 
+/**
+ * 测试照片统一带拍摄时间（#666）：取提交那一刻的 clock.now()，一定在
+ * [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内。activeClock 由
+ * setup() 登记；故意越界的用例自带对象形式，不走这里。
+ */
+let activeClock: FakeClock = new FakeClock(NOW);
+const withCapture = (data: Uint8Array | string) => ({
+  // PhotoUpload 对象形式的 data 只能是 Uint8Array：字符串先编码成字节
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: activeClock.now(),
+});
+
 async function setup() {
   const clock = new FakeClock(NOW);
+  activeClock = clock;
   const repo = new InMemoryRepository();
   // transitionWithEntries（#331）要原子地改状态 + 记账，内存实现靠这个
   // repo 模拟：写账失败时把状态改回去。
@@ -132,10 +145,10 @@ async function acceptOne(
   });
   const assignment = await marketplace.grab(workerId, job.id);
   await marketplace.checkIn(workerId, assignment.id, {
-    beforePhotos: ["before-photo-bytes"],
+    beforePhotos: [withCapture("before-photo-bytes")],
   });
   await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
   });
   const accepted = await marketplace.accept(requesterId, assignment.id);
@@ -277,10 +290,10 @@ describe("Warranty Claim 流程（createWarrantyClaims）", () => {
     const job = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment = await ctx.marketplace.grab("w1", job.id);
     await ctx.marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx.marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
 

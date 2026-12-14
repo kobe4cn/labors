@@ -248,7 +248,8 @@ export function checkIn(
   location?: GeoFix,
 ): Promise<Assignment> {
   return marketplace().checkIn(workerId, assignmentId, {
-    beforePhotos: [PLACEHOLDER_PNG],
+    // 照片带拍摄时间（#666）：e2e 用真实墙钟，取当前时刻在核对窗口内
+    beforePhotos: [{ data: PLACEHOLDER_PNG, capturedAt: new Date() }],
     ...(location !== undefined ? { location } : {}),
   });
 }
@@ -273,7 +274,10 @@ export function submitEvidence(
   note: LocalizedText = en("All done, photos attached."),
 ): Promise<Assignment> {
   return marketplace().submitCompletionEvidence(workerId, assignmentId, {
-    photos: [PLACEHOLDER_PNG, PLACEHOLDER_PNG],
+    photos: [
+      { data: PLACEHOLDER_PNG, capturedAt: new Date() },
+      { data: PLACEHOLDER_PNG, capturedAt: new Date() },
+    ],
     note,
   });
 }

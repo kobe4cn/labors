@@ -157,6 +157,16 @@ const CHECK_IN_LOCATION = {
   capturedAt: new Date("2027-01-10T07:00:00Z"),
 };
 
+/**
+ * 测试照片统一带拍摄时间（#666）：取 workerRouteState 时钟的当前时刻，
+ * 一定在 [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内；故意越界的
+ * 用例自带对象形式，不走这里。
+ */
+const withCapture = (data: Uint8Array | string) => ({
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: workerRouteState.clock!.now(),
+});
+
 /** 完工凭证定位（晚于签到、早于服务端时钟）。 */
 const EVIDENCE_LOCATION = {
   lat: -36.8491,
@@ -181,14 +191,14 @@ async function seedEvidenceSubmitted(
   });
   const grabbed = await marketplace.grab("worker-1", job.id);
   await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [new Uint8Array([1])],
+    beforePhotos: [withCapture(new Uint8Array([1]))],
     location: CHECK_IN_LOCATION,
   });
   const assignment = await marketplace.submitCompletionEvidence(
     "worker-1",
     grabbed.id,
     {
-      photos: [new Uint8Array([2]), new Uint8Array([3])],
+      photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
       note: { text: "All done.", lang: "en" },
       location: EVIDENCE_LOCATION,
     },
@@ -212,7 +222,7 @@ async function seedPendingVariation(
   });
   const grabbed = await marketplace.grab("worker-1", job.id);
   const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [new Uint8Array([1])],
+    beforePhotos: [withCapture(new Uint8Array([1]))],
     location: CHECK_IN_LOCATION,
   });
   const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
@@ -246,14 +256,14 @@ async function seedRegrabbedEvidenceSubmitted(marketplace: Marketplace) {
     marketplace,
   );
   await marketplace.checkIn("worker-2", assignment.id, {
-    beforePhotos: [new Uint8Array([1])],
+    beforePhotos: [withCapture(new Uint8Array([1]))],
     location: CHECK_IN_LOCATION,
   });
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-2",
     assignment.id,
     {
-      photos: [new Uint8Array([2]), new Uint8Array([3])],
+      photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
       note: { text: "All done.", lang: "en" },
       location: EVIDENCE_LOCATION,
     },
@@ -296,7 +306,7 @@ async function seedReworkSubmitted(
     "worker-1",
     assignment.id,
     {
-      photos: [new Uint8Array([4]), new Uint8Array([5])],
+      photos: [withCapture(new Uint8Array([4])), withCapture(new Uint8Array([5]))],
       note: { text: "Done again.", lang: "en" },
       location: EVIDENCE_LOCATION,
     },
@@ -910,11 +920,11 @@ describe("/requester/jobs/:jobId loader：待验收数据（#239）", () => {
     // checkIn 命令现在直接写新列（#408）：一次交 2 张（种子里
     // seedEvidenceSubmitted 只交 1 张，这里内联种 2 张）。
     const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1]), new Uint8Array([2])],
+      beforePhotos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
       location: CHECK_IN_LOCATION,
     });
     await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
-      photos: [new Uint8Array([3]), new Uint8Array([4])],
+      photos: [withCapture(new Uint8Array([3])), withCapture(new Uint8Array([4]))],
       note: { text: "All done.", lang: "en" },
       location: EVIDENCE_LOCATION,
     });
@@ -1177,14 +1187,14 @@ describe("/requester/jobs/:jobId loader：内容翻译（#807）", () => {
     });
     const grabbed = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     const assignment = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
       {
-        photos: [new Uint8Array([2]), new Uint8Array([3])],
+        photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
         note: { text: "全部完成", lang: "zh-CN" },
         location: EVIDENCE_LOCATION,
       },
@@ -1970,7 +1980,7 @@ async function seedSecondRound(marketplace: Marketplace) {
     "worker-1",
     assignment.id,
     {
-      photos: [new Uint8Array([4]), new Uint8Array([5])],
+      photos: [withCapture(new Uint8Array([4])), withCapture(new Uint8Array([5]))],
       note: { text: "Done again.", lang: "en" },
       location: EVIDENCE_LOCATION,
     },
@@ -2437,7 +2447,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // 用例）：签到时刻落在 [start, end] 且带定位才拿得到 Call-out Fee。
     workerRouteState.clock!.advance(36.5 * 3600_000);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
         lat: -36.8485,
         lng: 174.7633,
@@ -2575,7 +2585,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // seedSecuredCheckedInAssignment({ checkInInWindowWithLocation })。
     workerRouteState.clock!.advance(36.5 * 3600_000);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
         lat: -36.8485,
         lng: 174.7633,
@@ -2765,7 +2775,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
     const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     const proposed = await marketplace.proposeVariation("worker-1", checkedIn.id, {
@@ -2783,7 +2793,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
     const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     const proposed = await marketplace.proposeVariation(
@@ -2945,7 +2955,7 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
     const job = await publishMyJob(marketplace);
     const grabbed = await marketplace.grab("worker-1", job.id);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     await marketplace.proposeVariation("worker-1", grabbed.id, {
@@ -3010,8 +3020,11 @@ describe("/requester/jobs/:jobId loader：Variation 展示数据（#602）", () 
       new Date("2027-01-10T09:00:00Z"),
     );
     expect(claimed).toBeDefined();
+    // claimJob 的 grabbedAt 是 09:00Z，先把时钟拨过 grab，照片拍摄时间
+    //（clock.now()）才落在核对窗口内（#666，见 worker-routes 夹具注释）。
+    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
     await marketplace.checkIn("worker-1", claimed!.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     await marketplace.proposeVariation("worker-1", claimed!.id, {
@@ -3467,7 +3480,7 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
   ) {
     workerRouteState.clock!.advance(36.5 * 3600_000);
     await marketplace.checkIn("worker-1", assignmentId, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
         lat: -36.8485,
         lng: 174.7633,
@@ -3786,7 +3799,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
     const { job, assignment } = await seedAbandonedAndRegrabbed(marketplace);
     const checkedIn = await marketplace.checkIn("worker-2", assignment.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     await marketplace.proposeVariation("worker-2", checkedIn.id, {
@@ -3883,7 +3896,7 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
       const job = await seedOpenJob(workerRouteState.repo!);
       const grabbed = await marketplace.grab("worker-1", job.id);
       await marketplace.checkIn("worker-1", grabbed.id, {
-        beforePhotos: [new Uint8Array([1])],
+        beforePhotos: [withCapture(new Uint8Array([1]))],
         location: CHECK_IN_LOCATION,
       });
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
@@ -4623,14 +4636,14 @@ describe("/requester/jobs/:jobId loader：评分数据（#591）", () => {
     // 别人的评分一个字段也不能漏出去。
     const grabbed = await marketplace.grab("worker-1", theirs.id);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: CHECK_IN_LOCATION,
     });
     const submitted = await marketplace.submitCompletionEvidence(
       "worker-1",
       grabbed.id,
       {
-        photos: [new Uint8Array([2]), new Uint8Array([3])],
+        photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
         note: { text: "All done.", lang: "en" },
         location: EVIDENCE_LOCATION,
       },
@@ -4764,14 +4777,14 @@ describe("/requester/jobs/:jobId action：给 Worker 评分（#590）", () => {
       let assignmentId = grabbed.id;
       if (status !== "grabbed") {
         const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-          beforePhotos: [new Uint8Array([1])],
+          beforePhotos: [withCapture(new Uint8Array([1]))],
         });
         if (status === "evidenceSubmitted") {
           const submitted = await marketplace.submitCompletionEvidence(
             "worker-1",
             checkedIn.id,
             {
-              photos: [new Uint8Array([2]), new Uint8Array([3])],
+              photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
               note: { text: "All done.", lang: "en" },
             },
           );

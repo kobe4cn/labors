@@ -1098,6 +1098,85 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 组织工单的照片对 Member 放行（#1182，票面 Browser check）：admin
+  // Member（requester-1）打开 evidenceSubmitted 的组织工单详情页，验收块
+  // 的开工前照片与完工照片经 /photos/:ref 真取回来（不是撕图占位，
+  // naturalWidth > 0），en / zh-CN 各截一张。非成员与被移出后的 404 由
+  // app/routes/photos.test.ts 覆盖（requester-1 是唯一 admin，移不出去）。
+  test("组织工单详情：Member 的开工前与完工照片能加载（#1182）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Photo Org Ltd");
+    const orgJob = await publishE2eJob(organization.id, "E2E org photo job");
+    const assignment = await grabAndCheckIn("worker-1", orgJob.id);
+    await submitEvidence("worker-1", assignment.id);
+
+    const response = await page.goto(`/requester/jobs/${orgJob.id}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "E2E org photo job" }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Evidence submitted", { exact: true }),
+    ).toBeVisible();
+
+    // 照片数量按夹具（checkIn 1 张开工前、submitEvidence 2 张完工）逐张
+    // 等解码完成：src 是 /photos/:ref 且 naturalWidth > 0（照片路由对
+    // Member 放行的端到端证明）。
+    async function expectPhotosLoaded(locator: Locator, count: number) {
+      await expect(locator).toHaveCount(count);
+      for (const photo of await locator.all()) {
+        await expect(photo).toBeVisible();
+        await expect(photo).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+        await expect
+          .poll(() =>
+            photo.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+          )
+          .toBeGreaterThan(0);
+      }
+    }
+    await expectPhotosLoaded(page.getByAltText("Before start"), 1);
+    await expectPhotosLoaded(page.getByAltText("After completion"), 2);
+    // 整页截图：body 是 h-dvh、内容在内层滚动容器（main）里滚，单靠
+    // fullPage 只截到视口高。截图前把视口临时拉高「最大溢出量」，让标题、
+    // 状态徽章、验收区块与两组照片都在图里，截完恢复。
+    async function fullScreenshot(path: string) {
+      const original = page.viewportSize();
+      const height = await page.evaluate(() => {
+        let overflow = 0;
+        for (const el of document.querySelectorAll("*")) {
+          overflow = Math.max(overflow, el.scrollHeight - el.clientHeight);
+        }
+        return Math.ceil(window.innerHeight + overflow);
+      });
+      await page.setViewportSize({
+        width: original?.width ?? 1280,
+        height: Math.max(height, original?.height ?? 0),
+      });
+      try {
+        await page.screenshot({ path, fullPage: true });
+      } finally {
+        if (original) {
+          await page.setViewportSize(original);
+        }
+      }
+    }
+    await fullScreenshot("test-results/requester-1182-org-photos-en.png");
+
+    // zh-CN 视角：同一页照片 alt 换成中文，同样真加载。
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expectPhotosLoaded(page.getByAltText("开工前"), 1);
+    await expectPhotosLoaded(page.getByAltText("完工后"), 2);
+    await fullScreenshot("test-results/requester-1182-org-photos-zh-CN.png");
+
+    // 切回 en，不把语言偏好漏给后面的步骤（写法同 #767 用例）。
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByAltText("Before start", { exact: true }),
+    ).toHaveCount(1);
+  });
+
   test("worker-1 访问 /requester/jobs：403 错误页", async () => {
     const page = workerPage!;
     await login(page, WORKER_PHONE, "/");
@@ -1319,7 +1398,7 @@ test.describe.serial("主链路", () => {
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await expect(unread).toContainText(
-      `Your job ${jobTitle} has been grabbed.`,
+      `Your job "${jobTitle}" has been grabbed.`,
     );
 
     // #1056：通知列表显示 Job 标题，不出现 jobId 或 UUID 形态的回落
@@ -1364,7 +1443,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
-      page.getByText(`Your job ${jobTitle} has been grabbed.`),
+      page.getByText(`Your job "${jobTitle}" has been grabbed.`),
     ).toBeVisible();
   });
 
@@ -1581,7 +1660,7 @@ test.describe.serial("主链路", () => {
     // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
-      hasText: `New job ${jobTitle} is available to grab.`,
+      hasText: `New job "${jobTitle}" is available to grab.`,
     });
     await expect(newJobRow).toBeVisible();
     const newJobRowText = (await newJobRow.textContent()) ?? "";
@@ -1600,7 +1679,8 @@ test.describe.serial("主链路", () => {
     try {
       await expect(page.locator("header h1")).toHaveText("Notifications");
       await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
-      // #1056：带标题的那一行在 390 宽下同样可见。
+      // #1056：带标题的那一行在 390 宽下同样可见（引号写法即 #1184 的
+      // 断言）。#1148：390 宽的引号浏览器验收证据，en 一张。
       await expect(newJobRow).toBeVisible();
       await page.screenshot({
         path: "test-results/worker-1051-notifications-390.png",
@@ -1608,6 +1688,26 @@ test.describe.serial("主链路", () => {
       await page.screenshot({
         path: "test-results/worker-1056-notifications-390.png",
       });
+      await page.screenshot({
+        path: "test-results/worker-1148-notifications-390-en.png",
+      });
+
+      // #1148（票面 Browser check）：切 zh-CN 后同一行用「」括住标题，
+      // 再截一张；switchLang 只提交表单不等跳转，用中文文案断言等页面
+      // 稳定（写法同 #362 / #383 的用例）。
+      const zhNewJobRow = page.locator("ul li").filter({
+        hasText: `新工单「${jobTitle}」可以抢单。`,
+      });
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      await expect(zhNewJobRow).toBeVisible();
+      await page.screenshot({
+        path: "test-results/worker-1148-notifications-390-zh-CN.png",
+      });
+
+      // 切回英文，不把语言偏好漏给后面的用例（error-pages.spec.ts 也会改
+      // worker-1 的 users.lang，见那边的注释）；等英文文案出现再继续。
+      await switchLang(page, "en", "/worker/notifications");
+      await expect(newJobRow).toBeVisible();
     } finally {
       if (originalViewport) {
         await page.setViewportSize(originalViewport);
@@ -2405,6 +2505,24 @@ test.describe.serial("主链路", () => {
       // #1058：打开后焦点落在浮层里第一个导航项上（键盘用户不用 Tab
       // 走过整页才能到导航）；按 Esc 关闭后浮层隐藏，焦点还给 ☰。
       await expect(nav.getByRole("link").first()).toBeFocused();
+
+      // #1150（拆 2/2）焦点陷阱：Shift+Tab 从第一个链接绕到最后一个，
+      // Tab 回到第一个；连按 Tab 走完所有链接（每按一步焦点都不在 main
+      // 里：列容器 inert + trap 手动处理首尾跳转，焦点不再漏到遮罩下面的
+      // 内容或 root 里的语言切换器），走完回到第一个链接。
+      const linkCount = await nav.getByRole("link").count();
+      const focusedInMain = () =>
+        page.evaluate(() => document.querySelectorAll("main :focus").length);
+      await page.keyboard.press("Shift+Tab");
+      await expect(nav.getByRole("link").last()).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(nav.getByRole("link").first()).toBeFocused();
+      for (let step = 0; step < linkCount; step++) {
+        await page.keyboard.press("Tab");
+        await expect.poll(focusedInMain).toBe(0);
+      }
+      await expect(nav.getByRole("link").first()).toBeFocused();
+
       await page.keyboard.press("Escape");
       await expect(nav).toBeHidden();
       await expect(expandButton).toBeFocused();
@@ -2429,6 +2547,82 @@ test.describe.serial("主链路", () => {
     } finally {
       // playwright.config.ts 只配了 Desktop Chrome：用完改回原视口，
       // 免得影响后面的用例。
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
+  // #1150 护栏（拆 1/2）：1280 宽（lg 及以上）桌面布局不变——侧栏默认
+  // 完整展开、窄屏 ☰ 不可见、遮罩不渲染；宽屏 ☰ 在 w-60 / w-16 间切换，
+  // 焦点不被浮层逻辑抢走、主区域链接仍可聚焦。operator-2 复用上面的登录
+  // 会话；Playwright 默认视口就是 1280，仍显式设置，避免以后改默认值后
+  // 本用例失去意义。宽屏 ☰ 的可访问名称随折叠状态切换，用 /sidebar/ 匹配：
+  // 1280 下窄屏 ☰（lg:hidden）不进可访问性树，任何时候都只匹配宽屏那一个。
+  test("Operator 宽屏 1280：☰ 切换侧栏 w-60 / w-16，不出浮层和遮罩（#1150 护栏）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const desktopToggle = page.getByRole("button", { name: /sidebar/ });
+    const mask = page.locator("div.fixed.inset-0");
+    try {
+      await page.goto("/operator/jobs");
+      const nav = page.getByRole("navigation", {
+        name: "Operator main navigation",
+      });
+      // 默认展开：侧栏完整 240px，宽屏 ☰ aria-expanded=true；窄屏 ☰
+      // 在 1280 下不可见（0 匹配），遮罩只在 mobileOpen 时渲染。
+      await expect(nav).toBeVisible();
+      await expect(desktopToggle).toBeVisible();
+      await expect(desktopToggle).toHaveAttribute("aria-expanded", "true");
+      const box = await nav.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.width).toBeGreaterThan(230);
+      await expect(
+        page.getByRole("button", { name: "Expand sidebar" }),
+      ).toHaveCount(0);
+      await expect(mask).toHaveCount(0);
+
+      // 焦点不被浮层逻辑抢走：焦点放在宽屏 ☰ 上再 Tab，焦点进主区域
+      // 第一个可聚焦元素（状态筛选的第一个链接），不是被拉进侧栏导航。
+      const firstFilterLink = page
+        .getByRole("navigation", { name: "Filter by status" })
+        .getByRole("link")
+        .first();
+      await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(firstFilterLink).toBeFocused();
+
+      // 点宽屏 ☰：收成只剩图标（64px），aria-expanded 变 false，焦点留在
+      // ☰ 上（原生点击行为），没有被浮层逻辑抢进导航；lg 下遮罩依然不渲染。
+      await desktopToggle.click();
+      await expect(desktopToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(desktopToggle).toBeFocused();
+      const collapsed = await nav.boundingBox();
+      expect(collapsed).not.toBeNull();
+      expect(collapsed!.width).toBeLessThan(100);
+      await expect(mask).toHaveCount(0);
+
+      // 折叠后主区域链接仍可聚焦：焦点回 ☰ 再 Tab，仍进主区域。
+      await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(firstFilterLink).toBeFocused();
+
+      // 再点宽屏 ☰：恢复展开（aria-expanded 变 true），宽度回到 240px，
+      // 焦点仍在 ☰ 上，遮罩始终没有出现。
+      await desktopToggle.click();
+      await expect(desktopToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(desktopToggle).toBeFocused();
+      const reopened = await nav.boundingBox();
+      expect(reopened).not.toBeNull();
+      expect(reopened!.width).toBeGreaterThan(230);
+      await expect(mask).toHaveCount(0);
+    } finally {
+      // 失败路径可能停在折叠态：先点回展开再把视口还原（写法同上面
+      // #813 用例），免得影响后面的用例。
+      if ((await desktopToggle.getAttribute("aria-expanded")) === "false") {
+        await desktopToggle.click();
+      }
       if (original) {
         await page.setViewportSize(original);
       }
@@ -4140,6 +4334,19 @@ test.describe.serial("主链路", () => {
   // 的 NZ$12.34 欠款还在，#376 的 Payout 才把它扣掉）。
   test("Recovery 页：general Operator 403（#1026）", async () => {
     const page = operatorPage!;
+    // #1027：general 的侧栏没有 Recovery 入口。403 页走 root
+    // ErrorBoundary、不渲染外壳，所以先在 general 能进的 Job 列表页看导航。
+    await page.goto("/operator/jobs");
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    await expect(
+      nav.getByRole("link", { name: "Credential review" }),
+    ).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Recovery", exact: true }),
+    ).toHaveCount(0);
+
     const response = await page.goto("/operator/recoveries");
     expect(response?.status()).toBe(403);
     await expect(
@@ -4202,7 +4409,27 @@ test.describe.serial("主链路", () => {
       memo: "Recovery for operator recoveries page (e2e fixture)",
     });
 
-    await page.goto("/operator/recoveries");
+    // #1027：从侧栏入口进入（operator-1 在 #374 用例末已登录、停在
+    // Payout 页）。入口唯一，点开后地址变成 /operator/recoveries、
+    // 入口标 aria-current="page"，原来的当前项 Payouts 不再高亮。
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    const recoveryLink = nav.getByRole("link", {
+      name: "Recovery",
+      exact: true,
+    });
+    await expect(recoveryLink).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Payouts & reconciliation" }),
+    ).toHaveAttribute("aria-current", "page");
+    await recoveryLink.click();
+    await expect(page).toHaveURL(/\/operator\/recoveries$/);
+    await expect(recoveryLink).toHaveAttribute("aria-current", "page");
+    await expect(
+      nav.getByRole("link", { name: "Payouts & reconciliation" }),
+    ).not.toHaveAttribute("aria-current", "page");
+
     // worker-2 的行：欠款 NZ$50.00，最新处理是「—」（没有处理记录）。
     const row = page.getByRole("row", { name: /Worker 2/ });
     await expect(row).toBeVisible();
@@ -5243,10 +5470,12 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
     // disputed 的单仍在锁定中（含 #658 带照片发起 Dispute 的那张
-    // NZ$120.00）；欠款已被 #376 的 Payout 扣清：没有「未结 Recovery」这一项。
+    // NZ$120.00；#1182 组织工单照片用例那张 evidenceSubmitted 的
+    // NZ$120.00 也算在内）；欠款已被 #376 的 Payout 扣清：没有「未结
+    // Recovery」这一项。
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
-    await expect(cards.nth(0)).toContainText("NZ$1,130.00");
+    await expect(cards.nth(0)).toContainText("NZ$1,250.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
     await expect(cards.nth(2)).toContainText("Total paid out");
@@ -5274,7 +5503,7 @@ test.describe.serial("主链路", () => {
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
     await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
     await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
-    await expect(worker2.getByText("NZ$1,130.00")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$1,250.00")).toHaveCount(0);
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();

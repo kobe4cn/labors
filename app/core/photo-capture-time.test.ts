@@ -50,7 +50,7 @@ describe("checkCapturedAt 边界", () => {
       expected: "outOfWindow",
     },
     {
-      label: "undefined（本票放行，7/8 接上客户端后改拒）",
+      label: "undefined（签到 / 完工的调用方按 capturedAtMissing 拒，#667）",
       value: undefined,
       expected: "missing",
     },

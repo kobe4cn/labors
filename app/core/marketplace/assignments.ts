@@ -26,7 +26,7 @@ import {
   type ReliabilityAssessment,
   type ReliabilityEvent,
 } from "../reliability";
-import { DEFAULT_TIER_RULES, tierForWorker } from "../tier";
+import { DEFAULT_TIER_RULES, tierForWorkerOnce, type TierMemo } from "../tier";
 import {
   hasPendingVariation,
   isVariationExpired,
@@ -107,13 +107,15 @@ export function isGrabRejectedError(error: unknown): error is GrabRejectedError 
 }
 
 /**
- * 逐张核对照片拍摄时间（#409）：有效期间是 grabbedAt 到服务端当前时刻、
- * 前后各容差 10 分钟（#20 人工决定 Q2）。任一张越界（或值无效）抛
- * EvidenceRejectedError("capturedOutOfWindow")；没有 capturedAt 的照片
- * 本票放行（missing），照片证据 7/8 接上客户端后改拒。核对在定位校验
- * 和上传之前：被拒时不留任何写入。
+ * 逐张核对照片拍摄时间（#409，缺拍摄时间改拒 #667）：有效期间是
+ * grabbedAt 到服务端当前时刻、前后各容差 10 分钟（#20 人工决定 Q2）。
+ * 任一张没有 capturedAt（含 Uint8Array / string 原始形式）抛
+ * EvidenceRejectedError("capturedAtMissing")，越界（或值无效）抛
+ * EvidenceRejectedError("capturedOutOfWindow")：逐张核对、遇到第一张
+ * 不合格就抛，整单只报一个错误码。核对在定位校验和上传之前：被拒时
+ * 不留任何写入。
  */
-function rejectOutOfWindowCapture(
+function rejectInvalidCapture(
   photos: PhotoUpload[],
   window: { grabbedAt: Date; now: Date },
 ): void {
@@ -122,7 +124,11 @@ function rejectOutOfWindowCapture(
       typeof photo === "object" && photo !== null && !(photo instanceof Uint8Array)
         ? photo.capturedAt
         : undefined;
-    if (checkCapturedAt(raw, window) === "outOfWindow") {
+    const verdict = checkCapturedAt(raw, window);
+    if (verdict === "missing") {
+      throw new EvidenceRejectedError("capturedAtMissing");
+    }
+    if (verdict === "outOfWindow") {
       throw new EvidenceRejectedError("capturedOutOfWindow");
     }
   }
@@ -145,18 +151,22 @@ export interface AssignmentCommands {
    * open。界面提示在 #483。#1049 的 openPhase（Priority Window 内
    * Tier 不够、非该 owner 的 Favorite）不由本 core grab 抛：它在命令层
    *（app/auth/commands.ts 的 grab）用 openPhaseAccessFor 判为 waiting
-   * 时抛，同样 Job 保持 open。
+   * 时抛，同样 Job 保持 open。opts.tierMemo（#1050）是命令层传入的
+   * 请求内 Tier 缓存格：命令层开放阶段判定已算过 Tier 时这里复用，
+   * 一次 Grab 整个请求只算一次；不传时现算，行为不变。
    */
   grab(
     workerId: string,
     jobId: string,
-    opts?: { expectedPrice?: Cents },
+    opts?: { expectedPrice?: Cents; tierMemo?: TierMemo },
   ): Promise<Assignment>;
   /**
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
    * 张，#408）：grabbed → checkedIn。0 张抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
-   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
+   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
+   * Uint8Array / string 原始形式）抛 EvidenceRejectedError("capturedAtMissing"，
+   * #667），越界抛
    * EvidenceRejectedError("capturedOutOfWindow")。被拒时不上传、不推进
    * 状态。
    */
@@ -203,7 +213,9 @@ export interface AssignmentCommands {
    * PhotoUpload，最多 MAX_PHOTOS 张）。张数不得少于该 Job 发布时
    * Category 快照的 minPhotos（默认 2，#405），不足抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
-   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
+   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
+   * Uint8Array / string 原始形式）抛 EvidenceRejectedError("capturedAtMissing"，
+   * #667），越界抛
    * EvidenceRejectedError("capturedOutOfWindow")。说明（note）在写库与
    * 上传之前经 validateCompletionNote 校验（#753）：text 须为字符串、
    * trim 后非空、除 TAB/LF/CR 外无控制字符（多行说明放行，口径同
@@ -296,11 +308,14 @@ export interface AssignmentCommands {
    * 是 open 时返回空数组——Job 本来就抢不了，谈不上「不能 Grab 的原因」
    *（grab 照旧交给 claimJob 报错）。评估顺序与 claimJob 原子段内部的
    * 判定顺序不同是有意的（展示优先级 ≠ 占单原子段的先后），不要为了一致
-   * 去改 claimJob（有契约用例锁定）。
+   * 去改 claimJob（有契约用例锁定）。opts.tierMemo（#1050）是命令层
+   * 传入的请求内 Tier 缓存格：同一请求里开放阶段判定已算过 Tier 时这里
+   * 复用；不传时现算，行为不变。
    */
   grabBlockersFor(
     workerId: string,
     jobId: string,
+    opts?: { tierMemo?: TierMemo },
   ): Promise<{ codes: GrabRejectedCode[]; missing?: string[] }>;
 }
 
@@ -370,13 +385,18 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   /**
    * Worker 当前 Tier 的并发上限（#482，grab 与 grabBlockersFor 共用）：
    * tierForWorker 只读一次 listTierRules，顺带带回当前档的规则。
-   * saveTierRules 的 validateTierRules 保证四档齐全，缺档只可能是数据
-   * 异常：退回 DEFAULT_TIER_RULES 里同档的默认上限（不让配置缺失变成
-   * 不设限，Worker 也不会被降档），并记一条固定文案日志（只带档名，
-   * 不含 Worker id / 手机号等个人数据）。
+   * tierMemo（#1050）传入命令层局部新建的请求内缓存格时，同一请求里的
+   * 多次评估（grabBlockersFor + grab）共用一次判定。saveTierRules 的
+   * validateTierRules 保证四档齐全，缺档只可能是数据异常：退回
+   * DEFAULT_TIER_RULES 里同档的默认上限（不让配置缺失变成不设限，
+   * Worker 也不会被降档），并记一条固定文案日志（只带档名，不含
+   * Worker id / 手机号等个人数据）。
    */
-  async function maxConcurrentFor(workerId: string): Promise<number> {
-    const assessment = await tierForWorker(repo, workerId, clock.now());
+  async function maxConcurrentFor(
+    workerId: string,
+    tierMemo?: TierMemo,
+  ): Promise<number> {
+    const assessment = await tierForWorkerOnce(repo, workerId, clock.now(), tierMemo);
     if (assessment.rule === undefined) {
       console.error(
         `tier rule missing for ${assessment.tier}, falling back to default limit`,
@@ -399,6 +419,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
   async function grabBlockersOf(
     workerId: string,
     jobId: string,
+    tierMemo?: TierMemo,
   ): Promise<{ codes: GrabRejectedCode[]; missing?: string[] }> {
     const job = await repo.getJob(jobId);
     // Job 不存在或不是 open：grab 照旧交给 claimJob 报错（不存在 /
@@ -436,7 +457,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         assignment.workerId === workerId &&
         IN_PROGRESS_STATUSES.includes(assignment.status),
     );
-    if (inProgress.length >= (await maxConcurrentFor(workerId))) {
+    if (inProgress.length >= (await maxConcurrentFor(workerId, tierMemo))) {
       codes.push("concurrencyLimit");
     }
     // timeWindowOverlap（#479）：对该 Worker 每条进行中 Assignment 读对应
@@ -496,7 +517,9 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 只把算好的上限交给 claimJob，计数仍在原子段里（ADR 0005）。
       // Tier 按 Grab 时刻的 Credential 有效性判（#491，clock.now()），
       // 规则从仓库实时读（saveTierRules 改过立即生效），不写死默认值。
-      const maxConcurrent = await maxConcurrentFor(workerId);
+      // tierMemo（#1050）：命令层局部新建的请求内缓存格，命令层开放
+      // 阶段判定 / grabBlockersFor 已算过 Tier 时这里复用。
+      const maxConcurrent = await maxConcurrentFor(workerId, opts?.tierMemo);
       // claimJob 在原子段里做完 expectedPrice 比价、Time Window 重叠
       // 检查、并发上限检查与占单：比价抛 GrabRejectedError（code
       // priceChanged，#961/#854，Worker 看到的价格与当前不等）、重叠抛
@@ -543,7 +566,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         throw new EvidenceRejectedError("tooFewPhotos");
       }
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入
-      rejectOutOfWindowCapture(input.beforePhotos, {
+      rejectInvalidCapture(input.beforePhotos, {
         grabbedAt: current.grabbedAt,
         now: clock.now(),
       });
@@ -638,9 +661,10 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       return reliabilityOf(workerId);
     },
 
-    async grabBlockersFor(workerId, jobId) {
+    async grabBlockersFor(workerId, jobId, opts) {
       // 只读评估（#746）：不缓存、不写库、不发通知（多实例约束）。
-      return grabBlockersOf(workerId, jobId);
+      // tierMemo 只活在一个请求里（#1050），不跨请求。
+      return grabBlockersOf(workerId, jobId, opts?.tierMemo);
     },
 
     async proposeVariation(workerId, assignmentId, input) {
@@ -766,7 +790,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
       // Rework 重交可能离 Grab 已好几天，期间只看 grabbedAt 下界，不用
       // Job 的 Time Window。
-      rejectOutOfWindowCapture(input.photos, {
+      rejectInvalidCapture(input.photos, {
         grabbedAt: current.grabbedAt,
         now,
       });

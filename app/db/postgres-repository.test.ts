@@ -1891,11 +1891,24 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
   ) {
     const job = await market.publishJob(publishInput(requesterId));
     const assignment = await market.grab(workerId, job.id);
+    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
     await market.checkIn(workerId, assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [{
+        data: new TextEncoder().encode("before-photo-bytes"),
+        capturedAt: clock.now(),
+      }],
     });
     await market.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [
+        {
+          data: new TextEncoder().encode("after-photo-bytes-1"),
+          capturedAt: clock.now(),
+        },
+        {
+          data: new TextEncoder().encode("after-photo-bytes-2"),
+          capturedAt: clock.now(),
+        },
+      ],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await market.accept(requesterId, assignment.id);
@@ -4288,11 +4301,24 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       },
     });
     const assignment = await market.grab("w1", job.id);
+    // 照片带拍摄时间（#666）：取提交那一刻的 clock.now()，在核对窗口内
     await market.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [{
+        data: new TextEncoder().encode("before-photo-bytes"),
+        capturedAt: clock.now(),
+      }],
     });
     await market.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [
+        {
+          data: new TextEncoder().encode("after-photo-bytes-1"),
+          capturedAt: clock.now(),
+        },
+        {
+          data: new TextEncoder().encode("after-photo-bytes-2"),
+          capturedAt: clock.now(),
+        },
+      ],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await market.accept("r1", assignment.id);
@@ -5549,8 +5575,12 @@ describePg("withdrawAfterRejectedVariation 并发（两个连接，#815）", () 
     const assignment = await market.grab("w1", job.id);
     const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
     clock.set(checkedInAt);
+    // 照片带拍摄时间（#666）：取 clock.now()（= checkedInAt），在核对窗口内
     await market.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [{
+        data: new TextEncoder().encode("before-photo-bytes"),
+        capturedAt: clock.now(),
+      }],
       location: {
         lat: -36.848461,
         lng: 174.763331,
