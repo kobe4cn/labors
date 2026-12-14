@@ -28,6 +28,8 @@ const DETAIL = {
   timeWindowText: "12 Jan 2027, 9:00 am – 11:00 am",
   status: "open" as BadgeStatus,
   taken: false,
+  // #1415：取消 / 过期的单是「无法抢单」（unavailable），与 taken 互斥。
+  unavailable: false,
   myAssignmentId: null as string | null,
   addressSuburb: "Mount Eden",
   addressCity: "Auckland",
@@ -59,6 +61,7 @@ function renderDetail(
   lang: Lang = "en",
   actionData?:
     | { taken: true }
+    | { unavailable: true }
     | { grabRejected: GrabRejectedCode }
     | { grabRejected: "credentialMissing"; missing: string[] },
 ): string {
@@ -90,6 +93,13 @@ function renderDetail(
       }}
     />,
   );
+}
+
+/** 页面里禁用的按钮元素（连文案），供按元素断言：先 toHaveLength(1)
+ *  确认按钮存在且唯一，再看它的文案。匹配的是 disabled 属性本身
+ *（React 渲染成 disabled=""），不会被 class 里的 disabled: 变体误中。 */
+function disabledButtons(html: string): string[] {
+  return html.match(/<button\b[^>]*\sdisabled=""[^>]*>[\s\S]*?<\/button>/g) ?? [];
 }
 
 describe("/worker/jobs/:jobId 渲染（en）", () => {
@@ -276,6 +286,66 @@ describe("/worker/jobs/:jobId 渲染：抢单输给别人（action 409）", () =
     expect(html).not.toContain("Grab this job");
     expect(html).not.toContain("<form");
     expect(html).toContain("disabled");
+  });
+});
+
+// #1415：取消 / 过期的单不是「已被抢走」——按钮原位变禁用的「No longer
+// available / 已无法抢单」。文案按元素断言：先确认禁用按钮存在且唯一，
+// 再看它的文案、断言它不含「已被抢走」。
+describe("/worker/jobs/:jobId 渲染：取消 / 过期，无法抢单（#1415）", () => {
+  it.each(["cancelled", "expired"] as const)(
+    "%s 的单（en，loader 的 unavailable）：唯一的禁用按钮是「No longer available」，不含 Already grabbed，无 form",
+    (status) => {
+      const html = renderDetail({
+        ...DETAIL,
+        taken: false,
+        unavailable: true,
+        status,
+      });
+
+      const buttons = disabledButtons(html);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain("No longer available");
+      expect(buttons[0]).not.toContain("Already grabbed");
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  it("页面打开时还能抢，之后单被取消 / 过期再点（action 409 unavailable，en）：按钮立即变禁用的「No longer available」，不是 Already grabbed，无 form", () => {
+    // loader 重读完成前也不能再显示可点的抢单按钮（同 taken，PR #292）。
+    const html = renderDetail(DETAIL, "en", { unavailable: true });
+
+    const buttons = disabledButtons(html);
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toContain("No longer available");
+    expect(buttons[0]).not.toContain("Already grabbed");
+    expect(html).not.toContain("<form");
+  });
+
+  it.each(["cancelled", "expired"] as const)(
+    "%s 的单（zh-CN，loader 的 unavailable）：唯一的禁用按钮是「已无法抢单」，不含「已被抢走」，无 form",
+    (status) => {
+      const html = renderDetail(
+        { ...DETAIL, taken: false, unavailable: true, status },
+        "zh-CN",
+      );
+
+      const buttons = disabledButtons(html);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]).toContain("已无法抢单");
+      expect(buttons[0]).not.toContain("已被抢走");
+      expect(html).not.toContain("<form");
+    },
+  );
+
+  it("页面打开时还能抢，之后单被取消 / 过期再点（action 409 unavailable，zh-CN）：按钮立即变禁用的「已无法抢单」，不含「已被抢走」", () => {
+    const html = renderDetail(DETAIL, "zh-CN", { unavailable: true });
+
+    const buttons = disabledButtons(html);
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]).toContain("已无法抢单");
+    expect(buttons[0]).not.toContain("已被抢走");
+    expect(html).not.toContain("<form");
   });
 });
 

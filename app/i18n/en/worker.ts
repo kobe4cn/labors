@@ -16,6 +16,8 @@ export default {
   "worker.jobDetail.requiredCredentials": "Required credentials",
   "worker.jobDetail.grab": "Grab this job",
   "worker.jobDetail.taken": "Already grabbed",
+  // 已取消 / 已过期的 Job（#1415）：不是被别人抢走，是这张单没法再抢。
+  "worker.jobDetail.unavailable": "No longer available",
   // 本单 Worker 打开已 Grab 的 Job 详情（#578）：入口替代「已被抢走」
   "worker.jobDetail.viewMyAssignment": "View my assignment",
   "worker.jobDetail.backToList": "Back to jobs",

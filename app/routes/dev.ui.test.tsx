@@ -1,5 +1,5 @@
 // /dev/ui 展示页测试：loader 的语言改从 getLang（用户偏好 / lang cookie，
-// #76）取、生产构建 404（#5 决定 4）、中英文渲染都来自字典（含 8 个状态
+// #76）取、生产构建 404（#5 决定 4）、中英文渲染都来自字典（含 11 个状态
 // 徽章、Requester/Worker 两版价格拆分）。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
@@ -61,6 +61,17 @@ describe("dev/ui meta", () => {
   });
 });
 
+/** 展示页里的徽章元素（StatusBadge 渲染的 span，连 class、图标和文字）：
+ *  页面上只有徽章用 rounded-full。按元素断言用（#1101、#1415）。 */
+function badges(html: string): string[] {
+  return html.match(/<span class="[^"]*rounded-full[^"]*">[\s\S]*?<\/span>/g) ?? [];
+}
+
+/** 徽章元素里的文字（去掉 svg 图标等标签）。 */
+function badgeText(badge: string): string {
+  return badge.replace(/<[^>]+>/g, "");
+}
+
 describe("dev/ui 渲染", () => {
   // 路由组件需要 data router 上下文，createRoutesStub + hydrationData 同步渲染。
   async function renderPage(cookie?: string) {
@@ -76,18 +87,40 @@ describe("dev/ui 渲染", () => {
     );
   }
 
-  it("英文：八个状态徽章各有图标与文字，Evidence submitted 是 warning 色调", async () => {
+  it("英文：十一个状态徽章各有图标与文字，色调与 MASTER.md 第 8 节一致", async () => {
     const html = await renderPage();
 
-    // 展示页里只有徽章用 rounded-full，正好 8 个。
-    expect(html.match(/rounded-full/g)).toHaveLength(8);
-    expect(html).toContain("Evidence submitted");
-    expect(html).toContain("bg-warning-soft");
-    expect(html).toContain("Paid out");
-    expect(html).toContain("Cancelled");
-    // 被打回（rejected）的徽章是「Sent back」（#1259）；先断言它存在且
-    // 唯一，再断言「Rejected」不再出现。
-    expect(html.match(/>Sent back</g)).toHaveLength(1);
+    // 按徽章元素断言（#1415 补上 Expired / Awaiting payment / Payment
+    // failed）：正好 11 个，文字按 BADGE_STATUSES 的顺序，每个都带图标。
+    const items = badges(html);
+    expect(items).toHaveLength(11);
+    expect(items.map(badgeText)).toEqual([
+      "Open",
+      "Grabbed",
+      "Checked in",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+      "Awaiting payment",
+      "Payment failed",
+      "Cancelled",
+      "Expired",
+      "Sent back",
+    ]);
+    for (const item of items) {
+      expect(item).toContain("<svg");
+    }
+    // 色调（MASTER.md 第 8 节）：evidenceSubmitted、pendingPayment 是
+    // warning；cancelled / expired / paymentFailed 是 destructive。
+    const toneOf = (text: string) =>
+      items.find((item) => badgeText(item) === text);
+    expect(toneOf("Evidence submitted")).toContain("bg-warning-soft");
+    expect(toneOf("Awaiting payment")).toContain("bg-warning-soft");
+    expect(toneOf("Cancelled")).toContain("bg-destructive-soft");
+    expect(toneOf("Expired")).toContain("bg-destructive-soft");
+    expect(toneOf("Payment failed")).toContain("bg-destructive-soft");
+    // 被打回（rejected）的徽章是「Sent back」（#1259）：上面按元素的
+    // 文字表里只有这一个；整页不再出现「Rejected」。
     expect(html).not.toContain(">Rejected<");
   });
 
@@ -170,6 +203,20 @@ describe("dev/ui 渲染", () => {
     // 被打回（rejected）的徽章是「被打回」（#1259），不再是「已拒绝」。
     expect(html.match(/>被打回</g)).toHaveLength(1);
     expect(html).not.toContain(">已拒绝<");
+    // 十一个徽章按元素断言文字，含 #1415 补的已过期 / 待付款 / 支付失败。
+    expect(badges(html).map(badgeText)).toEqual([
+      "可抢",
+      "已抢单",
+      "已签到",
+      "已提交完工凭证",
+      "已验收",
+      "已打款",
+      "待付款",
+      "支付失败",
+      "已取消",
+      "已过期",
+      "被打回",
+    ]);
     expect(html).toContain("工单价格");
     expect(html).toContain("平台服务费");
     expect(html).toContain("合计应付");

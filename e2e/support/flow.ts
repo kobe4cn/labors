@@ -223,6 +223,16 @@ export function changeE2eJobPrice(
   );
 }
 
+/** Requester 在 Grab 前取消 Job（#1415 的「无法抢单」用例）：走真实
+ *  cancelJob（open → cancelled，退款经 fake 网关、账本补记），不直接写
+ *  jobs 表。 */
+export function cancelE2eJob(
+  requesterId: string,
+  jobId: string,
+): Promise<Job> {
+  return marketplace().cancelJob(requesterId, jobId);
+}
+
 /** Worker 按一口价 Grab（先到先得）：Job open → Assignment grabbed。 */
 export function grab(workerId: string, jobId: string): Promise<Assignment> {
   return marketplace().grab(workerId, jobId);
