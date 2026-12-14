@@ -8,9 +8,14 @@
 // 在 URL 上拼 setup_intent_client_secret（同付款页的付款控件）。成功后把
 // setupIntent.id 交给页面提交 intent=confirm——绑不绑以服务端查到的
 // SetupIntent 为准，这里不推进任何状态。Stripe 返回的错误原样显示在表单里
-// （它自己的文案，不含 id）；没有文案时回落字典的绑定失败提示。loadStripe
-// 必须放在组件里（useState 初始化函数）：`npm run build` 会静态执行路由
-// 模块，模块顶层的 promise 或模块级缓存就成了跨请求状态。SSR 安全：
+// （它自己的文案，不含 id）；没有文案时回落字典的绑定失败提示。
+// Stripe.js 只在用户点了「绑定」、表单真正渲染之后才加载：@stripe/stripe-js
+// 的默认入口一被 import 就往页面插 Stripe.js 的 <script>（模块顶层发往
+// 第三方的请求，模块级还缓存着一个 promise），而本组件被页面模块静态
+// import，打开付款方式页就会触发。所以 loadStripe 取自 pure 入口（调用时
+// 才加载，模块顶层没有副作用），放进组件的 useState 初始化函数——`npm run
+// build` 会静态执行路由模块，模块顶层的 promise 或模块级缓存就成了跨请求
+// 状态。Stripe 类型仍从主入口取（type-only，不留运行时导入）。SSR 安全：
 // loadStripe 在服务端 resolve 为 null，Elements 用异步 promise 渲染、
 // 客户端 effect 里再接上（react-stripe-js 的约定）。
 import { useState } from "react";
@@ -20,7 +25,7 @@ import {
   useElements,
   useStripe,
 } from "@stripe/react-stripe-js";
-import { loadStripe } from "@stripe/stripe-js";
+import { loadStripe } from "@stripe/stripe-js/pure";
 import type { Stripe, StripeElements } from "@stripe/stripe-js";
 
 import type { Lang } from "../i18n";

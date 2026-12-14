@@ -1,17 +1,20 @@
 // StripeSetupForm 渲染与确认逻辑测试（#1319，#1124 拆 4/5）：mock 掉 Stripe
 // 两个包（沙箱不联网，门槛也不配密钥），锁住渲染接线与 confirmStripeSetup：
+// Stripe.js 走 pure 入口（默认入口一被 import 就加载 Stripe.js，打开页面
+// 就向第三方发请求；见 conventions 里对默认入口的检查）、
 // loadStripe 只在组件内调用（模块顶层调用会让下面的调用次数变成 2）、
 // Elements 的 options 带 clientSecret 与 locale 且不传 appearance（no-raw-
 // colors）、提交 / 取消按钮文案走字典、confirmStripeSetup 走
 // redirect: "if_required" 并从 setupIntent.id 取 id。浏览器里的提交路径
 // 要真 Stripe.js（沙箱联不上，完整绑定流程由路由测试覆盖）。
+import { readFile } from "node:fs/promises";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 // 被 vi.mock 拦下：loadStripe 是 mock 函数，类型上仍按包的类型导出。
-import { loadStripe } from "@stripe/stripe-js";
+import { loadStripe } from "@stripe/stripe-js/pure";
 
-vi.mock("@stripe/stripe-js", () => ({
+vi.mock("@stripe/stripe-js/pure", () => ({
   loadStripe: vi.fn(() => Promise.resolve({ _fakeStripe: true })),
 }));
 
@@ -66,6 +69,22 @@ describe("StripeSetupForm", () => {
     expect(html).toContain("data-payment-element");
     // appearance 带色值会违反 no-raw-colors：Stripe 默认主题，不传。
     expect(html).not.toContain("appearance");
+  });
+
+  it("Stripe.js 取自 pure 入口：默认入口一被 import 就加载 Stripe.js，打开付款方式页就会向第三方发请求", async () => {
+    // 加载 Stripe.js 的副作用只在浏览器里发生，这里核对源码里的导入入口：
+    // 运行时导入只能是 /pure，主入口只留 type-only 导入（编译后不留）。
+    const source = await readFile(
+      new URL("./stripe-setup-form.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(source).toContain('from "@stripe/stripe-js/pure"');
+    const mainEntryImports = source.match(
+      /^import (type )?[^;]* from "@stripe\/stripe-js";$/gm,
+    );
+    expect(mainEntryImports).toEqual([
+      'import type { Stripe, StripeElements } from "@stripe/stripe-js";',
+    ]);
   });
 
   it.each([
