@@ -42,7 +42,8 @@
 //   orderDisputeRework（#548，Rework 裁决，两种 Operator 权限都能调，
 //   立即退回返工、不动钱）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
-//   listPayouts / getLedger / grantAdditionalBonus（#1018，发放即写
+//   listPayouts / previewPayout / getPayoutBatch / listPayoutLines（#1309，
+//   只读查询）/ getLedger / grantAdditionalBonus（#1018，发放即写
 //   账本）/ guaranteeWarrantyClaim（#331，Guarantee
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
@@ -152,6 +153,7 @@ import {
 } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
+import type { PayoutPlanLine } from "../core/payout-summary";
 import { jobViewFor } from "../core/job-view";
 import {
   GrabRejectedError,
@@ -183,6 +185,7 @@ import type {
   OrganizationMember,
   PaymentMethodSummary,
   Payout,
+  PayoutBatchLine,
   User,
   UserRole,
 } from "../core/ports";
@@ -578,6 +581,20 @@ export interface Commands {
   advanceToNow(): Promise<void>;
   /** 财务 Operator（ADR 0006）查已发生的 Payout。 */
   listPayouts(): Promise<Payout[]>;
+  /**
+   * 财务 Operator 的三个只读查询（#1309，ADR 0015）：打款预览（这次
+   * runPayout 会入批的行 + 有应付但没有银行账户的 Worker）、一个批次和
+   * 它的批次行（批次不存在时 undefined）、全部批次行。预览只是调用
+   * 那一刻的快照，runPayout 在锁内重算，以锁内的为准。
+   */
+  previewPayout(): Promise<{
+    lines: PayoutPlanLine[];
+    missingBankAccount: string[];
+  }>;
+  getPayoutBatch(
+    id: string,
+  ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
+  listPayoutLines(): Promise<PayoutBatchLine[]>;
   /** 财务 Operator（ADR 0006）查账本。 */
   getLedger(): Promise<LedgerEntry[]>;
   /**
@@ -1593,6 +1610,18 @@ export function commandsFor(
     async listPayouts() {
       denyIfNotFinance();
       return marketplace.listPayouts();
+    },
+    async previewPayout() {
+      denyIfNotFinance();
+      return marketplace.previewPayout();
+    },
+    async getPayoutBatch(id) {
+      denyIfNotFinance();
+      return marketplace.getPayoutBatch(id);
+    },
+    async listPayoutLines() {
+      denyIfNotFinance();
+      return marketplace.listPayoutLines();
     },
     async getLedger() {
       denyIfNotFinance();

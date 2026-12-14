@@ -449,6 +449,23 @@ const FORBIDDEN_CELLS: Array<{
     roles: ["requester", "worker"],
     call: (c) => c.listPayouts(),
   },
+  // 财务的三个只读查询（#1309）：空账本下都照常 resolve（不抛错），
+  // 403 只能来自角色检查。
+  {
+    command: "previewPayout",
+    roles: ["requester", "worker"],
+    call: (c) => c.previewPayout(),
+  },
+  {
+    command: "getPayoutBatch",
+    roles: ["requester", "worker"],
+    call: (c) => c.getPayoutBatch("no-such-batch"),
+  },
+  {
+    command: "listPayoutLines",
+    roles: ["requester", "worker"],
+    call: (c) => c.listPayoutLines(),
+  },
   {
     command: "getLedger",
     roles: ["requester", "worker"],
@@ -1652,7 +1669,7 @@ describe("命令门面的角色收口", () => {
     expect(summary).not.toHaveBeenCalled();
   });
 
-  it("runPayout、advanceToNow、listPayouts、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {
+  it("runPayout、advanceToNow、listPayouts、previewPayout、getPayoutBatch、listPayoutLines、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {
     const { marketplace } = setup();
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
@@ -1665,10 +1682,18 @@ describe("命令门面的角色收口", () => {
       NothingToPayError,
     );
     await expect(financeOperator.listPayouts()).resolves.toHaveLength(0);
+    // 三个只读查询原样返回 core 的结果（空账本：没有可入批的行、没有
+    // 缺银行账户的 Worker、没有批次行；批次不存在是 undefined）。
+    await expect(financeOperator.previewPayout()).resolves.toEqual({
+      lines: [],
+      missingBankAccount: [],
+    });
+    await expect(financeOperator.getPayoutBatch("no-such-batch")).resolves.toBeUndefined();
+    await expect(financeOperator.listPayoutLines()).resolves.toEqual([]);
     await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
   });
 
-  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
+  it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / previewPayout / getPayoutBatch / listPayoutLines / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
     const { marketplace, warrantyClaims } = setup();
     // USERS.operator 没设 operatorPermission：两种普通运营只差有没有键。
     // 门面带全第四个参数：403 只能来自财务检查，不是「未接 WarrantyClaims」。
@@ -1692,6 +1717,15 @@ describe("命令门面的角色收口", () => {
       await expectForbidden("未设权限 Operator 调 listPayouts", () =>
         commands.listPayouts(),
       );
+      await expectForbidden("Operator 调 previewPayout", () =>
+        commands.previewPayout(),
+      );
+      await expectForbidden("Operator 调 getPayoutBatch", () =>
+        commands.getPayoutBatch("payout-1"),
+      );
+      await expectForbidden("Operator 调 listPayoutLines", () =>
+        commands.listPayoutLines(),
+      );
       await expectForbidden("Operator 调 getLedger", () =>
         commands.getLedger(),
       );
@@ -1707,6 +1741,108 @@ describe("命令门面的角色收口", () => {
       // advanceToNow 不分权限：去掉财务判断时这行不能跟着变 403。
       await expect(commands.advanceToNow()).resolves.toBeUndefined();
     }
+  });
+
+  it("财务的三个只读查询 previewPayout / getPayoutBatch / listPayoutLines：空值、脏权限（大小写不同 / 带空格 / 未知值）与 Worker / Requester 一律 403（#1309）", async () => {
+    const { repo, marketplace } = setup();
+    // 造出三个查询都查得到的数据：一位有银行账户的 Worker（入批）、一位
+    // 没有银行账户的 Worker（预览里列为缺银行账户）和一个已建好的批次。
+    // 非财务身份若漏过门禁会带着数据 resolve（不是抛别的错），这条测试
+    // 才守得住。
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    await saveWorkerBankAccountFixture(repo, "worker-1", NOW);
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: "PLATFORM",
+      to: "PAYABLE:worker-1",
+      amount: 10_000,
+      memo: "Payable (test fixture)",
+    });
+    await repo.appendLedgerEntry({
+      at: NOW,
+      from: "PLATFORM",
+      to: "PAYABLE:worker-2",
+      amount: 5_500,
+      memo: "Payable (test fixture)",
+    });
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    // 基准：财务查得到预览（入批行 + 缺银行账户）。
+    expect(await financeOperator.previewPayout()).toEqual({
+      lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      missingBankAccount: ["worker-2"],
+    });
+    const payout = await financeOperator.runPayout();
+    const ledgerAfter = await repo.listLedgerEntries();
+    const lines = await financeOperator.listPayoutLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      payoutId: payout.id,
+      workerId: "worker-1",
+      amount: 10_000,
+      status: "pending",
+    });
+    const batch = await financeOperator.getPayoutBatch(payout.id);
+    expect(batch?.payout.id).toBe(payout.id);
+    expect(batch?.lines).toEqual(lines);
+
+    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
+    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
+    const denied = [
+      ["general", { ...USERS.operator, operatorPermission: "general" }],
+      ["未设权限", USERS.operator],
+      ["null", { ...USERS.operator, operatorPermission: null as never }],
+      [
+        "大写 FINANCE",
+        { ...USERS.operator, operatorPermission: "FINANCE" as never },
+      ],
+      [
+        "大小写不同",
+        { ...USERS.operator, operatorPermission: "Finance" as never },
+      ],
+      [
+        "带空格",
+        { ...USERS.operator, operatorPermission: " finance " as never },
+      ],
+      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
+      ["Worker", USERS.worker],
+      ["Requester", USERS.requester],
+      // 纵深防御：即使非 Operator 身上带了 finance 权限也一律 403
+      [
+        "带 finance 的 Worker",
+        { ...USERS.worker, operatorPermission: "finance" as never },
+      ],
+      [
+        "带 finance 的 Requester",
+        { ...USERS.requester, operatorPermission: "finance" as never },
+      ],
+    ] as const;
+    for (const [label, user] of denied) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden(`${label} 调 previewPayout`, () =>
+        commands.previewPayout(),
+      );
+      await expectForbidden(`${label} 调 getPayoutBatch`, () =>
+        commands.getPayoutBatch(payout.id),
+      );
+      await expectForbidden(`${label} 调 listPayoutLines`, () =>
+        commands.listPayoutLines(),
+      );
+    }
+    // 三个都是只读查询：被拒的调用跑完之后批次行与账本一条都不多。
+    expect(await repo.listPayoutLines()).toEqual(lines);
+    expect(await repo.listLedgerEntries()).toEqual(ledgerAfter);
+    // worker-1 的应付已入批：预览里只剩缺银行账户的 worker-2。
+    expect(await financeOperator.previewPayout()).toEqual({
+      lines: [],
+      missingBankAccount: ["worker-2"],
+    });
   });
 
   it("非财务 Operator 取消真实处于 assigned 的另派返修单：403，返修单仍是 assigned、Claim 仍是 reassigned（#759 验收 3）", async () => {
@@ -2145,6 +2281,12 @@ describe("命令门面的角色收口", () => {
     const accepted = await requester.accept(assignment.id);
     expect(accepted.status).toBe("accepted");
 
+    // 打款前的预览（#1309）：worker-1 有银行账户，这一单会入批。
+    expect(await financeOperator.previewPayout()).toEqual({
+      lines: [{ workerId: "worker-1", payable: 10_000, recovered: 0, amount: 10_000 }],
+      missingBankAccount: [],
+    });
+
     const payout = await financeOperator.runPayout();
     expect(payout.operatorId).toBe("operator-1");
     // 建的是「待转账」批次：明细在批次行里，带收款账户快照（#1308）。
@@ -2159,6 +2301,21 @@ describe("命令门面的角色收口", () => {
         accountNumber: bankAccount.accountNumber,
       }),
     ]);
+    // 命令层的只读查询原样委托 core（#1309）：批次与行、全部批次行、
+    // 入批后的预览（PAYABLE 已转出，可入批行为空）。
+    expect(await financeOperator.getPayoutBatch(payout.id)).toEqual(
+      await marketplace.getPayoutBatch(payout.id),
+    );
+    expect(await financeOperator.listPayoutLines()).toEqual(
+      await marketplace.listPayoutLines(),
+    );
+    expect((await financeOperator.listPayoutLines()).map((line) => [line.workerId, line.status])).toEqual([
+      ["worker-1", "pending"],
+    ]);
+    expect(await financeOperator.previewPayout()).toEqual({
+      lines: [],
+      missingBankAccount: [],
+    });
   });
 
   it("Acceptance 后本单 Worker 的 getJob 只剩 Suburb 和城市，本单 Requester 和 Operator 仍是完整地址（AC3）", async () => {
