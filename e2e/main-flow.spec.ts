@@ -1098,11 +1098,6 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // 组织工单的照片对 Member 放行（#1182，票面 Browser check）：admin
-  // Member（requester-1）打开 evidenceSubmitted 的组织工单详情页，验收块
-  // 的开工前照片与完工照片经 /photos/:ref 真取回来（不是撕图占位，
-  // naturalWidth > 0），en / zh-CN 各截一张。非成员与被移出后的 404 由
-  // app/routes/photos.test.ts 覆盖（requester-1 是唯一 admin，移不出去）。
   // 未授权 Member 与组织单的改价（#1038 决定 B、#1137 拆 3/3）：普通成员
   // （付款上限为 NULL）打开组织工单详情页能看到改价表单（非成员是 404，
   // #767 已锁）；降价照常成功——命令层对降价不查上限，提交 302 回本页、
@@ -1169,6 +1164,11 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 组织工单的照片对 Member 放行（#1182，票面 Browser check）：admin
+  // Member（requester-1）打开 evidenceSubmitted 的组织工单详情页，验收块
+  // 的开工前照片与完工照片经 /photos/:ref 真取回来（不是撕图占位，
+  // naturalWidth > 0），en / zh-CN 各截一张。非成员与被移出后的 404 由
+  // app/routes/photos.test.ts 覆盖（requester-1 是唯一 admin，移不出去）。
   test("组织工单详情：Member 的开工前与完工照片能加载（#1182）", async () => {
     const page = requesterPage!;
     const organization = await seedE2eOrganization("E2E Photo Org Ltd");
