@@ -1965,7 +1965,7 @@ describe("命令门面的角色收口", () => {
     // #1125 起以 org 名义发布要 Organization 已绑定付款方式（否则 409）：
     // 写法同下面 orgWithMemberB 的绑定。
     await repo.setOrganizationStripeCustomer(org.id, "cus_test_org");
-    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org", null);
     const member = commandsFor(
       { ...USERS.requester, id: "requester-2", phone: "+64210000011" },
       marketplace,
@@ -5738,7 +5738,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     // helper 一并绑好，不影响本文件的既有用例。先有 Customer 才能写付款
     // 方式（#1120 的仓库约束）。
     await repo.setOrganizationStripeCustomer(org.id, "cus_test_org");
-    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org");
+    await repo.setOrganizationPaymentMethod(org.id, "pm_test_org", null);
     const b = commandsFor(userB, marketplace, organizations, warrantyClaims);
     return {
       repo,
@@ -6646,6 +6646,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await repo.setOrganizationPaymentMethod(
       org.id,
       payments.setupIntents.get(intentId)!.paymentMethodId!,
+      null,
     );
     expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
       type: "card",
@@ -6871,6 +6872,82 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(await repo.getOrganization(org.id)).toEqual(before);
     expect(attach).toHaveBeenCalledTimes(0);
     expect(detach).toHaveBeenCalledTimes(0);
+  });
+
+  // #1318：两个管理员同时替换付款方式，后到的一方带旧值作条件的写库
+  // 不成功。命令层把它报成 400（PaymentMethodSetupRejectedError 的既有
+  // 映射），不是 500；库保持在并发方写入的值，只收回本次的新付款方式。
+  it("确认绑定撞上并发替换（#1318）：400，库是并发方写入的付款方式，在用的不被解绑，只 detach 本次的新付款方式；响应不带 pm_ / cus_", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await organizations.register(USERS.requester, {
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    /** 发起并完成一条 SetupIntent，返回 id 与挂上的付款方式 id。 */
+    const completedSetup = async (last4: string) => {
+      await a.startOrganizationPaymentMethodSetup(org.id);
+      const intentId = [...payments.setupIntents.keys()].at(-1)!;
+      await payments.completeSetupIntent(intentId, {
+        type: "card",
+        brand: "visa",
+        last4,
+      });
+      return {
+        intentId,
+        paymentMethodId: payments.setupIntents.get(intentId)!.paymentMethodId!,
+      };
+    };
+    const first = await completedSetup("4242");
+    await a.confirmOrganizationPaymentMethodSetup(org.id, first.intentId);
+    const stale = await repo.getOrganization(org.id);
+    const other = await completedSetup("0002");
+    const mine = await completedSetup("0003");
+    expect(other.paymentMethodId).not.toBe(first.paymentMethodId);
+    expect(mine.paymentMethodId).not.toBe(other.paymentMethodId);
+    // 并发方带着同一个旧值先写了库；本次命令读到的仍是写之前的快照。
+    vi.spyOn(repo, "getOrganization").mockImplementationOnce(async () => {
+      await repo.setOrganizationPaymentMethod(
+        org.id,
+        other.paymentMethodId,
+        first.paymentMethodId,
+      );
+      return stale;
+    });
+    const detach = vi.spyOn(payments, "detachPaymentMethod");
+
+    const rejected: unknown = await a
+      .confirmOrganizationPaymentMethodSetup(org.id, mine.intentId)
+      .catch((caught: unknown) => caught);
+
+    // 400（不是 500）：响应里不带付款方式 / Customer id。
+    const status = (rejected as { init?: ResponseInit }).init?.status;
+    expect(status).toBe(400);
+    const serialized = JSON.stringify(rejected);
+    expect(serialized).toContain("400");
+    expect(serialized).not.toContain("pm_");
+    expect(serialized).not.toContain("cus_");
+    // 库里是并发方写入的值，它仍挂在 Customer 上、没被解绑。
+    const customerId = await repo.getOrganizationStripeCustomerId(org.id);
+    expect((await repo.getOrganization(org.id))?.paymentMethod).toEqual({
+      customerId,
+      paymentMethodId: other.paymentMethodId,
+    });
+    expect(
+      await payments.getPaymentMethodCustomerId(other.paymentMethodId),
+    ).toBe(customerId);
+    // 只收回本次的新付款方式：detach 恰好 1 次，参数是它。
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledWith(mine.paymentMethodId);
+    expect(
+      await payments.getPaymentMethodCustomerId(mine.paymentMethodId),
+    ).toBeUndefined();
+    // 用户刷新后看到的是并发方绑定的那张卡。
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toEqual({
+      type: "card",
+      brand: "visa",
+      last4: "0002",
+    });
   });
 
   it("命令层的 id 校验：NUL 和非字符串各一条走完整路径，一律 403、不落库、不扣款（AC3）", async () => {

@@ -128,10 +128,16 @@ export interface OrganizationRepository {
    * 条件 UPDATE。该 Organization 还没有 Customer id 时拒绝写（false，
    * 不落任何改动）——付款方式必须挂在 Customer 上。解绑 null 只清
    * payment_method，不动 Customer。
+   *
+   * expectedPrevious 是调用方读到的旧值（#1318，必填：null 表示读到
+   * 「未绑定」）。库里当前值与它不同（并发方已经换过或解绑）时返回
+   * false、不落任何改动——调用方据此收回自己这一侧已经做了的事，不会
+   * 把并发方写入的值盖掉。新旧值相同时条件照常成立。
    */
   setOrganizationPaymentMethod(
     orgId: string,
     paymentMethodId: string | null,
+    expectedPrevious: string | null,
   ): Promise<boolean>;
   /**
    * 只读 Organization 已存的 Stripe Customer id（#1241，ADR 0010）：
