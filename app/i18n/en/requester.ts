@@ -202,6 +202,12 @@ export default {
     "This is already the current price.",
   "requester.jobDetail.changePrice.error.priceIncreaseUnavailable":
     "Online payment isn't open yet, so the price can't be increased. You can lower the price or cancel the job.",
+  // 以 Organization 名义加价的权限与上限（#1038 决定 B、#867）：403 与
+  // 400 各一条，不显示具体上限金额以外的组织信息。
+  "requester.jobDetail.changePrice.error.paymentNotAuthorized":
+    "You don't have permission to use the Organization's payment method to raise the price.",
+  "requester.jobDetail.changePrice.error.paymentLimitExceeded":
+    "Raising the price would exceed your per-job payment limit for the Organization.",
   "requester.jobDetail.cancelJob.submit": "Cancel job",
   "requester.jobDetail.cancelJob.confirmTitle": "Cancel this job",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。

@@ -1103,6 +1103,72 @@ test.describe.serial("主链路", () => {
   // 的开工前照片与完工照片经 /photos/:ref 真取回来（不是撕图占位，
   // naturalWidth > 0），en / zh-CN 各截一张。非成员与被移出后的 404 由
   // app/routes/photos.test.ts 覆盖（requester-1 是唯一 admin，移不出去）。
+  // 未授权 Member 与组织单的改价（#1038 决定 B、#1137 拆 3/3）：普通成员
+  // （付款上限为 NULL）打开组织工单详情页能看到改价表单（非成员是 404，
+  // #767 已锁）；降价照常成功——命令层对降价不查上限，提交 302 回本页、
+  // 价格更新、不冒 ErrorBoundary（票面「同一人降价照常成功」的页面视角）。
+  // 加价方向的 403（未授权）/ 400（超本人上限）字段提示到不了 e2e：e2e
+  // 跑的是生产构建，网关开关按 #520 关着，加价在进命令层之前就被 #590 的
+  // 「加价不可用」前后端一致拦下（上面 #767 的改价是降价，不受此限）。
+  // 这两条提示由单元测试（app/routes/requester.jobs.$jobId.test.ts，页面
+  // 与 .data 两种请求）与 dev 环境的浏览器验收覆盖；这里顺带锁定成员
+  // 视角的加价拦截与禁用提交，价格保持原样。
+  test("Organization 单：未授权 Member 能打开改价表单，加价被网关开关拦下，降价照常（#1038 决定 B）", async ({
+    browser,
+  }) => {
+    const organization = await seedE2eOrganization("E2E Gate Org Ltd");
+    // 手机号避开 0…96（后面 #1065 免责退出的 Worker 用它，一场 e2e 手机
+    // 号唯一）与 0…97/98/99（前面用例已占）。
+    const member = await repo.createUser({
+      phone: "+64210000095",
+      role: "requester",
+    });
+    await repo.addOrganizationMember({
+      orgId: organization.id,
+      userId: member.id,
+      role: "member",
+    });
+    const orgJob = await publishE2eJob(
+      organization.id,
+      "E2E org payment gate job",
+    );
+
+    const context = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const page = await context.newPage();
+    try {
+      await login(page, "+64210000095", "/");
+      await page.goto(`/requester/jobs/${orgJob.id}`);
+      await expect(
+        page.getByRole("button", { name: "Update price" }),
+      ).toBeVisible();
+
+      // 加价方向：输入更高的价格立即出现「加价不可用」的字段提示、提交
+      // 按钮禁用（客户端判定与 action 同一判定，成员视角同个人单），
+      // 点不出去、价格不动。
+      await page.getByLabel("New job price").fill("130");
+      await expect(
+        page.getByText(
+          "Online payment isn't open yet, so the price can't be increased. You can lower the price or cancel the job.",
+        ),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Update price" }),
+      ).toBeDisabled();
+
+      // 降价方向：未授权的普通成员降价不查上限（#1038 决定 B），提交
+      // 成功回本页，价格明细按新价更新（写法同上面 #767 的改价）。
+      await page.getByLabel("New job price").fill("110");
+      await page.getByRole("button", { name: "Update price" }).click();
+      await expect(
+        page.getByText("Job price", { exact: true }).first().locator(".."),
+      ).toContainText("NZ$110.00");
+    } finally {
+      await context.close();
+    }
+  });
+
   test("组织工单详情：Member 的开工前与完工照片能加载（#1182）", async () => {
     const page = requesterPage!;
     const organization = await seedE2eOrganization("E2E Photo Org Ltd");
