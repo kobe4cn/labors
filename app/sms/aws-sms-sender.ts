@@ -79,15 +79,18 @@ export class SmsSendError extends Error {
 }
 
 /**
- * AWS 短信适配器（#668）：走共享短代码池（OriginationIdentity 从
- * AWS_SMS_ORIGINATION_IDENTITY 读），验证码一类的事务短信用
- * TRANSACTIONAL 优先级。phone 由调用方保证是 E.164。
+ * AWS 短信适配器（#668）：验证码一类的事务短信用 TRANSACTIONAL 优先级。
+ * phone 由调用方保证是 E.164。
+ * originationIdentity 可选（#1454，#1302）：新西兰只能用短代码，沙箱阶段
+ * 没有专用的 origination identity，所以没配 AWS_SMS_ORIGINATION_IDENTITY 时
+ * 请求里不带 OriginationIdentity 这个键（不是传 undefined），走共享池；
+ * 配了就照传。trim 由组装方（getServerSmsSender）做。
  * 不打日志：号码和内容（验证码）不进日志。
  */
 export class AwsSmsSender implements SmsSender {
   constructor(
     private readonly client: SmsLikeClient,
-    private readonly originationIdentity: string,
+    private readonly originationIdentity?: string,
   ) {}
 
   async sendSms(phone: string, message: string): Promise<void> {
@@ -96,7 +99,9 @@ export class AwsSmsSender implements SmsSender {
         new SendTextMessageCommand({
           DestinationPhoneNumber: phone,
           MessageBody: message,
-          OriginationIdentity: this.originationIdentity,
+          ...(this.originationIdentity === undefined
+            ? {}
+            : { OriginationIdentity: this.originationIdentity }),
           MessageType: "TRANSACTIONAL",
         }),
       );
