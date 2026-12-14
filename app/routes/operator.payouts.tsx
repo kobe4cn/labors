@@ -10,9 +10,13 @@ import { useState } from "react";
 import { data, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
 
-import { commandsFor } from "../auth/commands";
+import { commandsFor, type Commands } from "../auth/commands";
 import { requireOperator } from "../auth/session.server";
-import { rejectCrossSitePost } from "../http.server";
+import {
+  isAdditionalBonusInputError,
+  MAX_ADDITIONAL_BONUS_REASON_LENGTH,
+  parseAdditionalBonusAmount,
+} from "../core/additional-bonus";
 import type { Cents } from "../core/money";
 import {
   getServerMarketplace,
@@ -20,6 +24,10 @@ import {
 } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
 import { planPayout } from "../core/payout-summary";
+import { readFormData } from "../form.server";
+import { parseFreeText } from "../form-text";
+import { rejectCrossSitePost } from "../http.server";
+import { singleString } from "../operator/category-form";
 import { t, userNameKey } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
@@ -128,20 +136,33 @@ function payoutErrorCode(actionData: unknown): PayoutActionError | undefined {
 }
 
 export async function action({ request }: Route.ActionArgs) {
-  // 检查顺序固定（票面 Watch out）：跨站 → 权限 → 网关 → runPayout，
-  // 任何拒绝都发生在写库之前。403 要 throw 交给 root ErrorBoundary：
-  // return 裸 Response 会变成 actionData，组件里取属性就 500（#226）。
+  // 检查顺序固定（票面 Watch out）：跨站 → 权限 → intent 分流 →（发放
+  // 分支）→ 网关 → runPayout，任何拒绝都发生在写库之前。403 要 throw
+  // 交给 root ErrorBoundary：return 裸 Response 会变成 actionData，组件
+  // 里取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
   if (forbidden) {
     throw forbidden;
   }
   const user = await requireOperator(request, "finance");
+  const commands = commandsFor(user, getServerMarketplace());
+  const form = await readFormIfPresent(request);
+  // intent 严格取值（getAll，写法同 worker.me.tsx）：0 个 → 原打款分支；
+  // 恰好 1 个 "grantBonus" → 发放；其他（重复键、File、未知值）→ 400
+  // 不写库，伪造 intent 的表单不能落进任何一个分支。
+  const intents = form?.getAll("intent") ?? [];
+  if (intents.length === 1 && intents[0] === "grantBonus") {
+    return grantBonus(form!, commands);
+  }
+  if (intents.length > 0) {
+    return data(null, { status: 400 });
+  }
   // 真实网关接入前生产环境没有打款入口：明确的 503，不写库（与发布页
-  // 同一做法，requester.jobs.new.tsx）。
+  // 同一做法，requester.jobs.new.tsx）。发放分支在上面已经返回，不受
+  // 网关可用性影响（#1223）。
   if (!isPaymentGatewayAvailable()) {
     return data({ error: "paymentsUnavailable" }, { status: 503 });
   }
-  const commands = commandsFor(user, getServerMarketplace());
   try {
     await commands.runPayout();
     return data(null);
@@ -156,6 +177,141 @@ export async function action({ request }: Route.ActionArgs) {
     console.error("[operator.payouts] runPayout failed:", error);
     return data({ error: "payoutFailed" }, { status: 502 });
   }
+}
+
+/** 打款页的两种 POST 形状（#1223 decided 评论选项 A）：确认弹窗的
+ *  fetcher.submit(null, …) 与既有测试都不带请求体、不带 Content-Type，
+ *  request.formData() 对它们会抛。有表单 Content-Type 才读请求体取
+ *  intent；其余（无请求体、application/json、text/plain——formData()
+ *  对后两者也会抛）按「没有 intent」走原打款分支。readFormData 只在
+ *  会成功的形状上调用，畸形表单体仍统一收口 400。 */
+async function readFormIfPresent(
+  request: Request,
+): Promise<FormData | undefined> {
+  const contentType = (
+    request.headers.get("Content-Type") ?? ""
+  ).toLowerCase();
+  const isForm =
+    contentType.startsWith("application/x-www-form-urlencoded") ||
+    contentType.startsWith("multipart/form-data");
+  return isForm ? readFormData(request) : undefined;
+}
+
+/** action 的发放分支错误码：组件按它映射提示文案
+ *（operator.payouts.bonus.error.*）。与打款的 PAYOUT_ACTION_ERRORS 分开
+ * 两份，两个 fetcher 各读各的，不会误显示。duplicate 本票不返回，
+ * 数据层幂等键（#1224）接 409 时才用，键先占住。 */
+const BONUS_ACTION_ERRORS = [
+  "amount",
+  "reason",
+  "workerNotFound",
+  "invalidIntent",
+  "duplicate",
+] as const;
+
+export type BonusActionError = (typeof BONUS_ACTION_ERRORS)[number];
+
+function isBonusActionError(value: unknown): value is BonusActionError {
+  return (
+    typeof value === "string" &&
+    (BONUS_ACTION_ERRORS as readonly string[]).includes(value)
+  );
+}
+
+/** 发放分支的 action 数据：成功带 granted，失败带错误码；序列化后由
+ *  bonusResultOf 收窄（写法同 payoutErrorCode，#226）。 */
+export type BonusActionData =
+  | { intent: "grantBonus"; granted: true }
+  | { intent: "grantBonus"; error: BonusActionError };
+
+/**
+ * 发放分支（#1223）：路由层先按字段清洗（各自的 400 不进命令层、不写
+ * 库），再调 grantAdditionalBonus。金额直接复用 core 的
+ * parseAdditionalBonusAmount（同一份判定，core 里会再校验一次）；
+ * 原因的 parseFreeText 比 core 的 validateAdditionalBonusReason 严
+ *（多挡不可见字符与孤立代理项），路由放行 core 必放行。workerId 不在
+ * 路由层复制 id 形状规则：core 的 isPlausibleUserId 先挡（404），同一
+ * 份校验全仓只有一份。命令层抛的是 data(null, { status })，按 init
+ * 状态映射错误码；403 等其余错误原样 throw（#226）。
+ */
+async function grantBonus(form: FormData, commands: Commands) {
+  const workerId = singleString(form, "workerId");
+  if (workerId === null) {
+    return data(
+      { intent: "grantBonus", error: "workerNotFound" } satisfies BonusActionData,
+      { status: 400 },
+    );
+  }
+  const amount = singleString(form, "amount");
+  if (amount === null) {
+    return data(
+      { intent: "grantBonus", error: "amount" } satisfies BonusActionData,
+      { status: 400 },
+    );
+  }
+  try {
+    parseAdditionalBonusAmount(amount);
+  } catch {
+    return data(
+      { intent: "grantBonus", error: "amount" } satisfies BonusActionData,
+      { status: 400 },
+    );
+  }
+  const reason = parseFreeText(
+    singleString(form, "reason") ?? "",
+    MAX_ADDITIONAL_BONUS_REASON_LENGTH,
+  );
+  if ("error" in reason) {
+    return data(
+      { intent: "grantBonus", error: "reason" } satisfies BonusActionData,
+      { status: 400 },
+    );
+  }
+  try {
+    await commands.grantAdditionalBonus(workerId, amount, reason.text);
+    return data({ intent: "grantBonus", granted: true } satisfies BonusActionData);
+  } catch (error) {
+    const status = bonusErrorStatus(error);
+    if (status === 404) {
+      return data(
+        {
+          intent: "grantBonus",
+          error: "workerNotFound",
+        } satisfies BonusActionData,
+        { status: 404 },
+      );
+    }
+    if (status === 400) {
+      // 命令层的 400 只有金额 / 原因两类，路由层已用同一份（金额）或
+      // 更严（原因）的规则挡过，到这里说明两边校验不一致——不给字段
+      // 错误（分不出字段），回落无提示体的 400，页面按 invalidIntent
+      // 提示刷新重试。
+      return data(null, { status: 400 });
+    }
+    throw error;
+  }
+}
+
+/** 命令层把 core 错误映射成 data(null, { status })（读 init.status）。
+ *  路由测试的 vi.resetModules() 会让命令层与 mock 出来的 marketplace
+ *  各持一份 additional-bonus 模块实例，instanceof 失效、裸错误穿透
+ *  命令层（写法同 isNothingToPayError 的 name 兜底）：按 name 给出同一
+ *  状态；单模块环境下（生产、真路由测试）走不到这条兜底。 */
+function bonusErrorStatus(error: unknown): number | undefined {
+  const status = (error as { init?: ResponseInit } | null)?.init?.status;
+  if (status !== undefined) {
+    return status;
+  }
+  if (isAdditionalBonusInputError(error)) {
+    return 400;
+  }
+  if (
+    error instanceof Error &&
+    error.name === "AdditionalBonusWorkerNotFoundError"
+  ) {
+    return 404;
+  }
+  return undefined;
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
