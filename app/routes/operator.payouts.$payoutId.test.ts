@@ -479,6 +479,40 @@ describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
   });
 });
 
+describe("行上带 Recovery 扣回：明细页与 CSV 都是行金额（扣回后的净额）", () => {
+  it("应付 NZ$100.00、未结 Recovery NZ$12.34：明细页、合计与 CSV 都写 87.66，不写扣回前的 100.00（审查补）", async () => {
+    const { cookie } = await createFinanceOperator();
+    await bankedWorker("worker-1", "+64210000012");
+    const routes = await loadRoutes();
+    const marketplace = routes.getServerMarketplace();
+    await acceptedJob(marketplace, "worker-1", 10_000);
+    await state.repo!.appendLedgerEntry({
+      at: PAYOUT_ROUTE_NOW,
+      from: "RECOVERY:worker-1",
+      to: "GUARANTEE",
+      amount: 1_234,
+      memo: "Guarantee refund recovery",
+    });
+    await marketplace.runPayout("operator-1");
+    const payout = (await state.repo!.listPayouts())[0]!;
+    const batch = (await marketplace.getPayoutBatch(payout.id))!;
+    expect(batch.lines.map((line) => [line.amount, line.recovered])).toEqual([
+      [8_766, 1_234],
+    ]);
+
+    const data = await routes.batchPage.loader(pageArgs(payout.id, cookie));
+    expect(data.lines.map((line) => line.amount)).toEqual(["NZ$87.66"]);
+    expect(JSON.stringify(data)).not.toContain("100.00");
+
+    const { body } = await readCsv(
+      await routes.payoutCsv.loader(csvArgs(payout.id, cookie)),
+    );
+    const rows = csvRows(body);
+    expect(rows).toHaveLength(3);
+    expect(rows[1]!.split(",")[2]).toBe("87.66");
+  });
+});
+
 describe("不存在的批次与非法 id：404", () => {
   it("形状合法但不存在的批次：明细页与 CSV（含 .data）都是 404", async () => {
     const { cookie } = await createFinanceOperator();
