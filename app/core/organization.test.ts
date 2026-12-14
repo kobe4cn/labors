@@ -603,7 +603,11 @@ describe("startPaymentMethodSetup / getPaymentMethodSummary（#1242，ADR 0010�
     });
 
     const first = await orgs.startPaymentMethodSetup(owner, organization.id);
-    expect(first.clientSecret).toMatch(/^seti_fake_/);
+    // 返回值只有 clientSecret：Customer id、SetupIntent id 都不下发
+    // （结构兼容下多带属性 tsc 不报错，只能靠这里锁形状）。
+    expect(first).toEqual({
+      clientSecret: expect.stringMatching(/^seti_fake_/),
+    });
     expect(gateway.customers.get([...gateway.customers.keys()][0])).toBe(
       organization.id,
     );
@@ -630,10 +634,16 @@ describe("startPaymentMethodSetup / getPaymentMethodSummary（#1242，ADR 0010�
     await orgs.addMember(owner, organization.id, "+64210000002");
     const outsider = await requester(3);
     const unknownOrgId = "00000000-0000-0000-0000-000000000000";
+    // 别家 Organization 的管理员：是管理员，但不是本 org 的。
+    const { owner: otherAdmin } = await registerOrg(
+      await requester(4),
+      "Other Ltd",
+    );
 
     for (const [actor, orgId] of [
       [member, organization.id],
       [outsider, organization.id],
+      [otherAdmin, organization.id],
       [owner, unknownOrgId],
     ] as const) {
       await expect(

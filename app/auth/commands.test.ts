@@ -6530,7 +6530,9 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
 
     // 管理员走通：拿到 clientSecret；summary 未绑定为 null，绑定后是掩码。
     const started = await a.startOrganizationPaymentMethodSetup(org.id);
-    expect(started.clientSecret).toMatch(/^seti_fake_/);
+    expect(started).toEqual({
+      clientSecret: expect.stringMatching(/^seti_fake_/),
+    });
     expect(await a.getOrganizationPaymentMethodSummary(org.id)).toBeNull();
     const intentId = [...payments.setupIntents.keys()][0];
     await payments.completeSetupIntent(intentId, {
