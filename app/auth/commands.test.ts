@@ -1939,6 +1939,13 @@ describe("命令门面的角色收口", () => {
       beforePhotos: ["before-photo-bytes"],
       location: checkInFix,
     });
+    // 提一条 Variation 并由管理员以组织名义拒绝（不扣款），让 variations
+    // 非空：完整视图要带 Variation（#1135 部分 2 验收标准）。
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    await admin.rejectVariation(assignment.id, { onBehalfOf: org.id });
     await worker.submitCompletionEvidence(assignment.id, {
       photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
       note: { text: "Fridge moved.", lang: "en" },
@@ -1966,6 +1973,8 @@ describe("命令门面的角色收口", () => {
       expect(view?.evidence?.photoRefs).toEqual(["photo-2", "photo-3"]);
       expect(view?.rejections).toHaveLength(1);
       expect(view?.rejections[0]?.photoRefs).toEqual(["photo-4"]);
+      expect(view?.variations).toHaveLength(1);
+      expect(view?.variations[0]?.note.text).toBe("Tap needs replacing.");
     }
 
     // 非成员照旧裁剪（拿掉裁剪这条就红），Assignment 本身仍可见。
@@ -1974,6 +1983,7 @@ describe("命令门面的角色收口", () => {
     expect(trimmed).not.toHaveProperty("checkInLocation");
     expect(trimmed).not.toHaveProperty("evidence");
     expect(trimmed?.rejections).toEqual([]);
+    expect(trimmed?.variations).toEqual([]);
     expect(trimmed).toMatchObject({ id: assignment.id, workerId: "worker-1" });
 
     // 被移出后下一次回到裁剪结果（成员关系实时查，ADR 0007）。
@@ -1982,12 +1992,14 @@ describe("命令门面的角色收口", () => {
     expect(afterRemoval).not.toHaveProperty("beforePhotoRefs");
     expect(afterRemoval).not.toHaveProperty("evidence");
     expect(afterRemoval?.rejections).toEqual([]);
+    expect(afterRemoval?.variations).toEqual([]);
 
     // 没接 organizations：命令层无从查成员关系，管理员视角也裁剪。
     const withoutOrgs = await noOrganizations.getAssignment(assignment.id);
     expect(withoutOrgs).not.toHaveProperty("beforePhotoRefs");
     expect(withoutOrgs).not.toHaveProperty("evidence");
     expect(withoutOrgs?.rejections).toEqual([]);
+    expect(withoutOrgs?.variations).toEqual([]);
   });
 
   it("publishJob 落库的 requesterId 是会话用户，忽略输入里夹带的值", async () => {
