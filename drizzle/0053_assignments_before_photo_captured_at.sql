@@ -1,0 +1,1 @@
+ALTER TABLE "assignments" ADD COLUMN "before_photo_captured_at" timestamp with time zone[];

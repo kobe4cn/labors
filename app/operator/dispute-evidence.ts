@@ -16,6 +16,7 @@ import type { Cents } from "../core/money";
 import type {
   Assignment,
   AssignmentStatus,
+  LocalizedText,
   Repository,
   User,
   VariationStatus,
@@ -64,15 +65,16 @@ export interface VariationView {
  * 页面显示同一个空态，路由不下发区分。
  */
 export interface DisputeStatementView {
-  statement: string;
+  /** 说明 LocalizedText（原文和语言，#810 起不下发 .text）：译文由路由按阅读者语言取。 */
+  statement: LocalizedText;
   photos: string[];
 }
 
-/** 一条聊天消息：正文原文与时刻（发送人由路由按用户文案键显示）。 */
+/** 一条聊天消息：正文 LocalizedText（原文和语言）与时刻（发送人由路由按用户文案键显示）。 */
 export interface ChatMessageView {
   id: string;
   senderId: string;
-  body: string;
+  body: LocalizedText;
   sentAt: Date;
 }
 
@@ -256,11 +258,11 @@ export async function loadDisputeEvidence(
     dispute:
       record?.statement === undefined
         ? undefined
-        : { statement: record.statement.text, photos: [...record.photoRefs] },
+        : { statement: record.statement, photos: [...record.photoRefs] },
     chat: messages.map((message) => ({
       id: message.id,
       senderId: message.senderId,
-      body: message.body.text,
+      body: message.body,
       sentAt: message.sentAt,
     })),
   };

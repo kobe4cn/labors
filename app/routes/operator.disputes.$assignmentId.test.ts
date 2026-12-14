@@ -17,7 +17,12 @@ import type { Route } from "./+types/operator.disputes.$assignmentId";
 import type { InMemoryDisputeStore } from "../core/dispute";
 import type { InMemoryChatStore } from "../core/chat";
 import { InMemoryRepository } from "../core/fakes";
-import type { Assignment, LocalizedText } from "../core/ports";
+import {
+  InMemoryTranslationCache,
+  RecordingTranslator,
+} from "../core/fakes/translation";
+import type { Assignment, LocalizedText, Translator } from "../core/ports";
+import type { TranslateContent } from "../core/translation";
 import {
   controlChars,
   emptyAndLong,
@@ -33,6 +38,31 @@ const state = vi.hoisted(() => ({
   disputeStore: undefined as InMemoryDisputeStore | undefined,
   chatStore: undefined as InMemoryChatStore | undefined,
 }));
+
+// 内容翻译（#810）：写法照 worker.assignments.$assignmentId.test.ts——
+// 仓储 mock 模块不导出 getServerPool，不 mock translator 的话 loader 调
+// getServerContentTranslator 会去连真实连接池。translator / cache 挂在
+// vi.hoisted 对象上，组装出的 translateContent memo 在这里（与生产同构）。
+const mockTranslation = vi.hoisted(
+  (): {
+    translator: Translator | null | undefined;
+    cache: InMemoryTranslationCache | undefined;
+    content: TranslateContent | undefined;
+  } => ({ translator: undefined, cache: undefined, content: undefined }),
+);
+
+vi.mock("../translate/translator.server", async () => {
+  const { createContentTranslator } = await import("../core/translation");
+  return {
+    getServerContentTranslator: () => {
+      mockTranslation.content ??= createContentTranslator(
+        mockTranslation.translator ?? null,
+        mockTranslation.cache ?? new InMemoryTranslationCache(),
+      );
+      return mockTranslation.content;
+    },
+  };
+});
 
 vi.mock("../db/repository.server", async () => {
   const { InMemoryRepository } = await import("../core/fakes");
@@ -218,6 +248,11 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.disputeStore = undefined;
   state.chatStore = undefined;
+  // 默认 RecordingTranslator：多数用例只关心「没有译文」；要断言调用
+  // 次数 / 替换抛错实现的用例在 loader 第一次调用之前自己换。
+  mockTranslation.translator = new RecordingTranslator();
+  mockTranslation.cache = new InMemoryTranslationCache();
+  mockTranslation.content = undefined;
 });
 
 describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
@@ -466,6 +501,104 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     );
 
     expect(data.title).toBe("Steam-clean lounge carpet");
+  });
+});
+
+describe("/operator/disputes/:assignmentId 说明与聊天译文（#810）", () => {
+  /** 给 disputed 单种 Dispute 说明（en）与两条聊天（en），返回 assignmentId。 */
+  async function seedStatementAndChat(): Promise<string> {
+    const assignmentId = await seedDisputedAssignment();
+    const seeded = (await state.repo!.getAssignment(assignmentId))!;
+    const { InMemoryDisputeStore } = await import("../core/dispute");
+    const disputeStore = new InMemoryDisputeStore(state.repo!);
+    state.disputeStore = disputeStore;
+    await disputeStore.create({
+      assignmentId,
+      jobId: seeded.jobId,
+      raisedBy: "worker-1",
+      statement: en("Carpet was still wet."),
+      photoRefs: ["dispute-1"],
+    });
+    const { InMemoryChatStore } = await import("../core/chat");
+    const chatStore = new InMemoryChatStore();
+    state.chatStore = chatStore;
+    await chatStore.append({
+      assignmentId,
+      senderId: "worker-1",
+      body: en("I will come back tomorrow."),
+      sentAt: new Date("2026-12-13T23:30:00Z"),
+    });
+    await chatStore.append({
+      assignmentId,
+      senderId: "requester-1",
+      body: en("Please bring the fan."),
+      sentAt: new Date("2026-12-13T23:35:00Z"),
+    });
+    return assignmentId;
+  }
+
+  it("阅读者为 zh-CN、说明与聊天是 en：下发译文，statement / body 仍是原文", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { route } = await loadRoute();
+    const assignmentId = await seedStatementAndChat();
+    await createOperator("operator-2", "+64210000005", "general");
+    // 阅读者语言用用户偏好（与聊天页 #806 同口径），原文是 en。
+    await state.repo!.updateUserLang("operator-2", "zh-CN");
+    const cookie = await loginExisting("operator-2");
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.dispute?.statement).toBe("Carpet was still wet.");
+    expect(data.dispute?.translatedStatement).toBe(
+      "[zh-CN] Carpet was still wet.",
+    );
+    expect(data.chat.map((m) => m.body)).toEqual([
+      "I will come back tomorrow.",
+      "Please bring the fan.",
+    ]);
+    expect(data.chat.map((m) => m.translated)).toEqual([
+      "[zh-CN] I will come back tomorrow.",
+      "[zh-CN] Please bring the fan.",
+    ]);
+    // 每条内容各调一次（说明 1 + 聊天 2），只随本单内容数增长。
+    expect(translator.calls).toHaveLength(3);
+  });
+
+  it("Translator 抛错：loader 照常返回，说明与聊天只带原文（translated 全部缺省）", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    const { route } = await loadRoute();
+    const assignmentId = await seedStatementAndChat();
+    await createOperator("operator-2", "+64210000005", "general");
+    await state.repo!.updateUserLang("operator-2", "zh-CN");
+    const cookie = await loginExisting("operator-2");
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.dispute?.statement).toBe("Carpet was still wet.");
+    expect(data.dispute?.translatedStatement).toBeUndefined();
+    expect(data.chat.map((m) => m.body)).toEqual([
+      "I will come back tomorrow.",
+      "Please bring the fan.",
+    ]);
+    expect(data.chat.map((m) => m.translated)).toEqual([undefined, undefined]);
+    // 失败的 warn 每次都打（createContentTranslator 只对「没配 Key」去重）：
+    // 说明 + 两条聊天共 3 次，文案完整固定、不带正文与 Key。
+    expect(warn.mock.calls).toEqual([
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+      ["内容翻译失败，显示原文（Error）"],
+    ]);
+    warn.mockRestore();
   });
 });
 
