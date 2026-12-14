@@ -1,7 +1,7 @@
 // 支付网关端口（#466 从 ports.ts 拆出；#515 扩展收款三方法；#1033 加
 // 按 Job 找已扣款意图的兜底查询；#1122 加 Organization 绑定付款方式的
 // SetupIntent 操作与离线扣款结果，ADR 0010；#1317 加 SetupIntent 不存在
-// 的错误类型）。
+// 的错误类型；#1341 加「已全额退款」的错误类型）。
 
 import type { Cents } from "../money";
 
@@ -117,7 +117,12 @@ export interface PaymentGateway {
     jobId: string,
   ): Promise<PaymentIntentInfo | undefined>;
 
-  /** 按给定金额部分退款；同一 idempotencyKey 重放不重复退款。 */
+  /**
+   * 按给定金额部分退款；同一 idempotencyKey 重放不重复退款。网关以
+   * 「这笔已全额退款」拒绝时抛 RefundAlreadyCompletedError（#1341：
+   * 幂等键有时效，Stripe 24 小时，过期后的重放网关不再认键）；网络、
+   * 鉴权这些网关自己的故障照旧原样抛，不归成「已退款」。
+   */
   refund(input: RefundInput): Promise<{ reference: string }>;
 
   /**
@@ -177,5 +182,19 @@ export class SetupIntentNotFoundError extends Error {
   constructor() {
     super("getSetupIntent: setup intent not found");
     this.name = "SetupIntentNotFoundError";
+  }
+}
+
+/**
+ * refund 要退的那笔已经全额退过了（#1341）：只有网关明确回答「已全额
+ * 退款」才抛它；网络故障、鉴权失败这些网关自己的故障照旧原样抛，好让
+ * 调用方把「钱已经退了」和「退款没成功、要重试」分开——前者该回 200
+ * 停止重投，后者该回 5xx。内存版与真实适配器共用，调用方用 instanceof
+ * 判断。
+ */
+export class RefundAlreadyCompletedError extends Error {
+  constructor() {
+    super("refund: payment already fully refunded");
+    this.name = "RefundAlreadyCompletedError";
   }
 }

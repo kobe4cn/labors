@@ -1,5 +1,6 @@
 // 记录调用的假支付网关（#466 从 fakes.ts 拆出；#515 扩展收款三方法；
-// #1122 加绑定付款方式的 SetupIntent 操作与离线扣款结果旋钮）。
+// #1122 加绑定付款方式的 SetupIntent 操作与离线扣款结果旋钮；#1341 加
+// refund 失败旋钮）。
 
 import { randomUUID } from "node:crypto";
 
@@ -66,6 +67,7 @@ export class FakePaymentGateway implements PaymentGateway {
   /** #1122 的离线扣款旋钮：只作用于下一次带 customer 的创建。 */
   private nextOffSessionDeclineCode: string | undefined;
   private nextOffSessionRequiresAction = false;
+  private nextRefundError: Error | undefined;
   private nextReference = 1;
 
   /** 让下一次 charge 抛错，用于测失败路径。 */
@@ -76,6 +78,15 @@ export class FakePaymentGateway implements PaymentGateway {
   /** 让下一次 createPaymentIntent 抛错，用于测失败路径。 */
   failNextPaymentIntent(): void {
     this.shouldFailNextPaymentIntent = true;
+  }
+
+  /**
+   * 让下一次 refund 抛错（#1341），用于测失败路径：传 error 时抛它
+   * （如端口的 RefundAlreadyCompletedError），不传抛普通 Error。抛错的那
+   * 一次不往 refunds 记——模拟请求没被网关受理。只作用一次。
+   */
+  failNextRefund(error?: Error): void {
+    this.nextRefundError = error ?? new Error("payment gateway refund failed");
   }
 
   /**
@@ -276,6 +287,13 @@ export class FakePaymentGateway implements PaymentGateway {
   }
 
   async refund(input: RefundInput): Promise<{ reference: string }> {
+    // 失败旋钮先于一切（含幂等重放的判断）：模拟网关这次请求整个没
+    // 受理，重放撞上它同样是失败，由调用方重试。
+    if (this.nextRefundError !== undefined) {
+      const error = this.nextRefundError;
+      this.nextRefundError = undefined;
+      throw error;
+    }
     const intent = this.findIntent(input.paymentIntentId);
     const replay = this.refunds.find(
       (refund) => refund.idempotencyKey === input.idempotencyKey,

@@ -20,6 +20,7 @@ import { FakeClock, FakeNotifier, FakePaymentGateway, FakeSmsSender, InMemoryPho
 import { PRESET_CATEGORIES, serviceFeeFor } from "../core/category";
 import { createMarketplace, type Marketplace } from "../core/marketplace";
 import type { Job, NewJob, Organization, SavedPaymentMethod } from "../core/ports";
+import { RefundAlreadyCompletedError } from "../core/ports";
 import {
   allMaliciousStrings,
   controlChars,
@@ -114,6 +115,30 @@ async function seedAwaitingPaymentJob(
 ): Promise<string> {
   const jobId = await seedJobWithoutIntent();
   await state.repo!.setJobPaymentIntent(jobId, paymentIntentId);
+  return jobId;
+}
+
+/** #1126 拆 2/2 用的事件 intent id（网关上那条「抛错了但其实扣成了」的意图）。 */
+const FAILED_THEN_PAID_INTENT = "pi_1341";
+
+/**
+ * 造出「离线扣款时网关抛错（#1125）、钱实际扣成了」的形状（#1126 拆
+ * 2/2）：Job 已是 paymentFailed、原因 gateway_error、付款记录没有
+ * intent，网关上那条意图（10_500）已扣款成功。返回 jobId。
+ * 必须在 loadRoute / serverMarketplace 之前调：先把 state.payments 赋值，
+ * action 里拿到的才是这一个网关，才断言得了它的 refunds。
+ */
+async function seedJobFailedAfterGatewayError(): Promise<string> {
+  state.payments ??= new FakePaymentGateway();
+  const jobId = await seedJobWithoutIntent();
+  await state.repo!.settleJobPayment(jobId, "failed", [], "gateway_error");
+  state.payments!.paymentIntents.push({
+    id: FAILED_THEN_PAID_INTENT,
+    jobId,
+    amount: 10_500,
+    status: "succeeded",
+    clientSecret: null,
+  });
   return jobId;
 }
 
@@ -605,13 +630,15 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
     { label: "只带金额、不带币种", charged: { amount: 10_500 }, jobStatus: "pendingPayment" as const },
     { label: "事件不带金额币种", charged: undefined, jobStatus: "pendingPayment" as const },
     { label: "Job 已是 open", charged: { amount: 10_500, currency: "nzd" }, jobStatus: "open" as const },
-    { label: "Job 已是 paymentFailed", charged: { amount: 10_500, currency: "nzd" }, jobStatus: "paymentFailed" as const },
+    // 原因不是 gateway_error（如在线建 intent 时网关抛错）：#1126 拆 2/2
+    // 的自动退款只认 gateway_error，这一行照旧只告警
+    { label: "Job 已是 paymentFailed、原因不是 gateway_error", charged: { amount: 10_500, currency: "nzd" }, jobStatus: "paymentFailed" as const },
   ].flatMap((row) =>
     ["payment_intent.succeeded", "payment_intent.payment_failed"].map(
       (type) => ({ ...row, type }),
     ),
   ))(
-    "$type 但$label：200、不推进（状态和账本不变）、不补写 intent，只打一行 payment-fallback-mismatch",
+    "$type 但$label：200、不推进（状态和账本不变）、不补写 intent、不退款，只打一行 payment-fallback-mismatch",
     async ({ type, charged, jobStatus }) => {
       const route = await loadRoute();
       const jobId = await seedJobWithoutIntent();
@@ -637,6 +664,9 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
       expect(await state.repo!.listLedgerEntries()).toEqual([]);
       expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
       expect(state.notifier?.items ?? []).toEqual([]);
+      // 只告警、不退款（#1126 拆 2/2）：网关一笔 refund 都没收到。不写
+      // `?? []`——网关实例没建出来时也要红，不能空过
+      expect(state.payments?.refunds).toEqual([]);
       // 整行精确相等：jobId、intentId 与 callback（succeeded 表示钱已扣、
       // 运营要退款），不写金额、币种（写法同 #1034 的用例）
       expect(alert).toHaveBeenCalledTimes(1);
@@ -739,6 +769,192 @@ describe("POST /payments/stripe/webhook：付款记录没有 intent 时按事件
     // 恰好一条：重放不重复通知
     expect(notifiedNotifier().items).toHaveLength(1);
     expect(alert).not.toHaveBeenCalled();
+  });
+});
+
+// #1126 拆 2/2（#523 决定 1 (c) 与决定 5）：离线扣款时网关抛错，Job 已记
+// 成 paymentFailed（gateway_error），钱实际扣成了——succeeded 事件靠
+// metadata.jobId 兜底找到本单后自动全额退款，Job 不恢复成可抢。
+describe("POST /payments/stripe/webhook：失败后到账（gateway_error）自动全额退款（#1126 拆 2/2）", () => {
+  /**
+   * 兜底 succeeded 事件（带 customer：离线扣款的意图才有），验过签、可
+   * 重复投递。charged 不设默认值：显式传 undefined 表示「事件不带金额
+   * 币种」（设了默认值时 undefined 会被换成 CHARGED，测不到不带的情况）。
+   */
+  function signedSucceededEvent(
+    jobId: string,
+    charged: { amount?: unknown; currency?: unknown } | undefined,
+  ) {
+    return signedEvent(
+      intentEvent(
+        "payment_intent.succeeded",
+        jobId,
+        FAILED_THEN_PAID_INTENT,
+        "cus_x",
+        charged,
+      ),
+    );
+  }
+
+  function alertLines(alert: Mock<typeof console.error>): string[] {
+    return alert.mock.calls.map((call) => call.join(" "));
+  }
+
+  it("gateway_error 的 paymentFailed 收到兜底 succeeded：200、补写 intent、网关收到一笔 price + fee 的退款（幂等键 pf-refund:<jobId>），Job 仍 paymentFailed、账本空、不发通知；只打一行 payment-failed-refunded，不打 payment-fallback-mismatch", async () => {
+    const jobId = await seedJobFailedAfterGatewayError();
+    const route = await loadRoute();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedSucceededEvent(jobId, CHARGED);
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect(state.payments!.refunds).toEqual([
+      {
+        paymentIntentId: FAILED_THEN_PAID_INTENT,
+        amount: 10_500,
+        idempotencyKey: `pf-refund:${jobId}`,
+        reference: "refund-1",
+      },
+    ]);
+    expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBe(
+      FAILED_THEN_PAID_INTENT,
+    );
+    expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    // 发布失败时的 jobPaymentFailed 早已发过；这里不再通知任何人
+    expect(notifiedNotifier().items).toEqual([]);
+    // 恰好一次、整行精确相等：钱已自动退了，不再打「要人工退款」的
+    // payment-fallback-mismatch；只写 jobId、intentId、reference，事件体
+    // 里的 customer 不出现
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] payment-failed-refunded jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} reference=refund-1`,
+    ]);
+  });
+
+  it("同一个事件投递两次：两次都 200，网关只有一笔退款（两次带同一个幂等键），Job 仍 paymentFailed、账本空、不发通知", async () => {
+    const jobId = await seedJobFailedAfterGatewayError();
+    // 重投确实又调了一次网关：挡住第二笔退款的是幂等键，不是「第二次没进这一支」
+    const refund = vi.spyOn(state.payments!, "refund");
+    const route = await loadRoute();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedSucceededEvent(jobId, CHARGED);
+    expect((await callAction(route, body, signature)).status).toBe(200);
+    const replay = await callAction(route, body, signature);
+
+    expect(replay.status).toBe(200);
+    expect(refund).toHaveBeenCalledTimes(2);
+    expect(
+      refund.mock.calls.map(([input]) => input.idempotencyKey),
+    ).toEqual([`pf-refund:${jobId}`, `pf-refund:${jobId}`]);
+    expect(state.payments!.refunds).toHaveLength(1);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(notifiedNotifier().items).toEqual([]);
+    // 重投没有落进别的分支（乱序恢复、兜底不符）：两行与第一次完全相同
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] payment-failed-refunded jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} reference=refund-1`,
+      `[ops-alert] payment-failed-refunded jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} reference=refund-1`,
+    ]);
+  });
+
+  it.each([
+    { label: "金额比 price + fee 少 1 分", charged: { amount: 10_499, currency: "nzd" } },
+    { label: "币种是 aud", charged: { amount: 10_500, currency: "aud" } },
+    { label: "事件不带金额币种", charged: undefined },
+  ])(
+    "gateway_error 但$label：不自动退款——200、Job 仍 paymentFailed、账本空、不补写 intent、不发通知，照旧只打一行 payment-fallback-mismatch（callback=succeeded）",
+    async ({ charged }) => {
+      const jobId = await seedJobFailedAfterGatewayError();
+      const route = await loadRoute();
+      const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { body, signature } = signedSucceededEvent(jobId, charged);
+      const response = await callAction(route, body, signature);
+
+      expect(response.status).toBe(200);
+      expect(state.payments!.refunds).toEqual([]);
+      expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+      expect(await state.repo!.listLedgerEntries()).toEqual([]);
+      expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBeUndefined();
+      expect(notifiedNotifier().items).toEqual([]);
+      expect(alertLines(alert)).toEqual([
+        `[ops-alert] payment-fallback-mismatch jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} callback=succeeded`,
+      ]);
+    },
+  );
+
+  it("退款时网关抛错：action 抛错（框架回 500，Stripe 重投），Job 仍 paymentFailed、账本空、不发通知，打一行 payment-failed-refund-error（只写错误名）；intent 已补写，重投成功后退一笔", async () => {
+    const jobId = await seedJobFailedAfterGatewayError();
+    // 名字照 Stripe SDK 的错误类；message 里的细节不能进日志
+    const failure = new Error("Request to Stripe timed out (sk_live_不进日志)");
+    failure.name = "StripeConnectionError";
+    state.payments!.failNextRefund(failure);
+    const route = await loadRoute();
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedSucceededEvent(jobId, CHARGED);
+    await expect(callAction(route, body, signature)).rejects.toThrow(
+      "Request to Stripe timed out",
+    );
+
+    // 网关抛错：没有退款生效，钱还在平台手里，Job 不动
+    expect(state.payments!.refunds).toEqual([]);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(notifiedNotifier().items).toEqual([]);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] payment-failed-refund-error jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} error=StripeConnectionError`,
+    ]);
+    // 退款之前 intent 已补写：重投不必再补，靠 failureReason + 同一个
+    // intent 仍命中自动退款
+    expect((await state.repo!.getJobPayment(jobId))?.paymentIntentId).toBe(
+      FAILED_THEN_PAID_INTENT,
+    );
+
+    // Stripe 重投，这次网关正常：退一笔，200
+    const replay = await callAction(route, body, signature);
+
+    expect(replay.status).toBe(200);
+    expect(state.payments!.refunds).toEqual([
+      {
+        paymentIntentId: FAILED_THEN_PAID_INTENT,
+        amount: 10_500,
+        idempotencyKey: `pf-refund:${jobId}`,
+        reference: "refund-1",
+      },
+    ]);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(notifiedNotifier().items).toEqual([]);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] payment-failed-refund-error jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} error=StripeConnectionError`,
+      `[ops-alert] payment-failed-refunded jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} reference=refund-1`,
+    ]);
+  });
+
+  it("网关以「已全额退款」拒绝（Stripe 幂等键 24 小时过期后的重投）：视为已退——200、网关没有新的退款，Job 仍 paymentFailed、账本空、不发通知，打一行 payment-failed-refunded（reference=already-refunded）", async () => {
+    const jobId = await seedJobFailedAfterGatewayError();
+    const route = await loadRoute();
+    // 类用本文件顶层 import 的那一份：mock 里建 marketplace 的
+    // createMarketplace 也是顶层 import 的，core 的 instanceof 认的是它
+    // 那一份模块里的类；loadRoute 的 vi.resetModules() 之后重新 import
+    // 到的是另一份，不认
+    state.payments!.failNextRefund(new RefundAlreadyCompletedError());
+    const alert = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { body, signature } = signedSucceededEvent(jobId, CHARGED);
+    const response = await callAction(route, body, signature);
+
+    expect(response.status).toBe(200);
+    expect(state.payments!.refunds).toEqual([]);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(notifiedNotifier().items).toEqual([]);
+    expect(alertLines(alert)).toEqual([
+      `[ops-alert] payment-failed-refunded jobId=${jobId} intentId=${FAILED_THEN_PAID_INTENT} reference=already-refunded`,
+    ]);
   });
 });
 
