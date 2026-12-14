@@ -603,12 +603,18 @@ describe("paymentIntentReplayRule（advanceToNow 注入 dueRules）", () => {
       status: "failed",
       failureReason: "requires_action",
     });
+    // member-1 既是管理员又是发布人：只收一条 paymentVerificationRequired
+    //（#1450），重放路径同样不再发 jobPaymentFailed
     expect(
       notifier.items.map((item) => ({ userId: item.userId, event: item.event })),
     ).toEqual([
       {
         userId: "member-1",
-        event: { kind: "jobPaymentFailed", jobId: job.id },
+        event: {
+          kind: "paymentVerificationRequired",
+          jobId: job.id,
+          orgId: org.id,
+        },
       },
     ]);
     expect(opsAlertLines(consoleError)).toEqual([]);
