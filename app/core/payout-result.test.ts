@@ -168,6 +168,35 @@ describe("recordPayoutResult：登记「已转账」（验收 1）", () => {
     expect(after.get(`PAYABLE:${WORKER}`)).toBe(0);
   });
 
+  it("行上带 Recovery 扣回时，已转账只转行金额（扣回后的净额），RECOVERY 不动（审查补）", async () => {
+    const { clock, repo, line } = await pendingBatch({
+      payable: 10_000,
+      recovery: 8_000,
+    });
+    expect(line.recovered).toBeGreaterThan(0);
+    const before = balances(await repo.listLedgerEntries());
+    clock.advance(REGISTERED_OFFSET_MS);
+
+    await recordPayoutResult(deps(clock, repo), {
+      lineId: line.id,
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+
+    const ledgerAfter = await repo.listLedgerEntries();
+    expect(ledgerAfter.at(-1)).toMatchObject({
+      from: `PAYOUT_PENDING:${WORKER}`,
+      to: `PAIDOUT:${WORKER}`,
+      amount: 10_000 - line.recovered,
+    });
+    const after = balances(ledgerAfter);
+    expect(after.get(`PAYOUT_PENDING:${WORKER}`)).toBe(0);
+    expect(after.get(`PAIDOUT:${WORKER}`)).toBe(10_000 - line.recovered);
+    expect(after.get(`RECOVERY:${WORKER}`) ?? 0).toBe(
+      before.get(`RECOVERY:${WORKER}`) ?? 0,
+    );
+  });
+
   it("流水号选填：没填或只有空白时不带 bankReference 键；首尾空白去掉", async () => {
     const first = await pendingBatch({ payable: 1_000 });
     const withoutField = await recordPayoutResult(deps(first.clock, first.repo), {
