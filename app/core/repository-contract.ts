@@ -44,6 +44,7 @@ import type {
   WorkerCredential,
   WorkerProfile,
 } from "./ports";
+import type { SavedPaymentMethod } from "./ports/payments";
 import { DEFAULT_TIER_RULES, TierRulesInvalidError } from "./tier";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "./ports/open-phase";
 
@@ -2965,6 +2966,103 @@ export function repositoryContract(
         "succeeded",
       );
       expect(await repo.listLedgerEntries()).toHaveLength(4);
+    });
+
+    // 发布时的付款方式与失败原因（#1121，真实收款 9b/11）：付款记录记下
+    // 发布那一刻用的 Organization 付款方式与失败原因码，供离线扣款、
+    // 调度重放和 #524 的通知使用。只存 Stripe 的 id 和错误码。
+
+    it("saveJobAwaitingPayment 带 customer 落库后，getJobPayment 读回同一付款方式（#1121）", async () => {
+      const customer: SavedPaymentMethod = {
+        customerId: "cus_1121_org",
+        paymentMethodId: "pm_1121_card",
+      };
+      const job = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+        customer,
+      });
+      const payment = await repo.getJobPayment(job.id);
+      expect(payment?.customer).toEqual(customer);
+
+      // 读回的是副本：改返回值里的 customer 不动存储（存取都复制的约定）
+      if (payment?.customer !== undefined) {
+        payment.customer.paymentMethodId = "pm_mutated";
+      }
+      expect((await repo.getJobPayment(job.id))?.customer).toEqual(customer);
+    });
+
+    it("saveJobAwaitingPayment 不传新参数时，customer 与 failureReason 都是 undefined（#1121）：已有调用行为不变", async () => {
+      const job = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_001,
+        fee: 530,
+      });
+      const payment = await repo.getJobPayment(job.id);
+      expect(payment?.customer).toBeUndefined();
+      expect(payment?.failureReason).toBeUndefined();
+    });
+
+    it("settleJobPayment failed 带原因时写入，读回原因码（#1121）", async () => {
+      const { job } = await awaitingPaymentJob(repo, 1);
+
+      expect(await repo.settleJobPayment(job.id, "failed", [], "card_declined")).toBe(
+        true,
+      );
+      expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
+      expect(await repo.getJobPayment(job.id)).toMatchObject({
+        status: "failed",
+        failureReason: "card_declined",
+      });
+    });
+
+    it("settleJobPayment 没生效时不覆盖原因；succeeded 带原因时不写入（#1121）", async () => {
+      const { job } = await awaitingPaymentJob(repo, 1);
+      expect(await repo.settleJobPayment(job.id, "failed", [], "card_declined")).toBe(
+        true,
+      );
+
+      // 已结算过（本次转移不生效）：返回 false，原因不被覆盖
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "gateway_error"),
+      ).toBe(false);
+      expect((await repo.getJobPayment(job.id))?.failureReason).toBe(
+        "card_declined",
+      );
+
+      // succeeded 带原因：原因不写（succeeded 没有失败原因）
+      const okJob = await awaitingPaymentJob(repo, 2);
+      expect(
+        await repo.settleJobPayment(
+          okJob.job.id,
+          "succeeded",
+          okJob.entries,
+          "card_declined",
+        ),
+      ).toBe(true);
+      expect((await repo.getJobPayment(okJob.job.id))?.failureReason).toBeUndefined();
+      expect((await repo.getJobPayment(okJob.job.id))?.status).toBe("succeeded");
+
+      // failed 但不传原因：也不写（原因可选）
+      const noReason = await awaitingPaymentJob(repo, 3);
+      expect(await repo.settleJobPayment(noReason.job.id, "failed", [])).toBe(true);
+      expect((await repo.getJobPayment(noReason.job.id))?.failureReason).toBeUndefined();
+    });
+
+    it("failed 带原因后 recoverFailedJobPayment 恢复为 succeeded：原因保留作历史（#1121 决定 A）", async () => {
+      const { job, entries } = await awaitingPaymentJob(repo, 1);
+      await repo.setJobPaymentIntent(job.id, "pi_1121_recover");
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "requires_action"),
+      ).toBe(true);
+
+      expect(
+        await repo.recoverFailedJobPayment(job.id, "pi_1121_recover", entries),
+      ).toBe(true);
+      // 读的一方先看 status：succeeded 说明已恢复，failureReason 只作历史
+      expect(await repo.getJobPayment(job.id)).toMatchObject({
+        status: "succeeded",
+        failureReason: "requires_action",
+      });
     });
 
     it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {
