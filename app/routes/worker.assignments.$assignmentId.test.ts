@@ -6250,6 +6250,50 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
     ).toHaveLength(1);
   });
 
+  // zh-CN 其余三种状态（验收补）：返工、全付、全退的标题与结论文案各一次，
+  // 换错键或改错译文都会变红。
+  it("rework（zh-CN）：标题「已要求返工」", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "rejected",
+      lang: "zh-CN",
+      disputeView: { kind: "rework" },
+    });
+
+    expect(headingsWith(html, "已要求返工")).toBe(1);
+  });
+
+  it("resolved payWorker（zh-CN）：「全额付给你。」一次，没有全退文案", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: {
+        kind: "resolved",
+        verdict: "payWorker",
+        workerAmount: "NZ$120.00",
+      },
+    });
+
+    expect(headingsWith(html, "裁决已确认")).toBe(1);
+    expect(html.match(/全额付给你。/g)).toHaveLength(1);
+    expect(html.match(/全额退给发单方。/g) ?? []).toHaveLength(0);
+  });
+
+  it("resolved refundRequester（zh-CN）：「全额退给发单方。」一次，没有全付文案", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: {
+        kind: "resolved",
+        verdict: "refundRequester",
+        workerAmount: "NZ$0.00",
+      },
+    });
+
+    expect(headingsWith(html, "裁决已确认")).toBe(1);
+    expect(html.match(/全额退给发单方。/g)).toHaveLength(1);
+    expect(html.match(/全额付给你。/g) ?? []).toHaveLength(0);
+  });
+
   it("disputeView 为 null（旧 hydration 形状）：裁决卡不渲染", async () => {
     const html = await renderDisputeStatusPage({
       status: "disputed",
