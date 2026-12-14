@@ -34,10 +34,33 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
   private readonly organizations = new Map<string, Organization>();
   /** 键是 memberKey(orgId, userId)；Map 按插入序遍历（对齐 PG 的 ORDER BY seq）。 */
   private readonly organizationMembers = new Map<string, OrganizationMember>();
+  /**
+   * Stripe Customer id / 付款方式 id（#1120，ADR 0010）：单独存（对齐
+   * organizations 表的两列），不放进 organizations 的对象里——Organization
+   * 类型没有这两个字段，读出时按「两列都有值才带 paymentMethod」的规则
+   * 组装。
+   */
+  private readonly stripeCustomerIds = new Map<string, string>();
+  private readonly stripePaymentMethodIds = new Map<string, string>();
+
+  /** 读一个 Organization 并按 stripe 两格组装 paymentMethod（对齐 PG 的 organizationFromRow）。 */
+  private readOrganization(organizationId: string): Organization | undefined {
+    const organization = this.organizations.get(organizationId);
+    if (organization === undefined) return undefined;
+    const customerId = this.stripeCustomerIds.get(organizationId);
+    const paymentMethodId = this.stripePaymentMethodIds.get(organizationId);
+    const copy = copyOrganization(organization);
+    if (customerId !== undefined && paymentMethodId !== undefined) {
+      copy.paymentMethod = { customerId, paymentMethodId };
+    }
+    return copy;
+  }
 
   async createOrganization(
     org: Omit<Organization, "id">,
   ): Promise<Organization> {
+    // 新建的组织不可能有 stripe 两格（本方法只写 organizations 这一个
+    // Map），直接拷贝返回，与 PG 的 createOrganization 返回形状一致。
     const saved: Organization = { ...org, id: crypto.randomUUID() };
     this.organizations.set(saved.id, copyOrganization(saved));
     return copyOrganization(saved);
@@ -67,10 +90,7 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
   }
 
   async getOrganization(id: string): Promise<Organization | undefined> {
-    const organization = this.organizations.get(id);
-    return organization === undefined
-      ? undefined
-      : copyOrganization(organization);
+    return this.readOrganization(id);
   }
 
   async addOrganizationMember(
@@ -135,10 +155,10 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
       .filter((m) => m.userId === userId)
       .map((m) => m.orgId);
     return orgIds.flatMap((orgId) => {
-      const organization = this.organizations.get(orgId);
       // 成员行外键指向 organizations（应用里没有删组织的路径），实际
       // 不会丢；get 不到时跳过而不是给 undefined 混进数组。
-      return organization === undefined ? [] : [copyOrganization(organization)];
+      const organization = this.readOrganization(orgId);
+      return organization === undefined ? [] : [organization];
     });
   }
 
@@ -164,6 +184,46 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
       );
     }
     member.paymentLimitCents = limit;
+    return true;
+  }
+
+  async setOrganizationStripeCustomer(
+    orgId: string,
+    customerId: string,
+  ): Promise<boolean> {
+    // 与 PG 的条件 UPDATE 同语义：org 存在且当前为空或相同时才写；
+    // 已有不同值时拒绝，Customer 一经绑定不换。
+    const organization = this.organizations.get(orgId);
+    if (organization === undefined) {
+      return false;
+    }
+    const current = this.stripeCustomerIds.get(orgId);
+    if (current !== undefined && current !== customerId) {
+      return false;
+    }
+    this.stripeCustomerIds.set(orgId, customerId);
+    return true;
+  }
+
+  async setOrganizationPaymentMethod(
+    orgId: string,
+    paymentMethodId: string | null,
+  ): Promise<boolean> {
+    // 与 PG 的条件 UPDATE 同语义：org 必须已有 Customer id（付款方式挂
+    // 在 Customer 上）；null 是解绑（删键，不是赋 undefined），只清
+    // 付款方式、不动 Customer。
+    const organization = this.organizations.get(orgId);
+    if (organization === undefined) {
+      return false;
+    }
+    if (!this.stripeCustomerIds.has(orgId)) {
+      return false;
+    }
+    if (paymentMethodId === null) {
+      this.stripePaymentMethodIds.delete(orgId);
+    } else {
+      this.stripePaymentMethodIds.set(orgId, paymentMethodId);
+    }
     return true;
   }
 }
