@@ -51,12 +51,15 @@ export default {
   "requester.postJob.field.addressSuburb": "Suburb",
   "requester.postJob.field.addressCity": "City",
   "requester.postJob.field.addressPostcode": "Postcode",
-  // 地址自动补全（#830，ADR 0011）：隐私说明、映射不到 LINZ 规范名时的
-  // 提示（不回填任何字段，只提示不拦发布）、候选下拉的 aria-label。
+  // 地址自动补全（#830，ADR 0011）：隐私说明、映射不到 LINZ 规范名 /
+  // resolve ok 但缺字段时的提示（#1156，只提示不拦发布）、候选下拉的
+  // aria-label。
   "requester.postJob.address.privacyNote":
     "Addresses you type here are sent to AddressFinder to suggest matches.",
   "requester.postJob.address.unmatched":
     "We couldn't recognise the suburb automatically. Please fill it in manually.",
+  "requester.postJob.address.incomplete":
+    "We couldn't complete the address automatically. Please fill in the missing fields.",
   "requester.postJob.address.suggestionsLabel": "Address suggestions",
   // 送货字段（#598）：送达地址四字段的 label 与取货地址区分（watch-out：
   // 同名会让按 label 文本找元素的断言撞车）。

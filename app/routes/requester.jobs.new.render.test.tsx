@@ -722,15 +722,18 @@ describe("/requester/jobs/new 渲染：地址四字段（#382）", () => {
     expect(controls).toBe(listId);
   });
 
-  it("补全开启：unmatched 提示是常驻的 role=status 容器（idle 态为空）", () => {
+  it("补全开启：补全提示（unmatched / 缺字段）是常驻的 role=status 容器（idle 态为空）", () => {
     const html = renderNewJob(true, "en", undefined, {
       addressAutocomplete: true,
     });
 
     expect(html).toContain('role="status"');
-    // idle 态没有 unmatched 结果：容器在、内容为空（不出现提示文案）。
-    // 文案含撇号，SSR 会转义成 &#x27;，只比对不含撇号的片段。
+    // idle 态没有 resolve 结果：容器在、内容为空（两条提示文案都不出现）。
+    // 两条文案都含撇号，SSR 会转义成 &#x27;，只比对不含撇号的片段。
     expect(html).not.toContain("recognise the suburb automatically");
+    expect(html).not.toContain(
+      "complete the address automatically. Please fill in the missing fields.",
+    );
   });
 
   it("补全关闭：街道框没有 combobox 语义，也没有 role=status 容器", () => {
