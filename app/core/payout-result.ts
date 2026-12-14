@@ -1,0 +1,338 @@
+// 转账结果登记（#1311，ADR 0015）：财务把 Payout 批次里一行「待转账」
+// 的行登记为「已转账」（银行流水号选填）或「失败」（原因必填）。登记
+// 记录、批次行改状态与账本条目由 Repository 同一个事务写入
+// （recordPayoutLineResult）；这里放校验、错误类型与算账目的命令。
+// - 已转账：`PAYOUT_PENDING:<w>` → `PAIDOUT:<w>`（金额 = 行金额）；
+// - 失败：`PAYOUT_PENDING:<w>` → `PAYABLE:<w>`（行金额）退回应付，行上
+//   扣回的 Recovery 再记 `RECOVERY:<w>` → `PAYABLE:<w>` 反记回去，未结
+//   Recovery 恢复到建批前，下一次批次重新纳入、按余额重算。ADR 0015
+//   只写了「失败 → PAYABLE」，反记 Recovery 是 #1311 验收标准写明的。
+// 不接进 marketplace 和 commands：页面与财务权限门禁在 #1312。
+
+import { MAX_REJECTION_REASON_LENGTH } from "./acceptance";
+import { isPlausibleId } from "./ids";
+import type { NewLedgerEntry } from "./ledger";
+import type {
+  ExclusiveRepository,
+  PayoutBatchLine,
+  PayoutLineOutcome,
+  PayoutRepository,
+} from "./ports";
+import type { NewPayoutLineResult, PayoutLineResult } from "./ports/payout";
+import type { Cents } from "./money";
+
+/** 银行流水号长度上限（UTF-16 码元数，去掉首尾空白后算）。 */
+export const MAX_BANK_REFERENCE_LENGTH = 50;
+
+/** 处理被拒的原因码：路由层按它映射可区分的 4xx，不落成未知 500。 */
+export type PayoutResultErrorCode =
+  | "invalid_outcome"
+  | "invalid_line"
+  | "invalid_reason"
+  | "invalid_bank_reference";
+
+/**
+ * 登记内容不合法：调用方在抛错前不得产生任何副作用（不读行、不写
+ * 库）。错误信息不带原因、流水号原文（ADR 0013 口径，文案进不了日志）。
+ */
+export class PayoutResultInputError extends Error {
+  constructor(
+    readonly code: PayoutResultErrorCode,
+    reason: string,
+  ) {
+    super(`invalid payout result ${code}: ${reason}`);
+    this.name = "PayoutResultInputError";
+  }
+}
+
+/**
+ * 判断是否 PayoutResultInputError：优先 instanceof；路由测试的
+ * vi.resetModules() 会让 core 与路由模块各持一份实例（class 不是同一个），
+ * instanceof 失败时按 name 兜底（写法同 isAdditionalBonusInputError）。
+ */
+export function isPayoutResultInputError(
+  error: unknown,
+): error is PayoutResultInputError {
+  if (error instanceof PayoutResultInputError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PayoutResultInputError";
+}
+
+/** 批次行不存在：命令层映射成 404，不写库。lineId 已过 isPlausibleId。 */
+export class PayoutLineNotFoundError extends Error {
+  constructor(lineId: string) {
+    super(`payout line ${lineId} not found`);
+    this.name = "PayoutLineNotFoundError";
+  }
+}
+
+/** 判断是否 PayoutLineNotFoundError（instanceof 之外按 name 兜底）。 */
+export function isPayoutLineNotFoundError(
+  error: unknown,
+): error is PayoutLineNotFoundError {
+  if (error instanceof PayoutLineNotFoundError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "PayoutLineNotFoundError";
+}
+
+/**
+ * 这一行已经登记过（已转账 / 失败），或行不存在：命令层映射成 409，
+ * 账本与登记表都不变。Repository 改行状态的条件更新也抛它，两池并发
+ * 登记同一行时后到的一次拿到的是它。
+ */
+export class PayoutLineAlreadySettledError extends Error {
+  constructor() {
+    super("payout line is not pending (already settled or missing)");
+    this.name = "PayoutLineAlreadySettledError";
+  }
+}
+
+/** 判断是否 PayoutLineAlreadySettledError（instanceof 之外按 name 兜底）。 */
+export function isPayoutLineAlreadySettledError(
+  error: unknown,
+): error is PayoutLineAlreadySettledError {
+  if (error instanceof PayoutLineAlreadySettledError) {
+    return true;
+  }
+  return (
+    error instanceof Error && error.name === "PayoutLineAlreadySettledError"
+  );
+}
+
+/** C0 控制字符（含 TAB、LF、CR、NUL）与 DEL：按 trim 之前的原串挡。 */
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * 校验失败原因（外部输入）：非字符串、含控制字符、trim 后为空、trim 后
+ * 超过 MAX_REJECTION_REASON_LENGTH 都抛 invalid_reason，返回 trim 后的
+ * 入库值。单行文本，写法对齐 parseRecoveryReason（长度上限与打回理由
+ * 共用同一常量）；NUL 进 PostgreSQL 的 text 会直接抛错。core 不 import
+ * app/form-text.ts（依赖方向见 invisible-chars.ts）。
+ */
+export function parsePayoutFailureReason(input: unknown): string {
+  if (typeof input !== "string") {
+    throw new PayoutResultInputError("invalid_reason", "reason must be a string");
+  }
+  if (CONTROL_CHARS.test(input)) {
+    throw new PayoutResultInputError(
+      "invalid_reason",
+      "reason must not contain control characters",
+    );
+  }
+  const reason = input.trim();
+  if (reason === "") {
+    throw new PayoutResultInputError(
+      "invalid_reason",
+      "reason must not be empty or blank",
+    );
+  }
+  if (reason.length > MAX_REJECTION_REASON_LENGTH) {
+    throw new PayoutResultInputError(
+      "invalid_reason",
+      `reason must not exceed ${MAX_REJECTION_REASON_LENGTH} characters`,
+    );
+  }
+  return reason;
+}
+
+/**
+ * 校验银行流水号（外部输入，选填）：只有 undefined 算没填（表单里取不到
+ * 是 null，路由层先转成 undefined），其余非字符串都校验失败；含控制
+ * 字符同样失败——`" \t "` 是脏输入，不当成没填；trim 后为空串返回
+ * undefined；trim 后超过 MAX_BANK_REFERENCE_LENGTH 失败。
+ */
+export function parseBankReference(input: unknown): string | undefined {
+  if (input === undefined) {
+    return undefined;
+  }
+  if (typeof input !== "string") {
+    throw new PayoutResultInputError(
+      "invalid_bank_reference",
+      "bank reference must be a string",
+    );
+  }
+  if (CONTROL_CHARS.test(input)) {
+    throw new PayoutResultInputError(
+      "invalid_bank_reference",
+      "bank reference must not contain control characters",
+    );
+  }
+  const reference = input.trim();
+  if (reference === "") {
+    return undefined;
+  }
+  if (reference.length > MAX_BANK_REFERENCE_LENGTH) {
+    throw new PayoutResultInputError(
+      "invalid_bank_reference",
+      `bank reference must not exceed ${MAX_BANK_REFERENCE_LENGTH} characters`,
+    );
+  }
+  return reference;
+}
+
+const PAYOUT_OUTCOMES: readonly PayoutLineOutcome[] = ["paid", "failed"];
+
+/** 白名单判断（类型谓词收窄，写法同 isRecoveryActionKind）。 */
+function isPayoutLineOutcome(input: string): input is PayoutLineOutcome {
+  return PAYOUT_OUTCOMES.includes(input as PayoutLineOutcome);
+}
+
+/**
+ * 登记结果（外部输入）：typeof 关卡在前——数组的 includes 会把输入
+ * String() 强转比对，Symbol 会直接抛 TypeError。
+ */
+function parsePayoutOutcome(input: unknown): PayoutLineOutcome {
+  if (typeof input !== "string" || !isPayoutLineOutcome(input)) {
+    throw new PayoutResultInputError(
+      "invalid_outcome",
+      "outcome must be one of paid, failed",
+    );
+  }
+  return input;
+}
+
+/**
+ * 已转账不能带原因（表的 CHECK：outcome = paid 时 reason 为空）：没填
+ * （undefined）或只有空白算没填，带了可见文本或非字符串都拒绝。
+ */
+function assertNoReasonWhenPaid(input: unknown): void {
+  if (input === undefined) {
+    return;
+  }
+  if (typeof input !== "string" || input.trim() !== "") {
+    throw new PayoutResultInputError(
+      "invalid_reason",
+      "a paid line must not carry a reason",
+    );
+  }
+}
+
+/** 登记命令的输入：财务填写的字段一律按不可信输入先校验再用。 */
+export interface RecordPayoutResultInput {
+  /** 批次行 id（路由参数）。 */
+  lineId: unknown;
+  outcome: unknown;
+  /** 银行流水号，选填：没填时传 undefined。 */
+  bankReference?: unknown;
+  /** 失败原因，失败时必填；已转账时不能带。 */
+  reason?: unknown;
+  /** 调用方已确认的操作人（requireUser 得到，非用户输入）。 */
+  operatorId: string;
+}
+
+/** recordPayoutResult 用到的依赖：仓库只取登记需要的三个方法。 */
+export interface PayoutResultDeps {
+  repo: Pick<
+    PayoutRepository,
+    "listPayoutLines" | "recordPayoutLineResult"
+  > &
+    Pick<ExclusiveRepository, "exclusive">;
+  /** 登记时刻：调用时再读，不缓存。 */
+  now: () => Date;
+}
+
+/** 登记对应的账本条目，全部用登记时刻 at，不带 jobId（按 Worker 余额处理）。 */
+function resultEntries(
+  line: PayoutBatchLine,
+  outcome: PayoutLineOutcome,
+  at: Date,
+): NewLedgerEntry[] {
+  const workerId = line.workerId;
+  if (outcome === "paid") {
+    return [
+      {
+        at,
+        from: `PAYOUT_PENDING:${workerId}`,
+        to: `PAIDOUT:${workerId}`,
+        amount: line.amount,
+        memo: "Payout paid",
+      },
+    ];
+  }
+  const entries: NewLedgerEntry[] = [
+    {
+      at,
+      from: `PAYOUT_PENDING:${workerId}`,
+      to: `PAYABLE:${workerId}`,
+      amount: line.amount,
+      memo: "Payout failed",
+    },
+  ];
+  const recovered: Cents = line.recovered;
+  // 反记按行上记的 recovered，不重算未结余额：建批后 Recovery 即使被
+  // 核销，失败时也恢复到建批前（验收标准）。
+  if (recovered > 0) {
+    entries.push({
+      at,
+      from: `RECOVERY:${workerId}`,
+      to: `PAYABLE:${workerId}`,
+      amount: recovered,
+      memo: "Recovery reversal",
+    });
+  }
+  return entries;
+}
+
+/**
+ * 登记一行批次的转账结果：进锁前校验完全部外部输入（校验失败不进锁、
+ * 不读行、不写库），再在 exclusive("payout") 里找到这一行——不存在抛
+ * PayoutLineNotFoundError，不是 pending 抛 PayoutLineAlreadySettledError
+ * （两次并发登记的后到者在锁里读到的已是登记后的状态）——算好账目
+ * 交给 recordPayoutLineResult 同一个事务写入。与 runPayout、Recovery
+ * 处理同一把锁（锁里不要再嵌套调 exclusive）。
+ *
+ * 声明成 async：校验失败也以 rejected promise 返回（同
+ * processRecovery），不同步抛——调用方的 await / allSettled 一视同仁。
+ */
+export async function recordPayoutResult(
+  deps: PayoutResultDeps,
+  input: RecordPayoutResultInput,
+): Promise<PayoutLineResult> {
+  const outcome = parsePayoutOutcome(input.outcome);
+  if (!isPlausibleId(input.lineId)) {
+    throw new PayoutResultInputError(
+      "invalid_line",
+      "line id is not a plausible id",
+    );
+  }
+  const lineId = input.lineId;
+  const bankReference = parseBankReference(input.bankReference);
+  let reason: string | undefined;
+  if (outcome === "failed") {
+    reason = parsePayoutFailureReason(input.reason);
+  } else {
+    assertNoReasonWhenPaid(input.reason);
+  }
+  if (input.operatorId === "") {
+    throw new Error("operator id must not be empty");
+  }
+  const { operatorId } = input;
+  const { repo } = deps;
+
+  return repo.exclusive("payout", async () => {
+    const at = deps.now();
+    const line = (await repo.listPayoutLines()).find(
+      (candidate) => candidate.id === lineId,
+    );
+    if (line === undefined) {
+      throw new PayoutLineNotFoundError(lineId);
+    }
+    if (line.status !== "pending") {
+      throw new PayoutLineAlreadySettledError();
+    }
+    const result: NewPayoutLineResult = {
+      payoutLineId: line.id,
+      outcome,
+      operatorId,
+      at,
+    };
+    if (bankReference !== undefined) result.bankReference = bankReference;
+    if (reason !== undefined) result.reason = reason;
+    return repo.recordPayoutLineResult(
+      result,
+      resultEntries(line, outcome, at),
+    );
+  });
+}

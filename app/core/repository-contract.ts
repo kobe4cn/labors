@@ -9,6 +9,8 @@ import {
   slashBackslash,
 } from "../test/malicious-inputs";
 import { AdditionalBonusDuplicateError } from "./additional-bonus";
+import { PayoutLineAlreadySettledError } from "./payout-result";
+import type { NewPayoutBatchLine } from "./ports";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
@@ -4318,6 +4320,225 @@ export function repositoryContract(
         { ...entries[0], id: expect.any(String) },
         { ...entries[1], id: expect.any(String) },
       ]);
+    });
+
+    // recordPayoutLineResult（#1311，ADR 0015）：批次行改状态、账本条目、
+    // 登记记录同事务。operator_id 有 users 外键：操作人与 Worker 都用真实用户。
+    function pendingLine(workerId: string, amount: number, recovered: number): NewPayoutBatchLine {
+      return {
+        workerId,
+        amount,
+        recovered,
+        accountName: "A Ngata",
+        accountNumber: "01-0123-4567890-12",
+        payableEntryIds: ["entry-1"],
+      };
+    }
+
+    it("recordPayoutLineResult 登记已转账：行变 paid，账本条目与登记一起落，listPayoutLineResults 按写入顺序返回（#1311）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234525",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234526",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      const { lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: operator.id },
+        [pendingLine(worker.id, 12_345, 0), pendingLine(worker.id, 5_000, 0)],
+        [],
+      );
+      const at = new Date(PUBLISHED_AT.getTime() + 60_000);
+      const later = new Date(PUBLISHED_AT.getTime() + 120_000);
+      const paidEntry: NewLedgerEntry = {
+        at,
+        from: `PAYOUT_PENDING:${worker.id}`,
+        to: `PAIDOUT:${worker.id}`,
+        amount: 12_345,
+        memo: "Payout paid",
+      };
+
+      const paid = await repo.recordPayoutLineResult(
+        {
+          payoutLineId: lines[0]!.id,
+          outcome: "paid",
+          bankReference: "TRF-2026-000123",
+          operatorId: operator.id,
+          at,
+        },
+        [paidEntry],
+      );
+      const secondPaid = await repo.recordPayoutLineResult(
+        { payoutLineId: lines[1]!.id, outcome: "paid", operatorId: operator.id, at: later },
+        [],
+      );
+
+      expect(typeof paid.id).toBe("string");
+      // 按写入顺序返回
+      expect(await repo.listPayoutLineResults()).toEqual([paid, secondPaid]);
+      expect(paid).toEqual({
+        id: paid.id,
+        payoutLineId: lines[0]!.id,
+        outcome: "paid",
+        bankReference: "TRF-2026-000123",
+        operatorId: operator.id,
+        at,
+      });
+      // 没填的可空列不放键
+      expect("bankReference" in secondPaid).toBe(false);
+      expect("reason" in secondPaid).toBe(false);
+      // 两行都改成已转账，其余字段不变
+      expect(await repo.listPayoutLines()).toEqual([
+        { ...lines[0], status: "paid" },
+        { ...lines[1], status: "paid" },
+      ]);
+      // 账本条目与登记一起落：按传入顺序，id 由仓库分配
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...paidEntry, id: expect.any(String) },
+      ]);
+      // 读回的是副本：改返回值不影响已存数据
+      const storedPaid = { ...paid };
+      paid.bankReference = "changed";
+      expect(await repo.listPayoutLineResults()).toEqual([storedPaid, secondPaid]);
+    });
+
+    it("recordPayoutLineResult 登记失败：行变 failed，行金额退回与扣回反记两条账目随登记一起落（#1311）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234525",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234526",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      const { lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: operator.id },
+        [pendingLine(worker.id, 5_000, 234)],
+        [],
+      );
+      const at = new Date(PUBLISHED_AT.getTime() + 60_000);
+      const entries: NewLedgerEntry[] = [
+        {
+          at,
+          from: `PAYOUT_PENDING:${worker.id}`,
+          to: `PAYABLE:${worker.id}`,
+          amount: 5_000,
+          memo: "Payout failed",
+        },
+        {
+          at,
+          from: `RECOVERY:${worker.id}`,
+          to: `PAYABLE:${worker.id}`,
+          amount: 234,
+          memo: "Recovery reversal",
+        },
+      ];
+
+      const failed = await repo.recordPayoutLineResult(
+        {
+          payoutLineId: lines[0]!.id,
+          outcome: "failed",
+          reason: "Account closed",
+          operatorId: operator.id,
+          at,
+        },
+        entries,
+      );
+
+      expect(failed).toEqual({
+        id: failed.id,
+        payoutLineId: lines[0]!.id,
+        outcome: "failed",
+        reason: "Account closed",
+        operatorId: operator.id,
+        at,
+      });
+      expect(await repo.listPayoutLineResults()).toEqual([failed]);
+      expect(await repo.listPayoutLines()).toEqual([
+        { ...lines[0], status: "failed" },
+      ]);
+      expect(await repo.listLedgerEntries()).toEqual([
+        { ...entries[0], id: expect.any(String) },
+        { ...entries[1], id: expect.any(String) },
+      ]);
+    });
+
+    it("recordPayoutLineResult 重复登记同一行：第二次抛 PayoutLineAlreadySettledError，行、账本、登记表都不变；行不存在同样抛（#1311）", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234525",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234526",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      const { lines } = await repo.savePayoutWithLines(
+        { at: PUBLISHED_AT, operatorId: operator.id },
+        [pendingLine(worker.id, 5_000, 234)],
+        [],
+      );
+      const at = new Date(PUBLISHED_AT.getTime() + 60_000);
+      const paidEntry: NewLedgerEntry = {
+        at,
+        from: `PAYOUT_PENDING:${worker.id}`,
+        to: `PAIDOUT:${worker.id}`,
+        amount: 5_000,
+        memo: "Payout paid",
+      };
+      const failedEntries: NewLedgerEntry[] = [
+        {
+          at,
+          from: `PAYOUT_PENDING:${worker.id}`,
+          to: `PAYABLE:${worker.id}`,
+          amount: 5_000,
+          memo: "Payout failed",
+        },
+        {
+          at,
+          from: `RECOVERY:${worker.id}`,
+          to: `PAYABLE:${worker.id}`,
+          amount: 234,
+          memo: "Recovery reversal",
+        },
+      ];
+      const first = await repo.recordPayoutLineResult(
+        { payoutLineId: lines[0]!.id, outcome: "paid", operatorId: operator.id, at },
+        [paidEntry],
+      );
+      const ledgerBefore = await repo.listLedgerEntries();
+      const resultsBefore = await repo.listPayoutLineResults();
+      const linesBefore = await repo.listPayoutLines();
+      expect(resultsBefore).toEqual([first]);
+      expect(linesBefore[0]!.status).toBe("paid");
+
+      // 已登记的行再登记（条件更新 0 行）
+      await expect(
+        repo.recordPayoutLineResult(
+          {
+            payoutLineId: lines[0]!.id,
+            outcome: "failed",
+            reason: "Account closed",
+            operatorId: operator.id,
+            at,
+          },
+          failedEntries,
+        ),
+      ).rejects.toBeInstanceOf(PayoutLineAlreadySettledError);
+      // 行不存在：同一个冲突错误，同样什么都不写
+      await expect(
+        repo.recordPayoutLineResult(
+          { payoutLineId: "no-such-line", outcome: "paid", operatorId: operator.id, at },
+          [paidEntry],
+        ),
+      ).rejects.toBeInstanceOf(PayoutLineAlreadySettledError);
+
+      expect(await repo.listLedgerEntries()).toEqual(ledgerBefore);
+      expect(await repo.listPayoutLineResults()).toEqual(resultsBefore);
+      expect(await repo.listPayoutLines()).toEqual(linesBefore);
     });
 
     it("savePayoutWithLines 返回与读回的 payableEntryIds 改了不影响已存数据（两侧都是副本）", async () => {

@@ -18,6 +18,10 @@ import { isGrabRejectedError } from "../core/marketplace/assignments";
 import { createMarketplaceContext } from "../core/marketplace/context";
 import { createRecoveryActionCommands } from "../core/marketplace/recovery-actions";
 import { RecoveryActionError } from "../core/recovery-actions";
+import {
+  PayoutLineAlreadySettledError,
+  recordPayoutResult,
+} from "../core/payout-result";
 import { getServerMarketplace } from "../core/marketplace.server";
 import { createAdvanceScheduler } from "../advance-scheduler.server";
 import { newJobPushRule } from "../core/new-job-push-rule";
@@ -367,6 +371,52 @@ describePg("迁移", () => {
       (await pool.query("SELECT count(*)::int AS n FROM recovery_actions"))
         .rows[0].n,
     ).toBe(2);
+    await truncateAll(pool);
+  });
+
+  // payout_line_results 的只追加触发器与 outcome / 原因 CHECK（#1311，触发器
+  // 在迁移 0056 里手写，不进 snapshot，只能靠用例锁住）。
+  it("payout_line_results 只允许插入：改写与移除都被拒绝；outcome 与原因搭配由 CHECK 兜底", async () => {
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at) VALUES
+         ('plr-migration-worker', '+64219992011', 'worker', now()),
+         ('plr-migration-operator', '+64219992012', 'operator', now())`,
+    );
+    await pool.query(
+      `INSERT INTO payouts (id, seq, at, operator_id, lines)
+       VALUES ('plr-payout', 9001, now(), 'plr-migration-operator', '[]'::jsonb)`,
+    );
+    await pool.query(
+      `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, account_name, account_number, payable_entry_ids, status)
+       VALUES ('plr-line', 'plr-payout', 1, 'plr-migration-worker', 100, 0, 'A', '01-0123-4567890-12', '[]'::jsonb, 'paid')`,
+    );
+    const insert = (id: string, outcome: string, reason: string | null) =>
+      pool.query(
+        `INSERT INTO payout_line_results (id, payout_line_id, outcome, reason, operator_id, at)
+         VALUES ($1, 'plr-line', $2, $3, 'plr-migration-operator', now())`,
+        [id, outcome, reason],
+      );
+    await insert("plr-paid", "paid", null);
+    await expect(
+      pool.query(
+        "UPDATE payout_line_results SET outcome = 'failed', reason = 'x' WHERE id = 'plr-paid'",
+      ),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pool.query("DELETE FROM payout_line_results WHERE id = 'plr-paid'"),
+    ).rejects.toThrow(/append-only/);
+    await expect(insert("plr-paid-reason", "paid", "x")).rejects.toThrow(
+      /payout_line_results_reason_check/,
+    );
+    await expect(
+      insert("plr-failed-no-reason", "failed", null),
+    ).rejects.toThrow(/payout_line_results_reason_check/);
+    await expect(insert("plr-bad-outcome", "pending", null)).rejects.toThrow(
+      /payout_line_results_(outcome|reason)_check/,
+    );
+    expect(
+      (await pool.query("SELECT id, outcome FROM payout_line_results")).rows,
+    ).toEqual([{ id: "plr-paid", outcome: "paid" }]);
     await truncateAll(pool);
   });
 
@@ -2504,6 +2554,132 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     );
 
     expect(nows).toEqual([T + 1_000]);
+  });
+
+  // #1311：两池各自拿 exclusive("payout") 登记同一行（一路已转账、一路
+  // 失败）：只成功一次，后到者在锁里读到已登记状态抛冲突；账本只多先到
+  // 者的条目，登记表只有一条，行状态与先到者的 outcome 一致。
+  it("两池并发登记同一批次行（Promise.allSettled）：只成功一次，账本与登记表只记先到者（#1311）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const repoB = new PostgresRepository(poolB);
+    const worker = await repoA.createUser({
+      phone: "+64219993021",
+      role: "worker",
+    });
+    const operator = await repoA.createUser({
+      phone: "+64219993022",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const { lines } = await repoA.savePayoutWithLines(
+      { at: NOW, operatorId: operator.id },
+      [
+        {
+          workerId: worker.id,
+          amount: 9_000,
+          recovered: 1_000,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-12",
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    const lineId = lines[0]!.id;
+    const deps = (repo: Repository) => ({ repo, now: () => NOW });
+
+    const results = await Promise.allSettled([
+      recordPayoutResult(deps(repoA), {
+        lineId,
+        outcome: "paid",
+        bankReference: "TRF-1",
+        operatorId: operator.id,
+      }),
+      recordPayoutResult(deps(repoB), {
+        lineId,
+        outcome: "failed",
+        reason: "Account closed",
+        operatorId: operator.id,
+      }),
+    ]);
+
+    const fulfilled = results.filter(
+      (
+        r,
+      ): r is PromiseFulfilledResult<
+        Awaited<ReturnType<typeof recordPayoutResult>>
+      > => r.status === "fulfilled",
+    );
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(PayoutLineAlreadySettledError);
+    const winner = fulfilled[0].value.outcome;
+    expect(await repoA.listPayoutLineResults()).toHaveLength(1);
+    expect((await repoA.listPayoutLines())[0]!.status).toBe(winner);
+    // 已转账 1 条账目；失败 2 条（退回应付 + 扣回反记）
+    expect(await repoA.listLedgerEntries()).toHaveLength(
+      winner === "paid" ? 1 : 2,
+    );
+  });
+
+  // 不经 core 的锁、直接在仓库层并发写：条件更新（status = pending）自己
+  // 挡住第二次，不靠 advisory lock 兜底（接口注释的承诺）。
+  it("两池直接并发 recordPayoutLineResult（不拿锁）：条件更新只放行一次，另一次抛冲突、什么都不写（#1311）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const repoB = new PostgresRepository(poolB);
+    const worker = await repoA.createUser({
+      phone: "+64219993023",
+      role: "worker",
+    });
+    const operator = await repoA.createUser({
+      phone: "+64219993024",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const { lines } = await repoA.savePayoutWithLines(
+      { at: NOW, operatorId: operator.id },
+      [
+        {
+          workerId: worker.id,
+          amount: 9_000,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-12",
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    const entry = (memo: string): NewLedgerEntry => ({
+      at: NOW,
+      from: `PAYOUT_PENDING:${worker.id}`,
+      to: `PAIDOUT:${worker.id}`,
+      amount: 9_000,
+      memo,
+    });
+    const results = await Promise.allSettled(
+      [repoA, repoB].map((repo, index) =>
+        repo.recordPayoutLineResult(
+          {
+            payoutLineId: lines[0]!.id,
+            outcome: "paid",
+            operatorId: operator.id,
+            at: NOW,
+          },
+          [entry(`Payout paid ${index}`)],
+        ),
+      ),
+    );
+    const rejected = results.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(PayoutLineAlreadySettledError);
+    expect(await repoA.listPayoutLineResults()).toHaveLength(1);
+    expect(await repoA.listLedgerEntries()).toHaveLength(1);
   });
 });
 
