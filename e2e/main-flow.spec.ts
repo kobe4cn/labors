@@ -3895,6 +3895,131 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1172（zh-CN 术语统一 5/5，票面 Browser check）：Worker 抢单列表、
+  // Requester Job 详情、Operator Job 列表各截一张 zh-CN 图，确认没有英文
+  // 常用术语混写。复用 serial 块里已登录的三个 context（发码 60 秒限频，
+  // 不重新登录）；jobId 此刻还是 grabbed（#301 之后才验收），详情页正好
+  // 显示「已抢单」。否定断言按 #1101 限定在字典元素上并逐元素扫：导航、
+  // 顶栏标题、表头、状态徽章、术语标签——页面上的 Job 标题、描述、
+  // Organization 名是英文用户内容，不能整页搜「Job」。断言完各切回英文，
+  // 不把语言偏好漏给后面的步骤（同 #362 的写法）。
+  test("三页 zh-CN：常用术语译成中文、字典元素无英文混写（#1172）", async () => {
+    // 译名表「译成中文」栏的常用术语 + 旧译「档位」「争议」。
+    const banned = [
+      "Job",
+      "Worker",
+      "Requester",
+      "Operator",
+      "Assignment",
+      "Grab",
+      "档位",
+      "争议",
+    ];
+    // 逐元素逐词扫：scope 只装字典文案（正例锚点已先行断言存在）。
+    const sweep = async (label: string, scopes: Locator[]) => {
+      const elements = (await Promise.all(scopes.map((s) => s.all()))).flat();
+      expect(
+        elements.length,
+        `${label} 一个字典元素都没找到，断言会空过`,
+      ).toBeGreaterThan(0);
+      for (const el of elements) {
+        for (const term of banned) {
+          await expect(el, `${label} 的字典元素含 ${term}`).not.toContainText(
+            term,
+          );
+        }
+      }
+    };
+
+    // 1. worker-1 抢单列表：顶栏标题、主导航、卡片里的评分行都是字典文案。
+    const worker = workerPage!;
+    await switchLang(worker, "zh-CN", "/worker/jobs");
+    const workerNav = worker.getByRole("navigation", { name: "工人主导航" });
+    await expect(workerNav).toHaveCount(1);
+    const workerTitle = worker.locator("header h1");
+    await expect(workerTitle).toHaveText("可抢工单");
+    const ratingLines = worker.locator("p").filter({ hasText: "发单方评分" });
+    await expect(ratingLines.first()).toBeVisible();
+    await sweep("worker /worker/jobs", [workerNav, workerTitle, ratingLines]);
+    await worker.screenshot({
+      path: "test-results/worker-1172-jobs-zh-CN.png",
+    });
+    await switchLang(worker, "en", "/worker/jobs");
+    await expect(
+      worker.getByRole("navigation", { name: "Worker main navigation" }),
+    ).toHaveCount(1);
+
+    // 2. requester-1 的 Job 详情（grabbed）：状态徽章、时间窗口行、价格
+    //    拆分、「这位工人」小节；描述卡里是英文用户内容，不进扫描范围。
+    //    Requester 侧 grabbed 的徽章是 Requester 视角文案「已有工人接单」
+    //（#159，不是 Worker 视角的「已抢单」）。
+    const requester = requesterPage!;
+    await switchLang(requester, "zh-CN", `/requester/jobs/${jobId}`);
+    const requesterNav = requester.getByRole("navigation", {
+      name: "发单方主导航",
+    });
+    await expect(requesterNav).toHaveCount(1);
+    const badge = requester
+      .locator("h1")
+      .getByText("已有工人接单", { exact: true });
+    await expect(badge).toHaveCount(1);
+    const priceLabels = requester
+      .locator("span")
+      .filter({ hasText: /工单价格|平台服务费|合计应付/ });
+    await expect(
+      priceLabels.filter({ hasText: "工单价格" }).first(),
+    ).toBeVisible();
+    const timeWindowLine = requester
+      .locator("p")
+      .filter({ hasText: "时间窗口" });
+    await expect(timeWindowLine.first()).toBeVisible();
+    const workerMarkTitle = requester
+      .locator("h2")
+      .filter({ hasText: "这位工人" });
+    await expect(workerMarkTitle).toHaveCount(1);
+    await sweep("requester 详情", [
+      requesterNav,
+      badge,
+      timeWindowLine,
+      priceLabels,
+      workerMarkTitle,
+      requester.getByRole("button", { name: "收藏这位工人" }),
+      requester.getByRole("button", { name: "拉黑这位工人" }),
+    ]);
+    await requester.screenshot({
+      path: "test-results/requester-1172-job-detail-zh-CN.png",
+    });
+    await switchLang(requester, "en", `/requester/jobs/${jobId}`);
+    await expect(
+      requester.getByRole("navigation", { name: "Requester main navigation" }),
+    ).toHaveCount(1);
+
+    // 3. operator 的 Job 列表（1280 宽正好是表格，#1059）：侧栏导航与
+    //    表头按 <th> 逐个扫（#1101），不整页搜「Job」（标题列是用户内容）。
+    const operator = operatorPage!;
+    await switchLang(operator, "zh-CN", "/operator/jobs");
+    const operatorNav = operator.getByRole("navigation", {
+      name: "运营主导航",
+    });
+    await expect(operatorNav).toHaveCount(1);
+    await expect(
+      operator.getByRole("columnheader", { name: "工单价格" }),
+    ).toBeVisible();
+    await expect(
+      operator.getByRole("columnheader", { name: "工人" }),
+    ).toBeVisible();
+    const headers = operator.locator("th");
+    await expect(headers.first()).toBeVisible();
+    await sweep("operator /operator/jobs", [operatorNav, headers]);
+    await operator.screenshot({
+      path: "test-results/operator-1172-jobs-zh-CN.png",
+    });
+    await switchLang(operator, "en", "/operator/jobs");
+    await expect(
+      operator.getByRole("columnheader", { name: "Worker" }),
+    ).toBeVisible();
+  });
+
   // Worker 视图（#301，票面 Browser check）：Assignment 详情的顶部
   // Timeline（5 节点、done 带时间、当前步 aria-current="step"）与底部
   // 导航「我的工单」的链接和高亮。本步骤跑在夹具推进第一张单之前：
@@ -4272,6 +4397,81 @@ test.describe.serial("主链路", () => {
     await expect(
       rows.nth(0).getByRole("link", { name: "E2E dispute job" }),
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
+  });
+
+  // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
+  // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
+  // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
+  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。operator-2
+  // 复用上面 Category 用例的登录会话。
+  test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、三个空态（#1211）", async () => {
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${disputeAssignmentId}`);
+
+    await expect(
+      page.getByRole("heading", { level: 1, name: "E2E dispute job" }),
+    ).toBeVisible();
+
+    // 完工证据：说明原文 + 恰好 2 张照片；照片按 alt（= 区块标题）定位。
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Completion evidence" }),
+    ).toBeVisible();
+    await expect(page.getByText("All done, photos attached.")).toBeVisible();
+    await expect(
+      page.getByRole("img", { name: "Completion evidence" }),
+    ).toHaveCount(2);
+
+    // 两次打回：理由各一次；打回照片共 2 张；旧完工照片快照共 4 张
+    //（每条打回 2 张，#321）。
+    const rejections = page.getByText(
+      "Part of the job is not finished as described, please redo it.",
+    );
+    await expect(rejections).toHaveCount(2);
+    await expect(page.getByRole("img", { name: "Rework", exact: true })).toHaveCount(2);
+    await expect(
+      page.getByRole("img", {
+        name: "Completion photos at the time of this rejection",
+      }),
+    ).toHaveCount(4);
+
+    // 有数据的三个区块不显示空态；没有数据的三个显示空态。
+    await expect(
+      page.getByText("No completion evidence submitted yet."),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("This assignment has never been sent back."),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("No variations on this assignment."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No dispute record or statement yet."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No messages in this assignment."),
+    ).toBeVisible();
+
+    // zh-CN：区块标题与空态变中文，Dispute / Variation 保留英文；
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(page, "zh-CN", `/operator/disputes/${disputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { level: 2, name: "完工凭证" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "打回", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Variation" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Dispute 说明" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { level: 2, name: "聊天记录" }),
+    ).toBeVisible();
+    await expect(page.getByText("还没有 Dispute 记录或说明。")).toBeVisible();
+
+    await switchLang(page, "en", `/operator/disputes/${disputeAssignmentId}`);
   });
 
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
@@ -5754,6 +5954,77 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1213（票面 Browser check 1–3）：Worker 在详情页发起 Dispute。独立造
+  // 一张首次被打回的单（rejected、没有 disputedAt；造数照「第二张 Job」
+  // 只打回一次），不与已有 Dispute 支线共用。放在这里：本单从 rejected
+  // 进 disputed 仍占收入页锁定中，排在 #686 收入页用例（写死锁定金额）和
+  // #1210 Operator Dispute 列表用例（写死行数）之后才不改坏它们；又要
+  // 排在 #898 之前：那条让 worker-2 三次放弃后被暂停抢单。Worker
+  // 用 worker-2（同票面 Browser check）：worker-1 跑到这里名下没结的单
+  // 已到 Tier 并发上限，抢不了新单。
+  test("Worker 详情页发起 Dispute：空白说明字段旁报错，填好后进 In dispute、表单消失（#1213）", async () => {
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E worker raise dispute job",
+    );
+    const assignment = await grabAndCheckIn("worker-2", job.id);
+    await submitEvidence("worker-2", assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await expectJobStatus(requesterPage!, job.id, "Rejected");
+
+    const page = worker2Page!;
+    await page.goto(`/worker/assignments/${assignment.id}`);
+    // 状态徽章在页面 PageHeader 的 h1 里（外壳顶栏的 h1 是栏目名，不含状态）。
+    const badge = (status: string) =>
+      page.getByRole("heading", { level: 1 }).getByText(status, { exact: true });
+    const disputeForm = page.locator(
+      'form:has(input[name="intent"][value="raiseDispute"])',
+    );
+
+    // 1. 表单可见。
+    await expect(
+      page.getByRole("heading", { name: "Raise a dispute" }),
+    ).toBeVisible();
+    await expect(disputeForm).toHaveCount(1);
+    await expect(badge("Rejected")).toBeVisible();
+
+    // 2. 说明只填空格：textarea 带 required，完全为空会被浏览器原生校验
+    // 拦下、到不了服务端；纯空白能放行，服务端 parseStrictText 判成
+    // required 返回 400，错误挂在说明字段旁（aria-describedby），状态不变。
+    const statement = page.getByLabel("Describe what went wrong (required)");
+    const submit = page.getByRole("button", { name: "Submit dispute" });
+    await statement.fill("   ");
+    await submit.click();
+    await expect(statement).toHaveAccessibleDescription(
+      "Please describe what went wrong.",
+    );
+    await expect(statement).toHaveAttribute("aria-invalid", "true");
+    await expect(badge("Rejected")).toBeVisible();
+    await expect(disputeForm).toHaveCount(1);
+
+    // 验收补：说明是单行（#427），textarea 里按回车换行会被拒，报错要
+    // 直接说「写成一行」，不能只说「有无法保存的字符」。
+    await statement.fill("Line one\nLine two");
+    await submit.click();
+    await expect(statement).toHaveAccessibleDescription(
+      "Write the description on one line, without line breaks or special characters.",
+    );
+    await expect(badge("Rejected")).toBeVisible();
+
+    // 3. 填好说明再提交：等徽章变 In dispute（loader 重跑），表单消失；
+    // Requester 一侧同样是 In dispute。
+    await statement.fill(
+      "The work was finished as described; the marks were there before.",
+    );
+    await submit.click();
+    await expect(badge("In dispute")).toBeVisible();
+    await expect(disputeForm).toHaveCount(0);
+    await expect(
+      page.getByRole("heading", { name: "Raise a dispute" }),
+    ).toHaveCount(0);
+    await expectJobStatus(requesterPage!, job.id, "In dispute");
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
@@ -6108,5 +6379,4 @@ test.describe.serial("主链路", () => {
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
   });
-
 });

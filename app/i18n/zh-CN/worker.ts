@@ -153,6 +153,25 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "打开页面后放弃的后果已经变化，请重新查看并确认。",
   "worker.assignment.abandon.severity.afterStart":
     "现在放弃会按最重一档扣减 Reliability 分数，这张工单也会过期。",
+  // Worker 发起 Dispute（#1213）：首次被打回后对裁决有异议时提交说明
+  // 与辅证照片（0–5 张），提交后单子转 disputed、表单消失。Dispute 按
+  // 译名约定保留英文（#1115）。错误码只给固定文案，不带提交值。
+  "worker.assignment.dispute.raise.title": "发起 Dispute",
+  "worker.assignment.dispute.raise.statementLabel": "说明哪里有问题（必填）",
+  "worker.assignment.dispute.raise.photoLabel": "附照片（可选，最多 5 张）",
+  "worker.assignment.dispute.raise.submit": "提交 Dispute",
+  "worker.assignment.dispute.raise.error.statement.required":
+    "请说明哪里有问题。",
+  "worker.assignment.dispute.raise.error.statement.invalidCharacters":
+    "说明请写成一行，不要换行或使用特殊字符。",
+  "worker.assignment.dispute.raise.error.statement.tooLong":
+    "说明最多 500 字。",
+  "worker.assignment.dispute.raise.error.photo.tooMany":
+    "照片最多 5 张。",
+  "worker.assignment.dispute.raise.error.photo.tooLarge":
+    "有照片太大，无法上传。",
+  "worker.assignment.dispute.raise.error.photo.invalid":
+    "照片读取失败，请重新选择图片文件。",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",

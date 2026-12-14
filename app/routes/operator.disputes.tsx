@@ -1,10 +1,10 @@
 // /operator/disputes（#1210，Dispute 7a/10）：运营后台的只读 Dispute
 // 列表，列出待处理的两类 Assignment（disputed 未结案、Rework 未结案，
 // 规则与结案口径在 app/operator/disputes.ts）。每行链接到证据页
-// /operator/disputes/<assignmentId>（证据页在后续子票做，现在点了 404
-// 由框架兜底）。普通运营和财务都放行（ADR 0006：非资金功能不区分档
-// 位）；布局 loader 虽然也调了 requireOperator，但两个 loader 并行执
-// 行，本页必须自己挡。只读页面：不导出 action。
+// /operator/disputes/<assignmentId>（#1211）。普通运营和财务都放行
+//（ADR 0006：非资金功能不区分档位）；布局 loader 虽然也调了
+// requireOperator，但两个 loader 并行执行，本页必须自己挡。只读页面：
+// 不导出 action。
 import { Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.disputes";
 
