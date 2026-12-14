@@ -226,4 +226,12 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
     }
     return true;
   }
+
+  async getOrganizationStripeCustomerId(
+    orgId: string,
+  ): Promise<string | undefined> {
+    // 与 PG 的单列 select 同语义：键不在（org 不存在，或还没写过
+    // Customer）时 Map.get 本来就是 undefined，不抛错。
+    return this.stripeCustomerIds.get(orgId);
+  }
 }

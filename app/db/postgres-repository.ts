@@ -2067,6 +2067,21 @@ export class PostgresRepository implements Repository {
     return rows.length > 0;
   }
 
+  async getOrganizationStripeCustomerId(
+    orgId: string,
+  ): Promise<string | undefined> {
+    // 只读 Customer 一列（#1241）：getOrganization 的 paymentMethod 要
+    // 两列都有值才带，读不到只有 Customer 的 org；「开始绑定」不重复建
+    // Customer、「确认绑定」核对 SetupIntent 的 customer 都要走这条读。
+    // 按主键一次查询，null（没写过）或没有这行时返回 undefined。
+    const rows = await this.db
+      .select({ customerId: schema.organizations.stripeCustomerId })
+      .from(schema.organizations)
+      .where(eq(schema.organizations.id, orgId))
+      .limit(1);
+    return rows[0]?.customerId ?? undefined;
+  }
+
   async updateUserLang(id: string, lang: Lang): Promise<void> {
     const rows = await this.db
       .update(schema.users)

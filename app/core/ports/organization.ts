@@ -133,4 +133,13 @@ export interface OrganizationRepository {
     orgId: string,
     paymentMethodId: string | null,
   ): Promise<boolean>;
+  /**
+   * 只读 Organization 已存的 Stripe Customer id（#1241，ADR 0010）：
+   * 有 Customer 就返回，不要求已绑付款方式——和 getOrganization 的
+   * paymentMethod 不同（那个要两列都有值才带）。还没有 Customer 或
+   * org 不存在时返回 undefined（不抛错）。「开始绑定」（不重复建
+   * Customer）和「确认绑定」（核对 SetupIntent 的 customer 属于本
+   * Organization）用它读。
+   */
+  getOrganizationStripeCustomerId(orgId: string): Promise<string | undefined>;
 }
