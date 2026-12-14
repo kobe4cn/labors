@@ -9,11 +9,16 @@
 //    「尚未绑定付款方式」/「No payment method saved yet」；已绑定卡或
 //    NZ 银行账户时只下发与显示 type / brand? / last4，HTML 和 .data
 //    响应里均不出现 pm_ / cus_ id 或 orgId。
+// 3. action（#1319，#1124 拆 4/5）：同源校验与角色门禁在前；intent=start
+//    先看收款开关（关闭时 503，不建 Customer / SetupIntent）再调命令层，
+//    返回体只有 clientSecret；intent=confirm 成功返回 { ok: true }。两个
+//    响应与 loader 都不含 pm_ / cus_ id，clientSecret 只出现在 start 的响应
+//    里；网关故障时日志只记错误名（文案里带付款方式 id），不记 message。
 import { randomUUID } from "node:crypto";
 import { createElement, type ComponentType } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FakePaymentGateway } from "../core/fakes";
 import type { OperatorPermission, PaymentMethodSummary, User } from "../core/ports";
@@ -48,6 +53,7 @@ beforeEach(() => {
 
 async function loadRoute() {
   return {
+    action: route.action,
     loader: route.loader,
     meta: route.meta,
     Page: route.default,
@@ -136,6 +142,7 @@ function renderPage(
   hydration: {
     lang: Lang;
     paymentMethod: PaymentMethodSummary | null;
+    publishableKey?: string;
   },
 ): string {
   const Stub = createRoutesStub([
@@ -333,7 +340,11 @@ describe("/requester/organizations/:orgId/payment-method：掩码数据与页面
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
 
     const data = await loader(loaderArgs(org.id, { Cookie: cookie }));
-    expect(data).toEqual({ lang: "en", paymentMethod: null });
+    expect(data).toEqual({
+      lang: "en",
+      paymentMethod: null,
+      publishableKey: undefined,
+    });
     const serialized = JSON.stringify(data);
     expect(serialized).toContain('"paymentMethod":null');
     expect(serialized).not.toContain("pm_");
@@ -518,14 +529,577 @@ describe("/requester/organizations/:orgId/payment-method：掩码数据与页面
         matches: [],
       }) as unknown as Route.MetaArgs;
 
-    expect(meta(metaArgs({ lang: "zh-CN", paymentMethod: null }))).toEqual([
+    expect(meta(metaArgs({ lang: "zh-CN", paymentMethod: null, publishableKey: undefined }))).toEqual([
       { title: "付款方式 · Labors" },
     ]);
-    expect(meta(metaArgs({ lang: "en", paymentMethod: null }))).toEqual([
+    expect(meta(metaArgs({ lang: "en", paymentMethod: null, publishableKey: undefined }))).toEqual([
       { title: "Payment method · Labors" },
     ]);
     expect(meta(metaArgs(undefined))).toEqual([
       { title: "Payment method · Labors" },
     ]);
+  });
+});
+
+describe("/requester/organizations/:orgId/payment-method loader：Stripe 公钥（#1319）", () => {
+  it("没配 STRIPE_PUBLISHABLE_KEY 时 publishableKey 为 undefined，配了下发（页面据此决定能否渲染 Payment Element）", async () => {
+    const { loader, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+    expect(
+      (await loader(loaderArgs(org.id, { Cookie: cookie }))).publishableKey,
+    ).toBeUndefined();
+
+    workerRouteState.stripePublishableKey = "pk_test_1319";
+    expect(
+      (await loader(loaderArgs(org.id, { Cookie: cookie }))).publishableKey,
+    ).toBe("pk_test_1319");
+  });
+});
+
+describe("/requester/organizations/:orgId/payment-method 页面：绑定 / 替换入口（#1319）", () => {
+  it.each([
+    { lang: "en" as const, bound: false, button: "Add payment method" },
+    { lang: "zh-CN" as const, bound: false, button: "绑定付款方式" },
+    { lang: "en" as const, bound: true, button: "Replace payment method" },
+    { lang: "zh-CN" as const, bound: true, button: "替换付款方式" },
+  ])(
+    "$lang（已绑定=$bound）：恰好一个「$button」按钮；初始不渲染 Payment Element，也不带上一次的提示",
+    async ({ lang, bound, button }) => {
+      const { Page } = await loadRoute();
+      const html = renderPage(
+        Page,
+        "00000000-0000-4000-8000-000000000131",
+        {
+          lang,
+          paymentMethod: bound
+            ? { type: "card", brand: "visa", last4: "4242" }
+            : null,
+          publishableKey: "pk_test_setup",
+        },
+      );
+
+      // 先断言入口存在且唯一，下面的「不包含」才不是空过（#1101）。
+      expect(html.match(/<button/g)).toHaveLength(1);
+      expect(html).toMatch(
+        new RegExp(`<button[^>]*type="button"[^>]*>${button}</button>`),
+      );
+      // 绑定表单只在拿到 clientSecret 之后才渲染；三个提示只在 action 返回后出现。
+      expect(html).not.toContain("<form");
+      expect(html).not.toContain("seti_");
+      expect(html).not.toContain("Payment method saved.");
+      expect(html).not.toContain("Payment gateway is not configured.");
+      expect(html).not.toContain("Payment collection is not enabled.");
+    },
+  );
+});
+
+// ───────────────────────── action（#1319）─────────────────────────
+// 契约：intent=start 返回 { clientSecret }（响应头 private, no-store）或
+// 503 { paymentsUnavailable: true }；intent=confirm 带 setupIntentId，
+// 成功返回 { ok: true }。两边的返回体都不带 pm_ / cus_ id，clientSecret 只
+// 出现在 start 的响应里。
+/** action 里 data() 的返回（DataWithResponseInit）：读返回体与响应 init
+ * （状态、头），写法同 login.test.ts。 */
+function dataOf(result: Awaited<ReturnType<typeof route.action>>): {
+  data: unknown;
+  init: ResponseInit | null | undefined;
+} {
+  if (!("data" in result)) {
+    throw new Error("预期返回 data()，实际是 Response");
+  }
+  return { data: result.data, init: result.init };
+}
+
+/** 返回体必须是以 key 为键的对象，取出这个字段（顺带把 unknown 收窄）。 */
+function fieldOf(result: { data: unknown }, key: string): unknown {
+  if (
+    typeof result.data === "object" &&
+    result.data !== null &&
+    key in result.data
+  ) {
+    return (result.data as Record<string, unknown>)[key];
+  }
+  throw new Error(`返回体里没有 ${key}：${JSON.stringify(result.data)}`);
+}
+
+/** 以管理员身份发起绑定，返回 Fake 网关的 SetupIntent id。 */
+async function startSetupId(
+  action: typeof route.action,
+  orgId: string,
+  cookie: string,
+): Promise<string> {
+  return setupIntentIdOf(
+    fieldOf(await action(actionArgs(orgId, START, { cookie })), "clientSecret"),
+  );
+}
+
+function actionArgs(
+  orgId: string,
+  body: URLSearchParams | FormData,
+  options: {
+    cookie?: string;
+    /** null 表示不带 Origin（「拿不到同源证据」的用例）；默认同站 http://x。 */
+    origin?: string | null;
+    dataRequest?: boolean;
+  } = {},
+): Route.ActionArgs {
+  const suffix = options.dataRequest ? ".data" : "";
+  const headers: Record<string, string> = {};
+  if (options.cookie !== undefined) {
+    headers.Cookie = options.cookie;
+  }
+  if (options.origin !== null) {
+    headers.Origin = options.origin ?? "http://x";
+  }
+  return {
+    request: new Request(
+      `http://x/requester/organizations/${encodeURIComponent(orgId)}/payment-method${suffix}`,
+      { method: "post", body, headers },
+    ),
+    params: { orgId },
+    context: {},
+  } as Route.ActionArgs;
+}
+
+const START = new URLSearchParams({ intent: "start" });
+
+function confirmForm(setupIntentId: string): URLSearchParams {
+  return new URLSearchParams({ intent: "confirm", setupIntentId });
+}
+
+/** Fake 网关的 clientSecret 以 intent id 开头、以 _secret_fake 结尾（与 Stripe 同形）。 */
+function setupIntentIdOf(clientSecret: unknown): string {
+  if (
+    typeof clientSecret !== "string" ||
+    !/^seti_fake_[0-9a-f-]+_secret_fake$/.test(clientSecret)
+  ) {
+    throw new Error(`不是 Fake 网关的 clientSecret：${String(clientSecret)}`);
+  }
+  return clientSecret.slice(0, -"_secret_fake".length);
+}
+
+function statusOf(caught: unknown): number | undefined {
+  return (caught as { init?: ResponseInit }).init?.status;
+}
+
+async function loginAdmin(): Promise<{
+  cookie: string;
+}> {
+  return { cookie: await commitLogin(new Request("http://x/"), "requester-1") };
+}
+
+describe("/requester/organizations/:orgId/payment-method action：门禁", () => {
+  it.each([
+    { label: "页面请求", dataRequest: false },
+    { label: ".data 请求", dataRequest: true },
+  ])("未登录（$label）：302 到 /login，不碰网关", async ({ dataRequest }) => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const createCustomer = vi.spyOn(gateway, "createCustomer");
+
+    for (const body of [START, confirmForm("seti_fake_1319")]) {
+      const caught = await catchThrown(() =>
+        action(actionArgs(org.id, body, { dataRequest })),
+      );
+      expect(caught).toBeInstanceOf(Response);
+      expect((caught as Response).status).toBe(302);
+      expect((caught as Response).headers.get("Location")).toMatch(
+        /\/login\?redirectTo=/,
+      );
+    }
+    expect(createCustomer).not.toHaveBeenCalled();
+    expect(gateway.setupIntents.size).toBe(0);
+  });
+
+  it.each([
+    { userId: "worker-1", label: "Worker" },
+    { userId: "operator-1", label: "Operator（finance）" },
+    { userId: "operator-2", label: "Operator（general）" },
+    { userId: "requester-member", label: "本 Organization 的普通 Member" },
+    { userId: "requester-outsider", label: "非成员 Requester" },
+  ])(
+    "$label：start 与 confirm 都是 403，不建 Customer / SetupIntent（页面与 .data）",
+    async ({ userId }) => {
+      const { action, commitLogin } = await loadRoute();
+      const org = await seedOrgActors();
+      const gateway = workerRouteState.gateway!;
+      const cookie = await commitLogin(new Request("http://x/"), userId);
+      const createCustomer = vi.spyOn(gateway, "createCustomer");
+      const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+
+      for (const dataRequest of [false, true]) {
+        for (const body of [START, confirmForm("seti_fake_1319")]) {
+          const caught = await catchThrown(() =>
+            action(actionArgs(org.id, body, { cookie, dataRequest })),
+          );
+          expect(statusOf(caught)).toBe(403);
+        }
+      }
+      expect(createCustomer).not.toHaveBeenCalled();
+      expect(getSetupIntent).not.toHaveBeenCalled();
+      expect(gateway.customers.size).toBe(0);
+      expect(gateway.setupIntents.size).toBe(0);
+    },
+  );
+
+  it.each([
+    { label: "外站 Origin", origin: "https://evil.example" },
+    { label: "Origin: null", origin: "null" },
+    { label: "没有任何同源证据的头", origin: null },
+  ])("跨站 POST（$label）：403 Response，管理员身份也不碰网关", async ({ origin }) => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const createCustomer = vi.spyOn(gateway, "createCustomer");
+    const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+
+    for (const body of [START, confirmForm("seti_fake_1319")]) {
+      const caught = await catchThrown(() =>
+        action(actionArgs(org.id, body, { cookie, origin })),
+      );
+
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(403);
+      expect(response.headers.get("Set-Cookie")).toBeNull();
+    }
+    expect(createCustomer).not.toHaveBeenCalled();
+    expect(getSetupIntent).not.toHaveBeenCalled();
+    expect(gateway.setupIntents.size).toBe(0);
+  });
+});
+
+describe("/requester/organizations/:orgId/payment-method action：收款开关", () => {
+  it("开关关闭（available=false）：start 返回 503 paymentsUnavailable，不建 Customer / SetupIntent（去掉开关检查会变红）", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+
+    // 开关打开时同一管理员正常拿到 clientSecret：对照证明下面 503 来自开关门禁。
+    const okStart = dataOf(
+      await action(actionArgs(org.id, START, { cookie })),
+    );
+    expect(okStart.init?.status).toBeUndefined();
+    expect(setupIntentIdOf(fieldOf(okStart, "clientSecret"))).toMatch(
+      /^seti_fake_/,
+    );
+    const customersBefore = gateway.customers.size;
+    const intentsBefore = gateway.setupIntents.size;
+    expect(customersBefore).toBeGreaterThan(0);
+    expect(intentsBefore).toBeGreaterThan(0);
+
+    collectionStatus = { available: false, testMode: false };
+    const createCustomer = vi.spyOn(gateway, "createCustomer");
+    const createSetupIntent = vi.spyOn(gateway, "createSetupIntent");
+
+    for (const dataRequest of [false, true]) {
+      const blocked = dataOf(
+        await action(actionArgs(org.id, START, { cookie, dataRequest })),
+      );
+      expect(blocked.init?.status).toBe(503);
+      expect(blocked.data).toEqual({ paymentsUnavailable: true });
+    }
+    expect(createCustomer).not.toHaveBeenCalled();
+    expect(createSetupIntent).not.toHaveBeenCalled();
+    expect(gateway.customers.size).toBe(customersBefore);
+    expect(gateway.setupIntents.size).toBe(intentsBefore);
+  });
+
+  it("开关关闭时仍先走门禁：未登录 302、Worker 403，不落到 503", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    collectionStatus = { available: false, testMode: false };
+
+    const anon = await catchThrown(() => action(actionArgs(org.id, START)));
+    expect(anon).toBeInstanceOf(Response);
+    expect((anon as Response).status).toBe(302);
+
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const worker = await catchThrown(() =>
+      action(actionArgs(org.id, START, { cookie })),
+    );
+    expect(statusOf(worker)).toBe(403);
+  });
+});
+
+describe("/requester/organizations/:orgId/payment-method action：绑定流程", () => {
+  it("管理员 start → confirm：先绑定 NZ BECS，再替换成卡；actionData 与 loader 都不含 pm_ / cus_，confirm 的响应不带 clientSecret", async () => {
+    const { action, loader } = await loadRoute();
+    const repo = workerRouteState.repo!;
+    const org = await seedOrgActors();
+    const { cookie } = await loginAdmin();
+    expect((await repo.getOrganization(org.id))!.paymentMethod).toBeUndefined();
+
+    const round = async (
+      paymentMethod: Parameters<FakePaymentGateway["completeSetupIntent"]>[1],
+      expected: { type: string; brand?: string; last4: string },
+    ) => {
+      const started = dataOf(
+        await action(actionArgs(org.id, START, { cookie })),
+      );
+      // 响应体只有 clientSecret 这一个键，且禁止缓存（clientSecret 是付款要素）。
+      expect(started.init?.status).toBeUndefined();
+      expect(started.init?.headers).toEqual({
+        "Cache-Control": "private, no-store",
+      });
+      const clientSecret = String(fieldOf(started, "clientSecret"));
+      const setupIntentId = setupIntentIdOf(clientSecret);
+      expect(Object.keys(started.data as object).sort()).toEqual([
+        "clientSecret",
+      ]);
+
+      await workerRouteState.gateway!.completeSetupIntent(
+        setupIntentId,
+        paymentMethod,
+      );
+      const confirmed = dataOf(
+        await action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
+      );
+      expect(confirmed.init?.status).toBeUndefined();
+      expect(Object.keys(confirmed.data as object)).toEqual(["ok"]);
+
+      // 库里确实存了 Stripe 的 id（否则下面的「不泄露」是空过）。
+      const stored = (await repo.getOrganization(org.id))!.paymentMethod!;
+      expect(stored.customerId).toMatch(/^cus_/);
+      expect(stored.paymentMethodId).toMatch(/^pm_/);
+
+      // 两个响应加起来只出现 clientSecret 里的 seti_，没有任何 pm_ / cus_；
+      // clientSecret 本身只在 start 的响应里。
+      const actionData = JSON.stringify({
+        started: started.data,
+        confirmed: confirmed.data,
+      });
+      expect(actionData).not.toContain(stored.customerId);
+      expect(actionData).not.toContain(stored.paymentMethodId);
+      expect(actionData).not.toContain("pm_");
+      expect(actionData).not.toContain("cus_");
+      // clientSecret 是完整串（seti_…_secret_fake），确认响应里连前缀都没有。
+      expect(clientSecret).toMatch(/^seti_fake_.*_secret_fake$/);
+      expect(JSON.stringify(confirmed.data)).not.toContain(clientSecret);
+      expect(JSON.stringify(confirmed.data)).not.toContain("seti_");
+
+      // confirm 后 loader 下发新的掩码，同样不含 id、orgId 和 clientSecret。
+      const loaded = await loader(loaderArgs(org.id, { Cookie: cookie }));
+      expect(loaded.paymentMethod).toEqual(expected);
+      const loaderData = JSON.stringify(loaded);
+      expect(loaderData).not.toContain(stored.customerId);
+      expect(loaderData).not.toContain(stored.paymentMethodId);
+      expect(loaderData).not.toContain("pm_");
+      expect(loaderData).not.toContain("cus_");
+      expect(loaderData).not.toContain("seti_");
+      expect(loaderData).not.toContain(org.id);
+    };
+
+    await round(
+      { type: "nz_bank_account", last4: "5555" },
+      { type: "nz_bank_account", last4: "5555" },
+    );
+    await round(undefined, { type: "card", brand: "visa", last4: "4242" });
+  });
+
+  it("confirm 被命令层拒绝：状态原样返回（没成功 400、别的 Organization 的 400、形状不对 403），不落库", async () => {
+    const { action } = await loadRoute();
+    const repo = workerRouteState.repo!;
+    const gateway = workerRouteState.gateway!;
+    const org = await seedOrgActors();
+    // 第二个 Organization，同一位管理员：它的 SetupIntent 不是本 org 的。
+    const otherOrg = await repo.createOrganizationWithAdmin(
+      {
+        name: "Second Org Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-06-01T08:00:00Z"),
+      },
+      "requester-1",
+    );
+    const { cookie } = await loginAdmin();
+    const startFor = (orgId: string): Promise<string> =>
+      startSetupId(action, orgId, cookie);
+    const pendingId = await startFor(org.id);
+    const otherOrgIntentId = await startFor(otherOrg.id);
+    await gateway.completeSetupIntent(otherOrgIntentId);
+    const confirmStatus = async (setupIntentId: string): Promise<
+      number | undefined
+    > =>
+      statusOf(
+        await catchThrown(() =>
+          action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
+        ),
+      );
+
+    // SetupIntent 还没成功（客户端没在 Stripe 那边完成）。
+    expect(await confirmStatus(pendingId)).toBe(400);
+    // 成功了，但属于另一个 Organization 的 Customer。
+    expect(await confirmStatus(otherOrgIntentId)).toBe(400);
+
+    // 形状不像 SetupIntent id：命令层在碰网关之前挡下。
+    const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+    for (const value of [
+      "",
+      "seti_",
+      "SETI_123",
+      "seti_123\n",
+      "pm_fake_1",
+      `seti_${"a".repeat(200)}`,
+    ]) {
+      expect(await confirmStatus(value)).toBe(403);
+    }
+    expect(getSetupIntent).not.toHaveBeenCalled();
+    expect((await repo.getOrganization(org.id))!.paymentMethod).toBeUndefined();
+  });
+
+  it.each(allMaliciousStrings)(
+    "setupIntentId 恶意输入（$label）：403，不碰网关",
+    async ({ value }) => {
+      const { action } = await loadRoute();
+      const org = await seedOrgActors();
+      const gateway = workerRouteState.gateway!;
+      const { cookie } = await loginAdmin();
+      const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+
+      const caught = await catchThrown(() =>
+        action(actionArgs(org.id, confirmForm(value), { cookie })),
+      );
+
+      expect(statusOf(caught)).toBe(403);
+      expect(getSetupIntent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("未知 intent、缺 setupIntentId、setupIntentId 不是字符串、请求体不是表单：400，不碰网关", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const createCustomer = vi.spyOn(gateway, "createCustomer");
+    const getSetupIntent = vi.spyOn(gateway, "getSetupIntent");
+
+    const withFile = new FormData();
+    withFile.set("intent", "confirm");
+    withFile.set("setupIntentId", new File(["x"], "pm.txt", { type: "text/plain" }));
+    const notForm = new Request(
+      "http://x/requester/organizations/" +
+        encodeURIComponent(org.id) +
+        "/payment-method",
+      {
+        method: "post",
+        body: "{}",
+        headers: { "Content-Type": "application/json", Origin: "http://x", Cookie: cookie },
+      },
+    );
+    const bodies: Array<
+      URLSearchParams | FormData | { request: Request }
+    > = [
+      new URLSearchParams(),
+      new URLSearchParams({ intent: "" }),
+      new URLSearchParams({ intent: "Start" }),
+      new URLSearchParams({ intent: "remove" }),
+      new URLSearchParams({ intent: "confirm" }),
+      withFile,
+      { request: notForm },
+    ];
+    let index = 0;
+    for (const body of bodies) {
+      const caught = await catchThrown(() =>
+        "request" in body
+          ? action({ request: body.request, context: {} } as Route.ActionArgs)
+          : action(actionArgs(org.id, body, { cookie })),
+      );
+      expect(statusOf(caught), `第 ${index} 个请求体`).toBe(400);
+      index += 1;
+    }
+    expect(createCustomer).not.toHaveBeenCalled();
+    expect(getSetupIntent).not.toHaveBeenCalled();
+    expect(gateway.setupIntents.size).toBe(0);
+  });
+});
+
+describe("/requester/organizations/:orgId/payment-method action：网关故障只记错误名", () => {
+  // console.error 的 spy 必须还原：留到后面的用例会吞掉它们的输出，
+  // 再次 spy 时拿到的还是同一个 mock，调用次数会累加。
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("start 时网关报错（文案带 cus_ id）：500，日志恰好一条、只有错误名", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(gateway, "createSetupIntent").mockRejectedValueOnce(
+      new Error("customer not found: cus_x"),
+    );
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(org.id, START, { cookie })),
+    );
+
+    expect(statusOf(caught)).toBe(500);
+    // 先断言调用次数再比对完整参数：记 message、打整个 error 对象或多打
+    // 一条都变红（#1096）。
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls).toEqual([
+      ["organization payment method action failed", "Error"],
+    ]);
+  });
+
+  it("confirm 时网关抛的不是 Error（字符串带 pm_ id）：500，日志只记类型名", async () => {
+    const { action } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const { cookie } = await loginAdmin();
+    const setupIntentId = await startSetupId(action, org.id, cookie);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(gateway, "getSetupIntent").mockRejectedValueOnce(
+      "stripe unavailable for pm_y",
+    );
+
+    const caught = await catchThrown(() =>
+      action(actionArgs(org.id, confirmForm(setupIntentId), { cookie })),
+    );
+
+    expect(statusOf(caught)).toBe(500);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls).toEqual([
+      ["organization payment method action failed", "string"],
+    ]);
+  });
+
+  it("命令层定好的状态（Member 403、SetupIntent 没成功 400）不是故障：不记日志", async () => {
+    const { action, commitLogin } = await loadRoute();
+    const org = await seedOrgActors();
+    const gateway = workerRouteState.gateway!;
+    const adminCookie = await loginAdmin();
+    const setupIntentId = await startSetupId(
+      action,
+      org.id,
+      adminCookie.cookie,
+    );
+    const memberCookie = await commitLogin(
+      new Request("http://x/"),
+      "requester-member",
+    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const forbidden = await catchThrown(() =>
+      action(actionArgs(org.id, START, { cookie: memberCookie })),
+    );
+    const rejected = await catchThrown(() =>
+      action(
+        actionArgs(org.id, confirmForm(setupIntentId), {
+          cookie: adminCookie.cookie,
+        }),
+      ),
+    );
+
+    expect(statusOf(forbidden)).toBe(403);
+    expect(statusOf(rejected)).toBe(400);
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(gateway.setupIntents.size).toBe(1);
   });
 });
