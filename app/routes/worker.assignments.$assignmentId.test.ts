@@ -1989,13 +1989,53 @@ describe("/worker/assignments/:assignmentId action：到场签到", () => {
     }
   });
 
+  it("签到表单不带 photoCapturedAt：真实 Core 判 capturedAtMissing，400 照片字段错误、不进日志、不推进（#666）", async () => {
+    const { action, commitLogin } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const { assignment } = await seedGrabbedAssignment();
+    // grabbedAt 09:00Z、时钟 08:00Z 窗口为空：先拨过 grab，让被拒原因
+    // 是缺拍摄时间而不是越界（#666）。
+    workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // FormData.delete 删掉该名字的全部字段（一张照片一个隐藏字段，#555）：
+    // 关掉页面 JS 的原生提交就是这种情况，整组不带 capturedAt。
+    const fd = checkInForm();
+    fd.delete("photoCapturedAt");
+    const spies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "warn"),
+    ];
+    try {
+      const result = (await action(
+        assignmentActionArgs(assignment.id, fd, { Cookie: cookie }),
+      )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.photo).toBe("capturedAtMissing");
+      // 错误码固定、不拼提交值：响应不带 Core 的英文 message，拍摄时间
+      // 本身是隐私（#49），不得回显、不进日志。
+      expect(JSON.stringify(result)).not.toContain("capture time");
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+      // 失败路径无副作用：状态没推进。
+      expect(await assignmentStatus(assignment.id)).toBe("grabbed");
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  });
+
   it("Core 拒绝签到（capturedOutOfWindow）：400 照片字段错误、不回显 message、不进日志、不推进（#409）", async () => {
     const { action, commitLogin } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     const { assignment } = await seedGrabbedAssignment();
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
-    // 路由目前只构造 { data, contentType }，越界 capturedAt 走不到命令，
-    // 只能 spy；接上客户端是照片证据 7/8 的事。
+    // #555 后表单已把 photoCapturedAt 传给 Core，越界在真实 Core 就能走
+    // 到；mock 形式保留下来锁定「错误码 → 照片字段错误」的直传映射，不
+    // 依赖具体照片构造（真实 Core 的 missing 拒绝见上一用例）。
     const restore = await rejectMarketplaceCommand(
       "checkIn",
       "capturedOutOfWindow",
@@ -2479,6 +2519,44 @@ describe("/worker/assignments/:assignmentId action：提交完工凭证", () => 
     expect(result).toBeInstanceOf(Response);
     expect((result as Response).status).toBe(302);
     expect(await assignmentStatus(grabbed.id)).toBe("evidenceSubmitted");
+  });
+
+  it("2 个文件只有 1 个 photoCapturedAt：真实 Core 判 capturedAtMissing，400、状态不推进（#666）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1, 2, 3]))],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    // #555 的解析约定：隐藏字段与文件个数不一致时整组都不带 capturedAt，
+    // Core 按 capturedAtMissing 拒（#666）。
+    const fd = new FormData();
+    fd.append("intent", "evidence");
+    fd.append(
+      "photos",
+      new File([new Uint8Array([4, 5, 6])], "b.jpg", { type: "image/jpeg" }),
+    );
+    fd.append(
+      "photos",
+      new File([new Uint8Array([7, 8, 9])], "c.jpg", { type: "image/jpeg" }),
+    );
+    fd.append("note", "All done");
+    fd.append(
+      "photoCapturedAt",
+      String(workerRouteState.clock!.now().getTime()),
+    );
+
+    const result = (await action(
+      assignmentActionArgs(grabbed.id, fd, { Cookie: cookie }),
+    )) as { data: { fieldErrors: { photo: string } }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.photo).toBe("capturedAtMissing");
+    expect(JSON.stringify(result)).not.toContain("capture time");
+    // 失败路径无副作用：状态停在 checkedIn。
+    expect(await assignmentStatus(grabbed.id)).toBe("checkedIn");
   });
 
   it.each(["capturedOutOfWindow", "capturedAtMissing"] as const)(
