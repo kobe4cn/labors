@@ -3921,10 +3921,41 @@ test.describe.serial("主链路", () => {
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "Rejected");
 
+    // #1174：打回一次后 Worker 详情页时间线 6 个节点，「被打回」（done 带
+    // 时间）插在凭证步之前；还没有「已转交运营裁决」。
+    const worker = workerPage!;
+    await worker.goto(`/worker/assignments/${assignment.id}`);
+    const items = worker.locator("ol li");
+    await expect(items).toHaveCount(6);
+    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(
+      worker.getByText("Referred to Operator for a decision"),
+    ).toHaveCount(0);
+
     // Rework：重交 Evidence 回到 evidenceSubmitted，第二次打回 → disputed。
     await submitEvidence("worker-1", assignment.id);
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "In dispute");
+
+    // #1174：第二次打回直接进 Dispute 后时间线 7 个节点，「被打回」之后
+    // 紧跟「已转交运营裁决」，两个都 done 带时间（disputedAt 与第二次
+    // rejectedAt 同一时刻）。
+    await worker.reload();
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(3)).toContainText(
+      "Referred to Operator for a decision",
+    );
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done（重交过的那张）。
+    await expect(items.nth(4)).toContainText("Evidence submitted");
+    await expect(items.nth(5)).toContainText("Accepted");
+    await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
   });
 
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
@@ -5211,5 +5242,58 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Grab this job" }),
     ).toBeDisabled();
+  });
+
+  // Warranty 7c/8（#1048）：Recovery 扣分进「我的」页的 Reliability 卡片，
+  // 分「拒绝返修」「返修超时」两种，各显示日期与扣分；不显示关联的
+  // Claim / Job（#635 的隐私决定，页面上本来就没有字段可显示）。事件直插
+  // 库（表无外键、列全 NOT NULL，写法照 #655 的通知插库）。放在 #635 用例
+  // 之后（那边断言 worker-1 是 95 分）、也不用 worker-2（#898 用例已把它
+  // 暂停），插完后 worker-1 是 95 − 20 − 10 = 65 分。
+  test("Worker「我的」页 Reliability 卡片显示拒绝返修 / 返修超时扣分（#1048）", async () => {
+    await pool.query(
+      `insert into warranty_recovery_events (claim_id, worker_id, cause, source, at)
+       values ('e2e-wc-1', 'worker-1', 'refused', 'guarantee', now()),
+              ('e2e-wc-2', 'worker-1', 'timedOut', 'guarantee', now())`,
+    );
+
+    // 复用 #1049 用例刚建好的 worker-1 会话（发码 60 秒限频，再 login 会
+    // too_soon）；单跑（-g 过滤）时前面用例被跳过，落在 /login 才补登录。
+    const page = workerPage!;
+    await page.goto("/worker/me");
+    if (page.url().includes("/login")) {
+      await login(page, WORKER_PHONE, "/worker/me");
+      await page.goto("/worker/me");
+    }
+    const reliabilityCard = page
+      .getByRole("heading", { level: 2, name: "Reliability", exact: true })
+      .locator("..");
+    // 65 分：Recovery 不触发暂停、也没低于阈值 60，无暂停 / 过低提示。
+    await expect(reliabilityCard).toContainText("65");
+    await expect(
+      reliabilityCard.getByText("too low to grab jobs"),
+    ).toHaveCount(0);
+    await expect(
+      reliabilityCard.getByText("can't grab new jobs"),
+    ).toHaveCount(0);
+    // 两条各出现一次：文案按 cause 区分，带日期与扣分数值。
+    const today = formatDayKey(localDayKey(new Date()), "en");
+    await expect(
+      reliabilityCard.getByText(`Warranty repair refused · ${today} · −20`),
+    ).toHaveCount(1);
+    await expect(
+      reliabilityCard.getByText(`Warranty repair timed out · ${today} · −10`),
+    ).toHaveCount(1);
+
+    // zh-CN：「拒绝返修」「返修超时」（看完切回 en，不把语言偏好漏给
+    // 后面可能新增的用例）。
+    await switchLang(page, "zh-CN", "/worker/me");
+    await expect(reliabilityCard).toContainText("拒绝返修");
+    await expect(reliabilityCard).toContainText("返修超时");
+    // 切回英文键（否定断言之前先断言目标存在，见上）。
+    await expect(
+      reliabilityCard.getByText("Warranty repair refused"),
+    ).toHaveCount(0);
+    await switchLang(page, "en", "/worker/me");
   });
 });

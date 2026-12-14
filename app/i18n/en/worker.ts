@@ -247,6 +247,9 @@ export default {
   "worker.me.reliability.heavy": "Heavy abandonment",
   "worker.me.reliability.afterStart": "Abandonment after the start",
   "worker.me.reliability.disputeLoss": "Dispute lost",
+  // Recovery 扣分（#1048）：拒绝返修 / 返修超时，原因照 warranty 的 cause。
+  "worker.me.reliability.recoveryRefused": "Warranty repair refused",
+  "worker.me.reliability.recoveryTimedOut": "Warranty repair timed out",
   "worker.me.reliability.suspendedBefore": "You can't grab new jobs until",
   "worker.me.reliability.low":
     "Your Reliability score is too low to grab jobs.",

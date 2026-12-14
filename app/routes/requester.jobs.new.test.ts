@@ -31,6 +31,10 @@ const state = vi.hoisted(() => ({
   // #1010：收款开关（isPaymentCollectionAvailable 的替身值）。生产语义由
   // 用例自己组合——「生产 + 没配 Stripe 密钥」要把两个都置上。
   collectionAvailable: true,
+  // 发布路径收款检查（checkPaymentCollectionForPublish）的替身值；不设时
+  // 跟 collectionAvailable 走。单独可设，才能断言 publish 用的是这一个
+  // （#1179 验收：路由改回 isPaymentCollectionAvailable 会丢告警）。
+  publishCheckAvailable: undefined as boolean | undefined,
   // Core 拒绝发布的注入口（#598 送货字段映射测试）：表单层比 Core 严，
   // 真实路径造不出「表单放过、Core 拒」的送货输入，置值后 publishJob
   // 直接抛这个错误。
@@ -77,9 +81,17 @@ vi.mock("../core/marketplace.server", async () => {
       }
       return marketplace;
     },
-    // 真实实现按「非生产，或两个 Stripe 密钥都配了」判断（#1010）；测试里
-    // 由 state 驱动，生产语义由用例自己组合。
+    // 真实实现按「非生产，或收款配置合格」判断（#1010、#1179）；测试里
+    // 由 state 驱动，生产语义由用例自己组合。publish 路径用
+    // checkPaymentCollectionForPublish（配错时真实现还会发运营告警），
+    // loader 用 isPaymentCollectionAvailable，两者共用同一替身值。
     isPaymentCollectionAvailable: () => state.collectionAvailable,
+    checkPaymentCollectionForPublish: () =>
+      state.publishCheckAvailable ?? state.collectionAvailable,
+    paymentCollectionStatus: () => ({
+      available: state.collectionAvailable,
+      testMode: state.collectionAvailable,
+    }),
   };
 });
 
@@ -144,6 +156,7 @@ beforeEach(() => {
   state.gateway = new FakePaymentGateway();
   state.production = false;
   state.collectionAvailable = true;
+  state.publishCheckAvailable = undefined;
   state.rejectPublish = undefined;
   // loader 会调 getServerAddressLookup()（#830）：两个变量留 undefined 时
   // 真模块会从宿主机 .env 读值，开发机只配一个凭据就会让本文件的 loader
@@ -604,7 +617,7 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(state.gateway!.charges).toEqual([]);
   });
 
-  it("收款不可用（生产没配 Stripe 密钥）POST：503，不写库、不扣款、不记账", async () => {
+  it("收款不可用（生产没配 Stripe 密钥，#1179 起含配错的情况）POST：503，不写库、不扣款、不记账、不建 PaymentIntent", async () => {
     const { route, commitLogin } = await loadRoutes();
     await state.repo!.createUser({
       id: "requester-1",
@@ -614,6 +627,8 @@ describe("/requester/jobs/new action：门禁", () => {
     const cookie = await commitLogin(new Request("http://x/"), "requester-1");
     state.production = true;
     state.collectionAvailable = false;
+    // 网关一动钱的方法都不该被碰到（503 在 parsePublishForm 与写库之前）。
+    const createIntent = vi.spyOn(state.gateway!, "createPaymentIntent");
 
     const result = (await route.action(
       actionArgs(validForm(), { Cookie: cookie }),
@@ -624,6 +639,35 @@ describe("/requester/jobs/new action：门禁", () => {
     expect(await state.repo!.listJobs()).toEqual([]);
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
     expect(state.gateway!.charges).toEqual([]);
+    expect(createIntent).not.toHaveBeenCalled();
+  });
+
+  it("publish 用发布路径的收款检查（#1179）：loader 的开关为 true、发布检查为 false 时仍 503，不写库、不建 PaymentIntent", async () => {
+    const { route, commitLogin } = await loadRoutes();
+    await state.repo!.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    state.production = true;
+    // 只有发布检查（配错时会发运营告警的那一个）说不可用：路由若改回
+    // isPaymentCollectionAvailable，这里会放行发布，告警也随之丢失。
+    state.collectionAvailable = true;
+    state.publishCheckAvailable = false;
+    const createIntent = vi.spyOn(state.gateway!, "createPaymentIntent");
+
+    const result = (await route.action(
+      actionArgs(validForm(), { Cookie: cookie }),
+    )) as unknown as {
+      data: { paymentsUnavailable: boolean };
+      init: ResponseInit;
+    };
+
+    expect(result.init.status).toBe(503);
+    expect(result.data.paymentsUnavailable).toBe(true);
+    expect(await state.repo!.listJobs()).toEqual([]);
+    expect(createIntent).not.toHaveBeenCalled();
   });
 
   it("生产配齐两个 Stripe 密钥（收款可用，#1010）：publish 不再 503，302 跳付款页（#1012），Job 停在 pendingPayment、已建 PaymentIntent", async () => {

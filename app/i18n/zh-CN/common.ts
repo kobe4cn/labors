@@ -50,6 +50,10 @@ const zhCN: Record<keyof typeof enCommon, string> = {
   "common.status.cancelled": "已取消",
   "common.status.expired": "已过期",
   "common.status.rejected": "已拒绝",
+  // Timeline 的额外节点（#1174）：打回与第二次打回直接转 Dispute
+  //（「争议」一律写 Dispute，#1115 译名表）。
+  "common.status.rejectedByRequester": "被打回",
+  "common.status.handedToOperator": "已转交运营裁决",
   "common.status.disputed": "争议中",
   "common.status.withdrawn": "已退出",
   "common.status.pendingPayment": "待付款",

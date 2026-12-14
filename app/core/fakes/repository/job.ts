@@ -13,6 +13,7 @@ import type {
   JobRepository,
   NewJob,
 } from "../../ports";
+import type { SavedPaymentMethod } from "../../ports/payments";
 import { InMemoryCategoryStore } from "./category";
 
 /** 存取都复制，避免调用方拿到 Map 里的原对象后改到内部状态。 */
@@ -63,6 +64,10 @@ function copyCategorySnapshot(snapshot: CategorySnapshot): CategorySnapshot {
 function copyJobPayment(payment: JobPayment): JobPayment {
   return {
     ...payment,
+    // customer 浅拷成新对象（#1121）：改副本里的付款方式不动存储。
+    ...(payment.customer === undefined
+      ? {}
+      : { customer: { ...payment.customer } }),
     createdAt: new Date(payment.createdAt),
   };
 }
@@ -86,7 +91,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
 
   async saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents },
+    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
   ): Promise<Job> {
     // 同 saveJob 的检查；整个方法体同步执行（校验与两笔写入之间没有
     // await），与 PG 一个事务对齐：任一步失败两者都不留。
@@ -104,6 +109,10 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
       price: payment.price,
       fee: payment.fee,
       status: "pending",
+      // 发布时用的付款方式（#1121）：带 customer 才写这个键。
+      ...(payment.customer === undefined
+        ? {}
+        : { customer: { ...payment.customer } }),
       createdAt: new Date(),
     }));
     return copyJob(saved);
@@ -203,6 +212,7 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     jobId: string,
     outcome: "succeeded" | "failed",
     entries: NewLedgerEntry[],
+    failureReason?: string,
   ): Promise<boolean> {
     const previous = this.jobs.get(jobId);
     const previousPayment = this.jobPayments.get(jobId);
@@ -220,9 +230,17 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     });
     this.jobs.set(jobId, next);
     if (previousPayment !== undefined) {
+      // 失败原因码（#1121）：只在 failed 且本次生效时并入，succeeded
+      // 或没生效（上面已提前返回 false）都不写。
       this.jobPayments.set(
         jobId,
-        copyJobPayment({ ...previousPayment, status: outcome }),
+        copyJobPayment({
+          ...previousPayment,
+          status: outcome,
+          ...(outcome === "failed" && failureReason !== undefined
+            ? { failureReason }
+            : {}),
+        }),
       );
     }
     const appended: LedgerEntry[] = [];

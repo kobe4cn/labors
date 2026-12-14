@@ -435,6 +435,26 @@ const FORBIDDEN_CELLS: Array<{
     call: (c) => c.getLedger(),
   },
   {
+    command: "listRecoveries",
+    roles: ["requester", "worker"],
+    call: (c) => c.listRecoveries(),
+  },
+  {
+    command: "writeOffRecovery",
+    roles: ["requester", "worker"],
+    call: (c) => c.writeOffRecovery("worker-1", "10.00", "核销"),
+  },
+  {
+    command: "collectRecovery",
+    roles: ["requester", "worker"],
+    call: (c) => c.collectRecovery("worker-1", "10.00", "收回"),
+  },
+  {
+    command: "markRecoveryCollecting",
+    roles: ["requester", "worker"],
+    call: (c) => c.markRecoveryCollecting("worker-1", "催收中"),
+  },
+  {
     command: "registerOrganization",
     roles: ["worker", "operator"],
     call: (c) =>
@@ -6503,5 +6523,155 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
     );
     // 404 / 400 都不写 Bonus 记录
     expect(await repo.listAdditionalBonuses()).toEqual([]);
+  });
+});
+
+describe("Recovery 处理命令只有财务 Operator 能调（#1025，ADR 0006 / 0012）", () => {
+  /** 种子欠款：RECOVERY:<workerId> 负余额即未结（同 recovery-actions.test.ts）。 */
+  function seedOutstanding(
+    repo: InMemoryRepository,
+    workerId: string,
+    amount: number,
+  ) {
+    return repo.appendLedgerEntry({
+      at: new Date(NOW.getTime() - 24 * 60 * 60_000),
+      from: `RECOVERY:${workerId}`,
+      to: "GUARANTEE",
+      amount,
+      memo: "Guarantee refund recovery",
+    });
+  }
+
+  it("finance 放行：核销 / 收回 / 催收中都进 core，operatorId 是会话用户，处理记录与账本各多一条", async () => {
+    const { clock, repo, marketplace } = setup();
+    // 欠款 $150：核销 $120.50、收回 $10 之后还剩 $19.50 可查。
+    await seedOutstanding(repo, "worker-1", 15_000);
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    clock.advance(5 * 60_000);
+
+    const writeOff = await financeOperator.writeOffRecovery(
+      "worker-1",
+      "120.50",
+      "核销",
+    );
+    const collected = await financeOperator.collectRecovery(
+      "worker-1",
+      "10.00",
+      "现金收回",
+    );
+    const collecting = await financeOperator.markRecoveryCollecting(
+      "worker-1",
+      "催收中",
+    );
+
+    // 命令层不接 operatorId 参数：操作者记录为会话用户
+    expect(writeOff.operatorId).toBe(USERS.operator.id);
+    expect(collected.operatorId).toBe(USERS.operator.id);
+    expect(collecting.operatorId).toBe(USERS.operator.id);
+    expect(writeOff).toMatchObject({
+      workerId: "worker-1",
+      kind: "write_off",
+      amount: 12_050,
+      reason: "核销",
+    });
+    expect(collected).toMatchObject({
+      kind: "collection",
+      amount: 1_000,
+    });
+    // 催收中只是标记：金额为空、不记账
+    expect(collecting).toMatchObject({ kind: "collecting", amount: null });
+
+    const entries = await repo.listLedgerEntries();
+    // 种子 1 条 + 核销 1 条 + 收回 1 条；催收中不写账本
+    expect(entries).toHaveLength(ledgerBefore + 2);
+    expect(entries.at(-2)).toMatchObject({
+      from: "WRITEOFF",
+      to: "RECOVERY:worker-1",
+      amount: 12_050,
+    });
+    expect(entries.at(-1)).toMatchObject({
+      from: "EXTERNAL_RECEIPT",
+      to: "RECOVERY:worker-1",
+      amount: 1_000,
+    });
+
+    const actions = await repo.listRecoveryActions();
+    expect(actions).toHaveLength(3);
+    expect(actions.map((a) => a.kind)).toEqual([
+      "write_off",
+      "collection",
+      "collecting",
+    ]);
+    const recoveries = await financeOperator.listRecoveries();
+    expect(recoveries).toEqual([
+      {
+        workerId: "worker-1",
+        outstanding: 1_950,
+        latest: collecting,
+      },
+    ]);
+  });
+
+  it("general、未设、null、脏权限（FINANCE / 带空格 / 未知值）与 Worker / Requester 一律 403：四个命令都不写账本、不写处理记录", async () => {
+    const { repo, marketplace } = setup();
+    // 欠款真实够用：去掉门禁后 writeOff 会真写库，这条测试才会变红。
+    await seedOutstanding(repo, "worker-1", 15_000);
+    const financeOperator = commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+    await financeOperator.writeOffRecovery("worker-1", "1.00", "基准");
+    const ledgerBefore = (await repo.listLedgerEntries()).length;
+    const actionsBefore = await repo.listRecoveryActions();
+
+    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
+    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
+    const denied = [
+      ["general", { ...USERS.operator, operatorPermission: "general" }],
+      ["未设权限", USERS.operator],
+      ["null", { ...USERS.operator, operatorPermission: null as never }],
+      [
+        "大写 FINANCE",
+        { ...USERS.operator, operatorPermission: "FINANCE" as never },
+      ],
+      [
+        "带空格",
+        { ...USERS.operator, operatorPermission: " finance " as never },
+      ],
+      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
+      ["Worker", USERS.worker],
+      ["Requester", USERS.requester],
+      // 纵深防御：即使非 Operator 身上带了 finance 权限也一律 403
+      [
+        "带 finance 的 Worker",
+        { ...USERS.worker, operatorPermission: "finance" as never },
+      ],
+      [
+        "带 finance 的 Requester",
+        { ...USERS.requester, operatorPermission: "finance" as never },
+      ],
+    ] as const;
+    for (const [label, user] of denied) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden(`${label} 查 Recovery 列表`, () =>
+        commands.listRecoveries(),
+      );
+      await expectForbidden(`${label} 核销`, () =>
+        commands.writeOffRecovery("worker-1", "10.00", "核销"),
+      );
+      await expectForbidden(`${label} 收回`, () =>
+        commands.collectRecovery("worker-1", "10.00", "收回"),
+      );
+      await expectForbidden(`${label} 标催收中`, () =>
+        commands.markRecoveryCollecting("worker-1", "催收中"),
+      );
+    }
+    // 403 全部发生在进 core 之前：账本与处理记录一条都不多
+    expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
+    expect(await repo.listRecoveryActions()).toEqual(actionsBefore);
   });
 });

@@ -63,6 +63,7 @@ import {
   RatingAlreadyExistsError,
 } from "../core/ports";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
+import type { SavedPaymentMethod } from "../core/ports/payments";
 import type {
   JobOpenPhase,
   OpenPhaseConfig,
@@ -183,6 +184,17 @@ function jobPaymentFromRow(row: JobPaymentRow): JobPayment {
   };
   if (row.paymentIntentId !== null) {
     payment.paymentIntentId = row.paymentIntentId;
+  }
+  // 发布时的付款方式（#1121）：两个 id 都有值才算一条完整的
+  // SavedPaymentMethod，缺一边不放键（同 gstNumber 的约定）。
+  if (row.customerId !== null && row.paymentMethodId !== null) {
+    payment.customer = {
+      customerId: row.customerId,
+      paymentMethodId: row.paymentMethodId,
+    };
+  }
+  if (row.failureReason !== null) {
+    payment.failureReason = row.failureReason;
   }
   return payment;
 }
@@ -1008,7 +1020,7 @@ export class PostgresRepository implements Repository {
 
   async saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents },
+    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
   ): Promise<Job> {
     // Job（status 固定 pendingPayment，不看传入的 NewJob.status）与
     // 付款记录同一事务：任一步失败两者都不落库。categoryId 不存在时
@@ -1029,6 +1041,13 @@ export class PostgresRepository implements Repository {
           price: payment.price,
           fee: payment.fee,
           status: "pending",
+          // 发布时用的付款方式（#1121）：带 customer 才写两个 id。
+          ...(payment.customer === undefined
+            ? {}
+            : {
+                customerId: payment.customer.customerId,
+                paymentMethodId: payment.customer.paymentMethodId,
+              }),
           createdAt: new Date(),
         });
         return jobFromRow(rows[0]);
@@ -1098,12 +1117,14 @@ export class PostgresRepository implements Repository {
     jobId: string,
     outcome: "succeeded" | "failed",
     entries: NewLedgerEntry[],
+    failureReason?: string,
   ): Promise<boolean> {
     // 一个事务（同一连接）里完成 Job 的条件更新、付款记录与账本追加
     //（写法同 transitionOpenJobWithEntries）：记账写入失败时整个事务
     // 回滚，Job 仍是 pendingPayment，可从原状态重做。条件只认
     // pendingPayment 且只改 status（不用 jobColumns 整行覆盖），重复
-    // 结算（webhook 重投）更新 0 行、返回 false，没有副作用。
+    // 结算（webhook 重投）更新 0 行、返回 false，没有副作用——
+    // failureReason 也一样不会被已结算过的重投覆盖（#1121）。
     const settled = await this.db.transaction(async (tx) => {
       const rows = await tx
         .update(schema.jobs)
@@ -1118,9 +1139,16 @@ export class PostgresRepository implements Repository {
       if (rows.length === 0) {
         return false;
       }
+      // 失败原因码（#1121）：只在 failed 且本次结算生效时写，不放
+      // 网关原始错误消息；succeeded 没有失败原因，传了也不写。
       await tx
         .update(schema.jobPayments)
-        .set({ status: outcome })
+        .set({
+          status: outcome,
+          ...(outcome === "failed" && failureReason !== undefined
+            ? { failureReason }
+            : {}),
+        })
         .where(eq(schema.jobPayments.jobId, jobId));
       // failed 不记账（#517：Job 不发布，资金没动）
       if (outcome === "succeeded" && entries.length > 0) {

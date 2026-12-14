@@ -66,6 +66,7 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobAccepted":
     case "jobPaymentFailed":
     case "jobPaymentSucceeded":
+    case "evidenceRejected":
       return event.jobId;
     case "chatMessage":
       return undefined;
@@ -92,6 +93,7 @@ function textFor(
     case "jobAccepted":
     case "jobPaymentFailed":
     case "jobPaymentSucceeded":
+    case "evidenceRejected":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);

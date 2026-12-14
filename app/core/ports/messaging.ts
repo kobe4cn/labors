@@ -16,7 +16,13 @@ export type NotificationEvent =
     }
   | { kind: "chatMessage"; assignmentId: string }
   | { kind: "jobPaymentFailed"; jobId: string }
-  | { kind: "jobPaymentSucceeded"; jobId: string };
+  | { kind: "jobPaymentSucceeded"; jobId: string }
+  | {
+      kind: "evidenceRejected";
+      jobId: string;
+      assignmentId: string;
+      disputed: boolean;
+    };
 
 /**
  * 按 kind 白名单只留该 kind 声明的字段（#1053）：publish 的入参类型
@@ -52,6 +58,13 @@ export function pickNotificationEvent(
       return { kind: event.kind, jobId: event.jobId };
     case "jobPaymentSucceeded":
       return { kind: event.kind, jobId: event.jobId };
+    case "evidenceRejected":
+      return {
+        kind: event.kind,
+        jobId: event.jobId,
+        assignmentId: event.assignmentId,
+        disputed: event.disputed,
+      };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。
       const exhaustive: never = event;

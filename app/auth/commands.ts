@@ -47,7 +47,9 @@
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
 //   取消还没提交的另派返修单，同走 warrantyClaims 参数）/
-//   confirmDisputeVerdict（#424，同走 disputes 参数）——这些资金命令只有
+//   confirmDisputeVerdict（#424，同走 disputes 参数）/
+//   listRecoveries / writeOffRecovery / collectRecovery /
+//   markRecoveryCollecting（#1025，Recovery 处理，ADR 0012）——这些资金命令只有
 //   财务权限能调，普通运营（含未设权限）和其他角色一律 403，
 //   advanceToNow 两种 Operator 权限都能调（ADR 0006，
 //   operator_permission 列见 #216）；getJob / listOpenJobs /
@@ -152,6 +154,7 @@ import {
   type GrabRejectedCode,
   type Marketplace,
   type PublishJobInput,
+  type RecoverySummary,
 } from "../core/marketplace";
 // #746：多个不能 Grab 的原因只显示一个——展示优先级的取舍在纯函数里，
 // 命令层（grabBlockerFor / grab）负责把原因收集全后交给它取一个。
@@ -183,6 +186,9 @@ import type {
 // OpenPhaseAccess 是类型（hidden / waiting / open，#742）：判定在
 // marketplace.openPhaseAccessFor，这里只复用返回值的类型。
 import type { OpenPhaseAccess } from "../core/open-phase-access";
+// RecoveryAction 是已落库的处理记录（ADR 0012，#1024）：命令门面只
+// 复用它的类型，错误类型 RecoveryActionError 原样抛给调用方，不在这层转 403。
+import type { RecoveryAction } from "../core/recovery-actions";
 import type {
   WarrantyClaim,
   WarrantyClaims,
@@ -530,6 +536,28 @@ export interface Commands {
   listPayouts(): Promise<Payout[]>;
   /** 财务 Operator（ADR 0006）查账本。 */
   getLedger(): Promise<LedgerEntry[]>;
+  /**
+   * Recovery 处理（#1025，ADR 0012）：只有财务 Operator 能调
+   * （denyIfNotFinance），操作者取会话用户、不从参数拿。欠款余额为 0、
+   * 金额不合格或超余额、原因不合法时 core 抛 RecoveryActionError，
+   * 原样抛给调用方（路由层按 code 映射 4xx）；表单入参按不可信输入
+   * 由 core 校验，所以这里收 unknown。催收中只是标记，不接金额。
+   */
+  listRecoveries(): Promise<RecoverySummary[]>;
+  writeOffRecovery(
+    workerId: unknown,
+    amount: unknown,
+    reason: unknown,
+  ): Promise<RecoveryAction>;
+  collectRecovery(
+    workerId: unknown,
+    amount: unknown,
+    reason: unknown,
+  ): Promise<RecoveryAction>;
+  markRecoveryCollecting(
+    workerId: unknown,
+    reason: unknown,
+  ): Promise<RecoveryAction>;
   /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
    * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
@@ -1473,6 +1501,44 @@ export function commandsFor(
     async getLedger() {
       denyIfNotFinance();
       return marketplace.getLedger();
+    },
+    async listRecoveries() {
+      denyIfNotFinance();
+      return marketplace.listRecoveries();
+    },
+    async writeOffRecovery(workerId, amount, reason) {
+      // 财务专属（#1025，ADR 0012）：核销 / 收回 / 催收中都动 Recovery
+      // 欠款（核销 / 收回直接写账本），按 ADR 0006 只归财务；先挡角色 /
+      // 权限再进 core（403 不 return，恶意输入到不了 core）。
+      denyIfNotFinance();
+      return marketplace.processRecovery({
+        workerId,
+        kind: "write_off",
+        amount,
+        reason,
+        operatorId: user.id,
+      });
+    },
+    async collectRecovery(workerId, amount, reason) {
+      denyIfNotFinance();
+      return marketplace.processRecovery({
+        workerId,
+        kind: "collection",
+        amount,
+        reason,
+        operatorId: user.id,
+      });
+    },
+    async markRecoveryCollecting(workerId, reason) {
+      // 催收中不记账（ADR 0012）：签名上就不收 amount，也不往 core 传。
+      denyIfNotFinance();
+      return marketplace.processRecovery({
+        workerId,
+        kind: "collecting",
+        amount: undefined,
+        reason,
+        operatorId: user.id,
+      });
     },
     async getJob(id) {
       const visible = await visibleJobAndAssignment(id);

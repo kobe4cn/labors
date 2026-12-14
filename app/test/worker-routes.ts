@@ -17,6 +17,7 @@ import {
   type DisputeStore,
   InMemoryDisputeStore,
 } from "../core/dispute";
+import type { WarrantyClaimStore } from "../core/warranty-claim";
 import { normalizeDeliveryFields } from "../core/delivery-job";
 import { EQUIPMENT_IDS } from "../core/equipment";
 import {
@@ -63,6 +64,10 @@ export const workerRouteState = {
   // 只需要固定 lossEventsForWorker 的返回时用，写法照
   // app/core/marketplace.test.ts 的 lossEventsStub。
   disputesStub: undefined as Pick<DisputeStore, "get" | "lossEventsForWorker"> | undefined,
+  // Warranty Recovery 事件桩（#1048）：设了就传给 createMarketplace 的
+  // recoveries——只需要固定 recoveryEventsForWorker 的返回时用，写法同
+  // disputesStub。
+  recoveriesStub: undefined as Pick<WarrantyClaimStore, "recoveryEventsForWorker"> | undefined,
   // 站内通知渠道（#654）：getServerNotifier 的 mock 从这里取——通知页
   // 测试往里 publish 造数据，marketplace 命令发的通知也落在这里；与
   // repo 同轮重建，用例之间不串数据。
@@ -96,6 +101,7 @@ export function resetWorkerRouteState(): void {
   workerRouteState.organizations = undefined;
   workerRouteState.disputeStore = undefined;
   workerRouteState.disputesStub = undefined;
+  workerRouteState.recoveriesStub = undefined;
   workerRouteState.notifier = new FakeNotifier();
   workerRouteState.photos = undefined;
   workerRouteState.translation.translator = new RecordingTranslator();
@@ -158,6 +164,9 @@ export async function workerRouteMarketplaceModule() {
         // #635：disputesStub 设了就优先用它（固定败诉事件的用例）。
         disputes: workerRouteState.disputesStub ??
           (workerRouteState.disputeStore ??= new InMemoryDisputeStore(repo)),
+        // #1048：recoveriesStub 设了就传（固定 Recovery 事件的用例），
+        // 没设传 undefined，core 组装时兜底成空数组。
+        recoveries: workerRouteState.recoveriesStub,
       }));
     },
     // #394 起 requester 详情页的加价入口读这个开关；由 state 驱动（默认 true）。
