@@ -7199,7 +7199,8 @@ test.describe.serial("主链路", () => {
     await expect(rejectButton).toBeVisible();
     await rejectButton.click();
     await expect(rejectButton).toHaveCount(0);
-    await expectJobStatus(requester, job.id, "Rejected");
+    // 徽章是「Sent back」（#1259，原 Rejected）。
+    await expectJobStatus(requester, job.id, "Sent back");
 
     // 工人通知页：这条打回通知（en 文案带标题，引号写法即 #1184）。
     // worker-1 名下已有 #768 用例留下的打回通知，按本单标题精确过滤。
@@ -7242,6 +7243,21 @@ test.describe.serial("主链路", () => {
         .getByText(label, { exact: true });
     await expect(h1Badge("Sent back")).toHaveCount(1);
     await expect(worker.getByText("Rejected", { exact: true })).toHaveCount(0);
+
+    // 列表页同词（#1259）：/worker/assignments 里这张单的卡片徽章也是
+    //「Sent back」，整页没有「Rejected」。先断言卡片和徽章各恰好一个，
+    // 再做否定断言；看完回详情页，下面的截图还在详情页上拍。
+    const listCard = worker.locator(
+      `a[href="/worker/assignments/${assignment.id}"]`,
+    );
+    await worker.goto("/worker/assignments");
+    await expect(listCard).toHaveCount(1);
+    await expect(
+      listCard.getByText("Sent back", { exact: true }),
+    ).toHaveCount(1);
+    await expect(worker.getByText("Rejected", { exact: true })).toHaveCount(0);
+    await worker.goto(`/worker/assignments/${assignment.id}`);
+    await expect(h1Badge("Sent back")).toHaveCount(1);
 
     // 390 宽截图（#1177 票面 Browser check）。整页截图照 #1182 的
     // fullScreenshot：body 是 h-dvh、内容在内层滚动容器里滚，截图前把
@@ -7294,6 +7310,15 @@ test.describe.serial("主链路", () => {
       // 徽章同词（#1259）：h1 里恰好一个「被打回」，整页没有「已拒绝」。
       await expect(h1Badge("被打回")).toHaveCount(1);
       await expect(worker.getByText("已拒绝", { exact: true })).toHaveCount(0);
+
+      // 列表页同词（#1259）：卡片徽章「被打回」，整页没有「已拒绝」；
+      // 看完回详情页再截图。
+      await worker.goto("/worker/assignments");
+      await expect(listCard).toHaveCount(1);
+      await expect(listCard.getByText("被打回", { exact: true })).toHaveCount(1);
+      await expect(worker.getByText("已拒绝", { exact: true })).toHaveCount(0);
+      await worker.goto(`/worker/assignments/${assignment.id}`);
+      await expect(h1Badge("被打回")).toHaveCount(1);
       await fullScreenshot("test-results/worker-1177-rejection-390-zh-CN.png");
 
       // 截完切回 en，不把语言偏好漏给后面的用例（写法同 #1148 用例）。
