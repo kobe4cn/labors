@@ -124,12 +124,37 @@ export async function recipientsFor(
       return [job.publishedBy];
     }
   }
-  const members = await repo.listOrganizationMembers(org.id);
+  return adminUserIds(repo, org.id);
+}
+
+/** 某个 Organization 里管理员的 userId（去重，按加入顺序）。 */
+async function adminUserIds(
+  repo: Pick<Repository, "listOrganizationMembers">,
+  orgId: string,
+): Promise<string[]> {
+  const members = await repo.listOrganizationMembers(orgId);
   return [
     ...new Set(
       members.filter((member) => member.role === "admin").map((m) => m.userId),
     ),
   ];
+}
+
+/**
+ * Organization 全部管理员的 userId（#524，ADR 0010）：离线扣卡被发卡行
+ * 要求验证时要通知管理员回来处理。requesterId 不是 Organization（个人
+ * Requester，或组织已不存在）时返回空数组。成员一次查出再过滤，查库
+ * 次数固定；成员关系每次实时查、不缓存（口径同 recipientsFor）。
+ */
+export async function adminsOf(
+  ctx: { repo: Pick<Repository, "getOrganization" | "listOrganizationMembers"> },
+  requesterId: string,
+): Promise<string[]> {
+  const org = await ctx.repo.getOrganization(requesterId);
+  if (org === undefined) {
+    return [];
+  }
+  return adminUserIds(ctx.repo, org.id);
 }
 
 /**
