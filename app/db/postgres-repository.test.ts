@@ -425,6 +425,9 @@ describePg("迁移", () => {
   // 迁移 0057 里手写，不进 snapshot，只能靠用例锁住）。不设外键：
   // requester_id 可能是 orgId（ADR 0007），operator_id / assignment_id 同理。
   it("bad_faith_flag_events 只允许插入：改写与移除都被拒绝；action 与 NOT NULL 由 CHECK 兜底", async () => {
+    // 下面按 seq 断言：先清表并重置序列，不受之前用例（PostgresDisputeStore
+    // 的并发撤销会留 16 行）留下的行影响
+    await truncateAll(pool);
     const insert = (sql: string) =>
       pool.query(
         `INSERT INTO bad_faith_flag_events
