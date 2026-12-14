@@ -2269,8 +2269,8 @@ test.describe.serial("主链路", () => {
   });
 
   // #1171（zh-CN 术语统一 4/5）：Operator 侧栏的「争议」清出字典。
-  // 「Dispute」入口只在外壳预览页 /dev/ui（common.nav.operator.disputes
-  // 只被它使用，真实侧栏没有这个导航项），这里断言 zh-CN 侧栏照常渲染、
+  // 「Dispute」入口自 #1292 起也在真实侧栏（common.nav.operator.disputes
+  // 的 zh-CN 值仍是 "Dispute"），这里断言 zh-CN 侧栏照常渲染、
   // 不再有「争议」；单跑（-g 过滤）时上一步的登录被跳过，落在 /login 才
   // 补登录。断言完切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
   test("Operator 侧栏 zh-CN：导航照常渲染，不再有「争议」（#1171）", async () => {
