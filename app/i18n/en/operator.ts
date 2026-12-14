@@ -166,12 +166,14 @@ export default {
     "A higher tier must not set a lower threshold than the tier below.",
   // Payout page 1/3 (#374): stat cards, history table and the finance gate;
   // the per-batch drawer comes in a later ticket. 2/3 (#375) adds the run
-  // button, confirm dialog and the gateway-unavailable notice.
+  // button and confirm dialog. 5/10 (#1309, ADR 0015) drops the
+  // gateway-unavailable notice and the test-payout badge: Run payout builds
+  // a pending-transfer batch in production too, and Workers without a bank
+  // account are listed separately.
   "operator.payouts.metaTitle": "Payouts · Labors",
   "operator.payouts.title": "Payouts & reconciliation",
   "operator.payouts.description":
     "Pays every accepted, unpaid Job price to its Worker in one batch.",
-  "operator.payouts.testMode": "Test payout",
   "operator.payouts.stat.payableTotal": "Payable now",
   "operator.payouts.stat.workerCount": "Workers",
   "operator.payouts.stat.lastPayoutAt": "Last payout",
@@ -197,11 +199,11 @@ export default {
   "operator.payouts.confirm.recoveredTotal": "Recovery deducted: ",
   "operator.payouts.confirm.payPrefix": "Actual payout: ",
   "operator.payouts.confirm.buttonPrefix": "Confirm payout ",
-  "operator.payouts.paymentsUnavailable.title": "Payouts not available yet",
-  "operator.payouts.paymentsUnavailable.body":
-    "The payment gateway isn't connected yet, so payouts can't be run.",
-  "operator.payouts.error.paymentsUnavailable":
-    "The payment gateway isn't available, so the payout wasn't run.",
+  // Workers with money payable but no bank account (ADR 0015): they stay out
+  // of this batch and out of the numbers above; only their names are listed.
+  "operator.payouts.missingBankAccount.title": "Missing bank account",
+  "operator.payouts.missingBankAccount.description":
+    "These Workers have money payable but no bank account, so they aren't included in this payout. Their pay stays payable and joins a later payout once they add an account.",
   "operator.payouts.error.nothingToPay":
     "There is nothing to pay out right now. It may already have been paid out — refresh to see the latest batch.",
   "operator.payouts.error.payoutFailed":
@@ -214,6 +216,13 @@ export default {
   "operator.payouts.drawer.column.paid": "Paid",
   "operator.payouts.drawer.column.recovered": "Recovered",
   "operator.payouts.drawer.total": "Total paid",
+  // Transfer status of a batch line (#1307): pending until finance records
+  // the result (#1311). Batches from before #1307 have no status and show
+  // an em dash.
+  "operator.payouts.lineStatus.header": "Status",
+  "operator.payouts.lineStatus.pending": "Pending transfer",
+  "operator.payouts.lineStatus.paid": "Transferred",
+  "operator.payouts.lineStatus.failed": "Failed",
   // Grant Additional Bonus form (#1020 3/3, #1223): a manual one-off bonus
   // from platform funds, finance Operator only (ADR 0006), kept outside any
   // Job price (ADR 0004 boundary 2). The Worker id is typed in (no worker

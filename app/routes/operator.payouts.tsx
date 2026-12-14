@@ -1,11 +1,12 @@
 // Operator 打款页（#374 只读部分 + #375 执行打款）：三张统计卡（待打款
-// 总额、待打款 Worker 数、上次打款时间）、Payout 历史表格与「执行打款」
-//（二次确认弹窗 → POST 本路由的 action 调 runPayout）。
+// 总额、待打款 Worker 数、上次打款时间）、缺银行账户提醒、Payout 历史表格
+// 与「执行打款」（二次确认弹窗 → POST 本路由的 action 调 runPayout）。
 // 财务门禁（ADR 0006）：布局 loader 只挡非 Operator，这里 loader / action
 // 都自己 requireOperator(request, "finance")（loader 并行执行，见
-// app/routes.ts 注释）。支付网关未接生产（#235 决定 A1）：按钮不渲染、
-// 显示网关未接入提示，action 直接 503 不写库；开发服务走 fake 网关，
-// 页面标「测试打款」。
+// app/routes.ts 注释）。
+// 打款不调支付网关（ADR 0015，#1309）：生产环境照样能 Run payout，生成
+// 「待转账」批次，等财务手工转账后登记（#1311）。预览与执行同源
+//（previewPayout）：没有银行账户的 Worker 不进批次，页面上单独列出提醒。
 import { useState } from "react";
 import { data, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
@@ -18,12 +19,9 @@ import {
   parseAdditionalBonusAmount,
 } from "../core/additional-bonus";
 import type { Cents } from "../core/money";
-import {
-  getServerMarketplace,
-  isPaymentGatewayAvailable,
-} from "../core/marketplace.server";
+import { getServerMarketplace } from "../core/marketplace.server";
 import { isNothingToPayError } from "../core/marketplace";
-import { planPayout } from "../core/payout-summary";
+import type { PayoutBatchLine, PayoutLineStatus } from "../core/ports";
 import { formatErrorForLog } from "../db/db-error-log";
 import { readFormData } from "../form.server";
 import { parseFreeText } from "../form-text";
@@ -46,65 +44,111 @@ import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { StatCard } from "../ui/stat-card";
 
+/** 抽屉里的一行（按 Worker）。status 是批次行的转账状态（#1307）：
+ *  #1307 之前的旧批次只有 jsonb lines、没有批次行，行上没有这个键。 */
+type PayoutRowLine = {
+  workerId: string;
+  workerName: string;
+  amount: Cents;
+  recovered: Cents | null;
+  status?: PayoutLineStatus;
+};
+
 /** loader 下发给组件的历史行：时间与执行人的展示串在服务端拼好，金额仍
  *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。lines 供
- *  行点开的抽屉按 Worker 显示（#376）；reference 是网关流水号，不下发。 */
+ *  行点开的抽屉按 Worker 显示（#376）。reference（网关流水号）与批次行
+ *  的户名、账号快照都不下发：完整账号只在财务的导出与登记页出现
+ *（ADR 0015，#1310、#1313）。 */
 type PayoutRow = {
   id: string;
   at: string;
   operatorName: string;
   workerCount: number;
   total: Cents;
-  lines: {
-    workerId: string;
-    workerName: string;
-    amount: Cents;
-    recovered: Cents | null;
-  }[];
+  lines: PayoutRowLine[];
 };
 
 export async function loader({ request }: Route.LoaderArgs) {
   const user = await requireOperator(request, "finance");
   const lang = await getLang(request);
   const commands = commandsFor(user, getServerMarketplace());
-  const [entries, payouts] = await Promise.all([
-    commands.getLedger(),
+  const [preview, payouts, batchLines] = await Promise.all([
+    commands.previewPayout(),
     commands.listPayouts(),
+    commands.listPayoutLines(),
   ]);
-  // 统计卡、确认弹窗与 executePayout 用同一个 planPayout（#375 人工决定
-  // 2）：弹窗的实付与 Worker 数就是批次各行合计与行数。
-  const plan = planPayout(entries);
+  // 统计卡与确认弹窗的四个数只按能入批的行累加（PayoutPlanLine 没有合计
+  // 字段）：页面上的实付与 Worker 数就是随后建出的批次合计与行数（#375
+  // 人工决定 2）。预览与 executePayout 共用 splitPayoutPlan，缺银行账户的
+  // Worker 不进批次、不计入，单列在 missingBankAccount。
+  let total: Cents = 0;
+  let recoveredTotal: Cents = 0;
+  let payoutTotal: Cents = 0;
+  for (const line of preview.lines) {
+    total += line.payable;
+    recoveredTotal += line.recovered;
+    payoutTotal += line.amount;
+  }
   // Repository 按写入序返回；页面按时间倒序展示（稳定排序让 at 相同的
   // 批次保写入序）。
   const sorted = [...payouts].sort((a, b) => b.at.getTime() - a.at.getTime());
+  // 批次行是明细的事实来源（#1307）：一次查出的全部批次行只按批次分组，
+  // 顺序沿用 Repository 的（按批次 seq、行号，两个实现一致）。
+  const linesByPayout = new Map<string, PayoutBatchLine[]>();
+  for (const line of batchLines) {
+    const group = linesByPayout.get(line.payoutId);
+    if (group === undefined) {
+      linesByPayout.set(line.payoutId, [line]);
+    } else {
+      group.push(line);
+    }
+  }
+  const toRowLine = (
+    line: { workerId: string; amount: Cents; recovered?: Cents },
+    status?: PayoutLineStatus,
+  ): PayoutRowLine => ({
+    workerId: line.workerId,
+    workerName: t(lang, userNameKey(line.workerId)),
+    amount: line.amount,
+    // 无扣回归一到 null：core 无扣回时存 0、老批次 jsonb 缺该字段，
+    // 组件都显示「—」（#376 decided 评论的显示口径）。
+    recovered: line.recovered || null,
+    // 不传 status 就不带这个键：旧批次没有转账状态的数据，不编一个。
+    ...(status === undefined ? {} : { status }),
+  });
   return {
     lang,
     // 应付总额（统计卡「待打款总额」）
-    total: plan.payableTotal,
-    recoveredTotal: plan.recoveredTotal,
+    total,
+    recoveredTotal,
     // 实付总额（确认弹窗与按钮）= 批次各行 amount 合计
-    payoutTotal: plan.payoutTotal,
-    workerCount: plan.lines.length,
-    // 网关未接生产（#235 决定 A1）：组件据此不渲染执行按钮、显示提示。
-    paymentsAvailable: isPaymentGatewayAvailable(),
+    payoutTotal,
+    workerCount: preview.lines.length,
+    // 有应付但没有银行账户的 Worker：不进批次、应付留在 PAYABLE，下一次
+    // 批次再纳入（ADR 0015）。只下发 id 与预置名。
+    missingBankAccount: preview.missingBankAccount.map((workerId) => ({
+      workerId,
+      workerName: t(lang, userNameKey(workerId)),
+    })),
     lastPayoutAt: sorted[0]
       ? formatDateTime(sorted[0].at, lang)
       : t(lang, "operator.payouts.placeholder"),
-    rows: sorted.map((payout) => ({
-      id: payout.id,
-      at: formatDateTime(payout.at, lang),
-      operatorName: t(lang, userNameKey(payout.operatorId)),
-      workerCount: payout.lines.length,
-      total: payout.lines.reduce((sum, line) => sum + line.amount, 0),
-      // 无扣回归一到 null：core 无扣回时存 0、老批次 jsonb 缺该字段，
-      // 组件都显示「—」（本票 decided 评论的显示口径）。
-      lines: payout.lines.map((line) => ({
-        workerId: line.workerId,
-        workerName: t(lang, userNameKey(line.workerId)),
-        amount: line.amount,
-        recovered: line.recovered || null,
-      })),
-    })),
+    rows: sorted.map((payout) => {
+      const lines = linesByPayout.get(payout.id);
+      // #1307 之前的批次没有批次行：退回 jsonb lines（行上没有状态）。
+      const source = lines ?? payout.lines;
+      return {
+        id: payout.id,
+        at: formatDateTime(payout.at, lang),
+        operatorName: t(lang, userNameKey(payout.operatorId)),
+        workerCount: source.length,
+        total: source.reduce((sum, line) => sum + line.amount, 0),
+        lines:
+          lines === undefined
+            ? payout.lines.map((line) => toRowLine(line))
+            : lines.map((line) => toRowLine(line, line.status)),
+      };
+    }),
   };
 }
 
@@ -348,7 +392,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
 /** 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：独立的 useFetcher，
  *  不与打款 fetcher 共用（两边都 POST 本路由，data 形状不同）。校验都在
  *  action，组件只按错误码就近显示；invalidIntent / duplicate 是表单级
- *  提示。网关未接生产时照常渲染——发放不经过网关（ADR 0004 边界 2）。 */
+ *  提示。发放走平台自有资金，与打款批次互不影响（ADR 0004 边界 2）。 */
 function GrantBonusForm({ lang }: { lang: "en" | "zh-CN" }) {
   const fetcher = useFetcher<typeof action>();
   const submitting = fetcher.state !== "idle";
@@ -449,8 +493,8 @@ export default function OperatorPayoutsPage() {
     recoveredTotal,
     payoutTotal,
     workerCount,
+    missingBankAccount,
     lastPayoutAt,
-    paymentsAvailable,
     rows,
   } = useLoaderData<typeof loader>();
   const fetcher = useFetcher<typeof action>();
@@ -491,6 +535,7 @@ export default function OperatorPayoutsPage() {
 
   // 抽屉里的按 Worker 明细（#376 decided 评论）：实付是 line.amount（已扣
   // Recovery），扣回没有时显示「—」；合计只算实付，与历史行的总金额一致。
+  // 状态来自批次行（#1307）：旧批次没有批次行，显示「—」。
   const drawerColumns: DataTableColumn<PayoutRow["lines"][number]>[] = [
     {
       key: "workerName",
@@ -510,58 +555,51 @@ export default function OperatorPayoutsPage() {
       render: (line) =>
         line.recovered === null ? "—" : <Money cents={line.recovered} lang={lang} />,
     },
+    {
+      key: "status",
+      header: t(lang, "operator.payouts.lineStatus.header"),
+      render: (line) =>
+        line.status === undefined
+          ? "—"
+          : t(lang, `operator.payouts.lineStatus.${line.status}`),
+    },
   ];
 
   return (
     <div className="flex flex-col gap-6">
       <PageHeader
-        title={
-          <span className="inline-flex flex-wrap items-center gap-2">
-            {t(lang, "operator.payouts.title")}
-            <span className="inline-flex items-center rounded-full bg-warning-soft px-2.5 py-1 text-[13px] font-semibold text-warning">
-              {t(lang, "operator.payouts.testMode")}
-            </span>
-          </span>
-        }
+        title={t(lang, "operator.payouts.title")}
         description={t(lang, "operator.payouts.description")}
         actions={
-          // 网关未接生产（#235 决定 A1）：不渲染执行按钮，提示代替。
-          paymentsAvailable ? (
-            <div className="flex items-center gap-3">
-              {workerCount === 0 ? (
-                <p className="text-sm text-muted-foreground">
-                  {t(lang, "operator.payouts.nothingToPay")}
-                </p>
-              ) : null}
-              <Button
-                type="button"
-                onClick={() => setConfirmOpen(true)}
-                disabled={workerCount === 0}
-                loading={submitting}
-                loadingLabel={t(lang, "operator.payouts.runLoading")}
-              >
-                {t(lang, "operator.payouts.run")}
-              </Button>
-            </div>
-          ) : undefined
+          // 生产环境也渲染（#1309，ADR 0015）：Run payout 只建「待转账」
+          // 批次，不调支付网关。
+          <div className="flex items-center gap-3">
+            {workerCount === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                {t(lang, "operator.payouts.nothingToPay")}
+              </p>
+            ) : null}
+            <Button
+              type="button"
+              onClick={() => setConfirmOpen(true)}
+              disabled={workerCount === 0}
+              loading={submitting}
+              loadingLabel={t(lang, "operator.payouts.runLoading")}
+            >
+              {t(lang, "operator.payouts.run")}
+            </Button>
+          </div>
         }
       />
-      {!paymentsAvailable ? (
-        <Alert
-          tone="info"
-          title={t(lang, "operator.payouts.paymentsUnavailable.title")}
-        >
-          {t(lang, "operator.payouts.paymentsUnavailable.body")}
-        </Alert>
-      ) : null}
       {errorCode ? (
         <Alert tone="destructive">
           {t(lang, `operator.payouts.error.${errorCode}`)}
         </Alert>
       ) : null}
       {/* 涉及资金的确认（MASTER.md 第 7 节）：正文写明 Worker 数与实付
-          总额，确认按钮也是实付——与批次合计同源（planPayout，#375 人工
-          决定 2）。有 Recovery 扣回时另列应付与扣回，看得出和统计卡的差。 */}
+          总额，确认按钮也是实付——与批次合计同源（previewPayout，#375
+          人工决定 2）。有 Recovery 扣回时另列应付与扣回，看得出和统计卡
+          的差。 */}
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
@@ -617,8 +655,21 @@ export default function OperatorPayoutsPage() {
           value={lastPayoutAt}
         />
       </div>
-      {/* 发放 Additional Bonus（#1223）：财务手动单笔发放，与打款互不
-          影响；网关未接生产时也照常渲染（发放不经过网关）。 */}
+      {/* 缺银行账户的 Worker（ADR 0015）：有应付但不进本次批次，上面的
+          统计卡与确认弹窗都不含他们。提醒财务去催 Worker 补填（Worker
+          在「我的」页填写，#1306），不在页面上代填账号。没有这样的人就
+          不渲染。 */}
+      {missingBankAccount.length > 0 ? (
+        <Alert tone="warning" title={t(lang, "operator.payouts.missingBankAccount.title")}>
+          <ul className="list-disc pl-5">
+            {missingBankAccount.map((worker) => (
+              <li key={worker.workerId}>{worker.workerName}</li>
+            ))}
+          </ul>
+          <p>{t(lang, "operator.payouts.missingBankAccount.description")}</p>
+        </Alert>
+      ) : null}
+      {/* 发放 Additional Bonus（#1223）：财务手动单笔发放，与打款互不影响。 */}
       <GrantBonusForm lang={lang} />
       <section className="flex flex-col gap-3">
         <h2 className="text-base font-semibold">
