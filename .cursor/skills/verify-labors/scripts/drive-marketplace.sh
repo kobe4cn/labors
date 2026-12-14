@@ -29,7 +29,7 @@ job_id="$(node --input-type=module -e 'import { readFileSync } from "node:fs"; p
   | tee "$OUT/ledger.txt"
 
 assert_file_contains "$OUT/requester.status" "404"
-assert_json "$OUT/result.json" 'data.jobStatus === "grabbed" && data.secondGrab.includes("no longer open") && data.charge.requesterId === "requester-verify" && data.charge.amount === 11000 && data.charge.reference === undefined && data.payouts.length === 0 && data.ledger.some((entry) => entry.memo === "Secured Amount" && entry.amount === 10000) && data.ledger.some((entry) => entry.memo === "Service Fee" && entry.amount === 1000)'
+assert_json "$OUT/result.json" 'data.categoryId === "house-cleaning" && data.serviceFeeRate.bps > 0 && data.serviceFeeRate.fixed > 0 && data.serviceFee > 0 && data.jobStatus === "grabbed" && data.secondGrab.includes("no longer open") && data.paymentIntent.jobId === data.jobId && data.paymentIntent.amount === 10000 + data.serviceFee && data.charges.length === 0 && data.payouts.length === 0 && data.ledger.some((entry) => entry.memo === "Secured Amount" && entry.amount === 10000) && data.ledger.some((entry) => entry.memo === "Service Fee" && entry.amount === data.serviceFee)'
 assert_file_contains "$OUT/job.txt" "grabbed"
 assert_file_contains "$OUT/job.txt" "Verify fridge move"
 assert_file_contains "$OUT/assignment.txt" "worker-verify"
