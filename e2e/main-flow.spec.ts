@@ -358,7 +358,7 @@ test.describe.serial("主链路", () => {
   let rejectUiAssignmentId = "";
   // #376 用例执行 Payout 建出的批次（#1441 的逐行登记用它的批次行）。要等
   // #686 收入页用例断言完「待转账不算已打款」才能登记，所以登记步骤排在
-  // describe 最后。
+  // #1295 用例之后。
   let payoutBatchId = "";
   let payoutLineId = "";
   // #1295 用例里被全额付款的 Worker：名下有一笔应付、没有银行账户，#1441
@@ -7152,7 +7152,7 @@ test.describe.serial("主链路", () => {
     }
     // 待转账的行有两个登记表单（#1441），各带自己的 hidden intent 与这一行
     // 的 lineId；「已转账」只收流水号、「转账失败」只收原因（已转账带原因
-    // core 判 400）。登记步骤本身排在 describe 最后的 #1441 用例。
+    // core 判 400）。登记步骤本身在 #1295 之后的 #1441 用例。
     const recordForms = batchCells.nth(8).locator("form");
     await expect(recordForms).toHaveCount(2);
     const [transferForm, failForm] = [recordForms.nth(0), recordForms.nth(1)];
