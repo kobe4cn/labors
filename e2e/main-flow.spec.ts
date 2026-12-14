@@ -4172,6 +4172,7 @@ test.describe.serial("主链路", () => {
     // worker-2 的行：欠款 NZ$50.00，最新处理是「—」（没有处理记录）。
     const row = page.getByRole("row", { name: /Worker 2/ });
     await expect(row).toBeVisible();
+    await expect(row.getByText("NZ$50.00")).toBeVisible();
     await expect(row).not.toContainText("Collecting");
 
     // 核销 20.00：抽屉里填金额与原因 → 提交 → 抽屉关，行余额变
