@@ -5311,6 +5311,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(submitted.status).toBe("evidenceSubmitted");
     expect(submitted.evidence).toEqual({
       photoRefs: ["photo-2", "photo-3"],
+      // 拍摄时间随照片存进 evidence（#412）：withCapture 取当前时钟
+      photoCapturedAt: [NOW, NOW],
       note: { text: "Fridge moved downstairs.", lang: "en" },
       submittedAt: NOW,
     });
@@ -5996,6 +5998,91 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(submitted.status).toBe("evidenceSubmitted");
     expect(submitted.evidence?.photoRefs).toHaveLength(3);
     expect(photos.puts).toHaveLength(4);
+  });
+
+  it("完工照片拍摄时间随 ref 存进 evidence：photoCapturedAt 与 photoRefs 按下标一一对应、每一项是 Date（#412）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    // 每张照片的拍摄时间都不同：按下标核对才抓得住错位。
+    // 没拨钟，有效期间是 [NOW − 10min, NOW + 10min]（#20 人工决定 Q2）
+    const first = new Date(NOW.getTime() + 60 * 1000);
+    const second = new Date(NOW.getTime() + 120 * 1000);
+    const submitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: [
+          { data: new Uint8Array([2]), capturedAt: first },
+          { data: new Uint8Array([3]), capturedAt: second },
+        ],
+        note: { text: "Fridge moved.", lang: "en" },
+      },
+    );
+
+    const expected = [first, second];
+    expect(submitted.evidence?.photoCapturedAt).toEqual(expected);
+    for (const at of submitted.evidence?.photoCapturedAt ?? []) {
+      expect(at).toBeInstanceOf(Date);
+    }
+    // 读回的与提交时写入的一致（InMemory 经 copyAssignment 深拷贝）
+    const read = await marketplace.getAssignment(assignment.id);
+    expect(read?.evidence?.photoCapturedAt).toEqual(expected);
+    expect(read?.evidence?.photoRefs).toHaveLength(expected.length);
+  });
+
+  it("Rework 重交：photoCapturedAt 随新 photoRefs 整体覆盖，长度与值都是新的（#412）", async () => {
+    const { marketplace, clock, assignment } = await grabbedAssignment();
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture("before-photo-bytes")],
+    });
+    const firstSubmitAt = [
+      new Date(NOW.getTime() + 60 * 1000),
+      new Date(NOW.getTime() + 120 * 1000),
+    ];
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: [
+        { data: new Uint8Array([2]), capturedAt: firstSubmitAt[0] },
+        { data: new Uint8Array([3]), capturedAt: firstSubmitAt[1] },
+      ],
+      note: { text: "Fridge moved.", lang: "en" },
+    });
+    await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: ["rejection-photo-bytes"],
+    });
+
+    // 打回后过一段时间重交：拍摄时间取自新照片，张数也可以不同。
+    // 重交时刻 NOW + 1h，有效期间上界是 NOW + 1h + 10min
+    clock.advance(60 * 60 * 1000);
+    const resubmitAt = [
+      new Date(NOW.getTime() + 57 * 60 * 1000),
+      new Date(NOW.getTime() + 58 * 60 * 1000),
+      new Date(NOW.getTime() + 59 * 60 * 1000),
+    ];
+    const resubmitted = await marketplace.submitCompletionEvidence(
+      "w1",
+      assignment.id,
+      {
+        photos: resubmitAt.map((capturedAt, index) => ({
+          data: new Uint8Array([index + 4]),
+          capturedAt,
+        })),
+        note: { text: "Fixed and cleaned.", lang: "en" },
+      },
+    );
+
+    // 整体覆盖：长度（2 → 3）与值都是新的，旧值一个都不在
+    expect(resubmitted.evidence?.photoCapturedAt).toEqual(resubmitAt);
+    expect(resubmitted.evidence?.photoRefs).toHaveLength(3);
+    for (const old of firstSubmitAt) {
+      expect(resubmitted.evidence?.photoCapturedAt).not.toContain(old);
+    }
+    const read = await marketplace.getAssignment(assignment.id);
+    expect(read?.evidence?.photoCapturedAt).toEqual(resubmitAt);
   });
 
   it("缺拍摄时间的照片被拒（capturedAtMissing，#667）：不上传、不推进状态，原始形式与对象缺省都算 missing", async () => {
@@ -8096,6 +8183,8 @@ describe("reject：Requester 打回完工（#102）", () => {
     // 重交整个替换 evidence，72 小时自动 Acceptance 从新提交时刻起算
     expect(resubmitted.evidence).toEqual({
       photoRefs: ["photo-5", "photo-6"],
+      // 拍摄时间随照片一起整体覆盖（#412）：withCapture 取当前时钟
+      photoCapturedAt: [clock.now(), clock.now()],
       note: { text: "Fixed and cleaned.", lang: "en" },
       submittedAt: clock.now(),
     });
