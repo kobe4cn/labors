@@ -60,6 +60,16 @@ function loaderArgs(
 const PHOTO = new Uint8Array([1, 2, 3]);
 
 /**
+ * 测试照片统一带拍摄时间（#666）：取 workerRouteState 时钟的当前时刻，
+ * 一定在 [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内；故意越界的
+ * 用例自带对象形式，不走这里。
+ */
+const withCapture = (data: Uint8Array | string) => ({
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: workerRouteState.clock!.now(),
+});
+
+/**
  * 一张走到 Accepted 的单（worker 抢 + 全程推进，requester 验收）：
  * 返回 Assignment id。同一用例里还有别的被抢单时传 slot 错开时间段
  *（#479：同一 Worker 抢重叠单会被拦截）。
@@ -73,12 +83,12 @@ async function seedAcceptedAssignment(
   await workerRouteState.repo!.updateJob({ ...job, title });
   const grabbed = await marketplace.grab("worker-1", job.id);
   const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
-    beforePhotos: [PHOTO],
+    beforePhotos: [withCapture(PHOTO)],
   });
   const submitted = await marketplace.submitCompletionEvidence(
     "worker-1",
     checkedIn.id,
-    { photos: [PHOTO, PHOTO], note: { text: "All done", lang: "en" } },
+    { photos: [withCapture(PHOTO), withCapture(PHOTO)], note: { text: "All done", lang: "en" } },
   );
   const accepted = await marketplace.accept("requester-1", submitted.id);
   return accepted.id;

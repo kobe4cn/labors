@@ -153,13 +153,27 @@ async function advanceToAccepted(
   assignmentId: string,
   acceptedBy = "requester-1",
 ): Promise<void> {
+  // 签到 / 完工照片带拍摄时间（#666）：seedGrabbedAssignment 的
+  // grabbedAt 是 09:00Z 而时钟停在 08:00Z（窗口为空），签到 / 提交前拨
+  // 到 09:05Z 才在核对窗口内；accept 前拨回 08:00Z，聊天时间戳断言不受影响。
+  workerRouteState.clock!.set(new Date("2027-01-10T09:05:00Z"));
   await marketplace.checkIn("worker-1", assignmentId, {
-    beforePhotos: [new Uint8Array([1])],
+    beforePhotos: [{
+      data: new Uint8Array([1]),
+      capturedAt: workerRouteState.clock!.now(),
+    }],
   });
   await marketplace.submitCompletionEvidence("worker-1", assignmentId, {
-    photos: [new Uint8Array([1]), new Uint8Array([2])],
+    photos: [{
+      data: new Uint8Array([1]),
+      capturedAt: workerRouteState.clock!.now(),
+    }, {
+      data: new Uint8Array([2]),
+      capturedAt: workerRouteState.clock!.now(),
+    }],
     note: { text: "All done.", lang: "en" },
   });
+  workerRouteState.clock!.set(new Date("2027-01-10T08:00:00Z"));
   await marketplace.accept(acceptedBy, assignmentId);
 }
 

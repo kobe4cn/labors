@@ -447,6 +447,18 @@ describe("Disputes 门面（createDisputes，#423）", () => {
   /** 发布后的账本条数（Secured Amount + Service Fee 两笔），此后到裁决前不再有账。 */
   const LEDGER_AFTER_PUBLISH = 2;
 
+  /**
+   * 测试照片统一带拍摄时间（#666）：取提交那一刻的 clock.now()，一定在
+   * [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内。activeClock 由
+   * setup() 登记；故意越界的用例自带对象形式，不走这里。
+   */
+  let activeClock: FakeClock = new FakeClock(T0);
+  const withCapture = (data: Uint8Array | string) => ({
+    // PhotoUpload 对象形式的 data 只能是 Uint8Array：字符串先编码成字节
+    data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+    capturedAt: activeClock.now(),
+  });
+
   function assertDefined<T>(value: T | undefined): asserts value is T {
     if (value === undefined) {
       throw new Error("value is undefined");
@@ -465,6 +477,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
 
   async function setup() {
     const clock = new FakeClock(T0);
+    activeClock = clock;
     const repo = new InMemoryRepository();
     const store = new InMemoryDisputeStore(repo);
     // #657：说明所附照片走独立仓库（与 marketplace 各一个，ref 从 photo-1
@@ -506,13 +519,13 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     });
     const grabbed = await ctx.marketplace.grab("w1", job.id);
     await ctx.marketplace.checkIn("w1", grabbed.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     const submitted = await ctx.marketplace.submitCompletionEvidence(
       "w1",
       grabbed.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Carpet cleaned.", lang: "en" },
       },
     );
@@ -547,7 +560,7 @@ describe("Disputes 门面（createDisputes，#423）", () => {
       "w1",
       ctx.assignmentId,
       {
-        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
         note: { text: "Stain removed this time.", lang: "en" },
       },
     );
