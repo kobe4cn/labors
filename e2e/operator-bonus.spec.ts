@@ -1,7 +1,6 @@
 // Operator 打款页发放 Additional Bonus 表单（#1020 拆 3/3，#1223）的
-// 浏览器验收。e2e 用生产构建、网关未接入（#235 决定 A1）：正覆盖
-// 「网关不可用时发放表单照常渲染且能发放成功」——发放分支在网关检查
-// 之前。账本结果在测试进程里直查同一个库（BONUS → PAYABLE:worker-1）。
+// 浏览器验收。e2e 用生产构建：发放分支不依赖支付网关。账本结果在测试
+// 进程里直查同一个库（BONUS → PAYABLE:worker-1）。
 // 财务用例合并在一个 test 里：发码有 60 秒限频，同账号整场只登录一次。
 // 账号来自 seed（operator-1 finance / operator-2 general）。
 import { expect, test } from "@playwright/test";
@@ -28,12 +27,16 @@ test("财务 Operator 发放 Additional Bonus：网关不可用照常发放，�
 
   await login(page, OPERATOR_FINANCE_PHONE, "/operator/payouts");
 
-  // 网关未接入：执行打款入口不渲染、显示网关提示；发放表单照常渲染。
+  // 发放表单照常渲染。#1309 起 Run payout 按钮在生产构建里也有、网关
+  // 提示已删；这里不断言统计卡数字、按钮能不能点、缺银行账户提示：本
+  // spec 与 main-flow 共用一个库，单跑时和跑在 main-flow 之后数据不同。
   await expect(
     page.getByRole("heading", { name: "Grant Additional Bonus" }),
   ).toBeVisible();
-  await expect(page.getByRole("button", { name: "Run payout" })).toHaveCount(0);
-  await expect(page.getByText("Payouts not available yet")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run payout" })).toHaveCount(
+    1,
+  );
+  await expect(page.getByText("Payouts not available yet")).toHaveCount(0);
 
   await page.getByLabel("Worker id").fill("worker-1");
   await page.getByLabel("Amount (NZD)").fill("25.00");
