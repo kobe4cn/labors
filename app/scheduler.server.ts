@@ -108,6 +108,31 @@ export async function bootScheduler(deps: {
   return undefined;
 }
 
+/**
+ * 等首次 LISTEN 完成（#1167）：失败时先停 listener（清掉它已排的重连
+ * setTimeout）、停调度器（startScheduler 已起的 setInterval）、关连接池，
+ * 再返回退出码 1——否则定时器和重连循环让事件循环一直活着，只设
+ * process.exitCode 进程退不出去。成功时返回 undefined（进程常驻）。失败
+ * 原因由 listener 自己记日志（只写 channel 和 error.code / message），这里
+ * 不再打。依赖全部注入，写法同 bootScheduler。
+ */
+export async function awaitListenerReady(deps: {
+  ready: Promise<void>;
+  stopListener: () => Promise<void>;
+  stopScheduler: () => Promise<void>;
+  close: () => Promise<void>;
+}): Promise<number | undefined> {
+  try {
+    await deps.ready;
+    return undefined;
+  } catch {
+    await deps.stopListener();
+    await deps.stopScheduler();
+    await deps.close();
+    return 1;
+  }
+}
+
 /** 优雅退出等在飞一轮的上限（#789）：给编排器随后的强制终止留余量。 */
 export const SHUTDOWN_TIMEOUT_MS = 25_000;
 

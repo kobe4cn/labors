@@ -21,6 +21,7 @@ import { JOB_OPENED_CHANNEL } from "./db/job-events";
 import { createPgListener } from "./db/pg-listener";
 import { closeServerRepository, getServerPool } from "./db/repository.server";
 import {
+  awaitListenerReady,
   bootScheduler,
   checkDatabase,
   createShutdown,
@@ -71,8 +72,18 @@ async function main(): Promise<void> {
     onNotify: () => runningScheduler.trigger(),
   });
   // 首次 LISTEN 失败在这里冒出来：配置错了立即以退出码 1 失败，不让
-  // 进程常驻后只剩定时扫描。
-  await listener.ready;
+  // 进程常驻后只剩定时扫描。失败分支在 awaitListenerReady（有测试）：
+  // 先停 listener 的重连和调度器的定时器、关池，进程才能自然退出。
+  const listenExitCode = await awaitListenerReady({
+    ready: listener.ready,
+    stopListener: () => listener.stop(),
+    stopScheduler: () => runningScheduler.stop(),
+    close: closeServerRepository,
+  });
+  if (listenExitCode !== undefined) {
+    process.exitCode = listenExitCode;
+    return;
+  }
   console.error(
     `[scheduler] 已 LISTEN ${JOB_OPENED_CHANNEL}，新 Job 通知即时触发推进（定时扫描兜底）`,
   );
