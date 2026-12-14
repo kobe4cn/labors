@@ -15,9 +15,10 @@ import {
 } from "./test/malicious-inputs";
 
 // 调度进程健康检查（#790，父票 #567/#560）纯函数部分的单元测试：阈值变量
-// 解析规则 + checkAdvanceHealth 的四种判定 + formatHealthLine 只含数字和
-// 固定文字。CLI 入口（scheduler-health-cli.ts）有顶层副作用不进测试，由
-// 「手工验证」覆盖；下一张票的 /healthz 路由复用本模块。
+// 解析规则 + checkAdvanceHealth 的判定（滞后、时钟超前两个方向和从未推进）
+// + formatHealthLine 只含数字和固定文字。CLI 入口（scheduler-health-cli.ts）
+// 有顶层副作用不进测试，由「手工验证」覆盖；Web 的 /healthz 路由
+// （app/routes/healthz.ts，#791）复用本模块。
 
 /** 断言解析抛错，且错误信息含变量名、不回显原值。 */
 function expectRejectedStale(raw: unknown, echoed: string) {
@@ -143,10 +144,66 @@ describe("checkAdvanceHealth", () => {
     });
   });
 
-  it("lastAdvancedAt 在未来（读的机器时钟比调度机器慢）：lag 钳到 0、算健康", () => {
+  // 时钟超前（#895）：lastAdvancedAt 由调度机器的时钟写，比 now 还晚。小幅
+  // 超前是两台机器的时钟差，算健康；超前超过阈值说明调度机器的时钟走快后
+  // 被校回——此后每轮 advanceToNow 都抛 clock moved backwards，
+  // last_advanced_at 停在那个未来值上不再更新，推进其实是停的。
+  it("时钟小幅超前 5 秒（读的机器时钟比调度机器慢）：lag 钳到 0、算健康", () => {
     expect(
       checkAdvanceHealth(new Date(now.getTime() + 5000), now, 600000),
     ).toEqual({ ok: true, lagSeconds: 0 });
+  });
+
+  it("时钟超前正好到阈值（超前 600000 毫秒）：算健康（边界含等于）", () => {
+    expect(
+      checkAdvanceHealth(new Date(now.getTime() + 600000), now, 600000),
+    ).toEqual({ ok: true, lagSeconds: 0 });
+  });
+
+  it("时钟超前超过阈值 1 毫秒（超前 600001 毫秒）：不健康，lagSeconds 仍钳到 0", () => {
+    expect(
+      checkAdvanceHealth(new Date(now.getTime() + 600001), now, 600000),
+    ).toEqual({ ok: false, lagSeconds: 0 });
+  });
+});
+
+describe("checkAdvanceHealth 的结果喂给 formatHealthLine（CLI 的输出行）", () => {
+  const now = new Date("2026-12-12T00:00:00Z");
+
+  // runbook「以退出码为准」的依据：不健康的两种边界，输出行看不出异常。
+  it("滞后超过阈值 1 毫秒：输出与正好到阈值（健康）时一字不差，只有 ok 不同", () => {
+    const atThreshold = checkAdvanceHealth(
+      new Date(now.getTime() - 600000),
+      now,
+      600000,
+    );
+    const over = checkAdvanceHealth(
+      new Date(now.getTime() - 600001),
+      now,
+      600000,
+    );
+
+    expect(atThreshold.ok).toBe(true);
+    expect(over.ok).toBe(false);
+    expect(formatHealthLine(atThreshold, 600000)).toBe(
+      "距上次推进 600 秒 / 阈值 600 秒",
+    );
+    expect(formatHealthLine(over, 600000)).toBe(
+      "距上次推进 600 秒 / 阈值 600 秒",
+    );
+  });
+
+  it("时钟超前超过阈值：显示「距上次推进 0 秒」，单看文字看不出不健康", () => {
+    const ahead = checkAdvanceHealth(
+      new Date(now.getTime() + 600001),
+      now,
+      600000,
+    );
+
+    expect(ahead.ok).toBe(false);
+    expect(formatHealthLine(ahead, 600000)).toBe(
+      "距上次推进 0 秒 / 阈值 600 秒",
+    );
   });
 });
 
