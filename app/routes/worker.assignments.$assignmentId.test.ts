@@ -5859,7 +5859,7 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
     ["refundRequester", undefined, "NZ$0.00"],
     ["split", 4000, "NZ$48.00"],
   ] as const)(
-    "财务确认 %s 结案：resolved，Worker 金额 %s（seed Job 价格 NZ$120，ADR 0004 口径）",
+    "财务确认 %s 结案（workerBps %s）：resolved，Worker 金额 %s（seed Job 价格 120 纽元，ADR 0004 口径）",
     async (kind, workerBps, workerAmount) => {
       const { loader, commitLogin, marketplace } = await loadAssignment();
       await seedWorkerRouteUsers(workerRouteState.repo!);
