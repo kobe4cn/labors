@@ -137,6 +137,8 @@ describe("S3 桩：HTTP 契约（fetch 直接请求）", () => {
       method: "PUT",
       body: BYTES,
     });
+    // 先确认本 bucket 下确实存进去了，否则下面的 404 可能只是根本没存上。
+    expect((await fetch(objectUrl(stub.bucket, "photo.bin"))).status).toBe(200);
 
     expect(
       (await fetch(objectUrl("other-bucket", "photo.bin"))).status,
