@@ -22,6 +22,8 @@ import { createRoutesStub } from "react-router";
 
 import type { Marketplace } from "../core/marketplace";
 import { preconditionOf } from "../core/marketplace/shared";
+import { MAX_DISPUTE_PHOTOS } from "../core/dispute";
+import { MAX_PHOTO_BYTES } from "../worker/evidence-form";
 import {
   InMemoryTranslationCache,
   RecordingTranslator,
@@ -1532,25 +1534,28 @@ describe("/worker/assignments/:assignmentId loader：内容翻译（#807）", ()
   });
 });
 
-describe("/worker/assignments/:assignmentId loader：最近一次打回（#1173）", () => {
-  /** worker-1 的单推进到 rejected（打回一次：理由 en、照片 1 张；
-   * 完工凭证 2 张照片，用来区分打回照片与 evidencePhotoRefs 快照）。 */
-  async function seedRejectedAssignment(marketplace: Marketplace) {
-    const open = await seedOpenJob(workerRouteState.repo!);
-    const grabbed = await marketplace.grab("worker-1", open.id);
-    await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [withCapture(new Uint8Array([1]))],
-    });
-    await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
-      photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
-      note: { text: "All done.", lang: "en" },
-    });
-    return marketplace.reject("requester-1", grabbed.id, {
-      reason: { text: "Not clean.", lang: "en" },
-      photos: [new Uint8Array([7, 7])],
-    });
-  }
+/**
+ * worker-1 的单推进到 rejected（打回一次：理由 en、照片 1 张；完工凭证
+ * 2 张照片，用来区分打回照片与 evidencePhotoRefs 快照）。#1173 的 loader
+ * describe 与 #1213 的 Dispute describe 共用（提升到文件级，原为局部函数）。
+ */
+async function seedRejectedAssignment(marketplace: Marketplace) {
+  const open = await seedOpenJob(workerRouteState.repo!);
+  const grabbed = await marketplace.grab("worker-1", open.id);
+  await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [withCapture(new Uint8Array([1]))],
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+    note: { text: "All done.", lang: "en" },
+  });
+  return marketplace.reject("requester-1", grabbed.id, {
+    reason: { text: "Not clean.", lang: "en" },
+    photos: [new Uint8Array([7, 7])],
+  });
+}
 
+describe("/worker/assignments/:assignmentId loader：最近一次打回（#1173）", () => {
   it("被打回过：下发最后一条打回的原因（原文与原文语言）和打回照片，同语言不带译文", async () => {
     const { loader, commitLogin, marketplace } = await loadAssignment();
     await seedWorkerRouteUsers(workerRouteState.repo!);
@@ -4342,6 +4347,9 @@ function renderPage(
     /** #849 评分卡开关：accepted 由 loader 下发 true，disputed 只有
      * Dispute 已结案才是 true；缺省 false（不可评状态不渲染评分卡）。 */
     canRate?: boolean;
+    /** #1213 发起 Dispute 表单开关：rejected 且无 disputedAt 时下发
+     * true；缺省 false（不渲染表单）。 */
+    canRaiseDispute?: boolean;
     /** #809 拆 3/3：noteEn 是英文版本（原文非英文时才有），
      * translatedNote 是原文按阅读者语言的译文（展开区用）。 */
     pendingVariation?: {
@@ -4415,6 +4423,9 @@ function renderPage(
             cargoSize: hydration.cargoSize ?? null,
             cargoWeightKg: hydration.cargoWeightKg ?? null,
             pickedUpAt: hydration.pickedUpAt ?? null,
+            // #1213 发起 Dispute 的表单开关（rejected 且无 disputedAt 时
+            // loader 下发 true；缺省 false，旧用例不渲染新表单）。
+            canRaiseDispute: hydration.canRaiseDispute ?? false,
           },
         },
         actionData: { page: hydration.actionData },
@@ -5368,4 +5379,567 @@ describe("/worker/assignments/:assignmentId 页面：返回我的工单（#798�
     expect(html).not.toContain('href="/worker/jobs"');
     expect(html).not.toContain(oldLabel);
   });
+});
+
+/** intent=raiseDispute 的表单（#1213）：说明 + 0–5 张照片。Dispute 照片
+ * 不核对拍摄时间，没有 photoCapturedAt 隐藏字段；statement 传 undefined
+ * 表示不写该字段（缺失 → required）。 */
+function disputeForm(statement?: FormDataEntryValue, photoCount = 0): FormData {
+  const fd = new FormData();
+  fd.append("intent", "raiseDispute");
+  if (statement !== undefined) {
+    fd.append("statement", statement);
+  }
+  for (let i = 0; i < photoCount; i += 1) {
+    fd.append(
+      "photos",
+      new File([new Uint8Array([i + 1])], `d${i}.jpg`, { type: "image/jpeg" }),
+    );
+  }
+  return fd;
+}
+
+/** renderToStaticMarkup 输出里含 raiseDispute 隐藏字段的 <form> 块（元素
+ * 级断言用：Dispute 表单与返工完工表单都有 name="photos"，整段 HTML 搜字
+ * 区分不了两个表单，#1101）。 */
+function disputeFormBlocks(html: string): string[] {
+  return (html.match(/<form[\s\S]*?<\/form>/g) ?? []).filter((form) =>
+    form.includes('name="intent" value="raiseDispute"'),
+  );
+}
+
+describe("/worker/assignments/:assignmentId action：发起 Dispute（#1213）", () => {
+  it("rejected 提交（0 张照片）：302 回详情，状态 disputed，记录里 statement 等于输入", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(
+        rejected.id,
+        disputeForm("Colour does not match the description."),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(rejected.id)).toBe("disputed");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const record = await getServerDisputes().get(rejected.id);
+    expect(record?.statement).toEqual({
+      text: "Colour does not match the description.",
+      lang: "en",
+    });
+    // 0 张照片合法：记录里没有照片引用
+    expect(record?.photoRefs).toEqual([]);
+  });
+
+  it("rejected 提交（1 张照片）：302，照片引用进记录", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = await action(
+      assignmentActionArgs(rejected.id, disputeForm("Not done.", 1), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(result).toBeInstanceOf(Response);
+    expect((result as Response).status).toBe(302);
+    expect(await assignmentStatus(rejected.id)).toBe("disputed");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const record = await getServerDisputes().get(rejected.id);
+    expect(record?.photoRefs).toHaveLength(1);
+    // refs 是 PhotoStore 的引用（页面拼 /photos/<ref> 下发），不是路径。
+    expect(typeof record?.photoRefs[0]).toBe("string");
+  });
+
+  it("说明缺失：400 disputeStatement required，状态仍 rejected，响应不含提交值", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, disputeForm(undefined), {
+        Cookie: cookie,
+      }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputeStatement).toBe("required");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+
+  it("说明只有空白：400 disputeStatement required，状态仍 rejected", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, disputeForm("   "), { Cookie: cookie }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputeStatement).toBe("required");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+
+  it("说明超长（>500 字）：400 disputeStatement tooLong，状态仍 rejected，响应不含说明原文", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const statement = `MARKER${"x".repeat(501)}`;
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, disputeForm(statement), {
+        Cookie: cookie,
+      }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputeStatement).toBe("tooLong");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+    // 错误响应只带固定错误码，不回填说明原文（用户内容不进响应）。
+    expect(JSON.stringify(result)).not.toContain("MARKER");
+  });
+
+  it.each(["a\u0000b", "line1\nline2", "tab\tinside"] as const)(
+    "说明含控制字符（%s）：400 disputeStatement invalidCharacters，状态仍 rejected",
+    async (statement) => {
+      const { action, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const rejected = await seedRejectedAssignment(marketplace);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+      const result = (await action(
+        assignmentActionArgs(rejected.id, disputeForm(statement), {
+          Cookie: cookie,
+        }),
+      )) as {
+        data: { fieldErrors: Record<string, string> };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status).toBe(400);
+      expect(result.data.fieldErrors.disputeStatement).toBe(
+        "invalidCharacters",
+      );
+      expect(await assignmentStatus(rejected.id)).toBe("rejected");
+    },
+  );
+
+  it(`照片 ${MAX_DISPUTE_PHOTOS + 1} 张：400 disputePhoto tooMany，状态仍 rejected，说明未写入记录`, async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(
+        rejected.id,
+        disputeForm("Not done.", MAX_DISPUTE_PHOTOS + 1),
+        { Cookie: cookie },
+      ),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputePhoto).toBe("tooMany");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    expect(await getServerDisputes().get(rejected.id)).toBeUndefined();
+  });
+
+  it("单张照片超过 MAX_PHOTO_BYTES：400 disputePhoto tooLarge，状态仍 rejected", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = disputeForm("Not done.", 0);
+    fd.append(
+      "photos",
+      new File([new Uint8Array(MAX_PHOTO_BYTES + 1)], "big.jpg", {
+        type: "image/jpeg",
+      }),
+    );
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, fd, { Cookie: cookie }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputePhoto).toBe("tooLarge");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+
+  it("photos 条目是字符串（篡改的请求体）：400 disputePhoto invalid，状态仍 rejected", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = disputeForm("Not done.", 0);
+    fd.append("photos", "not-a-file");
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, fd, { Cookie: cookie }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputePhoto).toBe("invalid");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+
+  it("说明与照片都不合法：两个键同时报，状态仍 rejected", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const fd = disputeForm("   ", MAX_DISPUTE_PHOTOS + 1);
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, fd, { Cookie: cookie }),
+    )) as { data: { fieldErrors: Record<string, string> }; init: ResponseInit };
+
+    expect(result.init.status).toBe(400);
+    expect(result.data.fieldErrors.disputeStatement).toBe("required");
+    expect(result.data.fieldErrors.disputePhoto).toBe("tooMany");
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+
+  it("已是 disputed（disputedAt 有值）再提交：409，状态不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(disputed.id, disputeForm("Again."), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(disputed.id)).toBe("disputed");
+  });
+
+  it("Rework 裁决退回 rejected（disputedAt 保留）后再提交：409，状态仍 rejected", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", disputed.id);
+    const backRejected = await workerRouteState.repo!.getAssignment(
+      disputed.id,
+    );
+    expect(backRejected!.status).toBe("rejected");
+    expect(backRejected!.disputedAt).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(disputed.id, disputeForm("Once more."), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(disputed.id)).toBe("rejected");
+    const record = await getServerDisputes().get(disputed.id);
+    // 第二次发起不会写入新的 Dispute 记录（每单至多一次，GLOSSARY）：
+    // 留痕仍是第一次的 Rework 指令，没有第二次的说明。
+    expect(record?.reworkOrderedAt).toBeDefined();
+    expect(record?.statement).toBeUndefined();
+  });
+
+  // 验收补（#1213）：状态已推进到 disputed 之后写 Dispute 记录失败
+  //（照片上传或写库出错，#427 接受的降级）——catch 里重读到 disputed，
+  // 判 409 而不是冒 500。
+  it("推进到 disputed 后写记录失败：409 不冒 500，状态停在 disputed", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    const recordRaise = vi
+      .spyOn(getServerDisputes(), "recordRaise")
+      .mockRejectedValue(new Error("photo store down"));
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(rejected.id, disputeForm("Upload fails."), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(recordRaise).toHaveBeenCalledTimes(1);
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(rejected.id)).toBe("disputed");
+  });
+
+  it("状态不是 rejected（checkedIn）提交：409，状态不变", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await action(
+      assignmentActionArgs(checkedIn.id, disputeForm("Not done."), {
+        Cookie: cookie,
+      }),
+    )) as { data: { conflict: boolean }; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data.conflict).toBe(true);
+    expect(await assignmentStatus(checkedIn.id)).toBe("checkedIn");
+  });
+
+  it("别的 Worker 提交：404、状态不变（不冒 500，不泄露该单是否存在）", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-2");
+
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(rejected.id, disputeForm("Not mine."), {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+
+  it("跨站 POST（外站 Origin）：403，状态不推进", async () => {
+    const { action, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 403 是 throw 给 ErrorBoundary 的（#226），不是 return。
+    const caught = await catchThrown(() =>
+      action(
+        assignmentActionArgs(rejected.id, disputeForm("Not done."), {
+          Cookie: cookie,
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(403);
+    expect(await assignmentStatus(rejected.id)).toBe("rejected");
+  });
+});
+
+describe("/worker/assignments/:assignmentId loader：canRaiseDispute（#1213）", () => {
+  it("rejected 且没有 disputedAt：下发 true", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const rejected = await seedRejectedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(rejected.id, { Cookie: cookie }),
+    )) as { canRaiseDispute: boolean; status: string };
+
+    expect(result.status).toBe("rejected");
+    expect(result.canRaiseDispute).toBe(true);
+  });
+
+  it("disputed（disputedAt 有值）：下发 false", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { canRaiseDispute: boolean; status: string };
+
+    expect(result.status).toBe("disputed");
+    expect(result.canRaiseDispute).toBe(false);
+  });
+
+  it("Rework 裁决退回 rejected（disputedAt 保留）：下发 false", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { canRaiseDispute: boolean; status: string };
+
+    expect(result.status).toBe("rejected");
+    expect(result.canRaiseDispute).toBe(false);
+  });
+
+  it("其他状态（evidenceSubmitted）：下发 false", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    const submitted = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [withCapture(new Uint8Array([1])), withCapture(new Uint8Array([2]))],
+        note: { text: "All done.", lang: "en" },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(submitted.id, { Cookie: cookie }),
+    )) as { canRaiseDispute: boolean };
+
+    expect(result.canRaiseDispute).toBe(false);
+  });
+});
+
+describe("/worker/assignments/:assignmentId 页面：发起 Dispute 表单（#1213）", () => {
+  /** 加载路由模块后按 hydration 最小形状渲染（renderPage 共用）。 */
+  async function renderDisputePage(
+    hydration: Parameters<typeof renderPage>[1],
+  ) {
+    const { Page } = await loadAssignment();
+    return renderPage(Page, hydration);
+  }
+
+  it("rejected 且 canRaiseDispute：恰有一个发起 Dispute 表单（说明 + 多选照片，无定位字段）", async () => {
+    const html = await renderDisputePage({
+      status: "rejected",
+      lang: "en",
+      canRaiseDispute: true,
+    });
+
+    // 对照：先断言表单存在且唯一，再在下面的用例里断言它消失（#1101：
+    // 「没有」类断言前先锁「有」）。
+    const blocks = disputeFormBlocks(html);
+    expect(blocks).toHaveLength(1);
+    const form = blocks[0]!;
+    expect(form).toContain('name="statement"');
+    expect(form).toContain('type="file"');
+    expect(form).toContain('name="photos"');
+    expect(form).toContain('accept="image/*"');
+    expect(form).toContain("multiple");
+    expect(form).toContain("Submit dispute");
+    // 不采集定位：Dispute 表单里没有 location 隐藏字段（定位是隐私数据，
+    // #40 决定 2-A），也不复用完工凭证的拍摄时间字段。
+    expect(form).not.toContain('name="location.lat"');
+    expect(form).not.toContain('name="photoCapturedAt"');
+  });
+
+  it("zh-CN：表单文案为中文（说明 / 照片 / 提交按钮）", async () => {
+    const html = await renderDisputePage({
+      status: "rejected",
+      lang: "zh-CN",
+      canRaiseDispute: true,
+    });
+
+    const blocks = disputeFormBlocks(html);
+    expect(blocks).toHaveLength(1);
+    // 卡片标题在 <form> 外面，页面级断言；按钮文案在表单块内。
+    expect(html).toContain("发起 Dispute");
+    expect(blocks[0]).toContain("提交 Dispute");
+  });
+
+  it.each([
+    ["disputed", false],
+    ["rejected", false],
+    ["checkedIn", false],
+  ] as const)(
+    "状态 %s 且 canRaiseDispute=false：表单消失（对照渲染先确认 true 时唯一）",
+    async (status, _) => {
+      const positive = await renderDisputePage({
+        status: "rejected",
+        lang: "en",
+        canRaiseDispute: true,
+      });
+      expect(disputeFormBlocks(positive)).toHaveLength(1);
+
+      const html = await renderDisputePage({
+        status,
+        lang: "en",
+        canRaiseDispute: false,
+      });
+      expect(disputeFormBlocks(html)).toHaveLength(0);
+    },
+  );
+
+  it("400 disputeStatement=required：错误文案出现在说明字段旁（控件 aria-invalid）", async () => {
+    const html = await renderDisputePage({
+      status: "rejected",
+      lang: "en",
+      canRaiseDispute: true,
+      actionData: { fieldErrors: { disputeStatement: "required" } },
+    });
+
+    const message = "Please describe what went wrong.";
+    expect(html).toContain(message);
+    expect(html.match(new RegExp(message, "g"))).toHaveLength(1);
+    // 错误在 Dispute 表单块内（对应字段旁，不是别的表单的错误位）。
+    const form = disputeFormBlocks(html)[0]!;
+    expect(form).toContain(message);
+    expect(form).toContain('name="statement"');
+    expect(form).toContain("text-destructive");
+    expect(form).toContain('aria-invalid="true"');
+  });
+
+  it.each([
+    ["tooLong", "The description must be 500 characters or fewer."],
+    ["invalidCharacters", "Write the description on one line"],
+  ] as const)(
+    "400 disputeStatement=%s：对应文案出现在说明字段旁",
+    async (code, message) => {
+      const html = await renderDisputePage({
+        status: "rejected",
+        lang: "en",
+        canRaiseDispute: true,
+        actionData: { fieldErrors: { disputeStatement: code } },
+      });
+
+      const form = disputeFormBlocks(html)[0]!;
+      expect(form).toContain(message);
+    },
+  );
+
+  it.each([
+    ["tooMany", "You can add up to 5 photos."],
+    ["tooLarge", "One of the photos is too large."],
+    // invalid 的整句带撇号（renderToStaticMarkup 转义成 &#x27;），断言
+    // 不含撇号的后半句。
+    ["invalid", "Please choose image files again."],
+  ] as const)(
+    "400 disputePhoto=%s：对应文案出现在照片字段旁",
+    async (code, message) => {
+      const html = await renderDisputePage({
+        status: "rejected",
+        lang: "en",
+        canRaiseDispute: true,
+        actionData: { fieldErrors: { disputePhoto: code } },
+      });
+
+      const form = disputeFormBlocks(html)[0]!;
+      expect(form).toContain(message);
+    },
+  );
 });

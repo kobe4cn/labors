@@ -60,8 +60,13 @@ export default [
     // Job 详情页（#706，运营人工核对 2/3）：双方电话、当前 Worker、404。
     route("operator/jobs/:jobId", "routes/operator.jobs.$jobId.tsx"),
     // Dispute 列表页（#1210，Dispute 7a/10）：只读待处理清单，链接到
-    // 证据页（后续子票）。
+    // 证据页 /operator/disputes/:assignmentId（#1211，Dispute 7b/10，
+    // 历史区块只读；裁决状态区块在下一张子票）。
     route("operator/disputes", "routes/operator.disputes.tsx"),
+    route(
+      "operator/disputes/:assignmentId",
+      "routes/operator.disputes.$assignmentId.tsx",
+    ),
     // Credential 类型维护页（#493）：单页列表 + 新增 + 启用 / 停用，
     // 导航入口由 #14 的最后一张子票接上。
     route(

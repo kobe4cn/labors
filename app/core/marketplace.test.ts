@@ -17,6 +17,7 @@ import {
   snapshotOf,
 } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
+import { MAX_CARGO_SIZE_LENGTH } from "./delivery-job";
 import { balances } from "./ledger";
 import { MAX_JOB_PRICE_CENTS } from "./money";
 import {
@@ -1952,6 +1953,21 @@ describe("publishJob 的送货字段（#474，#12）", () => {
         deliveryInput({ ...FULL_DELIVERY, cargoSize: "secret\u0007cargo" }),
     },
     {
+      label: "货物尺寸超长（trim 后超过 100 字符）",
+      field: "cargoSize",
+      make: () =>
+        deliveryInput({
+          ...FULL_DELIVERY,
+          cargoSize: "x".repeat(MAX_CARGO_SIZE_LENGTH + 1),
+        }),
+    },
+    {
+      label: "送达地址不是对象（字符串）",
+      field: "dropoffAddress",
+      make: () =>
+        deliveryInput({ ...FULL_DELIVERY, dropoff: "128 Ponsonby Road" }),
+    },
+    {
       label: "货物重量 0（下限外）",
       field: "cargoWeightKg",
       make: () => deliveryInput({ ...FULL_DELIVERY, cargoWeightKg: 0 }),
@@ -1983,6 +1999,25 @@ describe("publishJob 的送货字段（#474，#12）", () => {
       field,
       code: "deliveryFieldInvalid",
     });
+
+    expect(payments.charges).toEqual([]);
+    expect(payments.paymentIntents).toEqual([]);
+    expect(await marketplace.getLedger()).toEqual([]);
+    expect(await repo.listJobs()).toEqual([]);
+  });
+
+  // 取货地址格式非法（#1264）：normalizeJobAddress 早于送货字段校验，
+  // 抛的是普通 Error（文案「address.postcode …」），不是
+  // PublishJobRejectedError，所以单独一个 it，照 #525 的写法断言。
+  it("取货地址邮编 3 位：抛普通 Error，不扣款、不建单", async () => {
+    const { repo, payments, marketplace } = await setup();
+    const input = deliveryInput();
+    input.address = { ...PICKUP_ADDRESS, postcode: "101" };
+
+    const rejected = marketplace.publishJob(input);
+    // 断言错误来自 postcode 校验本身，而不是送货字段校验碰巧先抛错。
+    await expect(rejected).rejects.toThrow(/^address\.postcode /);
+    await expect(rejected).rejects.not.toBeInstanceOf(PublishJobRejectedError);
 
     expect(payments.charges).toEqual([]);
     expect(payments.paymentIntents).toEqual([]);

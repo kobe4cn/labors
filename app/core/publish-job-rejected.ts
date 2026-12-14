@@ -69,7 +69,7 @@ export class PublishJobRejectedError extends Error {
 /**
  * 判断是否 publishJob 的拒绝错误：优先 instanceof；路由测试的
  * vi.resetModules() 会让 mock 里的 Core 与路由模块各持一份
- * marketplace.ts 实例（class 不是同一个），instanceof 失效时按
+ * publish-job-rejected.ts 实例（class 不是同一个），instanceof 失效时按
  * name 兜底——构造函数保证带 field / code，且 name 全仓唯一。
  */
 export function isPublishJobRejectedError(
