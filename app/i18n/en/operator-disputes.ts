@@ -7,7 +7,7 @@ export default {
   // evidence page per row comes in a later sub-ticket.
   "operator.disputes.title": "Disputes",
   "operator.disputes.description":
-    "Assignments waiting for an Operator decision, with rework still open.",
+    "Assignments waiting for an Operator decision, and those with rework still open.",
   "operator.disputes.column.job": "Job",
   "operator.disputes.column.status": "Status",
   "operator.disputes.empty": "No disputes waiting for a decision.",
