@@ -8155,6 +8155,130 @@ describe("reject：Requester 打回完工（#102）", () => {
     expect(stored?.disputedAt?.getTime()).toBe(NOW.getTime() + 3 * minute);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
+
+  it("打回成功给工人发一条 evidenceRejected：只发本单工人一次，事件带 jobId、assignmentId，第一次 disputed 为 false（#1176）", async () => {
+    const { marketplace, notifier, assignment } = await submittedAssignment();
+
+    const rejected = await marketplace.reject("r1", assignment.id, rejectInput());
+    expect(rejected.status).toBe("rejected");
+
+    const rejectedEvents = notifier.items.filter(
+      (n) => n.event.kind === "evidenceRejected",
+    );
+    expect(rejectedEvents).toHaveLength(1);
+    // 收件人只有 w1：Requester、其他用户都没有 evidenceRejected
+    expect(rejectedEvents.map((n) => n.userId)).toEqual(["w1"]);
+    expect(
+      notifier.items.filter(
+        (n) => n.userId === "r1" && n.event.kind === "evidenceRejected",
+      ),
+    ).toHaveLength(0);
+    // 事件逐字段核对：没有打回原因一类多余字段（#27 的红线）
+    expect(rejectedEvents[0].event).toEqual({
+      kind: "evidenceRejected",
+      jobId: assignment.jobId,
+      assignmentId: assignment.id,
+      disputed: false,
+    });
+  });
+
+  it("第二次打回进 Dispute 时 evidenceRejected 的 disputed 为 true，两次都按顺序发给工人（#1176）", async () => {
+    const { marketplace, notifier, clock, assignment } =
+      await submittedAssignment();
+    const minute = 60 * 1000;
+
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, rejectInput("第一次打回"));
+
+    clock.advance(minute);
+    await marketplace.submitCompletionEvidence("w1", assignment.id, {
+      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      note: { text: "Fixed.", lang: "en" },
+    });
+
+    clock.advance(minute);
+    await marketplace.reject("r1", assignment.id, rejectInput("第二次打回"));
+
+    const rejectedEvents = notifier.items.filter(
+      (n) => n.event.kind === "evidenceRejected",
+    );
+    expect(rejectedEvents.map((n) => n.userId)).toEqual(["w1", "w1"]);
+    expect(rejectedEvents.map((n) => n.event)).toEqual([
+      {
+        kind: "evidenceRejected",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+        disputed: false,
+      },
+      {
+        kind: "evidenceRejected",
+        jobId: assignment.jobId,
+        assignmentId: assignment.id,
+        disputed: true,
+      },
+    ]);
+  });
+
+  it("打回被拒不发 evidenceRejected：照片超限、连打两次、checkedIn 跳步都一条不发（#1176）", async () => {
+    const { marketplace, notifier, assignment } = await submittedAssignment();
+    const rejectedEvents = () =>
+      notifier.items.filter((n) => n.event.kind === "evidenceRejected");
+    expect(rejectedEvents()).toHaveLength(0);
+
+    // 照片超限：400（校验在写入之前），不发
+    await expect(
+      marketplace.reject("r1", assignment.id, {
+        reason: { text: "Too many photos.", lang: "en" },
+        photos: Array.from({ length: MAX_PHOTOS + 1 }, (_, i) => `p-${i}`),
+      }),
+    ).rejects.toThrow(/must not exceed/);
+    expect(rejectedEvents()).toHaveLength(0);
+
+    // 合法打回后 rejected 状态连打第二次：409，不发
+    await marketplace.reject("r1", assignment.id, rejectInput());
+    expect(rejectedEvents()).toHaveLength(1);
+    await expect(
+      marketplace.reject("r1", assignment.id, rejectInput()),
+    ).rejects.toThrow(/cannot be rejected/);
+    expect(rejectedEvents()).toHaveLength(1);
+
+    // checkedIn 跳步打回：409，一条不发
+    const ctx = await grabbedAssignment();
+    await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await expect(
+      ctx.marketplace.reject("r1", ctx.assignment.id, rejectInput()),
+    ).rejects.toThrow(/cannot be rejected/);
+    expect(
+      ctx.notifier.items.filter((n) => n.event.kind === "evidenceRejected"),
+    ).toHaveLength(0);
+  });
+
+  it("通知发送失败不拖垮打回：照常落库返回，只记一条日志（kind、id 与错误名，不含错误文本）（#1176）", async () => {
+    // 前面几步的通知也失败，所以 spy 装在造数之后，只数打回这一条日志
+    const { marketplace, repo, assignment } = await submittedAssignment({
+      notifier: new PublishFailsNotifier(),
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const rejected = await marketplace.reject(
+        "r1",
+        assignment.id,
+        rejectInput(),
+      );
+      expect(rejected.status).toBe("rejected");
+      expect((await repo.getAssignment(assignment.id))?.status).toBe(
+        "rejected",
+      );
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0][0]).toBe(
+        `notification evidenceRejected ${assignment.id}: Error`,
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
 });
 
 describe("raiseDispute：Worker 发起 Dispute（#103）", () => {
