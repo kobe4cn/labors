@@ -144,6 +144,18 @@ describe("selectDisputeRows：不在列表里的几种", () => {
     expect(rows).toEqual([]);
   });
 
+  // 防御性条件：Rework 裁决本身不写 resolvedAt，眼下到不了这个组合；
+  // 但记录一旦结案（resolvedAt 有值），不论停在哪个状态都不该再列。
+  it("Rework 后 resolvedAt 有值、状态不是 disputed：结案，不列", () => {
+    const rows = selectDisputeRows(
+      [assignment("asg-1", { status: "evidenceSubmitted" })],
+      [record("asg-1", { reworkOrderedAt: REWORKED, resolvedAt: RESOLVED })],
+      new Map(),
+    );
+
+    expect(rows).toEqual([]);
+  });
+
   it("有记录但没 Rework、Assignment 也不是 disputed（ensure 建出的空记录）：不列", () => {
     const rows = selectDisputeRows(
       [assignment("asg-1", { status: "evidenceSubmitted" })],
@@ -171,8 +183,10 @@ describe("selectDisputeRows：不在列表里的几种", () => {
 /** 计数替身：只数每个依赖被调几次。 */
 function countingDeps(assignments: Assignment[], records: DisputeRecord[]) {
   const calls = { listAssignments: 0, getJobTitles: 0, listAll: 0 };
+  const titleIds: string[][] = [];
   return {
     calls,
+    titleIds,
     repo: {
       async listAssignments() {
         calls.listAssignments += 1;
@@ -180,6 +194,7 @@ function countingDeps(assignments: Assignment[], records: DisputeRecord[]) {
       },
       async getJobTitles(ids: readonly string[]) {
         calls.getJobTitles += 1;
+        titleIds.push([...ids]);
         return new Map(ids.map((id) => [id, `title-${id}`]));
       },
     },
@@ -200,13 +215,15 @@ describe("listDisputeRows：查库次数固定", () => {
   ];
 
   it("listAssignments / listAll 各 1 次、getJobTitles 1 次（只查选中行）", async () => {
-    const { calls, repo, disputes } = countingDeps(ASSIGNS, [
+    const { calls, titleIds, repo, disputes } = countingDeps(ASSIGNS, [
       record("asg-1", { reworkOrderedAt: REWORKED }),
     ]);
 
     const rows = await listDisputeRows(repo, disputes);
 
     expect(calls).toEqual({ listAssignments: 1, getJobTitles: 1, listAll: 1 });
+    // 只查选中行的标题：没选中的 asg-2、asg-3 的 jobId 不在参数里
+    expect(titleIds).toEqual([["job-asg-1"]]);
     expect(rows).toEqual([
       { assignmentId: "asg-1", jobId: "job-asg-1", title: "title-job-asg-1", status: "disputed" },
     ]);
