@@ -7,7 +7,9 @@
 //   扣回的 Recovery 再记 `RECOVERY:<w>` → `PAYABLE:<w>` 反记回去，未结
 //   Recovery 恢复到建批前，下一次批次重新纳入、按余额重算。ADR 0015
 //   只写了「失败 → PAYABLE」，反记 Recovery 是 #1311 验收标准写明的。
-// 不接进 marketplace 和 commands：页面与财务权限门禁在 #1312。
+// #1440 起接进 marketplace（PayoutCommands）和财务命令：逐行登记带
+// payoutId 核对行属于这个批次，另有全批登记 recordPayoutBatchResult。
+// 页面与路由在 #1312 的后续子票。
 
 import { MAX_REJECTION_REASON_LENGTH } from "./acceptance";
 import { isPlausibleId } from "./ids";
@@ -35,6 +37,7 @@ export const MAX_BANK_REFERENCE_LENGTH = 50;
 export type PayoutResultErrorCode =
   | "invalid_outcome"
   | "invalid_line"
+  | "invalid_payout"
   | "invalid_reason"
   | "invalid_bank_reference";
 
@@ -240,6 +243,12 @@ function assertNoReasonWhenPaid(input: unknown): void {
 
 /** 登记命令的输入：财务填写的字段一律按不可信输入先校验再用。 */
 export interface RecordPayoutResultInput {
+  /**
+   * 这一行所属的批次 id（路由参数，#1440）：给了就在锁里核对行确实属于
+   * 它，不属于抛 PayoutLineNotFoundError——行 id 与批次 id 来自同一次
+   * 请求，财务不能拿别的批次的行来登记。只做相等比较，不拿它查库。
+   */
+  payoutId?: string;
   /** 批次行 id（路由参数）。 */
   lineId: unknown;
   outcome: unknown;
@@ -251,11 +260,33 @@ export interface RecordPayoutResultInput {
   operatorId: string;
 }
 
-/** recordPayoutResult 用到的依赖：仓库只取登记需要的三个方法。 */
+/** 全批登记的输入（#1440）：payoutId 来自路由参数，其余字段来自表单。 */
+export interface RecordPayoutBatchResultInput {
+  /** 要整批登记的批次 id（路由参数）。 */
+  payoutId: unknown;
+  outcome: unknown;
+  /** 银行流水号，选填：没填时传 undefined；登记失败时不能带。 */
+  bankReference?: unknown;
+  /** 失败原因，登记失败时必填（本批各行共用这一个原因）；已转账时不能带。 */
+  reason?: unknown;
+  /** 调用方已确认的操作人（requireUser 得到，非用户输入）。 */
+  operatorId: string;
+}
+
+/** 全批登记的结果：登记了几行、跳过了几行（已登记过的）。 */
+export interface PayoutBatchResultCounts {
+  recorded: number;
+  skipped: number;
+}
+
+/**
+ * recordPayoutResult / recordPayoutBatchResult 用到的依赖：仓库只取登记
+ * 需要的四个方法。
+ */
 export interface PayoutResultDeps {
   repo: Pick<
     PayoutRepository,
-    "listPayoutLines" | "recordPayoutLineResult"
+    "listPayoutLines" | "getPayoutBatch" | "recordPayoutLineResult"
   > &
     Pick<ExclusiveRepository, "exclusive">;
   /** 登记时刻：调用时再读，不缓存。 */
@@ -304,6 +335,60 @@ function resultEntries(
   return entries;
 }
 
+/** 校验通过的登记内容：逐行与全批登记共用这三个字段。 */
+interface PayoutResultFields {
+  outcome: PayoutLineOutcome;
+  bankReference: string | undefined;
+  reason: string | undefined;
+}
+
+/**
+ * 校验 outcome 之外的登记内容（逐行与全批登记共用同一套规则）：流水号
+ * 按 parseBankReference；失败时原因必填，已转账不能带原因。
+ */
+function parseResultDetails(
+  outcome: PayoutLineOutcome,
+  bankReference: unknown,
+  reason: unknown,
+): Pick<PayoutResultFields, "bankReference" | "reason"> {
+  const parsedBankReference = parseBankReference(bankReference);
+  if (outcome === "failed") {
+    return {
+      bankReference: parsedBankReference,
+      reason: parsePayoutFailureReason(reason),
+    };
+  }
+  assertNoReasonWhenPaid(reason);
+  return { bankReference: parsedBankReference, reason: undefined };
+}
+
+/** operatorId 来自会话、不是用户输入：只挡空串（同 runPayout、processRecovery）。 */
+function assertOperatorId(operatorId: string): void {
+  if (operatorId === "") {
+    throw new Error("operator id must not be empty");
+  }
+}
+
+/** 组装一行的登记记录：流水号、原因没填时不带键（已转账不带原因）。 */
+function lineResult(
+  line: PayoutBatchLine,
+  operatorId: string,
+  fields: PayoutResultFields,
+  at: Date,
+): NewPayoutLineResult {
+  const result: NewPayoutLineResult = {
+    payoutLineId: line.id,
+    outcome: fields.outcome,
+    operatorId,
+    at,
+  };
+  if (fields.bankReference !== undefined) {
+    result.bankReference = fields.bankReference;
+  }
+  if (fields.reason !== undefined) result.reason = fields.reason;
+  return result;
+}
+
 /**
  * 登记一行批次的转账结果：进锁前校验完全部外部输入（校验失败不进锁、
  * 不读行、不写库），再在 exclusive("payout") 里找到这一行——不存在抛
@@ -327,16 +412,8 @@ export async function recordPayoutResult(
     );
   }
   const lineId = input.lineId;
-  const bankReference = parseBankReference(input.bankReference);
-  let reason: string | undefined;
-  if (outcome === "failed") {
-    reason = parsePayoutFailureReason(input.reason);
-  } else {
-    assertNoReasonWhenPaid(input.reason);
-  }
-  if (input.operatorId === "") {
-    throw new Error("operator id must not be empty");
-  }
+  const details = parseResultDetails(outcome, input.bankReference, input.reason);
+  assertOperatorId(input.operatorId);
   const { operatorId } = input;
   const { repo } = deps;
 
@@ -348,20 +425,83 @@ export async function recordPayoutResult(
     if (line === undefined) {
       throw new PayoutLineNotFoundError(lineId);
     }
+    // 先核对批次、再看行状态：别的批次的行即使已经登记过也只报「找不
+    // 到」，不从错误类型上暴露别的批次行的状态。
+    if (input.payoutId !== undefined && line.payoutId !== input.payoutId) {
+      throw new PayoutLineNotFoundError(lineId);
+    }
     if (line.status !== "pending") {
       throw new PayoutLineAlreadySettledError();
     }
-    const result: NewPayoutLineResult = {
-      payoutLineId: line.id,
-      outcome,
-      operatorId,
-      at,
-    };
-    if (bankReference !== undefined) result.bankReference = bankReference;
-    if (reason !== undefined) result.reason = reason;
     return repo.recordPayoutLineResult(
-      result,
+      lineResult(line, operatorId, { outcome, ...details }, at),
       resultEntries(line, outcome, at),
     );
+  });
+}
+
+/**
+ * 全批登记（#1440，ADR 0015）：对一个批次里仍是「待转账」的行统一登记
+ * 「已转账」（流水号选填）或「失败」（一个原因），返回登记数和跳过数。
+ * 进锁前校验完全部外部输入（校验失败不进锁、不读不写、一行都不写），
+ * 再在一把 exclusive("payout") 里读一次批次（getPayoutBatch；批次不存在
+ * 抛 PayoutLineNotFoundError，不用 listPayoutLines 逐行全表读）——已登记
+ * 过的行（状态不是 pending）跳过、不报错，其余行按行号顺序逐行交给
+ * recordPayoutLineResult，每行是它自己的事务：读批次之后、写之前这一行
+ * 被别处登记了（Repo 的条件更新抛 PayoutLineAlreadySettledError）同样算
+ * 跳过；其他写库错误原样抛出，前面已登记的行留下、失败的那行由
+ * Repository 整行回滚。登记时刻整批取同一个。与 runPayout、逐行登记、
+ * Recovery 处理同一把锁（锁里不要再嵌套调 exclusive）。
+ *
+ * payoutId 形状不合格抛 invalid_payout 而不是 PayoutLineNotFoundError：
+ * 后者会把 id 原文拼进错误信息，不合格的串（控制字符、超长）不能进日志。
+ */
+export async function recordPayoutBatchResult(
+  deps: PayoutResultDeps,
+  input: RecordPayoutBatchResultInput,
+): Promise<PayoutBatchResultCounts> {
+  const outcome = parsePayoutOutcome(input.outcome);
+  if (!isPlausibleId(input.payoutId)) {
+    throw new PayoutResultInputError(
+      "invalid_payout",
+      "payout id is not a plausible id",
+    );
+  }
+  const { payoutId } = input;
+  const details = parseResultDetails(outcome, input.bankReference, input.reason);
+  assertOperatorId(input.operatorId);
+  const { operatorId } = input;
+  const { repo } = deps;
+  const fields: PayoutResultFields = { outcome, ...details };
+
+  return repo.exclusive("payout", async () => {
+    const at = deps.now();
+    const batch = await repo.getPayoutBatch(payoutId);
+    if (batch === undefined) {
+      // 批次不存在与「行不存在」同一个错误类型（验收标准）：路由都映射 404。
+      throw new PayoutLineNotFoundError(payoutId);
+    }
+    let recorded = 0;
+    let skipped = 0;
+    for (const line of batch.lines) {
+      if (line.status !== "pending") {
+        skipped += 1;
+        continue;
+      }
+      try {
+        await repo.recordPayoutLineResult(
+          lineResult(line, operatorId, fields, at),
+          resultEntries(line, outcome, at),
+        );
+        recorded += 1;
+      } catch (error) {
+        if (isPayoutLineAlreadySettledError(error)) {
+          skipped += 1;
+          continue;
+        }
+        throw error;
+      }
+    }
+    return { recorded, skipped };
   });
 }

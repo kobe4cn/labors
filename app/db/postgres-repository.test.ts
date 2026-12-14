@@ -20,6 +20,7 @@ import { createRecoveryActionCommands } from "../core/marketplace/recovery-actio
 import { RecoveryActionError } from "../core/recovery-actions";
 import {
   PayoutLineAlreadySettledError,
+  recordPayoutBatchResult,
   recordPayoutResult,
 } from "../core/payout-result";
 import { getServerMarketplace } from "../core/marketplace.server";
@@ -2905,6 +2906,81 @@ describePg("两个进程（独立连接池）的 runPayout / advanceToNow 互斥
     expect(await repoA.listLedgerEntries()).toHaveLength(
       winner === "paid" ? 1 : 2,
     );
+  });
+
+  // #1440：两池同时全批登记同一批次（一路已转账、一路失败）。core 的
+  // exclusive("payout") 让两次串行：先到者登记全部行，后到者读到的行都
+  // 已登记、全部跳过。每行只有一条登记记录，账本只有先到者的条目。
+  it("两池并发全批登记同一批次（Promise.all）：先到者登记全部行，后到者全部跳过，每行只记一次（#1440）", async () => {
+    const repoA = new PostgresRepository(poolA);
+    const repoB = new PostgresRepository(poolB);
+    const workerA = await repoA.createUser({
+      phone: "+64219993040",
+      role: "worker",
+    });
+    const workerB = await repoA.createUser({
+      phone: "+64219993041",
+      role: "worker",
+    });
+    const operator = await repoA.createUser({
+      phone: "+64219993042",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const { payout, lines } = await repoA.savePayoutWithLines(
+      { at: NOW, operatorId: operator.id },
+      [
+        {
+          workerId: workerA.id,
+          amount: 9_000,
+          recovered: 0,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-12",
+          payableEntryIds: ["entry-1"],
+        },
+        {
+          workerId: workerB.id,
+          amount: 4_000,
+          recovered: 0,
+          accountName: "B Tane",
+          accountNumber: "02-0123-4567890-12",
+          payableEntryIds: ["entry-2"],
+        },
+      ],
+      [],
+    );
+    const deps = (repo: Repository) => ({ repo, now: () => NOW });
+
+    const counts = await Promise.all([
+      recordPayoutBatchResult(deps(repoA), {
+        payoutId: payout.id,
+        outcome: "paid",
+        operatorId: operator.id,
+      }),
+      recordPayoutBatchResult(deps(repoB), {
+        payoutId: payout.id,
+        outcome: "failed",
+        reason: "Account closed",
+        operatorId: operator.id,
+      }),
+    ]);
+
+    expect([...counts].sort((a, b) => b.recorded - a.recorded)).toEqual([
+      { recorded: 2, skipped: 0 },
+      { recorded: 0, skipped: 2 },
+    ]);
+    const winner = counts[0].recorded === 2 ? "paid" : "failed";
+    const results = await repoA.listPayoutLineResults();
+    expect(results.map((r) => r.payoutLineId).sort()).toEqual(
+      lines.map((l) => l.id).sort(),
+    );
+    expect(results.every((r) => r.outcome === winner)).toBe(true);
+    expect((await repoA.listPayoutLines()).map((l) => l.status)).toEqual([
+      winner,
+      winner,
+    ]);
+    // 已转账每行 1 条账目；失败每行 1 条退回应付（没有 Recovery 可反记）
+    expect(await repoA.listLedgerEntries()).toHaveLength(2);
   });
 
   // 不经 core 的锁、直接在仓库层并发写：条件更新（status = pending）自己

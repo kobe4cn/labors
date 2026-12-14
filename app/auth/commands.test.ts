@@ -31,6 +31,11 @@ import {
   NothingToPayError,
   type Marketplace,
 } from "../core/marketplace";
+import {
+  PayoutLineAlreadySettledError,
+  PayoutLineNotFoundError,
+  PayoutResultInputError,
+} from "../core/payout-result";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { DEFAULT_TIER_RULES } from "../core/tier";
 import {
@@ -46,6 +51,7 @@ import {
   WarrantyClaimAccessError,
 } from "../core/warranty-claim";
 import { requesterJobRows } from "../requester/job-rows";
+import { workerEarnings } from "../worker/earnings";
 import {
   saveWorkerBankAccountFixture,
   saveWorkerProfileFixture,
@@ -168,6 +174,42 @@ const USERS: Record<UserRole, User> = {
     createdAt: NOW,
   },
 };
+
+/**
+ * 财务命令的 403 用例逐个过一遍的非财务身份清单（ADR 0006）：权限列
+ * 为空值和脏值（大小写不同、带空格、未知值）都按最小权限（普通运营）
+ * 处理；Worker / Requester 即使带 finance 权限也一律 403（纵深防御）。
+ * 这一层不涉及数据库，直接用 as never 造脏值。
+ */
+const NON_FINANCE_USERS: ReadonlyArray<readonly [string, User]> = [
+  ["general", { ...USERS.operator, operatorPermission: "general" }],
+  ["未设权限", USERS.operator],
+  ["null", { ...USERS.operator, operatorPermission: null as never }],
+  [
+    "大写 FINANCE",
+    { ...USERS.operator, operatorPermission: "FINANCE" as never },
+  ],
+  [
+    "大小写不同",
+    { ...USERS.operator, operatorPermission: "Finance" as never },
+  ],
+  [
+    "带空格",
+    { ...USERS.operator, operatorPermission: " finance " as never },
+  ],
+  ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
+  ["Worker", USERS.worker],
+  ["Requester", USERS.requester],
+  // 纵深防御：即使非 Operator 身上带了 finance 权限也一律 403
+  [
+    "带 finance 的 Worker",
+    { ...USERS.worker, operatorPermission: "finance" as never },
+  ],
+  [
+    "带 finance 的 Requester",
+    { ...USERS.requester, operatorPermission: "finance" as never },
+  ],
+];
 
 function validTimeWindow() {
   return {
@@ -465,6 +507,27 @@ const FORBIDDEN_CELLS: Array<{
     command: "listPayoutLines",
     roles: ["requester", "worker"],
     call: (c) => c.listPayoutLines(),
+  },
+  // 登记转账结果的三个命令（#1440）：空账本下两个登记命令进 core 后抛
+  // PayoutLineNotFoundError、只读查询返回空数组，403 只能来自角色检查。
+  {
+    command: "recordPayoutLineResult",
+    roles: ["requester", "worker"],
+    call: (c) =>
+      c.recordPayoutLineResult("no-such-batch", {
+        lineId: "no-such-line",
+        outcome: "paid",
+      }),
+  },
+  {
+    command: "recordPayoutBatchResult",
+    roles: ["requester", "worker"],
+    call: (c) => c.recordPayoutBatchResult("no-such-batch", { outcome: "paid" }),
+  },
+  {
+    command: "listPayoutLineResults",
+    roles: ["requester", "worker"],
+    call: (c) => c.listPayoutLineResults("no-such-batch"),
   },
   {
     command: "getLedger",
@@ -1669,7 +1732,7 @@ describe("命令门面的角色收口", () => {
     expect(summary).not.toHaveBeenCalled();
   });
 
-  it("runPayout、advanceToNow、listPayouts、previewPayout、getPayoutBatch、listPayoutLines、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {
+  it("runPayout、advanceToNow、listPayouts、previewPayout、getPayoutBatch、listPayoutLines、recordPayoutLineResult、recordPayoutBatchResult、listPayoutLineResults、getLedger：财务 Operator 自己能调（空账本 runPayout 进 core 后抛 NothingToPayError、不落批次）", async () => {
     const { marketplace } = setup();
     const financeOperator = commandsFor(
       { ...USERS.operator, operatorPermission: "finance" },
@@ -1691,6 +1754,22 @@ describe("命令门面的角色收口", () => {
     await expect(financeOperator.getPayoutBatch("no-such-batch")).resolves.toBeUndefined();
     await expect(financeOperator.listPayoutLines()).resolves.toEqual([]);
     await expect(financeOperator.getLedger()).resolves.toHaveLength(0);
+    // 登记转账结果（#1440）：批次 / 行不存在时进 core 后抛
+    // PayoutLineNotFoundError（不是 403）；只读查询对不存在的批次是空数组。
+    await expect(
+      financeOperator.recordPayoutLineResult("no-such-batch", {
+        lineId: "no-such-line",
+        outcome: "paid",
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+    await expect(
+      financeOperator.recordPayoutBatchResult("no-such-batch", {
+        outcome: "paid",
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+    await expect(
+      financeOperator.listPayoutLineResults("no-such-batch"),
+    ).resolves.toEqual([]);
   });
 
   it("普通运营（含未设权限）调财务命令 runPayout / listPayouts / previewPayout / getPayoutBatch / listPayoutLines / getLedger / guaranteeWarrantyClaim / assignWarrantyRepair / cancelWarrantyRepair 一律 403，advanceToNow 两种权限都能调（ADR 0006）", async () => {
@@ -1792,38 +1871,7 @@ describe("命令门面的角色收口", () => {
     expect(batch?.payout.id).toBe(payout.id);
     expect(batch?.lines).toEqual(lines);
 
-    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
-    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
-    const denied = [
-      ["general", { ...USERS.operator, operatorPermission: "general" }],
-      ["未设权限", USERS.operator],
-      ["null", { ...USERS.operator, operatorPermission: null as never }],
-      [
-        "大写 FINANCE",
-        { ...USERS.operator, operatorPermission: "FINANCE" as never },
-      ],
-      [
-        "大小写不同",
-        { ...USERS.operator, operatorPermission: "Finance" as never },
-      ],
-      [
-        "带空格",
-        { ...USERS.operator, operatorPermission: " finance " as never },
-      ],
-      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
-      ["Worker", USERS.worker],
-      ["Requester", USERS.requester],
-      // 纵深防御：即使非 Operator 身上带了 finance 权限也一律 403
-      [
-        "带 finance 的 Worker",
-        { ...USERS.worker, operatorPermission: "finance" as never },
-      ],
-      [
-        "带 finance 的 Requester",
-        { ...USERS.requester, operatorPermission: "finance" as never },
-      ],
-    ] as const;
-    for (const [label, user] of denied) {
+    for (const [label, user] of NON_FINANCE_USERS) {
       const commands = commandsFor(user, marketplace);
       await expectForbidden(`${label} 调 previewPayout`, () =>
         commands.previewPayout(),
@@ -7643,25 +7691,7 @@ describe("grantAdditionalBonus 只有财务能调（#1018，ADR 0006）", () => 
     const ledgerBefore = (await repo.listLedgerEntries()).length;
     const bonusesBefore = await repo.listAdditionalBonuses();
 
-    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
-    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
-    const denied = [
-      ["general", { ...USERS.operator, operatorPermission: "general" }],
-      ["未设权限", USERS.operator],
-      ["null", { ...USERS.operator, operatorPermission: null as never }],
-      [
-        "大小写不同",
-        { ...USERS.operator, operatorPermission: "Finance" as never },
-      ],
-      [
-        "带空格",
-        { ...USERS.operator, operatorPermission: " finance " as never },
-      ],
-      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
-      ["Worker", USERS.worker],
-      ["Requester", USERS.requester],
-    ] as const;
-    for (const [label, user] of denied) {
+    for (const [label, user] of NON_FINANCE_USERS) {
       const commands = commandsFor(user, marketplace);
       await expectForbidden(`${label} 发放 Additional Bonus`, () =>
         commands.grantAdditionalBonus("worker-1", "10.00", "加班"),
@@ -7800,34 +7830,7 @@ describe("Recovery 处理命令只有财务 Operator 能调（#1025，ADR 0006 /
     const ledgerBefore = (await repo.listLedgerEntries()).length;
     const actionsBefore = await repo.listRecoveryActions();
 
-    // 权限列为空值和脏值（大小写不同、带空格、未知值）都按最小权限
-    // （普通运营）处理；这一层不涉及数据库，直接用 as never 造脏值。
-    const denied = [
-      ["general", { ...USERS.operator, operatorPermission: "general" }],
-      ["未设权限", USERS.operator],
-      ["null", { ...USERS.operator, operatorPermission: null as never }],
-      [
-        "大写 FINANCE",
-        { ...USERS.operator, operatorPermission: "FINANCE" as never },
-      ],
-      [
-        "带空格",
-        { ...USERS.operator, operatorPermission: " finance " as never },
-      ],
-      ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
-      ["Worker", USERS.worker],
-      ["Requester", USERS.requester],
-      // 纵深防御：即使非 Operator 身上带了 finance 权限也一律 403
-      [
-        "带 finance 的 Worker",
-        { ...USERS.worker, operatorPermission: "finance" as never },
-      ],
-      [
-        "带 finance 的 Requester",
-        { ...USERS.requester, operatorPermission: "finance" as never },
-      ],
-    ] as const;
-    for (const [label, user] of denied) {
+    for (const [label, user] of NON_FINANCE_USERS) {
       const commands = commandsFor(user, marketplace);
       await expectForbidden(`${label} 查 Recovery 列表`, () =>
         commands.listRecoveries(),
@@ -7845,5 +7848,400 @@ describe("Recovery 处理命令只有财务 Operator 能调（#1025，ADR 0006 /
     // 403 全部发生在进 core 之前：账本与处理记录一条都不多
     expect(await repo.listLedgerEntries()).toHaveLength(ledgerBefore);
     expect(await repo.listRecoveryActions()).toEqual(actionsBefore);
+  });
+});
+
+describe("登记转账结果命令只有财务 Operator 能调（#1440，ADR 0006 / 0015）", () => {
+  type LineResultInput = Parameters<Commands["recordPayoutLineResult"]>[1];
+  type BatchResultInput = Parameters<Commands["recordPayoutBatchResult"]>[1];
+
+  const financeOperatorOf = (marketplace: Marketplace) =>
+    commandsFor(
+      { ...USERS.operator, operatorPermission: "finance" },
+      marketplace,
+    );
+
+  /**
+   * 造一个「待转账」批次：worker-<n> 各有 10 000 应付并存了银行账户
+   *（runPayout 只给这样的 Worker 建批；setup() 不往 repo 里写账号），
+   * 财务 runPayout 建批。
+   */
+  async function pendingBatch(
+    repo: InMemoryRepository,
+    marketplace: Marketplace,
+    ...workerNumbers: number[]
+  ) {
+    for (const n of workerNumbers) {
+      const workerId = `worker-${n}`;
+      await repo.createUser({
+        id: workerId,
+        phone: `+642100001${String(n).padStart(2, "0")}`,
+        role: "worker",
+      });
+      await saveWorkerBankAccountFixture(repo, workerId, NOW);
+      await repo.appendLedgerEntry({
+        at: NOW,
+        from: "PLATFORM",
+        to: `PAYABLE:${workerId}`,
+        amount: 10_000,
+        memo: "Payable (test fixture)",
+      });
+    }
+    const payout = await financeOperatorOf(marketplace).runPayout();
+    const lines = (await repo.getPayoutBatch(payout.id))!.lines;
+    // 夹具自检：行号顺序与入参一致、都是待转账——否则后面的断言会空过。
+    expect(
+      lines.map((line) => [line.workerId, line.status]),
+    ).toEqual(workerNumbers.map((n) => [`worker-${n}`, "pending"]));
+    return { payout, lines };
+  }
+
+  /** 账本、批次行、登记记录的当前内容：被拒的调用前后必须逐项一致。 */
+  async function storedState(repo: InMemoryRepository) {
+    const [ledger, lines, results] = await Promise.all([
+      repo.listLedgerEntries(),
+      repo.listPayoutLines(),
+      repo.listPayoutLineResults(),
+    ]);
+    return { ledger, lines, results };
+  }
+
+  /** workerId 的已打款累计（收入页口径）：登记「已转账」后才增加。 */
+  async function paidTotalOf(repo: InMemoryRepository, workerId: string) {
+    const [ledgerEntries, payouts] = await Promise.all([
+      repo.listLedgerEntries(),
+      repo.listPayouts(),
+    ]);
+    return workerEarnings(workerId, [], ledgerEntries, payouts).paidTotal;
+  }
+
+  it("逐行登记「已转账」：finance 能调，登记记录的 operatorId 是会话用户（夹带的 operatorId / payoutId 不生效），该 Worker 的 paidTotal 增加这一行的金额（验收 1）", async () => {
+    const { clock, repo, marketplace } = setup();
+    const { payout, lines } = await pendingBatch(repo, marketplace, 1, 2);
+    const financeOperator = financeOperatorOf(marketplace);
+    expect(await paidTotalOf(repo, "worker-1")).toBe(0);
+    expect(await paidTotalOf(repo, "worker-2")).toBe(0);
+    clock.advance(5 * 60_000);
+
+    // 运行时夹带 operatorId / payoutId（类型上不可传）：批次与操作者
+    // 只能来自参数（路由参数与会话用户）。
+    const smuggled = {
+      lineId: lines[0].id,
+      outcome: "paid",
+      bankReference: "BANK-20261214-001",
+      operatorId: "operator-999",
+      payoutId: "payout-999",
+    } as unknown as LineResultInput;
+
+    const result = await financeOperator.recordPayoutLineResult(
+      payout.id,
+      smuggled,
+    );
+
+    expect(result).toEqual({
+      id: expect.any(String),
+      payoutLineId: lines[0].id,
+      outcome: "paid",
+      bankReference: "BANK-20261214-001",
+      operatorId: USERS.operator.id,
+      at: clock.now(),
+    });
+    expect(await paidTotalOf(repo, "worker-1")).toBe(10_000);
+    // 只登记了 worker-1 这一行：worker-2 仍在待转账。
+    expect(await paidTotalOf(repo, "worker-2")).toBe(0);
+    expect(
+      (await repo.getPayoutBatch(payout.id))!.lines.map((line) => line.status),
+    ).toEqual(["paid", "pending"]);
+    expect((await repo.listLedgerEntries()).at(-1)).toMatchObject({
+      at: clock.now(),
+      from: "PAYOUT_PENDING:worker-1",
+      to: "PAIDOUT:worker-1",
+      amount: 10_000,
+    });
+    expect(await financeOperator.listPayoutLineResults(payout.id)).toEqual([
+      result,
+    ]);
+  });
+
+  it("逐行登记被拒都不写库，core 的错误原样抛出：行不属于这个批次 / 行不存在（PayoutLineNotFoundError）、已登记过（PayoutLineAlreadySettledError）、失败不带原因或已转账带原因（PayoutResultInputError）（验收 1）", async () => {
+    const { repo, marketplace } = setup();
+    const financeOperator = financeOperatorOf(marketplace);
+    const first = await pendingBatch(repo, marketplace, 1, 2);
+    // 第二个批次：它的行不属于第一个批次。
+    const second = await pendingBatch(repo, marketplace, 3);
+    // 先登记第一行，之后它就是「已登记过」的行。
+    await financeOperator.recordPayoutLineResult(first.payout.id, {
+      lineId: first.lines[0].id,
+      outcome: "paid",
+    });
+    const before = await storedState(repo);
+    expect(before.results).toHaveLength(1);
+
+    // 行属于别的批次：即使内容合法也不登记，第二批次的那一行也不动。
+    await expect(
+      financeOperator.recordPayoutLineResult(first.payout.id, {
+        lineId: second.lines[0].id,
+        outcome: "failed",
+        reason: "户名与账号不符",
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+    expect(await storedState(repo)).toEqual(before);
+
+    // 行不存在。
+    await expect(
+      financeOperator.recordPayoutLineResult(first.payout.id, {
+        lineId: "no-such-line",
+        outcome: "paid",
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+    expect(await storedState(repo)).toEqual(before);
+
+    // 已登记过的行。
+    await expect(
+      financeOperator.recordPayoutLineResult(first.payout.id, {
+        lineId: first.lines[0].id,
+        outcome: "failed",
+        reason: "户名与账号不符",
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineAlreadySettledError);
+    expect(await storedState(repo)).toEqual(before);
+
+    // 「失败」不带原因；「已转账」带原因——命令不替财务补 reason，
+    // 也不把它抹掉，交给 core 拒掉。
+    const invalid = [
+      ["失败不带原因", { outcome: "failed" }],
+      ["失败原因只有空白", { outcome: "failed", reason: "   " }],
+      ["已转账带原因", { outcome: "paid", reason: "多余的原因" }],
+    ] as const;
+    for (const [label, input] of invalid) {
+      const promise = financeOperator.recordPayoutLineResult(first.payout.id, {
+        lineId: first.lines[1].id,
+        ...input,
+      });
+      await expect(promise, label).rejects.toBeInstanceOf(
+        PayoutResultInputError,
+      );
+      await expect(promise, label).rejects.toMatchObject({
+        name: "PayoutResultInputError",
+        code: "invalid_reason",
+      });
+      expect(await storedState(repo), label).toEqual(before);
+    }
+  });
+
+  it("全批登记「已转账」：只登记仍是待转账的行，返回 { recorded: 1, skipped: 2 }，已登记过的行跳过不报错、登记记录不变，操作者是会话用户（夹带的不生效），批次只读一次、不逐行全表读（验收 2）", async () => {
+    const { clock, repo, marketplace } = setup();
+    const financeOperator = financeOperatorOf(marketplace);
+    const { payout, lines } = await pendingBatch(repo, marketplace, 1, 2, 3);
+    clock.advance(5 * 60_000);
+    // 第一行已转账、第二行失败：两行都登记过了。
+    const paid = await financeOperator.recordPayoutLineResult(payout.id, {
+      lineId: lines[0].id,
+      outcome: "paid",
+      bankReference: "BANK-1",
+    });
+    const failed = await financeOperator.recordPayoutLineResult(payout.id, {
+      lineId: lines[1].id,
+      outcome: "failed",
+      reason: "账号已注销",
+    });
+    const ledgerBefore = await repo.listLedgerEntries();
+    expect(await paidTotalOf(repo, "worker-3")).toBe(0);
+
+    const batchReads = vi.spyOn(repo, "getPayoutBatch");
+    const lineListReads = vi.spyOn(repo, "listPayoutLines");
+    // 运行时夹带 operatorId / payoutId（类型上不可传）：批次与操作者
+    // 只能来自参数（路由参数与会话用户）。
+    const smuggled = {
+      outcome: "paid",
+      bankReference: "BANK-BATCH",
+      operatorId: "operator-999",
+      payoutId: "payout-999",
+    } as unknown as BatchResultInput;
+
+    await expect(
+      financeOperator.recordPayoutBatchResult(payout.id, smuggled),
+    ).resolves.toEqual({ recorded: 1, skipped: 2 });
+
+    // 批次只读一次（getPayoutBatch），不逐行全表读批次行。
+    expect(batchReads).toHaveBeenCalledTimes(1);
+    expect(lineListReads).not.toHaveBeenCalled();
+    // 已登记的两行原样不动，第三行是这一次登记的。
+    const results = await repo.listPayoutLineResults();
+    expect(results).toHaveLength(3);
+    expect(results.slice(0, 2)).toEqual([paid, failed]);
+    expect(results[2]).toEqual({
+      id: expect.any(String),
+      payoutLineId: lines[2].id,
+      outcome: "paid",
+      bankReference: "BANK-BATCH",
+      operatorId: USERS.operator.id,
+      at: clock.now(),
+    });
+    expect(
+      (await repo.getPayoutBatch(payout.id))!.lines.map((line) => line.status),
+    ).toEqual(["paid", "failed", "paid"]);
+    // 账本只多第三行的一条，worker-3 的已打款累计增加这一行的金额。
+    expect(await repo.listLedgerEntries()).toEqual([
+      ...ledgerBefore,
+      expect.objectContaining({
+        from: "PAYOUT_PENDING:worker-3",
+        to: "PAIDOUT:worker-3",
+        amount: 10_000,
+      }),
+    ]);
+    expect(await paidTotalOf(repo, "worker-3")).toBe(10_000);
+  });
+
+  it("全批登记被拒时一行都不写：「失败」不带原因抛 PayoutResultInputError，「已转账」带原因同样拒绝，批次不存在抛 PayoutLineNotFoundError（验收 2）", async () => {
+    const { repo, marketplace } = setup();
+    const financeOperator = financeOperatorOf(marketplace);
+    const { payout } = await pendingBatch(repo, marketplace, 1, 2);
+    // 两行都还是待转账：去掉校验时全批登记会真写库，这条测试才会变红。
+    const before = await storedState(repo);
+
+    const invalid = [
+      ["失败不带原因", { outcome: "failed" }],
+      ["失败原因只有空白", { outcome: "failed", reason: "   " }],
+      ["已转账带原因", { outcome: "paid", reason: "多余的原因" }],
+    ] as const;
+    for (const [label, input] of invalid) {
+      const promise = financeOperator.recordPayoutBatchResult(
+        payout.id,
+        input,
+      );
+      await expect(promise, label).rejects.toBeInstanceOf(
+        PayoutResultInputError,
+      );
+      await expect(promise, label).rejects.toMatchObject({
+        name: "PayoutResultInputError",
+        code: "invalid_reason",
+      });
+      expect(await storedState(repo), label).toEqual(before);
+    }
+
+    await expect(
+      financeOperator.recordPayoutBatchResult("no-such-batch", {
+        outcome: "paid",
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+    expect(await storedState(repo)).toEqual(before);
+  });
+
+  it.each(allMaliciousStrings)("恶意输入 $label：全批登记的 payoutId、逐行登记的 lineId 抛 PayoutResultInputError（原文不进错误信息），listPayoutLineResults 返回空数组；三者都不读不写", async ({ value }) => {
+    const { repo, marketplace } = setup();
+    const financeOperator = financeOperatorOf(marketplace);
+    const { payout } = await pendingBatch(repo, marketplace, 1);
+    const before = await storedState(repo);
+    const batchReads = vi.spyOn(repo, "getPayoutBatch");
+    const lineListReads = vi.spyOn(repo, "listPayoutLines");
+    const writes = vi.spyOn(repo, "recordPayoutLineResult");
+
+    const rejected = async (
+      label: string,
+      call: () => Promise<unknown>,
+      code: string,
+    ) => {
+      let caught: unknown;
+      try {
+        await call();
+      } catch (error) {
+        caught = error;
+      }
+      // 命令层原样抛 core 的 PayoutResultInputError：不是 403，也不是 5xx。
+      expect(caught, label).toBeInstanceOf(PayoutResultInputError);
+      expect(caught, label).toMatchObject({ code });
+      const raw = value.trim();
+      if (raw !== "") {
+        expect(String(caught), label).not.toContain(raw);
+      }
+    };
+    await rejected(
+      "全批登记 payoutId",
+      () => financeOperator.recordPayoutBatchResult(value, { outcome: "paid" }),
+      "invalid_payout",
+    );
+    await rejected(
+      "逐行登记 lineId",
+      () =>
+        financeOperator.recordPayoutLineResult(payout.id, {
+          lineId: value,
+          outcome: "paid",
+        }),
+      "invalid_line",
+    );
+
+    await expect(
+      financeOperator.listPayoutLineResults(value),
+    ).resolves.toEqual([]);
+    expect(batchReads).not.toHaveBeenCalled();
+    expect(lineListReads).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+    expect(await storedState(repo)).toEqual(before);
+  });
+
+  it("listPayoutLineResults：finance 能调，返回本批各行的登记记录（别的批次的记录不混进来），批次不存在时是空数组；查库固定两次（验收 3）", async () => {
+    const { repo, marketplace } = setup();
+    const financeOperator = financeOperatorOf(marketplace);
+    const first = await pendingBatch(repo, marketplace, 1, 2);
+    const second = await pendingBatch(repo, marketplace, 3);
+    const firstResult = await financeOperator.recordPayoutLineResult(
+      first.payout.id,
+      { lineId: first.lines[1].id, outcome: "failed", reason: "账号已注销" },
+    );
+    const secondResult = await financeOperator.recordPayoutLineResult(
+      second.payout.id,
+      { lineId: second.lines[0].id, outcome: "paid", bankReference: "BANK-2" },
+    );
+
+    const batchReads = vi.spyOn(repo, "getPayoutBatch");
+    const resultReads = vi.spyOn(repo, "listPayoutLineResults");
+    const lineListReads = vi.spyOn(repo, "listPayoutLines");
+    expect(await financeOperator.listPayoutLineResults(first.payout.id)).toEqual([
+      firstResult,
+    ]);
+    expect(await financeOperator.listPayoutLineResults(second.payout.id)).toEqual([
+      secondResult,
+    ]);
+    // 每次查库固定两次（批次一次、全部登记记录一次），不读全部批次行。
+    expect(batchReads).toHaveBeenCalledTimes(2);
+    expect(resultReads).toHaveBeenCalledTimes(2);
+    expect(lineListReads).not.toHaveBeenCalled();
+
+    // 批次不存在：读一次批次就返回空数组，不再读登记记录。
+    expect(await financeOperator.listPayoutLineResults("no-such-batch")).toEqual(
+      [],
+    );
+    expect(batchReads).toHaveBeenCalledTimes(3);
+    expect(resultReads).toHaveBeenCalledTimes(2);
+  });
+
+  it("Worker、Requester、general、未设权限、空值与脏权限的 Operator 调三个命令一律 403，账本、批次行、登记记录都不变（验收 3）", async () => {
+    const { repo, marketplace } = setup();
+    const { payout, lines } = await pendingBatch(repo, marketplace, 1, 2);
+    // 两行都还是待转账、登记记录为空：去掉门禁后这些调用会真写库。
+    const before = await storedState(repo);
+    expect(before.results).toEqual([]);
+
+    for (const [label, user] of NON_FINANCE_USERS) {
+      const commands = commandsFor(user, marketplace);
+      await expectForbidden(`${label} 逐行登记已转账`, () =>
+        commands.recordPayoutLineResult(payout.id, {
+          lineId: lines[0].id,
+          outcome: "paid",
+        }),
+      );
+      await expectForbidden(`${label} 全批登记失败`, () =>
+        commands.recordPayoutBatchResult(payout.id, {
+          outcome: "failed",
+          reason: "账号已注销",
+        }),
+      );
+      await expectForbidden(`${label} 查登记记录`, () =>
+        commands.listPayoutLineResults(payout.id),
+      );
+    }
+    // 403 全部发生在进 core 之前：账本、批次行、登记记录一条都不多。
+    expect(await storedState(repo)).toEqual(before);
   });
 });
