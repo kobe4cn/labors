@@ -11665,7 +11665,15 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
       .sort((a, b) => a.userId.localeCompare(b.userId));
   }
 
-  it("离线扣卡要求验证（requires_action）：Job 不发布，经办 Member 和 Organization 全部管理员各收到一条 jobPaymentFailed，不发给 orgId（#524，ADR 0010）", async () => {
+  /**
+   * 离线扣卡要求验证时管理员收的通知（#1339 / #1450）：回付款方法页
+   * 重新验证，orgId 是 Job 的 requesterId（Organization 的 id）。
+   */
+  function verificationRequired(orgId: string, jobId: string) {
+    return { kind: "paymentVerificationRequired" as const, jobId, orgId };
+  }
+
+  it("离线扣卡要求验证（requires_action）：Job 不发布，Organization 全部管理员各收到一条 paymentVerificationRequired（jobId、orgId 正确），不是管理员的经办 Member 收到一条 jobPaymentFailed，不发给 orgId（#524，ADR 0010；#1450）", async () => {
     const { marketplace, repo, notifier, payments, org } =
       await orgWithMembers({ instantPayment: false });
     payments.requireActionNextOffSessionPayment();
@@ -11689,25 +11697,31 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     expect(payment.status).toBe("failed");
     expect(payment.failureReason).toBe("requires_action");
 
-    const failed = { kind: "jobPaymentFailed" as const, jobId: job.id };
-    expect(sortedNotifications(notifier)).toEqual([
-      { userId: "admin2", event: failed },
-      { userId: "creator", event: failed },
-      { userId: "m1", event: failed },
-    ]);
+    // 每个管理员恰好一条 paymentVerificationRequired（jobId、orgId 都对），
+    // 非管理员的经办 Member 恰好一条 jobPaymentFailed：整表比对，共 3 条
+    const expected = [
+      { userId: "admin2", event: verificationRequired(org.id, job.id) },
+      { userId: "creator", event: verificationRequired(org.id, job.id) },
+      { userId: "m1", event: { kind: "jobPaymentFailed", jobId: job.id } },
+    ];
+    expect(sortedNotifications(notifier)).toEqual(expected);
+    // 不发给 orgId 本身（Organization 账号）：先确认上面 3 条都发到了，
+    // 这里的空数组才不是定位不到时空过
+    expect(notifier.items).toHaveLength(3);
+    expect(notifier.items.filter((n) => n.userId === org.id)).toEqual([]);
 
     // 重复调用（发布请求里已失败、webhook 又投一次）：状态不动，管理员
-    // 也不重复收到
+    // 和经办 Member 都不重复收到
     await marketplace.failJobPayment(
       job.id,
       payment.paymentIntentId,
       "requires_action",
     );
     expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
-    expect(notifier.items).toHaveLength(3);
+    expect(sortedNotifications(notifier)).toEqual(expected);
   });
 
-  it("离线扣卡要求验证、经办人本人就是管理员：只收到一条（经办 Member 与管理员去重）（#524）", async () => {
+  it("离线扣卡要求验证、经办人本人就是管理员：只收一条 paymentVerificationRequired，不再收 jobPaymentFailed（#524；#1450）", async () => {
     const { marketplace, notifier, payments, org } = await orgWithMembers({
       instantPayment: false,
     });
@@ -11720,15 +11734,11 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     });
 
     expect(job.status).toBe("paymentFailed");
+    // 整表比对：经办人 admin2 作为管理员只有 paymentVerificationRequired
+    // 这一条，没有任何 jobPaymentFailed，creator 照收一条
     expect(sortedNotifications(notifier)).toEqual([
-      {
-        userId: "admin2",
-        event: { kind: "jobPaymentFailed", jobId: job.id },
-      },
-      {
-        userId: "creator",
-        event: { kind: "jobPaymentFailed", jobId: job.id },
-      },
+      { userId: "admin2", event: verificationRequired(org.id, job.id) },
+      { userId: "creator", event: verificationRequired(org.id, job.id) },
     ]);
   });
 
@@ -11784,7 +11794,7 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     ]);
   });
 
-  it("发布人已被移除时要求验证：failJobPayment 发给全部管理员，每人一条（#524）", async () => {
+  it("发布人已被移除时要求验证：failJobPayment 发给全部管理员，每人一条 paymentVerificationRequired，不夹带 jobPaymentFailed（#524；#1450）", async () => {
     const { marketplace, repo, notifier, org } = await orgWithMembers();
     const job = await repo.saveJobAwaitingPayment(
       { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
@@ -11795,39 +11805,60 @@ describe("confirmJobPayment / failJobPayment：幂等结算与支付失败通知
     await marketplace.failJobPayment(job.id, undefined, "requires_action");
 
     expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
-    const failed = { kind: "jobPaymentFailed" as const, jobId: job.id };
+    // 发布人已移除时 recipientsFor 本身就返回全部管理员：他们只在 admins
+    // 里算一次，各收一条 paymentVerificationRequired（整表比对，共 2 条）
     expect(sortedNotifications(notifier)).toEqual([
-      { userId: "admin2", event: failed },
-      { userId: "creator", event: failed },
+      { userId: "admin2", event: verificationRequired(org.id, job.id) },
+      { userId: "creator", event: verificationRequired(org.id, job.id) },
     ]);
   });
 
-  it("要求验证的通知有一个收件人发送失败：不挡其他收件人，状态照常推进，只记一条日志（jobId 与错误名，不含个人数据）（#524）", async () => {
-    const notifier = new PublishFailsForNotifier(new Set(["creator"]));
-    const { marketplace, repo, org } = await orgWithMembers({ notifier });
-    const job = await repo.saveJobAwaitingPayment(
-      { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
-      { price: 10_000, fee: 500 },
-    );
-
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      await marketplace.failJobPayment(job.id, undefined, "requires_action");
-
-      expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
-      expect(error).toHaveBeenCalledTimes(1);
-      expect(error.mock.calls[0][0]).toBe(
-        `notification jobPaymentFailed ${job.id}: Error`,
+  // 两种 kind 各一例：管理员收的 paymentVerificationRequired、非管理员
+  // 经办 Member 收的 jobPaymentFailed，各自发送失败都只挡自己这一条。
+  it.each([
+    {
+      failing: "creator",
+      loggedKind: "paymentVerificationRequired",
+      delivered: (orgId: string, jobId: string) => [
+        { userId: "admin2", event: verificationRequired(orgId, jobId) },
+        { userId: "m1", event: { kind: "jobPaymentFailed", jobId } },
+      ],
+    },
+    {
+      failing: "m1",
+      loggedKind: "jobPaymentFailed",
+      delivered: (orgId: string, jobId: string) => [
+        { userId: "admin2", event: verificationRequired(orgId, jobId) },
+        { userId: "creator", event: verificationRequired(orgId, jobId) },
+      ],
+    },
+  ])(
+    "要求验证的通知里 $failing 的 $loggedKind 发送失败：不挡其他收件人，状态照常推进，只记一条日志（kind、jobId 与错误名，不含个人数据）（#524；#1450）",
+    async ({ failing, loggedKind, delivered }) => {
+      const notifier = new PublishFailsForNotifier(new Set([failing]));
+      const { marketplace, repo, org } = await orgWithMembers({ notifier });
+      const job = await repo.saveJobAwaitingPayment(
+        { ...awaitingPaymentJob(org.id), publishedBy: "m1" },
+        { price: 10_000, fee: 500 },
       );
-      const failed = { kind: "jobPaymentFailed" as const, jobId: job.id };
-      expect(sortedNotifications(notifier)).toEqual([
-        { userId: "admin2", event: failed },
-        { userId: "m1", event: failed },
-      ]);
-    } finally {
-      error.mockRestore();
-    }
-  });
+
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await marketplace.failJobPayment(job.id, undefined, "requires_action");
+
+        expect((await marketplace.getJob(job.id))?.status).toBe("paymentFailed");
+        expect(error).toHaveBeenCalledTimes(1);
+        expect(error.mock.calls[0][0]).toBe(
+          `notification ${loggedKind} ${job.id}: Error`,
+        );
+        expect(sortedNotifications(notifier)).toEqual(
+          delivered(org.id, job.id),
+        );
+      } finally {
+        error.mockRestore();
+      }
+    },
+  );
 
   it("通知发送失败不拖垮 failJobPayment：状态照常推进，只记一条日志（kind、jobId 与错误名，不含个人数据）", async () => {
     const { marketplace, repo } = await setup({

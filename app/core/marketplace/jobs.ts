@@ -22,6 +22,7 @@ import type {
   Job,
   JobPayment,
   LocalizedText,
+  NotificationEvent,
   PaymentIntentInfo,
   Repository,
   SavedPaymentMethod,
@@ -488,8 +489,13 @@ export interface JobCommands {
    * 的行为不变）。
    *
    * reason 是 requires_action 时（#524，ADR 0010：发卡行要求验证，Job
-   * 不发布）：通知的收件人是经办 Member 加 Organization 的全部管理员
-   *（去重），个人 Requester 仍只发本人。其他 reason 的收件人不变。
+   * 不发布）：Organization 的全部管理员各收一条
+   * paymentVerificationRequired（#1339 / #1450：回付款方法页重新验证，
+   * orgId 是 Organization 的 id），不再收 jobPaymentFailed；不是管理员
+   * 的经办 Member 仍收 jobPaymentFailed（他进不了付款方式页），经办人
+   * 本人是管理员时只收 paymentVerificationRequired 一条。个人 Requester
+   * 没有管理员，仍只发本人一条 jobPaymentFailed。其他 reason 的收件人
+   * 与 kind 都不变。
    *
    * charged（#1126）：webhook 事件带回的金额与币种，用法与口径同
    * confirmJobPayment——付款记录还没有 intent 时，Job 在 pendingPayment、
@@ -1377,23 +1383,54 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
       // 通知在结算落地之后发：每个收件人单独兜住，一个失败不挡其他
       // 收件人、也不拖垮结算结果（#536，口径同 evidenceSubmitted）。
-      // 日志只写 jobId 与错误名，不写个人数据。
-      let recipients = await recipientsFor(ctx, job.requesterId, jobId);
-      // 发卡行要求验证（#524，ADR 0010）：验证要管理员回来做，所以
-      // Organization 的全部管理员也收，与经办 Member 去重。其他原因
-      // （被拒、网关出错）和不带 reason 的 webhook / 对账路径不扩收件人。
-      if (reason === "requires_action") {
-        recipients = [
-          ...new Set([...recipients, ...(await adminsOf(ctx, job.requesterId))]),
-        ];
-      }
-      for (const userId of recipients) {
+      // 日志只写 kind、jobId 与错误名，不写 userId、orgId 等个人数据。
+      const publishNotification = async (
+        userId: string,
+        event: NotificationEvent,
+      ) => {
         try {
-          await notifier.publish(userId, { kind: "jobPaymentFailed", jobId });
+          await notifier.publish(userId, event);
         } catch (error) {
           const errorName = error instanceof Error ? error.name : typeof error;
-          console.error(`notification jobPaymentFailed ${jobId}: ${errorName}`);
+          console.error(`notification ${event.kind} ${jobId}: ${errorName}`);
         }
+      };
+      const recipients = await recipientsFor(ctx, job.requesterId, jobId);
+      // 发卡行要求验证（#524，ADR 0010；#1339 / #1450）：验证要管理员回来
+      // 做，Organization 的全部管理员各收一条 paymentVerificationRequired
+      //（回付款方法页重新绑卡，#1449），不再收 jobPaymentFailed。不是
+      // 管理员的经办 Member 进不了付款方式页，仍收 jobPaymentFailed。
+      // 经办人按「recipients 减去 admins」算，不看「经办人是不是管理员」：
+      // 发布人已被移除时 recipients 本身就是全部管理员。管理员集合每次
+      // 实时查、不缓存（口径同 recipientsFor）。
+      if (reason === "requires_action") {
+        const admins = await adminsOf(ctx, job.requesterId);
+        const adminSet = new Set(admins);
+        for (const userId of admins) {
+          await publishNotification(userId, {
+            kind: "paymentVerificationRequired",
+            jobId,
+            orgId: job.requesterId,
+          });
+        }
+        // 非管理员的经办 Member：进不了付款方式页，照旧收 jobPaymentFailed。
+        for (const userId of recipients) {
+          if (!adminSet.has(userId)) {
+            await publishNotification(userId, {
+              kind: "jobPaymentFailed",
+              jobId,
+            });
+          }
+        }
+        return;
+      }
+      // 其他原因（被拒、网关出错）和不带 reason 的 webhook / 对账路径：
+      // 收件人与 kind 都不变。
+      for (const userId of recipients) {
+        await publishNotification(userId, {
+          kind: "jobPaymentFailed",
+          jobId,
+        });
       }
     },
   };
