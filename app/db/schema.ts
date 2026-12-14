@@ -203,6 +203,13 @@ export const jobPayments = pgTable(
     price: cents("price"),
     fee: cents("fee"),
     status: text("status").$type<JobPaymentStatus>().notNull().default("pending"),
+    // 发布那一刻用的 Organization 付款方式（Stripe 的两个 id，#1121，
+    // ADR 0010）：落库带 customer 才写，可空。只存 id 不存卡号。
+    customerId: text("customer_id"),
+    paymentMethodId: text("payment_method_id"),
+    // 结算失败的原因码（#1121）：只在 failed 结算生效时写，可空；
+    // 恢复成 succeeded 后保留作历史。只放机器码不放网关原始消息。
+    failureReason: text("failure_reason"),
     createdAt: at("created_at"),
   },
   // 存储层兜底（写法同 tier_rules，#216）：状态白名单，越界由调用方

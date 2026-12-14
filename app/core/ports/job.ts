@@ -5,6 +5,7 @@ import type { NewLedgerEntry } from "../ledger";
 import type { Cents } from "../money";
 import type { CategorySnapshot } from "./category";
 import type { LocalizedText, TimeWindow } from "./common";
+import type { SavedPaymentMethod } from "./payments";
 
 /**
  * Job 的状态流转：open（发布后等 Grab）→ grabbed（某 Worker Grab 后）；
@@ -125,6 +126,20 @@ export interface JobPayment {
   fee: Cents;
   status: JobPaymentStatus;
   createdAt: Date;
+  /**
+   * 发布那一刻用的 Organization 付款方式（Stripe Customer 与
+   * PaymentMethod 的 id，#1121，ADR 0010）：落库时带 customer 才有，
+   * 供离线扣款与调度重放用。只存 id，不存卡号等个人数据。
+   */
+  customer?: SavedPaymentMethod;
+  /**
+   * 结算失败的原因码（#1121）：只在 settleJobPayment 以 failed 生效时
+   * 写入，succeeded 或没生效时不写。recoverFailedJobPayment 恢复成
+   * succeeded 后保留作历史（#1121 决定 A），读的一方先看 status。
+   * 只放机器码（如 requires_action、card_declined），不放网关的
+   * 原始错误消息。
+   */
+  failureReason?: string;
 }
 
 /**
@@ -181,7 +196,7 @@ export interface JobRepository {
    */
   saveJobAwaitingPayment(
     job: NewJob,
-    payment: { price: Cents; fee: Cents },
+    payment: { price: Cents; fee: Cents; customer?: SavedPaymentMethod },
   ): Promise<Job>;
   /**
    * 补写付款记录的 Payment Intent id：只在记录的 intent 还是空、或与
@@ -195,6 +210,8 @@ export interface JobRepository {
   /**
    * 结算付款结果（#517）：同一事务里条件更新 Job（只在
    * pendingPayment 时生效）与付款记录，succeeded 时追加 entries。
+   * failureReason（#1121）只在 outcome 为 failed 且本次结算生效时
+   * 写入付款记录；succeeded 或结算没生效（返回 false）时完全不写。
    * 返回 true 表示本次结算生效；Job 已被结算过（或 id 不存在、
    * 不在 pendingPayment）返回 false、什么都不写，所以重复结算没有
    * 副作用。记账写入失败时整个事务回滚，Job 仍是 pendingPayment。
@@ -203,13 +220,16 @@ export interface JobRepository {
     jobId: string,
     outcome: "succeeded" | "failed",
     entries: NewLedgerEntry[],
+    failureReason?: string,
   ): Promise<boolean>;
   /**
    * 乱序恢复（#859，#519 决定 A）：webhook 乱序——failed 先到、
    * succeeded 后到——时把 paymentFailed 的 Job 转回 open。只有该
    * Job 是 paymentFailed、付款记录存在且 paymentIntentId 等于传入
    * 值时才生效：同一事务里 Job 转 open、付款记录转 succeeded 并
-   * 追加 entries，返回 true。其他情况（不是 paymentFailed、没有
+   * 追加 entries，返回 true。恢复后付款记录的 failureReason
+   * （#1121）保留作历史、不清空（#1121 决定 A），读的一方先看
+   * status。其他情况（不是 paymentFailed、没有
    * 付款记录、intent 不一致、id 不存在）返回 false、什么都不写，
    * 所以重放没有副作用。settleJobPayment 的签名和语义不变（它只认
    * pendingPayment、不查 intent），两个条件转移互补，由调用方按
