@@ -1094,10 +1094,19 @@ export default function RequesterJobDetailPage() {
   }
 
   // Job 价格 / Service Fee 用术语键、合计用价格键（同 dev.ui 的用法）。
+  // 合计行按状态换文案（#695 决定 Q1=A）：待付款、支付失败的单还没记账，
+  // 两行金额取付款记录（loader 经 loadRequesterJobAccess 取），合计行
+  // 写明「待付款」/「未扣款」；其余状态照旧「Total due」。
+  let totalLabel = t(lang, "common.price.total");
+  if (status === "pendingPayment") {
+    totalLabel = t(lang, "requester.jobDetail.totalAwaitingPayment");
+  } else if (status === "paymentFailed") {
+    totalLabel = t(lang, "requester.jobDetail.totalNotCharged");
+  }
   const priceLabels = {
     jobPrice: t(lang, "common.term.jobPrice"),
     serviceFee: t(lang, "common.term.serviceFee"),
-    total: t(lang, "common.price.total"),
+    total: totalLabel,
   };
 
   // 评分表单（#591）的字段错误：分数只有 invalid 一个错误码。fieldErrors

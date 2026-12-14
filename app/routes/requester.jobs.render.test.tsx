@@ -187,6 +187,15 @@ describe("/requester/jobs 渲染：待付款 / 支付失败的单金额取付款
     serviceFeeCents: 630,
     organizationName: null,
   };
+  // 待付款的单（#1411 补）同样还没记账：两格是付款记录的金额（30000 /
+  // 1500）。
+  const PENDING_ROW: (typeof ROWS)[number] = {
+    ...FAILED_ROW,
+    id: "job-pending",
+    status: "pendingPayment",
+    jobPriceCents: 30000,
+    serviceFeeCents: 1500,
+  };
 
   /** PC 表格里标题链接指向某张 Job 的那一行（<tr>…</tr>），恰好一行。 */
   function tableRowOf(html: string, jobId: string): string {
@@ -259,6 +268,56 @@ describe("/requester/jobs 渲染：待付款 / 支付失败的单金额取付款
     expect(card).toMatch(
       /平台服务费<\/span><span class="tabular-nums">NZ\$6\.30<\/span>/,
     );
+  });
+
+  it("PC 表格：徽章「Awaiting payment」，Job 价格与 Service Fee 两格是付款记录的金额，不是 NZ$0.00", () => {
+    const html = renderJobs([PENDING_ROW]);
+
+    const row = tableRowOf(html, "job-pending");
+    const cells = cellsOf(row);
+    expect(cells).toHaveLength(6);
+    expect(statusBadges(cells[1]!)).toHaveLength(1);
+    expect(statusBadges(cells[1]!)[0]).toContain("Awaiting payment");
+    expect(cells[3]).toContain("NZ$300.00");
+    expect(cells[4]).toContain("NZ$15.00");
+    expect(row).not.toContain("NZ$0.00");
+  });
+
+  it("手机卡片：待付款的徽章与两笔付款记录金额，标签与金额成对出现", () => {
+    const html = renderJobs([PENDING_ROW]);
+
+    const card = phoneCardOf(html, "job-pending");
+    const badges = statusBadges(card);
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toContain("Awaiting payment");
+    expect(card).toMatch(
+      /Job price<\/span><span class="tabular-nums">NZ\$300\.00<\/span>/,
+    );
+    expect(card).toMatch(
+      /Service Fee<\/span><span class="tabular-nums">NZ\$15\.00<\/span>/,
+    );
+    expect(card).not.toContain("NZ$0.00");
+  });
+
+  it("zh-CN：徽章「待付款」，两格金额相同", () => {
+    const html = renderJobs([PENDING_ROW], "zh-CN");
+
+    const cells = cellsOf(tableRowOf(html, "job-pending"));
+    expect(cells).toHaveLength(6);
+    expect(statusBadges(cells[1]!)[0]).toContain("待付款");
+    expect(cells[3]).toContain("NZ$300.00");
+    expect(cells[4]).toContain("NZ$15.00");
+
+    const card = phoneCardOf(html, "job-pending");
+    expect(statusBadges(card)).toHaveLength(1);
+    expect(statusBadges(card)[0]).toContain("待付款");
+    expect(card).toMatch(
+      /工单价格<\/span><span class="tabular-nums">NZ\$300\.00<\/span>/,
+    );
+    expect(card).toMatch(
+      /平台服务费<\/span><span class="tabular-nums">NZ\$15\.00<\/span>/,
+    );
+    expect(card).not.toContain("NZ$0.00");
   });
 });
 

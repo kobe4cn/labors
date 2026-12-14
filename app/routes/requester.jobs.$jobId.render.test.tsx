@@ -235,6 +235,31 @@ function cardContents(html: string): string[] {
   return parts.slice(1);
 }
 
+/** 价格卡（PriceBreakdown 所在的 Card）：按 Job 价格标签的那一行筛
+ *（改价 / 取消入口关掉时整页只有价格卡有它），恰好一张时返回它——
+ *  调用方随后在这张卡里按元素断言标签与金额（#1101：否定断言之前先
+ *  确认目标存在且唯一）。 */
+function priceCard(html: string, jobPriceLabel: string): string {
+  const cards = cardContents(html).filter((card) =>
+    card.includes(
+      `<span class="text-muted-foreground">${jobPriceLabel}</span><span class="tabular-nums">`,
+    ),
+  );
+  expect(cards).toHaveLength(1);
+  return cards[0]!;
+}
+
+/** 价格卡里 PriceBreakdown 的行（按出现顺序）：每行是标签 <span> 紧跟
+ *  Money 的 <span class="tabular-nums">，成对返回。恰好三行——Job 价格、
+ *  Service Fee、合计（ADR 0004 分两行、合计单独一行，不加别的总计）。 */
+function priceRows(card: string): string[][] {
+  return [
+    ...card.matchAll(
+      /<span(?: class="[^"]*")?>([^<]*)<\/span><span class="tabular-nums">([^<]*)<\/span>/g,
+    ),
+  ].map((match) => [match[1]!, match[2]!]);
+}
+
 describe("/requester/jobs/:jobId 渲染（en）", () => {
   it("标题、描述、状态徽章文字、时间窗口都显示", () => {
     const html = renderDetail(DETAIL);
@@ -401,6 +426,105 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(cards[windowIndex]).not.toContain("<h2");
     expect(cards[windowIndex]).toContain("时间窗口");
     expect(windowIndex).toBeLessThan(cards.indexOf(descriptionCard!));
+  });
+});
+
+// #695 决定 Q1=A（#1411）：待付款、支付失败的单还没记账，价格卡的两行
+// 金额是付款记录的金额（loader 经 loadRequesterJobAccess 取），合计行
+// 写明还没扣款；其余状态照旧「Total due」/「合计应付」。ADR 0004：Job
+// 价格与 Service Fee 仍分两行。关掉改价 / 取消入口——这两种状态下 loader
+// 本来就不给入口，开着的话确认块里会再出现一次 Job 价格与 Service Fee。
+describe("/requester/jobs/:jobId 渲染：待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
+  const noEntry = { canEdit: false, canCancel: false };
+  /** 待付款单：付款记录 price 30000 / fee 1500。 */
+  const PENDING: DetailData = {
+    ...DETAIL,
+    ...noEntry,
+    status: "pendingPayment",
+    jobPriceCents: 30_000,
+    serviceFeeCents: 1_500,
+    publishServiceFeeCents: 1_500,
+  };
+  /** 支付失败单：付款记录 price 50000 / fee 2500。 */
+  const FAILED: DetailData = {
+    ...DETAIL,
+    ...noEntry,
+    status: "paymentFailed",
+    jobPriceCents: 50_000,
+    serviceFeeCents: 2_500,
+    publishServiceFeeCents: 2_500,
+  };
+  /** 价格卡不是 PriceBreakdown 的状态（#783：已取消的单不渲染）。 */
+  const POSTED_STATUSES = ["open", "grabbed", "expired", "accepted"] as const;
+
+  it("en 待付款：三行依次是付款记录的 Job 价格、Service Fee 和合计，合计标签是「Total due (awaiting payment)」；页面不出现 NZ$0.00", () => {
+    const html = renderDetail(PENDING);
+    const card = priceCard(html, "Job price");
+
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$300.00"],
+      ["Service Fee", "NZ$15.00"],
+      ["Total due (awaiting payment)", "NZ$315.00"],
+    ]);
+    expect(html).not.toContain("NZ$0.00");
+  });
+
+  it("en 支付失败：三行依次是付款记录的 Job 价格、Service Fee 和合计，合计标签是「Total (not charged)」；页面不出现 NZ$0.00", () => {
+    const html = renderDetail(FAILED);
+    const card = priceCard(html, "Job price");
+
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$500.00"],
+      ["Service Fee", "NZ$25.00"],
+      ["Total (not charged)", "NZ$525.00"],
+    ]);
+    expect(html).not.toContain("NZ$0.00");
+  });
+
+  it.each(POSTED_STATUSES)("en %s：合计标签照旧是「Total due」，不带「待付款」「未扣款」括注", (status) => {
+    const html = renderDetail({ ...DETAIL, ...noEntry, status });
+    const card = priceCard(html, "Job price");
+
+    expect(priceRows(card)).toEqual([
+      ["Job price", "NZ$120.00"],
+      ["Service Fee", "NZ$9.00"],
+      ["Total due", "NZ$129.00"],
+    ]);
+  });
+
+  it("zh-CN 待付款：三行金额同上，合计标签是「合计（待付款）」", () => {
+    const html = renderDetail(PENDING, "zh-CN");
+    const card = priceCard(html, "工单价格");
+
+    expect(priceRows(card)).toEqual([
+      ["工单价格", "NZ$300.00"],
+      ["平台服务费", "NZ$15.00"],
+      ["合计（待付款）", "NZ$315.00"],
+    ]);
+    expect(html).not.toContain("NZ$0.00");
+  });
+
+  it("zh-CN 支付失败：三行金额同上，合计标签是「合计（未扣款）」", () => {
+    const html = renderDetail(FAILED, "zh-CN");
+    const card = priceCard(html, "工单价格");
+
+    expect(priceRows(card)).toEqual([
+      ["工单价格", "NZ$500.00"],
+      ["平台服务费", "NZ$25.00"],
+      ["合计（未扣款）", "NZ$525.00"],
+    ]);
+    expect(html).not.toContain("NZ$0.00");
+  });
+
+  it.each(POSTED_STATUSES)("zh-CN %s：合计标签照旧是「合计应付」", (status) => {
+    const html = renderDetail({ ...DETAIL, ...noEntry, status }, "zh-CN");
+    const card = priceCard(html, "工单价格");
+
+    expect(priceRows(card)).toEqual([
+      ["工单价格", "NZ$120.00"],
+      ["平台服务费", "NZ$9.00"],
+      ["合计应付", "NZ$129.00"],
+    ]);
   });
 });
 

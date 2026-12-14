@@ -501,6 +501,76 @@ describe("/requester/jobs/:jobId loader：本人的单", () => {
   });
 });
 
+// #695 决定 Q1=A（#1411）：待付款、支付失败的单还没记账（账本里没有
+// 分录），详情页 loader 下发的两格是付款记录的 price 和 fee，不是账本
+// 净额 0；这两种状态不给改价 / 取消入口（入口只认 open）。
+describe("/requester/jobs/:jobId loader：待付款 / 支付失败的单金额取付款记录（#695 Q1=A）", () => {
+  const PRICE = 50_000;
+  const FEE = 2_500;
+
+  /** 走待付款流程落一张 requester-1 的单；failed 时再结算成支付失败
+   *（一条分录都不记）。 */
+  async function seedUnpaidJob(failed: boolean): Promise<Job> {
+    const repo = workerRouteState.repo!;
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const job = await repo.saveJobAwaitingPayment(
+      {
+        requesterId: "requester-1",
+        title: "Fence painting",
+        description: { text: "Pay first", lang: "en" },
+        price: PRICE,
+        timeWindow: {
+          start: new Date("2027-01-08T20:00:00Z"),
+          end: new Date("2027-01-08T22:00:00Z"),
+        },
+        status: "open",
+        publishedAt: new Date("2027-01-04T00:00:00Z"),
+      },
+      { price: PRICE, fee: FEE },
+    );
+    if (failed) {
+      await repo.settleJobPayment(job.id, "failed", []);
+    }
+    return job;
+  }
+
+  it.each([
+    { failed: false, status: "pendingPayment" },
+    { failed: true, status: "paymentFailed" },
+  ])(
+    "$status：下发的状态与两格金额是付款记录的，不给改价 / 取消入口",
+    async ({ failed, status }) => {
+      const { requesterJobDetail, commitLogin } = await loadRoutes();
+      const job = await seedUnpaidJob(failed);
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+
+      const data = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: cookie }),
+      )) as {
+        status: string;
+        jobPriceCents: number;
+        serviceFeeCents: number;
+        publishServiceFeeCents: number;
+        canEdit: boolean;
+        canCancel: boolean;
+      };
+
+      expect(data).toMatchObject({
+        status,
+        jobPriceCents: PRICE,
+        serviceFeeCents: FEE,
+        publishServiceFeeCents: FEE,
+        canEdit: false,
+        canCancel: false,
+      });
+    },
+  );
+});
+
 /**
  * 重新发布（#637）的两种过期起点：开工后 Abandonment（withdrawn +
  * abandonedAt >= timeWindow.start，Job 直接 expired）与开工前放弃后
