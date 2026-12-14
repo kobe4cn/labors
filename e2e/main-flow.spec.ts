@@ -3888,10 +3888,41 @@ test.describe.serial("主链路", () => {
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "Rejected");
 
+    // #1174：打回一次后 Worker 详情页时间线 6 个节点，「被打回」（done 带
+    // 时间）插在凭证步之前；还没有「已转交运营裁决」。
+    const worker = workerPage!;
+    await worker.goto(`/worker/assignments/${assignment.id}`);
+    const items = worker.locator("ol li");
+    await expect(items).toHaveCount(6);
+    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(2).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    await expect(
+      worker.getByText("Referred to Operator for a decision"),
+    ).toHaveCount(0);
+
     // Rework：重交 Evidence 回到 evidenceSubmitted，第二次打回 → disputed。
     await submitEvidence("worker-1", assignment.id);
     await rejectOnce("requester-1", assignment.id);
     await expectJobStatus(page, disputeJobId, "In dispute");
+
+    // #1174：第二次打回直接进 Dispute 后时间线 7 个节点，「被打回」之后
+    // 紧跟「已转交运营裁决」，两个都 done 带时间（disputedAt 与第二次
+    // rejectedAt 同一时刻）。
+    await worker.reload();
+    await expect(items).toHaveCount(7);
+    await expect(items.nth(2)).toContainText("Sent back");
+    await expect(items.nth(3)).toContainText(
+      "Referred to Operator for a decision",
+    );
+    await expect(items.nth(3).locator("p").nth(1)).toHaveText(
+      /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
+    );
+    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done（重交过的那张）。
+    await expect(items.nth(4)).toContainText("Evidence submitted");
+    await expect(items.nth(5)).toContainText("Accepted");
+    await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
   });
 
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
