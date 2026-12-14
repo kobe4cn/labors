@@ -351,6 +351,18 @@ export interface DisputeStore {
     order: DisputeReworkOrder,
   ): Promise<DisputeRecord | undefined>;
   /**
+   * 撤回刚写下的 Rework 留痕（#1295，#1294 验收后续）：写留痕与转移
+   * Assignment 不是同一个事务，转移没成功时门面调它把留痕清掉，不留
+   *「disputed 且已下 Rework」的半截状态。条件清除：留痕仍是同一次下
+   * 的（rework_ordered_by / rework_ordered_at 都相等，防 ABA）且之后没
+   * 提交过裁决（verdict_kind 为空）时才清并返回 true；其余情况返回
+   * false，什么都不写。
+   */
+  clearReworkOrder(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<boolean>;
+  /**
    * 财务确认 + 追加分录是一个原子操作：只有记录已提交
    *（submitted_at 非空）且未确认（confirmed_at 为空）时才写 confirm 并
    * 逐条插入 entries、返回新值；前置不满足或记录不存在时返回
@@ -475,6 +487,24 @@ export class InMemoryDisputeStore implements DisputeStore {
     found.reworkOrderedBy = order.reworkOrderedBy;
     found.reworkOrderedAt = new Date(order.reworkOrderedAt);
     return copyDisputeRecord(found);
+  }
+
+  async clearReworkOrder(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<boolean> {
+    const found = this.find(assignmentId);
+    if (
+      found === undefined ||
+      found.reworkOrderedBy !== order.reworkOrderedBy ||
+      found.reworkOrderedAt?.getTime() !== order.reworkOrderedAt.getTime() ||
+      found.verdictKind !== undefined
+    ) {
+      return false;
+    }
+    found.reworkOrderedBy = undefined;
+    found.reworkOrderedAt = undefined;
+    return true;
   }
 
   async confirmWithEntries(
@@ -754,10 +784,11 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         );
       }
       await ensure(assignmentId);
-      const next = await store.orderRework(assignmentId, {
+      const order = {
         reworkOrderedBy: operatorId,
         reworkOrderedAt: clock.now(),
-      });
+      };
+      const next = await store.orderRework(assignmentId, order);
       if (next === undefined) {
         // 已下过 Rework（同一个 Dispute 只能一次）或已提交裁决，含并发
         throw new DisputeStateError(
@@ -766,16 +797,27 @@ export function createDisputes(deps: DisputesDeps): Disputes {
         );
       }
       // 写留痕和转移 Assignment 不是同一个事务：先条件写留痕（并发下
-      // 只有一次成功），再转移。转移返回 undefined（并发下 Assignment
-      // 已被推进）时留痕已落下、Assignment 仍停在 disputed——已知缺口，
-      // 抛错交由上层处理，不在本票补救。
-      const moved = await repo.transitionAssignment(
-        // 立即退回返工：保留 disputedAt（#547：Rework 后不能再发起第二次
-        // Dispute），不加打回条目、不写 verdictKind / resolvedAt
-        { ...assignment, status: "rejected" },
-        preconditionOf("disputed", assignment),
-      );
+      // 只有一次成功），再转移。转移没成功——返回 undefined（并发下
+      // Assignment 已被推进）或抛错——时撤回刚写下的留痕：否则留下
+      //「disputed 且已下 Rework」的半截状态（证据页误显示「Rework 后
+      // 终裁」、也不能再下 Rework，#1294 验收后续）。残留窗口：转移
+      // 抛错多半是库故障，这时撤回自己也可能写不进去，留痕仍在；彻底
+      // 的做法是两步同一事务，要给 store 与 repo 接同一个事务，另开票做。
+      let moved: Awaited<ReturnType<typeof repo.transitionAssignment>>;
+      try {
+        moved = await repo.transitionAssignment(
+          // 立即退回返工：保留 disputedAt（#547：Rework 后不能再发起
+          // 第二次 Dispute），不加打回条目、不写 verdictKind / resolvedAt
+          { ...assignment, status: "rejected" },
+          preconditionOf("disputed", assignment),
+        );
+      } catch (error) {
+        // 撤回失败不盖住原始错误（多半是同一个库故障）。
+        await store.clearReworkOrder(assignmentId, order).catch(() => false);
+        throw error;
+      }
       if (moved === undefined) {
+        await store.clearReworkOrder(assignmentId, order);
         throw new DisputeStateError(
           assignmentId,
           "assignment is no longer disputed",
