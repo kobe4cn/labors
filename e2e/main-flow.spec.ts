@@ -15,7 +15,11 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
-import { formatDayKey, localDayKey } from "../app/i18n/datetime";
+import {
+  formatDateTime,
+  formatDayKey,
+  localDayKey,
+} from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
@@ -77,6 +81,36 @@ async function expectJobStatus(page: Page, jobId: string, status: string) {
   await expect(
     page.getByRole("heading", { level: 1 }).getByText(status, { exact: true }),
   ).toBeVisible();
+}
+
+/**
+ * seed 建的演示 Organization（#1316，app/db/seed.ts）的付款方式页路径：
+ * requester-1 当管理员。主链路里 requester-1 还是 "E2E Organization Ltd"
+ *（seedE2eOrganization）的管理员，按名字区分。
+ */
+async function demoOrganizationPaymentMethodPath(): Promise<string> {
+  const demoOrg = (await repo.listOrganizationsForUser("requester-1")).find(
+    (org) => org.name === "Demo Organization Ltd",
+  );
+  if (demoOrg === undefined) {
+    throw new Error("seed 没建出演示 Organization（#1316）");
+  }
+  return `/requester/organizations/${demoOrg.id}/payment-method`;
+}
+
+/**
+ * 付款方式页的门禁 403（#1316）：页面请求返回 403 错误页（调用方保证
+ * page 已登录、界面语言是英文），.data 请求直达页面 loader，同样是 403。
+ */
+async function expectPaymentMethodPageForbidden(page: Page, path: string) {
+  const origin = new URL(process.env.E2E_BASE_URL!).origin;
+  const response = await page.goto(path);
+  expect(response?.status()).toBe(403);
+  await expect(
+    page.getByRole("heading", { name: "You don't have access to this page" }),
+  ).toBeVisible();
+  const dataResponse = await page.request.get(`${origin}${path}.data`);
+  expect(dataResponse.status()).toBe(403);
 }
 
 /** 文件 input 里当前各文件的 lastModified 串（#555 的比对基准）。 */
@@ -224,6 +258,19 @@ test.describe.serial("主链路", () => {
 
     await page.goto("/account");
     await expect(page).toHaveURL(/\/login\?redirectTo=%2Faccount$/);
+  });
+
+  // 付款方式页（#1316）的门禁之一：未登录直接访问跳登录页。orgId 用形状
+  // 合法但不存在的 UUID——未登录时角色门禁先于组织校验。已绑定 / 未绑定的
+  // 正常态在生产构建下走不到（没配 Stripe 密钥，loader 503），见后面的用例。
+  test("付款方式页：未登录直接访问跳登录页（#1316）", async () => {
+    const page = requesterPage!;
+    await page.goto(
+      "/requester/organizations/00000000-0000-4000-8000-000000000131/payment-method",
+    );
+    await expect(page).toHaveURL(
+      /\/login\?redirectTo=%2Frequester%2Forganizations%2F[0-9a-f-]+%2Fpayment-method$/,
+    );
   });
 
   test("Requester 登录：未登录跳登录页，登录后看到「我的工单」空状态", async () => {
@@ -1261,6 +1308,28 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1316：Organization 管理员的付款方式页，对象是 seed 建的演示
+  // Organization（requester-1 当管理员；主链路的 "E2E Organization Ltd" 是
+  // 另一个组织，按名字区分）。生产构建没配 Stripe 密钥：Worker 是 403
+  //（角色门禁在前），管理员自己访问是 503（收款开关关闭）。未绑定 / 已绑定
+  // 的正常态生产走不到，截图见浏览器验收。
+  test("付款方式页：worker-1 访问 403，管理员在生产未配 Stripe 时 503（#1316）", async () => {
+    const path = await demoOrganizationPaymentMethodPath();
+
+    // Worker：上一步已登录、已切回英文。
+    await expectPaymentMethodPageForbidden(workerPage!, path);
+
+    // 管理员（requesterPage，英文）：收款开关关闭，loader 抛 503，root
+    // 错误页照实显示状态码。
+    const requester = requesterPage!;
+    const adminResponse = await requester.goto(path);
+    expect(adminResponse?.status()).toBe(503);
+    await expect(requester.getByText("503", { exact: true })).toBeVisible();
+    await expect(
+      requester.getByRole("heading", { name: "Something went wrong" }),
+    ).toBeVisible();
+  });
+
   // #829：worker-1 已登录时直接 POST 地址查询资源路由，requireRole 挡成 403。
   test("地址查询资源路由：worker-1 直接 POST 得 403（#829）", async () => {
     const page = workerPage!;
@@ -2290,6 +2359,19 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("navigation", { name: "Operator main navigation" }),
     ).toHaveCount(1);
+  });
+
+  // #1316：Operator 不是 Requester，Organization 管理员的付款方式页同样 403
+  //（页面与 .data）。operator-2 的会话沿用上一步（整场只登录一次）；单跑
+  //（-g 过滤）时上一步的登录被跳过，落在 /login 才补登录。
+  test("付款方式页：Operator 访问 403（#1316）", async () => {
+    const page = operatorPage!;
+    const path = await demoOrganizationPaymentMethodPath();
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    await expectPaymentMethodPageForbidden(page, path);
   });
 
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
@@ -4108,15 +4190,13 @@ test.describe.serial("主链路", () => {
       .filter({ has: page.getByText("Time Window", { exact: true }) });
     await expect(timeWindowCard.getByRole("heading")).toHaveCount(0);
 
-    await checkIn("worker-1", assignmentId);
+    const checkedIn = await checkIn("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Checked in");
 
-    await submitEvidence("worker-1", assignmentId);
+    const evidenceSubmitted = await submitEvidence("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Evidence submitted");
 
-    // 待验收：详情页出现验收区——开工前 / 完工后照片（夹具不带定位，
-    // 水印按 #49 决定 4 对 Requester 显示「Location not provided」）与
-    // 完工说明原文。
+    // 待验收：详情页出现验收区——开工前 / 完工后照片与完工说明原文。
     await expect(
       page.getByRole("heading", { name: "Before start" }),
     ).toBeVisible();
@@ -4126,7 +4206,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("All done, photos attached."),
     ).toBeVisible();
-    await expect(page.getByText("Location not provided").first()).toBeVisible();
+    // 水印按完整文字断言（#412）：夹具不带定位、每张照片带自己的拍摄
+    // 时间，对 Requester 显示「拍摄时间 · Location not provided」（#49
+    // 决定 4 的「未提供定位」在后面）。夹具给 Check-in 1 张、完工 2 张
+    // 照片各带时间，水印按页面顺序（开工前在前、完工后在后）逐个核对。
+    const checkInTimes = checkedIn.beforePhotoCapturedAt ?? [];
+    const evidenceTimes = evidenceSubmitted.evidence?.photoCapturedAt ?? [];
+    expect(checkInTimes).toHaveLength(1);
+    expect(evidenceTimes).toHaveLength(2);
+    const watermarkLayers = page.locator('main img[src^="/photos/"] + p');
+    await expect(watermarkLayers).toHaveCount(3);
+    await expect(watermarkLayers).toHaveText([
+      ...checkInTimes,
+      ...evidenceTimes,
+    ].map((at) => `${formatDateTime(at, "en")} · Location not provided`));
+    // 不再有不带拍摄时间的「Location not provided」。
+    await expect(
+      page.getByText("Location not provided", { exact: true }),
+    ).toHaveCount(0);
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。

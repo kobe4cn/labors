@@ -5,6 +5,7 @@
 // app/routes/requester.jobs.new.test.ts 与 app/routes/logout.test.ts。
 import {
   afterEach,
+  assert,
   beforeEach,
   describe,
   expect,
@@ -16,8 +17,9 @@ import Stripe from "stripe";
 
 import type { Route } from "./+types/payments.stripe.webhook";
 import { FakeClock, FakeNotifier, FakePaymentGateway, FakeSmsSender, InMemoryPhotoStore, InMemoryRepository } from "../core/fakes";
-import { createMarketplace } from "../core/marketplace";
-import type { NewJob } from "../core/ports";
+import { PRESET_CATEGORIES, serviceFeeFor } from "../core/category";
+import { createMarketplace, type Marketplace } from "../core/marketplace";
+import type { Job, NewJob, Organization, SavedPaymentMethod } from "../core/ports";
 import {
   controlChars,
   emptyAndLong,
@@ -33,6 +35,9 @@ const state = vi.hoisted(() => ({
   // 断言「发没发通知」要拿到 mock 里现建的 FakeNotifier 实例，放进
   // state 才读得到；beforeEach 重置，避免用例间串记录。
   notifier: undefined as FakeNotifier | undefined,
+  // BECS 用例（#524）发布前要经网关给组织绑付款方式，网关实例同样放进
+  // state：action 和测试里拿到的是同一个。
+  payments: undefined as FakePaymentGateway | undefined,
 }));
 
 vi.mock("node:fs", async (importOriginal) => ({
@@ -59,7 +64,7 @@ vi.mock("../core/marketplace.server", async () => {
           new Date("2027-01-10T08:00:00.000Z"),
         )),
         repo: (state.repo ??= new InMemoryRepository()),
-        payments: new FakePaymentGateway(),
+        payments: (state.payments ??= new FakePaymentGateway()),
         notifier: (state.notifier ??= new FakeNotifier()),
         photos: new InMemoryPhotoStore(),
         sms: new FakeSmsSender(),
@@ -130,6 +135,120 @@ function notifiedNotifier(): FakeNotifier {
   return state.notifier!;
 }
 
+/** 测试里直接拿 Marketplace：和 action 里的 getServerMarketplace() 共用 state 里的 repo、notifier 和网关（都经 mock）。 */
+async function serverMarketplace(): Promise<Marketplace> {
+  const { getServerMarketplace } = await import("../core/marketplace.server");
+  return getServerMarketplace();
+}
+
+/**
+ * 以 Organization 名义发布用的夹具（#524，ADR 0010；写法同
+ * marketplace.test.ts 的 orgWithMembers）：creator、admin2 是管理员，m1
+ * 是经办的普通 Member。给组织绑一个 NZ BECS Direct Debit 付款方式
+ * （Customer → SetupIntent → 完成授权），再保存预置 Category 供
+ * publishJob 用。serviceFee 是 10_000 按 general-repair 费率算出的
+ * Service Fee，供账本断言。
+ */
+async function seedOrgWithBecsPaymentMethod(): Promise<{
+  org: Organization;
+  customer: SavedPaymentMethod;
+  serviceFee: number;
+}> {
+  const repo = state.repo!;
+  const members = [
+    { id: "creator", phone: "+64210000010", role: "admin" },
+    { id: "admin2", phone: "+64210000011", role: "admin" },
+    { id: "m1", phone: "+64210000012", role: "member" },
+  ] as const;
+  for (const member of members) {
+    await repo.createUser({
+      id: member.id,
+      phone: member.phone,
+      role: "requester",
+    });
+  }
+  const org = await repo.createOrganizationWithAdmin(
+    { name: "Acme Ltd", nzbn: "1234567890123", createdAt: new Date("2026-12-01T08:00:00.000Z") },
+    "creator",
+  );
+  for (const member of members.slice(1)) {
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: member.id,
+      role: member.role,
+    });
+  }
+  const generalRepair = PRESET_CATEGORIES.find(
+    (category) => category.id === "general-repair",
+  );
+  assert(generalRepair !== undefined);
+  await repo.saveCategory(generalRepair);
+
+  // 必须先拿过一次 Marketplace，网关实例才建出来（见 mock 里的 state.payments）。
+  expect(state.payments).toBeDefined();
+  const gateway = state.payments!;
+  const { customerId } = await gateway.createCustomer({
+    organizationId: org.id,
+  });
+  await repo.setOrganizationStripeCustomer(org.id, customerId);
+  const setupIntent = await gateway.createSetupIntent(customerId);
+  await gateway.completeSetupIntent(setupIntent.id, {
+    type: "nz_bank_account",
+    last4: "0000",
+  });
+  const paymentMethodId = (await gateway.getSetupIntent(setupIntent.id))
+    .paymentMethodId;
+  assert(paymentMethodId !== undefined);
+  await repo.setOrganizationPaymentMethod(org.id, paymentMethodId);
+  return {
+    org,
+    customer: { customerId, paymentMethodId },
+    serviceFee: serviceFeeFor(10_000, generalRepair.serviceFeeRate),
+  };
+}
+
+/**
+ * m1 以 Organization 名义、用组织绑好的 NZ BECS 付款方式发布一张 Job
+ * （#524）。发布页还不能选 Organization 名义（#1128），所以直接调命令
+ * 层；Fake 的离线扣款默认停在 processing（BECS 延迟到账），Job 落在
+ * pendingPayment 等 webhook 推进。
+ */
+async function publishBecsJobAsOrganization(): Promise<{
+  marketplace: Marketplace;
+  org: Organization;
+  customer: SavedPaymentMethod;
+  serviceFee: number;
+  job: Job;
+  paymentIntentId: string;
+}> {
+  const marketplace = await serverMarketplace();
+  const { org, customer, serviceFee } = await seedOrgWithBecsPaymentMethod();
+  const job = await marketplace.publishJob({
+    requesterId: org.id,
+    publishedBy: "m1",
+    title: "Move a piano",
+    description: { text: "Piano downstairs.", lang: "en" },
+    price: 10_000,
+    categoryId: "general-repair",
+    // mock 里的 FakeClock 是 2027-01-10T08:00Z，窗口必须在它之后
+    timeWindow: {
+      start: new Date("2027-01-11T08:00:00.000Z"),
+      end: new Date("2027-01-11T12:00:00.000Z"),
+    },
+    customer,
+  });
+  const payment = await state.repo!.getJobPayment(job.id);
+  assert(payment?.paymentIntentId !== undefined);
+  return {
+    marketplace,
+    org,
+    customer,
+    serviceFee,
+    job,
+    paymentIntentId: payment.paymentIntentId,
+  };
+}
+
 /** 对事件体签名，返回可重复投递的原始字节 + 签名头（重放复用同一份）。 */
 function signedEvent(event: Record<string, unknown>): {
   body: string;
@@ -175,6 +294,7 @@ beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = undefined;
   state.notifier = undefined;
+  state.payments = undefined;
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", WEBHOOK_SECRET);
 });
 
@@ -547,5 +667,103 @@ describe("POST /payments/stripe/webhook：验签失败与配置缺失", () => {
     expect(response.status).toBe(503);
     expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
     expect(await state.repo!.listLedgerEntries()).toEqual([]);
+  });
+});
+
+describe("POST /payments/stripe/webhook：BECS 延迟到账（#524，ADR 0010）", () => {
+  it("扣款成功（succeeded）之前 Job 保持待付款、不可抢；processing 不推进；succeeded 后转 open、可以抢", async () => {
+    const route = await loadRoute();
+    const { marketplace, org, customer, serviceFee, job, paymentIntentId } =
+      await publishBecsJobAsOrganization();
+    const jobId = job.id;
+
+    // 发布请求里不结算：BECS 到账慢，Job 留在待付款
+    expect(job.status).toBe("pendingPayment");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    await expect(marketplace.grab("w1", jobId)).rejects.toThrow(
+      /no longer open/,
+    );
+    expect(await state.repo!.listAssignments()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    const payment = await state.repo!.getJobPayment(jobId);
+    expect(payment?.status).toBe("pending");
+    // 扣的是组织绑好的 BECS 付款方式，意图停在 processing
+    expect(payment?.customer).toEqual(customer);
+    expect(
+      await state.payments!.getPaymentIntent(paymentIntentId),
+    ).toMatchObject({ status: "processing" });
+
+    // processing：不是终态，Job 不动、不记账、不发通知
+    const processing = signedEvent(
+      intentEvent(
+        "payment_intent.processing",
+        jobId,
+        paymentIntentId,
+        customer.customerId,
+      ),
+    );
+    expect((await callAction(route, processing.body, processing.signature)).status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("pendingPayment");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    await expect(marketplace.grab("w1", jobId)).rejects.toThrow(
+      /no longer open/,
+    );
+    expect(await state.repo!.listAssignments()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    expect(state.notifier?.items ?? []).toEqual([]);
+
+    // succeeded：Job 才发布——转 open、按付款记录记两笔账、可以抢
+    const succeeded = signedEvent(
+      intentEvent("payment_intent.succeeded", jobId, paymentIntentId),
+    );
+    expect((await callAction(route, succeeded.body, succeeded.signature)).status).toBe(200);
+    expect((await state.repo!.getJob(jobId))?.status).toBe("open");
+    expect((await state.repo!.getJobPayment(jobId))?.status).toBe("succeeded");
+    expect((await marketplace.listOpenJobs()).map((j) => j.id)).toEqual([jobId]);
+    expect(
+      (await state.repo!.listLedgerEntries()).map((e) => [
+        e.from,
+        e.to,
+        e.amount,
+        e.memo,
+      ]),
+    ).toEqual([
+      [`REQUESTER:${org.id}`, `SECURED:${jobId}`, 10_000, "Secured Amount"],
+      [`REQUESTER:${org.id}`, "FEE", serviceFee, "Service Fee"],
+    ]);
+    const assignment = await marketplace.grab("w1", jobId);
+    expect(assignment.jobId).toBe(jobId);
+    expect(assignment.status).toBe("grabbed");
+  });
+
+  it("扣款失败（带 customer 的 payment_failed）：Job 不发布（paymentFailed、不可抢）、账本不变，经办 Member 收到一条 jobPaymentFailed，管理员收不到", async () => {
+    const route = await loadRoute();
+    const { marketplace, customer, job, paymentIntentId } =
+      await publishBecsJobAsOrganization();
+    const jobId = job.id;
+
+    const failed = signedEvent(
+      intentEvent(
+        "payment_intent.payment_failed",
+        jobId,
+        paymentIntentId,
+        customer.customerId,
+      ),
+    );
+    expect((await callAction(route, failed.body, failed.signature)).status).toBe(200);
+
+    expect((await state.repo!.getJob(jobId))?.status).toBe("paymentFailed");
+    expect(await marketplace.listOpenJobs()).toEqual([]);
+    await expect(marketplace.grab("w1", jobId)).rejects.toThrow(
+      /no longer open/,
+    );
+    expect(await state.repo!.listAssignments()).toEqual([]);
+    expect(await state.repo!.listLedgerEntries()).toEqual([]);
+    // webhook 路径不带 reason：只通知经办 Member，管理员不收（#524）
+    expect(
+      notifiedNotifier().items.map((n) => ({ userId: n.userId, event: n.event })),
+    ).toEqual([
+      { userId: "m1", event: { kind: "jobPaymentFailed", jobId } },
+    ]);
   });
 });

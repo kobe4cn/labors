@@ -243,10 +243,11 @@ export default {
   "worker.me.error.outOfRange":
     "The radius must be a whole number from 1 to 200.",
   "worker.me.error.notFound": "We couldn't find this suburb and city combination.",
-  // 短信推送卡片（#651）：免打扰时段与每日上限，全部留空 = 不限
+  // 短信推送卡片（#651、#1178）：免打扰时段与每日上限，全部留空 = 不限；
+  // 打回通知同样遵守免打扰与上限为 0 不发（不计入每日次数）
   "worker.me.sms.section": "Text alerts",
   "worker.me.sms.description":
-    "We'll text you when a new job matches you. Set quiet hours (24-hour HH:MM, e.g. 22:00) and a daily cap; leave everything empty for no limits.",
+    "We'll text you when a new job matches you. Set quiet hours (24-hour HH:MM, e.g. 22:00) and a daily cap; leave everything empty for no limits. Rework notices are texted too, except during quiet hours or when your daily cap is 0.",
   "worker.me.sms.field.quietStart": "Quiet hours start",
   "worker.me.sms.field.quietEnd": "Quiet hours end",
   "worker.me.sms.field.dailySmsLimit": "Daily text limit",

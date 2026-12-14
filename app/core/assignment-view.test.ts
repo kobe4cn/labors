@@ -58,6 +58,7 @@ function assignmentWithLocations(): Assignment {
     checkedInAt: NOW,
     beforePhotoRef: "before-photo-ref",
     beforePhotoRefs: ["before-photo-2"],
+    beforePhotoCapturedAt: [NOW],
     checkInLocation: CHECK_IN_FIX,
     evidence: {
       photoRefs: ["after-photo-ref"],
@@ -196,12 +197,15 @@ describe("assignmentViewFor", () => {
         expect(view, viewerLabel).toBe(assignment);
         expect(view.beforePhotoRef, viewerLabel).toBe("before-photo-ref");
         expect(view.beforePhotoRefs, viewerLabel).toEqual(["before-photo-2"]);
+        // 拍摄时间是照片元数据（#412），按照片同等对待：当事人拿到完整值
+        expect(view.beforePhotoCapturedAt, viewerLabel).toEqual([NOW]);
         expect(view.checkInLocation, viewerLabel).toEqual(CHECK_IN_FIX);
         expect(view.evidence?.location, viewerLabel).toEqual(EVIDENCE_FIX);
       } else {
         // 安全检查：拿掉裁剪这几条就红（删键，不是赋 undefined）。
         expect(view, viewerLabel).not.toHaveProperty("beforePhotoRef");
         expect(view, viewerLabel).not.toHaveProperty("beforePhotoRefs");
+        expect(view, viewerLabel).not.toHaveProperty("beforePhotoCapturedAt");
         expect(view, viewerLabel).not.toHaveProperty("checkInLocation");
         expect(view, viewerLabel).not.toHaveProperty("evidence");
         // 其余字段不变；打回记录对非当事人置空。
@@ -225,6 +229,7 @@ describe("assignmentViewFor", () => {
     assignmentViewFor(OTHER_WORKER, assignment);
 
     expect(assignment.beforePhotoRef).toBe("before-photo-ref");
+    expect(assignment.beforePhotoCapturedAt).toEqual([NOW]);
     expect(assignment.checkInLocation).toEqual(CHECK_IN_FIX);
     expect(assignment.evidence?.location).toEqual(EVIDENCE_FIX);
     expect(assignment.rejections).toHaveLength(1);
@@ -279,6 +284,7 @@ describe("assignmentViewFor × viewerIsOrgMember（#1135）", () => {
     expect(view).toBe(assignment);
     expect(view).toHaveProperty("beforePhotoRef", "before-photo-ref");
     expect(view).toHaveProperty("beforePhotoRefs", ["before-photo-2"]);
+    expect(view).toHaveProperty("beforePhotoCapturedAt", [NOW]);
     expect(view).toHaveProperty("checkInLocation", CHECK_IN_FIX);
     expect(view.evidence).toBeDefined();
     expect(view.variations).toHaveLength(1);
@@ -293,6 +299,7 @@ describe("assignmentViewFor × viewerIsOrgMember（#1135）", () => {
     ]) {
       expect(view).not.toHaveProperty("checkInLocation");
       expect(view).not.toHaveProperty("beforePhotoRef");
+      expect(view).not.toHaveProperty("beforePhotoCapturedAt");
       expect(view).not.toHaveProperty("evidence");
       expect(view.variations).toEqual([]);
     }

@@ -96,17 +96,32 @@ type DisputeView =
       refundCents: number;
     };
 
+/** GeoFix 过了 loader 序列化后的形状（capturedAt 是 ISO 字符串）。 */
+type SerializedGeoFixData = {
+  lat: number;
+  lng: number;
+  accuracyM: number;
+  capturedAt: string;
+};
+
 /** 待验收（evidenceSubmitted）的验收数据：照片不带定位（#407 合并后的
  * Check-in 照片 2 张 + 完工照片 2 张）。#768 的 canReject 默认 true
  * （disputedAt 未设的普通待验收单）；reworkSubmitted 一类 disputedAt
  * 已设的单由用例覆写成 false（同 loader 的下发）。 */
 const ACCEPTANCE = {
   beforePhotoSrcs: ["/photos/before-1", "/photos/before-2"],
-  checkInLocation: undefined,
+  checkInLocation: undefined as SerializedGeoFixData | undefined,
   evidencePhotoSrcs: ["/photos/evidence-1", "/photos/evidence-2"],
+  // 照片自己的拍摄时间（#412）：键是照片 src、值是 ISO 字符串（同 loader
+  // 的下发）。一部分照片有、一部分是旧数据没有（不放键）。
+  photoCapturedAt: {
+    "/photos/before-2": "2026-12-09T08:30:00.000Z",
+    "/photos/evidence-1": "2026-12-09T08:45:00.000Z",
+    "/photos/evidence-2": "2026-12-09T08:45:00.000Z",
+  } as Record<string, string>,
   noteText: "All done.",
   translatedNoteText: undefined as string | undefined,
-  evidenceLocation: undefined,
+  evidenceLocation: undefined as SerializedGeoFixData | undefined,
   payableCents: 12000,
   canReject: true,
   // #990：第几轮与页面加载时的打回条数（第一轮：first / 0；已经打回过
@@ -169,6 +184,20 @@ function renderDetail(
       }}
     />,
   );
+}
+
+/** 照片 src → 水印文字层的完整文字（紧跟在 img 后面的 <p>；这张照片
+ * 没有文字层时不含这个 src）。按元素断言水印文案，不做全页子串匹配
+ *（#1101）。 */
+function watermarkTexts(html: string): Record<string, string> {
+  const texts: Record<string, string> = {};
+  const pattern = /<img [^>]*src="(\/photos\/[^"]+)"[^>]*>(?:<p[^>]*>([^<]*)<\/p>)?/g;
+  for (const match of html.matchAll(pattern)) {
+    if (match[2] !== undefined) {
+      texts[match[1]] = match[2];
+    }
+  }
+  return texts;
 }
 
 /** 打回表单（#768，唯一的 multipart 表单）的 HTML 片段；没有时 undefined。 */
@@ -424,9 +453,47 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，en）", () => {
     );
     // 栏内单列：sm:grid-cols-2 只出现在外层一次，栏内不再叠一层两列。
     expect(html.match(/sm:grid-cols-2/g)).toHaveLength(1);
-    // 没有定位的照片对 Requester 显示「未提供定位」（#49 决定 4），
-    // 四张照片各一条水印。
-    expect(html.match(/Location not provided/g)).toHaveLength(4);
+    // 没有定位的照片对 Requester 显示「未提供定位」（#49 决定 4）。#412：
+    // 照片带拍摄时间时水印是「拍摄时间 · 未提供定位」（奥克兰时区），
+    // 旧数据没有拍摄时间的（before-1）只显示「未提供定位」。四张照片
+    // 各一条水印，按元素断言完整文字。
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "Location not provided",
+      "/photos/before-2": "9 Dec 2026, 9:30 pm · Location not provided",
+      "/photos/evidence-1": "9 Dec 2026, 9:45 pm · Location not provided",
+      "/photos/evidence-2": "9 Dec 2026, 9:45 pm · Location not provided",
+    });
+  });
+
+  it("待验收、照片有定位：水印仍是定位里的采集时间与坐标，照片自己的拍摄时间不出现在文字里", () => {
+    const html = renderDetail({
+      ...PENDING,
+      acceptance: {
+        ...ACCEPTANCE,
+        checkInLocation: {
+          lat: -36.85,
+          lng: 174.7633,
+          accuracyM: 12,
+          capturedAt: "2026-12-09T07:00:00.000Z",
+        },
+        evidenceLocation: {
+          lat: -36.8491,
+          lng: 174.764,
+          accuracyM: 30,
+          capturedAt: "2026-12-09T08:00:00.000Z",
+        },
+      },
+    });
+
+    // 两张 Check-in 照片共用签到定位、两张完工照片共用提交定位；定位的
+    // 采集时间（8:00 pm / 9:00 pm）和照片拍摄时间（9:30 / 9:45 pm）不同，
+    // 水印用的是前者。
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "9 Dec 2026, 8:00 pm · -36.8500, 174.7633 ±12 m",
+      "/photos/before-2": "9 Dec 2026, 8:00 pm · -36.8500, 174.7633 ±12 m",
+      "/photos/evidence-1": "9 Dec 2026, 9:00 pm · -36.8491, 174.7640 ±30 m",
+      "/photos/evidence-2": "9 Dec 2026, 9:00 pm · -36.8491, 174.7640 ±30 m",
+    });
   });
 
   it("已验收（acceptance: null）：验收区与「确认验收」按钮都不渲染", () => {
@@ -718,8 +785,15 @@ describe("/requester/jobs/:jobId 渲染：验收区（#239，zh-CN）", () => {
     expect(html).toContain("完工说明");
     expect(html).toContain("确认验收");
     expect(html).toContain("All done.");
-    // 四张照片各一条（2 张 Check-in + 2 张完工，#407）。
-    expect(html.match(/未提供定位/g)).toHaveLength(4);
+    // 四张照片各一条（2 张 Check-in + 2 张完工，#407），按元素断言完整
+    // 文字（#412）：带拍摄时间的照片是「拍摄时间 · 未提供定位」，旧数据
+    // 没有拍摄时间的（before-1）只显示「未提供定位」。
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "未提供定位",
+      "/photos/before-2": "2026年12月9日 21:30 · 未提供定位",
+      "/photos/evidence-1": "2026年12月9日 21:45 · 未提供定位",
+      "/photos/evidence-2": "2026年12月9日 21:45 · 未提供定位",
+    });
   });
 
   it("待验收（canReject）：打回表单的中文标签都在（#768）", () => {
