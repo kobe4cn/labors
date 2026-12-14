@@ -58,7 +58,7 @@ export function notificationHref(
       // pickNotificationEvent 白名单），不是用户输入；付款方式页自己实时
       // 校验管理员身份。只发给管理员：Worker 一侧保底回本页。
       return role === "requester"
-        ? `/requester/organizations/${event.orgId}/payment-method`
+        ? `/requester/organizations/${encodeURIComponent(event.orgId)}/payment-method`
         : null;
   }
 }

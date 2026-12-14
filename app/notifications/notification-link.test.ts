@@ -41,6 +41,17 @@ describe("notificationHref：Requester 的跳转表", () => {
     );
   });
 
+  it("paymentVerificationRequired：orgId 编码进单个路径段，带 / ? # 也拼不出别的站内路径（#1449 验收补测）", () => {
+    const event: NotificationEvent = {
+      kind: "paymentVerificationRequired",
+      jobId: "j-9",
+      orgId: "../../admin?x=1#y",
+    };
+    expect(notificationHref("requester", event)).toBe(
+      "/requester/organizations/..%2F..%2Fadmin%3Fx%3D1%23y/payment-method",
+    );
+  });
+
   it("evidenceSubmitted → /requester/jobs/:jobId", () => {
     const event: NotificationEvent = {
       kind: "evidenceSubmitted",
