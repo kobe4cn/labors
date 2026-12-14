@@ -63,6 +63,32 @@ const WORKER2_PHONE = "+64210000003";
 // 「别人的单」对 requester-1 是 404。号码取 E.164 且不在 seed 里。
 const OTHER_REQUESTER_PHONE = "+64210000099";
 
+// #1213 在 Worker 详情页发起 Dispute 时写的说明，分两段（#1328 / #1374：
+// 说明可以分行写，两段之间是 LF）。#810（Operator 证据页）和 #1330
+//（Worker 详情页裁决卡）复用这条 Dispute，断言它按分行显示。
+const RAISE_DISPUTE_STATEMENT_LINES = [
+  "The work was finished as described.",
+  "The marks were there before.",
+] as const;
+const RAISE_DISPUTE_STATEMENT = RAISE_DISPUTE_STATEMENT_LINES.join("\n");
+
+/**
+ * 断言卡片里的 Dispute 说明按分行显示（#1374）：两段各出现一次，落在
+ * 同一个带 whitespace-pre-line 的段落里，段落之间是真实的换行。按文字
+ * 匹配（getByText）会归一空白，区分不出换行和空格，所以换行另取段落的
+ * innerText 比对（E2E 没配翻译 Key，卡片里只有原文这一个段落）。
+ */
+async function expectStatementWithLineBreaks(card: Locator): Promise<void> {
+  for (const line of RAISE_DISPUTE_STATEMENT_LINES) {
+    await expect(card.getByText(line)).toHaveCount(1);
+  }
+  const paragraph = card.locator("p.whitespace-pre-line");
+  await expect(paragraph).toHaveCount(1);
+  await expect
+    .poll(() => paragraph.innerText())
+    .toBe(RAISE_DISPUTE_STATEMENT);
+}
+
 const presetPlumbing = PRESET_CATEGORIES.find((c) => c.id === "plumbing");
 if (!presetPlumbing) {
   throw new Error("PRESET_CATEGORIES 里没有 plumbing");
@@ -6716,8 +6742,9 @@ test.describe.serial("主链路", () => {
   // #1210 Operator Dispute 列表用例（写死行数）之后才不改坏它们；又要
   // 排在 #898 之前：那条让 worker-2 三次放弃后被暂停抢单。Worker
   // 用 worker-2（同票面 Browser check）：worker-1 跑到这里名下没结的单
-  // 已到 Tier 并发上限，抢不了新单。
-  test("Worker 详情页发起 Dispute：空白说明字段旁报错，填好后进 In dispute、表单消失（#1213）", async () => {
+  // 已到 Tier 并发上限，抢不了新单。第 3 步的说明分两段（#1374，
+  // #1328 用户已决定）：说明可以分行写，带换行的说明能提交。
+  test("Worker 详情页发起 Dispute：空白说明字段旁报错，两段说明能提交、进 In dispute、表单消失（#1213，#1374）", async () => {
     const job = await publishE2eJob(
       "requester-1",
       "E2E worker raise dispute job",
@@ -6744,7 +6771,7 @@ test.describe.serial("主链路", () => {
     await expect(badge("Rejected")).toBeVisible();
 
     // 2. 说明只填空格：textarea 带 required，完全为空会被浏览器原生校验
-    // 拦下、到不了服务端；纯空白能放行，服务端 parseStrictText 判成
+    // 拦下、到不了服务端；纯空白能放行，服务端 parseFreeText 判成
     // required 返回 400，错误挂在说明字段旁（aria-describedby），状态不变。
     const statement = page.getByLabel("Describe what went wrong (required)");
     const submit = page.getByRole("button", { name: "Submit dispute" });
@@ -6757,20 +6784,10 @@ test.describe.serial("主链路", () => {
     await expect(badge("Rejected")).toBeVisible();
     await expect(disputeForm).toHaveCount(1);
 
-    // 验收补：说明是单行（#427），textarea 里按回车换行会被拒，报错要
-    // 直接说「写成一行」，不能只说「有无法保存的字符」。
-    await statement.fill("Line one\nLine two");
-    await submit.click();
-    await expect(statement).toHaveAccessibleDescription(
-      "Write the description on one line, without line breaks or special characters.",
-    );
-    await expect(badge("Rejected")).toBeVisible();
-
-    // 3. 填好说明再提交：等徽章变 In dispute（loader 重跑），表单消失；
-    // Requester 一侧同样是 In dispute。
-    await statement.fill(
-      "The work was finished as described; the marks were there before.",
-    );
+    // 3. 填好说明再提交：说明分两段（#1374，换行合法，不再报错）。等徽章
+    // 变 In dispute（loader 重跑），表单消失；Requester 一侧同样是
+    // In dispute。分行显示由 #810、#1330 两个用例断言。
+    await statement.fill(RAISE_DISPUTE_STATEMENT);
     await submit.click();
     await expect(badge("In dispute")).toBeVisible();
     await expect(disputeForm).toHaveCount(0);
@@ -6787,7 +6804,8 @@ test.describe.serial("主链路", () => {
   // null——zh-CN 阅读者看到的也是英文原文，不出现「机器翻译」标记和
   // 「查看原文」入口（配 Key 的分支无法离线验证，路由 / 渲染测试已覆盖）。
   // 排在 #1213 之后：复用它发起的 Dispute（说明英文、无照片）；此刻这条
-  // 单未裁决，只读页面不加状态。operator-2 复用登录会话。
+  // 单未裁决，只读页面不加状态。operator-2 复用登录会话。说明是两段的
+  // 英文原文（#1374：可以分行写），按分行显示。
   test("Operator 证据页 Dispute 说明与聊天：zh-CN 无 Key 时显示原文、无机器翻译标记（#810）", async () => {
     // worker-2 先在聊天里发一条英文消息：证据页的聊天区块才有内容可断言。
     const worker = worker2Page!;
@@ -6815,11 +6833,9 @@ test.describe.serial("主链路", () => {
     const statementCard = page
       .getByRole("heading", { name: "Dispute 说明" })
       .locator("..");
-    await expect(
-      statementCard.getByText(
-        "The work was finished as described; the marks were there before.",
-      ),
-    ).toBeVisible();
+    // 说明按分行显示（#1374）：两段各出现一次，中间是真实的换行
+    //（卡片用 whitespace-pre-line 渲染说明）。
+    await expectStatementWithLineBreaks(statementCard);
     await expect(page.getByText("机器翻译")).toHaveCount(0);
     await expect(page.getByText("查看原文")).toHaveCount(0);
 
@@ -6849,12 +6865,11 @@ test.describe.serial("主链路", () => {
   // 裁决」。只读页面不加状态。E2E 没配翻译 Key：zh-CN 阅读者看到的也是
   // 英文原文，不出现「机器翻译」标记（配 Key 的分支由路由 / 渲染测试覆
   // 盖）。断言完切回 en，不把语言偏好漏给后面的用例（#898 按英文断言）。
-  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和原文，无 Key 时没有机器翻译标记（#1330）", async () => {
-    const statement =
-      "The work was finished as described; the marks were there before.";
+  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和分行显示的原文，无 Key 时没有机器翻译标记（#1330）", async () => {
     const page = worker2Page!;
 
-    // en：小标题与说明原文都在裁决卡里（卡 = 标题的父元素），各一次。
+    // en：小标题与说明原文都在裁决卡里（卡 = 标题的父元素），各一次；
+    // 说明按分行显示（#1374）。
     await page.goto(`/worker/assignments/${raiseDisputeAssignmentId}`);
     await expect(
       page.getByRole("heading", { name: "Waiting for the Operator's decision" }),
@@ -6865,9 +6880,7 @@ test.describe.serial("主链路", () => {
     await expect(
       enCard.getByText("Your dispute statement", { exact: true }),
     ).toHaveCount(1);
-    await expect(
-      enCard.getByText(statement, { exact: true }),
-    ).toBeVisible();
+    await expectStatementWithLineBreaks(enCard);
     await expect(enCard.getByText("Machine translated")).toHaveCount(0);
 
     // zh-CN：小标题换成中文，说明原文照常显示，没有「机器翻译」与
@@ -6886,9 +6899,7 @@ test.describe.serial("主链路", () => {
     await expect(
       zhCard.getByText("你提交的 Dispute 说明", { exact: true }),
     ).toHaveCount(1);
-    await expect(
-      zhCard.getByText(statement, { exact: true }),
-    ).toBeVisible();
+    await expectStatementWithLineBreaks(zhCard);
     await expect(zhCard.getByText("机器翻译")).toHaveCount(0);
     await expect(zhCard.getByText("查看原文")).toHaveCount(0);
 

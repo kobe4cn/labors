@@ -319,6 +319,25 @@ describe("i18n 字典", () => {
     );
   });
 
+  // #1374：Dispute 说明可以分行写（#1328 用户已决定），invalidCharacters 的
+  // 报错不再说「写成一行、不要换行」，只提示特殊字符（中英文对齐）。
+  it("Dispute 说明 invalidCharacters 的中英文案只提示特殊字符、不提换行（#1374）", () => {
+    expect(
+      t(
+        "en",
+        "worker.assignment.dispute.raise.error.statement.invalidCharacters",
+      ),
+    ).toBe(
+      "The description contains characters that cannot be saved. Remove special characters and try again.",
+    );
+    expect(
+      t(
+        "zh-CN",
+        "worker.assignment.dispute.raise.error.statement.invalidCharacters",
+      ),
+    ).toBe("说明里有无法保存的特殊字符，请删掉后再提交。");
+  });
+
   it("默认语言是英文", () => {
     expect(t("en", "common.term.grab")).toBe("Grab");
   });
