@@ -4141,7 +4141,9 @@ test.describe.serial("主链路", () => {
     // #1027：general 的侧栏没有 Recovery 入口。403 页走 root
     // ErrorBoundary、不渲染外壳，所以先在 general 能进的 Job 列表页看导航。
     await page.goto("/operator/jobs");
-    const nav = page.getByRole("navigation");
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
     await expect(
       nav.getByRole("link", { name: "Credential review" }),
     ).toHaveCount(1);
@@ -4214,9 +4216,17 @@ test.describe.serial("主链路", () => {
     // #1027：从侧栏入口进入（operator-1 在 #374 用例末已登录、停在
     // Payout 页）。入口唯一，点开后地址变成 /operator/recoveries、
     // 入口标 aria-current="page"，原来的当前项 Payouts 不再高亮。
-    const nav = page.getByRole("navigation");
-    const recoveryLink = nav.getByRole("link", { name: "Recovery", exact: true });
+    const nav = page.getByRole("navigation", {
+      name: "Operator main navigation",
+    });
+    const recoveryLink = nav.getByRole("link", {
+      name: "Recovery",
+      exact: true,
+    });
     await expect(recoveryLink).toHaveCount(1);
+    await expect(
+      nav.getByRole("link", { name: "Payouts & reconciliation" }),
+    ).toHaveAttribute("aria-current", "page");
     await recoveryLink.click();
     await expect(page).toHaveURL(/\/operator\/recoveries$/);
     await expect(recoveryLink).toHaveAttribute("aria-current", "page");

@@ -72,11 +72,16 @@ const badgeText = (html: string) =>
 
 /** 侧栏 <nav> 里的链接，按元素取出可访问名 / href / aria-current，
  * 不在整段 HTML 上搜字（#1101）。 */
-function navLinks(html: string): { name: string; href: string; current: boolean }[] {
+function navLinks(
+  html: string,
+): { name: string; href: string; current: boolean }[] {
   const nav = html.match(/<nav\b[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? "";
   return [...nav.matchAll(/<a\s([^>]*)>([\s\S]*?)<\/a>/g)].map((m) => ({
     href: m[1].match(/href="([^"]*)"/)?.[1] ?? "",
-    name: m[2].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim(),
+    name: m[2]
+      .replace(/<[^>]*>/g, "")
+      .replace(/\s+/g, " ")
+      .trim(),
     current: m[1].includes('aria-current="page"'),
   }));
 }
@@ -263,7 +268,9 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
     expect(credential!.name).toBe("Credential review");
     // 权限列为空的 Operator 走同一映射（loader 把空权限映射成
     // isFinance=false，见 operator.test.ts），这里同样没有入口。
-    expect(navLinks(html).some((link) => link.href === "/operator/recoveries")).toBe(false);
+    expect(
+      navLinks(html).some((link) => link.href === "/operator/recoveries"),
+    ).toBe(false);
   });
 
   it("/operator/recoveries：Recovery 项是当前项，payouts 与 config 不高亮", () => {
@@ -293,6 +300,8 @@ describe("/operator 外壳渲染：Recovery 入口（#1027）", () => {
       { lang: "zh-CN", userId: "operator-2", isFinance: false },
       "/operator/categories",
     );
+    // 先确认导航渲染出来了（资质审核在且唯一），否定断言才不会空过。
+    expect(navLink(general, "/operator/credentials")?.name).toBe("资质审核");
     expect(
       navLinks(general).some((link) => link.href === "/operator/recoveries"),
     ).toBe(false);
