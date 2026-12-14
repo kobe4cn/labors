@@ -6354,6 +6354,10 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
   //（en 读 en）直接返回、不调 Translator，断言会恒真。
   it("Translator 抛错（zh-CN 阅读者）：页面照常 200，说明只下发原文、没有译文键；标题、完工说明、打回原因、说明各 warn 一次", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // 其余日志通道也不能带说明正文（#1395 验收）：只 spy 不吞，真报错照样可见。
+    const otherLogs = (["error", "info", "log"] as const).map((method) =>
+      vi.spyOn(console, method),
+    );
     mockTranslation.translator = {
       translate: async () => {
         throw new Error("boom");
@@ -6396,9 +6400,13 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
           "内容翻译失败，显示原文（Error）",
         );
       }
+      for (const spy of [warn, ...otherLogs]) {
+        expect(JSON.stringify(spy.mock.calls)).not.toContain(OWN_STATEMENT);
+      }
     } finally {
       // 没有全局 restoreMocks：spy 自己还原，不漏到后面的用例。
       warn.mockRestore();
+      for (const spy of otherLogs) spy.mockRestore();
     }
   });
 

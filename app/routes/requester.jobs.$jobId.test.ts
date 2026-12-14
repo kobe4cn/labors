@@ -1178,9 +1178,7 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
       });
       const cookie = await commitLogin(new Request("http://x/"), "requester-1");
       const langCookie =
-        readerLang === "zh-CN"
-          ? `; ${await serializeLangCookie("zh-CN")}`
-          : "";
+        readerLang === "zh-CN" ? `; ${await serializeLangCookie("zh-CN")}` : "";
 
       const result = (await requesterJobDetail.loader(
         getDetailLoaderArgs(job.id, { Cookie: `${cookie}${langCookie}` }),
