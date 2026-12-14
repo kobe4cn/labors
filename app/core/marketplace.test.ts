@@ -4119,6 +4119,157 @@ describe("grab 按 Reliability 拦截（#898）", () => {
   });
 });
 
+// #746：事先评估 Worker 现在不能 Grab 的全部原因（不含 openPhase——
+// 它在命令层判，#1049；不含 priceChanged——它是提交时的比价，#961）。
+// 各项与 grab 的判定同口径；展示优先级的取舍在 grab-eligibility.ts 的
+// primaryGrabBlocker（有独立测试），这里只保证把原因收集全。
+describe("grabBlockersFor：事先评估不能 Grab 的原因（#746）", () => {
+  // 按小时偏移取时间段（validTimeWindow 的 start 是当天 08:00Z），与
+  // 「listOpenJobs / grab」describe 里的 windowAt 同款（那里是 describe
+  // 内函数，这里不能复用）。
+  function windowAt(startHour: number, endHour: number) {
+    const at = (hour: number) =>
+      new Date(new Date("2026-12-09T08:00:00.000Z").getTime() + hour * 3_600_000);
+    return { start: at(startHour - 8), end: at(endHour - 8) };
+  }
+
+  // #482：改过 tier_rules 的用例都要恢复默认（tier_rules 是配置数据，
+  // fake 的 reset 不清）。
+  function withNewcomerLimit(limit: number) {
+    return DEFAULT_TIER_RULES.map((rule) =>
+      rule.tier === "newcomer"
+        ? { ...rule, maxConcurrentAssignments: limit }
+        : rule,
+    );
+  }
+
+  it("缺 Credential：codes 含 credentialMissing，missing 带缺的类型 id（顺序与 Job 一致）", async () => {
+    const { marketplace, repo } = await setup();
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      requiredCredentials: ["electrician", "plumber"],
+    });
+
+    const blockers = await marketplace.grabBlockersFor("w1", job.id);
+
+    expect(blockers.codes).toEqual(["credentialMissing"]);
+    expect(blockers.missing).toEqual(["electrician", "plumber"]);
+    // 只读评估：Job 状态不变，也没有任何写入。
+    expect((await marketplace.getJob(job.id))?.status).toBe("open");
+    expect(await repo.listAssignments()).toEqual([]);
+  });
+
+  it("Reliability 低分（lossEventsStub 3 次）：codes 是 [reliabilityLow]（#898 同款数据）", async () => {
+    const { marketplace } = await setup({ disputes: lossEventsStub(3) });
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    const blockers = await marketplace.grabBlockersFor("w1", job.id);
+
+    expect(blockers.codes).toEqual(["reliabilityLow"]);
+    expect(blockers.missing).toBeUndefined();
+  });
+
+  it("暂停期内（7 天内放弃 3 次）：codes 是 [suspended]", async () => {
+    const { marketplace, clock } = await setup();
+    for (let i = 0; i < 3; i += 1) {
+      const job = await marketplace.publishJob(publishInput("r1"));
+      const assignment = await marketplace.grab("w1", job.id);
+      await marketplace.abandon("w1", assignment.id);
+    }
+    const target = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: {
+        start: new Date("2026-12-16T08:00:00.000Z"),
+        end: new Date("2026-12-16T12:00:00.000Z"),
+      },
+    });
+
+    const blockers = await marketplace.grabBlockersFor("w1", target.id);
+
+    expect(blockers.codes).toEqual(["suspended"]);
+    // 拨过暂停期后不再拦（与 grab 同口径，读取时自动生效）。
+    clock.advance(7 * 24 * 3600_000 + 60_000);
+    await expect(marketplace.grabBlockersFor("w1", target.id)).resolves.toEqual(
+      { codes: [] },
+    );
+  });
+
+  it("达到并发上限：codes 含 concurrencyLimit（newcomer 上限改 1，第二张不重叠）", async () => {
+    const { marketplace, repo } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 10),
+    });
+    await marketplace.grab("w1", first.id);
+    try {
+      await repo.saveTierRules(withNewcomerLimit(1));
+      const second = await marketplace.publishJob({
+        ...publishInput("r2"),
+        timeWindow: windowAt(10, 12),
+      });
+
+      const blockers = await marketplace.grabBlockersFor("w1", second.id);
+
+      expect(blockers.codes).toEqual(["concurrencyLimit"]);
+    } finally {
+      await repo.saveTierRules([...DEFAULT_TIER_RULES]);
+    }
+  });
+
+  it("时间窗与进行中 Assignment 重叠：codes 是 [timeWindowOverlap]", async () => {
+    const { marketplace } = await setup();
+    const first = await marketplace.publishJob({
+      ...publishInput("r1"),
+      timeWindow: windowAt(8, 12),
+    });
+    await marketplace.grab("w1", first.id);
+    const second = await marketplace.publishJob({
+      ...publishInput("r2"),
+      timeWindow: windowAt(10, 14),
+    });
+
+    const blockers = await marketplace.grabBlockersFor("w1", second.id);
+
+    expect(blockers.codes).toEqual(["timeWindowOverlap"]);
+    // 别的 Worker 时间窗重叠不算：该 Worker 自己没有进行中单。
+    await expect(marketplace.grabBlockersFor("w2", second.id)).resolves.toEqual(
+      { codes: [] },
+    );
+  });
+
+  it("多个原因同时成立：codes 全部列出（先后顺序即优先级表），missing 只跟 credentialMissing", async () => {
+    const { marketplace } = await setup({ disputes: lossEventsStub(3) });
+    const job = await marketplace.publishJob({
+      ...publishInput("r1"),
+      requiredCredentials: ["electrician"],
+    });
+
+    const blockers = await marketplace.grabBlockersFor("w1", job.id);
+
+    expect(blockers.codes).toEqual(["credentialMissing", "reliabilityLow"]);
+    expect(blockers.missing).toEqual(["electrician"]);
+  });
+
+  it("Job 已不是 open：返回空数组（grab 照旧交给 claimJob 报「已被抢走」，谈不上事先原因）", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+    await marketplace.grab("w2", job.id);
+
+    await expect(marketplace.grabBlockersFor("w1", job.id)).resolves.toEqual({
+      codes: [],
+    });
+  });
+
+  it("没有原因的 Worker：codes 是空数组、不带 missing 键", async () => {
+    const { marketplace } = await setup();
+    const job = await marketplace.publishJob(publishInput("r1"));
+
+    await expect(marketplace.grabBlockersFor("w1", job.id)).resolves.toEqual({
+      codes: [],
+    });
+  });
+});
+
 /**
  * 喂未校验的新价格（#390 恶意输入）：经 newPrice: unknown 的超类型
  * 视图调用（Marketplace 可赋给它，安全的视图转换），值在类型上不再
