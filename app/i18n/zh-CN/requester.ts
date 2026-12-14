@@ -56,7 +56,8 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.postJob.address.privacyNote":
     "你在这里输入的地址会发送给 AddressFinder 用于联想候选。",
   "requester.postJob.address.unmatched": "没能自动识别城区，请手动填写。",
-  "requester.postJob.address.incomplete": "没能自动补全地址，请手动填写缺少的部分。",
+  "requester.postJob.address.incomplete":
+    "没能自动补全地址，请手动填写缺少的部分。",
   "requester.postJob.address.suggestionsLabel": "候选地址",
   // 送货字段（#598）：Pickup Reference 按 GLOSSARY 译「提货单号」。
   "requester.postJob.field.dropoffStreet": "送达街道地址",
