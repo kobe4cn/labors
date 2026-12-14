@@ -632,6 +632,71 @@ describe("InMemoryRepository savePayoutWithLines 写账失败不留半批（#130
   });
 });
 
+// recordPayoutLineResult 的原子性（#1311）：fake 没有事务，靠「全部算好再
+// 一起写」保证（写法同 savePayoutWithLines）。放行第一条、第二条抛错：
+// 行状态、登记记录、账本都不留。
+describe("InMemoryRepository recordPayoutLineResult 写账失败不留半笔登记（#1311）", () => {
+  it("failNextLedgerAppend(1)：行仍待转账，登记表与账本都没多；重试只登记一次", async () => {
+    const repo = new InMemoryRepository();
+    const at = new Date("2026-01-05T08:00:00.000Z");
+    const { lines } = await repo.savePayoutWithLines(
+      { at, operatorId: "operator-1" },
+      [
+        {
+          workerId: "worker-1",
+          amount: 5_000,
+          recovered: 234,
+          accountName: "A Ngata",
+          accountNumber: "01-0123-4567890-12",
+          payableEntryIds: ["entry-1"],
+        },
+      ],
+      [],
+    );
+    const result = {
+      payoutLineId: lines[0]!.id,
+      outcome: "failed" as const,
+      reason: "Account closed",
+      operatorId: "operator-1",
+      at,
+    };
+    const entries: NewLedgerEntry[] = [
+      {
+        at,
+        from: "PAYOUT_PENDING:worker-1",
+        to: "PAYABLE:worker-1",
+        amount: 5_000,
+        memo: "Payout failed",
+      },
+      {
+        at,
+        from: "RECOVERY:worker-1",
+        to: "PAYABLE:worker-1",
+        amount: 234,
+        memo: "Recovery reversal",
+      },
+    ];
+
+    repo.failNextLedgerAppend(1);
+    await expect(repo.recordPayoutLineResult(result, entries)).rejects.toThrow(
+      /ledger append failed/,
+    );
+    expect((await repo.listPayoutLines()).map((line) => line.status)).toEqual([
+      "pending",
+    ]);
+    expect(await repo.listPayoutLineResults()).toEqual([]);
+    expect(await repo.listLedgerEntries()).toEqual([]);
+
+    // 重试（故障一次后钩子自动复位）：行状态、两条账目、登记一起落，只登记一次
+    const saved = await repo.recordPayoutLineResult(result, entries);
+    expect(await repo.listPayoutLines()).toEqual([
+      { ...lines[0], status: "failed" },
+    ]);
+    expect(await repo.listLedgerEntries()).toHaveLength(2);
+    expect(await repo.listPayoutLineResults()).toEqual([saved]);
+  });
+});
+
 // #629 审查补测：fake 的 transitionAssignmentAndJobWithEntries 在账本写入
 // 失败时要像 PG 事务一样整体回滚（PG 由事务自动保证，契约用例覆盖不到
 // fake 的手工恢复）。放行第一笔、第二笔抛错，三处都必须恢复原样。

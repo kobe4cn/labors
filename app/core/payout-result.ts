@@ -282,8 +282,11 @@ function resultEntries(
  * （两次并发登记的后到者在锁里读到的已是登记后的状态）——算好账目
  * 交给 recordPayoutLineResult 同一个事务写入。与 runPayout、Recovery
  * 处理同一把锁（锁里不要再嵌套调 exclusive）。
+ *
+ * 声明成 async：校验失败也以 rejected promise 返回（同
+ * processRecovery），不同步抛——调用方的 await / allSettled 一视同仁。
  */
-export function recordPayoutResult(
+export async function recordPayoutResult(
   deps: PayoutResultDeps,
   input: RecordPayoutResultInput,
 ): Promise<PayoutLineResult> {

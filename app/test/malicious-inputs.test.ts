@@ -26,6 +26,13 @@ import {
   isValidOrgId,
 } from "../core/ids";
 import {
+  MAX_BANK_REFERENCE_LENGTH,
+  PayoutResultInputError,
+  isPayoutResultInputError,
+  parseBankReference,
+  parsePayoutFailureReason,
+} from "../core/payout-result";
+import {
   isValidGstNumber,
   isValidNzbn,
   isValidOrganizationName,
@@ -750,5 +757,130 @@ describe("validateAdditionalBonusReason × 恶意输入用例集", () => {
     }
     expect(isAdditionalBonusInputError(caught)).toBe(true);
     expect((caught as AdditionalBonusInputError).code).toBe("reason");
+  });
+});
+
+describe("parsePayoutFailureReason × 恶意输入用例集", () => {
+  // 打款失败原因（#1311）：单行自由文本，比打回理由更严——所有 C0 控制
+  // 字符（含 TAB/LF/CR）与 DEL 都拒（写法对齐 parseRecoveryReason，
+  // NUL 进 PostgreSQL 的 text 会直接抛错）。
+  it.each(controlChars)(
+    "控制字符 $label：抛 PayoutResultInputError",
+    ({ value }) => {
+      expect(() => parsePayoutFailureReason(value)).toThrow(
+        PayoutResultInputError,
+      );
+    },
+  );
+
+  // 反斜杠 / 斜杠 / 协议 / @ / 全角近形字符都是可见文本：原因是自由
+  // 文本，不是地址或标识符，一律放行且不被改写。
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "$label：放行且原样保留（trim 后）",
+    ({ value }) => {
+      expect(parsePayoutFailureReason(value)).toBe(value.trim());
+    },
+  );
+
+  it.each(emptyAndLong)("$label：抛 PayoutResultInputError", ({ value }) => {
+    expect(() => parsePayoutFailureReason(value)).toThrow(
+      PayoutResultInputError,
+    );
+  });
+
+  it.each(nonStrings)(
+    "$label：抛 PayoutResultInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => parsePayoutFailureReason(value)).toThrow(
+        PayoutResultInputError,
+      );
+    },
+  );
+
+  it("501 字抛错、500 字放行；错误带 code invalid_reason，供路由映射 400", () => {
+    expect(() => parsePayoutFailureReason("あ".repeat(501))).toThrow(
+      PayoutResultInputError,
+    );
+    expect(parsePayoutFailureReason("あ".repeat(500))).toHaveLength(500);
+    expect(parsePayoutFailureReason("  Account closed  ")).toBe(
+      "Account closed",
+    );
+
+    let caught: unknown;
+    try {
+      parsePayoutFailureReason("");
+    } catch (error) {
+      caught = error;
+    }
+    expect(isPayoutResultInputError(caught)).toBe(true);
+    expect((caught as PayoutResultInputError).code).toBe("invalid_reason");
+    // 错误信息是固定文案，不带原文
+    expect((caught as PayoutResultInputError).message).toBe(
+      "invalid payout result invalid_reason: reason must not be empty or blank",
+    );
+  });
+});
+
+describe("parseBankReference × 恶意输入用例集", () => {
+  // 银行流水号（#1311，选填）：先挡控制字符再判空白——只有 undefined 与
+  // 不含控制字符的空白串算「没填」，回落到 undefined；其余校验失败。
+  it.each(controlChars)(
+    "控制字符 $label：抛 PayoutResultInputError",
+    ({ value }) => {
+      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
+    },
+  );
+
+  it.each([...slashBackslash, ...protocolAndAt, ...nonAsciiLookalikes])(
+    "$label：放行且原样保留（trim 后）",
+    ({ value }) => {
+      expect(parseBankReference(value)).toBe(value.trim());
+    },
+  );
+
+  // 空串是没填；「只有空白」那条带 TAB，按控制字符拒，不当成没填；
+  // 超长串超过 50 字符的上限。
+  it("空串：回落到 undefined（选填）", () => {
+    expect(parseBankReference("")).toBeUndefined();
+    expect(parseBankReference("   ")).toBeUndefined();
+  });
+
+  it.each(emptyAndLong.slice(1))(
+    "$label：抛 PayoutResultInputError（带 TAB 的空白是脏输入，不当成没填）",
+    ({ value }) => {
+      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
+    },
+  );
+
+  // undefined 是没填；其余非字符串都校验失败
+  it("undefined：回落到 undefined（选填）", () => {
+    expect(parseBankReference(undefined)).toBeUndefined();
+  });
+
+  it.each(nonStrings.filter(({ value }) => value !== undefined))(
+    "$label：抛 PayoutResultInputError，不抛 TypeError",
+    ({ value }) => {
+      expect(() => parseBankReference(value)).toThrow(PayoutResultInputError);
+    },
+  );
+
+  it("51 字抛错、50 字放行；错误带 code invalid_bank_reference，供路由映射 400", () => {
+    expect(() => parseBankReference("a".repeat(MAX_BANK_REFERENCE_LENGTH + 1))).toThrow(
+      PayoutResultInputError,
+    );
+    expect(parseBankReference("a".repeat(MAX_BANK_REFERENCE_LENGTH))).toHaveLength(
+      MAX_BANK_REFERENCE_LENGTH,
+    );
+
+    let caught: unknown;
+    try {
+      parseBankReference("a".repeat(MAX_BANK_REFERENCE_LENGTH + 1));
+    } catch (error) {
+      caught = error;
+    }
+    expect(isPayoutResultInputError(caught)).toBe(true);
+    expect((caught as PayoutResultInputError).code).toBe(
+      "invalid_bank_reference",
+    );
   });
 });

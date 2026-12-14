@@ -41,6 +41,8 @@ import {
   PublishJobRejectedError,
 } from "./marketplace";
 import { planPayout } from "./payout-summary";
+import { recordPayoutResult } from "./payout-result";
+import { outstandingRecovery } from "./recovery";
 import { isEvidenceRejectedError } from "./evidence-rejected";
 import { VariationRejectedError } from "./variation-rejected";
 import { CAPTURE_TOLERANCE_MS } from "./photo-capture-time";
@@ -10834,6 +10836,107 @@ describe("advanceToNow / runPayout", () => {
     expect(covered).toHaveLength(2);
     expect(new Set(covered).size).toBe(2);
     expect(new Set(covered)).toEqual(new Set(allPayableIds));
+  });
+
+  // #1311：failed 状态由登记引入（纯函数层的用例在 payout-batch.test.ts），
+  // 这里端到端走一遍：登记失败 → 钱退回 PAYABLE → 再 runPayout 重新入批。
+  /** 建一批并登记为失败：应付 10_000、欠 Recovery 8_000 → 行金额 5_000、扣回 5_000。 */
+  async function failedFirstLine(marketplace: Marketplace, repo: InMemoryRepository, clock: FakeClock) {
+    await bankedWorker(repo, "w1");
+    await acceptedJob(marketplace, "r1", "w1");
+    await oweRecovery(repo, "w1", 8_000);
+    const first = await marketplace.runPayout("op-1");
+    const line = (await marketplace.getPayoutBatch(first.id))!.lines[0]!;
+    expect(line).toMatchObject({
+      workerId: "w1",
+      amount: 5_000,
+      recovered: 5_000,
+      status: "pending",
+    });
+    expect(line.payableEntryIds).toHaveLength(1);
+
+    const registered = await recordPayoutResult(
+      { repo, now: () => clock.now() },
+      {
+        lineId: line.id,
+        outcome: "failed",
+        reason: "Account closed",
+        operatorId: "op-2",
+      },
+    );
+    // 登记落在只追加的登记表里，行变成失败
+    expect(await repo.listPayoutLineResults()).toEqual([registered]);
+    // 登记后应付与未结 Recovery 都回到建批前
+    const ledger = await marketplace.getLedger();
+    expect(balances(ledger).get("PAYABLE:w1")).toBe(10_000);
+    expect(outstandingRecovery(ledger, "w1")).toBe(8_000);
+    // 账本最后两条是退回：行金额退回应付、扣回的 Recovery 反记
+    const reversalIds = ledger.slice(-2).map((entry) => entry.id);
+    expect(
+      ledger.slice(-2).map((entry) => [entry.from, entry.to, entry.amount]),
+    ).toEqual([
+      ["PAYOUT_PENDING:w1", "PAYABLE:w1", 5_000],
+      ["RECOVERY:w1", "PAYABLE:w1", 5_000],
+    ]);
+    return { line, reversalIds };
+  }
+
+  it("一行登记为失败、钱退回 PAYABLE 后再 runPayout：原条目和两条退回条目重新入批，金额按恢复后的余额重算（#1311）", async () => {
+    const { marketplace, repo, clock } = await setup();
+    const { line, reversalIds } = await failedFirstLine(marketplace, repo, clock);
+
+    clock.advance(60 * 60 * 1000);
+    const second = await marketplace.runPayout("op-3");
+
+    // 旧行仍是失败；新批次给 w1 生成新的待转账户
+    const lines = await marketplace.listPayoutLines();
+    expect(lines.map((l) => [l.id, l.status])).toEqual([
+      [line.id, "failed"],
+      [expect.any(String), "pending"],
+    ]);
+    const newLine = lines[1]!;
+    // 新行覆盖原验收条目和两条退回条目（按账本顺序）
+    expect(newLine.payableEntryIds).toEqual([
+      ...line.payableEntryIds,
+      ...reversalIds,
+    ]);
+    expect(newLine.payableEntryIds).toEqual(
+      await entryIdsTo(marketplace, "PAYABLE:w1"),
+    );
+    // 金额按恢复后的 PAYABLE（10_000）和未结 Recovery（8_000）重算：扣回 5_000、实付 5_000
+    expect(newLine).toMatchObject({
+      workerId: "w1",
+      amount: 5_000,
+      recovered: 5_000,
+    });
+    const ledger = await marketplace.getLedger();
+    expect(balances(ledger).get("PAYABLE:w1")).toBe(0);
+    expect(balances(ledger).get("PAYOUT_PENDING:w1")).toBe(5_000);
+    expect(outstandingRecovery(ledger, "w1")).toBe(3_000);
+  });
+
+  it("重新入批的行按登记失败之后的余额重算：退回后又验收了一单时扣回补足欠款、实付相应变多（#1311）", async () => {
+    const hour = 60 * 60 * 1000;
+    const { marketplace, repo, clock } = await setup();
+    await failedFirstLine(marketplace, repo, clock);
+
+    clock.advance(hour);
+    await acceptedJob(marketplace, "r2", "w1");
+    const second = await marketplace.runPayout("op-3");
+
+    // PAYABLE 20_000、未结 Recovery 8_000：扣回 min(8_000, 20_000 × 50%) = 8_000，实付 12_000
+    const newLine = (await marketplace.getPayoutBatch(second.id))!.lines[0]!;
+    expect(newLine).toMatchObject({
+      workerId: "w1",
+      amount: 12_000,
+      recovered: 8_000,
+      status: "pending",
+    });
+    expect(newLine.payableEntryIds).toHaveLength(4);
+    const ledger = await marketplace.getLedger();
+    expect(balances(ledger).get("PAYABLE:w1")).toBe(0);
+    expect(balances(ledger).get("PAYOUT_PENDING:w1")).toBe(12_000);
+    expect(outstandingRecovery(ledger, "w1")).toBe(0);
   });
 });
 
