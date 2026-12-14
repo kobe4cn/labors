@@ -1,0 +1,1 @@
+ALTER TABLE "payout_line_results" ADD CONSTRAINT "payout_line_results_payout_line_id_unique" UNIQUE("payout_line_id");

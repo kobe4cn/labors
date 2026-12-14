@@ -375,9 +375,9 @@ describePg("迁移", () => {
     await truncateAll(pool);
   });
 
-  // payout_line_results 的只追加触发器与 outcome / 原因 CHECK（#1311，触发器
-  // 在迁移 0056 里手写，不进 snapshot，只能靠用例锁住）。
-  it("payout_line_results 只允许插入：改写与移除都被拒绝；outcome 与原因搭配由 CHECK 兜底", async () => {
+  // payout_line_results 用例的造数（原生 SQL，不经仓库层）：一名 Worker、
+  // 一名财务 Operator、批次 plr-payout 与它的一行 plr-line。
+  async function insertPayoutLineFixture(): Promise<void> {
     await pool.query(
       `INSERT INTO users (id, phone, role, created_at) VALUES
          ('plr-migration-worker', '+64219992011', 'worker', now()),
@@ -391,13 +391,25 @@ describePg("迁移", () => {
       `INSERT INTO payout_lines (id, payout_id, line_no, worker_id, amount, recovered, account_name, account_number, payable_entry_ids, status)
        VALUES ('plr-line', 'plr-payout', 1, 'plr-migration-worker', 100, 0, 'A', '01-0123-4567890-12', '[]'::jsonb, 'paid')`,
     );
-    const insert = (id: string, outcome: string, reason: string | null) =>
-      pool.query(
-        `INSERT INTO payout_line_results (id, payout_line_id, outcome, reason, operator_id, at)
-         VALUES ($1, 'plr-line', $2, $3, 'plr-migration-operator', now())`,
-        [id, outcome, reason],
-      );
-    await insert("plr-paid", "paid", null);
+  }
+
+  /** 给批次行 plr-line 插一条登记，操作人是上面的财务 Operator。 */
+  const insertLineResult = (
+    id: string,
+    outcome: string,
+    reason: string | null,
+  ) =>
+    pool.query(
+      `INSERT INTO payout_line_results (id, payout_line_id, outcome, reason, operator_id, at)
+       VALUES ($1, 'plr-line', $2, $3, 'plr-migration-operator', now())`,
+      [id, outcome, reason],
+    );
+
+  // payout_line_results 的只追加触发器与 outcome / 原因 CHECK（#1311，触发器
+  // 在迁移 0056 里手写，不进 snapshot，只能靠用例锁住）。
+  it("payout_line_results 只允许插入：改写与移除都被拒绝；outcome 与原因搭配由 CHECK 兜底", async () => {
+    await insertPayoutLineFixture();
+    await insertLineResult("plr-paid", "paid", null);
     await expect(
       pool.query(
         "UPDATE payout_line_results SET outcome = 'failed', reason = 'x' WHERE id = 'plr-paid'",
@@ -406,19 +418,50 @@ describePg("迁移", () => {
     await expect(
       pool.query("DELETE FROM payout_line_results WHERE id = 'plr-paid'"),
     ).rejects.toThrow(/append-only/);
-    await expect(insert("plr-paid-reason", "paid", "x")).rejects.toThrow(
+    await expect(insertLineResult("plr-paid-reason", "paid", "x")).rejects.toThrow(
       /payout_line_results_reason_check/,
     );
     await expect(
-      insert("plr-failed-no-reason", "failed", null),
+      insertLineResult("plr-failed-no-reason", "failed", null),
     ).rejects.toThrow(/payout_line_results_reason_check/);
-    await expect(insert("plr-bad-outcome", "pending", null)).rejects.toThrow(
+    await expect(insertLineResult("plr-bad-outcome", "pending", null)).rejects.toThrow(
       /payout_line_results_(outcome|reason)_check/,
     );
     expect(
       (await pool.query("SELECT id, outcome FROM payout_line_results")).rows,
     ).toEqual([{ id: "plr-paid", outcome: "paid" }]);
     await truncateAll(pool);
+  });
+
+  // payout_line_results.payout_line_id 的 UNIQUE（#1393）：一行只登记一次。
+  // 走 core / 仓库层时条件更新先挡下重复登记，碰不到这条约束；绕过它们
+  // 直接写库时由它兜底。迁移 0059 由 drizzle-kit 按 schema 生成。
+  it("payout_line_results.payout_line_id 唯一：同一个批次行的第二条登记被拒绝（23505），先登记的原样保留", async () => {
+    // 清数据放进 finally：断言失败（第二条登记被放进表）时留下同一个批次行
+    // 的两条登记，下次加这条 UNIQUE 的迁移在本地库上就跑不过。
+    try {
+      await truncateAll(pool);
+      await insertPayoutLineFixture();
+      await insertLineResult("plr-unique-first", "failed", "Account closed");
+      // 第二条其余列都合法（已转账不带原因），只因 payout_line_id 重复被拒。
+      await expect(
+        insertLineResult("plr-unique-second", "paid", null),
+      ).rejects.toMatchObject({
+        code: "23505",
+        constraint: "payout_line_results_payout_line_id_unique",
+      });
+      expect(
+        (
+          await pool.query(
+            "SELECT id, payout_line_id, outcome FROM payout_line_results",
+          )
+        ).rows,
+      ).toEqual([
+        { id: "plr-unique-first", payout_line_id: "plr-line", outcome: "failed" },
+      ]);
+    } finally {
+      await truncateAll(pool);
+    }
   });
 
   // bad_faith_flag_events 的只追加触发器与 action CHECK（#1322，触发器在
