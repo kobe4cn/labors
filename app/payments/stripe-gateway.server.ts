@@ -4,7 +4,9 @@
 // Customer 幂等键与 SetupIntent 不存在的错误分类）。
 // #1010 起由 app/core/marketplace.server.ts 接线：生产配了
 // STRIPE_SECRET_KEY 时用本适配器，收款开关另要求 STRIPE_PUBLISHABLE_KEY
-// 也配了；开发仍用 Fake。
+// 也配了；开发仍用 Fake。#1451 起接线处把可选的 STRIPE_API_BASE 经
+// parseApiBaseUrl 校验后作为 apiBase 传入：配了就把 SDK 的请求发到这个
+// 地址（本机 http 地址给测试替身用），不配用 SDK 的官方地址。
 //
 // charge（改价、加价的补扣）与 payout（真实 Payout，#24）不在 #23 范围内，
 // 调用直接抛错，不做任何替代实现。
@@ -193,11 +195,45 @@ function toPaymentIntentInfo(intent: Stripe.PaymentIntent): PaymentIntentInfo {
 }
 
 /**
+ * 把地址翻成 SDK 的构造配置：只取协议、主机、端口（路径由 SDK 自己拼）。
+ * 端口总是显式给：SDK 不传 port 时固定连 443、不分协议，http 地址没写
+ * 端口（按 URL 的含义是 80）就会被连到 443。
+ */
+function stripeConfigFor(apiBase: URL): Stripe.StripeConfig {
+  const scheme = apiBase.protocol;
+  // parseApiBaseUrl 只放行 http、https：走到这里说明调用方绕过了它。
+  // 不猜成其中一种——猜错就是把带密钥的请求发到另一种传输上。
+  if (scheme !== "http:" && scheme !== "https:") {
+    throw new Error("Stripe API 地址只支持 http 和 https 协议");
+  }
+  const isHttp = scheme === "http:";
+  return {
+    protocol: isHttp ? "http" : "https",
+    host: apiBase.hostname,
+    port: apiBase.port === "" ? (isHttp ? "80" : "443") : apiBase.port,
+  };
+}
+
+/** createStripeGateway 的可选项。 */
+export interface StripeGatewayOptions {
+  /**
+   * SDK 的请求地址（#1451 的 STRIPE_API_BASE）。必须是 parseApiBaseUrl
+   * （app/config/api-base-url.ts）放行的地址：带密钥的请求发到哪里由它
+   * 决定，校验只在那个函数里做，这里不再查。不传用 SDK 的官方地址。
+   */
+  apiBase?: URL;
+}
+
+/**
  * 用给定的 Stripe 密钥建 PaymentGateway。密钥由调用方传入（接线票从
  * 环境读）；这里不读 process.env，也不在模块顶层做任何事。
  */
-export function createStripeGateway(secretKey: string): PaymentGateway {
-  const stripe = new Stripe(secretKey);
+export function createStripeGateway(
+  secretKey: string,
+  options: StripeGatewayOptions = {},
+): PaymentGateway {
+  const apiBase = options.apiBase;
+  const stripe = new Stripe(secretKey, apiBase === undefined ? {} : stripeConfigFor(apiBase));
 
   return {
     async charge() {

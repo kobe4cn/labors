@@ -14,6 +14,8 @@
 //    真实适配器接进内存 marketplace，恶意输入必须在校验阶段拒绝、一次
 //    都不碰网关。同样没配密钥时跳过；校验先行时不会发任何网络请求。
 
+import { createServer } from "node:http";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Stripe from "stripe";
 
@@ -772,6 +774,159 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
 
       expect(read.declineCode).toBeUndefined();
       expect("declineCode" in read).toBe(false);
+    });
+  });
+
+  // #1451：可选的 API 地址（STRIPE_API_BASE，接线处经 parseApiBaseUrl 校验后
+  // 传入）。带密钥的请求发到哪里由它决定，所以两头都要锁住：给了地址，SDK
+  // 的请求确实发到这个地址；没给，SDK 用它自己的默认值（官方地址、https、
+  // 443）。本机 http 地址给自动化测试里的替身用。
+  describe("apiBase（#1451）：SDK 的请求发到给定的地址", () => {
+    const key = "sk_test_1451_api_base";
+
+    /** 替身收到的一个请求：方法、路径、Authorization 头。 */
+    type Received = {
+      method: string | undefined;
+      url: string | undefined;
+      authorization: string | undefined;
+    };
+
+    /** SDK 的 HTTP 客户端被要求发的一个请求：协议、主机、端口、请求行、Authorization。 */
+    type WireCall = {
+      protocol: string;
+      host: string;
+      port: string;
+      path: string;
+      method: string;
+      authorization: unknown;
+    };
+
+    /** SDK 自带的 HTTP 客户端（类型取 SDK 的基类；实例在它的原型上打桩）。 */
+    type SdkHttpClient = typeof Stripe.HttpClient.prototype;
+
+    /** 在 127.0.0.1 的临时端口上起一个 Stripe 替身，记下收到的每一个请求。 */
+    async function startFakeStripe() {
+      const received: Received[] = [];
+      const server = createServer((request, response) => {
+        received.push({
+          method: request.method,
+          url: request.url,
+          authorization: request.headers.authorization,
+        });
+        request.resume();
+        request.on("end", () => {
+          response.writeHead(200, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              id: "pi_1451",
+              object: "payment_intent",
+              status: "succeeded",
+              amount: 5_000,
+              currency: "nzd",
+              metadata: { jobId: "job-1451" },
+              client_secret: "pi_1451_secret",
+            }),
+          );
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("Stripe 替身没有拿到监听端口");
+      }
+      return {
+        apiBase: new URL(`http://127.0.0.1:${address.port}`),
+        received,
+        close: () =>
+          new Promise<void>((resolve, reject) => {
+            // SDK 的连接是 keep-alive：先掐掉空闲连接，close() 的回调才会触发。
+            server.closeAllConnections();
+            server.close((error) => {
+              if (error) reject(error);
+              else resolve();
+            });
+          }),
+      };
+    }
+
+    /**
+     * 给 SDK 自带的 HTTP 客户端打桩（在它的原型上，同上面的离线打桩）：记下
+     * 它要连的协议、主机、端口和请求行，不真发请求，也不依赖网络。
+     */
+    function captureWire(): WireCall[] {
+      const calls: WireCall[] = [];
+      const httpClient: SdkHttpClient = new Stripe(key).getApiField("httpClient");
+      const proto = Object.getPrototypeOf(httpClient) as SdkHttpClient;
+      vi.spyOn(proto, "makeRequest").mockImplementation(async (...args) => {
+        const [host, port, path, method, headers, , protocol] = args;
+        calls.push({ protocol, host, port, path, method, authorization: headers.Authorization });
+        throw new Stripe.errors.StripeAuthenticationError({ message: "打桩：不真发请求" });
+      });
+      return calls;
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("带了 apiBase：请求发到这个地址（GET /v1/payment_intents/<id>，带 Authorization），读回映射后的结果", async () => {
+      const fake = await startFakeStripe();
+      try {
+        const gateway = createStripeGateway(key, { apiBase: fake.apiBase });
+
+        const read = await gateway.getPaymentIntent("pi_1451");
+
+        expect(fake.received).toEqual([
+          {
+            method: "GET",
+            url: "/v1/payment_intents/pi_1451",
+            authorization: `Bearer ${key}`,
+          },
+        ]);
+        expect(read).toEqual({
+          id: "pi_1451",
+          jobId: "job-1451",
+          amount: 5_000,
+          status: "succeeded",
+          clientSecret: "pi_1451_secret",
+        });
+      } finally {
+        await fake.close();
+      }
+    });
+
+    // 不真发请求，只看 SDK 被配置成连哪里：协议、主机、端口逐项比对。
+    it.each([
+      ["不传 apiBase", undefined, "https", "api.stripe.com", "443"],
+      ["https 带端口", new URL("https://stripe-proxy.example:8443"), "https", "stripe-proxy.example", "8443"],
+      ["https 没写端口（默认 443）", new URL("https://stripe-proxy.example"), "https", "stripe-proxy.example", "443"],
+      ["本机 127.0.0.1 带端口", new URL("http://127.0.0.1:4010"), "http", "127.0.0.1", "4010"],
+      ["本机 localhost 没写端口（按 URL 的含义是 80）", new URL("http://localhost"), "http", "localhost", "80"],
+    ])("%s：SDK 连 %s://%s:%s", async (_label, apiBase, protocol, host, port) => {
+      const calls = captureWire();
+      const gateway = createStripeGateway(key, { apiBase });
+
+      await expect(gateway.getPaymentIntent("pi_1451")).rejects.toThrow();
+
+      // 打桩抛的错会被 SDK 当成连接错误并自动重试，所以只看它每一次想连
+      // 哪里：至少发过一次，且每一次都一样。
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls).toEqual(
+        calls.map(() => ({
+          protocol,
+          host,
+          port,
+          path: "/v1/payment_intents/pi_1451",
+          method: "GET",
+          authorization: `Bearer ${key}`,
+        })),
+      );
+    });
+
+    it("apiBase 的协议既不是 http 也不是 https：建网关时就抛错，不猜成其中一种", () => {
+      expect(() => createStripeGateway(key, { apiBase: new URL("ftp://api.stripe.com") })).toThrow(
+        "Stripe API 地址只支持 http 和 https 协议",
+      );
     });
   });
 });
