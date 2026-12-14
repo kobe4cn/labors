@@ -5564,63 +5564,82 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     );
   });
 
-  it("未授权 Member（上限为 NULL）加价：403 paymentNotAuthorized，不扣款、不记账、价格不变、回显输入（#1038 决定 B；页面请求）", async () => {
-    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
-    const { job } = await seedOrgOpenJob(marketplace);
-    const cookie = await memberCookie(commitLogin);
-    const ledgerBefore = (await jobLedger(job.id)).length;
-    const chargesBefore = workerRouteState.gateway!.charges.length;
+  // 页面请求与 .data 请求各测一次（#1038 部分 2 验收标准）：每轮重置
+  // 内存仓库并重新 seed，两轮互不影响。
+  it("未授权 Member（上限为 NULL）加价：403 paymentNotAuthorized，不扣款、不记账、价格不变、回显输入（#1038 决定 B；页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"]) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { job } = await seedOrgOpenJob(marketplace);
+      const cookie = await memberCookie(commitLogin);
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      const chargesBefore = workerRouteState.gateway!.charges.length;
 
-    const result = (await requesterJobDetail.action(
-      formActionArgs(
-        job.id,
-        { intent: "changePrice", price: "130.00" },
-        { Cookie: cookie },
-      ),
-    )) as {
-      data: { fieldErrors: { price: string }; priceValue: string };
-      init: ResponseInit;
-    };
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "130.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as {
+        data: { fieldErrors: { price: string }; priceValue: string };
+        init: ResponseInit;
+      };
 
-    // seedOrgUsers 只把 requester-2 加成普通成员、不设上限：加价是
-    // 权限问题 403（不是 #867 的金额问题 400）。删掉命令层的 0 上限
-    // 或路由层的映射，这里的断言都会变红。
-    expect(result.init.status).toBe(403);
-    expect(result.data.fieldErrors.price).toBe("paymentNotAuthorized");
-    expect(result.data.priceValue).toBe("130.00");
-    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
-    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
-    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+      // seedOrgUsers 只把 requester-2 加成普通成员、不设上限：加价是
+      // 权限问题 403（不是 #867 的金额问题 400）。删掉命令层的 0 上限
+      // 或路由层的映射，这里的断言都会变红。
+      expect(result.init.status, suffix).toBe(403);
+      expect(result.data.fieldErrors.price, suffix).toBe("paymentNotAuthorized");
+      expect(result.data.priceValue, suffix).toBe("130.00");
+      expect((await workerRouteState.repo!.getJob(job.id))!.price, suffix).toBe(
+        12000,
+      );
+      expect(workerRouteState.gateway!.charges, suffix).toHaveLength(
+        chargesBefore,
+      );
+      expect(await jobLedger(job.id), suffix).toHaveLength(ledgerBefore);
+    }
   });
 
-  it("已授权 Member 加价超本人上限：400 paymentLimitExceeded（.data 请求同码），不扣款、不记账、价格不变、回显输入（#867）", async () => {
-    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
-    const { org, job } = await seedOrgOpenJob(marketplace);
-    // 先授权：上限比新总额（130.00 + 680 = 13680）少 1 分。
-    await workerRouteState
-      .repo!.setOrganizationMemberPaymentLimit(org.id, "requester-2", 13_679);
-    const cookie = await memberCookie(commitLogin);
-    const ledgerBefore = (await jobLedger(job.id)).length;
-    const chargesBefore = workerRouteState.gateway!.charges.length;
+  it("已授权 Member 加价超本人上限：400 paymentLimitExceeded，不扣款、不记账、价格不变、回显输入（#867；页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"]) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { org, job } = await seedOrgOpenJob(marketplace);
+      // 先授权：上限比新总额（130.00 + 680 = 13680）少 1 分。
+      await workerRouteState
+        .repo!.setOrganizationMemberPaymentLimit(org.id, "requester-2", 13_679);
+      const cookie = await memberCookie(commitLogin);
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      const chargesBefore = workerRouteState.gateway!.charges.length;
 
-    const result = (await requesterJobDetail.action(
-      formActionArgs(
-        job.id,
-        { intent: "changePrice", price: "130.00" },
-        { Cookie: cookie },
-        `http://x/requester/jobs/${job.id}?_data=routes%2Frequester.jobs.%24jobId`,
-      ),
-    )) as {
-      data: { fieldErrors: { price: string }; priceValue: string };
-      init: ResponseInit;
-    };
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "130.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as {
+        data: { fieldErrors: { price: string }; priceValue: string };
+        init: ResponseInit;
+      };
 
-    expect(result.init.status).toBe(400);
-    expect(result.data.fieldErrors.price).toBe("paymentLimitExceeded");
-    expect(result.data.priceValue).toBe("130.00");
-    expect((await workerRouteState.repo!.getJob(job.id))!.price).toBe(12000);
-    expect(workerRouteState.gateway!.charges).toHaveLength(chargesBefore);
-    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+      expect(result.init.status, suffix).toBe(400);
+      expect(result.data.fieldErrors.price, suffix).toBe("paymentLimitExceeded");
+      expect(result.data.priceValue, suffix).toBe("130.00");
+      expect((await workerRouteState.repo!.getJob(job.id))!.price, suffix).toBe(
+        12000,
+      );
+      expect(workerRouteState.gateway!.charges, suffix).toHaveLength(
+        chargesBefore,
+      );
+      expect(await jobLedger(job.id), suffix).toHaveLength(ledgerBefore);
+    }
   });
 
   it("Member 取消：302 回本页，Job 变 cancelled、账本记整单退款（onBehalfOf）", async () => {
