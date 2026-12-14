@@ -451,6 +451,57 @@ describe("/operator/recoveries action：门禁", () => {
     });
   });
 
+  // 坏表单也必须先 403：路由层的财务门禁在表单校验之前（跨站 → 权限 →
+  // 表单）。合法表单会被命令层 denyIfNotFinance 兜住，锁不住路由层门禁，
+  // 所以这里专门提交坏表单——门禁漏掉时会拿到 400 加字段错误而不是 403。
+  it.each(
+    [
+      ["Worker", () => createUserAndLogin("worker-1", "+64210000002", "worker")],
+      [
+        "Requester",
+        () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+      ],
+      [
+        "general Operator",
+        () => createOperator("operator-2", "+64210000005", "general"),
+      ],
+      [
+        "未设权限的 Operator",
+        () => createOperator("operator-none", "+64219941099"),
+      ],
+    ].flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].flatMap((url) =>
+        [
+          ["未知 intent", { intent: "bogus" }],
+          ["空原因", { reason: "" }],
+        ].map(
+          ([formLabel, fields]) =>
+            [label, url, formLabel, login, fields] as const,
+        ),
+      ),
+    ),
+  )(
+    "%s 请求 %s 提交坏表单（%s）：仍是 403，不写库",
+    async (_label, url, _formLabel, login, fields) => {
+      const { operatorRecoveries } = await loadRoutes();
+      await seedDebt();
+      const cookie = await (login as () => Promise<string>)();
+
+      await withoutWrite(async () => {
+        const caught = await catchThrown(() =>
+          operatorRecoveries.action(
+            actionArgs(
+              recoveryForm(fields as Parameters<typeof recoveryForm>[0]),
+              { Cookie: cookie },
+              { url: url as string },
+            ),
+          ),
+        );
+        expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+      });
+    },
+  );
+
   // 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
   // 不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏
   // 数据）。requireOperator 必须严格比较 "finance"，大小写 / 空白 /
