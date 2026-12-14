@@ -6,7 +6,7 @@
 // priorityUntil 即公开。
 import { describe, expect, it } from "vitest";
 
-import { openPhaseAccess } from "./open-phase-access";
+import { minutesUntilOpen, openPhaseAccess } from "./open-phase-access";
 import type { JobOpenPhase } from "./ports/open-phase";
 
 const NOW = new Date("2027-01-10T08:00:00.000Z");
@@ -88,5 +88,58 @@ describe("openPhaseAccess", () => {
     expect(openPhaseAccess(both, FAVORITE_UNTIL, NOT_FAVORITE)).toEqual({
       kind: "open",
     });
+  });
+});
+
+// minutesUntilOpen（#744）：到 opensAt 的剩余分钟数向上取整，最小 1
+//（剩 60 秒整也是 1；跨过 60 秒一秒就算 2）。时刻恰好等于 opensAt
+// 不在本函数的职责内——waiting 的判定（now < priorityUntil）已在
+// openPhaseAccess 做完；但渲染时刻可能晚于判定时刻，剩余 ≤ 0 仍钉成 1。
+describe("minutesUntilOpen", () => {
+  it("剩 30 秒：向上取整为 1", () => {
+    expect(
+      minutesUntilOpen(
+        new Date("2027-01-10T08:00:30.000Z"),
+        new Date("2027-01-10T08:00:00.000Z"),
+      ),
+    ).toBe(1);
+  });
+
+  it("剩 60 秒整：1", () => {
+    expect(
+      minutesUntilOpen(
+        new Date("2027-01-10T08:01:00.000Z"),
+        new Date("2027-01-10T08:00:00.000Z"),
+      ),
+    ).toBe(1);
+  });
+
+  it("剩 61 秒：2", () => {
+    expect(
+      minutesUntilOpen(
+        new Date("2027-01-10T08:01:01.000Z"),
+        new Date("2027-01-10T08:00:00.000Z"),
+      ),
+    ).toBe(2);
+  });
+
+  it("剩 10 分钟：10", () => {
+    expect(
+      minutesUntilOpen(
+        new Date("2027-01-10T08:10:00.000Z"),
+        new Date("2027-01-10T08:00:00.000Z"),
+      ),
+    ).toBe(10);
+  });
+
+  it("已到或已过 opensAt（客户端时钟偏快、页面停留过了窗口）：仍是 1，不出现 0 或负数", () => {
+    const opensAt = new Date("2027-01-10T08:00:00.000Z");
+    expect(minutesUntilOpen(opensAt, opensAt)).toBe(1);
+    expect(
+      minutesUntilOpen(opensAt, new Date("2027-01-10T08:00:05.000Z")),
+    ).toBe(1);
+    expect(
+      minutesUntilOpen(opensAt, new Date("2027-01-10T08:03:00.000Z")),
+    ).toBe(1);
   });
 });
