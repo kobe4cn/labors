@@ -4451,9 +4451,24 @@ test.describe.serial("主链路", () => {
       page.getByText("No messages in this assignment."),
     ).toBeVisible();
 
+    // #1212：裁决状态区块（只读）。这一单还没有 Dispute 记录：未裁决，
+    // 区块里没有提交 / 确认留痕行。
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(
+      page.getByRole("heading", { name: "Ruling status" }),
+    ).toBeVisible();
+    await expect(rulingCard.getByText("Not ruled")).toBeVisible();
+    await expect(rulingCard.getByText("Submitted by")).toHaveCount(0);
+    await expect(rulingCard.getByText("Confirmed by")).toHaveCount(0);
+
     // zh-CN：区块标题与空态变中文，Dispute / Variation 保留英文；
     // 断言完切回 en，不把语言偏好漏给后面的用例。
     await switchLang(page, "zh-CN", `/operator/disputes/${disputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { level: 2, name: "裁决状态" }),
+    ).toBeVisible();
     await expect(
       page.getByRole("heading", { level: 2, name: "完工凭证" }),
     ).toBeVisible();
@@ -4527,6 +4542,23 @@ test.describe.serial("主链路", () => {
     // disputed 单由 Operator 下 Rework（夹具直调命令）→ Worker 重交证据
     // 回到待验收（reworkSubmitted）。
     await orderRework("operator-1", disputeAssignmentId);
+
+    // #1212：Rework 留痕后证据页的裁决状态区块显示已要求 Rework，提交人
+    // 是打回人 Operator 1，确认人、确认时间都还是「—」（重交证据不改变
+    // Dispute 记录，区块只读）。
+    const operatorEvidence = operatorPage!;
+    await operatorEvidence.goto(`/operator/disputes/${disputeAssignmentId}`);
+    const rulingCard = operatorEvidence
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(
+      operatorEvidence.getByRole("heading", { name: "Ruling status" }),
+    ).toBeVisible();
+    await expect(rulingCard.getByText("Rework ordered")).toBeVisible();
+    await expect(rulingCard.getByText("Submitted by")).toBeVisible();
+    await expect(rulingCard.getByText("Operator 1")).toBeVisible();
+    await expect(rulingCard.getByText("—", { exact: true })).toHaveCount(2);
+
     await submitEvidence("worker-1", disputeAssignmentId);
 
     const page = requesterPage!;
