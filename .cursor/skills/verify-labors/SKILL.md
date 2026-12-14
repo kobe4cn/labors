@@ -70,7 +70,7 @@ bash .cursor/skills/verify-labors/scripts/drive-marketplace.sh
 bash .cursor/skills/verify-labors/scripts/drive-photo.sh
 ```
 
-`drive-otp.sh` opens `/login` in that Chrome and submits a phone number. The code is the `[sms]` line in the dev log. `drive-marketplace.sh` and `drive-photo.sh` still record that `/dev/requester` is 404. Their service half uses `node_modules/.bin/tsx` to call the public module against the verify database or a scratch directory under `state/`. Payment is `FakePaymentGateway` because the repo has no live payment gateway. S3 is not called. The Service Fee rate is not defined by the app (ADR 0004); the marketplace drive injects `Math.floor(price * 0.1)` and checks the two ledger lines that `publishJob` writes for that function.
+`drive-otp.sh` opens `/login` in that Chrome and submits a phone number. The code is the `[sms]` line in the dev log. `drive-marketplace.sh` and `drive-photo.sh` still record that `/dev/requester` is 404. Their service half uses `node_modules/.bin/tsx` to call the public module against the verify database or a scratch directory under `state/`. Payment is `FakePaymentGateway` because the repo has no live payment gateway. S3 is not called. The marketplace drive publishes the Job in the `house-cleaning` Category; the Service Fee is computed from the rate snapshotted on the Job at publish time (`serviceFeeFor`), and the drive checks the two ledger lines that `publishJob` writes (`Secured Amount` and `Service Fee`).
 
 Recipes and gotchas: `features/README.md`.
 

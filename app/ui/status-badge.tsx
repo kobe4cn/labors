@@ -24,8 +24,11 @@ type Tone = "info" | "warning" | "success" | "destructive" | "neutral";
 
 // MASTER.md 第 8 节：evidenceSubmitted 是 warning（等 Requester 验收），
 // cancelled / expired / rejected 同为 destructive / x-circle，
-// disputed 是 destructive / alert-triangle。withdrawn（免责退出）是 Worker
-// 依规则退出、不算过错，用 neutral 灰色 / x-circle（用户定，2026-12-12）。
+// disputed 是 destructive / alert-triangle。withdrawn 是 Worker 依规则
+// 退出（免责退出）、不算过错，用 neutral 灰色 / x-circle（用户定，
+// 2026-12-12）。#963 起免责退出的 Job 同事务转 cancelled：Requester 侧
+// 列表与详情的徽章显示 cancelled，withdrawn 徽章只剩 Worker 侧的
+// Assignment 视图和 #1064 之前的旧数据在用。
 // pendingPayment（#580）是 warning（等支付结果）、paymentFailed（#580）
 // 是 destructive。
 const STATUS_META: Record<BadgeStatus, { tone: Tone; Icon: IconComponent }> = {
