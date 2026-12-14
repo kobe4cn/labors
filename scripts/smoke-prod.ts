@@ -603,8 +603,10 @@ async function checkAddressLeak(port: number): Promise<void> {
       // Job 列表页（#839，运营人工核对 1a）与详情页（#706）。
       "/operator/jobs",
       `/operator/jobs/${job.id}`,
-      // Dispute 列表页（#1210，Dispute 7a/10）：只读，门禁一并挡非 Operator。
+      // Dispute 列表页（#1210，Dispute 7a/10）与证据页（#1211，7b/10）：
+      // 只读，门禁一并挡非 Operator。
       "/operator/disputes",
+      "/operator/disputes/x",
       "/worker",
       "/worker/jobs",
       `/worker/jobs/${job.id}`,
@@ -847,6 +849,8 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
       { path: "/worker/assignments/%00", session: workerSession, expectedPost: 405 },
       // Operator Job 详情（#706）：没有 action，POST 由框架回 405。
       { path: "/operator/jobs/%00", session: operatorSession, expectedPost: 405 },
+      // Operator Dispute 证据页（#1211）：没有 action，POST 由框架回 405。
+      { path: "/operator/disputes/%00", session: operatorSession, expectedPost: 405 },
     ];
     for (const { path, session, expectedPost } of paths) {
       const page = await getUrl(port, path, { Cookie: session });
