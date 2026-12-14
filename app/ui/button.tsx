@@ -49,7 +49,13 @@ export type ButtonAsLink = ButtonBaseProps &
 
 export type ButtonProps = ButtonAsButton | ButtonAsLink;
 
-function buttonClasses(variant: Variant, size: Size, off: boolean): string {
+/** 按钮外观的类名串：给不是 <button> / <Link> 却要长成按钮的元素用
+ * （如 ./camera-photo-input 里关联 file input 的 <label>）。 */
+export function buttonClasses(
+  variant: Variant,
+  size: Size,
+  off: boolean,
+): string {
   return [
     BASE_CLASS,
     VARIANT_CLASS[variant],

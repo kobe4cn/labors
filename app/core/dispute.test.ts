@@ -583,6 +583,17 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     );
   });
 
+  // #1210（Operator Dispute 列表页）：门面把 store.listAll 原样转发，
+  // 列表页按插入顺序拿到全部记录、固定查库一次。
+  it("listAll 转发 store：返回全部记录，没有时返回空数组", async () => {
+    const { disputes } = await setup();
+    expect(await disputes.listAll()).toEqual([]);
+
+    const { disputes: withRecord, assignmentId } = await disputedCtx();
+    const record = await withRecord.ensure(assignmentId);
+    expect(await withRecord.listAll()).toEqual([record]);
+  });
+
   it("recordRaise：上传说明照片并把 raisedBy、statement、photoRefs 写进记录（#657 验收标准 1）", async () => {
     const { disputes, photos, job, assignmentId } = await disputedCtx();
     expect(await disputes.get(assignmentId)).toBeUndefined();

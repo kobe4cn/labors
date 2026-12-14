@@ -8,6 +8,7 @@ import {
   nonStrings,
   slashBackslash,
 } from "../test/malicious-inputs";
+import { AdditionalBonusDuplicateError } from "./additional-bonus";
 import { PRESET_CATEGORIES, snapshotOf } from "./category";
 import { PRESET_CREDENTIAL_TYPES } from "./credential-type";
 import type { NewLedgerEntry } from "./ledger";
@@ -3669,6 +3670,87 @@ export function repositoryContract(
       expect(entry.jobId).toBeUndefined();
       expect(entry.memo).toContain(bonus.id);
       expect(entry.at).toEqual(PUBLISHED_AT);
+    });
+
+    // 幂等键（#1222）：同一非空键第二次抛 AdditionalBonusDuplicateError，
+    // 第二笔整体回滚（记录和账本都不留）；Bonus 记录条数 port 上没有
+    // 读取接口，fake 侧在 app/core/fakes.test.ts、PG 侧在
+    // app/db/postgres-repository.test.ts 各测各的。
+    it("recordAdditionalBonus 同一 idempotencyKey 第二次抛 AdditionalBonusDuplicateError；账本仍只有第一笔", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234600",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234601",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      const input = {
+        workerId: worker.id,
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+        idempotencyKey: "bonus-2026-W51-worker",
+      };
+
+      const first = await repo.recordAdditionalBonus(input);
+      await expect(
+        repo.recordAdditionalBonus(input),
+      ).rejects.toBeInstanceOf(AdditionalBonusDuplicateError);
+
+      // 第二笔整体回滚：账本仍只有一条，memo 是第一笔的记录 id
+      const entries = await repo.listLedgerEntries();
+      expect(entries).toHaveLength(1);
+      expect(entries[0].memo).toContain(first.bonus.id);
+    });
+
+    it("recordAdditionalBonus 不带幂等键（undefined / null）互不冲突，各记一笔", async () => {
+      const worker = await repo.createUser({
+        phone: "+64211234602",
+        role: "worker",
+      });
+      const operator = await repo.createUser({
+        phone: "+64211234603",
+        role: "operator",
+        operatorPermission: "finance",
+      });
+      const base = {
+        workerId: worker.id,
+        amount: 4_500,
+        reason: "Tier: senior, weekly reward",
+        operatorId: operator.id,
+        at: PUBLISHED_AT,
+      };
+
+      const withoutKey = await repo.recordAdditionalBonus(base);
+      const withNull = await repo.recordAdditionalBonus({
+        ...base,
+        idempotencyKey: null,
+      });
+      expect(withNull.bonus.id).not.toBe(withoutKey.bonus.id);
+      // 连续两次同为 undefined / 同为 null 也互不冲突（查重漏了
+      // 「键为空不查」时，两个 undefined 会被当成同一个键）
+      const withoutKeyAgain = await repo.recordAdditionalBonus(base);
+      const withNullAgain = await repo.recordAdditionalBonus({
+        ...base,
+        idempotencyKey: null,
+      });
+      expect(
+        new Set([
+          withoutKey.bonus.id,
+          withNull.bonus.id,
+          withoutKeyAgain.bonus.id,
+          withNullAgain.bonus.id,
+        ]).size,
+      ).toBe(4);
+
+      // 不带键的记录不带 idempotencyKey 属性（toEqual 忽略 undefined
+      // 不忽略 null，两边适配器一致才过）
+      expect(withoutKey.bonus).not.toHaveProperty("idempotencyKey");
+      expect(withNull.bonus).not.toHaveProperty("idempotencyKey");
+      expect(await repo.listLedgerEntries()).toHaveLength(4);
     });
 
     it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {
