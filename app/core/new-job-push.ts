@@ -7,8 +7,11 @@
 // 调用方保证 Job 已发布。4/5（#650）加上 Worker 的免打扰时段与每日
 // 短信上限：免打扰命中的直接丢弃（不补发也不记录），上限由
 // claimJobPush 的当日计数挡住。#881 再加一道 Credential 过滤：缺所需
-// 有效 Credential 的 Worker 不推（与可抢列表、Grab 同口径），选人条件
-// 集中在 shouldPush，后续的过滤（如 #875 的 Block）直接加在那里。
+// 有效 Credential 的 Worker 不推（与可抢列表、Grab 同口径）。#652 拆
+// 1/3（#1229）再加开放阶段资格：按推送时刻所处阶段筛，只推有资格
+// Grab 的 Worker（openPhaseAccessFor 同口径，public 阶段或没有阶段
+// 记录的照旧推所有匹配 Worker）。选人条件集中在 shouldPush，后续的
+// 过滤（如 #875 的 Block）直接加在那里。
 //
 // 本模块静态 import worker-visibility（连带 nz-suburbs 约 234KB 数据表）：
 // 会打进前端包的模块（app/core/marketplace/jobs.ts 等）不要静态 import
@@ -16,6 +19,7 @@
 import { localDayKey } from "../i18n/datetime";
 import { validCredentialTypeIdsFor } from "./credential";
 import { missingCredentials } from "./credential-requirement";
+import { isOpenForWorkerAt } from "./open-phase-eligibility";
 import type {
   Clock,
   Job,
@@ -23,6 +27,7 @@ import type {
   Repository,
   WorkerProfile,
 } from "./ports";
+import type { JobOpenPhase, RequesterMarkKind } from "./ports/open-phase";
 import { isInQuietHours } from "./quiet-hours";
 import { isJobVisibleToWorker } from "./worker-visibility";
 
@@ -34,15 +39,18 @@ export const NEW_JOB_PUSH_DAILY_LIMIT = Number.POSITIVE_INFINITY;
 
 /**
  * 候选判定（#881 起集中在这）：Requester 本人、可见性、免打扰三道内存
- * 判断，加上 Credential 的查库过滤，都通过才值得抢推送名额。内存判断
- * 在前，只有全过的 Worker 才查库（N+1 只发生在 Job 有 Credential 要求
- * 时）；#875 的 Block 过滤之后直接加在这里，不另写一套。
+ * 判断，加上 Credential、开放阶段资格两道查库过滤，都通过才值得抢推送
+ * 名额。内存判断在前，只有全过的 Worker 才查库（N+1 只发生在 Job 有
+ * Credential 要求、或处于 Priority Window 且 Worker 不是 Favorite 时）；
+ * #875 的 Block 过滤之后直接加在这里，不另写一套。
  */
 async function shouldPush(
   deps: { repo: Repository },
   job: Job,
   profile: WorkerProfile,
   now: Date,
+  phase: JobOpenPhase | undefined,
+  mark: RequesterMarkKind | undefined,
 ): Promise<boolean> {
   // Job 的 Requester 自己不推（哪怕资料匹配）。
   if (profile.userId === job.requesterId) return false;
@@ -63,23 +71,52 @@ async function shouldPush(
     );
     if (missingCredentials(required, valid).length > 0) return false;
   }
-  return true;
+  // 开放阶段资格（#652 拆 1/3）：与可抢列表、Grab 的
+  // openPhaseAccessFor 同口径，只有 open 才推（hidden、waiting 都不
+  // 推）。按推送时刻判断而不是发布时刻——推送在付款确认后的调度轮里
+  // 才做，那时可能已过了 Favorite 专属期。放在最后：只有过了前面几道
+  // 过滤的 Worker 才去查 Tier（Priority Window 内非 Favorite 每人
+  // 3 次库查）。
+  return isOpenForWorkerAt(deps.repo, phase, mark, profile.userId, now);
 }
 
 /**
- * 给一个已发布的 Job 推送新 Job 通知：可见性判定通过的 Worker 每人
- * 一条 newJobAvailable。返回实际发出的条数（去重、失败跳过的不计）。
+ * 给一个已发布的 Job 推送新 Job 通知：可见性判定通过、且在推送时刻
+ * 所处开放阶段里有资格 Grab 的 Worker 每人一条 newJobAvailable（#652
+ * 拆 1/3）。阶段与 Requester 标记在循环前各查一次（整轮共用一份），
+ * 标记转成 Map 按 Worker 取。返回实际发出的条数（去重、失败跳过的
+ * 不计）。
  */
 export async function pushNewJob(
   deps: { repo: Repository; notifier: Notifier; clock: Clock },
   job: Job,
 ): Promise<number> {
-  const profiles = await deps.repo.listWorkerProfiles();
+  const [profiles, phase, marks] = await Promise.all([
+    deps.repo.listWorkerProfiles(),
+    deps.repo.getJobOpenPhase(job.id),
+    // 标记的 owner 与 marketplace.requesterMarkFor(job.requesterId, …)
+    // 同口径（ADR 0007）。
+    deps.repo.listRequesterMarks(job.requesterId),
+  ]);
+  const markByWorker = new Map(
+    marks.map((mark) => [mark.workerId, mark.kind] as const),
+  );
   let sent = 0;
   for (const profile of profiles) {
     try {
       const now = deps.clock.now();
-      if (!(await shouldPush(deps, job, profile, now))) continue;
+      if (
+        !(await shouldPush(
+          deps,
+          job,
+          profile,
+          now,
+          phase,
+          markByWorker.get(profile.userId),
+        ))
+      ) {
+        continue;
+      }
       const claimed = await deps.repo.claimJobPush({
         jobId: job.id,
         workerId: profile.userId,

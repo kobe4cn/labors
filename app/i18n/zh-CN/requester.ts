@@ -179,6 +179,13 @@ const zhCN: Record<keyof typeof enRequester, string> = {
     "新价格与当前价格相同。",
   "requester.jobDetail.changePrice.error.priceIncreaseUnavailable":
     "在线支付尚未开放，暂时不能加价；可以降价或取消工单。",
+  // 以 Organization 名义加价的权限与上限（#1038 决定 B、#867）：403 与
+  // 400 各一条，不显示具体上限金额以外的组织信息。Organization 按术语表
+  // 当专有词。
+  "requester.jobDetail.changePrice.error.paymentNotAuthorized":
+    "你没有使用 Organization 付款方式加价的权限。",
+  "requester.jobDetail.changePrice.error.paymentLimitExceeded":
+    "加价后的总额超过你对 Organization 单张付款的上限。",
   "requester.jobDetail.cancelJob.submit": "取消工单",
   "requester.jobDetail.cancelJob.confirmTitle": "取消这一单",
   // 确认框正文：下面跟 Job 价格与 Service Fee 两行金额（分开展示，ADR 0004）。
