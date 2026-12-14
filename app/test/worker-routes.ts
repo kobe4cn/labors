@@ -36,7 +36,9 @@ import type {
   JobStatus,
   Organization,
   PhotoStore,
+  Repository,
   Translator,
+  WorkerBankAccount,
 } from "../core/ports";
 
 /** repository.server / marketplace.server / translator.server 三个 mock 共享的状态。 */
@@ -228,6 +230,34 @@ export async function saveWorkerProfileFixture(
     categoryIds: PRESET_CATEGORIES.map((c) => c.id),
     equipment: [...EQUIPMENT_IDS],
   });
+}
+
+/**
+ * Worker 收款银行账户样例（#1308，ADR 0015）：runPayout 只给有银行账户
+ * 的 Worker 建批，用到 runPayout 的用例先给 Worker 存一份。账号是合法的
+ * 新西兰格式（虚构），户名 `Worker <workerId>`、账号 7 位那段是
+ * `0000` + workerId 里的数字（左补 0 到 3 位，没有数字是 000），不同
+ * Worker 互不相同。
+ * 用户要先存在（两个仓库都会查）；幂等：已存过时沿用那一份，不覆盖。
+ */
+export async function saveWorkerBankAccountFixture(
+  repo: Pick<Repository, "getWorkerBankAccount" | "saveWorkerBankAccount">,
+  workerId: string,
+  at: Date = new Date("2027-01-10T08:00:00Z"),
+): Promise<WorkerBankAccount> {
+  const existing = await repo.getWorkerBankAccount(workerId);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const digits = workerId.replace(/\D/g, "").padStart(3, "0");
+  return repo.saveWorkerBankAccount(
+    {
+      userId: workerId,
+      accountName: `Worker ${workerId}`,
+      accountNumber: `12-3456-0000${digits}-000`,
+    },
+    at,
+  );
 }
 
 /** 四个测试账号：worker-1 / worker-2 / requester-1 / operator-1（财务）。

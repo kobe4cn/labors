@@ -113,6 +113,60 @@ async function expectPaymentMethodPageForbidden(page: Page, path: string) {
   expect(dataResponse.status()).toBe(403);
 }
 
+/**
+ * #1297：Operator 证据页的照片网格缩略图。照片 <img> 的 alt 是区块标题
+ *（alt），包住它的链接的可访问名也来自这个 alt。断言：图片与链接各
+ * count 个；第 i 个链接的 href 是第 i 张图的原图地址（/photos/<ref>），
+ * 并且在新标签页打开（看完不丢证据页的滚动位置）。调用方保证 page 已
+ * 登录 Operator、停在证据页、界面语言是英文。
+ */
+async function expectThumbnailLinks(page: Page, alt: string, count: number) {
+  const images = page.getByRole("img", { name: alt, exact: true });
+  const links = page.getByRole("link", { name: alt, exact: true });
+  await expect(images).toHaveCount(count);
+  await expect(links).toHaveCount(count);
+  for (let index = 0; index < count; index += 1) {
+    const src = await images.nth(index).getAttribute("src");
+    if (src === null || !src.startsWith("/photos/")) {
+      throw new Error(
+        `「${alt}」第 ${index + 1} 张照片的 src 不是原图地址：${src}`,
+      );
+    }
+    await expect(links.nth(index)).toHaveAttribute("href", src);
+    await expect(links.nth(index)).toHaveAttribute("target", "_blank");
+  }
+}
+
+/**
+ * #1297：缩略图并排成网格、是方形（不再一张一行的大图）。alt 这一组
+ * 照片都是方形，前两张顶边对齐、第二张在右边——调用方只对同一个照片
+ * 组里有两张以上的区块调用（不同打回各是一组，不能跨组比）。
+ */
+async function expectThumbnailGrid(page: Page, alt: string) {
+  const layout = await page
+    .getByRole("img", { name: alt, exact: true })
+    .evaluateAll((imgs) => {
+      const rects = imgs.map((img) => img.getBoundingClientRect());
+      const [first, second] = rects;
+      if (first === undefined || second === undefined) {
+        return null;
+      }
+      return {
+        square: rects.every(
+          (rect) => Math.abs(rect.width - rect.height) < 1,
+        ),
+        sideBySide:
+          second.left > first.left && Math.abs(second.top - first.top) < 1,
+      };
+    });
+  // 至少两张才谈得上「并排」：定位不到就报错，不让断言空过（#1101）。
+  if (layout === null) {
+    throw new Error(`「${alt}」照片不足两张，无法断言并排`);
+  }
+  expect(layout.square).toBe(true);
+  expect(layout.sideBySide).toBe(true);
+}
+
 /** 文件 input 里当前各文件的 lastModified 串（#555 的比对基准）。 */
 function fileInputLastModified(page: Page, selector: string) {
   return page.locator(selector).evaluate((input) =>
@@ -4573,8 +4627,9 @@ test.describe.serial("主链路", () => {
   // #1211（票面 Browser check 1–5）：Operator Dispute 证据页（只读，历史
   // 区块）。同一张 disputed 单：完工证据是重交后的（旧照片在打回的快照
   // 里）；两次打回各带打回照片与旧完工照片；Variation / Dispute 说明 /
-  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。operator-2
-  // 复用上面 Category 用例的登录会话。
+  // 聊天三个空态；zh-CN 区块标题变中文（断言完切回 en）。#1297：三组
+  // 照片都是指向原图的网格缩略图（带 Dispute 照片的点开看原图在 #658
+  // 的用例里）。operator-2 复用上面 Category 用例的登录会话。
   test("Operator Dispute 证据页：完工证据、两次打回（含旧照片）、三个空态（#1211）", async () => {
     const page = operatorPage!;
     await page.goto(`/operator/disputes/${disputeAssignmentId}`);
@@ -4622,6 +4677,19 @@ test.describe.serial("主链路", () => {
         name: "Completion photos at the time of this rejection",
       }),
     ).toHaveCount(4);
+
+    // #1297：照片是网格缩略图——每张 <img> 包在指向原图的链接里（链接
+    // 的可访问名来自图片 alt），链接在新标签页打开；完工证据的 2 张方形
+    // 缩略图并排（不再一张一行）。打回照片分属两次打回、每组一张，不跨
+    // 组比并排。
+    await expectThumbnailLinks(page, "Completion evidence", 2);
+    await expectThumbnailLinks(page, "Rework", 2);
+    await expectThumbnailLinks(
+      page,
+      "Completion photos at the time of this rejection",
+      4,
+    );
+    await expectThumbnailGrid(page, "Completion evidence");
 
     // 有数据的三个区块不显示空态；没有数据的三个显示空态。
     await expect(
@@ -4885,7 +4953,8 @@ test.describe.serial("主链路", () => {
   // 打回一次后 worker-1 带照片发起 Dispute（夹具走真实命令层），照片只在
   // disputes.photo_refs 里，不被任何 Assignment 引用——去掉路由 Dispute
   // 分支的可见性判断，worker-2 那条就会变红。本单 Requester、finance
-  // Operator、别的 Requester 由 app/routes/photos.test.ts 覆盖。
+  // Operator、别的 Requester 由 app/routes/photos.test.ts 覆盖。#1297 起
+  // 同一张照片在 Operator 证据页上按网格缩略图点开看原图，也在这里断言。
   test("Dispute 说明照片：本单 Worker 与 general Operator 200，别的 Worker 404（#658）", async () => {
     const job = await publishE2eJob("requester-1", "E2E dispute photo job");
     const assignment = await grabAndCheckIn("worker-1", job.id);
@@ -4905,6 +4974,34 @@ test.describe.serial("主链路", () => {
 
     const outsider = await worker2Page!.request.get(`/photos/${ref}`);
     expect(outsider.status()).toBe(404);
+
+    // #1297（票面 Browser check）：Dispute 照片在 Operator 证据页上是指向
+    // 原图的缩略图（链接可访问名 = Dispute 说明区块标题，href 就是上面
+    // 200 的那个地址）；点开在新标签页打开原图并解码成功，证据页自己
+    // 留在原处（不丢滚动位置）。
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${assignment.id}`);
+    await expectThumbnailLinks(page, "Dispute statement", 1);
+    const thumbnail = page.getByRole("link", {
+      name: "Dispute statement",
+      exact: true,
+    });
+    await expect(thumbnail).toHaveAttribute("href", `/photos/${ref}`);
+    const opened = page.waitForEvent("popup");
+    await thumbnail.click();
+    const original = await opened;
+    await original.waitForLoadState("load");
+    const origin = new URL(process.env.E2E_BASE_URL!).origin;
+    expect(original.url()).toBe(`${origin}/photos/${ref}`);
+    await expect
+      .poll(() =>
+        original
+          .locator("img")
+          .evaluate((el) => (el as HTMLImageElement).naturalWidth),
+      )
+      .toBeGreaterThan(0);
+    expect(page.url()).toBe(`${origin}/operator/disputes/${assignment.id}`);
+    await original.close();
   });
 
   test.fixme("Requester 在详情页打回（打回按钮尚未开票，可关联 #138）", async () => {});
@@ -5196,16 +5293,38 @@ test.describe.serial("主链路", () => {
 
   // #376（历史行抽屉 + 夹具执行的 Payout）：生产构建没有「执行打款」
   // 按钮（#235 决定 A1：fake 网关不进生产），打款由夹具直调 runPayout
-  //（FakePaymentGateway 转账，真实账本 / payouts 落库）。此前主链路只有
-  // 第一张 Job（12000 分）被验收，worker-1 带 #334 用例记下的 1234 分
-  // Recovery：抽屉里 worker-1 的「实付 + 扣回」= Job 价格，证明验收不扣
-  // Retention（ADR 0004）、扣回只在 Payout 时发生。共享库里别的 PAYABLE
-  // 余额会被同一次 Payout 一起打掉，所以按 worker-1 的名字找行，不断言
-  // Worker 数或合计的绝对值。
-  test("Payout 页：执行一次打款后历史行抽屉按 Worker 显示金额（#376）", async () => {
+  //（真实账本 / 批次落库）。此前主链路只有第一张 Job（12000 分）被验收，
+  // worker-1 带 #334 用例记下的 1234 分 Recovery：批次行里 worker-1 的
+  //「实付 + 扣回」= Job 价格，证明验收不扣 Retention（ADR 0004）、扣回
+  // 只在 Payout 时发生。
+  // #1308 起 runPayout 不调网关，只给有银行账户的 Worker 建「待转账」
+  // 批次、账本记 PAYOUT_PENDING（ADR 0015）：金额按批次行断言（查库）。
+  // 历史行和抽屉还读旧批次的 jsonb lines，按批次行显示由 #1309 做，在
+  // 那之前新批次的历史行是 0 个 Worker（过渡态），这里只断言抽屉开合。
+  test("Payout 页：执行一次打款后生成待转账批次，历史行抽屉可开合（#376、#1308）", async () => {
     const page = operatorPage!;
     // operator-1（finance，#375 用例前已登录；发码 60 秒限频，不再登录）。
-    await runE2ePayout("operator-1");
+    const payout = await runE2ePayout("operator-1");
+
+    // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
+    // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
+    // PAIDOUT（财务登记转账后才转入，#1311）。
+    const lines = (await repo.listPayoutLines()).filter(
+      (line) => line.payoutId === payout.id,
+    );
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      workerId: "worker-1",
+      status: "pending",
+      amount: 10_766,
+      recovered: 1_234,
+    });
+    const workerEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.to === "PAIDOUT:worker-1" || entry.to === "PAYOUT_PENDING:worker-1",
+    );
+    expect(workerEntries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYOUT_PENDING:worker-1", 10_766],
+    ]);
 
     await page.goto("/operator/payouts");
     // 待打款清零：PAYABLE 已全部转出（统计卡第一张；确认按钮与抽屉合计
@@ -5214,8 +5333,8 @@ test.describe.serial("主链路", () => {
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("NZ$0.00");
 
-    // 历史表格新增本次打款的一行；点开后抽屉按 Worker 列金额（抽屉里
-    // 也有表格，行定位限定在历史小节内）。
+    // 历史表格新增本次批次的一行；点开后抽屉能开能关（抽屉里也有
+    // 表格，行定位限定在历史小节内）。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
@@ -5228,10 +5347,6 @@ test.describe.serial("主链路", () => {
     await expect(
       drawer.getByRole("heading", { name: "Payout detail" }),
     ).toBeVisible();
-    const workerLine = drawer.getByRole("row").filter({ hasText: "Worker 1" });
-    // 实付 NZ$107.66（12000 − 1234）+ 扣回 NZ$12.34 = Job 价格 NZ$120.00。
-    await expect(workerLine).toContainText("NZ$107.66");
-    await expect(workerLine).toContainText("NZ$12.34");
 
     // Esc 关抽屉；再点开用关闭按钮关。
     await page.keyboard.press("Escape");
@@ -5777,6 +5892,94 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "en", "/worker/me");
   });
 
+  // #1306（/worker/me 收款银行账户卡片，ADR 0015）：第三张独立表单。
+  // 填户名和账号保存后，卡片只显示户名和掩码、账号输入框清空，整页
+  //（含序列化进 <script> 的 loaderData / actionData）不含完整账号的
+  // 数字段；位数不对时出现格式错误、掩码不变；换账号覆盖旧的；zh-CN
+  // 有对应文案。种子数据没有银行账户，主链路和单跑（-g 过滤）起点
+  // 一致。
+  test("Worker 设置页：收款银行账户卡片保存后只回显掩码，完整账号不进页面（#1306）", async () => {
+    const page = workerPage!;
+    // 自带登录：单跑（-g 过滤）时前置登录用例被跳过（#651 同款）。
+    await login(page, WORKER_PHONE, "/worker/me");
+    await page.goto("/worker/me");
+
+    // 卡片从自己的标题圈出来。
+    const heading = page.getByRole("heading", {
+      name: "Bank account for payouts",
+      exact: true,
+    });
+    const form = heading.locator("xpath=ancestor::form");
+    const accountName = form.getByLabel("Account name", { exact: true });
+    const accountNumber = form.getByLabel("Bank account number", {
+      exact: true,
+    });
+    const bankSave = form.getByRole("button", { name: "Save", exact: true });
+    const mask = page.getByText("12-••••-•••••67-00", { exact: true });
+
+    // 种子没有银行账户：卡片显示「未填写」。
+    await expect(page.getByText("No bank account yet.")).toBeVisible();
+    await expect(mask).toHaveCount(0);
+    await expect(accountNumber).toHaveValue("");
+
+    // 填户名和账号保存：出现保存提示、户名和掩码（各一处），账号
+    // 输入框清空。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-3456-7654367-00");
+    await bankSave.click();
+    await expect(page.getByText("Bank account saved.")).toBeVisible();
+    await expect(mask).toHaveCount(1);
+    await expect(
+      heading.locator("xpath=..").getByText("Test Worker", { exact: true }),
+    ).toBeVisible();
+    await expect(accountNumber).toHaveValue("");
+    // 完整账号的数字段不进页面：上面的可见断言等到 action 完成并重新
+    // 加载之后才读整页源码（含序列化的 loaderData / actionData）。
+    expect(await page.content()).not.toContain("7654367");
+
+    // 刷新后仍是掩码，输入框为空（库里没有原始输入）。
+    await page.reload();
+    await expect(mask).toHaveCount(1);
+    await expect(accountNumber).toHaveValue("");
+    expect(await page.content()).not.toContain("7654367");
+
+    // 位数不对：字段下出现格式错误，掩码不变，不写库。刷新后户名框是空
+    // 的（已存的户名只显示在上方的「已保存」里，不回填），要先重新填。
+    await expect(accountName).toHaveValue("");
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("12-3456-765");
+    await bankSave.click();
+    await expect(
+      form.getByText(
+        "Enter the bank account number as BB-bbbb-AAAAAAA-SSS, for example 00-0000-0000000-000 (digits only).",
+      ),
+    ).toBeVisible();
+    // 户名是合法的：这张表单只报账号格式这一处错。
+    await expect(
+      form.getByText("Enter the account name (1–50 characters)."),
+    ).toHaveCount(0);
+    await expect(mask).toHaveCount(1);
+    await page.reload();
+    await expect(mask).toHaveCount(1);
+
+    // 换一个账号保存：覆盖旧的（2 位后缀规范成 3 位）。
+    await accountName.fill("Test Worker");
+    await accountNumber.fill("06-0901-1234567-02");
+    await bankSave.click();
+    await expect(
+      page.getByText("06-••••-•••••67-02", { exact: true }),
+    ).toBeVisible();
+    await expect(mask).toHaveCount(0);
+
+    // zh-CN：卡片标题显示中文。看完切回 en：后面的用例（#761 等）还在
+    // 断言英文文案，lang cookie 是 context 级的。
+    await switchLang(page, "zh-CN", "/worker/me");
+    await expect(
+      page.getByRole("heading", { name: "收款银行账户", exact: true }),
+    ).toBeVisible();
+    await switchLang(page, "en", "/worker/me");
+  });
+
   // #761（Credential 11b/11，「我的」页的「我的 Credential」链接与提醒
   // 标记）：/worker/me 的 PageHeader 下有「My credentials」链接。主链路
   // 跑到这里 #497 已给 worker-1 造了一条一年后到期的 verified
@@ -6123,7 +6326,7 @@ test.describe.serial("主链路", () => {
   // 与中文 Job（evidenceSubmitted）两张锁定中（#898 的三张放弃单排在
   // 后面，此时还没有；放弃后是 withdrawn，本来也不计入），加上 #839 的
   // operator list going job（checkedIn）一共三张，锁定中 = 36000。
-  test("Worker 收入页：四个数与本人 Payout 记录，别人的金额不出现（#686 拆 1/3）", async () => {
+  test("Worker 收入页：统计卡与 Payout 记录（待转账不算已打款），别人的金额不出现（#686 拆 1/3、#1308）", async () => {
     const page = workerPage!;
     await page.goto("/worker/earnings");
 
@@ -6141,18 +6344,24 @@ test.describe.serial("主链路", () => {
     await expect(cards.nth(0)).toContainText("NZ$1,250.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
+    // 已打款累计按 PAIDOUT 余额算（#1308）：#376 那一批还在「待转账」
+    //（PAYOUT_PENDING），不算已打款，所以是 0。
     await expect(cards.nth(2)).toContainText("Total paid out");
-    await expect(cards.nth(2)).toContainText("NZ$107.66");
+    await expect(cards.nth(2)).toContainText("NZ$0.00");
     await expect(page.getByText("Outstanding Recovery")).toHaveCount(0);
 
-    // Payout 记录：#376 那一批的一行，实付与扣回都显示。
+    // Payout 记录仍读旧批次的 jsonb lines：待转账批次不在这里（按批次行
+    // 显示由 #1314 做），所以是空态（表格里只有一行空态文案）。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
-    const historyRow = historySection.locator("tbody tr");
-    await expect(historyRow).toHaveCount(1);
-    await expect(historyRow.first()).toContainText("NZ$107.66");
-    await expect(historyRow.first()).toContainText("NZ$12.34");
+    await expect(
+      page.getByRole("heading", { name: "Payout history" }),
+    ).toBeVisible();
+    await expect(historySection.locator("tbody tr")).toHaveCount(1);
+    await expect(historySection.getByText("No payouts yet.")).toBeVisible();
+    await expect(page.getByText("NZ$107.66")).toHaveCount(0);
+    await expect(page.getByText("NZ$12.34")).toHaveCount(0);
 
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;

@@ -3,11 +3,13 @@
 // app/core/payout-summary.test.ts），不走 Repository：这里测的是纯函数对
 // 账本快照 / Assignment 状态 / Payout 批次的汇总规则，不测存取。
 // 覆盖（验收 1 的六种情况）：没有任何数据；只有锁定中；Acceptance 后进入
-// 待打款；Payout 之后进入已打款累计、待打款清零；有 Recovery 扣回（余额与
-// 下一次扣回额与 planPayout 一致，没有欠款时为 0）；Dispute 未结案仍计入
-// 锁定中。另测：withdrawn 不计入、SECURED 为 0 的 disputed 不计入、扣回后
-// PAYABLE 为负按 0、payouts 倒序、别人的 Assignment / Payout 行不出现、
-// recovered 缺（老数据）或为 0 时不写这个键。
+// 待打款；runPayout 建批之后进入「转账中」、待打款清零，财务登记转账
+//（PAYOUT_PENDING → PAIDOUT）后进入已打款累计（#1308）；有 Recovery 扣回
+//（余额与下一次扣回额与 planPayout 一致，没有欠款时为 0）；Dispute 未结案
+// 仍计入锁定中。另测：withdrawn 不计入、SECURED 为 0 的 disputed 不计入、
+// 扣回后 PAYABLE 为负按 0、payouts 倒序、别人的 Assignment / Payout 行不
+// 出现、recovered 缺（老数据）或为 0 时不写这个键；已打款累计只看
+// PAIDOUT 余额，待转账的钱不算已打款。
 import { describe, expect, it } from "vitest";
 
 import type { LedgerEntry } from "../core/ledger";
@@ -71,6 +73,7 @@ describe("workerEarnings：验收 1 的六种情况", () => {
       payable: 0,
       recoveryOutstanding: 0,
       recoveryNextDeduction: 0,
+      inTransfer: 0,
       paidTotal: 0,
       payouts: [],
     });
@@ -101,20 +104,56 @@ describe("workerEarnings：验收 1 的六种情况", () => {
     });
   });
 
-  it("Payout 之后进入已打款累计、待打款清零", () => {
+  it("runPayout 建批之后进入「转账中」、待打款清零；还没登记转账时不算已打款（#1308）", () => {
+    // runPayout 只记 PAYABLE → PAYOUT_PENDING（ADR 0015），不调网关、不记
+    // PAIDOUT；新批次的明细在批次行里，jsonb lines 是空数组。
     const entries = [
       entry("REQUESTER:r1", "SECURED:job-1", 12_000),
       entry("SECURED:job-1", "PAYABLE:w1", 12_000),
-      entry("PAYABLE:w1", "PAIDOUT:w1", 12_000),
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 12_000),
     ];
-    const payouts = [payout("po-1", NOW, [line("w1", 12_000)])];
+    const payouts = [payout("po-1", NOW, [])];
 
     expect(
       workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, payouts),
     ).toMatchObject({
       payable: 0,
+      inTransfer: 12_000,
+      paidTotal: 0,
+      payouts: [],
+    });
+  });
+
+  it("财务登记转账（PAYOUT_PENDING → PAIDOUT）后进入已打款累计、转账中清零", () => {
+    const entries = [
+      entry("REQUESTER:r1", "SECURED:job-1", 12_000),
+      entry("SECURED:job-1", "PAYABLE:w1", 12_000),
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 12_000),
+      entry("PAYOUT_PENDING:w1", "PAIDOUT:w1", 12_000),
+    ];
+
+    expect(
+      workerEarnings("w1", [assignment("w1", "job-1", "accepted")], entries, []),
+    ).toMatchObject({
+      payable: 0,
+      inTransfer: 0,
       paidTotal: 12_000,
-      payouts: [{ id: "po-1", amount: 12_000 }],
+    });
+  });
+
+  it("转账中、已打款累计都只看本人账户的余额，别人的不算进来", () => {
+    const entries = [
+      entry("PAYABLE:w2", "PAYOUT_PENDING:w2", 9_000),
+      entry("PAYOUT_PENDING:w2", "PAIDOUT:w2", 9_000),
+    ];
+    expect(workerEarnings("w1", [], entries, [])).toMatchObject({
+      inTransfer: 0,
+      paidTotal: 0,
+    });
+    // 同一批账：w2 已登记转账，余额记在 PAIDOUT，不在 PAYOUT_PENDING
+    expect(workerEarnings("w2", [], entries, [])).toMatchObject({
+      inTransfer: 0,
+      paidTotal: 9_000,
     });
   });
 
@@ -236,8 +275,27 @@ describe("workerEarnings：Payout 记录", () => {
     const result = workerEarnings("w1", [], [], payouts);
 
     expect(result.payouts.map((row) => row.id)).toEqual(["po-2", "po-1"]);
-    // 已打款累计 = 各次实付之和
-    expect(result.paidTotal).toBe(11_000);
+    // 已打款累计不再从 Payout 记录累加，只看 PAIDOUT 余额（#1308）：这里
+    // 账本是空的，记录里有行也是 0。
+    expect(result.paidTotal).toBe(0);
+  });
+
+  it("已打款累计只看 PAIDOUT 余额，不从 Payout 记录累加：记录与账本对不上时以账本为准", () => {
+    // #1307 之前调网关建的历史批次：账本里有 PAYABLE → PAIDOUT，记录有行。
+    // 之后又有一批待转账（账本只记到 PAYOUT_PENDING，记录没有行）。
+    const entries = [
+      entry("PAYABLE:w1", "PAIDOUT:w1", 5_000),
+      entry("PAYABLE:w1", "PAYOUT_PENDING:w1", 6_000),
+    ];
+    const payouts = [
+      payout("po-1", new Date("2027-01-03T08:00:00Z"), [line("w1", 5_000)]),
+      payout("po-2", new Date("2027-01-10T08:00:00Z"), []),
+    ];
+
+    const result = workerEarnings("w1", [], entries, payouts);
+
+    expect(result.paidTotal).toBe(5_000);
+    expect(result.inTransfer).toBe(6_000);
   });
 
   it("另一个 Worker 的 Payout 行不出现；同一次批次里有本人和别人才只取本人那行", () => {
@@ -254,7 +312,6 @@ describe("workerEarnings：Payout 记录", () => {
     expect(result.payouts).toEqual([
       { id: "po-2", at: new Date("2027-01-09T08:00:00Z"), amount: 6_000, recovered: 2_000 },
     ]);
-    expect(result.paidTotal).toBe(6_000);
   });
 
   it("recovered 缺（老数据）或为 0 时不写这个键", () => {

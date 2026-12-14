@@ -1,7 +1,8 @@
 // /operator/disputes/:assignmentId 渲染测试（#1211，Dispute 7b/10；
 // #1293 加资金类裁决表单与裁决内容行；#1294 加 Rework 选项与「Rework
 // 后终裁」提示）：六个区块标题按 <h2>、空态文案按元素、照片按 <img> 的
-// src 断言；en / zh-CN 两套文案；有数据时空态不出现（否定断言前先断言
+// src 断言，#1297 起另按「链接包原图」对断言网格缩略图的数量与顺序；
+// en / zh-CN 两套文案；有数据时空态不出现（否定断言前先断言
 // 目标存在且唯一，#1101）。裁决状态区块（#1212）的行按 <dt>/<dd> 断言
 // 并切出区块范围；表单只在可提交状态（disputed 且未裁决）出现，
 // Rework 选项只在没下过 Rework 时出现，提示只看「disputed + 下过
@@ -296,6 +297,52 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     }
     // 旧完工照片的小标题（打回区块内）。
     expect(html).toContain(">Completion photos at the time of this rejection<");
+  });
+
+  it("照片是网格缩略图：每张 <img> 都包在指向同一原图的 <a>（新标签页）里，数量与顺序不变（#1297）", () => {
+    const html = renderPage(FULL);
+
+    // 「链接直接包着原图」的缩略图（href 与 src 是同一个 ref）：按页面
+    // 顺序抽出来，和 FULL 里各区块的照片逐个比对。
+    const thumbnails = [
+      ...html.matchAll(
+        /<a href="\/photos\/([^"]+)"([^>]*)><img src="\/photos\/\1"([^>]*)>/g,
+      ),
+    ].map((match) => ({
+      ref: match[1]!,
+      linkAttrs: match[2]!,
+      imgAttrs: match[3]!,
+    }));
+    const expectedRefs = [
+      ...FULL.evidence!.photos,
+      ...FULL.rejections.flatMap((rejection) => [
+        ...rejection.photos,
+        ...rejection.evidencePhotos,
+      ]),
+      ...FULL.dispute!.photos,
+    ].map((photo) => photo.src.slice("/photos/".length));
+    expect(expectedRefs).toHaveLength(7);
+    expect(thumbnails.map((thumbnail) => thumbnail.ref)).toEqual(expectedRefs);
+
+    // 没有不在链接里的原图：原图 <img> 的总数等于缩略图个数。
+    const photoImgs = html.match(/<img\b[^>]*\ssrc="\/photos\//g);
+    expect(photoImgs).toHaveLength(thumbnails.length);
+
+    // 方形缩略图；链接在新标签页打开（看完不丢证据页的滚动位置）。
+    for (const thumbnail of thumbnails) {
+      expect(thumbnail.imgAttrs).toMatch(/\bclass="[^"]*\baspect-square\b/);
+      expect(thumbnail.linkAttrs).toContain('target="_blank"');
+    }
+
+    // 每个照片容器都是网格：容器开标签紧跟着它的第一个缩略图，FULL 里
+    // 非空的照片列表共 5 个（完工证据、第一次打回的两组、第二次打回、Dispute）。
+    const containers = [
+      ...html.matchAll(/<div class="([^"]*)"><a href="\/photos\//g),
+    ].map((match) => match[1]!);
+    expect(containers).toHaveLength(5);
+    for (const className of containers) {
+      expect(className).toMatch(/\bgrid\b/);
+    }
   });
 
   it("说明、打回理由、Dispute 说明与聊天正文都按原文渲染", () => {

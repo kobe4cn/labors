@@ -46,7 +46,10 @@ import {
   WarrantyClaimAccessError,
 } from "../core/warranty-claim";
 import { requesterJobRows } from "../requester/job-rows";
-import { saveWorkerProfileFixture } from "../test/worker-routes";
+import {
+  saveWorkerBankAccountFixture,
+  saveWorkerProfileFixture,
+} from "../test/worker-routes";
 import {
   allMaliciousStrings,
   controlChars,
@@ -2108,9 +2111,17 @@ describe("命令门面的角色收口", () => {
     ]);
   });
 
-  it("正常路径全程走门面：发布 → Grab → Check-in → 交证 → 验收 → Payout", async () => {
+  it("正常路径全程走门面：发布 → Grab → Check-in → 交证 → 验收 → Payout（建待转账批次）", async () => {
     const { repo, marketplace } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");
+    // setup() 不往 repo 里写 worker-1 用户；runPayout 只给有银行账户的
+    // Worker 建批（#1308，ADR 0015），先建账号并存一份收款账户。
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64210000002",
+      role: "worker",
+    });
+    const bankAccount = await saveWorkerBankAccountFixture(repo, "worker-1", NOW);
     const requester = commandsFor(USERS.requester, marketplace);
     const worker = commandsFor(USERS.worker, marketplace);
     // Payout 只有财务 Operator 能调（ADR 0006）。
@@ -2136,8 +2147,17 @@ describe("命令门面的角色收口", () => {
 
     const payout = await financeOperator.runPayout();
     expect(payout.operatorId).toBe("operator-1");
-    expect(payout.lines).toMatchObject([
-      { workerId: "worker-1", amount: 10_000 },
+    // 建的是「待转账」批次：明细在批次行里，带收款账户快照（#1308）。
+    expect(payout.lines).toEqual([]);
+    expect((await marketplace.getPayoutBatch(payout.id))!.lines).toEqual([
+      expect.objectContaining({
+        workerId: "worker-1",
+        amount: 10_000,
+        recovered: 0,
+        status: "pending",
+        accountName: bankAccount.accountName,
+        accountNumber: bankAccount.accountNumber,
+      }),
     ]);
   });
 

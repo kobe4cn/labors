@@ -372,9 +372,20 @@ export function withdrawAfterRejectedVariation(
 /**
  * Operator 执行一次 Payout（#376）：e2e 服务跑在生产构建上，页面没有
  * 「执行打款」按钮（#235 决定 A1：fake 网关不进生产），所以由测试进程
- * 直调真实 runPayout（fake 网关转账、真实账本 / payouts 落库）。
+ * 直调真实 runPayout（真实账本 / 批次落库）。#1308 起 runPayout 不调
+ * 网关，只给有银行账户的 Worker 建「待转账」批次、账本记 PAYOUT_PENDING
+ *（ADR 0015）：先给 worker-1 存一份银行账户（账号是合法格式，虚构），
+ * 没有账户的 Worker 应付留在 PAYABLE。
  */
-export function runE2ePayout(operatorId: string): Promise<Payout> {
+export async function runE2ePayout(operatorId: string): Promise<Payout> {
+  await repo.saveWorkerBankAccount(
+    {
+      userId: "worker-1",
+      accountName: "Worker 1",
+      accountNumber: "12-3456-0000001-000",
+    },
+    new Date(),
+  );
   return marketplace().runPayout(operatorId);
 }
 
