@@ -16,6 +16,12 @@ export interface AdditionalBonus {
   reason: string;
   operatorId: string;
   at: Date;
+  /**
+   * 幂等键（#1222，可空）：带同一非空键的重复发放抛
+   * AdditionalBonusDuplicateError；不带键互不冲突。不带键的记录不带
+   * 这个属性（与 PG 行映射一致，契约的 toEqual 依赖它）。
+   */
+  idempotencyKey?: string | null;
 }
 
 /** 待持久化的 Additional Bonus，id 由 Repository 分配。 */
@@ -86,6 +92,35 @@ export function isAdditionalBonusInputError(
     return true;
   }
   return error instanceof Error && error.name === "AdditionalBonusInputError";
+}
+
+/**
+ * 同一幂等键的重复发放（#1222）：数据库唯一索引
+ * additional_bonuses_idempotency_key_unique 兜底的并发冲突转成的业务
+ * 错误（fake 先查后存也抛它），不冒 500。错误信息最多带幂等键，不拼
+ * reason 等其他数据（ADR 0013 口径，文案进不了日志）。
+ */
+export class AdditionalBonusDuplicateError extends Error {
+  constructor(idempotencyKey: string) {
+    super(`duplicate additional bonus idempotency key ${idempotencyKey}`);
+    this.name = "AdditionalBonusDuplicateError";
+  }
+}
+
+/**
+ * 判断是否 AdditionalBonusDuplicateError：优先 instanceof；路由测试的
+ * vi.resetModules() 会让 core 与路由模块各持一份实例（class 不是同一
+ * 个），instanceof 失效时按 name 兜底（写法同 isAdditionalBonusInputError）。
+ */
+export function isAdditionalBonusDuplicateError(
+  error: unknown,
+): error is AdditionalBonusDuplicateError {
+  if (error instanceof AdditionalBonusDuplicateError) {
+    return true;
+  }
+  return (
+    error instanceof Error && error.name === "AdditionalBonusDuplicateError"
+  );
 }
 
 /**
