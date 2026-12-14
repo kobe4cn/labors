@@ -470,7 +470,10 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
 
     expect(data.ruling.status).toBe("reworkOrdered");
     expect(data.ruling.submittedBy).toBe("运营 1");
-    expect(data.ruling.submittedAt).toMatch(/2026年12月14日/);
+    // 留痕时间取真实时钟，不写死日期（跨过午夜会红）；只核对 zh-CN 格式。
+    expect(data.ruling.submittedAt).toMatch(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/,
+    );
     // 还没有确认值，loader 下发 null（「—」由页面补）。
     expect(data.ruling.confirmedBy).toBeNull();
     expect(data.ruling.confirmedAt).toBeNull();
