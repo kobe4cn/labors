@@ -31,6 +31,7 @@ import {
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
+  publishE2eJobWithOpenWindow,
   publishE2eOverlappingJob,
   raiseE2eDisputeWithPhoto,
   rejectOnce,
@@ -41,6 +42,7 @@ import {
   seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
+  withdrawAfterRejectedVariation,
 } from "./support/flow";
 
 const REQUESTER_PHONE = "+64210000001";
@@ -935,6 +937,7 @@ test.describe.serial("主链路", () => {
     await expect(row.getByText("Cancelled", { exact: true })).toBeVisible();
     await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
   });
+
 
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
@@ -4384,6 +4387,102 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Run payout" }),
     ).toHaveCount(0);
+  });
+
+  // 免责退出（#1065，#403 拆 2/2 的支线、#963 起 Job 同事务转
+  // cancelled）：Worker 在最后一个 Variation 被拒后退出。两侧详情页都
+  // 按「已取消」显示，Requester 侧的取消金额卡三项与账本一致——
+  // 退回 NZ$80.00（价格 − Call-out Fee）、Call-out Fee NZ$40.00（窗口内
+  // 带定位 Check-in 才有，callOutFeeFor）、Service Fee NZ$6.30 不退
+  // （ADR 0004）；被拒的 Variation 不记账，金额和
+  // requester.jobs.$jobId.test.ts 的 loader 用例同一组数。页面上也不
+  // 给 Worker 的联系方式。
+  test("免责退出后：两侧详情页按已取消显示，取消金额卡与账本一致（#1065）", async ({
+    browser,
+  }) => {
+    const page = requesterPage!;
+    const job = await publishE2eJobWithOpenWindow(
+      "requester-1",
+      "E2E disclaimer withdrawal job",
+    );
+    // 抢单用现建的 Worker（理由同上面的 Grab 后取消用例）：withdrawn
+    // Assignment 会进 Worker 的「已完成」列表，不共用 worker-1。
+    const grabber = await repo.createUser({
+      phone: "+64210000096",
+      role: "worker",
+    });
+    const assignment = await grab(grabber.id, job.id);
+    // Call-out Fee 只给「签到时刻在 Time Window 内 + 带定位」的签到
+    // （callOutFeeFor；checkIn 本身不校验窗口）。窗口开在 3 秒后，
+    // 等真实墙钟越过 start 再签到，不靠固定延时。
+    await expect
+      .poll(() => Date.now())
+      .toBeGreaterThan(job.timeWindow.start.getTime());
+    await checkIn(grabber.id, assignment.id, {
+      lat: -36.9151,
+      lng: 174.8549,
+      accuracyM: 25,
+      capturedAt: new Date(),
+    });
+    const proposed = await proposeVariation(grabber.id, assignment.id, {
+      amount: 2500,
+      note: "Extra stairs",
+    });
+    await rejectVariation("requester-1", proposed.id);
+    await withdrawAfterRejectedVariation(grabber.id, assignment.id);
+
+    // Requester 详情页：徽章 Cancelled（不是 Withdrawn / Worker
+    // assigned），取消金额卡三项与账本一致。
+    await expectJobStatus(page, job.id, "Cancelled");
+    const cancelAmountsCard = page
+      .getByText("Amounts after cancelling", { exact: true })
+      .locator("..");
+    await expect(cancelAmountsCard).toBeVisible();
+    await expect(cancelAmountsCard).toContainText("Job price refunded");
+    await expect(cancelAmountsCard).toContainText("NZ$80.00");
+    await expect(cancelAmountsCard).toContainText(
+      "Call-out Fee (paid to worker)",
+    );
+    await expect(cancelAmountsCard).toContainText("NZ$40.00");
+    await expect(cancelAmountsCard).toContainText("Service Fee (not refunded)");
+    await expect(cancelAmountsCard).toContainText("NZ$6.30");
+    // 已取消的单不渲染 PriceBreakdown（#894）。
+    await expect(page.getByText("Total due")).toHaveCount(0);
+    // 不给 Worker 的联系方式：整页没有任何电话号码。
+    await expect(page.getByText("+64")).toHaveCount(0);
+    // 列表页这一行也按 Cancelled 显示（不再是 Withdrawn）。
+    await page.goto("/requester/jobs");
+    const row = page.getByRole("row", { name: /E2E disclaimer withdrawal job/ });
+    await expect(row).toBeVisible();
+    await expect(row.getByText("Cancelled", { exact: true })).toBeVisible();
+    await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
+
+    // Worker 侧：新开 context 登录抢单的 Worker（写法同上面的非成员
+    // 404 用例；新号码不撞 60 秒发码限频）。详情页徽章 Cancelled，
+    // 地址只有 suburb + city，看不到完整街道地址（#577）。
+    const workerContext = await browser.newContext({
+      baseURL: process.env.E2E_BASE_URL,
+    });
+    const withdrawnWorkerPage = await workerContext.newPage();
+    try {
+      await login(withdrawnWorkerPage, "+64210000096", "/");
+      await withdrawnWorkerPage.goto(`/worker/jobs/${job.id}`);
+      // Worker 详情页的徽章在顶部「到手金额 + 状态」块里（外壳 h1 是
+      // 「Jobs」，单子标题是 h2），不能照 Requester 侧用 h1 定位；多个
+      // 「Cancelled」命中时 strict 模式会让断言失败，不会空过。
+      await expect(
+        withdrawnWorkerPage.getByText("Cancelled", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        withdrawnWorkerPage.getByText("Mount Wellington, Auckland"),
+      ).toBeVisible();
+      await expect(
+        withdrawnWorkerPage.getByText("1 Smoke Test Lane"),
+      ).toHaveCount(0);
+      await expect(withdrawnWorkerPage.getByText("+64")).toHaveCount(0);
+    } finally {
+      await workerContext.close();
+    }
   });
 
   // #1169（票面 Browser check）：Operator 主体与评分字典的 zh-CN 术语
