@@ -2,6 +2,8 @@
 // 正反各一例，报错断言完整文案——文案只写变量名和规则，不写变量的值
 // （密钥不进日志），所以下面一律拿「完整报错数组」做等值比较：值一旦被
 // 回显、或规则被删掉，等值比较都会变红。
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { PRODUCTION_BANK_ACCOUNT_KEYS, testBankAccountKey } from "../test/bank-account-keys";
@@ -365,5 +367,40 @@ describe("assertExternalServices", () => {
         `- ${KEYS_MISSING_MESSAGE}`,
     );
     expect(caught.message).not.toContain(SWITCH_VALUE);
+  });
+});
+
+// 本文件被 vite.config.ts 引用，而 Vite 8 对配置文件里不带扩展名的相对导入
+// 会打兼容性警告（#1352 为此开了 allowImportingTsExtensions）。所以密钥规则
+// 单独放在只 import node 内置模块的文件里，本文件引用它时带 .ts 扩展名。
+// 改回从 bank-account-crypto.server 引用（或密钥规则文件开始 import env、
+// ids 等）时单测照样全绿，警告只出现在 typecheck / dev 的输出里——在这里守住。
+describe("vite.config.ts 的引用链：相对导入带扩展名（#1352、#1380）", () => {
+  /** 文件里全部 import / re-export 的来源路径（行首的 import / export … from "…"）。 */
+  function importSources(path: URL): string[] {
+    const source = readFileSync(path, "utf8");
+    return [
+      ...source.matchAll(/^(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm),
+    ].map((match) => match[1] ?? "");
+  }
+
+  it("external-services.ts 引用密钥规则文件时带 .ts 扩展名，其余相对导入也都带", () => {
+    const sources = importSources(new URL("./external-services.ts", import.meta.url));
+    // 先断言找得到这一条 import，否则正则失效时空过。
+    expect(sources).toContain("../worker/bank-account-encryption-keys.ts");
+    for (const path of sources.filter((source) => source.startsWith("."))) {
+      expect(path, "引用链上的相对导入要带 .ts 扩展名").toMatch(/\.ts$/);
+    }
+  });
+
+  it("密钥规则文件只 import node 内置模块，不引用仓库里的其他模块", () => {
+    const sources = importSources(
+      new URL("../worker/bank-account-encryption-keys.ts", import.meta.url),
+    );
+    // 先断言找得到 import，否则正则失效时空过。
+    expect(sources.length).toBeGreaterThan(0);
+    for (const path of sources) {
+      expect(path).toMatch(/^node:/);
+    }
   });
 });

@@ -23,7 +23,11 @@
 //
 // 报错只写变量名和规则，绝不带变量的值：报错会进启动日志，而值是密钥。
 
-import { bankAccountKeysProblem } from "../worker/bank-account-crypto.server";
+// 带 .ts 扩展名、引用只依赖 node 内置模块的密钥规则文件：本文件被
+// vite.config.ts 引用，Vite 8 对配置文件里不带扩展名的相对导入会打兼容性
+// 警告（#1352）。不要改成从 bank-account-crypto.server 引用——它一路 import
+// 仓库里不带扩展名的模块（env、ids……），警告会回来。
+import { bankAccountKeysProblem } from "../worker/bank-account-encryption-keys.ts";
 
 export type ExternalServicesInput = {
   /** 是否生产环境：调用方用 isProduction() 判好传进来。 */
