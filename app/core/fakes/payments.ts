@@ -4,6 +4,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { Cents } from "../money";
+import { SetupIntentNotFoundError } from "../ports";
 import type {
   CreatePaymentIntentInput,
   PaymentGateway,
@@ -324,7 +325,9 @@ export class FakePaymentGateway implements PaymentGateway {
   private findSetupIntent(id: string): FakeSetupIntent {
     const intent = this.setupIntents.get(id);
     if (intent === undefined) {
-      throw new Error(`setup intent not found: ${id}`);
+      // 端口的错误类型（#1317）：与 Stripe 适配器同一个类，core 靠
+      // instanceof 把「id 不存在」和网关故障分开。message 不带 id。
+      throw new SetupIntentNotFoundError();
     }
     return intent;
   }

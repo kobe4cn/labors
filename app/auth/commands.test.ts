@@ -33,7 +33,10 @@ import {
 } from "../core/marketplace";
 import { RatingRejectedError, type RatingRejectedCode } from "../core/rating";
 import { DEFAULT_TIER_RULES } from "../core/tier";
-import { createOrganizations } from "../core/organization";
+import {
+  createOrganizations,
+  PaymentMethodSetupRejectedError,
+} from "../core/organization";
 import { MAX_PAYMENT_LIMIT_CENTS } from "../core/payment-limit";
 import type { Assignment, Job, User, UserRole } from "../core/ports";
 import { DEFAULT_OPEN_PHASE_CONFIG } from "../core/ports/open-phase";
@@ -6756,6 +6759,13 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       type: "card",
       last4: "4243",
     });
+    await expectStatus("不存在的 SetupIntent 400（#1317）", 400, () =>
+      a.confirmOrganizationPaymentMethodSetup(
+        org.id,
+        "seti_1317_no_such_intent",
+      ),
+    );
+
     await expectStatus("别人的 SetupIntent 400", 400, () =>
       a.confirmOrganizationPaymentMethodSetup(org.id, otherIntentId),
     );
@@ -6795,6 +6805,53 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       expect(payments.setupIntents.size).toBe(0);
     },
   );
+
+  // #1317：格式合法、但网关上没有的 SetupIntent id。命令层的形状校验
+  // 放得过它，400 只能来自 core 把端口的 SetupIntentNotFoundError 转成
+  // PaymentMethodSetupRejectedError；网关自己的故障照旧原样冒出。
+  it("确认绑定传不存在的 SetupIntent（#1317）：400、库不变、不 detach；网关出别的错时同一个错误原样冒出，不报成 400", async () => {
+    const { repo, marketplace, payments, organizations } = setup();
+    const a = commandsFor(USERS.requester, marketplace, organizations);
+    const org = await organizations.register(USERS.requester, {
+      name: "Acme Ltd",
+      nzbn: "1234567890123",
+    });
+    // 本 org 先有一个 Customer 和一条没完成的 SetupIntent；下面的 id 与
+    // 它形状相同，只是网关上没有（形状不对的在上一组用例里是 403）。
+    await a.startOrganizationPaymentMethodSetup(org.id);
+    const missingId = "seti_1317_no_such_intent";
+    expect(payments.setupIntents.has(missingId)).toBe(false);
+    const getSetupIntent = vi.spyOn(payments, "getSetupIntent");
+    const detach = vi.spyOn(payments, "detachPaymentMethod");
+    const attach = vi.spyOn(repo, "setOrganizationPaymentMethod");
+    const before = await repo.getOrganization(org.id);
+
+    await expectStatus("不存在的 SetupIntent 400", 400, () =>
+      a.confirmOrganizationPaymentMethodSetup(org.id, missingId),
+    );
+
+    // 只问了网关这一次；Organization 行没变，仍是未绑定，不 detach。
+    expect(getSetupIntent).toHaveBeenCalledTimes(1);
+    expect(getSetupIntent).toHaveBeenCalledWith(missingId);
+    expect(await repo.getOrganization(org.id)).toEqual(before);
+    expect(attach).toHaveBeenCalledTimes(0);
+    expect(detach).toHaveBeenCalledTimes(0);
+    expect(await a.getOrganizationPaymentMethodSummary(org.id)).toBeNull();
+
+    // 网关故障（不是「不存在」）：同一个错误原样冒出——不是 400 的
+    // data 响应，调用方按失败处理。
+    const gatewayError = new Error("stripe unreachable");
+    getSetupIntent.mockRejectedValueOnce(gatewayError);
+    const error: unknown = await a
+      .confirmOrganizationPaymentMethodSetup(org.id, missingId)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBe(gatewayError);
+    expect(error).not.toBeInstanceOf(PaymentMethodSetupRejectedError);
+    expect(await repo.getOrganization(org.id)).toEqual(before);
+    expect(attach).toHaveBeenCalledTimes(0);
+    expect(detach).toHaveBeenCalledTimes(0);
+  });
 
   it("命令层的 id 校验：NUL 和非字符串各一条走完整路径，一律 403、不落库、不扣款（AC3）", async () => {
     const { repo, marketplace, payments, organizations } = setup();

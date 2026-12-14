@@ -20,6 +20,7 @@ import Stripe from "stripe";
 import type { PublishJobInput } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
 import { paymentGatewayContract } from "../core/payment-gateway-contract";
+import { SetupIntentNotFoundError } from "../core/ports";
 import {
   FakeClock,
   FakeNotifier,
@@ -360,7 +361,7 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       vi.restoreAllMocks();
     });
 
-    it("createCustomer：metadata 记 organizationId，返回 Customer id", async () => {
+    it("createCustomer：metadata 记 organizationId，幂等键是 org-customer:<orgId>，返回 Customer id（#1317）", async () => {
       const create = vi
         .spyOn(protoOf(sdk.customers), "create")
         .mockResolvedValue({ id: "cus_1122" } as unknown as Awaited<
@@ -375,6 +376,12 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       expect(create).toHaveBeenCalledTimes(1);
       expect(create.mock.calls[0][0]).toEqual({
         metadata: { organizationId: "org-1122" },
+      });
+      // 幂等键在第二参数、按 Organization 固定（#1317）：同一 Organization
+      // 并发 / 重试发起绑定时网关回同一个 Customer，少留空 Customer。
+      // 去掉这个参数（或键里不带 orgId）这条断言就红。
+      expect(create.mock.calls[0][1]).toEqual({
+        idempotencyKey: "org-customer:org-1122",
       });
       expect(result).toEqual({ customerId: "cus_1122" });
     });
@@ -408,6 +415,98 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
         status: "requires_payment_method",
       });
     });
+
+    it("getSetupIntent：读回并裁成端口信息（id、clientSecret、Customer、状态、挂上的付款方式）", async () => {
+      const retrieve = vi
+        .spyOn(protoOf(sdk.setupIntents), "retrieve")
+        .mockResolvedValue({
+          id: "seti_1122",
+          status: "succeeded",
+          client_secret: "seti_1122_secret_x",
+          customer: "cus_1122",
+          payment_method: "pm_1122",
+        } as unknown as Awaited<
+          ReturnType<Stripe.SetupIntentResource["retrieve"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const intent = await gateway.getSetupIntent("seti_1122");
+
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(retrieve).toHaveBeenCalledWith("seti_1122");
+      expect(intent).toEqual({
+        id: "seti_1122",
+        clientSecret: "seti_1122_secret_x",
+        customerId: "cus_1122",
+        status: "succeeded",
+        paymentMethodId: "pm_1122",
+      });
+    });
+
+    // #1317：getSetupIntent 的错误分类。resource_missing 是 Stripe 明确
+    // 回答「没有这个 SetupIntent」，归到端口的 SetupIntentNotFoundError；
+    // 其余错误（别的 invalid_request、网络、鉴权、非 Stripe 错误）原样
+    // 抛——吞掉的话网关故障会被调用方当成「id 不存在」，报成 400。
+    it("getSetupIntent 遇 resource_missing：抛 SetupIntentNotFoundError，message 不带 id（#1317）", async () => {
+      const retrieve = vi
+        .spyOn(protoOf(sdk.setupIntents), "retrieve")
+        .mockRejectedValue(
+          new Stripe.errors.StripeInvalidRequestError({
+            message: "No such setupintent: 'seti_missing_1317'",
+            code: "resource_missing",
+          }),
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const error: unknown = await gateway
+        .getSetupIntent("seti_missing_1317")
+        .catch((caught: unknown) => caught);
+
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(retrieve).toHaveBeenCalledWith("seti_missing_1317");
+      expect(error).toBeInstanceOf(SetupIntentNotFoundError);
+      // Stripe 的原始 message 带 id：不能带出来（路由层会记日志）。
+      expect((error as Error).message).not.toContain("seti_missing_1317");
+    });
+
+    it.each([
+      {
+        label: "code 不是 resource_missing 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "Lock timeout.",
+          code: "lock_timeout",
+        }),
+      },
+      {
+        label: "没带 code 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "Invalid request.",
+        }),
+      },
+      {
+        label: "网络故障 StripeConnectionError",
+        error: new Stripe.errors.StripeConnectionError({
+          message: "connection error",
+        }),
+      },
+      {
+        label: "密钥不对 StripeAuthenticationError",
+        error: new Stripe.errors.StripeAuthenticationError({
+          message: "Invalid API Key provided.",
+        }),
+      },
+      { label: "非 Stripe 错误", error: new Error("boom") },
+    ])(
+      "getSetupIntent 遇其他错误原样抛，不归成「不存在」：$label（#1317）",
+      async ({ error }) => {
+        const retrieve = vi
+          .spyOn(protoOf(sdk.setupIntents), "retrieve")
+          .mockRejectedValue(error);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        await expect(gateway.getSetupIntent("seti_1122")).rejects.toBe(error);
+      },
+    );
 
     it("getPaymentMethodSummary（卡）：完整 PaymentMethod 只挑 type / brand / last4", async () => {
       const retrieve = vi

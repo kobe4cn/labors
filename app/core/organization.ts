@@ -2,7 +2,10 @@ import { normalizePhone } from "../auth/otp";
 import { requesterJobRows } from "../requester/job-rows";
 import type { RequesterJobRow } from "../requester/job-rows";
 import { parsePaymentLimitCents } from "./payment-limit";
-import { OrganizationMemberExistsError } from "./ports";
+import {
+  OrganizationMemberExistsError,
+  SetupIntentNotFoundError,
+} from "./ports";
 import type {
   Clock,
   Organization,
@@ -11,6 +14,7 @@ import type {
   PaymentMethodSummary,
   Repository,
   SavedPaymentMethod,
+  SetupIntentInfo,
   User,
 } from "./ports";
 import {
@@ -105,9 +109,10 @@ export class LastOrganizationAdminError extends Error {
 }
 
 /**
- * SetupIntent 不满足确认绑定的条件（#1243，ADR 0010）：没成功、不是
- * 本 Organization 的 Customer、或没挂上付款方式。错误信息只说原因
- * 类别，不带 SetupIntent id、Customer id、付款方式 id 等敏感值。
+ * SetupIntent 不满足确认绑定的条件（#1243，ADR 0010）：网关上不存在
+ * （#1317）、没成功、不是本 Organization 的 Customer、或没挂上付款
+ * 方式。错误信息只说原因类别，不带 SetupIntent id、Customer id、
+ * 付款方式 id 等敏感值。
  */
 export class PaymentMethodSetupRejectedError extends Error {
   constructor(reason: string) {
@@ -490,9 +495,11 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       return payments.getPaymentMethodSummary(paymentMethodId);
     },
 
-    // #1243（ADR 0010）：权限判断在最前，被拒时网关零调用。三条门槛
-    // 全过才写库：SetupIntent 没成功、挂在别的 Customer 上、或还没挂
-    // 付款方式，都一样是 PaymentMethodSetupRejectedError，什么都不写。
+    // #1243（ADR 0010）：权限判断在最前，被拒时网关零调用。四条门槛
+    // 全过才写库：SetupIntent 在网关上不存在（#1317）、没成功、挂在
+    // 别的 Customer 上、或还没挂付款方式，都一样是
+    // PaymentMethodSetupRejectedError，什么都不写。网关自己的故障不
+    // 在其列，原样抛。
     async confirmPaymentMethodSetup(actor, orgId, setupIntentId) {
       await requireAdmin(actor, orgId);
       // 与本 Organization 已存的 Customer 比对（不能用 setOrganization
@@ -504,7 +511,18 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
           "organization has no stripe customer",
         );
       }
-      const intent = await payments.getSetupIntent(setupIntentId);
+      let intent: SetupIntentInfo;
+      try {
+        intent = await payments.getSetupIntent(setupIntentId);
+      } catch (error) {
+        // id 在网关上不存在（#1317）：调用方给的东西不合法，与下面几道
+        // 门槛一样拒绝。只认端口的 SetupIntentNotFoundError——网络故障
+        // 等网关自己的故障原样抛，不吞成「被拒」（那会报成 400）。
+        if (error instanceof SetupIntentNotFoundError) {
+          throw new PaymentMethodSetupRejectedError("setup intent not found");
+        }
+        throw error;
+      }
       if (intent.customerId !== customerId) {
         throw new PaymentMethodSetupRejectedError(
           "setup intent belongs to another customer",
