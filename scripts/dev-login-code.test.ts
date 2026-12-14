@@ -4,7 +4,9 @@
 // 用 InMemoryRepository，不连库（连库用例只能放在 postgres-repository.test.ts）。
 // CLI 的输出与退出码逻辑（runDevLoginCode）不碰进程 I/O，在这里直接测；
 // dev-login-code-cli.ts 有顶层 await，由 dev-login-code-cli.test.ts 用子进程测。
-import { describe, expect, it } from "vitest";
+// 只有「发码成功却交不出码」的兜底要换掉 createOtpService 才走得到（文件末尾，
+// doMock + 动态 import 一份重新加载的模块，不影响上面的用例）。
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CODE_TTL_MS, RESEND_INTERVAL_MS } from "../app/auth/otp";
 import { createOtpService } from "../app/auth/otp-service";
@@ -295,5 +297,28 @@ describe("runDevLoginCode：取码 CLI 的输出与退出码", () => {
         throw failure;
       }),
     ).rejects.toBe(failure);
+  });
+});
+
+describe("issueLoginCode：发码成功但短信内容里取不到 6 位码", () => {
+  afterEach(() => {
+    vi.doUnmock("../app/auth/otp-service");
+    vi.resetModules();
+  });
+
+  it("抛错，不返回缺 code 的 ok", async () => {
+    // 真实的 createOtpService 发码成功时短信里一定有码，这里换成不发短信、
+    // 直接报成功的替身。
+    vi.resetModules();
+    const requestCode = vi.fn(async () => ({ ok: true as const }));
+    vi.doMock("../app/auth/otp-service", () => ({
+      createOtpService: () => ({ requestCode }),
+    }));
+    const { issueLoginCode: freshIssueLoginCode } = await import("./dev-login-code");
+
+    await expect(
+      freshIssueLoginCode(new InMemoryRepository(), LOCAL_PHONE),
+    ).rejects.toThrow("发码成功，但短信内容里找不到 6 位验证码");
+    expect(requestCode).toHaveBeenCalledExactlyOnceWith(LOCAL_PHONE);
   });
 });
