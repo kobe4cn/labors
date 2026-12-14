@@ -168,7 +168,8 @@ export function getServerMarketplace(): Marketplace {
     return singleton;
   }
   // #647：marketplace 的通知渠道在 PostgresNotifier 外包一层短信组合
-  // （站内照常写入，newJobAvailable 再发短信）。sms 统一来自
+  // （站内照常写入，newJobAvailable 与 evidenceRejected 再发短信；后者按
+  // 免打扰时段筛选，#1178，所以注入 serverClock）。sms 统一来自
   // getServerSmsSender（#796：生产 AWS、开发打印到日志、缺配置第一次
   // 组装就报错），SmsNotifier 与下面的 sms 注入同一个实例（同一条短信
   // 出口）；getServerNotifier 本身不包——chat.server 与通知页直接拿的是
@@ -181,6 +182,7 @@ export function getServerMarketplace(): Marketplace {
     inner: getServerNotifier(),
     sms,
     users: getServerRepository(),
+    clock: serverClock,
   });
   const payments = getServerPaymentGateway();
   const assembled = createMarketplace({
