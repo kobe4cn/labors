@@ -15,7 +15,11 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
-import { formatDayKey, localDayKey } from "../app/i18n/datetime";
+import {
+  formatDateTime,
+  formatDayKey,
+  localDayKey,
+} from "../app/i18n/datetime";
 import { nzLocalToUtc } from "../app/i18n/nz-time";
 import { pool, repo } from "./support/db";
 import { switchLang } from "./support/lang";
@@ -41,6 +45,7 @@ import {
   seedE2eOrganization,
   submitE2eCredential,
   submitEvidence,
+  submitMoneyVerdict,
   withdrawAfterRejectedVariation,
 } from "./support/flow";
 
@@ -4185,15 +4190,13 @@ test.describe.serial("主链路", () => {
       .filter({ has: page.getByText("Time Window", { exact: true }) });
     await expect(timeWindowCard.getByRole("heading")).toHaveCount(0);
 
-    await checkIn("worker-1", assignmentId);
+    const checkedIn = await checkIn("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Checked in");
 
-    await submitEvidence("worker-1", assignmentId);
+    const evidenceSubmitted = await submitEvidence("worker-1", assignmentId);
     await expectJobStatus(page, jobId, "Evidence submitted");
 
-    // 待验收：详情页出现验收区——开工前 / 完工后照片（夹具不带定位，
-    // 水印按 #49 决定 4 对 Requester 显示「Location not provided」）与
-    // 完工说明原文。
+    // 待验收：详情页出现验收区——开工前 / 完工后照片与完工说明原文。
     await expect(
       page.getByRole("heading", { name: "Before start" }),
     ).toBeVisible();
@@ -4203,7 +4206,24 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByText("All done, photos attached."),
     ).toBeVisible();
-    await expect(page.getByText("Location not provided").first()).toBeVisible();
+    // 水印按完整文字断言（#412）：夹具不带定位、每张照片带自己的拍摄
+    // 时间，对 Requester 显示「拍摄时间 · Location not provided」（#49
+    // 决定 4 的「未提供定位」在后面）。夹具给 Check-in 1 张、完工 2 张
+    // 照片各带时间，水印按页面顺序（开工前在前、完工后在后）逐个核对。
+    const checkInTimes = checkedIn.beforePhotoCapturedAt ?? [];
+    const evidenceTimes = evidenceSubmitted.evidence?.photoCapturedAt ?? [];
+    expect(checkInTimes).toHaveLength(1);
+    expect(evidenceTimes).toHaveLength(2);
+    const watermarkLayers = page.locator('main img[src^="/photos/"] + p');
+    await expect(watermarkLayers).toHaveCount(3);
+    await expect(watermarkLayers).toHaveText([
+      ...checkInTimes,
+      ...evidenceTimes,
+    ].map((at) => `${formatDateTime(at, "en")} · Location not provided`));
+    // 不再有不带拍摄时间的「Location not provided」。
+    await expect(
+      page.getByText("Location not provided", { exact: true }),
+    ).toHaveCount(0);
 
     // 验收区布局（#407）：sm（≥640）以上前后两栏并排——左栏开工前、
     // 右栏完工后，上边缘对齐；窄屏（390）时完工后一栏排到开工前下方。
@@ -4822,6 +4842,12 @@ test.describe.serial("主链路", () => {
       rulingCard.getByRole("button", { name: "Submit ruling" }),
     ).toHaveCount(0);
     await expect(rulingCard.getByRole("radio")).toHaveCount(0);
+    // #1295：裁决待财务确认时，general Operator 看不到财务确认按钮（先断言
+    // 裁决区块存在且唯一，避免定位空过）。
+    await expect(rulingCard).toHaveCount(1);
+    await expect(
+      rulingCard.getByRole("button", { name: "Confirm ruling" }),
+    ).toHaveCount(0);
   });
 
   // #658：/photos/:ref 认得 Dispute 记录里的说明照片，按 Assignment 可见性
@@ -6706,5 +6732,66 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
+  });
+
+  // #1295（票面 Browser check）：证据页财务确认裁决。另建 Worker 与新单
+  // 并排在 describe 最后：不能确认上面的 disputeAssignmentId，也不能用
+  // worker-1，否则会影响前面 Payout、收入页与 Reliability 的金额和分数断言。
+  // 前面的 #760 用例（5346 行）把 operatorPage 切回了 operator-2（general），
+  // 这里先切回 operator-1（finance；4886 行登录已消费原验证码，不撞限频）。
+  test("证据页财务确认：finance 弹窗确认后已结案（#1295）", async () => {
+    const page = operatorPage!;
+    const disputeWorker = await repo.createUser({
+      phone: "+64210000094",
+      role: "worker",
+    });
+    const job = await publishE2eJob(
+      "requester-1",
+      "E2E finance confirm dispute job",
+    );
+    const assignment = await grabAndCheckIn(disputeWorker.id, job.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await submitEvidence(disputeWorker.id, assignment.id);
+    await rejectOnce("requester-1", assignment.id);
+    await submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "payWorker",
+    });
+
+    await login(page, "+64210000004", `/operator/disputes/${assignment.id}`);
+
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(rulingCard).toHaveCount(1);
+    await expect(
+      rulingCard.getByText("Pending finance confirmation"),
+    ).toBeVisible();
+
+    const confirmTrigger = rulingCard.getByRole("button", {
+      name: "Confirm ruling",
+    });
+    await expect(confirmTrigger).toHaveCount(1);
+    await confirmTrigger.click();
+
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toContainText("E2E finance confirm dispute job");
+    await expect(dialog).toContainText("Pay worker in full");
+    await expect(dialog).toContainText("NZ$120.00");
+    await expect(dialog).toContainText("NZ$0.00");
+    await dialog.getByRole("button", { name: "Confirm and resolve" }).click();
+
+    await expect(
+      rulingCard.getByText("Resolved", { exact: true }),
+    ).toBeVisible();
+    const confirmedByRow = rulingCard
+      .locator("dt", { hasText: /^Confirmed by$/ })
+      .locator("..");
+    await expect(confirmedByRow).toHaveCount(1);
+    await expect(confirmedByRow.locator("dd")).toHaveText("Operator 1");
+    await expect(
+      rulingCard.getByRole("button", { name: "Confirm ruling" }),
+    ).toHaveCount(0);
   });
 });

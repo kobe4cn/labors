@@ -920,7 +920,10 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(stored.disputedAt).toEqual(disputed.disputedAt);
   });
 
-  it("Rework 留痕后转移 Assignment 失败（并发下已被推进）：抛 DisputeStateError，留痕保留、Assignment 与账本不动（#659 已知缺口）", async () => {
+  // 留痕与转移 Assignment 不是同一个事务：转移没成功时门面撤回刚写下的
+  // 留痕（#1295，#1294 验收后续），不留「disputed 且已下 Rework」的半截
+  // 状态——那会让证据页误显示「Rework 后终裁」、也不能再下 Rework。
+  it("Rework 留痕后转移 Assignment 返回 undefined（并发下已被推进）：抛 DisputeStateError，留痕撤回、Assignment 与账本不动，之后还能再下 Rework", async () => {
     const ctx = await disputedCtx();
     const { disputes, repo } = ctx;
     // 模拟门面读到 disputed 之后、条件转移之前，Assignment 已被别的写入推进
@@ -934,10 +937,40 @@ describe("Disputes 门面（createDisputes，#423）", () => {
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
 
-    // 已知缺口：留痕已先落下（不同事务），Assignment 仍停在 disputed
     const record = await disputes.get(ctx.assignmentId);
     assertDefined(record);
-    expect(record.reworkOrderedBy).toBe("operator-1");
+    expect(record.reworkOrderedBy).toBeUndefined();
+    expect(record.reworkOrderedAt).toBeUndefined();
+    const stored = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(stored);
+    expect(stored.status).toBe("disputed");
+    expect(await repo.listLedgerEntries()).toHaveLength(LEDGER_AFTER_PUBLISH);
+
+    // 这一次 Rework 没有生效：仍可重新下，这次转移成功
+    const again = await disputes.orderRework("operator-2", ctx.assignmentId);
+    expect(again.reworkOrderedBy).toBe("operator-2");
+    const rejected = await repo.getAssignment(ctx.assignmentId);
+    assertDefined(rejected);
+    expect(rejected.status).toBe("rejected");
+  });
+
+  it("Rework 留痕后转移 Assignment 抛错：原始错误冒出（不被撤回盖住），留痕撤回、Assignment 与账本不动", async () => {
+    const ctx = await disputedCtx();
+    const { disputes, repo } = ctx;
+    const boom = new Error("connection terminated");
+    const spy = vi
+      .spyOn(repo, "transitionAssignment")
+      .mockRejectedValueOnce(boom);
+
+    await expect(
+      disputes.orderRework("operator-1", ctx.assignmentId),
+    ).rejects.toBe(boom);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+
+    const record = await disputes.get(ctx.assignmentId);
+    assertDefined(record);
+    expect(record.reworkOrderedBy).toBeUndefined();
     const stored = await repo.getAssignment(ctx.assignmentId);
     assertDefined(stored);
     expect(stored.status).toBe("disputed");

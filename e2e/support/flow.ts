@@ -17,6 +17,7 @@ import type {
 } from "../../app/core/ports";
 
 import { commandsFor } from "../../app/auth/commands";
+import type { MoneyVerdictKind } from "../../app/core/dispute";
 import { assertCents } from "../../app/core/money";
 import { DiskPhotoStore } from "../../app/photos/disk-photo-store";
 import { disputes, marketplace, repo } from "./db";
@@ -384,6 +385,18 @@ export function runE2ePayout(operatorId: string): Promise<Payout> {
  */
 export function orderRework(operatorId: string, assignmentId: string) {
   return disputes().orderRework(operatorId, assignmentId);
+}
+
+/**
+ * Operator 对 disputed 单提交资金类裁决（#1295 财务确认用例的支线）：
+ * 写待财务确认的裁决留痕、不动账本，后续由 finance Operator 在页面确认。
+ */
+export function submitMoneyVerdict(
+  operatorId: string,
+  assignmentId: string,
+  verdict: { kind: MoneyVerdictKind; workerBps?: number },
+) {
+  return disputes().submitMoneyVerdict(operatorId, assignmentId, verdict);
 }
 
 /**
