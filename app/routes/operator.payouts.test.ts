@@ -21,6 +21,7 @@ import { PRESET_CATEGORIES } from "../core/category";
 import { pendingPayables } from "../core/payout-summary";
 import { formatDateTime } from "../i18n/datetime";
 import { serializeLangCookie } from "../i18n/lang.server";
+import { saveWorkerBankAccountFixture } from "../test/worker-routes";
 
 const state = vi.hoisted(() => ({
   repo: undefined as InMemoryRepository | undefined,
@@ -163,6 +164,13 @@ async function createUserAndLogin(
   await state.repo!.createUser({ id, phone, role });
   const { commitLogin } = await import("../auth/session.server");
   return commitLogin(new Request("http://x/"), id);
+}
+
+/** 给 Worker 建账号并存银行账户：runPayout 只给有银行账户的 Worker 建批
+ *  （#1308，ADR 0015），要走真 runPayout 的用例先调它。 */
+async function bankedWorker(workerId: string, phone: string) {
+  await state.repo!.createUser({ id: workerId, phone, role: "worker" });
+  await saveWorkerBankAccountFixture(state.repo!, workerId);
 }
 
 /** 建一个 Operator 账号（权限按入参，undefined = 不设权限列）。 */
@@ -421,7 +429,7 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(data.rows).toEqual([]);
   });
 
-  it("有 Recovery：弹窗的实付总额与 Worker 数 = 随后 action 写出的批次合计与行数（#375 人工决定 2）", async () => {
+  it("有 Recovery：弹窗的实付总额与 Worker 数 = 随后 action 写出的批次行合计与行数（#375 人工决定 2）", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     const cookie = await createOperator(
       "operator-1",
@@ -430,6 +438,9 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     );
     await acceptedJob(getServerMarketplace());
     await acceptedJob(getServerMarketplace(), "w2", 5_500);
+    // runPayout 只给有银行账户的 Worker 建批（#1308，ADR 0015）。
+    await bankedWorker("w1", "+64210000012");
+    await bankedWorker("w2", "+64210000013");
     // w1 欠 8_000 Recovery：扣 min(8_000, floor(10_000 / 2)) = 5_000
     await state.repo!.appendLedgerEntry({
       at: NOW,
@@ -452,14 +463,25 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
 
     const payouts = await state.repo!.listPayouts();
     expect(payouts).toHaveLength(1);
-    expect(payouts[0]!.lines).toHaveLength(before.workerCount);
+    // 新批次的明细在批次行里（jsonb lines 为空，#1308）：两人各一行。
+    const lines = await state.repo!.listPayoutLines();
+    expect(lines).toHaveLength(before.workerCount);
+    expect(lines.map((line) => [line.workerId, line.amount, line.recovered])).toEqual([
+      ["w1", 5_000, 5_000],
+      ["w2", 5_500, 0],
+    ]);
     expect(
-      payouts[0]!.lines.reduce((sum, line) => sum + line.amount, 0),
+      lines.reduce((sum, line) => sum + line.amount, 0),
     ).toBe(before.payoutTotal);
     const after = await operatorPayouts.loader(
       payoutsLoaderArgs({ Cookie: cookie }),
     );
-    expect(after.rows[0]!.total).toBe(before.payoutTotal);
+    // 过渡态（#1309 之前历史行仍读 jsonb lines）：新批次那一行 Worker 数
+    // 与合计是 0；按批次行显示由 #1309 做。
+    expect(after.rows).toHaveLength(1);
+    expect(after.rows[0]!.at).toBe(formatDateTime(NOW, "en"));
+    expect(after.rows[0]!.workerCount).toBe(0);
+    expect(after.rows[0]!.total).toBe(0);
   });
 
   it("zh-CN：上次打款占位随语言（仍为「—」）", async () => {
@@ -479,7 +501,7 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(data.lastPayoutAt).toBe("—");
   });
 
-  it("打款后：PAYABLE 清零、历史按时间倒序、执行人按预置名、每行 Worker 数与总金额来自 lines", async () => {
+  it("打款后：PAYABLE 清零、历史按时间倒序、执行人按预置名；直接落库的旧批次每行 Worker 数与总金额来自 lines", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     const cookie = await createOperator(
       "operator-1",
@@ -498,8 +520,10 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
         { workerId: "w2", amount: 5_150, reference: "payout-old-2" },
       ],
     });
-    // 最近的一次：走真的 runPayout（时钟推进到 12-08 17:02）
+    // 最近的一次：走真的 runPayout（时钟推进到 12-08 17:02）；worker 要
+    // 先有银行账户才进批次（#1308）。
     const latest = new Date("2026-12-08T17:02:00.000Z");
+    await bankedWorker("w1", "+64210000012");
     state.clock!.set(latest);
     await getServerMarketplace().runPayout("operator-1");
 
@@ -512,19 +536,27 @@ describe("/operator/payouts loader：统计卡与历史表格", () => {
     expect(data.workerCount).toBe(0);
     expect(data.lastPayoutAt).toBe(formatDateTime(latest, "en"));
 
-    // 历史两行，倒序：runPayout 的一条在前
+    // 历史两行，倒序：runPayout 的一条在前。过渡态（#1309 之前历史行仍
+    // 读 jsonb lines）：新批次的 Worker 数与合计是 0、lines 为空；批次的
+    // 明细在批次行里，有一行 10_000。
     expect(data.rows).toHaveLength(2);
     expect(data.rows[0]).toEqual({
       id: data.rows[0]!.id,
       at: formatDateTime(latest, "en"),
       operatorName: "Operator 1",
-      workerCount: 1,
-      total: 10_000,
-      lines: [
-        // 未预置的 worker 回落 unknown（userNameKey 的安全回落）。
-        { workerId: "w1", workerName: "Unknown user", amount: 10_000, recovered: null },
-      ],
+      workerCount: 0,
+      total: 0,
+      lines: [],
     });
+    expect(
+      (await state.repo!.listPayoutLines()).map((line) => [
+        line.payoutId,
+        line.workerId,
+        line.amount,
+        line.recovered,
+        line.status,
+      ]),
+    ).toEqual([[data.rows[0]!.id, "w1", 10_000, 0, "pending"]]);
     expect(data.rows[1]).toEqual({
       id: data.rows[1]!.id,
       at: formatDateTime(earlier, "en"),
@@ -812,7 +844,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     expect(await state.repo!.listPayouts()).toEqual([]);
   });
 
-  it("网关中途失败：502 payoutFailed，不吞错（已记账目不回滚，决定 3A）", async () => {
+  it("有应付但 Worker 都没有银行账户：409 nothingToPay，不写库、应付留在 PAYABLE（#1308）", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     const cookie = await createOperator(
       "operator-1",
@@ -820,12 +852,35 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
       "finance",
     );
     await acceptedJob(getServerMarketplace());
-    // fake 网关没有失败注入（票面 Watch out）：用 spy 让 payout reject，
-    // 不改 fake 本身。
-    const spy = vi.spyOn(state.gateway!, "payout").mockRejectedValue(
-      new Error("gateway down"),
+
+    await withoutWrite(async () => {
+      const result = (await operatorPayouts.action(
+        actionArgs({ Cookie: cookie }),
+      )) as { data: { error: string }; init: ResponseInit };
+      expect(result.init.status).toBe(409);
+      expect(result.data.error).toBe("nothingToPay");
+    });
+    // 批次行也一条都没有；应付原样留在 PAYABLE。
+    expect(await state.repo!.listPayoutLines()).toEqual([]);
+    expect(
+      pendingPayables(await state.repo!.listLedgerEntries()).total,
+    ).toBe(10_000);
+  });
+
+  it("账本写入失败整批回滚：502 payoutFailed，不吞错，批次、批次行、账本都不变", async () => {
+    const { operatorPayouts, getServerMarketplace } = await loadRoutes();
+    const cookie = await createOperator(
+      "operator-1",
+      "+64210000004",
+      "finance",
     );
-    const errors: unknown[] = [];
+    await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    // 批次行和账本条目在同一个写入里落库（#1307 验收）：让下一条账本
+    // 写入抛错，验证不留「钱已到 PAYOUT_PENDING、批次却没有」的半截。
+    state.repo!.failNextLedgerAppend();
+    const errors: Array<Array<unknown>> = [];
     const errorSpy = vi.spyOn(console, "error").mockImplementation((...args) => {
       errors.push(args);
     });
@@ -838,10 +893,19 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
       expect(result.data.error).toBe("payoutFailed");
       // 不吞错：失败细节进了日志（供排查），页面只拿到错误码。
       expect(errors).toHaveLength(1);
-      // 网关失败发生在 savePayout 之前：没有 payouts 行。
+      expect(errors[0]).toHaveLength(1);
+      // 固定文案 = 路由前缀 + 错误的 name 与 message（后面跟堆栈）。
+      expect(String(errors[0]![0])).toMatch(
+        /^\[operator\.payouts\] runPayout failed: Error: ledger append failed\n/,
+      );
+      // 整批回滚：没有批次、没有批次行、账本一条没多（PAYABLE 还在）。
       expect(await state.repo!.listPayouts()).toEqual([]);
+      expect(await state.repo!.listPayoutLines()).toEqual([]);
+      expect(await state.repo!.listLedgerEntries()).toEqual(ledgerBefore);
+      expect(
+        pendingPayables(await state.repo!.listLedgerEntries()).total,
+      ).toBe(10_000);
     } finally {
-      spy.mockRestore();
       errorSpy.mockRestore();
     }
   });
@@ -854,6 +918,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
       "finance",
     );
     await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
     const ledgerBefore = (await state.repo!.listLedgerEntries()).length;
 
     const results = (await Promise.all([
@@ -868,7 +933,18 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     ).toBe("nothingToPay");
     const payouts = await state.repo!.listPayouts();
     expect(payouts).toHaveLength(1);
-    expect(payouts[0]!.lines.map((l) => l.amount)).toEqual([10_000]);
+    // 新批次不调网关：jsonb lines 为空，明细在批次行（待转账）。
+    expect(payouts[0]!.lines).toEqual([]);
+    const lines = await state.repo!.listPayoutLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      payoutId: payouts[0]!.id,
+      workerId: "w1",
+      amount: 10_000,
+      recovered: 0,
+      status: "pending",
+    });
+    expect(state.gateway!.payouts).toEqual([]);
     // 只多一条 Payout 账（无 Recovery）
     expect(await state.repo!.listLedgerEntries()).toHaveLength(
       ledgerBefore + 1,
@@ -883,6 +959,7 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
       "finance",
     );
     await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
 
     const result = (await operatorPayouts.action(
       actionArgs({ Cookie: cookie }),
@@ -893,12 +970,25 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     const payouts = await state.repo!.listPayouts();
     expect(payouts).toHaveLength(1);
     expect(payouts[0]!.operatorId).toBe("operator-1");
-    expect(payouts[0]!.lines).toEqual([
+    // 新批次不调网关（#1308，ADR 0015）：jsonb lines 为空，明细在批次行
+    //——每人一行「待转账」，带户名 / 账号快照和覆盖的 PAYABLE 条目。
+    expect(payouts[0]!.lines).toEqual([]);
+    expect(state.gateway!.payouts).toEqual([]);
+    const [payableEntry] = (await state.repo!.listLedgerEntries()).filter(
+      (entry) => entry.to === "PAYABLE:w1",
+    );
+    expect(await state.repo!.listPayoutLines()).toEqual([
       {
+        id: expect.any(String),
+        payoutId: payouts[0]!.id,
+        lineNo: 1,
         workerId: "w1",
         amount: 10_000,
-        reference: expect.any(String),
         recovered: 0,
+        status: "pending",
+        accountName: "Worker w1",
+        accountNumber: "12-3456-0000001-000",
+        payableEntryIds: [payableEntry!.id],
       },
     ]);
     // 打款后 PAYABLE 清零：待打款总额回到 0。

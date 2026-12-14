@@ -1,0 +1,143 @@
+// 建批（#1308，ADR 0015）：runPayout 不调支付网关，按打款计划（planPayout）
+// 生成「待转账」批次——有银行账户的 Worker 每人一行，账本记
+// `PAYABLE:<w>` → `PAYOUT_PENDING:<w>`（Recovery 扣回照旧先记
+// `PAYABLE:<w>` → `RECOVERY:<w>`）；没有银行账户的 Worker 不进批次，
+// 应付留在 PAYABLE，下一次批次再纳入。
+// 这里只有纯函数：读账本、查银行账户、建批都在 executePayout 的
+// exclusive("payout") 锁里做，批次行与账本条目由 savePayoutWithLines
+// 同一个事务写入——不能先 appendLedgerEntry 再建批，否则会出现钱停在
+// PAYOUT_PENDING 却没有批次行（#1307 验收）。
+
+import type { LedgerEntry, NewLedgerEntry } from "./ledger";
+import type {
+  NewPayoutBatchLine,
+  PayoutBatchLine,
+  WorkerBankAccount,
+} from "./ports";
+import type { PayoutPlan, PayoutPlanLine } from "./payout-summary";
+
+const PAYABLE_PREFIX = "PAYABLE:";
+
+/** 打款计划按银行账户拆开的结果（也是 previewPayout 的返回形状）。 */
+export interface PayoutPlanSplit {
+  /** 可入批的计划行（有银行账户的 Worker），顺序同计划（按 workerId 排序）。 */
+  lines: PayoutPlanLine[];
+  /** 有应付但没有银行账户的 Worker：不进批次，应付留在 PAYABLE。 */
+  missingBankAccount: string[];
+}
+
+/**
+ * 打款计划按银行账户拆开（ADR 0015）。previewPayout 与 executePayout
+ * 共用这一个函数，预览里能入批的 Worker 就是随后建批的 Worker。
+ */
+export function splitPayoutPlan(
+  plan: PayoutPlan,
+  accounts: readonly WorkerBankAccount[],
+): PayoutPlanSplit {
+  const withAccount = new Set(accounts.map((account) => account.userId));
+  const lines: PayoutPlanLine[] = [];
+  const missingBankAccount: string[] = [];
+  for (const line of plan.lines) {
+    if (withAccount.has(line.workerId)) {
+      lines.push(line);
+    } else {
+      missingBankAccount.push(line.workerId);
+    }
+  }
+  return { lines, missingBankAccount };
+}
+
+/**
+ * 已被 pending / paid 批次行覆盖的 PAYABLE 条目 id。存储层不防同一
+ * 条目进两批（payable_entry_ids 是 jsonb；failed 行的条目要能重新
+ * 入批，做不了唯一约束），所以建批前由 core 去掉；failed 行的钱已
+ * 退回 PAYABLE（#1311），它的条目不算已覆盖。
+ */
+export function coveredPayableEntryIds(
+  existingLines: readonly PayoutBatchLine[],
+): Set<string> {
+  const covered = new Set<string>();
+  for (const line of existingLines) {
+    if (line.status === "failed") {
+      continue;
+    }
+    for (const id of line.payableEntryIds) {
+      covered.add(id);
+    }
+  }
+  return covered;
+}
+
+/**
+ * 按可入批的计划行生成批次行（NewPayoutBatchLine，状态、行号由
+ * Repository 分配）与账本条目，全部用建批时刻 at。金额仍按余额
+ * （计划行），不从条目求和：payableEntryIds 只是「这一行覆盖了哪些
+ * PAYABLE 入账条目」——该 Worker 所有 `to === "PAYABLE:<w>"` 的条目，
+ * 去掉已在 pending / paid 行里的（账本顺序）。户名与账号取自银行
+ * 账户，是建批那一刻的快照，不随后续改绑变化（#24）。
+ */
+export function draftPayoutBatch(input: {
+  at: Date;
+  /** splitPayoutPlan(...).lines。 */
+  planLines: readonly PayoutPlanLine[];
+  accounts: readonly WorkerBankAccount[];
+  ledgerEntries: readonly LedgerEntry[];
+  /** 已有的全部批次行（Repository.listPayoutLines()）。 */
+  existingLines: readonly PayoutBatchLine[];
+}): { lines: NewPayoutBatchLine[]; entries: NewLedgerEntry[] } {
+  const { at } = input;
+  const accountOf = new Map(
+    input.accounts.map((account) => [account.userId, account]),
+  );
+  const covered = coveredPayableEntryIds(input.existingLines);
+  // 只收要入批的 Worker 的入账条目（常数次遍历，不对每个 Worker 各扫一遍账本）。
+  const payableEntryIds = new Map<string, string[]>();
+  for (const planLine of input.planLines) {
+    payableEntryIds.set(planLine.workerId, []);
+  }
+  for (const entry of input.ledgerEntries) {
+    if (!entry.to.startsWith(PAYABLE_PREFIX) || covered.has(entry.id)) {
+      continue;
+    }
+    const ids = payableEntryIds.get(entry.to.slice(PAYABLE_PREFIX.length));
+    if (ids !== undefined) {
+      ids.push(entry.id);
+    }
+  }
+
+  const lines: NewPayoutBatchLine[] = [];
+  const entries: NewLedgerEntry[] = [];
+  for (const planLine of input.planLines) {
+    const { workerId } = planLine;
+    const account = accountOf.get(workerId);
+    // 可入批的行按定义都有账户；这里再挡一次，缺账户的 Worker 绝不记账。
+    if (account === undefined) {
+      continue;
+    }
+    if (planLine.recovered > 0) {
+      entries.push({
+        at,
+        from: `PAYABLE:${workerId}`,
+        to: `RECOVERY:${workerId}`,
+        amount: planLine.recovered,
+        memo: "Recovery",
+      });
+    }
+    entries.push({
+      at,
+      from: `PAYABLE:${workerId}`,
+      to: `PAYOUT_PENDING:${workerId}`,
+      amount: planLine.amount,
+      memo: "Payout",
+    });
+    lines.push({
+      workerId,
+      amount: planLine.amount,
+      recovered: planLine.recovered,
+      accountName: account.accountName,
+      accountNumber: account.accountNumber,
+      payableEntryIds: payableEntryIds.get(workerId) ?? [],
+    });
+  }
+  return { lines, entries };
+}

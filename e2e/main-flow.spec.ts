@@ -5293,16 +5293,38 @@ test.describe.serial("主链路", () => {
 
   // #376（历史行抽屉 + 夹具执行的 Payout）：生产构建没有「执行打款」
   // 按钮（#235 决定 A1：fake 网关不进生产），打款由夹具直调 runPayout
-  //（FakePaymentGateway 转账，真实账本 / payouts 落库）。此前主链路只有
-  // 第一张 Job（12000 分）被验收，worker-1 带 #334 用例记下的 1234 分
-  // Recovery：抽屉里 worker-1 的「实付 + 扣回」= Job 价格，证明验收不扣
-  // Retention（ADR 0004）、扣回只在 Payout 时发生。共享库里别的 PAYABLE
-  // 余额会被同一次 Payout 一起打掉，所以按 worker-1 的名字找行，不断言
-  // Worker 数或合计的绝对值。
-  test("Payout 页：执行一次打款后历史行抽屉按 Worker 显示金额（#376）", async () => {
+  //（真实账本 / 批次落库）。此前主链路只有第一张 Job（12000 分）被验收，
+  // worker-1 带 #334 用例记下的 1234 分 Recovery：批次行里 worker-1 的
+  //「实付 + 扣回」= Job 价格，证明验收不扣 Retention（ADR 0004）、扣回
+  // 只在 Payout 时发生。
+  // #1308 起 runPayout 不调网关，只给有银行账户的 Worker 建「待转账」
+  // 批次、账本记 PAYOUT_PENDING（ADR 0015）：金额按批次行断言（查库）。
+  // 历史行和抽屉还读旧批次的 jsonb lines，按批次行显示由 #1309 做，在
+  // 那之前新批次的历史行是 0 个 Worker（过渡态），这里只断言抽屉开合。
+  test("Payout 页：执行一次打款后生成待转账批次，历史行抽屉可开合（#376、#1308）", async () => {
     const page = operatorPage!;
     // operator-1（finance，#375 用例前已登录；发码 60 秒限频，不再登录）。
-    await runE2ePayout("operator-1");
+    const payout = await runE2ePayout("operator-1");
+
+    // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
+    // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
+    // PAIDOUT（财务登记转账后才转入，#1311）。
+    const lines = (await repo.listPayoutLines()).filter(
+      (line) => line.payoutId === payout.id,
+    );
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      workerId: "worker-1",
+      status: "pending",
+      amount: 10_766,
+      recovered: 1_234,
+    });
+    const workerEntries = (await repo.listLedgerEntries()).filter(
+      (entry) => entry.to === "PAIDOUT:worker-1" || entry.to === "PAYOUT_PENDING:worker-1",
+    );
+    expect(workerEntries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYOUT_PENDING:worker-1", 10_766],
+    ]);
 
     await page.goto("/operator/payouts");
     // 待打款清零：PAYABLE 已全部转出（统计卡第一张；确认按钮与抽屉合计
@@ -5311,8 +5333,8 @@ test.describe.serial("主链路", () => {
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("NZ$0.00");
 
-    // 历史表格新增本次打款的一行；点开后抽屉按 Worker 列金额（抽屉里
-    // 也有表格，行定位限定在历史小节内）。
+    // 历史表格新增本次批次的一行；点开后抽屉能开能关（抽屉里也有
+    // 表格，行定位限定在历史小节内）。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
@@ -5325,10 +5347,6 @@ test.describe.serial("主链路", () => {
     await expect(
       drawer.getByRole("heading", { name: "Payout detail" }),
     ).toBeVisible();
-    const workerLine = drawer.getByRole("row").filter({ hasText: "Worker 1" });
-    // 实付 NZ$107.66（12000 − 1234）+ 扣回 NZ$12.34 = Job 价格 NZ$120.00。
-    await expect(workerLine).toContainText("NZ$107.66");
-    await expect(workerLine).toContainText("NZ$12.34");
 
     // Esc 关抽屉；再点开用关闭按钮关。
     await page.keyboard.press("Escape");
@@ -6308,7 +6326,7 @@ test.describe.serial("主链路", () => {
   // 与中文 Job（evidenceSubmitted）两张锁定中（#898 的三张放弃单排在
   // 后面，此时还没有；放弃后是 withdrawn，本来也不计入），加上 #839 的
   // operator list going job（checkedIn）一共三张，锁定中 = 36000。
-  test("Worker 收入页：四个数与本人 Payout 记录，别人的金额不出现（#686 拆 1/3）", async () => {
+  test("Worker 收入页：统计卡与 Payout 记录（待转账不算已打款），别人的金额不出现（#686 拆 1/3、#1308）", async () => {
     const page = workerPage!;
     await page.goto("/worker/earnings");
 
@@ -6326,18 +6344,24 @@ test.describe.serial("主链路", () => {
     await expect(cards.nth(0)).toContainText("NZ$1,250.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
+    // 已打款累计按 PAIDOUT 余额算（#1308）：#376 那一批还在「待转账」
+    //（PAYOUT_PENDING），不算已打款，所以是 0。
     await expect(cards.nth(2)).toContainText("Total paid out");
-    await expect(cards.nth(2)).toContainText("NZ$107.66");
+    await expect(cards.nth(2)).toContainText("NZ$0.00");
     await expect(page.getByText("Outstanding Recovery")).toHaveCount(0);
 
-    // Payout 记录：#376 那一批的一行，实付与扣回都显示。
+    // Payout 记录仍读旧批次的 jsonb lines：待转账批次不在这里（按批次行
+    // 显示由 #1314 做），所以是空态（表格里只有一行空态文案）。
     const historySection = page.locator("section", {
       has: page.getByRole("heading", { name: "Payout history" }),
     });
-    const historyRow = historySection.locator("tbody tr");
-    await expect(historyRow).toHaveCount(1);
-    await expect(historyRow.first()).toContainText("NZ$107.66");
-    await expect(historyRow.first()).toContainText("NZ$12.34");
+    await expect(
+      page.getByRole("heading", { name: "Payout history" }),
+    ).toBeVisible();
+    await expect(historySection.locator("tbody tr")).toHaveCount(1);
+    await expect(historySection.getByText("No payouts yet.")).toBeVisible();
+    await expect(page.getByText("NZ$107.66")).toHaveCount(0);
+    await expect(page.getByText("NZ$12.34")).toHaveCount(0);
 
     // worker-2：只有自己锁定中的三张单，没有 worker-1 的金额与批次。
     const worker2 = worker2Page!;

@@ -5,6 +5,10 @@
 // workerEarnings 的返回对象加 lang，不下发账本条目、余额表或批次的
 // reference / operatorId（金额是敏感数据）。汇总口径的纯函数测试在
 // app/worker/earnings.test.ts，这里测路由怎么取数、怎么挡人。
+// #1308 起 runPayout 只建「待转账」批次（记 PAYOUT_PENDING、不记
+// PAIDOUT，批次没有 jsonb lines）：已打款累计只看 PAIDOUT 余额，新批次
+// 不产生 Payout 行；带 jsonb lines 的只有 #1307 之前调网关建的历史批次。
+// loader 不下发 inTransfer（页面还没有「转账中」一栏）：#1314 做。
 // mock 夹具见 app/test/worker-routes.ts，状态推进走 marketplace 命令
 //（grab → checkIn → evidence → accept、runPayout）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +17,7 @@ import type { Route } from "./+types/worker.earnings";
 import {
   catchThrown,
   resetWorkerRouteState,
+  saveWorkerBankAccountFixture,
   seedOpenJob,
   seedWorkerRouteUsers,
   workerRouteRepositoryModule,
@@ -191,19 +196,24 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     expect(result.payouts).toEqual([]);
   });
 
-  it("Payout 之后：待打款清零、已打款累计与 Payout 行带实付与扣回（验收 1）", async () => {
+  it("runPayout 建批之后：待打款清零，钱记在转账中——不算已打款、没有 Payout 行（#1308）", async () => {
     const { loader, commitLogin, marketplace } = await loadEarnings();
     await seedWorkerRouteUsers(workerRouteState.repo!);
     await oweRecovery("worker-1", 8_000);
     await seedAcceptedAssignment(marketplace);
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
     // 扣减额 = min(8_000, floor(12_000 / 2)) = 6_000（#333）；实付 6_000
     const payout = await marketplace.runPayout("operator-1");
-    expect(payout.lines).toHaveLength(1);
-    expect(payout.lines[0]).toMatchObject({
-      workerId: "worker-1",
-      amount: 6_000,
-      recovered: 6_000,
-    });
+    // 明细在批次行里（待转账），批次的 jsonb lines 是空的
+    expect(payout.lines).toEqual([]);
+    expect((await marketplace.getPayoutBatch(payout.id))!.lines).toEqual([
+      expect.objectContaining({
+        workerId: "worker-1",
+        amount: 6_000,
+        recovered: 6_000,
+        status: "pending",
+      }),
+    ]);
     const cookie = await commitLogin(new Request("http://x/"), "worker-1");
 
     const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
@@ -215,12 +225,83 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     };
 
     expect(result.payable).toBe(0);
-    expect(result.paidTotal).toBe(6_000);
+    // 财务还没登记转账：不算已打款
+    expect(result.paidTotal).toBe(0);
     expect(result.recoveryOutstanding).toBe(2_000);
     // 打款后没有待打款：planPayout 里没有本人那行，下次扣回 0
     expect(result.recoveryNextDeduction).toBe(0);
+    expect(result.payouts).toEqual([]);
+  });
+
+  it("财务登记转账（PAYOUT_PENDING → PAIDOUT）之后：已打款累计按 PAIDOUT 余额算（#1308）", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await seedAcceptedAssignment(marketplace);
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
+    await marketplace.runPayout("operator-1");
+    // #1311 的登记记账，这里直接记一条（登记命令不在本票）
+    await workerRouteState.repo!.appendLedgerEntry({
+      at: new Date("2027-01-11T08:00:00Z"),
+      from: "PAYOUT_PENDING:worker-1",
+      to: "PAIDOUT:worker-1",
+      amount: 12_000,
+      memo: "Payout paid (test fixture)",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      payable: number;
+      paidTotal: number;
+      payouts: unknown[];
+    };
+
+    expect(result.payable).toBe(0);
+    expect(result.paidTotal).toBe(12_000);
+    // 新批次没有 jsonb lines：登记之后也不出现在 Payout 记录里（按行显示
+    // 由 #1314 做）
+    expect(result.payouts).toEqual([]);
+  });
+
+  it("历史批次（调网关时建的，带 jsonb lines）：已打款累计与 Payout 行带实付与扣回（验收 1）", async () => {
+    const { loader, commitLogin, marketplace } = await loadEarnings();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    await oweRecovery("worker-1", 8_000);
+    await seedAcceptedAssignment(marketplace);
+    // #1307 之前 runPayout 的落库形状：账本直接记到 PAIDOUT，批次带明细。
+    const repo = workerRouteState.repo!;
+    await repo.appendLedgerEntry({
+      at: new Date("2027-01-10T09:00:00Z"),
+      from: "PAYABLE:worker-1",
+      to: "RECOVERY:worker-1",
+      amount: 6_000,
+      memo: "Recovery",
+    });
+    await repo.appendLedgerEntry({
+      at: new Date("2027-01-10T09:00:00Z"),
+      from: "PAYABLE:worker-1",
+      to: "PAIDOUT:worker-1",
+      amount: 6_000,
+      memo: "Payout",
+    });
+    const legacy = await repo.savePayout({
+      at: new Date("2027-01-10T09:00:00Z"),
+      operatorId: "operator-1",
+      lines: [{ workerId: "worker-1", amount: 6_000, recovered: 6_000, reference: "ref-legacy" }],
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      payable: number;
+      paidTotal: number;
+      recoveryOutstanding: number;
+      payouts: Array<{ id: string; amount: number; recovered?: number }>;
+    };
+
+    expect(result.payable).toBe(0);
+    expect(result.paidTotal).toBe(6_000);
+    expect(result.recoveryOutstanding).toBe(2_000);
     expect(result.payouts).toHaveLength(1);
-    expect(result.payouts[0].id).toBe(payout.id);
+    expect(result.payouts[0].id).toBe(legacy.id);
     expect(result.payouts[0].amount).toBe(6_000);
     expect(result.payouts[0].recovered).toBe(6_000);
   });
@@ -234,10 +315,14 @@ describe("/worker/earnings loader：本人的汇总与 Payout 记录", () => {
     await oweRecovery("worker-1", 8_000);
     const other = await seedFundedJob(1);
     await marketplace.grab("worker-2", other);
+    await saveWorkerBankAccountFixture(workerRouteState.repo!, "worker-1");
     await seedAcceptedAssignment(marketplace, 2);
     const payout = await marketplace.runPayout("operator-1");
-    // 批次里只有 worker-1（worker-2 没有待打款）
-    expect(payout.lines.map((l) => l.workerId)).toEqual(["worker-1"]);
+    // 批次里只有 worker-1（worker-2 没有待打款），待转账
+    expect(payout.lines).toEqual([]);
+    expect(
+      (await marketplace.getPayoutBatch(payout.id))!.lines.map((l) => [l.workerId, l.status]),
+    ).toEqual([["worker-1", "pending"]]);
     const cookie = await commitLogin(new Request("http://x/"), "worker-2");
 
     const result = (await loader(loaderArgs({ Cookie: cookie }))) as Record<
