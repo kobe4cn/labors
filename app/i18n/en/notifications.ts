@@ -17,6 +17,10 @@ const en = {
   "notifications.event.jobPaymentFailed": 'Payment for job "{title}" failed.',
   "notifications.event.jobPaymentSucceeded":
     'Payment for job "{title}" succeeded.',
+  // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
+  // 方式页（页面标题 "Payment method"）重新绑卡后由 Member 重新发布。
+  "notifications.event.paymentVerificationRequired":
+    'Payment for job "{title}" needs verification and the job was not published. Re-add your card under Payment method, then republish the job.',
   "notifications.event.jobAccepted": 'Job "{title}" has been accepted.',
   "notifications.event.chatMessage":
     "New chat message on assignment {id}.",

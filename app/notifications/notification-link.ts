@@ -51,6 +51,15 @@ export function notificationHref(
       // Member，#692、#858）：跳到 Job 详情页看状态；Worker 收不到，
       // 保底回本页。
       return role === "requester" ? `/requester/jobs/${event.jobId}` : null;
+    case "paymentVerificationRequired":
+      // #1449（#1339 的决定 Q1 / Q3）：离线扣卡需要验证的单不自动恢复，
+      // 回来完成验证 = 管理员在付款方式页重新绑卡，所以跳该 Organization
+      // 的付款方式页而不是 Job 详情。orgId 由服务端写入（写入侧过
+      // pickNotificationEvent 白名单），不是用户输入；付款方式页自己实时
+      // 校验管理员身份。只发给管理员：Worker 一侧保底回本页。
+      return role === "requester"
+        ? `/requester/organizations/${event.orgId}/payment-method`
+        : null;
   }
 }
 
@@ -80,6 +89,8 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.jobPaymentFailed";
     case "jobPaymentSucceeded":
       return "notifications.event.jobPaymentSucceeded";
+    case "paymentVerificationRequired":
+      return "notifications.event.paymentVerificationRequired";
     default: {
       // 只可能是上面没列到的 kind：类型上不可达。
       const exhaustive: never = event;

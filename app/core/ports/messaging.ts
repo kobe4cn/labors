@@ -22,7 +22,10 @@ export type NotificationEvent =
       jobId: string;
       assignmentId: string;
       disputed: boolean;
-    };
+    }
+  // 离线扣卡需要验证（requires_action，#1339 / #1449）：发给 Organization
+  // 管理员，回付款方式页重新绑卡。orgId 是 Organization 的 id。
+  | { kind: "paymentVerificationRequired"; jobId: string; orgId: string };
 
 /**
  * 按 kind 白名单只留该 kind 声明的字段（#1053）：publish 的入参类型
@@ -64,6 +67,12 @@ export function pickNotificationEvent(
         jobId: event.jobId,
         assignmentId: event.assignmentId,
         disputed: event.disputed,
+      };
+    case "paymentVerificationRequired":
+      return {
+        kind: event.kind,
+        jobId: event.jobId,
+        orgId: event.orgId,
       };
     default: {
       // 穷举检查：联合类型加了新 kind 而 switch 没跟上时，这里编译报错。

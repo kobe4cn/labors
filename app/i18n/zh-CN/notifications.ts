@@ -21,6 +21,10 @@ const zhCN: Record<keyof typeof enNotifications, string> = {
     "工单「{title}」的完工凭证已打回并转为 Dispute，由运营裁决。",
   "notifications.event.jobPaymentFailed": "工单「{title}」支付失败。",
   "notifications.event.jobPaymentSucceeded": "工单「{title}」支付已成功。",
+  // 离线扣卡需要验证（#1449，#1339 的决定）：单没发出去，管理员到付款
+  // 方式页（页面标题「付款方式」）重新绑定后由 Member 重新发布。
+  "notifications.event.paymentVerificationRequired":
+    "工单「{title}」付款需要验证，未能发布。请到「付款方式」重新绑定，完成后重新发布工单。",
   "notifications.event.jobAccepted": "工单「{title}」已验收。",
   "notifications.event.chatMessage": "工单 {id} 有新的聊天消息。",
   "notifications.unread": "未读：{count}",

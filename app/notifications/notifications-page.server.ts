@@ -54,7 +54,7 @@ export interface NotificationsPageData {
 }
 
 /**
- * 事件里取 Job 标题用的 jobId（#1052）：带 jobId 的 6 种事件返回
+ * 事件里取 Job 标题用的 jobId（#1052）：带 jobId 的 7 种事件返回
  * event.jobId，chatMessage 只带 assignmentId、返回 undefined。穷尽
  * switch，新 kind 漏写时 typecheck 报错。
  */
@@ -67,6 +67,7 @@ function jobIdForTitle(event: NotificationEvent): string | undefined {
     case "jobPaymentFailed":
     case "jobPaymentSucceeded":
     case "evidenceRejected":
+    case "paymentVerificationRequired":
       return event.jobId;
     case "chatMessage":
       return undefined;
@@ -94,6 +95,7 @@ function textFor(
     case "jobPaymentFailed":
     case "jobPaymentSucceeded":
     case "evidenceRejected":
+    case "paymentVerificationRequired":
       return template
         .split("{title}")
         .join(titles.get(event.jobId) ?? event.jobId);

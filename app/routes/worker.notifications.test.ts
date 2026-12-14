@@ -761,6 +761,36 @@ describe("/worker/notifications action：标记已读并跳转", () => {
     }
     expect(await notifier.unreadCount("worker-1")).toBe(0);
   });
+
+  it("paymentVerificationRequired（#1449）：Worker 一侧没有目的地，302 回本通知页，仍标记已读", async () => {
+    const { loader, action, commitLogin, notifier } = await loadNotifications();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const job = await seedOpenJob(workerRouteState.repo!);
+    const mine = await publish(notifier, "worker-1", {
+      kind: "paymentVerificationRequired",
+      jobId: job.id,
+      orgId: "org-pv",
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // Worker 通知页照常渲染这条（文案与 Requester 页共用，插 Job 标题）。
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ id: string; text: string; read: boolean }>;
+      unread: number;
+    };
+    expect(data.rows).toHaveLength(1);
+    expect(data.rows[0]).toMatchObject({
+      id: mine,
+      text: 'Payment for job "Garden tidy-up" needs verification and the job was not published. Re-add your card under Payment method, then republish the job.',
+      read: false,
+    });
+
+    // 付款方式页只对该 Organization 的管理员开放：Worker 点它不跳过去。
+    const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
+    expect(result.status).toBe(302);
+    expect(result.headers.get("Location")).toBe("/worker/notifications");
+    expect(await notifier.unreadCount("worker-1")).toBe(0);
+  });
 });
 
 describe("/worker/notifications action：翻页中点通知回本页保留 before（#994）", () => {

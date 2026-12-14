@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { AdditionalBonusDuplicateError } from "./additional-bonus";
 import type { NewLedgerEntry } from "./ledger";
+import type { NotificationEvent } from "./ports";
 import { FakeNotifier } from "./fakes/messaging";
 import { FakePaymentGateway } from "./fakes/payments";
 import { InMemoryPhotoStore, InMemoryRepository } from "./fakes";
@@ -65,6 +66,28 @@ notifierContract("FakeNotifier", async () => ({
   notifier: new FakeNotifier(),
   reset: async () => {},
 }));
+
+// paymentVerificationRequired（#1449）先只锁 Fake 的写入侧白名单：它的 PG
+// 读回（eventFromRow）由后续子票补，现在进共享契约会让 PG 侧变红；读回
+// 补上后把这条挪进 notifierContract（写法同 evidenceRejected 那条）。
+describe("FakeNotifier：paymentVerificationRequired 的写入侧白名单（#1449）", () => {
+  it("带多余字段只留 kind、jobId、orgId：Organization 名称、电话不进通知（#27）", async () => {
+    const notifier = new FakeNotifier();
+    await notifier.publish("org-admin-1", {
+      kind: "paymentVerificationRequired",
+      jobId: "job-9",
+      orgId: "org-9",
+      organizationName: "Demo Organization Ltd",
+      phone: "0210000002",
+    } as NotificationEvent);
+
+    expect(
+      (await notifier.listFor("org-admin-1", { limit: 50 })).map((n) => n.event),
+    ).toEqual([
+      { kind: "paymentVerificationRequired", jobId: "job-9", orgId: "org-9" },
+    ]);
+  });
+});
 
 // 契约之外的 fake 专属行为（错误路径、离线扣款），Stripe 侧不共享：
 // Stripe 的失败语义由 API 决定，接线票（#23 子票 6）再对齐。
