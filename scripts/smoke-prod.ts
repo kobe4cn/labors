@@ -603,6 +603,9 @@ async function checkAddressLeak(port: number): Promise<void> {
       "/operator/categories/x",
       "/operator/categories/new",
       "/operator/payouts",
+      // Payout 批次明细页与付款文件 CSV（#1310）：下发完整银行账号，财务门禁。
+      "/operator/payouts/x",
+      "/operator/payouts/x/csv",
       // Recovery 处理页（#1026）：财务门禁，地址泄露检查一并挡非财务。
       "/operator/recoveries",
       "/operator/credential-types",
@@ -860,6 +863,11 @@ async function checkMalformedIds(port: number, server: ProdServer): Promise<void
       { path: "/operator/jobs/%00", session: operatorSession, expectedPost: 405 },
       // Operator Dispute 证据页（#1211）：没有 action，POST 由框架回 405。
       { path: "/operator/disputes/%00", session: operatorSession, expectedPost: 405 },
+      // Payout 批次明细页与付款文件 CSV（#1310）：财务门禁在前（上面建的是
+      // finance Operator），过门后路由自己先过 isPlausibleId，不拿 NUL 查库；
+      // 没有 action，POST 由框架回 405。
+      { path: "/operator/payouts/%00", session: operatorSession, expectedPost: 405 },
+      { path: "/operator/payouts/%00/csv", session: operatorSession, expectedPost: 405 },
     ];
     for (const { path, session, expectedPost } of paths) {
       const page = await getUrl(port, path, { Cookie: session });

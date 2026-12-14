@@ -12,6 +12,7 @@
 // Requester 端的确认验收也走 UI；#1094 起打回（Requester 详情页的打回
 // 按钮）也走 UI）。Payout 也走 UI（#1309）：财务二次确认后执行（#375 的执行
 // 按钮），打款页统计与历史行抽屉有真实断言。
+import { readFile } from "node:fs/promises";
 import {
   expect,
   test,
@@ -5484,7 +5485,7 @@ test.describe.serial("主链路", () => {
   // 行里 worker-1 的「实付 + 扣回」= Job 价格，证明验收不扣 Retention
   //（ADR 0004）、扣回只在 Payout 时发生。worker-1 的银行账户由测试进程
   // 直接写库（账号合法、虚构；页面填写走 #1306 的用例）。
-  test("Payout 页：Run payout 二次确认后生成待转账批次，历史行与抽屉按批次行显示（#375、#376、#1308、#1309）", async () => {
+  test("Payout 页：Run payout 二次确认后生成待转账批次，历史行与抽屉按批次行显示，批次链接进明细页并下载 CSV（#375、#376、#1308、#1309、#1310）", async () => {
     const page = operatorPage!;
     // operator-1（finance，#374 用例末已登录；发码 60 秒限频，不再登录）。
     await repo.saveWorkerBankAccount(
@@ -5587,8 +5588,9 @@ test.describe.serial("主链路", () => {
       "NZ$12.34",
       "Pending transfer",
     ]);
-    // 批次行带完整银行账号快照，打款页不下发（#1310、#1313 才用）：整页
-    // 不含账号的数字段。
+    // 批次行带完整银行账号快照，打款页不下发（只有 #1310 的批次明细页与
+    // CSV 才用）：整页不含账号的数字段。这条只适用于打款页，本用例后面
+    // 进明细页后不再对整页断言。
     expect(await page.content()).not.toContain("0000001");
 
     // Esc 关抽屉；再点开用关闭按钮关。
@@ -5629,6 +5631,127 @@ test.describe.serial("主链路", () => {
       .toBe(viewportHeight);
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
+
+    // 批次链接（#1310）：历史行最后一格有且只有一个链接 P<seq>，指向批次
+    // 明细页。行本身可点击（开抽屉），键盘激活链接时 Enter 的 keydown 不能
+    // 被父行截走；聚焦与按键沿用上面 CDP 聚焦怪癖的写法（第一下没送到
+    // 就再按一下，最终由下面的全超时断言说了算）。
+    const batchPath = `/operator/payouts/${payout.id}`;
+    const batchUrl = new RegExp(`${batchPath}$`);
+    const batchLink = historyRow.getByRole("cell").nth(4).getByRole("link");
+    await expect(batchLink).toHaveCount(1);
+    await expect(batchLink).toHaveText(`P${payout.seq}`);
+    await expect(batchLink).toHaveAttribute("href", batchPath);
+    await batchLink.evaluate((link) => link.focus());
+    await expect(batchLink).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(batchUrl, { timeout: 1500 }).catch(async () => {
+      await page.keyboard.press("Enter");
+    });
+    await expect(page).toHaveURL(batchUrl);
+    await expect(drawer).toBeHidden();
+
+    // 明细页按元素断言：八列表头齐全；worker-1 一行依次是行号、建批时的
+    // 户名快照、完整账号、实付、Labors / Payout / P<seq>-1、「待转账」；
+    // 表下合计 = 批次行之和。
+    await expect(page.locator("h1")).toHaveText(`Payout batch P${payout.seq}`);
+    const batchTables = page.getByRole("table");
+    await expect(batchTables).toHaveCount(1);
+    await expect(batchTables.locator("th")).toHaveText([
+      "Line",
+      "Payee name",
+      "Account number",
+      "Amount",
+      "Particulars",
+      "Code",
+      "Reference",
+      "Status",
+    ]);
+    const batchRows = batchTables.locator("tbody tr");
+    await expect(batchRows).toHaveCount(lines.length);
+    await expect(batchRows.first().getByRole("cell")).toHaveText([
+      "1",
+      "Worker 1",
+      "12-3456-0000001-000",
+      "NZ$107.66",
+      "Labors",
+      "Payout",
+      `P${payout.seq}-1`,
+      "Pending transfer",
+    ]);
+    const totalLabel = page.getByText("Total", { exact: true });
+    await expect(totalLabel).toHaveCount(1);
+    await expect(totalLabel.locator("..")).toHaveText("TotalNZ$107.66");
+
+    // 生产构建上的响应头（路由的 headers 导出只在真实服务上生效）：明细页
+    // 与 .data 不缓存；CSV 是 UTF-8 附件、文件名带批次号、不缓存。
+    const documentResponse = await page.request.get(batchPath);
+    expect(documentResponse.status()).toBe(200);
+    expect(documentResponse.headers()["cache-control"]).toBe(
+      "private, no-store",
+    );
+    const dataResponse = await page.request.get(`${batchPath}.data`);
+    expect(dataResponse.status()).toBe(200);
+    expect(dataResponse.headers()["cache-control"]).toBe(
+      "private, no-store",
+    );
+    const csvResponse = await page.request.get(`${batchPath}/csv`);
+    expect(csvResponse.status()).toBe(200);
+    expect(csvResponse.headers()["content-type"]).toBe(
+      "text/csv; charset=utf-8",
+    );
+    expect(csvResponse.headers()["content-disposition"]).toBe(
+      `attachment; filename="payout-P${payout.seq}.csv"`,
+    );
+    expect(csvResponse.headers()["cache-control"]).toBe("no-store");
+
+    // 点「Download CSV」真的触发下载（资源路由没有组件，按钮走整页请求）。
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("link", { name: "Download CSV" }).click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe(`payout-P${payout.seq}.csv`);
+    const savedPath = await download.path();
+    if (!savedPath) {
+      throw new Error("付款文件下载没有落盘");
+    }
+    const csvBytes = await readFile(savedPath);
+    // UTF-8 带 BOM，按字节断言：text() 与默认的 TextDecoder 都会按 spec
+    // 剥掉开头的 BOM，解码时要 ignoreBOM: true（保留 BOM）。
+    expect([...csvBytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+    const csv = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+      csvBytes,
+    );
+    // 表头固定；数据行与库里这一批的批次行逐一相同（按行号升序），金额
+    // 是两位小数的元。
+    const expectedRows = [...lines]
+      .sort((a, b) => a.lineNo - b.lineNo)
+      .map((line) =>
+        [
+          line.accountName,
+          line.accountNumber,
+          `${Math.trunc(line.amount / 100)}.${String(line.amount % 100).padStart(2, "0")}`,
+          "Labors",
+          "Payout",
+          `P${payout.seq}-${line.lineNo}`,
+        ].join(","),
+      );
+    expect(csv).toBe(
+      `\uFEFF${[
+        "Payee name,Account number,Amount,Particulars,Code,Reference",
+        ...expectedRows,
+      ].join("\r\n")}\r\n`,
+    );
+    expect(csv.split("\r\n")).toHaveLength(lines.length + 2);
+
+    // 鼠标点链接同样进明细页、不开抽屉（onClick 不冒泡到行）。回到打款页
+    // 收尾，后面的用例与下面的执行按钮断言还在 /operator/payouts。
+    await page.goBack();
+    await expect(historyRow).toBeVisible();
+    await batchLink.click();
+    await expect(page).toHaveURL(batchUrl);
+    await expect(drawer).toBeHidden();
+    await page.goBack();
+    await expect(page).toHaveURL(/\/operator\/payouts$/);
 
     // 生产构建也渲染执行按钮（#1309，不再看网关）；应付已清零，此刻不可用。
     await expect(runButton).toBeVisible();

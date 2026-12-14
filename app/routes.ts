@@ -53,6 +53,17 @@ export default [
       "routes/operator.categories.$categoryId.tsx",
     ),
     route("operator/payouts", "routes/operator.payouts.tsx"),
+    // Payout 批次明细页与付款文件 CSV（#1310，ADR 0015）：下发完整银行
+    // 账号，财务门禁。布局 loader 只挡非 Operator 且与页面 loader 并行，
+    // 两个 loader 都自己 requireOperator(request, "finance")。
+    route(
+      "operator/payouts/:payoutId",
+      "routes/operator.payouts.$payoutId.tsx",
+    ),
+    route(
+      "operator/payouts/:payoutId/csv",
+      "routes/operator.payouts.$payoutId.csv.ts",
+    ),
     // Recovery 处理页（#1026，Recovery 处理 4/5）：财务 Operator 按
     // Worker 的未结欠款核销 / 收回 / 标催收中，财务门禁（ADR 0006）。
     route("operator/recoveries", "routes/operator.recoveries.tsx"),

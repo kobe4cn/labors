@@ -8,7 +8,7 @@
 // 「待转账」批次，等财务手工转账后登记（#1311）。预览与执行同源
 //（previewPayout）：没有银行账户的 Worker 不进批次，页面上单独列出提醒。
 import { useState } from "react";
-import { data, useFetcher, useLoaderData } from "react-router";
+import { data, Link, useFetcher, useLoaderData } from "react-router";
 import type { Route } from "./+types/operator.payouts";
 
 import { commandsFor, type Commands } from "../auth/commands";
@@ -58,9 +58,11 @@ type PayoutRowLine = {
  *  下发 cents，由组件的 Money 统一加 NZ$ 前缀（分语言格式化）。lines 供
  *  行点开的抽屉按 Worker 显示（#376）。reference（网关流水号）与批次行
  *  的户名、账号快照都不下发：完整账号只在财务的导出与登记页出现
- *（ADR 0015，#1310、#1313）。 */
+ *（ADR 0015，#1310、#1313）。seq 供行尾的批次链接写 P<批次序号>
+ *（明细页在 /operator/payouts/:payoutId）。 */
 type PayoutRow = {
   id: string;
+  seq: number;
   at: string;
   operatorName: string;
   workerCount: number;
@@ -139,6 +141,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       const source = lines ?? payout.lines;
       return {
         id: payout.id,
+        seq: payout.seq,
         at: formatDateTime(payout.at, lang),
         operatorName: t(lang, userNameKey(payout.operatorId)),
         workerCount: source.length,
@@ -486,6 +489,29 @@ function GrantBonusForm({ lang }: { lang: "en" | "zh-CN" }) {
   );
 }
 
+/** 历史行末尾的批次链接（#1310）：文案 P<批次序号>，点开批次明细页
+ *（/operator/payouts/:payoutId）。行本身可点击——DataTable 的 onClick 和
+ *  Enter 都会触发 onRowClick 打开抽屉——所以链接的点击与 Enter 不冒泡到
+ *  行。 */
+function BatchLink({ row }: { row: PayoutRow }) {
+  return (
+    <Link
+      to={`/operator/payouts/${row.id}`}
+      className="font-medium text-primary hover:underline"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        // 行的 onKeyDown 对 Enter 调 onRowClick 并 preventDefault：不拦的
+        // 话，键盘激活链接会被父行截走——抽屉打开、链接不跳。
+        if (event.key === "Enter") {
+          event.stopPropagation();
+        }
+      }}
+    >
+      {`P${row.seq}`}
+    </Link>
+  );
+}
+
 export default function OperatorPayoutsPage() {
   const {
     lang,
@@ -530,6 +556,11 @@ export default function OperatorPayoutsPage() {
       header: t(lang, "operator.payouts.column.total"),
       align: "right",
       render: (row) => <Money cents={row.total} lang={lang} />,
+    },
+    {
+      key: "batch",
+      header: t(lang, "operator.payouts.column.batch"),
+      render: (row) => <BatchLink row={row} />,
     },
   ];
 
