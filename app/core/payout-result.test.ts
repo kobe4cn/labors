@@ -404,7 +404,6 @@ describe("recordPayoutResult：登记「失败」（验收 2）", () => {
 
     // 余额回到建批前：PAYABLE 回升、待转账清空、未结 Recovery 回升
     const after = balances(ledgerAfter);
-    expect(after.get(`PAYABLE:${WORKER}`)).toBe(10_000);
     expect(after.get(`PAYOUT_PENDING:${WORKER}`)).toBe(0);
     expect(after.get(`PAIDOUT:${WORKER}`)).toBeUndefined();
     expect(after.get(`PAYABLE:${WORKER}`)).toBe(10_000);
