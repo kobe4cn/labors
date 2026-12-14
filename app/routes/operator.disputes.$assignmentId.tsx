@@ -1,10 +1,24 @@
 // /operator/disputes/:assignmentId（#1211，Dispute 7b/10；#1212 加裁决
+// 状态区块；#1293 加资金类裁决表单；#1294 加要求 Rework）：运营后台的
+// Dispute 证据页，展示这单 Assignment 的裁决状态——未裁决 / 待财务
+// 确认 / 已结案 / 已要求 Rework，有裁决的三种状态带提交人与确认人——
+// 以及历史：完工证据、每次打回（含打回时的完工照片快照）、全部
+// Variation、Dispute 说明与照片、聊天记录（时间顺序，空时显示空态）。
+// 历史区块只有本页：Dispute 说明与聊天显示原文，译文接入在 #810。数据
+// 拼装在 app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行
+//（Operator 已在 photos 路由的授权分支里）。可提交状态（disputed 且
+// 未裁决）时裁决区块里有裁决表单：资金类裁决（全付 Worker / 全退
+// Requester / 按比例拆分，general 和 finance 都能提交，#22 决定 2A）
+// 加「要求 Rework」（没下过才显示，提交后 Assignment 立即退回返工、
+// 不动钱）；提交只留痕、不动账本，资金裁决确认才写账（后续子票）。
+// Rework 后经 escalate 回 disputed 的单子显示「Rework 后终裁」提示，
+// 靠 reworkOrderedAt 与 Assignment 状态推断（#1294，不新增字段）。
 // 状态区块；#1293 加资金类裁决表单）：运营后台的 Dispute 证据页，展示
 // 这单 Assignment 的裁决状态——未裁决 / 待财务确认 / 已结案 / 已要求
 // Rework，有裁决的三种状态带提交人与确认人——以及历史：完工证据、每次
 // 打回（含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、
 // 聊天记录（时间顺序，空时显示空态）。历史区块只有本页：Dispute 说明与
-// 聊天显示原文，译文接入在 #810。数据拼装在
+// 聊天按阅读者语言显示译文（#810），原文始终可展开查看。数据拼装在
 // app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行（Operator
 // 已在 photos 路由的授权分支里）。可提交状态（disputed 且未裁决）时
 // 裁决区块里有资金类裁决表单（全付 Worker / 全退 Requester / 按比例
@@ -40,13 +54,16 @@ import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadDisputeEvidence } from "../operator/dispute-evidence";
 import {
+  canOrderRework,
   canSubmitVerdict,
+  escalatedAfterRework,
   parseWorkerPercent,
   splitPreview,
 } from "../operator/dispute-verdict-form";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
 import { singleString } from "../operator/category-form";
+import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
@@ -54,6 +71,7 @@ import { EmptyState } from "../ui/empty-state";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
+import { TranslatedText } from "../ui/translated-text";
 
 type PhotoView = { src: string };
 
@@ -77,7 +95,9 @@ type VariationRow = {
 type ChatRow = {
   id: string;
   sender: string;
+  /** 正文原文；有译文时页面显示译文、原文收进展开区（#810）。 */
   body: string;
+  translated?: string;
   sentAt: string;
 };
 
@@ -124,8 +144,29 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const formattedAt = (at: Date | undefined): string | null =>
     at === undefined ? null : formatDateTime(at, lang);
   // 表单只在「disputed 且未裁决」时出现；拆分基数读不到（脏数据）时
-  // 也不出（不拿 undefined 算账），页面其余区块照常。
+  // 也不出（不拿 undefined 算账），页面其余区块照常。Rework 选项只在
+  // 没下过 Rework 时出现（#1294：escalate 回 disputed 后 status 也是
+  // none，只能靠 reworkOrdered 挡第二次）。
   const canSubmit = canSubmitVerdict(evidence.status, evidence.ruling.status);
+  const canRework = canOrderRework(
+    evidence.status,
+    evidence.ruling.status,
+    evidence.ruling.reworkOrdered,
+  );
+  // Dispute 说明与聊天正文按阅读者语言取译文（#810）：逐条串行 await
+  //（#806 的决定：getOrCreate 在事务里占着连接调翻译服务，并发会把连接
+  // 池占满）。同语言、没配 Key（只 warn 一次）、翻译失败都返回 undefined，
+  // 页面照常只显示原文（#28 人的决定）；没有说明（dispute 为 undefined）
+  // 时不调翻译。
+  const translateContent = getServerContentTranslator();
+  const translatedStatement =
+    evidence.dispute === undefined
+      ? undefined
+      : await translateContent(evidence.dispute.statement, lang);
+  const chatTranslated: Array<string | undefined> = [];
+  for (const message of evidence.chat) {
+    chatTranslated.push(await translateContent(message.body, lang));
+  }
   return {
     lang,
     assignmentId: evidence.assignmentId,
@@ -142,6 +183,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       workerBps: evidence.ruling.workerBps ?? null,
     },
     canSubmitVerdict: canSubmit,
+    canOrderRework: canRework,
     splitBase: evidence.splitBase ?? null,
     evidence:
       evidence.evidence === undefined
@@ -164,19 +206,27 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       proposedAt: formatDateTime(variation.proposedAt, lang),
     })),
     // 没有记录、或记录还没有说明，都是 null（页面显示同一个空态）。
+    // statement 下发原文 text，译文缺失时省掉键（序列化后同形）。
     dispute:
       evidence.dispute === undefined
         ? null
         : {
-            statement: evidence.dispute.statement,
+            statement: evidence.dispute.statement.text,
+            ...(translatedStatement === undefined
+              ? {}
+              : { translatedStatement }),
             photos: photosOf(evidence.dispute.photos),
           },
-    chat: evidence.chat.map((message) => ({
-      id: message.id,
-      sender: t(lang, userNameKey(message.senderId)),
-      body: message.body,
-      sentAt: formatDateTime(message.sentAt, lang),
-    })),
+    chat: evidence.chat.map((message, index) => {
+      const translated = chatTranslated[index];
+      return {
+        id: message.id,
+        sender: t(lang, userNameKey(message.senderId)),
+        body: message.body.text,
+        ...(translated === undefined ? {} : { translated }),
+        sentAt: formatDateTime(message.sentAt, lang),
+      };
+    }),
   };
 }
 
@@ -187,8 +237,14 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-/** 资金类裁决表单的三个选项（Rework 选项与「确认」按钮在后续子票）。 */
+/** 资金类裁决的三个选项（确认按钮在后续子票；Rework 单独一个值）。 */
 const MONEY_KINDS = ["payWorker", "refundRequester", "split"] as const;
+
+/**
+ * 表单 intent 的全集：三种资金类裁决 + 要求 Rework（#1294）。Rework
+ * 不动钱、走 orderDisputeRework，所以 action 里与资金类分开处理。
+ */
+const FORM_KINDS = [...MONEY_KINDS, "rework"] as const;
 
 /** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
 const FORM_ERRORS: readonly VerdictFormError[] = [
@@ -239,16 +295,46 @@ export async function action({ request, params }: Route.ActionArgs) {
   const intents = form.getAll("intent");
   const rawIntent = intents.length === 1 ? intents[0] : undefined;
   const kind =
-    rawIntent === "payWorker" ||
-    rawIntent === "refundRequester" ||
-    rawIntent === "split"
-      ? rawIntent
+    typeof rawIntent === "string" &&
+    (FORM_KINDS as readonly string[]).includes(rawIntent)
+      ? (rawIntent as (typeof FORM_KINDS)[number])
       : undefined;
   if (kind === undefined) {
     return data(
       { error: "invalid_kind" } satisfies VerdictFormResult,
       { status: 400 },
     );
+  }
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    undefined,
+    getServerDisputes(),
+  );
+  // 要求 Rework（#1294）：不动钱，不读 workerPercent——在读百分比之前
+  // 分流，避免把表单里残留的字段送进解析。每个 Dispute 只能一次，已下
+  // 过（escalate 回 disputed 再提交）或 Assignment 不在 disputed 时由
+  // core 抛 DisputeStateError → 409（门禁在命令层与 core，不靠隐藏表单）。
+  if (kind === "rework") {
+    try {
+      await commands.orderDisputeRework(params.assignmentId);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "DisputeStateError") {
+        return data(
+          {
+            error: "conflict",
+            echo: { intent: kind, workerPercent: "" },
+          } satisfies VerdictFormResult,
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
+    // PRG：重定向回本页，loader 重跑后 Assignment 已是 rejected、表单
+    // 消失，裁决区块显示「已要求 Rework」。
+    return redirect(`/operator/disputes/${params.assignmentId}`);
   }
   // 拆分才读百分比：先在路由层解析成 bps（格式 + 范围，任何失败 400 且
   // 不进 core、不写库）；其余两种裁决不读这个字段，core 侧也忽略它。
@@ -267,13 +353,6 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
     workerBps = parsed;
   }
-  const commands = commandsFor(
-    user,
-    getServerMarketplace(),
-    undefined,
-    undefined,
-    getServerDisputes(),
-  );
   try {
     await commands.submitDisputeVerdict(params.assignmentId, { kind, workerBps });
   } catch (error) {
@@ -332,13 +411,22 @@ function verdictLabel(
 }
 
 /**
- * 资金类裁决表单（#1293）：三个选项，选「按比例拆分」时输入 Worker
- * 份额并按输入实时预览两边金额（与确认时落账本同一条拆法，见
- * dispute-verdict-form.ts）。出现条件由 loader 的 canSubmitVerdict 判定
- * 并在下发前算好；真正的门禁是 action 与 core 的状态检查，不靠隐藏
- * 表单。400 / 409 后经 actionData 回填用户输入（写法同 jobs/new）。
+ * 裁决表单（#1293 资金类；#1294 加要求 Rework）：资金类三个选项，选
+ * 「按比例拆分」时输入 Worker 份额并按输入实时预览两边金额（与确认时
+ * 落账本同一条拆法，见 dispute-verdict-form.ts）；canOrderRework 为真
+ * 时多一个「要求 Rework」选项。出现条件由 loader 判定并在下发前算好；
+ * 真正的门禁是 action 与 core 的状态检查，不靠隐藏表单。400 / 409 后
+ * 经 actionData 回填用户输入（写法同 jobs/new）。
  */
-function VerdictForm({ lang, splitBase }: { lang: Lang; splitBase: number }) {
+function VerdictForm({
+  lang,
+  splitBase,
+  canOrderRework,
+}: {
+  lang: Lang;
+  splitBase: number;
+  canOrderRework: boolean;
+}) {
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting = navigation.state !== "idle";
@@ -347,12 +435,10 @@ function VerdictForm({ lang, splitBase }: { lang: Lang; splitBase: number }) {
   // 到未选择，不给攻击者注入的字符串当值）。
   const echoKind =
     result?.echo !== undefined &&
-    (result.echo.intent === "payWorker" ||
-      result.echo.intent === "refundRequester" ||
-      result.echo.intent === "split")
-      ? result.echo.intent
+    (FORM_KINDS as readonly string[]).includes(result.echo.intent)
+      ? (result.echo.intent as (typeof FORM_KINDS)[number])
       : null;
-  const [kind, setKind] = useState<(typeof MONEY_KINDS)[number] | null>(
+  const [kind, setKind] = useState<(typeof FORM_KINDS)[number] | null>(
     echoKind,
   );
   const [workerPercent, setWorkerPercent] = useState(
@@ -386,7 +472,9 @@ function VerdictForm({ lang, splitBase }: { lang: Lang; splitBase: number }) {
         <legend className="mb-1.5 text-sm font-medium">
           {t(lang, "operator.disputeEvidence.form.kindLabel")}
         </legend>
-        {MONEY_KINDS.map((value) => (
+        {/* Rework 只在没下过时出现（#1294）：每个 Dispute 只能下一次，
+            escalate 回 disputed 后只剩资金类选项。 */}
+        {(canOrderRework ? FORM_KINDS : MONEY_KINDS).map((value) => (
           <label
             key={value}
             className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
@@ -531,8 +619,10 @@ export default function OperatorDisputeEvidencePage() {
     title,
     status,
     ruling,
-    // 字段名与本模块导入的 canSubmitVerdict 同名，改名避免遮蔽。
+    // 字段名与本模块导入的 canSubmitVerdict / canOrderRework 同名，改名
+    // 避免遮蔽。
     canSubmitVerdict: canSubmitRuling,
+    canOrderRework: canRework,
     splitBase,
     evidence,
     rejections,
@@ -566,18 +656,20 @@ export default function OperatorDisputeEvidencePage() {
         <span className="text-xs text-muted-foreground">{assignmentId}</span>
       </div>
 
-      {/* 裁决状态区块（#1212 只读区块；#1293 加裁决内容与表单）：状态名；
-          有裁决的三种状态带裁决内容与提交 / 确认留痕，还没有的值显示
-          「—」。未裁决时记录里没有留痕，不渲染这些行；escalate 回
-          disputed 且仍未裁决时靠 reworkOrdered 提示为什么要终裁。表单
-          只在 disputed 且未裁决且拆分基数可读时出现。 */}
+      {/* 裁决状态区块（#1212 只读区块；#1293 加裁决内容与表单；#1294
+          区分 Rework 后终裁）：状态名；有裁决的三种状态带裁决内容与
+          提交 / 确认留痕，还没有的值显示「—」。未裁决时记录里没有留痕，
+          不渲染这些行；「disputed + 下过 Rework」时显示 Rework 后终裁
+          的提示（escalate 不写记录，靠 reworkOrdered 与状态推断；资金
+          裁决提交后待确认期间提示也不消失）。表单只在 disputed 且未裁决
+          且拆分基数可读时出现。 */}
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.ruling")}</CardTitle>
         <div className="mt-2 flex flex-col gap-2">
           <p className="text-sm font-medium">
             {t(lang, `operator.disputeEvidence.ruling.status.${ruling.status}`)}
           </p>
-          {ruling.reworkOrdered && ruling.status === "none" && (
+          {escalatedAfterRework(status, ruling.reworkOrdered) && (
             <p className="text-xs text-muted-foreground">
               {t(lang, "operator.disputeEvidence.ruling.reworkHint")}
             </p>
@@ -611,7 +703,11 @@ export default function OperatorDisputeEvidencePage() {
             </dl>
           )}
           {canSubmitRuling && splitBase !== null && (
-            <VerdictForm lang={lang} splitBase={splitBase} />
+            <VerdictForm
+              lang={lang}
+              splitBase={splitBase}
+              canOrderRework={canRework}
+            />
           )}
         </div>
       </Card>
@@ -721,7 +817,11 @@ export default function OperatorDisputeEvidencePage() {
           <EmptyState title={t(lang, "operator.disputeEvidence.empty.dispute")} />
         ) : (
           <div className="mt-2 flex flex-col gap-2">
-            <UserText text={dispute.statement} />
+            <TranslatedText
+              lang={lang}
+              original={dispute.statement}
+              translated={dispute.translatedStatement}
+            />
             <PhotoList
               photos={dispute.photos}
               alt={t(lang, "operator.disputeEvidence.section.dispute")}
@@ -746,7 +846,11 @@ export default function OperatorDisputeEvidencePage() {
                   <span className="tabular-nums">{message.sentAt}</span>
                 </p>
                 <div className="mt-1 max-w-[80%] rounded-control bg-muted px-3 py-2 text-sm">
-                  <UserText text={message.body} />
+                  <TranslatedText
+                    lang={lang}
+                    original={message.body}
+                    translated={message.translated}
+                  />
                 </div>
               </li>
             ))}

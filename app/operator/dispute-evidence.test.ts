@@ -213,7 +213,7 @@ describe("loadDisputeEvidence", () => {
     ]);
   });
 
-  it("聊天按存储顺序（时间顺序）返回，正文是原文", async () => {
+  it("聊天按存储顺序（时间顺序）返回，正文是 LocalizedText（原文和语言）", async () => {
     const assignment = await seedAssignment();
     const { viewer, disputes } = await depsFor();
     const store = new InMemoryChatStore();
@@ -249,10 +249,11 @@ describe("loadDisputeEvidence", () => {
       assignment.id,
     );
 
+    // 正文不下发 .text：译文（#810）需要语言，路由按阅读者语言取。
     expect(result!.chat.map((m) => [m.senderId, m.body])).toEqual([
-      ["worker-1", "On my way."],
-      ["requester-1", "Gate code is 1234."],
-      ["worker-1", "Done, photos attached."],
+      ["worker-1", { text: "On my way.", lang: "en" }],
+      ["requester-1", { text: "Gate code is 1234.", lang: "en" }],
+      ["worker-1", { text: "Done, photos attached.", lang: "en" }],
     ]);
     expect(result!.chat[0].sentAt).toEqual(new Date("2026-12-13T19:05:00Z"));
   });
@@ -296,7 +297,7 @@ describe("loadDisputeEvidence", () => {
     expect(emptyRecord!.ruling.status).toBe("none");
   });
 
-  it("Dispute 记录有说明：下发说明原文与照片 refs", async () => {
+  it("Dispute 记录有说明：下发说明 LocalizedText（原文和语言）与照片 refs", async () => {
     const assignment = await seedAssignment({ status: "disputed" });
     const { viewer, chat, disputes } = await depsFor();
     const record = await disputes.recordRaise("worker-1", assignment.id, {
@@ -312,7 +313,10 @@ describe("loadDisputeEvidence", () => {
     );
 
     expect(result!.dispute).toEqual({
-      statement: "Carpet was wet before I arrived, see photos.",
+      statement: {
+        text: "Carpet was wet before I arrived, see photos.",
+        lang: "en",
+      },
       photos: record.photoRefs,
     });
     // 有记录但还没有裁决 / 打回：裁决状态未裁决。

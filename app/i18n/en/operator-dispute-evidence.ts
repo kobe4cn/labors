@@ -9,7 +9,7 @@ export default {
   "operator.disputeEvidence.metaTitle": "Dispute evidence · Labors",
   "operator.disputeEvidence.title": "Dispute evidence",
   "operator.disputeEvidence.description":
-    "Read-only history of this assignment for the decision: evidence, rework, variations, dispute and chat.",
+    "Read-only history of this assignment for the decision: evidence, Rework, variations, dispute and chat.",
   "operator.disputeEvidence.backToList": "Back to disputes",
   "operator.disputeEvidence.section.evidence": "Completion evidence",
   "operator.disputeEvidence.section.ruling": "Ruling status",
@@ -20,7 +20,7 @@ export default {
   "operator.disputeEvidence.empty.evidence":
     "No completion evidence submitted yet.",
   "operator.disputeEvidence.empty.rework":
-    "This assignment has never been sent back.",
+    "No Rework has been ordered for this assignment.",
   "operator.disputeEvidence.empty.variations":
     "No variations on this assignment.",
   "operator.disputeEvidence.empty.dispute":
@@ -38,18 +38,19 @@ export default {
   "operator.disputeEvidence.ruling.confirmedBy": "Confirmed by",
   "operator.disputeEvidence.ruling.confirmedAt": "Confirmed at",
   "operator.disputeEvidence.ruling.empty": "—",
-  // Money verdict form (#1293): both general and finance operators may
-  // submit; finance confirms in a later ticket. Percent input is
-  // Worker's share, two decimal places at most.
+  // Ruling form (#1293 money kinds; #1294 adds Rework): both general and
+  // finance operators may submit; finance confirms in a later ticket.
+  // Percent input is Worker's share, two decimal places at most.
   "operator.disputeEvidence.ruling.verdict": "Ruling",
   "operator.disputeEvidence.ruling.workerShare": "Worker share",
   "operator.disputeEvidence.ruling.reworkHint":
-    "This dispute was sent back for rework before; the assignment is disputed again and still awaits a final ruling.",
-  "operator.disputeEvidence.form.kindLabel": "Money ruling",
+    "A Rework was ordered for this dispute; the Requester escalated it back and it awaits a final ruling from an Operator.",
+  "operator.disputeEvidence.form.kindLabel": "Ruling",
   "operator.disputeEvidence.form.kind.payWorker": "Pay worker in full",
   "operator.disputeEvidence.form.kind.refundRequester":
     "Refund requester in full",
   "operator.disputeEvidence.form.kind.split": "Split by percentage",
+  "operator.disputeEvidence.form.kind.rework": "Order Rework",
   "operator.disputeEvidence.form.workerPercent": "Worker share (%)",
   "operator.disputeEvidence.form.workerPercentHelp":
     "More than 0 and less than 100, up to two decimal places. The remainder goes to the requester. To pay or refund in full, choose the full option instead.",
@@ -59,7 +60,7 @@ export default {
   "operator.disputeEvidence.form.submit": "Submit ruling",
   "operator.disputeEvidence.form.saving": "Submitting",
   "operator.disputeEvidence.form.error.invalid_kind":
-    "Choose one of the three money rulings.",
+    "Choose one of the ruling options.",
   "operator.disputeEvidence.form.error.invalid_percent":
     "Enter the worker share as a percentage more than 0 and less than 100, with at most two decimal places.",
   "operator.disputeEvidence.form.error.conflict":

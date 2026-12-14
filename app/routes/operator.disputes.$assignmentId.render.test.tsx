@@ -1,10 +1,12 @@
 // /operator/disputes/:assignmentId 渲染测试（#1211，Dispute 7b/10；
-// #1293 加资金类裁决表单与裁决内容行）：六个区块标题按 <h2>、空态文案
-// 按元素、照片按 <img> 的 src 断言；en / zh-CN 两套文案；有数据时空态
-// 不出现（否定断言前先断言目标存在且唯一，#1101）。裁决状态区块
-// （#1212）的行按 <dt>/<dd> 断言并切出区块范围；表单只在可提交状态
-//（disputed 且未裁决）出现，拆分预览经 hydrationData 的 actionData
-// 回填（400 / 409 后保留用户输入，同 requester.jobs.new.render）。
+// #1293 加资金类裁决表单与裁决内容行；#1294 加 Rework 选项与「Rework
+// 后终裁」提示）：六个区块标题按 <h2>、空态文案按元素、照片按 <img> 的
+// src 断言；en / zh-CN 两套文案；有数据时空态不出现（否定断言前先断言
+// 目标存在且唯一，#1101）。裁决状态区块（#1212）的行按 <dt>/<dd> 断言
+// 并切出区块范围；表单只在可提交状态（disputed 且未裁决）出现，
+// Rework 选项只在没下过 Rework 时出现，提示只看「disputed + 下过
+// Rework」；拆分预览经 hydrationData 的 actionData 回填（400 / 409 后
+// 保留用户输入，同 requester.jobs.new.render）。
 // 写法照 app/routes/operator.disputes.render.test.tsx
 //（createRoutesStub + hydrationData），布局与页面两层一起挂进 stub。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -37,6 +39,7 @@ type LoaderData = {
     workerBps: number | null;
   };
   canSubmitVerdict: boolean;
+  canOrderRework: boolean;
   splitBase: number | null;
   evidence: {
     photos: Array<{ src: string }>;
@@ -55,8 +58,19 @@ type LoaderData = {
     note: string;
     proposedAt: string;
   }>;
-  dispute: { statement: string; photos: Array<{ src: string }> } | null;
-  chat: Array<{ id: string; sender: string; body: string; sentAt: string }>;
+  dispute: {
+    statement: string;
+    /** 译文（#810）：loader 按阅读者语言取到才下发，缺省只显示原文。 */
+    translatedStatement?: string;
+    photos: Array<{ src: string }>;
+  } | null;
+  chat: Array<{
+    id: string;
+    sender: string;
+    body: string;
+    translated?: string;
+    sentAt: string;
+  }>;
 };
 
 /** 有完整数据的视图：裁决已结案（全付 Worker）、两次打回（第二次没有旧照片快照）、一条已批准 Variation。 */
@@ -76,6 +90,7 @@ const FULL: LoaderData = {
     workerBps: null,
   },
   canSubmitVerdict: false,
+  canOrderRework: false,
   splitBase: 22_000,
   evidence: {
     photos: [{ src: "/photos/redone-1" }, { src: "/photos/redone-2" }],
@@ -138,6 +153,7 @@ function emptyData(lang: Lang): LoaderData {
       workerBps: null,
     },
     canSubmitVerdict: false,
+    canOrderRework: false,
     splitBase: null,
     evidence: null,
     rejections: [],
@@ -153,7 +169,20 @@ function submittableData(lang: Lang): LoaderData {
     ...emptyData(lang),
     status: "disputed",
     canSubmitVerdict: true,
+    canOrderRework: true,
     splitBase: 22_000,
+  };
+}
+
+/**
+ * Rework 后经 escalate 回 disputed 的视图：canSubmitVerdict 仍是 true
+ *（状态按 none 处理），但 Rework 已下过一次、选项必须消失。
+ */
+function escalatedAfterReworkData(lang: Lang): LoaderData {
+  return {
+    ...submittableData(lang),
+    ruling: { ...submittableData(lang).ruling, reworkOrdered: true },
+    canOrderRework: false,
   };
 }
 
@@ -234,6 +263,30 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     expect(html).toContain("Carpet was wet before I arrived, see photos.");
     expect(html).toContain("On my way.");
     expect(html).toContain("Worker 2");
+    // 没有译文：不出现「机器翻译」标记和「查看原文」入口（#810）。
+    expect(html.match(/>Machine translated</g)).toBeNull();
+    expect(html.match(/>Show original</g)).toBeNull();
+  });
+
+  it("说明与聊天有译文（#810）：显示译文、带「机器翻译」标记，原文收进展开区，各恰好一次", () => {
+    const html = renderPage({
+      ...FULL,
+      dispute: {
+        ...FULL.dispute!,
+        translatedStatement: "我到之前地毯是湿的，见照片。",
+      },
+      chat: [{ ...FULL.chat[0]!, translated: "[zh-CN] On my way." }],
+    });
+
+    // 译文按元素各渲染一次（不在整页 HTML 里搜词，#1101）。
+    expect(html.match(/>我到之前地毯是湿的，见照片。</g)).toHaveLength(1);
+    expect(html.match(/>\[zh-CN\] On my way\.</g)).toHaveLength(1);
+    // 「机器翻译」标记、「查看原文」入口：说明与聊天各一个，共两个。
+    expect(html.match(/>Machine translated</g)).toHaveLength(2);
+    expect(html.match(/>Show original</g)).toHaveLength(2);
+    // 原文仍在 <details> 里各一次（TranslatedText 收起时浏览器折叠，SSR 输出齐全）。
+    expect(html.match(/>Carpet was wet before I arrived, see photos.</g)).toHaveLength(1);
+    expect(html.match(/>On my way.</g)).toHaveLength(1);
   });
 
   it("Variation 显示金额、状态名与说明", () => {
@@ -251,7 +304,9 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     // 先证明页面确实渲染了空态容器之外的数据（图片、金额），否定断言才有效。
     expect(html).toContain('src="/photos/redone-1"');
     expect(html).not.toContain(">No completion evidence submitted yet.<");
-    expect(html).not.toContain(">This assignment has never been sent back.<");
+    expect(html).not.toContain(
+      ">No Rework has been ordered for this assignment.<",
+    );
     expect(html).not.toContain(">No variations on this assignment.<");
     expect(html).not.toContain(">No dispute record or statement yet.<");
     expect(html).not.toContain(">No messages in this assignment.<");
@@ -261,7 +316,9 @@ describe("/operator/disputes/:assignmentId 渲染（en）", () => {
     const html = renderPage(emptyData("en"));
 
     expect(html).toContain(">No completion evidence submitted yet.<");
-    expect(html).toContain(">This assignment has never been sent back.<");
+    expect(html).toContain(
+      ">No Rework has been ordered for this assignment.<",
+    );
     expect(html).toContain(">No variations on this assignment.<");
     expect(html).toContain(">No dispute record or statement yet.<");
     expect(html).toContain(">No messages in this assignment.<");
@@ -379,29 +436,67 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toContain(">按比例拆分 · 工人份额 12.34%</dd>");
   });
 
-  it("escalate 回 disputed 仍未裁决：reworkOrdered 提示行出现", () => {
-    const base = submittableData("en");
-    const html = renderPage({
-      ...base,
-      ruling: { ...base.ruling, reworkOrdered: true },
-    });
-    const section = rulingSection(html, "Ruling status");
+  // #1294：「Rework 后交 Operator 终裁」提示只看「disputed + 下过
+  // Rework」，不看裁决状态；两次打回进 Dispute 的单子不显示。
+  it("escalate 回 disputed：提示行出现；资金裁决提交后待确认期间提示也不消失", () => {
+    const base = escalatedAfterReworkData("en");
 
+    // 仍未裁决：提示 + 资金类表单（没有 Rework 选项，下面单独断言）。
+    const html = renderPage(base);
+    const section = rulingSection(html, "Ruling status");
     expect(section).toContain(">Not ruled</p>");
-    expect(section).toContain(
-      "This dispute was sent back for rework before",
-    );
+    expect(section).toContain("A Rework was ordered for this dispute");
+
+    // 已提交资金裁决、待财务确认：状态名变，提示不消失。
+    const pending = renderPage({
+      ...base,
+      canSubmitVerdict: false,
+      ruling: {
+        ...base.ruling,
+        status: "pendingFinance",
+        submittedBy: "Operator 2",
+        submittedAt: "14 Dec, 13:30",
+      },
+    });
+    const pendingSection = rulingSection(pending, "Ruling status");
+    expect(pendingSection).toContain(">Pending finance confirmation</p>");
+    expect(pendingSection).toContain("A Rework was ordered for this dispute");
   });
 
-  it("可提交状态：表单出现，三个资金类选项是 required radio，没有默认选中", () => {
+  it("两次打回自动进 Dispute（没下过 Rework）：不出现提示", () => {
     const html = renderPage(submittableData("en"));
     const section = rulingSection(html, "Ruling status");
 
-    expect(section).toContain(">Money ruling</legend>");
+    expect(section).toContain(">Not ruled</p>");
+    expect(section).not.toContain("A Rework was ordered for this dispute");
+  });
+
+  it("下了 Rework 还在 rejected（没 escalate）：不出现提示", () => {
+    const base = escalatedAfterReworkData("en");
+    const html = renderPage({
+      ...base,
+      status: "rejected",
+      canSubmitVerdict: false,
+      splitBase: null,
+      // 没 escalate：状态名是「已要求 Rework」而不是未裁决。
+      ruling: { ...base.ruling, status: "reworkOrdered" },
+    });
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toContain(">Rework ordered</p>");
+    expect(section).not.toContain("A Rework was ordered for this dispute");
+  });
+
+  it("可提交状态：表单出现，三个资金类选项加 Rework 是 required radio，没有默认选中", () => {
+    const html = renderPage(submittableData("en"));
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toContain(">Ruling</legend>");
     expect(section).toContain(">Pay worker in full</span>");
     expect(section).toContain(">Refund requester in full</span>");
     expect(section).toContain(">Split by percentage</span>");
-    for (const kind of ["payWorker", "refundRequester", "split"]) {
+    expect(section).toContain(">Order Rework</span>");
+    for (const kind of ["payWorker", "refundRequester", "split", "rework"]) {
       expect(section).toMatch(
         new RegExp(`<input type="radio"[^>]*name="intent" value="${kind}"`),
       );
@@ -410,6 +505,21 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).not.toContain("checked=");
     expect(section).not.toContain('name="workerPercent"');
     expect(section).toContain(">Submit ruling</button>");
+  });
+
+  it("Rework 已下过（escalate 回 disputed）：只剩三个资金类选项，没有 Rework radio", () => {
+    const html = renderPage(escalatedAfterReworkData("en"));
+    const section = rulingSection(html, "Ruling status");
+
+    // 先断言表单存在且三个资金类选项齐全（否定断言才有定位，#1101）。
+    expect(section).toContain(">Ruling</legend>");
+    for (const kind of ["payWorker", "refundRequester", "split"]) {
+      expect(section).toMatch(
+        new RegExp(`<input type="radio"[^>]*name="intent" value="${kind}"`),
+      );
+    }
+    expect(section).not.toContain('value="rework"');
+    expect(section).not.toContain(">Order Rework</span>");
   });
 
   it("待确认 / 已结案 / 非 disputed 状态：表单不出现（先断言裁决区块存在）", () => {
@@ -479,7 +589,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     });
     const section = rulingSection(html, "Ruling status");
 
-    expect(section).toContain("Choose one of the three money rulings.");
+    expect(section).toContain("Choose one of the ruling options.");
     expect(section).not.toContain("checked=");
   });
 });

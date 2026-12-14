@@ -39,10 +39,14 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.ruling.workerShare": "工人份额",
   "operator.disputeEvidence.ruling.reworkHint":
     "这单 Dispute 曾被要求返工，现重新回到 Dispute 中，仍待最终裁决。",
-  "operator.disputeEvidence.form.kindLabel": "资金类裁决",
+  // #1294 起 form.kindLabel 覆盖 Rework 选项，不再只是资金类，故从
+  // 「资金类裁决」改为「裁决」（与 en 的 "Ruling" 同步）；Rework 相关
+  // 译名不变，仍用「返工」。
+  "operator.disputeEvidence.form.kindLabel": "裁决",
   "operator.disputeEvidence.form.kind.payWorker": "全付工人",
   "operator.disputeEvidence.form.kind.refundRequester": "全退发单方",
   "operator.disputeEvidence.form.kind.split": "按比例拆分",
+  "operator.disputeEvidence.form.kind.rework": "要求返工（Rework）",
   "operator.disputeEvidence.form.workerPercent": "工人份额（%）",
   "operator.disputeEvidence.form.workerPercentHelp":
     "大于 0、小于 100，最多两位小数，余下的部分退给发单方。全付请选「全付工人」，全退请选「全退发单方」。",
@@ -51,7 +55,7 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.preview.requester": "退给发单方",
   "operator.disputeEvidence.form.submit": "提交裁决",
   "operator.disputeEvidence.form.saving": "提交中",
-  "operator.disputeEvidence.form.error.invalid_kind": "请选择三种资金类裁决之一。",
+  "operator.disputeEvidence.form.error.invalid_kind": "请选择一种裁决。",
   "operator.disputeEvidence.form.error.invalid_percent":
     "工人份额请填大于 0、小于 100 的百分比，最多两位小数。",
   "operator.disputeEvidence.form.error.conflict":

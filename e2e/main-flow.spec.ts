@@ -27,7 +27,6 @@ import {
   checkIn,
   grab,
   grabAndCheckIn,
-  orderRework,
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
@@ -143,6 +142,8 @@ test.describe.serial("主链路", () => {
   let disputeJobId = "";
   /** Dispute 支线的 Assignment id（#824 的 Rework 支线夹具要用）。 */
   let disputeAssignmentId = "";
+  /** Worker 主动发起 Dispute 的 Assignment id（#810 的译文断言要用）。 */
+  let raiseDisputeAssignmentId = "";
   /** requester-1 的 no-warranty open Job id（#739 拉黑过滤的断言用）。 */
   let noWarrantyJobId = "";
   /** 别的 Requester（OTHER_REQUESTER_PHONE）发的 Job id（#637 ?from= 反例用）。 */
@@ -4499,7 +4500,7 @@ test.describe.serial("主链路", () => {
       page.getByText("No completion evidence submitted yet."),
     ).toHaveCount(0);
     await expect(
-      page.getByText("This assignment has never been sent back."),
+      page.getByText("No Rework has been ordered for this assignment."),
     ).toHaveCount(0);
     await expect(
       page.getByText("No variations on this assignment."),
@@ -4599,24 +4600,34 @@ test.describe.serial("主链路", () => {
   // 详情页只剩「确认」和「交 Operator 终裁」两个操作；点终裁后显示
   // 等待 Operator 裁决，两个按钮都消失。
   test("Rework 后重交证据：确认 / 交 Operator 终裁两个操作，终裁后按钮消失（#824）", async () => {
-    // disputed 单由 Operator 下 Rework（夹具直调命令）→ Worker 重交证据
-    // 回到待验收（reworkSubmitted）。
-    await orderRework("operator-1", disputeAssignmentId);
-
-    // #1212：Rework 留痕后证据页的裁决状态区块显示已要求 Rework，提交人
-    // 是打回人 Operator 1，确认人、确认时间都还是「—」（重交证据不改变
-    // Dispute 记录，区块只读）。
+    // #1294（票面 Browser check）：disputed 单由 operator-2 在证据页选
+    // 「Order Rework」提交 → 页面显示 Rework ordered、表单消失。这单是两次
+    // 打回进的 Dispute，提交前没有「Rework 后交终裁」提示。之后 Worker
+    // 重交证据回到待验收（reworkSubmitted）。
     const operatorEvidence = operatorPage!;
     await operatorEvidence.goto(`/operator/disputes/${disputeAssignmentId}`);
     const rulingCard = operatorEvidence
       .getByRole("heading", { name: "Ruling status" })
       .locator("..");
+    const reworkOption = rulingCard.getByRole("radio", {
+      name: "Order Rework",
+    });
+    await expect(reworkOption).toBeVisible();
     await expect(
-      operatorEvidence.getByRole("heading", { name: "Ruling status" }),
-    ).toBeVisible();
+      rulingCard.getByText("A Rework was ordered for this dispute"),
+    ).toHaveCount(0);
+    await reworkOption.check();
+    await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+
+    // #1212：Rework 留痕后证据页的裁决状态区块显示已要求 Rework，提交人
+    // 是下 Rework 的 Operator 2，确认人、确认时间都还是「—」（重交证据不
+    // 改变 Dispute 记录，区块只读）。
     await expect(rulingCard.getByText("Rework ordered")).toBeVisible();
+    await expect(
+      rulingCard.getByRole("button", { name: "Submit ruling" }),
+    ).toHaveCount(0);
     await expect(rulingCard.getByText("Submitted by")).toBeVisible();
-    await expect(rulingCard.getByText("Operator 1")).toBeVisible();
+    await expect(rulingCard.getByText("Operator 2")).toBeVisible();
     await expect(rulingCard.getByText("—", { exact: true })).toHaveCount(2);
 
     await submitEvidence("worker-1", disputeAssignmentId);
@@ -4682,7 +4693,7 @@ test.describe.serial("主链路", () => {
       .locator("..");
     await expect(rulingCard.getByText("Not ruled")).toBeVisible();
     await expect(
-      rulingCard.getByText("This dispute was sent back for rework before"),
+      rulingCard.getByText("A Rework was ordered for this dispute"),
     ).toBeVisible();
     for (const option of [
       "Pay worker in full",
@@ -4693,6 +4704,10 @@ test.describe.serial("主链路", () => {
         rulingCard.getByRole("radio", { name: option }),
       ).toBeVisible();
     }
+    // 已下过 Rework 的单只剩资金类选项（#1294）。
+    await expect(
+      rulingCard.getByRole("radio", { name: "Order Rework" }),
+    ).toHaveCount(0);
 
     // 全角 ３０ 提交：字段错误就近显示，状态仍是未裁决、表单还在。
     await rulingCard
@@ -6195,6 +6210,69 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Raise a dispute" }),
     ).toHaveCount(0);
     await expectJobStatus(requesterPage!, job.id, "In dispute");
+    // #810 的译文断言用这条单：Dispute 说明是 worker-2 刚写的英文原文。
+    raiseDisputeAssignmentId = assignment.id;
+  });
+
+  // #810（票面 Browser check）：Operator 证据页的 Dispute 说明与聊天按
+  // 阅读者语言显示译文。E2E 没配 GOOGLE_TRANSLATE_API_KEY，翻译服务为
+  // null——zh-CN 阅读者看到的也是英文原文，不出现「机器翻译」标记和
+  // 「查看原文」入口（配 Key 的分支无法离线验证，路由 / 渲染测试已覆盖）。
+  // 排在 #1213 之后：复用它发起的 Dispute（说明英文、无照片）；此刻这条
+  // 单未裁决，只读页面不加状态。operator-2 复用登录会话。
+  test("Operator 证据页 Dispute 说明与聊天：zh-CN 无 Key 时显示原文、无机器翻译标记（#810）", async () => {
+    // worker-2 先在聊天里发一条英文消息：证据页的聊天区块才有内容可断言。
+    const worker = worker2Page!;
+    await worker.goto(`/assignments/${raiseDisputeAssignmentId}/chat`);
+    const body = worker.getByPlaceholder("Type a message");
+    await expect(body).toBeVisible();
+    await body.fill("I can come back on Monday to clean it again.");
+    await worker.getByRole("button", { name: "Send" }).click();
+    await expect(
+      worker
+        .locator("li")
+        .filter({ hasText: "I can come back on Monday to clean it again." }),
+    ).toHaveCount(1);
+
+    // operator-2 切到 zh-CN 打开证据页：说明与聊天正文都显示英文原文。
+    const page = operatorPage!;
+    await switchLang(
+      page,
+      "zh-CN",
+      `/operator/disputes/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Dispute 说明" }),
+    ).toBeVisible();
+    const statementCard = page
+      .getByRole("heading", { name: "Dispute 说明" })
+      .locator("..");
+    await expect(
+      statementCard.getByText(
+        "The work was finished as described; the marks were there before.",
+      ),
+    ).toBeVisible();
+    await expect(page.getByText("机器翻译")).toHaveCount(0);
+    await expect(page.getByText("查看原文")).toHaveCount(0);
+
+    // 聊天区块：正文同样是原文、无标记；发送人显示为工人 2。
+    const chatCard = page
+      .getByRole("heading", { name: "聊天记录" })
+      .locator("..");
+    await expect(
+      chatCard.getByText("I can come back on Monday to clean it again."),
+    ).toBeVisible();
+    await expect(chatCard.getByText("工人 2")).toBeVisible();
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(
+      page,
+      "en",
+      `/operator/disputes/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { level: 2, name: "Dispute statement" }),
+    ).toBeVisible();
   });
 
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
