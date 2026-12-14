@@ -1,29 +1,21 @@
 // /operator/disputes/:assignmentId（#1211，Dispute 7b/10；#1212 加裁决
-// 状态区块；#1293 加资金类裁决表单；#1294 加要求 Rework）：运营后台的
-// Dispute 证据页，展示这单 Assignment 的裁决状态——未裁决 / 待财务
-// 确认 / 已结案 / 已要求 Rework，有裁决的三种状态带提交人与确认人——
-// 以及历史：完工证据、每次打回（含打回时的完工照片快照）、全部
-// Variation、Dispute 说明与照片、聊天记录（时间顺序，空时显示空态）。
-// 历史区块只有本页：Dispute 说明与聊天显示原文，译文接入在 #810。数据
-// 拼装在 app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行
-//（Operator 已在 photos 路由的授权分支里）。可提交状态（disputed 且
-// 未裁决）时裁决区块里有裁决表单：资金类裁决（全付 Worker / 全退
-// Requester / 按比例拆分，general 和 finance 都能提交，#22 决定 2A）
-// 加「要求 Rework」（没下过才显示，提交后 Assignment 立即退回返工、
-// 不动钱）；提交只留痕、不动账本，资金裁决确认才写账（后续子票）。
+// 状态区块；#1293 加资金类裁决表单；#1294 加要求 Rework；#1295 加财务
+// 确认）：运营后台的 Dispute 证据页，展示这单 Assignment 的裁决状态——
+// 未裁决 / 待财务确认 / 已结案 / 已要求 Rework，有裁决的三种状态带提交
+// 人与确认人——以及历史：完工证据、每次打回（含打回时的完工照片快照）、
+// 全部 Variation、Dispute 说明与照片、聊天记录（时间顺序，空时显示空
+// 态）。历史区块只有本页：Dispute 说明与聊天按阅读者语言显示译文
+//（#810），原文始终可展开查看。数据拼装在
+// app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行（Operator
+// 已在 photos 路由的授权分支里）。
+// 可提交状态（disputed 且未裁决）时裁决区块里有裁决表单：资金类裁决
+//（全付 Worker / 全退 Requester / 按比例拆分）加「要求 Rework」（没下过
+// 才显示，提交后 Assignment 立即退回返工）。提交只留痕、不动账本，两档
+// Operator 都能提交（#22 决定 2A）。待财务确认时只有 finance 看得到
+//「确认裁决」入口，确认才写账本、结案（ADR 0006：确认是资金操作，只归
+// 财务）；确认前先过弹窗写明对象与金额（pages/operator.md「通用」）。
 // Rework 后经 escalate 回 disputed 的单子显示「Rework 后终裁」提示，
 // 靠 reworkOrderedAt 与 Assignment 状态推断（#1294，不新增字段）。
-// 状态区块；#1293 加资金类裁决表单）：运营后台的 Dispute 证据页，展示
-// 这单 Assignment 的裁决状态——未裁决 / 待财务确认 / 已结案 / 已要求
-// Rework，有裁决的三种状态带提交人与确认人——以及历史：完工证据、每次
-// 打回（含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、
-// 聊天记录（时间顺序，空时显示空态）。历史区块只有本页：Dispute 说明与
-// 聊天按阅读者语言显示译文（#810），原文始终可展开查看。数据拼装在
-// app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行（Operator
-// 已在 photos 路由的授权分支里）。可提交状态（disputed 且未裁决）时
-// 裁决区块里有资金类裁决表单（全付 Worker / 全退 Requester / 按比例
-// 拆分），general 和 finance 都能提交（#22 决定 2A）；提交只留痕、不动
-// 账本，确认才写账（后续子票）。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
 import { useState } from "react";
@@ -184,6 +176,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     },
     canSubmitVerdict: canSubmit,
     canOrderRework: canRework,
+    // 确认裁决的入口只对财务下发（ADR 0006）。严格相等：权限列是脏值
+    //（大小写、空白）或没设时都是 false，命令层同样按非财务拒绝（403）。
+    isFinance: viewer.operatorPermission === "finance",
     splitBase: evidence.splitBase ?? null,
     evidence:
       evidence.evidence === undefined
@@ -237,14 +232,20 @@ export function meta({ loaderData }: Route.MetaArgs) {
   ];
 }
 
-/** 资金类裁决的三个选项（确认按钮在后续子票；Rework 单独一个值）。 */
+/** 资金类裁决的三个选项（Rework 单独一个值）。 */
 const MONEY_KINDS = ["payWorker", "refundRequester", "split"] as const;
 
 /**
- * 表单 intent 的全集：三种资金类裁决 + 要求 Rework（#1294）。Rework
+ * 裁决表单的 intent 全集：三种资金类裁决 + 要求 Rework（#1294）。Rework
  * 不动钱、走 orderDisputeRework，所以 action 里与资金类分开处理。
  */
 const FORM_KINDS = [...MONEY_KINDS, "rework"] as const;
+
+/**
+ * action 接受的 intent 全集：裁决表单的四种加财务确认（#1295）。confirm
+ * 不进 FORM_KINDS——那同时也是裁决表单渲染 radio 的清单。
+ */
+const FORM_INTENTS = [...FORM_KINDS, "confirm"] as const;
 
 /** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
 const FORM_ERRORS: readonly VerdictFormError[] = [
@@ -286,9 +287,10 @@ export async function action({ request, params }: Route.ActionArgs) {
   if (forbidden) {
     throw forbidden;
   }
-  // general 和 finance 都能提交资金类裁决（#22 决定 2A，ADR 0006 的确认
-  // 才归财务）；requireOperator 不传 permission。真正的门禁是命令层与
-  // core 的状态检查，不靠隐藏表单。
+  // general 和 finance 都能提交裁决（#22 决定 2A）；确认才归财务，由
+  // 命令层判断（见下）。requireOperator 不传 permission：拿
+  // requireOperator(request, "finance") 挡整个 action 会把提交裁决也挡
+  // 成只有财务能做。真正的门禁是命令层与 core 的状态检查，不靠隐藏表单。
   const user = await requireOperator(request);
   const form = await readFormData(request);
   // intent 值严格相等且恰好一个：空串、大小写变体、File、重复键一律 400。
@@ -296,8 +298,8 @@ export async function action({ request, params }: Route.ActionArgs) {
   const rawIntent = intents.length === 1 ? intents[0] : undefined;
   const kind =
     typeof rawIntent === "string" &&
-    (FORM_KINDS as readonly string[]).includes(rawIntent)
-      ? (rawIntent as (typeof FORM_KINDS)[number])
+    (FORM_INTENTS as readonly string[]).includes(rawIntent)
+      ? (rawIntent as (typeof FORM_INTENTS)[number])
       : undefined;
   if (kind === undefined) {
     return data(
@@ -312,6 +314,31 @@ export async function action({ request, params }: Route.ActionArgs) {
     undefined,
     getServerDisputes(),
   );
+  // 财务确认（#1295）：确认即写账本、结案。门禁在命令层——
+  // confirmDisputeVerdict 先 denyIfNotFinance，非财务（含权限列没设、
+  // 脏值）抛 403，这里原样 throw 冒泡，不接成 actionData。已结案、还
+  // 没有可确认的裁决或 Assignment 已不在 disputed 时 core 抛
+  // DisputeStateError → 409（按 error.name 判断，同下），不带 echo：确认
+  // 表单没有可回填的输入。确认表单不需要带回页面加载时的校验值：被确
+  // 认的裁决写一次就不能改（submitVerdict 只在 verdict_kind 为空时写
+  // 入），页面看到的不会变成另一笔裁决；页面过期只有「已被别人确认」
+  // 与「Assignment 已不在 disputed」两种，都由 core 判 409、不写账。
+  if (kind === "confirm") {
+    try {
+      await commands.confirmDisputeVerdict(params.assignmentId);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : undefined;
+      if (errorName === "DisputeStateError") {
+        return data(
+          { error: "conflict" } satisfies VerdictFormResult,
+          { status: 409 },
+        );
+      }
+      throw error;
+    }
+    // PRG：重定向回本页，loader 重跑后裁决区块显示「已结案」与确认人。
+    return redirect(`/operator/disputes/${params.assignmentId}`);
+  }
   // 要求 Rework（#1294）：不动钱，不读 workerPercent——在读百分比之前
   // 分流，避免把表单里残留的字段送进解析。每个 Dispute 只能一次，已下
   // 过（escalate 回 disputed 再提交）或 Assignment 不在 disputed 时由
