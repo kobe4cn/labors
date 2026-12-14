@@ -15,8 +15,10 @@
 // 调度先把那条写成 rejected 时提交落 409（decided 选 A，见 #812）。
 // 退出后是 withdrawn 终态：退出按钮与完工凭证表单都不再显示。已上传的照片用
 // PhotoWatermark 展示（Check-in 照片两列合并 beforePhotoRefsOf，#407；
-// showNoLocation=false：按 #40 决定 2-A，「未提供定位」只给对查看方看，
-// Worker 自己的照片不渲染文字层）。定位是隐私数据：错误响应只带固定
+// showNoLocation=false 保持按 #40 决定 2-A、#49 决定 4 不向 Worker 显示
+// 「未提供定位」，Worker 自己的 Check-in / 完工照片传 capturedAt 与
+// showCapturedAtWithoutLocation，无定位时只显示拍摄时间，#1279 决定 1；
+// 无拍摄时间的旧数据和打回照片仍不渲染文字层）。定位是隐私数据：错误响应只带固定
 // 错误码、不回填提交值、不进日志。getAssignment 对所有登录用户开放
 // （只按查看者裁剪隐私数据，#236），不校验本人——「不是本人的
 // Assignment」由本路由挡成 404，与不存在的 id 走同一个 404（响应不带该
@@ -49,6 +51,7 @@ import {
 } from "../core/variation-rejected";
 import { isRatingRejectedError, isRatable } from "../core/rating";
 import { beforePhotoRefsOf } from "../core/before-photos";
+import { capturedAtByRef } from "../core/photo-captured-at";
 import { abandonmentSeverity } from "../core/reliability";
 import type { Assignment, GeoFix } from "../core/ports";
 import {
@@ -194,7 +197,8 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   // Timeline 同样：纯函数在服务端算好 5 个节点并把时间格式化成串——
   // loader 只下发 { label, time?, state }，不下发 assignment / evidence /
   // 定位（组件里也不格式化 Date，app/ui/timeline.tsx 头注释）。已上传的
-  // 照片只下发 /photos/<ref> 的 src；定位（如有）经 geoFixData 串行化。
+  // 照片只下发 /photos/<ref> 的 src、按 ref 配对的拍摄时间 ISO 串
+  // （#1279，没有时不放键）；定位（如有）经 geoFixData 串行化。
   // 质保到期日（#329）同样在服务端算好：只在已验收（accepted）时下发，
   // 天数取自 Job 发布时的 Category 快照，无质保时为 null（页面不显示）。
   const warrantyEndDate =
@@ -336,6 +340,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
       photos: rejection.photoRefs.map((ref) => ({ src: `/photos/${ref}` })),
     };
   }
+  const byRef = capturedAtByRef(assignment);
   return {
     lang,
     title: job.title,
@@ -344,18 +349,32 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     timeline: assignmentTimeline(assignment, lang, isDelivery),
     timeWindowText: formatTimeWindow(job.timeWindow, lang),
     // Check-in 照片两列合并（#407）：Assignment 上没有按照片区分的
-    // 定位，全部共用同一个 checkInLocation；都没有时为 []。
-    beforePhotos: beforePhotoRefsOf(assignment).map((ref) => ({
-      src: `/photos/${ref}`,
-      location: geoFixData(assignment.checkInLocation),
-    })),
+    // 定位，全部共用同一个 checkInLocation；都没有时为 []。拍摄时间
+    // （#412 / #1279）按 ref 查表，避免合并列表里旧单值列排在最前导致
+    // 下标错位；没有时不放 capturedAt 键。
+    beforePhotos: beforePhotoRefsOf(assignment).map((ref) => {
+      const capturedAt = byRef.get(ref);
+      return {
+        src: `/photos/${ref}`,
+        location: geoFixData(assignment.checkInLocation),
+        ...(capturedAt === undefined
+          ? {}
+          : { capturedAt: capturedAt.toISOString() }),
+      };
+    }),
     evidence:
       assignment.evidence === undefined
         ? null
         : {
-            photos: assignment.evidence.photoRefs.map((ref) => ({
-              src: `/photos/${ref}`,
-            })),
+            photos: assignment.evidence.photoRefs.map((ref) => {
+              const capturedAt = byRef.get(ref);
+              return {
+                src: `/photos/${ref}`,
+                ...(capturedAt === undefined
+                  ? {}
+                  : { capturedAt: capturedAt.toISOString() }),
+              };
+            }),
             note: assignment.evidence.note.text,
             translatedNote,
             location: geoFixData(assignment.evidence.location),
@@ -1303,6 +1322,10 @@ export default function WorkerAssignmentPage() {
                 location={toGeoFix(photo.location)}
                 lang={lang}
                 showNoLocation={false}
+                capturedAt={
+                  photo.capturedAt ? new Date(photo.capturedAt) : undefined
+                }
+                showCapturedAtWithoutLocation
               />
             ))}
           </div>
@@ -1322,6 +1345,10 @@ export default function WorkerAssignmentPage() {
                 location={toGeoFix(evidence.location)}
                 lang={lang}
                 showNoLocation={false}
+                capturedAt={
+                  photo.capturedAt ? new Date(photo.capturedAt) : undefined
+                }
+                showCapturedAtWithoutLocation
               />
             ))}
           </div>
@@ -1336,9 +1363,10 @@ export default function WorkerAssignmentPage() {
         </Card>
       )}
       {/* 最近一次打回（#1173）：Requester 打回后 Worker 在这里看到原因
-          （原文 / 译文，TranslatedText）与打回照片；打回照片没有定位
-          （Rejection 不带 location），showNoLocation=false 时不渲染
-          文字层（同 Worker 自己的照片）。 */}
+          （原文 / 译文，TranslatedText）与打回照片；打回照片没有定位也
+          没有拍摄时间（Rejection 不带 location / capturedAt），
+          showNoLocation=false 且不传 showCapturedAtWithoutLocation，仍
+          不渲染文字层（#1279）。 */}
       {lastRejection !== null && (
         <Card>
           <h3 className="text-base font-semibold">
