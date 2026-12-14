@@ -48,6 +48,7 @@ import {
 } from "../core/marketplace";
 import type { PublishJobRejectedField } from "../core/marketplace/jobs";
 import {
+  checkPaymentCollectionForPublish,
   getServerMarketplace,
   isPaymentCollectionAvailable,
 } from "../core/marketplace.server";
@@ -214,11 +215,14 @@ export async function action({ request }: Route.ActionArgs) {
   // 确认步骤）、edit（返回修改价格）以及字段缺失 / 被篡改的 intent 都走
   // 不扣款的路径——恶意或过期的表单最多拿到确认视图，不会动钱。
   const wantsPublish = form.get("intent") === "publish";
-  // #1010：生产配齐两个 Stripe 密钥才开收款（isPaymentCollectionAvailable），
-  // 没配时 publish 给明确的 503，不碰库也不扣款（网关是不可用桩，放行
-  // 会变无提示的 500）。review / edit 不动钱，不受收款开关影响（确认
-  // 步骤的付款按钮由组件按 paymentsAvailable 隐藏）。
-  if (wantsPublish && !isPaymentCollectionAvailable()) {
+  // #1010：生产收款配置合格才开收款；#1179 起 publish 用
+  // checkPaymentCollectionForPublish——不合格给明确的 503，不碰库也不
+  // 扣款（网关是不可用桩，放行会变无提示的 500），测试密钥、模式不一致
+  // 等配错的情况还会发一次运营告警（不能在 loader 里发）。判断在
+  // parsePublishForm 和写库之前，失败路径不留副作用。review / edit 不动
+  // 钱，不受收款开关影响（确认步骤的付款按钮由组件按 paymentsAvailable
+  // 隐藏）。
+  if (wantsPublish && !checkPaymentCollectionForPublish()) {
     return data({ paymentsUnavailable: true }, { status: 503 });
   }
   const parsed = parsePublishForm(form);

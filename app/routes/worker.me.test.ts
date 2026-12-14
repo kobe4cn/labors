@@ -68,6 +68,13 @@ function renderMe(Page: ComponentType, loaderData: unknown): string {
   );
 }
 
+/** 渲染结果按可见文本比对：剥掉标签与 React SSR 在相邻文本节点之间插
+ * 的 <!-- --> 分隔符——扣分数值包在 <span class="tabular-nums"> 里，
+ * 整行断言（文案 · 日期 · −扣分）跨不过标签边界。 */
+function visibleText(html: string): string {
+  return html.replace(/<!-- -->/g, "").replace(/<[^>]*>/g, "");
+}
+
 /** 页面 + 登录（worker.me 与 session.server 在同一轮 registry）。 */
 async function loadMe() {
   vi.resetModules();
@@ -170,7 +177,8 @@ type LoaderTier = {
 };
 
 /** loader 下发的 reliability 形状（#635，服务端序列化后：日期已格式化、
- *  factors 已剥掉 assignmentId；disputeLoss 没有 severity 键）。 */
+ *  factors 已剥掉 assignmentId；disputeLoss 没有 severity 键，recovery
+ *  没有 claimId / assignmentId（#1048））。 */
 type LoaderReliability = {
   score: number;
   minScoreToGrab: number;
@@ -179,6 +187,7 @@ type LoaderReliability = {
   factors: Array<
     | { kind: string; severity: string; at: string; deduction: number }
     | { kind: string; at: string; deduction: number }
+    | { kind: string; cause: string; at: string; deduction: number }
   >;
 };
 
@@ -548,6 +557,103 @@ describe("/worker/me loader：Reliability 卡片（#635）", () => {
     // 隐私：败诉事件的 assignmentId 不进下发数据与页面。
     expect(JSON.stringify(result.reliability)).not.toContain("disputed-0");
     expect(html).not.toContain("disputed-0");
+  });
+
+  /** Recovery 事件桩（#1048，写法照上面的 Dispute 败诉桩与
+   * app/core/marketplace.test.ts 的 recoveriesStub）：只给 worker-1 两条，
+   * 一条 refused、一条 timedOut；claimId 用能识别的值（隐私断言用）。 */
+  function seedTwoRecoveries(): void {
+    workerRouteState.recoveriesStub = {
+      recoveryEventsForWorker: async (workerId) =>
+        workerId === "worker-1"
+          ? [
+              {
+                workerId,
+                claimId: "wc-0",
+                cause: "refused",
+                source: "guarantee",
+                at: T0,
+              },
+              {
+                workerId,
+                claimId: "wc-1",
+                cause: "timedOut",
+                source: "guarantee",
+                at: T0,
+              },
+            ]
+          : [],
+    };
+  }
+
+  it("两条 Recovery 扣分（桩）：70 分、无暂停 / 过低提示，文案区分拒绝返修与返修超时（#1048）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    seedTwoRecoveries();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+
+    // 拒绝返修扣 20、返修超时扣 10：100 − 20 − 10 = 70。Recovery 不计
+    // 入暂停，也没低于阈值 60：无暂停、无过低提示。
+    expect(result.reliability.score).toBe(70);
+    expect(result.reliability.grabBlock).toBeNull();
+    expect(result.reliability.suspendedUntil).toBeNull();
+    // 整条比对（验收标准 1）：序列化后只有 kind / cause / at / deduction，
+    // 同时证明 claimId、assignmentId 都没带出去。
+    expect(result.reliability.factors).toEqual([
+      { kind: "recovery", cause: "refused", at: T0_DAY, deduction: 20 },
+      { kind: "recovery", cause: "timedOut", at: T0_DAY, deduction: 10 },
+    ]);
+
+    const html = renderMe(Page, result);
+    // 整行比对（验收标准 2）：文案 + 日期 + 扣分数值。
+    const text = visibleText(html);
+    expect(text).toContain(`Warranty repair refused · ${T0_DAY} · −20`);
+    expect(text).toContain(`Warranty repair timed out · ${T0_DAY} · −10`);
+    // 隐私：claimId 不进下发数据与页面；recovery 也不落进 disputeLoss
+    // 分支显示成 "Dispute lost"。
+    expect(JSON.stringify(result)).not.toContain("wc-0");
+    expect(html).not.toContain("wc-0");
+    expect(html).not.toContain("Dispute lost");
+  });
+
+  it("中文界面：Recovery 扣分显示「拒绝返修」「返修超时」（#1048）", async () => {
+    const { loader, commitLogin, Page } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    seedTwoRecoveries();
+    await workerRouteState.repo!.updateUserLang("worker-1", "zh-CN");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(meLoaderArgs({ Cookie: cookie }))) as {
+      reliability: LoaderReliability;
+    };
+    expect(result.reliability.factors).toEqual([
+      {
+        kind: "recovery",
+        cause: "refused",
+        at: formatDayKey(localDayKey(T0), "zh-CN"),
+        deduction: 20,
+      },
+      {
+        kind: "recovery",
+        cause: "timedOut",
+        at: formatDayKey(localDayKey(T0), "zh-CN"),
+        deduction: 10,
+      },
+    ]);
+
+    const html = renderMe(Page, result);
+    const text = visibleText(html);
+    expect(text).toContain(
+      `拒绝返修 · ${formatDayKey(localDayKey(T0), "zh-CN")} · −20`,
+    );
+    expect(text).toContain(
+      `返修超时 · ${formatDayKey(localDayKey(T0), "zh-CN")} · −10`,
+    );
+    expect(html).not.toContain("Warranty repair refused");
   });
 
   it("中文界面：卡片与提示文案走字典，日期按 zh-CN 格式化", async () => {

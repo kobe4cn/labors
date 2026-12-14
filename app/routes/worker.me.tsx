@@ -12,7 +12,8 @@
 // 记录本身是隐私数据不离开服务端）。
 // #651 起页尾多一张「短信推送」表单卡片：免打扰时段与每日短信上限。
 // #635 起 Tier 卡片后另有一张只读的 Reliability 卡片：分数、抢单阈值与
-// 逐条扣分记录（Abandonment 分档 / Dispute 败诉）、暂停或过低提示。数据
+// 逐条扣分记录（Abandonment 分档 / Dispute 败诉 / #1048 起的 Recovery
+// 拒绝返修、返修超时）、暂停或过低提示。数据
 // 来自 marketplace 的 getReliability（只读、每次现算），日期在 loader 按
 // 界面语言格式化，factors 剥掉 assignmentId 再下发（关联哪张单是隐私）。
 // 两张表单共用本 action，按表单里的 intent 键分开（不新增路由），各自
@@ -42,7 +43,12 @@ import { tierProgress, type TierProgress } from "../core/tier-progress";
 import { getServerRepository } from "../db/repository.server";
 import { readFormData } from "../form.server";
 import { rejectCrossSitePost } from "../http.server";
-import { categoryDisplayName, t, type Lang } from "../i18n";
+import {
+  categoryDisplayName,
+  t,
+  type Lang,
+  type MessageKey,
+} from "../i18n";
 import { formatDayKey, localDayKey } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { Alert } from "../ui/alert";
@@ -76,15 +82,16 @@ type ProfileValues = {
 };
 
 /** loader 下发的 Reliability 卡片数据（#635）：日期已按界面语言格式化成
- *  字符串，factors 已剥掉 assignmentId（关联哪张单是隐私，页面只需要
- *  种类、日期与扣分），组件只做展示、不重算任何「现在」相关的判定。 */
+ *  字符串，factors 已剥掉 assignmentId（关联哪张单是隐私）与 claimId
+ *（#1048：Recovery 扣分同理不暴露关联的 Claim），页面只需要种类、日期
+ *  与扣分，组件只做展示、不重算任何「现在」相关的判定。 */
 type ReliabilityView = {
   score: number;
   minScoreToGrab: number;
   grabBlock: "suspended" | "reliabilityLow" | null;
   suspendedUntil: string | null;
-  // 判别联合（同 core 的 ReliabilityFactor）：disputeLoss 没有 severity，
-  // 组件按 kind 收窄后取对应档位的文案键。
+  // 判别联合（同 core 的 ReliabilityFactor）：disputeLoss 没有 severity、
+  // recovery 没有 cause 以外的关联字段，组件按 kind 收窄后取对应文案键。
   factors: Array<
     | {
         kind: "abandonment";
@@ -93,6 +100,12 @@ type ReliabilityView = {
         deduction: number;
       }
     | { kind: "disputeLoss"; at: string; deduction: number }
+    | {
+        kind: "recovery";
+        cause: "refused" | "timedOut";
+        at: string;
+        deduction: number;
+      }
   >;
 };
 
@@ -129,7 +142,7 @@ export async function loader({ request }: Route.LoaderArgs) {
   // Reliability 卡片（#635）：判定全以 getReliability 的结果为准（它用
   // marketplace 自己的 clock，与这里的 now 是两个时钟，路由不重算暂停 /
   // 过低）；下发前序列化——日期按界面语言格式化，factors 剥掉
-  // assignmentId（隐私：页面只见种类、日期与扣分）。
+  // assignmentId 与 claimId（隐私：页面只见种类、日期与扣分）。
   const reliability: ReliabilityView = {
     score: reliabilityAssessment.score,
     minScoreToGrab: RELIABILITY_CONFIG.minScoreToGrab,
@@ -141,20 +154,34 @@ export async function loader({ request }: Route.LoaderArgs) {
             localDayKey(reliabilityAssessment.suspendedUntil),
             lang,
           ),
-    factors: reliabilityAssessment.factors.map((factor) =>
-      factor.kind === "abandonment"
-        ? {
+    // 按 kind 分派（写法同 core reliabilityFor 的 switch）：三元链会把新
+    // kind 悄悄落进错误分支且不报类型错，default 用 never 兜底。
+    factors: reliabilityAssessment.factors.map((factor) => {
+      const at = formatDayKey(localDayKey(factor.at), lang);
+      switch (factor.kind) {
+        case "abandonment":
+          return {
             kind: "abandonment",
             severity: factor.severity,
-            at: formatDayKey(localDayKey(factor.at), lang),
+            at,
             deduction: factor.deduction,
-          }
-        : {
-            kind: "disputeLoss",
-            at: formatDayKey(localDayKey(factor.at), lang),
+          };
+        case "disputeLoss":
+          return { kind: "disputeLoss", at, deduction: factor.deduction };
+        case "recovery":
+          // 只取 cause / 日期 / 扣分：claimId 不下发（#1048）。
+          return {
+            kind: "recovery",
+            cause: factor.cause,
+            at,
             deduction: factor.deduction,
-          },
-    ),
+          };
+        default: {
+          const missing: never = factor;
+          return missing;
+        }
+      }
+    }),
   };
   return {
     lang,
@@ -656,8 +683,33 @@ function TierCard({ lang, tier }: { lang: Lang; tier: TierProgress }) {
 }
 
 /**
+ * 按扣分记录种类取文案键：switch 按 kind 穷尽（写法同 loader 的序列化
+ * 分派——三元链会把新 kind 悄悄显示成旧种类且不报类型错），default 用
+ * never 兜底；recovery 按 cause 分两个键（#1048，拒绝返修 / 返修超时）。
+ */
+function reliabilityFactorKey(
+  factor: ReliabilityView["factors"][number],
+): MessageKey {
+  switch (factor.kind) {
+    case "abandonment":
+      return `worker.me.reliability.${factor.severity}`;
+    case "disputeLoss":
+      return "worker.me.reliability.disputeLoss";
+    case "recovery":
+      return factor.cause === "refused"
+        ? "worker.me.reliability.recoveryRefused"
+        : "worker.me.reliability.recoveryTimedOut";
+    default: {
+      const missing: never = factor;
+      return missing;
+    }
+  }
+}
+
+/**
  * 只读的 Reliability 卡片（#635）：分数、抢单阈值与逐条扣分记录
- * （Abandonment 分档 / Dispute 败诉，日期与扣分由 loader 下发）。暂停
+ * （Abandonment 分档 / Dispute 败诉 / Recovery 拒绝返修、返修超时，
+ * 日期与扣分由 loader 下发）。暂停
  * （带到期日）与过低提示按 grabBlock 显示、同一时间只显示一种（暂停
  * 优先的判定在 core 的 reliabilityFor，路由不重算）；数字与文案分开
  * 渲染（t 不支持插值，写法同 TierCard）。
@@ -710,9 +762,7 @@ function ReliabilityCard({
           <ul className="mt-2 flex flex-col gap-1 text-sm text-muted-foreground">
             {reliability.factors.map((factor, index) => (
               <li key={index}>
-                {factor.kind === "abandonment"
-                  ? t(lang, `worker.me.reliability.${factor.severity}`)
-                  : t(lang, "worker.me.reliability.disputeLoss")}{" "}
+                {t(lang, reliabilityFactorKey(factor))}{" "}
                 · {factor.at} ·{" "}
                 <span className="tabular-nums">−{factor.deduction}</span>
               </li>
