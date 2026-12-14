@@ -6140,6 +6140,63 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  // #1449：付款需要验证的通知带 jobId（查标题）和 orgId（决定跳到哪个
+  // Organization 的付款方式页），读回时两个字段都要在。
+  it("paymentVerificationRequired 事件写进 PG 并按 kind 读回，findFor 也读得出（#1449，验收 1、2）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "paymentVerificationRequired",
+      jobId: "job-1",
+      orgId: "org-1",
+    });
+
+    const written = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(written).toEqual({
+      id: expect.any(String),
+      userId: "u1",
+      event: {
+        kind: "paymentVerificationRequired",
+        jobId: "job-1",
+        orgId: "org-1",
+      },
+      createdAt: NOTIFY_NOW,
+      readAt: null,
+    });
+
+    // 点击通知走 findFor：读不回就没有跳转目标，通知页会把点击当 404。
+    expect(await notifier.findFor("u1", written.id)).toEqual(written);
+  });
+
+  it("paymentVerificationRequired 的坏参数（缺 orgId、orgId 非字符串、缺 jobId）：跳过坏行并记 badParams 日志（#1449）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-pvr-no-org', 'u1', 'paymentVerificationRequired', '{"jobId":"job-1"}'::jsonb, now()),
+        ('n-pvr-org-num', 'u1', 'paymentVerificationRequired', '{"jobId":"job-1","orgId":42}'::jsonb, now()),
+        ('n-pvr-no-job', 'u1', 'paymentVerificationRequired', '{"orgId":"org-1"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容。三行同一 now()
+      // 插入，读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(3);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-pvr-no-org: badParams",
+          "notification row n-pvr-org-num: badParams",
+          "notification row n-pvr-no-job: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
     const notifier = new PostgresNotifier(pool);
     await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });

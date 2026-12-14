@@ -96,6 +96,15 @@ function eventFromRow(row: NotificationRow): RowParse {
         ? { ok: true, event: { kind: row.kind, jobId, assignmentId, disputed } }
         : { ok: false, reason: "badParams" };
     }
+    case "paymentVerificationRequired": {
+      // orgId 决定点击后跳到哪个 Organization 的付款方式页（#1449）：
+      // 缺了就没有跳转目标，和缺 jobId 一样按坏行跳过，不编造半截事件。
+      const { jobId, orgId } = row.params;
+      const valid = typeof jobId === "string" && typeof orgId === "string";
+      return valid
+        ? { ok: true, event: { kind: row.kind, jobId, orgId } }
+        : { ok: false, reason: "badParams" };
+    }
     default:
       // 库里的 kind 不受 TS 约束（滚动发布时新版本可能先写入新
       // kind）：认不出就是坏行，跳过并记日志，不静默返回 undefined 事件。

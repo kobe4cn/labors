@@ -2004,13 +2004,11 @@ test.describe.serial("主链路", () => {
   //（真正发出在 #1450），必须排在翻页用例之后——翻页用例依赖它之前
   // requester-1 恰好 26 条通知。
   //
-  // 暂时 fixme：通知列表经 PostgresNotifier.eventFromRow 读回，新 kind 的
-  // PG 读回在 #1450（#1449 按票面不改 eventFromRow），现在直插的行被当
-  // 坏行跳过（unknownKind），页面上是空列表、「Unread: 1」。#1450 补上
-  // 读回后把 test.fixme 改成 test（步骤体还没在 Playwright 里跑过）。
+  // 通知列表经 PostgresNotifier.eventFromRow 读回，新 kind 的 PG 读回在
+  // 本票（#1449 拍板：读回和写入侧白名单是同一件事的两半）。
   // 生产构建没配 Stripe 密钥，付款方式页 loader 是 503（同 #1316 的用
   // 例），所以只断言地址和错误页；付款方式页的标题在浏览器验收里看。
-  test.fixme("requester-1 点 paymentVerificationRequired 通知：标记已读并跳到该 Organization 的付款方式页（#1449）", async () => {
+  test("requester-1 点 paymentVerificationRequired 通知：标记已读并跳到该 Organization 的付款方式页（#1449）", async () => {
     const page = requesterPage!;
     const demoOrg = await demoOrganization();
     const paymentMethodPath = `/requester/organizations/${demoOrg.id}/payment-method`;
