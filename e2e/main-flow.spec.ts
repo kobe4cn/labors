@@ -5185,5 +5185,31 @@ test.describe.serial("主链路", () => {
       "You've abandoned jobs too many times recently, so you can't grab jobs for a while.",
     );
     await expect(grabButton).toBeDisabled();
+
+    // #746 票面 Browser check：同时缺 Credential 又在暂停期——worker-2
+    // 整场没有 Credential（#501 同款），再发一张要求 electrician 的单。
+    // 多个原因只显示一个（Credential > Reliability）：唯一一条 alert 是
+    // 缺 Credential 的文案并列出名称，不出现暂停文案，按钮禁用。
+    const credentialJob = await publishE2eJob(
+      "requester-1",
+      "E2E credential and suspended job",
+      undefined,
+      ["electrician"],
+    );
+    await page.goto(`/worker/jobs/${credentialJob.id}`);
+    const credentialAlert = page.getByRole("alert");
+    await expect(credentialAlert).toHaveCount(1);
+    await expect(credentialAlert).toContainText(
+      "You don't have the credentials this job requires:",
+    );
+    await expect(credentialAlert).toContainText("Licensed Electrician");
+    await expect(
+      page.getByText("You've abandoned jobs too many times recently", {
+        exact: false,
+      }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Grab this job" }),
+    ).toBeDisabled();
   });
 });
