@@ -6122,18 +6122,61 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
   });
 
-  it("已知缺口（#1038 后续子票）：未授权的普通 Member 以 Organization 名义加价不受上限约束，保持 #866 之前的现状", async () => {
-    const { marketplace, a, b, userB, org } = await orgWithMemberB();
-    // 撤销 B 的授权（键消失，ADR 0010）：宽松模式返回 undefined，
-    // 加价不设限——发布仍是 403（#866）。怎么收紧由 #1038 的后续子票
-    // 决定（批准 Variation 已在 #1038 B1 撤掉上限检查）。
+  it("方案 B 决定（#1038）：未授权的普通 Member（payment_limit_cents 为 NULL）以 Organization 名义加价 403，不扣款、不记账、价格不变；同一人降价照常成功", async () => {
+    const { marketplace, payments, a, b, userB, org } = await orgWithMemberB();
+    // 撤销 B 的授权（键消失，ADR 0010）：决定 B 只拦加价——未授权
+    // Member 加价 403（权限问题，不是 #867 的金额问题 400），降价不受限。
+    // 发布同样 403（#866）；批准 Variation 已在 #1038 B1 撤掉上限检查。
     await a.revokeOrganizationMemberPaymentLimit(org.id, userB.id);
     const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const ledgerBefore = (await marketplace.getLedger()).length;
 
-    const raised = await b.changeJobPrice(job.id, 12_000, {
+    await expectForbidden("未授权 Member 加价", () =>
+      b.changeJobPrice(job.id, 12_000, { onBehalfOf: org.id }),
+    );
+    // 无副作用：没扣款、没记账、价格不变（删掉命令层的 0 上限或 403
+    // 映射，这里的任何一个断言都会变红）。
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+
+    // 同一人降价放行（决定 B 只拦加价），降价不扣款。
+    const lowered = await b.changeJobPrice(job.id, 9_000, {
       onBehalfOf: org.id,
     });
-    expect(raised.price).toBe(12_000);
+    expect(lowered.price).toBe(9_000);
+    expect(payments.charges).toEqual([]);
+  });
+
+  it("以 Organization 名义加价时两次查询之间被移出 Organization（成员校验通过、取上限时成员行已消失）：403，不扣款、不记账、价格不变（#1137 验收补）", async () => {
+    const {
+      marketplace,
+      payments,
+      organizations,
+      warrantyClaims,
+      a,
+      userB,
+      org,
+    } = await orgWithMemberB();
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const ledgerBefore = (await marketplace.getLedger()).length;
+    // 只让 getMember 返回 undefined，isMember 照旧为真：模拟成员校验之后、
+    // 读单张上限之前被移除。
+    const racing = new Proxy(organizations, {
+      get(target, prop, receiver) {
+        if (prop === "getMember") return async () => undefined;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const b = commandsFor(userB, marketplace, racing, warrantyClaims);
+
+    await expectForbidden("取上限时已不是 Member 的加价", () =>
+      b.changeJobPrice(job.id, 12_000, { onBehalfOf: org.id }),
+    );
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
   });
 
   it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {
@@ -6194,7 +6237,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
   });
 
   it("不是 Member 的 requester 带 onBehalfOf 一律 403；未接 Organizations 的两参 commandsFor，以 Organization 名义的操作和组织管理一律 403（AC2、#9）", async () => {
-    const { repo, marketplace, organizations, userB, org } =
+    const { repo, marketplace, payments, organizations, a, userB, org } =
       await orgWithMemberB();
     // userB 已是 Member；另建一个从没入组织的 requester-3。
     const userC = await repo.createUser({
@@ -6209,6 +6252,21 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     await expectForbidden("非 Member 以 org 名义验收", () =>
       c.accept("assignment-1", { onBehalfOf: org.id }),
     );
+
+    // 非成员改价同样进不来（orgIdIfMember 403，#1038 拆 3/3 补用例）：
+    // 先有一张 org 名义的单，C 对它加价。
+    const orgJob = await a.publishJob({
+      ...publishInput(),
+      onBehalfOf: org.id,
+    });
+    const ledgerBefore = (await marketplace.getLedger()).length;
+    await expectForbidden("非 Member 以 org 名义改价", () =>
+      c.changeJobPrice(orgJob.id, 20_000, { onBehalfOf: org.id }),
+    );
+    // 无副作用：不扣款、价格不变、账本不动。
+    expect(payments.charges).toEqual([]);
+    expect((await marketplace.getJob(orgJob.id))?.price).toBe(10_000);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
 
     // 现有路由都是两参调用（#9 的决定）：Organization 能力整体关闭。
     const plain = commandsFor(USERS.requester, marketplace);

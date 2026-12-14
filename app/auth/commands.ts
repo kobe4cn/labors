@@ -248,7 +248,8 @@ export interface Commands {
    * （Job 存的 requesterId 是 orgId，ADR 0007），加价按**操作者本人**
    * 的单张上限检查：新总额（新价 + 按新价重算的 Service Fee）超上限
    * 400，不扣款、不记账、价格不变；恰好等于上限放行，降价不检查
-   * （#867）。
+   * （#867）。未授权的普通 Member（上限为 NULL）以 Organization 名义
+   * 加价是权限问题，403（#1038 决定 B，ADR 0010）；管理员不受限。
    */
   changeJobPrice(
     jobId: string,
@@ -849,14 +850,17 @@ export function commandsFor(
    * 的 Member 返回本人上限——每次现查，输入里夹带的值到不了 core。
    * 发布走严格模式（strict）：未授权的普通 Member → 403，
    * 判断在调 marketplace 之前，不落库、不创建 PaymentIntent、不扣款。
-   * 改价走宽松模式：未授权的普通 Member 也返回
-   * undefined，保持 #866 之前的现状（怎么收紧由 #1038 决定）；非成员
+   * 改价走宽松模式（#1038 决定 B）：未授权的普通 Member 返回上限 0 并
+   * 带 unauthorized 标记——core 只在加价时比较上限（价格恒为正，0 拦
+   * 得住任何加价、拦不住降价），任何加价都在扣款前抛
+   * PaymentLimitExceededError，调用方按 unauthorized 把它映射成 403
+   * （权限问题），已授权 Member 超限照旧 400（金额问题）。非成员
    * 两种模式都进不来（orgIdIfMember 403）。
    */
   async function paymentLimitFor(
     onBehalfOf: string,
     strict: boolean,
-  ): Promise<Cents | undefined> {
+  ): Promise<{ limitCents: Cents | undefined; unauthorized: boolean }> {
     const member = await denyIfNoOrganizations().getMember(
       onBehalfOf,
       user.id,
@@ -864,14 +868,17 @@ export function commandsFor(
     // 两次查询之间被移出 Organization：两种模式都 403（#867 验收补：
     // 宽松模式原先在这里返回 undefined，会不设限直接扣款）。
     if (member === undefined) throw data(null, { status: 403 });
-    if (
-      strict &&
-      member.role === "member" &&
-      !Object.hasOwn(member, "paymentLimitCents")
-    ) {
+    const unauthorized =
+      member.role === "member" && !Object.hasOwn(member, "paymentLimitCents");
+    if (strict && unauthorized) {
       throw data(null, { status: 403 });
     }
-    return member.paymentLimitCents;
+    return {
+      // 宽松模式的 0 只是「挡加价」的哨兵：到不了网关（core 在扣款前
+      // 抛），也不落库。
+      limitCents: unauthorized ? 0 : member.paymentLimitCents,
+      unauthorized,
+    };
   }
 
   /**
@@ -1138,7 +1145,7 @@ export function commandsFor(
       const paymentLimitCents =
         input.onBehalfOf === undefined
           ? undefined
-          : await paymentLimitFor(input.onBehalfOf, true);
+          : (await paymentLimitFor(input.onBehalfOf, true)).limitCents;
       // requesterId / publishedBy / paymentLimitCents 以会话与成员关系
       // 为准：放在展开之后，输入里夹带的值（含个人发布时夹带的
       // publishedBy）一律被覆盖（publishedBy / paymentLimitCents 为
@@ -1168,23 +1175,26 @@ export function commandsFor(
       denyIfNot("requester");
       const requesterId = await requesterIdFor(opts);
       // 加价受操作者的单张上限约束（#867）：宽松模式取上限，个人名义
-      // 不检查。
-      const paymentLimitCents =
+      // 不检查。未授权的普通 Member 按 0 处理（#1038 决定 B）：core 只
+      // 在加价时比较上限，任何加价都在扣款前被拒，降价照常。
+      const limit =
         opts?.onBehalfOf === undefined
-          ? undefined
+          ? { limitCents: undefined, unauthorized: false }
           : await paymentLimitFor(opts.onBehalfOf, false);
       try {
         return await marketplace.changeJobPrice(
           requesterId,
           jobId,
           newPrice,
-          paymentLimitCents,
+          limit.limitCents,
         );
       } catch (error) {
         // 超过本人上限（#867）：金额是操作者自己填的（不是权限问题），
-        // core 拒绝时映射 400；其余错误原样抛出。
+        // core 拒绝时映射 400；未授权的普通 Member 加价（#1038 决定 B，
+        // 上限按 0 处理触发同一错误）是权限问题，映射 403。其余错误
+        // 原样抛出。
         if (isPaymentLimitExceededError(error)) {
-          throw data(null, { status: 400 });
+          throw data(null, { status: limit.unauthorized ? 403 : 400 });
         }
         throw error;
       }
