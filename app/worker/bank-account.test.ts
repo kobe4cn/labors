@@ -101,6 +101,10 @@ describe("parseNzBankAccount", () => {
       "12-34567654367-000",
       "12_3456_7654367_000",
       "12.3456.7654367.000",
+      // 只坏一个分隔符（验收补）：三处分隔符各自单独把关。
+      "12_3456-7654367-000",
+      "12-3456.7654367-000",
+      "12-3456-7654367_000",
     ];
     for (const input of wrongSeparators) {
       expect(parseNzBankAccount(input), input).toEqual({ ok: false });
@@ -110,6 +114,7 @@ describe("parseNzBankAccount", () => {
   it("TAB、换行、不换行空格一类空白不当作分隔符，首尾的也不去掉", () => {
     const wrongWhitespace = [
       "12\t3456\t7654367\t000",
+      "12-3456\t7654367-000",
       "\t12-3456-7654367-000",
       "12-3456-7654367-000\n",
       "\n12-3456-7654367-000",
@@ -133,6 +138,9 @@ describe("parseNzBankAccount", () => {
       "+12-3456-7654367-000",
       "１２-３４５６-７６５４３６７-０００",
       "12-3456-7654367-０００",
+      // 位数正确的全角数字（验收补）：连续 16 位、按 2-4-7-3 分段。
+      "１２３４５６７６５４３６７０００",
+      "１２-３４５６-７６５４３６７-０００",
     ];
     for (const input of wrongCharacters) {
       expect(parseNzBankAccount(input), input).toEqual({ ok: false });

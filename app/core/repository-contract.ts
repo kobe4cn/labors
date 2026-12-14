@@ -5670,6 +5670,12 @@ export function repositoryContract(
         saved.accountNumber = "00-0000-0000000-000";
         saved.updatedAt.setUTCFullYear(2000);
         expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
+        // 读回的那份也是副本（验收补）：改 get 返回值同样不动已存数据。
+        const read = await repo.getWorkerBankAccount(workerId);
+        if (read === undefined) throw new Error("expected bank account");
+        read.accountNumber = "00-0000-0000000-000";
+        read.updatedAt.setUTCFullYear(2000);
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
 
         // 别的 Worker 仍是 undefined。
         const other = await newWorker("+64211234568");

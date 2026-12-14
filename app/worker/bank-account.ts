@@ -64,7 +64,7 @@ export function maskNzBankAccount(normalized: string): string {
   if (!parsed.ok) {
     return MASKED_NZ_BANK_ACCOUNT;
   }
-  // 规范值下标：银行 0–1、支行 4–7（略）、账号 9–15、后缀 17–19。
+  // 规范值下标：银行 0–1、支行 3–6（略）、账号 8–14、后缀 16–18。
   const bank = parsed.value.slice(0, 2);
   const accountTail = parsed.value.slice(13, 15);
   const suffixTail = parsed.value.slice(17, 19);
