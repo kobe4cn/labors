@@ -3730,12 +3730,27 @@ export function repositoryContract(
         idempotencyKey: null,
       });
       expect(withNull.bonus.id).not.toBe(withoutKey.bonus.id);
+      // 连续两次同为 undefined / 同为 null 也互不冲突（查重漏了
+      // 「键为空不查」时，两个 undefined 会被当成同一个键）
+      const withoutKeyAgain = await repo.recordAdditionalBonus(base);
+      const withNullAgain = await repo.recordAdditionalBonus({
+        ...base,
+        idempotencyKey: null,
+      });
+      expect(
+        new Set([
+          withoutKey.bonus.id,
+          withNull.bonus.id,
+          withoutKeyAgain.bonus.id,
+          withNullAgain.bonus.id,
+        ]).size,
+      ).toBe(4);
 
       // 不带键的记录不带 idempotencyKey 属性（toEqual 忽略 undefined
       // 不忽略 null，两边适配器一致才过）
       expect(withoutKey.bonus).not.toHaveProperty("idempotencyKey");
       expect(withNull.bonus).not.toHaveProperty("idempotencyKey");
-      expect(await repo.listLedgerEntries()).toHaveLength(2);
+      expect(await repo.listLedgerEntries()).toHaveLength(4);
     });
 
     it("recordGatewayRefund 落记录后 id 出现在 listGatewayRefundEntryIds；同一 id 重复记录不报错、不重复", async () => {
