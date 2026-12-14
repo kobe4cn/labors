@@ -1012,6 +1012,10 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
     const detach = vi.spyOn(gateway, "detachPaymentMethod");
     const first = await completedSetup(owner, organization.id);
     await orgs.confirmPaymentMethodSetup(owner, organization.id, first.intentId);
+    const customerIdBefore = await repo.getOrganizationStripeCustomerId(
+      organization.id,
+    );
+    expect(customerIdBefore).toBeDefined();
 
     const write = vi.spyOn(repo, "setOrganizationPaymentMethod");
     await orgs.removePaymentMethod(owner, organization.id);
@@ -1025,11 +1029,8 @@ describe("confirmPaymentMethodSetup / removePaymentMethod（#1243，ADR 0010）"
       (await repo.getOrganization(organization.id))?.paymentMethod,
     ).toBeUndefined();
     expect(await repo.getOrganizationStripeCustomerId(organization.id)).toBe(
-      await repo.getOrganizationStripeCustomerId(organization.id),
+      customerIdBefore,
     );
-    expect(
-      await repo.getOrganizationStripeCustomerId(organization.id),
-    ).toBeDefined();
     expect(detach).toHaveBeenCalledTimes(1);
     expect(detach).toHaveBeenCalledWith(first.paymentMethodId);
     // 解绑后 summary 回到 null。
