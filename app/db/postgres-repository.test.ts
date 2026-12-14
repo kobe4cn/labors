@@ -472,6 +472,119 @@ describePg("迁移", () => {
     await truncateAll(pool);
   });
 
+  // gateway_refund_shortfalls 的表结构（#1036，迁移 0057 由 drizzle-kit 按
+  // schema 生成）：这里锁住落到库里的约束——主键是指向 ledger_entries 的
+  // 外键、金额列是 bigint 且 NOT NULL；重复写靠主键 + ON CONFLICT DO
+  // NOTHING 幂等并保留第一次。契约用例只能从端口看出「不报错、不重复」，
+  // 看不出留下的是哪一次的金额，所以在这里直接查表。
+  it("gateway_refund_shortfalls：列如票面（主键外键、bigint NOT NULL），外键与主键由数据库兜底，重复写保留第一次", async () => {
+    // ledger_entries 只允许插入：用例中途失败时行尾的清空跑不到，固定 id
+    // 下次重跑会撞主键，所以 id 带上每次运行不同的前缀，断言也只看这些行
+    const key = `grs-${crypto.randomUUID()}`;
+    const entryId = `${key}-entry`;
+    const entry2Id = `${key}-entry-2`;
+    const insertEntry = (id: string) =>
+      pool.query(
+        `INSERT INTO ledger_entries (id, at, from_account, to_account, amount, job_id, memo)
+         VALUES ($1, now(), 'SECURED:grs-job', 'REQUESTER:grs-requester', 15000, 'grs-job', 'Refund Secured Amount')`,
+        [id],
+      );
+    await insertEntry(entryId);
+
+    const columns = await pool.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+    }>(
+      `SELECT column_name, data_type, is_nullable
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'gateway_refund_shortfalls'
+       ORDER BY ordinal_position`,
+    );
+    expect(columns.rows).toEqual([
+      { column_name: "ledger_entry_id", data_type: "text", is_nullable: "NO" },
+      { column_name: "job_id", data_type: "text", is_nullable: "NO" },
+      {
+        column_name: "payment_intent_id",
+        data_type: "text",
+        is_nullable: "NO",
+      },
+      { column_name: "entry_amount", data_type: "bigint", is_nullable: "NO" },
+      {
+        column_name: "refunded_amount",
+        data_type: "bigint",
+        is_nullable: "NO",
+      },
+      { column_name: "shortfall", data_type: "bigint", is_nullable: "NO" },
+      {
+        column_name: "created_at",
+        data_type: "timestamp with time zone",
+        is_nullable: "NO",
+      },
+    ]);
+
+    const insert = (ledgerEntryId: string, shortfall: string | null) =>
+      pool.query(
+        `INSERT INTO gateway_refund_shortfalls
+           (ledger_entry_id, job_id, payment_intent_id, entry_amount, refunded_amount, shortfall, created_at)
+         VALUES ($1, 'grs-job', 'pi_grs_1', 15000, 0, $2, now())`,
+        [ledgerEntryId, shortfall],
+      );
+    // 外键：差额必须挂在一条真实存在的分录上
+    await expect(insert(`${key}-no-such-entry`, "15000")).rejects.toThrow(
+      /violates foreign key constraint "gateway_refund_shortfalls_ledger_entry_id_ledger_entries_id_fk"/,
+    );
+    // NOT NULL：金额列不能为空（以 shortfall 为代表，其余列靠上面的列清单）
+    await expect(insert(entryId, null)).rejects.toThrow(
+      /null value in column "shortfall" of relation "gateway_refund_shortfalls"/,
+    );
+    // 主键：一条分录最多一条差额记录
+    await insert(entryId, "15000");
+    await expect(insert(entryId, "1")).rejects.toThrow(
+      /duplicate key value violates unique constraint "gateway_refund_shortfalls_pkey"/,
+    );
+
+    // 仓库方法重复写不报错，留下的是第一次的金额
+    await insertEntry(entry2Id);
+    const repo = new PostgresRepository(pool);
+    const first = {
+      ledgerEntryId: entry2Id,
+      jobId: "grs-job",
+      paymentIntentId: "pi_grs_1",
+      entryAmount: 15000,
+      refundedAmount: 12000,
+      shortfall: 3000,
+    };
+    await repo.recordGatewayRefundShortfall(first);
+    await repo.recordGatewayRefundShortfall({
+      ...first,
+      refundedAmount: 15000,
+      shortfall: 0,
+    });
+    expect(
+      (
+        await pool.query(
+          "SELECT ledger_entry_id, entry_amount, refunded_amount, shortfall FROM gateway_refund_shortfalls WHERE ledger_entry_id LIKE $1 ORDER BY ledger_entry_id",
+          [`${key}-%`],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        ledger_entry_id: entryId,
+        entry_amount: "15000",
+        refunded_amount: "0",
+        shortfall: "15000",
+      },
+      {
+        ledger_entry_id: entry2Id,
+        entry_amount: "15000",
+        refunded_amount: "12000",
+        shortfall: "3000",
+      },
+    ]);
+    await truncateAll(pool);
+  });
+
   it("迁移 0032：users.lang 旧值 zh-TW 改成 zh-CN，其余值不动（#584）", async () => {
     // 存量 zh-TW 用户按简体显示：迁移只改写这一个值（#584 用户决定）。
     // zh-CN / en / NULL 的行必须原样保留，不能整列覆盖。
