@@ -4344,6 +4344,18 @@ test.describe.serial("主链路", () => {
       worker.getByText("Referred to Operator for a decision"),
     ).toHaveCount(0);
 
+    // #1214：第一次打回（没进过 Dispute）只有发起 Dispute 表单，没有
+    // 裁决状态卡，也没有「终局」字样。
+    await expect(
+      worker.getByRole("heading", { name: "Raise a dispute" }),
+    ).toBeVisible();
+    await expect(
+      worker.getByRole("button", { name: "Submit dispute" }),
+    ).toHaveCount(1);
+    await expect(
+      worker.getByText("Waiting for the Operator's decision"),
+    ).toHaveCount(0);
+
     // Rework：重交 Evidence 回到 evidenceSubmitted，第二次打回 → disputed。
     await submitEvidence("worker-1", assignment.id);
     await rejectOnce("requester-1", assignment.id);
@@ -4365,6 +4377,18 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(4)).toContainText("Evidence submitted");
     await expect(items.nth(5)).toContainText("Accepted");
     await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
+
+    // #1214：disputed（还没有 Dispute 记录）显示裁决状态卡「等待 Operator
+    // 裁决」，不提前露出「终局」，发起 Dispute 表单消失（与裁决卡互斥）。
+    await expect(
+      worker.getByRole("heading", {
+        name: "Waiting for the Operator's decision",
+      }),
+    ).toBeVisible();
+    await expect(worker.getByText("This decision is final.")).toHaveCount(0);
+    await expect(
+      worker.getByRole("button", { name: "Submit dispute" }),
+    ).toHaveCount(0);
   });
 
   // #1210（票面 Browser check 1–3）：Operator Dispute 列表页（只读）。此刻

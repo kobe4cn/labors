@@ -172,6 +172,17 @@ const zhCN: Record<keyof typeof enWorker, string> = {
     "有照片太大，无法上传。",
   "worker.assignment.dispute.raise.error.photo.invalid":
     "照片读取失败，请重新选择图片文件。",
+  // Worker 视角的 Dispute 裁决状态卡（#1214）：译名按统一译名表
+  //（运营 / 发单方 / 返工，Dispute 保留英文）。拆分金额用前后缀键拼。
+  "worker.assignment.dispute.status.title.awaiting": "等待运营裁决",
+  "worker.assignment.dispute.status.title.rework": "已要求返工",
+  "worker.assignment.dispute.status.title.resolved": "裁决已确认",
+  "worker.assignment.dispute.status.resolved.payWorker": "全额付给你。",
+  "worker.assignment.dispute.status.resolved.refundRequester":
+    "全额退给发单方。",
+  "worker.assignment.dispute.status.resolved.splitPrefix": "按比例拆分（你得 ",
+  "worker.assignment.dispute.status.resolved.splitSuffix": "）。",
+  "worker.assignment.dispute.status.final": "裁决为终局",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "我的工单 · Labors",
   "worker.assignments.title": "我的工单",
