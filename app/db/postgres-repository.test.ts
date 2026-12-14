@@ -6131,6 +6131,53 @@ describePg("PostgresDisputeStore（#423）", () => {
     }
     expect((await pool.query("SELECT count(*)::int AS n FROM bad_faith_flag_events")).rows[0].n).toBe(0);
   });
+
+  it("submitVerdict 带 flag、写事件时 PG 报错：整个事务回滚，裁决没提交、表里没有行（裁决与事件同一事务）", async () => {
+    await pool.query(
+      `INSERT INTO assignments (id, job_id, worker_id, requester_id, status, grabbed_at)
+       VALUES ('assignment-atomic', 'job-atomic', 'worker-1', 'requester-atomic', 'disputed', $1)`,
+      [DISPUTE_NOW],
+    );
+    await store.create({
+      assignmentId: "assignment-atomic",
+      jobId: "job-atomic",
+      photoRefs: [],
+    });
+    // 理由含 NUL 绕过门面校验直达存储：裁决的条件 UPDATE 先成功，插事件时
+    // PG 拒收 NUL；裁决若不在同一事务里就会单独留下
+    await expect(
+      store.submitVerdict(
+        "assignment-atomic",
+        {
+          verdictKind: "payWorker",
+          submittedBy: "operator-1",
+          submittedAt: DISPUTE_NOW,
+        },
+        { requesterId: "requester-atomic", reason: "bad\u0000reason" },
+      ),
+    ).rejects.toThrow();
+    expect((await store.get("assignment-atomic"))?.verdictKind).toBeUndefined();
+    expect(
+      (await pool.query("SELECT count(*)::int AS n FROM bad_faith_flag_events"))
+        .rows[0].n,
+    ).toBe(0);
+    // 回滚后还能正常提交
+    const retried = await store.submitVerdict(
+      "assignment-atomic",
+      {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: DISPUTE_NOW,
+      },
+      { requesterId: "requester-atomic", reason: FLAG_REASON },
+    );
+    expect(retried?.verdictKind).toBe("payWorker");
+    expect(
+      (await store.badFaithFlagEventsFor("requester-atomic")).map(
+        (e) => e.action,
+      ),
+    ).toEqual(["flag"]);
+  });
 });
 
 // #629：abandoned_at 存储与放宽后的唯一约束——每个 Job 至多一条
