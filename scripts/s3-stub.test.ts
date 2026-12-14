@@ -3,6 +3,11 @@
 // 真 HTTP），不用假客户端：path-style 寻址、请求头、Content-Type 的解析都以
 // SDK 实际发出 / 收到的为准。桩自己的 HTTP 契约另用 fetch 直接断言。
 import { randomUUID } from "node:crypto";
+import { connect } from "node:net";
+import {
+  type NetworkInterfaceInfo,
+  networkInterfaces,
+} from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -37,6 +42,36 @@ afterEach(async () => {
 
 function objectUrl(bucket: string, key: string): string {
   return `${stub.endpoint}/${bucket}/${key}`;
+}
+
+/** 本机全部非回环的 IPv4 地址；没有（network none 的容器）时是空数组。 */
+function nonLoopbackIPv4(): string[] {
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter(
+      (iface): iface is NetworkInterfaceInfo =>
+        iface !== undefined && iface.family === "IPv4" && !iface.internal,
+    )
+    .map((iface) => iface.address);
+}
+
+/** host:port 能不能建立 TCP 连接：用来探测桩在哪些地址上监听。 */
+function acceptsConnection(host: string, port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host, port });
+    // 中间有防火墙丢包时会一直等下去：超时按「连不上」算。
+    socket.setTimeout(5000, () => {
+      socket.destroy();
+      resolve(false);
+    });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => {
+      resolve(false);
+    });
+  });
 }
 
 describe("S3 桩：真实的 S3PhotoStore 对它往返", () => {
@@ -124,9 +159,23 @@ describe("S3 桩：HTTP 契约（fetch 直接请求）", () => {
 });
 
 describe("S3 桩：监听地址、配置与关闭", () => {
-  it("只监听 127.0.0.1", () => {
-    expect(stub.endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
-  });
+  // endpoint 字段是写死的字符串，证明不了实际绑在哪个地址上：改成监听
+  // 0.0.0.0 时它照样是 127.0.0.1。所以真连一次。没有非回环地址的环境
+  // （network none 的容器）无从验证，显式跳过，不当通过。
+  it.skipIf(nonLoopbackIPv4().length === 0)(
+    "只监听 127.0.0.1：回环地址连得上，本机的非回环地址连不上",
+    async () => {
+      expect(stub.endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      const port = Number(new URL(stub.endpoint).port);
+      // 正向对照：回环地址连得上，证明桩在听、探测本身有效。
+      expect(await acceptsConnection("127.0.0.1", port)).toBe(true);
+      const addresses = nonLoopbackIPv4();
+      expect(addresses.length).toBeGreaterThan(0);
+      for (const address of addresses) {
+        expect(await acceptsConnection(address, port), address).toBe(false);
+      }
+    },
+  );
 
   it("s3Env 把桩的连接信息摊成 4 个 S3_*，S3_REGION 留空串", () => {
     expect(s3Env(stub)).toEqual({
