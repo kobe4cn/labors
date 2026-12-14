@@ -135,6 +135,28 @@ describe("splitPreview", () => {
     ]);
   });
 
+  it("小数部分 ≥ 0.5 也向下取整（不是四舍五入）：3 bps × 22000 = 6.6 → Worker 6、Requester 21994", () => {
+    const preview = splitPreview(22_000, 3);
+    expect(preview).toEqual({ workerCents: 6, requesterCents: 21_994 });
+
+    const entries = entriesFor(22_000, 3);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 6],
+      ["REQUESTER:req-1", 21_994],
+    ]);
+  });
+
+  it("恰好 .5 也向下取整：50% × 99 = 49.5 → Worker 49、Requester 50", () => {
+    const preview = splitPreview(99, 5_000);
+    expect(preview).toEqual({ workerCents: 49, requesterCents: 50 });
+
+    const entries = entriesFor(99, 5_000);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 49],
+      ["REQUESTER:req-1", 50],
+    ]);
+  });
+
   it("Worker 份额取整为 0 时预览照实显示 0（落账本时该分录不输出）", () => {
     // 基数 99 × 1 bps：floor(99/10000) = 0，core 只输出给 Requester 的
     // 那条；预览把 0 照实显示出来，两边合计仍等于基数。
