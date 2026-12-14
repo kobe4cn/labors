@@ -894,10 +894,11 @@ describe("checkPaymentCollectionForPublish（#1179：发布路径的收款开关
       env: { STRIPE_SECRET_KEY: "sk_test_fake", STRIPE_PUBLISHABLE_KEY: "pk_test_fake" },
     },
     {
-      label: "测试密钥、放行了（预发布同款配置）",
+      label: "测试密钥、放行了、回调密钥齐（预发布同款配置）",
       env: {
         STRIPE_SECRET_KEY: "sk_test_fake",
         STRIPE_PUBLISHABLE_KEY: "pk_test_fake",
+        STRIPE_WEBHOOK_SECRET: "whsec_fake",
         STRIPE_ALLOW_TEST_KEYS: "true",
       },
     },
