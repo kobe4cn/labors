@@ -1,26 +1,30 @@
-// 打款页渲染测试（#374）：统计卡数值、历史表格表头与金额、空态、「测试
-// 打款」标记与中英文文案。写法照 app/routes/operator.categories.render.test.tsx
-//（createRoutesStub + hydrationData）；组件渲染不碰库，无需 mock。
+// 打款页渲染测试（#374）：统计卡数值、历史表格表头与金额、空态、中英文
+// 文案，以及 #1309 的「缺银行账户」提醒。写法照
+// app/routes/operator.categories.render.test.tsx（createRoutesStub +
+// hydrationData）；组件渲染不碰库，无需 mock。
 import { renderToStaticMarkup } from "react-dom/server";
 import { createRoutesStub } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import OperatorPayoutsPage from "./operator.payouts";
+import OperatorPayoutsPage, { type loader } from "./operator.payouts";
 import type { Lang } from "../i18n";
 
-// 与 operator.payouts.tsx loader 下发的结构一致（金额仍为 cents）。
-const EMPTY_DATA = {
-  lang: "en" as Lang,
+// 夹具直接用 loader 的返回类型（金额仍为 cents）：loader 改了下发的形状，
+// 这里不过类型检查。
+type LoaderData = Awaited<ReturnType<typeof loader>>;
+
+const EMPTY_DATA: LoaderData = {
+  lang: "en",
   total: 0,
   recoveredTotal: 0,
   payoutTotal: 0,
   workerCount: 0,
-  paymentsAvailable: true,
+  missingBankAccount: [],
   lastPayoutAt: "—",
   rows: [],
 };
 
-const WITH_HISTORY = {
+const WITH_HISTORY: LoaderData = {
   ...EMPTY_DATA,
   total: 155_000,
   payoutTotal: 155_000,
@@ -33,18 +37,21 @@ const WITH_HISTORY = {
       operatorName: "Operator 1",
       workerCount: 2,
       total: 111_50,
+      // 新批次（#1307 起）：行来自批次行，带状态。
       lines: [
         {
           workerId: "worker-1",
           workerName: "Worker 1",
           amount: 6_150,
           recovered: null,
+          status: "pending",
         },
         {
           workerId: "worker-2",
           workerName: "Worker 2",
           amount: 5_000,
           recovered: 1_00,
+          status: "pending",
         },
       ],
     },
@@ -53,6 +60,7 @@ const WITH_HISTORY = {
       at: "1 Dec 2026, 5:00 pm",
       operatorName: "Operator 2",
       workerCount: 1,
+      // 旧批次（jsonb lines）：行上没有 status 键。
       total: 60_00,
       lines: [
         {
@@ -66,9 +74,7 @@ const WITH_HISTORY = {
   ],
 };
 
-function renderPayouts(
-  data: typeof EMPTY_DATA | typeof WITH_HISTORY,
-): string {
+function renderPayouts(data: LoaderData): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator.payouts",
@@ -86,7 +92,7 @@ function renderPayouts(
   );
 }
 
-describe("打款页：统计卡与「测试打款」标记", () => {
+describe("打款页：统计卡", () => {
   it("三张统计卡的标题与数值（金额带 NZ$ 前缀，无 Payout 时上次打款为「—」）", () => {
     const html = renderPayouts(EMPTY_DATA);
 
@@ -97,11 +103,11 @@ describe("打款页：统计卡与「测试打款」标记", () => {
     expect(html).toContain(">—</p>");
   });
 
-  it("标题带「测试打款」（Test payout）标记", () => {
+  it("标题不带「测试打款」徽章（#1309：生产环境也建真实的「待转账」批次）", () => {
     const html = renderPayouts(EMPTY_DATA);
 
     expect(html).toContain("Payouts &amp; reconciliation");
-    expect(html).toContain(">Test payout</span>");
+    expect(html).not.toContain("Test payout");
   });
 
   it("有待打款时：总额与 Worker 数按 loader 下发值渲染", () => {
@@ -164,14 +170,14 @@ describe("打款页：历史表格", () => {
 });
 
 describe("打款页：zh-CN 文案", () => {
-  it("标题、标记、卡片、表头与空态随语言切换，金额仍带 NZ$", () => {
+  it("标题、卡片、表头与空态随语言切换，金额仍带 NZ$", () => {
     const html = renderPayouts({
       ...EMPTY_DATA,
       lang: "zh-CN",
     });
 
     expect(html).toContain("打款与对账");
-    expect(html).toContain("测试打款");
+    expect(html).not.toContain("测试打款");
     expect(html).toContain("待打款总额");
     expect(html).toContain("待打款工人");
     expect(html).toContain("上次打款");
@@ -182,7 +188,7 @@ describe("打款页：zh-CN 文案", () => {
 });
 
 describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
-  it("网关可用时：页头有「执行打款」按钮，弹窗正文列 Worker 数与总额，确认按钮写明金额", () => {
+  it("页头有「执行打款」按钮，弹窗正文列 Worker 数与总额，确认按钮写明金额", () => {
     const html = renderPayouts(WITH_HISTORY);
 
     // 页头主操作是 type="button"（点击打开弹窗，不是表单提交）。
@@ -204,14 +210,6 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
 
     expect(html).toMatch(/<button[^>]*disabled[^>]*>.*?Run payout/s);
     expect(html).toContain("Nothing to pay out yet.");
-  });
-
-  it("网关不可用（生产）：不渲染执行按钮，显示网关未接入提示（#235 决定 A1）", () => {
-    const html = renderPayouts({ ...WITH_HISTORY, paymentsAvailable: false });
-
-    expect(html).not.toContain("Run payout");
-    expect(html).toContain("Payouts not available yet");
-    expect(html).toContain("The payment gateway isn&#x27;t connected yet");
   });
 
   it("zh-CN：按钮、弹窗与确认按钮金额的中文文案", () => {
@@ -256,6 +254,61 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
   });
 });
 
+describe("打款页：「缺银行账户」提醒（#1309，ADR 0015）", () => {
+  // 统计卡与弹窗的数字只算能入批的 Worker（loader 已按 preview.lines 累加）；
+  // 组件只负责把缺银行账户的名单列出来，不再自己算。
+  const WITH_MISSING = {
+    ...EMPTY_DATA,
+    total: 10_000,
+    recoveredTotal: 2_000,
+    payoutTotal: 8_000,
+    workerCount: 1,
+    missingBankAccount: [
+      { workerId: "worker-3", workerName: "Unknown user" },
+      { workerId: "worker-2", workerName: "Worker 2" },
+    ],
+  };
+
+  it("有缺银行账户的 Worker：warning 提示列出名单与「不计入本次打款」说明，统计卡与弹窗仍是能入批的数字", () => {
+    const html = renderPayouts(WITH_MISSING);
+
+    // 打断性提示（role="alert"）+ 标题，名单按 loader 给的顺序逐个 <li>。
+    expect(html).toMatch(
+      /<div role="alert"[^>]*>.*?<p class="font-semibold">Missing bank account<\/p>/s,
+    );
+    expect(html).toMatch(
+      /<ul[^>]*>\s*<li>Unknown user<\/li>\s*<li>Worker 2<\/li>\s*<\/ul>/,
+    );
+    expect(html).toContain(
+      "<p>These Workers have money payable but no bank account, so they aren&#x27;t included in this payout.",
+    );
+    // 缺银行账户的 Worker 不计入：卡片与弹窗是 NZ$80.00 / 1 人。
+    expect(html).toContain(">NZ$80.00</span>");
+    expect(html).toContain("Confirm payout NZ$80.00");
+    expect(html).toMatch(/Workers to pay[^<]*<span[^>]*>1<\/span>/);
+  });
+
+  it("没有缺银行账户的 Worker：不渲染提醒", () => {
+    const html = renderPayouts(WITH_HISTORY);
+
+    // 先确认页面与统计卡渲染了，否定断言才不是空过。
+    expect(html).toContain("Payouts &amp; reconciliation");
+    expect(html).toContain(">Payable now</p>");
+    expect(html).not.toContain("Missing bank account");
+    expect(html).not.toMatch(/<li>/);
+  });
+
+  it("zh-CN：标题「缺银行账户」与中文说明", () => {
+    const html = renderPayouts({ ...WITH_MISSING, lang: "zh-CN" });
+
+    expect(html).toMatch(
+      /<div role="alert"[^>]*>.*?<p class="font-semibold">缺银行账户<\/p>/s,
+    );
+    expect(html).toContain("<p>这些工人有待打款余额，但没有填写银行账户，不计入本次打款；");
+    expect(html).not.toContain("Missing bank account");
+  });
+});
+
 describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
   it("标题 heading、三个字段标签、隐藏 intent=grantBonus 与提交按钮都在标记里", () => {
     const html = renderPayouts(EMPTY_DATA);
@@ -276,15 +329,6 @@ describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
       /<textarea[^>]*name="reason"[^>]*maxLength="500"/s,
     );
     expect(html).toContain(">Grant bonus</button>");
-  });
-
-  it("网关不可用（生产）：发放表单照常渲染，只有执行打款按钮不渲染（#1223）", () => {
-    const html = renderPayouts({ ...EMPTY_DATA, paymentsAvailable: false });
-
-    expect(html).toContain("Grant Additional Bonus</h2>");
-    expect(html).toContain(">Grant bonus</button>");
-    expect(html).not.toContain("Run payout");
-    expect(html).toContain("Payouts not available yet");
   });
 
   it("zh-CN：标题保留 Additional Bonus 英文，字段与按钮为中文", () => {
