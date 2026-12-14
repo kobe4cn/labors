@@ -1954,7 +1954,7 @@ describe("命令门面的角色收口", () => {
       capturedAt: new Date(NOW.getTime() + 30_000),
     };
     await worker.checkIn(assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
       location: checkInFix,
     });
     // 提一条 Variation 并由管理员以组织名义拒绝（不扣款），让 variations
@@ -1965,7 +1965,10 @@ describe("命令门面的角色收口", () => {
     });
     await admin.rejectVariation(assignment.id, { onBehalfOf: org.id });
     await worker.submitCompletionEvidence(assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [
+        withCapture("after-photo-bytes-1"),
+        withCapture("after-photo-bytes-2"),
+      ],
       note: { text: "Fridge moved.", lang: "en" },
     });
     // 打回一次，让 rejections 非空：完整视图要带打回记录（#321）。
