@@ -196,6 +196,29 @@ const zhCN: Record<keyof typeof enOperator, string> = {
   "operator.payouts.drawer.column.paid": "实付",
   "operator.payouts.drawer.column.recovered": "扣回",
   "operator.payouts.drawer.total": "实付合计",
+  // 发放 Additional Bonus 表单（#1020 拆 3/3，#1223）：财务 Operator 用
+  // 平台自有资金单笔手动发放（ADR 0006），不属于任何工单价格（ADR 0004
+  // 边界 2）。Worker id 用文本框输入（#161 decided，没有工人列表接口）；
+  // 「Additional Bonus」按术语表保留英文（同上面「扣回 Recovery」的写法）。
+  "operator.payouts.bonus.title": "发放 Additional Bonus",
+  "operator.payouts.bonus.description":
+    "用平台自有资金单笔发放奖励，不属于任何工单价格。",
+  "operator.payouts.bonus.workerId": "工人 id",
+  "operator.payouts.bonus.workerIdHelp": "工人的账号 id，例如 worker-1。",
+  "operator.payouts.bonus.amount": "金额（NZD）",
+  "operator.payouts.bonus.amountHelp": "在 NZ$0.01 到 NZ$1,000 之间。",
+  "operator.payouts.bonus.reason": "原因",
+  "operator.payouts.bonus.submit": "发放奖励",
+  "operator.payouts.bonus.submitting": "发放中…",
+  "operator.payouts.bonus.success": "已发放 Additional Bonus。",
+  "operator.payouts.bonus.error.amount": "请输入 NZ$0.01 到 NZ$1,000 之间的金额。",
+  "operator.payouts.bonus.error.reason": "请填写发放原因。",
+  "operator.payouts.bonus.error.workerNotFound":
+    "找不到这个工人 id，请核对后重试。",
+  "operator.payouts.bonus.error.invalidIntent":
+    "表单提交不正确，请刷新页面后重试。",
+  "operator.payouts.bonus.error.duplicate":
+    "这笔奖励已经发放过，请刷新页面后重试。",
   // Recovery 处理页（#1026，ADR 0012）：有未结欠款的工人一行一条；
   // 核销 / 收回 / 催收中对应 RecoveryActionKind，译名按 ADR 0012。
   // 抽屉里每种处理各一个表单。"Recovery" 保留英文（同 worker.ts）。

@@ -214,6 +214,33 @@ export default {
   "operator.payouts.drawer.column.paid": "Paid",
   "operator.payouts.drawer.column.recovered": "Recovered",
   "operator.payouts.drawer.total": "Total paid",
+  // Grant Additional Bonus form (#1020 3/3, #1223): a manual one-off bonus
+  // from platform funds, finance Operator only (ADR 0006), kept outside any
+  // Job price (ADR 0004 boundary 2). The Worker id is typed in (no worker
+  // list endpoint, #161 decided); "Additional Bonus" stays untranslated per
+  // the glossary.
+  "operator.payouts.bonus.title": "Grant Additional Bonus",
+  "operator.payouts.bonus.description":
+    "Grant a one-off bonus from platform funds. It doesn't belong to any Job price.",
+  "operator.payouts.bonus.workerId": "Worker id",
+  "operator.payouts.bonus.workerIdHelp":
+    "The Worker's account id, for example worker-1.",
+  "operator.payouts.bonus.amount": "Amount (NZD)",
+  "operator.payouts.bonus.amountHelp":
+    "Between NZ$0.01 and NZ$1,000.",
+  "operator.payouts.bonus.reason": "Reason",
+  "operator.payouts.bonus.submit": "Grant bonus",
+  "operator.payouts.bonus.submitting": "Granting…",
+  "operator.payouts.bonus.success": "Additional Bonus granted.",
+  "operator.payouts.bonus.error.amount":
+    "Enter an amount between NZ$0.01 and NZ$1,000.",
+  "operator.payouts.bonus.error.reason": "Enter a reason for this bonus.",
+  "operator.payouts.bonus.error.workerNotFound":
+    "No Worker with this id was found. Check the id and try again.",
+  "operator.payouts.bonus.error.invalidIntent":
+    "The form wasn't submitted correctly. Refresh the page and try again.",
+  "operator.payouts.bonus.error.duplicate":
+    "This bonus was already granted. Refresh the page and try again.",
   // Recovery processing page (#1026, ADR 0012): one row per Worker with an
   // outstanding recovery balance; write-off / collection / collecting come
   // from RecoveryActionKind. The drawer holds one form per operation.
