@@ -1,6 +1,7 @@
 // 按查看者裁剪 Assignment 隐私数据（#167、#236；#40 人的决定 2-A、
-// #49 的决定 B1）：定位、Before Photo、完工说明（evidence）、打回记录
-// 与 Variation（含说明，#18）只对本单 Requester、本单 Worker、Operator
+// #49 的决定 B1）：定位、Before Photo（拍摄时间是照片元数据，#412，
+// 按照片同等裁剪）、完工说明（evidence）、打回记录与 Variation（含
+// 说明，#18）只对本单 Requester、本单 Worker、Operator
 // 可见；Organization 名下的工单对它的 Member（含管理员）同样可见
 // （#1135）。getAssignment 对所有
 // 登录用户开放（#27），别的登录用户只见剔除后的副本。纯函数：不改
@@ -51,9 +52,10 @@ export async function canViewAssignmentNow(
 /**
  * 返回按查看者裁剪过隐私数据的 Assignment。可见时原样返回同一个
  * 对象；不可见时返回删掉 beforePhotoRef、beforePhotoRefs、
- * checkInLocation、evidence 四个键、variations 与 rejections 置空的
- * 副本，其余字段不变。variations 的说明（#18）与打回理由一样是
- * 当事人之间的用户内容，非当事人整体不可见。
+ * beforePhotoCapturedAt、checkInLocation、evidence 五个键、
+ * variations 与 rejections 置空的副本，其余字段不变。拍摄时间
+ * （#412）是照片元数据，按照片同等裁剪。variations 的说明（#18）
+ * 与打回理由一样是当事人之间的用户内容，非当事人整体不可见。
  *
  * viewerIsOrgMember（#1135）：查看者此刻是 requesterId 那个
  * Organization 的 Member 时传 true，返回完整数据。成员是否成立由
@@ -71,6 +73,7 @@ export function assignmentViewFor(
   const {
     beforePhotoRef: _beforePhotoRef,
     beforePhotoRefs: _beforePhotoRefs,
+    beforePhotoCapturedAt: _beforePhotoCapturedAt,
     checkInLocation: _checkInLocation,
     evidence: _evidence,
     ...rest
