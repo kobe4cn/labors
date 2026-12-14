@@ -214,6 +214,48 @@ export default {
   "operator.payouts.drawer.column.paid": "Paid",
   "operator.payouts.drawer.column.recovered": "Recovered",
   "operator.payouts.drawer.total": "Total paid",
+  // Recovery processing page (#1026, ADR 0012): one row per Worker with an
+  // outstanding recovery balance; write-off / collection / collecting come
+  // from RecoveryActionKind. The drawer holds one form per operation.
+  "operator.recoveries.metaTitle": "Recovery · Labors",
+  "operator.recoveries.title": "Recovery",
+  "operator.recoveries.description":
+    "Workers with an outstanding recovery balance and the latest action taken on each.",
+  "operator.recoveries.column.worker": "Worker",
+  "operator.recoveries.column.outstanding": "Outstanding",
+  "operator.recoveries.column.latest": "Latest action",
+  "operator.recoveries.column.actions": "Actions",
+  "operator.recoveries.placeholder": "—",
+  "operator.recoveries.empty": "No outstanding recovery.",
+  "operator.recoveries.emptyDescription":
+    "Workers appear here once a recovery balance is recorded against them.",
+  "operator.recoveries.kind.write_off": "Write-off",
+  "operator.recoveries.kind.collection": "Collection",
+  "operator.recoveries.kind.collecting": "Collecting",
+  "operator.recoveries.action": "Handle",
+  "operator.recoveries.drawer.title": "Handle recovery",
+  "operator.recoveries.drawer.outstanding": "Outstanding balance: ",
+  "operator.recoveries.form.amount": "Amount",
+  "operator.recoveries.form.reason": "Reason",
+  "operator.recoveries.form.writeOff": "Write off",
+  "operator.recoveries.form.collection": "Record collection",
+  "operator.recoveries.form.collecting": "Mark as collecting",
+  "operator.recoveries.form.saving": "Saving…",
+  "operator.recoveries.form.reasonRequired": "Enter a reason.",
+  "operator.recoveries.form.reasonInvalidCharacters":
+    "The reason contains characters that are not allowed.",
+  "operator.recoveries.form.reasonTooLong": "The reason is too long.",
+  "operator.recoveries.error.invalid_amount":
+    "Enter a positive amount in NZD, e.g. 20.00.",
+  "operator.recoveries.error.invalid_reason": "Enter a reason.",
+  "operator.recoveries.error.exceeds_outstanding":
+    "The amount exceeds the outstanding balance. Refresh and use the latest balance.",
+  "operator.recoveries.error.no_outstanding":
+    "This worker has no outstanding balance. Refresh the list.",
+  "operator.recoveries.error.invalid_worker":
+    "No recovery balance found for this worker. Refresh the list.",
+  "operator.recoveries.error.invalid_kind":
+    "Unknown operation. Refresh and try again.",
   // Sidebar brand badge (#573): the shell only displays what it is given.
   "operator.shell.badge": "Ops",
 } as const;
