@@ -10,8 +10,10 @@
 // 有效 Credential 的 Worker 不推（与可抢列表、Grab 同口径）。#652 拆
 // 1/3（#1229）再加开放阶段资格：按推送时刻所处阶段筛，只推有资格
 // Grab 的 Worker（openPhaseAccessFor 同口径，public 阶段或没有阶段
-// 记录的照旧推所有匹配 Worker）。选人条件集中在 shouldPush，后续的
-// 过滤（如 #875 的 Block）直接加在那里。
+// 记录的照旧推所有匹配 Worker）。#875 再跳过被该 Job 的 Requester 标为
+// Block 的 Worker（组织名义的 Block 也算），「Requester 本人不推」同时
+// 比对以 Organization 名义发布的 Member（publishedBy）。选人条件集中在
+// shouldPush，后续的过滤直接加在那里。
 //
 // 本模块静态 import worker-visibility（连带 nz-suburbs 约 234KB 数据表）：
 // 会打进前端包的模块（app/core/marketplace/jobs.ts 等）不要静态 import
@@ -38,11 +40,11 @@ import { isJobVisibleToWorker } from "./worker-visibility";
 export const NEW_JOB_PUSH_DAILY_LIMIT = Number.POSITIVE_INFINITY;
 
 /**
- * 候选判定（#881 起集中在这）：Requester 本人、可见性、免打扰三道内存
- * 判断，加上 Credential、开放阶段资格两道查库过滤，都通过才值得抢推送
- * 名额。内存判断在前，只有全过的 Worker 才查库（N+1 只发生在 Job 有
- * Credential 要求、或处于 Priority Window 且 Worker 不是 Favorite 时）；
- * #875 的 Block 过滤之后直接加在这里，不另写一套。
+ * 候选判定（#881 起集中在这）：发布的 Requester 本人、可见性、免打扰、
+ * Block 四道内存判断，加上 Credential、开放阶段资格两道查库过滤，都
+ * 通过才值得抢推送名额。内存判断在前，只有全过的 Worker 才查库（N+1
+ * 只发生在 Job 有 Credential 要求、或处于 Priority Window 且 Worker 不是
+ * Favorite 时）；#875 的 Block 过滤就在这几道内存判断里，没有另写一套。
  */
 async function shouldPush(
   deps: { repo: Repository },
@@ -52,12 +54,26 @@ async function shouldPush(
   phase: JobOpenPhase | undefined,
   mark: RequesterMarkKind | undefined,
 ): Promise<boolean> {
-  // Job 的 Requester 自己不推（哪怕资料匹配）。
-  if (profile.userId === job.requesterId) return false;
+  // Job 的 Requester 自己不推（哪怕资料匹配）。以 Organization 名义发布
+  // 时 requesterId 是 orgId，拦不住发布的 Member，所以再比 publishedBy
+  //（#875）；个人发布的 Job 没有这个键，不会等于任何 userId。
+  if (
+    profile.userId === job.requesterId ||
+    profile.userId === job.publishedBy
+  ) {
+    return false;
+  }
   if (!isJobVisibleToWorker(profile, job)) return false;
   // 免打扰时段（Pacific/Auckland 墙钟）内直接丢弃：不抢占推送名额、
   // 不写推送记录（#16 决定：跳过的推送不补发也不记录）。
   if (isInQuietHours(now, profile.quietStart, profile.quietEnd)) return false;
+  // 被该 Job 的 Requester 拉黑的 Worker 不推（#875，GLOSSARY「Block」：
+  // 看不到该 Requester 的任何 Job）。mark 来自 listRequesterMarks(
+  // job.requesterId)，组织名义的 Block 同样在内；只有 block 才跳过，
+  // Favorite 照旧。必须在 isOpenForWorkerAt 之前：它只区分 Favorite 与非
+  // Favorite，公开阶段或没有阶段记录时对谁都放行。标记每次推送现查、
+  // 不缓存（多实例约束）。
+  if (mark === "block") return false;
   // 缺所需有效 Credential 的不推（#881）：与可抢列表（#718）、Grab
   //（#624）同口径——没有记录、pending、rejected、过期都算缺，免得推一
   // 张根本抢不了的单。不要求 Credential 的 Job 完全不查库，推送范围

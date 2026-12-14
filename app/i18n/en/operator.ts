@@ -183,6 +183,8 @@ export default {
   "operator.payouts.column.runBy": "Run by",
   "operator.payouts.column.workers": "Workers",
   "operator.payouts.column.total": "Total",
+  // 行尾的批次链接 P<批次序号>（#1310），点开批次明细页。
+  "operator.payouts.column.batch": "Batch",
   "operator.payouts.empty": "No payouts yet.",
   "operator.payouts.emptyDescription":
     "Each payout will be listed here with its time and total.",

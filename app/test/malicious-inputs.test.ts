@@ -59,6 +59,7 @@ import {
   parseRatingScore,
   RatingRejectedError,
 } from "../core/rating";
+import { csvField } from "../operator/payout-file";
 import {
   allMaliciousStrings,
   controlChars,
@@ -937,5 +938,66 @@ describe("parseBadFaithReason × 恶意输入用例集", () => {
     for (const blank of ["", " ", "   ", "　", "\n", " \t "]) {
       expect(() => parseBadFaithReason(blank)).toThrow(DisputeVerdictError);
     }
+  });
+});
+
+describe("csvField × 恶意输入用例集", () => {
+  // 户名、账号快照来自 Worker 输入，付款文件（#1310）里每一格都过 csvField。
+  // 把输出当成 CSV 的一格读回来：返回去掉引号的格子内容；裸字段里出现
+  // , " CR LF、引号没成对、没有整格包住，都算格式不对，返回 undefined。
+  function csvCell(output: string): string | undefined {
+    if (!output.startsWith('"')) {
+      return /["",\r\n]/.test(output) ? undefined : output;
+    }
+    if (output.length < 2 || !output.endsWith('"')) {
+      return undefined;
+    }
+    let cell = "";
+    for (let i = 1; i < output.length - 1; i += 1) {
+      if (output[i] !== '"') {
+        cell += output[i];
+        continue;
+      }
+      // 落单的引号：后面不是另一个引号，或者恰好是收尾那个。
+      if (i + 1 >= output.length - 1 || output[i + 1] !== '"') {
+        return undefined;
+      }
+      cell += '"';
+      i += 1;
+    }
+    return cell;
+  }
+
+  function expectEscaped(value: string) {
+    const cell = csvCell(csvField(value));
+    expect(cell).toBeDefined();
+    // 读回来的内容是原值，或前面多一个 ' 的原值：没有丢字符、没有多出列或行。
+    expect(cell === value || cell === `'${value}`).toBe(true);
+    // 去掉引号后的首字符不是表格软件会当公式算的字符。
+    expect(cell !== undefined && /^[=+\-@\t\r]/.test(cell)).toBe(false);
+  }
+
+  it.each(controlChars)("$label：输出是合法的一格 CSV，内容不丢，首位不是公式前缀", ({ value }) => {
+    expectEscaped(value);
+  });
+
+  it.each(slashBackslash)("$label：输出是合法的一格 CSV，内容不丢，首位不是公式前缀", ({ value }) => {
+    expectEscaped(value);
+  });
+
+  it.each(protocolAndAt)("$label：输出是合法的一格 CSV，内容不丢，首位不是公式前缀", ({ value }) => {
+    expectEscaped(value);
+  });
+
+  it.each(nonAsciiLookalikes)("$label：输出是合法的一格 CSV，内容不丢，首位不是公式前缀", ({ value }) => {
+    expectEscaped(value);
+  });
+
+  it.each(emptyAndLong)("$label：输出是合法的一格 CSV，内容不丢，首位不是公式前缀", ({ value }) => {
+    expectEscaped(value);
+  });
+
+  it.each(nonStrings)("$label：输出空串，不抛 TypeError", ({ value }) => {
+    expect(csvField(value)).toBe("");
   });
 });

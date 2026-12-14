@@ -10,6 +10,7 @@ import enNotifications from "./en/notifications";
 import enOpenPhases from "./en/openPhases";
 import enOperator from "./en/operator";
 import enOperatorJobDetail from "./en/operator-job-detail";
+import enOperatorPayoutBatch from "./en/operator-payout-batch";
 import enOperatorDisputes from "./en/operator-disputes";
 import enOperatorDisputeEvidence from "./en/operator-dispute-evidence";
 import enOperatorJobs from "./en/operator-jobs";
@@ -29,6 +30,7 @@ import zhCnNotifications from "./zh-CN/notifications";
 import zhCnOpenPhases from "./zh-CN/openPhases";
 import zhCnOperator from "./zh-CN/operator";
 import zhCnOperatorJobDetail from "./zh-CN/operator-job-detail";
+import zhCnOperatorPayoutBatch from "./zh-CN/operator-payout-batch";
 import zhCnOperatorDisputes from "./zh-CN/operator-disputes";
 import zhCnOperatorDisputeEvidence from "./zh-CN/operator-dispute-evidence";
 import zhCnOperatorJobs from "./zh-CN/operator-jobs";
@@ -57,6 +59,7 @@ const en = {
   ...enOperatorDisputes,
   ...enOperatorDisputeEvidence,
   ...enOperatorJobDetail,
+  ...enOperatorPayoutBatch,
   ...enOrganizationPaymentMethod,
   ...enRating,
   ...enWorker,
@@ -78,6 +81,7 @@ const zhCN: Record<keyof typeof en, string> = {
   ...zhCnOperatorDisputes,
   ...zhCnOperatorDisputeEvidence,
   ...zhCnOperatorJobDetail,
+  ...zhCnOperatorPayoutBatch,
   ...zhCnOrganizationPaymentMethod,
   ...zhCnRating,
   ...zhCnWorker,
