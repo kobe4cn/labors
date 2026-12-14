@@ -2074,6 +2074,9 @@ export class PostgresRepository implements Repository {
     // 两列都有值才带，读不到只有 Customer 的 org；「开始绑定」不重复建
     // Customer、「确认绑定」核对 SetupIntent 的 customer 都要走这条读。
     // 按主键一次查询，null（没写过）或没有这行时返回 undefined。
+    // 同 getOrganization（#325）：形状不对的 id（含 NUL 时 PG 会报错）
+    // 直接返回 undefined，不抛错。
+    if (!isValidOrgId(orgId)) return undefined;
     const rows = await this.db
       .select({ customerId: schema.organizations.stripeCustomerId })
       .from(schema.organizations)

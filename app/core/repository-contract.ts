@@ -4742,6 +4742,33 @@ export function repositoryContract(
       await expect(
         repo.getOrganizationStripeCustomerId("missing"),
       ).resolves.toBeUndefined();
+
+      // ⑤ 形状不对的 id（含 NUL、空串）同样解析为 undefined，不抛错——
+      // 和 getOrganization 一致（PG 的 text 列不接受 NUL）。
+      for (const bad of ["a\u0000b", ""]) {
+        await expect(
+          repo.getOrganizationStripeCustomerId(bad),
+        ).resolves.toBeUndefined();
+      }
+
+      // ⑥ 不串号：另一个 org 写了自己的 Customer，两边各读各的。
+      const other = await repo.createOrganization({
+        name: "Auckland Electrical Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:01:00.000Z"),
+      });
+      expect(
+        await repo.getOrganizationStripeCustomerId(other.id),
+      ).toBeUndefined();
+      expect(
+        await repo.setOrganizationStripeCustomer(other.id, "cus_other"),
+      ).toBe(true);
+      expect(await repo.getOrganizationStripeCustomerId(other.id)).toBe(
+        "cus_other",
+      );
+      expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
+        "cus_123",
+      );
     });
 
     it("listOrganizationsForUser 按加入顺序返回所属的全部 Organization；不属于的不出现，被移出后不再列出（#1162）", async () => {
