@@ -5926,12 +5926,19 @@ test.describe.serial("主链路", () => {
     await expect(cameraInput).toBeVisible();
     await expect(cameraInput).toHaveAttribute("capture", "environment");
     await expect(cameraInput).toHaveAttribute("accept", "image/*");
+    // 没拍时控件上看得到「Take photo」（不是浏览器自带的「No file chosen」）。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
     // 分两次各拍 1 张（buffer 形式的 setInputFiles 里 lastModified 是
     // 当前时间，两次相差，都在 grab 之后的核对窗口内），写法同 #320：
     // 先读回隐藏 input 里的实际值再比对。
     await cameraInput.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
     await expect(page.getByText("Photos taken: 1 photo")).toBeVisible();
-    // 拍过一张后，可见 input 的可访问名换成「再拍一张」。
+    // 拍过一张后，控件上真正显示「再拍一张」（可见文字，不只是
+    // aria-label），可访问名也带上它。
+    await expect(
+      page.getByText("Take another photo", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Take photo", { exact: true })).toHaveCount(0);
     await expect(page.getByLabel("Take another photo")).toBeVisible();
     await page
       .getByLabel("Take another photo")

@@ -16,7 +16,9 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 
 import { MAX_PHOTOS } from "../core/photo-limits";
 import { t, type Lang } from "../i18n";
+import { buttonClasses } from "./button";
 import { Input, type FieldControlProps } from "./field";
+import { Camera } from "./icons";
 
 /** 已拍文件累加：按序追加、跳过空文件（空文件不占上限名额）、截到 max，
  * 直接沿用传入的 File 对象（lastModified 不丢）。 */
@@ -107,8 +109,16 @@ export function CameraPhotoInput({
 
   const full = takenCount >= maxCount;
   return (
-    <div>
-      <Input
+    // relative：sr-only 的 input 是 absolute 定位，收在这个容器里，聚焦时
+    // 页面不会跳到别处。
+    <div className={`relative ${className}`}>
+      {/* 原生 file input 视觉隐藏（sr-only，仍可聚焦、可被读屏读到）：浏览器
+          自带的「Choose Files / No file chosen」不跟张数走（每次拍完会清
+          value），露出来会和「已拍 N 张」矛盾，还不随界面语言。可见的是下面
+          按按钮样式渲染的 label。不用 ./field 的 Input：它的 w-full、min-h-11
+          会顶掉 sr-only 的 1px 尺寸。peer 让 label 跟着它的焦点、禁用、
+          aria-invalid 换样式。 */}
+      <input
         type="file"
         accept="image/*"
         capture="environment"
@@ -117,16 +127,25 @@ export function CameraPhotoInput({
         id={id}
         aria-describedby={describedBy}
         aria-invalid={invalid}
-        // 拍过至少一张后，可访问名换成「再拍一张」；没拍时仍由外层
-        // Field 的 label 命名（e2e 的 getByLabel 依赖它）。
-        aria-label={
-          takenCount >= 1
-            ? t(lang, "worker.assignment.photo.takeAnother")
-            : undefined
-        }
         onChange={handleChange}
-        className={className}
+        className="peer sr-only"
       />
+      {/* 第二个关联同一 input 的 label：可访问名 = 外层 Field 的 label +
+          这里的可见文案（「Photo before starting Take another photo」），
+          眼睛看到的和读屏读到的一致；外层 label 仍关联这个 input，
+          getByLabel("Photo before starting") 照样能找到它。 */}
+      <label
+        htmlFor={id}
+        className={`${buttonClasses("secondary", "md", false)} cursor-pointer peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary peer-disabled:cursor-not-allowed peer-disabled:opacity-60 peer-aria-[invalid=true]:border-destructive`}
+      >
+        <Camera size={18} />
+        {t(
+          lang,
+          takenCount >= 1
+            ? "worker.assignment.photo.takeAnother"
+            : "worker.assignment.photo.take",
+        )}
+      </label>
       {/* 提交用的事实来源：只在 onChange 里写 files，渲染时不回写。 */}
       <input ref={hiddenRef} type="file" name={name} multiple hidden />
       {/* aria-live=polite：拍完后播报张数（写法同 ./field.tsx 的错误提示）。

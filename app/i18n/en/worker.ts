@@ -67,6 +67,7 @@ export default {
   // 现场拍照输入（#411）：「已拍 N 张」拆成前后两段，数字单独渲染
   //（t 不支持插值，写法同 warrantyDaysUnit）。后缀按单复数分两个 key
   //（字典值不许空白串，en 不能用空后缀占位）；zh-CN 两份相同。
+  "worker.assignment.photo.take": "Take photo",
   "worker.assignment.photo.takeAnother": "Take another photo",
   "worker.assignment.photo.takenCountPrefix": "Photos taken: ",
   "worker.assignment.photo.takenCountSuffixSingular": " photo",

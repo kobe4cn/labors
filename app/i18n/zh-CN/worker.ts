@@ -67,6 +67,7 @@ const zhCN: Record<keyof typeof enWorker, string> = {
   // 现场拍照输入（#411）：「已拍 N 张」拆成前后两段，数字单独渲染
   //（t 不支持插值，写法同 warrantyDaysUnit）。后缀按单复数分两个 key
   //（en 的字典值不许空白串）；zh-CN 两份相同。
+  "worker.assignment.photo.take": "拍照",
   "worker.assignment.photo.takeAnother": "再拍一张",
   "worker.assignment.photo.takenCountPrefix": "已拍 ",
   "worker.assignment.photo.takenCountSuffixSingular": " 张",
