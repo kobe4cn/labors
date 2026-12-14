@@ -2200,10 +2200,12 @@ test.describe.serial("主链路", () => {
     }
   });
 
-  // #1171（zh-CN 术语统一 4/5）：Operator 侧栏导航的「争议」改成 Dispute。
-  // 单跑（-g 过滤）时上一步的登录被跳过，落在 /login 才补登录。断言完
-  // 切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
-  test("Operator 侧栏 zh-CN：Dispute 入口保留英文，导航不含「争议」（#1171）", async () => {
+  // #1171（zh-CN 术语统一 4/5）：Operator 侧栏的「争议」清出字典。
+  // 「Dispute」入口只在外壳预览页 /dev/ui（common.nav.operator.disputes
+  // 只被它使用，真实侧栏没有这个导航项），这里断言 zh-CN 侧栏照常渲染、
+  // 不再有「争议」；单跑（-g 过滤）时上一步的登录被跳过，落在 /login 才
+  // 补登录。断言完切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+  test("Operator 侧栏 zh-CN：导航照常渲染，不再有「争议」（#1171）", async () => {
     const page = operatorPage!;
     await page.goto("/operator/categories");
     if (page.url().includes("/login")) {
@@ -2211,8 +2213,8 @@ test.describe.serial("主链路", () => {
     }
     await switchLang(page, "zh-CN", "/operator/categories");
     const nav = page.getByRole("navigation", { name: "运营主导航" });
-    // 正向：Dispute 入口存在且唯一（#1101：否定断言之前先断言目标存在）。
-    await expect(nav.getByRole("link", { name: "Dispute" })).toHaveCount(1);
+    // 正向锚点（#1101）：先断言导航里的 zh 项目存在，再做否定断言。
+    await expect(nav.getByRole("link", { name: "资质审核" })).toHaveCount(1);
     await expect(nav).not.toContainText("争议");
     await switchLang(page, "en", "/operator/categories");
     await expect(
