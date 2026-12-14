@@ -112,8 +112,24 @@ interface SetupOptions {
   instantPayment?: boolean;
 }
 
+/**
+ * 测试照片统一带拍摄时间（#666）：核对窗口是 [grabbedAt − 容差, 提交
+ * 时刻 + 容差]，取提交那一刻的 clock.now() 一定在窗口内（有用例把时钟
+ * 拨到 2999 年，不能写死 NOW 一类常量）。activeClock 由 setup() 登记：
+ * 本文件没有 it.concurrent，用例顺序执行，登记的始终是「当前用例」的
+ * 时钟；故意越界 / 边界的用例自带对象形式的 capturedAt，不走这里。
+ */
+let activeClock: FakeClock = new FakeClock(NOW);
+const withCapture = (data: Uint8Array | string) => ({
+  // PhotoUpload 对象形式的 data 只能是 Uint8Array：字符串先编码成字节
+  // （存储层对字符串做的也是同一份 UTF-8 编码，字节不变）
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: activeClock.now(),
+});
+
 async function setup(options?: SetupOptions) {
   const clock = new FakeClock(NOW);
+  activeClock = clock;
   const repo = new InMemoryRepository();
   const payments = new FakePaymentGateway();
   const notifier = new FakeNotifier();
@@ -1999,7 +2015,7 @@ describe("publishJob 的送货字段（#474，#12）", () => {
 
     clock.advance(minute);
     const checkedIn = await marketplace.checkIn("w1", grabbed.id, {
-      beforePhotos: ["pickup-photo-bytes-1", "pickup-photo-bytes-2"],
+      beforePhotos: [withCapture("pickup-photo-bytes-1"), withCapture("pickup-photo-bytes-2")],
     });
 
     expect(checkedIn.checkedInAt?.getTime()).toBe(NOW.getTime() + minute);
@@ -2179,10 +2195,10 @@ describe("listOpenJobs / grab", () => {
     });
     const assignment = await marketplace.grab("w1", first.id);
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept("r1", assignment.id);
@@ -2552,10 +2568,10 @@ describe("listOpenJobs / grab", () => {
       // 走完这张单（accepted）：完成 1 单、无评分也满足 skilled 的门槛
       //（minCompletedJobs 1、不看平均分），Tier 升到 skilled
       await marketplace.checkIn("w1", assignment.id, {
-        beforePhotos: ["before-photo-bytes"],
+        beforePhotos: [withCapture("before-photo-bytes")],
       });
       await marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       });
       await marketplace.accept("r1", assignment.id);
@@ -3089,7 +3105,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
     ctx.clock.set(checkedInAt);
     await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
       location: {
         lat: -36.848461,
         lng: 174.763331,
@@ -3186,7 +3202,7 @@ describe("cancelJob：Grab 后取消（#19）", () => {
     const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
     // NOW（12-08 08:00Z）早于窗口开始，checkIn 本身不查窗口，签到成功
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     const cancelled = await marketplace.cancelJob("r1", job.id);
@@ -3324,14 +3340,14 @@ describe("cancelJob：Grab 后取消（#19）", () => {
   it("取消与提交完工并发（Promise.all）：恰好一方成功", async () => {
     const { marketplace, job, assignment } = await grabbedPlumbingAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     const [cancel, submit] = await Promise.all([
       capture(marketplace.cancelJob("r1", job.id)),
       capture(
         marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
           note: { text: "Fridge moved.", lang: "en" },
         }),
       ),
@@ -3429,7 +3445,7 @@ describe("Abandonment（#631）", () => {
     // 靠它裁地址）。
     const ctx2 = await grabbedAssignment();
     await ctx2.marketplace.checkIn("w1", ctx2.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx2.marketplace.proposeVariation("w1", ctx2.assignment.id, {
       amount: 5000,
@@ -3537,7 +3553,7 @@ describe("Abandonment（#631）", () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.proposeVariation("w1", assignment.id, {
       amount: 2_500,
@@ -3568,7 +3584,7 @@ describe("Abandonment（#631）", () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     const entriesBefore = await marketplace.getLedger();
     clock.advance(60_000);
@@ -3656,7 +3672,7 @@ describe("Abandonment（#631）", () => {
     const { marketplace, clock, job, assignment } =
       await grabbedPlumbingAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.proposeVariation("w1", assignment.id, {
       amount: 2_500,
@@ -3923,7 +3939,7 @@ describe("getReliability（#897）", () => {
   it("免责退出（#402）不算 Abandonment：withdrawn 但没写 abandonedAt 的记录不计入", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.proposeVariation("w1", assignment.id, {
       amount: 5000,
@@ -4898,11 +4914,11 @@ async function submittedAssignment(options?: SetupOptions) {
     role: "requester",
   });
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-    beforePhotos: ["before-photo-bytes"],
+    beforePhotos: [withCapture("before-photo-bytes")],
   });
   await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
     // 完工照片按 Category 最少张数检查（#405）：预置类目默认 2 张
-    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
   });
   return ctx;
@@ -5031,7 +5047,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     expect(assignment.status).toBe("grabbed");
 
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     expect(checkedIn.status).toBe("checkedIn");
     expect(checkedIn.beforePhotoRefs).toEqual(["photo-1"]);
@@ -5041,7 +5057,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved downstairs.", lang: "en" },
       },
     );
@@ -5072,12 +5088,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       role: "requester",
     });
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -5101,7 +5117,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       notifier: new PublishFailsNotifier(),
     });
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -5110,7 +5126,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       },
     );
@@ -5130,7 +5146,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     clock.advance(minute);
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     expect(checkedIn.checkedInAt?.getTime()).toBe(NOW.getTime() + minute);
 
@@ -5139,7 +5155,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Done", lang: "en" },
       },
     );
@@ -5170,7 +5186,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     clock.advance(minute);
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
       location: checkInFix,
     });
     expect(checkedIn.checkInLocation).toEqual({
@@ -5185,7 +5201,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
         location: evidenceFix,
       },
@@ -5231,7 +5247,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     };
 
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
       location: checkInFix,
     });
     expect(checkedIn.checkInLocation).toEqual({
@@ -5245,7 +5261,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
         location: evidenceFix,
       },
@@ -5266,7 +5282,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     // 时钟」。
     clock.set(new Date("2999-06-01T08:00:00.000Z"));
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
       location: {
         lat: -36.848461,
         lng: 174.763331,
@@ -5283,7 +5299,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
         location: {
           lat: -41.28646,
@@ -5302,7 +5318,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, assignment } = await grabbedAssignment();
 
     const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     expect(checkedIn.status).toBe("checkedIn");
     expect(checkedIn).not.toHaveProperty("checkInLocation");
@@ -5311,7 +5327,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       },
     );
@@ -5338,7 +5354,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: [
         { data: new Uint8Array([4, 5]), contentType: "image/png" },
-        "after-photo-bytes",
+        withCapture("after-photo-bytes"),
       ],
       note: { text: "Fridge moved.", lang: "en" },
     });
@@ -5364,7 +5380,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
       photos: [
         { data: new Uint8Array([4, 5]), contentType: "text/html" },
-        "after-photo-bytes",
+        withCapture("after-photo-bytes"),
       ],
       note: { text: "Fridge moved.", lang: "en" },
     });
@@ -5412,7 +5428,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     for (const { label: _label, ...location } of invalidLocations) {
       await expect(
         marketplace.checkIn("w1", assignment.id, {
-          beforePhotos: ["before-photo-bytes"],
+          beforePhotos: [withCapture("before-photo-bytes")],
           location,
         }),
       ).rejects.toThrow(/location\./);
@@ -5424,12 +5440,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     // Check-in 成功后，非法定位同样挡住 Completion Evidence（含 Rework 重交前的状态）
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     for (const { label: _label, ...location } of invalidLocations) {
       await expect(
         marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
           note: { text: "Fridge moved.", lang: "en" },
           location,
         }),
@@ -5448,14 +5464,14 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       await grabbedAssignment();
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     // publishInput 的类目（general-repair 展开）没有改 minPhotos，默认 2
     expect((await repo.getJob(job.id))?.category?.minPhotos).toBe(2);
 
     const rejected = await marketplace
       .submitCompletionEvidence("w1", assignment.id, {
-        photos: ["only-one-completion-photo"],
+        photos: [withCapture("only-one-completion-photo")],
         note: { text: "Fridge moved.", lang: "en" },
       })
       .catch((error: unknown) => error);
@@ -5486,12 +5502,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       const { marketplace, photos, assignment } = await grabbedAssignment();
 
       await marketplace.checkIn("w1", assignment.id, {
-        beforePhotos: ["before-photo-bytes"],
+        beforePhotos: [withCapture("before-photo-bytes")],
       });
 
       await expect(
         marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
           // note 的类型是 LocalizedText，恶意形状经 as 直接入参（外部
           // 输入不靠类型系统把关，正是本票要堵的口子）
           note: note as { text: string; lang: string },
@@ -5511,7 +5527,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, assignment } = await grabbedAssignment();
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     // 首尾空白 + 换行 + TAB 缩进：校验只看底线，存储值原样保留
     const noteText = " Fridge moved:\n\t- doors reattached\n ";
@@ -5519,7 +5535,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: noteText, lang: "en" },
       },
     );
@@ -5532,7 +5548,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     const tooMany = Array.from(
@@ -5558,7 +5574,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     // 夹着的非法元素若在上传循环里才暴露，前几张已经上传、留下孤儿照片
@@ -5580,7 +5596,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, photos, assignment } = await grabbedAssignment();
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     // worker 路由的实际形状：{ data, contentType }（capturedAt 不传，
@@ -5760,13 +5776,13 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const { marketplace, assignment } = await grabbedAssignment();
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     const submitted = await marketplace.submitCompletionEvidence(
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       },
     );
@@ -5780,7 +5796,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     const error = await marketplace
       .submitCompletionEvidence("w1", assignment.id, {
-        photos: ["only-one-rework-photo"],
+        photos: [withCapture("only-one-rework-photo")],
         note: { text: "Fixed.", lang: "en" },
       })
       .catch((error: unknown) => error);
@@ -5803,7 +5819,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     await expect(
       marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "   ", lang: "en" },
       }),
     ).rejects.toThrow(/completion note/);
@@ -5841,12 +5857,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     });
     const assignment = await marketplace.grab("w1", job.id);
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     const error = await marketplace
       .submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       })
       .catch((error: unknown) => error);
@@ -5860,9 +5876,9 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       assignment.id,
       {
         photos: [
-          "after-photo-bytes-1",
-          "after-photo-bytes-2",
-          "after-photo-bytes-3",
+          withCapture("after-photo-bytes-1"),
+          withCapture("after-photo-bytes-2"),
+          withCapture("after-photo-bytes-3"),
         ],
         note: { text: "Fridge moved.", lang: "en" },
       },
@@ -5882,7 +5898,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       const assignment = await marketplace.grab("w1", job.id);
 
       const checkedIn = await marketplace.checkIn("w1", assignment.id, {
-        beforePhotos: ["before-photo-bytes"],
+        beforePhotos: [withCapture("before-photo-bytes")],
         location: {
           lat: -36.848461,
           lng: 174.763331,
@@ -5895,7 +5911,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       // 提交带非法定位：被拒（报错文案见 geo-fix.test.ts，不含坐标值）
       await expect(
         marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
           note: { text: "Fridge moved.", lang: "en" },
           location: {
             lat: 91,
@@ -5940,7 +5956,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     await expect(
       marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Done", lang: "en" },
       }),
     ).rejects.toThrow(/completion evidence/);
@@ -5955,12 +5971,12 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   it("跳步被拒：checkedIn 时再 check-in 一次，状态不变", async () => {
     const ctx = await grabbedAssignment();
     await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     await expect(
       ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-        beforePhotos: ["another-before-photo"],
+        beforePhotos: [withCapture("another-before-photo")],
       }),
     ).rejects.toThrow(/cannot be checked in/);
 
@@ -5978,7 +5994,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
 
     await expect(
       marketplace.checkIn("w2", assignment.id, {
-        beforePhotos: ["before-photo-bytes"],
+        beforePhotos: [withCapture("before-photo-bytes")],
       }),
     ).rejects.toThrow(/cannot be checked in/);
 
@@ -6004,7 +6020,7 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
   it("找不到 Assignment 时抛错", async () => {
     const { marketplace } = await setup();
     await expect(
-      marketplace.checkIn("w1", "missing", { beforePhotos: ["x"] }),
+      marketplace.checkIn("w1", "missing", { beforePhotos: [withCapture("x")] }),
     ).rejects.toThrow(/not found/);
   });
 
@@ -6151,7 +6167,7 @@ describe("Variation 提出（#18）", () => {
   async function checkedInAssignment(options?: SetupOptions) {
     const ctx = await grabbedAssignment(options);
     await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     return ctx;
   }
@@ -6437,7 +6453,7 @@ describe("Variation 提出（#18）", () => {
 
     await expect(
       marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       }),
     ).rejects.toThrow(/has a pending variation/);
@@ -6466,7 +6482,7 @@ describe("Variation 提出（#18）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       },
     );
@@ -6493,7 +6509,7 @@ describe("Variation 提出（#18）", () => {
 
     await expect(
       marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       }),
     ).rejects.toThrow(
@@ -6530,7 +6546,7 @@ describe("Variation 提出（#18）", () => {
       });
       const grabbed = await ctx.marketplace.grab("w1", job.id);
       await ctx.marketplace.checkIn("w1", grabbed.id, {
-        beforePhotos: ["before-photo-bytes"],
+        beforePhotos: [withCapture("before-photo-bytes")],
       });
       const proposed = await ctx.marketplace.proposeVariation(
         "w1",
@@ -6706,7 +6722,7 @@ describe("Variation 提出（#18）", () => {
 
       // 已批准、无待批准项：可以提交完工（#18）
       await marketplace.submitCompletionEvidence("w1", assignment.id, {
-        photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+        photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
         note: { text: "Fridge moved.", lang: "en" },
       });
       await marketplace.accept("r1", assignment.id);
@@ -7099,7 +7115,7 @@ describe("Variation 提出（#18）", () => {
         });
         const grabbed2 = await marketplace.grab("w2", job2.id);
         await marketplace.checkIn("w2", grabbed2.id, {
-          beforePhotos: ["before-photo-bytes"],
+          beforePhotos: [withCapture("before-photo-bytes")],
         });
         const other = await marketplace.proposeVariation(
           "w2",
@@ -7306,7 +7322,7 @@ describe("Variation 提出（#18）", () => {
         const checkedInAt = new Date("2026-12-09T09:00:00.000Z");
         ctx.clock.set(checkedInAt);
         await ctx.marketplace.checkIn("w1", grabbed.id, {
-          beforePhotos: ["before-photo-bytes"],
+          beforePhotos: [withCapture("before-photo-bytes")],
           location: {
             lat: -36.848461,
             lng: 174.763331,
@@ -7576,7 +7592,7 @@ describe("Variation 提出（#18）", () => {
           await inWindowCheckedInWithVariation();
         await marketplace.rejectVariation("r1", assignment.id);
         await marketplace.submitCompletionEvidence("w1", assignment.id, {
-          photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+          photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
           note: { text: "Fridge moved.", lang: "en" },
         });
 
@@ -7608,7 +7624,7 @@ describe("Variation 提出（#18）", () => {
           .spyOn(repo, "transitionAssignmentAndJobWithEntries")
           .mockImplementationOnce(async (next, expected, jobTo, entries) => {
             await marketplace.submitCompletionEvidence("w1", next.id, {
-              photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+              photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
               note: { text: "Fridge moved.", lang: "en" },
             });
             return original(next, expected, jobTo, entries);
@@ -7747,7 +7763,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
         note: { text: "Fixed and cleaned.", lang: "en" },
       },
     );
@@ -7772,7 +7788,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
         note: { text: "Fixed and cleaned.", lang: "en" },
       },
     );
@@ -7794,10 +7810,10 @@ describe("reject：Requester 打回完工（#102）", () => {
   it("Rework 重交带新定位：evidence 整体重建，新定位覆盖旧定位", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
       location: {
         lat: -36.848461,
@@ -7812,7 +7828,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
         note: { text: "Fixed and cleaned.", lang: "en" },
         location: {
           lat: -41.28646,
@@ -7835,7 +7851,7 @@ describe("reject：Requester 打回完工（#102）", () => {
   it("Rework 重交不带定位：旧定位也清掉；Check-in 定位保留", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
       location: {
         lat: -36.848461,
         lng: 174.763331,
@@ -7844,7 +7860,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       },
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
       location: {
         lat: -36.848461,
@@ -7859,7 +7875,7 @@ describe("reject：Requester 打回完工（#102）", () => {
       "w1",
       assignment.id,
       {
-        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
         note: { text: "Fixed and cleaned.", lang: "en" },
       },
     );
@@ -7883,7 +7899,7 @@ describe("reject：Requester 打回完工（#102）", () => {
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed and cleaned.", lang: "en" },
     });
 
@@ -7909,7 +7925,7 @@ describe("reject：Requester 打回完工（#102）", () => {
 
     clock.advance(minute);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed.", lang: "en" },
     });
 
@@ -8011,7 +8027,7 @@ describe("reject：Requester 打回完工（#102）", () => {
   it("照片少于 minPhotos 且夹着非法元素：先报 photos 载荷错误，不是 tooFewPhotos（#138 校验顺序）", async () => {
     const { marketplace, assignment } = await grabbedAssignment();
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     // 默认 minPhotos 为 2：只交 1 个且是非法元素。上限 / 载荷校验必须排在
@@ -8081,7 +8097,7 @@ describe("reject：Requester 打回完工（#102）", () => {
   it("跳步被拒：checkedIn 时 reject 被拒，状态不变、不上传照片", async () => {
     const ctx = await grabbedAssignment();
     await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
 
     await expect(
@@ -8128,7 +8144,7 @@ describe("reject：Requester 打回完工（#102）", () => {
     // Worker 重交（→ evidenceSubmitted）：状态转了一圈回到 A 读到的值
     clock.advance(minute);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed after rework.", lang: "en" },
     });
 
@@ -8212,7 +8228,7 @@ describe("raiseDispute：Worker 发起 Dispute（#103）", () => {
 
     // Rework 重交后（evidenceSubmitted）：不能再发起 Dispute
     await marketplace.submitCompletionEvidence("w1", rejected.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed.", lang: "en" },
     });
     await expect(
@@ -8346,11 +8362,11 @@ describe("72 小时自动 Acceptance（advanceToNow）", () => {
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
     const assignment2 = await ctx.marketplace.grab("w2", job2.id);
     await ctx.marketplace.checkIn("w2", assignment2.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     ctx.clock.advance(60 * 60 * 1000);
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -8465,7 +8481,7 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
 
     clock.advance(60 * 1000);
     await marketplace.submitCompletionEvidence("w1", rejected.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed.", lang: "en" },
     });
     // 距打回 49 小时（满 48 小时）、距重交 48 小时 59 分（不满 72 小时）
@@ -8485,10 +8501,10 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
     const assignment2 = await ctx.marketplace.grab("w2", job2.id);
     await ctx.marketplace.checkIn("w2", assignment2.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Garden tidy.", lang: "en" },
     });
     ctx.clock.advance(30 * 60 * 1000);
@@ -8531,10 +8547,10 @@ describe("48 小时自动 Dispute（advanceToNow，#103）", () => {
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
     const assignment2 = await ctx.marketplace.grab("w2", job2.id);
     await ctx.marketplace.checkIn("w2", assignment2.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -8582,7 +8598,7 @@ describe("每个 Assignment 至多一次 Dispute：返工期间挡住发起、�
       "w1",
       ctx.rejected.id,
       {
-        photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+        photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
         note: { text: "Fixed.", lang: "en" },
       },
     );
@@ -8755,7 +8771,7 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     });
     clock.advance(3600_000);
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["rework-photo-bytes-1", "rework-photo-bytes-2"],
+      photos: [withCapture("rework-photo-bytes-1"), withCapture("rework-photo-bytes-2")],
       note: { text: "Fixed.", lang: "en" },
     });
 
@@ -8779,10 +8795,10 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     // 不建 r1 用户，直接走 发布 → Grab → Check-in → 提交
     const ctx = await grabbedAssignment();
     await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -8870,10 +8886,10 @@ describe("剩 12 小时验收提醒（advanceToNow，#104）", () => {
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
     const assignment2 = await ctx.marketplace.grab("w2", job2.id);
     await ctx.marketplace.checkIn("w2", assignment2.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -9184,10 +9200,10 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     ).toEqual([]);
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
     expect(
@@ -9229,10 +9245,10 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     ]);
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
     expect(
@@ -9268,10 +9284,10 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
     ]);
 
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -9307,10 +9323,10 @@ describe("Organization 名下 Job 的通知与验收提醒（#187）", () => {
 
     const assignment = await marketplace.grab("w1", job.id);
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
 
@@ -9416,20 +9432,20 @@ describe("Acceptance 账写入失败：状态与账本一起回滚", () => {
     const job1 = await ctx.marketplace.publishJob(publishInput("r1"));
     const assignment1 = await ctx.marketplace.grab("w1", job1.id);
     await ctx.marketplace.checkIn("w1", assignment1.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await ctx.marketplace.submitCompletionEvidence("w1", assignment1.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
     const job2 = await ctx.marketplace.publishJob(publishInput("r2"));
     const assignment2 = await ctx.marketplace.grab("w2", job2.id);
     await ctx.marketplace.checkIn("w2", assignment2.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     ctx.clock.advance(60 * 60 * 1000);
     await ctx.marketplace.submitCompletionEvidence("w2", assignment2.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Garden tidy.", lang: "en" },
     });
 
@@ -9551,10 +9567,10 @@ describe("advanceToNow / runPayout", () => {
     });
     const assignment = await marketplace.grab(workerId, job.id);
     await marketplace.checkIn(workerId, assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence(workerId, assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept(requesterId, assignment.id);
@@ -9919,10 +9935,10 @@ describe("grantAdditionalBonus（#161）", () => {
     });
     const assignment = await marketplace.grab("w1", job.id);
     await marketplace.checkIn("w1", assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await marketplace.submitCompletionEvidence("w1", assignment.id, {
-      photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+      photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
       note: { text: "Fridge moved.", lang: "en" },
     });
     await marketplace.accept("r1", assignment.id);
