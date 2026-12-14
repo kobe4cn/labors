@@ -2,22 +2,24 @@
 // 字节。照片可能拍到人，算隐私数据：要求登录，三类照片分开授权——
 // 引用该 ref 的 Assignment（Check-in 照片两列合并 beforePhotoRefsOf、
 // evidence.photoRefs，或打回记录的 photoRefs / evidencePhotoRefs）的
-// 本单 Worker、本单 Requester、Operator 能读（判断复用
-// app/core/assignment-view.ts 的 canViewAssignment，与 getAssignment、
-// chat 同一份约定）；Dispute 记录里的说明照片（#658，disputes.photoRefs）
-// 按 Dispute 对应 Assignment 的同一份 canViewAssignment 放行；Worker
-// Credential 的证件照片（#496，worker_credentials.photoRef）只给
-// Operator（general / finance 两档都放：审核 Credential 归普通运营），
-// 上传照片的 Worker 本人、别的 Worker、Requester 一律 404（#14 决定 4）。
-// 打回照片与返工前的历史完工照片也放行：#238 的产品决定，推翻 #49
-// 决定 B1 中「打回照片不放行」那一句，历史完工照片靠打回时快照的
-// evidencePhotoRefs 保留引用（#321）；「无权」和「不存在」都返回同一个
-// 404，不泄露 ref 是否存在。
+// 本单 Worker、本单 Requester、Operator 能读，Organization 名下工单的
+// Member（含管理员）也能读（判断复用 app/core/assignment-view.ts 的
+// canViewAssignmentNow，与 getAssignment、chat 同一份约定；成员关系
+// 每次实时查库，ADR 0007，不缓存）；Dispute 记录里的说明照片
+// （#658，disputes.photoRefs）按 Dispute 对应 Assignment 的同一份
+// canViewAssignmentNow 放行；Worker Credential 的证件照片（#496，
+// worker_credentials.photoRef）只给 Operator（general / finance 两档
+// 都放：审核 Credential 归普通运营），上传照片的 Worker 本人、别的
+// Worker、Requester 一律 404（#14 决定 4）。打回照片与返工前的历史
+// 完工照片也放行：#238 的产品决定，推翻 #49 决定 B1 中「打回照片不
+// 放行」那一句，历史完工照片靠打回时快照的 evidencePhotoRefs 保留
+// 引用（#321）；「无权」和「不存在」都返回同一个 404，不泄露 ref
+// 是否存在。
 import { data } from "react-router";
 import type { Route } from "./+types/photos";
 
 import { requireUser } from "../auth/session.server";
-import { canViewAssignment } from "../core/assignment-view";
+import { canViewAssignmentNow } from "../core/assignment-view";
 import { beforePhotoRefsOf } from "../core/before-photos";
 import { getServerDisputes } from "../core/marketplace.server";
 import { safePhotoContentType } from "../core/photo-content-type";
@@ -54,6 +56,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   //（findWorkerCredentialByPhotoRef，#496）各有自己的端口方法，见
   // 下面的授权分支。
   const repo = getServerRepository();
+  // Member（含管理员）的成员关系每次实时查库（ADR 0007，不缓存），
+  // 同步规则放行时不查（canViewAssignmentNow 内部短路）。
+  const isOrgMember = (orgId: string, userId: string): Promise<boolean> =>
+    repo.getOrganizationMember(orgId, userId).then((m) => m !== undefined);
   const referencing = (await repo.listAssignments()).find(
     (a) =>
       beforePhotoRefsOf(a).includes(ref) ||
@@ -64,14 +70,18 @@ export async function loader({ params, request }: Route.LoaderArgs) {
           r.evidencePhotoRefs?.includes(ref) === true,
       ),
   );
-  // Assignment 命中且有权（本单 Worker / 本单 Requester / Operator）→
-  // 放行。否则先走 Dispute 分支（#658）：按 ref 查一条 Dispute 记录
-  //（每请求固定 1 次，#236 的同款理由，不用 listAll），命中且其
-  // Assignment 存在并可见（同一份 canViewAssignment）就放行。再不行
-  // 只有 Operator 能走证件照片分支（#496）：按 worker_credentials.photoRef
-  // 查一条记录，命中放行（#14 决定 4）；非 Operator 不调仓库方法，与
-  // 查不到一样走同一个 404，不泄露 ref 是否存在。
-  if (referencing === undefined || !canViewAssignment(user, referencing)) {
+  // Assignment 命中且有权（本单 Worker / 本单 Requester / Operator /
+  // Organization 的 Member）→ 放行。否则先走 Dispute 分支（#658）：按
+  // ref 查一条 Dispute 记录（每请求固定 1 次，#236 的同款理由，不用
+  // listAll），命中且其 Assignment 存在并可见（同一份
+  // canViewAssignmentNow）就放行。再不行只有 Operator 能走证件照片分支
+  //（#496）：按 worker_credentials.photoRef 查一条记录，命中放行
+  //（#14 决定 4）；非 Operator 不调仓库方法，与查不到一样走同一个
+  // 404，不泄露 ref 是否存在。
+  if (
+    referencing === undefined ||
+    !(await canViewAssignmentNow(user, referencing, isOrgMember))
+  ) {
     const dispute = await getServerDisputes().findByPhotoRef(ref);
     const disputeAssignment =
       dispute === undefined
@@ -79,7 +89,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
         : await repo.getAssignment(dispute.assignmentId);
     if (
       disputeAssignment === undefined ||
-      !canViewAssignment(user, disputeAssignment)
+      !(await canViewAssignmentNow(user, disputeAssignment, isOrgMember))
     ) {
       const credential =
         user.role === "operator"

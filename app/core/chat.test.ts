@@ -437,6 +437,18 @@ describe("Organization 的 Member 参与 Assignment 聊天（#106）", () => {
     );
   });
 
+  it("Operator 对组织单能查看、不能发送（可见走 canViewAssignment 的同步规则，参与者不含 Operator）", async () => {
+    const { chat, assignment } = await orgGrabbedAssignment();
+    await chat.send(orgMemberM1, assignment.id, "组织单问一下时间");
+
+    const messages = await chat.list(operator, assignment.id);
+    expect(messages.map((m) => m.body.text)).toEqual(["组织单问一下时间"]);
+
+    await expect(
+      chat.send(operator, assignment.id, "运营插话"),
+    ).rejects.toThrow(ChatAccessError);
+  });
+
   it("m1 被移除后立即被拒（成员关系实时查，不缓存），移除前的消息保留", async () => {
     const { chat, repo, assignment, org } = await orgGrabbedAssignment();
     await chat.send(orgMemberM1, assignment.id, "移除前还能发");

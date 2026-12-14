@@ -56,7 +56,9 @@
 //   getAssignment 所有登录用户都可调，其中 getJob / listOpenJobs 返回的
 //   地址按查看者裁剪（#164：Grab 前只给 Suburb 和城市，见
 //   app/core/job-view.ts），getAssignment 按查看者裁剪定位、照片与备注
-//   （#167、#236，见 app/core/assignment-view.ts）。Worker 查 Job 额外按
+//   （#167、#236，见 app/core/assignment-view.ts）；Organization 名下
+//   工单对 Member（含管理员）返回完整数据（#1135，成员关系实时查）。
+//   Worker 查 Job 额外按
 //   可见性过滤（#387，ADR 0009）：listOpenJobs 只返回可见 Job，getJob /
 //   grab 对不可见的 Job 分别返回 undefined / 404（与 Job 不存在一致，
 //   不泄露原因），本单 Worker 例外（Grab 后即使改了 Service Area 仍能
@@ -542,7 +544,8 @@ export interface Commands {
   /**
    * 以下查询所有登录用户都可调；getJob / listOpenJobs 按查看者裁剪地址
    * （#164），getAssignment 按查看者裁剪定位、照片与备注（#167、#236，
-   * 见 app/core/assignment-view.ts）。Worker 的 getJob / listOpenJobs 还
+   * 见 app/core/assignment-view.ts；Organization 单的 Member 完整，
+   * #1135）。Worker 的 getJob / listOpenJobs 还
    * 按可见性过滤（#387，ADR 0009）：不可见的 Job 与不存在同样返回
    * undefined；本单 Worker 例外。待付款 / 支付失败的 Job 对 Worker
    * 同样按不存在处理（#581）。Worker 的可抢列表还隐藏缺所需有效
@@ -614,8 +617,9 @@ export interface Commands {
   getAssignment(id: string): Promise<Assignment | undefined>;
   /**
    * Assignment 的聊天消息（#105）：所有角色可调，能不能看由核心
-   * canViewAssignment 判定（本单 Requester / Worker 与 Operator），
-   * 其余用户（含 Assignment 不存在）403；accepted 后仍可看。
+   * canViewAssignmentNow 判定（本单 Requester / Worker、Operator，以及
+   * Organization 单的 Member，#1135），其余用户（含 Assignment 不存在）
+   * 403；accepted 后仍可看。
    */
   listChatMessages(assignmentId: string): Promise<ChatMessage[]>;
   /**
@@ -1604,7 +1608,15 @@ export function commandsFor(
       if (assignment === undefined) {
         return undefined;
       }
-      return assignmentViewFor(user, assignment);
+      // Organization 名下的工单对 Member（含管理员）返回完整数据
+      //（#1135）：成员关系每次实时查（ADR 0007），requesterId 是用户
+      // id 的个人单过不了 isValidOrgId、不查库；没接 organizations 时
+      // 命令层无从查成员关系，照旧裁剪。
+      const viewerIsOrgMember =
+        organizations !== undefined &&
+        isValidOrgId(assignment.requesterId) &&
+        (await organizations.isMember(assignment.requesterId, user.id));
+      return assignmentViewFor(user, assignment, viewerIsOrgMember);
     },
     async registerOrganization(input) {
       denyIfNot("requester");
@@ -1707,7 +1719,7 @@ export function commandsFor(
       return marketplace.listWorkerMarks(ownerId);
     },
     async listChatMessages(assignmentId) {
-      // 所有角色都能调：能不能看在核心 canViewAssignment（不在这层按
+      // 所有角色都能调：能不能看在核心 canViewAssignmentNow（不在这层按
       // 角色挡，Operator 两档权限同样放行查看，ADR 0006）。
       const chatFacade = denyIfNoChat();
       try {
