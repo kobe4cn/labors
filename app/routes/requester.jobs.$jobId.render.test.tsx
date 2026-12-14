@@ -147,6 +147,8 @@ type DetailActionData =
     }
   | { conflict: true; intent: "markWorker" | "unmarkWorker" }
   | { conflict: true; intent: "reject" }
+  // 批准超出累计上限的 409（#727）：不带 conflict，页面按 variationRejected 显示。
+  | { variationRejected: "cumulativeCapExceeded"; intent: "approveVariation" }
   | { fieldErrors: { price: string }; priceValue: string }
   | { fieldErrors: { score: string } }
   | { fieldErrors: { reason?: string; photo?: string } };
@@ -213,6 +215,15 @@ function textsOf(html: string, tag: string): string[] {
   return [
     ...html.matchAll(new RegExp(`<${tag}(?:\\s[^>]*)?>([^<]*)</${tag}>`, "g")),
   ].map((m) => m[1]);
+}
+
+/** role="alert" 段落（409 / 字段错误的提示）各自的完整文字：按元素比对
+ *  文案，不做全页子串匹配（#1101）。撇号与 & 在 HTML 里被转义，这里
+ *  还原成字典里的原文。 */
+function alertTexts(html: string): string[] {
+  return [
+    ...html.matchAll(/<p[^>]*role="alert"[^>]*>([^<]*)<\/p>/g),
+  ].map((m) => m[1].replaceAll("&#x27;", "'").replaceAll("&amp;", "&"));
 }
 
 /** 把 HTML 按 Card 开标签切段（app/ui/card.tsx 的 class 固定以
@@ -1424,6 +1435,29 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，en）", () => {
     );
     expect(html).not.toContain("can&#x27;t be changed or cancelled here");
   });
+
+  // #643 / #727：批准时超出累计上限，action 回 409 + variationRejected
+  //（不带 conflict）。Assignment 没变，409 重读 loader 后 Variation 卡片
+  // 与「拒绝」按钮仍在，Requester 可以改为拒绝。
+  it("批准超出累计上限的 409（variationRejected）：alert 里是 capExceeded 文案，不是冲突文案，「拒绝」按钮仍在（#727）", () => {
+    const html = renderDetail(
+      PENDING,
+      "en",
+      { variationRejected: "cumulativeCapExceeded", intent: "approveVariation" },
+    );
+
+    const alerts = alertTexts(html);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toBe(
+      "Approving this variation would take the approved variations above the job price. You can reject it instead.",
+    );
+    // 页面上没有「状态已变」的冲突文案（actionData 带 conflict 时才会显示）。
+    expect(html).not.toContain(
+      "This variation can no longer be responded to here.",
+    );
+    expect(html).toContain('name="intent" value="rejectVariation"');
+    expect(html).toContain(">Reject</button>");
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
@@ -1448,6 +1482,31 @@ describe("/requester/jobs/:jobId 渲染：Variation（#602，zh-CN）", () => {
     expect(html.match(/NZ\$25\.00/g)).toHaveLength(1);
     expect(html.match(/NZ\$1\.25/g)).toHaveLength(1);
     expect(html).toContain(">批准</button>");
+    expect(html).toContain(">拒绝</button>");
+  });
+
+  it("批准超出累计上限的 409（variationRejected）：alert 里是中文 capExceeded 文案，不是冲突文案，「拒绝」按钮仍在（#727）", () => {
+    const html = renderDetail(
+      {
+        ...DETAIL,
+        status: "checkedIn",
+        canEdit: false,
+        canCancel: false,
+        variationActionable: true,
+        variation: { amount: 2500, noteText: "需要额外更换水龙头", status: "pending" },
+        pendingVariationFeeCents: 125,
+      },
+      "zh-CN",
+      { variationRejected: "cumulativeCapExceeded", intent: "approveVariation" },
+    );
+
+    const alerts = alertTexts(html);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toBe(
+      "批准后已批准的 Variation 累计金额会超过这单的价格，无法批准，可以选择拒绝。",
+    );
+    expect(html).not.toContain("这条 Variation 已无法在这里回应");
+    expect(html).toContain('name="intent" value="rejectVariation"');
     expect(html).toContain(">拒绝</button>");
   });
 

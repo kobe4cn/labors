@@ -61,6 +61,7 @@ import {
 } from "../core/marketplace.server";
 import { workerPayableOnAcceptance } from "../core/payable";
 import { isRatable, isRatingRejectedError } from "../core/rating";
+import { isVariationRejectedError } from "../core/variation-rejected";
 import {
   callOutFeeFor,
   hasPendingVariation,
@@ -790,6 +791,22 @@ export async function action({ request, params }: Route.ActionArgs) {
       // 推进还没跑到的（Core 在扣款前拒批准，#529）同样是状态已变 →
       // 409（生产时钟就是 new Date()，见 marketplace.server.ts）；仍可
       // 回应（如网关扣款失败）→ 原样抛出。
+      //
+      // 批准时超出累计上限（#643 的防御路径，#727）要先认出来：Core 在
+      // 扣款之前抛 VariationRejectedError，这时 Assignment 仍是带待批准
+      // Variation 的 checkedIn，落到下面的重读会一路走到原样抛出（500）。
+      // 只收 cumulativeCapExceeded，返回固定错误码 + intent，不带 conflict
+      // 键（页面按它显示「状态已变」的冲突文案），也不回显英文 message。
+      // englishVersionUnavailable 是提出时的拒绝码，批准走不到；其他错误照旧。
+      if (
+        isVariationRejectedError(error) &&
+        error.code === "cumulativeCapExceeded"
+      ) {
+        return data(
+          { variationRejected: "cumulativeCapExceeded" as const, intent },
+          { status: 409 },
+        );
+      }
       const latest = await repo.getAssignment(assignment.id);
       if (
         latest === undefined ||
@@ -1120,8 +1137,15 @@ export default function RequesterJobDetailPage() {
   // 专用的（已评过 / 状态不可评共用一条），批准 / 拒绝 Variation、
   // escalate、reject 的各自一条，accept（无 intent）与改价 / 取消沿用各自
   // 文案。不用嵌套三元，这里先算好再渲染。
+  //
+  // 批准超出累计上限（#727）排在最前：它不是状态冲突（Assignment 没变，
+  // 409 重读 loader 后 Variation 卡片与「拒绝」按钮仍在），action 返回的
+  // 是 variationRejected 而不是 conflict，文案各用各的键，只共用下面同一个
+  // alert 段落。
   let conflictText: string | undefined = undefined;
-  if (actionData !== undefined && "conflict" in actionData) {
+  if (actionData !== undefined && "variationRejected" in actionData) {
+    conflictText = t(lang, "requester.jobDetail.variation.capExceeded");
+  } else if (actionData !== undefined && "conflict" in actionData) {
     if (!("intent" in actionData)) {
       conflictText = t(lang, "requester.jobDetail.acceptance.conflict");
     } else if (actionData.intent === "rate") {
