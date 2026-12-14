@@ -5982,13 +5982,14 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       ).toBe("capturedAtMissing");
     }
 
-    // 被拒时不上传照片、状态不变
+    // 被拒时不上传照片、状态不变、不记账
     expect(photos.puts).toEqual([]);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "grabbed",
     );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
 
-    // 完工同样拒：混一张合规的，缺的那张（第一张）整单拒绝
+    // 完工同样拒：混一张合规的，缺的那张（第二张）整单拒绝
     await marketplace.checkIn("w1", assignment.id, {
       beforePhotos: [withCapture(new Uint8Array([1]))],
     });
@@ -6004,6 +6005,73 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
         isEvidenceRejectedError(rejected) ? rejected.code : undefined,
       ).toBe("capturedAtMissing");
     }
+    expect(photos.puts).toHaveLength(1);
+    expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
+      "checkedIn",
+    );
+    expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
+  });
+
+  it("缺拍摄时间与其他校验的先后：张数下限在前、定位在后，说明校验在前（#667）", async () => {
+    const { marketplace, photos, assignment } = await grabbedAssignment();
+    const codeOf = (error: unknown) =>
+      isEvidenceRejectedError(error) ? error.code : undefined;
+
+    // 签到：缺拍摄时间 + 定位非法 → capturedAtMissing（拍摄时间核对在定位之前）
+    const missingWithBadFix = await marketplace
+      .checkIn("w1", assignment.id, {
+        beforePhotos: [new Uint8Array([1])],
+        location: {
+          lat: 90.00001,
+          lng: 174.763331,
+          accuracyM: 12.6,
+          capturedAt: new Date(NOW.getTime() + 30_000),
+        },
+      })
+      .catch((error: unknown) => error);
+    expect(codeOf(missingWithBadFix)).toBe("capturedAtMissing");
+
+    await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+
+    // 完工：只交 1 张缺拍摄时间的照片（minPhotos 默认 2）→ tooFewPhotos
+    const tooFew = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [new Uint8Array([2])],
+        note: { text: "Fridge moved.", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(codeOf(tooFew)).toBe("tooFewPhotos");
+
+    // 完工：说明为空白 + 缺拍摄时间 → 说明校验先报错，不是 capturedAtMissing
+    const blankNote = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [new Uint8Array([2]), new Uint8Array([3])],
+        note: { text: "   ", lang: "en" },
+      })
+      .catch((error: unknown) => error);
+    expect(isEvidenceRejectedError(blankNote)).toBe(false);
+    expect((blankNote as Error).message).toBe(
+      "completion note must not be empty or blank",
+    );
+
+    // 完工：缺拍摄时间 + 定位非法 → capturedAtMissing
+    const evidenceBadFix = await marketplace
+      .submitCompletionEvidence("w1", assignment.id, {
+        photos: [new Uint8Array([2]), new Uint8Array([3])],
+        note: { text: "Fridge moved.", lang: "en" },
+        location: {
+          lat: 90.00001,
+          lng: 174.763331,
+          accuracyM: 12.6,
+          capturedAt: new Date(NOW.getTime() + 30_000),
+        },
+      })
+      .catch((error: unknown) => error);
+    expect(codeOf(evidenceBadFix)).toBe("capturedAtMissing");
+
+    // 以上被拒都不留写入：只有签到那 1 张上传，状态停在 checkedIn
     expect(photos.puts).toHaveLength(1);
     expect((await marketplace.getAssignment(assignment.id))?.status).toBe(
       "checkedIn",
