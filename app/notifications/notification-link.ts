@@ -39,6 +39,12 @@ export function notificationHref(
     case "newJobAvailable":
       // Worker 的跳转按 #539 的 decided 评论：先回本页。
       return null;
+    case "evidenceRejected":
+      // 打回（#1117）只发给本单 Worker：直达 Assignment 详情看打回
+      // 理由与照片；Requester 一侧收不到，保底回本页。
+      return role === "worker"
+        ? `/worker/assignments/${event.assignmentId}`
+        : null;
     case "jobPaymentFailed":
     case "jobPaymentSucceeded":
       // 支付结果（失败 / 成功）只发给 Requester（及 Organization 的
@@ -61,6 +67,11 @@ export function notificationTextKey(event: NotificationEvent): MessageKey {
       return "notifications.event.newJobAvailable";
     case "evidenceSubmitted":
       return "notifications.event.evidenceSubmitted";
+    case "evidenceRejected":
+      // 已转 Dispute 的打回是另一条文案（说明已转交运营裁决）。
+      return event.disputed
+        ? "notifications.event.evidenceRejectedDisputed"
+        : "notifications.event.evidenceRejected";
     case "jobAccepted":
       return "notifications.event.jobAccepted";
     case "chatMessage":

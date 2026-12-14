@@ -4996,6 +4996,58 @@ describePg("PostgresNotifier（#538）", () => {
     }
   });
 
+  it("evidenceRejected 事件写进 PG 并按 kind 读回（#1175，验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool, () => NOTIFY_NOW);
+    await notifier.publish("u1", {
+      kind: "evidenceRejected",
+      jobId: "job-1",
+      assignmentId: "a-1",
+      disputed: true,
+    });
+
+    const written = (await notifier.listFor("u1", { limit: 50 }))[0];
+    expect(written).toEqual({
+      id: expect.any(String),
+      userId: "u1",
+      event: {
+        kind: "evidenceRejected",
+        jobId: "job-1",
+        assignmentId: "a-1",
+        disputed: true,
+      },
+      createdAt: NOTIFY_NOW,
+      readAt: null,
+    });
+  });
+
+  it("evidenceRejected 的坏参数（assignmentId 非字符串、disputed 是 \"true\"）：跳过坏行并记 badParams 日志（#1175，验收 1）", async () => {
+    const notifier = new PostgresNotifier(pool);
+    await notifier.publish("u1", { kind: "chatMessage", assignmentId: "a-1" });
+    await pool.query(
+      `INSERT INTO notifications (id, user_id, kind, params, created_at) VALUES
+        ('n-er-asg', 'u1', 'evidenceRejected', '{"jobId":"job-1","assignmentId":42,"disputed":false}'::jsonb, now()),
+        ('n-er-disputed', 'u1', 'evidenceRejected', '{"jobId":"job-1","assignmentId":"a-1","disputed":"true"}'::jsonb, now())`,
+    );
+
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect(
+        (await notifier.listFor("u1", { limit: 50 })).map((n) => n.event),
+      ).toEqual([{ kind: "chatMessage", assignmentId: "a-1" }]);
+      // 日志只有行 id 和原因类别，不含 params 内容。两行同一 now()
+      // 插入，读回顺序不定，排序后比对。
+      expect(error).toHaveBeenCalledTimes(2);
+      expect(error.mock.calls.map((call) => call[0]).sort()).toEqual(
+        [
+          "notification row n-er-asg: badParams",
+          "notification row n-er-disputed: badParams",
+        ].sort(),
+      );
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("库里有认不出的 kind：跳过坏行并记一条日志，其余行照常返回（#653）", async () => {
     const notifier = new PostgresNotifier(pool);
     await notifier.publish("u1", { kind: "jobGrabbed", jobId: "job-1" });
