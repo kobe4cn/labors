@@ -76,20 +76,35 @@ export async function confirmStripeSetup(
   stripe: Pick<Stripe, "confirmSetup">,
   elements: StripeElements,
 ): Promise<
-  { ok: true; setupIntentId: string } | { ok: false; message: string | undefined }
+  | { ok: true; setupIntentId: string }
+  | { ok: false; message: string | undefined }
 > {
-  const result = await stripe.confirmSetup({
-    elements,
-    redirect: "if_required",
-  });
-  if (result.error !== undefined) {
-    return { ok: false, message: result.error.message };
-  }
-  const setupIntentId = result.setupIntent?.id;
-  if (setupIntentId === undefined) {
+  try {
+    const result = await stripe.confirmSetup({
+      elements,
+      redirect: "if_required",
+    });
+    if (result.error !== undefined) {
+      return { ok: false, message: result.error.message };
+    }
+    const setupIntentId = result.setupIntent?.id;
+    if (setupIntentId === undefined) {
+      return { ok: false, message: undefined };
+    }
+    return { ok: true, setupIntentId };
+  } catch {
+    // 网络异常等让 confirmSetup reject：按失败处理（不带 Stripe 文案），
+    // 否则调用方的「正在绑定…」状态永远复位不了、用户也看不到提示。
     return { ok: false, message: undefined };
   }
-  return { ok: true, setupIntentId };
+}
+
+/** 绑定失败的提示：有 Stripe 文案用它，没有就回落到字典里的「绑定失败」。 */
+export function setupErrorText(
+  lang: Lang,
+  message: string | undefined,
+): string {
+  return message ?? t(lang, "organizationPaymentMethod.bindFailed");
 }
 
 function SetupFormInner({
@@ -123,9 +138,7 @@ function SetupFormInner({
       onConfirmed(result.setupIntentId);
       return;
     }
-    setErrorMessage(
-      result.message ?? t(lang, "organizationPaymentMethod.bindFailed"),
-    );
+    setErrorMessage(setupErrorText(lang, result.message));
   }
 
   return (

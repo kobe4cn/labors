@@ -37,7 +37,11 @@ vi.mock("@stripe/react-stripe-js", () => ({
   useElements: () => ({}),
 }));
 
-import { StripeSetupForm, confirmStripeSetup } from "./stripe-setup-form";
+import {
+  StripeSetupForm,
+  confirmStripeSetup,
+  setupErrorText,
+} from "./stripe-setup-form";
 
 const mockLoadStripe = vi.mocked(loadStripe);
 
@@ -179,5 +183,32 @@ describe("confirmStripeSetup", () => {
     );
 
     expect(result).toEqual({ ok: false, message: undefined });
+  });
+
+  it("confirmSetup 抛异常（如网络中断）：判为失败而不是把异常抛给提交处理，「正在绑定…」能复位", async () => {
+    const confirmSetup = vi.fn(() => Promise.reject(new Error("network")));
+    const result = await confirmStripeSetup(
+      { confirmSetup } as never,
+      {} as never,
+    );
+    expect(result).toEqual({ ok: false, message: undefined });
+  });
+});
+
+describe("setupErrorText", () => {
+  it("有 Stripe 文案时原样显示", () => {
+    expect(setupErrorText("en", "Your card was declined.")).toBe(
+      "Your card was declined.",
+    );
+  });
+
+  it("没有文案时回落到字典里的「绑定失败」", () => {
+    expect(setupErrorText("zh-CN", undefined)).toBe(
+      "绑定失败，请核对信息后重试。",
+    );
+    expect(setupErrorText("en", undefined)).toMatch(/\S/);
+    expect(setupErrorText("en", undefined)).not.toBe(
+      setupErrorText("zh-CN", undefined),
+    );
   });
 });
