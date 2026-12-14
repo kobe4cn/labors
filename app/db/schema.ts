@@ -33,6 +33,7 @@ import type {
   OperatorPermission,
   OrganizationMemberRole,
   PayoutLine,
+  PayoutLineOutcome,
   PayoutLineStatus,
   RatingSide,
   Rejection,
@@ -719,6 +720,45 @@ export const payoutLines = pgTable(
     check(
       "payout_lines_payable_entry_ids_check",
       sql`jsonb_typeof(${table.payableEntryIds}) = 'array'`,
+    ),
+  ],
+);
+
+/**
+ * Payout 批次行的转账结果登记（#1311，ADR 0015）：财务把待转账的行登记
+ * 为「已转账」（银行流水号选填）或「失败」（原因必填）。只追加：UPDATE /
+ * DELETE 由迁移 0056 的触发器拒绝（写法同 recovery_actions）。登记记录、
+ * 批次行改状态与账本条目在同一个事务里写入（recordPayoutLineResult）；
+ * 一行只登记一次，由改行状态的条件更新挡下重复登记。
+ */
+export const payoutLineResults = pgTable(
+  "payout_line_results",
+  {
+    id: text("id").primaryKey(),
+    seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    payoutLineId: text("payout_line_id")
+      .notNull()
+      .references(() => payoutLines.id),
+    outcome: text("outcome").$type<PayoutLineOutcome>().notNull(),
+    /** 已转账时财务填的银行流水号；没填时为空。 */
+    bankReference: text("bank_reference"),
+    /** 失败原因（自由文本，不进日志）；已转账时为空。 */
+    reason: text("reason"),
+    operatorId: text("operator_id")
+      .notNull()
+      .references(() => users.id),
+    at: at("at"),
+  },
+  // 存储层兜底（#216）：登记内容与 outcome 的搭配由 core 校验，这里防
+  // 绕过 core 直接写库——已转账没有原因，失败必须带原因。
+  (table) => [
+    check(
+      "payout_line_results_outcome_check",
+      sql`${table.outcome} in ('paid', 'failed')`,
+    ),
+    check(
+      "payout_line_results_reason_check",
+      sql`(${table.outcome} = 'paid' and ${table.reason} is null) or (${table.outcome} = 'failed' and ${table.reason} is not null)`,
     ),
   ],
 );

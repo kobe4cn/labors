@@ -30,6 +30,9 @@ export interface Payout {
 /** Payout 批次行（payout_lines）的状态：待转账 / 已转账 / 失败（#1307）。 */
 export type PayoutLineStatus = "pending" | "paid" | "failed";
 
+/** 财务对一行批次登记的转账结果（#1311）：即该行离开待转账后的状态。 */
+export type PayoutLineOutcome = Exclude<PayoutLineStatus, "pending">;
+
 /**
  * Payout 批次里一位 Worker 的一行（#1307）：金额、建批那一刻的收款
  * 户名与账号快照、这一行覆盖的 PAYABLE 账本条目 id。快照按建批时刻
@@ -59,6 +62,27 @@ export type NewPayoutBatchLine = Omit<
   PayoutBatchLine,
   "id" | "payoutId" | "lineNo" | "status"
 >;
+
+/**
+ * 一行批次的转账结果登记（payout_line_results，#1311，ADR 0015）：财务
+ * 把待转账的行登记为「已转账」（流水号选填）或「失败」（原因必填）。
+ * 只追加的审计记录，一行只能登记一次——重复登记（含两次并发）由
+ * Repository 改行状态时的条件更新挡下（PayoutLineAlreadySettledError）。
+ */
+export interface PayoutLineResult {
+  id: string;
+  payoutLineId: string;
+  outcome: PayoutLineOutcome;
+  /** 已转账时财务填的银行流水号（已去首尾空白）；没填时没有这个键。 */
+  bankReference?: string;
+  /** 失败原因（自由文本，不进日志）；已转账时没有这个键。 */
+  reason?: string;
+  operatorId: string;
+  at: Date;
+}
+
+/** recordPayoutLineResult 的入参，id 由 Repository 分配。 */
+export type NewPayoutLineResult = Omit<PayoutLineResult, "id">;
 
 /** Payout 批次的持久化（#466 从 Repository 拆出）。 */
 export interface PayoutRepository {
