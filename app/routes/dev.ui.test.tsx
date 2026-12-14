@@ -232,7 +232,10 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("账单");
     expect(html).toContain("概览");
     expect(html).toContain("履约");
-    expect(html).toContain("争议");
+    // Dispute 按导航元素断言（#1101）：整页 toContain 会因别处碰巧出现同词
+    // 而空过；先有正向断言再否定（#1171：zh-CN 值不再有「争议」）。
+    expect(html.match(/>Dispute</g)).toHaveLength(1);
+    expect(html).not.toContain("争议");
     expect(html).toContain("资质审核");
     expect(html).toContain("打款与对账");
     expect(html).not.toContain("Payout 与对账");

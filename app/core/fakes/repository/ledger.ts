@@ -1,6 +1,7 @@
 // 内存 Repository 的账本部分与账本写入失败钩子，是各聚合层的基类（#466 从 fakes.ts 拆出）。
 
 import {
+  AdditionalBonusDuplicateError,
   additionalBonusLedgerEntry,
   type AdditionalBonus,
   type NewAdditionalBonus,
@@ -81,14 +82,32 @@ export class InMemoryLedgerStore implements LedgerRepository {
   protected readonly additionalBonuses: AdditionalBonus[] = [];
 
   /**
-   * 同一「事务」写一条 Bonus 记录和一条账本条目（#1017）：先暂存、过
-   * 失败钩子，都通过后才提交——中途抛错时两边都不留，对齐 PG 侧同一
-   * 个事务的语义（写法同 appendLedgerEntries）。
+   * 同一「事务」写一条 Bonus 记录和一条账本条目（#1017）：先查重、暂
+   * 存、过失败钩子，都通过后才提交——中途抛错时两边都不留，对齐 PG
+   * 侧同一个事务的语义（写法同 appendLedgerEntries）。幂等键查重
+   * （#1222）：同一非空键第二次抛 AdditionalBonusDuplicateError（先查
+   * 后存，并发下由 PG 的唯一索引兜底转成同一个错误）；不带键互不冲突。
+   * 项目红线：多实例下进程内存去重不生效，真正兜底的是数据库唯一索引。
    */
   async recordAdditionalBonus(
     input: NewAdditionalBonus,
   ): Promise<{ bonus: AdditionalBonus; entry: LedgerEntry }> {
-    const bonus: AdditionalBonus = { ...input, id: crypto.randomUUID() };
+    const { idempotencyKey, ...rest } = input;
+    if (idempotencyKey != null) {
+      if (
+        this.additionalBonuses.some(
+          (b) => b.idempotencyKey === idempotencyKey,
+        )
+      ) {
+        throw new AdditionalBonusDuplicateError(idempotencyKey);
+      }
+    }
+    // 不带键的记录不带 idempotencyKey 属性（PG 行映射同样省略 null 列，
+    // 契约的 toEqual 依赖两边一致）。
+    const bonus: AdditionalBonus =
+      idempotencyKey == null
+        ? { ...rest, id: crypto.randomUUID() }
+        : { ...rest, idempotencyKey, id: crypto.randomUUID() };
     const entry: LedgerEntry = {
       ...additionalBonusLedgerEntry(bonus),
       id: crypto.randomUUID(),

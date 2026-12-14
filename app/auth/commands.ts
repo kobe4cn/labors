@@ -272,10 +272,10 @@ export interface Commands {
   /**
    * Requester 批准自己单上待批准的 Variation（#401）：补付追加金额与
    * 追加的 Service Fee（onBehalfOf 时以 Organization 名义，Assignment
-   * 存的 requesterId 是 orgId，ADR 0007）。onBehalfOf 时按**操作者
-   * 本人**的单张上限检查累计总额（Job 价格 + Service Fee + 每笔已批准
-   * Variation 及其追加费 + 本次追加费）：超上限 400，不扣款、不记账、
-   * Variation 仍是待批准；恰好等于上限放行（#867）。状态不对 / 没有
+   * 存的 requesterId 是 orgId，ADR 0007）。#1038 B1：任何 Member 都
+   * 可以 Organization 名义批准，不设单张付款上限——已授权的 Member
+   * 累计总额超过本人上限也照常成功、照常扣款（#867 的单张上限检查
+   * 已撤）；Variation 自身的累计上限照旧（#530）。状态不对 / 没有
    * 待批准项由 Core 抛普通 Error（同 accept）。
    */
   approveVariation(
@@ -842,13 +842,14 @@ export function commandsFor(
 
   /**
    * 操作者以 Organization 名义动钱时的单张付款上限（#866，ADR 0010；
-   * #867 起加价与批准 Variation 共用）：成员行实时查库（orgIdIfMember
+   * #867 起加价共用；批准 Variation 自 #1038 B1 起不再走这里——任何
+   * Member 都不设单张上限）：成员行实时查库（orgIdIfMember
    * 刚查过成员关系，这里补角色与上限；两次查询之间被移除 →
    * 两种模式都 403）。管理员不限额（set 端就不许给管理员设上限）；已授权
    * 的 Member 返回本人上限——每次现查，输入里夹带的值到不了 core。
    * 发布走严格模式（strict）：未授权的普通 Member → 403，
    * 判断在调 marketplace 之前，不落库、不创建 PaymentIntent、不扣款。
-   * 改价 / 批准 Variation 走宽松模式：未授权的普通 Member 也返回
+   * 改价走宽松模式：未授权的普通 Member 也返回
    * undefined，保持 #866 之前的现状（怎么收紧由 #1038 决定）；非成员
    * 两种模式都进不来（orgIdIfMember 403）。
    */
@@ -1202,27 +1203,12 @@ export function commandsFor(
     },
     async approveVariation(assignmentId, opts) {
       denyIfNot("requester");
-      const requesterId = await requesterIdFor(opts);
-      // 批准受操作者的单张上限约束（#867，累计总额）：宽松模式取上限，
-      // 个人名义不检查。
-      const paymentLimitCents =
-        opts?.onBehalfOf === undefined
-          ? undefined
-          : await paymentLimitFor(opts.onBehalfOf, false);
-      try {
-        return await marketplace.approveVariation(
-          requesterId,
-          assignmentId,
-          paymentLimitCents,
-        );
-      } catch (error) {
-        // 超过本人上限（#867）：core 拒绝时映射 400（同 changeJobPrice），
-        // 其余错误原样抛出。
-        if (isPaymentLimitExceededError(error)) {
-          throw data(null, { status: 400 });
-        }
-        throw error;
-      }
+      // 不设单张付款上限（#1038 B1：任何 Member 以 Organization 名义
+      // 批准都放行），只有 Variation 自身的累计上限（#530，core 校验）。
+      return marketplace.approveVariation(
+        await requesterIdFor(opts),
+        assignmentId,
+      );
     },
     async rejectVariation(assignmentId, opts) {
       denyIfNot("requester");

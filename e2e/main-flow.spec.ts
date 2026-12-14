@@ -2202,6 +2202,28 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // #1171（zh-CN 术语统一 4/5）：Operator 侧栏的「争议」清出字典。
+  // 「Dispute」入口只在外壳预览页 /dev/ui（common.nav.operator.disputes
+  // 只被它使用，真实侧栏没有这个导航项），这里断言 zh-CN 侧栏照常渲染、
+  // 不再有「争议」；单跑（-g 过滤）时上一步的登录被跳过，落在 /login 才
+  // 补登录。断言完切回英文，不把语言偏好漏给后面的步骤（同 #362 的写法）。
+  test("Operator 侧栏 zh-CN：导航照常渲染，不再有「争议」（#1171）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/categories");
+    if (page.url().includes("/login")) {
+      await login(page, "+64210000005", "/operator/categories");
+    }
+    await switchLang(page, "zh-CN", "/operator/categories");
+    const nav = page.getByRole("navigation", { name: "运营主导航" });
+    // 正向锚点（#1101）：先断言导航里的 zh 项目存在，再做否定断言。
+    await expect(nav.getByRole("link", { name: "资质审核" })).toHaveCount(1);
+    await expect(nav).not.toContainText("争议");
+    await switchLang(page, "en", "/operator/categories");
+    await expect(
+      page.getByRole("navigation", { name: "Operator main navigation" }),
+    ).toHaveCount(1);
+  });
+
   // #604（票面 Browser check）：Operator 配置 Tier 规则。operator-2 在上一
   // 步已登录（发码 60 秒限频，整场只登录一次），这里直接复用会话。
   // run.ts 起场会把 newcomer 并发上限放宽到 10（#482 决定 A：主链路里
@@ -4154,6 +4176,38 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
   });
 
+  // #1210（票面 Browser check 1–3）：Operator Dispute 列表页（只读）。此刻
+  // 库里唯一的待处理单就是上面两次打回自动进的 Dispute（没有 Dispute 记录）：
+  // 表体恰好 1 行——已验收（acceptedAt 有值）和被拒（无 Dispute、无 Rework）
+  // 的单都不列；行里是 Job 标题、状态徽章 In dispute，链接指向证据页
+  // /operator/disputes/<assignmentId>（证据页本身在后续子票）。operator-2
+  // 复用上面 Category 用例的登录会话（发码 60 秒限频，整场只登录一次）。
+  test("Operator Dispute 列表：disputed 未结案的单、In dispute 徽章、证据页链接（#1210）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/disputes");
+
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Disputes" }),
+    ).toBeVisible();
+    const table = page.locator("table");
+    await expect(
+      table.getByRole("columnheader", { name: "Job", exact: true }),
+    ).toBeVisible();
+    await expect(
+      table.getByRole("columnheader", { name: "Status", exact: true }),
+    ).toBeVisible();
+
+    const rows = table.locator("tbody tr");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0)).toContainText("E2E dispute job");
+    await expect(
+      rows.nth(0).getByText("In dispute", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rows.nth(0).getByRole("link", { name: "E2E dispute job" }),
+    ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
+  });
+
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
   // 记录，Requester 详情页显示「等待 Operator 裁决」；等待裁决期间页面
   // 上没有「确认」也没有「交 Operator 终裁」（h2 的 accessible 名用
@@ -4236,6 +4290,23 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Refer to the Operator" }),
     ).toHaveCount(0);
+
+    // #1210：escalate 回 disputed 的单（reworkOrderedAt 有值、resolvedAt
+    // 为空）仍在待处理列表里，同一张 Assignment 只出现一行——先等上面
+    // 的按钮断言走完（终裁已落库）再查列表。
+    const operator = operatorPage!;
+    await operator.goto("/operator/disputes");
+    const disputeRows = operator.locator("table tbody tr");
+    await expect(disputeRows).toHaveCount(1);
+    await expect(disputeRows.nth(0)).toContainText("E2E dispute job");
+    await expect(
+      disputeRows.nth(0).getByText("In dispute", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      disputeRows
+        .nth(0)
+        .getByRole("link", { name: "E2E dispute job" }),
+    ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
   });
 
   // #658：/photos/:ref 认得 Dispute 记录里的说明照片，按 Assignment 可见性
@@ -5725,6 +5796,11 @@ test.describe.serial("主链路", () => {
     await switchLang(page, "zh-CN", "/worker/me");
     await expect(reliabilityCard).toContainText("拒绝返修");
     await expect(reliabilityCard).toContainText("返修超时");
+    // #1171：Worker 主导航 zh-CN 的 aria-label 是「工人主导航」，页面
+    // 不再有「争议」（先断言导航存在，再做否定断言）。
+    const workerNav = page.getByRole("navigation", { name: "工人主导航" });
+    await expect(workerNav).toHaveCount(1);
+    await expect(page.locator("body")).not.toContainText("争议");
     // 切回英文键（否定断言之前先断言目标存在，见上）。
     await expect(
       reliabilityCard.getByText("Warranty repair refused"),
