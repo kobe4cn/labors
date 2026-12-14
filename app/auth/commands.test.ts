@@ -6148,6 +6148,37 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
     expect(payments.charges).toEqual([]);
   });
 
+  it("以 Organization 名义加价时两次查询之间被移出 Organization（成员校验通过、取上限时成员行已消失）：403，不扣款、不记账、价格不变（#1137 验收补）", async () => {
+    const {
+      marketplace,
+      payments,
+      organizations,
+      warrantyClaims,
+      a,
+      userB,
+      org,
+    } = await orgWithMemberB();
+    const job = await a.publishJob({ ...publishInput(), onBehalfOf: org.id });
+    const ledgerBefore = (await marketplace.getLedger()).length;
+    // 只让 getMember 返回 undefined，isMember 照旧为真：模拟成员校验之后、
+    // 读单张上限之前被移除。
+    const racing = new Proxy(organizations, {
+      get(target, prop, receiver) {
+        if (prop === "getMember") return async () => undefined;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const b = commandsFor(userB, marketplace, racing, warrantyClaims);
+
+    await expectForbidden("取上限时已不是 Member 的加价", () =>
+      b.changeJobPrice(job.id, 12_000, { onBehalfOf: org.id }),
+    );
+    expect(payments.charges).toEqual([]);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore);
+    expect((await marketplace.getJob(job.id))?.price).toBe(10_000);
+  });
+
   it("escalateDispute 可由 Member 以 Organization 名义发起；不带 onBehalfOf 不算本人，非 Member 带 onBehalfOf 403（#549 审查）", async () => {
     const { repo, marketplace, organizations, disputes, b, userB, org } =
       await orgWithMemberB();

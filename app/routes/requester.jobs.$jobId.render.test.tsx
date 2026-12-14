@@ -1035,6 +1035,30 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
 
     expect(html).not.toContain("This is already the current price.");
   });
+
+  it.each([
+    [
+      "paymentNotAuthorized",
+      "permission to use the Organization&#x27;s payment method to raise the price.",
+      "你没有使用 Organization 付款方式加价的权限。",
+    ],
+    [
+      "paymentLimitExceeded",
+      "Raising the price would exceed your per-job payment limit for the Organization.",
+      "加价后的总额超过你对 Organization 单张付款的上限。",
+    ],
+  ])(
+    "改价被拒（%s，#1137）：en / zh-CN 字段错误回显各自的文案",
+    (code, en, zh) => {
+      const actionData = {
+        fieldErrors: { price: code },
+        priceValue: "120.00",
+      };
+
+      expect(renderDetail(DETAIL, "en", actionData)).toContain(en);
+      expect(renderDetail(DETAIL, "zh-CN", actionData)).toContain(zh);
+    },
+  );
 });
 
 describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，zh-CN）", () => {
