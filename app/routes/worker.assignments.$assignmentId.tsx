@@ -73,7 +73,8 @@ import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
-import { Field, Input, Textarea } from "../ui/field";
+import { Field, Textarea } from "../ui/field";
+import { CameraPhotoInput } from "../ui/camera-photo-input";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
 import { VariationNoteText } from "../ui/variation-note-text";
@@ -778,7 +779,12 @@ function writeCapturedAtFields(form: HTMLFormElement) {
   )) {
     field.remove();
   }
-  const fileInput = form.querySelector<HTMLInputElement>('input[type="file"]');
+  // 只取带 name 的 file input（#411）：可见拍照 input 不带 name，带 name
+  // 的是提交用的隐藏 input；不带 [name] 时没有 name 的可见 input 排在
+  // 前面会被读到，photoCapturedAt 的个数和 lastModified 都会错。
+  const fileInput = form.querySelector<HTMLInputElement>(
+    'input[type="file"][name]',
+  );
   if (fileInput === null) {
     return;
   }
@@ -1243,7 +1249,7 @@ export default function WorkerAssignmentPage() {
                 error={photoError}
               >
                 {(control) => (
-                  <Input type="file" name="photo" accept="image/*" multiple required {...control} />
+                  <CameraPhotoInput name="photo" lang={lang} required {...control} />
                 )}
               </Field>
               {locationError !== undefined && (
@@ -1276,14 +1282,7 @@ export default function WorkerAssignmentPage() {
                 error={photoError}
               >
                 {(control) => (
-                  <Input
-                    type="file"
-                    name="photos"
-                    accept="image/*"
-                    multiple
-                    required
-                    {...control}
-                  />
+                  <CameraPhotoInput name="photos" lang={lang} required {...control} />
                 )}
               </Field>
               <Field
