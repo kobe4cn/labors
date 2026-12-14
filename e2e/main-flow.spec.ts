@@ -4242,6 +4242,38 @@ test.describe.serial("主链路", () => {
     await expect(items.nth(5)).toHaveAttribute("aria-current", "step");
   });
 
+  // #1210（票面 Browser check 1–3）：Operator Dispute 列表页（只读）。此刻
+  // 库里唯一的待处理单就是上面两次打回自动进的 Dispute（没有 Dispute 记录）：
+  // 表体恰好 1 行——已验收（acceptedAt 有值）和被拒（无 Dispute、无 Rework）
+  // 的单都不列；行里是 Job 标题、状态徽章 In dispute，链接指向证据页
+  // /operator/disputes/<assignmentId>（证据页本身在后续子票）。operator-2
+  // 复用上面 Category 用例的登录会话（发码 60 秒限频，整场只登录一次）。
+  test("Operator Dispute 列表：disputed 未结案的单、In dispute 徽章、证据页链接（#1210）", async () => {
+    const page = operatorPage!;
+    await page.goto("/operator/disputes");
+
+    await expect(
+      page.getByRole("heading", { level: 1, name: "Disputes" }),
+    ).toBeVisible();
+    const table = page.locator("table");
+    await expect(
+      table.getByRole("columnheader", { name: "Job", exact: true }),
+    ).toBeVisible();
+    await expect(
+      table.getByRole("columnheader", { name: "Status", exact: true }),
+    ).toBeVisible();
+
+    const rows = table.locator("tbody tr");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.nth(0)).toContainText("E2E dispute job");
+    await expect(
+      rows.nth(0).getByText("In dispute", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      rows.nth(0).getByRole("link", { name: "E2E dispute job" }),
+    ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
+  });
+
   // #824（票面 Browser check 1）：两次打回自动进入的 Dispute 没有 Dispute
   // 记录，Requester 详情页显示「等待 Operator 裁决」；等待裁决期间页面
   // 上没有「确认」也没有「交 Operator 终裁」（h2 的 accessible 名用
@@ -4324,6 +4356,23 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByRole("button", { name: "Refer to the Operator" }),
     ).toHaveCount(0);
+
+    // #1210：escalate 回 disputed 的单（reworkOrderedAt 有值、resolvedAt
+    // 为空）仍在待处理列表里，同一张 Assignment 只出现一行——先等上面
+    // 的按钮断言走完（终裁已落库）再查列表。
+    const operator = operatorPage!;
+    await operator.goto("/operator/disputes");
+    const disputeRows = operator.locator("table tbody tr");
+    await expect(disputeRows).toHaveCount(1);
+    await expect(disputeRows.nth(0)).toContainText("E2E dispute job");
+    await expect(
+      disputeRows.nth(0).getByText("In dispute", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      disputeRows
+        .nth(0)
+        .getByRole("link", { name: "E2E dispute job" }),
+    ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
   });
 
   // #658：/photos/:ref 认得 Dispute 记录里的说明照片，按 Assignment 可见性
@@ -6000,4 +6049,64 @@ test.describe.serial("主链路", () => {
     await switchLang(worker, "en", `/worker/assignments/${assignment.id}`);
     await expect(items.nth(2)).toContainText("Sent back");
   });
+  // 现场拍照输入（#411）：可见拍照 input 带 capture="environment" +
+  // accept="image/*"；分两次各拍 1 张累加成 2 张（「Photos taken: 2
+  // photos」，带 name 的隐藏 input 里 files 保留各自的 lastModified），
+  // 提交签到成功、开工前照片 2 张。已有用例直接替换隐藏 input 的 files，
+  // 绕开了累加逻辑，这条走可见拍照 input。
+  test("Worker 用现场拍照输入分两次累加开工前照片并签到（#411）", async () => {
+    const page = workerPage!;
+    const cameraJob = await publishE2eJob(
+      "requester-1",
+      "E2E camera input job",
+    );
+    const cameraAssignment = await grab("worker-1", cameraJob.id);
+    await page.goto(`/worker/assignments/${cameraAssignment.id}`);
+
+    // hydrate 后的可见拍照 input：label 关联、capture 与 accept 都在。
+    const cameraInput = page.getByLabel("Photo before starting");
+    await expect(cameraInput).toBeVisible();
+    await expect(cameraInput).toHaveAttribute("capture", "environment");
+    await expect(cameraInput).toHaveAttribute("accept", "image/*");
+    // 没拍时控件上看得到「Take photo」（不是浏览器自带的「No file chosen」）。
+    await expect(page.getByText("Take photo", { exact: true })).toBeVisible();
+    // 分两次各拍 1 张（buffer 形式的 setInputFiles 里 lastModified 是
+    // 当前时间，两次相差，都在 grab 之后的核对窗口内），写法同 #320：
+    // 先读回隐藏 input 里的实际值再比对。
+    await cameraInput.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await expect(page.getByText("Photos taken: 1 photo")).toBeVisible();
+    // 拍过一张后，控件上真正显示「再拍一张」（可见文字，不只是
+    // aria-label），可访问名也带上它。
+    await expect(
+      page.getByText("Take another photo", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Take photo", { exact: true })).toHaveCount(0);
+    await expect(page.getByLabel("Take another photo")).toBeVisible();
+    await page
+      .getByLabel("Take another photo")
+      .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await expect(page.getByText("Photos taken: 2 photos")).toBeVisible();
+    // 带 name 的隐藏 input 累加成 2 个文件，各自保留自己的 lastModified
+    //（两次拍摄时间不同，没被覆盖或合并）。
+    const mergedLastModified = await fileInputLastModified(
+      page,
+      'input[name="photo"]',
+    );
+    expect(mergedLastModified).toHaveLength(2);
+    expect(mergedLastModified[0]).not.toBe(mergedLastModified[1]);
+    for (const value of mergedLastModified) {
+      expect(value).toMatch(/^\d{1,15}$/);
+    }
+
+    // 提交签到（浏览器不给定位权限，照常提交）：Timeline 前进，开工前
+    // 照片 2 张都显示；提交里每个文件带一个 photoCapturedAt，值是各文件
+    // 的 lastModified（累加的顺序与时间都没丢）。
+    await installSubmissionRecorder(page);
+    await page.getByRole("button", { name: "Check in", exact: true }).click();
+    const items = page.locator("ol li");
+    await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
+    await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
+    expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
+  });
+
 });

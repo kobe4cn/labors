@@ -6,14 +6,23 @@
 // StripeSignatureVerificationError，由路由统一转成 400；这里不吞错，
 // 也不把别的错误伪装成验签失败。
 //
-// 事件只认三类：payment_intent.succeeded → succeeded；
+// 事件映射（#1227）：payment_intent.succeeded → succeeded；
 // payment_intent.payment_failed / payment_intent.canceled → failed
-// （对 Job 的效果相同：转 paymentFailed、不记账，#517）。其余事件、
-// metadata.jobId 或 PaymentIntent id 缺失 / 不是非空字符串的事件（不是
-// 本平台创建的意图，创建时都写了 metadata.jobId，见 stripe-gateway），
-// 一律 ignored：路由返回 200 且不碰任何数据。jobId 的形状校验不在这一层
-// 重复做——confirmJobPayment / failJobPayment 对找不到的 Job 本来就是
-// no-op（PG 适配器另过 isPlausibleId），同一种校验全仓只有一份。
+// （转 paymentFailed、不记账，#517），但 payment_failed 只在 intent 带
+// customer 时才算失败——带 customer 的是 Organization 的离线 off_session
+// 扣款（ADR 0010），页面上没有人能重试，要立刻失败并通知；不带
+// customer 的是在线付款页（PaymentIntent 创建时不带 customer，见
+// stripe-gateway）的单次被拒：余额不足、卡被拒这类，发单方在付款页换卡
+// 重试即可，Job 保持 pendingPayment，ignored 处理——判成失败会既发失败
+// 通知、又让付款页消失，且 Stripe 那边 intent 没取消、旧标签页付成功后
+// 状态来回跳。一直没付成功的单由待付款超时对账（#1033）转 paymentFailed。
+// canceled 不论有没有 customer 都算 failed：intent 已取消，等不到成功。
+// 其余事件、metadata.jobId 或 PaymentIntent id 缺失 / 不是非空字符串的
+// 事件（不是本平台创建的意图，创建时都写了 metadata.jobId，见
+// stripe-gateway），一律 ignored：路由返回 200 且不碰任何数据。jobId 的
+// 形状校验不在这一层重复做——confirmJobPayment / failJobPayment 对找不到
+// 的 Job 本来就是 no-op（PG 适配器另过 isPlausibleId），同一种校验全仓
+// 只有一份。
 
 import Stripe from "stripe";
 
@@ -70,6 +79,16 @@ export function parseStripeEvent(
   if (
     !isNonEmptyString(jobId) ||
     !isNonEmptyString(object.id)
+  ) {
+    return { kind: "ignored" };
+  }
+  // 在线付款单次被拒不判失败（#1227）：在线 / 离线只看事件体里的
+  // customer——事件体是不可信输入，只有非空字符串算离线（在线 intent
+  // 创建时不带 customer；展开后的对象本平台不会出现，按在线忽略，仍有
+  // 超时对账兜底）。
+  if (
+    event.type === "payment_intent.payment_failed" &&
+    !isNonEmptyString(object.customer)
   ) {
     return { kind: "ignored" };
   }

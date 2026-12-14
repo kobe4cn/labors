@@ -680,10 +680,21 @@ export const additionalBonuses = pgTable(
       .notNull()
       .references(() => users.id),
     createdAt: at("created_at"),
+    /**
+     * 幂等键（#1222，可空）：带同一非空键的重复发放撞下面的唯一索引，
+     * 适配器转成 AdditionalBonusDuplicateError。可空列加唯一索引在 PG
+     * 里多个 NULL 互不冲突，不带键的发放照旧各记一笔，所以不加 .where。
+     */
+    idempotencyKey: text("idempotency_key"),
   },
   // 存储层兜底（#216）：金额为正由 core 校验（后续票），这里防绕过
-  // core 直接写库。
-  (table) => [check("additional_bonuses_amount_check", sql`${table.amount} > 0`)],
+  // core 直接写库；幂等键唯一（#1222）跨实例防重复发放。
+  (table) => [
+    check("additional_bonuses_amount_check", sql`${table.amount} > 0`),
+    uniqueIndex("additional_bonuses_idempotency_key_unique").on(
+      table.idempotencyKey,
+    ),
+  ],
 );
 
 export const systemState = pgTable(
