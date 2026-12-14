@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { dictionaries, t, type MessageKey } from "./index";
 import {
   findTermHits,
+  ZH_CN_FORBIDDEN_CHINESE,
   ZH_CN_STATUS_TERMS,
   ZH_CN_TERM_ALLOWLIST,
   ZH_CN_TRANSLATED_TERMS,
@@ -32,6 +33,17 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
     expect(findTermHits({ "t.tier": "按档位" })).toEqual([
       { key: "t.tier", term: "档位" },
     ]);
+    expect(findTermHits({ "t.dispute": "打回并转争议" })).toEqual([
+      { key: "t.dispute", term: "争议" },
+    ]);
+  });
+
+  // 扫描覆盖字典的每一个 key（不按前缀跳过、不截断）：把 zh-CN 全部 key
+  // 的值都换成一个违规词，命中数必须等于 key 数。
+  it("扫描覆盖 zh-CN 字典的全部 key", () => {
+    const keys = Object.keys(dictionaries["zh-CN"]);
+    const poisoned = Object.fromEntries(keys.map((k) => [k, "交Operator"]));
+    expect(findTermHits(poisoned)).toHaveLength(keys.length);
   });
 
   // 反例（不误伤）：Accept 只在整词出现时报，Acceptance 里不报；
@@ -50,12 +62,15 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
     ];
     const hits = findTermHits(
       {
-        "t.worker": "将向Worker支付",
+        "t.worker": "将向Worker支付，按档位",
         "t.other": "按档位",
       },
       allowlist,
     );
-    expect(hits).toEqual([{ key: "t.other", term: "档位" }]);
+    expect(hits).toEqual([
+      { key: "t.worker", term: "档位" },
+      { key: "t.other", term: "档位" },
+    ]);
   });
 
   // 状态译名钉住：与字典里的 `common.status.*` 一致，改了任何一边都红。
@@ -69,16 +84,27 @@ describe("zh-CN 译名表自动检查（#1172）", () => {
     }
   });
 
-  // 译名表本体钉两条关键译法，防止表被悄悄改掉（其余由各页面的译名测试
-  // 与字典扫描兜住）。
-  it("译名表的关键译法与 #1115 定稿一致", () => {
-    expect(ZH_CN_TRANSLATED_TERMS).toContainEqual({
-      en: "Job",
-      zhCN: "工单",
-    });
-    expect(ZH_CN_TRANSLATED_TERMS).toContainEqual({
-      en: "Grab",
-      zhCN: "抢单",
-    });
+  // 译名表本体整张钉住（#1115 定稿），增删改任何一行都要同步改这里。
+  it("译名表与 #1115 定稿一致", () => {
+    expect(ZH_CN_TRANSLATED_TERMS).toEqual([
+      { en: "Job", zhCN: "工单" },
+      { en: "Requester", zhCN: "发单方" },
+      { en: "Worker", zhCN: "工人" },
+      { en: "Operator", zhCN: "运营" },
+      { en: "Grab", zhCN: "抢单" },
+      { en: "Assignment", zhCN: "我抢到的工单" },
+      { en: "Check-in", zhCN: "到场签到" },
+      { en: "Before Photo", zhCN: "开工前照片" },
+      { en: "Completion Evidence", zhCN: "完工凭证" },
+      { en: "Acceptance", zhCN: "验收" },
+      { en: "Accept", zhCN: "确认验收" },
+      { en: "Service Fee", zhCN: "平台服务费" },
+      { en: "Payout", zhCN: "打款" },
+      { en: "Time Window", zhCN: "时间窗口" },
+    ]);
+    expect(ZH_CN_FORBIDDEN_CHINESE).toEqual([
+      { zhCN: "档位", use: "Tier" },
+      { zhCN: "争议", use: "Dispute" },
+    ]);
   });
 });
