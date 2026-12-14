@@ -24,6 +24,7 @@ const WITH_LINES: LoaderData = {
       accountNumber: "12-3456-0000000-001",
       amount: "NZ$123.45",
       reference: "P3-1",
+      status: "pending",
       statusLabel: "Pending transfer",
     },
     {
@@ -33,7 +34,14 @@ const WITH_LINES: LoaderData = {
       accountNumber: "12-3456-0000002-000",
       amount: "NZ$55.00",
       reference: "P3-2",
+      status: "paid",
       statusLabel: "Transferred",
+      record: {
+        outcome: "paid",
+        operatorName: "Operator 1",
+        at: "8 Dec 2026, 8:00 pm",
+        bankReference: "TX123",
+      },
     },
   ],
   total: "NZ$178.45",
@@ -86,7 +94,7 @@ function cells(html: string): string[][] {
 }
 
 describe("批次明细页：表格", () => {
-  it("表头八列（按顺序）：行号、收款户名、银行账号、金额、Particulars、Code、Reference、状态", () => {
+  it("表头九列（按顺序）：行号、收款户名、银行账号、金额、Particulars、Code、Reference、状态、转账登记", () => {
     const html = renderBatch(WITH_LINES);
 
     expect(headers(html)).toEqual([
@@ -98,6 +106,7 @@ describe("批次明细页：表格", () => {
       "Code",
       "Reference",
       "Status",
+      "Transfer record",
     ]);
     expect(html).toContain("Payout batch P3");
   });
@@ -108,6 +117,7 @@ describe("批次明细页：表格", () => {
     // 先断言行数，再比单元格：行漏渲染时下面的比对会变红。
     const rows = cells(html);
     expect(rows).toHaveLength(2);
+    // 登记列：待转账的行是两个登记表单的文案，已登记的行是操作人、时间、流水号。
     expect(rows).toEqual([
       [
         "1",
@@ -118,6 +128,7 @@ describe("批次明细页：表格", () => {
         "Payout",
         "P3-1",
         "Pending transfer",
+        "Bank reference (optional)TransferredFailure reasonTransfer failed",
       ],
       [
         "2",
@@ -128,6 +139,7 @@ describe("批次明细页：表格", () => {
         "Payout",
         "P3-2",
         "Transferred",
+        "OperatorOperator 1Recorded at8 Dec 2026, 8:00 pmBank referenceTX123",
       ],
     ]);
     // 金额列右对齐（DataTable 的 align）：th 与两个 td 各带 text-right。
@@ -168,8 +180,8 @@ describe("批次明细页：下载 CSV 与返回链接", () => {
       "没有批次行就没有付款文件可下载",
     ).toBeNull();
     expect(html).not.toContain(">Total</span>");
-    // 空态占一行、跨全部八列，除此之外没有数据行。
-    expect(html).toMatch(/<td\b[^>]*colSpan="8"/);
+    // 空态占一行、跨全部九列，除此之外没有数据行。
+    expect(html).toMatch(/<td\b[^>]*colSpan="9"/);
     expect(cells(html)).toEqual([
       [
         "This batch has no line details.Batches created before line details were recorded have no payment file to download.",
@@ -192,6 +204,7 @@ describe("批次明细页：zh-CN 文案", () => {
       "Code",
       "Reference",
       "状态",
+      "转账登记",
     ]);
     expect(html).toContain("下载 CSV");
     expect(html).toContain(">合计</span>");

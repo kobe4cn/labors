@@ -1,33 +1,73 @@
 // /operator/payouts/:payoutId（#1310，真实打款 6/10）：Payout 批次明细页，
 // 供财务对照着逐笔手工转账；付款文件在子路由 /csv（上传网银做批量
 // 付款）。表格按行号列出每行建批时的户名快照、完整账号、金额、
-// Particulars / Code / Reference 与批次行状态（ADR 0015）。只读页面，
-// 不加 action（登记转账结果见 #1311、#1312）。
+// Particulars / Code / Reference 与批次行状态（ADR 0015）。
+// #1441 起逐行登记转账结果（#1312 拆 2/3，全批登记在 #1442）：待转账的行
+// 有两个表单——「已转账」（银行流水号选填）、「转账失败」（原因必填）；
+// 已登记的行显示操作人、时间与流水号或原因。权限判断在命令层
+//（#1440），流水号与原因的校验在 core（控制字符、长度、非字符串），路由
+// 只做跨站检查、批次 id 形状与错误映射，不重复校验。
 // 完整银行账号只下发给财务：loader 经 loadFinancePayoutBatch
 //（app/operator/payout-batch.server）先过财务门禁（ADR 0006），headers 让
 // 页面与 .data 响应都不被缓存（同 photos.tsx）。
 // 明细页只显示建批时的户名快照，不显示 Worker 名（显示名另见 #1396）。
-import { Link, useLoaderData } from "react-router";
+import {
+  data,
+  Form,
+  Link,
+  useActionData,
+  useLoaderData,
+  useNavigation,
+} from "react-router";
 import type { Route } from "./+types/operator.payouts.$payoutId";
 
-import { t } from "../i18n";
+import { commandsFor } from "../auth/commands";
+import { requireOperator } from "../auth/session.server";
+import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
+import { isPlausibleId } from "../core/ids";
+import { getServerMarketplace } from "../core/marketplace.server";
+import type { PayoutLineOutcome, PayoutLineStatus } from "../core/ports";
+import {
+  isPayoutLineAlreadySettledError,
+  isPayoutLineNotFoundError,
+  isPayoutResultInputError,
+  MAX_BANK_REFERENCE_LENGTH,
+} from "../core/payout-result";
+import { readFormData } from "../form.server";
+import { t, userNameKey, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
+import { singleString } from "../operator/category-form";
 import { loadFinancePayoutBatch } from "../operator/payout-batch.server";
 import {
   PAYOUT_CODE,
   PAYOUT_PARTICULARS,
   payoutReference,
 } from "../operator/payout-file";
+import { rejectCrossSitePost } from "../http.server";
+import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardHeader, CardTitle } from "../ui/card";
 import { DataTable, type DataTableColumn } from "../ui/data-table";
 import { EmptyState } from "../ui/empty-state";
+import { Field, Input } from "../ui/field";
 import { Banknote } from "../ui/icons";
 import { PageHeader } from "../ui/page-header";
 
-/** loader 下发给组件的一行：金额与状态文案在服务端按语言拼好。 */
+/** 一行的转账结果登记（ADR 0015）：每行至多一条（payout_line_results 的
+ *  payout_line_id 唯一），操作人与时间的展示串在服务端拼好。 */
+type PayoutLineRecordView = {
+  outcome: PayoutLineOutcome;
+  /** 操作人显示名：userNameKey 的静态映射，不查库（同 operator.payouts.tsx）。 */
+  operatorName: string;
+  /** 登记时间（已格式化）。 */
+  at: string;
+  bankReference?: string;
+  reason?: string;
+};
+
+/** loader 下发给组件的一行：金额、状态与登记信息的文案在服务端按语言拼好。 */
 type PayoutBatchLineView = {
   id: string;
   lineNo: number;
@@ -38,7 +78,10 @@ type PayoutBatchLineView = {
   /** 带 NZ$ 前缀的展示串。 */
   amount: string;
   reference: string;
+  status: PayoutLineStatus;
   statusLabel: string;
+  /** 登记记录；待转账的行没有。 */
+  record?: PayoutLineRecordView;
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -47,6 +90,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     params.payoutId,
   );
   const lang = await getLang(request);
+  // loadFinancePayoutBatch 不返回会话用户：再取一次（同一个 cookie，财务
+  // 门禁已经过了），登记记录走财务命令。查库次数固定，不逐行查。
+  const user = await requireOperator(request, "finance");
+  const records = await commandsFor(
+    user,
+    getServerMarketplace(),
+  ).listPayoutLineResults(payout.id);
+  const recordByLineId = new Map(
+    records.map((record) => [record.payoutLineId, record]),
+  );
   return {
     lang,
     id: payout.id,
@@ -54,23 +107,156 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     at: formatDateTime(payout.at, lang),
     lines: [...lines]
       .sort((a, b) => a.lineNo - b.lineNo)
-      .map(
-        (line): PayoutBatchLineView => ({
+      .map((line): PayoutBatchLineView => {
+        const record = recordByLineId.get(line.id);
+        return {
           id: line.id,
           lineNo: line.lineNo,
           accountName: line.accountName,
           accountNumber: line.accountNumber,
           amount: formatNzd(line.amount, lang),
           reference: payoutReference(payout.seq, line.lineNo),
+          status: line.status,
           statusLabel: t(lang, `operator.payouts.lineStatus.${line.status}`),
-        }),
-      ),
+          ...(record === undefined
+            ? {}
+            : {
+                record: {
+                  outcome: record.outcome,
+                  operatorName: t(lang, userNameKey(record.operatorId)),
+                  at: formatDateTime(record.at, lang),
+                  ...(record.bankReference === undefined
+                    ? {}
+                    : { bankReference: record.bankReference }),
+                  ...(record.reason === undefined
+                    ? {}
+                    : { reason: record.reason }),
+                },
+              }),
+        };
+      }),
     // 与 CSV 一致：合计只算批次行（旧批次没有批次行时为 0）。
     total: formatNzd(
       lines.reduce((sum, line) => sum + line.amount, 0),
       lang,
     ),
   };
+}
+
+/** action 返回的错误码，组件按它选固定文案
+ *  （operator.payoutBatch.error.*）。不回显用户填的原文（ADR 0013）。 */
+const RECORD_ERRORS = [
+  "reasonRequired",
+  "invalidInput",
+  "alreadyRecorded",
+] as const;
+
+type RecordError = (typeof RECORD_ERRORS)[number];
+
+type RecordActionResult = { error: RecordError };
+
+function isRecordError(value: unknown): value is RecordError {
+  return (
+    typeof value === "string" &&
+    (RECORD_ERRORS as readonly string[]).includes(value)
+  );
+}
+
+/** actionData 过了序列化，error 只能当 unknown 读：先确认是带已知错误码的
+ *  对象，字典外的值（正常不会出现）回落到无提示，不让页面 500（同
+ *  operator.payouts.tsx 的 #226）。 */
+function recordErrorOf(actionData: unknown): RecordError | undefined {
+  if (
+    typeof actionData !== "object" ||
+    actionData === null ||
+    !("error" in actionData)
+  ) {
+    return undefined;
+  }
+  const error: unknown = actionData.error;
+  return isRecordError(error) ? error : undefined;
+}
+
+function recordErrorMessage(lang: Lang, error: RecordError): string {
+  switch (error) {
+    case "reasonRequired":
+      return t(lang, "operator.payoutBatch.error.reasonRequired");
+    case "invalidInput":
+      return t(lang, "operator.payoutBatch.error.invalidInput");
+    case "alreadyRecorded":
+      return t(lang, "operator.payoutBatch.error.alreadyRecorded");
+  }
+}
+
+export async function action({ request, params }: Route.ActionArgs) {
+  // 检查顺序固定：跨站 → 权限 → 批次 id → 表单 → core，任何拒绝都发生在
+  // 写库之前。403 / 404 要 throw 交给 root ErrorBoundary：return 裸 Response
+  // 会变成 actionData，组件里取属性就 500（#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  const user = await requireOperator(request, "finance");
+  // 传给命令层的批次 id 必须是形状合法的字符串：core 只在 payoutId 不是
+  // undefined 时核对「行属于这个批次」，缺失时不能让它透传（#1440 验收提醒）。
+  const payoutId = params.payoutId;
+  if (typeof payoutId !== "string" || !isPlausibleId(payoutId)) {
+    throw data(null, { status: 404 });
+  }
+  const form = await readFormData(request);
+  // intent 严格取值：恰好一个值且完全相等，空串、大小写变体、重复键、File
+  // 一律 400（batch-* 全批登记在 #1442）。
+  const intents = form.getAll("intent");
+  const rawIntent = intents.length === 1 ? intents[0] : undefined;
+  let outcome: PayoutLineOutcome;
+  if (rawIntent === "line-paid") {
+    outcome = "paid";
+  } else if (rawIntent === "line-failed") {
+    outcome = "failed";
+  } else {
+    return data({ error: "invalidInput" } satisfies RecordActionResult, {
+      status: 400,
+    });
+  }
+  // 表单里取不到的字段是 null，转成 undefined：core 只把 undefined 当没填，
+  // null 会被判成非字符串。lineId 取不到同样交给 core 判 invalid_line。
+  const reason = singleString(form, "reason") ?? undefined;
+  try {
+    await commandsFor(user, getServerMarketplace()).recordPayoutLineResult(
+      payoutId,
+      {
+        lineId: singleString(form, "lineId") ?? undefined,
+        outcome,
+        bankReference: singleString(form, "reference") ?? undefined,
+        reason,
+      },
+    );
+  } catch (error) {
+    if (isPayoutResultInputError(error)) {
+      // 「转账失败」没填原因单独提示原因必填；其余（流水号或原因含控制
+      // 字符 / 超长 / 非字符串、lineId 形状不对、已转账带了原因）都是输入不合法。
+      const reasonMissing =
+        error.code === "invalid_reason" && (reason ?? "").trim() === "";
+      return data(
+        {
+          error: reasonMissing ? "reasonRequired" : "invalidInput",
+        } satisfies RecordActionResult,
+        { status: 400 },
+      );
+    }
+    // 行不存在或不属于这个批次：404（不从错误类型上暴露别的批次的行）。
+    if (isPayoutLineNotFoundError(error)) {
+      throw data(null, { status: 404 });
+    }
+    // 这一行已经登记过（含两次提交的后到者）：账本与登记表都没动。
+    if (isPayoutLineAlreadySettledError(error)) {
+      return data({ error: "alreadyRecorded" } satisfies RecordActionResult, {
+        status: 409,
+      });
+    }
+    throw error;
+  }
+  return data(null);
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -86,8 +272,148 @@ export function headers() {
   return { "Cache-Control": "private, no-store" };
 }
 
+/** 待转账的行的两个登记表单（#1441）：「已转账」只收流水号，「转账失败」
+ *  只收原因——已转账带原因 core 判 400，所以两个表单互不放对方的字段。 */
+function RecordForms({
+  line,
+  lang,
+  submittingLineId,
+}: {
+  line: PayoutBatchLineView;
+  lang: Lang;
+  /** 正在提交的表单带来的 lineId；没有表单在提交时是 null。 */
+  submittingLineId: string | null;
+}) {
+  // 提交中的那一行按钮转圈，其余待转账行的按钮禁用，防重复提交。
+  const busy = submittingLineId === line.id;
+  const disabled = submittingLineId !== null;
+  const savingLabel = t(lang, "operator.payoutBatch.record.saving");
+  return (
+    <div className="flex min-w-72 flex-col gap-3">
+      <Form method="post" className="flex flex-col gap-1">
+        <input type="hidden" name="intent" value="line-paid" />
+        <input type="hidden" name="lineId" value={line.id} />
+        <Field label={t(lang, "operator.payoutBatch.record.referenceInput")}>
+          {(control) => (
+            <span className="flex gap-2">
+              <Input
+                {...control}
+                name="reference"
+                type="text"
+                maxLength={MAX_BANK_REFERENCE_LENGTH}
+                autoComplete="off"
+                className="min-w-0"
+              />
+              <Button
+                type="submit"
+                className="shrink-0"
+                loading={busy}
+                loadingLabel={savingLabel}
+                disabled={disabled}
+              >
+                {t(lang, "operator.payoutBatch.record.paid")}
+              </Button>
+            </span>
+          )}
+        </Field>
+      </Form>
+      <Form method="post" className="flex flex-col gap-1">
+        <input type="hidden" name="intent" value="line-failed" />
+        <input type="hidden" name="lineId" value={line.id} />
+        <Field label={t(lang, "operator.payoutBatch.record.reason")}>
+          {(control) => (
+            <span className="flex gap-2">
+              <Input
+                {...control}
+                name="reason"
+                type="text"
+                maxLength={MAX_REJECTION_REASON_LENGTH}
+                autoComplete="off"
+                className="min-w-0"
+              />
+              <Button
+                type="submit"
+                variant="secondary"
+                className="shrink-0"
+                loading={busy}
+                loadingLabel={savingLabel}
+                disabled={disabled}
+              >
+                {t(lang, "operator.payoutBatch.record.failed")}
+              </Button>
+            </span>
+          )}
+        </Field>
+      </Form>
+    </div>
+  );
+}
+
+/** 已登记的行：操作人、时间，以及流水号（已转账）或原因（转账失败）。 */
+function LineRecord({
+  record,
+  lang,
+}: {
+  record: PayoutLineRecordView;
+  lang: Lang;
+}) {
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-sm">
+      <dt className="whitespace-nowrap text-muted-foreground">
+        {t(lang, "operator.payoutBatch.record.operator")}
+      </dt>
+      <dd>{record.operatorName}</dd>
+      <dt className="whitespace-nowrap text-muted-foreground">
+        {t(lang, "operator.payoutBatch.record.at")}
+      </dt>
+      <dd>{record.at}</dd>
+      {record.bankReference !== undefined ? (
+        <>
+          <dt className="whitespace-nowrap text-muted-foreground">
+            {t(lang, "operator.payoutBatch.record.reference")}
+          </dt>
+          <dd className="break-all font-mono">{record.bankReference}</dd>
+        </>
+      ) : null}
+      {record.reason !== undefined ? (
+        <>
+          <dt className="whitespace-nowrap text-muted-foreground">
+            {t(lang, "operator.payoutBatch.record.reason")}
+          </dt>
+          <dd className="break-words">{record.reason}</dd>
+        </>
+      ) : null}
+    </dl>
+  );
+}
+
+/** 登记列的单元格：已登记的行显示登记信息；待转账的行是两个登记表单。 */
+function renderRecord(
+  line: PayoutBatchLineView,
+  lang: Lang,
+  submittingLineId: string | null,
+) {
+  if (line.record !== undefined) {
+    return <LineRecord record={line.record} lang={lang} />;
+  }
+  if (line.status === "pending") {
+    return (
+      <RecordForms line={line} lang={lang} submittingLineId={submittingLineId} />
+    );
+  }
+  return null;
+}
+
 export default function OperatorPayoutBatchPage() {
   const { lang, id, seq, at, lines, total } = useLoaderData<typeof loader>();
+  const error = recordErrorOf(useActionData<typeof action>());
+  const message =
+    error === undefined ? undefined : recordErrorMessage(lang, error);
+  // 有表单在提交时带得出它属于哪一行（表单里的 lineId），那一行的按钮
+  // 转圈；没有表单在提交、或值不是字符串时是 null。
+  const submittedLineId = useNavigation().formData?.get("lineId");
+  const submittingLineId =
+    typeof submittedLineId === "string" ? submittedLineId : null;
 
   const columns: DataTableColumn<PayoutBatchLineView>[] = [
     {
@@ -138,6 +464,11 @@ export default function OperatorPayoutBatchPage() {
       header: t(lang, "operator.payouts.lineStatus.header"),
       render: (line) => line.statusLabel,
     },
+    {
+      key: "record",
+      header: t(lang, "operator.payoutBatch.column.record"),
+      render: (line) => renderRecord(line, lang, submittingLineId),
+    },
   ];
 
   return (
@@ -168,6 +499,11 @@ export default function OperatorPayoutBatchPage() {
           </>
         }
       />
+      {/* 登记被拒的固定文案（原因必填 / 输入不合法 / 已登记过），不回显
+          用户填的原文（ADR 0013）。 */}
+      {message !== undefined ? (
+        <Alert tone="destructive">{message}</Alert>
+      ) : null}
       <Card>
         <CardHeader>
           <CardTitle>{t(lang, "operator.payoutBatch.lines.title")}</CardTitle>

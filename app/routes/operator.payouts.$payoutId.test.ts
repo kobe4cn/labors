@@ -27,8 +27,10 @@ import {
   payoutRouteState as state,
   resetPayoutRouteState,
 } from "../test/payout-routes";
+import type { Payout } from "../core/ports";
 import { formatDateTime } from "../i18n/datetime";
 import { formatNzd } from "../i18n/money";
+import { workerEarnings } from "../worker/earnings";
 
 vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
 vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
@@ -547,5 +549,252 @@ describe("不存在的批次与非法 id：404", () => {
       expect(statusOf(caught)).toBe(404);
     }
     expect(getPayoutBatch).not.toHaveBeenCalled();
+  });
+});
+
+// ---- 逐行登记转账结果（#1441，ADR 0015）：action 契约 --------------------
+// 检查顺序：跨站 → 财务门禁 → 批次 id 形状 → 表单 → core。放行后登记成功；
+// 被拒的提交（400 / 404 / 409 / 403）批次行、账本分录、登记记录都不变。
+
+type RecordEntrance = {
+  name: string;
+  /** 不带 .data 后缀的地址：未登录跳登录页后要回来的位置。 */
+  path: (payoutId: string) => string;
+  url: (payoutId: string) => string;
+};
+
+const RECORD_ENTRANCES: readonly RecordEntrance[] = [
+  {
+    name: "明细页 POST",
+    path: (payoutId) => `/operator/payouts/${payoutId}`,
+    url: (payoutId) => `http://x/operator/payouts/${payoutId}`,
+  },
+  {
+    name: "明细页 .data POST",
+    path: (payoutId) => `/operator/payouts/${payoutId}`,
+    url: (payoutId) => `http://x/operator/payouts/${payoutId}.data`,
+  },
+];
+
+/** action 的请求参数（写法同 operator.payouts.test.ts 的 actionArgs）：
+ *  POST，Origin 默认同站，noOrigin 供「只带外站 Referer」的用例去掉它。
+ *  payoutId 单独收：形状非法、非字符串的用例要原样塞进 params。 */
+function recordArgs(
+  payoutId: unknown,
+  headers: Record<string, string> = {},
+  options: { url?: string; noOrigin?: boolean; body?: BodyInit } = {},
+): PageRoute.ActionArgs {
+  const base: Record<string, string> = options.noOrigin
+    ? {}
+    : { Origin: "http://x" };
+  return {
+    request: new Request(
+      options.url ?? `http://x/operator/payouts/${String(payoutId)}`,
+      {
+        method: "post",
+        headers: { ...base, ...headers },
+        ...(options.body === undefined ? {} : { body: options.body }),
+      },
+    ),
+    params: { payoutId },
+    context: {},
+  } as PageRoute.ActionArgs;
+}
+
+/** 逐行登记的表单体（multipart，Request 构造器自动设 Content-Type）。
+ *  键值对按顺序追加：重复键直接写两遍，非字符串值传 File。 */
+function recordForm(...entries: [string, string | File][]): FormData {
+  const form = new FormData();
+  for (const [key, value] of entries) {
+    form.append(key, value);
+  }
+  return form;
+}
+
+/** action 成功时返回的是 data(null)（DataWithResponseInit）：取它的 data。 */
+function actionDataOf(result: unknown): unknown {
+  return (result as { data: unknown }).data;
+}
+
+/** Worker 的「已打款累计」：收入页 workerEarnings 的同一份计算
+ *  （PAIDOUT 余额）。 */
+async function paidTotalOf(workerId: string): Promise<number> {
+  const repo = state.repo!;
+  const earnings = workerEarnings(
+    workerId,
+    await repo.listAssignments(),
+    await repo.listLedgerEntries(),
+    await repo.listPayouts(),
+  );
+  return earnings.paidTotal;
+}
+
+/** 一次取齐「不该变」的三样：全部批次行（含状态）、账本分录、登记记录。 */
+async function payoutSnapshot(): Promise<string> {
+  const repo = state.repo!;
+  const [lines, ledger, results] = await Promise.all([
+    repo.listPayoutLines(),
+    repo.listLedgerEntries(),
+    repo.listPayoutLineResults(),
+  ]);
+  return JSON.stringify({ lines, ledger, results });
+}
+
+/** 再建一批（seedTwoLineBatch 之后）：给 worker-2 再入一单并执行 Payout。 */
+async function secondBatch(): Promise<Payout> {
+  const routes = await loadRoutes();
+  await acceptedJob(routes.getServerMarketplace(), "worker-2", 3_000);
+  await routes.getServerMarketplace().runPayout("operator-1");
+  const second = (await state.repo!.listPayouts()).find(
+    (payout) => payout.seq === 2,
+  );
+  if (second === undefined) {
+    throw new Error("第二批没有建出来");
+  }
+  return second;
+}
+
+describe("/operator/payouts/:payoutId 逐行登记：财务登记成功", () => {
+  it("已转账（带流水号）：该行变已转账，账本记 PAYOUT_PENDING → PAIDOUT，登记记录带操作人与流水号，该 Worker 的已打款累计增加这一行的金额", async () => {
+    const { cookie, batchPage, getServerMarketplace, payout, batch } =
+      await seedTwoLineBatch();
+    const line = batch.lines[0]!;
+    expect(line.status).toBe("pending");
+    expect(await paidTotalOf("worker-1")).toBe(0);
+
+    const result = await batchPage.action(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordForm(["intent", "line-paid"], ["lineId", line.id], ["reference", "  TX123  "]) },
+      ),
+    );
+
+    expect(actionDataOf(result)).toBeNull();
+    const after = (await getServerMarketplace().getPayoutBatch(payout.id))!;
+    expect(after.lines.map((row) => row.status)).toEqual(["paid", "pending"]);
+    expect(await state.repo!.listPayoutLineResults()).toEqual([
+      {
+        id: expect.any(String),
+        payoutLineId: line.id,
+        outcome: "paid",
+        bankReference: "TX123",
+        operatorId: "operator-1",
+        at: PAYOUT_ROUTE_NOW,
+      },
+    ]);
+    // 账本：这一行的 PAYOUT_PENDING 转成 PAIDOUT，金额 = 行金额；没有别的分录。
+    expect(
+      (await state.repo!.listLedgerEntries()).slice(-1),
+    ).toEqual([
+      expect.objectContaining({
+        from: "PAYOUT_PENDING:worker-1",
+        to: "PAIDOUT:worker-1",
+        amount: line.amount,
+        at: PAYOUT_ROUTE_NOW,
+      }),
+    ]);
+    expect(await paidTotalOf("worker-1")).toBe(line.amount);
+    expect(await paidTotalOf("worker-2")).toBe(0);
+
+    // 明细页：已登记的行下发登记信息（操作人、时间、流水号），待转账的行没有。
+    const data = await batchPage.loader(pageArgs(payout.id, cookie));
+    expect(data.lines.map((row) => [row.status, row.statusLabel])).toEqual([
+      ["paid", "Transferred"],
+      ["pending", "Pending transfer"],
+    ]);
+    expect(data.lines[0]!.record).toEqual({
+      outcome: "paid",
+      operatorName: "Operator 1",
+      at: formatDateTime(PAYOUT_ROUTE_NOW, "en"),
+      bankReference: "TX123",
+    });
+    expect(data.lines[1]).not.toHaveProperty("record");
+  });
+
+  it("已转账不带流水号：照样登记成功，登记记录上没有 bankReference 键", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+
+    const result = await batchPage.action(
+      recordArgs(payout.id, { Cookie: cookie }, { body: recordForm(["intent", "line-paid"], ["lineId", batch.lines[1]!.id]) }),
+    );
+
+    expect(actionDataOf(result)).toBeNull();
+    const stored = (await state.repo!.listPayoutLineResults())[0]!;
+    expect(stored).toMatchObject({
+      payoutLineId: batch.lines[1]!.id,
+      outcome: "paid",
+      operatorId: "operator-1",
+    });
+    expect(stored).not.toHaveProperty("bankReference");
+    expect(stored).not.toHaveProperty("reason");
+    expect(await paidTotalOf("worker-2")).toBe(batch.lines[1]!.amount);
+    expect(await paidTotalOf("worker-1")).toBe(0);
+  });
+
+  it("转账失败（带原因）：该行变转账失败，账本记 PAYOUT_PENDING → PAYABLE 退回应付，登记记录带原因，已打款累计不变", async () => {
+    const { cookie, batchPage, getServerMarketplace, payout, batch } =
+      await seedTwoLineBatch();
+    const line = batch.lines[0]!;
+
+    const result = await batchPage.action(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { body: recordForm(["intent", "line-failed"], ["lineId", line.id], ["reason", "  Account closed  "]) },
+      ),
+    );
+
+    expect(actionDataOf(result)).toBeNull();
+    const after = (await getServerMarketplace().getPayoutBatch(payout.id))!;
+    expect(after.lines.map((row) => row.status)).toEqual(["failed", "pending"]);
+    expect(await state.repo!.listPayoutLineResults()).toEqual([
+      {
+        id: expect.any(String),
+        payoutLineId: line.id,
+        outcome: "failed",
+        reason: "Account closed",
+        operatorId: "operator-1",
+        at: PAYOUT_ROUTE_NOW,
+      },
+    ]);
+    expect(
+      (await state.repo!.listLedgerEntries()).slice(-1),
+    ).toEqual([
+      expect.objectContaining({
+        from: "PAYOUT_PENDING:worker-1",
+        to: "PAYABLE:worker-1",
+        amount: line.amount,
+        at: PAYOUT_ROUTE_NOW,
+      }),
+    ]);
+    // 失败不是打款：已打款累计仍是 0。
+    expect(await paidTotalOf("worker-1")).toBe(0);
+
+    const data = await batchPage.loader(pageArgs(payout.id, cookie));
+    // en 的行状态文案不动（票只改 zh-CN 的「失败」→「转账失败」）。
+    expect(data.lines[0]!.statusLabel).toBe("Failed");
+    expect(data.lines[0]!.record).toEqual({
+      outcome: "failed",
+      operatorName: "Operator 1",
+      at: formatDateTime(PAYOUT_ROUTE_NOW, "en"),
+      reason: "Account closed",
+    });
+  });
+
+  it(".data 请求与页面请求行为一致：登记成功", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+    const data = RECORD_ENTRANCES[1]!;
+
+    const result = await batchPage.action(
+      recordArgs(
+        payout.id,
+        { Cookie: cookie },
+        { url: data.url(payout.id), body: recordForm(["intent", "line-paid"], ["lineId", batch.lines[0]!.id]) },
+      ),
+    );
+
+    expect(actionDataOf(result)).toBeNull();
+    expect(await paidTotalOf("worker-1")).toBe(batch.lines[0]!.amount);
   });
 });
