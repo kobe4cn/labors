@@ -1,7 +1,10 @@
-// /operator/disputes/:assignmentId 渲染测试（#1211，Dispute 7b/10）：
-// 六个区块标题按 <h2>、空态文案按元素、照片按 <img> 的 src 断言；en /
-// zh-CN 两套文案；有数据时空态不出现（否定断言前先断言目标存在且唯一，
-// #1101）。裁决状态区块（#1212）的行按 <dt>/<dd> 断言并切出区块范围。
+// /operator/disputes/:assignmentId 渲染测试（#1211，Dispute 7b/10；
+// #1293 加资金类裁决表单与裁决内容行）：六个区块标题按 <h2>、空态文案
+// 按元素、照片按 <img> 的 src 断言；en / zh-CN 两套文案；有数据时空态
+// 不出现（否定断言前先断言目标存在且唯一，#1101）。裁决状态区块
+// （#1212）的行按 <dt>/<dd> 断言并切出区块范围；表单只在可提交状态
+//（disputed 且未裁决）出现，拆分预览经 hydrationData 的 actionData
+// 回填（400 / 409 后保留用户输入，同 requester.jobs.new.render）。
 // 写法照 app/routes/operator.disputes.render.test.tsx
 //（createRoutesStub + hydrationData），布局与页面两层一起挂进 stub。
 import { renderToStaticMarkup } from "react-dom/server";
@@ -13,9 +16,11 @@ import OperatorDisputeEvidencePage from "./operator.disputes.$assignmentId";
 import type { Lang } from "../i18n";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
 import type { DisputeRulingStatus } from "../operator/dispute-evidence";
+import type { DisputeVerdictKind } from "../core/dispute";
 
 // 与 operator.disputes.$assignmentId.tsx loader 下发的结构一致（日期、
-// 金额、发送人已在服务端拼好；照片只有 /photos/<ref> 的 src）。
+// 金额、发送人已在服务端拼好；照片只有 /photos/<ref> 的 src；拆分基数
+// 是原始 Cents，由页面格式化）。
 type LoaderData = {
   lang: Lang;
   assignmentId: string;
@@ -23,11 +28,16 @@ type LoaderData = {
   status: AssignmentStatus;
   ruling: {
     status: DisputeRulingStatus;
+    reworkOrdered: boolean;
     submittedBy: string | null;
     submittedAt: string | null;
     confirmedBy: string | null;
     confirmedAt: string | null;
+    verdictKind: DisputeVerdictKind | null;
+    workerBps: number | null;
   };
+  canSubmitVerdict: boolean;
+  splitBase: number | null;
   evidence: {
     photos: Array<{ src: string }>;
     note: string;
@@ -49,7 +59,7 @@ type LoaderData = {
   chat: Array<{ id: string; sender: string; body: string; sentAt: string }>;
 };
 
-/** 有完整数据的视图：裁决已结案、两次打回（第二次没有旧照片快照）、一条已批准 Variation。 */
+/** 有完整数据的视图：裁决已结案（全付 Worker）、两次打回（第二次没有旧照片快照）、一条已批准 Variation。 */
 const FULL: LoaderData = {
   lang: "en",
   assignmentId: "asg-1",
@@ -57,11 +67,16 @@ const FULL: LoaderData = {
   status: "disputed",
   ruling: {
     status: "resolved",
+    reworkOrdered: false,
     submittedBy: "Operator 1",
     submittedAt: "14 Dec, 13:30",
     confirmedBy: "Operator 1",
     confirmedAt: "14 Dec, 15:00",
+    verdictKind: "payWorker",
+    workerBps: null,
   },
+  canSubmitVerdict: false,
+  splitBase: 22_000,
   evidence: {
     photos: [{ src: "/photos/redone-1" }, { src: "/photos/redone-2" }],
     note: "Redone as requested.",
@@ -105,7 +120,7 @@ const FULL: LoaderData = {
 
 /** 六个区块全空的视图：没有 Dispute 记录、没有消息（第二次打回自动进
     disputed、还没人建记录的正常形态，#1211 验收标准 1）——裁决状态
-    未裁决，没有提交 / 确认留痕。 */
+    未裁决，没有提交 / 确认留痕；状态非 disputed，不出表单。 */
 function emptyData(lang: Lang): LoaderData {
   return {
     lang,
@@ -114,16 +129,31 @@ function emptyData(lang: Lang): LoaderData {
     status: "rejected",
     ruling: {
       status: "none",
+      reworkOrdered: false,
       submittedBy: null,
       submittedAt: null,
       confirmedBy: null,
       confirmedAt: null,
+      verdictKind: null,
+      workerBps: null,
     },
+    canSubmitVerdict: false,
+    splitBase: null,
     evidence: null,
     rejections: [],
     variations: [],
     dispute: null,
     chat: [],
+  };
+}
+
+/** 可提交状态（disputed 且未裁决）的视图：表单出现的前提条件全齐。 */
+function submittableData(lang: Lang): LoaderData {
+  return {
+    ...emptyData(lang),
+    status: "disputed",
+    canSubmitVerdict: true,
+    splitBase: 22_000,
   };
 }
 
@@ -135,7 +165,7 @@ function rulingSection(html: string, heading: string): string {
   return html.slice(start, next === -1 ? html.length : next);
 }
 
-function renderPage(data: LoaderData): string {
+function renderPage(data: LoaderData, actionData?: unknown): string {
   const Stub = createRoutesStub([
     {
       id: "routes/operator",
@@ -158,6 +188,13 @@ function renderPage(data: LoaderData): string {
           "routes/operator": { lang: data.lang, userId: "user-1", isFinance: false },
           "routes/operator.disputes.$assignmentId": data,
         },
+        ...(actionData === undefined
+          ? {}
+          : {
+              actionData: {
+                "routes/operator.disputes.$assignmentId": actionData,
+              },
+            }),
       }}
     />,
   );
@@ -258,10 +295,13 @@ describe("裁决状态区块（#1212，只读）", () => {
       ...FULL,
       ruling: {
         status: "pendingFinance",
+        reworkOrdered: false,
         submittedBy: "Operator 2",
         submittedAt: "14 Dec, 13:30",
         confirmedBy: null,
         confirmedAt: null,
+        verdictKind: null,
+        workerBps: null,
       },
     });
     const section = rulingSection(html, "Ruling status");
@@ -279,10 +319,13 @@ describe("裁决状态区块（#1212，只读）", () => {
       lang: "zh-CN",
       ruling: {
         status: "reworkOrdered",
+        reworkOrdered: true,
         submittedBy: "运营 1",
         submittedAt: "2026年12月14日 14:30",
         confirmedBy: null,
         confirmedAt: null,
+        verdictKind: null,
+        workerBps: null,
       },
     });
     const section = rulingSection(html, "裁决状态");
@@ -302,6 +345,142 @@ describe("裁决状态区块（#1212，只读）", () => {
     expect(section).not.toContain("<dl");
     expect(section).not.toContain("提交人");
     expect(section).not.toContain("确认人");
+  });
+});
+
+describe("裁决内容与资金类裁决表单（#1293）", () => {
+  // 裁决内容行：提交过裁决的两种状态（待确认 / 已结案）显示裁的是什么。
+  it("已结案（全付 Worker）：裁决内容行显示「Pay worker in full」", () => {
+    const html = renderPage(FULL);
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toMatch(/<dt[^>]*>Ruling<\/dt>/);
+    expect(section).toMatch(/<dd[^>]*>Pay worker in full<\/dd>/);
+  });
+
+  it("拆分裁决（zh-CN）：裁决内容显示比例（12.34%）", () => {
+    const html = renderPage({
+      ...FULL,
+      lang: "zh-CN",
+      ruling: {
+        status: "pendingFinance",
+        reworkOrdered: false,
+        submittedBy: "运营 2",
+        submittedAt: "2026年12月14日 13:30",
+        confirmedBy: null,
+        confirmedAt: null,
+        verdictKind: "split",
+        workerBps: 1_234,
+      },
+    });
+    const section = rulingSection(html, "裁决状态");
+
+    expect(section).toMatch(/<dt[^>]*>裁决内容<\/dt>/);
+    expect(section).toContain(">按比例拆分 · 工人份额 12.34%</dd>");
+  });
+
+  it("escalate 回 disputed 仍未裁决：reworkOrdered 提示行出现", () => {
+    const base = submittableData("en");
+    const html = renderPage({
+      ...base,
+      ruling: { ...base.ruling, reworkOrdered: true },
+    });
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toContain(">Not ruled</p>");
+    expect(section).toContain(
+      "This dispute was sent back for rework before",
+    );
+  });
+
+  it("可提交状态：表单出现，三个资金类选项是 required radio，没有默认选中", () => {
+    const html = renderPage(submittableData("en"));
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toContain(">Money ruling</legend>");
+    expect(section).toContain(">Pay worker in full</span>");
+    expect(section).toContain(">Refund requester in full</span>");
+    expect(section).toContain(">Split by percentage</span>");
+    for (const kind of ["payWorker", "refundRequester", "split"]) {
+      expect(section).toMatch(
+        new RegExp(`<input type="radio"[^>]*name="intent" value="${kind}"`),
+      );
+    }
+    // 还没选：没有 checked；拆分的百分比字段按需出现（未选时不下发）。
+    expect(section).not.toContain("checked=");
+    expect(section).not.toContain('name="workerPercent"');
+    expect(section).toContain(">Submit ruling</button>");
+  });
+
+  it("待确认 / 已结案 / 非 disputed 状态：表单不出现（先断言裁决区块存在）", () => {
+    for (const data of [
+      FULL,
+      {
+        ...FULL,
+        ruling: { ...FULL.ruling, status: "pendingFinance" as const },
+      },
+      emptyData("en"),
+    ]) {
+      const html = renderPage(data);
+      expect(html).toContain(">Ruling status</h2>");
+      expect(html).not.toContain('type="radio"');
+      expect(html).not.toContain(">Submit ruling</button>");
+    }
+  });
+
+  it("拆分基数读不到：即使可提交也不出表单（不拿 undefined 算账）", () => {
+    const html = renderPage({ ...submittableData("en"), splitBase: null });
+
+    expect(html).toContain(">Ruling status</h2>");
+    expect(html).not.toContain('type="radio"');
+  });
+
+  it("选了拆分（409 回填）：百分比保留「30」，预览三行金额按元素出现", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "conflict",
+      echo: { intent: "split", workerPercent: "30" },
+    });
+    const section = rulingSection(html, "Ruling status");
+
+    // 回填：radio 选中、输入值保留；冲突提示按元素出现（409）。
+    expect(section).toMatch(
+      /<input type="radio"[^>]*name="intent" checked="" value="split"/,
+    );
+    expect(section).toMatch(/name="workerPercent"[^>]*value="30"/);
+    expect(section).toContain("This dispute has already been ruled on");
+    // 预览三行：基数 / Worker / Requester，与确认时落账本同一算式
+    //（22000 × 30% → 6600 / 15400）。
+    expect(section).toContain(">Split base</dt>");
+    expect(section).toContain(">NZ$220.00</dd>");
+    expect(section).toContain(">Worker receives</dt>");
+    expect(section).toContain(">NZ$66.00</dd>");
+    expect(section).toContain(">Refunded to requester</dt>");
+    expect(section).toContain(">NZ$154.00</dd>");
+  });
+
+  it("百分比不合法（400 回填）：字段错误就近显示且 aria-invalid，不预览金额", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "invalid_percent",
+      echo: { intent: "split", workerPercent: "３０" },
+    });
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toMatch(/value="３０"/);
+    expect(section).toContain('aria-invalid="true"');
+    expect(section).toContain(
+      "Enter the worker share as a percentage more than 0 and less than 100",
+    );
+    expect(section).not.toContain(">NZ$");
+  });
+
+  it("invalid_kind（400 回填）：表单级 Alert，不回显选中的 radio", () => {
+    const html = renderPage(submittableData("en"), {
+      error: "invalid_kind",
+    });
+    const section = rulingSection(html, "Ruling status");
+
+    expect(section).toContain("Choose one of the three money rulings.");
+    expect(section).not.toContain("checked=");
   });
 });
 

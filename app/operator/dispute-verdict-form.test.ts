@@ -1,0 +1,229 @@
+// app/operator/dispute-verdict-form.ts 的纯函数（#1293，Dispute 8b/10）：
+// 百分比输入 → bps 的解析（parseWorkerPercent，恶意输入类别必须全拒）、
+// 拆分预览的金额拆法（splitPreview，对照 core 的 disputeSettlementEntries
+// ——页面预览与确认时落账本是同一条规则）、可提交判定
+//（canSubmitVerdict，disputed 且未裁决才出表单）。路由接线与门禁在
+// app/routes/operator.disputes.$assignmentId.test.ts。
+import { describe, expect, it } from "vitest";
+
+import {
+  disputeSettlementEntries,
+  type DisputeRecord,
+  parseWorkerBps,
+} from "../core/dispute";
+import { parseWorkerPercent, splitPreview } from "./dispute-verdict-form";
+import { canSubmitVerdict } from "./dispute-verdict-form";
+import {
+  controlChars,
+  emptyAndLong,
+  nonAsciiLookalikes,
+  nonStrings,
+} from "../test/malicious-inputs";
+import type { Assignment, Job } from "../core/ports";
+
+const NOW = new Date("2026-12-14T08:00:00.000Z");
+
+function buildJob(price: number): Job {
+  return {
+    id: "job-1",
+    requesterId: "req-1",
+    title: "Fix the fence",
+    description: { text: "Fix the fence", lang: "en" },
+    price,
+    timeWindow: { start: NOW, end: new Date(NOW.getTime() + 3_600_000) },
+    status: "grabbed",
+    publishedAt: NOW,
+  };
+}
+
+function buildAssignment(variations: Assignment["variations"]) {
+  return {
+    id: "asg-1",
+    jobId: "job-1",
+    workerId: "wk-1",
+    requesterId: "req-1",
+    status: "disputed" as const,
+    grabbedAt: NOW,
+    variations,
+    rejections: [],
+  } satisfies Assignment;
+}
+
+describe("parseWorkerPercent", () => {
+  it("合法百分比换算成整数 bps：30 → 3000、12.34 → 1234、0.01 → 1、99.99 → 9999", () => {
+    expect(parseWorkerPercent("30")).toBe(3_000);
+    expect(parseWorkerPercent("12.34")).toBe(1_234);
+    expect(parseWorkerPercent("0.01")).toBe(1);
+    expect(parseWorkerPercent("99.99")).toBe(9_999);
+    expect(parseWorkerPercent("30.5")).toBe(3_050);
+    expect(parseWorkerPercent("30.50")).toBe(3_050);
+  });
+
+  it.each([
+    { label: "0（应改用全退）", value: "0" },
+    { label: "0.00（等于 0）", value: "0.00" },
+    { label: "100（应改用全付）", value: "100" },
+    { label: "100.00（等于 100）", value: "100.00" },
+    { label: "负数 -1", value: "-1" },
+    { label: "超出上限 100.01", value: "100.01" },
+    { label: "三位小数 1.234", value: "1.234" },
+    { label: "全角数字 ３０", value: "３０" },
+    { label: "全角小数点 ３０．５", value: "３０．５" },
+  ])("非法百分比返回 null：$label", ({ value }) => {
+    expect(parseWorkerPercent(value)).toBeNull();
+  });
+
+  it.each(controlChars)("$label：null", ({ value }) => {
+    expect(parseWorkerPercent(value)).toBeNull();
+  });
+
+  it.each(nonAsciiLookalikes)("$label：null", ({ value }) => {
+    expect(parseWorkerPercent(value)).toBeNull();
+  });
+
+  it.each(emptyAndLong)("$label：null", ({ value }) => {
+    expect(parseWorkerPercent(value)).toBeNull();
+  });
+
+  // nonStrings 是为字符串字段设计的用例集：全部原样使用（parseWorkerPercent
+  // 的入参是 unknown，表单层拿不到非字符串，但纯函数必须自己挡）。
+  it.each(nonStrings)("$label：null", ({ value }) => {
+    expect(parseWorkerPercent(value)).toBeNull();
+  });
+
+  // 去掉检查就变红：typeof 挡非字符串、parseNzdToCents 挡格式、
+  // parseWorkerBps 挡范围——三段任一删掉都有对应用例变红。
+  it("0 / 10000 的范围检查来自 parseWorkerBps（1–9999）", () => {
+    expect(parseWorkerBps(1)).toBe(1);
+    expect(parseWorkerBps(9_999)).toBe(9_999);
+  });
+});
+
+describe("splitPreview", () => {
+  // 预览与确认时落账本同一条拆法：同一基数与比例下，splitPreview 的
+  // Worker / Requester 金额必须等于 disputeSettlementEntries 里
+  // PAYABLE / REQUESTER 两条分录（金额为 0 的分录不输出，见各用例）。
+  function entriesFor(base: number, bps: number) {
+    return disputeSettlementEntries({
+      kind: "split",
+      workerBps: bps,
+      job: buildJob(base),
+      assignment: buildAssignment([]),
+      at: NOW,
+    });
+  }
+
+  it("22000 × 30%：Worker 6600、Requester 15400，与账本分录一致", () => {
+    const preview = splitPreview(22_000, 3_000);
+    expect(preview).toEqual({ workerCents: 6_600, requesterCents: 15_400 });
+
+    const entries = entriesFor(22_000, 3_000);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 6_600],
+      ["REQUESTER:req-1", 15_400],
+    ]);
+  });
+
+  it("向下取整到分、余数归 Requester：1 bps × 22000 → Worker 2、Requester 21998", () => {
+    const preview = splitPreview(22_000, 1);
+    expect(preview).toEqual({ workerCents: 2, requesterCents: 21_998 });
+
+    const entries = entriesFor(22_000, 1);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 2],
+      ["REQUESTER:req-1", 21_998],
+    ]);
+  });
+
+  it("小数部分 ≥ 0.5 也向下取整（不是四舍五入）：3 bps × 22000 = 6.6 → Worker 6、Requester 21994", () => {
+    const preview = splitPreview(22_000, 3);
+    expect(preview).toEqual({ workerCents: 6, requesterCents: 21_994 });
+
+    const entries = entriesFor(22_000, 3);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 6],
+      ["REQUESTER:req-1", 21_994],
+    ]);
+  });
+
+  it("恰好 .5 也向下取整：50% × 99 = 49.5 → Worker 49、Requester 50", () => {
+    const preview = splitPreview(99, 5_000);
+    expect(preview).toEqual({ workerCents: 49, requesterCents: 50 });
+
+    const entries = entriesFor(99, 5_000);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 49],
+      ["REQUESTER:req-1", 50],
+    ]);
+  });
+
+  it("Worker 份额取整为 0 时预览照实显示 0（落账本时该分录不输出）", () => {
+    // 基数 99 × 1 bps：floor(99/10000) = 0，core 只输出给 Requester 的
+    // 那条；预览把 0 照实显示出来，两边合计仍等于基数。
+    const preview = splitPreview(99, 1);
+    expect(preview).toEqual({ workerCents: 0, requesterCents: 99 });
+
+    const entries = entriesFor(99, 1);
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["REQUESTER:req-1", 99],
+    ]);
+  });
+
+  it("含已批准 Variation 的基数：拆分基数含已批准的补付", () => {
+    const base = 22_000 + 2_550;
+    const preview = splitPreview(base, 5_000);
+    expect(preview).toEqual({
+      workerCents: Math.floor(base / 2),
+      requesterCents: base - Math.floor(base / 2),
+    });
+
+    const entries = disputeSettlementEntries({
+      kind: "split",
+      workerBps: 5_000,
+      job: buildJob(22_000),
+      assignment: buildAssignment([
+        {
+          amount: 2_550,
+          status: "approved",
+          note: { text: "Extra room", lang: "en" },
+          proposedAt: NOW,
+          respondedAt: NOW,
+        },
+      ]),
+      at: NOW,
+    });
+    expect(entries.map((entry) => [entry.to, entry.amount])).toEqual([
+      ["PAYABLE:wk-1", 12_275],
+      ["REQUESTER:req-1", 12_275],
+    ]);
+  });
+});
+
+describe("canSubmitVerdict", () => {
+  function record(fields: Partial<DisputeRecord> = {}): DisputeRecord {
+    return { assignmentId: "asg-1", jobId: "job-1", photoRefs: [], ...fields };
+  }
+
+  it("disputed 且未裁决：true（Rework 后经 escalate 回到 disputed、仍未裁决也是 true）", () => {
+    expect(canSubmitVerdict("disputed", "none")).toBe(true);
+  });
+
+  it("disputed 但已有裁决（待确认 / 已结案 / 已要求 Rework）：false", () => {
+    expect(canSubmitVerdict("disputed", "pendingFinance")).toBe(false);
+    expect(canSubmitVerdict("disputed", "resolved")).toBe(false);
+    expect(canSubmitVerdict("disputed", "reworkOrdered")).toBe(false);
+  });
+
+  it("未裁决但 Assignment 不是 disputed：false", () => {
+    for (const status of [
+      "grabbed",
+      "checkedIn",
+      "evidenceSubmitted",
+      "rejected",
+      "accepted",
+      "withdrawn",
+    ] as const) {
+      expect(canSubmitVerdict(status, "none")).toBe(false);
+    }
+  });
+});

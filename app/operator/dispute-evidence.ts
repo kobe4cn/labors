@@ -1,12 +1,17 @@
 // 运营后台 Dispute 证据页的数据拼装（#1211，Dispute 7b/10；#1212 加裁决
-// 状态区块）：把一条 Assignment 的历史——裁决状态、完工证据、每次打回
+// 状态区块；#1293 加裁决内容与拆分基数）：把一条 Assignment 的历史——裁决状态、完工证据、每次打回
 // （含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、聊天
 // 记录——拼成只读视图，供 /operator/disputes/:assignmentId。不做成
 // .server.ts：路由测试要注入内存替身。日期与金额保持原始值（Date /
 // Cents），由路由 loader 按语言格式化（本模块不认识语言，写法同
 // app/operator/job-detail.ts）。
 import type { Chat } from "../core/chat";
-import type { DisputeRecord, Disputes } from "../core/dispute";
+import type {
+  DisputeRecord,
+  Disputes,
+  DisputeVerdictKind,
+} from "../core/dispute";
+import { workerPayableOnAcceptance } from "../core/payable";
 import type { Cents } from "../core/money";
 import type {
   Assignment,
@@ -18,7 +23,7 @@ import type {
 
 export type DisputeEvidenceRepo = Pick<
   Repository,
-  "getAssignment" | "getJobTitles"
+  "getAssignment" | "getJob" | "getJobTitles"
 >;
 
 /** 证据页需要的两个门面方法：Dispute 记录与聊天记录。 */
@@ -85,14 +90,21 @@ export type DisputeRulingStatus =
  * 裁决状态区块：状态名，以及三种有裁决的状态的提交人 / 确认人与时刻
  * （人用 id，路由再按用户文案键翻译；none 时不带这几行，页面不渲染）。
  * 已要求 Rework 的提交人 / 提交时间是打回的留痕（Rework 不写裁决字段，
- * 不动钱）。
+ * 不动钱）。`verdictKind` / `workerBps` 是已提交的资金类裁决内容（#1293：
+ * 待确认 / 已结案时页面显示裁的是什么）；`reworkOrdered` 是「这单曾要求
+ * Rework」的标记——escalate 回 disputed、仍未裁决时状态名是未裁决，
+ * 页面靠它说明为什么还要终裁。
  */
 export interface DisputeRulingView {
   status: DisputeRulingStatus;
+  reworkOrdered: boolean;
   submittedBy?: string;
   submittedAt?: Date;
   confirmedBy?: string;
   confirmedAt?: Date;
+  verdictKind?: DisputeVerdictKind;
+  /** 拆分比例（基点）；只有 verdictKind === "split" 时有值。 */
+  workerBps?: number;
 }
 
 /**
@@ -100,12 +112,15 @@ export interface DisputeRulingView {
  * 会一直保留，所以先判结案、再判资金类裁决、最后才看 Rework：
  * `resolvedAt` 有值 → 已结案；`verdictKind` 有值且 `confirmedAt` 为空 →
  * 待财务确认；`reworkOrderedAt` 有值且没有 `verdictKind` → 已要求
- * Rework；其余（包括没有记录）→ 未裁决。`DisputeVerdictKind` 的类型和
+ * Rework——但 Assignment 已经 escalate 回 disputed 时不算（escalate 不写
+ * Dispute 记录，reworkOrderedAt 一直留着），按未裁决处理，页面照常出
+ * 资金类裁决表单（#1293 审查）；其余（包括没有记录）→ 未裁决。`DisputeVerdictKind` 的类型和
  * DB 约束都允许 "rework"，但代码从不写入，这里按字面归入资金类判断，
  * 不另做特殊处理。
  */
 export function disputeRulingStatus(
   record: DisputeRecord | undefined,
+  assignmentStatus: AssignmentStatus,
 ): DisputeRulingStatus {
   if (record === undefined) {
     return "none";
@@ -118,7 +133,8 @@ export function disputeRulingStatus(
   }
   if (
     record.reworkOrderedAt !== undefined &&
-    record.verdictKind === undefined
+    record.verdictKind === undefined &&
+    assignmentStatus !== "disputed"
   ) {
     return "reworkOrdered";
   }
@@ -126,24 +142,34 @@ export function disputeRulingStatus(
 }
 
 /** 记录 → 裁决区块：none 不带人与时刻，其余按状态取对应的留痕字段。 */
-function rulingView(record: DisputeRecord | undefined): DisputeRulingView {
-  const status = disputeRulingStatus(record);
+function rulingView(
+  record: DisputeRecord | undefined,
+  assignmentStatus: AssignmentStatus,
+): DisputeRulingView {
+  const status = disputeRulingStatus(record, assignmentStatus);
+  const reworkOrdered = record?.reworkOrderedAt !== undefined;
   if (record === undefined || status === "none") {
-    return { status };
+    return { status, reworkOrdered };
   }
   if (status === "reworkOrdered") {
     return {
       status,
+      reworkOrdered,
       submittedBy: record.reworkOrderedBy,
       submittedAt: record.reworkOrderedAt,
     };
   }
   return {
     status,
+    reworkOrdered,
     submittedBy: record.submittedBy,
     submittedAt: record.submittedAt,
     confirmedBy: record.confirmedBy,
     confirmedAt: record.confirmedAt,
+    ...(record.verdictKind !== undefined
+      ? { verdictKind: record.verdictKind }
+      : {}),
+    ...(record.workerBps !== undefined ? { workerBps: record.workerBps } : {}),
   };
 }
 
@@ -160,6 +186,13 @@ export interface DisputeEvidence {
   dispute?: DisputeStatementView;
   /** ChatStore 按插入顺序返回，即时间顺序；空数组显示空态。 */
   chat: ChatMessageView[];
+  /**
+   * 拆分基数（#1293）：workerPayableOnAcceptance（Job 价格 + 已批准
+   * Variation），页面拆分预览与确认时落账本用同一个基数。Job 读不到
+   * （脏数据，外键下不该发生）时 undefined——表单不下发（fail-closed，
+   * 不拿 undefined 算账）。
+   */
+  splitBase?: Cents;
 }
 
 /**
@@ -184,12 +217,19 @@ export async function loadDisputeEvidence(
     deps.disputes.get(assignmentId),
   ]);
   const titles = await deps.repo.getJobTitles([assignment.jobId]);
+  // Job 只在拆分基数这一处用：读不到（脏数据）时 splitBase 不下发，
+  // 表单不出现，页面其余区块照常（不 500）。
+  const job = await deps.repo.getJob(assignment.jobId);
   return {
     assignmentId: assignment.id,
     jobId: assignment.jobId,
     title: titles.get(assignment.jobId) ?? assignment.jobId,
     status: assignment.status,
-    ruling: rulingView(record),
+    ruling: rulingView(record, assignment.status),
+    splitBase:
+      job === undefined
+        ? undefined
+        : workerPayableOnAcceptance(job.price, assignment.variations),
     evidence:
       assignment.evidence === undefined
         ? undefined

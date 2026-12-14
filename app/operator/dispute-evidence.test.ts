@@ -283,6 +283,7 @@ describe("loadDisputeEvidence", () => {
     expect(noRecord!.dispute).toBeUndefined();
     // 没有记录也是未裁决。
     expect(noRecord!.ruling.status).toBe("none");
+    expect(noRecord!.ruling.reworkOrdered).toBe(false);
 
     // ensure 惰性建出的空记录：没有发起人、没有说明、没有照片。
     await disputes.ensure(withEmptyRecord.id);
@@ -336,6 +337,9 @@ describe("loadDisputeEvidence", () => {
     expect(result!.ruling.submittedAt).toEqual(NOW);
     expect(result!.ruling.confirmedBy).toBeUndefined();
     expect(result!.ruling.confirmedAt).toBeUndefined();
+    // reworkOrdered 标记：页面靠它说明这单曾要求 Rework（#1293）。
+    expect(result!.ruling.reworkOrdered).toBe(true);
+    expect(result!.ruling.verdictKind).toBeUndefined();
   });
 
   it("资金类裁决经财务确认：ruling 为已结案，下发提交人 / 提交时刻与确认人 / 确认时刻", async () => {
@@ -359,11 +363,78 @@ describe("loadDisputeEvidence", () => {
 
     expect(result!.ruling).toEqual({
       status: "resolved",
+      reworkOrdered: false,
       submittedBy: "operator-2",
       submittedAt: NOW,
       confirmedBy: "operator-1",
       confirmedAt: NOW,
+      verdictKind: "payWorker",
     });
+  });
+
+  it("提交拆分裁决：ruling 下发 verdictKind 与 workerBps，状态待财务确认（#1293）", async () => {
+    const assignment = await seedAssignment({ status: "disputed" });
+    const { viewer, chat, disputes } = await depsFor();
+    await disputes.submitMoneyVerdict("operator-2", assignment.id, {
+      kind: "split",
+      workerBps: 1_234,
+    });
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.ruling.status).toBe("pendingFinance");
+    expect(result!.ruling.verdictKind).toBe("split");
+    expect(result!.ruling.workerBps).toBe(1_234);
+  });
+
+  it("拆分基数：Job 价格加已批准 Variation（#1293）", async () => {
+    const assignment = await seedAssignment({
+      status: "disputed",
+      variations: [
+        {
+          amount: 2_550,
+          status: "approved",
+          note: en("Extra room"),
+          proposedAt: NOW,
+          respondedAt: NOW,
+        },
+        {
+          amount: 1_000,
+          status: "pending",
+          note: en("One more room than described."),
+          proposedAt: NOW,
+        },
+      ],
+    });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    // 22000 + 已批准 2550 = 24550；pending 的不算。
+    expect(result!.splitBase).toBe(24_550);
+  });
+
+  it("Job 读不到（脏数据）：splitBase 不下发，其余区块照常", async () => {
+    const assignment = await seedAssignment({ status: "disputed", jobId: "job-gone" });
+    const { viewer, chat, disputes } = await depsFor();
+
+    const result = await loadDisputeEvidence(
+      { repo, disputes, chat },
+      viewer,
+      assignment.id,
+    );
+
+    expect(result!.splitBase).toBeUndefined();
+    expect(result!.title).toBe(assignment.jobId);
+    expect(result!.status).toBe("disputed");
   });
 
   it("Job 标题查不到（脏数据）：回落 jobId，不抛错", async () => {
@@ -388,10 +459,10 @@ describe("disputeRulingStatus", () => {
   }
 
   it("没有记录、或只有基本字段的空记录：未裁决（none）", () => {
-    expect(disputeRulingStatus(undefined)).toBe("none");
-    expect(disputeRulingStatus(record())).toBe("none");
+    expect(disputeRulingStatus(undefined, "rejected")).toBe("none");
+    expect(disputeRulingStatus(record(), "rejected")).toBe("none");
     expect(
-      disputeRulingStatus(record({ raisedBy: "requester-1" })),
+      disputeRulingStatus(record({ raisedBy: "requester-1" }), "rejected"),
     ).toBe("none");
   });
 
@@ -408,6 +479,7 @@ describe("disputeRulingStatus", () => {
           confirmedAt: new Date("2026-12-14T01:00:00Z"),
           resolvedAt: new Date("2026-12-14T01:00:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("resolved");
   });
@@ -420,6 +492,7 @@ describe("disputeRulingStatus", () => {
           submittedBy: "operator-2",
           submittedAt: new Date("2026-12-13T23:30:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("pendingFinance");
   });
@@ -431,8 +504,23 @@ describe("disputeRulingStatus", () => {
           reworkOrderedBy: "operator-2",
           reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("reworkOrdered");
+  });
+
+  // #1293 审查：escalate 不写 Dispute 记录，reworkOrderedAt 一直留着；
+  // Assignment 已回到 disputed 时按未裁决判，页面才出终裁表单。
+  it("Rework 后 escalate 回 disputed、仍没有 verdictKind：未裁决（none）", () => {
+    expect(
+      disputeRulingStatus(
+        record({
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
+        }),
+        "disputed",
+      ),
+    ).toBe("none");
   });
 
   it("Rework 后又提交资金类裁决（reworkOrderedAt 与 verdictKind 都在、confirmedAt 空）：按资金类裁决判", () => {
@@ -445,6 +533,7 @@ describe("disputeRulingStatus", () => {
           submittedBy: "operator-1",
           submittedAt: new Date("2026-12-13T23:00:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("pendingFinance");
   });

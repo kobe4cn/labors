@@ -38,6 +38,32 @@ export default {
   "operator.disputeEvidence.ruling.confirmedBy": "Confirmed by",
   "operator.disputeEvidence.ruling.confirmedAt": "Confirmed at",
   "operator.disputeEvidence.ruling.empty": "—",
+  // Money verdict form (#1293): both general and finance operators may
+  // submit; finance confirms in a later ticket. Percent input is
+  // Worker's share, two decimal places at most.
+  "operator.disputeEvidence.ruling.verdict": "Ruling",
+  "operator.disputeEvidence.ruling.workerShare": "Worker share",
+  "operator.disputeEvidence.ruling.reworkHint":
+    "This dispute was sent back for rework before; the assignment is disputed again and still awaits a final ruling.",
+  "operator.disputeEvidence.form.kindLabel": "Money ruling",
+  "operator.disputeEvidence.form.kind.payWorker": "Pay worker in full",
+  "operator.disputeEvidence.form.kind.refundRequester":
+    "Refund requester in full",
+  "operator.disputeEvidence.form.kind.split": "Split by percentage",
+  "operator.disputeEvidence.form.workerPercent": "Worker share (%)",
+  "operator.disputeEvidence.form.workerPercentHelp":
+    "More than 0 and less than 100, up to two decimal places. The remainder goes to the requester. To pay or refund in full, choose the full option instead.",
+  "operator.disputeEvidence.form.preview.base": "Split base",
+  "operator.disputeEvidence.form.preview.worker": "Worker receives",
+  "operator.disputeEvidence.form.preview.requester": "Refunded to requester",
+  "operator.disputeEvidence.form.submit": "Submit ruling",
+  "operator.disputeEvidence.form.saving": "Submitting",
+  "operator.disputeEvidence.form.error.invalid_kind":
+    "Choose one of the three money rulings.",
+  "operator.disputeEvidence.form.error.invalid_percent":
+    "Enter the worker share as a percentage more than 0 and less than 100, with at most two decimal places.",
+  "operator.disputeEvidence.form.error.conflict":
+    "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",
