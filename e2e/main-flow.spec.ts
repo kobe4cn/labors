@@ -5814,7 +5814,9 @@ test.describe.serial("主链路", () => {
     await bankSave.click();
     await expect(page.getByText("Bank account saved.")).toBeVisible();
     await expect(mask).toHaveCount(1);
-    await expect(heading.locator("xpath=..").getByText("Test Worker", { exact: true })).toBeVisible();
+    await expect(
+      heading.locator("xpath=..").getByText("Test Worker", { exact: true }),
+    ).toBeVisible();
     await expect(accountNumber).toHaveValue("");
     // 完整账号的数字段不进页面：上面的可见断言等到 action 完成并重新
     // 加载之后才读整页源码（含序列化的 loaderData / actionData）。
