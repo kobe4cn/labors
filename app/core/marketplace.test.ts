@@ -6123,6 +6123,8 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
       isEvidenceRejectedError(rejected) ? rejected.code : undefined,
     ).toBe("capturedOutOfWindow");
     expect(photos.puts).toEqual([]);
+    // 被拒时不留写入：拍摄时间也不落库（核对在上传、推进状态之前）
+    expect((await marketplace.getAssignment(assignment.id))?.beforePhotoCapturedAt).toBeUndefined();
   });
 
   it("照片拍摄时间在两端边界放行（#409）", async () => {
@@ -6187,6 +6189,37 @@ describe("checkIn / submitCompletionEvidence / accept", () => {
     const read = await marketplace.getAssignment(assignment.id);
     expect(read?.evidence?.photoCapturedAt).toEqual(expected);
     expect(read?.evidence?.photoRefs).toHaveLength(expected.length);
+  });
+
+  it("Check-in 照片拍摄时间随 ref 存进 Assignment：beforePhotoCapturedAt 与 beforePhotoRefs 按下标一一对应、每一项是 Date（#412）", async () => {
+    const { marketplace, assignment } = await grabbedAssignment();
+
+    // 每张照片的拍摄时间都不同：按下标核对才抓得住错位。
+    // 没拨钟，有效期间是 [NOW − 10min, NOW + 10min]（#20 人工决定 Q2）
+    const first = new Date(NOW.getTime() + 60 * 1000);
+    const second = new Date(NOW.getTime() + 120 * 1000);
+    const checkedIn = await marketplace.checkIn("w1", assignment.id, {
+      beforePhotos: [
+        { data: new Uint8Array([1]), capturedAt: first },
+        { data: new Uint8Array([2]), capturedAt: second },
+      ],
+    });
+
+    const expected = [first, second];
+    expect(checkedIn.beforePhotoCapturedAt).toEqual(expected);
+    // 长度与 beforePhotoRefs 一一对应
+    expect(checkedIn.beforePhotoCapturedAt).toHaveLength(
+      checkedIn.beforePhotoRefs?.length ?? -1,
+    );
+    for (const at of checkedIn.beforePhotoCapturedAt ?? []) {
+      expect(at).toBeInstanceOf(Date);
+    }
+    // 读回的与提交时写入的一致（InMemory 经 copyAssignment 深拷贝）
+    const read = await marketplace.getAssignment(assignment.id);
+    expect(read?.beforePhotoCapturedAt).toEqual(expected);
+    expect(read?.beforePhotoCapturedAt).toHaveLength(
+      read?.beforePhotoRefs?.length ?? -1,
+    );
   });
 
   it("Rework 重交：photoCapturedAt 随新 photoRefs 整体覆盖，长度与值都是新的（#412）", async () => {
