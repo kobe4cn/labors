@@ -8,7 +8,7 @@
 // ref 都是同一个 404（不区分「无权」和「不存在」）。repository.server
 // 换成内存 fake + commitLogin 的写法同 app/routes/requester.jobs.$jobId.test.ts。
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -16,6 +16,17 @@ import type { Route } from "./+types/photos";
 
 import type { InMemoryDisputeStore } from "../core/dispute";
 import { InMemoryRepository } from "../core/fakes";
+import {
+  GIF_BYTES,
+  HTML_BYTES,
+  JPEG_BYTES,
+  PNG_BYTES,
+  SVG_BYTES,
+  WEBP_BYTES,
+  concat,
+  isobmffBytes,
+  utf8,
+} from "../test/photo-bytes";
 import {
   controlChars,
   emptyAndLong,
@@ -286,7 +297,8 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   it("本单 Worker（beforePhotoRef 引用）：200、原字节和 contentType，Cache-Control 私有不缓存", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
-    const bytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+    // 真 PNG：响应类型按魔数识别（#1369 拆 1/2），只有签名的头几个字节不够。
+    const bytes = PNG_BYTES;
     const ref = await routes.getServerPhotoStore().put(bytes, "image/png");
     await seedAssignment({ before: ref });
     const cookie = await routes.commitLogin(
@@ -548,6 +560,30 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     },
   );
 
+  it("打回照片没存 contentType（真实打回只写字节）：按魔数回 image/png + nosniff，原字节不变（#1369 拆 1/2）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    // 与 seedRejectedAndResubmitted 不同：不传 contentType，字节是真 PNG
+    // ——打回命令只把字节交给照片存储（Core 的 reject 不收 contentType）。
+    const rejectionRef = await routes!
+      .getServerPhotoStore()
+      .put(PNG_BYTES);
+    await seedAssignment({
+      rejections: [{ photoRefs: [rejectionRef] }],
+    });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "requester-1",
+    );
+
+    const response = await routes.loader(loadPhoto(rejectionRef, cookie));
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe("image/png");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(PNG_BYTES);
+  });
+
   it("未知但格式合法的 ref（当事人登录）：404", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
@@ -579,7 +615,7 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     expect(await catchStatus(routes, "not-a-ref", cookie)).toBe(404);
   });
 
-  it("没传 contentType 的照片回落到 application/octet-stream", async () => {
+  it("没传 contentType、字节也不是图片魔数的照片回落到 application/octet-stream", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
     const ref = await routes
@@ -943,7 +979,8 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
     ref: string;
     bytes: Uint8Array;
   }> {
-    const bytes = new Uint8Array([151, 152, 153]);
+    // 真 PNG：响应类型按魔数识别（#1369 拆 1/2）。
+    const bytes = PNG_BYTES;
     const ref = await routes!.getServerPhotoStore().put(bytes, "image/png");
     await state.repo!.createWorkerCredential({
       id: "wc-route-1",
@@ -1067,7 +1104,8 @@ describe("/photos/:ref loader：Dispute 说明照片", () => {
     ref: string;
     bytes: Uint8Array;
   }> {
-    const bytes = new Uint8Array([171, 172, 173]);
+    // 真 PNG：响应类型按魔数识别（#1369 拆 1/2）。
+    const bytes = PNG_BYTES;
     const ref = await routes!.getServerPhotoStore().put(bytes, "image/png");
     // 先物化 Dispute store（与 loader 用同一份单例），再造记录。
     routes!.getServerDisputes();
@@ -1299,6 +1337,134 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
     ).toBe(404);
     expect(getSpy).not.toHaveBeenCalled();
     expect(findSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1/2）", () => {
+  // 响应头的类型只看字节：打回照片写入时不带 contentType（改动前存下的
+  // 也一样），按魔数才认得出；存储里的 contentType 可能是伪造的，和魔数
+  // 对不上就不采信。magic number 的逐个品牌由
+  // app/core/photo-content-type.test.ts 覆盖，这里过一遍真实存储（磁盘
+  // 读回的是 Buffer）和响应头。
+  async function loadAsParty(bytes: Uint8Array, contentType?: string) {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes.getServerPhotoStore().put(bytes, contentType);
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const response = await routes.loader(loadPhoto(ref, cookie));
+    return { response, ref, cookie };
+  }
+
+  function expectHeaders(response: Response, contentType: string) {
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe(contentType);
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+  }
+
+  it.each([
+    { label: "PNG", bytes: PNG_BYTES, expected: "image/png" },
+    { label: "JPEG", bytes: JPEG_BYTES, expected: "image/jpeg" },
+    { label: "WebP", bytes: WEBP_BYTES, expected: "image/webp" },
+    { label: "HEIC", bytes: isobmffBytes("heic"), expected: "image/heic" },
+    { label: "HEIF", bytes: isobmffBytes("mif1"), expected: "image/heif" },
+  ])(
+    "没存 contentType 的 $label 字节：回 $expected + nosniff，原字节不变",
+    async ({ bytes, expected }) => {
+      const { response } = await loadAsParty(bytes);
+
+      expectHeaders(response, expected);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it.each([
+    { label: "GIF（不在白名单）", bytes: GIF_BYTES },
+    { label: "随机字节", bytes: utf8("not an image at all") },
+    { label: "空字节", bytes: new Uint8Array(0) },
+    { label: "HTML", bytes: HTML_BYTES },
+    { label: "SVG", bytes: SVG_BYTES },
+  ])(
+    "没存 contentType 的 $label 字节：回 application/octet-stream + nosniff",
+    async ({ bytes }) => {
+      const { response } = await loadAsParty(bytes);
+
+      expectHeaders(response, "application/octet-stream");
+    },
+  );
+
+  it.each([
+    { label: "HTML 字节存成 image/png", bytes: HTML_BYTES, stored: "image/png" },
+    { label: "HTML 字节存成 image/jpeg", bytes: HTML_BYTES, stored: "image/jpeg" },
+    { label: "HTML 字节存成 image/heic", bytes: HTML_BYTES, stored: "image/heic" },
+    { label: "SVG 字节存成 image/png", bytes: SVG_BYTES, stored: "image/png" },
+    { label: "SVG 字节存成 image/jpeg", bytes: SVG_BYTES, stored: "image/jpeg" },
+    { label: "GIF 字节存成 image/png", bytes: GIF_BYTES, stored: "image/png" },
+    {
+      label: "HTML 字节前面拼了半截 PNG 签名、存成 image/png",
+      bytes: concat(PNG_BYTES.subarray(0, 6), HTML_BYTES),
+      stored: "image/png",
+    },
+  ])(
+    "$label（存储的 contentType 是伪造的）：回 application/octet-stream + nosniff，原字节不变",
+    async ({ bytes, stored }) => {
+      const { response } = await loadAsParty(bytes, stored);
+
+      expectHeaders(response, "application/octet-stream");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  it("存储值与魔数不一致：回魔数识别的类型，不采信存储值", async () => {
+    const { response } = await loadAsParty(PNG_BYTES, "image/jpeg");
+
+    expectHeaders(response, "image/png");
+  });
+
+  it.each([
+    { label: "HEIC 字节存成 image/heif", bytes: isobmffBytes("heic"), stored: "image/heif" },
+    { label: "HEIF 字节存成 image/heic", bytes: isobmffBytes("mif1"), stored: "image/heic" },
+  ])("$label（heic / heif 同族）：原样回存储的 $stored", async ({ bytes, stored }) => {
+    const { response } = await loadAsParty(bytes, stored);
+
+    expectHeaders(response, stored);
+  });
+
+  it("ref 带伪造扩展名（.png / .html / .svg / .json 等）：404 且不读存储——类型不从 ref 或文件名来", async () => {
+    const photoDir = await stubDiskEnv();
+    routes = await loadRoutes();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(HTML_BYTES, "text/html");
+    await seedAssignment({ before: ref });
+    // 存储目录里真有带扩展名的「同名文件」（HTML 字节）也不读。
+    await writeFile(path.join(photoDir, `${ref}.html`), HTML_BYTES);
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "worker-1",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    for (const extension of [
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".webp",
+      ".heic",
+      ".html",
+      ".svg",
+      // 磁盘实现的 contentType 旁路文件也不能经路由读到。
+      ".json",
+    ]) {
+      expect(await catchStatus(routes, `${ref}${extension}`, cookie)).toBe(
+        404,
+      );
+    }
+    expect(getSpy).not.toHaveBeenCalled();
   });
 });
 

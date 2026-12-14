@@ -98,8 +98,9 @@ export function createMarketplaceContext(
 /**
  * Worker 上传的照片（#319）：字节 / 字符串是旧形式，contentType 缺省；
  * 对象形式带客户端 File.type 直通的 contentType——未校验的外部输入，
- * put 前过 safePhotoContentType 白名单，白名单外一律不存（读回回退
- * octet-stream）。打回照片（reject）不经 Worker 客户端上传，维持旧形式。
+ * put 前过 safePhotoContentType 白名单，白名单外一律不存（读回时按字节
+ * 魔数识别类型，见 photoResponseContentType）。打回照片（reject）不经
+ * Worker 客户端上传，维持旧形式。
  */
 export type PhotoUpload =
   | Uint8Array
