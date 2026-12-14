@@ -6349,6 +6349,93 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
     ]);
   });
 
+  // 翻译失败的回落（#1331，#1315 决定 B）：Translator 抛错时说明照常
+  // 下发原文、不留译文键，页面照常 200。阅读者必须是 zh-CN：同语言
+  //（en 读 en）直接返回、不调 Translator，断言会恒真。
+  it("Translator 抛错（zh-CN 阅读者）：页面照常 200，说明只下发原文、没有译文键；标题、完工说明、打回原因、说明各 warn 一次", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockTranslation.translator = {
+      translate: async () => {
+        throw new Error("boom");
+      },
+    };
+    try {
+      const { loader, commitLogin, marketplace } = await loadAssignment();
+      await seedWorkerRouteUsers(workerRouteState.repo!);
+      const disputed = await seedDisputedAssignment(marketplace);
+      await recordOwnStatement(disputed.id);
+      const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+      const langCookie = await serializeLangCookie("zh-CN");
+
+      // translateContent 把翻译失败收口成 undefined，loader 不往外抛
+      //（loader 正常返回即页面 200）。
+      const result = (await loader(
+        assignmentLoaderArgs(disputed.id, {
+          Cookie: `${cookie}; ${langCookie}`,
+        }),
+      )) as {
+        disputeView: unknown;
+        disputeStatement: unknown;
+        translatedTitle?: string;
+        evidence: { translatedNote?: string } | null;
+        lastRejection: { translatedReason?: string } | null;
+      };
+
+      expect(result.disputeView).toEqual({ kind: "awaiting" });
+      // toStrictEqual：译文缺省时不留 translated 键，写法同 #810。
+      expect(result.disputeStatement).toStrictEqual({ text: OWN_STATEMENT });
+      expect(result.translatedTitle).toBeUndefined();
+      expect(result.evidence!.translatedNote).toBeUndefined();
+      expect(result.lastRejection!.translatedReason).toBeUndefined();
+      // warn 每次失败都打、只打一行：四段内容各一次，文案只有错误类型
+      //（不带正文和错误 message）。
+      expect(warn).toHaveBeenCalledTimes(4);
+      for (const nth of [1, 2, 3, 4]) {
+        expect(warn).toHaveBeenNthCalledWith(
+          nth,
+          "内容翻译失败，显示原文（Error）",
+        );
+      }
+    } finally {
+      // 没有全局 restoreMocks：spy 自己还原，不漏到后面的用例。
+      warn.mockRestore();
+    }
+  });
+
+  // 串行 await 的锁定（#1331，#1330 验收的后续）：上面按 calls 顺序断言，
+  // 分不出「先把打回原因和说明的翻译都发出去、再挨个 await」。替身另记
+  // 同时在跑的请求数的最大值（能测出并发，见
+  // app/core/fakes/translation.test.ts），四段内容都要翻译时它恒为 1。
+  it("标题、完工说明、打回原因、Dispute 说明都要翻译：同时在跑的翻译请求最多 1 个（串行 await，#806）", async () => {
+    const translator = new RecordingTranslator();
+    mockTranslation.translator = translator;
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedAssignment(marketplace);
+    await recordOwnStatement(disputed.id);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+    const langCookie = await serializeLangCookie("zh-CN");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, {
+        Cookie: `${cookie}; ${langCookie}`,
+      }),
+    )) as { disputeStatement: unknown };
+
+    // 先确认四段内容都真的去翻了（计数才有意义），再断言没有并发。
+    expect(result.disputeStatement).toEqual({
+      text: OWN_STATEMENT,
+      translated: "[zh-CN] Hedges were not trimmed.",
+    });
+    expect(translator.calls).toEqual([
+      { text: "Garden tidy-up", toLang: "zh-CN" },
+      { text: "All done.", toLang: "zh-CN" },
+      { text: "Not clean.", toLang: "zh-CN" },
+      { text: OWN_STATEMENT, toLang: "zh-CN" },
+    ]);
+    expect(translator.maxInFlight).toBe(1);
+  });
+
   // 不是本人写的、来源不明的说明不下发：raisedBy 不是本人、记录没有
   // raisedBy 时用 store 层造（门面的 recordRaise 会先校验本单 Worker）。
   const OTHER_STATEMENT = "Someone else raised this dispute.";

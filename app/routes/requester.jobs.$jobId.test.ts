@@ -1150,6 +1150,59 @@ describe("/requester/jobs/:jobId loader：裁决状态（#824）", () => {
     expect(result.dispute).toEqual({ kind: "awaitingOperator" });
   });
 
+  // Worker 写了 Dispute 说明的单（#1331，#1315 决定 B）：说明只给写的
+  // Worker 本人看，Requester 页不下发——loader 数据里没有原文，也没有
+  // statement / raisedBy 键。zh-CN 阅读者一并锁定：这时 loader 会去翻
+  // 标题、描述，说明不在翻译之列。
+  const WORKER_STATEMENT = "Hedges were not trimmed.";
+
+  it.each(["en", "zh-CN"] as const)(
+    "有 Dispute 说明的 disputed 单（%s 阅读者）：仍 awaitingOperator，loader 数据不含说明原文、statement、raisedBy",
+    async (readerLang) => {
+      const translator = new RecordingTranslator();
+      mockTranslation.translator = translator;
+      const { requesterJobDetail, commitLogin, marketplace, disputes } =
+        await loadRoutes();
+      const { job, assignment } = await seedDisputedJob(marketplace);
+      await disputes.recordRaise("worker-1", assignment.id, {
+        statement: { text: WORKER_STATEMENT, lang: "en" },
+        photos: [],
+      });
+      // 先确认记录里确实有说明和发起人（否则「不下发」恒真），再断言
+      // loader 没有把它们带出来。
+      const record = await disputes.get(assignment.id);
+      expect(record?.raisedBy).toBe("worker-1");
+      expect(record?.statement).toEqual({
+        text: WORKER_STATEMENT,
+        lang: "en",
+      });
+      const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+      const langCookie =
+        readerLang === "zh-CN"
+          ? `; ${await serializeLangCookie("zh-CN")}`
+          : "";
+
+      const result = (await requesterJobDetail.loader(
+        getDetailLoaderArgs(job.id, { Cookie: `${cookie}${langCookie}` }),
+      )) as { jobId: string; dispute: DisputeData };
+
+      // 先确认读到的是这张单、且仍在等待裁决，再做「不包含」断言。
+      expect(result.jobId).toBe(job.id);
+      expect(result.dispute).toEqual({ kind: "awaitingOperator" });
+      const json = JSON.stringify(result);
+      expect(json).not.toContain(WORKER_STATEMENT);
+      expect(json).not.toContain("statement");
+      expect(json).not.toContain("raisedBy");
+      if (readerLang === "zh-CN") {
+        // zh-CN 阅读者确实走到了翻译（标题、描述），说明一次都没翻。
+        expect(translator.calls.length).toBeGreaterThan(0);
+        expect(translator.calls.map((call) => call.text)).not.toContain(
+          WORKER_STATEMENT,
+        );
+      }
+    },
+  );
+
   it("Rework 已下、Worker 还没返工（rejected + reworkOrderedAt）：reworkOrdered", async () => {
     const { requesterJobDetail, commitLogin, marketplace, disputes } =
       await loadRoutes();
