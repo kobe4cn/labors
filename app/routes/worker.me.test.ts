@@ -131,10 +131,22 @@ function smsForm(): FormData {
   return fd;
 }
 
+/** 收款银行账户表单（#1306）：与页面真实提交同形，可再 set 覆盖。 */
+function bankForm(
+  accountName = "Test Worker",
+  accountNumber = "12-3456-7654367-00",
+): FormData {
+  const fd = new FormData();
+  fd.set("intent", "bank-account");
+  fd.set("accountName", accountName);
+  fd.set("accountNumber", accountNumber);
+  return fd;
+}
+
 /** action 直接调用的返回形状（data() 的 TypedResponse）。 */
 type ActionData = {
   data: {
-    intent?: "profile" | "sms";
+    intent?: "profile" | "sms" | "bank";
     errors?: Record<string, string>;
     values?: Record<string, unknown>;
     saved?: boolean;
@@ -1080,6 +1092,116 @@ describe("/worker/me action：短信偏好（#651）", () => {
     // 不写库：种子资料原样。
     expect(await workerRouteState.repo!.getWorkerProfile("worker-1"))
       .toMatchObject({ radiusKm: 50 });
+  });
+});
+
+// 收款银行账户表单（#1306，ADR 0015）：/worker/me 的第三张独立表单，
+// action 按 intent=bank-account 分支。字段级格式 / 恶意输入在
+// app/worker/bank-account.test.ts，这里测路由契约：账号经
+// parseNzBankAccount 规范化后入库、loader / HTML / action 返回值只带掩码
+//（完整账号不出服务端）、非法输入 400 不写库也不回填账号、其他角色直接
+// POST 403 且不写库、userId 只取登录会话。
+describe("/worker/me：收款银行账户（#1306）", () => {
+  /** 完整账号里只有掩码打点盖住的那一段：下发数据 / HTML 里出现它就是
+   *  泄露。 */
+  const SECRET_DIGITS = "7654367";
+
+  /** loader 下发的银行账户形状：只有户名和掩码，没有完整账号。 */
+  type LoaderBank = {
+    bankAccount: { accountName: string; masked: string } | null;
+  };
+
+  it("提交户名和账号：存规范化后的账号、只回显掩码；再提交覆盖旧的（验收标准 1）", async () => {
+    const { loader, action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 没填过：下发 null。
+    const empty = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBank;
+    expect(empty.bankAccount).toBeNull();
+
+    // 表单里夹带的 userId 不认：只写当前登录的 Worker（验收标准 3）。
+    const fd = bankForm();
+    fd.set("userId", "requester-1");
+    const result = (await action(
+      meActionArgs(fd, { Cookie: cookie }),
+    )) as ActionData;
+
+    // 返回值只有 intent 与 saved（整个对象全等：账号不进 actionData）。
+    expect(result.data).toEqual({ intent: "bank", saved: true });
+    const stored = await workerRouteState.repo!.getWorkerBankAccount("worker-1");
+    expect(stored).toMatchObject({
+      userId: "worker-1",
+      accountName: "Test Worker",
+      // 原始输入是 2 位后缀，库里是规范化后的 3 位后缀。
+      accountNumber: "12-3456-7654367-000",
+    });
+    expect(stored!.updatedAt).toBeInstanceOf(Date);
+    expect(
+      await workerRouteState.repo!.getWorkerBankAccount("requester-1"),
+    ).toBeUndefined();
+
+    // 重新打开：只下发户名和掩码。
+    const reopened = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBank;
+    expect(reopened.bankAccount).toEqual({
+      accountName: "Test Worker",
+      masked: "12-••••-•••••67-00",
+    });
+
+    // 再提交新账号：覆盖旧的（空格分隔的写法同样规范化）。
+    const second = (await action(
+      meActionArgs(bankForm("T. Worker", "06 0901 1234567 02"), {
+        Cookie: cookie,
+      }),
+    )) as ActionData;
+    expect(second.data).toEqual({ intent: "bank", saved: true });
+    expect(
+      await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+    ).toMatchObject({
+      accountName: "T. Worker",
+      accountNumber: "06-0901-1234567-002",
+    });
+    const reopened2 = (await loader(
+      meLoaderArgs({ Cookie: cookie }),
+    )) as LoaderBank;
+    expect(reopened2.bankAccount).toEqual({
+      accountName: "T. Worker",
+      masked: "06-••••-•••••67-02",
+    });
+  });
+
+  it("三张表单互不覆盖：保存银行账户不动资料和短信偏好，反之亦然", async () => {
+    const { action, commitLogin } = await loadMe();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    // 先设好短信偏好。
+    const sms = smsForm();
+    sms.set("dailySmsLimit", "5");
+    await action(meActionArgs(sms, { Cookie: cookie }));
+    const profileBefore = await workerRouteState.repo!.getWorkerProfile("worker-1");
+
+    // 保存银行账户：资料整行不变。
+    await action(meActionArgs(bankForm(), { Cookie: cookie }));
+    expect(await workerRouteState.repo!.getWorkerProfile("worker-1")).toEqual(
+      profileBefore,
+    );
+
+    // 保存资料、保存短信偏好：银行账户不变。
+    const profile = validForm();
+    profile.set("radiusKm", "15");
+    await action(meActionArgs(profile, { Cookie: cookie }));
+    await action(meActionArgs(smsForm(), { Cookie: cookie }));
+    expect(
+      await workerRouteState.repo!.getWorkerBankAccount("worker-1"),
+    ).toMatchObject({
+      accountName: "Test Worker",
+      accountNumber: "12-3456-7654367-000",
+    });
   });
 });
 

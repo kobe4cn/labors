@@ -19,6 +19,12 @@
 // 两张表单共用本 action，按表单里的 intent 键分开（不新增路由），各自
 // 的 400 / saved 结果也带 intent，互不打乱回显。saveWorkerProfile 是整行
 // 覆盖，两支都先 getWorkerProfile 读出已有资料再合并保存。
+// #1306 起页尾另有「收款银行账户」表单卡片（ADR 0015）：第三张表单，
+// intent=bank-account。账号经 parseNzBankAccount 规范化后存进单独的表
+//（不经过 saveWorkerProfile）；完整账号是隐私数据，loader 只下发户名和
+// 掩码，action 的任何返回值都不带账号——loaderData / actionData 都会
+// 序列化进 HTML 和 .data 响应。
+import { useEffect, useState } from "react";
 import {
   Form,
   Link,
@@ -56,6 +62,12 @@ import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
+import {
+  MAX_BANK_ACCOUNT_NAME_LENGTH,
+  maskNzBankAccount,
+  parseBankAccountName,
+  parseNzBankAccount,
+} from "../worker/bank-account";
 import {
   MAX_PROFILE_TEXT_LENGTH,
   parseWorkerProfileForm,
@@ -109,6 +121,11 @@ type ReliabilityView = {
   >;
 };
 
+/** 收款银行账户表单的字段与错误码（#1306）：校验都在
+ *  app/worker/bank-account.ts，这里只把失败落到对应字段。 */
+type BankAccountField = "accountName" | "accountNumber";
+type BankAccountErrorCode = "invalidAccountName" | "invalidBankAccount";
+
 export async function loader({ request }: Route.LoaderArgs) {
   // 布局 loader 与页面 loader 并行跑，本页必须自己挡（app/routes.ts 注释）。
   const user = await requireRole(request, "worker");
@@ -118,14 +135,21 @@ export async function loader({ request }: Route.LoaderArgs) {
   const now = new Date();
   // #1160：tierForWorker 已顺带带回当前档的规则（#978），本页不再单独
   // 读一次 listTierRules。
-  const [profile, categories, assessment, credentials, reliabilityAssessment] =
-    await Promise.all([
-      repo.getWorkerProfile(user.id),
-      repo.listCategories(),
-      tierForWorker(repo, user.id, now),
-      repo.listWorkerCredentials(user.id),
-      getServerMarketplace().getReliability(user.id),
-    ]);
+  const [
+    profile,
+    categories,
+    assessment,
+    credentials,
+    reliabilityAssessment,
+    bankAccount,
+  ] = await Promise.all([
+    repo.getWorkerProfile(user.id),
+    repo.listCategories(),
+    tierForWorker(repo, user.id, now),
+    repo.listWorkerCredentials(user.id),
+    getServerMarketplace().getReliability(user.id),
+    repo.getWorkerBankAccount(user.id),
+  ]);
   const values: ProfileValues = {
     homeSuburb: profile?.homeSuburb ?? "",
     homeCity: profile?.homeCity ?? "",
@@ -193,6 +217,16 @@ export async function loader({ request }: Route.LoaderArgs) {
     // 服务端，标记的判定规则见 credentialAttention（#761）。
     credentialAttention: credentialAttention(credentials, now),
     profile: values,
+    // 收款银行账户（#1306，ADR 0015）：只下发户名和掩码。完整账号是
+    // 隐私数据，只有财务路由和导出能读，不进 loaderData（它会被序列化
+    // 进 HTML 和 .data 响应）。
+    bankAccount:
+      bankAccount === undefined
+        ? null
+        : {
+            accountName: bankAccount.accountName,
+            masked: maskNzBankAccount(bankAccount.accountNumber),
+          },
     // 只把启用的 Category 给表单：停用的不渲染复选框，已存 id 自然不勾
     // （票面）。显示名在服务端拼好（同 operator.categories）。
     categories: categories
@@ -216,10 +250,11 @@ export async function action({ request }: Route.ActionArgs) {
   const form = await readFormData(request);
   // intent 严格取值（getAll：重复键 / File / 未知值一律 400，写法同
   // operator.categories.$categoryId 的停用分支）：不提交 intent 是原有
-  // 资料表单，"sms-preferences" 是短信偏好表单（#651）。伪造 intent 的
-  // 表单不能落进任何一个保存分支。
+  // 资料表单，"sms-preferences" 是短信偏好表单（#651），
+  // "bank-account" 是收款银行账户表单（#1306）。伪造 intent 的表单不能
+  // 落进任何一个保存分支。
   const intents = form.getAll("intent");
-  let intent: "profile" | "sms-preferences";
+  let intent: "profile" | "sms-preferences" | "bank-account";
   if (intents.length === 0) {
     intent = "profile";
   } else if (
@@ -227,8 +262,50 @@ export async function action({ request }: Route.ActionArgs) {
     intents[0] === "sms-preferences"
   ) {
     intent = "sms-preferences";
+  } else if (intents.length === 1 && intents[0] === "bank-account") {
+    intent = "bank-account";
   } else {
     return data(null, { status: 400 });
+  }
+
+  // 收款银行账户分支（#1306，ADR 0015）：两个输入各自校验，任一失败就
+  // 400、不写库。不读也不写 WorkerProfile（资料表单是整行覆盖保存）；
+  // userId 只取登录会话，表单里夹带的不认——仓库层不查角色，靠上面的
+  // requireRole("worker") 挡其他角色。
+  if (intent === "bank-account") {
+    const accountName = parseBankAccountName(form.get("accountName"));
+    const accountNumber = parseNzBankAccount(form.get("accountNumber"));
+    if (!accountName.ok || !accountNumber.ok) {
+      const errors: Partial<Record<BankAccountField, BankAccountErrorCode>> =
+        {};
+      if (!accountName.ok) {
+        errors.accountName = "invalidAccountName";
+      }
+      if (!accountNumber.ok) {
+        errors.accountNumber = "invalidBankAccount";
+      }
+      // 返回值会进 HTML：只回填户名，不回填账号——原始输入也不是规范
+      // 账号，不该整串回到页面上。
+      const rawName = form.get("accountName");
+      return data(
+        {
+          intent: "bank" as const,
+          errors,
+          values: { accountName: typeof rawName === "string" ? rawName : "" },
+        },
+        { status: 400 },
+      );
+    }
+    await repo.saveWorkerBankAccount(
+      {
+        userId: user.id,
+        accountName: accountName.value,
+        accountNumber: accountNumber.value,
+      },
+      new Date(),
+    );
+    // 成功后框架默认重验证 loader，页面显示掩码。
+    return data({ intent: "bank" as const, saved: true });
   }
 
   // 短信偏好分支：先校验再查资料（没有资料没法合并保存，见下），全程
@@ -309,19 +386,23 @@ export default function WorkerMePage() {
     reliability,
     profile,
     categories,
+    bankAccount,
     credentialAttention: attention,
   } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting =
     navigation.state === "submitting" && navigation.formMethod === "POST";
-  // 两张表单各自的提交中：带 intent=sms-preferences 的是短信偏好表单，
-  // 否则是资料表单（写法同 operator.categories.$categoryId 的两分支）。
+  // 三张表单各自的提交中：带 intent=sms-preferences 的是短信偏好表单，
+  // 带 intent=bank-account 的是银行账户表单，都不带的是资料表单（写法同
+  // operator.categories.$categoryId 的两分支）。
   const submittingSms =
     submitting && navigation.formData?.get("intent") === "sms-preferences";
-  const submittingProfile = submitting && !submittingSms;
+  const submittingBank =
+    submitting && navigation.formData?.get("intent") === "bank-account";
+  const submittingProfile = submitting && !submittingSms && !submittingBank;
 
-  // action 的结果先按 intent 收窄（#651 起两张表单共用 action，互不打乱
+  // action 的结果先按 intent 收窄（#651 起多张表单共用 action，互不打乱
   // 回显）：各自的 400（errors + values）回填用户输入；首次进入 / 保存
   // 成功后用 loader 的当前资料（成功后 loader 重验证，值与刚保存的一致）。
   // intent 非法时 data 是 null，先排掉再取键。
@@ -341,6 +422,29 @@ export default function WorkerMePage() {
     actionData != null &&
     actionData.intent === "sms" &&
     "profileRequired" in actionData;
+  const bankFailure =
+    actionData != null && actionData.intent === "bank" && "errors" in actionData
+      ? actionData
+      : undefined;
+  const bankSaved =
+    actionData != null && actionData.intent === "bank" && "saved" in actionData;
+
+  // 银行账户表单（#1306，ADR 0015）：400 只回填户名，账号输入框不回填
+  //（完整账号不下发）。账号框是受控的，保存成功后清掉 Worker 刚敲的
+  // 原串——此后页面上只有掩码；useActionData 每次提交都给新对象，连着
+  // 保存两次也各清一次。
+  const bankErrors: Partial<Record<BankAccountField, BankAccountErrorCode>> =
+    bankFailure?.errors ?? {};
+  const bankErrorFor = (field: BankAccountField): string | undefined => {
+    const code = bankErrors[field];
+    return code === undefined ? undefined : t(lang, `worker.me.error.${code}`);
+  };
+  const [draftAccountNumber, setDraftAccountNumber] = useState("");
+  useEffect(() => {
+    if (bankSaved) {
+      setDraftAccountNumber("");
+    }
+  }, [actionData, bankSaved]);
 
   // 资料表单的回填：400 时用提交值，否则 loader 的当前资料（两种形状
   // 都有资料表单的五个字段；短信三项只来自 loader，见 smsFilled）。
@@ -597,11 +701,89 @@ export default function WorkerMePage() {
           </div>
         </Card>
       </Form>
+      {/* 收款银行账户（#1306，ADR 0015）：与另外两张表单分开提交。完整
+          账号不下发——已存的账户只显示户名和掩码，账号输入框不回填，
+          要改就整串重填。 */}
+      <Form method="post">
+        <input type="hidden" name="intent" value="bank-account" />
+        <Card>
+          <CardTitle>{t(lang, "worker.me.bank.section")}</CardTitle>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(lang, "worker.me.bank.description")}
+          </p>
+          {bankAccount === null ? (
+            <p className="mt-4 text-sm text-muted-foreground">
+              {t(lang, "worker.me.bank.none")}
+            </p>
+          ) : (
+            <div className="mt-4 border-t border-border pt-4">
+              <p className="text-sm font-medium">
+                {t(lang, "worker.me.bank.current")}
+              </p>
+              <dl className="mt-2 grid gap-4 sm:grid-cols-2">
+                <TierStat
+                  label={t(lang, "worker.me.bank.field.accountName")}
+                  value={bankAccount.accountName}
+                />
+                <TierStat
+                  label={t(lang, "worker.me.bank.field.accountNumber")}
+                  value={bankAccount.masked}
+                />
+              </dl>
+            </div>
+          )}
+          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <Field
+              label={t(lang, "worker.me.bank.field.accountName")}
+              error={bankErrorFor("accountName")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="accountName"
+                  autoComplete="off"
+                  maxLength={MAX_BANK_ACCOUNT_NAME_LENGTH}
+                  defaultValue={bankFailure?.values.accountName ?? ""}
+                />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "worker.me.bank.field.accountNumber")}
+              error={bankErrorFor("accountNumber")}
+            >
+              {(control) => (
+                <Input
+                  {...control}
+                  name="accountNumber"
+                  autoComplete="off"
+                  value={draftAccountNumber}
+                  onChange={(event) => setDraftAccountNumber(event.target.value)}
+                />
+              )}
+            </Field>
+          </div>
+          <div className="mt-4 flex items-center gap-3">
+            <Button
+              type="submit"
+              loading={submittingBank}
+              loadingLabel={t(lang, "worker.me.saving")}
+            >
+              {t(lang, "worker.me.bank.save")}
+            </Button>
+            {bankSaved && (
+              <p role="status" className="text-sm text-muted-foreground">
+                {t(lang, "worker.me.bank.saved")}
+              </p>
+            )}
+          </div>
+        </Card>
+      </Form>
     </div>
   );
 }
 
-/** Tier 卡片的一行统计：标签在上、数值在下（#489）。 */
+/** 只读卡片的一行统计：标签在上、数值在下（#489；Tier、Reliability
+ *  与收款银行账户的已存账户共用）。 */
 function TierStat({ label, value }: { label: string; value: string }) {
   return (
     <div>
