@@ -52,6 +52,16 @@ describe("notificationHref：Requester 的跳转表", () => {
     expect(notificationHref("requester", event, undefined)).toBeNull();
   });
 
+  it("evidenceRejected：Requester → null（打回通知只发给 Worker，#1175）", () => {
+    const event: NotificationEvent = {
+      kind: "evidenceRejected",
+      jobId: "j-11",
+      assignmentId: "a-11",
+      disputed: false,
+    };
+    expect(notificationHref("requester", event)).toBeNull();
+  });
+
   it("jobAccepted：Requester 没有目的地（「—」格）→ null", () => {
     const event: NotificationEvent = {
       kind: "jobAccepted",
@@ -102,6 +112,16 @@ describe("notificationHref：Worker 的跳转表", () => {
     expect(notificationHref("worker", event)).toBeNull();
   });
 
+  it("evidenceRejected → /worker/assignments/:assignmentId（#1175）", () => {
+    const event: NotificationEvent = {
+      kind: "evidenceRejected",
+      jobId: "j-10",
+      assignmentId: "a-10",
+      disputed: true,
+    };
+    expect(notificationHref("worker", event)).toBe("/worker/assignments/a-10");
+  });
+
   it("evidenceSubmitted：Worker → null", () => {
     const event: NotificationEvent = {
       kind: "evidenceSubmitted",
@@ -150,6 +170,28 @@ describe("notificationTextKey：每种 kind 一个文案键", () => {
         assignmentId: "a",
       }),
     ).toBe("notifications.event.evidenceSubmitted");
+  });
+
+  it("evidenceRejected：disputed false → 普通打回键（#1175）", () => {
+    expect(
+      notificationTextKey({
+        kind: "evidenceRejected",
+        jobId: "j",
+        assignmentId: "a",
+        disputed: false,
+      }),
+    ).toBe("notifications.event.evidenceRejected");
+  });
+
+  it("evidenceRejected：disputed true → 转 Dispute 键（#1175）", () => {
+    expect(
+      notificationTextKey({
+        kind: "evidenceRejected",
+        jobId: "j",
+        assignmentId: "a",
+        disputed: true,
+      }),
+    ).toBe("notifications.event.evidenceRejectedDisputed");
   });
 
   it("jobAccepted", () => {

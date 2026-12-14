@@ -209,6 +209,36 @@ async function seedDisputedAssignment(
   return marketplace.raiseDispute("worker-1", grabbed.id);
 }
 
+/**
+ * 打回两次直接进 Dispute 的单（#1174）：grab → checkIn → 凭证 → 打回 →
+ * Worker 重交 → 第二次打回（nextAfterRejection 直接转 disputed，
+ * disputedAt 与第二次 rejectedAt 同一时刻）。与 seedDisputedAssignment
+ * （打回一次后 Worker 自己提起）相对，覆盖时间线两个新节点的真侧。
+ */
+async function seedDisputedBySecondRejection(marketplace: Marketplace) {
+  const open = await seedOpenJob(workerRouteState.repo!);
+  const grabbed = await marketplace.grab("worker-1", open.id);
+  await marketplace.checkIn("worker-1", grabbed.id, {
+    beforePhotos: [new Uint8Array([1])],
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [new Uint8Array([1]), new Uint8Array([2])],
+    note: { text: "All done.", lang: "en" },
+  });
+  await marketplace.reject("requester-1", grabbed.id, {
+    reason: { text: "Not clean.", lang: "en" },
+    photos: [new Uint8Array([7, 7])],
+  });
+  await marketplace.submitCompletionEvidence("worker-1", grabbed.id, {
+    photos: [new Uint8Array([3]), new Uint8Array([4])],
+    note: { text: "Redone.", lang: "en" },
+  });
+  return marketplace.reject("requester-1", grabbed.id, {
+    reason: { text: "Still not right.", lang: "en" },
+    photos: [new Uint8Array([8, 8])],
+  });
+}
+
 describe("/worker/assignments/:assignmentId loader：角色门禁", () => {
   it("未登录：302 到 /login，Location 带回跳地址", async () => {
     const { loader } = await loadAssignment();
@@ -508,6 +538,85 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
         accuracyM: 20,
         capturedAt: "2027-01-10T07:00:00.000Z",
       },
+    ]);
+  });
+});
+
+// #1174：打回过的单在时间线上多「被打回」节点；第二次打回直接进
+// Dispute 再多「已转交运营裁决」。纯函数判定在
+// app/worker/assignment-timeline.test.ts，这里走 loader 断言真实数据。
+describe("/worker/assignments/:assignmentId loader：打回节点（#1174）", () => {
+  it("打回一次后 Worker 发起 Dispute：6 个节点，第 3 个是 Sent back done 带时间，没有转交运营裁决", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    // seedDisputedAssignment：打回一次后 Worker 自己 raiseDispute——
+    // 不是打回直接带进的 Dispute，不应出现「已转交运营裁决」。
+    const disputed = await seedDisputedAssignment(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline).toHaveLength(6);
+    // 先断言「被打回」存在且唯一，再做否定断言。
+    const sentBack = result.timeline.filter(
+      (item) => item.label === "Sent back",
+    );
+    expect(sentBack).toHaveLength(1);
+    expect(sentBack[0]!.state).toBe("done");
+    // FakeClock 固定在 2027-01-10T08:00Z：打回与 Dispute 同一时刻，
+    // 奥克兰本地（NZDT +13）是同一天 21:00。
+    expect(sentBack[0]!.time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline.map((item) => item.label)).not.toContain(
+      "Referred to Operator for a decision",
+    );
+    // 节点顺序：被打回插在凭证步之前，凭证步之后仍按原 5 节点。
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Sent back",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+    ]);
+  });
+
+  it("打回两次直接进 Dispute：7 个节点，Sent back 之后是 Referred to Operator for a decision，都 done 带时间", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const disputed = await seedDisputedBySecondRejection(marketplace);
+    expect(disputed.status).toBe("disputed");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(disputed.id, { Cookie: cookie }),
+    )) as { timeline: TimelineData };
+
+    expect(result.timeline).toHaveLength(7);
+    expect(result.timeline.map((item) => item.label)).toEqual([
+      "Grabbed",
+      "Checked in",
+      "Sent back",
+      "Referred to Operator for a decision",
+      "Evidence submitted",
+      "Accepted",
+      "Paid out",
+    ]);
+    expect(result.timeline[2]!.state).toBe("done");
+    expect(result.timeline[3]!.state).toBe("done");
+    // 第二次打回与 disputedAt 同一时刻（nextAfterRejection 用同一个 now）。
+    expect(result.timeline[2]!.time).toBe("10 Jan 2027, 9:00 pm");
+    expect(result.timeline[3]!.time).toBe("10 Jan 2027, 9:00 pm");
+    // 原 5 个节点的 state 判法不变：disputed 的凭证步 done、「已验收」current。
+    expect(result.timeline.map((item) => item.state)).toEqual([
+      "done",
+      "done",
+      "done",
+      "done",
+      "done",
+      "current",
+      "upcoming",
     ]);
   });
 });
