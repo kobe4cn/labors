@@ -67,6 +67,8 @@ export default {
   "operator.disputeEvidence.form.error.conflict":
     "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
   "operator.disputeEvidence.confirm.submit": "Confirm ruling",
+  "operator.disputeEvidence.confirm.title": "Confirm ruling",
+  "operator.disputeEvidence.confirm.verdict": "Ruling: ",
   "operator.disputeEvidence.confirm.saving": "Confirming",
   "operator.disputeEvidence.confirm.button": "Confirm and resolve",
   "operator.disputeEvidence.confirm.object": "Job: ",

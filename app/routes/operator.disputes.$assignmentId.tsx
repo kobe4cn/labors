@@ -27,6 +27,7 @@ import {
   useActionData,
   useLoaderData,
   useNavigation,
+  useSubmit,
 } from "react-router";
 import type { Route } from "./+types/operator.disputes.$assignmentId";
 
@@ -50,6 +51,7 @@ import {
   canSubmitVerdict,
   escalatedAfterRework,
   parseWorkerPercent,
+  rulingSettlement,
   splitPreview,
 } from "../operator/dispute-verdict-form";
 import { readFormData } from "../form.server";
@@ -59,6 +61,7 @@ import { getServerContentTranslator } from "../translate/translator.server";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
+import { ConfirmDialog } from "../ui/dialog";
 import { EmptyState } from "../ui/empty-state";
 import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
@@ -443,21 +446,23 @@ function verdictLabel(
  * 落账本同一条拆法，见 dispute-verdict-form.ts）；canOrderRework 为真
  * 时多一个「要求 Rework」选项。出现条件由 loader 判定并在下发前算好；
  * 真正的门禁是 action 与 core 的状态检查，不靠隐藏表单。400 / 409 后
- * 经 actionData 回填用户输入（写法同 jobs/new）。
+ * 经 actionData 回填用户输入（写法同 jobs/new）。actionData 由页面组件
+ * 解析后传入（#1295）：409 冲突提示在裁决卡片层——提交裁决与财务确认
+ * 共用，结案后没有本表单也要看得到——这里只留 invalid_kind。
  */
 function VerdictForm({
   lang,
   splitBase,
   canOrderRework,
+  result,
 }: {
   lang: Lang;
   splitBase: number;
   canOrderRework: boolean;
+  result: VerdictFormResult | undefined;
 }) {
-  const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const submitting = navigation.state !== "idle";
-  const result = verdictFormResultOf(actionData);
   // 400 / 409 后回填：保留用户选的裁决与输入的百分比（键外的 echo 回落
   // 到未选择，不给攻击者注入的字符串当值）。
   const echoKind =
@@ -485,11 +490,6 @@ function VerdictForm({
       method="post"
       className="mt-3 flex flex-col gap-3 border-t border-border pt-3"
     >
-      {result?.error === "conflict" && (
-        <Alert tone="warning">
-          {t(lang, "operator.disputeEvidence.form.error.conflict")}
-        </Alert>
-      )}
       {result?.error === "invalid_kind" && (
         <Alert tone="destructive">
           {t(lang, "operator.disputeEvidence.form.error.invalid_kind")}
@@ -544,30 +544,11 @@ function VerdictForm({
             )}
           </Field>
           {preview !== null && (
-            <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
-              <div className="flex gap-3">
-                <dt className="shrink-0 text-muted-foreground">
-                  {t(lang, "operator.disputeEvidence.form.preview.base")}
-                </dt>
-                <dd className="tabular-nums">{formatNzd(splitBase, lang)}</dd>
-              </div>
-              <div className="flex gap-3">
-                <dt className="shrink-0 text-muted-foreground">
-                  {t(lang, "operator.disputeEvidence.form.preview.worker")}
-                </dt>
-                <dd className="tabular-nums">
-                  {formatNzd(preview.workerCents, lang)}
-                </dd>
-              </div>
-              <div className="flex gap-3">
-                <dt className="shrink-0 text-muted-foreground">
-                  {t(lang, "operator.disputeEvidence.form.preview.requester")}
-                </dt>
-                <dd className="tabular-nums">
-                  {formatNzd(preview.requesterCents, lang)}
-                </dd>
-              </div>
-            </dl>
+            <SettlementRows
+              lang={lang}
+              baseCents={splitBase}
+              settlement={preview}
+            />
           )}
         </div>
       )}
@@ -581,6 +562,117 @@ function VerdictForm({
         </Button>
       </div>
     </Form>
+  );
+}
+
+/**
+ * 资金去向行（<dl>）：拆分预览（带基数行）与财务确认入口 / 弹窗（#1295，
+ * 基数就是裁决本身、只列去向两行）共用，金额按阅读者语言格式化。
+ */
+function SettlementRows({
+  lang,
+  baseCents,
+  settlement,
+}: {
+  lang: Lang;
+  baseCents?: number;
+  settlement: { workerCents: number; requesterCents: number };
+}) {
+  return (
+    <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
+      {baseCents !== undefined && (
+        <div className="flex gap-3">
+          <dt className="shrink-0 text-muted-foreground">
+            {t(lang, "operator.disputeEvidence.form.preview.base")}
+          </dt>
+          <dd className="tabular-nums">{formatNzd(baseCents, lang)}</dd>
+        </div>
+      )}
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.disputeEvidence.form.preview.worker")}
+        </dt>
+        <dd className="tabular-nums">
+          {formatNzd(settlement.workerCents, lang)}
+        </dd>
+      </div>
+      <div className="flex gap-3">
+        <dt className="shrink-0 text-muted-foreground">
+          {t(lang, "operator.disputeEvidence.form.preview.requester")}
+        </dt>
+        <dd className="tabular-nums">
+          {formatNzd(settlement.requesterCents, lang)}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
+/**
+ * 财务确认入口（#1295）：只在「待财务确认 + finance」且算得出金额时由
+ * 页面组件渲染。确认即写账本、结案，是改动资金的操作——按
+ * pages/operator.md「通用」先过确认弹窗，写明工单、裁决内容与两行金额
+ *（与落账本的 disputeSettlementEntries 同一条算法，见
+ * dispute-verdict-form.ts 的 rulingSettlement），弹窗里点「确认结案」才
+ * 提交 intent=confirm。门禁不在这里：非财务直接 POST 由命令层 403。
+ */
+function ConfirmRuling({
+  lang,
+  title,
+  verdictKind,
+  workerBps,
+  settlement,
+}: {
+  lang: Lang;
+  title: string;
+  verdictKind: DisputeVerdictKind;
+  workerBps: number | null;
+  settlement: { workerCents: number; requesterCents: number };
+}) {
+  const [open, setOpen] = useState(false);
+  const navigation = useNavigation();
+  const submit = useSubmit();
+  return (
+    <div className="mt-3 flex flex-col gap-3 border-t border-border pt-3">
+      <SettlementRows lang={lang} settlement={settlement} />
+      <p className="text-xs text-muted-foreground">
+        {t(lang, "operator.disputeEvidence.confirm.hint")}
+      </p>
+      <div>
+        <Button
+          type="button"
+          onClick={() => setOpen(true)}
+          loading={navigation.state !== "idle"}
+          loadingLabel={t(lang, "operator.disputeEvidence.confirm.saving")}
+        >
+          {t(lang, "operator.disputeEvidence.confirm.submit")}
+        </Button>
+      </div>
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        title={t(lang, "operator.disputeEvidence.confirm.title")}
+        confirmLabel={t(lang, "operator.disputeEvidence.confirm.button")}
+        cancelLabel={t(lang, "common.ui.cancel")}
+        onConfirm={() =>
+          // action 要显式给 "."（提交到本路由）：原因同 operator.payouts
+          //（不指定 action 时解析不出目标，POST 发不出去）。
+          submit({ intent: "confirm" }, { method: "post", action: "." })
+        }
+      >
+        <p>
+          {t(lang, "operator.disputeEvidence.confirm.object")}
+          <span className="font-semibold text-foreground">{title}</span>
+        </p>
+        <p>
+          {t(lang, "operator.disputeEvidence.confirm.verdict")}
+          <span className="font-semibold text-foreground">
+            {verdictLabel(lang, verdictKind, workerBps)}
+          </span>
+        </p>
+        <SettlementRows lang={lang} settlement={settlement} />
+      </ConfirmDialog>
+    </div>
   );
 }
 
@@ -651,6 +743,7 @@ export default function OperatorDisputeEvidencePage() {
     canSubmitVerdict: canSubmitRuling,
     canOrderRework: canRework,
     splitBase,
+    isFinance,
     evidence,
     rejections,
     variations,
@@ -659,6 +752,18 @@ export default function OperatorDisputeEvidencePage() {
   } = useLoaderData<typeof loader>();
   // 确认还没有的值显示「—」（裁决区块共用一个空位文案）。
   const empty = t(lang, "operator.disputeEvidence.ruling.empty");
+  // actionData 在裁决卡片层解析一次（#1295）：409 冲突提示对提交裁决与
+  // 财务确认共用，放这里只显示一遍——结案后没有提交表单，提示不能留在
+  // 表单里。
+  const result = verdictFormResultOf(useActionData<typeof action>());
+  // 财务确认入口展示的资金去向：待财务确认、有资金类裁决、拆分基数读得
+  // 到且（拆分时）带比例才有值；算不出金额就不出确认入口。
+  const settlement =
+    ruling.status === "pendingFinance" &&
+    ruling.verdictKind !== null &&
+    splitBase !== null
+      ? rulingSettlement(ruling.verdictKind, ruling.workerBps, splitBase)
+      : undefined;
 
   return (
     <div className="flex flex-col gap-6">
@@ -689,7 +794,8 @@ export default function OperatorDisputeEvidencePage() {
           不渲染这些行；「disputed + 下过 Rework」时显示 Rework 后终裁
           的提示（escalate 不写记录，靠 reworkOrdered 与状态推断；资金
           裁决提交后待确认期间提示也不消失）。表单只在 disputed 且未裁决
-          且拆分基数可读时出现。 */}
+          且拆分基数可读时出现；待财务确认时 finance 另有确认入口
+          （#1295），提交与确认的 409 冲突提示在这里只显示一遍。 */}
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.ruling")}</CardTitle>
         <div className="mt-2 flex flex-col gap-2">
@@ -729,11 +835,26 @@ export default function OperatorDisputeEvidencePage() {
               />
             </dl>
           )}
+          {result?.error === "conflict" && (
+            <Alert tone="warning">
+              {t(lang, "operator.disputeEvidence.form.error.conflict")}
+            </Alert>
+          )}
           {canSubmitRuling && splitBase !== null && (
             <VerdictForm
               lang={lang}
               splitBase={splitBase}
               canOrderRework={canRework}
+              result={result}
+            />
+          )}
+          {isFinance && settlement !== undefined && ruling.verdictKind !== null && (
+            <ConfirmRuling
+              lang={lang}
+              title={title}
+              verdictKind={ruling.verdictKind}
+              workerBps={ruling.workerBps}
+              settlement={settlement}
             />
           )}
         </div>

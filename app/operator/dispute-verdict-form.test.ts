@@ -19,6 +19,7 @@ import {
   canOrderRework,
   canSubmitVerdict,
   escalatedAfterRework,
+  rulingSettlement,
 } from "./dispute-verdict-form";
 import {
   controlChars,
@@ -290,5 +291,73 @@ describe("escalatedAfterRework", () => {
     ] as const) {
       expect(escalatedAfterRework(status, true)).toBe(false);
     }
+  });
+});
+
+describe("rulingSettlement（#1295 财务确认入口展示的资金去向）", () => {
+  // 确认入口与弹窗给财务看的两行金额，必须与确认时落账本的
+  // disputeSettlementEntries 逐条一致：同一种裁决、同一基数下，Worker /
+  // Requester 的合计等于 PAYABLE / REQUESTER 分录（金额为 0 的一侧不输出
+  // 分录，合计为 0）。
+  function expectMatchesLedger(
+    kind: Parameters<typeof rulingSettlement>[0],
+    workerBps: number | null,
+    base: number,
+  ) {
+    const settlement = rulingSettlement(kind, workerBps, base);
+    expect(settlement).toBeDefined();
+    if (settlement === undefined) return;
+    const entries = disputeSettlementEntries({
+      kind,
+      workerBps,
+      job: buildJob(base),
+      assignment: buildAssignment([]),
+      at: NOW,
+    });
+    const sum = (prefix: string) =>
+      entries
+        .filter((entry) => entry.to.startsWith(prefix))
+        .reduce((total, entry) => total + entry.amount, 0);
+    expect({ workerCents: sum("PAYABLE:"), requesterCents: sum("REQUESTER:") }).toEqual(
+      settlement,
+    );
+    // 两侧合计等于基数：钱不多不少，全在裁决范围内分配。
+    expect(settlement.workerCents + settlement.requesterCents).toBe(base);
+  }
+
+  it("全付 Worker：工人得到基数，发单方 0", () => {
+    expect(rulingSettlement("payWorker", null, 22_000)).toEqual({
+      workerCents: 22_000,
+      requesterCents: 0,
+    });
+    expectMatchesLedger("payWorker", null, 22_000);
+  });
+
+  it("全退 Requester：发单方得到基数，工人 0", () => {
+    expect(rulingSettlement("refundRequester", null, 22_000)).toEqual({
+      workerCents: 0,
+      requesterCents: 22_000,
+    });
+    expectMatchesLedger("refundRequester", null, 22_000);
+  });
+
+  it.each([
+    [22_000, 3_000, 6_600],
+    [22_000, 1_234, 2_714],
+    // 向下取整让工人份额不足一分时为 0，全部退给发单方。
+    [1, 5_000, 0],
+    // 最小拆分：工人 1 分。
+    [2, 5_000, 1],
+  ])("拆分 %i × %i bps：工人 %i，余数归发单方，与账本分录一致", (base, bps, worker) => {
+    expect(rulingSettlement("split", bps, base)).toEqual({
+      workerCents: worker,
+      requesterCents: base - worker,
+    });
+    expectMatchesLedger("split", bps, base);
+  });
+
+  it("拆分缺比例、或非资金类裁决：undefined（算不出金额，确认入口不出现）", () => {
+    expect(rulingSettlement("split", null, 22_000)).toBeUndefined();
+    expect(rulingSettlement("rework", null, 22_000)).toBeUndefined();
   });
 });

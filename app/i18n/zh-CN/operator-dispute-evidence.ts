@@ -62,6 +62,8 @@ const zhCN: Record<keyof typeof enOperatorDisputeEvidence, string> = {
   "operator.disputeEvidence.form.error.conflict":
     "这单 Dispute 已有裁决、或已不在 Dispute 中，请刷新页面查看最新状态。",
   "operator.disputeEvidence.confirm.submit": "确认裁决",
+  "operator.disputeEvidence.confirm.title": "确认裁决",
+  "operator.disputeEvidence.confirm.verdict": "裁决内容：",
   "operator.disputeEvidence.confirm.saving": "确认中",
   "operator.disputeEvidence.confirm.button": "确认结案",
   "operator.disputeEvidence.confirm.object": "工单：",

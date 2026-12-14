@@ -473,7 +473,11 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
 
     expect(data.ruling.status).toBe("reworkOrdered");
     expect(data.ruling.submittedBy).toBe("运营 1");
-    expect(data.ruling.submittedAt).toMatch(/2026年12月14日/);
+    // 时间按 zh-CN 格式化（「年月日 时:分」）。不写死日历日期：留痕用的是
+    // 调用时的当前时间，写死的话过了零点就红（#1295 顺手改）。
+    expect(data.ruling.submittedAt).toMatch(
+      /^\d{4}年\d{1,2}月\d{1,2}日 \d{2}:\d{2}$/,
+    );
     // 还没有确认值，loader 下发 null（「—」由页面补）。
     expect(data.ruling.confirmedBy).toBeNull();
     expect(data.ruling.confirmedAt).toBeNull();
