@@ -1441,6 +1441,21 @@ export function repositoryContract(
       }
       expect(read?.evidence?.photoCapturedAt?.[0]).toEqual(capturedAt[0]);
       expect(read?.evidence?.photoCapturedAt?.[1]).toEqual(capturedAt[1]);
+
+      // 存取都是副本（验收补）：改调用方传入的数组与 Date、改读回结果的
+      // 数组与 Date，重新读回都不受影响——数组和每个 Date 都不能共享引用。
+      const expected = [
+        new Date("2026-01-05T11:30:00.000Z"),
+        new Date("2026-01-05T11:35:30.500Z"),
+      ];
+      capturedAt.push(new Date("2026-01-05T12:00:00.000Z"));
+      capturedAt[0].setTime(0);
+      read!.evidence!.photoCapturedAt!.push(
+        new Date("2026-01-05T12:00:00.000Z"),
+      );
+      read!.evidence!.photoCapturedAt![1].setTime(0);
+      const reread = await repo.getAssignment(claimed.id);
+      expect(reread?.evidence?.photoCapturedAt).toEqual(expected);
     });
 
     it("旧数据 evidence 没有 photoCapturedAt 键：读回时也不多出这个键（#412）", async () => {
