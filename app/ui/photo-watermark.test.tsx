@@ -217,6 +217,112 @@ describe("PhotoWatermark", () => {
 
     expect(html).toContain(`9 Dec 2026, 9:30 pm · ${COORDS}`);
   });
+
+  it("没有定位、showNoLocation=false、开启 showCapturedAtWithoutLocation 且有拍摄时间（en，#1279）：文字层只显示拍摄时间，不含「未提供定位」", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="Before photo"
+        location={undefined}
+        lang="en"
+        showNoLocation={false}
+        capturedAt={CAPTURED_AT}
+        showCapturedAtWithoutLocation
+      />,
+    );
+
+    expect(html).toContain(`src="${SRC}"`);
+    expect(html.match(/<p[ >]/g)).toHaveLength(1);
+    expect(watermarkLayerText(html)).toBe("9 Dec 2026, 9:30 pm");
+    expect(html).not.toContain("Location not provided");
+    expect(html).not.toContain("-36.8500");
+    expect(html).not.toContain("174.7633");
+  });
+
+  it("没有定位、showNoLocation=false、开启 showCapturedAtWithoutLocation 且有拍摄时间（zh-CN，#1279）：文字层只显示中文 24 小时制拍摄时间，不含「未提供定位」", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="Before photo"
+        location={undefined}
+        lang="zh-CN"
+        showNoLocation={false}
+        capturedAt={CAPTURED_AT}
+        showCapturedAtWithoutLocation
+      />,
+    );
+
+    expect(html).toContain(`src="${SRC}"`);
+    expect(html.match(/<p[ >]/g)).toHaveLength(1);
+    expect(watermarkLayerText(html)).toBe("2026年12月9日 21:30");
+    expect(html).not.toContain("未提供定位");
+  });
+
+  it("没有定位、showNoLocation=false、开启 showCapturedAtWithoutLocation 但无拍摄时间（#1279）：仍不渲染文字层", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="Before photo"
+        location={undefined}
+        lang="en"
+        showNoLocation={false}
+        showCapturedAtWithoutLocation
+      />,
+    );
+
+    expect(html.match(/<img /g)).toHaveLength(1);
+    expect(html).toContain(`src="${SRC}"`);
+    expect(html).not.toContain("<p");
+    expect(html).not.toContain("absolute");
+    expect(html).not.toContain("Location not provided");
+  });
+
+  it("有定位时开启 showCapturedAtWithoutLocation，输出与不开时逐字相同（仍用定位采集时间与坐标，#1279）", () => {
+    const otherTime = new Date("2020-05-06T01:02:03.000Z");
+    for (const lang of LANGS) {
+      const without = renderToStaticMarkup(
+        <PhotoWatermark
+          src={SRC}
+          alt="After photo"
+          location={FIX}
+          lang={lang}
+          showNoLocation={false}
+        />,
+      );
+      const withFlag = renderToStaticMarkup(
+        <PhotoWatermark
+          src={SRC}
+          alt="After photo"
+          location={FIX}
+          lang={lang}
+          showNoLocation={false}
+          capturedAt={otherTime}
+          showCapturedAtWithoutLocation
+        />,
+      );
+      expect(withFlag).toBe(without);
+      expect(watermarkLayerText(withFlag)).toContain(COORDS);
+    }
+  });
+
+  it("showNoLocation=true 时开启 showCapturedAtWithoutLocation 不改变 showNoLocation 语义：仍显示「拍摄时间 · 未提供定位」", () => {
+    const html = renderToStaticMarkup(
+      <PhotoWatermark
+        src={SRC}
+        alt="Before photo"
+        location={undefined}
+        lang="en"
+        showNoLocation
+        capturedAt={CAPTURED_AT}
+        showCapturedAtWithoutLocation
+      />,
+    );
+
+    expect(html.match(/<p[ >]/g)).toHaveLength(1);
+    expect(watermarkLayerText(html)).toBe(
+      "9 Dec 2026, 9:30 pm · Location not provided",
+    );
+  });
 });
 
 describe("水印不写进 console", () => {
@@ -253,6 +359,18 @@ describe("水印不写进 console", () => {
           lang="en"
           showNoLocation
           capturedAt={CAPTURED_AT}
+        />,
+      );
+      // #1279：Worker 模式只显示拍摄时间时也不写进 console。
+      renderToStaticMarkup(
+        <PhotoWatermark
+          src={SRC}
+          alt="Before photo"
+          location={undefined}
+          lang="en"
+          showNoLocation={false}
+          capturedAt={CAPTURED_AT}
+          showCapturedAtWithoutLocation
         />,
       );
 
