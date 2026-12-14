@@ -73,7 +73,7 @@ import { MachineTranslatedMark, TranslatedText } from "../ui/translated-text";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { ConfirmDialog } from "../ui/dialog";
-import { Field, Textarea } from "../ui/field";
+import { Field, Input, Textarea } from "../ui/field";
 import { CameraPhotoInput } from "../ui/camera-photo-input";
 import { MoneyInput } from "../ui/money-input";
 import { PageHeader } from "../ui/page-header";
@@ -87,6 +87,10 @@ import {
   parseEvidenceForm,
   type EvidenceFieldErrors,
 } from "../worker/evidence-form";
+import {
+  parseDisputeForm,
+  type DisputeFieldErrors,
+} from "../worker/dispute-form";
 import {
   parseVariationForm,
   type VariationFieldErrors,
@@ -128,7 +132,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const marketplace = getServerMarketplace();
   // disputes 接进 getJob（#426）：下面取 Job 时 Dispute 结案后地址只剩
   // Suburb 和城市；评分的可评判定（#849）也用它读 Dispute 记录。
-  // action 不调 getJob，不用接。
+  // action 只在放弃分支调 getJob（读 Time Window 重算放弃档位），
+  // Dispute 分支不调，但发起 Dispute 的命令要走它（#1213），所以这里
+  // 接进门面后 action 复用同一个 commandsFor 参数列表。
   const disputes = getServerDisputes();
   const commands = commandsFor(
     user,
@@ -199,6 +205,13 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     const dispute = await disputes.get(assignment.id);
     canRate = isRatable(assignment, dispute);
   }
+  // 发起 Dispute 的入口（#1213）：只在 rejected 且从未进过 Dispute
+  //（disputedAt === undefined）时下发 true——Rework 裁决退回返工的单
+  //（status 又回到 rejected，disputedAt 保留）不能再发起第二次
+  //（GLOSSARY「Dispute」：每个 Assignment 至多一次），页面不渲染表单。
+  // 与 action 的 409 判定（allowsIntent）同口径。
+  const canRaiseDispute =
+    assignment.status === "rejected" && assignment.disputedAt === undefined;
   // 自己已打的评分（#589）：accepted 与 disputed 都可能已评（disputed
   // 结案后也能显示「已评分 N」），这两个状态查，其余 null。loader 只经
   // 命令层拿数字，不直接调 marketplace.getRating，也不下发 Dispute 细节
@@ -330,6 +343,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     warrantyEndDate,
     myRating,
     canRate,
+    canRaiseDispute,
     pendingVariation,
     rejectedVariation,
     withdrawCallOutFee,
@@ -371,7 +385,13 @@ export function meta({ loaderData }: Route.MetaArgs) {
 async function conflictOrRethrow(
   commands: Commands,
   assignmentId: string,
-  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
+  intent:
+    | "checkIn"
+    | "evidence"
+    | "proposeVariation"
+    | "withdraw"
+    | "abandon"
+    | "raiseDispute",
   error: unknown,
   before?: Assignment,
   at: Date = new Date(),
@@ -398,7 +418,13 @@ async function conflictOrRethrow(
  * 把 Core 的拒绝误判成「本该放行」原样重抛成 500（#925 验收）。
  */
 function allowsIntent(
-  intent: "checkIn" | "evidence" | "proposeVariation" | "withdraw" | "abandon",
+  intent:
+    | "checkIn"
+    | "evidence"
+    | "proposeVariation"
+    | "withdraw"
+    | "abandon"
+    | "raiseDispute",
   latest: Assignment,
   at: Date,
 ): boolean {
@@ -437,6 +463,12 @@ function allowsIntent(
         (latest.status === "grabbed" || latest.status === "checkedIn") &&
         latest.abandonedAt === undefined
       );
+    case "raiseDispute":
+      // #1213：rejected 且从未进过 Dispute 才能发起（GLOSSARY
+      // 「Dispute」：每个 Assignment 至多一次）。Rework 裁决退回返工的
+      // 单 status 回到 rejected 但 disputedAt 保留（#547），同样 409
+      // 不能再次发起——与 loader 的 canRaiseDispute 同口径。
+      return latest.status === "rejected" && latest.disputedAt === undefined;
   }
 }
 
@@ -523,7 +555,15 @@ export async function action({ request, params }: Route.ActionArgs) {
   const user = await requireRole(request, "worker");
   const lang = await getLang(request);
   const marketplace = getServerMarketplace();
-  const commands = commandsFor(user, marketplace);
+  // disputes 要接进 commandsFor（#1213）：不带它时带 input 的
+  // raiseDispute 被 denyIfNoDisputes 挡成 403（写法同 loader）。
+  const commands = commandsFor(
+    user,
+    marketplace,
+    undefined,
+    undefined,
+    getServerDisputes(),
+  );
   // 与 loader 同一个 404 门：不是本人的 Assignment 与不存在的 id 同响应。
   const assignment = await commands.getAssignment(params.assignmentId);
   if (assignment === undefined || assignment.workerId !== user.id) {
@@ -731,8 +771,39 @@ export async function action({ request, params }: Route.ActionArgs) {
     }
   }
 
-  // 既不是 checkIn、evidence、proposeVariation、withdraw、abandon 也不是
-  // rate 的 intent：只可能是手工构造的请求体。
+  if (intent === "raiseDispute") {
+    // 发起 Dispute（#1213）：说明与照片先整体校验（400 字段错误、不
+    // 回填提交值，写法同 evidence 分支），状态前提在路由预判（409），
+    // 剩下的才交给命令层。Core 对「输入非法 / 状态不对 / 已发起过」抛
+    // 的都是普通 Error（app/core/marketplace/disputes.ts），按类型区分
+    // 不出 400 与 409，所以前两步必须先在这里判掉。
+    const parsed = await parseDisputeForm(fd, lang);
+    if (!parsed.ok) {
+      return data({ fieldErrors: parsed.fieldErrors }, { status: 400 });
+    }
+    if (!allowsIntent("raiseDispute", assignment, new Date())) {
+      return data({ conflict: true }, { status: 409 });
+    }
+    try {
+      await commands.raiseDispute(params.assignmentId, parsed.value);
+      return redirect(`/worker/assignments/${params.assignmentId}`);
+    } catch (error) {
+      // before 传开头的快照：并发推进（Requester 重交窗口内的取消等）
+      // 把 rejected 抢先写成别的状态时判 409 而不是冒 500。照片上传
+      // 或写 Dispute 记录失败时单子已推进、记录缺失——#427 已接受的
+      // 降级，重读后 allowsIntent 为 false，落 409 触发重载，不补救。
+      return conflictOrRethrow(
+        commands,
+        params.assignmentId,
+        "raiseDispute",
+        error,
+        assignment,
+      );
+    }
+  }
+
+  // 既不是 checkIn、evidence、proposeVariation、withdraw、abandon、
+  // raiseDispute 也不是 rate 的 intent：只可能是手工构造的请求体。
   return data({ intentError: true }, { status: 400 });
 }
 
@@ -902,7 +973,7 @@ function GeoLocatingForm({
 }
 
 export default function WorkerAssignmentPage() {
-  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
+  const { lang, title, translatedTitle, status, timeline, timeWindowText, warrantyEndDate, myRating, canRate, canRaiseDispute, beforePhotos, evidence, lastRejection, pendingVariation, rejectedVariation, withdrawCallOutFee, abandonSeverity, address, isDelivery, pickupReference, dropoff, cargoSize, cargoWeightKg, pickedUpAt } =
     useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
   const submit = useSubmit();
@@ -985,6 +1056,27 @@ export default function WorkerAssignmentPage() {
     "score" in fieldErrors &&
     fieldErrors.score !== undefined
       ? t(lang, `worker.assignment.rating.error.${fieldErrors.score}`)
+      : undefined;
+  // Dispute 表单（#1213）的字段错误：键 disputeStatement / disputePhoto，
+  // 与同页其他表单的键（photo / note / location / variationAmount /
+  // variationNote / score）不重叠，in 收窄写法同上。
+  const disputeStatementError =
+    fieldErrors !== undefined &&
+    "disputeStatement" in fieldErrors &&
+    fieldErrors.disputeStatement !== undefined
+      ? t(
+          lang,
+          `worker.assignment.dispute.raise.error.statement.${fieldErrors.disputeStatement}`,
+        )
+      : undefined;
+  const disputePhotoError =
+    fieldErrors !== undefined &&
+    "disputePhoto" in fieldErrors &&
+    fieldErrors.disputePhoto !== undefined
+      ? t(
+          lang,
+          `worker.assignment.dispute.raise.error.photo.${fieldErrors.disputePhoto}`,
+        )
       : undefined;
 
   return (
@@ -1213,6 +1305,54 @@ export default function WorkerAssignmentPage() {
               />
             ))}
           </div>
+        </Card>
+      )}
+      {/* 发起 Dispute（#1213）：只在 rejected 且从未进过 Dispute 时显示
+          （loader 的 canRaiseDispute，与 action 的 409 判定同口径）；
+          Rework 退回返工的单（disputedAt 保留）不渲染表单。独立表单、
+          不与返工完工凭证共用：Dispute 不采集定位、照片可 0 张（不是
+          完工证据的最少张数），所以不用 GeoLocatingForm /
+          CameraPhotoInput，用普通多选文件控件。提交后状态进 disputed，
+          本块随 loader 重跑消失。 */}
+      {canRaiseDispute && (
+        <Card>
+          <h3 className="text-base font-semibold">
+            {t(lang, "worker.assignment.dispute.raise.title")}
+          </h3>
+          <Form
+            method="post"
+            encType="multipart/form-data"
+            className="mt-2 flex flex-col gap-3"
+          >
+            <input type="hidden" name="intent" value="raiseDispute" />
+            <Field
+              label={t(lang, "worker.assignment.dispute.raise.statementLabel")}
+              error={disputeStatementError}
+            >
+              {(control) => (
+                <Textarea name="statement" required maxLength={500} {...control} />
+              )}
+            </Field>
+            <Field
+              label={t(lang, "worker.assignment.dispute.raise.photoLabel")}
+              error={disputePhotoError}
+            >
+              {(control) => (
+                <Input
+                  type="file"
+                  name="photos"
+                  accept="image/*"
+                  multiple
+                  {...control}
+                />
+              )}
+            </Field>
+            <div>
+              <Button type="submit" disabled={busy}>
+                {t(lang, "worker.assignment.dispute.raise.submit")}
+              </Button>
+            </div>
+          </Form>
         </Card>
       )}
       {/* 到场签到（#320）；送货类单这是取货（#690，GLOSSARY「Check-in」）：

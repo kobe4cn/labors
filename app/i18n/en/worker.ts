@@ -169,6 +169,27 @@ export default {
     "The consequences of abandoning have changed since you opened this page. Please review and confirm again.",
   "worker.assignment.abandon.severity.afterStart":
     "Abandoning now will take the heaviest deduction from your Reliability score, and this job will expire.",
+  // Worker 发起 Dispute（#1213）：首次被打回后对裁决有异议时提交说明
+  // 与辅证照片（0–5 张），提交后单子转 disputed、表单消失。错误码只给
+  // 固定文案，不带提交值（说明与照片都可能含隐私内容）。
+  "worker.assignment.dispute.raise.title": "Raise a dispute",
+  "worker.assignment.dispute.raise.statementLabel":
+    "Describe what went wrong (required)",
+  "worker.assignment.dispute.raise.photoLabel":
+    "Add photos (optional, up to 5)",
+  "worker.assignment.dispute.raise.submit": "Submit dispute",
+  "worker.assignment.dispute.raise.error.statement.required":
+    "Please describe what went wrong.",
+  "worker.assignment.dispute.raise.error.statement.invalidCharacters":
+    "The description contains characters that can't be saved.",
+  "worker.assignment.dispute.raise.error.statement.tooLong":
+    "The description must be 500 characters or fewer.",
+  "worker.assignment.dispute.raise.error.photo.tooMany":
+    "You can add up to 5 photos.",
+  "worker.assignment.dispute.raise.error.photo.tooLarge":
+    "One of the photos is too large.",
+  "worker.assignment.dispute.raise.error.photo.invalid":
+    "The photos couldn't be read. Please choose image files again.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
   "worker.assignments.metaTitle": "My assignments · Labors",
   "worker.assignments.title": "My assignments",
