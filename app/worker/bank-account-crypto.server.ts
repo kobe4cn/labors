@@ -261,6 +261,7 @@ export function decryptBankAccountNumber(
       authTagLength: TAG_BYTES,
     });
     decipher.setAAD(aad);
+    decipher.setAuthTag(parsed.tag);
     const plaintext = Buffer.concat([
       decipher.update(parsed.data),
       decipher.final(),
