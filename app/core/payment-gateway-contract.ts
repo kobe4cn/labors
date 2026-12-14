@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { SetupIntentNotFoundError } from "./ports";
 import type {
   PaymentGateway,
   PaymentIntentInfo,
@@ -24,6 +25,8 @@ import type {
  * Organization 绑定付款方式的约定（#1122，ADR 0010）：
  * - createCustomer 建 Customer，createSetupIntent 拿 clientSecret，
  *   getSetupIntent 读回同一 Customer；
+ * - getSetupIntent 读不存在的 id 抛 SetupIntentNotFoundError，message 不带
+ *   id（#1317）；网关自己的故障照旧原样抛；
  * - 绑定完成后 getPaymentMethodSummary 只回 type / brand / last4；
  * - detachPaymentMethod 解绑成功，解绑后摘要仍可读（Stripe 侧仍可 retrieve）；
  * - getPaymentMethodCustomerId 绑定后读回所属 Customer，解绑后为 undefined
@@ -205,6 +208,20 @@ export function paymentGatewayContract(
       expect(read.id).toBe(setupIntent.id);
       expect(read.customerId).toBe(customerId);
       expect(read.status).toBe("requires_payment_method");
+    });
+
+    // #1317：读不存在的 SetupIntent，两个实现都抛端口的
+    // SetupIntentNotFoundError——core 靠 instanceof 把它和网关故障分开。
+    // message 不带 id（路由层会记日志；Stripe 的原始文案是带的）。
+    it("getSetupIntent 读不存在的 id：抛 SetupIntentNotFoundError，message 不带 id（#1317）", async () => {
+      const missingId = `seti_missing_${crypto.randomUUID()}`;
+      const error: unknown = await gateway
+        .getSetupIntent(missingId)
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(SetupIntentNotFoundError);
+      expect((error as Error).name).toBe("SetupIntentNotFoundError");
+      expect((error as Error).message).not.toContain(missingId);
     });
 
     it("SetupIntent 完成后挂上付款方式：getPaymentMethodSummary 只回 type / brand / last4", async () => {

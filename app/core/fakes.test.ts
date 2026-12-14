@@ -310,13 +310,12 @@ describe("FakePaymentGateway（契约之外的 fake 行为）", () => {
     );
   });
 
-  it("绑定的未知对象抛错：Customer 不存在、SetupIntent / 付款方式未知", async () => {
+  // 读不存在的 SetupIntent 抛 SetupIntentNotFoundError（#1317）：由同一
+  // 文件里的契约用例「getSetupIntent 读不存在的 id」覆盖，这里不重复。
+  it("绑定的未知对象抛错：Customer 不存在、付款方式未知", async () => {
     const gateway = new FakePaymentGateway();
     await expect(gateway.createSetupIntent("cus_unknown")).rejects.toThrow(
       /cus_unknown/,
-    );
-    await expect(gateway.getSetupIntent("seti_unknown")).rejects.toThrow(
-      /seti_unknown/,
     );
     await expect(
       gateway.getPaymentMethodSummary("pm_unknown"),
