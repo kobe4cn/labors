@@ -38,9 +38,10 @@ export default {
   "operator.disputeEvidence.ruling.confirmedBy": "Confirmed by",
   "operator.disputeEvidence.ruling.confirmedAt": "Confirmed at",
   "operator.disputeEvidence.ruling.empty": "—",
-  // Ruling form (#1293 money kinds; #1294 adds Rework): both general and
-  // finance operators may submit; finance confirms in a later ticket.
-  // Percent input is Worker's share, two decimal places at most.
+  // Ruling form (#1293 money kinds; #1294 adds Rework; #1295 adds finance
+  // confirmation): both general and finance operators may submit; only
+  // finance confirms money verdicts. Percent input is Worker's share, two
+  // decimal places at most.
   "operator.disputeEvidence.ruling.verdict": "Ruling",
   "operator.disputeEvidence.ruling.workerShare": "Worker share",
   "operator.disputeEvidence.ruling.reworkHint":
@@ -65,6 +66,14 @@ export default {
     "Enter the worker share as a percentage more than 0 and less than 100, with at most two decimal places.",
   "operator.disputeEvidence.form.error.conflict":
     "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
+  "operator.disputeEvidence.confirm.submit": "Confirm ruling",
+  "operator.disputeEvidence.confirm.title": "Confirm ruling",
+  "operator.disputeEvidence.confirm.verdict": "Ruling: ",
+  "operator.disputeEvidence.confirm.saving": "Confirming",
+  "operator.disputeEvidence.confirm.button": "Confirm and resolve",
+  "operator.disputeEvidence.confirm.object": "Job: ",
+  "operator.disputeEvidence.confirm.hint":
+    "Confirming writes this ruling to the ledger and resolves the dispute. It cannot be undone.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",
   "operator.disputeEvidence.variationStatus.approved": "Approved",
   "operator.disputeEvidence.variationStatus.rejected": "Rejected",

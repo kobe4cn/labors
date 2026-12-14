@@ -308,6 +308,79 @@ export function disputeStoreContract(
       ).toBeUndefined();
     });
 
+    // 撤回 Rework 留痕（#1295，#1294 验收后续）：门面在转移 Assignment 没
+    // 成功时调它，避免留下「disputed 且已下 Rework」的半截状态。
+    it("clearReworkOrder：留痕还是同一次下的且没提交过裁决时清掉并返回 true，之后可以再下 Rework", async () => {
+      await store.create(newRecord("assignment-1"));
+      const order = {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      };
+      await store.orderRework("assignment-1", order);
+
+      expect(await store.clearReworkOrder("assignment-1", order)).toBe(true);
+      const cleared = await store.get("assignment-1");
+      expect(cleared).toBeDefined();
+      expect(cleared?.reworkOrderedBy).toBeUndefined();
+      expect(cleared?.reworkOrderedAt).toBeUndefined();
+      // 清掉的只是 Rework 留痕：记录还在、其余字段不变。
+      expect(cleared?.verdictKind).toBeUndefined();
+
+      // 撤回后这一次 Rework 没有生效，可以重新下（换了 Operator 也行）
+      expect(
+        await store.orderRework("assignment-1", {
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBeDefined();
+      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
+        "operator-2",
+      );
+    });
+
+    it("clearReworkOrder：留痕不是同一次下的、之后提交过裁决或记录不存在时返回 false，不改动", async () => {
+      await store.create(newRecord("assignment-1"));
+      await store.orderRework("assignment-1", {
+        reworkOrderedBy: "operator-1",
+        reworkOrderedAt: SUBMITTED_AT,
+      });
+      // 换了 Operator：不是同一次下的，不清（条件带上 who 与 when，防 ABA）
+      expect(
+        await store.clearReworkOrder("assignment-1", {
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: SUBMITTED_AT,
+        }),
+      ).toBe(false);
+      // 同一个 Operator、别的时间：也不是同一次
+      expect(
+        await store.clearReworkOrder("assignment-1", {
+          reworkOrderedBy: "operator-1",
+          reworkOrderedAt: new Date(SUBMITTED_AT.getTime() + 1),
+        }),
+      ).toBe(false);
+      expect((await store.get("assignment-1"))?.reworkOrderedBy).toBe(
+        "operator-1",
+      );
+
+      // 留痕之后提交过裁决：不能连裁决一起当成「没下过」
+      await store.create(newRecord("assignment-2"));
+      const later = { reworkOrderedBy: "operator-1", reworkOrderedAt: SUBMITTED_AT };
+      await store.orderRework("assignment-2", later);
+      await store.submitVerdict("assignment-2", {
+        verdictKind: "payWorker",
+        submittedBy: "operator-1",
+        submittedAt: SUBMITTED_AT,
+      });
+      expect(await store.clearReworkOrder("assignment-2", later)).toBe(false);
+      const kept = await store.get("assignment-2");
+      expect(kept).toBeDefined();
+      expect(kept?.reworkOrderedBy).toBe("operator-1");
+      expect(kept?.verdictKind).toBe("payWorker");
+
+      // 记录不存在
+      expect(await store.clearReworkOrder("assignment-404", later)).toBe(false);
+    });
+
     it("并发两次 orderRework：恰好一次成功，留痕只有一份（#548 验收标准 2）", async () => {
       await store.create(newRecord("assignment-1"));
       const results = await Promise.allSettled([

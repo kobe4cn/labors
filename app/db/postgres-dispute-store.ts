@@ -204,6 +204,28 @@ export class PostgresDisputeStore implements DisputeStore {
     return rows[0] === undefined ? undefined : recordFromRow(rows[0]);
   }
 
+  async clearReworkOrder(
+    assignmentId: string,
+    order: DisputeReworkOrder,
+  ): Promise<boolean> {
+    if (!isPlausibleId(assignmentId)) return false;
+    // 条件带上 who 与 when（只撤回同一次写下的留痕，防 ABA），且之后没
+    // 提交过裁决；并发下别的写入改过留痕时得 0 行，返回 false。
+    const rows = await this.db
+      .update(schema.disputes)
+      .set({ reworkOrderedBy: null, reworkOrderedAt: null })
+      .where(
+        and(
+          eq(schema.disputes.assignmentId, assignmentId),
+          eq(schema.disputes.reworkOrderedBy, order.reworkOrderedBy),
+          eq(schema.disputes.reworkOrderedAt, order.reworkOrderedAt),
+          isNull(schema.disputes.verdictKind),
+        ),
+      )
+      .returning({ assignmentId: schema.disputes.assignmentId });
+    return rows[0] !== undefined;
+  }
+
   async confirmWithEntries(
     assignmentId: string,
     confirm: DisputeVerdictConfirmation,
