@@ -5339,7 +5339,8 @@ test.describe.serial("主链路", () => {
 
     // 批次行：worker-1 一行「待转账」，实付 NZ$107.66（12000 − 1234）+
     // 扣回 NZ$12.34 = Job 价格 NZ$120.00。账本记 PAYOUT_PENDING、不进
-    // PAIDOUT（财务登记转账后才转入，#1311）。
+    // PAIDOUT（财务登记转账后才转入，#1311）。批次行带完整账号快照——
+    // 下面「页面不含账号」的断言以它为对照。
     const lines = (await repo.listPayoutLines()).filter(
       (line) => line.payoutId === payout.id,
     );
@@ -5349,6 +5350,7 @@ test.describe.serial("主链路", () => {
       status: "pending",
       amount: 10_766,
       recovered: 1_234,
+      accountNumber: "12-3456-0000001-000",
     });
     const workerEntries = (await repo.listLedgerEntries()).filter(
       (entry) => entry.to === "PAIDOUT:worker-1" || entry.to === "PAYOUT_PENDING:worker-1",

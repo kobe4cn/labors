@@ -20,7 +20,7 @@ async function worker1BonusEntries() {
   );
 }
 
-test("财务 Operator 发放 Additional Bonus：网关不可用照常发放，成功提示与账本条目；金额 0 显示字段错误不写库", async ({
+test("财务 Operator 发放 Additional Bonus：成功提示与账本条目；金额 0 显示字段错误不写库", async ({
   page,
 }) => {
   const before = await worker1BonusEntries();
