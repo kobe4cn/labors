@@ -443,6 +443,13 @@ async function main(): Promise<number> {
       // CI 用 fake、不依赖外部网络」）。空串按「没配」处理，补全返回 unavailable。
       ADDRESSFINDER_KEY: "",
       ADDRESSFINDER_SECRET: "",
+      // STRIPE_* 同理显式置空（#1319 验收）：readStripeEnv 缺键时也读本地
+      // .env，配了真密钥时管理员 intent=start 会真去 Stripe 建 Customer /
+      // SetupIntent。空串按「没配」处理，收款开关关闭，start 得 503。
+      STRIPE_SECRET_KEY: "",
+      STRIPE_PUBLISHABLE_KEY: "",
+      STRIPE_WEBHOOK_SECRET: "",
+      STRIPE_ALLOW_TEST_KEYS: "",
     });
     console.log(`生产服务就绪：${appOrigin}`);
 

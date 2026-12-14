@@ -15,6 +15,16 @@ const zhCN: Record<keyof typeof enOrganizationPaymentMethod, string> = {
   "organizationPaymentMethod.field.last4": "后 4 位",
   "organizationPaymentMethod.type.card": "银行卡",
   "organizationPaymentMethod.type.nz_bank_account": "新西兰银行账户",
+  "organizationPaymentMethod.action.bind": "绑定付款方式",
+  "organizationPaymentMethod.action.replace": "替换付款方式",
+  "organizationPaymentMethod.action.starting": "正在准备…",
+  "organizationPaymentMethod.setup.submit": "确认绑定",
+  "organizationPaymentMethod.setup.submitting": "正在绑定…",
+  "organizationPaymentMethod.setup.cancel": "取消",
+  "organizationPaymentMethod.gatewayNotConfigured": "付款网关未配置。",
+  "organizationPaymentMethod.paymentsUnavailable": "收款未开启。",
+  "organizationPaymentMethod.bindSuccess": "绑定成功。",
+  "organizationPaymentMethod.bindFailed": "绑定失败，请核对信息后重试。",
 };
 
 export default zhCN;

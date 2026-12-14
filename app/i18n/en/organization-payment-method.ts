@@ -13,4 +13,17 @@ export default {
   "organizationPaymentMethod.field.last4": "Last 4 digits",
   "organizationPaymentMethod.type.card": "Card",
   "organizationPaymentMethod.type.nz_bank_account": "NZ bank account",
+  "organizationPaymentMethod.action.bind": "Add payment method",
+  "organizationPaymentMethod.action.replace": "Replace payment method",
+  "organizationPaymentMethod.action.starting": "Preparing…",
+  "organizationPaymentMethod.setup.submit": "Save payment method",
+  "organizationPaymentMethod.setup.submitting": "Saving payment method…",
+  "organizationPaymentMethod.setup.cancel": "Cancel",
+  "organizationPaymentMethod.gatewayNotConfigured":
+    "Payment gateway is not configured.",
+  "organizationPaymentMethod.paymentsUnavailable":
+    "Payment collection is not enabled.",
+  "organizationPaymentMethod.bindSuccess": "Payment method saved.",
+  "organizationPaymentMethod.bindFailed":
+    "Could not save payment method. Please check your details and try again.",
 } as const;
