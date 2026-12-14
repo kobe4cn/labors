@@ -2403,6 +2403,24 @@ test.describe.serial("主链路", () => {
       // #1058：打开后焦点落在浮层里第一个导航项上（键盘用户不用 Tab
       // 走过整页才能到导航）；按 Esc 关闭后浮层隐藏，焦点还给 ☰。
       await expect(nav.getByRole("link").first()).toBeFocused();
+
+      // #1150（拆 2/2）焦点陷阱：Shift+Tab 从第一个链接绕到最后一个，
+      // Tab 回到第一个；连按 Tab 走完所有链接（每按一步焦点都不在 main
+      // 里：列容器 inert + trap 手动处理首尾跳转，焦点不再漏到遮罩下面的
+      // 内容或 root 里的语言切换器），走完回到第一个链接。
+      const linkCount = await nav.getByRole("link").count();
+      const focusedInMain = () =>
+        page.evaluate(() => document.querySelectorAll("main :focus").length);
+      await page.keyboard.press("Shift+Tab");
+      await expect(nav.getByRole("link").last()).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(nav.getByRole("link").first()).toBeFocused();
+      for (let step = 0; step < linkCount; step++) {
+        await page.keyboard.press("Tab");
+        await expect.poll(focusedInMain).toBe(0);
+      }
+      await expect(nav.getByRole("link").first()).toBeFocused();
+
       await page.keyboard.press("Escape");
       await expect(nav).toBeHidden();
       await expect(expandButton).toBeFocused();
@@ -2427,6 +2445,82 @@ test.describe.serial("主链路", () => {
     } finally {
       // playwright.config.ts 只配了 Desktop Chrome：用完改回原视口，
       // 免得影响后面的用例。
+      if (original) {
+        await page.setViewportSize(original);
+      }
+    }
+  });
+
+  // #1150 护栏（拆 1/2）：1280 宽（lg 及以上）桌面布局不变——侧栏默认
+  // 完整展开、窄屏 ☰ 不可见、遮罩不渲染；宽屏 ☰ 在 w-60 / w-16 间切换，
+  // 焦点不被浮层逻辑抢走、主区域链接仍可聚焦。operator-2 复用上面的登录
+  // 会话；Playwright 默认视口就是 1280，仍显式设置，避免以后改默认值后
+  // 本用例失去意义。宽屏 ☰ 的可访问名称随折叠状态切换，用 /sidebar/ 匹配：
+  // 1280 下窄屏 ☰（lg:hidden）不进可访问性树，任何时候都只匹配宽屏那一个。
+  test("Operator 宽屏 1280：☰ 切换侧栏 w-60 / w-16，不出浮层和遮罩（#1150 护栏）", async () => {
+    const page = operatorPage!;
+    const original = page.viewportSize();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const desktopToggle = page.getByRole("button", { name: /sidebar/ });
+    const mask = page.locator("div.fixed.inset-0");
+    try {
+      await page.goto("/operator/jobs");
+      const nav = page.getByRole("navigation", {
+        name: "Operator main navigation",
+      });
+      // 默认展开：侧栏完整 240px，宽屏 ☰ aria-expanded=true；窄屏 ☰
+      // 在 1280 下不可见（0 匹配），遮罩只在 mobileOpen 时渲染。
+      await expect(nav).toBeVisible();
+      await expect(desktopToggle).toBeVisible();
+      await expect(desktopToggle).toHaveAttribute("aria-expanded", "true");
+      const box = await nav.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.width).toBeGreaterThan(230);
+      await expect(
+        page.getByRole("button", { name: "Expand sidebar" }),
+      ).toHaveCount(0);
+      await expect(mask).toHaveCount(0);
+
+      // 焦点不被浮层逻辑抢走：焦点放在宽屏 ☰ 上再 Tab，焦点进主区域
+      // 第一个可聚焦元素（状态筛选的第一个链接），不是被拉进侧栏导航。
+      const firstFilterLink = page
+        .getByRole("navigation", { name: "Filter by status" })
+        .getByRole("link")
+        .first();
+      await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(firstFilterLink).toBeFocused();
+
+      // 点宽屏 ☰：收成只剩图标（64px），aria-expanded 变 false，焦点留在
+      // ☰ 上（原生点击行为），没有被浮层逻辑抢进导航；lg 下遮罩依然不渲染。
+      await desktopToggle.click();
+      await expect(desktopToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(desktopToggle).toBeFocused();
+      const collapsed = await nav.boundingBox();
+      expect(collapsed).not.toBeNull();
+      expect(collapsed!.width).toBeLessThan(100);
+      await expect(mask).toHaveCount(0);
+
+      // 折叠后主区域链接仍可聚焦：焦点回 ☰ 再 Tab，仍进主区域。
+      await desktopToggle.focus();
+      await page.keyboard.press("Tab");
+      await expect(firstFilterLink).toBeFocused();
+
+      // 再点宽屏 ☰：恢复展开（aria-expanded 变 true），宽度回到 240px，
+      // 焦点仍在 ☰ 上，遮罩始终没有出现。
+      await desktopToggle.click();
+      await expect(desktopToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(desktopToggle).toBeFocused();
+      const reopened = await nav.boundingBox();
+      expect(reopened).not.toBeNull();
+      expect(reopened!.width).toBeGreaterThan(230);
+      await expect(mask).toHaveCount(0);
+    } finally {
+      // 失败路径可能停在折叠态：先点回展开再把视口还原（写法同上面
+      // #813 用例），免得影响后面的用例。
+      if ((await desktopToggle.getAttribute("aria-expanded")) === "false") {
+        await desktopToggle.click();
+      }
       if (original) {
         await page.setViewportSize(original);
       }
