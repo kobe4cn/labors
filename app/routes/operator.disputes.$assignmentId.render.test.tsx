@@ -376,7 +376,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     const section = rulingSection(html, "裁决状态");
 
     expect(section).toMatch(/<dt[^>]*>裁决内容<\/dt>/);
-    expect(section).toContain(">按比例拆分 · Worker 份额 12.34%</dd>");
+    expect(section).toContain(">按比例拆分 · 工人份额 12.34%</dd>");
   });
 
   it("escalate 回 disputed 仍未裁决：reworkOrdered 提示行出现", () => {
