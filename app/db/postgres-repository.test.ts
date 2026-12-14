@@ -4422,6 +4422,115 @@ describePg("PostgresWarrantyClaimStore（#355）", () => {
       );
     }
   });
+
+  it("Recovery 处理四个命令：权限列空值 / 脏值按最小权限（general）403，finance 放行（#1025，ADR 0006）", async () => {
+    const clock = new FakeClock(CLAIM_NOW);
+    const market = marketplace(clock);
+    const repo = new PostgresRepository(pool);
+    // 欠款先造好（账本列没有外键），worker 用户也真实存在：门禁若被
+    // 去掉，处理会真写 recovery_actions（worker_id / operator_id 有
+    // users 外键），测试才守得住。
+    await repo.createUser({
+      id: "worker-1",
+      phone: "+64219944001",
+      role: "worker",
+    });
+    await repo.appendLedgerEntry({
+      at: CLAIM_NOW,
+      from: "RECOVERY:worker-1",
+      to: "GUARANTEE",
+      amount: 15_000,
+      memo: "Guarantee refund recovery",
+    });
+
+    // finance 放行：处理记录多一条，operatorId 是会话用户
+    const finance = await repo.createUser({
+      id: "op-recovery-fin",
+      phone: "+64219944002",
+      role: "operator",
+      operatorPermission: "finance",
+    });
+    const writeOff = await commandsFor(finance, market).writeOffRecovery(
+      "worker-1",
+      "10.00",
+      "核销",
+    );
+    expect(writeOff.operatorId).toBe("op-recovery-fin");
+    const actionsAfterFinance = await repo.listRecoveryActions();
+    expect(actionsAfterFinance).toHaveLength(1);
+    const ledgerAfterFinance = (await repo.listLedgerEntries()).length;
+
+    /** 读回用户后走门面调四个命令，断言 403 且账本 / 处理记录不变。 */
+    async function expectRecoveryForbidden(id: string) {
+      const user = await repo.getUser(id);
+      assert(user !== undefined);
+      const commands = commandsFor(user, market);
+      const calls = [
+        ["listRecoveries", () => commands.listRecoveries()],
+        [
+          "writeOffRecovery",
+          () => commands.writeOffRecovery("worker-1", "10.00", "核销"),
+        ],
+        [
+          "collectRecovery",
+          () => commands.collectRecovery("worker-1", "10.00", "收回"),
+        ],
+        [
+          "markRecoveryCollecting",
+          () => commands.markRecoveryCollecting("worker-1", "催收中"),
+        ],
+      ] as const;
+      for (const [label, call] of calls) {
+        let caught: unknown;
+        try {
+          await call();
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught, `${label} 应被拒`).not.toBeUndefined();
+        expect((caught as { init?: ResponseInit }).init?.status, label).toBe(
+          403,
+        );
+      }
+      // 403 发生在进 core 之前：账本与处理记录一条都不多
+      expect(await repo.listRecoveryActions()).toEqual(actionsAfterFinance);
+      expect(await repo.listLedgerEntries()).toHaveLength(ledgerAfterFinance);
+      // 没有权限键 = 按普通运营对待，财务命令不放行
+      expect(user).not.toHaveProperty("operatorPermission");
+    }
+
+    // NULL（未设权限）走 createUser，不用去约束。
+    await repo.createUser({
+      id: "op-recovery-null",
+      phone: "+64219944003",
+      role: "operator",
+    });
+    await expectRecoveryForbidden("op-recovery-null");
+
+    // 脏值：CHECK 约束挡不住的存量行（约束被 DROP 后塞进去的）。
+    // FINANCE（大小写不同）与两端空格是 #1025 补的两种近形脏值。
+    const dirty = ["FINANCE", " finance ", "admin"] as const;
+    await pool.query(
+      `ALTER TABLE users DROP CONSTRAINT users_operator_permission_check`,
+    );
+    try {
+      for (const [index, permission] of dirty.entries()) {
+        await pool.query(
+          `INSERT INTO users (id, phone, role, operator_permission, created_at)
+           VALUES ($1, $2, 'operator', $3, now())`,
+          [`op-recovery-dirty-${index}`, `+6421994410${index + 1}`, permission],
+        );
+        await expectRecoveryForbidden(`op-recovery-dirty-${index}`);
+      }
+    } finally {
+      // 脏行清掉、约束加回去（ADD 校验全表，脏行在场加不回）。
+      await truncateAll(pool);
+      await pool.query(
+        `ALTER TABLE users ADD CONSTRAINT users_operator_permission_check
+         CHECK (operator_permission IS NULL OR operator_permission IN ('general', 'finance'))`,
+      );
+    }
+  });
 });
 
 // Notifier 的 PostgreSQL 适配器（#538）：契约用例与 FakeNotifier
