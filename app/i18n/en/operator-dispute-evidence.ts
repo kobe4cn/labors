@@ -52,7 +52,7 @@ export default {
   "operator.disputeEvidence.form.kind.split": "Split by percentage",
   "operator.disputeEvidence.form.workerPercent": "Worker share (%)",
   "operator.disputeEvidence.form.workerPercentHelp":
-    "Between 0 and 100, up to two decimal places. The remainder goes to the requester.",
+    "More than 0 and less than 100, up to two decimal places. The remainder goes to the requester. To pay or refund in full, choose the full option instead.",
   "operator.disputeEvidence.form.preview.base": "Split base",
   "operator.disputeEvidence.form.preview.worker": "Worker receives",
   "operator.disputeEvidence.form.preview.requester": "Refunded to requester",
@@ -61,7 +61,7 @@ export default {
   "operator.disputeEvidence.form.error.invalid_kind":
     "Choose one of the three money rulings.",
   "operator.disputeEvidence.form.error.invalid_percent":
-    "Enter the worker share as a percentage between 0 and 100 with at most two decimal places.",
+    "Enter the worker share as a percentage more than 0 and less than 100, with at most two decimal places.",
   "operator.disputeEvidence.form.error.conflict":
     "This dispute has already been ruled on or is no longer disputed. Reload the page to see the current state.",
   "operator.disputeEvidence.variationStatus.pending": "Pending approval",

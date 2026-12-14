@@ -4642,7 +4642,7 @@ test.describe.serial("主链路", () => {
     await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
     await expect(
       rulingCard.getByText(
-        "Enter the worker share as a percentage between 0 and 100",
+        "Enter the worker share as a percentage more than 0 and less than 100",
       ),
     ).toBeVisible();
     await expect(rulingCard.getByText("Not ruled")).toBeVisible();

@@ -589,6 +589,53 @@ describe("/operator/disputes/:assignmentId action：提交资金类裁决（#129
     expect(data.canSubmitVerdict).toBe(false);
   });
 
+  // #1293 审查：Rework → 返工重交 → Requester escalate 回 disputed 后，
+  // Dispute 记录仍带 reworkOrderedAt（escalate 不写记录）。页面必须按
+  // 未裁决处理、出表单，且能提交终裁。escalate 的前置（返工重交）
+  // 不在本路由范围，这里用仓库条件更新把 Assignment 送回 disputed，
+  // 与 escalate 落库的结果相同（状态 disputed、沿用 disputedAt）。
+  it("Rework 后经 escalate 回到 disputed：表单照常下发，能提交终裁", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", assignmentId);
+    const repo = state.repo!;
+    const reworked = (await repo.getAssignment(assignmentId))!;
+    expect(reworked.status).toBe("rejected");
+    const moved = await repo.transitionAssignment(
+      { ...reworked, status: "disputed" },
+      {
+        status: reworked.status,
+        rejections: reworked.rejections.length,
+        variations: reworked.variations.length,
+        variationPending: false,
+        disputed: reworked.disputedAt !== undefined,
+      },
+    );
+    expect(moved?.status).toBe("disputed");
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+    expect(data.ruling.status).toBe("none");
+    expect(data.ruling.reworkOrdered).toBe(true);
+    expect(data.canSubmitVerdict).toBe(true);
+
+    const ledgerBefore = await repo.listLedgerEntries();
+    const response = await route.action(
+      actionArgs(assignmentId, verdictForm({ intent: "payWorker" }), {
+        Cookie: cookie,
+      }),
+    );
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.reworkOrderedAt).toBeDefined();
+  });
+
   it("finance 提交全退 Requester：同样只留痕（提交不区分权限，确认才归财务）", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();

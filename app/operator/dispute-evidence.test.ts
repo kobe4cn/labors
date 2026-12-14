@@ -459,10 +459,10 @@ describe("disputeRulingStatus", () => {
   }
 
   it("没有记录、或只有基本字段的空记录：未裁决（none）", () => {
-    expect(disputeRulingStatus(undefined)).toBe("none");
-    expect(disputeRulingStatus(record())).toBe("none");
+    expect(disputeRulingStatus(undefined, "rejected")).toBe("none");
+    expect(disputeRulingStatus(record(), "rejected")).toBe("none");
     expect(
-      disputeRulingStatus(record({ raisedBy: "requester-1" })),
+      disputeRulingStatus(record({ raisedBy: "requester-1" }), "rejected"),
     ).toBe("none");
   });
 
@@ -479,6 +479,7 @@ describe("disputeRulingStatus", () => {
           confirmedAt: new Date("2026-12-14T01:00:00Z"),
           resolvedAt: new Date("2026-12-14T01:00:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("resolved");
   });
@@ -491,6 +492,7 @@ describe("disputeRulingStatus", () => {
           submittedBy: "operator-2",
           submittedAt: new Date("2026-12-13T23:30:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("pendingFinance");
   });
@@ -502,8 +504,23 @@ describe("disputeRulingStatus", () => {
           reworkOrderedBy: "operator-2",
           reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("reworkOrdered");
+  });
+
+  // #1293 审查：escalate 不写 Dispute 记录，reworkOrderedAt 一直留着；
+  // Assignment 已回到 disputed 时按未裁决判，页面才出终裁表单。
+  it("Rework 后 escalate 回 disputed、仍没有 verdictKind：未裁决（none）", () => {
+    expect(
+      disputeRulingStatus(
+        record({
+          reworkOrderedBy: "operator-2",
+          reworkOrderedAt: new Date("2026-12-13T22:00:00Z"),
+        }),
+        "disputed",
+      ),
+    ).toBe("none");
   });
 
   it("Rework 后又提交资金类裁决（reworkOrderedAt 与 verdictKind 都在、confirmedAt 空）：按资金类裁决判", () => {
@@ -516,6 +533,7 @@ describe("disputeRulingStatus", () => {
           submittedBy: "operator-1",
           submittedAt: new Date("2026-12-13T23:00:00Z"),
         }),
+        "rejected",
       ),
     ).toBe("pendingFinance");
   });

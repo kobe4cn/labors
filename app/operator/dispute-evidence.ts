@@ -112,12 +112,15 @@ export interface DisputeRulingView {
  * 会一直保留，所以先判结案、再判资金类裁决、最后才看 Rework：
  * `resolvedAt` 有值 → 已结案；`verdictKind` 有值且 `confirmedAt` 为空 →
  * 待财务确认；`reworkOrderedAt` 有值且没有 `verdictKind` → 已要求
- * Rework；其余（包括没有记录）→ 未裁决。`DisputeVerdictKind` 的类型和
+ * Rework——但 Assignment 已经 escalate 回 disputed 时不算（escalate 不写
+ * Dispute 记录，reworkOrderedAt 一直留着），按未裁决处理，页面照常出
+ * 资金类裁决表单（#1293 审查）；其余（包括没有记录）→ 未裁决。`DisputeVerdictKind` 的类型和
  * DB 约束都允许 "rework"，但代码从不写入，这里按字面归入资金类判断，
  * 不另做特殊处理。
  */
 export function disputeRulingStatus(
   record: DisputeRecord | undefined,
+  assignmentStatus: AssignmentStatus,
 ): DisputeRulingStatus {
   if (record === undefined) {
     return "none";
@@ -130,7 +133,8 @@ export function disputeRulingStatus(
   }
   if (
     record.reworkOrderedAt !== undefined &&
-    record.verdictKind === undefined
+    record.verdictKind === undefined &&
+    assignmentStatus !== "disputed"
   ) {
     return "reworkOrdered";
   }
@@ -138,8 +142,11 @@ export function disputeRulingStatus(
 }
 
 /** 记录 → 裁决区块：none 不带人与时刻，其余按状态取对应的留痕字段。 */
-function rulingView(record: DisputeRecord | undefined): DisputeRulingView {
-  const status = disputeRulingStatus(record);
+function rulingView(
+  record: DisputeRecord | undefined,
+  assignmentStatus: AssignmentStatus,
+): DisputeRulingView {
+  const status = disputeRulingStatus(record, assignmentStatus);
   const reworkOrdered = record?.reworkOrderedAt !== undefined;
   if (record === undefined || status === "none") {
     return { status, reworkOrdered };
@@ -218,7 +225,7 @@ export async function loadDisputeEvidence(
     jobId: assignment.jobId,
     title: titles.get(assignment.jobId) ?? assignment.jobId,
     status: assignment.status,
-    ruling: rulingView(record),
+    ruling: rulingView(record, assignment.status),
     splitBase:
       job === undefined
         ? undefined

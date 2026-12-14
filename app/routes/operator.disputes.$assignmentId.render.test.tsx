@@ -468,7 +468,7 @@ describe("裁决内容与资金类裁决表单（#1293）", () => {
     expect(section).toMatch(/value="３０"/);
     expect(section).toContain('aria-invalid="true"');
     expect(section).toContain(
-      "Enter the worker share as a percentage between 0 and 100",
+      "Enter the worker share as a percentage more than 0 and less than 100",
     );
     expect(section).not.toContain(">NZ$");
   });
