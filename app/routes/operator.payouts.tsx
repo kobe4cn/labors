@@ -109,11 +109,7 @@ export async function loader({ request }: Route.LoaderArgs) {
 }
 
 /** action 的错误码：组件按它映射提示文案（operator.payouts.error.*）。 */
-const PAYOUT_ACTION_ERRORS = [
-  "paymentsUnavailable",
-  "nothingToPay",
-  "payoutFailed",
-] as const;
+const PAYOUT_ACTION_ERRORS = ["nothingToPay", "payoutFailed"] as const;
 
 export type PayoutActionError = (typeof PAYOUT_ACTION_ERRORS)[number];
 
@@ -140,7 +136,7 @@ function payoutErrorCode(actionData: unknown): PayoutActionError | undefined {
 
 export async function action({ request }: Route.ActionArgs) {
   // 检查顺序固定（票面 Watch out）：跨站 → 权限 → intent 分流 →（发放
-  // 分支）→ 网关 → runPayout，任何拒绝都发生在写库之前。403 要 throw
+  // 分支）→ runPayout，任何拒绝都发生在写库之前。403 要 throw
   // 交给 root ErrorBoundary：return 裸 Response 会变成 actionData，组件
   // 里取属性就 500（#226）。
   const forbidden = rejectCrossSitePost(request);
@@ -160,23 +156,21 @@ export async function action({ request }: Route.ActionArgs) {
   if (intents.length > 0) {
     return data(null, { status: 400 });
   }
-  // 真实网关接入前生产环境没有打款入口：明确的 503，不写库（与发布页
-  // 同一做法，requester.jobs.new.tsx）。发放分支在上面已经返回，不受
-  // 网关可用性影响（#1223）。
-  if (!isPaymentGatewayAvailable()) {
-    return data({ error: "paymentsUnavailable" }, { status: 503 });
-  }
+  // 生产环境照样能跑（#1309，ADR 0015）：runPayout 只生成「待转账」批次
+  // 并记 PAYOUT_PENDING，不调支付网关，不再按网关可用性挡 503。
   try {
     await commands.runPayout();
     return data(null);
   } catch (error) {
-    // 没有应付：core 在 exclusive("payout") 锁内判断，不写批次、不记账
-    //（#375）。并发 / 重复提交的后到者也走这里，不能在锁外先查余额。
+    // 没有应付（或应付的 Worker 都没有银行账户，#1308）：core 在
+    // exclusive("payout") 锁内判断，不写批次、不记账（#375）。并发 /
+    // 重复提交的后到者也走这里，不能在锁外先查余额。
     if (isNothingToPayError(error)) {
       return data({ error: "nothingToPay" }, { status: 409 });
     }
-    // 网关中途失败：已付 Worker 的账本条目留下（core 先转账后记账），
-    // 不回滚也不吞错——细节进日志供排查，页面只拿到错误码（决定 3A）。
+    // 中途失败（如账本写入失败）：批次行和账本条目由 Repository 在同一个
+    // 事务里写入，失败时整批不落、不留半截；不吞错——细节进日志供排查，
+    // 页面只拿到错误码。
     console.error(
       `[operator.payouts] runPayout failed: ${formatErrorForLog(error)}`,
     );

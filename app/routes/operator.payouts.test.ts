@@ -2,9 +2,9 @@
 //（ADR 0006——未登录 302 到登录页，Worker / Requester / general Operator /
 // 未设权限的 Operator 403，页面与 .data 请求都挡）与统计卡 / 历史表格数据
 //（展示串在服务端拼好；金额仍下发 cents，由组件的 Money 加 NZ$ 前缀）；
-// #375 的执行打款 action：拒绝路径一律不写库（withoutWrite 回归网）、
-// 网关可用性由 state.production 驱动（真实实现是 !isProduction()，fake
-// 网关不许进生产）。
+// #375 的执行打款 action：拒绝路径一律不写库（withoutWrite 回归网）。
+// #1309 起 action 不再按网关可用性挡 503（建批不调网关，ADR 0015）；
+// state.production 只驱动替身的 isPaymentGatewayAvailable，留作回归网。
 // repository.server / marketplace.server 换成内存 fake（写法同
 // app/test/worker-routes.ts，本文件单独持有 state）。
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -189,6 +189,31 @@ async function createOperator(
   return commitLogin(new Request("http://x/"), id);
 }
 
+/** 权限列的脏值与空值：大小写不同、带空白、未知值、null。 */
+const DIRTY_PERMISSIONS: ReadonlyArray<readonly [string, string | null]> = [
+  ["\"Finance\"（大小写不对）", "Finance"],
+  ["\" finance \"（带空白）", " finance "],
+  ["\"admin\"（非法值）", "admin"],
+  ["null（空值）", null],
+];
+
+/** 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
+ *  不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏
+ *  数据）。requireOperator 必须严格比较 "finance"，大小写 / 空白 /
+ *  其他值 / null 都按最小权限处理。 */
+function dirtyOperatorPermission(
+  repo: InMemoryRepository,
+  permission: string | null,
+) {
+  const getUser = repo.getUser.bind(repo);
+  vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
+    const user = await getUser(id);
+    return user === undefined
+      ? user
+      : { ...user, operatorPermission: permission as never };
+  });
+}
+
 beforeEach(() => {
   state.repo = new InMemoryRepository();
   state.clock = new FakeClock(NOW);
@@ -330,6 +355,24 @@ describe("/operator/payouts loader：财务门禁", () => {
     expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
   });
 
+  // 权限列脏值与空值（造法见 dirtyOperatorPermission，与 action 的用例
+  // 同一张表）：预览、批次历史都在 loader 里下发，页面与 .data 都要挡。
+  it.each(
+    DIRTY_PERMISSIONS.flatMap(([label, permission]) =>
+      [PAGE_URL, DATA_URL].map((url) => [label, url, permission] as const),
+    ),
+  )("权限列为 %s 的 Operator 请求 %s：同样 403", async (_label, url, permission) => {
+    const { operatorPayouts } = await loadRoutes();
+    const cookie = await createOperator("operator-dirty", "+64219941098");
+    dirtyOperatorPermission(state.repo!, permission);
+
+    const caught = await catchThrown(() =>
+      operatorPayouts.loader(payoutsLoaderArgs({ Cookie: cookie }, url)),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+  });
+
   it("finance Operator：放行并返回统计数据", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await createOperator(
@@ -345,24 +388,6 @@ describe("/operator/payouts loader：财务门禁", () => {
     expect(data.workerCount).toBe(0);
     expect(data.total).toBe(0);
     expect(data.rows).toEqual([]);
-    // 开发（fake 网关）：按钮可见。
-    expect(data.paymentsAvailable).toBe(true);
-  });
-
-  it("生产环境：paymentsAvailable 为 false（按钮不渲染，#235 决定 A1）", async () => {
-    const { operatorPayouts } = await loadRoutes();
-    const cookie = await createOperator(
-      "operator-1",
-      "+64210000004",
-      "finance",
-    );
-    state.production = true;
-
-    const data = await operatorPayouts.loader(
-      payoutsLoaderArgs({ Cookie: cookie }),
-    );
-
-    expect(data.paymentsAvailable).toBe(false);
   });
 });
 
@@ -690,30 +715,16 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     });
   });
 
-  // 权限列脏值：createUser 的 fail-closed 校验造不进，绕过它——建一个
-  // 不带权限的 Operator 登录，再让 getUser 返回脏值（模拟库里已有的脏数据）。
-  // requireOperator 必须严格比较 "finance"，大小写 / 空白 / 其他值都按 general。
+  // 权限列脏值与空值（造法见 dirtyOperatorPermission）：页面与 .data 各跑一遍。
   it.each(
-    [
-      ["\"Finance\"（大小写不对）", "Finance"],
-      ["\" finance \"（带空白）", " finance "],
-      ["\"admin\"（非法值）", "admin"],
-      ["null（空值）", null],
-    ].flatMap(([label, permission]) =>
+    DIRTY_PERMISSIONS.flatMap(([label, permission]) =>
       [PAGE_URL, DATA_URL].map((url) => [label, url, permission] as const),
     ),
   )("权限列为 %s 的 Operator 请求 %s：403，不写库", async (_label, url, permission) => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     await acceptedJob(getServerMarketplace());
     const cookie = await createOperator("operator-dirty", "+64219941098");
-    const repo = state.repo!;
-    const getUser = repo.getUser.bind(repo);
-    vi.spyOn(repo, "getUser").mockImplementation(async (id) => {
-      const user = await getUser(id);
-      return user === undefined
-        ? user
-        : { ...user, operatorPermission: permission as never };
-    });
+    dirtyOperatorPermission(state.repo!, permission);
 
     await withoutWrite(async () => {
       const caught = await catchThrown(() =>
@@ -806,23 +817,38 @@ describe("/operator/payouts action：执行打款的门禁（#375）", () => {
     });
   });
 
-  it("生产环境（网关不可用）：503 paymentsUnavailable，不写库（#235 决定 A1）", async () => {
+  it("网关不可用（生产环境）：Run payout 照样成功、不再 503，批次行全部是「待转账」（#1309，ADR 0015）", async () => {
     const { operatorPayouts, getServerMarketplace } = await loadRoutes();
     await acceptedJob(getServerMarketplace());
+    await bankedWorker("w1", "+64210000012");
     const cookie = await createOperator(
       "operator-1",
       "+64210000004",
       "finance",
     );
+    // state.production 让替身的 isPaymentGatewayAvailable 返回 false。路由
+    // 已经不读网关可用性（建批不调网关），留着当回归网：有人把门禁加回
+    // action，这条就变红。
     state.production = true;
 
-    await withoutWrite(async () => {
-      const result = (await operatorPayouts.action(
-        actionArgs({ Cookie: cookie }),
-      )) as { data: { error: string }; init: ResponseInit };
-      expect(result.init.status).toBe(503);
-      expect(result.data.error).toBe("paymentsUnavailable");
-    });
+    const result = (await operatorPayouts.action(
+      actionArgs({ Cookie: cookie }),
+    )) as { data: unknown; init?: ResponseInit };
+    expect(result.init?.status ?? 200).toBe(200);
+    expect(result.data).toBeNull();
+
+    const payouts = await state.repo!.listPayouts();
+    expect(payouts).toHaveLength(1);
+    // 每行都是「待转账」：等财务登记转账结果（#1311），不调网关。
+    expect(
+      (await state.repo!.listPayoutLines()).map((line) => [
+        line.payoutId,
+        line.workerId,
+        line.amount,
+        line.status,
+      ]),
+    ).toEqual([[payouts[0]!.id, "w1", 10_000, "pending"]]);
+    expect(state.gateway!.payouts).toEqual([]);
   });
 
   it("没有待打款余额：409 nothingToPay，不写库（core 在打款锁内判空，不写批次）", async () => {
@@ -1036,7 +1062,7 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
     expect(await state.repo!.listPayouts()).toEqual([]);
   });
 
-  it("生产环境（网关不可用）：grantBonus 仍成功；不带 intent 的 POST 仍走打款分支拿 503（#235 决定 A1）", async () => {
+  it("网关不可用（生产环境）：grantBonus 仍成功；不带 intent 的 POST 不被当成 grantBonus，走打款分支", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
@@ -1054,22 +1080,24 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
     ).toHaveLength(1);
 
     // 同一环境下不带请求体的 POST（确认弹窗的形状）不被当成 grantBonus：
-    // 仍然撞网关检查拿 503、不写库。
+    // 走打款分支——worker-1 刚拿到 2500 分应付，但没有银行账户不入批
+    //（#1308），409 nothingToPay、不写库（再发一笔 Bonus 才会写账）。
     await withoutWrite(async () => {
       const payoutResult = (await operatorPayouts.action(
         actionArgs({ Cookie: cookie }),
       )) as { data: { error: string }; init: ResponseInit };
-      expect(payoutResult.init.status).toBe(503);
-      expect(payoutResult.data.error).toBe("paymentsUnavailable");
+      expect(payoutResult.init.status).toBe(409);
+      expect(payoutResult.data.error).toBe("nothingToPay");
     });
   });
 
-  it("application/json 请求体带 intent=grantBonus：不读 intent，生产环境仍 503（decided 选项 A）", async () => {
+  it("application/json 请求体带 intent=grantBonus：不读 intent，仍走打款分支（409 nothingToPay，decided 选项 A）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
-    state.production = true;
 
+    // 没有应付：打款分支在锁内判空，409、不写库；当成表单读的话会多出
+    // 一笔 BONUS 账本条目（200 granted），两条断言都能抓住。
     await withoutWrite(async () => {
       const result = (await operatorPayouts.action(
         actionArgs(
@@ -1077,16 +1105,15 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
           { body: JSON.stringify({ intent: "grantBonus" }) },
         ),
       )) as { data: { error: string }; init: ResponseInit };
-      expect(result.init.status).toBe(503);
-      expect(result.data.error).toBe("paymentsUnavailable");
+      expect(result.init.status).toBe(409);
+      expect(result.data.error).toBe("nothingToPay");
     });
   });
 
-  it("text/plain 请求体带 intent=grantBonus：不按表单读（formData() 会抛），仍走打款分支（生产 503）", async () => {
+  it("text/plain 请求体带 intent=grantBonus：不按表单读（formData() 会抛），仍走打款分支（409 nothingToPay）", async () => {
     const { operatorPayouts } = await loadRoutes();
     const cookie = await loginFinance();
     await createWorker();
-    state.production = true;
 
     await withoutWrite(async () => {
       const result = (await operatorPayouts.action(
@@ -1095,8 +1122,8 @@ describe("/operator/payouts action：发放 Additional Bonus（#1223）", () => 
           { body: "intent=grantBonus&workerId=worker-1&amount=25.00&reason=Overtime" },
         ),
       )) as { data: { error: string }; init: ResponseInit };
-      expect(result.init.status).toBe(503);
-      expect(result.data.error).toBe("paymentsUnavailable");
+      expect(result.init.status).toBe(409);
+      expect(result.data.error).toBe("nothingToPay");
     });
   });
 
