@@ -12,7 +12,10 @@
 import Stripe from "stripe";
 
 import { isPlausibleId } from "../core/ids";
-import { SetupIntentNotFoundError } from "../core/ports";
+import {
+  RefundAlreadyCompletedError,
+  SetupIntentNotFoundError,
+} from "../core/ports";
 import type {
   CreatePaymentIntentInput,
   GatewayIntentStatus,
@@ -296,13 +299,30 @@ export function createStripeGateway(secretKey: string): PaymentGateway {
     },
 
     async refund(input: RefundInput): Promise<{ reference: string }> {
-      const refund = await stripe.refunds.create(
-        {
-          payment_intent: input.paymentIntentId,
-          amount: input.amount,
-        },
-        { idempotencyKey: input.idempotencyKey },
-      );
+      let refund: Stripe.Refund;
+      try {
+        refund = await stripe.refunds.create(
+          {
+            payment_intent: input.paymentIntentId,
+            amount: input.amount,
+          },
+          { idempotencyKey: input.idempotencyKey },
+        );
+      } catch (error) {
+        // charge_already_refunded 是 Stripe 明确回答「这笔已经全额退过
+        // 了」（#1341）：幂等键只存 24 小时，过期后的重放网关不再认键，
+        // 调用方要据此停止重投，所以归到端口的
+        // RefundAlreadyCompletedError。只认这一种——限流、网络故障、别的
+        // 参数错都原样抛，不然没退成的钱会被报成「已退款」。新错误的
+        // message 不带 intent id：Stripe 的原始文案带，会跟着告警日志走。
+        if (
+          error instanceof Stripe.errors.StripeInvalidRequestError &&
+          error.code === "charge_already_refunded"
+        ) {
+          throw new RefundAlreadyCompletedError();
+        }
+        throw error;
+      }
       return { reference: refund.id };
     },
 

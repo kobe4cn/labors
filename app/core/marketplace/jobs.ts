@@ -15,7 +15,7 @@ import type { LedgerEntry, NewLedgerEntry } from "../ledger";
 import { assertCents, MAX_JOB_PRICE_CENTS } from "../money";
 import type { Cents } from "../money";
 import { opsAlert } from "../ops-alert";
-import { PaymentIntentConflictError } from "../ports";
+import { PaymentIntentConflictError, RefundAlreadyCompletedError } from "../ports";
 import type {
   CategorySnapshot,
   CredentialType,
@@ -438,8 +438,17 @@ export interface JobCommands {
    * 记录的 price + fee、币种是 nzd 时先补写 intent id，再按上面的流程
    * 推进；任一不符（含没带金额或币种）时不推进，只记一行
    * payment-fallback-mismatch（写 jobId、intentId、callback）。补写时记录已被别的 intent
-   * 占用，按「已有别的 intent」处理（payment-intent-mismatch）。Job 已
-   * 是 paymentFailed 时也按状态不符处理，留给 #1126 拆 2/2。
+   * 占用，按「已有别的 intent」处理（payment-intent-mismatch）。
+   *
+   * 失败后到账（#1126，#523 决定 1 (c) 与决定 5）：离线扣款时网关抛错
+   * （如超时），Job 记成 paymentFailed、原因 gateway_error，付款记录
+   * 没有 intent；钱实际扣成了、succeeded 事件后到。这时不恢复 Job，
+   * 自动全额退款：金额等于付款记录的 price + fee、币种是 nzd、记录的
+   * intent 为空或与事件一致时，先补写 intent id，再调网关 refund（幂等
+   * 键 pf-refund:<jobId>），记一行 payment-failed-refunded，不记账、不
+   * 通知。退款抛错时记 payment-failed-refund-error 后原样抛出（路由回
+   * 5xx，Stripe 重投）；网关答「已全额退款」视为已退。其他原因的
+   * paymentFailed、金额或币种不符，照旧只记 payment-fallback-mismatch。
    */
   confirmJobPayment(
     jobId: string,
@@ -576,7 +585,71 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       mismatch();
       return undefined;
     }
+    // 返回的是补写 intent 之前读出的快照：paymentIntentId 仍可能为空
+    // （#1340 验收后续第 4 条）。调用方只能取 price / fee，要 intent id
+    // 用传入的 paymentIntentId。
     return payment;
+  }
+
+  /**
+   * 失败后到账的自动全额退款（#1126 拆 2/2，#523 决定 1 (c)、决定 5）：
+   * 调用方已确认 Job 是 gateway_error 的 paymentFailed、事件金额币种与
+   * 付款记录一致。记录还没有 intent 时先补写——退款抛错时 intent 已经
+   * 在记录上，重投靠 failureReason + 同一个 intent 仍能命中这一支。重复
+   * 退款只靠网关的幂等键挡：这笔钱从没入账，没有分录可挂，不写
+   * gateway_refunds。
+   *
+   * 成功（含网关答「已全额退款」）记一行 payment-failed-refunded；别的
+   * 错误记一行 payment-failed-refund-error 后原样抛出，让 webhook 回
+   * 5xx、Stripe 重投。日志只写 jobId、intent id、网关的 reference 和错误
+   * 名，不写事件体、customer、卡信息。
+   */
+  async function refundFailedJobPayment(
+    jobId: string,
+    payment: JobPayment,
+    paymentIntentId: string,
+  ): Promise<void> {
+    if (payment.paymentIntentId === undefined) {
+      try {
+        await repo.setJobPaymentIntent(jobId, paymentIntentId);
+      } catch (error) {
+        // 读出记录之后别的写入方抢先存了 intent：事件对不上本单记录上
+        // 的 intent，按「已有别的 intent」处理、不退。别的错误（数据库
+        // 等）照常抛出，由 Stripe 重投。
+        if (!(error instanceof PaymentIntentConflictError)) {
+          throw error;
+        }
+        opsAlert("payment-intent-mismatch", {
+          jobId,
+          intentId: paymentIntentId,
+          callback: "succeeded",
+        });
+        return;
+      }
+    }
+    const fields = { jobId, intentId: paymentIntentId };
+    try {
+      const { reference } = await payments.refund({
+        paymentIntentId,
+        amount: payment.price + payment.fee,
+        idempotencyKey: `pf-refund:${jobId}`,
+      });
+      opsAlert("payment-failed-refunded", { ...fields, reference });
+    } catch (error) {
+      // 幂等键过期后的重投（Stripe 的键只存 24 小时）：网关明确答「已
+      // 全额退款」，钱已经退了。按成功处理、返回 200，再抛只会让它无限
+      // 重投。只认端口的这一个类型——别的错误都可能是钱还没退。
+      if (error instanceof RefundAlreadyCompletedError) {
+        opsAlert("payment-failed-refunded", {
+          ...fields,
+          reference: "already-refunded",
+        });
+        return;
+      }
+      const errorName = error instanceof Error ? error.name : typeof error;
+      opsAlert("payment-failed-refund-error", { ...fields, error: errorName });
+      throw error;
+    }
   }
 
   // 先建成对象再返回：publishJob 在网关失败时要调同一对象里的
@@ -1134,6 +1207,27 @@ export function createJobCommands(ctx: MarketplaceContext): JobCommands {
       }
       const stored = await repo.getJobPayment(jobId);
       let payment = stored;
+      // 失败后到账（#1126 拆 2/2）：Job 已是 paymentFailed、原因是
+      // gateway_error（只由离线扣款时网关抛错写入，那时从没拿到过
+      // intent，不可能是 #859 的乱序），事件却是 succeeded、金额币种与
+      // 付款记录一致——钱扣成了，自动全额退款，Job 不恢复成可抢。
+      // 用 failureReason 而不是「记录没有 intent」识别：第一次投递补写
+      // intent 之后重投，记录与事件已一致，落到下面的核对会直接放行、
+      // 把 Job 转回 open 并记账。不满足的照旧落到下面的逻辑（其他原因
+      // 的 paymentFailed、金额币种不符 → payment-fallback-mismatch；记录
+      // 已有别的 intent → payment-intent-mismatch），都不退款。
+      if (
+        paymentIntentId !== undefined &&
+        job.status === "paymentFailed" &&
+        stored?.failureReason === "gateway_error" &&
+        (stored.paymentIntentId === undefined ||
+          stored.paymentIntentId === paymentIntentId) &&
+        charged?.amount === stored.price + stored.fee &&
+        charged.currency === "nzd"
+      ) {
+        await refundFailedJobPayment(jobId, stored, paymentIntentId);
+        return;
+      }
       if (paymentIntentId !== undefined) {
         // 传了 intent（#519 决定 A；记录没有 intent 时 #1126 兜底）：
         // 对不上时已记过一行日志，不推进。

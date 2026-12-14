@@ -20,7 +20,7 @@ import Stripe from "stripe";
 import type { PublishJobInput } from "../core/marketplace";
 import { createMarketplace } from "../core/marketplace";
 import { paymentGatewayContract } from "../core/payment-gateway-contract";
-import { SetupIntentNotFoundError } from "../core/ports";
+import { RefundAlreadyCompletedError, SetupIntentNotFoundError } from "../core/ports";
 import {
   FakeClock,
   FakeNotifier,
@@ -39,6 +39,11 @@ import {
 import { createStripeGateway } from "./stripe-gateway.server";
 
 const secretKey = process.env.STRIPE_SECRET_KEY;
+
+// 离线打桩用：在 SDK 资源的原型上打桩（实例上没有这些方法），不发网络请求。
+function protoOf<T extends object>(resource: T): T {
+  return Object.getPrototypeOf(resource) as T;
+}
 
 describe("createStripeGateway（不需要密钥的行为）", () => {
   it("charge 抛错：改价、加价的补扣不在 #23 范围内", async () => {
@@ -352,9 +357,6 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
   // #1122：绑定付款方式的请求形状与摘要裁剪，离线打桩锁住（sandbox 只
   // 看得到结果，看不到请求参数）。
   describe("绑定付款方式（离线打桩）", () => {
-    function protoOf<T extends object>(resource: T): T {
-      return Object.getPrototypeOf(resource) as T;
-    }
     const sdk = new Stripe("sk_test_构造不调用 API");
 
     afterEach(() => {
@@ -603,6 +605,118 @@ describe("createStripeGateway（不需要密钥的行为）", () => {
       expect(detach).toHaveBeenCalledTimes(1);
       expect(detach.mock.calls[0][0]).toBe("pm_1122");
     });
+  });
+
+  // #1341：失败后到账（gateway_error）的自动全额退款走这里。请求形状
+  // 离线锁住（sandbox 只看得到结果，看不到请求参数）；错误分类只认
+  // charge_already_refunded——Stripe 明确回答「这笔已全额退款」（幂等键
+  // 只存 24 小时，过期后的重放网关不再认键），归到端口的
+  // RefundAlreadyCompletedError，webhook 据此回 200、停止重投。其余错误
+  // （别的 invalid_request、网络、鉴权、限流、非 Stripe 错误）原样抛：
+  // 归成「已退款」的话没退成的钱会被当成退了。
+  describe("退款（离线打桩）", () => {
+    const sdk = new Stripe("sk_test_构造不调用 API");
+    const input = {
+      paymentIntentId: "pi_1341",
+      amount: 10_500,
+      idempotencyKey: "pf-refund:job-1341",
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("refund：按给定金额退、带调用方的幂等键，返回网关的退款 id", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.refunds), "create")
+        .mockResolvedValue({ id: "re_1341" } as unknown as Awaited<
+          ReturnType<Stripe.RefundResource["create"]>
+        >);
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const result = await gateway.refund(input);
+
+      expect(create).toHaveBeenCalledTimes(1);
+      // 幂等键在第二参数：重复投递只靠它去重（这笔钱从没入账，没有
+      // gateway_refunds 可查）。去掉这个参数这条断言就红。
+      expect(create.mock.calls[0][0]).toEqual({
+        payment_intent: "pi_1341",
+        amount: 10_500,
+      });
+      expect(create.mock.calls[0][1]).toEqual({
+        idempotencyKey: "pf-refund:job-1341",
+      });
+      expect(result).toEqual({ reference: "re_1341" });
+    });
+
+    it("refund 遇 charge_already_refunded：抛 RefundAlreadyCompletedError，message 不带 intent id（#1341）", async () => {
+      const create = vi
+        .spyOn(protoOf(sdk.refunds), "create")
+        .mockRejectedValue(
+          new Stripe.errors.StripeInvalidRequestError({
+            message: "Charge pi_1341_refunded has already been refunded.",
+            code: "charge_already_refunded",
+          }),
+        );
+      const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+      const error: unknown = await gateway
+        .refund({ ...input, paymentIntentId: "pi_1341_refunded" })
+        .catch((caught: unknown) => caught);
+
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(error).toBeInstanceOf(RefundAlreadyCompletedError);
+      // 端口错误的固定文案。Stripe 的原始 message 带 intent id，不能带
+      // 出来：调用方把错误名和 message 记进告警日志。
+      expect((error as Error).message).toBe(
+        "refund: payment already fully refunded",
+      );
+    });
+
+    it.each([
+      {
+        label: "code 不是 charge_already_refunded 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "No such payment_intent: 'pi_1341'",
+          code: "resource_missing",
+        }),
+      },
+      {
+        label: "没带 code 的 StripeInvalidRequestError",
+        error: new Stripe.errors.StripeInvalidRequestError({
+          message: "Invalid request.",
+        }),
+      },
+      {
+        label: "网络故障 StripeConnectionError",
+        error: new Stripe.errors.StripeConnectionError({
+          message: "connection error",
+        }),
+      },
+      {
+        label: "密钥不对 StripeAuthenticationError",
+        error: new Stripe.errors.StripeAuthenticationError({
+          message: "Invalid API Key provided.",
+        }),
+      },
+      {
+        label: "限流 StripeRateLimitError",
+        error: new Stripe.errors.StripeRateLimitError({
+          message: "Too many requests.",
+        }),
+      },
+      { label: "非 Stripe 错误", error: new Error("boom") },
+    ])(
+      "refund 遇其他错误原样抛，不归成「已全额退款」：$label（#1341）",
+      async ({ error }) => {
+        const create = vi
+          .spyOn(protoOf(sdk.refunds), "create")
+          .mockRejectedValue(error);
+        const gateway = createStripeGateway("sk_test_构造不调用 API");
+
+        await expect(gateway.refund(input)).rejects.toBe(error);
+      },
+    );
   });
 
   // 审查意见：Fake 的 getPaymentIntent 读回 declineCode，Stripe 也要从
