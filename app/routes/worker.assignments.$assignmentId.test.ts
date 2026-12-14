@@ -6416,6 +6416,14 @@ describe("/worker/assignments/:assignmentId loader：裁决状态（#1214）", (
       expect(translator.calls.map((call) => call.text)).not.toContain(
         OTHER_STATEMENT,
       );
+      // 没有可下发的说明时一次都不为说明去翻（#1330 验收）：调用恰好是
+      // 标题、完工说明、打回原因三条，不多出一条空串之类的翻译。
+      expect(translator.calls).toEqual(
+        (variant === "secondRejection"
+          ? ["Garden tidy-up", "Redone.", "Still not right."]
+          : ["Garden tidy-up", "All done.", "Not clean."]
+        ).map((text) => ({ text, toLang: "zh-CN" })),
+      );
     },
   );
 
@@ -6788,6 +6796,28 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
     // 页面里没有把换行改成 <br> 或并成一行的版本。
     expect(card).not.toContain("Line oneLine two");
     expect(card).not.toContain("Line one<br");
+  });
+
+  it("说明里带 HTML（#1330 验收）：原文与译文都按文本转义输出，不生成标签", async () => {
+    const html = await renderDisputeStatusPage({
+      status: "disputed",
+      lang: "zh-CN",
+      disputeView: { kind: "awaiting" },
+      disputeStatement: {
+        text: "<script>alert(1)</script><b>bold</b>",
+        translated: '<img src=x onerror="alert(2)">',
+      },
+    });
+
+    const card = cardFrom(html, "等待运营裁决");
+    expect(statementTitles(card, "你提交的 Dispute 说明")).toBe(1);
+    expect(card).toContain(
+      "&lt;script&gt;alert(1)&lt;/script&gt;&lt;b&gt;bold&lt;/b&gt;",
+    );
+    expect(card).toContain("&lt;img src=x onerror=");
+    expect(card).not.toContain("<script>");
+    expect(card).not.toContain("<b>bold");
+    expect(card).not.toContain("<img src=x");
   });
 
   it("没有说明（disputeStatement 为 null）：状态卡恰好一张，卡里没有小标题", async () => {
