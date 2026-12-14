@@ -20,6 +20,7 @@ import {
   type Locator,
   type Page,
 } from "@playwright/test";
+import { createCookie } from "react-router";
 
 import { PRESET_CATEGORIES } from "../app/core/category";
 import {
@@ -659,11 +660,18 @@ test.describe.serial("主链路", () => {
         ["requester-1"],
       );
       expect(saved.rows).toEqual([{ lang: "en" }]);
-      // 不给后面的用例留中文：lang cookie 写回的是 en，不是 zh-CN。
+      // 不给后面的用例留中文：lang cookie 写回的也是 en（未登录时界面语言只看
+      // 它）。cookie 值不是明文，是 React Router createCookie 的编码，用同一个
+      // 解析器解出来再比对；先断言只有这一个 lang cookie，再取它的值。
       const langCookies = (await page.context().cookies()).filter(
         (cookie) => cookie.name === "lang",
       );
-      expect(langCookies.map((cookie) => cookie.value)).toEqual(["en"]);
+      expect(langCookies).toHaveLength(1);
+      // parse 收的是整段 Cookie 头（lang=值），不是单个值。
+      const langCookie = await createCookie("lang").parse(
+        `lang=${langCookies[0].value}`,
+      );
+      expect(langCookie).toBe("en");
     } finally {
       // 用例中途失败也把偏好改回去，后面的串行用例按英文断言。
       await repo.updateUserLang("requester-1", "en");

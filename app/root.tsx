@@ -49,6 +49,13 @@ export async function loader({ request }: Route.LoaderArgs) {
 // 语言切换器条（#76）：POST 到 /lang 保存偏好（已登录写 users.lang，未登录
 // 写 lang cookie），跳回当前页。生产环境也显示，不依赖开发会话；角色页面
 // 做出顶栏入口（MASTER.md 第 4 节）前的全局过渡方案。可点元素 ≥ 44px（#52）。
+//
+// 下拉是非受控 select，defaultValue 只在挂载时取一次。root 不重挂载而 lang
+// 变了时（登录后、任意 action 之后所有 loader 重新校验），文案和 <html lang>
+// 都换了，下拉却停在挂载时的值，一点「切换」就退回旧语言（#1208）。所以
+// select 按 lang 加 key：lang 变化时重挂载（代价是失焦），lang 没变时保留
+// 用户选了还没提交的值。不要改成受控 value + 本地 state：lang 变化时还得
+// 再同步一次本地 state，容易漏。
 function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean }) {
   const { pathname, search } = useLocation();
   return (
@@ -62,6 +69,7 @@ function LanguageSwitcher({ lang, loggedIn }: { lang: Lang; loggedIn: boolean })
           {t(lang, "common.switcher.lang")}
         </label>
         <select
+          key={lang}
           id="lang"
           name="lang"
           defaultValue={lang}
