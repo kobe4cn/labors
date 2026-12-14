@@ -199,7 +199,7 @@ async function seedOrgWithBecsPaymentMethod(): Promise<{
   const paymentMethodId = (await gateway.getSetupIntent(setupIntent.id))
     .paymentMethodId;
   assert(paymentMethodId !== undefined);
-  await repo.setOrganizationPaymentMethod(org.id, paymentMethodId);
+  await repo.setOrganizationPaymentMethod(org.id, paymentMethodId, null);
   return {
     org,
     customer: { customerId, paymentMethodId },

@@ -208,15 +208,20 @@ export class InMemoryOrganizationStore extends InMemoryUserStore implements Orga
   async setOrganizationPaymentMethod(
     orgId: string,
     paymentMethodId: string | null,
+    expectedPrevious: string | null,
   ): Promise<boolean> {
     // 与 PG 的条件 UPDATE 同语义：org 必须已有 Customer id（付款方式挂
     // 在 Customer 上）；null 是解绑（删键，不是赋 undefined），只清
-    // 付款方式、不动 Customer。
+    // 付款方式、不动 Customer。当前值必须等于调用方读到的旧值
+    // （#1318）：没绑过时读出来是 undefined，按 null 比。
     const organization = this.organizations.get(orgId);
     if (organization === undefined) {
       return false;
     }
     if (!this.stripeCustomerIds.has(orgId)) {
+      return false;
+    }
+    if ((this.stripePaymentMethodIds.get(orgId) ?? null) !== expectedPrevious) {
       return false;
     }
     if (paymentMethodId === null) {

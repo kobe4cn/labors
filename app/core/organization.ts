@@ -308,8 +308,14 @@ export interface Organizations {
    * 管理员确认绑定结果（#1243，ADR 0010，含替换）：SetupIntent 必须
    * 同时满足「succeeded、customerId 是本 Organization 已存的 Customer、
    * 挂上了付款方式」三条，否则 PaymentMethodSetupRejectedError 且什么
-   * 都不写。满足时写入新的付款方式 id；替换时写成功后才 detach 旧的，
-   * detach 失败只记日志，新付款方式保持写入。
+   * 都不写。满足时带读到的旧值作条件写入新的付款方式 id；替换时写成功
+   * 后才 detach 旧的，detach 失败只记日志，新付款方式保持写入。
+   *
+   * 并发（#1318）：两个管理员同时替换时，后到的一方写库条件不满足，
+   * 同样抛 PaymentMethodSetupRejectedError——库保持在并发方写入的值、
+   * 旧的不碰，只把本次刚确认的新付款方式 detach 掉（它已是孤儿），不给
+   * 网关留孤儿付款方式。并发方写入的恰好是同一个新付款方式时（两人确认
+   * 同一条 SetupIntent）它是 in-use 值，不 detach。
    */
   confirmPaymentMethodSetup(
     actor: User,
@@ -332,6 +338,23 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
     const member = await repo.getOrganizationMember(orgId, actor.id);
     if (member?.role !== "admin") {
       throw new OrganizationAdminRequiredError();
+    }
+  }
+
+  /**
+   * detach 付款方式，失败只记一条日志（#1243）：库里的在用值这时已经
+   * 定了（本次写成功，或并发方先写了），网关侧的解绑失败不让命令报错。
+   * Stripe 适配器的报错文案带付款方式 id，所以只取 error.name。
+   */
+  async function detachPaymentMethodQuietly(
+    orgId: string,
+    paymentMethodId: string,
+  ): Promise<void> {
+    try {
+      await payments.detachPaymentMethod(paymentMethodId);
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : typeof error;
+      console.error(`payment method detach ${orgId}: ${errorName}`);
     }
   }
 
@@ -553,30 +576,40 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       }
       const previousPaymentMethodId =
         (await repo.getOrganization(orgId))?.paymentMethod?.paymentMethodId;
-      // 先写库再 detach：detach 失败只记日志（Stripe 适配器的报错文案
-      // 带付款方式 id，所以只取 error.name），新付款方式保持写入。
+      // 先写库再 detach：detach 失败只记日志，新付款方式保持写入。写库
+      // 带读到的旧值作条件（#1318）：没读到就是「未绑定」（null）。并发
+      // 下另一个管理员已经换过或解绑时条件不满足，盖不掉对方写入的值。
       if (
-        !(await repo.setOrganizationPaymentMethod(orgId, newPaymentMethodId))
+        !(await repo.setOrganizationPaymentMethod(
+          orgId,
+          newPaymentMethodId,
+          previousPaymentMethodId ?? null,
+        ))
       ) {
+        // 写库没成功：库里的值已经不是本次读到的旧值。旧的不碰（归并发
+        // 方处理），只收回本次刚确认的新付款方式，不给网关留孤儿。
+        // 不能无条件 detach：两人确认同一条 SetupIntent 时，并发方写入
+        // 的正是这个付款方式，它现在是 in-use 值。
+        const currentPaymentMethodId = (await repo.getOrganization(orgId))
+          ?.paymentMethod?.paymentMethodId;
+        if (currentPaymentMethodId !== newPaymentMethodId) {
+          await detachPaymentMethodQuietly(orgId, newPaymentMethodId);
+        }
         throw new PaymentMethodSetupRejectedError(
-          "organization has no stripe customer to attach the payment method to",
+          "organization has no stripe customer or payment method changed concurrently",
         );
       }
       if (
         previousPaymentMethodId !== undefined &&
         previousPaymentMethodId !== newPaymentMethodId
       ) {
-        try {
-          await payments.detachPaymentMethod(previousPaymentMethodId);
-        } catch (error) {
-          const errorName = error instanceof Error ? error.name : typeof error;
-          console.error(`payment method detach ${orgId}: ${errorName}`);
-        }
+        await detachPaymentMethodQuietly(orgId, previousPaymentMethodId);
       }
     },
 
     // #1243（ADR 0010）：解绑同理——先清库再 detach，detach 失败只记
-    // 日志、解绑照样生效；没绑定时什么都不做，网关零调用。
+    // 日志、解绑照样生效；没绑定时什么都不做，网关零调用。清库同样带
+    // 读到的旧值作条件（#1318）：并发方已经换过时条件不满足，盖不掉。
     async removePaymentMethod(actor, orgId) {
       await requireAdmin(actor, orgId);
       const previousPaymentMethodId =
@@ -584,15 +617,16 @@ export function createOrganizations(deps: OrganizationsDeps): Organizations {
       if (previousPaymentMethodId === undefined) {
         return;
       }
-      if (!(await repo.setOrganizationPaymentMethod(orgId, null))) {
+      if (
+        !(await repo.setOrganizationPaymentMethod(
+          orgId,
+          null,
+          previousPaymentMethodId,
+        ))
+      ) {
         return;
       }
-      try {
-        await payments.detachPaymentMethod(previousPaymentMethodId);
-      } catch (error) {
-        const errorName = error instanceof Error ? error.name : typeof error;
-        console.error(`payment method detach ${orgId}: ${errorName}`);
-      }
+      await detachPaymentMethodQuietly(orgId, previousPaymentMethodId);
     },
 
     async isMember(orgId, userId) {
