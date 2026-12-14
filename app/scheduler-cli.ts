@@ -18,6 +18,7 @@
 // 一律相对路径 import：本文件由 vite.scheduler.config.ts 以 SSR 入口打包
 // （tsconfigPaths 已开，但入口保持相对路径更直观）。
 import { assertExternalServices } from "./config/external-services";
+import { startupEnv } from "./config/startup-env.server";
 import { getServerMarketplace } from "./core/marketplace.server";
 import { createPgListener } from "./db/pg-listener";
 import { closeServerRepository, getServerPool } from "./db/repository.server";
@@ -32,7 +33,7 @@ async function main(): Promise<void> {
   // 外部服务配置的统一启动判定（#1352）放在最前面：不通过时由文件末尾的
   // catch 打印错误信息（只含变量名，不含值）、退出码 1，此时还没有任何
   // 副作用。判定不缓存，每次进程启动现算。
-  assertExternalServices({ production: isProduction(), env: process.env });
+  assertExternalServices({ production: isProduction(), env: startupEnv() });
   const intervalMs = parseAdvanceIntervalMs(process.env.ADVANCE_INTERVAL_MS);
   // 启动前先组装一次 marketplace（读 DATABASE_URL、照片存储等配置）：配置
   // 缺失时立即以退出码 1 失败，让容器重启或告警，而不是常驻后每轮只记错误

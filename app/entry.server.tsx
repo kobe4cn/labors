@@ -8,6 +8,7 @@ import type { RenderToPipeableStreamOptions } from "react-dom/server";
 import { renderToPipeableStream } from "react-dom/server";
 
 import { assertExternalServices } from "./config/external-services";
+import { startupEnv } from "./config/startup-env.server";
 import { formatErrorForLog } from "./db/db-error-log";
 import { isProduction } from "./env.server";
 import { getServerSmsSender } from "./sms/sms-sender.server";
@@ -22,7 +23,7 @@ import { getServerSmsSender } from "./sms/sms-sender.server";
 // 启动校验，是 PROJECT.md「判断生产环境只用 isProduction()（不在模块加载时
 // 读）」的例外：目的不是缓存环境判断，而是让进程在加载时就失败。
 if (isProduction()) {
-  assertExternalServices({ production: true, env: process.env });
+  assertExternalServices({ production: true, env: startupEnv() });
   getServerSmsSender();
 }
 
