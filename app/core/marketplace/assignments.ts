@@ -130,11 +130,12 @@ function rejectInvalidCapture(
     if (verdict === "missing") {
       throw new EvidenceRejectedError("capturedAtMissing");
     }
-    if (verdict === "outOfWindow") {
+    // checkCapturedAt 只对有效 Date 放行；这里再收窄一次换掉类型断言，
+    // 万一两边规则走偏也按越界拒绝（fail-closed）
+    if (verdict === "outOfWindow" || !(raw instanceof Date)) {
       throw new EvidenceRejectedError("capturedOutOfWindow");
     }
-    // checkCapturedAt 只有 raw 是有效 Date 时才放行
-    capturedAt.push(new Date((raw as Date).getTime()));
+    capturedAt.push(new Date(raw.getTime()));
   }
   return capturedAt;
 }
