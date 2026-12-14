@@ -185,7 +185,8 @@ describe("canViewAssignmentNow（组织工单对 Member 放行，#1135）", () =
 });
 
 describe("assignmentViewFor", () => {
-  it.each(CASES)(    "$viewerLabel：$visible ? 原样返回 : 剔除照片、定位、备注",
+  it.each(CASES)(
+    "$viewerLabel：$visible ? 原样返回 : 剔除照片、定位、备注",
     ({ viewer, viewerLabel, visible }) => {
       const assignment = assignmentWithLocations();
       const view = assignmentViewFor(viewer, assignment);
