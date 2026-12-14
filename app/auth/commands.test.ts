@@ -6508,6 +6508,15 @@ describe("Recovery 处理命令只有财务 Operator 能调（#1025，ADR 0006 /
       ["未知值", { ...USERS.operator, operatorPermission: "admin" as never }],
       ["Worker", USERS.worker],
       ["Requester", USERS.requester],
+      // 纵深防御：即使非 Operator 身上带了 finance 权限也一律 403
+      [
+        "带 finance 的 Worker",
+        { ...USERS.worker, operatorPermission: "finance" as never },
+      ],
+      [
+        "带 finance 的 Requester",
+        { ...USERS.requester, operatorPermission: "finance" as never },
+      ],
     ] as const;
     for (const [label, user] of denied) {
       const commands = commandsFor(user, marketplace);
