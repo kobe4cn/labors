@@ -2998,16 +2998,18 @@ export function repositoryContract(
         fee: 530,
       });
       const payment = await repo.getJobPayment(job.id);
-      expect(payment?.customer).toBeUndefined();
-      expect(payment?.failureReason).toBeUndefined();
+      // 不只是值为 undefined：读回里根本没有这两个键（与 gstNumber 等可空
+      // 字段的约定一致）。
+      expect(payment).not.toHaveProperty("customer");
+      expect(payment).not.toHaveProperty("failureReason");
     });
 
     it("settleJobPayment failed 带原因时写入，读回原因码（#1121）", async () => {
       const { job } = await awaitingPaymentJob(repo, 1);
 
-      expect(await repo.settleJobPayment(job.id, "failed", [], "card_declined")).toBe(
-        true,
-      );
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "card_declined"),
+      ).toBe(true);
       expect((await repo.getJob(job.id))?.status).toBe("paymentFailed");
       expect(await repo.getJobPayment(job.id)).toMatchObject({
         status: "failed",
@@ -3017,9 +3019,9 @@ export function repositoryContract(
 
     it("settleJobPayment 没生效时不覆盖原因；succeeded 带原因时不写入（#1121）", async () => {
       const { job } = await awaitingPaymentJob(repo, 1);
-      expect(await repo.settleJobPayment(job.id, "failed", [], "card_declined")).toBe(
-        true,
-      );
+      expect(
+        await repo.settleJobPayment(job.id, "failed", [], "card_declined"),
+      ).toBe(true);
 
       // 已结算过（本次转移不生效）：返回 false，原因不被覆盖
       expect(
@@ -3039,13 +3041,19 @@ export function repositoryContract(
           "card_declined",
         ),
       ).toBe(true);
-      expect((await repo.getJobPayment(okJob.job.id))?.failureReason).toBeUndefined();
+      expect(await repo.getJobPayment(okJob.job.id)).not.toHaveProperty(
+        "failureReason",
+      );
       expect((await repo.getJobPayment(okJob.job.id))?.status).toBe("succeeded");
 
       // failed 但不传原因：也不写（原因可选）
       const noReason = await awaitingPaymentJob(repo, 3);
-      expect(await repo.settleJobPayment(noReason.job.id, "failed", [])).toBe(true);
-      expect((await repo.getJobPayment(noReason.job.id))?.failureReason).toBeUndefined();
+      expect(await repo.settleJobPayment(noReason.job.id, "failed", [])).toBe(
+        true,
+      );
+      expect(await repo.getJobPayment(noReason.job.id)).not.toHaveProperty(
+        "failureReason",
+      );
     });
 
     it("failed 带原因后 recoverFailedJobPayment 恢复为 succeeded：原因保留作历史（#1121 决定 A）", async () => {
