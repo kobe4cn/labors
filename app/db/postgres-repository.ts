@@ -356,7 +356,15 @@ function tierRuleFromRow(row: TierRuleRow): TierRule {
 
 /** jsonb 里没有 Date：evidence.submittedAt 读回来是字符串，要转回 Date。 */
 function evidenceFromJson(value: CompletionEvidence): CompletionEvidence {
-  return { ...value, submittedAt: new Date(value.submittedAt) };
+  return {
+    ...value,
+    submittedAt: new Date(value.submittedAt),
+    // photoCapturedAt（#412）同样被序列化成 ISO 字符串数组，按下标
+    // 还原成 Date；旧数据没有这个键时也不放键
+    ...(value.photoCapturedAt === undefined
+      ? {}
+      : { photoCapturedAt: value.photoCapturedAt.map((at) => new Date(at)) }),
+  };
 }
 
 /**
