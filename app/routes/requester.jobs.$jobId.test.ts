@@ -2665,7 +2665,7 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
     // 落在 [start, end] 且带定位才拿得到 Call-out Fee（写法同上一条 #893）。
     workerRouteState.clock!.advance(36.5 * 3600_000);
     await marketplace.checkIn("worker-1", grabbed.id, {
-      beforePhotos: [new Uint8Array([1])],
+      beforePhotos: [withCapture(new Uint8Array([1]))],
       location: {
         lat: -36.8485,
         lng: 174.7633,
@@ -2710,11 +2710,22 @@ describe("/requester/jobs/:jobId loader：改价 / 取消数据（#394）", () =
       .reduce((sum, e) => sum + e.amount, 0);
     expect(refundFromLedger).toBeGreaterThan(0);
     expect(callOutFromLedger).toBeGreaterThan(0);
+    // FEE 净额（to FEE 加、from FEE 减），与 row.serviceFeeCents 同源。
+    const jobEntries = (
+      await workerRouteState.repo!.listLedgerEntries()
+    ).filter((e) => e.jobId === job.id);
+    const feeNet =
+      jobEntries
+        .filter((e) => e.to === "FEE")
+        .reduce((sum, e) => sum + e.amount, 0) -
+      jobEntries
+        .filter((e) => e.from === "FEE")
+        .reduce((sum, e) => sum + e.amount, 0);
+    expect(feeNet).toBeGreaterThan(0);
     expect(data.postGrabCancel).toEqual({
       refundCents: refundFromLedger,
       callOutFeeCents: callOutFromLedger,
-      // FEE 净额（to FEE 加、from FEE 减），与 row.serviceFeeCents 同源。
-      serviceFeeCents: 630,
+      serviceFeeCents: feeNet,
     });
     // 具体金额锚定（general-repair：Call-out Fee 4000，余额 8000 退回）。
     expect(data.postGrabCancel).toEqual({
@@ -3706,6 +3717,15 @@ describe("/requester/jobs/:jobId：取消确认块的阶段核对（#784 审查�
     expect(
       data.postGrabCancel!.refundCents + data.postGrabCancel!.callOutFeeCents,
     ).toBe(14510);
+    // 退回 + Call-out Fee 等于托管净额（转入 SECURED:<jobId> 的合计），且大于
+    // job.price：批准过 Variation 的单不能按价格推算。
+    const securedIn = entries
+      .filter((e) => e.jobId === job.id && e.to === `SECURED:${job.id}`)
+      .reduce((sum, e) => sum + e.amount, 0);
+    expect(
+      data.postGrabCancel!.refundCents + data.postGrabCancel!.callOutFeeCents,
+    ).toBe(securedIn);
+    expect(securedIn).toBeGreaterThan(job.price);
     expect(data.postGrabCancel!.serviceFeeCents).toBe(feeNet);
     expect(feeNet).toBe(756);
   });

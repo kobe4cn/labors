@@ -953,8 +953,8 @@ describe("/requester/jobs/:jobId 渲染：改价 / 取消（#394，en）", () =>
       status: "cancelled",
       canEdit: false,
       canCancel: false,
-      // loader 用例里的免责退出金额（#1065）：退回 10510、Call-out
-      // Fee 4000、不退的 Service Fee 756。
+      // loader 用例里「已批准 Variation 后 Grab 后取消」的金额（#1065）：
+      // 退回 10510、Call-out Fee 4000、不退的 Service Fee 756。
       postGrabCancel: {
         refundCents: 10510,
         callOutFeeCents: 4000,

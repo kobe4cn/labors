@@ -2368,8 +2368,13 @@ describe("命令门面的角色收口", () => {
       address: ADDRESS,
     });
     const assignment = await worker.grab(job.id);
+    // 对照：退出前本单 Worker 拿得到联系方式和完整地址
+    await expect(worker.getJobContact(job.id)).resolves.toBeDefined();
+    expect(await worker.getJob(job.id)).toMatchObject({
+      addressStreet: ADDRESS.street,
+    });
     await worker.checkIn(assignment.id, {
-      beforePhotos: ["before-photo-bytes"],
+      beforePhotos: [withCapture("before-photo-bytes")],
     });
     await worker.proposeVariation(assignment.id, {
       amount: 5000,
@@ -2385,6 +2390,11 @@ describe("命令门面的角色收口", () => {
     await expect(worker.getJobContact(job.id)).resolves.toBeUndefined();
     await expect(worker.getJobAddress(job.id)).resolves.toBeUndefined();
     const workerView = await worker.getJob(job.id);
+    // 正面锚点：Job 本身仍下发，只剩 Suburb 和城市
+    expect(workerView).toMatchObject({
+      addressSuburb: ADDRESS.suburb,
+      addressCity: ADDRESS.city,
+    });
     expect(workerView).not.toHaveProperty("addressStreet");
     expect(workerView).not.toHaveProperty("addressPostcode");
   });
