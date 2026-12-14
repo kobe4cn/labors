@@ -5635,6 +5635,210 @@ export function repositoryContract(
       });
     });
 
+    describe("Worker 银行账户（getWorkerBankAccount / saveWorkerBankAccount / listWorkerBankAccounts）", () => {
+      const ACCOUNT_NAME = "A Ngata";
+      const ACCOUNT_NUMBER = "12-3456-7654367-000";
+      const FIRST_AT = new Date("2026-12-14T08:00:00.000Z");
+      const SECOND_AT = new Date("2026-12-15T09:30:00.000Z");
+
+      async function newWorker(phone: string): Promise<string> {
+        const worker = await repo.createUser({ phone, role: "worker" });
+        return worker.id;
+      }
+
+      it("没存过时返回 undefined；保存后原样读回，updatedAt 是传入的时刻", async () => {
+        const workerId = await newWorker("+64211234567");
+        expect(await repo.getWorkerBankAccount(workerId)).toBeUndefined();
+
+        const at = new Date(FIRST_AT);
+        const saved = await repo.saveWorkerBankAccount(
+          { userId: workerId, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+          at,
+        );
+        const expected = {
+          userId: workerId,
+          accountName: ACCOUNT_NAME,
+          accountNumber: ACCOUNT_NUMBER,
+          updatedAt: FIRST_AT,
+        };
+        expect(saved).toEqual(expected);
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
+
+        // 读回的是副本（同 Worker Credential 的副本语义）：改调用方手里的
+        // Date 或返回值的字段，不动已存数据。
+        at.setUTCFullYear(2000);
+        saved.accountNumber = "00-0000-0000000-000";
+        saved.updatedAt.setUTCFullYear(2000);
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(expected);
+
+        // 别的 Worker 仍是 undefined。
+        const other = await newWorker("+64211234568");
+        expect(await repo.getWorkerBankAccount(other)).toBeUndefined();
+      });
+
+      it("覆盖写：同一 Worker 再存一次换掉户名和账号，updatedAt 更新成新传入的时刻", async () => {
+        const workerId = await newWorker("+64211234567");
+        await repo.saveWorkerBankAccount(
+          { userId: workerId, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+          FIRST_AT,
+        );
+
+        const saved = await repo.saveWorkerBankAccount(
+          {
+            userId: workerId,
+            accountName: "Mere Smith",
+            accountNumber: "03-0502-0123456-031",
+          },
+          SECOND_AT,
+        );
+        expect(saved).toEqual({
+          userId: workerId,
+          accountName: "Mere Smith",
+          accountNumber: "03-0502-0123456-031",
+          updatedAt: SECOND_AT,
+        });
+        // 读回只有新值：旧户名、旧账号、旧时刻都不留。
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(saved);
+        const listed = await repo.listWorkerBankAccounts();
+        expect(listed).toHaveLength(1);
+        expect(listed[0]).toEqual(saved);
+      });
+
+      it("listWorkerBankAccounts 一次返回全部已存账户；没存过的 Worker 不在其中", async () => {
+        const worker1 = await newWorker("+64211234567");
+        const worker2 = await newWorker("+64211234568");
+        await newWorker("+64211234569");
+        // 一个都没存时是空数组。
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+
+        const first = await repo.saveWorkerBankAccount(
+          { userId: worker1, accountName: "A Ngata", accountNumber: "12-3456-7654367-000" },
+          FIRST_AT,
+        );
+        const second = await repo.saveWorkerBankAccount(
+          { userId: worker2, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        );
+
+        const listed = await repo.listWorkerBankAccounts();
+        // 一次返回全部（2 个账户都在），没存过账户的 Worker 不在其中。
+        expect(listed).toHaveLength(2);
+        // 顺序契约上不做保证，按 userId 比对。
+        const byUser = new Map(listed.map((a) => [a.userId, a]));
+        expect(byUser.get(worker1)).toEqual(first);
+        expect(byUser.get(worker2)).toEqual(second);
+
+        // 读回的是副本：改它（含 Date）不影响已存数据（同 listWorkerProfiles）。
+        const read = byUser.get(worker1)!;
+        read.accountName = "Changed";
+        read.accountNumber = "00-0000-0000000-000";
+        read.updatedAt.setUTCFullYear(2000);
+        expect(await repo.listWorkerBankAccounts()).toEqual(expect.arrayContaining([first, second]));
+      });
+
+      it("Worker 不存在时抛错：错误信息只带 userId，不带账号和户名，不挂 cause，也没有写入", async () => {
+        const existing = await newWorker("+64211234567");
+        const missing = "no-such-worker";
+        const secrets = [ACCOUNT_NUMBER, ACCOUNT_NAME];
+
+        const caught = await repo
+          .saveWorkerBankAccount(
+            { userId: missing, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+            FIRST_AT,
+          )
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(caught).toBeInstanceOf(Error);
+        const error = caught as Error;
+        // 只带 userId 的 not found，不挂原错误：PG 的 DrizzleQueryError 的
+        // message / stack / cause 带查询参数（完整账号、户名）。
+        expect(error.message).toBe(`saveWorkerBankAccount: user ${missing} not found`);
+        expect(error.cause).toBeUndefined();
+        for (const text of [String(error), error.message, error.stack ?? ""]) {
+          for (const secret of secrets) {
+            expect(text).not.toContain(secret);
+          }
+        }
+
+        // not found 时不产生副作用：没有写入任何账户，已有账户不变。
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+        const kept = await repo.saveWorkerBankAccount(
+          { userId: existing, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+          FIRST_AT,
+        );
+        const after = await repo.saveWorkerBankAccount(
+          { userId: "another-missing-worker", accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        ).then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+        expect(after).toBeInstanceOf(Error);
+        expect(await repo.getWorkerBankAccount(existing)).toEqual(kept);
+        expect(await repo.listWorkerBankAccounts()).toEqual([kept]);
+      });
+
+      it("与 WorkerProfile 独立：没填资料可存，覆盖写资料不影响银行账户，覆盖写银行账户也不影响资料", async () => {
+        const workerId = await newWorker("+64211234567");
+        const saved = await repo.saveWorkerBankAccount(
+          { userId: workerId, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+          FIRST_AT,
+        );
+        // 没填 WorkerProfile 时可以正常保存和读回。
+        expect(await repo.getWorkerProfile(workerId)).toBeUndefined();
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(saved);
+
+        // 覆盖写 WorkerProfile 不影响银行账户。
+        const profile: WorkerProfile = {
+          userId: workerId,
+          homeSuburb: "Ponsonby",
+          homeCity: "Auckland",
+          radiusKm: 15,
+          categoryIds: ["delivery"],
+          equipment: [],
+        };
+        await repo.saveWorkerProfile(profile);
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(saved);
+
+        // 覆盖写银行账户不影响 WorkerProfile。
+        const updated = await repo.saveWorkerBankAccount(
+          { userId: workerId, accountName: "Mere Smith", accountNumber: "03-0502-0123456-031" },
+          SECOND_AT,
+        );
+        expect(await repo.getWorkerBankAccount(workerId)).toEqual(updated);
+        expect(await repo.getWorkerProfile(workerId)).toEqual(profile);
+      });
+
+      it("非法形状的 userId（含 NUL / 斜杠 / 空串）：get 返回 undefined，save 抛错且不带账号、户名或原非法串", async () => {
+        for (const badId of ["", "bad\0id", "../worker-1", "worker\nid"]) {
+          expect(await repo.getWorkerBankAccount(badId)).toBeUndefined();
+          const caught = await repo
+            .saveWorkerBankAccount(
+              { userId: badId, accountName: ACCOUNT_NAME, accountNumber: ACCOUNT_NUMBER },
+              FIRST_AT,
+            )
+            .then(
+              () => undefined,
+              (error: unknown) => error,
+            );
+          expect(caught).toBeInstanceOf(Error);
+          const error = caught as Error;
+          expect(error.message).toBe("saveWorkerBankAccount: user not found");
+          expect(error.cause).toBeUndefined();
+          for (const text of [String(error), error.message, error.stack ?? ""]) {
+            expect(text).not.toContain(ACCOUNT_NUMBER);
+            expect(text).not.toContain(ACCOUNT_NAME);
+            if (badId !== "") {
+              expect(text).not.toContain(badId);
+            }
+          }
+        }
+        expect(await repo.listWorkerBankAccounts()).toEqual([]);
+      });
+    });
+
     describe("新 Job 推送记录（listWorkerProfiles / claimJobPush）", () => {
       /** 建一个有资料的 Worker；jobPushDeliveries 的两个 FK 都要先有行。 */
       async function workerWithProfile(phone: string): Promise<string> {

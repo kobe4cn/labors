@@ -161,7 +161,7 @@ _Avoid_: 保险、Insurance、Warranty、赔付金
 _Avoid_: 尾款、返还、Tip、Incentive（作为统称时）
 
 **Payout**:
-平台按周把 Worker 已到期的 Job 价格和 Additional Bonus 汇总、扣除 Recovery 后打到其银行账户的一次转账。
+平台按周把 Worker 已到期的 Job 价格和 Additional Bonus 汇总、扣除 Recovery 后打到其银行账户的一次转账。批次行先处于「待转账」，财务登记后变成已转账或失败（见 ADR 0015）。
 _Avoid_: 提现、Withdrawal、Settlement、结算
 
 **Recovery**:

@@ -19,7 +19,7 @@ function copyUser(user: User): User {
 
 /** 用户层（#466）。 */
 export class InMemoryUserStore extends InMemorySystemStateStore implements UserRepository {
-  private readonly users = new Map<string, User>();
+  protected readonly users = new Map<string, User>();
 
   async createUser(input: {
     id?: string;
