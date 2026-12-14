@@ -6093,6 +6093,7 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       { requesterId: org.id, amount: 2_100 },
       { requesterId: org.id, amount: 2_100 },
     ]);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 4);
   });
 
   it("方案 B 决定（#1038）：未授权的普通 Member（payment_limit_cents 为 NULL）以 Organization 名义批准 Variation 照常成功，不受上限约束", async () => {
@@ -6109,13 +6110,16 @@ describe("Organization：以组织名义发布、验收、打回与 Job 列表�
       amount: 2000,
       note: { text: "Extra panel.", lang: "en" },
     });
+    const ledgerBefore = (await marketplace.getLedger()).length;
     const approved = await b.approveVariation(assignment.id, {
       onBehalfOf: org.id,
     });
     expect(approved.variations.at(-1)).toMatchObject({ status: "approved" });
+    // 扣款一笔收 2_000 + 100，账本两笔：补付进 SECURED、追加费进 FEE。
     expect(payments.charges).toEqual([
       { requesterId: org.id, amount: 2_100 },
     ]);
+    expect(await marketplace.getLedger()).toHaveLength(ledgerBefore + 2);
   });
 
   it("已知缺口（#1038 后续子票）：未授权的普通 Member 以 Organization 名义加价不受上限约束，保持 #866 之前的现状", async () => {
