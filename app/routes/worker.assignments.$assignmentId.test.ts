@@ -6038,7 +6038,7 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
     });
 
     expect(headingsWith(html, "Decision confirmed")).toBe(1);
-    expect(html.match(/the full amount goes to you\./g)).toHaveLength(1);
+    expect(html.match(/The full amount goes to you\./g)).toHaveLength(1);
     expect(
       html.match(/<span class="block text-muted-foreground">This decision is final\.<\/span>/g),
     ).toHaveLength(1);
@@ -6057,7 +6057,7 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
 
     expect(headingsWith(html, "Decision confirmed")).toBe(1);
     expect(
-      html.match(/the full amount goes back to the requester\./g),
+      html.match(/The full amount goes back to the requester\./g),
     ).toHaveLength(1);
     // 全退时页面不出现 Worker 份额数字。
     expect(html.match(/NZ\$0\.00/g) ?? []).toHaveLength(0);
@@ -6075,7 +6075,7 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
     });
 
     expect(headingsWith(html, "Decision confirmed")).toBe(1);
-    expect(html.match(/the amount was split \(you get NZ\$48\.00\)\./g)).toHaveLength(1);
+    expect(html.match(/The amount was split \(you get NZ\$48\.00\)\./g)).toHaveLength(1);
   });
 
   it("resolved split（zh-CN）：「裁决已确认」标题、金额、终局注记", async () => {

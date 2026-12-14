@@ -198,11 +198,11 @@ export default {
   "worker.assignment.dispute.status.title.rework": "Rework ordered",
   "worker.assignment.dispute.status.title.resolved": "Decision confirmed",
   "worker.assignment.dispute.status.resolved.payWorker":
-    "the full amount goes to you.",
+    "The full amount goes to you.",
   "worker.assignment.dispute.status.resolved.refundRequester":
-    "the full amount goes back to the requester.",
+    "The full amount goes back to the requester.",
   "worker.assignment.dispute.status.resolved.splitPrefix":
-    "the amount was split (you get ",
+    "The amount was split (you get ",
   "worker.assignment.dispute.status.resolved.splitSuffix": ").",
   "worker.assignment.dispute.status.final": "This decision is final.",
   // 我的工单列表（#300）：进行中 / 已完成两个分段
