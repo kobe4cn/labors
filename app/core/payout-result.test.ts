@@ -18,7 +18,10 @@ import {
   InMemoryRepository,
 } from "./fakes";
 import { createMarketplaceContext } from "./marketplace/context";
-import { createPayoutCommands } from "./marketplace/payouts";
+import {
+  createPayoutCommands,
+  type PayoutCommands,
+} from "./marketplace/payouts";
 import {
   outstandingRecovery,
   recoveryDeduction,
@@ -104,7 +107,29 @@ async function pendingBatch(options: { payable: number; recovery?: number }) {
     amount: options.payable - recovered,
     recovered,
   });
-  return { clock, repo, line: lines[0]! };
+  return { clock, repo, payouts, line: lines[0]! };
+}
+
+/**
+ * 同一位 Worker 又有一笔验收应付，再走一次真实的 runPayout 建第二个
+ * 批次（给「行不属于这个 payoutId」的用例当别的批次的行）。
+ */
+async function anotherBatch(
+  payouts: PayoutCommands,
+  repo: InMemoryRepository,
+  options: { payable: number },
+) {
+  await repo.appendLedgerEntry({
+    at: NOW,
+    from: "SECURED:job-2",
+    to: `PAYABLE:${WORKER}`,
+    amount: options.payable,
+    memo: "Acceptance",
+  });
+  const payout = await payouts.runPayout("op-1");
+  const lines = (await repo.getPayoutBatch(payout.id))!.lines;
+  expect(lines.map((line) => line.status)).toEqual(["pending"]);
+  return { payoutId: payout.id, line: lines[0]! };
 }
 
 /** 登记前后逐项比对的三样：账本、登记表、批次行状态。 */
@@ -624,6 +649,88 @@ describe("recordPayoutResult：已经登记过的行再登记（验收 3）", ()
     expect(tracked.lockKeys).toEqual(["payout"]);
     expect(tracked.readsInLock).toEqual([true]);
     expect(tracked.writesInLock).toEqual([true]);
+  });
+});
+
+describe("recordPayoutResult 带 payoutId：核对行属于这个批次（#1440）", () => {
+  it("行属于这个 payoutId：照常登记，登记记录的操作人是入参的 operatorId", async () => {
+    const { clock, repo, line } = await pendingBatch({ payable: 1_000 });
+
+    const result = await recordPayoutResult(deps(clock, repo), {
+      payoutId: line.payoutId,
+      lineId: line.id,
+      outcome: "paid",
+      bankReference: "TRF-1",
+      operatorId: OPERATOR,
+    });
+
+    expect(result).toMatchObject({
+      payoutLineId: line.id,
+      outcome: "paid",
+      bankReference: "TRF-1",
+      operatorId: OPERATOR,
+      at: NOW,
+    });
+    expect((await repo.listPayoutLines()).map((l) => l.status)).toEqual([
+      "paid",
+    ]);
+    expect(await repo.listPayoutLineResults()).toEqual([result]);
+  });
+
+  it.each([["paid"], ["failed"]] as const)(
+    "行属于别的批次、登记 %s：抛 PayoutLineNotFoundError，账本、登记表、批次行都不变，不写库",
+    async (outcome) => {
+      const { clock, repo, payouts, line } = await pendingBatch({
+        payable: 1_000,
+      });
+      const other = await anotherBatch(payouts, repo, { payable: 2_000 });
+      expect(other.payoutId).not.toBe(line.payoutId);
+      const before = await storedState(repo);
+      const tracked = trackedDeps(clock, repo);
+
+      const promise = recordPayoutResult(tracked.deps, {
+        payoutId: line.payoutId,
+        lineId: other.line.id,
+        outcome,
+        reason: outcome === "failed" ? REASON : undefined,
+        operatorId: OPERATOR,
+      });
+      await expect(promise).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+      expect(isPayoutLineNotFoundError(await promise.then(
+        () => undefined,
+        (reason: unknown) => reason,
+      ))).toBe(true);
+
+      expect(await storedState(repo)).toEqual(before);
+      expect(tracked.writesInLock).toEqual([]);
+    },
+  );
+
+  it("行属于别的批次且已经登记过：仍抛 PayoutLineNotFoundError（不暴露别的批次行的状态），什么都不写", async () => {
+    const { clock, repo, payouts, line } = await pendingBatch({
+      payable: 1_000,
+    });
+    const other = await anotherBatch(payouts, repo, { payable: 2_000 });
+    await recordPayoutResult(deps(clock, repo), {
+      lineId: other.line.id,
+      outcome: "paid",
+      operatorId: OPERATOR,
+    });
+    const before = await storedState(repo);
+    const tracked = trackedDeps(clock, repo);
+
+    await expect(
+      recordPayoutResult(tracked.deps, {
+        payoutId: line.payoutId,
+        lineId: other.line.id,
+        outcome: "failed",
+        reason: REASON,
+        operatorId: OPERATOR,
+      }),
+    ).rejects.toBeInstanceOf(PayoutLineNotFoundError);
+
+    expect(await storedState(repo)).toEqual(before);
+    expect(tracked.writesInLock).toEqual([]);
   });
 });
 

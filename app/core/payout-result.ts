@@ -240,6 +240,12 @@ function assertNoReasonWhenPaid(input: unknown): void {
 
 /** 登记命令的输入：财务填写的字段一律按不可信输入先校验再用。 */
 export interface RecordPayoutResultInput {
+  /**
+   * 这一行所属的批次 id（路由参数，#1440）：给了就在锁里核对行确实属于
+   * 它，不属于抛 PayoutLineNotFoundError——行 id 与批次 id 来自同一次
+   * 请求，财务不能拿别的批次的行来登记。只做相等比较，不拿它查库。
+   */
+  payoutId?: string;
   /** 批次行 id（路由参数）。 */
   lineId: unknown;
   outcome: unknown;
@@ -304,6 +310,33 @@ function resultEntries(
   return entries;
 }
 
+/** 校验通过的登记内容：逐行与全批登记共用这三个字段。 */
+interface PayoutResultFields {
+  outcome: PayoutLineOutcome;
+  bankReference: string | undefined;
+  reason: string | undefined;
+}
+
+/** 组装一行的登记记录：流水号、原因没填时不带键（已转账不带原因）。 */
+function lineResult(
+  line: PayoutBatchLine,
+  operatorId: string,
+  fields: PayoutResultFields,
+  at: Date,
+): NewPayoutLineResult {
+  const result: NewPayoutLineResult = {
+    payoutLineId: line.id,
+    outcome: fields.outcome,
+    operatorId,
+    at,
+  };
+  if (fields.bankReference !== undefined) {
+    result.bankReference = fields.bankReference;
+  }
+  if (fields.reason !== undefined) result.reason = fields.reason;
+  return result;
+}
+
 /**
  * 登记一行批次的转账结果：进锁前校验完全部外部输入（校验失败不进锁、
  * 不读行、不写库），再在 exclusive("payout") 里找到这一行——不存在抛
@@ -348,19 +381,16 @@ export async function recordPayoutResult(
     if (line === undefined) {
       throw new PayoutLineNotFoundError(lineId);
     }
+    // 先核对批次、再看行状态：别的批次的行即使已经登记过也只报「找不
+    // 到」，不从错误类型上暴露别的批次行的状态。
+    if (input.payoutId !== undefined && line.payoutId !== input.payoutId) {
+      throw new PayoutLineNotFoundError(lineId);
+    }
     if (line.status !== "pending") {
       throw new PayoutLineAlreadySettledError();
     }
-    const result: NewPayoutLineResult = {
-      payoutLineId: line.id,
-      outcome,
-      operatorId,
-      at,
-    };
-    if (bankReference !== undefined) result.bankReference = bankReference;
-    if (reason !== undefined) result.reason = reason;
     return repo.recordPayoutLineResult(
-      result,
+      lineResult(line, operatorId, { outcome, bankReference, reason }, at),
       resultEntries(line, outcome, at),
     );
   });
