@@ -237,7 +237,8 @@ describe("i18n 字典", () => {
 
   // #1171（术语统一 4/5）：Worker 字典的 zh-CN 值不再出现「译成中文」栏的
   // 英文术语；Dispute、Variation、Tier、Reliability、Credential、Service
-  // Area 等保留的专有词不匹配。按词扫描，避免子串误伤（如 Grabed）。
+  // Area 等保留的专有词不匹配。按词扫描，避免子串误伤（如 Grabed）；
+  // 不分大小写、带复数和动词变形（Jobs、job、Grabbed、Check-ins）。
   it("Worker 字典的 zh-CN 值不含 Job / Worker / Requester / Operator / Assignment / Grab / Payout / Check-in（#1171）", () => {
     const scoped = Object.entries(dictionaries["zh-CN"]).filter(([key]) =>
       key.startsWith("worker."),
@@ -245,7 +246,7 @@ describe("i18n 字典", () => {
     expect(scoped.length).toBeGreaterThan(0);
     for (const [key, message] of scoped) {
       expect(message, `${key} 仍含英文术语`).not.toMatch(
-        /\b(Job|Worker|Requester|Operator|Assignment|Grab|Payout|Check-in)\b/,
+        /\b(jobs?|workers?|requesters?|operators?|assignments?|grab(?:s|bed|bing)?|payouts?|check-?ins?)\b/i,
       );
     }
   });
