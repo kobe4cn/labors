@@ -260,6 +260,9 @@ export default {
   // 批准 / 拒绝撞上状态变化（409）的冲突文案（含满 2 小时视为已拒绝）。
   "requester.jobDetail.variation.conflict":
     "This variation can no longer be responded to here. Refresh to see the latest status.",
+  // 批准时超出累计上限的 409（#727、#643）：不是状态冲突，Variation 仍可拒绝。
+  "requester.jobDetail.variation.capExceeded":
+    "Approving this variation would take the approved variations above the job price. You can reject it instead.",
   // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
   // 拼（t 不支持插值，写法同验收的 payPrefix）；全退要写明 Service Fee
   // 不退（#22 决定 1A），三条都注明裁决为终局（GLOSSARY「Dispute」）。

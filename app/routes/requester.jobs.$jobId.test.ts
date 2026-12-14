@@ -24,6 +24,8 @@ import type { Translator } from "../core/ports";
 // 409 并发用例直接 new：resetModules 之后这里的 class 与路由侧不是同一个，
 // Core 靠 name 兜底识别（isRatingAlreadyExistsError），无需同实例。
 import { RatingAlreadyExistsError } from "../core/ports";
+import { preconditionOf } from "../core/marketplace/shared";
+import { VariationRejectedError } from "../core/variation-rejected";
 import type { TranslateContent } from "../core/translation";
 import type { Disputes } from "../core/dispute";
 import { MAX_REJECTION_REASON_LENGTH } from "../core/acceptance";
@@ -4194,6 +4196,88 @@ describe("/requester/jobs/:jobId action：批准 / 拒绝 Variation（#601）", 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // #643 起批准时也校验累计上限；#727 把它从 500 收成明确的 409。正常
+  // 流程走不到超限（提出时已校验，#642）：直接写库造数据。
+  it("批准时超出累计上限（已批准 + 本笔 > Job 价格，只超 1 分）：409 + variationRejected，不带 conflict、不回显英文 message，不扣款、不记账（#727）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    // 本笔 2500 之前插一条已批准的 9501（9501 + 2500 = 12001，Job 价格
+    // 12000，只超 1 分，放宽阈值哪怕 1 分也会被抓到），本笔仍是最后一条
+    // pending。
+    const pending = assignment.variations[assignment.variations.length - 1];
+    const overwritten = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...assignment,
+        variations: [
+          {
+            amount: 9501,
+            status: "approved",
+            note: { text: "Extra movers", lang: "en" },
+            proposedAt: pending.proposedAt,
+            respondedAt: pending.proposedAt,
+          },
+          ...assignment.variations.slice(-1),
+        ],
+      },
+      preconditionOf("checkedIn", assignment),
+    );
+    expect(overwritten).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+
+    const result = (await requesterJobDetail.action(
+      formActionArgs(job.id, { intent: "approveVariation" }, { Cookie: cookie }),
+    )) as { data: unknown; init: ResponseInit };
+
+    expect(result.init.status).toBe(409);
+    expect(result.data).toStrictEqual({
+      variationRejected: "cumulativeCapExceeded",
+      intent: "approveVariation",
+    });
+    // 不带 conflict 键（页面按它显示「状态已变」的冲突文案），也不回显
+    // Core 的英文 message。
+    expect(result.data).not.toHaveProperty("conflict");
+    expect(JSON.stringify(result.data)).not.toContain(
+      new VariationRejectedError("cumulativeCapExceeded").message,
+    );
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    // Variation 保持原状：前一条仍 approved、本笔仍 pending，Assignment 仍 checkedIn。
+    const current = await workerRouteState.repo!.getAssignment(assignment.id);
+    expect(current?.status).toBe("checkedIn");
+    expect(current?.variations.map((v) => v.status)).toEqual([
+      "approved",
+      "pending",
+    ]);
+  });
+
+  // 只映射 cumulativeCapExceeded：VariationRejectedError 的另一个码是提出
+  // 时的拒绝码，批准走不到——mock 仓库在 Core 的 approveVariation 读
+  // Assignment 时抛出，确认路由不会把它也当成超限。
+  it("批准时 Core 抛出别的 VariationRejectedError 码（englishVersionUnavailable）：不映射成超限，错误原样抛出，不扣款、不记账（#727）", async () => {
+    const { requesterJobDetail, commitLogin, marketplace } = await loadRoutes();
+    const { job, assignment } = await seedPendingVariation(marketplace);
+    const cookie = await commitLogin(new Request("http://x/"), "requester-1");
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    vi.spyOn(workerRouteState.repo!, "getAssignment").mockRejectedValueOnce(
+      new VariationRejectedError("englishVersionUnavailable"),
+    );
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(job.id, { intent: "approveVariation" }, {
+          Cookie: cookie,
+        }),
+      ),
+    );
+
+    expect(caught).toBeInstanceOf(VariationRejectedError);
+    expect(caught).toMatchObject({ code: "englishVersionUnavailable" });
+    expect(workerRouteState.gateway!.charges).toEqual([]);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+    expect(await latestVariationStatus(assignment.id)).toBe("pending");
   });
 
   it("网关扣款失败（仍可回应）：错误原样抛出，Variation 仍 pending，不记账", async () => {
