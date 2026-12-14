@@ -2211,6 +2211,49 @@ describe("命令门面的角色收口", () => {
     });
   });
 
+  it("免责退出后 Job 已转 cancelled（#963）：jobIfContactVisible 仍按 withdrawn 拒绝，getJobContact / getJobAddress 都不下发（#1065）", async () => {
+    const { repo, marketplace, disputes } = setup();
+    await saveWorkerProfileFixture(repo, "worker-1");
+    // getJobContact 要取 Requester 的电话，先建用户（同上一条用例）。
+    await repo.createUser({
+      id: "requester-1",
+      phone: "+64210000001",
+      role: "requester",
+    });
+    const requester = commandsFor(USERS.requester, marketplace);
+    const worker = commandsFor(
+      USERS.worker,
+      marketplace,
+      undefined,
+      undefined,
+      disputes,
+    );
+    const job = await requester.publishJob({
+      ...publishInput(),
+      address: ADDRESS,
+    });
+    const assignment = await worker.grab(job.id);
+    await worker.checkIn(assignment.id, {
+      beforePhotos: ["before-photo-bytes"],
+    });
+    await worker.proposeVariation(assignment.id, {
+      amount: 5000,
+      note: { text: "Tap needs replacing.", lang: "en" },
+    });
+    await requester.rejectVariation(assignment.id);
+    await worker.withdrawAfterRejectedVariation(assignment.id);
+
+    // #1064 起退出时 Job 同事务转 cancelled：不是旧的「Job 停在 grabbed」。
+    expect((await repo.getJob(job.id))?.status).toBe("cancelled");
+    // Job 变成 cancelled 不能让联系方式重新可见：判定仍按 Assignment 的
+    // withdrawn（jobIfContactVisible），地址与电话都不下发。
+    await expect(worker.getJobContact(job.id)).resolves.toBeUndefined();
+    await expect(worker.getJobAddress(job.id)).resolves.toBeUndefined();
+    const workerView = await worker.getJob(job.id);
+    expect(workerView).not.toHaveProperty("addressStreet");
+    expect(workerView).not.toHaveProperty("addressPostcode");
+  });
+
   it("本单 Worker abandonAssignment 后 getJobContact 返回 undefined、getJob 不再下发街道；重新 Grab 的新 Worker 能拿到；Requester 列表行显示 Job 的 open（#774）", async () => {
     const { repo, marketplace, disputes } = setup();
     await saveWorkerProfileFixture(repo, "worker-1");

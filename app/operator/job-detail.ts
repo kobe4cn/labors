@@ -29,8 +29,9 @@ export type OperatorJobDetailRepo = Pick<
 /**
  * Job 当前的 Assignment：abandonedAt 为空且状态不是 withdrawn（#706 验收
  * 标准 3）。比 app/operator/job-rows.ts 私有的同名函数多了「排除
- * withdrawn」：#402 免责退出的 withdrawn 不写 abandonedAt，运营核对时
- * 不算「当前 Worker」；Abandonment 的旧记录（#629 之后一张 Job 可能有多
+ * withdrawn」：#402 免责退出的 withdrawn 不写 abandonedAt（#963 起退出
+ * 时 Job 同事务转 cancelled），运营核对时不算「当前 Worker」；
+ * Abandonment 的旧记录（#629 之后一张 Job 可能有多
  * 条 Assignment）靠 abandonedAt 排除。不要改用 core 的
  * getAssignmentForJob（#774：对没有 abandonedAt 的 withdrawn 仍会返回）。
  */

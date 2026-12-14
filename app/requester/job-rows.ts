@@ -22,9 +22,11 @@ export interface RequesterJobRow {
 /**
  * 当前 Requester 的工单行：只保留 requesterId 相符的 Job；状态在 Job 已
  * cancelled 时优先显示 cancelled（Grab 后由 Requester 取消时 Assignment
- * 是 withdrawn，#632），否则有未放弃的 Assignment 时取 Assignment 的
- * status、没有时取 Job 的 status（#402 的免责退出 Job 仍是 grabbed，
- * 照旧显示 withdrawn）；Service Fee 取账本里该
+ * 是 withdrawn，#632；免责退出也一样——#963 起 Job 同事务转 cancelled，
+ * 列表行显示 cancelled，不再按 withdrawn 的 Assignment 显示），否则有
+ * 未放弃的 Assignment 时取 Assignment 的 status、没有时取 Job 的
+ * status（#963 之前免责退出的旧数据 Job 仍停在 grabbed，照旧显示
+ * withdrawn）；Service Fee 取账本里该
  * Job 汇到 FEE 账户的净额（ADR 0004 价格透明——费率以后改了，旧单仍显示
  * 当时实际收的钱，不按当前费率重算；改价 / 取消退掉的差额要从净额里扣，
  * #394：按毛额算会把已退的 Service Fee 显示成还在收）。

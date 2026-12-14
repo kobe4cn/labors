@@ -331,8 +331,10 @@ export interface Commands {
   ): Promise<Assignment>;
   /**
    * Worker 在最后一条 Variation 被拒（含超时视为拒绝）后免责退出
-   * （#403 拆 1/2）：Assignment → withdrawn。别的 Worker / 状态不对
-   * 由 Core 抛普通 Error（Assignment 级权限，不是 403）。
+   * （#403 拆 1/2，#963 起 Job 同事务转 cancelled）：Assignment →
+   * withdrawn（终态）、Job → cancelled（终态，不重新开放）。别的
+   * Worker / 状态不对由 Core 抛普通 Error（Assignment 级权限，不是
+   * 403）。
    */
   withdrawAfterRejectedVariation(assignmentId: string): Promise<Assignment>;
   /**

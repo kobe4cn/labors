@@ -137,7 +137,8 @@ const CASES: Array<{
   // 都还没有 resolvedAt，本单 Worker 仍拿完整地址（dispute 为空记录）。
   { state: "disputed（进行中）", assignment: disputedAssignmentFor("worker-1"), dispute: {}, viewer: WORKER, viewerLabel: "本单 Worker", full: true },
   // withdrawn（#616，#402 免责退出后）：退出的本单 Worker 不再拿完整
-  // 地址（Job 状态不变，仍 grabbed）；Operator、本单 Requester 不受影响。
+  // 地址；Operator、本单 Requester 不受影响。#963 起退出时 Job 也转
+  // cancelled，判定只看 Assignment 的 withdrawn（下面单列一条）。
   { state: "withdrawn", assignment: withdrawnAssignmentFor("worker-1"), viewer: OPERATOR, viewerLabel: "Operator", full: true },
   { state: "withdrawn", assignment: withdrawnAssignmentFor("worker-1"), viewer: REQUESTER, viewerLabel: "本单 Requester", full: true },
   { state: "withdrawn", assignment: withdrawnAssignmentFor("worker-1"), viewer: WORKER, viewerLabel: "本单 Worker", full: false },
@@ -290,5 +291,29 @@ describe("jobViewFor", () => {
 
     expect(view).not.toHaveProperty("contactPhone");
     expect(view).toMatchObject({ addressSuburb: "Ōtāhuhu", addressCity: "Auckland" });
+  });
+
+  it("免责退出后 Job 已转 cancelled（#963）：退出的本单 Worker 仍只剩 Suburb 和城市，Requester / Operator 不受影响", () => {
+    // #1064 起退出时 Job 同事务转 cancelled：判定只按 Assignment 的
+    // withdrawn，不看 Job 状态——Job 变了不能让地址重新可见。
+    const job = { ...jobWithAddress(), status: "cancelled" as const };
+    const withdrawn = withdrawnAssignmentFor("worker-1");
+
+    const workerView = jobViewFor(WORKER, job, withdrawn);
+    expect(workerView).not.toHaveProperty("addressStreet");
+    expect(workerView).not.toHaveProperty("addressPostcode");
+    expect(workerView).toMatchObject({
+      addressSuburb: "Ōtāhuhu",
+      addressCity: "Auckland",
+    });
+
+    expect(jobViewFor(REQUESTER, job, withdrawn)).toHaveProperty(
+      "addressStreet",
+      "2/15 Queen St",
+    );
+    expect(jobViewFor(OPERATOR, job, withdrawn)).toHaveProperty(
+      "addressStreet",
+      "2/15 Queen St",
+    );
   });
 });
