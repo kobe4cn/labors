@@ -1,0 +1,486 @@
+// /operator/payouts/:payoutId（批次明细页）与 /operator/payouts/:payoutId/csv
+//（付款文件）的 loader 契约（#1310，ADR 0015）。两个入口都下发完整银行
+// 账号：财务门禁（ADR 0006——未登录 302 到登录页，Worker / Requester /
+// general Operator / 未设权限 / 权限列脏值一律 403，页面与 .data 请求都挡）
+// 必须排在 404 之前，否则非财务角色能凭 403 / 404 探测批次是否存在。
+// 放行后断言：明细页按行号列出建批时的户名、完整账号、金额、Reference
+// 与状态（建批后 Worker 改绑账户也不变）；CSV 的响应头与内容；旧批次
+//（没有批次行）的空态；不存在的批次与非法形状的 id 都是 404。
+// 夹具（mock、共享 state、账号 / 批次数据）在 app/test/payout-routes.ts。
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { Route as PageRoute } from "./+types/operator.payouts.$payoutId";
+import type { Route as CsvRoute } from "./+types/operator.payouts.$payoutId.csv";
+// 夹具要排在其余模块前面 import：vi.mock 提升到文件最前面，后面的模块
+// 一 import 就会触发 mock 工厂，那时夹具必须已经初始化。
+import {
+  acceptedJob,
+  bankedWorker,
+  catchThrown,
+  createOperator,
+  createUserAndLogin,
+  dirtyOperatorPermission,
+  DIRTY_PERMISSIONS,
+  PAYOUT_ROUTE_NOW,
+  payoutRouteMarketplaceModule,
+  payoutRouteRepositoryModule,
+  payoutRouteState as state,
+  resetPayoutRouteState,
+} from "../test/payout-routes";
+import { formatDateTime } from "../i18n/datetime";
+import { formatNzd } from "../i18n/money";
+
+vi.mock("../db/repository.server", () => payoutRouteRepositoryModule());
+vi.mock("../core/marketplace.server", () => payoutRouteMarketplaceModule());
+
+beforeEach(resetPayoutRouteState);
+
+async function loadRoutes() {
+  vi.resetModules();
+  const batchPage = await import("./operator.payouts.$payoutId");
+  const payoutCsv = await import("./operator.payouts.$payoutId.csv");
+  const { getServerMarketplace } = await import("../core/marketplace.server");
+  return { batchPage, payoutCsv, getServerMarketplace };
+}
+
+type Routes = Awaited<ReturnType<typeof loadRoutes>>;
+
+/** 形状合法但不存在的批次 id。 */
+const MISSING_ID = "00000000-0000-0000-0000-000000000000";
+
+function pageArgs(
+  payoutId: string,
+  cookie?: string,
+  data = false,
+): PageRoute.LoaderArgs {
+  return {
+    request: new Request(
+      `http://x/operator/payouts/${payoutId}${data ? ".data" : ""}`,
+      { headers: cookie === undefined ? {} : { Cookie: cookie } },
+    ),
+    params: { payoutId },
+    context: {},
+  } as PageRoute.LoaderArgs;
+}
+
+function csvArgs(
+  payoutId: string,
+  cookie?: string,
+  data = false,
+): CsvRoute.LoaderArgs {
+  return {
+    request: new Request(
+      `http://x/operator/payouts/${payoutId}/csv${data ? ".data" : ""}`,
+      { headers: cookie === undefined ? {} : { Cookie: cookie } },
+    ),
+    params: { payoutId },
+    context: {},
+  } as CsvRoute.LoaderArgs;
+}
+
+type Entrance = {
+  name: string;
+  /** 不带 .data 后缀的地址：未登录跳登录页后要回来的位置。 */
+  path: (payoutId: string) => string;
+  /** data 为 true 时用框架的 .data 地址请求。 */
+  run: (
+    routes: Routes,
+    cookie: string | undefined,
+    payoutId: string,
+    data: boolean,
+  ) => Promise<unknown>;
+};
+
+const ENTRANCES: readonly Entrance[] = [
+  {
+    name: "明细页",
+    path: (payoutId) => `/operator/payouts/${payoutId}`,
+    run: (routes, cookie, payoutId, data) =>
+      routes.batchPage.loader(pageArgs(payoutId, cookie, data)),
+  },
+  {
+    name: "付款文件 CSV",
+    path: (payoutId) => `/operator/payouts/${payoutId}/csv`,
+    run: (routes, cookie, payoutId, data) =>
+      routes.payoutCsv.loader(csvArgs(payoutId, cookie, data)),
+  },
+];
+
+function statusOf(caught: unknown): number | undefined {
+  // requireOperator 的 403 与路由抛的 data(null, { status: 404 }) 都是
+  // DataWithResponseInit，状态在 init 上；未登录的 302 是 Response。
+  if (caught instanceof Response) {
+    return caught.status;
+  }
+  return (caught as { init?: ResponseInit }).init?.status;
+}
+
+describe.each(ENTRANCES)("$name：财务门禁", (entrance) => {
+  // 这一组都不建批次：请求的是不存在的批次，非财务角色仍必须得到 403
+  //（404 判断在门禁之后）。
+  async function rejected(cookie: string | undefined, payoutId = MISSING_ID) {
+    const routes = await loadRoutes();
+    const thrown: unknown[] = [];
+    for (const data of [false, true]) {
+      thrown.push(
+        await catchThrown(() => entrance.run(routes, cookie, payoutId, data)),
+      );
+    }
+    return thrown;
+  }
+
+  it("未登录：302 到登录页，redirectTo 带原地址（.data 请求也回到页面地址）", async () => {
+    for (const caught of await rejected(undefined)) {
+      expect(caught).toBeInstanceOf(Response);
+      const response = caught as Response;
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe(
+        `/login?redirectTo=${encodeURIComponent(entrance.path(MISSING_ID))}`,
+      );
+    }
+  });
+
+  const DENIED: ReadonlyArray<readonly [string, () => Promise<string>]> = [
+    [
+      "Worker",
+      () => createUserAndLogin("worker-9", "+64210000092", "worker"),
+    ],
+    [
+      "Requester",
+      () => createUserAndLogin("requester-1", "+64210000001", "requester"),
+    ],
+    [
+      "general Operator",
+      () => createOperator("operator-2", "+64210000005", "general"),
+    ],
+    [
+      "未设权限的 Operator",
+      () => createOperator("operator-3", "+64210000015"),
+    ],
+  ];
+
+  it.each(DENIED)("%s：403", async (_name, login) => {
+    for (const caught of await rejected(await login())) {
+      expect(statusOf(caught)).toBe(403);
+    }
+  });
+
+  it.each(DIRTY_PERMISSIONS)("权限列是 %s：按最小权限处理，403", async (_label, permission) => {
+    const cookie = await createOperator("operator-4", "+64210000016");
+    dirtyOperatorPermission(state.repo!, permission);
+
+    for (const caught of await rejected(cookie)) {
+      expect(statusOf(caught)).toBe(403);
+    }
+  });
+
+  it("批次存在时：非财务角色仍然 403（不能凭 403 / 404 探测批次是否存在）", async () => {
+    const { cookie: finance } = await createFinanceOperator();
+    const payoutId = await runBatch(finance, [10_000]);
+    for (const cookie of [
+      await createUserAndLogin("worker-9", "+64210000092", "worker"),
+      await createOperator("operator-2", "+64210000005", "general"),
+    ]) {
+      for (const caught of await rejected(cookie, payoutId)) {
+        expect(statusOf(caught)).toBe(403);
+      }
+    }
+  });
+});
+
+async function createFinanceOperator() {
+  const cookie = await createOperator(
+    "operator-1",
+    "+64210000004",
+    "finance",
+  );
+  return { cookie };
+}
+
+/**
+ * 建一批：每位 Worker 一单已验收的 Job（金额按入参顺序，有银行账户才
+ * 入批），然后执行 runPayout。返回批次 id。
+ */
+async function runBatch(financeCookie: string, amounts: number[]) {
+  const routes = await loadRoutes();
+  const marketplace = routes.getServerMarketplace();
+  for (const [index, amount] of amounts.entries()) {
+    const workerId = `batch-worker-${index + 1}`;
+    await bankedWorker(workerId, `+6421000007${index}`);
+    await acceptedJob(marketplace, workerId, amount);
+  }
+  await marketplace.runPayout("operator-1");
+  const payouts = await state.repo!.listPayouts();
+  if (payouts.length !== 1) {
+    throw new Error(`runPayout 应建出 1 个批次，实际 ${payouts.length}`);
+  }
+  return payouts[0]!.id;
+}
+
+/** 两位 Worker 的批次：worker-1 户名是夹具默认的，worker-2 的户名带逗号
+ *  （CSV 里必须整格加引号）。 */
+async function seedTwoLineBatch() {
+  const cookie = await createOperator(
+    "operator-1",
+    "+64210000004",
+    "finance",
+  );
+  await bankedWorker("worker-1", "+64210000012");
+  await state.repo!.createUser({
+    id: "worker-2",
+    phone: "+64210000013",
+    role: "worker",
+  });
+  await state.repo!.saveWorkerBankAccount(
+    {
+      userId: "worker-2",
+      accountName: "Li, Ming",
+      accountNumber: "12-3456-0000002-000",
+    },
+    PAYOUT_ROUTE_NOW,
+  );
+  const routes = await loadRoutes();
+  await acceptedJob(routes.getServerMarketplace(), "worker-1", 10_000);
+  await acceptedJob(routes.getServerMarketplace(), "worker-2", 5_500);
+  await routes.getServerMarketplace().runPayout("operator-1");
+  const payouts = await state.repo!.listPayouts();
+  const payout = payouts[0];
+  if (payout === undefined) {
+    throw new Error("runPayout 没有建出批次");
+  }
+  const batch = await routes.getServerMarketplace().getPayoutBatch(payout.id);
+  if (batch === undefined) {
+    throw new Error("刚建的批次读不回来");
+  }
+  return { cookie, ...routes, payout, batch };
+}
+
+const CSV_HEADER =
+  "Payee name,Account number,Amount,Particulars,Code,Reference";
+
+/** CSV 的行：去掉 BOM 后按 CRLF 切开，最后一个是空串（文件以 CRLF 结尾）。 */
+function csvRows(body: string): string[] {
+  return body.slice(1).split("\r\n");
+}
+
+describe("/operator/payouts/:payoutId 明细页：财务", () => {
+  it("按行号列出每行的户名、完整账号、金额、Reference 与状态，与批次行逐一对应", async () => {
+    const { cookie, batchPage, payout, batch } = await seedTwoLineBatch();
+
+    const data = await batchPage.loader(pageArgs(payout.id, cookie));
+
+    expect(data.lang).toBe("en");
+    expect(data.seq).toBe(1);
+    expect(data.at).toBe(formatDateTime(PAYOUT_ROUTE_NOW, "en"));
+    expect(data.lines).toHaveLength(batch.lines.length);
+    for (const [index, line] of data.lines.entries()) {
+      const source = batch.lines[index]!;
+      expect(line.id).toBe(source.id);
+      expect(line.lineNo).toBe(index + 1);
+      // 户名与完整账号是建批时存的快照
+      expect(line.accountName).toBe(source.accountName);
+      expect(line.accountNumber).toBe(source.accountNumber);
+      expect(line.amount).toBe(formatNzd(source.amount, "en"));
+      expect(line.reference).toBe(`P${payout.seq}-${source.lineNo}`);
+      expect(line.statusLabel).toBe("Pending transfer");
+    }
+    // 具体值：两位 Worker 各一行
+    expect(
+      data.lines.map((line) => [
+        line.lineNo,
+        line.accountName,
+        line.accountNumber,
+        line.amount,
+        line.reference,
+      ]),
+    ).toEqual([
+      [1, "Worker worker-1", "12-3456-0000001-000", "NZ$100.00", "P1-1"],
+      [2, "Li, Ming", "12-3456-0000002-000", "NZ$55.00", "P1-2"],
+    ]);
+  });
+
+  it("建批后 Worker 改绑银行账户：明细页仍是建批时的快照", async () => {
+    const { cookie, batchPage, payout } = await seedTwoLineBatch();
+    await state.repo!.saveWorkerBankAccount(
+      {
+        userId: "worker-1",
+        accountName: "Renamed Worker",
+        accountNumber: "99-8888-7777777-000",
+      },
+      new Date("2026-12-08T09:00:00.000Z"),
+    );
+
+    const data = await batchPage.loader(pageArgs(payout.id, cookie));
+
+    expect(data.lines).toHaveLength(2);
+    expect(data.lines[0]).toMatchObject({
+      accountName: "Worker worker-1",
+      accountNumber: "12-3456-0000001-000",
+    });
+  });
+
+  it("旧批次（只有 jsonb lines、没有批次行）：lines 为空", async () => {
+    const { cookie, batchPage } = await seedTwoLineBatch();
+    const legacy = await state.repo!.savePayout({
+      at: new Date("2026-12-08T10:00:00.000Z"),
+      operatorId: "operator-1",
+      lines: [{ workerId: "worker-1", amount: 1_000, reference: "payout-old" }],
+    });
+
+    const data = await batchPage.loader(pageArgs(legacy.id, cookie));
+
+    expect(data.lines).toEqual([]);
+  });
+});
+
+describe("/operator/payouts/:payoutId/csv 付款文件：财务", () => {
+  it("响应头：text/csv、附件文件名 payout-P<seq>.csv、不缓存", async () => {
+    const { cookie, payoutCsv, payout } = await seedTwoLineBatch();
+
+    const response = (await payoutCsv.loader(csvArgs(payout.id, cookie))) as Response;
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe(
+      "text/csv; charset=utf-8",
+    );
+    expect(response.headers.get("Content-Disposition")).toBe(
+      'attachment; filename="payout-P1.csv"',
+    );
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+  });
+
+  it("UTF-8 带 BOM，表头之后每行对应一批次行：户名、完整账号、两位小数金额、Labors、Payout、P<seq>-<行号>", async () => {
+    const { cookie, payoutCsv, payout, batch } = await seedTwoLineBatch();
+
+    const body = await (
+      (await payoutCsv.loader(csvArgs(payout.id, cookie))) as Response
+    ).text();
+
+    expect(body.startsWith("﻿")).toBe(true);
+    const rows = csvRows(body);
+    expect(rows).toHaveLength(batch.lines.length + 2);
+    expect(rows[0]).toBe(CSV_HEADER);
+    expect(rows.at(-1)).toBe("");
+    // 逐行与批次行对应（行按 lineNo 升序）
+    expect(rows.slice(1, -1)).toEqual(
+      batch.lines.map((line) =>
+        [
+          line.accountName === "Li, Ming" ? '"Li, Ming"' : line.accountName,
+          line.accountNumber,
+          formatNzd(line.amount, "en").slice("NZ$".length),
+          "Labors",
+          "Payout",
+          `P${payout.seq}-${line.lineNo}`,
+        ].join(","),
+      ),
+    );
+    expect([...rows.slice(1, -1)].sort()).toEqual(
+      [
+        '"Li, Ming",12-3456-0000002-000,55.00,Labors,Payout,P1-2',
+        "Worker worker-1,12-3456-0000001-000,100.00,Labors,Payout,P1-1",
+      ].sort(),
+    );
+  });
+
+  it("建批后 Worker 改绑银行账户：CSV 仍是建批时的快照", async () => {
+    const { cookie, payoutCsv, payout } = await seedTwoLineBatch();
+    await state.repo!.saveWorkerBankAccount(
+      {
+        userId: "worker-2",
+        accountName: "Renamed Worker",
+        accountNumber: "99-8888-7777777-000",
+      },
+      new Date("2026-12-08T09:00:00.000Z"),
+    );
+
+    const rows = csvRows(
+      await (
+        (await payoutCsv.loader(csvArgs(payout.id, cookie))) as Response
+      ).text(),
+    );
+
+    expect(rows).toHaveLength(4);
+    expect(rows[2]).toContain('"Li, Ming",12-3456-0000002-000,55.00,');
+    expect(rows.join("\n")).not.toContain("Renamed Worker");
+    expect(rows.join("\n")).not.toContain("99-8888-7777777-000");
+  });
+
+  it("第二批：文件名与 Reference 用批次序号 P2-<行号>", async () => {
+    const { cookie } = await createFinanceOperator();
+    const first = await runBatch(cookie, [3_000]);
+    const routes = await loadRoutes();
+    await acceptedJob(routes.getServerMarketplace(), "batch-worker-1", 7_000);
+    await routes.getServerMarketplace().runPayout("operator-1");
+    const second = (await state.repo!.listPayouts()).find(
+      (payout) => payout.id !== first,
+    );
+    if (second === undefined) {
+      throw new Error("第二批没有建出来");
+    }
+
+    const response = (await routes.payoutCsv.loader(
+      csvArgs(second.id, cookie),
+    )) as Response;
+
+    expect(response.headers.get("Content-Disposition")).toBe(
+      'attachment; filename="payout-P2.csv"',
+    );
+    expect(csvRows(await response.text())).toEqual([
+      CSV_HEADER,
+      "Worker batch-worker-1,12-3456-0000001-000,70.00,Labors,Payout,P2-1",
+      "",
+    ]);
+  });
+
+  it("旧批次（没有批次行）：只有 BOM 和表头", async () => {
+    const { cookie, payoutCsv } = await seedTwoLineBatch();
+    const legacy = await state.repo!.savePayout({
+      at: new Date("2026-12-08T10:00:00.000Z"),
+      operatorId: "operator-1",
+      lines: [{ workerId: "worker-1", amount: 1_000, reference: "payout-old" }],
+    });
+
+    const body = await (
+      (await payoutCsv.loader(csvArgs(legacy.id, cookie))) as Response
+    ).text();
+
+    expect(body).toBe(`﻿${CSV_HEADER}\r\n`);
+  });
+});
+
+describe("不存在的批次与非法 id：404", () => {
+  it("形状合法但不存在的批次：明细页与 CSV（含 .data）都是 404", async () => {
+    const { cookie } = await createFinanceOperator();
+    const routes = await loadRoutes();
+
+    for (const entrance of ENTRANCES) {
+      for (const data of [false, true]) {
+        const caught = await catchThrown(() =>
+          entrance.run(routes, cookie, MISSING_ID, data),
+        );
+        expect(statusOf(caught)).toBe(404);
+      }
+    }
+  });
+
+  it.each([
+    ["含 NUL", "ab\u0000cd"],
+    ["路径穿越 ../1", "../1"],
+    ["带斜杠 a/b", "a/b"],
+    ["空串", ""],
+    ["129 个字符", "a".repeat(129)],
+    ["全角字母", "ａ"],
+  ])("id %s：404，不拿它查库（PG 遇到 NUL 会报错变 500）", async (_label, payoutId) => {
+    const { cookie } = await createFinanceOperator();
+    const routes = await loadRoutes();
+    const getPayoutBatch = vi.spyOn(state.repo!, "getPayoutBatch");
+
+    for (const entrance of ENTRANCES) {
+      const caught = await catchThrown(() =>
+        entrance.run(routes, cookie, payoutId, false),
+      );
+      expect(statusOf(caught)).toBe(404);
+    }
+    expect(getPayoutBatch).not.toHaveBeenCalled();
+  });
+});
