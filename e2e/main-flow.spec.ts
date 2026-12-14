@@ -4264,7 +4264,7 @@ test.describe.serial("主链路", () => {
     // 断言完切回 en，不把语言偏好漏给后面的用例。
     await switchLang(page, "zh-CN", `/operator/disputes/${disputeAssignmentId}`);
     await expect(
-      page.getByRole("heading", { level: 2, name: "完工证据" }),
+      page.getByRole("heading", { level: 2, name: "完工凭证" }),
     ).toBeVisible();
     await expect(
       page.getByRole("heading", { level: 2, name: "打回", exact: true }),

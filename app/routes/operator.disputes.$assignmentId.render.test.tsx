@@ -210,12 +210,12 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
   it("区块标题与空态用 zh-CN 文案（Dispute / Variation 保留英文）", () => {
     const html = renderPage(emptyData("zh-CN"));
 
-    expect(html).toContain(">完工证据</h2>");
+    expect(html).toContain(">完工凭证</h2>");
     expect(html).toContain(">打回</h2>");
     expect(html).toContain(">Variation</h2>");
     expect(html).toContain(">Dispute 说明</h2>");
     expect(html).toContain(">聊天记录</h2>");
-    expect(html).toContain(">还没有提交完工证据。<");
+    expect(html).toContain(">还没有提交完工凭证。<");
     expect(html).toContain(">这单没有被打回过。<");
     expect(html).toContain(">这单没有提出过 Variation。<");
     expect(html).toContain(">还没有 Dispute 记录或说明。<");
@@ -226,7 +226,7 @@ describe("/operator/disputes/:assignmentId 渲染（zh-CN）", () => {
     const html = renderPage({ ...FULL, lang: "zh-CN" });
 
     expect(html).toContain('src="/photos/redone-1"');
-    expect(html).not.toContain(">还没有提交完工证据。<");
+    expect(html).not.toContain(">还没有提交完工凭证。<");
     expect(html).toContain(">已批准<");
     expect(html).not.toContain(">Approved<");
   });

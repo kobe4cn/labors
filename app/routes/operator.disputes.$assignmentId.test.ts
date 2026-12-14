@@ -287,6 +287,80 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     expect(data.rejections).toHaveLength(2);
   });
 
+  // 验收补（#1211）：loader 的格式化与照片 src 在路由层断言——拼装层
+  // 只给 refs，src 前缀、金额、发送人显示名与按语言的日期都在 loader 里。
+  it("zh-CN Operator：照片 src 是 /photos/<ref>，金额、发送人名、日期按 zh-CN 格式化", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "operator-zh",
+      phone: "+64219941099",
+      role: "operator",
+      operatorPermission: "general",
+      lang: "zh-CN",
+    });
+    const cookie = await loginExisting("operator-zh");
+    const getAssignment = repo.getAssignment.bind(repo);
+    const seeded = (await getAssignment(assignmentId))!;
+    vi.spyOn(repo, "getAssignment").mockImplementation(async (id) => {
+      const assignment = await getAssignment(id);
+      return assignment === undefined
+        ? assignment
+        : {
+            ...assignment,
+            variations: [
+              {
+                amount: 2550,
+                status: "approved",
+                note: en("Extra room"),
+                proposedAt: new Date("2026-12-13T21:00:00Z"),
+                respondedAt: new Date("2026-12-13T21:10:00Z"),
+              },
+            ],
+          };
+    });
+    const { InMemoryDisputeStore } = await import("../core/dispute");
+    const disputeStore = new InMemoryDisputeStore(repo);
+    state.disputeStore = disputeStore;
+    await disputeStore.create({
+      assignmentId,
+      jobId: seeded.jobId,
+      raisedBy: "requester-1",
+      statement: en("Carpet still wet."),
+      photoRefs: ["dispute-1"],
+    });
+    const { InMemoryChatStore } = await import("../core/chat");
+    const chatStore = new InMemoryChatStore();
+    state.chatStore = chatStore;
+    await chatStore.append({
+      assignmentId,
+      senderId: "worker-1",
+      body: en("I will come back tomorrow."),
+      sentAt: new Date("2026-12-13T23:30:00Z"),
+    });
+
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+
+    expect(data.lang).toBe("zh-CN");
+    expect(data.evidence?.photos).toEqual([
+      { src: "/photos/redone-1" },
+      { src: "/photos/redone-2" },
+    ]);
+    expect(data.rejections[0].photos).toEqual([{ src: "/photos/reject-1" }]);
+    expect(data.rejections[0].evidencePhotos).toEqual([
+      { src: "/photos/first-1" },
+      { src: "/photos/first-2" },
+    ]);
+    expect(data.dispute?.photos).toEqual([{ src: "/photos/dispute-1" }]);
+    expect(data.dispute?.statement).toBe("Carpet still wet.");
+    expect(data.variations[0].amount).toBe("NZ$25.50");
+    expect(data.chat[0].sender).toBe("工人 1");
+    expect(data.chat[0].sentAt).toMatch(/2026年12月14日/);
+  });
+
   it("finance Operator：同样放行（非资金功能不区分权限，ADR 0006）", async () => {
     const { route } = await loadRoute();
     const assignmentId = await seedDisputedAssignment();

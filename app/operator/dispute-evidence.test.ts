@@ -291,10 +291,11 @@ describe("loadDisputeEvidence", () => {
   it("Dispute 记录有说明：下发说明原文与照片 refs", async () => {
     const assignment = await seedAssignment({ status: "disputed" });
     const { viewer, chat, disputes } = await depsFor();
-    await disputes.recordRaise("worker-1", assignment.id, {
+    const record = await disputes.recordRaise("worker-1", assignment.id, {
       statement: en("Carpet was wet before I arrived, see photos."),
-      photos: [],
+      photos: ["dispute-photo-a", "dispute-photo-b"],
     });
+    expect(record.photoRefs).toHaveLength(2);
 
     const result = await loadDisputeEvidence(
       { repo, disputes, chat },
@@ -304,7 +305,7 @@ describe("loadDisputeEvidence", () => {
 
     expect(result!.dispute).toEqual({
       statement: "Carpet was wet before I arrived, see photos.",
-      photos: [],
+      photos: record.photoRefs,
     });
   });
 
