@@ -4693,6 +4693,84 @@ export function repositoryContract(
       );
     });
 
+    it("getOrganizationStripeCustomerId 有 Customer 就读到（不依赖付款方式）；没写或 org 不存在返回 undefined；解绑付款方式后 Customer id 原样保留（#1241）", async () => {
+      // #1241：getOrganization 只在 Customer 和付款方式两列都有值时才带
+      // paymentMethod，读不到只有 Customer 的 org——「开始绑定」（不重复
+      // 建 Customer）和「确认绑定」（核对 SetupIntent 的 customer）都要用
+      // 这条单独的读路径。
+      const org = await repo.createOrganization({
+        name: "Kiwi Plumbing Ltd",
+        nzbn: "9429035681278",
+        createdAt: new Date("2026-01-05T08:00:00.000Z"),
+      });
+      const keysBefore = Object.keys((await repo.getOrganization(org.id))!);
+
+      // ① 还没写过 Customer：undefined（不是抛错）。
+      expect(await repo.getOrganizationStripeCustomerId(org.id)).toBeUndefined();
+
+      // ② 写入后读到写入的值；getOrganization 的形状不变（仍然没有
+      // paymentMethod 键——只有 Customer、没有付款方式）。
+      expect(await repo.setOrganizationStripeCustomer(org.id, "cus_123")).toBe(
+        true,
+      );
+      expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
+        "cus_123",
+      );
+      expect("paymentMethod" in (await repo.getOrganization(org.id))!).toBe(
+        false,
+      );
+
+      // ③ 绑上付款方式再解绑：Customer id 原样保留，getOrganization 的键
+      // 集合回到写入前的样子（读方法不改变 Organization 形状）。
+      expect(await repo.setOrganizationPaymentMethod(org.id, "pm_123")).toBe(
+        true,
+      );
+      expect(
+        (await repo.getOrganization(org.id))?.paymentMethod,
+      ).toMatchObject({ customerId: "cus_123", paymentMethodId: "pm_123" });
+      expect(await repo.setOrganizationPaymentMethod(org.id, null)).toBe(true);
+      expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
+        "cus_123",
+      );
+      const after = await repo.getOrganization(org.id);
+      expect(after).toBeDefined();
+      expect("paymentMethod" in after!).toBe(false);
+      expect(Object.keys(after!).sort()).toEqual(keysBefore.sort());
+
+      // ④ 不存在的 orgId：解析为 undefined，不抛错（org id 是 text 列，
+      // "missing" 查询不报错）。
+      await expect(
+        repo.getOrganizationStripeCustomerId("missing"),
+      ).resolves.toBeUndefined();
+
+      // ⑤ 形状不对的 id（含 NUL、空串）同样解析为 undefined，不抛错——
+      // 和 getOrganization 一致（PG 的 text 列不接受 NUL）。
+      for (const bad of ["a\u0000b", ""]) {
+        await expect(
+          repo.getOrganizationStripeCustomerId(bad),
+        ).resolves.toBeUndefined();
+      }
+
+      // ⑥ 不串号：另一个 org 写了自己的 Customer，两边各读各的。
+      const other = await repo.createOrganization({
+        name: "Auckland Electrical Ltd",
+        nzbn: "9429035681279",
+        createdAt: new Date("2026-01-05T08:01:00.000Z"),
+      });
+      expect(
+        await repo.getOrganizationStripeCustomerId(other.id),
+      ).toBeUndefined();
+      expect(
+        await repo.setOrganizationStripeCustomer(other.id, "cus_other"),
+      ).toBe(true);
+      expect(await repo.getOrganizationStripeCustomerId(other.id)).toBe(
+        "cus_other",
+      );
+      expect(await repo.getOrganizationStripeCustomerId(org.id)).toBe(
+        "cus_123",
+      );
+    });
+
     it("listOrganizationsForUser 按加入顺序返回所属的全部 Organization；不属于的不出现，被移出后不再列出（#1162）", async () => {
       // userId 有外键（#248）：先建好真实用户。
       const otherAdmin = await repo.createUser({
