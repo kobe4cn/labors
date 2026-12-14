@@ -3212,6 +3212,87 @@ export function repositoryContract(
       });
     });
 
+    it("listPendingPaymentsWithoutIntent 只返回 pending、无 intent 且带 customer 的记录（#1127）", async () => {
+      const customerA: SavedPaymentMethod = {
+        customerId: "cus_1127_a",
+        paymentMethodId: "pm_1127_a",
+      };
+      const customerB: SavedPaymentMethod = {
+        customerId: "cus_1127_b",
+        paymentMethodId: "pm_1127_b",
+      };
+
+      // 空库返回空数组
+      expect(await repo.listPendingPaymentsWithoutIntent()).toEqual([]);
+
+      // 1. 符合条件：pending + 无 intent + 带 customer
+      const stuck = await repo.saveJobAwaitingPayment(newJob(1), {
+        price: 10_000,
+        fee: 530,
+        customer: customerA,
+      });
+
+      // 2. 不符合：已有 paymentIntentId
+      const hasIntent = await repo.saveJobAwaitingPayment(newJob(2), {
+        price: 10_000,
+        fee: 530,
+        customer: customerB,
+      });
+      await repo.setJobPaymentIntent(hasIntent.id, "pi_1127_existing");
+
+      // 3. 不符合：无 customer（个人 Requester 在线付款）
+      await repo.saveJobAwaitingPayment(newJob(3), {
+        price: 10_000,
+        fee: 530,
+      });
+
+      // 4. 不符合：已结算为 failed（即使无 intent 且带 customer）
+      const failed = await repo.saveJobAwaitingPayment(newJob(4), {
+        price: 10_000,
+        fee: 530,
+        customer: customerB,
+      });
+      await repo.settleJobPayment(failed.id, "failed", [], "gateway_error");
+
+      // 5. 不符合：已结算为 succeeded（即使无 intent 且带 customer）
+      const succeeded = await repo.saveJobAwaitingPayment(newJob(5), {
+        price: 10_000,
+        fee: 530,
+        customer: customerB,
+      });
+      await repo.settleJobPayment(succeeded.id, "succeeded", []);
+
+      // 6. 不符合：普通 saveJob（没有付款记录）
+      await repo.saveJob(newJob(6));
+
+      const listed = await repo.listPendingPaymentsWithoutIntent();
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        jobId: stuck.id,
+        price: 10_000,
+        fee: 530,
+        status: "pending",
+        customer: customerA,
+      });
+      expect(listed[0]).not.toHaveProperty("paymentIntentId");
+      expect(listed[0].createdAt).toBeInstanceOf(Date);
+
+      // 返回的是副本：改动 customer 与 createdAt 不影响存储
+      expect(listed[0].customer).toEqual(customerA);
+      if (listed[0].customer !== undefined) {
+        listed[0].customer.paymentMethodId = "pm_mutated";
+      }
+      listed[0].createdAt.setFullYear(2000);
+      const reread = await repo.listPendingPaymentsWithoutIntent();
+      expect(reread).toHaveLength(1);
+      expect(reread[0].customer).toEqual(customerA);
+      expect(reread[0].createdAt.getFullYear()).not.toBe(2000);
+
+      // 补上 intent id 后不再返回
+      await repo.setJobPaymentIntent(stuck.id, "pi_1127_replayed");
+      expect(await repo.listPendingPaymentsWithoutIntent()).toEqual([]);
+    });
+
     it("同一 Job 并发 claimJob 与 transitionOpenJobWithEntries（Grab 前取消，#389）：恰好一方成功", async () => {
       const { job, refund } = await openJobWithRefunds(repo);
       const results = await Promise.all([

@@ -143,6 +143,20 @@ export class InMemoryJobStore extends InMemoryCategoryStore implements JobReposi
     return payment === undefined ? undefined : copyJobPayment(payment);
   }
 
+  async listPendingPaymentsWithoutIntent(): Promise<JobPayment[]> {
+    const pending: JobPayment[] = [];
+    for (const payment of this.jobPayments.values()) {
+      if (
+        payment.status === "pending" &&
+        payment.paymentIntentId === undefined &&
+        payment.customer !== undefined
+      ) {
+        pending.push(copyJobPayment(payment));
+      }
+    }
+    return pending;
+  }
+
   async getJob(id: string): Promise<Job | undefined> {
     const job = this.jobs.get(id);
     return job === undefined ? undefined : copyJob(job);

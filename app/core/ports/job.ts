@@ -208,6 +208,13 @@ export interface JobRepository {
   /** 付款记录；该 Job 没落过库（或没走待付款流程）时返回 undefined。 */
   getJobPayment(jobId: string): Promise<JobPayment | undefined>;
   /**
+   * 列出所有待补存 Payment Intent id 的离线扣款记录（#1127）：只返回
+   * status = pending、paymentIntentId 为空且 customer 有值的记录。不带
+   * 时间过滤——超过 24 小时的记录由重放规则自己分流告警；结果集只含卡住
+   * 的记录，不随全表增长。
+   */
+  listPendingPaymentsWithoutIntent(): Promise<JobPayment[]>;
+  /**
    * 结算付款结果（#517）：同一事务里条件更新 Job（只在
    * pendingPayment 时生效）与付款记录，succeeded 时追加 entries。
    * failureReason（#1121）只在 outcome 为 failed 且本次结算生效时
