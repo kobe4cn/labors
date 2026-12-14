@@ -3987,6 +3987,7 @@ test.describe.serial("主链路", () => {
     const body = await page.locator("body").innerText();
     expect(body).not.toContain("Operator");
     expect(body).not.toContain("Worker");
+    expect(body).not.toContain("Requester");
 
     await switchLang(page, "en", `/requester/jobs/${disputeJobId}`);
   });
