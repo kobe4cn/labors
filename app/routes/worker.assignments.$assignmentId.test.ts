@@ -579,6 +579,210 @@ describe("/worker/assignments/:assignmentId loader：本人的单", () => {
       },
     ]);
   });
+
+  it("照片拍摄时间（#1279）：Check-in 与完工照片各按 ref 下发对应的 ISO 字符串，不整体下发 assignment", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    const checkInTimes = [
+      new Date("2027-01-10T08:05:00.000Z"),
+      new Date("2027-01-10T08:08:00.000Z"),
+    ];
+    workerRouteState.clock!.set(new Date("2027-01-10T08:10:00.000Z"));
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [
+        { data: new Uint8Array([1]), capturedAt: checkInTimes[0] },
+        { data: new Uint8Array([2]), capturedAt: checkInTimes[1] },
+      ],
+    });
+    const evidenceTimes = [
+      new Date("2027-01-10T08:20:00.000Z"),
+      new Date("2027-01-10T08:25:00.000Z"),
+    ];
+    workerRouteState.clock!.set(new Date("2027-01-10T08:30:00.000Z"));
+    const submitted = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [
+          { data: new Uint8Array([3]), capturedAt: evidenceTimes[0] },
+          { data: new Uint8Array([4]), capturedAt: evidenceTimes[1] },
+        ],
+        note: { text: "All done.", lang: "en" },
+      },
+    );
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as {
+      beforePhotos: Array<{ src: string; location?: unknown; capturedAt?: string }>;
+      evidence: {
+        photos: Array<{ src: string; capturedAt?: string }>;
+      } | null;
+      [key: string]: unknown;
+    };
+
+    expect(result.beforePhotos).toEqual([
+      {
+        src: `/photos/${checkedIn.beforePhotoRefs![0]}`,
+        location: undefined,
+        capturedAt: checkInTimes[0].toISOString(),
+      },
+      {
+        src: `/photos/${checkedIn.beforePhotoRefs![1]}`,
+        location: undefined,
+        capturedAt: checkInTimes[1].toISOString(),
+      },
+    ]);
+    expect(result.evidence?.photos).toEqual([
+      {
+        src: `/photos/${submitted.evidence!.photoRefs[0]}`,
+        capturedAt: evidenceTimes[0].toISOString(),
+      },
+      {
+        src: `/photos/${submitted.evidence!.photoRefs[1]}`,
+        capturedAt: evidenceTimes[1].toISOString(),
+      },
+    ]);
+    // 不整体下发 assignment（不暴露原始列名）。
+    expect(result).not.toHaveProperty("beforePhotoCapturedAt");
+    expect(result).not.toHaveProperty("assignment");
+  });
+
+  it("拍摄时间按 ref 配对（#1279）：旧单值 beforePhotoRef 排在最前也不让新列照片错位，旧照片不带 capturedAt 键", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    const checkedIn = await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    const submitted = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
+        note: { text: "Done.", lang: "en" },
+      },
+    );
+    const checkInTimes = [
+      new Date("2027-01-10T08:05:00.000Z"),
+      new Date("2027-01-10T08:08:00.000Z"),
+    ];
+    const evidenceTimes = [
+      new Date("2027-01-10T08:20:00.000Z"),
+      new Date("2027-01-10T08:25:00.000Z"),
+    ];
+    const overwritten = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...submitted,
+        beforePhotoRef: "legacy-before-ref",
+        beforePhotoRefs: ["before-new-1", "before-new-2"],
+        beforePhotoCapturedAt: checkInTimes,
+        evidence: {
+          ...submitted.evidence!,
+          photoRefs: ["after-1", "after-2"],
+          photoCapturedAt: evidenceTimes,
+        },
+      },
+      {
+        status: "evidenceSubmitted",
+        rejections: submitted.rejections.length,
+        variations: submitted.variations.length,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    expect(overwritten).toBeDefined();
+    expect(checkedIn.status).toBe("checkedIn");
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as {
+      beforePhotos: Array<{ src: string; location?: unknown; capturedAt?: string }>;
+      evidence: { photos: Array<{ src: string; capturedAt?: string }> } | null;
+    };
+
+    expect(result.beforePhotos).toEqual([
+      { src: "/photos/legacy-before-ref", location: undefined },
+      {
+        src: "/photos/before-new-1",
+        location: undefined,
+        capturedAt: checkInTimes[0].toISOString(),
+      },
+      {
+        src: "/photos/before-new-2",
+        location: undefined,
+        capturedAt: checkInTimes[1].toISOString(),
+      },
+    ]);
+    expect("capturedAt" in result.beforePhotos[0]!).toBe(false);
+    expect(result.evidence?.photos).toEqual([
+      { src: "/photos/after-1", capturedAt: evidenceTimes[0].toISOString() },
+      { src: "/photos/after-2", capturedAt: evidenceTimes[1].toISOString() },
+    ]);
+  });
+
+  it("旧数据没有拍摄时间（#1279）：只有旧单值 beforePhotoRef、两组都没有时间时，各照片项不带 capturedAt 键", async () => {
+    const { loader, commitLogin, marketplace } = await loadAssignment();
+    await seedWorkerRouteUsers(workerRouteState.repo!);
+    const open = await seedOpenJob(workerRouteState.repo!);
+    const grabbed = await marketplace.grab("worker-1", open.id);
+    await marketplace.checkIn("worker-1", grabbed.id, {
+      beforePhotos: [withCapture(new Uint8Array([1]))],
+    });
+    const submitted = await marketplace.submitCompletionEvidence(
+      "worker-1",
+      grabbed.id,
+      {
+        photos: [withCapture(new Uint8Array([2])), withCapture(new Uint8Array([3]))],
+        note: { text: "Done.", lang: "en" },
+      },
+    );
+    const overwritten = await workerRouteState.repo!.transitionAssignment(
+      {
+        ...submitted,
+        beforePhotoRef: "legacy-before-ref",
+        beforePhotoRefs: undefined,
+        beforePhotoCapturedAt: undefined,
+        evidence: {
+          ...submitted.evidence!,
+          photoRefs: ["legacy-after-1", "legacy-after-2"],
+          photoCapturedAt: undefined,
+        },
+      },
+      {
+        status: "evidenceSubmitted",
+        rejections: submitted.rejections.length,
+        variations: submitted.variations.length,
+        variationPending: false,
+        disputed: false,
+      },
+    );
+    expect(overwritten).toBeDefined();
+    const cookie = await commitLogin(new Request("http://x/"), "worker-1");
+
+    const result = (await loader(
+      assignmentLoaderArgs(grabbed.id, { Cookie: cookie }),
+    )) as {
+      beforePhotos: Array<{ src: string; location?: unknown; capturedAt?: string }>;
+      evidence: { photos: Array<{ src: string; capturedAt?: string }> } | null;
+    };
+
+    expect(result.beforePhotos).toHaveLength(1);
+    expect(result.beforePhotos[0]!.src).toBe("/photos/legacy-before-ref");
+    expect("capturedAt" in result.beforePhotos[0]!).toBe(false);
+    expect(result.evidence?.photos).toEqual([
+      { src: "/photos/legacy-after-1" },
+      { src: "/photos/legacy-after-2" },
+    ]);
+    for (const photo of result.evidence!.photos) {
+      expect("capturedAt" in photo).toBe(false);
+    }
+  });
 });
 
 // #1174：打回过的单在时间线上多「被打回」节点；第二次打回直接进
@@ -1723,8 +1927,9 @@ describe("/worker/assignments/:assignmentId 页面：打回原因卡片（#1173�
     expect(html).toContain(">Rejection reason</h3>");
     expect(html).toContain('<p class="whitespace-pre-line">Not clean.</p>');
     expect(html).not.toContain("Machine translated");
-    // 照片元素断言：img 的 src 是 loader 下发的 /photos/:ref。
+    // 照片元素断言：img 的 src 是 loader 下发的 /photos/:ref，且没有水印文字层。
     expect(html).toContain('<img src="/photos/reject-ref-1"');
+    expect(watermarkTexts(html)).toEqual({});
   });
 
   it("有译文：显示译文与机器翻译标记，「Show original」展开区是原文", async () => {
@@ -4338,9 +4543,10 @@ function renderPage(
     title?: string;
     translatedTitle?: string;
     evidence?: {
-      photos: Array<{ src: string }>;
+      photos: Array<{ src: string; capturedAt?: string }>;
       note: string;
       translatedNote?: string;
+      location?: unknown;
     } | null;
     /** #1173 最近一次打回：被打回过时下发（null 不渲染卡片）。 */
     lastRejection?: {
@@ -4392,7 +4598,7 @@ function renderPage(
     cargoSize?: string | null;
     cargoWeightKg?: number | null;
     pickedUpAt?: string | null;
-    beforePhotos?: Array<{ src: string; location?: unknown }>;
+    beforePhotos?: Array<{ src: string; location?: unknown; capturedAt?: string }>;
     actionData?: unknown;
   },
 ): string {
@@ -6304,5 +6510,173 @@ describe("/worker/assignments/:assignmentId 页面：裁决状态卡（#1214）"
     expect(
       headingsWith(html, "Waiting for the Operator&#x27;s decision"),
     ).toBe(0);
+  });
+});
+
+/** 照片 src → 紧跟在 img 后的水印 <p> 完整文字；没有文字层时不含该 src。 */
+function watermarkTexts(html: string): Record<string, string> {
+  const texts: Record<string, string> = {};
+  const pattern =
+    /<img [^>]*src="(\/photos\/[^"]+)"[^>]*>(?:<p[^>]*>([^<]*)<\/p>)?/g;
+  for (const match of html.matchAll(pattern)) {
+    if (match[2] !== undefined) {
+      texts[match[1]] = match[2];
+    }
+  }
+  return texts;
+}
+
+describe("/worker/assignments/:assignmentId 页面：照片水印拍摄时间（#1279）", () => {
+  it("无定位、有拍摄时间（en）：Check-in 与完工照片水印只显示各自拍摄时间，不显示「Location not provided」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "evidenceSubmitted",
+      lang: "en",
+      beforePhotos: [
+        { src: "/photos/before-1", capturedAt: "2026-12-09T08:30:00.000Z" },
+        { src: "/photos/before-2", capturedAt: "2026-12-09T08:35:00.000Z" },
+      ],
+      evidence: {
+        photos: [
+          { src: "/photos/after-1", capturedAt: "2026-12-09T08:45:00.000Z" },
+          { src: "/photos/after-2", capturedAt: "2026-12-09T08:50:00.000Z" },
+        ],
+        note: "All done.",
+      },
+    });
+
+    expect(html.match(/<img [^>]*src="\/photos\/[^"]+"/g)).toHaveLength(4);
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "9 Dec 2026, 9:30 pm",
+      "/photos/before-2": "9 Dec 2026, 9:35 pm",
+      "/photos/after-1": "9 Dec 2026, 9:45 pm",
+      "/photos/after-2": "9 Dec 2026, 9:50 pm",
+    });
+    expect(html).not.toContain("Location not provided");
+  });
+
+  it("无定位、有拍摄时间（zh-CN）：Check-in 与完工照片水印只显示中文 24 小时制拍摄时间，不显示「未提供定位」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "evidenceSubmitted",
+      lang: "zh-CN",
+      beforePhotos: [
+        { src: "/photos/before-1", capturedAt: "2026-12-09T08:30:00.000Z" },
+      ],
+      evidence: {
+        photos: [
+          { src: "/photos/after-1", capturedAt: "2026-12-09T08:45:00.000Z" },
+        ],
+        note: "已完成。",
+      },
+    });
+
+    expect(html.match(/<img [^>]*src="\/photos\/[^"]+"/g)).toHaveLength(2);
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "2026年12月9日 21:30",
+      "/photos/after-1": "2026年12月9日 21:45",
+    });
+    expect(html).not.toContain("未提供定位");
+  });
+
+  it("送货单取货照片无定位、有拍摄时间：水印只显示照片拍摄时间，不显示「未提供定位」（en / zh-CN）", async () => {
+    const { Page } = await loadAssignment();
+    const htmlEn = renderPage(Page, {
+      status: "checkedIn",
+      lang: "en",
+      isDelivery: true,
+      pickedUpAt: "9 Dec 2026, 9:40 pm",
+      beforePhotos: [
+        { src: "/photos/pickup-1", capturedAt: "2026-12-09T08:30:00.000Z" },
+      ],
+    });
+
+    expect(htmlEn.match(/<img [^>]*src="\/photos\/[^"]+"/g)).toHaveLength(1);
+    expect(watermarkTexts(htmlEn)).toEqual({
+      "/photos/pickup-1": "9 Dec 2026, 9:30 pm",
+    });
+    expect(htmlEn).not.toContain("Location not provided");
+
+    const htmlZh = renderPage(Page, {
+      status: "checkedIn",
+      lang: "zh-CN",
+      isDelivery: true,
+      pickedUpAt: "2026年12月9日 21:40",
+      beforePhotos: [
+        { src: "/photos/pickup-1", capturedAt: "2026-12-09T08:30:00.000Z" },
+      ],
+    });
+
+    expect(htmlZh.match(/<img [^>]*src="\/photos\/[^"]+"/g)).toHaveLength(1);
+    expect(watermarkTexts(htmlZh)).toEqual({
+      "/photos/pickup-1": "2026年12月9日 21:30",
+    });
+    expect(htmlZh).not.toContain("未提供定位");
+  });
+
+  it("有定位时行为不变：仍显示定位采集时间与坐标，忽略照片自己的拍摄时间", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "evidenceSubmitted",
+      lang: "en",
+      beforePhotos: [
+        {
+          src: "/photos/before-1",
+          location: {
+            lat: -36.85,
+            lng: 174.7633,
+            accuracyM: 12,
+            capturedAt: "2026-12-09T07:00:00.000Z",
+          },
+          capturedAt: "2026-12-09T08:30:00.000Z",
+        },
+      ],
+      evidence: {
+        photos: [
+          { src: "/photos/after-1", capturedAt: "2026-12-09T08:45:00.000Z" },
+        ],
+        note: "Done.",
+        location: {
+          lat: -36.8491,
+          lng: 174.764,
+          accuracyM: 30,
+          capturedAt: "2026-12-09T08:00:00.000Z",
+        },
+      },
+    });
+
+    expect(html.match(/<img [^>]*src="\/photos\/[^"]+"/g)).toHaveLength(2);
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-1": "9 Dec 2026, 8:00 pm · -36.8500, 174.7633 ±12 m",
+      "/photos/after-1": "9 Dec 2026, 9:00 pm · -36.8491, 174.7640 ±30 m",
+    });
+  });
+
+  it("打回照片与没有拍摄时间的旧数据：仍不渲染水印文字层，同页有拍摄时间的照片照常显示", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, {
+      status: "rejected",
+      lang: "en",
+      beforePhotos: [
+        { src: "/photos/before-legacy" },
+        { src: "/photos/before-new", capturedAt: "2026-12-09T08:30:00.000Z" },
+      ],
+      evidence: {
+        photos: [{ src: "/photos/after-legacy" }],
+        note: "Done.",
+      },
+      lastRejection: {
+        reason: "Not clean.",
+        reasonLang: "en",
+        photos: [{ src: "/photos/reject-1" }],
+      },
+    });
+
+    // 先确认 4 张照片的 img 都渲染了，再验证只有带拍摄时间的 1 张有文字层。
+    expect(html.match(/<img [^>]*src="\/photos\/[^"]+"/g)).toHaveLength(4);
+    expect(watermarkTexts(html)).toEqual({
+      "/photos/before-new": "9 Dec 2026, 9:30 pm",
+    });
+    expect(html).not.toContain("Location not provided");
   });
 });
