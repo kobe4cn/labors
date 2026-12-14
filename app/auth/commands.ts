@@ -43,7 +43,11 @@
 //   立即退回返工、不动钱）；
 //   财务 Operator（operatorPermission = "finance"）→ runPayout /
 //   listPayouts / previewPayout / getPayoutBatch / listPayoutLines（#1309，
-//   只读查询）/ getLedger / grantAdditionalBonus（#1018，发放即写
+//   只读查询）/ recordPayoutLineResult / recordPayoutBatchResult（#1440，
+//   登记转账结果即写账本，操作者记录为会话用户；core 抛的
+//   PayoutResultInputError / PayoutLineNotFoundError /
+//   PayoutLineAlreadySettledError 原样抛出）/ listPayoutLineResults
+//   （#1440，只读查询）/ getLedger / grantAdditionalBonus（#1018，发放即写
 //   账本）/ guaranteeWarrantyClaim（#331，Guarantee
 //   退款，同走 warrantyClaims 参数）/ assignWarrantyRepair（#458，另派
 //   Worker 返修，同走 warrantyClaims 参数）/ cancelWarrantyRepair（#758，
@@ -153,6 +157,7 @@ import {
 } from "../core/ids";
 import type { LedgerEntry } from "../core/ledger";
 import type { Cents } from "../core/money";
+import type { PayoutBatchResultCounts } from "../core/payout-result";
 import type { PayoutPlanLine } from "../core/payout-summary";
 import { jobViewFor } from "../core/job-view";
 import {
@@ -186,6 +191,7 @@ import type {
   PaymentMethodSummary,
   Payout,
   PayoutBatchLine,
+  PayoutLineResult,
   User,
   UserRole,
 } from "../core/ports";
@@ -596,6 +602,27 @@ export interface Commands {
     id: string,
   ): Promise<{ payout: Payout; lines: PayoutBatchLine[] } | undefined>;
   listPayoutLines(): Promise<PayoutBatchLine[]>;
+  /**
+   * 登记转账结果（#1440，ADR 0015）：只有财务 Operator 能调
+   *（denyIfNotFinance），操作者取会话用户、不从参数拿。逐行版本登记
+   * payoutId 这个批次里 input.lineId 这一行；全批版本登记本批里仍是
+   * 「待转账」的行，返回登记数与跳过数。「已转账」流水号选填，「失败」
+   * 原因必填。表单入参按不可信输入由 core 校验，core 抛的错原样抛给
+   * 调用方（路由层按类型映射 4xx，不在这层转）：行不属于这个批次 /
+   * 批次不存在 PayoutLineNotFoundError、已登记过
+   * PayoutLineAlreadySettledError、内容不合法 PayoutResultInputError，
+   * 都不写库。
+   */
+  recordPayoutLineResult(
+    payoutId: string,
+    input: Parameters<Marketplace["recordPayoutLineResult"]>[2],
+  ): Promise<PayoutLineResult>;
+  recordPayoutBatchResult(
+    payoutId: string,
+    input: Parameters<Marketplace["recordPayoutBatchResult"]>[2],
+  ): Promise<PayoutBatchResultCounts>;
+  /** payoutId 这个批次各行的登记记录（#1440，只读）：批次不存在或 id 形状不合格时是空数组。 */
+  listPayoutLineResults(payoutId: string): Promise<PayoutLineResult[]>;
   /** 财务 Operator（ADR 0006）查账本。 */
   getLedger(): Promise<LedgerEntry[]>;
   /**
@@ -1623,6 +1650,21 @@ export function commandsFor(
     async listPayoutLines() {
       denyIfNotFinance();
       return marketplace.listPayoutLines();
+    },
+    async recordPayoutLineResult(payoutId, input) {
+      // 登记即写账本（ADR 0015）：财务专属，先挡角色 / 权限再进 core
+      //（403 不 return，恶意输入到不了 core）；操作者取会话用户，core
+      // 抛的错原样抛出、状态码映射留给路由（照 collectRecovery）。
+      denyIfNotFinance();
+      return marketplace.recordPayoutLineResult(user.id, payoutId, input);
+    },
+    async recordPayoutBatchResult(payoutId, input) {
+      denyIfNotFinance();
+      return marketplace.recordPayoutBatchResult(user.id, payoutId, input);
+    },
+    async listPayoutLineResults(payoutId) {
+      denyIfNotFinance();
+      return marketplace.listPayoutLineResults(payoutId);
     },
     async getLedger() {
       denyIfNotFinance();
