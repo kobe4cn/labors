@@ -34,6 +34,10 @@ import { resolveLang } from "../i18n";
 import { isInQuietHours } from "../core/quiet-hours";
 import { parseExpiryDate } from "../operator/credential-review-form";
 import { isValidPhotoRef } from "../photos/disk-photo-store";
+import {
+  parseBankAccountName,
+  parseNzBankAccount,
+} from "../worker/bank-account";
 import { parseFreeText, parseStrictText } from "../form-text";
 import {
   GuaranteeAmountError,
@@ -259,6 +263,88 @@ describe("parseDisplayName × 恶意输入用例集", () => {
       expect(parseDisplayName(value)).toEqual({ value: value.trim() });
     },
   );
+});
+
+describe("parseNzBankAccount × 恶意输入用例集", () => {
+  // 新西兰银行账号（#1305，ADR 0015）只认 ASCII 数字，分隔符只认连字符
+  // 和空格，整串必须匹配 2-4-7-2/3 的写法。失败结果不带原始输入
+  //（完整账号不进日志 / 错误信息）。
+  it.each(controlChars)("$label：一律校验失败", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+
+  it.each(slashBackslash)("$label：一律校验失败", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+
+  it.each(protocolAndAt)("$label：一律校验失败", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+
+  it.each(nonAsciiLookalikes)("$label：一律校验失败", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+
+  it.each(emptyAndLong)("$label：一律校验失败", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+
+  // 全角数字是数字近形字符：正则只认 ASCII 数字，必须挡下。
+  it.each(fullWidthDigits)("$label：一律校验失败", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+
+  // 先过 typeof 关卡再跑正则 / replace：数组会被强转成字符串放行，
+  // Symbol 强转会抛 TypeError。
+  it.each(nonStrings)("$label：一律校验失败，不抛错", ({ value }) => {
+    expect(parseNzBankAccount(value)).toEqual({ ok: false });
+  });
+});
+
+describe("parseBankAccountName × 恶意输入用例集", () => {
+  // 收款户名（#1305）：字符规则与账号姓名同一套（parseDisplayName），
+  // 户名必填——trim 后为空串是校验失败。
+  it.each(controlChars)("$label：一律校验失败", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
+
+  // #249：户名是给财务照着转账的名称，C0 / DEL 之外肉眼审查会漏的字符
+  // 同样要拒（双向控制符能把户名显示成另一个样子）；U+FEFF 会被 trim
+  // 当空白去掉，所以必须在 trim 之前的原串上查。
+  it.each(invisibleAndBidi)("$label：一律校验失败", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
+
+  // #310：不可见格式字符与零宽连接符一律拒绝，夹在中间也不放行。
+  it.each(invisibleFormatting)("$label：一律校验失败", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
+
+  // 户名是纯文本展示（财务照着转账），不当链接、路径或跳转地址用：
+  // 斜杠、反斜杠、协议与 @、全角近形字符作为文本放行。
+  it.each(slashBackslash)("$label：作为纯文本放行", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: true, value });
+  });
+
+  it.each(protocolAndAt)("$label：作为纯文本放行", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: true, value });
+  });
+
+  it.each(nonAsciiLookalikes)("$label：作为纯文本放行", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: true, value });
+  });
+
+  it.each(fullWidthDigits)("$label：作为纯文本放行", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: true, value });
+  });
+
+  it.each(emptyAndLong)("$label：一律校验失败", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
+
+  it.each(nonStrings)("$label：一律校验失败，不抛错", ({ value }) => {
+    expect(parseBankAccountName(value)).toEqual({ ok: false });
+  });
 });
 
 describe("parseStrictText × 恶意输入用例集", () => {
