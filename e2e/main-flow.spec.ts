@@ -27,7 +27,6 @@ import {
   checkIn,
   grab,
   grabAndCheckIn,
-  orderRework,
   PLACEHOLDER_JPEG_PHOTO,
   PLACEHOLDER_PHOTO,
   publishE2eJob,
@@ -4599,24 +4598,34 @@ test.describe.serial("主链路", () => {
   // 详情页只剩「确认」和「交 Operator 终裁」两个操作；点终裁后显示
   // 等待 Operator 裁决，两个按钮都消失。
   test("Rework 后重交证据：确认 / 交 Operator 终裁两个操作，终裁后按钮消失（#824）", async () => {
-    // disputed 单由 Operator 下 Rework（夹具直调命令）→ Worker 重交证据
-    // 回到待验收（reworkSubmitted）。
-    await orderRework("operator-1", disputeAssignmentId);
-
-    // #1212：Rework 留痕后证据页的裁决状态区块显示已要求 Rework，提交人
-    // 是打回人 Operator 1，确认人、确认时间都还是「—」（重交证据不改变
-    // Dispute 记录，区块只读）。
+    // #1294（票面 Browser check）：disputed 单由 operator-2 在证据页选
+    // 「Order Rework」提交 → 页面显示 Rework ordered、表单消失。这单是两次
+    // 打回进的 Dispute，提交前没有「Rework 后交终裁」提示。之后 Worker
+    // 重交证据回到待验收（reworkSubmitted）。
     const operatorEvidence = operatorPage!;
     await operatorEvidence.goto(`/operator/disputes/${disputeAssignmentId}`);
     const rulingCard = operatorEvidence
       .getByRole("heading", { name: "Ruling status" })
       .locator("..");
+    const reworkOption = rulingCard.getByRole("radio", {
+      name: "Order Rework",
+    });
+    await expect(reworkOption).toBeVisible();
     await expect(
-      operatorEvidence.getByRole("heading", { name: "Ruling status" }),
-    ).toBeVisible();
+      rulingCard.getByText("A Rework was ordered for this dispute"),
+    ).toHaveCount(0);
+    await reworkOption.check();
+    await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+
+    // #1212：Rework 留痕后证据页的裁决状态区块显示已要求 Rework，提交人
+    // 是下 Rework 的 Operator 2，确认人、确认时间都还是「—」（重交证据不
+    // 改变 Dispute 记录，区块只读）。
     await expect(rulingCard.getByText("Rework ordered")).toBeVisible();
+    await expect(
+      rulingCard.getByRole("button", { name: "Submit ruling" }),
+    ).toHaveCount(0);
     await expect(rulingCard.getByText("Submitted by")).toBeVisible();
-    await expect(rulingCard.getByText("Operator 1")).toBeVisible();
+    await expect(rulingCard.getByText("Operator 2")).toBeVisible();
     await expect(rulingCard.getByText("—", { exact: true })).toHaveCount(2);
 
     await submitEvidence("worker-1", disputeAssignmentId);
@@ -4693,6 +4702,10 @@ test.describe.serial("主链路", () => {
         rulingCard.getByRole("radio", { name: option }),
       ).toBeVisible();
     }
+    // 已下过 Rework 的单只剩资金类选项（#1294）。
+    await expect(
+      rulingCard.getByRole("radio", { name: "Order Rework" }),
+    ).toHaveCount(0);
 
     // 全角 ３０ 提交：字段错误就近显示，状态仍是未裁决、表单还在。
     await rulingCard
