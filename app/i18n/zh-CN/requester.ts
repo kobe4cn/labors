@@ -3,8 +3,8 @@
 import enRequester from "../en/requester";
 
 const zhCN: Record<keyof typeof enRequester, string> = {
-  "requester.shell.navLabel": "Requester 主导航",
-  "requester.shell.mobileNavLabel": "Requester 手机导航",
+  "requester.shell.navLabel": "发单方主导航",
+  "requester.shell.mobileNavLabel": "发单方手机导航",
   "requester.jobs.metaTitle": "我的工单 · Labors",
   "requester.jobs.title": "我的工单",
   // 列表含同一 Organization 其他 Member 发的单（#985、#1102），副标题不再
@@ -123,11 +123,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // 72 小时自动 Acceptance 告知（#396）：小时数由 ACCEPTANCE_WINDOW_MS
   // 换算后在代码里拼在前后半句之间。数字与中文之间留空格（写法同
   // 「低 40%」），空格放在后缀开头。
-  "requester.postJob.review.autoAcceptPrefix": "Worker 提交完工凭证后，",
+  "requester.postJob.review.autoAcceptPrefix": "工人提交完工凭证后，",
   "requester.postJob.review.autoAcceptSuffix": " 小时内未处理将自动验收。",
   // suburb 查不到中心点的超范围提示（#382）：只提示、不拦发布。
   "requester.postJob.review.outOfAreaTitle": "该地址不在可匹配范围内",
-  "requester.postJob.review.outOfAreaBody": "Worker 可能看不到这一单。",
+  "requester.postJob.review.outOfAreaBody": "工人可能看不到这一单。",
   "requester.jobDetail.metaTitle": "工单详情 · Labors",
   "requester.jobDetail.descriptionTitle": "工单描述",
   "requester.jobDetail.backToList": "返回我的工单",
@@ -142,7 +142,7 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.acceptance.submit": "确认验收",
   "requester.jobDetail.acceptance.confirmTitle": "确认验收",
   // t 不支持插值：金额在代码里拼在前半句后面。
-  "requester.jobDetail.acceptance.payPrefix": "将向 Worker 支付 ",
+  "requester.jobDetail.acceptance.payPrefix": "将向工人支付 ",
   "requester.jobDetail.acceptance.confirm": "确认",
   // Core 拒绝（已验收 / 状态已被别处推进）时的 409 文案，不回显英文 message。
   "requester.jobDetail.acceptance.conflict":
@@ -186,9 +186,9 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Grab 后取消的确认框正文（#784）：金额行复用 postGrabCancel 的三个
   // 标签（与取消后的金额卡一致）；Call-out Fee 不译（GLOSSARY 的 Avoid）。
   "requester.jobDetail.cancelJob.afterGrabBody":
-    "Worker 还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
+    "工人还未签到，取消将退还这一单已托管的工单价格，平台服务费不退：",
   "requester.jobDetail.cancelJob.afterCheckInBody":
-    "Worker 已签到，取消将支付本次上门的 Call-out Fee 给 Worker、退回余额，平台服务费不退：",
+    "工人已签到，取消将支付本次上门的 Call-out Fee 给工人、退回余额，平台服务费不退：",
   // 取消后的退款金额区标题。
   "requester.jobDetail.refund.title": "已退款",
   // Grab 后取消的金额卡（#893）：金额全部取自账本，不用「结算」
@@ -196,23 +196,23 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // （ADR 0004 第 4 条）。
   "requester.jobDetail.postGrabCancel.title": "取消后的金额",
   "requester.jobDetail.postGrabCancel.refund": "退回工单价格",
-  "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给 Worker）",
+  "requester.jobDetail.postGrabCancel.callOutFee": "Call-out Fee（付给工人）",
   "requester.jobDetail.postGrabCancel.serviceFeeKept": "平台服务费（不退）",
   // 开工后 Abandonment 过期的单（#637）：提示 + 「重新发布」链接（带
   // ?from= 预填发布页）。提示里工单价格与平台服务费分开写、不合并成一
   // 个金额（ADR 0004）。
   "requester.jobDetail.republish.hint":
-    "Worker 在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
+    "工人在开工后放弃了这单，工单价格已退回，平台服务费不退；可以一键重新发布",
   "requester.jobDetail.republish.link": "重新发布",
   // 改价 / 取消撞上状态变化（409）的冲突文案；验收的见 acceptance.conflict。
   // 取消确认时阶段已变（#784 审查）：页面已重读，按新金额再确认。
   "requester.jobDetail.cancelJob.stale":
-    "打开页面后 Worker 的状态有变化，取消的金额可能不同。请查看更新后的金额再确认。",
+    "打开页面后工人的状态有变化，取消的金额可能不同。请查看更新后的金额再确认。",
   "requester.jobDetail.editConflict":
     "这一单的状态已变化，无法在这里改价或取消，刷新后查看最新状态。",
   // 待批准 / 已回应的 Variation 区（#602）：追加金额与追加的平台服务费
   // 分开展示（ADR 0004 第 4 条），不合并成一个数。
-  "requester.jobDetail.variation.title": "Worker 提出的 Variation",
+  "requester.jobDetail.variation.title": "工人提出的 Variation",
   "requester.jobDetail.variation.amountLabel": "追加金额",
   "requester.jobDetail.variation.noteLabel": "追加说明",
   "requester.jobDetail.variation.serviceFeeLabel": "追加的平台服务费",
@@ -229,11 +229,11 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   // Dispute 裁决状态卡（#824）：三种状态的文案。带金额的两条用前后缀键
   // 拼（t 不支持插值）；全退要写明平台服务费不退（#22 决定 1A），三条都
   // 注明裁决为终局（GLOSSARY「Dispute」）。
-  "requester.jobDetail.dispute.title": "争议裁决",
-  "requester.jobDetail.dispute.awaitingOperator": "等待 Operator 裁决",
-  "requester.jobDetail.dispute.reworkOrdered": "已要求 Worker 返工",
+  "requester.jobDetail.dispute.title": "Dispute 裁决",
+  "requester.jobDetail.dispute.awaitingOperator": "等待运营裁决",
+  "requester.jobDetail.dispute.reworkOrdered": "已要求工人返工",
   "requester.jobDetail.dispute.resolvedPrefix": "裁决已确认：",
-  "requester.jobDetail.dispute.resolved.payWorker": "全额付给 Worker。",
+  "requester.jobDetail.dispute.resolved.payWorker": "全额付给工人。",
   "requester.jobDetail.dispute.resolved.refundRequesterPrefix": "全额退给你（",
   "requester.jobDetail.dispute.resolved.refundRequesterSuffix":
     "，平台服务费不退）。",
@@ -241,23 +241,23 @@ const zhCN: Record<keyof typeof enRequester, string> = {
   "requester.jobDetail.dispute.resolved.splitSuffix": "）。",
   "requester.jobDetail.dispute.final": "裁决为终局",
   // Rework 后 Worker 再交证据时，验收区里「确认」之外的另一个操作。
-  "requester.jobDetail.dispute.escalate": "交 Operator 终裁",
+  "requester.jobDetail.dispute.escalate": "交运营终裁",
   // escalate 撞上状态变化（409，如 72 小时自动 Acceptance）的冲突文案。
   "requester.jobDetail.dispute.escalateConflict":
-    "这一单已无法在这里交 Operator 终裁，刷新后查看最新状态。",
+    "这一单已无法在这里交运营终裁，刷新后查看最新状态。",
   // 对接单 Worker 的 Favorite / Block 标记（#739，GLOSSARY「Favorite」
   //「Block」，不用「黑名单」「熟人」）：未标记时两个按钮；已标记时显示
   // 当前状态和「取消」（互斥，后写覆盖，UI 只有一个状态）。不带 Worker
   // 名字。
-  "requester.jobDetail.workerMark.title": "这位 Worker",
-  "requester.jobDetail.workerMark.markFavorite": "收藏这位 Worker",
-  "requester.jobDetail.workerMark.markBlock": "拉黑这位 Worker",
+  "requester.jobDetail.workerMark.title": "这位工人",
+  "requester.jobDetail.workerMark.markFavorite": "收藏这位工人",
+  "requester.jobDetail.workerMark.markBlock": "拉黑这位工人",
   "requester.jobDetail.workerMark.markedFavorite": "已收藏",
   "requester.jobDetail.workerMark.markedBlock": "已拉黑",
   "requester.jobDetail.workerMark.unmark": "取消",
   // 标记 / 取消撞上 Assignment 变化（如 Abandonment 后回 open）的 409。
   "requester.jobDetail.workerMark.conflict":
-    "这位 Worker 已无法在这里标记，刷新后查看最新状态。",
+    "这位工人已无法在这里标记，刷新后查看最新状态。",
   // 个人 Requester 的付款页（#1011，#520 拆）：三行金额的标签复用术语键
   // （common.term.*、common.price.total，同详情页的 priceLabels）。
   // #1012 起 Payment Element 与提示也走字典（提交按钮 / 提交中 / 通用
