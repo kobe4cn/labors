@@ -5907,4 +5907,57 @@ test.describe.serial("主链路", () => {
     await switchLang(worker, "en", `/worker/assignments/${assignment.id}`);
     await expect(items.nth(2)).toContainText("Sent back");
   });
+  // 现场拍照输入（#411）：可见拍照 input 带 capture="environment" +
+  // accept="image/*"；分两次各拍 1 张累加成 2 张（「Photos taken: 2
+  // photos」，带 name 的隐藏 input 里 files 保留各自的 lastModified），
+  // 提交签到成功、开工前照片 2 张。已有用例直接替换隐藏 input 的 files，
+  // 绕开了累加逻辑，这条走可见拍照 input。
+  test("Worker 用现场拍照输入分两次累加开工前照片并签到（#411）", async () => {
+    const page = workerPage!;
+    const cameraJob = await publishE2eJob(
+      "requester-1",
+      "E2E camera input job",
+    );
+    const cameraAssignment = await grab("worker-1", cameraJob.id);
+    await page.goto(`/worker/assignments/${cameraAssignment.id}`);
+
+    // hydrate 后的可见拍照 input：label 关联、capture 与 accept 都在。
+    const cameraInput = page.getByLabel("Photo before starting");
+    await expect(cameraInput).toBeVisible();
+    await expect(cameraInput).toHaveAttribute("capture", "environment");
+    await expect(cameraInput).toHaveAttribute("accept", "image/*");
+    // 分两次各拍 1 张（buffer 形式的 setInputFiles 里 lastModified 是
+    // 当前时间，两次相差，都在 grab 之后的核对窗口内），写法同 #320：
+    // 先读回隐藏 input 里的实际值再比对。
+    await cameraInput.setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await expect(page.getByText("Photos taken: 1 photo")).toBeVisible();
+    // 拍过一张后，可见 input 的可访问名换成「再拍一张」。
+    await expect(page.getByLabel("Take another photo")).toBeVisible();
+    await page
+      .getByLabel("Take another photo")
+      .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    await expect(page.getByText("Photos taken: 2 photos")).toBeVisible();
+    // 带 name 的隐藏 input 累加成 2 个文件，各自保留自己的 lastModified
+    //（两次拍摄时间不同，没被覆盖或合并）。
+    const mergedLastModified = await fileInputLastModified(
+      page,
+      'input[name="photo"]',
+    );
+    expect(mergedLastModified).toHaveLength(2);
+    expect(mergedLastModified[0]).not.toBe(mergedLastModified[1]);
+    for (const value of mergedLastModified) {
+      expect(value).toMatch(/^\d{1,15}$/);
+    }
+
+    // 提交签到（浏览器不给定位权限，照常提交）：Timeline 前进，开工前
+    // 照片 2 张都显示；提交里每个文件带一个 photoCapturedAt，值是各文件
+    // 的 lastModified（累加的顺序与时间都没丢）。
+    await installSubmissionRecorder(page);
+    await page.getByRole("button", { name: "Check in", exact: true }).click();
+    const items = page.locator("ol li");
+    await expect(items.nth(1)).not.toHaveAttribute("aria-current", "step");
+    await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
+    expect(await recordedCapturedAt(page)).toEqual([mergedLastModified]);
+  });
+
 });

@@ -64,6 +64,13 @@ export default {
   "worker.assignment.evidence.photoLabel": "Completion photos",
   "worker.assignment.evidence.noteLabel": "Note",
   "worker.assignment.evidence.submit": "Submit evidence",
+  // 现场拍照输入（#411）：「已拍 N 张」拆成前后两段，数字单独渲染
+  //（t 不支持插值，写法同 warrantyDaysUnit）。后缀按单复数分两个 key
+  //（字典值不许空白串，en 不能用空后缀占位）；zh-CN 两份相同。
+  "worker.assignment.photo.takeAnother": "Take another photo",
+  "worker.assignment.photo.takenCountPrefix": "Photos taken: ",
+  "worker.assignment.photo.takenCountSuffixSingular": " photo",
+  "worker.assignment.photo.takenCountSuffix": " photos",
   // 已提交内容的展示区
   "worker.assignment.beforePhoto.title": "Photo before starting",
   "worker.assignment.submittedEvidence.title": "Submitted evidence",
