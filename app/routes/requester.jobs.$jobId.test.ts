@@ -5564,6 +5564,128 @@ describe("/requester/jobs/:jobId action：Organization 的单（Member 以 onBeh
     );
   });
 
+  // 页面请求与 .data 请求各测一次（#1038 部分 2 验收标准）：每轮重置
+  // 内存仓库并重新 seed，两轮互不影响。
+  it("未授权 Member（上限为 NULL）加价：403 paymentNotAuthorized，不扣款、不记账、价格不变、回显输入（#1038 决定 B；页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"]) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { job } = await seedOrgOpenJob(marketplace);
+      const cookie = await memberCookie(commitLogin);
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      const chargesBefore = workerRouteState.gateway!.charges.length;
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "130.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as {
+        data: { fieldErrors: { price: string }; priceValue: string };
+        init: ResponseInit;
+      };
+
+      // seedOrgUsers 只把 requester-2 加成普通成员、不设上限：加价是
+      // 权限问题 403（不是 #867 的金额问题 400）。删掉命令层的 0 上限
+      // 或路由层的映射，这里的断言都会变红。
+      expect(result.init.status, suffix).toBe(403);
+      expect(result.data.fieldErrors.price, suffix).toBe("paymentNotAuthorized");
+      expect(result.data.priceValue, suffix).toBe("130.00");
+      expect((await workerRouteState.repo!.getJob(job.id))!.price, suffix).toBe(
+        12000,
+      );
+      expect(workerRouteState.gateway!.charges, suffix).toHaveLength(
+        chargesBefore,
+      );
+      expect(await jobLedger(job.id), suffix).toHaveLength(ledgerBefore);
+    }
+  });
+
+  it("已授权 Member 加价超本人上限：400 paymentLimitExceeded，不扣款、不记账、价格不变、回显输入（#867；页面与 .data 请求）", async () => {
+    for (const suffix of ["", ".data"]) {
+      resetWorkerRouteState();
+      const { requesterJobDetail, marketplace, commitLogin } =
+        await loadRoutes();
+      const { org, job } = await seedOrgOpenJob(marketplace);
+      // 先授权：上限比新总额（130.00 + 680 = 13680）少 1 分。
+      await workerRouteState
+        .repo!.setOrganizationMemberPaymentLimit(org.id, "requester-2", 13_679);
+      const cookie = await memberCookie(commitLogin);
+      const ledgerBefore = (await jobLedger(job.id)).length;
+      const chargesBefore = workerRouteState.gateway!.charges.length;
+
+      const result = (await requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "130.00" },
+          { Cookie: cookie },
+          `http://x/requester/jobs/${job.id}${suffix}`,
+        ),
+      )) as {
+        data: { fieldErrors: { price: string }; priceValue: string };
+        init: ResponseInit;
+      };
+
+      expect(result.init.status, suffix).toBe(400);
+      expect(result.data.fieldErrors.price, suffix).toBe("paymentLimitExceeded");
+      expect(result.data.priceValue, suffix).toBe("130.00");
+      expect((await workerRouteState.repo!.getJob(job.id))!.price, suffix).toBe(
+        12000,
+      );
+      expect(workerRouteState.gateway!.charges, suffix).toHaveLength(
+        chargesBefore,
+      );
+      expect(await jobLedger(job.id), suffix).toHaveLength(ledgerBefore);
+    }
+  });
+
+  // 命令层的 403 不只来自「未授权加价」：路由核对成员关系之后、命令层
+  // 实时查成员之前被移出 Organization，requesterIdFor 也抛 403——降价时
+  // 不能映射成「没有加价的权限」，照旧原样抛出（#1137 审查意见 2）。
+  it("降价时命令层 403（核对后被移出 Organization）：不映射成 paymentNotAuthorized，原样抛出、价格不变", async () => {
+    const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
+    const { org, job } = await seedOrgOpenJob(marketplace);
+    const cookie = await memberCookie(commitLogin);
+    const ledgerBefore = (await jobLedger(job.id)).length;
+    const repo = workerRouteState.repo!;
+    // 第一次查成员行（路由的访问核对）照常；第二次（命令层）之前移出。
+    const realGetMember = repo.getOrganizationMember.bind(repo);
+    let calls = 0;
+    vi.spyOn(repo, "getOrganizationMember").mockImplementation(
+      async (orgId, userId) => {
+        calls += 1;
+        if (calls === 2) {
+          expect(await repo.removeOrganizationMember(org.id, "requester-2")).toBe(
+            "removed",
+          );
+        }
+        return realGetMember(orgId, userId);
+      },
+    );
+
+    const caught = await catchThrown(() =>
+      requesterJobDetail.action(
+        formActionArgs(
+          job.id,
+          { intent: "changePrice", price: "110.00" },
+          { Cookie: cookie },
+        ),
+      ),
+    );
+
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(
+      (caught as { data?: { fieldErrors?: { price?: string } } } | undefined)
+        ?.data?.fieldErrors?.price,
+    ).not.toBe("paymentNotAuthorized");
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    expect((await repo.getJob(job.id))!.price).toBe(12000);
+    expect(await jobLedger(job.id)).toHaveLength(ledgerBefore);
+  });
+
   it("Member 取消：302 回本页，Job 变 cancelled、账本记整单退款（onBehalfOf）", async () => {
     const { requesterJobDetail, marketplace, commitLogin } = await loadRoutes();
     const { job } = await seedOrgOpenJob(marketplace);

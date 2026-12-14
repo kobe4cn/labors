@@ -255,3 +255,47 @@ describe("打款页：执行打款按钮与确认弹窗（#375）", () => {
     expect(html).toMatch(/实付总额：[^<]*<span[^>]*>NZ\$1,500\.00<\/span>/);
   });
 });
+
+describe("打款页：发放 Additional Bonus 表单（#1223）", () => {
+  it("标题 heading、三个字段标签、隐藏 intent=grantBonus 与提交按钮都在标记里", () => {
+    const html = renderPayouts(EMPTY_DATA);
+
+    // e2e 按这个 heading 断言（Browser check）
+    expect(html).toContain("Grant Additional Bonus</h2>");
+    expect(html).toContain(">Worker id</label>");
+    expect(html).toContain(">Amount (NZD)</label>");
+    expect(html).toContain(">Reason</label>");
+    // 隐藏 intent：发放分支的唯一入口
+    expect(html).toMatch(
+      /<input[^>]*type="hidden"[^>]*name="intent"[^>]*value="grantBonus"[^>]*>/,
+    );
+    expect(html).toMatch(/<input[^>]*name="workerId"/);
+    // MoneyInput 把 name 放在展开属性之后，inputMode 在 name 前面
+    expect(html).toMatch(/<input[^>]*inputMode="decimal"[^>]*name="amount"/);
+    expect(html).toMatch(
+      /<textarea[^>]*name="reason"[^>]*maxLength="500"/s,
+    );
+    expect(html).toContain(">Grant bonus</button>");
+  });
+
+  it("网关不可用（生产）：发放表单照常渲染，只有执行打款按钮不渲染（#1223）", () => {
+    const html = renderPayouts({ ...EMPTY_DATA, paymentsAvailable: false });
+
+    expect(html).toContain("Grant Additional Bonus</h2>");
+    expect(html).toContain(">Grant bonus</button>");
+    expect(html).not.toContain("Run payout");
+    expect(html).toContain("Payouts not available yet");
+  });
+
+  it("zh-CN：标题保留 Additional Bonus 英文，字段与按钮为中文", () => {
+    const html = renderPayouts({ ...EMPTY_DATA, lang: "zh-CN" });
+
+    expect(html).toContain("发放 Additional Bonus</h2>");
+    expect(html).toContain(">工人 id</label>");
+    expect(html).toContain(">金额（NZD）</label>");
+    expect(html).toContain(">原因</label>");
+    expect(html).toContain(">发放奖励</button>");
+    // 成功 / 错误提示只随 fetcher.data 出现（SSR 静态标记里没有），交互
+    // 状态由 e2e 覆盖；键与英文一致由 i18n 字典的类型约束保证。
+  });
+});
