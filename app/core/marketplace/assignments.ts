@@ -107,13 +107,15 @@ export function isGrabRejectedError(error: unknown): error is GrabRejectedError 
 }
 
 /**
- * 逐张核对照片拍摄时间（#409）：有效期间是 grabbedAt 到服务端当前时刻、
- * 前后各容差 10 分钟（#20 人工决定 Q2）。任一张越界（或值无效）抛
- * EvidenceRejectedError("capturedOutOfWindow")；没有 capturedAt 的照片
- * 本票放行（missing），照片证据 7/8 接上客户端后改拒。核对在定位校验
- * 和上传之前：被拒时不留任何写入。
+ * 逐张核对照片拍摄时间（#409，缺拍摄时间改拒 #667）：有效期间是
+ * grabbedAt 到服务端当前时刻、前后各容差 10 分钟（#20 人工决定 Q2）。
+ * 任一张没有 capturedAt（含 Uint8Array / string 原始形式）抛
+ * EvidenceRejectedError("capturedAtMissing")，越界（或值无效）抛
+ * EvidenceRejectedError("capturedOutOfWindow")：逐张核对、遇到第一张
+ * 不合格就抛，整单只报一个错误码。核对在定位校验和上传之前：被拒时
+ * 不留任何写入。
  */
-function rejectOutOfWindowCapture(
+function rejectInvalidCapture(
   photos: PhotoUpload[],
   window: { grabbedAt: Date; now: Date },
 ): void {
@@ -122,7 +124,11 @@ function rejectOutOfWindowCapture(
       typeof photo === "object" && photo !== null && !(photo instanceof Uint8Array)
         ? photo.capturedAt
         : undefined;
-    if (checkCapturedAt(raw, window) === "outOfWindow") {
+    const verdict = checkCapturedAt(raw, window);
+    if (verdict === "missing") {
+      throw new EvidenceRejectedError("capturedAtMissing");
+    }
+    if (verdict === "outOfWindow") {
       throw new EvidenceRejectedError("capturedOutOfWindow");
     }
   }
@@ -158,7 +164,9 @@ export interface AssignmentCommands {
    * 该 Assignment 的 Worker 到场 Check-in（附多张 Before Photo，至少 1
    * 张，#408）：grabbed → checkedIn。0 张抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
-   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
+   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
+   * Uint8Array / string 原始形式）抛 EvidenceRejectedError("capturedAtMissing"，
+   * #667），越界抛
    * EvidenceRejectedError("capturedOutOfWindow")。被拒时不上传、不推进
    * 状态。
    */
@@ -205,7 +213,9 @@ export interface AssignmentCommands {
    * PhotoUpload，最多 MAX_PHOTOS 张）。张数不得少于该 Job 发布时
    * Category 快照的 minPhotos（默认 2，#405），不足抛
    * EvidenceRejectedError("tooFewPhotos")；照片拍摄时间要落在
-   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409），越界抛
+   * [grabbedAt − 10 分钟, 提交时刻 + 10 分钟] 内（#409）；缺拍摄时间（含
+   * Uint8Array / string 原始形式）抛 EvidenceRejectedError("capturedAtMissing"，
+   * #667），越界抛
    * EvidenceRejectedError("capturedOutOfWindow")。说明（note）在写库与
    * 上传之前经 validateCompletionNote 校验（#753）：text 须为字符串、
    * trim 后非空、除 TAB/LF/CR 外无控制字符（多行说明放行，口径同
@@ -556,7 +566,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
         throw new EvidenceRejectedError("tooFewPhotos");
       }
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入
-      rejectOutOfWindowCapture(input.beforePhotos, {
+      rejectInvalidCapture(input.beforePhotos, {
         grabbedAt: current.grabbedAt,
         now: clock.now(),
       });
@@ -780,7 +790,7 @@ export function createAssignmentCommands(ctx: MarketplaceContext): AssignmentCom
       // 拍摄时间在定位校验、上传之前核对（#409）：被拒时不留任何写入。
       // Rework 重交可能离 Grab 已好几天，期间只看 grabbedAt 下界，不用
       // Job 的 Time Window。
-      rejectOutOfWindowCapture(input.photos, {
+      rejectInvalidCapture(input.photos, {
         grabbedAt: current.grabbedAt,
         now,
       });

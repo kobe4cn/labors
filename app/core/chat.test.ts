@@ -90,8 +90,21 @@ const otherOrgAdmin: User = {
   createdAt: NOW,
 };
 
+/**
+ * 测试照片统一带拍摄时间（#666）：取提交那一刻的 clock.now()，一定在
+ * [grabbedAt − 容差, 提交时刻 + 容差] 的核对窗口内。activeClock 由
+ * setup() 登记；故意越界的用例自带对象形式，不走这里。
+ */
+let activeClock: FakeClock = new FakeClock(NOW);
+const withCapture = (data: Uint8Array | string) => ({
+  // PhotoUpload 对象形式的 data 只能是 Uint8Array：字符串先编码成字节
+  data: typeof data === "string" ? new TextEncoder().encode(data) : data,
+  capturedAt: activeClock.now(),
+});
+
 function setup() {
   const clock = new FakeClock(NOW);
+  activeClock = clock;
   const repo = new InMemoryRepository();
   const notifier = new FakeNotifier();
   const store = new InMemoryChatStore();
@@ -181,10 +194,10 @@ async function acceptedAssignment() {
   await ctx.chat.send(worker, ctx.assignment.id, "明天几点到？");
   await ctx.chat.send(requester, ctx.assignment.id, "9 点");
   await ctx.marketplace.checkIn("w1", ctx.assignment.id, {
-    beforePhotos: ["before-photo-bytes"],
+    beforePhotos: [withCapture("before-photo-bytes")],
   });
   await ctx.marketplace.submitCompletionEvidence("w1", ctx.assignment.id, {
-    photos: ["after-photo-bytes-1", "after-photo-bytes-2"],
+    photos: [withCapture("after-photo-bytes-1"), withCapture("after-photo-bytes-2")],
     note: { text: "Fridge moved.", lang: "en" },
   });
   await ctx.marketplace.accept("r1", ctx.assignment.id);
