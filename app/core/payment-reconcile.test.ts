@@ -161,7 +161,8 @@ describe("paymentReconcileRule（advanceToNow 注入 dueRules）", () => {
 
   it.each([
     {
-      label: "requires_payment_method（没付过款 / 支付失败后回到初始态）",
+      label:
+        "requires_payment_method（没付过款 / 在线被拒后一直没付 / 支付失败后回到初始态）",
       toFailed: async (payments: FakePaymentGateway, jobId: string) => {
         // Fake 网关发布出来的意图本来就是 requires_payment_method
         void intentFor(payments, jobId);
