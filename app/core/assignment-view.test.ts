@@ -5,7 +5,11 @@
 import { describe, expect, it } from "vitest";
 
 import type { Assignment, User, UserRole } from "./ports";
-import { assignmentViewFor, canViewAssignment } from "./assignment-view";
+import {
+  assignmentViewFor,
+  canViewAssignment,
+  canViewAssignmentNow,
+} from "./assignment-view";
 
 const NOW = new Date("2026-12-08T08:00:00.000Z");
 
@@ -111,6 +115,75 @@ describe("canViewAssignment", () => {
   });
 });
 
+describe("canViewAssignmentNow（组织工单对 Member 放行，#1135）", () => {
+  // 内联的 isMember 桩：记下调用参数，用例断言「谁被查、查了没有」。
+  function memberStub(members: string[]) {
+    const calls: Array<{ orgId: string; userId: string }> = [];
+    return {
+      calls,
+      isMember: async (orgId: string, userId: string): Promise<boolean> => {
+        calls.push({ orgId, userId });
+        return members.includes(userId);
+      },
+    };
+  }
+
+  const ORG_ID = "0b5b7f2e-8c1a-4c3d-9e2f-000000000001";
+
+  it("组织单：Member 放行，成员关系实时查（orgId、viewer.id 原样传给 isMember）", async () => {
+    const { isMember, calls } = memberStub(["requester-2"]);
+    await expect(
+      canViewAssignmentNow(OTHER_REQUESTER, { requesterId: ORG_ID, workerId: "worker-1" }, isMember),
+    ).resolves.toBe(true);
+    expect(calls).toEqual([{ orgId: ORG_ID, userId: "requester-2" }]);
+  });
+
+  it("组织单：非成员拒绝（isMember 返回 false）", async () => {
+    const { isMember, calls } = memberStub([]);
+    await expect(
+      canViewAssignmentNow(OTHER_REQUESTER, { requesterId: ORG_ID, workerId: "worker-1" }, isMember),
+    ).resolves.toBe(false);
+    expect(calls).toEqual([{ orgId: ORG_ID, userId: "requester-2" }]);
+  });
+
+  it.each([
+    { viewerLabel: "Operator", viewer: OPERATOR, requesterId: ORG_ID },
+    { viewerLabel: "本单 Worker", viewer: WORKER, requesterId: ORG_ID },
+    // 本单 Requester 是当事人：组织单的 requesterId 是 orgId（不是任何
+    // 用户 id），当事人身份只在个人单上成立。
+    { viewerLabel: "本单 Requester", viewer: REQUESTER, requesterId: "requester-1" },
+  ])("同步规则放行就不查成员关系：$viewerLabel 不调 isMember", async ({ viewer, requesterId }) => {
+    const { isMember, calls } = memberStub([]);
+    await expect(
+      canViewAssignmentNow(viewer, { requesterId, workerId: "worker-1" }, isMember),
+    ).resolves.toBe(true);
+    expect(calls).toEqual([]);
+  });
+
+  it("个人单（requesterId 是用户 id）：过不了 isValidOrgId，不查成员关系、不放行", async () => {
+    const { isMember, calls } = memberStub(["requester-2"]);
+    await expect(
+      canViewAssignmentNow(
+        OTHER_REQUESTER,
+        { requesterId: "requester-1", workerId: "worker-1" },
+        isMember,
+      ),
+    ).resolves.toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  it.each([{ label: "不是 UUID 的串", requesterId: "acme-ltd" }, { label: "带控制字符的串", requesterId: `${ORG_ID}\u0000` }])(
+    "requesterId 形状非法（$label）：不拿去查成员关系",
+    async ({ requesterId }) => {
+      const { isMember, calls } = memberStub(["requester-2"]);
+      await expect(
+        canViewAssignmentNow(OTHER_REQUESTER, { requesterId, workerId: "worker-1" }, isMember),
+      ).resolves.toBe(false);
+      expect(calls).toEqual([]);
+    },
+  );
+});
+
 describe("assignmentViewFor", () => {
   it.each(CASES)(
     "$viewerLabel：$visible ? 原样返回 : 剔除照片、定位、备注",
@@ -196,6 +269,33 @@ describe("assignmentViewFor", () => {
     const { checkInLocation: _checkInLocation, ...onlyEvidence } =
       assignmentWithLocations();
     expect(findGeoFixLike(onlyEvidence)).toEqual(EVIDENCE_FIX);
+  });
+});
+
+describe("assignmentViewFor × viewerIsOrgMember（#1135）", () => {
+  it("为 true 时返回完整数据：定位、照片、evidence、Variation 与打回记录都在", () => {
+    const assignment = assignmentWithRejection();
+    const view = assignmentViewFor(OTHER_REQUESTER, assignment, true);
+    expect(view).toBe(assignment);
+    expect(view).toHaveProperty("beforePhotoRef", "before-photo-ref");
+    expect(view).toHaveProperty("beforePhotoRefs", ["before-photo-2"]);
+    expect(view).toHaveProperty("checkInLocation", CHECK_IN_FIX);
+    expect(view.evidence).toBeDefined();
+    expect(view.variations).toHaveLength(1);
+    expect(view.rejections).toHaveLength(1);
+  });
+
+  it("缺省（false）与显式 false 都沿用同步规则：非当事人照旧裁剪", () => {
+    const assignment = assignmentWithLocations();
+    for (const view of [
+      assignmentViewFor(OTHER_REQUESTER, assignment),
+      assignmentViewFor(OTHER_REQUESTER, assignment, false),
+    ]) {
+      expect(view).not.toHaveProperty("checkInLocation");
+      expect(view).not.toHaveProperty("beforePhotoRef");
+      expect(view).not.toHaveProperty("evidence");
+      expect(view.variations).toEqual([]);
+    }
   });
 });
 

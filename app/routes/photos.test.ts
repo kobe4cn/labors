@@ -198,15 +198,18 @@ const NOW = new Date("2026-12-08T08:00:00.000Z");
  * evidence.photoRefs、rejections 进打回记录的 photoRefs /
  * evidencePhotoRefs（打回时快照的完工照片 ref，#321）。
  */
-async function seedAssignment(photoRefs: {
-  before?: string;
-  befores?: string[];
-  evidence?: string[];
-  rejections?: Array<{ photoRefs?: string[]; evidencePhotoRefs?: string[] }>;
-}): Promise<void> {
+async function seedAssignment(
+  photoRefs: {
+    before?: string;
+    befores?: string[];
+    evidence?: string[];
+    rejections?: Array<{ photoRefs?: string[]; evidencePhotoRefs?: string[] }>;
+  },
+  requesterId = "requester-1",
+): Promise<void> {
   const repo = state.repo!;
   const job = await repo.saveJob({
-    requesterId: "requester-1",
+    requesterId,
     title: "Fridge move",
     description: { text: "Move the fridge downstairs", lang: "en" },
     price: 12000,
@@ -653,6 +656,269 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
   });
 });
 
+// Organization 名下的工单（#1135）：requesterId 是 orgId，「谁能看」在
+// 同步规则之外认 Organization 的 Member（含管理员），成员关系每次实时
+// 查（ADR 0007）——被移出后立刻回到 404。拒绝分支保持原样：404 且
+// 不碰存储（判权先于读存储，#319）。
+describe("/photos/:ref loader：Organization 的 Member", () => {
+  /**
+   * 造一个 Organization：org-admin 是管理员（建组织的人），org-m1 是
+   * 普通成员，org-x 是不属于这个组织的 Requester（测试账号的写法同
+   * app/routes/assignments.$assignmentId.chat.test.ts 的
+   * seedOrgGrabbedAssignment）。返回 orgId 给 seedAssignment 当
+   * requesterId。
+   */
+  async function seedOrganization(): Promise<string> {
+    const repo = state.repo!;
+    for (const [id, phone] of [
+      ["org-admin", "+64219990021"],
+      ["org-m1", "+64219990022"],
+      ["org-x", "+64219990023"],
+    ] as const) {
+      await repo.createUser({ id, phone, role: "requester" });
+    }
+    const org = await repo.createOrganizationWithAdmin(
+      {
+        name: "Acme Ltd",
+        nzbn: "9429041234567",
+        createdAt: NOW,
+      },
+      "org-admin",
+    );
+    await repo.addOrganizationMember({
+      orgId: org.id,
+      userId: "org-m1",
+      role: "member",
+    });
+    return org.id;
+  }
+
+  /** 种一张组织单：开工前、完工凭证、打回照片各引用一个 ref。 */
+  async function seedOrgAssignment(orgId: string): Promise<{
+    beforeRef: string;
+    evidenceRef: string;
+    rejectionRef: string;
+  }> {
+    const beforeRef = await routes!
+      .getServerPhotoStore()
+      .put(new Uint8Array([11]), "image/png");
+    const evidenceRef = await routes!
+      .getServerPhotoStore()
+      .put(new Uint8Array([12]), "image/png");
+    const rejectionRef = await routes!
+      .getServerPhotoStore()
+      .put(new Uint8Array([13]), "image/png");
+    await seedAssignment(
+      {
+        before: beforeRef,
+        evidence: [evidenceRef],
+        rejections: [{ photoRefs: [rejectionRef] }],
+      },
+      orgId,
+    );
+    return { beforeRef, evidenceRef, rejectionRef };
+  }
+
+  it.each([
+    { viewerLabel: "普通 Member", userId: "org-m1" },
+    { viewerLabel: "管理员", userId: "org-admin" },
+  ])("$viewerLabel 读开工前照片：200", async ({ userId }) => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { beforeRef } = await seedOrgAssignment(orgId);
+    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+    const response = await routes.loader(loadPhoto(beforeRef, cookie));
+
+    expect(response.status).toBe(200);
+  });
+
+  it.each([
+    { viewerLabel: "普通 Member", userId: "org-m1" },
+    { viewerLabel: "管理员", userId: "org-admin" },
+  ])("$viewerLabel 读完工凭证照片（.data 请求）：200", async ({ userId }) => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { evidenceRef } = await seedOrgAssignment(orgId);
+    const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+    const response = await routes.loader(
+      loadPhoto(evidenceRef, cookie, ".data"),
+    );
+
+    expect(response.status).toBe(200);
+  });
+
+  it.each([
+    { viewerLabel: "普通 Member", userId: "org-m1" },
+    { viewerLabel: "管理员", userId: "org-admin" },
+  ])(
+    "$viewerLabel 读打回照片：200（#238 的放行对 Member 同样成立）",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const orgId = await seedOrganization();
+      const { rejectionRef } = await seedOrgAssignment(orgId);
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+      const response = await routes.loader(loadPhoto(rejectionRef, cookie));
+
+      expect(response.status).toBe(200);
+    },
+  );
+
+  it("非成员读同一批 ref：404 且存储的 get 没被调用（判权先于读存储）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { beforeRef, evidenceRef, rejectionRef } =
+      await seedOrgAssignment(orgId);
+    const cookie = await routes.commitLogin(new Request("http://x/"), "org-x");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, beforeRef, cookie)).toBe(404);
+    expect(await catchStatus(routes, evidenceRef, cookie)).toBe(404);
+    expect(await catchStatus(routes, rejectionRef, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("Member 被移出后读同一个 ref：404 且存储的 get 没被调用（成员关系实时查，ADR 0007）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { beforeRef } = await seedOrgAssignment(orgId);
+    await state.repo!.removeOrganizationMember(orgId, "org-m1");
+    const cookie = await routes.commitLogin(new Request("http://x/"), "org-m1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, beforeRef, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("另一个 Organization 的成员读这张组织单的 ref：404 且存储的 get 没被调用（只认本单 orgId 的成员关系）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { beforeRef, evidenceRef, rejectionRef } =
+      await seedOrgAssignment(orgId);
+    const repo = state.repo!;
+    await repo.createUser({
+      id: "org-other-admin",
+      phone: "+64219990024",
+      role: "requester",
+    });
+    await repo.createOrganizationWithAdmin(
+      { name: "Other Ltd", nzbn: "9429047654321", createdAt: NOW },
+      "org-other-admin",
+    );
+    const cookie = await routes.commitLogin(
+      new Request("http://x/"),
+      "org-other-admin",
+    );
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, beforeRef, cookie)).toBe(404);
+    expect(await catchStatus(routes, evidenceRef, cookie)).toBe(404);
+    expect(await catchStatus(routes, rejectionRef, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("同一个 Member 先读到 200、被移出后再读同一个 ref：404 且移出后存储的 get 没被调用（成员关系不缓存）", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const { beforeRef } = await seedOrgAssignment(orgId);
+    const cookie = await routes.commitLogin(new Request("http://x/"), "org-m1");
+
+    const before = await routes.loader(loadPhoto(beforeRef, cookie));
+    expect(before.status).toBe(200);
+
+    await state.repo!.removeOrganizationMember(orgId, "org-m1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, beforeRef, cookie)).toBe(404);
+    expect(await catchStatus(routes, beforeRef, cookie, ".data")).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  // 组织单的 Dispute 说明照片（#658 × #1182）：组织单的「本单
+  // Requester」就是 Organization，现任 Member 在详情页本来就能看到并
+  // 推进 Dispute，说明照片随之放行；非成员与「不存在」相同的 404。
+  async function seedOrgDisputePhoto(orgId: string): Promise<string> {
+    const ref = await routes!
+      .getServerPhotoStore()
+      .put(new Uint8Array([21, 22]), "image/png");
+    routes!.getServerDisputes();
+    await seedAssignment({}, orgId);
+    const assignment = (await state.repo!.listAssignments()).find(
+      (a) => a.requesterId === orgId,
+    );
+    if (assignment === undefined) {
+      throw new Error("seedOrgDisputePhoto: assignment not seeded");
+    }
+    await state.disputeStore!.recordRaise(assignment.id, {
+      jobId: assignment.jobId,
+      raisedBy: assignment.workerId,
+      statement: { text: "Fence was already broken.", lang: "en" },
+      photoRefs: [ref],
+    });
+    return ref;
+  }
+
+  it.each([
+    { viewerLabel: "普通 Member", userId: "org-m1" },
+    { viewerLabel: "管理员", userId: "org-admin" },
+  ])(
+    "$viewerLabel 读组织单的 Dispute 说明照片（页面与 .data 请求）：200",
+    async ({ userId }) => {
+      await stubDiskEnv();
+      routes = await loadRoutes();
+      const orgId = await seedOrganization();
+      const ref = await seedOrgDisputePhoto(orgId);
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+
+      expect((await routes.loader(loadPhoto(ref, cookie))).status).toBe(200);
+      expect(
+        (await routes.loader(loadPhoto(ref, cookie, ".data"))).status,
+      ).toBe(200);
+    },
+  );
+
+  it("非成员与被移出的 Member 读组织单的 Dispute 说明照片：404 且存储的 get 没被调用", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    const orgId = await seedOrganization();
+    const ref = await seedOrgDisputePhoto(orgId);
+    await state.repo!.removeOrganizationMember(orgId, "org-m1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    for (const userId of ["org-x", "org-m1"]) {
+      const cookie = await routes.commitLogin(new Request("http://x/"), userId);
+      expect(await catchStatus(routes, ref, cookie)).toBe(404);
+      expect(await catchStatus(routes, ref, cookie, ".data")).toBe(404);
+    }
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+
+  it("个人单行为不变：Member 对 requesterId 是用户 id 的单没有特权，404", async () => {
+    await stubDiskEnv();
+    routes = await loadRoutes();
+    await seedOrganization();
+    const ref = await routes
+      .getServerPhotoStore()
+      .put(new Uint8Array([14]), "image/png");
+    // 个人单：requesterId 是用户 id（seedAssignment 默认 requester-1）。
+    await seedAssignment({ before: ref });
+    const cookie = await routes.commitLogin(new Request("http://x/"), "org-m1");
+    const getSpy = vi.spyOn(routes.getServerPhotoStore(), "get");
+
+    expect(await catchStatus(routes, ref, cookie)).toBe(404);
+    expect(getSpy).not.toHaveBeenCalled();
+  });
+});
+
 // 证件照片（#496，#14 决定 4）：worker_credentials.photoRef 引用的照片
 // 只给 Operator 看（general / finance 两档都放：审核 Credential 归普通
 // 运营，GLOSSARY「Operator」），上传照片的 Worker 本人、别的 Worker、
@@ -778,7 +1044,8 @@ describe("/photos/:ref loader：Credential 证件照片", () => {
 // Assignment 都不引用的照片，按 Dispute 记录对应 Assignment 的可见性
 // 放行——本单 Worker、本单 Requester、Operator（两档）能读，别的
 // Worker、别的 Requester 与「不存在」相同的 404。可见性判断与
-// Assignment 照片同一份 canViewAssignment。Credential 证件照片的授权
+// Assignment 照片同一份 canViewAssignmentNow（组织单的 Member 见上面
+// Organization 的 describe）。Credential 证件照片的授权
 // 见上面的 describe，三套授权互不影响。
 describe("/photos/:ref loader：Dispute 说明照片", () => {
   const DISPUTE_VIEWERS = [

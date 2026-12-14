@@ -190,7 +190,7 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
     expect(data.rows.map((row) => row.id)).toEqual(["2", "1"]);
     expect(data.unread).toBe(2);
     // worker-1 没设语言偏好：默认英文文案。
-    expect(data.rows[0].text).toBe("New job job-b is available to grab.");
+    expect(data.rows[0].text).toBe("New job \"job-b\" is available to grab.");
     // 别人的通知（编号）不出现。
     expect(JSON.stringify(data)).not.toContain("job-r");
   });
@@ -216,8 +216,40 @@ describe("/worker/notifications loader：只看到自己的通知", () => {
     };
 
     // 新的在前；worker-1 没设语言偏好：默认英文文案。
-    expect(data.rows[0].text).toBe("Job Garden tidy-up has been accepted.");
-    expect(data.rows[1].text).toBe("New job Garden tidy-up is available to grab.");
+    expect(data.rows[0].text).toBe("Job \"Garden tidy-up\" has been accepted.");
+    expect(data.rows[1].text).toBe("New job \"Garden tidy-up\" is available to grab.");
+    expect(JSON.stringify(data)).not.toContain(job.id);
+  });
+
+  // #1184：zh-CN 同样插标题，标题用「」括住（引号在字典模板里）。
+  it("newJobAvailable / jobAccepted 显示 Job 标题（zh-CN 用「」括住），不出现 jobId（#1052）", async () => {
+    const { loader, commitLogin, notifier } = await loadNotifications();
+    await workerRouteState.repo!.createUser({
+      id: "worker-zh",
+      phone: "+64219990002",
+      role: "worker",
+      lang: "zh-CN",
+    });
+    const job = await seedOpenJob(workerRouteState.repo!);
+    await publish(notifier, "worker-zh", {
+      kind: "newJobAvailable",
+      jobId: job.id,
+    });
+    await publish(notifier, "worker-zh", {
+      kind: "jobAccepted",
+      jobId: job.id,
+      assignmentId: "asg-a",
+      auto: false,
+    });
+    const cookie = await commitLogin(new Request("http://x/"), "worker-zh");
+
+    const data = (await loader(loaderArgs({ Cookie: cookie }))) as {
+      rows: Array<{ text: string }>;
+    };
+
+    // 新的在前；worker-zh 的语言偏好是 zh-CN。
+    expect(data.rows[0].text).toBe("工单「Garden tidy-up」已验收。");
+    expect(data.rows[1].text).toBe("新工单「Garden tidy-up」可以抢单。");
     expect(JSON.stringify(data)).not.toContain(job.id);
   });
 });
@@ -270,15 +302,15 @@ describe("evidenceRejected 通知（#1175 打回 4-3）", () => {
 
   it("en：插 Job 标题；disputed 时说明已转交运营裁决", async () => {
     expect(await textsOf("en")).toEqual([
-      "Completion evidence for job Garden tidy-up was rejected. Please rework the job.",
-      "Completion evidence for job Garden tidy-up was rejected and opened as a Dispute; an Operator will decide.",
+      "Completion evidence for job \"Garden tidy-up\" was rejected. Please rework the job.",
+      "Completion evidence for job \"Garden tidy-up\" was rejected and opened as a Dispute; an Operator will decide.",
     ]);
   });
 
   it("zh-CN：插 Job 标题；disputed 时说明已转交运营裁决（Dispute 保留英文）", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "工单 Garden tidy-up 的完工凭证已打回，请返工后再提交。",
-      "工单 Garden tidy-up 的完工凭证已打回并转为 Dispute，由运营裁决。",
+      "工单「Garden tidy-up」的完工凭证已打回，请返工后再提交。",
+      "工单「Garden tidy-up」的完工凭证已打回并转为 Dispute，由运营裁决。",
     ]);
   });
 
@@ -300,7 +332,7 @@ describe("evidenceRejected 通知（#1175 打回 4-3）", () => {
 
     expect(data.rows).toHaveLength(1);
     expect(data.rows[0].text).toBe(
-      "Completion evidence for job Garden tidy-up was rejected. Please rework the job.",
+      "Completion evidence for job \"Garden tidy-up\" was rejected. Please rework the job.",
     );
     expect(JSON.stringify(data)).not.toContain(job.id);
   });

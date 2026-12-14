@@ -1,7 +1,8 @@
 // 简体中文字典，通知列表页（#654，站内通知 4b）的键（notifications.*），
 // 与 en/notifications.ts 的键集合一致（Record<keyof typeof enNotifications,
 // string> 强制齐全）。术语照统一译名：Job → 工单、Grab → 抢单。
-// 带 jobId 的事件插 Job 标题（#1052：取不到标题时由服务端回落插编号），
+// 带 jobId 的事件插 Job 标题，标题用「」括住、标题两侧不加空格
+//（#1184：引号写在模板里，取不到标题由服务端回落插编号时同样带引号），
 // chatMessage 只插 Assignment 编号（编号本身可区分）；验收 / 完工凭证 /
 // 聊天消息沿用 common.status / chat 的译法。notifications.bell.labelWithCount
 // （#836）是 Worker 顶栏铃铛的 aria-label（括号用全角）；没有未读时复用
@@ -9,18 +10,18 @@
 import enNotifications from "../en/notifications";
 
 const zhCN: Record<keyof typeof enNotifications, string> = {
-  "notifications.event.jobGrabbed": "你的工单 {title} 已被抢单。",
-  "notifications.event.newJobAvailable": "新工单 {title} 可以抢单。",
-  "notifications.event.evidenceSubmitted": "工单 {title} 已提交完工凭证。",
+  "notifications.event.jobGrabbed": "你的工单「{title}」已被抢单。",
+  "notifications.event.newJobAvailable": "新工单「{title}」可以抢单。",
+  "notifications.event.evidenceSubmitted": "工单「{title}」已提交完工凭证。",
   // 打回（#1117）：Rework 译「返工」，Dispute 保留英文、Operator 译
   // 「运营」（#990、#1115 译名表）。
   "notifications.event.evidenceRejected":
-    "工单 {title} 的完工凭证已打回，请返工后再提交。",
+    "工单「{title}」的完工凭证已打回，请返工后再提交。",
   "notifications.event.evidenceRejectedDisputed":
-    "工单 {title} 的完工凭证已打回并转为 Dispute，由运营裁决。",
-  "notifications.event.jobPaymentFailed": "工单 {title} 支付失败。",
-  "notifications.event.jobPaymentSucceeded": "工单 {title} 支付已成功。",
-  "notifications.event.jobAccepted": "工单 {title} 已验收。",
+    "工单「{title}」的完工凭证已打回并转为 Dispute，由运营裁决。",
+  "notifications.event.jobPaymentFailed": "工单「{title}」支付失败。",
+  "notifications.event.jobPaymentSucceeded": "工单「{title}」支付已成功。",
+  "notifications.event.jobAccepted": "工单「{title}」已验收。",
   "notifications.event.chatMessage": "工单 {id} 有新的聊天消息。",
   "notifications.unread": "未读：{count}",
   "notifications.bell.labelWithCount": "通知（{count} 条未读）",

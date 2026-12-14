@@ -258,7 +258,7 @@ describe("/requester/notifications loader：只看到自己的通知", () => {
       rows: Array<{ text: string }>;
     };
 
-    expect(data.rows[0].text).toBe("你的工单 job-a 已被抢单。");
+    expect(data.rows[0].text).toBe("你的工单「job-a」已被抢单。");
   });
 });
 
@@ -501,21 +501,21 @@ describe("loadNotificationsPage：5 种事件的双语文案", () => {
 
   it("en：模板插标题，取不到回落编号", async () => {
     expect(await textsOf("en")).toEqual([
-      "Your job job-1 has been grabbed.",
-      "Completion evidence has been submitted for job job-2.",
-      "Job job-3 has been accepted.",
+      "Your job \"job-1\" has been grabbed.",
+      "Completion evidence has been submitted for job \"job-2\".",
+      "Job \"job-3\" has been accepted.",
       "New chat message on assignment asg-4.",
-      "Payment for job job-5 succeeded.",
+      "Payment for job \"job-5\" succeeded.",
     ]);
   });
 
   it("zh-CN：模板插标题，取不到回落编号", async () => {
     expect(await textsOf("zh-CN")).toEqual([
-      "你的工单 job-1 已被抢单。",
-      "工单 job-2 已提交完工凭证。",
-      "工单 job-3 已验收。",
+      "你的工单「job-1」已被抢单。",
+      "工单「job-2」已提交完工凭证。",
+      "工单「job-3」已验收。",
       "工单 asg-4 有新的聊天消息。",
-      "工单 job-5 支付已成功。",
+      "工单「job-5」支付已成功。",
     ]);
   });
 
@@ -584,10 +584,10 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         { kind: "jobPaymentSucceeded", jobId: job.id },
       ]),
     ).toEqual([
-      "Your job Garden tidy-up has been grabbed.",
-      "Completion evidence has been submitted for job Garden tidy-up.",
-      "Job Garden tidy-up has been accepted.",
-      "Payment for job Garden tidy-up succeeded.",
+      "Your job \"Garden tidy-up\" has been grabbed.",
+      "Completion evidence has been submitted for job \"Garden tidy-up\".",
+      "Job \"Garden tidy-up\" has been accepted.",
+      "Payment for job \"Garden tidy-up\" succeeded.",
     ]);
   });
 
@@ -601,7 +601,7 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         ],
         "zh-CN",
       ),
-    ).toEqual(["你的工单 Garden tidy-up 已被抢单。", "工单 asg-2 有新的聊天消息。"]);
+    ).toEqual(["你的工单「Garden tidy-up」已被抢单。", "工单 asg-2 有新的聊天消息。"]);
   });
 
   it("一页多条不同 jobId 的通知只调一次 getJobTitles（不是 N+1）", async () => {
@@ -635,8 +635,8 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
         { kind: "jobGrabbed", jobId: job.id },
       ]),
     ).toEqual([
-      "Your job missing-job has been grabbed.",
-      "Your job Garden tidy-up has been grabbed.",
+      "Your job \"missing-job\" has been grabbed.",
+      "Your job \"Garden tidy-up\" has been grabbed.",
     ]);
   });
 
@@ -647,7 +647,7 @@ describe("loadNotificationsPage：带 jobId 的通知显示 Job 标题（#1052�
       .mockRejectedValue(new Error("db down"));
     try {
       expect(await textsOf([{ kind: "jobGrabbed", jobId: job.id }])).toEqual([
-        "Your job " + job.id + " has been grabbed.",
+        "Your job \"" + job.id + "\" has been grabbed.",
       ]);
     } finally {
       spy.mockRestore();
@@ -895,7 +895,7 @@ describe("/requester/notifications action：标记已读并跳转", () => {
       rows: Array<{ id: string; text: string }>;
     };
     expect(data.rows).toHaveLength(1);
-    expect(data.rows[0].text).toBe("Payment for job job-pf failed.");
+    expect(data.rows[0].text).toBe("Payment for job \"job-pf\" failed.");
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-pf");
@@ -915,7 +915,7 @@ describe("/requester/notifications action：标记已读并跳转", () => {
       rows: Array<{ id: string; text: string }>;
     };
     expect(data.rows).toHaveLength(1);
-    expect(data.rows[0].text).toBe("Payment for job job-ps succeeded.");
+    expect(data.rows[0].text).toBe("Payment for job \"job-ps\" succeeded.");
 
     const result = await action(actionArgs(idForm(mine), { Cookie: cookie }));
     expect(result.headers.get("Location")).toBe("/requester/jobs/job-ps");

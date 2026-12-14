@@ -1096,6 +1096,85 @@ test.describe.serial("主链路", () => {
     }
   });
 
+  // 组织工单的照片对 Member 放行（#1182，票面 Browser check）：admin
+  // Member（requester-1）打开 evidenceSubmitted 的组织工单详情页，验收块
+  // 的开工前照片与完工照片经 /photos/:ref 真取回来（不是撕图占位，
+  // naturalWidth > 0），en / zh-CN 各截一张。非成员与被移出后的 404 由
+  // app/routes/photos.test.ts 覆盖（requester-1 是唯一 admin，移不出去）。
+  test("组织工单详情：Member 的开工前与完工照片能加载（#1182）", async () => {
+    const page = requesterPage!;
+    const organization = await seedE2eOrganization("E2E Photo Org Ltd");
+    const orgJob = await publishE2eJob(organization.id, "E2E org photo job");
+    const assignment = await grabAndCheckIn("worker-1", orgJob.id);
+    await submitEvidence("worker-1", assignment.id);
+
+    const response = await page.goto(`/requester/jobs/${orgJob.id}`);
+    expect(response?.status()).toBe(200);
+    await expect(
+      page.getByRole("heading", { name: "E2E org photo job" }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("heading", { level: 1 })
+        .getByText("Evidence submitted", { exact: true }),
+    ).toBeVisible();
+
+    // 照片数量按夹具（checkIn 1 张开工前、submitEvidence 2 张完工）逐张
+    // 等解码完成：src 是 /photos/:ref 且 naturalWidth > 0（照片路由对
+    // Member 放行的端到端证明）。
+    async function expectPhotosLoaded(locator: Locator, count: number) {
+      await expect(locator).toHaveCount(count);
+      for (const photo of await locator.all()) {
+        await expect(photo).toBeVisible();
+        await expect(photo).toHaveAttribute("src", /^\/photos\/[0-9a-f-]{36}$/);
+        await expect
+          .poll(() =>
+            photo.evaluate((el) => (el as HTMLImageElement).naturalWidth),
+          )
+          .toBeGreaterThan(0);
+      }
+    }
+    await expectPhotosLoaded(page.getByAltText("Before start"), 1);
+    await expectPhotosLoaded(page.getByAltText("After completion"), 2);
+    // 整页截图：body 是 h-dvh、内容在内层滚动容器（main）里滚，单靠
+    // fullPage 只截到视口高。截图前把视口临时拉高「最大溢出量」，让标题、
+    // 状态徽章、验收区块与两组照片都在图里，截完恢复。
+    async function fullScreenshot(path: string) {
+      const original = page.viewportSize();
+      const height = await page.evaluate(() => {
+        let overflow = 0;
+        for (const el of document.querySelectorAll("*")) {
+          overflow = Math.max(overflow, el.scrollHeight - el.clientHeight);
+        }
+        return Math.ceil(window.innerHeight + overflow);
+      });
+      await page.setViewportSize({
+        width: original?.width ?? 1280,
+        height: Math.max(height, original?.height ?? 0),
+      });
+      try {
+        await page.screenshot({ path, fullPage: true });
+      } finally {
+        if (original) {
+          await page.setViewportSize(original);
+        }
+      }
+    }
+    await fullScreenshot("test-results/requester-1182-org-photos-en.png");
+
+    // zh-CN 视角：同一页照片 alt 换成中文，同样真加载。
+    await switchLang(page, "zh-CN", `/requester/jobs/${orgJob.id}`);
+    await expectPhotosLoaded(page.getByAltText("开工前"), 1);
+    await expectPhotosLoaded(page.getByAltText("完工后"), 2);
+    await fullScreenshot("test-results/requester-1182-org-photos-zh-CN.png");
+
+    // 切回 en，不把语言偏好漏给后面的步骤（写法同 #767 用例）。
+    await switchLang(page, "en", `/requester/jobs/${orgJob.id}`);
+    await expect(
+      page.getByAltText("Before start", { exact: true }),
+    ).toHaveCount(1);
+  });
+
   test("worker-1 访问 /requester/jobs：403 错误页", async () => {
     const page = workerPage!;
     await login(page, WORKER_PHONE, "/");
@@ -1317,7 +1396,7 @@ test.describe.serial("主链路", () => {
     const unread = page.locator("[data-unread]");
     await expect(unread).toHaveCount(1);
     await expect(unread).toContainText(
-      `Your job ${jobTitle} has been grabbed.`,
+      `Your job "${jobTitle}" has been grabbed.`,
     );
 
     // #1056：通知列表显示 Job 标题，不出现 jobId 或 UUID 形态的回落
@@ -1362,7 +1441,7 @@ test.describe.serial("主链路", () => {
     await expect(page.getByText("Unread: 0")).toBeVisible();
     await expect(page.locator("[data-unread]")).toHaveCount(0);
     await expect(
-      page.getByText(`Your job ${jobTitle} has been grabbed.`),
+      page.getByText(`Your job "${jobTitle}" has been grabbed.`),
     ).toBeVisible();
   });
 
@@ -1579,7 +1658,7 @@ test.describe.serial("主链路", () => {
     // Assignment 编号（#1052 刻意保留）。1280 宽（默认视口）截一张。
     // （Worker 外壳的内容区是 div 不是 main，列表用 ul li 锚定。）
     const newJobRow = page.locator("ul li").filter({
-      hasText: `New job ${jobTitle} is available to grab.`,
+      hasText: `New job "${jobTitle}" is available to grab.`,
     });
     await expect(newJobRow).toBeVisible();
     const newJobRowText = (await newJobRow.textContent()) ?? "";
@@ -1598,7 +1677,8 @@ test.describe.serial("主链路", () => {
     try {
       await expect(page.locator("header h1")).toHaveText("Notifications");
       await expect(page.locator('[aria-current="page"]')).toHaveCount(0);
-      // #1056：带标题的那一行在 390 宽下同样可见。
+      // #1056：带标题的那一行在 390 宽下同样可见（引号写法即 #1184 的
+      // 断言）。#1148：390 宽的引号浏览器验收证据，en 一张。
       await expect(newJobRow).toBeVisible();
       await page.screenshot({
         path: "test-results/worker-1051-notifications-390.png",
@@ -1606,6 +1686,26 @@ test.describe.serial("主链路", () => {
       await page.screenshot({
         path: "test-results/worker-1056-notifications-390.png",
       });
+      await page.screenshot({
+        path: "test-results/worker-1148-notifications-390-en.png",
+      });
+
+      // #1148（票面 Browser check）：切 zh-CN 后同一行用「」括住标题，
+      // 再截一张；switchLang 只提交表单不等跳转，用中文文案断言等页面
+      // 稳定（写法同 #362 / #383 的用例）。
+      const zhNewJobRow = page.locator("ul li").filter({
+        hasText: `新工单「${jobTitle}」可以抢单。`,
+      });
+      await switchLang(page, "zh-CN", "/worker/notifications");
+      await expect(zhNewJobRow).toBeVisible();
+      await page.screenshot({
+        path: "test-results/worker-1148-notifications-390-zh-CN.png",
+      });
+
+      // 切回英文，不把语言偏好漏给后面的用例（error-pages.spec.ts 也会改
+      // worker-1 的 users.lang，见那边的注释）；等英文文案出现再继续。
+      await switchLang(page, "en", "/worker/notifications");
+      await expect(newJobRow).toBeVisible();
     } finally {
       if (originalViewport) {
         await page.setViewportSize(originalViewport);
@@ -4226,6 +4326,19 @@ test.describe.serial("主链路", () => {
       .toBeGreaterThan(0);
   });
 
+  // #1026（票面 Browser check）：Recovery 处理页 /operator/recoveries 的
+  // 财务门禁。operator-2（general，前面 Category 用例已登录）：403 错误页。
+  // finance 的完整处理流程在 #374 用例之后（operator-1 已登录、worker-1
+  // 的 NZ$12.34 欠款还在，#376 的 Payout 才把它扣掉）。
+  test("Recovery 页：general Operator 403（#1026）", async () => {
+    const page = operatorPage!;
+    const response = await page.goto("/operator/recoveries");
+    expect(response?.status()).toBe(403);
+    await expect(
+      page.getByRole("heading", { name: "You don't have access to this page" }),
+    ).toBeVisible();
+  });
+
   // #374（原 #50「Payout 视图：Operator 侧」的 fixme 拆出的只读部分）：
   // 打款页统计卡、空历史与财务门禁。主链路跑到这里恰好一张 Job 已验收
   //（第一张，NZ$120.00，SECURED 全额进 PAYABLE、无 Variation），统计卡
@@ -4262,6 +4375,81 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Payout history" }),
     ).toBeVisible();
     await expect(page.getByText("No payouts yet.")).toBeVisible();
+  });
+
+  // #1026（票面 Browser check）：Recovery 处理页的完整处理流程。夹具给
+  // worker-2 造 NZ$50.00 欠款（worker-1 的 NZ$12.34 是 #334 造的，此刻
+  // 还在，正好当对照行；#376 的 Payout 才把它扣掉）。核销 → 催收中 →
+  // 收回，每步看行上余额与最新处理；全额收回后 worker-2 的行消失，
+  // worker-1 的行还在（页面不是空状态）。夹具把 worker-2 的欠款全额
+  // 清掉，不影响 #376 的 Payout 断言。
+  test("Recovery 页：finance 核销 / 催收中 / 收回，全额后行消失（#1026）", async () => {
+    const page = operatorPage!;
+    // operator-1（finance，#374 用例末已登录）。
+    await repo.appendLedgerEntry({
+      at: new Date(),
+      from: "RECOVERY:worker-2",
+      to: "GUARANTEE",
+      amount: 5000,
+      memo: "Recovery for operator recoveries page (e2e fixture)",
+    });
+
+    await page.goto("/operator/recoveries");
+    // worker-2 的行：欠款 NZ$50.00，最新处理是「—」（没有处理记录）。
+    const row = page.getByRole("row", { name: /Worker 2/ });
+    await expect(row).toBeVisible();
+    await expect(row.getByText("NZ$50.00")).toBeVisible();
+    await expect(row).not.toContainText("Collecting");
+
+    // 核销 20.00：抽屉里填金额与原因 → 提交 → 抽屉关，行余额变
+    // NZ$30.00，最新处理显示 Write-off NZ$20.00 与原因。
+    await row.getByRole("button", { name: "Handle" }).click();
+    const drawer = page.getByRole("dialog");
+    await expect(drawer).toBeVisible();
+    const writeOffForm = drawer.locator("form", {
+      has: page.getByRole("button", { name: "Write off" }),
+    });
+    await writeOffForm.getByLabel("Amount").fill("20.00");
+    await writeOffForm.getByLabel("Reason").fill("Negotiated settlement");
+    await writeOffForm.getByRole("button", { name: "Write off" }).click();
+    await expect(drawer).toBeHidden();
+    await expect(row.getByText("NZ$30.00")).toBeVisible();
+    await expect(row.getByText("Write-off")).toBeVisible();
+    await expect(row.getByText("NZ$20.00")).toBeVisible();
+    await expect(row.getByText("Negotiated settlement")).toBeVisible();
+
+    // 催收中：只标状态不记金额（抽屉里没有金额输入框），余额不变
+    //（NZ$30.00），最新处理变 Collecting 与原因。
+    await row.getByRole("button", { name: "Handle" }).click();
+    const collectingForm = drawer.locator("form", {
+      has: page.getByRole("button", { name: "Mark as collecting" }),
+    });
+    await expect(collectingForm.getByLabel("Amount")).toHaveCount(0);
+    await collectingForm.getByLabel("Reason").fill("Reminder letter sent");
+    await collectingForm
+      .getByRole("button", { name: "Mark as collecting" })
+      .click();
+    await expect(drawer).toBeHidden();
+    await expect(row.getByText("NZ$30.00")).toBeVisible();
+    await expect(row.getByText("Collecting")).toBeVisible();
+    await expect(row.getByText("Reminder letter sent")).toBeVisible();
+
+    // 收回 30.00：全额后 worker-2 的行消失（先断言它还在再断消失）；
+    // worker-1 的行（NZ$12.34）还在，页面不是空状态。
+    await row.getByRole("button", { name: "Handle" }).click();
+    const collectionForm = drawer.locator("form", {
+      has: page.getByRole("button", { name: "Record collection" }),
+    });
+    await collectionForm.getByLabel("Amount").fill("30.00");
+    await collectionForm.getByLabel("Reason").fill("Paid in cash");
+    await collectionForm
+      .getByRole("button", { name: "Record collection" })
+      .click();
+    await expect(drawer).toBeHidden();
+    await expect(row).toHaveCount(0);
+    await expect(
+      page.getByRole("row", { name: /Worker 1/ }).getByText("NZ$12.34"),
+    ).toBeVisible();
   });
 
   // 账号页（#1030，Operator）：Operator 外壳（operator-1，finance）也能
@@ -5151,10 +5339,12 @@ test.describe.serial("主链路", () => {
     ).toHaveCount(2);
     const cards = page.locator("div.grid > div");
     // disputed 的单仍在锁定中（含 #658 带照片发起 Dispute 的那张
-    // NZ$120.00）；欠款已被 #376 的 Payout 扣清：没有「未结 Recovery」这一项。
+    // NZ$120.00；#1182 组织工单照片用例那张 evidenceSubmitted 的
+    // NZ$120.00 也算在内）；欠款已被 #376 的 Payout 扣清：没有「未结
+    // Recovery」这一项。
     await expect(cards).toHaveCount(3);
     await expect(cards.nth(0)).toContainText("Locked in assignments");
-    await expect(cards.nth(0)).toContainText("NZ$1,130.00");
+    await expect(cards.nth(0)).toContainText("NZ$1,250.00");
     await expect(cards.nth(1)).toContainText("Ready for payout");
     await expect(cards.nth(1)).toContainText("NZ$0.00");
     await expect(cards.nth(2)).toContainText("Total paid out");
@@ -5182,7 +5372,7 @@ test.describe.serial("主链路", () => {
     await expect(worker2Cards.nth(0)).toContainText("NZ$360.00");
     await expect(worker2Cards.nth(1)).toContainText("NZ$0.00");
     await expect(worker2Cards.nth(2)).toContainText("NZ$0.00");
-    await expect(worker2.getByText("NZ$1,130.00")).toHaveCount(0);
+    await expect(worker2.getByText("NZ$1,250.00")).toHaveCount(0);
     await expect(worker2.getByText("NZ$107.66")).toHaveCount(0);
     await expect(worker2.getByText("NZ$12.34")).toHaveCount(0);
     await expect(worker2.getByText("No payouts yet.")).toBeVisible();

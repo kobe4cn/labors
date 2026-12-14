@@ -1,4 +1,5 @@
-import { canViewAssignment } from "./assignment-view";
+import { canViewAssignmentNow } from "./assignment-view";
+import { isValidOrgId } from "./ids";
 import { recipientsFor } from "./marketplace/shared";
 import type { Clock, LocalizedText, Notifier, Repository, User } from "./ports";
 
@@ -7,7 +8,9 @@ import type { Clock, LocalizedText, Notifier, Repository, User } from "./ports";
  * Assignment 到 accepted 后只读。纯 TypeScript，不 import react-router
  * 和 drizzle（ADR 0005）；存储走独立的 ChatStore 端口（见 #27 的
  * sandcastle:decided 评论第 4 条）。Organization 的 Member 也能参与
- * （#106）；页面接入在 #105。
+ * （#106），可见性（#1135）与参与者都走 canViewAssignmentNow 的同一条
+ * 成员判断（isValidOrgId + 实时查，不缓存——ADR 0007）；页面接入在
+ * #105。
  */
 
 /** 正文长度上限（UTF-16 码元数）。 */
@@ -114,22 +117,33 @@ export function validateChatBody(input: unknown): string {
 }
 
 /**
+ * 成员关系回调（#106、#1135）：发布该 Job 的 Organization 的 Member
+ * （admin 和 member 都算，每次实时查，不缓存——ADR 0007）。requesterId
+ * 是用户 id 的个人单过不了 isValidOrgId，不查库直接 false。可见性
+ * （canViewAssignmentNow）与参与者判断共用这一个回调，「谁能看 / 谁能
+ * 发」的成员规则全仓只有这一份。
+ */
+function isMemberCallback(
+  repo: ChatDeps["repo"],
+): (orgId: string, userId: string) => Promise<boolean> {
+  return async (orgId, userId) =>
+    isValidOrgId(orgId) &&
+    (await repo.getOrganizationMember(orgId, userId)) !== undefined;
+}
+
+/**
  * 聊天参与者（#106）：双方本人，或发布该 Job 的 Organization 的
- * Member（admin 和 member 都算，每次实时查成员关系，不缓存——
- * ADR 0007）。Operator 不在其中：能看，不能发。
+ * Member。Operator 不在其中：能看，不能发。
  */
 async function isParticipant(
-  repo: ChatDeps["repo"],
+  isMember: (orgId: string, userId: string) => Promise<boolean>,
   user: User,
   assignment: { requesterId: string; workerId: string },
 ): Promise<boolean> {
   if (user.id === assignment.requesterId || user.id === assignment.workerId) {
     return true;
   }
-  return (
-    (await repo.getOrganizationMember(assignment.requesterId, user.id)) !==
-    undefined
-  );
+  return isMember(assignment.requesterId, user.id);
 }
 
 export interface ChatDeps {
@@ -159,6 +173,7 @@ export interface Chat {
 
 export function createChat(deps: ChatDeps): Chat {
   const { clock, repo, store, notifier } = deps;
+  const isMember = isMemberCallback(repo);
 
   return {
     async send(sender, assignmentId, body) {
@@ -167,7 +182,7 @@ export function createChat(deps: ChatDeps): Chat {
       const assignment = await repo.getAssignment(assignmentId);
       if (
         assignment === undefined ||
-        !(await isParticipant(repo, sender, assignment))
+        !(await isParticipant(isMember, sender, assignment))
       ) {
         throw new ChatAccessError();
       }
@@ -226,8 +241,7 @@ export function createChat(deps: ChatDeps): Chat {
       const assignment = await repo.getAssignment(assignmentId);
       if (
         assignment === undefined ||
-        (!canViewAssignment(viewer, assignment) &&
-          !(await isParticipant(repo, viewer, assignment)))
+        !(await canViewAssignmentNow(viewer, assignment, isMember))
       ) {
         throw new ChatAccessError();
       }
