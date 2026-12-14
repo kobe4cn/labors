@@ -7,6 +7,7 @@
 // #393：jobExpiryRule 注入 dueRules 的接线同样在这层测（假 Date 推时间）。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { StripeGatewayOptions } from "../payments/stripe-gateway.server";
 import { SMS_ENV_VARS } from "../sms/sms-sender.server";
 import type { InMemoryDisputeStore } from "./dispute";
 import { FakeNotifier, InMemoryRepository } from "./fakes";
@@ -33,8 +34,10 @@ const state = vi.hoisted(() => ({
   instantWraps: [] as unknown[],
   disputeStores: [] as InMemoryDisputeStore[],
   // #1010：createStripeGateway 收到的 secret key（按调用顺序）；
+  // #1451：同一次调用收到的可选项（apiBase 在里面），下标与 stripeKeys 对应；
   // stripeStub 置值时工厂返回它，否则委托真适配器（构造不联网）。
   stripeKeys: [] as string[],
+  stripeOptions: [] as (StripeGatewayOptions | undefined)[],
   stripeStub: undefined as PaymentGateway | undefined,
 }));
 
@@ -90,6 +93,7 @@ vi.mock("../db/postgres-dispute-store", async () => {
 });
 
 // #1010：Stripe 适配器工厂换成记录调用的替身：记下传入的 secret key；
+// #1451：第二个参数（可选的 apiBase）也记下来、原样透传给真工厂；
 // 用例置了 stripeStub 就返回它（断言 Marketplace 真的用这个网关收款），
 // 没置就委托真工厂（构造不联网，charge / payout 直接抛「不支持」）。
 // 绝不发真实 Stripe 请求：要调 createPaymentIntent 的用例都必须置替身。
@@ -98,9 +102,13 @@ vi.mock("../payments/stripe-gateway.server", async (importOriginal) => {
     await importOriginal<typeof import("../payments/stripe-gateway.server")>();
   return {
     ...actual,
-    createStripeGateway: (secretKey: string) => {
+    createStripeGateway: (
+      secretKey: string,
+      options: StripeGatewayOptions = {},
+    ) => {
       state.stripeKeys.push(secretKey);
-      return state.stripeStub ?? actual.createStripeGateway(secretKey);
+      state.stripeOptions.push(options);
+      return state.stripeStub ?? actual.createStripeGateway(secretKey, options);
     },
   };
 });
@@ -214,6 +222,7 @@ beforeEach(() => {
   state.instantWraps = [];
   state.disputeStores = [];
   state.stripeKeys = [];
+  state.stripeOptions = [];
   state.stripeStub = undefined;
   stubEmptySmsEnv();
   stubStripeEnv();
@@ -241,15 +250,16 @@ function stubFakeSmsEnv(): void {
   vi.stubEnv("AWS_SMS_ORIGINATION_IDENTITY", "test-pool");
 }
 
-// #1010：网关与收款开关读 STRIPE_*。四个变量都 stub 成空串（写法同
+// #1010：网关与收款开关读 STRIPE_*。五个变量都 stub 成空串（写法同
 // stubEmptySmsEnv）——留 undefined 的话真模块会 loadEnvFile 读宿主机
-// .env，开发者本地配过 key 就会让「生产没配」的用例翻车。要配的用例
-// 自己再 stub 成假值。
+// .env，开发者本地配过 key（或 #1451 的 STRIPE_API_BASE）就会让「生产
+// 没配」的用例翻车。要配的用例自己再 stub 成假值。
 function stubStripeEnv(): void {
   vi.stubEnv("STRIPE_SECRET_KEY", "");
   vi.stubEnv("STRIPE_PUBLISHABLE_KEY", "");
   vi.stubEnv("STRIPE_WEBHOOK_SECRET", "");
   vi.stubEnv("STRIPE_ALLOW_TEST_KEYS", "");
+  vi.stubEnv("STRIPE_API_BASE", "");
 }
 
 describe("getServerMarketplace", () => {
@@ -736,6 +746,101 @@ describe("getServerMarketplace", () => {
       },
     ]);
   });
+});
+
+// #1451：生产建 Stripe 网关时读可选的 STRIPE_API_BASE，经 parseApiBaseUrl
+// （app/config/api-base-url.ts）校验后作为 apiBase 传给 createStripeGateway。
+// 启动判定用的是同一个函数、同样先去首尾空白，所以启动放行的值这里不会
+// 抛错；不合规时建网关就抛错——带密钥的请求不能发到没校验过的地址。
+describe("Stripe API 地址 STRIPE_API_BASE 的接线（#1451）", () => {
+  /** 报错的完整固定文案：在这里写死，不从实现 import——否则等值比较是空过。 */
+  const REQUIREMENT =
+    "STRIPE_API_BASE 必须是 https:// 地址或本机 http 地址" +
+    "（http://127.0.0.1 或 http://localhost），不带路径、查询、片段和用户名";
+  /** 不合规用例的值里的标记：出现在报错里就算回显。 */
+  const MARKER = "api-base-marker-1451.example";
+
+  it.each([
+    ["https 地址", "https://api.stripe.com", "https:", "api.stripe.com", ""],
+    ["本机 127.0.0.1", "http://127.0.0.1:4010", "http:", "127.0.0.1", "4010"],
+    ["本机 localhost", "http://localhost:4010", "http:", "localhost", "4010"],
+  ])(
+    "生产配了 %s：值先去掉首尾空白、经 parseApiBaseUrl 校验后作为 apiBase 传给 createStripeGateway",
+    async (_label, raw, protocol, hostname, port) => {
+      state.production = true;
+      stubFakeSmsEnv();
+      vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+      // 首尾带空白：启动判定先去空白再判，运行时读取也要一样，启动放行的
+      // 值才不会在建网关时抛错。
+      vi.stubEnv("STRIPE_API_BASE", ` ${raw}\n`);
+      const mod = await import("./marketplace.server");
+
+      mod.getServerPaymentGateway();
+
+      expect(state.stripeKeys).toEqual(["sk_live_fake"]);
+      expect(state.stripeOptions).toHaveLength(1);
+      const apiBase = state.stripeOptions[0]?.apiBase;
+      if (!(apiBase instanceof URL)) {
+        throw new Error("期望 createStripeGateway 收到 parseApiBaseUrl 解析出的 URL");
+      }
+      expect(apiBase.protocol).toBe(protocol);
+      expect(apiBase.hostname).toBe(hostname);
+      expect(apiBase.port).toBe(port);
+    },
+  );
+
+  // 「不配」和「空串」在读环境变量那一步（readStripeEnv）都得到 undefined，
+  // 走的是同一条路径，所以这里只测空串和只有空白。
+  it.each([
+    ["空串", ""],
+    ["只有空白", "  \n\t "],
+  ])(
+    "生产的 STRIPE_API_BASE 是%s：按没配算，apiBase 是 undefined（SDK 用官方地址）",
+    async (_label, raw) => {
+      state.production = true;
+      stubFakeSmsEnv();
+      vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+      vi.stubEnv("STRIPE_API_BASE", raw);
+      const mod = await import("./marketplace.server");
+
+      mod.getServerPaymentGateway();
+
+      expect(state.stripeKeys).toEqual(["sk_live_fake"]);
+      expect(state.stripeOptions).toHaveLength(1);
+      expect(state.stripeOptions[0]?.apiBase).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ["非本机的 http 地址", `http://${MARKER}`],
+    ["带路径", `https://${MARKER}/v1`],
+    ["带 userinfo", `https://user@${MARKER}`],
+  ])(
+    "生产配了不合规的地址（%s）：建网关抛错，文案逐字是固定文案（点名变量、不回显值），不建 Stripe 客户端",
+    async (_label, raw) => {
+      state.production = true;
+      stubFakeSmsEnv();
+      vi.stubEnv("STRIPE_SECRET_KEY", "sk_live_fake");
+      vi.stubEnv("STRIPE_API_BASE", raw);
+      const mod = await import("./marketplace.server");
+
+      let caught: unknown;
+      try {
+        mod.getServerPaymentGateway();
+      } catch (error) {
+        caught = error;
+      }
+      if (!(caught instanceof Error)) {
+        throw new Error("期望建 Stripe 网关时抛出 Error");
+      }
+      expect(caught.message).toBe(REQUIREMENT);
+      expect(caught.message).not.toContain(MARKER);
+
+      // 工厂一次都没被调到：Stripe 客户端没建，没有请求发出去。
+      expect(state.stripeKeys).toEqual([]);
+      expect(state.stripeOptions).toEqual([]);
+    },
+  );
 });
 
 describe("isPaymentGatewayAvailable（打回 3：动钱入口的开关）", () => {
