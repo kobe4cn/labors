@@ -1,12 +1,16 @@
-// /operator/disputes/:assignmentId 的 loader 契约（#1211，Dispute 7b/10）：
-// 运营后台的只读 Dispute 证据页。两种权限的 Operator 都放行（ADR 0006：
-// 非资金功能不区分档位），权限列空值 / 脏值也放行；未登录 302 到登录页、
-// Worker / Requester 403（页面与 .data 请求都挡）；id 不存在或形状非法
-//（控制字符、反斜杠、空串、超长串）404 而不是 500——必须先查
-// Assignment，查不到就返回，不能让 %00 进 chat store。区块内容的拼装
-// 口径在 app/operator/dispute-evidence.test.ts，这里只测路由接线。
+// /operator/disputes/:assignmentId 的 loader / action 契约（#1211，Dispute
+// 7b/10；#1293 加资金类裁决 action）：运营后台的 Dispute 证据页。两种
+// 权限的 Operator 都放行（ADR 0006：非资金功能不区分档位），权限列空值 /
+// 脏值也放行；未登录 302 到登录页、Worker / Requester 403（页面与 .data
+// 请求都挡）；id 不存在或形状非法（控制字符、反斜杠、空串、超长串）404
+// 而不是 500——必须先查 Assignment，查不到就返回，不能让 %00 进 chat
+// store。#1293 的 action：general / finance 都能提交资金类裁决，检查顺序
+// 固定（跨站 → 权限 → 表单 → core），拒绝路径一律不写库；提交只留痕、
+// 不动账本。区块内容的拼装口径在
+// app/operator/dispute-evidence.test.ts，这里只测路由接线。
 // mock 写法照 app/routes/operator.disputes.test.ts，chat 照
-// app/routes/assignments.$assignmentId.chat.test.ts。
+// app/routes/assignments.$assignmentId.chat.test.ts，action 照
+// app/routes/operator.recoveries.test.ts。
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Route } from "./+types/operator.disputes.$assignmentId";
@@ -17,6 +21,7 @@ import type { Assignment, LocalizedText } from "../core/ports";
 import {
   controlChars,
   emptyAndLong,
+  nonAsciiLookalikes,
   slashBackslash,
 } from "../test/malicious-inputs";
 
@@ -38,13 +43,21 @@ vi.mock("../db/repository.server", async () => {
 });
 
 // marketplace.server 拉进 Postgres 连接池、SMS、Stripe 等依赖，mock 成
-// 只提供 getServerDisputes：内存 fake 组装（与生产同构：单例、与
-// marketplace 共用 repo）。
+// 只提供 getServerDisputes 与 getServerMarketplace：内存 fake 组装（与
+// 生产同构：单例、与 marketplace 共用 repo；#1293 的 action 经
+// commandsFor 需要两者）。
 vi.mock("../core/marketplace.server", async () => {
   const { createDisputes, InMemoryDisputeStore } = await import(
     "../core/dispute"
   );
-  const { FakeClock, InMemoryPhotoStore } = await import("../core/fakes");
+  const { createMarketplace } = await import("../core/marketplace");
+  const {
+    FakeClock,
+    FakeNotifier,
+    FakePaymentGateway,
+    FakeSmsSender,
+    InMemoryPhotoStore,
+  } = await import("../core/fakes");
   return {
     getServerDisputes: () => {
       const repo = state.repo!;
@@ -55,6 +68,15 @@ vi.mock("../core/marketplace.server", async () => {
         photos: new InMemoryPhotoStore(),
       });
     },
+    getServerMarketplace: () =>
+      createMarketplace({
+        clock: new FakeClock(new Date()),
+        repo: state.repo!,
+        payments: new FakePaymentGateway(),
+        notifier: new FakeNotifier(),
+        photos: new InMemoryPhotoStore(),
+        sms: new FakeSmsSender(),
+      }),
   };
 });
 
@@ -285,6 +307,10 @@ describe("/operator/disputes/:assignmentId loader：权限门禁", () => {
     expect(data.status).toBe("disputed");
     expect(data.evidence?.note).toBe("Redone as requested.");
     expect(data.rejections).toHaveLength(2);
+    // 可提交状态（disputed 且未裁决）：表单下发，拆分基数是 Job 价格
+    //（没有 Variation）。
+    expect(data.canSubmitVerdict).toBe(true);
+    expect(data.splitBase).toBe(22_000);
   });
 
   // 验收补（#1211）：loader 的格式化与照片 src 在路由层断言——拼装层
@@ -472,5 +498,484 @@ describe("/operator/disputes/:assignmentId loader：404", () => {
     );
 
     expect((caught as { init?: ResponseInit }).init?.status).toBe(404);
+  });
+});
+
+/** 资金类裁决表单（#1293）：默认选拆分并带合法百分比。 */
+function verdictForm(
+  fields: { intent?: string; workerPercent?: string; omitPercent?: boolean } = {},
+): FormData {
+  const form = new FormData();
+  form.set("intent", fields.intent ?? "split");
+  if (!fields.omitPercent) {
+    form.set("workerPercent", fields.workerPercent ?? "30");
+  }
+  return form;
+}
+
+describe("/operator/disputes/:assignmentId action：提交资金类裁决（#1293）", () => {
+  /** action 的请求参数：POST 表单，Origin 默认同站（写法同 operator.recoveries）。 */
+  function actionArgs(
+    assignmentId: string,
+    body: BodyInit,
+    headers: Record<string, string> = {},
+    options: { url?: string; noOrigin?: boolean } = {},
+  ): Route.ActionArgs {
+    const base: Record<string, string> = options.noOrigin
+      ? {}
+      : { Origin: "http://x" };
+    return {
+      request: new Request(
+        options.url ?? `http://x/operator/disputes/${assignmentId}`,
+        { method: "post", body, headers: { ...base, ...headers } },
+      ),
+      params: { assignmentId },
+      context: {},
+    } as Route.ActionArgs;
+  }
+
+  async function generalCookie(): Promise<string> {
+    return createOperator("operator-2", "+64210000005", "general");
+  }
+
+  async function financeCookie(): Promise<string> {
+    return createOperator("operator-1", "+64210000004", "finance");
+  }
+
+  /** 提交只留痕（ADR 0004）：成功与拒绝路径账本都必须原样。 */
+  async function expectLedgerUnchanged(
+    before: Awaited<ReturnType<InMemoryRepository["listLedgerEntries"]>>,
+  ): Promise<void> {
+    expect(await state.repo!.listLedgerEntries()).toEqual(before);
+  }
+
+  /** 当前 Dispute 记录（经 mocked 的 getServerDisputes）。 */
+  async function disputeRecord(assignmentId: string) {
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    return getServerDisputes().get(assignmentId);
+  }
+
+  it("general 提交全付 Worker：302 回本页，留痕待财务确认，账本不变、Assignment 仍 disputed", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(assignmentId, verdictForm({ intent: "payWorker" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect(response).toBeInstanceOf(Response);
+    expect((response as Response).status).toBe(302);
+    expect((response as Response).headers.get("Location")).toBe(
+      `/operator/disputes/${assignmentId}`,
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+    const assignment = (await state.repo!.getAssignment(assignmentId))!;
+    expect(assignment.status).toBe("disputed");
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+    expect(record?.workerBps).toBeUndefined();
+    expect(record?.submittedBy).toBe("operator-2");
+    expect(record?.confirmedAt).toBeUndefined();
+    // 提交后 loader 再看：待财务确认，表单不再下发。
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+    expect(data.ruling.status).toBe("pendingFinance");
+    expect(data.ruling.verdictKind).toBe("payWorker");
+    expect(data.canSubmitVerdict).toBe(false);
+  });
+
+  it("finance 提交全退 Requester：同样只留痕（提交不区分权限，确认才归财务）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await financeCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "refundRequester", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("refundRequester");
+    expect(record?.submittedBy).toBe("operator-1");
+    expect(record?.confirmedAt).toBeUndefined();
+    const assignment = (await state.repo!.getAssignment(assignmentId))!;
+    expect(assignment.status).toBe("disputed");
+  });
+
+  it("general 提交按比例拆分：workerBps 记下换算值（12.34 → 1234），账本不变", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const response = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ workerPercent: "12.34" }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((response as Response).status).toBe(302);
+    await expectLedgerUnchanged(ledgerBefore);
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("split");
+    expect(record?.workerBps).toBe(1_234);
+    // loader 下发同样的比例。
+    const data = await route.loader(
+      loaderArgs(assignmentId, { Cookie: cookie }),
+    );
+    expect(data.ruling.workerBps).toBe(1_234);
+  });
+
+  const invalidPercents: Array<[string, string]> = [
+    ["空串", ""],
+    ["只有空白", "   "],
+    ["非数字", "abc"],
+    ["0（应改用全退）", "0"],
+    ["0.00（等于 0）", "0.00"],
+    ["100（应改用全付）", "100"],
+    ["100.00（等于 100）", "100.00"],
+    ["负数", "-1"],
+    ["超出上限", "100.01"],
+    ["三位小数", "1.234"],
+    ["全角数字", "３０"],
+    ["全角小数点", "３０．５"],
+  ];
+
+  it.each(invalidPercents)(
+    "百分比不合法（%s）：400 带回填，不写库",
+    async (_label, value) => {
+      const { route } = await loadRoute();
+      const assignmentId = await seedDisputedAssignment();
+      const cookie = await generalCookie();
+      const ledgerBefore = await state.repo!.listLedgerEntries();
+
+      const result = await route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ workerPercent: value }),
+          { Cookie: cookie },
+        ),
+      );
+
+      expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+      expect(
+        (result as { data?: { error?: string } }).data?.error,
+      ).toBe("invalid_percent");
+      expect(
+        (result as { data?: { echo?: { intent?: string; workerPercent?: string } } })
+          .data?.echo,
+      ).toEqual({ intent: "split", workerPercent: value });
+      await expectLedgerUnchanged(ledgerBefore);
+      // 不进 core：连 Dispute 记录都不建。
+      expect(await disputeRecord(assignmentId)).toBeUndefined();
+    },
+  );
+
+  it.each(
+    [...controlChars, ...nonAsciiLookalikes, ...emptyAndLong].map(
+      ({ label, value }) => [label, value] as const,
+    ),
+  )("workerPercent 恶意输入（%s）：400，不写库", async (_label, value) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(assignmentId, verdictForm({ workerPercent: value }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+  });
+
+  it("workerPercent 是 File 值：400，不写库（表单层的 nonStrings 对应物）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const form = new FormData();
+    form.set("intent", "split");
+    form.set(
+      "workerPercent",
+      new File(["30"], "pct.txt", { type: "text/plain" }),
+    );
+
+    const result = await route.action(
+      actionArgs(assignmentId, form, { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(
+      (result as { data?: { error?: string } }).data?.error,
+    ).toBe("invalid_percent");
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+  });
+
+  it("workerPercent 重复键：400，不写库", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+    const form = new FormData();
+    form.set("intent", "split");
+    form.append("workerPercent", "30");
+    form.append("workerPercent", "30");
+
+    const result = await route.action(
+      actionArgs(assignmentId, form, { Cookie: cookie }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+  });
+
+  it.each([
+    ["rework（DB 约束允许但不属三种资金类，路由层挡住不进 core 的转调）", "rework"],
+    ["空串", ""],
+    ["大小写变体", "PayWorker"],
+  ])("intent 是 %s：400 invalid_kind，不写库", async (_label, intent) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent, omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(400);
+    expect(
+      (result as { data?: { error?: string } }).data?.error,
+    ).toBe("invalid_kind");
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+    // rework 尤其不能被转调成打回：Assignment 仍是 disputed。
+    const assignment = (await state.repo!.getAssignment(assignmentId))!;
+    expect(assignment.status).toBe("disputed");
+  });
+
+  it("缺 intent 字段、intent 重复键：同样 400 invalid_kind，不写库", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const missing = new FormData();
+    missing.set("workerPercent", "30");
+    const first = await route.action(
+      actionArgs(assignmentId, missing, { Cookie: cookie }),
+    );
+    expect((first as { init?: ResponseInit }).init?.status).toBe(400);
+
+    const duplicated = new FormData();
+    duplicated.append("intent", "split");
+    duplicated.append("intent", "split");
+    duplicated.set("workerPercent", "30");
+    const second = await route.action(
+      actionArgs(assignmentId, duplicated, { Cookie: cookie }),
+    );
+    expect((second as { init?: ResponseInit }).init?.status).toBe(400);
+
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+  });
+
+  it("已提交过再提交（终局）：409 conflict 带回填，原裁决保留", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    await route.action(
+      actionArgs(assignmentId, verdictForm({ intent: "payWorker" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    const result = await route.action(
+      actionArgs(
+        assignmentId,
+        verdictForm({ intent: "refundRequester", omitPercent: true }),
+        { Cookie: cookie },
+      ),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    const payload = (
+      result as { data?: { error?: string; echo?: { intent?: string } } }
+    ).data;
+    expect(payload?.error).toBe("conflict");
+    expect(payload?.echo?.intent).toBe("refundRequester");
+    const record = await disputeRecord(assignmentId);
+    expect(record?.verdictKind).toBe("payWorker");
+  });
+
+  it("Assignment 已不是 disputed（Rework 后转 rejected）：409 conflict，裁决字段仍空", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const { getServerDisputes } = await import("../core/marketplace.server");
+    await getServerDisputes().orderRework("operator-1", assignmentId);
+
+    const result = await route.action(
+      actionArgs(assignmentId, verdictForm({ intent: "payWorker" }), {
+        Cookie: cookie,
+      }),
+    );
+
+    expect((result as { init?: ResponseInit }).init?.status).toBe(409);
+    expect(
+      (result as { data?: { error?: string; echo?: { intent?: string } } })
+        .data?.error,
+    ).toBe("conflict");
+    const record = await disputeRecord(assignmentId);
+    expect(record?.reworkOrderedAt).toBeDefined();
+    expect(record?.verdictKind).toBeUndefined();
+  });
+
+  it("未登录 POST：302 到登录页，不写库", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const caught = await catchThrown(() =>
+      route.action(actionArgs(assignmentId, verdictForm())),
+    );
+
+    expect(caught).toBeInstanceOf(Response);
+    expect((caught as Response).status).toBe(302);
+    expect((caught as Response).headers.get("Location")).toMatch(
+      /^\/login\?redirectTo=/,
+    );
+    await expectLedgerUnchanged(ledgerBefore);
+  });
+
+  it.each(
+    (
+      [
+        ["Worker", () => loginExisting("worker-1")],
+        ["Requester", () => loginExisting("requester-1")],
+      ] as Array<[string, () => Promise<string>]>
+    ).flatMap(([label, login]) =>
+      [PAGE_URL, DATA_URL].map(
+        (url) => [label, url, login] as const,
+      ),
+    ),
+  )("%s POST %s：403，不写库", async (label, url, login) => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await login();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "payWorker" }),
+          { Cookie: cookie },
+          { url: `http://x/operator/disputes/${assignmentId}${url === DATA_URL ? ".data" : ""}` },
+        ),
+      ),
+    );
+
+    expect((caught as { init?: ResponseInit }).init?.status).toBe(403);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+  });
+
+  it("跨站 POST（外站 Origin）：抛出 403，不写库", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+    const ledgerBefore = await state.repo!.listLedgerEntries();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "payWorker" }),
+          { Cookie: cookie, Origin: "https://evil.example" },
+        ),
+      ),
+    );
+
+    // 403 是 throw 给 ErrorBoundary 的，不是 return。
+    expect((caught as Response).status).toBe(403);
+    await expectLedgerUnchanged(ledgerBefore);
+    expect(await disputeRecord(assignmentId)).toBeUndefined();
+  });
+
+  it("只带外站 Referer（无 Origin）的 POST：同样抛出 403，不写库", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "payWorker" }),
+          { Cookie: cookie, Referer: "https://evil.example/x" },
+          { noOrigin: true },
+        ),
+      ),
+    );
+
+    expect((caught as Response).status).toBe(403);
+  });
+
+  it("不带任何来源头的 POST：403，不写库", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+    const cookie = await generalCookie();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(
+          assignmentId,
+          verdictForm({ intent: "payWorker" }),
+          { Cookie: cookie },
+          { noOrigin: true },
+        ),
+      ),
+    );
+
+    expect((caught as Response).status).toBe(403);
+  });
+
+  it("未登录 + 外站 Origin 的 POST：403 而不是 302（跨站检查在权限之前）", async () => {
+    const { route } = await loadRoute();
+    const assignmentId = await seedDisputedAssignment();
+
+    const caught = await catchThrown(() =>
+      route.action(
+        actionArgs(assignmentId, verdictForm(), {
+          Origin: "https://evil.example",
+        }),
+      ),
+    );
+
+    expect((caught as Response).status).toBe(403);
   });
 });

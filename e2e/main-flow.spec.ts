@@ -4607,6 +4607,70 @@ test.describe.serial("主链路", () => {
     ).toHaveAttribute("href", `/operator/disputes/${disputeAssignmentId}`);
   });
 
+  // #1293（票面 Browser check）：证据页的资金类裁决表单。此刻这张单是
+  // escalate 回 disputed、仍未裁决的形态（reworkOrderedAt 有值）：表单
+  // 出现、带 Rework 提示；选「按比例拆分」输全角 ３０ 提交报错且状态仍
+  // 未裁决；改输 30 出现三行预览（基数 NZ$120.00，Worker 30% → NZ$36.00
+  // + Requester NZ$84.00 = 基数），提交后变「待财务确认」、表单消失。
+  // 提交只留痕（Assignment 保持 disputed），operator-2 复用登录会话。
+  test("证据页资金类裁决表单：拆分校验、预览、提交后待财务确认（#1293）", async () => {
+    const page = operatorPage!;
+    await page.goto(`/operator/disputes/${disputeAssignmentId}`);
+
+    const rulingCard = page
+      .getByRole("heading", { name: "Ruling status" })
+      .locator("..");
+    await expect(rulingCard.getByText("Not ruled")).toBeVisible();
+    await expect(
+      rulingCard.getByText("This dispute was sent back for rework before"),
+    ).toBeVisible();
+    for (const option of [
+      "Pay worker in full",
+      "Refund requester in full",
+      "Split by percentage",
+    ]) {
+      await expect(
+        rulingCard.getByRole("radio", { name: option }),
+      ).toBeVisible();
+    }
+
+    // 全角 ３０ 提交：字段错误就近显示，状态仍是未裁决、表单还在。
+    await rulingCard
+      .getByRole("radio", { name: "Split by percentage" })
+      .check();
+    await rulingCard.getByLabel("Worker share (%)").fill("３０");
+    await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+    await expect(
+      rulingCard.getByText(
+        "Enter the worker share as a percentage between 0 and 100",
+      ),
+    ).toBeVisible();
+    await expect(rulingCard.getByText("Not ruled")).toBeVisible();
+
+    // 改输合法的 30：三行预览出现，两边之和等于基数（Job 价格 12000 分）。
+    await rulingCard.getByLabel("Worker share (%)").fill("30");
+    await expect(rulingCard.getByText("Split base")).toBeVisible();
+    await expect(rulingCard.getByText("NZ$120.00")).toBeVisible();
+    await expect(rulingCard.getByText("Worker receives")).toBeVisible();
+    await expect(rulingCard.getByText("NZ$36.00")).toBeVisible();
+    await expect(rulingCard.getByText("Refunded to requester")).toBeVisible();
+    await expect(rulingCard.getByText("NZ$84.00")).toBeVisible();
+
+    // 提交后 PRG 回本页：待财务确认 + 裁决内容行（拆分 · Worker 份额
+    // 30%），表单消失。
+    await rulingCard.getByRole("button", { name: "Submit ruling" }).click();
+    await expect(
+      rulingCard.getByText("Pending finance confirmation"),
+    ).toBeVisible();
+    await expect(
+      rulingCard.getByText("Split by percentage · Worker share 30%"),
+    ).toBeVisible();
+    await expect(
+      rulingCard.getByRole("button", { name: "Submit ruling" }),
+    ).toHaveCount(0);
+    await expect(rulingCard.getByRole("radio")).toHaveCount(0);
+  });
+
   // #658：/photos/:ref 认得 Dispute 记录里的说明照片，按 Assignment 可见性
   // 放行。第二张 Job 是两次打回自动进的 Dispute（没有记录），这里另开一张：
   // 打回一次后 worker-1 带照片发起 Dispute（夹具走真实命令层），照片只在

@@ -1,43 +1,61 @@
 // /operator/disputes/:assignmentId（#1211，Dispute 7b/10；#1212 加裁决
-// 状态区块）：运营后台的只读 Dispute 证据页，展示这单 Assignment 的
-// 裁决状态——未裁决 / 待财务确认 / 已结案 / 已要求 Rework，有裁决的三种
-// 状态带提交人与确认人——以及历史：完工证据、每次打回（含打回时的完工
-// 照片快照）、全部 Variation、Dispute 说明与照片、聊天记录（时间顺序，
-// 空时显示空态）。历史区块只有本页：Dispute 说明与聊天显示原文，译文
-// 接入在 #810。裁决表单在 #429。数据拼装在
+// 状态区块；#1293 加资金类裁决表单）：运营后台的 Dispute 证据页，展示
+// 这单 Assignment 的裁决状态——未裁决 / 待财务确认 / 已结案 / 已要求
+// Rework，有裁决的三种状态带提交人与确认人——以及历史：完工证据、每次
+// 打回（含打回时的完工照片快照）、全部 Variation、Dispute 说明与照片、
+// 聊天记录（时间顺序，空时显示空态）。历史区块只有本页：Dispute 说明与
+// 聊天显示原文，译文接入在 #810。数据拼装在
 // app/operator/dispute-evidence.ts；照片经 /photos/<ref> 放行（Operator
-// 已在 photos 路由的授权分支里）。只读页面：不导出 action。
+// 已在 photos 路由的授权分支里）。可提交状态（disputed 且未裁决）时
+// 裁决区块里有资金类裁决表单（全付 Worker / 全退 Requester / 按比例
+// 拆分），general 和 finance 都能提交（#22 决定 2A）；提交只留痕、不动
+// 账本，确认才写账（后续子票）。
 // 普通运营和财务都放行（ADR 0006：非资金功能不区分档位）；布局 loader
 // 虽然也调了 requireOperator，但两个 loader 并行执行，本页必须自己挡。
-import { data, Link, useLoaderData } from "react-router";
+import { useState } from "react";
+import {
+  data,
+  Form,
+  Link,
+  redirect,
+  useActionData,
+  useLoaderData,
+  useNavigation,
+} from "react-router";
 import type { Route } from "./+types/operator.disputes.$assignmentId";
 
 import { requireOperator } from "../auth/session.server";
+import type { DisputeVerdictKind } from "../core/dispute";
 import type { AssignmentStatus, VariationStatus } from "../core/ports";
-import { getServerDisputes } from "../core/marketplace.server";
+import { commandsFor } from "../auth/commands";
+import {
+  getServerDisputes,
+  getServerMarketplace,
+} from "../core/marketplace.server";
 import { getServerChat } from "../core/chat.server";
 import { getServerRepository } from "../db/repository.server";
-import { t, userNameKey } from "../i18n";
+import { t, userNameKey, type Lang } from "../i18n";
 import { formatDateTime } from "../i18n/datetime";
 import { getLang } from "../i18n/lang.server";
 import { formatNzd } from "../i18n/money";
 import { loadDisputeEvidence } from "../operator/dispute-evidence";
-import type { DisputeRulingStatus } from "../operator/dispute-evidence";
+import {
+  canSubmitVerdict,
+  parseWorkerPercent,
+  splitPreview,
+} from "../operator/dispute-verdict-form";
+import { readFormData } from "../form.server";
+import { rejectCrossSitePost } from "../http.server";
+import { singleString } from "../operator/category-form";
+import { Alert } from "../ui/alert";
+import { Button } from "../ui/button";
 import { Card, CardTitle } from "../ui/card";
 import { EmptyState } from "../ui/empty-state";
+import { Field, Input } from "../ui/field";
 import { PageHeader } from "../ui/page-header";
 import { StatusBadge } from "../ui/status-badge";
 
 type PhotoView = { src: string };
-
-/** loader 下发给组件的裁决状态区块（人名与时间已在服务端拼好）。 */
-type RulingRow = {
-  status: DisputeRulingStatus;
-  submittedBy: string | null;
-  submittedAt: string | null;
-  confirmedBy: string | null;
-  confirmedAt: string | null;
-};
 
 /** loader 下发给组件的一次打回（日期已格式化成串，不下发 Date）。 */
 type RejectionRow = {
@@ -61,6 +79,21 @@ type ChatRow = {
   sender: string;
   body: string;
   sentAt: string;
+};
+
+/** action 回显给表单的回填值（400 / 409 后保留用户输入，写法同 jobs/new）。 */
+type VerdictFormEcho = {
+  intent: string;
+  workerPercent: string;
+};
+
+/** action 的错误键：只有这几个字典键有对应文案，组件按键取文案。 */
+type VerdictFormError = "invalid_kind" | "invalid_percent" | "conflict";
+
+/** action 返回给组件的数据：错误键加可回填的用户输入。 */
+type VerdictFormResult = {
+  error: VerdictFormError;
+  echo?: VerdictFormEcho;
 };
 
 export async function loader({ request, params }: Route.LoaderArgs) {
@@ -90,6 +123,9 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     id === undefined ? null : t(lang, userNameKey(id));
   const formattedAt = (at: Date | undefined): string | null =>
     at === undefined ? null : formatDateTime(at, lang);
+  // 表单只在「disputed 且未裁决」时出现；拆分基数读不到（脏数据）时
+  // 也不出（不拿 undefined 算账），页面其余区块照常。
+  const canSubmit = canSubmitVerdict(evidence.status, evidence.ruling.status);
   return {
     lang,
     assignmentId: evidence.assignmentId,
@@ -97,11 +133,16 @@ export async function loader({ request, params }: Route.LoaderArgs) {
     status: evidence.status,
     ruling: {
       status: evidence.ruling.status,
+      reworkOrdered: evidence.ruling.reworkOrdered,
       submittedBy: personName(evidence.ruling.submittedBy),
       submittedAt: formattedAt(evidence.ruling.submittedAt),
       confirmedBy: personName(evidence.ruling.confirmedBy),
       confirmedAt: formattedAt(evidence.ruling.confirmedAt),
+      verdictKind: evidence.ruling.verdictKind ?? null,
+      workerBps: evidence.ruling.workerBps ?? null,
     },
+    canSubmitVerdict: canSubmit,
+    splitBase: evidence.splitBase ?? null,
     evidence:
       evidence.evidence === undefined
         ? null
@@ -144,6 +185,288 @@ export function meta({ loaderData }: Route.MetaArgs) {
   return [
     { title: t(loaderData?.lang ?? "en", "operator.disputeEvidence.metaTitle") },
   ];
+}
+
+/** 资金类裁决表单的三个选项（Rework 选项与「确认」按钮在后续子票）。 */
+const MONEY_KINDS = ["payWorker", "refundRequester", "split"] as const;
+
+/** action 的错误键全集（组件按 includes 防御序列化后的 actionData）。 */
+const FORM_ERRORS: readonly VerdictFormError[] = [
+  "invalid_kind",
+  "invalid_percent",
+  "conflict",
+];
+
+/** actionData 过了序列化，防御性读取：键外值回落到无提示，不让页面 500（同 operator.recoveries #226）。 */
+function verdictFormResultOf(actionData: unknown): VerdictFormResult | undefined {
+  if (typeof actionData !== "object" || actionData === null) {
+    return undefined;
+  }
+  if (!("error" in actionData) || typeof actionData.error !== "string") {
+    return undefined;
+  }
+  const raw = actionData as { error: string; echo?: unknown };
+  if (!(FORM_ERRORS as readonly string[]).includes(raw.error)) {
+    return undefined;
+  }
+  let echo: VerdictFormEcho | undefined;
+  if ("echo" in raw && typeof raw.echo === "object" && raw.echo !== null) {
+    const candidate = raw.echo as { intent?: unknown; workerPercent?: unknown };
+    if (
+      typeof candidate.intent === "string" &&
+      typeof candidate.workerPercent === "string"
+    ) {
+      echo = { intent: candidate.intent, workerPercent: candidate.workerPercent };
+    }
+  }
+  return { error: raw.error as VerdictFormError, echo };
+}
+
+export async function action({ request, params }: Route.ActionArgs) {
+  // 检查顺序固定：跨站 → 权限 → 表单 → core，任何拒绝都发生在写库之前
+  //（写法同 operator.recoveries）。403 要 throw 交给 root ErrorBoundary：
+  // return 裸 Response 会变成 actionData，组件里取属性就 500（#226）。
+  const forbidden = rejectCrossSitePost(request);
+  if (forbidden) {
+    throw forbidden;
+  }
+  // general 和 finance 都能提交资金类裁决（#22 决定 2A，ADR 0006 的确认
+  // 才归财务）；requireOperator 不传 permission。真正的门禁是命令层与
+  // core 的状态检查，不靠隐藏表单。
+  const user = await requireOperator(request);
+  const form = await readFormData(request);
+  // intent 值严格相等且恰好一个：空串、大小写变体、File、重复键一律 400。
+  const intents = form.getAll("intent");
+  const rawIntent = intents.length === 1 ? intents[0] : undefined;
+  const kind =
+    rawIntent === "payWorker" ||
+    rawIntent === "refundRequester" ||
+    rawIntent === "split"
+      ? rawIntent
+      : undefined;
+  if (kind === undefined) {
+    return data(
+      { error: "invalid_kind" } satisfies VerdictFormResult,
+      { status: 400 },
+    );
+  }
+  // 拆分才读百分比：先在路由层解析成 bps（格式 + 范围，任何失败 400 且
+  // 不进 core、不写库）；其余两种裁决不读这个字段，core 侧也忽略它。
+  const workerPercent = singleString(form, "workerPercent") ?? "";
+  let workerBps: number | undefined;
+  if (kind === "split") {
+    const parsed = parseWorkerPercent(workerPercent);
+    if (parsed === null) {
+      return data(
+        {
+          error: "invalid_percent",
+          echo: { intent: kind, workerPercent },
+        } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
+    workerBps = parsed;
+  }
+  const commands = commandsFor(
+    user,
+    getServerMarketplace(),
+    undefined,
+    undefined,
+    getServerDisputes(),
+  );
+  try {
+    await commands.submitDisputeVerdict(params.assignmentId, { kind, workerBps });
+  } catch (error) {
+    // 映射按 error.name 判断、不用 instanceof：测试 resetModules 后 class
+    // 不是同一个（写法同 requester.jobs.$jobId）。DisputeVerdictError 是
+    // core 的兜底校验（路由层已挡，正常到不了）→ 400；状态不符 / 已提交
+    // 过（终局）或并发落败 → 409，不回显 core 的英文 message。
+    const errorName = error instanceof Error ? error.name : undefined;
+    if (errorName === "DisputeVerdictError") {
+      return data(
+        { error: "invalid_percent" } satisfies VerdictFormResult,
+        { status: 400 },
+      );
+    }
+    if (errorName === "DisputeStateError") {
+      return data(
+        {
+          error: "conflict",
+          echo: { intent: kind, workerPercent },
+        } satisfies VerdictFormResult,
+        { status: 409 },
+      );
+    }
+    throw error;
+  }
+  // PRG：重定向回本页，loader 重跑后表单消失、裁决区块显示待财务确认。
+  return redirect(`/operator/disputes/${params.assignmentId}`);
+}
+
+/** bps → 百分比文案（ASCII，最多两位小数）：3000 → "30%"、1234 → "12.34%"。 */
+function bpsToPercent(bps: number): string {
+  return `${bps / 100}%`;
+}
+
+/**
+ * 裁决内容的文案（#1293）：三种资金类裁决；"split" 附 Worker 份额。
+ * "rework" 代码从不写入（类型与 DB 约束允许），回落到「已要求
+ * Rework」的状态文案，不崩。
+ */
+function verdictLabel(
+  lang: Lang,
+  kind: DisputeVerdictKind,
+  workerBps: number | null,
+): string {
+  if (kind === "payWorker" || kind === "refundRequester") {
+    return t(lang, `operator.disputeEvidence.form.kind.${kind}`);
+  }
+  if (kind === "split") {
+    const label = t(lang, "operator.disputeEvidence.form.kind.split");
+    if (workerBps === null) {
+      return label;
+    }
+    return `${label} · ${t(lang, "operator.disputeEvidence.ruling.workerShare")} ${bpsToPercent(workerBps)}`;
+  }
+  return t(lang, "operator.disputeEvidence.ruling.status.reworkOrdered");
+}
+
+/**
+ * 资金类裁决表单（#1293）：三个选项，选「按比例拆分」时输入 Worker
+ * 份额并按输入实时预览两边金额（与确认时落账本同一条拆法，见
+ * dispute-verdict-form.ts）。出现条件由 loader 的 canSubmitVerdict 判定
+ * 并在下发前算好；真正的门禁是 action 与 core 的状态检查，不靠隐藏
+ * 表单。400 / 409 后经 actionData 回填用户输入（写法同 jobs/new）。
+ */
+function VerdictForm({ lang, splitBase }: { lang: Lang; splitBase: number }) {
+  const actionData = useActionData<typeof action>();
+  const navigation = useNavigation();
+  const submitting = navigation.state !== "idle";
+  const result = verdictFormResultOf(actionData);
+  // 400 / 409 后回填：保留用户选的裁决与输入的百分比（键外的 echo 回落
+  // 到未选择，不给攻击者注入的字符串当值）。
+  const echoKind =
+    result?.echo !== undefined &&
+    (result.echo.intent === "payWorker" ||
+      result.echo.intent === "refundRequester" ||
+      result.echo.intent === "split")
+      ? result.echo.intent
+      : null;
+  const [kind, setKind] = useState<(typeof MONEY_KINDS)[number] | null>(
+    echoKind,
+  );
+  const [workerPercent, setWorkerPercent] = useState(
+    result?.echo?.workerPercent ?? "",
+  );
+  // 只在输入能解析成合法 bps 时预览；解析失败保持安静，等提交时由
+  // action 给出同一套文案的错误（预览不重复报错）。
+  const previewBps = parseWorkerPercent(workerPercent);
+  const preview = previewBps === null ? null : splitPreview(splitBase, previewBps);
+  const percentError =
+    result?.error === "invalid_percent"
+      ? t(lang, "operator.disputeEvidence.form.error.invalid_percent")
+      : undefined;
+
+  return (
+    <Form
+      method="post"
+      className="mt-3 flex flex-col gap-3 border-t border-border pt-3"
+    >
+      {result?.error === "conflict" && (
+        <Alert tone="warning">
+          {t(lang, "operator.disputeEvidence.form.error.conflict")}
+        </Alert>
+      )}
+      {result?.error === "invalid_kind" && (
+        <Alert tone="destructive">
+          {t(lang, "operator.disputeEvidence.form.error.invalid_kind")}
+        </Alert>
+      )}
+      <fieldset className="flex flex-col gap-2">
+        <legend className="mb-1.5 text-sm font-medium">
+          {t(lang, "operator.disputeEvidence.form.kindLabel")}
+        </legend>
+        {MONEY_KINDS.map((value) => (
+          <label
+            key={value}
+            className="flex min-h-11 items-center gap-2 rounded-control border border-input bg-card px-3 text-sm text-foreground"
+          >
+            <input
+              type="radio"
+              name="intent"
+              value={value}
+              checked={kind === value}
+              onChange={() => setKind(value)}
+              required
+              disabled={submitting}
+              className="size-4 accent-primary"
+            />
+            <span>
+              {t(lang, `operator.disputeEvidence.form.kind.${value}`)}
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      {kind === "split" && (
+        <div className="flex flex-col gap-2">
+          <Field
+            label={t(lang, "operator.disputeEvidence.form.workerPercent")}
+            help={t(lang, "operator.disputeEvidence.form.workerPercentHelp")}
+            error={percentError}
+            disabled={submitting}
+          >
+            {(control) => (
+              <Input
+                {...control}
+                name="workerPercent"
+                inputMode="decimal"
+                autoComplete="off"
+                maxLength={8}
+                value={workerPercent}
+                onChange={(event) => setWorkerPercent(event.target.value)}
+                required
+              />
+            )}
+          </Field>
+          {preview !== null && (
+            <dl className="flex flex-col gap-1 rounded-control bg-muted p-3 text-sm">
+              <div className="flex gap-3">
+                <dt className="shrink-0 text-muted-foreground">
+                  {t(lang, "operator.disputeEvidence.form.preview.base")}
+                </dt>
+                <dd className="tabular-nums">{formatNzd(splitBase, lang)}</dd>
+              </div>
+              <div className="flex gap-3">
+                <dt className="shrink-0 text-muted-foreground">
+                  {t(lang, "operator.disputeEvidence.form.preview.worker")}
+                </dt>
+                <dd className="tabular-nums">
+                  {formatNzd(preview.workerCents, lang)}
+                </dd>
+              </div>
+              <div className="flex gap-3">
+                <dt className="shrink-0 text-muted-foreground">
+                  {t(lang, "operator.disputeEvidence.form.preview.requester")}
+                </dt>
+                <dd className="tabular-nums">
+                  {formatNzd(preview.requesterCents, lang)}
+                </dd>
+              </div>
+            </dl>
+          )}
+        </div>
+      )}
+      <div>
+        <Button
+          type="submit"
+          loading={submitting}
+          loadingLabel={t(lang, "operator.disputeEvidence.form.saving")}
+        >
+          {t(lang, "operator.disputeEvidence.form.submit")}
+        </Button>
+      </div>
+    </Form>
+  );
 }
 
 /** 用户内容（说明 / 理由 / 聊天正文）段落：显示原文，保留换行。 */
@@ -208,6 +531,9 @@ export default function OperatorDisputeEvidencePage() {
     title,
     status,
     ruling,
+    // 字段名与本模块导入的 canSubmitVerdict 同名，改名避免遮蔽。
+    canSubmitVerdict: canSubmitRuling,
+    splitBase,
     evidence,
     rejections,
     variations,
@@ -240,17 +566,30 @@ export default function OperatorDisputeEvidencePage() {
         <span className="text-xs text-muted-foreground">{assignmentId}</span>
       </div>
 
-      {/* 裁决状态区块（#1212，只读）：状态名；有裁决的三种状态带提交 /
-          确认留痕，还没有的值显示「—」。未裁决时记录里没有留痕，不渲染
-          这些行。裁决表单在 #429。 */}
+      {/* 裁决状态区块（#1212 只读区块；#1293 加裁决内容与表单）：状态名；
+          有裁决的三种状态带裁决内容与提交 / 确认留痕，还没有的值显示
+          「—」。未裁决时记录里没有留痕，不渲染这些行；escalate 回
+          disputed 且仍未裁决时靠 reworkOrdered 提示为什么要终裁。表单
+          只在 disputed 且未裁决且拆分基数可读时出现。 */}
       <Card>
         <CardTitle>{t(lang, "operator.disputeEvidence.section.ruling")}</CardTitle>
         <div className="mt-2 flex flex-col gap-2">
           <p className="text-sm font-medium">
             {t(lang, `operator.disputeEvidence.ruling.status.${ruling.status}`)}
           </p>
+          {ruling.reworkOrdered && ruling.status === "none" && (
+            <p className="text-xs text-muted-foreground">
+              {t(lang, "operator.disputeEvidence.ruling.reworkHint")}
+            </p>
+          )}
           {ruling.status !== "none" && (
             <dl className="flex flex-col gap-1 text-sm">
+              {ruling.verdictKind !== null && (
+                <RulingDetail
+                  label={t(lang, "operator.disputeEvidence.ruling.verdict")}
+                  value={verdictLabel(lang, ruling.verdictKind, ruling.workerBps)}
+                />
+              )}
               <RulingDetail
                 label={t(lang, "operator.disputeEvidence.ruling.submittedBy")}
                 value={ruling.submittedBy ?? empty}
@@ -270,6 +609,9 @@ export default function OperatorDisputeEvidencePage() {
                 time
               />
             </dl>
+          )}
+          {canSubmitRuling && splitBase !== null && (
+            <VerdictForm lang={lang} splitBase={splitBase} />
           )}
         </div>
       </Card>
