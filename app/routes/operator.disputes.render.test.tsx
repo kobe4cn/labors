@@ -71,9 +71,11 @@ describe("/operator/disputes 渲染（en）", () => {
   it("状态徽章按行状态渲染（disputed / rejected）", () => {
     const html = renderDisputes(ROWS);
 
-    // common.status.disputed / .rejected 的 en 文案各出现一次。
+    // common.status.disputed / .rejected 的 en 文案各出现一次；被打回
+    //（rejected）是「Sent back」（#1259），不再是「Rejected」。
     expect(html.match(/>In dispute</g)).toHaveLength(1);
-    expect(html.match(/>Rejected</g)).toHaveLength(1);
+    expect(html.match(/>Sent back</g)).toHaveLength(1);
+    expect(html).not.toContain(">Rejected<");
   });
 
   it("空列表：只有空态文案，没有表格数据行", () => {
@@ -104,7 +106,9 @@ describe("/operator/disputes 渲染（zh-CN）", () => {
     const html = renderDisputes(ROWS, "zh-CN");
 
     expect(html.match(/>Dispute 中</g)).toHaveLength(1);
-    expect(html.match(/>已拒绝</g)).toHaveLength(1);
+    // 被打回（rejected）是「被打回」（#1259），不再是「已拒绝」。
+    expect(html.match(/>被打回</g)).toHaveLength(1);
+    expect(html).not.toContain(">已拒绝<");
     expect(html).not.toContain(">没有待处理的 Dispute。<");
   });
 

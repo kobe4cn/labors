@@ -174,14 +174,14 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 ### B. 先看演示数据
 
 5. **requester-1**：打开 `/requester/jobs`。
-   - 预期：9 张演示单，状态各不相同：Waiting for a worker、Grabbed、Checked in、Evidence submitted、Rejected、In dispute、Accepted 等。
+   - 预期：9 张演示单，状态各不相同：Waiting for a worker、Grabbed、Checked in、Evidence submitted、Sent back［被打回］、In dispute、Accepted 等。
 6. 逐张打开详情，检查状态、金额、时间窗口和描述是否说得通。
    - 注意：演示照片是 1×1 的占位图，看起来是空白，不算问题。
    - 详情页没有时间线（旧文档提到的时间线目前不存在）。
 7. **worker-2**（窗口 w2.localhost）：打开 `/worker/assignments`。
    - 预期能看到：
      - "Assemble two flat-pack wardrobes"（Checked in）
-     - "Water-blast exterior walls"（Rejected）
+     - "Water-blast exterior walls"（Sent back［被打回］）
      - "Steam-clean lounge carpet"（In dispute）
    - 它们在 D、J 段还会用到。
 
@@ -226,7 +226,7 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
     - 预期："Review and accept" 区显示 Before start 和 After completion 照片、Completion note，以及 **Confirm acceptance**。
     - 下面是 "Not satisfied? Reject and ask for rework" 区。
 18. **打回一次**：在 "Reason for the rejection" 填 `The green waste is still on the driveway.`，在 "Photos of the issue" 选 1 张任意图片（必填），点 **Reject and request rework**［打回并要求返工］。
-    - 预期：状态 **Rejected**。
+    - 预期：状态 **Sent back**［被打回］。
     - 不附照片时提交不了（浏览器会提示该项必填）。
 19. **worker-2**（即 G 段的打回通知）：打开 `/worker/notifications`。
     - 预期："Unread: 1"，消息为 "Completion evidence for job "UAT garden tidy-up" was rejected. Please rework the job."
@@ -388,7 +388,7 @@ ADVANCE_INTERVAL_MS=10000 npx tsx app/scheduler-cli.ts 2>&1 | tee /tmp/labors-ua
 
 ### J. Worker 一方发起 Dispute + Operator 查看证据（已实测）
 
-55. worker-2 打开演示单 "Water-blast exterior walls"（状态 Rejected）。
+55. worker-2 打开演示单 "Water-blast exterior walls"（状态 Sent back［被打回］）。
     - 在 "Raise a dispute" 区，"Describe what went wrong" 填 `The stains were there before I started.`（必填）。
     - "Add photos" 可选，最多 5 张。
     - 点 **Submit dispute**［提交 Dispute］。
