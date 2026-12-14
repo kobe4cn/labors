@@ -1263,6 +1263,30 @@ describe("/worker/assignments/:assignmentId 页面：送货信息与取货（#69
     expect(html).toContain("Checked in");
     expect(html).not.toContain("Picked up");
   });
+
+  // #1259：被打回（rejected）的单，徽章与时间线节点统一用「Sent back /
+  // 被打回」（common.status.rejected 改值，Worker / Requester / Operator
+  // 共用这一个键）。按元素断言：只取 h1 里的状态徽章，不在整页 HTML 里搜词。
+  it("被打回的单：状态徽章显示「Sent back」，不出现「Rejected」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "rejected", lang: "en" });
+
+    const badges = h1BadgeTexts(html);
+    // 先断言徽章存在且唯一，否定断言才有定位。
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toBe("Sent back");
+    expect(badges[0]).not.toContain("Rejected");
+  });
+
+  it("zh-CN 的被打回的单：状态徽章显示「被打回」，不出现「已拒绝」", async () => {
+    const { Page } = await loadAssignment();
+    const html = renderPage(Page, { status: "rejected", lang: "zh-CN" });
+
+    const badges = h1BadgeTexts(html);
+    expect(badges).toHaveLength(1);
+    expect(badges[0]).toBe("被打回");
+    expect(badges[0]).not.toContain("已拒绝");
+  });
 });
 
 describe("/worker/assignments/:assignmentId loader：送货信息（#690）", () => {
@@ -4659,6 +4683,18 @@ function renderPage(
       },
     }),
   );
+}
+
+// 徽章文字 = 状态徽章 span 里 </svg> 之后、</span> 之前的文本。
+const BADGE_TEXT =
+  /<span class="[^"]*\brounded-full\b[^"]*">[\s\S]*?<\/svg>([^<]*)<\/span>/g;
+
+/** h1 里状态徽章的文字，每个徽章一项（#1259）：StatusBadge 是带
+ *  rounded-full 的 span，文字紧跟在图标的 </svg> 之后
+ *  （app/ui/status-badge.tsx）。只看 h1，页面上别的徽章不算。 */
+function h1BadgeTexts(html: string): string[] {
+  const h1 = /<h1\b[\s\S]*?<\/h1>/.exec(html)?.[0] ?? "";
+  return [...h1.matchAll(BADGE_TEXT)].map((match) => match[1]);
 }
 
 describe("/worker/assignments/:assignmentId 页面：内容翻译（#807）", () => {

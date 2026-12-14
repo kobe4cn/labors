@@ -176,6 +176,28 @@ describe("/worker/assignments checkedIn 徽章的取货文案（#1063）", () =>
   });
 });
 
+describe("/worker/assignments 被打回（rejected）卡片的徽章（#1259）", () => {
+  // 被打回的单在「进行中」组；徽章与详情页、时间线节点同词
+  //（common.status.rejected），不再出现「Rejected / 已拒绝」。
+  const REJECTED: Row[] = [
+    { id: "a-1", title: "Water-blast exterior walls", status: "rejected" },
+  ];
+
+  it("en：徽章是 Sent back，不出现 Rejected", () => {
+    const html = renderAssignments(REJECTED, []);
+
+    expect(html.match(/>Sent back</g)).toHaveLength(1);
+    expect(html).not.toContain(">Rejected<");
+  });
+
+  it("zh-CN：徽章是「被打回」，不出现「已拒绝」", () => {
+    const html = renderAssignments(REJECTED, [], "zh-CN");
+
+    expect(html.match(/>被打回</g)).toHaveLength(1);
+    expect(html).not.toContain(">已拒绝<");
+  });
+});
+
 describe("/worker/assignments 空状态", () => {
   it("两组都没有记录时各显示本组空状态，不出卡片链接", () => {
     const html = renderAssignments([], [], "en");

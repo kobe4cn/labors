@@ -320,6 +320,21 @@ describe("/requester/jobs/:jobId 渲染（en）", () => {
     expect(html).toContain("Checked in");
     expect(html).not.toContain("Picked up");
   });
+
+  // #1259：被打回（rejected）的徽章与 Worker、Operator 共用同一个键
+  //（common.status.rejected）——「Sent back」；「Rejected」只留给 Variation
+  // 被拒、Credential 被驳回。
+  it("被打回（rejected）的徽章是「Sent back」，不再是「Rejected」（#1259）", () => {
+    const html = renderDetail({
+      ...DETAIL,
+      status: "rejected",
+      canEdit: false,
+      canCancel: false,
+    });
+
+    expect(html.match(/>Sent back</g)).toHaveLength(1);
+    expect(html).not.toContain(">Rejected<");
+  });
 });
 
 describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
@@ -338,6 +353,17 @@ describe("/requester/jobs/:jobId 渲染（zh-CN）", () => {
     expect(html.match(/NZ\$120\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$9\.00/g)).toHaveLength(2);
     expect(html.match(/NZ\$129\.00/g)).toHaveLength(1);
+  });
+
+  // #1259：被打回（rejected）的徽章是「被打回」；「已拒绝」只留给 Variation 被拒。
+  it("中文：被打回（rejected）的徽章是「被打回」，不再是「已拒绝」（#1259）", () => {
+    const html = renderDetail(
+      { ...DETAIL, status: "rejected", canEdit: false, canCancel: false },
+      "zh-CN",
+    );
+
+    expect(html.match(/>被打回</g)).toHaveLength(1);
+    expect(html).not.toContain(">已拒绝<");
   });
 
   it("中文：徽章是「等待接单」，时间窗口在独立 Card 里（#159）", () => {

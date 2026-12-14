@@ -106,7 +106,7 @@
 | evidenceSubmitted | 已提交完工凭证 | warning（等 Requester 验收） | camera |
 | accepted | 已验收 | success | check-circle |
 | paidOut | 已打款 | success | banknote |
-| cancelled / rejected | 已取消 / 已拒绝 | destructive | x-circle |
+| cancelled / rejected | 已取消 / 被打回 | destructive | x-circle |
 | withdrawn | 已退出 | neutral（`muted` 底 + `muted-foreground` 字，不算过错） | x-circle |
 | disputed | Dispute 中 | destructive | alert-triangle |
 

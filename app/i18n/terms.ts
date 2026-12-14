@@ -58,6 +58,7 @@ export const ZH_CN_STATUS_TERMS: readonly { status: string; zhCN: string }[] = [
   { status: "evidenceSubmitted", zhCN: "已提交完工凭证" },
   { status: "accepted", zhCN: "已验收" },
   { status: "disputed", zhCN: "Dispute 中" },
+  { status: "rejected", zhCN: "被打回" },
 ];
 
 /**

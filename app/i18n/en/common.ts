@@ -47,7 +47,9 @@ export default {
   "common.status.paidOut": "Paid out",
   "common.status.cancelled": "Cancelled",
   "common.status.expired": "Expired",
-  "common.status.rejected": "Rejected",
+  // Assignment 被打回：与时间线节点 rejectedByRequester 同词（#1259）；
+  // 「Rejected」只用于 Variation 被拒、Credential 被驳回。
+  "common.status.rejected": "Sent back",
   // Timeline 的额外节点（#1174）：打回与第二次打回直接转 Dispute。
   "common.status.rejectedByRequester": "Sent back",
   "common.status.handedToOperator": "Referred to Operator for a decision",

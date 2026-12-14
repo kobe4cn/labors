@@ -4706,7 +4706,8 @@ test.describe.serial("主链路", () => {
     await submitEvidence("worker-1", assignment.id);
 
     await rejectOnce("requester-1", assignment.id);
-    await expectJobStatus(page, disputeJobId, "Rejected");
+    // 被打回的徽章是「Sent back」（#1259，原 Rejected）。
+    await expectJobStatus(page, disputeJobId, "Sent back");
 
     // #1174：打回一次后 Worker 详情页时间线 6 个节点，「被打回」（done 带
     // 时间）插在凭证步之前；还没有「已转交运营裁决」。
@@ -5203,9 +5204,9 @@ test.describe.serial("主链路", () => {
 
   // Requester 详情页的打回 UI（#1094，#768 落地的表单）：独立第三张
   // Job 用夹具推进到待验收（evidenceSubmitted），Requester 在页面填理由、
-  // 附一张照片提交 → Assignment 进 Rework（Job 状态 Rejected），提交后
-  // 302 回本页，打回表单随验收区一起消失。
-  test("第三张 Job：Requester 在详情页填理由附照片打回，状态变 Rejected、表单消失（#768）", async () => {
+  // 附一张照片提交 → Assignment 进 Rework（徽章「Sent back」／被打回，
+  // #1259），提交后 302 回本页，打回表单随验收区一起消失。
+  test("第三张 Job：Requester 在详情页填理由附照片打回，状态变 Sent back（被打回）、表单消失（#768）", async () => {
     const page = requesterPage!;
     const job = await publishE2eJob("requester-1", "E2E reject UI job");
     const assignment = await grabAndCheckIn("worker-1", job.id);
@@ -5226,9 +5227,9 @@ test.describe.serial("主链路", () => {
     await rejectButton.click();
 
     // 提交后 302 回本页重读 loader：先等表单消失（避免抢在跳转前断言
-    // 徽章），再确认 Job 状态是 Rejected。
+    // 徽章），再确认 Job 状态是 Sent back（被打回，#1259）。
     await expect(rejectButton).toHaveCount(0);
-    await expectJobStatus(page, job.id, "Rejected");
+    await expectJobStatus(page, job.id, "Sent back");
     // 留给 #1173 的打回原因卡片用例复用（见 rejectUiAssignmentId 注释）。
     rejectUiAssignmentId = assignment.id;
   });
@@ -6878,7 +6879,7 @@ test.describe.serial("主链路", () => {
     const assignment = await grabAndCheckIn("worker-2", job.id);
     await submitEvidence("worker-2", assignment.id);
     await rejectOnce("requester-1", assignment.id);
-    await expectJobStatus(requesterPage!, job.id, "Rejected");
+    await expectJobStatus(requesterPage!, job.id, "Sent back");
 
     const page = worker2Page!;
     await page.goto(`/worker/assignments/${assignment.id}`);
@@ -6894,7 +6895,7 @@ test.describe.serial("主链路", () => {
       page.getByRole("heading", { name: "Raise a dispute" }),
     ).toBeVisible();
     await expect(disputeForm).toHaveCount(1);
-    await expect(badge("Rejected")).toBeVisible();
+    await expect(badge("Sent back")).toBeVisible();
 
     // 2. 说明只填空格：textarea 带 required，完全为空会被浏览器原生校验
     // 拦下、到不了服务端；纯空白能放行，服务端 parseFreeText 判成
@@ -6907,7 +6908,7 @@ test.describe.serial("主链路", () => {
       "Please describe what went wrong.",
     );
     await expect(statement).toHaveAttribute("aria-invalid", "true");
-    await expect(badge("Rejected")).toBeVisible();
+    await expect(badge("Sent back")).toBeVisible();
     await expect(disputeForm).toHaveCount(1);
 
     // 3. 填好说明再提交：说明分两段（#1374，换行合法，不再报错）。等徽章
@@ -7174,8 +7175,9 @@ test.describe.serial("主链路", () => {
   // Category 用 delivery：#384 用例已把 worker-1 的可见 Category 改成只剩
   // delivery（半径 15km），默认类目的单它抢不到；送货单的时间线只是第 2
   // 个节点换成「Picked up」，打回节点同样插在凭证步之前，节点数与普通单
-  // 一致（#1174）。时间线排序与「已拒绝 / 被打回」用词统一不在本票做
-  //（#1259），截图里两处用词并存是已知现象。
+  // 一致（#1174）。时间线排序不在本票做（并到 #1288）；用词已统一成
+  //「Sent back / 被打回」（#1259）：下面断言 h1 里的徽章与时间线节点同词，
+  // 整页不再出现「Rejected / 已拒绝」。
   test("打回的工人侧：通知直达详情、打回理由与照片、时间线，390 宽 en/zh 截图（#1177）", async () => {
     const title = "E2E worker rejection job";
     const job = await publishE2eJob("requester-1", title, "delivery");
@@ -7231,6 +7233,16 @@ test.describe.serial("主链路", () => {
       /^\d{1,2} [A-Za-z]{3} 20\d\d, \d{1,2}:\d{2} [ap]m$/,
     );
 
+    // 徽章与时间线节点同词（#1259）：h1 里的徽章是「Sent back」（限定在
+    // h1 里，不和时间线节点互相命中），先断言它恰好一个，再断言整页没有
+    //「Rejected」。
+    const h1Badge = (label: string) =>
+      worker
+        .getByRole("heading", { level: 1 })
+        .getByText(label, { exact: true });
+    await expect(h1Badge("Sent back")).toHaveCount(1);
+    await expect(worker.getByText("Rejected", { exact: true })).toHaveCount(0);
+
     // 390 宽截图（#1177 票面 Browser check）。整页截图照 #1182 的
     // fullScreenshot：body 是 h-dvh、内容在内层滚动容器里滚，截图前把
     // 视口拉高「最大溢出量」，让打回卡片与时间线都在图里。
@@ -7279,6 +7291,9 @@ test.describe.serial("主链路", () => {
       await expect(items.nth(2).locator("p").nth(1)).toHaveText(
         /^\d{4}年\d{1,2}月\d{1,2}日 \d{1,2}:\d{2}$/,
       );
+      // 徽章同词（#1259）：h1 里恰好一个「被打回」，整页没有「已拒绝」。
+      await expect(h1Badge("被打回")).toHaveCount(1);
+      await expect(worker.getByText("已拒绝", { exact: true })).toHaveCount(0);
       await fullScreenshot("test-results/worker-1177-rejection-390-zh-CN.png");
 
       // 截完切回 en，不把语言偏好漏给后面的用例（写法同 #1148 用例）。

@@ -85,7 +85,10 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("bg-warning-soft");
     expect(html).toContain("Paid out");
     expect(html).toContain("Cancelled");
-    expect(html).toContain("Rejected");
+    // 被打回（rejected）的徽章是「Sent back」（#1259）；先断言它存在且
+    // 唯一，再断言「Rejected」不再出现。
+    expect(html.match(/>Sent back</g)).toHaveLength(1);
+    expect(html).not.toContain(">Rejected<");
   });
 
   it("英文：Requester 版三行价格，Worker 版只有 Job price", async () => {
@@ -164,7 +167,9 @@ describe("dev/ui 渲染", () => {
     expect(html).toContain("已提交完工凭证");
     expect(html).toContain("已打款");
     expect(html).toContain("已取消");
-    expect(html).toContain("已拒绝");
+    // 被打回（rejected）的徽章是「被打回」（#1259），不再是「已拒绝」。
+    expect(html.match(/>被打回</g)).toHaveLength(1);
+    expect(html).not.toContain(">已拒绝<");
     expect(html).toContain("工单价格");
     expect(html).toContain("平台服务费");
     expect(html).toContain("合计应付");
