@@ -938,7 +938,6 @@ test.describe.serial("主链路", () => {
     await expect(row.getByText("Withdrawn", { exact: true })).toHaveCount(0);
   });
 
-
   test("不存在的 jobId 与别的 Requester 的 Job：都是 404 错误页", async () => {
     const page = requesterPage!;
     const missing = await page.goto("/requester/jobs/does-not-exist");
