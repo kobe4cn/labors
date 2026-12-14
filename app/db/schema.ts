@@ -968,6 +968,24 @@ export const workerProfiles = pgTable(
 );
 
 /**
+ * Worker 收款银行账户（#1305，ADR 0015）：每个 Worker 至多一条，
+ * 按 user_id 覆盖保存（upsert）。独立于 worker_profiles 和 users
+ * （saveWorkerProfile 整行覆盖且 home_suburb 必填，没填资料的 Worker
+ * 也需要能先绑定银行账户）。按 #1305 的决定 C，完整账号先明文存进
+ * 单独的这张表（规范化后的 `BB-bbbb-AAAAAAA-SSS`），只有财务路由和
+ * 导出能读完整账号，不进日志、不进错误信息，页面只显示掩码；应用层
+ * 加密另见 #1329。
+ */
+export const workerBankAccounts = pgTable("worker_bank_accounts", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => users.id),
+  accountName: text("account_name").notNull(),
+  accountNumber: text("account_number").notNull(),
+  updatedAt: at("updated_at"),
+});
+
+/**
  * 新 Job 推送记录（#648）：一个 Worker 对一个 Job 至多推一次，
  * (job_id, worker_id) 复合主键，用 insert … on conflict do nothing
  * 抢占（ADR 0005 条件写入），多实例并发也只成功一次。day_key 是推送

@@ -1,5 +1,7 @@
 # 收款与打款用 Stripe Connect，Organization 共享一个已保存的付款方式
 
+> **部分被取代**：打款走 Stripe Connect、Worker 开通 Stripe 收款账户以及「平台不保存银行账号」的部分已被 [ADR 0015](0015-worker-bank-account-manual-payout.md) 取代，Payout 改为打到 Worker 的银行账户并由财务手工转账后回系统登记。Requester 与 Organization 通过 Stripe 收款、共享付款方式及 Member 权限的部分仍然有效。
+
 真实收款和打款都走 Stripe Connect 的 separate charges and transfers，平台是收款方（settlement merchant），不使用 `on_behalf_of`。Worker 的收款账户用 Accounts v2 创建（`/v2/core/accounts`），只开 `recipient` 配置（接收平台转账），`dashboard` 设为 `express`，`losses_collector` 和 `fees_collector` 都是平台（`application`）。身份核验和银行账号由 Stripe 托管的 onboarding 页面（v2 account link）收集，平台不保存银行账号。Stripe 已不允许新平台用 Accounts v1 的 `type=express` 建账户，2026-12 在 sandbox 实测确认。
 
 个人 Requester 在发布 Job 时当场付款，支持卡、Apple Pay 和 Google Pay。

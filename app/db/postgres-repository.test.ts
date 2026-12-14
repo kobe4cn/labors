@@ -6304,3 +6304,167 @@ describePg("getSystemState 语句超时（#791）", () => {
     expect(await repo.getSystemState()).toBeUndefined();
   });
 });
+
+// worker_bank_accounts 的 PG 专属验证（#1305）：存储层约束、非法形状 userId
+// 不查库、非 FK 写库错误（如含 NUL 触发 22021）剥离账号与户名、list 查询次数常数。
+describePg("worker_bank_accounts 约束、脱敏与查询次数（PG 专属）", () => {
+  let pool: Pool;
+  let repo: PostgresRepository;
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: pgTestUrl() });
+    await runMigrations(pool);
+    repo = new PostgresRepository(pool);
+  });
+
+  beforeEach(async () => {
+    await truncateAll(pool);
+  });
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("形状不合法的 userId：get 与 save 都不发 SQL（pool.query 一次不调）", async () => {
+    const query = vi.spyOn(pool, "query");
+    try {
+      for (const badId of ["", "bad\0id", "../worker-1", "a".repeat(129)]) {
+        expect(await repo.getWorkerBankAccount(badId)).toBeUndefined();
+        await expect(
+          repo.saveWorkerBankAccount(
+            {
+              userId: badId,
+              accountName: "A Ngata",
+              accountNumber: "12-3456-7654367-000",
+            },
+            new Date("2026-12-14T08:00:00.000Z"),
+          ),
+        ).rejects.toThrow("saveWorkerBankAccount: user not found");
+      }
+      expect(query).toHaveBeenCalledTimes(0);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("非 UUID 形状的种子 userId（worker-1 一类）可正常读写", async () => {
+    await repo.createUser({
+      id: "worker-bank-1305",
+      phone: "+64219991305",
+      role: "worker",
+    });
+    const at = new Date("2026-12-14T08:00:00.000Z");
+    const saved = await repo.saveWorkerBankAccount(
+      {
+        userId: "worker-bank-1305",
+        accountName: "A Ngata",
+        accountNumber: "12-3456-7654367-000",
+      },
+      at,
+    );
+    expect(await repo.getWorkerBankAccount("worker-bank-1305")).toEqual(saved);
+  });
+
+  it("非 FK 的底层写库错误（如含 NUL 字节触发 22021）走脱敏错误：只留 SQLSTATE，不带账号、户名和 cause", async () => {
+    const worker = await repo.createUser({
+      phone: "+64219991306",
+      role: "worker",
+    });
+    const secretAccount = "12-3456-7654367-000";
+    const secretName = "Secret\0Holder";
+    const caught = await repo
+      .saveWorkerBankAccount(
+        {
+          userId: worker.id,
+          accountName: secretName,
+          accountNumber: secretAccount,
+        },
+        new Date("2026-12-14T08:00:00.000Z"),
+      )
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    const error = caught as Error;
+    expect(error.name).toBe("RedactedDbError");
+    expect(error).toMatchObject({ code: "22021" });
+    expect(error.cause).toBeUndefined();
+    for (const text of [String(error), error.message, error.stack ?? ""]) {
+      expect(text).not.toContain(secretAccount);
+      expect(text).not.toContain("Secret");
+      expect(text).not.toContain("Holder");
+    }
+    // 失败时不留半截数据。
+    expect(await repo.getWorkerBankAccount(worker.id)).toBeUndefined();
+  });
+
+  it("listWorkerBankAccounts 查库次数是常数（1 次），不随账户数增长", async () => {
+    const at = new Date("2026-12-14T08:00:00.000Z");
+    for (let i = 1; i <= 3; i++) {
+      const worker = await repo.createUser({
+        phone: `+6421999131${i}`,
+        role: "worker",
+      });
+      await repo.saveWorkerBankAccount(
+        {
+          userId: worker.id,
+          accountName: `Worker ${i}`,
+          accountNumber: `12-3456-765436${i}-000`,
+        },
+        at,
+      );
+    }
+    const query = vi.spyOn(pool, "query");
+    try {
+      expect(await repo.listWorkerBankAccounts()).toHaveLength(3);
+      expect(query).toHaveBeenCalledTimes(1);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it("worker_bank_accounts 表约束：PK 唯一（23505）、FK→users（23503）、各列 NOT NULL（23502）", async () => {
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('bank-worker-1', '+64219991320', 'worker', now())`,
+    );
+    await pool.query(
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at)
+       VALUES ('bank-worker-1', 'A Ngata', '12-3456-7654367-000', now())`,
+    );
+    // 重复主键 23505
+    await expect(
+      pool.query(
+        `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at)
+         VALUES ('bank-worker-1', 'Other', '03-0502-0123456-031', now())`,
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+    // 不存在的 user_id 撞外键 23503
+    await expect(
+      pool.query(
+        `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at)
+         VALUES ('no-such-user', 'A Ngata', '12-3456-7654367-000', now())`,
+      ),
+    ).rejects.toMatchObject({
+      code: "23503",
+      constraint: "worker_bank_accounts_user_id_users_id_fk",
+    });
+    // 各非空列 NOT NULL 23502
+    await pool.query(
+      `INSERT INTO users (id, phone, role, created_at)
+       VALUES ('bank-worker-2', '+64219991321', 'worker', now())`,
+    );
+    for (const badSql of [
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at) VALUES ('bank-worker-2', NULL, '12-3456-7654367-000', now())`,
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at) VALUES ('bank-worker-2', 'A Ngata', NULL, now())`,
+      `INSERT INTO worker_bank_accounts (user_id, account_name, account_number, updated_at) VALUES ('bank-worker-2', 'A Ngata', '12-3456-7654367-000', NULL)`,
+    ]) {
+      await expect(pool.query(badSql)).rejects.toMatchObject({ code: "23502" });
+    }
+    expect(
+      (await pool.query("SELECT user_id FROM worker_bank_accounts")).rows,
+    ).toEqual([{ user_id: "bank-worker-1" }]);
+  });
+});
+

@@ -2960,6 +2960,17 @@ test.describe.serial("主链路", () => {
     // (#40 2-A)。
     await expect(page.getByAltText("Photo before starting")).toHaveCount(2);
     await expect(page.getByText("Location not provided")).toHaveCount(0);
+    // #1279 决定 1：照片没有定位时，Worker 页的水印只显示拍摄时间（en，
+    // 奥克兰时区）。按元素逐个断言完整文字；时间取自 input 里的
+    // lastModified（#555 的比对基准，也就是提交的 photoCapturedAt），
+    // 不写死日期。Worker 外壳没有 <main>，页面上只有水印用 <img>。
+    const watermarkLayers = page.locator('img[src^="/photos/"] + p');
+    await expect(watermarkLayers).toHaveCount(2);
+    await expect(watermarkLayers).toHaveText(
+      checkInLastModified.map((value) =>
+        formatDateTime(new Date(Number(value)), "en"),
+      ),
+    );
     // 签到表单已被完工表单替换。
     await expect(
       page.getByRole("button", { name: "Submit evidence" }),
@@ -3016,6 +3027,14 @@ test.describe.serial("主链路", () => {
       page.getByAltText("Submitted evidence", { exact: true }),
     ).toHaveCount(2);
     await expect(page.getByText("Location not provided")).toHaveCount(0);
+    // #1279：完工照片的水印同样只显示拍摄时间。页面顺序是 Check-in
+    // 2 张在前、完工 2 张在后，各自对上自己那轮提交的 lastModified。
+    await expect(watermarkLayers).toHaveCount(4);
+    await expect(watermarkLayers).toHaveText(
+      [...checkInLastModified, ...secondLastModified].map((value) =>
+        formatDateTime(new Date(Number(value)), "en"),
+      ),
+    );
     // 完工表单消失：evidenceSubmitted 后没有可做的表单。
     await expect(
       page.getByRole("button", { name: "Submit evidence" }),
@@ -3095,6 +3114,10 @@ test.describe.serial("主链路", () => {
     await page
       .locator('input[name="photo"]')
       .setInputFiles(PLACEHOLDER_JPEG_PHOTO);
+    const pickupLastModified = await fileInputLastModified(
+      page,
+      'input[name="photo"]',
+    );
     await page
       .getByRole("button", { name: "Pick up", exact: true })
       .click();
@@ -3103,6 +3126,13 @@ test.describe.serial("主链路", () => {
     await expect(
       page.getByAltText("Photo at pickup", { exact: true }),
     ).toHaveCount(1);
+    // #1279：取货照片就是送货类的 Check-in 照片，没有定位时水印同样
+    // 只显示拍摄时间（取自提交的 photoCapturedAt，不写死日期）。
+    await expect(page.locator('img[src^="/photos/"] + p')).toHaveText(
+      pickupLastModified.map((value) =>
+        formatDateTime(new Date(Number(value)), "en"),
+      ),
+    );
     // #1060：取货后状态徽章与时间线第 2 个节点也是取货文案。徽章用
     // h1 里的嵌套 span 定位（时间线节点的 label、照片卡的时间标签
     // 文字也含「Picked up」，getByText 会撞 strict mode）。
@@ -5035,6 +5065,11 @@ test.describe.serial("主链路", () => {
         rejectionPhoto.evaluate((el) => (el as HTMLImageElement).naturalWidth),
       )
       .toBeGreaterThan(0);
+    // #1279：打回照片没有拍摄时间，Worker 页上仍不渲染水印文字层
+    // （上面已断言照片存在且唯一，这里的 0 不会空过）。
+    await expect(page.locator("img[alt='Rejection photo'] + p")).toHaveCount(
+      0,
+    );
   });
 
   // #1026（票面 Browser check）：Recovery 处理页 /operator/recoveries 的
