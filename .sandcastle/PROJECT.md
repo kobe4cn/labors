@@ -131,8 +131,29 @@ Labors：面向新西兰市场的劳务撮合平台。Requester 发布带一口�
 ## 浏览器验收
 
 1. 准备：先跑 `npm run db:migrate`（需要 `.env` 里的 `DATABASE_URL`），再跑 `npm run db:seed` 建测试账号（可重复运行）：`requester-1`（+64210000001）、`worker-1`（+64210000002）、`worker-2`（+64210000003）、`operator-1`（+64210000004，财务权限 finance）、`operator-2`（+64210000005，普通运营 general）。
-2. 起服务：`npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
-3. 登录：打开 `http://127.0.0.1:5173/login`，输入测试账号的手机号（如 `021 000 0002`）提交 → 开发环境验证码打印在服务器日志里，`grep '\[sms\]' /tmp/dev.log` 取 6 位数字（日志只露手机号后 3 位）→ 填入登录。退出用表单 POST `/logout`。
+2. 起服务：内联传 4 个假的 `AWS_SMS_*`（都是占位值，不接真实短信；4 个全配时 dev 服务走 AWS 短信出口，不回落到把验证码打印到日志，取码一律走第 3 步的脚本）：`AWS_SMS_REGION=ap-southeast-2 AWS_SMS_ACCESS_KEY_ID=dev-fake AWS_SMS_SECRET_ACCESS_KEY=dev-fake AWS_SMS_ORIGINATION_IDENTITY=dev-fake npm run dev -- --host 127.0.0.1 --port 5173 > /tmp/dev.log 2>&1 &`，等 `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5173/` 返回 200。
+3. 登录：取码走脚本，全程不点页面上的「Send code」（假凭据会被 AWS 拒绝：页面提示「短信发送失败」、返回 503，而且挑战已经落库，这个号码 60 秒内脚本也发不了码）。
+   - 取码：在仓库根目录跑 `npx tsx scripts/dev-login-code-cli.ts "<手机号>"`（如 `"021 000 0002"`，带空格要加引号），stdout 只输出 6 位验证码，退出码 0。脚本不发短信，走和 dev 服务同一个库、同一套校验与限频（两边读同一份 `.env`，所以要在同一个目录下跑）；验证码 5 分钟内有效、最多比对 5 次，同一号码 60 秒内只能发一次（失败时退出码 1，stderr 是固定文案）。
+   - 提交：打开 `http://127.0.0.1:5173/login`，在这个页面里现建原生表单提交 POST `/login`，字段 `intent=verify`、`phone`、`code`、`redirectTo`（要落到的站内路径，如 `/worker`）；新号码还要带 `role`（`worker` 或 `requester`，不带会停在选角色那一步）。登录后落到 `redirectTo` 指向的页面（下面命令输出的 Page URL）。写法照 `e2e/support/login.ts`，`playwright-cli` 里这样提交：
+
+     ```bash
+     playwright-cli eval '() => {
+       const form = document.createElement("form");
+       form.method = "post";
+       form.action = "/login";
+       for (const [name, value] of Object.entries({ intent: "verify", phone: "021 000 0002", code: "123456", redirectTo: "/worker" })) {
+         const input = document.createElement("input");
+         input.type = "hidden";
+         input.name = name;
+         input.value = value;
+         form.appendChild(input);
+       }
+       document.body.appendChild(form);
+       form.submit();
+     }'
+     ```
+
+   - 表单必须在 `/login` 页面里提交，不能用 curl 直接 POST：`/login` 的 action 做同源校验（`rejectCrossSitePost`），没有 Origin、Referer 的请求返回 403。要换账号先在页面里提交表单 POST `/logout` 退出，再取码登录。
 4. 查错：`grep -n -i error /tmp/dev.log`。
 - e2e 在 `e2e/`（主链路场景 `e2e/main-flow.spec.ts`，编排在 `e2e/run.ts`）：本地单跑 `npm run e2e`；沙箱角色没有 CREATEDB 时加 `E2E_REUSE_DB=1 npm run e2e`（复用当前库，会清空目标库全部数据，categories 除外；库名须匹配 `/(test|e2e|sandbox)/i`，或 `E2E_REUSE_DB` 的值等于库名，详见 `e2e/README.md`）。CI 里 e2e 是必过步骤，失败时从 Actions artifact 下载 `test-results/`（trace、截图）和 `playwright-report/`。
 - prep 写实现指引时，**改页面的票必须加 `- **Browser check**` 一项**：以什么角色打开哪个页面、做什么、应该看到什么，每一步写成可断言的结果（出现什么内容、变成什么状态），不写「看起来正常」。「改页面」按流水线的判定：会改到 `app/routes/`、`app/ui/` 下任何文件（含 `.ts` 和测试文件）或 `app/root.tsx` 的票都算，包括只改 action / loader、只改响应头、状态码或错误页、只改路由测试的。没有可见页面的路由（如 `/photos/:ref` 只回图片字节）也要写：用浏览器请求它，断言状态码、响应头或下载行为。缺这一项的票改了页面就不能自动合并。
