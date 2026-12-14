@@ -560,11 +560,12 @@ describe("/photos/:ref loader：当事人授权（决定 B1）", () => {
     },
   );
 
-  it("打回照片没存 contentType（真实打回只写字节）：按魔数回 image/png + nosniff，原字节不变（#1369 拆 1/2）", async () => {
+  it("打回照片没存 contentType（旧形式的裸字节 / 历史打回照片）：按魔数回 image/png + nosniff，原字节不变（#1369 拆 1/2）", async () => {
     await stubDiskEnv();
     routes = await loadRoutes();
     // 与 seedRejectedAndResubmitted 不同：不传 contentType，字节是真 PNG
-    // ——打回命令只把字节交给照片存储（Core 的 reject 不收 contentType）。
+    // ——打回命令以旧形式（裸字节 / 字符串）写入的照片没有 contentType
+    //（旧形式仍合法，#1402 之前存下的历史打回照片也是这样）。
     const rejectionRef = await routes!
       .getServerPhotoStore()
       .put(PNG_BYTES);
@@ -1341,11 +1342,11 @@ describe("/photos/:ref loader × 恶意 ref 用例集", () => {
 });
 
 describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1/2）", () => {
-  // 响应头的类型只看字节：打回照片写入时不带 contentType（改动前存下的
-  // 也一样），按魔数才认得出；存储里的 contentType 可能是伪造的，和魔数
-  // 对不上就不采信。magic number 的逐个品牌由
-  // app/core/photo-content-type.test.ts 覆盖，这里过一遍真实存储（磁盘
-  // 读回的是 Buffer）和响应头。
+  // 响应头的类型以字节魔数为准：没存 contentType 的照片（旧形式写入的
+  // 打回照片、#1402 之前存下的历史打回照片）按魔数才认得出；存储里的
+  // contentType 可能是伪造的，和魔数对不上就不采信。magic number 的
+  // 逐个品牌由 app/core/photo-content-type.test.ts 覆盖，这里过一遍真实
+  // 存储（磁盘读回的是 Buffer）和响应头。
   async function loadAsParty(bytes: Uint8Array, contentType?: string) {
     await stubDiskEnv();
     routes = await loadRoutes();
@@ -1378,6 +1379,28 @@ describe("/photos/:ref loader：Content-Type 按字节魔数识别（#1369 拆 1
       const { response } = await loadAsParty(bytes);
 
       expectHeaders(response, expected);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    },
+  );
+
+  // 存储值在白名单内且与魔数相同：原样返回存储值（#1402 起打回上传的
+  // 照片带 contentType 写入，读回走这一条；以后接入不嗅探魔数的存储时
+  // 打回照片也有正确的类型）。
+  it.each([
+    { label: "JPEG", bytes: JPEG_BYTES, stored: "image/jpeg" },
+    { label: "PNG", bytes: PNG_BYTES, stored: "image/png" },
+    { label: "WebP", bytes: WEBP_BYTES, stored: "image/webp" },
+    { label: "HEIC", bytes: isobmffBytes("heic"), stored: "image/heic" },
+    { label: "HEIF", bytes: isobmffBytes("mif1"), stored: "image/heif" },
+  ])(
+    "$label 字节存成 $stored（与魔数相同）：原样回 $stored + nosniff，原字节不变（#1402）",
+    async ({ bytes, stored }) => {
+      const { response, ref } = await loadAsParty(bytes, stored);
+
+      // 真实存储（磁盘 sidecar）读回的确实是写入的 contentType
+      const saved = await routes!.getServerPhotoStore().get(ref);
+      expect(saved?.contentType).toBe(stored);
+      expectHeaders(response, stored);
       expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
     },
   );

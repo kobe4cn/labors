@@ -293,7 +293,9 @@ export function acceptAssignment(
 /**
  * Requester 打回一次：evidenceSubmitted → rejected；已有一次打回时再打回
  * 直接 → disputed（nextAfterRejection）。理由与照片走真实校验路径
- * （validateRejection：理由非空且无控制字符、照片至少一张）。
+ * （validateRejection：理由非空且无控制字符、照片至少一张）。照片故意
+ * 传旧形式（裸字节，不带 contentType）：覆盖历史打回照片的读回路径
+ * （#1402 起真实表单上传的打回照片带 contentType），不要改成对象形式。
  */
 export function rejectOnce(
   requesterId: string,

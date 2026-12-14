@@ -1,4 +1,4 @@
-import { MAX_PHOTOS } from "./photo-limits";
+import { isPhotoUpload, MAX_PHOTOS } from "./photo-limits";
 import type { Assignment, Rejection } from "./ports";
 
 /**
@@ -117,13 +117,12 @@ export function validateRejection(input: unknown): void {
       `rejection photos must not exceed ${MAX_PHOTOS} photos`,
     );
   }
-  // 元素必须是照片载荷（Uint8Array | string）：夹着别的类型会让 photos.put
-  // 中途失败，前几张已经上传、留下没有 Assignment 引用的孤儿照片。
-  if (
-    photos.some(
-      (photo) => !(photo instanceof Uint8Array || typeof photo === "string"),
-    )
-  ) {
+  // 元素必须是照片载荷（PhotoUpload）：裸字节 / 字符串是旧形式，对象
+  // 形式只认 data 是 Uint8Array 的（#1402，与完工证据、Dispute 说明的
+  // 照片同一份判定）；contentType 不在这里校验，由 put 前的白名单处理。
+  // 夹着别的类型会让 put 中途失败，前几张已经上传、留下没有
+  // Assignment 引用的孤儿照片。
+  if (photos.some((photo) => !isPhotoUpload(photo))) {
     throw new Error("rejection photos must contain only photo payloads");
   }
 }

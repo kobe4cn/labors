@@ -8860,6 +8860,28 @@ describe("reject：Requester 打回完工（#102）", () => {
       // 照片：空数组、非数组
       { reason: { text: "Not clean.", lang: "en" }, photos: [] },
       { reason: { text: "Not clean.", lang: "en" }, photos: "x" },
+      // 照片：不是照片载荷的元素（#1402 放宽成对象形式后，对象只认
+      // data 是 Uint8Array 的）。夹在合法照片后面的也一样整单拒绝——
+      // 否则前一张已经上传，留下一张没有 Assignment 引用的孤儿照片。
+      { reason: { text: "Not clean.", lang: "en" }, photos: [{ data: "x" }] },
+      { reason: { text: "Not clean.", lang: "en" }, photos: [{}] },
+      { reason: { text: "Not clean.", lang: "en" }, photos: [{ data: null }] },
+      {
+        reason: { text: "Not clean.", lang: "en" },
+        photos: [{ data: [1, 2] }],
+      },
+      {
+        reason: { text: "Not clean.", lang: "en" },
+        photos: [
+          "ok-photo",
+          { data: new Uint8Array([1]), contentType: "image/png" },
+          {},
+        ],
+      },
+      {
+        reason: { text: "Not clean.", lang: "en" },
+        photos: [{ data: new Uint8Array([1]), contentType: "text/html" }, 42],
+      },
     ];
     for (const input of badInputs) {
       await expect(
@@ -8879,6 +8901,124 @@ describe("reject：Requester 打回完工（#102）", () => {
     expect(photos.puts).toHaveLength(3);
     expect(await marketplace.getLedger()).toHaveLength(LEDGER_AFTER_PUBLISH);
   });
+
+  // 对象形式照片（#1402）：Requester 详情页打回时上传的照片带客户端
+  // File.type，写入走 putPhoto——白名单内的类型原样存下，其余一律存
+  // undefined（白名单与 #319 的签到、完工证据照片是同一份）。
+  it.each([
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+  ])(
+    "对象形式照片、contentType %s 在白名单内：put 收到该类型，打回成功（#1402）",
+    async (contentType) => {
+      const { marketplace, photos, assignment } = await submittedAssignment();
+
+      const rejected = await marketplace.reject("r1", assignment.id, {
+        reason: { text: "Fridge door is scratched.", lang: "en" },
+        photos: [{ data: new Uint8Array([9, 9, 9]), contentType }],
+      });
+
+      expect(rejected.status).toBe("rejected");
+      expect(rejected.rejections[0].photoRefs).toEqual(["photo-4"]);
+      // submittedAssignment 的 before/after 共 3 张，只看本次新增的那一张
+      expect(photos.puts).toHaveLength(4);
+      expect(photos.puts.slice(3)).toStrictEqual([
+        { ref: "photo-4", contentType },
+      ]);
+      const stored = await photos.get("photo-4");
+      expect(stored?.contentType).toBe(contentType);
+      expect(stored?.data).toEqual(new Uint8Array([9, 9, 9]));
+    },
+  );
+
+  /**
+   * 对象形式照片带任意 contentType 打回：contentType 不参与校验，白名单
+   * 外的值只会变成 undefined——打回必须照常成功，put 收到 undefined，
+   * 字节原样存下（#1402）。
+   */
+  async function rejectWithContentType(contentType: unknown) {
+    const { marketplace, photos, assignment } = await submittedAssignment();
+
+    const rejected = await marketplace.reject("r1", assignment.id, {
+      reason: { text: "Fridge door is scratched.", lang: "en" },
+      photos: [{ data: new Uint8Array([9, 9, 9]), contentType }],
+    });
+
+    expect(rejected.status).toBe("rejected");
+    expect(rejected.rejections[0].photoRefs).toEqual(["photo-4"]);
+    // 恰好上传了一张（没有因为 contentType 非法多传、少传或抛错）
+    expect(photos.puts).toHaveLength(4);
+    expect(photos.puts.slice(3).map((put) => put.contentType)).toEqual([
+      undefined,
+    ]);
+    const stored = await photos.get("photo-4");
+    expect(stored?.contentType).toBeUndefined();
+    expect(stored?.data).toEqual(new Uint8Array([9, 9, 9]));
+  }
+
+  it.each([
+    { label: "text/html", contentType: "text/html" },
+    { label: "image/svg+xml", contentType: "image/svg+xml" },
+    { label: "大小写变体 IMAGE/JPEG", contentType: "IMAGE/JPEG" },
+    {
+      label: "带参数 image/jpeg; charset=x",
+      contentType: "image/jpeg; charset=x",
+    },
+    { label: "空串", contentType: "" },
+    { label: "缺失（没有 contentType 字段）", contentType: undefined },
+  ])(
+    "对象形式照片、contentType 不在白名单（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ contentType }) => {
+      await rejectWithContentType(contentType);
+    },
+  );
+
+  // 共用恶意输入用例集的六个类别逐类过一遍（写法照
+  // app/test/malicious-inputs.test.ts）：全部落到 undefined。
+  it.each(controlChars)(
+    "对象形式照片、contentType 是控制字符（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ value }) => {
+      await rejectWithContentType(value);
+    },
+  );
+
+  it.each(slashBackslash)(
+    "对象形式照片、contentType 是斜杠 / 反斜杠（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ value }) => {
+      await rejectWithContentType(value);
+    },
+  );
+
+  it.each(protocolAndAt)(
+    "对象形式照片、contentType 是协议 / @ 形式（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ value }) => {
+      await rejectWithContentType(value);
+    },
+  );
+
+  it.each(nonAsciiLookalikes)(
+    "对象形式照片、contentType 是非 ASCII 近形字符（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ value }) => {
+      await rejectWithContentType(value);
+    },
+  );
+
+  it.each(emptyAndLong)(
+    "对象形式照片、contentType 是空串 / 超长串（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ value }) => {
+      await rejectWithContentType(value);
+    },
+  );
+
+  it.each(nonStrings)(
+    "对象形式照片、contentType 是非字符串（$label）：put 收到 undefined，打回成功（#1402）",
+    async ({ value }) => {
+      await rejectWithContentType(value);
+    },
+  );
 
   it(`被打回后 Rework 重交超过 ${MAX_PHOTOS} 张同样被拒：仍是 rejected、不上传（#138）`, async () => {
     const { marketplace, photos, assignment } = await submittedAssignment();

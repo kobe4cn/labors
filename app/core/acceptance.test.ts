@@ -384,7 +384,23 @@ describe("validateRejection（验收标准逐行）", () => {
   });
 
   it("photos 里夹着非照片载荷（会让 put 中途失败、留下孤儿照片）被拒", () => {
-    for (const bad of [123, null, undefined, {}, ["nested"], true]) {
+    for (const bad of [
+      123,
+      null,
+      undefined,
+      {},
+      ["nested"],
+      true,
+      // 对象形式只认 data 是 Uint8Array 的（#1402）：别的字节容器、
+      // 字段名不对、空对象 / 空数组都算不上照片载荷。
+      { data: "x" },
+      { data: null },
+      { data: [1, 2] },
+      { data: new ArrayBuffer(2) },
+      { bytes: new Uint8Array([1]) },
+      [],
+      new ArrayBuffer(2),
+    ]) {
       expect(() =>
         validateRejection({
           ...validRejectionInput(),
@@ -393,11 +409,51 @@ describe("validateRejection（验收标准逐行）", () => {
         `${JSON.stringify(bad)}`,
       ).toThrow(/photos/);
     }
-    // 载荷的两种合法形态都通过
+    // 载荷的旧形式（字节 / 字符串）与对象形式都通过
     expect(() =>
       validateRejection({
         ...validRejectionInput(),
-        photos: [new Uint8Array([1, 2, 3]), "base64-or-ref"],
+        photos: [
+          new Uint8Array([1, 2, 3]),
+          "base64-or-ref",
+          { data: new Uint8Array([1]), contentType: "image/png" },
+        ],
+      }),
+    ).not.toThrow();
+  });
+
+  // 对象形式照片（#1402）放行：contentType 不参与这里的校验——白名单外
+  // 的值、非字符串、缺省都只会在 put 前变成 undefined，不能让打回被拒
+  //（否则 Requester 上传一张浏览器认不出类型的照片就打回不了）。
+  it("对象形式照片放行，contentType 不参与校验（#1402）", () => {
+    for (const contentType of [
+      "image/jpeg",
+      "text/html",
+      "IMAGE/JPEG",
+      "image/jpeg; charset=x",
+      "",
+      undefined,
+      null,
+      42,
+      ["image/png"],
+      { contentType: "image/png" },
+    ]) {
+      expect(() =>
+        validateRejection({
+          ...validRejectionInput(),
+          photos: [
+            "old-form",
+            { data: new Uint8Array([1, 2, 3]), contentType },
+          ],
+        }),
+        `${JSON.stringify(contentType)}`,
+      ).not.toThrow();
+    }
+    // 没有 contentType 字段的对象形式同样放行
+    expect(() =>
+      validateRejection({
+        ...validRejectionInput(),
+        photos: [{ data: new Uint8Array([1]) }],
       }),
     ).not.toThrow();
   });
