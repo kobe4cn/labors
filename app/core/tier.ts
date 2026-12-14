@@ -252,6 +252,12 @@ export function tierOf(
   return assessment;
 }
 
+/** tierForWorker 需要的仓库读取（规则、统计、Credential）。 */
+export type TierRepository = Pick<
+  AssignmentRepository & WorkerProfileRepository,
+  "listTierRules" | "workerTierStats" | "listWorkerCredentials"
+>;
+
 /**
  * 从仓库取规则、统计与 Credential，判定 Worker 的 Tier（#481，写法照
  * rating.ts 的 rateAssignment）。hasCredential 是持有任一条有效
@@ -264,12 +270,6 @@ export function tierOf(
  * 决定兜底。规则缺失不影响判档：tierOf 的 newcomer 兜底与排序不要求
  * 四档齐全。
  */
-/** tierForWorker 需要的仓库读取（规则、统计、Credential）。 */
-export type TierRepository = Pick<
-  AssignmentRepository & WorkerProfileRepository,
-  "listTierRules" | "workerTierStats" | "listWorkerCredentials"
->;
-
 export async function tierForWorker(
   repo: TierRepository,
   workerId: string,
