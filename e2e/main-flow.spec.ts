@@ -6796,6 +6796,66 @@ test.describe.serial("主链路", () => {
     ).toBeVisible();
   });
 
+  // #1330（票面 Browser check）：Worker 详情页的裁决状态卡里显示 Worker
+  // 自己写的 Dispute 说明。排在 #1213 / #810 之后：复用同一条 Dispute
+  //（worker-2 发起、说明是英文原文）；此刻单子未裁决，裁决卡是「等待运营
+  // 裁决」。只读页面不加状态。E2E 没配翻译 Key：zh-CN 阅读者看到的也是
+  // 英文原文，不出现「机器翻译」标记（配 Key 的分支由路由 / 渲染测试覆
+  // 盖）。断言完切回 en，不把语言偏好漏给后面的用例（#898 按英文断言）。
+  test("Worker 详情页裁决卡显示自己写的 Dispute 说明：en 与 zh-CN 都有小标题和原文，无 Key 时没有机器翻译标记（#1330）", async () => {
+    const statement =
+      "The work was finished as described; the marks were there before.";
+    const page = worker2Page!;
+
+    // en：小标题与说明原文都在裁决卡里（卡 = 标题的父元素），各一次。
+    await page.goto(`/worker/assignments/${raiseDisputeAssignmentId}`);
+    await expect(
+      page.getByRole("heading", { name: "Waiting for the Operator's decision" }),
+    ).toBeVisible();
+    const enCard = page
+      .getByRole("heading", { name: "Waiting for the Operator's decision" })
+      .locator("..");
+    await expect(
+      enCard.getByText("Your dispute statement", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      enCard.getByText(statement, { exact: true }),
+    ).toBeVisible();
+    await expect(enCard.getByText("Machine translated")).toHaveCount(0);
+
+    // zh-CN：小标题换成中文，说明原文照常显示，没有「机器翻译」与
+    // 「查看原文」（没有译文）。
+    await switchLang(
+      page,
+      "zh-CN",
+      `/worker/assignments/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByRole("heading", { name: "等待运营裁决" }),
+    ).toBeVisible();
+    const zhCard = page
+      .getByRole("heading", { name: "等待运营裁决" })
+      .locator("..");
+    await expect(
+      zhCard.getByText("你提交的 Dispute 说明", { exact: true }),
+    ).toHaveCount(1);
+    await expect(
+      zhCard.getByText(statement, { exact: true }),
+    ).toBeVisible();
+    await expect(zhCard.getByText("机器翻译")).toHaveCount(0);
+    await expect(zhCard.getByText("查看原文")).toHaveCount(0);
+
+    // 断言完切回 en，不把语言偏好漏给后面的用例。
+    await switchLang(
+      page,
+      "en",
+      `/worker/assignments/${raiseDisputeAssignmentId}`,
+    );
+    await expect(
+      page.getByText("Your dispute statement", { exact: true }),
+    ).toBeVisible();
+  });
+
   // #898（票面 Browser check）：Reliability 暂停拦截 Grab。放在最后：
   // 触发暂停后这个 Worker 整场不能再抢后面的单（前面用 worker-2 抢的单
   // 都在此前完成），新发的单也不进前面用例的列表与统计断言；也排在
