@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdvanceScheduler } from "./advance-scheduler.server";
 import { createServerPool } from "./db/repository.server";
 import {
+  awaitListenerReady,
   bootScheduler,
   checkDatabase,
   createShutdown,
@@ -254,6 +255,41 @@ describe("bootScheduler（#788：CLI 的启动分支）", () => {
     resolveCheck(false);
     await expect(booting).resolves.toBe(1);
     expect(start).not.toHaveBeenCalled();
+  });
+});
+
+describe("awaitListenerReady（#1167：首次 LISTEN 失败的退出分支）", () => {
+  function deps(ready: Promise<void>) {
+    const calls: string[] = [];
+    const record = (name: string) => () => {
+      calls.push(name);
+      return Promise.resolve();
+    };
+    return {
+      calls,
+      deps: {
+        ready,
+        stopListener: record("stopListener"),
+        stopScheduler: record("stopScheduler"),
+        close: record("close"),
+      },
+    };
+  }
+
+  it("首次 LISTEN 失败：停 listener、停调度器、关连接池，返回退出码 1", async () => {
+    const { calls, deps: d } = deps(Promise.reject(new Error("连不上")));
+    const code = await awaitListenerReady(d);
+    expect(code).toBe(1);
+    // 先停 listener（清掉它排的重连 setTimeout），再停调度器的 setInterval，
+    // 最后关池：三者都不停，事件循环一直活着，进程退不出去。
+    expect(calls).toEqual(["stopListener", "stopScheduler", "close"]);
+  });
+
+  it("首次 LISTEN 成功：什么都不停，返回 undefined（进程常驻）", async () => {
+    const { calls, deps: d } = deps(Promise.resolve());
+    const code = await awaitListenerReady(d);
+    expect(code).toBeUndefined();
+    expect(calls).toEqual([]);
   });
 });
 
