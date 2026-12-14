@@ -8,8 +8,11 @@
 //（轮换时把新密钥放第一项、旧密钥留在后面，重新加密跑完再删）。
 // 调用时才读、每次重新解析、不缓存：Web 服务多实例，进程里不保存跨请求的
 // 状态；路由模块在 `npm run build` 时会被静态执行，不能在模块顶层读 env
-//（同 app/auth/secret.server.ts）。生产环境的启动校验由 #1380 接进
-// app/config/external-services.ts；在那之前，生产缺密钥会在第一次加解密时报错。
+//（同 app/auth/secret.server.ts）。生产 Web 和调度进程启动时先经统一判定
+// 检查这份配置（app/config/external-services.ts，#1380，调下面的
+// bankAccountKeysProblem）：未配置、格式不对、等于开发回退密钥都拒绝启动。
+// 运行时的读取仍自己校验一遍——判定只在启动时做，脚本单独调用本模块
+// （回填、轮换）时拦住坏配置的还是这里。
 //
 // 银行账号是隐私数据：错误信息只写原因，绝不带明文、密文片段或密钥——
 // 加解密失败一律换成下面的固定文案，不把 Node 的原始错误（可能带 buffer
@@ -145,20 +148,18 @@ export interface BankAccountKeys {
 }
 
 /**
- * 读 BANK_ACCOUNT_ENCRYPTION_KEYS：未配置时非生产回退到 DEV 常量；生产
- * 未配置、格式不对（开发和生产都抛）或用了开发回退密钥时抛错。每次调用
- * 重新读 env、重新解析，返回的 Map 和 Buffer 都是新对象。
+ * 按原始值解析密钥列表（纯函数：不读 env，是否生产由调用方判好传入）。
+ * 未配置（undefined 或空串）时非生产回退到 DEV 常量；生产未配置、格式
+ * 不对（开发和生产都抛）或用了开发回退密钥时抛错。启动判定
+ * （bankAccountKeysProblem）和 readBankAccountKeys 都走这里，报错文案只有
+ * 这一份：启动时放行的配置，运行时读取一定不会抛错。
  */
-export function readBankAccountKeys(): BankAccountKeys {
-  // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
-  //（写法同 app/auth/secret.server.ts）。只在 undefined 时读：测试把值
-  // stub 成 "" 时不能被本地 .env 覆盖。
-  if (process.env[ENV_VAR] === undefined && existsSync(".env")) {
-    process.loadEnvFile(".env");
-  }
-  const raw = process.env[ENV_VAR];
+function resolveBankAccountKeys(
+  raw: string | undefined,
+  production: boolean,
+): BankAccountKeys {
   if (raw === undefined || raw === "") {
-    if (isProduction()) {
+    if (production) {
       throw new Error(
         "未设置 BANK_ACCOUNT_ENCRYPTION_KEYS：生产环境必须配置银行账号加密密钥",
       );
@@ -166,7 +167,7 @@ export function readBankAccountKeys(): BankAccountKeys {
     return toKeys(parseKeyList(DEV_BANK_ACCOUNT_ENCRYPTION_KEYS));
   }
   const keys = parseKeyList(raw);
-  if (isProduction()) {
+  if (production) {
     // 仓库里公开的开发密钥谁都能拿到，排在只用于解密的位置也一样不能用。
     const devKey = parseKeyList(DEV_BANK_ACCOUNT_ENCRYPTION_KEYS)[0];
     if (devKey && keys.some(({ key }) => key.equals(devKey.key))) {
@@ -176,6 +177,38 @@ export function readBankAccountKeys(): BankAccountKeys {
     }
   }
   return toKeys(keys);
+}
+
+/**
+ * 启动判定用（app/config/external-services.ts，#1380）：BANK_ACCOUNT_ENCRYPTION_KEYS
+ * 配成 raw 能不能用。能用返回 undefined；不能返回报错文案——只含变量名和
+ * 原因，不含任何一项密钥的值（报错会进启动日志）。
+ */
+export function bankAccountKeysProblem(
+  raw: string | undefined,
+  production: boolean,
+): string | undefined {
+  try {
+    resolveBankAccountKeys(raw, production);
+    return undefined;
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return error.message;
+  }
+}
+
+/**
+ * 读 BANK_ACCOUNT_ENCRYPTION_KEYS 并解析（规则见 resolveBankAccountKeys）。
+ * 每次调用重新读 env、重新解析，返回的 Map 和 Buffer 都是新对象。
+ */
+export function readBankAccountKeys(): BankAccountKeys {
+  // Vite dev 不把非 VITE_ 前缀的变量放进 process.env，本地开发从 .env 读
+  //（写法同 app/auth/secret.server.ts）。只在 undefined 时读：测试把值
+  // stub 成 "" 时不能被本地 .env 覆盖。
+  if (process.env[ENV_VAR] === undefined && existsSync(".env")) {
+    process.loadEnvFile(".env");
+  }
+  return resolveBankAccountKeys(process.env[ENV_VAR], isProduction());
 }
 
 // ---- 加解密 ------------------------------------------------------------

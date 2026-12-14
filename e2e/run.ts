@@ -34,6 +34,7 @@ import { seed } from "../app/db/seed";
 import { DEFAULT_TIER_RULES } from "../app/core/tier";
 import type { TierRule } from "../app/core/ports";
 import { PostgresRepository } from "../app/db/postgres-repository";
+import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { createSignalHandler, once } from "../scripts/e2e-cleanup";
 import { reuseDbAllowed, reuseDbDeniedReason } from "../scripts/e2e-guard";
 import { s3Env, startS3Stub, type S3Stub } from "../scripts/s3-stub";
@@ -456,6 +457,10 @@ async function main(): Promise<number> {
       // 服务，设了任何非空值都拒绝启动。置空后不受跑 e2e 的 shell 里有没有
       // 导出它的影响。
       PAYMENT_GATEWAY: "",
+      // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
+      // 密钥都拒绝启动。显式给一把合法的测试密钥，跑 e2e 的 shell 里导出的
+      // 值混不进来。
+      BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
     });
     console.log(`生产服务就绪：${appOrigin}`);
 

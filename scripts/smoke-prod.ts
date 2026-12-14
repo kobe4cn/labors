@@ -75,6 +75,7 @@ import { PostgresDisputeStore } from "../app/db/postgres-dispute-store";
 import { PostgresRepository } from "../app/db/postgres-repository";
 import { runMigrations } from "../app/db/migrate";
 import { createS3Client, S3PhotoStore } from "../app/photos/s3-photo-store";
+import { PRODUCTION_BANK_ACCOUNT_KEYS } from "../app/test/bank-account-keys";
 import { s3Env, startS3Stub, type S3Stub } from "./s3-stub";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -278,6 +279,10 @@ class ProdServer {
           // 支付替身开关，生产设了任何非空值都拒绝启动。置空后冒烟结果不受
           // 开发者 shell 里有没有导出它的影响；[6/10] 用 envOverrides 显式设。
           PAYMENT_GATEWAY: "",
+          // 银行账号加密密钥（#1380）：生产必填，没配、格式不对、等于开发回退
+          // 密钥都拒绝启动。显式给一把合法的测试密钥，宿主机 shell 里导出的
+          // 值混不进来。
+          BANK_ACCOUNT_ENCRYPTION_KEYS: PRODUCTION_BANK_ACCOUNT_KEYS,
           // 照片走真实的 S3PhotoStore，指向本进程起的 S3 桩（#1356）：4 个
           // S3_* 全配，生产组装才选 S3 而不是磁盘；S3_REGION 显式给空串，宿主
           // 机 shell 里导出的值混不进来。与本进程预置照片用的是同一个桩。
